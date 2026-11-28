@@ -15,6 +15,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     CandidateOcclusionInput,
     CausalDepthView,
     CausalMemoryLedger,
+    CausalOcclusionScene,
     CausalVoxelRaycaster,
     HybridSceneStore,
     ImmutableObservation,
@@ -22,9 +23,11 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     OcclusionPairSample,
     ReasoningPrior,
     backproject_depth_16bit_to_points,
+    check_occlusion_depth_reprojection,
     check_occlusion_mesh_first_hit,
     evaluate_occlusion_rerank_benchmark,
     load_depth_16bit_png,
+    run_occlusion_eval,
     save_depth_16bit_png,
 )
 from embodied_navigation.perception.vision_tools import VisionDetection
@@ -176,7 +179,7 @@ class TestCausalMemoryLedger(unittest.TestCase):
                 )
             )
 
-        # SE(3) rigid-invariant episodic trajectory chain
+        # SE(3) rigid-invariant episodic trajectory chain (default args must be idempotent)
         edge12, added12 = ledger.record_trajectory_step_from_poses(
             from_observation_id="obs_1",
             to_observation_id="obs_2",
@@ -189,10 +192,9 @@ class TestCausalMemoryLedger(unittest.TestCase):
             to_observation_id="obs_2",
             T_world_from=T1_local,
             T_world_to=T2_local,
-            visit_order=edge12.visit_order,
-            edge_id=edge12.edge_id,
         )
         self.assertFalse(dup12)
+        self.assertEqual(len(ledger._trajectory_chain), 1)
 
         # Global rigid SE(3) transform G must leave relative odometry step unchanged
         G = _se3((10.0, -5.0, 3.25), 1.1)
@@ -362,21 +364,32 @@ class TestDepth16BitAndHabitatDaemon(unittest.TestCase):
             self.assertTrue(dp1.is_file())
             loaded1 = load_depth_16bit_png(dp1, scale_m_per_unit=r1["depth_scale_m_per_unit"])
             self.assertAlmostEqual(float(loaded1[30, 30]), 1.6, places=3)
+            t1_ns = daemon.causal_ledger._observations[r1["observation_id"]].timestamp_ns
 
-            sim.agents[0].pos = (1.5, 0.0, 0.0)
+            # Move slightly and stay in same region while running baseline vision:
+            # must NOT fail on repeated region prior, and must bind detections to new pose!
+            sim.agents[0].pos = (0.15, 0.0, 0.0)
+            r1b = daemon.ingest_sensor_frame(force_keyframe=False, run_baseline_vision=True, active_target="chair")
+            self.assertIsNotNone(r1b["observation_id"])
+            self.assertNotEqual(r1b["observation_id"], r1["observation_id"])
+
+            # Move far into a new zone -> submap discovery timestamp must NOT be 0 (zero future submap leak)
+            sim.agents[0].pos = (6.0, 0.0, 0.0)
             r2 = daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
             self.assertIsNotNone(r2["depth_path"])
+            r2_obs = daemon.causal_ledger._observations[r2["observation_id"]]
+            if r2_obs.submap_id != daemon.causal_ledger._observations[r1["observation_id"]].submap_id:
+                pref_t1 = daemon.causal_prefix_query(as_of_ns=t1_ns)
+                self.assertNotIn(r2_obs.submap_id, pref_t1["submap_poses"])
 
             pref = daemon.causal_prefix_query()
-            self.assertEqual(len(pref["observations"]), 2)
-            self.assertEqual(len(pref["trajectory_chain"]), 1)
-            self.assertAlmostEqual(pref["trajectory_chain"][0]["delta_x_m"], 0.0, places=3)
-            self.assertGreater(abs(pref["trajectory_chain"][0]["delta_y_m"]), 1.0)
+            self.assertEqual(len(pref["observations"]), 3)
+            self.assertEqual(len(pref["trajectory_chain"]), 2)
             self.assertGreaterEqual(len(pref["instances"]), 1)
 
             ledger_path = daemon.export_causal_ledger(out_dir / "causal_ledger.json")
             self.assertTrue(ledger_path.is_file())
-            self.assertEqual(len(CausalMemoryLedger.load(ledger_path)._observations), 2)
+            self.assertEqual(len(CausalMemoryLedger.load(ledger_path)._observations), 3)
 
 
 class TestHybridStoreAndOcclusionEval(unittest.TestCase):
@@ -505,62 +518,137 @@ class TestHybridStoreAndOcclusionEval(unittest.TestCase):
             self.assertGreater(hybrid.raw_points_count, 50)
             self.assertGreaterEqual(len(hybrid.planar_patches), 1)
 
-    def test_occlusion_comparison_and_hole_unknown(self) -> None:
-        pts, obs_ids, submap_ids, poses = self._build_synthetic_room_cloud()
-        hybrid = HybridSceneStore.build_from_point_observations(
+            # Verify pinhole_optical requires explicit T_body_cam_optical and applies it
+            with self.assertRaises(ValueError):
+                HybridSceneStore.build_from_causal_ledger(ledger, as_of_ns=150, convention="pinhole_optical", stride=4)
+
+            K_mat = np.array([[24.0, 0.0, 24.0], [0.0, 24.0, 24.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            T_bc_opt = np.array(
+                [[0.0, 0.0, 1.0, 0.2], [-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            pts_opt = backproject_depth_16bit_to_points(
+                load_depth_16bit_png(d_path),
+                _se3((0.0, 0.0, 0.0)),
+                K=K_mat,
+                T_body_cam_optical=T_bc_opt,
+                convention="pinhole_optical",
+                stride=8,
+            )
+            np.testing.assert_allclose(pts_opt[:, 0], 2.7, atol=0.01)
+
+    def test_doorway_wall_stays_open_and_oriented_support_surface(self) -> None:
+        # Dividing wall at x=0 with doorway opening y in [-0.6, 0.6], z in [0, 2.0), lintel z in [2.0, 2.6]
+        wy, wz = np.meshgrid(np.arange(-2.5, 2.51, 0.10), np.arange(0.15, 2.65, 0.10))
+        mask_open = (np.abs(wy) < 0.60) & (wz < 2.0)
+        wall = np.column_stack([np.zeros(int((~mask_open).sum())), wy[~mask_open], wz[~mask_open]])
+
+        # 45-deg rotated narrow table (2.2m x 0.6m, top at z=0.82) + small box resting on its rotated end (bottom z=0.99)
+        yaw = math.radians(45.0)
+        c, s = math.cos(yaw), math.sin(yaw)
+        R = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        tbl_local = _sample_box((0.0, 0.0, 0.48), (2.2, 0.6, 0.68), step=0.06)
+        tbl = tbl_local @ R.T + np.array([1.5, 1.5, 0.0])
+        box_on_end = _sample_box((1.5 + 0.8 * c, 1.5 + 0.8 * s, 1.11), (0.28, 0.28, 0.24), step=0.05)
+
+        pts = np.vstack([wall, tbl, box_on_end])
+        store = HybridSceneStore.build_from_point_observations(
             points_world=pts,
-            observation_ids=obs_ids,
-            submap_ids=submap_ids,
-            obs_poses_world=poses,
+            observation_ids=["obs_0"] * len(pts),
+            submap_ids=["sm0"] * len(pts),
+            obs_poses_world={"obs_0": _se3((0.0, 0.0, 0.95))},
         )
-        voxel_rc = CausalVoxelRaycaster(pts, voxel_m=0.10)
+        # Ray straight through the doorway at (x=-1.5 -> +1.5, y=0.0, z=1.0) must NOT hit wall
+        hit_door = store.raycast_first_hit((-1.5, 0.0, 1.0), (1.0, 0.0, 0.0), max_range_m=3.0)
+        self.assertIsNone(hit_door)
+        # Ray into solid left wall at y=-1.5, z=1.0 MUST hit wall at x=0
+        hit_wall = store.raycast_first_hit((-1.5, -1.5, 1.0), (1.0, 0.0, 0.0), max_range_m=3.0)
+        self.assertIsNotNone(hit_wall)
+        self.assertAlmostEqual(hit_wall["distance_m"], 1.5, delta=0.25)
 
-        # Ray into open unobserved exterior (+Y beyond room) -> mesh hole returns "unknown"
-        verdict_hole = check_occlusion_mesh_first_hit((0.0, 0.0, 1.5), (0.0, -8.0, 1.5), hybrid)
-        self.assertEqual(verdict_hole, "unknown")
+        # Verify rotated tabletop support links box_on_end
+        table_surfs = [sf for sf in store.support_surfaces if sf.surface_kind == "tabletop"]
+        self.assertEqual(len(table_surfs), 1)
+        self.assertGreaterEqual(len(table_surfs[0].supported_object_ids), 1)
 
-        # Ray across dividing wall x=0 -> "occluded"
-        verdict_wall = check_occlusion_mesh_first_hit((-1.5, 0.0, 0.8), (1.4, 0.0, 0.8), hybrid)
-        self.assertEqual(verdict_wall, "occluded")
+    def test_occlusion_comparison_dda_causal_prefix_and_hole_unknown(self) -> None:
+        # 1. Diagonal 3D DDA corner wall test (single voxel at (1.0, 1.0, 1.0) must block diagonal ray)
+        dda = CausalVoxelRaycaster(np.array([[1.05, 1.05, 1.05]]), voxel_m=0.10)
+        self.assertEqual(dda.check_visibility((0.0, 0.0, 1.05), (2.0, 2.0, 1.05)), "occluded")
 
-        # Causal depth view (only views <= query_timestamp_ns may be used)
-        views = [
-            CausalDepthView(
-                observation_id="obs_0",
-                timestamp_ns=100,
-                T_world_body=_se3((-1.5, 0.0, 0.0), 0.0),
-                depth_m=np.full((48, 48), 1.5, dtype=np.float32),
+        # 2. depth_reproj out-of-FOV target must return "unknown" (even when ray interior hits free space)
+        view_ahead = CausalDepthView(
+            observation_id="obs_0",
+            timestamp_ns=100,
+            T_world_body=_se3((-1.5, 0.0, 0.0), 0.0),
+            depth_m=np.full((48, 48), 5.0, dtype=np.float32),
+        )
+        self.assertEqual(
+            check_occlusion_depth_reprojection((-1.5, 0.0, 0.88), (-1.5, 4.0, 0.88), [view_ahead]),
+            "unknown",
+        )
+
+        # 3. Full CausalOcclusionScene benchmark: future wall + future depth MUST NOT leak!
+        pts_past, obs_ids, submap_ids, poses = self._build_synthetic_room_cloud()
+        # Add a future wall at x=-0.5 blocking the visible table at t=999
+        wy_f, wz_f = np.meshgrid(np.arange(-1.0, 1.01, 0.10), np.arange(0.1, 1.8, 0.10))
+        pts_future = np.column_stack([np.full(wy_f.size, -0.5), wy_f.ravel(), wz_f.ravel()])
+        pts_all = np.vstack([pts_past, pts_future])
+        pt_ts = np.concatenate(
+            [np.full(len(pts_past), 100, dtype=np.int64), np.full(len(pts_future), 999, dtype=np.int64)]
+        )
+        scene = CausalOcclusionScene(
+            points_world=pts_all,
+            point_timestamps_ns=pt_ts,
+            observation_ids=tuple(obs_ids + ["obs_future"] * len(pts_future)),
+            submap_ids=tuple(submap_ids + ["submap_0"] * len(pts_future)),
+            obs_poses_world={**poses, "obs_future": _se3((0.0, 0.0, 0.95))},
+            obs_timestamps_ns={"obs_0": 100, "obs_future": 999},
+            causal_views=(
+                CausalDepthView(
+                    observation_id="obs_0",
+                    timestamp_ns=100,
+                    T_world_body=_se3((-1.5, 0.0, 0.0), 0.0),
+                    depth_m=np.full((48, 48), 1.5, dtype=np.float32),
+                ),
+                CausalDepthView(
+                    observation_id="obs_future",
+                    timestamp_ns=999,
+                    T_world_body=_se3((-1.5, 0.0, 0.0), 0.0),
+                    depth_m=np.full((48, 48), 0.15, dtype=np.float32),
+                ),
             ),
-            CausalDepthView(
-                observation_id="obs_future",
-                timestamp_ns=999,
-                T_world_body=_se3((1.0, 0.0, 0.0), 0.0),
-                depth_m=np.full((48, 48), 0.4, dtype=np.float32),
-            ),
-        ]
+        )
         samples = [
             OcclusionPairSample(
                 sample_id="q1",
                 query_timestamp_ns=200,
-                viewpoint_origin_w=(-1.5, 0.0, 0.8),
+                viewpoint_origin_w=(-1.5, 0.0, 0.88),
                 gt_instance_id="table_near",
                 candidates=(
-                    CandidateOcclusionInput("c_occ", "chair_behind", (1.4, 0.0, 0.8), 0.95, False),
-                    CandidateOcclusionInput("c_vis", "table_near", (-1.2, 0.0, 0.45), 0.80, True),
+                    CandidateOcclusionInput("c_occ", "chair_behind", (1.4, 0.0, 0.88), 0.95, False),
+                    CandidateOcclusionInput("c_vis", "table_near", (-1.2, 0.0, 0.78), 0.80, True),
                 ),
             )
         ]
-        report = evaluate_occlusion_rerank_benchmark(
-            samples,
-            voxel_raycaster=voxel_rc,
-            causal_views=views,
-            hybrid_store=hybrid,
+        report = evaluate_occlusion_rerank_benchmark(samples, causal_scene=scene)
+        for mname in ("voxel_ray", "depth_reproj", "mesh_first_hit"):
+            m = report["methods"][mname]
+            self.assertEqual(m["visible_top1"], 1.0, msg=f"{mname} failed causal visible_top1")
+            self.assertEqual(m["occluded_false_keep_rate"], 0.0, msg=f"{mname} leaked occluded")
+            self.assertEqual(m["visible_false_kill_rate"], 0.0, msg=f"{mname} killed visible via future")
+        self.assertLess(report["methods"]["mesh_first_hit"]["p95_latency_ms"], 50.0)
+
+        # Verify hole handling & smoke CLI helper
+        hybrid_past = HybridSceneStore.build_from_point_observations(
+            points_world=pts_past,
+            observation_ids=obs_ids,
+            submap_ids=submap_ids,
+            obs_poses_world=poses,
         )
-        m_mesh = report["methods"]["mesh_first_hit"]
-        self.assertEqual(m_mesh["visible_top1"], 1.0)
-        self.assertEqual(m_mesh["occluded_false_keep_rate"], 0.0)
-        self.assertEqual(m_mesh["visible_false_kill_rate"], 0.0)
-        self.assertLess(m_mesh["p95_latency_ms"], 50.0)
+        self.assertEqual(check_occlusion_mesh_first_hit((0.0, 0.0, 1.5), (0.0, -8.0, 1.5), hybrid_past), "unknown")
+        smoke_rep = run_occlusion_eval(smoke=True)
+        self.assertEqual(smoke_rep["methods"]["mesh_first_hit"]["visible_top1"], 1.0)
 
 
 if __name__ == "__main__":

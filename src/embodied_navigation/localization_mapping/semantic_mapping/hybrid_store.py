@@ -20,10 +20,12 @@ Combines:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -141,6 +143,8 @@ class SupportSurfaceMeta:
     normal_anchor: tuple[float, float, float]
     extent_xy_m: tuple[float, float]
     center_world_xyz: tuple[float, float, float]
+    obb_yaw_anchor_rad: float = 0.0
+    obb_yaw_world_rad: float = 0.0
     traversable: bool = False
     supported_object_ids: tuple[str, ...] = ()
     pose_revision: int = 0
@@ -163,14 +167,20 @@ class SkeletonEdge:
     clearance_m: float | None = None
 
 
-def _fit_planar_quad_world(
+def _fit_planar_quads_world(
     pts: np.ndarray,
     normal_unit: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Fit a minimal 4-vertex, 2-triangle planar quad to a 3D plane point cluster."""
+    *,
+    cell_m: float = 0.25,
+) -> list[tuple[np.ndarray, np.ndarray, float, float, np.ndarray]]:
+    """Decompose a 3D plane point cluster into hole-preserving maximal planar quads.
+
+    Uses a 2D occupancy grid in the plane's PCA frame so doorway openings,
+    windows, and L-shaped footprints stay unblocked instead of being sealed by
+    a single bounding rectangle.
+    """
     center = pts.mean(axis=0)
     n = normal_unit / max(1e-9, float(np.linalg.norm(normal_unit)))
-    # Orthonormal basis (u, v) on the plane
     ref = np.array([0.0, 0.0, 1.0], dtype=np.float64) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
     u = np.cross(ref, n)
     u = u / max(1e-9, float(np.linalg.norm(u)))
@@ -182,7 +192,7 @@ def _fit_planar_quad_world(
     cv = rel @ v
     cn = rel @ n
 
-    # 2D PCA rotation in (u, v) plane for tight oriented quad
+    # 2D PCA rotation in (u, v) plane for tight oriented axes
     uv = np.column_stack([cu, cv])
     if len(uv) >= 3:
         cov = np.cov(uv.T)
@@ -191,27 +201,63 @@ def _fit_planar_quad_world(
         e1 = eigvecs[:, 0]
         u_rot = e0[0] * u + e0[1] * v
         v_rot = e1[0] * u + e1[1] * v
-        # Keep right-handed orientation relative to normal
         if float(np.dot(np.cross(u_rot, v_rot), n)) < 0.0:
             v_rot = -v_rot
         u, v = u_rot, v_rot
         cu = rel @ u
         cv = rel @ v
 
-    u0, u1 = float(cu.min()), float(cu.max())
-    v0, v1 = float(cv.min()), float(cv.max())
-    corners = np.vstack(
-        [
-            center + u0 * u + v0 * v,
-            center + u1 * u + v0 * v,
-            center + u1 * u + v1 * v,
-            center + u0 * u + v1 * v,
-        ]
-    )
+    cu_min, cu_max = float(cu.min()), float(cu.max())
+    cv_min, cv_max = float(cv.min()), float(cv.max())
+    bbox_area = max(0.05, (cu_max - cu_min) * (cv_max - cv_min))
+    est_spacing = math.sqrt(bbox_area / max(1, len(pts)))
+    step = max(0.10, float(cell_m), min(0.75, 1.5 * est_spacing))
+    iu = np.floor((cu - cu_min) / step).astype(np.int64)
+    iv = np.floor((cv - cv_min) / step).astype(np.int64)
+
+    occupied = {(int(a), int(b)) for a, b in zip(iu.tolist(), iv.tolist())}
+    if not occupied:
+        return []
+
     faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
-    area = max(0.0, (u1 - u0) * (v1 - v0))
-    rms = float(np.sqrt(np.mean(cn * cn))) if len(cn) > 0 else 0.0
-    return corners, faces, area, rms
+    unconsumed = set(occupied)
+    quads: list[tuple[np.ndarray, np.ndarray, float, float, np.ndarray]] = []
+    for cell_u, cell_v in sorted(occupied, key=lambda c: (c[1], c[0])):
+        if (cell_u, cell_v) not in unconsumed:
+            continue
+        u1 = cell_u
+        while (u1 + 1, cell_v) in unconsumed:
+            u1 += 1
+        v1 = cell_v
+        while all((uu, v1 + 1) in unconsumed for uu in range(cell_u, u1 + 1)):
+            v1 += 1
+        for uu in range(cell_u, u1 + 1):
+            for vv in range(cell_v, v1 + 1):
+                unconsumed.discard((uu, vv))
+
+        in_rect = (iu >= cell_u) & (iu <= u1) & (iv >= cell_v) & (iv <= v1)
+        if not np.any(in_rect):
+            continue
+        u0_m = max(cu_min, float(cell_u) * step + cu_min)
+        u1_m = min(cu_max, float(u1 + 1) * step + cu_min)
+        v0_m = max(cv_min, float(cell_v) * step + cv_min)
+        v1_m = min(cv_max, float(v1 + 1) * step + cv_min)
+        area = max(0.0, (u1_m - u0_m) * (v1_m - v0_m))
+        if area < 0.08:
+            continue
+        corners = np.vstack(
+            [
+                center + u0_m * u + v0_m * v,
+                center + u1_m * u + v0_m * v,
+                center + u1_m * u + v1_m * v,
+                center + u0_m * u + v1_m * v,
+            ]
+        )
+        cn_rect = cn[in_rect]
+        rms = float(np.sqrt(np.mean(cn_rect * cn_rect))) if len(cn_rect) > 0 else 0.0
+        quads.append((corners, faces, area, rms, in_rect))
+
+    return quads
 
 
 def _dominant_anchor(
@@ -272,55 +318,58 @@ def _extract_structural_plane_patches(
             nn = float(np.linalg.norm(n_w))
             n_w = (n_w / nn) if nn > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
-        corners_w, faces, area_m2, rms_m = _fit_planar_quad_world(c_pts, n_w)
-        if area_m2 < 0.15:
-            return
+        cell_size = 0.25 if kind == "wall" else 0.35
+        quads = _fit_planar_quads_world(c_pts, n_w, cell_m=cell_size)
+        for corners_w, faces, area_m2, rms_m, in_rect in quads:
+            if area_m2 < 0.12 or int(in_rect.sum()) < 4:
+                continue
+            r_pts = c_pts[in_rect]
+            r_obs = c_obs[in_rect]
+            anchor_obs_id, submap_id, used_obs = _dominant_anchor(r_obs, obs_ids, submap_ids)
+            T_wa = obs_poses[anchor_obs_id]
+            T_aw = invert(T_wa)
+            corners_a = _to_anchor_local(corners_w, T_wa)
+            n_a = T_aw[:3, :3] @ n_w
+            n_a = n_a / max(1e-9, float(np.linalg.norm(n_a)))
+            center_w = corners_w.mean(axis=0)
+            center_a = corners_a.mean(axis=0)
 
-        anchor_obs_id, submap_id, used_obs = _dominant_anchor(c_obs, obs_ids, submap_ids)
-        T_wa = obs_poses[anchor_obs_id]
-        T_aw = invert(T_wa)
-        corners_a = _to_anchor_local(corners_w, T_wa)
-        n_a = T_aw[:3, :3] @ n_w
-        n_a = n_a / max(1e-9, float(np.linalg.norm(n_a)))
-        center_w = corners_w.mean(axis=0)
-        center_a = corners_a.mean(axis=0)
-
-        patch_seq += 1
-        pid = f"plane_{kind}_{patch_seq:04d}"
-        patches.append(
-            PlanarMeshPatch(
-                plane_id=pid,
-                plane_kind=kind,
-                submap_id=submap_id,
-                anchor_observation_id=anchor_obs_id,
-                vertices_anchor=corners_a,
-                faces=faces,
-                normal_anchor=(float(n_a[0]), float(n_a[1]), float(n_a[2])),
-                center_anchor_xyz=(float(center_a[0]), float(center_a[1]), float(center_a[2])),
-                area_m2=round(area_m2, 4),
-                source_point_count=int(len(c_pts)),
-                residual_rms_m=round(rms_m, 4),
-                center_world_xyz=(float(center_w[0]), float(center_w[1]), float(center_w[2])),
-            )
-        )
-
-        # Keep fine-detail residual points where planar approximation error exceeds tolerance
-        signed_dist = np.abs((c_pts - center_w) @ n_w)
-        res_mask = signed_dist > float(plane_residual_tol_m)
-        if np.any(res_mask):
-            res_pts_w = c_pts[res_mask]
-            res_pts_a = _to_anchor_local(res_pts_w, T_wa)
-            residuals.append(
-                DetailPointResidual(
-                    residual_id=f"res_{pid}",
-                    parent_entity_id=pid,
+            patch_seq += 1
+            pid = f"plane_{kind}_{patch_seq:04d}"
+            patches.append(
+                PlanarMeshPatch(
+                    plane_id=pid,
+                    plane_kind=kind,
                     submap_id=submap_id,
                     anchor_observation_id=anchor_obs_id,
-                    points_anchor=res_pts_a,
-                    mean_residual_m=round(float(signed_dist[res_mask].mean()), 4),
-                    source_observation_ids=used_obs,
+                    vertices_anchor=corners_a,
+                    faces=faces,
+                    normal_anchor=(float(n_a[0]), float(n_a[1]), float(n_a[2])),
+                    center_anchor_xyz=(float(center_a[0]), float(center_a[1]), float(center_a[2])),
+                    area_m2=round(area_m2, 4),
+                    source_point_count=int(len(r_pts)),
+                    residual_rms_m=round(rms_m, 4),
+                    center_world_xyz=(float(center_w[0]), float(center_w[1]), float(center_w[2])),
                 )
             )
+
+            # Keep fine-detail residual points where planar approximation error exceeds tolerance
+            signed_dist = np.abs((r_pts - center_w) @ n_w)
+            res_mask = signed_dist > float(plane_residual_tol_m)
+            if np.any(res_mask):
+                res_pts_w = r_pts[res_mask]
+                res_pts_a = _to_anchor_local(res_pts_w, T_wa)
+                residuals.append(
+                    DetailPointResidual(
+                        residual_id=f"res_{pid}",
+                        parent_entity_id=pid,
+                        submap_id=submap_id,
+                        anchor_observation_id=anchor_obs_id,
+                        points_anchor=res_pts_a,
+                        mean_residual_m=round(float(signed_dist[res_mask].mean()), 4),
+                        source_observation_ids=used_obs,
+                    )
+                )
 
     # 1. Floor & ceiling patches (clustered by 0.25m Z bin + 2.0m XY connectivity)
     h_idx = np.where(horiz_mask)[0]
@@ -531,8 +580,12 @@ class HybridSceneStore:
 
         for patch in planar_patches:
             if patch.plane_kind == "floor":
-                v_w = patch.world_vertices(poses[patch.anchor_observation_id])
-                span_xy = v_w[:, :2].max(axis=0) - v_w[:, :2].min(axis=0)
+                T_wa_f = poses[patch.anchor_observation_id]
+                T_aw_f = invert(T_wa_f)
+                v_w = patch.world_vertices(T_wa_f)
+                ext_f, yaw_f_w = _compute_obb_xy(v_w)
+                dir_f_a = T_aw_f[:3, :3] @ np.array([math.cos(yaw_f_w), math.sin(yaw_f_w), 0.0])
+                yaw_f_a = math.atan2(float(dir_f_a[1]), float(dir_f_a[0]))
                 support_surfaces.append(
                     SupportSurfaceMeta(
                         surface_id=f"surf_{patch.plane_id}",
@@ -542,8 +595,10 @@ class HybridSceneStore:
                         anchor_observation_id=patch.anchor_observation_id,
                         center_anchor_xyz=patch.center_anchor_xyz,
                         normal_anchor=patch.normal_anchor,
-                        extent_xy_m=(round(float(span_xy[0]), 3), round(float(span_xy[1]), 3)),
+                        extent_xy_m=(round(float(ext_f[0]), 3), round(float(ext_f[1]), 3)),
                         center_world_xyz=patch.center_world_xyz,
+                        obb_yaw_anchor_rad=round(float(yaw_f_a), 4),
+                        obb_yaw_world_rad=round(float(yaw_f_w), 4),
                         traversable=True,
                         pose_revision=pose_revision,
                     )
@@ -677,6 +732,8 @@ class HybridSceneStore:
                         normal_anchor=(float(n_top_a[0]), float(n_top_a[1]), float(n_top_a[2])),
                         extent_xy_m=(round(float(extent_lwh[0]), 3), round(float(extent_lwh[1]), 3)),
                         center_world_xyz=(float(top_center_w[0]), float(top_center_w[1]), float(top_center_w[2])),
+                        obb_yaw_anchor_rad=round(float(yaw_a), 4),
+                        obb_yaw_world_rad=round(float(yaw_w), 4),
                         traversable=False,
                         pose_revision=pose_revision,
                     )
@@ -713,20 +770,26 @@ class HybridSceneStore:
                 )
             )
 
-        # Link supported objects to their supporting surfaces (furniture tops or floors)
+        # Link supported objects to their supporting surfaces using oriented OBB footprints
         edge_seq = 0
         for surf in support_surfaces:
             sx, sy, sz = surf.center_world_xyz
             hx = 0.5 * surf.extent_xy_m[0] + 0.10
             hy = 0.5 * surf.extent_xy_m[1] + 0.10
+            cy = math.cos(float(surf.obb_yaw_world_rad))
+            sy_ang = math.sin(float(surf.obb_yaw_world_rad))
             supported: list[str] = []
             for oid, o_pts, o_min_z in obj_world_boxes:
                 if oid == surf.parent_entity_id:
                     continue
                 oc = o_pts.mean(axis=0)
+                dx = float(oc[0]) - sx
+                dy = float(oc[1]) - sy
+                local_l = cy * dx + sy_ang * dy
+                local_w = -sy_ang * dx + cy * dy
                 if (
-                    abs(float(oc[0]) - sx) <= hx
-                    and abs(float(oc[1]) - sy) <= hy
+                    abs(local_l) <= hx
+                    and abs(local_w) <= hy
                     and (sz - 0.08) <= o_min_z <= (sz + 0.22)
                 ):
                     supported.append(oid)
@@ -764,6 +827,8 @@ class HybridSceneStore:
         pose_revision: int | None = None,
         hfov_deg: float = 90.0,
         camera_height_m: float = 0.88,
+        K: np.ndarray | Mapping[str, np.ndarray] | None = None,
+        T_body_cam_optical: np.ndarray | Mapping[str, np.ndarray] | None = None,
         convention: str = "robotics_zup",
         stride: int = 4,
         config: ObjectMeshConfig | None = None,
@@ -785,6 +850,8 @@ class HybridSceneStore:
         for row in obs_rows:
             oid = str(row["observation_id"])
             sid = str(row["submap_id"])
+            ext_ver = str(row.get("extrinsic_ver", "v1"))
+            meta = row.get("metadata") or {}
             T_wo, rev_used = ledger.resolve_observation_world_pose(
                 oid, pose_revision=pose_revision, as_of_ns=as_of_ns
             )
@@ -799,6 +866,25 @@ class HybridSceneStore:
                 dpath = root / dpath
             if not dpath.is_file():
                 continue
+
+            if isinstance(K, Mapping):
+                obs_K = K.get(oid) or K.get(ext_ver)
+            elif K is not None:
+                obs_K = K
+            elif meta.get("K") is not None:
+                obs_K = np.asarray(meta["K"], dtype=np.float64)
+            else:
+                obs_K = None
+
+            if isinstance(T_body_cam_optical, Mapping):
+                obs_T_bc = T_body_cam_optical.get(oid) or T_body_cam_optical.get(ext_ver)
+            elif T_body_cam_optical is not None:
+                obs_T_bc = T_body_cam_optical
+            elif meta.get("T_body_cam_optical") is not None:
+                obs_T_bc = np.asarray(meta["T_body_cam_optical"], dtype=np.float64)
+            else:
+                obs_T_bc = None
+
             depth_m = load_depth_16bit_png(
                 dpath, scale_m_per_unit=float(row.get("depth_scale_m_per_unit", 0.001))
             )
@@ -807,6 +893,8 @@ class HybridSceneStore:
                 T_wo,
                 hfov_deg=hfov_deg,
                 camera_height_m=camera_height_m,
+                K=obs_K,
+                T_body_cam_optical=obs_T_bc,
                 convention=convention,
                 stride=stride,
             )
@@ -917,6 +1005,11 @@ class HybridSceneStore:
                 c_a = np.asarray(surf.center_anchor_xyz, dtype=np.float64).reshape(1, 3)
                 c_w = _to_world(c_a, T_wa)[0]
                 surf.center_world_xyz = (float(c_w[0]), float(c_w[1]), float(c_w[2]))
+                dir_w = T_wa[:3, :3] @ np.array(
+                    [math.cos(float(surf.obb_yaw_anchor_rad)), math.sin(float(surf.obb_yaw_anchor_rad)), 0.0],
+                    dtype=np.float64,
+                )
+                surf.obb_yaw_world_rad = round(math.atan2(float(dir_w[1]), float(dir_w[0])), 4)
                 surf.pose_revision = rev
                 moved += 1
 
@@ -1161,7 +1254,18 @@ class HybridSceneStore:
                 }
             )
 
-        np.savez_compressed(out_dir / "hybrid_geometry.npz", **arrays)
+        fd, tmp_npz_name = tempfile.mkstemp(
+            dir=out_dir, prefix=".hybrid_geometry.", suffix=".tmp.npz"
+        )
+        os.close(fd)
+        tmp_npz = Path(tmp_npz_name)
+        try:
+            np.savez_compressed(tmp_npz, **arrays)
+            os.replace(tmp_npz, out_dir / "hybrid_geometry.npz")
+        except BaseException:
+            tmp_npz.unlink(missing_ok=True)
+            raise
+
         manifest = {
             "schema": HYBRID_STORE_SCHEMA,
             "pose_revision": self.pose_revision,
@@ -1248,6 +1352,8 @@ class HybridSceneStore:
                 normal_anchor=tuple(s["normal_anchor"]),
                 extent_xy_m=tuple(s["extent_xy_m"]),
                 center_world_xyz=tuple(s["center_world_xyz"]),
+                obb_yaw_anchor_rad=float(s.get("obb_yaw_anchor_rad", 0.0)),
+                obb_yaw_world_rad=float(s.get("obb_yaw_world_rad", 0.0)),
                 traversable=bool(s.get("traversable", False)),
                 supported_object_ids=tuple(s.get("supported_object_ids", ())),
                 pose_revision=int(s.get("pose_revision", 0)),

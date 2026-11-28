@@ -211,12 +211,14 @@ def backproject_depth_16bit_to_points(
         z_b = -(v - cy) * d / fy + float(camera_height_m)
         pts_body = np.column_stack([x_b, y_b, z_b])
     elif convention == "pinhole_optical":
+        if T_body_cam_optical is None:
+            raise ValueError(
+                "pinhole_optical convention requires explicit T_body_cam_optical "
+                "(pass np.eye(4) if T_world_body is already the camera optical pose)"
+            )
         pts_opt = np.column_stack([(u - cx) * d / fx, (v - cy) * d / fy, d])
-        if T_body_cam_optical is not None:
-            T_bc = validate_rigid_pose(T_body_cam_optical)
-            pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
-        else:
-            pts_body = pts_opt
+        T_bc = validate_rigid_pose(T_body_cam_optical)
+        pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
     else:
         raise ValueError(f"unsupported depth backprojection convention: {convention!r}")
 
@@ -427,7 +429,7 @@ class EpisodicTrajectoryEdge:
         delta_T = inv_a @ T_b
         dyaw = float(wrap_angle(math.atan2(float(delta_T[1, 0]), float(delta_T[0, 0]))))
         dt_ns = max(0, int(to_timestamp_ns) - int(from_timestamp_ns))
-        eid = edge_id or f"step:{visit_order:06d}:{from_observation_id}->{to_observation_id}"
+        eid = edge_id or f"edge:{from_observation_id}->{to_observation_id}"
         return cls(
             edge_id=eid,
             from_observation_id=from_observation_id,
@@ -836,7 +838,12 @@ class CausalMemoryLedger:
         obs_to = self._observations.get(to_observation_id)
         if obs_from is None or obs_to is None:
             raise ValueError("both from_observation_id and to_observation_id must exist")
-        order = len(self._trajectory_chain) if visit_order is None else int(visit_order)
+        resolved_edge_id = edge_id or f"edge:{from_observation_id}->{to_observation_id}"
+        if visit_order is None:
+            existing_edge = self._trajectory_chain.get(resolved_edge_id)
+            order = existing_edge.visit_order if existing_edge is not None else len(self._trajectory_chain)
+        else:
+            order = int(visit_order)
         edge = EpisodicTrajectoryEdge.from_poses(
             from_observation_id=from_observation_id,
             to_observation_id=to_observation_id,
@@ -846,7 +853,7 @@ class CausalMemoryLedger:
             T_world_from=T_world_from,
             T_world_to=T_world_to,
             submap_id=submap_id or obs_to.submap_id,
-            edge_id=edge_id,
+            edge_id=resolved_edge_id,
         )
         added = self.append_trajectory_step(edge)
         return edge, added
