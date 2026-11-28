@@ -1375,5 +1375,226 @@ class TestAstraRound2Fixes6Items(unittest.TestCase):
             self.assertEqual(row["event"], "waypoint_rejected")
 
 
+class TestAstraRound3Fixes3Items(unittest.TestCase):
+    def test_1_cross_publisher_post_check_race_rejected_at_consumer_for_timeout_and_resume(self) -> None:
+        # 1A) Timeout cancel raced by Publisher B advancing epoch between obs_timeout and submit_cancel
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_r3_timeout"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            tracker = NativeWaypointTracker(
+                {
+                    "slam_pose_source": "livo_post_vio",
+                    "speed_mps": 0.6,
+                    "motion_end_s": 200.0,
+                    "interactive_mailbox": str(mb),
+                }
+            )
+            sim_s = [10.0]
+
+            def _tick() -> None:
+                sim_s[0] += 0.05
+                now_w = time.perf_counter()
+                tracker.tick(
+                    current_sim_s=sim_s[0],
+                    odom_stamp_s=sim_s[0],
+                    position=[0.0, 0.0, 0.0],
+                    quat_wxyz=[1.0, 0.0, 0.0, 0.0],
+                    estimated_velocity=None,
+                    measured_yaw_rate=0.0,
+                    ready=True,
+                    now_wall=now_w,
+                    arrival_wall=now_w,
+                    frame_id="camera_init",
+                    child_frame_id="body",
+                    pose_source="livo_post_vio",
+                )
+
+            adapter = DynaNavAdapter(
+                run_dir, pose_source="livo_post_vio", tick_hook=_tick, poll_interval_s=0.005, step_timeout_s=0.08
+            )
+            self.addCleanup(adapter.close)
+            _tick()
+            p1 = adapter.submit_goto([5.0, 0.0, 0.0])
+            _tick()
+            self.assertEqual(tracker.active_waypoint["seq"], p1["seq"])
+
+            # Inject Publisher B's takeover right when adapter calls submit_cancel at timeout!
+            orig_submit_cancel = adapter.submit_cancel
+            raced = [False]
+
+            def _raced_timeout_cancel(**kwargs):
+                if not raced[0]:
+                    raced[0] = True
+                    # Publisher B submits epoch=2 preempt=True and tracker consumes it BEFORE adapter's cancel lands!
+                    waypoint_mailbox.submit(
+                        mb,
+                        action="goto",
+                        goal=[0.0, 4.0, 0.0],
+                        pose_source="livo_post_vio",
+                        extra={"preempt": True, "action_epoch": 2},
+                    )
+                    _tick()
+                return orig_submit_cancel(**kwargs)
+
+            adapter.submit_cancel = _raced_timeout_cancel  # type: ignore[method-assign]
+            res = adapter.wait_for_action_with_arbiter(p1)
+            self.assertEqual(res["status"], "superseded_by_concurrent_action")
+            self.assertFalse(res["confirmed"])
+            # Publisher B's waypoint MUST still be active and untouched!
+            self.assertIsNotNone(tracker.active_waypoint)
+            self.assertEqual(tracker.active_waypoint["goal_xyz_m"], [0.0, 4.0, 0.0])
+            self.assertEqual(tracker._action_epoch, 2)
+
+        # 1B) Relocalize-resume goto raced by Publisher B advancing epoch between obs_resume and submit_goto
+        with tempfile.TemporaryDirectory() as tmp2:
+            run_dir2 = Path(tmp2) / "run_r3_resume"
+            mb2 = waypoint_mailbox.mailbox_for(run_dir2)
+            tracker2 = NativeWaypointTracker(
+                {
+                    "slam_pose_source": "livo_post_vio",
+                    "speed_mps": 0.6,
+                    "motion_end_s": 200.0,
+                    "interactive_mailbox": str(mb2),
+                }
+            )
+            sim_s2 = [10.0]
+
+            def _tick2() -> None:
+                sim_s2[0] += 0.05
+                now_w = time.perf_counter()
+                tracker2.tick(
+                    current_sim_s=sim_s2[0],
+                    odom_stamp_s=sim_s2[0],
+                    position=[0.0, 0.0, 0.0],
+                    quat_wxyz=[1.0, 0.0, 0.0, 0.0],
+                    estimated_velocity=None,
+                    measured_yaw_rate=0.0,
+                    ready=True,
+                    now_wall=now_w,
+                    arrival_wall=now_w,
+                    frame_id="camera_init",
+                    child_frame_id="body",
+                    pose_source="livo_post_vio",
+                )
+
+            adapter2 = DynaNavAdapter(
+                run_dir2,
+                pose_source="livo_post_vio",
+                localization_health_provider=lambda _o: (
+                    LocalizationHealth(status="needs_active_loop", needs_active_loop=True)
+                    if tracker2.active_waypoint is not None
+                    else LocalizationHealth(status="healthy")
+                ),
+                tick_hook=_tick2,
+                poll_interval_s=0.005,
+                step_timeout_s=1.0,
+            )
+            self.addCleanup(adapter2.close)
+            _tick2()
+            p_init = adapter2.submit_goto([5.0, 0.0, 0.0])
+            _tick2()
+
+            orig_submit_goto2 = adapter2.submit_goto
+            injected_yaw_done = [False]
+            raced_resume = [False]
+
+            def _raced_resume_goto(goal_xyz, **kwargs):
+                if not raced_resume[0]:
+                    raced_resume[0] = True
+                    # Publisher B takes over with epoch=3 BEFORE resumed goto is submitted!
+                    waypoint_mailbox.submit(
+                        mb2,
+                        action="goto",
+                        goal=[0.0, 6.0, 0.0],
+                        pose_source="livo_post_vio",
+                        extra={"preempt": True, "action_epoch": 3},
+                    )
+                    _tick2()
+                return orig_submit_goto2(goal_xyz, **kwargs)
+
+            def _tick_with_yaw_complete() -> None:
+                _tick2()
+                if tracker2._action is not None and tracker2._action["kind"] == "yaw" and not injected_yaw_done[0]:
+                    injected_yaw_done[0] = True
+                    # Close yaw cleanly on tracker2 & emit yaw_complete receipt
+                    y_seq = tracker2._action["seq"]
+                    tracker2._action = None
+                    tracker2._receipt("yaw_complete", seq=y_seq, action="yaw", action_epoch=tracker2._action_epoch)
+                    adapter2.submit_goto = _raced_resume_goto  # type: ignore[method-assign]
+
+            adapter2.tick_hook = _tick_with_yaw_complete
+            res2 = adapter2.wait_for_action_with_arbiter(p_init)
+            self.assertEqual(res2["status"], "superseded_by_concurrent_action")
+            self.assertFalse(res2["confirmed"])
+            self.assertIsNotNone(tracker2.active_waypoint)
+            self.assertEqual(tracker2.active_waypoint["goal_xyz_m"], [0.0, 6.0, 0.0])
+            self.assertEqual(tracker2._action_epoch, 3)
+
+    def test_2_lagged_obs_seq_below_monitored_still_cancels_at_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_lagged"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            tracker = NativeWaypointTracker(
+                {
+                    "slam_pose_source": "livo_post_vio",
+                    "speed_mps": 0.6,
+                    "motion_end_s": 200.0,
+                    "interactive_mailbox": str(mb),
+                }
+            )
+            now_w = time.perf_counter()
+            tracker.tick(
+                10.0, 10.0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], None, 0.0, True,
+                now_w, now_w, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"
+            )
+            # Submit seq=1, then overwrite observation.json with lagged active_seq=1 while monitoring seq=2!
+            p1 = waypoint_mailbox.submit(mb, action="goto", goal=[3.0, 0.0, 0.0], pose_source="livo_post_vio", extra={"action_epoch": 1})
+            now_w = time.perf_counter()
+            tracker.tick(
+                10.05, 10.05, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], None, 0.0, True,
+                now_w, now_w, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"
+            )
+            adapter = DynaNavAdapter(run_dir, pose_source="livo_post_vio", poll_interval_s=0.005, step_timeout_s=0.05)
+            self.addCleanup(adapter.close)
+            p2 = adapter.submit_goto([4.0, 0.0, 0.0])  # seq=2, action_epoch=2 (not yet ticked -> obs still shows active_seq=1 < 2!)
+            adapter.tick_hook = None
+            res = adapter.wait_for_action_with_arbiter(p2)
+            # Wait for tracker to consume both p2 and timeout cancel!
+            now_w = time.perf_counter()
+            tracker.tick(
+                10.1, 10.1, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], None, 0.0, True,
+                now_w, now_w, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"
+            )
+            self.assertEqual(res["status"], "timeout")
+            self.assertIsNone(tracker.active_waypoint)
+            self.assertEqual(len(tracker._pending), 0)
+
+    def test_3_unindexed_rgb_does_not_fallback_to_mtime_when_index_expected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_dir = Path(tmp) / "interactive_frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            img1 = frames_dir / "rgb_000001.png"
+            img2 = frames_dir / "rgb_000002.png"
+            img1.write_bytes(b"\x89PNG\r\n\x1a\n1")
+            img2.write_bytes(b"\x89PNG\r\n\x1a\n2")
+            # index.jsonl only contains rgb_000001.png; rgb_000002.png has NOT landed in index yet!
+            idx_path = frames_dir / "index.jsonl"
+            idx_path.write_text(
+                json.dumps({"frame": 1, "source_time_s": 19.5, "path": str(img1)}) + "\n",
+                encoding="utf-8",
+            )
+            sim_frame = {"latest": str(img2), "index": str(idx_path)}
+            rgb_live, cap = DynaNavAdapter._resolve_sim_frame_for_fork(sim_frame, {"sim_s": 20.0})
+            self.assertIsNone(rgb_live)
+            self.assertIsNone(cap)
+
+            # Once index.jsonl has matching non-future record for rgb_000002.png, rgb_live is admitted!
+            with idx_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"frame": 2, "source_time_s": 19.9, "path": str(img2)}) + "\n")
+            rgb_ok, cap_ok = DynaNavAdapter._resolve_sim_frame_for_fork(sim_frame, {"sim_s": 20.0})
+            self.assertEqual(rgb_ok, str(img2))
+            self.assertIsNotNone(cap_ok)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -464,41 +464,47 @@ class DynaNavAdapter:
         return False
 
     @staticmethod
-    def _resolve_sim_frame_capture_time_s(
+    def _resolve_sim_frame_for_fork(
         sim_frame: dict[str, Any] | None,
         obs: dict[str, Any] | None,
         *,
         max_future_skew_s: float = 0.05,
-    ) -> float | None:
+    ) -> tuple[str | None, float | None]:
         if not isinstance(sim_frame, dict):
-            return None
+            return None, None
+        raw_path = sim_frame.get("latest") or sim_frame.get("rgb_path")
+        resolved_rgb = raw_path if isinstance(raw_path, str) and raw_path.strip() else None
+        if resolved_rgb is None:
+            return None, None
+
         explicit_mono = sim_frame.get("captured_monotonic_s")
         if isinstance(explicit_mono, (int, float)) and not isinstance(explicit_mono, bool):
             val = float(explicit_mono)
             if math.isfinite(val):
-                return val
+                if val > time.monotonic() + max_future_skew_s:
+                    return None, val
+                return resolved_rgb, val
 
-        raw_path = sim_frame.get("latest") or sim_frame.get("rgb_path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            return None
+        idx_path_raw = sim_frame.get("index")
+        has_index = isinstance(idx_path_raw, str) and bool(idx_path_raw.strip())
+        obs_sim_s = obs.get("sim_s") if isinstance(obs, dict) else None
+        has_obs_sim_s = (
+            isinstance(obs_sim_s, (int, float))
+            and not isinstance(obs_sim_s, bool)
+            and math.isfinite(float(obs_sim_s))
+        )
+        require_index_match = has_index or (has_obs_sim_s and "index" in sim_frame)
 
         deltas: list[float] = []
         try:
-            st = Path(raw_path).stat()
+            st = Path(resolved_rgb).stat()
             deltas.append(time.time() - float(st.st_mtime))
         except OSError:
             pass
 
-        idx_path_raw = sim_frame.get("index")
-        obs_sim_s = obs.get("sim_s") if isinstance(obs, dict) else None
-        if (
-            isinstance(idx_path_raw, str)
-            and idx_path_raw.strip()
-            and isinstance(obs_sim_s, (int, float))
-            and not isinstance(obs_sim_s, bool)
-            and math.isfinite(float(obs_sim_s))
-        ):
-            idx_path = Path(idx_path_raw)
+        matched_index_stamp: float | None = None
+        if has_index and has_obs_sim_s:
+            idx_path = Path(str(idx_path_raw))
             if idx_path.is_file():
                 try:
                     lines = idx_path.read_text(encoding="utf-8").splitlines()
@@ -514,20 +520,39 @@ class DynaNavAdapter:
                     if not isinstance(rec, dict):
                         continue
                     rec_path = rec.get("path") or rec.get("rgb_path")
-                    if rec_path and Path(str(rec_path)).name != Path(raw_path).name:
+                    if rec_path and Path(str(rec_path)).name != Path(resolved_rgb).name:
                         continue
                     stamp = rec.get("source_time_s", rec.get("stamp_s"))
                     if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(float(stamp)):
-                        deltas.append(float(obs_sim_s) - float(stamp))
+                        matched_index_stamp = float(stamp)
+                        deltas.append(float(obs_sim_s) - matched_index_stamp)
                     break
 
+        if require_index_match and matched_index_stamp is None:
+            # Index record has not landed yet (or obs.sim_s unavailable): withhold rgb_live
+            # rather than falling back to st_mtime and risking a future RGB leak.
+            return None, None
+
         if not deltas:
-            return None
+            return None, None
         # Never clamp future frame deltas (< -max_future_skew_s) to 0.0: preserve future offset
         # so downstream capture-time gates reject future evidence leakage.
         if any(d < -max_future_skew_s for d in deltas):
-            return time.monotonic() - min(deltas)
-        return time.monotonic() - max(0.0, max(deltas))
+            return None, time.monotonic() - min(deltas)
+        return resolved_rgb, time.monotonic() - max(0.0, max(deltas))
+
+    @classmethod
+    def _resolve_sim_frame_capture_time_s(
+        cls,
+        sim_frame: dict[str, Any] | None,
+        obs: dict[str, Any] | None,
+        *,
+        max_future_skew_s: float = 0.05,
+    ) -> float | None:
+        _, capture_time = cls._resolve_sim_frame_for_fork(
+            sim_frame, obs, max_future_skew_s=max_future_skew_s
+        )
+        return capture_time
 
     def _build_task_segment(
         self,
@@ -638,15 +663,30 @@ class DynaNavAdapter:
                             obs_resume, expected_seq=int(yaw_res.get("seq") or active_seq), expected_epoch=expected_epoch
                         ):
                             return _superseded_result(obs_resume, "concurrent_takeover_before_resume")
-                        resumed_payload = self.submit_goto(
-                            saved_goto_goal, reverse=saved_goto_reverse, obs=obs_resume
-                        )
+                        try:
+                            resumed_payload = self.submit_goto(
+                                saved_goto_goal,
+                                reverse=saved_goto_reverse,
+                                action_epoch=expected_epoch,
+                                obs=obs_resume,
+                            )
+                        except ValueError as exc:
+                            if "stale_action_epoch" in str(exc):
+                                return _superseded_result(obs_resume, "concurrent_takeover_before_resume")
+                            raise
                         resumed_receipt = self._wait_control_receipt(
                             cursor,
                             int(resumed_payload["seq"]),
                             {"waypoint_accepted"},
                             since_index=since_idx,
                         )
+                        if (
+                            resumed_receipt is not None
+                            and resumed_receipt.get("reason") == "stale_action_epoch"
+                        ):
+                            return _superseded_result(
+                                self.read_observation(), "concurrent_takeover_before_resume"
+                            )
                         if (
                             resumed_receipt is not None
                             and resumed_receipt.get("event") == "waypoint_accepted"
@@ -732,17 +772,7 @@ class DynaNavAdapter:
                 health=health,
             )
             sim_frame = waypoint_mailbox.latest_sim_frame(self.mailbox.parent)
-            rgb_live = (
-                (sim_frame.get("latest") or sim_frame.get("rgb_path"))
-                if isinstance(sim_frame, dict)
-                else None
-            )
-            fork_capture_time_s = self._resolve_sim_frame_capture_time_s(sim_frame, obs)
-            if (
-                fork_capture_time_s is not None
-                and fork_capture_time_s > time.monotonic() + 0.05
-            ):
-                rgb_live = None
+            rgb_live, fork_capture_time_s = self._resolve_sim_frame_for_fork(sim_frame, obs)
             fork_payload = {
                 "observation_summary": obs or {},
                 "candidates": live_cands,
@@ -817,6 +847,8 @@ class DynaNavAdapter:
                     and preempt_receipt.get("event") == "waypoint_accepted"
                 )
                 if not confirmed:
+                    if preempt_receipt is not None and preempt_receipt.get("reason") == "stale_action_epoch":
+                        return _superseded_result(self.read_observation(), ev.reason)
                     pos_cur, yaw_cur = self._extract_pose(self.read_observation())
                     is_terminal = (
                         preempt_receipt is not None and preempt_receipt.get("event") == "terminal"
@@ -889,6 +921,8 @@ class DynaNavAdapter:
                     since_index=since_idx,
                 )
                 if yaw_receipt is None or yaw_receipt.get("event") != "yaw_accepted":
+                    if yaw_receipt is not None and yaw_receipt.get("reason") == "stale_action_epoch":
+                        return _superseded_result(self.read_observation(), ev.reason)
                     pos_cur, yaw_cur = self._extract_pose(self.read_observation())
                     is_terminal = (
                         yaw_receipt is not None and yaw_receipt.get("event") == "terminal"
@@ -918,15 +952,10 @@ class DynaNavAdapter:
                 continue
 
             if ev.action in ("cancel", "wake_main_agent"):
-                cancel_epoch = (
-                    ev.action_epoch
-                    if ev.action == "cancel"
-                    else max(self._action_epoch + 1, ev.action_epoch)
-                )
                 since_idx = len(cursor.receipts)
                 try:
                     cancel_payload = self.submit_cancel(
-                        reason=ev.reason, action_epoch=cancel_epoch, obs=obs_dispatch
+                        reason=ev.reason, action_epoch=expected_epoch, obs=obs_dispatch
                     )
                 except ValueError as exc:
                     if "stale_action_epoch" in str(exc):
@@ -938,6 +967,8 @@ class DynaNavAdapter:
                     {"cancel_accepted"},
                     since_index=since_idx,
                 )
+                if cancel_receipt is not None and cancel_receipt.get("reason") == "stale_action_epoch":
+                    return _superseded_result(self.read_observation(), ev.reason)
                 confirmed = (
                     cancel_receipt is not None
                     and cancel_receipt.get("event") == "cancel_accepted"
@@ -984,14 +1015,12 @@ class DynaNavAdapter:
             obs_timeout, expected_seq=monitored_seq_timeout, expected_epoch=expected_epoch
         ):
             return _superseded_result(obs_timeout, "concurrent_takeover_at_timeout")
-        wps_to = obs_timeout.get("waypoints") if isinstance(obs_timeout, dict) and isinstance(obs_timeout.get("waypoints"), dict) else {}
-        obs_seq_to = wps_to.get("active_seq")
-        if isinstance(obs_seq_to, int) and not isinstance(obs_seq_to, bool) and obs_seq_to != monitored_seq_timeout:
-            return _superseded_result(obs_timeout, "concurrent_takeover_at_timeout")
 
         since_idx = len(cursor.receipts)
         try:
-            cancel_payload = self.submit_cancel(reason="step_timeout", obs=obs_timeout)
+            cancel_payload = self.submit_cancel(
+                reason="step_timeout", action_epoch=expected_epoch, obs=obs_timeout
+            )
         except ValueError as exc:
             if "stale_action_epoch" in str(exc):
                 return _superseded_result(obs_timeout, "concurrent_takeover_at_timeout")
@@ -1002,6 +1031,8 @@ class DynaNavAdapter:
             {"cancel_accepted"},
             since_index=since_idx,
         )
+        if cancel_receipt is not None and cancel_receipt.get("reason") == "stale_action_epoch":
+            return _superseded_result(self.read_observation(), "concurrent_takeover_at_timeout")
         out = waypoint_mailbox.timeout_result(active_seq, self.step_timeout_s, str(run_id))
         out["confirmed"] = (
             cancel_receipt is not None and cancel_receipt.get("event") == "cancel_accepted"
