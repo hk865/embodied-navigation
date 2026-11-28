@@ -124,6 +124,7 @@ class AppearanceEntry:
     entity_id: str = ""
     source_label: str = ""
     crop_id: str = ""
+    entity_learned_ns: int = 0
 
 
 class AppearanceMatrixIndex:
@@ -145,6 +146,7 @@ class AppearanceMatrixIndex:
         self._matrix_cache: np.ndarray | None = None
         self._matrix_dim: int | None = None
         self.recompute_count: int = 0
+        self.last_rebound_count: int = 0
 
     @property
     def size(self) -> int:
@@ -162,6 +164,7 @@ class AppearanceMatrixIndex:
         entity_id: str = "",
         source_label: str = "",
         crop_id: str = "",
+        entity_learned_ns: int = 0,
         contains_world_coords: bool = False,
     ) -> bool:
         """Registers an appearance vector. Returns True if newly added."""
@@ -192,6 +195,7 @@ class AppearanceMatrixIndex:
             entity_id=entity_id,
             source_label=source_label,
             crop_id=crop_id,
+            entity_learned_ns=int(entity_learned_ns),
         )
         self._entries[appearance_key] = entry
         self._ordered_keys.append(appearance_key)
@@ -210,19 +214,30 @@ class AppearanceMatrixIndex:
         entity_by_appearance_key: dict[str, str] | None = None,
         entity_by_crop: dict[tuple[str, str], str] | None = None,
     ) -> int:
-        """Incrementally indexes appearance vectors from ledger without recompute."""
+        """Incrementally indexes & re-binds appearance vectors without recompute."""
         added = 0
+        rebound = 0
         # Query causal prefix from ledger so future vectors are never ingested prematurely.
         prefix = ledger.query_prefix(as_of_ns=as_of_ns)
         obs_instances: dict[str, set[str]] = {}
+        obs_instance_ns: dict[tuple[str, str], int] = {}
         app_map: dict[str, str] = {}
+        app_link_ns: dict[str, int] = {}
         crop_map: dict[tuple[str, str], str] = {}
+        crop_link_ns: dict[tuple[str, str], int] = {}
         for inst in prefix.get("instances", ()):
             if isinstance(inst, InstanceObservationLink):
                 inst_nid = f"inst:{inst.instance_id}"
                 obs_instances.setdefault(inst.observation_id, set()).add(inst_nid)
+                obs_instance_ns[(inst.observation_id, inst_nid)] = max(
+                    obs_instance_ns.get((inst.observation_id, inst_nid), 0),
+                    int(inst.learned_ns),
+                )
                 if inst.appearance_key:
                     app_map[inst.appearance_key] = inst_nid
+                    app_link_ns[inst.appearance_key] = max(
+                        app_link_ns.get(inst.appearance_key, 0), int(inst.learned_ns)
+                    )
             elif isinstance(inst, dict):
                 iid = str(inst.get("instance_id", ""))
                 if not iid:
@@ -232,12 +247,21 @@ class AppearanceMatrixIndex:
                     obs_instances.setdefault(str(oid), set()).add(inst_nid)
                 for h in inst.get("history", ()):
                     h_oid = str(h.get("observation_id", ""))
+                    h_ns = int(h.get("learned_ns", 0))
+                    obs_instance_ns[(h_oid, inst_nid)] = max(
+                        obs_instance_ns.get((h_oid, inst_nid), 0), h_ns
+                    )
                     h_app = h.get("appearance_key")
                     if h_app:
-                        app_map[str(h_app)] = inst_nid
-                        if "::" in str(h_app):
-                            _, c_id = str(h_app).split("::", 1)
+                        h_app_s = str(h_app)
+                        app_map[h_app_s] = inst_nid
+                        app_link_ns[h_app_s] = max(app_link_ns.get(h_app_s, 0), h_ns)
+                        if "::" in h_app_s:
+                            _, c_id = h_app_s.split("::", 1)
                             crop_map[(h_oid, c_id)] = inst_nid
+                            crop_link_ns[(h_oid, c_id)] = max(
+                                crop_link_ns.get((h_oid, c_id), 0), h_ns
+                            )
 
         # Unambiguous fallback: only bind observation -> entity when obs has 1 instance.
         obs_to_instance: dict[str, str] = {
@@ -253,22 +277,54 @@ class AppearanceMatrixIndex:
             crop_map.update(entity_by_crop)
 
         for app_key in prefix.get("appearance_keys", ()):
-            if app_key in self._entries:
-                continue
             rec = ledger._appearance_index.get(app_key)
             if rec is None:
                 continue
             if as_of_ns is not None and int(rec.produced_ns) > int(as_of_ns):
                 continue
-            resolved_entity = (
-                app_map.get(rec.appearance_key)
-                or (
-                    crop_map.get((rec.observation_id, rec.crop_id))
-                    if rec.crop_id
-                    else None
+            resolved_entity = ""
+            resolved_link_ns = 0
+            if rec.appearance_key in app_map:
+                resolved_entity = app_map[rec.appearance_key]
+                resolved_link_ns = app_link_ns.get(rec.appearance_key, 0)
+            elif rec.crop_id and (rec.observation_id, rec.crop_id) in crop_map:
+                resolved_entity = crop_map[(rec.observation_id, rec.crop_id)]
+                resolved_link_ns = crop_link_ns.get((rec.observation_id, rec.crop_id), 0)
+            elif rec.observation_id in obs_to_instance:
+                resolved_entity = obs_to_instance[rec.observation_id]
+                resolved_link_ns = obs_instance_ns.get(
+                    (rec.observation_id, resolved_entity), 0
                 )
-                or obs_to_instance.get(rec.observation_id, "")
-            )
+
+            existing = self._entries.get(app_key)
+            if existing is not None:
+                # Re-bind entity attribution without recomputing visual vector.
+                if resolved_entity and (
+                    existing.entity_id != resolved_entity
+                    or existing.entity_learned_ns != resolved_link_ns
+                ):
+                    if existing.entity_id and existing.entity_id in self._entity_to_keys:
+                        keys_list = self._entity_to_keys[existing.entity_id]
+                        if app_key in keys_list:
+                            keys_list.remove(app_key)
+                    self._entries[app_key] = AppearanceEntry(
+                        appearance_key=existing.appearance_key,
+                        observation_id=existing.observation_id,
+                        frame_id=existing.frame_id,
+                        feature_model_ver=existing.feature_model_ver,
+                        produced_ns=existing.produced_ns,
+                        vector=existing.vector,
+                        entity_id=resolved_entity,
+                        source_label=existing.source_label,
+                        crop_id=existing.crop_id,
+                        entity_learned_ns=int(resolved_link_ns),
+                    )
+                    ent_keys = self._entity_to_keys.setdefault(resolved_entity, [])
+                    if app_key not in ent_keys:
+                        ent_keys.append(app_key)
+                    rebound += 1
+                continue
+
             if self.add_entry(
                 appearance_key=rec.appearance_key,
                 observation_id=rec.observation_id,
@@ -279,8 +335,10 @@ class AppearanceMatrixIndex:
                 entity_id=resolved_entity,
                 source_label=rec.source_label,
                 crop_id=rec.crop_id,
+                entity_learned_ns=resolved_link_ns,
             ):
                 added += 1
+        self.last_rebound_count = rebound
         return added
 
     def _ensure_matrix(self) -> np.ndarray | None:
@@ -360,6 +418,7 @@ class SubmapLocalVoxelIndex:
         self._entities: dict[str, _VoxelEntityState] = {}
         self._entity_history: dict[str, list[_VoxelEntityState]] = {}
         self._entity_voxel: dict[str, tuple[str, tuple[int, int, int]]] = {}
+        self._entity_all_voxels: dict[str, set[tuple[str, tuple[int, int, int]]]] = {}
         self._buckets: dict[str, dict[tuple[int, int, int], set[str]]] = {}
         self._submap_max_radius: dict[str, float] = {}
         self.rigid_loop_update_count: int = 0
@@ -452,22 +511,28 @@ class SubmapLocalVoxelIndex:
             self._submap_max_radius.get(submap_id, 0.0), r_ent
         )
 
-        # Keep bucket index synced to the latest state for O(1) lookup, plus retain older buckets if p shifted.
-        voxel = self._quantize(p)
-        if entity_id in self._entity_voxel:
-            old_submap, old_voxel = self._entity_voxel[entity_id]
-            # Only remove old voxel if latest state replaces it and no historical state shares it.
-            if not any(
-                s.submap_id == old_submap and self._quantize(s.p_submap) == old_voxel
-                for s in hist[:-1]
-            ):
-                bucket = self._buckets.get(old_submap, {}).get(old_voxel)
-                if bucket is not None:
-                    bucket.discard(entity_id)
+        # Sync ALL historical + latest bucket memberships without corrupting latest state
+        # if an older state is re-inserted after a newer one.
+        desired_voxels = {
+            (s.submap_id, self._quantize(s.p_submap)) for s in hist
+        }
+        prev_voxels = self._entity_all_voxels.get(entity_id, set())
+        for old_submap, old_voxel in prev_voxels - desired_voxels:
+            bucket = self._buckets.get(old_submap, {}).get(old_voxel)
+            if bucket is not None:
+                bucket.discard(entity_id)
+        for new_submap, new_voxel in desired_voxels - prev_voxels:
+            self._buckets.setdefault(new_submap, {}).setdefault(new_voxel, set()).add(
+                entity_id
+            )
+        self._entity_all_voxels[entity_id] = desired_voxels
 
-        self._entities[entity_id] = hist[-1]
-        self._entity_voxel[entity_id] = (submap_id, voxel)
-        self._buckets.setdefault(submap_id, {}).setdefault(voxel, set()).add(entity_id)
+        latest = hist[-1]
+        self._entities[entity_id] = latest
+        self._entity_voxel[entity_id] = (
+            latest.submap_id,
+            self._quantize(latest.p_submap),
+        )
 
     def _resolve_entity_state(
         self, entity_id: str, *, as_of_ns: int | None = None
@@ -487,15 +552,23 @@ class SubmapLocalVoxelIndex:
 
     def on_loop_closure(
         self,
-        submap_poses: dict[str, tuple[int, np.ndarray]],
+        submap_poses: dict[str, tuple[int, np.ndarray] | tuple[int, np.ndarray, int]],
         *,
         non_rigid_local_updates: dict[str, tuple[str, Sequence[float] | np.ndarray]] | None = None,
-        published_ns: int = 0,
+        published_ns: int | None = None,
     ) -> int:
-        """O(1)-per-submap pose update; only re-buckets explicitly deformed entities."""
-        for submap_id, (rev, T_world_submap) in submap_poses.items():
+        """O(1)-per-submap pose update preserving each submap's own ``published_ns``."""
+        for submap_id, entry in submap_poses.items():
+            if len(entry) >= 3:
+                rev, T_world_submap, entry_pub_ns = int(entry[0]), entry[1], int(entry[2])
+            else:
+                rev, T_world_submap = int(entry[0]), entry[1]
+                existing_pub = (
+                    self._submap_pose_history.get(submap_id, {}).get(rev, (0, None))[0]
+                )
+                entry_pub_ns = int(published_ns) if published_ns is not None else int(existing_pub)
             self.set_submap_pose(
-                submap_id, T_world_submap, pose_revision=int(rev), published_ns=published_ns
+                submap_id, T_world_submap, pose_revision=rev, published_ns=entry_pub_ns
             )
             self.rigid_loop_update_count += 1
 
@@ -542,6 +615,7 @@ class SubmapLocalVoxelIndex:
         *,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
+        allowed_entity_ids: set[str] | None = None,
     ) -> list[tuple[str, float, int]]:
         """Finds entities within radius_m in world coordinates via submap-local buckets.
 
@@ -572,6 +646,8 @@ class SubmapLocalVoxelIndex:
                             if eid in seen_in_submap:
                                 continue
                             seen_in_submap.add(eid)
+                            if allowed_entity_ids is not None and eid not in allowed_entity_ids:
+                                continue
                             st = self._resolve_entity_state(eid, as_of_ns=as_of_ns)
                             if st is None or st.submap_id != submap_id:
                                 continue
@@ -971,6 +1047,7 @@ class GraphEdge:
     valid: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
     stale_since_ns: int | None = None
+    distance_gated: bool = False
 
     def is_stale_at(self, as_of_ns: int | None = None) -> bool:
         if self.stale and self.stale_since_ns is None:
@@ -1036,18 +1113,20 @@ class SpatioTemporalMemoryGraph:
             T_copy,
         )
 
-    def resolve_submap_pose(
+    def resolve_submap_pose_with_meta(
         self,
         submap_id: str,
         *,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
-    ) -> np.ndarray | None:
+    ) -> tuple[np.ndarray, int, int] | None:
+        """Returns ``(T_world_submap, resolved_rev, published_ns)`` under causal prefix."""
         hist = self._submap_pose_history.get(submap_id)
         if not hist:
             return None
         best_rev = -1
         best_T: np.ndarray | None = None
+        best_pub_ns = 0
         for rev, (pub_ns, T_ws) in hist.items():
             if pose_revision is not None and rev > int(pose_revision):
                 continue
@@ -1056,7 +1135,46 @@ class SpatioTemporalMemoryGraph:
             if rev >= best_rev:
                 best_rev = rev
                 best_T = T_ws
-        return best_T
+                best_pub_ns = int(pub_ns)
+        if best_T is None:
+            return None
+        return best_T, best_rev, best_pub_ns
+
+    def resolve_submap_pose(
+        self,
+        submap_id: str,
+        *,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
+    ) -> np.ndarray | None:
+        resolved = self.resolve_submap_pose_with_meta(
+            submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
+        )
+        return resolved[0] if resolved is not None else None
+
+    def resolve_node_world_xyz_with_meta(
+        self,
+        node: GraphNode,
+        *,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
+    ) -> tuple[np.ndarray | None, NodeStateSnapshot | None, int, int]:
+        """Returns ``(world_xyz, snapshot, resolved_pose_rev, pose_published_ns)``."""
+        snap = node.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision)
+        if snap is None:
+            return None, None, 0, 0
+        resolved_pose = self.resolve_submap_pose_with_meta(
+            snap.submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
+        )
+        if resolved_pose is not None and snap.p_submap is not None:
+            T_ws, r_rev, pub_ns = resolved_pose
+            return _transform_point(T_ws, snap.p_submap), snap, r_rev, pub_ns
+        return (
+            (snap.world_xyz.copy() if snap.world_xyz is not None else None),
+            snap,
+            snap.pose_revision,
+            snap.ts_ns,
+        )
 
     def resolve_node_world_xyz(
         self,
@@ -1065,15 +1183,10 @@ class SpatioTemporalMemoryGraph:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> tuple[np.ndarray | None, NodeStateSnapshot | None]:
-        snap = node.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        if snap is None:
-            return None, None
-        T_ws = self.resolve_submap_pose(
-            snap.submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
+        world_xyz, snap, _, _ = self.resolve_node_world_xyz_with_meta(
+            node, as_of_ns=as_of_ns, pose_revision=pose_revision
         )
-        if T_ws is not None and snap.p_submap is not None:
-            return _transform_point(T_ws, snap.p_submap), snap
-        return (snap.world_xyz.copy() if snap.world_xyz is not None else None), snap
+        return world_xyz, snap
 
     def is_edge_valid_at(
         self,
@@ -1088,6 +1201,8 @@ class SpatioTemporalMemoryGraph:
         if as_of_ns is not None and edge.learned_ns > int(as_of_ns):
             return False
         if pose_revision is not None and edge.pose_revision > int(pose_revision):
+            return False
+        if not edge.valid and not edge.distance_gated:
             return False
         if edge.edge_kind == EDGE_TOPO_ADJACENCY:
             src = self._nodes.get(edge.src_id)
@@ -1108,7 +1223,7 @@ class SpatioTemporalMemoryGraph:
                     if max_topo_distance_m is not None
                     else self._max_topo_distance_m
                 )
-                return float(np.linalg.norm(src_xyz - dst_xyz)) <= limit
+                return bool((edge.valid or edge.distance_gated) and (float(np.linalg.norm(src_xyz - dst_xyz)) <= limit))
         return bool(edge.valid)
 
     def upsert_node(self, node: GraphNode) -> None:
@@ -1170,14 +1285,21 @@ class SpatioTemporalMemoryGraph:
         if edge.src_id not in self._nodes or edge.dst_id not in self._nodes:
             raise KeyError(f"Missing endpoint node for edge {edge.src_id!r} -> {edge.dst_id!r}")
 
-        is_new = edge.edge_id not in self._edges
-        self._edges[edge.edge_id] = edge
-        if is_new:
+        prev_edge = self._edges.get(edge.edge_id)
+        is_new = prev_edge is None
+        if prev_edge is not None and prev_edge.src_id != edge.src_id:
+            old_adj = self._adj.get(prev_edge.src_id, [])
+            if edge.edge_id in old_adj:
+                old_adj.remove(edge.edge_id)
             self._adj.setdefault(edge.src_id, []).append(edge.edge_id)
+        elif is_new:
+            self._adj.setdefault(edge.src_id, []).append(edge.edge_id)
+        self._edges[edge.edge_id] = edge
 
         if bidirectional and edge.dst_id != edge.src_id:
             rev_id = f"{edge.edge_id}::rev"
-            rev_is_new = rev_id not in self._edges
+            prev_rev = self._edges.get(rev_id)
+            rev_is_new = prev_rev is None
             rev_edge = GraphEdge(
                 edge_id=rev_id,
                 src_id=edge.dst_id,
@@ -1191,10 +1313,16 @@ class SpatioTemporalMemoryGraph:
                 valid=edge.valid,
                 metadata=dict(edge.metadata),
                 stale_since_ns=edge.stale_since_ns,
+                distance_gated=edge.distance_gated,
             )
-            self._edges[rev_id] = rev_edge
-            if rev_is_new:
+            if prev_rev is not None and prev_rev.src_id != edge.dst_id:
+                old_rev_adj = self._adj.get(prev_rev.src_id, [])
+                if rev_id in old_rev_adj:
+                    old_rev_adj.remove(rev_id)
                 self._adj.setdefault(edge.dst_id, []).append(rev_id)
+            elif rev_is_new:
+                self._adj.setdefault(edge.dst_id, []).append(rev_id)
+            self._edges[rev_id] = rev_edge
 
     def mark_edge_stale(self, edge_id: str, *, stale_since_ns: int | None = None) -> bool:
         """Marks an edge (and its reverse edge if present) stale at ``stale_since_ns``."""
@@ -1223,19 +1351,28 @@ class SpatioTemporalMemoryGraph:
 
     def on_loop_closure(
         self,
-        submap_poses: dict[str, tuple[int, np.ndarray]],
+        submap_poses: dict[str, tuple[int, np.ndarray] | tuple[int, np.ndarray, int]],
         *,
         pose_revision: int,
         max_topo_distance_m: float = 15.0,
-        published_ns: int = 0,
+        published_ns: int | None = None,
     ) -> int:
         """Incrementally updates spatial caches & validates cross-submap topo edges.
 
         Guaranteed 0 recomputation of ``appearance_cross_view`` and
-        ``odometry_temporal`` edges, while keeping historical pose revisions intact.
+        ``odometry_temporal`` edges, while keeping historical pose revisions and
+        each submap's own ``published_ns`` intact.
         """
-        for sid, (rev, T_ws) in submap_poses.items():
-            self.set_submap_pose(sid, T_ws, pose_revision=int(rev), published_ns=published_ns)
+        for sid, entry in submap_poses.items():
+            if len(entry) >= 3:
+                rev, T_ws, entry_pub_ns = int(entry[0]), entry[1], int(entry[2])
+            else:
+                rev, T_ws = int(entry[0]), entry[1]
+                existing_pub = (
+                    self._submap_pose_history.get(sid, {}).get(rev, (0, None))[0]
+                )
+                entry_pub_ns = int(published_ns) if published_ns is not None else int(existing_pub)
+            self.set_submap_pose(sid, T_ws, pose_revision=rev, published_ns=entry_pub_ns)
 
         for node in self._nodes.values():
             pose_entry = submap_poses.get(node.submap_id)
@@ -1246,6 +1383,8 @@ class SpatioTemporalMemoryGraph:
         for edge in self._edges.values():
             if edge.edge_kind != EDGE_TOPO_ADJACENCY:
                 continue
+            if not edge.distance_gated and not edge.valid:
+                continue
             src = self._nodes.get(edge.src_id)
             dst = self._nodes.get(edge.dst_id)
             if src is None or dst is None:
@@ -1253,7 +1392,8 @@ class SpatioTemporalMemoryGraph:
             if src.world_xyz is not None and dst.world_xyz is not None:
                 dist = float(np.linalg.norm(src.world_xyz - dst.world_xyz))
                 edge.distance_m = dist
-                edge.valid = dist <= float(max_topo_distance_m)
+                if edge.distance_gated:
+                    edge.valid = dist <= float(max_topo_distance_m)
                 if not edge.edge_id.endswith("::rev"):
                     revalidated += 1
         self.topo_revalidated_count += revalidated
@@ -1415,6 +1555,7 @@ class TreeGraphRetriever:
         self._app_key_to_entity: dict[str, str] = {}
         self._crop_to_entity: dict[tuple[str, str], str] = {}
         self._submap_poses: dict[str, tuple[int, np.ndarray]] = {}
+        self._submap_pose_pub_ns: dict[str, int] = {}
 
     def sync_from_sources(
         self,
@@ -1453,21 +1594,20 @@ class TreeGraphRetriever:
                     sid, T_hist, pose_revision=r_val, published_ns=p_ns
                 )
 
-        # Resolve effective submap pose map (revision, 4x4 matrix) per submap.
+        # Resolve effective submap pose map (revision, 4x4 matrix) preserving per-submap published_ns.
         max_rev = self._last_pose_revision
-        max_pub_ns = 0
         updated_submaps: dict[str, tuple[int, np.ndarray]] = {}
-        changed_loop_submaps: dict[str, tuple[int, np.ndarray]] = {}
+        changed_loop_submaps: dict[str, tuple[int, np.ndarray, int]] = {}
         for sid, srev in submap_poses_raw.items():
             rev_val = int(srev["pose_revision"])
             pub_ns = int(srev.get("published_ns", 0))
             T_ws = np.asarray(srev["T_world_submap"], dtype=np.float64).reshape(4, 4).copy()
             max_rev = max(max_rev, rev_val)
-            max_pub_ns = max(max_pub_ns, pub_ns)
             updated_submaps[sid] = (rev_val, T_ws)
+            self._submap_pose_pub_ns[sid] = pub_ns
             prev_rev = self._submap_revs.get(sid)
             if prev_rev is not None and rev_val > prev_rev:
-                changed_loop_submaps[sid] = (rev_val, T_ws)
+                changed_loop_submaps[sid] = (rev_val, T_ws, pub_ns)
             self._submap_revs[sid] = max(prev_rev if prev_rev is not None else -1, rev_val)
             self.voxel_index.set_submap_pose(
                 sid, T_ws, pose_revision=rev_val, published_ns=pub_ns
@@ -1712,7 +1852,7 @@ class TreeGraphRetriever:
         )
 
         # Edge Type 3: Cross-view appearance association edges across observations.
-        if added_apps > 0:
+        if added_apps > 0 or self.appearance_index.last_rebound_count > 0:
             self._build_appearance_cross_view_edges(
                 as_of_ns=as_of_ns, min_similarity=appearance_edge_threshold
             )
@@ -1765,13 +1905,15 @@ class TreeGraphRetriever:
                 if as_of_ns is None or p_ns <= int(as_of_ns):
                     self.graph.mark_edge_stale(f"prior_edge:{pid}", stale_since_ns=p_ns)
 
-        # Trigger per-submap loop-closure spatial reprojection whenever any submap rev upgrades.
+        # Trigger per-submap loop-closure spatial reprojection preserving per-submap published_ns.
         if changed_loop_submaps:
-            self.voxel_index.on_loop_closure(
-                changed_loop_submaps, published_ns=max_pub_ns
-            )
+            self.voxel_index.on_loop_closure(changed_loop_submaps, published_ns=None)
+            graph_submap_updates = {
+                sid: (rev, T_ws, self._submap_pose_pub_ns.get(sid, 0))
+                for sid, (rev, T_ws) in self._submap_poses.items()
+            }
             self.graph.on_loop_closure(
-                self._submap_poses, pose_revision=max_rev, published_ns=max_pub_ns
+                graph_submap_updates, pose_revision=max_rev, published_ns=None
             )
         if max_rev > self._last_pose_revision:
             self._last_pose_revision = max_rev
@@ -1928,6 +2070,7 @@ class TreeGraphRetriever:
                         distance_m=dist_m,
                         valid=is_valid,
                         metadata={"relation": str(edge.relation)},
+                        distance_gated=True,
                     ),
                     bidirectional=True,
                 )
@@ -1962,10 +2105,21 @@ class TreeGraphRetriever:
                 dst_nid = ej.entity_id or f"obs:{ej.observation_id}"
                 if dst_nid not in self.graph._nodes or dst_nid == src_nid:
                     continue
+                learned_ns = max(
+                    ei.produced_ns,
+                    ej.produced_ns,
+                    ei.entity_learned_ns,
+                    ej.entity_learned_ns,
+                )
                 edge_id = f"app:{ei.appearance_key}<->{ej.appearance_key}"
-                if edge_id in self.graph._edges:
+                existing_edge = self.graph._edges.get(edge_id)
+                if (
+                    existing_edge is not None
+                    and existing_edge.src_id == src_nid
+                    and existing_edge.dst_id == dst_nid
+                    and existing_edge.learned_ns == learned_ns
+                ):
                     continue
-                learned_ns = max(ei.produced_ns, ej.produced_ns)
                 self.graph.add_edge(
                     GraphEdge(
                         edge_id=edge_id,
@@ -2078,12 +2232,16 @@ class TreeGraphRetriever:
                 seed_evidence_ns[nid] = max(seed_evidence_ns.get(nid, 0), int(snap.ts_ns))
 
         voxel_dist_by_node: dict[str, float] = {}
+        voxel_allowed = (
+            pruned_set if (not prune_res.fallback_triggered and pruned_set) else None
+        )
         if query_world_xyz is not None:
             for eid, dist_m, v_learned_ns in self.voxel_index.query_radius(
                 query_world_xyz,
                 radius_m=4.5,
                 as_of_ns=as_of_ns,
                 pose_revision=pose_revision,
+                allowed_entity_ids=voxel_allowed,
             ):
                 voxel_dist_by_node[eid] = dist_m
                 prox = math.exp(-0.35 * dist_m)
@@ -2102,23 +2260,25 @@ class TreeGraphRetriever:
         # 4. Feature construction & same-room reranking (strict causal filtering on edges).
         feature_list: list[RerankCandidateFeatures] = []
         candidate_meta: dict[
-            str, tuple[GraphNode, NodeStateSnapshot, np.ndarray | None, DiffusionHit, int]
+            str, tuple[GraphNode, NodeStateSnapshot, np.ndarray | None, DiffusionHit, int, int]
         ] = {}
 
         for nid, hit in diffused.items():
             gnode = self.graph._nodes.get(nid)
             if gnode is None or gnode.node_kind not in ("instance", "observation"):
                 continue
-            world_xyz_arr, snap = self.graph.resolve_node_world_xyz(
-                gnode, as_of_ns=as_of_ns, pose_revision=pose_revision
+            world_xyz_arr, snap, resolved_pose_rev, pose_pub_ns = (
+                self.graph.resolve_node_world_xyz_with_meta(
+                    gnode, as_of_ns=as_of_ns, pose_revision=pose_revision
+                )
             )
             if snap is None:
                 continue
             if (
-                pruned_set
+                not prune_res.fallback_triggered
+                and pruned_set
                 and nid in self.tree._nodes
                 and nid not in pruned_set
-                and nid not in voxel_dist_by_node
                 and hit.hop == 0
             ):
                 continue
@@ -2132,7 +2292,9 @@ class TreeGraphRetriever:
                 else 0.0
             )
             topo_bonus = 0.0
-            cand_evidence_ns = max(int(hit.evidence_ns), int(snap.ts_ns))
+            cand_evidence_ns = max(
+                int(hit.evidence_ns), int(snap.ts_ns), int(pose_pub_ns)
+            )
             for eid in self.graph._adj.get(nid, ()):
                 edge = self.graph._edges[eid]
                 if not self.graph.is_edge_valid_at(
@@ -2186,15 +2348,29 @@ class TreeGraphRetriever:
                 view_quality_score=float(snap.view_quality_score),
             )
             feature_list.append(feat)
-            candidate_meta[nid] = (gnode, snap, world_xyz_arr, hit, cand_evidence_ns)
+            candidate_meta[nid] = (
+                gnode,
+                snap,
+                world_xyz_arr,
+                hit,
+                cand_evidence_ns,
+                resolved_pose_rev,
+            )
 
         reranked = self.reranker.rerank(feature_list)
         feat_by_id = {f.candidate_id: f for f in feature_list}
 
-        scored_entries: list[tuple[float, float, str, RetrievalCandidate, int]] = []
+        scored_entries: list[tuple[float, float, str, RetrievalCandidate, int, int]] = []
         for feat_obj, rerank_score in reranked:
             feat_id = feat_obj.candidate_id
-            gnode, snap, world_xyz_arr, hit, cand_evidence_ns = candidate_meta[feat_id]
+            (
+                gnode,
+                snap,
+                world_xyz_arr,
+                hit,
+                cand_evidence_ns,
+                resolved_pose_rev,
+            ) = candidate_meta[feat_id]
             wxyz = (
                 (float(world_xyz_arr[0]), float(world_xyz_arr[1]), float(world_xyz_arr[2]))
                 if world_xyz_arr is not None
@@ -2215,29 +2391,38 @@ class TreeGraphRetriever:
                 description=snap.description,
             )
             scored_entries.append(
-                (float(combined_score), float(rerank_score), gnode.node_id, cand, cand_evidence_ns)
+                (
+                    float(combined_score),
+                    float(rerank_score),
+                    gnode.node_id,
+                    cand,
+                    cand_evidence_ns,
+                    resolved_pose_rev,
+                )
             )
 
         scored_entries.sort(key=lambda item: (-item[0], -item[1], item[2]))
         top_entries = scored_entries[: int(top_k)]
         candidates = [item[3] for item in top_entries]
         emitted: list[SceneDelta] = []
-        effective_rev = int(
-            pose_revision if pose_revision is not None else max(0, self._last_pose_revision)
-        )
 
-        for _, _, _, cand, cand_evidence_ns in top_entries:
+        for _, _, _, cand, cand_evidence_ns, resolved_pose_rev in top_entries:
             if emit_deltas and cand.observation_id:
                 obs_rec = self._obs_by_id.get(cand.observation_id)
                 obs_ts = int(obs_rec["timestamp_ns"]) if obs_rec is not None else int(cand_evidence_ns)
                 delta_learned = max(obs_ts, int(cand_evidence_ns))
+                delta_rev = (
+                    int(pose_revision)
+                    if pose_revision is not None
+                    else int(resolved_pose_rev)
+                )
                 emitted.append(
                     self.delta_stream.emit(
                         delta_kind="target_candidate",
                         entity_id=cand.entity_id,
                         label=cand.label,
                         observation_id=cand.observation_id,
-                        pose_revision=effective_rev,
+                        pose_revision=delta_rev,
                         timestamp_ns=obs_ts,
                         learned_ns=delta_learned,
                         confidence=min(1.0, max(0.0, cand.score)),

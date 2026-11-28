@@ -1078,6 +1078,113 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
             th.join()
         self.assertEqual(errors, [])
 
+    def test_per_submap_pub_ns_voxel_replay_valid_false_delta_pub_ns_rebind_and_voxel_prune(self) -> None:
+        # 1) Voxel out-of-order replay: B(t=500) then A(t=100) must NOT corrupt latest B!
+        vox = SubmapLocalVoxelIndex(voxel_size_m=0.5)
+        vox.set_submap_pose("s0", _se3_translation(0.0, 0.0, 0.0), pose_revision=1, published_ns=10)
+        vox.upsert_entity(entity_id="mover", submap_id="s0", p_submap=(10.0, 0.0, 0.0), learned_ns=500)
+        vox.upsert_entity(entity_id="mover", submap_id="s0", p_submap=(1.0, 0.0, 0.0), learned_ns=100)
+        self.assertEqual([h[0] for h in vox.query_radius((10.0, 0.0, 0.0), 0.6, as_of_ns=600)], ["mover"])
+        self.assertEqual([h[0] for h in vox.query_radius((1.0, 0.0, 0.0), 0.6, as_of_ns=200)], ["mover"])
+        self.assertEqual(vox._entity_voxel["mover"], ("s0", (20, 0, 0)))
+
+        # 2) is_edge_valid_at honors explicit valid=False even when endpoints are co-located,
+        #    and preserves retrospective rev=1 invalidity after rev=2 loop closure!
+        g = SpatioTemporalMemoryGraph(max_topo_distance_m=15.0)
+        g.set_submap_pose("s0", _se3_translation(0.0, 0.0, 0.0), pose_revision=1, published_ns=10)
+        g.set_submap_pose("s1", _se3_translation(20.0, 0.0, 0.0), pose_revision=1, published_ns=20)
+        g.upsert_node(GraphNode("a", "instance", "a", "s0", created_ns=50, p_submap=np.zeros(3), world_xyz=np.zeros(3)))
+        g.upsert_node(GraphNode("b", "instance", "b", "s0", created_ns=50, p_submap=np.zeros(3), world_xyz=np.zeros(3)))
+        g.upsert_node(GraphNode("c", "instance", "c", "s1", created_ns=50, p_submap=np.zeros(3), world_xyz=np.array([20.0, 0.0, 0.0])))
+        manual_false = GraphEdge("e_manual", "a", "b", EDGE_TOPO_ADJACENCY, weight=0.9, valid=False, distance_gated=False)
+        cross_skel = GraphEdge("e_cross", "a", "c", EDGE_TOPO_ADJACENCY, weight=0.9, valid=False, distance_gated=True)
+        g.add_edge(manual_false)
+        g.add_edge(cross_skel)
+        g.on_loop_closure({"s1": (2, _se3_translation(1.0, 0.0, 0.0), 500)}, pose_revision=2)
+        self.assertFalse(g.is_edge_valid_at(manual_false))
+        self.assertFalse(g.is_edge_valid_at(cross_skel, as_of_ns=100, pose_revision=1))
+        self.assertTrue(g.is_edge_valid_at(cross_skel, as_of_ns=600, pose_revision=2))
+
+        # 3) Per-submap published_ns preservation + SceneDelta learned_ns >= pose published_ns
+        #    + appearance-before-link incremental rebinding + tree pruning constraining voxel recall
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s0", 1, _se3_translation(0.0, 0.0, 0.0), published_ns=10)
+        ledger.publish_submap_pose("s1", 1, _se3_translation(10.0, 0.0, 0.0), published_ns=20)
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_kit", 100, "1", "s0",
+                T_submap_obs=_se3_translation(0.0, 0.0, 0.0),
+                metadata={"room_label": "kitchen", "floor_label": "floor_1"},
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_hal", 150, "2", "s0",
+                T_submap_obs=_se3_translation(0.5, 0.0, 0.0),
+                metadata={"room_label": "hallway", "floor_label": "floor_1"},
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_off", 200, "3", "s1",
+                T_submap_obs=_se3_translation(0.0, 0.0, 0.0),
+                metadata={"room_label": "office", "floor_label": "floor_1"},
+            )
+        )
+        # Attach appearance vectors FIRST before InstanceObservationLinks exist
+        ledger.attach_appearance_embedding("obs_kit", "1", "siglip_v1", (1.0, 0.0, 0.0), produced_ns=210)
+        ledger.attach_appearance_embedding("obs_off", "3", "siglip_v1", (0.99, 0.1, 0.0), produced_ns=220)
+
+        retriever = TreeGraphRetriever()
+        retriever.sync_from_sources(ledger, as_of_ns=250, pose_revision=1)
+        self.assertEqual(retriever.appearance_index._entries["obs_kit"].entity_id, "")
+
+        # Now attach InstanceObservationLinks later (t=600) and loop-close s1 at t=700
+        ledger.attach_instance_observation(
+            InstanceObservationLink("lnk_k", "cup_k", "obs_kit", "1", 100, 600, (0.2, 0.0, 0.0), (0.2, 0.2, 0.2), "cup", 0.9, "siglip_v1")
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink("lnk_h", "vase_h", "obs_hal", "2", 150, 605, (0.0, 0.0, 0.0), (0.2, 0.2, 0.2), "vase", 0.9, "siglip_v1")
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink("lnk_o", "cup_o", "obs_off", "3", 200, 610, (0.0, 0.0, 0.0), (0.2, 0.2, 0.2), "cup", 0.9, "siglip_v1")
+        )
+        ledger.publish_submap_pose("s1", 2, _se3_translation(3.0, 0.0, 0.0), published_ns=700)
+        retriever.sync_from_sources(ledger, as_of_ns=750, pose_revision=2)
+
+        # Fix 1: s0's own published_ns=10 must NOT be overwritten by s1's max_pub_ns=700
+        self.assertIsNotNone(retriever.graph.resolve_submap_pose("s0", as_of_ns=100, pose_revision=1))
+        self.assertIsNotNone(retriever.voxel_index.resolve_submap_pose("s0", as_of_ns=100, pose_revision=1))
+
+        # Fix 5: appearance entries re-bound to inst:cup_k / inst:cup_o without vector recompute,
+        #        and cross-view edge learned_ns reflects link learned_ns (610)
+        self.assertEqual(retriever.appearance_index.recompute_count, 0)
+        self.assertEqual(retriever.appearance_index._entries["obs_kit"].entity_id, "inst:cup_k")
+        app_edges = retriever.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
+        self.assertTrue(any(e.src_id == "inst:cup_k" and e.dst_id == "inst:cup_o" and e.learned_ns == 610 for e in app_edges))
+
+        # Fix 6: Tree pruning to kitchen constrains query_world_xyz voxel recall (must NOT leak hallway vase_h!)
+        res_kit_vox = retriever.retrieve(
+            "cup",
+            query_world_xyz=(0.4, 0.0, 0.0),
+            region_hints=("kitchen",),
+            max_hops=0,
+            as_of_ns=750,
+            pose_revision=2,
+        )
+        self.assertNotIn("inst:vase_h", [c.entity_id for c in res_kit_vox.candidates])
+
+        # Fix 4: Post-loop SceneDelta emitted with as_of_ns=None carries loop pose published_ns >= 700
+        res_off = retriever.retrieve(
+            "cup",
+            region_hints=("office",),
+            as_of_ns=None,
+            emit_deltas=True,
+        )
+        cup_o_deltas = [d for d in res_off.emitted_deltas if d.entity_id == "inst:cup_o"]
+        self.assertEqual(len(cup_o_deltas), 1)
+        self.assertGreaterEqual(cup_o_deltas[0].learned_ns, 700)
+
 
 if __name__ == "__main__":
     unittest.main()
