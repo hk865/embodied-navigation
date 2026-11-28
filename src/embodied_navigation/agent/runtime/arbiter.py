@@ -127,8 +127,15 @@ class DynamicOccupancy:
             raise ValueError("confidence must be in [0, 1]")
         object.__setattr__(self, "confidence", conf)
 
-    def is_fresh(self, now_s: float) -> bool:
-        return self.valid_until_s is None or float(now_s) <= self.valid_until_s
+    def is_fresh(self, now_s: float, *, max_future_skew_s: float = 0.05) -> bool:
+        now = float(now_s)
+        if not math.isfinite(now):
+            return False
+        if self.state_time_s > now + max_future_skew_s:
+            return False
+        if self.last_measured_time_s > now + max_future_skew_s:
+            return False
+        return self.valid_until_s is None or now <= self.valid_until_s
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -384,6 +391,7 @@ class ActiveTaskSegment:
     near_junction: bool = False
     semantic_ambiguity: bool = False
     junction_key: str | None = None
+    frame_id: str = "map"
     available_candidates: tuple[dict[str, Any], ...] = ()
 
 
@@ -397,6 +405,26 @@ class ArbiterDecision:
     record_in_main_context: bool = False
     fork_reason: str = ""
     context_summary: str = ""
+
+
+_BODY_LOCAL_FRAMES = frozenset({"body", "base", "base_link"})
+
+
+def _point_to_segment_dist_2d(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    norm2 = dx * dx + dy * dy
+    if norm2 <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / norm2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
 class EventDrivenTaskArbiter:
@@ -420,6 +448,7 @@ class EventDrivenTaskArbiter:
         fork_cooldown_s: float = 2.0,
         spin_cooldown_s: float = 10.0,
         default_event_ttl_s: float = 5.0,
+        max_fork_in_flight_s: float = 1.5,
         auto_preempt_on_block: bool = True,
     ) -> None:
         self.fork_runner = fork_runner
@@ -436,14 +465,19 @@ class EventDrivenTaskArbiter:
         self.default_event_ttl_s = max(
             0.1, _finite_float(default_event_ttl_s, "default_event_ttl_s")
         )
+        self.max_fork_in_flight_s = max(
+            0.1, _finite_float(max_fork_in_flight_s, "max_fork_in_flight_s")
+        )
         self.auto_preempt_on_block = bool(auto_preempt_on_block)
 
         self._frame_seq = 0
         self._fork_in_flight = False
         self._fork_in_flight_epoch: int | None = None
+        self._fork_submitted_at_s: float | None = None
         self._last_fork_time_s: float | None = None
         self._last_spin_time_s: float | None = None
         self._forked_keys: set[tuple[int, str]] = set()
+        self._fork_state_by_frame: dict[int, tuple[str, bool | None]] = {}
         self._metrics: dict[str, int] = {
             "evaluations": 0,
             "fork_triggers": 0,
@@ -482,6 +516,10 @@ class EventDrivenTaskArbiter:
         segment: ActiveTaskSegment,
         blocked_tracks: Sequence[DynamicOccupancy],
     ) -> tuple[str, tuple[float, float, float]] | None:
+        seg_frame = segment.frame_id.strip()
+        if any(tr.frame_id.strip() != seg_frame for tr in blocked_tracks):
+            # Never auto-preempt across mismatched coordinate frames; fall back to cancel.
+            return None
         default_z = segment.robot_xyz_m[2] if segment.robot_xyz_m is not None else 0.0
         for cand in segment.available_candidates:
             if not isinstance(cand, dict) or cand.get("blacklisted"):
@@ -494,10 +532,24 @@ class EventDrivenTaskArbiter:
                 continue
             if segment.goal_xyz_m is not None and math.dist(goal[:2], segment.goal_xyz_m[:2]) < 0.4:
                 continue
-            near_blocked = any(
-                math.dist(goal[:2], tr.position_xyz_m[:2]) < 0.8 for tr in blocked_tracks
-            )
-            if not near_blocked:
+            blocked_path = False
+            for tr in blocked_tracks:
+                if math.dist(goal[:2], tr.position_xyz_m[:2]) < 0.8:
+                    blocked_path = True
+                    break
+                if segment.robot_xyz_m is not None:
+                    corridor_d = _point_to_segment_dist_2d(
+                        tr.position_xyz_m[0],
+                        tr.position_xyz_m[1],
+                        segment.robot_xyz_m[0],
+                        segment.robot_xyz_m[1],
+                        goal[0],
+                        goal[1],
+                    )
+                    if corridor_d < 0.8:
+                        blocked_path = True
+                        break
+            if not blocked_path:
                 return cid.strip(), goal
         return None
 
@@ -556,9 +608,25 @@ class EventDrivenTaskArbiter:
             return None
         verdict = self.fork_runner.poll_latest()
         if verdict is None:
+            if self._fork_in_flight:
+                runner_busy = getattr(self.fork_runner, "has_pending_or_active", None)
+                timed_out = (
+                    self._fork_submitted_at_s is not None
+                    and (now_s - self._fork_submitted_at_s) > self.max_fork_in_flight_s
+                )
+                if runner_busy is False or timed_out:
+                    self._fork_in_flight = False
+                    self._fork_in_flight_epoch = None
+                    self._fork_submitted_at_s = None
             return None
         self._fork_in_flight = False
         self._fork_in_flight_epoch = None
+        self._fork_submitted_at_s = None
+        submitted_state = (
+            self._fork_state_by_frame.pop(verdict.frame_seq, None)
+            if verdict.frame_seq is not None
+            else None
+        )
         if verdict.action_epoch is not None and verdict.action_epoch < segment.action_epoch:
             return None
 
@@ -622,11 +690,16 @@ class EventDrivenTaskArbiter:
             )
 
         # STOP or CANCEL from a mid-run fork always translates to recoverable cancel,
-        # while honoring the safe-brake suppression gate for false STOP verdicts.
+        # while honoring the safe-brake suppression gate aligned to submission frame_seq.
+        v_phase, v_tc_safe = (
+            submitted_state
+            if submitted_state is not None
+            else (segment.phase, segment.turning_circle_safe)
+        )
         if (
             verdict.act == "STOP"
-            and segment.phase in ("brake", "idle")
-            and segment.turning_circle_safe is True
+            and v_phase in ("brake", "idle")
+            and v_tc_safe is True
         ):
             self._metrics["ephemeral_cont_count"] += 1
             return self._make_decision(
@@ -656,8 +729,10 @@ class EventDrivenTaskArbiter:
             if delta.label.strip().lower() != segment.target_label.strip().lower():
                 return False
         if delta.goal_xyz_m is not None and segment.goal_xyz_m is not None:
-            if math.dist(delta.goal_xyz_m[:2], segment.goal_xyz_m[:2]) <= 1.2:
-                return True
+            return (
+                math.dist(delta.goal_xyz_m[:2], segment.goal_xyz_m[:2]) <= 1.2
+                and abs(delta.goal_xyz_m[2] - segment.goal_xyz_m[2]) <= 1.5
+            )
         return bool(delta.label and segment.target_label)
 
     def evaluate(
@@ -678,12 +753,11 @@ class EventDrivenTaskArbiter:
         if self._fork_in_flight and self._fork_in_flight_epoch != segment.action_epoch:
             self._fork_in_flight = False
             self._fork_in_flight_epoch = None
+            self._fork_submitted_at_s = None
 
         fork_decision = self._consume_pending_fork(segment, cur_now)
-        if fork_decision is not None and fork_decision.task_event.action != "continue":
-            return fork_decision
 
-        # 1) LocalizationHealth from Mainline 3
+        # 1) LocalizationHealth from Mainline 3 (always checked before any Fork PREEMPT/yaw)
         if localization_health is not None:
             if localization_health.status in ("degraded_vio", "degraded_lidar"):
                 self._metrics["health_interventions"] += 1
@@ -738,6 +812,7 @@ class EventDrivenTaskArbiter:
 
         # 2) DynamicOccupancy from Mainline 3 (no independent geometric hazard small model)
         fresh_blocks: list[DynamicOccupancy] = []
+        seg_frame = segment.frame_id.strip()
         for occ in dynamic_occupancies:
             if not occ.is_fresh(cur_now):
                 continue
@@ -746,8 +821,12 @@ class EventDrivenTaskArbiter:
             # First-frame unknown foreground is NOT blindly cleared, and only interrupts
             # if it explicitly blocks the corridor within dynamic_block_distance_m.
             dist = occ.min_distance_m
-            if dist is None and segment.robot_xyz_m is not None:
-                dist = math.dist(occ.position_xyz_m[:2], segment.robot_xyz_m[:2])
+            if dist is None:
+                occ_frame = occ.frame_id.strip()
+                if occ_frame == seg_frame and segment.robot_xyz_m is not None:
+                    dist = math.dist(occ.position_xyz_m[:2], segment.robot_xyz_m[:2])
+                elif occ_frame.lower() in _BODY_LOCAL_FRAMES:
+                    dist = math.hypot(occ.position_xyz_m[0], occ.position_xyz_m[1])
             close_block = dist is not None and dist <= self.dynamic_block_distance_m
             if (occ.occupancy == "occupied" and (occ.blocking_corridor or close_block)) or (
                 occ.occupancy == "unknown" and occ.blocking_corridor and close_block
@@ -880,6 +959,10 @@ class EventDrivenTaskArbiter:
                 fork_context_key = f"place:{delta.region_id or delta.observation_id}"
                 fork_reason = f"junction_or_place:{delta.kind}"
 
+        # Safety gates & hard SceneDeltas passed; now apply any non-continue Fork verdict.
+        if fork_decision is not None and fork_decision.task_event.action != "continue":
+            return fork_decision
+
         # 4) On-demand lightweight Fork ONLY near junctions or on semantic ambiguity
         need_fork = bool(segment.near_junction or segment.semantic_ambiguity or delta_junction or delta_ambiguous)
         if need_fork:
@@ -896,15 +979,10 @@ class EventDrivenTaskArbiter:
                 or (cur_now - self._last_fork_time_s) >= self.fork_cooldown_s
             )
             if not self._fork_in_flight and dedup_token not in self._forked_keys and cooldown_ok:
-                self._frame_seq += 1
-                self._last_fork_time_s = cur_now
-                self._forked_keys.add(dedup_token)
-                if len(self._forked_keys) > 256:
-                    self._forked_keys = set(list(self._forked_keys)[-128:])
-                self._metrics["fork_triggers"] += 1
+                next_seq = self._frame_seq + 1
                 if self.fork_runner is not None and fork_payload is not None:
                     submit_kwargs: dict[str, Any] = {
-                        "frame_seq": self._frame_seq,
+                        "frame_seq": next_seq,
                         "action_epoch": segment.action_epoch,
                     }
                     if fork_capture_time_s is not None:
@@ -912,9 +990,33 @@ class EventDrivenTaskArbiter:
                     elif now_s is None:
                         submit_kwargs["capture_time_s"] = cur_now
                     submitted = self.fork_runner.submit(fork_payload, **submit_kwargs)
-                    if submitted:
-                        self._fork_in_flight = True
-                        self._fork_in_flight_epoch = segment.action_epoch
+                    if not submitted:
+                        return self._make_decision(
+                            segment,
+                            action="continue",
+                            reason="fork_submit_rejected",
+                            now_s=cur_now,
+                            triggered_by="arbiter",
+                            should_fork=False,
+                            wake_main_agent=False,
+                            record_in_main_context=False,
+                        )
+                    self._fork_in_flight = True
+                    self._fork_in_flight_epoch = segment.action_epoch
+                    self._fork_submitted_at_s = cur_now
+                self._frame_seq = next_seq
+                self._last_fork_time_s = cur_now
+                self._forked_keys.add(dedup_token)
+                if len(self._forked_keys) > 256:
+                    self._forked_keys = set(list(self._forked_keys)[-128:])
+                self._fork_state_by_frame[next_seq] = (
+                    segment.phase,
+                    segment.turning_circle_safe,
+                )
+                if len(self._fork_state_by_frame) > 64:
+                    oldest_seq = min(self._fork_state_by_frame)
+                    self._fork_state_by_frame.pop(oldest_seq, None)
+                self._metrics["fork_triggers"] += 1
                 return self._make_decision(
                     segment,
                     action="fork_query",

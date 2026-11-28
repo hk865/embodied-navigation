@@ -655,5 +655,529 @@ class TestDynaNavAdapterClosedLoop(unittest.TestCase):
             self.assertEqual(tracker.terminal_reason, "interactive_stop")
 
 
+class TestAstraAuditFixes12Items(unittest.TestCase):
+    def test_1_fork_in_flight_resets_after_max_age_expiry(self) -> None:
+        clock = _FakeClock(100.0)
+        release = threading.Event()
+
+        def eval_fn(payload: dict) -> SentinelVerdict:
+            if payload.get("idx") == 1:
+                release.wait(timeout=2.0)
+            return SentinelVerdict(act="CONT", reason="ok", latency_ms=10.0)
+
+        runner = AsyncDecisionRunner(
+            eval_fn,
+            stale_policy="completed_watermark",
+            max_verdict_age_s=1.2,
+            clock_fn=clock,
+        )
+        self.addCleanup(release.set)
+        self.addCleanup(runner.shutdown)
+
+        arbiter = EventDrivenTaskArbiter(fork_runner=runner, fork_cooldown_s=0.5)
+        seg_a = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, near_junction=True, junction_key="junc_A"
+        )
+        d1 = arbiter.evaluate(seg_a, fork_payload={"idx": 1}, now_s=100.0)
+        self.assertTrue(d1.should_fork)
+
+        # Expire Fork 1 (> 1.2 s) so poll_latest returns None; runner finishes idle.
+        clock.advance(1.5)
+        release.set()
+        deadline = time.perf_counter() + 1.5
+        while runner.calls < 1 and time.perf_counter() < deadline:
+            time.sleep(0.005)
+        self.assertFalse(runner.has_pending_or_active)
+
+        # Next junction in same action_epoch MUST NOT deadlock!
+        seg_b = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, near_junction=True, junction_key="junc_B"
+        )
+        d2 = arbiter.evaluate(seg_b, fork_payload={"idx": 2}, now_s=101.5)
+        self.assertEqual(d2.task_event.action, "fork_query")
+        self.assertTrue(d2.should_fork)
+        self.assertEqual(arbiter.metrics()["fork_triggers"], 2)
+
+    def test_2_safety_gates_override_fork_preempt_and_yaw(self) -> None:
+        verdicts = [
+            SentinelVerdict(act="PREEMPT", target_id="F2", reason="branch", frame_seq=1, action_epoch=1),
+            SentinelVerdict(act="SPIN", reason="loop", frame_seq=2, action_epoch=1),
+        ]
+
+        class _StubRunner:
+            has_pending_or_active = False
+
+            def submit(self, payload, **kwargs):
+                return True
+
+            def poll_latest(self):
+                return verdicts.pop(0) if verdicts else None
+
+        arbiter = EventDrivenTaskArbiter(fork_runner=_StubRunner())
+        seg = ActiveTaskSegment(
+            run_id="r1",
+            action_epoch=1,
+            active_seq=1,
+            robot_xyz_m=(0.0, 0.0, 0.0),
+            available_candidates=({"id": "F2", "xy": [2.0, 0.0], "z": 0.0},),
+        )
+        # Dynamic obstacle blocks corridor while Fork says PREEMPT -> DynamicOccupancy must win!
+        occ = DynamicOccupancy(
+            track_id="ped_1",
+            frame_id="map",
+            position_xyz_m=(1.0, 0.0, 0.0),
+            min_distance_m=1.0,
+            blocking_corridor=True,
+            occupancy="occupied",
+        )
+        d1 = arbiter.evaluate(seg, dynamic_occupancies=[occ], now_s=10.0)
+        self.assertEqual(d1.task_event.triggered_by, "dynamic_occupancy")
+
+        # Degraded VIO while Fork says SPIN -> LocalizationHealth cancel must win!
+        d2 = arbiter.evaluate(
+            seg,
+            localization_health=LocalizationHealth(status="degraded_vio", evidence_reason="drift"),
+            now_s=11.0,
+        )
+        self.assertEqual(d2.task_event.action, "cancel")
+        self.assertEqual(d2.task_event.triggered_by, "localization_health")
+
+    def test_3_and_4_concurrent_epoch_race_deadline_and_unconfirmed_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_race"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            mb.mkdir(parents=True, exist_ok=True)
+            # Concurrent publisher already took seq=99, epoch=5!
+            (mb / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0.0, 0.0, 0.0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 99, "current_epoch": 5, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter = DynaNavAdapter(
+                run_dir,
+                pose_source="livo_post_vio",
+                localization_health_provider=lambda _obs: LocalizationHealth(status="degraded_vio"),
+                poll_interval_s=0.005,
+                step_timeout_s=0.3,
+            )
+            self.addCleanup(adapter.close)
+
+            res_race = adapter.wait_for_action_with_arbiter(
+                {"seq": 1, "action": "goto", "goal_xyz_m": [3.0, 0.0, 0.0], "run_id": adapter.run_id}
+            )
+            self.assertEqual(res_race["status"], "superseded_by_concurrent_action")
+            self.assertFalse(res_race["confirmed"])
+            # Must NOT have written a cancel request into the inbox!
+            inbox = mb / "waypoint-inbox"
+            self.assertFalse(inbox.exists() and any(inbox.iterdir()))
+
+        # Unconfirmed cancel (no tracker running -> timeout) MUST report confirmed=False, not cancel_accepted!
+        with tempfile.TemporaryDirectory() as tmp2:
+            run_dir2 = Path(tmp2) / "run_unconf"
+            mb2 = waypoint_mailbox.mailbox_for(run_dir2)
+            mb2.mkdir(parents=True, exist_ok=True)
+            (mb2 / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0.0, 0.0, 0.0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 1, "current_epoch": 1, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Overwrite _wait_control_receipt timeout by shrinking step_timeout_s & mocking short wait
+            adapter2 = DynaNavAdapter(
+                run_dir2,
+                pose_source="livo_post_vio",
+                arbiter=EventDrivenTaskArbiter(default_event_ttl_s=2.0),
+                localization_health_provider=lambda _obs: LocalizationHealth(status="degraded_vio"),
+                poll_interval_s=0.005,
+                step_timeout_s=0.3,
+            )
+            self.addCleanup(adapter2.close)
+            orig_wait = adapter2._wait_control_receipt
+            adapter2._wait_control_receipt = lambda c, s, e, since_index=0, timeout_s=0.06: orig_wait(
+                c, s, e, since_index=since_index, timeout_s=0.06
+            )
+            res_unconf = adapter2.wait_for_action_with_arbiter(
+                {"seq": 1, "action": "goto", "goal_xyz_m": [3.0, 0.0, 0.0], "run_id": adapter2.run_id}
+            )
+            self.assertEqual(res_unconf["status"], "cancel_unconfirmed")
+            self.assertFalse(res_unconf["confirmed"])
+            self.assertFalse(res_unconf["success"])
+
+            # Expired deadline_s must refuse dispatch without touching mailbox
+            ttl_val, expired = adapter2._ttl_from_deadline(time.monotonic() - 0.1, 30.0)
+            self.assertTrue(expired)
+            self.assertEqual(ttl_val, 0.0)
+            ttl_clamped, not_exp = adapter2._ttl_from_deadline(time.monotonic() + 3.5, 30.0)
+            self.assertFalse(not_exp)
+            self.assertGreaterEqual(ttl_clamped, 1.0)
+            self.assertLessEqual(ttl_clamped, 4.0)
+
+    def test_5_internal_yaw_relocalization_resumes_original_goto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_relo"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            tracker = NativeWaypointTracker(
+                {
+                    "slam_pose_source": "livo_post_vio",
+                    "speed_mps": 0.6,
+                    "motion_end_s": 200.0,
+                    "interactive_mailbox": str(mb),
+                }
+            )
+            sim_state = {
+                "sim_s": 10.0,
+                "pos": [0.0, 0.0, 0.0],
+                "need_loop": False,
+                "ticks": 0,
+                "yaw_done": False,
+            }
+
+            def _tick_hook() -> None:
+                sim_state["ticks"] += 1
+                sim_state["sim_s"] += 0.02
+                now_w = time.perf_counter()
+                # When yaw action is active, simulate SCAN reply & finish yaw after 0.5 s dwell
+                if tracker._action is not None and tracker._action["kind"] == "yaw":
+                    q_path = mb / "planner_yaw_query.json"
+                    if q_path.is_file():
+                        q = json.loads(q_path.read_text(encoding="utf-8"))
+                        cur_ns = round(sim_state["sim_s"] * 1e9)
+                        (mb / "planner_yaw_space.json").write_text(
+                            json.dumps(
+                                {
+                                    "version": 1,
+                                    "run_id": q["run_id"],
+                                    "seq": q["seq"],
+                                    "query_id": q["query_id"],
+                                    "target_yaw_rad": q["target_yaw_rad"],
+                                    "status": "clear",
+                                    "occupancy": 0,
+                                    "body_stamp_ns": cur_ns,
+                                    "received_wall_s": now_w,
+                                    "source": {
+                                        "body_stamp_ns": cur_ns,
+                                        "body_frame_id": q["frame_id"],
+                                        "body_child_frame_id": q["child_frame_id"],
+                                    },
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                    sim_state["need_loop"] = False
+                    target_y = tracker._action.get("target_yaw_rad") or math.pi
+                    quat = [math.cos(target_y / 2.0), 0.0, 0.0, math.sin(target_y / 2.0)]
+                    sim_state["yaw_done"] = True
+                else:
+                    quat = [1.0, 0.0, 0.0, 0.0]
+                    if tracker.active_waypoint is not None:
+                        if not sim_state["yaw_done"]:
+                            sim_state["need_loop"] = True
+                        else:
+                            sim_state["pos"] = [0.45, 0.0, 0.0]
+                tracker.tick(
+                    current_sim_s=sim_state["sim_s"],
+                    odom_stamp_s=sim_state["sim_s"],
+                    position=sim_state["pos"],
+                    quat_wxyz=quat,
+                    estimated_velocity=None,
+                    measured_yaw_rate=0.0,
+                    ready=True,
+                    now_wall=now_w,
+                    arrival_wall=now_w,
+                    frame_id="camera_init",
+                    child_frame_id="body",
+                    pose_source="livo_post_vio",
+                    imu_source_stamp_s=sim_state["sim_s"],
+                    imu_arrival_wall_s=now_w,
+                    imu_frame="body",
+                    imu_valid=True,
+                )
+
+            def _health(_obs):
+                if sim_state["need_loop"]:
+                    return LocalizationHealth(
+                        status="needs_active_loop",
+                        needs_active_loop=True,
+                        travel_since_last_loop_m=25.0,
+                    )
+                return LocalizationHealth(status="healthy")
+
+            adapter = DynaNavAdapter(
+                run_dir,
+                pose_source="livo_post_vio",
+                localization_health_provider=_health,
+                tick_hook=_tick_hook,
+                poll_interval_s=0.005,
+                step_timeout_s=5.0,
+            )
+            self.addCleanup(adapter.close)
+            _tick_hook()
+
+            p = adapter.submit_goto([0.5, 0.0, 0.0])
+            res = adapter.wait_for_action_with_arbiter(p, target_label="chair")
+            self.assertTrue(res["success"])
+            self.assertEqual(res["event"], "waypoint_reached")
+            self.assertTrue(any(ev["action"] == "yaw" for ev in res["arbiter_events"]))
+            self.assertGreater(res["seq"], p["seq"])
+
+    def test_6_frame_mismatch_and_corridor_clearance_guard(self) -> None:
+        arbiter = EventDrivenTaskArbiter()
+        seg = ActiveTaskSegment(
+            run_id="r1",
+            action_epoch=1,
+            active_seq=1,
+            frame_id="map",
+            robot_xyz_m=(0.0, 0.0, 0.0),
+            goal_xyz_m=(5.0, 0.0, 0.0),
+            available_candidates=(
+                {"id": "F_behind", "xy": [4.0, 0.0], "z": 0.0},
+                {"id": "F_side", "xy": [0.0, 3.0], "z": 0.0},
+            ),
+        )
+        # 1) Mismatched sensor/camera_init frame without min_distance_m must NOT subtract against map robot_xyz_m=(0,0,0)
+        occ_sensor = DynamicOccupancy(
+            track_id="trk_sensor",
+            frame_id="sensor",
+            position_xyz_m=(0.5, 0.0, 0.0),
+            min_distance_m=None,
+            blocking_corridor=False,
+            occupancy="occupied",
+        )
+        occ_cam = DynamicOccupancy(
+            track_id="trk_cam",
+            frame_id="camera_init",
+            position_xyz_m=(0.0, 0.0, 0.0),
+            min_distance_m=None,
+            blocking_corridor=False,
+            occupancy="occupied",
+        )
+        self.assertEqual(
+            arbiter.evaluate(seg, dynamic_occupancies=[occ_sensor, occ_cam], now_s=10.0).task_event.action,
+            "continue",
+        )
+
+        # 2) Same map frame obstacle at (2, 0) blocks corridor to F_behind (4, 0) -> must pick F_side (0, 3)!
+        occ_map = DynamicOccupancy(
+            track_id="trk_map",
+            frame_id="map",
+            position_xyz_m=(2.0, 0.0, 0.0),
+            min_distance_m=2.0,
+            blocking_corridor=True,
+            occupancy="occupied",
+        )
+        d_pre = arbiter.evaluate(seg, dynamic_occupancies=[occ_map], now_s=11.0)
+        self.assertEqual(d_pre.task_event.action, "preempt")
+        self.assertEqual(d_pre.task_event.target_id, "F_side")
+
+        # 3) Body-frame obstacle with blocking_corridor=True cannot verify map-frame alternate -> safe cancel!
+        occ_body = DynamicOccupancy(
+            track_id="trk_body",
+            frame_id="body",
+            position_xyz_m=(0.8, 0.0, 0.0),
+            min_distance_m=0.8,
+            blocking_corridor=True,
+            occupancy="occupied",
+        )
+        d_can = arbiter.evaluate(seg, dynamic_occupancies=[occ_body], now_s=12.0)
+        self.assertEqual(d_can.task_event.action, "cancel")
+
+    def test_7_forbidden_pose_source_case_whitespace_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (" ground_truth ", "Ground_Truth", " NATIVE_TRUTH\t"):
+                with self.assertRaises(ValueError):
+                    DynaNavAdapter(tmp, pose_source=bad)
+            adapter = DynaNavAdapter(tmp, pose_source=" livo_post_vio ")
+            self.addCleanup(adapter.close)
+            mb = waypoint_mailbox.mailbox_for(tmp)
+            mb.mkdir(parents=True, exist_ok=True)
+            (mb / "observation.json").write_text(
+                json.dumps({"pose": {"source": " Native_Truth ", "position_xyz_m": [0, 0, 0]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                adapter.read_observation()
+
+    def test_8_stale_rgb_capture_time_and_future_occupancy_rejected(self) -> None:
+        # Future DynamicOccupancy rejected
+        future_occ = DynamicOccupancy(
+            track_id="future",
+            state_time_s=200.0,
+            last_measured_time_s=200.0,
+            occupancy="occupied",
+        )
+        self.assertFalse(future_occ.is_fresh(10.0))
+
+        # Stale sim_frame RGB (10 s old in index.jsonl vs obs sim_s) rejected by 1.2s max_verdict_age_s
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_stale_rgb"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            mb.mkdir(parents=True, exist_ok=True)
+            frames_dir = run_dir / "interactive_frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            img = frames_dir / "rgb_000001.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            (frames_dir / "index.jsonl").write_text(
+                json.dumps({"frame": 1, "source_time_s": 10.0, "path": str(img)}) + "\n",
+                encoding="utf-8",
+            )
+            (mb / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "sim_s": 20.0,
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0, 0, 0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 1, "current_epoch": 1, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runner = AsyncDecisionRunner(
+                lambda _p: SentinelVerdict(act="STOP", reason="stale_img", latency_ms=5.0),
+                stale_policy="completed_watermark",
+                max_verdict_age_s=1.2,
+            )
+            self.addCleanup(runner.shutdown)
+            arb = EventDrivenTaskArbiter(fork_runner=runner, fork_cooldown_s=0.0)
+            adapter = DynaNavAdapter(
+                run_dir,
+                pose_source="livo_post_vio",
+                arbiter=arb,
+                fork_runner=runner,
+                poll_interval_s=0.005,
+                step_timeout_s=0.15,
+            )
+            self.addCleanup(adapter.close)
+            adapter.wait_for_action_with_arbiter(
+                {"seq": 1, "action": "goto", "goal_xyz_m": [2.0, 0.0, 0.0], "run_id": adapter.run_id},
+                near_junction=True,
+                junction_key="j1",
+            )
+            self.assertGreaterEqual(runner.stats()["expired_verdicts_dropped"], 1)
+
+    def test_9_safe_brake_suppression_aligned_to_submit_frame_seq(self) -> None:
+        verdict_box: list[SentinelVerdict | None] = [None]
+
+        class _StubRunner:
+            has_pending_or_active = True
+
+            def submit(self, payload, **kwargs):
+                return True
+
+            def poll_latest(self):
+                v = verdict_box[0]
+                verdict_box[0] = None
+                return v
+
+        arbiter = EventDrivenTaskArbiter(fork_runner=_StubRunner(), fork_cooldown_s=0.0)
+        # 1) Submit frame_seq=1 in CRUISE; poll later when robot is in BRAKE(safe=True) -> MUST NOT suppress!
+        seg_cruise = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, phase="cruise", turning_circle_safe=True,
+            near_junction=True, junction_key="j_cruise",
+        )
+        d_sub1 = arbiter.evaluate(seg_cruise, fork_payload={"x": 1}, now_s=10.0)
+        self.assertEqual(d_sub1.task_event.source_frame_seq, 1)
+
+        verdict_box[0] = SentinelVerdict(act="STOP", reason="blocked_while_cruising", frame_seq=1, action_epoch=1)
+        seg_brake = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, phase="brake", turning_circle_safe=True,
+        )
+        d_poll1 = arbiter.evaluate(seg_brake, now_s=10.5)
+        self.assertEqual(d_poll1.task_event.action, "cancel")
+
+        # 2) Submit frame_seq=2 in BRAKE(safe=True); poll later in CRUISE -> MUST suppress!
+        seg_brake_j = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, phase="brake", turning_circle_safe=True,
+            near_junction=True, junction_key="j_brake",
+        )
+        d_sub2 = arbiter.evaluate(seg_brake_j, fork_payload={"x": 2}, now_s=11.0)
+        self.assertEqual(d_sub2.task_event.source_frame_seq, 2)
+
+        verdict_box[0] = SentinelVerdict(act="STOP", reason="false_brake_stop", frame_seq=2, action_epoch=1)
+        d_poll2 = arbiter.evaluate(seg_cruise, now_s=11.5)
+        self.assertEqual(d_poll2.task_event.action, "continue")
+        self.assertEqual(d_poll2.task_event.reason, "suppressed_stop_safe_brake_phase")
+
+    def test_10_same_label_different_object_target_stale_not_cancelled(self) -> None:
+        arbiter = EventDrivenTaskArbiter()
+        seg = ActiveTaskSegment(
+            run_id="r1",
+            action_epoch=1,
+            active_seq=1,
+            target_label="chair",
+            goal_xyz_m=(1.0, 1.0, 0.0),
+        )
+        far_chair_stale = SceneDelta(
+            kind="target_stale",
+            observation_id="obs_far",
+            pose_revision=0,
+            confidence=0.95,
+            evidence_status="observed_empty_at_old_pose",
+            label="chair",
+            goal_xyz_m=(9.0, 9.0, 0.0),
+        )
+        self.assertEqual(arbiter.evaluate(seg, scene_deltas=[far_chair_stale], now_s=10.0).task_event.action, "continue")
+
+        near_chair_stale = SceneDelta(
+            kind="target_stale",
+            observation_id="obs_near",
+            pose_revision=0,
+            confidence=0.95,
+            evidence_status="observed_empty_at_old_pose",
+            label="chair",
+            goal_xyz_m=(1.4, 1.2, 0.0),
+        )
+        self.assertEqual(arbiter.evaluate(seg, scene_deltas=[near_chair_stale], now_s=10.1).task_event.action, "cancel")
+
+    def test_11_latest_submitted_honors_explicit_max_verdict_age_s(self) -> None:
+        clock = _FakeClock(100.0)
+        runner = AsyncDecisionRunner(
+            lambda _p: SentinelVerdict(act="STOP", reason="lingering", latency_ms=5.0),
+            stale_policy="latest_submitted",
+            max_verdict_age_s=0.5,
+            clock_fn=clock,
+        )
+        self.addCleanup(runner.shutdown)
+        self.assertTrue(runner.submit({"frame": 1}, frame_seq=1, action_epoch=1))
+        deadline = time.perf_counter() + 1.5
+        while runner.calls < 1 and time.perf_counter() < deadline:
+            time.sleep(0.005)
+        clock.advance(0.6)
+        self.assertIsNone(runner.poll_latest())
+        self.assertEqual(runner.stats()["expired_verdicts_dropped"], 1)
+
+    def test_12_rejected_submit_does_not_consume_dedup_or_cooldown(self) -> None:
+        allow_submit = [False]
+
+        class _ToggleRunner:
+            has_pending_or_active = False
+
+            def submit(self, payload, **kwargs):
+                return allow_submit[0]
+
+            def poll_latest(self):
+                return None
+
+        arbiter = EventDrivenTaskArbiter(fork_runner=_ToggleRunner(), fork_cooldown_s=5.0)
+        seg = ActiveTaskSegment(
+            run_id="r1", action_epoch=1, active_seq=1, near_junction=True, junction_key="j_retry"
+        )
+        d_rej = arbiter.evaluate(seg, fork_payload={"x": 1}, now_s=10.0)
+        self.assertFalse(d_rej.should_fork)
+        self.assertEqual(d_rej.task_event.reason, "fork_submit_rejected")
+        self.assertEqual(arbiter.metrics()["fork_triggers"], 0)
+
+        allow_submit[0] = True
+        d_ok = arbiter.evaluate(seg, fork_payload={"x": 2}, now_s=10.1)
+        self.assertTrue(d_ok.should_fork)
+        self.assertEqual(d_ok.task_event.action, "fork_query")
+        self.assertEqual(arbiter.metrics()["fork_triggers"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

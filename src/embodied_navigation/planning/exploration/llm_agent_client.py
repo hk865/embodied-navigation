@@ -1223,18 +1223,20 @@ class AsyncDecisionRunner:
                     and self._latest_submitted_action_epoch is not None
                     and job.action_epoch < self._latest_submitted_action_epoch
                 )
+                expired_age = (
+                    self._max_verdict_age_s is not None
+                    and job.capture_time_s is not None
+                    and (self._clock_fn() - job.capture_time_s) > self._max_verdict_age_s
+                )
                 if self._stale_policy == "latest_submitted":
                     stale_frame = job.frame_seq < self._latest_submitted_frame_seq
-                    if not stale_frame and not stale_epoch:
+                    if expired_age:
+                        self._expired_verdicts_dropped += 1
+                    elif not stale_frame and not stale_epoch:
                         self._latest_verdict = verdict
                         self._latest_verdict_capture_time_s = job.capture_time_s
                 else:
                     stale_frame = job.frame_seq <= self._latest_completed_frame_seq
-                    expired_age = (
-                        self._max_verdict_age_s is not None
-                        and job.capture_time_s is not None
-                        and (self._clock_fn() - job.capture_time_s) > self._max_verdict_age_s
-                    )
                     if not stale_epoch:
                         self._latest_completed_frame_seq = max(
                             self._latest_completed_frame_seq, job.frame_seq
@@ -1364,6 +1366,13 @@ class AsyncDecisionRunner:
                 and verdict.action_epoch < self._latest_submitted_action_epoch
             ):
                 return None
+            if (
+                self._max_verdict_age_s is not None
+                and capture_time is not None
+                and (check_now - capture_time) > self._max_verdict_age_s
+            ):
+                self._expired_verdicts_dropped += 1
+                return None
             if self._stale_policy == "latest_submitted":
                 if (
                     verdict.frame_seq is not None
@@ -1377,13 +1386,6 @@ class AsyncDecisionRunner:
                 and verdict.frame_seq < self._latest_completed_frame_seq
             ):
                 self._stale_completed_dropped += 1
-                return None
-            if (
-                self._max_verdict_age_s is not None
-                and capture_time is not None
-                and (check_now - capture_time) > self._max_verdict_age_s
-            ):
-                self._expired_verdicts_dropped += 1
                 return None
             return verdict
 
@@ -1412,6 +1414,11 @@ class AsyncDecisionRunner:
     def latest_completed_frame_seq(self) -> int:
         with self._lock:
             return self._latest_completed_frame_seq
+
+    @property
+    def has_pending_or_active(self) -> bool:
+        with self._lock:
+            return self._pending_slot is not _EMPTY or self._active_cancel is not None
 
     @property
     def calls(self) -> int:

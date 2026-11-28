@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import time
@@ -31,6 +32,10 @@ from embodied_navigation.planning.exploration.llm_agent_client import (
     AsyncDecisionRunner,
     FastSentinelClient,
     SentinelVerdict,
+)
+
+_FORBIDDEN_POSE_SOURCES_LOWER = frozenset(
+    str(src).strip().lower() for src in FORBIDDEN_POSE_SOURCES
 )
 
 DYNANAV_AGENT_SYSTEM_PROMPT = (
@@ -77,13 +82,14 @@ class DynaNavAdapter:
     ) -> None:
         if not isinstance(pose_source, str) or not pose_source.strip():
             raise ValueError("pose_source must be a non-empty string")
-        if pose_source in FORBIDDEN_POSE_SOURCES:
+        cleaned_pose_source = pose_source.strip()
+        if cleaned_pose_source.lower() in _FORBIDDEN_POSE_SOURCES_LOWER:
             raise ValueError(
                 f"forbidden ground-truth pose_source={pose_source!r}; DynaNavAdapter never reads truth"
             )
         self.run_dir = Path(run_dir)
         self.mailbox = waypoint_mailbox.mailbox_for(self.run_dir, mailbox)
-        self.pose_source = pose_source.strip()
+        self.pose_source = cleaned_pose_source
         self.run_id = run_id or waypoint_mailbox.run_id_for(self.mailbox)
         self.ttl_s = float(ttl_s)
         self.step_timeout_s = float(step_timeout_s)
@@ -135,10 +141,13 @@ class DynaNavAdapter:
     def _sync_epoch_from_obs(self, obs: dict[str, Any] | None) -> None:
         if not isinstance(obs, dict):
             return
+        top_src = obs.get("pose_source")
+        if isinstance(top_src, str) and top_src.strip().lower() in _FORBIDDEN_POSE_SOURCES_LOWER:
+            raise ValueError(f"refusing observation with forbidden ground-truth pose source {top_src!r}")
         pose = obs.get("pose")
         if isinstance(pose, dict):
             src = pose.get("source")
-            if isinstance(src, str) and src in FORBIDDEN_POSE_SOURCES:
+            if isinstance(src, str) and src.strip().lower() in _FORBIDDEN_POSE_SOURCES_LOWER:
                 raise ValueError(f"refusing observation with forbidden ground-truth pose source {src!r}")
         wps = obs.get("waypoints")
         if isinstance(wps, dict):
@@ -147,6 +156,20 @@ class DynaNavAdapter:
                 raw_epoch = wps.get("action_epoch")
             if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) and raw_epoch > self._action_epoch:
                 self._action_epoch = raw_epoch
+
+    def _resolve_epoch(
+        self, obs: dict[str, Any] | None, action_epoch: int | None
+    ) -> int:
+        self._sync_epoch_from_obs(obs)
+        if action_epoch is not None:
+            if isinstance(action_epoch, bool) or not isinstance(action_epoch, int) or action_epoch < 0:
+                raise ValueError("action_epoch must be a non-negative integer")
+            if action_epoch < self._action_epoch:
+                raise ValueError("stale_action_epoch")
+            self._action_epoch = action_epoch
+            return action_epoch
+        self._action_epoch += 1
+        return self._action_epoch
 
     def read_observation(self) -> dict[str, Any] | None:
         obs = waypoint_mailbox.read_observation(self.mailbox)
@@ -220,9 +243,10 @@ class DynaNavAdapter:
         preempt: bool = False,
         reverse: bool = False,
         ttl_s: float | None = None,
+        action_epoch: int | None = None,
     ) -> dict[str, Any]:
         obs = self.read_observation()
-        epoch = self._next_epoch(obs)
+        epoch = self._resolve_epoch(obs, action_epoch)
         extra: dict[str, Any] = {"action_epoch": epoch}
         if preempt:
             extra["preempt"] = True
@@ -246,9 +270,10 @@ class DynaNavAdapter:
         frame_id: str | None = None,
         preempt: bool = False,
         ttl_s: float | None = None,
+        action_epoch: int | None = None,
     ) -> dict[str, Any]:
         obs = self.read_observation()
-        epoch = self._next_epoch(obs)
+        epoch = self._resolve_epoch(obs, action_epoch)
         extra: dict[str, Any] = {"action_epoch": epoch}
         if delta_yaw_rad is not None:
             extra["delta_yaw_rad"] = float(delta_yaw_rad)
@@ -276,9 +301,10 @@ class DynaNavAdapter:
         duration_s: float = 0.5,
         preempt: bool = False,
         ttl_s: float | None = None,
+        action_epoch: int | None = None,
     ) -> dict[str, Any]:
         obs = self.read_observation()
-        epoch = self._next_epoch(obs)
+        epoch = self._resolve_epoch(obs, action_epoch)
         extra: dict[str, Any] = {
             "body_forward_mps": float(body_forward_mps),
             "body_lateral_mps": float(body_lateral_mps),
@@ -297,10 +323,12 @@ class DynaNavAdapter:
             extra=extra,
         )
 
-    def submit_cancel(self, *, reason: str = "replan") -> dict[str, Any]:
+    def submit_cancel(
+        self, *, reason: str = "replan", action_epoch: int | None = None
+    ) -> dict[str, Any]:
         """Issue a recoverable cancel (never latches interactive_stop)."""
         obs = self.read_observation()
-        epoch = self._next_epoch(obs)
+        epoch = self._resolve_epoch(obs, action_epoch)
         return waypoint_mailbox.submit(
             self.mailbox,
             action="cancel",
@@ -309,10 +337,12 @@ class DynaNavAdapter:
             extra={"action_epoch": epoch},
         )
 
-    def submit_stop(self, *, reason: str = "task_terminal") -> dict[str, Any]:
+    def submit_stop(
+        self, *, reason: str = "task_terminal", action_epoch: int | None = None
+    ) -> dict[str, Any]:
         """Issue a terminal stop ONLY when ending the entire run."""
         obs = self.read_observation()
-        epoch = self._next_epoch(obs)
+        epoch = self._resolve_epoch(obs, action_epoch)
         return waypoint_mailbox.submit(
             self.mailbox,
             action="stop",
@@ -327,22 +357,126 @@ class DynaNavAdapter:
         seq: int,
         expected_events: set[str],
         *,
+        since_index: int = 0,
         timeout_s: float = 2.0,
     ) -> dict[str, Any] | None:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
+        rejection_events = {
+            "request_rejected",
+            "waypoint_rejected",
+            "yaw_rejected",
+            "maneuver_rejected",
+        }
         while time.monotonic() < deadline:
             if self.tick_hook is not None:
                 self.tick_hook()
-            for row in cursor.poll():
+            rows = cursor.poll()
+            for row in rows[since_index:]:
                 if not isinstance(row, dict):
                     continue
-                if row.get("seq") == seq and row.get("event") in expected_events:
-                    return row
                 ev = row.get("event")
+                if row.get("seq") == seq:
+                    if ev in expected_events or ev in rejection_events or ev in waypoint_mailbox.ACTION_FAILURE_STATUS:
+                        return row
                 if ev in waypoint_mailbox.GLOBAL_ACTION_STATUS:
                     return row
             time.sleep(self.poll_interval_s)
         return None
+
+    @staticmethod
+    def _ttl_from_deadline(deadline_s: float | None, default_ttl_s: float) -> tuple[float, bool]:
+        if deadline_s is None:
+            return default_ttl_s, False
+        remaining = float(deadline_s) - time.monotonic()
+        if remaining <= 0.0:
+            return 0.0, True
+        return max(1.0, min(120.0, remaining)), False
+
+    @staticmethod
+    def _is_concurrently_superseded(
+        obs: dict[str, Any] | None,
+        *,
+        expected_seq: int,
+        event: TaskEvent,
+    ) -> bool:
+        if not isinstance(obs, dict):
+            return False
+        wps = obs.get("waypoints")
+        if not isinstance(wps, dict):
+            return False
+        obs_seq = wps.get("active_seq")
+        if isinstance(obs_seq, int) and not isinstance(obs_seq, bool) and obs_seq != expected_seq:
+            return True
+        obs_epoch = wps.get("current_epoch")
+        if obs_epoch is None:
+            obs_epoch = wps.get("action_epoch")
+        if isinstance(obs_epoch, int) and not isinstance(obs_epoch, bool):
+            if event.action in ("cancel", "preempt", "yaw"):
+                if obs_epoch >= event.action_epoch:
+                    return True
+            elif obs_epoch > event.action_epoch:
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_sim_frame_capture_time_s(
+        sim_frame: dict[str, Any] | None,
+        obs: dict[str, Any] | None,
+    ) -> float | None:
+        if not isinstance(sim_frame, dict):
+            return None
+        explicit_mono = sim_frame.get("captured_monotonic_s")
+        if isinstance(explicit_mono, (int, float)) and not isinstance(explicit_mono, bool):
+            val = float(explicit_mono)
+            if math.isfinite(val):
+                return val
+
+        raw_path = sim_frame.get("latest") or sim_frame.get("rgb_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+
+        ages: list[float] = []
+        try:
+            st = Path(raw_path).stat()
+            ages.append(max(0.0, time.time() - float(st.st_mtime)))
+        except OSError:
+            pass
+
+        idx_path_raw = sim_frame.get("index")
+        obs_sim_s = obs.get("sim_s") if isinstance(obs, dict) else None
+        if (
+            isinstance(idx_path_raw, str)
+            and idx_path_raw.strip()
+            and isinstance(obs_sim_s, (int, float))
+            and not isinstance(obs_sim_s, bool)
+            and math.isfinite(float(obs_sim_s))
+        ):
+            idx_path = Path(idx_path_raw)
+            if idx_path.is_file():
+                try:
+                    lines = idx_path.read_text(encoding="utf-8").splitlines()
+                except OSError:
+                    lines = []
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    rec_path = rec.get("path") or rec.get("rgb_path")
+                    if rec_path and Path(str(rec_path)).name != Path(raw_path).name:
+                        continue
+                    stamp = rec.get("source_time_s", rec.get("stamp_s"))
+                    if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(float(stamp)):
+                        ages.append(max(0.0, float(obs_sim_s) - float(stamp)))
+                    break
+
+        if not ages:
+            return None
+        return time.monotonic() - max(ages)
 
     def _build_task_segment(
         self,
@@ -358,6 +492,9 @@ class DynaNavAdapter:
         health: LocalizationHealth | None,
     ) -> ActiveTaskSegment:
         pos, _ = self._extract_pose(obs)
+        pose = obs.get("pose") if isinstance(obs, dict) and isinstance(obs.get("pose"), dict) else {}
+        map_frame = pose.get("map_frame")
+        frame_id = str(map_frame).strip() if isinstance(map_frame, str) and map_frame.strip() else "map"
         wps = obs.get("waypoints") if isinstance(obs, dict) and isinstance(obs.get("waypoints"), dict) else {}
         tc = obs.get("turning_circle") if isinstance(obs, dict) and isinstance(obs.get("turning_circle"), dict) else {}
         dist_goal = wps.get("distance_to_goal_m")
@@ -380,6 +517,7 @@ class DynaNavAdapter:
             near_junction=near_junction,
             semantic_ambiguity=semantic_ambiguity,
             junction_key=junction_key,
+            frame_id=frame_id,
             available_candidates=tuple(dict(c) for c in candidates if isinstance(c, dict)),
         )
 
@@ -396,7 +534,10 @@ class DynaNavAdapter:
     ) -> dict[str, Any]:
         """Monitor active waypoint/action with event-driven arbitration until terminal or replan."""
         active_seq = int(payload["seq"])
+        active_kind = str(payload.get("action") or "goto")
         active_goal = payload.get("goal_xyz_m")
+        saved_goto_goal = list(active_goal) if active_kind == "goto" and active_goal is not None else None
+        relocalize_yaw_seq: int | None = None
         run_id = payload.get("run_id") or self.run_id
         cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
         deadline = time.monotonic() + (
@@ -407,32 +548,89 @@ class DynaNavAdapter:
         while time.monotonic() < deadline:
             if self.tick_hook is not None:
                 self.tick_hook()
-            res = waypoint_mailbox._match_action_result(
-                cursor.poll(), seq=active_seq, run_id=run_id
-            )
-            if res is not None:
-                if res.get("success"):
-                    self._motion_progress += 1
-                obs_end = self.read_observation()
-                pos_end, yaw_end = self._extract_pose(obs_end)
-                return {
-                    **res,
-                    "recoverable": True,
-                    "wake_main_agent": False,
-                    "action_epoch": self._action_epoch,
-                    "robot_xyz": pos_end,
-                    "yaw_rad": yaw_end,
-                    "arbiter_events": arbiter_events,
-                }
+            rows = cursor.poll()
+            if relocalize_yaw_seq is not None:
+                yaw_res = waypoint_mailbox._match_action_result(
+                    rows, seq=relocalize_yaw_seq, run_id=run_id
+                )
+                if yaw_res is not None:
+                    relocalize_yaw_seq = None
+                    if yaw_res.get("success") and saved_goto_goal is not None:
+                        since_idx = len(rows)
+                        resumed_payload = self.submit_goto(saved_goto_goal)
+                        resumed_receipt = self._wait_control_receipt(
+                            cursor,
+                            int(resumed_payload["seq"]),
+                            {"waypoint_accepted"},
+                            since_index=since_idx,
+                        )
+                        if (
+                            resumed_receipt is not None
+                            and resumed_receipt.get("event") == "waypoint_accepted"
+                        ):
+                            active_seq = int(resumed_payload["seq"])
+                            active_goal = list(saved_goto_goal)
+                            continue
+                        pos_cur, yaw_cur = self._extract_pose(self.read_observation())
+                        return {
+                            "status": "relocalize_resume_unconfirmed",
+                            "event": (
+                                resumed_receipt.get("event")
+                                if resumed_receipt is not None
+                                else "waypoint_resume_timeout"
+                            ),
+                            "confirmed": False,
+                            "success": False,
+                            "recoverable": True,
+                            "wake_main_agent": True,
+                            "seq": int(resumed_payload["seq"]),
+                            "action_epoch": self._action_epoch,
+                            "receipt": resumed_receipt,
+                            "robot_xyz": pos_cur,
+                            "yaw_rad": yaw_cur,
+                            "arbiter_events": arbiter_events,
+                        }
+                    obs_end = self.read_observation()
+                    pos_end, yaw_end = self._extract_pose(obs_end)
+                    return {
+                        **yaw_res,
+                        "status": "relocalize_failed",
+                        "success": False,
+                        "recoverable": (yaw_res.get("event") != "terminal"),
+                        "wake_main_agent": True,
+                        "action_epoch": self._action_epoch,
+                        "robot_xyz": pos_end,
+                        "yaw_rad": yaw_end,
+                        "arbiter_events": arbiter_events,
+                    }
+            else:
+                res = waypoint_mailbox._match_action_result(
+                    rows, seq=active_seq, run_id=run_id
+                )
+                if res is not None:
+                    if res.get("success"):
+                        self._motion_progress += 1
+                    obs_end = self.read_observation()
+                    pos_end, yaw_end = self._extract_pose(obs_end)
+                    return {
+                        **res,
+                        "recoverable": (res.get("event") != "terminal"),
+                        "wake_main_agent": False,
+                        "action_epoch": self._action_epoch,
+                        "robot_xyz": pos_end,
+                        "yaw_rad": yaw_end,
+                        "arbiter_events": arbiter_events,
+                    }
 
             obs = self.read_observation()
             live_cands = list(candidates) if candidates else self._current_candidates(obs)
             health = self._current_localization_health(obs)
             dyn_occ = self._current_dynamic_occupancies(obs)
             deltas = self._current_scene_deltas(obs)
+            monitored_seq = relocalize_yaw_seq if relocalize_yaw_seq is not None else active_seq
             segment = self._build_task_segment(
                 obs,
-                active_seq=active_seq,
+                active_seq=monitored_seq,
                 target_label=target_label,
                 goal_xyz=active_goal,
                 candidates=live_cands,
@@ -447,6 +645,7 @@ class DynaNavAdapter:
                 if isinstance(sim_frame, dict)
                 else None
             )
+            fork_capture_time_s = self._resolve_sim_frame_capture_time_s(sim_frame, obs)
             fork_payload = {
                 "observation_summary": obs or {},
                 "candidates": live_cands,
@@ -459,6 +658,7 @@ class DynaNavAdapter:
                 localization_health=health,
                 scene_deltas=deltas,
                 fork_payload=fork_payload,
+                fork_capture_time_s=fork_capture_time_s,
             )
             ev: TaskEvent = decision.task_event
             if ev.action == "continue":
@@ -470,15 +670,92 @@ class DynaNavAdapter:
                 time.sleep(self.poll_interval_s)
                 continue
 
+            obs_dispatch = self.read_observation()
+            if self._is_concurrently_superseded(obs_dispatch, expected_seq=monitored_seq, event=ev):
+                pos_cur, yaw_cur = self._extract_pose(obs_dispatch)
+                return {
+                    "status": "superseded_by_concurrent_action",
+                    "event": "stale_concurrent_action",
+                    "confirmed": False,
+                    "success": False,
+                    "recoverable": True,
+                    "wake_main_agent": True,
+                    "action_epoch": self._action_epoch,
+                    "reason": ev.reason,
+                    "robot_xyz": pos_cur,
+                    "yaw_rad": yaw_cur,
+                    "arbiter_events": arbiter_events,
+                }
+
+            ev_ttl, ev_expired = self._ttl_from_deadline(ev.deadline_s, self.ttl_s)
+            if ev_expired:
+                pos_cur, yaw_cur = self._extract_pose(obs_dispatch)
+                return {
+                    "status": "arbiter_event_expired",
+                    "event": "event_expired",
+                    "confirmed": False,
+                    "success": False,
+                    "recoverable": True,
+                    "wake_main_agent": True,
+                    "action_epoch": self._action_epoch,
+                    "reason": ev.reason,
+                    "robot_xyz": pos_cur,
+                    "yaw_rad": yaw_cur,
+                    "arbiter_events": arbiter_events,
+                }
+
             if ev.action == "preempt" and ev.goal_xyz_m is not None:
-                preempt_payload = self.submit_goto(ev.goal_xyz_m, preempt=True)
+                since_idx = len(cursor.receipts)
+                preempt_payload = self.submit_goto(
+                    ev.goal_xyz_m,
+                    preempt=True,
+                    ttl_s=ev_ttl,
+                    action_epoch=ev.action_epoch,
+                )
+                preempt_receipt = self._wait_control_receipt(
+                    cursor,
+                    int(preempt_payload["seq"]),
+                    {"waypoint_accepted"},
+                    since_index=since_idx,
+                )
+                confirmed = (
+                    preempt_receipt is not None
+                    and preempt_receipt.get("event") == "waypoint_accepted"
+                )
+                if not confirmed:
+                    pos_cur, yaw_cur = self._extract_pose(self.read_observation())
+                    is_terminal = (
+                        preempt_receipt is not None and preempt_receipt.get("event") == "terminal"
+                    )
+                    return {
+                        "status": "terminal" if is_terminal else "preempt_unconfirmed",
+                        "event": (
+                            preempt_receipt.get("event")
+                            if preempt_receipt is not None
+                            else "preempt_timeout"
+                        ),
+                        "confirmed": False,
+                        "success": False,
+                        "recoverable": not is_terminal,
+                        "wake_main_agent": True,
+                        "seq": int(preempt_payload["seq"]),
+                        "action_epoch": self._action_epoch,
+                        "reason": ev.reason,
+                        "receipt": preempt_receipt,
+                        "robot_xyz": pos_cur,
+                        "yaw_rad": yaw_cur,
+                        "arbiter_events": arbiter_events,
+                    }
+                relocalize_yaw_seq = None
                 active_seq = int(preempt_payload["seq"])
                 active_goal = list(ev.goal_xyz_m)
+                saved_goto_goal = list(ev.goal_xyz_m)
                 if decision.wake_main_agent:
-                    pos_cur, yaw_cur = self._extract_pose(obs)
+                    pos_cur, yaw_cur = self._extract_pose(obs_dispatch)
                     return {
                         "status": "preempted_to_new_goal",
                         "event": "action_preempted",
+                        "confirmed": True,
                         "success": True,
                         "recoverable": True,
                         "wake_main_agent": True,
@@ -487,6 +764,7 @@ class DynaNavAdapter:
                         "goal_xyz_m": active_goal,
                         "reason": ev.reason,
                         "context_summary": decision.context_summary,
+                        "receipt": preempt_receipt,
                         "robot_xyz": pos_cur,
                         "yaw_rad": yaw_cur,
                         "arbiter_events": arbiter_events,
@@ -495,26 +773,90 @@ class DynaNavAdapter:
                 continue
 
             if ev.action == "yaw":
-                yaw_payload = self.submit_yaw(delta_yaw_rad=math.pi, preempt=True)
-                active_seq = int(yaw_payload["seq"])
-                active_goal = None
+                since_idx = len(cursor.receipts)
+                yaw_payload = self.submit_yaw(
+                    delta_yaw_rad=math.pi,
+                    preempt=True,
+                    ttl_s=ev_ttl,
+                    action_epoch=ev.action_epoch,
+                )
+                yaw_receipt = self._wait_control_receipt(
+                    cursor,
+                    int(yaw_payload["seq"]),
+                    {"yaw_accepted"},
+                    since_index=since_idx,
+                )
+                if yaw_receipt is None or yaw_receipt.get("event") != "yaw_accepted":
+                    pos_cur, yaw_cur = self._extract_pose(self.read_observation())
+                    is_terminal = (
+                        yaw_receipt is not None and yaw_receipt.get("event") == "terminal"
+                    )
+                    return {
+                        "status": "terminal" if is_terminal else "relocalize_unconfirmed",
+                        "event": (
+                            yaw_receipt.get("event")
+                            if yaw_receipt is not None
+                            else "yaw_timeout"
+                        ),
+                        "confirmed": False,
+                        "success": False,
+                        "recoverable": not is_terminal,
+                        "wake_main_agent": True,
+                        "seq": int(yaw_payload["seq"]),
+                        "action_epoch": self._action_epoch,
+                        "reason": ev.reason,
+                        "receipt": yaw_receipt,
+                        "robot_xyz": pos_cur,
+                        "yaw_rad": yaw_cur,
+                        "arbiter_events": arbiter_events,
+                    }
+                relocalize_yaw_seq = int(yaw_payload["seq"])
                 time.sleep(self.poll_interval_s)
                 continue
 
             if ev.action in ("cancel", "wake_main_agent"):
-                cancel_payload = self.submit_cancel(reason=ev.reason)
+                cancel_epoch = (
+                    ev.action_epoch
+                    if ev.action == "cancel"
+                    else max(self._action_epoch + 1, ev.action_epoch)
+                )
+                since_idx = len(cursor.receipts)
+                cancel_payload = self.submit_cancel(reason=ev.reason, action_epoch=cancel_epoch)
                 cancel_receipt = self._wait_control_receipt(
-                    cursor, int(cancel_payload["seq"]), {"cancel_accepted"}
+                    cursor,
+                    int(cancel_payload["seq"]),
+                    {"cancel_accepted"},
+                    since_index=since_idx,
+                )
+                confirmed = (
+                    cancel_receipt is not None
+                    and cancel_receipt.get("event") == "cancel_accepted"
                 )
                 pos_cur, yaw_cur = self._extract_pose(self.read_observation())
+                is_terminal = (
+                    cancel_receipt is not None and cancel_receipt.get("event") == "terminal"
+                )
                 return {
-                    "status": "interrupted_for_replan",
-                    "event": "cancel_accepted",
+                    "status": (
+                        "interrupted_for_replan"
+                        if confirmed
+                        else ("terminal" if is_terminal else "cancel_unconfirmed")
+                    ),
+                    "event": (
+                        "cancel_accepted"
+                        if confirmed
+                        else (
+                            cancel_receipt.get("event")
+                            if cancel_receipt is not None
+                            else "cancel_timeout"
+                        )
+                    ),
+                    "confirmed": confirmed,
                     "success": False,
-                    "recoverable": True,
+                    "recoverable": not is_terminal,
                     "wake_main_agent": True,
                     "seq": int(cancel_payload["seq"]),
-                    "cancelled_seq": active_seq,
+                    "cancelled_seq": monitored_seq,
                     "action_epoch": self._action_epoch,
                     "reason": ev.reason,
                     "context_summary": decision.context_summary,
@@ -526,12 +868,21 @@ class DynaNavAdapter:
 
             time.sleep(self.poll_interval_s)
 
+        since_idx = len(cursor.receipts)
         cancel_payload = self.submit_cancel(reason="step_timeout")
         cancel_receipt = self._wait_control_receipt(
-            cursor, int(cancel_payload["seq"]), {"cancel_accepted"}
+            cursor,
+            int(cancel_payload["seq"]),
+            {"cancel_accepted"},
+            since_index=since_idx,
         )
         out = waypoint_mailbox.timeout_result(active_seq, self.step_timeout_s, str(run_id))
-        out["recoverable"] = True
+        out["confirmed"] = (
+            cancel_receipt is not None and cancel_receipt.get("event") == "cancel_accepted"
+        )
+        out["recoverable"] = not (
+            cancel_receipt is not None and cancel_receipt.get("event") == "terminal"
+        )
         out["wake_main_agent"] = True
         out["action_epoch"] = self._action_epoch
         out["cancel_receipt"] = cancel_receipt
