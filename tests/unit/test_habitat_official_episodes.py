@@ -604,7 +604,12 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertEqual(summary1["episodes_total_requested"], 8)
             self.assertEqual(summary1["episodes_completed_ok"], 7)
             self.assertEqual(summary1["episodes_crashed"], 1)
-            # Split separation: 00800 is in dev_5scenes, 00802 is unseen
+            # Crashed episode counts as failure in denominator (7/8 = 0.875), not dropped!
+            self.assertAlmostEqual(summary1["headline_metrics"]["sr"], 0.875, places=4)
+            self.assertAlmostEqual(summary1["headline_metrics"]["completed_ok_sr"], 1.0, places=4)
+            self.assertAlmostEqual(summary1["episode_all_subtasks_sr_1_0m"], 0.875, places=4)
+            self.assertAlmostEqual(summary1["completed_ok_episode_sr_1_0m"], 1.0, places=4)
+            # Split separation: 00800 is in dev_5scenes, 00855 is unseen
             self.assertIn("dev_5scenes", summary1["split_breakdown"])
             self.assertIn("unseen", summary1["split_breakdown"])
             self.assertTrue((out_dir / "summary.json").is_file())
@@ -632,6 +637,23 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertEqual(summary2["episodes_completed_ok"], 8)
             self.assertEqual(summary2["episodes_crashed"], 0)
             self.assertAlmostEqual(summary2["vp_geo_0_25m"]["sr"], 1.0, places=4)
+
+            # Resume with changed approach_profile MUST invalidate cached results and re-run all 8!
+            executed_eps.clear()
+            run_official_benchmark(
+                episodes,
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root,
+                output_dir=out_dir,
+                chat_client=_FakeChatClient(),
+                benchmark="objectnav_v2",
+                max_workers=5,
+                approach_profile="strict_viewpoint",
+                resume=True,
+                sim_factory_override=_sim_factory,
+                runner_factory_override=lambda **kw: _FakeRunner(**kw),
+            )
+            self.assertEqual(len(executed_eps), 8)
 
     def test_official_benchmark_cli_parse_args(self) -> None:
         import importlib.util
@@ -667,6 +689,140 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
         self.assertEqual(ns.concurrent_workers, 5)
         self.assertEqual(ns.approach_profile, "strict_viewpoint")
         self.assertTrue(ns.resume)
+
+    def test_regression_fixes_appledouble_goat_goals_3dmask_and_subtask_mismatch(self) -> None:
+        from embodied_navigation.agent.adapters.habitat_official_episodes import (
+            _enrich_episode_record,
+            _episode_artifact_path,
+        )
+
+        # 1) 3D (H, W, 1) mask in measure_detection_foreground_depth_m must not raise ValueError
+        depth = np.full((64, 64), 0.85, dtype=np.float32)
+        mask_3d = np.zeros((64, 64, 1), dtype=bool)
+        mask_3d[20:44, 24:40, 0] = True
+        det_3d = GroundedDetection(
+            det_id="V1",
+            label="chair",
+            score=0.9,
+            box_xyxy=(24.0, 20.0, 40.0, 44.0),
+            local_xyz=(0.85, 0.0, 0.0),
+            extent_xyz_m=(0.5, 0.5, 0.6),
+            surface_distance_m=0.85,
+            planar_depth_m=0.85,
+            bearing_deg=0.0,
+            valid_pixels=int(mask_3d.sum()),
+            backend="sam3",
+            mask=mask_3d,
+        )
+        m3d = measure_detection_foreground_depth_m(depth, det_3d)
+        self.assertIsNotNone(m3d)
+        self.assertAlmostEqual(float(m3d), 0.85, delta=0.05)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 2) AppleDouble ._* corrupted files must be skipped cleanly
+            ovon_dir = root / "ovon_apple"
+            (ovon_dir / "content").mkdir(parents=True)
+            (ovon_dir / "content" / "._4ok3usBNeis.json.gz").write_bytes(b"\x00\x05\x16\x07AppleDouble")
+            (ovon_dir / "._val_unseen.json.gz").write_bytes(b"corrupt")
+            _write_gz(
+                ovon_dir / "content" / "4ok3usBNeis.json.gz",
+                {
+                    "episodes": [
+                        {
+                            "episode_id": 0,
+                            "scene_id": "hm3d/val/00877-4ok3usBNeis/4ok3usBNeis.basis.glb",
+                            "start_position": [0.0, 0.0, 0.0],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "object_category": "chair",
+                        }
+                    ],
+                    "goals_by_category": {
+                        "4ok3usBNeis.basis.glb_chair": [
+                            {
+                                "object_id": "chair_1",
+                                "position": [1.0, 0.0, 0.0],
+                                "view_points": [{"agent_state": {"position": [0.8, 0.0, 0.0]}}],
+                            }
+                        ]
+                    },
+                },
+            )
+            eps_ov = load_official_episodes(ovon_dir, benchmark="hm3d_ovon")
+            self.assertEqual(len(eps_ov), 1)
+            self.assertEqual(eps_ov[0].episode_id, "0")
+            self.assertEqual(eps_ov[0].subtasks[0].subtask_id, "ep_0_g01")
+
+            # 3) Real GOAT top-level "goals", integer episode_id=0, string object_id in desc/image,
+            # and NO silent widening when missing object_id is referenced
+            goat_dir = root / "goat_real"
+            _write_gz(
+                goat_dir / "content" / "4ok3usBNeis.json.gz",
+                {
+                    "episodes": [
+                        {
+                            "episode_id": 0,
+                            "scene_id": "hm3d/val/00877-4ok3usBNeis/4ok3usBNeis.basis.glb",
+                            "start_position": [0.0, 0.0, 0.0],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "tasks": [
+                                ["boiler", "description", "boiler_117"],
+                                ["freezer", "image", "freezer_2", 24],
+                                ["freezer", "object", "missing_freezer_999"],
+                            ],
+                        }
+                    ],
+                    "goals": {
+                        "4ok3usBNeis.basis.glb_boiler": [
+                            {
+                                "object_id": "boiler_117",
+                                "object_category": "boiler",
+                                "lang_desc": "gas boiler below window",
+                                "position": [2.0, 0.0, 1.0],
+                                "view_points": [{"agent_state": {"position": [1.6, 0.0, 1.0]}}],
+                            }
+                        ],
+                        "4ok3usBNeis.basis.glb_freezer": [
+                            {
+                                "object_id": "freezer_2",
+                                "object_category": "freezer",
+                                "position": [3.0, 0.0, 0.0],
+                                "view_points": [{"agent_state": {"position": [2.7, 0.0, 0.0]}}],
+                            }
+                        ],
+                    },
+                },
+            )
+            eps_gt = load_official_episodes(goat_dir, benchmark="goat")
+            self.assertEqual(len(eps_gt), 1)
+            ep0 = eps_gt[0]
+            self.assertEqual(ep0.episode_id, "0")
+            self.assertEqual(ep0.subtasks[0].subtask_id, "ep_0_g01")
+            self.assertEqual(ep0.subtasks[0].goals[0].object_id, "boiler_117")
+            self.assertIn("gas boiler below window", ep0.subtasks[0].instruction)
+            self.assertEqual(ep0.subtasks[1].goals[0].object_id, "freezer_2")
+            # Missing object_id must NOT silently widen to freezer_2!
+            self.assertEqual(len(ep0.subtasks[2].goals), 0)
+            priv = official_subtask_to_private_gt(ep0.subtasks)
+            self.assertEqual(priv["ep_0_g03"], [])
+
+            # 4) Incomplete/mismatched subtask return marks crashed instead of ok
+            bad_rec = _enrich_episode_record(
+                ep0,
+                {"subtasks": [{"subtask_id": "ep_0_g01", "official_parity": {"vp_geo_1_0m": {"sr": 1.0}}}]},
+                resolved_scene="scene.glb",
+                run_config={"benchmark": "goat"},
+            )
+            self.assertEqual(bad_rec["status"], "crashed")
+            self.assertEqual(bad_rec["episode_all_subtasks_sr_1_0m"], 0.0)
+
+            # 5) Collision-free artifact paths for "a/b" vs "a_b"
+            ep_slash = mock.Mock(scene_code="00877", scene_id="s", episode_id="a/b")
+            ep_under = mock.Mock(scene_code="00877", scene_id="s", episode_id="a_b")
+            self.assertNotEqual(
+                _episode_artifact_path(root, ep_slash),
+                _episode_artifact_path(root, ep_under),
+            )
 
 
 if __name__ == "__main__":

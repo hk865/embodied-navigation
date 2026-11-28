@@ -716,8 +716,10 @@ class HabitatAgentRunner:
                     daemon.reset_world(keep_memory=False, keep_occupancy=False)
                     shared_context = None
                     runtime = None
-                    cat_gts = private_gt.get(subtask.subtask_id) or private_gt.get(
-                        subtask.target_category.strip().lower(), []
+                    cat_gts = (
+                        private_gt[subtask.subtask_id]
+                        if subtask.subtask_id in private_gt
+                        else private_gt.get(subtask.target_category.strip().lower(), [])
                     )
 
                     def _respawn(raw_sim: Any) -> None:
@@ -750,8 +752,10 @@ class HabitatAgentRunner:
                     elif self.reset_occupancy_per_subtask:
                         daemon.reset_world(keep_memory=True, keep_occupancy=False)
 
-                gt_list = private_gt.get(subtask.subtask_id) or private_gt.get(
-                    subtask.target_category.strip().lower(), []
+                gt_list = (
+                    private_gt[subtask.subtask_id]
+                    if subtask.subtask_id in private_gt
+                    else private_gt.get(subtask.target_category.strip().lower(), [])
                 )
                 _, _, sub_start_h = daemon.agent_pose()
                 init_euc_m, optimal_geo_m, reached_init, _ = self._eval_gt_proximity(

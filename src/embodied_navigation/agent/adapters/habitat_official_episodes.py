@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import gzip
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -61,8 +62,12 @@ def normalize_benchmark_name(benchmark: str | None) -> str:
 
 
 def _sanitize_token(value: str, fallback: str = "item") -> str:
-    cleaned = _SAFE_TOKEN_RE.sub("_", str(value or "").strip()).strip("._-")
-    return cleaned or fallback
+    raw = str(value or "").strip()
+    cleaned = _SAFE_TOKEN_RE.sub("_", raw).strip("._-") or fallback
+    if raw and cleaned != raw:
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}__{digest}"
+    return cleaned
 
 
 def _vec3_float(raw: Any, fallback: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[float, float, float]:
@@ -139,40 +144,61 @@ def _read_json_or_gz(path: Path) -> dict[str, Any]:
     return data
 
 
+def _visible_json_files(directory: Path, *, recursive: bool = False) -> list[Path]:
+    """List non-hidden `.json.gz` (preferred) or `.json` files, skipping `._*` AppleDouble."""
+    glob_fn = directory.rglob if recursive else directory.glob
+    gz_files = sorted(
+        f for f in glob_fn("*.json.gz") if f.is_file() and not f.name.startswith(".")
+    )
+    if gz_files:
+        return gz_files
+    return sorted(
+        f for f in glob_fn("*.json") if f.is_file() and not f.name.startswith(".")
+    )
+
+
 def _iter_dataset_json_files(dataset_path: str | Path) -> list[Path]:
     p = Path(dataset_path)
     if not p.exists():
         raise FileNotFoundError(f"Official dataset path does not exist: {p}")
     if p.is_file():
+        if p.name.startswith("."):
+            raise ValueError(f"Refusing hidden/metadata file as dataset input: {p}")
         payload = _read_json_or_gz(p)
         if payload.get("episodes"):
             return [p]
         content_dir = p.parent / "content"
         if content_dir.is_dir():
-            shards = sorted(content_dir.glob("*.json.gz")) or sorted(content_dir.glob("*.json"))
+            shards = _visible_json_files(content_dir, recursive=False)
             if shards:
                 return shards
         return [p]
 
     content_dir = p / "content"
     if content_dir.is_dir():
-        shards = sorted(content_dir.glob("*.json.gz")) or sorted(content_dir.glob("*.json"))
+        shards = _visible_json_files(content_dir, recursive=False)
         if shards:
             return shards
 
-    direct = sorted(p.glob("*.json.gz")) or sorted(p.glob("*.json"))
+    direct = _visible_json_files(p, recursive=False)
     non_empty: list[Path] = []
     for cand in direct:
         try:
             if _read_json_or_gz(cand).get("episodes"):
                 non_empty.append(cand)
         except Exception:
-            non_empty.append(cand)
+            continue
     if non_empty:
         return non_empty
 
-    recursive = sorted(p.rglob("*.json.gz")) or sorted(p.rglob("*.json"))
-    out = [f for f in recursive if _read_json_or_gz(f).get("episodes")]
+    recursive = _visible_json_files(p, recursive=True)
+    out = []
+    for f in recursive:
+        try:
+            if _read_json_or_gz(f).get("episodes"):
+                out.append(f)
+        except Exception:
+            continue
     return out or recursive
 
 
@@ -289,6 +315,15 @@ def _build_subtask_instruction(
     )
 
 
+def _resolve_episode_id(ep: Mapping[str, Any], fallback: str = "") -> str:
+    raw = ep.get("episode_id")
+    if raw is not None and not isinstance(raw, bool):
+        text = str(raw).strip()
+        if text:
+            return text
+    return fallback
+
+
 def _parse_single_goal_subtasks(
     ep: Mapping[str, Any],
     *,
@@ -314,7 +349,7 @@ def _parse_single_goal_subtasks(
     geo_opt = info.get("geodesic_distance")
     euc_opt = info.get("euclidean_distance")
     closest_id = info.get("closest_goal_object_id")
-    ep_id = str(ep.get("episode_id") or "")
+    ep_id = _resolve_episode_id(ep)
     instr = str(ep.get("instruction") or "").strip() or _build_subtask_instruction(
         target_category=cat,
         goal_type="object",
@@ -345,7 +380,7 @@ def _parse_goat_subtasks(
     max_primitive_steps: int,
 ) -> tuple[OfficialSubtaskGoal, ...]:
     scene_id = str(ep.get("scene_id") or "").strip()
-    ep_id = str(ep.get("episode_id") or "")
+    ep_id = _resolve_episode_id(ep)
     raw_tasks = ep.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return _parse_single_goal_subtasks(
@@ -379,6 +414,18 @@ def _parse_goat_subtasks(
             else:
                 target_cat = raw_cat_key
 
+            cat_pool = _lookup_goals_for_category(
+                goals_by_category, scene_id=scene_id, category=target_cat
+            )
+            if not cat_pool and inline_ep_goals:
+                cat_pool = [
+                    g
+                    for g in inline_ep_goals
+                    if str(g.get("object_category") or g.get("category") or "").strip().lower()
+                    == target_cat.lower()
+                ]
+            pool_obj_ids = {str(g.get("object_id", "")).strip() for g in cat_pool}
+
             if isinstance(ref, Mapping):
                 target_obj_id = str(ref.get("object_id") or ref.get("goal_object_id") or "").strip()
                 lang_desc = str(ref.get("lang_desc") or ref.get("description") or "").strip()
@@ -390,14 +437,13 @@ def _parse_goat_subtasks(
                 geo_opt = ref.get("geodesic_distance")
             elif isinstance(ref, str):
                 ref_s = ref.strip()
-                if goal_type == "description" and not ref_s.isdigit():
-                    lang_desc = ref_s
-                elif goal_type == "image":
-                    image_id = ref_s
-                    if ref_s.isdigit():
+                if ref_s:
+                    if ref_s in pool_obj_ids or goal_type in ("object", "image") or " " not in ref_s:
                         target_obj_id = ref_s
-                elif ref_s:
-                    target_obj_id = ref_s
+                    else:
+                        lang_desc = ref_s
+                    if goal_type == "image" and len(item) >= 4 and item[3] is not None:
+                        image_id = str(item[3]).strip()
             elif isinstance(ref, int) and not isinstance(ref, bool):
                 target_obj_id = str(ref)
         elif isinstance(item, Mapping):
@@ -417,8 +463,6 @@ def _parse_goat_subtasks(
                 task_goals_raw = _coerce_goal_collection(item.get("goals"))
             elif item.get("position") is not None or item.get("view_points") is not None:
                 task_goals_raw = [item]
-
-        if not task_goals_raw:
             cat_pool = _lookup_goals_for_category(
                 goals_by_category, scene_id=scene_id, category=target_cat
             )
@@ -429,18 +473,20 @@ def _parse_goat_subtasks(
                     if str(g.get("object_category") or g.get("category") or "").strip().lower()
                     == target_cat.lower()
                 ]
+        else:
+            cat_pool = []
+
+        if not task_goals_raw:
             if target_obj_id:
-                narrowed = [
+                task_goals_raw = [
                     g for g in cat_pool if str(g.get("object_id", "")).strip() == target_obj_id
                 ]
-                task_goals_raw = narrowed or cat_pool
             elif lang_desc:
-                narrowed = [
+                task_goals_raw = [
                     g
                     for g in cat_pool
                     if str(g.get("lang_desc") or g.get("description") or "").strip() == lang_desc
                 ]
-                task_goals_raw = narrowed or cat_pool
             else:
                 task_goals_raw = cat_pool
 
@@ -489,7 +535,7 @@ def load_official_episodes(
 
     for fpath in files:
         payload = _read_json_or_gz(fpath)
-        goals_by_category = payload.get("goals_by_category") or {}
+        goals_by_category = payload.get("goals_by_category") or payload.get("goals") or {}
         if not isinstance(goals_by_category, Mapping):
             goals_by_category = {}
         raw_eps = payload.get("episodes") or ()
@@ -537,7 +583,7 @@ def load_official_episodes(
                     max_primitive_steps=int(max_primitive_steps),
                 )
 
-            ep_id = str(raw_ep.get("episode_id") or f"{scene_key}_{len(episodes_out)}")
+            ep_id = _resolve_episode_id(raw_ep, fallback=f"{scene_key}_{len(episodes_out)}")
             info_dict = dict(raw_ep.get("info") or {}) if isinstance(raw_ep.get("info"), Mapping) else {}
             spec = OfficialEpisodeSpec(
                 benchmark=bench,
@@ -719,6 +765,35 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
     return rows
 
 
+def _merge_crashed_into_column(
+    col_stats: Mapping[str, Any],
+    *,
+    n_included: int,
+    crashed_subtasks: int,
+) -> dict[str, Any]:
+    """Fold crashed subtasks as failures (0 hits, 0 SPL) into benchmark denominator."""
+    hits = int(col_stats.get("sr_hits", 0) or 0)
+    osr_hits = int(col_stats.get("osr_hits", 0) or 0)
+    completed_spl = float(col_stats.get("spl", 0.0) or 0.0) * float(n_included)
+    denom = int(n_included) + int(crashed_subtasks)
+    if denom <= 0:
+        return {}
+    lo, hi = wilson_ci(hits, denom)
+    return {
+        "sr": round(hits / denom, 4),
+        "completed_ok_sr": round(float(col_stats.get("sr", 0.0) or 0.0), 4),
+        "sr_hits": hits,
+        "n_included_ok": int(n_included),
+        "n_crashed_subtasks": int(crashed_subtasks),
+        "n_denominator": denom,
+        "sr_wilson_ci95": [lo, hi],
+        "osr": round(osr_hits / denom, 4),
+        "osr_hits": osr_hits,
+        "osr_exact": bool(col_stats.get("osr_exact", False)),
+        "spl": round(completed_spl / denom, 4),
+    }
+
+
 def summarize_official_benchmark_records(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -730,6 +805,11 @@ def summarize_official_benchmark_records(
     parity_rows = _extract_parity_rows(records)
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
     crashed = sum(1 for r in records if r.get("status") == "crashed")
+    crashed_subtasks_total = sum(
+        max(1, int(r.get("subtasks_count", 1) or 1))
+        for r in records
+        if r.get("status") == "crashed"
+    )
 
     overall_dual = (
         build_dual_radius_summary(
@@ -746,24 +826,54 @@ def summarize_official_benchmark_records(
             for row in parity_rows
             if classify_scene_split(str(row.get("scene_id") or "")) == split_name
         ]
-        if split_rows:
-            by_split[split_name] = build_dual_radius_summary(
-                split_rows,
-                scene_id=str(split_rows[0].get("scene_id") or split_name),
+        split_crashed_subs = sum(
+            max(1, int(r.get("subtasks_count", 1) or 1))
+            for r in records
+            if r.get("status") == "crashed"
+            and classify_scene_split(str(r.get("scene_id") or "")) == split_name
+        )
+        if split_rows or split_crashed_subs > 0:
+            split_dual = (
+                build_dual_radius_summary(
+                    split_rows,
+                    scene_id=str(split_rows[0].get("scene_id") or split_name),
+                )
+                if split_rows
+                else {"n_total": 0, "n_included": 0, "columns": {}}
             )
+            s_inc = int(split_dual.get("n_included", 0) or 0)
+            s_cols = split_dual.get("columns", {})
+            split_dual["n_crashed_subtasks"] = split_crashed_subs
+            split_dual["vp_geo_0_25m"] = _merge_crashed_into_column(
+                s_cols.get("vp_geo_0_25m", {}), n_included=s_inc, crashed_subtasks=split_crashed_subs
+            )
+            split_dual["vp_geo_1_0m"] = _merge_crashed_into_column(
+                s_cols.get("vp_geo_1_0m", {}), n_included=s_inc, crashed_subtasks=split_crashed_subs
+            )
+            by_split[split_name] = split_dual
 
     profile_key = _DEFAULT_PARITY_PROFILE[bench]
     headline_col = "vp_geo_0_25m" if bench == "goat" else "vp_geo_1_0m"
     cols = overall_dual.get("columns", {}) if isinstance(overall_dual, Mapping) else {}
-    headline = cols.get(headline_col, {})
-    vp_025 = cols.get("vp_geo_0_25m", {})
-    vp_100 = cols.get("vp_geo_1_0m", {})
+    n_inc_total = int(overall_dual.get("n_included", 0) or 0)
+    vp_025 = _merge_crashed_into_column(
+        cols.get("vp_geo_0_25m", {}),
+        n_included=n_inc_total,
+        crashed_subtasks=crashed_subtasks_total,
+    )
+    vp_100 = _merge_crashed_into_column(
+        cols.get("vp_geo_1_0m", {}),
+        n_included=n_inc_total,
+        crashed_subtasks=crashed_subtasks_total,
+    )
+    headline = vp_025 if headline_col == "vp_geo_0_25m" else vp_100
 
-    # Episode-level all-subtask success (especially meaningful for multi-goal GOAT)
+    # Episode-level all-subtask success; crashed episodes count as failure (0.0) in denominator
     ep_ok_records = [r for r in records if r.get("status") == "ok"]
     ep_sr_vals = [float(r.get("episode_all_subtasks_sr_1_0m", 0.0)) for r in ep_ok_records]
     ep_sr_025_vals = [float(r.get("episode_all_subtasks_sr_0_25m", 0.0)) for r in ep_ok_records]
     n_ep_ok = len(ep_ok_records)
+    n_ep_recorded = len(records)
 
     info_geo_diffs: list[float] = []
     for r in ep_ok_records:
@@ -781,22 +891,28 @@ def summarize_official_benchmark_records(
         "benchmark": bench,
         "parity_profile": profile_key,
         "episodes_total_requested": int(total_target_episodes),
-        "episodes_recorded": len(records),
+        "episodes_recorded": n_ep_recorded,
         "episodes_completed_ok": int(completed_ok),
         "episodes_crashed": int(crashed),
         "headline_metrics": headline,
         "vp_geo_0_25m": vp_025,
         "vp_geo_1_0m": vp_100,
         "episode_all_subtasks_sr_0_25m": (
-            round(sum(ep_sr_025_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
+            round(sum(ep_sr_025_vals) / n_ep_recorded, 4) if n_ep_recorded else 0.0
         ),
         "episode_all_subtasks_sr_1_0m": (
+            round(sum(ep_sr_vals) / n_ep_recorded, 4) if n_ep_recorded else 0.0
+        ),
+        "completed_ok_episode_sr_0_25m": (
+            round(sum(ep_sr_025_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
+        ),
+        "completed_ok_episode_sr_1_0m": (
             round(sum(ep_sr_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
         ),
         "episode_sr_1_0m_wilson95": list(
-            wilson_ci(int(round(sum(ep_sr_vals))), n_ep_ok)
+            wilson_ci(int(round(sum(ep_sr_vals))), n_ep_recorded)
         )
-        if n_ep_ok
+        if n_ep_recorded
         else [0.0, 0.0],
         "official_info_geodesic_max_abs_diff_m": (
             round(max(info_geo_diffs), 4) if info_geo_diffs else None
@@ -811,25 +927,55 @@ def _enrich_episode_record(
     rep: Mapping[str, Any],
     *,
     resolved_scene: str,
+    run_config: Mapping[str, Any],
 ) -> dict[str, Any]:
-    raw_subs = list(rep.get("subtasks") or ())
+    raw_subs = [dict(s) for s in (rep.get("subtasks") or ()) if isinstance(s, Mapping)]
+    by_id: dict[str, dict[str, Any]] = {
+        str(s.get("subtask_id") or ""): s for s in raw_subs if s.get("subtask_id")
+    }
     enriched_subs: list[dict[str, Any]] = []
     sr_025_flags: list[bool] = []
     sr_100_flags: list[bool] = []
-    for idx, sub in enumerate(raw_subs):
-        sub_d = dict(sub) if isinstance(sub, Mapping) else {}
-        if idx < len(ep.subtasks):
-            st = ep.subtasks[idx]
-            sub_d["goal_type"] = st.goal_type
-            sub_d["official_geodesic_m"] = st.official_geodesic_m
-            sub_d["official_euclidean_m"] = st.official_euclidean_m
-            sub_d["closest_goal_object_id"] = st.closest_goal_object_id
+    aligned = len(raw_subs) == len(ep.subtasks)
+
+    for idx, st in enumerate(ep.subtasks):
+        if st.subtask_id in by_id:
+            sub_d = dict(by_id[st.subtask_id])
+        elif idx < len(raw_subs) and not raw_subs[idx].get("subtask_id"):
+            sub_d = dict(raw_subs[idx])
+            sub_d["subtask_id"] = st.subtask_id
+        else:
+            aligned = False
+            break
+        sub_d["goal_type"] = st.goal_type
+        sub_d["official_geodesic_m"] = st.official_geodesic_m
+        sub_d["official_euclidean_m"] = st.official_euclidean_m
+        sub_d["closest_goal_object_id"] = st.closest_goal_object_id
         par = sub_d.get("official_parity") if isinstance(sub_d.get("official_parity"), Mapping) else {}
         vp025_sr = float((par.get("vp_geo_0_25m") or par.get("goat_bench_025m") or {}).get("sr", 0.0))
         vp100_sr = float((par.get("vp_geo_1_0m") or par.get("hm3d_objectnav_v2") or {}).get("sr", 0.0))
         sr_025_flags.append(vp025_sr >= 0.5)
         sr_100_flags.append(vp100_sr >= 0.5)
         enriched_subs.append(sub_d)
+
+    if not aligned:
+        return {
+            "status": "crashed",
+            "benchmark": ep.benchmark,
+            "episode_id": ep.episode_id,
+            "scene_id": ep.scene_id,
+            "scene_code": ep.scene_code,
+            "scene_split": classify_scene_split(ep.scene_id),
+            "resolved_scene_path": resolved_scene,
+            "run_config": dict(run_config),
+            "subtasks_count": len(ep.subtasks),
+            "episode_all_subtasks_sr_0_25m": 0.0,
+            "episode_all_subtasks_sr_1_0m": 0.0,
+            "error": (
+                f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
+            ),
+            "subtasks": enriched_subs,
+        }
 
     return {
         "status": "ok",
@@ -839,6 +985,7 @@ def _enrich_episode_record(
         "scene_code": ep.scene_code,
         "scene_split": classify_scene_split(ep.scene_id),
         "resolved_scene_path": resolved_scene,
+        "run_config": dict(run_config),
         "start_position_hab": list(ep.start_position_hab),
         "start_rotation_xyzw": list(ep.start_rotation_xyzw),
         "episode_all_subtasks_sr_0_25m": (1.0 if (sr_025_flags and all(sr_025_flags)) else 0.0),
@@ -908,19 +1055,43 @@ def run_official_benchmark(
         resolved_vision_endpoint = str(getattr(vision_client, "endpoint", "") or "").strip()
 
     records_by_key: dict[str, dict[str, Any]] = {}
-    grouped_pending: dict[str, list[tuple[str, OfficialEpisodeSpec, Path]]] = {}
+    grouped_pending: dict[str, list[tuple[str, OfficialEpisodeSpec, Path, dict[str, Any]]]] = {}
     summary_lock = threading.Lock()
 
     def _ep_key(ep: OfficialEpisodeSpec) -> str:
-        return f"{ep.scene_code or Path(ep.scene_id).stem}::{ep.episode_id}"
+        return f"{ep.scene_id}::{ep.episode_id}"
+
+    def _expected_run_config(ep: OfficialEpisodeSpec) -> dict[str, Any]:
+        return {
+            "benchmark": bench,
+            "approach_profile": str(approach_profile),
+            "stop_radius_m": round(float(stop_radius_m), 4),
+            "memory_carryover": bool(memory_carryover),
+            "surround_mode": str(surround_mode),
+            "map_feed_mode": str(map_feed_mode),
+            "enable_pixel_goal": bool(enable_pixel_goal),
+            "subtasks_count": len(ep.subtasks),
+            "subtask_ids": [st.subtask_id for st in ep.subtasks],
+        }
+
+    def _resume_matches(existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any]) -> bool:
+        if existing.get("status") != "ok":
+            return False
+        if existing.get("scene_id") != ep.scene_id or str(existing.get("episode_id")) != str(ep.episode_id):
+            return False
+        rc = existing.get("run_config")
+        if not isinstance(rc, Mapping):
+            return False
+        return all(rc.get(k) == v for k, v in exp_cfg.items())
 
     for ep in episodes:
         art_path = _episode_artifact_path(out_root, ep)
         key = _ep_key(ep)
+        exp_cfg = _expected_run_config(ep)
         if resume and art_path.is_file():
             try:
                 existing = json.loads(art_path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict) and existing.get("status") == "ok":
+                if isinstance(existing, dict) and _resume_matches(existing, ep, exp_cfg):
                     records_by_key[key] = existing
                     continue
             except Exception:
@@ -930,7 +1101,7 @@ def run_official_benchmark(
             scene_dataset_config=scene_dataset_config,
             scene_root=scene_root,
         )
-        grouped_pending.setdefault(resolved_scene, []).append((key, ep, art_path))
+        grouped_pending.setdefault(resolved_scene, []).append((key, ep, art_path, exp_cfg))
 
     def _flush_summary_locked() -> dict[str, Any]:
         ordered = [records_by_key[_ep_key(ep)] for ep in episodes if _ep_key(ep) in records_by_key]
@@ -1002,6 +1173,7 @@ def run_official_benchmark(
                 key: str,
                 ep: OfficialEpisodeSpec,
                 art_path: Path,
+                exp_cfg: Mapping[str, Any],
             ) -> tuple[str, dict[str, Any], Path]:
                 t0 = time.perf_counter()
                 safe_scene = _sanitize_token(ep.scene_code or Path(ep.scene_id).stem, "scene")
@@ -1036,18 +1208,23 @@ def run_official_benchmark(
                     session_id=f"{safe_scene}_{safe_ep}",
                     eval_mode_label=f"official_{bench}",
                 )
-                record = _enrich_episode_record(ep, rep, resolved_scene=resolved_scene)
+                record = _enrich_episode_record(
+                    ep,
+                    rep,
+                    resolved_scene=resolved_scene,
+                    run_config=exp_cfg,
+                )
                 record["wall_s"] = round(float(record.get("wall_s") or (time.perf_counter() - t0)), 3)
                 return key, record, art_path
 
             workers = max(1, min(workers_req, len(scene_items)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_to_meta = {
-                    pool.submit(_run_episode, idx, key, ep, art_path): (key, ep, art_path)
-                    for idx, (key, ep, art_path) in enumerate(scene_items, start=1)
+                    pool.submit(_run_episode, idx, key, ep, art_path, exp_cfg): (key, ep, art_path, exp_cfg)
+                    for idx, (key, ep, art_path, exp_cfg) in enumerate(scene_items, start=1)
                 }
                 for fut in as_completed(fut_to_meta):
-                    key, ep, art_path = fut_to_meta[fut]
+                    key, ep, art_path, exp_cfg = fut_to_meta[fut]
                     try:
                         out_key, record, out_art = fut.result()
                     except BaseException as exc:
@@ -1061,6 +1238,10 @@ def run_official_benchmark(
                             "scene_code": ep.scene_code,
                             "scene_split": classify_scene_split(ep.scene_id),
                             "resolved_scene_path": resolved_scene,
+                            "run_config": dict(exp_cfg),
+                            "subtasks_count": len(ep.subtasks),
+                            "episode_all_subtasks_sr_0_25m": 0.0,
+                            "episode_all_subtasks_sr_1_0m": 0.0,
                             "error": f"{type(exc).__name__}: {exc}",
                             "subtasks": [],
                         }

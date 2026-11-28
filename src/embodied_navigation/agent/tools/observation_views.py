@@ -511,9 +511,11 @@ def measure_detection_foreground_depth_m(
         h, w = int(arr.shape[0]), int(arr.shape[1])
         mask = getattr(det, "mask", None)
         roi_mask: np.ndarray | None = None
-        if isinstance(mask, np.ndarray) and mask.shape[:2] == (h, w):
-            roi_mask = mask.astype(bool)
-        else:
+        if isinstance(mask, np.ndarray):
+            mask_2d = mask[:, :, 0] if (mask.ndim == 3 and mask.shape[2] == 1) else mask
+            if mask_2d.ndim == 2 and mask_2d.shape == (h, w):
+                roi_mask = mask_2d.astype(bool)
+        if roi_mask is None:
             box = getattr(det, "box_xyxy", None)
             if isinstance(box, (list, tuple, np.ndarray)) and len(box) >= 4:
                 x0, y0, x1, y1 = [float(v) for v in box[:4]]
