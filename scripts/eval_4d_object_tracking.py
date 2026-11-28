@@ -31,9 +31,9 @@ def _check_smoke_assertions(report: dict) -> list[str]:
     summary = report["summary"]
 
     s1 = sc["loop_shift_15cm"]
-    if s1["causal_false_moves"] != 0 or s1["naive_false_moves"] <= 0:
+    if s1["causal_false_moves"] != 0 or s1["unstripped_false_moves"] <= 0:
         failures.append(
-            f"loop_shift_15cm failed: causal={s1['causal_false_moves']} naive={s1['naive_false_moves']}"
+            f"loop_shift failed: causal={s1['causal_false_moves']} unstripped={s1['unstripped_false_moves']}"
         )
 
     s2 = sc["moved_and_occluded"]
@@ -51,6 +51,8 @@ def _check_smoke_assertions(report: dict) -> list[str]:
         failures.append("crossing_ambiguity_swap did not enter pending_ambiguity")
     if not s3["swap_recorded"]:
         failures.append("crossing_ambiguity_swap did not record identity_swapped")
+    if not s3["wrong_swap_rejected"]:
+        failures.append("crossing_ambiguity_swap did not reject mismatched appearance swap")
     if not s3["zero_future_leak_before_learned_ns"]:
         failures.append("crossing_ambiguity_swap leaked identity_swapped before system_learned_ns")
 

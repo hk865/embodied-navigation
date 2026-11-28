@@ -404,6 +404,162 @@ class TestFourDObjectTracking(unittest.TestCase):
         self.assertEqual(len(deltas), 1)
         self.assertEqual(deltas[0]["delta_kind"], "target_stale")
 
+    def test_prismatic_ref_consistency_and_3frame_cumulative_bg_shift(self) -> None:
+        # 1. Prismatic T_world_ref must use denoised T_ref (not noisy frame 0 T0)
+        rng = np.random.default_rng(11)
+        ts = [(i + 1) * 200_000_000 for i in range(8)]
+        poses = []
+        for i in range(8):
+            T = np.eye(4)
+            if i == 0:
+                # Deliberately perturb frame 0 off-axis by 0.04 m
+                T[:3, 3] = np.array([1.0 + 0.04, 0.0, 0.6 - 0.03])
+            else:
+                T[:3, 3] = np.array([1.0, 0.08 * i, 0.6]) + (rng.normal(0.0, 0.002, size=3) if i < 5 else 0.0)
+            poses.append(T)
+        pri = fit_articulated_model_with_heldout_gate(ts, poses, extent_xyz=(0.6, 0.5, 0.25))
+        self.assertIsNotNone(pri)
+        self.assertTrue(pri.promoted)
+        # Published T_world_ref must match the denoised anchor used for heldout_rmse_m (not noisy frame-0 T0)
+        self.assertGreater(float(np.linalg.norm(pri.T_world_ref[:3, 3] - poses[0][:3, 3])), 0.02)
+        held_preds = [pri.predict_pose(t) for t in ts[5:]]
+        errs = [float(np.linalg.norm(hp[:3, 3] - gp[:3, 3])) for hp, gp in zip(held_preds, poses[5:])]
+        self.assertLess(max(errs), 0.03)
+
+        # 2. 3-frame cumulative bg shift 0 -> 0.30 -> 0.30 m: incremental delta_bg = 0 at frame 3
+        tracker = FourDObjectTracker()
+        a0 = [
+            StaticAnchorObservation("a1", "f0", "sm", (0.0, 4.0, 1.0), 100),
+            StaticAnchorObservation("a2", "f0", "sm", (4.0, 0.0, 1.0), 100),
+        ]
+        tracker.step_observations(
+            [FourDObservationInput("f0", 100, "sm", "chair", (2.0, 0.0, 0.45), (0.6, 0.6, 0.8), movable_class="movable_furniture", track_id="c1")],
+            static_anchors=a0, step_time_ns=100,
+        )
+        # Frame 1: +0.30 m room shift
+        a1 = [StaticAnchorObservation(a.anchor_id, "f1", "sm", (a.local_xyz[0] + 0.30, a.local_xyz[1], a.local_xyz[2]), 200) for a in a0]
+        tracker.step_observations(
+            [FourDObservationInput("f1", 200, "sm", "chair", (2.30, 0.0, 0.45), (0.6, 0.6, 0.8), movable_class="movable_furniture", track_id="c1")],
+            static_anchors=a1, step_time_ns=200,
+        )
+        # Frame 2: still +0.30 m room shift (incremental shift = 0.0, must NOT compute -0.30 m!)
+        a2 = [StaticAnchorObservation(a.anchor_id, "f2", "sm", (a.local_xyz[0] + 0.30, a.local_xyz[1], a.local_xyz[2]), 300) for a in a0]
+        tracker.step_observations(
+            [FourDObservationInput("f2", 300, "sm", "chair", (2.30, 0.0, 0.45), (0.6, 0.6, 0.8), movable_class="movable_furniture", track_id="c1")],
+            static_anchors=a2, step_time_ns=300,
+        )
+        snap = tracker.query_state(as_of_ns=300)["instances"][0]
+        self.assertEqual(snap.current_motion_evidence, "stationary")
+
+        # Frame 3: still +0.30 m, chair disappears and rays pass through (2.30, 0, 0.45) -> must NOT double-shift to 2.60!
+        origins = np.array([[0.0, 0.0, 0.45]] * 4)
+        hits = np.array([[5.0, dy, 0.45] for dy in (-0.06, -0.02, 0.02, 0.06)])
+        res3 = tracker.step_observations([], static_anchors=a2, free_ray_origins_w=origins, free_ray_hits_w=hits, step_time_ns=400)
+        self.assertEqual(res3["ray_evidences"][0]["outcome"], "observed_empty_at_old_pose")
+
+        # Without static anchors, 0 -> 0.30 m (> 0.22 m) MUST trigger moving
+        no_anchor_tracker = FourDObjectTracker()
+        no_anchor_tracker.step_observations(
+            [FourDObservationInput("f0", 100, "sm", "chair", (2.0, 0.0, 0.45), (0.6, 0.6, 0.8), movable_class="movable_furniture", track_id="c1")],
+            step_time_ns=100,
+        )
+        no_anchor_tracker.step_observations(
+            [FourDObservationInput("f1", 200, "sm", "chair", (2.30, 0.0, 0.45), (0.6, 0.6, 0.8), movable_class="movable_furniture", track_id="c1")],
+            step_time_ns=200,
+        )
+        self.assertEqual(no_anchor_tracker.query_state(as_of_ns=200)["instances"][0].current_motion_evidence, "moving")
+
+    def test_causal_deferral_anchor_learned_ns_and_disambiguation_appearance_gate(self) -> None:
+        tracker = FourDObjectTracker()
+        # Future-learned obs (obs_t=100, system_learned_ns=500) passed at step_time_ns=100 must be deferred
+        res = tracker.step_observations(
+            [FourDObservationInput("obs_fut", 100, "sm", "chair", (1.0, 0.0, 0.4), (0.5, 0.5, 0.8), system_learned_ns=500, appearance_vector=(1.0, 0.0))],
+            step_time_ns=100,
+        )
+        self.assertEqual(res["deferred_observations"], 1)
+        self.assertEqual(len(tracker.query_state(as_of_ns=300)["instances"]), 0)
+        # Materializes at system_learned_ns=500
+        self.assertEqual(len(tracker.query_state(as_of_ns=500)["instances"]), 1)
+
+        # Future-learned static anchor (system_learned_ns=900) must not leak at as_of_ns=600
+        tracker.register_static_anchor(StaticAnchorObservation("anc_fut", "obs_anc0", "sm", (1.0, 2.0, 0.0), 100, system_learned_ns=900))
+        bg_600 = tracker.estimate_background_shift(
+            [StaticAnchorObservation("anc_fut", "obs_anc1", "sm", (1.5, 2.0, 0.0), 600, system_learned_ns=600)],
+            as_of_ns=600,
+        )
+        self.assertFalse(bg_600.is_valid)
+
+        # Mismatched appearance disambiguation swap must raise ValueError
+        t2 = FourDObjectTracker()
+        t2.step_observations(
+            [
+                FourDObservationInput("o0", 100, "sm", "chair", (-0.4, 0.0, 0.4), (0.5, 0.5, 0.8), appearance_vector=(1.0, 0.0, 0.0)),
+                FourDObservationInput("o0", 100, "sm", "chair", (0.4, 0.0, 0.4), (0.5, 0.5, 0.8), appearance_vector=(0.0, 1.0, 0.0)),
+            ],
+            step_time_ns=100,
+        )
+        self.assertEqual(t2.resolve_instances_for_observation("o0"), ("inst_0001", "inst_0002"))
+        with self.assertRaises(ValueError):
+            t2.submit_delayed_disambiguation(
+                provisional_instance_id="inst_0001",
+                true_instance_id="inst_0002",
+                observation_id="o_bad",
+                observation_time_ns=200,
+                system_learned_ns=250,
+                appearance_vector=(1.0, 0.0, 0.0),
+            )
+
+    def test_rotated_obb_slab_ray_check_and_occlusion_clock_and_ray_hit_recovery(self) -> None:
+        # 0.9 x 0.1 x 2.0 door rotated 90 deg around Z -> core Y span is [-0.315, +0.315]
+        R_90 = Rotation.from_euler("z", math.pi * 0.5).as_matrix()
+        origins = np.array([[0.0, 0.25, 1.0]] * 4)
+        # Ray along +X at y=0.25 pierces the rotated door core ([-0.315, +0.315])!
+        hits_pass = np.array([[5.0, 0.25 + dz * 0.01, 1.0 + dz * 0.05] for dz in (-1, 0, 1, 2)])
+        ev_rot = evaluate_free_ray_visibility(
+            instance_id="door", observation_id="r1", observation_time_ns=10, system_learned_ns=10, pose_revision=0,
+            box_center_world=(2.0, 0.0, 1.0), box_extent_xyz=(0.9, 0.1, 2.0),
+            ray_origins_world=origins, ray_hits_world=hits_pass,
+            box_rotation_world=R_90,
+        )
+        self.assertEqual(ev_rot.outcome, "observed_empty_at_old_pose")
+        # Without rotation (unrotated 0.9 x 0.1), y=0.32 would MISS the 0.1 m Y-thickness completely -> not_visible!
+        ev_unrot = evaluate_free_ray_visibility(
+            instance_id="door", observation_id="r1", observation_time_ns=10, system_learned_ns=10, pose_revision=0,
+            box_center_world=(2.0, 0.0, 1.0), box_extent_xyz=(0.9, 0.1, 2.0),
+            ray_origins_world=origins, ray_hits_world=hits_pass,
+            box_rotation_world=None,
+        )
+        self.assertEqual(ev_unrot.outcome, "not_visible")
+
+        # Occlusion clock must NOT reset on occluded_predicted, and ray hit recovers present_measured
+        tracker = FourDObjectTracker(config=FourDTrackingConfig(max_occlusion_gap_s=1.0))
+        tracker.step_observations(
+            [FourDObservationInput("o0", 1_000_000_000, "sm", "person", (2.0, 0.0, 0.85), (0.6, 0.6, 1.7), movable_class="dynamic_agent", velocity_xyz_mps=(1.0, 0.0, 0.0))],
+            step_time_ns=1_000_000_000,
+        )
+        # Step with empty IMM records at state_time_s=1.5 -> occluded_predicted, last_measured_time_ns stays 1.0s
+        tracker.ingest_dynamic_occupancy_records([], observation_id="imm_1", submap_id="sm", state_time_s=1.5)
+        st_occ = tracker.query_state(as_of_ns=1_500_000_000)["instances"][0]
+        self.assertEqual(st_occ.last_measured_time_ns, 1_000_000_000)
+        self.assertEqual(st_occ.current_motion_evidence, "occluded_predicted")
+        self.assertEqual(st_occ.last_existence_evidence, "not_visible")
+
+        # Past max_occlusion_gap_s (at 2.5s > 1.0 + 1.0s) -> no longer stuck in occluded_predicted
+        tracker.ingest_dynamic_occupancy_records([], observation_id="imm_2", submap_id="sm", state_time_s=2.5)
+        st_expired = tracker.query_state(as_of_ns=2_500_000_000)["instances"][0]
+        self.assertEqual(st_expired.last_measured_time_ns, 1_000_000_000)
+        self.assertEqual(st_expired.current_motion_evidence, "unknown")
+
+        # Ray hit confirming object at old pose recovers last_existence_evidence -> present_measured
+        tracker.step_observations(
+            [],
+            free_ray_origins_w=np.array([[0.0, 0.0, 0.85]] * 3),
+            free_ray_hits_w=np.array([[1.72, 0.0, 0.85]] * 3),
+            step_time_ns=2_600_000_000,
+        )
+        st_hit = tracker.query_state(as_of_ns=2_600_000_000)["instances"][0]
+        self.assertEqual(st_hit.last_existence_evidence, "present_measured")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -178,8 +178,9 @@ def eval_loop_shift_15cm() -> dict[str, Any]:
     ]
     tracker.step_observations(furniture_t0, static_anchors=anchors_t0, pose_revision=1)
 
-    # 15 cm room-wide loop-closure residual translation affects all observations at t1
-    shift = np.array([0.15, 0.0, 0.0], dtype=np.float64)
+    # 28 cm (> static_move_threshold_m=0.22 m) room-wide loop-closure residual translation
+    # followed by a hold frame (0 -> 0.28 -> 0.28 m) to verify incremental delta_bg stripping
+    shift = np.array([0.28, 0.0, 0.0], dtype=np.float64)
     anchors_t1 = [
         StaticAnchorObservation(a.anchor_id, "obs_t1", "sm_1", tuple((np.asarray(a.local_xyz) + shift).tolist()), 2_000_000_000)
         for a in anchors_t0
@@ -198,20 +199,43 @@ def eval_loop_shift_15cm() -> dict[str, Any]:
         for o in furniture_t0
     ]
     step_res = tracker.step_observations(furniture_t1, static_anchors=anchors_t1, pose_revision=1)
-    state = tracker.query_state(as_of_ns=2_000_000_000, pose_revision=1)
+    anchors_t2 = [
+        StaticAnchorObservation(a.anchor_id, "obs_t2", "sm_1", tuple((np.asarray(a.local_xyz) + shift).tolist()), 3_000_000_000)
+        for a in anchors_t0
+    ]
+    furniture_t2 = [
+        FourDObservationInput(
+            "obs_t2",
+            3_000_000_000,
+            "sm_1",
+            o.label,
+            tuple((np.asarray(o.local_center_xyz) + shift).tolist()),
+            o.extent_xyz,
+            movable_class="movable_furniture",
+            track_id=o.track_id,
+        )
+        for o in furniture_t0
+    ]
+    tracker.step_observations(furniture_t2, static_anchors=anchors_t2, pose_revision=1)
+    state = tracker.query_state(as_of_ns=3_000_000_000, pose_revision=1)
 
     causal_false_moves = sum(
         1 for s in state["instances"] if s.current_motion_evidence == "moving"
     )
-    # Naive baseline checks raw world shift > 0.10 m without subtracting delta_t_bg
-    naive_false_moves = sum(
-        1
-        for o0, o1 in zip(furniture_t0, furniture_t1)
-        if float(np.linalg.norm(np.asarray(o1.local_center_xyz) - np.asarray(o0.local_center_xyz))) > 0.10
+
+    # Same tracker & same threshold WITHOUT static anchors must trigger false moves (3/3)
+    unstripped_tracker = FourDObjectTracker()
+    unstripped_tracker.step_observations(furniture_t0, pose_revision=0)
+    unstripped_tracker.step_observations(furniture_t1, pose_revision=0)
+    unstripped_state = unstripped_tracker.query_state(as_of_ns=2_000_000_000, pose_revision=0)
+    unstripped_false_moves = sum(
+        1 for s in unstripped_state["instances"] if s.current_motion_evidence == "moving"
     )
     return {
+        "shift_m": float(np.linalg.norm(shift)),
         "estimated_bg_shift_xyz": step_res["background_shift"]["translation_xyz"],
-        "naive_false_moves": naive_false_moves,
+        "naive_false_moves": unstripped_false_moves,
+        "unstripped_false_moves": unstripped_false_moves,
         "causal_false_moves": causal_false_moves,
     }
 
@@ -382,6 +406,19 @@ def eval_crossing_ambiguity_swap() -> dict[str, Any]:
         s.last_existence_evidence == "identity_swapped" and s.swapped_with_instance_id == "inst_0001"
         for s in st_after_learn["instances"]
     )
+    # Verify mismatched appearance rejects bogus swap
+    wrong_swap_rejected = False
+    try:
+        tracker.submit_delayed_disambiguation(
+            provisional_instance_id="inst_0001",
+            true_instance_id="inst_0002",
+            observation_id="obs_bad_swap",
+            observation_time_ns=t_obs_swap,
+            system_learned_ns=t_learn_swap + 10,
+            appearance_vector=app_a,
+        )
+    except ValueError:
+        wrong_swap_rejected = True
 
     naive_pred_frames = _run_naive_nearest_tracker(obs_frames, gate_m=0.80)
     naive_mot = _compute_mot_metrics(gt_frames, naive_pred_frames)
@@ -390,6 +427,7 @@ def eval_crossing_ambiguity_swap() -> dict[str, Any]:
     return {
         "crossing_ambiguity_observed": crossing_ambiguity_observed,
         "swap_recorded": swap_recorded,
+        "wrong_swap_rejected": wrong_swap_rejected,
         "zero_future_leak_before_learned_ns": zero_future_leak_swap,
         "naive_mot": naive_mot,
         "causal_mot": causal_mot,

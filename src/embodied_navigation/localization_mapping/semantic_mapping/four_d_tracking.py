@@ -173,6 +173,7 @@ class FourDTrackingConfig:
     crossing_distance_m: float = 1.15
     ambiguity_margin: float = 0.14
     disambiguation_margin: float = 0.20
+    min_disambiguation_cosine: float = 0.50
     appearance_weight: float = 0.45
     extent_weight: float = 0.15
     spatial_weight: float = 0.40
@@ -476,6 +477,7 @@ class FourDInstanceSnapshot:
     confidence: float
     pose_revision: int
     last_observation_time_ns: int
+    last_measured_time_ns: int
     last_system_learned_ns: int
     observation_ids: tuple[str, ...]
     track_ids: tuple[str, ...]
@@ -486,6 +488,8 @@ class FourDInstanceSnapshot:
     rigid_model: RigidBodyModel | None
     articulated_model: ArticulatedJointModel | None
     skeleton: PersonSegmentedSkeleton | None
+    world_rotation: np.ndarray
+    measured_background_shift_xyz: tuple[float, float, float]
     predicted_world_center_xyz: tuple[float, float, float]
     predicted_bbox_min_xyz: tuple[float, float, float]
     predicted_bbox_max_xyz: tuple[float, float, float]
@@ -504,6 +508,7 @@ class FourDInstanceSnapshot:
             "confidence": round(self.confidence, 6),
             "pose_revision": self.pose_revision,
             "last_observation_time_ns": self.last_observation_time_ns,
+            "last_measured_time_ns": self.last_measured_time_ns,
             "last_system_learned_ns": self.last_system_learned_ns,
             "observation_ids": list(self.observation_ids),
             "track_ids": list(self.track_ids),
@@ -626,19 +631,24 @@ def evaluate_free_ray_visibility(
     box_extent_xyz: Sequence[float],
     ray_origins_world: np.ndarray,
     ray_hits_world: np.ndarray,
+    box_rotation_world: np.ndarray | None = None,
     config: FourDTrackingConfig | None = None,
     frustum: Mapping[str, Any] | None = None,
 ) -> RayClearingEvidence:
-    """Determine ``present_measured | not_visible | observed_empty_at_old_pose`` via Slab ray-AABB."""
+    """Determine ``present_measured | not_visible | observed_empty_at_old_pose`` via oriented Slab."""
     cfg = config or FourDTrackingConfig()
     center = np.asarray(_finite_vec3(box_center_world, "box_center_world"), dtype=np.float64)
     extent = np.asarray(_positive_vec3(box_extent_xyz, "box_extent_xyz"), dtype=np.float64)
+    if box_rotation_world is not None:
+        R_wo = project_so3(np.asarray(box_rotation_world, dtype=np.float64).reshape(3, 3))
+    else:
+        R_wo = np.eye(3, dtype=np.float64)
 
     full_half = 0.5 * extent
     core_half = np.maximum(cfg.min_core_half_m, full_half * cfg.core_box_scale)
     core_half = np.minimum(core_half, full_half)
-    full_min, full_max = center - full_half, center + full_half
-    core_min, core_max = center - core_half, center + core_half
+    full_min, full_max = -full_half, full_half
+    core_min, core_max = -core_half, core_half
 
     in_fov = True
     within_range = True
@@ -694,11 +704,15 @@ def evaluate_free_ray_visibility(
         )
 
     orig_v = orig[valid_r]
+    hits_v = hits[valid_r]
     ranges_v = ranges[valid_r]
-    dirs_v = vecs[valid_r] / ranges_v[:, None]
+    # Transform rays into object-centered local frame so rotated OBBs align with axes
+    orig_local = (orig_v - center[None, :]) @ R_wo
+    hits_local = (hits_v - center[None, :]) @ R_wo
+    dirs_local = (hits_local - orig_local) / ranges_v[:, None]
 
-    hit_full, t_en_full, t_ex_full = ray_aabb_slab_intersect(orig_v, dirs_v, full_min, full_max)
-    hit_core, t_en_core, t_ex_core = ray_aabb_slab_intersect(orig_v, dirs_v, core_min, core_max)
+    hit_full, t_en_full, t_ex_full = ray_aabb_slab_intersect(orig_local, dirs_local, full_min, full_max)
+    hit_core, t_en_core, t_ex_core = ray_aabb_slab_intersect(orig_local, dirs_local, core_min, core_max)
 
     tol = cfg.ray_surface_tolerance_m
     hitting_rays = 0
@@ -1056,7 +1070,7 @@ def _fit_prismatic_candidate(
     return ArticulatedJointModel(
         model_kind="articulated_prismatic",
         ref_time_ns=t_ref,
-        T_world_ref=T0,
+        T_world_ref=T_ref,
         axis_origin_world=cand.axis_origin_world,
         axis_dir_world=cand.axis_dir_world,
         q0=q0,
@@ -1238,7 +1252,15 @@ class FourDObjectTracker:
         self._next_entry_idx = 1
         self._track_to_instance: dict[str, str] = {}
         self._obs_to_instance: dict[str, str] = {}
+        self._obs_to_instances: dict[str, list[str]] = {}
+        self._deferred_observations: list[tuple[FourDObservationInput, int | None]] = []
         self._latest_pose_revision = 0
+
+    def _record_obs_instance(self, obs_id: str, iid: str) -> None:
+        self._obs_to_instance[obs_id] = iid
+        bucket = self._obs_to_instances.setdefault(obs_id, [])
+        if iid not in bucket:
+            bucket.append(iid)
 
     def _new_instance_id(self) -> str:
         iid = f"inst_{self._next_instance_idx:04d}"
@@ -1318,7 +1340,10 @@ class FourDObjectTracker:
             pa = self._static_anchors.get(ca.anchor_id)
             if pa is None:
                 continue
-            if as_of_ns is not None and pa.observation_time_ns > as_of_ns:
+            if as_of_ns is not None and (
+                pa.observation_time_ns > as_of_ns
+                or (pa.system_learned_ns is not None and pa.system_learned_ns > as_of_ns)
+            ):
                 continue
             T_prev, _ = self.ledger.resolve_observation_world_pose(
                 pa.observation_id, pose_revision=rev, as_of_ns=as_of_ns
@@ -1393,7 +1418,7 @@ class FourDObjectTracker:
         if any(e.movable_class == "dynamic_agent" for e in entries):
             movable_class = "dynamic_agent"
 
-        pose_entries = [e for e in entries if e.event_kind == "observation"]
+        pose_entries = [e for e in entries if e.event_kind in ("observation", "identity_swapped")]
         if not pose_entries:
             pose_entries = [latest]
         pose_ts = [e.observation_time_ns for e in pose_entries]
@@ -1413,8 +1438,15 @@ class FourDObjectTracker:
                 config=self.config,
             )
 
-        T_latest_world = self._entry_world_pose(pose_entries[-1], pose_revision=pose_revision, as_of_ns=as_of_ns)
+        T_latest_world = pose_ws[-1]
         world_center = T_latest_world[:3, 3]
+        world_rot = T_latest_world[:3, :3].copy()
+        last_measured_ns = pose_entries[-1].observation_time_ns
+        measured_bg = (
+            pose_entries[-1].background_shift_xyz
+            if pose_entries[-1].pose_revision == pose_revision
+            else (0.0, 0.0, 0.0)
+        )
 
         # Skeleton only when enabled and full torso+legs measured coverage exists
         skeleton: PersonSegmentedSkeleton | None = None
@@ -1430,25 +1462,32 @@ class FourDObjectTracker:
         target_t = eval_time_ns if eval_time_ns is not None else latest.observation_time_ns
         if articulated_model is not None and articulated_model.promoted:
             kin_kind = articulated_model.model_kind
-            pred_center = articulated_model.predict_center(target_t)
+            T_pred = articulated_model.predict_pose(target_t)
+            pred_center = T_pred[:3, 3]
+            pred_rot = T_pred[:3, :3]
         elif skeleton is not None:
             kin_kind = "person_skeleton"
-            dt_s = max(0.0, float(target_t - pose_entries[-1].observation_time_ns) * 1e-9)
+            dt_s = max(0.0, float(target_t - last_measured_ns) * 1e-9)
             pred_center = world_center + np.asarray(latest.velocity_xyz_mps, dtype=np.float64) * dt_s
+            pred_rot = world_rot
         elif movable_class == "dynamic_agent":
             kin_kind = "person_occupancy"
-            dt_s = max(0.0, float(target_t - pose_entries[-1].observation_time_ns) * 1e-9)
+            dt_s = max(0.0, float(target_t - last_measured_ns) * 1e-9)
             pred_center = world_center + np.asarray(latest.velocity_xyz_mps, dtype=np.float64) * dt_s
+            pred_rot = world_rot
         elif latest.current_motion_evidence in ("moving", "occluded_predicted") and len(pose_ts) >= 2:
             kin_kind = "rigid_6dof"
-            pred_center = rigid_model.predict_center(target_t)
+            T_pred = rigid_model.predict_pose(target_t)
+            pred_center = T_pred[:3, 3]
+            pred_rot = T_pred[:3, :3]
         else:
             kin_kind = "static"
             pred_center = world_center
+            pred_rot = world_rot
 
-        half = 0.5 * np.asarray(latest.extent_xyz, dtype=np.float64)
-        bbox_min = pred_center - half
-        bbox_max = pred_center + half
+        world_corners = _aabb_corners_local(latest.extent_xyz) @ pred_rot.T + pred_center[None, :]
+        bbox_min = np.min(world_corners, axis=0)
+        bbox_max = np.max(world_corners, axis=0)
 
         return FourDInstanceSnapshot(
             instance_id=instance_id,
@@ -1462,6 +1501,7 @@ class FourDObjectTracker:
             confidence=latest.confidence,
             pose_revision=pose_revision,
             last_observation_time_ns=latest.observation_time_ns,
+            last_measured_time_ns=last_measured_ns,
             last_system_learned_ns=latest.system_learned_ns,
             observation_ids=obs_ids,
             track_ids=track_ids,
@@ -1472,6 +1512,8 @@ class FourDObjectTracker:
             rigid_model=rigid_model,
             articulated_model=articulated_model,
             skeleton=skeleton,
+            world_rotation=world_rot,
+            measured_background_shift_xyz=measured_bg,
             predicted_world_center_xyz=(float(pred_center[0]), float(pred_center[1]), float(pred_center[2])),
             predicted_bbox_min_xyz=(float(bbox_min[0]), float(bbox_min[1]), float(bbox_min[2])),
             predicted_bbox_max_xyz=(float(bbox_max[0]), float(bbox_max[1]), float(bbox_max[2])),
@@ -1490,8 +1532,8 @@ class FourDObjectTracker:
         if snap.label.lower() != obs.label.lower():
             return 1e9, 0.0
 
-        # Predict instance center forward to obs_time_ns
-        dt_s = max(0.0, float(obs_time_ns - snap.last_observation_time_ns) * 1e-9)
+        # Predict instance center forward from last actual measurement time
+        dt_s = max(0.0, float(obs_time_ns - snap.last_measured_time_ns) * 1e-9)
         if snap.articulated_model is not None and snap.articulated_model.promoted:
             pred_c = snap.articulated_model.predict_center(obs_time_ns)
         elif snap.movable_class == "dynamic_agent" or snap.current_motion_evidence in ("moving", "occluded_predicted"):
@@ -1499,8 +1541,10 @@ class FourDObjectTracker:
         else:
             pred_c = np.asarray(snap.world_center_xyz, dtype=np.float64)
 
-        # Strip common static background shift before distance comparison
-        aligned_dist = float(np.linalg.norm((obs_world_center - bg_shift) - pred_c))
+        # Strip incremental static background shift between snap's frame and current frame
+        prev_bg = np.asarray(snap.measured_background_shift_xyz, dtype=np.float64)
+        delta_bg = bg_shift - prev_bg
+        aligned_dist = float(np.linalg.norm((obs_world_center - delta_bg) - pred_c))
         if aligned_dist > self.config.association_gate_m:
             return 1e9, 0.0
 
@@ -1529,6 +1573,38 @@ class FourDObjectTracker:
             affinity = min(1.0, affinity + 0.12)
         return 1.0 - affinity, float(np.clip(affinity, 0.0, 1.0))
 
+    def _flush_deferred_observations(self, up_to_ns: int | None) -> None:
+        if not self._deferred_observations:
+            return
+        ready: list[tuple[FourDObservationInput, int | None]] = []
+        remaining: list[tuple[FourDObservationInput, int | None]] = []
+        for obs, rev_hint in self._deferred_observations:
+            if up_to_ns is None or obs.system_learned_ns <= up_to_ns:
+                ready.append((obs, rev_hint))
+            else:
+                remaining.append((obs, rev_hint))
+        if not ready:
+            return
+        self._deferred_observations = remaining
+        ready.sort(key=lambda item: (item[0].system_learned_ns, item[0].observation_time_ns, item[0].observation_id))
+        grouped_batches: list[tuple[int, int | None, list[FourDObservationInput]]] = []
+        for obs, rev_hint in ready:
+            if (
+                grouped_batches
+                and grouped_batches[-1][0] == obs.system_learned_ns
+                and grouped_batches[-1][1] == rev_hint
+            ):
+                grouped_batches[-1][2].append(obs)
+            else:
+                grouped_batches.append((obs.system_learned_ns, rev_hint, [obs]))
+        for sys_t, rev_hint, batch in grouped_batches:
+            self._step_observations_impl(
+                batch,
+                pose_revision=rev_hint,
+                t_step=sys_t,
+                mark_unmatched=False,
+            )
+
     def step_observations(
         self,
         observations: Sequence[FourDObservationInput],
@@ -1543,14 +1619,58 @@ class FourDObjectTracker:
         """Ingest one synchronized batch of observations + optional static anchors & measured rays."""
         if step_time_ns is None:
             if observations:
-                t_step = max(o.observation_time_ns for o in observations)
+                t_step = max(max(o.observation_time_ns, o.system_learned_ns) for o in observations)
             elif static_anchors:
-                t_step = max(a.observation_time_ns for a in static_anchors)
+                t_step = max(
+                    max(a.observation_time_ns, a.system_learned_ns or a.observation_time_ns)
+                    for a in static_anchors
+                )
             else:
                 raise ValueError("step_time_ns required when observations and static_anchors are empty")
         else:
             t_step = _require_nonneg_int(step_time_ns, "step_time_ns")
 
+        for obs in observations:
+            if obs.observation_time_ns > t_step:
+                raise ValueError(
+                    f"observation {obs.observation_id!r} timestamp {obs.observation_time_ns} > step_time_ns {t_step}"
+                )
+
+        self._flush_deferred_observations(t_step)
+
+        learnable_now: list[FourDObservationInput] = []
+        deferred_count = 0
+        for obs in observations:
+            if obs.system_learned_ns > t_step:
+                self._deferred_observations.append((obs, pose_revision))
+                deferred_count += 1
+            else:
+                learnable_now.append(obs)
+
+        res = self._step_observations_impl(
+            learnable_now,
+            static_anchors=static_anchors,
+            free_ray_origins_w=free_ray_origins_w,
+            free_ray_hits_w=free_ray_hits_w,
+            frustum=frustum,
+            pose_revision=pose_revision,
+            t_step=t_step,
+        )
+        res["deferred_observations"] = deferred_count
+        return res
+
+    def _step_observations_impl(
+        self,
+        observations: Sequence[FourDObservationInput],
+        *,
+        static_anchors: Sequence[StaticAnchorObservation] = (),
+        free_ray_origins_w: np.ndarray | None = None,
+        free_ray_hits_w: np.ndarray | None = None,
+        frustum: Mapping[str, Any] | None = None,
+        pose_revision: int | None = None,
+        t_step: int,
+        mark_unmatched: bool = True,
+    ) -> dict[str, Any]:
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=t_step)
         self._latest_pose_revision = max(self._latest_pose_revision, rev)
 
@@ -1651,12 +1771,14 @@ class FourDObjectTracker:
                 elif mc == "unknown" and obs.movable_class != "unknown":
                     mc = obs.movable_class
 
-                # Background-stripped displacement check
+                # Background-stripped incremental displacement check (delta_bg = bg_curr - bg_prev)
                 prev_c = np.asarray(snap.world_center_xyz, dtype=np.float64)
                 curr_c = obs_world_poses[j][:3, 3]
-                rel_disp = float(np.linalg.norm((curr_c - prev_c) - bg_shift))
+                prev_bg = np.asarray(snap.measured_background_shift_xyz, dtype=np.float64)
+                delta_bg = bg_shift - prev_bg
+                rel_disp = float(np.linalg.norm((curr_c - prev_c) - delta_bg))
                 speed = float(np.linalg.norm(obs.velocity_xyz_mps))
-                dt_s = float(obs.observation_time_ns - snap.last_observation_time_ns) * 1e-9
+                dt_s = float(obs.observation_time_ns - snap.last_measured_time_ns) * 1e-9
                 est_speed = rel_disp / dt_s if dt_s > 1e-3 else speed
 
                 if mc == "dynamic_agent":
@@ -1704,7 +1826,7 @@ class FourDObjectTracker:
                     points_local=obs.points_local,
                 )
                 self._entries.append(ent)
-                self._obs_to_instance[obs.observation_id] = iid
+                self._record_obs_instance(obs.observation_id, iid)
                 if obs.track_id is not None:
                     self._track_to_instance[obs.track_id] = iid
                 self._sync_ledger_instance_link(ent, obs, status="observed")
@@ -1748,91 +1870,124 @@ class FourDObjectTracker:
                 )
             )
 
-        # Unmatched active instances: run 3D Slab free-ray test if rays supplied; else keep not_visible
+        # Unmatched active instances: run oriented 3D Slab free-ray test if rays supplied; else keep not_visible
         ray_evidences: list[RayClearingEvidence] = []
-        for i, snap in enumerate(active_snaps):
-            if i in matched_inst or i in ambiguous_inst_indices:
-                continue
-            if snap.last_existence_evidence == "observed_empty_at_old_pose":
-                continue
-            last_ent = snap.history[-1]
-            aligned_center = np.asarray(snap.world_center_xyz, dtype=np.float64) + bg_shift
-            if free_ray_origins_w is not None and free_ray_hits_w is not None:
-                ray_ev = evaluate_free_ray_visibility(
-                    instance_id=snap.instance_id,
-                    observation_id=f"raycheck:{t_step}:{snap.instance_id}",
-                    observation_time_ns=t_step,
-                    system_learned_ns=t_step,
-                    pose_revision=rev,
-                    box_center_world=aligned_center,
-                    box_extent_xyz=snap.extent_xyz,
-                    ray_origins_world=free_ray_origins_w,
-                    ray_hits_world=free_ray_hits_w,
-                    config=self.config,
-                    frustum=frustum,
-                )
-                ray_evidences.append(ray_ev)
-                outcome = ray_ev.outcome
-            else:
-                outcome = "not_visible"
+        if mark_unmatched:
+            for i, snap in enumerate(active_snaps):
+                if i in matched_inst or i in ambiguous_inst_indices:
+                    continue
+                if snap.last_existence_evidence == "observed_empty_at_old_pose":
+                    continue
+                last_ent = snap.history[-1]
+                prev_bg = np.asarray(snap.measured_background_shift_xyz, dtype=np.float64)
+                delta_bg = bg_shift - prev_bg
+                aligned_center = np.asarray(snap.world_center_xyz, dtype=np.float64) + delta_bg
+                if free_ray_origins_w is not None and free_ray_hits_w is not None:
+                    ray_ev = evaluate_free_ray_visibility(
+                        instance_id=snap.instance_id,
+                        observation_id=f"raycheck:{t_step}:{snap.instance_id}",
+                        observation_time_ns=t_step,
+                        system_learned_ns=t_step,
+                        pose_revision=rev,
+                        box_center_world=aligned_center,
+                        box_extent_xyz=snap.extent_xyz,
+                        ray_origins_world=free_ray_origins_w,
+                        ray_hits_world=free_ray_hits_w,
+                        box_rotation_world=snap.world_rotation,
+                        config=self.config,
+                        frustum=frustum,
+                    )
+                    ray_evidences.append(ray_ev)
+                    outcome = ray_ev.outcome
+                else:
+                    outcome = "not_visible"
 
-            if outcome == "observed_empty_at_old_pose":
-                new_conf = max(0.02, snap.confidence * self.config.empty_confidence_decay)
-                self._entries.append(
-                    FourDStateEntry(
-                        entry_id=self._new_entry_id("empty"),
-                        instance_id=snap.instance_id,
-                        observation_id=last_ent.observation_id,
-                        observation_time_ns=t_step,
-                        system_learned_ns=t_step,
-                        pose_revision=rev,
-                        submap_id=last_ent.submap_id,
-                        track_id=last_ent.track_id,
-                        label=snap.label,
-                        movable_class=snap.movable_class,
-                        current_motion_evidence="unknown",
-                        last_existence_evidence="observed_empty_at_old_pose",
-                        local_center_xyz=last_ent.local_center_xyz,
-                        extent_xyz=last_ent.extent_xyz,
-                        T_submap_obj=last_ent.T_submap_obj,
-                        velocity_xyz_mps=(0.0, 0.0, 0.0),
-                        confidence=new_conf,
-                        appearance_key=last_ent.appearance_key,
-                        background_shift_xyz=bg_est.translation_xyz,
-                        event_kind="empty_ray_check",
+                if outcome == "observed_empty_at_old_pose":
+                    new_conf = max(0.02, snap.confidence * self.config.empty_confidence_decay)
+                    self._entries.append(
+                        FourDStateEntry(
+                            entry_id=self._new_entry_id("empty"),
+                            instance_id=snap.instance_id,
+                            observation_id=last_ent.observation_id,
+                            observation_time_ns=t_step,
+                            system_learned_ns=t_step,
+                            pose_revision=rev,
+                            submap_id=last_ent.submap_id,
+                            track_id=last_ent.track_id,
+                            label=snap.label,
+                            movable_class=snap.movable_class,
+                            current_motion_evidence="unknown",
+                            last_existence_evidence="observed_empty_at_old_pose",
+                            local_center_xyz=last_ent.local_center_xyz,
+                            extent_xyz=last_ent.extent_xyz,
+                            T_submap_obj=last_ent.T_submap_obj,
+                            velocity_xyz_mps=(0.0, 0.0, 0.0),
+                            confidence=new_conf,
+                            appearance_key=last_ent.appearance_key,
+                            background_shift_xyz=bg_est.translation_xyz,
+                            event_kind="empty_ray_check",
+                        )
                     )
-                )
-                self._sync_ledger_status_update(last_ent, obs_time_ns=t_step, status="observed_empty_at_old_pose", conf=new_conf)
-            elif outcome == "not_visible":
-                dt_gap_s = float(t_step - snap.last_observation_time_ns) * 1e-9
-                is_moving_occluded = (
-                    snap.movable_class == "dynamic_agent" or snap.current_motion_evidence in ("moving", "occluded_predicted")
-                ) and dt_gap_s <= self.config.max_occlusion_gap_s
-                motion_ev = "occluded_predicted" if is_moving_occluded else last_ent.current_motion_evidence
-                self._entries.append(
-                    FourDStateEntry(
-                        entry_id=self._new_entry_id("occ"),
-                        instance_id=snap.instance_id,
-                        observation_id=last_ent.observation_id,
-                        observation_time_ns=t_step,
-                        system_learned_ns=t_step,
-                        pose_revision=rev,
-                        submap_id=last_ent.submap_id,
-                        track_id=last_ent.track_id,
-                        label=snap.label,
-                        movable_class=snap.movable_class,
-                        current_motion_evidence=motion_ev,
-                        last_existence_evidence="not_visible",
-                        local_center_xyz=last_ent.local_center_xyz,
-                        extent_xyz=last_ent.extent_xyz,
-                        T_submap_obj=last_ent.T_submap_obj,
-                        velocity_xyz_mps=last_ent.velocity_xyz_mps,
-                        confidence=snap.confidence,
-                        appearance_key=last_ent.appearance_key,
-                        background_shift_xyz=bg_est.translation_xyz,
-                        event_kind="occluded_predicted",
+                    self._sync_ledger_status_update(last_ent, obs_time_ns=t_step, status="observed_empty_at_old_pose", conf=new_conf)
+                elif outcome == "present_measured":
+                    self._entries.append(
+                        FourDStateEntry(
+                            entry_id=self._new_entry_id("rayhit"),
+                            instance_id=snap.instance_id,
+                            observation_id=last_ent.observation_id,
+                            observation_time_ns=t_step,
+                            system_learned_ns=t_step,
+                            pose_revision=rev,
+                            submap_id=last_ent.submap_id,
+                            track_id=last_ent.track_id,
+                            label=snap.label,
+                            movable_class=snap.movable_class,
+                            current_motion_evidence=last_ent.current_motion_evidence,
+                            last_existence_evidence="present_measured",
+                            local_center_xyz=last_ent.local_center_xyz,
+                            extent_xyz=last_ent.extent_xyz,
+                            T_submap_obj=last_ent.T_submap_obj,
+                            velocity_xyz_mps=last_ent.velocity_xyz_mps,
+                            confidence=snap.confidence,
+                            appearance_key=last_ent.appearance_key,
+                            background_shift_xyz=bg_est.translation_xyz,
+                            event_kind="ray_hit_confirm",
+                        )
                     )
-                )
+                elif outcome == "not_visible":
+                    dt_gap_s = float(t_step - snap.last_measured_time_ns) * 1e-9
+                    is_moving_occluded = (
+                        snap.movable_class == "dynamic_agent" or snap.current_motion_evidence in ("moving", "occluded_predicted")
+                    ) and dt_gap_s <= self.config.max_occlusion_gap_s
+                    motion_ev = (
+                        "occluded_predicted"
+                        if is_moving_occluded
+                        else ("unknown" if dt_gap_s > self.config.max_occlusion_gap_s and snap.movable_class == "dynamic_agent" else last_ent.current_motion_evidence)
+                    )
+                    self._entries.append(
+                        FourDStateEntry(
+                            entry_id=self._new_entry_id("occ"),
+                            instance_id=snap.instance_id,
+                            observation_id=last_ent.observation_id,
+                            observation_time_ns=t_step,
+                            system_learned_ns=t_step,
+                            pose_revision=rev,
+                            submap_id=last_ent.submap_id,
+                            track_id=last_ent.track_id,
+                            label=snap.label,
+                            movable_class=snap.movable_class,
+                            current_motion_evidence=motion_ev,
+                            last_existence_evidence="not_visible",
+                            local_center_xyz=last_ent.local_center_xyz,
+                            extent_xyz=last_ent.extent_xyz,
+                            T_submap_obj=last_ent.T_submap_obj,
+                            velocity_xyz_mps=last_ent.velocity_xyz_mps,
+                            confidence=snap.confidence,
+                            appearance_key=last_ent.appearance_key,
+                            background_shift_xyz=bg_est.translation_xyz,
+                            event_kind="occluded_predicted",
+                        )
+                    )
 
         # Spawn new instances for unmatched observations
         for j, obs in enumerate(observations):
@@ -1869,7 +2024,7 @@ class FourDObjectTracker:
                 points_local=obs.points_local,
             )
             self._entries.append(ent)
-            self._obs_to_instance[obs.observation_id] = iid
+            self._record_obs_instance(obs.observation_id, iid)
             if obs.track_id is not None:
                 self._track_to_instance[obs.track_id] = iid
             self._sync_ledger_instance_link(ent, obs, status="observed")
@@ -1981,6 +2136,7 @@ class FourDObjectTracker:
             if e.instance_id == provisional_instance_id
             and e.event_kind != "identity_swapped"
             and e.observation_time_ns <= obs_t
+            and e.system_learned_ns <= sys_t
         ]
         true_entries = [
             e
@@ -1988,28 +2144,54 @@ class FourDObjectTracker:
             if e.instance_id == true_instance_id
             and e.event_kind != "identity_swapped"
             and e.observation_time_ns <= obs_t
+            and e.system_learned_ns <= sys_t
         ]
         if not prov_entries or not true_entries:
             raise ValueError("both provisional_instance_id and true_instance_id must exist")
+        prov_entries.sort(key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
+        true_entries.sort(key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
         prov_last = prov_entries[-1]
         true_last = true_entries[-1]
+
+        def _latest_app(entries_seq: Sequence[FourDStateEntry]) -> tuple[float, ...] | None:
+            for e in reversed(entries_seq):
+                if e.appearance_key and e.appearance_key in self._appearances:
+                    return self._appearances[e.appearance_key]
+            return None
+
+        swapped = provisional_instance_id != true_instance_id
+        norm_app = _l2_normalize_optional(appearance_vector)
+        if norm_app is not None:
+            true_app = _latest_app(true_entries)
+            prov_app = _latest_app(prov_entries)
+            if true_app is not None:
+                sim_true = _cosine_similarity(true_app, norm_app)
+                if sim_true is not None and sim_true < self.config.min_disambiguation_cosine:
+                    raise ValueError(
+                        f"appearance mismatch for true_instance_id={true_instance_id!r}: cosine={sim_true:.3f} < {self.config.min_disambiguation_cosine:.3f}"
+                    )
+                if swapped and prov_app is not None and sim_true is not None:
+                    sim_prov = _cosine_similarity(prov_app, norm_app)
+                    if sim_prov is not None and sim_true <= sim_prov:
+                        raise ValueError(
+                            f"appearance favors provisional_instance_id={provisional_instance_id!r} ({sim_prov:.3f} >= {sim_true:.3f}); swap rejected"
+                        )
 
         sm_id = submap_id or prov_last.submap_id
         self._ensure_observation_registered(observation_id, obs_t, "map", sm_id)
         app_key = true_last.appearance_key
-        if appearance_vector is not None:
+        if norm_app is not None:
             app_key, _ = self.ledger.attach_appearance_embedding(
                 observation_id,
                 "map",
                 "siglip-4d",
-                appearance_vector,
+                norm_app,
                 produced_ns=sys_t,
                 crop_id=true_instance_id,
                 source_label=true_last.label,
             )
             self._appearances[app_key] = tuple(self.ledger.get_appearance_vector(app_key) or ())
 
-        swapped = provisional_instance_id != true_instance_id
         exist_ev = "identity_swapped" if swapped else "present_measured"
         center = local_center_xyz if local_center_xyz is not None else prov_last.local_center_xyz
         ext = extent_xyz if extent_xyz is not None else true_last.extent_xyz
@@ -2039,7 +2221,7 @@ class FourDObjectTracker:
         )
         self._entries.append(ent_true)
         created.append(ent_true)
-        self._obs_to_instance[observation_id] = true_instance_id
+        self._record_obs_instance(observation_id, true_instance_id)
         if prov_last.track_id is not None:
             self._track_to_instance[prov_last.track_id] = true_instance_id
 
@@ -2097,7 +2279,7 @@ class FourDObjectTracker:
         return self.step_observations(
             obs_list,
             pose_revision=pose_revision,
-            step_time_ns=max_ts if obs_list else (system_learned_ns or 0),
+            step_time_ns=max_ts if (obs_list or state_time_s is not None) else (system_learned_ns or 0),
         )
 
     def resolve_instance_id_for_track(self, track_id: str) -> str | None:
@@ -2105,6 +2287,9 @@ class FourDObjectTracker:
 
     def resolve_instance_id_for_observation(self, observation_id: str) -> str | None:
         return self._obs_to_instance.get(observation_id)
+
+    def resolve_instances_for_observation(self, observation_id: str) -> tuple[str, ...]:
+        return tuple(self._obs_to_instances.get(observation_id, ()))
 
     def query_state(
         self,
@@ -2117,6 +2302,7 @@ class FourDObjectTracker:
     ) -> dict[str, Any]:
         """Strictly causal query under single ``pose_revision`` with zero future leakage."""
         cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
+        self._flush_deferred_observations(cutoff)
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=cutoff)
         grouped = self._causal_entries_by_instance(as_of_ns=cutoff)
 
