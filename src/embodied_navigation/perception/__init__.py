@@ -1,5 +1,27 @@
 """Image/depth processing and Layer-2 vision tool clients (zero PyTorch dependency)."""
 
+from embodied_navigation.perception.dynamic_lidar_filter import (
+    DynamicFilterResult,
+    DynamicLidarFilterConfig,
+    PerPointDynamicLidarFilter,
+    Se3Trajectory,
+)
+from embodied_navigation.perception.dynamic_track_estimator import (
+    DynamicCluster,
+    DynamicOccupancyRecord,
+    DynamicTrackIMMTracker,
+    IMMTrackState,
+    IMMTrackerConfig,
+    PhotometricUpdateResult,
+    TangentialBasis,
+    TangentialPhotometricConfig,
+    TangentialPhotometricUpdater,
+    TrackVisualPatch,
+    cluster_dynamic_points,
+    compute_tangential_basis,
+    fit_torso_and_limb_envelope,
+    localization_health_from_backend_status,
+)
 from embodied_navigation.perception.vision_tools import (
     DEFAULT_CONTEXT_PROMPTS,
     GroundedDetection,
@@ -17,15 +39,33 @@ from embodied_navigation.perception.vision_tools import (
 
 __all__ = [
     "DEFAULT_CONTEXT_PROMPTS",
+    "DynamicCluster",
+    "DynamicFilterResult",
+    "DynamicLidarFilterConfig",
+    "DynamicOccupancyRecord",
+    "DynamicTrackIMMTracker",
     "GroundedDetection",
+    "IMMTrackState",
+    "IMMTrackerConfig",
+    "PerPointDynamicLidarFilter",
+    "PhotometricUpdateResult",
+    "Se3Trajectory",
+    "TangentialBasis",
+    "TangentialPhotometricConfig",
+    "TangentialPhotometricUpdater",
+    "TrackVisualPatch",
     "VisionDetection",
     "VisionToolClient",
     "build_vision_prompts",
+    "cluster_dynamic_points",
     "cluster_multilabel_detections",
+    "compute_tangential_basis",
     "decode_mask_b64",
     "encode_mask_b64",
+    "fit_torso_and_limb_envelope",
     "ground_detections_with_depth",
     "ground_mask_with_depth",
+    "localization_health_from_backend_status",
     "render_visual_enhancement_overlay",
     "suppress_overlapping_detections",
 ]
