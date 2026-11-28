@@ -2,7 +2,7 @@
 
 本包是纯 CPU 的语义地图与场景图实现：包含两层互补能力——(1) `core.py` 持有静态/动态/未知点层、对象 ID 与可查询对象表；(2) `scene_graph.py` + `backend_adapter.py` 提供以 SLAM 关键帧位姿为锚点的层次化 3D 场景图（楼层、楼梯、房间、门洞、对象），支持回环位姿重投影、显式双图原子同步、流式 `MapStore` 构图与只读查询。本包**不含** ROS、模拟器、检测器、网络或模型加载依赖，导入即用、无副作用。
 
-盘点日期 2026-11-28（分支 `feat/memory-hybrid-store-build`）。
+盘点日期 2026-11-29（分支 `feat/4d-object-seg-tracking`）。
 
 ## 模块定位与架构层级
 
@@ -26,6 +26,8 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── __init__.py          # 唯一门面：重导出核心、因果底账、混合存储、场景图与评测接口
 ├── core.py              # 点层、对象关联、修订/重投影、SE(3) 校验、快照与原子保存
 ├── causal_memory.py     # 不可变 observation_id 因果底账、SE(3) 不变过程链、推理先验与 16-bit 深度 PNG
+├── four_d_tracking.py   # 4D 物体分割与跨帧跟踪、遮挡补全、同 pose_revision 背景剥离、Slab 穿空、刚体/铰接/可选骨架
+├── four_d_eval.py       # 同输入 4D 基准套件（15cm 平移防误报、穿空 vs 遮挡、交叉解歧、铰接门升格、停步行人）
 ├── hybrid_store.py      # 大平面 Mesh 压缩 + 细部点云残差 + 支撑面/骨架元信息 + 首交射线查询
 ├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
 ├── scene_graph.py         # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
@@ -38,7 +40,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 └── scheduler.py           # 传感器时钟上的语义准入
 ```
 
-14 个跟踪文件（13 个 `.py` + 本 README）。
+16 个跟踪文件（15 个 `.py` + 本 README）。
 
 ## 逐文件职责
 
@@ -48,6 +50,8 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [__init__.py](__init__.py) | 唯一门面：重导出 `LayeredMap`、`Observation`、`PointMask`、`KeyframeSceneGraph`、`RgbIndexReport`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` 等。 | `from embodied_navigation.localization_mapping.semantic_mapping import KeyframeSceneGraph, ...` |
 | [core.py](core.py) | 点层与对象表：两个 frozen dataclass 与 `LayeredMap`；提供 `validate_rigid_pose` 校验有限刚体 SE(3) 矩阵。 | `Observation`、`PointMask`、`LayeredMap`、`read_snapshot`、`validate_rigid_pose` |
 | [causal_memory.py](causal_memory.py) | 唯一权威因果记忆底账：`ImmutableObservation`、`SubmapPoseRevision`、`EpisodicTrajectoryEdge`（SE(3) 刚体不变步间位移链）、`ReasoningPrior`、`AppearanceRecord`（仅按 `observation_id` 索引，严禁拼世界坐标）、`InstanceObservationLink`（迟到视觉仅归属源 `frame_id`）、严格前缀查询（零未来泄漏）及 16-bit 毫米压缩深度 PNG 编解码。 | `CausalMemoryLedger`、`ImmutableObservation`、`EpisodicTrajectoryEdge`、`ReasoningPrior`、`save_depth_16bit_png`、`load_depth_16bit_png`、`backproject_depth_16bit_to_points` |
+| [four_d_tracking.py](four_d_tracking.py) | 4D 物体分割、跨帧跟踪与因果状态演化：用 `observation_id` 桥接 `track_id` ↔ `instance_id` 并拆存 `movable_class / current_motion_evidence / last_existence_evidence`；同一 `pose_revision` 下剥离静态背景平移 $\Delta t_{\text{bg}}$；3D Slab 自由射线穿空判定 `observed_empty_at_old_pose` vs `not_visible`；交叉遮挡 `pending_ambiguity -> identity_swapped`；Kabsch SE(3) 刚体、留出验证门控的铰接旋转/滑动模型及门控可选分段行人骨架。 | `FourDObjectTracker`、`FourDObservationInput`、`FourDTrackingConfig`、`evaluate_free_ray_visibility`、`fit_articulated_model_with_heldout_gate`、`fit_person_segmented_skeleton` |
+| [four_d_eval.py](four_d_eval.py) | 同输入 4D 评测基准套件：对比 `naive_static_memory` 与 `causal_4d_tracking` 在 5 大场景（15 cm 回环平推防误报、家具搬移穿空 vs 遮挡保活、交叉遮挡解歧、铰接门升格 vs 静止半开门拒绝、停步行人防融墙与遮挡 ID 连续）的指标与 MOT/IDF1。 | `run_4d_benchmark_suite`、`eval_loop_shift_15cm`、`eval_moved_and_occluded`、`eval_crossing_ambiguity_swap`、`eval_articulated_door_vs_static`、`eval_stopped_pedestrian_and_occlusion` |
 | [hybrid_store.py](hybrid_store.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，支持回环 O(1) 刚性重投影与向量化 Möller–Trumbore 首交查询。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
 | [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
 | [scene_graph.py](scene_graph.py) | 关键帧锚定 3D 场景图：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
@@ -79,10 +83,12 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 
   CLI 通过 `build_scene_graph_from_map_dir` 流式逐帧提取净空并立即释放点云，显著降低大规模地图的峰值内存；RGB 索引中的坏行号与跳过数会输出至 `stderr`。
 - **点层离线 CLI**：`scripts/reconstruct_dynanav_slam_map.py` 与 `scripts/query_scene_map.py`。
+- **4D 物体分割与跟踪离线烟雾评测 CLI**：`PYTHONPATH=src python3 -B scripts/eval_4d_object_tracking.py --smoke`。
 
 ## 验证与测试入口 / 配置注意
 
 - 点层单测：[tests/unit/test_layered_mapping.py](../../../../tests/unit/test_layered_mapping.py)。
+- 4D 物体跟踪与因果状态单测：[tests/unit/test_4d_object_tracking.py](../../../../tests/unit/test_4d_object_tracking.py)。
 - 场景图与后端适配单测：[tests/unit/test_semantic_scene_graph.py](../../../../tests/unit/test_semantic_scene_graph.py)，覆盖斜坡/漂移平台楼层聚类、Z 平移不变性、跨 epoch/时间断层不连楼梯、门洞锚点持久化与重投影、房间拆分/迁移/幂等、走廊相邻建边、平行双走廊隔墙防穿墙、未知净空 `None`、流式子目录读取与路径越界拒绝、RGB 索引容错与归档解析、SE(3)/引用完整性校验、远距离空间查询过滤、代表图上限以及双图原子同步/外参合成。
 - 全量 CPU 测试：`PYTHONPATH=src python3 -B -m unittest discover -s tests/unit`。
 - 配置：本包**不读环境变量**、不写日志框架；所有阈值均为方法/构造器关键字参数默认值，调用方可显式覆盖。
