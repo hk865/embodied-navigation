@@ -531,21 +531,33 @@ def run_scenario_3_furniture_moved_and_pre_stop() -> dict[str, Any]:
                 target_label="chair",
             )
 
-            # Retrieve active candidate from refreshed Tree/Graph memory & reroute
+            # Retrieve active candidate from refreshed Tree/Graph memory & reroute using retrieved pose/ID
             active_cands = loop.retrieve_targets(
                 "chair", as_of_ns=30_500_000_000, pose_revision=0
             )
-            new_iid = loop.four_d_tracker.resolve_instance_id_for_observation("obs_m_new")
+            chosen_cand = next(
+                (c for c in active_cands if c.world_xyz is not None and c.entity_id.startswith("inst:")),
+                None,
+            )
+            if chosen_cand is None or chosen_cand.world_xyz is None:
+                raise RuntimeError(f"retrieve_targets returned no active instance candidate: {active_cands}")
+            reroute_goal = [float(v) for v in chosen_cand.world_xyz]
+            reroute_iid = chosen_cand.entity_id[5:] if chosen_cand.entity_id.startswith("inst:") else chosen_cand.entity_id
             loop.dispatch_goal(
-                p_new, target_label="chair", target_instance_id=new_iid, is_resume=True
+                reroute_goal, target_label="chair", target_instance_id=reroute_iid, is_resume=True
             )
             _tick_tracker(tracker, 30.6, [0.5, 0.0, 0.0])
-            _tick_tracker(tracker, 31.5, [1.5, 2.5, 0.0], yaw_rad=0.5 * math.pi)
+            sim_t3 = _drive_tracker_to_goal(
+                tracker, 30.7, [0.5, 0.0, 0.0], reroute_goal, yaw_rad=0.5 * math.pi
+            )
             stop_at_new = loop.verify_stop(
-                T_world_body=pose_from_xyz_yaw([1.5, 1.8, 0.0], 0.5 * math.pi),
+                T_world_body=pose_from_xyz_yaw(
+                    [reroute_goal[0], reroute_goal[1] - 0.7, reroute_goal[2]],
+                    0.5 * math.pi,
+                ),
                 pose_revision=0,
                 as_of_ns=30_500_000_000,
-                target_instance_id=new_iid,
+                target_instance_id=reroute_iid,
                 target_label="chair",
             )
             return {
@@ -554,6 +566,7 @@ def run_scenario_3_furniture_moved_and_pre_stop() -> dict[str, Any]:
                 "stop_old_allowed": stop_at_old.allowed,
                 "stop_old_reason": stop_at_old.reason,
                 "retrieved_active_ids": [c.entity_id for c in active_cands],
+                "rerouted_goal_from_memory": reroute_goal,
                 "stale_excluded_from_retrieval": f"inst:{old_iid}" not in {c.entity_id for c in active_cands},
                 "stop_new_allowed": stop_at_new.allowed,
             }
@@ -647,9 +660,35 @@ def run_scenario_4_crossing_ambiguity_and_swap() -> dict[str, Any]:
                 appearance_vector=app_b,
                 pose_revision=0,
             )
-            # Zero-future-leak check at 40.8s < 41.0s
+            # Zero-future-leak check at 40.8s < 41.0s across 4D, bridge/SceneDelta, retriever, and mailbox!
+            future_xyz = (2.2, -1.5, 0.0)
             snap_before = loop.four_d_tracker.query_instance(id_b, as_of_ns=40_800_000_000, pose_revision=0)
-            zero_future_leak = snap_before is not None and snap_before.last_existence_evidence != "identity_swapped"
+            rep_before = loop.step(
+                FourDLoopStepInput(
+                    step_time_s=40.8,
+                    pose_revision=0,
+                    T_world_body=pose_from_xyz_yaw([0.7, 0.0, 0.0], 0.0),
+                )
+            )
+            deltas_before = loop.delta_stream.poll_since(0, as_of_ns=40_800_000_000, pose_revision=0)
+            cands_before = loop.retrieve_targets("chair", as_of_ns=40_800_000_000, pose_revision=0)
+            mb_req_before = waypoint_mailbox.read_json(mb / "request.json", {}) or {}
+            zero_future_leak = (
+                snap_before is not None
+                and snap_before.last_existence_evidence != "identity_swapped"
+                and tuple(round(v, 3) for v in snap_before.world_center_xyz) != future_xyz
+                and not any(
+                    d.reason == "identity_swapped"
+                    or (d.world_xyz is not None and tuple(round(v, 3) for v in d.world_xyz) == future_xyz)
+                    for d in deltas_before
+                )
+                and not any(
+                    c.world_xyz is not None and tuple(round(v, 3) for v in c.world_xyz) == future_xyz
+                    for c in cands_before
+                )
+                and rep_before.action_taken == "continue"
+                and mb_req_before.get("goal_xyz_m") != list(future_xyz)
+            )
 
             # Step at t=41.0s -> bridge refreshes memory, loop preempts to id_b
             rep_swap = loop.step(

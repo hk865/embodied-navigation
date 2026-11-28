@@ -200,6 +200,64 @@ class TestFourDMemoryBridge(unittest.TestCase):
         occ = DynamicOccupancy(**dicts[0])
         self.assertEqual(occ.occupancy, "free")
 
+    def test_moved_object_emits_reprojected_old_pose_and_ignores_out_of_order_sync(self) -> None:
+        tracker = FourDObjectTracker()
+        stream = SceneDeltaStream()
+        retriever = TreeGraphRetriever(delta_stream=stream)
+        bridge = FourDMemoryBridge(delta_stream=stream)
+
+        tracker.ledger.publish_submap_pose("sm0", 0, np.eye(4), published_ns=0)
+        obs0 = FourDObservationInput(
+            observation_id="obs_mv_0",
+            observation_time_ns=1_000_000_000,
+            submap_id="sm0",
+            label="chair",
+            local_center_xyz=(2.0, 0.0, 0.0),
+            extent_xyz=(0.6, 0.6, 0.8),
+            movable_class="movable_furniture",
+        )
+        tracker.step_observations([obs0], pose_revision=0, step_time_ns=1_000_000_000)
+        bridge.sync_from_tracker(tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0)
+
+        # At rev=1 (+0.28 m loop shift), chair ALSO physically moves +0.60 m in Y inside submap
+        T_loop = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
+        tracker.ledger.publish_submap_pose("sm0", 1, T_loop, published_ns=2_000_000_000)
+        obs1 = FourDObservationInput(
+            observation_id="obs_mv_1",
+            observation_time_ns=2_000_000_000,
+            submap_id="sm0",
+            label="chair",
+            local_center_xyz=(2.0, 0.6, 0.0),
+            extent_xyz=(0.6, 0.6, 0.8),
+            movable_class="movable_furniture",
+        )
+        anchor1 = StaticAnchorObservation(
+            anchor_id="a_mv",
+            observation_id="obs_mv_1",
+            submap_id="sm0",
+            local_xyz=(1.0, 2.0, 0.0),
+            observation_time_ns=2_000_000_000,
+        )
+        tracker.step_observations([obs1], static_anchors=[anchor1], pose_revision=1, step_time_ns=2_000_000_000)
+        res_mv = bridge.sync_from_tracker(
+            tracker,
+            retriever=retriever,
+            as_of_ns=2_000_000_000,
+            pose_revision=1,
+            submap_poses={"sm0": (1, T_loop, 2_000_000_000)},
+        )
+        stale_deltas = [d for d in res_mv["emitted_deltas"] if d.delta_kind == "target_stale"]
+        self.assertEqual(len(stale_deltas), 1)
+        self.assertEqual(stale_deltas[0].reason, "moved_from_old_pose")
+        # Old pose MUST be loop-reprojected (2.28, 0.0, 0.0), NOT un-reprojected (2.0, 0.0, 0.0)!
+        self.assertAlmostEqual(stale_deltas[0].world_xyz[0], 2.28, places=4)
+
+        # Out-of-order retrospective sync at earlier timestamp must NOT emit backward false stale deltas
+        res_retro = bridge.sync_from_tracker(
+            tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0
+        )
+        self.assertEqual(res_retro["emitted_deltas"], ())
+
 
 class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
     def test_28cm_global_shift_with_rotation_continues_when_body_goal_safe(self) -> None:
@@ -282,6 +340,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
                 instances=[{**base, "last_existence_evidence": "observed_empty_at_old_pose"}],
                 T_world_body=T_wb,
                 expected_pose_revision=2,
+                target_label="chair",
             ).reason,
             "observed_empty_at_old_pose",
         )
@@ -290,6 +349,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
                 instances=[{**base, "last_existence_evidence": "pending_ambiguity"}],
                 T_world_body=T_wb,
                 expected_pose_revision=2,
+                target_label="chair",
             ).reason,
             "pending_ambiguity_unresolved",
         )
@@ -298,6 +358,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
                 instances=[base],
                 T_world_body=T_wb,
                 expected_pose_revision=3,
+                target_label="chair",
             ).reason,
             "pose_revision_mismatch",
         )
@@ -306,6 +367,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
                 instances=[{**base, "world_center_xyz": (-1.0, 0.0, 0.0)}],
                 T_world_body=T_wb,
                 expected_pose_revision=2,
+                target_label="chair",
             ).reason,
             "target_outside_body_fov",
         )
@@ -327,6 +389,65 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         self.assertFalse(res_swap.allowed)
         self.assertEqual(res_swap.reason, "identity_swapped_target_mismatch")
         self.assertEqual(res_swap.swapped_to_instance_id, "inst_2")
+
+    def test_validate_stop_rejects_empty_target_and_handles_multi_instance_same_label(self) -> None:
+        T_wb = pose_from_xyz_yaw([0.0, 0.0, 0.0], 0.0)
+        chair_empty = {
+            "instance_id": "chair_old",
+            "label": "chair",
+            "pose_revision": 1,
+            "last_existence_evidence": "observed_empty_at_old_pose",
+            "world_center_xyz": (0.8, 0.0, 0.0),
+        }
+        chair_behind = {
+            "instance_id": "chair_back",
+            "label": "chair",
+            "pose_revision": 1,
+            "last_existence_evidence": "present_measured",
+            "world_center_xyz": (-1.0, 0.0, 0.0),
+        }
+        chair_valid = {
+            "instance_id": "chair_front",
+            "label": "chair",
+            "pose_revision": 1,
+            "last_existence_evidence": "present_measured",
+            "world_center_xyz": (1.3, 0.0, 0.0),
+        }
+        # Empty target spec must be rejected rather than selecting an arbitrary instance
+        res_empty = validate_stop_with_4d_memory(
+            instances=[chair_valid],
+            T_world_body=T_wb,
+            expected_pose_revision=1,
+            target_instance_id=None,
+            target_label="",
+            claimed_goal_xyz_m=None,
+        )
+        self.assertFalse(res_empty.allowed)
+        self.assertEqual(res_empty.reason, "missing_stop_target_spec")
+
+        # Multi-instance same-label must skip stale/behind instances and pass on valid chair_front
+        res_multi = validate_stop_with_4d_memory(
+            instances=[chair_empty, chair_behind, chair_valid],
+            T_world_body=T_wb,
+            expected_pose_revision=1,
+            target_instance_id=None,
+            target_label="chair",
+            claimed_goal_xyz_m=None,
+        )
+        self.assertTrue(res_multi.allowed)
+        self.assertEqual(res_multi.instance_id, "chair_front")
+
+        # Claimed goal at chair_empty must NOT pass via distant chair_valid
+        res_claimed_old = validate_stop_with_4d_memory(
+            instances=[chair_empty, chair_valid],
+            T_world_body=T_wb,
+            expected_pose_revision=1,
+            target_instance_id=None,
+            target_label="chair",
+            claimed_goal_xyz_m=(0.8, 0.0, 0.0),
+            max_stop_distance_m=0.4,
+        )
+        self.assertFalse(res_claimed_old.allowed)
 
 
 class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
@@ -402,6 +523,136 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
         self.assertTrue(s5["cancel_accepted"])
         self.assertTrue(s5["cancel_run_continues"])
         self.assertTrue(s5["replanned_arrived"])
+
+    def test_default_public_constructor_and_future_published_ns_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "direct_ctor"
+            mb = run_dir / "interactive"
+            mb.mkdir(parents=True, exist_ok=True)
+            # Direct public constructor with only run_dir must NOT raise TypeError!
+            loop = FourDEmbodiedLoop(run_dir)
+            try:
+                loop.dispatch_goal([4.0, 0.0, 0.0], target_label="chair", submap_id="submap:0")
+                r0 = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=1.0,
+                        pose_revision=0,
+                        T_world_body=pose_from_xyz_yaw([0.0, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                        submap_poses={"submap:0": (0, np.eye(4), 1_000_000_000)},
+                    )
+                )
+                self.assertEqual(r0.pose_revision, 0)
+
+                # Future submap pose (published_ns=3s > step_time_s=2s) MUST NOT leak!
+                T_future = pose_from_xyz_yaw([1.5, 0.0, 0.0], 0.0)
+                r_future = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=2.0,
+                        pose_revision=1,
+                        T_world_body=pose_from_xyz_yaw([0.3, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                        submap_poses={"submap:0": (1, T_future, 3_000_000_000)},
+                    )
+                )
+                self.assertEqual(r_future.pose_revision, 0)
+                self.assertAlmostEqual(r_future.active_goal_xyz_m[0], 4.0, places=5)
+                self.assertTrue(np.allclose(loop._submap_poses["submap:0"], np.eye(4)))
+            finally:
+                loop.close()
+
+    def test_normal_walking_loop_no_false_cancel_and_same_frame_arbiter_check_and_lifecycle(self) -> None:
+        from embodied_navigation.agent.adapters.four_d_embodied_eval import (
+            _drive_tracker_to_goal,
+            _make_tracker,
+            _tick_tracker,
+        )
+        from embodied_navigation.planning.exploration import waypoint_mailbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "walk_and_gate"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            tr = _make_tracker(mb)
+            loop = FourDEmbodiedLoop(run_dir)
+            try:
+                _tick_tracker(tr, 10.0, [0.0, 0.0, 0.0])
+                loop.dispatch_goal(
+                    [4.0, 0.0, 0.0],
+                    target_label="chair",
+                    submap_id="submap:0",
+                    T_world_submap=np.eye(4),
+                )
+                _tick_tracker(tr, 10.1, [0.0, 0.0, 0.0])
+                loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=10.1,
+                        pose_revision=0,
+                        T_world_body=pose_from_xyz_yaw([0.0, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                        T_world_submap=np.eye(4),
+                    )
+                )
+                # Walk +0.30 m (> 0.25 m!) in 0.5 s WITHOUT pre_loop_T_world_body during a +0.28 m loop shift
+                T_sub_1 = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
+                rep_walk = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=10.6,
+                        pose_revision=1,
+                        T_world_body=pose_from_xyz_yaw([0.58, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                        T_world_submap=T_sub_1,
+                        submap_poses={"submap:0": (1, T_sub_1, 10_600_000_000)},
+                        post_loop_clearance_m=0.80,
+                    )
+                )
+                self.assertEqual(rep_walk.loop_gate_decision.decision, "continue")
+                self.assertEqual(rep_walk.action_taken, "continue")
+
+                # Loop clearance crisis picks alt_blocked, which is simultaneously blocked by
+                # a dynamic pedestrian in the SAME frame -> arbiter must catch & cancel!
+                loop.set_candidates(
+                    [{"id": "alt_blocked", "goal_xyz_m": [2.0, -2.0, 0.0], "clearance_m": 0.9}]
+                )
+                loop.imm_tracker.update_from_lidar(
+                    np.array([[1.2, -1.0, 0.4], [1.2, -1.1, 0.4], [1.3, -1.0, 0.4], [1.3, -1.1, 0.4]]),
+                    10.7,
+                )
+                loop.imm_tracker.update_from_lidar(
+                    np.array([[1.2, -1.0, 0.4], [1.2, -1.1, 0.4], [1.3, -1.0, 0.4], [1.3, -1.1, 0.4]]),
+                    10.8,
+                )
+                T_sub_2 = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
+                rep_blocked_alt = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=10.8,
+                        pose_revision=2,
+                        T_world_body=pose_from_xyz_yaw([0.58, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                        T_world_submap=T_sub_2,
+                        submap_poses={"submap:0": (2, T_sub_2, 10_800_000_000)},
+                        post_loop_clearance_m=0.20,
+                    )
+                )
+                self.assertEqual(rep_blocked_alt.loop_gate_decision.decision, "preempt")
+                self.assertEqual(rep_blocked_alt.action_taken, "cancel")
+                self.assertIsNone(rep_blocked_alt.active_seq)
+
+                # Dispatch new waypoint, complete it, and verify obs_mb reconciliation clears _active_seq
+                _tick_tracker(tr, 10.9, [0.58, 0.0, 0.0])
+                loop.dispatch_goal([1.5, 0.0, 0.0], target_label="chair", is_resume=True)
+                _tick_tracker(tr, 11.0, [0.58, 0.0, 0.0])
+                sim_t = _drive_tracker_to_goal(tr, 11.1, [0.58, 0.0, 0.0], [1.5, 0.0, 0.0])
+                rep_done = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=sim_t,
+                        pose_revision=2,
+                        T_world_body=pose_from_xyz_yaw([1.5, 0.0, 0.0], 0.0),
+                    )
+                )
+                self.assertIsNone(rep_done.active_seq)
+                self.assertEqual(rep_done.action_taken, "none")
+            finally:
+                loop.close()
 
 
 if __name__ == "__main__":

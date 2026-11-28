@@ -368,6 +368,175 @@ def validate_stop_with_4d_memory(
     )
     norm_label = target_label.strip().lower()
 
+    if not norm_target_id and not norm_label and claimed_goal_xyz_m is None:
+        return FourDStopValidationResult(
+            allowed=False,
+            reason="missing_stop_target_spec",
+            pose_revision=int(expected_pose_revision or 0),
+        )
+
+    def _validate_single_instance(matched_obj: Any) -> FourDStopValidationResult:
+        inst_id = str(_extract_attr(matched_obj, "instance_id", ""))
+        inst_rev = int(_extract_attr(matched_obj, "pose_revision", 0))
+        inst_label = str(_extract_attr(matched_obj, "label", "")).strip().lower()
+        existence = str(_extract_attr(matched_obj, "last_existence_evidence", "unknown"))
+        wxyz = _extract_attr(matched_obj, "world_center_xyz", None)
+
+        if expected_pose_revision is not None and inst_rev != int(expected_pose_revision):
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="pose_revision_mismatch",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if norm_label and inst_label and inst_label != norm_label:
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_label_mismatch",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+                metadata={"expected_label": norm_label, "actual_label": inst_label},
+            )
+
+        if existence == "observed_empty_at_old_pose":
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="observed_empty_at_old_pose",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if existence == "pending_ambiguity":
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="pending_ambiguity_unresolved",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if existence == "not_visible":
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_not_visible",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if existence not in ("present_measured", "identity_swapped"):
+            return FourDStopValidationResult(
+                allowed=False,
+                reason=f"invalid_existence_evidence:{existence}",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if wxyz is None:
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="missing_instance_world_center",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+            )
+
+        if claimed_goal_xyz_m is not None:
+            claimed_dist = float(
+                math.dist(
+                    (float(wxyz[0]), float(wxyz[1]), float(wxyz[2])),
+                    (
+                        float(claimed_goal_xyz_m[0]),
+                        float(claimed_goal_xyz_m[1]),
+                        float(claimed_goal_xyz_m[2]),
+                    ),
+                )
+            )
+            if claimed_dist > float(max_stop_distance_m):
+                return FourDStopValidationResult(
+                    allowed=False,
+                    reason="claimed_goal_instance_mismatch",
+                    instance_id=inst_id,
+                    pose_revision=inst_rev,
+                    existence_evidence=existence,
+                    metadata={"claimed_goal_distance_m": round(claimed_dist, 4)},
+                )
+
+        p_body = (Tbw[:3, :3] @ np.asarray(wxyz, dtype=np.float64).reshape(3)) + Tbw[:3, 3]
+        body_dist_m = float(np.linalg.norm(p_body))
+        bearing_rad = abs(math.atan2(float(p_body[1]), float(p_body[0])))
+        in_fov = (
+            float(p_body[0]) > 0.0
+            and bearing_rad <= 0.5 * float(horizontal_fov_rad)
+            and abs(float(p_body[2])) <= float(max_vertical_offset_m)
+        )
+
+        if explicit_occluded:
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_occluded",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+                body_distance_m=body_dist_m,
+                in_fov=False,
+            )
+
+        if abs(float(p_body[2])) > float(max_vertical_offset_m):
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_vertical_offset_exceeded",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+                body_distance_m=body_dist_m,
+                in_fov=in_fov,
+            )
+
+        if body_dist_m > float(max_stop_distance_m):
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_out_of_stop_range",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+                body_distance_m=body_dist_m,
+                in_fov=in_fov,
+            )
+
+        if require_forward_fov and not in_fov:
+            return FourDStopValidationResult(
+                allowed=False,
+                reason="target_outside_body_fov",
+                instance_id=inst_id,
+                pose_revision=inst_rev,
+                existence_evidence=existence,
+                body_distance_m=body_dist_m,
+                in_fov=False,
+            )
+
+        return FourDStopValidationResult(
+            allowed=True,
+            reason="verified_4d_stop",
+            instance_id=inst_id,
+            pose_revision=inst_rev,
+            existence_evidence=existence,
+            body_distance_m=body_dist_m,
+            in_fov=in_fov,
+            swapped_to_instance_id=(
+                inst_id if existence == "identity_swapped" else None
+            ),
+            metadata={
+                "body_xyz": [round(float(v), 4) for v in p_body],
+                "bearing_rad": round(bearing_rad, 4),
+            },
+        )
+
     # Check if another instance absorbed identity_swapped FROM our target_instance_id.
     if norm_target_id:
         for cand in instances:
@@ -394,38 +563,9 @@ def validate_stop_with_4d_memory(
                     metadata={"expected_true_instance_id": cand_id},
                 )
 
-    matched = None
-    if norm_target_id:
         for cand in instances:
-            cid = str(_extract_attr(cand, "instance_id", ""))
-            if cid == norm_target_id:
-                matched = cand
-                break
-    else:
-        candidates = []
-        for cand in instances:
-            clbl = str(_extract_attr(cand, "label", "")).strip().lower()
-            if norm_label and clbl != norm_label:
-                continue
-            wxyz = _extract_attr(cand, "world_center_xyz", None)
-            if wxyz is None:
-                continue
-            if claimed_goal_xyz_m is not None:
-                d_ref = float(
-                    math.dist(
-                        (float(wxyz[0]), float(wxyz[1]), float(wxyz[2])),
-                        (float(claimed_goal_xyz_m[0]), float(claimed_goal_xyz_m[1]), float(claimed_goal_xyz_m[2])),
-                    )
-                )
-            else:
-                p_b = (Tbw[:3, :3] @ np.asarray(wxyz, dtype=np.float64)) + Tbw[:3, 3]
-                d_ref = float(np.linalg.norm(p_b))
-            candidates.append((d_ref, cand))
-        if candidates:
-            candidates.sort(key=lambda item: item[0])
-            matched = candidates[0][1]
-
-    if matched is None:
+            if str(_extract_attr(cand, "instance_id", "")) == norm_target_id:
+                return _validate_single_instance(cand)
         return FourDStopValidationResult(
             allowed=False,
             reason="target_instance_not_found",
@@ -433,142 +573,40 @@ def validate_stop_with_4d_memory(
             pose_revision=int(expected_pose_revision or 0),
         )
 
-    inst_id = str(_extract_attr(matched, "instance_id", ""))
-    inst_rev = int(_extract_attr(matched, "pose_revision", 0))
-    inst_label = str(_extract_attr(matched, "label", "")).strip().lower()
-    existence = str(_extract_attr(matched, "last_existence_evidence", "unknown"))
-    wxyz = _extract_attr(matched, "world_center_xyz", None)
+    # Unspecified target_instance_id: evaluate all label-matched candidates sorted by reference distance.
+    candidates: list[tuple[float, Any]] = []
+    for cand in instances:
+        clbl = str(_extract_attr(cand, "label", "")).strip().lower()
+        if norm_label and clbl != norm_label:
+            continue
+        wxyz = _extract_attr(cand, "world_center_xyz", None)
+        if wxyz is None:
+            continue
+        if claimed_goal_xyz_m is not None:
+            d_ref = float(
+                math.dist(
+                    (float(wxyz[0]), float(wxyz[1]), float(wxyz[2])),
+                    (float(claimed_goal_xyz_m[0]), float(claimed_goal_xyz_m[1]), float(claimed_goal_xyz_m[2])),
+                )
+            )
+        else:
+            p_b = (Tbw[:3, :3] @ np.asarray(wxyz, dtype=np.float64)) + Tbw[:3, 3]
+            d_ref = float(np.linalg.norm(p_b))
+        candidates.append((d_ref, cand))
 
-    if expected_pose_revision is not None and inst_rev != int(expected_pose_revision):
+    if not candidates:
         return FourDStopValidationResult(
             allowed=False,
-            reason="pose_revision_mismatch",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
+            reason="target_instance_not_found",
+            instance_id=None,
+            pose_revision=int(expected_pose_revision or 0),
         )
 
-    if norm_label and inst_label and inst_label != norm_label:
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_label_mismatch",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-            metadata={"expected_label": norm_label, "actual_label": inst_label},
-        )
-
-    if existence == "observed_empty_at_old_pose":
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="observed_empty_at_old_pose",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-        )
-
-    if existence == "pending_ambiguity":
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="pending_ambiguity_unresolved",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-        )
-
-    if existence == "not_visible":
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_not_visible",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-        )
-
-    if existence not in ("present_measured", "identity_swapped"):
-        return FourDStopValidationResult(
-            allowed=False,
-            reason=f"invalid_existence_evidence:{existence}",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-        )
-
-    if wxyz is None:
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="missing_instance_world_center",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-        )
-
-    p_body = (Tbw[:3, :3] @ np.asarray(wxyz, dtype=np.float64).reshape(3)) + Tbw[:3, 3]
-    body_dist_m = float(np.linalg.norm(p_body))
-    bearing_rad = abs(math.atan2(float(p_body[1]), float(p_body[0])))
-    in_fov = (
-        float(p_body[0]) > 0.0
-        and bearing_rad <= 0.5 * float(horizontal_fov_rad)
-        and abs(float(p_body[2])) <= float(max_vertical_offset_m)
-    )
-
-    if explicit_occluded:
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_occluded",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-            body_distance_m=body_dist_m,
-            in_fov=False,
-        )
-
-    if abs(float(p_body[2])) > float(max_vertical_offset_m):
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_vertical_offset_exceeded",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-            body_distance_m=body_dist_m,
-            in_fov=in_fov,
-        )
-
-    if body_dist_m > float(max_stop_distance_m):
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_out_of_stop_range",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-            body_distance_m=body_dist_m,
-            in_fov=in_fov,
-        )
-
-    if require_forward_fov and not in_fov:
-        return FourDStopValidationResult(
-            allowed=False,
-            reason="target_outside_body_fov",
-            instance_id=inst_id,
-            pose_revision=inst_rev,
-            existence_evidence=existence,
-            body_distance_m=body_dist_m,
-            in_fov=False,
-        )
-
-    return FourDStopValidationResult(
-        allowed=True,
-        reason="verified_4d_stop",
-        instance_id=inst_id,
-        pose_revision=inst_rev,
-        existence_evidence=existence,
-        body_distance_m=body_dist_m,
-        in_fov=in_fov,
-        swapped_to_instance_id=(
-            inst_id if existence == "identity_swapped" else None
-        ),
-        metadata={
-            "body_xyz": [round(float(v), 4) for v in p_body],
-            "bearing_rad": round(bearing_rad, 4),
-        },
-    )
+    candidates.sort(key=lambda item: item[0])
+    failures: list[FourDStopValidationResult] = []
+    for _, cand in candidates:
+        res = _validate_single_instance(cand)
+        if res.allowed:
+            return res
+        failures.append(res)
+    return failures[0]

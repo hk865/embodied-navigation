@@ -243,6 +243,8 @@ class _SyncedInstanceRecord:
     submap_id: str
     local_center_xyz: tuple[float, float, float]
     last_entry_id: str
+    last_observation_time_ns: int = 0
+    last_system_learned_ns: int = 0
     swapped_with_instance_id: str | None = None
 
 
@@ -471,6 +473,15 @@ class FourDMemoryBridge:
             inst_nid = f"inst:{snap.instance_id}"
             prev = self._synced.get(snap.instance_id)
 
+            # Enforce per-instance monotonic observation/learned progression so retrospective
+            # or out-of-order syncs never emit backward false displacement/stale deltas.
+            if prev is not None and (learned_ns, ts_ns, rev) < (
+                prev.last_system_learned_ns,
+                prev.last_observation_time_ns,
+                prev.pose_revision,
+            ):
+                continue
+
             # Never emit deletion/empty deltas when not_visible or pending_ambiguity!
             if ev in ("not_visible", "pending_ambiguity"):
                 if retriever is not None and inst_nid in retriever.graph._nodes:
@@ -483,6 +494,8 @@ class FourDMemoryBridge:
                     submap_id=prev.submap_id if prev is not None else latest.submap_id,
                     local_center_xyz=prev.local_center_xyz if prev is not None else latest.local_center_xyz,
                     last_entry_id=latest.entry_id,
+                    last_observation_time_ns=ts_ns,
+                    last_system_learned_ns=learned_ns,
                     swapped_with_instance_id=snap.swapped_with_instance_id,
                 )
                 continue
@@ -526,6 +539,8 @@ class FourDMemoryBridge:
                     submap_id=latest.submap_id,
                     local_center_xyz=latest.local_center_xyz,
                     last_entry_id=latest.entry_id,
+                    last_observation_time_ns=ts_ns,
+                    last_system_learned_ns=learned_ns,
                     swapped_with_instance_id=snap.swapped_with_instance_id,
                 )
                 continue
@@ -573,16 +588,42 @@ class FourDMemoryBridge:
                     submap_id=latest.submap_id,
                     local_center_xyz=latest.local_center_xyz,
                     last_entry_id=latest.entry_id,
+                    last_observation_time_ns=ts_ns,
+                    last_system_learned_ns=learned_ns,
                     swapped_with_instance_id=snap.swapped_with_instance_id,
                 )
                 continue
 
             # ev == "present_measured"
             self._stale_instances.pop(snap.instance_id, None)
-            moved_from_prev_world: tuple[float, float, float] | None = None
+            moved_from_reproj_world: tuple[float, float, float] | None = None
             if prev is not None and snap.movable_class != "dynamic_agent":
-                # Compare in the same submap frame so pure global loop corrections do NOT
-                # masquerade as physical object displacement!
+                # Resolve previous local center into the CURRENT pose_revision world frame
+                # so global loop corrections never pollute old-pose coordinates or trigger false moves.
+                T_ws_prev = None
+                if retriever is not None:
+                    T_ws_prev = retriever.graph.resolve_submap_pose(
+                        prev.submap_id, as_of_ns=as_of_ns, pose_revision=rev
+                    )
+                if T_ws_prev is None and hasattr(tracker, "ledger"):
+                    resolved_ledger = tracker.ledger.resolve_submap_pose(
+                        prev.submap_id, pose_revision=rev, as_of_ns=as_of_ns
+                    )
+                    if resolved_ledger is not None:
+                        T_ws_prev = resolved_ledger[0]
+
+                if T_ws_prev is not None:
+                    reproj_prev_arr = (
+                        T_ws_prev[:3, :3] @ np.asarray(prev.local_center_xyz, dtype=np.float64)
+                    ) + T_ws_prev[:3, 3]
+                    reproj_prev_world = (
+                        float(reproj_prev_arr[0]),
+                        float(reproj_prev_arr[1]),
+                        float(reproj_prev_arr[2]),
+                    )
+                else:
+                    reproj_prev_world = prev.world_center_xyz
+
                 if prev.submap_id == latest.submap_id:
                     disp_m = float(
                         np.linalg.norm(
@@ -590,23 +631,17 @@ class FourDMemoryBridge:
                             - np.asarray(prev.local_center_xyz, dtype=np.float64)
                         )
                     )
-                elif retriever is not None:
-                    T_ws_prev = retriever.graph.resolve_submap_pose(
-                        prev.submap_id, as_of_ns=as_of_ns, pose_revision=rev
-                    )
-                    if T_ws_prev is not None:
-                        reproj_prev = (T_ws_prev[:3, :3] @ np.asarray(prev.local_center_xyz)) + T_ws_prev[:3, 3]
-                        disp_m = float(
-                            np.linalg.norm(
-                                np.asarray(snap.world_center_xyz, dtype=np.float64) - reproj_prev
-                            )
+                elif T_ws_prev is not None:
+                    disp_m = float(
+                        np.linalg.norm(
+                            np.asarray(snap.world_center_xyz, dtype=np.float64)
+                            - np.asarray(reproj_prev_world, dtype=np.float64)
                         )
-                    else:
-                        disp_m = 0.0
+                    )
                 else:
                     disp_m = 0.0
                 if disp_m >= self.move_threshold_m:
-                    moved_from_prev_world = prev.world_center_xyz
+                    moved_from_reproj_world = reproj_prev_world
 
             if retriever is not None:
                 self._upsert_retriever_instance(
@@ -620,7 +655,7 @@ class FourDMemoryBridge:
                 )
                 refreshed_nodes += 1
 
-            if moved_from_prev_world is not None:
+            if moved_from_reproj_world is not None:
                 stale_delta = self._emit_once(
                     stream,
                     instance_id=snap.instance_id,
@@ -630,9 +665,9 @@ class FourDMemoryBridge:
                     pose_revision=rev,
                     timestamp_ns=ts_ns,
                     learned_ns=learned_ns,
-                    confidence=0.90,
-                    reason="observed_empty_at_old_pose",
-                    world_xyz=moved_from_prev_world,
+                    confidence=float(snap.confidence),
+                    reason="moved_from_old_pose",
+                    world_xyz=moved_from_reproj_world,
                     entry_id=f"{latest.entry_id}:moved_old",
                     action_epoch=action_epoch,
                 )
@@ -644,7 +679,7 @@ class FourDMemoryBridge:
                 snap.movable_class != "dynamic_agent"
                 and (
                     prev is None
-                    or moved_from_prev_world is not None
+                    or moved_from_reproj_world is not None
                     or prev.existence_evidence == "pending_ambiguity"
                 )
             )
@@ -674,6 +709,8 @@ class FourDMemoryBridge:
                 submap_id=latest.submap_id,
                 local_center_xyz=latest.local_center_xyz,
                 last_entry_id=latest.entry_id,
+                last_observation_time_ns=ts_ns,
+                last_system_learned_ns=learned_ns,
                 swapped_with_instance_id=snap.swapped_with_instance_id,
             )
 
@@ -759,4 +796,3 @@ class FourDMemoryBridge:
             corridor_block_distance_m=corridor_block_distance_m,
             default_valid_horizon_s=default_valid_horizon_s,
         )
-

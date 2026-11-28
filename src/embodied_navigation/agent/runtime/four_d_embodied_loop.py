@@ -75,9 +75,13 @@ def _convert_memory_delta_to_arbiter(delta: Any) -> SceneDelta | None:
     valid_until_ns = getattr(delta, "valid_until_ns", None)
     valid_until_s = float(valid_until_ns) * 1e-9 if valid_until_ns is not None else None
 
-    if kind == "target_stale" or reason == "observed_empty_at_old_pose":
+    if kind == "target_stale" or reason in ("observed_empty_at_old_pose", "moved_from_old_pose"):
         arb_kind = "target_stale"
-        ev_status = "observed_empty_at_old_pose"
+        ev_status = (
+            "observed_empty_at_old_pose"
+            if reason == "observed_empty_at_old_pose"
+            else "observed"
+        )
     elif reason == "identity_swapped":
         arb_kind = "target_candidate"
         ev_status = "identity_swapped"
@@ -166,7 +170,7 @@ class FourDEmbodiedLoop:
         cls, builder: Callable[..., dict[str, Any]]
     ) -> None:
         """Register the L7 adapter factory supplying concrete lower-layer components."""
-        cls._default_components_builder = builder
+        cls._default_components_builder = staticmethod(builder)
 
     def __init__(
         self,
@@ -206,8 +210,9 @@ class FourDEmbodiedLoop:
             )
         )
         defaults: dict[str, Any] = {}
-        if missing_any and self._default_components_builder is not None:
-            defaults = self._default_components_builder(
+        builder = FourDEmbodiedLoop._default_components_builder
+        if missing_any and builder is not None:
+            defaults = builder(
                 run_dir=self.run_dir,
                 mailbox=mailbox,
                 pose_source=self.pose_source,
@@ -245,9 +250,13 @@ class FourDEmbodiedLoop:
         self._available_candidates: list[dict[str, Any]] = []
 
         self._prev_pose_revision: int = -1
+        self._prev_step_time_s: float | None = None
         self._prev_T_world_body: np.ndarray | None = None
         self._prev_T_world_goal: np.ndarray | None = None
+        self._nominal_max_speed_mps: float = 0.75
         self._submap_poses: dict[str, np.ndarray] = {}
+        self._prev_submap_poses: dict[str, np.ndarray] = {}
+        self._submap_pose_revs: dict[str, int] = {}
         self._delta_seen_seqs: set[int] = set()
         self._delta_cursor: int = 0
 
@@ -410,9 +419,14 @@ class FourDEmbodiedLoop:
             submap_id, int(pose_revision), T_valid, published_ns=int(published_ns)
         )
 
-    def _sync_submap_poses(self, step_input: FourDLoopStepInput, step_ns: int) -> None:
+    def _sync_submap_poses(
+        self, step_input: FourDLoopStepInput, step_ns: int
+    ) -> dict[str, tuple[int, np.ndarray, int]] | None:
+        self._prev_submap_poses = {k: v.copy() for k, v in self._submap_poses.items()}
         ledger = getattr(self.four_d_tracker, "ledger", None)
+        causal_submap_poses: dict[str, tuple[int, np.ndarray, int]] | None = None
         if step_input.submap_poses is not None:
+            causal_submap_poses = {}
             for sid, item in step_input.submap_poses.items():
                 if len(item) >= 3:
                     rev_i, T_ws, pub_ns = int(item[0]), item[1], int(item[2])
@@ -420,20 +434,74 @@ class FourDEmbodiedLoop:
                     rev_i, T_ws = int(item[0]), item[1]
                     pub_ns = step_ns
                 T_valid = _validate_se3_matrix(T_ws, f"submap_poses[{sid!r}]")
-                self._submap_poses[str(sid)] = T_valid
                 self._publish_submap_if_new(ledger, str(sid), rev_i, T_valid, pub_ns)
+                # Strictly gate active runtime poses by published_ns <= step_ns (zero future leak).
+                if pub_ns <= step_ns and rev_i >= self._submap_pose_revs.get(str(sid), -1):
+                    self._submap_poses[str(sid)] = T_valid
+                    self._submap_pose_revs[str(sid)] = rev_i
+                    causal_submap_poses[str(sid)] = (rev_i, T_valid, pub_ns)
         elif step_input.T_world_submap is not None:
             T_valid = _validate_se3_matrix(step_input.T_world_submap, "T_world_submap")
             self._submap_poses[step_input.submap_id] = T_valid
+            self._submap_pose_revs[step_input.submap_id] = int(step_input.pose_revision)
             self._publish_submap_if_new(
                 ledger, step_input.submap_id, int(step_input.pose_revision), T_valid, step_ns
             )
         elif ledger is not None and step_input.submap_id not in self._submap_poses:
             T_id = np.eye(4, dtype=np.float64)
             self._submap_poses[step_input.submap_id] = T_id
+            self._submap_pose_revs[step_input.submap_id] = int(step_input.pose_revision)
             self._publish_submap_if_new(
                 ledger, step_input.submap_id, int(step_input.pose_revision), T_id, step_ns
             )
+        return causal_submap_poses or None
+
+    def _reconcile_active_waypoint_from_obs(self, obs_mb: Mapping[str, Any] | None) -> None:
+        if self._active_seq is None or not isinstance(obs_mb, Mapping):
+            return
+        wps = obs_mb.get("waypoints")
+        if not isinstance(wps, Mapping):
+            return
+        last_res = wps.get("last_result")
+        terminal_events = frozenset(
+            {
+                "waypoint_reached",
+                "waypoint_failed",
+                "waypoint_dropped",
+                "waypoint_expired",
+                "action_cancelled",
+                "action_expired",
+                "request_rejected",
+                "waypoint_rejected",
+                "terminal",
+            }
+        )
+        should_clear = False
+        if isinstance(last_res, Mapping):
+            ev_name = str(last_res.get("event") or "")
+            if ev_name == "terminal" or (
+                last_res.get("seq") == self._active_seq and ev_name in terminal_events
+            ):
+                should_clear = True
+        if not should_clear:
+            obs_active_seq = wps.get("active_seq")
+            queued = wps.get("queued", 0)
+            phase = str(wps.get("phase") or "").lower()
+            cur_epoch = wps.get("current_epoch")
+            if (
+                obs_active_seq is None
+                and queued == 0
+                and phase in ("idle", "terminal")
+                and isinstance(cur_epoch, int)
+                and not isinstance(cur_epoch, bool)
+                and cur_epoch >= self.adapter.action_epoch
+            ):
+                should_clear = True
+        if should_clear:
+            self._active_seq = None
+            self._active_goal_xyz_m = None
+            self._active_goal_local_pose = None
+            self._prev_T_world_goal = None
 
     def _resolve_current_world_goal(self) -> np.ndarray | None:
         if self._active_goal_local_pose is not None and self._active_goal_submap_id in self._submap_poses:
@@ -511,7 +579,20 @@ class FourDEmbodiedLoop:
         rev = int(step_input.pose_revision)
         self._metrics["steps"] += 1
 
-        self._sync_submap_poses(step_input, step_ns)
+        causal_submap_poses = self._sync_submap_poses(step_input, step_ns)
+        obs_mb = self.adapter.read_observation()
+        self._reconcile_active_waypoint_from_obs(obs_mb)
+        T_wg_curr = self._resolve_current_world_goal()
+        if self._active_seq is not None and T_wg_curr is not None:
+            self._active_goal_xyz_m = (
+                float(T_wg_curr[0, 3]),
+                float(T_wg_curr[1, 3]),
+                float(T_wg_curr[2, 3]),
+            )
+        effective_rev = min(
+            rev,
+            self._submap_pose_revs.get(step_input.submap_id, rev),
+        )
 
         # 1) Mainline 3 dynamic perception (deskewed 10 Hz LiDAR + 30 Hz IMM)
         dyn_point_count = 0
@@ -548,7 +629,7 @@ class FourDEmbodiedLoop:
                 T_world_submap=self._submap_poses.get(step_input.submap_id),
                 appearance_vectors=step_input.dynamic_track_appearances,
                 system_learned_ns=step_ns,
-                pose_revision=rev,
+                pose_revision=effective_rev,
                 state_time_s=step_t,
             )
         if (
@@ -565,7 +646,7 @@ class FourDEmbodiedLoop:
                 free_ray_origins_w=step_input.free_ray_origins_w,
                 free_ray_hits_w=step_input.free_ray_hits_w,
                 frustum=step_input.frustum,
-                pose_revision=rev,
+                pose_revision=effective_rev,
                 step_time_ns=step_ns,
             )
         for disamb in step_input.delayed_disambiguations:
@@ -577,18 +658,18 @@ class FourDEmbodiedLoop:
             retriever=self.retriever,
             delta_stream=self.delta_stream,
             as_of_ns=step_ns,
-            pose_revision=rev,
-            submap_poses=step_input.submap_poses,
+            pose_revision=effective_rev,
+            submap_poses=causal_submap_poses,
             action_epoch=self.adapter.action_epoch,
         )
         four_d_state = self.four_d_tracker.query_state(
             as_of_ns=step_ns,
-            pose_revision=rev,
+            pose_revision=effective_rev,
             eval_time_ns=step_ns,
         )
         arb_deltas = self._poll_arbiter_deltas(
             step_ns=step_ns,
-            pose_revision=rev,
+            pose_revision=effective_rev,
             four_d_instances=four_d_state["instances"],
         )
 
@@ -597,7 +678,7 @@ class FourDEmbodiedLoop:
             imm_records=imm_records,
             four_d_tracker=self.four_d_tracker,
             as_of_ns=step_ns,
-            pose_revision=rev,
+            pose_revision=effective_rev,
             robot_xyz_m=robot_xyz,
             goal_xyz_m=self._active_goal_xyz_m,
         )
@@ -612,23 +693,56 @@ class FourDEmbodiedLoop:
             if d.get("track_id") != active_target_4d_tid
         )
 
+        # Parse localization health & observation context once for loop gate + arbiter.
+        health: LocalizationHealth | None = None
+        if isinstance(step_input.localization_health, LocalizationHealth):
+            health = step_input.localization_health
+        elif isinstance(step_input.localization_health, Mapping):
+            health = LocalizationHealth.from_backend_status(
+                dict(step_input.localization_health)
+            )
+        wps = (
+            obs_mb.get("waypoints")
+            if isinstance(obs_mb, Mapping) and isinstance(obs_mb.get("waypoints"), Mapping)
+            else {}
+        )
+        tc = (
+            obs_mb.get("turning_circle")
+            if isinstance(obs_mb, Mapping) and isinstance(obs_mb.get("turning_circle"), Mapping)
+            else {}
+        )
+
         # 4) Loop-closure body-frame relative goal & clearance risk gate
         loop_gate_decision: LoopClearanceDecision | None = None
         arb_decision: ArbiterDecision | None = None
         mailbox_payload: dict[str, Any] | None = None
         action_taken = "none"
 
-        T_wg_curr = self._resolve_current_world_goal()
-        obs_mb = self.adapter.read_observation()
-        T_wb_prev_gate = (
-            _validate_se3_matrix(step_input.pre_loop_T_world_body, "pre_loop_T_world_body")
-            if step_input.pre_loop_T_world_body is not None
-            else self._prev_T_world_body
-        )
+        T_wb_prev_gate: np.ndarray | None = None
+        if step_input.pre_loop_T_world_body is not None:
+            T_wb_prev_gate = _validate_se3_matrix(
+                step_input.pre_loop_T_world_body, "pre_loop_T_world_body"
+            )
+        elif self._prev_T_world_body is not None:
+            T_wb_prev_gate = self._prev_T_world_body
+            T_ws_prev = self._prev_submap_poses.get(step_input.submap_id)
+            T_ws_curr = self._submap_poses.get(step_input.submap_id)
+            if (
+                T_ws_prev is not None
+                and T_ws_curr is not None
+                and self._prev_step_time_s is not None
+            ):
+                dt = max(0.0, step_t - self._prev_step_time_s)
+                if dt > 0.0:
+                    T_sb_prev = _invert_se3(T_ws_prev) @ self._prev_T_world_body
+                    T_sb_curr = _invert_se3(T_ws_curr) @ T_wb
+                    submap_step_dist = float(np.linalg.norm(T_sb_curr[:3, 3] - T_sb_prev[:3, 3]))
+                    if submap_step_dist <= self._nominal_max_speed_mps * dt + 1e-6:
+                        T_wb_prev_gate = T_ws_prev @ T_sb_curr
 
         if (
             self._active_seq is not None
-            and rev > self._prev_pose_revision
+            and effective_rev > self._prev_pose_revision
             and T_wb_prev_gate is not None
             and self._prev_T_world_goal is not None
             and T_wg_curr is not None
@@ -646,26 +760,88 @@ class FourDEmbodiedLoop:
             )
             if loop_gate_decision.decision == "continue":
                 self._metrics["loop_continues"] += 1
-                self._active_goal_xyz_m = (
-                    float(T_wg_curr[0, 3]),
-                    float(T_wg_curr[1, 3]),
-                    float(T_wg_curr[2, 3]),
-                )
             elif (
                 loop_gate_decision.decision == "preempt"
                 and loop_gate_decision.selected_goal_xyz_m is not None
             ):
-                self._metrics["loop_preempts"] += 1
-                mailbox_payload = self.dispatch_goal(
-                    loop_gate_decision.selected_goal_xyz_m,
-                    target_label=self._active_target_label,
-                    target_instance_id=self._active_target_instance_id,
-                    submap_id=step_input.submap_id,
-                    T_world_submap=self._submap_poses.get(step_input.submap_id),
-                    preempt=True,
-                    obs=obs_mb,
+                # Re-verify the loop-gate alternate candidate through EventDrivenTaskArbiter
+                # in the SAME frame (so dynamic obstacles blocking that alternate are caught!).
+                alt_goal = loop_gate_decision.selected_goal_xyz_m
+                alt_id = loop_gate_decision.selected_candidate_id
+                remaining_cands = tuple(
+                    c for c in self._available_candidates if c.get("id") != alt_id
                 )
-                action_taken = "preempt"
+                preempt_occ_dicts = self.memory_bridge.export_dynamic_occupancy_dicts(
+                    imm_records=imm_records,
+                    four_d_tracker=self.four_d_tracker,
+                    as_of_ns=step_ns,
+                    pose_revision=effective_rev,
+                    robot_xyz_m=robot_xyz,
+                    goal_xyz_m=alt_goal,
+                )
+                preempt_occs = tuple(
+                    DynamicOccupancy(**d)
+                    for d in preempt_occ_dicts
+                    if d.get("track_id") != active_target_4d_tid
+                )
+                cand_seg = ActiveTaskSegment(
+                    run_id=self.adapter.run_id,
+                    action_epoch=self.adapter.action_epoch,
+                    active_seq=self._active_seq,
+                    target_label=self._active_target_label,
+                    goal_xyz_m=alt_goal,
+                    robot_xyz_m=robot_xyz,
+                    phase=str(wps.get("phase") or "cruise").lower(),
+                    turning_circle_safe=(
+                        tc.get("safe") if isinstance(tc.get("safe"), bool) else None
+                    ),
+                    active_pose_revision=effective_rev,
+                    frame_id="map",
+                    available_candidates=remaining_cands,
+                )
+                arb_decision = self.arbiter.evaluate(
+                    cand_seg,
+                    dynamic_occupancies=preempt_occs,
+                    localization_health=health,
+                    scene_deltas=arb_deltas,
+                    now_s=step_t,
+                )
+                arb_ev = arb_decision.task_event
+                if arb_ev.action == "cancel":
+                    self._metrics["loop_cancels"] += 1
+                    mailbox_payload = self.adapter.submit_cancel(
+                        reason=arb_ev.reason,
+                        action_epoch=arb_ev.action_epoch,
+                        obs=obs_mb,
+                    )
+                    self._active_seq = None
+                    self._active_goal_xyz_m = None
+                    self._active_goal_local_pose = None
+                    action_taken = "cancel"
+                elif arb_ev.action == "preempt" and arb_ev.goal_xyz_m is not None:
+                    self._metrics["loop_preempts"] += 1
+                    mailbox_payload = self.dispatch_goal(
+                        arb_ev.goal_xyz_m,
+                        target_label=self._active_target_label,
+                        target_instance_id=self._active_target_instance_id,
+                        submap_id=step_input.submap_id,
+                        T_world_submap=self._submap_poses.get(step_input.submap_id),
+                        preempt=True,
+                        obs=obs_mb,
+                    )
+                    action_taken = "preempt"
+                else:
+                    self._metrics["loop_preempts"] += 1
+                    mailbox_payload = self.dispatch_goal(
+                        alt_goal,
+                        target_label=self._active_target_label,
+                        target_instance_id=self._active_target_instance_id,
+                        submap_id=step_input.submap_id,
+                        T_world_submap=self._submap_poses.get(step_input.submap_id),
+                        preempt=True,
+                        obs=obs_mb,
+                    )
+                    action_taken = "preempt"
             else:
                 self._metrics["loop_cancels"] += 1
                 mailbox_payload = self.adapter.submit_cancel(
@@ -679,38 +855,22 @@ class FourDEmbodiedLoop:
 
         # 5) Mainline 1 EventDrivenTaskArbiter -> real mailbox dispatch (recoverable only)
         if action_taken == "none" and self._active_seq is not None:
-            health: LocalizationHealth | None = None
-            if isinstance(step_input.localization_health, LocalizationHealth):
-                health = step_input.localization_health
-            elif isinstance(step_input.localization_health, Mapping):
-                health = LocalizationHealth.from_backend_status(
-                    dict(step_input.localization_health)
-                )
             # If LoopClearanceGate explicitly cleared a benign loop shift, mask
             # low-amplitude loop_revision_jump so arbiter never false-cancels it.
+            eff_health = health
             if (
                 loop_gate_decision is not None
                 and loop_gate_decision.decision == "continue"
-                and health is not None
-                and health.status == "loop_revision_jump"
+                and eff_health is not None
+                and eff_health.status == "loop_revision_jump"
             ):
-                health = LocalizationHealth(
+                eff_health = LocalizationHealth(
                     status="healthy",
-                    pose_revision=rev,
-                    loop_jump_m=health.loop_jump_m,
+                    pose_revision=effective_rev,
+                    loop_jump_m=eff_health.loop_jump_m,
                     evidence_reason="body_frame_loop_gate_safe",
                 )
 
-            wps = (
-                obs_mb.get("waypoints")
-                if isinstance(obs_mb, Mapping) and isinstance(obs_mb.get("waypoints"), Mapping)
-                else {}
-            )
-            tc = (
-                obs_mb.get("turning_circle")
-                if isinstance(obs_mb, Mapping) and isinstance(obs_mb.get("turning_circle"), Mapping)
-                else {}
-            )
             segment = ActiveTaskSegment(
                 run_id=self.adapter.run_id,
                 action_epoch=self.adapter.action_epoch,
@@ -722,14 +882,14 @@ class FourDEmbodiedLoop:
                 turning_circle_safe=(
                     tc.get("safe") if isinstance(tc.get("safe"), bool) else None
                 ),
-                active_pose_revision=rev,
+                active_pose_revision=effective_rev,
                 frame_id="map",
                 available_candidates=tuple(self._available_candidates),
             )
             arb_decision = self.arbiter.evaluate(
                 segment,
                 dynamic_occupancies=arb_occupancies,
-                localization_health=health,
+                localization_health=eff_health,
                 scene_deltas=arb_deltas,
                 now_s=step_t,
             )
@@ -774,13 +934,14 @@ class FourDEmbodiedLoop:
                     obs=obs_mb,
                 )
 
-        self._prev_pose_revision = rev
+        self._prev_pose_revision = effective_rev
+        self._prev_step_time_s = step_t
         self._prev_T_world_body = T_wb
         self._prev_T_world_goal = self._resolve_current_world_goal()
 
         return FourDLoopStepReport(
             step_time_s=step_t,
-            pose_revision=rev,
+            pose_revision=effective_rev,
             dynamic_point_count=dyn_point_count,
             dynamic_occupancies=arb_occupancies,
             bridge_sync=bridge_sync,

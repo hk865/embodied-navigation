@@ -38,6 +38,7 @@ VALID_DELTA_REASONS = frozenset(
         "retrieval_hit",
         "not_visible",
         "observed_empty_at_old_pose",
+        "moved_from_old_pose",
         "identity_swapped",
         "loop_reprojected",
         "agent_refuted",
