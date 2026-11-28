@@ -1587,17 +1587,18 @@ class FourDObjectTracker:
             return
         self._deferred_observations = remaining
         ready.sort(key=lambda item: (item[0].system_learned_ns, item[0].observation_time_ns, item[0].observation_id))
-        grouped_batches: list[tuple[int, int | None, list[FourDObservationInput]]] = []
+        grouped_batches: list[tuple[int, int, int | None, list[FourDObservationInput]]] = []
         for obs, rev_hint in ready:
             if (
                 grouped_batches
                 and grouped_batches[-1][0] == obs.system_learned_ns
-                and grouped_batches[-1][1] == rev_hint
+                and grouped_batches[-1][1] == obs.observation_time_ns
+                and grouped_batches[-1][2] == rev_hint
             ):
-                grouped_batches[-1][2].append(obs)
+                grouped_batches[-1][3].append(obs)
             else:
-                grouped_batches.append((obs.system_learned_ns, rev_hint, [obs]))
-        for sys_t, rev_hint, batch in grouped_batches:
+                grouped_batches.append((obs.system_learned_ns, obs.observation_time_ns, rev_hint, [obs]))
+        for sys_t, _obs_t, rev_hint, batch in grouped_batches:
             self._step_observations_impl(
                 batch,
                 pose_revision=rev_hint,
@@ -1619,12 +1620,9 @@ class FourDObjectTracker:
         """Ingest one synchronized batch of observations + optional static anchors & measured rays."""
         if step_time_ns is None:
             if observations:
-                t_step = max(max(o.observation_time_ns, o.system_learned_ns) for o in observations)
+                t_step = max(o.observation_time_ns for o in observations)
             elif static_anchors:
-                t_step = max(
-                    max(a.observation_time_ns, a.system_learned_ns or a.observation_time_ns)
-                    for a in static_anchors
-                )
+                t_step = max(a.observation_time_ns for a in static_anchors)
             else:
                 raise ValueError("step_time_ns required when observations and static_anchors are empty")
         else:
@@ -1962,7 +1960,12 @@ class FourDObjectTracker:
                     motion_ev = (
                         "occluded_predicted"
                         if is_moving_occluded
-                        else ("unknown" if dt_gap_s > self.config.max_occlusion_gap_s and snap.movable_class == "dynamic_agent" else last_ent.current_motion_evidence)
+                        else (
+                            "unknown"
+                            if dt_gap_s > self.config.max_occlusion_gap_s
+                            and (snap.movable_class == "dynamic_agent" or last_ent.current_motion_evidence == "occluded_predicted")
+                            else last_ent.current_motion_evidence
+                        )
                     )
                     self._entries.append(
                         FourDStateEntry(

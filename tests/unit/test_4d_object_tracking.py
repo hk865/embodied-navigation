@@ -560,6 +560,47 @@ class TestFourDObjectTracking(unittest.TestCase):
         st_hit = tracker.query_state(as_of_ns=2_600_000_000)["instances"][0]
         self.assertEqual(st_hit.last_existence_evidence, "present_measured")
 
+    def test_deferred_flush_splits_obs_time_mixed_batch_tstep_and_furniture_occlusion_timeout(self) -> None:
+        # 1. Two deferred observations of same chair (obs_t=100, 200) with same system_learned_ns=500 -> single instance
+        t_def = FourDObjectTracker()
+        t_def.step_observations(
+            [FourDObservationInput("o100", 100, "sm", "chair", (1.0, 0.0, 0.4), (0.5, 0.5, 0.8), system_learned_ns=500, track_id="c1")],
+            step_time_ns=100,
+        )
+        t_def.step_observations(
+            [FourDObservationInput("o200", 200, "sm", "chair", (1.05, 0.0, 0.4), (0.5, 0.5, 0.8), system_learned_ns=500, track_id="c1")],
+            step_time_ns=200,
+        )
+        st_500 = t_def.query_state(as_of_ns=500)
+        self.assertEqual(len(st_500["instances"]), 1)
+        self.assertEqual(st_500["instances"][0].observation_ids, ("o100", "o200"))
+
+        # 2. Mixed batch with step_time_ns=None uses max(observation_time_ns)=100, deferring sys_t=500
+        t_mix = FourDObjectTracker()
+        res_mix = t_mix.step_observations(
+            [
+                FourDObservationInput("o_now", 100, "sm", "chair", (1.0, 0.0, 0.4), (0.5, 0.5, 0.8), system_learned_ns=100),
+                FourDObservationInput("o_lat", 100, "sm", "table", (3.0, 0.0, 0.4), (1.0, 0.8, 0.8), system_learned_ns=500),
+            ],
+        )
+        self.assertEqual(res_mix["step_time_ns"], 100)
+        self.assertEqual(res_mix["deferred_observations"], 1)
+        st_200 = t_mix.query_state(as_of_ns=200)
+        self.assertEqual([s.label for s in st_200["instances"]], ["chair"])
+        st_500m = t_mix.query_state(as_of_ns=500)
+        self.assertEqual([s.label for s in st_500m["instances"]], ["chair", "table"])
+
+        # 3. Non-dynamic_agent moving furniture in occluded_predicted must time out to unknown
+        t_furn = FourDObjectTracker(config=FourDTrackingConfig(max_occlusion_gap_s=1.0))
+        t_furn.step_observations(
+            [FourDObservationInput("f0", 1_000_000_000, "sm", "chair", (2.0, 0.0, 0.4), (0.5, 0.5, 0.8), movable_class="movable_furniture", velocity_xyz_mps=(0.5, 0.0, 0.0))],
+            step_time_ns=1_000_000_000,
+        )
+        t_furn.step_observations([], step_time_ns=1_500_000_000)
+        self.assertEqual(t_furn.query_state(as_of_ns=1_500_000_000)["instances"][0].current_motion_evidence, "occluded_predicted")
+        t_furn.step_observations([], step_time_ns=2_500_000_000)
+        self.assertEqual(t_furn.query_state(as_of_ns=2_500_000_000)["instances"][0].current_motion_evidence, "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -217,11 +217,16 @@ def eval_loop_shift_15cm() -> dict[str, Any]:
         for o in furniture_t0
     ]
     tracker.step_observations(furniture_t2, static_anchors=anchors_t2, pose_revision=1)
-    state = tracker.query_state(as_of_ns=3_000_000_000, pose_revision=1)
+    state_t1 = tracker.query_state(as_of_ns=2_000_000_000, pose_revision=1)
+    state_t2 = tracker.query_state(as_of_ns=3_000_000_000, pose_revision=1)
 
-    causal_false_moves = sum(
-        1 for s in state["instances"] if s.current_motion_evidence == "moving"
+    causal_false_moves_t1 = sum(
+        1 for s in state_t1["instances"] if s.current_motion_evidence == "moving"
     )
+    causal_false_moves_t2 = sum(
+        1 for s in state_t2["instances"] if s.current_motion_evidence == "moving"
+    )
+    causal_false_moves = causal_false_moves_t1 + causal_false_moves_t2
 
     # Same tracker & same threshold WITHOUT static anchors must trigger false moves (3/3)
     unstripped_tracker = FourDObjectTracker()
@@ -236,6 +241,8 @@ def eval_loop_shift_15cm() -> dict[str, Any]:
         "estimated_bg_shift_xyz": step_res["background_shift"]["translation_xyz"],
         "naive_false_moves": unstripped_false_moves,
         "unstripped_false_moves": unstripped_false_moves,
+        "causal_false_moves_t1": causal_false_moves_t1,
+        "causal_false_moves_t2": causal_false_moves_t2,
         "causal_false_moves": causal_false_moves,
     }
 
