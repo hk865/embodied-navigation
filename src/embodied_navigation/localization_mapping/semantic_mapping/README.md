@@ -79,10 +79,18 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 
   CLI 通过 `build_scene_graph_from_map_dir` 流式逐帧提取净空并立即释放点云，显著降低大规模地图的峰值内存；RGB 索引中的坏行号与跳过数会输出至 `stderr`。
 - **点层离线 CLI**：`scripts/reconstruct_dynanav_slam_map.py` 与 `scripts/query_scene_map.py`。
+- **Phase 1 & 2 因果记忆、混合存储与 Tree+Graph 检索模块（ADR-0005）**：
+  - `causal_memory.py`：`CausalMemoryLedger` 统一不可变 `observation_id` 底账、`EpisodicTrajectoryEdge`（SE(3) 刚体不变过程链）、`ReasoningPrior`（推理先验）与版本化 `(submap_id, pose_revision)` 位姿修订。
+  - `hybrid_store.py`：`HybridSceneStore` 大平面 Mesh 压缩 + 细部点云残差 + 关键帧锚定 + 骨架/支撑平面元信息与回环同步重投影。
+  - `occlusion_eval.py` / `scripts/eval_mesh_occlusion_rerank.py`：局部 Mesh 首交遮挡过滤 vs 深度重投影/体素射线离线对比评测。
+  - `tree_graph_retrieval.py` / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
+  - `scene_delta.py`：轻量跨主线 `SceneDeltaStream`（`place_discovered` / `target_candidate` / `target_stale`，严格区分 `not_visible` / `observed_empty_at_old_pose` / `identity_swapped`）与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、权重读写及同房间硬负例 / persistent-vs-cleared 配对评测）。
 
 ## 验证与测试入口 / 配置注意
 
 - 点层单测：[tests/unit/test_layered_mapping.py](../../../../tests/unit/test_layered_mapping.py)。
+- 因果底账与混合存储单测：[tests/unit/test_causal_hybrid_memory_store.py](../../../../tests/unit/test_causal_hybrid_memory_store.py)。
+- Tree+Graph 检索与 SceneDelta/Reranker 单测：[tests/unit/test_tree_graph_retrieval.py](../../../../tests/unit/test_tree_graph_retrieval.py)。
 - 场景图与后端适配单测：[tests/unit/test_semantic_scene_graph.py](../../../../tests/unit/test_semantic_scene_graph.py)，覆盖斜坡/漂移平台楼层聚类、Z 平移不变性、跨 epoch/时间断层不连楼梯、门洞锚点持久化与重投影、房间拆分/迁移/幂等、走廊相邻建边、平行双走廊隔墙防穿墙、未知净空 `None`、流式子目录读取与路径越界拒绝、RGB 索引容错与归档解析、SE(3)/引用完整性校验、远距离空间查询过滤、代表图上限以及双图原子同步/外参合成。
 - 全量 CPU 测试：`PYTHONPATH=src python3 -B -m unittest discover -s tests/unit`。
 - 配置：本包**不读环境变量**、不写日志框架；所有阈值均为方法/构造器关键字参数默认值，调用方可显式覆盖。
