@@ -148,15 +148,69 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
         self.assertEqual(p3["metrics"]["vp_geo_0_25m"]["sr"], 0.0)
         self.assertEqual(p3["metrics"]["vp_geo_1_0m"]["sr"], 0.0)
 
-        # New runner format with explicit first_stop_gt_geo_m truncates vp_geo_* at first stop
+        # New runner format with explicit first_stop_gt_geo_m & frozen first_stop_reached_by_radius:
+        # Even if agent later walked to 0.20m after rejected first stop, vp_geo_* OSR uses frozen first-stop flags!
         row_first_stop_logged = {
             **row_retry_after_reject,
             "first_stop_gt_geo_m": 3.5,
             "first_stop_traveled_m": 2.0,
+            "reached_by_radius": {
+                "vp_geo_0_25m": True,
+                "vp_geo_1_0m": True,
+                "vp_geo_1_8m": True,
+                "dual_gate_1_0m": True,
+                "dual_gate_1_8m": True,
+            },
+            "first_stop_reached_by_radius": {
+                "vp_geo_0_25m": False,
+                "vp_geo_1_0m": False,
+                "vp_geo_1_8m": False,
+                "dual_gate_1_0m": False,
+                "dual_gate_1_8m": False,
+            },
         }
         p3b = evaluate_subtask_parity(row_first_stop_logged, scene_id="00800-TEEsavR23oF", subtask_index=3)
+        self.assertEqual(p3b["metrics"]["vp_geo_0_25m"]["sr"], 0.0)
+        self.assertEqual(p3b["metrics"]["vp_geo_0_25m"]["osr"], 0.0)
+        self.assertTrue(p3b["metrics"]["vp_geo_0_25m"]["osr_exact"])
         self.assertEqual(p3b["metrics"]["vp_geo_1_0m"]["sr"], 0.0)
+        self.assertEqual(p3b["metrics"]["dual_gate_1_0m"]["osr"], 1.0)
+        self.assertTrue(p3b["metrics"]["dual_gate_1_0m"]["osr_exact"])
         self.assertEqual(p3b["metrics"]["dual_gate_1_8m"]["sr"], 1.0)
+
+        # Legacy report without min_gt_geo_m and stop_called=False still counts end_gt_geo_m for vp_geo_* OSR
+        row_legacy_no_stop_end = {
+            "subtask_id": "goal_04",
+            "target_category": "bed",
+            "valid_gt": True,
+            "sr": 0.0,
+            "osr": 1.0,
+            "optimal_geodesic_m": 4.0,
+            "traveled_m": 10.0,
+            "end_gt_geo_m": 0.20,
+            "end_gt_euc_m": 1.40,
+            "stop_called": False,
+            "termination_reason": "environment_budget_exhausted",
+        }
+        p3c = evaluate_subtask_parity(row_legacy_no_stop_end, scene_id="00800-TEEsavR23oF", subtask_index=4)
+        self.assertEqual(p3c["metrics"]["vp_geo_0_25m"]["sr"], 0.0)
+        self.assertEqual(p3c["metrics"]["vp_geo_0_25m"]["osr"], 1.0)
+        self.assertFalse(p3c["metrics"]["vp_geo_0_25m"]["osr_exact"])
+
+        # 6-decimal rounding parity preserves dual_gate_1_0m boundary (0.6004 > 0.600 -> False)
+        row_6dec = {
+            "subtask_id": "goal_01",
+            "target_category": "chair",
+            "valid_gt": True,
+            "sr": 1.0,
+            "optimal_geodesic_m": round(2.123456, 6),
+            "traveled_m": round(2.234567, 6),
+            "end_gt_geo_m": round(0.6004, 6),
+            "end_gt_euc_m": round(0.80, 6),
+            "termination_reason": "verified_object_proximity",
+        }
+        p6 = evaluate_subtask_parity(row_6dec, scene_id="00800-TEEsavR23oF", subtask_index=1)
+        self.assertEqual(p6["metrics"]["dual_gate_1_0m"]["sr"], 0.0)
 
         # 4) Unsynchronized min_gt_geo_m + min_gt_euc_m without same-step reached_by_radius MUST NOT fake dual_gate OSR or osr_exact
         row_unsync = {

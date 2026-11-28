@@ -333,6 +333,7 @@ class HabitatAgentRunner:
                 "first_stop_gt_geo_m": None,
                 "first_stop_gt_euc_m": None,
                 "first_stop_traveled_m": None,
+                "first_stop_reached_by_radius": None,
                 "false_stops": 0,
                 "stop_verified_gt": False,
             }
@@ -770,6 +771,7 @@ class HabitatAgentRunner:
                         "first_stop_gt_geo_m": None,
                         "first_stop_gt_euc_m": None,
                         "first_stop_traveled_m": None,
+                        "first_stop_reached_by_radius": None,
                         "false_stops": 0,
                         "stop_verified_gt": False,
                     }
@@ -858,6 +860,11 @@ class HabitatAgentRunner:
                         active_state["first_stop_gt_geo_m"] = float(geo_now)
                         active_state["first_stop_gt_euc_m"] = float(euc_now)
                         active_state["first_stop_traveled_m"] = float(active_state["traveled_m"])
+                        fs_flags = _eval_radius_flags(euc_now, geo_now)
+                        active_state["first_stop_reached_by_radius"] = {
+                            k: bool(active_state["reached_by_radius"].get(k, False) or fs_flags.get(k, False))
+                            for k in fs_flags
+                        }
                     if ver.allowed:
                         if reached_now:
                             active_state["stop_verified_gt"] = True
@@ -958,6 +965,7 @@ class HabitatAgentRunner:
                 fs_geo_raw = active_state.get("first_stop_gt_geo_m")
                 fs_euc_raw = active_state.get("first_stop_gt_euc_m")
                 fs_trav_raw = active_state.get("first_stop_traveled_m")
+                fs_reached_map = active_state.get("first_stop_reached_by_radius")
                 raw_parity_row: dict[str, Any] = {
                     "subtask_id": subtask.subtask_id,
                     "target_category": subtask.target_category,
@@ -984,6 +992,11 @@ class HabitatAgentRunner:
                         None if fs_trav_raw is None else float(fs_trav_raw)
                     ),
                     "reached_by_radius": reached_by_radius,
+                    **(
+                        {"first_stop_reached_by_radius": dict(fs_reached_map)}
+                        if isinstance(fs_reached_map, dict)
+                        else {}
+                    ),
                     "termination_reason": res.termination_reason,
                 }
                 parity_res = evaluate_subtask_parity(
@@ -999,20 +1012,37 @@ class HabitatAgentRunner:
                     "spl": round(spl, 4),
                     "stop_radius_m": float(subtask.stop_radius_m),
                     "stop_called": bool(res.completed),
-                    "optimal_geodesic_m": round(optimal_geo_m, 2),
-                    "traveled_m": round(raw_traveled_m, 2),
+                    "optimal_geodesic_m": round(optimal_geo_m, 6),
+                    "traveled_m": round(raw_traveled_m, 6),
                     "steps_used": res.turns_used,
                     "primitives_used": int(active_state["primitives_used"]),
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
                     "false_stops": int(active_state["false_stops"]),
-                    "end_gt_euc_m": (None if not math.isfinite(end_euc) else round(end_euc, 3)),
-                    "end_gt_geo_m": (None if not math.isfinite(end_geo) else round(end_geo, 3)),
-                    "min_gt_euc_m": (None if not math.isfinite(min_euc_seen) else round(min_euc_seen, 3)),
-                    "min_gt_geo_m": (None if not math.isfinite(min_geo_seen) else round(min_geo_seen, 3)),
-                    "first_stop_gt_geo_m": raw_parity_row["first_stop_gt_geo_m"],
-                    "first_stop_gt_euc_m": raw_parity_row["first_stop_gt_euc_m"],
-                    "first_stop_traveled_m": raw_parity_row["first_stop_traveled_m"],
+                    "end_gt_euc_m": (None if not math.isfinite(end_euc) else round(end_euc, 6)),
+                    "end_gt_geo_m": (None if not math.isfinite(end_geo) else round(end_geo, 6)),
+                    "min_gt_euc_m": (None if not math.isfinite(min_euc_seen) else round(min_euc_seen, 6)),
+                    "min_gt_geo_m": (None if not math.isfinite(min_geo_seen) else round(min_geo_seen, 6)),
+                    "first_stop_gt_geo_m": (
+                        None
+                        if raw_parity_row["first_stop_gt_geo_m"] is None
+                        else round(float(raw_parity_row["first_stop_gt_geo_m"]), 6)
+                    ),
+                    "first_stop_gt_euc_m": (
+                        None
+                        if raw_parity_row["first_stop_gt_euc_m"] is None
+                        else round(float(raw_parity_row["first_stop_gt_euc_m"]), 6)
+                    ),
+                    "first_stop_traveled_m": (
+                        None
+                        if raw_parity_row["first_stop_traveled_m"] is None
+                        else round(float(raw_parity_row["first_stop_traveled_m"]), 6)
+                    ),
                     "reached_by_radius": reached_by_radius,
+                    **(
+                        {"first_stop_reached_by_radius": dict(fs_reached_map)}
+                        if isinstance(fs_reached_map, dict)
+                        else {}
+                    ),
                     "termination_reason": res.termination_reason,
                     "context_metrics": res.context_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),

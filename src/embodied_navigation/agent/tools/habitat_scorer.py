@@ -230,9 +230,20 @@ def evaluate_subtask_parity(
     recorded_osr = float(subtask_row.get("osr", 0.0) or 0.0) > 0.0
     stop_called = _infer_stop_called(subtask_row, trace_audit)
     reached_map = subtask_row.get("reached_by_radius")
+    first_stop_reached_map = subtask_row.get("first_stop_reached_by_radius")
 
     # Official single-stop (vp_geo_*) terminates on the FIRST finish_task call without retries.
     has_first_stop_geo = subtask_row.get("first_stop_gt_geo_m") is not None
+    first_stop_rejected_or_false = (
+        int(subtask_row.get("false_stops", 0) or 0) > 0
+        or (trace_audit is not None and int(trace_audit.get("finish_rejected_count", 0)) > 0)
+        or (
+            isinstance(subtask_row.get("first_stop_sr"), (int, float))
+            and float(subtask_row["first_stop_sr"]) == 0.0
+            and stop_called
+            and float(subtask_row.get("sr", 0.0) or 0.0) > 0.0
+        )
+    )
     if has_first_stop_geo:
         vp_stop_called = True
         vp_stop_geo = _to_finite_float(subtask_row.get("first_stop_gt_geo_m"))
@@ -245,16 +256,6 @@ def evaluate_subtask_parity(
             ),
         )
     else:
-        first_stop_rejected_or_false = (
-            int(subtask_row.get("false_stops", 0) or 0) > 0
-            or (trace_audit is not None and int(trace_audit.get("finish_rejected_count", 0)) > 0)
-            or (
-                isinstance(subtask_row.get("first_stop_sr"), (int, float))
-                and float(subtask_row["first_stop_sr"]) == 0.0
-                and stop_called
-                and float(subtask_row.get("sr", 0.0) or 0.0) > 0.0
-            )
-        )
         vp_stop_called = bool(stop_called and not first_stop_rejected_or_false)
         vp_stop_geo = end_geo if vp_stop_called else float("inf")
         vp_traveled = traveled_m
@@ -269,24 +270,34 @@ def evaluate_subtask_parity(
     metrics: dict[str, dict[str, Any]] = {}
     if valid_gt and bucket not in ("crashed",):
         for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
-            has_same_step_flag = (
-                isinstance(reached_map, Mapping)
-                and isinstance(reached_map.get(col_name), bool)
-            )
             if criterion == "viewpoint_geodesic":
                 end_reached = is_official_viewpoint_reached(vp_stop_geo, radius_m)
-                if has_same_step_flag:
+                if isinstance(first_stop_reached_map, Mapping) and isinstance(
+                    first_stop_reached_map.get(col_name), bool
+                ):
+                    traj_reached = bool(first_stop_reached_map[col_name])
+                    osr_exact = True
+                elif (
+                    not has_first_stop_geo
+                    and not first_stop_rejected_or_false
+                    and isinstance(reached_map, Mapping)
+                    and isinstance(reached_map.get(col_name), bool)
+                ):
                     traj_reached = bool(reached_map[col_name])
                     osr_exact = True
-                elif has_min_geo:
+                elif has_min_geo and not has_first_stop_geo and not first_stop_rejected_or_false:
                     traj_reached = is_official_viewpoint_reached(min_geo, radius_m)
                     osr_exact = False
                 else:
-                    traj_reached = end_reached
+                    traj_reached = is_official_viewpoint_reached(end_geo, radius_m) if not first_stop_rejected_or_false else end_reached
                     osr_exact = False
                 success = bool(vp_stop_called and end_reached)
                 spl_val = compute_spl(success, opt_geo, vp_traveled)
             else:
+                has_same_step_flag = (
+                    isinstance(reached_map, Mapping)
+                    and isinstance(reached_map.get(col_name), bool)
+                )
                 end_reached = is_geodesic_target_reached(end_geo, end_euc, radius_m)
                 if has_same_step_flag:
                     traj_reached = bool(reached_map[col_name])
