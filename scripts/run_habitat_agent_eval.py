@@ -16,6 +16,7 @@ from embodied_navigation.agent import (
     resolve_agent_thinking,
     run_concurrent_scene_sessions,
 )
+from embodied_navigation.agent.tools import MAP_FEED_MODES, SURROUND_MODES
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
@@ -70,6 +71,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vision-score-threshold", type=float, default=0.25)
     parser.add_argument("--vision-fuse-threshold", type=float, default=0.35)
     parser.add_argument("--no-vlm-region-summary", action="store_true", default=False)
+    parser.add_argument(
+        "--surround-mode",
+        choices=SURROUND_MODES,
+        default="none",
+        help="360-degree camera observation mode (none | separate4 | mosaic2x2).",
+    )
+    parser.add_argument(
+        "--map-feed-mode",
+        choices=MAP_FEED_MODES,
+        default="global_only",
+        help="Map image feeding mode (global_only | local_and_global | compact_panel).",
+    )
+    parser.add_argument(
+        "--no-pixel-goal",
+        action="store_true",
+        default=False,
+        help="Disable PixelGoal (goto_pixel / query_pixel_3d) tools.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
@@ -138,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
         "max_context_tokens": int(args.max_context_tokens),
         "soft_compaction_tokens": int(args.soft_compaction_tokens),
         "enable_vlm_region_summary": not bool(args.no_vlm_region_summary),
+        "surround_mode": str(args.surround_mode),
+        "map_feed_mode": str(args.map_feed_mode),
+        "enable_pixel_goal": not bool(args.no_pixel_goal),
     }
     out_dir = Path(args.output_dir)
     subtasks = [
@@ -226,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
                 "first_stop_sr": report["first_stop_sr"],
                 "osr": report["osr"],
                 "spl": report["spl"],
+                "dual_radius_summary": report.get("dual_radius_summary", {}),
                 "false_stops": report["false_stops"],
                 "runtime_metrics": report["runtime_metrics"],
                 "wall_s": report["wall_s"],

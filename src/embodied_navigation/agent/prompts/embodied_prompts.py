@@ -57,6 +57,43 @@ AGENT_RUNTIME_SYSTEM_PROMPT = (
 )
 
 
+def build_agent_system_prompt(
+    *,
+    surround_mode: str = "none",
+    map_feed_mode: str = "global_only",
+    enable_pixel_goal: bool = True,
+) -> str:
+    """Build system prompt dynamically aligned with active camera/map/PixelGoal capabilities."""
+    extras: list[str] = []
+    sm = str(surround_mode or "none").strip().lower()
+    if sm == "separate4":
+        extras.append(
+            "- 360° Surround Views (separate4): you receive 4 calibrated 90° RGB cameras "
+            "(front 0°, right -90°, back 180°, left +90°). Spot doorways/targets in any direction "
+            "without blind turns."
+        )
+    elif sm == "mosaic2x2":
+        extras.append(
+            "- 360° Surround View (mosaic2x2): single 2x2 composite image with exact quadrant "
+            "coordinates: TL=front(0°), TR=right(-90°), BL=left(+90°), BR=back(180°)."
+        )
+    mf = str(map_feed_mode or "global_only").strip().lower()
+    if mf in ("local_and_global", "compact_panel"):
+        extras.append(
+            "- Local + Global Maps: alongside the Global 2.5D Floorplan, an ego-centric 2D local "
+            "depth map (6.5 m radius) and compact 4-dir clearance digest (`map_digest`) are provided."
+        )
+    if enable_pixel_goal:
+        extras.append(
+            "- PixelGoal Tools: use `query_pixel_3d(pixel_xy=[x,y], view=...)` (0 steps) to measure "
+            "exact 3D metric position/distance of any visible pixel, and `goto_pixel(pixel_xy=[x,y], "
+            "view=...)` to navigate directly toward a doorway, floor patch, or glimpsed object."
+        )
+    if not extras:
+        return AGENT_RUNTIME_SYSTEM_PROMPT
+    return AGENT_RUNTIME_SYSTEM_PROMPT + "\n\n## [ACTIVE PERCEPTION & PIXELGOAL EXTENSIONS]\n" + "\n".join(extras)
+
+
 def _build_vlm_region_summarizer(
     base_cfg: LlmClientConfig,
     output_root: Path,

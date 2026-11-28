@@ -12,6 +12,17 @@ from embodied_navigation.agent.runtime import (
     ToolResult,
     ToolSpec,
 )
+from embodied_navigation.agent.tools.observation_views import (
+    VIEW_BY_NAME,
+    backproject_pixel_3d,
+    build_compact_map_digest,
+    normalize_map_feed_mode,
+    normalize_surround_mode,
+    render_map_attachments,
+    render_surround_images,
+    resolve_pixel_in_view,
+    update_surround_occupancy,
+)
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     depth_bearing_to_local_xy,
     measure_depth_bearing_patch,
@@ -54,20 +65,59 @@ def build_agent_tools(
     step_primitives_fn: Callable[[str, int], dict[str, Any]],
     step_stairs_fn: Callable[[str, Sequence[float] | None], dict[str, Any]] | None = None,
     record_zone_annotation_fn: Callable[[str, str], None] | None = None,
+    surround_mode: str = "none",
+    map_feed_mode: str = "global_only",
+    enable_pixel_goal: bool = True,
+    hfov_deg: float = 90.0,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
     out_root = daemon.output_dir.resolve()
+    frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
+    surround_norm = normalize_surround_mode(surround_mode)
+    map_feed_norm = normalize_map_feed_mode(map_feed_mode)
+    cam_hfov_deg = float(hfov_deg)
+    obs_seq = [0]
 
-    def _obs_images(include_floorplan: bool, target_label: str) -> tuple[ImageAttachment, ...]:
-        imgs: list[ImageAttachment] = []
-        if daemon.current_vis_rgb_path is not None and daemon.current_vis_rgb_path.is_file():
-            imgs.append(ImageAttachment(daemon.current_vis_rgb_path, "front RGB camera"))
-        elif daemon.current_raw_rgb_path is not None and daemon.current_raw_rgb_path.is_file():
-            imgs.append(ImageAttachment(daemon.current_raw_rgb_path, "front RGB camera"))
-        if include_floorplan:
-            fp = daemon.render_floorplan_if_needed(target_label, force=False)
-            if fp is not None and fp.is_file():
-                imgs.append(ImageAttachment(fp, "global 2.5D floorplan"))
+    def _sync_surround_occ(obs: Any = None) -> Any:
+        if surround_norm == "none":
+            return obs
+        cur_obs = obs if obs is not None else daemon.sim.get_sensor_observations()
+        update_surround_occupancy(daemon, cur_obs)
+        return cur_obs
+
+    def _obs_images(
+        include_floorplan: bool,
+        target_label: str,
+        *,
+        include_local_map: bool = False,
+        force_floorplan: bool = False,
+        obs: Any = None,
+    ) -> tuple[ImageAttachment, ...]:
+        obs_seq[0] += 1
+        seq = obs_seq[0]
+        cur_obs = obs
+        if cur_obs is None and surround_norm != "none":
+            cur_obs = daemon.sim.get_sensor_observations()
+        imgs = render_surround_images(
+            obs=cur_obs,
+            frames_dir=frames_dir,
+            seq=seq,
+            surround_mode=surround_norm,
+            front_vis_path=daemon.current_vis_rgb_path,
+            front_raw_path=daemon.current_raw_rgb_path,
+        )
+        imgs.extend(
+            render_map_attachments(
+                daemon,
+                target_label,
+                frames_dir=frames_dir,
+                seq=seq,
+                map_feed_mode=map_feed_norm,
+                include_floorplan=include_floorplan,
+                include_local_map=include_local_map,
+                force_floorplan=force_floorplan,
+            )
+        )
         return tuple(imgs)
 
     def _handle_navigate_to(call: ToolCall) -> ToolResult:
@@ -149,6 +199,7 @@ def build_agent_tools(
             run_baseline_vision=True,
             active_target=target_label,
         )
+        cur_obs = _sync_surround_occ()
         new_cands = daemon.current_candidates(target_label)
         zero_step = (
             exec_info.get("status") == "completed"
@@ -163,6 +214,7 @@ def build_agent_tools(
             "region_label": ing.get("region_label", "open_area"),
             "keyframe_id": ing["keyframe_id"],
             "map_revision": daemon.memory.map_revision,
+            "map_digest": build_compact_map_digest(daemon, target_label),
             "candidates": new_cands,
             "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
         }
@@ -178,7 +230,7 @@ def build_agent_tools(
             call_id=call.call_id,
             name=call.name,
             payload=payload,
-            images=_obs_images(include_floorplan=True, target_label=target_label),
+            images=_obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
         )
 
     def _handle_scan_surroundings(call: ToolCall) -> ToolResult:
@@ -196,6 +248,7 @@ def build_agent_tools(
             run_baseline_vision=True,
             active_target=target_label,
         )
+        cur_obs = _sync_surround_occ()
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
@@ -205,10 +258,15 @@ def build_agent_tools(
                 "yaw_deg": ing["yaw_deg"],
                 "zone_id": ing["zone_id"],
                 "keyframe_id": ing["keyframe_id"],
+                "map_digest": build_compact_map_digest(daemon, target_label),
                 "candidates": daemon.current_candidates(target_label),
                 "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
             },
-            images=_obs_images(include_floorplan=bool(ing["zone_changed"]), target_label=target_label),
+            images=_obs_images(
+                include_floorplan=bool(ing["zone_changed"]),
+                target_label=target_label,
+                obs=cur_obs,
+            ),
         )
 
     def _handle_maneuver(call: ToolCall) -> ToolResult:
@@ -252,6 +310,7 @@ def build_agent_tools(
             run_baseline_vision=True,
             active_target=target_label,
         )
+        cur_obs = _sync_surround_occ()
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
@@ -261,10 +320,11 @@ def build_agent_tools(
                 "yaw_deg": ing["yaw_deg"],
                 "zone_id": ing["zone_id"],
                 "keyframe_id": ing["keyframe_id"],
+                "map_digest": build_compact_map_digest(daemon, target_label),
                 "candidates": daemon.current_candidates(target_label),
                 "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
             },
-            images=_obs_images(include_floorplan=False, target_label=target_label),
+            images=_obs_images(include_floorplan=False, target_label=target_label, obs=cur_obs),
         )
 
     def _handle_inspect_vision(call: ToolCall) -> ToolResult:
@@ -299,6 +359,7 @@ def build_agent_tools(
         target_label = active_target_getter()
         q = str(call.arguments.get("query") or target_label or "").strip()
         include_fp = bool(call.arguments.get("include_floorplan", False))
+        include_local = bool(call.arguments.get("include_local_map", False))
         robot_mem, _, _ = daemon.agent_pose()
         q_emb = (
             daemon.vision_client.embed_text(f"a photo of a {q}")
@@ -323,10 +384,20 @@ def build_agent_tools(
             for kf in c2f["top_keyframes"]
         ]
         imgs: list[ImageAttachment] = []
-        if include_fp:
-            fp = daemon.render_floorplan_if_needed(target_label, force=True)
-            if fp is not None and fp.is_file():
-                imgs.append(ImageAttachment(fp, "global 2.5D floorplan"))
+        if include_fp or include_local:
+            obs_seq[0] += 1
+            imgs.extend(
+                render_map_attachments(
+                    daemon,
+                    target_label,
+                    frames_dir=frames_dir,
+                    seq=obs_seq[0],
+                    map_feed_mode=map_feed_norm,
+                    include_floorplan=include_fp,
+                    include_local_map=include_local,
+                    force_floorplan=include_fp,
+                )
+            )
         if c2f["needs_l3_verification"] or def_rgbs:
             merged_l3 = list(dict.fromkeys([*def_rgbs, *c2f["l3_verify_rgb_paths"]]))[:2]
             for rp in merged_l3:
@@ -343,6 +414,7 @@ def build_agent_tools(
             payload={
                 "query": q,
                 "map_revision": c2f["map_revision"],
+                "map_digest": build_compact_map_digest(daemon, target_label),
                 "top1_prob": c2f["top1_prob"],
                 "confidence_margin": c2f["confidence_margin"],
                 "needs_l3_verification": c2f["needs_l3_verification"],
@@ -540,6 +612,7 @@ def build_agent_tools(
             run_baseline_vision=True,
             active_target=target_label,
         )
+        cur_obs = _sync_surround_occ()
         new_cands = daemon.current_candidates(target_label)
         payload: dict[str, Any] = {
             **exec_info,
@@ -549,6 +622,7 @@ def build_agent_tools(
             "region_label": ing.get("region_label", "open_area"),
             "keyframe_id": ing["keyframe_id"],
             "map_revision": daemon.memory.map_revision,
+            "map_digest": build_compact_map_digest(daemon, target_label),
             "candidates": new_cands,
             "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
         }
@@ -558,7 +632,199 @@ def build_agent_tools(
             call_id=call.call_id,
             name=call.name,
             payload=payload,
-            images=_obs_images(include_floorplan=True, target_label=target_label),
+            images=_obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+        )
+
+    def _resolve_pixel_query(
+        call: ToolCall,
+    ) -> tuple[dict[str, Any] | None, ToolResult | None, Any]:
+        raw_px = call.arguments.get("pixel_xy")
+        if raw_px is None:
+            raw_px = call.arguments.get("uv")
+        view_arg = str(call.arguments.get("view", "front")).strip().lower() or "front"
+        normalized = bool(call.arguments.get("normalized", False))
+
+        obs = daemon.sim.get_sensor_observations()
+        base_depth = obs.get("depth_sensor") if isinstance(obs, dict) else None
+        if base_depth is not None and hasattr(base_depth, "shape") and len(base_depth.shape) >= 2:
+            img_h, img_w = int(base_depth.shape[0]), int(base_depth.shape[1])
+        else:
+            img_h, img_w = 512, 512
+
+        try:
+            resolved_view, u, v = resolve_pixel_in_view(
+                raw_px,
+                view=view_arg,
+                img_width=img_w,
+                img_height=img_h,
+                normalized=normalized,
+                surround_mode=surround_norm,
+            )
+        except ValueError as exc:
+            return (
+                None,
+                ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={"valid": False, "error": str(exc)},
+                    is_error=True,
+                ),
+                obs,
+            )
+
+        depth_uuid = VIEW_BY_NAME[resolved_view].depth_uuid
+        depth_arr = obs.get(depth_uuid) if isinstance(obs, dict) else None
+        if depth_arr is None:
+            return (
+                None,
+                ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={
+                        "valid": False,
+                        "reason": "view_depth_unavailable",
+                        "view": resolved_view,
+                    },
+                    is_error=False,
+                ),
+                obs,
+            )
+
+        robot_mem, yaw_rad, _ = daemon.agent_pose()
+        cam_h = float(getattr(getattr(daemon, "occ_grid", None), "camera_height_m", 0.88))
+        projected = backproject_pixel_3d(
+            depth_arr,
+            (u, v),
+            robot_xyz_mem=robot_mem,
+            robot_yaw_rad=yaw_rad,
+            view=resolved_view,
+            hfov_deg=cam_hfov_deg,
+            camera_height_m=cam_h,
+        )
+        if projected is None:
+            return (
+                None,
+                ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={
+                        "valid": False,
+                        "reason": "no_valid_depth_at_pixel",
+                        "view": resolved_view,
+                        "pixel_xy": [round(u, 1), round(v, 1)],
+                    },
+                    is_error=False,
+                ),
+                obs,
+            )
+        return projected, None, obs
+
+    def _handle_query_pixel_3d(call: ToolCall) -> ToolResult:
+        projected, err_res, _obs = _resolve_pixel_query(call)
+        if err_res is not None or projected is None:
+            return err_res  # type: ignore[return-value]
+        wxyz = projected["world_xyz"]
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "valid": True,
+                **projected,
+                "within_observed_map": bool(daemon.is_within_observed_map(wxyz, max_margin_m=1.2)),
+                "blacklisted": bool(daemon.memory.match_blacklist(wxyz)),
+            },
+        )
+
+    def _handle_goto_pixel(call: ToolCall) -> ToolResult:
+        target_label = active_target_getter()
+        projected, err_res, _obs = _resolve_pixel_query(call)
+        if err_res is not None or projected is None:
+            return err_res  # type: ignore[return-value]
+
+        robot_mem, _, _ = daemon.agent_pose()
+        wx, wy, wz = [float(v) for v in projected["world_xyz"]]
+        rx, ry, rz = float(robot_mem[0]), float(robot_mem[1]), float(robot_mem[2])
+        h_above = float(projected["height_above_floor_m"])
+
+        raw_standoff = call.arguments.get("standoff_m")
+        if raw_standoff is not None and not isinstance(raw_standoff, bool):
+            try:
+                standoff = max(0.0, min(2.0, float(raw_standoff)))
+            except (TypeError, ValueError):
+                standoff = 0.60 if h_above >= 0.25 else 0.0
+        else:
+            standoff = 0.60 if h_above >= 0.25 else 0.0
+
+        dx, dy = wx - rx, wy - ry
+        hdist = math.hypot(dx, dy)
+        target_dist = max(0.0, min(hdist - standoff, 5.5))
+        if hdist > 1e-4:
+            gx = rx + (dx / hdist) * target_dist
+            gy = ry + (dy / hdist) * target_dist
+        else:
+            gx, gy = rx, ry
+        gz = wz if (h_above < 0.25 and abs(wz - rz) <= 1.5) else rz
+        goal_mem = [gx, gy, gz]
+
+        if not daemon.is_within_observed_map(goal_mem, max_margin_m=1.2):
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={
+                    "status": "outside_observed_map",
+                    "reason": "pixel_goal_outside_observed_map",
+                    "pixel_query": projected,
+                    "goal_xyz": [round(v, 3) for v in goal_mem],
+                },
+                is_error=False,
+            )
+        if daemon.memory.match_blacklist(goal_mem):
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={
+                    "status": "blocked_by_blacklist",
+                    "pixel_query": projected,
+                    "goal_xyz": [round(v, 3) for v in goal_mem],
+                },
+                is_error=False,
+            )
+
+        exec_info = step_goal_fn(goal_mem)
+        daemon.memory.record_attempt(
+            "goto_pixel",
+            goal_mem,
+            str(exec_info.get("status", "unknown")),
+            reason=str(exec_info.get("reason", "")),
+            keyframe_id=daemon.current_kf_id,
+        )
+        ing = daemon.ingest_sensor_frame(
+            force_keyframe=True,
+            run_baseline_vision=True,
+            active_target=target_label,
+        )
+        cur_obs = _sync_surround_occ()
+        payload: dict[str, Any] = {
+            **exec_info,
+            "pixel_query": projected,
+            "goal_xyz": [round(v, 3) for v in goal_mem],
+            "robot_xyz": ing["robot_mem"],
+            "yaw_deg": ing["yaw_deg"],
+            "region_id": ing["zone_id"],
+            "region_label": ing.get("region_label", "open_area"),
+            "keyframe_id": ing["keyframe_id"],
+            "map_revision": daemon.memory.map_revision,
+            "map_digest": build_compact_map_digest(daemon, target_label),
+            "candidates": daemon.current_candidates(target_label),
+            "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+        }
+        if ing.get("zone_changed"):
+            payload["global_regions_digest"] = daemon.region_memory.format_global_digest()
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload=payload,
+            images=_obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
         )
 
     def _handle_finish_task(call: ToolCall) -> ToolResult:
@@ -655,13 +921,15 @@ def build_agent_tools(
                 name="query_world",
                 description=(
                     "Query the L0-L3 spatial memory (SigLIP + text + negative zone coverage) for "
-                    "remembered objects/rooms/L3 frames, and optionally attach the 2.5D global floorplan."
+                    "remembered objects/rooms/L3 frames, and optionally attach the global floorplan "
+                    "or ego-centric 2D local depth map."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
                         "include_floorplan": {"type": "boolean", "default": False},
+                        "include_local_map": {"type": "boolean", "default": False},
                     },
                     "required": ["query"],
                 },
@@ -760,6 +1028,72 @@ def build_agent_tools(
                 ),
                 _handle_traverse_stairs,
             ),
+        )
+    if enable_pixel_goal:
+        tools_list.extend(
+            [
+                (
+                    ToolSpec(
+                        name="query_pixel_3d",
+                        description=(
+                            "Backproject a pixel [x, y] from an observed RGB view ('front', 'right', "
+                            "'back', 'left', or 'mosaic') using live sensor depth into metric 3D world "
+                            "coordinates, horizontal distance, and body-relative bearing (0 atomic steps)."
+                        ),
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "pixel_xy": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "description": "2D [x, y] coordinate in image pixels (or [0..1] when normalized=true).",
+                                },
+                                "view": {
+                                    "type": "string",
+                                    "enum": ["front", "right", "back", "left", "mosaic", "auto"],
+                                    "default": "front",
+                                },
+                                "normalized": {"type": "boolean", "default": False},
+                            },
+                            "required": ["pixel_xy"],
+                        },
+                    ),
+                    _handle_query_pixel_3d,
+                ),
+                (
+                    ToolSpec(
+                        name="goto_pixel",
+                        description=(
+                            "Navigate along the walkable NavMesh toward the 3D point seen at pixel "
+                            "[x, y] in an observed RGB view ('front', 'right', 'back', 'left', or 'mosaic') "
+                            "using live sensor depth backprojection with automatic obstacle standoff."
+                        ),
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "pixel_xy": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "description": "2D [x, y] coordinate in image pixels (or [0..1] when normalized=true).",
+                                },
+                                "view": {
+                                    "type": "string",
+                                    "enum": ["front", "right", "back", "left", "mosaic", "auto"],
+                                    "default": "front",
+                                },
+                                "normalized": {"type": "boolean", "default": False},
+                                "standoff_m": {
+                                    "type": "number",
+                                    "description": "Optional standoff in meters before elevated surfaces.",
+                                },
+                                "reason": {"type": "string"},
+                            },
+                            "required": ["pixel_xy"],
+                        },
+                    ),
+                    _handle_goto_pixel,
+                ),
+            ]
         )
     if not (daemon.vision_has_seg and daemon.vision_backend == "sam3"):
         tools_list.append(
