@@ -41,6 +41,11 @@ from .four_d_eval import (
     eval_stopped_pedestrian_and_occlusion,
     run_4d_benchmark_suite,
 )
+from .four_d_memory_bridge import (
+    FOUR_D_MEMORY_BRIDGE_SCHEMA,
+    FourDMemoryBridge,
+    export_dynamic_occupancy_dicts,
+)
 from .four_d_tracking import (
     FOUR_D_SCHEMA,
     VALID_EXISTENCE_EVIDENCE,
@@ -164,6 +169,7 @@ __all__ = [
     "EDGE_ODOMETRY_TEMPORAL",
     "EDGE_REASONING_PRIOR",
     "EDGE_TOPO_ADJACENCY",
+    "FOUR_D_MEMORY_BRIDGE_SCHEMA",
     "FOUR_D_SCHEMA",
     "HYBRID_STORE_SCHEMA",
     "MEMORY_SCHEMA",
@@ -196,6 +202,7 @@ __all__ = [
     "EpisodicTrajectoryEdge",
     "FloorNode",
     "FourDInstanceSnapshot",
+    "FourDMemoryBridge",
     "FourDObservationInput",
     "FourDObjectTracker",
     "FourDStateEntry",
@@ -270,6 +277,7 @@ __all__ = [
     "evaluate_occlusion_rerank_benchmark",
     "evaluate_persistent_vs_cleared_episodes",
     "evaluate_same_room_instance_rerank",
+    "export_dynamic_occupancy_dicts",
     "extract_pointcloud_surface_voxels",
     "extract_rgbd_surface_voxels",
     "fit_articulated_model_with_heldout_gate",

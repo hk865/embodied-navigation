@@ -1,6 +1,6 @@
 # agent · 顶层具身 Agent 编排层（Layer 7）
 
-> 盘点日期：2026-11-28 · 规模：18 个 `.py` · 分支 `feat/agent-streaming-monitor`
+> 盘点日期：2026-11-29 · 规模：24 个 `.py` · 分支 `feat/4d-memory-and-embodied-loop`
 
 本包是仓库的**顶层独立 Agent 层**，遵循**单向向下依赖**原则：仅向上对接 CLI 入口，单向向下调用 `common/`、`perception/`、`localization_mapping/`、`planning/` 等能力层；底层 8 个子包严禁反向导入 `embodied_navigation.agent` 或 `agent_runtime`（包括包级别名与相对导入），且 `agent/runtime/` 严禁导入任何规划、感知、建图、可视化或仿真模块（由 `tests/unit/test_agent_runtime.py::test_agent_layer_unidirectional_dependency_guard` 做全仓 AST 机器校验）。
 
@@ -98,6 +98,8 @@ src/embodied_navigation/agent/
 │   ├── llm_transport.py          # 716 行：OpenCodeToolChatClient（SSE 流式、三态共享熔断、主备降级链、损坏帧/content_filter 阻断、text-only 图像降级清洗）
 │   ├── context.py                # 371 行：PrefixStableContextManager（冻结前缀 + Append-Only + 155K/200K 惰性压缩 + 跨路由测量重置）
 │   ├── arbiter.py                # ADR-0005 瘦身版事件驱动仲裁器（DynamicOccupancy/LocalizationHealth/SceneDelta/TaskEvent + 按需轻量 Fork）
+│   ├── loop_clearance_gate.py    # 回环机体系相对目标变换 $Y^{(k)}$ 风险门 + 4D 前置 STOP 几何校验器（validate_stop_with_4d_memory）
+│   ├── four_d_embodied_loop.py   # 全栈 4D 具身闭环编排器（纯 L7 运行时依赖注入，严守 AST 边界与可恢复控制）
 │   └── runtime.py                # 338 行：EmbodiedAgentRuntime（默认 max_turns=None 按原子步预算运行 + 连续 12 轮无新增原子步熔断 + content_filter 快速止损）
 ├── prompts/                      # 系统提示词与事件驱动 VLM 区域摘要器
 │   ├── __init__.py               # 13 行
@@ -109,6 +111,8 @@ src/embodied_navigation/agent/
 └── adapters/                     # 环境适配器（将底层仿真/机器人栈接入统一 WorldDaemon / Mailbox 接口）
     ├── __init__.py               # 导出 Habitat 与 DynaNav 适配器
     ├── dynanav_adapter.py        # DynaNavAdapter：将 L7 EmbodiedAgentRuntime + EventDrivenTaskArbiter 接通 DynaNav action_epoch 邮箱（仅用估算位姿，不写 cmd_vel）
+    ├── four_d_loop_wiring.py     # 将分支 6/7/4 具体实现（PerPointDynamicLidarFilter/IMM/FourDObjectTracker/FourDMemoryBridge/TreeGraphRetriever）装配进 FourDEmbodiedLoop
+    ├── four_d_embodied_eval.py   # 全栈 4D 闭环 5 工况纯 CPU 端到端评测套件（供 scripts/eval_4d_embodied_loop.py 调用）
     ├── habitat_daemon.py         # 618 行：HabitatWorldDaemon（自更新感知、Set-Cover 纹理帧、几何+语义区域记忆、2.5D 平面图）
     ├── habitat_runner.py         # 916 行：HabitatAgentRunner（兼容独占 sim 与 SharedHabitatSceneHost、确定性会话 RNG、逐原子步预算提交、跨层楼梯通行）
     └── habitat_scene_pool.py     # 561 行：SharedHabitatSceneHost（单 EGL 线程 Actor 队列 + generation 句柄 + 重入防护）、HabitatSessionProxy、run_concurrent_scene_sessions

@@ -10,6 +10,11 @@ from embodied_navigation.agent.runtime.arbiter import (
     TaskEvent,
 )
 from embodied_navigation.agent.runtime.context import PrefixStableContextManager
+from embodied_navigation.agent.runtime.four_d_embodied_loop import (
+    FourDEmbodiedLoop,
+    FourDLoopStepInput,
+    FourDLoopStepReport,
+)
 from embodied_navigation.agent.runtime.hooks import (
     AfterToolHook,
     BeforeFinishHook,
@@ -21,6 +26,14 @@ from embodied_navigation.agent.runtime.llm_transport import (
     OpenCodeToolChatClient,
     build_default_deepseek_fallback,
     resolve_agent_thinking,
+)
+from embodied_navigation.agent.runtime.loop_clearance_gate import (
+    LOOP_CLEARANCE_GATE_SCHEMA,
+    FourDStopValidationResult,
+    LoopClearanceDecision,
+    LoopClearanceGate,
+    pose_from_xyz_yaw,
+    validate_stop_with_4d_memory,
 )
 from embodied_navigation.agent.runtime.runtime import (
     AgentRunResult,
@@ -48,8 +61,15 @@ __all__ = [
     "EmbodiedAgentRuntime",
     "EventDrivenTaskArbiter",
     "FinishCheckResult",
+    "FourDEmbodiedLoop",
+    "FourDLoopStepInput",
+    "FourDLoopStepReport",
+    "FourDStopValidationResult",
     "ImageAttachment",
+    "LOOP_CLEARANCE_GATE_SCHEMA",
     "LocalizationHealth",
+    "LoopClearanceDecision",
+    "LoopClearanceGate",
     "OpenCodeToolChatClient",
     "PrefixStableContextManager",
     "SceneDelta",
@@ -60,6 +80,8 @@ __all__ = [
     "TurnUsage",
     "build_default_deepseek_fallback",
     "default_after_tool_hook",
+    "pose_from_xyz_yaw",
     "resolve_agent_thinking",
     "strip_host_paths_recursive",
+    "validate_stop_with_4d_memory",
 ]
