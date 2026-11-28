@@ -304,21 +304,33 @@ def _build_causal_prefix_stores(
     scene: CausalOcclusionScene,
     as_of_ns: int,
 ) -> tuple[CausalVoxelRaycaster, HybridSceneStore]:
-    pt_mask = scene.point_timestamps_ns <= int(as_of_ns)
-    if not np.any(pt_mask):
+    cutoff = int(as_of_ns)
+    pt_time_mask = scene.point_timestamps_ns <= cutoff
+    if not np.any(pt_time_mask):
         return CausalVoxelRaycaster(np.empty((0, 3))), HybridSceneStore()
 
-    pts = scene.points_world[pt_mask]
-    sel_idx = np.where(pt_mask)[0].tolist()
-    obs_ids = [scene.observation_ids[i] for i in sel_idx]
-    submap_ids = [scene.submap_ids[i] for i in sel_idx]
-    missing_ts = [oid for oid in set(obs_ids) if oid not in scene.obs_timestamps_ns]
+    cand_idx = np.where(pt_time_mask)[0].tolist()
+    missing_ts = [
+        oid
+        for oid in {scene.observation_ids[i] for i in cand_idx}
+        if oid not in scene.obs_timestamps_ns
+    ]
     if missing_ts:
         raise ValueError(f"missing obs_timestamps_ns for observation(s): {sorted(missing_ts)[:5]}")
+
+    sel_idx = [
+        i for i in cand_idx if int(scene.obs_timestamps_ns[scene.observation_ids[i]]) <= cutoff
+    ]
+    if not sel_idx:
+        return CausalVoxelRaycaster(np.empty((0, 3))), HybridSceneStore()
+
+    pts = scene.points_world[sel_idx]
+    obs_ids = [scene.observation_ids[i] for i in sel_idx]
+    submap_ids = [scene.submap_ids[i] for i in sel_idx]
     poses = {
         oid: pose
         for oid, pose in scene.obs_poses_world.items()
-        if oid in scene.obs_timestamps_ns and int(scene.obs_timestamps_ns[oid]) <= int(as_of_ns)
+        if oid in scene.obs_timestamps_ns and int(scene.obs_timestamps_ns[oid]) <= cutoff
     }
     hybrid = HybridSceneStore.build_from_point_observations(
         points_world=pts,

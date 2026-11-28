@@ -750,6 +750,27 @@ class TestHybridStoreAndOcclusionEval(unittest.TestCase):
                 msg=f"{mname} did not block when future wall entered prefix at t=1200",
             )
 
+        # Mixed-timestamp invariant: point_timestamp=100 owned by future obs_timestamp=999
+        # must NOT crash or leak at t_q=200, and MUST appear at t_q=1000.
+        pt_ts_mixed = np.concatenate(
+            [np.full(len(pts_past), 100, dtype=np.int64), np.full(len(pts_future), 100, dtype=np.int64)]
+        )
+        scene_mixed = CausalOcclusionScene(
+            points_world=pts_all,
+            point_timestamps_ns=pt_ts_mixed,
+            observation_ids=scene.observation_ids,
+            submap_ids=scene.submap_ids,
+            obs_poses_world=scene.obs_poses_world,
+            obs_timestamps_ns={"obs_0": 100, "obs_future": 999},
+            causal_views=scene.causal_views,
+        )
+        rep_mixed_pre = evaluate_occlusion_rerank_benchmark(samples_pre, causal_scene=scene_mixed)
+        self.assertEqual(rep_mixed_pre["methods"]["mesh_first_hit"]["visible_top1"], 1.0)
+        self.assertEqual(rep_mixed_pre["methods"]["voxel_ray"]["visible_top1"], 1.0)
+        rep_mixed_post = evaluate_occlusion_rerank_benchmark(samples_post, causal_scene=scene_mixed)
+        self.assertEqual(rep_mixed_post["methods"]["mesh_first_hit"]["visible_false_kill_rate"], 1.0)
+        self.assertEqual(rep_mixed_post["methods"]["voxel_ray"]["visible_false_kill_rate"], 1.0)
+
         # Fail-closed dataset timestamp check
         with tempfile.TemporaryDirectory() as td:
             from embodied_navigation.localization_mapping.semantic_mapping import load_occlusion_dataset
