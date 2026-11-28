@@ -311,13 +311,13 @@ def _surface_voxels_from_mesh(
     l02 = np.linalg.norm(v2 - v0, axis=1)
     l12 = np.linalg.norm(v2 - v1, axis=1)
     max_edge = np.maximum(l01, np.maximum(l02, l12))
-    n_divs = np.clip(np.ceil(max_edge / step).astype(np.int32), 1, 64)
+    n_divs = np.maximum(1, np.ceil(max_edge / step).astype(np.int32))
 
     voxel_chunks: list[np.ndarray] = []
-    # Group triangles by division count so barycentric grids are vectorized
-    for nd in np.unique(n_divs):
-        tri_ids = np.where(n_divs == nd)[0]
-        # Build (i/nd, j/nd) barycentric weights for 0 <= i+j <= nd
+    # Small/medium triangles: vectorized barycentric grid per division count
+    small_mask = n_divs <= 48
+    for nd in np.unique(n_divs[small_mask]):
+        tri_ids = np.where(small_mask & (n_divs == nd))[0]
         us: list[float] = []
         vs: list[float] = []
         for i in range(int(nd) + 1):
@@ -335,6 +335,23 @@ def _surface_voxels_from_mesh(
         keys = np.floor(pts / vm).astype(np.int64)
         voxel_chunks.append(np.unique(keys, axis=0))
 
+    # Large triangles (nd > 48, e.g. 10m+ floor/wall quads): uncapped row-wise scanline sampling
+    for ti in np.where(~small_mask)[0].tolist():
+        nd = int(n_divs[ti])
+        p0, p1, p2 = v0[ti], v1[ti], v2[ti]
+        e1 = p1 - p0
+        e2 = p2 - p0
+        inv_nd = 1.0 / float(nd)
+        tri_keys: list[np.ndarray] = []
+        for i in range(nd + 1):
+            u_val = float(i) * inv_nd
+            j_count = nd + 1 - i
+            v_vals = np.arange(j_count, dtype=np.float64) * inv_nd
+            pts = (p0 + u_val * e1)[None, :] + v_vals[:, None] * e2[None, :]
+            tri_keys.append(np.floor(pts / vm).astype(np.int64))
+        if tri_keys:
+            voxel_chunks.append(np.unique(np.vstack(tri_keys), axis=0))
+
     if not voxel_chunks:
         return set()
     all_keys = np.unique(np.vstack(voxel_chunks), axis=0)
@@ -347,68 +364,122 @@ def _solid_voxels_from_mesh(
     voxel_size_m: float,
     surface_voxels: set[tuple[int, int, int]],
 ) -> set[tuple[int, int, int]]:
-    """Fill closed mesh interiors on the same integer lattice via Z-column parity."""
+    """Fill closed connected components independently via Z-column parity (open surfaces stay surface-only)."""
     v, f = _validate_mesh_arrays(vertices, faces)
     if len(f) == 0 or not surface_voxels:
         return set(surface_voxels)
 
-    vm = float(voxel_size_m)
-    xy_cols = sorted({(k[0], k[1]) for k in surface_voxels})
-    v0 = v[f[:, 0]]
-    v1 = v[f[:, 1]]
-    v2 = v[f[:, 2]]
-    tri_xmin = np.minimum(v0[:, 0], np.minimum(v1[:, 0], v2[:, 0]))
-    tri_xmax = np.maximum(v0[:, 0], np.maximum(v1[:, 0], v2[:, 0]))
-    tri_ymin = np.minimum(v0[:, 1], np.minimum(v1[:, 1], v2[:, 1]))
-    tri_ymax = np.maximum(v0[:, 1], np.maximum(v1[:, 1], v2[:, 1]))
+    # Identify closed edge-connected components using position-welded vertex IDs
+    _, _, v_inv = np.unique(np.round(v / 1e-6).astype(np.int64), axis=0, return_index=True, return_inverse=True)
+    f_weld = v_inv[f]
+    n_f = len(f_weld)
+    parent = list(range(n_f))
 
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    edge_faces: dict[tuple[int, int], list[int]] = {}
+    for fi in range(n_f):
+        i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
+        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+            ek = (a, b) if a < b else (b, a)
+            edge_faces.setdefault(ek, []).append(fi)
+    for flist in edge_faces.values():
+        first = flist[0]
+        for other in flist[1:]:
+            _union(first, other)
+
+    comps: dict[int, list[int]] = {}
+    for fi in range(n_f):
+        comps.setdefault(_find(fi), []).append(fi)
+
+    vm = float(voxel_size_m)
     solid = set(surface_voxels)
-    # 2D barycentric test in XY for vertical rays at (x_c, y_c) with anti-edge jitter
-    for ix, iy in xy_cols:
-        xc = (float(ix) + 0.5) * vm + 1e-7
-        yc = (float(iy) + 0.5) * vm + 1.3e-7
-        cand = np.where(
-            (tri_xmin <= xc) & (tri_xmax >= xc) & (tri_ymin <= yc) & (tri_ymax >= yc)
-        )[0]
-        if len(cand) == 0:
+
+    for comp_fis in comps.values():
+        # Check if this component is closed (no boundary edges)
+        comp_edge_counts: dict[tuple[int, int], int] = {}
+        for fi in comp_fis:
+            i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
+            for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+                ek = (a, b) if a < b else (b, a)
+                comp_edge_counts[ek] = comp_edge_counts.get(ek, 0) + 1
+        if any((cnt % 2) != 0 for cnt in comp_edge_counts.values()):
+            # Open surface (e.g. floor/ceiling/partial shell): do not fill exterior air
             continue
-        p0 = v0[cand]
-        p1 = v1[cand]
-        p2 = v2[cand]
-        e0x, e0y = p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1]
-        e1x, e1y = p2[:, 0] - p0[:, 0], p2[:, 1] - p0[:, 1]
-        det = e0x * e1y - e0y * e1x
-        ok = np.abs(det) > 1e-12
-        if not np.any(ok):
-            continue
-        p0, p1, p2, det = p0[ok], p1[ok], p2[ok], det[ok]
-        dx = xc - p0[:, 0]
-        dy = yc - p0[:, 1]
-        inv_det = 1.0 / det
-        u = (dx * (p2[:, 1] - p0[:, 1]) - dy * (p2[:, 0] - p0[:, 0])) * inv_det
-        w = ((p1[:, 0] - p0[:, 0]) * dy - (p1[:, 1] - p0[:, 1]) * dx) * inv_det
-        inside = (u >= 0.0) & (w >= 0.0) & ((u + w) <= 1.0)
-        if not np.any(inside):
-            continue
-        z_hits = (1.0 - u[inside] - w[inside]) * p0[inside, 2] + u[inside] * p1[inside, 2] + w[inside] * p2[inside, 2]
-        z_hits = np.sort(z_hits)
-        # Deduplicate near-coincident hits at shared edges
-        dedup_z: list[float] = []
-        for zh in z_hits.tolist():
-            if not dedup_z or abs(zh - dedup_z[-1]) > 1e-6:
-                dedup_z.append(zh)
-        if len(dedup_z) < 2:
-            continue
-        n_pairs = len(dedup_z) // 2
-        for k in range(n_pairs):
-            z_lo = dedup_z[2 * k]
-            z_hi = dedup_z[2 * k + 1]
-            iz_lo = int(math.floor(z_lo / vm))
-            iz_hi = int(math.floor(z_hi / vm))
-            for iz in range(iz_lo, iz_hi + 1):
-                zc = (float(iz) + 0.5) * vm
-                if z_lo <= zc <= z_hi:
-                    solid.add((ix, iy, iz))
+
+        cf = f[np.asarray(comp_fis, dtype=np.int64)]
+        v0 = v[cf[:, 0]]
+        v1 = v[cf[:, 1]]
+        v2 = v[cf[:, 2]]
+        tri_xmin = np.minimum(v0[:, 0], np.minimum(v1[:, 0], v2[:, 0]))
+        tri_xmax = np.maximum(v0[:, 0], np.maximum(v1[:, 0], v2[:, 0]))
+        tri_ymin = np.minimum(v0[:, 1], np.minimum(v1[:, 1], v2[:, 1]))
+        tri_ymax = np.maximum(v0[:, 1], np.maximum(v1[:, 1], v2[:, 1]))
+
+        ix_lo = int(math.floor(float(tri_xmin.min()) / vm))
+        ix_hi = int(math.floor(float(tri_xmax.max()) / vm))
+        iy_lo = int(math.floor(float(tri_ymin.min()) / vm))
+        iy_hi = int(math.floor(float(tri_ymax.max()) / vm))
+
+        for ix in range(ix_lo, ix_hi + 1):
+            xc = (float(ix) + 0.5) * vm + 1e-7
+            x_cand = (tri_xmin <= xc) & (tri_xmax >= xc)
+            if not np.any(x_cand):
+                continue
+            for iy in range(iy_lo, iy_hi + 1):
+                yc = (float(iy) + 0.5) * vm + 1.3e-7
+                cand = np.where(x_cand & (tri_ymin <= yc) & (tri_ymax >= yc))[0]
+                if len(cand) == 0:
+                    continue
+                p0 = v0[cand]
+                p1 = v1[cand]
+                p2 = v2[cand]
+                e0x, e0y = p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1]
+                e1x, e1y = p2[:, 0] - p0[:, 0], p2[:, 1] - p0[:, 1]
+                det = e0x * e1y - e0y * e1x
+                ok = np.abs(det) > 1e-12
+                if not np.any(ok):
+                    continue
+                p0, p1, p2, det = p0[ok], p1[ok], p2[ok], det[ok]
+                dx = xc - p0[:, 0]
+                dy = yc - p0[:, 1]
+                inv_det = 1.0 / det
+                u = (dx * (p2[:, 1] - p0[:, 1]) - dy * (p2[:, 0] - p0[:, 0])) * inv_det
+                w = ((p1[:, 0] - p0[:, 0]) * dy - (p1[:, 1] - p0[:, 1]) * dx) * inv_det
+                inside = (u >= 0.0) & (w >= 0.0) & ((u + w) <= 1.0)
+                if not np.any(inside):
+                    continue
+                z_hits = (
+                    (1.0 - u[inside] - w[inside]) * p0[inside, 2]
+                    + u[inside] * p1[inside, 2]
+                    + w[inside] * p2[inside, 2]
+                )
+                z_hits = np.sort(z_hits)
+                dedup_z: list[float] = []
+                for zh in z_hits.tolist():
+                    if not dedup_z or abs(zh - dedup_z[-1]) > 1e-6:
+                        dedup_z.append(zh)
+                if len(dedup_z) < 2:
+                    continue
+                n_pairs = len(dedup_z) // 2
+                for k in range(n_pairs):
+                    z_lo = dedup_z[2 * k]
+                    z_hi = dedup_z[2 * k + 1]
+                    iz_lo = int(math.floor(z_lo / vm))
+                    iz_hi = int(math.floor(z_hi / vm))
+                    for iz in range(iz_lo, iz_hi + 1):
+                        zc = (float(iz) + 0.5) * vm
+                        if z_lo <= zc <= z_hi:
+                            solid.add((ix, iy, iz))
     return solid
 
 

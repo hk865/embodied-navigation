@@ -82,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
             as_of_ns=args.as_of_ns,
             pose_revision=args.pose_revision,
             base_dir=args.base_dir,
+            copy_images=True,
+            occlusion_mesh=scene,
         )
         runner = TwoDGSComparisonRunner(backend=args.twodgs_backend, vram_budget_gb=16.0, serial_only=True)
         summary["colmap"] = colmap_info

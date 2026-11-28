@@ -673,9 +673,19 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_gs = Path(tmp) / "gs_out"
             out_gs.mkdir(parents=True)
-            (out_gs / "results.json").write_text(json.dumps({"psnr": 28.4, "ssim": 0.91}), encoding="utf-8")
+            # Pre-existing stale metrics must be unlinked and NOT silently reused on a no-op run
+            (out_gs / "results.json").write_text(json.dumps({"psnr": 99.9, "stale": True}), encoding="utf-8")
+
+            def _noop_gs(cmd: list[str], **kwargs: object) -> object:
+                return type("Proc", (), {"returncode": 0})()
+
+            runner_noop = TwoDGSComparisonRunner(backend="pgsr", vram_budget_gb=16.0, subprocess_runner=_noop_gs)
+            noop_res = runner_noop.run(colmap_dir=Path(tmp) / "colmap", output_dir=out_gs, dry_run=False)
+            self.assertEqual(noop_res["metrics"], {})
 
             def _fake_gs(cmd: list[str], **kwargs: object) -> object:
+                m_dir = Path(cmd[cmd.index("-m") + 1])
+                (m_dir / "results.json").write_text(json.dumps({"psnr": 28.4, "ssim": 0.91}), encoding="utf-8")
                 return type("Proc", (), {"returncode": 0})()
 
             runner = TwoDGSComparisonRunner(backend="pgsr", vram_budget_gb=16.0, subprocess_runner=_fake_gs)
@@ -692,13 +702,205 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
 
     def test_end_to_end_smoke_pipeline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            rep = run_offline_recon_smoke(Path(tmp) / "smoke")
+            smoke_dir = Path(tmp) / "smoke"
+            rep = run_offline_recon_smoke(smoke_dir)
             self.assertTrue(rep["chamfer_improved"])
             self.assertTrue(rep["intrusion_improved"])
+            self.assertLess(
+                rep["eval_after_alignment"]["free_space"]["free_space_intrusion_rate"],
+                rep["eval_before_alignment"]["free_space"]["free_space_intrusion_rate"],
+            )
             self.assertEqual(rep["o1_reprojection_voxel_rebuilds"], 0)
             self.assertTrue(rep["future_observation_excluded"])
             self.assertEqual(rep["prototype_reused_id"], "proto_chair_001")
             self.assertEqual(rep["hunyuan3d_calls"], 1)
+            pbr_manifest = json.loads((smoke_dir / rep["pbr_manifest_rel"]).read_text(encoding="utf-8"))
+            reused = [a.get("reused_prototype_id") for a in pbr_manifest["assets"] if a.get("reused_prototype_id")]
+            self.assertIn("proto_chair_001", reused)
+
+    def test_astra_audit_regressions_causal_geometry_colmap_and_voxel_iou(self) -> None:
+        # 1 & 2 & 3: No fallback semantic_label leak, same-frame distance gate, as_of_ns multi-submap guard,
+        # causal time regression rejection, and atomic reproject_poses
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("sm_A", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
+        ledger.publish_submap_pose("sm_B", 0, _se3((2.0, 0.0, 0.0)), published_ns=0)
+        ledger.publish_submap_pose("sm_B", 1, _se3((2.6, 0.0, 0.0)), published_ns=300)
+        ledger.record_observation(ImmutableObservation("o1", 100, "cam:1", "sm_A"))
+        ledger.record_observation(ImmutableObservation("o2", 120, "cam:2", "sm_B"))
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                link_id="lnk_near",
+                instance_id="chair_near",
+                observation_id="o1",
+                frame_id="cam:1",
+                timestamp_ns=100,
+                learned_ns=150,
+                local_center_xyz=(1.5, 0.0, 0.4),
+                local_extent_xyz=(0.5, 0.5, 0.8),
+                label="near_chair",
+                confidence=0.9,
+                feature_model_ver="siglip",
+            )
+        )
+        pts_near, nrm_near = _sample_box_points((1.5, 0.0, 0.4), (0.5, 0.5, 0.8), step=0.06)
+        pts_far, nrm_far = _sample_box_points((5.5, 0.0, 0.4), (0.5, 0.5, 0.8), step=0.06)
+        store_single = HybridSceneStore.build_from_point_observations(
+            points_world=np.vstack([pts_near, pts_far]),
+            observation_ids=["o1"] * (len(pts_near) + len(pts_far)),
+            submap_ids=["sm_A"] * (len(pts_near) + len(pts_far)),
+            obs_poses_world={"o1": _se3((0.0, 0.0, 0.0))},
+            normals_world=np.vstack([nrm_near, nrm_far]),
+            pose_revision=0,
+            config=ObjectMeshConfig(cloud_voxel_m=0.05, min_cluster_points=10, mesh_voxel_m=0.05),
+        )
+        # Inject unfiltered future semantic_label on far object: must NOT leak at as_of_ns=200 or even 110
+        for obj in store_single.objects:
+            obj.semantic_label = "leaked_future_label"
+
+        early_scene = derive_connected_meshes_from_memory(ledger, store_single, as_of_ns=110, pose_revision=0)
+        for ent in early_scene.object_entities():
+            self.assertIsNone(ent.semantic_label)
+
+        # Distant object sharing o1 must NOT inherit near_chair label
+        mid_scene = derive_connected_meshes_from_memory(ledger, store_single, as_of_ns=200, pose_revision=0)
+        far_ent = max(mid_scene.object_entities(), key=lambda e: e.center_world_xyz[0])
+        near_ent = min(mid_scene.object_entities(), key=lambda e: e.center_world_xyz[0])
+        self.assertEqual(near_ent.semantic_label, "near_chair")
+        self.assertIsNone(far_ent.semantic_label)
+
+        # Causal regression & atomic reproject_poses checks
+        with self.assertRaises(ValueError):
+            mid_scene.reproject_from_ledger(ledger, as_of_ns=150)
+        saved_o1_pose = mid_scene.anchor_poses_world["o1"].copy()
+        near_ent.pose_revision = 2
+        with self.assertRaises(ValueError):
+            mid_scene.reproject_poses({"o1": _se3((9.9, 9.9, 0.0))}, pose_revision=1)
+        self.assertTrue(np.allclose(mid_scene.anchor_poses_world["o1"], saved_o1_pose))
+
+        # Multi-submap store baked at rev=1 must be rejected when as_of_ns=200 (pose_revision=None) resolves rev=0
+        pts_ms, nrm_ms = _sample_box_points((1.3, 0.0, 0.4), (0.6, 0.6, 0.8), step=0.08)
+        half = len(pts_ms) // 2
+        store_ms = HybridSceneStore.build_from_point_observations(
+            points_world=pts_ms,
+            observation_ids=["o1"] * half + ["o2"] * (len(pts_ms) - half),
+            submap_ids=["sm_A"] * half + ["sm_B"] * (len(pts_ms) - half),
+            obs_poses_world={"o1": _se3((0.0, 0.0, 0.0)), "o2": _se3((2.6, 0.0, 0.0))},
+            normals_world=nrm_ms,
+            pose_revision=1,
+            config=ObjectMeshConfig(cloud_voxel_m=0.05, min_cluster_points=10, mesh_voxel_m=0.06),
+        )
+        with self.assertRaises(ValueError):
+            derive_connected_meshes_from_memory(ledger, store_ms, as_of_ns=200, pose_revision=None)
+
+        # 6 & 7: Large 10m plane without 64-div gap + open floor/ceiling & overlapping closed cubes solid IoU
+        big_v = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]], dtype=np.float64)
+        big_f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        # Subdivided 10m x 10m plane (10x10 grid = 200 triangles)
+        gx, gy = np.meshgrid(np.linspace(0.0, 10.0, 11), np.linspace(0.0, 10.0, 11), indexing="ij")
+        sub_v = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
+        sub_f_list = []
+        for i in range(10):
+            for j in range(10):
+                p00, p10, p11, p01 = i * 11 + j, (i + 1) * 11 + j, (i + 1) * 11 + (j + 1), i * 11 + (j + 1)
+                sub_f_list.append([p00, p10, p11])
+                sub_f_list.append([p00, p11, p01])
+        sub_f = np.asarray(sub_f_list, dtype=np.int32)
+        iou_big = compute_voxel_iou(big_v, big_f, sub_v, sub_f, voxel_size_m=0.25)
+        self.assertAlmostEqual(iou_big.surface_voxel_iou, 1.0, places=5)
+
+        # Open floor (z=0) + ceiling (z=2.0) must NOT fill air at z=1.0
+        open_v = np.array(
+            [
+                [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+                [0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [1.0, 1.0, 2.0], [0.0, 1.0, 2.0],
+            ],
+            dtype=np.float64,
+        )
+        open_f = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int32)
+        iou_open = compute_voxel_iou(open_v, open_f, open_v, open_f, voxel_size_m=0.20)
+        self.assertEqual(iou_open.solid_intersection_voxels, iou_open.surface_intersection_voxels)
+
+        # Overlapping closed cubes must fill union, NOT XOR-hollow overlap
+        c1 = _unit_cube_mesh((0.5, 0.5, 0.5), (1.0, 1.0, 1.0))
+        c2 = _unit_cube_mesh((0.8, 0.5, 0.5), (1.0, 1.0, 1.0))
+        ov_v = np.vstack([c1.vertices, c2.vertices])
+        ov_f = np.vstack([c1.faces, c2.faces + len(c1.vertices)])
+        ov_ref = _unit_cube_mesh((0.65, 0.5, 0.5), (1.3, 1.0, 1.0))
+        iou_ov = compute_voxel_iou(ov_v, ov_f, ov_ref.vertices, ov_ref.faces, voxel_size_m=0.10)
+        self.assertGreater(iou_ov.solid_voxel_iou, 0.90)
+
+        # 8: Camera optical center height offset (body z=0, eye z=0.88) orients horizontal surface at z=0.40 UP (+Z)
+        open_surf_v = np.array([[1.0, -0.5, 0.4], [2.0, -0.5, 0.4], [2.0, 0.5, 0.4], [1.0, 0.5, 0.4]], dtype=np.float64)
+        open_surf_f = np.array([[0, 2, 1], [0, 3, 2]], dtype=np.int32)  # initially downward (-Z)
+        store_eye = HybridSceneStore(
+            objects=[
+                HybridObjectRecord(
+                    object_id="low_table_top",
+                    geometric_category="desk_or_table",
+                    submap_id="sm_A",
+                    anchor_observation_id="o1",
+                    mesh_vertices_anchor=open_surf_v,
+                    mesh_faces=open_surf_f,
+                    mesh_colors_rgb=np.full((4, 3), 160, dtype=np.uint8),
+                    center_anchor_xyz=(1.5, 0.0, 0.4),
+                    center_world_xyz=(1.5, 0.0, 0.4),
+                    obb_extent_lwh_m=(1.0, 1.0, 0.1),
+                    obb_yaw_anchor_rad=0.0,
+                    height_above_floor_m=0.4,
+                    point_count=40,
+                    observation_ids=("o1",),
+                )
+            ],
+            anchor_poses_world={"o1": _se3((0.0, 0.0, 0.0))},
+        )
+        eye_scene = derive_connected_meshes_from_memory(
+            ledger, store_eye, as_of_ns=200, pose_revision=0, min_object_component_triangles=2, camera_height_m=0.88
+        )
+        tbl_ent = eye_scene.get_entity("low_table_top")
+        self.assertIsNotNone(tbl_ent)
+        assert tbl_ent is not None
+        self.assertGreater(float(tbl_ent.normals_anchor[:, 2].mean()), 0.9)
+
+        # 4 & 9 & 10: COLMAP rejects points_world without obs_ids, filters occluded points, copies images collision-free
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                export_colmap_dataset(ledger, root / "bad_colmap", points_world=np.zeros((2, 3)))
+
+            from PIL import Image
+
+            (root / "cam_front").mkdir(parents=True)
+            (root / "cam_left").mkdir(parents=True)
+            Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8)).save(root / "cam_front/001.png")
+            Image.fromarray(np.full((32, 32, 3), 255, dtype=np.uint8)).save(root / "cam_left/001.png")
+            l_col = CausalMemoryLedger()
+            l_col.publish_submap_pose("sm_0", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
+            l_col.record_observation(ImmutableObservation("c_front", 10, "f:1", "sm_0", rgb_ref="cam_front/001.png"))
+            l_col.record_observation(ImmutableObservation("c_left", 20, "f:2", "sm_0", rgb_ref="cam_left/001.png"))
+            wall_occ = _unit_cube_mesh((2.0, 0.0, 0.88), (0.2, 4.0, 2.0))
+            pts_w = np.array([[1.2, 0.0, 0.88], [3.5, 0.0, 0.88]], dtype=np.float64)
+            col_info = export_colmap_dataset(
+                l_col,
+                root / "col_occ",
+                convention="robotics_zup",
+                width=64,
+                height=64,
+                base_dir=root,
+                copy_images=True,
+                points_world=pts_w,
+                point_observation_ids=["c_front", "c_front"],
+                occlusion_mesh=wall_occ,
+            )
+            self.assertEqual(col_info["copied_images_count"], 2)
+            self.assertTrue((root / "col_occ/images/c_front__001.png").is_file())
+            self.assertTrue((root / "col_occ/images/c_left__001.png").is_file())
+            img_txt = (root / "col_occ/sparse/0/images.txt").read_text(encoding="utf-8").splitlines()
+            data_lines = [ln for ln in img_txt if ln and not ln.startswith("#")]
+            # Point 2 (x=3.5 behind wall at x=2.0) must be occluded and absent from c_front 2D tracks
+            track_tokens = data_lines[1].split()
+            tracked_p3d_ids = {int(track_tokens[k + 2]) for k in range(0, len(track_tokens), 3)}
+            self.assertIn(1, tracked_p3d_ids)
+            self.assertNotIn(2, tracked_p3d_ids)
 
 
 if __name__ == "__main__":

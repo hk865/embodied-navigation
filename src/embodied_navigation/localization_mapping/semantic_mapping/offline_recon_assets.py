@@ -549,12 +549,18 @@ class DerivedMeshEntity:
     clean_stats: MeshCleanStats
     center_world_xyz: tuple[float, float, float]
     obb_extent_lwh_m: tuple[float, float, float]
+    center_anchor_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
     source_observation_ids: tuple[str, ...] = ()
     semantic_label: str | None = None
     appearance_keys: tuple[str, ...] = ()
     feature_vector: tuple[float, ...] | None = None
     reused_prototype_id: str | None = None
     completion_mode: str = "surface_nets"
+
+    def __post_init__(self) -> None:
+        if self.center_anchor_xyz == (0.0, 0.0, 0.0) and self.mesh_anchor.num_vertices > 0:
+            ca = self.mesh_anchor.vertices.mean(axis=0)
+            self.center_anchor_xyz = (float(ca[0]), float(ca[1]), float(ca[2]))
 
     def world_vertices(self) -> np.ndarray:
         return _to_world(self.mesh_anchor.vertices, self.T_world_anchor)
@@ -638,7 +644,9 @@ class DerivedMeshScene:
         ent.reused_prototype_id = reused_prototype_id
         ent.completion_mode = str(completion_mode)
         if cleaned.num_vertices > 0:
-            cw = _to_world(cleaned.vertices.mean(axis=0, keepdims=True), ent.T_world_anchor)[0]
+            ca = cleaned.vertices.mean(axis=0)
+            ent.center_anchor_xyz = (float(ca[0]), float(ca[1]), float(ca[2]))
+            cw = _to_world(ca.reshape(1, 3), ent.T_world_anchor)[0]
             ent.center_world_xyz = (float(cw[0]), float(cw[1]), float(cw[2]))
             ext, _ = _compute_obb_xy(cleaned.vertices)
             ent.obb_extent_lwh_m = (float(ext[0]), float(ext[1]), float(ext[2]))
@@ -650,26 +658,28 @@ class DerivedMeshScene:
         *,
         pose_revision: int,
     ) -> int:
-        """Rigidly refresh entity poses in O(1) per entity without voxel rebuild."""
+        """Rigidly refresh entity poses atomically in O(1) per entity without voxel rebuild."""
         rev = int(pose_revision)
-        for oid, mat in updated_obs_poses.items():
-            self.anchor_poses_world[str(oid)] = np.array(
-                validate_rigid_pose(mat), dtype=np.float64, copy=True
-            )
-        moved = 0
         for ent in self.entities:
             if rev < ent.pose_revision:
                 raise ValueError(
                     f"stale pose_revision {rev} < {ent.pose_revision} for {ent.entity_id!r}"
                 )
+        validated_poses = {
+            str(oid): np.array(validate_rigid_pose(mat), dtype=np.float64, copy=True)
+            for oid, mat in updated_obs_poses.items()
+        }
+        self.anchor_poses_world.update(validated_poses)
+        moved = 0
+        for ent in self.entities:
             T_wa = self.anchor_poses_world.get(ent.anchor_observation_id)
             if T_wa is None:
                 continue
             ent.T_world_anchor = np.array(T_wa, dtype=np.float64, copy=True)
             ent.pose_revision = rev
-            if len(ent.mesh_anchor.vertices) > 0:
-                cw = _to_world(ent.mesh_anchor.vertices.mean(axis=0, keepdims=True), T_wa)[0]
-                ent.center_world_xyz = (float(cw[0]), float(cw[1]), float(cw[2]))
+            ca = np.asarray(ent.center_anchor_xyz, dtype=np.float64)
+            cw = T_wa[:3, :3] @ ca + T_wa[:3, 3]
+            ent.center_world_xyz = (float(cw[0]), float(cw[1]), float(cw[2]))
             moved += 1
         self.pose_revision_cap = rev
         self.reprojection_count += 1
@@ -683,8 +693,12 @@ class DerivedMeshScene:
         pose_revision: int | None = None,
     ) -> int:
         """O(1)-per-entity refresh of world transforms directly from ``CausalMemoryLedger``."""
+        if as_of_ns is not None and self.as_of_ns is not None and int(as_of_ns) < int(self.as_of_ns):
+            raise ValueError(
+                f"causal regression rejected: as_of_ns={as_of_ns} < scene.as_of_ns={self.as_of_ns}"
+            )
         updated: dict[str, np.ndarray] = {}
-        max_rev = max([0] + [e.pose_revision for e in self.entities])
+        resolved_revs: list[int] = []
         target_oids = {e.anchor_observation_id for e in self.entities} | set(self.anchor_poses_world.keys())
         for oid in sorted(target_oids):
             if oid not in ledger._observations:
@@ -693,9 +707,17 @@ class DerivedMeshScene:
                 oid, pose_revision=pose_revision, as_of_ns=as_of_ns
             )
             updated[oid] = T_wo
-            max_rev = max(max_rev, int(rev))
-        self.as_of_ns = as_of_ns
-        return self.reproject_poses(updated, pose_revision=max_rev)
+            resolved_revs.append(int(rev))
+        if pose_revision is not None:
+            target_rev = int(pose_revision)
+        elif resolved_revs:
+            target_rev = max(resolved_revs)
+        else:
+            target_rev = 0
+        moved = self.reproject_poses(updated, pose_revision=target_rev)
+        if as_of_ns is not None or self.as_of_ns is None:
+            self.as_of_ns = as_of_ns
+        return moved
 
     def to_combined_world_mesh(
         self,
@@ -789,6 +811,7 @@ def _match_causal_instance_metadata(
 ) -> tuple[str | None, tuple[str, ...], tuple[float, ...] | None]:
     """Bind semantic label & appearance vector strictly from causal prefix instances."""
     obj_obs_set = set(obj.observation_ids) | {obj.anchor_observation_id}
+    max_same_frame_dist = max(0.85, 0.75 * float(max(obj.obb_extent_lwh_m)) + 0.45)
     best_inst: dict[str, Any] | None = None
     best_score = -1.0
     for inst in prefix.get("instances", []):
@@ -797,13 +820,15 @@ def _match_causal_instance_metadata(
         dist = float(np.linalg.norm(np.asarray(inst["world_center_xyz"], dtype=np.float64) - center_w))
         if overlap == 0 and dist > 0.65:
             continue
+        if overlap > 0 and dist > max_same_frame_dist:
+            continue
         score = float(overlap) * 2.0 + max(0.0, 1.0 - dist)
         if score > best_score:
             best_score = score
             best_inst = inst
 
     if best_inst is None:
-        return obj.semantic_label, (), None
+        return None, (), None
 
     app_keys = tuple(str(k) for k in best_inst.get("appearance_keys", ()))
     vec: tuple[float, ...] | None = None
@@ -813,6 +838,34 @@ def _match_causal_instance_metadata(
             if vec is not None:
                 break
     return str(best_inst["label"]), app_keys, vec
+
+
+def _resolve_obs_optical_extrinsic(
+    obs_row: Mapping[str, Any],
+    *,
+    T_body_cam_optical: np.ndarray | Mapping[str, np.ndarray] | None,
+    convention: str,
+    camera_height_m: float,
+    require_explicit_pinhole: bool = False,
+) -> np.ndarray:
+    oid = str(obs_row["observation_id"])
+    ext_ver = str(obs_row.get("extrinsic_ver", "v1"))
+    meta = obs_row.get("metadata") or {}
+    if isinstance(T_body_cam_optical, Mapping):
+        obs_T_bc = T_body_cam_optical[oid] if oid in T_body_cam_optical else T_body_cam_optical.get(ext_ver)
+    elif T_body_cam_optical is not None:
+        obs_T_bc = T_body_cam_optical
+    elif meta.get("T_body_cam_optical") is not None:
+        obs_T_bc = np.asarray(meta["T_body_cam_optical"], dtype=np.float64)
+    elif convention == "robotics_zup":
+        obs_T_bc = _robotics_zup_to_optical_extrinsic(camera_height_m)
+    elif require_explicit_pinhole:
+        raise ValueError(
+            f"pinhole_optical export requires explicit T_body_cam_optical for {oid!r}"
+        )
+    else:
+        obs_T_bc = np.eye(4, dtype=np.float64)
+    return validate_rigid_pose(obs_T_bc)
 
 
 def derive_connected_meshes_from_memory(
@@ -840,6 +893,7 @@ def derive_connected_meshes_from_memory(
     visible_obs_ids = {str(o["observation_id"]) for o in prefix["observations"]}
 
     obs_poses: dict[str, np.ndarray] = {}
+    obs_cam_poses: dict[str, np.ndarray] = {}
     obs_revs: dict[str, int] = {}
     obs_submaps: dict[str, str] = {}
     for row in prefix["observations"]:
@@ -848,6 +902,14 @@ def derive_connected_meshes_from_memory(
             oid, pose_revision=pose_revision, as_of_ns=as_of_ns
         )
         obs_poses[oid] = T_wo
+        obs_T_bc = _resolve_obs_optical_extrinsic(
+            row,
+            T_body_cam_optical=T_body_cam_optical,
+            convention=convention,
+            camera_height_m=camera_height_m,
+            require_explicit_pinhole=False,
+        )
+        obs_cam_poses[oid] = T_wo @ obs_T_bc
         obs_revs[oid] = int(rev_used)
         obs_submaps[oid] = str(row["submap_id"])
 
@@ -933,23 +995,27 @@ def derive_connected_meshes_from_memory(
             if any(oid not in visible_obs_ids for oid in res_check.source_observation_ids):
                 continue
 
-        # Guard against multi-submap stores baked at a higher pose_revision
-        if pose_revision is not None and active_store.pose_revision > int(pose_revision):
-            used_subs = {obs_submaps[oid] for oid in obj.observation_ids if oid in obs_submaps}
-            if len(used_subs) > 1:
+        # Guard against multi-submap stores baked at a higher revision than resolved at (as_of_ns, pose_revision)
+        used_obs_for_rev = obj.observation_ids or (obj.anchor_observation_id,)
+        used_subs = {obs_submaps[oid] for oid in used_obs_for_rev if oid in obs_submaps}
+        resolved_obj_revs = [obs_revs[oid] for oid in used_obs_for_rev if oid in obs_revs]
+        if len(used_subs) > 1 and resolved_obj_revs:
+            min_resolved_rev = min(resolved_obj_revs)
+            effective_store_rev = max(int(active_store.pose_revision), int(obj.pose_revision))
+            if effective_store_rev > min_resolved_rev:
                 raise ValueError(
                     f"object {obj.object_id!r} spans multiple submaps baked at pose_revision="
-                    f"{active_store.pose_revision} > requested cap {pose_revision}"
+                    f"{effective_store_rev} > resolved causal revision {min_resolved_rev}"
                 )
 
         T_wa = obs_poses[obj.anchor_observation_id]
         T_aw = invert(T_wa)
         rev_used = obs_revs[obj.anchor_observation_id]
 
-        # Camera origins observing this object, transformed into anchor frame
+        # Camera optical centers observing this object, transformed into anchor frame
         used_obs = obj.observation_ids or (obj.anchor_observation_id,)
         cam_origins_anchor = [
-            (T_aw @ obs_poses[oid])[:3, 3] for oid in used_obs if oid in obs_poses
+            (T_aw @ obs_cam_poses[oid])[:3, 3] for oid in used_obs if oid in obs_cam_poses
         ]
 
         comp_mode = "surface_nets"
@@ -2125,11 +2191,14 @@ def export_colmap_dataset(
     hfov_deg: float = 90.0,
     camera_height_m: float = 0.88,
     base_dir: str | Path | None = None,
-    copy_images: bool = False,
+    copy_images: bool = True,
     depth_stride: int = 8,
     max_points3d: int = 4000,
     points_world: np.ndarray | None = None,
     point_observation_ids: Sequence[str] | None = None,
+    point_pose_revisions: Sequence[int] | None = None,
+    occlusion_mesh: TriangleMesh | DerivedMeshScene | None = None,
+    depth_occlusion_tol_m: float = 0.15,
 ) -> dict[str, Any]:
     """Export strictly causal-prefix camera poses, intrinsics & 3D points to COLMAP text format.
 
@@ -2142,6 +2211,11 @@ def export_colmap_dataset(
     prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
     obs_rows = prefix["observations"]
     visible_obs_ids = {str(r["observation_id"]) for r in obs_rows}
+    if points_world is not None and point_observation_ids is None:
+        raise ValueError(
+            "point_observation_ids is required when points_world is provided to enforce causal prefix filtering"
+        )
+
     out_root = Path(output_dir)
     sparse_dir = out_root / "sparse" / "0"
     images_dir = out_root / "images"
@@ -2155,7 +2229,12 @@ def export_colmap_dataset(
         "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
     ]
     image_records: list[dict[str, Any]] = []
+    obs_revs: dict[str, int] = {}
+    obs_depth_maps: dict[int, np.ndarray] = {}
     pts3d_xyz: list[np.ndarray] = []
+    used_img_names: set[str] = set()
+    copied_images_count = 0
+    missing_images: list[str] = []
 
     for img_id, row in enumerate(obs_rows, start=1):
         oid = str(row["observation_id"])
@@ -2164,6 +2243,7 @@ def export_colmap_dataset(
         T_wo, used_rev = ledger.resolve_observation_world_pose(
             oid, pose_revision=pose_revision, as_of_ns=as_of_ns
         )
+        obs_revs[oid] = int(used_rev)
 
         # Intrinsics
         w_px = int(meta.get("width", width))
@@ -2194,38 +2274,45 @@ def export_colmap_dataset(
                 f"{cam_id} PINHOLE {w_px} {h_px} {fx:.6f} {fy:.6f} {cx:.6f} {cy:.6f}"
             )
 
-        # Extrinsics: T_body_cam_optical
-        if isinstance(T_body_cam_optical, Mapping):
-            obs_T_bc = T_body_cam_optical[oid] if oid in T_body_cam_optical else T_body_cam_optical.get(ext_ver)
-        elif T_body_cam_optical is not None:
-            obs_T_bc = T_body_cam_optical
-        elif meta.get("T_body_cam_optical") is not None:
-            obs_T_bc = np.asarray(meta["T_body_cam_optical"], dtype=np.float64)
-        elif convention == "robotics_zup":
-            obs_T_bc = _robotics_zup_to_optical_extrinsic(camera_height_m)
-        else:
-            raise ValueError(
-                f"pinhole_optical COLMAP export requires explicit T_body_cam_optical for {oid!r}"
-            )
-
-        T_bc = validate_rigid_pose(obs_T_bc)
+        T_bc = _resolve_obs_optical_extrinsic(
+            row,
+            T_body_cam_optical=T_body_cam_optical,
+            convention=convention,
+            camera_height_m=camera_height_m,
+            require_explicit_pinhole=True,
+        )
         T_wc = T_wo @ T_bc
         T_cw = invert(T_wc)
         R_cw = T_cw[:3, :3]
         t_cw = T_cw[:3, 3]
         qw, qx, qy, qz = _matrix_to_colmap_qvec_wxyz(R_cw)
 
-        # Relative image name (never leak host absolute path into images.txt)
+        # Collision-free relative image name (never leak host absolute path into images.txt)
         rgb_ref = row.get("rgb_ref")
-        rel_img_name = f"{oid}.png" if not rgb_ref else Path(str(rgb_ref)).name
+        if not rgb_ref:
+            cand_name = f"{oid}.png"
+        else:
+            src_name = Path(str(rgb_ref)).name
+            suffix = Path(src_name).suffix or ".png"
+            if src_name == f"{oid}{suffix}" and src_name not in used_img_names:
+                cand_name = src_name
+            else:
+                cand_name = f"{oid}__{src_name}"
+        while cand_name in used_img_names:
+            cand_name = f"{img_id}_{cand_name}"
+        used_img_names.add(cand_name)
+
         if copy_images and rgb_ref:
             src_img = Path(str(rgb_ref))
             if not src_img.is_absolute() and root_base is not None:
                 src_img = root_base / src_img
             if src_img.is_file():
-                dst_img = images_dir / rel_img_name
+                dst_img = images_dir / cand_name
                 if src_img.resolve() != dst_img.resolve():
                     shutil.copy2(src_img, dst_img)
+                copied_images_count += 1
+            else:
+                missing_images.append(cand_name)
 
         image_records.append(
             {
@@ -2237,13 +2324,14 @@ def export_colmap_dataset(
                 "tvec": (float(t_cw[0]), float(t_cw[1]), float(t_cw[2])),
                 "R_cw": R_cw,
                 "t_cw": t_cw,
+                "cam_origin_world": T_wc[:3, 3].copy(),
                 "fx": fx,
                 "fy": fy,
                 "cx": cx,
                 "cy": cy,
                 "width": w_px,
                 "height": h_px,
-                "name": rel_img_name,
+                "name": cand_name,
             }
         )
 
@@ -2257,6 +2345,7 @@ def export_colmap_dataset(
                 depth_m = load_depth_16bit_png(
                     dpath, scale_m_per_unit=float(row.get("depth_scale_m_per_unit", 0.001))
                 )
+                obs_depth_maps[img_id] = depth_m
                 Km_obs = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
                 pts_w = backproject_depth_16bit_to_points(
                     depth_m,
@@ -2271,15 +2360,25 @@ def export_colmap_dataset(
 
     if points_world is not None:
         ext_pts = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
-        if point_observation_ids is not None:
-            if len(point_observation_ids) != len(ext_pts):
-                raise ValueError("point_observation_ids must match points_world length")
-            keep = np.array([str(oid) in visible_obs_ids for oid in point_observation_ids], dtype=bool)
-            ext_pts = ext_pts[keep]
+        assert point_observation_ids is not None
+        if len(point_observation_ids) != len(ext_pts):
+            raise ValueError("point_observation_ids must match points_world length")
+        keep = np.array([str(oid) in visible_obs_ids for oid in point_observation_ids], dtype=bool)
+        if point_pose_revisions is not None:
+            if len(point_pose_revisions) != len(ext_pts):
+                raise ValueError("point_pose_revisions must match points_world length")
+            keep &= np.array(
+                [
+                    (str(oid) in obs_revs) and (int(pr) <= obs_revs[str(oid)])
+                    for oid, pr in zip(point_observation_ids, point_pose_revisions)
+                ],
+                dtype=bool,
+            )
+        ext_pts = ext_pts[keep]
         if len(ext_pts) > 0:
             pts3d_xyz.append(ext_pts)
 
-    # Deduplicate / cap sparse 3D points and synthesize consistent 2D-3D tracks
+    # Deduplicate / cap sparse 3D points and synthesize visibility-checked 2D-3D tracks
     if pts3d_xyz:
         all_pts = np.vstack(pts3d_xyz)
         if len(all_pts) > max_points3d:
@@ -2288,8 +2387,15 @@ def export_colmap_dataset(
     else:
         all_pts = np.empty((0, 3), dtype=np.float64)
 
+    occ_mesh_obj: TriangleMesh | None = None
+    if isinstance(occlusion_mesh, DerivedMeshScene):
+        occ_mesh_obj = occlusion_mesh.to_combined_world_mesh()
+    elif isinstance(occlusion_mesh, TriangleMesh):
+        occ_mesh_obj = occlusion_mesh
+
     img_points2d: dict[int, list[tuple[float, float, int]]] = {r["image_id"]: [] for r in image_records}
     point_tracks: list[list[tuple[int, int]]] = [[] for _ in range(len(all_pts))]
+    occ_tol = float(depth_occlusion_tol_m)
 
     if len(all_pts) > 0:
         for rec in image_records:
@@ -2298,8 +2404,67 @@ def export_colmap_dataset(
             zc = p_cam[:, 2]
             u = rec["fx"] * (p_cam[:, 0] / np.maximum(zc, 1e-9)) + rec["cx"]
             v = rec["fy"] * (p_cam[:, 1] / np.maximum(zc, 1e-9)) + rec["cy"]
-            vis = (zc > 0.15) & (u >= 0.0) & (u < float(rec["width"])) & (v >= 0.0) & (v < float(rec["height"]))
-            for pt_idx in np.where(vis)[0].tolist():
+            vis = (
+                (zc > 0.15)
+                & (u >= 0.0)
+                & (u < float(rec["width"]))
+                & (v >= 0.0)
+                & (v < float(rec["height"]))
+            )
+            cand_indices = np.where(vis)[0]
+            if len(cand_indices) == 0:
+                continue
+
+            # 1. Depth-map occlusion check when causal depth frame is available
+            dmap = obs_depth_maps.get(iid)
+            if dmap is not None:
+                dh, dw = dmap.shape[:2]
+                iu = np.clip(np.round(u[cand_indices]).astype(np.int32), 0, dw - 1)
+                iv = np.clip(np.round(v[cand_indices]).astype(np.int32), 0, dh - 1)
+                d_meas = dmap[iv, iu]
+                unoccluded_d = (~np.isfinite(d_meas)) | (d_meas <= 0.05) | (zc[cand_indices] <= d_meas + occ_tol)
+                cand_indices = cand_indices[unoccluded_d]
+                if len(cand_indices) == 0:
+                    continue
+
+            # 2. Geometric mesh raycast occlusion check when occlusion_mesh is provided
+            if occ_mesh_obj is not None and occ_mesh_obj.num_faces > 0:
+                cam_o = rec["cam_origin_world"]
+                deltas = all_pts[cand_indices] - cam_o[None, :]
+                dists = np.linalg.norm(deltas, axis=1)
+                valid_ray = dists > occ_tol + 0.10
+                if np.any(valid_ray):
+                    r_idx = cand_indices[valid_ray]
+                    r_dirs = deltas[valid_ray] / dists[valid_ray][:, None]
+                    r_orig = np.tile(cam_o, (len(r_idx), 1))
+                    hit_occ, _ = raycast_triangles_moller_trumbore(
+                        r_orig,
+                        r_dirs,
+                        occ_mesh_obj.vertices,
+                        occ_mesh_obj.faces,
+                        min_t=0.05,
+                        max_t=np.maximum(0.06, dists[valid_ray] - occ_tol),
+                    )
+                    keep_occ = np.ones(len(cand_indices), dtype=bool)
+                    keep_occ[valid_ray] = ~hit_occ
+                    cand_indices = cand_indices[keep_occ]
+                    if len(cand_indices) == 0:
+                        continue
+
+            # 3. Per-pixel Z-buffer deduplication to prevent background bleed-through
+            pixel_min_z: dict[tuple[int, int], float] = {}
+            pix_keys: list[tuple[int, int]] = []
+            for pt_idx in cand_indices.tolist():
+                pk = (int(round(float(u[pt_idx]))), int(round(float(v[pt_idx]))))
+                pix_keys.append(pk)
+                zv = float(zc[pt_idx])
+                prev_z = pixel_min_z.get(pk)
+                if prev_z is None or zv < prev_z:
+                    pixel_min_z[pk] = zv
+
+            for pt_idx, pk in zip(cand_indices.tolist(), pix_keys):
+                if float(zc[pt_idx]) > pixel_min_z[pk] + occ_tol:
+                    continue
                 p2d_idx = len(img_points2d[iid])
                 p3d_id = pt_idx + 1
                 img_points2d[iid].append((float(u[pt_idx]), float(v[pt_idx]), p3d_id))
@@ -2344,6 +2509,8 @@ def export_colmap_dataset(
         "num_cameras": len(camera_table),
         "num_images": len(image_records),
         "num_points3d": int(len(all_pts)),
+        "copied_images_count": copied_images_count,
+        "missing_images": missing_images,
         "sparse_dir_rel": "sparse/0",
         "images_dir_rel": "images",
     }
@@ -2437,6 +2604,10 @@ class TwoDGSComparisonRunner:
                 "output_dir": str(out_path),
             }
         with _GPU_SERIAL_LOCK:
+            for stale_name in ("results.json", "metrics.json"):
+                stale_file = out_path / stale_name
+                if stale_file.is_file():
+                    stale_file.unlink()
             t0 = time.perf_counter()
             proc = self._subprocess_runner(
                 cmd, check=True, timeout=float(timeout_s), capture_output=True, text=True
@@ -2538,9 +2709,61 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         T[:3, 3] = list(xyz)
         return T
 
-    # 1. Held-out GT objects (never passed to reconstruction or alignment!)
+    # 1. Held-out GT objects (never passed to reconstruction, completion, or alignment!)
     gt_chair_1 = _make_box_mesh((2.6, 0.0, 0.45), (0.60, 0.55, 0.90), yaw_rad=0.15, color=(150, 95, 60))
     gt_chair_2 = _make_box_mesh((2.6, 1.4, 0.45), (0.60, 0.55, 0.90), yaw_rad=0.15, color=(150, 95, 60))
+
+    # Simulate physical first-hit LiDAR/depth scans from two camera viewpoints (GT never passed to recon!)
+    def _simulate_sensor_scan(
+        gt_mesh: TriangleMesh, cam_origin: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, list[FreeSpaceRay]]:
+        center = 0.5 * (gt_mesh.vertices.min(axis=0) + gt_mesh.vertices.max(axis=0))
+        dirs_list: list[np.ndarray] = []
+        for dy in np.linspace(-0.75, 0.75, 14):
+            for dz in np.linspace(-0.75, 0.45, 12):
+                d = (center - cam_origin) + np.array([0.0, dy, dz], dtype=np.float64)
+                dirs_list.append(d / max(1e-9, float(np.linalg.norm(d))))
+        dirs_arr = np.vstack(dirs_list)
+        orig_arr = np.tile(cam_origin, (len(dirs_arr), 1))
+        hit_m, hit_t = raycast_triangles_moller_trumbore(
+            orig_arr, dirs_arr, gt_mesh.vertices, gt_mesh.faces, min_t=0.10, max_t=5.0
+        )
+        hit_pts = orig_arr[hit_m] + hit_t[hit_m, None] * dirs_arr[hit_m]
+        hit_nrm = np.divide(
+            orig_arr[hit_m] - hit_pts,
+            np.maximum(np.linalg.norm(orig_arr[hit_m] - hit_pts, axis=1, keepdims=True), 1e-9),
+        )
+        scan_rays = [
+            FreeSpaceRay(tuple(cam_origin.tolist()), tuple(p.tolist()), surface_margin_m=0.04)
+            for p in hit_pts[::2]
+        ]
+        for miss_idx in np.where(~hit_m)[0][::4]:
+            miss_end = cam_origin + 4.0 * dirs_arr[miss_idx]
+            scan_rays.append(
+                FreeSpaceRay(tuple(cam_origin.tolist()), tuple(miss_end.tolist()), surface_margin_m=0.05)
+            )
+        return hit_pts, hit_nrm, scan_rays
+
+    cam1_origin = np.array([0.5, -0.5, 0.88], dtype=np.float64)
+    cam2_origin = np.array([0.5, 0.9, 0.88], dtype=np.float64)
+    q1, n1, rays1 = _simulate_sensor_scan(gt_chair_1, cam1_origin)
+    q2, n2, rays2 = _simulate_sensor_scan(gt_chair_2, cam2_origin)
+
+    # Observed measurement priors derived strictly from partial scans q1/q2 (zero GT leakage)
+    q1_span, _ = _compute_obb_xy(q1)
+    q2_span, _ = _compute_obb_xy(q2)
+    obs_ext_1 = (
+        max(0.30, round(float(q1_span[0]), 3)),
+        max(0.30, round(float(q1_span[1]), 3)),
+        max(0.30, round(float(q1_span[2]), 3)),
+    )
+    obs_ext_2 = (
+        max(0.30, round(float(q2_span[0]), 3)),
+        max(0.30, round(float(q2_span[1]), 3)),
+        max(0.30, round(float(q2_span[2]), 3)),
+    )
+    q1_center = q1.mean(axis=0)
+    q2_center = q2.mean(axis=0)
 
     # 2. CausalMemoryLedger with pre-loop rev=0 and post-loop rev=1
     ledger = CausalMemoryLedger()
@@ -2581,6 +2804,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     k2, _ = ledger.attach_appearance_embedding(
         "obs_2", "cam:2", "siglip-v1", feat_chair, produced_ns=220, crop_id="c2", source_label="chair"
     )
+    # Local centers expressed strictly in each observation's own local frame (obs_2 is at Y=1.4 -> local Y≈0.0)
     ledger.attach_instance_observation(
         InstanceObservationLink(
             link_id="lnk_1",
@@ -2589,8 +2813,8 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
             frame_id="cam:1",
             timestamp_ns=100,
             learned_ns=130,
-            local_center_xyz=(2.1, 0.0, 0.45),
-            local_extent_xyz=(0.60, 0.55, 0.90),
+            local_center_xyz=(float(q1_center[0] - 0.5), float(q1_center[1] - 0.0), float(q1_center[2])),
+            local_extent_xyz=obs_ext_1,
             label="chair",
             confidence=0.92,
             feature_model_ver="siglip-v1",
@@ -2605,50 +2829,14 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
             frame_id="cam:2",
             timestamp_ns=200,
             learned_ns=230,
-            local_center_xyz=(2.1, 1.4, 0.45),
-            local_extent_xyz=(0.60, 0.55, 0.90),
+            local_center_xyz=(float(q2_center[0] - 0.5), float(q2_center[1] - 1.4), float(q2_center[2])),
+            local_extent_xyz=obs_ext_2,
             label="chair",
             confidence=0.90,
             feature_model_ver="siglip-v1",
             appearance_key=k2,
         )
     )
-
-    # Simulate physical first-hit LiDAR/depth scans from two camera viewpoints (GT never passed to recon!)
-    def _simulate_sensor_scan(
-        gt_mesh: TriangleMesh, cam_origin: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, list[FreeSpaceRay]]:
-        center = 0.5 * (gt_mesh.vertices.min(axis=0) + gt_mesh.vertices.max(axis=0))
-        dirs_list: list[np.ndarray] = []
-        for dy in np.linspace(-0.75, 0.75, 14):
-            for dz in np.linspace(-0.75, 0.45, 12):
-                d = (center - cam_origin) + np.array([0.0, dy, dz], dtype=np.float64)
-                dirs_list.append(d / max(1e-9, float(np.linalg.norm(d))))
-        dirs_arr = np.vstack(dirs_list)
-        orig_arr = np.tile(cam_origin, (len(dirs_arr), 1))
-        hit_m, hit_t = raycast_triangles_moller_trumbore(
-            orig_arr, dirs_arr, gt_mesh.vertices, gt_mesh.faces, min_t=0.10, max_t=5.0
-        )
-        hit_pts = orig_arr[hit_m] + hit_t[hit_m, None] * dirs_arr[hit_m]
-        hit_nrm = np.divide(
-            orig_arr[hit_m] - hit_pts,
-            np.maximum(np.linalg.norm(orig_arr[hit_m] - hit_pts, axis=1, keepdims=True), 1e-9),
-        )
-        scan_rays = [
-            FreeSpaceRay(tuple(cam_origin.tolist()), tuple(p.tolist()), surface_margin_m=0.04)
-            for p in hit_pts[::2]
-        ]
-        for miss_idx in np.where(~hit_m)[0][::4]:
-            miss_end = cam_origin + 4.0 * dirs_arr[miss_idx]
-            scan_rays.append(
-                FreeSpaceRay(tuple(cam_origin.tolist()), tuple(miss_end.tolist()), surface_margin_m=0.05)
-            )
-        return hit_pts, hit_nrm, scan_rays
-
-    cam1_origin = np.array([0.5, -0.5, 0.88], dtype=np.float64)
-    cam2_origin = np.array([0.5, 0.9, 0.88], dtype=np.float64)
-    q1, n1, rays1 = _simulate_sensor_scan(gt_chair_1, cam1_origin)
-    q2, n2, rays2 = _simulate_sensor_scan(gt_chair_2, cam2_origin)
 
     # Build HybridSceneStore at rev=1 world frame + synthetic floor
     fx_pts = np.vstack([q1, q2])
@@ -2694,10 +2882,10 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     backend = Hunyuan3DCompletionBackend(mode="cpu_fallback", vram_budget_gb=12.0, serial_only=True)
     aligner = GravityLockedSurfaceAligner(max_iter=160)
 
-    # Intentionally oversized/perturbed initial completion before alignment to test Chamfer & intrusion drop
+    obj_entities = sorted(derived_rev1.object_entities(), key=lambda e: e.center_world_xyz[1])
     comp_res = backend.complete(
         observed_points_world=q1,
-        expected_extent_lwh_m=(0.60, 0.55, 0.90),
+        expected_extent_lwh_m=obs_ext_1,
         camera_origin_world=cam1_origin,
     )
     proto_lib.register_prototype(
@@ -2709,44 +2897,74 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         completion_backend=comp_res.backend_name,
         source_observation_id="obs_1",
     )
-    # Second instance reuses prototype!
+    # Second instance matches and reuses prototype strictly from observed extent/feature!
     match_2 = proto_lib.match_prototype(
         feature_vector=feat_chair,
-        extent_lwh_m=(0.60, 0.55, 0.90),
+        extent_lwh_m=obs_ext_2,
         label="chair",
     )
     timings["complete_s"] = round(time.perf_counter() - t_comp0, 6)
 
-    # Deliberately perturbed unaligned mesh (shifted toward camera + 1.45x oversized)
-    perturbed_canonical = TriangleMesh(
-        vertices=comp_res.canonical_mesh.vertices * np.array([1.45, 1.45, 1.25])[None, :],
+    # Shared initial perturbed state evaluated before alignment AND passed directly to aligner
+    init_scale = (1.45, 1.45, 1.25)
+    init_center_1 = (2.15, 0.0, 0.45)
+    init_yaw_1 = 0.0
+    unaligned_mesh_1 = TriangleMesh(
+        vertices=(
+            comp_res.canonical_mesh.vertices * np.asarray(init_scale, dtype=np.float64)[None, :]
+            + np.asarray(init_center_1, dtype=np.float64)[None, :]
+        ),
         faces=comp_res.canonical_mesh.faces,
         colors_rgb=comp_res.canonical_mesh.colors_rgb,
-    )
-    unaligned_mesh_1 = TriangleMesh(
-        vertices=perturbed_canonical.vertices + np.array([2.15, 0.0, 0.45])[None, :],
-        faces=perturbed_canonical.faces,
-        colors_rgb=perturbed_canonical.colors_rgb,
     )
 
     t_align0 = time.perf_counter()
     align_1 = aligner.align(
-        canonical_mesh=perturbed_canonical,
+        canonical_mesh=comp_res.canonical_mesh,
         measured_points_world=q1,
         free_space_rays=rays,
-        init_center_world=(2.15, 0.0, 0.45),
-        init_yaw_rad=0.0,
+        init_center_world=init_center_1,
+        init_yaw_rad=init_yaw_1,
+        init_scale_xyz=init_scale,
     )
+    if len(obj_entities) >= 1:
+        derived_rev1.apply_world_mesh_completion(
+            obj_entities[0].entity_id,
+            align_1.aligned_mesh,
+            completion_mode=comp_res.backend_name,
+        )
+    if match_2 is not None and len(obj_entities) >= 2:
+        inst_2_canon = proto_lib.instantiate_prototype(
+            match_2.prototype.prototype_id, target_extent_lwh_m=obs_ext_2
+        )
+        align_2 = aligner.align(
+            canonical_mesh=inst_2_canon,
+            measured_points_world=q2,
+            free_space_rays=rays,
+            init_center_world=(float(q2_center[0]), float(q2_center[1]), float(q2_center[2])),
+            init_yaw_rad=0.0,
+        )
+        derived_rev1.apply_world_mesh_completion(
+            obj_entities[1].entity_id,
+            align_2.aligned_mesh,
+            reused_prototype_id=match_2.prototype.prototype_id,
+            completion_mode="prototype_reuse",
+        )
     timings["align_s"] = round(time.perf_counter() - t_align0, 6)
 
-    # Stage 3: Export PBR bundle & COLMAP dataset + 2DGS comparison plan
+    # Stage 3: Export PBR bundle (with completed & prototype-reused entities!) & COLMAP + 2DGS plan
     t_pbr0 = time.perf_counter()
     pbr_manifest = export_pbr_asset_bundle(derived_rev1, out_root / "pbr_bundle")
     timings["export_pbr_s"] = round(time.perf_counter() - t_pbr0, 6)
 
     t_col0 = time.perf_counter()
     colmap_manifest = export_colmap_dataset(
-        ledger, out_root / "colmap_dataset", as_of_ns=300, pose_revision=1
+        ledger,
+        out_root / "colmap_dataset",
+        as_of_ns=300,
+        pose_revision=1,
+        copy_images=False,
+        occlusion_mesh=derived_rev1,
     )
     gs_runner = TwoDGSComparisonRunner(backend="2dgs", vram_budget_gb=16.0, serial_only=True)
     gs_plan = gs_runner.run(
@@ -2790,7 +3008,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         "eval_before_alignment": eval_before.to_dict(),
         "eval_after_alignment": eval_after.to_dict(),
         "chamfer_improved": eval_after.chamfer.chamfer_l1_mean_m < eval_before.chamfer.chamfer_l1_mean_m,
-        "intrusion_improved": eval_after.free_space.free_space_intrusion_rate <= eval_before.free_space.free_space_intrusion_rate,
+        "intrusion_improved": eval_after.free_space.free_space_intrusion_rate < eval_before.free_space.free_space_intrusion_rate,
         "pbr_manifest_rel": str(pbr_manifest.relative_to(out_root)),
         "colmap_manifest": colmap_manifest,
         "twodgs_plan": gs_plan,
