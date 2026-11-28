@@ -863,18 +863,24 @@ class SlamBackend:
                     ref_time_s=ref_t,
                 )
                 static_mask = ~filt.dynamic_mask
+                static_count = int(np.count_nonzero(static_mask))
                 event["dynamic_points_filtered"] = int(np.count_nonzero(filt.dynamic_mask))
-                if int(np.count_nonzero(static_mask)) >= 8:
-                    T_bl_inv = invert(keyframe.T_body_lidar)
-                    static_lidar = transform_points(T_bl_inv, filt.static_points_ref)
-                    active_kf = Keyframe(
-                        key=keyframe.key,
-                        stamp_ns=keyframe.stamp_ns,
-                        T_odom_body=keyframe.T_odom_body,
-                        T_body_lidar=keyframe.T_body_lidar,
-                        points_lidar=static_lidar,
-                        visual=keyframe.visual,
-                    )
+                event["static_points_kept"] = static_count
+                if static_count < 8:
+                    event["skipped"] = True
+                    event["skipped_reason"] = "insufficient_static_points"
+                    event["T_world_odom"] = None if self._correction is None else self._correction.tolist()
+                    return event
+                T_bl_inv = invert(keyframe.T_body_lidar)
+                static_lidar = transform_points(T_bl_inv, filt.static_points_ref)
+                active_kf = Keyframe(
+                    key=keyframe.key,
+                    stamp_ns=keyframe.stamp_ns,
+                    T_odom_body=keyframe.T_odom_body,
+                    T_body_lidar=keyframe.T_body_lidar,
+                    points_lidar=static_lidar,
+                    visual=keyframe.visual,
+                )
             desc = descriptor(active_kf.points_body(), self.config.scan_context)
             if self.prior is None:
                 event.update(self._map_step(active_kf, desc))
@@ -884,7 +890,7 @@ class SlamBackend:
                 sub_cfg = self.config.measured_submap
                 keep_history = max(sub_cfg.max_frames - 1, sub_cfg.submap_window or 0)
                 if keep_history > 0:
-                    self._source_frames.append(keyframe)
+                    self._source_frames.append(active_kf)
                     if len(self._source_frames) > keep_history:
                         self._source_frames = self._source_frames[-keep_history:]
         except Exception as error:  # one bad keyframe must not stop the backend

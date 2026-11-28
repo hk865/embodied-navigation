@@ -35,29 +35,56 @@ def _check_smoke_assertions(report: dict) -> list[str]:
         failures.append(
             f"static_32beam_false_clear_rate={report['static_32beam_false_clear_rate']:.6f} != 0.0"
         )
+    if report["static_32beam_gt_voxel_overlap_count"] != 0:
+        failures.append(
+            f"static_32beam_gt_voxel_overlap_count={report['static_32beam_gt_voxel_overlap_count']} != 0"
+        )
     c_imm = report["lidar_kf_imm"]["crossing"]
     c_pho = report["lidar_kf_imm_tangential_photo"]["crossing"]
     if c_pho["f1"] < 0.70:
         failures.append(f"crossing dynamic F1 too low: {c_pho['f1']:.3f}")
     if c_pho["ghost_residual_rate"] >= 0.35:
         failures.append(f"ghost_residual_rate too high: {c_pho['ghost_residual_rate']:.3f}")
-    if not math.isfinite(c_pho["transverse_rmse_m"]) or c_pho["transverse_rmse_m"] >= c_imm["transverse_rmse_m"]:
+    if c_pho["track_coverage"] < 0.80:
+        failures.append(f"crossing track_coverage too low: {c_pho['track_coverage']:.3f}")
+    if (
+        not math.isfinite(c_imm["transverse_rmse_m"])
+        or not math.isfinite(c_pho["transverse_rmse_m"])
+        or c_pho["transverse_rmse_m"] >= c_imm["transverse_rmse_m"]
+    ):
         failures.append(
             f"tangential photometric transverse_rmse_m ({c_pho['transverse_rmse_m']:.4f}) "
             f"did not improve over lidar_kf_imm ({c_imm['transverse_rmse_m']:.4f})"
         )
+    if (
+        not math.isfinite(c_imm["common_transverse_rmse_m"])
+        or not math.isfinite(c_pho["common_transverse_rmse_m"])
+        or c_pho["common_transverse_rmse_m"] >= c_imm["common_transverse_rmse_m"]
+    ):
+        failures.append(
+            f"common-step transverse_rmse_m ({c_pho['common_transverse_rmse_m']:.4f}) "
+            f"did not improve over lidar_kf_imm ({c_imm['common_transverse_rmse_m']:.4f})"
+        )
     h_imm = report["lidar_kf_imm"]["headon"]
     h_pho = report["lidar_kf_imm_tangential_photo"]["headon"]
-    if h_pho["radial_rmse_m"] > h_imm["radial_rmse_m"] + 0.015:
+    if (
+        not math.isfinite(h_imm["radial_rmse_m"])
+        or not math.isfinite(h_pho["radial_rmse_m"])
+        or h_pho["radial_rmse_m"] > h_imm["radial_rmse_m"] + 0.015
+    ):
         failures.append(
             f"head-on radial_rmse_m degraded: {h_pho['radial_rmse_m']:.4f} > {h_imm['radial_rmse_m']:.4f}"
         )
     weak = report["lidar_kf_imm_tangential_photo"]["weak_texture"]
-    if weak["reject_rate"] < 0.90:
-        failures.append(f"weak_texture reject_rate too low: {weak['reject_rate']:.3f}")
+    if weak["vision_attempts"] <= 0 or weak["reject_rate"] < 0.90:
+        failures.append(
+            f"weak_texture gate failed: attempts={weak['vision_attempts']} reject_rate={weak['reject_rate']:.3f}"
+        )
     occ = report["lidar_kf_imm_tangential_photo"]["occluded"]
-    if occ["reject_rate"] < 0.80:
-        failures.append(f"occluded reject_rate too low: {occ['reject_rate']:.3f}")
+    if occ["vision_attempts"] <= 0 or occ["reject_rate"] < 0.80:
+        failures.append(
+            f"occluded gate failed: attempts={occ['vision_attempts']} reject_rate={occ['reject_rate']:.3f}"
+        )
     return failures
 
 

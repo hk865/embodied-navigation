@@ -20,6 +20,8 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from embodied_navigation.common.geometry import aabb_obb_disjoint
+
 VALID_OCCUPANCY_SOURCES = ("lidar_measured", "vision_updated", "predicted")
 VALID_OCCUPANCY_STATES = ("occupied", "unknown", "clear", "free")
 VALID_HEALTH_STATUSES = (
@@ -262,6 +264,7 @@ class IMMTrackerConfig:
     st_vel_decay_tau_s: float = 0.04
     st_vel_noise_density: float = 0.05
     transition_matrix: tuple[tuple[float, float], tuple[float, float]] = ((0.92, 0.08), (0.10, 0.90))
+    transition_ref_dt_s: float = 0.1
     initial_pos_sigma_m: float = 0.15
     initial_vel_sigma_mps: float = 2.0
     min_converged_measurements: int = 2
@@ -288,6 +291,7 @@ class IMMTrackerConfig:
             "velocity_converged_std_mps",
             "track_valid_horizon_s",
             "track_timeout_s",
+            "transition_ref_dt_s",
         ):
             val = getattr(self, name)
             if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
@@ -299,6 +303,8 @@ class IMMTrackerConfig:
         P_tr = np.asarray(self.transition_matrix, dtype=np.float64)
         if P_tr.shape != (2, 2) or np.any(P_tr <= 0.0) or not np.allclose(P_tr.sum(axis=1), [1.0, 1.0], atol=1e-6):
             raise ValueError("transition_matrix must be a positive 2x2 row-stochastic matrix")
+        if float(np.trace(P_tr)) <= 1.0:
+            raise ValueError("transition_matrix must have trace > 1.0 for continuous-time semigroup scaling")
 
 
 @dataclass
@@ -523,6 +529,22 @@ class IMMTrackState:
         )
         return [F_cv, F_st], [0.5 * (Q_cv + Q_cv.T), 0.5 * (Q_st + Q_st.T)]
 
+    def _scaled_transition_matrix(self, dt: float) -> np.ndarray:
+        """Continuous-time semigroup scaling Pi(dt) = Pi^(dt / ref_dt) for 2x2 Markov chain."""
+        Pi_ref = np.asarray(self.config.transition_matrix, dtype=np.float64)
+        alpha = float(Pi_ref[0, 1])
+        beta = float(Pi_ref[1, 0])
+        denom = alpha + beta
+        lam2 = max(1e-12, 1.0 - denom)
+        power = dt / self.config.transition_ref_dt_s
+        lam2_p = lam2**power
+        steady = np.array([[beta, alpha], [beta, alpha]], dtype=np.float64) / denom
+        decay = np.array([[alpha, -alpha], [-beta, beta]], dtype=np.float64) / denom
+        Pi = steady + lam2_p * decay
+        Pi = np.clip(Pi, 1e-12, 1.0)
+        Pi /= Pi.sum(axis=1, keepdims=True)
+        return Pi
+
     def predict(self, target_time_s: float) -> np.ndarray:
         """Advance IMM state to ``target_time_s`` via mixing + model prediction."""
         t = _finite_float(target_time_s, "target_time_s")
@@ -533,7 +555,7 @@ class IMMTrackState:
             return self.mean_6d()
 
         old_pos = self.position_world.copy()
-        Pi = np.asarray(self.config.transition_matrix, dtype=np.float64)
+        Pi = self._scaled_transition_matrix(dt)
         mu = self.mode_probs
         c_bar = np.maximum(Pi.T @ mu, 1e-12)  # predicted mode probabilities
 
@@ -580,8 +602,14 @@ class IMMTrackState:
         """Apply linear measurement (z = Hx + v, cov=R) at ``meas_time_s`` to IMM."""
         if source not in ("lidar_measured", "vision_updated"):
             raise ValueError(f"measurement source must be lidar_measured or vision_updated, got {source!r}")
-        if meas_time_s > self.state_time_s + 1e-9:
-            self.predict(meas_time_s)
+        t_meas = _finite_float(meas_time_s, "meas_time_s")
+        if t_meas < self.state_time_s - 1e-9:
+            raise ValueError(
+                f"late out-of-order observation rejected: {t_meas:.6f}s < {self.state_time_s:.6f}s"
+            )
+        if t_meas > self.state_time_s + 1e-9:
+            self.predict(t_meas)
+        t_final = max(self.state_time_s, t_meas)
 
         z_arr = np.asarray(z, dtype=np.float64)
         H_arr = np.asarray(H, dtype=np.float64)
@@ -622,13 +650,13 @@ class IMMTrackState:
         self.mode_probs = new_mu
         self.mode_means = upd_means
         self.mode_covs = upd_covs
-        self.state_time_s = float(meas_time_s)
-        self.last_measured_time_s = float(meas_time_s)
+        self.state_time_s = t_final
+        self.last_measured_time_s = max(self.last_measured_time_s, t_final)
         self.source = source
         self.measurement_count += 1
         if source == "lidar_measured":
             self.lidar_measurement_count += 1
-            self.last_lidar_time_s = float(meas_time_s)
+            self.last_lidar_time_s = max(self.last_lidar_time_s, t_final)
         else:
             self.vision_update_count += 1
 
@@ -664,15 +692,24 @@ class IMMTrackState:
         if robot_pose_world is not None:
             T_wb = np.asarray(robot_pose_world, dtype=np.float64)
             robot_pos = T_wb[:3, 3]
+            R_wb = T_wb[:3, :3]
             min_dist = self.min_distance_to_point(robot_pos)
-            # Check in robot body frame if track intersects forward corridor.
-            rel_body = T_wb[:3, :3].T @ (pos - robot_pos)
-            if (
-                rel_body[0] > -0.3
-                and rel_body[0] <= self.config.corridor_block_distance_m
-                and abs(rel_body[1]) <= self.config.corridor_half_width_m
-            ):
-                blocking = True
+            # Check in robot body frame if limb-inclusive inflated box intersects forward corridor.
+            box_center_world = 0.5 * (self.bbox_min + self.bbox_max)
+            box_half = 0.5 * (self.bbox_max - self.bbox_min)
+            R_bw = R_wb.T
+            c_body = R_bw @ (box_center_world - robot_pos)
+            z_span_body = float(np.sum(np.abs(R_bw[2, :]) * box_half))
+            lo_corridor = np.array(
+                [-0.3, -self.config.corridor_half_width_m, min(-2.0, float(c_body[2]) - z_span_body - 1.0)],
+                dtype=np.float64,
+            )
+            hi_corridor = np.array(
+                [self.config.corridor_block_distance_m, self.config.corridor_half_width_m, max(3.0, float(c_body[2]) + z_span_body + 1.0)],
+                dtype=np.float64,
+            )
+            obb_body = {"c": c_body, "h": box_half, "r": R_bw}
+            blocking = not aabb_obb_disjoint(lo_corridor, hi_corridor, obb_body, eps=1e-9)
 
         occupancy = "occupied" if self.is_converged else "unknown"
         age_s = max(0.0, self.state_time_s - self.last_measured_time_s)
@@ -704,10 +741,12 @@ class DynamicTrackIMMTracker:
         self.config = config or IMMTrackerConfig()
         self.tracks: dict[str, IMMTrackState] = {}
         self._next_id: int = 1
+        self.last_lidar_matched_ids: set[str] = set()
 
     def reset(self) -> None:
         self.tracks.clear()
         self._next_id = 1
+        self.last_lidar_matched_ids.clear()
 
     def prune_expired(self, now_s: float) -> list[str]:
         expired = [
@@ -729,6 +768,13 @@ class DynamicTrackIMMTracker:
         """Cluster 10 Hz dynamic points, associate to tracks, and update IMM states."""
         t = _finite_float(stamp_s, "stamp_s")
         self.prune_expired(t)
+        self.last_lidar_matched_ids = set()
+        if any(t < tr.state_time_s - 1e-9 for tr in self.tracks.values()):
+            # Ignore late out-of-order LiDAR frame without rolling back newer track clocks.
+            return [
+                self.tracks[tid].to_occupancy_record(robot_pose_world=robot_pose_world)
+                for tid in sorted(self.tracks.keys())
+            ]
         for tr in self.tracks.values():
             if t > tr.state_time_s:
                 tr.predict(t)
@@ -762,7 +808,8 @@ class DynamicTrackIMMTracker:
                 if cost[ti, ci] <= c.association_gate_m:
                     matched_tracks.add(int(ti))
                     matched_clusters.add(int(ci))
-                    tr = self.tracks[track_ids[ti]]
+                    tid = track_ids[ti]
+                    tr = self.tracks[tid]
                     tr.update_linear(
                         clusters[ci].torso_centroid,
                         H_lidar,
@@ -771,6 +818,7 @@ class DynamicTrackIMMTracker:
                         source="lidar_measured",
                         cluster=clusters[ci],
                     )
+                    self.last_lidar_matched_ids.add(tid)
 
         for ci, cl in enumerate(clusters):
             if ci in matched_clusters:
@@ -784,6 +832,7 @@ class DynamicTrackIMMTracker:
                 c,
                 cluster=cl,
             )
+            self.last_lidar_matched_ids.add(tid)
 
         return [
             self.tracks[tid].to_occupancy_record(robot_pose_world=robot_pose_world)
@@ -1181,6 +1230,9 @@ class TangentialPhotometricUpdater:
     ) -> PhotometricUpdateResult:
         """Run rejectable 2D tangential Gauss-Newton update on ``track`` at ``cur_time_s``."""
         c = self.config
+        if cur_time_s < track.state_time_s - 1e-9:
+            track.vision_reject_count += 1
+            return self._reject("stale_or_late_observation")
         if cur_time_s > track.state_time_s:
             track.predict(cur_time_s)
 
@@ -1309,8 +1361,10 @@ class TangentialPhotometricUpdater:
             J_pi[:, 1, 2] = -fy * P_v[:, 1] * inv_z2
 
             J_tan = J_pi @ E_uv_cam  # (K, 2, 2)
-            # g_k = [Ix, Iy] @ J_tan_k -> (K, 2)
+            # g_k = [Ix, Iy] @ J_tan_k -> (K, 2); center Jacobian when residual is zero-meaned.
             g = Ix_v[:, None] * J_tan[:, 0, :] + Iy_v[:, None] * J_tan[:, 1, :]
+            if c.zero_mean_patch:
+                g = g - np.mean(g, axis=0, keepdims=True)
             H_tan = g.T @ g
             H_tan = 0.5 * (H_tan + H_tan.T)
 
@@ -1363,14 +1417,50 @@ class TangentialPhotometricUpdater:
                 rmse_before=rmse_before,
             )
         I_cur, s_ok = _bilinear_sample(img, u[unocc], v[unocc])
+        Ix_f, _ = _bilinear_sample(grad_x, u[unocc], v[unocc])
+        Iy_f, _ = _bilinear_sample(grad_y, u[unocc], v[unocc])
         I_ref_v = patch.intensities[unocc]
+        P_f = P_cur_cam[unocc]
         if not np.all(s_ok):
             I_cur = I_cur[s_ok]
+            Ix_f = Ix_f[s_ok]
+            Iy_f = Iy_f[s_ok]
             I_ref_v = I_ref_v[s_ok]
+            P_f = P_f[s_ok]
         if len(I_cur) < c.min_valid_pixels:
             track.vision_reject_count += 1
             return self._reject(
                 "occluded_or_insufficient_pixels",
+                basis=basis,
+                valid_ratio=valid_ratio,
+                n_valid=len(I_cur),
+                grad_energy=grad_energy,
+                cond=cond_num,
+                rmse_before=rmse_before,
+            )
+
+        # Recompute exact Hessian at converged P_cur_cam on the final valid pixel mask.
+        Zv_f = P_f[:, 2]
+        inv_zf = 1.0 / Zv_f
+        inv_zf2 = inv_zf * inv_zf
+        J_pi_f = np.zeros((len(P_f), 2, 3), dtype=np.float64)
+        J_pi_f[:, 0, 0] = fx * inv_zf
+        J_pi_f[:, 0, 2] = -fx * P_f[:, 0] * inv_zf2
+        J_pi_f[:, 1, 1] = fy * inv_zf
+        J_pi_f[:, 1, 2] = -fy * P_f[:, 1] * inv_zf2
+        J_tan_f = J_pi_f @ E_uv_cam
+        g_f = Ix_f[:, None] * J_tan_f[:, 0, :] + Iy_f[:, None] * J_tan_f[:, 1, :]
+        if c.zero_mean_patch:
+            g_f = g_f - np.mean(g_f, axis=0, keepdims=True)
+        H_tan = 0.5 * (g_f.T @ g_f + (g_f.T @ g_f).T)
+        eigvals_f = np.linalg.eigvalsh(H_tan)
+        lam_min_f = float(eigvals_f[0])
+        lam_max_f = float(eigvals_f[1])
+        cond_num = lam_max_f / max(lam_min_f, 1e-12)
+        if lam_min_f < c.min_hessian_eigenvalue or cond_num > c.max_hessian_cond:
+            track.vision_reject_count += 1
+            return self._reject(
+                "ill_conditioned_hessian",
                 basis=basis,
                 valid_ratio=valid_ratio,
                 n_valid=len(I_cur),

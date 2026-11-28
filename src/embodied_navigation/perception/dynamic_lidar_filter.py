@@ -135,6 +135,24 @@ class Se3Trajectory:
     def end_time_s(self) -> float:
         return float(self.times_s[-1])
 
+    def causal_view(self, max_time_s: float) -> Se3Trajectory:
+        """Return a causal trajectory prefix containing only samples with ``t <= max_time_s``."""
+        cutoff = float(max_time_s)
+        if not math.isfinite(cutoff):
+            raise ValueError("max_time_s must be finite")
+        n_keep = int(np.searchsorted(self.times_s, cutoff + 1e-12, side="right"))
+        if n_keep < 1:
+            raise ValueError(
+                f"no causal trajectory sample exists at or before {cutoff:.4f}s "
+                f"(earliest sample is {float(self.times_s[0]):.4f}s)"
+            )
+        view = Se3Trajectory.__new__(Se3Trajectory)
+        view.max_boundary_pad_s = self.max_boundary_pad_s
+        view.times_s = self.times_s[:n_keep]
+        view.translations = self.translations[:n_keep]
+        view.quaternions_wxyz = self.quaternions_wxyz[:n_keep]
+        return view
+
     def pose_at(self, time_s: float) -> np.ndarray:
         """Interpolate a single 4x4 SE(3) pose at ``time_s``."""
         return self.poses_at(np.asarray([time_s], dtype=np.float64))[0]
@@ -351,7 +369,20 @@ class PerPointDynamicLidarFilter:
             raise ValueError("point_times_s must be finite with shape (N,)")
 
         T_bl = np.eye(4, dtype=np.float64) if T_body_lidar is None else _validate_se3(T_body_lidar, "T_body_lidar")
-        scan_t = float(np.max(times)) if (ref_time_s is None and len(times) > 0) else float(ref_time_s or 0.0)
+        if ref_time_s is not None:
+            if isinstance(ref_time_s, bool) or not math.isfinite(float(ref_time_s)):
+                raise ValueError("ref_time_s must be finite")
+            scan_t = float(ref_time_s)
+        elif len(times) > 0:
+            scan_t = float(np.max(times))
+        else:
+            scan_t = 0.0
+
+        if len(times) > 0 and float(np.max(times)) > scan_t + 1e-9:
+            raise ValueError(
+                f"point_times_s max ({float(np.max(times)):.6f}s) exceeds causal ref_time_s ({scan_t:.6f}s)"
+            )
+        causal_traj = trajectory.causal_view(scan_t)
 
         if len(pts) == 0:
             empty = np.empty((0, 3), dtype=np.float64)
@@ -373,12 +404,12 @@ class PerPointDynamicLidarFilter:
                 total_static_confirmed_voxels=len(self.static_confirmed_voxels),
             )
 
-        T_wb_all = trajectory.poses_at(times)
+        T_wb_all = causal_traj.poses_at(times)
         pts_body = pts @ T_bl[:3, :3].T + T_bl[:3, 3]
         points_world = np.einsum("nij,nj->ni", T_wb_all[:, :3, :3], pts_body) + T_wb_all[:, :3, 3]
         origins_world = np.einsum("nij,j->ni", T_wb_all[:, :3, :3], T_bl[:3, 3]) + T_wb_all[:, :3, 3]
 
-        T_wb_ref = trajectory.pose_at(scan_t)
+        T_wb_ref = causal_traj.pose_at(scan_t)
         T_ref_world = np.linalg.inv(T_wb_ref)
         points_ref = points_world @ T_ref_world[:3, :3].T + T_ref_world[:3, 3]
 

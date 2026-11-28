@@ -322,6 +322,48 @@ def _robot_pose_fn(t: float) -> np.ndarray:
     return make_pose((x, y, z), yaw_rad=yaw, pitch_rad=pitch)
 
 
+def sample_static_scene_voxels(voxel_m: float = 0.15) -> set[tuple[int, int, int]]:
+    """Sample ground-truth static obstacles (walls, pillar, partition, floor, 14-deg ramp) into voxels."""
+    step = 0.05
+    clouds: list[np.ndarray] = []
+
+    xs_wall = np.arange(-1.0, 11.5 + 1e-6, step)
+    zs_wall = np.arange(-0.2, 3.2 + 1e-6, step)
+    xw, zw = np.meshgrid(xs_wall, zs_wall)
+    for y_wall in (-2.8, 2.8):
+        clouds.append(np.column_stack([xw.ravel(), np.full(xw.size, y_wall), zw.ravel()]))
+
+    ys_back = np.arange(-2.85, 2.85 + 1e-6, step)
+    yb, zb = np.meshgrid(ys_back, zs_wall)
+    clouds.append(np.column_stack([np.full(yb.size, 11.0), yb.ravel(), zb.ravel()]))
+
+    xs_fl = np.arange(-1.0, 5.5 + 1e-6, step)
+    xf, yf = np.meshgrid(xs_fl, ys_back)
+    clouds.append(np.column_stack([xf.ravel(), yf.ravel(), np.zeros(xf.size)]))
+
+    slope = math.tan(math.radians(14.0))
+    xs_rm = np.arange(5.5, 11.0 + 1e-6, step)
+    xr, yr = np.meshgrid(xs_rm, ys_back)
+    clouds.append(np.column_stack([xr.ravel(), yr.ravel(), slope * (xr.ravel() - 5.5)]))
+
+    thetas = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)
+    zs_pil = np.arange(0.0, 2.4 + 1e-6, step)
+    th, zp = np.meshgrid(thetas, zs_pil)
+    clouds.append(
+        np.column_stack(
+            [3.8 + 0.14 * np.cos(th.ravel()), -0.95 + 0.14 * np.sin(th.ravel()), zp.ravel()]
+        )
+    )
+
+    ys_part = np.arange(-2.8, -1.35 + 1e-6, step)
+    yp, zpart = np.meshgrid(ys_part, zs_pil)
+    clouds.append(np.column_stack([np.full(yp.size, 3.6), yp.ravel(), zpart.ravel()]))
+
+    all_pts = np.vstack(clouds)
+    keys = np.unique(np.floor(all_pts / voxel_m).astype(np.int64), axis=0)
+    return set(map(tuple, keys.tolist()))
+
+
 def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
     """Run same-input 3-way ablation across crossing, head-on, occluded, and weak-texture."""
     rng = np.random.default_rng(42)
@@ -399,8 +441,10 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
         tp = fp = fn = 0
         dyn_total = 0
         ghost_static_pts = 0
-        trans_errs: list[float] = []
-        rad_errs: list[float] = []
+        per_step_errs: dict[int, tuple[float, float]] = {}
+        eval_steps_total = 0
+        id_switches = 0
+        prev_best_tid: str | None = None
         vision_attempts = 0
         vision_accepts = 0
         vision_rejects = 0
@@ -413,9 +457,12 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
             if lidar_pkt is not None:
                 pts_l, pt_times, gt_dyn = lidar_pkt
                 dyn_cnt = int(np.count_nonzero(gt_dyn))
-                dyn_total += dyn_cnt
+                if step >= 9:
+                    dyn_total += dyn_cnt
 
                 if mode == "static_only":
+                    if step >= 9:
+                        ghost_static_pts += dyn_cnt
                     continue
 
                 fres = lidar_filter.filter_scan(pts_l, pt_times, causal_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
@@ -428,12 +475,14 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
                     ghost_static_pts += int(np.count_nonzero(~pred_dyn & gt_dyn))
 
                 tracker.update_from_lidar(fres.dynamic_points_world, t_cur, robot_pose_world=T_wb_cur)
-                if mode == "lidar_kf_imm_tangential_photo" and tracker.tracks:
+                if mode == "lidar_kf_imm_tangential_photo" and tracker.last_lidar_matched_ids:
                     gray = render_camera_frame(T_wb_cur, T_bc, K_full, actors_fn(t_cur), width=img_res, height=img_res, scale_k=scale_k)
-                    for tr in tracker.tracks.values():
-                        updater.build_reference_patch(
-                            tr, gray, K_img, T_cw_cur, ref_time_s=t_cur, static_points_world=last_static_world
-                        )
+                    for tid in sorted(tracker.last_lidar_matched_ids):
+                        tr = tracker.tracks.get(tid)
+                        if tr is not None:
+                            updater.build_reference_patch(
+                                tr, gray, K_img, T_cw_cur, ref_time_s=t_cur, static_points_world=last_static_world
+                            )
             else:
                 if mode == "static_only":
                     continue
@@ -457,47 +506,61 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
                                 occluded_phase_rejects += 1
 
             # Score tracking error post-warmup against GT actor center along camera los/tangent
-            if step >= 15 and tracker.tracks:
-                gt_p = gt_fn(t_cur)
-                best_tr = min(tracker.tracks.values(), key=lambda tr: float(np.linalg.norm(tr.position_world - gt_p)))
-                err_vec = best_tr.position_world - gt_p
-                cam_pos = (T_wb_cur @ T_bc)[:3, 3]
-                los = gt_p - cam_pos
-                los_u = los / max(1e-6, float(np.linalg.norm(los)))
-                rad_err = abs(float(np.dot(err_vec, los_u)))
-                tan_err = float(np.linalg.norm(err_vec - float(np.dot(err_vec, los_u)) * los_u))
-                rad_errs.append(rad_err)
-                trans_errs.append(tan_err)
+            if step >= 15 and mode != "static_only":
+                eval_steps_total += 1
+                if tracker.tracks:
+                    gt_p = gt_fn(t_cur)
+                    best_tr = min(tracker.tracks.values(), key=lambda tr: float(np.linalg.norm(tr.position_world - gt_p)))
+                    if float(np.linalg.norm(best_tr.position_world - gt_p)) <= 1.5:
+                        if prev_best_tid is not None and best_tr.track_id != prev_best_tid:
+                            id_switches += 1
+                        prev_best_tid = best_tr.track_id
+                        err_vec = best_tr.position_world - gt_p
+                        cam_pos = (T_wb_cur @ T_bc)[:3, 3]
+                        los = gt_p - cam_pos
+                        los_u = los / max(1e-6, float(np.linalg.norm(los)))
+                        rad_err = abs(float(np.dot(err_vec, los_u)))
+                        tan_err = float(np.linalg.norm(err_vec - float(np.dot(err_vec, los_u)) * los_u))
+                        per_step_errs[step] = (tan_err, rad_err)
 
         prec = tp / max(1, tp + fp)
         rec = tp / max(1, tp + fn)
         f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
-        eff_attempts = occluded_phase_attempts if (phase == "occluded" and occluded_phase_attempts > 0) else vision_attempts
-        eff_rejects = occluded_phase_rejects if (phase == "occluded" and occluded_phase_attempts > 0) else vision_rejects
+        eff_attempts = occluded_phase_attempts if phase == "occluded" else vision_attempts
+        eff_rejects = occluded_phase_rejects if phase == "occluded" else vision_rejects
+        tan_vals = [v[0] for v in per_step_errs.values()]
+        rad_vals = [v[1] for v in per_step_errs.values()]
         return {
             "precision": prec,
             "recall": rec,
             "f1": f1,
-            "ghost_residual_rate": (1.0 if mode == "static_only" else ghost_static_pts / max(1, dyn_total)),
-            "transverse_rmse_m": math.sqrt(float(np.mean(np.square(trans_errs)))) if trans_errs else float("nan"),
-            "radial_rmse_m": math.sqrt(float(np.mean(np.square(rad_errs)))) if rad_errs else float("nan"),
+            "ghost_residual_rate": ghost_static_pts / max(1, dyn_total),
+            "transverse_rmse_m": math.sqrt(float(np.mean(np.square(tan_vals)))) if tan_vals else float("nan"),
+            "radial_rmse_m": math.sqrt(float(np.mean(np.square(rad_vals)))) if rad_vals else float("nan"),
+            "track_coverage": len(per_step_errs) / max(1, eval_steps_total) if eval_steps_total else 0.0,
+            "id_switches": id_switches,
             "vision_attempts": eff_attempts,
             "vision_accepts": eff_attempts - eff_rejects,
             "vision_rejects": eff_rejects,
             "reject_rate": eff_rejects / max(1, eff_attempts) if eff_attempts else 0.0,
+            "_per_step_errs": per_step_errs,
         }
 
     # Static 32-beam gap false-clear verification (walls + thin pillar + 14-deg ramp, zero actors)
+    # Independent 1.3s trajectory so short ablation runs (e.g. duration_s=0.5) never crash.
+    static_traj_samples = [(float(t), _robot_pose_fn(float(t))) for t in np.arange(0.0, 1.305, 0.005)]
     static_filter = PerPointDynamicLidarFilter(DynamicLidarFilterConfig(voxel_m=0.15))
     static_false_pts = 0
     static_total_pts = 0
     for step in range(12):
         t_cur = round((step + 1) * 0.1, 3)
-        causal_traj = Se3Trajectory([(ts, T) for ts, T in traj_samples if ts <= t_cur + 1e-9])
+        causal_traj = Se3Trajectory([(ts, T) for ts, T in static_traj_samples if ts <= t_cur + 1e-9])
         pts_l, pt_times, _ = simulate_32beam_scan(causal_traj, T_bl, t_cur, lambda _t: [], rng=rng)
         res = static_filter.filter_scan(pts_l, pt_times, causal_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
         static_total_pts += len(pts_l)
         static_false_pts += int(np.count_nonzero(res.dynamic_mask))
+    gt_static_voxels = sample_static_scene_voxels(static_filter.config.voxel_m)
+    gt_voxel_overlap_count = len(static_filter.ever_free_voxels & gt_static_voxels)
 
     crossing_stream = build_stream("crossing")
     headon_stream = build_stream("headon")
@@ -512,8 +575,31 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
     occluded_photo = eval_mode("occluded", "lidar_kf_imm_tangential_photo", occluded_stream)
     weak_photo = eval_mode("weak_texture", "lidar_kf_imm_tangential_photo", weak_stream)
 
+    def _attach_common_metrics(imm_res: dict[str, Any], pho_res: dict[str, Any]) -> None:
+        imm_map = imm_res.pop("_per_step_errs")
+        pho_map = pho_res.pop("_per_step_errs")
+        common = sorted(set(imm_map) & set(pho_map))
+        imm_res["common_steps_count"] = len(common)
+        pho_res["common_steps_count"] = len(common)
+        if common:
+            imm_res["common_transverse_rmse_m"] = math.sqrt(float(np.mean([imm_map[s][0] ** 2 for s in common])))
+            imm_res["common_radial_rmse_m"] = math.sqrt(float(np.mean([imm_map[s][1] ** 2 for s in common])))
+            pho_res["common_transverse_rmse_m"] = math.sqrt(float(np.mean([pho_map[s][0] ** 2 for s in common])))
+            pho_res["common_radial_rmse_m"] = math.sqrt(float(np.mean([pho_map[s][1] ** 2 for s in common])))
+        else:
+            imm_res["common_transverse_rmse_m"] = float("nan")
+            imm_res["common_radial_rmse_m"] = float("nan")
+            pho_res["common_transverse_rmse_m"] = float("nan")
+            pho_res["common_radial_rmse_m"] = float("nan")
+
+    _attach_common_metrics(crossing_imm, crossing_photo)
+    _attach_common_metrics(headon_imm, headon_photo)
+    for res_dict in (crossing_static, occluded_photo, weak_photo):
+        res_dict.pop("_per_step_errs", None)
+
     return {
         "static_32beam_false_clear_rate": static_false_pts / max(1, static_total_pts),
+        "static_32beam_gt_voxel_overlap_count": gt_voxel_overlap_count,
         "static_only": {"crossing": crossing_static},
         "lidar_kf_imm": {"crossing": crossing_imm, "headon": headon_imm},
         "lidar_kf_imm_tangential_photo": {

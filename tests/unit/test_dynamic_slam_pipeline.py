@@ -31,6 +31,7 @@ from embodied_navigation.perception.dynamic_slam_ablation import (
     make_pose,
     render_camera_frame,
     run_ablation_suite,
+    sample_static_scene_voxels,
     simulate_32beam_scan,
 )
 
@@ -54,6 +55,30 @@ class DynamicLidarFilterTests(unittest.TestCase):
             traj.pose_at(1.10)
         with self.assertRaises(ValueError):
             traj.pose_at(-0.10)
+
+    def test_filter_scan_causal_cutoff_zero_future_leakage(self) -> None:
+        samples_prefix = [(t, make_pose((1.2 * t, 0.0, 0.0), yaw_rad=0.8 * t)) for t in np.linspace(0.0, 0.10, 21)]
+        samples_future_a = samples_prefix + [(t, make_pose((1.2 * t, 0.0, 0.0), yaw_rad=0.8 * t)) for t in np.linspace(0.11, 0.25, 15)]
+        samples_future_b = samples_prefix + [(t, make_pose((10.0 * t, -5.0, 2.0), yaw_rad=-2.5 * t)) for t in np.linspace(0.11, 0.25, 15)]
+
+        rng = np.random.default_rng(19)
+        pts_l = rng.uniform([2.0, -1.0, 0.1], [5.0, 1.0, 1.5], size=(60, 3))
+        pt_times = np.linspace(0.0, 0.10, 60)
+
+        fa = PerPointDynamicLidarFilter()
+        fb = PerPointDynamicLidarFilter()
+        res_a = fa.filter_scan(pts_l, pt_times, Se3Trajectory(samples_future_a), ref_time_s=0.10)
+        res_b = fb.filter_scan(pts_l, pt_times, Se3Trajectory(samples_future_b), ref_time_s=0.10)
+
+        np.testing.assert_array_equal(res_a.points_world, res_b.points_world)
+        np.testing.assert_array_equal(res_a.points_deskewed_ref, res_b.points_deskewed_ref)
+        np.testing.assert_array_equal(res_a.dynamic_mask, res_b.dynamic_mask)
+
+        # Points timestamped after ref_time_s must be rejected as future leakage
+        bad_times = pt_times.copy()
+        bad_times[-1] = 0.12
+        with self.assertRaises(ValueError):
+            fa.filter_scan(pts_l, bad_times, Se3Trajectory(samples_future_a), ref_time_s=0.10)
 
     def test_per_point_deskew_eliminates_scan_smear(self) -> None:
         # Robot rotating rapidly while translating during a 100 ms LiDAR scan.
@@ -125,8 +150,10 @@ class DynamicLidarFilterTests(unittest.TestCase):
         self.assertEqual(false_dynamic_pts, 0)
         false_clear_rate = false_dynamic_pts / float(total_pts)
         self.assertEqual(false_clear_rate, 0.0)
-        # Zero static wall/pillar/ramp voxels may ever be marked ever_free
+        # Zero static wall/pillar/ramp voxels (including unhit 32-beam gap voxels) may ever be marked ever_free
+        gt_static_voxels = sample_static_scene_voxels(filt.config.voxel_m)
         self.assertEqual(len(wall_pillar_ramp_voxels & filt.ever_free_voxels), 0)
+        self.assertEqual(len(gt_static_voxels & filt.ever_free_voxels), 0)
         self.assertGreater(res.total_static_confirmed_voxels, 100)
 
 
@@ -192,6 +219,51 @@ class DynamicTrackIMMAndPhotometricTests(unittest.TestCase):
             t = 0.1 * k
             tracker.update_from_lidar(make_blob(stop_pos), t, robot_pose_world=robot_pose)
         self.assertGreater(tr.mode_probs[1], tr.mode_probs[0])
+
+    def test_imm_dt_scaled_transition_and_late_observation_rejection(self) -> None:
+        cfg = IMMTrackerConfig(transition_ref_dt_s=0.1)
+        tr_single = DynamicTrackIMMTracker(cfg)
+        tr_multi = DynamicTrackIMMTracker(cfg)
+        blob = np.array([[3.0, 0.0, 0.9], [3.1, 0.0, 0.9], [3.0, 0.1, 0.9], [3.1, 0.1, 0.9]])
+        tr_single.update_from_lidar(blob, 0.0)
+        tr_multi.update_from_lidar(blob, 0.0)
+
+        t_s = next(iter(tr_single.tracks.values()))
+        t_m = next(iter(tr_multi.tracks.values()))
+        t_s.predict(0.1)
+        for k in (1, 2, 3):
+            t_m.predict(0.1 * (k / 3.0))
+        np.testing.assert_allclose(t_s.mode_probs, t_m.mode_probs, atol=1e-12)
+
+        # Late out-of-order observation must be rejected without rolling back state_time_s
+        H_pos = np.hstack([np.eye(3), np.zeros((3, 3))])
+        R_pos = 0.01 * np.eye(3)
+        with self.assertRaises(ValueError):
+            t_s.update_linear(np.array([3.0, 0.0, 0.9]), H_pos, R_pos, 0.05, source="lidar_measured")
+        self.assertAlmostEqual(t_s.state_time_s, 0.1, places=12)
+
+    def test_blocking_corridor_respects_limb_envelope_and_robot_yaw(self) -> None:
+        tracker = DynamicTrackIMMTracker(IMMTrackerConfig(occupancy_margin_m=0.25, corridor_half_width_m=0.75))
+        # Torso centered at y = 0.92 (outside |y| <= 0.75), but limb reaches y = 0.55 (inflated to 0.30 <= 0.75)
+        pts = np.array(
+            [
+                [2.0, 0.92, 0.85],
+                [2.0, 0.94, 0.95],
+                [2.0, 0.90, 0.75],
+                [2.0, 0.95, 1.05],
+                [2.0, 0.55, 0.90],
+            ]
+        )
+        recs_id = tracker.update_from_lidar(pts, 0.0, robot_pose_world=np.eye(4))
+        self.assertTrue(recs_id[0].blocking_corridor)
+
+        # With robot yawed +90 deg (facing +y), corridor points along +y_world -> limb at x=2.0 is outside |x_world|<=0.75
+        recs_yaw90 = tracker.predict_all(0.03, robot_pose_world=make_pose((0.0, 0.0, 0.0), yaw_rad=math.pi / 2.0))
+        self.assertFalse(recs_yaw90[0].blocking_corridor)
+
+        # With robot yawed +25 deg from (0, 0), forward corridor tilts toward (2.0, 0.92) -> blocking True
+        recs_yaw25 = tracker.predict_all(0.06, robot_pose_world=make_pose((0.0, 0.0, 0.0), yaw_rad=math.radians(25.0)))
+        self.assertTrue(recs_yaw25[0].blocking_corridor)
 
     def test_tangential_basis_orthonormality_and_zero_radial_information(self) -> None:
         R_cw = make_pose((0.0, 0.0, 0.0), yaw_rad=0.35, pitch_rad=-0.12)[:3, :3]
@@ -279,21 +351,27 @@ class DynamicTrackIMMAndPhotometricTests(unittest.TestCase):
         self.assertFalse(res_occ.accepted)
         self.assertEqual(res_occ.reject_reason, "occluded_or_insufficient_pixels")
 
-        # 4) Mahalanobis chi2 rejection on sudden impossible jump
+        # 4) Mahalanobis chi2 rejection on sudden impossible jump (Gate 4a passes, Gate 4b triggers)
         p_jump = np.array([3.6, 0.0, 0.85])
         tr_j = make_tracker_at(p_jump)
         track_j = next(iter(tr_j.tracks.values()))
         gray_0 = render_camera_frame(T_wb, T_bc, K_full, [(p_jump, (0.22, 0.22, 0.80), True)], width=160, height=160, scale_k=160.0 / 512.0)
         updater.build_reference_patch(track_j, gray_0, K_img, T_cw, ref_time_s=0.1)
-        # Tighten chi2 gate & present small shifted textured frame outside chi2 gate
+        # Tight chi2 gate rejects an otherwise well-aligned small lateral shift (0.06 m)
         tight_updater = TangentialPhotometricUpdater(TangentialPhotometricConfig(max_chi2_gate=0.05))
         gray_1 = render_camera_frame(
-            T_wb, T_bc, K_full, [(p_jump + np.array([0.0, 0.14, 0.0]), (0.22, 0.22, 0.80), True)],
+            T_wb, T_bc, K_full, [(p_jump + np.array([0.0, 0.06, 0.0]), (0.22, 0.22, 0.80), True)],
             width=160, height=160, scale_k=160.0 / 512.0,
         )
         res_j = tight_updater.evaluate_and_update(track_j, gray_1, K_img, T_cw, cur_time_s=0.133)
         self.assertFalse(res_j.accepted)
-        self.assertIn(res_j.reject_reason, ("mahalanobis_chi2_gate", "residual_not_reduced"))
+        self.assertEqual(res_j.reject_reason, "mahalanobis_chi2_gate")
+
+        # 5) Late photometric observation must be rejected cleanly without rolling back track clock
+        res_late = updater.evaluate_and_update(track_j, gray_1, K_img, T_cw, cur_time_s=0.05)
+        self.assertFalse(res_late.accepted)
+        self.assertEqual(res_late.reject_reason, "stale_or_late_observation")
+        self.assertAlmostEqual(track_j.state_time_s, 0.133, places=9)
 
     def test_tangential_photometric_accepts_lateral_shift_with_0311m_extrinsic(self) -> None:
         _, T_bc, K_full = default_extrinsics()
@@ -316,16 +394,24 @@ class DynamicTrackIMMAndPhotometricTests(unittest.TestCase):
         patch = updater.build_reference_patch(track, gray0, K_img, T_cw, ref_time_s=0.1)
         self.assertIsNotNone(patch)
 
-        # True target shifts +0.10 m laterally (+y_world) while predicted velocity is 0
+        # True target shifts +0.10 m laterally (+y_world) while predicted velocity is 0; add global brightness shift +25
         p1 = p0 + np.array([0.0, 0.10, 0.0])
-        gray1 = render_camera_frame(T_wb, T_bc, K_full, [(p1, (0.22, 0.22, 0.80), True)], width=160, height=160, scale_k=160.0 / 512.0)
-        x_before = track.position_world[0]
+        gray1 = np.clip(
+            render_camera_frame(T_wb, T_bc, K_full, [(p1, (0.22, 0.22, 0.80), True)], width=160, height=160, scale_k=160.0 / 512.0) + 25.0,
+            0.0,
+            255.0,
+        )
+        pos_before = track.position_world.copy()
+        cam_pos = (T_wb @ T_bc)[:3, 3]
+        los_u = (p0 - cam_pos) / float(np.linalg.norm(p0 - cam_pos))
         res = updater.evaluate_and_update(track, gray1, K_img, T_cw, cur_time_s=0.133)
         self.assertTrue(res.accepted, f"unexpected reject: {res.reject_reason}")
         self.assertEqual(track.source, "vision_updated")
         self.assertGreater(track.position_world[1], 0.04)
-        # Zero radial injection along optical line of sight (+x_world)
-        self.assertAlmostEqual(float(track.position_world[0]), float(x_before), delta=1e-4)
+        # Zero radial injection along true 3D optical line-of-sight los_u (includes non-zero z component!)
+        np.testing.assert_allclose(res.I_world_3x3 @ los_u, np.zeros(3), atol=1e-12)
+        radial_shift = abs(float(np.dot(track.position_world - pos_before, los_u)))
+        self.assertLess(radial_shift, 1e-4)
 
 
 class ContractsBackendAndAblationTests(unittest.TestCase):
@@ -370,13 +456,14 @@ class ContractsBackendAndAblationTests(unittest.TestCase):
         # Opt-in dynamic filtering removes dynamic cluster before backend mapping
         cfg_dyn = BackendConfig(dynamic_filter_enabled=True)
         be_dyn = SlamBackend(cfg_dyn)
+        be_raw = SlamBackend(BackendConfig(dynamic_filter_enabled=False))
         T_bl = np.eye(4)
         samples = [(t, np.eye(4)) for t in np.linspace(0.0, 0.5, 21)]
         traj = Se3Trajectory(samples)
         T_bl_id = np.eye(4)
-        for k in range(3):
+        for k in range(5):
             t_end = 0.1 * (k + 1)
-            pts_l, pt_t, gt_dyn = simulate_32beam_scan(
+            pts_l, pt_t, _ = simulate_32beam_scan(
                 traj, T_bl_id, t_end, lambda t: [(np.array([3.5, -0.5 + 1.5 * t, 0.85]), (0.22, 0.22, 0.80), True)]
             )
             kf = Keyframe(
@@ -387,23 +474,68 @@ class ContractsBackendAndAblationTests(unittest.TestCase):
                 points_lidar=pts_l,
             )
             ev = be_dyn.ingest(kf, point_times_s=pt_t, trajectory=traj)
+            be_raw.ingest(kf)
             self.assertNotIn("error", ev)
             self.assertIn("dynamic_points_filtered", ev)
+            self.assertEqual(ev["static_points_kept"], len(pts_l) - ev["dynamic_points_filtered"])
+            stored_pts = be_dyn.map.keyframes[(0, k)].points_lidar
+            self.assertLessEqual(len(stored_pts), ev["static_points_kept"])
         self.assertGreater(ev["dynamic_points_filtered"], 0)
+        raw_stored = be_raw.map.keyframes[(0, 4)].points_lidar
+        self.assertLess(len(stored_pts), len(raw_stored))
+        # Verify the dynamic actor center region present in raw_stored was stripped from stored_pts
+        actor_center = np.array([3.5, -0.5 + 1.5 * 0.5, 0.85])
+        self.assertLess(float(np.min(np.linalg.norm(raw_stored - actor_center, axis=1))), 0.25)
+        self.assertGreater(float(np.min(np.linalg.norm(stored_pts - actor_center, axis=1))), 0.25)
+
+        # When static_points_kept < 8, backend must explicitly skip ingest rather than leaking dynamic points
+        be_dyn.dynamic_filter.ever_free_voxels.update(
+            {
+                tuple(np.floor(np.array([2.0, y, z]) / be_dyn.dynamic_filter.config.voxel_m).astype(int))
+                for y in np.linspace(-1.0, 1.0, 20)
+                for z in np.linspace(0.0, 2.0, 20)
+            }
+        )
+        dyn_only_pts = np.array([[2.0, y, 0.8] for y in np.linspace(-0.2, 0.2, 12)])
+        dyn_only_times = np.full(len(dyn_only_pts), 0.5)
+        kf_skip = Keyframe(
+            key=(0, 5),
+            stamp_ns=500_000_000,
+            T_odom_body=np.eye(4),
+            T_body_lidar=T_bl,
+            points_lidar=dyn_only_pts,
+        )
+        n_before = len(be_dyn.map.keyframes)
+        ev_skip = be_dyn.ingest(kf_skip, point_times_s=dyn_only_times, trajectory=traj)
+        self.assertTrue(ev_skip.get("skipped"))
+        self.assertEqual(ev_skip.get("skipped_reason"), "insufficient_static_points")
+        self.assertEqual(len(be_dyn.map.keyframes), n_before)
 
     def test_ablation_smoke_end_to_end(self) -> None:
+        # Short duration must never crash due to independent static verification trajectory
+        short_rep = run_ablation_suite(duration_s=0.5)
+        self.assertEqual(short_rep["static_32beam_false_clear_rate"], 0.0)
+        self.assertEqual(short_rep["static_32beam_gt_voxel_overlap_count"], 0)
+
         report = run_ablation_suite(duration_s=3.0)
         self.assertEqual(report["static_32beam_false_clear_rate"], 0.0)
+        self.assertEqual(report["static_32beam_gt_voxel_overlap_count"], 0)
         c_imm = report["lidar_kf_imm"]["crossing"]
         c_pho = report["lidar_kf_imm_tangential_photo"]["crossing"]
         self.assertGreater(c_pho["f1"], 0.70)
         self.assertLess(c_pho["ghost_residual_rate"], 0.35)
+        self.assertGreaterEqual(c_pho["track_coverage"], 0.80)
+        self.assertTrue(math.isfinite(c_pho["transverse_rmse_m"]) and math.isfinite(c_imm["transverse_rmse_m"]))
         self.assertLess(c_pho["transverse_rmse_m"], c_imm["transverse_rmse_m"])
+        self.assertLess(c_pho["common_transverse_rmse_m"], c_imm["common_transverse_rmse_m"])
         h_imm = report["lidar_kf_imm"]["headon"]
         h_pho = report["lidar_kf_imm_tangential_photo"]["headon"]
+        self.assertTrue(math.isfinite(h_pho["radial_rmse_m"]) and math.isfinite(h_imm["radial_rmse_m"]))
         self.assertLessEqual(h_pho["radial_rmse_m"], h_imm["radial_rmse_m"] + 0.015)
         self.assertGreaterEqual(report["lidar_kf_imm_tangential_photo"]["weak_texture"]["reject_rate"], 0.90)
-        self.assertGreaterEqual(report["lidar_kf_imm_tangential_photo"]["occluded"]["reject_rate"], 0.80)
+        occ = report["lidar_kf_imm_tangential_photo"]["occluded"]
+        self.assertGreater(occ["vision_attempts"], 0)
+        self.assertGreaterEqual(occ["reject_rate"], 0.80)
 
 
 if __name__ == "__main__":
