@@ -23,6 +23,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     RegionArchiveEntry,
     TextureKeyframeSelector,
     extract_rgbd_surface_voxels,
+    load_depth_16bit_png,
     save_depth_16bit_png,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
@@ -692,9 +693,6 @@ class HabitatWorldDaemon:
 
         robot_mem, yaw_rad, _ = self.agent_pose()
         T_world_body = _pose_matrix_zup(robot_mem, yaw_rad)
-        obs = self.sim.get_sensor_observations()
-        rgb = obs["color_sensor"][:, :, :3]
-        depth = obs["depth_sensor"]
         seq = self.memory.allocate_step_seq()
         cur_pose_matches = (
             self.current_kf_id in self.memory.graph.keyframe_poses
@@ -705,7 +703,24 @@ class HabitatWorldDaemon:
                 atol=1e-4,
             )
         )
-        if not cur_pose_matches:
+        if (
+            cur_pose_matches
+            and self.current_raw_rgb_path is not None
+            and self.current_raw_rgb_path.is_file()
+            and self.current_depth_path is not None
+            and self.current_depth_path.is_file()
+        ):
+            from PIL import Image
+
+            with Image.open(self.current_raw_rgb_path) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            depth = load_depth_16bit_png(
+                self.current_depth_path, scale_m_per_unit=self.depth_scale_m_per_unit
+            )
+        else:
+            obs = self.sim.get_sensor_observations()
+            rgb = obs["color_sensor"][:, :, :3]
+            depth = obs["depth_sensor"]
             clr_m, sec_clr = self.occ_grid.estimate_clearance_profile(
                 robot_mem, num_sectors=16, max_range_m=4.5
             )

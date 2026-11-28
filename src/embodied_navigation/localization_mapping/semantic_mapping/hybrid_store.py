@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
+import uuid
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -124,6 +125,7 @@ class HybridObjectRecord:
     obb_yaw_anchor_rad: float
     height_above_floor_m: float
     point_count: int
+    obb_dir_anchor: tuple[float, float, float] = (1.0, 0.0, 0.0)
     residual_id: str | None = None
     pose_revision: int = 0
     semantic_label: str | None = None
@@ -145,6 +147,8 @@ class SupportSurfaceMeta:
     center_world_xyz: tuple[float, float, float]
     obb_yaw_anchor_rad: float = 0.0
     obb_yaw_world_rad: float = 0.0
+    obb_dir_anchor: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    obb_dir_world: tuple[float, float, float] = (1.0, 0.0, 0.0)
     traversable: bool = False
     supported_object_ids: tuple[str, ...] = ()
     pose_revision: int = 0
@@ -314,7 +318,11 @@ def _extract_structural_plane_patches(
         if fixed_normal is not None:
             n_w = fixed_normal
         else:
-            n_w = c_nrm.mean(axis=0)
+            # Align two-sided wall normals into one consistent hemisphere before averaging
+            ref_idx = int(np.argmax(np.linalg.norm(c_nrm, axis=1)))
+            ref_n = c_nrm[ref_idx]
+            signs = np.where((c_nrm @ ref_n) >= 0.0, 1.0, -1.0)[:, None]
+            n_w = (c_nrm * signs).mean(axis=0)
             nn = float(np.linalg.norm(n_w))
             n_w = (n_w / nn) if nn > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
@@ -584,7 +592,9 @@ class HybridSceneStore:
                 T_aw_f = invert(T_wa_f)
                 v_w = patch.world_vertices(T_wa_f)
                 ext_f, yaw_f_w = _compute_obb_xy(v_w)
-                dir_f_a = T_aw_f[:3, :3] @ np.array([math.cos(yaw_f_w), math.sin(yaw_f_w), 0.0])
+                dir_f_w = np.array([math.cos(yaw_f_w), math.sin(yaw_f_w), 0.0], dtype=np.float64)
+                dir_f_a = T_aw_f[:3, :3] @ dir_f_w
+                dir_f_a = dir_f_a / max(1e-9, float(np.linalg.norm(dir_f_a)))
                 yaw_f_a = math.atan2(float(dir_f_a[1]), float(dir_f_a[0]))
                 support_surfaces.append(
                     SupportSurfaceMeta(
@@ -599,6 +609,8 @@ class HybridSceneStore:
                         center_world_xyz=patch.center_world_xyz,
                         obb_yaw_anchor_rad=round(float(yaw_f_a), 4),
                         obb_yaw_world_rad=round(float(yaw_f_w), 4),
+                        obb_dir_anchor=tuple(float(x) for x in dir_f_a),
+                        obb_dir_world=tuple(float(x) for x in dir_f_w),
                         traversable=True,
                         pose_revision=pose_revision,
                     )
@@ -673,7 +685,9 @@ class HybridSceneStore:
             center_w = o_pts.mean(axis=0)
             center_a = _to_anchor_local(center_w.reshape(1, 3), T_wa)[0]
             extent_lwh, yaw_w = _compute_obb_xy(o_pts)
-            dir_a = T_aw[:3, :3] @ np.array([math.cos(yaw_w), math.sin(yaw_w), 0.0])
+            dir_w_vec = np.array([math.cos(yaw_w), math.sin(yaw_w), 0.0], dtype=np.float64)
+            dir_a = T_aw[:3, :3] @ dir_w_vec
+            dir_a = dir_a / max(1e-9, float(np.linalg.norm(dir_a)))
             yaw_a = math.atan2(float(dir_a[1]), float(dir_a[0]))
             h_above_fl = max(0.0, float(o_pts[:, 2].min() - o_zfl))
             upper_band = (o_pts[:, 2] >= np.percentile(o_pts[:, 2], 70)) & (
@@ -705,6 +719,7 @@ class HybridSceneStore:
                     obb_yaw_anchor_rad=round(float(yaw_a), 4),
                     height_above_floor_m=round(h_above_fl, 3),
                     point_count=int(len(o_pts)),
+                    obb_dir_anchor=tuple(float(x) for x in dir_a),
                     residual_id=res_id,
                     pose_revision=pose_revision,
                     observation_ids=used_obs,
@@ -734,6 +749,8 @@ class HybridSceneStore:
                         center_world_xyz=(float(top_center_w[0]), float(top_center_w[1]), float(top_center_w[2])),
                         obb_yaw_anchor_rad=round(float(yaw_a), 4),
                         obb_yaw_world_rad=round(float(yaw_w), 4),
+                        obb_dir_anchor=tuple(float(x) for x in dir_a),
+                        obb_dir_world=tuple(float(x) for x in dir_w_vec),
                         traversable=False,
                         pose_revision=pose_revision,
                     )
@@ -868,7 +885,7 @@ class HybridSceneStore:
                 continue
 
             if isinstance(K, Mapping):
-                obs_K = K.get(oid) or K.get(ext_ver)
+                obs_K = K[oid] if oid in K else K.get(ext_ver)
             elif K is not None:
                 obs_K = K
             elif meta.get("K") is not None:
@@ -877,7 +894,7 @@ class HybridSceneStore:
                 obs_K = None
 
             if isinstance(T_body_cam_optical, Mapping):
-                obs_T_bc = T_body_cam_optical.get(oid) or T_body_cam_optical.get(ext_ver)
+                obs_T_bc = T_body_cam_optical[oid] if oid in T_body_cam_optical else T_body_cam_optical.get(ext_ver)
             elif T_body_cam_optical is not None:
                 obs_T_bc = T_body_cam_optical
             elif meta.get("T_body_cam_optical") is not None:
@@ -1005,10 +1022,15 @@ class HybridSceneStore:
                 c_a = np.asarray(surf.center_anchor_xyz, dtype=np.float64).reshape(1, 3)
                 c_w = _to_world(c_a, T_wa)[0]
                 surf.center_world_xyz = (float(c_w[0]), float(c_w[1]), float(c_w[2]))
-                dir_w = T_wa[:3, :3] @ np.array(
-                    [math.cos(float(surf.obb_yaw_anchor_rad)), math.sin(float(surf.obb_yaw_anchor_rad)), 0.0],
-                    dtype=np.float64,
-                )
+                dir_a_vec = np.asarray(surf.obb_dir_anchor, dtype=np.float64)
+                if float(np.linalg.norm(dir_a_vec)) <= 1e-9:
+                    dir_a_vec = np.array(
+                        [math.cos(float(surf.obb_yaw_anchor_rad)), math.sin(float(surf.obb_yaw_anchor_rad)), 0.0],
+                        dtype=np.float64,
+                    )
+                dir_w = T_wa[:3, :3] @ dir_a_vec
+                dir_w = dir_w / max(1e-9, float(np.linalg.norm(dir_w)))
+                surf.obb_dir_world = (float(dir_w[0]), float(dir_w[1]), float(dir_w[2]))
                 surf.obb_yaw_world_rad = round(math.atan2(float(dir_w[1]), float(dir_w[0])), 4)
                 surf.pose_revision = rev
                 moved += 1
@@ -1225,6 +1247,7 @@ class HybridSceneStore:
                     "center_world_xyz": list(o.center_world_xyz),
                     "obb_extent_lwh_m": list(o.obb_extent_lwh_m),
                     "obb_yaw_anchor_rad": o.obb_yaw_anchor_rad,
+                    "obb_dir_anchor": list(o.obb_dir_anchor),
                     "height_above_floor_m": o.height_above_floor_m,
                     "point_count": o.point_count,
                     "residual_id": o.residual_id,
@@ -1254,6 +1277,8 @@ class HybridSceneStore:
                 }
             )
 
+        geom_filename = f"hybrid_geometry_rev{self.pose_revision}_{uuid.uuid4().hex[:8]}.npz"
+        geom_path = out_dir / geom_filename
         fd, tmp_npz_name = tempfile.mkstemp(
             dir=out_dir, prefix=".hybrid_geometry.", suffix=".tmp.npz"
         )
@@ -1261,13 +1286,14 @@ class HybridSceneStore:
         tmp_npz = Path(tmp_npz_name)
         try:
             np.savez_compressed(tmp_npz, **arrays)
-            os.replace(tmp_npz, out_dir / "hybrid_geometry.npz")
+            os.replace(tmp_npz, geom_path)
         except BaseException:
             tmp_npz.unlink(missing_ok=True)
             raise
 
         manifest = {
             "schema": HYBRID_STORE_SCHEMA,
+            "geometry_file": geom_filename,
             "pose_revision": self.pose_revision,
             "raw_points_count": self.raw_points_count,
             "anchor_poses_world": {k: v.tolist() for k, v in self.anchor_poses_world.items()},
@@ -1283,11 +1309,15 @@ class HybridSceneStore:
 
     @classmethod
     def load(cls, directory: str | Path) -> "HybridSceneStore":
-        root = Path(directory)
+        root = Path(directory).resolve()
         manifest = json.loads((root / "hybrid_store.json").read_text(encoding="utf-8"))
         if manifest.get("schema") != HYBRID_STORE_SCHEMA:
             raise ValueError(f"unsupported hybrid store schema: {manifest.get('schema')!r}")
-        with np.load(root / "hybrid_geometry.npz", allow_pickle=False) as arrays:
+        geom_rel = str(manifest.get("geometry_file") or "hybrid_geometry.npz")
+        geom_path = (root / geom_rel).resolve()
+        if geom_path == root or not geom_path.is_relative_to(root):
+            raise ValueError(f"geometry_file escapes store directory: {geom_rel!r}")
+        with np.load(geom_path, allow_pickle=False) as arrays:
             planes = [
                 PlanarMeshPatch(
                     plane_id=m["plane_id"],
@@ -1321,6 +1351,16 @@ class HybridSceneStore:
                     obb_yaw_anchor_rad=float(m["obb_yaw_anchor_rad"]),
                     height_above_floor_m=float(m["height_above_floor_m"]),
                     point_count=int(m["point_count"]),
+                    obb_dir_anchor=tuple(
+                        m.get(
+                            "obb_dir_anchor",
+                            (
+                                math.cos(float(m["obb_yaw_anchor_rad"])),
+                                math.sin(float(m["obb_yaw_anchor_rad"])),
+                                0.0,
+                            ),
+                        )
+                    ),
                     residual_id=m.get("residual_id"),
                     pose_revision=int(m["pose_revision"]),
                     semantic_label=m.get("semantic_label"),
@@ -1354,6 +1394,26 @@ class HybridSceneStore:
                 center_world_xyz=tuple(s["center_world_xyz"]),
                 obb_yaw_anchor_rad=float(s.get("obb_yaw_anchor_rad", 0.0)),
                 obb_yaw_world_rad=float(s.get("obb_yaw_world_rad", 0.0)),
+                obb_dir_anchor=tuple(
+                    s.get(
+                        "obb_dir_anchor",
+                        (
+                            math.cos(float(s.get("obb_yaw_anchor_rad", 0.0))),
+                            math.sin(float(s.get("obb_yaw_anchor_rad", 0.0))),
+                            0.0,
+                        ),
+                    )
+                ),
+                obb_dir_world=tuple(
+                    s.get(
+                        "obb_dir_world",
+                        (
+                            math.cos(float(s.get("obb_yaw_world_rad", 0.0))),
+                            math.sin(float(s.get("obb_yaw_world_rad", 0.0))),
+                            0.0,
+                        ),
+                    )
+                ),
                 traversable=bool(s.get("traversable", False)),
                 supported_object_ids=tuple(s.get("supported_object_ids", ())),
                 pose_revision=int(s.get("pose_revision", 0)),

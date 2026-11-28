@@ -156,18 +156,18 @@ class CausalVoxelRaycaster:
             for _ in range(max_iters):
                 if (ix, iy, iz) in self.occupied:
                     return "occluded"
-                if t_max_x <= t_max_y and t_max_x <= t_max_z:
-                    t_cur = t_max_x
+                t_min = min(t_max_x, t_max_y, t_max_z)
+                tol = 1e-12
+                if t_max_x <= t_min + tol:
                     t_max_x += t_dx
                     ix += sx
-                elif t_max_y <= t_max_z:
-                    t_cur = t_max_y
+                if t_max_y <= t_min + tol:
                     t_max_y += t_dy
                     iy += sy
-                else:
-                    t_cur = t_max_z
+                if t_max_z <= t_min + tol:
                     t_max_z += t_dz
                     iz += sz
+                t_cur = t_min
                 if t_cur >= rem_t:
                     break
 
@@ -242,19 +242,18 @@ def check_occlusion_depth_reprojection(
                     if np.any(valid & (np.abs(d_meas - d_ray) <= float(depth_margin_m))):
                         return "occluded"
 
-        # 2. Project the target itself into this causal frame to verify visibility
-        tgt_b = R_bw @ tgt + t_bw
-        if tgt_b[0] > 0.25:
-            ut = int(round(cx - tgt_b[1] * fx / tgt_b[0]))
-            vt = int(round(cy - (tgt_b[2] - float(view.camera_height_m)) * fy / tgt_b[0]))
-            if 0 <= ut < w and 0 <= vt < h:
-                dm = float(arr[vt, ut])
-                if math.isfinite(dm) and dm > 0.05:
-                    if dm < float(tgt_b[0]) - float(target_margin_m):
-                        return "occluded"
-                    if float(np.linalg.norm(cam_eye_w - orig)) <= 0.35:
-                        return "visible"
-                    target_seen_unoccluded = True
+        # 2. Direct target check ONLY when historical camera eye matches query viewpoint orig
+        if float(np.linalg.norm(cam_eye_w - orig)) <= 0.35:
+            tgt_b = R_bw @ tgt + t_bw
+            if tgt_b[0] > 0.25:
+                ut = int(round(cx - tgt_b[1] * fx / tgt_b[0]))
+                vt = int(round(cy - (tgt_b[2] - float(view.camera_height_m)) * fy / tgt_b[0]))
+                if 0 <= ut < w and 0 <= vt < h:
+                    dm = float(arr[vt, ut])
+                    if math.isfinite(dm) and dm > 0.05:
+                        if dm < float(tgt_b[0]) - float(target_margin_m):
+                            return "occluded"
+                        target_seen_unoccluded = True
 
     return "visible" if target_seen_unoccluded else "unknown"
 
@@ -313,10 +312,13 @@ def _build_causal_prefix_stores(
     sel_idx = np.where(pt_mask)[0].tolist()
     obs_ids = [scene.observation_ids[i] for i in sel_idx]
     submap_ids = [scene.submap_ids[i] for i in sel_idx]
+    missing_ts = [oid for oid in set(obs_ids) if oid not in scene.obs_timestamps_ns]
+    if missing_ts:
+        raise ValueError(f"missing obs_timestamps_ns for observation(s): {sorted(missing_ts)[:5]}")
     poses = {
         oid: pose
         for oid, pose in scene.obs_poses_world.items()
-        if int(scene.obs_timestamps_ns.get(oid, as_of_ns)) <= int(as_of_ns)
+        if oid in scene.obs_timestamps_ns and int(scene.obs_timestamps_ns[oid]) <= int(as_of_ns)
     }
     hybrid = HybridSceneStore.build_from_point_observations(
         points_world=pts,
@@ -549,11 +551,21 @@ def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], Causa
     pts_w = np.asarray(raw["points_world"], dtype=np.float64).reshape(-1, 3)
     obs_ids = tuple(str(x) for x in raw["observation_ids"])
     submap_ids = tuple(str(x) for x in raw["submap_ids"])
-    obs_ts = {str(k): int(v) for k, v in (raw.get("obs_timestamps_ns") or {}).items()}
+    if "obs_timestamps_ns" not in raw or not isinstance(raw["obs_timestamps_ns"], Mapping):
+        raise ValueError("dataset requires explicit obs_timestamps_ns mapping (fail-closed causality)")
+    obs_ts = {str(k): int(v) for k, v in raw["obs_timestamps_ns"].items()}
+    missing_obs = [oid for oid in poses if oid not in obs_ts]
+    if missing_obs:
+        raise ValueError(f"missing obs_timestamps_ns for obs_poses_world key(s): {sorted(missing_obs)[:5]}")
     if "point_timestamps_ns" in raw:
         pt_ts = np.asarray(raw["point_timestamps_ns"], dtype=np.int64)
+        if len(pt_ts) != len(pts_w):
+            raise ValueError("point_timestamps_ns length must match points_world")
     else:
-        pt_ts = np.asarray([obs_ts.get(oid, 0) for oid in obs_ids], dtype=np.int64)
+        missing_pt_obs = [oid for oid in set(obs_ids) if oid not in obs_ts]
+        if missing_pt_obs:
+            raise ValueError(f"missing obs_timestamps_ns for point observation(s): {sorted(missing_pt_obs)[:5]}")
+        pt_ts = np.asarray([obs_ts[oid] for oid in obs_ids], dtype=np.int64)
 
     views = tuple(
         CausalDepthView(
@@ -634,7 +646,7 @@ def build_smoke_occlusion_benchmark() -> tuple[list[OcclusionPairSample], Causal
     T_view = np.eye(4, dtype=np.float64)
     T_view[:3, 3] = [-1.5, 0.0, 0.0]
     depth = np.full((64, 64), 1.5, dtype=np.float32)  # exact wall range at x=0.0
-    depth[24:40, 20:36] = 0.9  # visible foreground target at (-0.6, 0.2, 0.8)
+    depth[24:40, 20:36] = 1.2  # visible foreground target at (-0.3, 0.1, 0.88) -> d=1.2m
     views = (
         CausalDepthView(
             observation_id="obs_0",
@@ -667,7 +679,7 @@ def build_smoke_occlusion_benchmark() -> tuple[list[OcclusionPairSample], Causal
                 CandidateOcclusionInput(
                     candidate_id="c_visible",
                     instance_id="chair_near",
-                    target_xyz_w=(-0.6, 0.2, 0.88),
+                    target_xyz_w=(-0.3, 0.1, 0.88),
                     patch_score=0.82,
                     gt_visible=True,
                 ),
