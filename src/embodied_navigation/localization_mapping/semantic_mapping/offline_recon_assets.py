@@ -693,9 +693,14 @@ class DerivedMeshScene:
         pose_revision: int | None = None,
     ) -> int:
         """O(1)-per-entity refresh of world transforms directly from ``CausalMemoryLedger``."""
-        if as_of_ns is not None and self.as_of_ns is not None and int(as_of_ns) < int(self.as_of_ns):
+        effective_as_of_ns = self.as_of_ns if as_of_ns is None else int(as_of_ns)
+        if (
+            effective_as_of_ns is not None
+            and self.as_of_ns is not None
+            and effective_as_of_ns < int(self.as_of_ns)
+        ):
             raise ValueError(
-                f"causal regression rejected: as_of_ns={as_of_ns} < scene.as_of_ns={self.as_of_ns}"
+                f"causal regression rejected: as_of_ns={effective_as_of_ns} < scene.as_of_ns={self.as_of_ns}"
             )
         updated: dict[str, np.ndarray] = {}
         resolved_revs: list[int] = []
@@ -704,7 +709,7 @@ class DerivedMeshScene:
             if oid not in ledger._observations:
                 continue
             T_wo, rev = ledger.resolve_observation_world_pose(
-                oid, pose_revision=pose_revision, as_of_ns=as_of_ns
+                oid, pose_revision=pose_revision, as_of_ns=effective_as_of_ns
             )
             updated[oid] = T_wo
             resolved_revs.append(int(rev))
@@ -715,8 +720,7 @@ class DerivedMeshScene:
         else:
             target_rev = 0
         moved = self.reproject_poses(updated, pose_revision=target_rev)
-        if as_of_ns is not None or self.as_of_ns is None:
-            self.as_of_ns = as_of_ns
+        self.as_of_ns = effective_as_of_ns
         return moved
 
     def to_combined_world_mesh(
@@ -995,18 +999,23 @@ def derive_connected_meshes_from_memory(
             if any(oid not in visible_obs_ids for oid in res_check.source_observation_ids):
                 continue
 
-        # Guard against multi-submap stores baked at a higher revision than resolved at (as_of_ns, pose_revision)
+        # Guard against multi-submap stores baked at a higher per-submap revision than resolved causally
         used_obs_for_rev = obj.observation_ids or (obj.anchor_observation_id,)
         used_subs = {obs_submaps[oid] for oid in used_obs_for_rev if oid in obs_submaps}
-        resolved_obj_revs = [obs_revs[oid] for oid in used_obs_for_rev if oid in obs_revs]
-        if len(used_subs) > 1 and resolved_obj_revs:
-            min_resolved_rev = min(resolved_obj_revs)
+        if len(used_subs) > 1:
             effective_store_rev = max(int(active_store.pose_revision), int(obj.pose_revision))
-            if effective_store_rev > min_resolved_rev:
-                raise ValueError(
-                    f"object {obj.object_id!r} spans multiple submaps baked at pose_revision="
-                    f"{effective_store_rev} > resolved causal revision {min_resolved_rev}"
-                )
+            for oid in used_obs_for_rev:
+                if oid not in obs_submaps:
+                    continue
+                sm_id = obs_submaps[oid]
+                resolved_rev = obs_revs[oid]
+                store_sub_rev = ledger.resolve_submap_pose(sm_id, pose_revision=effective_store_rev)
+                store_rev_val = int(store_sub_rev.pose_revision) if store_sub_rev is not None else 0
+                if store_rev_val > resolved_rev:
+                    raise ValueError(
+                        f"object {obj.object_id!r} spans multiple submaps with submap {sm_id!r} "
+                        f"baked at pose_revision={store_rev_val} > resolved causal revision {resolved_rev}"
+                    )
 
         T_wa = obs_poses[obj.anchor_observation_id]
         T_aw = invert(T_wa)
@@ -2235,8 +2244,9 @@ def export_colmap_dataset(
     used_img_names: set[str] = set()
     copied_images_count = 0
     missing_images: list[str] = []
+    skipped_no_rgb: list[str] = []
 
-    for img_id, row in enumerate(obs_rows, start=1):
+    for row in obs_rows:
         oid = str(row["observation_id"])
         ext_ver = str(row.get("extrinsic_ver", "v1"))
         meta = row.get("metadata") or {}
@@ -2265,15 +2275,6 @@ def export_colmap_dataset(
             fy = fx
             cx, cy = 0.5 * float(w_px), 0.5 * float(h_px)
 
-        cam_key = (w_px, h_px, round(fx, 6), round(fy, 6), round(cx, 6), round(cy, 6))
-        cam_id = camera_table.get(cam_key)
-        if cam_id is None:
-            cam_id = len(camera_table) + 1
-            camera_table[cam_key] = cam_id
-            cameras_lines.append(
-                f"{cam_id} PINHOLE {w_px} {h_px} {fx:.6f} {fy:.6f} {cx:.6f} {cy:.6f}"
-            )
-
         T_bc = _resolve_obs_optical_extrinsic(
             row,
             T_body_cam_optical=T_body_cam_optical,
@@ -2287,32 +2288,46 @@ def export_colmap_dataset(
         t_cw = T_cw[:3, 3]
         qw, qx, qy, qz = _matrix_to_colmap_qvec_wxyz(R_cw)
 
-        # Collision-free relative image name (never leak host absolute path into images.txt)
+        # Require usable RGB image (and flat collision-free filename without '/')
         rgb_ref = row.get("rgb_ref")
-        if not rgb_ref:
-            cand_name = f"{oid}.png"
-        else:
-            src_name = Path(str(rgb_ref)).name
-            suffix = Path(src_name).suffix or ".png"
-            if src_name == f"{oid}{suffix}" and src_name not in used_img_names:
-                cand_name = src_name
-            else:
-                cand_name = f"{oid}__{src_name}"
-        while cand_name in used_img_names:
-            cand_name = f"{img_id}_{cand_name}"
-        used_img_names.add(cand_name)
+        if not rgb_ref or not str(rgb_ref).strip():
+            skipped_no_rgb.append(oid)
+            continue
 
-        if copy_images and rgb_ref:
+        safe_oid = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in oid).strip("._") or "obs"
+        raw_src_name = Path(str(rgb_ref)).name
+        safe_src_name = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in raw_src_name).strip(".") or "img.png"
+        suffix = Path(safe_src_name).suffix or ".png"
+        if safe_src_name == f"{safe_oid}{suffix}" and safe_src_name not in used_img_names:
+            cand_name = safe_src_name
+        else:
+            cand_name = f"{safe_oid}__{safe_src_name}"
+        while cand_name in used_img_names:
+            cand_name = f"{len(image_records) + 1}_{cand_name}"
+
+        if copy_images:
             src_img = Path(str(rgb_ref))
             if not src_img.is_absolute() and root_base is not None:
                 src_img = root_base / src_img
-            if src_img.is_file():
-                dst_img = images_dir / cand_name
-                if src_img.resolve() != dst_img.resolve():
-                    shutil.copy2(src_img, dst_img)
-                copied_images_count += 1
-            else:
-                missing_images.append(cand_name)
+            if not src_img.is_file():
+                missing_images.append(oid)
+                continue
+            dst_img = images_dir / cand_name
+            if src_img.resolve() != dst_img.resolve():
+                shutil.copy2(src_img, dst_img)
+            copied_images_count += 1
+
+        used_img_names.add(cand_name)
+        img_id = len(image_records) + 1
+
+        cam_key = (w_px, h_px, round(fx, 6), round(fy, 6), round(cx, 6), round(cy, 6))
+        cam_id = camera_table.get(cam_key)
+        if cam_id is None:
+            cam_id = len(camera_table) + 1
+            camera_table[cam_key] = cam_id
+            cameras_lines.append(
+                f"{cam_id} PINHOLE {w_px} {h_px} {fx:.6f} {fy:.6f} {cx:.6f} {cy:.6f}"
+            )
 
         image_records.append(
             {
@@ -2363,13 +2378,17 @@ def export_colmap_dataset(
         assert point_observation_ids is not None
         if len(point_observation_ids) != len(ext_pts):
             raise ValueError("point_observation_ids must match points_world length")
+        if (as_of_ns is not None or pose_revision is not None) and point_pose_revisions is None:
+            raise ValueError(
+                "point_pose_revisions is required when points_world is exported under as_of_ns or pose_revision constraints"
+            )
         keep = np.array([str(oid) in visible_obs_ids for oid in point_observation_ids], dtype=bool)
         if point_pose_revisions is not None:
             if len(point_pose_revisions) != len(ext_pts):
                 raise ValueError("point_pose_revisions must match points_world length")
             keep &= np.array(
                 [
-                    (str(oid) in obs_revs) and (int(pr) <= obs_revs[str(oid)])
+                    (str(oid) in obs_revs) and (int(pr) == obs_revs[str(oid)])
                     for oid, pr in zip(point_observation_ids, point_pose_revisions)
                 ],
                 dtype=bool,
@@ -2389,6 +2408,28 @@ def export_colmap_dataset(
 
     occ_mesh_obj: TriangleMesh | None = None
     if isinstance(occlusion_mesh, DerivedMeshScene):
+        if as_of_ns is not None and (
+            occlusion_mesh.as_of_ns is None or int(occlusion_mesh.as_of_ns) > int(as_of_ns)
+        ):
+            raise ValueError(
+                f"occlusion_mesh as_of_ns={occlusion_mesh.as_of_ns} exceeds export cutoff as_of_ns={as_of_ns}"
+            )
+        if pose_revision is not None and (
+            occlusion_mesh.pose_revision_cap is None
+            or int(occlusion_mesh.pose_revision_cap) > int(pose_revision)
+        ):
+            raise ValueError(
+                f"occlusion_mesh pose_revision_cap={occlusion_mesh.pose_revision_cap} exceeds export cap {pose_revision}"
+            )
+        for ent in occlusion_mesh.entities:
+            if ent.anchor_observation_id not in visible_obs_ids:
+                raise ValueError(
+                    f"occlusion_mesh entity {ent.entity_id!r} references future anchor {ent.anchor_observation_id!r}"
+                )
+            if ent.anchor_observation_id in obs_revs and ent.pose_revision > obs_revs[ent.anchor_observation_id]:
+                raise ValueError(
+                    f"occlusion_mesh entity {ent.entity_id!r} pose_revision={ent.pose_revision} > resolved {obs_revs[ent.anchor_observation_id]}"
+                )
         occ_mesh_obj = occlusion_mesh.to_combined_world_mesh()
     elif isinstance(occlusion_mesh, TriangleMesh):
         occ_mesh_obj = occlusion_mesh
@@ -2511,6 +2552,7 @@ def export_colmap_dataset(
         "num_points3d": int(len(all_pts)),
         "copied_images_count": copied_images_count,
         "missing_images": missing_images,
+        "skipped_no_rgb": skipped_no_rgb,
         "sparse_dir_rel": "sparse/0",
         "images_dir_rel": "images",
     }

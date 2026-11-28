@@ -14,6 +14,7 @@ from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
 from embodied_navigation.localization_mapping.semantic_mapping import (
     CausalMemoryLedger,
+    DerivedMeshScene,
     DetailPointResidual,
     FreeSpaceRay,
     GravityLockedSurfaceAligner,
@@ -326,9 +327,12 @@ class TestMeshCleanupAndCausalDerivation(unittest.TestCase):
 
         # Verify robotics_zup COLMAP export matches backproject_depth_16bit_to_points
         with tempfile.TemporaryDirectory() as tmp:
+            from PIL import Image
+
             root = Path(tmp)
             depth = np.full((32, 32), 2.5, dtype=np.float32)
             save_depth_16bit_png(root / "dA.png", depth)
+            Image.fromarray(np.full((32, 32, 3), 120, dtype=np.uint8)).save(root / "rgbA.png")
             ledger2 = CausalMemoryLedger()
             ledger2.publish_submap_pose("sm_0", 0, _se3((1.0, 2.0, 0.0), 0.3), published_ns=0)
             ledger2.record_observation(
@@ -337,6 +341,7 @@ class TestMeshCleanupAndCausalDerivation(unittest.TestCase):
                     50,
                     "cam:zup",
                     "sm_0",
+                    rgb_ref="rgbA.png",
                     depth_16bit_png_ref="dA.png",
                     T_submap_obs=_se3((0.0, 0.0, 0.0), 0.0),
                 )
@@ -352,6 +357,7 @@ class TestMeshCleanupAndCausalDerivation(unittest.TestCase):
                 hfov_deg=90.0,
                 camera_height_m=0.88,
                 base_dir=root,
+                copy_images=True,
                 depth_stride=8,
             )
             self.assertEqual(info["num_images"], 1)
@@ -567,6 +573,7 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
                 width=64,
                 height=64,
                 base_dir=root,
+                copy_images=False,
                 depth_stride=16,
             )
             self.assertEqual(c_info["num_images"], 1)
@@ -768,16 +775,26 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
         self.assertEqual(near_ent.semantic_label, "near_chair")
         self.assertIsNone(far_ent.semantic_label)
 
-        # Causal regression & atomic reproject_poses checks
+        # Causal regression, reproject_from_ledger horizon preservation & atomic reproject_poses checks
         with self.assertRaises(ValueError):
             mid_scene.reproject_from_ledger(ledger, as_of_ns=150)
+        # reproject_from_ledger(ledger) with as_of_ns=None must preserve scene.as_of_ns=200 (never pull t=300 pose!)
+        ledger_t = CausalMemoryLedger()
+        ledger_t.publish_submap_pose("sm_A", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
+        ledger_t.publish_submap_pose("sm_A", 1, _se3((5.0, 0.0, 0.0)), published_ns=300)
+        ledger_t.record_observation(ImmutableObservation("o1", 100, "cam:1", "sm_A"))
+        s_horizon = derive_connected_meshes_from_memory(ledger_t, store_single, as_of_ns=200)
+        s_horizon.reproject_from_ledger(ledger_t)
+        self.assertEqual(s_horizon.as_of_ns, 200)
+        self.assertEqual(s_horizon.object_entities()[0].pose_revision, 0)
+
         saved_o1_pose = mid_scene.anchor_poses_world["o1"].copy()
         near_ent.pose_revision = 2
         with self.assertRaises(ValueError):
             mid_scene.reproject_poses({"o1": _se3((9.9, 9.9, 0.0))}, pose_revision=1)
         self.assertTrue(np.allclose(mid_scene.anchor_poses_world["o1"], saved_o1_pose))
 
-        # Multi-submap store baked at rev=1 must be rejected when as_of_ns=200 (pose_revision=None) resolves rev=0
+        # Multi-submap store baked at rev=1: rejected at as_of_ns=200 (sm_B is rev=0), allowed at as_of_ns=300 (sm_A=0, sm_B=1)
         pts_ms, nrm_ms = _sample_box_points((1.3, 0.0, 0.4), (0.6, 0.6, 0.8), step=0.08)
         half = len(pts_ms) // 2
         store_ms = HybridSceneStore.build_from_point_observations(
@@ -791,11 +808,12 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             derive_connected_meshes_from_memory(ledger, store_ms, as_of_ns=200, pose_revision=None)
+        allowed_ms = derive_connected_meshes_from_memory(ledger, store_ms, as_of_ns=300, pose_revision=None)
+        self.assertEqual(len(allowed_ms.object_entities()), 1)
 
-        # 6 & 7: Large 10m plane without 64-div gap + open floor/ceiling & overlapping closed cubes solid IoU
+        # 6 & 7: Large 10m plane without 64-div gap + open floor/ceiling + overlapping & stacked closed cubes solid IoU
         big_v = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]], dtype=np.float64)
         big_f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
-        # Subdivided 10m x 10m plane (10x10 grid = 200 triangles)
         gx, gy = np.meshgrid(np.linspace(0.0, 10.0, 11), np.linspace(0.0, 10.0, 11), indexing="ij")
         sub_v = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
         sub_f_list = []
@@ -820,6 +838,15 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
         iou_open = compute_voxel_iou(open_v, open_f, open_v, open_f, voxel_size_m=0.20)
         self.assertEqual(iou_open.solid_intersection_voxels, iou_open.surface_intersection_voxels)
 
+        # Stacked closed cubes sharing coplanar face at z=1.0 must fill BOTH [0,1] and [1,2]
+        s_bot = _unit_cube_mesh((0.5, 0.5, 0.5), (1.0, 1.0, 1.0))
+        s_top = _unit_cube_mesh((0.5, 0.5, 1.5), (1.0, 1.0, 1.0))
+        st_v = np.vstack([s_bot.vertices, s_top.vertices])
+        st_f = np.vstack([s_bot.faces, s_top.faces + len(s_bot.vertices)])
+        st_ref = _unit_cube_mesh((0.5, 0.5, 1.0), (1.0, 1.0, 2.0))
+        iou_stacked = compute_voxel_iou(st_v, st_f, st_ref.vertices, st_ref.faces, voxel_size_m=0.10)
+        self.assertGreater(iou_stacked.solid_voxel_iou, 0.95)
+
         # Overlapping closed cubes must fill union, NOT XOR-hollow overlap
         c1 = _unit_cube_mesh((0.5, 0.5, 0.5), (1.0, 1.0, 1.0))
         c2 = _unit_cube_mesh((0.8, 0.5, 0.5), (1.0, 1.0, 1.0))
@@ -831,7 +858,7 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
 
         # 8: Camera optical center height offset (body z=0, eye z=0.88) orients horizontal surface at z=0.40 UP (+Z)
         open_surf_v = np.array([[1.0, -0.5, 0.4], [2.0, -0.5, 0.4], [2.0, 0.5, 0.4], [1.0, 0.5, 0.4]], dtype=np.float64)
-        open_surf_f = np.array([[0, 2, 1], [0, 3, 2]], dtype=np.int32)  # initially downward (-Z)
+        open_surf_f = np.array([[0, 2, 1], [0, 3, 2]], dtype=np.int32)
         store_eye = HybridSceneStore(
             objects=[
                 HybridObjectRecord(
@@ -861,7 +888,8 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
         assert tbl_ent is not None
         self.assertGreater(float(tbl_ent.normals_anchor[:, 2].mean()), 0.9)
 
-        # 4 & 9 & 10: COLMAP rejects points_world without obs_ids, filters occluded points, copies images collision-free
+        # 4 & 5 & 9 & 10 (Items 3, 5, 6 in #60): COLMAP causal revisions, hierarchical oid, missing rgb skip,
+        # occlusion_mesh causal guard, and occlusion test without same-pixel Z-buffer masking
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with self.assertRaises(ValueError):
@@ -871,36 +899,115 @@ class TestPbrColmapAndEvaluator(unittest.TestCase):
 
             (root / "cam_front").mkdir(parents=True)
             (root / "cam_left").mkdir(parents=True)
-            Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8)).save(root / "cam_front/001.png")
-            Image.fromarray(np.full((32, 32, 3), 255, dtype=np.uint8)).save(root / "cam_left/001.png")
+            Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8)).save(root / "cam_front/001.png")
+            Image.fromarray(np.full((64, 64, 3), 255, dtype=np.uint8)).save(root / "cam_left/001.png")
             l_col = CausalMemoryLedger()
             l_col.publish_submap_pose("sm_0", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
-            l_col.record_observation(ImmutableObservation("c_front", 10, "f:1", "sm_0", rgb_ref="cam_front/001.png"))
-            l_col.record_observation(ImmutableObservation("c_left", 20, "f:2", "sm_0", rgb_ref="cam_left/001.png"))
+            # Hierarchical oid with '/' + missing image + empty rgb_ref
+            l_col.record_observation(ImmutableObservation("cam/front/001", 10, "f:1", "sm_0", rgb_ref="cam_front/001.png"))
+            l_col.record_observation(ImmutableObservation("cam/left/001", 20, "f:2", "sm_0", rgb_ref="cam_left/001.png"))
+            l_col.record_observation(ImmutableObservation("obs_no_rgb", 25, "f:3", "sm_0", rgb_ref=None))
+            l_col.record_observation(ImmutableObservation("obs_missing_file", 30, "f:4", "sm_0", rgb_ref="does_not_exist.png"))
+
+            # Stale point_pose_revisions rejected under as_of_ns constraint; future occlusion_mesh rejected
+            with self.assertRaises(ValueError):
+                export_colmap_dataset(
+                    l_col, root / "bad_rev", as_of_ns=50, points_world=np.array([[1.0, 0.0, 0.88]]),
+                    point_observation_ids=["cam/front/001"],
+                )
+            future_occ_scene = DerivedMeshScene(
+                entities=[], as_of_ns=500, pose_revision_cap=0, anchor_poses_world={}
+            )
+            with self.assertRaises(ValueError):
+                export_colmap_dataset(
+                    l_col, root / "bad_occ", as_of_ns=50, occlusion_mesh=future_occ_scene
+                )
+
+            # Single far point (no same-pixel near point): occluded when wall_occ present, retained when absent
             wall_occ = _unit_cube_mesh((2.0, 0.0, 0.88), (0.2, 4.0, 2.0))
-            pts_w = np.array([[1.2, 0.0, 0.88], [3.5, 0.0, 0.88]], dtype=np.float64)
-            col_info = export_colmap_dataset(
+            far_pt = np.array([[3.5, 0.0, 0.88]], dtype=np.float64)
+            col_with_wall = export_colmap_dataset(
                 l_col,
-                root / "col_occ",
+                root / "col_with_wall",
+                as_of_ns=50,
+                pose_revision=0,
                 convention="robotics_zup",
                 width=64,
                 height=64,
                 base_dir=root,
                 copy_images=True,
-                points_world=pts_w,
-                point_observation_ids=["c_front", "c_front"],
+                points_world=far_pt,
+                point_observation_ids=["cam/front/001"],
+                point_pose_revisions=[0],
                 occlusion_mesh=wall_occ,
             )
-            self.assertEqual(col_info["copied_images_count"], 2)
-            self.assertTrue((root / "col_occ/images/c_front__001.png").is_file())
-            self.assertTrue((root / "col_occ/images/c_left__001.png").is_file())
-            img_txt = (root / "col_occ/sparse/0/images.txt").read_text(encoding="utf-8").splitlines()
-            data_lines = [ln for ln in img_txt if ln and not ln.startswith("#")]
-            # Point 2 (x=3.5 behind wall at x=2.0) must be occluded and absent from c_front 2D tracks
-            track_tokens = data_lines[1].split()
-            tracked_p3d_ids = {int(track_tokens[k + 2]) for k in range(0, len(track_tokens), 3)}
-            self.assertIn(1, tracked_p3d_ids)
-            self.assertNotIn(2, tracked_p3d_ids)
+            self.assertEqual(col_with_wall["num_images"], 2)
+            self.assertEqual(col_with_wall["copied_images_count"], 2)
+            self.assertEqual(col_with_wall["skipped_no_rgb"], ["obs_no_rgb"])
+            self.assertEqual(col_with_wall["missing_images"], ["obs_missing_file"])
+            self.assertTrue((root / "col_with_wall/images/cam_front_001__001.png").is_file())
+            self.assertTrue((root / "col_with_wall/images/cam_left_001__001.png").is_file())
+            img_wall_lines = [
+                ln for ln in (root / "col_with_wall/sparse/0/images.txt").read_text(encoding="utf-8").splitlines()
+                if not ln.startswith("#")
+            ]
+            self.assertEqual(len(img_wall_lines), 4)
+            self.assertEqual(img_wall_lines[1].strip(), "")
+
+            export_colmap_dataset(
+                l_col,
+                root / "col_no_wall",
+                as_of_ns=50,
+                pose_revision=0,
+                convention="robotics_zup",
+                width=64,
+                height=64,
+                base_dir=root,
+                copy_images=True,
+                points_world=far_pt,
+                point_observation_ids=["cam/front/001"],
+                point_pose_revisions=[0],
+                occlusion_mesh=None,
+            )
+            img_nowall_lines = [
+                ln for ln in (root / "col_no_wall/sparse/0/images.txt").read_text(encoding="utf-8").splitlines()
+                if not ln.startswith("#")
+            ]
+            self.assertIn(" 1", img_nowall_lines[1])
+
+            # 64x64 depth-map occlusion check (matching 64x64 camera)
+            save_depth_16bit_png(root / "d64.png", np.full((64, 64), 1.5, dtype=np.float32))
+            l_dep = CausalMemoryLedger()
+            l_dep.publish_submap_pose("sm_0", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
+            l_dep.record_observation(
+                ImmutableObservation(
+                    "d_obs", 10, "f:1", "sm_0", rgb_ref="cam_front/001.png", depth_16bit_png_ref="d64.png"
+                )
+            )
+            export_colmap_dataset(
+                l_dep,
+                root / "col_depth_occ",
+                as_of_ns=50,
+                pose_revision=0,
+                convention="robotics_zup",
+                width=64,
+                height=64,
+                base_dir=root,
+                copy_images=True,
+                points_world=far_pt,
+                point_observation_ids=["d_obs"],
+                point_pose_revisions=[0],
+            )
+            img_docc = [
+                ln for ln in (root / "col_depth_occ/sparse/0/images.txt").read_text(encoding="utf-8").splitlines()
+                if not ln.startswith("#")
+            ]
+            # Depth is 1.5 m (64 backprojected foreground points 1..64) -> far_pt (ID=65 at 3.5 m) must be occluded!
+            self.assertEqual(len(img_docc), 2)
+            docc_tokens = img_docc[1].split()
+            docc_p3d_ids = {int(docc_tokens[k + 2]) for k in range(0, len(docc_tokens), 3)}
+            self.assertIn(1, docc_p3d_ids)
+            self.assertNotIn(65, docc_p3d_ids)
 
 
 if __name__ == "__main__":

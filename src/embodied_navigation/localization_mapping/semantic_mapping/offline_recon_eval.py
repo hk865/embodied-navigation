@@ -364,7 +364,7 @@ def _solid_voxels_from_mesh(
     voxel_size_m: float,
     surface_voxels: set[tuple[int, int, int]],
 ) -> set[tuple[int, int, int]]:
-    """Fill closed connected components independently via Z-column parity (open surfaces stay surface-only)."""
+    """Fill closed connected components via signed Z-winding intervals (handles stacked/overlapping solids)."""
     v, f = _validate_mesh_arrays(vertices, faces)
     if len(f) == 0 or not surface_voxels:
         return set(surface_voxels)
@@ -405,7 +405,6 @@ def _solid_voxels_from_mesh(
     solid = set(surface_voxels)
 
     for comp_fis in comps.values():
-        # Check if this component is closed (no boundary edges)
         comp_edge_counts: dict[tuple[int, int], int] = {}
         for fi in comp_fis:
             i0, i1, i2 = int(f_weld[fi, 0]), int(f_weld[fi, 1]), int(f_weld[fi, 2])
@@ -420,6 +419,11 @@ def _solid_voxels_from_mesh(
         v0 = v[cf[:, 0]]
         v1 = v[cf[:, 1]]
         v2 = v[cf[:, 2]]
+        # Component signed volume determines whether face winding is outward (+1) or inverted (-1)
+        c_mean = v0.mean(axis=0)
+        vol6 = float(np.sum(np.einsum("ij,ij->i", v0 - c_mean, np.cross(v1 - c_mean, v2 - c_mean))))
+        orient_sign = -1 if vol6 < -1e-10 else 1
+
         tri_xmin = np.minimum(v0[:, 0], np.minimum(v1[:, 0], v2[:, 0]))
         tri_xmax = np.maximum(v0[:, 0], np.maximum(v1[:, 0], v2[:, 0]))
         tri_ymin = np.minimum(v0[:, 1], np.minimum(v1[:, 1], v2[:, 1]))
@@ -445,6 +449,7 @@ def _solid_voxels_from_mesh(
                 p2 = v2[cand]
                 e0x, e0y = p1[:, 0] - p0[:, 0], p1[:, 1] - p0[:, 1]
                 e1x, e1y = p2[:, 0] - p0[:, 0], p2[:, 1] - p0[:, 1]
+                # 2D determinant equals outward face normal Z-component: (e0 x e1)_z
                 det = e0x * e1y - e0y * e1x
                 ok = np.abs(det) > 1e-12
                 if not np.any(ok):
@@ -463,23 +468,36 @@ def _solid_voxels_from_mesh(
                     + u[inside] * p1[inside, 2]
                     + w[inside] * p2[inside, 2]
                 )
-                z_hits = np.sort(z_hits)
-                dedup_z: list[float] = []
-                for zh in z_hits.tolist():
-                    if not dedup_z or abs(zh - dedup_z[-1]) > 1e-6:
-                        dedup_z.append(zh)
-                if len(dedup_z) < 2:
+                det_hits = det[inside] * float(orient_sign)
+                order = np.argsort(z_hits)
+                z_sorted = z_hits[order].tolist()
+                det_sorted = det_hits[order].tolist()
+
+                # Keep both +Z and -Z crossings at coplanar shared interfaces, while deduplicating same-sign edge splits
+                events: list[tuple[float, int]] = []
+                for zv, dv in zip(z_sorted, det_sorted):
+                    # Outward normal -Z (dv < 0) enters solid (+1 winding); +Z (dv > 0) exits solid (-1 winding)
+                    delta_w = 1 if dv < 0.0 else -1
+                    if any(abs(zv - ez) <= 1e-6 and ed == delta_w for ez, ed in events):
+                        continue
+                    events.append((zv, delta_w))
+
+                if len(events) < 2:
                     continue
-                n_pairs = len(dedup_z) // 2
-                for k in range(n_pairs):
-                    z_lo = dedup_z[2 * k]
-                    z_hi = dedup_z[2 * k + 1]
-                    iz_lo = int(math.floor(z_lo / vm))
-                    iz_hi = int(math.floor(z_hi / vm))
-                    for iz in range(iz_lo, iz_hi + 1):
-                        zc = (float(iz) + 0.5) * vm
-                        if z_lo <= zc <= z_hi:
-                            solid.add((ix, iy, iz))
+                winding = 0
+                for idx_e in range(len(events) - 1):
+                    winding += events[idx_e][1]
+                    if winding > 0:
+                        z_lo = events[idx_e][0]
+                        z_hi = events[idx_e + 1][0]
+                        if z_hi <= z_lo + 1e-7:
+                            continue
+                        iz_lo = int(math.floor(z_lo / vm))
+                        iz_hi = int(math.floor(z_hi / vm))
+                        for iz in range(iz_lo, iz_hi + 1):
+                            zc = (float(iz) + 0.5) * vm
+                            if z_lo <= zc <= z_hi:
+                                solid.add((ix, iy, iz))
     return solid
 
 
