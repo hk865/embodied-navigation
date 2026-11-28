@@ -454,6 +454,21 @@ class FourDEmbodiedLoop:
             self._publish_submap_if_new(
                 ledger, step_input.submap_id, int(step_input.pose_revision), T_id, step_ns
             )
+        # Activate any previously buffered ledger submap revisions whose published_ns has now matured.
+        if ledger is not None:
+            for sid, revs in getattr(ledger, "_submap_revisions", {}).items():
+                best = None
+                for srev in revs:
+                    if int(srev.published_ns) <= step_ns and int(srev.pose_revision) <= int(step_input.pose_revision):
+                        if best is None or int(srev.pose_revision) >= int(best.pose_revision):
+                            best = srev
+                if best is not None and int(best.pose_revision) > self._submap_pose_revs.get(sid, -1):
+                    T_act = np.asarray(best.T_world_submap, dtype=np.float64).reshape(4, 4).copy()
+                    self._submap_poses[sid] = T_act
+                    self._submap_pose_revs[sid] = int(best.pose_revision)
+                    if causal_submap_poses is None:
+                        causal_submap_poses = {}
+                    causal_submap_poses[sid] = (int(best.pose_revision), T_act, int(best.published_ns))
         return causal_submap_poses or None
 
     def _reconcile_active_waypoint_from_obs(self, obs_mb: Mapping[str, Any] | None) -> None:

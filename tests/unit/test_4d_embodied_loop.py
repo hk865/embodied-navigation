@@ -558,6 +558,21 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                 self.assertEqual(r_future.pose_revision, 0)
                 self.assertAlmostEqual(r_future.active_goal_xyz_m[0], 4.0, places=5)
                 self.assertTrue(np.allclose(loop._submap_poses["submap:0"], np.eye(4)))
+
+                # Once step_time_s reaches published_ns=3s WITHOUT re-passing submap_poses,
+                # the buffered revision in ledger must auto-activate!
+                r_matured = loop.step(
+                    FourDLoopStepInput(
+                        step_time_s=3.0,
+                        pose_revision=1,
+                        T_world_body=pose_from_xyz_yaw([1.8, 0.0, 0.0], 0.0),
+                        submap_id="submap:0",
+                    )
+                )
+                self.assertEqual(r_matured.pose_revision, 1)
+                self.assertAlmostEqual(r_matured.active_goal_xyz_m[0], 5.5, places=5)
+                self.assertTrue(np.allclose(loop._submap_poses["submap:0"], T_future))
+                self.assertEqual(r_matured.loop_gate_decision.decision, "continue")
             finally:
                 loop.close()
 
