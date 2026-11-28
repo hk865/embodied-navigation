@@ -125,6 +125,7 @@ class AppearanceEntry:
     source_label: str = ""
     crop_id: str = ""
     entity_learned_ns: int = 0
+    binding_history: tuple[tuple[int, str], ...] = ()
 
 
 class AppearanceMatrixIndex:
@@ -165,6 +166,7 @@ class AppearanceMatrixIndex:
         source_label: str = "",
         crop_id: str = "",
         entity_learned_ns: int = 0,
+        binding_history: Sequence[tuple[int, str]] = (),
         contains_world_coords: bool = False,
     ) -> bool:
         """Registers an appearance vector. Returns True if newly added."""
@@ -185,6 +187,10 @@ class AppearanceMatrixIndex:
                 f"Appearance dimension mismatch: expected {self._matrix_dim}, got {normed.size}"
             )
 
+        hist_tuple = tuple(sorted((int(ts), str(eid)) for ts, eid in binding_history))
+        if not hist_tuple and entity_id:
+            hist_tuple = ((int(entity_learned_ns or produced_ns), str(entity_id)),)
+
         entry = AppearanceEntry(
             appearance_key=appearance_key,
             observation_id=observation_id,
@@ -196,6 +202,7 @@ class AppearanceMatrixIndex:
             source_label=source_label,
             crop_id=crop_id,
             entity_learned_ns=int(entity_learned_ns),
+            binding_history=hist_tuple,
         )
         self._entries[appearance_key] = entry
         self._ordered_keys.append(appearance_key)
@@ -217,64 +224,61 @@ class AppearanceMatrixIndex:
         """Incrementally indexes & re-binds appearance vectors without recompute."""
         added = 0
         rebound = 0
-        # Query causal prefix from ledger so future vectors are never ingested prematurely.
         prefix = ledger.query_prefix(as_of_ns=as_of_ns)
-        obs_instances: dict[str, set[str]] = {}
-        obs_instance_ns: dict[tuple[str, str], int] = {}
-        app_map: dict[str, str] = {}
-        app_link_ns: dict[str, int] = {}
-        crop_map: dict[tuple[str, str], str] = {}
-        crop_link_ns: dict[tuple[str, str], int] = {}
+        obs_events: dict[str, list[tuple[int, str]]] = {}
+        app_events: dict[str, list[tuple[int, str]]] = {}
+        crop_events: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
         for inst in prefix.get("instances", ()):
             if isinstance(inst, InstanceObservationLink):
                 inst_nid = f"inst:{inst.instance_id}"
-                obs_instances.setdefault(inst.observation_id, set()).add(inst_nid)
-                obs_instance_ns[(inst.observation_id, inst_nid)] = max(
-                    obs_instance_ns.get((inst.observation_id, inst_nid), 0),
-                    int(inst.learned_ns),
-                )
+                l_ns = int(inst.learned_ns)
+                obs_events.setdefault(inst.observation_id, []).append((l_ns, inst_nid))
                 if inst.appearance_key:
-                    app_map[inst.appearance_key] = inst_nid
-                    app_link_ns[inst.appearance_key] = max(
-                        app_link_ns.get(inst.appearance_key, 0), int(inst.learned_ns)
-                    )
+                    app_events.setdefault(inst.appearance_key, []).append((l_ns, inst_nid))
             elif isinstance(inst, dict):
                 iid = str(inst.get("instance_id", ""))
                 if not iid:
                     continue
                 inst_nid = f"inst:{iid}"
-                for oid in inst.get("observation_ids", ()):
-                    obs_instances.setdefault(str(oid), set()).add(inst_nid)
                 for h in inst.get("history", ()):
                     h_oid = str(h.get("observation_id", ""))
                     h_ns = int(h.get("learned_ns", 0))
-                    obs_instance_ns[(h_oid, inst_nid)] = max(
-                        obs_instance_ns.get((h_oid, inst_nid), 0), h_ns
-                    )
+                    obs_events.setdefault(h_oid, []).append((h_ns, inst_nid))
                     h_app = h.get("appearance_key")
                     if h_app:
                         h_app_s = str(h_app)
-                        app_map[h_app_s] = inst_nid
-                        app_link_ns[h_app_s] = max(app_link_ns.get(h_app_s, 0), h_ns)
+                        app_events.setdefault(h_app_s, []).append((h_ns, inst_nid))
                         if "::" in h_app_s:
                             _, c_id = h_app_s.split("::", 1)
-                            crop_map[(h_oid, c_id)] = inst_nid
-                            crop_link_ns[(h_oid, c_id)] = max(
-                                crop_link_ns.get((h_oid, c_id), 0), h_ns
-                            )
+                            crop_events.setdefault((h_oid, c_id), []).append((h_ns, inst_nid))
 
-        # Unambiguous fallback: only bind observation -> entity when obs has 1 instance.
-        obs_to_instance: dict[str, str] = {
-            oid: next(iter(eids))
-            for oid, eids in obs_instances.items()
-            if len(eids) == 1
-        }
-        if entity_by_observation:
-            obs_to_instance.update(entity_by_observation)
-        if entity_by_appearance_key:
-            app_map.update(entity_by_appearance_key)
-        if entity_by_crop:
-            crop_map.update(entity_by_crop)
+        # Construct causal transition timeline for whole-frame fallback:
+        # [ts_first -> inst_A], and if a second instance arrives at ts_multi -> "".
+        obs_timelines: dict[str, tuple[tuple[int, str], ...]] = {}
+        for oid, evs in obs_events.items():
+            evs_sorted = sorted(evs, key=lambda x: (x[0], x[1]))
+            seen_insts: set[str] = set()
+            tl: list[tuple[int, str]] = []
+            for ts, inst_nid in evs_sorted:
+                prev_cnt = len(seen_insts)
+                seen_insts.add(inst_nid)
+                if prev_cnt == 0 and len(seen_insts) == 1:
+                    tl.append((ts, inst_nid))
+                elif prev_cnt == 1 and len(seen_insts) >= 2:
+                    tl.append((ts, ""))
+                    break
+            obs_timelines[oid] = tuple(tl)
+
+        def _compact_timeline(evs: list[tuple[int, str]]) -> tuple[tuple[int, str], ...]:
+            tl: list[tuple[int, str]] = []
+            for ts, eid in sorted(evs, key=lambda x: (x[0], x[1])):
+                if not tl or tl[-1][1] != eid:
+                    tl.append((ts, eid))
+            return tuple(tl)
+
+        app_timelines = {k: _compact_timeline(v) for k, v in app_events.items()}
+        crop_timelines = {k: _compact_timeline(v) for k, v in crop_events.items()}
 
         for app_key in prefix.get("appearance_keys", ()):
             rec = ledger._appearance_index.get(app_key)
@@ -282,26 +286,30 @@ class AppearanceMatrixIndex:
                 continue
             if as_of_ns is not None and int(rec.produced_ns) > int(as_of_ns):
                 continue
-            resolved_entity = ""
-            resolved_link_ns = 0
-            if rec.appearance_key in app_map:
-                resolved_entity = app_map[rec.appearance_key]
-                resolved_link_ns = app_link_ns.get(rec.appearance_key, 0)
-            elif rec.crop_id and (rec.observation_id, rec.crop_id) in crop_map:
-                resolved_entity = crop_map[(rec.observation_id, rec.crop_id)]
-                resolved_link_ns = crop_link_ns.get((rec.observation_id, rec.crop_id), 0)
-            elif rec.observation_id in obs_to_instance:
-                resolved_entity = obs_to_instance[rec.observation_id]
-                resolved_link_ns = obs_instance_ns.get(
-                    (rec.observation_id, resolved_entity), 0
-                )
+
+            if rec.appearance_key in app_timelines:
+                tl = app_timelines[rec.appearance_key]
+            elif rec.crop_id and (rec.observation_id, rec.crop_id) in crop_timelines:
+                tl = crop_timelines[(rec.observation_id, rec.crop_id)]
+            elif entity_by_appearance_key and rec.appearance_key in entity_by_appearance_key:
+                tl = ((int(rec.produced_ns), entity_by_appearance_key[rec.appearance_key]),)
+            elif entity_by_crop and rec.crop_id and (rec.observation_id, rec.crop_id) in entity_by_crop:
+                tl = ((int(rec.produced_ns), entity_by_crop[(rec.observation_id, rec.crop_id)]),)
+            elif rec.observation_id in obs_timelines:
+                tl = obs_timelines[rec.observation_id]
+            elif entity_by_observation and rec.observation_id in entity_by_observation:
+                tl = ((int(rec.produced_ns), entity_by_observation[rec.observation_id]),)
+            else:
+                tl = ()
+
+            resolved_entity, resolved_link_ns = (tl[-1][1], tl[-1][0]) if tl else ("", 0)
 
             existing = self._entries.get(app_key)
             if existing is not None:
-                # Re-bind (or clear back to "" on multi-instance disambiguation) without recomputing vector.
                 if (
                     existing.entity_id != resolved_entity
                     or existing.entity_learned_ns != resolved_link_ns
+                    or existing.binding_history != tl
                 ):
                     if existing.entity_id and existing.entity_id in self._entity_to_keys:
                         keys_list = self._entity_to_keys[existing.entity_id]
@@ -318,6 +326,7 @@ class AppearanceMatrixIndex:
                         source_label=existing.source_label,
                         crop_id=existing.crop_id,
                         entity_learned_ns=int(resolved_link_ns),
+                        binding_history=tl,
                     )
                     if resolved_entity:
                         ent_keys = self._entity_to_keys.setdefault(resolved_entity, [])
@@ -337,6 +346,7 @@ class AppearanceMatrixIndex:
                 source_label=rec.source_label,
                 crop_id=rec.crop_id,
                 entity_learned_ns=resolved_link_ns,
+                binding_history=tl,
             ):
                 added += 1
         self.last_rebound_count = rebound
@@ -351,15 +361,57 @@ class AppearanceMatrixIndex:
         return self._matrix_cache
 
     @staticmethod
-    def entity_id_at(
+    def entity_binding_at(
         entry: AppearanceEntry, as_of_ns: int | None = None
-    ) -> str:
-        """Returns entity_id visible at ``as_of_ns`` ("" if link occurred later)."""
+    ) -> tuple[str, int]:
+        """Returns ``(entity_id, binding_learned_ns)`` visible at ``as_of_ns``."""
+        if entry.binding_history:
+            chosen: tuple[int, str] | None = None
+            for ts, eid in entry.binding_history:
+                if as_of_ns is not None and int(ts) > int(as_of_ns):
+                    break
+                chosen = (int(ts), eid)
+            if chosen is None:
+                return "", 0
+            return chosen[1], chosen[0]
         if not entry.entity_id:
-            return ""
+            return "", 0
         if as_of_ns is not None and int(entry.entity_learned_ns) > int(as_of_ns):
-            return ""
-        return entry.entity_id
+            return "", 0
+        return entry.entity_id, int(entry.entity_learned_ns)
+
+    @classmethod
+    def entity_id_at(
+        cls, entry: AppearanceEntry, as_of_ns: int | None = None
+    ) -> str:
+        """Returns entity_id visible at ``as_of_ns`` ("" if unbound or cleared)."""
+        return cls.entity_binding_at(entry, as_of_ns)[0]
+
+    @classmethod
+    def sanitized_entry_at(
+        cls, entry: AppearanceEntry, as_of_ns: int | None = None
+    ) -> AppearanceEntry:
+        """Returns entry view whose entity_id respects ``as_of_ns`` (reusing ``vector``)."""
+        if as_of_ns is None:
+            return entry
+        eid, l_ns = cls.entity_binding_at(entry, as_of_ns)
+        if eid == entry.entity_id and l_ns == entry.entity_learned_ns:
+            return entry
+        return AppearanceEntry(
+            appearance_key=entry.appearance_key,
+            observation_id=entry.observation_id,
+            frame_id=entry.frame_id,
+            feature_model_ver=entry.feature_model_ver,
+            produced_ns=entry.produced_ns,
+            vector=entry.vector,
+            entity_id=eid,
+            source_label=entry.source_label,
+            crop_id=entry.crop_id,
+            entity_learned_ns=int(l_ns),
+            binding_history=tuple(
+                (ts, e) for ts, e in entry.binding_history if int(ts) <= int(as_of_ns)
+            ),
+        )
 
     def search(
         self,
@@ -394,11 +446,10 @@ class AppearanceMatrixIndex:
                 and entry.observation_id not in allowed_observation_ids
             ):
                 continue
-            if allowed_entity_ids is not None:
-                eff_eid = self.entity_id_at(entry, as_of_ns)
-                if eff_eid not in allowed_entity_ids:
-                    continue
-            hits.append((entry, float(scores[idx])))
+            view = self.sanitized_entry_at(entry, as_of_ns)
+            if allowed_entity_ids is not None and view.entity_id not in allowed_entity_ids:
+                continue
+            hits.append((view, float(scores[idx])))
 
         hits.sort(key=lambda item: (-item[1], item[0].produced_ns, item[0].appearance_key))
         return hits[: int(top_k)]
@@ -603,17 +654,23 @@ class SubmapLocalVoxelIndex:
             self.rigid_loop_update_count += 1
 
         reprojected = 0
+        fallback_pub_ns = int(published_ns) if published_ns is not None else 0
         if non_rigid_local_updates:
             for entity_id, upd in non_rigid_local_updates.items():
                 if len(upd) >= 3:
                     submap_id, p_submap_new, upd_ns = upd[0], upd[1], int(upd[2])
                 else:
                     submap_id, p_submap_new = upd[0], upd[1]
-                    upd_ns = submap_pub_ns.get(submap_id, 0)
+                    upd_ns = submap_pub_ns.get(submap_id, fallback_pub_ns)
                 prev = self._entities.get(entity_id)
                 if prev is None:
                     continue
-                rev = int(submap_poses.get(submap_id, (prev.pose_revision, np.eye(4)))[0])
+                if submap_id in submap_poses:
+                    rev = int(submap_poses[submap_id][0])
+                elif submap_id in self._submap_poses:
+                    rev = int(self._submap_poses[submap_id][0])
+                else:
+                    rev = int(prev.pose_revision)
                 eff_ns = max(prev.learned_ns, upd_ns)
                 self.upsert_entity(
                     entity_id=entity_id,
@@ -643,9 +700,7 @@ class SubmapLocalVoxelIndex:
             st.submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
         )
         if T_ws is None:
-            if self._submap_pose_history.get(st.submap_id):
-                return None
-            return st.p_submap.copy()
+            return None
         return _transform_point(T_ws, st.p_submap)
 
     def query_radius(
@@ -670,9 +725,7 @@ class SubmapLocalVoxelIndex:
                 submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
             )
             if T_ws is None:
-                if self._submap_pose_history.get(submap_id):
-                    continue
-                T_ws = np.eye(4, dtype=np.float64)
+                continue
             q_local = _inverse_transform_point(T_ws, q_world)
             cx, cy, cz = self._quantize(q_local)
             max_ent_r = self._submap_max_radius.get(submap_id, 0.35)
@@ -1271,16 +1324,26 @@ class SpatioTemporalMemoryGraph:
             int(src_pub_ns),
             int(dst_pub_ns),
         )
+        if edge.distance_gated:
+            if (
+                edge.edge_kind != EDGE_TOPO_ADJACENCY
+                or src_xyz is None
+                or dst_xyz is None
+            ):
+                return False, ev_ns
+            limit = float(
+                max_topo_distance_m
+                if max_topo_distance_m is not None
+                else self._max_topo_distance_m
+            )
+            return float(np.linalg.norm(src_xyz - dst_xyz)) <= limit, ev_ns
         if edge.edge_kind == EDGE_TOPO_ADJACENCY and src_xyz is not None and dst_xyz is not None:
             limit = float(
                 max_topo_distance_m
                 if max_topo_distance_m is not None
                 else self._max_topo_distance_m
             )
-            ok = bool(
-                (edge.valid or edge.distance_gated)
-                and (float(np.linalg.norm(src_xyz - dst_xyz)) <= limit)
-            )
+            ok = bool(edge.valid and (float(np.linalg.norm(src_xyz - dst_xyz)) <= limit))
             return ok, ev_ns
         return bool(edge.valid), ev_ns
 
@@ -2178,86 +2241,57 @@ class TreeGraphRetriever:
                     continue
                 obs_dst = f"obs:{ej.observation_id}"
                 w = min(1.0, max(0.0, sim))
-                obs_learned = max(ei.produced_ns, ej.produced_ns)
-                obs_edge_id = f"app:obs:{ei.appearance_key}<->{ej.appearance_key}"
-                inst_edge_id = f"app:inst:{ei.appearance_key}<->{ej.appearance_key}"
+                t0 = max(ei.produced_ns, ej.produced_ns)
 
-                # 1. Preserve immutable observation-level cross-view edge history.
-                if (
-                    obs_src in self.graph._nodes
-                    and obs_dst in self.graph._nodes
-                    and obs_edge_id not in self.graph._edges
-                ):
-                    self.graph.add_edge(
-                        GraphEdge(
-                            edge_id=obs_edge_id,
-                            src_id=obs_src,
-                            dst_id=obs_dst,
-                            edge_kind=EDGE_APPEARANCE_CROSS_VIEW,
-                            weight=w,
-                            learned_ns=obs_learned,
-                            pose_revision=0,
-                        ),
-                        bidirectional=True,
-                    )
+                # Collect monotonic change-point timestamps >= t0 across both entries'
+                # binding histories so every causal interval [t_k, t_{k+1}) is immutable.
+                cps: set[int] = {t0}
+                for ts, _ in ei.binding_history:
+                    if as_of_ns is None or int(ts) <= int(as_of_ns):
+                        if int(ts) >= t0:
+                            cps.add(int(ts))
+                for ts, _ in ej.binding_history:
+                    if as_of_ns is None or int(ts) <= int(as_of_ns):
+                        if int(ts) >= t0:
+                            cps.add(int(ts))
+                sorted_cps = sorted(cps)
 
-                # 2. Separate versioned instance cross-view edge once both sides are bound
-                #    (so history before entity_learned_ns retains obs<->obs and never disappears).
-                ent_i = self.appearance_index.entity_id_at(ei, as_of_ns)
-                ent_j = self.appearance_index.entity_id_at(ej, as_of_ns)
-                if (
-                    ent_i
-                    and ent_j
-                    and ent_i != ent_j
-                    and ent_i in self.graph._nodes
-                    and ent_j in self.graph._nodes
-                ):
-                    inst_learned = max(
-                        obs_learned, ei.entity_learned_ns, ej.entity_learned_ns
+                for idx_cp, t_k in enumerate(sorted_cps):
+                    ent_i = self.appearance_index.entity_id_at(ei, t_k)
+                    ent_j = self.appearance_index.entity_id_at(ej, t_k)
+                    src_k = ent_i if ent_i else obs_src
+                    dst_k = ent_j if ent_j else obs_dst
+                    next_cp = (
+                        sorted_cps[idx_cp + 1] if idx_cp + 1 < len(sorted_cps) else None
                     )
-                    existing_inst = self.graph._edges.get(inst_edge_id)
+                    seg_edge_id = f"app:seg:{t_k}:{ei.appearance_key}<->{ej.appearance_key}"
                     if (
-                        existing_inst is None
-                        or existing_inst.src_id != ent_i
-                        or existing_inst.dst_id != ent_j
-                        or existing_inst.learned_ns != inst_learned
-                        or existing_inst.stale
+                        src_k != dst_k
+                        and src_k in self.graph._nodes
+                        and dst_k in self.graph._nodes
                     ):
-                        self.graph.add_edge(
-                            GraphEdge(
-                                edge_id=inst_edge_id,
-                                src_id=ent_i,
-                                dst_id=ent_j,
-                                edge_kind=EDGE_APPEARANCE_CROSS_VIEW,
-                                weight=w,
-                                learned_ns=inst_learned,
-                                pose_revision=0,
-                            ),
-                            bidirectional=True,
-                        )
-                    # Retire obs-level proxy ONLY from inst_learned forward, preserving t < inst_learned.
-                    self.graph.mark_edge_stale(obs_edge_id, stale_since_ns=inst_learned)
-                else:
-                    # If an earlier binding was cleared (e.g. obs became multi-instance) or merged
-                    # onto the same instance, deactivate obsolete app:inst edge cleanly.
-                    if inst_edge_id in self.graph._edges:
-                        retire_ns = max(
-                            obs_learned, ei.entity_learned_ns, ej.entity_learned_ns
-                        )
-                        self.graph.mark_edge_stale(inst_edge_id, stale_since_ns=retire_ns)
-                    if obs_edge_id in self.graph._edges and ent_i == ent_j and ent_i:
-                        # Same instance across two views: retire obs proxy from merge time onward.
-                        merge_ns = max(
-                            obs_learned, ei.entity_learned_ns, ej.entity_learned_ns
-                        )
-                        self.graph.mark_edge_stale(obs_edge_id, stale_since_ns=merge_ns)
-                    elif obs_edge_id in self.graph._edges and (not ent_i or not ent_j):
-                        # Restored from cleared ambiguous entity -> keep obs edge active.
-                        for eid_k in (obs_edge_id, f"{obs_edge_id}::rev"):
-                            e_ref = self.graph._edges.get(eid_k)
-                            if e_ref is not None:
-                                e_ref.stale = False
-                                e_ref.stale_since_ns = None
+                        existing_seg = self.graph._edges.get(seg_edge_id)
+                        if (
+                            existing_seg is None
+                            or existing_seg.src_id != src_k
+                            or existing_seg.dst_id != dst_k
+                        ):
+                            self.graph.add_edge(
+                                GraphEdge(
+                                    edge_id=seg_edge_id,
+                                    src_id=src_k,
+                                    dst_id=dst_k,
+                                    edge_kind=EDGE_APPEARANCE_CROSS_VIEW,
+                                    weight=w,
+                                    learned_ns=t_k,
+                                    pose_revision=0,
+                                    stale=next_cp is not None,
+                                    stale_since_ns=next_cp,
+                                ),
+                                bidirectional=True,
+                            )
+                        elif next_cp is not None:
+                            self.graph.mark_edge_stale(seg_edge_id, stale_since_ns=next_cp)
 
     def retrieve(
         self,

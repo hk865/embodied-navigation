@@ -1164,8 +1164,17 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         app_edges = retriever.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
         self.assertTrue(any(e.src_id == "inst:cup_k" and e.dst_id == "inst:cup_o" and e.learned_ns == 610 for e in app_edges))
 
-        # #39 Fix 1 & 2: Retro query at as_of_ns=250 does NOT attribute visual hit to inst:cup_k (bound at 600),
-        # and still traverses the immutable obs:obs_kit <-> obs:obs_off cross-view edge (learned_ns=220)!
+        # #39 + #44 Fix 1, 2 & 7:
+        # - Direct search(as_of_ns=250) sanitizes returned entry.entity_id == "" (reusing vector)
+        # - Retro retrieve(as_of_ns=250) routes visual hit to obs:obs_kit & traverses [220, 600) obs<->obs
+        # - Half-bound [600, 610) connects inst:cup_k <-> obs:obs_off in 1 hop (max_hops=1)!
+        direct_early = retriever.appearance_index.search((1.0, 0.0, 0.0), as_of_ns=250)
+        self.assertTrue(len(direct_early) >= 1)
+        for ent_view, _ in direct_early:
+            self.assertEqual(ent_view.entity_id, "")
+            self.assertEqual(ent_view.entity_learned_ns, 0)
+        self.assertIs(direct_early[0][0].vector, prev_vec)
+
         early_app_hits = retriever.appearance_index.search(
             (1.0, 0.0, 0.0), as_of_ns=250, allowed_entity_ids={"inst:cup_k"}
         )
@@ -1177,6 +1186,14 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertIn("obs:obs_kit", early_ids)
         self.assertIn("obs:obs_off", early_ids)
         self.assertNotIn("inst:cup_k", early_ids)
+
+        res_half_bound = retriever.retrieve(
+            "office", query_visual_vec=(1.0, 0.0, 0.0), as_of_ns=605, pose_revision=1, max_hops=1
+        )
+        half_ids = {c.entity_id for c in res_half_bound.candidates}
+        self.assertIn("inst:cup_k", half_ids)
+        self.assertIn("obs:obs_off", half_ids)
+        self.assertNotIn("inst:cup_o", half_ids)
 
         # #39 Fix 7: SceneDelta.pose_revision records actual resolved rev=1 under cap pose_revision=2
         res_s0_cap2 = retriever.retrieve(
@@ -1213,13 +1230,19 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertGreaterEqual(cup_o_deltas[0].learned_ns, 700)
 
     def test_causal_edge_cases_multi_instance_clear_non_rigid_voxel_unpublished_pose_and_cross_submap_diffusion(self) -> None:
-        # 1) #39 Fix 3: single-instance -> multi-instance clears whole-frame entity_id back to ""
+        # 1) #39 Fix 3 + #44 Fix 2 & 3: single-instance (120) -> multi-instance disambiguation (200)
+        #    keeps [120, 200) binding + cross-view edge intact while clearing >=200 back to ""
         ledger = CausalMemoryLedger()
         ledger.publish_submap_pose("s0", 1, _se3_translation(0.0, 0.0, 0.0), published_ns=10)
         ledger.record_observation(ImmutableObservation("o_multi", 100, "1", "s0"))
+        ledger.record_observation(ImmutableObservation("o_other", 105, "2", "s0"))
         ledger.attach_appearance_embedding("o_multi", "1", "siglip_v1", (1.0, 0.0), produced_ns=110)
+        ledger.attach_appearance_embedding("o_other", "2", "siglip_v1", (0.99, 0.1), produced_ns=110)
         ledger.attach_instance_observation(
             InstanceObservationLink("lnk_a", "item_a", "o_multi", "1", 100, 120, (0.5, 0.0, 0.0), (0.2, 0.2, 0.2), "cup", 0.9, "siglip_v1")
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink("lnk_c", "item_c", "o_other", "2", 105, 130, (2.0, 0.0, 0.0), (0.2, 0.2, 0.2), "mug", 0.9, "siglip_v1")
         )
         r = TreeGraphRetriever()
         r.sync_from_sources(ledger, as_of_ns=150, pose_revision=1)
@@ -1232,50 +1255,82 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertEqual(r.appearance_index._entries["o_multi"].entity_id, "")
         self.assertEqual(r.appearance_index._entity_to_keys.get("inst:item_a", []), [])
 
-        # 2) #39 Fix 4: non-rigid voxel loop update keeps old (t=100, rev=1) & new (t=500, rev=2)
+        # Retro query at as_of_ns=150 MUST still see inst:item_a AND traverse inst:item_a <-> inst:item_c!
+        retro_search_150 = r.appearance_index.search((1.0, 0.0), as_of_ns=150, allowed_observation_ids={"o_multi"})
+        self.assertEqual(retro_search_150[0][0].entity_id, "inst:item_a")
+        self.assertEqual(
+            [e for e in r.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW) if r.graph.is_edge_valid_at(e, as_of_ns=150) and e.src_id == "inst:item_a" and e.dst_id == "inst:item_c"].__len__(),
+            1,
+        )
+        self.assertEqual(
+            [e for e in r.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW) if r.graph.is_edge_valid_at(e, as_of_ns=250) and e.src_id == "obs:o_multi" and e.dst_id == "inst:item_c"].__len__(),
+            1,
+        )
+
+        # 2) #39 Fix 4 + #44 Fix 5: non-rigid voxel loop update with empty submap_poses uses published_ns=500
+        #    and preserves both (t=100, rev=1) and (t=500, rev=1)
         vox = SubmapLocalVoxelIndex(voxel_size_m=0.5)
         vox.set_submap_pose("s0", _se3_translation(0.0, 0.0, 0.0), pose_revision=1, published_ns=10)
         vox.upsert_entity(entity_id="deform_x", submap_id="s0", p_submap=(1.0, 0.0, 0.0), learned_ns=100, pose_revision=0)
         vox.on_loop_closure(
-            {"s0": (2, _se3_translation(0.0, 0.0, 0.0), 500)},
+            {},
             non_rigid_local_updates={"deform_x": ("s0", (4.0, 0.0, 0.0))},
+            published_ns=500,
         )
         np.testing.assert_allclose(vox.resolve_world_xyz("deform_x", as_of_ns=200, pose_revision=1), (1.0, 0.0, 0.0), atol=1e-6)
-        np.testing.assert_allclose(vox.resolve_world_xyz("deform_x", as_of_ns=600, pose_revision=2), (4.0, 0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(vox.resolve_world_xyz("deform_x", as_of_ns=600, pose_revision=1), (4.0, 0.0, 0.0), atol=1e-6)
 
-        # 3) #39 Fix 5 & 6: Submap pose not yet published at as_of_ns=200 must NOT leak future world_xyz;
-        #    cross-submap diffusion across edge to rev=2 (pub=700) propagates published_ns=700!
+        # 3) #39 Fix 5 & 6 + #44 Fix 4, 6 & reverse-diffusion hint:
+        #    - Early sync (200) vs late sync (800 -> retro 200) produce identical unpublished behavior (no T_ws=I!)
+        #    - distance_gated=True edge with unpublished endpoint returns is_edge_valid_at == False
+        #    - Reverse diffusion mug_b (sb, pub=700) -> table_a (sa, pub=10) propagates pub=700!
         ledger2 = CausalMemoryLedger()
         ledger2.publish_submap_pose("sa", 1, _se3_translation(0.0, 0.0, 0.0), published_ns=10)
         ledger2.record_observation(ImmutableObservation("oa", 100, "1", "sa", metadata={"room_label": "kitchen"}))
         ledger2.record_observation(ImmutableObservation("ob", 150, "2", "sb", metadata={"room_label": "den"}))
-        # First pose for sb is published MUCH later at t=500, then loop-closed at t=700!
-        ledger2.publish_submap_pose("sb", 1, _se3_translation(20.0, 0.0, 0.0), published_ns=500)
-        ledger2.publish_submap_pose("sb", 2, _se3_translation(2.0, 0.0, 0.0), published_ns=700)
         ledger2.attach_instance_observation(
             InstanceObservationLink("la", "table_a", "oa", "1", 100, 110, (0.0, 0.0, 0.0), (1.0, 1.0, 0.8), "table", 0.9, "siglip_v1")
         )
         ledger2.attach_instance_observation(
             InstanceObservationLink("lb", "mug_b", "ob", "2", 150, 160, (0.5, 0.0, 0.0), (0.2, 0.2, 0.2), "mug", 0.9, "siglip_v1")
         )
+        # Early sync before sb's first pose exists -> voxel query at (0.5, 0, 0) must NOT use T_ws=I for mug_b!
+        r_early = TreeGraphRetriever()
+        r_early.sync_from_sources(ledger2, as_of_ns=200, pose_revision=1)
+        res_early_only = r_early.retrieve("mug", query_world_xyz=(0.5, 0.0, 0.0), region_hints=("den",), as_of_ns=200, pose_revision=1, max_hops=0)
+        mug_early = next(c for c in res_early_only.candidates if c.entity_id == "inst:mug_b")
+        self.assertIsNone(mug_early.world_xyz)
+        self.assertEqual(r_early.voxel_index.query_radius((0.5, 0.0, 0.0), 1.0, as_of_ns=200, allowed_entity_ids={"inst:mug_b"}), [])
+
+        # First pose for sb is published MUCH later at t=500, then loop-closed at t=700!
+        ledger2.publish_submap_pose("sb", 1, _se3_translation(20.0, 0.0, 0.0), published_ns=500)
+        ledger2.publish_submap_pose("sb", 2, _se3_translation(2.0, 0.0, 0.0), published_ns=700)
         r2 = TreeGraphRetriever()
         r2.sync_from_sources(ledger2, as_of_ns=800, pose_revision=2)
-        r2.graph.add_edge(
-            GraphEdge("cross_ab", "inst:table_a", "inst:mug_b", EDGE_TOPO_ADJACENCY, weight=0.9, learned_ns=180, distance_gated=True),
-            bidirectional=True,
-        )
+        cross_edge = GraphEdge("cross_ab", "inst:table_a", "inst:mug_b", EDGE_TOPO_ADJACENCY, weight=0.9, learned_ns=180, distance_gated=True)
+        r2.graph.add_edge(cross_edge, bidirectional=True)
 
-        # At as_of_ns=200, sb pose is NOT yet published -> world_xyz MUST be None (no future pose leak!)
-        res_unpub = r2.retrieve("mug", region_hints=("den",), as_of_ns=200, pose_revision=1, max_hops=0)
+        # distance_gated edge is False at as_of_ns=200 (sb pose unpublished!)
+        self.assertFalse(r2.graph.is_edge_valid_at(cross_edge, as_of_ns=200, pose_revision=1))
+
+        # At as_of_ns=200, sb pose is NOT yet published -> world_xyz MUST be None (identical to early sync!)
+        res_unpub = r2.retrieve("mug", query_world_xyz=(0.5, 0.0, 0.0), region_hints=("den",), as_of_ns=200, pose_revision=1, max_hops=0)
         mug_unpub = next(c for c in res_unpub.candidates if c.entity_id == "inst:mug_b")
         self.assertIsNone(mug_unpub.world_xyz)
 
-        # At as_of_ns=None (rev=2 active), diffusing from table_a across cross_ab to mug_b must carry sb pub=700!
-        res_diff = r2.retrieve("table", region_hints=("kitchen",), as_of_ns=None, max_hops=1, emit_deltas=True)
-        mug_deltas = [d for d in res_diff.emitted_deltas if d.entity_id == "inst:mug_b"]
+        # Forward & reverse diffusion across cross_ab both propagate sb's pub=700 into SceneDelta!
+        res_diff_fwd = r2.retrieve("table", region_hints=("kitchen",), as_of_ns=None, max_hops=1, emit_deltas=True)
+        mug_deltas = [d for d in res_diff_fwd.emitted_deltas if d.entity_id == "inst:mug_b"]
         self.assertEqual(len(mug_deltas), 1)
         self.assertGreaterEqual(mug_deltas[0].learned_ns, 700)
         self.assertEqual(mug_deltas[0].pose_revision, 2)
+
+        # Reverse diffusion: mug_b (sb, pub=700) -> table_a (sa, own pub=10) MUST propagate >= 700 to table_a!
+        res_diff_rev = r2.retrieve("mug", region_hints=("den",), as_of_ns=None, max_hops=1, emit_deltas=True)
+        table_deltas = [d for d in res_diff_rev.emitted_deltas if d.entity_id == "inst:table_a"]
+        self.assertEqual(len(table_deltas), 1)
+        self.assertGreaterEqual(table_deltas[0].learned_ns, 700)
+        self.assertEqual(table_deltas[0].pose_revision, 1)
 
 
 if __name__ == "__main__":
