@@ -2,7 +2,7 @@
 
 本包是纯 CPU 的语义地图与场景图实现：包含两层互补能力——(1) `core.py` 持有静态/动态/未知点层、对象 ID 与可查询对象表；(2) `scene_graph.py` + `backend_adapter.py` 提供以 SLAM 关键帧位姿为锚点的层次化 3D 场景图（楼层、楼梯、房间、门洞、对象），支持回环位姿重投影、显式双图原子同步、流式 `MapStore` 构图与只读查询。本包**不含** ROS、模拟器、检测器、网络或模型加载依赖，导入即用、无副作用。
 
-盘点日期 2026-11-26（分支 `feat/static-memory-streaming`，HEAD `4f81110`）。
+盘点日期 2026-11-28（分支 `feat/memory-hybrid-store-build`）。
 
 ## 模块定位与架构层级
 
@@ -23,17 +23,22 @@
 ```text
 src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── README.md            # 本文件
-├── __init__.py          # 唯一门面：重导出核心、场景图、适配器与调度接口
+├── __init__.py          # 唯一门面：重导出核心、因果底账、混合存储、场景图与评测接口
 ├── core.py              # 点层、对象关联、修订/重投影、SE(3) 校验、快照与原子保存
+├── causal_memory.py     # 不可变 observation_id 因果底账、SE(3) 不变过程链、推理先验与 16-bit 深度 PNG
+├── hybrid_store.py      # 大平面 Mesh 压缩 + 细部点云残差 + 支撑面/骨架元信息 + 首交射线查询
+├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
 ├── scene_graph.py         # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
 ├── hierarchical_memory.py # L0–L3 四层子地图检索、Attempt & Failure Ledger 黑名单与前置 STOP 校验
 ├── object_mesh_memory.py  # 纯 LiDAR Surface Nets 物体网格下界基线（L4 几何对照）
+├── region_memory.py     # 几何连通 + 语义全局区域划分与事件驱动摘要归档
+├── texture_keyframe_selector.py # 表面可见度增量纹理关键帧准入与延迟 Set-Cover 剪枝
 ├── backend_adapter.py     # MapStore 流式/内存构图、RGB 索引容错解析、净空估计与原子双图同步
 ├── query.py               # 只读确定性点层快照过滤与结构化上下文
 └── scheduler.py           # 传感器时钟上的语义准入
 ```
 
-9 个跟踪文件（8 个 `.py` + 本 README）。
+14 个跟踪文件（13 个 `.py` + 本 README）。
 
 ## 逐文件职责
 
@@ -42,6 +47,9 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [README.md](README.md) | 本文件：定位、文件清单、规则、显式同步契约、离线 CLI 与测试。 | — |
 | [__init__.py](__init__.py) | 唯一门面：重导出 `LayeredMap`、`Observation`、`PointMask`、`KeyframeSceneGraph`、`RgbIndexReport`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` 等。 | `from embodied_navigation.localization_mapping.semantic_mapping import KeyframeSceneGraph, ...` |
 | [core.py](core.py) | 点层与对象表：两个 frozen dataclass 与 `LayeredMap`；提供 `validate_rigid_pose` 校验有限刚体 SE(3) 矩阵。 | `Observation`、`PointMask`、`LayeredMap`、`read_snapshot`、`validate_rigid_pose` |
+| [causal_memory.py](causal_memory.py) | 唯一权威因果记忆底账：`ImmutableObservation`、`SubmapPoseRevision`、`EpisodicTrajectoryEdge`（SE(3) 刚体不变步间位移链）、`ReasoningPrior`、`AppearanceRecord`（仅按 `observation_id` 索引，严禁拼世界坐标）、`InstanceObservationLink`（迟到视觉仅归属源 `frame_id`）、严格前缀查询（零未来泄漏）及 16-bit 毫米压缩深度 PNG 编解码。 | `CausalMemoryLedger`、`ImmutableObservation`、`EpisodicTrajectoryEdge`、`ReasoningPrior`、`save_depth_16bit_png`、`load_depth_16bit_png`、`backproject_depth_16bit_to_points` |
+| [hybrid_store.py](hybrid_store.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，支持回环 O(1) 刚性重投影与向量化 Möller–Trumbore 首交查询。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
+| [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
 | [scene_graph.py](scene_graph.py) | 关键帧锚定 3D 场景图：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
 | [hierarchical_memory.py](hierarchical_memory.py) | 四层子地图检索、认知账本与 Zone 覆盖度（2,470 行）：`L0` 全局拓扑 → `L1` 房间/Zone 摘要（默认 `zone_radius_m=3.2` 球距聚类，`close_views >= 2` 标为 `inspected_closeup`，否则 `glimpsed`）→ `L2` 物体与失败黑名单（`map_revision`、`stale`、`epistemic_status=tentative\|confirmed\|refuted`、默认 `fusion_radius_m=0.75` 内抑制 `refuted_labels` 同位置重建、认知改标将 `producer` 改为 `agent_relabeled`）→ `L3` 按需关键帧 RGB；提供 `Attempt & Failure Ledger` 候选过滤与 `verify_stop_claim` 几何/生产者门控（具体拦截范围由调用方传入 `excluded_producers`）。 | `HierarchicalMemoryStore`、`ZoneCoverageMeta`、`AttemptRecord`、`StopVerificationResult`、`update_object_belief`、`record_zone_observation`、`zone_coverage_summary` |
 | [object_mesh_memory.py](object_mesh_memory.py) | 纯 LiDAR Surface Nets 物体级 3D 网格与关键帧锚定空间记忆基线（L4 纯几何下界对照）。 | `build_object_mesh_memory` |
@@ -71,10 +79,18 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 
   CLI 通过 `build_scene_graph_from_map_dir` 流式逐帧提取净空并立即释放点云，显著降低大规模地图的峰值内存；RGB 索引中的坏行号与跳过数会输出至 `stderr`。
 - **点层离线 CLI**：`scripts/reconstruct_dynanav_slam_map.py` 与 `scripts/query_scene_map.py`。
+- **Phase 1 & 2 因果记忆、混合存储与 Tree+Graph 检索模块（ADR-0005）**：
+  - `causal_memory.py`：`CausalMemoryLedger` 统一不可变 `observation_id` 底账、`EpisodicTrajectoryEdge`（SE(3) 刚体不变过程链）、`ReasoningPrior`（推理先验）与版本化 `(submap_id, pose_revision)` 位姿修订。
+  - `hybrid_store.py`：`HybridSceneStore` 大平面 Mesh 压缩 + 细部点云残差 + 关键帧锚定 + 骨架/支撑平面元信息与回环同步重投影。
+  - `occlusion_eval.py` / `scripts/eval_mesh_occlusion_rerank.py`：局部 Mesh 首交遮挡过滤 vs 深度重投影/体素射线离线对比评测。
+  - `tree_graph_retrieval.py` / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
+  - `scene_delta.py`：轻量跨主线 `SceneDeltaStream`（`place_discovered` / `target_candidate` / `target_stale`，严格区分 `not_visible` / `observed_empty_at_old_pose` / `identity_swapped`）与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、权重读写及同房间硬负例 / persistent-vs-cleared 配对评测）。
 
 ## 验证与测试入口 / 配置注意
 
 - 点层单测：[tests/unit/test_layered_mapping.py](../../../../tests/unit/test_layered_mapping.py)。
+- 因果底账与混合存储单测：[tests/unit/test_causal_hybrid_memory_store.py](../../../../tests/unit/test_causal_hybrid_memory_store.py)。
+- Tree+Graph 检索与 SceneDelta/Reranker 单测：[tests/unit/test_tree_graph_retrieval.py](../../../../tests/unit/test_tree_graph_retrieval.py)。
 - 场景图与后端适配单测：[tests/unit/test_semantic_scene_graph.py](../../../../tests/unit/test_semantic_scene_graph.py)，覆盖斜坡/漂移平台楼层聚类、Z 平移不变性、跨 epoch/时间断层不连楼梯、门洞锚点持久化与重投影、房间拆分/迁移/幂等、走廊相邻建边、平行双走廊隔墙防穿墙、未知净空 `None`、流式子目录读取与路径越界拒绝、RGB 索引容错与归档解析、SE(3)/引用完整性校验、远距离空间查询过滤、代表图上限以及双图原子同步/外参合成。
 - 全量 CPU 测试：`PYTHONPATH=src python3 -B -m unittest discover -s tests/unit`。
 - 配置：本包**不读环境变量**、不写日志框架；所有阈值均为方法/构造器关键字参数默认值，调用方可显式覆盖。

@@ -13,12 +13,18 @@ from embodied_navigation.agent.tools.embodied_tools import _format_agent_candida
 from embodied_navigation.common.geometry import wrap_angle
 from embodied_navigation.localization_mapping.semantic_mapping import (
     ROOM_PROTOTYPE_PROMPTS,
+    CausalMemoryLedger,
     GlobalRegionMemory,
     HierarchicalMemoryStore,
+    ImmutableObservation,
+    InstanceObservationLink,
     KeyframeSceneGraph,
+    ReasoningPrior,
     RegionArchiveEntry,
     TextureKeyframeSelector,
     extract_rgbd_surface_voxels,
+    load_depth_16bit_png,
+    save_depth_16bit_png,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     _label_strict_match,
@@ -96,6 +102,13 @@ class HabitatWorldDaemon:
         self.memory = HierarchicalMemoryStore(
             KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
         )
+        self.causal_ledger = CausalMemoryLedger()
+        self.depth_scale_m_per_unit: float = 0.001
+        self.feature_model_ver: str = (
+            str(self.vision_health.get("embed_model", "")).strip()
+            or str(self.vision_backend or "none")
+        )
+        self.action_epoch: int = 0
         self.occ_grid = DepthOccupancyGrid()
         self.texture_selector = TextureKeyframeSelector()
         self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
@@ -104,10 +117,12 @@ class HabitatWorldDaemon:
 
         self.current_kf_id: str | None = None
         self.current_raw_rgb_path: Path | None = None
+        self.current_depth_path: Path | None = None
         self.current_vis_rgb_path: Path | None = None
         self.current_floorplan_path: Path | None = None
         self.current_zone_id: str | None = None
         self.current_detections: list[GroundedDetection] = []
+        self.keyframe_depth_paths: dict[str, Path] = {}
         self.latest_disambiguated_ok: bool = False
         self.latest_disambiguated_kf: str | None = None
 
@@ -115,6 +130,10 @@ class HabitatWorldDaemon:
         self._last_motion_yaw: float = 0.0
         self._last_kf_xyz: np.ndarray | None = None
         self._last_kf_yaw: float = 0.0
+        self._last_ledger_kf_id: str | None = None
+        self._last_ledger_T: np.ndarray | None = None
+        self._last_ledger_ts_ns: int = 0
+        self._recorded_region_prior_sigs: set[tuple[str, str, int]] = set()
         self._last_floorplan_xyz: np.ndarray | None = None
         self._last_floorplan_zone: str | None = None
 
@@ -126,6 +145,8 @@ class HabitatWorldDaemon:
         self._file_seq = 0
         self._vis_seq = 0
         self._map_seq = 0
+        self._link_seq = 0
+        self._prior_seq = 0
 
     def _init_room_prototypes(self) -> None:
         if self.vision_client is None or not self.vision_has_embed:
@@ -161,16 +182,23 @@ class HabitatWorldDaemon:
             self.memory = HierarchicalMemoryStore(
                 KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
             )
+            self.causal_ledger = CausalMemoryLedger()
+            self.keyframe_depth_paths.clear()
             self.texture_selector = TextureKeyframeSelector()
             self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
             self._init_room_prototypes()
             self._last_kf_xyz = None
+            self._last_ledger_kf_id = None
+            self._last_ledger_T = None
+            self._last_ledger_ts_ns = 0
+            self._recorded_region_prior_sigs.clear()
         if not keep_occupancy:
             self.occ_grid = DepthOccupancyGrid()
             self.motion_index.clear()
             self._last_motion_xyz = None
         self.current_kf_id = None
         self.current_raw_rgb_path = None
+        self.current_depth_path = None
         self.current_vis_rgb_path = None
         self.current_floorplan_path = None
         self.current_zone_id = None
@@ -229,6 +257,41 @@ class HabitatWorldDaemon:
                     meta = self.memory._object_meta.get(node.object_id)
                     if meta is not None:
                         meta.label_scores = dict(gd.candidate_scores)
+                obs_rec = self.causal_ledger._observations.get(kf_id)
+                if obs_rec is not None:
+                    self._link_seq += 1
+                    learned_ns = max(obs_rec.timestamp_ns, int(kf_seq) * 1_000_000_000)
+                    app_key: str | None = None
+                    if gd.embedding is not None:
+                        try:
+                            app_key, _ = self.causal_ledger.attach_appearance_embedding(
+                                kf_id,
+                                obs_rec.frame_id,
+                                self.feature_model_ver,
+                                gd.embedding,
+                                produced_ns=learned_ns,
+                                crop_id=f"det_{self._link_seq:05d}",
+                                source_label=gd.label,
+                            )
+                        except ValueError:
+                            app_key = None
+                    self.causal_ledger.attach_instance_observation(
+                        InstanceObservationLink(
+                            link_id=f"link_{self._link_seq:06d}",
+                            instance_id=node.object_id,
+                            observation_id=kf_id,
+                            frame_id=obs_rec.frame_id,
+                            timestamp_ns=obs_rec.timestamp_ns,
+                            learned_ns=learned_ns,
+                            local_center_xyz=tuple(float(v) for v in gd.local_xyz),
+                            local_extent_xyz=tuple(float(v) for v in gd.extent_xyz_m),
+                            label=gd.label,
+                            confidence=float(gd.score),
+                            feature_model_ver=self.feature_model_ver,
+                            appearance_key=app_key,
+                            action_epoch=self.action_epoch,
+                        )
+                    )
                 fused += 1
                 self.total_vision_fused += 1
         return fused
@@ -247,6 +310,113 @@ class HabitatWorldDaemon:
             self.memory.graph.keyframe_clearances[kid] = clr_m
             self.memory.graph.keyframe_sector_clearances[kid] = sec_clr
 
+    def _record_observation_and_keyframe(
+        self,
+        *,
+        seq: int,
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        robot_mem: Sequence[float],
+        yaw_rad: float,
+        T_world_body: np.ndarray,
+        clr_m: float | None,
+        sec_clr: np.ndarray | None,
+        med_depth: float,
+        submap_id: str,
+        vox_q: dict[tuple[int, int, int], float] | None = None,
+        admit_texture: bool = False,
+        region_hint: str = "",
+        embed_image: bool = True,
+    ) -> tuple[str, Path]:
+        """Persist RGB + 16-bit depth PNG and bind an immutable observation in causal_ledger."""
+        from PIL import Image
+
+        self._file_seq += 1
+        kf_id = f"kf_{seq:04d}"
+        raw_path = self.frames_dir / f"frame_{self._file_seq:05d}_{kf_id}_rgb.png"
+        depth_path = self.frames_dir / f"frame_{self._file_seq:05d}_{kf_id}_depth.png"
+        Image.fromarray(rgb).save(raw_path)
+        depth_meta = save_depth_16bit_png(
+            depth_path, depth, scale_m_per_unit=self.depth_scale_m_per_unit
+        )
+        self.memory.graph.add_keyframe(
+            kf_id,
+            T_world_body,
+            clearance_m=clr_m,
+            rgb_path=str(raw_path),
+            sector_clearances=sec_clr,
+        )
+        self.region_memory.record_keyframe_depth(kf_id, med_depth)
+        if vox_q is not None and (
+            admit_texture or (not self.texture_selector.records and len(vox_q) >= 8)
+        ):
+            self.texture_selector.commit_candidate(
+                kf_id,
+                vox_q,
+                pose_xyz=robot_mem,
+                region_hint=region_hint,
+            )
+
+        ts_ns = max(self._last_ledger_ts_ns + 1, int(seq) * 1_000_000_000)
+        if submap_id not in self.causal_ledger._submap_revisions:
+            self.causal_ledger.publish_submap_pose(
+                submap_id,
+                0,
+                np.eye(4, dtype=np.float64),
+                published_ns=ts_ns,
+                source="habitat_world",
+            )
+        obs_rec = ImmutableObservation(
+            observation_id=kf_id,
+            timestamp_ns=ts_ns,
+            frame_id=f"habitat_rgbd:{kf_id}",
+            submap_id=submap_id,
+            rgb_ref=str(raw_path),
+            depth_16bit_png_ref=str(depth_path),
+            depth_scale_m_per_unit=self.depth_scale_m_per_unit,
+            extrinsic_ver="habitat_zup_v1",
+            feature_model_ver=self.feature_model_ver,
+            lighting_anchor="habitat_static",
+            T_submap_obs=T_world_body,
+            action_epoch=self.action_epoch,
+            metadata={
+                "depth_encoding": depth_meta["encoding"],
+                "width": depth_meta["width"],
+                "height": depth_meta["height"],
+                "valid_depth_pixels": depth_meta["valid_pixels"],
+            },
+        )
+        self.causal_ledger.record_observation(obs_rec)
+        if self._last_ledger_kf_id is not None and self._last_ledger_T is not None:
+            self.causal_ledger.record_trajectory_step_from_poses(
+                from_observation_id=self._last_ledger_kf_id,
+                to_observation_id=kf_id,
+                T_world_from=self._last_ledger_T,
+                T_world_to=T_world_body,
+                submap_id=submap_id,
+            )
+        self._last_ledger_kf_id = kf_id
+        self._last_ledger_T = T_world_body.copy()
+        self._last_ledger_ts_ns = ts_ns
+        if embed_image and self.vision_client is not None and self.vision_has_embed:
+            emb = self.vision_client.embed_image(rgb)
+            if emb is not None:
+                self.memory.annotate_keyframe(kf_id, embedding=emb, wall_s=float(seq))
+                self.causal_ledger.attach_appearance_embedding(
+                    kf_id,
+                    obs_rec.frame_id,
+                    self.feature_model_ver,
+                    emb,
+                    produced_ns=ts_ns,
+                )
+        self.current_kf_id = kf_id
+        self.current_raw_rgb_path = raw_path
+        self.current_depth_path = depth_path
+        self.keyframe_depth_paths[kf_id] = depth_path
+        self._last_kf_xyz = np.asarray(robot_mem, dtype=np.float64).copy()
+        self._last_kf_yaw = float(yaw_rad)
+        return kf_id, depth_path
+
     def ingest_sensor_frame(
         self,
         *,
@@ -255,8 +425,6 @@ class HabitatWorldDaemon:
         active_target: str = "",
     ) -> dict[str, Any]:
         """Synchronize occupancy, surface-visibility keyframes, real clearance topology, and region summaries."""
-        from PIL import Image
-
         robot_mem, yaw_rad, _ = self.agent_pose()
         obs = self.sim.get_sensor_observations()
         rgb = obs["color_sensor"][:, :, :3]
@@ -287,37 +455,42 @@ class HabitatWorldDaemon:
         clr_m, sec_clr = self.occ_grid.estimate_clearance_profile(
             robot_mem, num_sectors=16, max_range_m=4.5
         )
-        promoted_kf_id: str | None = None
-        if promote or (run_baseline_vision and self.current_kf_id is None):
-            self._file_seq += 1
-            kf_id = f"kf_{seq:04d}"
-            raw_path = self.frames_dir / f"frame_{self._file_seq:05d}_{kf_id}_rgb.png"
-            Image.fromarray(rgb).save(raw_path)
-            self.memory.graph.add_keyframe(
-                kf_id,
+        cur_pose_matches = (
+            self.current_kf_id is not None
+            and self.current_kf_id in self.memory.graph.keyframe_poses
+            and np.allclose(
                 T_world_body,
-                clearance_m=clr_m,
-                rgb_path=str(raw_path),
-                sector_clearances=sec_clr,
+                self.memory.graph.keyframe_poses[self.current_kf_id],
+                rtol=0.0,
+                atol=1e-4,
             )
-            self.region_memory.record_keyframe_depth(kf_id, med_depth)
-            # Admit to minimal texture keyframe candidate pool whenever surface visibility gained
-            if tex_dec.admit_texture or (not self.texture_selector.records and len(vox_q) >= 8):
-                self.texture_selector.commit_candidate(
-                    kf_id,
-                    vox_q,
-                    pose_xyz=robot_mem,
-                    region_hint=prev_zone or "",
-                )
-            if self.vision_client is not None and self.vision_has_embed:
-                emb = self.vision_client.embed_image(rgb)
-                if emb is not None:
-                    self.memory.annotate_keyframe(kf_id, embedding=emb, wall_s=float(seq))
-            self.current_kf_id = kf_id
-            self.current_raw_rgb_path = raw_path
-            self._last_kf_xyz = pos_arr.copy()
-            self._last_kf_yaw = float(yaw_rad)
-            promoted_kf_id = kf_id
+        )
+        need_vision_anchor = bool(run_baseline_vision and not cur_pose_matches)
+        promoted_kf_id: str | None = None
+        recorded_obs_id: str | None = None
+        recorded_depth_path: Path | None = None
+        if promote or need_vision_anchor:
+            submap_id = str(prev_zone or fallback_zone_id or "submap_0")
+            kf_id, depth_path = self._record_observation_and_keyframe(
+                seq=seq,
+                rgb=rgb,
+                depth=depth,
+                robot_mem=robot_mem,
+                yaw_rad=yaw_rad,
+                T_world_body=T_world_body,
+                clr_m=clr_m,
+                sec_clr=sec_clr,
+                med_depth=med_depth,
+                submap_id=submap_id,
+                vox_q=vox_q,
+                admit_texture=bool(tex_dec.admit_texture),
+                region_hint=(prev_zone or ""),
+                embed_image=True,
+            )
+            recorded_obs_id = kf_id
+            recorded_depth_path = depth_path
+            if promote or need_vision_anchor:
+                promoted_kf_id = kf_id if (promote or self.current_kf_id == kf_id) else None
 
         # Refresh occupancy clearances of recent keyframes so newly mapped walls expose doorways cleanly
         if promoted_kf_id is not None or run_baseline_vision:
@@ -400,6 +573,31 @@ class HabitatWorldDaemon:
         self.current_zone_id = active_rid
         cur_reg = self.region_memory.regions.get(str(active_rid))
         cur_reg_label = cur_reg.primary_label if cur_reg is not None else "open_area"
+        if (
+            cur_reg is not None
+            and cur_reg_label not in ("", "open_area", "unknown")
+            and self._last_ledger_kf_id is not None
+            and self._last_ledger_kf_id in self.causal_ledger._observations
+        ):
+            prior_sig = (str(active_rid), cur_reg_label, int(cur_reg.summary_revision))
+            if prior_sig not in self._recorded_region_prior_sigs:
+                anchor_obs = self.causal_ledger._observations[self._last_ledger_kf_id]
+                self.causal_ledger.record_reasoning_prior(
+                    ReasoningPrior(
+                        prior_id=f"reg_{active_rid}_{cur_reg_label}_{cur_reg.summary_revision}",
+                        timestamp_ns=anchor_obs.timestamp_ns,
+                        learned_ns=max(anchor_obs.timestamp_ns, int(seq) * 1_000_000_000),
+                        observation_id=anchor_obs.observation_id,
+                        submap_id=anchor_obs.submap_id,
+                        prior_kind="room_hypothesis",
+                        label=cur_reg_label,
+                        score=float(cur_reg.label_confidence),
+                        rationale=str(cur_reg.detailed_description or "")[:200],
+                        map_revision=self.memory.map_revision,
+                        action_epoch=self.action_epoch,
+                    )
+                )
+                self._recorded_region_prior_sigs.add(prior_sig)
 
         return {
             "seq": seq,
@@ -413,6 +611,9 @@ class HabitatWorldDaemon:
             "texture_reason": tex_dec.reason,
             "keyframe_id": self.current_kf_id,
             "promoted_keyframe": promoted_kf_id,
+            "observation_id": recorded_obs_id,
+            "depth_path": (str(recorded_depth_path) if recorded_depth_path is not None else None),
+            "depth_scale_m_per_unit": self.depth_scale_m_per_unit,
         }
 
     def current_candidates(self, target_label: str) -> list[dict[str, Any]]:
@@ -490,9 +691,53 @@ class HabitatWorldDaemon:
         if not clean_prompts:
             return [], self.current_vis_rgb_path
 
-        obs = self.sim.get_sensor_observations()
-        rgb = obs["color_sensor"][:, :, :3]
-        depth = obs["depth_sensor"]
+        robot_mem, yaw_rad, _ = self.agent_pose()
+        T_world_body = _pose_matrix_zup(robot_mem, yaw_rad)
+        seq = self.memory.allocate_step_seq()
+        cur_pose_matches = (
+            self.current_kf_id in self.memory.graph.keyframe_poses
+            and np.allclose(
+                T_world_body,
+                self.memory.graph.keyframe_poses[self.current_kf_id],
+                rtol=0.0,
+                atol=1e-4,
+            )
+        )
+        if (
+            cur_pose_matches
+            and self.current_raw_rgb_path is not None
+            and self.current_raw_rgb_path.is_file()
+            and self.current_depth_path is not None
+            and self.current_depth_path.is_file()
+        ):
+            from PIL import Image
+
+            with Image.open(self.current_raw_rgb_path) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            depth = load_depth_16bit_png(
+                self.current_depth_path, scale_m_per_unit=self.depth_scale_m_per_unit
+            )
+        else:
+            obs = self.sim.get_sensor_observations()
+            rgb = obs["color_sensor"][:, :, :3]
+            depth = obs["depth_sensor"]
+            clr_m, sec_clr = self.occ_grid.estimate_clearance_profile(
+                robot_mem, num_sectors=16, max_range_m=4.5
+            )
+            self._record_observation_and_keyframe(
+                seq=seq,
+                rgb=rgb,
+                depth=depth,
+                robot_mem=robot_mem,
+                yaw_rad=yaw_rad,
+                T_world_body=T_world_body,
+                clr_m=clr_m,
+                sec_clr=sec_clr,
+                med_depth=self._median_valid_depth(depth),
+                submap_id=str(self.current_zone_id or "submap_0"),
+                embed_image=False,
+            )
+
         low_thr = 0.15 if mode == "disambiguate" else self.vision_score_threshold
         raw_dets = self.vision_client.segment_text(
             rgb,
@@ -509,7 +754,6 @@ class HabitatWorldDaemon:
             abstain_threshold=self.vision_score_threshold,
         )
         self.total_vision_dets += len(grounded)
-        seq = self.memory.allocate_step_seq()
         self._fuse_detections(
             grounded,
             self.current_kf_id,
@@ -616,3 +860,21 @@ class HabitatWorldDaemon:
             f"Current candidates: {[c.get('id') for c in cands]}\n"
             f"Refuted objects: {refuted[:8]}"
         )
+
+    def causal_prefix_query(
+        self,
+        *,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only causal prefix query over the immutable observation & trajectory ledger."""
+        return self.causal_ledger.query_prefix(
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
+            label=label,
+        )
+
+    def export_causal_ledger(self, path: str | Path) -> Path:
+        """Atomically persist the immutable causal observation ledger + 16-bit depth refs."""
+        return self.causal_ledger.save(path)
