@@ -346,7 +346,7 @@ def sample_static_scene_voxels(voxel_m: float = 0.15) -> set[tuple[int, int, int
     xr, yr = np.meshgrid(xs_rm, ys_back)
     clouds.append(np.column_stack([xr.ravel(), yr.ravel(), slope * (xr.ravel() - 5.5)]))
 
-    thetas = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)
+    thetas = np.linspace(0.0, 2.0 * math.pi, 120, endpoint=False)
     zs_pil = np.arange(0.0, 2.4 + 1e-6, step)
     th, zp = np.meshgrid(thetas, zs_pil)
     clouds.append(

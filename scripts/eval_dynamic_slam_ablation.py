@@ -75,6 +75,14 @@ def _check_smoke_assertions(report: dict) -> list[str]:
         failures.append(
             f"head-on radial_rmse_m degraded: {h_pho['radial_rmse_m']:.4f} > {h_imm['radial_rmse_m']:.4f}"
         )
+    if (
+        not math.isfinite(h_imm["common_radial_rmse_m"])
+        or not math.isfinite(h_pho["common_radial_rmse_m"])
+        or h_pho["common_radial_rmse_m"] > h_imm["common_radial_rmse_m"] + 0.015
+    ):
+        failures.append(
+            f"head-on common_radial_rmse_m degraded: {h_pho['common_radial_rmse_m']:.4f} > {h_imm['common_radial_rmse_m']:.4f}"
+        )
     weak = report["lidar_kf_imm_tangential_photo"]["weak_texture"]
     if weak["vision_attempts"] <= 0 or weak["reject_rate"] < 0.90:
         failures.append(

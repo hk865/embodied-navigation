@@ -80,6 +80,12 @@ class DynamicLidarFilterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fa.filter_scan(pts_l, bad_times, Se3Trajectory(samples_future_a), ref_time_s=0.10)
 
+        # Empty scan on positive-timestamp trajectory (e.g. ROS stamp > 0) must succeed cleanly
+        pos_traj = Se3Trajectory([(100.0, np.eye(4)), (100.5, make_pose((0.2, 0.0, 0.0)))])
+        empty_res = fa.filter_scan(np.empty((0, 3)), np.empty((0,)), pos_traj)
+        self.assertEqual(len(empty_res.points_world), 0)
+        self.assertAlmostEqual(empty_res.scan_time_s, 100.5, places=9)
+
     def test_per_point_deskew_eliminates_scan_smear(self) -> None:
         # Robot rotating rapidly while translating during a 100 ms LiDAR scan.
         samples = [
@@ -532,6 +538,10 @@ class ContractsBackendAndAblationTests(unittest.TestCase):
         h_pho = report["lidar_kf_imm_tangential_photo"]["headon"]
         self.assertTrue(math.isfinite(h_pho["radial_rmse_m"]) and math.isfinite(h_imm["radial_rmse_m"]))
         self.assertLessEqual(h_pho["radial_rmse_m"], h_imm["radial_rmse_m"] + 0.015)
+        self.assertTrue(
+            math.isfinite(h_pho["common_radial_rmse_m"]) and math.isfinite(h_imm["common_radial_rmse_m"])
+        )
+        self.assertLessEqual(h_pho["common_radial_rmse_m"], h_imm["common_radial_rmse_m"] + 0.015)
         self.assertGreaterEqual(report["lidar_kf_imm_tangential_photo"]["weak_texture"]["reject_rate"], 0.90)
         occ = report["lidar_kf_imm_tangential_photo"]["occluded"]
         self.assertGreater(occ["vision_attempts"], 0)

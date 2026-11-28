@@ -376,13 +376,7 @@ class PerPointDynamicLidarFilter:
         elif len(times) > 0:
             scan_t = float(np.max(times))
         else:
-            scan_t = 0.0
-
-        if len(times) > 0 and float(np.max(times)) > scan_t + 1e-9:
-            raise ValueError(
-                f"point_times_s max ({float(np.max(times)):.6f}s) exceeds causal ref_time_s ({scan_t:.6f}s)"
-            )
-        causal_traj = trajectory.causal_view(scan_t)
+            scan_t = trajectory.end_time_s
 
         if len(pts) == 0:
             empty = np.empty((0, 3), dtype=np.float64)
@@ -403,6 +397,12 @@ class PerPointDynamicLidarFilter:
                 total_ever_free_voxels=len(self.ever_free_voxels),
                 total_static_confirmed_voxels=len(self.static_confirmed_voxels),
             )
+
+        if float(np.max(times)) > scan_t + 1e-9:
+            raise ValueError(
+                f"point_times_s max ({float(np.max(times)):.6f}s) exceeds causal ref_time_s ({scan_t:.6f}s)"
+            )
+        causal_traj = trajectory.causal_view(scan_t)
 
         T_wb_all = causal_traj.poses_at(times)
         pts_body = pts @ T_bl[:3, :3].T + T_bl[:3, 3]
