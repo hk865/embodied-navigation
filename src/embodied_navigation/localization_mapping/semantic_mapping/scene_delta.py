@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -111,6 +112,7 @@ class SceneDeltaStream:
     def __init__(self, *, max_events: int = 2048) -> None:
         self._events: deque[SceneDelta] = deque(maxlen=max(16, int(max_events)))
         self._next_seq: int = 1
+        self._lock = threading.RLock()
 
     def emit(
         self,
@@ -133,24 +135,25 @@ class SceneDeltaStream:
             if world_xyz is not None
             else None
         )
-        delta = SceneDelta(
-            seq=self._next_seq,
-            delta_kind=delta_kind,
-            entity_id=str(entity_id),
-            label=str(label),
-            observation_id=str(observation_id),
-            pose_revision=int(pose_revision),
-            timestamp_ns=int(timestamp_ns),
-            learned_ns=int(learned_ns),
-            confidence=float(confidence),
-            reason=str(reason),
-            world_xyz=xyz,
-            valid_until_ns=valid_until_ns,
-            action_epoch=int(action_epoch),
-        )
-        self._next_seq += 1
-        self._events.append(delta)
-        return delta
+        with self._lock:
+            delta = SceneDelta(
+                seq=self._next_seq,
+                delta_kind=delta_kind,
+                entity_id=str(entity_id),
+                label=str(label),
+                observation_id=str(observation_id),
+                pose_revision=int(pose_revision),
+                timestamp_ns=int(timestamp_ns),
+                learned_ns=int(learned_ns),
+                confidence=float(confidence),
+                reason=str(reason),
+                world_xyz=xyz,
+                valid_until_ns=valid_until_ns,
+                action_epoch=int(action_epoch),
+            )
+            self._next_seq += 1
+            self._events.append(delta)
+            return delta
 
     def emit_absence_check(
         self,
@@ -195,11 +198,16 @@ class SceneDeltaStream:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
         delta_kinds: Sequence[str] | None = None,
+        skip_seqs: set[int] | None = None,
     ) -> list[SceneDelta]:
         allowed = set(delta_kinds) if delta_kinds is not None else None
+        with self._lock:
+            snapshot = list(self._events)
         out: list[SceneDelta] = []
-        for ev in self._events:
+        for ev in snapshot:
             if ev.seq <= int(since_seq):
+                continue
+            if skip_seqs is not None and ev.seq in skip_seqs:
                 continue
             if allowed is not None and ev.delta_kind not in allowed:
                 continue
@@ -211,6 +219,63 @@ class SceneDeltaStream:
                 continue
             out.append(ev)
         return out
+
+    def poll_causal(
+        self,
+        *,
+        since_seq: int = 0,
+        seen_seqs: set[int] | None = None,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
+        delta_kinds: Sequence[str] | None = None,
+    ) -> tuple[list[SceneDelta], int]:
+        """Thread-safe causal poll returning (events, contiguous_safe_cursor).
+
+        When an older seq has a larger ``learned_ns`` / ``pose_revision`` than a
+        newer seq (out-of-order availability), ``contiguous_safe_cursor`` never
+        advances past the unseen earlier seq, preventing permanent skip when
+        advancing the cursor across causal queries.
+        """
+        allowed = set(delta_kinds) if delta_kinds is not None else None
+        seen = seen_seqs if seen_seqs is not None else set()
+        with self._lock:
+            snapshot = list(self._events)
+
+        emitted: list[SceneDelta] = []
+        blocked_seq: int | None = None
+        max_checked = int(since_seq)
+
+        for ev in snapshot:
+            if ev.seq <= int(since_seq):
+                continue
+            max_checked = max(max_checked, ev.seq)
+            if ev.seq in seen:
+                continue
+            valid = True
+            if as_of_ns is not None:
+                valid = ev.is_valid_at(as_of_ns=as_of_ns, pose_revision=pose_revision)
+            elif pose_revision is not None and ev.pose_revision > int(pose_revision):
+                valid = False
+
+            if not valid:
+                # Future event (not yet causally readable) blocks contiguous cursor advancement.
+                if (as_of_ns is not None and ev.learned_ns > int(as_of_ns)) or (
+                    pose_revision is not None and ev.pose_revision > int(pose_revision)
+                ):
+                    if blocked_seq is None:
+                        blocked_seq = ev.seq
+                continue
+
+            seen.add(ev.seq)
+            if allowed is None or ev.delta_kind in allowed:
+                emitted.append(ev)
+
+        safe_cursor = (blocked_seq - 1) if blocked_seq is not None else max_checked
+        if seen_seqs is not None:
+            for s in list(seen_seqs):
+                if s <= safe_cursor:
+                    seen_seqs.discard(s)
+        return emitted, max(int(since_seq), safe_cursor)
 
 
 # ---------------------------------------------------------------------------

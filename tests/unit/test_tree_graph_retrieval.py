@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -668,6 +670,413 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertEqual([d.entity_id for d in early], ["room:dining"])
         later = stream.poll_since(early[0].seq, as_of_ns=600, pose_revision=2)
         self.assertEqual([d.entity_id for d in later], ["inst:chair_b"])
+
+    def test_retrospective_causal_isolation_stale_priors_and_se3_non_identity(self) -> None:
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s0", 1, _se3_translation(0.0, 0.0, 0.0), published_ns=10)
+        ledger.publish_submap_pose("s1", 1, _se3_translation(20.0, 0.0, 0.0), published_ns=20)
+
+        # obs_0 with T_submap_obs != I (rotation pi/2 + translation (2, 3, 0))
+        T_obs0 = np.eye(4, dtype=np.float64)
+        T_obs0[0, 0], T_obs0[0, 1] = 0.0, -1.0
+        T_obs0[1, 0], T_obs0[1, 1] = 1.0, 0.0
+        T_obs0[:3, 3] = (2.0, 3.0, 0.0)
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_0",
+                100,
+                "1",
+                "s0",
+                T_submap_obs=T_obs0,
+                metadata={"room_label": "kitchen", "floor_label": "floor_1"},
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_hall",
+                150,
+                "2",
+                "s0",
+                T_submap_obs=_se3_translation(5.0, 0.0, 0.0),
+                metadata={"room_label": "hallway", "floor_label": "floor_1"},
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_1",
+                200,
+                "3",
+                "s1",
+                T_submap_obs=_se3_translation(1.0, 0.0, 0.0),
+                metadata={"room_label": "office", "floor_label": "floor_1"},
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                "obs_future",
+                900,
+                "4",
+                "s1",
+                T_submap_obs=_se3_translation(8.0, 8.0, 0.0),
+                metadata={"room_label": "office", "floor_label": "floor_1"},
+            )
+        )
+
+        # Crop vectors + incompatible feature_model_ver vector (attached before instance links)
+        ledger.attach_appearance_embedding(
+            "obs_0",
+            "1",
+            "siglip_v1",
+            (1.0, 0.0, 0.0, 0.0),
+            produced_ns=130,
+            crop_id="crop_mug",
+        )
+        ledger.attach_appearance_embedding(
+            "obs_0",
+            "1",
+            "siglip_v1",
+            (0.0, 1.0, 0.0, 0.0),
+            produced_ns=135,
+            crop_id="crop_plate",
+        )
+        ledger.attach_appearance_embedding(
+            "obs_1",
+            "3",
+            "dino_v2",
+            (1.0, 0.0, 0.0, 0.0),
+            produced_ns=220,
+        )
+        ledger.attach_appearance_embedding(
+            "obs_future",
+            "4",
+            "siglip_v1",
+            (0.0, 0.0, 1.0, 0.0),
+            produced_ns=960,
+        )
+
+        # Multi-temporal links on same instance + separate crop embeddings on obs_0
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_mug_1",
+                "mug",
+                "obs_0",
+                "1",
+                100,
+                110,
+                (1.0, 0.0, 0.5),
+                (0.2, 0.2, 0.2),
+                "mug",
+                0.9,
+                "siglip_v1",
+                appearance_key="obs_0::crop_mug",
+            )
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_plate_1",
+                "plate",
+                "obs_0",
+                "1",
+                100,
+                120,
+                (0.0, 1.0, 0.5),
+                (0.3, 0.3, 0.1),
+                "plate",
+                0.9,
+                "siglip_v1",
+                appearance_key="obs_0::crop_plate",
+            )
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_lamp_early",
+                "lamp",
+                "obs_1",
+                "3",
+                200,
+                210,
+                (0.5, 0.0, 0.4),
+                (0.2, 0.2, 0.4),
+                "desk lamp",
+                0.9,
+                "siglip_v1",
+            )
+        )
+        # Future observation moves lamp elsewhere at t=950; must NOT overwrite t<=500 query!
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_lamp_future",
+                "lamp",
+                "obs_future",
+                "4",
+                900,
+                950,
+                (0.0, 0.0, 0.4),
+                (0.2, 0.2, 0.4),
+                "desk lamp",
+                0.95,
+                "siglip_v1",
+            )
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_hall_vase",
+                "vase",
+                "obs_hall",
+                "2",
+                150,
+                160,
+                (0.0, 0.0, 0.5),
+                (0.2, 0.2, 0.4),
+                "vase",
+                0.85,
+                "siglip_v1",
+            )
+        )
+
+        # Early prior at t=240 and future prior at t=920 on lamp
+        ledger.record_reasoning_prior(
+            ReasoningPrior(
+                "p_early",
+                200,
+                240,
+                "obs_1",
+                "s1",
+                "semantic_intuition",
+                "early lamp clue",
+                0.8,
+            )
+        )
+        ledger.record_reasoning_prior(
+            ReasoningPrior(
+                "p_future",
+                900,
+                920,
+                "obs_future",
+                "s1",
+                "semantic_intuition",
+                "future lamp clue",
+                0.95,
+            )
+        )
+
+        # HybridSceneStore with T_submap_obs != I object and future-anchored object
+        store = HybridSceneStore(
+            objects=[
+                HybridObjectRecord(
+                    object_id="counter_0",
+                    geometric_category="counter",
+                    submap_id="s0",
+                    anchor_observation_id="obs_0",
+                    mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                    mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                    mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                    center_anchor_xyz=(1.0, 0.0, 0.0),
+                    center_world_xyz=(0.0, 0.0, 0.0),
+                    obb_extent_lwh_m=(1.2, 0.8, 0.9),
+                    obb_yaw_anchor_rad=0.0,
+                    height_above_floor_m=0.9,
+                    point_count=20,
+                    semantic_label="counter",
+                ),
+                HybridObjectRecord(
+                    object_id="future_safe",
+                    geometric_category="safe",
+                    submap_id="s1",
+                    anchor_observation_id="obs_future",
+                    mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                    mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                    mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                    center_anchor_xyz=(0.0, 0.0, 0.0),
+                    center_world_xyz=(28.0, 8.0, 0.0),
+                    obb_extent_lwh_m=(0.5, 0.5, 0.5),
+                    obb_yaw_anchor_rad=0.0,
+                    height_above_floor_m=0.5,
+                    point_count=10,
+                    semantic_label="safe",
+                ),
+            ],
+            skeleton_edges=[
+                SkeletonEdge(
+                    edge_id="skel_counter_lamp",
+                    parent_id="counter_0",
+                    child_id="lamp",
+                    relation="near",
+                    submap_id="s0",
+                    anchor_observation_id="obs_1",
+                    clearance_m=1.0,
+                )
+            ],
+        )
+
+        # Loop closure rev 2 moves s1 to x=2.0 at t=500.
+        ledger.publish_submap_pose("s1", 2, _se3_translation(2.0, 0.0, 0.0), published_ns=500)
+
+        # First sync ALL data up to t=1000 & rev=2 into retriever!
+        retriever = TreeGraphRetriever()
+        retriever.sync_from_sources(ledger, hybrid_store=store, as_of_ns=1000, pose_revision=2)
+
+        # Verify T_submap_obs != I rotated/translated HybridObjectRecord: (1,0,0) -> (2, 4, 0)
+        counter_world = retriever.voxel_index.resolve_world_xyz("inst:counter_0", as_of_ns=300)
+        np.testing.assert_allclose(counter_world, (2.0, 4.0, 0.0), atol=1e-6)
+
+        # Verify incompatible feature_model_ver (siglip_v1 vs dino_v2) did NOT create cross-view edge!
+        app_edges = retriever.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
+        for ae in app_edges:
+            self.assertFalse(
+                ("obs_0" in ae.src_id and "obs_1" in ae.dst_id)
+                or ("obs_1" in ae.src_id and "obs_0" in ae.dst_id)
+            )
+
+        # Verify retrospective query at (as_of_ns=300, pose_revision=1) after t=1000 sync:
+        # 1) Must NOT leak future safe or future lamp position (28, 8, 0.4) -> must see rev=1 (21.5, 0, 0.4)
+        res_retro = retriever.retrieve(
+            "desk lamp",
+            as_of_ns=300,
+            pose_revision=1,
+            max_hops=0,
+        )
+        retro_lamp = next(c for c in res_retro.candidates if c.entity_id == "inst:lamp")
+        np.testing.assert_allclose(retro_lamp.world_xyz, (21.5, 0.0, 0.4), atol=1e-6)
+
+        # 2) Same-submap different-room isolation: kitchen pruning must NOT include hallway vase!
+        res_kitchen = retriever.retrieve(
+            "mug",
+            query_visual_vec=(1.0, 0.0, 0.0, 0.0),
+            region_hints=("kitchen",),
+            as_of_ns=300,
+            pose_revision=1,
+        )
+        kitchen_ids = {c.entity_id for c in res_kitchen.candidates}
+        self.assertIn("inst:mug", kitchen_ids)
+        self.assertNotIn("inst:vase", kitchen_ids)
+        # crop_id binding puts mug ahead of plate on obs_0
+        self.assertEqual(res_kitchen.candidates[0].entity_id, "inst:mug")
+
+        # 3) topo_bonus zero future prior leakage when query is at as_of_ns=300, max_hops=0
+        # Attach a future prior directly to inst:mug at t=800 and check max_hops=0 at as_of_ns=300 vs 900.
+        retriever.graph.upsert_node(
+            GraphNode("prior:p_mug_fut", "prior", "mug future", "s0", "obs_0", created_ns=800)
+        )
+        retriever.graph.add_edge(
+            GraphEdge("prior_edge:p_mug_fut", "inst:mug", "prior:p_mug_fut", EDGE_REASONING_PRIOR, 0.95, learned_ns=800)
+        )
+        r_before = retriever.retrieve("mug", as_of_ns=300, pose_revision=1, max_hops=0)
+        mug_before = next(c for c in r_before.candidates if c.entity_id == "inst:mug")
+        self.assertEqual(mug_before.features.topo_relation_score, 0.0)
+
+        # 4) Stale prior invalidation + retrieve(as_of_ns=None) evidence learned_ns propagation
+        retriever.graph.mark_edge_stale("prior_edge:p_mug_fut", stale_since_ns=850)
+        r_mid = retriever.retrieve("mug", as_of_ns=820, pose_revision=1, max_hops=0)
+        mug_mid = next(c for c in r_mid.candidates if c.entity_id == "inst:mug")
+        self.assertGreater(mug_mid.features.topo_relation_score, 0.0)
+        r_after_stale = retriever.retrieve("mug", as_of_ns=900, pose_revision=1, max_hops=0)
+        mug_after_stale = next(c for c in r_after_stale.candidates if c.entity_id == "inst:mug")
+        self.assertEqual(mug_after_stale.features.topo_relation_score, 0.0)
+
+        # When as_of_ns=None, emitted SceneDelta uses max contributing evidence timestamp (>= 950)
+        r_all = retriever.retrieve(
+            "desk lamp",
+            query_visual_vec=(0.0, 0.0, 1.0, 0.0),
+            as_of_ns=None,
+            emit_deltas=True,
+        )
+        self.assertGreater(len(r_all.emitted_deltas), 0)
+        top_delta = r_all.emitted_deltas[0]
+        self.assertGreaterEqual(top_delta.learned_ns, 950)
+        self.assertEqual(retriever.retrieve("mug", top_k=0).candidates, ())
+
+        # 5) Test early rejection of future-anchored HybridObjectRecord
+        r_early_sync = TreeGraphRetriever()
+        r_early_sync.sync_from_sources(ledger, hybrid_store=store, as_of_ns=250, pose_revision=1)
+        self.assertNotIn("inst:future_safe", r_early_sync.graph._nodes)
+
+    def test_large_radius_voxel_edge_overwrite_and_concurrent_out_of_order_deltas(self) -> None:
+        # 1) Large-radius entity bucket step in SubmapLocalVoxelIndex
+        vox = SubmapLocalVoxelIndex(voxel_size_m=0.5)
+        vox.set_submap_pose("s0", _se3_translation(0.0, 0.0, 0.0), pose_revision=1)
+        vox.upsert_entity(entity_id="big_bed", submap_id="s0", p_submap=(0.0, 0.0, 0.0), radius_m=2.4)
+        hits = vox.query_radius((2.3, 0.0, 0.0), radius_m=0.2)
+        self.assertEqual([h[0] for h in hits], ["big_bed"])
+
+        # 2) Bidirectional ::rev update when overwriting an existing GraphEdge
+        g = SpatioTemporalMemoryGraph()
+        g.upsert_node(GraphNode("a", "observation", "a", "s0"))
+        g.upsert_node(GraphNode("b", "observation", "b", "s0"))
+        g.add_edge(GraphEdge("e1", "a", "b", EDGE_TOPO_ADJACENCY, weight=0.9, valid=True))
+        g.add_edge(GraphEdge("e1", "a", "b", EDGE_TOPO_ADJACENCY, weight=0.3, valid=False))
+        self.assertFalse(g._edges["e1::rev"].valid)
+        self.assertAlmostEqual(g._edges["e1::rev"].weight, 0.3, places=5)
+
+        # 3) identity_swapped + out-of-order learned_ns poll_causal + concurrent threads
+        stream = SceneDeltaStream()
+        ev_swap = stream.emit(
+            delta_kind="target_stale",
+            entity_id="inst:chair",
+            label="chair",
+            observation_id="obs_1",
+            pose_revision=1,
+            timestamp_ns=900,
+            learned_ns=900,
+            confidence=0.9,
+            reason="identity_swapped",
+        )
+        ev_backfill = stream.emit(
+            delta_kind="place_discovered",
+            entity_id="room:hall",
+            label="hall",
+            observation_id="obs_0",
+            pose_revision=1,
+            timestamp_ns=100,
+            learned_ns=100,
+            confidence=0.8,
+            reason="new_region",
+        )
+        seen: set[int] = set()
+        batch1, cursor1 = stream.poll_causal(since_seq=0, seen_seqs=seen, as_of_ns=500, pose_revision=1)
+        self.assertEqual([d.seq for d in batch1], [ev_backfill.seq])
+        self.assertEqual(cursor1, 0)  # Must NOT jump past blocked seq=1!
+
+        batch2, cursor2 = stream.poll_causal(
+            since_seq=cursor1, seen_seqs=seen, as_of_ns=1000, pose_revision=1
+        )
+        self.assertEqual([d.seq for d in batch2], [ev_swap.seq])
+        self.assertEqual(cursor2, ev_backfill.seq)
+
+        errors: list[Exception] = []
+
+        def _writer() -> None:
+            try:
+                for i in range(40):
+                    stream.emit(
+                        delta_kind="target_candidate",
+                        entity_id=f"inst:t{i}",
+                        label="mug",
+                        observation_id="obs_0",
+                        pose_revision=1,
+                        timestamp_ns=1000 + i,
+                        learned_ns=1000 + i,
+                        confidence=0.7,
+                        reason="retrieval_hit",
+                    )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _reader() -> None:
+            try:
+                local_seen: set[int] = set()
+                cur = 0
+                for _ in range(40):
+                    _, cur = stream.poll_causal(since_seq=cur, seen_seqs=local_seen)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer), threading.Thread(target=_reader)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
