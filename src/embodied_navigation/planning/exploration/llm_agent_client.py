@@ -1085,6 +1085,7 @@ class AsyncDecisionRunner:
         *,
         stale_policy: str = "latest_submitted",
         max_verdict_age_s: float | None = None,
+        max_future_skew_s: float = 0.05,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         if stale_policy not in VALID_STALE_POLICIES:
@@ -1096,9 +1097,13 @@ class AsyncDecisionRunner:
             resolved_max_age = _finite_float(max_verdict_age_s, "max_verdict_age_s")
             if resolved_max_age <= 0.0:
                 raise ValueError("max_verdict_age_s must be positive")
+        resolved_future_skew = _finite_float(max_future_skew_s, "max_future_skew_s")
+        if resolved_future_skew < 0.0:
+            raise ValueError("max_future_skew_s must be non-negative")
         self._evaluator = evaluator
         self._stale_policy = stale_policy
         self._max_verdict_age_s = resolved_max_age
+        self._max_future_skew_s = resolved_future_skew
         self._clock_fn = clock_fn if clock_fn is not None else time.monotonic
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -1111,6 +1116,7 @@ class AsyncDecisionRunner:
         self._dropped_stale = 0
         self._stale_completed_dropped = 0
         self._expired_verdicts_dropped = 0
+        self._future_verdicts_dropped = 0
         self._closed = False
         self._next_frame_seq = 0
         self._latest_submitted_frame_seq = 0
@@ -1223,21 +1229,28 @@ class AsyncDecisionRunner:
                     and self._latest_submitted_action_epoch is not None
                     and job.action_epoch < self._latest_submitted_action_epoch
                 )
+                now_check = float(self._clock_fn())
+                future_capture = (
+                    job.capture_time_s is not None
+                    and job.capture_time_s > (now_check + self._max_future_skew_s)
+                )
                 expired_age = (
                     self._max_verdict_age_s is not None
                     and job.capture_time_s is not None
-                    and (self._clock_fn() - job.capture_time_s) > self._max_verdict_age_s
+                    and (now_check - job.capture_time_s) > self._max_verdict_age_s
                 )
                 if self._stale_policy == "latest_submitted":
                     stale_frame = job.frame_seq < self._latest_submitted_frame_seq
-                    if expired_age:
+                    if future_capture:
+                        self._future_verdicts_dropped += 1
+                    elif expired_age:
                         self._expired_verdicts_dropped += 1
                     elif not stale_frame and not stale_epoch:
                         self._latest_verdict = verdict
                         self._latest_verdict_capture_time_s = job.capture_time_s
                 else:
                     stale_frame = job.frame_seq <= self._latest_completed_frame_seq
-                    if not stale_epoch:
+                    if not stale_epoch and not future_capture:
                         self._latest_completed_frame_seq = max(
                             self._latest_completed_frame_seq, job.frame_seq
                         )
@@ -1246,7 +1259,9 @@ class AsyncDecisionRunner:
                             or job.action_epoch > self._latest_completed_action_epoch
                         ):
                             self._latest_completed_action_epoch = job.action_epoch
-                    if expired_age:
+                    if future_capture:
+                        self._future_verdicts_dropped += 1
+                    elif expired_age:
                         self._expired_verdicts_dropped += 1
                     elif stale_frame or stale_epoch:
                         self._stale_completed_dropped += 1
@@ -1287,6 +1302,9 @@ class AsyncDecisionRunner:
 
         with self._cond:
             if self._closed:
+                return False
+            if resolved_capture_time > float(self._clock_fn()) + self._max_future_skew_s:
+                self._future_verdicts_dropped += 1
                 return False
             if frame_seq is None:
                 self._next_frame_seq += 1
@@ -1366,6 +1384,9 @@ class AsyncDecisionRunner:
                 and verdict.action_epoch < self._latest_submitted_action_epoch
             ):
                 return None
+            if capture_time is not None and capture_time > (check_now + self._max_future_skew_s):
+                self._future_verdicts_dropped += 1
+                return None
             if (
                 self._max_verdict_age_s is not None
                 and capture_time is not None
@@ -1401,6 +1422,7 @@ class AsyncDecisionRunner:
                 "latest_completed_frame_seq": self._latest_completed_frame_seq,
                 "stale_completed_dropped": self._stale_completed_dropped,
                 "expired_verdicts_dropped": self._expired_verdicts_dropped,
+                "future_verdicts_dropped": self._future_verdicts_dropped,
                 "p50_ms": _percentile(sorted_lat, 0.50),
                 "p95_ms": _percentile(sorted_lat, 0.95),
             }

@@ -1179,5 +1179,201 @@ class TestAstraAuditFixes12Items(unittest.TestCase):
         self.assertEqual(arbiter.metrics()["fork_triggers"], 1)
 
 
+class TestAstraRound2Fixes6Items(unittest.TestCase):
+    def test_1_and_2_timeout_and_toctou_takeover_never_cancel_or_crash(self) -> None:
+        # 1) During continue/timeout, concurrent publisher takes over active_seq -> must NOT cancel!
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_to"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            mb.mkdir(parents=True, exist_ok=True)
+            (mb / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0, 0, 0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 1, "current_epoch": 1, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ticks = [0]
+
+            def _takeover_on_tick() -> None:
+                ticks[0] += 1
+                if ticks[0] == 2:
+                    (mb / "observation.json").write_text(
+                        json.dumps(
+                            {
+                                "pose": {"source": "livo_post_vio", "position_xyz_m": [0, 0, 0], "yaw_rad": 0.0},
+                                "waypoints": {"active_seq": 99, "current_epoch": 5, "phase": "cruise"},
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+
+            adapter = DynaNavAdapter(
+                run_dir,
+                pose_source="livo_post_vio",
+                tick_hook=_takeover_on_tick,
+                poll_interval_s=0.005,
+                step_timeout_s=0.3,
+            )
+            self.addCleanup(adapter.close)
+            res = adapter.wait_for_action_with_arbiter(
+                {"seq": 1, "action": "goto", "goal_xyz_m": [3.0, 0.0, 0.0], "action_epoch": 1, "run_id": adapter.run_id}
+            )
+            self.assertEqual(res["status"], "superseded_by_concurrent_action")
+            self.assertFalse(res["confirmed"])
+            inbox = mb / "waypoint-inbox"
+            self.assertFalse(inbox.exists() and any(inbox.iterdir()))
+
+        # 2) TOCTOU race between obs_dispatch check and submit_* when another publisher jumps epoch:
+        #    must return superseded_by_concurrent_action instead of raising ValueError!
+        with tempfile.TemporaryDirectory() as tmp2:
+            run_dir2 = Path(tmp2) / "run_toctou"
+            mb2 = waypoint_mailbox.mailbox_for(run_dir2)
+            mb2.mkdir(parents=True, exist_ok=True)
+            (mb2 / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0, 0, 0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 1, "current_epoch": 1, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter2 = DynaNavAdapter(
+                run_dir2,
+                pose_source="livo_post_vio",
+                localization_health_provider=lambda _obs: LocalizationHealth(status="degraded_vio"),
+                poll_interval_s=0.005,
+                step_timeout_s=0.3,
+            )
+            self.addCleanup(adapter2.close)
+            orig_submit_cancel = adapter2.submit_cancel
+
+            def _raced_submit_cancel(**kwargs):
+                adapter2._action_epoch = 10
+                return orig_submit_cancel(**kwargs)
+
+            adapter2.submit_cancel = _raced_submit_cancel  # type: ignore[method-assign]
+            res_race = adapter2.wait_for_action_with_arbiter(
+                {"seq": 1, "action": "goto", "goal_xyz_m": [3.0, 0.0, 0.0], "action_epoch": 1, "run_id": adapter2.run_id}
+            )
+            self.assertEqual(res_race["status"], "superseded_by_concurrent_action")
+            self.assertFalse(res_race["confirmed"])
+
+    def test_3_future_rgb_frame_and_future_capture_time_rejected(self) -> None:
+        clock = _FakeClock(100.0)
+        runner = AsyncDecisionRunner(
+            lambda _p: SentinelVerdict(act="STOP", reason="future_leak", latency_ms=5.0),
+            stale_policy="completed_watermark",
+            max_verdict_age_s=1.2,
+            clock_fn=clock,
+        )
+        self.addCleanup(runner.shutdown)
+        self.assertFalse(runner.submit({"frame": 1}, frame_seq=1, action_epoch=1, capture_time_s=105.0))
+        self.assertEqual(runner.stats()["future_verdicts_dropped"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frames_dir = Path(tmp) / "interactive_frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            img = frames_dir / "rgb_000001.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfuture")
+            (frames_dir / "index.jsonl").write_text(
+                json.dumps({"frame": 1, "source_time_s": 50.0, "path": str(img)}) + "\n",
+                encoding="utf-8",
+            )
+            sim_frame = {"latest": str(img), "index": str(frames_dir / "index.jsonl")}
+            cap = DynaNavAdapter._resolve_sim_frame_capture_time_s(sim_frame, {"sim_s": 20.0})
+            self.assertIsNotNone(cap)
+            self.assertGreater(cap, time.monotonic() + 20.0)
+            # Explicit future captured_monotonic_s is preserved and rejected by AsyncDecisionRunner
+            self.assertFalse(
+                runner.submit({"frame": 2}, frame_seq=2, action_epoch=1, capture_time_s=clock() + 10.0)
+            )
+
+    def test_4_and_6_relocalize_resume_preserves_reverse_and_handles_terminal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_rev"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            mb.mkdir(parents=True, exist_ok=True)
+            (mb / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "pose": {"source": "livo_post_vio", "position_xyz_m": [0, 0, 0], "yaw_rad": 0.0},
+                        "waypoints": {"active_seq": 1, "current_epoch": 1, "phase": "cruise"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter = DynaNavAdapter(run_dir, pose_source="livo_post_vio", poll_interval_s=0.005, step_timeout_s=1.0)
+            self.addCleanup(adapter.close)
+
+            # Seed seq=1 reverse=True goto -> seq=2 yaw_accepted + yaw_complete -> check resumed goto has reverse=True!
+            submitted_gotos: list[dict] = []
+            orig_submit_goto = adapter.submit_goto
+
+            def _capture_goto(goal_xyz, **kwargs):
+                res_p = orig_submit_goto(goal_xyz, **kwargs)
+                submitted_gotos.append(res_p)
+                return res_p
+
+            adapter.submit_goto = _capture_goto  # type: ignore[method-assign]
+            p1 = adapter.submit_goto([1.0, 0.0, 0.0], reverse=True)
+            self.assertTrue(p1["reverse"])
+
+            # Fake arbiter triggering yaw once, then healthy, and writing receipts
+            health_calls = [0]
+
+            def _health(_obs):
+                health_calls[0] += 1
+                if health_calls[0] == 1:
+                    return LocalizationHealth(status="needs_active_loop", needs_active_loop=True)
+                return LocalizationHealth(status="healthy")
+
+            adapter.localization_health_provider = _health
+            step_cnt = [0]
+
+            def _tick() -> None:
+                step_cnt[0] += 1
+                if step_cnt[0] == 2:
+                    # Accept seq=2 yaw AND complete seq=2 yaw
+                    with (mb / "receipts.jsonl").open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"run_id": adapter.run_id, "seq": 2, "event": "yaw_accepted"}) + "\n")
+                        fh.write(json.dumps({"run_id": adapter.run_id, "seq": 2, "event": "yaw_complete"}) + "\n")
+                elif len(submitted_gotos) >= 2:
+                    # On resumed goto (seq=3), emit terminal to test Item 6 (recoverable=False, status='terminal')!
+                    with (mb / "receipts.jsonl").open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"run_id": adapter.run_id, "event": "terminal", "reason": "estop"}) + "\n")
+
+            adapter.tick_hook = _tick
+            res = adapter.wait_for_action_with_arbiter(p1, target_label="chair")
+            self.assertGreaterEqual(len(submitted_gotos), 2)
+            self.assertTrue(submitted_gotos[-1]["reverse"])
+            self.assertEqual(res["status"], "terminal")
+            self.assertFalse(res["recoverable"])
+            self.assertFalse(res["confirmed"])
+
+    def test_5_wait_control_receipt_filters_by_run_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_alpha"
+            mb = waypoint_mailbox.mailbox_for(run_dir)
+            mb.mkdir(parents=True, exist_ok=True)
+            adapter = DynaNavAdapter(run_dir, pose_source="livo_post_vio", run_id="run_alpha", poll_interval_s=0.005)
+            self.addCleanup(adapter.close)
+
+            # Write foreign run_id terminal & matching seq cancel_accepted BEFORE valid run_alpha cancel_accepted
+            with (mb / "receipts.jsonl").open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"run_id": "run_beta", "event": "terminal", "reason": "other_run"}) + "\n")
+                fh.write(json.dumps({"run_id": "run_beta", "seq": 7, "event": "cancel_accepted"}) + "\n")
+                fh.write(json.dumps({"run_id": "run_alpha", "seq": 7, "event": "waypoint_rejected"}) + "\n")
+
+            cursor = waypoint_mailbox.ReceiptCursor(mb)
+            row = adapter._wait_control_receipt(cursor, 7, {"cancel_accepted"}, since_index=0, timeout_s=0.1)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["run_id"], "run_alpha")
+            self.assertEqual(row["event"], "waypoint_rejected")
+
+
 if __name__ == "__main__":
     unittest.main()
