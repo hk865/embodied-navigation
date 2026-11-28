@@ -69,7 +69,7 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
         self.assertEqual(wilson_ci(0, 0), (0.0, 0.0))
 
     def test_parity_columns_stop_requirement_and_dual_radius(self) -> None:
-        # 1) Reached 0.20 m but failed to call STOP (budget_exhausted) -> SR=0, OSR=1 across all radii
+        # 1) Reached 0.20 m but failed to call STOP (budget_exhausted) -> SR=0, OSR=1 when same-step flags given
         row_no_stop = {
             "subtask_id": "goal_01",
             "target_category": "bed",
@@ -82,6 +82,13 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
             "end_gt_euc_m": 0.40,
             "min_gt_geo_m": 0.18,
             "min_gt_euc_m": 0.35,
+            "reached_by_radius": {
+                "vp_geo_0_25m": True,
+                "vp_geo_1_0m": True,
+                "vp_geo_1_8m": True,
+                "dual_gate_1_0m": True,
+                "dual_gate_1_8m": True,
+            },
             "stop_called": False,
             "termination_reason": "environment_budget_exhausted",
         }
@@ -93,7 +100,7 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
             self.assertEqual(p1["metrics"][col]["osr"], 1.0)
             self.assertTrue(p1["metrics"][col]["osr_exact"])
 
-        # 2) Explicit STOP at geo=0.98 m, euc=2.34 m -> passes vp_geo@1.0m, fails dual_gate@1.8m & vp_geo@0.25m
+        # 2) Valid single-stop at geo=0.98 m, euc=2.34 m (no false_stops) -> passes vp_geo@1.0m, fails dual_gate@1.8m & vp_geo@0.25m
         row_vp_only = {
             "subtask_id": "goal_01",
             "target_category": "chair",
@@ -105,7 +112,7 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
             "end_gt_geo_m": 0.98,
             "end_gt_euc_m": 2.34,
             "termination_reason": "verified_object_proximity",
-            "false_stops": 1,
+            "false_stops": 0,
         }
         p2 = evaluate_subtask_parity(row_vp_only, scene_id="00810-CrMo8WxCyVb", subtask_index=1)
         self.assertTrue(p2["stop_called"])
@@ -114,6 +121,82 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
         self.assertAlmostEqual(p2["metrics"]["vp_geo_1_0m"]["spl"], 0.5, places=4)
         self.assertEqual(p2["metrics"]["dual_gate_1_0m"]["sr"], 0.0)
         self.assertEqual(p2["metrics"]["dual_gate_1_8m"]["sr"], 0.0)
+
+        # 3) Official single-stop vp_geo_* must NOT allow retry after rejected/false first STOP
+        row_retry_after_reject = {
+            "subtask_id": "goal_03",
+            "target_category": "couch",
+            "valid_gt": True,
+            "sr": 1.0,
+            "first_stop_sr": 0.0,
+            "osr": 1.0,
+            "stop_radius_m": 1.8,
+            "optimal_geodesic_m": 2.0,
+            "traveled_m": 8.0,
+            "end_gt_geo_m": 0.20,
+            "end_gt_euc_m": 0.45,
+            "termination_reason": "verified_object_proximity",
+            "false_stops": 0,
+        }
+        p3 = evaluate_subtask_parity(
+            row_retry_after_reject,
+            scene_id="00800-TEEsavR23oF",
+            subtask_index=3,
+            trace_audit={"finish_rejected_count": 1, "stop_called_accepted": True},
+        )
+        self.assertEqual(p3["metrics"]["dual_gate_1_8m"]["sr"], 1.0)
+        self.assertEqual(p3["metrics"]["vp_geo_0_25m"]["sr"], 0.0)
+        self.assertEqual(p3["metrics"]["vp_geo_1_0m"]["sr"], 0.0)
+
+        # New runner format with explicit first_stop_gt_geo_m truncates vp_geo_* at first stop
+        row_first_stop_logged = {
+            **row_retry_after_reject,
+            "first_stop_gt_geo_m": 3.5,
+            "first_stop_traveled_m": 2.0,
+        }
+        p3b = evaluate_subtask_parity(row_first_stop_logged, scene_id="00800-TEEsavR23oF", subtask_index=3)
+        self.assertEqual(p3b["metrics"]["vp_geo_1_0m"]["sr"], 0.0)
+        self.assertEqual(p3b["metrics"]["dual_gate_1_8m"]["sr"], 1.0)
+
+        # 4) Unsynchronized min_gt_geo_m + min_gt_euc_m without same-step reached_by_radius MUST NOT fake dual_gate OSR or osr_exact
+        row_unsync = {
+            "subtask_id": "goal_01",
+            "target_category": "chair",
+            "valid_gt": True,
+            "sr": 0.0,
+            "osr": 1.0,
+            "optimal_geodesic_m": 4.0,
+            "traveled_m": 10.0,
+            "end_gt_geo_m": 5.0,
+            "end_gt_euc_m": 5.0,
+            "min_gt_geo_m": 0.10,
+            "min_gt_euc_m": 0.40,
+            "stop_called": False,
+            "termination_reason": "environment_budget_exhausted",
+        }
+        p4 = evaluate_subtask_parity(row_unsync, scene_id="00800-TEEsavR23oF", subtask_index=1)
+        self.assertEqual(p4["metrics"]["dual_gate_1_0m"]["osr"], 0.0)
+        self.assertFalse(p4["metrics"]["dual_gate_1_0m"]["osr_exact"])
+        self.assertFalse(p4["metrics"]["dual_gate_1_8m"]["osr_exact"])
+        self.assertFalse(p4["metrics"]["vp_geo_0_25m"]["osr_exact"])
+
+        # 5) Strict `<` threshold on official viewpoint_geodesic (0.2504 or exact 0.25 must be False)
+        row_exact_boundary = {
+            "subtask_id": "goal_01",
+            "target_category": "chair",
+            "valid_gt": True,
+            "sr": 1.0,
+            "optimal_geodesic_m": 2.0,
+            "traveled_m": 2.0,
+            "end_gt_geo_m": 0.2504,
+            "end_gt_euc_m": 0.50,
+            "first_stop_gt_geo_m": 0.2500,
+            "first_stop_traveled_m": 2.0,
+            "termination_reason": "verified_object_proximity",
+        }
+        p5 = evaluate_subtask_parity(row_exact_boundary, scene_id="00800-TEEsavR23oF", subtask_index=1)
+        self.assertEqual(p5["metrics"]["vp_geo_0_25m"]["sr"], 0.0)
+        self.assertEqual(p5["metrics"]["vp_geo_1_0m"]["sr"], 1.0)
 
     def test_replay_run_directory_splits_dev_unseen_and_reconciles_denominators(self) -> None:
         from scripts.eval_habitat_scorer import main as scorer_cli_main
@@ -232,7 +315,7 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Scene 3: Unseen crashed scene
+            # Scene 3: Unseen partially-crashed scene (1 completed subtask before crash)
             d2 = root / "00877-crashedB"
             d2.mkdir(parents=True)
             (d2 / "habitat_eval_report.json").write_text(
@@ -241,7 +324,21 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
                         "scene_id": "00877-crashedB",
                         "status": "error",
                         "error": "RuntimeError: EGL_BAD_ALLOC",
-                        "subtasks": [],
+                        "subtasks": [
+                            {
+                                "subtask_id": "goal_01",
+                                "target_category": "chair",
+                                "valid_gt": True,
+                                "sr": 1.0,
+                                "first_stop_sr": 1.0,
+                                "osr": 1.0,
+                                "optimal_geodesic_m": 2.0,
+                                "traveled_m": 2.0,
+                                "end_gt_geo_m": 0.40,
+                                "end_gt_euc_m": 0.80,
+                                "termination_reason": "verified_object_proximity",
+                            }
+                        ],
                     }
                 ),
                 encoding="utf-8",
@@ -258,8 +355,8 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
             self.assertEqual(denom["scenes_found"], 3)
             self.assertEqual(denom["scenes_crashed"], 1)
             self.assertEqual(denom["scenes_missing"], ["00999"])
-            self.assertEqual(denom["subtasks_total"], 4)
-            self.assertEqual(denom["subtasks_included"], 3)
+            self.assertEqual(denom["subtasks_total"], 5)
+            self.assertEqual(denom["subtasks_included"], 4)
             self.assertEqual(denom["subtasks_excluded_no_gt"], 1)
             self.assertEqual(denom["subtasks_timed_out"], 1)
 
@@ -267,8 +364,8 @@ class TestHabitatOfficialScorerParity(unittest.TestCase):
             unseen_over = rep["splits"]["unseen"]["overall"]
             self.assertEqual(dev_over["n_included"], 1)
             self.assertEqual(dev_over["columns"]["vp_geo_0_25m"]["sr"], 1.0)
-            self.assertEqual(unseen_over["n_included"], 2)
-            self.assertEqual(unseen_over["columns"]["dual_gate_1_0m"]["sr"], 0.5)
+            self.assertEqual(unseen_over["n_included"], 3)
+            self.assertAlmostEqual(unseen_over["columns"]["dual_gate_1_0m"]["sr"], round(2 / 3, 4), places=4)
             self.assertEqual(rep["splits"]["unseen"]["subtask_1"]["columns"]["dual_gate_1_0m"]["sr"], 1.0)
             self.assertEqual(rep["splits"]["unseen"]["subtasks_2_plus"]["columns"]["dual_gate_1_0m"]["sr"], 0.0)
 
@@ -342,6 +439,16 @@ class TestSurroundViewsMapFeedsAndPixelGoal(unittest.TestCase):
             backproject_pixel_3d(bad_depth, (32.0, 32.0), robot_xyz_mem=[0.0, 0.0, 0.0], robot_yaw_rad=0.0)
         )
 
+        # Thin foreground pixel (1.0m) surrounded by 4.0m background wall in 9x9 patch must keep d_center=1.0m
+        thin_fg = np.full((64, 64), 4.0, dtype=np.float32)
+        thin_fg[32, 32] = 1.0
+        p_thin = backproject_pixel_3d(
+            thin_fg, (32.0, 32.0), robot_xyz_mem=[0.0, 0.0, 0.0], robot_yaw_rad=0.0, view="front"
+        )
+        self.assertIsNotNone(p_thin)
+        self.assertAlmostEqual(p_thin["planar_depth_m"], 1.0, places=3)
+        self.assertAlmostEqual(p_thin["world_xyz"][0], 1.0, places=3)
+
     def test_surround_rendering_map_panel_and_body_clearance(self) -> None:
         obs = {
             "color_sensor": np.full((64, 64, 3), 200, dtype=np.uint8),
@@ -359,9 +466,16 @@ class TestSurroundViewsMapFeedsAndPixelGoal(unittest.TestCase):
             self.assertEqual(len(sep), 4)
             self.assertTrue(all(att.path.is_file() for att in sep))
 
-            mos = render_surround_images(obs=obs, frames_dir=fdir, seq=2, surround_mode="mosaic2x2")
-            self.assertEqual(len(mos), 1)
-            with Image.open(mos[0].path) as im:
+            mos_init = render_surround_images(
+                obs=obs, frames_dir=fdir, seq=1, surround_mode="mosaic2x2", prefix="init"
+            )
+            mos_tool = render_surround_images(
+                obs=obs, frames_dir=fdir, seq=1, surround_mode="mosaic2x2", prefix="tool"
+            )
+            self.assertEqual(len(mos_init), 1)
+            self.assertEqual(len(mos_tool), 1)
+            self.assertNotEqual(mos_init[0].path, mos_tool[0].path)
+            with Image.open(mos_init[0].path) as im:
                 self.assertEqual(im.size, (128, 128))
 
             # Graceful fallback when side cameras missing

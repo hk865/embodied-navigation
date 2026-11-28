@@ -130,11 +130,11 @@ def wilson_ci(successes: int, total: int, z: float = 1.959963984540054) -> tuple
 
 
 def is_official_viewpoint_reached(geo_to_vp_m: float, success_distance_m: float) -> bool:
-    """True iff geodesic distance to nearest valid object viewpoint is <= ``success_distance_m``."""
+    """True iff geodesic distance to nearest valid object viewpoint is strictly < ``success_distance_m``."""
     return (
         math.isfinite(float(geo_to_vp_m))
         and float(geo_to_vp_m) >= 0.0
-        and float(geo_to_vp_m) <= float(success_distance_m)
+        and float(geo_to_vp_m) < float(success_distance_m)
     )
 
 
@@ -177,12 +177,12 @@ def _classify_failure_bucket(
         return skipped_reason or "no_reachable_gt"
     term = str(termination_reason or "").strip().lower()
     st = str(scene_status or "ok").strip().lower()
-    if st in ("error", "crashed") or any(k in term for k in ("error", "exception", "corrupt", "content_filter")):
-        if "timeout" in term or "http_504" in term or "timed_out" in term:
-            return "timed_out"
-        return "crashed"
-    if "timeout" in term or "timed_out" in term:
+    if "timeout" in term or "timed_out" in term or "http_504" in term:
         return "timed_out"
+    if any(k in term for k in ("error", "exception", "corrupt", "content_filter")):
+        return "crashed"
+    if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
+        return "completed"
     if term == "environment_budget_exhausted":
         return "budget_exhausted"
     if term == "zero_motion_deadlock":
@@ -191,6 +191,8 @@ def _classify_failure_bucket(
         return "max_turns_reached"
     if term == "no_tool_calls_after_nudges":
         return "no_tool_calls_after_nudges"
+    if st in ("error", "crashed"):
+        return "crashed"
     if trace_audit and int(trace_audit.get("gateway_error_turns", 0)) > 0 and not term:
         return "timed_out"
     return "completed"
@@ -223,40 +225,81 @@ def evaluate_subtask_parity(
     end_geo = _to_finite_float(subtask_row.get("end_gt_geo_m"))
     end_euc = _to_finite_float(subtask_row.get("end_gt_euc_m"))
     has_min_geo = subtask_row.get("min_gt_geo_m") is not None
-    has_min_euc = subtask_row.get("min_gt_euc_m") is not None
     min_geo = _to_finite_float(subtask_row.get("min_gt_geo_m"))
     min_euc = _to_finite_float(subtask_row.get("min_gt_euc_m"))
     recorded_osr = float(subtask_row.get("osr", 0.0) or 0.0) > 0.0
     stop_called = _infer_stop_called(subtask_row, trace_audit)
+    reached_map = subtask_row.get("reached_by_radius")
+
+    # Official single-stop (vp_geo_*) terminates on the FIRST finish_task call without retries.
+    has_first_stop_geo = subtask_row.get("first_stop_gt_geo_m") is not None
+    if has_first_stop_geo:
+        vp_stop_called = True
+        vp_stop_geo = _to_finite_float(subtask_row.get("first_stop_gt_geo_m"))
+        vp_traveled = max(
+            0.0,
+            float(
+                subtask_row.get("first_stop_traveled_m")
+                if subtask_row.get("first_stop_traveled_m") is not None
+                else traveled_m
+            ),
+        )
+    else:
+        first_stop_rejected_or_false = (
+            int(subtask_row.get("false_stops", 0) or 0) > 0
+            or (trace_audit is not None and int(trace_audit.get("finish_rejected_count", 0)) > 0)
+            or (
+                isinstance(subtask_row.get("first_stop_sr"), (int, float))
+                and float(subtask_row["first_stop_sr"]) == 0.0
+                and stop_called
+                and float(subtask_row.get("sr", 0.0) or 0.0) > 0.0
+            )
+        )
+        vp_stop_called = bool(stop_called and not first_stop_rejected_or_false)
+        vp_stop_geo = end_geo if vp_stop_called else float("inf")
+        vp_traveled = traveled_m
+
+    row_stop_radius = subtask_row.get("stop_radius_m")
+    is_explicit_1p8m = (
+        isinstance(row_stop_radius, (int, float))
+        and not isinstance(row_stop_radius, bool)
+        and abs(float(row_stop_radius) - 1.8) <= 1e-6
+    )
 
     metrics: dict[str, dict[str, Any]] = {}
     if valid_gt and bucket not in ("crashed",):
         for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
+            has_same_step_flag = (
+                isinstance(reached_map, Mapping)
+                and isinstance(reached_map.get(col_name), bool)
+            )
             if criterion == "viewpoint_geodesic":
-                end_reached = is_official_viewpoint_reached(end_geo, radius_m)
-                if has_min_geo:
-                    traj_reached = is_official_viewpoint_reached(min_geo, radius_m)
+                end_reached = is_official_viewpoint_reached(vp_stop_geo, radius_m)
+                if has_same_step_flag:
+                    traj_reached = bool(reached_map[col_name])
                     osr_exact = True
-                elif col_name == "vp_geo_1_8m" and recorded_osr:
-                    traj_reached = True
+                elif has_min_geo:
+                    traj_reached = is_official_viewpoint_reached(min_geo, radius_m)
                     osr_exact = False
                 else:
                     traj_reached = end_reached
                     osr_exact = False
+                success = bool(vp_stop_called and end_reached)
+                spl_val = compute_spl(success, opt_geo, vp_traveled)
             else:
                 end_reached = is_geodesic_target_reached(end_geo, end_euc, radius_m)
-                if has_min_geo and has_min_euc:
-                    traj_reached = is_geodesic_target_reached(min_geo, min_euc, radius_m)
+                if has_same_step_flag:
+                    traj_reached = bool(reached_map[col_name])
                     osr_exact = True
-                elif col_name == "dual_gate_1_8m":
+                elif col_name == "dual_gate_1_8m" and is_explicit_1p8m:
                     traj_reached = recorded_osr or end_reached
-                    osr_exact = True
+                    osr_exact = False
                 else:
                     traj_reached = end_reached
                     osr_exact = False
+                success = bool(stop_called and end_reached)
+                spl_val = compute_spl(success, opt_geo, traveled_m)
 
-            success = bool(stop_called and end_reached)
-            spl_val = compute_spl(success, opt_geo, traveled_m)
             metrics[col_name] = {
                 "sr": 1.0 if success else 0.0,
                 "osr": 1.0 if (traj_reached or success) else 0.0,
@@ -492,13 +535,17 @@ def replay_run_directory(
             records.append(rec)
             scene_recs.append(rec)
 
-        if scene_status.lower() in ("error", "crashed") and not scene_recs:
+        if scene_status.lower() in ("error", "crashed"):
             crashed_scenes.append(
                 {
                     "scene_id": scene_id,
                     "scene_code": scene_code,
                     "split": classify_scene_split(scene_id),
-                    "error": str(rep.get("error") or "scene_crashed_without_subtasks"),
+                    "completed_subtasks": sum(1 for r in scene_recs if r.get("included")),
+                    "error": str(
+                        rep.get("error")
+                        or ("scene_crashed_partial_subtasks" if scene_recs else "scene_crashed_without_subtasks")
+                    ),
                 }
             )
         per_scene[rp.parent.name] = {

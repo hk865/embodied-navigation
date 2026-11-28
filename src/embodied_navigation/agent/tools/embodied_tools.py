@@ -105,6 +105,7 @@ def build_agent_tools(
             surround_mode=surround_norm,
             front_vis_path=daemon.current_vis_rgb_path,
             front_raw_path=daemon.current_raw_rgb_path,
+            prefix="tool",
         )
         imgs.extend(
             render_map_attachments(
@@ -116,6 +117,7 @@ def build_agent_tools(
                 include_floorplan=include_floorplan,
                 include_local_map=include_local_map,
                 force_floorplan=force_floorplan,
+                prefix="tool",
             )
         )
         return tuple(imgs)
@@ -396,6 +398,7 @@ def build_agent_tools(
                     include_floorplan=include_fp,
                     include_local_map=include_local,
                     force_floorplan=include_fp,
+                    prefix="tool",
                 )
             )
         if c2f["needs_l3_verification"] or def_rgbs:

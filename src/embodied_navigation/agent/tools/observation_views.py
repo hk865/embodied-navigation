@@ -109,11 +109,13 @@ def render_surround_images(
     surround_mode: str = "none",
     front_vis_path: Path | None = None,
     front_raw_path: Path | None = None,
+    prefix: str = "",
 ) -> list[ImageAttachment]:
     """Build monocular, ``separate4``, or ``mosaic2x2`` RGB attachments inside ``frames_dir``."""
     from PIL import Image, ImageDraw
 
     mode = normalize_surround_mode(surround_mode)
+    file_prefix = f"{prefix.strip('_')}_" if str(prefix or "").strip("_") else ""
     best_front_path = (
         front_vis_path
         if (front_vis_path is not None and front_vis_path.is_file())
@@ -127,7 +129,7 @@ def render_surround_images(
         if arr0 is None:
             return []
         frames_dir.mkdir(parents=True, exist_ok=True)
-        out0 = frames_dir / f"surround_front_{seq:05d}.png"
+        out0 = frames_dir / f"{file_prefix}surround_front_{seq:05d}.png"
         Image.fromarray(arr0).save(out0)
         return [ImageAttachment(out0, "front RGB camera")]
 
@@ -149,7 +151,7 @@ def render_surround_images(
         if best_front_path is not None:
             return [ImageAttachment(best_front_path, "front RGB camera")]
         frames_dir.mkdir(parents=True, exist_ok=True)
-        out0 = frames_dir / f"surround_front_{seq:05d}.png"
+        out0 = frames_dir / f"{file_prefix}surround_front_{seq:05d}.png"
         Image.fromarray(view_arrays["front"]).save(out0)
         return [ImageAttachment(out0, "front RGB camera")]
 
@@ -163,7 +165,7 @@ def render_surround_images(
             if sp.name == "front" and best_front_path is not None:
                 atts.append(ImageAttachment(best_front_path, f"front RGB camera ({sp.badge})"))
                 continue
-            out_p = frames_dir / f"surround_{sp.name}_{seq:05d}.png"
+            out_p = frames_dir / f"{file_prefix}surround_{sp.name}_{seq:05d}.png"
             Image.fromarray(arr).save(out_p)
             atts.append(ImageAttachment(out_p, f"{sp.name} RGB camera ({sp.badge})"))
         return atts
@@ -198,7 +200,7 @@ def render_surround_images(
     draw.line([(w, 0), (w, 2 * h)], fill=(148, 163, 184), width=2)
     draw.line([(0, h), (2 * w, h)], fill=(148, 163, 184), width=2)
 
-    mosaic_path = frames_dir / f"mosaic2x2_{seq:05d}.png"
+    mosaic_path = frames_dir / f"{file_prefix}mosaic2x2_{seq:05d}.png"
     canvas.save(mosaic_path)
     return [
         ImageAttachment(
@@ -281,11 +283,13 @@ def render_map_attachments(
     include_floorplan: bool = False,
     include_local_map: bool = False,
     force_floorplan: bool = False,
+    prefix: str = "",
 ) -> list[ImageAttachment]:
     """Render global 2.5D floorplan and/or ego-centric 2D local depth map attachments."""
     from PIL import Image
 
     mode = normalize_map_feed_mode(map_feed_mode)
+    file_prefix = f"{prefix.strip('_')}_" if str(prefix or "").strip("_") else ""
     want_global = bool(include_floorplan or force_floorplan or mode in ("local_and_global", "compact_panel"))
     want_local = bool(include_local_map or (include_floorplan and mode in ("local_and_global", "compact_panel")))
 
@@ -299,7 +303,7 @@ def render_map_attachments(
         cands = daemon.current_candidates(target_label)
         frames_dir.mkdir(parents=True, exist_ok=True)
         local_path = daemon.occ_grid.render_local_map(
-            frames_dir / f"local_map_{seq:05d}.png",
+            frames_dir / f"{file_prefix}local_map_{seq:05d}.png",
             robot_mem,
             yaw_rad,
             cands,
@@ -317,7 +321,7 @@ def render_map_attachments(
             panel = Image.new("RGB", (il.width + ig.width + 6, th), (21, 24, 30))
             panel.paste(il, (0, 0))
             panel.paste(ig, (il.width + 6, 0))
-            panel_path = frames_dir / f"map_panel_{seq:05d}.png"
+            panel_path = frames_dir / f"{file_prefix}map_panel_{seq:05d}.png"
             panel.save(panel_path)
             return [ImageAttachment(panel_path, "local 2D map (left) + global 2.5D floorplan (right)")]
 
@@ -416,19 +420,14 @@ def backproject_pixel_3d(
     c0, c1 = max(0, uc - r), min(w, uc + r + 1)
     patch = arr[r0:r1, c0:c1]
     valid = patch[np.isfinite(patch) & (patch >= float(min_range_m)) & (patch <= float(max_range_m))]
-    if valid.size == 0:
-        return None
 
-    d_patch = float(np.percentile(valid, 35))
     d_center = float(arr[vc, uc])
-    if (
-        math.isfinite(d_center)
-        and float(min_range_m) <= d_center <= float(max_range_m)
-        and abs(d_center - d_patch) <= 0.25
-    ):
+    if math.isfinite(d_center) and float(min_range_m) <= d_center <= float(max_range_m):
         d = d_center
+    elif valid.size > 0:
+        d = float(np.percentile(valid, 35))
     else:
-        d = d_patch
+        return None
 
     fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
     fy = fx

@@ -29,6 +29,7 @@ from embodied_navigation.agent.tools import (
     build_compact_map_digest,
     build_dual_radius_summary,
     evaluate_subtask_parity,
+    is_official_viewpoint_reached,
     normalize_map_feed_mode,
     normalize_surround_mode,
     render_map_attachments,
@@ -298,6 +299,24 @@ class HabitatAgentRunner:
             shared_context: PrefixStableContextManager | None = None
             runtime: EmbodiedAgentRuntime | None = None
 
+            def _empty_radius_flags() -> dict[str, bool]:
+                return {
+                    "vp_geo_0_25m": False,
+                    "vp_geo_1_0m": False,
+                    "vp_geo_1_8m": False,
+                    "dual_gate_1_0m": False,
+                    "dual_gate_1_8m": False,
+                }
+
+            def _eval_radius_flags(euc_m: float, geo_m: float) -> dict[str, bool]:
+                return {
+                    "vp_geo_0_25m": is_official_viewpoint_reached(geo_m, 0.25),
+                    "vp_geo_1_0m": is_official_viewpoint_reached(geo_m, 1.0),
+                    "vp_geo_1_8m": is_official_viewpoint_reached(geo_m, 1.8),
+                    "dual_gate_1_0m": is_geodesic_target_reached(geo_m, euc_m, 1.0),
+                    "dual_gate_1_8m": is_geodesic_target_reached(geo_m, euc_m, 1.8),
+                }
+
             active_state: dict[str, Any] = {
                 "target": "",
                 "gt_list": [],
@@ -308,8 +327,12 @@ class HabitatAgentRunner:
                 "oracle_reached": False,
                 "min_gt_geo_m": float("inf"),
                 "min_gt_euc_m": float("inf"),
+                "reached_by_radius": _empty_radius_flags(),
                 "first_stop_attempted": False,
                 "first_stop_success": False,
+                "first_stop_gt_geo_m": None,
+                "first_stop_gt_euc_m": None,
+                "first_stop_traveled_m": None,
                 "false_stops": 0,
                 "stop_verified_gt": False,
             }
@@ -317,8 +340,6 @@ class HabitatAgentRunner:
             def _record_step_proximity(
                 raw_sim: Any, cur_h: np.ndarray, p: dict[str, Any]
             ) -> None:
-                if active_state["oracle_reached"] and float(active_state["min_gt_geo_m"]) <= 0.25:
-                    return
                 e_pt, g_pt, r_pt, _ = self._eval_gt_proximity(
                     raw_sim, cur_h, active_state["gt_list"], active_state["stop_radius_m"]
                 )
@@ -328,6 +349,11 @@ class HabitatAgentRunner:
                     p["min_euc"] = e_pt
                 if r_pt:
                     p["reached"] = True
+                step_flags = _eval_radius_flags(e_pt, g_pt)
+                p_flags = p.setdefault("radius_flags", _empty_radius_flags())
+                for k, v in step_flags.items():
+                    if v:
+                        p_flags[k] = True
 
             def _flush_step_proximity(prog: dict[str, Any]) -> None:
                 if prog.get("reached"):
@@ -336,6 +362,11 @@ class HabitatAgentRunner:
                     active_state["min_gt_geo_m"] = float(prog["min_geo"])
                 if float(prog.get("min_euc", float("inf"))) < float(active_state["min_gt_euc_m"]):
                     active_state["min_gt_euc_m"] = float(prog["min_euc"])
+                p_flags = prog.get("radius_flags") or {}
+                r_map = active_state["reached_by_radius"]
+                for k, v in p_flags.items():
+                    if v:
+                        r_map[k] = True
 
             def _step_goal(goal_mem: Sequence[float]) -> dict[str, Any]:
                 goal_hab = np.asarray(mem_to_hab(goal_mem), dtype=np.float32)
@@ -659,6 +690,7 @@ class HabitatAgentRunner:
             )
 
             subtask_reports: list[dict[str, Any]] = []
+            raw_parity_reports: list[dict[str, Any]] = []
             init_obs_seq = [0]
             for sub_idx, subtask in enumerate(subtasks, start=1):
                 if independent_subtasks and sub_idx > 1:
@@ -703,22 +735,22 @@ class HabitatAgentRunner:
                     sim, sub_start_h, gt_list, subtask.stop_radius_m
                 )
                 if not gt_list or not math.isfinite(optimal_geo_m):
-                    subtask_reports.append(
-                        {
-                            "subtask_id": subtask.subtask_id,
-                            "target_category": subtask.target_category,
-                            "valid_gt": False,
-                            "skipped_reason": "no_reachable_gt",
-                            "sr": 0.0,
-                            "first_stop_sr": 0.0,
-                            "osr": 0.0,
-                            "spl": 0.0,
-                            "optimal_geodesic_m": None,
-                            "traveled_m": 0.0,
-                            "steps_used": 0,
-                            "memory_diagnostics": daemon.memory.diagnostic_metrics(),
-                        }
-                    )
+                    invalid_row = {
+                        "subtask_id": subtask.subtask_id,
+                        "target_category": subtask.target_category,
+                        "valid_gt": False,
+                        "skipped_reason": "no_reachable_gt",
+                        "sr": 0.0,
+                        "first_stop_sr": 0.0,
+                        "osr": 0.0,
+                        "spl": 0.0,
+                        "optimal_geodesic_m": None,
+                        "traveled_m": 0.0,
+                        "steps_used": 0,
+                        "memory_diagnostics": daemon.memory.diagnostic_metrics(),
+                    }
+                    subtask_reports.append(invalid_row)
+                    raw_parity_reports.append(invalid_row)
                     continue
 
                 active_state.update(
@@ -732,8 +764,12 @@ class HabitatAgentRunner:
                         "oracle_reached": bool(reached_init),
                         "min_gt_geo_m": float(optimal_geo_m),
                         "min_gt_euc_m": float(init_euc_m),
+                        "reached_by_radius": _eval_radius_flags(init_euc_m, optimal_geo_m),
                         "first_stop_attempted": False,
                         "first_stop_success": False,
+                        "first_stop_gt_geo_m": None,
+                        "first_stop_gt_euc_m": None,
+                        "first_stop_traveled_m": None,
                         "false_stops": 0,
                         "stop_verified_gt": False,
                     }
@@ -759,6 +795,7 @@ class HabitatAgentRunner:
                     surround_mode=self.surround_mode,
                     front_vis_path=daemon.current_vis_rgb_path,
                     front_raw_path=daemon.current_raw_rgb_path,
+                    prefix="init",
                 )
                 init_imgs.extend(
                     render_map_attachments(
@@ -769,6 +806,7 @@ class HabitatAgentRunner:
                         map_feed_mode=self.map_feed_mode,
                         include_floorplan=True,
                         force_floorplan=True,
+                        prefix="init",
                     )
                 )
 
@@ -812,11 +850,15 @@ class HabitatAgentRunner:
                 def _on_stop_attempt(ver: FinishCheckResult) -> None:
                     is_first = not active_state["first_stop_attempted"]
                     active_state["first_stop_attempted"] = True
+                    _, _, r_hab = daemon.agent_pose()
+                    euc_now, geo_now, reached_now, _ = self._eval_gt_proximity(
+                        sim, r_hab, gt_list, subtask.stop_radius_m
+                    )
+                    if is_first:
+                        active_state["first_stop_gt_geo_m"] = float(geo_now)
+                        active_state["first_stop_gt_euc_m"] = float(euc_now)
+                        active_state["first_stop_traveled_m"] = float(active_state["traveled_m"])
                     if ver.allowed:
-                        _, _, r_hab = daemon.agent_pose()
-                        _, _, reached_now, _ = self._eval_gt_proximity(
-                            sim, r_hab, gt_list, subtask.stop_radius_m
-                        )
                         if reached_now:
                             active_state["stop_verified_gt"] = True
                             active_state["oracle_reached"] = True
@@ -892,13 +934,19 @@ class HabitatAgentRunner:
                 )
                 min_geo_seen = min(float(active_state["min_gt_geo_m"]), float(end_geo))
                 min_euc_seen = min(float(active_state["min_gt_euc_m"]), float(end_euc))
+                end_flags = _eval_radius_flags(end_euc, end_geo)
+                reached_by_radius = dict(active_state["reached_by_radius"])
+                for k, v in end_flags.items():
+                    if v:
+                        reached_by_radius[k] = True
+                raw_traveled_m = float(active_state["traveled_m"])
                 sr = 1.0 if active_state["stop_verified_gt"] else 0.0
                 first_sr = 1.0 if active_state["first_stop_success"] else 0.0
                 osr = 1.0 if active_state["oracle_reached"] else 0.0
                 spl = compute_spl(
                     bool(active_state["stop_verified_gt"]),
                     optimal_geo_m,
-                    float(active_state["traveled_m"]),
+                    raw_traveled_m,
                 )
                 print(
                     f"[AgentRT sub {sub_idx}:{subtask.target_category}] sr={sr} osr={osr} spl={spl:.3f} "
@@ -906,6 +954,40 @@ class HabitatAgentRunner:
                     f"false_stops={active_state['false_stops']} end_geo={end_geo:.2f}m "
                     f"term={res.termination_reason} cache_hit={res.context_metrics.get('cache_hit_rate')}",
                     flush=True,
+                )
+                fs_geo_raw = active_state.get("first_stop_gt_geo_m")
+                fs_euc_raw = active_state.get("first_stop_gt_euc_m")
+                fs_trav_raw = active_state.get("first_stop_traveled_m")
+                raw_parity_row: dict[str, Any] = {
+                    "subtask_id": subtask.subtask_id,
+                    "target_category": subtask.target_category,
+                    "valid_gt": True,
+                    "sr": sr,
+                    "first_stop_sr": first_sr,
+                    "osr": osr,
+                    "stop_radius_m": float(subtask.stop_radius_m),
+                    "stop_called": bool(res.completed),
+                    "optimal_geodesic_m": float(optimal_geo_m),
+                    "traveled_m": raw_traveled_m,
+                    "false_stops": int(active_state["false_stops"]),
+                    "end_gt_euc_m": (None if not math.isfinite(end_euc) else float(end_euc)),
+                    "end_gt_geo_m": (None if not math.isfinite(end_geo) else float(end_geo)),
+                    "min_gt_euc_m": (None if not math.isfinite(min_euc_seen) else float(min_euc_seen)),
+                    "min_gt_geo_m": (None if not math.isfinite(min_geo_seen) else float(min_geo_seen)),
+                    "first_stop_gt_geo_m": (
+                        None if (fs_geo_raw is None or not math.isfinite(float(fs_geo_raw))) else float(fs_geo_raw)
+                    ),
+                    "first_stop_gt_euc_m": (
+                        None if (fs_euc_raw is None or not math.isfinite(float(fs_euc_raw))) else float(fs_euc_raw)
+                    ),
+                    "first_stop_traveled_m": (
+                        None if fs_trav_raw is None else float(fs_trav_raw)
+                    ),
+                    "reached_by_radius": reached_by_radius,
+                    "termination_reason": res.termination_reason,
+                }
+                parity_res = evaluate_subtask_parity(
+                    raw_parity_row, scene_id=self.scene_id, subtask_index=sub_idx
                 )
                 sub_row: dict[str, Any] = {
                     "subtask_id": subtask.subtask_id,
@@ -915,9 +997,10 @@ class HabitatAgentRunner:
                     "first_stop_sr": first_sr,
                     "osr": osr,
                     "spl": round(spl, 4),
+                    "stop_radius_m": float(subtask.stop_radius_m),
                     "stop_called": bool(res.completed),
                     "optimal_geodesic_m": round(optimal_geo_m, 2),
-                    "traveled_m": round(float(active_state["traveled_m"]), 2),
+                    "traveled_m": round(raw_traveled_m, 2),
                     "steps_used": res.turns_used,
                     "primitives_used": int(active_state["primitives_used"]),
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
@@ -926,14 +1009,17 @@ class HabitatAgentRunner:
                     "end_gt_geo_m": (None if not math.isfinite(end_geo) else round(end_geo, 3)),
                     "min_gt_euc_m": (None if not math.isfinite(min_euc_seen) else round(min_euc_seen, 3)),
                     "min_gt_geo_m": (None if not math.isfinite(min_geo_seen) else round(min_geo_seen, 3)),
+                    "first_stop_gt_geo_m": raw_parity_row["first_stop_gt_geo_m"],
+                    "first_stop_gt_euc_m": raw_parity_row["first_stop_gt_euc_m"],
+                    "first_stop_traveled_m": raw_parity_row["first_stop_traveled_m"],
+                    "reached_by_radius": reached_by_radius,
                     "termination_reason": res.termination_reason,
                     "context_metrics": res.context_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),
+                    "official_parity": parity_res["metrics"],
                 }
-                sub_row["official_parity"] = evaluate_subtask_parity(
-                    sub_row, scene_id=self.scene_id, subtask_index=sub_idx
-                )["metrics"]
                 subtask_reports.append(sub_row)
+                raw_parity_reports.append(raw_parity_row)
 
             valid_reports = [r for r in subtask_reports if r.get("valid_gt", True)]
             denom = max(1, len(valid_reports))
@@ -1001,7 +1087,7 @@ class HabitatAgentRunner:
                 "wall_s": round(time.perf_counter() - t_ep, 2),
                 "private_gt_counts": {k: len(v) for k, v in private_gt.items()},
                 "dual_radius_summary": build_dual_radius_summary(
-                    subtask_reports, scene_id=self.scene_id
+                    raw_parity_reports, scene_id=self.scene_id
                 ),
                 "subtasks": subtask_reports,
             }
