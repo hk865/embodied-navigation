@@ -35,6 +35,12 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ...common.geometry import wrap_angle
+from ...perception.dynamic_lidar_filter import (
+    DynamicLidarFilterConfig,
+    PerPointDynamicLidarFilter,
+    Se3Trajectory,
+)
+from ...perception.dynamic_track_estimator import localization_health_from_backend_status
 from .color_scan_context import ColorScanContextIndex
 from .correction import CorrectionAdmission
 from .floor_plane import FloorPlaneMeasurement, detect_floor_plane, project_coplanar_odom_delta
@@ -170,6 +176,12 @@ class BackendConfig:
     planar_ba_every: int = 0
     planar_ba_global_every: int = 0
     planar_ba_online_iterations: int = 6
+    # Optional causal dynamic-point filtering (disabled by default to keep 2 cm static baseline unchanged).
+    dynamic_filter_enabled: bool = False
+    dynamic_voxel_m: float = 0.15
+    dynamic_surface_tolerance_m: float = 0.25
+    dynamic_vertical_beam_gait_margin_deg: float = 2.5
+    dynamic_azimuth_guard_deg: float = 1.5
 
     def __post_init__(self) -> None:
         self.odometry_information()
@@ -396,9 +408,17 @@ class BackendConfig:
             "use_visual_verification",
             "color_sc_enabled",
             "planar_ba_enabled",
+            "dynamic_filter_enabled",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a bool, got {getattr(self, name)!r}")
+        for name in (
+            "dynamic_voxel_m",
+            "dynamic_surface_tolerance_m",
+            "dynamic_vertical_beam_gait_margin_deg",
+            "dynamic_azimuth_guard_deg",
+        ):
+            _positive(name, getattr(self, name))
 
 
 def _nested_config_from_dict(field_name: str, cls, data: dict):
@@ -615,6 +635,18 @@ class SlamBackend:
         self._tracking = False
         self._failures = 0
         self._since_check = 0
+        self.dynamic_filter = (
+            PerPointDynamicLidarFilter(
+                DynamicLidarFilterConfig(
+                    voxel_m=config.dynamic_voxel_m,
+                    surface_tolerance_m=config.dynamic_surface_tolerance_m,
+                    vertical_beam_gait_margin_deg=config.dynamic_vertical_beam_gait_margin_deg,
+                    azimuth_guard_deg=config.dynamic_azimuth_guard_deg,
+                )
+            )
+            if config.dynamic_filter_enabled
+            else None
+        )
         if prior_map is not None:
             for key, desc in prior_map.descriptors.items():
                 self.index.add(key, desc)
@@ -804,22 +836,61 @@ class SlamBackend:
     def save_map(self, directory: Path) -> None:
         self.map.save(directory)
 
-    def ingest(self, keyframe: Keyframe) -> dict:
+    def localization_health(self) -> dict:
+        """Return Mainline 1 compatible LocalizationHealth summary dictionary."""
+        return localization_health_from_backend_status(self.observability_stats())
+
+    def ingest(
+        self,
+        keyframe: Keyframe,
+        *,
+        point_times_s: np.ndarray | None = None,
+        trajectory: Se3Trajectory | None = None,
+    ) -> dict:
         """Process one keyframe; failures are reported in ``event["error"]``."""
         event = {"key": keyframe.key, "stamp_ns": keyframe.stamp_ns}
         try:
             if len(keyframe.points_lidar) == 0:
                 raise ValueError(f"keyframe {keyframe.key} has no points")
-            desc = descriptor(keyframe.points_body(), self.config.scan_context)
+            active_kf = keyframe
+            if self.dynamic_filter is not None and point_times_s is not None and trajectory is not None:
+                ref_t = float(keyframe.stamp_ns) * 1e-9
+                filt = self.dynamic_filter.filter_scan(
+                    keyframe.points_lidar,
+                    point_times_s,
+                    trajectory,
+                    T_body_lidar=keyframe.T_body_lidar,
+                    ref_time_s=ref_t,
+                )
+                static_mask = ~filt.dynamic_mask
+                static_count = int(np.count_nonzero(static_mask))
+                event["dynamic_points_filtered"] = int(np.count_nonzero(filt.dynamic_mask))
+                event["static_points_kept"] = static_count
+                if static_count < 8:
+                    event["skipped"] = True
+                    event["skipped_reason"] = "insufficient_static_points"
+                    event["T_world_odom"] = None if self._correction is None else self._correction.tolist()
+                    return event
+                T_bl_inv = invert(keyframe.T_body_lidar)
+                static_lidar = transform_points(T_bl_inv, filt.static_points_ref)
+                active_kf = Keyframe(
+                    key=keyframe.key,
+                    stamp_ns=keyframe.stamp_ns,
+                    T_odom_body=keyframe.T_odom_body,
+                    T_body_lidar=keyframe.T_body_lidar,
+                    points_lidar=static_lidar,
+                    visual=keyframe.visual,
+                )
+            desc = descriptor(active_kf.points_body(), self.config.scan_context)
             if self.prior is None:
-                event.update(self._map_step(keyframe, desc))
+                event.update(self._map_step(active_kf, desc))
             else:
-                event.update(self._relocalize_step(keyframe, desc))
+                event.update(self._relocalize_step(active_kf, desc))
             if self.config.use_measured_submaps and self.config.measured_submap.use_query_submap:
                 sub_cfg = self.config.measured_submap
                 keep_history = max(sub_cfg.max_frames - 1, sub_cfg.submap_window or 0)
                 if keep_history > 0:
-                    self._source_frames.append(keyframe)
+                    self._source_frames.append(active_kf)
                     if len(self._source_frames) > keep_history:
                         self._source_frames = self._source_frames[-keep_history:]
         except Exception as error:  # one bad keyframe must not stop the backend
