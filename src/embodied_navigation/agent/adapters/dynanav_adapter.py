@@ -1,0 +1,859 @@
+"""Thin Layer-7 adapter connecting EmbodiedAgentRuntime to DynaNav / Isaac Sim mailbox."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import time
+from typing import Any, Callable, Sequence
+
+from embodied_navigation.agent.runtime import (
+    ActiveTaskSegment,
+    AgentRunResult,
+    ArbiterDecision,
+    DynamicOccupancy,
+    EmbodiedAgentRuntime,
+    EventDrivenTaskArbiter,
+    FinishCheckResult,
+    ImageAttachment,
+    LocalizationHealth,
+    PrefixStableContextManager,
+    SceneDelta,
+    TaskEvent,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    default_after_tool_hook,
+)
+from embodied_navigation.common.state_contract import FORBIDDEN_POSE_SOURCES
+from embodied_navigation.planning.exploration import waypoint_mailbox
+from embodied_navigation.planning.exploration.llm_agent_client import (
+    AsyncDecisionRunner,
+    FastSentinelClient,
+    SentinelVerdict,
+)
+
+DYNANAV_AGENT_SYSTEM_PROMPT = (
+    "You are an autonomous embodied navigation agent operating a quadruped robot via the "
+    "DynaNav action_epoch mailbox interface.\n"
+    "Rules:\n"
+    "1. Call registered tools (`navigate_to`, `scan_surroundings`, `maneuver`, `query_world`, "
+    "`finish_task`) rather than emitting plain prose.\n"
+    "2. If `navigate_to` returns `status='interrupted_for_replan'` with `recoverable=true`, "
+    "the previous waypoint was cleanly cancelled without ending the run: inspect the updated "
+    "pose/candidates/arbiter context and choose a new waypoint or maneuver.\n"
+    "3. Call `finish_task` ONLY when the task goal is satisfied."
+)
+
+
+class DynaNavAdapter:
+    """Bridge L7 EmbodiedAgentRuntime + EventDrivenTaskArbiter into DynaNav's mailbox."""
+
+    def __init__(
+        self,
+        run_dir: str | Path,
+        *,
+        mailbox: str | Path | None = None,
+        pose_source: str = "livo_post_vio",
+        run_id: str | None = None,
+        arbiter: EventDrivenTaskArbiter | None = None,
+        fork_runner: AsyncDecisionRunner | None = None,
+        fork_evaluator: FastSentinelClient | Callable[[Any], SentinelVerdict] | None = None,
+        max_verdict_age_s: float = 1.2,
+        ttl_s: float = 30.0,
+        step_timeout_s: float = 20.0,
+        poll_interval_s: float = 0.02,
+        memory_store: Any | None = None,
+        backend_status_path: str | Path | None = None,
+        candidates_provider: Callable[[dict[str, Any] | None], Sequence[dict[str, Any]]] | None = None,
+        dynamic_occupancy_provider: Callable[[dict[str, Any] | None], Sequence[DynamicOccupancy]]
+        | None = None,
+        localization_health_provider: Callable[
+            [dict[str, Any] | None], LocalizationHealth | dict[str, Any] | None
+        ]
+        | None = None,
+        scene_delta_provider: Callable[[dict[str, Any] | None], Sequence[SceneDelta]] | None = None,
+        tick_hook: Callable[[], None] | None = None,
+    ) -> None:
+        if not isinstance(pose_source, str) or not pose_source.strip():
+            raise ValueError("pose_source must be a non-empty string")
+        if pose_source in FORBIDDEN_POSE_SOURCES:
+            raise ValueError(
+                f"forbidden ground-truth pose_source={pose_source!r}; DynaNavAdapter never reads truth"
+            )
+        self.run_dir = Path(run_dir)
+        self.mailbox = waypoint_mailbox.mailbox_for(self.run_dir, mailbox)
+        self.pose_source = pose_source.strip()
+        self.run_id = run_id or waypoint_mailbox.run_id_for(self.mailbox)
+        self.ttl_s = float(ttl_s)
+        self.step_timeout_s = float(step_timeout_s)
+        self.poll_interval_s = max(0.002, float(poll_interval_s))
+        self.memory_store = memory_store
+        self.backend_status_path = (
+            Path(backend_status_path) if backend_status_path is not None else None
+        )
+        self.candidates_provider = candidates_provider
+        self.dynamic_occupancy_provider = dynamic_occupancy_provider
+        self.localization_health_provider = localization_health_provider
+        self.scene_delta_provider = scene_delta_provider
+        self.tick_hook = tick_hook
+
+        self._owns_fork_runner = False
+        if fork_runner is not None:
+            self.fork_runner: AsyncDecisionRunner | None = fork_runner
+        elif fork_evaluator is not None:
+            self.fork_runner = AsyncDecisionRunner(
+                fork_evaluator,
+                stale_policy="completed_watermark",
+                max_verdict_age_s=max_verdict_age_s,
+            )
+            self._owns_fork_runner = True
+        else:
+            self.fork_runner = None
+
+        self.arbiter = arbiter or EventDrivenTaskArbiter(fork_runner=self.fork_runner)
+        if arbiter is not None and self.arbiter.fork_runner is None and self.fork_runner is not None:
+            self.arbiter.fork_runner = self.fork_runner
+
+        self._action_epoch = 0
+        self._motion_progress = 0
+        self._active_target = ""
+
+    @property
+    def action_epoch(self) -> int:
+        return self._action_epoch
+
+    def close(self) -> None:
+        if self._owns_fork_runner and self.fork_runner is not None:
+            self.fork_runner.shutdown()
+
+    def _next_epoch(self, obs: dict[str, Any] | None = None) -> int:
+        self._sync_epoch_from_obs(obs)
+        self._action_epoch += 1
+        return self._action_epoch
+
+    def _sync_epoch_from_obs(self, obs: dict[str, Any] | None) -> None:
+        if not isinstance(obs, dict):
+            return
+        pose = obs.get("pose")
+        if isinstance(pose, dict):
+            src = pose.get("source")
+            if isinstance(src, str) and src in FORBIDDEN_POSE_SOURCES:
+                raise ValueError(f"refusing observation with forbidden ground-truth pose source {src!r}")
+        wps = obs.get("waypoints")
+        if isinstance(wps, dict):
+            raw_epoch = wps.get("current_epoch")
+            if raw_epoch is None:
+                raw_epoch = wps.get("action_epoch")
+            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) and raw_epoch > self._action_epoch:
+                self._action_epoch = raw_epoch
+
+    def read_observation(self) -> dict[str, Any] | None:
+        obs = waypoint_mailbox.read_observation(self.mailbox)
+        self._sync_epoch_from_obs(obs)
+        return obs
+
+    @staticmethod
+    def _extract_pose(obs: dict[str, Any] | None) -> tuple[list[float] | None, float | None]:
+        if not isinstance(obs, dict):
+            return None, None
+        pose = obs.get("pose")
+        if not isinstance(pose, dict):
+            return None, None
+        xyz = pose.get("position_xyz_m")
+        pos_list: list[float] | None = None
+        if isinstance(xyz, (list, tuple)) and len(xyz) >= 3:
+            try:
+                vals = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
+                if all(math.isfinite(v) for v in vals):
+                    pos_list = vals
+            except (TypeError, ValueError):
+                pos_list = None
+        yaw_val = pose.get("yaw_rad")
+        yaw_rad: float | None = None
+        if isinstance(yaw_val, (int, float)) and not isinstance(yaw_val, bool):
+            yv = float(yaw_val)
+            if math.isfinite(yv):
+                yaw_rad = yv
+        return pos_list, yaw_rad
+
+    def _current_candidates(self, obs: dict[str, Any] | None) -> list[dict[str, Any]]:
+        if self.candidates_provider is None:
+            return []
+        cands = list(self.candidates_provider(obs) or ())
+        if self.memory_store is not None and hasattr(self.memory_store, "filter_candidates"):
+            pos, _ = self._extract_pose(obs)
+            default_z = pos[2] if pos is not None else 0.0
+            allowed, _ = self.memory_store.filter_candidates(cands, default_z=default_z)
+            return list(allowed)
+        return [dict(c) for c in cands if isinstance(c, dict)]
+
+    def _current_localization_health(self, obs: dict[str, Any] | None) -> LocalizationHealth | None:
+        if self.localization_health_provider is not None:
+            raw = self.localization_health_provider(obs)
+            if isinstance(raw, LocalizationHealth):
+                return raw
+            if isinstance(raw, dict):
+                return LocalizationHealth.from_backend_status(raw)
+        if self.backend_status_path is not None and self.backend_status_path.is_file():
+            data = waypoint_mailbox.read_json(self.backend_status_path)
+            if isinstance(data, dict):
+                return LocalizationHealth.from_backend_status(data)
+        return None
+
+    def _current_dynamic_occupancies(
+        self, obs: dict[str, Any] | None
+    ) -> Sequence[DynamicOccupancy]:
+        if self.dynamic_occupancy_provider is not None:
+            return list(self.dynamic_occupancy_provider(obs) or ())
+        return ()
+
+    def _current_scene_deltas(self, obs: dict[str, Any] | None) -> Sequence[SceneDelta]:
+        if self.scene_delta_provider is not None:
+            return list(self.scene_delta_provider(obs) or ())
+        return ()
+
+    def submit_goto(
+        self,
+        goal_xyz: Sequence[float],
+        *,
+        preempt: bool = False,
+        reverse: bool = False,
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        obs = self.read_observation()
+        epoch = self._next_epoch(obs)
+        extra: dict[str, Any] = {"action_epoch": epoch}
+        if preempt:
+            extra["preempt"] = True
+        if reverse:
+            extra["reverse"] = True
+        return waypoint_mailbox.submit(
+            self.mailbox,
+            action="goto",
+            goal=list(goal_xyz),
+            ttl_s=self.ttl_s if ttl_s is None else float(ttl_s),
+            pose_source=self.pose_source,
+            run_id=self.run_id,
+            extra=extra,
+        )
+
+    def submit_yaw(
+        self,
+        *,
+        delta_yaw_rad: float | None = None,
+        target_yaw_rad: float | None = None,
+        frame_id: str | None = None,
+        preempt: bool = False,
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        obs = self.read_observation()
+        epoch = self._next_epoch(obs)
+        extra: dict[str, Any] = {"action_epoch": epoch}
+        if delta_yaw_rad is not None:
+            extra["delta_yaw_rad"] = float(delta_yaw_rad)
+        else:
+            extra["target_yaw_rad"] = float(target_yaw_rad if target_yaw_rad is not None else 0.0)
+            if frame_id:
+                extra["frame_id"] = frame_id
+        if preempt:
+            extra["preempt"] = True
+        return waypoint_mailbox.submit(
+            self.mailbox,
+            action="yaw",
+            ttl_s=self.ttl_s if ttl_s is None else float(ttl_s),
+            pose_source=self.pose_source,
+            run_id=self.run_id,
+            extra=extra,
+        )
+
+    def submit_maneuver(
+        self,
+        *,
+        body_forward_mps: float = 0.0,
+        body_lateral_mps: float = 0.0,
+        yaw_rate_rps: float = 0.0,
+        duration_s: float = 0.5,
+        preempt: bool = False,
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        obs = self.read_observation()
+        epoch = self._next_epoch(obs)
+        extra: dict[str, Any] = {
+            "body_forward_mps": float(body_forward_mps),
+            "body_lateral_mps": float(body_lateral_mps),
+            "yaw_rate_rps": float(yaw_rate_rps),
+            "duration_s": float(duration_s),
+            "action_epoch": epoch,
+        }
+        if preempt:
+            extra["preempt"] = True
+        return waypoint_mailbox.submit(
+            self.mailbox,
+            action="maneuver",
+            ttl_s=self.ttl_s if ttl_s is None else float(ttl_s),
+            pose_source=self.pose_source,
+            run_id=self.run_id,
+            extra=extra,
+        )
+
+    def submit_cancel(self, *, reason: str = "replan") -> dict[str, Any]:
+        """Issue a recoverable cancel (never latches interactive_stop)."""
+        obs = self.read_observation()
+        epoch = self._next_epoch(obs)
+        return waypoint_mailbox.submit(
+            self.mailbox,
+            action="cancel",
+            pose_source=self.pose_source,
+            run_id=self.run_id,
+            extra={"action_epoch": epoch},
+        )
+
+    def submit_stop(self, *, reason: str = "task_terminal") -> dict[str, Any]:
+        """Issue a terminal stop ONLY when ending the entire run."""
+        obs = self.read_observation()
+        epoch = self._next_epoch(obs)
+        return waypoint_mailbox.submit(
+            self.mailbox,
+            action="stop",
+            pose_source=self.pose_source,
+            run_id=self.run_id,
+            extra={"action_epoch": epoch},
+        )
+
+    def _wait_control_receipt(
+        self,
+        cursor: waypoint_mailbox.ReceiptCursor,
+        seq: int,
+        expected_events: set[str],
+        *,
+        timeout_s: float = 2.0,
+    ) -> dict[str, Any] | None:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while time.monotonic() < deadline:
+            if self.tick_hook is not None:
+                self.tick_hook()
+            for row in cursor.poll():
+                if not isinstance(row, dict):
+                    continue
+                if row.get("seq") == seq and row.get("event") in expected_events:
+                    return row
+                ev = row.get("event")
+                if ev in waypoint_mailbox.GLOBAL_ACTION_STATUS:
+                    return row
+            time.sleep(self.poll_interval_s)
+        return None
+
+    def _build_task_segment(
+        self,
+        obs: dict[str, Any] | None,
+        *,
+        active_seq: int,
+        target_label: str,
+        goal_xyz: Sequence[float] | None,
+        candidates: Sequence[dict[str, Any]],
+        near_junction: bool,
+        semantic_ambiguity: bool,
+        junction_key: str | None,
+        health: LocalizationHealth | None,
+    ) -> ActiveTaskSegment:
+        pos, _ = self._extract_pose(obs)
+        wps = obs.get("waypoints") if isinstance(obs, dict) and isinstance(obs.get("waypoints"), dict) else {}
+        tc = obs.get("turning_circle") if isinstance(obs, dict) and isinstance(obs.get("turning_circle"), dict) else {}
+        dist_goal = wps.get("distance_to_goal_m")
+        if not isinstance(dist_goal, (int, float)) or isinstance(dist_goal, bool):
+            dist_goal = None
+        resolved_goal: tuple[float, float, float] | None = None
+        if goal_xyz is not None and len(goal_xyz) == 3:
+            resolved_goal = (float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2]))
+        return ActiveTaskSegment(
+            run_id=self.run_id,
+            action_epoch=self._action_epoch,
+            active_seq=active_seq,
+            target_label=target_label,
+            goal_xyz_m=resolved_goal,
+            robot_xyz_m=(pos[0], pos[1], pos[2]) if pos is not None else None,
+            distance_to_goal_m=float(dist_goal) if dist_goal is not None else None,
+            phase=str(wps.get("phase") or "idle").lower(),
+            turning_circle_safe=tc.get("safe") if isinstance(tc.get("safe"), bool) else None,
+            active_pose_revision=health.pose_revision if health is not None else 0,
+            near_junction=near_junction,
+            semantic_ambiguity=semantic_ambiguity,
+            junction_key=junction_key,
+            available_candidates=tuple(dict(c) for c in candidates if isinstance(c, dict)),
+        )
+
+    def wait_for_action_with_arbiter(
+        self,
+        payload: dict[str, Any],
+        *,
+        target_label: str = "",
+        candidates: Sequence[dict[str, Any]] = (),
+        near_junction: bool = False,
+        semantic_ambiguity: bool = False,
+        junction_key: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Monitor active waypoint/action with event-driven arbitration until terminal or replan."""
+        active_seq = int(payload["seq"])
+        active_goal = payload.get("goal_xyz_m")
+        run_id = payload.get("run_id") or self.run_id
+        cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
+        deadline = time.monotonic() + (
+            self.step_timeout_s if timeout_s is None else float(timeout_s)
+        )
+        arbiter_events: list[dict[str, Any]] = []
+
+        while time.monotonic() < deadline:
+            if self.tick_hook is not None:
+                self.tick_hook()
+            res = waypoint_mailbox._match_action_result(
+                cursor.poll(), seq=active_seq, run_id=run_id
+            )
+            if res is not None:
+                if res.get("success"):
+                    self._motion_progress += 1
+                obs_end = self.read_observation()
+                pos_end, yaw_end = self._extract_pose(obs_end)
+                return {
+                    **res,
+                    "recoverable": True,
+                    "wake_main_agent": False,
+                    "action_epoch": self._action_epoch,
+                    "robot_xyz": pos_end,
+                    "yaw_rad": yaw_end,
+                    "arbiter_events": arbiter_events,
+                }
+
+            obs = self.read_observation()
+            live_cands = list(candidates) if candidates else self._current_candidates(obs)
+            health = self._current_localization_health(obs)
+            dyn_occ = self._current_dynamic_occupancies(obs)
+            deltas = self._current_scene_deltas(obs)
+            segment = self._build_task_segment(
+                obs,
+                active_seq=active_seq,
+                target_label=target_label,
+                goal_xyz=active_goal,
+                candidates=live_cands,
+                near_junction=near_junction,
+                semantic_ambiguity=semantic_ambiguity,
+                junction_key=junction_key,
+                health=health,
+            )
+            sim_frame = waypoint_mailbox.latest_sim_frame(self.mailbox.parent)
+            rgb_live = (
+                (sim_frame.get("latest") or sim_frame.get("rgb_path"))
+                if isinstance(sim_frame, dict)
+                else None
+            )
+            fork_payload = {
+                "observation_summary": obs or {},
+                "candidates": live_cands,
+                "backend_health": health.to_dict() if health is not None else {},
+                "rgb_path": rgb_live,
+            }
+            decision: ArbiterDecision = self.arbiter.evaluate(
+                segment,
+                dynamic_occupancies=dyn_occ,
+                localization_health=health,
+                scene_deltas=deltas,
+                fork_payload=fork_payload,
+            )
+            ev: TaskEvent = decision.task_event
+            if ev.action == "continue":
+                time.sleep(self.poll_interval_s)
+                continue
+
+            arbiter_events.append(ev.to_dict())
+            if ev.action == "fork_query":
+                time.sleep(self.poll_interval_s)
+                continue
+
+            if ev.action == "preempt" and ev.goal_xyz_m is not None:
+                preempt_payload = self.submit_goto(ev.goal_xyz_m, preempt=True)
+                active_seq = int(preempt_payload["seq"])
+                active_goal = list(ev.goal_xyz_m)
+                if decision.wake_main_agent:
+                    pos_cur, yaw_cur = self._extract_pose(obs)
+                    return {
+                        "status": "preempted_to_new_goal",
+                        "event": "action_preempted",
+                        "success": True,
+                        "recoverable": True,
+                        "wake_main_agent": True,
+                        "seq": active_seq,
+                        "action_epoch": self._action_epoch,
+                        "goal_xyz_m": active_goal,
+                        "reason": ev.reason,
+                        "context_summary": decision.context_summary,
+                        "robot_xyz": pos_cur,
+                        "yaw_rad": yaw_cur,
+                        "arbiter_events": arbiter_events,
+                    }
+                time.sleep(self.poll_interval_s)
+                continue
+
+            if ev.action == "yaw":
+                yaw_payload = self.submit_yaw(delta_yaw_rad=math.pi, preempt=True)
+                active_seq = int(yaw_payload["seq"])
+                active_goal = None
+                time.sleep(self.poll_interval_s)
+                continue
+
+            if ev.action in ("cancel", "wake_main_agent"):
+                cancel_payload = self.submit_cancel(reason=ev.reason)
+                cancel_receipt = self._wait_control_receipt(
+                    cursor, int(cancel_payload["seq"]), {"cancel_accepted"}
+                )
+                pos_cur, yaw_cur = self._extract_pose(self.read_observation())
+                return {
+                    "status": "interrupted_for_replan",
+                    "event": "cancel_accepted",
+                    "success": False,
+                    "recoverable": True,
+                    "wake_main_agent": True,
+                    "seq": int(cancel_payload["seq"]),
+                    "cancelled_seq": active_seq,
+                    "action_epoch": self._action_epoch,
+                    "reason": ev.reason,
+                    "context_summary": decision.context_summary,
+                    "cancel_receipt": cancel_receipt,
+                    "robot_xyz": pos_cur,
+                    "yaw_rad": yaw_cur,
+                    "arbiter_events": arbiter_events,
+                }
+
+            time.sleep(self.poll_interval_s)
+
+        cancel_payload = self.submit_cancel(reason="step_timeout")
+        cancel_receipt = self._wait_control_receipt(
+            cursor, int(cancel_payload["seq"]), {"cancel_accepted"}
+        )
+        out = waypoint_mailbox.timeout_result(active_seq, self.step_timeout_s, str(run_id))
+        out["recoverable"] = True
+        out["wake_main_agent"] = True
+        out["action_epoch"] = self._action_epoch
+        out["cancel_receipt"] = cancel_receipt
+        out["arbiter_events"] = arbiter_events
+        return out
+
+    def _latest_image_attachments(
+        self, allowed_roots: Sequence[Path]
+    ) -> tuple[ImageAttachment, ...]:
+        sim_frame = waypoint_mailbox.latest_sim_frame(self.mailbox.parent)
+        if not isinstance(sim_frame, dict):
+            return ()
+        raw_path = sim_frame.get("latest") or sim_frame.get("rgb_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return ()
+        try:
+            resolved = Path(raw_path).resolve()
+        except (OSError, ValueError):
+            return ()
+        if not resolved.is_file():
+            return ()
+        for root in allowed_roots:
+            try:
+                resolved.relative_to(root.resolve())
+                return (ImageAttachment(resolved, "front RGB"),)
+            except ValueError:
+                continue
+        return ()
+
+    def build_tools(
+        self,
+        *,
+        active_target_getter: Callable[[], str] | None = None,
+        allowed_image_roots: Sequence[str | Path] | None = None,
+    ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
+        """Build L7 ToolSpec + handler pairs backed by DynaNav's action_epoch mailbox."""
+        target_fn = active_target_getter or (lambda: self._active_target)
+        img_roots = (
+            [Path(r) for r in allowed_image_roots]
+            if allowed_image_roots is not None
+            else [self.mailbox.parent]
+        )
+
+        def _handle_navigate_to(call: ToolCall) -> ToolResult:
+            obs = self.read_observation()
+            cands = self._current_candidates(obs)
+            tid = call.arguments.get("target_id")
+            raw_xyz = call.arguments.get("xyz")
+            goal_xyz: list[float] | None = None
+            if isinstance(tid, str) and tid.strip():
+                for cand in cands:
+                    if cand.get("id") != tid.strip():
+                        continue
+                    rg = cand.get("goal_xyz_m")
+                    if isinstance(rg, (list, tuple)) and len(rg) == 3:
+                        goal_xyz = [float(v) for v in rg]
+                        break
+                    rxy = cand.get("xy")
+                    if isinstance(rxy, (list, tuple)) and len(rxy) >= 2:
+                        pos, _ = self._extract_pose(obs)
+                        z = float(cand.get("z", pos[2] if pos is not None else 0.0))
+                        goal_xyz = [float(rxy[0]), float(rxy[1]), z]
+                        break
+            elif isinstance(raw_xyz, (list, tuple)) and len(raw_xyz) == 3:
+                try:
+                    vals = [float(v) for v in raw_xyz]
+                    if all(math.isfinite(v) for v in vals):
+                        goal_xyz = vals
+                except (TypeError, ValueError):
+                    goal_xyz = None
+
+            if goal_xyz is None:
+                return ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={
+                        "status": "error",
+                        "reason": "unresolved_target_id_or_xyz",
+                        "candidates": cands,
+                    },
+                    is_error=True,
+                )
+
+            preempt = bool(call.arguments.get("preempt", False))
+            reverse = bool(call.arguments.get("reverse", False))
+            near_junction = bool(call.arguments.get("near_junction", False))
+            payload = self.submit_goto(goal_xyz, preempt=preempt, reverse=reverse)
+            res = self.wait_for_action_with_arbiter(
+                payload,
+                target_label=target_fn(),
+                candidates=cands,
+                near_junction=near_junction,
+            )
+            obs_after = self.read_observation()
+            res["candidates"] = self._current_candidates(obs_after)
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload=res,
+                images=self._latest_image_attachments(img_roots),
+            )
+
+        def _handle_scan_surroundings(call: ToolCall) -> ToolResult:
+            direction = str(call.arguments.get("direction", "left")).strip().lower()
+            try:
+                angle_deg = float(call.arguments.get("angle_deg", 60.0))
+            except (TypeError, ValueError):
+                angle_deg = 60.0
+            delta_rad = math.radians(abs(angle_deg)) * (-1.0 if direction == "right" else 1.0)
+            payload = self.submit_yaw(delta_yaw_rad=delta_rad)
+            res = self.wait_for_action_with_arbiter(
+                payload, target_label=target_fn(), candidates=self._current_candidates(self.read_observation())
+            )
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload=res,
+                images=self._latest_image_attachments(img_roots),
+            )
+
+        def _handle_maneuver(call: ToolCall) -> ToolResult:
+            try:
+                fwd = float(call.arguments.get("body_forward_mps", 0.0))
+                lat = float(call.arguments.get("body_lateral_mps", 0.0))
+                yaw_r = float(call.arguments.get("yaw_rate_rps", 0.0))
+                dur = float(call.arguments.get("duration_s", 0.5))
+            except (TypeError, ValueError):
+                return ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={"error": "invalid_maneuver_parameters"},
+                    is_error=True,
+                )
+            payload = self.submit_maneuver(
+                body_forward_mps=fwd,
+                body_lateral_mps=lat,
+                yaw_rate_rps=yaw_r,
+                duration_s=dur,
+            )
+            res = self.wait_for_action_with_arbiter(payload, target_label=target_fn())
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload=res,
+                images=self._latest_image_attachments(img_roots),
+            )
+
+        def _handle_query_world(call: ToolCall) -> ToolResult:
+            obs = self.read_observation()
+            pos, yaw_rad = self._extract_pose(obs)
+            health = self._current_localization_health(obs)
+            cands = self._current_candidates(obs)
+            summary = waypoint_mailbox.summarize_observation(obs)
+            out: dict[str, Any] = {
+                "pose_xyz": pos,
+                "yaw_rad": yaw_rad,
+                "action_epoch": self._action_epoch,
+                "observation": summary,
+                "localization_health": health.to_dict() if health is not None else None,
+                "candidates": cands,
+                "arbiter_metrics": self.arbiter.metrics(),
+            }
+            if self.memory_store is not None and hasattr(self.memory_store, "l0_global_topology"):
+                out["memory_l0"] = self.memory_store.l0_global_topology()
+            return ToolResult(call_id=call.call_id, name=call.name, payload=out)
+
+        def _handle_finish_task(call: ToolCall) -> ToolResult:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={"allowed": True, "reason": "finish_task", **call.arguments},
+            )
+
+        return [
+            (
+                ToolSpec(
+                    name="navigate_to",
+                    description="Navigate to a candidate target_id or 3D [x,y,z] waypoint via DynaNav mailbox.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "target_id": {"type": "string"},
+                            "xyz": {"type": "array", "items": {"type": "number"}},
+                            "preempt": {"type": "boolean", "default": False},
+                            "reverse": {"type": "boolean", "default": False},
+                            "near_junction": {"type": "boolean", "default": False},
+                        },
+                    },
+                ),
+                _handle_navigate_to,
+            ),
+            (
+                ToolSpec(
+                    name="scan_surroundings",
+                    description="Turn in place via owned SCAN rotation space to observe surroundings.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "direction": {"type": "string", "enum": ["left", "right"]},
+                            "angle_deg": {"type": "number", "default": 60.0},
+                        },
+                    },
+                ),
+                _handle_scan_surroundings,
+            ),
+            (
+                ToolSpec(
+                    name="maneuver",
+                    description="Execute bounded body-frame recovery maneuver without PCT/SCAN dependency.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "body_forward_mps": {"type": "number", "default": 0.0},
+                            "body_lateral_mps": {"type": "number", "default": 0.0},
+                            "yaw_rate_rps": {"type": "number", "default": 0.0},
+                            "duration_s": {"type": "number", "default": 0.5},
+                        },
+                    },
+                ),
+                _handle_maneuver,
+            ),
+            (
+                ToolSpec(
+                    name="query_world",
+                    description="Read current estimator observation, candidates, localization health, and memory L0.",
+                    parameters={"type": "object", "properties": {}},
+                ),
+                _handle_query_world,
+            ),
+            (
+                ToolSpec(
+                    name="finish_task",
+                    description="Declare task completion when goal criteria are met.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "target_label": {"type": "string"},
+                            "summary": {"type": "string"},
+                        },
+                    },
+                ),
+                _handle_finish_task,
+            ),
+        ]
+
+    def build_runtime(
+        self,
+        *,
+        chat_client: Any,
+        initial_task_prompt: str,
+        system_prompt: str = DYNANAV_AGENT_SYSTEM_PROMPT,
+        active_target_getter: Callable[[], str] | None = None,
+        before_finish_hook: Callable[[ToolCall], FinishCheckResult] | None = None,
+        max_context_tokens: int = 200_000,
+        soft_compaction_tokens: int = 155_000,
+        allowed_image_roots: Sequence[str | Path] | None = None,
+        max_consecutive_zero_motion_turns: int = 12,
+    ) -> tuple[EmbodiedAgentRuntime, PrefixStableContextManager]:
+        """Instantiate an L7 EmbodiedAgentRuntime wired to DynaNav tools and context."""
+        roots = (
+            [Path(r) for r in allowed_image_roots]
+            if allowed_image_roots is not None
+            else [self.mailbox.parent]
+        )
+        context = PrefixStableContextManager(
+            system_prompt=system_prompt,
+            initial_task_prompt=initial_task_prompt,
+            allowed_image_roots=roots,
+            max_context_tokens=max_context_tokens,
+            soft_compaction_tokens=soft_compaction_tokens,
+        )
+
+        def _before_turn(_turn_idx: int) -> str:
+            obs = self.read_observation()
+            pos, yaw_rad = self._extract_pose(obs)
+            health = self._current_localization_health(obs)
+            h_status = health.status if health is not None else "unknown"
+            return f"[epoch={self._action_epoch} pose={pos} yaw={yaw_rad} slam={h_status}]"
+
+        runtime = EmbodiedAgentRuntime(
+            chat_client=chat_client,
+            context=context,
+            before_turn_hook=_before_turn,
+            after_tool_hook=default_after_tool_hook(),
+            before_finish_hook=before_finish_hook,
+            motion_progress_fn=lambda: self._motion_progress,
+            max_consecutive_zero_motion_turns=max_consecutive_zero_motion_turns,
+        )
+        for spec, handler in self.build_tools(
+            active_target_getter=active_target_getter,
+            allowed_image_roots=roots,
+        ):
+            runtime.register_tool(spec, handler)
+        return runtime, context
+
+    def run_task(
+        self,
+        *,
+        chat_client: Any,
+        task_label: str,
+        initial_task_prompt: str | None = None,
+        initial_observation_text: str = "",
+        system_prompt: str = DYNANAV_AGENT_SYSTEM_PROMPT,
+        before_finish_hook: Callable[[ToolCall], FinishCheckResult] | None = None,
+        max_turns: int | None = None,
+        terminate_on_complete: bool = False,
+    ) -> AgentRunResult:
+        """Run a closed-loop L7 EmbodiedAgentRuntime task over DynaNav's mailbox."""
+        self._active_target = str(task_label)
+        prompt = initial_task_prompt or f"Navigate to target: {task_label}"
+        runtime, _ = self.build_runtime(
+            chat_client=chat_client,
+            initial_task_prompt=prompt,
+            system_prompt=system_prompt,
+            active_target_getter=lambda: self._active_target,
+            before_finish_hook=before_finish_hook,
+        )
+        res = runtime.run_task(
+            task_label=task_label,
+            initial_observation_text=initial_observation_text or "Session started.",
+            max_turns=max_turns,
+        )
+        if res.completed and terminate_on_complete:
+            self.submit_stop(reason="task_completed")
+        return res

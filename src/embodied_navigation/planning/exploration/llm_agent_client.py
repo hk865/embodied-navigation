@@ -41,7 +41,7 @@ from embodied_navigation.common.llm_config import (
     validate_image_path,
 )
 
-VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "STOP", "SPIN")
+VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "CANCEL", "STOP", "SPIN")
 
 _EMPTY = object()
 
@@ -1063,6 +1063,9 @@ def _percentile(sorted_vals: list[float], quantile: float) -> float:
     return round(sorted_vals[idx], 3)
 
 
+VALID_STALE_POLICIES = ("latest_submitted", "completed_watermark")
+
+
 @dataclass(frozen=True)
 class _QueuedDecisionJob:
     payload: Any
@@ -1070,25 +1073,50 @@ class _QueuedDecisionJob:
     action_epoch: int | None
     candidate_ids: tuple[str, ...] | None
     deadline_monotonic: float | None
+    capture_time_s: float | None = None
 
 
 class AsyncDecisionRunner:
     """Single-worker background thread with a 1-slot latest-wins mailbox."""
 
-    def __init__(self, evaluator: FastSentinelClient | Callable[[Any], SentinelVerdict]) -> None:
+    def __init__(
+        self,
+        evaluator: FastSentinelClient | Callable[[Any], SentinelVerdict],
+        *,
+        stale_policy: str = "latest_submitted",
+        max_verdict_age_s: float | None = None,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        if stale_policy not in VALID_STALE_POLICIES:
+            raise ValueError(
+                f"stale_policy must be one of {VALID_STALE_POLICIES}, got {stale_policy!r}"
+            )
+        resolved_max_age: float | None = None
+        if max_verdict_age_s is not None:
+            resolved_max_age = _finite_float(max_verdict_age_s, "max_verdict_age_s")
+            if resolved_max_age <= 0.0:
+                raise ValueError("max_verdict_age_s must be positive")
         self._evaluator = evaluator
+        self._stale_policy = stale_policy
+        self._max_verdict_age_s = resolved_max_age
+        self._clock_fn = clock_fn if clock_fn is not None else time.monotonic
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending_slot: Any = _EMPTY
         self._latest_verdict: SentinelVerdict | None = None
+        self._latest_verdict_capture_time_s: float | None = None
         self._latencies_ms: deque[float] = deque(maxlen=1000)
         self._calls = 0
         self._timeouts = 0
         self._dropped_stale = 0
+        self._stale_completed_dropped = 0
+        self._expired_verdicts_dropped = 0
         self._closed = False
         self._next_frame_seq = 0
         self._latest_submitted_frame_seq = 0
         self._latest_submitted_action_epoch: int | None = None
+        self._latest_completed_frame_seq = 0
+        self._latest_completed_action_epoch: int | None = None
         self._active_cancel: _RequestCancelToken | None = None
         self._thread = threading.Thread(
             target=self._worker_loop,
@@ -1190,14 +1218,39 @@ class AsyncDecisionRunner:
                 self._latencies_ms.append(float(verdict.latency_ms))
                 if self._closed:
                     return
-                stale_frame = job.frame_seq < self._latest_submitted_frame_seq
                 stale_epoch = (
                     job.action_epoch is not None
                     and self._latest_submitted_action_epoch is not None
                     and job.action_epoch < self._latest_submitted_action_epoch
                 )
-                if not stale_frame and not stale_epoch:
-                    self._latest_verdict = verdict
+                if self._stale_policy == "latest_submitted":
+                    stale_frame = job.frame_seq < self._latest_submitted_frame_seq
+                    if not stale_frame and not stale_epoch:
+                        self._latest_verdict = verdict
+                        self._latest_verdict_capture_time_s = job.capture_time_s
+                else:
+                    stale_frame = job.frame_seq <= self._latest_completed_frame_seq
+                    expired_age = (
+                        self._max_verdict_age_s is not None
+                        and job.capture_time_s is not None
+                        and (self._clock_fn() - job.capture_time_s) > self._max_verdict_age_s
+                    )
+                    if not stale_epoch:
+                        self._latest_completed_frame_seq = max(
+                            self._latest_completed_frame_seq, job.frame_seq
+                        )
+                        if job.action_epoch is not None and (
+                            self._latest_completed_action_epoch is None
+                            or job.action_epoch > self._latest_completed_action_epoch
+                        ):
+                            self._latest_completed_action_epoch = job.action_epoch
+                    if expired_age:
+                        self._expired_verdicts_dropped += 1
+                    elif stale_frame or stale_epoch:
+                        self._stale_completed_dropped += 1
+                    else:
+                        self._latest_verdict = verdict
+                        self._latest_verdict_capture_time_s = job.capture_time_s
 
     def submit(
         self,
@@ -1206,6 +1259,7 @@ class AsyncDecisionRunner:
         frame_seq: int | None = None,
         action_epoch: int | None = None,
         candidate_ids: Iterable[str] | None = None,
+        capture_time_s: float | None = None,
     ) -> bool:
         """Overwrite the 1-slot mailbox with the newest frame/epoch payload without blocking."""
         resolved_candidates: tuple[str, ...] | None = None
@@ -1218,6 +1272,11 @@ class AsyncDecisionRunner:
         elif isinstance(payload, dict) and payload.get("candidates") is not None:
             resolved_candidates = tuple(_candidate_ids_from(payload.get("candidates")))
 
+        resolved_capture_time = (
+            _finite_float(capture_time_s, "capture_time_s")
+            if capture_time_s is not None
+            else float(self._clock_fn())
+        )
         deadline = (
             time.monotonic() + self._evaluator.config.timeout_s
             if isinstance(self._evaluator, FastSentinelClient)
@@ -1255,8 +1314,19 @@ class AsyncDecisionRunner:
             self._latest_submitted_frame_seq = max(
                 self._latest_submitted_frame_seq, resolved_seq
             )
-            # Never expose a stale verdict once a newer frame or epoch is submitted.
-            self._latest_verdict = None
+            if self._stale_policy == "latest_submitted":
+                # Never expose a stale verdict once a newer frame or epoch is submitted.
+                self._latest_verdict = None
+                self._latest_verdict_capture_time_s = None
+            elif (
+                action_epoch is not None
+                and self._latest_verdict is not None
+                and self._latest_verdict.action_epoch is not None
+                and self._latest_verdict.action_epoch < action_epoch
+            ):
+                self._latest_verdict = None
+                self._latest_verdict_capture_time_s = None
+
             if self._pending_slot is not _EMPTY:
                 self._dropped_stale += 1
             self._pending_slot = _QueuedDecisionJob(
@@ -1265,30 +1335,55 @@ class AsyncDecisionRunner:
                 action_epoch=action_epoch,
                 candidate_ids=resolved_candidates,
                 deadline_monotonic=deadline,
+                capture_time_s=resolved_capture_time,
             )
             self._cond.notify()
             return True
 
-    def poll_latest(self) -> SentinelVerdict | None:
+    def poll_latest(self, *, now_s: float | None = None) -> SentinelVerdict | None:
         """Consume and return the latest fresh completed verdict without blocking, or None."""
+        check_now = (
+            _finite_float(now_s, "now_s")
+            if now_s is not None
+            else float(self._clock_fn())
+        )
         with self._lock:
             if self._closed:
                 self._latest_verdict = None
+                self._latest_verdict_capture_time_s = None
                 return None
             verdict = self._latest_verdict
+            capture_time = self._latest_verdict_capture_time_s
             self._latest_verdict = None
+            self._latest_verdict_capture_time_s = None
             if verdict is None:
-                return None
-            if (
-                verdict.frame_seq is not None
-                and verdict.frame_seq < self._latest_submitted_frame_seq
-            ):
                 return None
             if (
                 verdict.action_epoch is not None
                 and self._latest_submitted_action_epoch is not None
                 and verdict.action_epoch < self._latest_submitted_action_epoch
             ):
+                return None
+            if self._stale_policy == "latest_submitted":
+                if (
+                    verdict.frame_seq is not None
+                    and verdict.frame_seq < self._latest_submitted_frame_seq
+                ):
+                    return None
+                return verdict
+
+            if (
+                verdict.frame_seq is not None
+                and verdict.frame_seq < self._latest_completed_frame_seq
+            ):
+                self._stale_completed_dropped += 1
+                return None
+            if (
+                self._max_verdict_age_s is not None
+                and capture_time is not None
+                and (check_now - capture_time) > self._max_verdict_age_s
+            ):
+                self._expired_verdicts_dropped += 1
                 return None
             return verdict
 
@@ -1300,6 +1395,10 @@ class AsyncDecisionRunner:
                 "calls": self._calls,
                 "timeouts": self._timeouts,
                 "dropped_stale": self._dropped_stale,
+                "stale_policy": self._stale_policy,
+                "latest_completed_frame_seq": self._latest_completed_frame_seq,
+                "stale_completed_dropped": self._stale_completed_dropped,
+                "expired_verdicts_dropped": self._expired_verdicts_dropped,
                 "p50_ms": _percentile(sorted_lat, 0.50),
                 "p95_ms": _percentile(sorted_lat, 0.95),
             }
@@ -1308,6 +1407,11 @@ class AsyncDecisionRunner:
                     self._evaluator.last_request_modalities
                 )
             return result
+
+    @property
+    def latest_completed_frame_seq(self) -> int:
+        with self._lock:
+            return self._latest_completed_frame_seq
 
     @property
     def calls(self) -> int:

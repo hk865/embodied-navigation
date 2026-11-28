@@ -32,6 +32,7 @@ class SentinelCoordinator:
         yaw_rate_rps: float | None = None,
         max_yaw_rate_rps: float | None = None,
         memory_store: Any | None = None,
+        stop_as_cancel: bool = False,
     ) -> None:
         if not math.isfinite(spin_delta_rad) or spin_delta_rad == 0.0 or abs(spin_delta_rad) > 3.15:
             raise ValueError("spin_delta_rad must be nonzero and within [-3.15, 3.15]")
@@ -47,6 +48,7 @@ class SentinelCoordinator:
         self.yaw_rate_rps = yaw_rate_rps
         self.max_yaw_rate_rps = max_yaw_rate_rps
         self.memory_store = memory_store
+        self.stop_as_cancel = bool(stop_as_cancel)
 
         self._frame_seq = 0
         self._action_epoch = 0
@@ -108,6 +110,7 @@ class SentinelCoordinator:
         rgb_path: str | Path | None = None,
         local_map_path: str | Path | None = None,
         now_s: float | None = None,
+        capture_time_s: float | None = None,
     ) -> dict[str, Any]:
         """Build/submit one observation frame to the async sentinel runner."""
         obs = (
@@ -169,6 +172,13 @@ class SentinelCoordinator:
             self._phase_by_frame.pop(oldest, None)
             self._tc_safe_by_frame.pop(oldest, None)
 
+        submit_kwargs: dict[str, Any] = {
+            "frame_seq": f_seq,
+            "action_epoch": self._action_epoch,
+            "candidate_ids": list(cand_map.keys()),
+        }
+        if capture_time_s is not None:
+            submit_kwargs["capture_time_s"] = capture_time_s
         submitted = self.runner.submit(
             {
                 "observation_summary": obs_payload,
@@ -177,9 +187,7 @@ class SentinelCoordinator:
                 "rgb_path": rgb_path,
                 "local_map_path": local_map_path,
             },
-            frame_seq=f_seq,
-            action_epoch=self._action_epoch,
-            candidate_ids=list(cand_map.keys()),
+            **submit_kwargs,
         )
         return {
             "frame_seq": f_seq,
@@ -249,7 +257,16 @@ class SentinelCoordinator:
             }
 
         payload: dict[str, Any] | None = None
-        if verdict.act == "STOP":
+        if verdict.act == "CANCEL":
+            self._action_epoch += 1
+            payload = waypoint_mailbox.submit(
+                self.mailbox,
+                action="cancel",
+                pose_source=self.pose_source,
+                run_id=self.run_id,
+                extra={"action_epoch": self._action_epoch},
+            )
+        elif verdict.act == "STOP":
             if verdict.frame_seq is not None:
                 v_phase = self._phase_by_frame.get(verdict.frame_seq)
                 v_tc_safe = self._tc_safe_by_frame.get(verdict.frame_seq)
@@ -261,9 +278,10 @@ class SentinelCoordinator:
                         "payload": None,
                     }
             self._action_epoch += 1
+            dispatch_action = "cancel" if self.stop_as_cancel else "stop"
             payload = waypoint_mailbox.submit(
                 self.mailbox,
-                action="stop",
+                action=dispatch_action,
                 pose_source=self.pose_source,
                 run_id=self.run_id,
                 extra={"action_epoch": self._action_epoch},
