@@ -1,0 +1,673 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from embodied_navigation.agent.adapters.habitat_official_episodes import (
+    evaluate_official_viewpoints_geodesic,
+    load_official_episodes,
+    official_subtask_to_private_gt,
+    resolve_scene_path,
+    run_official_benchmark,
+)
+from embodied_navigation.agent.prompts import build_agent_system_prompt
+from embodied_navigation.agent.runtime import ToolCall
+from embodied_navigation.agent.tools import (
+    ObjectNavFinishVerifier,
+    build_agent_tools,
+    measure_detection_foreground_depth_m,
+)
+from embodied_navigation.localization_mapping.semantic_mapping import (
+    GlobalRegionMemory,
+    HierarchicalMemoryStore,
+    KeyframeSceneGraph,
+    TextureKeyframeSelector,
+)
+from embodied_navigation.perception.vision_tools import GroundedDetection
+from embodied_navigation.planning.exploration.habitat_memory_runner import (
+    DepthOccupancyGrid,
+    mem_to_hab,
+)
+
+
+def _write_gz(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+
+
+class _StrictVerifierFakeSim:
+    def __init__(self, depth_val: float) -> None:
+        self.depth_val = float(depth_val)
+        self.semantic_accessed = False
+
+    def get_sensor_observations(self) -> dict[str, np.ndarray]:
+        depth = np.full((64, 64), self.depth_val, dtype=np.float32)
+
+        class _NoSemanticDict(dict):
+            def get(self, k, default=None):  # type: ignore[override]
+                if "semantic" in str(k):
+                    raise AssertionError("GT semantic_sensor must never be read by verifier")
+                return super().get(k, default)
+
+            def __getitem__(self, k):
+                if "semantic" in str(k):
+                    raise AssertionError("GT semantic_sensor must never be read by verifier")
+                return super().__getitem__(k)
+
+        return _NoSemanticDict(
+            {
+                "color_sensor": np.zeros((64, 64, 3), dtype=np.uint8),
+                "depth_sensor": depth,
+            }
+        )
+
+
+class _StrictVerifierFakeDaemon:
+    def __init__(self, out_dir: Path, depth_val: float) -> None:
+        self.sim = _StrictVerifierFakeSim(depth_val)
+        self.output_dir = out_dir
+        self.frames_dir = out_dir / "frames"
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.memory = HierarchicalMemoryStore(KeyframeSceneGraph(), default_stop_radius_m=1.2)
+        self.occ_grid = DepthOccupancyGrid(resolution_m=0.10, max_depth_m=4.5)
+        self.texture_selector = TextureKeyframeSelector()
+        self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
+        self.vision_client = None
+        self.vision_has_seg = True
+        self.vision_has_embed = False
+        self.vision_backend = "sam3"
+        self.current_kf_id = "kf_0001"
+        self.current_raw_rgb_path = None
+        self.current_vis_rgb_path = None
+        self.current_zone_id = "R1"
+        self.latest_disambiguated_ok = False
+        self.latest_disambiguated_kf = ""
+        self.pose = [0.0, 0.0, 0.0]
+        self.yaw = 0.0
+
+        self.memory.graph.add_keyframe("kf_0001", np.eye(4, dtype=np.float64))
+        mask = np.zeros((64, 64), dtype=bool)
+        mask[16:48, 20:44] = True
+        self.det = GroundedDetection(
+            det_id="V1",
+            label="chair",
+            score=0.92,
+            box_xyxy=(20.0, 16.0, 44.0, 48.0),
+            local_xyz=(depth_val, 0.0, 0.0),
+            extent_xyz_m=(0.5, 0.5, 0.6),
+            surface_distance_m=depth_val,
+            planar_depth_m=depth_val,
+            bearing_deg=0.0,
+            valid_pixels=int(mask.sum()),
+            backend="sam3",
+            mask=mask,
+            abstain=False,
+            candidate_scores={"chair": 0.92},
+        )
+        self.current_detections = [self.det]
+        # Register an object within 1.2 m in memory so verify_stop_claim alone would pass;
+        # the foreground depth gate must decide based on live sensor depth!
+        self.memory.add_or_fuse_object(
+            label="chair",
+            keyframe_id="kf_0001",
+            local_xyz=[0.95, 0.0, 0.3],
+            confidence=0.92,
+            producer="sam3",
+        )
+
+    def agent_pose(self) -> tuple[list[float], float, np.ndarray]:
+        return list(self.pose), self.yaw, np.asarray(mem_to_hab(self.pose), dtype=np.float32)
+
+    def current_candidates(self, target_label: str) -> list[dict]:
+        return self.memory.memory_goal_candidates(
+            self.pose, target_label=target_label, standoff_m=0.80
+        )
+
+    def is_within_observed_map(self, goal_mem, *, max_margin_m: float = 1.2) -> bool:
+        return True
+
+    def render_floorplan_if_needed(self, *_args, **_kwargs):
+        return None
+
+    def ingest_sensor_frame(self, **_kwargs) -> dict:
+        return {
+            "seq": 1,
+            "robot_mem": list(self.pose),
+            "yaw_deg": math.degrees(self.yaw),
+            "zone_id": "R1",
+            "region_label": "living_room",
+            "keyframe_id": self.current_kf_id,
+            "detections": 1,
+            "fused_objects": 1,
+            "deferred_hits": 0,
+            "refuted_objects": 0,
+            "map_revision": self.memory.map_revision,
+        }
+
+
+class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
+    def test_measure_foreground_depth_and_strict_surface_stop_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            daemon = _StrictVerifierFakeDaemon(out_dir, depth_val=1.22)
+
+            measured = measure_detection_foreground_depth_m(
+                daemon.sim.get_sensor_observations()["depth_sensor"],
+                daemon.det,
+            )
+            self.assertIsNotNone(measured)
+            self.assertAlmostEqual(float(measured), 1.22, delta=0.05)
+
+            verifier = ObjectNavFinishVerifier(
+                daemon=daemon,
+                target_category="chair",
+                stop_radius_m=1.2,
+                max_surface_distance_m=0.92,
+                min_forward_clearance_m=0.40,
+            )
+            # 1.22 m > 0.92 m with open walkable floor ahead -> rejected!
+            r_far = verifier(ToolCall("f1", "finish_task", {"target_label": "chair"}))
+            self.assertFalse(r_far.allowed)
+            self.assertEqual(r_far.reason, "target_surface_too_far")
+            self.assertIn("goto_pixel", r_far.metadata["hint"])
+
+            # Move close (0.78 m <= 0.92 m) -> accepted!
+            daemon.sim.depth_val = 0.78
+            r_near = verifier(ToolCall("f2", "finish_task", {"target_label": "chair"}))
+            self.assertTrue(r_near.allowed)
+
+            # Edge guard: if immediate collision barrier exists at 0.20 m ahead, don't deadlock STOP
+            daemon.sim.depth_val = 1.15
+            daemon.occ_grid._grid_for(0.0)[(2, 0)] = 1
+            r_blocked = verifier(ToolCall("f3", "finish_task", {"target_label": "chair"}))
+            self.assertTrue(r_blocked.allowed)
+
+    def test_strict_viewpoint_tightens_m_star_and_goto_pixel_standoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            daemon = _StrictVerifierFakeDaemon(out_dir, depth_val=2.5)
+            # Re-anchor memory object at x=2.5 m so standoff effect is clear
+            daemon.memory.graph.objects.clear()
+            daemon.memory.add_or_fuse_object(
+                label="chair",
+                keyframe_id="kf_0001",
+                local_xyz=[2.5, 0.0, 0.4],
+                confidence=0.95,
+                producer="sam3",
+            )
+            captured_goals: list[list[float]] = []
+
+            def _step_goal(goal_mem):
+                captured_goals.append([float(v) for v in goal_mem])
+                return {"status": "completed", "traveled_m": 1.5, "primitives": 6}
+
+            tools_strict = build_agent_tools(
+                daemon=daemon,
+                active_target_getter=lambda: "chair",
+                step_goal_fn=_step_goal,
+                step_primitives_fn=lambda a, c: {"status": "completed", "primitives": c},
+                approach_profile="strict_viewpoint",
+            )
+            tmap = {sp.name: fn for sp, fn in tools_strict}
+            # M1 should be pulled to 2.5 - 0.38 = 2.12 m (tighter than default 0.80 m -> 1.70 m)
+            tmap["navigate_to"](ToolCall("n1", "navigate_to", {"target_id": "M1"}))
+            self.assertAlmostEqual(captured_goals[-1][0], 2.12, delta=0.05)
+
+            # Elevated goto_pixel under strict_viewpoint defaults to 0.40 m standoff (2.5 - 0.40 = 2.10 m)
+            tmap["goto_pixel"](ToolCall("g1", "goto_pixel", {"pixel_xy": [32, 8], "view": "front"}))
+            self.assertAlmostEqual(captured_goals[-1][0], 2.10, delta=0.08)
+
+            prompt_strict = build_agent_system_prompt(approach_profile="strict_viewpoint")
+            self.assertIn("Strict Viewpoint Approach", prompt_strict)
+
+    def test_load_official_episodes_all_three_schemas_and_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1) ObjectNav v2 single file
+            obj_gz = root / "objectnav_v2" / "val.json.gz"
+            _write_gz(
+                obj_gz,
+                {
+                    "episodes": [
+                        {
+                            "episode_id": "10",
+                            "scene_id": "hm3d/val/00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                            "start_position": [1.0, 0.1, 2.0],
+                            "start_rotation": [0.0, 0.7071, 0.0, 0.7071],
+                            "object_category": "chair",
+                            "info": {"geodesic_distance": 3.5, "closest_goal_object_id": "12"},
+                        },
+                        {
+                            "episode_id": "11",
+                            "scene_id": "hm3d/val/00802-wcojb4TFT35/wcojb4TFT35.basis.glb",
+                            "start_position": [0.0, 0.1, 0.0],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "object_category": "bed",
+                            "info": {"geodesic_distance": 4.2},
+                        },
+                    ],
+                    "goals_by_category": {
+                        "TEEsavR23oF.basis.glb_chair": [
+                            {
+                                "object_id": "12",
+                                "object_category": "chair",
+                                "position": [4.0, 0.1, 2.0],
+                                "view_points": [{"agent_state": {"position": [3.5, 0.1, 2.0]}}],
+                            }
+                        ],
+                        "wcojb4TFT35.basis.glb_bed": [
+                            {
+                                "object_id": "22",
+                                "position": [2.0, 0.1, 2.0],
+                                "view_points": [{"position": [1.8, 0.1, 2.0]}],
+                            }
+                        ],
+                    },
+                },
+            )
+            eps_obj = load_official_episodes(obj_gz, benchmark="objectnav_v2", stop_radius_m=1.0)
+            self.assertEqual(len(eps_obj), 2)
+            self.assertEqual(eps_obj[0].scene_code, "00800")
+            self.assertEqual(eps_obj[0].subtasks[0].target_category, "chair")
+            self.assertEqual(eps_obj[0].subtasks[0].goals[0].view_points_hab, ((3.5, 0.1, 2.0),))
+            self.assertEqual(eps_obj[0].subtasks[0].official_geodesic_m, 3.5)
+
+            # Filter by scene & episodes_per_scene
+            eps_filtered = load_official_episodes(
+                obj_gz,
+                benchmark="objectnav_v2",
+                scenes=["00802-wcojb4TFT35"],
+                max_episodes=1,
+            )
+            self.assertEqual(len(eps_filtered), 1)
+            self.assertEqual(eps_filtered[0].episode_id, "11")
+
+            # 2) HM3D-OVON sharded directory (shell val.json.gz + content/*.json.gz)
+            ovon_dir = root / "hm3d_ovon"
+            _write_gz(ovon_dir / "val.json.gz", {"episodes": [], "goals_by_category": {}})
+            _write_gz(
+                ovon_dir / "content" / "00800.json.gz",
+                {
+                    "episodes": [
+                        {
+                            "episode_id": "ov_1",
+                            "scene_id": "00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                            "start_position": [0.5, 0.0, 0.5],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "object_category": "espresso machine",
+                        }
+                    ],
+                    "goals_by_category": {
+                        "TEEsavR23oF.basis.glb_espresso machine": [
+                            {
+                                "object_id": "88",
+                                "position": [2.2, 0.0, 1.1],
+                                "view_points": [{"agent_state": {"position": [1.8, 0.0, 1.1]}}],
+                            }
+                        ]
+                    },
+                },
+            )
+            eps_ovon = load_official_episodes(ovon_dir / "val.json.gz", benchmark="hm3d_ovon")
+            self.assertEqual(len(eps_ovon), 1)
+            self.assertEqual(eps_ovon[0].subtasks[0].target_category, "espresso machine")
+            self.assertEqual(eps_ovon[0].subtasks[0].goals[0].object_id, "88")
+
+            # 3) GOAT multi-subtask with mixed modalities and duplicate category names
+            goat_gz = root / "goat" / "val.json.gz"
+            _write_gz(
+                goat_gz,
+                {
+                    "episodes": [
+                        {
+                            "episode_id": "gt_1",
+                            "scene_id": "hm3d/val/00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                            "start_position": [0.0, 0.0, 0.0],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "tasks": [
+                                ["chair", "object", "101"],
+                                ["chair", "description", {"object_id": "102", "lang_desc": "blue wooden desk chair"}],
+                                ["plant", "image", "205"],
+                            ],
+                        }
+                    ],
+                    "goals_by_category": {
+                        "TEEsavR23oF.basis.glb_chair": [
+                            {
+                                "object_id": "101",
+                                "position": [2.0, 0.0, 0.0],
+                                "view_points": [{"agent_state": {"position": [1.6, 0.0, 0.0]}}],
+                            },
+                            {
+                                "object_id": "102",
+                                "position": [5.0, 0.0, 0.0],
+                                "view_points": [{"agent_state": {"position": [4.6, 0.0, 0.0]}}],
+                            },
+                        ],
+                        "TEEsavR23oF.basis.glb_plant": [
+                            {
+                                "object_id": "205",
+                                "position": [3.0, 0.0, 3.0],
+                                "view_points": [{"agent_state": {"position": [2.7, 0.0, 3.0]}}],
+                            }
+                        ],
+                    },
+                },
+            )
+            eps_goat = load_official_episodes(goat_gz, benchmark="goat", stop_radius_m=0.25)
+            self.assertEqual(len(eps_goat), 1)
+            subs = eps_goat[0].subtasks
+            self.assertEqual(len(subs), 3)
+            self.assertEqual(subs[0].goals[0].object_id, "101")
+            self.assertEqual(subs[1].goal_type, "description")
+            self.assertEqual(subs[1].goals[0].object_id, "102")
+            self.assertIn("blue wooden desk chair", subs[1].instruction)
+            self.assertEqual(subs[2].goal_type, "image")
+            priv_gt = official_subtask_to_private_gt(subs)
+            # Duplicate category "chair" subtasks stay separated under subtask_id!
+            self.assertEqual(priv_gt[subs[0].subtask_id][0].object_id, "101")
+            self.assertEqual(priv_gt[subs[1].subtask_id][0].object_id, "102")
+
+    def test_evaluate_official_viewpoints_geodesic_strict_threshold(self) -> None:
+        class _FakeSP:
+            def __init__(self) -> None:
+                self.requested_start = [0.0, 0.0, 0.0]
+                self.requested_end = [0.0, 0.0, 0.0]
+                self.geodesic_distance = float("inf")
+
+        class _FakePF:
+            def find_path(self, sp) -> bool:
+                sp.geodesic_distance = float(
+                    math.dist(sp.requested_start, sp.requested_end)
+                )
+                return True
+
+        fake_hab = types.ModuleType("habitat_sim")
+        fake_hab.ShortestPath = _FakeSP
+        fake_sim = types.SimpleNamespace(pathfinder=_FakePF())
+
+        goals = official_subtask_to_private_gt(
+            load_official_episodes_inline := []  # dummy unused
+        )
+        _ = goals, load_official_episodes_inline
+        from embodied_navigation.agent.adapters.habitat_official_episodes import (
+            OfficialGoalObject,
+        )
+
+        goal = OfficialGoalObject(
+            object_id="g1",
+            category="chair",
+            position_hab=(5.0, 0.0, 0.0),
+            view_points_hab=((4.0, 0.0, 0.0), (4.24, 0.0, 0.0)),
+        )
+        with mock.patch.dict(sys.modules, {"habitat_sim": fake_hab}):
+            r_exact = evaluate_official_viewpoints_geodesic(
+                fake_sim, [3.99, 0.0, 0.0], [goal], radius_m=0.25
+            )
+            self.assertTrue(r_exact["reached"])
+            self.assertAlmostEqual(r_exact["best_geodesic_m"], 0.01, places=4)
+
+            # Strict `< 0.25`: boundary 0.25 is NOT reached; `< 1.0` IS reached
+            r_boundary = evaluate_official_viewpoints_geodesic(
+                fake_sim, [3.75, 0.0, 0.0], [goal], radius_m=0.25
+            )
+            self.assertFalse(r_boundary["reached"])
+            r_1m = evaluate_official_viewpoints_geodesic(
+                fake_sim, [3.75, 0.0, 0.0], [goal], radius_m=1.0
+            )
+            self.assertTrue(r_1m["reached"])
+
+    def test_run_official_benchmark_5way_parallel_atomic_resume_and_crash_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds_path = root / "val.json.gz"
+            scene_root = root / "scenes"
+            (scene_root / "hm3d" / "val" / "00800-TEEsavR23oF").mkdir(parents=True)
+            (scene_root / "hm3d" / "val" / "00800-TEEsavR23oF" / "TEEsavR23oF.basis.glb").write_text("glb")
+            (scene_root / "hm3d" / "val" / "00855-xyzABC12345").mkdir(parents=True)
+            (scene_root / "hm3d" / "val" / "00855-xyzABC12345" / "xyzABC12345.basis.glb").write_text("glb")
+
+            eps_raw = []
+            for i in range(6):
+                eps_raw.append(
+                    {
+                        "episode_id": f"a_{i}",
+                        "scene_id": "hm3d/val/00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                        "start_position": [0.0, 0.0, 0.0],
+                        "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                        "object_category": "chair",
+                        "info": {"geodesic_distance": 3.0},
+                    }
+                )
+            for j in range(2):
+                eps_raw.append(
+                    {
+                        "episode_id": f"b_{j}",
+                        "scene_id": "hm3d/val/00855-xyzABC12345/xyzABC12345.basis.glb",
+                        "start_position": [0.0, 0.0, 0.0],
+                        "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                        "object_category": "bed",
+                        "info": {"geodesic_distance": 2.5},
+                    }
+                )
+            _write_gz(
+                ds_path,
+                {
+                    "episodes": eps_raw,
+                    "goals_by_category": {
+                        "TEEsavR23oF.basis.glb_chair": [
+                            {"object_id": "1", "position": [3.0, 0.0, 0.0], "view_points": [[2.6, 0.0, 0.0]]}
+                        ],
+                        "xyzABC12345.basis.glb_bed": [
+                            {"object_id": "2", "position": [2.5, 0.0, 0.0], "view_points": [[2.1, 0.0, 0.0]]}
+                        ],
+                    },
+                },
+            )
+            resolved_a = resolve_scene_path(
+                "hm3d/val/00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root,
+            )
+            self.assertTrue(resolved_a.endswith("TEEsavR23oF.basis.glb"))
+
+            episodes = load_official_episodes(ds_path, benchmark="objectnav_v2", stop_radius_m=1.0)
+            self.assertEqual(len(episodes), 8)
+
+            lock = threading.Lock()
+            sim_creates: dict[str, int] = {}
+            active_workers = [0]
+            peak_workers = [0]
+            executed_eps: list[str] = []
+            fail_once = {"a_2": True}
+
+            class _FakeChatClient:
+                def clone_for_session(self):
+                    return _FakeChatClient()
+
+            class _FakeSimObj:
+                def __init__(self) -> None:
+                    self.agents = [
+                        types.SimpleNamespace(
+                            get_state=lambda: types.SimpleNamespace(
+                                position=np.zeros(3, dtype=np.float32),
+                                rotation=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                            )
+                        )
+                    ]
+
+                def close(self) -> None:
+                    pass
+
+            def _sim_factory(scene_path: str):
+                def _create():
+                    with lock:
+                        sim_creates[scene_path] = sim_creates.get(scene_path, 0) + 1
+                    return _FakeSimObj()
+
+                return _create
+
+            class _FakeRunner:
+                def __init__(self, **_kwargs) -> None:
+                    pass
+
+                def run_sequential_episode(
+                    self,
+                    subtasks,
+                    *,
+                    start_hab=None,
+                    start_rot_xyzw=None,
+                    private_gt_override=None,
+                    shared_scene_host=None,
+                    session_id=None,
+                    eval_mode_label=None,
+                ):
+                    with lock:
+                        active_workers[0] += 1
+                        peak_workers[0] = max(peak_workers[0], active_workers[0])
+                        executed_eps.append(str(session_id))
+                    try:
+                        time.sleep(0.03)
+                        if session_id and "a_2" in session_id and fail_once.pop("a_2", False):
+                            raise RuntimeError("transient_episode_crash")
+                        st = subtasks[0]
+                        self.assert_ok = (private_gt_override is not None and st.subtask_id in private_gt_override)
+                        assert self.assert_ok
+                        return {
+                            "sr": 1.0,
+                            "first_stop_sr": 1.0,
+                            "osr": 1.0,
+                            "spl": 0.8,
+                            "false_stops": 0,
+                            "total_traveled_m": 3.2,
+                            "total_primitives": 12,
+                            "subtasks": [
+                                {
+                                    "subtask_id": st.subtask_id,
+                                    "target_category": st.target_category,
+                                    "valid_gt": True,
+                                    "stop_called": True,
+                                    "optimal_geodesic_m": 3.0,
+                                    "traveled_m": 3.2,
+                                    "end_gt_geo_m": 0.20,
+                                    "end_gt_euc_m": 0.55,
+                                    "min_gt_geo_m": 0.20,
+                                    "min_gt_euc_m": 0.55,
+                                    "first_stop_sr": 1.0,
+                                    "first_stop_gt_geo_m": 0.20,
+                                    "first_stop_gt_euc_m": 0.55,
+                                    "first_stop_traveled_m": 3.2,
+                                    "reached_by_radius": {"vp_geo_0_25m": True, "vp_geo_1_0m": True, "vp_geo_1_8m": True},
+                                    "first_stop_reached_by_radius": {"vp_geo_0_25m": True, "vp_geo_1_0m": True, "vp_geo_1_8m": True},
+                                    "official_parity": {
+                                        "vp_geo_0_25m": {"sr": 1.0},
+                                        "vp_geo_1_0m": {"sr": 1.0},
+                                    },
+                                }
+                            ],
+                        }
+                    finally:
+                        with lock:
+                            active_workers[0] -= 1
+
+            out_dir = root / "eval_out"
+            summary1 = run_official_benchmark(
+                episodes,
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root,
+                output_dir=out_dir,
+                chat_client=_FakeChatClient(),
+                benchmark="objectnav_v2",
+                max_workers=5,
+                resume=True,
+                sim_factory_override=_sim_factory,
+                runner_factory_override=lambda **kw: _FakeRunner(**kw),
+            )
+            # Only ONE SharedHabitatSceneHost created per scene!
+            self.assertEqual(len(sim_creates), 2)
+            self.assertTrue(all(v == 1 for v in sim_creates.values()))
+            self.assertGreaterEqual(peak_workers[0], 2)
+            self.assertEqual(summary1["episodes_total_requested"], 8)
+            self.assertEqual(summary1["episodes_completed_ok"], 7)
+            self.assertEqual(summary1["episodes_crashed"], 1)
+            # Split separation: 00800 is in dev_5scenes, 00802 is unseen
+            self.assertIn("dev_5scenes", summary1["split_breakdown"])
+            self.assertIn("unseen", summary1["split_breakdown"])
+            self.assertTrue((out_dir / "summary.json").is_file())
+            self.assertTrue((out_dir / "episodes" / "00800" / "a_0.json").is_file())
+
+            # Resume: skips the 7 completed episodes, re-runs only crashed a_2!
+            executed_eps.clear()
+            sim_creates.clear()
+            summary2 = run_official_benchmark(
+                episodes,
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root,
+                output_dir=out_dir,
+                chat_client=_FakeChatClient(),
+                benchmark="objectnav_v2",
+                max_workers=5,
+                resume=True,
+                sim_factory_override=_sim_factory,
+                runner_factory_override=lambda **kw: _FakeRunner(**kw),
+            )
+            self.assertEqual(len(executed_eps), 1)
+            self.assertIn("a_2", executed_eps[0])
+            # Scene B had 0 pending episodes, so its sim wasn't even opened!
+            self.assertEqual(len(sim_creates), 1)
+            self.assertEqual(summary2["episodes_completed_ok"], 8)
+            self.assertEqual(summary2["episodes_crashed"], 0)
+            self.assertAlmostEqual(summary2["vp_geo_0_25m"]["sr"], 1.0, places=4)
+
+    def test_official_benchmark_cli_parse_args(self) -> None:
+        import importlib.util
+
+        cli_path = (
+            Path(__file__).resolve().parents[2]
+            / "scripts"
+            / "run_habitat_official_benchmark.py"
+        )
+        self.assertLess(len(cli_path.read_text(encoding="utf-8").splitlines()), 300)
+        spec = importlib.util.spec_from_file_location("cli_mod", cli_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ns = mod.parse_args(
+            [
+                "--benchmark",
+                "goat",
+                "--episodes",
+                "val.json.gz",
+                "--scene-dataset",
+                "hm3d.scene_dataset_config.json",
+                "--output-dir",
+                "out",
+                "--concurrent-workers",
+                "5",
+                "--approach-profile",
+                "strict_viewpoint",
+                "--resume",
+            ]
+        )
+        self.assertEqual(ns.benchmark, "goat")
+        self.assertEqual(ns.concurrent_workers, 5)
+        self.assertEqual(ns.approach_profile, "strict_viewpoint")
+        self.assertTrue(ns.resume)
+
+
+if __name__ == "__main__":
+    unittest.main()

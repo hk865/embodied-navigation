@@ -16,7 +16,7 @@ from embodied_navigation.agent import (
     resolve_agent_thinking,
     run_concurrent_scene_sessions,
 )
-from embodied_navigation.agent.tools import MAP_FEED_MODES, SURROUND_MODES
+from embodied_navigation.agent.tools import APPROACH_PROFILES, MAP_FEED_MODES, SURROUND_MODES
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
@@ -89,6 +89,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Disable PixelGoal (goto_pixel / query_pixel_3d) tools.",
     )
+    parser.add_argument(
+        "--approach-profile",
+        choices=APPROACH_PROFILES,
+        default="standard",
+        help="Terminal approach & sensor-only surface stop gate profile (standard | strict_viewpoint).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
@@ -160,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         "surround_mode": str(args.surround_mode),
         "map_feed_mode": str(args.map_feed_mode),
         "enable_pixel_goal": not bool(args.no_pixel_goal),
+        "approach_profile": str(args.approach_profile),
     }
     out_dir = Path(args.output_dir)
     subtasks = [

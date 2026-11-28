@@ -6,6 +6,10 @@ import math
 from typing import Any, Callable
 
 from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
+from embodied_navigation.agent.tools.observation_views import (
+    compute_bearing_clearance_m,
+    measure_detection_foreground_depth_m,
+)
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     _label_strict_match,
 )
@@ -20,11 +24,19 @@ class ObjectNavFinishVerifier:
         daemon: Any,
         target_category: str,
         stop_radius_m: float,
+        max_surface_distance_m: float | None = None,
+        min_forward_clearance_m: float = 0.40,
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
         self.daemon = daemon
         self.target_category = str(target_category).strip()
         self.stop_radius_m = float(stop_radius_m)
+        self.max_surface_distance_m = (
+            float(max_surface_distance_m)
+            if max_surface_distance_m is not None and float(max_surface_distance_m) > 0.0
+            else None
+        )
+        self.min_forward_clearance_m = max(0.0, float(min_forward_clearance_m))
         self.on_attempt_cb = on_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
@@ -45,8 +57,9 @@ class ObjectNavFinishVerifier:
                 self.on_attempt_cb(res)
             return res
 
-        robot_mem, _, _ = self.daemon.agent_pose()
+        robot_mem, yaw_rad, _ = self.daemon.agent_pose()
         kf_id = self.daemon.current_kf_id
+        best_det: Any = None
 
         # Confusable-class & low-score stop guard on current frame detections (prevents
         # bedroom nightstands/dressers/consoles from slipping past a 'table' stop gate).
@@ -157,6 +170,62 @@ class ObjectNavFinishVerifier:
             require_current_keyframe_id=kf_id,
             excluded_producers=excluded,
         )
+        if ver.allowed and self.max_surface_distance_m is not None:
+            surface_det = best_det
+            if surface_det is None:
+                cand_matches = [
+                    g
+                    for g in (getattr(self.daemon, "current_detections", ()) or ())
+                    if _label_strict_match(self.target_category, getattr(g, "label", ""))
+                    and not bool(getattr(g, "abstain", False))
+                ]
+                if cand_matches:
+                    surface_det = min(
+                        cand_matches,
+                        key=lambda d: float(getattr(d, "surface_distance_m", float("inf"))),
+                    )
+            if surface_det is not None:
+                depth_m = None
+                sim = getattr(self.daemon, "sim", None)
+                if sim is not None and hasattr(sim, "get_sensor_observations"):
+                    obs = sim.get_sensor_observations()
+                    if isinstance(obs, dict):
+                        depth_m = obs.get("depth_sensor")
+                measured_surface_m = measure_detection_foreground_depth_m(depth_m, surface_det)
+                bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+                clearance_m = compute_bearing_clearance_m(
+                    getattr(self.daemon, "occ_grid", None),
+                    robot_mem,
+                    yaw_rad,
+                    bearing_deg=bearing_deg,
+                )
+                if (
+                    measured_surface_m is not None
+                    and measured_surface_m > self.max_surface_distance_m
+                    and (clearance_m is None or clearance_m >= self.min_forward_clearance_m)
+                ):
+                    clr_note = f"{clearance_m:.2f} m" if clearance_m is not None else "open"
+                    res = FinishCheckResult(
+                        allowed=False,
+                        reason="target_surface_too_far",
+                        metadata={
+                            **ver.to_dict(),
+                            "measured_surface_m": measured_surface_m,
+                            "max_surface_distance_m": self.max_surface_distance_m,
+                            "forward_clearance_m": clearance_m,
+                            "bearing_deg": round(bearing_deg, 1),
+                            "hint": (
+                                f"STOP rejected: visible '{self.target_category}' foreground depth is "
+                                f"{measured_surface_m:.2f} m (> {self.max_surface_distance_m:.2f} m strict gate) "
+                                f"with {clr_note} walkable clearance ahead (bearing {bearing_deg:+.0f}deg). "
+                                f"Approach closer via goto_pixel(standoff_m=0.38) or maneuver before stopping."
+                            ),
+                        },
+                    )
+                    if self.on_attempt_cb:
+                        self.on_attempt_cb(res)
+                    return res
+
         if not ver.allowed and self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3":
             hint = (
                 f"STOP rejected ({ver.reason}, dist={ver.distance_m}): no verified SAM 3 pixel mask "

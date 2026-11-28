@@ -423,6 +423,7 @@ def run_concurrent_scene_sessions(
     surround_mode: str = "none",
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
+    approach_profile: str = "standard",
     gpu_device_id: int = 0,
     gt_num_samples: int = 260,
     gt_seed: int = 42,
@@ -482,6 +483,7 @@ def run_concurrent_scene_sessions(
         surround_mode=surround_mode,
         map_feed_mode=map_feed_mode,
         enable_pixel_goal=enable_pixel_goal,
+        approach_profile=approach_profile,
         gpu_device_id=gpu_device_id,
         seed=gt_seed,
     )
@@ -525,6 +527,7 @@ def run_concurrent_scene_sessions(
                 surround_mode=surround_mode,
                 map_feed_mode=map_feed_mode,
                 enable_pixel_goal=enable_pixel_goal,
+                approach_profile=approach_profile,
                 gpu_device_id=gpu_device_id,
                 seed=seed,
             )

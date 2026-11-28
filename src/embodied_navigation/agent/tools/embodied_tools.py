@@ -16,6 +16,7 @@ from embodied_navigation.agent.tools.observation_views import (
     VIEW_BY_NAME,
     backproject_pixel_3d,
     build_compact_map_digest,
+    normalize_approach_profile,
     normalize_map_feed_mode,
     normalize_surround_mode,
     render_map_attachments,
@@ -69,12 +70,14 @@ def build_agent_tools(
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
     hfov_deg: float = 90.0,
+    approach_profile: str = "standard",
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
     out_root = daemon.output_dir.resolve()
     frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
     surround_norm = normalize_surround_mode(surround_mode)
     map_feed_norm = normalize_map_feed_mode(map_feed_mode)
+    approach_norm = normalize_approach_profile(approach_profile)
     cam_hfov_deg = float(hfov_deg)
     obs_seq = [0]
 
@@ -133,8 +136,9 @@ def build_agent_tools(
         selected_stair_dir: str | None = None
         selected_stair_xy: list[float] | None = None
         if isinstance(tid, str) and tid.strip():
+            tid_s = tid.strip()
             for c in cands:
-                if c.get("id") == tid.strip():
+                if c.get("id") == tid_s:
                     xy = c.get("xy")
                     if isinstance(xy, (list, tuple)) and len(xy) >= 2:
                         goal_mem = [float(xy[0]), float(xy[1]), float(c.get("z", robot_mem[2]))]
@@ -142,6 +146,28 @@ def build_agent_tools(
                         if kind in ("stair_down", "stair_up"):
                             selected_stair_dir = "down" if kind == "stair_down" else "up"
                             selected_stair_xy = [float(xy[0]), float(xy[1])]
+                        elif (
+                            approach_norm == "strict_viewpoint"
+                            and (kind == "memory_target" or tid_s.startswith("M"))
+                            and hasattr(daemon, "memory")
+                            and hasattr(daemon.memory, "memory_goal_candidates")
+                        ):
+                            tight_cands = daemon.memory.memory_goal_candidates(
+                                robot_mem,
+                                target_label=target_label,
+                                standoff_m=0.38,
+                            )
+                            obj_id = c.get("object_id")
+                            for tc in tight_cands:
+                                if (obj_id and tc.get("object_id") == obj_id) or tc.get("id") == tid_s:
+                                    txy = tc.get("xy")
+                                    if isinstance(txy, (list, tuple)) and len(txy) >= 2:
+                                        goal_mem = [
+                                            float(txy[0]),
+                                            float(txy[1]),
+                                            float(tc.get("z", goal_mem[2])),
+                                        ]
+                                    break
                     break
         elif isinstance(raw_xyz, (list, tuple)) and len(raw_xyz) == 3:
             try:
@@ -749,14 +775,15 @@ def build_agent_tools(
         rx, ry, rz = float(robot_mem[0]), float(robot_mem[1]), float(robot_mem[2])
         h_above = float(projected["height_above_floor_m"])
 
+        default_standoff = 0.40 if approach_norm == "strict_viewpoint" else 0.60
         raw_standoff = call.arguments.get("standoff_m")
         if raw_standoff is not None and not isinstance(raw_standoff, bool):
             try:
                 standoff = max(0.0, min(2.0, float(raw_standoff)))
             except (TypeError, ValueError):
-                standoff = 0.60 if h_above >= 0.25 else 0.0
+                standoff = default_standoff if h_above >= 0.25 else 0.0
         else:
-            standoff = 0.60 if h_above >= 0.25 else 0.0
+            standoff = default_standoff if h_above >= 0.25 else 0.0
 
         dx, dy = wx - rx, wy - ry
         hdist = math.hypot(dx, dy)

@@ -62,6 +62,7 @@ def build_agent_system_prompt(
     surround_mode: str = "none",
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
+    approach_profile: str = "standard",
 ) -> str:
     """Build system prompt dynamically aligned with active camera/map/PixelGoal capabilities."""
     extras: list[str] = []
@@ -88,6 +89,14 @@ def build_agent_system_prompt(
             "- PixelGoal Tools: use `query_pixel_3d(pixel_xy=[x,y], view=...)` (0 steps) to measure "
             "exact 3D metric position/distance of any visible pixel, and `goto_pixel(pixel_xy=[x,y], "
             "view=...)` to navigate directly toward a doorway, floor patch, or glimpsed object."
+        )
+    ap = str(approach_profile or "standard").strip().lower()
+    if ap == "strict_viewpoint":
+        extras.append(
+            "- Strict Viewpoint Approach: do NOT call `finish_task` from > 0.90 m away when floor "
+            "space ahead is walkable. Walk right up to the object's front edge (~0.35-0.45 m "
+            "standoff via `goto_pixel(..., standoff_m=0.38)` or `M*`) so visible foreground surface "
+            "depth is <= 0.90 m before stopping."
         )
     if not extras:
         return AGENT_RUNTIME_SYSTEM_PROMPT

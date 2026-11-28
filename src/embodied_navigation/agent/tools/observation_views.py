@@ -18,6 +18,7 @@ from embodied_navigation.common.geometry import wrap_angle
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
 MAP_FEED_MODES: tuple[str, ...] = ("global_only", "local_and_global", "compact_panel")
+APPROACH_PROFILES: tuple[str, ...] = ("standard", "strict_viewpoint")
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,16 @@ def normalize_map_feed_mode(mode: str | None) -> str:
     norm = str(mode or "global_only").strip().lower()
     if norm not in MAP_FEED_MODES:
         raise ValueError(f"Unsupported map_feed_mode {mode!r}; expected one of {MAP_FEED_MODES}")
+    return norm
+
+
+def normalize_approach_profile(profile: str | None) -> str:
+    """Validate and normalize terminal approach & stop-gate profile."""
+    norm = str(profile or "standard").strip().lower()
+    if norm not in APPROACH_PROFILES:
+        raise ValueError(
+            f"Unsupported approach_profile {profile!r}; expected one of {APPROACH_PROFILES}"
+        )
     return norm
 
 
@@ -235,6 +246,28 @@ def compute_body_4dir_clearance(
         idx = int(round((world_ang / (2.0 * math.pi)) * n_sec)) % n_sec
         out[dir_name] = round(float(sectors[idx]), 2)
     return out
+
+
+def compute_bearing_clearance_m(
+    occ_grid: Any,
+    robot_xyz_mem: Sequence[float],
+    yaw_rad: float,
+    *,
+    bearing_deg: float = 0.0,
+    max_range_m: float = 4.5,
+) -> float | None:
+    """Sample walkable occupancy clearance along a robot-relative horizontal bearing."""
+    if occ_grid is None or not hasattr(occ_grid, "estimate_clearance_profile"):
+        return None
+    _, sectors = occ_grid.estimate_clearance_profile(
+        robot_xyz_mem, num_sectors=16, max_range_m=max_range_m
+    )
+    n_sec = len(sectors)
+    if n_sec == 0:
+        return None
+    world_ang = (float(yaw_rad) + math.radians(float(bearing_deg))) % (2.0 * math.pi)
+    idx = int(round((world_ang / (2.0 * math.pi)) * n_sec)) % n_sec
+    return round(float(sectors[idx]), 3)
 
 
 def build_compact_map_digest(daemon: Any, target_label: str) -> dict[str, Any]:
@@ -463,7 +496,69 @@ def backproject_pixel_3d(
     }
 
 
+def measure_detection_foreground_depth_m(
+    depth_m: np.ndarray | None,
+    det: Any,
+    *,
+    hfov_deg: float = 90.0,
+    min_range_m: float = 0.20,
+    max_range_m: float = 10.0,
+    percentile: float = 20.0,
+) -> float | None:
+    """Measure horizontal foreground surface distance (m) from live depth inside mask or eroded box."""
+    if depth_m is not None and isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0:
+        arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        mask = getattr(det, "mask", None)
+        roi_mask: np.ndarray | None = None
+        if isinstance(mask, np.ndarray) and mask.shape[:2] == (h, w):
+            roi_mask = mask.astype(bool)
+        else:
+            box = getattr(det, "box_xyxy", None)
+            if isinstance(box, (list, tuple, np.ndarray)) and len(box) >= 4:
+                x0, y0, x1, y1 = [float(v) for v in box[:4]]
+                bw = max(0.0, x1 - x0)
+                bh = max(0.0, y1 - y0)
+                ex0 = max(0, int(math.floor(x0 + 0.2 * bw)))
+                ex1 = min(w, int(math.ceil(x1 - 0.2 * bw)))
+                ey0 = max(0, int(math.floor(y0 + 0.2 * bh)))
+                ey1 = min(h, int(math.ceil(y1 - 0.2 * bh)))
+                if ex1 <= ex0:
+                    ex0 = max(0, int(math.floor(x0)))
+                    ex1 = min(w, int(math.ceil(x1)))
+                if ey1 <= ey0:
+                    ey0 = max(0, int(math.floor(y0)))
+                    ey1 = min(h, int(math.ceil(y1)))
+                if ex1 > ex0 and ey1 > ey0:
+                    roi_mask = np.zeros((h, w), dtype=bool)
+                    roi_mask[ey0:ey1, ex0:ex1] = True
+
+        if roi_mask is not None and bool(np.any(roi_mask)):
+            ys, xs = np.nonzero(roi_mask)
+            d_vals = arr[ys, xs].astype(np.float64, copy=False)
+            keep = np.isfinite(d_vals) & (d_vals >= float(min_range_m)) & (d_vals <= float(max_range_m))
+            if bool(np.any(keep)):
+                d_kept = d_vals[keep]
+                xs_kept = xs[keep].astype(np.float64, copy=False)
+                fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
+                cx = 0.5 * w
+                horiz = np.hypot(d_kept, (xs_kept - cx) * d_kept / fx)
+                return round(float(np.percentile(horiz, float(percentile))), 3)
+
+    for attr in ("surface_distance_m", "planar_depth_m"):
+        val = getattr(det, attr, None)
+        if val is not None:
+            try:
+                fval = float(val)
+                if math.isfinite(fval) and float(min_range_m) <= fval <= float(max_range_m):
+                    return round(fval, 3)
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
 __all__ = [
+    "APPROACH_PROFILES",
     "MAP_FEED_MODES",
     "SURROUND_MODES",
     "SURROUND_VIEW_SPECS",
@@ -471,7 +566,10 @@ __all__ = [
     "VIEW_BY_NAME",
     "backproject_pixel_3d",
     "build_compact_map_digest",
+    "compute_bearing_clearance_m",
     "compute_body_4dir_clearance",
+    "measure_detection_foreground_depth_m",
+    "normalize_approach_profile",
     "normalize_map_feed_mode",
     "normalize_surround_mode",
     "render_map_attachments",

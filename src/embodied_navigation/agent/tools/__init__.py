@@ -20,12 +20,16 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     wilson_ci,
 )
 from embodied_navigation.agent.tools.observation_views import (
+    APPROACH_PROFILES,
     MAP_FEED_MODES,
     SURROUND_MODES,
     SURROUND_VIEW_SPECS,
     backproject_pixel_3d,
     build_compact_map_digest,
+    compute_bearing_clearance_m,
     compute_body_4dir_clearance,
+    measure_detection_foreground_depth_m,
+    normalize_approach_profile,
     normalize_map_feed_mode,
     normalize_surround_mode,
     render_map_attachments,
@@ -39,6 +43,7 @@ from embodied_navigation.agent.tools.verifiers import (
 )
 
 __all__ = [
+    "APPROACH_PROFILES",
     "BENCHMARK_PROFILES",
     "BenchmarkScorerProfile",
     "DEV_5_SCENES",
@@ -54,12 +59,15 @@ __all__ = [
     "build_compact_map_digest",
     "build_dual_radius_summary",
     "classify_scene_split",
+    "compute_bearing_clearance_m",
     "compute_body_4dir_clearance",
     "evaluate_subtask_parity",
     "extract_scene_code",
     "format_agent_candidates",
     "format_reconciliation_markdown",
     "is_official_viewpoint_reached",
+    "measure_detection_foreground_depth_m",
+    "normalize_approach_profile",
     "normalize_map_feed_mode",
     "normalize_surround_mode",
     "render_map_attachments",

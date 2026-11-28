@@ -30,6 +30,7 @@ from embodied_navigation.agent.tools import (
     build_dual_radius_summary,
     evaluate_subtask_parity,
     is_official_viewpoint_reached,
+    normalize_approach_profile,
     normalize_map_feed_mode,
     normalize_surround_mode,
     render_map_attachments,
@@ -72,6 +73,7 @@ class HabitatAgentRunner:
         surround_mode: str = "none",
         map_feed_mode: str = "global_only",
         enable_pixel_goal: bool = True,
+        approach_profile: str = "standard",
         gpu_device_id: int = 0,
         seed: int = 42,
     ) -> None:
@@ -93,6 +95,7 @@ class HabitatAgentRunner:
         self.surround_mode = normalize_surround_mode(surround_mode)
         self.map_feed_mode = normalize_map_feed_mode(map_feed_mode)
         self.enable_pixel_goal = bool(enable_pixel_goal)
+        self.approach_profile = normalize_approach_profile(approach_profile)
         self.gpu_device_id = int(gpu_device_id)
         self.seed = int(seed)
 
@@ -206,6 +209,8 @@ class HabitatAgentRunner:
         subtasks: Sequence[HabitatSubtaskSpec],
         *,
         start_hab: Sequence[float] | None = None,
+        start_rot_xyzw: Sequence[float] | None = None,
+        private_gt_override: dict[str, list[HabitatObjectGT]] | None = None,
         independent_subtasks: bool = False,
         shared_scene_host: Any = None,
         session_id: str | None = None,
@@ -237,7 +242,9 @@ class HabitatAgentRunner:
 
             target_cats = sorted({st.target_category.strip().lower() for st in subtasks})
             max_stop_r = max((float(st.stop_radius_m) for st in subtasks), default=self.stop_radius_m)
-            if not owns_sim and bool(getattr(shared_scene_host, "gt_precomputed", False)):
+            if private_gt_override is not None:
+                private_gt = private_gt_override
+            elif not owns_sim and bool(getattr(shared_scene_host, "gt_precomputed", False)):
                 private_gt = shared_scene_host.private_gt
             else:
                 private_gt = self._on_sim(
@@ -274,7 +281,11 @@ class HabitatAgentRunner:
                             break
                 st0 = raw_sim.agents[0].get_state()
                 st0.position = pt
-                st0.rotation = quaternion.from_rotation_vector([0.0, 0.0, 0.0])
+                if start_rot_xyzw is not None and len(start_rot_xyzw) >= 4:
+                    rx, ry, rz, rw = [float(v) for v in start_rot_xyzw[:4]]
+                    st0.rotation = quaternion.quaternion(rw, rx, ry, rz)
+                else:
+                    st0.rotation = quaternion.from_rotation_vector([0.0, 0.0, 0.0])
                 raw_sim.agents[0].set_state(st0)
                 return pt
 
@@ -406,8 +417,13 @@ class HabitatAgentRunner:
 
                         def _run_chunk(raw_sim: Any, n_steps: int = chunk, p: dict[str, Any] = prog) -> None:
                             if follower_box[0] is None:
+                                follower_radius = (
+                                    0.25 if self.approach_profile == "strict_viewpoint" else 0.45
+                                )
                                 follower_box[0] = habitat_sim.GreedyGeodesicFollower(
-                                    raw_sim.pathfinder, raw_sim.agents[0], goal_radius=0.45
+                                    raw_sim.pathfinder,
+                                    raw_sim.agents[0],
+                                    goal_radius=follower_radius,
                                 )
                             fol = follower_box[0]
                             prev_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
@@ -449,7 +465,8 @@ class HabitatAgentRunner:
                     float(goal_mem[0]) - float(end_mem[0]),
                     float(goal_mem[1]) - float(end_mem[1]),
                 )
-                if arrived or straight_rem <= 0.65:
+                straight_thresh = 0.35 if self.approach_profile == "strict_viewpoint" else 0.65
+                if arrived or straight_rem <= straight_thresh:
                     st_str, reason = "completed", "waypoint_reached"
                 elif taken == 0:
                     st_str, reason = "blocked", (ferr or "follower_no_action")
@@ -688,6 +705,7 @@ class HabitatAgentRunner:
                 surround_mode=self.surround_mode,
                 map_feed_mode=self.map_feed_mode,
                 enable_pixel_goal=self.enable_pixel_goal,
+                approach_profile=self.approach_profile,
             )
 
             subtask_reports: list[dict[str, Any]] = []
@@ -698,7 +716,9 @@ class HabitatAgentRunner:
                     daemon.reset_world(keep_memory=False, keep_occupancy=False)
                     shared_context = None
                     runtime = None
-                    cat_gts = private_gt.get(subtask.target_category.strip().lower(), [])
+                    cat_gts = private_gt.get(subtask.subtask_id) or private_gt.get(
+                        subtask.target_category.strip().lower(), []
+                    )
 
                     def _respawn(raw_sim: Any) -> None:
                         _seed_pathfinder(raw_sim, 3)
@@ -730,7 +750,9 @@ class HabitatAgentRunner:
                     elif self.reset_occupancy_per_subtask:
                         daemon.reset_world(keep_memory=True, keep_occupancy=False)
 
-                gt_list = private_gt.get(subtask.target_category.strip().lower(), [])
+                gt_list = private_gt.get(subtask.subtask_id) or private_gt.get(
+                    subtask.target_category.strip().lower(), []
+                )
                 _, _, sub_start_h = daemon.agent_pose()
                 init_euc_m, optimal_geo_m, reached_init, _ = self._eval_gt_proximity(
                     sim, sub_start_h, gt_list, subtask.stop_radius_m
@@ -836,6 +858,7 @@ class HabitatAgentRunner:
                             surround_mode=self.surround_mode,
                             map_feed_mode=self.map_feed_mode,
                             enable_pixel_goal=self.enable_pixel_goal,
+                            approach_profile=self.approach_profile,
                         ),
                         initial_task_prompt=(
                             f"## [TASK {sub_idx}]\n"
@@ -878,6 +901,9 @@ class HabitatAgentRunner:
                     daemon=daemon,
                     target_category=subtask.target_category,
                     stop_radius_m=subtask.stop_radius_m,
+                    max_surface_distance_m=(
+                        0.92 if self.approach_profile == "strict_viewpoint" else None
+                    ),
                     on_attempt_cb=_on_stop_attempt,
                 )
 
@@ -1074,6 +1100,7 @@ class HabitatAgentRunner:
                 "surround_mode": self.surround_mode,
                 "map_feed_mode": self.map_feed_mode,
                 "enable_pixel_goal": self.enable_pixel_goal,
+                "approach_profile": self.approach_profile,
                 "memory_carryover": (False if independent_subtasks else self.memory_carryover),
                 "occupancy_carryover": (False if independent_subtasks else not self.reset_occupancy_per_subtask),
                 "vision_tools": {

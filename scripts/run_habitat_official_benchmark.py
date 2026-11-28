@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Thin CLI for evaluating official Habitat .json.gz benchmarks with 5-way scene concurrency."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from embodied_navigation.agent import (
+    OFFICIAL_BENCHMARKS,
+    OpenCodeToolChatClient,
+    build_default_deepseek_fallback,
+    load_official_episodes,
+    resolve_agent_thinking,
+    run_official_benchmark,
+)
+from embodied_navigation.agent.tools import APPROACH_PROFILES, MAP_FEED_MODES, SURROUND_MODES
+from embodied_navigation.common.llm_config import LlmClientConfig
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Evaluate ObjectNav v2 / HM3D-OVON / GOAT-Bench .json.gz episodes with 5-way per-scene concurrency."
+    )
+    parser.add_argument("--benchmark", choices=OFFICIAL_BENCHMARKS, required=True)
+    parser.add_argument("--episodes", required=True, help="Path to .json.gz file or dataset directory.")
+    parser.add_argument("--scene-dataset", required=True, help="Path to .scene_dataset_config.json.")
+    parser.add_argument("--scene-root", default="", help="Optional HM3D scene root for relative scene_id.")
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--provider", default="opencode")
+    parser.add_argument("--model", default="deepseek-v4.1-flash")
+    parser.add_argument(
+        "--fallback-provider",
+        choices=("auto", "none", "deepseek_official"),
+        default="auto",
+    )
+    parser.add_argument("--fallback-model", default="deepseek-flash")
+    parser.add_argument("--circuit-open-s", type=float, default=120.0)
+    parser.add_argument(
+        "--thinking-mode",
+        choices=("disabled", "default", "medium", "high", "enabled"),
+        default="default",
+    )
+    parser.add_argument("--timeout-s", type=float, default=180.0)
+    parser.add_argument("--vision-endpoint", default="")
+    parser.add_argument("--no-vision-overlay", action="store_true", default=False)
+    parser.add_argument("--vision-score-threshold", type=float, default=0.25)
+    parser.add_argument("--vision-fuse-threshold", type=float, default=0.35)
+    parser.add_argument("--stop-radius-m", type=float, default=1.0)
+    parser.add_argument("--max-primitive-steps", type=int, default=500)
+    parser.add_argument("--concurrent-workers", type=int, default=5)
+    parser.add_argument("--scenes", nargs="*", default=[])
+    parser.add_argument("--max-episodes", type=int, default=0)
+    parser.add_argument("--episodes-per-scene", type=int, default=0)
+    parser.add_argument("--no-memory-carryover", action="store_true", default=False)
+    parser.add_argument("--no-vlm-region-summary", action="store_true", default=False)
+    parser.add_argument("--surround-mode", choices=SURROUND_MODES, default="separate4")
+    parser.add_argument("--map-feed-mode", choices=MAP_FEED_MODES, default="local_and_global")
+    parser.add_argument("--no-pixel-goal", action="store_true", default=False)
+    parser.add_argument("--approach-profile", choices=APPROACH_PROFILES, default="strict_viewpoint")
+    parser.add_argument("--resume", action="store_true", default=False)
+    parser.add_argument("--gpu-device-id", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    extra_body, timeout_s, max_tokens = resolve_agent_thinking(
+        args.model,
+        args.thinking_mode,
+        base_timeout_s=args.timeout_s,
+    )
+    cfg = LlmClientConfig(
+        provider=args.provider,
+        model=args.model,
+        timeout_s=timeout_s,
+        max_tokens=max_tokens,
+        temperature=0.1,
+        stream=True,
+        extra_body=extra_body,
+    )
+    fallbacks: list[LlmClientConfig] = []
+    want_ds_fb = args.fallback_provider == "deepseek_official" or (
+        args.fallback_provider == "auto"
+        and args.provider in ("opencode", "opencode_go")
+        and "deepseek" in str(args.model or "").lower()
+    )
+    if want_ds_fb:
+        fb = build_default_deepseek_fallback(
+            cfg,
+            thinking_mode=args.thinking_mode,
+            model=args.fallback_model,
+            timeout_s=timeout_s,
+        )
+        if fb is not None:
+            fallbacks.append(fb)
+        elif args.fallback_provider == "deepseek_official":
+            raise SystemExit("ERROR: --fallback-provider deepseek_official missing DeepSeek key.")
+        else:
+            print("[WARN] --fallback-provider auto missing DeepSeek key; primary only.", file=sys.stderr)
+
+    chat_client = OpenCodeToolChatClient(
+        cfg,
+        fallback_configs=fallbacks,
+        circuit_open_s=float(args.circuit_open_s),
+    )
+    episodes = load_official_episodes(
+        args.episodes,
+        benchmark=args.benchmark,
+        stop_radius_m=float(args.stop_radius_m),
+        max_primitive_steps=int(args.max_primitive_steps),
+        scenes=args.scenes or None,
+        max_episodes=(int(args.max_episodes) if int(args.max_episodes) > 0 else None),
+        episodes_per_scene=(
+            int(args.episodes_per_scene) if int(args.episodes_per_scene) > 0 else None
+        ),
+    )
+    summary = run_official_benchmark(
+        episodes,
+        scene_dataset_config=args.scene_dataset,
+        scene_root=(args.scene_root or None),
+        output_dir=args.output_dir,
+        chat_client=chat_client,
+        benchmark=args.benchmark,
+        vision_endpoint=str(args.vision_endpoint or "").strip(),
+        vision_enhance_overlay=not bool(args.no_vision_overlay),
+        vision_score_threshold=float(args.vision_score_threshold),
+        vision_fuse_threshold=float(args.vision_fuse_threshold),
+        max_workers=int(args.concurrent_workers),
+        stop_radius_m=float(args.stop_radius_m),
+        memory_carryover=not bool(args.no_memory_carryover),
+        enable_vlm_region_summary=not bool(args.no_vlm_region_summary),
+        surround_mode=str(args.surround_mode),
+        map_feed_mode=str(args.map_feed_mode),
+        enable_pixel_goal=not bool(args.no_pixel_goal),
+        approach_profile=str(args.approach_profile),
+        gpu_device_id=int(args.gpu_device_id),
+        seed=int(args.seed),
+        resume=bool(args.resume),
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
