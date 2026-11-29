@@ -35,10 +35,19 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── texture_keyframe_selector.py # 表面可见度增量纹理关键帧准入与延迟 Set-Cover 剪枝
 ├── backend_adapter.py     # MapStore 流式/内存构图、RGB 索引容错解析、净空估计与原子双图同步
 ├── query.py               # 只读确定性点层快照过滤与结构化上下文
-└── scheduler.py           # 传感器时钟上的语义准入
+├── scheduler.py           # 传感器时钟上的语义准入
+├── scene_delta.py         # 轻量跨主线 SceneDeltaStream 与纯 CPU InstanceRerankerHead
+└── tree_graph_retrieval/  # 分层树 + 4 边时空图检索子包（保持原导入路径与门面 __all__）
+    ├── __init__.py        # 子包门面：重导出全部 21 个公开符号
+    ├── _common.py         # 边类型/树层级常量与几何/文本辅助函数
+    ├── indices.py         # AppearanceMatrixIndex（O(Nd) 精确外观矩阵）与 SubmapLocalVoxelIndex
+    ├── tree.py            # HierarchicalMemoryTree（多父节点 + 全局永不失败回退）
+    ├── graph.py           # SpatioTemporalMemoryGraph（4 类显式边 + 有界 h-hop 扩散）
+    ├── retriever.py       # TreeGraphRetriever 统一检索、重排与 SceneDelta 发射
+    └── eval_smoke.py      # 离线确定性 CPU smoke 套件与 paired eval 入口
 ```
 
-14 个跟踪文件（13 个 `.py` + 本 README）。
+22 个跟踪文件（21 个 `.py` + 本 README）。
 
 ## 逐文件职责
 
@@ -56,6 +65,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [backend_adapter.py](backend_adapter.py) | 后端桥接：逐扇区净空估计（无有效点云返回 `None` 未知）；`load_rgb_index_report` 容错解析；`build_scene_graph_from_map_dir` 调用 `MapStore.iter_keyframes_from_dir` 逐帧流式构图；`sync_backend_loop_update` 显式双图原子同步。 | `estimate_keyframe_clearance_m`、`estimate_keyframe_clearance_profile`、`load_rgb_index_report`、`load_rgb_index`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` |
 | [query.py](query.py) | 只读、确定性快照过滤：`select`/`context_text`（schema `observed_scene_map_query/v1`）。 | `select`、`context_text` |
 | [scheduler.py](scheduler.py) | 传感器时钟上的语义准入（周期/事件/epoch）。 | `SemanticScheduler.request/complete` |
+| [tree_graph_retrieval/](tree_graph_retrieval/__init__.py) | 分层树 + 4 边时空图检索子包（按 `_common` / `indices` / `tree` / `graph` / `retriever` / `eval_smoke` 单向 DAG 拆分）。 | `AppearanceMatrixIndex`、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`、`SpatioTemporalMemoryGraph`、`TreeGraphRetriever`、`run_tree_graph_eval` |
 
 ## 显式同步契约（`sync_backend_loop_update`）
 
@@ -83,7 +93,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
   - `causal_memory.py`：`CausalMemoryLedger` 统一不可变 `observation_id` 底账、`EpisodicTrajectoryEdge`（SE(3) 刚体不变过程链）、`ReasoningPrior`（推理先验）与版本化 `(submap_id, pose_revision)` 位姿修订。
   - `hybrid_store.py`：`HybridSceneStore` 大平面 Mesh 压缩 + 细部点云残差 + 关键帧锚定 + 骨架/支撑平面元信息与回环同步重投影。
   - `occlusion_eval.py` / `scripts/eval_mesh_occlusion_rerank.py`：局部 Mesh 首交遮挡过滤 vs 深度重投影/体素射线离线对比评测。
-  - `tree_graph_retrieval.py` / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
+  - `tree_graph_retrieval/`（`_common.py` / `indices.py` / `tree.py` / `graph.py` / `retriever.py` / `eval_smoke.py`） / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
   - `scene_delta.py`：轻量跨主线 `SceneDeltaStream`（`place_discovered` / `target_candidate` / `target_stale`，严格区分 `not_visible` / `observed_empty_at_old_pose` / `identity_swapped`）与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、权重读写及同房间硬负例 / persistent-vs-cleared 配对评测）。
 
 ## 验证与测试入口 / 配置注意
