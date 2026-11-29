@@ -69,6 +69,8 @@ def _l2_normalize(vector: Sequence[float], name: str = "vector") -> tuple[float,
     norm = float(np.linalg.norm(arr))
     if norm <= 1e-12:
         raise ValueError(f"{name} must have positive L2 norm")
+    if abs(norm - 1.0) <= 1e-12:
+        return tuple(float(v) for v in arr)
     return tuple(float(v) for v in (arr / norm))
 
 
@@ -402,7 +404,8 @@ class EpisodicTrajectoryEdge:
             if not math.isfinite(val):
                 raise ValueError(f"{attr} must be finite")
             object.__setattr__(self, attr, val)
-        object.__setattr__(self, "delta_yaw_rad", float(wrap_angle(self.delta_yaw_rad)))
+        if self.delta_yaw_rad < -math.pi or self.delta_yaw_rad > math.pi:
+            object.__setattr__(self, "delta_yaw_rad", float(wrap_angle(self.delta_yaw_rad)))
         object.__setattr__(self, "delta_T", validate_rigid_pose(self.delta_T))
 
     @classmethod
@@ -620,7 +623,7 @@ class AppearanceRecord:
             "observation_id": self.observation_id,
             "frame_id": self.frame_id,
             "feature_model_ver": self.feature_model_ver,
-            "vector": [round(v, 7) for v in self.vector],
+            "vector": [float(v) for v in self.vector],
             "produced_ns": self.produced_ns,
             "crop_id": self.crop_id,
             "source_label": self.source_label,

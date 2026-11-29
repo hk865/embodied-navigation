@@ -1494,6 +1494,59 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertIn("room:bedroom", post_prune.matched_branch_ids)
         self.assertIn("inst:bedroom_mug", post_prune.leaf_ids)
 
+    def test_generic_room_and_floor_stopwords_do_not_bypass_fallback(self) -> None:
+        tree = HierarchicalMemoryTree()
+        tree.add_node(node_id="building:main", level="building", label="building", created_ns=0)
+        tree.add_node(
+            node_id="floor:floor_0",
+            level="floor",
+            label="floor_0",
+            created_ns=0,
+            parent_ids=("building:main",),
+        )
+        tree.add_node(
+            node_id="room:living_room",
+            level="room",
+            label="living_room",
+            created_ns=10,
+            parent_ids=("floor:floor_0",),
+        )
+        tree.add_node(
+            node_id="room:dining_room",
+            level="room",
+            label="dining_room",
+            created_ns=10,
+            parent_ids=("floor:floor_0",),
+        )
+        tree.add_node(
+            node_id="inst:sofa_0",
+            level="leaf",
+            label="sofa",
+            created_ns=20,
+            parent_ids=("room:living_room",),
+        )
+        tree.add_node(
+            node_id="inst:table_0",
+            level="leaf",
+            label="table",
+            created_ns=20,
+            parent_ids=("room:dining_room",),
+        )
+
+        hit_living = tree.prune_candidates("sofa", region_hints=("living_room",))
+        self.assertFalse(hit_living.fallback_triggered)
+        self.assertEqual(hit_living.matched_branch_ids, ("room:living_room",))
+        self.assertEqual(hit_living.leaf_ids, ("inst:sofa_0",))
+
+        miss_attic = tree.prune_candidates("chair", region_hints=("nonexistent_attic_room_999",))
+        self.assertTrue(miss_attic.fallback_triggered)
+        self.assertEqual(miss_attic.matched_branch_ids, ())
+        self.assertEqual(set(miss_attic.leaf_ids), {"inst:sofa_0", "inst:table_0"})
+
+        miss_floor2 = tree.prune_candidates("chair", floor_hints=("floor_2",))
+        self.assertTrue(miss_floor2.fallback_triggered)
+        self.assertEqual(miss_floor2.matched_branch_ids, ())
+
 
 if __name__ == "__main__":
     unittest.main()
