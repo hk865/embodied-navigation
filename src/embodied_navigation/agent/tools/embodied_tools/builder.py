@@ -1,0 +1,364 @@
+"""Tool specification declarations and EmbodiedAgentRuntime toolset assembly."""
+
+from __future__ import annotations
+
+from functools import partial
+import math
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
+from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
+    handle_finish_task,
+    handle_get_evidence,
+    handle_inspect_vision,
+    handle_observe_landmark,
+    handle_query_world,
+    handle_update_belief,
+)
+from embodied_navigation.agent.tools.embodied_tools.navigation import (
+    handle_goto_pixel,
+    handle_maneuver,
+    handle_navigate_to,
+    handle_query_pixel_3d,
+    handle_scan_surroundings,
+    handle_traverse_stairs,
+)
+from embodied_navigation.agent.tools.observation_views import (
+    normalize_approach_profile,
+    normalize_map_feed_mode,
+    normalize_surround_mode,
+)
+
+
+def build_agent_tools(
+    *,
+    daemon: Any,
+    active_target_getter: Callable[[], str],
+    step_goal_fn: Callable[[Sequence[float]], dict[str, Any]],
+    step_primitives_fn: Callable[[str, int], dict[str, Any]],
+    step_stairs_fn: Callable[[str, Sequence[float] | None], dict[str, Any]] | None = None,
+    record_zone_annotation_fn: Callable[[str, str], None] | None = None,
+    surround_mode: str = "none",
+    map_feed_mode: str = "global_only",
+    enable_pixel_goal: bool = True,
+    hfov_deg: float = 90.0,
+    approach_profile: str = "standard",
+    turn_step_deg: float = 30.0,
+) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
+    """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
+    out_root = daemon.output_dir.resolve()
+    frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
+    surround_norm = normalize_surround_mode(surround_mode)
+    map_feed_norm = normalize_map_feed_mode(map_feed_mode)
+    approach_norm = normalize_approach_profile(approach_profile)
+    cam_hfov_deg = float(hfov_deg)
+    turn_step_val = float(turn_step_deg)
+    if not math.isfinite(turn_step_val) or turn_step_val <= 0.0:
+        raise ValueError(f"turn_step_deg must be > 0, got {turn_step_deg!r}")
+
+    ctx = _ToolContext(
+        daemon=daemon,
+        active_target_getter=active_target_getter,
+        step_goal_fn=step_goal_fn,
+        step_primitives_fn=step_primitives_fn,
+        step_stairs_fn=step_stairs_fn,
+        record_zone_annotation_fn=record_zone_annotation_fn,
+        out_root=out_root,
+        frames_dir=frames_dir,
+        surround_norm=surround_norm,
+        map_feed_norm=map_feed_norm,
+        approach_norm=approach_norm,
+        cam_hfov_deg=cam_hfov_deg,
+        turn_step_val=turn_step_val,
+    )
+
+    tools_list: list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]] = [
+        (
+            ToolSpec(
+                name="navigate_to",
+                description=(
+                    "Navigate toward a frontier candidate (F1..F*), memory target (M1..M*), "
+                    "staircase portal (S1..S*), or [x,y,z] coordinate along the walkable NavMesh."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target_id": {
+                            "type": "string",
+                            "description": "Candidate ID like 'F1', 'M1', or stair portal 'S1'.",
+                        },
+                        "xyz": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "description": "Optional [x, y, z] coordinates if not using target_id.",
+                        },
+                        "reason": {"type": "string"},
+                    },
+                },
+            ),
+            partial(handle_navigate_to, ctx),
+        ),
+        (
+            ToolSpec(
+                name="scan_surroundings",
+                description=(
+                    f"Turn in place ({int(round(turn_step_val))}..120 deg) "
+                    "to reveal hidden objects, doorways, or stairs."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "direction": {"type": "string", "enum": ["left", "right"]},
+                        "angle_deg": {"type": "number", "default": 60},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["direction"],
+                },
+            ),
+            partial(handle_scan_surroundings, ctx),
+        ),
+        (
+            ToolSpec(
+                name="maneuver",
+                description="Take 1..16 atomic steps forward or turn to align in doorways, corners, or staircases.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "motion": {"type": "string", "enum": ["forward", "left", "right"]},
+                        "steps": {"type": "integer", "minimum": 1, "maximum": 16},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["motion", "steps"],
+                },
+            ),
+            partial(handle_maneuver, ctx),
+        ),
+        (
+            ToolSpec(
+                name="inspect_vision",
+                description=(
+                    "Run local open-vocabulary SAM 3 pixel segmentation + depth grounding on the "
+                    "current front RGB with custom prompts (target + confusable classes + distractors) "
+                    "returning candidate_scores distributions and 3D distances."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "prompts": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Contrastive concepts to test simultaneously (2..10 short phrases).",
+                        },
+                        "mode": {"type": "string", "enum": ["disambiguate", "segment"], "default": "disambiguate"},
+                    },
+                    "required": ["prompts"],
+                },
+            ),
+            partial(handle_inspect_vision, ctx),
+        ),
+        (
+            ToolSpec(
+                name="query_world",
+                description=(
+                    "Query the L0-L3 spatial memory (SigLIP + text + negative zone coverage) for "
+                    "remembered objects/rooms/L3 frames, and optionally attach the global floorplan "
+                    "or ego-centric 2D local depth map."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "include_floorplan": {"type": "boolean", "default": False},
+                        "include_local_map": {"type": "boolean", "default": False},
+                    },
+                    "required": ["query"],
+                },
+            ),
+            partial(handle_query_world, ctx),
+        ),
+        (
+            ToolSpec(
+                name="get_evidence",
+                description=(
+                    "Attach raw historical L3 keyframe RGB(s) by keyframe_id OR by region_id "
+                    "(returns that region's Set-Cover minimal texture keyframes + detailed summary)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "keyframe_id": {"type": "string"},
+                        "region_id": {
+                            "type": "string",
+                            "description": "Region ID like 'R1' to inspect its texture keyframes.",
+                        },
+                    },
+                },
+            ),
+            partial(handle_get_evidence, ctx),
+        ),
+        (
+            ToolSpec(
+                name="update_belief",
+                description=(
+                    "Confirm or refute a memory object (removing false M* candidates) or label the "
+                    "current functional Zone."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "object_id": {"type": "string"},
+                        "status": {"type": "string", "enum": ["confirmed", "refuted", "tentative"]},
+                        "new_label": {"type": "string"},
+                        "note": {"type": "string"},
+                        "zone_type": {"type": "string"},
+                    },
+                    "required": ["status"],
+                },
+            ),
+            partial(handle_update_belief, ctx),
+        ),
+        (
+            ToolSpec(
+                name="finish_task",
+                description=(
+                    "Declare task completion (for ObjectNav, call ONLY when directly visible within "
+                    "stop_radius_m on the same floor; for map_report/eqa, provide summary & evidence_ids)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "result_type": {
+                            "type": "string",
+                            "enum": ["arrived", "map_report", "eqa_answer"],
+                            "default": "arrived",
+                        },
+                        "target_label": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+            ),
+            partial(handle_finish_task, ctx),
+        ),
+    ]
+    if step_stairs_fn is not None:
+        tools_list.insert(
+            1,
+            (
+                ToolSpec(
+                    name="traverse_stairs",
+                    description=(
+                        "Ascend or descend a nearby staircase to reach an adjacent floor along "
+                        "the walkable NavMesh. Call when you see stairs or want to explore another floor."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "direction": {
+                                "type": "string",
+                                "enum": ["down", "up"],
+                                "description": "Whether to go 'down' or 'up' the staircase.",
+                            },
+                            "xy": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "description": "Optional [x, y] stair anchor near the visible stairwell.",
+                            },
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["direction"],
+                    },
+                ),
+                partial(handle_traverse_stairs, ctx),
+            ),
+        )
+    if enable_pixel_goal:
+        tools_list.extend(
+            [
+                (
+                    ToolSpec(
+                        name="query_pixel_3d",
+                        description=(
+                            "Backproject a pixel [x, y] from an observed RGB view ('front', 'right', "
+                            "'back', 'left', or 'mosaic') using live sensor depth into metric 3D world "
+                            "coordinates, horizontal distance, and body-relative bearing (0 atomic steps)."
+                        ),
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "pixel_xy": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "description": "2D [x, y] coordinate in image pixels (or [0..1] when normalized=true).",
+                                },
+                                "view": {
+                                    "type": "string",
+                                    "enum": ["front", "right", "back", "left", "mosaic", "auto"],
+                                    "default": "front",
+                                },
+                                "normalized": {"type": "boolean", "default": False},
+                            },
+                            "required": ["pixel_xy"],
+                        },
+                    ),
+                    partial(handle_query_pixel_3d, ctx),
+                ),
+                (
+                    ToolSpec(
+                        name="goto_pixel",
+                        description=(
+                            "Navigate along the walkable NavMesh toward the 3D point seen at pixel "
+                            "[x, y] in an observed RGB view ('front', 'right', 'back', 'left', or 'mosaic') "
+                            "using live sensor depth backprojection with automatic obstacle standoff."
+                        ),
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "pixel_xy": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "description": "2D [x, y] coordinate in image pixels (or [0..1] when normalized=true).",
+                                },
+                                "view": {
+                                    "type": "string",
+                                    "enum": ["front", "right", "back", "left", "mosaic", "auto"],
+                                    "default": "front",
+                                },
+                                "normalized": {"type": "boolean", "default": False},
+                                "standoff_m": {
+                                    "type": "number",
+                                    "description": "Optional standoff in meters before elevated surfaces.",
+                                },
+                                "reason": {"type": "string"},
+                            },
+                            "required": ["pixel_xy"],
+                        },
+                    ),
+                    partial(handle_goto_pixel, ctx),
+                ),
+            ]
+        )
+    if not (daemon.vision_has_seg and daemon.vision_backend == "sam3"):
+        tools_list.append(
+            (
+                ToolSpec(
+                    name="observe_landmark",
+                    description=(
+                        "Ground a visible object along a camera-relative horizontal bearing (0=ahead, "
+                        "+left, -right) using live depth raycast into 3D memory."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "bearing_deg": {"type": "number", "default": 0.0},
+                        },
+                        "required": ["label"],
+                    },
+                ),
+                partial(handle_observe_landmark, ctx),
+            )
+        )
+    return tools_list

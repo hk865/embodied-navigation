@@ -9,7 +9,9 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from embodied_navigation.agent.tools.embodied_tools import _format_agent_candidates
+from embodied_navigation.agent.tools.embodied_tools import (
+    format_agent_candidates as _format_agent_candidates,
+)
 from embodied_navigation.common.geometry import wrap_angle
 from embodied_navigation.localization_mapping.semantic_mapping import (
     ROOM_PROTOTYPE_PROMPTS,

@@ -1,0 +1,514 @@
+"""Navigation, primitive maneuver, staircase, and pixel-goal tool handlers."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from embodied_navigation.agent.runtime import ToolCall, ToolResult
+from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.observation_views import (
+    VIEW_BY_NAME,
+    backproject_pixel_3d,
+    build_compact_map_digest,
+    resolve_pixel_in_view,
+)
+
+
+def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Navigate toward a candidate frontier/memory/staircase ID or 3D waypoint."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    robot_mem, _yaw_rad, _ = daemon.agent_pose()
+    tid = call.arguments.get("target_id")
+    raw_xyz = call.arguments.get("xyz")
+    goal_mem: list[float] | None = None
+
+    cands = daemon.current_candidates(target_label)
+    selected_stair_dir: str | None = None
+    selected_stair_xy: list[float] | None = None
+    if isinstance(tid, str) and tid.strip():
+        tid_s = tid.strip()
+        for c in cands:
+            if c.get("id") == tid_s:
+                xy = c.get("xy")
+                if isinstance(xy, (list, tuple)) and len(xy) >= 2:
+                    goal_mem = [float(xy[0]), float(xy[1]), float(c.get("z", robot_mem[2]))]
+                    kind = str(c.get("kind") or "")
+                    if kind in ("stair_down", "stair_up"):
+                        selected_stair_dir = "down" if kind == "stair_down" else "up"
+                        selected_stair_xy = [float(xy[0]), float(xy[1])]
+                    elif (
+                        ctx.approach_norm == "strict_viewpoint"
+                        and (kind == "memory_target" or tid_s.startswith("M"))
+                        and hasattr(daemon, "memory")
+                        and hasattr(daemon.memory, "memory_goal_candidates")
+                    ):
+                        tight_cands = daemon.memory.memory_goal_candidates(
+                            robot_mem,
+                            target_label=target_label,
+                            standoff_m=0.38,
+                        )
+                        obj_id = c.get("object_id")
+                        for tc in tight_cands:
+                            if (obj_id and tc.get("object_id") == obj_id) or tc.get("id") == tid_s:
+                                txy = tc.get("xy")
+                                if isinstance(txy, (list, tuple)) and len(txy) >= 2:
+                                    goal_mem = [
+                                        float(txy[0]),
+                                        float(txy[1]),
+                                        float(tc.get("z", goal_mem[2])),
+                                    ]
+                                break
+                break
+    elif isinstance(raw_xyz, (list, tuple)) and len(raw_xyz) == 3:
+        try:
+            vals = [float(v) for v in raw_xyz]
+            if all(math.isfinite(v) for v in vals):
+                if not daemon.is_within_observed_map(vals, max_margin_m=1.2):
+                    return ToolResult(
+                        call_id=call.call_id,
+                        name=call.name,
+                        payload={
+                            "status": "outside_observed_map",
+                            "reason": "xyz_not_in_explored_region",
+                            "available_candidates": cands,
+                        },
+                        is_error=False,
+                    )
+                goal_mem = vals
+        except (TypeError, ValueError):
+            goal_mem = None
+
+    if goal_mem is None:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "status": "error",
+                "reason": "unresolved_target_id_or_xyz",
+                "available_candidates": cands,
+            },
+            is_error=True,
+        )
+
+    if daemon.memory.match_blacklist(goal_mem):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "status": "blocked_by_blacklist",
+                "available_candidates": cands,
+            },
+            is_error=False,
+        )
+
+    if selected_stair_dir is not None and ctx.step_stairs_fn is not None:
+        exec_info = ctx.step_stairs_fn(selected_stair_dir, selected_stair_xy)
+    else:
+        exec_info = ctx.step_goal_fn(goal_mem)
+    daemon.memory.record_attempt(
+        "goto",
+        goal_mem,
+        str(exec_info.get("status", "unknown")),
+        reason=str(exec_info.get("reason", "")),
+        keyframe_id=daemon.current_kf_id,
+    )
+    ing = daemon.ingest_sensor_frame(
+        force_keyframe=True,
+        run_baseline_vision=True,
+        active_target=target_label,
+    )
+    cur_obs = ctx.sync_surround_occ()
+    new_cands = daemon.current_candidates(target_label)
+    zero_step = (
+        exec_info.get("status") == "completed"
+        and int(exec_info.get("primitives", 0)) == 0
+        and float(exec_info.get("traveled_m", 0.0)) < 0.05
+    )
+    payload: dict[str, Any] = {
+        **exec_info,
+        "robot_xyz": ing["robot_mem"],
+        "yaw_deg": ing["yaw_deg"],
+        "region_id": ing["zone_id"],
+        "region_label": ing.get("region_label", "open_area"),
+        "keyframe_id": ing["keyframe_id"],
+        "map_revision": daemon.memory.map_revision,
+        "map_digest": build_compact_map_digest(daemon, target_label),
+        "candidates": new_cands,
+        "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+    }
+    if ing.get("zone_changed"):
+        payload["global_regions_digest"] = daemon.region_memory.format_global_digest()
+    if zero_step:
+        payload["already_at_goal"] = True
+        payload["hint"] = (
+            "Already at goal (0 steps). Do NOT repeat this navigate_to; inspect/finish_task "
+            "if visible or choose another frontier F*."
+        )
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload=payload,
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+    )
+
+
+def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Turn in place and ingest the resulting visual/spatial observations."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    direction = str(call.arguments.get("direction", "left")).strip().lower()
+    act = "turn_right" if direction == "right" else "turn_left"
+    try:
+        angle = float(call.arguments.get("angle_deg", 60.0))
+    except (TypeError, ValueError):
+        angle = 60.0
+    steps = max(1, min(8, int(round(abs(angle) / max(1.0, ctx.turn_step_val)))))
+    exec_info = ctx.step_primitives_fn(act, steps)
+    ing = daemon.ingest_sensor_frame(
+        force_keyframe=True,
+        run_baseline_vision=True,
+        active_target=target_label,
+    )
+    cur_obs = ctx.sync_surround_occ()
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            **exec_info,
+            "robot_xyz": ing["robot_mem"],
+            "yaw_deg": ing["yaw_deg"],
+            "zone_id": ing["zone_id"],
+            "keyframe_id": ing["keyframe_id"],
+            "map_digest": build_compact_map_digest(daemon, target_label),
+            "candidates": daemon.current_candidates(target_label),
+            "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+        },
+        images=ctx.obs_images(
+            include_floorplan=bool(ing["zone_changed"]),
+            target_label=target_label,
+            obs=cur_obs,
+        ),
+    )
+
+
+def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Execute bounded discrete forward/turn steps and force a fresh keyframe."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    motion_raw = call.arguments.get("motion")
+    steps_raw = call.arguments.get("steps")
+    if not isinstance(motion_raw, str) or motion_raw.strip().lower() not in (
+        "forward",
+        "left",
+        "right",
+        "turn_left",
+        "turn_right",
+    ):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "invalid_or_missing_motion"},
+            is_error=True,
+        )
+    try:
+        if steps_raw is None or isinstance(steps_raw, bool):
+            raise ValueError("missing_steps")
+        steps = max(1, min(16, int(steps_raw)))
+    except (TypeError, ValueError):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "invalid_or_missing_steps"},
+            is_error=True,
+        )
+    motion = motion_raw.strip().lower()
+    act = "move_forward"
+    if motion in ("left", "turn_left"):
+        act = "turn_left"
+    elif motion in ("right", "turn_right"):
+        act = "turn_right"
+    exec_info = ctx.step_primitives_fn(act, steps)
+    # Always bind maneuver completion to a fresh keyframe ID so old-view masks cannot vouch
+    ing = daemon.ingest_sensor_frame(
+        force_keyframe=True,
+        run_baseline_vision=True,
+        active_target=target_label,
+    )
+    cur_obs = ctx.sync_surround_occ()
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            **exec_info,
+            "robot_xyz": ing["robot_mem"],
+            "yaw_deg": ing["yaw_deg"],
+            "zone_id": ing["zone_id"],
+            "keyframe_id": ing["keyframe_id"],
+            "map_digest": build_compact_map_digest(daemon, target_label),
+            "candidates": daemon.current_candidates(target_label),
+            "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+        },
+        images=ctx.obs_images(include_floorplan=False, target_label=target_label, obs=cur_obs),
+    )
+
+
+def handle_traverse_stairs(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Ascend or descend a nearby staircase to an adjacent floor."""
+    if ctx.step_stairs_fn is None:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"status": "unsupported", "reason": "stair_traversal_unavailable"},
+            is_error=True,
+        )
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    direction = str(call.arguments.get("direction", "down")).strip().lower()
+    if direction not in ("up", "down"):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "invalid_direction", "expected": ["up", "down"]},
+            is_error=True,
+        )
+    raw_xy = call.arguments.get("xy")
+    anchor_xy: list[float] | None = None
+    if isinstance(raw_xy, (list, tuple)) and len(raw_xy) >= 2:
+        try:
+            vx, vy = float(raw_xy[0]), float(raw_xy[1])
+            if math.isfinite(vx) and math.isfinite(vy):
+                anchor_xy = [vx, vy]
+        except (TypeError, ValueError):
+            anchor_xy = None
+    exec_info = ctx.step_stairs_fn(direction, anchor_xy)
+    ing = daemon.ingest_sensor_frame(
+        force_keyframe=True,
+        run_baseline_vision=True,
+        active_target=target_label,
+    )
+    cur_obs = ctx.sync_surround_occ()
+    new_cands = daemon.current_candidates(target_label)
+    payload: dict[str, Any] = {
+        **exec_info,
+        "robot_xyz": ing["robot_mem"],
+        "yaw_deg": ing["yaw_deg"],
+        "region_id": ing["zone_id"],
+        "region_label": ing.get("region_label", "open_area"),
+        "keyframe_id": ing["keyframe_id"],
+        "map_revision": daemon.memory.map_revision,
+        "map_digest": build_compact_map_digest(daemon, target_label),
+        "candidates": new_cands,
+        "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+    }
+    if ing.get("zone_changed"):
+        payload["global_regions_digest"] = daemon.region_memory.format_global_digest()
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload=payload,
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+    )
+
+
+def resolve_pixel_query(
+    ctx: _ToolContext,
+    call: ToolCall,
+) -> tuple[dict[str, Any] | None, ToolResult | None, Any]:
+    """Validate and backproject a 2D view pixel into metric 3D world coordinates."""
+    daemon = ctx.daemon
+    raw_px = call.arguments.get("pixel_xy")
+    if raw_px is None:
+        raw_px = call.arguments.get("uv")
+    view_arg = str(call.arguments.get("view", "front")).strip().lower() or "front"
+    normalized = bool(call.arguments.get("normalized", False))
+
+    obs = daemon.sim.get_sensor_observations()
+    base_depth = obs.get("depth_sensor") if isinstance(obs, dict) else None
+    if base_depth is not None and hasattr(base_depth, "shape") and len(base_depth.shape) >= 2:
+        img_h, img_w = int(base_depth.shape[0]), int(base_depth.shape[1])
+    else:
+        img_h, img_w = 512, 512
+
+    try:
+        resolved_view, u, v = resolve_pixel_in_view(
+            raw_px,
+            view=view_arg,
+            img_width=img_w,
+            img_height=img_h,
+            normalized=normalized,
+            surround_mode=ctx.surround_norm,
+        )
+    except ValueError as exc:
+        return (
+            None,
+            ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={"valid": False, "error": str(exc)},
+                is_error=True,
+            ),
+            obs,
+        )
+
+    depth_uuid = VIEW_BY_NAME[resolved_view].depth_uuid
+    depth_arr = obs.get(depth_uuid) if isinstance(obs, dict) else None
+    if depth_arr is None:
+        return (
+            None,
+            ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={
+                    "valid": False,
+                    "reason": "view_depth_unavailable",
+                    "view": resolved_view,
+                },
+                is_error=False,
+            ),
+            obs,
+        )
+
+    robot_mem, yaw_rad, _ = daemon.agent_pose()
+    cam_h = float(getattr(getattr(daemon, "occ_grid", None), "camera_height_m", 0.88))
+    projected = backproject_pixel_3d(
+        depth_arr,
+        (u, v),
+        robot_xyz_mem=robot_mem,
+        robot_yaw_rad=yaw_rad,
+        view=resolved_view,
+        hfov_deg=ctx.cam_hfov_deg,
+        camera_height_m=cam_h,
+    )
+    if projected is None:
+        return (
+            None,
+            ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={
+                    "valid": False,
+                    "reason": "no_valid_depth_at_pixel",
+                    "view": resolved_view,
+                    "pixel_xy": [round(u, 1), round(v, 1)],
+                },
+                is_error=False,
+            ),
+            obs,
+        )
+    return projected, None, obs
+
+
+def handle_query_pixel_3d(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Backproject pixel [x, y] to world 3D without executing motion steps."""
+    projected, err_res, _obs = resolve_pixel_query(ctx, call)
+    if err_res is not None or projected is None:
+        return err_res  # type: ignore[return-value]
+    wxyz = projected["world_xyz"]
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            "valid": True,
+            **projected,
+            "within_observed_map": bool(ctx.daemon.is_within_observed_map(wxyz, max_margin_m=1.2)),
+            "blacklisted": bool(ctx.daemon.memory.match_blacklist(wxyz)),
+        },
+    )
+
+
+def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Navigate along the walkable NavMesh toward a backprojected pixel target."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    projected, err_res, _obs = resolve_pixel_query(ctx, call)
+    if err_res is not None or projected is None:
+        return err_res  # type: ignore[return-value]
+
+    robot_mem, _, _ = daemon.agent_pose()
+    wx, wy, wz = [float(v) for v in projected["world_xyz"]]
+    rx, ry, rz = float(robot_mem[0]), float(robot_mem[1]), float(robot_mem[2])
+    h_above = float(projected["height_above_floor_m"])
+
+    default_standoff = 0.40 if ctx.approach_norm == "strict_viewpoint" else 0.60
+    raw_standoff = call.arguments.get("standoff_m")
+    if raw_standoff is not None and not isinstance(raw_standoff, bool):
+        try:
+            standoff = max(0.0, min(2.0, float(raw_standoff)))
+        except (TypeError, ValueError):
+            standoff = default_standoff if h_above >= 0.25 else 0.0
+    else:
+        standoff = default_standoff if h_above >= 0.25 else 0.0
+
+    dx, dy = wx - rx, wy - ry
+    hdist = math.hypot(dx, dy)
+    target_dist = max(0.0, min(hdist - standoff, 5.5))
+    if hdist > 1e-4:
+        gx = rx + (dx / hdist) * target_dist
+        gy = ry + (dy / hdist) * target_dist
+    else:
+        gx, gy = rx, ry
+    gz = wz if (h_above < 0.25 and abs(wz - rz) <= 1.5) else rz
+    goal_mem = [gx, gy, gz]
+
+    if not daemon.is_within_observed_map(goal_mem, max_margin_m=1.2):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "status": "outside_observed_map",
+                "reason": "pixel_goal_outside_observed_map",
+                "pixel_query": projected,
+                "goal_xyz": [round(v, 3) for v in goal_mem],
+            },
+            is_error=False,
+        )
+    if daemon.memory.match_blacklist(goal_mem):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "status": "blocked_by_blacklist",
+                "pixel_query": projected,
+                "goal_xyz": [round(v, 3) for v in goal_mem],
+            },
+            is_error=False,
+        )
+
+    exec_info = ctx.step_goal_fn(goal_mem)
+    daemon.memory.record_attempt(
+        "goto_pixel",
+        goal_mem,
+        str(exec_info.get("status", "unknown")),
+        reason=str(exec_info.get("reason", "")),
+        keyframe_id=daemon.current_kf_id,
+    )
+    ing = daemon.ingest_sensor_frame(
+        force_keyframe=True,
+        run_baseline_vision=True,
+        active_target=target_label,
+    )
+    cur_obs = ctx.sync_surround_occ()
+    payload: dict[str, Any] = {
+        **exec_info,
+        "pixel_query": projected,
+        "goal_xyz": [round(v, 3) for v in goal_mem],
+        "robot_xyz": ing["robot_mem"],
+        "yaw_deg": ing["yaw_deg"],
+        "region_id": ing["zone_id"],
+        "region_label": ing.get("region_label", "open_area"),
+        "keyframe_id": ing["keyframe_id"],
+        "map_revision": daemon.memory.map_revision,
+        "map_digest": build_compact_map_digest(daemon, target_label),
+        "candidates": daemon.current_candidates(target_label),
+        "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
+    }
+    if ing.get("zone_changed"):
+        payload["global_regions_digest"] = daemon.region_memory.format_global_digest()
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload=payload,
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+    )

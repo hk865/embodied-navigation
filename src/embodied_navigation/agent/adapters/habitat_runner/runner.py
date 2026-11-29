@@ -10,6 +10,15 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
+from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
+    compute_geodesic_dist,
+    create_habitat_sim,
+    eval_gt_proximity,
+    eval_radius_flags,
+    render_reference_goal_image,
+    run_on_sim,
+)
+from embodied_navigation.agent.adapters.habitat_runner.stepping import EpisodeStepper
 from embodied_navigation.agent.prompts import (
     build_agent_system_prompt,
     build_vlm_region_summarizer as _build_vlm_region_summarizer,
@@ -24,12 +33,10 @@ from embodied_navigation.agent.runtime import (
 )
 from embodied_navigation.agent.tools import (
     ObjectNavFinishVerifier,
-    SURROUND_VIEW_SPECS,
     build_agent_tools,
     build_compact_map_digest,
     build_dual_radius_summary,
     evaluate_subtask_parity,
-    is_official_viewpoint_reached,
     normalize_approach_profile,
     normalize_map_feed_mode,
     normalize_surround_mode,
@@ -37,7 +44,6 @@ from embodied_navigation.agent.tools import (
     render_surround_images,
     update_surround_occupancy,
 )
-from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
@@ -45,9 +51,6 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
     HabitatSubtaskSpec,
     build_private_hm3d_gt,
     compute_spl,
-    hab_to_mem,
-    is_geodesic_target_reached,
-    mem_to_hab,
 )
 
 
@@ -116,72 +119,21 @@ class HabitatAgentRunner:
         self.seed = int(seed)
 
     def _create_sim(self) -> Any:
-        import habitat_sim
-
-        sim_cfg = habitat_sim.SimulatorConfiguration()
-        sim_cfg.scene_dataset_config_file = self.scene_dataset_config
-        sim_cfg.scene_id = self.scene_id
-        sim_cfg.enable_physics = True
-        sim_cfg.gpu_device_id = self.gpu_device_id
-
-        specs = []
-        for uuid_name, stype in (
-            ("color_sensor", habitat_sim.SensorType.COLOR),
-            ("depth_sensor", habitat_sim.SensorType.DEPTH),
-            ("semantic_sensor", habitat_sim.SensorType.SEMANTIC),
-        ):
-            sp = habitat_sim.CameraSensorSpec()
-            sp.uuid = uuid_name
-            sp.sensor_type = stype
-            sp.resolution = [512, 512]
-            sp.position = [0.0, 0.88, 0.0]
-            specs.append(sp)
-
-        if self.surround_mode != "none":
-            for vspec in SURROUND_VIEW_SPECS[1:]:
-                for uuid_name, stype in (
-                    (vspec.color_uuid, habitat_sim.SensorType.COLOR),
-                    (vspec.depth_uuid, habitat_sim.SensorType.DEPTH),
-                ):
-                    sp = habitat_sim.CameraSensorSpec()
-                    sp.uuid = uuid_name
-                    sp.sensor_type = stype
-                    sp.resolution = [512, 512]
-                    sp.position = [0.0, 0.88, 0.0]
-                    sp.orientation = [0.0, math.radians(vspec.yaw_offset_deg), 0.0]
-                    specs.append(sp)
-
-        agent_cfg = habitat_sim.agent.AgentConfiguration()
-        agent_cfg.sensor_specifications = specs
-        agent_cfg.action_space = {
-            "move_forward": habitat_sim.agent.ActionSpec(
-                "move_forward", habitat_sim.agent.ActuationSpec(amount=0.25)
-            ),
-            "turn_left": habitat_sim.agent.ActionSpec(
-                "turn_left", habitat_sim.agent.ActuationSpec(amount=float(self.turn_angle_deg))
-            ),
-            "turn_right": habitat_sim.agent.ActionSpec(
-                "turn_right", habitat_sim.agent.ActuationSpec(amount=float(self.turn_angle_deg))
-            ),
-        }
-        return habitat_sim.Simulator(habitat_sim.Configuration(sim_cfg, [agent_cfg]))
+        return create_habitat_sim(
+            scene_dataset_config=self.scene_dataset_config,
+            scene_id=self.scene_id,
+            surround_mode=self.surround_mode,
+            turn_angle_deg=self.turn_angle_deg,
+            gpu_device_id=self.gpu_device_id,
+        )
 
     @staticmethod
     def _on_sim(sim_obj: Any, fn: Callable[[Any], Any]) -> Any:
-        if hasattr(sim_obj, "run_atomic"):
-            return sim_obj.run_atomic(fn)
-        return fn(sim_obj)
+        return run_on_sim(sim_obj, fn)
 
     @staticmethod
     def _geodesic_dist(sim: Any, start_hab: Sequence[float], end_hab: Sequence[float]) -> float:
-        import habitat_sim
-
-        sp = habitat_sim.ShortestPath()
-        sp.requested_start = np.asarray(start_hab, dtype=np.float32)
-        sp.requested_end = np.asarray(end_hab, dtype=np.float32)
-        if sim.pathfinder.find_path(sp) and math.isfinite(float(sp.geodesic_distance)):
-            return float(sp.geodesic_distance)
-        return float("inf")
+        return compute_geodesic_dist(sim, start_hab, end_hab)
 
     def _eval_gt_proximity(
         self,
@@ -190,35 +142,14 @@ class HabitatAgentRunner:
         gt_list: Sequence[HabitatObjectGT],
         stop_radius_m: float,
     ) -> tuple[float, float, bool, HabitatObjectGT | None]:
-        def _eval(raw_sim: Any) -> tuple[float, float, bool, HabitatObjectGT | None]:
-            best_euc = float("inf")
-            best_geo = float("inf")
-            best_gt: HabitatObjectGT | None = None
-            reached = False
-            r_mem = np.asarray(hab_to_mem(robot_hab), dtype=np.float64)
-            for gt in gt_list:
-                if gt.surface_points_mem:
-                    surf_arr = np.asarray(gt.surface_points_mem, dtype=np.float64)
-                    d_euc = float(np.min(np.linalg.norm(surf_arr - r_mem[None, :], axis=1)))
-                else:
-                    d_euc = float(
-                        np.linalg.norm(r_mem - np.asarray(gt.center_mem, dtype=np.float64))
-                    )
-                obj_best_geo = float("inf")
-                for vp in gt.viewpoints_hab:
-                    d_geo = self._geodesic_dist(raw_sim, robot_hab, vp)
-                    if d_geo < obj_best_geo:
-                        obj_best_geo = d_geo
-                if obj_best_geo < best_geo:
-                    best_geo = obj_best_geo
-                    best_gt = gt
-                if d_euc < best_euc:
-                    best_euc = d_euc
-                if is_geodesic_target_reached(obj_best_geo, d_euc, stop_radius_m):
-                    reached = True
-            return best_euc, best_geo, reached, best_gt
-
-        return self._on_sim(sim, _eval)
+        return eval_gt_proximity(
+            sim,
+            robot_hab,
+            gt_list,
+            stop_radius_m,
+            on_sim_fn=self._on_sim,
+            geodesic_dist_fn=self._geodesic_dist,
+        )
 
     def _render_reference_goal_image(
         self,
@@ -230,84 +161,15 @@ class HabitatAgentRunner:
         out_path: Path,
     ) -> Path | None:
         """Render a private GOAT reference image pose without altering robot state or maps."""
-        if len(cam_pos_hab) < 3 or len(cam_rot_xyzw) < 4:
-            return None
-        rx, ry, rz, rw = [float(v) for v in cam_rot_xyzw[:4]]
-        rot_mat = quaternion_matrix(rw, rx, ry, rz)[:3, :3]
-        sensor_offset_world = rot_mat @ np.array([0.0, 0.88, 0.0], dtype=np.float64)
-        base_pos = np.asarray(cam_pos_hab[:3], dtype=np.float64) - sensor_offset_world
-
-        def _capture_ref(raw_sim: Any) -> np.ndarray | None:
-            agent = raw_sim.agents[0]
-            st_orig = agent.get_state()
-            sensors_map = getattr(agent, "_sensors", None) or getattr(raw_sim, "_sensors", None)
-            color_sensor = (
-                sensors_map.get("color_sensor") if isinstance(sensors_map, Mapping) else None
-            )
-            orig_fov: Any = None
-            fov_mode: str | None = None
-            try:
-                if hfov_deg is not None and float(hfov_deg) > 0.0 and color_sensor is not None:
-                    if hasattr(color_sensor, "fov"):
-                        orig_fov = color_sensor.fov
-                        color_sensor.fov = float(hfov_deg)
-                        fov_mode = "fov"
-                    elif hasattr(color_sensor, "specification") and hasattr(
-                        color_sensor, "set_projection_params"
-                    ):
-                        orig_fov = float(color_sensor.specification().hfov)
-                        tmp_spec = color_sensor.specification()
-                        tmp_spec.hfov = float(hfov_deg)
-                        color_sensor.set_projection_params(tmp_spec)
-                        fov_mode = "spec"
-
-                st_tmp = agent.get_state()
-                st_tmp.position = base_pos.astype(np.float32)
-                try:
-                    import quaternion as _quat  # type: ignore[import-not-found]
-
-                    st_tmp.rotation = _quat.quaternion(rw, rx, ry, rz)
-                except ImportError:
-                    st_tmp.rotation = np.array([rw, rx, ry, rz], dtype=np.float32)
-                agent.set_state(st_tmp)
-                obs = raw_sim.get_sensor_observations()
-                rgb = obs.get("color_sensor") if isinstance(obs, dict) else None
-                if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] >= 3:
-                    return np.array(rgb[:, :, :3], dtype=np.uint8, copy=True)
-                return None
-            finally:
-                if orig_fov is not None and color_sensor is not None:
-                    if fov_mode == "fov":
-                        color_sensor.fov = orig_fov
-                    elif fov_mode == "spec":
-                        rest_spec = color_sensor.specification()
-                        rest_spec.hfov = orig_fov
-                        color_sensor.set_projection_params(rest_spec)
-                if hasattr(st_orig, "sensor_states"):
-                    try:
-                        agent.set_state(
-                            st_orig,
-                            reset_sensors=False,
-                            infer_sensor_states=False,
-                        )
-                    except TypeError:
-                        agent.set_state(st_orig)
-                else:
-                    agent.set_state(st_orig)
-
-        rgb_arr = self._on_sim(sim, _capture_ref)
-        if rgb_arr is None:
-            return None
-        from PIL import Image
-
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(rgb_arr).save(
-            out_path,
-            format="JPEG",
-            quality=self.image_jpeg_quality,
-            optimize=True,
+        return render_reference_goal_image(
+            sim,
+            cam_pos_hab=cam_pos_hab,
+            cam_rot_xyzw=cam_rot_xyzw,
+            hfov_deg=hfov_deg,
+            out_path=out_path,
+            image_jpeg_quality=self.image_jpeg_quality,
+            on_sim_fn=self._on_sim,
         )
-        return out_path
 
     def run_sequential_episode(
         self,
@@ -326,7 +188,6 @@ class HabitatAgentRunner:
         session_id: str | None = None,
         eval_mode_label: str | None = None,
     ) -> dict[str, Any]:
-        import habitat_sim
         import quaternion
 
         t_ep = time.perf_counter()
@@ -342,13 +203,6 @@ class HabitatAgentRunner:
         try:
             cot_log_path = self.output_dir / "agent_cot_traces.jsonl"
             cot_log_path.write_text("", encoding="utf-8")
-
-            rng_seq = [0]
-
-            def _seed_pathfinder(raw_sim: Any, tag_offset: int) -> None:
-                seq_val = rng_seq[0]
-                rng_seq[0] += 1
-                raw_sim.pathfinder.seed((self.seed * 1009 + tag_offset * 97 + seq_val) & 0x7FFFFFFF)
 
             target_cats = sorted({st.target_category.strip().lower() for st in subtasks})
             max_stop_r = max((float(st.stop_radius_m) for st in subtasks), default=self.stop_radius_m)
@@ -368,8 +222,54 @@ class HabitatAgentRunner:
                     ),
                 )
 
+            reg_summarizer = (
+                _build_vlm_region_summarizer(self.chat_client.config, self.output_dir)
+                if self.enable_vlm_region_summary
+                else None
+            )
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=self.output_dir,
+                stop_radius_m=self.stop_radius_m,
+                vision_client=self.vision_client,
+                vision_enhance_overlay=self.vision_enhance_overlay,
+                vision_score_threshold=self.vision_score_threshold,
+                vision_fuse_threshold=self.vision_fuse_threshold,
+                region_summarizer_fn=reg_summarizer,
+            )
+
+            active_state: dict[str, Any] = {
+                "target": "",
+                "gt_list": [],
+                "stop_radius_m": self.stop_radius_m,
+                "max_prim_budget": 500,
+                "traveled_m": 0.0,
+                "primitives_used": 0,
+                "oracle_reached": False,
+                "min_gt_geo_m": float("inf"),
+                "min_gt_euc_m": float("inf"),
+                "reached_by_radius": eval_radius_flags(float("inf"), float("inf")),
+                "first_stop_attempted": False,
+                "first_stop_success": False,
+                "first_stop_gt_geo_m": None,
+                "first_stop_gt_euc_m": None,
+                "first_stop_traveled_m": None,
+                "first_stop_reached_by_radius": None,
+                "false_stops": 0,
+                "stop_verified_gt": False,
+            }
+            stepper = EpisodeStepper(
+                sim=sim,
+                daemon=daemon,
+                seed=self.seed,
+                approach_profile=self.approach_profile,
+                active_state=active_state,
+                on_sim_fn=self._on_sim,
+                eval_gt_proximity_fn=self._eval_gt_proximity,
+            )
+
             def _sample_init_pose(raw_sim: Any) -> np.ndarray:
-                _seed_pathfinder(raw_sim, 1)
+                stepper.seed_pathfinder(raw_sim, 1)
                 if start_hab is not None:
                     pt = np.asarray(start_hab, dtype=np.float32)
                 else:
@@ -401,417 +301,16 @@ class HabitatAgentRunner:
 
             init_pt = self._on_sim(sim, _sample_init_pose)
 
-            reg_summarizer = (
-                _build_vlm_region_summarizer(self.chat_client.config, self.output_dir)
-                if self.enable_vlm_region_summary
-                else None
-            )
-            daemon = HabitatWorldDaemon(
-                sim=sim,
-                output_dir=self.output_dir,
-                stop_radius_m=self.stop_radius_m,
-                vision_client=self.vision_client,
-                vision_enhance_overlay=self.vision_enhance_overlay,
-                vision_score_threshold=self.vision_score_threshold,
-                vision_fuse_threshold=self.vision_fuse_threshold,
-                region_summarizer_fn=reg_summarizer,
-            )
-
             shared_context: PrefixStableContextManager | None = None
             runtime: EmbodiedAgentRuntime | None = None
-
-            def _empty_radius_flags() -> dict[str, bool]:
-                return {
-                    "vp_geo_0_25m": False,
-                    "vp_geo_1_0m": False,
-                    "vp_geo_1_8m": False,
-                    "dual_gate_1_0m": False,
-                    "dual_gate_1_8m": False,
-                }
-
-            def _eval_radius_flags(euc_m: float, geo_m: float) -> dict[str, bool]:
-                return {
-                    "vp_geo_0_25m": is_official_viewpoint_reached(geo_m, 0.25),
-                    "vp_geo_1_0m": is_official_viewpoint_reached(geo_m, 1.0),
-                    "vp_geo_1_8m": is_official_viewpoint_reached(geo_m, 1.8),
-                    "dual_gate_1_0m": is_geodesic_target_reached(geo_m, euc_m, 1.0),
-                    "dual_gate_1_8m": is_geodesic_target_reached(geo_m, euc_m, 1.8),
-                }
-
-            active_state: dict[str, Any] = {
-                "target": "",
-                "gt_list": [],
-                "stop_radius_m": self.stop_radius_m,
-                "max_prim_budget": 500,
-                "traveled_m": 0.0,
-                "primitives_used": 0,
-                "oracle_reached": False,
-                "min_gt_geo_m": float("inf"),
-                "min_gt_euc_m": float("inf"),
-                "reached_by_radius": _empty_radius_flags(),
-                "first_stop_attempted": False,
-                "first_stop_success": False,
-                "first_stop_gt_geo_m": None,
-                "first_stop_gt_euc_m": None,
-                "first_stop_traveled_m": None,
-                "first_stop_reached_by_radius": None,
-                "false_stops": 0,
-                "stop_verified_gt": False,
-            }
-
-            def _record_step_proximity(
-                raw_sim: Any, cur_h: np.ndarray, p: dict[str, Any]
-            ) -> None:
-                e_pt, g_pt, r_pt, _ = self._eval_gt_proximity(
-                    raw_sim, cur_h, active_state["gt_list"], active_state["stop_radius_m"]
-                )
-                if math.isfinite(g_pt) and g_pt < float(p.get("min_geo", float("inf"))):
-                    p["min_geo"] = g_pt
-                if math.isfinite(e_pt) and e_pt < float(p.get("min_euc", float("inf"))):
-                    p["min_euc"] = e_pt
-                if r_pt:
-                    p["reached"] = True
-                step_flags = _eval_radius_flags(e_pt, g_pt)
-                p_flags = p.setdefault("radius_flags", _empty_radius_flags())
-                for k, v in step_flags.items():
-                    if v:
-                        p_flags[k] = True
-
-            def _flush_step_proximity(prog: dict[str, Any]) -> None:
-                if prog.get("reached"):
-                    active_state["oracle_reached"] = True
-                if float(prog.get("min_geo", float("inf"))) < float(active_state["min_gt_geo_m"]):
-                    active_state["min_gt_geo_m"] = float(prog["min_geo"])
-                if float(prog.get("min_euc", float("inf"))) < float(active_state["min_gt_euc_m"]):
-                    active_state["min_gt_euc_m"] = float(prog["min_euc"])
-                p_flags = prog.get("radius_flags") or {}
-                r_map = active_state["reached_by_radius"]
-                for k, v in p_flags.items():
-                    if v:
-                        r_map[k] = True
-
-            def _step_goal(goal_mem: Sequence[float]) -> dict[str, Any]:
-                goal_hab = np.asarray(mem_to_hab(goal_mem), dtype=np.float32)
-
-                def _snap(raw_sim: Any) -> np.ndarray | None:
-                    sn = np.asarray(raw_sim.pathfinder.snap_point(goal_hab), dtype=np.float32)
-                    if not np.all(np.isfinite(sn)) or not raw_sim.pathfinder.is_navigable(sn):
-                        return None
-                    return sn
-
-                snapped = self._on_sim(sim, _snap)
-                if snapped is None:
-                    return {"status": "blocked", "reason": "unreachable_goal", "traveled_m": 0.0, "primitives": 0}
-                rem_prims = max(0, int(active_state["max_prim_budget"]) - int(active_state["primitives_used"]))
-                max_prims = min(24, rem_prims)
-                if max_prims <= 0:
-                    return {"status": "failed", "reason": "primitive_budget_exhausted", "traveled_m": 0.0, "primitives": 0}
-
-                traveled = 0.0
-                taken = 0
-                arrived = False
-                ferr: str | None = None
-                follower_box: list[Any] = [None]
-                try:
-                    while taken < max_prims and not arrived and ferr is None:
-                        chunk = min(4, max_prims - taken)
-                        prog = {
-                            "taken": 0,
-                            "traveled": 0.0,
-                            "arrived": False,
-                            "err": None,
-                            "reached": False,
-                            "min_geo": float("inf"),
-                            "min_euc": float("inf"),
-                        }
-
-                        def _run_chunk(raw_sim: Any, n_steps: int = chunk, p: dict[str, Any] = prog) -> None:
-                            if follower_box[0] is None:
-                                follower_radius = (
-                                    0.25 if self.approach_profile == "strict_viewpoint" else 0.45
-                                )
-                                follower_box[0] = habitat_sim.GreedyGeodesicFollower(
-                                    raw_sim.pathfinder,
-                                    raw_sim.agents[0],
-                                    goal_radius=follower_radius,
-                                )
-                            fol = follower_box[0]
-                            prev_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                            for _ in range(n_steps):
-                                try:
-                                    act = fol.next_action_along(snapped)
-                                except habitat_sim.errors.GreedyFollowerError:
-                                    p["err"] = "follower_blocked"
-                                    break
-                                if act is None or act == "stop":
-                                    p["arrived"] = True
-                                    break
-                                raw_sim.step(act)
-                                p["taken"] += 1
-                                cur_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                                p["traveled"] += float(np.linalg.norm(cur_h - prev_h))
-                                prev_h = cur_h
-                                _record_step_proximity(raw_sim, cur_h, p)
-
-                        try:
-                            self._on_sim(sim, _run_chunk)
-                        finally:
-                            ct = int(prog["taken"])
-                            cv = float(prog["traveled"])
-                            taken += ct
-                            active_state["primitives_used"] += ct
-                            traveled += cv
-                            active_state["traveled_m"] += cv
-                            _flush_step_proximity(prog)
-                        arrived = bool(prog["arrived"])
-                        ferr = prog["err"]
-                        if ct >= 4 and not arrived and ferr is None:
-                            daemon.ingest_sensor_frame(force_keyframe=False)
-                finally:
-                    follower_box[0] = None
-
-                end_mem, _, _ = daemon.agent_pose()
-                straight_rem = math.hypot(
-                    float(goal_mem[0]) - float(end_mem[0]),
-                    float(goal_mem[1]) - float(end_mem[1]),
-                )
-                straight_thresh = 0.35 if self.approach_profile == "strict_viewpoint" else 0.65
-                if arrived or straight_rem <= straight_thresh:
-                    st_str, reason = "completed", "waypoint_reached"
-                elif taken == 0:
-                    st_str, reason = "blocked", (ferr or "follower_no_action")
-                elif ferr is not None and traveled < 0.25:
-                    st_str, reason = "blocked", ferr
-                elif traveled < 0.25 and taken >= 4:
-                    st_str, reason = "stuck", "no_forward_progress"
-                else:
-                    st_str, reason = "completed", "partial_progress"
-                return {
-                    "status": st_str,
-                    "reason": reason,
-                    "traveled_m": round(traveled, 3),
-                    "primitives": taken,
-                    "straight_line_to_goal_m": round(straight_rem, 2),
-                    "atomic_steps_used": active_state["primitives_used"],
-                    "atomic_steps_budget": active_state["max_prim_budget"],
-                }
-
-            def _step_prims(act_name: str, count: int) -> dict[str, Any]:
-                rem = max(0, int(active_state["max_prim_budget"]) - int(active_state["primitives_used"]))
-                n_run = min(max(1, int(count)), rem)
-                traveled = 0.0
-                done = 0
-                while done < n_run:
-                    chunk = min(3, n_run - done)
-                    prog = {
-                        "taken": 0,
-                        "traveled": 0.0,
-                        "reached": False,
-                        "min_geo": float("inf"),
-                        "min_euc": float("inf"),
-                    }
-
-                    def _run_p(raw_sim: Any, n_steps: int = chunk, p: dict[str, Any] = prog) -> None:
-                        prev_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                        for _ in range(n_steps):
-                            raw_sim.step(act_name)
-                            p["taken"] += 1
-                            cur_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                            p["traveled"] += float(np.linalg.norm(cur_h - prev_h))
-                            prev_h = cur_h
-                            _record_step_proximity(raw_sim, cur_h, p)
-
-                    try:
-                        self._on_sim(sim, _run_p)
-                    finally:
-                        ct = int(prog["taken"])
-                        cv = float(prog["traveled"])
-                        done += ct
-                        active_state["primitives_used"] += ct
-                        traveled += cv
-                        active_state["traveled_m"] += cv
-                        _flush_step_proximity(prog)
-                    if ct >= 3:
-                        daemon.ingest_sensor_frame(force_keyframe=False)
-                return {
-                    "status": "completed",
-                    "action": act_name,
-                    "primitives": done,
-                    "traveled_m": round(traveled, 3),
-                    "atomic_steps_used": active_state["primitives_used"],
-                    "atomic_steps_budget": active_state["max_prim_budget"],
-                }
-
-            def _step_stairs(
-                direction: str, anchor_xy: Sequence[float] | None = None
-            ) -> dict[str, Any]:
-                rem_prims = max(
-                    0, int(active_state["max_prim_budget"]) - int(active_state["primitives_used"])
-                )
-                if rem_prims <= 0:
-                    return {
-                        "status": "failed",
-                        "reason": "primitive_budget_exhausted",
-                        "traveled_m": 0.0,
-                        "primitives": 0,
-                    }
-                start_mem, _, start_h = daemon.agent_pose()
-                ax = float(anchor_xy[0]) if (anchor_xy and len(anchor_xy) >= 2) else float(start_mem[0])
-                ay = float(anchor_xy[1]) if (anchor_xy and len(anchor_xy) >= 2) else float(start_mem[1])
-                cur_y = float(start_h[1])
-
-                def _find_landing(raw_sim: Any) -> np.ndarray | None:
-                    _seed_pathfinder(raw_sim, 2)
-                    best_pt: np.ndarray | None = None
-                    best_sc = float("inf")
-                    for radius_m in (4.5, 7.5, 11.0):
-                        for _ in range(180):
-                            cand = np.asarray(
-                                raw_sim.pathfinder.get_random_navigable_point(), dtype=np.float32
-                            )
-                            if not np.all(np.isfinite(cand)):
-                                continue
-                            dy = float(cand[1]) - cur_y
-                            if direction == "down" and not (-4.5 <= dy <= -1.2):
-                                continue
-                            if direction == "up" and not (1.2 <= dy <= 4.5):
-                                continue
-                            c_mem = hab_to_mem(cand)
-                            hdist = math.hypot(float(c_mem[0]) - ax, float(c_mem[1]) - ay)
-                            if hdist > radius_m:
-                                continue
-                            sp = habitat_sim.ShortestPath()
-                            sp.requested_start = start_h
-                            sp.requested_end = cand
-                            if not raw_sim.pathfinder.find_path(sp) or not math.isfinite(
-                                float(sp.geodesic_distance)
-                            ):
-                                continue
-                            geo = float(sp.geodesic_distance)
-                            if geo > 20.0:
-                                continue
-                            sc_val = geo + 0.35 * hdist
-                            if sc_val < best_sc:
-                                best_sc = sc_val
-                                best_pt = cand
-                        if best_pt is not None:
-                            break
-                    return best_pt
-
-                best_landing = self._on_sim(sim, _find_landing)
-                if best_landing is None:
-                    return {
-                        "status": "blocked",
-                        "reason": "no_connected_stair_landing",
-                        "direction": direction,
-                        "traveled_m": 0.0,
-                        "primitives": 0,
-                        "atomic_steps_used": active_state["primitives_used"],
-                        "atomic_steps_budget": active_state["max_prim_budget"],
-                    }
-
-                max_prims = min(48, rem_prims)
-                traveled = 0.0
-                taken = 0
-                arrived = False
-                ferr: str | None = None
-                stair_follower_box: list[Any] = [None]
-                try:
-                    while taken < max_prims and not arrived and ferr is None:
-                        chunk = min(4, max_prims - taken)
-                        prog = {
-                            "taken": 0,
-                            "traveled": 0.0,
-                            "arrived": False,
-                            "err": None,
-                            "reached": False,
-                            "min_geo": float("inf"),
-                            "min_euc": float("inf"),
-                        }
-
-                        def _run_stair_chunk(
-                            raw_sim: Any, n_steps: int = chunk, p: dict[str, Any] = prog
-                        ) -> None:
-                            if stair_follower_box[0] is None:
-                                stair_follower_box[0] = habitat_sim.GreedyGeodesicFollower(
-                                    raw_sim.pathfinder, raw_sim.agents[0], goal_radius=0.50
-                                )
-                            fol = stair_follower_box[0]
-                            prev_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                            for _ in range(n_steps):
-                                try:
-                                    act = fol.next_action_along(best_landing)
-                                except habitat_sim.errors.GreedyFollowerError:
-                                    p["err"] = "follower_blocked"
-                                    break
-                                if act is None or act == "stop":
-                                    p["arrived"] = True
-                                    break
-                                raw_sim.step(act)
-                                p["taken"] += 1
-                                cur_h = np.asarray(raw_sim.agents[0].get_state().position, dtype=np.float64)
-                                p["traveled"] += float(np.linalg.norm(cur_h - prev_h))
-                                prev_h = cur_h
-                                _record_step_proximity(raw_sim, cur_h, p)
-
-                        try:
-                            self._on_sim(sim, _run_stair_chunk)
-                        finally:
-                            ct = int(prog["taken"])
-                            cv = float(prog["traveled"])
-                            taken += ct
-                            active_state["primitives_used"] += ct
-                            traveled += cv
-                            active_state["traveled_m"] += cv
-                            _flush_step_proximity(prog)
-                        arrived = bool(prog["arrived"])
-                        ferr = prog["err"]
-                        if ct >= 4 and not arrived and ferr is None:
-                            daemon.ingest_sensor_frame(force_keyframe=False)
-                finally:
-                    stair_follower_box[0] = None
-
-                end_mem, _, _ = daemon.agent_pose()
-                dz = float(end_mem[2]) - float(start_mem[2])
-                if abs(dz) >= 1.2:
-                    st_str, reason = "completed", "floor_changed"
-                elif abs(dz) >= 0.35 or (taken > 0 and traveled >= 0.5):
-                    st_str, reason = "completed", "partial_stair_progress"
-                elif arrived:
-                    st_str, reason = "completed", "stair_landing_reached"
-                else:
-                    st_str, reason = "blocked", (ferr or "stair_no_progress")
-                return {
-                    "status": st_str,
-                    "reason": reason,
-                    "direction": direction,
-                    "dz_m": round(dz, 3),
-                    "traveled_m": round(traveled, 3),
-                    "primitives": taken,
-                    "atomic_steps_used": active_state["primitives_used"],
-                    "atomic_steps_budget": active_state["max_prim_budget"],
-                }
-
-            def _record_zone_note(zone_type: str, note: str) -> None:
-                robot_mem, _, _ = daemon.agent_pose()
-                daemon.memory.record_zone_observation(
-                    robot_mem, zone_type=zone_type, summary=note
-                )
-                if daemon.region_memory.current_region_id:
-                    daemon.region_memory.annotate_region(
-                        daemon.region_memory.current_region_id,
-                        primary_label=zone_type,
-                        detailed_description=note,
-                        source="agent_annotated",
-                    )
 
             tools = build_agent_tools(
                 daemon=daemon,
                 active_target_getter=lambda: str(active_state["target"]),
-                step_goal_fn=_step_goal,
-                step_primitives_fn=_step_prims,
-                step_stairs_fn=_step_stairs,
-                record_zone_annotation_fn=_record_zone_note,
+                step_goal_fn=stepper.step_goal,
+                step_primitives_fn=stepper.step_prims,
+                step_stairs_fn=stepper.step_stairs,
+                record_zone_annotation_fn=stepper.record_zone_note,
                 surround_mode=self.surround_mode,
                 map_feed_mode=self.map_feed_mode,
                 enable_pixel_goal=self.enable_pixel_goal,
@@ -834,7 +333,7 @@ class HabitatAgentRunner:
                     )
 
                     def _respawn(raw_sim: Any) -> None:
-                        _seed_pathfinder(raw_sim, 3)
+                        stepper.seed_pathfinder(raw_sim, 3)
                         sub_init_pt = init_pt
                         for _ in range(40):
                             cand_pt = np.asarray(
@@ -902,7 +401,7 @@ class HabitatAgentRunner:
                         "oracle_reached": bool(reached_init),
                         "min_gt_geo_m": float(optimal_geo_m),
                         "min_gt_euc_m": float(init_euc_m),
-                        "reached_by_radius": _eval_radius_flags(init_euc_m, optimal_geo_m),
+                        "reached_by_radius": eval_radius_flags(init_euc_m, optimal_geo_m),
                         "first_stop_attempted": False,
                         "first_stop_success": False,
                         "first_stop_gt_geo_m": None,
@@ -994,7 +493,6 @@ class HabitatAgentRunner:
                     "global_region_memory": daemon.region_memory.region_summaries(ing0["robot_mem"]),
                 }
 
-                # Create persistent PrefixStableContextManager on first valid subtask (or reset)
                 is_transition = shared_context is not None
                 if is_transition and shared_context is not None:
                     shared_context.set_active_reference_images(())
@@ -1043,7 +541,7 @@ class HabitatAgentRunner:
                         active_state["first_stop_gt_geo_m"] = float(geo_now)
                         active_state["first_stop_gt_euc_m"] = float(euc_now)
                         active_state["first_stop_traveled_m"] = float(active_state["traveled_m"])
-                        fs_flags = _eval_radius_flags(euc_now, geo_now)
+                        fs_flags = eval_radius_flags(euc_now, geo_now)
                         active_state["first_stop_reached_by_radius"] = {
                             k: bool(active_state["reached_by_radius"].get(k, False) or fs_flags.get(k, False))
                             for k in fs_flags
@@ -1128,7 +626,7 @@ class HabitatAgentRunner:
                 )
                 min_geo_seen = min(float(active_state["min_gt_geo_m"]), float(end_geo))
                 min_euc_seen = min(float(active_state["min_gt_euc_m"]), float(end_euc))
-                end_flags = _eval_radius_flags(end_euc, end_geo)
+                end_flags = eval_radius_flags(end_euc, end_geo)
                 reached_by_radius = dict(active_state["reached_by_radius"])
                 for k, v in end_flags.items():
                     if v:

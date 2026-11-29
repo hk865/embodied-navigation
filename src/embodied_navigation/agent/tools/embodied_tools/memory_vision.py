@@ -1,0 +1,277 @@
+"""Vision inspection, world memory query, evidence recall, belief, and finish handlers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
+from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.observation_views import (
+    build_compact_map_digest,
+    render_map_attachments,
+)
+from embodied_navigation.planning.exploration.habitat_memory_runner import (
+    depth_bearing_to_local_xy,
+    measure_depth_bearing_patch,
+)
+
+
+def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Run local contrastive SAM 3 pixel segmentation + depth grounding."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    raw_prompts = call.arguments.get("prompts") or [target_label or "chair"]
+    if not isinstance(raw_prompts, (list, tuple)):
+        raw_prompts = [str(raw_prompts)]
+    mode = str(call.arguments.get("mode", "disambiguate")).strip().lower()
+    mode = "segment" if mode == "segment" else "disambiguate"
+    grounded, vis_path = daemon.run_contrastive_vision(
+        [str(p) for p in raw_prompts],
+        active_target=target_label,
+        mode=mode,
+    )
+    imgs: tuple[ImageAttachment, ...] = ()
+    if vis_path is not None and vis_path.is_file():
+        imgs = (ImageAttachment(vis_path, "contrastive vision overlay"),)
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            "backend": daemon.vision_backend,
+            "mode": mode,
+            "keyframe_id": daemon.current_kf_id,
+            "detections": [g.to_prompt_dict() for g in grounded[:10]],
+            "candidates": daemon.current_candidates(target_label),
+        },
+        images=imgs,
+    )
+
+
+def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Query L0-L3 spatial memory and optionally attach floorplan or local depth maps."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    q = str(call.arguments.get("query") or target_label or "").strip()
+    include_fp = bool(call.arguments.get("include_floorplan", False))
+    include_local = bool(call.arguments.get("include_local_map", False))
+    robot_mem, _, _ = daemon.agent_pose()
+    q_emb = (
+        daemon.vision_client.embed_text(f"a photo of a {q}")
+        if (daemon.vision_client is not None and daemon.vision_has_embed and q)
+        else None
+    )
+    c2f = daemon.memory.coarse_to_fine_search(
+        q,
+        robot_xyz=robot_mem,
+        query_embedding=q_emb,
+        top_k_objects=5,
+        top_k_keyframes=3,
+        max_l3_images=2,
+    )
+    def_hits, def_rgbs = daemon.deferred_scan_keyframes(q, c2f["top_keyframes"], max_kfs=2)
+    safe_objs = [{k: v for k, v in o.items() if k != "rgb_path"} for o in c2f["top_objects"]]
+    safe_kfs = [{k: v for k, v in kf.items() if k != "rgb_path"} for kf in c2f["top_keyframes"]]
+    imgs: list[ImageAttachment] = []
+    if include_fp or include_local:
+        seq = ctx.next_seq()
+        imgs.extend(
+            render_map_attachments(
+                daemon,
+                target_label,
+                frames_dir=ctx.frames_dir,
+                seq=seq,
+                map_feed_mode=ctx.map_feed_norm,
+                include_floorplan=include_fp,
+                include_local_map=include_local,
+                force_floorplan=include_fp,
+                prefix="tool",
+            )
+        )
+    if c2f["needs_l3_verification"] or def_rgbs:
+        merged_l3 = list(dict.fromkeys([*def_rgbs, *c2f["l3_verify_rgb_paths"]]))[:2]
+        for rp in merged_l3:
+            resolved = ctx.resolve_contained_path(rp)
+            if resolved is not None:
+                imgs.append(ImageAttachment(resolved, f"recalled L3 frame ({resolved.stem})"))
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            "query": q,
+            "map_revision": c2f["map_revision"],
+            "map_digest": build_compact_map_digest(daemon, target_label),
+            "top1_prob": c2f["top1_prob"],
+            "confidence_margin": c2f["confidence_margin"],
+            "needs_l3_verification": c2f["needs_l3_verification"],
+            "top_objects": safe_objs,
+            "top_keyframes": safe_kfs,
+            "deferred_vision_hits": def_hits,
+            "matched_regions": daemon.region_memory.search_regions(q, top_k=4),
+            "global_regions": daemon.region_memory.region_summaries(robot_mem),
+            "zone_coverage": daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"],
+            "candidates": daemon.current_candidates(target_label),
+        },
+        images=tuple(imgs),
+    )
+
+
+def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Attach raw historical L3 keyframe RGB(s) by keyframe_id or region_id."""
+    daemon = ctx.daemon
+    kf_id = str(call.arguments.get("keyframe_id", "")).strip()
+    reg_id = str(call.arguments.get("region_id", "")).strip()
+    if reg_id and not kf_id:
+        reg = daemon.region_memory.regions.get(reg_id)
+        if reg is None:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={
+                    "error": "unknown_region_id",
+                    "region_id": reg_id,
+                    "available_regions": list(daemon.region_memory.regions.keys()),
+                },
+                is_error=True,
+            )
+        imgs: list[ImageAttachment] = []
+        attached_kfs: list[str] = []
+        for kid in reg.texture_keyframe_ids[:3]:
+            resolved_k = ctx.resolve_contained_path(daemon.memory.graph.keyframe_rgb_paths.get(kid))
+            if resolved_k is not None:
+                imgs.append(ImageAttachment(resolved_k, f"{reg.region_id}({reg.primary_label}) texture KF {kid}"))
+                attached_kfs.append(kid)
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                **reg.to_dict(),
+                "attached_texture_keyframe_ids": attached_kfs,
+            },
+            images=tuple(imgs),
+        )
+    rp = daemon.memory.graph.keyframe_rgb_paths.get(kf_id)
+    if not rp:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "unknown_keyframe_id", "keyframe_id": kf_id},
+            is_error=True,
+        )
+    try:
+        resolved = Path(rp).resolve()
+        resolved.relative_to(ctx.out_root)
+    except (OSError, ValueError):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "evidence_outside_output_root", "keyframe_id": kf_id},
+            is_error=True,
+        )
+    if not resolved.is_file():
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "evidence_file_missing", "keyframe_id": kf_id},
+            is_error=True,
+        )
+    pose = daemon.memory.graph.keyframe_poses.get(kf_id)
+    pos_list = [round(float(v), 2) for v in pose[:3, 3]] if pose is not None else None
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={"keyframe_id": kf_id, "pose_xyz": pos_list},
+        images=(ImageAttachment(resolved, f"L3 keyframe {kf_id}"),),
+    )
+
+
+def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Confirm or refute a memory object or annotate the current functional Zone."""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    oid = str(call.arguments.get("object_id", "")).strip()
+    status = str(call.arguments.get("status", "refuted")).strip().lower()
+    new_lbl = str(call.arguments.get("new_label", "")).strip()
+    note = str(call.arguments.get("note", "")).strip()
+    zone_type = str(call.arguments.get("zone_type", "")).strip()
+    if zone_type and ctx.record_zone_annotation_fn is not None:
+        ctx.record_zone_annotation_fn(zone_type, note)
+    if not oid and zone_type:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"updated_zone_type": zone_type, "map_revision": daemon.memory.map_revision},
+        )
+    try:
+        res = daemon.memory.update_object_belief(
+            oid, status=status, new_label=(new_lbl or None), note=note
+        )
+    except ValueError as exc:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": str(exc)},
+            is_error=True,
+        )
+    if status == "refuted":
+        daemon.total_refutations += 1
+    res["candidates"] = daemon.current_candidates(target_label)
+    return ToolResult(call_id=call.call_id, name=call.name, payload=res)
+
+
+def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Ground a visible object along a horizontal camera-relative bearing into 3D memory."""
+    daemon = ctx.daemon
+    label = str(call.arguments.get("label") or "").strip()
+    if not label or daemon.current_kf_id is None:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"error": "missing_label_or_keyframe"},
+            is_error=True,
+        )
+    try:
+        bearing = float(call.arguments.get("bearing_deg", 0.0))
+    except (TypeError, ValueError):
+        bearing = 0.0
+    obs = daemon.sim.get_sensor_observations()
+    patch = measure_depth_bearing_patch(obs["depth_sensor"], bearing)
+    if patch is None:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
+        )
+    d_meas, ext_xyz = patch
+    lx, ly = depth_bearing_to_local_xy(d_meas, bearing)
+    seq = daemon.memory.allocate_step_seq()
+    node, _ = daemon.memory.add_or_fuse_object(
+        label=label,
+        keyframe_id=daemon.current_kf_id,
+        local_xyz=[lx, ly, 0.0],
+        local_extent_xyz=ext_xyz,
+        confidence=0.8,
+        producer="vlm_depth_grounded",
+        range_source="habitat_depth_raycast",
+        evidence_frame="habitat_world",
+        evidence_stamp_s=float(seq),
+    )
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={
+            "grounded": True,
+            "object_id": node.object_id,
+            "label": node.label,
+            "surface_dist_m": round(d_meas, 2),
+            "keyframe_id": daemon.current_kf_id,
+        },
+    )
+
+
+def handle_finish_task(_ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """Fallback completion handler; actual gating is enforced by BeforeFinishHook."""
+    return ToolResult(
+        call_id=call.call_id,
+        name=call.name,
+        payload={"allowed": True, "reason": "default_finish", **call.arguments},
+    )
