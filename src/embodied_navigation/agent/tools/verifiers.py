@@ -11,7 +11,7 @@ from embodied_navigation.agent.tools.observation_views import (
     measure_detection_foreground_depth_m,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
-    _label_strict_match,
+    label_strict_match,
 )
 
 
@@ -46,7 +46,7 @@ class ObjectNavFinishVerifier:
         if (
             isinstance(claimed, str)
             and claimed.strip()
-            and not _label_strict_match(self.target_category, claimed)
+            and not label_strict_match(self.target_category, claimed)
         ):
             res = FinishCheckResult(
                 allowed=False,
@@ -93,7 +93,7 @@ class ObjectNavFinishVerifier:
             near_matches = [
                 g
                 for g in self.daemon.current_detections
-                if _label_strict_match(self.target_category, g.label)
+                if label_strict_match(self.target_category, g.label)
                 and float(g.surface_distance_m) <= (self.stop_radius_m + 0.6)
             ]
             if near_matches:

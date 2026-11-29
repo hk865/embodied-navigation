@@ -458,6 +458,16 @@ def encode_image_part(
 
 
 _encode_image_part = encode_image_part
+detect_image_mime = _detect_image_mime
+finite_float = _finite_float
+parse_kv_line = _parse_kv_line
+read_key_file = _read_key_file
+read_opencode_auth_key = _read_opencode_auth_key
+read_validated_image_bytes = _read_validated_image_bytes
+redact_sensitive = _redact_sensitive
+redact_url = _redact_url
+resolve_preset_api_key = _resolve_preset_api_key
+strip_matching_quotes = _strip_matching_quotes
 
 __all__ = [
     "LlmClientConfig",
@@ -474,6 +484,16 @@ __all__ = [
     "_redact_url",
     "_resolve_preset_api_key",
     "_strip_matching_quotes",
+    "detect_image_mime",
     "encode_image_part",
+    "finite_float",
+    "parse_kv_line",
+    "read_key_file",
+    "read_opencode_auth_key",
+    "read_validated_image_bytes",
+    "redact_sensitive",
+    "redact_url",
+    "resolve_preset_api_key",
+    "strip_matching_quotes",
     "validate_image_path",
 ]
