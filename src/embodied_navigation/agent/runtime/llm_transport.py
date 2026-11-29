@@ -178,7 +178,11 @@ def _classify_http_error(status: int, body_bytes: bytes) -> str:
                 "too many images",
                 "image limit",
                 "max images",
-                "payload",
+                "payload too large",
+                "payload_too_large",
+                "payload size",
+                "payload limit",
+                "payload exceeds",
                 "size limit",
                 "too large",
                 "exceeds maximum",
@@ -198,7 +202,18 @@ def _classify_sse_error(err_obj: dict[str, Any]) -> str:
         return "http_413:payload_too_large"
     if any(
         kw in raw
-        for kw in ("too many images", "image limit", "max images", "payload", "size limit", "too large")
+        for kw in (
+            "too many images",
+            "image limit",
+            "max images",
+            "payload too large",
+            "payload_too_large",
+            "payload size",
+            "payload limit",
+            "payload exceeds",
+            "size limit",
+            "too large",
+        )
     ):
         return "http_400:invalid_request:payload_or_images"
     if any(kw in raw for kw in ("context_length", "maximum context", "too long")):

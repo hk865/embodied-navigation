@@ -17,6 +17,9 @@ from embodied_navigation.agent.runtime.types import (
 from embodied_navigation.common.llm_config import encode_image_part as _encode_image_part
 
 
+_OMITTED_IMAGE_PLACEHOLDER = "[historical image omitted during context compaction]"
+
+
 def _estimate_message_metrics(msg: dict[str, Any]) -> tuple[int, int, int]:
     """Return conservative ``(token_estimate, image_count, payload_bytes_est)`` for one message."""
     chars = 0
@@ -381,10 +384,14 @@ class PrefixStableContextManager:
                 pinned = self._protected_image_ordinals(content)
                 ord_idx = 0
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "image_url":
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "image_url":
                         ord_idx += 1
                         if ord_idx not in pinned:
                             return True
+                    elif part.get("type") == "text" and part.get("text") == _OMITTED_IMAGE_PLACEHOLDER:
+                        ord_idx += 1
         return False
 
     def _degrade_oldest_images(self, *, min_drop: int = 0) -> int:
@@ -392,7 +399,7 @@ class PrefixStableContextManager:
         dropped = 0
         rem_imgs = self.active_image_count()
         rem_bytes = self.estimate_payload_bytes()
-        placeholder_txt = "[historical image omitted during context compaction]"
+        placeholder_txt = _OMITTED_IMAGE_PLACEHOLDER
         placeholder_bytes = len(placeholder_txt.encode("utf-8")) + 24
 
         def _need_more() -> bool:
@@ -423,6 +430,12 @@ class PrefixStableContextManager:
                             rem_bytes = max(0, rem_bytes - (url_len + 48) + placeholder_bytes)
                             new_content.append({"type": "text", "text": placeholder_txt})
                             continue
+                    elif (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and part.get("text") == placeholder_txt
+                    ):
+                        ord_idx += 1
                     new_content.append(part)
                 msg["content"] = new_content
                 if not _need_more():

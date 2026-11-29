@@ -237,20 +237,22 @@ class HabitatAgentRunner:
             color_sensor = (
                 sensors_map.get("color_sensor") if isinstance(sensors_map, Mapping) else None
             )
-            orig_hfov: float | None = None
+            orig_fov: Any = None
+            fov_mode: str | None = None
             try:
-                if (
-                    hfov_deg is not None
-                    and float(hfov_deg) > 0.0
-                    and color_sensor is not None
-                    and hasattr(color_sensor, "specification")
-                    and hasattr(color_sensor, "set_projection_params")
-                ):
-                    orig_spec = color_sensor.specification()
-                    orig_hfov = float(orig_spec.hfov)
-                    tmp_spec = color_sensor.specification()
-                    tmp_spec.hfov = float(hfov_deg)
-                    color_sensor.set_projection_params(tmp_spec)
+                if hfov_deg is not None and float(hfov_deg) > 0.0 and color_sensor is not None:
+                    if hasattr(color_sensor, "fov"):
+                        orig_fov = color_sensor.fov
+                        color_sensor.fov = float(hfov_deg)
+                        fov_mode = "fov"
+                    elif hasattr(color_sensor, "specification") and hasattr(
+                        color_sensor, "set_projection_params"
+                    ):
+                        orig_fov = float(color_sensor.specification().hfov)
+                        tmp_spec = color_sensor.specification()
+                        tmp_spec.hfov = float(hfov_deg)
+                        color_sensor.set_projection_params(tmp_spec)
+                        fov_mode = "spec"
 
                 st_tmp = agent.get_state()
                 st_tmp.position = base_pos.astype(np.float32)
@@ -267,10 +269,13 @@ class HabitatAgentRunner:
                     return np.array(rgb[:, :, :3], dtype=np.uint8, copy=True)
                 return None
             finally:
-                if orig_hfov is not None and color_sensor is not None:
-                    rest_spec = color_sensor.specification()
-                    rest_spec.hfov = orig_hfov
-                    color_sensor.set_projection_params(rest_spec)
+                if orig_fov is not None and color_sensor is not None:
+                    if fov_mode == "fov":
+                        color_sensor.fov = orig_fov
+                    elif fov_mode == "spec":
+                        rest_spec = color_sensor.specification()
+                        rest_spec.hfov = orig_fov
+                        color_sensor.set_projection_params(rest_spec)
                 if hasattr(st_orig, "sensor_states"):
                     try:
                         agent.set_state(

@@ -854,9 +854,11 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
         c400_img = _classify_http_error(400, b"too many images in request payload")
         self.assertEqual(c400_img, "http_400:invalid_request:payload_or_images")
         self.assertFalse(_is_retryable_failover_error(c400_img))
-        # Plain schema/param 400 mentioning 'image' must NOT be misclassified as payload_or_images!
+        # Plain schema/param 400 mentioning 'image' or bare 'payload' must NOT be misclassified as payload_or_images!
         c400_schema = _classify_http_error(400, b"invalid parameter in image_url detail enum")
         self.assertEqual(c400_schema, "http_400:invalid_request")
+        c400_enum = _classify_http_error(400, b"invalid enum in request payload")
+        self.assertEqual(c400_enum, "http_400:invalid_request")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -937,6 +939,37 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             ref_part = encode_image_part(png_paths[0], allowed_roots=[root])
             assert ref_part is not None
             self.assertIn(ref_part["image_url"]["url"], kept_urls)
+
+            # Double-compaction ordinal invariance: Image 2 TARGET_REFERENCE_IMAGE stays pinned
+            # even after Image 1 is replaced by placeholder on compaction #1!
+            ctx_dup = PrefixStableContextManager(
+                system_prompt="sys",
+                initial_task_prompt="find freezer",
+                allowed_image_roots=[root],
+                keep_recent_groups=1,
+                max_active_images=3,
+            )
+            ctx_dup.append_observation_turn(
+                "init",
+                images=[
+                    ImageAttachment(png_paths[1], "front"),
+                    ImageAttachment(png_paths[0], "TARGET_REFERENCE_IMAGE (freezer)"),
+                    ImageAttachment(png_paths[2], "left"),
+                    ImageAttachment(png_paths[3], "back"),
+                ],
+            )
+            ctx_dup.compact("m1", force_shrink=True)  # drops Image 1 (front), leaves 3 images
+            ctx_dup.max_active_images = 1
+            ctx_dup.compact("m2", force_shrink=True)  # must drop Image 3 & 4, NEVER Image 2!
+            self.assertEqual(ctx_dup.active_image_count(), 1)
+            urls_after_2 = [
+                pt["image_url"]["url"]
+                for m in ctx_dup.build_messages()
+                if isinstance(m.get("content"), list)
+                for pt in m["content"]
+                if isinstance(pt, dict) and pt.get("type") == "image_url"
+            ]
+            self.assertEqual(urls_after_2, [ref_part["image_url"]["url"]])
 
             # Plain schema 400 (http_400:invalid_request) must NOT trigger lossy compaction
             class _Schema400Client:
@@ -1058,11 +1091,13 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             spec_obj = types.SimpleNamespace(hfov=90.0)
 
             class _FakeColorSensor:
-                def specification(self):
-                    return types.SimpleNamespace(hfov=spec_obj.hfov)
+                @property
+                def fov(self):
+                    return spec_obj.hfov
 
-                def set_projection_params(self, spec):
-                    spec_obj.hfov = float(spec.hfov)
+                @fov.setter
+                def fov(self, val):
+                    spec_obj.hfov = float(val)
 
             class _RefAgent:
                 _sensors = {"color_sensor": _FakeColorSensor()}
