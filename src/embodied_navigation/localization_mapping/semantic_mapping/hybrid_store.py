@@ -619,7 +619,7 @@ class HybridSceneStore:
         obj_world_boxes: list[tuple[str, np.ndarray, float]] = []
         for obj_no, cl_idx in enumerate(clusters, start=1):
             clustered_local_mask[cl_idx] = True
-            oid = f"obj_{obj_no:04d}"
+            oid = f"geom_{obj_no:04d}"
             o_pts = fg_pts[cl_idx]
             o_nrm = fg_nrm[cl_idx]
             o_rgb = fg_rgb[cl_idx]
