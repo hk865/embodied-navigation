@@ -101,6 +101,8 @@ class TreeGraphRetriever:
         self._crop_to_entity: dict[tuple[str, str], str] = {}
         self._submap_poses: dict[str, tuple[int, np.ndarray]] = {}
         self._submap_pose_pub_ns: dict[str, int] = {}
+        self._ledger_instance_nids: set[str] = set()
+        self._hybrid_obj_to_nid: dict[str, str] = {}
 
     def sync_from_sources(
         self,
@@ -110,6 +112,7 @@ class TreeGraphRetriever:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
         appearance_edge_threshold: float = 0.82,
+        max_cross_view_neighbors: int = 5,
     ) -> dict[str, int]:
         """Synchronizes causal ledger & hybrid store up to (as_of_ns, pose_revision)."""
         prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
@@ -279,6 +282,7 @@ class TreeGraphRetriever:
         for inst in instances_raw:
             iid = str(inst["instance_id"])
             inst_nid = f"inst:{iid}"
+            self._ledger_instance_nids.add(inst_nid)
             history = sorted(
                 inst.get("history", ()),
                 key=lambda h: (int(h.get("learned_ns", 0)), int(h.get("timestamp_ns", 0))),
@@ -395,7 +399,9 @@ class TreeGraphRetriever:
         # Edge Type 3: Cross-view appearance association edges across observations.
         if added_apps > 0 or self.appearance_index.last_rebound_count > 0:
             self._build_appearance_cross_view_edges(
-                as_of_ns=as_of_ns, min_similarity=appearance_edge_threshold
+                as_of_ns=as_of_ns,
+                min_similarity=appearance_edge_threshold,
+                max_neighbors=max_cross_view_neighbors,
             )
 
         # Edge Type 4: Reasoning prior & semantic intuition edges (including stale invalidation).
@@ -405,11 +411,22 @@ class TreeGraphRetriever:
                 continue
             pid = str(prior["prior_id"])
             edge_id = f"prior_edge:{pid}"
+            oid = str(prior["observation_id"])
+            prior_kind = str(prior.get("prior_kind", ""))
+            prior_lbl = str(prior.get("label", "")).strip()
+            seg_id = self._obs_seg_id.get(oid, "")
             is_stale = bool(prior.get("stale", False))
             if is_stale:
                 self.graph.mark_edge_stale(edge_id, stale_since_ns=learned_ns)
+                if prior_kind == "room_hypothesis" and prior_lbl and seg_id:
+                    hint_room_id = f"room:{prior_lbl}"
+                    if (hint_room_id, seg_id) in self.tree._edge_created_ns:
+                        self.tree.mark_link_stale(
+                            parent_id=hint_room_id,
+                            child_id=seg_id,
+                            stale_since_ns=learned_ns,
+                        )
                 continue
-            oid = str(prior["observation_id"])
             obs_nid = f"obs:{oid}"
             prior_nid = f"prior:{pid}"
             self.graph.upsert_node(
@@ -435,10 +452,42 @@ class TreeGraphRetriever:
                         learned_ns=learned_ns,
                         pose_revision=int(prior.get("map_revision", 0)),
                         stale=False,
-                        metadata={"prior_kind": str(prior.get("prior_kind", ""))},
+                        metadata={"prior_kind": prior_kind},
                     ),
                     bidirectional=True,
                 )
+            if prior_kind == "room_hypothesis" and prior_lbl:
+                obs_rec = obs_by_id.get(oid) or self._obs_by_id.get(oid)
+                meta = (obs_rec.get("metadata") or {}) if obs_rec is not None else {}
+                floor_label = str(meta.get("floor_label", "")).strip() or "floor_0"
+                floor_id = f"floor:{floor_label}"
+                if floor_id not in self.tree._nodes:
+                    self.tree.add_node(
+                        node_id=floor_id,
+                        level="floor",
+                        label=floor_label,
+                        created_ns=learned_ns,
+                        parent_ids=("building:main",),
+                    )
+                hint_room_id = f"room:{prior_lbl}"
+                self.tree.add_node(
+                    node_id=hint_room_id,
+                    level="room",
+                    label=prior_lbl,
+                    created_ns=learned_ns,
+                    submap_id=str(prior["submap_id"]),
+                )
+                self.tree.link_parent(
+                    child_id=hint_room_id,
+                    parent_id=floor_id,
+                    created_ns=learned_ns,
+                )
+                if seg_id and seg_id in self.tree._nodes:
+                    self.tree.link_parent(
+                        child_id=seg_id,
+                        parent_id=hint_room_id,
+                        created_ns=learned_ns,
+                    )
         # Propagate stale status even if ledger._priors was mutated in place outside query_prefix.
         for pid, p_rec in ledger._priors.items():
             if getattr(p_rec, "stale", False):
@@ -495,7 +544,13 @@ class TreeGraphRetriever:
             if as_of_ns is not None and learned_ns > int(as_of_ns):
                 continue
 
-            eid = f"inst:{obj.object_id}"
+            raw_oid = str(obj.object_id)
+            cand_inst = f"inst:{raw_oid}"
+            if raw_oid.startswith("geom_") or cand_inst in self._ledger_instance_nids:
+                eid = f"geom:{raw_oid}"
+            else:
+                eid = cand_inst
+            self._hybrid_obj_to_nid[raw_oid] = eid
             submap_id = getattr(obj, "submap_id", "submap:default") or "submap:default"
             center_anchor = np.asarray(
                 getattr(obj, "center_anchor_xyz", getattr(obj, "center_world_xyz", (0.0, 0.0, 0.0))),
@@ -585,8 +640,8 @@ class TreeGraphRetriever:
             if as_of_ns is not None and learned_ns > int(as_of_ns):
                 continue
 
-            src = f"inst:{edge.parent_id}"
-            dst = f"inst:{edge.child_id}"
+            src = self._hybrid_obj_to_nid.get(str(edge.parent_id), f"inst:{edge.parent_id}")
+            dst = self._hybrid_obj_to_nid.get(str(edge.child_id), f"inst:{edge.child_id}")
             if src in self.graph._nodes and dst in self.graph._nodes:
                 src_node = self.graph._nodes[src]
                 dst_node = self.graph._nodes[dst]
@@ -620,23 +675,34 @@ class TreeGraphRetriever:
                 )
 
     def _build_appearance_cross_view_edges(
-        self, *, as_of_ns: int | None, min_similarity: float
+        self,
+        *,
+        as_of_ns: int | None,
+        min_similarity: float,
+        max_neighbors: int = 5,
     ) -> None:
         mat = self.appearance_index._ensure_matrix()
         if mat is None or mat.shape[0] < 2:
             return
         sim_mat = mat @ mat.T
         keys = self.appearance_index._ordered_keys
-        n = len(keys)
-        for i in range(n):
-            ei = self.appearance_index._entries[keys[i]]
-            if as_of_ns is not None and ei.produced_ns > int(as_of_ns):
-                continue
-            obs_src = f"obs:{ei.observation_id}"
-            for j in range(i + 1, n):
-                ej = self.appearance_index._entries[keys[j]]
-                if as_of_ns is not None and ej.produced_ns > int(as_of_ns):
-                    continue
+        entries = [self.appearance_index._entries[k] for k in keys]
+        ordered_valid = sorted(
+            (
+                idx
+                for idx, entry in enumerate(entries)
+                if as_of_ns is None or int(entry.produced_ns) <= int(as_of_ns)
+            ),
+            key=lambda idx: (int(entries[idx].produced_ns), entries[idx].appearance_key),
+        )
+        max_k = int(max_neighbors)
+        selected_pairs: set[tuple[int, int]] = set()
+        for pos, i in enumerate(ordered_valid):
+            ei = entries[i]
+            cands: list[tuple[float, int]] = []
+            for prev_pos in range(pos):
+                j = ordered_valid[prev_pos]
+                ej = entries[j]
                 if ei.feature_model_ver != ej.feature_model_ver:
                     continue
                 if ei.observation_id == ej.observation_id:
@@ -644,59 +710,71 @@ class TreeGraphRetriever:
                 sim = float(sim_mat[i, j])
                 if sim < float(min_similarity):
                     continue
-                obs_dst = f"obs:{ej.observation_id}"
-                w = min(1.0, max(0.0, sim))
-                t0 = max(ei.produced_ns, ej.produced_ns)
+                cands.append((sim, j))
+            if max_k > 0 and len(cands) > max_k:
+                cands.sort(key=lambda item: (-item[0], entries[item[1]].appearance_key))
+                cands = cands[:max_k]
+            for _, j in cands:
+                selected_pairs.add((j, i) if j < i else (i, j))
 
-                # Collect monotonic change-point timestamps >= t0 across both entries'
-                # binding histories so every causal interval [t_k, t_{k+1}) is immutable.
-                cps: set[int] = {t0}
-                for ts, _ in ei.binding_history:
-                    if as_of_ns is None or int(ts) <= int(as_of_ns):
-                        if int(ts) >= t0:
-                            cps.add(int(ts))
-                for ts, _ in ej.binding_history:
-                    if as_of_ns is None or int(ts) <= int(as_of_ns):
-                        if int(ts) >= t0:
-                            cps.add(int(ts))
-                sorted_cps = sorted(cps)
+        for i, j in sorted(selected_pairs):
+            ei = entries[i]
+            ej = entries[j]
+            sim = float(sim_mat[i, j])
+            obs_src = f"obs:{ei.observation_id}"
+            obs_dst = f"obs:{ej.observation_id}"
+            w = min(1.0, max(0.0, sim))
+            t0 = max(ei.produced_ns, ej.produced_ns)
 
-                for idx_cp, t_k in enumerate(sorted_cps):
-                    ent_i = self.appearance_index.entity_id_at(ei, t_k)
-                    ent_j = self.appearance_index.entity_id_at(ej, t_k)
-                    src_k = ent_i if ent_i else obs_src
-                    dst_k = ent_j if ent_j else obs_dst
-                    next_cp = (
-                        sorted_cps[idx_cp + 1] if idx_cp + 1 < len(sorted_cps) else None
-                    )
-                    seg_edge_id = f"app:seg:{t_k}:{ei.appearance_key}<->{ej.appearance_key}"
+            # Collect monotonic change-point timestamps >= t0 across both entries'
+            # binding histories so every causal interval [t_k, t_{k+1}) is immutable.
+            cps: set[int] = {t0}
+            for ts, _ in ei.binding_history:
+                if as_of_ns is None or int(ts) <= int(as_of_ns):
+                    if int(ts) >= t0:
+                        cps.add(int(ts))
+            for ts, _ in ej.binding_history:
+                if as_of_ns is None or int(ts) <= int(as_of_ns):
+                    if int(ts) >= t0:
+                        cps.add(int(ts))
+            sorted_cps = sorted(cps)
+
+            for idx_cp, t_k in enumerate(sorted_cps):
+                ent_i = self.appearance_index.entity_id_at(ei, t_k)
+                ent_j = self.appearance_index.entity_id_at(ej, t_k)
+                src_k = ent_i if ent_i else obs_src
+                dst_k = ent_j if ent_j else obs_dst
+                next_cp = (
+                    sorted_cps[idx_cp + 1] if idx_cp + 1 < len(sorted_cps) else None
+                )
+                seg_edge_id = f"app:seg:{t_k}:{ei.appearance_key}<->{ej.appearance_key}"
+                if (
+                    src_k != dst_k
+                    and src_k in self.graph._nodes
+                    and dst_k in self.graph._nodes
+                ):
+                    existing_seg = self.graph._edges.get(seg_edge_id)
                     if (
-                        src_k != dst_k
-                        and src_k in self.graph._nodes
-                        and dst_k in self.graph._nodes
+                        existing_seg is None
+                        or existing_seg.src_id != src_k
+                        or existing_seg.dst_id != dst_k
                     ):
-                        existing_seg = self.graph._edges.get(seg_edge_id)
-                        if (
-                            existing_seg is None
-                            or existing_seg.src_id != src_k
-                            or existing_seg.dst_id != dst_k
-                        ):
-                            self.graph.add_edge(
-                                GraphEdge(
-                                    edge_id=seg_edge_id,
-                                    src_id=src_k,
-                                    dst_id=dst_k,
-                                    edge_kind=EDGE_APPEARANCE_CROSS_VIEW,
-                                    weight=w,
-                                    learned_ns=t_k,
-                                    pose_revision=0,
-                                    stale=next_cp is not None,
-                                    stale_since_ns=next_cp,
-                                ),
-                                bidirectional=True,
-                            )
-                        elif next_cp is not None:
-                            self.graph.mark_edge_stale(seg_edge_id, stale_since_ns=next_cp)
+                        self.graph.add_edge(
+                            GraphEdge(
+                                edge_id=seg_edge_id,
+                                src_id=src_k,
+                                dst_id=dst_k,
+                                edge_kind=EDGE_APPEARANCE_CROSS_VIEW,
+                                weight=w,
+                                learned_ns=t_k,
+                                pose_revision=0,
+                                stale=next_cp is not None,
+                                stale_since_ns=next_cp,
+                            ),
+                            bidirectional=True,
+                        )
+                    elif next_cp is not None:
+                        self.graph.mark_edge_stale(seg_edge_id, stale_since_ns=next_cp)
 
     def retrieve(
         self,
