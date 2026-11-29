@@ -50,6 +50,9 @@ def _pose_matrix_zup(xyz_mem: Sequence[float], yaw_rad: float) -> np.ndarray:
     return mat
 
 
+pose_matrix_zup = _pose_matrix_zup
+
+
 # ---------------------------------------------------------------------------
 # Pure-Numpy Depth Raycast & 2D Occupancy / Frontier Builder
 # ---------------------------------------------------------------------------

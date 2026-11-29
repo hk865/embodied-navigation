@@ -22,6 +22,7 @@ from .geometry import (
     measure_depth_bearing_patch,
     measure_depth_bearing_range,
     mem_to_hab,
+    pose_matrix_zup,
 )
 from .gt_eval import (
     HabitatObjectGT,
@@ -50,4 +51,5 @@ __all__ = [
     "measure_depth_bearing_patch",
     "measure_depth_bearing_range",
     "mem_to_hab",
+    "pose_matrix_zup",
 ]

@@ -16,7 +16,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     KeyframeSceneGraph,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
-    _label_strict_match,
+    label_strict_match,
 )
 from embodied_navigation.perception.vision_tools import (
     GroundedDetection,
@@ -31,12 +31,12 @@ from embodied_navigation.planning.exploration.streaming_task_agent import (
 )
 
 from .geometry import (
-    _pose_matrix_zup,
     depth_bearing_to_local_xy,
     hab_quat_to_mem_yaw,
     hab_to_mem,
     measure_depth_bearing_patch,
     mem_to_hab,
+    pose_matrix_zup,
 )
 from .gt_eval import (
     HabitatObjectGT,
@@ -581,7 +581,7 @@ class HabitatMemoryRunner:
                     kf_id = f"hab_s{sub_idx}_step_{kf_seq:04d}"
                     memory.graph.add_keyframe(
                         kf_id,
-                        _pose_matrix_zup(robot_mem, yaw_rad),
+                        pose_matrix_zup(robot_mem, yaw_rad),
                         clearance_m=0.8,
                         rgb_path=str(rgb_path),
                     )
@@ -816,7 +816,7 @@ class HabitatMemoryRunner:
                         first_stop_attempted = True
                         if (
                             decision.target_label is not None
-                            and not _label_strict_match(subtask.target_category, decision.target_label)
+                            and not label_strict_match(subtask.target_category, decision.target_label)
                         ):
                             exec_info = {"allowed": False, "reason": "target_label_mismatch"}
                             last_feedback = f"STOP rejected: claimed '{decision.target_label}' != '{subtask.target_category}'."
