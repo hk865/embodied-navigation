@@ -802,6 +802,71 @@ class TestHybridStoreAndOcclusionEval(unittest.TestCase):
         smoke_rep = run_occlusion_eval(smoke=True)
         self.assertEqual(smoke_rep["methods"]["mesh_first_hit"]["visible_top1"], 1.0)
 
+    def test_minus_pi_yaw_roundtrip_and_zero_baseline_occlusion_gate(self) -> None:
+        import math
+        from embodied_navigation.localization_mapping.semantic_mapping.occlusion_eval import (
+            MethodEvalMetrics,
+            check_adr0005_mesh_occlusion_gate,
+        )
+
+        ledger = CausalMemoryLedger()
+        T_from = np.eye(4, dtype=np.float64)
+        T_to = np.eye(4, dtype=np.float64)
+        T_to[0, 0], T_to[1, 1] = -1.0, -1.0
+        T_to[0, 3] = 1.0
+        ledger.record_observation(
+            ImmutableObservation(
+                observation_id="obs_a",
+                timestamp_ns=100,
+                frame_id="f1",
+                submap_id="s0",
+                T_submap_obs=T_from,
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                observation_id="obs_b",
+                timestamp_ns=200,
+                frame_id="f2",
+                submap_id="s0",
+                T_submap_obs=T_to,
+            )
+        )
+        edge, _ = ledger.record_trajectory_step_from_poses(
+            from_observation_id="obs_a",
+            to_observation_id="obs_b",
+            T_world_from=T_from,
+            T_world_to=T_to,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ledger.json"
+            ledger.save(p)
+            reloaded = CausalMemoryLedger.load(p)
+            reloaded_edge = reloaded._trajectory_chain[edge.edge_id]
+            self.assertEqual(
+                edge.to_dict()["delta_yaw_rad"],
+                reloaded_edge.to_dict()["delta_yaw_rad"],
+            )
+            self.assertTrue(math.isclose(edge.delta_yaw_rad, reloaded_edge.delta_yaw_rad, abs_tol=1e-12))
+
+        gate_same = check_adr0005_mesh_occlusion_gate(
+            {
+                "voxel_ray": MethodEvalMetrics("voxel_ray", 10, 20, 0.9, 0.5, 0.0, 0.1, 0.0, 0.1, 0.2),
+                "depth_reproj": MethodEvalMetrics("depth_reproj", 10, 20, 0.9, 0.48, 0.0, 0.1, 0.0, 0.2, 0.3),
+                "mesh_first_hit": MethodEvalMetrics("mesh_first_hit", 10, 20, 0.95, 0.50, 0.0113, 0.05, 0.02, 1.0, 5.0),
+            }
+        )
+        self.assertEqual(gate_same["occluded_false_keep_rel_drop"], -1.0)
+        self.assertFalse(gate_same["enable_mesh_rerank"])
+        gate_zero = check_adr0005_mesh_occlusion_gate(
+            {
+                "voxel_ray": MethodEvalMetrics("voxel_ray", 10, 20, 0.9, 0.5, 0.0, 0.1, 0.0, 0.1, 0.2),
+                "depth_reproj": MethodEvalMetrics("depth_reproj", 10, 20, 0.9, 0.48, 0.0, 0.1, 0.0, 0.2, 0.3),
+                "mesh_first_hit": MethodEvalMetrics("mesh_first_hit", 10, 20, 0.95, 0.50, 0.0, 0.05, 0.02, 1.0, 5.0),
+            }
+        )
+        self.assertEqual(gate_zero["occluded_false_keep_rel_drop"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

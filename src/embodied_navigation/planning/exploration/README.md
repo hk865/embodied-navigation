@@ -31,7 +31,12 @@ src/embodied_navigation/planning/exploration/
 ├── llm_agent_client.py       # 旧哨兵/单轮 HTTP 客户端（LlmClientConfig 与安全图编码已统一复用 common/llm_config.py）
 ├── streaming_task_agent.py   # 早期流式单轮决策 Agent（保留作兼容与离线任务套件）
 ├── static_task_suite.py      # 静态离线导航与场景图问答基准套件
-└── habitat_memory_runner.py  # 无状态单轮 Habitat 评测基线 + DepthOccupancyGrid（含 2.5D 平面图与楼梯门户检测）
+└── habitat_memory_runner/    # 无状态单轮 Habitat 评测基线 + DepthOccupancyGrid 子包（共 2,201 行，5 个 .py）
+    ├── __init__.py           # 53 行：门面重导出全部 16 个公开及外部引用符号
+    ├── geometry.py           # 150 行：Habitat/Z-up 坐标转换与深度射线测距 helper
+    ├── occupancy_grid.py     # 720 行：DepthOccupancyGrid 2.5D 栅格、前沿、楼梯门户与渲染
+    ├── gt_eval.py            # 211 行：HM3D GT 构建与 SPL/测地距评测
+    └── runner.py             # 1,067 行：HabitatMemoryRunner 离线回放评测流程
 ```
 
 顶层多轮 Agent 运行时、工具与 Habitat 适配器已迁入 [`agent/`](../../agent/README.md)，CLI 入口见 `scripts/run_habitat_agent_eval.py`。
