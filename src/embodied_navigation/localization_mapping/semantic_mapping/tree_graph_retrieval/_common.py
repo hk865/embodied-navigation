@@ -8,10 +8,14 @@ import numpy as np
 
 from ..hierarchical_memory import (
     SUPPORT_SURFACE_KEYWORDS,
-    _label_match_score,
-    _label_strict_match,
-    _tokenize,
+    label_match_score,
+    label_strict_match,
+    tokenize,
 )
+
+_label_match_score = label_match_score
+_label_strict_match = label_strict_match
+_tokenize = tokenize
 
 EDGE_ODOMETRY_TEMPORAL = "odometry_temporal"
 EDGE_TOPO_ADJACENCY = "topo_adjacency"
