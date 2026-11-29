@@ -21,7 +21,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     extract_rgbd_surface_voxels,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
-    _label_strict_match,
+    label_strict_match,
 )
 from embodied_navigation.perception.vision_tools import (
     GroundedDetection,
@@ -32,10 +32,13 @@ from embodied_navigation.perception.vision_tools import (
 )
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     DepthOccupancyGrid,
-    _pose_matrix_zup,
     hab_quat_to_mem_yaw,
     hab_to_mem,
+    pose_matrix_zup,
 )
+
+_label_strict_match = label_strict_match
+_pose_matrix_zup = pose_matrix_zup
 
 
 @dataclass(frozen=True)

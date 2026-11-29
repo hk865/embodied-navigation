@@ -172,6 +172,12 @@ def _label_strict_match(
     return False
 
 
+tokenize_list = _tokenize_list
+tokenize = _tokenize
+label_match_score = _label_match_score
+label_strict_match = _label_strict_match
+
+
 def _xy_dist(a: Sequence[float], b: Sequence[float]) -> float:
     return math.hypot(float(a[0]) - float(b[0]), float(a[1]) - float(b[1]))
 
