@@ -15,8 +15,10 @@ from ..hybrid_store import HybridSceneStore
 from ..object_mesh_memory import (
     ObjectMeshConfig,
     TriangleMesh,
-    _compute_obb_xy,
+    compute_obb_xy,
 )
+
+_compute_obb_xy = compute_obb_xy
 from ._common import (
     OFFLINE_RECON_MANIFEST_SCHEMA,
     _rot_z,

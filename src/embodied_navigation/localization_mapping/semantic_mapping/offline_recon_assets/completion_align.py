@@ -19,9 +19,11 @@ from embodied_navigation.common.runtime_io import atomic_write_json
 
 from ..object_mesh_memory import (
     TriangleMesh,
-    _compute_obb_xy,
+    compute_obb_xy,
     mesh_object_surface_nets,
 )
+
+_compute_obb_xy = compute_obb_xy
 from ..offline_recon_eval import (
     FreeSpaceRay,
     raycast_triangles_moller_trumbore,

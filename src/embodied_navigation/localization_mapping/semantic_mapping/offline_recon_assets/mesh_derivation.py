@@ -20,11 +20,14 @@ from ..hybrid_store import DetailPointResidual, HybridObjectRecord, HybridSceneS
 from ..object_mesh_memory import (
     ObjectMeshConfig,
     TriangleMesh,
-    _compute_obb_xy,
-    _estimate_oriented_normals,
+    compute_obb_xy,
+    estimate_oriented_normals,
     mesh_object_surface_nets,
     write_ply_mesh,
 )
+
+_compute_obb_xy = compute_obb_xy
+_estimate_oriented_normals = estimate_oriented_normals
 from ._common import (
     OFFLINE_RECON_MANIFEST_SCHEMA,
     _assert_relative_path_text,
