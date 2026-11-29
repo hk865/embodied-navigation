@@ -37,6 +37,7 @@ from embodied_navigation.agent.tools import (
     render_surround_images,
     update_surround_occupancy,
 )
+from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
@@ -69,6 +70,10 @@ class HabitatAgentRunner:
         vision_fuse_threshold: float = 0.35,
         max_context_tokens: int = 200_000,
         soft_compaction_tokens: int = 155_000,
+        max_active_images: int | None = 14,
+        max_payload_bytes: int | None = 10 * 1024 * 1024,
+        image_compress_max_bytes: int | None = 200_000,
+        image_jpeg_quality: int = 85,
         enable_vlm_region_summary: bool = True,
         surround_mode: str = "none",
         map_feed_mode: str = "global_only",
@@ -91,6 +96,10 @@ class HabitatAgentRunner:
         self.vision_fuse_threshold = float(vision_fuse_threshold)
         self.max_context_tokens = int(max_context_tokens)
         self.soft_compaction_tokens = int(soft_compaction_tokens)
+        self.max_active_images = max_active_images
+        self.max_payload_bytes = max_payload_bytes
+        self.image_compress_max_bytes = image_compress_max_bytes
+        self.image_jpeg_quality = int(image_jpeg_quality)
         self.enable_vlm_region_summary = bool(enable_vlm_region_summary)
         self.surround_mode = normalize_surround_mode(surround_mode)
         self.map_feed_mode = normalize_map_feed_mode(map_feed_mode)
@@ -204,6 +213,61 @@ class HabitatAgentRunner:
 
         return self._on_sim(sim, _eval)
 
+    def _render_reference_goal_image(
+        self,
+        sim: Any,
+        *,
+        cam_pos_hab: Sequence[float],
+        cam_rot_xyzw: Sequence[float],
+        out_path: Path,
+    ) -> Path | None:
+        """Render a private GOAT reference image pose without altering robot state or maps."""
+        if len(cam_pos_hab) < 3 or len(cam_rot_xyzw) < 4:
+            return None
+        rx, ry, rz, rw = [float(v) for v in cam_rot_xyzw[:4]]
+        rot_mat = quaternion_matrix(rw, rx, ry, rz)[:3, :3]
+        sensor_offset_world = rot_mat @ np.array([0.0, 0.88, 0.0], dtype=np.float64)
+        base_pos = np.asarray(cam_pos_hab[:3], dtype=np.float64) - sensor_offset_world
+
+        def _capture_ref(raw_sim: Any) -> np.ndarray | None:
+            st_orig = raw_sim.agents[0].get_state()
+            orig_pos = np.array(st_orig.position, dtype=np.float32, copy=True)
+            orig_rot = st_orig.rotation
+            try:
+                st_tmp = raw_sim.agents[0].get_state()
+                st_tmp.position = base_pos.astype(np.float32)
+                try:
+                    import quaternion as _quat  # type: ignore[import-not-found]
+
+                    st_tmp.rotation = _quat.quaternion(rw, rx, ry, rz)
+                except ImportError:
+                    st_tmp.rotation = np.array([rw, rx, ry, rz], dtype=np.float32)
+                raw_sim.agents[0].set_state(st_tmp)
+                obs = raw_sim.get_sensor_observations()
+                rgb = obs.get("color_sensor") if isinstance(obs, dict) else None
+                if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] >= 3:
+                    return np.array(rgb[:, :, :3], dtype=np.uint8, copy=True)
+                return None
+            finally:
+                st_restore = raw_sim.agents[0].get_state()
+                st_restore.position = orig_pos
+                st_restore.rotation = orig_rot
+                raw_sim.agents[0].set_state(st_restore)
+
+        rgb_arr = self._on_sim(sim, _capture_ref)
+        if rgb_arr is None:
+            return None
+        from PIL import Image
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rgb_arr).save(
+            out_path,
+            format="JPEG",
+            quality=self.image_jpeg_quality,
+            optimize=True,
+        )
+        return out_path
+
     def run_sequential_episode(
         self,
         subtasks: Sequence[HabitatSubtaskSpec],
@@ -211,6 +275,9 @@ class HabitatAgentRunner:
         start_hab: Sequence[float] | None = None,
         start_rot_xyzw: Sequence[float] | None = None,
         private_gt_override: dict[str, list[HabitatObjectGT]] | None = None,
+        private_ref_poses_by_subtask_id: Mapping[
+            str, tuple[Sequence[float], Sequence[float]]
+        ] | None = None,
         independent_subtasks: bool = False,
         shared_scene_host: Any = None,
         session_id: str | None = None,
@@ -816,14 +883,38 @@ class HabitatAgentRunner:
                 if init_obs_raw is not None:
                     update_surround_occupancy(daemon, init_obs_raw)
                 init_obs_seq[0] += 1
-                init_imgs = render_surround_images(
-                    obs=init_obs_raw,
-                    frames_dir=daemon.frames_dir,
-                    seq=init_obs_seq[0],
-                    surround_mode=self.surround_mode,
-                    front_vis_path=daemon.current_vis_rgb_path,
-                    front_raw_path=daemon.current_raw_rgb_path,
-                    prefix="init",
+                init_imgs: list[ImageAttachment] = []
+                if (
+                    private_ref_poses_by_subtask_id is not None
+                    and subtask.subtask_id in private_ref_poses_by_subtask_id
+                ):
+                    import re as _re
+
+                    ref_pos, ref_rot = private_ref_poses_by_subtask_id[subtask.subtask_id]
+                    safe_sid = _re.sub(r"[^A-Za-z0-9._-]+", "_", subtask.subtask_id).strip("._-") or "ref"
+                    ref_path = self._render_reference_goal_image(
+                        sim,
+                        cam_pos_hab=ref_pos,
+                        cam_rot_xyzw=ref_rot,
+                        out_path=daemon.frames_dir / f"goal_ref_{safe_sid}.jpg",
+                    )
+                    if ref_path is not None:
+                        init_imgs.append(
+                            ImageAttachment(
+                                ref_path,
+                                "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
+                            )
+                        )
+                init_imgs.extend(
+                    render_surround_images(
+                        obs=init_obs_raw,
+                        frames_dir=daemon.frames_dir,
+                        seq=init_obs_seq[0],
+                        surround_mode=self.surround_mode,
+                        front_vis_path=daemon.current_vis_rgb_path,
+                        front_raw_path=daemon.current_raw_rgb_path,
+                        prefix="init",
+                    )
                 )
                 init_imgs.extend(
                     render_map_attachments(
@@ -856,6 +947,8 @@ class HabitatAgentRunner:
 
                 # Create persistent PrefixStableContextManager on first valid subtask (or reset)
                 is_transition = shared_context is not None
+                if is_transition and shared_context is not None and shared_context.needs_compaction():
+                    shared_context.compact(daemon.milestone_summary(subtask.target_category))
                 if shared_context is None:
                     shared_context = PrefixStableContextManager(
                         system_prompt=build_agent_system_prompt(
@@ -874,6 +967,10 @@ class HabitatAgentRunner:
                         max_context_tokens=self.max_context_tokens,
                         soft_compaction_tokens=self.soft_compaction_tokens,
                         keep_recent_groups=4,
+                        max_active_images=self.max_active_images,
+                        max_payload_bytes=self.max_payload_bytes,
+                        image_compress_max_bytes=self.image_compress_max_bytes,
+                        image_jpeg_quality=self.image_jpeg_quality,
                     )
 
                 def _on_stop_attempt(ver: FinishCheckResult) -> None:

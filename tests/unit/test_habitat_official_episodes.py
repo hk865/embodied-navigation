@@ -824,6 +824,269 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
                 _episode_artifact_path(root, ep_under),
             )
 
+    def test_image_byte_compaction_http_413_recovery_jpeg_encode_goat_image_goals_and_transport_denom(
+        self,
+    ) -> None:
+        from PIL import Image
+
+        from embodied_navigation.agent.adapters.habitat_official_episodes import (
+            summarize_official_benchmark_records,
+        )
+        from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+        from embodied_navigation.agent.runtime import (
+            AssistantTurn,
+            EmbodiedAgentRuntime,
+            FinishCheckResult,
+            ImageAttachment,
+            PrefixStableContextManager,
+            TurnUsage,
+        )
+        from embodied_navigation.agent.runtime.llm_transport import (
+            _classify_http_error,
+            _is_retryable_failover_error,
+        )
+        from embodied_navigation.common.llm_config import encode_image_part
+
+        # 1) HTTP 413 / invalid_request payload classification
+        c413 = _classify_http_error(413, b"Request Entity Too Large")
+        self.assertEqual(c413, "http_413:payload_too_large")
+        self.assertFalse(_is_retryable_failover_error(c413))
+        c400_img = _classify_http_error(400, b"too many images in request payload")
+        self.assertEqual(c400_img, "http_400:invalid_request:payload_or_images")
+        self.assertFalse(_is_retryable_failover_error(c400_img))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 2) Large lossless PNG stays PNG by default, shrinks >3x as JPEG when enabled
+            rng = np.random.default_rng(7)
+            noisy_arr = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+            png_paths: list[Path] = []
+            for idx in range(5):
+                p = root / f"obs_{idx}.png"
+                Image.fromarray(noisy_arr).save(p, format="PNG")
+                png_paths.append(p)
+            part_default = encode_image_part(png_paths[0], allowed_roots=[root])
+            assert part_default is not None
+            self.assertTrue(part_default["image_url"]["url"].startswith("data:image/png;base64,"))
+            part_jpeg = encode_image_part(
+                png_paths[0],
+                allowed_roots=[root],
+                compress_max_bytes=80_000,
+                jpeg_quality=80,
+            )
+            assert part_jpeg is not None
+            self.assertTrue(part_jpeg["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+            self.assertLess(
+                len(part_jpeg["image_url"]["url"]),
+                len(part_default["image_url"]["url"]) // 2,
+            )
+
+            # 3) PrefixStableContextManager dual image & byte gate triggers compaction below token line
+            ctx = PrefixStableContextManager(
+                system_prompt="sys",
+                initial_task_prompt="find freezer",
+                allowed_image_roots=[root],
+                max_context_tokens=200_000,
+                soft_compaction_tokens=155_000,
+                keep_recent_groups=2,
+                max_active_images=3,
+                max_payload_bytes=10 * 1024 * 1024,
+                image_compress_max_bytes=80_000,
+            )
+            for idx in range(5):
+                ctx.append_observation_turn(
+                    f"step {idx}", images=[ImageAttachment(png_paths[idx], f"v{idx}")]
+                )
+            self.assertEqual(ctx.active_image_count(), 5)
+            self.assertTrue(ctx.needs_compaction())
+            rec = ctx.compact("Global + Local milestone")
+            self.assertLessEqual(ctx.active_image_count(), 3)
+            self.assertLessEqual(rec["after_images"], 3)
+
+            # Single-group force_shrink degrades image_url blocks into text placeholders
+            ctx_single = PrefixStableContextManager(
+                system_prompt="sys",
+                initial_task_prompt="find chair",
+                allowed_image_roots=[root],
+                keep_recent_groups=1,
+            )
+            ctx_single.append_observation_turn(
+                "init",
+                images=[ImageAttachment(png_paths[0], "a"), ImageAttachment(png_paths[1], "b")],
+            )
+            ctx_single.compact("milestone", force_shrink=True)
+            self.assertLess(ctx_single.active_image_count(), 2)
+
+            # 4) Runtime recovers cleanly from http_400:invalid_request / http_413 via emergency compaction
+            class _OversizeThenRecoverClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def complete_turn(self, messages, _specs):
+                    self.calls += 1
+                    imgs = sum(
+                        1
+                        for m in messages
+                        if isinstance(m.get("content"), list)
+                        for pt in m["content"]
+                        if isinstance(pt, dict) and pt.get("type") == "image_url"
+                    )
+                    if imgs >= 3:
+                        return AssistantTurn(
+                            fallback=True,
+                            error_reason="http_400:invalid_request:payload_or_images",
+                            usage=TurnUsage(),
+                        )
+                    return AssistantTurn(
+                        tool_calls=[
+                            ToolCall("fin1", "finish_task", {"result_type": "arrived", "target_label": "chair"})
+                        ],
+                        usage=TurnUsage(prompt_tokens=120, completion_tokens=15),
+                    )
+
+            ctx_rt = PrefixStableContextManager(
+                system_prompt="sys",
+                initial_task_prompt="find chair",
+                allowed_image_roots=[root],
+                keep_recent_groups=2,
+            )
+            for idx in range(4):
+                ctx_rt.append_observation_turn(
+                    f"turn {idx}", images=[ImageAttachment(png_paths[idx], f"img{idx}")]
+                )
+            client_rt = _OversizeThenRecoverClient()
+            rt = EmbodiedAgentRuntime(
+                chat_client=client_rt,  # type: ignore[arg-type]
+                context=ctx_rt,
+                before_finish_hook=lambda _c: FinishCheckResult(allowed=True, reason="ok"),
+                world_milestone_fn=lambda lbl: f"Milestone for {lbl}",
+            )
+            run_res = rt.run_task(task_label="chair")
+            self.assertTrue(run_res.completed)
+            self.assertGreaterEqual(ctx_rt.compaction_count, 1)
+            self.assertEqual(client_rt.calls, 2)
+
+            # 5) GOAT image_goals parsing + isolated reference image render preserves robot pose
+            goat_dir = root / "goat_img"
+            _write_gz(
+                goat_dir / "content" / "4ok3usBNeis.json.gz",
+                {
+                    "episodes": [
+                        {
+                            "episode_id": 7,
+                            "scene_id": "hm3d/val/00877-4ok3usBNeis/4ok3usBNeis.basis.glb",
+                            "start_position": [0.0, 0.0, 0.0],
+                            "start_rotation": [0.0, 0.0, 0.0, 1.0],
+                            "tasks": [["freezer", "image", "freezer_2", 1]],
+                        }
+                    ],
+                    "goals": {
+                        "4ok3usBNeis.basis.glb_freezer": [
+                            {
+                                "object_id": "freezer_2",
+                                "object_category": "freezer",
+                                "position": [3.0, 0.0, 0.0],
+                                "view_points": [{"agent_state": {"position": [2.7, 0.0, 0.0]}}],
+                                "image_goals": [
+                                    {"position": [9.0, 1.0, 9.0], "rotation": [0.0, 0.0, 0.0, 1.0], "hfov": 90},
+                                    {"position": [1.5, 1.4, 2.5], "rotation": [0.0, 0.7071, 0.0, 0.7071], "hfov": 65},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+            eps_img = load_official_episodes(goat_dir, benchmark="goat")
+            st_img = eps_img[0].subtasks[0]
+            self.assertEqual(st_img.image_goal_pos_hab, (1.5, 1.4, 2.5))
+            self.assertEqual(st_img.image_goal_hfov_deg, 65.0)
+            self.assertIn("TARGET_REFERENCE_IMAGE", st_img.instruction)
+            self.assertNotIn("1.5", st_img.instruction)
+
+            state_box = types.SimpleNamespace(
+                position=np.array([4.0, 0.0, 4.0], dtype=np.float32),
+                rotation=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            )
+            seen_cam_positions: list[list[float]] = []
+
+            class _RefAgent:
+                def get_state(self):
+                    return types.SimpleNamespace(
+                        position=np.array(state_box.position, copy=True),
+                        rotation=state_box.rotation,
+                    )
+
+                def set_state(self, st):
+                    state_box.position = np.array(st.position, copy=True)
+                    state_box.rotation = st.rotation
+
+            class _RefSim:
+                agents = [_RefAgent()]
+
+                def get_sensor_observations(self):
+                    seen_cam_positions.append([round(float(v), 2) for v in state_box.position])
+                    return {"color_sensor": np.full((32, 32, 3), 200, dtype=np.uint8)}
+
+            runner = HabitatAgentRunner(
+                scene_dataset_config="d.json",
+                scene_id="00877",
+                chat_client=object(),  # type: ignore[arg-type]
+                output_dir=root / "runner_out",
+            )
+            out_ref = runner._render_reference_goal_image(
+                _RefSim(),
+                cam_pos_hab=st_img.image_goal_pos_hab,
+                cam_rot_xyzw=st_img.image_goal_rot_xyzw,
+                out_path=root / "runner_out" / "frames" / "goal_ref_ep_7_g01.jpg",
+            )
+            assert out_ref is not None and out_ref.is_file()
+            self.assertEqual(len(seen_cam_positions), 1)
+            # Robot pose strictly restored to [4.0, 0.0, 4.0]
+            self.assertEqual([round(float(v), 2) for v in state_box.position], [4.0, 0.0, 4.0])
+
+            # 6) transport_error subtasks strictly count in main denominator, with non_transport_error_sr
+            recs = [
+                {
+                    "status": "ok",
+                    "episode_id": str(i),
+                    "scene_id": "00800",
+                    "episode_all_subtasks_sr_0_25m": 1.0 if i < 2 else 0.0,
+                    "episode_all_subtasks_sr_1_0m": 1.0 if i < 2 else 0.0,
+                    "subtasks": [
+                        {
+                            "subtask_id": f"s_{i}",
+                            "target_category": "chair",
+                            "valid_gt": True,
+                            "stop_called": (i < 2),
+                            "optimal_geodesic_m": 2.0,
+                            "traveled_m": 2.2,
+                            "end_gt_geo_m": 0.2 if i < 2 else 3.0,
+                            "end_gt_euc_m": 0.4 if i < 2 else 3.0,
+                            "min_gt_geo_m": 0.2 if i < 2 else 3.0,
+                            "min_gt_euc_m": 0.4 if i < 2 else 3.0,
+                            "first_stop_sr": 1.0 if i < 2 else 0.0,
+                            "first_stop_gt_geo_m": 0.2 if i < 2 else None,
+                            "first_stop_traveled_m": 2.2 if i < 2 else None,
+                            "reached_by_radius": {"vp_geo_0_25m": i < 2, "vp_geo_1_0m": i < 2, "vp_geo_1_8m": i < 2},
+                            "first_stop_reached_by_radius": {"vp_geo_0_25m": i < 2, "vp_geo_1_0m": i < 2, "vp_geo_1_8m": i < 2},
+                            "termination_reason": (
+                                "verified_object_proximity"
+                                if i < 2
+                                else ("transport_error:http_400:invalid_request" if i == 2 else "http_413:payload_too_large")
+                            ),
+                        }
+                    ],
+                }
+                for i in range(4)
+            ]
+            sm = summarize_official_benchmark_records(
+                recs, benchmark="objectnav_v2", total_target_episodes=4
+            )
+            self.assertEqual(sm["n_transport_errors"], 2)
+            self.assertEqual(sm["headline_metrics"]["n_denominator"], 4)
+            self.assertAlmostEqual(sm["headline_metrics"]["sr"], 0.5, places=4)
+            self.assertAlmostEqual(sm["headline_metrics"]["non_transport_error_sr"], 1.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

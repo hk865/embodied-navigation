@@ -238,9 +238,11 @@ class EmbodiedAgentRuntime:
                 if "content_filter" in turn.error_reason:
                     termination_reason = turn.error_reason
                     break
-                if (
-                    "context_length" in turn.error_reason
-                    and len(self.context._turn_groups) > 1
+                if any(
+                    tok in turn.error_reason
+                    for tok in ("context_length", "http_413", "http_400:invalid_request")
+                ) and (
+                    len(self.context._turn_groups) > 1 or self.context.active_image_count() > 0
                 ):
                     ms_text = (
                         self.world_milestone_fn(task_label)

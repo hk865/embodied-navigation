@@ -16,28 +16,43 @@ from embodied_navigation.agent.runtime.types import (
 from embodied_navigation.common.llm_config import encode_image_part as _encode_image_part
 
 
-def _estimate_message_tokens(msg: dict[str, Any]) -> tuple[int, int]:
-    """Return conservative ``(token_estimate, image_count)`` for one OpenAI message."""
+def _estimate_message_metrics(msg: dict[str, Any]) -> tuple[int, int, int]:
+    """Return conservative ``(token_estimate, image_count, payload_bytes_est)`` for one message."""
     chars = 0
     imgs = 0
+    payload_bytes = 32
     content = msg.get("content")
     if isinstance(content, str):
         chars += len(content)
+        payload_bytes += len(content.encode("utf-8", errors="replace"))
     elif isinstance(content, list):
         for part in content:
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "image_url":
                 imgs += 1
+                img_obj = part.get("image_url")
+                url = str(img_obj.get("url", "")) if isinstance(img_obj, dict) else ""
+                payload_bytes += len(url) + 48
             elif part.get("type") == "text":
-                chars += len(str(part.get("text", "")))
+                t_str = str(part.get("text", ""))
+                chars += len(t_str)
+                payload_bytes += len(t_str.encode("utf-8", errors="replace")) + 24
     reas = msg.get("reasoning_content")
     if isinstance(reas, str):
         chars += len(reas)
+        payload_bytes += len(reas.encode("utf-8", errors="replace")) + 24
     tcs = msg.get("tool_calls")
     if isinstance(tcs, list):
-        chars += len(json.dumps(tcs, ensure_ascii=False, separators=(",", ":")))
-    return (max(1, chars // 3) + imgs * 320, imgs)
+        tc_json = json.dumps(tcs, ensure_ascii=False, separators=(",", ":"))
+        chars += len(tc_json)
+        payload_bytes += len(tc_json.encode("utf-8", errors="replace")) + 24
+    return (max(1, chars // 3) + imgs * 320, imgs, payload_bytes)
+
+
+def _estimate_message_tokens(msg: dict[str, Any]) -> tuple[int, int]:
+    tok, imgs, _ = _estimate_message_metrics(msg)
+    return tok, imgs
 
 
 class PrefixStableContextManager:
@@ -64,6 +79,10 @@ class PrefixStableContextManager:
         max_context_tokens: int = 200_000,
         soft_compaction_tokens: int = 155_000,
         keep_recent_groups: int = 4,
+        max_active_images: int | None = None,
+        max_payload_bytes: int | None = None,
+        image_compress_max_bytes: int | None = None,
+        image_jpeg_quality: int = 85,
     ) -> None:
         self.allowed_image_roots = (
             tuple(Path(r) for r in allowed_image_roots)
@@ -75,6 +94,18 @@ class PrefixStableContextManager:
             4096, min(self.max_context_tokens - 2048, int(soft_compaction_tokens))
         )
         self.keep_recent_groups = max(1, int(keep_recent_groups))
+        self.max_active_images = (
+            max(1, int(max_active_images)) if max_active_images is not None else None
+        )
+        self.max_payload_bytes = (
+            max(4096, int(max_payload_bytes)) if max_payload_bytes is not None else None
+        )
+        self.image_compress_max_bytes = (
+            max(8192, int(image_compress_max_bytes))
+            if image_compress_max_bytes is not None
+            else None
+        )
+        self.image_jpeg_quality = max(40, min(95, int(image_jpeg_quality)))
 
         self._system_msg: dict[str, Any] = {
             "role": "system",
@@ -119,7 +150,12 @@ class PrefixStableContextManager:
                 continue
             if resolved in seen_paths:
                 continue
-            part = _encode_image_part(resolved, allowed_roots=self.allowed_image_roots)
+            part = _encode_image_part(
+                resolved,
+                allowed_roots=self.allowed_image_roots,
+                compress_max_bytes=self.image_compress_max_bytes,
+                jpeg_quality=self.image_jpeg_quality,
+            )
             if part is None:
                 self.rejected_images.append(
                     {"path": str(att.path), "reason": "rejected_by_guard"}
@@ -303,9 +339,48 @@ class PrefixStableContextManager:
     def estimate_tokens(self) -> int:
         total = 0
         for msg in self.build_messages():
-            tok, _imgs = _estimate_message_tokens(msg)
+            tok, _imgs, _b = _estimate_message_metrics(msg)
             total += tok
         return total
+
+    def active_image_count(self) -> int:
+        return sum(_estimate_message_metrics(m)[1] for m in self.build_messages())
+
+    def estimate_payload_bytes(self) -> int:
+        return sum(_estimate_message_metrics(m)[2] for m in self.build_messages())
+
+    def _exceeds_image_or_payload_limits(self) -> bool:
+        if self.max_active_images is not None and self.active_image_count() > self.max_active_images:
+            return True
+        if self.max_payload_bytes is not None and self.estimate_payload_bytes() > self.max_payload_bytes:
+            return True
+        return False
+
+    def _degrade_oldest_images(self, *, min_drop: int = 0) -> int:
+        """Downgrade oldest ``image_url`` blocks to text placeholders when groups alone can't shrink."""
+        dropped = 0
+        for grp in self._turn_groups:
+            for msg in grp:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                new_content: list[dict[str, Any]] = []
+                for part in content:
+                    need_more = (dropped < min_drop) or self._exceeds_image_or_payload_limits()
+                    if isinstance(part, dict) and part.get("type") == "image_url" and need_more:
+                        dropped += 1
+                        new_content.append(
+                            {
+                                "type": "text",
+                                "text": "[historical image omitted during context compaction]",
+                            }
+                        )
+                    else:
+                        new_content.append(part)
+                msg["content"] = new_content
+                if not (dropped < min_drop or self._exceeds_image_or_payload_limits()):
+                    return dropped
+        return dropped
 
     def estimate_next_turn_tokens(
         self, *, tool_schema_overhead: int = 1200, completion_reserve: int = 4096
@@ -323,12 +398,16 @@ class PrefixStableContextManager:
     def needs_compaction(self) -> bool:
         if len(self._turn_groups) <= 1:
             return False
-        return self.estimate_next_turn_tokens() >= self.soft_compaction_tokens
+        if self.estimate_next_turn_tokens() >= self.soft_compaction_tokens:
+            return True
+        return self._exceeds_image_or_payload_limits()
 
     def compact(self, milestone_summary_text: str, *, force_shrink: bool = False) -> dict[str, Any]:
         """Fold older turn groups into one goal-conditioned world milestone."""
         before_groups = len(self._turn_groups)
         before_est = self.estimate_next_turn_tokens()
+        before_imgs = self.active_image_count()
+        before_bytes = self.estimate_payload_bytes()
         self._milestone_msg = {
             "role": "user",
             "content": "## [COMPACTED_WORLD_MILESTONE]\n" + str(milestone_summary_text).strip(),
@@ -340,15 +419,30 @@ class PrefixStableContextManager:
         )
         kept = list(self._turn_groups[-keep_n:]) if keep_n > 0 else []
         self._turn_groups = kept
+        while len(self._turn_groups) > 1 and self._exceeds_image_or_payload_limits():
+            self._turn_groups.pop(0)
+
+        downgraded_imgs = 0
+        if self._exceeds_image_or_payload_limits():
+            downgraded_imgs = self._degrade_oldest_images()
+        elif force_shrink and len(self._turn_groups) <= 1 and self.active_image_count() > 0:
+            drop_target = max(1, self.active_image_count() // 2)
+            downgraded_imgs = self._degrade_oldest_images(min_drop=drop_target)
+
         self.compaction_count += 1
         self.last_prompt_tokens = 0
         self._last_measured_group_count = 0
         return {
             "compaction_index": self.compaction_count,
-            "dropped_groups": max(0, before_groups - len(kept)),
-            "kept_groups": len(kept),
+            "dropped_groups": max(0, before_groups - len(self._turn_groups)),
+            "kept_groups": len(self._turn_groups),
+            "downgraded_images": downgraded_imgs,
             "before_tokens": before_est,
             "after_est_tokens": self.estimate_tokens(),
+            "before_images": before_imgs,
+            "after_images": self.active_image_count(),
+            "before_payload_bytes": before_bytes,
+            "after_payload_bytes": self.estimate_payload_bytes(),
         }
 
     def metrics_dict(self) -> dict[str, Any]:
@@ -360,6 +454,8 @@ class PrefixStableContextManager:
         return {
             "max_context_tokens": self.max_context_tokens,
             "soft_compaction_tokens": self.soft_compaction_tokens,
+            "max_active_images": self.max_active_images,
+            "max_payload_bytes": self.max_payload_bytes,
             "max_prompt_tokens_seen": self.max_prompt_tokens_seen,
             "total_prompt_tokens": self.total_prompt_tokens,
             "total_cached_tokens": self.total_cached_tokens,
@@ -368,4 +464,6 @@ class PrefixStableContextManager:
             "total_reasoning_tokens": self.total_reasoning_tokens,
             "compactions_count": self.compaction_count,
             "active_turn_groups": len(self._turn_groups),
+            "active_images": self.active_image_count(),
+            "est_payload_bytes": self.estimate_payload_bytes(),
         }

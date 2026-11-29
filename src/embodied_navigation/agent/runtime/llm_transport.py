@@ -124,6 +124,7 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
             "http_401",
             "http_403",
             "http_404",
+            "http_413",
             "http_422",
             "content_filter",
             "refusal",
@@ -159,6 +160,10 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
 def _classify_http_error(status: int, body_bytes: bytes) -> str:
     """Produce a bounded, sanitized error code from an HTTP >= 400 status & body."""
     snippet = body_bytes[:400].decode("utf-8", errors="replace").lower()
+    if status == 413 or any(
+        kw in snippet for kw in ("request too large", "payload too large", "body too large")
+    ):
+        return "http_413:payload_too_large"
     if status == 400:
         if any(
             kw in snippet
@@ -167,6 +172,8 @@ def _classify_http_error(status: int, body_bytes: bytes) -> str:
             return "http_400:context_length"
         if any(kw in snippet for kw in ("content_filter", "policy", "safety", "refusal")):
             return "http_400:content_filter"
+        if any(kw in snippet for kw in ("too many images", "image", "payload", "size limit")):
+            return "http_400:invalid_request:payload_or_images"
         return "http_400:invalid_request"
     return f"http_{int(status)}"
 
@@ -176,6 +183,10 @@ def _classify_sse_error(err_obj: dict[str, Any]) -> str:
     raw = json.dumps(err_obj, ensure_ascii=False)[:300].lower()
     if any(kw in raw for kw in ("content_filter", "policy", "safety", "refusal")):
         return "content_filter_refusal"
+    if any(kw in raw for kw in ("request too large", "payload too large", "413")):
+        return "http_413:payload_too_large"
+    if any(kw in raw for kw in ("too many images", "payload", "size limit")):
+        return "http_400:invalid_request:payload_or_images"
     if any(kw in raw for kw in ("context_length", "maximum context", "too long")):
         return "http_400:context_length"
     if any(kw in raw for kw in ("invalid_request", "authentication", "unauthorized", "invalid_api_key")):

@@ -386,11 +386,53 @@ def validate_image_path(
     return resolved, err
 
 
+def _maybe_compress_image_to_jpeg(
+    raw: bytes,
+    mime: str,
+    *,
+    compress_max_bytes: int,
+    jpeg_quality: int = 85,
+) -> tuple[bytes, str]:
+    """Re-encode large PNG/RGB images as optimized JPEG when exceeding ``compress_max_bytes``."""
+    if len(raw) <= compress_max_bytes and mime == "image/jpeg":
+        return raw, mime
+    if len(raw) <= compress_max_bytes and mime != "image/png":
+        return raw, mime
+    if len(raw) <= compress_max_bytes:
+        return raw, mime
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+            for q in (max(40, min(95, int(jpeg_quality))), 70, 55):
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                cand = buf.getvalue()
+                if len(cand) <= compress_max_bytes:
+                    return cand, "image/jpeg"
+            # One clean 0.75x downsample pass if still oversized
+            w, h = rgb.size
+            if w > 64 and h > 64:
+                resized = rgb.resize((max(32, int(w * 0.75)), max(32, int(h * 0.75))), Image.BILINEAR)
+                buf = io.BytesIO()
+                resized.save(buf, format="JPEG", quality=70, optimize=True)
+                cand = buf.getvalue()
+                if len(cand) < len(raw):
+                    return cand, "image/jpeg"
+            return (cand, "image/jpeg") if len(cand) < len(raw) else (raw, mime)
+    except Exception:
+        return raw, mime
+
+
 def encode_image_part(
     image_path: str | Path,
     *,
     allowed_roots: Iterable[str | Path] | None = None,
     max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
+    compress_max_bytes: int | None = None,
+    jpeg_quality: int = 85,
 ) -> dict[str, Any] | None:
     """Encode a validated local PNG/JPEG/WEBP file into an OpenAI vision ``image_url`` part."""
     resolved, raw, mime, err = _read_validated_image_bytes(
@@ -398,6 +440,13 @@ def encode_image_part(
     )
     if resolved is None or raw is None or mime is None or err is not None:
         return None
+    if compress_max_bytes is not None and int(compress_max_bytes) > 0:
+        raw, mime = _maybe_compress_image_to_jpeg(
+            raw,
+            mime,
+            compress_max_bytes=int(compress_max_bytes),
+            jpeg_quality=int(jpeg_quality),
+        )
     encoded = base64.b64encode(raw).decode("ascii")
     return {
         "type": "image_url",

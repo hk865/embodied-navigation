@@ -99,6 +99,9 @@ class OfficialGoalObject:
     view_points_hab: tuple[tuple[float, float, float], ...]
     lang_desc: str = ""
     image_id: str = ""
+    image_goal_pos_hab: tuple[float, float, float] | None = None
+    image_goal_rot_xyzw: tuple[float, float, float, float] | None = None
+    image_goal_hfov_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +119,9 @@ class OfficialSubtaskGoal:
     official_geodesic_m: float | None = None
     official_euclidean_m: float | None = None
     closest_goal_object_id: str | None = None
+    image_goal_pos_hab: tuple[float, float, float] | None = None
+    image_goal_rot_xyzw: tuple[float, float, float, float] | None = None
+    image_goal_hfov_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -304,7 +310,8 @@ def _build_subtask_instruction(
         )
     if goal_type == "image":
         return (
-            f"Find the referenced '{target_category}' target instance in the house, "
+            f"Find the specific '{target_category}' target instance shown in the attached "
+            f"TARGET_REFERENCE_IMAGE (matching the exact object and local surroundings), "
             f"approach within {stop_radius_m:.2f} m with direct line of sight, "
             f"and call finish_task(result_type='arrived', target_label='{target_category}')."
         )
@@ -493,6 +500,37 @@ def _parse_goat_subtasks(
         norm_goals = tuple(_normalize_goal_entry(g, target_cat) for g in task_goals_raw)
         if not lang_desc:
             lang_desc = next((g.lang_desc for g in norm_goals if g.lang_desc), "")
+
+        ig_pos: tuple[float, float, float] | None = None
+        ig_rot: tuple[float, float, float, float] | None = None
+        ig_hfov: float | None = None
+        if goal_type == "image" and task_goals_raw:
+            ig_idx: int | None = None
+            if image_id:
+                try:
+                    ig_idx = int(image_id)
+                except (TypeError, ValueError):
+                    ig_idx = None
+            for raw_g in task_goals_raw:
+                ig_list = raw_g.get("image_goals")
+                if isinstance(ig_list, list) and ig_list:
+                    chosen = (
+                        ig_list[ig_idx]
+                        if (ig_idx is not None and 0 <= ig_idx < len(ig_list))
+                        else ig_list[0]
+                    )
+                    if isinstance(chosen, Mapping):
+                        if chosen.get("position") is not None:
+                            ig_pos = _vec3_float(chosen.get("position"))
+                        if chosen.get("rotation") is not None:
+                            ig_rot = _quat_xyzw_float(chosen.get("rotation"))
+                        if chosen.get("hfov") is not None:
+                            try:
+                                ig_hfov = float(chosen["hfov"])
+                            except (TypeError, ValueError):
+                                ig_hfov = None
+                        break
+
         instr = custom_instr or _build_subtask_instruction(
             target_category=target_cat,
             goal_type=goal_type,
@@ -511,6 +549,9 @@ def _parse_goat_subtasks(
                 max_primitive_steps=int(max_primitive_steps),
                 official_geodesic_m=(float(geo_opt) if geo_opt is not None else None),
                 closest_goal_object_id=(target_obj_id or None),
+                image_goal_pos_hab=ig_pos,
+                image_goal_rot_xyzw=ig_rot,
+                image_goal_hfov_deg=ig_hfov,
             )
         )
     return tuple(subtasks)
@@ -765,13 +806,26 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
     return rows
 
 
+def _is_transport_error_reason(reason: str) -> bool:
+    t = str(reason or "").strip().lower()
+    if not t:
+        return False
+    return (
+        t.startswith("transport_error")
+        or t.startswith("repeated_transport_errors")
+        or "http_400" in t
+        or "http_413" in t
+    )
+
+
 def _merge_crashed_into_column(
     col_stats: Mapping[str, Any],
     *,
     n_included: int,
     crashed_subtasks: int,
+    n_transport_errors: int = 0,
 ) -> dict[str, Any]:
-    """Fold crashed subtasks as failures (0 hits, 0 SPL) into benchmark denominator."""
+    """Fold crashed & transport_error subtasks as failures (0 hits, 0 SPL) into denominator."""
     hits = int(col_stats.get("sr_hits", 0) or 0)
     osr_hits = int(col_stats.get("osr_hits", 0) or 0)
     completed_spl = float(col_stats.get("spl", 0.0) or 0.0) * float(n_included)
@@ -779,12 +833,16 @@ def _merge_crashed_into_column(
     if denom <= 0:
         return {}
     lo, hi = wilson_ci(hits, denom)
+    non_transport_denom = max(0, denom - int(n_transport_errors))
+    non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
     return {
         "sr": round(hits / denom, 4),
         "completed_ok_sr": round(float(col_stats.get("sr", 0.0) or 0.0), 4),
+        "non_transport_error_sr": non_transport_sr,
         "sr_hits": hits,
         "n_included_ok": int(n_included),
         "n_crashed_subtasks": int(crashed_subtasks),
+        "n_transport_errors": int(n_transport_errors),
         "n_denominator": denom,
         "sr_wilson_ci95": [lo, hi],
         "osr": round(osr_hits / denom, 4),
@@ -805,10 +863,15 @@ def summarize_official_benchmark_records(
     parity_rows = _extract_parity_rows(records)
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
     crashed = sum(1 for r in records if r.get("status") == "crashed")
-    crashed_subtasks_total = sum(
+    crashed_episode_subtasks = sum(
         max(1, int(r.get("subtasks_count", 1) or 1))
         for r in records
         if r.get("status") == "crashed"
+    )
+    n_transport_errors = sum(
+        1
+        for r in parity_rows
+        if r.get("valid_gt", True) and _is_transport_error_reason(str(r.get("termination_reason") or ""))
     )
 
     overall_dual = (
@@ -819,6 +882,11 @@ def summarize_official_benchmark_records(
         if parity_rows
         else {}
     )
+    # Note: habitat_scorer places valid-GT subtasks ending in transport_error/http_* inside n_crashed!
+    # Adding both crashed episode subtasks AND dual.n_crashed ensures every transport_error subtask
+    # stays strictly in the denominator as a failure rather than getting silently dropped.
+    crashed_subtasks_total = crashed_episode_subtasks + int(overall_dual.get("n_crashed", 0) or 0)
+
     by_split: dict[str, Any] = {}
     for split_name in ("dev_5scenes", "unseen"):
         split_rows = [
@@ -826,29 +894,42 @@ def summarize_official_benchmark_records(
             for row in parity_rows
             if classify_scene_split(str(row.get("scene_id") or "")) == split_name
         ]
-        split_crashed_subs = sum(
+        split_crashed_ep_subs = sum(
             max(1, int(r.get("subtasks_count", 1) or 1))
             for r in records
             if r.get("status") == "crashed"
             and classify_scene_split(str(r.get("scene_id") or "")) == split_name
         )
-        if split_rows or split_crashed_subs > 0:
+        split_transport_errs = sum(
+            1
+            for r in split_rows
+            if r.get("valid_gt", True) and _is_transport_error_reason(str(r.get("termination_reason") or ""))
+        )
+        if split_rows or split_crashed_ep_subs > 0:
             split_dual = (
                 build_dual_radius_summary(
                     split_rows,
                     scene_id=str(split_rows[0].get("scene_id") or split_name),
                 )
                 if split_rows
-                else {"n_total": 0, "n_included": 0, "columns": {}}
+                else {"n_total": 0, "n_included": 0, "n_crashed": 0, "columns": {}}
             )
             s_inc = int(split_dual.get("n_included", 0) or 0)
+            s_crashed_total = split_crashed_ep_subs + int(split_dual.get("n_crashed", 0) or 0)
             s_cols = split_dual.get("columns", {})
-            split_dual["n_crashed_subtasks"] = split_crashed_subs
+            split_dual["n_crashed_subtasks"] = s_crashed_total
+            split_dual["n_transport_errors"] = split_transport_errs
             split_dual["vp_geo_0_25m"] = _merge_crashed_into_column(
-                s_cols.get("vp_geo_0_25m", {}), n_included=s_inc, crashed_subtasks=split_crashed_subs
+                s_cols.get("vp_geo_0_25m", {}),
+                n_included=s_inc,
+                crashed_subtasks=s_crashed_total,
+                n_transport_errors=split_transport_errs,
             )
             split_dual["vp_geo_1_0m"] = _merge_crashed_into_column(
-                s_cols.get("vp_geo_1_0m", {}), n_included=s_inc, crashed_subtasks=split_crashed_subs
+                s_cols.get("vp_geo_1_0m", {}),
+                n_included=s_inc,
+                crashed_subtasks=s_crashed_total,
+                n_transport_errors=split_transport_errs,
             )
             by_split[split_name] = split_dual
 
@@ -860,11 +941,13 @@ def summarize_official_benchmark_records(
         cols.get("vp_geo_0_25m", {}),
         n_included=n_inc_total,
         crashed_subtasks=crashed_subtasks_total,
+        n_transport_errors=n_transport_errors,
     )
     vp_100 = _merge_crashed_into_column(
         cols.get("vp_geo_1_0m", {}),
         n_included=n_inc_total,
         crashed_subtasks=crashed_subtasks_total,
+        n_transport_errors=n_transport_errors,
     )
     headline = vp_025 if headline_col == "vp_geo_0_25m" else vp_100
 
@@ -894,6 +977,8 @@ def summarize_official_benchmark_records(
         "episodes_recorded": n_ep_recorded,
         "episodes_completed_ok": int(completed_ok),
         "episodes_crashed": int(crashed),
+        "n_transport_errors": int(n_transport_errors),
+        "non_transport_error_sr": headline.get("non_transport_error_sr", 0.0),
         "headline_metrics": headline,
         "vp_geo_0_25m": vp_025,
         "vp_geo_1_0m": vp_100,
@@ -1022,6 +1107,10 @@ def run_official_benchmark(
     memory_carryover: bool = True,
     max_context_tokens: int = 200_000,
     soft_compaction_tokens: int = 155_000,
+    max_active_images: int | None = 14,
+    max_payload_bytes: int | None = 10 * 1024 * 1024,
+    image_compress_max_bytes: int | None = 200_000,
+    image_jpeg_quality: int = 85,
     enable_vlm_region_summary: bool = True,
     surround_mode: str = "none",
     map_feed_mode: str = "global_only",
@@ -1139,6 +1228,10 @@ def run_official_benchmark(
                 "vision_fuse_threshold": float(vision_fuse_threshold),
                 "max_context_tokens": int(max_context_tokens),
                 "soft_compaction_tokens": int(soft_compaction_tokens),
+                "max_active_images": max_active_images,
+                "max_payload_bytes": max_payload_bytes,
+                "image_compress_max_bytes": image_compress_max_bytes,
+                "image_jpeg_quality": int(image_jpeg_quality),
                 "enable_vlm_region_summary": bool(enable_vlm_region_summary),
                 "surround_mode": str(surround_mode),
                 "map_feed_mode": str(map_feed_mode),
@@ -1199,11 +1292,23 @@ def run_official_benchmark(
                 )
                 subtasks = _build_episode_subtask_specs(ep)
                 priv_gt = official_subtask_to_private_gt(ep.subtasks)
+                private_ref_poses = {
+                    st.subtask_id: (st.image_goal_pos_hab, st.image_goal_rot_xyzw)
+                    for st in ep.subtasks
+                    if st.goal_type == "image"
+                    and st.image_goal_pos_hab is not None
+                    and st.image_goal_rot_xyzw is not None
+                }
                 rep = runner.run_sequential_episode(
                     subtasks,
                     start_hab=ep.start_position_hab,
                     start_rot_xyzw=ep.start_rotation_xyzw,
                     private_gt_override=priv_gt,
+                    **(
+                        {"private_ref_poses_by_subtask_id": private_ref_poses}
+                        if private_ref_poses
+                        else {}
+                    ),
                     shared_scene_host=host,
                     session_id=f"{safe_scene}_{safe_ep}",
                     eval_mode_label=f"official_{bench}",
