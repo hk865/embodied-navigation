@@ -36,8 +36,16 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 │   ├── pbr_colmap_export.py # PBR/USDA 资产包、COLMAP 导出与 2DGS/PGSR 串行对照
 │   └── smoke.py           # 纯 CPU 端到端冒烟基准
 ├── offline_recon_eval.py   # 离线 3D 几何评测器（3D Voxel IoU / 双向 Chamfer / F-score / Free-Space 侵入率）
-├── scene_graph.py         # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
-├── hierarchical_memory.py # L0–L3 四层子地图检索、Attempt & Failure Ledger 黑名单与前置 STOP 校验
+├── scene_graph/         # 关键帧锚定 3D 场景图子包（models / topology / graph / __init__，共 1,810 行）
+│   ├── __init__.py      # 29 行：门面重导出 7 个公开符号
+│   ├── models.py        # 208 行：5 类图节点/边 dataclass 与几何/校验辅助
+│   ├── topology.py      # 854 行：楼层聚类、房间分割、门洞与图拓扑重构
+│   └── graph.py         # 719 行：KeyframeSceneGraph 增删改查、重投影、查询与序列化
+├── hierarchical_memory/ # L0–L3 四层子地图检索、黑名单与前置 STOP 校验子包（types / retrieval / store / __init__，共 2,573 行）
+│   ├── __init__.py      # 59 行：门面重导出（含全部外部引用 helper）
+│   ├── types.py         # 524 行：常量、文本/向量 helper 与 5 个核心 dataclass
+│   ├── retrieval.py     # 1,006 行：L0–L3 检索、粗到精扩散、摘要与 STOP 校验
+│   └── store.py         # 984 行：HierarchicalMemoryStore 状态写入、黑名单与持久序列化
 ├── object_mesh_memory.py  # 纯 LiDAR Surface Nets 物体网格下界基线（L4 几何对照）
 ├── region_memory.py     # 几何连通 + 语义全局区域划分与事件驱动摘要归档
 ├── texture_keyframe_selector.py # 表面可见度增量纹理关键帧准入与延迟 Set-Cover 剪枝
@@ -46,7 +54,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 └── scheduler.py           # 传感器时钟上的语义准入
 ```
 
-21 个跟踪文件（20 个 `.py` + 本 README）。
+31 个跟踪文件（含 `offline_recon_assets/`、`scene_graph/`、`hierarchical_memory/` 三个子包与本 README）。
 
 ## 逐文件职责
 
@@ -60,8 +68,8 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
 | [offline_recon_assets/](offline_recon_assets/__init__.py) | 纯离线旁路 3D 重建与资产出口子包（`_common.py`、`mesh_derivation.py`、`completion_align.py`、`pbr_colmap_export.py`、`smoke.py`）：从因果底账派生连通 Mesh（焊接/去噪/法向一致/$O(1)$ 重投影）、原型去重、`Hunyuan3D` 补全与重力锁定 4-DoF+3 尺度配准、PBR/USDA 资产包与 COLMAP / `2DGS`/`PGSR` 串行对照接口。 | `derive_connected_meshes_from_memory`、`ObjectPrototypeLibrary`、`Hunyuan3DCompletionBackend`、`GravityLockedSurfaceAligner`、`export_pbr_asset_bundle`、`export_colmap_dataset`、`TwoDGSComparisonRunner` |
 | [offline_recon_eval.py](offline_recon_eval.py) | 纯 CPU 离线 3D 几何评测器：零坐标偏置 Voxel IoU（表面/闭合体素）、面积加权双向 Chamfer & F-score、Möller–Trumbore Free-Space 侵入率与存储/耗时统计。 | `OfflineReconEvaluator`、`compute_voxel_iou`、`compute_chamfer_metrics`、`compute_free_space_intrusion`、`FreeSpaceRay` |
-| [scene_graph.py](scene_graph.py) | 关键帧锚定 3D 场景图：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
-| [hierarchical_memory.py](hierarchical_memory.py) | 四层子地图检索、认知账本与 Zone 覆盖度（2,470 行）：`L0` 全局拓扑 → `L1` 房间/Zone 摘要（默认 `zone_radius_m=3.2` 球距聚类，`close_views >= 2` 标为 `inspected_closeup`，否则 `glimpsed`）→ `L2` 物体与失败黑名单（`map_revision`、`stale`、`epistemic_status=tentative\|confirmed\|refuted`、默认 `fusion_radius_m=0.75` 内抑制 `refuted_labels` 同位置重建、认知改标将 `producer` 改为 `agent_relabeled`）→ `L3` 按需关键帧 RGB；提供 `Attempt & Failure Ledger` 候选过滤与 `verify_stop_claim` 几何/生产者门控（具体拦截范围由调用方传入 `excluded_producers`）。 | `HierarchicalMemoryStore`、`ZoneCoverageMeta`、`AttemptRecord`、`StopVerificationResult`、`update_object_belief`、`record_zone_observation`、`zone_coverage_summary` |
+| [scene_graph/](scene_graph/__init__.py) | 关键帧锚定 3D 场景图子包（`models` / `topology` / `graph` / `__init__`）：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
+| [hierarchical_memory/](hierarchical_memory/__init__.py) | 四层子地图检索、认知账本与 Zone 覆盖度子包（`types` / `retrieval` / `store` / `__init__`，共 `2,573` 行）：`L0` 全局拓扑 → `L1` 房间/Zone 摘要（默认 `zone_radius_m=3.2` 球距聚类，`close_views >= 2` 标为 `inspected_closeup`，否则 `glimpsed`）→ `L2` 物体与失败黑名单（`map_revision`、`stale`、`epistemic_status=tentative\|confirmed\|refuted`、默认 `fusion_radius_m=0.75` 内抑制 `refuted_labels` 同位置重建、认知改标将 `producer` 改为 `agent_relabeled`）→ `L3` 按需关键帧 RGB；提供 `Attempt & Failure Ledger` 候选过滤与 `verify_stop_claim` 几何/生产者门控（具体拦截范围由调用方传入 `excluded_producers`）。 | `HierarchicalMemoryStore`、`ZoneCoverageMeta`、`AttemptRecord`、`StopVerificationResult`、`update_object_belief`、`record_zone_observation`、`zone_coverage_summary` |
 | [object_mesh_memory.py](object_mesh_memory.py) | 纯 LiDAR Surface Nets 物体级 3D 网格与关键帧锚定空间记忆基线（L4 纯几何下界对照）。 | `build_object_mesh_memory` |
 | [backend_adapter.py](backend_adapter.py) | 后端桥接：逐扇区净空估计（无有效点云返回 `None` 未知）；`load_rgb_index_report` 容错解析；`build_scene_graph_from_map_dir` 调用 `MapStore.iter_keyframes_from_dir` 逐帧流式构图；`sync_backend_loop_update` 显式双图原子同步。 | `estimate_keyframe_clearance_m`、`estimate_keyframe_clearance_profile`、`load_rgb_index_report`、`load_rgb_index`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` |
 | [query.py](query.py) | 只读、确定性快照过滤：`select`/`context_text`（schema `observed_scene_map_query/v1`）。 | `select`、`context_text` |
