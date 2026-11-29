@@ -26,7 +26,11 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── __init__.py          # 唯一门面：重导出核心、因果底账、混合存储、场景图与评测接口
 ├── core.py              # 点层、对象关联、修订/重投影、SE(3) 校验、快照与原子保存
 ├── causal_memory.py     # 不可变 observation_id 因果底账、SE(3) 不变过程链、推理先验与 16-bit 深度 PNG
-├── four_d_tracking.py   # 4D 物体分割与跨帧跟踪、遮挡补全、同 pose_revision 背景剥离、Slab 穿空、刚体/铰接/可选骨架
+├── four_d_tracking/     # 4D 物体分割与跨帧跟踪子包（__init__.py 门面、types.py 契约与类型、kinematics.py 几何与运动学、tracker.py FourDObjectTracker）
+│   ├── __init__.py      # 统一重导出常量、dataclass、运动学函数与 FourDObjectTracker（显式 __all__）
+│   ├── types.py         # Schema 常量、校验/几何辅助函数与 10 个核心 dataclass
+│   ├── kinematics.py    # 背景平移剥离、3D Slab 射线穿空、Kabsch SE(3)、刚体/铰接拟合与门控行人骨架
+│   └── tracker.py       # FourDObjectTracker：因果状态演化、交叉解歧与 DynamicOccupancyRecord 桥接
 ├── four_d_eval.py       # 同输入 4D 基准套件（15cm 平移防误报、穿空 vs 遮挡、交叉解歧、铰接门升格、停步行人）
 ├── four_d_memory_bridge.py # 4D 跟踪 ↔ Tree/Graph 记忆查改与 SceneDelta/DynamicOccupancy 因果桥接器
 ├── scene_delta.py       # 跨主线 SceneDeltaStream（严格区分 not_visible / observed_empty_at_old_pose / identity_swapped）与重排头
@@ -50,7 +54,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
     └── eval_smoke.py      # 离线确定性 CPU smoke 套件与 paired eval 入口
 ```
 
-24 个跟踪文件（含 `tree_graph_retrieval/` 7 个 `.py`）。
+28 个跟踪文件（16 个顶层 `.py` + `four_d_tracking/` 4 个 `.py` + `tree_graph_retrieval/` 7 个 `.py` + 本 README）。
 
 ## 逐文件职责
 
@@ -60,7 +64,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [__init__.py](__init__.py) | 唯一门面：重导出 `LayeredMap`、`Observation`、`PointMask`、`KeyframeSceneGraph`、`RgbIndexReport`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` 等。 | `from embodied_navigation.localization_mapping.semantic_mapping import KeyframeSceneGraph, ...` |
 | [core.py](core.py) | 点层与对象表：两个 frozen dataclass 与 `LayeredMap`；提供 `validate_rigid_pose` 校验有限刚体 SE(3) 矩阵。 | `Observation`、`PointMask`、`LayeredMap`、`read_snapshot`、`validate_rigid_pose` |
 | [causal_memory.py](causal_memory.py) | 唯一权威因果记忆底账：`ImmutableObservation`、`SubmapPoseRevision`、`EpisodicTrajectoryEdge`（SE(3) 刚体不变步间位移链）、`ReasoningPrior`、`AppearanceRecord`（仅按 `observation_id` 索引，严禁拼世界坐标）、`InstanceObservationLink`（迟到视觉仅归属源 `frame_id`）、严格前缀查询（零未来泄漏）及 16-bit 毫米压缩深度 PNG 编解码。 | `CausalMemoryLedger`、`ImmutableObservation`、`EpisodicTrajectoryEdge`、`ReasoningPrior`、`save_depth_16bit_png`、`load_depth_16bit_png`、`backproject_depth_16bit_to_points` |
-| [four_d_tracking.py](four_d_tracking.py) | 4D 物体分割、跨帧跟踪与因果状态演化：用 `observation_id` 桥接 `track_id` ↔ `instance_id` 并拆存 `movable_class / current_motion_evidence / last_existence_evidence`；同一 `pose_revision` 下剥离静态背景平移 $\Delta t_{\text{bg}}$；3D Slab 自由射线穿空判定 `observed_empty_at_old_pose` vs `not_visible`；交叉遮挡 `pending_ambiguity -> identity_swapped`；Kabsch SE(3) 刚体、留出验证门控的铰接旋转/滑动模型及门控可选分段行人骨架。 | `FourDObjectTracker`、`FourDObservationInput`、`FourDTrackingConfig`、`evaluate_free_ray_visibility`、`fit_articulated_model_with_heldout_gate`、`fit_person_segmented_skeleton` |
+| [four_d_tracking/](four_d_tracking/__init__.py) | 4D 物体分割、跨帧跟踪与因果状态演化包（`types.py`、`kinematics.py`、`tracker.py`、`__init__.py`）：用 `observation_id` 桥接 `track_id` ↔ `instance_id` 并拆存 `movable_class / current_motion_evidence / last_existence_evidence`；同一 `pose_revision` 下剥离静态背景平移 $\Delta t_{\text{bg}}$；3D Slab 自由射线穿空判定 `observed_empty_at_old_pose` vs `not_visible`；交叉遮挡 `pending_ambiguity -> identity_swapped`；Kabsch SE(3) 刚体、留出验证门控的铰接旋转/滑动模型及门控可选分段行人骨架。 | `FourDObjectTracker`、`FourDObservationInput`、`FourDTrackingConfig`、`evaluate_free_ray_visibility`、`fit_articulated_model_with_heldout_gate`、`fit_person_segmented_skeleton` |
 | [four_d_eval.py](four_d_eval.py) | 同输入 4D 评测基准套件：对比 `naive_static_memory` 与 `causal_4d_tracking` 在 5 大场景（15 cm 回环平推防误报、家具搬移穿空 vs 遮挡保活、交叉遮挡解歧、铰接门升格 vs 静止半开门拒绝、停步行人防融墙与遮挡 ID 连续）的指标与 MOT/IDF1。 | `run_4d_benchmark_suite`、`eval_loop_shift_15cm`、`eval_moved_and_occluded`、`eval_crossing_ambiguity_swap`、`eval_articulated_door_vs_static`、`eval_stopped_pedestrian_and_occlusion` |
 | [four_d_memory_bridge.py](four_d_memory_bridge.py) | 4D 跟踪 ↔ Tree/Graph 记忆因果桥接器：将 `observed_empty_at_old_pose`、搬移、`identity_swapped`、`present_measured` 与回环修正同步刷新 `TreeGraphRetriever` 并发射因果对齐 `SceneDelta`（`not_visible`/`pending_ambiguity` 零误删）；并提供 `export_dynamic_occupancy_dicts` 严格按 `as_of_ns` 导出分支 6/7 动态占据契约。 | `FourDMemoryBridge`、`export_dynamic_occupancy_dicts`、`FOUR_D_MEMORY_BRIDGE_SCHEMA` |
 | [scene_delta.py](scene_delta.py) | 轻量跨主线 `SceneDeltaStream` 与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、同屋硬负例评测与因果前缀 `poll_causal`）。 | `SceneDelta`、`SceneDeltaStream`、`InstanceRerankerHead` |
