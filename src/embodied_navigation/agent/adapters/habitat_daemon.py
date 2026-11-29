@@ -366,6 +366,20 @@ class HabitatWorldDaemon:
                 published_ns=ts_ns,
                 source="habitat_world",
             )
+        obs_metadata: dict[str, Any] = {
+            "depth_encoding": depth_meta["encoding"],
+            "width": depth_meta["width"],
+            "height": depth_meta["height"],
+            "valid_depth_pixels": depth_meta["valid_pixels"],
+        }
+        reg_meta = self.region_memory.regions.get(submap_id)
+        if reg_meta is None and self.current_zone_id:
+            reg_meta = self.region_memory.regions.get(str(self.current_zone_id))
+        if reg_meta is not None:
+            if reg_meta.primary_label not in ("", "open_area", "unknown"):
+                obs_metadata["room_label"] = str(reg_meta.primary_label)
+            if getattr(reg_meta, "floor_id", ""):
+                obs_metadata["floor_label"] = str(reg_meta.floor_id)
         obs_rec = ImmutableObservation(
             observation_id=kf_id,
             timestamp_ns=ts_ns,
@@ -379,12 +393,7 @@ class HabitatWorldDaemon:
             lighting_anchor="habitat_static",
             T_submap_obs=T_world_body,
             action_epoch=self.action_epoch,
-            metadata={
-                "depth_encoding": depth_meta["encoding"],
-                "width": depth_meta["width"],
-                "height": depth_meta["height"],
-                "valid_depth_pixels": depth_meta["valid_pixels"],
-            },
+            metadata=obs_metadata,
         )
         self.causal_ledger.record_observation(obs_rec)
         if self._last_ledger_kf_id is not None and self._last_ledger_T is not None:

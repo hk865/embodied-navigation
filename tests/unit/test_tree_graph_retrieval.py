@@ -1332,6 +1332,168 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         self.assertGreaterEqual(table_deltas[0].learned_ns, 700)
         self.assertEqual(table_deltas[0].pose_revision, 1)
 
+    def test_cross_view_appearance_top_k_cap_and_causal_monotonicity(self) -> None:
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s0", 0, _se3_translation(0.0, 0.0, 0.0), published_ns=0)
+        for k in range(24):
+            oid = f"o_{k:02d}"
+            ts = 100 * (k + 1)
+            ledger.record_observation(ImmutableObservation(oid, ts, str(k), "s0"))
+            ledger.attach_appearance_embedding(
+                oid,
+                str(k),
+                "siglip_v1",
+                (1.0, 0.002 * float(k), 0.0),
+                produced_ns=ts,
+            )
+
+        r = TreeGraphRetriever()
+        r.sync_from_sources(ledger, as_of_ns=1200)
+        edges_mid = {
+            e.edge_id
+            for e in r.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
+            if r.graph.is_edge_valid_at(e, as_of_ns=1200)
+        }
+        self.assertLessEqual(len(edges_mid), 12 * 5)
+        self.assertGreater(len(edges_mid), 0)
+
+        r.sync_from_sources(ledger, as_of_ns=2400)
+        edges_full_undirected = {
+            e.edge_id for e in r.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
+        }
+        # Uncapped complete graph on 24 obs has 24*23//2 = 276 undirected edges; top-5 <= 24*5 = 120
+        self.assertLessEqual(len(edges_full_undirected), 24 * 5)
+        edges_retro_mid = {
+            e.edge_id
+            for e in r.graph.get_edges(EDGE_APPEARANCE_CROSS_VIEW)
+            if r.graph.is_edge_valid_at(e, as_of_ns=1200)
+        }
+        self.assertTrue(edges_mid.issubset(edges_retro_mid))
+
+    def test_inst_and_geom_namespace_isolation_prevents_overwrite(self) -> None:
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s0", 0, _se3_translation(0.0, 0.0, 0.0), published_ns=0)
+        ledger.record_observation(ImmutableObservation("obs_0", 100, "1", "s0"))
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "lnk_obj1",
+                "obj_0001",
+                "obs_0",
+                "1",
+                100,
+                110,
+                (1.0, 0.0, 0.0),
+                (0.5, 0.5, 0.8),
+                "chair",
+                0.95,
+                "siglip_v1",
+            )
+        )
+        store = HybridSceneStore(
+            objects=[
+                HybridObjectRecord(
+                    object_id="obj_0001",
+                    geometric_category="desk_or_table",
+                    submap_id="s0",
+                    anchor_observation_id="obs_0",
+                    mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                    mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                    mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                    center_anchor_xyz=(8.0, 0.0, 0.0),
+                    center_world_xyz=(8.0, 0.0, 0.0),
+                    obb_extent_lwh_m=(1.2, 0.8, 0.75),
+                    obb_yaw_anchor_rad=0.0,
+                    height_above_floor_m=0.75,
+                    point_count=30,
+                    semantic_label="desk",
+                ),
+                HybridObjectRecord(
+                    object_id="geom_0001",
+                    geometric_category="desk_or_table",
+                    submap_id="s0",
+                    anchor_observation_id="obs_0",
+                    mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                    mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                    mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                    center_anchor_xyz=(5.0, 2.0, 0.0),
+                    center_world_xyz=(5.0, 2.0, 0.0),
+                    obb_extent_lwh_m=(1.0, 0.7, 0.7),
+                    obb_yaw_anchor_rad=0.0,
+                    height_above_floor_m=0.7,
+                    point_count=25,
+                    semantic_label="table",
+                ),
+            ]
+        )
+        r = TreeGraphRetriever()
+        r.sync_from_sources(ledger, hybrid_store=store, as_of_ns=200, pose_revision=0)
+        self.assertIn("inst:obj_0001", r.graph._nodes)
+        self.assertIn("geom:obj_0001", r.graph._nodes)
+        self.assertIn("geom:geom_0001", r.graph._nodes)
+
+        ledger.publish_submap_pose("s0", 1, _se3_translation(3.0, 0.0, 0.0), published_ns=500)
+        r.sync_from_sources(ledger, hybrid_store=store, as_of_ns=600, pose_revision=1)
+
+        retro_inst, _ = r.graph.resolve_node_world_xyz(
+            r.graph._nodes["inst:obj_0001"], as_of_ns=200, pose_revision=0
+        )
+        retro_geom, _ = r.graph.resolve_node_world_xyz(
+            r.graph._nodes["geom:obj_0001"], as_of_ns=200, pose_revision=0
+        )
+        rev1_inst, _ = r.graph.resolve_node_world_xyz(
+            r.graph._nodes["inst:obj_0001"], as_of_ns=600, pose_revision=1
+        )
+        np.testing.assert_allclose(retro_inst, (1.0, 0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(retro_geom, (8.0, 0.0, 0.0), atol=1e-6)
+        np.testing.assert_allclose(rev1_inst, (4.0, 0.0, 0.0), atol=1e-6)
+
+    def test_room_hypothesis_prior_links_tree_causally_without_future_leakage(self) -> None:
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s_early", 0, _se3_translation(0.0, 0.0, 0.0), published_ns=0)
+        ledger.publish_submap_pose("s_target", 0, _se3_translation(5.0, 0.0, 0.0), published_ns=0)
+        ledger.record_observation(
+            ImmutableObservation("obs_early", 100, "1", "s_early", metadata={"room_label": "bedroom"})
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_early", "bed_lamp", "obs_early", "1", 100, 110, (0.5, 0.0, 0.5), (0.3, 0.3, 0.4), "lamp", 0.9, "siglip_v1"
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation("obs_target", 150, "2", "s_target", metadata={})
+        )
+        ledger.attach_instance_observation(
+            InstanceObservationLink(
+                "l_target", "bedroom_mug", "obs_target", "2", 150, 160, (0.4, 0.0, 0.4), (0.2, 0.2, 0.2), "mug", 0.9, "siglip_v1"
+            )
+        )
+        ledger.record_reasoning_prior(
+            ReasoningPrior(
+                prior_id="rp_bed",
+                submap_id="s_target",
+                observation_id="obs_target",
+                prior_kind="room_hypothesis",
+                label="bedroom",
+                score=0.92,
+                rationale="visual classifier",
+                timestamp_ns=150,
+                learned_ns=500,
+            )
+        )
+
+        r = TreeGraphRetriever()
+        r.sync_from_sources(ledger, as_of_ns=1000)
+
+        pre_prune = r.tree.prune_candidates("mug", region_hints=("bedroom",), as_of_ns=200)
+        self.assertFalse(pre_prune.fallback_triggered)
+        self.assertIn("inst:bed_lamp", pre_prune.leaf_ids)
+        self.assertNotIn("inst:bedroom_mug", pre_prune.leaf_ids)
+
+        post_prune = r.tree.prune_candidates("mug", region_hints=("bedroom",), as_of_ns=600)
+        self.assertFalse(post_prune.fallback_triggered)
+        self.assertIn("room:bedroom", post_prune.matched_branch_ids)
+        self.assertIn("inst:bedroom_mug", post_prune.leaf_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

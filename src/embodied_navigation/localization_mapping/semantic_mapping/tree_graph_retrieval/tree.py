@@ -52,6 +52,8 @@ class HierarchicalMemoryTree:
     def __init__(self) -> None:
         self._nodes: dict[str, TreeNode] = {}
         self._by_level: dict[str, set[str]] = {lvl: set() for lvl in TREE_LEVELS}
+        self._edge_created_ns: dict[tuple[str, str], int] = {}
+        self._edge_stale_ns: dict[tuple[str, str], int] = {}
 
     @property
     def node_count(self) -> int:
@@ -105,7 +107,13 @@ class HierarchicalMemoryTree:
             self.link_parent(child_id=node_id, parent_id=pid)
         return node
 
-    def link_parent(self, *, child_id: str, parent_id: str) -> None:
+    def link_parent(
+        self,
+        *,
+        child_id: str,
+        parent_id: str,
+        created_ns: int | None = None,
+    ) -> None:
         """Links ``parent_id -> child_id`` allowing multiple parents per node."""
         if child_id == parent_id:
             raise ValueError("Self-loop parent link is not allowed in tree")
@@ -113,8 +121,44 @@ class HierarchicalMemoryTree:
         parent = self._nodes.get(parent_id)
         if child is None or parent is None:
             raise KeyError(f"Missing node for tree link {parent_id!r} -> {child_id!r}")
+        key = (parent_id, child_id)
+        already_linked = parent_id in child.parent_ids
         child.parent_ids.add(parent_id)
         parent.child_ids.add(child_id)
+        if created_ns is not None:
+            ts_val = int(created_ns)
+            if not already_linked:
+                self._edge_created_ns[key] = ts_val
+            elif key in self._edge_created_ns:
+                self._edge_created_ns[key] = min(self._edge_created_ns[key], ts_val)
+
+    def mark_link_stale(
+        self,
+        *,
+        parent_id: str,
+        child_id: str,
+        stale_since_ns: int,
+    ) -> None:
+        """Marks a prior-created parent link stale from ``stale_since_ns`` onward."""
+        key = (parent_id, child_id)
+        prev = self._edge_stale_ns.get(key)
+        ts_val = int(stale_since_ns)
+        self._edge_stale_ns[key] = ts_val if prev is None else min(prev, ts_val)
+
+    def _is_link_valid_at(
+        self, parent_id: str, child_id: str, as_of_ns: int | None
+    ) -> bool:
+        key = (parent_id, child_id)
+        created = self._edge_created_ns.get(key)
+        stale_ns = self._edge_stale_ns.get(key)
+        if as_of_ns is None:
+            return stale_ns is None
+        t = int(as_of_ns)
+        if created is not None and created > t:
+            return False
+        if stale_ns is not None and t >= stale_ns:
+            return False
+        return True
 
     def parents_of(self, node_id: str) -> tuple[str, ...]:
         node = self._nodes.get(node_id)
@@ -142,7 +186,7 @@ class HierarchicalMemoryTree:
                 leaves.add(nid)
             else:
                 for cid in node.child_ids:
-                    if cid not in visited:
+                    if cid not in visited and self._is_link_valid_at(nid, cid, as_of_ns):
                         queue.append(cid)
         return leaves
 
@@ -244,8 +288,10 @@ class HierarchicalMemoryTree:
                     candidate_mid_ids.add(nid)
                 for cid in node.child_ids:
                     cnode = self._nodes.get(cid)
-                    if cnode is not None and (
-                        as_of_ns is None or cnode.created_ns <= int(as_of_ns)
+                    if (
+                        cnode is not None
+                        and self._is_link_valid_at(nid, cid, as_of_ns)
+                        and (as_of_ns is None or cnode.created_ns <= int(as_of_ns))
                     ):
                         q_bfs.append(cid)
         else:

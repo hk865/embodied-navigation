@@ -468,7 +468,7 @@ class EpisodicTrajectoryEdge:
             "delta_x_m": round(self.delta_x_m, 6),
             "delta_y_m": round(self.delta_y_m, 6),
             "delta_z_m": round(self.delta_z_m, 6),
-            "delta_yaw_rad": round(self.delta_yaw_rad, 6),
+            "delta_yaw_rad": float(self.delta_yaw_rad),
             "delta_T": self.delta_T.tolist(),
             "submap_id": self.submap_id,
         }
