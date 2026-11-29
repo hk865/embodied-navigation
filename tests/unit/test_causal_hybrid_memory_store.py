@@ -867,6 +867,23 @@ class TestHybridStoreAndOcclusionEval(unittest.TestCase):
         )
         self.assertEqual(gate_zero["occluded_false_keep_rel_drop"], 0.0)
 
+    def test_hybrid_store_geometric_clusters_use_geom_prefix(self) -> None:
+        pts, obs_ids, submap_ids, poses = self._build_synthetic_room_cloud()
+        store = HybridSceneStore.build_from_point_observations(
+            points_world=pts,
+            observation_ids=obs_ids,
+            submap_ids=submap_ids,
+            obs_poses_world=poses,
+            pose_revision=0,
+        )
+        self.assertGreaterEqual(len(store.objects), 1)
+        for obj in store.objects:
+            self.assertTrue(
+                obj.object_id.startswith("geom_"),
+                f"Expected geom_ prefix on HybridSceneStore object, got {obj.object_id!r}",
+            )
+            self.assertFalse(obj.object_id.startswith("obj_"))
+
 
 if __name__ == "__main__":
     unittest.main()
