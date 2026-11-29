@@ -30,20 +30,27 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── four_d_eval.py       # 同输入 4D 基准套件（15cm 平移防误报、穿空 vs 遮挡、交叉解歧、铰接门升格、停步行人）
 ├── four_d_memory_bridge.py # 4D 跟踪 ↔ Tree/Graph 记忆查改与 SceneDelta/DynamicOccupancy 因果桥接器
 ├── scene_delta.py       # 跨主线 SceneDeltaStream（严格区分 not_visible / observed_empty_at_old_pose / identity_swapped）与重排头
-├── tree_graph_retrieval.py # 层次树检索 + 四类边时空过程图 + AppearanceMatrixIndex + SubmapLocalVoxelIndex
 ├── hybrid_store.py      # 大平面 Mesh 压缩 + 细部点云残差 + 支撑面/骨架元信息 + 首交射线查询
 ├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
-├── scene_graph.py         # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
+├── scene_graph.py       # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
 ├── hierarchical_memory.py # L0–L3 四层子地图检索、Attempt & Failure Ledger 黑名单与前置 STOP 校验
 ├── object_mesh_memory.py  # 纯 LiDAR Surface Nets 物体网格下界基线（L4 几何对照）
 ├── region_memory.py     # 几何连通 + 语义全局区域划分与事件驱动摘要归档
 ├── texture_keyframe_selector.py # 表面可见度增量纹理关键帧准入与延迟 Set-Cover 剪枝
 ├── backend_adapter.py     # MapStore 流式/内存构图、RGB 索引容错解析、净空估计与原子双图同步
 ├── query.py               # 只读确定性点层快照过滤与结构化上下文
-└── scheduler.py           # 传感器时钟上的语义准入
+├── scheduler.py           # 传感器时钟上的语义准入
+└── tree_graph_retrieval/  # 分层树 + 4 边时空图检索子包（保持原导入路径与门面 __all__）
+    ├── __init__.py        # 子包门面：重导出全部 21 个公开符号
+    ├── _common.py         # 边类型/树层级常量与几何/文本辅助函数
+    ├── indices.py         # AppearanceMatrixIndex（O(Nd) 精确外观矩阵）与 SubmapLocalVoxelIndex
+    ├── tree.py            # HierarchicalMemoryTree（多父节点 + 全局永不失败回退）
+    ├── graph.py           # SpatioTemporalMemoryGraph（4 类显式边 + 有界 h-hop 扩散）
+    ├── retriever.py       # TreeGraphRetriever 统一检索、重排与 SceneDelta 发射
+    └── eval_smoke.py      # 离线确定性 CPU smoke 套件与 paired eval 入口
 ```
 
-19 个跟踪文件（18 个 `.py` + 本 README）。
+24 个跟踪文件（含 `tree_graph_retrieval/` 7 个 `.py`）。
 
 ## 逐文件职责
 
@@ -57,7 +64,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [four_d_eval.py](four_d_eval.py) | 同输入 4D 评测基准套件：对比 `naive_static_memory` 与 `causal_4d_tracking` 在 5 大场景（15 cm 回环平推防误报、家具搬移穿空 vs 遮挡保活、交叉遮挡解歧、铰接门升格 vs 静止半开门拒绝、停步行人防融墙与遮挡 ID 连续）的指标与 MOT/IDF1。 | `run_4d_benchmark_suite`、`eval_loop_shift_15cm`、`eval_moved_and_occluded`、`eval_crossing_ambiguity_swap`、`eval_articulated_door_vs_static`、`eval_stopped_pedestrian_and_occlusion` |
 | [four_d_memory_bridge.py](four_d_memory_bridge.py) | 4D 跟踪 ↔ Tree/Graph 记忆因果桥接器：将 `observed_empty_at_old_pose`、搬移、`identity_swapped`、`present_measured` 与回环修正同步刷新 `TreeGraphRetriever` 并发射因果对齐 `SceneDelta`（`not_visible`/`pending_ambiguity` 零误删）；并提供 `export_dynamic_occupancy_dicts` 严格按 `as_of_ns` 导出分支 6/7 动态占据契约。 | `FourDMemoryBridge`、`export_dynamic_occupancy_dicts`、`FOUR_D_MEMORY_BRIDGE_SCHEMA` |
 | [scene_delta.py](scene_delta.py) | 轻量跨主线 `SceneDeltaStream` 与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、同屋硬负例评测与因果前缀 `poll_causal`）。 | `SceneDelta`、`SceneDeltaStream`、`InstanceRerankerHead` |
-| [tree_graph_retrieval.py](tree_graph_retrieval.py) | 层次记忆树 + 四类边时空过程图检索、`AppearanceMatrixIndex`（按 `observation_id` 索引、回环零重算）与 `SubmapLocalVoxelIndex`。 | `TreeGraphRetriever`、`HierarchicalMemoryTree`、`SpatioTemporalMemoryGraph`、`AppearanceMatrixIndex` |
+| [tree_graph_retrieval/](tree_graph_retrieval/__init__.py) | 分层树 + 4 边时空图检索子包（按 `_common` / `indices` / `tree` / `graph` / `retriever` / `eval_smoke` 单向 DAG 拆分，支持回环零重算）。 | `AppearanceMatrixIndex`、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`、`SpatioTemporalMemoryGraph`、`TreeGraphRetriever`、`run_tree_graph_eval` |
 | [hybrid_store.py](hybrid_store.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，支持回环 O(1) 刚性重投影与向量化 Möller–Trumbore 首交查询。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
 | [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
 | [scene_graph.py](scene_graph.py) | 关键帧锚定 3D 场景图：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
@@ -93,7 +100,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
   - `causal_memory.py`：`CausalMemoryLedger` 统一不可变 `observation_id` 底账、`EpisodicTrajectoryEdge`（SE(3) 刚体不变过程链）、`ReasoningPrior`（推理先验）与版本化 `(submap_id, pose_revision)` 位姿修订。
   - `hybrid_store.py`：`HybridSceneStore` 大平面 Mesh 压缩 + 细部点云残差 + 关键帧锚定 + 骨架/支撑平面元信息与回环同步重投影。
   - `occlusion_eval.py` / `scripts/eval_mesh_occlusion_rerank.py`：局部 Mesh 首交遮挡过滤 vs 深度重投影/体素射线离线对比评测。
-  - `tree_graph_retrieval.py` / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
+  - `tree_graph_retrieval/`（`_common.py` / `indices.py` / `tree.py` / `graph.py` / `retriever.py` / `eval_smoke.py`） / `scripts/eval_memory_tree_graph.py`：`AppearanceMatrixIndex`（严格 `observation_id` 索引、O(Nd) 精确矩阵乘、回环零外观重算）、`SubmapLocalVoxelIndex`、`HierarchicalMemoryTree`（多父节点 + 全局永不失败回退）与 `SpatioTemporalMemoryGraph`（4 类显式边 + 有界 `h`-hop 扩散 + 严格因果前缀零未来泄漏）。
   - `scene_delta.py`：轻量跨主线 `SceneDeltaStream`（`place_discovered` / `target_candidate` / `target_stale`，严格区分 `not_visible` / `observed_empty_at_old_pose` / `identity_swapped`）与纯 CPU `InstanceRerankerHead`（支持 pairwise 逻辑回归拟合、权重读写及同房间硬负例 / persistent-vs-cleared 配对评测）。
 - **4D 物体分割与跟踪离线烟雾评测 CLI**：`PYTHONPATH=src python3 -B scripts/eval_4d_object_tracking.py --smoke`。
 - **全栈 4D 具身闭环离线烟雾评测 CLI**：`PYTHONPATH=src python3 -B scripts/eval_4d_embodied_loop.py --smoke`。
