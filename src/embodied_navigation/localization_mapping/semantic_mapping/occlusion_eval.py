@@ -520,10 +520,12 @@ def check_adr0005_mesh_occlusion_gate(
     strongest_cheap = max(cheap_candidates, key=lambda m: (m.visible_top1, -m.occluded_false_keep_rate))
 
     top1_gain_pp = (c.visible_top1 - strongest_cheap.visible_top1) * 100.0
-    occ_rel_drop = (
-        (strongest_cheap.occluded_false_keep_rate - c.occluded_false_keep_rate)
-        / max(strongest_cheap.occluded_false_keep_rate, 1e-9)
-    )
+    if strongest_cheap.occluded_false_keep_rate <= 1e-9:
+        occ_rel_drop = 0.0 if c.occluded_false_keep_rate <= 1e-9 else -1.0
+    else:
+        occ_rel_drop = (
+            strongest_cheap.occluded_false_keep_rate - c.occluded_false_keep_rate
+        ) / strongest_cheap.occluded_false_keep_rate
     vis_kill_delta_pp = (c.visible_false_kill_rate - strongest_cheap.visible_false_kill_rate) * 100.0
 
     passed = bool(
