@@ -32,6 +32,10 @@ from .types import (
     _tokenize,
     _tokenize_list,
     _xy_dist,
+    label_match_score,
+    label_strict_match,
+    tokenize,
+    tokenize_list,
 )
 
 __all__ = [
@@ -56,4 +60,8 @@ __all__ = [
     "_tokenize",
     "_tokenize_list",
     "_xy_dist",
+    "label_match_score",
+    "label_strict_match",
+    "tokenize",
+    "tokenize_list",
 ]

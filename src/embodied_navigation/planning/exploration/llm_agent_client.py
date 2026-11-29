@@ -27,19 +27,32 @@ from embodied_navigation.common.llm_config import (
     LlmClientConfig,
     MAX_IMAGE_UPLOAD_BYTES,
     PROVIDER_PRESETS,
-    _detect_image_mime,
-    _encode_image_part,
-    _finite_float,
-    _parse_kv_line,
-    _read_key_file,
-    _read_opencode_auth_key,
-    _read_validated_image_bytes,
-    _redact_sensitive,
-    _redact_url,
-    _resolve_preset_api_key,
-    _strip_matching_quotes,
+    detect_image_mime,
+    encode_image_part,
+    finite_float,
+    parse_kv_line,
+    read_key_file,
+    read_opencode_auth_key,
+    read_validated_image_bytes,
+    redact_sensitive,
+    redact_url,
+    resolve_preset_api_key,
+    strip_matching_quotes,
     validate_image_path,
 )
+
+# Preserve backward-compatible private module attributes without cross-package _ imports.
+_detect_image_mime = detect_image_mime
+_encode_image_part = encode_image_part
+_finite_float = finite_float
+_parse_kv_line = parse_kv_line
+_read_key_file = read_key_file
+_read_opencode_auth_key = read_opencode_auth_key
+_read_validated_image_bytes = read_validated_image_bytes
+_redact_sensitive = redact_sensitive
+_redact_url = redact_url
+_resolve_preset_api_key = resolve_preset_api_key
+_strip_matching_quotes = strip_matching_quotes
 
 VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "STOP", "SPIN")
 
