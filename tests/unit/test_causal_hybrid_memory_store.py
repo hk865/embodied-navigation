@@ -884,6 +884,70 @@ class TestHybridStoreAndOcclusionEval(unittest.TestCase):
             )
             self.assertFalse(obj.object_id.startswith("obj_"))
 
+    def test_ledger_bit_exact_roundtrip_high_dim_vector_and_yaw(self) -> None:
+        from embodied_navigation.localization_mapping.semantic_mapping.causal_memory import (
+            EpisodicTrajectoryEdge,
+        )
+
+        ledger = CausalMemoryLedger()
+        ledger.publish_submap_pose("s0", 0, _se3((0.0, 0.0, 0.0)), published_ns=0)
+        ledger.record_observation(
+            ImmutableObservation(
+                observation_id="obs_0",
+                timestamp_ns=100,
+                frame_id="f0",
+                submap_id="s0",
+                T_submap_obs=_se3((0.0, 0.0, 0.0)),
+            )
+        )
+        ledger.record_observation(
+            ImmutableObservation(
+                observation_id="obs_1",
+                timestamp_ns=200,
+                frame_id="f1",
+                submap_id="s0",
+                T_submap_obs=_se3((1.0, 0.0, 0.0)),
+            )
+        )
+        exact_yaw = -0.04094549743997589
+        delta_T = _se3((1.0, 0.0, 0.0))
+        ledger.append_trajectory_step(
+            EpisodicTrajectoryEdge(
+                edge_id="edge:obs_0->obs_1",
+                from_observation_id="obs_0",
+                to_observation_id="obs_1",
+                visit_order=1,
+                timestamp_ns=200,
+                dt_ns=100,
+                delta_x_m=1.0,
+                delta_y_m=0.0,
+                delta_z_m=0.0,
+                delta_yaw_rad=exact_yaw,
+                delta_T=delta_T,
+                submap_id="s0",
+            )
+        )
+        rng = np.random.default_rng(7)
+        raw_vec = rng.normal(size=768).tolist()
+        ledger.attach_appearance_embedding(
+            "obs_0",
+            "f0",
+            "siglip-base-patch16-224",
+            raw_vec,
+            produced_ns=100,
+            crop_id="det_00001",
+            source_label="chair",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ledger.json"
+            ledger.save(path)
+            reloaded = CausalMemoryLedger.load(path)
+            self.assertEqual(ledger.to_dict(), reloaded.to_dict())
+            self.assertEqual(
+                reloaded._appearance_index["obs_0::det_00001"].crop_id,
+                "det_00001",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
