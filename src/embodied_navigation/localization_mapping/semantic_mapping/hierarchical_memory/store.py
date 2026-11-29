@@ -1,0 +1,984 @@
+"""Versioned L0-L3 spatial memory and failure ledger store."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+
+from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.localization_mapping.semantic_mapping.scene_graph import (
+    KeyframeSceneGraph,
+    ObjectNode,
+)
+
+from .retrieval import _HierarchicalRetrievalMixin
+from .types import (
+    MEMORY_SCHEMA,
+    AttemptRecord,
+    KeyframeRichMeta,
+    ObjectEvidenceMeta,
+    ZoneCoverageMeta,
+    _finite_xyz,
+    _label_match_score,
+    _label_strict_match,
+    _normalize_embedding,
+    _tokenize_list,
+    _xy_dist,
+)
+
+
+class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
+    """Versioned L0-L3 spatial memory and failure ledger over KeyframeSceneGraph."""
+
+    def __init__(
+        self,
+        graph: KeyframeSceneGraph,
+        *,
+        map_revision: int = 0,
+        default_blacklist_radius_m: float = 0.65,
+        default_stop_radius_m: float = 1.5,
+        same_floor_dz_m: float = 1.0,
+        map_id: str | None = None,
+    ) -> None:
+        if default_blacklist_radius_m <= 0.0:
+            raise ValueError("default_blacklist_radius_m must be positive")
+        if default_stop_radius_m <= 0.0:
+            raise ValueError("default_stop_radius_m must be positive")
+        if same_floor_dz_m <= 0.0:
+            raise ValueError("same_floor_dz_m must be positive")
+
+        self.graph = graph
+        self.map_revision = int(map_revision)
+        self.default_blacklist_radius_m = float(default_blacklist_radius_m)
+        self.default_stop_radius_m = float(default_stop_radius_m)
+        self.same_floor_dz_m = float(same_floor_dz_m)
+        self.map_id = map_id
+
+        self._attempts: list[AttemptRecord] = []
+        self._object_meta: dict[str, ObjectEvidenceMeta] = {}
+        self._keyframe_meta: dict[str, KeyframeRichMeta] = {}
+        self._zone_meta: dict[str, ZoneCoverageMeta] = {}
+        self._room_visits: dict[str, int] = {}
+        self._repeat_failure_attempts = 0
+        self._premature_stop_rejects = 0
+        self._stale_belief_rejects = 0
+        self._next_step_seq = 1
+        self._next_object_seq = 1
+        self._next_attempt_seq = 1
+        self._next_zone_seq = 1
+
+        for obj_id, obj in self.graph.objects.items():
+            self._object_meta[obj_id] = ObjectEvidenceMeta(
+                object_id=obj_id,
+                map_revision=self.map_revision,
+                producer=obj.producer,
+                recorded_world_xyz=tuple(float(v) for v in obj.world_center_xyz),
+                last_observed_keyframe_id=obj.anchor_keyframe_id,
+            )
+
+    def allocate_step_seq(self) -> int:
+        seq = self._next_step_seq
+        self._next_step_seq += 1
+        return seq
+
+    def allocate_object_seq(self) -> int:
+        seq = self._next_object_seq
+        self._next_object_seq += 1
+        return seq
+
+    def clear_episode_attempts(self) -> None:
+        """Reset transient per-episode attempts when reusing a prior map in a new episode."""
+        self._attempts.clear()
+        self._room_visits.clear()
+        self._repeat_failure_attempts = 0
+        self._premature_stop_rejects = 0
+        self._stale_belief_rejects = 0
+
+    def annotate_keyframe(
+        self,
+        keyframe_id: str,
+        *,
+        room_type: str = "",
+        scene_description: str = "",
+        surfaces: Sequence[str] | None = None,
+        embedding: Sequence[float] | None = None,
+        wall_s: float | None = None,
+    ) -> KeyframeRichMeta:
+        """Attach or update rich scene/surface descriptions and visual embedding on a keyframe.
+
+        Passing ``surfaces=None`` preserves existing surfaces; passing an explicit
+        sequence replaces them so callers can correct stale surface lists.
+        """
+        kf_id = str(keyframe_id).strip()
+        prev = self._keyframe_meta.get(kf_id)
+        new_room = str(room_type or "").strip()[:80]
+        new_desc = str(scene_description or "").strip()[:280]
+        if surfaces is None:
+            resolved_surfaces = prev.surfaces if prev else ()
+        else:
+            resolved_surfaces = tuple(
+                dict.fromkeys(str(s).strip() for s in surfaces if str(s).strip())
+            )[:10]
+        new_emb = _normalize_embedding(embedding)
+        meta = KeyframeRichMeta(
+            keyframe_id=kf_id,
+            room_type=(new_room or (prev.room_type if prev else "")),
+            scene_description=(new_desc or (prev.scene_description if prev else "")),
+            surfaces=resolved_surfaces,
+            embedding=(new_emb if new_emb is not None else (prev.embedding if prev else None)),
+            map_revision=self.map_revision,
+            observed_wall_s=(time.time() if wall_s is None else float(wall_s)),
+        )
+        self._keyframe_meta[kf_id] = meta
+        return meta
+
+    def add_object(
+        self,
+        object_id: str,
+        label: str,
+        keyframe_id: str,
+        local_xyz: Sequence[float],
+        *,
+        local_extent_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+        confidence: float = 1.0,
+        producer: str = "hierarchical_memory",
+        room_id: str | None = None,
+        wall_s: float | None = None,
+        range_source: str = "memory_anchor",
+        evidence_frame: str | None = None,
+        evidence_stamp_s: float | None = None,
+        description: str = "",
+        attributes: Sequence[str] = (),
+        spatial_context: str = "",
+        embedding: Sequence[float] | None = None,
+    ) -> ObjectNode:
+        """Register an object in the underlying scene graph with version & rich metadata."""
+        node = self.graph.add_object(
+            label=label,
+            anchor_keyframe_id=keyframe_id,
+            local_center_xyz=local_xyz,
+            local_extent_xyz=local_extent_xyz,
+            object_id=object_id,
+            confidence=confidence,
+            producer=producer,
+            room_id=room_id,
+        )
+        clean_attrs = tuple(
+            dict.fromkeys(str(a).strip() for a in attributes if str(a).strip())
+        )
+        local_t = _finite_xyz(local_xyz, "local_xyz")
+        world_t = tuple(float(v) for v in node.world_center_xyz)
+        self._object_meta[node.object_id] = ObjectEvidenceMeta(
+            object_id=node.object_id,
+            map_revision=self.map_revision,
+            observed_wall_s=(time.time() if wall_s is None else float(wall_s)),
+            confidence=float(confidence),
+            stale=False,
+            stale_reason="",
+            producer=str(producer),
+            range_source=str(range_source),
+            evidence_frame=evidence_frame,
+            evidence_stamp_s=(None if evidence_stamp_s is None else float(evidence_stamp_s)),
+            recorded_world_xyz=world_t,
+            description=str(description or "").strip()[:220],
+            attributes=clean_attrs[:8],
+            spatial_context=str(spatial_context or "").strip()[:140],
+            embedding=_normalize_embedding(embedding),
+            observation_count=1,
+            last_observed_keyframe_id=keyframe_id,
+            last_verified_label=str(label).strip(),
+            last_verified_world_xyz=world_t,
+            keyframe_local_obs={keyframe_id: local_t},
+        )
+        return node
+
+    def add_or_fuse_object(
+        self,
+        label: str,
+        keyframe_id: str,
+        local_xyz: Sequence[float],
+        *,
+        object_id: str | None = None,
+        local_extent_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+        confidence: float = 1.0,
+        producer: str = "hierarchical_memory",
+        room_id: str | None = None,
+        wall_s: float | None = None,
+        range_source: str = "memory_anchor",
+        evidence_frame: str | None = None,
+        evidence_stamp_s: float | None = None,
+        description: str = "",
+        attributes: Sequence[str] = (),
+        spatial_context: str = "",
+        embedding: Sequence[float] | None = None,
+        fusion_radius_m: float = 0.75,
+        unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
+    ) -> tuple[ObjectNode, bool]:
+        """Insert a new 3D object or fuse into a matching nearby instance.
+
+        Returns ``(node, fused_into_existing)``. Multi-view fusion prevents duplicate
+        fragmentation and tracks ``observation_count`` and ``last_observed_keyframe_id``.
+        """
+        kf_pose = self.graph.keyframe_poses.get(keyframe_id)
+        if kf_pose is None:
+            raise ValueError(f"unknown keyframe_id for fusion: {keyframe_id!r}")
+        local_arr = np.asarray(_finite_xyz(local_xyz, "local_xyz"), dtype=np.float64)
+        world_new = (kf_pose @ np.array([local_arr[0], local_arr[1], local_arr[2], 1.0]))[:3]
+        unverified_set = {str(p).strip() for p in unverified_producers if str(p).strip()}
+        new_verified = str(producer) not in unverified_set
+
+        best_match: ObjectNode | None = None
+        best_dist = float("inf")
+        for existing in self.graph.objects.values():
+            meta = self._object_meta.get(existing.object_id)
+            if meta is not None and meta.stale:
+                continue
+            if self._is_object_refuted_for_query(existing, meta, label):
+                continue
+            if _label_match_score(label, existing.label) < 50.0:
+                continue
+            ex_xyz = np.asarray(existing.world_center_xyz, dtype=np.float64)
+            if abs(float(ex_xyz[2]) - float(world_new[2])) > min(0.8, self.same_floor_dz_m):
+                continue
+            d_xy = math.hypot(float(ex_xyz[0] - world_new[0]), float(ex_xyz[1] - world_new[1]))
+            if d_xy <= float(fusion_radius_m) and d_xy < best_dist:
+                best_dist = d_xy
+                best_match = existing
+
+        if best_match is None:
+            # Suppress re-creating an object with a label that was already explicitly
+            # refuted at the same physical location (even if later confirmed under another label).
+            for existing in self.graph.objects.values():
+                meta_ex = self._object_meta.get(existing.object_id)
+                if meta_ex is None or not meta_ex.refuted_labels:
+                    continue
+                ex_xyz = np.asarray(existing.world_center_xyz, dtype=np.float64)
+                if abs(float(ex_xyz[2]) - float(world_new[2])) > min(0.8, self.same_floor_dz_m):
+                    continue
+                d_xy = math.hypot(float(ex_xyz[0] - world_new[0]), float(ex_xyz[1] - world_new[1]))
+                if d_xy <= float(fusion_radius_m) and any(
+                    _label_strict_match(label, rl) or _label_strict_match(rl, label)
+                    for rl in meta_ex.refuted_labels
+                ):
+                    return existing, True
+
+            oid = object_id or f"obj_{self.allocate_object_seq():04d}"
+            node = self.add_object(
+                object_id=oid,
+                label=label,
+                keyframe_id=keyframe_id,
+                local_xyz=local_xyz,
+                local_extent_xyz=local_extent_xyz,
+                confidence=confidence,
+                producer=producer,
+                room_id=room_id,
+                wall_s=wall_s,
+                range_source=range_source,
+                evidence_frame=evidence_frame,
+                evidence_stamp_s=evidence_stamp_s,
+                description=description,
+                attributes=attributes,
+                spatial_context=spatial_context,
+                embedding=embedding,
+            )
+            return node, False
+
+        meta = self._object_meta.get(best_match.object_id)
+        if meta is None:
+            meta = ObjectEvidenceMeta(
+                object_id=best_match.object_id,
+                map_revision=self.map_revision,
+                producer=best_match.producer,
+                recorded_world_xyz=tuple(float(v) for v in best_match.world_center_xyz),
+            )
+            self._object_meta[best_match.object_id] = meta
+
+        n_prev = max(1, int(meta.observation_count))
+        old_verified = meta.producer not in unverified_set
+        is_new_kf = keyframe_id not in meta.keyframe_local_obs
+        local_t = (float(local_arr[0]), float(local_arr[1]), float(local_arr[2]))
+
+        # Maintain per-keyframe local observations so non-rigid loop updates reproject fused means accurately
+        if new_verified and not old_verified:
+            meta.keyframe_local_obs = {keyframe_id: local_t}
+            meta.producer = str(producer)
+            meta.range_source = str(range_source)
+            best_match.producer = str(producer)
+            fused_world = world_new
+            meta.observation_count = 1
+        elif new_verified == old_verified:
+            if len(meta.keyframe_local_obs) < 8 or keyframe_id in meta.keyframe_local_obs:
+                meta.keyframe_local_obs[keyframe_id] = local_t
+            # Recompute fused world center directly from stored per-KF observations
+            reproj_pts: list[np.ndarray] = []
+            for kid, lxyz in meta.keyframe_local_obs.items():
+                kp = self.graph.keyframe_poses.get(kid)
+                if kp is not None:
+                    reproj_pts.append((kp @ np.array([lxyz[0], lxyz[1], lxyz[2], 1.0]))[:3])
+            if reproj_pts:
+                fused_world = np.mean(np.vstack(reproj_pts), axis=0)
+            else:
+                old_xyz = np.asarray(best_match.world_center_xyz, dtype=np.float64)
+                fused_world = (old_xyz * n_prev + world_new) / float(n_prev + 1)
+            if is_new_kf:
+                meta.observation_count = max(n_prev + 1, len(meta.keyframe_local_obs))
+        else:
+            # Unverified guess fusing into verified object: never alter verified geometry or counts
+            fused_world = np.asarray(best_match.world_center_xyz, dtype=np.float64)
+
+        # Re-anchor fused world coordinate cleanly into latest keyframe if verified
+        if new_verified or not old_verified:
+            try:
+                inv_kf = np.linalg.inv(kf_pose)
+                fused_local = (inv_kf @ np.array([fused_world[0], fused_world[1], fused_world[2], 1.0]))[:3]
+                if np.all(np.isfinite(fused_local)):
+                    best_match.anchor_keyframe_id = keyframe_id
+                    best_match.local_center_xyz = (
+                        float(fused_local[0]),
+                        float(fused_local[1]),
+                        float(fused_local[2]),
+                    )
+            except np.linalg.LinAlgError:
+                pass
+        best_match.world_center_xyz = (
+            float(fused_world[0]),
+            float(fused_world[1]),
+            float(fused_world[2]),
+        )
+        ext_arr = np.asarray(local_extent_xyz, dtype=np.float64).reshape(-1)
+        if (
+            (new_verified or not old_verified)
+            and ext_arr.shape == (3,)
+            and np.all(np.isfinite(ext_arr))
+            and float(np.max(ext_arr)) > 0.0
+        ):
+            old_ext = np.asarray(best_match.local_extent_xyz, dtype=np.float64)
+            if float(np.max(old_ext)) <= 0.0:
+                best_match.local_extent_xyz = (float(ext_arr[0]), float(ext_arr[1]), float(ext_arr[2]))
+            else:
+                fused_ext = (old_ext * n_prev + ext_arr) / float(n_prev + 1)
+                best_match.local_extent_xyz = (
+                    float(fused_ext[0]),
+                    float(fused_ext[1]),
+                    float(fused_ext[2]),
+                )
+
+        # Keep more specific label if new label is a stricter phrase
+        if (
+            (new_verified or not old_verified)
+            and len(_tokenize_list(label)) > len(_tokenize_list(best_match.label))
+            and _label_match_score(best_match.label, label) >= 50.0
+        ):
+            best_match.label = str(label).strip()
+
+        if new_verified or not old_verified:
+            meta.confidence = max(float(meta.confidence), float(confidence))
+            best_match.confidence = meta.confidence
+        meta.observed_wall_s = time.time() if wall_s is None else float(wall_s)
+        meta.map_revision = self.map_revision
+        meta.recorded_world_xyz = best_match.world_center_xyz
+        if new_verified or not old_verified:
+            meta.last_observed_keyframe_id = keyframe_id
+            meta.last_verified_label = str(label).strip()
+            meta.last_verified_world_xyz = (
+                float(world_new[0]),
+                float(world_new[1]),
+                float(world_new[2]),
+            )
+            if evidence_frame is not None:
+                meta.evidence_frame = evidence_frame
+            if evidence_stamp_s is not None:
+                meta.evidence_stamp_s = float(evidence_stamp_s)
+        new_desc = str(description or "").strip()[:220]
+        if len(new_desc) > len(meta.description):
+            meta.description = new_desc
+        new_ctx = str(spatial_context or "").strip()[:140]
+        if len(new_ctx) > len(meta.spatial_context):
+            meta.spatial_context = new_ctx
+        if attributes:
+            merged_attrs = tuple(
+                dict.fromkeys([*meta.attributes, *(str(a).strip() for a in attributes if str(a).strip())])
+            )
+            meta.attributes = merged_attrs[:8]
+        new_emb = _normalize_embedding(embedding)
+        if new_emb is not None:
+            if meta.embedding is not None and len(meta.embedding) == len(new_emb):
+                avg_emb = (
+                    np.asarray(meta.embedding, dtype=np.float64) * n_prev
+                    + np.asarray(new_emb, dtype=np.float64)
+                ) / float(n_prev + 1)
+                meta.embedding = _normalize_embedding(avg_emb)
+            else:
+                meta.embedding = new_emb
+        return best_match, True
+
+    @staticmethod
+    def _is_object_refuted_for_query(
+        obj: ObjectNode,
+        meta: ObjectEvidenceMeta | None,
+        query_label: str | None = None,
+    ) -> bool:
+        """True iff ``obj`` was refuted for ``query_label`` (or permanently stale)."""
+        if meta is None:
+            return False
+        q = str(query_label or "").strip()
+        if q and meta.refuted_labels:
+            for rl in meta.refuted_labels:
+                if _label_strict_match(q, rl) or _label_strict_match(rl, q):
+                    return True
+        if meta.epistemic_status != "refuted":
+            return False
+        if meta.stale:
+            return True
+        if not q:
+            return True
+        # Relabeled refuted object only matches queries specifically targeting its new label
+        return not _label_strict_match(q, obj.label)
+
+    def update_object_belief(
+        self,
+        object_id: str,
+        *,
+        status: str,
+        new_label: str | None = None,
+        label_scores: dict[str, float] | None = None,
+        note: str = "",
+        wall_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Update an object's epistemic lifecycle (``tentative | confirmed | refuted``)."""
+        norm_status = str(status or "").strip().lower()
+        if norm_status not in ("tentative", "confirmed", "refuted"):
+            raise ValueError(f"invalid epistemic status: {status!r}")
+        oid = str(object_id or "").strip()
+        obj = self.graph.objects.get(oid)
+        if obj is None:
+            raise ValueError(f"unknown object_id: {oid!r}")
+        meta = self._object_meta.get(oid)
+        if meta is None:
+            meta = ObjectEvidenceMeta(
+                object_id=oid,
+                map_revision=self.map_revision,
+                producer=obj.producer,
+                recorded_world_xyz=tuple(float(v) for v in obj.world_center_xyz),
+                last_observed_keyframe_id=obj.anchor_keyframe_id,
+            )
+            self._object_meta[oid] = meta
+
+        prev_label = obj.label
+        clean_new = str(new_label or "").strip()
+        if label_scores:
+            meta.label_scores = {
+                str(k).strip().lower(): round(float(v), 3)
+                for k, v in label_scores.items()
+                if str(k).strip() and math.isfinite(float(v))
+            }
+        if note:
+            meta.note = str(note).strip()[:200]
+
+        if norm_status == "refuted":
+            meta.epistemic_status = "refuted"
+            meta.refuted_labels = tuple(
+                dict.fromkeys([*meta.refuted_labels, prev_label])
+            )
+            if clean_new:
+                obj.label = clean_new
+                meta.producer = "agent_relabeled"
+                obj.producer = "agent_relabeled"
+            else:
+                meta.stale = True
+                meta.stale_reason = "agent_refuted"
+        elif norm_status == "confirmed":
+            meta.epistemic_status = "confirmed"
+            meta.stale = False
+            meta.stale_reason = ""
+            if clean_new:
+                obj.label = clean_new
+                meta.refuted_labels = tuple(
+                    rl
+                    for rl in meta.refuted_labels
+                    if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
+                )
+                if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
+                    # Relabeling via cognitive belief must NOT impersonate detector confirmation
+                    meta.producer = "agent_relabeled"
+                    obj.producer = "agent_relabeled"
+        else:
+            meta.epistemic_status = "tentative"
+            if clean_new:
+                obj.label = clean_new
+                if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
+                    meta.producer = "agent_relabeled"
+                    obj.producer = "agent_relabeled"
+
+        meta.observed_wall_s = time.time() if wall_s is None else float(wall_s)
+        self.map_revision += 1
+        meta.map_revision = self.map_revision
+        return {
+            "object_id": oid,
+            "previous_label": prev_label,
+            "label": obj.label,
+            "epistemic_status": meta.epistemic_status,
+            "refuted_labels": list(meta.refuted_labels),
+            "stale": meta.stale,
+            "map_revision": self.map_revision,
+        }
+
+    def record_zone_observation(
+        self,
+        robot_xyz: Sequence[float],
+        *,
+        median_depth_m: float | None = None,
+        zone_type: str = "",
+        summary: str = "",
+        step_seq: int = 0,
+        zone_radius_m: float = 3.2,
+    ) -> str:
+        """Associate robot pose with a stable functional Zone and track close vs far coverage."""
+        pos = _finite_xyz(robot_xyz, "robot_xyz")
+        floor_id = self._floor_for_robot(pos)
+        best_zone: ZoneCoverageMeta | None = None
+        best_d = float("inf")
+        for z in self._zone_meta.values():
+            if abs(float(z.center_xyz[2]) - float(pos[2])) > self.same_floor_dz_m:
+                continue
+            d_xy = math.hypot(pos[0] - z.center_xyz[0], pos[1] - z.center_xyz[1])
+            if d_xy <= float(zone_radius_m) and d_xy < best_d:
+                best_d = d_xy
+                best_zone = z
+
+        clean_type = str(zone_type or "").strip()[:64]
+        clean_sum = str(summary or "").strip()[:180]
+        is_close = (
+            median_depth_m is not None
+            and math.isfinite(float(median_depth_m))
+            and float(median_depth_m) <= 2.2
+        )
+        if best_zone is None:
+            zid = f"Z{self._next_zone_seq}"
+            self._next_zone_seq += 1
+            best_zone = ZoneCoverageMeta(
+                zone_id=zid,
+                floor_id=floor_id,
+                zone_type=(clean_type or "unknown"),
+                summary=clean_sum,
+                center_xyz=(round(pos[0], 3), round(pos[1], 3), round(pos[2], 3)),
+                radius_m=float(zone_radius_m),
+                close_views=(1 if is_close else 0),
+                far_views=(0 if is_close else 1),
+                last_visited_seq=max(0, int(step_seq)),
+            )
+            self._zone_meta[zid] = best_zone
+            return zid
+
+        n_tot = max(1, best_zone.close_views + best_zone.far_views)
+        w = 1.0 / float(n_tot + 1)
+        cx = best_zone.center_xyz[0] * (1.0 - w) + pos[0] * w
+        cy = best_zone.center_xyz[1] * (1.0 - w) + pos[1] * w
+        cz = best_zone.center_xyz[2] * (1.0 - w) + pos[2] * w
+        best_zone.center_xyz = (round(cx, 3), round(cy, 3), round(cz, 3))
+        if floor_id is not None and best_zone.floor_id is None:
+            best_zone.floor_id = floor_id
+        if clean_type and clean_type.lower() != "unknown":
+            best_zone.zone_type = clean_type
+        if clean_sum:
+            best_zone.summary = clean_sum
+        if is_close:
+            best_zone.close_views += 1
+        else:
+            best_zone.far_views += 1
+        best_zone.last_visited_seq = max(best_zone.last_visited_seq, int(step_seq))
+        return best_zone.zone_id
+
+    def zone_coverage_summary(
+        self, robot_xyz: Sequence[float] | None = None
+    ) -> list[dict[str, Any]]:
+        """Summarize semantic functional zones and negative/close-up view coverage."""
+        ref_xyz = None if robot_xyz is None else _finite_xyz(robot_xyz, "robot_xyz")
+        rows: list[dict[str, Any]] = []
+        for z in self._zone_meta.values():
+            objs_here: list[str] = []
+            for obj in self.graph.objects.values():
+                meta = self._object_meta.get(obj.object_id)
+                if meta is not None and meta.stale:
+                    continue
+                if abs(float(obj.world_center_xyz[2]) - float(z.center_xyz[2])) > self.same_floor_dz_m:
+                    continue
+                if math.hypot(
+                    float(obj.world_center_xyz[0]) - z.center_xyz[0],
+                    float(obj.world_center_xyz[1]) - z.center_xyz[1],
+                ) <= float(z.radius_m) + 0.5:
+                    objs_here.append(obj.label)
+            cov_status = "inspected_closeup" if z.close_views >= 2 else "glimpsed"
+            entry: dict[str, Any] = {
+                "zone_id": z.zone_id,
+                "floor_id": z.floor_id,
+                "zone_type": z.zone_type,
+                "status": cov_status,
+                "close_views": z.close_views,
+                "far_views": z.far_views,
+                "center_xyz": [round(v, 2) for v in z.center_xyz],
+                "objects": sorted(dict.fromkeys(objs_here))[:8],
+            }
+            if z.summary:
+                entry["summary"] = z.summary
+            if ref_xyz is not None:
+                entry["distance_m"] = round(
+                    float(np.linalg.norm(np.asarray(z.center_xyz) - np.asarray(ref_xyz))), 2
+                )
+            rows.append(entry)
+        rows.sort(key=lambda r: float(r.get("distance_m", 0.0)))
+        return rows
+
+    def mark_object_stale(self, object_id: str, reason: str = "reobserved_absent") -> None:
+        meta = self._object_meta.get(object_id)
+        if meta is None:
+            meta = ObjectEvidenceMeta(object_id=object_id, map_revision=self.map_revision)
+            self._object_meta[object_id] = meta
+        meta.stale = True
+        meta.stale_reason = str(reason)
+
+    def sync_poses(
+        self,
+        updated_poses: dict[str, np.ndarray],
+        *,
+        failure_invalidation_shift_m: float = 0.25,
+        object_staleness_shift_m: float | None = None,
+    ) -> dict[str, Any]:
+        """Reproject scene graph from backend loop poses and advance map_revision.
+
+        Uses true SE(3) anchor reprojection against each record's creation-time
+        world position so pure rotations and cumulative small shifts properly
+        invalidate stale geographic failure records. Repeated calls with
+        identical poses are idempotent and do not bump map_revision.
+        """
+        shifts_m: dict[str, float] = {}
+        max_pose_delta = 0.0
+        for kf_id, new_pose in updated_poses.items():
+            old_pose = self.graph.keyframe_poses.get(kf_id)
+            if old_pose is not None:
+                arr_new = np.asarray(new_pose, dtype=np.float64)
+                if arr_new.shape == (4, 4) and np.all(np.isfinite(arr_new)):
+                    shifts_m[kf_id] = float(np.linalg.norm(arr_new[:3, 3] - old_pose[:3, 3]))
+                    pose_delta = float(np.linalg.norm(arr_new - old_pose))
+                    if pose_delta > max_pose_delta:
+                        max_pose_delta = pose_delta
+
+        if max_pose_delta <= 1e-9:
+            return {
+                "map_revision": self.map_revision,
+                "changed": False,
+                "max_shift_m": 0.0,
+                "invalidated_failures": 0,
+                "stale_objects": 0,
+                "reproject_report": {"updated_keyframes": 0},
+            }
+
+        report = self.graph.reproject_from_poses(updated_poses)
+        # Recompute multi-view fused object world centers from per-KF local observations
+        for obj_id, obj in self.graph.objects.items():
+            meta = self._object_meta.get(obj_id)
+            if meta is not None and len(meta.keyframe_local_obs) >= 2:
+                reproj_pts: list[np.ndarray] = []
+                for kid, lxyz in meta.keyframe_local_obs.items():
+                    kp = self.graph.keyframe_poses.get(kid)
+                    if kp is not None:
+                        reproj_pts.append((kp @ np.array([lxyz[0], lxyz[1], lxyz[2], 1.0]))[:3])
+                if reproj_pts:
+                    mean_w = np.mean(np.vstack(reproj_pts), axis=0)
+                    obj.world_center_xyz = (float(mean_w[0]), float(mean_w[1]), float(mean_w[2]))
+            if (
+                meta is not None
+                and meta.last_observed_keyframe_id
+                and meta.last_observed_keyframe_id in meta.keyframe_local_obs
+                and meta.last_observed_keyframe_id in self.graph.keyframe_poses
+            ):
+                kp_last = self.graph.keyframe_poses[meta.last_observed_keyframe_id]
+                l_last = meta.keyframe_local_obs[meta.last_observed_keyframe_id]
+                w_last = (kp_last @ np.array([l_last[0], l_last[1], l_last[2], 1.0]))[:3]
+                meta.last_verified_world_xyz = (float(w_last[0]), float(w_last[1]), float(w_last[2]))
+        self.map_revision += 1
+
+        max_effective_shift = max(shifts_m.values(), default=0.0)
+        invalidated_failures = 0
+        for rec in self._attempts:
+            if rec.stale or not rec.is_geographic_failure:
+                continue
+            eff_shift = 0.0
+            if rec.keyframe_id and rec.keyframe_id in self.graph.keyframe_poses:
+                if rec.anchor_local_xyz is not None:
+                    kf_pose = self.graph.keyframe_poses[rec.keyframe_id]
+                    local_h = np.array(
+                        [rec.anchor_local_xyz[0], rec.anchor_local_xyz[1], rec.anchor_local_xyz[2], 1.0],
+                        dtype=np.float64,
+                    )
+                    reproj = (kf_pose @ local_h)[:3]
+                    orig = np.asarray(rec.recorded_goal_xyz or rec.goal_xyz, dtype=np.float64)
+                    eff_shift = float(np.linalg.norm(reproj - orig))
+                    rec.goal_xyz = (float(reproj[0]), float(reproj[1]), float(reproj[2]))
+                else:
+                    eff_shift = shifts_m.get(rec.keyframe_id, 0.0)
+            if eff_shift > max_effective_shift:
+                max_effective_shift = eff_shift
+            if eff_shift >= failure_invalidation_shift_m:
+                rec.stale = True
+                invalidated_failures += 1
+
+        stale_objects = 0
+        if object_staleness_shift_m is not None:
+            for obj_id, obj in self.graph.objects.items():
+                meta = self._object_meta.get(obj_id)
+                if meta is not None and meta.recorded_world_xyz is not None:
+                    obj_shift = float(
+                        np.linalg.norm(
+                            np.asarray(obj.world_center_xyz, dtype=np.float64)
+                            - np.asarray(meta.recorded_world_xyz, dtype=np.float64)
+                        )
+                    )
+                else:
+                    obj_shift = shifts_m.get(obj.anchor_keyframe_id, 0.0)
+                if obj_shift >= object_staleness_shift_m:
+                    self.mark_object_stale(obj_id, reason="loop_shift_exceeded")
+                    stale_objects += 1
+
+        return {
+            "map_revision": self.map_revision,
+            "changed": True,
+            "max_shift_m": max_effective_shift,
+            "invalidated_failures": invalidated_failures,
+            "stale_objects": stale_objects,
+            "reproject_report": report,
+        }
+
+    def record_room_visit(self, room_id: str) -> None:
+        if room_id:
+            self._room_visits[room_id] = self._room_visits.get(room_id, 0) + 1
+
+    def record_attempt(
+        self,
+        action: str,
+        goal_xyz: Sequence[float],
+        outcome: str,
+        *,
+        reason: str = "",
+        floor_id: str | None = None,
+        room_id: str | None = None,
+        keyframe_id: str | None = None,
+        radius_m: float | None = None,
+        wall_s: float | None = None,
+        blocks_location: bool | None = None,
+    ) -> AttemptRecord:
+        """Append an attempt to the ledger and track repeat geographic failures."""
+        xyz = _finite_xyz(goal_xyz, "goal_xyz")
+        eff_radius = (
+            self.default_blacklist_radius_m if radius_m is None else float(radius_m)
+        )
+        prior_matches = self.match_blacklist(xyz, floor_id=floor_id, radius_m=eff_radius)
+
+        anchor_local_xyz: tuple[float, float, float] | None = None
+        if keyframe_id and keyframe_id in self.graph.keyframe_poses:
+            kf_pose = self.graph.keyframe_poses[keyframe_id]
+            try:
+                inv_pose = np.linalg.inv(kf_pose)
+                local_pt = (inv_pose @ np.array([xyz[0], xyz[1], xyz[2], 1.0], dtype=np.float64))[:3]
+                if np.all(np.isfinite(local_pt)):
+                    anchor_local_xyz = (float(local_pt[0]), float(local_pt[1]), float(local_pt[2]))
+            except np.linalg.LinAlgError:
+                anchor_local_xyz = None
+
+        att_seq = self._next_attempt_seq
+        self._next_attempt_seq += 1
+        rec = AttemptRecord(
+            attempt_id=f"att_{att_seq:04d}",
+            action=str(action),
+            goal_xyz=xyz,
+            outcome=str(outcome).lower(),
+            reason=str(reason),
+            floor_id=floor_id,
+            room_id=room_id,
+            keyframe_id=keyframe_id,
+            map_revision=self.map_revision,
+            wall_s=(time.time() if wall_s is None else float(wall_s)),
+            radius_m=eff_radius,
+            stale=False,
+            anchor_local_xyz=anchor_local_xyz,
+            recorded_goal_xyz=xyz,
+            blocks_location=blocks_location,
+        )
+        if rec.is_geographic_failure and prior_matches:
+            self._repeat_failure_attempts += 1
+        self._attempts.append(rec)
+        return rec
+
+    def match_blacklist(
+        self,
+        goal_xyz: Sequence[float],
+        *,
+        floor_id: str | None = None,
+        radius_m: float | None = None,
+    ) -> list[AttemptRecord]:
+        """Return active geographic failure records overlapping a proposed goal location."""
+        xyz = _finite_xyz(goal_xyz, "goal_xyz")
+        matches: list[AttemptRecord] = []
+        for rec in self._attempts:
+            if rec.stale or not rec.is_geographic_failure:
+                continue
+            if floor_id is not None and rec.floor_id is not None and rec.floor_id != floor_id:
+                continue
+            if abs(xyz[2] - rec.goal_xyz[2]) > self.same_floor_dz_m:
+                continue
+            limit = max(rec.radius_m, 0.0 if radius_m is None else float(radius_m))
+            if _xy_dist(xyz, rec.goal_xyz) <= limit:
+                matches.append(rec)
+        return matches
+
+    def filter_candidates(
+        self,
+        candidates: Iterable[dict[str, Any]],
+        *,
+        floor_id: str | None = None,
+        radius_m: float | None = None,
+        default_z: float = 0.0,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Split candidate goals into (allowed, blacklisted) using the failure ledger."""
+        allowed: list[dict[str, Any]] = []
+        blocked: list[dict[str, Any]] = []
+        for cand in candidates:
+            xyz = cand.get("xyz") or cand.get("goal_xyz_m") or cand.get("center_xyz")
+            if xyz is None:
+                xy = cand.get("xy")
+                if isinstance(xy, (list, tuple)) and len(xy) >= 2:
+                    xyz = [float(xy[0]), float(xy[1]), float(cand.get("z", default_z))]
+            if xyz is None:
+                allowed.append(dict(cand))
+                continue
+            hits = self.match_blacklist(xyz, floor_id=floor_id, radius_m=radius_m)
+            item = dict(cand)
+            if hits:
+                item["blacklisted"] = True
+                item["blacklist_hits"] = len(hits)
+                item["last_failure_reason"] = hits[-1].reason or hits[-1].outcome
+                blocked.append(item)
+            else:
+                item["blacklisted"] = False
+                allowed.append(item)
+        return allowed, blocked
+
+    # ------------------------------------------------------------------
+    # Diagnostics & Persistence
+    # ------------------------------------------------------------------
+
+    def diagnostic_metrics(self) -> dict[str, Any]:
+        """Compute compact memory & failure-governance diagnostic counters."""
+        l0_json = json.dumps(self.l0_global_topology(), ensure_ascii=False, separators=(",", ":"))
+        total_attempts = len(self._attempts)
+        total_failures = sum(1 for r in self._attempts if r.is_failure)
+        geo_failures = sum(1 for r in self._attempts if r.is_geographic_failure)
+        active_failures = sum(1 for r in self._attempts if r.is_geographic_failure and not r.stale)
+        stale_failures = sum(1 for r in self._attempts if r.is_geographic_failure and r.stale)
+        total_visits = sum(self._room_visits.values())
+        extra_revisits = sum(max(0, c - 1) for c in self._room_visits.values())
+        return {
+            "map_revision": self.map_revision,
+            "l0_bytes": len(l0_json.encode("utf-8")),
+            "rooms": len(self.graph.rooms),
+            "objects_total": len(self.graph.objects),
+            "objects_stale": sum(1 for m in self._object_meta.values() if m.stale),
+            "total_attempts": total_attempts,
+            "total_failures": total_failures,
+            "geographic_failures": geo_failures,
+            "active_blacklist_count": active_failures,
+            "stale_failures": stale_failures,
+            "repeat_failure_attempts": self._repeat_failure_attempts,
+            "repeat_failure_rate": (
+                round(self._repeat_failure_attempts / geo_failures, 4)
+                if geo_failures > 0
+                else 0.0
+            ),
+            "revisit_waste_rate": (
+                round(extra_revisits / total_visits, 4) if total_visits > 0 else 0.0
+            ),
+            "premature_stop_rejects": self._premature_stop_rejects,
+            "stale_belief_rejects": self._stale_belief_rejects,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        out_dict = {
+            "schema": MEMORY_SCHEMA,
+            "map_id": self.map_id,
+            "map_revision": self.map_revision,
+            "default_blacklist_radius_m": self.default_blacklist_radius_m,
+            "default_stop_radius_m": self.default_stop_radius_m,
+            "same_floor_dz_m": self.same_floor_dz_m,
+            "scene_graph": self.graph.to_dict(),
+            "attempts": [rec.to_dict() for rec in self._attempts],
+            "object_meta": {oid: meta.to_dict() for oid, meta in self._object_meta.items()},
+            "keyframe_meta": {kid: kmeta.to_dict() for kid, kmeta in self._keyframe_meta.items()},
+            "room_visits": dict(self._room_visits),
+            "counters": {
+                "repeat_failure_attempts": self._repeat_failure_attempts,
+                "premature_stop_rejects": self._premature_stop_rejects,
+                "stale_belief_rejects": self._stale_belief_rejects,
+                "next_step_seq": self._next_step_seq,
+                "next_object_seq": self._next_object_seq,
+                "next_attempt_seq": self._next_attempt_seq,
+                "next_zone_seq": self._next_zone_seq,
+            },
+        }
+        if self._zone_meta:
+            out_dict["zone_meta"] = {
+                zid: zmeta.to_dict() for zid, zmeta in self._zone_meta.items()
+            }
+        return out_dict
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HierarchicalMemoryStore:
+        if data.get("schema") != MEMORY_SCHEMA:
+            raise ValueError(f"unsupported memory schema: {data.get('schema')!r}")
+        graph = KeyframeSceneGraph.from_dict(data["scene_graph"])
+        store = cls(
+            graph,
+            map_revision=int(data.get("map_revision", 0)),
+            default_blacklist_radius_m=float(data.get("default_blacklist_radius_m", 0.65)),
+            default_stop_radius_m=float(data.get("default_stop_radius_m", 1.5)),
+            same_floor_dz_m=float(data.get("same_floor_dz_m", 1.0)),
+            map_id=data.get("map_id"),
+        )
+        store._attempts = [AttemptRecord.from_dict(r) for r in data.get("attempts", [])]
+        store._object_meta = {
+            str(k): ObjectEvidenceMeta.from_dict(v)
+            for k, v in data.get("object_meta", {}).items()
+        }
+        store._keyframe_meta = {
+            str(k): KeyframeRichMeta.from_dict(v)
+            for k, v in data.get("keyframe_meta", {}).items()
+        }
+        store._zone_meta = {
+            str(k): ZoneCoverageMeta.from_dict(v)
+            for k, v in data.get("zone_meta", {}).items()
+        }
+        store._room_visits = {
+            str(k): int(v) for k, v in data.get("room_visits", {}).items()
+        }
+        counters = data.get("counters", {})
+        store._repeat_failure_attempts = int(counters.get("repeat_failure_attempts", 0))
+        store._premature_stop_rejects = int(counters.get("premature_stop_rejects", 0))
+        store._stale_belief_rejects = int(counters.get("stale_belief_rejects", 0))
+        store._next_step_seq = int(counters.get("next_step_seq", len(graph.keyframe_poses) + 1))
+        store._next_object_seq = int(counters.get("next_object_seq", len(graph.objects) + 1))
+        store._next_attempt_seq = int(counters.get("next_attempt_seq", len(store._attempts) + 1))
+        store._next_zone_seq = int(counters.get("next_zone_seq", len(store._zone_meta) + 1))
+        return store
+
+    def save(self, path: str | Path) -> Path:
+        out = Path(path)
+        atomic_write_json(out, self.to_dict())
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> HierarchicalMemoryStore:
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
