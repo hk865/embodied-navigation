@@ -28,7 +28,13 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── causal_memory.py     # 不可变 observation_id 因果底账、SE(3) 不变过程链、推理先验与 16-bit 深度 PNG
 ├── hybrid_store.py      # 大平面 Mesh 压缩 + 细部点云残差 + 支撑面/骨架元信息 + 首交射线查询
 ├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
-├── offline_recon_assets.py # 离线连通 Mesh 派生、原型去重、Hunyuan3D 补全、重力锁定配准、PBR/COLMAP/2DGS 导出
+├── offline_recon_assets/  # 离线连通 Mesh 派生、原型去重、Hunyuan3D 补全、重力锁定配准、PBR/COLMAP/2DGS 导出
+│   ├── __init__.py        # 门面重导出
+│   ├── _common.py         # schema 常量、串行 GPU 锁与公共几何/路径工具
+│   ├── mesh_derivation.py # 连通 Mesh 清洗、法向一致、OBJ/MTL 与因果记忆派生
+│   ├── completion_align.py# 原型库去重、Hunyuan3D 补全与重力锁定 4-DoF+3 尺度配准
+│   ├── pbr_colmap_export.py # PBR/USDA 资产包、COLMAP 导出与 2DGS/PGSR 串行对照
+│   └── smoke.py           # 纯 CPU 端到端冒烟基准
 ├── offline_recon_eval.py   # 离线 3D 几何评测器（3D Voxel IoU / 双向 Chamfer / F-score / Free-Space 侵入率）
 ├── scene_graph.py         # 关键帧锚定 3D 场景图（楼层/楼梯/房间/门洞/对象/重投影/查询）
 ├── hierarchical_memory.py # L0–L3 四层子地图检索、Attempt & Failure Ledger 黑名单与前置 STOP 校验
@@ -40,7 +46,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 └── scheduler.py           # 传感器时钟上的语义准入
 ```
 
-16 个跟踪文件（15 个 `.py` + 本 README）。
+21 个跟踪文件（20 个 `.py` + 本 README）。
 
 ## 逐文件职责
 
@@ -52,7 +58,7 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [causal_memory.py](causal_memory.py) | 唯一权威因果记忆底账：`ImmutableObservation`、`SubmapPoseRevision`、`EpisodicTrajectoryEdge`（SE(3) 刚体不变步间位移链）、`ReasoningPrior`、`AppearanceRecord`（仅按 `observation_id` 索引，严禁拼世界坐标）、`InstanceObservationLink`（迟到视觉仅归属源 `frame_id`）、严格前缀查询（零未来泄漏）及 16-bit 毫米压缩深度 PNG 编解码。 | `CausalMemoryLedger`、`ImmutableObservation`、`EpisodicTrajectoryEdge`、`ReasoningPrior`、`save_depth_16bit_png`、`load_depth_16bit_png`、`backproject_depth_16bit_to_points` |
 | [hybrid_store.py](hybrid_store.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，支持回环 O(1) 刚性重投影与向量化 Möller–Trumbore 首交查询。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
 | [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
-| [offline_recon_assets.py](offline_recon_assets.py) | 纯离线旁路 3D 重建与资产出口：从因果底账派生连通 Mesh（焊接/去噪/法向一致/$O(1)$ 重投影）、原型去重、`Hunyuan3D` 补全与重力锁定 4-DoF+3 尺度配准、PBR/USDA 资产包与 COLMAP / `2DGS`/`PGSR` 串行对照接口。 | `derive_connected_meshes_from_memory`、`ObjectPrototypeLibrary`、`Hunyuan3DCompletionBackend`、`GravityLockedSurfaceAligner`、`export_pbr_asset_bundle`、`export_colmap_dataset`、`TwoDGSComparisonRunner` |
+| [offline_recon_assets/](offline_recon_assets/__init__.py) | 纯离线旁路 3D 重建与资产出口子包（`_common.py`、`mesh_derivation.py`、`completion_align.py`、`pbr_colmap_export.py`、`smoke.py`）：从因果底账派生连通 Mesh（焊接/去噪/法向一致/$O(1)$ 重投影）、原型去重、`Hunyuan3D` 补全与重力锁定 4-DoF+3 尺度配准、PBR/USDA 资产包与 COLMAP / `2DGS`/`PGSR` 串行对照接口。 | `derive_connected_meshes_from_memory`、`ObjectPrototypeLibrary`、`Hunyuan3DCompletionBackend`、`GravityLockedSurfaceAligner`、`export_pbr_asset_bundle`、`export_colmap_dataset`、`TwoDGSComparisonRunner` |
 | [offline_recon_eval.py](offline_recon_eval.py) | 纯 CPU 离线 3D 几何评测器：零坐标偏置 Voxel IoU（表面/闭合体素）、面积加权双向 Chamfer & F-score、Möller–Trumbore Free-Space 侵入率与存储/耗时统计。 | `OfflineReconEvaluator`、`compute_voxel_iou`、`compute_chamfer_metrics`、`compute_free_space_intrusion`、`FreeSpaceRay` |
 | [scene_graph.py](scene_graph.py) | 关键帧锚定 3D 场景图：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
 | [hierarchical_memory.py](hierarchical_memory.py) | 四层子地图检索、认知账本与 Zone 覆盖度（2,470 行）：`L0` 全局拓扑 → `L1` 房间/Zone 摘要（默认 `zone_radius_m=3.2` 球距聚类，`close_views >= 2` 标为 `inspected_closeup`，否则 `glimpsed`）→ `L2` 物体与失败黑名单（`map_revision`、`stale`、`epistemic_status=tentative\|confirmed\|refuted`、默认 `fusion_radius_m=0.75` 内抑制 `refuted_labels` 同位置重建、认知改标将 `producer` 改为 `agent_relabeled`）→ `L3` 按需关键帧 RGB；提供 `Attempt & Failure Ledger` 候选过滤与 `verify_stop_claim` 几何/生产者门控（具体拦截范围由调用方传入 `excluded_producers`）。 | `HierarchicalMemoryStore`、`ZoneCoverageMeta`、`AttemptRecord`、`StopVerificationResult`、`update_object_belief`、`record_zone_observation`、`zone_coverage_summary` |
