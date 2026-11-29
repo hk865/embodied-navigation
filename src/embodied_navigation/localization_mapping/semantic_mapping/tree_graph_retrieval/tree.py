@@ -8,6 +8,15 @@ from typing import Any, Iterable, Sequence
 
 from ._common import TREE_LEVELS, _tokenize
 
+_GENERIC_BRANCH_STOPWORDS = frozenset(
+    {"room", "area", "zone", "space", "floor", "level"}
+)
+
+
+def _strip_generic_branch_tokens(tokens: set[str]) -> set[str]:
+    specific = tokens - _GENERIC_BRANCH_STOPWORDS
+    return specific if specific else tokens
+
 
 @dataclass
 class TreeNode:
@@ -206,16 +215,18 @@ class HierarchicalMemoryTree:
         region_hints: set[str],
     ) -> float:
         text_pool = " ".join([node.label, node.description, *node.tags]).strip()
-        node_tokens = _tokenize(text_pool)
+        node_tokens = _strip_generic_branch_tokens(_tokenize(text_pool))
         score = 0.0
         if region_hints:
-            overlap = region_hints.intersection(node_tokens)
+            eff_hints = _strip_generic_branch_tokens(region_hints)
+            overlap = eff_hints.intersection(node_tokens)
             if overlap:
-                score += float(len(overlap)) / float(max(1, len(region_hints)))
+                score += float(len(overlap)) / float(max(1, len(eff_hints)))
         if query_tokens:
-            overlap_q = query_tokens.intersection(node_tokens)
+            eff_query = _strip_generic_branch_tokens(query_tokens)
+            overlap_q = eff_query.intersection(node_tokens)
             if overlap_q:
-                score += 0.5 * float(len(overlap_q)) / float(max(1, len(query_tokens)))
+                score += 0.5 * float(len(overlap_q)) / float(max(1, len(eff_query)))
         return score
 
     def prune_candidates(
