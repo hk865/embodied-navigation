@@ -1191,6 +1191,257 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertAlmostEqual(sm["headline_metrics"]["sr"], 0.5, places=4)
             self.assertAlmostEqual(sm["headline_metrics"]["non_transport_error_sr"], 1.0, places=4)
 
+    def test_dsh_two_layer_offload_30deg_turning_and_ref_preservation(self) -> None:
+        import hashlib
+        from PIL import Image
+
+        from embodied_navigation.agent import deepseek_image_tokens as pkg_deepseek_image_tokens
+        from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+        from embodied_navigation.agent.runtime import (
+            AssistantTurn,
+            EmbodiedAgentRuntime,
+            ImageAttachment,
+            PrefixStableContextManager,
+            ToolResult,
+            ToolSpec,
+            TurnUsage,
+            deepseek_image_tokens,
+        )
+
+        self.assertIs(pkg_deepseek_image_tokens, deepseek_image_tokens)
+
+        # 1) Exact DeepSeek v41 vision token formula + pure OpenAI JSON schema
+        self.assertEqual(deepseek_image_tokens(512, 512), 184)
+        self.assertEqual(deepseek_image_tokens(1024, 1024), 652)
+        self.assertLessEqual(deepseek_image_tokens(2048, 2048), 1024)
+        self.assertLessEqual(deepseek_image_tokens(4096, 2048), 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+
+            def _make_jpg(name: str, w: int, h: int, color: tuple[int, int, int] = (20, 40, 60)) -> Path:
+                p = out_dir / f"{name}.jpg"
+                Image.new("RGB", (w, h), color).save(p, format="JPEG", quality=85)
+                return p
+
+            p512 = _make_jpg("img512", 512, 512, (10, 20, 30))
+            p1024 = _make_jpg("img1024", 1024, 1024, (40, 50, 60))
+            ctx_tok = PrefixStableContextManager(
+                system_prompt="SYS",
+                initial_task_prompt="Inspect tokens",
+                allowed_image_roots=[out_dir],
+                max_context_tokens=1_000_000,
+                soft_compaction_tokens=350_000,
+                image_compress_max_bytes=None,
+            )
+            ctx_tok.append_observation_turn(
+                "obs",
+                images=[ImageAttachment(p512, "img512"), ImageAttachment(p1024, "img1024")],
+            )
+            msgs = ctx_tok.build_messages()
+            img_parts = [p for p in msgs[1]["content"] if isinstance(p, dict) and p.get("type") == "image_url"]
+            self.assertEqual(len(img_parts), 2)
+            for p in img_parts:
+                self.assertLessEqual(set(p["image_url"].keys()), {"url", "detail"})
+            h512 = hashlib.sha1(img_parts[0]["image_url"]["url"].encode("ascii")).hexdigest()
+            h1024 = hashlib.sha1(img_parts[1]["image_url"]["url"].encode("ascii")).hexdigest()
+            self.assertEqual(ctx_tok._image_url_tokens.get(h512), 184)
+            self.assertEqual(ctx_tok._image_url_tokens.get(h1024), 652)
+
+            # 2) Layer 1 batch image offload preserves _turn_groups & text, compaction_count stays 0
+            ctx = PrefixStableContextManager(
+                system_prompt="SYS",
+                initial_task_prompt="Explore hallway",
+                allowed_image_roots=[out_dir],
+                max_context_tokens=1_000_000,
+                soft_compaction_tokens=350_000,
+                max_active_images=25,
+                image_offload_batch=20,
+            )
+            ctx.append_observation_turn("start obs")
+            obs_paths = [_make_jpg(f"obs_{i}", 64, 64, ((i * 17) % 250, 80, 90)) for i in range(30)]
+            for idx, p in enumerate(obs_paths):
+                turn = AssistantTurn(
+                    content=f"step {idx}",
+                    tool_calls=(ToolCall(f"c_{idx}", "move", {"step": idx}),),
+                    usage=TurnUsage(prompt_tokens=1000, completion_tokens=50),
+                )
+                ctx.record_usage(turn.usage)
+                ctx.append_tool_exchange(
+                    turn,
+                    [
+                        ToolResult(
+                            call_id=f"c_{idx}",
+                            name="move",
+                            payload={"ok": True, "step": idx},
+                            images=(ImageAttachment(p, f"OBS_{idx}"),),
+                        )
+                    ],
+                )
+            groups_before = len(ctx._turn_groups)
+            self.assertEqual(groups_before, 31)
+            self.assertFalse(ctx.needs_token_compaction())
+            self.assertTrue(ctx.needs_image_offload())
+            off_res = ctx.offload_oldest_images()
+            self.assertEqual(off_res["offloaded_images"], 20)
+            self.assertEqual(off_res["after_images"], 10)
+            self.assertEqual(ctx.image_offload_count, 1)
+            self.assertEqual(ctx.compaction_count, 0)
+            self.assertEqual(len(ctx._turn_groups), groups_before)
+            self.assertFalse(ctx.needs_image_offload())
+            joined_text = json.dumps(ctx.build_messages(), ensure_ascii=False)
+            self.assertIn("step 0", joined_text)
+            self.assertIn("step 29", joined_text)
+
+            # 3) EmbodiedAgentRuntime two-layer pre-LLM check triggers image offload without compact()
+            look_imgs = [
+                ImageAttachment(_make_jpg(f"v_{k}", 64, 64, (k * 45, 20, 20)), f"V{k}")
+                for k in range(4)
+            ]
+
+            class _TwoLayerClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def complete_turn(self, messages, tools):
+                    self.calls += 1
+                    if self.calls == 1:
+                        return AssistantTurn(
+                            content="Looking around.",
+                            tool_calls=(ToolCall("t1", "look", {}),),
+                            usage=TurnUsage(prompt_tokens=1200, completion_tokens=40),
+                        )
+                    return AssistantTurn(
+                        content="Finished.",
+                        tool_calls=(ToolCall("t2", "finish_task", {"result_type": "arrived"}),),
+                        usage=TurnUsage(prompt_tokens=1300, completion_tokens=30),
+                    )
+
+            rt_ctx = PrefixStableContextManager(
+                system_prompt="SYS",
+                initial_task_prompt="Look then finish",
+                allowed_image_roots=[out_dir],
+                max_context_tokens=1_000_000,
+                soft_compaction_tokens=350_000,
+                max_active_images=3,
+                image_offload_batch=2,
+            )
+            rt = EmbodiedAgentRuntime(chat_client=_TwoLayerClient(), context=rt_ctx)
+            rt.register_tool(
+                ToolSpec("look", "Take 4 surround images", {"type": "object", "properties": {}}),
+                lambda call: ToolResult(
+                    call_id=call.call_id,
+                    name="look",
+                    payload={"ok": True},
+                    images=tuple(look_imgs),
+                ),
+            )
+            rt.register_tool(
+                ToolSpec("finish_task", "Finish", {"type": "object", "properties": {"result_type": {"type": "string"}}}),
+                lambda call: ToolResult(call_id=call.call_id, name="finish_task", payload={"allowed": True}),
+            )
+            run_res = rt.run_task(task_label="chair", initial_observation_text="start", max_turns=4)
+            self.assertEqual(run_res.context_metrics["compactions_count"], 0)
+            self.assertEqual(run_res.context_metrics["image_offload_count"], 1)
+            self.assertEqual(rt_ctx.image_offload_count, 1)
+            self.assertIn("image_offload", run_res.traces[1])
+            self.assertEqual(run_res.traces[1]["image_offload"]["offloaded_images"], 2)
+
+            # 4) Active TARGET_REFERENCE_IMAGE preserved across compact(), unpinned cleanly on subtask switch
+            ref_path = _make_jpg("ref_goal", 256, 256, (210, 15, 15))
+            ref_att = ImageAttachment(ref_path, "TARGET_REFERENCE_IMAGE")
+            ctx_ref = PrefixStableContextManager(
+                system_prompt="SYS",
+                initial_task_prompt="Subtask 0",
+                allowed_image_roots=[out_dir],
+                max_context_tokens=1_000_000,
+                soft_compaction_tokens=350_000,
+                max_active_images=2,
+                image_offload_batch=2,
+                keep_recent_groups=1,
+            )
+            ctx_ref.append_observation_turn("initial obs")
+            # Put one turn group before subtask 1 transition so ref_att sits inside _turn_groups[0].followup
+            ctx_ref.append_tool_exchange(
+                AssistantTurn(content="sub0", tool_calls=(ToolCall("s0", "move", {}),)),
+                [ToolResult(call_id="s0", name="move", payload={"ok": True})],
+            )
+            ctx_ref.set_active_reference_images((ref_att,))
+            ctx_ref.append_subtask_transition("Subtask 1: image goal", initial_images=[ref_att])
+            msgs_with_ref = ctx_ref.build_messages()
+            ref_urls = [
+                p["image_url"]["url"]
+                for m in msgs_with_ref
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            ]
+            self.assertEqual(len(ref_urls), 1)
+            ref_url = ref_urls[0]
+
+            for i in range(3):
+                ctx_ref.append_tool_exchange(
+                    AssistantTurn(content=f"probe {i}", tool_calls=(ToolCall(f"r_{i}", "move", {"step": i}),)),
+                    [
+                        ToolResult(
+                            call_id=f"r_{i}",
+                            name="move",
+                            payload={"ok": True},
+                            images=(ImageAttachment(_make_jpg(f"r_{i}", 64, 64, (i * 50, 90, 90)), f"OBS_{i}"),),
+                        )
+                    ],
+                )
+            ctx_ref.compact("Milestone after subtask 1 exploration")
+            post_msgs = ctx_ref.build_messages()
+            self.assertGreaterEqual(len(post_msgs), 3)
+            self.assertEqual(post_msgs[2]["role"], "assistant")
+            self.assertIsNotNone(ctx_ref._milestone_msg)
+            milestone_urls = [
+                p["image_url"]["url"]
+                for p in ctx_ref._milestone_msg["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            ]
+            self.assertIn(ref_url, milestone_urls)
+
+            # Switch subtask: clear active refs -> old ref is unpinned & stripped from _milestone_msg
+            ctx_ref.set_active_reference_images(())
+            ctx_ref.append_subtask_transition("Subtask 2: category goal")
+            post_sub2_json = json.dumps(ctx_ref.build_messages(), ensure_ascii=False)
+            self.assertNotIn(ref_url, post_sub2_json)
+
+            # 5) HabitatAgentRunner default turn_angle_deg == 30.0 & scan_surroundings(angle_deg=60) executes 2 steps
+            runner = HabitatAgentRunner(
+                scene_dataset_config="d.json",
+                scene_id="00877",
+                chat_client=object(),  # type: ignore[arg-type]
+                output_dir=out_dir / "runner",
+            )
+            self.assertEqual(runner.turn_angle_deg, 30.0)
+            self.assertEqual(runner.max_context_tokens, 1_000_000)
+            self.assertEqual(runner.soft_compaction_tokens, 350_000)
+            self.assertEqual(runner.max_active_images, 50)
+            self.assertEqual(runner.image_offload_batch, 20)
+
+            daemon = _StrictVerifierFakeDaemon(out_dir, depth_val=1.5)
+            orig_ingest = daemon.ingest_sensor_frame
+            daemon.ingest_sensor_frame = lambda **kw: {**orig_ingest(**kw), "zone_changed": False}  # type: ignore[method-assign]
+            prim_calls: list[tuple[str, int]] = []
+            tools = build_agent_tools(
+                daemon=daemon,
+                active_target_getter=lambda: "chair",
+                step_goal_fn=lambda g: {"status": "completed", "traveled_m": 0.5, "primitives": 2},
+                step_primitives_fn=lambda act, cnt: (
+                    prim_calls.append((act, int(cnt)))
+                    or {"status": "completed", "primitives": int(cnt), "traveled_m": 0.0}
+                ),
+                turn_step_deg=runner.turn_angle_deg,
+            )
+            tool_map = {sp.name: fn for sp, fn in tools}
+            spec_scan = next(sp for sp, _ in tools if sp.name == "scan_surroundings")
+            self.assertIn("30", spec_scan.description)
+            tool_map["scan_surroundings"](ToolCall("sc1", "scan_surroundings", {"angle_deg": 60, "direction": "left"}))
+            self.assertEqual(prim_calls, [("turn_left", 2)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,7 @@ def build_agent_tools(
     enable_pixel_goal: bool = True,
     hfov_deg: float = 90.0,
     approach_profile: str = "standard",
+    turn_step_deg: float = 30.0,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
     out_root = daemon.output_dir.resolve()
@@ -79,6 +80,9 @@ def build_agent_tools(
     map_feed_norm = normalize_map_feed_mode(map_feed_mode)
     approach_norm = normalize_approach_profile(approach_profile)
     cam_hfov_deg = float(hfov_deg)
+    turn_step_val = float(turn_step_deg)
+    if not math.isfinite(turn_step_val) or turn_step_val <= 0.0:
+        raise ValueError(f"turn_step_deg must be > 0, got {turn_step_deg!r}")
     obs_seq = [0]
 
     def _sync_surround_occ(obs: Any = None) -> Any:
@@ -269,7 +273,7 @@ def build_agent_tools(
             angle = float(call.arguments.get("angle_deg", 60.0))
         except (TypeError, ValueError):
             angle = 60.0
-        steps = max(1, min(8, int(round(abs(angle) / 15.0))))
+        steps = max(1, min(8, int(round(abs(angle) / max(1.0, turn_step_val)))))
         exec_info = step_primitives_fn(act, steps)
         ing = daemon.ingest_sensor_frame(
             force_keyframe=True,
@@ -894,7 +898,10 @@ def build_agent_tools(
         (
             ToolSpec(
                 name="scan_surroundings",
-                description="Turn in place (15..120 deg) to reveal hidden objects, doorways, or stairs.",
+                description=(
+                    f"Turn in place ({int(round(turn_step_val))}..120 deg) "
+                    "to reveal hidden objects, doorways, or stairs."
+                ),
                 parameters={
                     "type": "object",
                     "properties": {

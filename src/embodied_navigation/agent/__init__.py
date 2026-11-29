@@ -40,6 +40,7 @@ from embodied_navigation.agent.runtime import (
     ToolSpec,
     TurnUsage,
     build_default_deepseek_fallback,
+    deepseek_image_tokens,
     default_after_tool_hook,
     resolve_agent_thinking,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "build_agent_tools",
     "build_default_deepseek_fallback",
     "build_vlm_region_summarizer",
+    "deepseek_image_tokens",
     "default_after_tool_hook",
     "format_agent_candidates",
     "load_official_episodes",

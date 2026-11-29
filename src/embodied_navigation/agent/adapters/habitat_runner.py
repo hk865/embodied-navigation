@@ -68,10 +68,11 @@ class HabitatAgentRunner:
         vision_enhance_overlay: bool = True,
         vision_score_threshold: float = 0.25,
         vision_fuse_threshold: float = 0.35,
-        max_context_tokens: int = 200_000,
-        soft_compaction_tokens: int = 155_000,
-        max_active_images: int | None = 14,
-        max_payload_bytes: int | None = 10 * 1024 * 1024,
+        max_context_tokens: int = 1_000_000,
+        soft_compaction_tokens: int = 350_000,
+        max_active_images: int | None = 50,
+        max_payload_bytes: int | None = 14 * 1024 * 1024,
+        image_offload_batch: int = 20,
         image_compress_max_bytes: int | None = 200_000,
         image_jpeg_quality: int = 85,
         enable_vlm_region_summary: bool = True,
@@ -79,6 +80,7 @@ class HabitatAgentRunner:
         map_feed_mode: str = "global_only",
         enable_pixel_goal: bool = True,
         approach_profile: str = "standard",
+        turn_angle_deg: float = 30.0,
         gpu_device_id: int = 0,
         seed: int = 42,
     ) -> None:
@@ -98,6 +100,7 @@ class HabitatAgentRunner:
         self.soft_compaction_tokens = int(soft_compaction_tokens)
         self.max_active_images = max_active_images
         self.max_payload_bytes = max_payload_bytes
+        self.image_offload_batch = max(1, int(image_offload_batch))
         self.image_compress_max_bytes = image_compress_max_bytes
         self.image_jpeg_quality = int(image_jpeg_quality)
         self.enable_vlm_region_summary = bool(enable_vlm_region_summary)
@@ -105,6 +108,10 @@ class HabitatAgentRunner:
         self.map_feed_mode = normalize_map_feed_mode(map_feed_mode)
         self.enable_pixel_goal = bool(enable_pixel_goal)
         self.approach_profile = normalize_approach_profile(approach_profile)
+        turn_deg = float(turn_angle_deg)
+        if not math.isfinite(turn_deg) or turn_deg <= 0.0:
+            raise ValueError(f"turn_angle_deg must be > 0, got {turn_angle_deg!r}")
+        self.turn_angle_deg = turn_deg
         self.gpu_device_id = int(gpu_device_id)
         self.seed = int(seed)
 
@@ -151,10 +158,10 @@ class HabitatAgentRunner:
                 "move_forward", habitat_sim.agent.ActuationSpec(amount=0.25)
             ),
             "turn_left": habitat_sim.agent.ActionSpec(
-                "turn_left", habitat_sim.agent.ActuationSpec(amount=15.0)
+                "turn_left", habitat_sim.agent.ActuationSpec(amount=float(self.turn_angle_deg))
             ),
             "turn_right": habitat_sim.agent.ActionSpec(
-                "turn_right", habitat_sim.agent.ActuationSpec(amount=15.0)
+                "turn_right", habitat_sim.agent.ActuationSpec(amount=float(self.turn_angle_deg))
             ),
         }
         return habitat_sim.Simulator(habitat_sim.Configuration(sim_cfg, [agent_cfg]))
@@ -809,6 +816,7 @@ class HabitatAgentRunner:
                 map_feed_mode=self.map_feed_mode,
                 enable_pixel_goal=self.enable_pixel_goal,
                 approach_profile=self.approach_profile,
+                turn_step_deg=self.turn_angle_deg,
             )
 
             subtask_reports: list[dict[str, Any]] = []
@@ -920,6 +928,7 @@ class HabitatAgentRunner:
                     update_surround_occupancy(daemon, init_obs_raw)
                 init_obs_seq[0] += 1
                 init_imgs: list[ImageAttachment] = []
+                ref_imgs: list[ImageAttachment] = []
                 if (
                     private_ref_poses_by_subtask_id is not None
                     and subtask.subtask_id in private_ref_poses_by_subtask_id
@@ -939,12 +948,12 @@ class HabitatAgentRunner:
                         out_path=daemon.frames_dir / f"goal_ref_{safe_sid}.jpg",
                     )
                     if ref_path is not None:
-                        init_imgs.append(
-                            ImageAttachment(
-                                ref_path,
-                                "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
-                            )
+                        att_ref = ImageAttachment(
+                            ref_path,
+                            "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
                         )
+                        ref_imgs.append(att_ref)
+                        init_imgs.append(att_ref)
                 init_imgs.extend(
                     render_surround_images(
                         obs=init_obs_raw,
@@ -987,8 +996,17 @@ class HabitatAgentRunner:
 
                 # Create persistent PrefixStableContextManager on first valid subtask (or reset)
                 is_transition = shared_context is not None
-                if is_transition and shared_context is not None and shared_context.needs_compaction():
-                    shared_context.compact(daemon.milestone_summary(subtask.target_category))
+                if is_transition and shared_context is not None:
+                    shared_context.set_active_reference_images(())
+                    if shared_context.needs_token_compaction():
+                        shared_context.compact(daemon.milestone_summary(subtask.target_category))
+                    elif shared_context.needs_image_offload():
+                        shared_context.offload_oldest_images()
+                        if (
+                            shared_context._exceeds_image_or_payload_limits()
+                            and len(shared_context._turn_groups) > 1
+                        ):
+                            shared_context.compact(daemon.milestone_summary(subtask.target_category))
                 if shared_context is None:
                     shared_context = PrefixStableContextManager(
                         system_prompt=build_agent_system_prompt(
@@ -1009,6 +1027,7 @@ class HabitatAgentRunner:
                         keep_recent_groups=4,
                         max_active_images=self.max_active_images,
                         max_payload_bytes=self.max_payload_bytes,
+                        image_offload_batch=self.image_offload_batch,
                         image_compress_max_bytes=self.image_compress_max_bytes,
                         image_jpeg_quality=self.image_jpeg_quality,
                     )
@@ -1075,6 +1094,7 @@ class HabitatAgentRunner:
 
                 import json as _json
 
+                shared_context.set_active_reference_images(tuple(ref_imgs))
                 res: AgentRunResult = runtime.run_task(
                     task_label=subtask.target_category,
                     initial_observation_text=_json.dumps(init_obs, ensure_ascii=False, separators=(",", ":")),
@@ -1242,6 +1262,7 @@ class HabitatAgentRunner:
                 "map_feed_mode": self.map_feed_mode,
                 "enable_pixel_goal": self.enable_pixel_goal,
                 "approach_profile": self.approach_profile,
+                "turn_angle_deg": self.turn_angle_deg,
                 "memory_carryover": (False if independent_subtasks else self.memory_carryover),
                 "occupancy_carryover": (False if independent_subtasks else not self.reset_occupancy_per_subtask),
                 "vision_tools": {

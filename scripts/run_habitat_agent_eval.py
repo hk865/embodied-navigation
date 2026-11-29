@@ -56,8 +56,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional LLM turn cap per subtask (0 = unlimited, strictly governed by --max-primitive-steps 500).",
     )
     parser.add_argument("--max-primitive-steps", type=int, default=500)
-    parser.add_argument("--max-context-tokens", type=int, default=200_000)
-    parser.add_argument("--soft-compaction-tokens", type=int, default=155_000)
+    parser.add_argument("--max-context-tokens", type=int, default=1_000_000)
+    parser.add_argument("--soft-compaction-tokens", type=int, default=350_000)
+    parser.add_argument("--turn-angle-deg", type=float, default=30.0)
     parser.add_argument(
         "--eval-mode",
         choices=("sequential", "independent", "concurrent_independent"),
@@ -167,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         "map_feed_mode": str(args.map_feed_mode),
         "enable_pixel_goal": not bool(args.no_pixel_goal),
         "approach_profile": str(args.approach_profile),
+        "turn_angle_deg": float(args.turn_angle_deg),
     }
     out_dir = Path(args.output_dir)
     subtasks = [

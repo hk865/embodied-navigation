@@ -59,6 +59,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--map-feed-mode", choices=MAP_FEED_MODES, default="local_and_global")
     parser.add_argument("--no-pixel-goal", action="store_true", default=False)
     parser.add_argument("--approach-profile", choices=APPROACH_PROFILES, default="strict_viewpoint")
+    parser.add_argument("--turn-angle-deg", type=float, default=30.0)
     parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--gpu-device-id", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
@@ -136,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         map_feed_mode=str(args.map_feed_mode),
         enable_pixel_goal=not bool(args.no_pixel_goal),
         approach_profile=str(args.approach_profile),
+        turn_angle_deg=float(args.turn_angle_deg),
         gpu_device_id=int(args.gpu_device_id),
         seed=int(args.seed),
         resume=bool(args.resume),

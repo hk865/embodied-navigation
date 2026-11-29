@@ -1,6 +1,9 @@
 """Standalone Layer-7 EmbodiedAgentRuntime package (multi-turn, KV-cache friendly, task-agnostic)."""
 
-from embodied_navigation.agent.runtime.context import PrefixStableContextManager
+from embodied_navigation.agent.runtime.context import (
+    PrefixStableContextManager,
+    deepseek_image_tokens,
+)
 from embodied_navigation.agent.runtime.hooks import (
     AfterToolHook,
     BeforeFinishHook,
@@ -43,6 +46,7 @@ __all__ = [
     "ToolSpec",
     "TurnUsage",
     "build_default_deepseek_fallback",
+    "deepseek_image_tokens",
     "default_after_tool_hook",
     "resolve_agent_thinking",
     "strip_host_paths_recursive",

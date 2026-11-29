@@ -1105,10 +1105,11 @@ def run_official_benchmark(
     max_workers: int = 5,
     stop_radius_m: float = 1.0,
     memory_carryover: bool = True,
-    max_context_tokens: int = 200_000,
-    soft_compaction_tokens: int = 155_000,
-    max_active_images: int | None = 14,
-    max_payload_bytes: int | None = 10 * 1024 * 1024,
+    max_context_tokens: int = 1_000_000,
+    soft_compaction_tokens: int = 350_000,
+    max_active_images: int | None = 50,
+    max_payload_bytes: int | None = 14 * 1024 * 1024,
+    image_offload_batch: int = 20,
     image_compress_max_bytes: int | None = 200_000,
     image_jpeg_quality: int = 85,
     enable_vlm_region_summary: bool = True,
@@ -1116,6 +1117,7 @@ def run_official_benchmark(
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
     approach_profile: str = "standard",
+    turn_angle_deg: float = 30.0,
     gpu_device_id: int = 0,
     seed: int = 42,
     resume: bool = True,
@@ -1159,6 +1161,7 @@ def run_official_benchmark(
             "surround_mode": str(surround_mode),
             "map_feed_mode": str(map_feed_mode),
             "enable_pixel_goal": bool(enable_pixel_goal),
+            "turn_angle_deg": round(float(turn_angle_deg), 3),
             "subtasks_count": len(ep.subtasks),
             "subtask_ids": [st.subtask_id for st in ep.subtasks],
         }
@@ -1199,6 +1202,7 @@ def run_official_benchmark(
             benchmark=bench,
             total_target_episodes=len(episodes),
         )
+        summary["turn_angle_deg"] = round(float(turn_angle_deg), 3)
         atomic_write_json(out_root / "summary.json", summary)
         return summary
 
@@ -1230,6 +1234,7 @@ def run_official_benchmark(
                 "soft_compaction_tokens": int(soft_compaction_tokens),
                 "max_active_images": max_active_images,
                 "max_payload_bytes": max_payload_bytes,
+                "image_offload_batch": int(image_offload_batch),
                 "image_compress_max_bytes": image_compress_max_bytes,
                 "image_jpeg_quality": int(image_jpeg_quality),
                 "enable_vlm_region_summary": bool(enable_vlm_region_summary),
@@ -1237,6 +1242,7 @@ def run_official_benchmark(
                 "map_feed_mode": str(map_feed_mode),
                 "enable_pixel_goal": bool(enable_pixel_goal),
                 "approach_profile": str(approach_profile),
+                "turn_angle_deg": float(turn_angle_deg),
                 "gpu_device_id": int(gpu_device_id),
                 "seed": int(ep_seed),
             }

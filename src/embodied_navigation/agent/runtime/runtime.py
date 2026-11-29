@@ -187,13 +187,23 @@ class EmbodiedAgentRuntime:
                 break
 
             compaction_receipt: dict[str, Any] | None = None
-            if self.context.needs_compaction():
+            image_offload_receipt: dict[str, Any] | None = None
+            if self.context.needs_token_compaction():
                 ms_text = (
                     self.world_milestone_fn(task_label)
                     if self.world_milestone_fn is not None
                     else f"Active task: {task_label or 'unspecified'}."
                 )
                 compaction_receipt = self.context.compact(ms_text)
+            elif self.context.needs_image_offload():
+                image_offload_receipt = self.context.offload_oldest_images()
+                if self.context._exceeds_image_or_payload_limits() and len(self.context._turn_groups) > 1:
+                    ms_text = (
+                        self.world_milestone_fn(task_label)
+                        if self.world_milestone_fn is not None
+                        else f"Active task: {task_label or 'unspecified'}."
+                    )
+                    compaction_receipt = self.context.compact(ms_text)
 
             messages = self.context.build_messages()
             turn: AssistantTurn = self.chat_client.complete_turn(
@@ -231,6 +241,8 @@ class EmbodiedAgentRuntime:
                 trace_row["error_reason"] = turn.error_reason
             if compaction_receipt is not None:
                 trace_row["compaction"] = compaction_receipt
+            if image_offload_receipt is not None:
+                trace_row["image_offload"] = image_offload_receipt
 
             if turn.fallback:
                 consecutive_transport_errors += 1
