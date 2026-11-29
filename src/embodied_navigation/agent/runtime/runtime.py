@@ -240,7 +240,11 @@ class EmbodiedAgentRuntime:
                     break
                 if any(
                     tok in turn.error_reason
-                    for tok in ("context_length", "http_413", "http_400:invalid_request")
+                    for tok in (
+                        "context_length",
+                        "http_413",
+                        "http_400:invalid_request:payload_or_images",
+                    )
                 ) and (
                     len(self.context._turn_groups) > 1 or self.context.active_image_count() > 0
                 ):

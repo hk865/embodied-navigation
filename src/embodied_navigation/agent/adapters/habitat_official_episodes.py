@@ -1293,7 +1293,11 @@ def run_official_benchmark(
                 subtasks = _build_episode_subtask_specs(ep)
                 priv_gt = official_subtask_to_private_gt(ep.subtasks)
                 private_ref_poses = {
-                    st.subtask_id: (st.image_goal_pos_hab, st.image_goal_rot_xyzw)
+                    st.subtask_id: (
+                        st.image_goal_pos_hab,
+                        st.image_goal_rot_xyzw,
+                        st.image_goal_hfov_deg,
+                    )
                     for st in ep.subtasks
                     if st.goal_type == "image"
                     and st.image_goal_pos_hab is not None

@@ -172,7 +172,18 @@ def _classify_http_error(status: int, body_bytes: bytes) -> str:
             return "http_400:context_length"
         if any(kw in snippet for kw in ("content_filter", "policy", "safety", "refusal")):
             return "http_400:content_filter"
-        if any(kw in snippet for kw in ("too many images", "image", "payload", "size limit")):
+        if any(
+            kw in snippet
+            for kw in (
+                "too many images",
+                "image limit",
+                "max images",
+                "payload",
+                "size limit",
+                "too large",
+                "exceeds maximum",
+            )
+        ):
             return "http_400:invalid_request:payload_or_images"
         return "http_400:invalid_request"
     return f"http_{int(status)}"
@@ -185,7 +196,10 @@ def _classify_sse_error(err_obj: dict[str, Any]) -> str:
         return "content_filter_refusal"
     if any(kw in raw for kw in ("request too large", "payload too large", "413")):
         return "http_413:payload_too_large"
-    if any(kw in raw for kw in ("too many images", "payload", "size limit")):
+    if any(
+        kw in raw
+        for kw in ("too many images", "image limit", "max images", "payload", "size limit", "too large")
+    ):
         return "http_400:invalid_request:payload_or_images"
     if any(kw in raw for kw in ("context_length", "maximum context", "too long")):
         return "http_400:context_length"

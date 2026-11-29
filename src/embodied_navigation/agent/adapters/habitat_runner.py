@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -219,6 +219,7 @@ class HabitatAgentRunner:
         *,
         cam_pos_hab: Sequence[float],
         cam_rot_xyzw: Sequence[float],
+        hfov_deg: float | None = None,
         out_path: Path,
     ) -> Path | None:
         """Render a private GOAT reference image pose without altering robot state or maps."""
@@ -230,11 +231,28 @@ class HabitatAgentRunner:
         base_pos = np.asarray(cam_pos_hab[:3], dtype=np.float64) - sensor_offset_world
 
         def _capture_ref(raw_sim: Any) -> np.ndarray | None:
-            st_orig = raw_sim.agents[0].get_state()
-            orig_pos = np.array(st_orig.position, dtype=np.float32, copy=True)
-            orig_rot = st_orig.rotation
+            agent = raw_sim.agents[0]
+            st_orig = agent.get_state()
+            sensors_map = getattr(agent, "_sensors", None) or getattr(raw_sim, "_sensors", None)
+            color_sensor = (
+                sensors_map.get("color_sensor") if isinstance(sensors_map, Mapping) else None
+            )
+            orig_hfov: float | None = None
             try:
-                st_tmp = raw_sim.agents[0].get_state()
+                if (
+                    hfov_deg is not None
+                    and float(hfov_deg) > 0.0
+                    and color_sensor is not None
+                    and hasattr(color_sensor, "specification")
+                    and hasattr(color_sensor, "set_projection_params")
+                ):
+                    orig_spec = color_sensor.specification()
+                    orig_hfov = float(orig_spec.hfov)
+                    tmp_spec = color_sensor.specification()
+                    tmp_spec.hfov = float(hfov_deg)
+                    color_sensor.set_projection_params(tmp_spec)
+
+                st_tmp = agent.get_state()
                 st_tmp.position = base_pos.astype(np.float32)
                 try:
                     import quaternion as _quat  # type: ignore[import-not-found]
@@ -242,17 +260,28 @@ class HabitatAgentRunner:
                     st_tmp.rotation = _quat.quaternion(rw, rx, ry, rz)
                 except ImportError:
                     st_tmp.rotation = np.array([rw, rx, ry, rz], dtype=np.float32)
-                raw_sim.agents[0].set_state(st_tmp)
+                agent.set_state(st_tmp)
                 obs = raw_sim.get_sensor_observations()
                 rgb = obs.get("color_sensor") if isinstance(obs, dict) else None
                 if isinstance(rgb, np.ndarray) and rgb.ndim == 3 and rgb.shape[2] >= 3:
                     return np.array(rgb[:, :, :3], dtype=np.uint8, copy=True)
                 return None
             finally:
-                st_restore = raw_sim.agents[0].get_state()
-                st_restore.position = orig_pos
-                st_restore.rotation = orig_rot
-                raw_sim.agents[0].set_state(st_restore)
+                if orig_hfov is not None and color_sensor is not None:
+                    rest_spec = color_sensor.specification()
+                    rest_spec.hfov = orig_hfov
+                    color_sensor.set_projection_params(rest_spec)
+                if hasattr(st_orig, "sensor_states"):
+                    try:
+                        agent.set_state(
+                            st_orig,
+                            reset_sensors=False,
+                            infer_sensor_states=False,
+                        )
+                    except TypeError:
+                        agent.set_state(st_orig)
+                else:
+                    agent.set_state(st_orig)
 
         rgb_arr = self._on_sim(sim, _capture_ref)
         if rgb_arr is None:
@@ -276,7 +305,9 @@ class HabitatAgentRunner:
         start_rot_xyzw: Sequence[float] | None = None,
         private_gt_override: dict[str, list[HabitatObjectGT]] | None = None,
         private_ref_poses_by_subtask_id: Mapping[
-            str, tuple[Sequence[float], Sequence[float]]
+            str,
+            tuple[Sequence[float], Sequence[float]]
+            | tuple[Sequence[float], Sequence[float], float | None],
         ] | None = None,
         independent_subtasks: bool = False,
         shared_scene_host: Any = None,
@@ -890,12 +921,16 @@ class HabitatAgentRunner:
                 ):
                     import re as _re
 
-                    ref_pos, ref_rot = private_ref_poses_by_subtask_id[subtask.subtask_id]
+                    ref_spec = private_ref_poses_by_subtask_id[subtask.subtask_id]
+                    ref_pos = ref_spec[0]
+                    ref_rot = ref_spec[1]
+                    ref_hfov = float(ref_spec[2]) if len(ref_spec) >= 3 and ref_spec[2] is not None else None
                     safe_sid = _re.sub(r"[^A-Za-z0-9._-]+", "_", subtask.subtask_id).strip("._-") or "ref"
                     ref_path = self._render_reference_goal_image(
                         sim,
                         cam_pos_hab=ref_pos,
                         cam_rot_xyzw=ref_rot,
+                        hfov_deg=ref_hfov,
                         out_path=daemon.frames_dir / f"goal_ref_{safe_sid}.jpg",
                     )
                     if ref_path is not None:

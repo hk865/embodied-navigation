@@ -854,6 +854,9 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
         c400_img = _classify_http_error(400, b"too many images in request payload")
         self.assertEqual(c400_img, "http_400:invalid_request:payload_or_images")
         self.assertFalse(_is_retryable_failover_error(c400_img))
+        # Plain schema/param 400 mentioning 'image' must NOT be misclassified as payload_or_images!
+        c400_schema = _classify_http_error(400, b"invalid parameter in image_url detail enum")
+        self.assertEqual(c400_schema, "http_400:invalid_request")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -903,19 +906,60 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertLessEqual(ctx.active_image_count(), 3)
             self.assertLessEqual(rec["after_images"], 3)
 
-            # Single-group force_shrink degrades image_url blocks into text placeholders
+            # Single-group force_shrink degrades ONLY excess unprotected images & protects TARGET_REFERENCE_IMAGE!
             ctx_single = PrefixStableContextManager(
                 system_prompt="sys",
                 initial_task_prompt="find chair",
                 allowed_image_roots=[root],
                 keep_recent_groups=1,
+                max_active_images=2,
             )
             ctx_single.append_observation_turn(
                 "init",
-                images=[ImageAttachment(png_paths[0], "a"), ImageAttachment(png_paths[1], "b")],
+                images=[
+                    ImageAttachment(png_paths[0], "TARGET_REFERENCE_IMAGE (find this exact target)"),
+                    ImageAttachment(png_paths[1], "front"),
+                    ImageAttachment(png_paths[2], "left"),
+                    ImageAttachment(png_paths[3], "back"),
+                ],
             )
+            self.assertTrue(ctx_single.needs_compaction())
             ctx_single.compact("milestone", force_shrink=True)
-            self.assertLess(ctx_single.active_image_count(), 2)
+            # 4 images trimmed cleanly down to 2 (not wiped to 0!), AND TARGET_REFERENCE_IMAGE survives!
+            self.assertEqual(ctx_single.active_image_count(), 2)
+            kept_urls = [
+                pt["image_url"]["url"]
+                for m in ctx_single.build_messages()
+                if isinstance(m.get("content"), list)
+                for pt in m["content"]
+                if isinstance(pt, dict) and pt.get("type") == "image_url"
+            ]
+            ref_part = encode_image_part(png_paths[0], allowed_roots=[root])
+            assert ref_part is not None
+            self.assertIn(ref_part["image_url"]["url"], kept_urls)
+
+            # Plain schema 400 (http_400:invalid_request) must NOT trigger lossy compaction
+            class _Schema400Client:
+                def complete_turn(self, _messages, _specs):
+                    return AssistantTurn(
+                        fallback=True, error_reason="http_400:invalid_request", usage=TurnUsage()
+                    )
+
+            ctx_no_comp = PrefixStableContextManager(
+                system_prompt="sys",
+                initial_task_prompt="find chair",
+                allowed_image_roots=[root],
+                keep_recent_groups=2,
+            )
+            ctx_no_comp.append_observation_turn("t0", images=[ImageAttachment(png_paths[0], "a")])
+            ctx_no_comp.append_observation_turn("t1", images=[ImageAttachment(png_paths[1], "b")])
+            rt_schema400 = EmbodiedAgentRuntime(
+                chat_client=_Schema400Client(),  # type: ignore[arg-type]
+                context=ctx_no_comp,
+            )
+            res_400 = rt_schema400.run_task(task_label="chair")
+            self.assertFalse(res_400.completed)
+            self.assertEqual(ctx_no_comp.compaction_count, 0)
 
             # 4) Runtime recovers cleanly from http_400:invalid_request / http_413 via emergency compaction
             class _OversizeThenRecoverClient:
@@ -1006,25 +1050,43 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             state_box = types.SimpleNamespace(
                 position=np.array([4.0, 0.0, 4.0], dtype=np.float32),
                 rotation=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                sensor_states={"color_sensor": types.SimpleNamespace(position=[4.0, 1.2, 4.0])},
             )
             seen_cam_positions: list[list[float]] = []
+            seen_hfovs: list[float] = []
+            restore_kwargs_seen: list[dict[str, object]] = []
+            spec_obj = types.SimpleNamespace(hfov=90.0)
+
+            class _FakeColorSensor:
+                def specification(self):
+                    return types.SimpleNamespace(hfov=spec_obj.hfov)
+
+                def set_projection_params(self, spec):
+                    spec_obj.hfov = float(spec.hfov)
 
             class _RefAgent:
+                _sensors = {"color_sensor": _FakeColorSensor()}
+
                 def get_state(self):
                     return types.SimpleNamespace(
                         position=np.array(state_box.position, copy=True),
                         rotation=state_box.rotation,
+                        sensor_states=dict(state_box.sensor_states),
                     )
 
-                def set_state(self, st):
+                def set_state(self, st, **kwargs):
                     state_box.position = np.array(st.position, copy=True)
                     state_box.rotation = st.rotation
+                    state_box.sensor_states = dict(getattr(st, "sensor_states", {}))
+                    if kwargs:
+                        restore_kwargs_seen.append(kwargs)
 
             class _RefSim:
                 agents = [_RefAgent()]
 
                 def get_sensor_observations(self):
                     seen_cam_positions.append([round(float(v), 2) for v in state_box.position])
+                    seen_hfovs.append(float(spec_obj.hfov))
                     return {"color_sensor": np.full((32, 32, 3), 200, dtype=np.uint8)}
 
             runner = HabitatAgentRunner(
@@ -1037,10 +1099,17 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
                 _RefSim(),
                 cam_pos_hab=st_img.image_goal_pos_hab,
                 cam_rot_xyzw=st_img.image_goal_rot_xyzw,
+                hfov_deg=st_img.image_goal_hfov_deg,
                 out_path=root / "runner_out" / "frames" / "goal_ref_ep_7_g01.jpg",
             )
             assert out_ref is not None and out_ref.is_file()
             self.assertEqual(len(seen_cam_positions), 1)
+            self.assertEqual(seen_hfovs, [65.0])
+            self.assertEqual(spec_obj.hfov, 90.0)
+            self.assertEqual(
+                restore_kwargs_seen[-1],
+                {"reset_sensors": False, "infer_sensor_states": False},
+            )
             # Robot pose strictly restored to [4.0, 0.0, 4.0]
             self.assertEqual([round(float(v), 2) for v in state_box.position], [4.0, 0.0, 4.0])
 

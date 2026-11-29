@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any, Iterable, Sequence
 
 from embodied_navigation.agent.runtime.types import (
@@ -356,29 +357,75 @@ class PrefixStableContextManager:
             return True
         return False
 
-    def _degrade_oldest_images(self, *, min_drop: int = 0) -> int:
-        """Downgrade oldest ``image_url`` blocks to text placeholders when groups alone can't shrink."""
-        dropped = 0
+    @staticmethod
+    def _protected_image_ordinals(content: Sequence[Any]) -> set[int]:
+        """Identify 1-based image ordinals pinned as TARGET_REFERENCE_IMAGE."""
+        if not content or not isinstance(content[0], dict) or content[0].get("type") != "text":
+            return set()
+        txt = str(content[0].get("text", ""))
+        m = re.search(r"\[ATTACHED_IMAGES:\s*([^\]]+)\]", txt)
+        if not m:
+            return set()
+        pinned: set[int] = set()
+        for im in re.finditer(r"Image\s+(\d+):\s*([^;\]]+)", m.group(1)):
+            if "TARGET_REFERENCE_IMAGE" in im.group(2):
+                pinned.add(int(im.group(1)))
+        return pinned
+
+    def _has_droppable_image(self) -> bool:
         for grp in self._turn_groups:
             for msg in grp:
                 content = msg.get("content")
                 if not isinstance(content, list):
                     continue
+                pinned = self._protected_image_ordinals(content)
+                ord_idx = 0
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        ord_idx += 1
+                        if ord_idx not in pinned:
+                            return True
+        return False
+
+    def _degrade_oldest_images(self, *, min_drop: int = 0) -> int:
+        """Downgrade oldest non-pinned ``image_url`` blocks using live byte/image counters."""
+        dropped = 0
+        rem_imgs = self.active_image_count()
+        rem_bytes = self.estimate_payload_bytes()
+        placeholder_txt = "[historical image omitted during context compaction]"
+        placeholder_bytes = len(placeholder_txt.encode("utf-8")) + 24
+
+        def _need_more() -> bool:
+            if dropped < min_drop:
+                return True
+            if self.max_active_images is not None and rem_imgs > self.max_active_images:
+                return True
+            if self.max_payload_bytes is not None and rem_bytes > self.max_payload_bytes:
+                return True
+            return False
+
+        for grp in self._turn_groups:
+            for msg in grp:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                pinned = self._protected_image_ordinals(content)
+                ord_idx = 0
                 new_content: list[dict[str, Any]] = []
                 for part in content:
-                    need_more = (dropped < min_drop) or self._exceeds_image_or_payload_limits()
-                    if isinstance(part, dict) and part.get("type") == "image_url" and need_more:
-                        dropped += 1
-                        new_content.append(
-                            {
-                                "type": "text",
-                                "text": "[historical image omitted during context compaction]",
-                            }
-                        )
-                    else:
-                        new_content.append(part)
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        ord_idx += 1
+                        if ord_idx not in pinned and _need_more():
+                            img_obj = part.get("image_url")
+                            url_len = len(str(img_obj.get("url", ""))) if isinstance(img_obj, dict) else 0
+                            dropped += 1
+                            rem_imgs = max(0, rem_imgs - 1)
+                            rem_bytes = max(0, rem_bytes - (url_len + 48) + placeholder_bytes)
+                            new_content.append({"type": "text", "text": placeholder_txt})
+                            continue
+                    new_content.append(part)
                 msg["content"] = new_content
-                if not (dropped < min_drop or self._exceeds_image_or_payload_limits()):
+                if not _need_more():
                     return dropped
         return dropped
 
@@ -397,7 +444,7 @@ class PrefixStableContextManager:
 
     def needs_compaction(self) -> bool:
         if len(self._turn_groups) <= 1:
-            return False
+            return self._exceeds_image_or_payload_limits() and self._has_droppable_image()
         if self.estimate_next_turn_tokens() >= self.soft_compaction_tokens:
             return True
         return self._exceeds_image_or_payload_limits()
