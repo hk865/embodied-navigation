@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+import ctypes
+import errno
+import fcntl
+import hashlib
 import math
+import os
 from pathlib import Path
-import threading
+import re
+import shutil
+import tempfile
+import uuid
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -19,7 +28,70 @@ COLMAP_MANIFEST_SCHEMA = "embodied_navigation.colmap_export.v1"
 HUNYUAN3D_VRAM_BUDGET_LIMIT_GB = 14.0
 TWODGS_VRAM_BUDGET_LIMIT_GB = 16.0
 
-_GPU_SERIAL_LOCK = threading.Lock()
+@contextmanager
+def gpu_serial_lock(gpu_uuid=None):
+    """Unnamed jobs exclude all devices. Named jobs share the gate and lock one GPU."""
+    env = os.environ.copy()
+    if gpu_uuid is not None:
+        if not re.fullmatch(r"GPU-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", gpu_uuid):
+            raise ValueError("gpu_uuid must be a complete physical GPU UUID")
+        gpu_uuid = "GPU-" + gpu_uuid[4:].lower()
+        env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+    locks = [("all", fcntl.LOCK_EX if gpu_uuid is None else fcntl.LOCK_SH)]
+    if gpu_uuid:
+        locks.append((gpu_uuid, fcntl.LOCK_EX))
+    with ExitStack() as stack:
+        for key, mode in locks:
+            # Linux GPU jobs share the host IPC filesystem even with distinct TMPDIRs.
+            path = Path(os.devnull).with_name("shm") / f"embodied-navigation-gpu-{key}.lock"
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, mode)
+        yield env
+
+
+def safe_entity_name(entity_id):
+    """Make a single filesystem component that is also a valid USD prim identifier."""
+    prefix = re.sub(r"[^A-Za-z0-9_]", "_", entity_id)[:48]
+    suffix = hashlib.sha256(entity_id.encode()).hexdigest()[:20]
+    return f"asset_{prefix}_{suffix}"
+
+
+@contextmanager
+def atomic_bundle(output_dir, manifest_name):
+    """Publish immutable sibling generations through an atomically replaced relative link."""
+    target = Path(output_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
+    pointer = target.with_name(f".{target.name}-{uuid.uuid4().hex}.link")
+    try:
+        yield stage
+        if not (stage / manifest_name).is_file():
+            raise ValueError(f"missing bundle manifest {manifest_name}")
+        pointer.symlink_to(stage.name, target_is_directory=True)
+        try:
+            os.replace(pointer, target)
+        except IsADirectoryError:
+            try:
+                target.rmdir()  # A caller may have pre-created an empty destination.
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                if not (target / manifest_name).is_file():
+                    raise ValueError(f"existing directory is not a {manifest_name} bundle") from exc
+                # Only pre-generation, nonempty directories need Linux RENAME_EXCHANGE.
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.renameat2(-100, os.fsencode(pointer), -100, os.fsencode(target), 2) != 0:
+                    error = ctypes.get_errno()
+                    raise OSError(error, "cannot atomically migrate legacy bundle on this filesystem", target)
+                # The old real directory now has the unique pointer name.
+            else:
+                os.replace(pointer, target)
+    except BaseException:
+        if pointer.is_symlink():
+            pointer.unlink()
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def _to_world(points_local: np.ndarray, T_world_local: np.ndarray) -> np.ndarray:
@@ -41,21 +113,6 @@ def _rot_z(yaw_rad: float) -> np.ndarray:
     c = math.cos(float(yaw_rad))
     s = math.sin(float(yaw_rad))
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-
-def _robotics_zup_to_optical_extrinsic(camera_height_m: float) -> np.ndarray:
-    """Exact ``T_body_cam_optical`` matching ``backproject_depth_16bit_to_points(..., 'robotics_zup')``."""
-    T = np.eye(4, dtype=np.float64)
-    T[:3, :3] = np.array(
-        [
-            [0.0, 0.0, 1.0],
-            [-1.0, 0.0, 0.0],
-            [0.0, -1.0, 0.0],
-        ],
-        dtype=np.float64,
-    )
-    T[:3, 3] = np.array([0.0, 0.0, float(camera_height_m)], dtype=np.float64)
-    return T
 
 
 def _matrix_to_colmap_qvec_wxyz(R: np.ndarray) -> tuple[float, float, float, float]:

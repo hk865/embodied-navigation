@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from functools import wraps
+from inspect import signature
 import json
 import math
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -15,6 +18,7 @@ import numpy as np
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
+from ..camera_calibration import resolve_camera_calibration
 from ..causal_memory import (
     CausalMemoryLedger,
     backproject_depth_16bit_to_points,
@@ -25,44 +29,51 @@ from ..offline_recon_eval import (
     FreeSpaceRay,
     OfflineReconEvalReport,
     OfflineReconEvaluator,
-    raycast_triangles_moller_trumbore,
+    TriangleQuery,
 )
 from ._common import (
     COLMAP_MANIFEST_SCHEMA,
     PBR_BUNDLE_SCHEMA,
     TWODGS_VRAM_BUDGET_LIMIT_GB,
-    _GPU_SERIAL_LOCK,
+    atomic_bundle,
+    gpu_serial_lock,
+    safe_entity_name,
     _assert_relative_path_text,
     _matrix_to_colmap_qvec_wxyz,
 )
 from .mesh_derivation import (
     DerivedMeshScene,
-    _resolve_obs_optical_extrinsic,
     write_obj_and_mtl,
 )
 
-def _compute_box_uvs(vertices: np.ndarray, normals: np.ndarray) -> np.ndarray:
-    """Deterministic triplanar-style UV coordinates in [0.02, 0.98]^2 for texture baking."""
-    v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
-    if len(v) == 0:
-        return np.empty((0, 2), dtype=np.float64)
-    vmin = v.min(axis=0)
-    span = np.maximum(v.max(axis=0) - vmin, 1e-4)
-    vn = (v - vmin[None, :]) / span[None, :]
-    abs_n = np.abs(normals)
-    dom = np.argmax(abs_n, axis=1)
-    uv = np.empty((len(v), 2), dtype=np.float64)
-    # Project onto dominant orthogonal axes and tile into 3 horizontal strips to avoid overlap
-    m0 = dom == 0
-    m1 = dom == 1
-    m2 = dom == 2
-    uv[m0, 0] = 0.02 + 0.30 * vn[m0, 1]
-    uv[m0, 1] = 0.04 + 0.92 * vn[m0, 2]
-    uv[m1, 0] = 0.35 + 0.30 * vn[m1, 0]
-    uv[m1, 1] = 0.04 + 0.92 * vn[m1, 2]
-    uv[m2, 0] = 0.68 + 0.30 * vn[m2, 0]
-    uv[m2, 1] = 0.04 + 0.92 * vn[m2, 1]
-    return np.clip(uv, 0.01, 0.99)
+def _publish_bundle(manifest_name):
+    def decorate(export):
+        @wraps(export)
+        def publish(*args, **kwargs):
+            call = signature(export).bind(*args, **kwargs)
+            output_dir = call.arguments["output_dir"]
+            with atomic_bundle(output_dir, manifest_name) as stage:
+                call.arguments["output_dir"] = stage
+                result = export(*call.args, **call.kwargs)
+            return Path(output_dir) / manifest_name if isinstance(result, Path) else result
+        return publish
+    return decorate
+
+
+def _unwrap_face_corners(mesh, normals):
+    """Give each triangle a separate padded chart, preserving each original corner normal."""
+    corners = mesh.faces.reshape(-1)
+    count = mesh.num_faces
+    grid = math.ceil(math.sqrt(count))
+    ix = np.arange(count)
+    origin = np.column_stack((ix % grid, ix // grid))
+    chart = np.array([[0.12, 0.12], [0.88, 0.12], [0.12, 0.88]])
+    uv = ((origin[:, None, :] + chart) / grid).reshape(-1, 2)
+    expanded = TriangleMesh(
+        vertices=mesh.vertices[corners], faces=np.arange(len(corners)).reshape(-1, 3),
+        colors_rgb=mesh.colors_rgb[corners],
+    )
+    return expanded, normals[corners], uv, grid
 
 
 def _rasterize_albedo_texture(
@@ -202,8 +213,11 @@ def Xform "{safe_name}"
             {{
                 uniform token info:id = "UsdUVTexture"
                 asset inputs:file = @./textures/normal.png@
+                token inputs:sourceColorSpace = "raw"
+                float4 inputs:scale = (2, 2, 2, 1)
+                float4 inputs:bias = (-1, -1, -1, 0)
                 float2 inputs:st.connect = </{safe_name}/Looks/PBRMaterial/STReader.outputs:result>
-                normal3f outputs:rgb
+                float3 outputs:rgb
             }}
         }}
     }}
@@ -212,6 +226,7 @@ def Xform "{safe_name}"
     usda_path.write_text(content, encoding="utf-8")
 
 
+@_publish_bundle("asset_manifest.json")
 def export_pbr_asset_bundle(
     scene: DerivedMeshScene,
     output_dir: str | Path,
@@ -233,9 +248,10 @@ def export_pbr_asset_bundle(
             continue
         w_mesh = ent.world_mesh()
         w_nrm = ent.world_normals()
-        uvs = _compute_box_uvs(w_mesh.vertices, w_nrm)
+        w_mesh, w_nrm, uvs, grid = _unwrap_face_corners(w_mesh, w_nrm)
+        safe_prim = safe_entity_name(ent.entity_id)
 
-        ent_rel_dir = _assert_relative_path_text(f"assets/{ent.entity_id}", "entity_dir")
+        ent_rel_dir = _assert_relative_path_text(f"assets/{safe_prim}", "entity_dir")
         ent_dir = root / ent_rel_dir
         tex_dir = ent_dir / "textures"
         tex_dir.mkdir(parents=True, exist_ok=True)
@@ -243,7 +259,7 @@ def export_pbr_asset_bundle(
         rough_val = 0.86 if ent.entity_kind.startswith("plane_") else float(default_roughness)
         metal_val = float(default_metallic)
 
-        albedo_img = _rasterize_albedo_texture(uvs, w_mesh.faces, w_mesh.colors_rgb, size=int(texture_size))
+        albedo_img = _rasterize_albedo_texture(uvs, w_mesh.faces, w_mesh.colors_rgb, size=max(int(texture_size), grid * 6))
         rough_img = np.full((int(texture_size), int(texture_size)), int(round(rough_val * 255.0)), dtype=np.uint8)
         metal_img = np.full((int(texture_size), int(texture_size)), int(round(metal_val * 255.0)), dtype=np.uint8)
         normal_img = np.tile(np.array([128, 128, 255], dtype=np.uint8), (int(texture_size), int(texture_size), 1))
@@ -258,7 +274,7 @@ def export_pbr_asset_bundle(
             w_mesh,
             normals=w_nrm,
             uvs=uvs,
-            material_name=f"{ent.entity_id}_mat",
+            material_name=f"{safe_prim}_mat",
             mtl_filename="material.mtl",
             albedo_texture_rel="textures/albedo.png",
             roughness_texture_rel="textures/roughness.png",
@@ -269,7 +285,7 @@ def export_pbr_asset_bundle(
         )
         _write_entity_usda(
             ent_dir / "asset.usda",
-            prim_name=ent.entity_id,
+            prim_name=safe_prim,
             mesh=w_mesh,
             normals=w_nrm,
             uvs=uvs,
@@ -277,9 +293,6 @@ def export_pbr_asset_bundle(
             metallic_scalar=metal_val,
         )
 
-        safe_prim = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in ent.entity_id)
-        if not safe_prim or safe_prim[0].isdigit():
-            safe_prim = f"asset_{safe_prim}"
         scene_refs.append(
             f'    def Xform "{safe_prim}" (\n'
             f'        prepend references = @./{ent_rel_dir}/asset.usda@\n'
@@ -295,6 +308,11 @@ def export_pbr_asset_bundle(
                 "submap_id": ent.submap_id,
                 "anchor_observation_id": ent.anchor_observation_id,
                 "pose_revision": ent.pose_revision,
+                "resolved_revision": ent.resolved_revision,
+                "source_observation_ids": ent.source_observation_ids,
+                "source_revisions": ent.source_revisions,
+                "source_submaps": ent.source_submaps,
+                "geometry_provenance": "observations" if ent.has_geometry_evidence else "unproven",
                 "reused_prototype_id": ent.reused_prototype_id,
                 "completion_mode": ent.completion_mode,
                 "obj_rel": f"{ent_rel_dir}/mesh.obj",
@@ -309,6 +327,10 @@ def export_pbr_asset_bundle(
             }
         )
 
+    for entry in asset_entries:
+        referenced = [entry["obj_rel"], entry["mtl_rel"], entry["usda_rel"], *entry["pbr_slots"].values()]
+        if not all((root / rel).is_file() for rel in referenced):
+            raise ValueError(f"incomplete PBR files for entity {entry['entity_id']!r}")
     scene_usda_path = root / "scene.usda"
     scene_usda_content = (
         '#usda 1.0\n(\n    defaultPrim = "World"\n    metersPerUnit = 1.0\n    upAxis = "Z"\n)\n\n'
@@ -330,6 +352,7 @@ def export_pbr_asset_bundle(
     return manifest_path
 
 
+@_publish_bundle("colmap_manifest.json")
 def export_colmap_dataset(
     ledger: CausalMemoryLedger,
     output_dir: str | Path,
@@ -351,6 +374,7 @@ def export_colmap_dataset(
     point_observation_ids: Sequence[str] | None = None,
     point_pose_revisions: Sequence[int] | None = None,
     occlusion_mesh: TriangleMesh | DerivedMeshScene | None = None,
+    require_causal_occluder: bool = False,
     depth_occlusion_tol_m: float = 0.15,
 ) -> dict[str, Any]:
     """Export strictly causal-prefix camera poses, intrinsics & 3D points to COLMAP text format.
@@ -361,9 +385,12 @@ def export_colmap_dataset(
     - ``qvec = [qw, qx, qy, qz]`` representing ``R_cw`` such that
       ``quaternion_matrix(*qvec) == R_cw`` and camera world origin is ``-R_cw.T @ t_cw``.
     """
+    from PIL import Image
+
+    if max_points3d < 0:
+        raise ValueError("max_points3d must be nonnegative")
     prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
     obs_rows = prefix["observations"]
-    visible_obs_ids = {str(r["observation_id"]) for r in obs_rows}
     if points_world is not None and point_observation_ids is None:
         raise ValueError(
             "point_observation_ids is required when points_world is provided to enforce causal prefix filtering"
@@ -388,49 +415,20 @@ def export_colmap_dataset(
     used_img_names: set[str] = set()
     copied_images_count = 0
     missing_images: list[str] = []
+    unverified_image_sizes = []
     skipped_no_rgb: list[str] = []
+    skipped_no_pose: list[str] = []
 
     for row in obs_rows:
         oid = str(row["observation_id"])
-        ext_ver = str(row.get("extrinsic_ver", "v1"))
         meta = row.get("metadata") or {}
-        T_wo, used_rev = ledger.resolve_observation_world_pose(
-            oid, pose_revision=pose_revision, as_of_ns=as_of_ns
-        )
+        revision = prefix["submap_poses"].get(row["submap_id"])
+        if revision is None:
+            skipped_no_pose.append(oid)
+            continue
+        T_wo = np.asarray(revision["T_world_submap"]) @ row["T_submap_obs"]
+        used_rev = revision["pose_revision"]
         obs_revs[oid] = int(used_rev)
-
-        # Intrinsics
-        w_px = int(meta.get("width", width))
-        h_px = int(meta.get("height", height))
-        if isinstance(K, Mapping):
-            obs_K = K[oid] if oid in K else K.get(ext_ver)
-        elif K is not None:
-            obs_K = K
-        elif meta.get("K") is not None:
-            obs_K = np.asarray(meta["K"], dtype=np.float64)
-        else:
-            obs_K = None
-
-        if obs_K is not None:
-            Km = np.asarray(obs_K, dtype=np.float64).reshape(3, 3)
-            fx, fy, cx, cy = float(Km[0, 0]), float(Km[1, 1]), float(Km[0, 2]), float(Km[1, 2])
-        else:
-            fx = (0.5 * float(w_px)) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-            fy = fx
-            cx, cy = 0.5 * float(w_px), 0.5 * float(h_px)
-
-        T_bc = _resolve_obs_optical_extrinsic(
-            row,
-            T_body_cam_optical=T_body_cam_optical,
-            convention=convention,
-            camera_height_m=camera_height_m,
-            require_explicit_pinhole=True,
-        )
-        T_wc = T_wo @ T_bc
-        T_cw = invert(T_wc)
-        R_cw = T_cw[:3, :3]
-        t_cw = T_cw[:3, 3]
-        qw, qx, qy, qz = _matrix_to_colmap_qvec_wxyz(R_cw)
 
         # Require usable RGB image (and flat collision-free filename without '/')
         rgb_ref = row.get("rgb_ref")
@@ -449,17 +447,29 @@ def export_colmap_dataset(
         while cand_name in used_img_names:
             cand_name = f"{len(image_records) + 1}_{cand_name}"
 
-        if copy_images:
-            src_img = Path(str(rgb_ref))
-            if not src_img.is_absolute() and root_base is not None:
-                src_img = root_base / src_img
-            if not src_img.is_file():
-                missing_images.append(oid)
-                continue
-            dst_img = images_dir / cand_name
-            if src_img.resolve() != dst_img.resolve():
-                shutil.copy2(src_img, dst_img)
-            copied_images_count += 1
+        src_img = (root_base or Path()) / str(rgb_ref)
+        if src_img.is_file():
+            with Image.open(src_img) as image:
+                w_px, h_px = image.size
+            if copy_images:
+                shutil.copy2(src_img, images_dir / cand_name)
+                copied_images_count += 1
+        elif copy_images:
+            missing_images.append(oid)
+            continue
+        else:
+            # Reference-only exports also support ledgers whose RGB is on another host.
+            unverified_image_sizes.append(oid)
+            w_px, h_px = int(meta.get("width", width)), int(meta.get("height", height))
+        Km, T_bc = resolve_camera_calibration(
+            row, width=w_px, height=h_px, hfov_deg=hfov_deg, K=K,
+            T_body_cam_optical=T_body_cam_optical, convention=convention, camera_height_m=camera_height_m,
+        )
+        fx, fy, cx, cy = Km[0, 0], Km[1, 1], Km[0, 2], Km[1, 2]
+        T_wc = T_wo @ T_bc
+        T_cw = invert(T_wc)
+        R_cw, t_cw = T_cw[:3, :3], T_cw[:3, 3]
+        qw, qx, qy, qz = _matrix_to_colmap_qvec_wxyz(R_cw)
 
         used_img_names.add(cand_name)
         img_id = len(image_records) + 1
@@ -504,12 +514,13 @@ def export_colmap_dataset(
                 depth_m = load_depth_16bit_png(
                     dpath, scale_m_per_unit=float(row.get("depth_scale_m_per_unit", 0.001))
                 )
+                if depth_m.shape != (h_px, w_px):
+                    raise ValueError("registered RGB and depth dimensions must match")
                 obs_depth_maps[img_id] = depth_m
-                Km_obs = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
                 pts_w = backproject_depth_16bit_to_points(
                     depth_m,
                     T_wo,
-                    K=Km_obs,
+                    K=Km,
                     T_body_cam_optical=T_bc,
                     convention="pinhole_optical",
                     stride=depth_stride,
@@ -526,7 +537,7 @@ def export_colmap_dataset(
             raise ValueError(
                 "point_pose_revisions is required when points_world is exported under as_of_ns or pose_revision constraints"
             )
-        keep = np.array([str(oid) in visible_obs_ids for oid in point_observation_ids], dtype=bool)
+        keep = np.array([str(oid) in obs_revs for oid in point_observation_ids], dtype=bool)
         if point_pose_revisions is not None:
             if len(point_pose_revisions) != len(ext_pts):
                 raise ValueError("point_pose_revisions must match points_world length")
@@ -542,16 +553,19 @@ def export_colmap_dataset(
             pts3d_xyz.append(ext_pts)
 
     # Deduplicate / cap sparse 3D points and synthesize visibility-checked 2D-3D tracks
-    if pts3d_xyz:
+    if pts3d_xyz and max_points3d:
         all_pts = np.vstack(pts3d_xyz)
         if len(all_pts) > max_points3d:
-            step = max(1, len(all_pts) // int(max_points3d))
-            all_pts = all_pts[::step][:max_points3d]
+            # One midpoint per equal-population stratum across the full observation stream.
+            indices = ((np.arange(max_points3d) * 2 + 1) * len(all_pts)) // (2 * max_points3d)
+            all_pts = all_pts[indices]
     else:
         all_pts = np.empty((0, 3), dtype=np.float64)
 
     occ_mesh_obj: TriangleMesh | None = None
+    occluder_causality = "none"
     if isinstance(occlusion_mesh, DerivedMeshScene):
+        occluder_causality = "causal_scene"
         if as_of_ns is not None and (
             occlusion_mesh.as_of_ns is None or int(occlusion_mesh.as_of_ns) > int(as_of_ns)
         ):
@@ -566,18 +580,25 @@ def export_colmap_dataset(
                 f"occlusion_mesh pose_revision_cap={occlusion_mesh.pose_revision_cap} exceeds export cap {pose_revision}"
             )
         for ent in occlusion_mesh.entities:
-            if ent.anchor_observation_id not in visible_obs_ids:
+            if ent.anchor_observation_id not in obs_revs:
                 raise ValueError(
                     f"occlusion_mesh entity {ent.entity_id!r} references future anchor {ent.anchor_observation_id!r}"
                 )
-            if ent.anchor_observation_id in obs_revs and ent.pose_revision > obs_revs[ent.anchor_observation_id]:
-                raise ValueError(
-                    f"occlusion_mesh entity {ent.entity_id!r} pose_revision={ent.pose_revision} > resolved {obs_revs[ent.anchor_observation_id]}"
-                )
+            if ent.pose_revision != obs_revs[ent.anchor_observation_id]:
+                raise ValueError(f"occlusion_mesh anchor {ent.anchor_observation_id!r} has a stale revision")
+            for oid in set(ent.source_observation_ids) | set(ent.source_revisions):
+                if oid not in obs_revs or (oid in ent.source_revisions and ent.source_revisions[oid] != obs_revs[oid]):
+                    raise ValueError(f"occlusion_mesh source {oid!r} has future or stale pose evidence")
+            if not ent.has_geometry_evidence:
+                occluder_causality = "unproven"
         occ_mesh_obj = occlusion_mesh.to_combined_world_mesh()
     elif isinstance(occlusion_mesh, TriangleMesh):
+        occluder_causality = "unproven"
         occ_mesh_obj = occlusion_mesh
+    if require_causal_occluder and occluder_causality == "unproven":
+        raise ValueError("occlusion mesh has no verified causal provenance")
 
+    occluder = None if occ_mesh_obj is None else TriangleQuery(occ_mesh_obj.vertices, occ_mesh_obj.faces)
     img_points2d: dict[int, list[tuple[float, float, int]]] = {r["image_id"]: [] for r in image_records}
     point_tracks: list[list[tuple[int, int]]] = [[] for _ in range(len(all_pts))]
     occ_tol = float(depth_occlusion_tol_m)
@@ -604,16 +625,18 @@ def export_colmap_dataset(
             dmap = obs_depth_maps.get(iid)
             if dmap is not None:
                 dh, dw = dmap.shape[:2]
-                iu = np.clip(np.round(u[cand_indices]).astype(np.int32), 0, dw - 1)
-                iv = np.clip(np.round(v[cand_indices]).astype(np.int32), 0, dh - 1)
-                d_meas = dmap[iv, iu]
+                iu = np.rint(u[cand_indices]).astype(np.int64)
+                iv = np.rint(v[cand_indices]).astype(np.int64)
+                valid = (iu < dw) & (iv < dh)
+                cand_indices = cand_indices[valid]
+                d_meas = dmap[iv[valid], iu[valid]]
                 unoccluded_d = (~np.isfinite(d_meas)) | (d_meas <= 0.05) | (zc[cand_indices] <= d_meas + occ_tol)
                 cand_indices = cand_indices[unoccluded_d]
                 if len(cand_indices) == 0:
                     continue
 
             # 2. Geometric mesh raycast occlusion check when occlusion_mesh is provided
-            if occ_mesh_obj is not None and occ_mesh_obj.num_faces > 0:
+            if occluder is not None:
                 cam_o = rec["cam_origin_world"]
                 deltas = all_pts[cand_indices] - cam_o[None, :]
                 dists = np.linalg.norm(deltas, axis=1)
@@ -622,13 +645,8 @@ def export_colmap_dataset(
                     r_idx = cand_indices[valid_ray]
                     r_dirs = deltas[valid_ray] / dists[valid_ray][:, None]
                     r_orig = np.tile(cam_o, (len(r_idx), 1))
-                    hit_occ, _ = raycast_triangles_moller_trumbore(
-                        r_orig,
-                        r_dirs,
-                        occ_mesh_obj.vertices,
-                        occ_mesh_obj.faces,
-                        min_t=0.05,
-                        max_t=np.maximum(0.06, dists[valid_ray] - occ_tol),
+                    hit_occ, _ = occluder.first_hit(
+                        r_orig, r_dirs, 0.05, np.maximum(0.06, dists[valid_ray] - occ_tol)
                     )
                     keep_occ = np.ones(len(cand_indices), dtype=bool)
                     keep_occ[valid_ray] = ~hit_occ
@@ -696,7 +714,10 @@ def export_colmap_dataset(
         "num_points3d": int(len(all_pts)),
         "copied_images_count": copied_images_count,
         "missing_images": missing_images,
+        "unverified_image_sizes": unverified_image_sizes,
+        "occluder_causality": occluder_causality,
         "skipped_no_rgb": skipped_no_rgb,
+        "skipped_no_pose": skipped_no_pose,
         "sparse_dir_rel": "sparse/0",
         "images_dir_rel": "images",
     }
@@ -716,6 +737,7 @@ class TwoDGSComparisonRunner:
         repo_dir: str | Path | None = None,
         python_executable: str = "python3",
         iterations: int = 7000,
+        gpu_uuid: str | None = None,
         subprocess_runner: Callable[..., Any] | None = None,
     ) -> None:
         if backend not in ("2dgs", "pgsr"):
@@ -732,6 +754,7 @@ class TwoDGSComparisonRunner:
         self.serial_only = True
         self.repo_dir = Path(repo_dir) if repo_dir is not None else None
         self.python_executable = str(python_executable)
+        self.gpu_uuid = gpu_uuid
         self.iterations = int(iterations)
         self._subprocess_runner = subprocess_runner or subprocess.run
 
@@ -739,6 +762,9 @@ class TwoDGSComparisonRunner:
         return {
             "backend": self.backend,
             "vram_budget_gb": self.vram_budget_gb,
+            "gpu_uuid": self.gpu_uuid,
+            "enforced_vram_limit_gb": None,
+            "measured_peak_vram_gb": None,
             "vram_limit_gb": TWODGS_VRAM_BUDGET_LIMIT_GB,
             "serial_only": self.serial_only,
             "forbid_concurrent_gpu_jobs": ["online_sim", "hunyuan3d"],
@@ -789,28 +815,40 @@ class TwoDGSComparisonRunner:
                 "colmap_dir": str(colmap_dir),
                 "output_dir": str(out_path),
             }
-        with _GPU_SERIAL_LOCK:
-            for stale_name in ("results.json", "metrics.json"):
-                stale_file = out_path / stale_name
-                if stale_file.is_file():
-                    stale_file.unlink()
+        run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=out_path)).resolve()
+        cmd = self.build_command(colmap_dir=Path(colmap_dir).resolve(), output_dir=run_dir)
+        cmd[1] = str(Path(cmd[1]).resolve())
+        if Path(cmd[0]).is_file():
+            cmd[0] = str(Path(cmd[0]).resolve())
+        with gpu_serial_lock(self.gpu_uuid) as env:
             t0 = time.perf_counter()
             proc = self._subprocess_runner(
-                cmd, check=True, timeout=float(timeout_s), capture_output=True, text=True
+                cmd, check=True, timeout=float(timeout_s), capture_output=True, text=True, env=env, cwd=run_dir
             )
             elapsed_s = round(time.perf_counter() - t0, 4)
-        metrics = self.load_metrics(out_path)
+            metrics = self._read_metrics(run_dir)
+            atomic_write_json(out_path / "latest_run.json", {"run_dir": run_dir.name})
         return {
             "status": "completed",
             "command": cmd,
             "protocol": self.execution_protocol(),
+            "output_dir": str(run_dir),
             "elapsed_s": elapsed_s,
             "returncode": int(getattr(proc, "returncode", 0)),
             "metrics": metrics,
         }
 
     def load_metrics(self, output_dir: str | Path) -> dict[str, Any]:
-        out_path = Path(output_dir)
+        with gpu_serial_lock(self.gpu_uuid):
+            out_path = Path(output_dir)
+            latest = out_path / "latest_run.json"
+            if latest.is_file():
+                run_name = json.loads(latest.read_text(encoding="utf-8"))["run_dir"]
+                out_path /= _assert_relative_path_text(run_name, "run_dir")
+            return self._read_metrics(out_path)
+
+    @staticmethod
+    def _read_metrics(out_path: Path) -> dict[str, Any]:
         for fname in ("results.json", "metrics.json"):
             cand = out_path / fname
             if cand.is_file():

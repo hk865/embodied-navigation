@@ -12,6 +12,7 @@ import numpy as np
 
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
+from ..camera_calibration import resolve_camera_calibration
 from ..causal_memory import (
     CausalMemoryLedger,
     backproject_depth_16bit_to_points,
@@ -40,6 +41,62 @@ from .types import (
     _to_anchor_local,
     _to_world,
 )
+
+class _PointEvidence:
+    """Replay source for point inputs that have no ledger depth files."""
+
+    def __init__(self, points, observation_indices, observations, submaps, poses, normals,
+                 colors, config, tolerance, min_plane_points, objects):
+        self.config = config
+        self.tolerance = tolerance
+        self.min_plane_points = min_plane_points
+        self.original_ids = frozenset(obj.object_id for obj in objects)
+        self.samples = {}
+        order = np.argsort(observation_indices, kind="stable")
+        boundaries = np.cumsum(np.bincount(observation_indices))[:-1]
+        for oid, sid, rows in zip(observations, submaps, np.split(order, boundaries)):
+            pose = poses[oid]
+            self.samples[oid] = (
+                _to_anchor_local(points[rows], pose), sid,
+                None if normals is None else np.asarray(normals)[rows] @ pose[:3, :3],
+                None if colors is None else np.asarray(colors)[rows],
+            )
+
+    def rebuild(self, store, poses, revision):
+        points, normals, colors = [], [], []
+        observations, submaps = [], []
+        for oid, (local, sid, local_normals, rgb) in self.samples.items():
+            if oid not in poses:
+                continue
+            pose = poses[oid]
+            points.append(_to_world(local, pose))
+            observations.extend([oid] * len(local))
+            submaps.extend([sid] * len(local))
+            if local_normals is not None:
+                normals.append(local_normals @ pose[:3, :3].T)
+            if rgb is not None:
+                colors.append(rgb)
+        rebuilt = HybridSceneStore.build_from_point_observations(
+            points_world=np.vstack(points) if points else np.empty((0, 3)),
+            observation_ids=observations, submap_ids=submaps, obs_poses_world=poses,
+            normals_world=np.vstack(normals) if normals else None,
+            colors_rgb=np.vstack(colors) if colors else None,
+            config=self.config, detail_residual_tol_m=self.tolerance,
+            min_plane_points=self.min_plane_points, pose_revision=revision,
+            retain_point_evidence=False,
+        )
+        # Explicit observation-local residual assets are independent of clustering.
+        for obj in store.objects:
+            detail = store.detail_residuals.get(obj.residual_id)
+            if (obj.object_id not in self.original_ids and detail is not None
+                    and obj.observation_ids == (obj.anchor_observation_id,)
+                    and detail.source_observation_ids == obj.observation_ids
+                    and detail.anchor_observation_id == obj.anchor_observation_id
+                    and obj.anchor_observation_id in poses):
+                rebuilt.objects.append(obj)
+                rebuilt.detail_residuals[detail.residual_id] = detail
+        return rebuilt
+
 
 class HybridSceneStore(_HybridStoreRaycastIOMixin):
     """Hybrid Mesh + Detail Point-Cloud + Support/Skeleton Memory anchored to keyframes."""
@@ -71,6 +128,10 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         }
         self.pose_revision = int(pose_revision)
         self.raw_points_count = int(raw_points_count)
+        # Only external, in-memory point inputs need a replay source. Ledger builds
+        # reopen their immutable depth frames and serialized stores carry no such source.
+        self.point_evidence = None
+        self.requires_ledger_replay = False
         self._lock = RLock()
         self._anchor_indices = None
         self.anchor_submaps = dict(anchor_submaps or {})
@@ -92,6 +153,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         config: ObjectMeshConfig | None = None,
         detail_residual_tol_m: float = 0.06,
         min_plane_points: int = 24,
+        retain_point_evidence: bool = True,
     ) -> "HybridSceneStore":
         """Build a compressed hybrid Mesh + residual + support store from world observations."""
         cfg = config or ObjectMeshConfig()
@@ -442,6 +504,11 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             raw_points_count=n_pts,
         )
 
+        if retain_point_evidence:
+            store.point_evidence = _PointEvidence(
+                pts, obs_idx_arr, uniq_obs, uniq_sub, poses, normals_world, colors_rgb,
+                cfg, detail_residual_tol_m, min_plane_points, objects,
+            )
         store._refresh_support_relations()
         return store
 
@@ -501,8 +568,6 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         for row in obs_rows:
             oid = str(row["observation_id"])
             sid = str(row["submap_id"])
-            ext_ver = str(row.get("extrinsic_ver", "v1"))
-            meta = row.get("metadata") or {}
             revision = prefix["submap_poses"].get(sid)
             if revision is not None:
                 T_wo = np.asarray(revision["T_world_submap"]) @ row["T_submap_obs"]
@@ -522,15 +587,21 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             if revision is None:
                 continue
 
-            def calibration(value, key):
-                if isinstance(value, Mapping):
-                    value = value.get(oid, value.get(ext_ver))
-                return meta.get(key) if value is None else value
-
-            obs_K = calibration(K, "K")
-            obs_T_bc = calibration(T_body_cam_optical, "T_body_cam_optical")
             depth_m = load_depth_16bit_png(
                 dpath, scale_m_per_unit=float(row.get("depth_scale_m_per_unit", 0.001))
+            )
+            height, width = depth_m.shape
+            rgb_ref = row.get("rgb_ref")
+            if rgb_ref and ((root or Path()) / rgb_ref).is_file():
+                from PIL import Image
+
+                with Image.open((root or Path()) / rgb_ref) as rgb:
+                    if rgb.size != (width, height):
+                        raise ValueError("registered RGB and depth dimensions must match")
+            obs_K, obs_T_bc = resolve_camera_calibration(
+                row, width=width, height=height, hfov_deg=hfov_deg, K=K,
+                convention=convention, camera_height_m=camera_height_m,
+                T_body_cam_optical=T_body_cam_optical,
             )
             pts_w = backproject_depth_16bit_to_points(
                 depth_m,
@@ -539,8 +610,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 camera_height_m=camera_height_m,
                 K=obs_K,
                 T_body_cam_optical=obs_T_bc,
-                convention=convention or meta.get("camera_convention",
-                    "pinhole_optical" if obs_T_bc is not None else "robotics_zup"),
+                convention="pinhole_optical",
                 stride=stride,
             )
             if len(pts_w) == 0:
@@ -561,7 +631,9 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             obs_poses_world=poses_world,
             pose_revision=max_used_rev,
             config=config,
+            retain_point_evidence=False,
         )
+        store.requires_ledger_replay = True
         store.resolved_revisions = revisions
         store.anchor_submaps = submaps
         store._refresh_entity_poses(set(revisions))

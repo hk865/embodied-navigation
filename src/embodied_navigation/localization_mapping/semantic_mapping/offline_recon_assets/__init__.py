@@ -20,6 +20,7 @@ from ._common import (
     TWODGS_VRAM_BUDGET_LIMIT_GB,
 )
 from .completion_align import (
+    AlignmentCameraView,
     CompletionResult,
     GravityLockedAlignmentResult,
     GravityLockedSurfaceAligner,
@@ -51,6 +52,7 @@ __all__ = [
     "PBR_BUNDLE_SCHEMA",
     "PROTOTYPE_LIBRARY_SCHEMA",
     "TWODGS_VRAM_BUDGET_LIMIT_GB",
+    "AlignmentCameraView",
     "CompletionResult",
     "DerivedMeshEntity",
     "DerivedMeshScene",

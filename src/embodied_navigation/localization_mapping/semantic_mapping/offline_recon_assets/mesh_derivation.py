@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from itertools import chain
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -14,12 +15,14 @@ from scipy.spatial import cKDTree
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
+from ..camera_calibration import resolve_optical_extrinsic
 from ..causal_memory import CausalMemoryLedger
 from ..core import validate_rigid_pose
 from ..hybrid_store import DetailPointResidual, HybridObjectRecord, HybridSceneStore
 from ..object_mesh_memory import (
     ObjectMeshConfig,
     TriangleMesh,
+    cluster_foreground_objects,
     compute_obb_xy,
     estimate_oriented_normals,
     mesh_object_surface_nets,
@@ -31,7 +34,8 @@ _estimate_oriented_normals = estimate_oriented_normals
 from ._common import (
     OFFLINE_RECON_MANIFEST_SCHEMA,
     _assert_relative_path_text,
-    _robotics_zup_to_optical_extrinsic,
+    atomic_bundle,
+    safe_entity_name,
     _to_local,
     _to_world,
 )
@@ -410,7 +414,7 @@ def write_obj_and_mtl(
     if metallic_texture_rel:
         mtl_lines.append(f"map_Pm {_assert_relative_path_text(metallic_texture_rel, 'metallic_texture_rel')}")
     if normal_texture_rel:
-        mtl_lines.append(f"map_Bump {_assert_relative_path_text(normal_texture_rel, 'normal_texture_rel')}")
+        mtl_lines.append(f"norm {_assert_relative_path_text(normal_texture_rel, 'normal_texture_rel')}")
     out_mtl.write_text("\n".join(mtl_lines) + "\n", encoding="utf-8")
 
     has_uv = uvs is not None and len(uvs) == len(v)
@@ -464,6 +468,25 @@ class DerivedMeshEntity:
     reused_prototype_id: str | None = None
     completion_mode: str = "surface_nets"
 
+    source_submaps: dict[str, str] = field(default_factory=dict)
+    source_revisions: dict[str, int] = field(default_factory=dict)
+    baked_poses: dict[str, np.ndarray] = field(default_factory=dict)
+    # Immutable submap-local parts allow differential rebuild after loop closure.
+    mesh_parts: tuple[tuple[str, TriangleMesh], ...] = ()
+
+    # External completion does not carry the input observations of its prototype.
+    external_geometry_unverified: bool = False
+
+    @property
+    def has_geometry_evidence(self) -> bool:
+        sources = set(self.source_observation_ids)
+        return (not self.external_geometry_unverified and self.anchor_observation_id in sources
+                and sources == set(self.source_revisions) == set(self.source_submaps) == set(self.baked_poses))
+
+    @property
+    def resolved_revision(self) -> int:
+        return self.pose_revision
+
     def __post_init__(self) -> None:
         if self.center_anchor_xyz == (0.0, 0.0, 0.0) and self.mesh_anchor.num_vertices > 0:
             ca = self.mesh_anchor.vertices.mean(axis=0)
@@ -485,6 +508,61 @@ class DerivedMeshEntity:
         )
 
 
+def _assemble_parts(entity, poses):
+    """Rebuild a fused entity in its primary anchor using only contributing parts."""
+    to_anchor = invert(poses[entity.anchor_observation_id])
+    vertices, faces, colors = [], [], []
+    offset = 0
+    for oid, part in entity.mesh_parts:
+        vertices.append(_to_world(part.vertices, to_anchor @ poses[oid]))
+        faces.append(part.faces + offset)
+        colors.append(part.colors_rgb)
+        offset += part.num_vertices
+    mesh, normals, stats = clean_and_orient_mesh(
+        np.vstack(vertices), np.vstack(faces), np.vstack(colors), min_component_triangles=1
+    )
+    center = mesh.vertices.mean(axis=0)
+    extent, _ = _compute_obb_xy(mesh.vertices)
+    return replace(entity, mesh_anchor=mesh, normals_anchor=normals, clean_stats=stats,
+                   center_anchor_xyz=tuple(center), obb_extent_lwh_m=tuple(extent),
+                   reused_prototype_id=None, completion_mode="submap_parts", external_geometry_unverified=False)
+
+
+def _combine_submap_objects(entities, poses, cfg):
+    """Group connected B3 submap fragments while retaining their local triangles."""
+    objects = [e for e in entities if e.entity_kind == "object"]
+    if len({e.submap_id for e in objects}) < 2:
+        return entities
+    counts = [e.mesh_anchor.num_vertices for e in objects]
+    owners = np.repeat(np.arange(len(objects)), counts)
+    components = cluster_foreground_objects(np.vstack([e.world_vertices() for e in objects]), cfg)
+    # A fragment may itself have disconnected triangle islands.
+    groups = [{i} for i in range(len(objects))]
+    for rows in components:
+        indices = set(owners[rows])
+        if len({objects[i].submap_id for i in indices}) < 2:
+            continue
+        intersecting = [group for group in groups if group & indices]
+        groups = [group for group in groups if not group & indices]
+        groups.append(set.union(*intersecting))
+    replacements = {}
+    removed = set()
+    for group in groups:
+        if len(group) < 2:
+            continue
+        members = [objects[i] for i in sorted(group)]
+        first = members[0]
+        fused = replace(first, mesh_parts=tuple((e.anchor_observation_id, e.mesh_anchor) for e in members),
+                        source_observation_ids=tuple(dict.fromkeys(
+                            oid for e in members for oid in e.source_observation_ids)))
+        fused = _assemble_parts(fused, poses)
+        fused.center_world_xyz = tuple(_to_world(np.asarray([fused.center_anchor_xyz]),
+                                                  poses[first.anchor_observation_id])[0])
+        replacements[first.entity_id] = fused
+        removed.update(e.entity_id for e in members[1:])
+    return [replacements.get(e.entity_id, e) for e in entities if e.entity_id not in removed]
+
+
 class DerivedMeshScene:
     """Offline connected-mesh scene derived from a strict causal prefix snapshot.
 
@@ -499,6 +577,7 @@ class DerivedMeshScene:
         as_of_ns: int | None,
         pose_revision_cap: int | None,
         anchor_poses_world: dict[str, np.ndarray],
+        anchor_revisions: Mapping[str, int] | None = None,
         raw_points_count: int = 0,
         voxel_rebuild_count: int = 1,
     ) -> None:
@@ -509,15 +588,23 @@ class DerivedMeshScene:
             str(k): np.array(validate_rigid_pose(v), dtype=np.float64, copy=True)
             for k, v in anchor_poses_world.items()
         }
+        self.anchor_revisions = dict(anchor_revisions or {})
         self.raw_points_count = int(raw_points_count)
         self.voxel_rebuild_count = int(voxel_rebuild_count)
         self.reprojection_count = 0
+        self.geometry_as_of_ns = as_of_ns
+        self.entity_rebuild_count = 0
+        self._entities_by_id = {ent.entity_id: ent for ent in self.entities}
+        self.submap_entity_ids: dict[str, set[str]] = {}
+        self._observation_entities: dict[str, set[str]] = {}
+        for ent in self.entities:
+            for sid in set(ent.source_submaps.values()) | {ent.submap_id}:
+                self.submap_entity_ids.setdefault(sid, set()).add(ent.entity_id)
+            for oid in ent.source_observation_ids or (ent.anchor_observation_id,):
+                self._observation_entities.setdefault(oid, set()).add(ent.entity_id)
 
     def get_entity(self, entity_id: str) -> DerivedMeshEntity | None:
-        for ent in self.entities:
-            if ent.entity_id == entity_id:
-                return ent
-        return None
+        return self._entities_by_id.get(entity_id)
 
     def object_entities(self) -> list[DerivedMeshEntity]:
         return [e for e in self.entities if e.entity_kind == "object"]
@@ -550,6 +637,7 @@ class DerivedMeshScene:
         ent.clean_stats = cstats
         ent.reused_prototype_id = reused_prototype_id
         ent.completion_mode = str(completion_mode)
+        ent.external_geometry_unverified = True
         if cleaned.num_vertices > 0:
             ca = cleaned.vertices.mean(axis=0)
             ent.center_anchor_xyz = (float(ca[0]), float(ca[1]), float(ca[2]))
@@ -565,32 +653,54 @@ class DerivedMeshScene:
         *,
         pose_revision: int,
     ) -> int:
-        """Rigidly refresh entity poses atomically in O(1) per entity without voxel rebuild."""
-        rev = int(pose_revision)
-        for ent in self.entities:
-            if rev < ent.pose_revision:
-                raise ValueError(
-                    f"stale pose_revision {rev} < {ent.pose_revision} for {ent.entity_id!r}"
-                )
-        validated_poses = {
-            str(oid): np.array(validate_rigid_pose(mat), dtype=np.float64, copy=True)
-            for oid, mat in updated_obs_poses.items()
-        }
-        self.anchor_poses_world.update(validated_poses)
-        moved = 0
-        for ent in self.entities:
-            T_wa = self.anchor_poses_world.get(ent.anchor_observation_id)
-            if T_wa is None:
-                continue
-            ent.T_world_anchor = np.array(T_wa, dtype=np.float64, copy=True)
-            ent.pose_revision = rev
-            ca = np.asarray(ent.center_anchor_xyz, dtype=np.float64)
-            cw = T_wa[:3, :3] @ ca + T_wa[:3, 3]
-            ent.center_world_xyz = (float(cw[0]), float(cw[1]), float(cw[2]))
-            moved += 1
-        self.pose_revision_cap = rev
+        """Apply a partial pose update. Validate and stage all meshes before publishing."""
+        revisions = {oid: int(pose_revision) for oid in updated_obs_poses}
+        return self._apply_poses(updated_obs_poses, revisions, int(pose_revision))
+
+    def _apply_poses(self, updates, revisions, cap):
+        if cap is not None and self.pose_revision_cap is not None and cap < self.pose_revision_cap:
+            raise ValueError("stale pose_revision cap")
+        changed = {oid: np.array(validate_rigid_pose(pose), copy=True)
+                   for oid, pose in updates.items()}
+        affected = {eid for oid in changed for eid in self._observation_entities.get(oid, ())}
+        staged = []
+        for eid in sorted(affected):
+            ent = self._entities_by_id[eid]
+            sources = ent.source_observation_ids or (ent.anchor_observation_id,)
+            new_revs = {oid: revisions.get(oid, ent.source_revisions.get(oid, ent.pose_revision))
+                        for oid in sources}
+            anchor = ent.anchor_observation_id
+            if new_revs[anchor] < ent.pose_revision or any(
+                new_revs[oid] < ent.source_revisions.get(oid, 0) for oid in sources
+            ):
+                raise ValueError(f"stale pose_revision for {eid!r}")
+            poses = {oid: changed[oid] if oid in changed else self.anchor_poses_world[oid]
+                     for oid in sources}
+            fresh = ent
+            if len(set(ent.source_submaps.values())) > 1:
+                delta = poses[anchor] @ invert(ent.baked_poses[anchor])
+                if any(not np.allclose(poses[oid] @ invert(ent.baked_poses[oid]), delta,
+                                       rtol=0, atol=1e-6) for oid in sources):
+                    if not ent.mesh_parts:
+                        raise ValueError(f"missing submap-local geometry for {eid!r}")
+                    fresh = _assemble_parts(ent, poses)
+                    fresh.baked_poses = poses
+            world = poses[anchor]
+            center = world[:3, :3] @ fresh.center_anchor_xyz + world[:3, 3]
+            staged.append((ent, fresh, world, tuple(center), new_revs))
+        self.anchor_poses_world.update(changed)
+        self.anchor_revisions.update(revisions)
+        for ent, fresh, world, center, new_revs in staged:
+            if fresh is not ent:
+                ent.__dict__.update(vars(fresh))
+                self.entity_rebuild_count += 1
+            ent.T_world_anchor = world
+            ent.center_world_xyz = center
+            ent.pose_revision = new_revs[ent.anchor_observation_id]
+            ent.source_revisions = new_revs
+        self.pose_revision_cap = cap
         self.reprojection_count += 1
-        return moved
+        return len(staged)
 
     def reproject_from_ledger(
         self,
@@ -598,36 +708,30 @@ class DerivedMeshScene:
         *,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
+        submap_ids: Sequence[str] | None = None,
     ) -> int:
-        """O(1)-per-entity refresh of world transforms directly from ``CausalMemoryLedger``."""
-        effective_as_of_ns = self.as_of_ns if as_of_ns is None else int(as_of_ns)
-        if (
-            effective_as_of_ns is not None
-            and self.as_of_ns is not None
-            and effective_as_of_ns < int(self.as_of_ns)
-        ):
-            raise ValueError(
-                f"causal regression rejected: as_of_ns={effective_as_of_ns} < scene.as_of_ns={self.as_of_ns}"
-            )
-        updated: dict[str, np.ndarray] = {}
-        resolved_revs: list[int] = []
-        target_oids = {e.anchor_observation_id for e in self.entities} | set(self.anchor_poses_world.keys())
-        for oid in sorted(target_oids):
-            if oid not in ledger._observations:
-                continue
-            T_wo, rev = ledger.resolve_observation_world_pose(
-                oid, pose_revision=pose_revision, as_of_ns=effective_as_of_ns
-            )
-            updated[oid] = T_wo
-            resolved_revs.append(int(rev))
-        if pose_revision is not None:
-            target_rev = int(pose_revision)
-        elif resolved_revs:
-            target_rev = max(resolved_revs)
+        """Resolve the frozen observation set under the requested pose horizon."""
+        time = self.as_of_ns if as_of_ns is None else int(as_of_ns)
+        cap = self.pose_revision_cap if pose_revision is None else int(pose_revision)
+        if self.as_of_ns is not None and time < self.as_of_ns:
+            raise ValueError("causal regression rejected for pose horizon")
+        if submap_ids is None:
+            sources = self.anchor_poses_world.keys()
         else:
-            target_rev = 0
-        moved = self.reproject_poses(updated, pose_revision=target_rev)
-        self.as_of_ns = effective_as_of_ns
+            submaps = set(submap_ids)
+            entities = {eid for sid in submaps for eid in self.submap_entity_ids.get(sid, ())}
+            sources = {oid for eid in entities for oid, sid in self._entities_by_id[eid].source_submaps.items()
+                       if sid in submaps}
+        poses, revisions = {}, {}
+        frozen = as_of_ns is None and pose_revision is None
+        for oid in sources:
+            source_cap = self.anchor_revisions.get(oid, cap) if frozen else cap
+            pose, revision = ledger.resolve_observation_world_pose(oid, pose_revision=source_cap, as_of_ns=time)
+            if pose is None:
+                raise ValueError(f"no causally visible pose for {oid!r}")
+            poses[oid], revisions[oid] = pose, int(revision)
+        moved = self._apply_poses(poses, revisions, cap)
+        self.as_of_ns = time
         return moved
 
     def to_combined_world_mesh(
@@ -667,20 +771,24 @@ class DerivedMeshScene:
 
     def export_meshes(self, output_dir: str | Path) -> Path:
         """Export per-entity `.ply` and `.obj`/`.mtl` plus relative manifest."""
-        root = Path(output_dir)
-        root.mkdir(parents=True, exist_ok=True)
+        with atomic_bundle(output_dir, "derived_meshes_manifest.json") as root:
+            self._write_meshes(root)
+        return Path(output_dir) / "derived_meshes_manifest.json"
+
+    def _write_meshes(self, root: Path) -> None:
         manifest_entities: list[dict[str, Any]] = []
         for ent in self.entities:
             w_mesh = ent.world_mesh()
             w_nrm = ent.world_normals()
-            ply_rel = f"meshes/{ent.entity_id}.ply"
-            obj_rel = f"meshes/{ent.entity_id}.obj"
+            name = safe_entity_name(ent.entity_id)
+            ply_rel = f"meshes/{name}.ply"
+            obj_rel = f"meshes/{name}.obj"
             write_ply_mesh(root / ply_rel, w_mesh)
             write_obj_and_mtl(
                 root / obj_rel,
                 w_mesh,
                 normals=w_nrm,
-                material_name=f"mat_{ent.entity_id}",
+                material_name=f"mat_{name}",
             )
             manifest_entities.append(
                 {
@@ -690,6 +798,12 @@ class DerivedMeshScene:
                     "submap_id": ent.submap_id,
                     "anchor_observation_id": ent.anchor_observation_id,
                     "pose_revision": ent.pose_revision,
+                    "resolved_revision": ent.resolved_revision,
+                    "geometry_provenance": "observations" if ent.has_geometry_evidence else "unproven",
+                    "source_observation_ids": ent.source_observation_ids,
+                    "source_submaps": ent.source_submaps,
+                    "source_revisions": ent.source_revisions,
+                    "baked_poses": {oid: pose.tolist() for oid, pose in ent.baked_poses.items()},
                     "semantic_label": ent.semantic_label,
                     "reused_prototype_id": ent.reused_prototype_id,
                     "completion_mode": ent.completion_mode,
@@ -708,10 +822,12 @@ class DerivedMeshScene:
                 "pose_revision_cap": self.pose_revision_cap,
                 "voxel_rebuild_count": self.voxel_rebuild_count,
                 "reprojection_count": self.reprojection_count,
+                "geometry_as_of_ns": self.geometry_as_of_ns,
+                "entity_rebuild_count": self.entity_rebuild_count,
+                "raw_points_count": self.raw_points_count,
                 "entities": manifest_entities,
             },
         )
-        return manifest_path
 
 
 def _match_causal_instance_metadata(
@@ -751,32 +867,32 @@ def _match_causal_instance_metadata(
     return str(best_inst["label"]), app_keys, vec
 
 
-def _resolve_obs_optical_extrinsic(
-    obs_row: Mapping[str, Any],
-    *,
-    T_body_cam_optical: np.ndarray | Mapping[str, np.ndarray] | None,
-    convention: str,
-    camera_height_m: float,
-    require_explicit_pinhole: bool = False,
-) -> np.ndarray:
-    oid = str(obs_row["observation_id"])
-    ext_ver = str(obs_row.get("extrinsic_ver", "v1"))
-    meta = obs_row.get("metadata") or {}
-    if isinstance(T_body_cam_optical, Mapping):
-        obs_T_bc = T_body_cam_optical[oid] if oid in T_body_cam_optical else T_body_cam_optical.get(ext_ver)
-    elif T_body_cam_optical is not None:
-        obs_T_bc = T_body_cam_optical
-    elif meta.get("T_body_cam_optical") is not None:
-        obs_T_bc = np.asarray(meta["T_body_cam_optical"], dtype=np.float64)
-    elif convention == "robotics_zup":
-        obs_T_bc = _robotics_zup_to_optical_extrinsic(camera_height_m)
-    elif require_explicit_pinhole:
-        raise ValueError(
-            f"pinhole_optical export requires explicit T_body_cam_optical for {oid!r}"
-        )
-    else:
-        obs_T_bc = np.eye(4, dtype=np.float64)
-    return validate_rigid_pose(obs_T_bc)
+def _requires_prefix_rebuild(store, visible, poses, revisions, submaps):
+    # Disk stores lack a digest binding the measured inputs, calibration and
+    # clustering configuration to this ledger. An ID subset alone cannot prove
+    # equivalence, even when the plane fit has zero residual.
+    if not set(store.anchor_poses_world) <= visible:
+        return True
+    records = chain(
+        ((p, p.source_observation_ids) for p in store.planar_patches),
+        ((o, o.observation_ids) for o in store.objects),
+        ((r, r.source_observation_ids) for r in store.detail_residuals.values()),
+    )
+    for row, sources in records:
+        anchor = row.anchor_observation_id
+        if not sources or anchor not in sources or not set(sources) <= visible:
+            return True
+        if any(oid not in store.anchor_poses_world for oid in sources):
+            return True
+        if (row.pose_revision != revisions[anchor]
+                or any(store.resolved_revisions.get(oid) != revisions[oid] for oid in sources)):
+            return True
+        if len({submaps[oid] for oid in sources}) > 1:
+            # B3 emits submap-local primitives. A legacy fused primitive has
+            # no split geometry for a later differential update.
+            return True
+    return store.requires_ledger_replay or any(not np.allclose(poses[oid], baked, rtol=0, atol=1e-6)
+               for oid, baked in store.anchor_poses_world.items())
 
 
 def derive_connected_meshes_from_memory(
@@ -801,7 +917,6 @@ def derive_connected_meshes_from_memory(
     """Derive cleaned, consistently oriented connected meshes from a causal prefix snapshot."""
     cfg = config or ObjectMeshConfig()
     prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
-    visible_obs_ids = {str(o["observation_id"]) for o in prefix["observations"]}
 
     obs_poses: dict[str, np.ndarray] = {}
     obs_cam_poses: dict[str, np.ndarray] = {}
@@ -809,11 +924,13 @@ def derive_connected_meshes_from_memory(
     obs_submaps: dict[str, str] = {}
     for row in prefix["observations"]:
         oid = str(row["observation_id"])
-        T_wo, rev_used = ledger.resolve_observation_world_pose(
-            oid, pose_revision=pose_revision, as_of_ns=as_of_ns
-        )
+        revision = prefix["submap_poses"].get(row["submap_id"])
+        if revision is None:
+            continue
+        T_wo = np.asarray(revision["T_world_submap"]) @ row["T_submap_obs"]
+        rev_used = revision["pose_revision"]
         obs_poses[oid] = T_wo
-        obs_T_bc = _resolve_obs_optical_extrinsic(
+        obs_T_bc = resolve_optical_extrinsic(
             row,
             T_body_cam_optical=T_body_cam_optical,
             convention=convention,
@@ -824,7 +941,21 @@ def derive_connected_meshes_from_memory(
         obs_revs[oid] = int(rev_used)
         obs_submaps[oid] = str(row["submap_id"])
 
-    if store is None:
+    visible_obs_ids = set(obs_poses)
+    bounded = as_of_ns is not None or pose_revision is not None
+    replay = store is None
+    if bounded and store is not None:
+        depth_ids = {row["observation_id"] for row in prefix["observations"]
+                     if row.get("depth_16bit_png_ref") and row["observation_id"] in visible_obs_ids}
+        replay = (not depth_ids.issubset(store.anchor_poses_world)
+                  or _requires_prefix_rebuild(store, visible_obs_ids, obs_poses, obs_revs, obs_submaps))
+    elif store is not None:
+        # Older stores can already contain a single mesh fused across submaps.
+        # Recover split geometry while the ledger evidence is still available.
+        dependencies = chain((p.source_observation_ids for p in store.planar_patches),
+                             (o.observation_ids for o in store.objects))
+        replay = any(len({obs_submaps.get(oid) for oid in sources}) > 1 for sources in dependencies)
+    if replay:
         active_store = HybridSceneStore.build_from_causal_ledger(
             ledger,
             as_of_ns=as_of_ns,
@@ -838,6 +969,16 @@ def derive_connected_meshes_from_memory(
             config=cfg,
             base_dir=base_dir,
         )
+        if (store is not None and store.point_evidence is not None
+                and not any(row.get("depth_16bit_png_ref") for row in prefix["observations"])):
+            # External point-only datasets have no PNGs to reopen. Replay just
+            # their immutable local measurements at the same ledger poses.
+            if len(set(store.anchor_submaps.values())) > 1 and any(
+                oid in visible_obs_ids and not np.allclose(store.anchor_poses_world[oid], obs_poses[oid])
+                and store.pose_revision > obs_revs[oid] for oid in store.anchor_poses_world
+            ):
+                raise ValueError("multi-submap store exceeds the available ledger pose revision")
+            active_store = store.point_evidence.rebuild(store, obs_poses, max(obs_revs.values(), default=0))
     else:
         active_store = store
 
@@ -890,7 +1031,7 @@ def derive_connected_meshes_from_memory(
                 clean_stats=cstats,
                 center_world_xyz=(float(cw[0]), float(cw[1]), float(cw[2])),
                 obb_extent_lwh_m=(float(ext[0]), float(ext[1]), float(ext[2])),
-                source_observation_ids=(patch.anchor_observation_id,),
+                source_observation_ids=patch.source_observation_ids or (patch.anchor_observation_id,),
                 completion_mode="planar_quad",
             )
         )
@@ -906,30 +1047,15 @@ def derive_connected_meshes_from_memory(
             if any(oid not in visible_obs_ids for oid in res_check.source_observation_ids):
                 continue
 
-        # Guard against multi-submap stores baked at a higher per-submap revision than resolved causally
-        used_obs_for_rev = obj.observation_ids or (obj.anchor_observation_id,)
-        used_subs = {obs_submaps[oid] for oid in used_obs_for_rev if oid in obs_submaps}
-        if len(used_subs) > 1:
-            effective_store_rev = max(int(active_store.pose_revision), int(obj.pose_revision))
-            for oid in used_obs_for_rev:
-                if oid not in obs_submaps:
-                    continue
-                sm_id = obs_submaps[oid]
-                resolved_rev = obs_revs[oid]
-                store_sub_rev = ledger.resolve_submap_pose(sm_id, pose_revision=effective_store_rev)
-                store_rev_val = int(store_sub_rev.pose_revision) if store_sub_rev is not None else 0
-                if store_rev_val > resolved_rev:
-                    raise ValueError(
-                        f"object {obj.object_id!r} spans multiple submaps with submap {sm_id!r} "
-                        f"baked at pose_revision={store_rev_val} > resolved causal revision {resolved_rev}"
-                    )
-
         T_wa = obs_poses[obj.anchor_observation_id]
         T_aw = invert(T_wa)
         rev_used = obs_revs[obj.anchor_observation_id]
 
         # Camera optical centers observing this object, transformed into anchor frame
         used_obs = obj.observation_ids or (obj.anchor_observation_id,)
+        residual = residuals_by_parent.get(obj.object_id)
+        if residual is not None:
+            used_obs = tuple(dict.fromkeys((*used_obs, *residual.source_observation_ids)))
         cam_origins_anchor = [
             (T_aw @ obs_cam_poses[oid])[:3, 3] for oid in used_obs if oid in obs_cam_poses
         ]
@@ -997,11 +1123,18 @@ def derive_connected_meshes_from_memory(
             )
         )
 
+    entities = _combine_submap_objects(entities, obs_poses, cfg)
+    for ent in entities:
+        ent.source_revisions = {oid: obs_revs[oid] for oid in ent.source_observation_ids}
+        ent.source_submaps = {oid: obs_submaps[oid] for oid in ent.source_observation_ids}
+        ent.baked_poses = {oid: obs_poses[oid].copy() for oid in ent.source_observation_ids}
+
     return DerivedMeshScene(
         entities=entities,
         as_of_ns=as_of_ns,
         pose_revision_cap=pose_revision,
         anchor_poses_world=obs_poses,
+        anchor_revisions=obs_revs,
         raw_points_count=active_store.raw_points_count,
         voxel_rebuild_count=1,
     )

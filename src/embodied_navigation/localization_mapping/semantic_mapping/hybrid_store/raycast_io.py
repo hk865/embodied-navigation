@@ -292,7 +292,7 @@ class _HybridStoreRaycastIOMixin:
                     center_world_xyz=tuple(m["center_world_xyz"]),
                     area_m2=float(m["area_m2"]),
                     source_point_count=int(m["source_point_count"]),
-                    source_observation_ids=tuple(m.get("source_observation_ids", (m["anchor_observation_id"],))),
+                    source_observation_ids=tuple(m.get("source_observation_ids", ())),
                     residual_rms_m=float(m["residual_rms_m"]),
                     pose_revision=int(m["pose_revision"]),
                 )
@@ -406,7 +406,7 @@ class _HybridStoreRaycastIOMixin:
             k: np.asarray(v, dtype=np.float64)
             for k, v in (manifest.get("anchor_poses_world") or {}).items()
         }
-        return cls(
+        store = cls(
             planar_patches=planes,
             objects=objs,
             detail_residuals=residuals,
@@ -419,3 +419,5 @@ class _HybridStoreRaycastIOMixin:
             pose_revision=int(manifest.get("pose_revision", 0)),
             raw_points_count=int(manifest.get("raw_points_count", 0)),
         )
+        store.requires_ledger_replay = True
+        return store
