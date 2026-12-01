@@ -2,14 +2,79 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
+from itertools import groupby, product
 import math
 from typing import Sequence
 
 import numpy as np
 
-from ..causal_memory import CausalMemoryLedger, InstanceObservationLink
-from ._common import _inverse_transform_point, _l2_normalize, _transform_point
+from ..causal_memory import CausalMemoryLedger
+from ._common import _inverse_transform_point, _l2_normalize, _transform_point, prepare_submap_poses
+
+
+def _observation_order(link):
+    return (link["timestamp_ns"], link["learned_ns"], link["link_id"])
+
+
+def instance_observation_changes(records, as_of_ns):
+    """Yield changes to positive observations in causal publication order.
+
+    Inside a tracker version, the newest confirmed closure discards older
+    sensor evidence, including records that were delivered out of order.
+    """
+    active = {}
+    version = -1
+    closure = None
+    ordered = sorted((h for h in records if as_of_ns is None or h["learned_ns"] <= as_of_ns),
+                     key=lambda h: (h["learned_ns"], h["instance_version"], _observation_order(h)))
+    for ts, batch in groupby(ordered, key=lambda h: h["learned_ns"]):
+        removed, added = [], []
+        for link in batch:
+            if link["instance_version"] < version:
+                continue
+            if link["instance_version"] > version:
+                removed.extend(active.values())
+                active.clear()
+                version, closure = link["instance_version"], None
+            order = _observation_order(link)
+            if closure is not None and order <= closure:
+                continue
+            status = link["existence_status"]
+            if status in ("identity_swapped", "observed_empty_at_old_pose"):
+                closure = order
+                for key, prev in list(active.items()):
+                    if _observation_order(prev) <= closure:
+                        removed.append(active.pop(key))
+            elif status == "observed":
+                key = (link["observation_id"], link["appearance_key"])
+                previous = active.get(key)
+                if previous is None or _observation_order(previous) < order:
+                    if previous is not None:
+                        removed.append(previous)
+                    active[key] = link
+                    added.append(link)
+        # Suppress intermediate links inserted and withdrawn in one publication.
+        removed_ids = {link["link_id"] for link in removed}
+        added_ids = {link["link_id"] for link in added}
+        yield (ts, [link for link in removed if link["link_id"] not in added_ids],
+               [link for link in added if link["link_id"] not in removed_ids])
+
+
+def active_instance_observations(records, as_of_ns):
+    """Positive observations of one identity visible at this prefix."""
+    active = {}
+    for _, removed, added in instance_observation_changes(records, as_of_ns):
+        active.update((h["link_id"], h) for h in added)
+        for link in removed:
+            active.pop(link["link_id"], None)
+    newest = {}
+    for link in active.values():
+        oid = link["observation_id"]
+        newest[oid] = max(newest.get(oid, ()), _observation_order(link))
+    return {oid: order[1] for oid, order in newest.items()}
 
 
 @dataclass(frozen=True)
@@ -44,10 +109,19 @@ class AppearanceMatrixIndex:
         self._entries: dict[str, AppearanceEntry] = {}
         self._obs_to_keys: dict[str, list[str]] = {}
         self._entity_to_keys: dict[str, list[str]] = {}
-        self._ordered_keys: list[str] = []
-        self._matrix_cache: np.ndarray | None = None
-        self._matrix_dim: int | None = None
-        self.recompute_count: int = 0
+        self._shards: dict[tuple[str, int], list[tuple[list[str], np.ndarray]]] = {}
+        self._zero_keys: set[str] = set()
+        self._positions: dict[str, tuple[int, int]] = {}
+        self._pending_keys: list[str] = []
+        self._rebound_keys: set[str] = set()
+        self._neighbors: dict[str, dict[str, float]] = {}
+        self._incoming: dict[str, set[str]] = {}
+        self._neighbor_params: tuple[float, int] | None = None
+        self.recompute_count = 0
+        self.matrix_row_count = 0
+        self.matrix_build_count = 0
+        self.similarity_product_count = 0
+        self.query_product_count = 0
         self.last_rebound_count: int = 0
 
     @property
@@ -81,15 +155,12 @@ class AppearanceMatrixIndex:
             return False
 
         normed = _l2_normalize(vector)
-        if self._matrix_dim is None:
-            self._matrix_dim = int(normed.size)
-        elif int(normed.size) != self._matrix_dim:
-            raise ValueError(
-                f"Appearance dimension mismatch: expected {self._matrix_dim}, got {normed.size}"
-            )
-
-        hist_tuple = tuple(sorted((int(ts), str(eid)) for ts, eid in binding_history))
-        if not hist_tuple and entity_id:
+        normed.flags.writeable = False
+        # A clear after a bind at the same instant is the final state.
+        hist_tuple = tuple(sorted(dict(binding_history).items()))
+        if hist_tuple:
+            entity_learned_ns, entity_id = hist_tuple[-1]
+        elif entity_id:
             hist_tuple = ((int(entity_learned_ns or produced_ns), str(entity_id)),)
 
         entry = AppearanceEntry(
@@ -106,11 +177,21 @@ class AppearanceMatrixIndex:
             binding_history=hist_tuple,
         )
         self._entries[appearance_key] = entry
-        self._ordered_keys.append(appearance_key)
+        blocks = self._shards.setdefault((feature_model_ver, normed.size), [])
+        if not blocks or len(blocks[-1][0]) == blocks[-1][1].shape[0]:
+            blocks.append(([], np.empty((256, normed.size), dtype=np.float32)))
+            self.matrix_build_count += 1
+        keys, block = blocks[-1]
+        self._positions[appearance_key] = (len(blocks) - 1, len(keys))
+        block[len(keys)] = normed
+        keys.append(appearance_key)
+        self.matrix_row_count += 1
+        if not normed.any():
+            self._zero_keys.add(appearance_key)
+        self._pending_keys.append(appearance_key)
         self._obs_to_keys.setdefault(observation_id, []).append(appearance_key)
         if entity_id:
             self._entity_to_keys.setdefault(entity_id, []).append(appearance_key)
-        self._matrix_cache = None
         return True
 
     def sync_from_ledger(
@@ -118,68 +199,54 @@ class AppearanceMatrixIndex:
         ledger: CausalMemoryLedger,
         *,
         as_of_ns: int | None = None,
-        entity_by_observation: dict[str, str] | None = None,
-        entity_by_appearance_key: dict[str, str] | None = None,
-        entity_by_crop: dict[tuple[str, str], str] | None = None,
+        entity_by_observation: dict[str, tuple[int, str]] | None = None,
+        entity_by_appearance_key: dict[str, tuple[int, str]] | None = None,
+        entity_by_crop: dict[tuple[str, str], tuple[int, str]] | None = None,
     ) -> int:
         """Incrementally indexes & re-binds appearance vectors without recompute."""
         added = 0
         rebound = 0
         prefix = ledger.query_prefix(as_of_ns=as_of_ns)
-        obs_events: dict[str, list[tuple[int, str]]] = {}
-        app_events: dict[str, list[tuple[int, str]]] = {}
-        crop_events: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        obs_events = defaultdict(list)
+        app_events = defaultdict(list)
+        crop_events = defaultdict(list)
 
-        for inst in prefix.get("instances", ()):
-            if isinstance(inst, InstanceObservationLink):
-                inst_nid = f"inst:{inst.instance_id}"
-                l_ns = int(inst.learned_ns)
-                obs_events.setdefault(inst.observation_id, []).append((l_ns, inst_nid))
-                if inst.appearance_key:
-                    app_events.setdefault(inst.appearance_key, []).append((l_ns, inst_nid))
-            elif isinstance(inst, dict):
-                iid = str(inst.get("instance_id", ""))
-                if not iid:
-                    continue
-                inst_nid = f"inst:{iid}"
-                for h in inst.get("history", ()):
-                    h_oid = str(h.get("observation_id", ""))
-                    h_ns = int(h.get("learned_ns", 0))
-                    obs_events.setdefault(h_oid, []).append((h_ns, inst_nid))
-                    h_app = h.get("appearance_key")
-                    if h_app:
-                        h_app_s = str(h_app)
-                        app_events.setdefault(h_app_s, []).append((h_ns, inst_nid))
-                        if "::" in h_app_s:
-                            _, c_id = h_app_s.split("::", 1)
-                            crop_events.setdefault((h_oid, c_id), []).append((h_ns, inst_nid))
+        for inst in prefix["instances"]:
+            entity = f"inst:{inst['instance_id']}"
+            for ts, removed, added_links in instance_observation_changes(inst["history"], as_of_ns):
+                for links, delta in ((removed, -1), (added_links, 1)):
+                    for link in links:
+                        oid = link["observation_id"]
+                        event = (ts, entity, delta)
+                        obs_events[oid].append(event)
+                        key = link["appearance_key"]
+                        if key:
+                            app_events[key].append(event)
+                            if "::" in key:
+                                crop_events[(oid, key.split("::", 1)[1])].append(event)
 
-        # Construct causal transition timeline for whole-frame fallback:
-        # [ts_first -> inst_A], and if a second instance arrives at ts_multi -> "".
-        obs_timelines: dict[str, tuple[tuple[int, str], ...]] = {}
-        for oid, evs in obs_events.items():
-            evs_sorted = sorted(evs, key=lambda x: (x[0], x[1]))
-            seen_insts: set[str] = set()
-            tl: list[tuple[int, str]] = []
-            for ts, inst_nid in evs_sorted:
-                prev_cnt = len(seen_insts)
-                seen_insts.add(inst_nid)
-                if prev_cnt == 0 and len(seen_insts) == 1:
-                    tl.append((ts, inst_nid))
-                elif prev_cnt == 1 and len(seen_insts) >= 2:
-                    tl.append((ts, ""))
-                    break
-            obs_timelines[oid] = tuple(tl)
+        for external, events in ((entity_by_observation, obs_events),
+                                 (entity_by_appearance_key, app_events),
+                                 (entity_by_crop, crop_events)):
+            for key, binding in (external or {}).items():
+                if not isinstance(binding, tuple) or len(binding) != 2:
+                    raise ValueError("External binding requires (learned_ns, entity_id)")
+                ts, eid = binding
+                if as_of_ns is None or ts <= as_of_ns:
+                    events[key].append((ts, eid, 1))
 
-        def _compact_timeline(evs: list[tuple[int, str]]) -> tuple[tuple[int, str], ...]:
-            tl: list[tuple[int, str]] = []
-            for ts, eid in sorted(evs, key=lambda x: (x[0], x[1])):
-                if not tl or tl[-1][1] != eid:
-                    tl.append((ts, eid))
-            return tuple(tl)
-
-        app_timelines = {k: _compact_timeline(v) for k, v in app_events.items()}
-        crop_timelines = {k: _compact_timeline(v) for k, v in crop_events.items()}
+        def timeline(events):
+            active = Counter()
+            states = []
+            for ts, simultaneous in groupby(sorted(events), key=lambda event: event[0]):
+                for _, entity, change in simultaneous:
+                    active[entity] += change
+                    if not active[entity]:
+                        del active[entity]
+                entity = next(iter(active)) if len(active) == 1 else ""
+                if not states or states[-1][1] != entity:
+                    states.append((ts, entity))
+            return tuple(states)
 
         for app_key in prefix.get("appearance_keys", ()):
             rec = ledger._appearance_index.get(app_key)
@@ -188,24 +255,17 @@ class AppearanceMatrixIndex:
             if as_of_ns is not None and int(rec.produced_ns) > int(as_of_ns):
                 continue
 
-            if rec.appearance_key in app_timelines:
-                tl = app_timelines[rec.appearance_key]
-            elif rec.crop_id and (rec.observation_id, rec.crop_id) in crop_timelines:
-                tl = crop_timelines[(rec.observation_id, rec.crop_id)]
-            elif entity_by_appearance_key and rec.appearance_key in entity_by_appearance_key:
-                tl = ((int(rec.produced_ns), entity_by_appearance_key[rec.appearance_key]),)
-            elif entity_by_crop and rec.crop_id and (rec.observation_id, rec.crop_id) in entity_by_crop:
-                tl = ((int(rec.produced_ns), entity_by_crop[(rec.observation_id, rec.crop_id)]),)
-            elif rec.observation_id in obs_timelines:
-                tl = obs_timelines[rec.observation_id]
-            elif entity_by_observation and rec.observation_id in entity_by_observation:
-                tl = ((int(rec.produced_ns), entity_by_observation[rec.observation_id]),)
-            else:
-                tl = ()
-
-            resolved_entity, resolved_link_ns = (tl[-1][1], tl[-1][0]) if tl else ("", 0)
+            specific = app_events.get(app_key, []) + crop_events.get((rec.observation_id, rec.crop_id), [])
+            tl = timeline(specific)
+            if not rec.crop_id:
+                fallback = timeline(obs_events.get(rec.observation_id, []))
+                tl = tuple(event for event in fallback if not tl or event[0] < tl[0][0]) + tl
 
             existing = self._entries.get(app_key)
+            if existing is not None and as_of_ns is not None:
+                tl += tuple(event for event in existing.binding_history if event[0] > as_of_ns)
+            resolved_entity, resolved_link_ns = (tl[-1][1], tl[-1][0]) if tl else ("", 0)
+
             if existing is not None:
                 if (
                     existing.entity_id != resolved_entity
@@ -216,19 +276,11 @@ class AppearanceMatrixIndex:
                         keys_list = self._entity_to_keys[existing.entity_id]
                         if app_key in keys_list:
                             keys_list.remove(app_key)
-                    self._entries[app_key] = AppearanceEntry(
-                        appearance_key=existing.appearance_key,
-                        observation_id=existing.observation_id,
-                        frame_id=existing.frame_id,
-                        feature_model_ver=existing.feature_model_ver,
-                        produced_ns=existing.produced_ns,
-                        vector=existing.vector,
-                        entity_id=resolved_entity,
-                        source_label=existing.source_label,
-                        crop_id=existing.crop_id,
-                        entity_learned_ns=int(resolved_link_ns),
+                    self._entries[app_key] = replace(
+                        existing, entity_id=resolved_entity, entity_learned_ns=resolved_link_ns,
                         binding_history=tl,
                     )
+                    self._rebound_keys.add(app_key)
                     if resolved_entity:
                         ent_keys = self._entity_to_keys.setdefault(resolved_entity, [])
                         if app_key not in ent_keys:
@@ -253,13 +305,76 @@ class AppearanceMatrixIndex:
         self.last_rebound_count = rebound
         return added
 
-    def _ensure_matrix(self) -> np.ndarray | None:
-        if not self._ordered_keys:
-            return None
-        if self._matrix_cache is None:
-            rows = [self._entries[k].vector for k in self._ordered_keys]
-            self._matrix_cache = np.vstack(rows).astype(np.float32)
-        return self._matrix_cache
+    def update_neighbors(self, *, min_similarity: float, max_neighbors: int):
+        """Maintain each row's K best earlier cross-frame neighbors.
+
+        Only newly appended rows need dot products. A late arrival competes for
+        the bounded lists of later rows. Their edges start at the later vector's
+        production time, so replay order does not change the causal graph.
+        """
+        if not math.isfinite(min_similarity) or max_neighbors < 0:
+            raise ValueError("Expected finite similarity threshold and nonnegative neighbor limit")
+        params = (min_similarity, max_neighbors)
+        rebuild = self._neighbor_params != params
+        before = {}
+        if rebuild:
+            if self._neighbor_params is not None:
+                # These rows already had neighbor lists under the previous settings.
+                self.recompute_count += len(self._entries) - len(self._pending_keys)
+            before = {key: row.copy() for key, row in self._neighbors.items()}
+            self._neighbors.clear()
+            self._incoming.clear()
+        pending = list(self._entries) if rebuild else self._pending_keys
+        for key in pending:
+            current = self._entries[key]
+            if max_neighbors and key not in self._zero_keys:
+                blocks = self._shards[current.feature_model_ver, current.vector.size]
+                own_block, own_row = self._positions[key]
+                for block_idx in range(own_block + 1):
+                    keys, matrix = blocks[block_idx]
+                    stop = own_row if block_idx == own_block else len(keys)
+                    # Insertion order bounds the comparison window. Causal time
+                    # below chooses the direction independently for late arrivals.
+                    scores = np.einsum("ij,j->i", matrix[:stop], current.vector)
+                    self.similarity_product_count += stop
+                    for pos in np.flatnonzero((scores > 0) & (scores >= min_similarity)):
+                        score = scores[pos]
+                        peer = keys[pos]
+                        if self._entries[peer].observation_id == current.observation_id:
+                            continue
+                        row_key, neighbor = key, peer
+                        if (current.produced_ns, key) < (self._entries[peer].produced_ns, peer):
+                            row_key, neighbor = peer, key
+                        row = self._neighbors.setdefault(row_key, {})
+                        similarity = min(1.0, float(score))
+                        worst = None
+                        if len(row) >= max_neighbors:
+                            worst = max(row, key=lambda k: (-row[k], k))
+                            if (-similarity, neighbor) >= (-row[worst], worst):
+                                continue
+                        if row_key not in before:
+                            before[row_key] = row.copy()
+                        if worst is not None:
+                            del row[worst]
+                            self._incoming[worst].discard(row_key)
+                        row[neighbor] = similarity
+                        self._incoming.setdefault(neighbor, set()).add(row_key)
+
+        changed = {}
+        removed = set()
+        for later, previous in before.items():
+            row = self._neighbors.get(later, {})
+            removed.update((early, later) for early in previous.keys() - row.keys())
+            changed.update({(early, later): sim for early, sim in row.items()
+                            if previous.get(early) != sim})
+        for key in self._rebound_keys:
+            changed.update({(early, key): sim for early, sim in self._neighbors.get(key, {}).items()})
+            for later in self._incoming.get(key, ()):
+                changed[key, later] = self._neighbors[later][key]
+        self._pending_keys.clear()
+        self._rebound_keys.clear()
+        self._neighbor_params = params
+        return changed, removed
 
     @staticmethod
     def entity_binding_at(
@@ -296,7 +411,7 @@ class AppearanceMatrixIndex:
         if as_of_ns is None:
             return entry
         eid, l_ns = cls.entity_binding_at(entry, as_of_ns)
-        if eid == entry.entity_id and l_ns == entry.entity_learned_ns:
+        if not entry.binding_history or entry.binding_history[-1][0] <= as_of_ns:
             return entry
         return AppearanceEntry(
             appearance_key=entry.appearance_key,
@@ -325,33 +440,38 @@ class AppearanceMatrixIndex:
         allowed_entity_ids: set[str] | None = None,
     ) -> list[tuple[AppearanceEntry, float]]:
         """Exact O(Nd) dense cosine similarity search under causal prefix."""
-        mat = self._ensure_matrix()
-        if mat is None or top_k <= 0:
+        if top_k <= 0:
             return []
         q = _l2_normalize(query_vector)
-        if int(q.size) != int(mat.shape[1]):
-            raise ValueError(
-                f"Query dimension mismatch: expected {mat.shape[1]}, got {q.size}"
-            )
-        scores = mat @ q  # Exact dense cosine O(Nd)
-
-        hits: list[tuple[AppearanceEntry, float]] = []
-        for idx, key in enumerate(self._ordered_keys):
-            entry = self._entries[key]
-            if as_of_ns is not None and entry.produced_ns > int(as_of_ns):
-                continue
-            if feature_model_ver and entry.feature_model_ver != feature_model_ver:
-                continue
-            if (
-                allowed_observation_ids is not None
-                and entry.observation_id not in allowed_observation_ids
-            ):
-                continue
-            view = self.sanitized_entry_at(entry, as_of_ns)
-            if allowed_entity_ids is not None and view.entity_id not in allowed_entity_ids:
-                continue
-            hits.append((view, float(scores[idx])))
-
+        if not q.any():
+            return []
+        shards = [(model, dim) for model, dim in self._shards if dim == q.size
+                  and (feature_model_ver is None or feature_model_ver == model)]
+        hits = []
+        visible_models = set()
+        for model, dim in shards:
+            for keys, matrix in self._shards[model, dim]:
+                positions = []
+                for idx, key in enumerate(keys):
+                    entry = self._entries[key]
+                    if as_of_ns is not None and entry.produced_ns > as_of_ns:
+                        continue
+                    if key in self._zero_keys:
+                        continue
+                    visible_models.add(model)
+                    if len(visible_models) > 1:
+                        raise ValueError("feature_model_ver required for ambiguous visual query")
+                    if allowed_observation_ids is not None and entry.observation_id not in allowed_observation_ids:
+                        continue
+                    if allowed_entity_ids is not None and self.entity_id_at(entry, as_of_ns) not in allowed_entity_ids:
+                        continue
+                    positions.append(idx)
+                if positions:
+                    scores = matrix[positions] @ q
+                    self.query_product_count += len(positions)
+                    for pos, score in zip(positions, scores):
+                        view = self.sanitized_entry_at(self._entries[keys[pos]], as_of_ns)
+                        hits.append((view, float(np.clip(score, -1, 1))))
         hits.sort(key=lambda item: (-item[1], item[0].produced_ns, item[0].appearance_key))
         return hits[: int(top_k)]
 
@@ -365,8 +485,17 @@ class _VoxelEntityState:
     submap_id: str
     p_submap: np.ndarray
     radius_m: float
+    extent_xyz: np.ndarray | None
+    rotation_submap_obb: np.ndarray | None
     learned_ns: int
     pose_revision: int
+
+    def distance_to(self, point_submap: np.ndarray) -> float:
+        offset = point_submap - self.p_submap
+        if self.extent_xyz is None:
+            return max(0., float(np.linalg.norm(offset)) - self.radius_m)
+        local = self.rotation_submap_obb.T @ offset
+        return float(np.linalg.norm(np.maximum(np.abs(local) - self.extent_xyz / 2, 0)))
 
 
 class SubmapLocalVoxelIndex:
@@ -379,16 +508,18 @@ class SubmapLocalVoxelIndex:
         self._submap_poses: dict[str, tuple[int, np.ndarray]] = {}
         self._submap_pose_history: dict[str, dict[int, tuple[int, np.ndarray]]] = {}
         self._entities: dict[str, _VoxelEntityState] = {}
+        self._activity: dict[str, list[tuple[int, bool]]] = {}
         self._entity_history: dict[str, list[_VoxelEntityState]] = {}
         self._entity_voxel: dict[str, tuple[str, tuple[int, int, int]]] = {}
-        self._entity_all_voxels: dict[str, set[tuple[str, tuple[int, int, int]]]] = {}
-        self._buckets: dict[str, dict[tuple[int, int, int], set[str]]] = {}
-        self._submap_max_radius: dict[str, float] = {}
+        self._buckets: dict[str, dict[int, dict[tuple[int, int, int], set[str]]]] = {}
+        self._bounds: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self.last_submaps_visited = 0
+        self.last_buckets_visited = 0
         self.rigid_loop_update_count: int = 0
         self.dirty_reprojected_count: int = 0
 
-    def _quantize(self, p_submap: np.ndarray) -> tuple[int, int, int]:
-        inv = 1.0 / self.voxel_size_m
+    def _quantize(self, p_submap: np.ndarray, level: int = 0) -> tuple[int, int, int]:
+        inv = 1.0 / math.ldexp(self.voxel_size_m, level)
         return (
             int(math.floor(float(p_submap[0]) * inv)),
             int(math.floor(float(p_submap[1]) * inv)),
@@ -405,7 +536,13 @@ class SubmapLocalVoxelIndex:
     ) -> None:
         T_copy = np.asarray(T_world_submap, dtype=np.float64).reshape(4, 4).copy()
         rev = int(pose_revision)
-        self._submap_pose_history.setdefault(submap_id, {})[rev] = (int(published_ns), T_copy)
+        history = self._submap_pose_history.setdefault(submap_id, {})
+        if rev in history:
+            known_ns, known_pose = history[rev]
+            if known_ns != published_ns or not np.array_equal(known_pose, T_copy):
+                raise ValueError(f"Conflicting submap pose revision {submap_id}/{rev}")
+            return
+        history[rev] = (int(published_ns), T_copy)
         cur = self._submap_poses.get(submap_id)
         if cur is None or rev >= cur[0]:
             self._submap_poses[submap_id] = (rev, T_copy)
@@ -445,16 +582,31 @@ class SubmapLocalVoxelIndex:
         submap_id: str,
         p_submap: Sequence[float] | np.ndarray,
         radius_m: float = 0.35,
+        extent_xyz: Sequence[float] | np.ndarray | None = None,
+        rotation_submap_obb: np.ndarray | None = None,
         learned_ns: int = 0,
         pose_revision: int = 0,
     ) -> None:
         p = np.asarray(p_submap, dtype=np.float64).reshape(3).copy()
-        r_ent = float(max(0.05, radius_m))
+        extent = None
+        rotation = None
+        r_ent = max(0.0, float(radius_m))
+        half_width = np.full(3, r_ent)
+        if extent_xyz is not None:
+            extent = np.asarray(extent_xyz, dtype=np.float64).reshape(3).copy()
+            if np.any(extent < 0):
+                raise ValueError("OBB extent must be nonnegative")
+            rotation = (np.eye(3) if rotation_submap_obb is None else
+                        np.asarray(rotation_submap_obb, dtype=float).reshape(3, 3).copy())
+            half_width = np.abs(rotation) @ (extent / 2)
+            r_ent = float(np.linalg.norm(extent)) / 2
         state = _VoxelEntityState(
             entity_id=entity_id,
             submap_id=submap_id,
             p_submap=p,
             radius_m=r_ent,
+            extent_xyz=extent,
+            rotation_submap_obb=rotation,
             learned_ns=int(learned_ns),
             pose_revision=int(pose_revision),
         )
@@ -475,25 +627,20 @@ class SubmapLocalVoxelIndex:
             hist.append(state)
             hist.sort(key=lambda s: (s.learned_ns, s.pose_revision))
 
-        self._submap_max_radius[submap_id] = max(
-            self._submap_max_radius.get(submap_id, 0.0), r_ent
-        )
-
-        # Sync ALL historical + latest bucket memberships without corrupting latest state
-        # if an older state is re-inserted after a newer one.
-        desired_voxels = {
-            (s.submap_id, self._quantize(s.p_submap)) for s in hist
-        }
-        prev_voxels = self._entity_all_voxels.get(entity_id, set())
-        for old_submap, old_voxel in prev_voxels - desired_voxels:
-            bucket = self._buckets.get(old_submap, {}).get(old_voxel)
-            if bucket is not None:
-                bucket.discard(entity_id)
-        for new_submap, new_voxel in desired_voxels - prev_voxels:
-            self._buckets.setdefault(new_submap, {}).setdefault(new_voxel, set()).add(
-                entity_id
-            )
-        self._entity_all_voxels[entity_id] = desired_voxels
+        # Index every occupied cell of the local AABB. Choosing a cell side at
+        # least as large as its width limits insertion to at most eight cells.
+        lo, hi = p - half_width, p + half_width
+        width_cells = max(1.0, 2.0 * float(half_width.max()) / self.voxel_size_m)
+        level = math.ceil(math.log2(width_cells))
+        low, high = self._quantize(lo, level), self._quantize(hi, level)
+        buckets = self._buckets.setdefault(submap_id, {}).setdefault(level, {})
+        for cell in product(*(range(a, b + 1) for a, b in zip(low, high))):
+            buckets.setdefault(cell, set()).add(entity_id)
+        # This conservative union also indexes older snapshots for prefix reads.
+        if submap_id in self._bounds:
+            old_lo, old_hi = self._bounds[submap_id]
+            lo, hi = np.minimum(lo, old_lo), np.maximum(hi, old_hi)
+        self._bounds[submap_id] = lo, hi
 
         latest = hist[-1]
         self._entities[entity_id] = latest
@@ -502,6 +649,16 @@ class SubmapLocalVoxelIndex:
             self._quantize(latest.p_submap),
         )
 
+    def set_entity_active(self, entity_id: str, *, learned_ns: int, active: bool) -> None:
+        """Publish the final existence state at one instant, preserving older prefixes."""
+        history = self._activity.setdefault(entity_id, [])
+        event = (int(learned_ns), bool(active))
+        pos = bisect_right(history, (event[0], True))
+        if pos and history[pos - 1][0] == event[0]:
+            history[pos - 1] = event
+        else:
+            history.insert(pos, event)
+
     def _resolve_entity_state(
         self,
         entity_id: str,
@@ -509,6 +666,10 @@ class SubmapLocalVoxelIndex:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> _VoxelEntityState | None:
+        activity = self._activity.get(entity_id, [])
+        pos = len(activity) if as_of_ns is None else bisect_right(activity, (as_of_ns, True))
+        if pos and not activity[pos - 1][1]:
+            return None
         hist = self._entity_history.get(entity_id)
         if not hist:
             return None
@@ -538,52 +699,39 @@ class SubmapLocalVoxelIndex:
         published_ns: int | None = None,
     ) -> int:
         """O(1)-per-submap pose update preserving each submap's own ``published_ns``."""
-        submap_pub_ns: dict[str, int] = {}
-        for submap_id, entry in submap_poses.items():
-            if len(entry) >= 3:
-                rev, T_world_submap, entry_pub_ns = int(entry[0]), entry[1], int(entry[2])
-            else:
-                rev, T_world_submap = int(entry[0]), entry[1]
-                existing_pub = (
-                    self._submap_pose_history.get(submap_id, {}).get(rev, (0, None))[0]
-                )
-                entry_pub_ns = int(published_ns) if published_ns is not None else int(existing_pub)
-            self.set_submap_pose(
-                submap_id, T_world_submap, pose_revision=rev, published_ns=entry_pub_ns
-            )
-            submap_pub_ns[submap_id] = entry_pub_ns
-            self.rigid_loop_update_count += 1
+        prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
+        dirty = []
+        for eid, upd in (non_rigid_local_updates or {}).items():
+            sid, position = upd[:2]
+            if eid not in self._entities:
+                continue
+            timestamp = published_ns
+            if len(upd) == 3:
+                timestamp = upd[2]
+            elif sid in prepared:
+                timestamp = prepared[sid][2]
+            if timestamp is None:
+                raise ValueError("published_ns required for a local geometry update")
+            rev = prepared[sid][0] if sid in prepared else max(
+                (r for r, (ts, _) in self._submap_pose_history.get(sid, {}).items()
+                 if ts <= timestamp), default=0)
+            previous = self._resolve_entity_state(eid, as_of_ns=timestamp, pose_revision=rev)
+            if previous is not None:
+                point = np.asarray(position, dtype=float).reshape(3)
+                if not np.isfinite(point).all():
+                    raise ValueError("Local geometry update requires finite coordinates")
+                dirty.append((previous, sid, point, int(timestamp), rev))
 
-        reprojected = 0
-        fallback_pub_ns = int(published_ns) if published_ns is not None else 0
-        if non_rigid_local_updates:
-            for entity_id, upd in non_rigid_local_updates.items():
-                if len(upd) >= 3:
-                    submap_id, p_submap_new, upd_ns = upd[0], upd[1], int(upd[2])
-                else:
-                    submap_id, p_submap_new = upd[0], upd[1]
-                    upd_ns = submap_pub_ns.get(submap_id, fallback_pub_ns)
-                prev = self._entities.get(entity_id)
-                if prev is None:
-                    continue
-                if submap_id in submap_poses:
-                    rev = int(submap_poses[submap_id][0])
-                elif submap_id in self._submap_poses:
-                    rev = int(self._submap_poses[submap_id][0])
-                else:
-                    rev = int(prev.pose_revision)
-                eff_ns = max(prev.learned_ns, upd_ns)
-                self.upsert_entity(
-                    entity_id=entity_id,
-                    submap_id=submap_id,
-                    p_submap=p_submap_new,
-                    radius_m=prev.radius_m,
-                    learned_ns=eff_ns,
-                    pose_revision=rev,
-                )
-                reprojected += 1
-                self.dirty_reprojected_count += 1
-        return reprojected
+        for sid, (rev, pose, timestamp) in prepared.items():
+            self.set_submap_pose(sid, pose, pose_revision=rev, published_ns=timestamp)
+            self.rigid_loop_update_count += 1
+        for previous, sid, position, timestamp, rev in dirty:
+            self.upsert_entity(entity_id=previous.entity_id, submap_id=sid, p_submap=position,
+                               radius_m=previous.radius_m, extent_xyz=previous.extent_xyz,
+                               rotation_submap_obb=previous.rotation_submap_obb,
+                               learned_ns=timestamp, pose_revision=rev)
+        self.dirty_reprojected_count += len(dirty)
+        return len(dirty)
 
     def resolve_world_xyz(
         self,
@@ -604,6 +752,23 @@ class SubmapLocalVoxelIndex:
             return None
         return _transform_point(T_ws, st.p_submap)
 
+    def distance_to_entity(
+        self,
+        entity_id: str,
+        world_xyz: Sequence[float] | np.ndarray,
+        *,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
+    ) -> float | None:
+        """Distance to the visible solid, including candidates outside the recall radius."""
+        state = self._resolve_entity_state(entity_id, as_of_ns=as_of_ns, pose_revision=pose_revision)
+        if state is None:
+            return None
+        pose = self.resolve_submap_pose(state.submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision)
+        if pose is None:
+            return None
+        return state.distance_to(_inverse_transform_point(pose, world_xyz))
+
     def query_radius(
         self,
         world_xyz: Sequence[float] | np.ndarray,
@@ -615,42 +780,47 @@ class SubmapLocalVoxelIndex:
     ) -> list[tuple[str, float, int]]:
         """Finds entities within radius_m in world coordinates via submap-local buckets.
 
-        Returns list of ``(entity_id, dist_m, learned_ns)``.
+        Returns ``(entity_id, distance_to_surface_m, learned_ns)``; interior distance is zero.
         """
         q_world = np.asarray(world_xyz, dtype=np.float64).reshape(3)
-        r = float(max(0.05, radius_m))
-        results: list[tuple[str, float, int]] = []
-
-        for submap_id, submap_buckets in self._buckets.items():
-            T_ws = self.resolve_submap_pose(
-                submap_id, as_of_ns=as_of_ns, pose_revision=pose_revision
-            )
-            if T_ws is None:
+        r = float(radius_m)
+        if not math.isfinite(r) or r < 0:
+            raise ValueError("radius_m must be finite and nonnegative")
+        results = []
+        self.last_submaps_visited = 0
+        self.last_buckets_visited = 0
+        for sid, levels in self._buckets.items():
+            pose = self.resolve_submap_pose(sid, as_of_ns=as_of_ns, pose_revision=pose_revision)
+            if pose is None:
                 continue
-            q_local = _inverse_transform_point(T_ws, q_world)
-            cx, cy, cz = self._quantize(q_local)
-            max_ent_r = self._submap_max_radius.get(submap_id, 0.35)
-            step = int(math.ceil((r + max_ent_r) / self.voxel_size_m)) + 1
-            seen_in_submap: set[str] = set()
-            for dx in range(-step, step + 1):
-                for dy in range(-step, step + 1):
-                    for dz in range(-step, step + 1):
-                        candidates = submap_buckets.get((cx + dx, cy + dy, cz + dz))
-                        if not candidates:
-                            continue
-                        for eid in candidates:
-                            if eid in seen_in_submap:
-                                continue
-                            seen_in_submap.add(eid)
-                            if allowed_entity_ids is not None and eid not in allowed_entity_ids:
-                                continue
-                            st = self._resolve_entity_state(
-                                eid, as_of_ns=as_of_ns, pose_revision=pose_revision
-                            )
-                            if st is None or st.submap_id != submap_id:
-                                continue
-                            dist = float(np.linalg.norm(st.p_submap - q_local))
-                            if dist <= r + st.radius_m:
-                                results.append((eid, dist, st.learned_ns))
+            q = _inverse_transform_point(pose, q_world)
+            lo, hi = self._bounds[sid]
+            if np.linalg.norm(q - np.clip(q, lo, hi)) > r:
+                continue
+            self.last_submaps_visited += 1
+            candidates = set()
+            for level, buckets in levels.items():
+                low = self._quantize(np.maximum(q - r, lo), level)
+                high = self._quantize(np.minimum(q + r, hi), level)
+                ranges = [range(a, b + 1) for a, b in zip(low, high)]
+                cell_count = math.prod(len(axis) for axis in ranges)
+                if cell_count <= len(buckets):
+                    self.last_buckets_visited += cell_count
+                    for cell in product(*ranges):
+                        candidates.update(buckets.get(cell, ()))
+                else:
+                    self.last_buckets_visited += len(buckets)
+                    for cell, entities in buckets.items():
+                        if all(v in axis for v, axis in zip(cell, ranges)):
+                            candidates.update(entities)
+            if allowed_entity_ids is not None:
+                candidates.intersection_update(allowed_entity_ids)
+            for eid in candidates:
+                state = self._resolve_entity_state(eid, as_of_ns=as_of_ns, pose_revision=pose_revision)
+                if state is None or state.submap_id != sid:
+                    continue
+                distance = state.distance_to(q)
+                if distance <= r:
+                    results.append((eid, distance, state.learned_ns))
         results.sort(key=lambda item: (item[1], item[0]))
         return results

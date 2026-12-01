@@ -14,6 +14,7 @@ from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 from ..causal_memory import (
     CausalMemoryLedger,
+    _require_nonneg_int,
     backproject_depth_16bit_to_points,
     load_depth_16bit_png,
 )
@@ -54,6 +55,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         skeleton_edges: list[SkeletonEdge] | None = None,
         anchor_poses_world: dict[str, np.ndarray] | None = None,
         pose_revision: int = 0,
+        published_ns: int | None = None,
         raw_points_count: int = 0,
         resolved_revisions: Mapping[str, int] | None = None,
         anchor_submaps: Mapping[str, str] | None = None,
@@ -70,6 +72,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             for k, v in (anchor_poses_world or {}).items()
         }
         self.pose_revision = int(pose_revision)
+        self.published_ns = (None if published_ns is None else
+                             _require_nonneg_int(published_ns, 'published_ns'))
         self.raw_points_count = int(raw_points_count)
         self._lock = RLock()
         self._anchor_indices = None
@@ -89,6 +93,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         colors_rgb: np.ndarray | None = None,
         normals_world: np.ndarray | None = None,
         pose_revision: int = 0,
+        published_ns: int | None = None,
         config: ObjectMeshConfig | None = None,
         detail_residual_tol_m: float = 0.06,
         min_plane_points: int = 24,
@@ -102,7 +107,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             for k, v in obs_poses_world.items()
         }
         if n_pts == 0:
-            return cls(anchor_poses_world=poses, pose_revision=pose_revision, raw_points_count=0)
+            return cls(anchor_poses_world=poses, pose_revision=pose_revision, published_ns=published_ns,
+                       raw_points_count=0)
 
         if len(observation_ids) != n_pts or len(submap_ids) != n_pts:
             raise ValueError("observation_ids and submap_ids must match points_world length")
@@ -439,6 +445,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             skeleton_edges=skeleton_edges,
             anchor_poses_world=poses,
             pose_revision=pose_revision,
+            published_ns=published_ns,
             raw_points_count=n_pts,
         )
 
@@ -475,6 +482,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         *,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
+        published_ns: int | None = None,
         hfov_deg: float = 90.0,
         camera_height_m: float = 0.88,
         K: np.ndarray | Mapping[str, np.ndarray] | None = None,
@@ -484,11 +492,18 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         config: ObjectMeshConfig | None = None,
         base_dir: str | Path | None = None,
     ) -> "HybridSceneStore":
-        """Build a causal-prefix HybridSceneStore directly from ``CausalMemoryLedger`` 16-bit PNGs."""
+        """Build from ledger depth PNGs on the ledger clock.
+
+        Synchronous prefix builds use the cutoff as their publication time.
+        For asynchronous builds supply the actual publication time on the same
+        clock. An unbounded import without this metadata keeps it unknown.
+        """
+        if published_ns is None:
+            published_ns = as_of_ns
         prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
         obs_rows = prefix["observations"]
         if not obs_rows:
-            return cls(pose_revision=(pose_revision or 0))
+            return cls(pose_revision=(pose_revision or 0), published_ns=published_ns)
 
         all_pts: list[np.ndarray] = []
         all_obs_ids: list[str] = []
@@ -551,7 +566,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
 
         max_used_rev = max(revisions.values(), default=0)
         if not all_pts:
-            return cls(anchor_poses_world=poses_world, pose_revision=max_used_rev,
+            return cls(anchor_poses_world=poses_world, pose_revision=max_used_rev, published_ns=published_ns,
                        resolved_revisions=revisions, anchor_submaps=submaps)
 
         store = cls.build_from_point_observations(
@@ -559,7 +574,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             observation_ids=all_obs_ids,
             submap_ids=all_submap_ids,
             obs_poses_world=poses_world,
-            pose_revision=max_used_rev,
+            pose_revision=max_used_rev, published_ns=published_ns,
             config=config,
         )
         store.resolved_revisions = revisions
@@ -583,7 +598,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                     edge_id=f"door_{identity}", parent_id=rooms[0], child_id=rooms[1],
                     relation="doorway_pass", submap_id=self.anchor_submaps[anchor],
                     anchor_observation_id=anchor, joint_origin_anchor=tuple(gateway),
-                    clearance_m=float(door.clearance_m))
+                    clearance_m=float(door.clearance_m), source_observation_ids=tuple(anchors))
                 topology[edge.edge_id] = edge
             for stair in scene_graph.stairs:
                 if not stair.keyframe_ids:
@@ -596,7 +611,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 edge = SkeletonEdge(
                     edge_id=f"stair_{stair.edge_id}", parent_id=stair.from_floor, child_id=stair.to_floor,
                     relation="stair_link", submap_id=self.anchor_submaps[first], anchor_observation_id=first,
-                    joint_origin_anchor=tuple(start), end_anchor_xyz=tuple(end), end_anchor_observation_id=last)
+                    joint_origin_anchor=tuple(start), end_anchor_xyz=tuple(end), end_anchor_observation_id=last,
+                    source_observation_ids=tuple(dict.fromkeys(stair.keyframe_ids)))
                 topology[edge.edge_id] = edge
             previous = {e.edge_id for e in self.skeleton_edges}
             self.skeleton_edges = [e for e in self.skeleton_edges if e.relation not in

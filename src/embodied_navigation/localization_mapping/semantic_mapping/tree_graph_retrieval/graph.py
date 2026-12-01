@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Any
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable
 
 import numpy as np
 
-from ._common import EDGE_TOPO_ADJACENCY, VALID_EDGE_KINDS, _transform_point
+from ._common import (EDGE_APPEARANCE_CROSS_VIEW, EDGE_ODOMETRY_TEMPORAL, EDGE_TOPO_ADJACENCY,
+                      VALID_EDGE_KINDS, _transform_point, prepare_submap_poses)
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,7 @@ class DiffusionHit:
     via_edge_kinds: tuple[str, ...]
     path: tuple[str, ...]
     evidence_ns: int = 0
+    required_revision: int = 0
 
 
 class SpatioTemporalMemoryGraph:
@@ -154,6 +156,10 @@ class SpatioTemporalMemoryGraph:
     def __init__(self, *, max_topo_distance_m: float = 15.0) -> None:
         self._nodes: dict[str, GraphNode] = {}
         self._edges: dict[str, GraphEdge] = {}
+        self._edge_history: dict[str, dict[tuple[int, int], GraphEdge | None]] = {}
+        self._revocations: dict[str, set[tuple[int, int]]] = {}
+        self.edge_build_count = 0
+        self.edge_redirect_count = 0
         self._adj: dict[str, list[str]] = {}
         self._submap_pose_history: dict[str, dict[int, tuple[int, np.ndarray]]] = {}
         self._max_topo_distance_m: float = float(max_topo_distance_m)
@@ -178,6 +184,11 @@ class SpatioTemporalMemoryGraph:
         published_ns: int = 0,
     ) -> None:
         T_copy = np.asarray(T_world_submap, dtype=np.float64).reshape(4, 4).copy()
+        existing = self._submap_pose_history.get(submap_id, {}).get(int(pose_revision))
+        if existing is not None:
+            if int(published_ns) != existing[0] or not np.array_equal(existing[1], T_copy):
+                raise ValueError(f"Conflicting submap pose {submap_id!r} revision {pose_revision}")
+            return
         self._submap_pose_history.setdefault(submap_id, {})[int(pose_revision)] = (
             int(published_ns),
             T_copy,
@@ -262,79 +273,80 @@ class SpatioTemporalMemoryGraph:
         )
         return world_xyz, snap
 
-    def _edge_validity_and_evidence_ns(
-        self,
-        edge: GraphEdge,
-        *,
-        as_of_ns: int | None = None,
-        pose_revision: int | None = None,
-        max_topo_distance_m: float | None = None,
-    ) -> tuple[bool, int]:
-        if edge.is_stale_at(as_of_ns):
-            return False, int(edge.learned_ns)
-        if as_of_ns is not None and edge.learned_ns > int(as_of_ns):
-            return False, int(edge.learned_ns)
-        if pose_revision is not None and edge.pose_revision > int(pose_revision):
-            return False, int(edge.learned_ns)
-        if not edge.valid and not edge.distance_gated:
-            return False, int(edge.learned_ns)
-        src = self._nodes.get(edge.src_id)
-        dst = self._nodes.get(edge.dst_id)
-        if src is None or dst is None:
-            return False, int(edge.learned_ns)
-        src_xyz, src_snap, _, src_pub_ns = self.resolve_node_world_xyz_with_meta(
-            src, as_of_ns=as_of_ns, pose_revision=pose_revision
-        )
-        dst_xyz, dst_snap, _, dst_pub_ns = self.resolve_node_world_xyz_with_meta(
-            dst, as_of_ns=as_of_ns, pose_revision=pose_revision
-        )
-        if src_snap is None or dst_snap is None:
-            return False, int(edge.learned_ns)
-        ev_ns = max(
-            int(edge.learned_ns),
-            int(src_snap.ts_ns),
-            int(dst_snap.ts_ns),
-            int(src_pub_ns),
-            int(dst_pub_ns),
-        )
-        if edge.distance_gated:
-            if (
-                edge.edge_kind != EDGE_TOPO_ADJACENCY
-                or src_xyz is None
-                or dst_xyz is None
-            ):
-                return False, ev_ns
-            limit = float(
-                max_topo_distance_m
-                if max_topo_distance_m is not None
-                else self._max_topo_distance_m
-            )
-            return float(np.linalg.norm(src_xyz - dst_xyz)) <= limit, ev_ns
-        if edge.edge_kind == EDGE_TOPO_ADJACENCY and src_xyz is not None and dst_xyz is not None:
-            limit = float(
-                max_topo_distance_m
-                if max_topo_distance_m is not None
-                else self._max_topo_distance_m
-            )
-            ok = bool(edge.valid and (float(np.linalg.norm(src_xyz - dst_xyz)) <= limit))
-            return ok, ev_ns
-        return bool(edge.valid), ev_ns
+    def _edge_at(self, eid, as_of_ns, pose_revision):
+        history = self._edge_history[eid]
+        def visible(key):
+            return ((as_of_ns is None or key[0] <= as_of_ns)
+                    and (pose_revision is None or key[1] <= pose_revision))
+        keys = sorted((key for key in history if visible(key)), reverse=True)
+        if not keys:
+            return None
+        stale = max((key for key in self._revocations.get(eid, ()) if visible(key)),
+                    default=None)
+        current = history[keys[0]]
+        if current is None or (stale is not None and stale >= keys[0]):
+            return None
+        # Repeated immutable observations have the earliest uninterrupted provenance.
+        for key in keys[1:]:
+            old = history[key]
+            if old is None or (stale is not None and stale >= key):
+                break
+            if (old.src_id != current.src_id or old.dst_id != current.dst_id
+                    or old.edge_kind != current.edge_kind or old.weight != current.weight
+                    or old.distance_gated != current.distance_gated
+                    or (not old.distance_gated and old.valid != current.valid)
+                    or old.stale != current.stale or old.stale_since_ns != current.stale_since_ns
+                    or old.metadata != current.metadata):
+                break
+            current = old
+        return current
 
-    def is_edge_valid_at(
-        self,
-        edge: GraphEdge,
-        *,
-        as_of_ns: int | None = None,
-        pose_revision: int | None = None,
-        max_topo_distance_m: float | None = None,
-    ) -> bool:
-        ok, _ = self._edge_validity_and_evidence_ns(
-            edge,
-            as_of_ns=as_of_ns,
-            pose_revision=pose_revision,
-            max_topo_distance_m=max_topo_distance_m,
-        )
-        return ok
+    def outgoing_edges(self, node_id, *, as_of_ns=None, pose_revision=None):
+        for eid in sorted(self._adj.get(node_id, ())):
+            edge = self._edge_at(eid, as_of_ns, pose_revision)
+            if edge is not None and edge.src_id == node_id:
+                yield edge
+
+    def edge_evidence(
+        self, edge: GraphEdge, *, as_of_ns: int | None = None,
+        pose_revision: int | None = None, max_topo_distance_m: float | None = None,
+    ) -> tuple[bool, int, int]:
+        ns, rev = edge.learned_ns, edge.pose_revision
+        if edge.edge_id in self._edge_history:
+            current = self._edge_at(edge.edge_id, as_of_ns, pose_revision)
+            if current is None or (current.src_id, current.dst_id) != (edge.src_id, edge.dst_id):
+                return False, ns, rev
+            edge = current
+            ns, rev = edge.learned_ns, edge.pose_revision
+        if (edge.is_stale_at(as_of_ns) or (as_of_ns is not None and ns > as_of_ns)
+                or (pose_revision is not None and rev > pose_revision)
+                or (not edge.valid and not edge.distance_gated)):
+            return False, ns, rev
+        coords = []
+        for nid in (edge.src_id, edge.dst_id):
+            node = self._nodes[nid]
+            if edge.edge_kind == EDGE_TOPO_ADJACENCY:
+                xyz, snap, coord_rev, published = self.resolve_node_world_xyz_with_meta(
+                    node, as_of_ns=as_of_ns, pose_revision=pose_revision)
+                coords.append((xyz, coord_rev, published))
+            else:
+                snap = node.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision)
+            if snap is None:
+                return False, ns, rev
+            ns, rev = max(ns, snap.ts_ns), max(rev, snap.pose_revision)
+        if coords and all(xyz is not None for xyz, _, _ in coords):
+            limit = self._max_topo_distance_m if max_topo_distance_m is None else max_topo_distance_m
+            distance = np.linalg.norm(coords[0][0] - coords[1][0])
+            return (bool(distance <= limit), max(ns, *(c[2] for c in coords)),
+                    max(rev, *(c[1] for c in coords)))
+        return edge.valid and not edge.distance_gated, ns, rev
+
+    def _edge_validity_and_evidence_ns(self, edge, **prefix):
+        valid, ns, _ = self.edge_evidence(edge, **prefix)
+        return valid, ns
+
+    def is_edge_valid_at(self, edge: GraphEdge, **prefix) -> bool:
+        return self.edge_evidence(edge, **prefix)[0]
 
     def upsert_node(self, node: GraphNode) -> None:
         existing = self._nodes.get(node.node_id)
@@ -343,18 +355,7 @@ class SpatioTemporalMemoryGraph:
             self._adj.setdefault(node.node_id, [])
             return
 
-        new_snap = NodeStateSnapshot(
-            ts_ns=int(node.created_ns),
-            pose_revision=int(node.pose_revision),
-            label=node.label or existing.label,
-            submap_id=node.submap_id or existing.submap_id,
-            observation_id=node.observation_id or existing.observation_id,
-            p_submap=node.p_submap.copy() if node.p_submap is not None else None,
-            world_xyz=node.world_xyz.copy() if node.world_xyz is not None else None,
-            description=node.description or existing.description,
-            extent_xyz=node.extent_xyz if node.extent_xyz is not None else existing.extent_xyz,
-            view_quality_score=float(node.view_quality_score),
-        )
+        new_snap = node.snapshots[-1]
         # Deduplicate exact (ts_ns, pose_revision, observation_id) snapshots.
         replaced = False
         for i, prev in enumerate(existing.snapshots):
@@ -389,67 +390,86 @@ class SpatioTemporalMemoryGraph:
         if node.metadata:
             existing.metadata.update(node.metadata)
 
+    def update_local_anchor(self, node_id, p_submap, *, learned_ns, required_revision):
+        node = self._nodes[node_id]
+        snap = node.resolve_snapshot(as_of_ns=learned_ns, pose_revision=required_revision)
+        if snap is None:
+            raise ValueError(f"Anchor {node_id!r} has no visible state to update")
+        local = np.asarray(p_submap, dtype=float).reshape(3).copy()
+        pose = self.resolve_submap_pose(snap.submap_id, as_of_ns=learned_ns,
+                                        pose_revision=required_revision)
+        self.upsert_node(GraphNode(
+            node_id, node.node_kind, snap.label, snap.submap_id, snap.observation_id,
+            created_ns=learned_ns, pose_revision=required_revision, p_submap=local,
+            world_xyz=None if pose is None else _transform_point(pose, local),
+            description=snap.description, extent_xyz=snap.extent_xyz,
+            view_quality_score=snap.view_quality_score,
+        ))
+
     def add_edge(self, edge: GraphEdge, *, bidirectional: bool = True) -> None:
         if edge.edge_kind not in VALID_EDGE_KINDS:
             raise ValueError(f"Unknown edge_kind: {edge.edge_kind!r}")
+        if not np.isfinite(edge.weight) or not 0 <= edge.weight <= 1:
+            raise ValueError("Edge weight must be finite and in [0, 1]")
         if edge.src_id not in self._nodes or edge.dst_id not in self._nodes:
             raise KeyError(f"Missing endpoint node for edge {edge.src_id!r} -> {edge.dst_id!r}")
 
-        prev_edge = self._edges.get(edge.edge_id)
-        is_new = prev_edge is None
-        if prev_edge is not None and prev_edge.src_id != edge.src_id:
-            old_adj = self._adj.get(prev_edge.src_id, [])
-            if edge.edge_id in old_adj:
-                old_adj.remove(edge.edge_id)
-            self._adj.setdefault(edge.src_id, []).append(edge.edge_id)
-        elif is_new:
-            self._adj.setdefault(edge.src_id, []).append(edge.edge_id)
-        self._edges[edge.edge_id] = edge
+        key = edge.learned_ns, edge.pose_revision
+        previous = self._edges.get(edge.edge_id)
+        if previous is None:
+            self.edge_build_count += 1
+        elif (previous.src_id, previous.dst_id) != (edge.src_id, edge.dst_id):
+            self.edge_redirect_count += 1
+        elif previous.weight != edge.weight:
+            self.appearance_recompute_count += int(edge.edge_kind == EDGE_APPEARANCE_CROSS_VIEW)
+            self.odometry_edge_recompute_count += int(edge.edge_kind == EDGE_ODOMETRY_TEMPORAL)
 
-        if bidirectional and edge.dst_id != edge.src_id:
-            rev_id = f"{edge.edge_id}::rev"
-            prev_rev = self._edges.get(rev_id)
-            rev_is_new = prev_rev is None
-            rev_edge = GraphEdge(
-                edge_id=rev_id,
-                src_id=edge.dst_id,
-                dst_id=edge.src_id,
-                edge_kind=edge.edge_kind,
-                weight=edge.weight,
-                learned_ns=edge.learned_ns,
-                pose_revision=edge.pose_revision,
-                distance_m=edge.distance_m,
-                stale=edge.stale,
-                valid=edge.valid,
-                metadata=dict(edge.metadata),
-                stale_since_ns=edge.stale_since_ns,
-                distance_gated=edge.distance_gated,
-            )
-            if prev_rev is not None and prev_rev.src_id != edge.dst_id:
-                old_rev_adj = self._adj.get(prev_rev.src_id, [])
-                if rev_id in old_rev_adj:
-                    old_rev_adj.remove(rev_id)
-                self._adj.setdefault(edge.dst_id, []).append(rev_id)
-            elif rev_is_new:
-                self._adj.setdefault(edge.dst_id, []).append(rev_id)
-            self._edges[rev_id] = rev_edge
+        rev_id = edge.edge_id + "::rev"
+        reverse = (replace(edge, edge_id=rev_id, src_id=edge.dst_id, dst_id=edge.src_id)
+                   if bidirectional and edge.dst_id != edge.src_id else None)
+        for eid, entry in ((edge.edge_id, edge), (rev_id, reverse)):
+            history = self._edge_history.setdefault(eid, {})
+            history[key] = entry
+            if entry is not None:
+                adjacent = self._adj.setdefault(entry.src_id, [])
+                if eid not in adjacent:
+                    adjacent.append(eid)
+            self._refresh_latest_edge(eid)
 
-    def mark_edge_stale(self, edge_id: str, *, stale_since_ns: int | None = None) -> bool:
-        """Marks an edge (and its reverse edge if present) stale at ``stale_since_ns``."""
-        updated = False
-        for target_id in (edge_id, f"{edge_id}::rev"):
-            edge = self._edges.get(target_id)
-            if edge is None:
-                continue
-            edge.stale = True
-            if stale_since_ns is not None:
-                edge.stale_since_ns = (
-                    int(stale_since_ns)
-                    if edge.stale_since_ns is None
-                    else min(edge.stale_since_ns, int(stale_since_ns))
-                )
-            updated = True
-        return updated
+    def _refresh_latest_edge(self, eid):
+        history = self._edge_history.get(eid)
+        if not history:
+            return
+        latest_key = max(history)
+        latest = history[latest_key]
+        if latest is None:
+            self._edges.pop(eid, None)
+            return
+        stale = min((key for key in self._revocations.get(eid, ()) if key >= latest_key),
+                    default=None)
+        if stale is None:
+            self._edges[eid] = replace(latest)
+        else:
+            since = min(stale[0], latest.stale_since_ns) if latest.stale_since_ns is not None else stale[0]
+            self._edges[eid] = replace(latest, stale=True, stale_since_ns=since)
+
+    def mark_edge_stale(self, edge_id: str, *, stale_since_ns: int | None = None,
+                        required_revision: int = 0) -> bool:
+        for eid in (edge_id, edge_id + "::rev"):
+            ts = (self._edges[eid].learned_ns if stale_since_ns is None and eid in self._edges
+                  else int(stale_since_ns or 0))
+            self._revocations.setdefault(eid, set()).add((ts, required_revision))
+            self._refresh_latest_edge(eid)
+        return edge_id in self._edges
+
+    def remove_edge(self, edge_id: str) -> None:
+        """Drop a derived edge before rebuilding its complete causal timeline."""
+        for eid in (edge_id, edge_id + "::rev"):
+            history = self._edge_history.pop(eid, {})
+            for source in {e.src_id for e in history.values() if e is not None}:
+                self._adj[source].remove(eid)
+            self._revocations.pop(eid, None)
+            self._edges.pop(eid, None)
 
     def get_edges(self, edge_kind: str | None = None) -> list[GraphEdge]:
         return [
@@ -473,21 +493,14 @@ class SpatioTemporalMemoryGraph:
         ``odometry_temporal`` edges, while keeping historical pose revisions and
         each submap's own ``published_ns`` intact.
         """
-        for sid, entry in submap_poses.items():
-            if len(entry) >= 3:
-                rev, T_ws, entry_pub_ns = int(entry[0]), entry[1], int(entry[2])
-            else:
-                rev, T_ws = int(entry[0]), entry[1]
-                existing_pub = (
-                    self._submap_pose_history.get(sid, {}).get(rev, (0, None))[0]
-                )
-                entry_pub_ns = int(published_ns) if published_ns is not None else int(existing_pub)
-            self.set_submap_pose(sid, T_ws, pose_revision=rev, published_ns=entry_pub_ns)
+        prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
+        for sid, (revision, transform, stamp) in prepared.items():
+            self._submap_pose_history.setdefault(sid, {})[revision] = (stamp, transform)
 
         for node in self._nodes.values():
             pose_entry = submap_poses.get(node.submap_id)
             if pose_entry is not None and node.p_submap is not None:
-                node.world_xyz = _transform_point(pose_entry[1], node.p_submap)
+                node.world_xyz, _ = self.resolve_node_world_xyz(node)
 
         revalidated = 0
         for edge in self._edges.values():
@@ -499,8 +512,12 @@ class SpatioTemporalMemoryGraph:
             dst = self._nodes.get(edge.dst_id)
             if src is None or dst is None:
                 continue
-            if src.world_xyz is not None and dst.world_xyz is not None:
-                dist = float(np.linalg.norm(src.world_xyz - dst.world_xyz))
+            if src.submap_id not in submap_poses and dst.submap_id not in submap_poses:
+                continue
+            src_xyz, _ = self.resolve_node_world_xyz(src)
+            dst_xyz, _ = self.resolve_node_world_xyz(dst)
+            if src_xyz is not None and dst_xyz is not None:
+                dist = float(np.linalg.norm(src_xyz - dst_xyz))
                 edge.distance_m = dist
                 if edge.distance_gated:
                     edge.valid = dist <= float(max_topo_distance_m)
@@ -510,98 +527,149 @@ class SpatioTemporalMemoryGraph:
         return revalidated
 
     def diffuse(
-        self,
-        seed_scores: dict[str, float],
-        *,
-        max_hops: int = 2,
-        hop_decay: float = 0.65,
-        as_of_ns: int | None = None,
-        max_pose_revision: int | None = None,
-        allowed_edge_kinds: set[str] | None = None,
-        min_edge_weight: float = 0.05,
-        allowed_node_ids: set[str] | None = None,
+        self, seed_scores: dict[str, float], *, max_hops: int = 2,
+        hop_decay: float = 0.65, as_of_ns: int | None = None,
+        max_pose_revision: int | None = None, allowed_edge_kinds: set[str] | None = None,
+        min_edge_weight: float = 0.05, allowed_node_ids: set[str] | None = None,
         seed_evidence_ns: dict[str, int] | None = None,
+        seed_required_revision: dict[str, int] | None = None,
+        diffusion_mode: str = "max_product",
+        edge_filter: Callable[[GraphEdge], bool] | None = None,
     ) -> dict[str, DiffusionHit]:
-        """Bounded h-hop diffusion honoring strict causal prefix & hop budget."""
-        if max_hops < 0:
-            raise ValueError("max_hops must be >= 0")
-        best: dict[str, DiffusionHit] = {}
-        queue: deque[tuple[str, int, float, tuple[str, ...], tuple[str, ...], int]] = deque()
-        ev_map = seed_evidence_ns or {}
-
-        for nid, init_score in seed_scores.items():
-            node = self._nodes.get(nid)
-            if node is None:
-                continue
-            _, snap, _, seed_pub_ns = self.resolve_node_world_xyz_with_meta(
-                node, as_of_ns=as_of_ns, pose_revision=max_pose_revision
-            )
-            if snap is None:
+        """Bounded strongest paths or relation-balanced personalized PageRank."""
+        if max_hops < 0 or not np.isfinite(hop_decay) or not 0 <= hop_decay <= 1:
+            raise ValueError("Expected non-negative max_hops and finite hop_decay in [0, 1]")
+        if diffusion_mode not in ("max_product", "ppr"):
+            raise ValueError(f"Unknown diffusion mode {diffusion_mode!r}")
+        if diffusion_mode == "ppr" and not 0 < hop_decay < 1:
+            raise ValueError("PageRank damping must be strictly between zero and one")
+        if not np.isfinite(min_edge_weight):
+            raise ValueError("Minimum edge weight must be finite")
+        seeds = {}
+        for nid, score in sorted(seed_scores.items()):
+            if not np.isfinite(score):
+                raise ValueError("Seed score must be finite")
+            if score <= 0 or nid not in self._nodes:
                 continue
             if allowed_node_ids is not None and nid not in allowed_node_ids:
                 continue
-            init_ev_ns = max(int(snap.ts_ns), int(ev_map.get(nid, 0)), int(seed_pub_ns))
-            hit = DiffusionHit(
-                node_id=nid,
-                score=float(init_score),
-                hop=0,
-                via_edge_kinds=(),
-                path=(nid,),
-                evidence_ns=init_ev_ns,
-            )
-            prev = best.get(nid)
-            if prev is None or hit.score > prev.score:
-                best[nid] = hit
-                queue.append((nid, 0, float(init_score), (), (nid,), init_ev_ns))
-
-        while queue:
-            cur_id, hop, cur_score, via_kinds, path, cur_ev_ns = queue.popleft()
-            if hop >= max_hops:
+            snap = self._nodes[nid].resolve_snapshot(as_of_ns=as_of_ns,
+                                                     pose_revision=max_pose_revision)
+            if snap is None:
                 continue
-            for eid in self._adj.get(cur_id, ()):
-                edge = self._edges[eid]
-                if edge.weight < float(min_edge_weight):
-                    continue
-                if allowed_edge_kinds is not None and edge.edge_kind not in allowed_edge_kinds:
-                    continue
-                edge_ok, edge_ev_ns = self._edge_validity_and_evidence_ns(
-                    edge, as_of_ns=as_of_ns, pose_revision=max_pose_revision
-                )
-                if not edge_ok:
-                    continue
+            ts = max(snap.ts_ns, (seed_evidence_ns or {}).get(nid, 0))
+            rev = max(snap.pose_revision, (seed_required_revision or {}).get(nid, 0))
+            if (as_of_ns is not None and ts > as_of_ns
+                    or max_pose_revision is not None and rev > max_pose_revision):
+                continue
+            seeds[nid] = DiffusionHit(nid, float(score), 0, (), (nid,), ts, rev)
 
-                nxt_id = edge.dst_id
-                nxt_node = self._nodes.get(nxt_id)
-                if nxt_node is None:
-                    continue
-                nxt_snap = nxt_node.resolve_snapshot(
-                    as_of_ns=as_of_ns, pose_revision=max_pose_revision
-                )
-                if nxt_snap is None:
-                    continue
-                if allowed_node_ids is not None and nxt_id not in allowed_node_ids:
-                    continue
-                if nxt_id in path:
-                    continue
+        cache = {}
+        row_dependencies = {}
+        def neighbors(nid):
+            if nid not in cache:
+                eligible = []
+                dep_ns = dep_rev = 0
+                for eid in sorted(self._adj.get(nid, ())):
+                    edge = self._edge_at(eid, as_of_ns, max_pose_revision)
+                    if edge is None or edge.src_id != nid:
+                        if diffusion_mode == "ppr":
+                            # A closed or redirected transition changes all other
+                            # probabilities in its row, including dangling restarts.
+                            for ts, rev in (*self._edge_history[eid], *self._revocations.get(eid, ())):
+                                if ((as_of_ns is None or ts <= as_of_ns)
+                                        and (max_pose_revision is None or rev <= max_pose_revision)):
+                                    dep_ns, dep_rev = max(dep_ns, ts), max(dep_rev, rev)
+                        continue
+                    if (allowed_node_ids is not None and edge.dst_id not in allowed_node_ids
+                            or allowed_edge_kinds is not None and edge.edge_kind not in allowed_edge_kinds
+                            or edge_filter is not None and not edge_filter(edge)):
+                        continue
+                    if edge.weight <= 0 or edge.weight < min_edge_weight:
+                        dep_ns = max(dep_ns, edge.learned_ns)
+                        dep_rev = max(dep_rev, edge.pose_revision)
+                        continue
+                    ok, ts, rev = self.edge_evidence(edge, as_of_ns=as_of_ns,
+                                                     pose_revision=max_pose_revision)
+                    if edge.stale_since_ns is not None and edge.is_stale_at(as_of_ns):
+                        ts = max(ts, edge.stale_since_ns)
+                    dep_ns, dep_rev = max(dep_ns, ts), max(dep_rev, rev)
+                    if ok:
+                        eligible.append((edge, ts, rev))
+                cache[nid] = eligible
+                row_dependencies[nid] = dep_ns, dep_rev
+            return cache[nid]
 
-                nxt_score = float(cur_score) * float(hop_decay) * float(max(0.05, edge.weight))
-                nxt_kinds = via_kinds + (edge.edge_kind,)
-                nxt_path = path + (nxt_id,)
-                nxt_hop = hop + 1
-                nxt_ev_ns = max(cur_ev_ns, edge_ev_ns)
+        def rank(hit):
+            return (-hit.score, hit.hop, hit.evidence_ns, hit.required_revision,
+                    hit.path, hit.via_edge_kinds)
 
-                prev = best.get(nxt_id)
-                if prev is None or nxt_score > prev.score:
-                    best[nxt_id] = DiffusionHit(
-                        node_id=nxt_id,
-                        score=nxt_score,
-                        hop=nxt_hop,
-                        via_edge_kinds=nxt_kinds,
-                        path=nxt_path,
-                        evidence_ns=nxt_ev_ns,
-                    )
-                    if nxt_hop < max_hops:
-                        queue.append(
-                            (nxt_id, nxt_hop, nxt_score, nxt_kinds, nxt_path, nxt_ev_ns)
-                        )
-        return best
+        best = dict(seeds)
+        frontier = seeds
+        for _ in range(max_hops):
+            following = {}
+            for hit in frontier.values():
+                for edge, ts, rev in neighbors(hit.node_id):
+                    if edge.dst_id in hit.path:
+                        continue
+                    score = hit.score * hop_decay * edge.weight
+                    if score <= 0 and diffusion_mode == "max_product":
+                        continue
+                    candidate = DiffusionHit(edge.dst_id, score, hit.hop + 1,
+                                             hit.via_edge_kinds + (edge.edge_kind,),
+                                             hit.path + (edge.dst_id,), max(ts, hit.evidence_ns),
+                                             max(rev, hit.required_revision))
+                    previous = following.get(edge.dst_id)
+                    if previous is None or rank(candidate) < rank(previous):
+                        following[edge.dst_id] = candidate
+            for nid, candidate in following.items():
+                if nid not in best or rank(candidate) < rank(best[nid]):
+                    best[nid] = candidate
+            frontier = following
+            if not frontier:
+                break
+        if diffusion_mode == "max_product" or not seeds:
+            return best
+
+        # Each available relation receives equal mass. Within a relation parallel
+        # reports for one destination share the strongest edge, preventing double votes.
+        scale = max(h.score for h in seeds.values())
+        total = sum(h.score / scale for h in seeds.values())
+        personal = {nid: hit.score / scale / total for nid, hit in seeds.items()}
+        seed_dep = (max(h.evidence_ns for h in seeds.values()),
+                    max(h.required_revision for h in seeds.values()))
+        mass = personal
+        evidence = dict.fromkeys(seeds, seed_dep)
+        for _ in range(max_hops):
+            updated = defaultdict(float)
+            deps = {}
+            def contribute(nid, amount, ts, rev):
+                if amount > 0:
+                    updated[nid] += amount
+                    old_ts, old_rev = deps.get(nid, (0, 0))
+                    deps[nid] = (max(old_ts, ts), max(old_rev, rev))
+
+            restart = 1 - hop_decay
+            restart_ts, restart_rev = seed_dep
+            for nid, probability in mass.items():
+                groups = defaultdict(dict)
+                ts, rev = evidence[nid]
+                for edge, edge_ts, edge_rev in neighbors(nid):
+                    group = groups[edge.edge_kind]
+                    group[edge.dst_id] = max(edge.weight, group.get(edge.dst_id, 0.0))
+                    ts, rev = max(ts, edge_ts), max(rev, edge_rev)
+                row_ns, row_rev = row_dependencies[nid]
+                ts, rev = max(ts, row_ns), max(rev, row_rev)
+                if not groups:
+                    restart += hop_decay * probability
+                    restart_ts, restart_rev = max(ts, restart_ts), max(rev, restart_rev)
+                for group in groups.values():
+                    share = hop_decay * probability / len(groups)
+                    total_weight = sum(group.values())
+                    for dst, weight in group.items():
+                        contribute(dst, share * weight / total_weight, ts, rev)
+            for nid, probability in personal.items():
+                contribute(nid, restart * probability, restart_ts, restart_rev)
+            mass, evidence = updated, deps
+        return {nid: replace(best[nid], score=probability, evidence_ns=evidence[nid][0],
+                             required_revision=evidence[nid][1]) for nid, probability in mass.items()}

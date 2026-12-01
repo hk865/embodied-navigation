@@ -130,3 +130,4 @@ class SkeletonEdge:
     clearance_m: float | None = None
     end_anchor_xyz: tuple[float, float, float] | None = None
     end_anchor_observation_id: str | None = None
+    source_observation_ids: tuple[str, ...] = ()

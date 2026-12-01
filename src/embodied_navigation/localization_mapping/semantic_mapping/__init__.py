@@ -1,5 +1,7 @@
 """CPU-only semantic point layers and keyframe-anchored 3D scene graph."""
 
+from __future__ import annotations
+
 from .backend_adapter import (
     RgbIndexReport,
     build_scene_graph_from_map_dir,
@@ -79,7 +81,9 @@ from .scene_delta import (
     PairedEpisodeOutcome,
     RerankCandidateFeatures,
     SceneDelta,
+    SceneDeltaGapError,
     SceneDeltaStream,
+    SceneDeltaSubscription,
     evaluate_persistent_vs_cleared_episodes,
     evaluate_same_room_instance_rerank,
 )
@@ -185,7 +189,9 @@ __all__ = [
     "RgbIndexReport",
     "RoomNode",
     "SceneDelta",
+    "SceneDeltaGapError",
     "SceneDeltaStream",
+    "SceneDeltaSubscription",
     "SemanticScheduler",
     "SetCoverPruneResult",
     "SkeletonEdge",

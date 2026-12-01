@@ -253,6 +253,7 @@ class _HybridStoreRaycastIOMixin:
             "schema": HYBRID_STORE_SCHEMA,
             "geometry_file": geom_filename,
             "pose_revision": self.pose_revision,
+            "published_ns": self.published_ns,
             "raw_points_count": self.raw_points_count,
             "geometry_file_bytes": geom_path.stat().st_size,
             "resolved_revisions": self.resolved_revisions,
@@ -399,6 +400,7 @@ class _HybridStoreRaycastIOMixin:
                 clearance_m=e.get("clearance_m"),
                 end_anchor_xyz=tuple(e["end_anchor_xyz"]) if e.get("end_anchor_xyz") is not None else None,
                 end_anchor_observation_id=e.get("end_anchor_observation_id"),
+                source_observation_ids=tuple(e.get("source_observation_ids", ())),
             )
             for e in manifest.get("skeleton_edges", [])
         ]
@@ -417,5 +419,6 @@ class _HybridStoreRaycastIOMixin:
             anchor_submaps=manifest.get("anchor_submaps", {
                 e.anchor_observation_id: e.submap_id for e in [*planes, *objs, *residuals]}),
             pose_revision=int(manifest.get("pose_revision", 0)),
+            published_ns=manifest.get("published_ns"),
             raw_points_count=int(manifest.get("raw_points_count", 0)),
         )
