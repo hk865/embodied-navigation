@@ -19,12 +19,14 @@ ensuring zero appearance recomputation across global loop closures.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import wraps
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
+from threading import RLock
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -34,7 +36,8 @@ from embodied_navigation.common.runtime_io import atomic_write_json
 
 from .core import validate_rigid_pose
 
-CAUSAL_LEDGER_SCHEMA = "embodied_navigation.causal_memory_ledger.v1"
+CAUSAL_LEDGER_SCHEMA = "embodied_navigation.causal_memory_ledger.v2"
+_LEGACY_LEDGER_SCHEMA = "embodied_navigation.causal_memory_ledger.v1"
 VALID_PRIOR_KINDS = frozenset(
     {"room_hypothesis", "failure_blacklist", "semantic_intuition", "target_clue"}
 )
@@ -88,11 +91,12 @@ def save_depth_16bit_png(
 ) -> dict[str, Any]:
     """Encode metric depth (meters) into a lossless 16-bit compressed PNG.
 
-    Zero encodes invalid/missing depth; positive finite values are quantized as
-    ``clip(round(depth_m / scale_m_per_unit), 1, 65535)``. With default
+    Zero encodes invalid/missing and out-of-range depth. Values within the
+    representable range are rounded to the nearest unit. With default
     ``scale_m_per_unit = 0.001`` (1 mm), representable range is ``0.001..65.535 m``.
     """
     from PIL import Image
+    from PIL.PngImagePlugin import PngInfo
 
     scale = float(scale_m_per_unit)
     if not math.isfinite(scale) or scale <= 0.0:
@@ -104,11 +108,12 @@ def save_depth_16bit_png(
     if arr.ndim != 2 or arr.size == 0:
         raise ValueError("depth_m must be a non-empty 2D or (H, W, 1) array")
 
-    valid = np.isfinite(arr) & (arr > 0.0)
+    positive = np.isfinite(arr) & (arr > 0.0)
+    underflow = positive & (arr < scale)
+    overflow = positive & (arr > 65535 * scale)
+    valid = positive & ~underflow & ~overflow
     u16 = np.zeros(arr.shape, dtype=np.uint16)
-    if np.any(valid):
-        scaled = np.round(arr[valid] / scale)
-        u16[valid] = np.clip(scaled, 1.0, 65535.0).astype(np.uint16)
+    u16[valid] = np.rint(arr[valid] / scale).astype(np.uint16)
 
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,15 +123,17 @@ def save_depth_16bit_png(
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
+        info = PngInfo()
+        info.add_text("scale_m_per_unit", repr(scale))
         Image.fromarray(u16).save(
-            tmp_path, format="PNG", compress_level=max(0, min(9, int(compress_level)))
+            tmp_path, format="PNG", pnginfo=info, compress_level=max(0, min(9, int(compress_level)))
         )
         os.replace(tmp_path, out_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    valid_vals = arr[valid]
+    valid_vals = u16[valid].astype(np.float64) * scale
     return {
         "path": str(out_path),
         "encoding": "uint16_mm" if math.isclose(scale, 0.001, rel_tol=0.0, abs_tol=1e-12) else "uint16_scaled",
@@ -134,27 +141,46 @@ def save_depth_16bit_png(
         "width": int(arr.shape[1]),
         "height": int(arr.shape[0]),
         "valid_pixels": int(valid_vals.size),
-        "min_depth_m": (round(float(valid_vals.min()), 4) if valid_vals.size else None),
-        "max_depth_m": (round(float(valid_vals.max()), 4) if valid_vals.size else None),
+        "underflow_pixels": int(underflow.sum()),
+        "overflow_pixels": int(overflow.sum()),
+        "representable_range_m": [scale, 65535 * scale],
+        "min_depth_m": (float(valid_vals.min()) if valid_vals.size else None),
+        "max_depth_m": (float(valid_vals.max()) if valid_vals.size else None),
     }
 
 
 def load_depth_16bit_png(
     path: str | Path,
     *,
-    scale_m_per_unit: float = 0.001,
+    scale_m_per_unit: float | None = None,
     invalid_value: float = 0.0,
 ) -> np.ndarray:
-    """Decode a 16-bit depth PNG back into float32 metric depth (meters)."""
+    """Decode metric depth using the frozen scale, or a supplied legacy scale.
+
+    Untagged legacy images use millimetres when no explicit scale is supplied.
+    """
     from PIL import Image
 
-    scale = float(scale_m_per_unit)
+    with Path(path).open("rb") as stream:
+        # Pillow may expose 16-bit grayscale PNGs as 32-bit mode I. Inspect IHDR
+        # on the same stream that is decoded, before any dtype conversion.
+        header = stream.read(26)
+        if (header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                or header[24:26] != b"\x10\x00"):
+            raise ValueError("depth input must be a 16-bit grayscale PNG")
+        stream.seek(0)
+        with Image.open(stream) as image:
+            raw = np.asarray(image)
+            tag = image.info.get("scale_m_per_unit")
+    stored_scale = None if tag is None else float(tag)
+    if scale_m_per_unit is None:
+        scale = 0.001 if stored_scale is None else stored_scale
+    else:
+        scale = float(scale_m_per_unit)
+        if stored_scale is not None and scale != stored_scale:
+            raise ValueError("depth scale differs from the PNG calibration")
     if not math.isfinite(scale) or scale <= 0.0:
-        raise ValueError("scale_m_per_unit must be finite and positive")
-
-    raw = np.asarray(Image.open(Path(path)), dtype=np.uint16)
-    if raw.ndim != 2:
-        raise ValueError("16-bit depth PNG must decode to a 2D array")
+        raise ValueError("depth scale must be finite and positive")
     depth = raw.astype(np.float32) * np.float32(scale)
     if invalid_value != 0.0:
         depth = np.where(raw > 0, depth, np.float32(invalid_value))
@@ -169,7 +195,7 @@ def backproject_depth_16bit_to_points(
     camera_height_m: float = 0.88,
     K: np.ndarray | None = None,
     T_body_cam_optical: np.ndarray | None = None,
-    convention: str = "robotics_zup",
+    convention: str | None = None,
     min_range_m: float = 0.20,
     max_range_m: float = 8.0,
     stride: int = 4,
@@ -186,39 +212,42 @@ def backproject_depth_16bit_to_points(
     if arr.ndim != 2 or arr.size == 0:
         return np.empty((0, 3), dtype=np.float64)
 
-    st = max(1, int(stride))
     h, w = arr.shape
+    if convention is None:
+        convention = "pinhole_optical" if T_body_cam_optical is not None else "robotics_zup"
+    if K is not None:
+        K_mat = np.asarray(K, dtype=np.float64)
+        if (K_mat.shape != (3, 3) or not np.isfinite(K_mat).all()
+                or min(K_mat[0, 0], K_mat[1, 1]) <= 0
+                or K_mat[1, 0] != 0 or not np.array_equal(K_mat[2], [0, 0, 1])):
+            raise ValueError("K must be a finite pinhole camera intrinsic matrix")
+        fx, fy, cx, cy = K_mat[0, 0], K_mat[1, 1], K_mat[0, 2], K_mat[1, 2]
+        skew = K_mat[0, 1]
+    else:
+        if not 0 < hfov_deg < 180:
+            raise ValueError("camera horizontal FOV must be between 0 and 180 degrees")
+        fx = (0.5 * w) / math.tan(math.radians(hfov_deg) * 0.5)
+        fy, cx, cy, skew = fx, 0.5 * w, 0.5 * h, 0.
+
+    st = max(1, int(stride))
     sub = arr[::st, ::st]
     vs, us = np.mgrid[0:h:st, 0:w:st]
-    valid = np.isfinite(sub) & (sub >= float(min_range_m)) & (sub <= float(max_range_m))
-    if not np.any(valid):
-        return np.empty((0, 3), dtype=np.float64)
-
+    valid = np.isfinite(sub) & (sub >= min_range_m) & (sub <= max_range_m)
     d = sub[valid]
-    u = us[valid].astype(np.float64)
-    v = vs[valid].astype(np.float64)
-
-    if K is not None:
-        K_mat = np.asarray(K, dtype=np.float64).reshape(3, 3)
-        fx, fy, cx, cy = float(K_mat[0, 0]), float(K_mat[1, 1]), float(K_mat[0, 2]), float(K_mat[1, 2])
-    else:
-        fx = (0.5 * float(w)) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-        fy = fx
-        cx = 0.5 * float(w)
-        cy = 0.5 * float(h)
+    optical_y = (vs[valid] - cy) / fy
+    optical_x = (us[valid] - cx - skew * optical_y) / fx
 
     if convention == "robotics_zup":
-        x_b = d
-        y_b = -(u - cx) * d / fx
-        z_b = -(v - cy) * d / fy + float(camera_height_m)
-        pts_body = np.column_stack([x_b, y_b, z_b])
+        if T_body_cam_optical is not None:
+            raise ValueError("an optical extrinsic requires the pinhole_optical convention")
+        pts_body = np.column_stack([d, -optical_x * d, camera_height_m - optical_y * d])
     elif convention == "pinhole_optical":
         if T_body_cam_optical is None:
             raise ValueError(
                 "pinhole_optical convention requires explicit T_body_cam_optical "
                 "(pass np.eye(4) if T_world_body is already the camera optical pose)"
             )
-        pts_opt = np.column_stack([(u - cx) * d / fx, (v - cy) * d / fy, d])
+        pts_opt = np.column_stack([optical_x * d, optical_y * d, d])
         T_bc = validate_rigid_pose(T_body_cam_optical)
         pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
     else:
@@ -390,6 +419,7 @@ class EpisodicTrajectoryEdge:
     delta_yaw_rad: float
     delta_T: np.ndarray
     submap_id: str
+    segment_id: str = "default"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "edge_id", _require_nonempty_str(self.edge_id, "edge_id"))
@@ -399,14 +429,12 @@ class EpisodicTrajectoryEdge:
         object.__setattr__(self, "timestamp_ns", _require_nonneg_int(self.timestamp_ns, "timestamp_ns"))
         object.__setattr__(self, "dt_ns", _require_nonneg_int(self.dt_ns, "dt_ns"))
         object.__setattr__(self, "submap_id", _require_nonempty_str(self.submap_id, "submap_id"))
-        for attr in ("delta_x_m", "delta_y_m", "delta_z_m", "delta_yaw_rad"):
-            val = float(getattr(self, attr))
-            if not math.isfinite(val):
-                raise ValueError(f"{attr} must be finite")
-            object.__setattr__(self, attr, val)
-        if self.delta_yaw_rad < -math.pi or self.delta_yaw_rad > math.pi:
-            object.__setattr__(self, "delta_yaw_rad", float(wrap_angle(self.delta_yaw_rad)))
-        object.__setattr__(self, "delta_T", validate_rigid_pose(self.delta_T))
+        delta = validate_rigid_pose(self.delta_T)
+        object.__setattr__(self, "delta_T", delta)
+        for name, value in zip(("delta_x_m", "delta_y_m", "delta_z_m"), delta[:3, 3]):
+            object.__setattr__(self, name, float(value))
+        object.__setattr__(self, "delta_yaw_rad", float(wrap_angle(math.atan2(delta[1, 0], delta[0, 0]))))
+        object.__setattr__(self, "segment_id", _require_nonempty_str(self.segment_id, "segment_id"))
 
     @classmethod
     def from_poses(
@@ -421,6 +449,7 @@ class EpisodicTrajectoryEdge:
         T_world_to: np.ndarray,
         submap_id: str,
         edge_id: str | None = None,
+        segment_id: str = "default",
     ) -> "EpisodicTrajectoryEdge":
         T_a = validate_rigid_pose(T_world_from)
         T_b = validate_rigid_pose(T_world_to)
@@ -431,10 +460,11 @@ class EpisodicTrajectoryEdge:
         inv_a[:3, 3] = -(R_a_T @ T_a[:3, 3])
         delta_T = inv_a @ T_b
         dyaw = float(wrap_angle(math.atan2(float(delta_T[1, 0]), float(delta_T[0, 0]))))
-        dt_ns = max(0, int(to_timestamp_ns) - int(from_timestamp_ns))
+        dt_ns = int(to_timestamp_ns) - int(from_timestamp_ns)
         eid = edge_id or f"edge:{from_observation_id}->{to_observation_id}"
         return cls(
             edge_id=eid,
+            segment_id=segment_id,
             from_observation_id=from_observation_id,
             to_observation_id=to_observation_id,
             visit_order=visit_order,
@@ -451,6 +481,7 @@ class EpisodicTrajectoryEdge:
     def matches_payload(self, other: "EpisodicTrajectoryEdge") -> bool:
         return (
             self.edge_id == other.edge_id
+            and self.segment_id == other.segment_id
             and self.from_observation_id == other.from_observation_id
             and self.to_observation_id == other.to_observation_id
             and self.visit_order == other.visit_order
@@ -460,35 +491,40 @@ class EpisodicTrajectoryEdge:
             and np.allclose(self.delta_T, other.delta_T, rtol=0.0, atol=1e-9)
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, derived: bool = True) -> dict[str, Any]:
+        row = {
             "edge_id": self.edge_id,
+            "segment_id": self.segment_id,
             "from_observation_id": self.from_observation_id,
             "to_observation_id": self.to_observation_id,
             "visit_order": self.visit_order,
             "timestamp_ns": self.timestamp_ns,
             "dt_ns": self.dt_ns,
-            "delta_x_m": round(self.delta_x_m, 6),
-            "delta_y_m": round(self.delta_y_m, 6),
-            "delta_z_m": round(self.delta_z_m, 6),
-            "delta_yaw_rad": float(self.delta_yaw_rad),
             "delta_T": self.delta_T.tolist(),
             "submap_id": self.submap_id,
         }
+
+        if derived:
+            row.update(
+                delta_x_m=self.delta_x_m, delta_y_m=self.delta_y_m,
+                delta_z_m=self.delta_z_m, delta_yaw_rad=self.delta_yaw_rad,
+            )
+        return row
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EpisodicTrajectoryEdge":
         return cls(
             edge_id=str(data["edge_id"]),
+            segment_id=str(data.get("segment_id", "default")),
             from_observation_id=str(data["from_observation_id"]),
             to_observation_id=str(data["to_observation_id"]),
             visit_order=int(data["visit_order"]),
             timestamp_ns=int(data["timestamp_ns"]),
             dt_ns=int(data["dt_ns"]),
-            delta_x_m=float(data["delta_x_m"]),
-            delta_y_m=float(data["delta_y_m"]),
-            delta_z_m=float(data["delta_z_m"]),
-            delta_yaw_rad=float(data["delta_yaw_rad"]),
+            delta_x_m=0.0,
+            delta_y_m=0.0,
+            delta_z_m=0.0,
+            delta_yaw_rad=0.0,
             delta_T=np.asarray(data["delta_T"], dtype=np.float64),
             submap_id=str(data["submap_id"]),
         )
@@ -510,6 +546,8 @@ class ReasoningPrior:
     map_revision: int = 0
     action_epoch: int = 0
     stale: bool = False
+    pose_revision: int | None = None
+    _legacy_rounded: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prior_id", _require_nonempty_str(self.prior_id, "prior_id"))
@@ -530,10 +568,13 @@ class ReasoningPrior:
         if not math.isfinite(sc):
             raise ValueError("score must be finite")
         object.__setattr__(self, "score", sc)
+        if self.pose_revision is not None:
+            _require_nonneg_int(self.pose_revision, "pose_revision")
         object.__setattr__(self, "map_revision", _require_nonneg_int(self.map_revision, "map_revision"))
         object.__setattr__(self, "action_epoch", _require_nonneg_int(self.action_epoch, "action_epoch"))
 
     def matches_payload(self, other: "ReasoningPrior") -> bool:
+        score = round(other.score, 6) if self._legacy_rounded else other.score
         return (
             self.prior_id == other.prior_id
             and self.timestamp_ns == other.timestamp_ns
@@ -542,8 +583,9 @@ class ReasoningPrior:
             and self.submap_id == other.submap_id
             and self.prior_kind == other.prior_kind
             and self.label == other.label
-            and math.isclose(self.score, other.score, rel_tol=0.0, abs_tol=1e-9)
+            and math.isclose(self.score, score, rel_tol=0.0, abs_tol=1e-9)
             and self.rationale == other.rationale
+            and self.pose_revision == other.pose_revision
             and self.map_revision == other.map_revision
             and self.action_epoch == other.action_epoch
             and self.stale == other.stale
@@ -551,6 +593,7 @@ class ReasoningPrior:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "float_precision": "decimal_6" if self._legacy_rounded else "full",
             "prior_id": self.prior_id,
             "timestamp_ns": self.timestamp_ns,
             "learned_ns": self.learned_ns,
@@ -558,9 +601,10 @@ class ReasoningPrior:
             "submap_id": self.submap_id,
             "prior_kind": self.prior_kind,
             "label": self.label,
-            "score": round(self.score, 6),
+            "score": self.score,
             "rationale": self.rationale,
             "map_revision": self.map_revision,
+            "pose_revision": self.pose_revision,
             "action_epoch": self.action_epoch,
             "stale": self.stale,
         }
@@ -568,6 +612,7 @@ class ReasoningPrior:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ReasoningPrior":
         return cls(
+            _legacy_rounded=data.get("float_precision", "decimal_6") == "decimal_6",
             prior_id=str(data["prior_id"]),
             timestamp_ns=int(data["timestamp_ns"]),
             learned_ns=int(data["learned_ns"]),
@@ -578,6 +623,7 @@ class ReasoningPrior:
             score=float(data["score"]),
             rationale=str(data.get("rationale", "")),
             map_revision=int(data.get("map_revision", 0)),
+            pose_revision=data.get("pose_revision"),
             action_epoch=int(data.get("action_epoch", 0)),
             stale=bool(data.get("stale", False)),
         )
@@ -662,6 +708,10 @@ class InstanceObservationLink:
     action_epoch: int = 0
     existence_status: str = "observed"
     instance_version: int = 1
+    in_fov: bool | None = None
+    occluded: bool | None = None
+    within_range: bool | None = None
+    _legacy_rounded: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "link_id", _require_nonempty_str(self.link_id, "link_id"))
@@ -686,10 +736,21 @@ class InstanceObservationLink:
         status = _require_nonempty_str(self.existence_status, "existence_status")
         if status not in VALID_EXISTENCE_STATUSES:
             raise ValueError(f"existence_status must be one of {sorted(VALID_EXISTENCE_STATUSES)}")
+        for name in ("in_fov", "occluded", "within_range"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be boolean when visibility evidence is supplied")
         object.__setattr__(self, "existence_status", status)
         object.__setattr__(self, "instance_version", _require_nonneg_int(self.instance_version, "instance_version"))
 
     def matches_payload(self, other: "InstanceObservationLink") -> bool:
+        center = other.local_center_xyz
+        extent = other.local_extent_xyz
+        confidence = other.confidence
+        if self._legacy_rounded:
+            center = tuple(round(v, 6) for v in center)
+            extent = tuple(round(v, 6) for v in extent)
+            confidence = round(confidence, 6)
         return (
             self.link_id == other.link_id
             and self.instance_id == other.instance_id
@@ -697,39 +758,47 @@ class InstanceObservationLink:
             and self.frame_id == other.frame_id
             and self.timestamp_ns == other.timestamp_ns
             and self.learned_ns == other.learned_ns
-            and np.allclose(self.local_center_xyz, other.local_center_xyz, rtol=0.0, atol=1e-9)
-            and np.allclose(self.local_extent_xyz, other.local_extent_xyz, rtol=0.0, atol=1e-9)
+            and np.allclose(self.local_center_xyz, center, rtol=0.0, atol=1e-9)
+            and np.allclose(self.local_extent_xyz, extent, rtol=0.0, atol=1e-9)
             and self.label == other.label
-            and math.isclose(self.confidence, other.confidence, rel_tol=0.0, abs_tol=1e-9)
+            and math.isclose(self.confidence, confidence, rel_tol=0.0, abs_tol=1e-9)
             and self.feature_model_ver == other.feature_model_ver
             and self.appearance_key == other.appearance_key
             and self.action_epoch == other.action_epoch
             and self.existence_status == other.existence_status
             and self.instance_version == other.instance_version
+            and self.in_fov == other.in_fov
+            and self.occluded == other.occluded
+            and self.within_range == other.within_range
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "float_precision": "decimal_6" if self._legacy_rounded else "full",
             "link_id": self.link_id,
             "instance_id": self.instance_id,
             "observation_id": self.observation_id,
             "frame_id": self.frame_id,
             "timestamp_ns": self.timestamp_ns,
             "learned_ns": self.learned_ns,
-            "local_center_xyz": [round(v, 6) for v in self.local_center_xyz],
-            "local_extent_xyz": [round(v, 6) for v in self.local_extent_xyz],
+            "local_center_xyz": list(self.local_center_xyz),
+            "local_extent_xyz": list(self.local_extent_xyz),
             "label": self.label,
-            "confidence": round(self.confidence, 6),
+            "confidence": self.confidence,
             "feature_model_ver": self.feature_model_ver,
             "appearance_key": self.appearance_key,
             "action_epoch": self.action_epoch,
             "existence_status": self.existence_status,
             "instance_version": self.instance_version,
+            "in_fov": self.in_fov,
+            "occluded": self.occluded,
+            "within_range": self.within_range,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "InstanceObservationLink":
         return cls(
+            _legacy_rounded=data.get("float_precision", "decimal_6") == "decimal_6",
             link_id=str(data["link_id"]),
             instance_id=str(data["instance_id"]),
             observation_id=str(data["observation_id"]),
@@ -745,6 +814,9 @@ class InstanceObservationLink:
             action_epoch=int(data.get("action_epoch", 0)),
             existence_status=str(data.get("existence_status", "observed")),
             instance_version=int(data.get("instance_version", 1)),
+            in_fov=data.get("in_fov"),
+            occluded=data.get("occluded"),
+            within_range=data.get("within_range"),
         )
 
 
@@ -753,19 +825,32 @@ class InstanceObservationLink:
 # ---------------------------------------------------------------------------
 
 
+def _serialized(method):
+    """Keep an ingestion event or a prefix read on one ledger state."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class CausalMemoryLedger:
     """Authoritative causal memory ledger with versioned submaps & zero future leakage."""
 
     def __init__(self) -> None:
+        self._lock = RLock()
         self._observations: dict[str, ImmutableObservation] = {}
         self._submap_revisions: dict[str, list[SubmapPoseRevision]] = {}
         self._trajectory_chain: dict[str, EpisodicTrajectoryEdge] = {}
+        self._segment_tails: dict[str, EpisodicTrajectoryEdge] = {}
+        self._step_by_source: dict[tuple[str, str], EpisodicTrajectoryEdge] = {}
         self._priors: dict[str, ReasoningPrior] = {}
         self._appearance_index: dict[str, AppearanceRecord] = {}
         self._instance_links: dict[str, InstanceObservationLink] = {}
 
     # -- Write / Ingestion APIs (idempotent on identical replays) --
 
+    @_serialized
     def record_observation(self, obs: ImmutableObservation) -> bool:
         """Register an immutable observation; return False if identical duplicate."""
         existing = self._observations.get(obs.observation_id)
@@ -775,9 +860,16 @@ class CausalMemoryLedger:
             raise ValueError(
                 f"conflicting payload for immutable observation_id {obs.observation_id!r}"
             )
-        self._observations[obs.observation_id] = obs
+        self._observations[obs.observation_id] = replace(obs)
         return True
 
+    @_serialized
+    def get_observation(self, observation_id: str) -> ImmutableObservation | None:
+        """Return a detached source record for consumers that bind derived evidence."""
+        obs = self._observations.get(observation_id)
+        return replace(obs) if obs is not None else None
+
+    @_serialized
     def publish_submap_pose(
         self,
         submap_id: str,
@@ -807,10 +899,12 @@ class CausalMemoryLedger:
             raise ValueError(
                 f"non-monotonic pose_revision {rev.pose_revision} < {history[-1].pose_revision} for {rev.submap_id!r}"
             )
+        if history and rev.published_ns < history[-1].published_ns:
+            raise ValueError("pose publication time cannot precede the previous revision")
         history.append(rev)
-        history.sort(key=lambda r: r.pose_revision)
         return True
 
+    @_serialized
     def append_trajectory_step(self, edge: EpisodicTrajectoryEdge) -> bool:
         """Append an SE(3)-invariant odometry process edge; idempotent on duplicates."""
         if edge.from_observation_id not in self._observations:
@@ -822,9 +916,35 @@ class CausalMemoryLedger:
             if existing.matches_payload(edge):
                 return False
             raise ValueError(f"conflicting payload for trajectory edge {edge.edge_id!r}")
-        self._trajectory_chain[edge.edge_id] = edge
+        source = self._observations[edge.from_observation_id]
+        target = self._observations[edge.to_observation_id]
+        if (source.timestamp_ns > target.timestamp_ns or edge.timestamp_ns != target.timestamp_ns
+                or edge.dt_ns != target.timestamp_ns - source.timestamp_ns
+                or edge.submap_id != target.submap_id):
+            raise ValueError("trajectory edge must match its endpoints and cannot reverse capture time")
+        source_key = (edge.segment_id, edge.from_observation_id)
+        prior = self._step_by_source.get(source_key)
+        if prior is not None:
+            # An alternative edge name for the same measured increment is a replay.
+            if prior.matches_payload(replace(edge, edge_id=prior.edge_id, visit_order=prior.visit_order)):
+                return False
+            raise ValueError("trajectory segment cannot fork")
+        # visit_order disambiguates distinct captures with equal timestamps.
+        # Reject cycles explicitly because time no longer excludes same-tick loops.
+        if edge.from_observation_id == edge.to_observation_id or (
+            edge.segment_id, edge.to_observation_id
+        ) in self._step_by_source:
+            raise ValueError("trajectory segment cannot revisit an observation")
+        tail = self._segment_tails.get(edge.segment_id)
+        if tail and (tail.to_observation_id != edge.from_observation_id or edge.visit_order != tail.visit_order + 1):
+            raise ValueError("trajectory edge must extend the segment tail in visit order")
+        sealed = replace(edge)
+        self._trajectory_chain[edge.edge_id] = sealed
+        self._segment_tails[edge.segment_id] = sealed
+        self._step_by_source[source_key] = sealed
         return True
 
+    @_serialized
     def record_trajectory_step_from_poses(
         self,
         *,
@@ -835,6 +955,7 @@ class CausalMemoryLedger:
         visit_order: int | None = None,
         submap_id: str | None = None,
         edge_id: str | None = None,
+        segment_id: str = "default",
     ) -> tuple[EpisodicTrajectoryEdge, bool]:
         """Compute SE(3)-invariant ``delta_T`` between two observations and append."""
         obs_from = self._observations.get(from_observation_id)
@@ -844,9 +965,10 @@ class CausalMemoryLedger:
         resolved_edge_id = edge_id or f"edge:{from_observation_id}->{to_observation_id}"
         if visit_order is None:
             existing_edge = self._trajectory_chain.get(resolved_edge_id)
-            order = existing_edge.visit_order if existing_edge is not None else len(self._trajectory_chain)
+            tail = self._segment_tails.get(segment_id)
+            order = existing_edge.visit_order if existing_edge is not None else (tail.visit_order + 1 if tail else 0)
         else:
-            order = int(visit_order)
+            order = visit_order
         edge = EpisodicTrajectoryEdge.from_poses(
             from_observation_id=from_observation_id,
             to_observation_id=to_observation_id,
@@ -857,15 +979,33 @@ class CausalMemoryLedger:
             T_world_to=T_world_to,
             submap_id=submap_id or obs_to.submap_id,
             edge_id=resolved_edge_id,
+            segment_id=segment_id,
         )
         added = self.append_trajectory_step(edge)
         return edge, added
 
+    @_serialized
     def record_reasoning_prior(self, prior: ReasoningPrior) -> bool:
         """Record an exploration reasoning prior anchored to an existing observation."""
         if prior.observation_id not in self._observations:
             raise ValueError(f"unknown observation_id for prior: {prior.observation_id!r}")
+        obs = self._observations[prior.observation_id]
+        if prior.submap_id != obs.submap_id or prior.timestamp_ns < obs.timestamp_ns:
+            raise ValueError("prior source submap and time must match its observation")
         existing = self._priors.get(prior.prior_id)
+        if prior.pose_revision is None and prior.map_revision == 0 and not prior._legacy_rounded:
+            if existing is not None:
+                prior = replace(prior, pose_revision=existing.pose_revision)
+            else:
+                dependency = self.resolve_submap_pose(prior.submap_id, as_of_ns=prior.learned_ns)
+                if dependency is not None:
+                    prior = replace(prior, pose_revision=dependency.pose_revision)
+        if prior.pose_revision is not None:
+            dependency = self.resolve_submap_pose(
+                prior.submap_id, pose_revision=prior.pose_revision, as_of_ns=prior.learned_ns
+            )
+            if dependency is None or dependency.pose_revision != prior.pose_revision:
+                raise ValueError("prior pose dependency was unavailable at learned_ns")
         if existing is not None:
             if existing.matches_payload(prior):
                 return False
@@ -873,6 +1013,7 @@ class CausalMemoryLedger:
         self._priors[prior.prior_id] = prior
         return True
 
+    @_serialized
     def attach_appearance_embedding(
         self,
         observation_id: str,
@@ -918,6 +1059,7 @@ class CausalMemoryLedger:
         self._appearance_index[key] = rec
         return key, True
 
+    @_serialized
     def attach_instance_observation(self, link: InstanceObservationLink) -> bool:
         """Bind an async/late detection strictly to its source ``observation_id`` & ``frame_id``."""
         obs = self._observations.get(link.observation_id)
@@ -937,6 +1079,17 @@ class CausalMemoryLedger:
                 raise ValueError(
                     f"appearance_key {link.appearance_key!r} does not belong to observation {link.observation_id!r}"
                 )
+            if app.feature_model_ver != link.feature_model_ver:
+                raise ValueError("linked appearance has a different feature model version")
+            if app.produced_ns > link.learned_ns:
+                raise ValueError("linked appearance was unavailable at learned_ns")
+        if link.existence_status == "observed_empty_at_old_pose":
+            status = self.evaluate_negative_existence(
+                in_fov=bool(obs.depth_16bit_png_ref) and link.in_fov is True,
+                occluded=link.occluded is not False,
+                within_range=link.within_range is True,
+            )
+            link = replace(link, existence_status=status)
         existing = self._instance_links.get(link.link_id)
         if existing is not None:
             if existing.matches_payload(link):
@@ -959,6 +1112,7 @@ class CausalMemoryLedger:
             return "observed_empty_at_old_pose"
         return "not_visible"
 
+    @_serialized
     def resolve_submap_pose(
         self,
         submap_id: str,
@@ -979,15 +1133,16 @@ class CausalMemoryLedger:
             candidates = [r for r in candidates if r.pose_revision <= cap]
         if not candidates:
             return None
-        return candidates[-1]
+        return replace(candidates[-1])
 
+    @_serialized
     def resolve_observation_world_pose(
         self,
         observation_id: str,
         *,
         pose_revision: int | None = None,
         as_of_ns: int | None = None,
-    ) -> tuple[np.ndarray, int]:
+    ) -> tuple[np.ndarray | None, int | None]:
         """Compute ``T_world_obs = T_world_submap(rev) @ T_submap_obs`` under one revision."""
         obs = self._observations.get(observation_id)
         if obs is None:
@@ -998,13 +1153,20 @@ class CausalMemoryLedger:
             obs.submap_id, pose_revision=pose_revision, as_of_ns=as_of_ns
         )
         if sub_rev is None:
-            return obs.T_submap_obs.copy(), 0
+            return None, None
         return (sub_rev.T_world_submap @ obs.T_submap_obs), sub_rev.pose_revision
 
-    def get_appearance_vector(self, appearance_key: str) -> tuple[float, ...] | None:
+    def get_appearance_vector(
+        self, appearance_key: str, *, as_of_ns: int | None = None, feature_model_ver: str | None = None
+    ) -> tuple[float, ...] | None:
         rec = self._appearance_index.get(appearance_key)
-        return None if rec is None else rec.vector
+        if rec is None or (feature_model_ver is not None and feature_model_ver != rec.feature_model_ver):
+            return None
+        if as_of_ns is not None and rec.produced_ns > _require_nonneg_int(as_of_ns, "as_of_ns"):
+            return None
+        return rec.vector
 
+    @_serialized
     def query_prefix(
         self,
         *,
@@ -1040,10 +1202,17 @@ class CausalMemoryLedger:
         ]
         edges.sort(key=lambda e: (e.visit_order, e.timestamp_ns, e.edge_id))
 
+        selected_poses = {
+            sm_id: self.resolve_submap_pose(sm_id, pose_revision=pose_revision, as_of_ns=cutoff)
+            for sm_id in self._submap_revisions if submap_id is None or sm_id == submap_id
+        }
         priors = [
             p
             for p in self._priors.values()
             if (cutoff is None or (p.timestamp_ns <= cutoff and p.learned_ns <= cutoff))
+            and ((p.pose_revision is None and pose_revision is None and (cutoff is None or p.map_revision == 0))
+                 or (selected_poses.get(p.submap_id) is not None
+                     and selected_poses[p.submap_id].pose_revision == p.pose_revision))
             and p.observation_id in visible_obs_ids
             and (action_epoch is None or p.action_epoch == action_epoch)
         ]
@@ -1078,46 +1247,57 @@ class CausalMemoryLedger:
             if label_filter and label_filter not in latest_link.label.lower():
                 continue
 
+            # A closed existence interval contributes historical evidence only.
+            start = len(inst_links) - 1
+            closed = {"identity_swapped", "observed_empty_at_old_pose"}
+            while start > 0:
+                previous = inst_links[start - 1]
+                if previous.instance_version != latest_link.instance_version or previous.existence_status in closed:
+                    break
+                start -= 1
+            current = inst_links[start:]
             reproj_centers: list[np.ndarray] = []
             revs_used: dict[str, int] = {}
-            obs_ids: list[str] = []
-            app_keys: list[str] = []
-            for lk in inst_links:
-                if lk.observation_id not in obs_ids:
-                    obs_ids.append(lk.observation_id)
-                if lk.appearance_key and lk.appearance_key in appearances and lk.appearance_key not in app_keys:
-                    app_keys.append(lk.appearance_key)
+            interval_start = 0
+            last_center = None
+            last_radius = None
+            for idx, lk in enumerate(current):
+                if lk.existence_status != "observed" or latest_link.existence_status in closed:
+                    continue
                 obs = self._observations[lk.observation_id]
-                T_wo, used_rev = self.resolve_observation_world_pose(
-                    lk.observation_id, pose_revision=pose_revision, as_of_ns=cutoff
-                )
-                revs_used[obs.submap_id] = used_rev
-                if lk.existence_status == "observed":
-                    lc = np.asarray(lk.local_center_xyz, dtype=np.float64)
-                    reproj_centers.append((T_wo[:3, :3] @ lc) + T_wo[:3, 3])
-
-            if reproj_centers:
-                world_center = np.mean(np.vstack(reproj_centers), axis=0)
-            else:
-                T_wo, _ = self.resolve_observation_world_pose(
-                    latest_link.observation_id, pose_revision=pose_revision, as_of_ns=cutoff
-                )
-                lc = np.asarray(latest_link.local_center_xyz, dtype=np.float64)
-                world_center = (T_wo[:3, :3] @ lc) + T_wo[:3, 3]
+                revision = selected_poses.get(obs.submap_id)
+                if revision is None:
+                    continue
+                T_wo = revision.T_world_submap @ obs.T_submap_obs
+                center = T_wo[:3, :3] @ np.asarray(lk.local_center_xyz) + T_wo[:3, 3]
+                # Disjoint enclosing spheres prove that these observations cannot
+                # describe a stationary object, even when its tracker reused the version.
+                radius = 0.5 * np.linalg.norm(lk.local_extent_xyz)
+                if last_center is not None and np.linalg.norm(center - last_center) > last_radius + radius:
+                    interval_start = idx
+                    reproj_centers.clear()
+                    revs_used.clear()
+                revs_used[obs.submap_id] = revision.pose_revision
+                reproj_centers.append(center)
+                last_center, last_radius = center, radius
+            current = current[interval_start:]
+            obs_ids = list(dict.fromkeys(lk.observation_id for lk in current))
+            app_keys = list(dict.fromkeys(lk.appearance_key for lk in current if lk.appearance_key in appearances))
+            world_center = np.mean(reproj_centers, axis=0).tolist() if reproj_centers else None
 
             instances.append(
                 {
                     "instance_id": inst_id,
                     "label": latest_link.label,
-                    "confidence": max(lk.confidence for lk in inst_links),
+                    "confidence": max(lk.confidence for lk in current),
                     "existence_status": latest_link.existence_status,
                     "existence_interval_ns": [
-                        min(lk.timestamp_ns for lk in inst_links),
-                        max(lk.timestamp_ns for lk in inst_links),
+                        current[0].timestamp_ns,
+                        latest_link.timestamp_ns,
                     ],
                     "observation_ids": obs_ids,
                     "appearance_keys": app_keys,
-                    "world_center_xyz": [round(float(v), 6) for v in world_center],
+                    "world_center_xyz": world_center,
                     "local_extent_xyz": [round(float(v), 6) for v in latest_link.local_extent_xyz],
                     "pose_revisions": revs_used,
                     "instance_version": latest_link.instance_version,
@@ -1125,13 +1305,7 @@ class CausalMemoryLedger:
                 }
             )
 
-        submap_poses: dict[str, dict[str, Any]] = {}
-        for sm_id in sorted(self._submap_revisions.keys()):
-            if submap_id is not None and sm_id != submap_id:
-                continue
-            rev = self.resolve_submap_pose(sm_id, pose_revision=pose_revision, as_of_ns=cutoff)
-            if rev is not None:
-                submap_poses[sm_id] = rev.to_dict()
+        submap_poses = {sm_id: rev.to_dict() for sm_id, rev in selected_poses.items() if rev is not None}
 
         return {
             "schema": CAUSAL_LEDGER_SCHEMA,
@@ -1147,6 +1321,7 @@ class CausalMemoryLedger:
 
     # -- Serialization --
 
+    @_serialized
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": CAUSAL_LEDGER_SCHEMA,
@@ -1162,7 +1337,7 @@ class CausalMemoryLedger:
                 for sm_id, revs in sorted(self._submap_revisions.items())
             },
             "trajectory_chain": [
-                e.to_dict()
+                e.to_dict(derived=False)
                 for e in sorted(
                     self._trajectory_chain.values(),
                     key=lambda x: (x.visit_order, x.timestamp_ns, x.edge_id),
@@ -1190,7 +1365,7 @@ class CausalMemoryLedger:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "CausalMemoryLedger":
-        if data.get("schema") != CAUSAL_LEDGER_SCHEMA:
+        if data.get("schema") not in (CAUSAL_LEDGER_SCHEMA, _LEGACY_LEDGER_SCHEMA):
             raise ValueError(f"unsupported causal ledger schema: {data.get('schema')!r}")
         ledger = cls()
         for row in data.get("observations", []):
@@ -1221,7 +1396,14 @@ class CausalMemoryLedger:
                 source_label=rec.source_label,
             )
         for row in data.get("instance_links", []):
-            ledger.attach_instance_observation(InstanceObservationLink.from_dict(row))
+            link = InstanceObservationLink.from_dict(row)
+            if data.get("schema") == _LEGACY_LEDGER_SCHEMA and link.appearance_key:
+                # Older writers accepted links before their claimed input existed.
+                # The earliest defensible availability is the later of the two times.
+                appearance = ledger._appearance_index.get(link.appearance_key)
+                if appearance is not None and link.learned_ns < appearance.produced_ns:
+                    link = replace(link, learned_ns=appearance.produced_ns)
+            ledger.attach_instance_observation(link)
         return ledger
 
     def save(self, path: str | Path) -> Path:

@@ -10,9 +10,8 @@ top-K candidates without GPU or simulator dependencies:
 - ``mesh_first_hit`` (C): ``HybridSceneStore.raycast_first_hit`` Moller-Trumbore
   first-intersection check, emitting ``unknown`` on mesh holes.
 
-Strict causality: when a ``CausalOcclusionScene`` is supplied, both voxel maps
-and hybrid meshes are rebuilt/cached strictly from points with
-``point_timestamp_ns <= query_timestamp_ns`` (zero future geometry leakage).
+Verified datasets resolve observation-local geometry against a published pose
+snapshot per query. Legacy world-frame inputs are diagnostic only.
 """
 
 from __future__ import annotations
@@ -21,6 +20,8 @@ from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
+import resource
+import sys
 import time
 from typing import Any, Mapping, Sequence
 
@@ -28,6 +29,9 @@ import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json
 
+from embodied_navigation.localization_mapping.backend.keyframes import transform_points
+from .occlusion_dataset import FrozenBenchmark
+from .causal_memory import backproject_depth_16bit_to_points
 from .core import validate_rigid_pose
 from .hybrid_store import HybridSceneStore
 
@@ -42,6 +46,7 @@ class CandidateOcclusionInput:
     patch_score: float
     gt_visible: bool
     target_entity_id: str | None = None
+    surface_points_w: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,11 @@ class OcclusionPairSample:
     viewpoint_origin_w: tuple[float, float, float]
     gt_instance_id: str
     candidates: tuple[CandidateOcclusionInput, ...]
+    as_of_ns: int | None = None
+    scene_id: str = ""
+    query_id: str = ""
+    viewpoint_id: str = ""
+    snapshot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,7 +79,7 @@ class CausalDepthView:
 
 @dataclass(frozen=True)
 class CausalOcclusionScene:
-    """Timestamped point-cloud and depth-view bundle for strict causal prefix evaluation."""
+    """Legacy world-frame bundle with unverified pose publication times."""
 
     points_world: np.ndarray
     point_timestamps_ns: np.ndarray
@@ -92,6 +102,16 @@ class MethodEvalMetrics:
     unknown_rate: float
     mean_latency_ms: float
     p95_latency_ms: float
+    conditional_visible_top1: float = 0.0
+    visible_recall_at_k: float = 0.0
+    visible_query_denominator: int = 0
+    visible_candidate_denominator: int = 0
+    occluded_candidate_denominator: int = 0
+    ray_coverage: float = 0.0
+    blocked_ray_fraction_of_valid: float = 0.0
+    surface_match_fraction_of_rays: float = 0.0
+    cold_query_p95_ms: float | None = None
+    warm_query_p95_ms: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +131,10 @@ class CausalVoxelRaycaster:
             keys = np.floor(pts / self.voxel_m).astype(np.int64)
             self.occupied = {(int(r[0]), int(r[1]), int(r[2])) for r in np.unique(keys, axis=0).tolist()}
 
-    def check_visibility(
+    def check_visibility(self, origin_w, target_w, **kwargs):
+        return _verdict(self.ray_evidence(origin_w, target_w, **kwargs))
+
+    def ray_evidence(
         self,
         origin_w: Sequence[float],
         target_w: Sequence[float],
@@ -126,9 +149,9 @@ class CausalVoxelRaycaster:
         delta = tgt - orig
         dist = float(np.linalg.norm(delta))
         if dist <= float(start_skip_m):
-            return "visible"
+            return "unknown"
         direction = delta / dist
-        max_t = max(0.0, dist - float(target_margin_m))
+        max_t = dist + float(target_margin_m)
         if max_t > float(start_skip_m):
             p_start = orig + float(start_skip_m) * direction
             rem_t = max_t - float(start_skip_m)
@@ -155,7 +178,8 @@ class CausalVoxelRaycaster:
             max_iters = int(math.ceil(rem_t / vm) + 4) * 3
             for _ in range(max_iters):
                 if (ix, iy, iz) in self.occupied:
-                    return "occluded"
+                    return ("occluded" if t_cur + start_skip_m < dist - target_margin_m
+                            else "surface_match")
                 t_min = min(t_max_x, t_max_y, t_max_z)
                 tol = 1e-12
                 if t_max_x <= t_min + tol:
@@ -171,16 +195,6 @@ class CausalVoxelRaycaster:
                 if t_cur >= rem_t:
                     break
 
-        tkey = (
-            int(math.floor(tgt[0] / self.voxel_m)),
-            int(math.floor(tgt[1] / self.voxel_m)),
-            int(math.floor(tgt[2] / self.voxel_m)),
-        )
-        for dx in (-2, -1, 0, 1, 2):
-            for dy in (-2, -1, 0, 1, 2):
-                for dz in (-2, -1, 0, 1, 2):
-                    if (tkey[0] + dx, tkey[1] + dy, tkey[2] + dz) in self.occupied:
-                        return "visible"
         return "unknown"
 
 
@@ -189,7 +203,7 @@ class CausalVoxelRaycaster:
 # ---------------------------------------------------------------------------
 
 
-def check_occlusion_depth_reprojection(
+def _depth_ray(
     origin_w: Sequence[float],
     target_w: Sequence[float],
     causal_views: Sequence[CausalDepthView],
@@ -206,13 +220,13 @@ def check_occlusion_depth_reprojection(
     delta = tgt - orig
     dist = float(np.linalg.norm(delta))
     if dist <= 0.15:
-        return "visible"
+        return "unknown"
     direction = delta / dist
-    max_check = max(0.20, dist - float(target_margin_m))
-    s_vals = np.arange(0.25, max_check, max(0.08, float(sample_step_m)), dtype=np.float64)
+    max_check = dist - target_margin_m - depth_margin_m
+    s_vals = np.arange(0.15 + depth_margin_m, max_check, max(0.08, float(sample_step_m)), dtype=np.float64)
     ray_pts = orig[None, :] + s_vals[:, None] * direction[None, :] if len(s_vals) > 0 else np.empty((0, 3))
 
-    target_seen_unoccluded = False
+    target_seen_unoccluded = None
     for view in causal_views:
         arr = view.depth_m[:, :, 0] if view.depth_m.ndim == 3 else view.depth_m
         h, w = arr.shape[:2]
@@ -227,7 +241,8 @@ def check_occlusion_depth_reprojection(
         cx, cy = 0.5 * float(w), 0.5 * float(h)
 
         # 1. Check ray interior samples for physical occluders observed by this causal frame
-        if len(ray_pts) > 0:
+        coincident = np.linalg.norm(cam_eye_w - orig) <= 1e-6
+        if not coincident and len(ray_pts) > 0:
             pts_b = ray_pts @ R_bw.T + t_bw[None, :]
             in_front = pts_b[:, 0] > 0.20
             if np.any(in_front):
@@ -243,19 +258,25 @@ def check_occlusion_depth_reprojection(
                         return "occluded"
 
         # 2. Direct target check ONLY when historical camera eye matches query viewpoint orig
-        if float(np.linalg.norm(cam_eye_w - orig)) <= 0.35:
+        if coincident:
             tgt_b = R_bw @ tgt + t_bw
-            if tgt_b[0] > 0.25:
+            if tgt_b[0] > 0:
                 ut = int(round(cx - tgt_b[1] * fx / tgt_b[0]))
                 vt = int(round(cy - (tgt_b[2] - float(view.camera_height_m)) * fy / tgt_b[0]))
                 if 0 <= ut < w and 0 <= vt < h:
                     dm = float(arr[vt, ut])
                     if math.isfinite(dm) and dm > 0.05:
-                        if dm < float(tgt_b[0]) - float(target_margin_m):
+                        measured_range = dm * dist / tgt_b[0]
+                        if measured_range < 0.15:
+                            continue
+                        if measured_range < dist - target_margin_m:
                             return "occluded"
-                        target_seen_unoccluded = True
+                        if abs(measured_range - dist) <= target_margin_m:
+                            target_seen_unoccluded = "surface_match"
+                        elif not target_seen_unoccluded:
+                            target_seen_unoccluded = "visible_clear"
 
-    return "visible" if target_seen_unoccluded else "unknown"
+    return target_seen_unoccluded or "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -263,14 +284,14 @@ def check_occlusion_depth_reprojection(
 # ---------------------------------------------------------------------------
 
 
-def check_occlusion_mesh_first_hit(
+def _mesh_ray(
     origin_w: Sequence[float],
     target_w: Sequence[float],
     hybrid_store: HybridSceneStore,
     *,
     target_entity_id: str | None = None,
     target_margin_m: float = 0.30,
-    min_range_m: float = 0.08,
+    min_range_m: float = 0.15,
 ) -> str:
     """Check visibility using ``HybridSceneStore.raycast_first_hit`` (``unknown`` on holes)."""
     orig = np.asarray(origin_w, dtype=np.float64).reshape(3)
@@ -278,7 +299,7 @@ def check_occlusion_mesh_first_hit(
     delta = tgt - orig
     dist = float(np.linalg.norm(delta))
     if dist <= float(min_range_m):
-        return "visible"
+        return "unknown"
     hit = hybrid_store.raycast_first_hit(
         orig,
         delta / dist,
@@ -288,11 +309,24 @@ def check_occlusion_mesh_first_hit(
     if hit is None:
         return "unknown"
     hit_dist = float(hit["distance_m"])
-    if hit_dist < (dist - float(target_margin_m)) and (
-        target_entity_id is None or hit["entity_id"] != target_entity_id
-    ):
+    # Entity ordinals may change between prefixes. All methods use range evidence.
+    if hit_dist < dist - target_margin_m:
         return "occluded"
-    return "visible"
+    return "surface_match"
+
+
+def _verdict(evidence):
+    return "visible_clear" if evidence == "surface_match" else evidence
+
+
+def check_occlusion_depth_reprojection(origin_w, target_w, causal_views, **kwargs):
+    return _verdict(_depth_ray(origin_w, target_w, causal_views, **kwargs))
+
+
+def check_occlusion_mesh_first_hit(origin_w, target_w, hybrid_store, **kwargs):
+    return _verdict(_mesh_ray(origin_w, target_w, hybrid_store, **kwargs))
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -342,10 +376,62 @@ def _build_causal_prefix_stores(
     return voxel_rc, hybrid
 
 
+def _frozen_prefix(benchmark, sample):
+    prefix = benchmark.scenes[sample.scene_id].prefix(sample.snapshot_id, sample.as_of_ns)
+    points, ids, submaps, poses, views = [], [], [], {}, []
+    for oid, (obs, pose) in prefix.items():
+        points.append(transform_points(pose, obs.points))
+        ids.extend([oid] * len(obs.points))
+        submaps.extend([obs.submap_id] * len(obs.points))
+        poses[oid] = pose
+        if obs.depth is not None:
+            views.append(CausalDepthView(oid, obs.timestamp_ns, pose, obs.depth,
+                                         obs.hfov_deg, obs.camera_height_m))
+    pts = np.concatenate(points) if points else np.empty((0, 3))
+    mesh = HybridSceneStore.build_from_point_observations(
+        points_world=pts, observation_ids=ids, submap_ids=submaps, obs_poses_world=poses,
+    ) if len(pts) else HybridSceneStore()
+    return CausalVoxelRaycaster(pts), mesh, views
+
+
+def _candidate_evidence(method, origin, cand, voxel, mesh, views, margin):
+    targets = cand.surface_points_w or (cand.target_xyz_w,)
+    rays = []
+    for target in targets:
+        # Absolute surface uncertainty plus 1% range-dependent uncertainty.
+        tolerance = margin + 0.01 * float(np.linalg.norm(np.subtract(target, origin)))
+        if method == "voxel_ray" and voxel is not None:
+            ray = voxel.ray_evidence(origin, target, target_margin_m=tolerance)
+        elif method == "depth_reproj":
+            ray = _depth_ray(origin, target, views, target_margin_m=tolerance)
+        elif method == "mesh_first_hit" and mesh is not None:
+            ray = _mesh_ray(origin, target, mesh, target_margin_m=tolerance)
+        else:
+            ray = "unknown"
+        rays.append(ray)
+    valid = len(rays) - rays.count("unknown")
+    blocked = rays.count("occluded")
+    # Require half the projected samples to carry evidence and a supermajority
+    # for suppression. Mixed evidence is retained without changing patch order.
+    verdict = "unknown"
+    if valid and valid * 2 >= len(rays):
+        if blocked * 4 >= valid * 3:
+            verdict = "occluded"
+        elif (valid - blocked) * 4 >= valid * 3:
+            verdict = "visible_clear"
+    return verdict, len(rays), valid, blocked, rays.count("surface_match")
+
+
+def _mesh_payload_bytes(store):
+    if store is None:
+        return 0
+    return store.compression_stats()["geometry_array_bytes"]
+
+
 def evaluate_occlusion_rerank_benchmark(
     samples: Sequence[OcclusionPairSample],
     *,
-    causal_scene: CausalOcclusionScene | None = None,
+    causal_scene: CausalOcclusionScene | FrozenBenchmark | None = None,
     voxel_raycaster: CausalVoxelRaycaster | None = None,
     causal_views: Sequence[CausalDepthView] = (),
     hybrid_store: HybridSceneStore | None = None,
@@ -354,23 +440,34 @@ def evaluate_occlusion_rerank_benchmark(
     target_margin_m: float = 0.30,
 ) -> dict[str, Any]:
     """Run A / B / depth_reproj / C on frozen ``(query, viewpoint)`` pairs with strict causality."""
+    if top_k < 1 or not math.isfinite(target_margin_m) or target_margin_m < 0:
+        raise ValueError("top_k must be positive and target_margin_m must be finite and nonnegative")
     if causal_scene is None and (voxel_raycaster is not None or hybrid_store is not None):
         if store_built_as_of_ns is None:
             raise ValueError(
                 "store_built_as_of_ns is required when passing pre-built voxel_raycaster/hybrid_store "
                 "to prevent future geometry leakage"
             )
-        min_q_ts = min((int(s.query_timestamp_ns) for s in samples), default=0)
+        min_q_ts = min((int(s.query_timestamp_ns if s.as_of_ns is None else s.as_of_ns) for s in samples), default=0)
         if int(store_built_as_of_ns) > min_q_ts:
             raise ValueError(
                 f"pre-built store timestamp {store_built_as_of_ns} exceeds earliest query {min_q_ts}"
             )
 
-    prefix_cache: dict[int, tuple[CausalVoxelRaycaster, HybridSceneStore]] = {}
-    views_pool = causal_scene.causal_views if causal_scene is not None else causal_views
-
+    verified = isinstance(causal_scene, FrozenBenchmark)
+    frozen_samples = set(causal_scene.samples) if verified else set()
+    views_pool = causal_scene.causal_views if isinstance(causal_scene, CausalOcclusionScene) else causal_views
+    # Keep only the active prefix. Per-query cutoffs need no unbounded store cache.
+    active_key = None
+    build_latencies = []
+    peak_payload = 0
+    seen_pairs = {}
+    valid_held_out_pairs = set()
+    verified_holdout = verified
     methods = ("patch_only", "voxel_ray", "depth_reproj", "mesh_first_hit")
     latencies: dict[str, list[float]] = {m: [] for m in methods}
+    cold_latencies = {m: [] for m in methods}
+    warm_latencies = {m: [] for m in methods}
     stats: dict[str, dict[str, int]] = {
         m: {
             "queries": 0,
@@ -383,30 +480,62 @@ def evaluate_occlusion_rerank_benchmark(
             "vis_total": 0,
             "vis_killed": 0,
             "unknown_cnt": 0,
+            "visible_recall_hits": 0,
+            "rays": 0, "valid_rays": 0, "blocked_rays": 0, "surface_matches": 0,
         }
         for m in methods
     }
 
     last_hybrid: HybridSceneStore | None = hybrid_store
     for sample in samples:
-        t_q = int(sample.query_timestamp_ns)
-        if causal_scene is not None:
-            if t_q not in prefix_cache:
-                prefix_cache[t_q] = _build_causal_prefix_stores(causal_scene, t_q)
-            q_voxel_rc, q_hybrid = prefix_cache[t_q]
+        t_q = sample.query_timestamp_ns if sample.as_of_ns is None else sample.as_of_ns
+        if t_q > sample.query_timestamp_ns:
+            raise ValueError("as_of_ns exceeds query_timestamp_ns")
+        if verified:
+            if sample not in frozen_samples:
+                raise ValueError("sample is not part of frozen dataset")
+            pair = (sample.scene_id, sample.query_id, sample.viewpoint_id)
+            payload = (sample.as_of_ns, sample.query_timestamp_ns, sample.snapshot_id,
+                       sample.viewpoint_origin_w, sample.gt_instance_id, sample.candidates)
+            if pair in seen_pairs:
+                if seen_pairs[pair] != payload:
+                    raise ValueError("conflicting duplicate query-viewpoint pair")
+                continue
+            seen_pairs[pair] = payload
+            held_out = causal_scene.scenes[sample.scene_id].held_out
+            verified_holdout = verified_holdout and held_out
+        key = (sample.scene_id, sample.snapshot_id, t_q)
+        cold_query = key != active_key
+        if cold_query:
+            start = time.perf_counter()
+            if verified:
+                q_voxel_rc, q_hybrid, sample_views = _frozen_prefix(causal_scene, sample)
+                has_depth = any(np.any(np.isfinite(v.depth_m) & (v.depth_m > .05)) for v in sample_views)
+            elif causal_scene is not None:
+                q_voxel_rc, q_hybrid = _build_causal_prefix_stores(causal_scene, t_q)
+                sample_views = [v for v in views_pool if v.timestamp_ns <= t_q and
+                                causal_scene.obs_timestamps_ns.get(v.observation_id) == v.timestamp_ns]
+            else:
+                q_voxel_rc, q_hybrid = voxel_raycaster, hybrid_store
+                cutoff = t_q if store_built_as_of_ns is None else min(t_q, store_built_as_of_ns)
+                sample_views = [v for v in views_pool if v.timestamp_ns <= cutoff]
+            build_latencies.append((time.perf_counter() - start) * 1000)
+            peak_payload = max(peak_payload, _mesh_payload_bytes(q_hybrid))
+            active_key = key
             last_hybrid = q_hybrid
-        else:
-            q_voxel_rc, q_hybrid = voxel_raycaster, hybrid_store
+
+        if verified:
+            comparable = bool(has_depth and q_hybrid.raw_points_count and sample.candidates)
+            verified_holdout = verified_holdout and comparable
+            if held_out and comparable:
+                valid_held_out_pairs.add(pair)
 
         ranked_base = sorted(
             sample.candidates, key=lambda c: float(c.patch_score), reverse=True
-        )[: max(1, int(top_k))]
+        )[: int(top_k)]
         has_visible_gt = any(
             c.instance_id == sample.gt_instance_id and c.gt_visible for c in ranked_base
         )
-
-        # Strictly enforce causal prefix on depth views per sample
-        sample_views = [v for v in views_pool if int(v.timestamp_ns) <= t_q]
 
         for m in methods:
             st = stats[m]
@@ -419,36 +548,16 @@ def evaluate_occlusion_rerank_benchmark(
             for cand in ranked_base:
                 st["cand_total"] += 1
                 if m == "patch_only":
-                    verdict = "visible"
-                elif m == "voxel_ray":
-                    verdict = (
-                        q_voxel_rc.check_visibility(
-                            sample.viewpoint_origin_w,
-                            cand.target_xyz_w,
-                            target_margin_m=target_margin_m,
-                        )
-                        if q_voxel_rc is not None
-                        else "unknown"
-                    )
-                elif m == "depth_reproj":
-                    verdict = check_occlusion_depth_reprojection(
-                        sample.viewpoint_origin_w,
-                        cand.target_xyz_w,
-                        sample_views,
-                        target_margin_m=target_margin_m,
-                    )
+                    verdict = "keep"
                 else:
-                    verdict = (
-                        check_occlusion_mesh_first_hit(
-                            sample.viewpoint_origin_w,
-                            cand.target_xyz_w,
-                            q_hybrid,
-                            target_entity_id=cand.target_entity_id,
-                            target_margin_m=target_margin_m,
-                        )
-                        if q_hybrid is not None
-                        else "unknown"
+                    verdict, rays, valid, blocked, matched = _candidate_evidence(
+                        m, sample.viewpoint_origin_w, cand, q_voxel_rc, q_hybrid,
+                        sample_views, target_margin_m,
                     )
+                    st["rays"] += rays
+                    st["valid_rays"] += valid
+                    st["blocked_rays"] += blocked
+                    st["surface_matches"] += matched
 
                 if verdict == "unknown":
                     st["unknown_cnt"] += 1
@@ -466,9 +575,12 @@ def evaluate_occlusion_rerank_benchmark(
 
             dt_ms = (time.perf_counter() - t0) * 1000.0
             latencies[m].append(dt_ms)
+            (cold_latencies if cold_query else warm_latencies)[m].append(dt_ms)
 
             if any(c.instance_id == sample.gt_instance_id for c in surviving):
                 st["recall_hits"] += 1
+            if any(c.instance_id == sample.gt_instance_id and c.gt_visible for c in surviving):
+                st["visible_recall_hits"] += 1
             if has_visible_gt and surviving:
                 top_cand = surviving[0]
                 if top_cand.instance_id == sample.gt_instance_id and top_cand.gt_visible:
@@ -482,27 +594,43 @@ def evaluate_occlusion_rerank_benchmark(
             method=m,
             num_queries=st["queries"],
             num_candidates=st["cand_total"],
-            recall_at_k=round(st["recall_hits"] / max(1, st["queries"]), 4),
-            visible_top1=round(st["vis_top1_hits"] / max(1, st["vis_queries"]), 4),
-            occluded_false_keep_rate=round(st["occ_kept"] / max(1, st["occ_total"]), 4),
-            visible_false_kill_rate=round(st["vis_killed"] / max(1, st["vis_total"]), 4),
-            unknown_rate=round(st["unknown_cnt"] / max(1, st["cand_total"]), 4),
-            mean_latency_ms=round(float(lats.mean()), 4),
-            p95_latency_ms=round(float(np.percentile(lats, 95)), 4),
+            recall_at_k=st["recall_hits"] / max(1, st["queries"]),
+            visible_top1=st["vis_top1_hits"] / max(1, st["queries"]),
+            conditional_visible_top1=st["vis_top1_hits"] / max(1, st["vis_queries"]),
+            visible_recall_at_k=st["visible_recall_hits"] / max(1, st["queries"]),
+            occluded_false_keep_rate=st["occ_kept"] / max(1, st["occ_total"]),
+            visible_false_kill_rate=st["vis_killed"] / max(1, st["vis_total"]),
+            unknown_rate=st["unknown_cnt"] / max(1, st["cand_total"]),
+            mean_latency_ms=float(lats.mean()),
+            p95_latency_ms=float(np.percentile(lats, 95)),
+            cold_query_p95_ms=float(np.percentile(cold_latencies[m], 95)) if cold_latencies[m] else None,
+            warm_query_p95_ms=float(np.percentile(warm_latencies[m], 95)) if warm_latencies[m] else None,
+            visible_query_denominator=st["vis_queries"],
+            visible_candidate_denominator=st["vis_total"],
+            occluded_candidate_denominator=st["occ_total"],
+            ray_coverage=st["valid_rays"] / max(1, st["rays"]),
+            blocked_ray_fraction_of_valid=st["blocked_rays"] / max(1, st["valid_rays"]),
+            surface_match_fraction_of_rays=st["surface_matches"] / max(1, st["rays"]),
         )
 
-    gate = check_adr0005_mesh_occlusion_gate(metrics_by_method)
-    mesh_bytes = 0
-    if last_hybrid is not None:
-        for p in last_hybrid.planar_patches:
-            mesh_bytes += p.vertices_anchor.nbytes + p.faces.nbytes
-        for o in last_hybrid.objects:
-            mesh_bytes += o.mesh_vertices_anchor.nbytes + o.mesh_faces.nbytes + o.mesh_colors_rgb.nbytes
-
+    if verified:
+        declared_pairs = {(s.scene_id, s.query_id, s.viewpoint_id) for s in frozen_samples
+                          if causal_scene.scenes[s.scene_id].held_out}
+        verified_holdout = verified_holdout and declared_pairs == valid_held_out_pairs
+    gate = check_adr0005_mesh_occlusion_gate(
+        metrics_by_method, held_out_pairs=valid_held_out_pairs, verified_holdout=verified_holdout)
     out: dict[str, Any] = {
-        "schema": "embodied_navigation.occlusion_rerank_eval.v1",
+        "schema": "embodied_navigation.occlusion_rerank_eval.v2",
         "num_samples": len(samples),
-        "mesh_memory_bytes": int(mesh_bytes),
+        "num_evaluated_pairs": metrics_by_method["patch_only"].num_queries,
+        "top_k": int(top_k),
+        "base_target_margin_m": float(target_margin_m),
+        "prefix_provenance": "verified" if verified else "unverified_world_geometry",
+        "mesh_memory_bytes": peak_payload,
+        "peak_mesh_payload_bytes": peak_payload,
+        "process_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+        "prefix_builds": len(build_latencies),
+        "prefix_build_p95_ms": float(np.percentile(build_latencies, 95)) if build_latencies else 0.0,
         "methods": {k: asdict(v) for k, v in metrics_by_method.items()},
         "adr0005_gate": gate,
     }
@@ -513,15 +641,18 @@ def evaluate_occlusion_rerank_benchmark(
 
 def check_adr0005_mesh_occlusion_gate(
     metrics_by_method: Mapping[str, MethodEvalMetrics],
+    *, held_out_pairs: Sequence[tuple[str, str, str]] = (), verified_holdout: bool = False,
 ) -> dict[str, Any]:
     """Evaluate ADR-0005 pre-registered acceptance gates for Method C vs cheap baselines."""
     c = metrics_by_method["mesh_first_hit"]
     cheap_candidates = [metrics_by_method["voxel_ray"], metrics_by_method["depth_reproj"]]
+    if "patch_only" in metrics_by_method:
+        cheap_candidates.append(metrics_by_method["patch_only"])
     strongest_cheap = max(cheap_candidates, key=lambda m: (m.visible_top1, -m.occluded_false_keep_rate))
 
     top1_gain_pp = (c.visible_top1 - strongest_cheap.visible_top1) * 100.0
-    if strongest_cheap.occluded_false_keep_rate <= 1e-9:
-        occ_rel_drop = 0.0 if c.occluded_false_keep_rate <= 1e-9 else -1.0
+    if strongest_cheap.occluded_false_keep_rate == 0:
+        occ_rel_drop = 0.0 if c.occluded_false_keep_rate == 0 else -1.0
     else:
         occ_rel_drop = (
             strongest_cheap.occluded_false_keep_rate - c.occluded_false_keep_rate
@@ -529,19 +660,35 @@ def check_adr0005_mesh_occlusion_gate(
     vis_kill_delta_pp = (c.visible_false_kill_rate - strongest_cheap.visible_false_kill_rate) * 100.0
 
     passed = bool(
-        top1_gain_pp >= 5.0
+        c.visible_top1 >= strongest_cheap.visible_top1 + 0.05
         and occ_rel_drop >= 0.25
-        and vis_kill_delta_pp <= 2.0
+        and c.visible_false_kill_rate <= strongest_cheap.visible_false_kill_rate + 0.02
         and c.p95_latency_ms <= 50.0
     )
+    unique_pairs = set(held_out_pairs)
+    scenes = {pair[0] for pair in unique_pairs}
+    denominators_valid = all(
+        m.visible_query_denominator and m.visible_candidate_denominator and m.occluded_candidate_denominator
+        for m in (c, *cheap_candidates)
+    )
+    eligible = bool(passed and verified_holdout and denominators_valid
+                    and all(m.num_queries == len(unique_pairs) for m in (c, *cheap_candidates))
+                    and len(unique_pairs) >= 120 and len(scenes) >= 3)
     return {
-        "enable_mesh_rerank": passed,
+        "metrics_pass": passed,
+        "eligible_for_enable": eligible,
+        "enable_mesh_rerank": eligible,
+        "valid_held_out_pairs": len(unique_pairs),
+        "held_out_scenes": len(scenes),
+        "denominators_valid": bool(denominators_valid),
         "strongest_cheap_baseline": strongest_cheap.method,
         "top1_gain_pp": round(top1_gain_pp, 2),
         "occluded_false_keep_rel_drop": round(occ_rel_drop, 4),
         "visible_false_kill_delta_pp": round(vis_kill_delta_pp, 2),
         "p95_latency_ms": c.p95_latency_ms,
         "thresholds": {
+            "min_held_out_scenes": 3,
+            "min_unique_pairs": 120,
             "min_top1_gain_pp": 5.0,
             "min_occluded_rel_drop": 0.25,
             "max_visible_false_kill_delta_pp": 2.0,
@@ -555,9 +702,12 @@ def check_adr0005_mesh_occlusion_gate(
 # ---------------------------------------------------------------------------
 
 
-def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], CausalOcclusionScene]:
+def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], CausalOcclusionScene | FrozenBenchmark]:
     """Load a frozen offline occlusion evaluation JSON into samples + causal scene."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if raw.get("schema") == "embodied_navigation.occlusion_dataset.v2":
+        benchmark = FrozenBenchmark.load(raw)
+        return list(benchmark.samples), benchmark
     poses = {
         str(k): validate_rigid_pose(np.asarray(v, dtype=np.float64).reshape(4, 4))
         for k, v in raw["obs_poses_world"].items()
@@ -609,6 +759,7 @@ def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], Causa
         samples.append(
             OcclusionPairSample(
                 sample_id=str(s["sample_id"]),
+                as_of_ns=int(s.get("as_of_ns", s["query_timestamp_ns"])),
                 query_timestamp_ns=int(s["query_timestamp_ns"]),
                 viewpoint_origin_w=tuple(float(x) for x in s["viewpoint_origin_w"]),
                 gt_instance_id=str(s["gt_instance_id"]),
@@ -627,89 +778,41 @@ def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], Causa
     return samples, scene
 
 
-def build_smoke_occlusion_benchmark() -> tuple[list[OcclusionPairSample], CausalOcclusionScene]:
-    """Deterministic two-room synthetic causal benchmark with consistent depth & future guard."""
-    g = np.arange(-2.5, 2.51, 0.12)
-    xx, yy = np.meshgrid(g, g)
-    floor = np.column_stack([xx.ravel(), yy.ravel(), np.zeros(xx.size)])
-    ceil = np.column_stack([xx.ravel(), yy.ravel(), np.full(xx.size, 2.8)])
-    wy, wz = np.meshgrid(np.arange(-2.5, 2.51, 0.10), np.arange(0.15, 2.65, 0.10))
-    wall = np.column_stack([np.zeros(wy.size), wy.ravel(), wz.ravel()])
-    pts_past = np.vstack([floor, ceil, wall])
-
-    # Future spurious blocker at x=-0.8 (ts=9_000_000) that must NEVER leak into t_q=2_000_000
-    f_y, f_z = np.meshgrid(np.arange(-0.6, 0.61, 0.10), np.arange(0.1, 1.8, 0.10))
-    pts_future = np.column_stack([np.full(f_y.size, -0.8), f_y.ravel(), f_z.ravel()])
-
-    pts_w = np.vstack([pts_past, pts_future])
-    pt_ts = np.concatenate(
-        [
-            np.full(len(pts_past), 1_000_000, dtype=np.int64),
-            np.full(len(pts_future), 9_000_000, dtype=np.int64),
-        ]
-    )
-    obs_ids = tuple(["obs_0"] * len(pts_past) + ["obs_future"] * len(pts_future))
-    submap_ids = tuple(["submap_0"] * len(pts_w))
-    poses = {
-        "obs_0": np.eye(4, dtype=np.float64),
-        "obs_future": np.eye(4, dtype=np.float64),
-    }
-    obs_ts = {"obs_0": 1_000_000, "obs_future": 9_000_000}
-
-    # Camera at (-1.5, 0.0, 0.0) with eye height 0.88m facing +X toward dividing wall at x=0 (1.5m away)
-    T_view = np.eye(4, dtype=np.float64)
-    T_view[:3, 3] = [-1.5, 0.0, 0.0]
-    depth = np.full((64, 64), 1.5, dtype=np.float32)  # exact wall range at x=0.0
-    depth[24:40, 20:36] = 1.2  # visible foreground target at (-0.3, 0.1, 0.88) -> d=1.2m
-    views = (
-        CausalDepthView(
-            observation_id="obs_0",
-            timestamp_ns=1_000_000,
-            T_world_body=T_view,
-            depth_m=depth,
-        ),
-        CausalDepthView(
-            observation_id="obs_future",
-            timestamp_ns=9_000_000,
-            T_world_body=T_view,
-            depth_m=np.full((64, 64), 0.35, dtype=np.float32),
-        ),
-    )
-
-    samples = [
-        OcclusionPairSample(
-            sample_id="smoke_wall_sep",
-            query_timestamp_ns=2_000_000,
-            viewpoint_origin_w=(-1.5, 0.0, 0.88),
-            gt_instance_id="chair_near",
-            candidates=(
-                CandidateOcclusionInput(
-                    candidate_id="c_behind_wall",
-                    instance_id="chair_behind_wall",
-                    target_xyz_w=(1.5, 0.0, 0.88),
-                    patch_score=0.95,
-                    gt_visible=False,
-                ),
-                CandidateOcclusionInput(
-                    candidate_id="c_visible",
-                    instance_id="chair_near",
-                    target_xyz_w=(-0.3, 0.1, 0.88),
-                    patch_score=0.82,
-                    gt_visible=True,
-                ),
-            ),
-        )
-    ]
-    scene = CausalOcclusionScene(
-        points_world=pts_w,
-        point_timestamps_ns=pt_ts,
-        observation_ids=obs_ids,
-        submap_ids=submap_ids,
-        obs_poses_world=poses,
-        obs_timestamps_ns=obs_ts,
-        causal_views=views,
-    )
-    return samples, scene
+def build_smoke_occlusion_benchmark() -> tuple[list[OcclusionPairSample], FrozenBenchmark]:
+    """Construct paired local point clouds and axial depth from the same pixels."""
+    pose = np.eye(4)
+    pose[0, 3] = -1.5
+    depth = np.full((64, 64), 1.5)
+    depth[24:40, 20:36] = 1.2
+    observations = {}
+    for oid, stamp, image in (("past", 1, depth), ("future", 9, np.full_like(depth, .35))):
+        local = backproject_depth_16bit_to_points(image, stride=1)
+        observations[oid] = {
+            "timestamp_ns": stamp, "available_ns": stamp, "submap_id": "room",
+            "points_local": local.reshape(-1, 3),
+            "calibration": {"calibration_id": "body_cam", "model": "body_forward_axial_depth_m",
+                            "width": 64, "height": 64, "hfov_deg": 90, "camera_height_m": .88},
+            "depth_view": {"observation_id": oid, "timestamp_ns": stamp,
+                           "calibration_id": "body_cam", "depth_m": image},
+        }
+    scene = {"split": "smoke", "observations": observations,
+             "pose_snapshots": {"start": {"published_ns": 1, "obs_poses_world": {"past": pose}},
+                                "later": {"published_ns": 9, "obs_poses_world": {"past": pose, "future": pose}}}}
+    candidates = []
+    for name, x, y, score, visible in (("far", 3., 0., .95, False), ("near", 1.2, .1, .82, True)):
+        candidates.append({
+            "candidate_id": name, "instance_id": name, "source_observation_id": "past",
+            "feature_available_ns": 1, "geometry_available_ns": 1,
+            "target_surface_points_local": [(x, y+dy, .88+dz) for dy, dz in
+                                            ((0., 0.), (-.04, 0.), (.04, 0.), (0., -.04), (0., .04))],
+            "patch_score": score, "gt_visible": visible,
+        })
+    sample = {"sample_id": "smoke_wall", "query_id": "chair", "scene_id": "room",
+              "query_timestamp_ns": 2, "as_of_ns": 2, "pose_snapshot_id": "start",
+              "viewpoint_observation_id": "past", "viewpoint_origin_local": (0., 0., .88),
+              "gt_instance_id": "near", "candidates": candidates}
+    benchmark = FrozenBenchmark.load({"scenes": {"room": scene}, "samples": [sample]})
+    return list(benchmark.samples), benchmark
 
 
 def run_occlusion_eval(
@@ -732,6 +835,8 @@ def run_occlusion_eval(
         causal_scene=scene,
         top_k=top_k,
     )
+    if dataset is not None:
+        report["dataset_file_bytes"] = Path(dataset).stat().st_size
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(output, report)
