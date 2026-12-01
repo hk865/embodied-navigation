@@ -1,4 +1,4 @@
-"""Pose-invariant appearance matrix and submap-local voxel spatial indices."""
+"""位姿无关的外观矩阵索引与子图局部体素空间索引。"""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ def _observation_order(link):
 
 
 def instance_observation_changes(records, as_of_ns):
-    """Yield changes to positive observations in causal publication order.
+    """按因果发布顺序产出正向观测的变更记录。
 
-    Inside a tracker version, the newest confirmed closure discards older
-    sensor evidence, including records that were delivered out of order.
+    在同一跟踪器版本内，最新确认的消歧闭环结论会淘汰较早的传感器证据，
+    包括乱序到达的记录。
     """
     active = {}
     version = -1
@@ -56,7 +56,7 @@ def instance_observation_changes(records, as_of_ns):
                         removed.append(previous)
                     active[key] = link
                     added.append(link)
-        # Suppress intermediate links inserted and withdrawn in one publication.
+        # 抑制在同一次发布中先插入又被撤回的中间链接。
         removed_ids = {link["link_id"] for link in removed}
         added_ids = {link["link_id"] for link in added}
         yield (ts, [link for link in removed if link["link_id"] not in added_ids],
@@ -64,7 +64,7 @@ def instance_observation_changes(records, as_of_ns):
 
 
 def active_instance_observations(records, as_of_ns):
-    """Positive observations of one identity visible at this prefix."""
+    """返回在此前缀时刻可见的同一身份的正向观测集合。"""
     active = {}
     for _, removed, added in instance_observation_changes(records, as_of_ns):
         active.update((h["link_id"], h) for h in added)
@@ -79,7 +79,7 @@ def active_instance_observations(records, as_of_ns):
 
 @dataclass(frozen=True)
 class AppearanceEntry:
-    """Pose-invariant visual feature entry keyed by observation_id."""
+    """按 observation_id 索引的位姿无关视觉特征条目。"""
 
     appearance_key: str
     observation_id: str
@@ -95,14 +95,12 @@ class AppearanceEntry:
 
 
 class AppearanceMatrixIndex:
-    """Exact O(Nd) pose-invariant appearance index keyed by observation_id.
+    """按 observation_id 索引的精确 O(Nd) 位姿无关外观索引。
 
-    Design invariants:
-    - Vectors contain only visual embeddings; caller-supplied metadata flagged
-      as containing world coordinates is explicitly rejected.
-    - Re-indexing the same ``appearance_key`` is idempotent and does not trigger
-      recomputation.
-    - Loop-closure ``pose_revision`` upgrades perform 0 vector recomputations.
+    设计不变量：
+    - 向量仅包含视觉嵌入；调用方若显式标记包含世界坐标，将被直接拒绝。
+    - 重复索引相同的 ``appearance_key`` 具有幂等性，不会触发重算。
+    - 闭环升级 ``pose_revision`` 时执行 0 次向量重算。
     """
 
     def __init__(self) -> None:
@@ -144,7 +142,7 @@ class AppearanceMatrixIndex:
         binding_history: Sequence[tuple[int, str]] = (),
         contains_world_coords: bool = False,
     ) -> bool:
-        """Registers an appearance vector. Returns True if newly added."""
+        """注册外观向量；若为新增条目则返回 True。"""
         if contains_world_coords:
             raise ValueError(
                 "World coordinates must never be concatenated into appearance vectors"
@@ -156,7 +154,7 @@ class AppearanceMatrixIndex:
 
         normed = _l2_normalize(vector)
         normed.flags.writeable = False
-        # A clear after a bind at the same instant is the final state.
+        # 同一时刻下，绑定后的清除操作即为最终状态。
         hist_tuple = tuple(sorted(dict(binding_history).items()))
         if hist_tuple:
             entity_learned_ns, entity_id = hist_tuple[-1]
@@ -203,7 +201,7 @@ class AppearanceMatrixIndex:
         entity_by_appearance_key: dict[str, tuple[int, str]] | None = None,
         entity_by_crop: dict[tuple[str, str], tuple[int, str]] | None = None,
     ) -> int:
-        """Incrementally indexes & re-binds appearance vectors without recompute."""
+        """增量索引并重绑定外观向量，全程零向量重算。"""
         added = 0
         rebound = 0
         prefix = ledger.query_prefix(as_of_ns=as_of_ns)
@@ -306,11 +304,10 @@ class AppearanceMatrixIndex:
         return added
 
     def update_neighbors(self, *, min_similarity: float, max_neighbors: int):
-        """Maintain each row's K best earlier cross-frame neighbors.
+        """为每一行维护时间更早的 K 个最优跨帧近邻。
 
-        Only newly appended rows need dot products. A late arrival competes for
-        the bounded lists of later rows. Their edges start at the later vector's
-        production time, so replay order does not change the causal graph.
+        仅新增行需要计算点积；晚到条目会竞争更新更晚行上的有界近邻列表。
+        它们的边以较晚向量的生成时间为起点，因此重放顺序不会改变因果图结构。
         """
         if not math.isfinite(min_similarity) or max_neighbors < 0:
             raise ValueError("Expected finite similarity threshold and nonnegative neighbor limit")
@@ -319,7 +316,7 @@ class AppearanceMatrixIndex:
         before = {}
         if rebuild:
             if self._neighbor_params is not None:
-                # These rows already had neighbor lists under the previous settings.
+                # 这些行在旧参数配置下已计算过近邻列表。
                 self.recompute_count += len(self._entries) - len(self._pending_keys)
             before = {key: row.copy() for key, row in self._neighbors.items()}
             self._neighbors.clear()
@@ -333,8 +330,7 @@ class AppearanceMatrixIndex:
                 for block_idx in range(own_block + 1):
                     keys, matrix = blocks[block_idx]
                     stop = own_row if block_idx == own_block else len(keys)
-                    # Insertion order bounds the comparison window. Causal time
-                    # below chooses the direction independently for late arrivals.
+                    # 插入顺序界定比对窗口；下面的因果时间独立决定晚到条目的边方向。
                     scores = np.einsum("ij,j->i", matrix[:stop], current.vector)
                     self.similarity_product_count += stop
                     for pos in np.flatnonzero((scores > 0) & (scores >= min_similarity)):
@@ -380,7 +376,7 @@ class AppearanceMatrixIndex:
     def entity_binding_at(
         entry: AppearanceEntry, as_of_ns: int | None = None
     ) -> tuple[str, int]:
-        """Returns ``(entity_id, binding_learned_ns)`` visible at ``as_of_ns``."""
+        """返回在 ``as_of_ns`` 时可见的 ``(entity_id, binding_learned_ns)``。"""
         if entry.binding_history:
             chosen: tuple[int, str] | None = None
             for ts, eid in entry.binding_history:
@@ -400,14 +396,14 @@ class AppearanceMatrixIndex:
     def entity_id_at(
         cls, entry: AppearanceEntry, as_of_ns: int | None = None
     ) -> str:
-        """Returns entity_id visible at ``as_of_ns`` ("" if unbound or cleared)."""
+        """返回在 ``as_of_ns`` 时可见的 entity_id（未绑定或已清除时返回 ""）。"""
         return cls.entity_binding_at(entry, as_of_ns)[0]
 
     @classmethod
     def sanitized_entry_at(
         cls, entry: AppearanceEntry, as_of_ns: int | None = None
     ) -> AppearanceEntry:
-        """Returns entry view whose entity_id respects ``as_of_ns`` (reusing ``vector``)."""
+        """返回遵守 ``as_of_ns`` 因果边界的条目视图（直接复用 ``vector``）。"""
         if as_of_ns is None:
             return entry
         eid, l_ns = cls.entity_binding_at(entry, as_of_ns)
@@ -439,7 +435,7 @@ class AppearanceMatrixIndex:
         allowed_observation_ids: set[str] | None = None,
         allowed_entity_ids: set[str] | None = None,
     ) -> list[tuple[AppearanceEntry, float]]:
-        """Exact O(Nd) dense cosine similarity search under causal prefix."""
+        """在因果前缀约束下执行精确的 O(Nd) 稠密余弦相似度检索。"""
         if top_k <= 0:
             return []
         q = _l2_normalize(query_vector)
@@ -499,7 +495,7 @@ class _VoxelEntityState:
 
 
 class SubmapLocalVoxelIndex:
-    """Submap-local voxel hash avoiding global voxel rebuilds on loop closure."""
+    """避免闭环时全局重建体素网格的子图局部体素哈希索引。"""
 
     def __init__(self, voxel_size_m: float = 0.75) -> None:
         if voxel_size_m <= 0.0:
@@ -611,8 +607,8 @@ class SubmapLocalVoxelIndex:
             pose_revision=int(pose_revision),
         )
         hist = self._entity_history.setdefault(entity_id, [])
-        # Replace exact (learned_ns, pose_revision, submap_id) entry if already recorded,
-        # preserving distinct pose revisions across non-rigid loop closures.
+        # 若已存在完全相同的 (learned_ns, pose_revision, submap_id) 条目则替换，
+        # 同时在非刚性闭环下保留不同位姿修订版本的历史状态。
         replaced = False
         for i, prev_s in enumerate(hist):
             if (
@@ -627,8 +623,8 @@ class SubmapLocalVoxelIndex:
             hist.append(state)
             hist.sort(key=lambda s: (s.learned_ns, s.pose_revision))
 
-        # Index every occupied cell of the local AABB. Choosing a cell side at
-        # least as large as its width limits insertion to at most eight cells.
+        # 索引局部 AABB 覆盖的所有体素格；选择不小于其宽度的体素边长，
+        # 可将单次插入限制在最多 8 个体素格内。
         lo, hi = p - half_width, p + half_width
         width_cells = max(1.0, 2.0 * float(half_width.max()) / self.voxel_size_m)
         level = math.ceil(math.log2(width_cells))
@@ -636,7 +632,7 @@ class SubmapLocalVoxelIndex:
         buckets = self._buckets.setdefault(submap_id, {}).setdefault(level, {})
         for cell in product(*(range(a, b + 1) for a, b in zip(low, high))):
             buckets.setdefault(cell, set()).add(entity_id)
-        # This conservative union also indexes older snapshots for prefix reads.
+        # 该保守包络并集同时覆盖历史快照，以支撑因果前缀查询。
         if submap_id in self._bounds:
             old_lo, old_hi = self._bounds[submap_id]
             lo, hi = np.minimum(lo, old_lo), np.maximum(hi, old_hi)
@@ -650,7 +646,7 @@ class SubmapLocalVoxelIndex:
         )
 
     def set_entity_active(self, entity_id: str, *, learned_ns: int, active: bool) -> None:
-        """Publish the final existence state at one instant, preserving older prefixes."""
+        """发布某一时刻的最终存在状态，同时保留更早前缀的历史状态。"""
         history = self._activity.setdefault(entity_id, [])
         event = (int(learned_ns), bool(active))
         pos = bisect_right(history, (event[0], True))
@@ -698,7 +694,7 @@ class SubmapLocalVoxelIndex:
         | None = None,
         published_ns: int | None = None,
     ) -> int:
-        """O(1)-per-submap pose update preserving each submap's own ``published_ns``."""
+        """按子图 O(1) 复杂度更新位姿，并完整保留各子图自身的 ``published_ns``。"""
         prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
         dirty = []
         for eid, upd in (non_rigid_local_updates or {}).items():
@@ -760,7 +756,7 @@ class SubmapLocalVoxelIndex:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> float | None:
-        """Distance to the visible solid, including candidates outside the recall radius."""
+        """计算到可见实体表面的距离（包括召回半径之外的候选实体）。"""
         state = self._resolve_entity_state(entity_id, as_of_ns=as_of_ns, pose_revision=pose_revision)
         if state is None:
             return None
@@ -778,9 +774,9 @@ class SubmapLocalVoxelIndex:
         pose_revision: int | None = None,
         allowed_entity_ids: set[str] | None = None,
     ) -> list[tuple[str, float, int]]:
-        """Finds entities within radius_m in world coordinates via submap-local buckets.
+        """通过子图局部体素桶查找世界坐标系下位于 radius_m 范围内的实体。
 
-        Returns ``(entity_id, distance_to_surface_m, learned_ns)``; interior distance is zero.
+        返回 ``(entity_id, distance_to_surface_m, learned_ns)``；实体内部距离为 0。
         """
         q_world = np.asarray(world_xyz, dtype=np.float64).reshape(3)
         r = float(radius_m)

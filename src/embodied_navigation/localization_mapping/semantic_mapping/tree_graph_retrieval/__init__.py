@@ -1,28 +1,23 @@
-"""Hierarchical Tree + 4-Edge Spatio-Temporal Graph Retrieval (CPU-first).
+"""层次化记忆树 + 四边时空图检索（CPU 优先）。
 
-Implements Phase 2 (ADR-0005 Decision 3) retrieval over ``CausalMemoryLedger``
-and ``HybridSceneStore``:
+基于 ``CausalMemoryLedger`` 与 ``HybridSceneStore`` 实现 Phase 2（ADR-0005 决策 3）检索：
 
-1. **Pose-invariant exact appearance matrix index** (``AppearanceMatrixIndex``):
-   Strict ``observation_id``-indexed L2-normalized visual vectors (never
-   concatenates absolute world coordinates), exact O(Nd) dense cosine search,
-   and 0 recomputation across loop-closure ``pose_revision`` upgrades.
-2. **Submap-local voxel spatial index** (``SubmapLocalVoxelIndex``):
-   Quantizes entity geometry in submap-local frames for O(1) rigid loop
-   updates plus targeted dirty-submap reprojection on non-rigid BA updates.
-3. **Hierarchical memory tree** (``HierarchicalMemoryTree``):
-   ``building -> floor -> room -> trajectory_segment -> leaf`` top-down
-   pruning with **multi-parent** support (doorways, stairs, open-plan
-   passages) and **permanent global fallback** whenever pruning yields empty.
-4. **Four-edge spatio-temporal episodic graph** (``SpatioTemporalMemoryGraph``):
-   ``odometry_temporal``, ``topo_adjacency``, ``appearance_cross_view``, and
-   ``reasoning_prior`` edges with bounded ``h``-hop diffusion, strict causal
-   prefix filtering (``as_of_ns`` + ``pose_revision``), and incremental
-   cross-submap loop validation.
-5. **Unified retriever & offline evaluator** (``TreeGraphRetriever``,
-   ``run_tree_graph_eval``): combines tree pruning, exact O(Nd) appearance +
-   voxel entry recall, bounded graph diffusion, ``InstanceRerankerHead``, and
-   lightweight ``SceneDeltaStream`` emissions.
+1. **位姿无关的精确外观矩阵索引**（``AppearanceMatrixIndex``）：
+   严格按 ``observation_id`` 索引的 L2 归一化视觉向量（绝不拼接绝对世界坐标），
+   支持精确的 O(Nd) 稠密余弦检索，且在闭环升级 ``pose_revision`` 时保持 0 重算。
+2. **子图局部体素空间索引**（``SubmapLocalVoxelIndex``）：
+   在子图局部坐标系中量化实体几何，支持 O(1) 刚性闭环更新以及非刚性 BA 更新时的
+   定向脏子图重投影。
+3. **层次化记忆树**（``HierarchicalMemoryTree``）：
+   按 ``building -> floor -> room -> trajectory_segment -> leaf`` 自顶向下剪枝，
+   支持**多父节点**归属（门口、楼梯、开放式通道），并在剪枝结果为空时**永久全局回退**。
+4. **四边时空情景记忆图**（``SpatioTemporalMemoryGraph``）：
+   包含 ``odometry_temporal``、``topo_adjacency``、``appearance_cross_view`` 与
+   ``reasoning_prior`` 四类边，支持有界 ``h`` 跳扩散、严格因果前缀过滤
+   （``as_of_ns`` + ``pose_revision``）以及增量式跨子图闭环校验。
+5. **统一检索器与离线评测器**（``TreeGraphRetriever``、``run_tree_graph_eval``）：
+   组合树剪枝、精确 O(Nd) 外观与体素入口召回、有界图扩散、``InstanceRerankerHead``
+   以及轻量级 ``SceneDeltaStream`` 事件发布。
 """
 
 from __future__ import annotations

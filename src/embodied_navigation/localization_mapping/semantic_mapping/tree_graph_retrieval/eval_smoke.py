@@ -1,4 +1,4 @@
-"""Offline CPU smoke suite and dataset evaluation for TreeGraphRetriever."""
+"""``TreeGraphRetriever`` 的离线 CPU 冒烟测试套件与数据集评测工具。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from .retriever import TreeGraphRetriever
 
 
 def _same_room_case(room: str, label: str, offsets: tuple[float, float]):
-    """Collect production retrieval features from a labelled synthetic two-object scene."""
+    """从带标注的合成双物体场景中收集生产检索特征。"""
     ledger = CausalMemoryLedger()
     ledger.publish_submap_pose(room, 1, np.eye(4), published_ns=1)
     for i, offset in enumerate(offsets):
@@ -57,10 +57,10 @@ def _same_room_case(room: str, label: str, offsets: tuple[float, float]):
 
 
 def _build_smoke_suite() -> dict[str, Any]:
-    """Runs deterministic pure-CPU verification suite of Tree+Graph+Reranker."""
+    """运行树+图+重排器的确定性纯 CPU 验证套件。"""
     ledger = CausalMemoryLedger()
 
-    # Submap 0 (kitchen + living doorway) -> Submap 1 (stair landing -> office)
+    # 子图 0（厨房 + 客厅门口）-> 子图 1（楼梯平台 -> 办公室）
     ledger.publish_submap_pose("submap_0", 1, np.eye(4), published_ns=100)
     T1 = np.eye(4)
     T1[0, 3] = 5.0
@@ -222,7 +222,7 @@ def _build_smoke_suite() -> dict[str, Any]:
                     appearance_recomputes=graph.appearance_recompute_count)
 
     initial_counts = counters()
-    # Apply a loop closure revision upgrade and confirm 0 appearance/odometry recomputation.
+    # 应用一次闭环修订升级，并确认外观/里程计重算次数均为 0。
     T1_loop = np.eye(4)
     T1_loop[0, 3] = 4.2
     T1_loop[1, 3] = -0.3
@@ -289,7 +289,7 @@ def run_tree_graph_eval(
     dataset_path: str | Path | None = None,
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Runs offline Tree+Graph+Reranker evaluation for thin CLI or unit tests."""
+    """为精简 CLI 或单元测试运行离线的树+图+重排器评测。"""
     if smoke or dataset_path is None:
         report = _build_smoke_suite()
     else:

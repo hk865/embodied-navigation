@@ -1,4 +1,4 @@
-"""Hierarchical memory tree with multi-parent support and global fallback."""
+"""支持多父节点与全局回退的层次化记忆树。"""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def _strip_generic_branch_tokens(tokens: set[str]) -> set[str]:
 
 @dataclass
 class TreeNode:
-    """Node inside ``HierarchicalMemoryTree`` with multi-parent support."""
+    """``HierarchicalMemoryTree`` 中支持多父节点的树节点。"""
 
     node_id: str
     level: str
@@ -38,7 +38,7 @@ class TreeNode:
 
 @dataclass(frozen=True)
 class TreePruneResult:
-    """Result of top-down hierarchical tree pruning."""
+    """自顶向下层次化树剪枝的结果。"""
 
     leaf_ids: tuple[str, ...]
     matched_branch_ids: tuple[str, ...]
@@ -49,16 +49,14 @@ class TreePruneResult:
 
 
 class HierarchicalMemoryTree:
-    """Top-down multi-parent memory tree with permanent global fallback.
+    """支持多父节点与永久全局回退的自顶向下记忆树。
 
-    Hierarchy:
+    层级结构：
     ``building -> floor -> room -> trajectory_segment -> leaf``
 
-    Doorways, stairs, and open-plan transition entities may attach to multiple
-    parents (e.g., two rooms or two floors) so pruning either branch still
-    surfaces the shared boundary leaf. When pruning produces no surviving
-    leaves, ``prune_candidates`` falls back permanently to all causally valid
-    leaves.
+    门口、楼梯与开放式过渡区域等实体可挂载到多个父节点（例如两个房间或
+    两个楼层），从而在剪枝任一分支时仍能保留共享边界叶节点。当剪枝结果
+    没有任何存活叶节点时，``prune_candidates`` 会永久回退到全部因果有效叶节点。
     """
 
     def __init__(self) -> None:
@@ -139,7 +137,7 @@ class HierarchicalMemoryTree:
         source_id: str = "",
         weight: float = 1.0,
     ) -> None:
-        """Links ``parent_id -> child_id`` allowing multiple parents per node."""
+        """建立 ``parent_id -> child_id`` 链接，允许同一节点拥有多个父节点。"""
         if child_id == parent_id:
             raise ValueError("Self-loop parent link is not allowed in tree")
         child = self._nodes.get(child_id)
@@ -177,7 +175,7 @@ class HierarchicalMemoryTree:
 
     def mark_source_stale(self, source_id: str, *, stale_since_ns: int,
                           required_revision: int = 0) -> None:
-        """Withdraw only this source's earlier text and membership assertions."""
+        """仅撤回该来源先前的文本与归属关系断言。"""
         if not source_id:
             raise ValueError("A named source is required for a source retraction")
         key = (int(stale_since_ns), int(required_revision))
@@ -211,7 +209,7 @@ class HierarchicalMemoryTree:
         floor_hints: Sequence[str] = (), as_of_ns: int | None = None,
         pose_revision: int | None = None, min_branch_score: float = 0.15,
     ) -> TreePruneResult:
-        """Aggregate visible parent support, retaining the evidence of each decision."""
+        """汇总可见的父节点支持度，并保留每次决策的因果证据边界。"""
         leaves = self.all_leaves(as_of_ns=as_of_ns, pose_revision=pose_revision)
         if not leaves:
             return TreePruneResult((), (), False, 0)
@@ -275,7 +273,7 @@ class HierarchicalMemoryTree:
                         evidence.append(cutoff)
                         continue
                     weight = history[key]
-                    # An uninterrupted support replay does not refresh its provenance.
+                    # 连续不断的支持度重放不会刷新其最早来源凭证。
                     earlier = sorted(k for k in history if k < key and visible(k))
                     for k in reversed(earlier):
                         if history[k] != weight or (cutoff is not None and k <= cutoff):
@@ -306,13 +304,13 @@ class HierarchicalMemoryTree:
             return membership
 
         def withdrawn_selection():
-            """Find withdrawals on formerly supported matching paths only."""
+            """仅在曾受支持的匹配路径上查找撤回时间。"""
             live = (0, 0)
 
             def alternatives(keys):
                 keys = list(keys)
                 if not keys:
-                    return None  # No supporting assertion in this prefix.
+                    return None  # 该前缀内不存在支持断言。
                 return live if live in keys else _upper(keys)
 
             def withdrawn_after(source, key):

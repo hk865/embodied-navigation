@@ -1,4 +1,4 @@
-"""Shared constants and geometry helpers for tree_graph_retrieval."""
+"""``tree_graph_retrieval`` 的共享常量与几何辅助函数。"""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _l2_normalize(vec: Sequence[float] | np.ndarray) -> np.ndarray:
 
 
 def prepare_submap_poses(submap_poses, history, published_ns):
-    """Validate an entire loop-closure batch against immutable pose publications."""
+    """对照不可变位姿发布记录校验整批闭环更新。"""
     prepared = {}
     for sid, entry in submap_poses.items():
         if len(entry) not in (2, 3):

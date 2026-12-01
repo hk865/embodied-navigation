@@ -1,4 +1,4 @@
-"""Unified CPU retriever combining Tree + 4-Edge Graph + Reranker + SceneDelta."""
+"""组合层次树 + 四边图 + 重排器 + SceneDelta 的统一 CPU 检索器。"""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from .tree import HierarchicalMemoryTree
 
 @dataclass(frozen=True)
 class RetrievalCandidate:
-    """Ranked candidate returned by ``TreeGraphRetriever``."""
+    """``TreeGraphRetriever`` 返回的排序后检索候选。"""
 
     entity_id: str
     label: str
@@ -64,7 +64,7 @@ class RetrievalCandidate:
 
 @dataclass(frozen=True)
 class RetrievalResult:
-    """Complete retrieval trace and causal diagnostics."""
+    """完整的检索轨迹与因果诊断信息。"""
 
     query_text: str
     candidates: tuple[RetrievalCandidate, ...]
@@ -81,7 +81,7 @@ class RetrievalResult:
 
 
 class TreeGraphRetriever:
-    """Unified CPU retriever combining Tree + 4-Edge Graph + Reranker + SceneDelta."""
+    """组合层次树 + 四边图 + 重排器 + SceneDelta 的统一 CPU 检索器。"""
 
     def __init__(
         self,
@@ -110,13 +110,13 @@ class TreeGraphRetriever:
         floor = str(meta.get("floor_id") or meta.get("floor_label") or "floor_0")
         room = str(room_label or meta.get("region_id") or meta.get("room_id")
                    or meta.get("room_label") or submap_id)
-        # Unlabelled legacy single-floor scenes retain their public room IDs.
+        # 未标注楼层的旧版单层场景保留其公开房间 ID 格式。
         floor_id = floor if floor.startswith("floor:") else f"floor:{floor}"
         room_key = room if floor == "floor_0" else f"{floor}:{room}"
         return floor_id, f"room:{room_key}"
 
     def _active_observations(self, as_of_ns):
-        """Resolve the current positive interval of each tracked identity."""
+        """解析每个被跟踪身份当前有效的正向观测区间。"""
         active = {}
         tracked = set()
         for nid, records in self._instance_history.items():
@@ -137,11 +137,10 @@ class TreeGraphRetriever:
         appearance_edge_threshold: float = 0.82,
         max_cross_view_neighbors: int = 5,
     ) -> dict[str, int]:
-        """Index evidence visible at the requested time and revision.
+        """在指定时刻与位姿修订版本下索引可见证据。
 
-        Supply hybrid_published_ns when geometry was published asynchronously.
-        Without a publication timestamp the earliest known availability is the
-        last contributing observation or input pose publication.
+        当几何数据异步发布时，请传入 hybrid_published_ns。
+        若缺少发布时间戳，则以最后一个贡献观测或输入位姿的发布时间作为最早已知可用时刻。
         """
         prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
         observations_raw: list[dict[str, Any]] = list(prefix.get("observations", ()))
@@ -149,14 +148,13 @@ class TreeGraphRetriever:
             prefix.get("submap_poses", {})
         )
         traj_edges_raw: list[dict[str, Any]] = list(prefix.get("trajectory_chain", ()))
-        # B3's query_prefix selects only the currently resolved pose. Index each
-        # historical prior whose source was available so retrospective queries
-        # after a first sync at a later pose see the same evidence as direct sync.
+        # B3 的 query_prefix 仅选择当前解析到的位姿；此处索引所有源数据已可用的历史先验，
+        # 以确保先在较晚位姿同步后再执行历史回溯查询时，与直接同步看到一致的证据。
         priors_raw = [p.to_dict() for p in ledger._priors.values()]
         instances_raw: list[dict[str, Any]] = list(prefix.get("instances", ()))
 
-        # Resolve ALL historical submap pose revisions up to (as_of_ns, pose_revision)
-        # so retrospective queries stay accurate even if synced first at a higher revision.
+        # 解析截至 (as_of_ns, pose_revision) 的全部历史子图位姿修订版本，
+        # 使先在更高修订版本同步后的历史回溯查询依然保持准确。
         for sid, rev_list in ledger._submap_revisions.items():
             for hist_rev in rev_list:
                 r_val = int(hist_rev.pose_revision)
@@ -183,7 +181,7 @@ class TreeGraphRetriever:
                 changed_loop_submaps[sid] = (rev, srev["T_world_submap"], srev["published_ns"])
             self._submap_revs[sid] = max(rev, self._submap_revs.get(sid, -1))
 
-        # Ensure root building node exists.
+        # 确保根建筑节点存在。
         self.tree.add_node(
             node_id="building:main",
             level="building",
@@ -191,7 +189,7 @@ class TreeGraphRetriever:
             created_ns=0,
         )
 
-        # Sync observation nodes & room-partitioned trajectory_segment tree nodes.
+        # 同步观测节点及按房间划分的 trajectory_segment 树节点。
         obs_by_id: dict[str, dict[str, Any]] = {}
         for obs in observations_raw:
             oid = str(obs["observation_id"])
@@ -267,7 +265,7 @@ class TreeGraphRetriever:
                 observation_id=oid,
             )
 
-        # Edge Type 1: SE(3)-invariant odometry/temporal trajectory chain (incremental).
+        # 边类型 1：SE(3) 不变的里程计/时序轨迹链（增量添加）。
         for edge in traj_edges_raw:
             from_oid = str(edge["from_observation_id"])
             to_oid = str(edge["to_observation_id"])
@@ -315,7 +313,7 @@ class TreeGraphRetriever:
             min_similarity=appearance_edge_threshold, max_neighbors=max_cross_view_neighbors,
         )
 
-        # Edge Type 4: Reasoning prior & semantic intuition edges (including stale invalidation).
+        # 边类型 4：推理先验与语义直觉边（含过期失效标记）。
         for prior in priors_raw:
             required_rev = max(int(prior.get("map_revision", 0)), int(prior.get("pose_revision") or 0))
             if pose_revision is not None and required_rev > pose_revision:
@@ -490,7 +488,7 @@ class TreeGraphRetriever:
                     )
 
     def on_loop_closure(self, submap_poses, *, published_ns=None, non_rigid_local_updates=None):
-        """Publish rigid map transforms and local BA corrections to both indexes."""
+        """向图索引和体素索引发布刚性地图变换及局部 BA 修正。"""
         submap_poses = prepare_submap_poses(submap_poses, self.graph._submap_pose_history, published_ns)
         updates = non_rigid_local_updates or {}
         prepared = []
@@ -517,7 +515,7 @@ class TreeGraphRetriever:
                                          non_rigid_local_updates=updates)
         for nid, point, ts, revision in prepared:
             self.graph.update_local_anchor(nid, point, learned_ns=ts, required_revision=revision)
-        # Refresh cached incident edge distances even for a local-only correction.
+        # 即使仅发生局部位置修正，也刷新关联边的缓存距离。
         for nid, _, _, _ in prepared:
             sid = self.graph._nodes[nid].submap_id
             if sid not in submap_poses:
@@ -533,8 +531,7 @@ class TreeGraphRetriever:
         def evidence(record, sources):
             ids = set(sources) | {record.anchor_observation_id}
             if not sources:
-                # Archives predating per-entity contributor lists can still name
-                # other input anchors. Use all possible contributors in this submap.
+                # 早于逐实体贡献者列表的旧档案仍可能依赖其他输入锚点；此时纳入该子图内全部潜在贡献锚点。
                 ids.update(oid for oid in hybrid_store.anchor_poses_world
                            if hybrid_store.anchor_submaps.get(oid, record.submap_id) == record.submap_id)
             if not ids.issubset(obs_by_id):
@@ -584,8 +581,7 @@ class TreeGraphRetriever:
                     c, sn = math.cos(obj.obb_yaw_anchor_rad), math.sin(obj.obb_yaw_anchor_rad)
                     axes = np.array(((c, -sn, 0), (sn, c, 0), (0, 0, 1)))
                 else:
-                    # B3 fits a horizontal OBB and stores its long axis in the
-                    # camera anchor. Preserve tilt when changing coordinate frames.
+                    # B3 拟合水平 OBB 并将长轴方向存放在相机锚点坐标系下；跨坐标系转换时需保留倾斜分量。
                     axis = np.asarray(obj.obb_dir_anchor)
                     up = anchor_pose[2, :3]
                     side = np.cross(up, axis)
@@ -633,8 +629,7 @@ class TreeGraphRetriever:
                             f"gateway:{edge.edge_id}:{oid}:{rid}", obs_nid, rid,
                             EDGE_TOPO_ADJACENCY, 0.5, learned_ns=ts, pose_revision=rev,
                             metadata={"relation": relation}))
-                        # Only instances observed at the physical boundary receive
-                        # secondary ownership. Later observations keep their own time.
+                        # 仅在物理边界处观测到的实例才获得次级父节点归属；后续观测仍沿用各自时间戳。
                         for nid, history in self._instance_history.items():
                             for h in history.values():
                                 if h["observation_id"] == oid and h["existence_status"] == "observed":
@@ -685,8 +680,7 @@ class TreeGraphRetriever:
             w = min(1.0, max(0.0, sim))
             t0 = max(ei.produced_ns, ej.produced_ns)
 
-            # Collect monotonic change-point timestamps >= t0 across both entries'
-            # binding histories so every causal interval [t_k, t_{k+1}) is immutable.
+            # 收集两条条目绑定历史中 >= t0 的单调变更时间点，使每个因果区间 [t_k, t_{k+1}) 保持不可变。
             cps: set[int] = {t0}
             for ts, _ in ei.binding_history:
                 if ts >= t0:
@@ -738,10 +732,10 @@ class TreeGraphRetriever:
         top_k: int = 10,
         emit_deltas: bool = False,
     ) -> RetrievalResult:
-        """Executes Tree pruning -> Exact O(Nd) + Voxel recall -> h-hop diffusion -> Rerank."""
+        """执行树剪枝 -> 精确 O(Nd) + 体素召回 -> h 跳扩散 -> 重排序全流程。"""
         t0 = time.perf_counter()
 
-        # 1. Hierarchical tree top-down pruning (multi-parent preserved; global fallback).
+        # 1. 自顶向下层次树剪枝（保留多父节点归属，并支持全局回退）。
         prune_res = self.tree.prune_candidates(
             query_text,
             region_hints=region_hints,
@@ -828,7 +822,7 @@ class TreeGraphRetriever:
             denominator = np.sum(np.abs(weights))
             if not denominator:
                 return None
-            # Negative trained coefficients contribute complementary evidence.
+            # 训练得到的负权重系数同样提供互补证据。
             return float((np.dot(weights, values) - weights[weights < 0].sum()) / denominator)
 
         prior_tokens = q_tokens | _tokenize(" ".join(region_hints))
@@ -928,7 +922,7 @@ class TreeGraphRetriever:
             raw = fuse(feat.as_array(), (nid in appearance, bool(q_tokens and snap.label),
                        bool(q_tokens and snap.description), has_space, relation > 0,
                        has_extent, snap.view_quality_score > 0))
-            # A reached node also carries the causal evidence of the incoming path.
+            # 通过扩散到达的节点同时携带入射路径的因果证据。
             if raw is None and hit.hop == 0:
                 continue
             score = hit.score if raw is None else 0.55 * raw + 0.45 * hit.score
@@ -941,8 +935,8 @@ class TreeGraphRetriever:
                 appearance_observation_id=visual_observation.get(nid) or visual_observation.get(hit.path[0]))
             scored_entries.append((score, cand.rerank_score, nid, cand, stamp, coord_rev))
 
-        # A view with exactly one known owner competes in that physical instance's group.
-        # Prefer the object's coordinate/label whenever that instance itself was recalled.
+        # 仅隶属单一已知实例的视角参与该物理实例所属分组的竞争。
+        # 当该实例自身已被召回时，优先采用实例节点的坐标与标签。
         instance_ids = {item[2] for item in scored_entries if item[2] in active}
         groups = {}
         for item in sorted(scored_entries, key=lambda row: (-row[0], -row[1], row[2])):

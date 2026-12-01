@@ -1,16 +1,15 @@
-"""Lightweight SceneDelta cross-mainline events and same-room instance reranker.
+"""轻量级 SceneDelta 跨主线事件与同房间实例重排器。
 
-Pure CPU module providing:
-1. ``SceneDelta`` & ``SceneDeltaStream``: versioned cross-mainline events
-   (``place_discovered``, ``target_candidate``, ``target_stale``) carrying
-   ``observation_id``, ``pose_revision``, causal timestamps, and strict
-   separation between ``not_visible``, ``observed_empty_at_old_pose``, and
-   ``identity_swapped``.
-2. ``InstanceRerankerHead``: lightweight pure-NumPy linear/logistic reranker
-   compatible with frozen ``SigLIP / DINO`` patch embeddings + pose-invariant
-   process/topological features for same-room hard-negative disambiguation.
-3. Paired CPU evaluators for ``persistent vs cleared`` memory delta (SR/SPL)
-   and unseen-room instance Top-1 recall.
+纯 CPU 模块，提供：
+1. ``SceneDelta`` 与 ``SceneDeltaStream``：带版本的跨主线事件
+   （``place_discovered``、``target_candidate``、``target_stale``），携带
+   ``observation_id``、``pose_revision`` 与因果时间戳，并严格区分
+   ``not_visible``、``observed_empty_at_old_pose`` 与 ``identity_swapped``。
+2. ``InstanceRerankerHead``：轻量级纯 NumPy 线性/逻辑回归重排器，
+   兼容冻结的 ``SigLIP / DINO`` 图像块嵌入及位姿无关的过程/拓扑特征，
+   用于同房间难负例消歧。
+3. 针对 ``persistent vs cleared`` 记忆增量（SR/SPL）与未见房间实例 Top-1
+   召回率的离线配对 CPU 评测器。
 """
 
 from __future__ import annotations
@@ -41,10 +40,10 @@ VALID_DELTA_REASONS = frozenset.union(*DELTA_REASONS_BY_KIND.values())
 
 @dataclass(frozen=True)
 class SceneDelta:
-    """Lightweight cross-mainline memory event emitted for Mainline 1 consumption."""
+    """面向主线 1 消费发布的轻量级跨主线记忆事件。"""
 
     seq: int
-    delta_kind: str  # place_discovered | target_candidate | target_stale
+    delta_kind: str  # 类型：place_discovered | target_candidate | target_stale
     entity_id: str
     label: str
     observation_id: str
@@ -121,7 +120,7 @@ class SceneDelta:
 
 
 class SceneDeltaGapError(RuntimeError):
-    """The stream evicted unacknowledged events. Rebuild state before resuming."""
+    """事件流已驱逐未确认的事件，恢复消费前需先重建状态。"""
 
     def __init__(self, missing_seq: int, first_retained_seq: int) -> None:
         self.missing_seq = missing_seq
@@ -131,7 +130,7 @@ class SceneDeltaGapError(RuntimeError):
 
 
 class SceneDeltaStream:
-    """Bounded causal event buffer publishing SceneDeltas for Mainline 1 arbitration."""
+    """为主线 1 仲裁发布 SceneDelta 事件的有界因果事件缓冲区。"""
 
     def __init__(self, *, max_events: int = 2048) -> None:
         self._events: deque[SceneDelta] = deque(maxlen=max(1, int(max_events)))
@@ -205,7 +204,7 @@ class SceneDeltaStream:
         world_xyz: Sequence[float] | None = None,
         action_epoch: int = 0,
     ) -> SceneDelta | None:
-        """Emit ``target_stale`` ONLY when all 3 physical absence conditions hold."""
+        """仅当全部 3 项物理缺席条件同时成立时，才发布 ``target_stale`` 事件。"""
         verdict = CausalMemoryLedger.evaluate_negative_existence(
             in_fov=in_fov, occluded=occluded, within_range=within_range
         )
@@ -237,7 +236,7 @@ class SceneDeltaStream:
         delta_kinds: Sequence[str] | None = None,
         skip_seqs: set[int] | None = None,
     ) -> list[SceneDelta]:
-        """Stateless replay over retained events, reporting any missing sequence."""
+        """基于保留事件进行无状态重放，并在发生序号缺失时报错。"""
         events, _ = self.poll_causal(
             since_seq=since_seq,
             seen_seqs=set(skip_seqs) if skip_seqs else None,
@@ -254,7 +253,7 @@ class SceneDeltaStream:
         delta_kinds: Sequence[str] | None = None,
         strict_contiguous: bool = False,
     ) -> SceneDeltaSubscription:
-        """Start a stateful consumer from the last acknowledged sequence."""
+        """从上次已确认的序号起启动有状态消费者。"""
         return SceneDeltaSubscription(self, since_seq, delta_kinds, strict_contiguous)
 
     def poll_causal(
@@ -267,10 +266,10 @@ class SceneDeltaStream:
         delta_kinds: Sequence[str] | None = None,
         strict_contiguous: bool = False,
     ) -> tuple[list[SceneDelta], int]:
-        """Return events and the contiguous cursor. Persist seen_seqs for low-latency polls.
+        """返回可见事件与连续游标；可持久化 seen_seqs 以实现低延迟轮询。
 
-        Strict mode defers all delivery after the first future matching event.
-        Either mode raises SceneDeltaGapError on eviction of an unacknowledged seq.
+        严格模式下遇到首个未来匹配事件后会推迟后续全部投递。
+        任一模式下，若未确认序号已被驱逐都会抛出 SceneDeltaGapError。
         """
         allowed = set(delta_kinds) if delta_kinds is not None else None
         seen = seen_seqs if seen_seqs is not None else set()
@@ -278,7 +277,7 @@ class SceneDeltaStream:
             snapshot = list(self._events)
         cursor = int(since_seq)
         if snapshot and cursor + 1 < snapshot[0].seq:
-            # Only inspect acknowledged entries. Eviction may be arbitrarily far ahead.
+            # 仅检查已确认的条目；缓冲区驱逐可能超前任意多步。
             while cursor + 1 in seen:
                 cursor += 1
             if cursor + 1 < snapshot[0].seq:
@@ -308,7 +307,7 @@ class SceneDeltaStream:
 
 
 class SceneDeltaSubscription:
-    """Own delivery state for a fixed event filter as the causal horizon advances."""
+    """在因果视界推进过程中维护固定事件过滤器的投递状态。"""
 
     def __init__(
         self, stream: SceneDeltaStream, since_seq: int,
@@ -337,9 +336,7 @@ class SceneDeltaSubscription:
             return events
 
 
-# ---------------------------------------------------------------------------
-# Same-Room Hard-Negative Instance Reranker (Frozen SigLIP/DINO + Process/Topo)
-# ---------------------------------------------------------------------------
+# --- 同房间难负例实例重排器（冻结 SigLIP/DINO + 过程/拓扑特征） ---
 
 
 FEATURE_NAMES: tuple[str, ...] = (
@@ -355,9 +352,9 @@ FEATURE_NAMES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class RerankCandidateFeatures:
-    """Pose-invariant feature vector for same-room multi-instance disambiguation.
+    """用于同房间多实例消歧的位姿无关特征向量。
 
-    Never stores or concatenates absolute world coordinates.
+    绝不存储或拼接绝对世界坐标。
     """
 
     candidate_id: str
@@ -377,7 +374,7 @@ class RerankCandidateFeatures:
 
 
 class InstanceRerankerHead:
-    """Lightweight pure-CPU reranking head for same-room hard-negative instances."""
+    """用于同房间难负例实例重排的轻量级纯 CPU 重排头。"""
 
     MODEL_SCHEMA = "embodied_navigation.instance_reranker.v2"
     PREPROCESSING = "normalized_label_v1"
@@ -423,7 +420,7 @@ class InstanceRerankerHead:
         l2_reg: float = 1e-3,
         epochs: int = 120,
     ) -> dict[str, Any]:
-        """Fit a query-balanced pairwise logistic objective and report its final value."""
+        """拟合查询均衡的成对逻辑回归目标函数并报告最终损失值。"""
         if not math.isfinite(lr) or lr <= 0 or not math.isfinite(l2_reg) or l2_reg < 0:
             raise ValueError("lr must be finite and positive, l2_reg finite and nonnegative")
         if epochs < 1:
@@ -450,7 +447,7 @@ class InstanceRerankerHead:
         if effective_groups:
             for _ in range(int(epochs)):
                 logits = differences @ weights
-                # exp(-softplus(z)) = sigmoid(-z), including extreme margins.
+                # exp(-softplus(z)) = sigmoid(-z)，在极端边界下仍保持数值稳定。
                 negative_prob = np.exp(-np.logaddexp(0.0, logits))
                 gradient = -(pair_weights * negative_prob) @ differences + l2_reg * weights
                 weights[informative] -= lr * gradient[informative]
@@ -494,16 +491,14 @@ class InstanceRerankerHead:
         return cls(weights=data["weights"], bias=data["bias"])
 
 
-# ---------------------------------------------------------------------------
-# Offline Paired Benchmarks (Same-Room Top-1 & Persistent vs Cleared Memory)
-# ---------------------------------------------------------------------------
+# --- 离线配对基准评测（同房间 Top-1 与持久/清空记忆对比） ---
 
 
 def evaluate_same_room_instance_rerank(
     cases: Sequence[tuple[Sequence[RerankCandidateFeatures], int]],
     reranker: InstanceRerankerHead,
 ) -> dict[str, Any]:
-    """Compare label-only baseline vs reranker Top-1 accuracy on unseen same-room cases."""
+    """在未见同房间样本上对比仅标签基线与重排器的 Top-1 准确率。"""
     total = 0
     base_hits = 0
     rerank_hits = 0
@@ -512,7 +507,7 @@ def evaluate_same_room_instance_rerank(
             continue
         total += 1
         pos_id = cands[pos_idx].candidate_id
-        # Baseline: pure label_match + appearance_cosine without process/topo/description rerank
+        # 基线：仅使用 label_match + appearance_cosine，不引入过程/拓扑/描述重排
         base_best = min(cands, key=lambda c: (-c.label_match, -c.appearance_cosine, c.candidate_id))
         if base_best.candidate_id == pos_id:
             base_hits += 1
@@ -533,7 +528,7 @@ def evaluate_same_room_instance_rerank(
 
 @dataclass(frozen=True)
 class PairedEpisodeOutcome:
-    """One paired start-state comparison between persistent vs cleared memory."""
+    """持久记忆与清空记忆之间的一次配对起始状态对比结果。"""
 
     episode_id: str
     persistent_success: bool
@@ -545,7 +540,7 @@ class PairedEpisodeOutcome:
 def evaluate_persistent_vs_cleared_episodes(
     outcomes: Sequence[PairedEpisodeOutcome],
 ) -> dict[str, Any]:
-    """Compute paired Delta-SR and Delta-SPL (persistent memory minus cleared memory)."""
+    """计算配对增量指标 Delta-SR 与 Delta-SPL（持久记忆减去清空记忆）。"""
     n = len(outcomes)
     if n == 0:
         return {

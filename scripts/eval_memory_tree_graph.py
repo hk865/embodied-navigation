@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin offline CLI for CPU Tree+Graph retrieval, rerank, and paired eval."""
+"""用于 CPU 版树+图检索、重排与配对评测的精简离线命令行入口。"""
 
 from __future__ import annotations
 

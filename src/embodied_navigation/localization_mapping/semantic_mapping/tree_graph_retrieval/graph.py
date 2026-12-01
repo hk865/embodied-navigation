@@ -1,4 +1,4 @@
-"""Four-edge spatio-temporal episodic graph with bounded h-hop diffusion."""
+"""带 h 跳有界扩散的四边时空情景记忆图。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from ._common import (EDGE_APPEARANCE_CROSS_VIEW, EDGE_ODOMETRY_TEMPORAL, EDGE_T
 
 @dataclass(frozen=True)
 class NodeStateSnapshot:
-    """Immutable timestamped/versioned state snapshot for causal graph nodes."""
+    """因果图节点的不可变带时间戳/版本状态快照。"""
 
     ts_ns: int
     pose_revision: int
@@ -30,10 +30,10 @@ class NodeStateSnapshot:
 
 @dataclass
 class GraphNode:
-    """Node inside ``SpatioTemporalMemoryGraph`` preserving causal state history."""
+    """``SpatioTemporalMemoryGraph`` 中保存因果状态历史的图节点。"""
 
     node_id: str
-    node_kind: str  # "observation" | "instance" | "region" | "prior"
+    node_kind: str  # 节点类型："observation" | "instance" | "region" | "prior"
     label: str
     submap_id: str
     observation_id: str = ""
@@ -70,7 +70,7 @@ class GraphNode:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> NodeStateSnapshot | None:
-        """Selects the latest snapshot visible at ``as_of_ns`` (and ``pose_revision``)."""
+        """选择在 ``as_of_ns``（及 ``pose_revision``）时可见的最新快照。"""
         if not self.snapshots:
             if as_of_ns is not None and self.created_ns > int(as_of_ns):
                 return None
@@ -104,7 +104,7 @@ class GraphNode:
 
 @dataclass
 class GraphEdge:
-    """Directed or bidirectional edge of one of the 4 episodic relation kinds."""
+    """4 类情景关系之一的有向边或双向边。"""
 
     edge_id: str
     src_id: str
@@ -132,7 +132,7 @@ class GraphEdge:
 
 @dataclass(frozen=True)
 class DiffusionHit:
-    """Node activation returned by bounded h-hop diffusion."""
+    """有界 h 跳扩散返回的节点激活结果。"""
 
     node_id: str
     score: float
@@ -144,13 +144,13 @@ class DiffusionHit:
 
 
 class SpatioTemporalMemoryGraph:
-    """Four-edge spatio-temporal episodic graph with bounded h-hop diffusion.
+    """支持有界 h 跳扩散的四边时空情景记忆图。
 
-    Four explicit edge types:
-    1. ``odometry_temporal``: SE(3)-invariant odometry/visit-order edges.
-    2. ``topo_adjacency``: doorway/stair/support-surface spatial adjacency.
-    3. ``appearance_cross_view``: cross-view visual similarity links.
-    4. ``reasoning_prior``: semantic/intuition priors with causal validity.
+    显式包含四类边：
+    1. ``odometry_temporal``：SE(3) 不变的里程计/访问时序边。
+    2. ``topo_adjacency``：门口/楼梯/支撑面空间邻接边。
+    3. ``appearance_cross_view``：跨视角外观相似性关联边。
+    4. ``reasoning_prior``：带因果有效期的语义/直觉推理先验边。
     """
 
     def __init__(self, *, max_topo_distance_m: float = 15.0) -> None:
@@ -201,7 +201,7 @@ class SpatioTemporalMemoryGraph:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> tuple[np.ndarray, int, int] | None:
-        """Returns ``(T_world_submap, resolved_rev, published_ns)`` under causal prefix."""
+        """返回因果前缀下可见的 ``(T_world_submap, resolved_rev, published_ns)``。"""
         hist = self._submap_pose_history.get(submap_id)
         if not hist:
             return None
@@ -240,7 +240,7 @@ class SpatioTemporalMemoryGraph:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> tuple[np.ndarray | None, NodeStateSnapshot | None, int, int]:
-        """Returns ``(world_xyz, snapshot, resolved_pose_rev, pose_published_ns)``."""
+        """返回 ``(world_xyz, snapshot, resolved_pose_rev, pose_published_ns)``。"""
         snap = node.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision)
         if snap is None:
             return None, None, 0, 0
@@ -251,8 +251,7 @@ class SpatioTemporalMemoryGraph:
             T_ws, r_rev, pub_ns = resolved_pose
             return _transform_point(T_ws, snap.p_submap), snap, r_rev, pub_ns
         if self._submap_pose_history.get(snap.submap_id):
-            # Submap has pose history only after (as_of_ns, pose_revision): never fall back
-            # to a future cached world_xyz.
+            # 该子图仅在 (as_of_ns, pose_revision) 之后才有位姿历史：绝不回退到未来的缓存 world_xyz。
             return None, snap, 0, int(snap.ts_ns)
         return (
             (snap.world_xyz.copy() if snap.world_xyz is not None else None),
@@ -286,7 +285,7 @@ class SpatioTemporalMemoryGraph:
         current = history[keys[0]]
         if current is None or (stale is not None and stale >= keys[0]):
             return None
-        # Repeated immutable observations have the earliest uninterrupted provenance.
+        # 重复的不可变观测沿用最早未中断的来源凭证。
         for key in keys[1:]:
             old = history[key]
             if old is None or (stale is not None and stale >= key):
@@ -356,7 +355,7 @@ class SpatioTemporalMemoryGraph:
             return
 
         new_snap = node.snapshots[-1]
-        # Deduplicate exact (ts_ns, pose_revision, observation_id) snapshots.
+        # 对完全相同的 (ts_ns, pose_revision, observation_id) 快照去重。
         replaced = False
         for i, prev in enumerate(existing.snapshots):
             if (
@@ -372,8 +371,8 @@ class SpatioTemporalMemoryGraph:
             existing.snapshots.sort(key=lambda s: (s.ts_ns, s.pose_revision))
 
         existing.created_ns = min(existing.created_ns, int(node.created_ns))
-        # Preserve earliest creation pose_revision so historical queries stay valid;
-        # latest coordinates track the newest snapshot in time.
+        # 保留最早创建时的 pose_revision 以确保历史前缀查询有效；
+        # 最新坐标则随时间上最新的快照同步更新。
         latest = existing.snapshots[-1]
         existing.label = latest.label
         existing.description = latest.description
@@ -463,7 +462,7 @@ class SpatioTemporalMemoryGraph:
         return edge_id in self._edges
 
     def remove_edge(self, edge_id: str) -> None:
-        """Drop a derived edge before rebuilding its complete causal timeline."""
+        """在重建完整因果时间线前移除一条派生边。"""
         for eid in (edge_id, edge_id + "::rev"):
             history = self._edge_history.pop(eid, {})
             for source in {e.src_id for e in history.values() if e is not None}:
@@ -487,11 +486,10 @@ class SpatioTemporalMemoryGraph:
         max_topo_distance_m: float = 15.0,
         published_ns: int | None = None,
     ) -> int:
-        """Incrementally updates spatial caches & validates cross-submap topo edges.
+        """增量更新空间缓存并重新校验跨子图拓扑邻接边。
 
-        Guaranteed 0 recomputation of ``appearance_cross_view`` and
-        ``odometry_temporal`` edges, while keeping historical pose revisions and
-        each submap's own ``published_ns`` intact.
+        保证 ``appearance_cross_view`` 与 ``odometry_temporal`` 边的重算次数
+        均为 0，同时完整保留历史位姿修订版本与各子图自身的 ``published_ns``。
         """
         prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
         for sid, (revision, transform, stamp) in prepared.items():
@@ -536,7 +534,7 @@ class SpatioTemporalMemoryGraph:
         diffusion_mode: str = "max_product",
         edge_filter: Callable[[GraphEdge], bool] | None = None,
     ) -> dict[str, DiffusionHit]:
-        """Bounded strongest paths or relation-balanced personalized PageRank."""
+        """有界最强路径扩散或按关系均衡的个性化 PageRank 扩散。"""
         if max_hops < 0 or not np.isfinite(hop_decay) or not 0 <= hop_decay <= 1:
             raise ValueError("Expected non-negative max_hops and finite hop_decay in [0, 1]")
         if diffusion_mode not in ("max_product", "ppr"):
@@ -574,8 +572,7 @@ class SpatioTemporalMemoryGraph:
                     edge = self._edge_at(eid, as_of_ns, max_pose_revision)
                     if edge is None or edge.src_id != nid:
                         if diffusion_mode == "ppr":
-                            # A closed or redirected transition changes all other
-                            # probabilities in its row, including dangling restarts.
+                            # 关闭或重定向的转移边会改变所在行的其余所有转移概率（含悬空节点重启）。
                             for ts, rev in (*self._edge_history[eid], *self._revocations.get(eid, ())):
                                 if ((as_of_ns is None or ts <= as_of_ns)
                                         and (max_pose_revision is None or rev <= max_pose_revision)):
@@ -631,8 +628,7 @@ class SpatioTemporalMemoryGraph:
         if diffusion_mode == "max_product" or not seeds:
             return best
 
-        # Each available relation receives equal mass. Within a relation parallel
-        # reports for one destination share the strongest edge, preventing double votes.
+        # 每类可用关系分配均等概率质量；同一关系内指向同一目标的平行报告仅取最强边，避免重复计票。
         scale = max(h.score for h in seeds.values())
         total = sum(h.score / scale for h in seeds.values())
         personal = {nid: hit.score / scale / total for nid, hit in seeds.items()}
