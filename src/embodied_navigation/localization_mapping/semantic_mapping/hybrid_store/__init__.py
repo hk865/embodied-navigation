@@ -1,4 +1,4 @@
-"""Hybrid Mesh + Detail Point-Cloud + Skeleton/Support-Surface spatial memory store."""
+"""融合 Mesh、细节点云与骨架/支撑面的空间记忆存储。"""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Finite surface distances and observed contact footprints for the hybrid store."""
+"""混合记忆存储的有限表面距离计算与实测接触足迹校验。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 
 def _triangle_distances(point, triangles):
-    """Return distances to closed triangles, including degenerate edges."""
+    """返回点到封闭三角形的最短距离（含退化边情况）。"""
     start = triangles
     edges = np.roll(triangles, -1, axis=1) - start
     offsets = point - start
@@ -26,7 +26,7 @@ def _triangle_distances(point, triangles):
 
 
 def surface_residuals(points, vertices, faces, tolerance):
-    """Use a vertex upper bound and enclosing triangle spheres to prune exact queries."""
+    """利用顶点距离上界与三角形外接球剪枝以加速精确表面距离查询。"""
     triangles = vertices[faces]
     if len(triangles) <= 4:
         distances = np.empty(len(points), dtype=float)
@@ -55,7 +55,7 @@ def surface_residuals(points, vertices, faces, tolerance):
 
 
 def horizontal_hull(points, height):
-    """Ordered XY outline of measured samples at one contact height."""
+    """在给定接触高度上提取实测点云的有序 XY 凸包轮廓。"""
     if len(points) < 3:
         return np.empty((0, 3))
     try:
@@ -75,12 +75,12 @@ def _signed_area(points):
 
 
 def contact_supported(surface, bottom, normal):
-    """Check signed separation and overlap of the bottom projected into the support plane."""
+    """检查底面投影到支撑平面后的带符号间距与重叠覆盖度。"""
     if len(surface) < 3 or len(bottom) < 3:
         return False
     offsets = bottom - surface[0]
     gaps = offsets @ normal
-    # Signed gap tolerance for coarse geometric support associations.
+    # 粗粒度几何支撑关联的带符号间隙容差。
     if np.min(gaps) < -0.08 or np.max(gaps) > 0.18:
         return False
     u = surface[1] - surface[0]
@@ -93,7 +93,7 @@ def contact_supported(surface, bottom, normal):
         return False
     if _signed_area(clip) < 0:
         clip = clip[::-1]
-    # Sutherland-Hodgman clipping of the convex contact polygons.
+    # 使用 Sutherland-Hodgman 算法裁剪凸接触多边形。
     for a, b in zip(clip, np.roll(clip, -1, axis=0)):
         edge = b - a
         side = (polygon - a) @ np.array([-edge[1], edge[0]])
@@ -112,7 +112,7 @@ def contact_supported(surface, bottom, normal):
 
 
 def uncovered_samples(points, meshes, residual_clouds, tolerance):
-    """Return original samples farther than tolerance from every stored representation."""
+    """返回距离所有已存几何表达均超出容差的原始采样点。"""
     missing = np.ones(len(points), dtype=bool)
     for cloud in residual_clouds:
         indices = np.flatnonzero(missing)

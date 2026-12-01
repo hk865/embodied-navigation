@@ -1,4 +1,4 @@
-"""Data structures and anchor-frame transforms for :mod:`hybrid_store`."""
+""":mod:`hybrid_store` 的数据结构与锚点坐标系变换。"""
 
 from __future__ import annotations
 
@@ -26,14 +26,14 @@ def _to_world(points_anchor: np.ndarray, T_world_anchor: np.ndarray) -> np.ndarr
 
 @dataclass
 class PlanarMeshPatch:
-    """Compressed planar quad mesh (4 vertices, 2 triangles) in anchor-local frame."""
+    """锚点局部坐标系下的压缩平面四边形网格（4 个顶点，2 个三角形）。"""
 
     plane_id: str
-    plane_kind: str  # floor | ceiling | wall
+    plane_kind: str  # 类型：floor | ceiling | wall
     submap_id: str
     anchor_observation_id: str
-    vertices_anchor: np.ndarray  # (4, 3) float64
-    faces: np.ndarray  # (2, 3) int32
+    vertices_anchor: np.ndarray  # 形状 (4, 3)，float64
+    faces: np.ndarray  # 形状 (2, 3)，int32
     normal_anchor: tuple[float, float, float]
     center_anchor_xyz: tuple[float, float, float]
     area_m2: float
@@ -53,13 +53,13 @@ class PlanarMeshPatch:
 
 @dataclass
 class DetailPointResidual:
-    """Anchor-local high-detail residual points retained alongside coarse/object meshes."""
+    """与粗略平面或物体网格并存的锚点局部高细节残差点云。"""
 
     residual_id: str
     parent_entity_id: str
     submap_id: str
     anchor_observation_id: str
-    points_anchor: np.ndarray  # (N, 3) float64
+    points_anchor: np.ndarray  # 形状 (N, 3)，float64
     mean_residual_m: float
     source_observation_ids: tuple[str, ...] = ()
     pose_revision: int = 0
@@ -67,15 +67,15 @@ class DetailPointResidual:
 
 @dataclass
 class HybridObjectRecord:
-    """Keyframe-anchored object combining local Surface Nets mesh + detail point residuals."""
+    """锚定到关键帧的物体记录，结合局部 Surface Nets 网格与细节残差点。"""
 
     object_id: str
     geometric_category: str
     submap_id: str
     anchor_observation_id: str
-    mesh_vertices_anchor: np.ndarray  # (V, 3) float64
-    mesh_faces: np.ndarray  # (F, 3) int32
-    mesh_colors_rgb: np.ndarray  # (V, 3) uint8
+    mesh_vertices_anchor: np.ndarray  # 形状 (V, 3)，float64
+    mesh_faces: np.ndarray  # 形状 (F, 3)，int32
+    mesh_colors_rgb: np.ndarray  # 形状 (V, 3)，uint8
     center_anchor_xyz: tuple[float, float, float]
     center_world_xyz: tuple[float, float, float]
     obb_extent_lwh_m: tuple[float, float, float]
@@ -92,11 +92,11 @@ class HybridObjectRecord:
 
 @dataclass
 class SupportSurfaceMeta:
-    """Traversable floor or furniture support plane metadata in anchor-local frame."""
+    """锚点局部坐标系下的可通行地面或家具支撑面元数据。"""
 
     surface_id: str
     parent_entity_id: str
-    surface_kind: str  # floor | tabletop | bench_seat | cabinet_top | shelf
+    surface_kind: str  # 类型：floor | tabletop | bench_seat | cabinet_top | shelf
     submap_id: str
     anchor_observation_id: str
     center_anchor_xyz: tuple[float, float, float]
@@ -115,15 +115,15 @@ class SupportSurfaceMeta:
 
 @dataclass(frozen=True)
 class SkeletonEdge:
-    """Architectural or kinematic skeleton link connecting structural/object entities."""
+    """连接结构或物体实体的建筑拓扑或运动学骨架边。"""
 
     edge_id: str
     parent_id: str
     child_id: str
-    relation: str  # supports | connects_room | stair_link | doorway_pass | anchored_to
+    relation: str  # 关系：supports | connects_room | stair_link | doorway_pass | anchored_to
     submap_id: str
     anchor_observation_id: str
-    dof_kind: str = "static"  # static | rigid_6dof | revolute | prismatic
+    dof_kind: str = "static"  # 自由度类型：static | rigid_6dof | revolute | prismatic
     joint_origin_anchor: tuple[float, float, float] = (0.0, 0.0, 0.0)
     joint_axis_anchor: tuple[float, float, float] = (0.0, 0.0, 1.0)
     joint_limits: tuple[float, float] = (0.0, 0.0)

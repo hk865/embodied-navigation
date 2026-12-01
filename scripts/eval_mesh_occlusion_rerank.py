@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin offline CLI for local Mesh first-hit vs voxel/depth occlusion reranking."""
+"""本地 Mesh 首次命中与体素/深度遮挡重排的轻量离线 CLI。"""
 
 from __future__ import annotations
 

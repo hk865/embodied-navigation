@@ -1,4 +1,4 @@
-"""``HybridSceneStore`` construction, skeleton attachment, and loop reprojection."""
+"""``HybridSceneStore`` 构建、骨架拓扑挂载与回环位姿重投影。"""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from .types import (
 )
 
 class HybridSceneStore(_HybridStoreRaycastIOMixin):
-    """Hybrid Mesh + Detail Point-Cloud + Support/Skeleton Memory anchored to keyframes."""
+    """锚定到关键帧的融合 Mesh + 细节点云 + 支撑/骨架记忆存储。"""
 
     def __init__(
         self,
@@ -93,7 +93,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         detail_residual_tol_m: float = 0.06,
         min_plane_points: int = 24,
     ) -> "HybridSceneStore":
-        """Build a compressed hybrid Mesh + residual + support store from world observations."""
+        """从世界坐标系观测构建压缩的混合 Mesh + 残差 + 支撑面存储。"""
         cfg = config or ObjectMeshConfig()
         pts = np.asarray(points_world, dtype=np.float64).reshape(-1, 3)
         n_pts = len(pts)
@@ -107,7 +107,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         if len(observation_ids) != n_pts or len(submap_ids) != n_pts:
             raise ValueError("observation_ids and submap_ids must match points_world length")
 
-        # Map each unique observation_id to a compact integer index
+        # 将每个唯一的 observation_id 映射为紧凑的整数索引
         uniq_obs: list[str] = []
         uniq_sub: list[str] = []
         obs_to_idx: dict[str, int] = {}
@@ -125,7 +125,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 raise ValueError(f"observation {oid!r} belongs to conflicting submaps")
             obs_idx_arr[i] = idx
 
-        # Voxel downsample while preserving per-point observation anchor & view direction
+        # 体素下采样，同时保留每个点的观测锚点与视线方向
         inv_v = 1.0 / max(0.02, float(cfg.cloud_voxel_m))
         vkeys = np.floor(pts * inv_v).astype(np.int64)
         _, keep_idx = np.unique(np.column_stack((obs_idx_arr, vkeys)), axis=0, return_index=True)
@@ -152,7 +152,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             block = pts_v[indices]
             if normals_world is None:
                 origins = np.array([poses[uniq_obs[i]][:3, 3] for i in obs_v[indices]])
-                # Repeated views of one voxel must not crowd out geometric neighbours.
+                # 同一体素的重复观测不得挤占几何邻域采样。
                 _, sample, inverse = np.unique(vkeys[keep_idx[indices]], axis=0,
                                                return_index=True, return_inverse=True)
                 directions = origins - block
@@ -171,7 +171,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             planar_patches.extend(patches)
             residuals.extend(detail)
 
-        # Build foreground object meshes + detail residuals for unmeshed/high-residual points
+        # 构建前景物体网格，并为未网格化或高残差点保留细节残差
         fg_indices = np.where(fg_mask)[0]
         fg_pts = pts_v[fg_indices]
         fg_nrm = nrm_v[fg_indices]
@@ -247,7 +247,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
 
             res_id: str | None = None
             if mesh.num_faces == 0 or mesh.num_vertices == 0:
-                # Thin/sparse geometry: preserve full residual point cloud in anchor frame
+                # 细薄/稀疏几何体：在锚点坐标系下保留完整残差点云
                 res_id = f"res_{oid}"
                 residuals.append(
                     DetailPointResidual(
@@ -268,7 +268,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 v_anchor = _to_anchor_local(mesh.vertices, T_wa)
                 f_arr = mesh.faces
                 c_arr = mesh.colors_rgb
-                # Extract high-detail residual points not well captured by coarse Surface Nets
+                # 提取粗粒度 Surface Nets 网格未能充分表达的高细节残差点
                 high_res, distances = surface_residuals(o_pts, mesh.vertices, mesh.faces, detail_residual_tol_m)
                 if len(high_res):
                     res_id = f"res_{oid}"
@@ -334,7 +334,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 )
             )
 
-            # Support surface extraction for horizontal furniture tops
+            # 提取水平家具顶面的支撑面
             if (cat in _SUPPORT_GEOM_CATEGORIES or flat_top_ratio >= 0.25) and (
                 float(extent_lwh[0]) * float(extent_lwh[1]) >= 0.15
             ):
@@ -378,7 +378,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 )
             )
 
-        # Preserve remaining small/thin unclustered foreground points as residuals
+        # 将剩余未聚类的细小/细薄前景点保留为残差
         remaining: dict[int, list[int]] = {}
         for index in np.flatnonzero(~clustered_local_mask):
             remaining.setdefault(int(fg_obs[index]), []).append(index)
@@ -395,8 +395,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 pose_revision=pose_revision,
             ))
 
-        # Check measurements removed by voxel sampling against the final geometry.
-        # A shared voxel alone does not bound the distance to a fitted surface.
+        # 针对最终几何检查被体素采样剔除的原始测量点。
+        # 仅共享体素本身并不足以约束点到拟合表面的距离。
         discarded = np.ones(n_pts, dtype=bool)
         discarded[keep_idx] = False
         skipped_by_obs: dict[int, list[int]] = {}
@@ -484,7 +484,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         config: ObjectMeshConfig | None = None,
         base_dir: str | Path | None = None,
     ) -> "HybridSceneStore":
-        """Build a causal-prefix HybridSceneStore directly from ``CausalMemoryLedger`` 16-bit PNGs."""
+        """直接从 ``CausalMemoryLedger`` 的 16 位深度 PNG 构建因果前缀 HybridSceneStore。"""
         prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
         obs_rows = prefix["observations"]
         if not obs_rows:
@@ -568,7 +568,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         return store
 
     def attach_scene_graph_skeleton(self, scene_graph: Any) -> int:
-        """Synchronize architectural links using their source keyframes and geometry."""
+        """利用源关键帧与几何信息同步建筑拓扑骨架边。"""
         with self._lock:
             topology = {}
             for door in scene_graph.doorways:
@@ -606,7 +606,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
     def reproject_poses(
         self, updated_obs_poses: Mapping[str, np.ndarray], *, pose_revision: int,
     ) -> int:
-        """Publish a validated batch, retaining unchanged anchors' actual revisions."""
+        """发布经校验的一批锚点位姿，并保留未变更锚点的原修订号。"""
         if isinstance(pose_revision, bool) or not isinstance(pose_revision, (int, np.integer)) or pose_revision < 0:
             raise ValueError("revision must be a nonnegative integer")
         return self._publish_poses(updated_obs_poses, dict.fromkeys(updated_obs_poses, int(pose_revision)))

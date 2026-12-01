@@ -1,4 +1,4 @@
-"""Published pose snapshots and observation-local evidence for occlusion evaluation."""
+"""用于遮挡评测的已发布位姿快照与观测局部几何证据。"""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ def _observation(oid, record):
         if (view["observation_id"] != oid or view["timestamp_ns"] != stamp
                 or view["calibration_id"] != cal["calibration_id"] or "T_world_body" in view):
             raise ValueError("depth source, capture time, calibration or pose mismatch")
-        # Axial (+body X) depth in metres, square pixels and a body-aligned camera.
+        # 轴向（+body X）米制深度、正方形像素且相机与机体坐标系对齐。
         if cal["model"] != "body_forward_axial_depth_m":
             raise ValueError("unsupported depth calibration model")
         hfov, height = float(cal["hfov_deg"]), float(cal["camera_height_m"])
