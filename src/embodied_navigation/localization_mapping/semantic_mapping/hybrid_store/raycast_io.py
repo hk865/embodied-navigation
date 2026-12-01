@@ -1,4 +1,4 @@
-"""Triangle-soup Moller-Trumbore raycasting and disk persistence mixin for ``HybridSceneStore``."""
+"""``HybridSceneStore`` 的三角形集合 Moller-Trumbore 光线投射与磁盘持久化混入类。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from .types import (
 
 
 class _AnchorBVH:
-    """Median-split local AABBs with precomputed triangle edges in each leaf."""
+    """基于中位数划分的局部 AABB 层次包围盒（叶节点预计算三角形边向量）。"""
 
     def __init__(self, triangles, owners, order):
         self.owners = owners
@@ -96,7 +96,7 @@ class _AnchorBVH:
 
 
 class _HybridStoreRaycastIOMixin:
-    """Query rigid local geometry and serialize its anchor bindings."""
+    """查询刚性局部几何并序列化其锚点绑定关系。"""
 
     def _build_anchor_indices(self):
         groups = {}
@@ -122,7 +122,7 @@ class _HybridStoreRaycastIOMixin:
         self, origin_world: Sequence[float], direction_world: Sequence[float], *,
         max_range_m: float = 12.0, min_range_m: float = 0.05,
     ) -> dict[str, Any] | None:
-        """Find the closest double-sided triangle in metric ray range."""
+        """在米制射程范围内查找最近的双面三角形交点。"""
         origin = np.asarray(origin_world, dtype=float).reshape(3)
         direction = np.asarray(direction_world, dtype=float).reshape(3)
         if not (np.isfinite(origin).all() and np.isfinite(direction).all()):
