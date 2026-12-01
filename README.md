@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 盘点日期：2026-11-27 · 集成基线 `main` `2144e5f`（已推送 `origin/main`） · 当前检出分支 `feat/static-memory-streaming`（远端同步至 `0311bd0`，本地叠加主备熔断降级与共享场景并发改造；另含推进分支 `exp/startup-walk-imu-bias`） · 活体文档
+> 2026-12-02 · 本地实验分支 `exp/proprio-motion-observer-train` 新增 Isaac Lab 采集和本体运动观测器训练入口，数据与权重位于工程数据卷。下文的主线盘点记录于 2026-11-27。[训练设计与复现命令](docs/design/proprio-motion-observer-training.md)
 
 Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统（唯一工程主线）：仿真传感器 → FAST-LIVO2 定位建图 → PCT 全局 + 原生 SCAN 局部规划 → RouteTracker 跟踪 → RoboGauge MoE-CTS 关节执行；在其之上新增纯 CPU 开放词表视觉工具、层次化语义记忆与顶层 `agent/` 编排层（已完成 **Habitat-Sim HM3D** 5 栋 `hm3d/val` 开发子集 3 并发闭环验证及单场景共享宿主改造，31 栋未见全量盲测待跑；DynaNav D 路径主线仍走 `explore_waypoint_client.py` / mailbox）。
 
