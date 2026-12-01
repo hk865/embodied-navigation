@@ -298,6 +298,9 @@ class FourDMemoryBridge:
         world_xyz: tuple[float, float, float],
         entry_id: str,
         action_epoch: int,
+        in_fov: bool | None = None,
+        occluded: bool | None = None,
+        within_range: bool | None = None,
     ) -> SceneDelta | None:
         dedup_key = (instance_id, delta_kind, reason, int(pose_revision), entry_id)
         if dedup_key in self._emitted_keys:
@@ -315,6 +318,9 @@ class FourDMemoryBridge:
             reason=reason,
             world_xyz=world_xyz,
             action_epoch=int(action_epoch),
+            in_fov=in_fov,
+            occluded=occluded,
+            within_range=within_range,
         )
 
     def _sync_submap_loop_closures(
@@ -528,6 +534,9 @@ class FourDMemoryBridge:
                     world_xyz=snap.world_center_xyz,
                     entry_id=latest.entry_id,
                     action_epoch=action_epoch,
+                    in_fov=True,
+                    occluded=False,
+                    within_range=True,
                 )
                 if delta is not None:
                     emitted.append(delta)
@@ -694,7 +703,7 @@ class FourDMemoryBridge:
                     timestamp_ns=ts_ns,
                     learned_ns=learned_ns,
                     confidence=float(snap.confidence),
-                    reason="revisit_confirmed" if prev is not None else "new_region",
+                    reason="revisit_confirmed" if prev is not None else "retrieval_hit",
                     world_xyz=snap.world_center_xyz,
                     entry_id=latest.entry_id,
                     action_epoch=action_epoch,

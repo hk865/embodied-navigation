@@ -32,7 +32,7 @@ from .causal_memory import CausalMemoryLedger
 SCENE_DELTA_SCHEMA = "embodied_navigation.scene_delta.v1"
 DELTA_REASONS_BY_KIND = {
     "place_discovered": frozenset({"new_region", "revisit_confirmed"}),
-    "target_candidate": frozenset({"retrieval_hit", "loop_reprojected", "revisit_confirmed"}),
+    "target_candidate": frozenset({"retrieval_hit", "loop_reprojected", "revisit_confirmed", "identity_swapped"}),
     "target_stale": frozenset(
         {"observed_empty_at_old_pose", "moved_from_old_pose", "identity_swapped", "agent_refuted"}
     ),
