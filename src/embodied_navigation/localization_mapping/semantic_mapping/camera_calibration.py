@@ -1,4 +1,4 @@
-"""Resolve a ledger camera's optical pinhole model for reconstruction and export."""
+"""为三维重建与资产导出解析账本相机的光学针孔模型参数。"""
 
 from __future__ import annotations
 

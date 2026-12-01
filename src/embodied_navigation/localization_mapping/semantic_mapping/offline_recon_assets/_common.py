@@ -1,4 +1,4 @@
-"""Shared schema constants, GPU lock, and geometry/path helpers for offline_recon_assets."""
+"""offline_recon_assets 模块共用的模式常量、GPU 互斥锁与几何/路径辅助函数。"""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ TWODGS_VRAM_BUDGET_LIMIT_GB = 16.0
 
 @contextmanager
 def gpu_serial_lock(gpu_uuid=None):
-    """Unnamed jobs exclude all devices. Named jobs share the gate and lock one GPU."""
+    """未指定 GPU 时互斥全部设备；指定 GPU UUID 时共享总闸门并独占单张 GPU。"""
     env = os.environ.copy()
     if gpu_uuid is not None:
         if not re.fullmatch(r"GPU-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", gpu_uuid):
@@ -42,7 +42,7 @@ def gpu_serial_lock(gpu_uuid=None):
         locks.append((gpu_uuid, fcntl.LOCK_EX))
     with ExitStack() as stack:
         for key, mode in locks:
-            # Linux GPU jobs share the host IPC filesystem even with distinct TMPDIRs.
+            # 即使 TMPDIR 不同，Linux GPU 任务也共享宿主机 IPC 文件系统。
             path = Path(os.devnull).with_name("shm") / f"embodied-navigation-gpu-{key}.lock"
             fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
             stack.callback(os.close, fd)
@@ -51,7 +51,7 @@ def gpu_serial_lock(gpu_uuid=None):
 
 
 def safe_entity_name(entity_id):
-    """Make a single filesystem component that is also a valid USD prim identifier."""
+    """生成同时满足文件系统安全命名和合法 USD prim 标识符的单一名称分段。"""
     prefix = re.sub(r"[^A-Za-z0-9_]", "_", entity_id)[:48]
     suffix = hashlib.sha256(entity_id.encode()).hexdigest()[:20]
     return f"asset_{prefix}_{suffix}"
@@ -59,7 +59,7 @@ def safe_entity_name(entity_id):
 
 @contextmanager
 def atomic_bundle(output_dir, manifest_name):
-    """Publish immutable sibling generations through an atomically replaced relative link."""
+    """通过原子替换的相对符号链接发布不可变同级资产版本目录。"""
     target = Path(output_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
@@ -73,18 +73,18 @@ def atomic_bundle(output_dir, manifest_name):
             os.replace(pointer, target)
         except IsADirectoryError:
             try:
-                target.rmdir()  # A caller may have pre-created an empty destination.
+                target.rmdir()  # 调用方可能预先创建了空目标目录。
             except OSError as exc:
                 if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                     raise
                 if not (target / manifest_name).is_file():
                     raise ValueError(f"existing directory is not a {manifest_name} bundle") from exc
-                # Only pre-generation, nonempty directories need Linux RENAME_EXCHANGE.
+                # 仅预先存在的非空旧目录需要通过 Linux RENAME_EXCHANGE 原子交换。
                 libc = ctypes.CDLL(None, use_errno=True)
                 if libc.renameat2(-100, os.fsencode(pointer), -100, os.fsencode(target), 2) != 0:
                     error = ctypes.get_errno()
                     raise OSError(error, "cannot atomically migrate legacy bundle on this filesystem", target)
-                # The old real directory now has the unique pointer name.
+                # 旧实体目录此时已交换为唯一的临时指针名称。
             else:
                 os.replace(pointer, target)
     except BaseException:
@@ -116,7 +116,7 @@ def _rot_z(yaw_rad: float) -> np.ndarray:
 
 
 def _matrix_to_colmap_qvec_wxyz(R: np.ndarray) -> tuple[float, float, float, float]:
-    """Convert a 3x3 SO(3) rotation matrix to canonical unit ``[qw, qx, qy, qz]``."""
+    """将 3x3 SO(3) 旋转矩阵转换为规范化单位四元数 ``[qw, qx, qy, qz]``。"""
     quat_xyzw = Rotation.from_matrix(np.asarray(R, dtype=np.float64)).as_quat()
     qw, qx, qy, qz = float(quat_xyzw[3]), float(quat_xyzw[0]), float(quat_xyzw[1]), float(quat_xyzw[2])
     norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)

@@ -43,7 +43,7 @@ from .types import (
 )
 
 class _PointEvidence:
-    """Replay source for point inputs that have no ledger depth files."""
+    """为不含账本深度文件的点云输入提供重放数据源。"""
 
     def __init__(self, points, observation_indices, observations, submaps, poses, normals,
                  colors, config, tolerance, min_plane_points, objects):
@@ -85,7 +85,7 @@ class _PointEvidence:
             min_plane_points=self.min_plane_points, pose_revision=revision,
             retain_point_evidence=False,
         )
-        # Explicit observation-local residual assets are independent of clustering.
+        # 显式观测局部残差资产与聚类过程相互独立。
         for obj in store.objects:
             detail = store.detail_residuals.get(obj.residual_id)
             if (obj.object_id not in self.original_ids and detail is not None
@@ -128,8 +128,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         }
         self.pose_revision = int(pose_revision)
         self.raw_points_count = int(raw_points_count)
-        # Only external, in-memory point inputs need a replay source. Ledger builds
-        # reopen their immutable depth frames and serialized stores carry no such source.
+        # 仅外部内存点云输入需要重放数据源；从账本构建时会重新打开
+        # 不可变深度帧，而反序列化加载的存储也不携带此类数据源。
         self.point_evidence = None
         self.requires_ledger_replay = False
         self._lock = RLock()

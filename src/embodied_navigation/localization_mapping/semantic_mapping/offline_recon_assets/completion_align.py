@@ -1,4 +1,4 @@
-"""Object prototype library, Hunyuan3D completion backend, and gravity-locked alignment."""
+"""物体原型库、Hunyuan3D 补全后端以及重力锁定对齐器。"""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ class PrototypeMatch:
 
 
 class ObjectPrototypeLibrary:
-    """Deduplicating object prototype library keyed by visual embedding + aspect ratios."""
+    """基于视觉嵌入特征与长宽比去重的物体原型库。"""
 
     def __init__(
         self,
@@ -111,7 +111,7 @@ class ObjectPrototypeLibrary:
     ) -> ObjectPrototype:
         norm_feat = _normalize_feature(feature_vector)
         canon_ext, ratios = _canonical_extent_and_ratios(extent_lwh_m)
-        # Store canonical mesh centered at (0,0,0)
+        # 将规范网格居中存储在 (0,0,0) 处
         verts = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
         if len(verts) > 0:
             center = 0.5 * (verts.min(axis=0) + verts.max(axis=0))
@@ -186,7 +186,7 @@ class ObjectPrototypeLibrary:
         if target_extent_lwh_m is not None and len(verts) > 0:
             tgt = np.asarray(target_extent_lwh_m, dtype=np.float64).reshape(3)
             span = np.maximum(verts.max(axis=0) - verts.min(axis=0), 1e-4)
-            # Match sorted horizontal axes proportionally before yaw optimization
+            # 在偏航角优化之前按比例匹配排序后的水平轴
             sx = max(0.1, float(tgt[0]) / float(span[0]))
             sy = max(0.1, float(tgt[1]) / float(span[1]))
             sz = max(0.1, float(tgt[2]) / float(span[2]))
@@ -319,7 +319,7 @@ def _parse_obj_mesh_simple(obj_path: Path) -> TriangleMesh:
 
 
 class Hunyuan3DCompletionBackend:
-    """Offline single-GPU serial Hunyuan3D completion adapter with pure-CPU symmetry fallback."""
+    """离线单 GPU 串行 Hunyuan3D 补全适配器（含纯 CPU 对称补全回退）。"""
 
     def __init__(
         self,
@@ -406,7 +406,7 @@ class Hunyuan3DCompletionBackend:
             exp = np.asarray(expected_extent_lwh_m, dtype=np.float64).reshape(3)
             target_span = np.maximum(obs_span, np.maximum(exp, 0.25))
         else:
-            # Infer missing depth on thin partial scans while keeping vertical Z
+            # 在保持垂直 Z 轴不变的同时，为薄片状局部扫描推算缺失深度
             min_horiz = max(0.35, 0.55 * float(max(obs_span[0], obs_span[1])))
             target_span = np.array(
                 [
@@ -417,7 +417,7 @@ class Hunyuan3DCompletionBackend:
                 dtype=np.float64,
             )
 
-        # Shift center away from observed camera when front-only scan is thinner than target_span
+        # 当仅前向扫描比 target_span 更薄时，将中心沿远离观测相机的方向偏移
         box_center_rot = 0.5 * (pmin + pmax)
         if camera_origin_world is not None:
             cam_rot = (np.asarray(camera_origin_world, dtype=np.float64).reshape(3) - pts_mean) @ R_z_inv.T
@@ -428,7 +428,7 @@ class Hunyuan3DCompletionBackend:
                     box_center_rot[ax] += 0.5 * away_dir * deficit
 
         local_pts = pts_rot - box_center_rot[None, :]
-        # Mirror across X and Y symmetry planes around completed center to synthesize occluded back
+        # 围绕补全中心跨 X 与 Y 对称面镜像，以合成被遮挡的背面点云
         pts_mx = local_pts.copy()
         pts_mx[:, 0] *= -1.0
         pts_my = local_pts.copy()
@@ -439,7 +439,7 @@ class Hunyuan3DCompletionBackend:
         completed_pts = np.vstack([local_pts, pts_mx, pts_my, pts_mxy])
         completed_cols = np.vstack([cols, cols, cols, cols])
 
-        # Outward normals from local origin (object center)
+        # 从局部原点（物体中心）出发的外向法线
         norms = np.linalg.norm(completed_pts, axis=1, keepdims=True)
         outward_nrm = np.divide(completed_pts, np.maximum(norms, 1e-6))
 
@@ -454,7 +454,7 @@ class Hunyuan3DCompletionBackend:
             smooth_iters=2,
         )
         if raw_mesh.num_faces == 0:
-            # Deterministic watertight cuboid envelope fallback for extremely sparse inputs
+            # 针对极稀疏输入的确定性水密长方体包络回退方案
             hx, hy, hz = 0.5 * target_span
             box_v = np.array(
                 [
@@ -482,7 +482,7 @@ class Hunyuan3DCompletionBackend:
             weld_tol_m=1e-4,
             min_component_triangles=4,
         )
-        # Re-center canonical mesh cleanly around its bounding center
+        # 围绕包围盒中心重新精确居中规范网格
         if cleaned_mesh.num_vertices > 0:
             c_mid = 0.5 * (cleaned_mesh.vertices.min(axis=0) + cleaned_mesh.vertices.max(axis=0))
             cleaned_mesh = TriangleMesh(
@@ -518,7 +518,7 @@ class Hunyuan3DCompletionBackend:
         image_path: str | Path | None = None,
         work_dir: str | Path | None = None,
     ) -> CompletionResult:
-        """Run serialized offline completion (external CLI or CPU symmetry fallback)."""
+        """运行串行离线补全（外部 CLI 或纯 CPU 对称回退）。"""
         self.call_count += 1
         if self.mode == "cpu_fallback":
             return self._cpu_complete(
@@ -587,7 +587,7 @@ class GravityLockedAlignmentResult:
     translation_xyz: tuple[float, float, float]
     yaw_rad: float
     scale_xyz: tuple[float, float, float]
-    T_world_canonical: np.ndarray  # rigid SE(3) with roll=0, pitch=0
+    T_world_canonical: np.ndarray  # 刚体 SE(3) 变换，满足 roll=0, pitch=0
     initial_loss: float
     final_loss: float
     initial_surface_rmse_m: float
@@ -603,7 +603,7 @@ class GravityLockedAlignmentResult:
 
 @dataclass(frozen=True)
 class AlignmentCameraView:
-    """Registered optical-axis depth in metres, pinhole intrinsics and camera-to-world pose."""
+    """已配准的光学轴深度（米）、针孔内参以及相机到世界坐标系的位姿。"""
 
     depth_m: np.ndarray
     intrinsics: tuple[float, float, float, float]
@@ -627,7 +627,7 @@ class AlignmentCameraView:
 
 
 def _projected_jacobian(local, normals, rotation, scale):
-    """World-normal projection of d(t + Rz diag(scale) x)/d(t, yaw, log(scale))."""
+    """d(t + Rz diag(scale) x)/d(t, yaw, log(scale)) 在世界法线方向上的投影。"""
     scaled = local * scale
     rotated = scaled @ rotation.T
     yaw = -normals[:, 0] * rotated[:, 1] + normals[:, 1] * rotated[:, 0]
@@ -635,7 +635,7 @@ def _projected_jacobian(local, normals, rotation, scale):
 
 
 def _nearest_scaled_samples(tree, canonical, queries, scale):
-    """Use canonical k-NN lower bounds to certify the world-metric nearest sample."""
+    """利用规范坐标系 k-NN 下界来确证世界度量空间下的最近采样点。"""
     count = len(canonical)
     ids = np.arange(len(queries))
     nearest = np.empty(len(queries), dtype=int)
@@ -653,7 +653,7 @@ def _nearest_scaled_samples(tree, canonical, queries, scale):
             rows = np.arange(len(chunk))
             nearest[chunk] = candidates[rows, best]
             distances[chunk] = np.sqrt(squared[rows, best])
-            # Every unvisited sample is at least this far away after scaling.
+            # 所有未访问采样点在缩放后的距离至少不小于该下界。
             if k < count:
                 pending.append(chunk[distances[chunk] > np.min(scale) * radii[:, -1]])
         if not pending:
@@ -682,7 +682,7 @@ class _AlignmentRays:
         for origin in np.unique(self.origins, axis=0):
             ids = np.flatnonzero(np.all(self.origins == origin, axis=1))
             tree = cKDTree(self.directions[ids])
-            # A sparse scan observes only the angular support of its actual beams.
+            # 稀疏扫描仅能观测到其实际光束覆盖的角度支撑域。
             widths = np.full(len(ids), 1e-6)
             if len(ids) > 1:
                 widths = np.maximum(widths, tree.query(self.directions[ids], k=2)[0][:, 1] * .75)
@@ -705,7 +705,7 @@ class _AlignmentRays:
         depths = np.zeros(len(origins))
         if not len(origins):
             return depths, np.empty((0, 3)), np.empty(0, dtype=int), np.empty(0, dtype=int)
-        # The inverse-transformed ray retains the original world-distance parameter.
+        # 逆变换后的射线仍保持原始世界距离参数化尺度。
         hit, first_t, faces = query.first_hit_faces(origins, directions, self.lower, self.upper)
         inside = query.contains(origins + self.lower[:, None] * directions)
         depths[inside] = self.upper[inside] - self.lower[inside]
@@ -727,7 +727,7 @@ class _AlignmentEvaluation:
 
 
 class GravityLockedSurfaceAligner:
-    """Gravity-Z-locked 4-DoF (tx, ty, tz, yaw) + 3-scale (sx, sy, sz) surface & free-space aligner."""
+    """重力 Z 轴锁定的 4 自由度 (tx, ty, tz, yaw) + 3 轴缩放 (sx, sy, sz) 表面与自由空间对齐器。"""
 
     def __init__(
         self,
@@ -841,7 +841,7 @@ class GravityLockedSurfaceAligner:
                 plane_j = _projected_jacobian(samples[ids], normal, rotation, scale) / sigma
                 geometric_rows.append(len(residuals))
                 add(np.einsum("ij,ij->i", delta, normal) / sigma, plane_j, weight)
-                # Coarse ICP keeps tangential capture. The fine solve uses the plane metric.
+                # 粗配准 ICP 保留切向捕获能力，精配准阶段仅使用点到面度量。
                 if coarse:
                     for axis in np.eye(3):
                         ji = _projected_jacobian(samples[ids], np.broadcast_to(axis, delta.shape), rotation, scale)
@@ -868,7 +868,7 @@ class GravityLockedSurfaceAligner:
                 if len(ray_ids):
                     n = (face_normals[face_ids] / scale) @ rotation.T
                     denom = np.einsum("ij,ij->i", n, rays.directions[ray_ids])
-                    # Implicit ray/plane intersection: dt/dx = n.J / (n.d).
+                    # 隐式射线/平面求交导数：dt/dx = n.J / (n.d)。
                     ray_j[ray_ids] = -_projected_jacobian(local_hits, n, rotation, scale) / denom[:, None]
                 geometric_rows.append(len(residuals))
                 add(depths / self.depth_sigma_m, ray_j / self.depth_sigma_m,
@@ -881,7 +881,7 @@ class GravityLockedSurfaceAligner:
             loss = float(w @ np.where(magnitude <= 1., .5 * r**2, magnitude - .5))
             h = j.T @ (irls[:, None] * j)
             g = j.T @ (irls * r)
-            # Determine observability from measurement geometry, before adding the scale prior.
+            # 在加入尺度先验前，先由观测几何确定各方向的可观测性。
             observed_h = np.zeros((7, 7))
             for index in geometric_rows:
                 row_weights = weights[index] / np.maximum(1., np.abs(residuals[index]))
@@ -948,7 +948,7 @@ class GravityLockedSurfaceAligner:
             angle = wrap_angle(yaw + offset)
             local_q = measured @ _rot_z(angle)
             span = np.ptp(local_q, axis=0)
-            # A single face supplies no thickness measurement on its normal axis.
+            # 单个观测面无法提供沿其法向轴方向的厚度测量。
             scale = np.divide(span, canonical_span, out=np.ones(3),
                               where=(canonical_span > 1e-9) & (span > self.surface_sigma_m))
             seed = screen(angle, scale, local_q)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI for offline causal connected-mesh derivation, PBR/COLMAP export, and 3D evaluation."""
+"""用于离线因果连通网格推导、PBR/COLMAP 导出及 3D 几何评测的轻量 CLI 入口。"""
 
 from __future__ import annotations
 

@@ -1,16 +1,15 @@
-"""Pure-CPU offline 3D geometric reconstruction evaluator.
+"""纯 CPU 离线三维几何重建评测器。
 
-Computes strict reference-truth geometry metrics against a held-out ground-truth
-triangle mesh (e.g. exported from native USD) and measured free-space rays,
-without ever exposing ground-truth geometry to reconstruction or alignment:
+针对留出（held-out）真值三角网格（例如从原生 USD 导出）及实测自由空间射线，
+计算严格的参考真值几何指标，全程绝不向重建或对齐流程暴露任何真值几何：
 
-1. Deterministic 3D Voxel IoU (both surface voxel IoU and shell-filled solid IoU)
-   on a shared origin-locked integer lattice (zero coordinate bias).
-2. Bidirectional area-weighted Chamfer Distance (Accuracy / Completeness /
-   Symmetric L1 & L2-RMS) and F-score@tau.
-3. Free-Space Intrusion Rate via exact vectorized Moller-Trumbore ray-triangle
-   intersection against observed camera/LiDAR rays (excluding endpoint margin).
-4. Serialized storage footprint, element/byte compression ratio, and stage timings.
+1. 在共享且原点锁定的整数晶格上计算确定性 3D 体素 IoU（包括表面体素 IoU
+   与壳体填充实体体素 IoU，零坐标偏移误差）。
+2. 计算双向按面积加权的倒角距离（Accuracy / Completeness / 对称 L1 与 L2-RMS）
+   以及 F-score@tau。
+3. 通过精确向量化 Moller-Trumbore 射线-三角形求交，针对观测相机/LiDAR 射线
+   （排除端点余量）计算自由空间侵入率（Free-Space Intrusion Rate）。
+4. 统计序列化存储占用、元素/字节压缩比以及各阶段耗时。
 """
 
 from __future__ import annotations
@@ -32,7 +31,7 @@ from .object_mesh_memory import TriangleMesh
 
 @dataclass(frozen=True)
 class FreeSpaceRay:
-    """Observed camera/LiDAR ray segment in world frame."""
+    """世界坐标系下的观测相机/LiDAR 射线段。"""
 
     origin_world: tuple[float, float, float]
     hit_world: tuple[float, float, float]
@@ -180,7 +179,7 @@ def sample_mesh_surface_uniform(
     *,
     seed: int = 0,
 ) -> np.ndarray:
-    """Sample points uniformly by triangle area using Osada barycentric sampling."""
+    """使用 Osada 重心采样法按三角形面积均匀采样点。"""
     n_samples = int(num_samples)
     if n_samples <= 0:
         raise ValueError("num_samples must be positive")
@@ -213,7 +212,7 @@ def sample_mesh_surface_uniform(
 
 
 def _closed_components(v: np.ndarray, f: np.ndarray) -> list[np.ndarray]:
-    """Edge-connected face groups with balanced oriented incidence."""
+    """按边连通且有向关联平衡的面片分组。"""
     _, welded = np.unique(v, axis=0, return_inverse=True)
     welded = welded.reshape(-1)
     parent = list(range(len(f)))
@@ -244,8 +243,8 @@ def _closed_components(v: np.ndarray, f: np.ndarray) -> list[np.ndarray]:
         _, inverse, counts = np.unique(np.sort(faces, axis=1), axis=0,
                                        return_inverse=True, return_counts=True)
         if np.all(counts % 2 == 0):
-            # An exactly doubled, oppositely wound open skin can balance every
-            # edge. Reject the zero-thickness skin, but keep duplicated solids.
+            # 完全重合且绕序相反的开放双层薄皮也会使每条边达到平衡；
+            # 剔除此类零厚度薄皮，但保留真正重合的实体。
             parity = ((faces[:, 0] > faces[:, 1]).astype(int)
                       + (faces[:, 0] > faces[:, 2]) + (faces[:, 1] > faces[:, 2])) % 2
             if np.all(np.bincount(inverse.reshape(-1), weights=1 - 2 * parity) == 0):
@@ -260,7 +259,7 @@ def _closed_components(v: np.ndarray, f: np.ndarray) -> list[np.ndarray]:
 
 
 def _inside_shell(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
-    """Integer winding by oriented solid angle, also valid for shared interfaces."""
+    """基于有向立体角的整数绕数判定，同样适用于共享界面。"""
     inside = np.zeros(len(points), dtype=bool)
     lower = triangles.min(axis=(0, 1))
     upper = triangles.max(axis=(0, 1))
@@ -278,7 +277,7 @@ def _inside_shell(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
 
 
 def _shell_forest(v, shells):
-    """Immediate enclosing shell. Intersecting solids retain independent roots."""
+    """查找直接外包封闭壳体；相交实体各自保留独立根节点。"""
     vertices = [v[np.unique(shell)] for shell in shells]
     bounds = [(pts.min(axis=0), pts.max(axis=0)) for pts in vertices]
     queries = {}
@@ -297,8 +296,7 @@ def _shell_forest(v, shells):
         enclosing = [j for j, (outer_lo, outer_hi) in enumerate(bounds)
                      if np.all(lo > outer_lo) and np.all(hi < outer_hi)]
         enclosing.sort(key=lambda j: np.prod(bounds[j][1] - bounds[j][0]))
-        # A concave outer shell may cut across a face even if it contains all
-        # the inner vertices. Check intersections in both edge/triangle orders.
+        # 凹形外壳即便包含内壳全部顶点，仍可能横穿某个面片；需双向检查边-面交点。
         parent = next((j for j in enclosing if _inside_shell(vertices[i], v[shells[j]]).all()
                        and not edges_hit(i, j) and not edges_hit(j, i)), None)
         parents.append(parent)
@@ -306,7 +304,7 @@ def _shell_forest(v, shells):
 
 
 def _distance_sq_to_triangles(points, triangles):
-    """Exact D(point,triangle)^2 for every source point / target face pair."""
+    """计算每个源点到目标三角形面片对的精确平方距离 D(point, triangle)^2。"""
     diff = points[:, None] - triangles[None, :, 0]
     ab = triangles[:, 1] - triangles[:, 0]
     ac = triangles[:, 2] - triangles[:, 0]
@@ -326,7 +324,7 @@ def _distance_sq_to_triangles(points, triangles):
 
 
 class TriangleQuery:
-    """Reusable local-frame triangle BVH. Ray parameters preserve direction scale."""
+    """可复用的局部坐标系三角形 BVH；射线参数保留输入方向向量尺度。"""
 
     def __init__(self, vertices, faces):
         self.vertices, self.faces, self.original_ids = _validated_faces(vertices, faces)
@@ -419,7 +417,7 @@ class TriangleQuery:
                 depths = np.where(ok, t, np.inf)
                 nearest = depths.min(axis=1)
                 hit = np.isfinite(nearest)
-                # Resolve identical depths by original face ID across leaves.
+                # 跨叶节点深度相同时，按原始面片 ID 确定性地打破平局。
                 chosen = np.min(np.where(depths == nearest[:, None], self.original_ids[faces],
                                          np.iinfo(np.int64).max), axis=1)
                 hit &= (nearest < best[chunk]) | (indices[chunk] < 0) | (chosen < indices[chunk])
@@ -432,7 +430,7 @@ class TriangleQuery:
 
 
 def raycast_triangles_moller_trumbore(origins, directions, vertices, faces, *, min_t=0.05, max_t=20.0):
-    """Return metric first-hit distances, normalizing input ray directions."""
+    """归一化输入射线方向后，返回米制单位的首击距离。"""
     directions = np.asarray(directions, dtype=float).reshape(-1, 3)
     lengths = np.linalg.norm(directions, axis=1, keepdims=True)
     return TriangleQuery(vertices, faces).first_hit(origins, directions / np.where(lengths, lengths, 1),
@@ -440,14 +438,14 @@ def raycast_triangles_moller_trumbore(origins, directions, vertices, faces, *, m
 
 
 def _triangle_voxels(triangle):
-    """Scan strips on the dominant projection; test closed voxel boxes by SAT."""
+    """沿主投影轴扫描条带，并通过分离轴定理（SAT）检测闭合体素盒。"""
     origin = np.floor(triangle.min(axis=0)).astype(np.int64)
     tri = triangle - origin
     edges = np.roll(tri, -1, axis=0) - tri
     normal = np.cross(edges[0], edges[1])
     z = int(np.argmax(np.abs(normal)))
     x, y = (z + 1) % 3, (z + 2) % 3
-    # Pad only for roundoff at shared grid boundaries (both touching cells count).
+    # 仅针对共享网格边界处的舍入误差做微小扩边（接触边界的两侧单元均计入）。
     tol = 32 * np.finfo(float).eps * max(1., np.max(np.abs(triangle)))
     axes = np.vstack((np.eye(3), normal, np.cross(edges[:, None], np.eye(3)).reshape(-1, 3)))
     dots = tri @ axes.T
@@ -457,7 +455,7 @@ def _triangle_voxels(triangle):
                      int(np.floor(tri[:, x].max() + tol)) + 1)
     ymin, ymax = np.full(len(rows), np.inf), np.full(len(rows), -np.inf)
     for a, b in zip(tri, np.roll(tri, -1, axis=0)):
-        # Clip each edge against every unit-width projected strip.
+        # 将每条边裁剪到每个单位宽度的投影条带内。
         if a[x] > b[x]:
             a, b = b, a
         active = (rows <= b[x] + tol) & (rows + 1 >= a[x] - tol)
@@ -484,7 +482,7 @@ def _triangle_voxels(triangle):
     cells = np.empty((lengths.sum(), 3), dtype=np.int64)
     cells[:, x], cells[:, y] = np.repeat(xx, lengths), np.repeat(yy, lengths)
     cells[:, z] = np.arange(len(cells)) + np.repeat(z0 - np.cumsum(lengths) + lengths, lengths)
-    # Limit the temporary axis-projection matrix on large floors.
+    # 分块限制大型地板网格上临时轴投影矩阵的内存峰值。
     for start in range(0, len(cells), 8192):
         chunk = cells[start:start + 8192]
         projection = np.einsum("ij,kj->ik", chunk + .5, axes)
@@ -517,12 +515,11 @@ def _voxelize_mesh(vertices, faces, voxel_size_m):
         lo, hi = keys.min(axis=0) - 1, keys.max(axis=0) + 1
         occupied = np.zeros(hi - lo + 1, dtype=bool)
         occupied[tuple((keys - lo).T)] = True
-        # The one-cell exterior border is free; scipy's default is 6-connected.
+        # 留出单格外部边界保持空闲；scipy 默认按 6 邻接连通域标记。
         regions, count = label(binary_fill_holes(occupied) & ~occupied)
         if count == 0:
             continue
-        # A sub-voxel gap can close under conservative rasterization. Check
-        # one continuous-space witness per disconnected pocket before filling.
+        # 保守光栅化可能封堵亚体素级缝隙；填充前为每个不连通空腔校验一个连续空间见证点。
         cells = np.argwhere(regions)
         region_ids = regions[tuple(cells.T)]
         _, first = np.unique(region_ids, return_index=True)
@@ -552,7 +549,7 @@ def compute_voxel_iou(
     *,
     voxel_size_m: float = 0.05,
 ) -> VoxelIoUMetrics:
-    """Compute surface and solid 3D Voxel IoU on an identical origin-locked lattice."""
+    """在相同的原点锁定整数晶格上计算表面体素与实体体素 3D IoU。"""
     vm = float(voxel_size_m)
     if not math.isfinite(vm) or vm <= 0.0:
         raise ValueError("voxel_size_m must be finite and positive")
@@ -593,7 +590,7 @@ def compute_chamfer_metrics(
     tau_m: float = 0.05,
     seed: int = 0,
 ) -> ChamferMetrics:
-    """Compute bidirectional area-weighted Chamfer distance and F-score@tau."""
+    """计算双向按面积加权的倒角距离与 F-score@tau。"""
     tau = float(tau_m)
     if not math.isfinite(tau) or tau <= 0.0:
         raise ValueError("tau_m must be finite and positive")
@@ -658,7 +655,7 @@ def compute_free_space_intrusion(
     pred_faces: np.ndarray,
     rays: Sequence[FreeSpaceRay],
 ) -> FreeSpaceIntrusionMetrics:
-    """Measure how often and how deeply predicted mesh intrudes observed free-space rays."""
+    """度量预测网格侵入观测自由空间射线的频率与深度。"""
     n_rays = len(rays)
     origins: list[np.ndarray] = []
     dirs: list[np.ndarray] = []
@@ -709,7 +706,7 @@ def compute_free_space_intrusion(
 
 
 class OfflineReconEvaluator:
-    """Reference-truth offline evaluator for 3D mesh reconstruction and asset export."""
+    """面向 3D 网格重建与资产导出的参考真值离线评测器。"""
 
     def __init__(
         self,
@@ -766,7 +763,7 @@ class OfflineReconEvaluator:
 
         inferred_bytes = int(pv_clean.nbytes + pf_clean.nbytes + np.asarray(pc).nbytes)
         actual_bytes = inferred_bytes if storage_bytes is None else int(storage_bytes)
-        # Raw RGB-XYZ point cloud baseline: 3 float64 coords + 3 uint8 RGB = 27 bytes/point
+        # 原始 RGB-XYZ 点云基线：3 个 float64 坐标 + 3 个 uint8 RGB = 27 字节/点
         raw_pts = max(0, int(raw_points_count))
         raw_bytes = raw_pts * 27
         elem_ratio = round(raw_pts / len(pv_clean), 3) if raw_pts and len(pv_clean) else None

@@ -1,4 +1,4 @@
-"""PBR asset bundle export (OBJ/MTL/textures/USDA), COLMAP export, and 2DGS/PGSR runner."""
+"""PBR 资产包导出（OBJ/MTL/纹理/USDA）、COLMAP 导出及 2DGS/PGSR 运行封装。"""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _publish_bundle(manifest_name):
 
 
 def _unwrap_face_corners(mesh, normals):
-    """Give each triangle a separate padded chart, preserving each original corner normal."""
+    """为每个三角形分配带边距的独立 UV 图块，同时保留各角点原始法线。"""
     corners = mesh.faces.reshape(-1)
     count = mesh.num_faces
     grid = math.ceil(math.sqrt(count))
@@ -83,7 +83,7 @@ def _rasterize_albedo_texture(
     *,
     size: int = 64,
 ) -> np.ndarray:
-    """Bake vertex colors onto a UV albedo image using barycentric triangle rasterization."""
+    """使用重心坐标三角形光栅化将顶点颜色烘焙到 UV 反照率贴图上。"""
     c = np.asarray(colors_rgb, dtype=np.uint8).reshape(-1, 3)
     fill = np.median(c, axis=0).astype(np.uint8) if len(c) > 0 else np.array([165, 165, 165], dtype=np.uint8)
     img = np.tile(fill, (size, size, 1))
@@ -121,7 +121,7 @@ def _write_entity_usda(
     roughness_scalar: float,
     metallic_scalar: float,
 ) -> None:
-    """Emit a lightweight, valid Z-up `.usda` mesh + UsdPreviewSurface with relative texture paths."""
+    """生成轻量、合法的 Z 轴朝上 `.usda` 网格及使用相对纹理路径的 UsdPreviewSurface。"""
     v = np.asarray(mesh.vertices, dtype=np.float64).reshape(-1, 3)
     f = np.asarray(mesh.faces, dtype=np.int32).reshape(-1, 3)
     pts_str = ", ".join(f"({p[0]:.5f}, {p[1]:.5f}, {p[2]:.5f})" for p in v)
@@ -235,7 +235,7 @@ def export_pbr_asset_bundle(
     default_roughness: float = 0.78,
     default_metallic: float = 0.0,
 ) -> Path:
-    """Export relative-path PBR asset bundle (OBJ+MTL+textures+USDA) for Blender/UE5/Isaac Sim."""
+    """导出面向 Blender/UE5/Isaac Sim 的相对路径 PBR 资产包（OBJ+MTL+纹理+USDA）。"""
     from PIL import Image
 
     root = Path(output_dir)
@@ -377,13 +377,13 @@ def export_colmap_dataset(
     require_causal_occluder: bool = False,
     depth_occlusion_tol_m: float = 0.15,
 ) -> dict[str, Any]:
-    """Export strictly causal-prefix camera poses, intrinsics & 3D points to COLMAP text format.
+    """严格按因果前缀导出相机位姿、内参及 3D 点云至 COLMAP 文本格式。
 
-    COLMAP convention strictly enforced:
+    严格遵循 COLMAP 坐标系约定：
     - ``T_world_cam = T_world_obs @ T_body_cam_optical``
-    - ``T_cam_world = inv(T_world_cam)`` (``p_cam = R_cw @ p_world + t_cw``)
-    - ``qvec = [qw, qx, qy, qz]`` representing ``R_cw`` such that
-      ``quaternion_matrix(*qvec) == R_cw`` and camera world origin is ``-R_cw.T @ t_cw``.
+    - ``T_cam_world = inv(T_world_cam)``（即 ``p_cam = R_cw @ p_world + t_cw``）
+    - ``qvec = [qw, qx, qy, qz]`` 表示 ``R_cw``，满足
+      ``quaternion_matrix(*qvec) == R_cw`` 且相机世界原点为 ``-R_cw.T @ t_cw``。
     """
     from PIL import Image
 
@@ -430,7 +430,7 @@ def export_colmap_dataset(
         used_rev = revision["pose_revision"]
         obs_revs[oid] = int(used_rev)
 
-        # Require usable RGB image (and flat collision-free filename without '/')
+        # 要求存在可用的 RGB 图像（以及不含 '/' 的扁平无冲突文件名）
         rgb_ref = row.get("rgb_ref")
         if not rgb_ref or not str(rgb_ref).strip():
             skipped_no_rgb.append(oid)
@@ -458,7 +458,7 @@ def export_colmap_dataset(
             missing_images.append(oid)
             continue
         else:
-            # Reference-only exports also support ledgers whose RGB is on another host.
+            # 仅引用导出模式也支持 RGB 图像位于另一台主机的账本。
             unverified_image_sizes.append(oid)
             w_px, h_px = int(meta.get("width", width)), int(meta.get("height", height))
         Km, T_bc = resolve_camera_calibration(
@@ -504,7 +504,7 @@ def export_colmap_dataset(
             }
         )
 
-        # Optional 3D points backprojected from causal depth PNG
+        # 可选：从因果深度 PNG 反投影生成 3D 点云
         dref = row.get("depth_16bit_png_ref")
         if dref:
             dpath = Path(str(dref))
@@ -552,11 +552,11 @@ def export_colmap_dataset(
         if len(ext_pts) > 0:
             pts3d_xyz.append(ext_pts)
 
-    # Deduplicate / cap sparse 3D points and synthesize visibility-checked 2D-3D tracks
+    # 对稀疏 3D 点进行去重/上限裁剪，并合成经过可见性校验的 2D-3D 轨迹
     if pts3d_xyz and max_points3d:
         all_pts = np.vstack(pts3d_xyz)
         if len(all_pts) > max_points3d:
-            # One midpoint per equal-population stratum across the full observation stream.
+            # 在完整观测流上按等数量分层各取一个中点。
             indices = ((np.arange(max_points3d) * 2 + 1) * len(all_pts)) // (2 * max_points3d)
             all_pts = all_pts[indices]
     else:
@@ -621,7 +621,7 @@ def export_colmap_dataset(
             if len(cand_indices) == 0:
                 continue
 
-            # 1. Depth-map occlusion check when causal depth frame is available
+            # 1. 当因果深度帧可用时，执行深度图遮挡校验
             dmap = obs_depth_maps.get(iid)
             if dmap is not None:
                 dh, dw = dmap.shape[:2]
@@ -635,7 +635,7 @@ def export_colmap_dataset(
                 if len(cand_indices) == 0:
                     continue
 
-            # 2. Geometric mesh raycast occlusion check when occlusion_mesh is provided
+            # 2. 当提供 occlusion_mesh 时，执行几何网格光线投射遮挡校验
             if occluder is not None:
                 cam_o = rec["cam_origin_world"]
                 deltas = all_pts[cand_indices] - cam_o[None, :]
@@ -654,7 +654,7 @@ def export_colmap_dataset(
                     if len(cand_indices) == 0:
                         continue
 
-            # 3. Per-pixel Z-buffer deduplication to prevent background bleed-through
+            # 3. 逐像素 Z-buffer 去重，防止背景点穿透前景表面
             pixel_min_z: dict[tuple[int, int], float] = {}
             pix_keys: list[tuple[int, int]] = []
             for pt_idx in cand_indices.tolist():
@@ -726,7 +726,7 @@ def export_colmap_dataset(
 
 
 class TwoDGSComparisonRunner:
-    """Offline serial 2DGS / PGSR runner & mesh-vs-GS comparison wrapper."""
+    """离线串行 2DGS / PGSR 运行器及网格-高斯重建对比封装。"""
 
     def __init__(
         self,

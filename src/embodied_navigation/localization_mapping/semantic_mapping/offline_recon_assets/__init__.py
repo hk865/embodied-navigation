@@ -1,12 +1,11 @@
-"""Pure-CPU offline 3D connected-mesh derivation, completion, PBR/COLMAP export, and 2DGS comparison.
+"""纯 CPU 离线 3D 连通网格推导、补全对齐、PBR/COLMAP 导出与 2DGS 对比模块。
 
-Strict offline bypass layer:
-- Never modifies online SLAM or agent hot paths.
-- Reads causal prefix snapshots ``(as_of_ns, pose_revision)`` from
-  ``CausalMemoryLedger`` + ``HybridSceneStore`` with zero future leakage.
-- Enforces single-GPU serial execution budgets (<= 14 GB for Hunyuan3D,
-  <= 16 GB for 2DGS/PGSR) while providing deterministic pure-CPU fallbacks
-  for tests without GPU or external weights.
+严格的离线旁路层：
+- 绝不修改在线 SLAM 或智能体热路径。
+- 从 ``CausalMemoryLedger`` + ``HybridSceneStore`` 读取因果前缀快照
+  ``(as_of_ns, pose_revision)``，保证零未来信息泄漏。
+- 强制单 GPU 串行执行预算（Hunyuan3D <= 14 GB，2DGS/PGSR <= 16 GB），
+  同时为无 GPU 或无外部权重的测试环境提供确定性纯 CPU 回退实现。
 """
 
 from __future__ import annotations

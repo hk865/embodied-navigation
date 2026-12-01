@@ -1,4 +1,4 @@
-"""Connected mesh cleanup, normal orientation, OBJ/MTL export, and causal memory derivation."""
+"""连通网格清理、法线定向、OBJ/MTL 导出及因果记忆推导。"""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ class MeshCleanStats:
 
 
 def compute_vertex_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Compute area-weighted per-vertex unit normals."""
+    """计算按三角形面积加权的逐顶点单位法线。"""
     v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     f = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
     if len(v) == 0:
@@ -85,7 +85,7 @@ def clean_and_orient_mesh(
     reference_normal: Sequence[float] | None = None,
     camera_origins: Sequence[Sequence[float]] = (),
 ) -> tuple[TriangleMesh, np.ndarray, MeshCleanStats]:
-    """Weld duplicate vertices, prune degenerate/isolated noise, and orient normals consistently."""
+    """焊接重复顶点、剔除退化及孤立噪声面片，并保持法线绕序一致。"""
     v_raw = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     f_raw = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
     raw_v_cnt = int(len(v_raw))
@@ -107,7 +107,7 @@ def clean_and_orient_mesh(
             MeshCleanStats(raw_v_cnt, raw_f_cnt, 0, 0, 0, 0, 0, 0, 0, 0),
         )
 
-    # Filter out-of-range face indices first
+    # 首先过滤越界的面片顶点索引
     in_bounds = (
         (f_raw[:, 0] >= 0)
         & (f_raw[:, 1] >= 0)
@@ -129,7 +129,7 @@ def clean_and_orient_mesh(
             MeshCleanStats(raw_v_cnt, raw_f_cnt, raw_v_cnt, raw_f_cnt, 0, 0, 0, 0, 0, 0),
         )
 
-    # 1. Vertex welding (grid quantization + symmetric centroid/color averaging)
+    # 1. 顶点焊接（网格量化 + 对称质心与颜色求均值）
     tol = max(1e-7, float(weld_tol_m))
     keys = np.round(v_raw / tol).astype(np.int64)
     _, unique_first, inv_idx = np.unique(keys, axis=0, return_index=True, return_inverse=True)
@@ -143,7 +143,7 @@ def clean_and_orient_mesh(
     c_w = np.clip(np.round(c_sum / counts[:, None]), 0.0, 255.0).astype(np.uint8)
     f_w = inv_idx[f_work].astype(np.int32)
 
-    # 2. Remove degenerate & duplicate faces
+    # 2. 移除退化面片与重复面片
     non_degen_idx = (f_w[:, 0] != f_w[:, 1]) & (f_w[:, 1] != f_w[:, 2]) & (f_w[:, 2] != f_w[:, 0])
     f_nd = f_w[non_degen_idx]
     if len(f_nd) > 0:
@@ -175,7 +175,7 @@ def clean_and_orient_mesh(
             MeshCleanStats(raw_v_cnt, raw_f_cnt, n_welded, removed_degen, removed_dup, 0, 0, 0, 0, 0),
         )
 
-    # 3. Connected-component clustering via shared vertices (Union-Find)
+    # 3. 基于共享顶点的连通分量聚类（并查集）
     n_f = len(f_clean)
     parent = list(range(n_f))
 
@@ -231,13 +231,13 @@ def clean_and_orient_mesh(
     kept_faces_idx.sort()
     f_kept = f_clean[kept_faces_idx].copy()
 
-    # 4. Compact unused vertices
+    # 4. 压缩移除未使用的孤立顶点
     used_verts, remap_inv = np.unique(f_kept.reshape(-1), return_inverse=True)
     v_final = v_w[used_verts].copy()
     c_final = c_w[used_verts].copy()
     f_final = remap_inv.reshape(-1, 3).astype(np.int32)
 
-    # 5. Consistent winding & outward/camera-facing normal orientation
+    # 5. 一致性绕序传播与外向/朝向相机的法线定向
     flipped_count = 0
     if reference_normal is not None:
         ref_n = np.asarray(reference_normal, dtype=np.float64).reshape(3)
@@ -276,7 +276,7 @@ def clean_and_orient_mesh(
             visited[seed_fi] = True
             q = deque([seed_fi])
             sheet: list[int] = [seed_fi]
-            # Track flips from consistent propagation relative to seed
+            # 从种子面片出发跟踪一致性绕序传播产生的翻转
             while q:
                 cur = q.popleft()
                 ci0, ci1, ci2 = int(f_final[cur, 0]), int(f_final[cur, 1]), int(f_final[cur, 2])
@@ -290,14 +290,14 @@ def clean_and_orient_mesh(
                     if visited[nb_fi]:
                         continue
                     visited[nb_fi] = True
-                    # Consistent manifold winding requires opposite traversal directions
+                    # 一致的流形绕序要求相邻面在共享边上遍历方向相反
                     if nb_dir == cur_dir:
                         f_final[nb_fi] = f_final[nb_fi][[0, 2, 1]]
                         flipped_count += 1
                     q.append(nb_fi)
                     sheet.append(nb_fi)
 
-            # Determine sheet global sign: signed volume if closed, else view/centroid
+            # 确定片区全局符号：封闭壳体依据有向体积，开放曲面依据视角或质心方向
             s_arr = np.asarray(sheet, dtype=np.int64)
             s_edges_open = False
             for fi in sheet:
@@ -378,7 +378,7 @@ def write_obj_and_mtl(
     roughness_scalar: float = 0.75,
     metallic_scalar: float = 0.0,
 ) -> tuple[Path, Path]:
-    """Write standard Wavefront ``.obj`` + companion ``.mtl`` with strictly relative refs."""
+    """写出严格使用相对路径引用的标准 Wavefront ``.obj`` 及配套 ``.mtl`` 文件。"""
     out_obj = Path(obj_path)
     out_obj.parent.mkdir(parents=True, exist_ok=True)
     mtl_name = mtl_filename or f"{out_obj.stem}.mtl"
@@ -446,10 +446,10 @@ def write_obj_and_mtl(
 
 @dataclass
 class DerivedMeshEntity:
-    """Single provenance-bound derived mesh anchored to an observation/submap."""
+    """绑定溯源信息并锚定至单个观测/子图的推导网格实体。"""
 
     entity_id: str
-    entity_kind: str  # plane_floor | plane_wall | plane_ceiling | object
+    entity_kind: str  # 取值：plane_floor | plane_wall | plane_ceiling | object
     geometric_category: str
     submap_id: str
     anchor_observation_id: str
@@ -471,10 +471,10 @@ class DerivedMeshEntity:
     source_submaps: dict[str, str] = field(default_factory=dict)
     source_revisions: dict[str, int] = field(default_factory=dict)
     baked_poses: dict[str, np.ndarray] = field(default_factory=dict)
-    # Immutable submap-local parts allow differential rebuild after loop closure.
+    # 不可变的子图局部部件支持在回环闭合后进行差分重建。
     mesh_parts: tuple[tuple[str, TriangleMesh], ...] = ()
 
-    # External completion does not carry the input observations of its prototype.
+    # 外部补全几何不携带其原型所对应的原始输入观测。
     external_geometry_unverified: bool = False
 
     @property
@@ -509,7 +509,7 @@ class DerivedMeshEntity:
 
 
 def _assemble_parts(entity, poses):
-    """Rebuild a fused entity in its primary anchor using only contributing parts."""
+    """仅使用贡献几何部件在其主锚点坐标系下重建融合实体。"""
     to_anchor = invert(poses[entity.anchor_observation_id])
     vertices, faces, colors = [], [], []
     offset = 0
@@ -529,14 +529,14 @@ def _assemble_parts(entity, poses):
 
 
 def _combine_submap_objects(entities, poses, cfg):
-    """Group connected B3 submap fragments while retaining their local triangles."""
+    """合并相互连通的 B3 子图片段，同时保留各自的局部三角面片部件。"""
     objects = [e for e in entities if e.entity_kind == "object"]
     if len({e.submap_id for e in objects}) < 2:
         return entities
     counts = [e.mesh_anchor.num_vertices for e in objects]
     owners = np.repeat(np.arange(len(objects)), counts)
     components = cluster_foreground_objects(np.vstack([e.world_vertices() for e in objects]), cfg)
-    # A fragment may itself have disconnected triangle islands.
+    # 单个片段自身可能包含多个不连通的三角网格孤岛。
     groups = [{i} for i in range(len(objects))]
     for rows in components:
         indices = set(owners[rows])
@@ -564,10 +564,10 @@ def _combine_submap_objects(entities, poses, cfg):
 
 
 class DerivedMeshScene:
-    """Offline connected-mesh scene derived from a strict causal prefix snapshot.
+    """从严格因果前缀快照导出的离线连通网格场景。
 
-    Supports O(1)-per-entity rigid reprojection on SLAM loop closure updates
-    without re-running voxelization or Surface Nets reconstruction.
+    支持在 SLAM 回环闭合位姿更新时按实体以 O(1) 复杂度完成刚体位姿重投影，
+    无需重新体素化或重新运行 Surface Nets 重建。
     """
 
     def __init__(
@@ -620,7 +620,7 @@ class DerivedMeshScene:
         reused_prototype_id: str | None = None,
         completion_mode: str = "completed",
     ) -> DerivedMeshEntity:
-        """Store a completed/aligned world mesh back in anchor-local frame for O(1) loop refresh."""
+        """将补全/对齐后的世界坐标系网格回存至锚点局部坐标系，以支持 O(1) 回环刷新。"""
         ent = self.get_entity(entity_id)
         if ent is None:
             raise KeyError(f"unknown entity_id: {entity_id!r}")
@@ -653,7 +653,7 @@ class DerivedMeshScene:
         *,
         pose_revision: int,
     ) -> int:
-        """Apply a partial pose update. Validate and stage all meshes before publishing."""
+        """应用局部观测位姿更新；在发布前校验并暂存所有受影响的网格。"""
         revisions = {oid: int(pose_revision) for oid in updated_obs_poses}
         return self._apply_poses(updated_obs_poses, revisions, int(pose_revision))
 
@@ -710,7 +710,7 @@ class DerivedMeshScene:
         pose_revision: int | None = None,
         submap_ids: Sequence[str] | None = None,
     ) -> int:
-        """Resolve the frozen observation set under the requested pose horizon."""
+        """在请求的位姿时间地平线下解析并更新已冻结观测集合的位姿。"""
         time = self.as_of_ns if as_of_ns is None else int(as_of_ns)
         cap = self.pose_revision_cap if pose_revision is None else int(pose_revision)
         if self.as_of_ns is not None and time < self.as_of_ns:
@@ -770,7 +770,7 @@ class DerivedMeshScene:
         )
 
     def export_meshes(self, output_dir: str | Path) -> Path:
-        """Export per-entity `.ply` and `.obj`/`.mtl` plus relative manifest."""
+        """导出逐实体的 `.ply` 与 `.obj`/`.mtl` 文件以及相对路径清单。"""
         with atomic_bundle(output_dir, "derived_meshes_manifest.json") as root:
             self._write_meshes(root)
         return Path(output_dir) / "derived_meshes_manifest.json"
@@ -836,7 +836,7 @@ def _match_causal_instance_metadata(
     prefix: Mapping[str, Any],
     ledger: CausalMemoryLedger,
 ) -> tuple[str | None, tuple[str, ...], tuple[float, ...] | None]:
-    """Bind semantic label & appearance vector strictly from causal prefix instances."""
+    """严格从因果前缀实例中绑定语义标签与外观特征向量。"""
     obj_obs_set = set(obj.observation_ids) | {obj.anchor_observation_id}
     max_same_frame_dist = max(0.85, 0.75 * float(max(obj.obb_extent_lwh_m)) + 0.45)
     best_inst: dict[str, Any] | None = None
@@ -868,9 +868,8 @@ def _match_causal_instance_metadata(
 
 
 def _requires_prefix_rebuild(store, visible, poses, revisions, submaps):
-    # Disk stores lack a digest binding the measured inputs, calibration and
-    # clustering configuration to this ledger. An ID subset alone cannot prove
-    # equivalence, even when the plane fit has zero residual.
+    # 磁盘持久化存储缺乏将测量输入、标定与聚类配置绑定到当前账本的摘要校验。
+    # 即使平面拟合残差为零，仅靠 ID 子集也无法证明两者完全等价。
     if not set(store.anchor_poses_world) <= visible:
         return True
     records = chain(
@@ -888,8 +887,7 @@ def _requires_prefix_rebuild(store, visible, poses, revisions, submaps):
                 or any(store.resolved_revisions.get(oid) != revisions[oid] for oid in sources)):
             return True
         if len({submaps[oid] for oid in sources}) > 1:
-            # B3 emits submap-local primitives. A legacy fused primitive has
-            # no split geometry for a later differential update.
+            # B3 仅输出子图局部图元；历史跨子图融合图元缺少可用于后续差分更新的拆分几何。
             return True
     return store.requires_ledger_replay or any(not np.allclose(poses[oid], baked, rtol=0, atol=1e-6)
                for oid, baked in store.anchor_poses_world.items())
@@ -914,7 +912,7 @@ def derive_connected_meshes_from_memory(
     min_planar_component_triangles: int = 2,
     min_component_fraction: float = 0.0,
 ) -> DerivedMeshScene:
-    """Derive cleaned, consistently oriented connected meshes from a causal prefix snapshot."""
+    """从因果前缀快照导出经过清理且法线方向一致的连通网格场景。"""
     cfg = config or ObjectMeshConfig()
     prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
 
@@ -950,8 +948,8 @@ def derive_connected_meshes_from_memory(
         replay = (not depth_ids.issubset(store.anchor_poses_world)
                   or _requires_prefix_rebuild(store, visible_obs_ids, obs_poses, obs_revs, obs_submaps))
     elif store is not None:
-        # Older stores can already contain a single mesh fused across submaps.
-        # Recover split geometry while the ledger evidence is still available.
+        # 旧版存储可能已经包含跨子图融合的单一网格。
+        # 趁账本证据仍可用时恢复按子图拆分的几何结构。
         dependencies = chain((p.source_observation_ids for p in store.planar_patches),
                              (o.observation_ids for o in store.objects))
         replay = any(len({obs_submaps.get(oid) for oid in sources}) > 1 for sources in dependencies)
@@ -971,8 +969,7 @@ def derive_connected_meshes_from_memory(
         )
         if (store is not None and store.point_evidence is not None
                 and not any(row.get("depth_16bit_png_ref") for row in prefix["observations"])):
-            # External point-only datasets have no PNGs to reopen. Replay just
-            # their immutable local measurements at the same ledger poses.
+            # 外部纯点云数据集没有可重新打开的深度 PNG，仅按相同账本位姿重放其不可变局部测量。
             if len(set(store.anchor_submaps.values())) > 1 and any(
                 oid in visible_obs_ids and not np.allclose(store.anchor_poses_world[oid], obs_poses[oid])
                 and store.pose_revision > obs_revs[oid] for oid in store.anchor_poses_world
@@ -992,7 +989,7 @@ def derive_connected_meshes_from_memory(
 
     entities: list[DerivedMeshEntity] = []
 
-    # 1. Structural planar patches (strictly filtered to causal prefix observations)
+    # 1. 结构化平面面片（严格过滤至因果前缀观测集合）
     for patch in active_store.planar_patches:
         if patch.anchor_observation_id not in visible_obs_ids:
             continue
@@ -1036,7 +1033,7 @@ def derive_connected_meshes_from_memory(
             )
         )
 
-    # 2. Foreground object meshes + residual-only objects
+    # 2. 前景物体网格与纯残差物体
     for obj in active_store.objects:
         if obj.anchor_observation_id not in visible_obs_ids:
             continue
@@ -1051,7 +1048,7 @@ def derive_connected_meshes_from_memory(
         T_aw = invert(T_wa)
         rev_used = obs_revs[obj.anchor_observation_id]
 
-        # Camera optical centers observing this object, transformed into anchor frame
+        # 观测该物体的相机光心位置，变换至锚点局部坐标系
         used_obs = obj.observation_ids or (obj.anchor_observation_id,)
         residual = residuals_by_parent.get(obj.object_id)
         if residual is not None:

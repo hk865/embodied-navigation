@@ -1,4 +1,4 @@
-"""End-to-end pure-CPU smoke benchmark for offline causal 3D reconstruction."""
+"""用于离线因果 3D 重建的端到端纯 CPU 冒烟基准测试。"""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def _make_box_mesh(
 
 
 def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
-    """Run an end-to-end pure-CPU synthetic offline reconstruction & asset smoke benchmark."""
+    """运行端到端纯 CPU 合成离线重建与资产导出冒烟基准测试。"""
     from ..causal_memory import ImmutableObservation, InstanceObservationLink
     from ..offline_recon_eval import (
         FreeSpaceRay,
@@ -85,11 +85,11 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         T[:3, 3] = list(xyz)
         return T
 
-    # 1. Held-out GT objects (never passed to reconstruction, completion, or alignment!)
+    # 1. 留出真值（GT）物体（绝不传入重建、补全或对齐流程！）
     gt_chair_1 = _make_box_mesh((2.6, 0.0, 0.45), (0.60, 0.55, 0.90), yaw_rad=0.15, color=(150, 95, 60))
     gt_chair_2 = _make_box_mesh((2.6, 1.4, 0.45), (0.60, 0.55, 0.90), yaw_rad=0.15, color=(150, 95, 60))
 
-    # Simulate physical first-hit LiDAR/depth scans from two camera viewpoints (GT never passed to recon!)
+    # 模拟两个相机视角下的物理首击 LiDAR/深度扫描（GT 绝不传入重建！）
     def _simulate_sensor_scan(
         gt_mesh: TriangleMesh, cam_origin: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, list[FreeSpaceRay]]:
@@ -125,7 +125,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     q1, n1, rays1 = _simulate_sensor_scan(gt_chair_1, cam1_origin)
     q2, n2, rays2 = _simulate_sensor_scan(gt_chair_2, cam2_origin)
 
-    # Observed measurement priors derived strictly from partial scans q1/q2 (zero GT leakage)
+    # 严格从局部扫描 q1/q2 推导的观测测量先验（零 GT 泄漏）
     q1_span, _ = _compute_obb_xy(q1)
     q2_span, _ = _compute_obb_xy(q2)
     obs_ext_1 = (
@@ -141,7 +141,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     q1_center = q1.mean(axis=0)
     q2_center = q2.mean(axis=0)
 
-    # 2. CausalMemoryLedger with pre-loop rev=0 and post-loop rev=1
+    # 2. 包含回环前 rev=0 与回环后 rev=1 的 CausalMemoryLedger
     ledger = CausalMemoryLedger()
     ledger.publish_submap_pose("sm_A", 0, _se3((0.15, -0.08, 0.0), 0.05), published_ns=0, source="odom")
     ledger.publish_submap_pose("sm_A", 1, _se3((0.0, 0.0, 0.0), 0.0), published_ns=250, source="slam_loop")
@@ -180,7 +180,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     k2, _ = ledger.attach_appearance_embedding(
         "obs_2", "cam:2", "siglip-v1", feat_chair, produced_ns=220, crop_id="c2", source_label="chair"
     )
-    # Local centers expressed strictly in each observation's own local frame (obs_2 is at Y=1.4 -> local Y≈0.0)
+    # 局部中心坐标严格表示在各自观测的局部坐标系下（obs_2 位于 Y=1.4 -> 局部 Y≈0.0）
     ledger.attach_instance_observation(
         InstanceObservationLink(
             link_id="lnk_1",
@@ -214,7 +214,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         )
     )
 
-    # Build HybridSceneStore at rev=1 world frame + synthetic floor
+    # 在 rev=1 世界坐标系下构建 HybridSceneStore（含合成地面）
     fx_pts = np.vstack([q1, q2])
     floor_g = np.meshgrid(np.linspace(0.0, 4.0, 14), np.linspace(-1.0, 2.5, 14))
     floor_pts = np.column_stack([floor_g[0].ravel(), floor_g[1].ravel(), np.zeros(floor_g[0].size)])
@@ -237,7 +237,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         config=ObjectMeshConfig(cloud_voxel_m=0.05, min_cluster_points=12, mesh_voxel_m=0.05),
     )
 
-    # Stage 1: Causal derivation (check rev=0 vs rev=1 O(1) reprojection & future exclusion)
+    # 阶段 1：因果推导（验证 rev=0 与 rev=1 的 O(1) 重投影及未来观测排除）
     t_der0 = time.perf_counter()
     derived_rev0 = derive_connected_meshes_from_memory(
         ledger, store, as_of_ns=240, pose_revision=0
@@ -249,10 +249,10 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     derived_rev0.reproject_from_ledger(ledger, as_of_ns=300, pose_revision=1)
     timings["derive_s"] = round(time.perf_counter() - t_der0, 6)
 
-    # Physical first-hit free-space rays from sensor simulator
+    # 来自传感器模拟器的物理首击自由空间射线
     rays: list[FreeSpaceRay] = [*rays1, *rays2]
 
-    # Stage 2: Prototype library deduplication + Hunyuan3D completion + Gravity-locked alignment
+    # 阶段 2：原型库去重 + Hunyuan3D 补全 + 重力锁定对齐
     t_comp0 = time.perf_counter()
     proto_lib = ObjectPrototypeLibrary()
     backend = Hunyuan3DCompletionBackend(mode="cpu_fallback", vram_budget_gb=12.0, serial_only=True)
@@ -273,7 +273,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         completion_backend=comp_res.backend_name,
         source_observation_id="obs_1",
     )
-    # Second instance matches and reuses prototype strictly from observed extent/feature!
+    # 第二个实例严格依据观测尺寸与特征匹配并复用原型！
     match_2 = proto_lib.match_prototype(
         feature_vector=feat_chair,
         extent_lwh_m=obs_ext_2,
@@ -281,7 +281,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     )
     timings["complete_s"] = round(time.perf_counter() - t_comp0, 6)
 
-    # Shared initial perturbed state evaluated before alignment AND passed directly to aligner
+    # 共用的初始扰动状态：在对齐前评估，并直接传给对齐器
     init_scale = (1.45, 1.45, 1.25)
     init_center_1 = (2.15, 0.0, 0.45)
     init_yaw_1 = 0.0
@@ -328,7 +328,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
         )
     timings["align_s"] = round(time.perf_counter() - t_align0, 6)
 
-    # Stage 3: Export PBR bundle (with completed & prototype-reused entities!) & COLMAP + 2DGS plan
+    # 阶段 3：导出 PBR 资产包（包含已补全及原型复用实体！）以及 COLMAP + 2DGS 计划
     t_pbr0 = time.perf_counter()
     pbr_manifest = export_pbr_asset_bundle(derived_rev1, out_root / "pbr_bundle")
     timings["export_pbr_s"] = round(time.perf_counter() - t_pbr0, 6)
@@ -350,7 +350,7 @@ def run_offline_recon_smoke(output_dir: str | Path) -> dict[str, Any]:
     )
     timings["export_colmap_s"] = round(time.perf_counter() - t_col0, 6)
 
-    # Stage 4: Evaluate unaligned vs aligned against held-out GT chair_1
+    # 阶段 4：针对留出 GT chair_1 评测对齐前后的几何指标
     evaluator = OfflineReconEvaluator(voxel_size_m=0.05, chamfer_samples=4000, f_score_tau_m=0.06, seed=0)
     eval_before = evaluator.evaluate(
         pred_mesh=unaligned_mesh_1,
