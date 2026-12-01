@@ -8,7 +8,7 @@ exposed to the online Agent, daemon, memory graph, or verifier tools.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import gzip
 import hashlib
 import json
@@ -19,10 +19,14 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
 from embodied_navigation.agent.tools.habitat_scorer import (
+    BENCHMARK_PROFILES,
+    DEFAULT_PARITY_COLUMNS,
     build_dual_radius_summary,
     classify_scene_split,
+    evaluate_subtask_parity,
     extract_scene_code,
     is_official_viewpoint_reached,
     wilson_ci,
@@ -70,23 +74,22 @@ def _sanitize_token(value: str, fallback: str = "item") -> str:
     return cleaned
 
 
-def _vec3_float(raw: Any, fallback: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[float, float, float]:
-    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
-        vals = (float(raw[0]), float(raw[1]), float(raw[2]))
-        if all(math.isfinite(v) for v in vals):
-            return vals
-    return fallback
+def _finite_vector(raw: Any, size: int) -> tuple[float, ...] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != size:
+        return None
+    try:
+        values = tuple(float(value) for value in raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return values if all(math.isfinite(value) for value in values) else None
 
 
-def _quat_xyzw_float(
-    raw: Any,
-    fallback: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
-) -> tuple[float, float, float, float]:
-    if isinstance(raw, (list, tuple)) and len(raw) >= 4:
-        vals = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
-        if all(math.isfinite(v) for v in vals) and sum(v * v for v in vals) > 1e-12:
-            return vals
-    return fallback
+def _quat_xyzw_float(raw: Any) -> tuple[float, ...] | None:
+    values = _finite_vector(raw, 4)
+    if values is None:
+        return None
+    norm = math.hypot(*values)
+    return tuple(value / norm for value in values) if 0 < norm < math.inf else None
 
 
 @dataclass(frozen=True)
@@ -95,7 +98,7 @@ class OfficialGoalObject:
 
     object_id: str
     category: str
-    position_hab: tuple[float, float, float]
+    position_hab: tuple[float, float, float] | None
     view_points_hab: tuple[tuple[float, float, float], ...]
     lang_desc: str = ""
     image_id: str = ""
@@ -123,6 +126,9 @@ class OfficialSubtaskGoal:
     image_goal_rot_xyzw: tuple[float, float, float, float] | None = None
     image_goal_hfov_deg: float | None = None
 
+    input_error: str = ""
+    category_goal_pool: tuple[OfficialGoalObject, ...] | None = None
+
 
 @dataclass(frozen=True)
 class OfficialEpisodeSpec:
@@ -133,10 +139,11 @@ class OfficialEpisodeSpec:
     scene_id: str
     scene_code: str
     scene_dataset_config: str
-    start_position_hab: tuple[float, float, float]
-    start_rotation_xyzw: tuple[float, float, float, float]
+    start_position_hab: tuple[float, float, float] | None
+    start_rotation_xyzw: tuple[float, float, float, float] | None
     subtasks: tuple[OfficialSubtaskGoal, ...]
     info: dict[str, Any] = field(default_factory=dict)
+    goat_object_category_pool: bool = False
 
 
 def _read_json_or_gz(path: Path) -> dict[str, Any]:
@@ -210,7 +217,6 @@ def _iter_dataset_json_files(dataset_path: str | Path) -> list[Path]:
 
 def _extract_view_points_hab(
     goal_dict: Mapping[str, Any],
-    fallback_pos_hab: tuple[float, float, float],
 ) -> tuple[tuple[float, float, float], ...]:
     out: list[tuple[float, float, float]] = []
     raw_vps = goal_dict.get("view_points") or ()
@@ -226,10 +232,10 @@ def _extract_view_points_hab(
             elif isinstance(vp, (list, tuple)) and len(vp) >= 3:
                 pos = vp
             if pos is not None:
-                vec = _vec3_float(pos)
-                if len(vec) == 3:
+                vec = _finite_vector(pos, 3)
+                if vec is not None:
                     out.append(vec)
-    return tuple(out) if out else (fallback_pos_hab,)
+    return tuple(out)
 
 
 def _normalize_goal_entry(raw_goal: Mapping[str, Any], default_category: str) -> OfficialGoalObject:
@@ -238,8 +244,8 @@ def _normalize_goal_entry(raw_goal: Mapping[str, Any], default_category: str) ->
         or raw_goal.get("category")
         or default_category
     ).strip()
-    pos_hab = _vec3_float(raw_goal.get("position"))
-    vps_hab = _extract_view_points_hab(raw_goal, pos_hab)
+    pos_hab = _finite_vector(raw_goal.get("position"), 3)
+    vps_hab = _extract_view_points_hab(raw_goal)
     return OfficialGoalObject(
         object_id=str(raw_goal.get("object_id", "")),
         category=cat,
@@ -248,6 +254,16 @@ def _normalize_goal_entry(raw_goal: Mapping[str, Any], default_category: str) ->
         lang_desc=str(raw_goal.get("lang_desc") or raw_goal.get("description") or "").strip(),
         image_id=str(raw_goal.get("image_id") or "").strip(),
     )
+
+
+def _goal_input_error(goals: Sequence[OfficialGoalObject]) -> str:
+    if not goals:
+        return "missing_goal_instances"
+    if any(goal.position_hab is None for goal in goals):
+        return "missing_or_invalid_object_position"
+    if not any(goal.view_points_hab for goal in goals):
+        return "no_valid_official_viewpoints"
+    return ""
 
 
 def _coerce_goal_collection(raw: Any) -> list[Mapping[str, Any]]:
@@ -337,6 +353,7 @@ def _parse_single_goal_subtasks(
     goals_by_category: Mapping[str, Any],
     stop_radius_m: float,
     max_primitive_steps: int,
+    include_children: bool = False,
 ) -> tuple[OfficialSubtaskGoal, ...]:
     scene_id = str(ep.get("scene_id") or "").strip()
     cat = str(
@@ -352,6 +369,12 @@ def _parse_single_goal_subtasks(
         goals_by_category, scene_id=scene_id, category=cat
     )
     norm_goals = tuple(_normalize_goal_entry(g, cat) for g in raw_goals)
+    if include_children:
+        children = ep.get("children_object_categories") or ()
+        for child in dict.fromkeys(children):
+            if child != cat:
+                child_goals = _lookup_goals_for_category(goals_by_category, scene_id=scene_id, category=child)
+                norm_goals += tuple(_normalize_goal_entry(goal, child) for goal in child_goals)
     info = ep.get("info") if isinstance(ep.get("info"), Mapping) else {}
     geo_opt = info.get("geodesic_distance")
     euc_opt = info.get("euclidean_distance")
@@ -370,6 +393,7 @@ def _parse_single_goal_subtasks(
             goal_type="object",
             instruction=instr,
             goals=norm_goals,
+            input_error=_goal_input_error(norm_goals),
             stop_radius_m=float(stop_radius_m),
             max_primitive_steps=int(max_primitive_steps),
             official_geodesic_m=(float(geo_opt) if geo_opt is not None else None),
@@ -385,6 +409,7 @@ def _parse_goat_subtasks(
     goals_by_category: Mapping[str, Any],
     stop_radius_m: float,
     max_primitive_steps: int,
+    goat_object_category_pool: bool = False,
 ) -> tuple[OfficialSubtaskGoal, ...]:
     scene_id = str(ep.get("scene_id") or "").strip()
     ep_id = _resolve_episode_id(ep)
@@ -434,9 +459,9 @@ def _parse_goat_subtasks(
             pool_obj_ids = {str(g.get("object_id", "")).strip() for g in cat_pool}
 
             if isinstance(ref, Mapping):
-                target_obj_id = str(ref.get("object_id") or ref.get("goal_object_id") or "").strip()
+                target_obj_id = str(ref.get("object_id", ref.get("goal_object_id", ""))).strip()
                 lang_desc = str(ref.get("lang_desc") or ref.get("description") or "").strip()
-                image_id = str(ref.get("image_id") or "").strip()
+                image_id = str(ref.get("image_id", "")).strip()
                 if ref.get("position") is not None or ref.get("view_points") is not None:
                     task_goals_raw = [ref]
                 elif isinstance(ref.get("goals"), list):
@@ -449,10 +474,10 @@ def _parse_goat_subtasks(
                         target_obj_id = ref_s
                     else:
                         lang_desc = ref_s
-                    if goal_type == "image" and len(item) >= 4 and item[3] is not None:
-                        image_id = str(item[3]).strip()
             elif isinstance(ref, int) and not isinstance(ref, bool):
                 target_obj_id = str(ref)
+            if goal_type == "image" and len(item) >= 4:
+                image_id = str(item[3]).strip()
         elif isinstance(item, Mapping):
             target_cat = str(
                 item.get("object_category")
@@ -461,9 +486,9 @@ def _parse_goat_subtasks(
                 or ""
             ).strip()
             goal_type = str(item.get("goal_type") or item.get("modality") or "object").strip().lower()
-            target_obj_id = str(item.get("object_id") or item.get("goal_object_id") or "").strip()
+            target_obj_id = str(item.get("object_id", item.get("goal_object_id", ""))).strip()
             lang_desc = str(item.get("lang_desc") or item.get("description") or "").strip()
-            image_id = str(item.get("image_id") or "").strip()
+            image_id = str(item.get("image_id", "")).strip()
             custom_instr = str(item.get("instruction") or "").strip()
             geo_opt = item.get("geodesic_distance")
             if isinstance(item.get("goals"), list):
@@ -483,6 +508,10 @@ def _parse_goat_subtasks(
         else:
             cat_pool = []
 
+        category_pool_raw = cat_pool or task_goals_raw
+        if goat_object_category_pool and goal_type == "object":
+            task_goals_raw = cat_pool or task_goals_raw
+            target_obj_id = ""
         if not task_goals_raw:
             if target_obj_id:
                 task_goals_raw = [
@@ -498,38 +527,39 @@ def _parse_goat_subtasks(
                 task_goals_raw = cat_pool
 
         norm_goals = tuple(_normalize_goal_entry(g, target_cat) for g in task_goals_raw)
+        category_pool = None
+        if goal_type == "object":
+            category_pool = norm_goals if task_goals_raw is category_pool_raw else tuple(
+                _normalize_goal_entry(g, target_cat) for g in category_pool_raw
+            )
         if not lang_desc:
             lang_desc = next((g.lang_desc for g in norm_goals if g.lang_desc), "")
 
         ig_pos: tuple[float, float, float] | None = None
         ig_rot: tuple[float, float, float, float] | None = None
         ig_hfov: float | None = None
-        if goal_type == "image" and task_goals_raw:
-            ig_idx: int | None = None
-            if image_id:
-                try:
-                    ig_idx = int(image_id)
-                except (TypeError, ValueError):
-                    ig_idx = None
-            for raw_g in task_goals_raw:
-                ig_list = raw_g.get("image_goals")
-                if isinstance(ig_list, list) and ig_list:
-                    chosen = (
-                        ig_list[ig_idx]
-                        if (ig_idx is not None and 0 <= ig_idx < len(ig_list))
-                        else ig_list[0]
-                    )
-                    if isinstance(chosen, Mapping):
-                        if chosen.get("position") is not None:
-                            ig_pos = _vec3_float(chosen.get("position"))
-                        if chosen.get("rotation") is not None:
-                            ig_rot = _quat_xyzw_float(chosen.get("rotation"))
-                        if chosen.get("hfov") is not None:
-                            try:
-                                ig_hfov = float(chosen["hfov"])
-                            except (TypeError, ValueError):
-                                ig_hfov = None
-                        break
+        input_error = _goal_input_error(norm_goals)
+        if goal_type == "image":
+            image_goals = task_goals_raw[0].get("image_goals") if len(task_goals_raw) == 1 else None
+            try:
+                image_index = int(image_id) if image_id else 0
+            except ValueError:
+                image_index = -1
+            if not isinstance(image_goals, list) or not 0 <= image_index < len(image_goals):
+                input_error = input_error or "missing_or_invalid_image_index"
+            else:
+                chosen = image_goals[image_index]
+                if isinstance(chosen, Mapping):
+                    ig_pos = _finite_vector(chosen.get("position"), 3)
+                    ig_rot = _quat_xyzw_float(chosen.get("rotation"))
+                    try:
+                        ig_hfov = float(chosen["hfov"])
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        ig_hfov = None
+                if ig_pos is None or ig_rot is None or ig_hfov is None or not 0 < ig_hfov < 180:
+                    input_error = input_error or "invalid_reference_camera"
+        elif goal_type == "description" and (len(norm_goals) != 1 or not lang_desc):
+            input_error = input_error or "missing_or_ambiguous_description"
 
         instr = custom_instr or _build_subtask_instruction(
             target_category=target_cat,
@@ -545,6 +575,8 @@ def _parse_goat_subtasks(
                 goal_type=goal_type,
                 instruction=instr,
                 goals=norm_goals,
+                input_error=input_error,
+                category_goal_pool=category_pool,
                 stop_radius_m=float(stop_radius_m),
                 max_primitive_steps=int(max_primitive_steps),
                 official_geodesic_m=(float(geo_opt) if geo_opt is not None else None),
@@ -566,6 +598,7 @@ def load_official_episodes(
     scenes: Sequence[str] | None = None,
     max_episodes: int | None = None,
     episodes_per_scene: int | None = None,
+    goat_object_category_pool: bool = False,
 ) -> list[OfficialEpisodeSpec]:
     """Load and normalize official ObjectNav v2 / HM3D-OVON / GOAT episodes from `.json.gz`."""
     bench = normalize_benchmark_name(benchmark)
@@ -583,7 +616,7 @@ def load_official_episodes(
         if not isinstance(raw_eps, list):
             continue
 
-        for raw_ep in raw_eps:
+        for source_index, raw_ep in enumerate(raw_eps):
             if not isinstance(raw_ep, Mapping):
                 continue
             scene_id = str(raw_ep.get("scene_id") or "").strip()
@@ -609,9 +642,12 @@ def load_official_episodes(
                 if per_scene_counts.get(scene_key, 0) >= int(episodes_per_scene):
                     continue
 
+            ep_id = _resolve_episode_id(raw_ep, fallback=f"{fpath.name}_{source_index}")
+            raw_ep = {**raw_ep, "episode_id": ep_id}
             if bench == "goat":
                 subtasks = _parse_goat_subtasks(
                     raw_ep,
+                    goat_object_category_pool=goat_object_category_pool,
                     goals_by_category=goals_by_category,
                     stop_radius_m=float(stop_radius_m),
                     max_primitive_steps=int(max_primitive_steps),
@@ -619,12 +655,12 @@ def load_official_episodes(
             else:
                 subtasks = _parse_single_goal_subtasks(
                     raw_ep,
+                    include_children=bench == "hm3d_ovon",
                     goals_by_category=goals_by_category,
                     stop_radius_m=float(stop_radius_m),
                     max_primitive_steps=int(max_primitive_steps),
                 )
 
-            ep_id = _resolve_episode_id(raw_ep, fallback=f"{scene_key}_{len(episodes_out)}")
             info_dict = dict(raw_ep.get("info") or {}) if isinstance(raw_ep.get("info"), Mapping) else {}
             spec = OfficialEpisodeSpec(
                 benchmark=bench,
@@ -632,10 +668,11 @@ def load_official_episodes(
                 scene_id=scene_id,
                 scene_code=scene_code,
                 scene_dataset_config=str(raw_ep.get("scene_dataset_config") or "").strip(),
-                start_position_hab=_vec3_float(raw_ep.get("start_position")),
+                start_position_hab=_finite_vector(raw_ep.get("start_position"), 3),
                 start_rotation_xyzw=_quat_xyzw_float(raw_ep.get("start_rotation")),
                 subtasks=subtasks,
                 info=info_dict,
+                goat_object_category_pool=goat_object_category_pool,
             )
             episodes_out.append(spec)
             per_scene_counts[scene_key] = per_scene_counts.get(scene_key, 0) + 1
@@ -694,6 +731,8 @@ def official_subtask_to_private_gt(
     for st in subtasks:
         objs: list[HabitatObjectGT] = []
         for g in st.goals:
+            if g.position_hab is None or not g.view_points_hab:
+                continue
             c_mem = hab_to_mem(g.position_hab)
             objs.append(
                 HabitatObjectGT(
@@ -702,7 +741,7 @@ def official_subtask_to_private_gt(
                     center_hab=g.position_hab,
                     center_mem=c_mem,
                     viewpoints_hab=g.view_points_hab,
-                    surface_points_mem=(c_mem,),
+                    surface_points_mem=(),
                 )
             )
         out[st.subtask_id] = objs
@@ -741,7 +780,7 @@ def evaluate_official_viewpoints_geodesic(
 
     reached = is_official_viewpoint_reached(best_geo, float(radius_m))
     return {
-        "best_geodesic_m": (round(best_geo, 6) if math.isfinite(best_geo) else None),
+        "best_geodesic_m": (best_geo if math.isfinite(best_geo) else None),
         "reached": bool(reached),
         "radius_m": float(radius_m),
         "closest_goal_object_id": best_goal_id,
@@ -777,32 +816,12 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
         for idx, sub in enumerate(rec.get("subtasks") or (), start=1):
             if not isinstance(sub, Mapping):
                 continue
-            rows.append(
-                {
-                    "scene_id": scene_id,
-                    "episode_id": str(rec.get("episode_id") or ""),
-                    "subtask_id": str(sub.get("subtask_id") or f"sub_{idx}"),
-                    "target_category": str(sub.get("target_category") or ""),
-                    "valid_gt": bool(sub.get("valid_gt", True)),
-                    "stop_called": bool(sub.get("stop_called", False)),
-                    "optimal_geodesic_m": sub.get("optimal_geodesic_m"),
-                    "traveled_m": sub.get("traveled_m", 0.0),
-                    "end_gt_geo_m": sub.get("end_gt_geo_m"),
-                    "end_gt_euc_m": sub.get("end_gt_euc_m"),
-                    "min_gt_geo_m": sub.get("min_gt_geo_m"),
-                    "min_gt_euc_m": sub.get("min_gt_euc_m"),
-                    "first_stop_sr": sub.get("first_stop_sr", 0.0),
-                    "false_stops": sub.get("false_stops", 0),
-                    "steps_used": sub.get("steps_used", 0),
-                    "primitives_used": sub.get("primitives_used", 0),
-                    "first_stop_gt_geo_m": sub.get("first_stop_gt_geo_m"),
-                    "first_stop_gt_euc_m": sub.get("first_stop_gt_euc_m"),
-                    "first_stop_traveled_m": sub.get("first_stop_traveled_m"),
-                    "reached_by_radius": sub.get("reached_by_radius") or {},
-                    "first_stop_reached_by_radius": sub.get("first_stop_reached_by_radius") or {},
-                    "termination_reason": str(sub.get("termination_reason") or ""),
-                }
-            )
+            rows.append({
+                **sub,
+                "scene_id": scene_id,
+                "episode_id": str(rec.get("episode_id") or ""),
+                "subtask_id": str(sub.get("subtask_id") or f"sub_{idx}"),
+            })
     return rows
 
 
@@ -828,7 +847,7 @@ def _merge_crashed_into_column(
     """Fold crashed & transport_error subtasks as failures (0 hits, 0 SPL) into denominator."""
     hits = int(col_stats.get("sr_hits", 0) or 0)
     osr_hits = int(col_stats.get("osr_hits", 0) or 0)
-    completed_spl = float(col_stats.get("spl", 0.0) or 0.0) * float(n_included)
+    completed_spl = float(col_stats.get("spl_sum", col_stats.get("spl", 0.0) * n_included))
     denom = int(n_included) + int(crashed_subtasks)
     if denom <= 0:
         return {}
@@ -857,9 +876,11 @@ def summarize_official_benchmark_records(
     *,
     benchmark: str,
     total_target_episodes: int,
+    parity_profile: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate official benchmark records with parity metrics and split breakdown."""
     bench = normalize_benchmark_name(benchmark)
+    profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     parity_rows = _extract_parity_rows(records)
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
     crashed = sum(1 for r in records if r.get("status") == "crashed")
@@ -888,7 +909,7 @@ def summarize_official_benchmark_records(
     crashed_subtasks_total = crashed_episode_subtasks + int(overall_dual.get("n_crashed", 0) or 0)
 
     by_split: dict[str, Any] = {}
-    for split_name in ("dev_5scenes", "unseen"):
+    for split_name in ("dev_5scenes", "unseen", "unknown"):
         split_rows = [
             row
             for row in parity_rows
@@ -919,37 +940,23 @@ def summarize_official_benchmark_records(
             s_cols = split_dual.get("columns", {})
             split_dual["n_crashed_subtasks"] = s_crashed_total
             split_dual["n_transport_errors"] = split_transport_errs
-            split_dual["vp_geo_0_25m"] = _merge_crashed_into_column(
-                s_cols.get("vp_geo_0_25m", {}),
-                n_included=s_inc,
-                crashed_subtasks=s_crashed_total,
-                n_transport_errors=split_transport_errs,
-            )
-            split_dual["vp_geo_1_0m"] = _merge_crashed_into_column(
-                s_cols.get("vp_geo_1_0m", {}),
-                n_included=s_inc,
-                crashed_subtasks=s_crashed_total,
-                n_transport_errors=split_transport_errs,
-            )
+            for column, _, _ in DEFAULT_PARITY_COLUMNS:
+                split_dual[column] = _merge_crashed_into_column(
+                    s_cols.get(column, {}), n_included=s_inc, crashed_subtasks=s_crashed_total,
+                    n_transport_errors=split_transport_errs,
+                )
+            split_dual["headline_metrics"] = split_dual[profile.column]
             by_split[split_name] = split_dual
 
-    profile_key = _DEFAULT_PARITY_PROFILE[bench]
-    headline_col = "vp_geo_0_25m" if bench == "goat" else "vp_geo_1_0m"
-    cols = overall_dual.get("columns", {}) if isinstance(overall_dual, Mapping) else {}
-    n_inc_total = int(overall_dual.get("n_included", 0) or 0)
-    vp_025 = _merge_crashed_into_column(
-        cols.get("vp_geo_0_25m", {}),
-        n_included=n_inc_total,
-        crashed_subtasks=crashed_subtasks_total,
-        n_transport_errors=n_transport_errors,
-    )
-    vp_100 = _merge_crashed_into_column(
-        cols.get("vp_geo_1_0m", {}),
-        n_included=n_inc_total,
-        crashed_subtasks=crashed_subtasks_total,
-        n_transport_errors=n_transport_errors,
-    )
-    headline = vp_025 if headline_col == "vp_geo_0_25m" else vp_100
+    columns = {
+        column: _merge_crashed_into_column(
+            overall_dual.get("columns", {}).get(column, {}),
+            n_included=int(overall_dual.get("n_included", 0)),
+            crashed_subtasks=crashed_subtasks_total, n_transport_errors=n_transport_errors,
+        )
+        for column, _, _ in DEFAULT_PARITY_COLUMNS
+    }
+    headline = columns[profile.column]
 
     # Episode-level all-subtask success; crashed episodes count as failure (0.0) in denominator
     ep_ok_records = [r for r in records if r.get("status") == "ok"]
@@ -972,16 +979,20 @@ def summarize_official_benchmark_records(
 
     return {
         "benchmark": bench,
-        "parity_profile": profile_key,
+        "executor_mode": EXECUTOR_MODE,
+        "parity_profile": profile.name,
+        "profile_definition": {**asdict(profile), "comparator": profile.comparator},
+        "headline_column": profile.column,
         "episodes_total_requested": int(total_target_episodes),
         "episodes_recorded": n_ep_recorded,
+        "subtasks_recorded": sum(int(record.get("subtasks_count", len(record.get("subtasks") or []))) for record in records),
+        "subtasks_valid_gt": sum(sub.get("valid_gt") is True for record in records for sub in record.get("subtasks") or ()),
         "episodes_completed_ok": int(completed_ok),
         "episodes_crashed": int(crashed),
         "n_transport_errors": int(n_transport_errors),
         "non_transport_error_sr": headline.get("non_transport_error_sr", 0.0),
         "headline_metrics": headline,
-        "vp_geo_0_25m": vp_025,
-        "vp_geo_1_0m": vp_100,
+        **columns,
         "episode_all_subtasks_sr_0_25m": (
             round(sum(ep_sr_025_vals) / n_ep_recorded, 4) if n_ep_recorded else 0.0
         ),
@@ -1019,6 +1030,8 @@ def _enrich_episode_record(
         str(s.get("subtask_id") or ""): s for s in raw_subs if s.get("subtask_id")
     }
     enriched_subs: list[dict[str, Any]] = []
+    profile_key = run_config.get("parity_profile", {}).get("name") or _DEFAULT_PARITY_PROFILE[ep.benchmark]
+    headline_column = BENCHMARK_PROFILES[profile_key].column
     sr_025_flags: list[bool] = []
     sr_100_flags: list[bool] = []
     aligned = len(raw_subs) == len(ep.subtasks)
@@ -1036,16 +1049,17 @@ def _enrich_episode_record(
         sub_d["official_geodesic_m"] = st.official_geodesic_m
         sub_d["official_euclidean_m"] = st.official_euclidean_m
         sub_d["closest_goal_object_id"] = st.closest_goal_object_id
-        par = sub_d.get("official_parity") if isinstance(sub_d.get("official_parity"), Mapping) else {}
-        vp025_sr = float((par.get("vp_geo_0_25m") or par.get("goat_bench_025m") or {}).get("sr", 0.0))
-        vp100_sr = float((par.get("vp_geo_1_0m") or par.get("hm3d_objectnav_v2") or {}).get("sr", 0.0))
-        sr_025_flags.append(vp025_sr >= 0.5)
-        sr_100_flags.append(vp100_sr >= 0.5)
+        metrics = evaluate_subtask_parity(sub_d, scene_id=ep.scene_id, subtask_index=idx + 1)["metrics"]
+        sub_d["official_parity"] = metrics
+        sub_d["headline_metrics"] = metrics[headline_column]
+        sr_025_flags.append(bool(metrics["vp_geo_0_25m"]["sr"]))
+        sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
     if not aligned:
         return {
             "status": "crashed",
+            "executor_mode": EXECUTOR_MODE,
             "benchmark": ep.benchmark,
             "episode_id": ep.episode_id,
             "scene_id": ep.scene_id,
@@ -1064,6 +1078,7 @@ def _enrich_episode_record(
 
     return {
         "status": "ok",
+        "executor_mode": EXECUTOR_MODE,
         "benchmark": ep.benchmark,
         "episode_id": ep.episode_id,
         "scene_id": ep.scene_id,
@@ -1075,6 +1090,7 @@ def _enrich_episode_record(
         "start_rotation_xyzw": list(ep.start_rotation_xyzw),
         "episode_all_subtasks_sr_0_25m": (1.0 if (sr_025_flags and all(sr_025_flags)) else 0.0),
         "episode_all_subtasks_sr_1_0m": (1.0 if (sr_100_flags and all(sr_100_flags)) else 0.0),
+        "episode_headline_sr": float(bool(enriched_subs) and all(sub["headline_metrics"]["sr"] for sub in enriched_subs)),
         "subtasks_count": len(enriched_subs),
         "sr": rep.get("sr", 0.0),
         "first_stop_sr": rep.get("first_stop_sr", 0.0),
@@ -1105,6 +1121,10 @@ def run_official_benchmark(
     max_workers: int = 5,
     stop_radius_m: float = 1.0,
     memory_carryover: bool = True,
+    goat_object_category_pool: bool = False,
+    stop_advances_subtask: bool = False,
+    reset_occupancy_per_subtask: bool = False,
+    parity_profile: str | None = None,
     max_context_tokens: int = 1_000_000,
     soft_compaction_tokens: int = 350_000,
     max_active_images: int | None = 50,
@@ -1128,10 +1148,32 @@ def run_official_benchmark(
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
     bench = normalize_benchmark_name(benchmark)
+    if goat_object_category_pool and bench == "goat":
+        expanded = []
+        for ep in episodes:
+            subtasks = []
+            for st in ep.subtasks:
+                if st.goal_type == "object" and st.category_goal_pool is not None:
+                    pool = st.category_goal_pool
+                    st = replace(st, goals=pool, input_error=_goal_input_error(pool), closest_goal_object_id=None)
+                elif st.goal_type == "object" and not ep.goat_object_category_pool and st.closest_goal_object_id:
+                    st = replace(st, input_error="missing_full_object_category_pool")
+                subtasks.append(st)
+            expanded.append(replace(ep, subtasks=tuple(subtasks), goat_object_category_pool=True))
+        episodes = expanded
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
+    manifest = [
+        {"benchmark": bench, "scene_id": ep.scene_id, "episode_id": ep.episode_id,
+         "subtask_id": st.subtask_id, "report_path": str(_episode_artifact_path(out_root, ep).relative_to(out_root))}
+        for ep in episodes for st in ep.subtasks
+    ]
+    atomic_write_json(out_root / "manifest.json", {"planned_subtasks": manifest})
     if not episodes:
-        empty = summarize_official_benchmark_records([], benchmark=bench, total_target_episodes=0)
+        empty = summarize_official_benchmark_records(
+            [], benchmark=bench, total_target_episodes=0, parity_profile=profile.name,
+        )
         atomic_write_json(out_root / "summary.json", empty)
         return empty
 
@@ -1152,16 +1194,67 @@ def run_official_benchmark(
     def _ep_key(ep: OfficialEpisodeSpec) -> str:
         return f"{ep.scene_id}::{ep.episode_id}"
 
+    # Keep credentials and transient connection state out of receipts.
+    client_config = getattr(chat_client, "config", None)
+    configs = ([client_config] if client_config else []) + list(getattr(chat_client, "fallback_configs", ()))
+    chat_settings = [
+        cfg.to_safe_dict() if hasattr(cfg, "to_safe_dict") else
+        {key: getattr(cfg, key, None) for key in ("model", "provider", "temperature", "max_tokens")}
+        for cfg in configs
+    ]
+    scene_cfg_path = Path(scene_dataset_config)
+    config_digest = hashlib.sha256(scene_cfg_path.read_bytes()).hexdigest() if scene_cfg_path.is_file() else None
+    privileges = {
+        "localization": "simulator_exact_pose",
+        "step_goal": "full_navmesh_shortest_path_follower",
+        "traverse_stairs": "full_navmesh_landing_search",
+        "dual_gate_euclidean_reference": "object_center",
+    }
+
     def _expected_run_config(ep: OfficialEpisodeSpec) -> dict[str, Any]:
+        seed_material = json.dumps([int(seed), bench, ep.scene_id, ep.episode_id]).encode()
+        effective_seed = int.from_bytes(hashlib.sha256(seed_material).digest()[:4], "big")
+        episode_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode()
         return {
             "benchmark": bench,
-            "approach_profile": str(approach_profile),
-            "stop_radius_m": round(float(stop_radius_m), 4),
-            "memory_carryover": bool(memory_carryover),
-            "surround_mode": str(surround_mode),
-            "map_feed_mode": str(map_feed_mode),
-            "enable_pixel_goal": bool(enable_pixel_goal),
-            "turn_angle_deg": round(float(turn_angle_deg), 3),
+            "executor_mode": EXECUTOR_MODE,
+            "evaluator_protocol": "profile_event_ledger",
+            "parity_profile": {**asdict(profile), "column": profile.column, "comparator": profile.comparator},
+            "episode_sha256": hashlib.sha256(episode_bytes).hexdigest(),
+            "scene_dataset_config": str(scene_cfg_path.resolve()),
+            "scene_config_sha256": config_digest,
+            "scene_root": str(Path(scene_root).resolve()) if scene_root else None,
+            "episode_seed": effective_seed,
+            "seed": seed,
+            "chat_client": type(chat_client).__qualname__,
+            "chat_configs": chat_settings,
+            "model": getattr(chat_client, "model", None),
+            "circuit_open_s": getattr(chat_client, "circuit_open_s", None),
+            "vision_endpoint_sha256": hashlib.sha256(resolved_vision_endpoint.encode()).hexdigest(),
+            "vision_client": type(vision_client).__qualname__ if vision_client else None,
+            "vision_enhance_overlay": vision_enhance_overlay,
+            "vision_score_threshold": vision_score_threshold,
+            "vision_fuse_threshold": vision_fuse_threshold,
+            "max_context_tokens": max_context_tokens,
+            "soft_compaction_tokens": soft_compaction_tokens,
+            "max_active_images": max_active_images,
+            "max_payload_bytes": max_payload_bytes,
+            "image_offload_batch": image_offload_batch,
+            "image_compress_max_bytes": image_compress_max_bytes,
+            "image_jpeg_quality": image_jpeg_quality,
+            "enable_vlm_region_summary": enable_vlm_region_summary,
+            "executor_privileges": privileges,
+            "approach_profile": approach_profile,
+            "stop_radius_m": stop_radius_m,
+            "memory_carryover": memory_carryover,
+            "goat_object_category_pool": ep.goat_object_category_pool,
+            "stop_advances_subtask": stop_advances_subtask,
+            "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
+            "surround_mode": surround_mode,
+            "map_feed_mode": map_feed_mode,
+            "enable_pixel_goal": enable_pixel_goal,
+            "turn_angle_deg": turn_angle_deg,
+            "gpu_device_id": gpu_device_id,
             "subtasks_count": len(ep.subtasks),
             "subtask_ids": [st.subtask_id for st in ep.subtasks],
         }
@@ -1174,25 +1267,58 @@ def run_official_benchmark(
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
             return False
-        return all(rc.get(k) == v for k, v in exp_cfg.items())
+        return rc == exp_cfg
+
+    def _record_failure(
+        ep: OfficialEpisodeSpec, art_path: Path, run_config: Mapping[str, Any], reason: str,
+        resolved_scene: str = "", subtask_errors: Mapping[str, str] | None = None,
+    ) -> None:
+        record = {
+            "status": "crashed", "executor_mode": EXECUTOR_MODE, "error": reason, "benchmark": ep.benchmark,
+            "episode_id": ep.episode_id, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
+            "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
+            "run_config": run_config, "subtasks_count": len(ep.subtasks),
+            "episode_all_subtasks_sr_0_25m": 0.0, "episode_all_subtasks_sr_1_0m": 0.0,
+            "subtasks": [
+                {
+                    "subtask_id": st.subtask_id,
+                    "valid_gt": not bool(_goal_input_error(st.goals)),
+                    "termination_reason": (subtask_errors or {}).get(st.subtask_id, reason),
+                }
+                for st in ep.subtasks
+            ],
+        }
+        art_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(art_path, record)
+        records_by_key[_ep_key(ep)] = record
 
     for ep in episodes:
         art_path = _episode_artifact_path(out_root, ep)
         key = _ep_key(ep)
         exp_cfg = _expected_run_config(ep)
+        config_bytes = json.dumps(exp_cfg, sort_keys=True, separators=(",", ":")).encode()
+        exp_cfg["fingerprint_sha256"] = hashlib.sha256(config_bytes).hexdigest()
         if resume and art_path.is_file():
             try:
                 existing = json.loads(art_path.read_text(encoding="utf-8"))
                 if isinstance(existing, dict) and _resume_matches(existing, ep, exp_cfg):
                     records_by_key[key] = existing
                     continue
-            except Exception:
+            except (OSError, ValueError):
                 pass
-        resolved_scene = resolve_scene_path(
-            ep.scene_id,
-            scene_dataset_config=scene_dataset_config,
-            scene_root=scene_root,
-        )
+        errors = {st.subtask_id: st.input_error for st in ep.subtasks if st.input_error}
+        invalid_start = ep.start_position_hab is None or ep.start_rotation_xyzw is None
+        if invalid_start or errors:
+            reason = "invalid_episode_start" if invalid_start else "invalid_subtask_input"
+            _record_failure(ep, art_path, exp_cfg, reason, subtask_errors=errors)
+            continue
+        try:
+            resolved_scene = resolve_scene_path(
+                ep.scene_id, scene_dataset_config=scene_dataset_config, scene_root=scene_root,
+            )
+        except OSError as exc:
+            _record_failure(ep, art_path, exp_cfg, f"scene_resolution_failed: {exc}")
+            continue
         grouped_pending.setdefault(resolved_scene, []).append((key, ep, art_path, exp_cfg))
 
     def _flush_summary_locked() -> dict[str, Any]:
@@ -1201,7 +1327,13 @@ def run_official_benchmark(
             ordered,
             benchmark=bench,
             total_target_episodes=len(episodes),
+            parity_profile=profile.name,
         )
+        summary["subtasks_planned"] = len(manifest)
+        summary["executor_privileges"] = privileges
+        summary["stop_advances_subtask"] = stop_advances_subtask
+        summary["reset_occupancy_per_subtask"] = reset_occupancy_per_subtask
+        summary["goat_object_category_pool"] = all(ep.goat_object_category_pool for ep in episodes) if episodes else False
         summary["turn_angle_deg"] = round(float(turn_angle_deg), 3)
         atomic_write_json(out_root / "summary.json", summary)
         return summary
@@ -1226,6 +1358,8 @@ def run_official_benchmark(
                 "output_dir": sess_dir,
                 "stop_radius_m": float(stop_radius_m),
                 "memory_carryover": bool(memory_carryover),
+                "stop_advances_subtask": stop_advances_subtask,
+                "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
                 "vision_client": worker_vision,
                 "vision_enhance_overlay": bool(vision_enhance_overlay),
                 "vision_score_threshold": float(vision_score_threshold),
@@ -1250,25 +1384,32 @@ def run_official_benchmark(
                 return runner_factory_override(**kwargs)
             return HabitatAgentRunner(**kwargs)
 
-        if sim_factory_override is not None:
-            sim_factory = sim_factory_override(resolved_scene)
-        else:
-            probe_runner = _make_runner(
-                sess_client=chat_client,
-                sess_dir=out_root / "sessions" / "_probe",
-                worker_vision=None,
-                ep_seed=int(seed),
+        try:
+            if sim_factory_override is not None:
+                sim_factory = sim_factory_override(resolved_scene)
+            else:
+                probe_runner = _make_runner(
+                    sess_client=chat_client,
+                    sess_dir=out_root / "sessions" / "_probe",
+                    worker_vision=None,
+                    ep_seed=int(seed),
+                )
+                sim_factory = probe_runner._create_sim
+
+            host = SharedHabitatSceneHost(
+                sim_factory=sim_factory,
+                target_categories=(),
+                precompute_gt=False,
             )
-            sim_factory = probe_runner._create_sim
 
-        with SharedHabitatSceneHost(
-            sim_factory=sim_factory,
-            target_categories=(),
-            precompute_gt=False,
-        ) as host:
+        except Exception as exc:
+            for key, ep, art_path, exp_cfg in scene_items:
+                _record_failure(ep, art_path, exp_cfg, f"scene_initialization_failed: {exc}", resolved_scene)
+            _flush_summary_locked()
+            continue
 
+        with host:
             def _run_episode(
-                idx_in_scene: int,
                 key: str,
                 ep: OfficialEpisodeSpec,
                 art_path: Path,
@@ -1276,7 +1417,7 @@ def run_official_benchmark(
             ) -> tuple[str, dict[str, Any], Path]:
                 t0 = time.perf_counter()
                 safe_scene = _sanitize_token(ep.scene_code or Path(ep.scene_id).stem, "scene")
-                safe_ep = _sanitize_token(ep.episode_id, f"ep_{idx_in_scene}")
+                safe_ep = _sanitize_token(ep.episode_id, "episode")
                 sess_dir = out_root / "sessions" / f"{safe_scene}__{safe_ep}"
                 sess_dir.mkdir(parents=True, exist_ok=True)
                 sess_client = (
@@ -1289,7 +1430,7 @@ def run_official_benchmark(
                     if resolved_vision_endpoint
                     else vision_client
                 )
-                ep_seed = int(seed) + idx_in_scene * 31
+                ep_seed = exp_cfg["episode_seed"]
                 runner = _make_runner(
                     sess_client=sess_client,
                     sess_dir=sess_dir,
@@ -1335,31 +1476,17 @@ def run_official_benchmark(
             workers = max(1, min(workers_req, len(scene_items)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_to_meta = {
-                    pool.submit(_run_episode, idx, key, ep, art_path, exp_cfg): (key, ep, art_path, exp_cfg)
-                    for idx, (key, ep, art_path, exp_cfg) in enumerate(scene_items, start=1)
+                    pool.submit(_run_episode, key, ep, art_path, exp_cfg): (key, ep, art_path, exp_cfg)
+                    for key, ep, art_path, exp_cfg in scene_items
                 }
                 for fut in as_completed(fut_to_meta):
                     key, ep, art_path, exp_cfg = fut_to_meta[fut]
                     try:
                         out_key, record, out_art = fut.result()
-                    except BaseException as exc:
-                        out_key = key
-                        out_art = art_path
-                        record = {
-                            "status": "crashed",
-                            "benchmark": ep.benchmark,
-                            "episode_id": ep.episode_id,
-                            "scene_id": ep.scene_id,
-                            "scene_code": ep.scene_code,
-                            "scene_split": classify_scene_split(ep.scene_id),
-                            "resolved_scene_path": resolved_scene,
-                            "run_config": dict(exp_cfg),
-                            "subtasks_count": len(ep.subtasks),
-                            "episode_all_subtasks_sr_0_25m": 0.0,
-                            "episode_all_subtasks_sr_1_0m": 0.0,
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "subtasks": [],
-                        }
+                    except Exception as exc:
+                        _record_failure(ep, art_path, exp_cfg, f"{type(exc).__name__}: {exc}", resolved_scene)
+                        _flush_summary_locked()
+                        continue
                     with summary_lock:
                         out_art.parent.mkdir(parents=True, exist_ok=True)
                         atomic_write_json(out_art, record)

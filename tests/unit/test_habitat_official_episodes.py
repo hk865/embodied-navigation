@@ -159,6 +159,74 @@ class _StrictVerifierFakeDaemon:
 
 
 class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
+    def test_strict_stop_uses_current_fallback_detection_without_segmentation(self):
+        with tempfile.TemporaryDirectory() as td:
+            daemon = _StrictVerifierFakeDaemon(Path(td), depth_val=0.68)
+            daemon.vision_has_seg = False
+            verifier = ObjectNavFinishVerifier(
+                daemon=daemon, target_category="chair", stop_radius_m=1.2,
+                max_surface_distance_m=0.92,
+            )
+            self.assertTrue(verifier(ToolCall("stop", "finish_task", {})).allowed)
+
+    def test_first_valid_stop_freezes_batched_motion_and_serialized_distances(self):
+        from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+        from embodied_navigation.agent.runtime import AssistantTurn
+        from embodied_navigation.agent.tools import evaluate_subtask_parity
+        from embodied_navigation.planning.exploration.habitat_memory_runner import (
+            HabitatObjectGT, HabitatSubtaskSpec,
+        )
+
+        stop = ToolCall("stop", "finish_task", {"target_label": "chair"})
+        move = ToolCall("next", "maneuver", {"motion": "forward", "steps": 1})
+        policy = mock.Mock()
+        policy.config.to_safe_dict.return_value = {}
+        policy.fallback_switches = policy.fallback_served_turns = 0
+        policy.fallback_configs = ()
+        policy.complete_turn.side_effect = [AssistantTurn(tool_calls=(stop, move))] * 2
+        quat = types.SimpleNamespace(w=1.0, x=0.0, y=0.0, z=0.0)
+        sensor = types.SimpleNamespace(position=(0, 0.88, 0), rotation=quat)
+        state = types.SimpleNamespace(
+            position=np.zeros(3), rotation=quat, sensor_states={"depth_sensor": sensor},
+        )
+        agent = mock.Mock()
+        agent.get_state.return_value = state
+        agent.agent_config.radius = 0.1
+        sim = _StrictVerifierFakeSim(1.0)
+        sim.agents = [agent]
+        sim.pathfinder = mock.Mock()
+        sim.pathfinder.snap_point.side_effect = lambda point: point
+        sim.close = mock.Mock()
+        sim.step = mock.Mock(side_effect=AssertionError("motion after official STOP"))
+        goal = HabitatObjectGT("obj", "chair", (0, 0, 0), (0, 0, 0), ((0, 0, 0),))
+        tasks = [HabitatSubtaskSpec(str(i), "chair", "Find chair.") for i in range(2)]
+        with tempfile.TemporaryDirectory() as td:
+            runner = HabitatAgentRunner(
+                scene_dataset_config="dataset", scene_id="00800", output_dir=td,
+                chat_client=policy, enable_vlm_region_summary=False, stop_advances_subtask=True,
+            )
+            with mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(
+                from_rotation_vector=lambda v: quat,
+            )}), mock.patch.object(runner, "_create_sim", return_value=sim), mock.patch.object(
+                runner, "_geodesic_dist", return_value=0.2499996,
+            ) as geodesic:
+                report = runner.run_sequential_episode(
+                    tasks, start_hab=(0, 0, 0), private_gt_override={"chair": [goal]},
+                )
+            saved = json.loads((Path(td) / "habitat_eval_report.json").read_text())
+        geodesic.assert_called_once()
+        sim.step.assert_not_called()
+        self.assertEqual(report["executor_mode"], "privileged_navmesh_follower")
+        for index, row in enumerate(saved["subtasks"], 1):
+            self.assertTrue(row["first_stop_attempted"])
+            self.assertEqual(row["first_stop_status"], "reachable")
+            self.assertEqual(row["first_stop_gt_geo_m"], 0.2499996)
+            self.assertTrue(row["first_stop_reached_by_radius"]["vp_geo_0_25m"])
+            self.assertEqual(row["primitives_used"], 0)
+            self.assertEqual(row["official_parity"], evaluate_subtask_parity(
+                row, scene_id="00800", subtask_index=index,
+            )["metrics"])
+
     def test_measure_foreground_depth_and_strict_surface_stop_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td)

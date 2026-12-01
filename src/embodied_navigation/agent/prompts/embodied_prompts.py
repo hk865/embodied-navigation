@@ -87,7 +87,9 @@ def build_agent_system_prompt(
     if enable_pixel_goal:
         extras.append(
             "- PixelGoal Tools: use `query_pixel_3d(pixel_xy=[x,y], view=...)` (0 steps) to measure "
-            "exact 3D metric position/distance of any visible pixel, and `goto_pixel(pixel_xy=[x,y], "
+            "a visible pixel using its frame_id and depth. In a mosaic use whole-attachment pixel "
+            "coordinates even when naming a tile. For separate images use that attachment’s pixels. "
+            "Use `goto_pixel(pixel_xy=[x,y], "
             "view=...)` to navigate directly toward a doorway, floor patch, or glimpsed object."
         )
     ap = str(approach_profile or "standard").strip().lower()

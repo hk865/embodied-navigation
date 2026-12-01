@@ -903,6 +903,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             # 1) Primary 504 -> fails over to fallback, strips image_url for text-only fallback
             res1 = cli.complete_turn(msgs, tools)
             self.assertFalse(res1.fallback)
+            self.assertTrue(res1.attachments_omitted)
             self.assertEqual(res1.provider_used, "deepseek_official")
             self.assertIn("http_504", res1.fallback_switched_from)
             self.assertEqual(cli.fallback_switches, 1)

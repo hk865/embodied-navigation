@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 from embodied_navigation.agent.runtime import ToolCall, ToolResult
 from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
 from embodied_navigation.agent.tools.observation_views import (
@@ -164,7 +166,10 @@ def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         angle = float(call.arguments.get("angle_deg", 60.0))
     except (TypeError, ValueError):
         angle = 60.0
-    steps = max(1, min(8, int(round(abs(angle) / max(1.0, ctx.turn_step_val)))))
+    if not math.isfinite(angle):
+        return ToolResult(call.call_id, call.name, {"error": "invalid_scan_angle"}, is_error=True)
+    max_steps = math.floor(120.0 / ctx.turn_step_val)
+    steps = max(1, min(max_steps, round(min(120.0, abs(angle)) / ctx.turn_step_val)))
     exec_info = ctx.step_primitives_fn(act, steps)
     ing = daemon.ingest_sensor_frame(
         force_keyframe=True,
@@ -177,6 +182,7 @@ def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         name=call.name,
         payload={
             **exec_info,
+            "executed_angle_deg": int(exec_info.get("primitives", steps)) * ctx.turn_step_val,
             "robot_xyz": ing["robot_mem"],
             "yaw_deg": ing["yaw_deg"],
             "zone_id": ing["zone_id"],
@@ -324,6 +330,34 @@ def resolve_pixel_query(
     view_arg = str(call.arguments.get("view", "front")).strip().lower() or "front"
     normalized = bool(call.arguments.get("normalized", False))
 
+    if ctx.frame_store is not None:
+        try:
+            fid, frame, tile, x, y = ctx.frame_store.resolve(
+                call.arguments.get("frame_id"), raw_px, call.arguments.get("view", "auto"), normalized
+            )
+            depth = np.load(tile.depth_path, mmap_mode="r", allow_pickle=False)
+            h, w = depth.shape[:2]
+            u, v = np.clip(x*w-0.5, 0, w-1), np.clip(y*h-0.5, 0, h-1)
+            projected = backproject_pixel_3d(
+                depth, (u, v), robot_xyz_mem=frame.robot_xyz, robot_yaw_rad=frame.yaw,
+                view=tile.view, hfov_deg=ctx.cam_hfov_deg, sensor_pose=tile.sensor_pose,
+                camera_height_m=float(getattr(daemon.occ_grid, "camera_height_m", 0.88)),
+            )
+        except (ValueError, TypeError, OSError) as exc:
+            return None, ToolResult(call.call_id, call.name, {"valid": False, "error": str(exc)},
+                                    is_error=True), None
+        if projected is None:
+            return None, ToolResult(call.call_id, call.name,
+                                    {"valid": False, "frame_id": fid,
+                                     "reason": "no_valid_depth_at_pixel"}), None
+        projected.update(frame_id=fid, source_robot_xyz=frame.robot_xyz,
+                         source_keyframe_id=frame.keyframe_id,
+                         capture_monotonic_ns=frame.capture_monotonic_ns)
+        return projected, None, None
+    if call.arguments.get("frame_id") is not None:
+        return None, ToolResult(call.call_id, call.name,
+                                {"valid": False, "error": "unknown_frame_id"}, is_error=True), None
+
     obs = daemon.sim.get_sensor_observations()
     base_depth = obs.get("depth_sensor") if isinstance(obs, dict) else None
     if base_depth is not None and hasattr(base_depth, "shape") and len(base_depth.shape) >= 2:
@@ -431,25 +465,43 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     rx, ry, rz = float(robot_mem[0]), float(robot_mem[1]), float(robot_mem[2])
     h_above = float(projected["height_above_floor_m"])
 
+    support_hit = h_above < 0.25 or projected["upward_facing_surface"]
     default_standoff = 0.40 if ctx.approach_norm == "strict_viewpoint" else 0.60
     raw_standoff = call.arguments.get("standoff_m")
     if raw_standoff is not None and not isinstance(raw_standoff, bool):
         try:
             standoff = max(0.0, min(2.0, float(raw_standoff)))
         except (TypeError, ValueError):
-            standoff = default_standoff if h_above >= 0.25 else 0.0
+            standoff = 0.0 if support_hit else default_standoff
     else:
-        standoff = default_standoff if h_above >= 0.25 else 0.0
+        standoff = 0.0 if support_hit else default_standoff
 
+    current_dist = math.hypot(wx-rx, wy-ry)
+    origin = projected["source_camera_xyz"]
+    retreat = projected.get("surface_normal_world")
+    projected["standoff_direction_source"] = "surface_normal" if retreat else "source_observer"
+    ax, ay = retreat[:2] if retreat else (origin[0]-wx, origin[1]-wy)
+    length = math.hypot(ax, ay)
+    if length > 0:
+        offset = min(standoff, math.hypot(origin[0]-wx, origin[1]-wy))
+        wx += ax * offset / length
+        wy += ay * offset / length
     dx, dy = wx - rx, wy - ry
-    hdist = math.hypot(dx, dy)
-    target_dist = max(0.0, min(hdist - standoff, 5.5))
-    if hdist > 1e-4:
-        gx = rx + (dx / hdist) * target_dist
-        gy = ry + (dy / hdist) * target_dist
+    goal_dist = math.hypot(dx, dy)
+    frac = min(1.0, 5.5 / goal_dist) if goal_dist else 1.0
+    gx, gy = rx + frac * dx, ry + frac * dy
+    projected["current_horizontal_dist_m"] = current_dist
+    projected["waypoint_truncated"] = frac < 1.0
+    measured_z = daemon.occ_grid.observed_support_height(gx, gy, rz)
+    if measured_z is not None:
+        gz = measured_z
+        projected["goal_height_source"] = "observed_support_cell"
+    elif support_hit and frac == 1.0 and standoff == 0.0 and abs(wz-rz) <= 1.5:
+        gz = wz
+        projected["goal_height_source"] = "clicked_surface"
     else:
-        gx, gy = rx, ry
-    gz = wz if (h_above < 0.25 and abs(wz - rz) <= 1.5) else rz
+        gz = rz
+        projected["goal_height_source"] = "current_floor_snap_seed"
     goal_mem = [gx, gy, gz]
 
     if not daemon.is_within_observed_map(goal_mem, max_margin_m=1.2):

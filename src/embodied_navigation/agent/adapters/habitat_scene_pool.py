@@ -44,6 +44,10 @@ T = TypeVar("T")
 _SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+class ReferenceStateRestoreError(RuntimeError):
+    """A reference camera capture failed to restore shared simulation state."""
+
+
 @dataclass
 class _SessionPoseSlot:
     generation: int
@@ -267,6 +271,7 @@ class SharedHabitatSceneHost:
                 return
             self._ready.set()
 
+            restore_failure = None
             while True:
                 item = self._cmd_q.get()
                 if item is None:
@@ -276,6 +281,8 @@ class SharedHabitatSceneHost:
                     continue
                 try:
                     if session_id is not None:
+                        if restore_failure is not None:
+                            raise RuntimeError("scene_quarantined_after_reference_restore") from restore_failure
                         sid = str(session_id).strip()
                         slot = self._slots.get(sid)
                         if slot is None or (
@@ -304,6 +311,8 @@ class SharedHabitatSceneHost:
                         res = fn(sim) if fn is not None else None
                     fut.set_result(res)
                 except BaseException as exc:
+                    if isinstance(exc, ReferenceStateRestoreError):
+                        restore_failure = exc
                     fut.set_exception(exc)
         finally:
             if sim is not None and hasattr(sim, "close"):

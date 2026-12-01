@@ -10,7 +10,8 @@ unseen validation scenes.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections import defaultdict
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -35,61 +36,41 @@ class BenchmarkScorerProfile:
     success_distance_m: float
     require_stop: bool = True
     description: str = ""
+    source: str = "repository comparison"
+    version: str = "first-stop-same-instance"
+
+    @property
+    def column(self) -> str:
+        return next(name for name, criterion, radius in DEFAULT_PARITY_COLUMNS
+                    if (criterion, radius) == (self.criterion, self.success_distance_m))
+
+    @property
+    def comparator(self) -> str:
+        return "<" if self.criterion == "viewpoint_geodesic" else "<="
 
 
-BENCHMARK_PROFILES: dict[str, BenchmarkScorerProfile] = {
-    "hm3d_objectnav_v2": BenchmarkScorerProfile(
-        name="hm3d_objectnav_v2",
-        criterion="viewpoint_geodesic",
-        success_distance_m=0.25,
-        require_stop=True,
-        description="Official Habitat HM3D ObjectNav viewpoint geodesic <= 0.25 m with explicit STOP.",
-    ),
-    "ovon_1m": BenchmarkScorerProfile(
-        name="ovon_1m",
-        criterion="viewpoint_geodesic",
-        success_distance_m=1.0,
-        require_stop=True,
-        description="HM3D-OVON / SuperNav 1.0 m viewpoint geodesic with explicit STOP.",
-    ),
-    "ovon_025m": BenchmarkScorerProfile(
-        name="ovon_025m",
-        criterion="viewpoint_geodesic",
-        success_distance_m=0.25,
-        require_stop=True,
-        description="HM3D-OVON tight 0.25 m viewpoint geodesic with explicit STOP.",
-    ),
-    "goat_bench_025m": BenchmarkScorerProfile(
-        name="goat_bench_025m",
-        criterion="viewpoint_geodesic",
-        success_distance_m=0.25,
-        require_stop=True,
-        description="GOAT-Bench nav.py viewpoint geodesic <= 0.25 m with explicit STOP.",
-    ),
-    "goat_bench_1m": BenchmarkScorerProfile(
-        name="goat_bench_1m",
-        criterion="viewpoint_geodesic",
-        success_distance_m=1.0,
-        require_stop=True,
-        description="GOAT-Bench relaxed 1.0 m viewpoint geodesic with explicit STOP.",
-    ),
-    "dual_gate_1m": BenchmarkScorerProfile(
-        name="dual_gate_1m",
-        criterion="dual_gate",
-        success_distance_m=1.0,
-        require_stop=True,
-        description="Repo dual-gate (geo <= min(1.0, 0.6*r) AND euc <= 1.0 m) with explicit STOP.",
-    ),
-    "dual_gate_1p8m": BenchmarkScorerProfile(
-        name="dual_gate_1p8m",
-        criterion="dual_gate",
-        success_distance_m=1.8,
-        require_stop=True,
-        description="Repo dual-gate (geo <= 1.0 m AND euc <= 1.8 m) with explicit STOP.",
-    ),
+_STRETCH_CONFIG = "https://github.com/facebookresearch/habitat-challenge/blob/main/configs/habitat/task/objectnav_v2_challenge.yaml"
+_OVON_MEASURE = "https://github.com/naokiyokoyama/ovon/blob/main/ovon/measurements/nav.py"
+_GOAT_MEASURE = "https://github.com/Ram81/goat-bench/blob/main/goat_bench/measurements/nav.py"
+
+BENCHMARK_PROFILES = {
+    p.name: p for p in (
+        BenchmarkScorerProfile("objectnav_v2_stretch", "viewpoint_geodesic", 0.1, source=_STRETCH_CONFIG),
+        BenchmarkScorerProfile("hm3d_objectnav_legacy_1m", "viewpoint_geodesic", 1.0),
+        BenchmarkScorerProfile("hm3d_objectnav_v2", "viewpoint_geodesic", 0.25,
+                               description="Historical repository 0.25 m comparison."),
+        BenchmarkScorerProfile("hm3d_ovon", "viewpoint_geodesic", 1.0, source=_OVON_MEASURE),
+        BenchmarkScorerProfile("ovon_1m", "viewpoint_geodesic", 1.0, source=_OVON_MEASURE),
+        BenchmarkScorerProfile("ovon_025m", "viewpoint_geodesic", 0.25),
+        BenchmarkScorerProfile("goat_bench_025m", "viewpoint_geodesic", 0.25, source=_GOAT_MEASURE),
+        BenchmarkScorerProfile("goat_bench_1m", "viewpoint_geodesic", 1.0),
+        BenchmarkScorerProfile("dual_gate_1m", "dual_gate", 1.0),
+        BenchmarkScorerProfile("dual_gate_1p8m", "dual_gate", 1.8),
+    )
 }
 
 DEFAULT_PARITY_COLUMNS: tuple[tuple[str, str, float], ...] = (
+    ("vp_geo_0_1m", "viewpoint_geodesic", 0.1),
     ("vp_geo_0_25m", "viewpoint_geodesic", 0.25),
     ("vp_geo_1_0m", "viewpoint_geodesic", 1.0),
     ("vp_geo_1_8m", "viewpoint_geodesic", 1.8),
@@ -112,7 +93,10 @@ def extract_scene_code(scene_id: str) -> str:
 
 def classify_scene_split(scene_id: str) -> str:
     """Strictly separate the 5-scene Dev subset from unseen validation scenes."""
-    return "dev_5scenes" if extract_scene_code(scene_id) in DEV_5_SCENES else "unseen"
+    code = extract_scene_code(scene_id)
+    if code in DEV_5_SCENES:
+        return "dev_5scenes"
+    return "unseen" if re.fullmatch(r"[0-9]{5}", code) else "unknown"
 
 
 def wilson_ci(successes: int, total: int, z: float = 1.959963984540054) -> tuple[float, float]:
@@ -173,7 +157,7 @@ def _classify_failure_bucket(
     scene_status: str,
     trace_audit: Mapping[str, Any] | None,
 ) -> str:
-    if not valid_gt:
+    if not valid_gt or skipped_reason:
         return skipped_reason or "no_reachable_gt"
     term = str(termination_reason or "").strip().lower()
     st = str(scene_status or "ok").strip().lower()
@@ -244,19 +228,21 @@ def evaluate_subtask_parity(
             and float(subtask_row.get("sr", 0.0) or 0.0) > 0.0
         )
     )
-    if has_first_stop_geo:
+    explicit_attempt = subtask_row.get("first_stop_attempted")
+    first_event = explicit_attempt if isinstance(explicit_attempt, bool) else bool(
+        has_first_stop_geo or first_stop_rejected_or_false
+        or subtask_row.get("first_stop_traveled_m") is not None
+        or isinstance(first_stop_reached_map, Mapping) and bool(first_stop_reached_map)
+        or subtask_row.get("first_stop_status") in ("reachable", "unreachable")
+    )
+    first_flags = subtask_row.get("first_stop_radius_flags") or {}
+    end_flags = subtask_row.get("end_radius_flags") or {}
+    if first_event:
         vp_stop_called = True
         vp_stop_geo = _to_finite_float(subtask_row.get("first_stop_gt_geo_m"))
-        vp_traveled = max(
-            0.0,
-            float(
-                subtask_row.get("first_stop_traveled_m")
-                if subtask_row.get("first_stop_traveled_m") is not None
-                else traveled_m
-            ),
-        )
+        vp_traveled = max(0.0, float(subtask_row.get("first_stop_traveled_m") or 0.0))
     else:
-        vp_stop_called = bool(stop_called and not first_stop_rejected_or_false)
+        vp_stop_called = bool(stop_called and explicit_attempt is not False)
         vp_stop_geo = end_geo if vp_stop_called else float("inf")
         vp_traveled = traveled_m
 
@@ -271,34 +257,53 @@ def evaluate_subtask_parity(
     if valid_gt and bucket not in ("crashed",):
         for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
             if criterion == "viewpoint_geodesic":
-                end_reached = is_official_viewpoint_reached(vp_stop_geo, radius_m)
+                sr_known = True
+                end_reached = first_flags.get(col_name, is_official_viewpoint_reached(vp_stop_geo, radius_m))
+                if first_event and subtask_row.get("first_stop_status") == "unreachable":
+                    end_reached = False
                 if isinstance(first_stop_reached_map, Mapping) and isinstance(
                     first_stop_reached_map.get(col_name), bool
                 ):
                     traj_reached = bool(first_stop_reached_map[col_name])
                     osr_exact = True
                 elif (
-                    not has_first_stop_geo
-                    and not first_stop_rejected_or_false
+                    not first_event
                     and isinstance(reached_map, Mapping)
                     and isinstance(reached_map.get(col_name), bool)
                 ):
                     traj_reached = bool(reached_map[col_name])
                     osr_exact = True
-                elif has_min_geo and not has_first_stop_geo and not first_stop_rejected_or_false:
+                elif has_min_geo and not first_event:
                     traj_reached = is_official_viewpoint_reached(min_geo, radius_m)
                     osr_exact = False
                 else:
-                    traj_reached = is_official_viewpoint_reached(end_geo, radius_m) if not first_stop_rejected_or_false else end_reached
+                    traj_reached = end_reached if first_event else is_official_viewpoint_reached(end_geo, radius_m)
                     osr_exact = False
                 success = bool(vp_stop_called and end_reached)
-                spl_val = compute_spl(success, opt_geo, vp_traveled)
+                path_known = not first_event or subtask_row.get("first_stop_traveled_m") is not None
+                spl_val = compute_spl(success and path_known, opt_geo, vp_traveled)
             else:
                 has_same_step_flag = (
                     isinstance(reached_map, Mapping)
                     and isinstance(reached_map.get(col_name), bool)
                 )
-                end_reached = is_geodesic_target_reached(end_geo, end_euc, radius_m)
+                # Legacy reports only provide independent minima; their old point
+                # estimate is an upper bound on a same-instance endpoint hit.
+                matching_radius = _to_finite_float(row_stop_radius) == radius_m
+                recorded_sr = subtask_row.get("sr")
+                recorded_hit = matching_radius and recorded_sr == 1
+                recorded_stop = matching_radius and stop_called and recorded_sr in (0, 1)
+                endpoint_possible = True
+                if isinstance(end_flags.get(col_name), bool):
+                    end_reached = end_flags[col_name]
+                elif recorded_stop:
+                    end_reached = recorded_hit
+                else:
+                    endpoint_possible = is_geodesic_target_reached(end_geo, end_euc, radius_m)
+                    # Preserve the old scored success estimate only for scored legacy
+                    # rows. Independent minima alone cannot establish a positive hit.
+                    end_reached = recorded_sr == 1 and endpoint_possible
+                path_known = True
                 if has_same_step_flag:
                     traj_reached = bool(reached_map[col_name])
                     osr_exact = True
@@ -311,10 +316,25 @@ def evaluate_subtask_parity(
                 success = bool(stop_called and end_reached)
                 spl_val = compute_spl(success, opt_geo, traveled_m)
 
+                sr_known = isinstance(end_flags.get(col_name), bool) or not stop_called or recorded_stop or not endpoint_possible
+
+            dual = criterion == "dual_gate"
+            paired = not dual or isinstance(end_flags.get(col_name), bool)
+            if not dual and first_event and not has_first_stop_geo and not first_flags:
+                sr_known = subtask_row.get("first_stop_status") == "unreachable"
+            osr = float(traj_reached or success)
+            sr = float(success)
+            # A prefix miss is unproven when only the first STOP sample exists.
+            osr_lo = osr if paired else float(recorded_hit or (matching_radius and recorded_osr))
+            osr_hi = osr if osr_exact or osr else 1.0
             metrics[col_name] = {
+                "same_instance_exact": paired,
+                "sr_bounds": [sr, sr] if sr_known else [0.0, 1.0],
+                "osr_bounds": [osr_lo, osr_hi],
+                "spl_exact": path_known and sr_known,
                 "sr": 1.0 if success else 0.0,
                 "osr": 1.0 if (traj_reached or success) else 0.0,
-                "spl": round(float(spl_val), 4),
+                "spl": float(spl_val),
                 "osr_exact": osr_exact,
             }
     else:
@@ -337,13 +357,26 @@ def evaluate_subtask_parity(
         "included": bool(valid_gt and bucket != "crashed"),
         "outcome_bucket": bucket,
         "stop_called": bool(stop_called),
+        "first_stop_attempted": (
+            explicit_attempt if isinstance(explicit_attempt, bool)
+            else (True if first_event or vp_stop_called else None)
+        ),
+        "first_stop_status": subtask_row.get("first_stop_status"),
+        "first_stop_gt_geo_m": subtask_row.get("first_stop_gt_geo_m"),
+        "first_stop_gt_euc_m": subtask_row.get("first_stop_gt_euc_m"),
+        "first_stop_traveled_m": subtask_row.get("first_stop_traveled_m"),
+        "first_stop_radius_flags": subtask_row.get("first_stop_radius_flags"),
+        "first_stop_reached_by_radius": first_stop_reached_map,
+        "end_radius_flags": subtask_row.get("end_radius_flags"),
+        "reached_by_radius": reached_map,
+        "stop_radius_m": row_stop_radius,
         "termination_reason": term or None,
-        "optimal_geodesic_m": (round(opt_geo, 3) if math.isfinite(opt_geo) else None),
-        "traveled_m": round(traveled_m, 3),
-        "end_gt_geo_m": (round(end_geo, 3) if math.isfinite(end_geo) else None),
-        "end_gt_euc_m": (round(end_euc, 3) if math.isfinite(end_euc) else None),
-        "min_gt_geo_m": (round(min_geo, 3) if math.isfinite(min_geo) else None),
-        "min_gt_euc_m": (round(min_euc, 3) if math.isfinite(min_euc) else None),
+        "optimal_geodesic_m": (opt_geo if math.isfinite(opt_geo) else None),
+        "traveled_m": subtask_row.get("traveled_m"),
+        "end_gt_geo_m": (end_geo if math.isfinite(end_geo) else None),
+        "end_gt_euc_m": (end_euc if math.isfinite(end_euc) else None),
+        "min_gt_geo_m": (min_geo if math.isfinite(min_geo) else None),
+        "min_gt_euc_m": (min_euc if math.isfinite(min_euc) else None),
         "false_stops": int(subtask_row.get("false_stops", 0) or 0),
         "first_stop_sr": float(subtask_row.get("first_stop_sr", 0.0) or 0.0),
         "steps_used": int(subtask_row.get("steps_used", 0) or 0),
@@ -473,10 +506,16 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         out["columns"][col_name] = {
             "sr": round(sr_hits / n, 4) if n else 0.0,
             "sr_hits": sr_hits,
+            "same_instance_unverified": sum(not r["metrics"][col_name]["same_instance_exact"] for r in included),
+            **{metric + "_bounds": [
+                round(sum(r["metrics"][col_name][metric + "_bounds"][i] for r in included) / n, 4)
+                if n else 0.0 for i in range(2)
+            ] for metric in ("sr", "osr")},
             "sr_wilson_ci95": [ci_lo, ci_hi],
             "osr": round(osr_hits / n, 4) if n else 0.0,
             "osr_hits": osr_hits,
             "osr_exact": osr_exact_all,
+            "spl_sum": spl_sum,
             "spl": round(spl_sum / n, 4) if n else 0.0,
         }
     return out
@@ -494,8 +533,6 @@ def _aggregate_split_bundle(records: Sequence[Mapping[str, Any]]) -> dict[str, A
 
 def _discover_report_files(run_dir: Path) -> list[Path]:
     root = Path(run_dir)
-    if (root / "habitat_eval_report.json").is_file():
-        return [root / "habitat_eval_report.json"]
     found = sorted(root.glob("**/habitat_eval_report.json"))
     return [p for p in found if p.is_file()]
 
@@ -507,74 +544,113 @@ def replay_run_directory(
 ) -> dict[str, Any]:
     """Replay all closed-loop Habitat reports & traces under ``run_dir`` for parity & reconciliation."""
     root = Path(run_dir)
-    report_paths = _discover_report_files(root)
     manifest_path = root / "manifest.json"
     manifest_info: dict[str, Any] = {}
+    corrupt_reports: dict[str, str] = {}
     if manifest_path.is_file():
         try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                manifest_info = loaded
-        except ValueError:
+            manifest_info = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest_info, dict):
+                raise ValueError("expected manifest object")
+        except (OSError, ValueError) as exc:
+            corrupt_reports["manifest.json"] = str(exc)
             manifest_info = {}
 
-    records: list[dict[str, Any]] = []
+    key_fields = ("benchmark", "scene_id", "episode_id", "subtask_id")
+
+    def key_for(row: Mapping[str, Any]) -> tuple[str, ...]:
+        return tuple(str(row.get(field, "")) for field in key_fields)
+
+    plan_rows = manifest_info.get("planned_subtasks")
+    has_plan = isinstance(plan_rows, list)
+    if has_plan and not all(isinstance(row, dict) and all(k in row for k in key_fields)
+                            for row in plan_rows):
+        has_plan = False
+    if plan_rows is not None and not has_plan:
+        corrupt_reports["manifest.json"] = "invalid planned_subtasks"
+    planned = {key_for(row): row for row in plan_rows} if has_plan else {}
+    report_paths = _discover_report_files(root)
+    if has_plan and any(str(row.get("report_path", "")).startswith("episodes/")
+                        for row in planned.values()):
+        report_paths = sorted((root / "episodes").rglob("*.json"))
+
+    observations = defaultdict(list)
     per_scene: dict[str, dict[str, Any]] = {}
     seen_scene_codes: set[str] = set()
     crashed_scenes: list[dict[str, Any]] = []
-
+    failed_episodes = set()
     for rp in report_paths:
-        rep = json.loads(rp.read_text(encoding="utf-8"))
-        scene_id = str(rep.get("scene_id") or rp.parent.name)
-        scene_code = extract_scene_code(scene_id)
+        relative = rp.relative_to(root).as_posix()
+        try:
+            rep = json.loads(rp.read_text(encoding="utf-8"))
+            if not isinstance(rep, dict) or not isinstance(rep.get("subtasks"), list):
+                raise ValueError("expected report object with subtask list")
+            scene_id = str(rep.get("scene_id") or "unknown")
+            scene_code = extract_scene_code(scene_id)
+            scene_status = str(rep.get("status") or "ok")
+            trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
+            scene_recs = []
+            for idx, sub in enumerate(rep["subtasks"], start=1):
+                if not isinstance(sub, dict):
+                    raise ValueError("expected subtask object")
+                sid = str(sub.get("subtask_id") or f"goal_{idx:02d}")
+                rec = evaluate_subtask_parity(
+                    sub, scene_id=scene_id, subtask_index=idx,
+                    scene_status=scene_status, trace_audit=trace_map.get(sid),
+                )
+                rec["gt_status"] = (
+                    "unknown" if "valid_gt" not in sub and rec["outcome_bucket"] == "crashed"
+                    else ("valid" if rec["valid_gt"] else "invalid")
+                )
+                rec.update(benchmark=str(rep.get("benchmark", "")),
+                           episode_id=str(rep.get("episode_id", "")), report_path=relative)
+                scene_recs.append(rec)
+        except (ValueError, TypeError, OSError, AttributeError, OverflowError) as exc:
+            corrupt_reports[relative] = str(exc)
+            continue
+
         seen_scene_codes.add(scene_code)
-        scene_status = str(rep.get("status") or "ok")
-        trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
-
-        scene_recs: list[dict[str, Any]] = []
-        for idx, sub in enumerate(rep.get("subtasks") or (), start=1):
-            if not isinstance(sub, dict):
-                continue
-            sid = str(sub.get("subtask_id") or f"goal_{idx:02d}")
-            rec = evaluate_subtask_parity(
-                sub,
-                scene_id=scene_id,
-                subtask_index=idx,
-                scene_status=scene_status,
-                trace_audit=trace_map.get(sid),
-            )
-            records.append(rec)
-            scene_recs.append(rec)
-
+        for rec in scene_recs:
+            observations[key_for(rec)].append(rec)
         if scene_status.lower() in ("error", "crashed"):
-            crashed_scenes.append(
-                {
-                    "scene_id": scene_id,
-                    "scene_code": scene_code,
-                    "split": classify_scene_split(scene_id),
-                    "completed_subtasks": sum(1 for r in scene_recs if r.get("included")),
-                    "error": str(
-                        rep.get("error")
-                        or ("scene_crashed_partial_subtasks" if scene_recs else "scene_crashed_without_subtasks")
-                    ),
-                }
-            )
-        per_scene[rp.parent.name] = {
-            "scene_id": scene_id,
-            "scene_code": scene_code,
-            "split": classify_scene_split(scene_id),
-            "status": scene_status,
-            "eval_mode": rep.get("eval_mode"),
-            "reported_1p8m": {
-                "sr": rep.get("sr"),
-                "osr": rep.get("osr"),
-                "spl": rep.get("spl"),
-                "false_stops": rep.get("false_stops"),
-            },
+            failed_episodes.add((str(rep.get("benchmark", "")), scene_id, str(rep.get("episode_id", ""))))
+            crashed_scenes.append({
+                "scene_id": scene_id, "scene_code": scene_code,
+                "split": classify_scene_split(scene_id),
+                "completed_subtasks": sum(1 for r in scene_recs if r.get("included")),
+                "error": str(rep.get("error") or "scene_crashed"),
+            })
+        per_scene[relative] = {
+            "scene_id": scene_id, "scene_code": scene_code, "split": classify_scene_split(scene_id),
+            "status": scene_status, "eval_mode": rep.get("eval_mode"),
+            "reported_1p8m": {k: rep.get(k) for k in ("sr", "osr", "spl", "false_stops")},
             "parity": _aggregate_records(scene_recs),
         }
 
-    expected_codes = [extract_scene_code(s) for s in expected_scenes if str(s).strip()]
+    records = []
+    reconciliation = []
+    for key in sorted(set(planned) | set(observations)):
+        rows = observations.get(key, ())
+        if has_plan and key not in planned:
+            status = "unexpected"
+        elif len(rows) > 1:
+            status = "duplicate"
+        elif rows:
+            status = "read"
+            records.append(rows[0])
+        elif planned[key].get("report_path") in corrupt_reports:
+            status = "corrupt"
+        elif key[:3] in failed_episodes:
+            status = "crashed"
+        else:
+            status = "missing"
+        reconciliation.append({
+            **dict(zip(key_fields, key)), "status": status,
+            "report_paths": [r["report_path"] for r in rows] or [planned[key].get("report_path")],
+        })
+
+    expected_codes = sorted({extract_scene_code(s) for s in expected_scenes if str(s).strip()}
+                            or {extract_scene_code(key[1]) for key in planned})
     missing_scenes = [c for c in expected_codes if c not in seen_scene_codes]
 
     dev_records = [r for r in records if r["split"] == "dev_5scenes"]
@@ -596,6 +672,12 @@ def replay_run_directory(
         if manifest_info
         else {},
         "denominator_reconciliation": {
+            "subtasks_planned": len(planned) if has_plan else None,
+            "subtasks_read": len(records),
+            "subtasks_valid_gt": sum(r["gt_status"] == "valid" for r in records),
+            "subtasks_unknown_gt": sum(r["gt_status"] == "unknown" for r in records),
+            "reports_corrupt": corrupt_reports,
+            "subtask_receipts": reconciliation,
             "scenes_expected": len(expected_codes) if expected_codes else len(seen_scene_codes),
             "scenes_found": len(seen_scene_codes),
             "scenes_crashed": len(crashed_scenes),
@@ -615,6 +697,7 @@ def replay_run_directory(
             "all": _aggregate_split_bundle(records),
             "dev_5scenes": _aggregate_split_bundle(dev_records),
             "unseen": _aggregate_split_bundle(unseen_records),
+            "unknown": _aggregate_split_bundle([r for r in records if r["split"] == "unknown"]),
         },
         "per_scene": per_scene,
         "per_subtask": records,
@@ -635,13 +718,16 @@ def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
         f"timed_out={denom.get('subtasks_timed_out', 0)} | budget_exhausted={denom.get('subtasks_budget_exhausted', 0)} | "
         f"stop_called={denom.get('subtasks_stop_called', 0)}",
         "",
+        f"- Planned subtasks={denom.get('subtasks_planned')} | read={denom.get('subtasks_read')} | "
+        f"valid GT={denom.get('subtasks_valid_gt')} | corrupt reports={len(denom.get('reports_corrupt', {}))}",
+        "",
         "## 2. Split Parity (`1.0 m` / `1.8 m` & Official Viewpoint Geodesic `0.25 m / 1.0 m`)",
         "",
-        "| Split | Slice | N | `vp_geo@0.25m` SR / SPL | `vp_geo@1.0m` SR / SPL | `dual_gate@1.0m` SR / SPL | `dual_gate@1.8m` SR / OSR / SPL | 95% CI (`dual@1.8m`) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| Split | Slice | N | `vp_geo@0.1m` SR / SPL | `vp_geo@0.25m` SR / SPL | `vp_geo@1.0m` SR / SPL | `dual_gate@1.0m` SR / SPL | `dual_gate@1.8m` SR / OSR / SPL | 95% CI (`dual@1.8m`) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     splits = report.get("splits", {})
-    for s_key in ("all", "dev_5scenes", "unseen"):
+    for s_key in ("all", "dev_5scenes", "unseen", "unknown"):
         bundle = splits.get(s_key, {})
         for slice_key in ("overall", "subtask_1", "subtasks_2_plus"):
             agg = bundle.get(slice_key, {})
@@ -649,6 +735,7 @@ def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
             if n_inc == 0 and s_key != "all":
                 continue
             cols = agg.get("columns", {})
+            c01 = cols.get("vp_geo_0_1m", {})
             c025 = cols.get("vp_geo_0_25m", {})
             c10v = cols.get("vp_geo_1_0m", {})
             c10d = cols.get("dual_gate_1_0m", {})
@@ -656,6 +743,7 @@ def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
             ci = c18d.get("sr_wilson_ci95", [0.0, 0.0])
             lines.append(
                 f"| `{s_key}` | `{slice_key}` | {n_inc} | "
+                f"{c01.get('sr', 0.0)*100:.2f}% / {c01.get('spl', 0.0):.4f} | "
                 f"{c025.get('sr', 0.0)*100:.2f}% / {c025.get('spl', 0.0):.4f} | "
                 f"{c10v.get('sr', 0.0)*100:.2f}% / {c10v.get('spl', 0.0):.4f} | "
                 f"{c10d.get('sr', 0.0)*100:.2f}% / {c10d.get('spl', 0.0):.4f} | "

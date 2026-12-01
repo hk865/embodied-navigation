@@ -23,11 +23,14 @@ class DepthOccupancyGrid:
         max_depth_m: float = 5.5,
         floor_band_m: float = 0.25,
         obstacle_max_h_m: float = 1.60,
+        body_width_m: float = 0.40,
     ) -> None:
         self.resolution_m = float(resolution_m)
         self.hfov_deg = float(hfov_deg)
         self.camera_height_m = float(camera_height_m)
         self.max_depth_m = float(max_depth_m)
+        self.body_width_m = float(body_width_m)
+        self._support_heights: dict[tuple[int, int, int], float] = {}
         self.floor_band_m = float(floor_band_m)
         self.obstacle_max_h_m = float(obstacle_max_h_m)
         # Per floor-bucket (rounded 1.8 m bins) cell dict: (ix, iy) -> 0 (free) or 1 (occupied)
@@ -171,6 +174,12 @@ class DepthOccupancyGrid:
                             rec["sum_y"] += yw_u
                             rec["extreme_z"] = max(float(rec["extreme_z"]), zw_u)
 
+        # Only measured floor/ascending tread returns carry support heights.
+        # Intermediate ray-carved cells prove visibility, not a supporting surface.
+        support = is_free | is_stair_up_mask
+        for xw, yw, zw in zip(wx[support], wy[support], z_cam[support] + rz):
+            self._support_heights[(fk, *self._to_cell(xw, yw))] = float(zw)
+
         # Carve free space along horizontal rays up to 85% of obstacle distance
         for xw, yw in zip(wx[is_free], wy[is_free]):
             cell = self._to_cell(float(xw), float(yw))
@@ -189,6 +198,57 @@ class DepthOccupancyGrid:
                 if grid.get(c_mid) != 1:
                     grid[c_mid] = 0
             grid[self._to_cell(float(xw), float(yw))] = 1
+
+    def observed_support_height(self, x: float, y: float, source_floor_z: float) -> float | None:
+        ix, iy = self._to_cell(x, y)
+        if self._grid_for(source_floor_z).get((ix, iy)) == 1:
+            return None
+        return self._support_heights.get((self._floor_key(source_floor_z), ix, iy))
+
+    def swept_clearance(self, pose_xyz_mem: Sequence[float], heading: float, *,
+                        max_range_m: float = 4.5) -> dict:
+        """Sweep a full body-width cross section and stop confirmed free space at unknown."""
+        rx, ry, rz = pose_xyz_mem
+        grid = self._grid_for(rz)
+        ca, sa = math.cos(heading), math.sin(heading)
+        half = self.body_width_m * 0.5
+        # Test every cell touched by each swept rectangle using separating axes.
+        # A forward interval is certified only when all overlapping cells are observed free.
+        step = self.resolution_m
+        limit = float(max_range_m)
+        confirmed = 0.0
+        first_unknown = None
+        first_obstacle = None
+        for i in range(math.ceil(limit / step)):
+            start, end = i * step, min((i+1)*step, limit)
+            radius = 0.5 * (end-start)
+            mx, my = rx + (start+radius)*ca, ry + (start+radius)*sa
+            ex, ey = radius*abs(ca)+half*abs(sa), radius*abs(sa)+half*abs(ca)
+            # Exclude cells only touching the outer boundary.
+            eps = 1e-9
+            x0, y0 = self._to_cell(mx-ex+eps, my-ey+eps)
+            x1, y1 = self._to_cell(mx+ex-eps, my+ey-eps)
+            margin = 0.5*step*(abs(ca)+abs(sa))
+            states = set()
+            for ix in range(x0, x1+1):
+                for iy in range(y0, y1+1):
+                    x, y = self._from_cell(ix, iy)
+                    dx, dy = x-mx, y-my
+                    if (abs(dx*ca+dy*sa) < radius+margin-eps and
+                            abs(dy*ca-dx*sa) < half+margin-eps):
+                        states.add(grid.get((ix, iy)))
+            if 1 in states:
+                first_obstacle = start
+                break
+            if None in states and first_unknown is None:
+                first_unknown = start
+            if first_unknown is None:
+                confirmed = end
+        state = ("unknown" if first_unknown is not None else
+                 "occupied" if first_obstacle is not None else "free")
+        return {"state": state, "verified_free_m": confirmed,
+                "obstacle_m": first_obstacle, "first_unknown_m": first_unknown,
+                "range_limit_m": limit, "body_width_m": self.body_width_m}
 
     def estimate_clearance_profile(
         self,

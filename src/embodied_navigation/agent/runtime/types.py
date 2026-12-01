@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,8 @@ class ImageAttachment:
 
     path: Path
     label: str = ""
+    frame_id: str = ""
+    on_encoded: Callable[[int, int], tuple[str, Callable[[], None]]] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class AssistantTurn:
     provider_used: str = ""
     model_used: str = ""
     fallback_switched_from: str = ""
+    attachments_omitted: bool = False
 
 
 @dataclass(frozen=True)

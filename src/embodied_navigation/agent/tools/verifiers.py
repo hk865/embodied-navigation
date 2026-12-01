@@ -7,7 +7,6 @@ from typing import Any, Callable
 
 from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
 from embodied_navigation.agent.tools.observation_views import (
-    compute_bearing_clearance_m,
     measure_detection_foreground_depth_m,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
@@ -26,6 +25,7 @@ class ObjectNavFinishVerifier:
         stop_radius_m: float,
         max_surface_distance_m: float | None = None,
         min_forward_clearance_m: float = 0.40,
+        stop_advances_subtask: bool = False,
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
         self.daemon = daemon
@@ -37,6 +37,7 @@ class ObjectNavFinishVerifier:
             else None
         )
         self.min_forward_clearance_m = max(0.0, float(min_forward_clearance_m))
+        self.stop_advances_subtask = stop_advances_subtask
         self.on_attempt_cb = on_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
@@ -53,6 +54,12 @@ class ObjectNavFinishVerifier:
                 reason="target_label_mismatch",
                 metadata={"claimed": claimed, "expected": self.target_category},
             )
+            if self.on_attempt_cb and not self.stop_advances_subtask:
+                self.on_attempt_cb(res)
+            return res
+
+        if self.stop_advances_subtask:
+            res = FinishCheckResult(allowed=True, reason="subtask_stop")
             if self.on_attempt_cb:
                 self.on_attempt_cb(res)
             return res
@@ -176,7 +183,7 @@ class ObjectNavFinishVerifier:
                 cand_matches = [
                     g
                     for g in (getattr(self.daemon, "current_detections", ()) or ())
-                    if _label_strict_match(self.target_category, getattr(g, "label", ""))
+                    if label_strict_match(self.target_category, getattr(g, "label", ""))
                     and not bool(getattr(g, "abstain", False))
                 ]
                 if cand_matches:
@@ -193,18 +200,17 @@ class ObjectNavFinishVerifier:
                         depth_m = obs.get("depth_sensor")
                 measured_surface_m = measure_detection_foreground_depth_m(depth_m, surface_det)
                 bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
-                clearance_m = compute_bearing_clearance_m(
-                    getattr(self.daemon, "occ_grid", None),
-                    robot_mem,
-                    yaw_rad,
-                    bearing_deg=bearing_deg,
-                )
+                grid = getattr(self.daemon, "occ_grid", None)
+                sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))
+                         if grid is not None else None)
+                obstacle = sweep["obstacle_m"] if sweep else None
                 if (
                     measured_surface_m is not None
                     and measured_surface_m > self.max_surface_distance_m
-                    and (clearance_m is None or clearance_m >= self.min_forward_clearance_m)
+                    and (obstacle is None or obstacle >= self.min_forward_clearance_m)
                 ):
-                    clr_note = f"{clearance_m:.2f} m" if clearance_m is not None else "open"
+                    clearance_m = sweep["verified_free_m"] if sweep else None
+                    clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
                     res = FinishCheckResult(
                         allowed=False,
                         reason="target_surface_too_far",
@@ -213,6 +219,7 @@ class ObjectNavFinishVerifier:
                             "measured_surface_m": measured_surface_m,
                             "max_surface_distance_m": self.max_surface_distance_m,
                             "forward_clearance_m": clearance_m,
+                            "forward_clearance_evidence": sweep,
                             "bearing_deg": round(bearing_deg, 1),
                             "hint": (
                                 f"STOP rejected: visible '{self.target_category}' foreground depth is "

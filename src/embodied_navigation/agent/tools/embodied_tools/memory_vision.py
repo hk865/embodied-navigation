@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
@@ -234,7 +235,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     except (TypeError, ValueError):
         bearing = 0.0
     obs = daemon.sim.get_sensor_observations()
-    patch = measure_depth_bearing_patch(obs["depth_sensor"], bearing)
+    patch = measure_depth_bearing_patch(obs["depth_sensor"], bearing, hfov_deg=ctx.cam_hfov_deg)
     if patch is None:
         return ToolResult(
             call_id=call.call_id,
@@ -252,6 +253,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         confidence=0.8,
         producer="vlm_depth_grounded",
         range_source="habitat_depth_raycast",
+        attributes=("height_unknown",),
         evidence_frame="habitat_world",
         evidence_stamp_s=float(seq),
     )
@@ -262,7 +264,9 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             "grounded": True,
             "object_id": node.object_id,
             "label": node.label,
-            "surface_dist_m": round(d_meas, 2),
+            "surface_dist_m": round(math.hypot(lx, ly), 2),
+            "planar_depth_m": d_meas,
+            "height_valid": False,
             "keyframe_id": daemon.current_kf_id,
         },
     )

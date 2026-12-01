@@ -271,6 +271,7 @@ class EmbodiedAgentRuntime:
                     break
                 continue
             consecutive_transport_errors = 0
+            self.context.acknowledge_frame_delivery(messages, omitted=turn.attachments_omitted)
 
             if not turn.tool_calls:
                 consecutive_non_tool += 1

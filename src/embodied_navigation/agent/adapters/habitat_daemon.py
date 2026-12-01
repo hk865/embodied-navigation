@@ -101,7 +101,11 @@ class HabitatWorldDaemon:
         self.memory = HierarchicalMemoryStore(
             KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
         )
-        self.occ_grid = DepthOccupancyGrid()
+        def read_width(raw_sim: Any) -> float:
+            return 2.0 * float(raw_sim.agents[0].agent_config.radius)
+
+        self.body_width_m = sim.run_atomic(read_width) if hasattr(sim, "run_atomic") else read_width(sim)
+        self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
         self.texture_selector = TextureKeyframeSelector()
         self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
         self._init_room_prototypes()
@@ -171,7 +175,7 @@ class HabitatWorldDaemon:
             self._init_room_prototypes()
             self._last_kf_xyz = None
         if not keep_occupancy:
-            self.occ_grid = DepthOccupancyGrid()
+            self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
             self.motion_index.clear()
             self._last_motion_xyz = None
         self.current_kf_id = None

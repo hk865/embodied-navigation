@@ -16,6 +16,7 @@ from embodied_navigation.agent import (
     run_official_benchmark,
 )
 from embodied_navigation.agent.tools import APPROACH_PROFILES, MAP_FEED_MODES, SURROUND_MODES
+from embodied_navigation.agent.tools.habitat_scorer import BENCHMARK_PROFILES
 from embodied_navigation.common.llm_config import LlmClientConfig
 
 
@@ -24,6 +25,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Evaluate ObjectNav v2 / HM3D-OVON / GOAT-Bench .json.gz episodes with 5-way per-scene concurrency."
     )
     parser.add_argument("--benchmark", choices=OFFICIAL_BENCHMARKS, required=True)
+    parser.add_argument("--parity-profile", choices=sorted(BENCHMARK_PROFILES),
+                        help="Headline scoring profile. ObjectNav CLI defaults to HM3Dv2 Stretch (0.1 m).")
+    parser.add_argument("--goat-object-category-pool", action="store_true",
+                        help="Accept every instance in the GOAT object task category.")
+    parser.add_argument("--stop-advances-subtask", action="store_true",
+                        help="Advance the sequential task at its first STOP.")
+    parser.add_argument("--reset-occupancy-per-subtask", action="store_true",
+                        help="Start each subtask with a fresh occupancy map.")
     parser.add_argument("--episodes", required=True, help="Path to .json.gz file or dataset directory.")
     parser.add_argument("--scene-dataset", required=True, help="Path to .scene_dataset_config.json.")
     parser.add_argument("--scene-root", default="", help="Optional HM3D scene root for relative scene_id.")
@@ -112,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         benchmark=args.benchmark,
         stop_radius_m=float(args.stop_radius_m),
         max_primitive_steps=int(args.max_primitive_steps),
+        goat_object_category_pool=args.goat_object_category_pool,
         scenes=args.scenes or None,
         max_episodes=(int(args.max_episodes) if int(args.max_episodes) > 0 else None),
         episodes_per_scene=(
@@ -123,6 +133,10 @@ def main(argv: list[str] | None = None) -> int:
         scene_dataset_config=args.scene_dataset,
         scene_root=(args.scene_root or None),
         output_dir=args.output_dir,
+        parity_profile=args.parity_profile or ("objectnav_v2_stretch" if args.benchmark == "objectnav_v2" else None),
+        goat_object_category_pool=args.goat_object_category_pool,
+        stop_advances_subtask=args.stop_advances_subtask,
+        reset_occupancy_per_subtask=args.reset_occupancy_per_subtask,
         chat_client=chat_client,
         benchmark=args.benchmark,
         vision_endpoint=str(args.vision_endpoint or "").strip(),

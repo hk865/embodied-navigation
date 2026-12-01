@@ -9,7 +9,7 @@ import numpy as np
 
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     empty_radius_flags,
-    eval_radius_flags,
+    compute_geodesic_dist,
 )
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     hab_to_mem,
@@ -29,7 +29,7 @@ class EpisodeStepper:
         approach_profile: str,
         active_state: dict[str, Any],
         on_sim_fn: Callable[[Any, Callable[[Any], Any]], Any],
-        eval_gt_proximity_fn: Callable[..., tuple[float, float, bool, Any]],
+        eval_gt_proximity_fn: Callable[..., tuple[float, float, bool, Any, dict[str, bool]]],
     ) -> None:
         self.sim = sim
         self.daemon = daemon
@@ -46,7 +46,7 @@ class EpisodeStepper:
         raw_sim.pathfinder.seed((self.seed * 1009 + tag_offset * 97 + seq_val) & 0x7FFFFFFF)
 
     def record_step_proximity(self, raw_sim: Any, cur_h: np.ndarray, p: dict[str, Any]) -> None:
-        e_pt, g_pt, r_pt, _ = self._eval_gt_proximity(
+        e_pt, g_pt, r_pt, _, step_flags = self._eval_gt_proximity(
             raw_sim,
             cur_h,
             self.active_state["gt_list"],
@@ -58,7 +58,6 @@ class EpisodeStepper:
             p["min_euc"] = e_pt
         if r_pt:
             p["reached"] = True
-        step_flags = eval_radius_flags(e_pt, g_pt)
         p_flags = p.setdefault("radius_flags", empty_radius_flags())
         for k, v in step_flags.items():
             if v:
@@ -78,6 +77,11 @@ class EpisodeStepper:
                 r_map[k] = True
 
     def step_goal(self, goal_mem: Sequence[float]) -> dict[str, Any]:
+        rem_prims = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
+        max_prims = min(24, rem_prims)
+        if max_prims <= 0:
+            return {"status": "failed", "reason": "primitive_budget_exhausted", "traveled_m": 0.0, "primitives": 0}
+
         import habitat_sim
 
         goal_hab = np.asarray(mem_to_hab(goal_mem), dtype=np.float32)
@@ -86,16 +90,17 @@ class EpisodeStepper:
             sn = np.asarray(raw_sim.pathfinder.snap_point(goal_hab), dtype=np.float32)
             if not np.all(np.isfinite(sn)) or not raw_sim.pathfinder.is_navigable(sn):
                 return None
+            # Reject a snap to the opposite bank of a gap or another floor.
+            if np.linalg.norm((sn - goal_hab)[[0, 2]]) > 0.35 or abs(sn[1] - goal_hab[1]) > 0.45:
+                return None
+            start = raw_sim.agents[0].get_state().position
+            if not math.isfinite(compute_geodesic_dist(raw_sim, start, sn)):
+                return None
             return sn
 
         snapped = self._on_sim(self.sim, _snap)
         if snapped is None:
             return {"status": "blocked", "reason": "unreachable_goal", "traveled_m": 0.0, "primitives": 0}
-        rem_prims = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
-        max_prims = min(24, rem_prims)
-        if max_prims <= 0:
-            return {"status": "failed", "reason": "primitive_budget_exhausted", "traveled_m": 0.0, "primitives": 0}
-
         traveled = 0.0
         taken = 0
         arrived = False
@@ -159,13 +164,16 @@ class EpisodeStepper:
         finally:
             follower_box[0] = None
 
-        end_mem, _, _ = self.daemon.agent_pose()
+        end_mem, _, end_h = self.daemon.agent_pose()
+        residual_geo = self._on_sim(
+            self.sim, lambda raw: compute_geodesic_dist(raw, end_h, snapped)
+        )
         straight_rem = math.hypot(
             float(goal_mem[0]) - float(end_mem[0]),
             float(goal_mem[1]) - float(end_mem[1]),
         )
         straight_thresh = 0.35 if self.approach_profile == "strict_viewpoint" else 0.65
-        if arrived or straight_rem <= straight_thresh:
+        if residual_geo <= straight_thresh and abs(float(end_h[1] - snapped[1])) <= 0.35:
             st_str, reason = "completed", "waypoint_reached"
         elif taken == 0:
             st_str, reason = "blocked", (ferr or "follower_no_action")
@@ -178,15 +186,21 @@ class EpisodeStepper:
         return {
             "status": st_str,
             "reason": reason,
-            "traveled_m": round(traveled, 3),
+            "traveled_m": traveled,
             "primitives": taken,
-            "straight_line_to_goal_m": round(straight_rem, 2),
+            "straight_line_to_goal_m": straight_rem,
+            "remaining_geodesic_m": residual_geo if math.isfinite(residual_geo) else None,
+            "requested_goal_xyz": list(map(float, goal_mem)),
+            "snapped_goal_xyz": list(map(float, hab_to_mem(snapped))),
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],
         }
 
     def step_prims(self, act_name: str, count: int) -> dict[str, Any]:
         rem = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
+        if rem == 0:
+            return {"status": "failed", "reason": "primitive_budget_exhausted",
+                    "traveled_m": 0.0, "primitives": 0}
         n_run = min(max(1, int(count)), rem)
         traveled = 0.0
         done = 0
@@ -226,7 +240,7 @@ class EpisodeStepper:
             "status": "completed",
             "action": act_name,
             "primitives": done,
-            "traveled_m": round(traveled, 3),
+            "traveled_m": traveled,
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],
         }
@@ -362,20 +376,21 @@ class EpisodeStepper:
 
         end_mem, _, _ = self.daemon.agent_pose()
         dz = float(end_mem[2]) - float(start_mem[2])
-        if abs(dz) >= 1.2:
+        directed_dz = -dz if direction == "down" else dz
+        if directed_dz >= 1.2:
             st_str, reason = "completed", "floor_changed"
-        elif abs(dz) >= 0.35 or (taken > 0 and traveled >= 0.5):
+        elif directed_dz < -0.05:
+            st_str, reason = "blocked", "opposite_stair_direction"
+        elif directed_dz >= 0.35 or (taken > 0 and traveled >= 0.5):
             st_str, reason = "completed", "partial_stair_progress"
-        elif arrived:
-            st_str, reason = "completed", "stair_landing_reached"
         else:
             st_str, reason = "blocked", (ferr or "stair_no_progress")
         return {
             "status": st_str,
             "reason": reason,
             "direction": direction,
-            "dz_m": round(dz, 3),
-            "traveled_m": round(traveled, 3),
+            "dz_m": dz,
+            "traveled_m": traveled,
             "primitives": taken,
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],

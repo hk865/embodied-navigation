@@ -8,13 +8,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from embodied_navigation.agent.runtime import ImageAttachment
-from embodied_navigation.common.geometry import wrap_angle
+from embodied_navigation.agent.tools.observation_frames import ObservationFrameStore
+from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
 MAP_FEED_MODES: tuple[str, ...] = ("global_only", "local_and_global", "compact_panel")
@@ -103,15 +105,6 @@ def _load_rgb_file(path: Path | None) -> np.ndarray | None:
         return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
 
-def _draw_corner_badge(pil_img: Any, text: str) -> None:
-    from PIL import ImageDraw
-
-    draw = ImageDraw.Draw(pil_img)
-    pad_w = max(86, len(text) * 7 + 12)
-    draw.rectangle([4, 4, 4 + pad_w, 22], fill=(15, 23, 42))
-    draw.text((9, 7), text, fill=(241, 245, 249))
-
-
 def render_surround_images(
     *,
     obs: Mapping[str, Any] | None,
@@ -121,104 +114,69 @@ def render_surround_images(
     front_vis_path: Path | None = None,
     front_raw_path: Path | None = None,
     prefix: str = "",
+    frame_store: ObservationFrameStore | None = None,
+    robot_pose: tuple | None = None,
+    keyframe_id: str | None = None,
+    sensor_poses: Mapping[str, tuple] | None = None,
 ) -> list[ImageAttachment]:
-    """Build monocular, ``separate4``, or ``mosaic2x2`` RGB attachments inside ``frames_dir``."""
-    from PIL import Image, ImageDraw
+    """Render clickable RGB content, preserving each source camera's calibration."""
+    from PIL import Image
 
+    captured_at = time.monotonic_ns()
     mode = normalize_surround_mode(surround_mode)
-    file_prefix = f"{prefix.strip('_')}_" if str(prefix or "").strip("_") else ""
-    best_front_path = (
-        front_vis_path
-        if (front_vis_path is not None and front_vis_path.is_file())
-        else (front_raw_path if (front_raw_path is not None and front_raw_path.is_file()) else None)
-    )
-
-    if mode == "none":
-        if best_front_path is not None:
-            return [ImageAttachment(best_front_path, "front RGB camera")]
-        arr0 = _extract_rgb_uint8(obs, "color_sensor")
-        if arr0 is None:
-            return []
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        out0 = frames_dir / f"{file_prefix}surround_front_{seq:05d}.png"
-        Image.fromarray(arr0).save(out0)
-        return [ImageAttachment(out0, "front RGB camera")]
-
-    view_arrays: dict[str, np.ndarray] = {}
-    front_arr = _load_rgb_file(best_front_path)
-    if front_arr is None:
-        front_arr = _extract_rgb_uint8(obs, "color_sensor")
-    if front_arr is not None:
-        view_arrays["front"] = front_arr
-
-    for sp in SURROUND_VIEW_SPECS[1:]:
+    batch = frame_store.next_batch() if frame_store is not None else seq
+    file_prefix = f"{prefix.strip('_')}_" if prefix else ""
+    views = {}
+    depths = {}
+    poses = {}
+    for sp in SURROUND_VIEW_SPECS:
+        if mode == "none" and sp.name != "front":
+            continue
         arr = _extract_rgb_uint8(obs, sp.color_uuid)
+        # Only same-capture raw RGB is eligible for registered pixel queries.
+        if sp.name == "front" and frame_store is None:
+            for source in (front_vis_path, front_raw_path):
+                saved = _load_rgb_file(source)
+                if saved is not None:
+                    arr = saved
+                    break
         if arr is not None:
-            view_arrays[sp.name] = arr
-
-    if not view_arrays:
+            views[sp.name] = Image.fromarray(arr)
+            depths[sp.name] = obs.get(sp.depth_uuid) if obs is not None else None
+            poses[sp.name] = (sensor_poses or {}).get(sp.depth_uuid)
+    if not views:
         return []
-    if len(view_arrays) == 1 and "front" in view_arrays:
-        if best_front_path is not None:
-            return [ImageAttachment(best_front_path, "front RGB camera")]
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        out0 = frames_dir / f"{file_prefix}surround_front_{seq:05d}.png"
-        Image.fromarray(view_arrays["front"]).save(out0)
-        return [ImageAttachment(out0, "front RGB camera")]
-
     frames_dir.mkdir(parents=True, exist_ok=True)
-    if mode == "separate4":
-        atts: list[ImageAttachment] = []
-        for sp in SURROUND_VIEW_SPECS:
-            arr = view_arrays.get(sp.name)
-            if arr is None:
-                continue
-            if sp.name == "front" and best_front_path is not None:
-                atts.append(ImageAttachment(best_front_path, f"front RGB camera ({sp.badge})"))
-                continue
-            out_p = frames_dir / f"{file_prefix}surround_{sp.name}_{seq:05d}.png"
-            Image.fromarray(arr).save(out_p)
-            atts.append(ImageAttachment(out_p, f"{sp.name} RGB camera ({sp.badge})"))
-        return atts
 
-    # mosaic2x2: exact 2W x 2H tiling preserving each quadrant's pixel coordinates:
-    # TL=front(0 deg), TR=right(-90 deg), BL=left(+90 deg), BR=back(180 deg)
-    ref_arr = (
-        view_arrays["front"]
-        if "front" in view_arrays
-        else next(iter(view_arrays.values()))
-    )
-    h, w = int(ref_arr.shape[0]), int(ref_arr.shape[1])
-    canvas = Image.new("RGB", (w * 2, h * 2), (17, 24, 39))
-    quad_layout = (
-        ("front", 0, 0),
-        ("right", w, 0),
-        ("left", 0, h),
-        ("back", w, h),
-    )
-    for vname, ox, oy in quad_layout:
-        arr = view_arrays.get(vname)
-        sp = VIEW_BY_NAME[vname]
-        if arr is None:
-            tile = Image.new("RGB", (w, h), (30, 41, 59))
-        else:
-            tile = Image.fromarray(arr)
-            if tile.size != (w, h):
-                tile = tile.resize((w, h), Image.BILINEAR)
-        _draw_corner_badge(tile, sp.badge)
-        canvas.paste(tile, (ox, oy))
-    draw = ImageDraw.Draw(canvas)
-    draw.line([(w, 0), (w, 2 * h)], fill=(148, 163, 184), width=2)
-    draw.line([(0, h), (2 * w, h)], fill=(148, 163, 184), width=2)
+    def attach(im, name, label, layout):
+        path = frames_dir / f"{file_prefix}{name}_{batch:05d}.png"
+        im.save(path)
+        att = ImageAttachment(path, label)
+        if frame_store is None:
+            return att
+        if robot_pose is None:
+            raise ValueError("registered attachments require source robot pose")
+        return frame_store.bind(att, batch=batch, source_size=im.size, layout=layout,
+                                depths=depths, poses=poses, robot_pose=robot_pose,
+                                keyframe_id=keyframe_id, frames_dir=frames_dir,
+                                capture_monotonic_ns=captured_at)
 
-    mosaic_path = frames_dir / f"{file_prefix}mosaic2x2_{seq:05d}.png"
-    canvas.save(mosaic_path)
-    return [
-        ImageAttachment(
-            mosaic_path,
-            "360 surround mosaic2x2 (TL=front 0deg, TR=right -90deg, BL=left +90deg, BR=back 180deg)",
-        )
-    ]
+    extra = []
+    if (frame_store is not None and front_vis_path is not None and front_vis_path.is_file()
+            and front_vis_path != front_raw_path):
+        extra.append(ImageAttachment(front_vis_path, "front vision overlay (annotation only)"))
+
+    if mode != "mosaic2x2" or len(views) == 1:
+        return [attach(im, f"surround_{name}", f"{name} RGB camera",
+                       {name: (0, 0, *im.size)}) for name, im in views.items()] + extra
+    w, h = next(iter(views.values())).size
+    canvas = Image.new("RGB", (2 * w, 2 * h), (30, 41, 59))
+    layout = {}
+    for name, left, top in (("front", 0, 0), ("right", w, 0), ("left", 0, h), ("back", w, h)):
+        if name in views:
+            canvas.paste(views[name].resize((w, h), Image.BILINEAR), (left, top))
+            layout[name] = (left, top, left + w, top + h)
+    return [attach(canvas, "mosaic2x2", "360 surround mosaic2x2 (TL=front, TR=right, BL=left, BR=back)", layout)] + extra
 
 
 def compute_body_4dir_clearance(
@@ -228,7 +186,7 @@ def compute_body_4dir_clearance(
     *,
     max_range_m: float = 4.5,
 ) -> dict[str, float]:
-    """Sample robot-relative ``front/left/back/right`` obstacle clearances from ``occ_grid``."""
+    """Legacy range-censored distance to an obstacle ray hit (unknown is transparent)."""
     _, sectors = occ_grid.estimate_clearance_profile(
         robot_xyz_mem, num_sectors=16, max_range_m=max_range_m
     )
@@ -257,6 +215,12 @@ def compute_bearing_clearance_m(
     max_range_m: float = 4.5,
 ) -> float | None:
     """Sample walkable occupancy clearance along a robot-relative horizontal bearing."""
+    if hasattr(occ_grid, "swept_clearance"):
+        sweep = occ_grid.swept_clearance(robot_xyz_mem, yaw_rad + math.radians(bearing_deg),
+                                         max_range_m=max_range_m)
+        if sweep["state"] == "unknown" and sweep["verified_free_m"] == 0:
+            return None
+        return sweep["verified_free_m"]
     if occ_grid is None or not hasattr(occ_grid, "estimate_clearance_profile"):
         return None
     _, sectors = occ_grid.estimate_clearance_profile(
@@ -290,7 +254,9 @@ def build_compact_map_digest(daemon: Any, target_label: str) -> dict[str, Any]:
         if int(getattr(reg, "unexplored_exits_count", 0)) > 0
     ][:4]
 
-    clearance_4dir = compute_body_4dir_clearance(daemon.occ_grid, robot_mem, yaw_rad)
+    sweeps = {name: daemon.occ_grid.swept_clearance(robot_mem, yaw_rad + math.radians(angle))
+              for name, angle in (("front", 0), ("right", -90), ("back", 180), ("left", 90))}
+    clearance_4dir = {name: sweep["verified_free_m"] for name, sweep in sweeps.items()}
     return {
         "map_rev": int(daemon.memory.map_revision),
         "floor_z_m": round(float(robot_mem[2]), 2),
@@ -302,6 +268,7 @@ def build_compact_map_digest(daemon: Any, target_label: str) -> dict[str, Any]:
         "regions_inspected": f"{inspected_cnt}/{len(regions)}",
         "unexplored_region_exits": unexplored_exits,
         "clearance_4dir_m": clearance_4dir,
+        "clearance_4dir_evidence": sweeps,
         "candidates_count": {"F": f_cnt, "M": m_cnt, "S": s_cnt},
     }
 
@@ -419,6 +386,55 @@ def resolve_pixel_in_view(
     return (v_norm, px, py)
 
 
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    return float(values[order[np.searchsorted(cumulative, cumulative[-1] * 0.5)]])
+
+
+def _depth_component(patch, center, min_range, max_range):
+    """Select a depth-contiguous component with bilateral support at a missing center."""
+    valid = np.isfinite(patch) & (patch >= min_range) & (patch <= max_range)
+    cy, cx = center
+    ys, xs = np.nonzero(valid)
+    if ys.size == 0:
+        return None
+    center_valid = valid[cy, cx]
+    nearest = np.argmin((ys-cy)**2 + (xs-cx)**2)
+    seed = (cy, cx) if center_valid else (ys[nearest], xs[nearest])
+    # Local adjacency lets a continuous sloped surface span more than the
+    # per-edge depth tolerance without absorbing an occlusion boundary.
+    component = np.zeros_like(valid)
+    component[seed] = True
+    pending = [seed]
+    rows, cols = patch.shape
+    while pending:
+        row, col = pending.pop()
+        d = float(patch[row, col])
+        for y, x in ((row-1, col), (row+1, col), (row, col-1), (row, col+1)):
+            if not (0 <= y < rows and 0 <= x < cols) or component[y, x] or not valid[y, x]:
+                continue
+            neighbor = float(patch[y, x])
+            if abs(neighbor-d) <= 0.04 + 0.04 * min(d, neighbor):
+                component[y, x] = True
+                pending.append((y, x))
+    ys, xs = np.nonzero(component)
+    if not center_valid:
+        # Interpolate an interior hole only, with nearby support on both axes.
+        near = (np.abs(ys-cy) <= 2) & (np.abs(xs-cx) <= 2)
+        if (np.sum(near) < 5 or len(ys) < 0.5 * patch.size
+                or not (xs[near].min() < cx < xs[near].max()
+                        and ys[near].min() < cy < ys[near].max())
+                or np.any(valid & ~component)):
+            return None
+    weights = 1.0 / (1 + (ys-cy)**2 + (xs-cx)**2)
+    values = patch[ys, xs].astype(float)
+    median = _weighted_median(values, weights)
+    mad = 1.4826 * _weighted_median(np.abs(values - median), weights)
+    inliers = np.abs(values - median) <= max(0.025, 3.0 * mad)
+    return float(patch[center]) if center_valid else median, mad, ys[inliers], xs[inliers], bool(center_valid)
+
+
 def backproject_pixel_3d(
     depth_m: np.ndarray,
     pixel_uv: Sequence[float],
@@ -428,6 +444,7 @@ def backproject_pixel_3d(
     view: str = "front",
     hfov_deg: float = 90.0,
     camera_height_m: float = 0.88,
+    sensor_pose: tuple | None = None,
     patch_radius_px: int = 4,
     min_range_m: float = 0.25,
     max_range_m: float = 10.0,
@@ -452,47 +469,66 @@ def backproject_pixel_3d(
     r0, r1 = max(0, vc - r), min(h, vc + r + 1)
     c0, c1 = max(0, uc - r), min(w, uc + r + 1)
     patch = arr[r0:r1, c0:c1]
-    valid = patch[np.isfinite(patch) & (patch >= float(min_range_m)) & (patch <= float(max_range_m))]
-
-    d_center = float(arr[vc, uc])
-    if math.isfinite(d_center) and float(min_range_m) <= d_center <= float(max_range_m):
-        d = d_center
-    elif valid.size > 0:
-        d = float(np.percentile(valid, 35))
-    else:
+    component = _depth_component(patch, (vc-r0, uc-c0), min_range_m, max_range_m)
+    if component is None:
         return None
+    d, mad, ys, xs, center_valid = component
+    if not (0.0 < hfov_deg < 180.0):
+        raise ValueError("hfov_deg must lie between 0 and 180 degrees")
+    fx = (0.5 * w) / math.tan(math.radians(hfov_deg) * 0.5)
+    # Legacy yaw-only callers use their historical calibration. Habitat camera
+    # samples at pixel centers, with the principal point between center pixels.
+    cx, cy = ((w-1)/2, (h-1)/2) if sensor_pose is not None else (0.5*w, 0.5*h)
+    rx, ry, rz = map(float, robot_xyz_mem)
+    if sensor_pose is not None:
+        pos, quat = sensor_pose
+        hab_to_mem = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+        origin = hab_to_mem @ pos
+        rotation = hab_to_mem @ quaternion_matrix(*quat)
+    else:
+        yaw = robot_yaw_rad + math.radians(sp.yaw_offset_deg)
+        c, s = math.cos(yaw), math.sin(yaw)
+        # Habitat optics are right/up/back.
+        rotation = np.array([[s, 0, -c], [-c, 0, -s], [0, 1, 0]])
+        origin = np.array([rx, ry, rz + camera_height_m])
 
-    fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-    fy = fx
-    cx = 0.5 * w
-    cy = 0.5 * h
-
-    # Camera frame (Z-up robotics): +x_cam forward, +y_cam left, +z_cam height above floor
-    x_cam = d
-    y_cam = -(u - cx) * d / fx
-    z_cam = -(v - cy) * d / fy + float(camera_height_m)
-
-    cam_yaw = float(wrap_angle(float(robot_yaw_rad) + math.radians(sp.yaw_offset_deg)))
-    c_y, s_y = math.cos(cam_yaw), math.sin(cam_yaw)
-    rx, ry, rz = float(robot_xyz_mem[0]), float(robot_xyz_mem[1]), float(robot_xyz_mem[2])
-    wx = rx + c_y * x_cam - s_y * y_cam
-    wy = ry + s_y * x_cam + c_y * y_cam
-    wz = rz + z_cam
-
-    local_bearing_rad = math.atan2(y_cam, x_cam)
-    body_bearing_deg = math.degrees(
-        float(wrap_angle(math.radians(sp.yaw_offset_deg) + local_bearing_rad))
-    )
-    horiz_dist = math.hypot(x_cam, y_cam)
+    optical_ray = np.array([(u-cx)/fx, -(v-cy)/fx, -1.0])
+    ray = rotation @ optical_ray
+    world = origin + d * ray
+    dx, dy = world[0] - rx, world[1] - ry
+    normal = None
+    upward_facing = False
+    if ys.size >= 6:
+        depths = patch[ys, xs]
+        points = np.column_stack(((xs+c0-cx)*depths/fx, -(ys+r0-cy)*depths/fx, -depths))
+        weights = 1.0 / (1.0 + (ys + r0 - vc)**2 + (xs + c0 - uc)**2)
+        eig, vectors = np.linalg.eigh(np.cov(points.T, aweights=weights))
+        # Reject rank-one structures (railings, silhouettes) and rough surfaces.
+        if eig[1] > max(1e-10, 0.01*eig[2]) and eig[0] / eig[1] < 0.05:
+            n = rotation @ vectors[:, 0]
+            ray_unit = ray / np.linalg.norm(ray)
+            if n @ ray_unit > 0:
+                n = -n
+            upward_facing = bool(n[2] > math.cos(math.pi/4))
+            if -n @ ray_unit > math.cos(math.pi/4) and np.linalg.norm(n[:2]) > 1e-6:
+                normal = n.tolist()
     return {
         "view": sp.name,
-        "pixel_xy": [round(u, 1), round(v, 1)],
-        "world_xyz": [round(wx, 3), round(wy, 3), round(wz, 3)],
-        "height_above_floor_m": round(z_cam, 3),
-        "planar_depth_m": round(d, 3),
-        "horizontal_dist_m": round(horiz_dist, 3),
-        "bearing_deg": round(body_bearing_deg, 1),
-        "valid_pixels": int(valid.size),
+        "pixel_xy": [round(u, 2), round(v, 2)],
+        "world_xyz": world.tolist(),
+        "source_camera_xyz": origin.tolist(),
+        "height_above_floor_m": float(world[2] - rz),
+        "height_valid": True,
+        "planar_depth_m": d,
+        "horizontal_dist_m": math.hypot(dx, dy),
+        "bearing_deg": math.degrees(wrap_angle(math.atan2(dy, dx) - robot_yaw_rad)),
+        "valid_pixels": int(ys.size),
+        "support_coverage": float(ys.size / patch.size),
+        "depth_source": "center_measured" if center_valid else "supported_hole",
+        "depth_mad_m": mad,
+        "surface_normal_world": normal,
+        "upward_facing_surface": upward_facing,
+        "pose_source": "depth_sensor_state" if sensor_pose else "body_yaw_camera_offset",
     }
 
 
@@ -553,6 +589,11 @@ def measure_detection_foreground_depth_m(
             try:
                 fval = float(val)
                 if math.isfinite(fval) and float(min_range_m) <= fval <= float(max_range_m):
+                    if attr == "planar_depth_m":
+                        bearing = getattr(det, "bearing_deg", None)
+                        if bearing is None or not abs(float(bearing)) < 90.0:
+                            continue
+                        fval /= math.cos(math.radians(float(bearing)))
                     return round(fval, 3)
             except (TypeError, ValueError):
                 pass

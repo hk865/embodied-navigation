@@ -11,10 +11,12 @@ import numpy as np
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
+    EXECUTOR_MODE,
+    EXECUTOR_MODE_NOTE,
     compute_geodesic_dist,
     create_habitat_sim,
     eval_gt_proximity,
-    eval_radius_flags,
+    empty_radius_flags,
     render_reference_goal_image,
     run_on_sim,
 )
@@ -44,6 +46,8 @@ from embodied_navigation.agent.tools import (
     render_surround_images,
     update_surround_occupancy,
 )
+from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+from embodied_navigation.agent.tools.observation_views import ObservationFrameStore
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
@@ -66,6 +70,7 @@ class HabitatAgentRunner:
         output_dir: str | Path,
         stop_radius_m: float = 1.8,
         memory_carryover: bool = True,
+        stop_advances_subtask: bool = False,
         reset_occupancy_per_subtask: bool = False,
         vision_client: VisionToolClient | None = None,
         vision_enhance_overlay: bool = True,
@@ -94,6 +99,7 @@ class HabitatAgentRunner:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.stop_radius_m = float(stop_radius_m)
         self.memory_carryover = bool(memory_carryover)
+        self.stop_advances_subtask = stop_advances_subtask
         self.reset_occupancy_per_subtask = bool(reset_occupancy_per_subtask)
         self.vision_client = vision_client
         self.vision_enhance_overlay = bool(vision_enhance_overlay)
@@ -141,7 +147,7 @@ class HabitatAgentRunner:
         robot_hab: Sequence[float],
         gt_list: Sequence[HabitatObjectGT],
         stop_radius_m: float,
-    ) -> tuple[float, float, bool, HabitatObjectGT | None]:
+    ) -> tuple[float, float, bool, HabitatObjectGT | None, dict[str, bool]]:
         return eval_gt_proximity(
             sim,
             robot_hab,
@@ -238,6 +244,20 @@ class HabitatAgentRunner:
                 region_summarizer_fn=reg_summarizer,
             )
 
+            # A session owns one NavMesh. Only exact positions and the same frozen
+            # instance collection may reuse a result (including across RPC wrappers).
+            cached_targets = None
+            cached_key = None
+            cached_result = None
+
+            def proximity(sim_obj, position, targets, radius):
+                nonlocal cached_targets, cached_key, cached_result
+                key = (tuple(position), radius)
+                if targets is not cached_targets or key != cached_key:
+                    cached_result = self._eval_gt_proximity(sim_obj, position, targets, radius)
+                    cached_targets, cached_key = targets, key
+                return cached_result
+
             active_state: dict[str, Any] = {
                 "target": "",
                 "gt_list": [],
@@ -248,7 +268,7 @@ class HabitatAgentRunner:
                 "oracle_reached": False,
                 "min_gt_geo_m": float("inf"),
                 "min_gt_euc_m": float("inf"),
-                "reached_by_radius": eval_radius_flags(float("inf"), float("inf")),
+                "reached_by_radius": empty_radius_flags(),
                 "first_stop_attempted": False,
                 "first_stop_success": False,
                 "first_stop_gt_geo_m": None,
@@ -265,7 +285,7 @@ class HabitatAgentRunner:
                 approach_profile=self.approach_profile,
                 active_state=active_state,
                 on_sim_fn=self._on_sim,
-                eval_gt_proximity_fn=self._eval_gt_proximity,
+                eval_gt_proximity_fn=proximity,
             )
 
             def _sample_init_pose(raw_sim: Any) -> np.ndarray:
@@ -281,7 +301,7 @@ class HabitatAgentRunner:
                         )
                         if all(
                             math.isfinite(
-                                self._eval_gt_proximity(
+                                proximity(
                                     raw_sim, cand_pt, private_gt.get(c, []), max_stop_r
                                 )[1]
                             )
@@ -304,7 +324,9 @@ class HabitatAgentRunner:
             shared_context: PrefixStableContextManager | None = None
             runtime: EmbodiedAgentRuntime | None = None
 
+            frame_store = ObservationFrameStore()
             tools = build_agent_tools(
+                frame_store=frame_store,
                 daemon=daemon,
                 active_target_getter=lambda: str(active_state["target"]),
                 step_goal_fn=stepper.step_goal,
@@ -322,6 +344,8 @@ class HabitatAgentRunner:
             raw_parity_reports: list[dict[str, Any]] = []
             init_obs_seq = [0]
             for sub_idx, subtask in enumerate(subtasks, start=1):
+                if sub_idx > 1 and (independent_subtasks or not self.memory_carryover):
+                    frame_store.clear_history()
                 if independent_subtasks and sub_idx > 1:
                     daemon.reset_world(keep_memory=False, keep_occupancy=False)
                     shared_context = None
@@ -342,7 +366,7 @@ class HabitatAgentRunner:
                             if not cat_gts:
                                 sub_init_pt = cand_pt
                                 break
-                            _, dg, _, _ = self._eval_gt_proximity(
+                            _, dg, _, _, _ = proximity(
                                 raw_sim, cand_pt, cat_gts, subtask.stop_radius_m
                             )
                             if math.isfinite(dg) and dg >= 1.5:
@@ -368,21 +392,25 @@ class HabitatAgentRunner:
                     else private_gt.get(subtask.target_category.strip().lower(), [])
                 )
                 _, _, sub_start_h = daemon.agent_pose()
-                init_euc_m, optimal_geo_m, reached_init, _ = self._eval_gt_proximity(
+                init_euc_m, optimal_geo_m, reached_init, _, init_flags = proximity(
                     sim, sub_start_h, gt_list, subtask.stop_radius_m
                 )
                 if not gt_list or not math.isfinite(optimal_geo_m):
                     invalid_row = {
                         "subtask_id": subtask.subtask_id,
                         "target_category": subtask.target_category,
-                        "valid_gt": False,
-                        "skipped_reason": "no_reachable_gt",
+                        "valid_gt": bool(gt_list),
+                        "skipped_reason": "unreachable_from_start" if gt_list else "missing_gt",
+                        "first_stop_attempted": False,
+                        "first_stop_status": "not_attempted",
+                        "first_stop_reached_by_radius": None,
                         "sr": 0.0,
                         "first_stop_sr": 0.0,
                         "osr": 0.0,
                         "spl": 0.0,
                         "optimal_geodesic_m": None,
                         "traveled_m": 0.0,
+                        "stop_called": False,
                         "steps_used": 0,
                         "memory_diagnostics": daemon.memory.diagnostic_metrics(),
                     }
@@ -401,9 +429,10 @@ class HabitatAgentRunner:
                         "oracle_reached": bool(reached_init),
                         "min_gt_geo_m": float(optimal_geo_m),
                         "min_gt_euc_m": float(init_euc_m),
-                        "reached_by_radius": eval_radius_flags(init_euc_m, optimal_geo_m),
+                        "reached_by_radius": dict(init_flags),
                         "first_stop_attempted": False,
                         "first_stop_success": False,
+                        "first_stop_radius_flags": None,
                         "first_stop_gt_geo_m": None,
                         "first_stop_gt_euc_m": None,
                         "first_stop_traveled_m": None,
@@ -420,10 +449,8 @@ class HabitatAgentRunner:
                     run_baseline_vision=True,
                     active_target=subtask.target_category,
                 )
-                init_obs_raw = (
-                    sim.get_sensor_observations() if self.surround_mode != "none" else None
-                )
-                if init_obs_raw is not None:
+                init_obs_raw = sim.get_sensor_observations()
+                if self.surround_mode != "none":
                     update_surround_occupancy(daemon, init_obs_raw)
                 init_obs_seq[0] += 1
                 init_imgs: list[ImageAttachment] = []
@@ -446,13 +473,14 @@ class HabitatAgentRunner:
                         hfov_deg=ref_hfov,
                         out_path=daemon.frames_dir / f"goal_ref_{safe_sid}.jpg",
                     )
-                    if ref_path is not None:
-                        att_ref = ImageAttachment(
-                            ref_path,
-                            "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
-                        )
-                        ref_imgs.append(att_ref)
-                        init_imgs.append(att_ref)
+                    if ref_path is None:
+                        raise RuntimeError(f"reference_image_render_failed: {subtask.subtask_id}")
+                    att_ref = ImageAttachment(
+                        ref_path,
+                        "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
+                    )
+                    ref_imgs.append(att_ref)
+                    init_imgs.append(att_ref)
                 init_imgs.extend(
                     render_surround_images(
                         obs=init_obs_raw,
@@ -462,6 +490,10 @@ class HabitatAgentRunner:
                         front_vis_path=daemon.current_vis_rgb_path,
                         front_raw_path=daemon.current_raw_rgb_path,
                         prefix="init",
+                        frame_store=frame_store,
+                        robot_pose=daemon.agent_pose()[:2],
+                        keyframe_id=daemon.current_kf_id,
+                        sensor_poses=capture_sensor_poses(sim),
                     )
                 )
                 init_imgs.extend(
@@ -534,14 +566,14 @@ class HabitatAgentRunner:
                     is_first = not active_state["first_stop_attempted"]
                     active_state["first_stop_attempted"] = True
                     _, _, r_hab = daemon.agent_pose()
-                    euc_now, geo_now, reached_now, _ = self._eval_gt_proximity(
+                    euc_now, geo_now, reached_now, _, fs_flags = proximity(
                         sim, r_hab, gt_list, subtask.stop_radius_m
                     )
                     if is_first:
                         active_state["first_stop_gt_geo_m"] = float(geo_now)
                         active_state["first_stop_gt_euc_m"] = float(euc_now)
                         active_state["first_stop_traveled_m"] = float(active_state["traveled_m"])
-                        fs_flags = eval_radius_flags(euc_now, geo_now)
+                        active_state["first_stop_radius_flags"] = dict(fs_flags)
                         active_state["first_stop_reached_by_radius"] = {
                             k: bool(active_state["reached_by_radius"].get(k, False) or fs_flags.get(k, False))
                             for k in fs_flags
@@ -562,6 +594,7 @@ class HabitatAgentRunner:
                     max_surface_distance_m=(
                         0.92 if self.approach_profile == "strict_viewpoint" else None
                     ),
+                    stop_advances_subtask=self.stop_advances_subtask,
                     on_attempt_cb=_on_stop_attempt,
                 )
 
@@ -621,12 +654,11 @@ class HabitatAgentRunner:
                         )
 
                 _, _, end_h = daemon.agent_pose()
-                end_euc, end_geo, _, _ = self._eval_gt_proximity(
+                end_euc, end_geo, _, _, end_flags = proximity(
                     sim, end_h, gt_list, subtask.stop_radius_m
                 )
                 min_geo_seen = min(float(active_state["min_gt_geo_m"]), float(end_geo))
                 min_euc_seen = min(float(active_state["min_gt_euc_m"]), float(end_euc))
-                end_flags = eval_radius_flags(end_euc, end_geo)
                 reached_by_radius = dict(active_state["reached_by_radius"])
                 for k, v in end_flags.items():
                     if v:
@@ -676,59 +708,26 @@ class HabitatAgentRunner:
                     "first_stop_traveled_m": (
                         None if fs_trav_raw is None else float(fs_trav_raw)
                     ),
+                    "end_radius_flags": end_flags,
                     "reached_by_radius": reached_by_radius,
-                    **(
-                        {"first_stop_reached_by_radius": dict(fs_reached_map)}
-                        if isinstance(fs_reached_map, dict)
-                        else {}
+                    "first_stop_attempted": bool(active_state["first_stop_attempted"]),
+                    "first_stop_status": (
+                        "not_attempted" if fs_geo_raw is None else
+                        "reachable" if math.isfinite(fs_geo_raw) else "unreachable"
                     ),
+                    "first_stop_radius_flags": active_state["first_stop_radius_flags"],
+                    "first_stop_reached_by_radius": fs_reached_map,
                     "termination_reason": res.termination_reason,
                 }
                 parity_res = evaluate_subtask_parity(
                     raw_parity_row, scene_id=self.scene_id, subtask_index=sub_idx
                 )
                 sub_row: dict[str, Any] = {
-                    "subtask_id": subtask.subtask_id,
-                    "target_category": subtask.target_category,
-                    "valid_gt": True,
-                    "sr": sr,
-                    "first_stop_sr": first_sr,
-                    "osr": osr,
-                    "spl": round(spl, 4),
-                    "stop_radius_m": float(subtask.stop_radius_m),
-                    "stop_called": bool(res.completed),
-                    "optimal_geodesic_m": round(optimal_geo_m, 6),
-                    "traveled_m": round(raw_traveled_m, 6),
+                    **raw_parity_row,
+                    "spl": spl,
                     "steps_used": res.turns_used,
                     "primitives_used": int(active_state["primitives_used"]),
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
-                    "false_stops": int(active_state["false_stops"]),
-                    "end_gt_euc_m": (None if not math.isfinite(end_euc) else round(end_euc, 6)),
-                    "end_gt_geo_m": (None if not math.isfinite(end_geo) else round(end_geo, 6)),
-                    "min_gt_euc_m": (None if not math.isfinite(min_euc_seen) else round(min_euc_seen, 6)),
-                    "min_gt_geo_m": (None if not math.isfinite(min_geo_seen) else round(min_geo_seen, 6)),
-                    "first_stop_gt_geo_m": (
-                        None
-                        if raw_parity_row["first_stop_gt_geo_m"] is None
-                        else round(float(raw_parity_row["first_stop_gt_geo_m"]), 6)
-                    ),
-                    "first_stop_gt_euc_m": (
-                        None
-                        if raw_parity_row["first_stop_gt_euc_m"] is None
-                        else round(float(raw_parity_row["first_stop_gt_euc_m"]), 6)
-                    ),
-                    "first_stop_traveled_m": (
-                        None
-                        if raw_parity_row["first_stop_traveled_m"] is None
-                        else round(float(raw_parity_row["first_stop_traveled_m"]), 6)
-                    ),
-                    "reached_by_radius": reached_by_radius,
-                    **(
-                        {"first_stop_reached_by_radius": dict(fs_reached_map)}
-                        if isinstance(fs_reached_map, dict)
-                        else {}
-                    ),
-                    "termination_reason": res.termination_reason,
                     "context_metrics": res.context_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),
                     "official_parity": parity_res["metrics"],
@@ -754,6 +753,9 @@ class HabitatAgentRunner:
                 "scene_id": self.scene_id,
                 "session_id": sid,
                 "seed": self.seed,
+                "executor_mode": EXECUTOR_MODE,
+                "executor_mode_note": EXECUTOR_MODE_NOTE,
+                "stop_advances_subtask": self.stop_advances_subtask,
                 "runtime": "standalone_embodied_agent_runtime_v1",
                 "eval_mode": resolved_eval_mode,
                 "surround_mode": self.surround_mode,

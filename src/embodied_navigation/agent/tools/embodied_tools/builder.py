@@ -26,6 +26,7 @@ from embodied_navigation.agent.tools.embodied_tools.navigation import (
     handle_traverse_stairs,
 )
 from embodied_navigation.agent.tools.observation_views import (
+    ObservationFrameStore,
     normalize_approach_profile,
     normalize_map_feed_mode,
     normalize_surround_mode,
@@ -46,6 +47,7 @@ def build_agent_tools(
     hfov_deg: float = 90.0,
     approach_profile: str = "standard",
     turn_step_deg: float = 30.0,
+    frame_store: ObservationFrameStore | None = None,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
     out_root = daemon.output_dir.resolve()
@@ -54,9 +56,11 @@ def build_agent_tools(
     map_feed_norm = normalize_map_feed_mode(map_feed_mode)
     approach_norm = normalize_approach_profile(approach_profile)
     cam_hfov_deg = float(hfov_deg)
+    if not 0.0 < cam_hfov_deg < 180.0:
+        raise ValueError("hfov_deg must lie between 0 and 180 degrees")
     turn_step_val = float(turn_step_deg)
-    if not math.isfinite(turn_step_val) or turn_step_val <= 0.0:
-        raise ValueError(f"turn_step_deg must be > 0, got {turn_step_deg!r}")
+    if not math.isfinite(turn_step_val) or not 0.0 < turn_step_val <= 120.0:
+        raise ValueError(f"turn_step_deg must lie in (0, 120], got {turn_step_deg!r}")
 
     ctx = _ToolContext(
         daemon=daemon,
@@ -72,6 +76,7 @@ def build_agent_tools(
         approach_norm=approach_norm,
         cam_hfov_deg=cam_hfov_deg,
         turn_step_val=turn_step_val,
+        frame_store=frame_store,
     )
 
     tools_list: list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]] = [
@@ -282,12 +287,13 @@ def build_agent_tools(
                         name="query_pixel_3d",
                         description=(
                             "Backproject a pixel [x, y] from an observed RGB view ('front', 'right', "
-                            "'back', 'left', or 'mosaic') using live sensor depth into metric 3D world "
+                            "'back', 'left', or 'mosaic') using the source frame depth into metric 3D world "
                             "coordinates, horizontal distance, and body-relative bearing (0 atomic steps)."
                         ),
                         parameters={
                             "type": "object",
                             "properties": {
+                                "frame_id": {"type": "string", "description": "Source attachment frame_id. Coordinates refer to the whole transmitted attachment."},
                                 "pixel_xy": {
                                     "type": "array",
                                     "items": {"type": "number"},
@@ -296,7 +302,7 @@ def build_agent_tools(
                                 "view": {
                                     "type": "string",
                                     "enum": ["front", "right", "back", "left", "mosaic", "auto"],
-                                    "default": "front",
+                                    "default": "auto",
                                 },
                                 "normalized": {"type": "boolean", "default": False},
                             },
@@ -311,11 +317,12 @@ def build_agent_tools(
                         description=(
                             "Navigate along the walkable NavMesh toward the 3D point seen at pixel "
                             "[x, y] in an observed RGB view ('front', 'right', 'back', 'left', or 'mosaic') "
-                            "using live sensor depth backprojection with automatic obstacle standoff."
+                            "using the source frame depth backprojection with automatic obstacle standoff."
                         ),
                         parameters={
                             "type": "object",
                             "properties": {
+                                "frame_id": {"type": "string", "description": "Source attachment frame_id. Coordinates refer to the whole transmitted attachment."},
                                 "pixel_xy": {
                                     "type": "array",
                                     "items": {"type": "number"},
@@ -324,7 +331,7 @@ def build_agent_tools(
                                 "view": {
                                     "type": "string",
                                     "enum": ["front", "right", "back", "left", "mosaic", "auto"],
-                                    "default": "front",
+                                    "default": "auto",
                                 },
                                 "normalized": {"type": "boolean", "default": False},
                                 "standoff_m": {

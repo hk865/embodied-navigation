@@ -8,6 +8,7 @@ from typing import Any, Callable, Sequence
 
 from embodied_navigation.agent.runtime import ImageAttachment
 from embodied_navigation.agent.tools.observation_views import (
+    ObservationFrameStore,
     render_map_attachments,
     render_surround_images,
     update_surround_occupancy,
@@ -61,6 +62,7 @@ class _ToolContext:
     approach_norm: str
     cam_hfov_deg: float
     turn_step_val: float
+    frame_store: ObservationFrameStore | None = None
     obs_seq: int = 0
 
     def next_seq(self) -> int:
@@ -85,8 +87,12 @@ class _ToolContext:
     ) -> tuple[ImageAttachment, ...]:
         seq = self.next_seq()
         cur_obs = obs
-        if cur_obs is None and self.surround_norm != "none":
+        if cur_obs is None and (self.frame_store is not None or self.surround_norm != "none"):
             cur_obs = self.daemon.sim.get_sensor_observations()
+        sensor_poses = None
+        if self.frame_store is not None:
+            from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+            sensor_poses = capture_sensor_poses(self.daemon.sim)
         imgs = render_surround_images(
             obs=cur_obs,
             frames_dir=self.frames_dir,
@@ -95,6 +101,10 @@ class _ToolContext:
             front_vis_path=self.daemon.current_vis_rgb_path,
             front_raw_path=self.daemon.current_raw_rgb_path,
             prefix="tool",
+            frame_store=self.frame_store,
+            robot_pose=self.daemon.agent_pose()[:2],
+            keyframe_id=self.daemon.current_kf_id,
+            sensor_poses=sensor_poses,
         )
         imgs.extend(
             render_map_attachments(

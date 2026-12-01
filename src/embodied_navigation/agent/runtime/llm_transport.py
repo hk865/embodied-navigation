@@ -448,6 +448,7 @@ class OpenCodeToolChatClient:
                     provider_used=cfg.provider,
                     model_used=cfg.model or "",
                     fallback_switched_from=switched_note,
+                    attachments_omitted=turn.attachments_omitted,
                 )
 
             # Route failed
@@ -546,7 +547,8 @@ class OpenCodeToolChatClient:
                 data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 return self._parse_non_stream_response(
-                    data, latency_ms=dt_ms, provider_used=cfg.provider, model_used=cfg.model or ""
+                    data, latency_ms=dt_ms, provider_used=cfg.provider, model_used=cfg.model or "",
+                    attachments_omitted=not cfg.supports_vision,
                 )
 
             content_parts: list[str] = []
@@ -673,6 +675,7 @@ class OpenCodeToolChatClient:
                     )
                 )
             return AssistantTurn(
+                attachments_omitted=not cfg.supports_vision,
                 content="".join(content_parts),
                 reasoning_content="".join(reasoning_parts),
                 tool_calls=tuple(calls),
@@ -707,6 +710,7 @@ class OpenCodeToolChatClient:
         latency_ms: float,
         provider_used: str = "",
         model_used: str = "",
+        attachments_omitted: bool = False,
     ) -> AssistantTurn:
         choices = data.get("choices") or []
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
@@ -747,6 +751,7 @@ class OpenCodeToolChatClient:
                     )
                 )
         return AssistantTurn(
+            attachments_omitted=attachments_omitted,
             content=content,
             reasoning_content=reasoning,
             tool_calls=tuple(calls),

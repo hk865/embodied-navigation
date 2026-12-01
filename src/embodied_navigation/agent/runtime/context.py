@@ -100,10 +100,10 @@ def deepseek_image_tokens(width: int, height: int) -> int:
     return min(_DS_MAX_IMAGE_TOKENS, res[4])
 
 
-def _image_tokens_from_url(url: str) -> int:
-    """Measure exact pixel dimensions from a data URL and return DeepSeek vision tokens."""
+def _image_size_from_url(url: str) -> tuple[int, int] | None:
+    """Read image dimensions after transport compression and resizing."""
     if not url.startswith("data:") or ";base64," not in url:
-        return _DS_FALLBACK_IMAGE_TOKENS
+        return None
     try:
         from PIL import Image
 
@@ -111,9 +111,14 @@ def _image_tokens_from_url(url: str) -> int:
         raw = base64.b64decode(b64, validate=False)
         with Image.open(io.BytesIO(raw)) as im:
             w, h = im.size
-        return deepseek_image_tokens(w, h)
+        return w, h
     except Exception:
-        return _DS_FALLBACK_IMAGE_TOKENS
+        return None
+
+
+def _image_tokens_from_url(url: str) -> int:
+    size = _image_size_from_url(url)
+    return deepseek_image_tokens(*size) if size else _DS_FALLBACK_IMAGE_TOKENS
 
 
 def _url_digest(url: str) -> str:
@@ -242,6 +247,7 @@ class PrefixStableContextManager:
         self._turn_groups: list[list[dict[str, Any]]] = []
         # Out-of-band vision-token cache (never serialized onto OpenAI JSON payloads)
         self._image_url_tokens: dict[str, int] = {}
+        self._pending_frame_receipts = {}
         self._has_active_ref_override: bool = False
         self._active_ref_urls: set[str] = set()
         self._active_ref_items: list[tuple[str, dict[str, Any]]] = []
@@ -258,13 +264,13 @@ class PrefixStableContextManager:
         self.image_offload_count: int = 0
         self.rejected_images: list[dict[str, str]] = []
 
-    def _cache_part_image_tokens(self, part: Mapping[str, Any]) -> str:
+    def _cache_part_image_tokens(self, part: Mapping[str, Any], size: tuple[int, int] | None = None) -> str:
         img_obj = part.get("image_url")
         url = str(img_obj.get("url", "")) if isinstance(img_obj, Mapping) else ""
         if url:
             digest = _url_digest(url)
             if digest not in self._image_url_tokens:
-                self._image_url_tokens[digest] = _image_tokens_from_url(url)
+                self._image_url_tokens[digest] = deepseek_image_tokens(*size) if size else _image_tokens_from_url(url)
         return url
 
     def set_active_reference_images(self, images: Sequence[ImageAttachment]) -> None:
@@ -335,9 +341,18 @@ class PrefixStableContextManager:
                     {"path": str(att.path), "reason": "rejected_by_guard"}
                 )
                 continue
-            self._cache_part_image_tokens(part)
-            seen_paths.add(resolved)
             lbl = att.label.strip() if att.label else resolved.name
+            if att.on_encoded is not None:
+                sent_size = _image_size_from_url(part["image_url"]["url"])
+                if sent_size is None:
+                    continue
+                frame_label, delivered = att.on_encoded(*sent_size)
+                lbl += " " + frame_label
+                self._pending_frame_receipts[id(part)] = (part, delivered)
+            else:
+                sent_size = None
+            self._cache_part_image_tokens(part, sent_size)
+            seen_paths.add(resolved)
             img_labels.append(f"Image {len(img_parts) + 1}: {lbl}")
             img_parts.append(part)
 
@@ -481,6 +496,25 @@ class PrefixStableContextManager:
         for grp in self._turn_groups:
             msgs.extend(grp)
         return self._merge_adjacent_user_messages(msgs)
+
+    def acknowledge_frame_delivery(
+        self, messages: list[dict[str, Any]], *, omitted: bool = False,
+    ) -> None:
+        """Activate only attachments retained in a successful provider request."""
+        if not self._pending_frame_receipts:
+            return
+        pending = {}
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    receipt = self._pending_frame_receipts.pop(id(part), None)
+                    if receipt is not None:
+                        if omitted:
+                            pending[id(part)] = receipt
+                        else:
+                            receipt[1]()
+        self._pending_frame_receipts = pending
 
     def record_usage(
         self,
