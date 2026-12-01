@@ -1,4 +1,4 @@
-"""Closed-loop Habitat-Sim HM3D evaluator package."""
+"""闭环 Habitat-Sim HM3D 评测器包。"""
 
 from __future__ import annotations
 

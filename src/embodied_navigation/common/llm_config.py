@@ -1,7 +1,7 @@
-"""Shared stdlib-only LLM client configuration, credential redaction, and safe image encoding.
+"""仅依赖标准库的共享 LLM 客户端配置、凭据脱敏与安全图像编码模块。
 
-Lives in ``common/`` so both the top-level ``agent/`` orchestration layer and legacy
-``planning/exploration/`` clients share a single source of truth without cross-layer cycles.
+置于 ``common/`` 下，使顶层 ``agent/`` 编排层与旧版 ``planning/exploration/`` 客户端
+共享单一事实来源，同时避免跨层循环依赖。
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 
 
 def _redact_sensitive(obj: Any) -> Any:
-    """Recursively redact credential-like fields inside nested dicts and lists."""
+    """递归脱敏嵌套字典与列表中的类凭据敏感字段。"""
     if isinstance(obj, dict):
         redacted: dict[Any, Any] = {}
         for k, v in obj.items():
@@ -101,7 +101,7 @@ def _redact_sensitive(obj: Any) -> Any:
 
 
 def _redact_url(url: str) -> str:
-    """Strip userinfo, query parameters, and fragments, keeping scheme://host[:port]/path."""
+    """剥离用户信息、查询参数与锚点片段，仅保留 scheme://host[:port]/path。"""
     parsed = urllib.parse.urlparse(url)
     if not parsed.scheme or not parsed.netloc:
         return url
@@ -130,7 +130,7 @@ def _parse_kv_line(line: str) -> tuple[str, str] | None:
 
 
 def _read_key_file(path: Path, env_name: str | None = None) -> str | None:
-    """Read an API token from a KEY=VALUE or single-line raw token file."""
+    """从 KEY=VALUE 格式或单行纯令牌文件中读取 API token。"""
     try:
         raw_lines = [
             line.strip()
@@ -163,7 +163,7 @@ def _read_key_file(path: Path, env_name: str | None = None) -> str | None:
 
 
 def _read_opencode_auth_key(provider_name: str) -> str | None:
-    """Read an API key from OpenCode's XDG auth.json store when present."""
+    """若存在 OpenCode 的 XDG auth.json 存储，则从中读取 API key。"""
     xdg_data = os.environ.get("XDG_DATA_HOME")
     base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
     auth_path = base / "opencode" / "auth.json"
@@ -215,7 +215,7 @@ def _finite_float(value: Any, name: str) -> float:
 
 @dataclass(frozen=True)
 class LlmClientConfig:
-    """Validated OpenAI-compatible client configuration."""
+    """经过校验的 OpenAI 兼容客户端配置。"""
 
     provider: str = "deepseek"
     model: str | None = None
@@ -315,7 +315,7 @@ class LlmClientConfig:
         object.__setattr__(self, "user_agent", user_agent)
 
     def to_safe_dict(self) -> dict[str, Any]:
-        """Export a redacted configuration dictionary free of credentials."""
+        """导出不含任何凭据的脱敏配置字典。"""
         safe = {
             "provider": self.provider,
             "model": self.model,
@@ -333,7 +333,7 @@ class LlmClientConfig:
 
 
 def _detect_image_mime(raw: bytes) -> str | None:
-    """Detect image MIME type strictly from magic bytes."""
+    """严格依据文件魔数（magic bytes）检测图像 MIME 类型。"""
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if raw.startswith(b"\xff\xd8\xff"):
@@ -349,7 +349,7 @@ def _read_validated_image_bytes(
     allowed_roots: Iterable[str | Path] | None = None,
     max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
 ) -> tuple[Path | None, bytes | None, str | None, str | None]:
-    """Read and validate image bytes ONCE (bound to the exact bytes encoded)."""
+    """一次性读取并校验图像字节（绑定到实际被编码的同一份字节流）。"""
     try:
         resolved = Path(image_path).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
@@ -379,7 +379,7 @@ def validate_image_path(
     allowed_roots: Iterable[str | Path] | None = None,
     max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
 ) -> tuple[Path | None, str | None]:
-    """Validate image existence, root containment, byte budget, and magic header."""
+    """校验图像文件是否存在、位于根目录约束内、字节大小合法且魔数头部有效。"""
     resolved, _raw, _mime, err = _read_validated_image_bytes(
         image_path, allowed_roots=allowed_roots, max_bytes=max_bytes
     )
@@ -393,7 +393,7 @@ def _maybe_compress_image_to_jpeg(
     compress_max_bytes: int,
     jpeg_quality: int = 85,
 ) -> tuple[bytes, str]:
-    """Re-encode large PNG/RGB images as optimized JPEG when exceeding ``compress_max_bytes``."""
+    """当超过 ``compress_max_bytes`` 时，将大尺寸 PNG/RGB 图像重编码为优化后的 JPEG。"""
     if len(raw) <= compress_max_bytes and mime == "image/jpeg":
         return raw, mime
     if len(raw) <= compress_max_bytes and mime != "image/png":
@@ -412,7 +412,7 @@ def _maybe_compress_image_to_jpeg(
                 cand = buf.getvalue()
                 if len(cand) <= compress_max_bytes:
                     return cand, "image/jpeg"
-            # One clean 0.75x downsample pass if still oversized
+            # 若仍超出体积限制，则执行一次干净的 0.75 倍降采样
             w, h = rgb.size
             if w > 64 and h > 64:
                 resized = rgb.resize((max(32, int(w * 0.75)), max(32, int(h * 0.75))), Image.BILINEAR)
@@ -434,7 +434,7 @@ def encode_image_part(
     compress_max_bytes: int | None = None,
     jpeg_quality: int = 85,
 ) -> dict[str, Any] | None:
-    """Encode a validated local PNG/JPEG/WEBP file into an OpenAI vision ``image_url`` part."""
+    """将通过校验的本地 PNG/JPEG/WEBP 文件编码为 OpenAI 视觉 ``image_url`` 分块。"""
     resolved, raw, mime, err = _read_validated_image_bytes(
         image_path, allowed_roots=allowed_roots, max_bytes=max_bytes
     )

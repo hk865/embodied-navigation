@@ -1,4 +1,4 @@
-"""Primitive, waypoint, staircase stepping, and step-proximity accounting for HabitatAgentRunner."""
+"""HabitatAgentRunner 的基元动作、航点导航、楼梯通行及步级接近度统计。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 
 
 class EpisodeStepper:
-    """Encapsulates bounded Habitat-Sim stepping and per-step oracle proximity accounting."""
+    """封装有界 Habitat-Sim 步进执行与每步 oracle 接近度统计。"""
 
     def __init__(
         self,
@@ -90,7 +90,7 @@ class EpisodeStepper:
             sn = np.asarray(raw_sim.pathfinder.snap_point(goal_hab), dtype=np.float32)
             if not np.all(np.isfinite(sn)) or not raw_sim.pathfinder.is_navigable(sn):
                 return None
-            # Reject a snap to the opposite bank of a gap or another floor.
+            # 拒绝吸附到沟壑对岸或另一楼层的 NavMesh 点。
             if np.linalg.norm((sn - goal_hab)[[0, 2]]) > 0.35 or abs(sn[1] - goal_hab[1]) > 0.45:
                 return None
             start = raw_sim.agents[0].get_state().position

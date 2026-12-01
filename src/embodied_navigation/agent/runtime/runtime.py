@@ -1,4 +1,4 @@
-"""Task-agnostic multi-turn ReAct / tool-calling EmbodiedAgentRuntime."""
+"""任务无关的多轮 ReAct / 工具调用 EmbodiedAgentRuntime。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ ToolHandler = Callable[[ToolCall], ToolResult]
 
 @dataclass
 class AgentRunResult:
-    """Execution outcome, tool history, and full CoT/token telemetry for one task."""
+    """单次任务的执行结果、工具调用历史以及完整的思维链/token 遥测信息。"""
 
     completed: bool
     termination_reason: str
@@ -38,7 +38,7 @@ class AgentRunResult:
 
 
 class EmbodiedAgentRuntime:
-    """General multi-turn tool-calling agent runtime decoupled from specific tasks."""
+    """与具体任务解耦的通用多轮工具调用 Agent 运行时。"""
 
     def __init__(
         self,
@@ -68,7 +68,7 @@ class EmbodiedAgentRuntime:
         self._handlers: dict[str, ToolHandler] = {}
 
     def register_tool(self, spec: ToolSpec, handler: ToolHandler) -> None:
-        """Register an agent-callable tool with its JSON schema and handler."""
+        """注册一个可供 Agent 调用的工具及其 JSON schema 与处理函数。"""
         self._specs[spec.name] = spec
         self._handlers[spec.name] = handler
 
@@ -154,7 +154,7 @@ class EmbodiedAgentRuntime:
         append_transition: bool = False,
         transition_prompt: str = "",
     ) -> AgentRunResult:
-        """Run one multi-turn agent loop until finished, atomic budget exhausted, or optional turn cap."""
+        """运行多轮 Agent 循环，直至任务完成、原子预算耗尽或达到可选轮次上限。"""
         if append_transition:
             self.context.append_subtask_transition(
                 transition_prompt,

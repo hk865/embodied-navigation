@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI for evaluating Habitat-Sim HM3D with the standalone EmbodiedAgentRuntime."""
+"""用于使用独立 EmbodiedAgentRuntime 评测 Habitat-Sim HM3D 的精简 CLI 入口。"""
 
 from __future__ import annotations
 

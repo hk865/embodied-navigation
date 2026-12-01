@@ -1,4 +1,4 @@
-"""Pluggable BeforeFinishHook task verifiers (ObjectNav, EQA, mapping reports)."""
+"""可插拔的 BeforeFinishHook 任务完成校验器（ObjectNav、EQA、建图报告）。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
 
 
 class ObjectNavFinishVerifier:
-    """Sensor-only BeforeFinishHook enforcing current-frame proximity and mask consensus."""
+    """仅依赖传感器的 BeforeFinishHook，强制检查当前帧接近度与分割掩码共识。"""
 
     def __init__(
         self,
@@ -68,8 +68,8 @@ class ObjectNavFinishVerifier:
         kf_id = self.daemon.current_kf_id
         best_det: Any = None
 
-        # Confusable-class & low-score stop guard on current frame detections (prevents
-        # bedroom nightstands/dressers/consoles from slipping past a 'table' stop gate).
+        # 当前帧检测结果的易混淆类别与低置信度停止拦截（防止卧室床头柜/
+        # 斗柜/玄关桌绕过 'table' 停止门控）。
         _CONFUSABLE_FOR_TARGET: dict[str, frozenset[str]] = {
             "table": frozenset(
                 {
@@ -114,7 +114,7 @@ class ObjectNavFinishVerifier:
                     ):
                         if conf_winner is None or float(csc) > conf_winner[1]:
                             conf_winner = (cl_norm, float(csc))
-                # Also check spatially overlapping stronger confusable detection on the same frame
+                # 同时检查同一帧上空间重叠且置信度更高的易混淆类别检测框
                 if conf_winner is None and conf_set:
                     for other in self.daemon.current_detections:
                         ol_norm = str(other.label).strip().lower()
@@ -163,8 +163,8 @@ class ObjectNavFinishVerifier:
                         self.on_attempt_cb(res)
                     return res
 
-        # When an exact pixel-mask backend (SAM 3) is active, require vision-mask consensus
-        # on the current keyframe so ungrounded VLM guesses or stair-rail hallucinations fail.
+        # 当启用精确像素掩码后端（SAM 3）时，要求当前关键帧具备视觉掩码共识，
+        # 以免无根据的 VLM 臆测或楼梯扶手误检幻觉通过停止校验。
         excluded: tuple[str, ...] = (
             ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled")
             if (self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3")
@@ -254,7 +254,7 @@ class ObjectNavFinishVerifier:
 
 
 class ReportFinishVerifier:
-    """Task-agnostic BeforeFinishHook for EQA / mapping-report delivery tasks."""
+    """面向 EQA / 建图报告交付任务的任务无关 BeforeFinishHook。"""
 
     def __init__(self, daemon: Any) -> None:
         self.daemon = daemon

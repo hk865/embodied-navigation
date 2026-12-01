@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI for evaluating official Habitat .json.gz benchmarks with 5-way scene concurrency."""
+"""用于以 5 路场景并发评测官方 Habitat .json.gz 基准数据集的精简 CLI 入口。"""
 
 from __future__ import annotations
 

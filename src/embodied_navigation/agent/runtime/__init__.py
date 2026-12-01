@@ -1,4 +1,4 @@
-"""Standalone Layer-7 EmbodiedAgentRuntime package (multi-turn, KV-cache friendly, task-agnostic)."""
+"""独立的第 7 层 EmbodiedAgentRuntime 包（支持多轮对话、KV-cache 友好且任务无关）。"""
 
 from embodied_navigation.agent.runtime.context import (
     PrefixStableContextManager,

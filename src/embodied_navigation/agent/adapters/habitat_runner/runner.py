@@ -1,4 +1,4 @@
-"""Closed-loop Habitat-Sim HM3D evaluator driven by standalone EmbodiedAgentRuntime."""
+"""由独立 EmbodiedAgentRuntime 驱动的闭环 Habitat-Sim HM3D 评测器。"""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 
 
 class HabitatAgentRunner:
-    """Closed-loop Habitat-Sim HM3D evaluator driven by standalone EmbodiedAgentRuntime."""
+    """由独立 EmbodiedAgentRuntime 驱动的闭环 Habitat-Sim HM3D 评测器。"""
 
     def __init__(
         self,
@@ -166,7 +166,7 @@ class HabitatAgentRunner:
         hfov_deg: float | None = None,
         out_path: Path,
     ) -> Path | None:
-        """Render a private GOAT reference image pose without altering robot state or maps."""
+        """渲染私有 GOAT 参考图像位姿，且不改变机器人状态或地图。"""
         return render_reference_goal_image(
             sim,
             cam_pos_hab=cam_pos_hab,
@@ -244,8 +244,8 @@ class HabitatAgentRunner:
                 region_summarizer_fn=reg_summarizer,
             )
 
-            # A session owns one NavMesh. Only exact positions and the same frozen
-            # instance collection may reuse a result (including across RPC wrappers).
+            # 每个会话独占一个 NavMesh。只有精确位置与同一冻结实例集合
+            # 完全一致时才可复用结果（包括跨 RPC 封装调用）。
             cached_targets = None
             cached_key = None
             cached_result = None

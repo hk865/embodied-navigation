@@ -1,4 +1,4 @@
-"""Episode-local RGB-D attachment anchors, retained on the same volume as RGB."""
+"""按 episode 局部保存的 RGB-D 附件锚点，与 RGB 图像保存在同一数据卷。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -32,7 +32,7 @@ class CameraFrame:
 
 
 class ObservationFrameStore:
-    """Rendered frames become queryable when the runtime encodes their attachment."""
+    """仅当运行时将附件编码发往模型后，对应的渲染帧才可被像素查询。"""
     def __init__(self) -> None:
         self._batch = 0
         self._cleared_through = 0
@@ -41,7 +41,7 @@ class ObservationFrameStore:
         self._latest_batch = -1
 
     def clear_history(self) -> None:
-        """Drop access to prior-subtask frames while retaining unique capture numbers."""
+        """清除对前序子任务帧的访问权限，同时保留唯一递增的采集编号。"""
         self._cleared_through = self._batch
         self._latest.clear()
         self._sent.clear()

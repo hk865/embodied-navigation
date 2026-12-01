@@ -1,4 +1,4 @@
-"""Habitat-Sim initialization, proximity evaluation, and reference-view rendering helpers."""
+"""Habitat-Sim 初始化、接近度评估与参考视角渲染辅助函数。"""
 
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ EXECUTOR_MODE_NOTE = "Habitat NavMesh simulation proxy for future real LiDAR SLA
 
 
 def empty_radius_flags() -> dict[str, bool]:
-    """Return initialized multi-radius evaluation flags."""
+    """返回初始化后的多半径评估标志字典。"""
     return {name: False for name, _, _ in DEFAULT_PARITY_COLUMNS}
 
 
 def eval_radius_flags(euc_m: float, geo_m: float) -> dict[str, bool]:
-    """Evaluate each radius for one instance at one pose."""
+    """评估指定位姿下单个实例在各半径阈值下的到达标志。"""
     return {
         name: (is_official_viewpoint_reached(geo_m, radius)
                if criterion == "viewpoint_geodesic"
@@ -48,7 +48,7 @@ def create_habitat_sim(
     turn_angle_deg: float,
     gpu_device_id: int,
 ) -> Any:
-    """Create a Habitat-Sim simulator configured for RGB-D(+semantic) and optional surround sensors."""
+    """创建配置好 RGB-D（及可选语义与环视传感器）的 Habitat-Sim 仿真器。"""
     import habitat_sim
 
     sim_cfg = habitat_sim.SimulatorConfiguration()
@@ -101,14 +101,14 @@ def create_habitat_sim(
 
 
 def run_on_sim(sim_obj: Any, fn: Callable[[Any], Any]) -> Any:
-    """Execute ``fn(raw_sim)`` directly or atomically via ``SharedHabitatSceneHost`` proxy."""
+    """直接执行 ``fn(raw_sim)``，或通过 ``SharedHabitatSceneHost`` 代理原子执行。"""
     if hasattr(sim_obj, "run_atomic"):
         return sim_obj.run_atomic(fn)
     return fn(sim_obj)
 
 
 def compute_geodesic_dist(sim: Any, start_hab: Sequence[float], end_hab: Sequence[float]) -> float:
-    """Compute Habitat NavMesh shortest geodesic distance, or inf if disconnected."""
+    """计算 Habitat NavMesh 最短测地线距离；若不连通则返回 inf。"""
     import habitat_sim
 
     sp = habitat_sim.ShortestPath()
@@ -128,7 +128,7 @@ def eval_gt_proximity(
     on_sim_fn: Callable[[Any, Callable[[Any], Any]], Any] = run_on_sim,
     geodesic_dist_fn: Callable[[Any, Sequence[float], Sequence[float]], float] = compute_geodesic_dist,
 ) -> tuple[float, float, bool, HabitatObjectGT | None, dict[str, bool]]:
-    """Compute best Euclidean surface distance, best viewpoint geodesic distance, and reach flag."""
+    """计算最佳欧氏表面距离、最佳视点测地线距离及到达标志。"""
 
     def _eval(raw_sim: Any) -> tuple[float, float, bool, HabitatObjectGT | None, dict[str, bool]]:
         best_euc = float("inf")
@@ -147,15 +147,15 @@ def eval_gt_proximity(
             else:
                 d_euc = float(np.linalg.norm(r_mem - np.asarray(gt.center_mem, dtype=np.float64)))
             obj_best_geo = float("inf")
-            # Habitat accepts float32 endpoints. Allow for pathfinder rounding
-            # before pruning by the straight-line lower bound.
+            # Habitat 接受 float32 端点；按直线下界剪枝前需预留
+            # pathfinder 舍入误差余量。
             bounds = [(math.dist(start, np.asarray(vp, dtype=np.float32)), vp)
                       for vp in gt.viewpoints_hab]
             for lower_bound, vp in sorted(bounds, key=lambda item: item[0]):
                 limit = obj_best_geo + 1e-5 * max(1.0, obj_best_geo)
                 if lower_bound > limit:
-                    # find_path can clamp requested endpoints onto the NavMesh.
-                    # Subtract both endpoint displacements before dropping a query.
+                    # find_path 可能会把请求端点吸附到 NavMesh 上；
+                    # 丢弃查询前需先减去两端点的吸附位移。
                     if snap is None:
                         break
                     if start_snap_error is None:
@@ -190,7 +190,7 @@ def render_reference_goal_image(
     image_jpeg_quality: int = 85,
     on_sim_fn: Callable[[Any, Callable[[Any], Any]], Any] = run_on_sim,
 ) -> Path | None:
-    """Render a private GOAT reference image pose without altering robot state or maps."""
+    """渲染私有 GOAT 参考图像位姿，且不改变机器人状态或地图。"""
     if len(cam_pos_hab) != 3 or len(cam_rot_xyzw) != 4:
         return None
     quat = np.asarray(cam_rot_xyzw, dtype=np.float64)

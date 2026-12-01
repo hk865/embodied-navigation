@@ -1,4 +1,4 @@
-"""Generic embodied tool builders and pluggable finish verifiers."""
+"""通用具身工具构建器与可插拔完成校验器包。"""
 
 from embodied_navigation.agent.tools.embodied_tools import (
     _format_agent_candidates,

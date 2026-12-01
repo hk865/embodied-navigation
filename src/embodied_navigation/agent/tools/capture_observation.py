@@ -1,4 +1,4 @@
-"""Capture the world extrinsics of the depth cameras aligned to an observation."""
+"""采集与当前观测帧对齐的各深度相机世界坐标外参。"""
 
 from __future__ import annotations
 

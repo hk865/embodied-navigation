@@ -1,4 +1,4 @@
-"""Tool specification declarations and EmbodiedAgentRuntime toolset assembly."""
+"""工具规范声明及 EmbodiedAgentRuntime 工具集组装逻辑。"""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def build_agent_tools(
     turn_step_deg: float = 30.0,
     frame_store: ObservationFrameStore | None = None,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
-    """Assemble generic embodied tool specs + handlers around ``HabitatWorldDaemon``."""
+    """围绕 ``HabitatWorldDaemon`` 组装通用具身工具规范与处理函数。"""
     out_root = daemon.output_dir.resolve()
     frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
     surround_norm = normalize_surround_mode(surround_mode)

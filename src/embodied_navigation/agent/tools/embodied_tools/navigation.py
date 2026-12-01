@@ -1,4 +1,4 @@
-"""Navigation, primitive maneuver, staircase, and pixel-goal tool handlers."""
+"""导航、基元微调机动、楼梯通行与像素目标（PixelGoal）工具处理函数。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from embodied_navigation.agent.tools.observation_views import (
 
 
 def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Navigate toward a candidate frontier/memory/staircase ID or 3D waypoint."""
+    """向候选前沿/记忆物体/楼梯 ID 或三维航点导航。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     robot_mem, _yaw_rad, _ = daemon.agent_pose()
@@ -157,7 +157,7 @@ def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Turn in place and ingest the resulting visual/spatial observations."""
+    """原地旋转环视并吸收产生的视觉与空间观测。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     direction = str(call.arguments.get("direction", "left")).strip().lower()
@@ -200,7 +200,7 @@ def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Execute bounded discrete forward/turn steps and force a fresh keyframe."""
+    """执行有界离散前进/转向步进，并强制采集一帧新的关键帧。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     motion_raw = call.arguments.get("motion")
@@ -236,7 +236,7 @@ def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     elif motion in ("right", "turn_right"):
         act = "turn_right"
     exec_info = ctx.step_primitives_fn(act, steps)
-    # Always bind maneuver completion to a fresh keyframe ID so old-view masks cannot vouch
+    # 始终将 maneuver 完成状态绑定到一个新的 keyframe ID，避免旧视角的掩码被拿来背书
     ing = daemon.ingest_sensor_frame(
         force_keyframe=True,
         run_baseline_vision=True,
@@ -261,7 +261,7 @@ def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_traverse_stairs(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Ascend or descend a nearby staircase to an adjacent floor."""
+    """沿附近楼梯上行或下行至相邻楼层。"""
     if ctx.step_stairs_fn is None:
         return ToolResult(
             call_id=call.call_id,
@@ -322,7 +322,7 @@ def resolve_pixel_query(
     ctx: _ToolContext,
     call: ToolCall,
 ) -> tuple[dict[str, Any] | None, ToolResult | None, Any]:
-    """Validate and backproject a 2D view pixel into metric 3D world coordinates."""
+    """校验并将二维视图中的像素反投影至公制三维世界坐标。"""
     daemon = ctx.daemon
     raw_px = call.arguments.get("pixel_xy")
     if raw_px is None:
@@ -435,7 +435,7 @@ def resolve_pixel_query(
 
 
 def handle_query_pixel_3d(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Backproject pixel [x, y] to world 3D without executing motion steps."""
+    """在不执行运动步进的前提下，将像素 [x, y] 反投影至世界三维坐标。"""
     projected, err_res, _obs = resolve_pixel_query(ctx, call)
     if err_res is not None or projected is None:
         return err_res  # type: ignore[return-value]
@@ -453,7 +453,7 @@ def handle_query_pixel_3d(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Navigate along the walkable NavMesh toward a backprojected pixel target."""
+    """沿可通行 NavMesh 向反投影得到的像素目标位置导航。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     projected, err_res, _obs = resolve_pixel_query(ctx, call)

@@ -1,4 +1,4 @@
-"""Shared context and candidate formatting helpers for embodied agent tools."""
+"""具身 Agent 工具共享上下文与候选点格式化辅助模块。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from embodied_navigation.agent.tools.observation_views import (
 
 
 def format_agent_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Format spatial memory/frontier candidates into compact tool-response dicts."""
+    """将空间记忆与前沿候选点格式化为紧凑的工具返回字典。"""
     compact: list[dict[str, Any]] = []
     for c in list(candidates)[:12]:
         if not isinstance(c, dict) or not c.get("id"):
@@ -47,7 +47,7 @@ _format_agent_candidates = format_agent_candidates
 
 @dataclass
 class _ToolContext:
-    """Mutable per-episode wiring and configuration shared across tool handlers."""
+    """在各工具处理函数间共享的可变单 episode 连接配置与状态上下文。"""
 
     daemon: Any
     active_target_getter: Callable[[], str]

@@ -1,8 +1,8 @@
-"""Official HM3D-ObjectNav v2 / HM3D-OVON / GOAT-Bench .json.gz loader and 5-way parallel evaluator.
+"""官方 HM3D-ObjectNav v2 / HM3D-OVON / GOAT-Bench .json.gz 加载器与 5 路并行评测器。
 
-Loads official Habitat episode datasets with ground-truth ``goals_by_category`` and legal
-``view_points`` ONLY for private scoring and spawn initialization. Ground truth is never
-exposed to the online Agent, daemon, memory graph, or verifier tools.
+加载官方 Habitat 评测集中的真值 ``goals_by_category`` 与合法 ``view_points``，
+仅用于私有评分与初始出生点设置；真值绝不会暴露给在线 Agent、
+daemon、记忆图或校验工具。
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def normalize_benchmark_name(benchmark: str | None) -> str:
-    """Validate and normalize official benchmark identifier."""
+    """校验并归一化官方基准测试集标识符。"""
     norm = str(benchmark or "objectnav_v2").strip().lower()
     aliases = {
         "hm3d_objectnav_v2": "objectnav_v2",
@@ -94,7 +94,7 @@ def _quat_xyzw_float(raw: Any) -> tuple[float, ...] | None:
 
 @dataclass(frozen=True)
 class OfficialGoalObject:
-    """Private ground-truth object instance and legal navigable viewpoints."""
+    """私有真值目标物体实例及其合法可导航视点。"""
 
     object_id: str
     category: str
@@ -109,7 +109,7 @@ class OfficialGoalObject:
 
 @dataclass(frozen=True)
 class OfficialSubtaskGoal:
-    """One sequential navigation subtask within an official episode."""
+    """官方 episode 中的单个顺序导航子任务。"""
 
     subtask_index: int
     subtask_id: str
@@ -132,7 +132,7 @@ class OfficialSubtaskGoal:
 
 @dataclass(frozen=True)
 class OfficialEpisodeSpec:
-    """Normalized official episode record across ObjectNav v2, HM3D-OVON, and GOAT-Bench."""
+    """跨 ObjectNav v2、HM3D-OVON 与 GOAT-Bench 统一归一化后的官方 episode 记录。"""
 
     benchmark: str
     episode_id: str
@@ -158,7 +158,7 @@ def _read_json_or_gz(path: Path) -> dict[str, Any]:
 
 
 def _visible_json_files(directory: Path, *, recursive: bool = False) -> list[Path]:
-    """List non-hidden `.json.gz` (preferred) or `.json` files, skipping `._*` AppleDouble."""
+    """列出非隐藏的 `.json.gz`（优先）或 `.json` 文件，跳过 `._*` AppleDouble 文件。"""
     glob_fn = directory.rglob if recursive else directory.glob
     gz_files = sorted(
         f for f in glob_fn("*.json.gz") if f.is_file() and not f.name.startswith(".")
@@ -439,7 +439,7 @@ def _parse_goat_subtasks(
             goal_type = str(item[1] or "object").strip().lower()
             ref = item[2] if len(item) >= 3 else None
 
-            # Official GOAT keys can be "scene_cat" or plain "cat"
+            # 官方 GOAT 键名可能是 "scene_cat" 或纯 "cat"
             scene_prefix = f"{Path(scene_id).name}_"
             if raw_cat_key.startswith(scene_prefix):
                 target_cat = raw_cat_key[len(scene_prefix):]
@@ -600,7 +600,7 @@ def load_official_episodes(
     episodes_per_scene: int | None = None,
     goat_object_category_pool: bool = False,
 ) -> list[OfficialEpisodeSpec]:
-    """Load and normalize official ObjectNav v2 / HM3D-OVON / GOAT episodes from `.json.gz`."""
+    """从 `.json.gz` 加载并归一化官方 ObjectNav v2 / HM3D-OVON / GOAT episodes。"""
     bench = normalize_benchmark_name(benchmark)
     files = _iter_dataset_json_files(dataset_path)
     scene_filters = {str(s).strip().lower() for s in (scenes or ()) if str(s).strip()}
@@ -687,7 +687,7 @@ def resolve_scene_path(
     scene_dataset_config: str | Path,
     scene_root: str | Path | None = None,
 ) -> str:
-    """Resolve dataset relative ``scene_id`` against configurable scene roots."""
+    """基于可配置的场景根目录解析数据集相对路径 ``scene_id``。"""
     raw_p = Path(scene_id)
     if raw_p.is_file():
         return str(raw_p)
@@ -726,7 +726,7 @@ def resolve_scene_path(
 def official_subtask_to_private_gt(
     subtasks: Sequence[OfficialSubtaskGoal],
 ) -> dict[str, list[HabitatObjectGT]]:
-    """Build private ``HabitatObjectGT`` map keyed by ``subtask_id`` and category."""
+    """构建按 ``subtask_id`` 与类别索引的私有 ``HabitatObjectGT`` 映射。"""
     out: dict[str, list[HabitatObjectGT]] = {}
     for st in subtasks:
         objs: list[HabitatObjectGT] = []
@@ -758,7 +758,7 @@ def evaluate_official_viewpoints_geodesic(
     *,
     radius_m: float = 0.25,
 ) -> dict[str, Any]:
-    """Compute exact shortest NavMesh geodesic distance to official legal ``view_points``."""
+    """计算到官方合法 ``view_points`` 的精确最短 NavMesh 测地线距离。"""
     import habitat_sim
 
     best_geo = float("inf")
@@ -844,7 +844,7 @@ def _merge_crashed_into_column(
     crashed_subtasks: int,
     n_transport_errors: int = 0,
 ) -> dict[str, Any]:
-    """Fold crashed & transport_error subtasks as failures (0 hits, 0 SPL) into denominator."""
+    """将崩溃与 transport_error 子任务按失败（0 命中、0 SPL）计入分母。"""
     hits = int(col_stats.get("sr_hits", 0) or 0)
     osr_hits = int(col_stats.get("osr_hits", 0) or 0)
     completed_spl = float(col_stats.get("spl_sum", col_stats.get("spl", 0.0) * n_included))
@@ -878,7 +878,7 @@ def summarize_official_benchmark_records(
     total_target_episodes: int,
     parity_profile: str | None = None,
 ) -> dict[str, Any]:
-    """Aggregate official benchmark records with parity metrics and split breakdown."""
+    """汇总官方基准评测记录，生成官方口径对齐指标与数据划分明细。"""
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     parity_rows = _extract_parity_rows(records)
@@ -903,9 +903,9 @@ def summarize_official_benchmark_records(
         if parity_rows
         else {}
     )
-    # Note: habitat_scorer places valid-GT subtasks ending in transport_error/http_* inside n_crashed!
-    # Adding both crashed episode subtasks AND dual.n_crashed ensures every transport_error subtask
-    # stays strictly in the denominator as a failure rather than getting silently dropped.
+    # 注意：habitat_scorer 会把以 transport_error/http_* 结束的有效真值子任务归入 n_crashed！
+    # 同时累加崩溃 episode 的子任务数与 dual.n_crashed，可确保每个 transport_error 子任务
+    # 都被严格保留在分母中记为失败，而不会被静默丢弃。
     crashed_subtasks_total = crashed_episode_subtasks + int(overall_dual.get("n_crashed", 0) or 0)
 
     by_split: dict[str, Any] = {}
@@ -958,7 +958,7 @@ def summarize_official_benchmark_records(
     }
     headline = columns[profile.column]
 
-    # Episode-level all-subtask success; crashed episodes count as failure (0.0) in denominator
+    # Episode 级全子任务成功判定；崩溃的 episode 在分母中记为失败（0.0）
     ep_ok_records = [r for r in records if r.get("status") == "ok"]
     ep_sr_vals = [float(r.get("episode_all_subtasks_sr_1_0m", 0.0)) for r in ep_ok_records]
     ep_sr_025_vals = [float(r.get("episode_all_subtasks_sr_0_25m", 0.0)) for r in ep_ok_records]
@@ -1144,7 +1144,7 @@ def run_official_benchmark(
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Run official episodes grouped by scene with 5-way concurrency, atomic saves, and resume."""
+    """按场景分组以 5 路并发运行官方 episodes，支持原子写盘与断点续跑。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
     bench = normalize_benchmark_name(benchmark)
@@ -1194,7 +1194,7 @@ def run_official_benchmark(
     def _ep_key(ep: OfficialEpisodeSpec) -> str:
         return f"{ep.scene_id}::{ep.episode_id}"
 
-    # Keep credentials and transient connection state out of receipts.
+    # 避免将凭据和瞬态连接状态写入运行收据。
     client_config = getattr(chat_client, "config", None)
     configs = ([client_config] if client_config else []) + list(getattr(chat_client, "fallback_configs", ()))
     chat_settings = [

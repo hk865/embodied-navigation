@@ -1,11 +1,9 @@
-"""Pure-CPU Official Habitat Scorer Parity (HM3D / OVON / GOAT-Bench) & Dual-Radius Reconciliation.
+"""纯 CPU 官方 Habitat 评测指标对齐器（HM3D / OVON / GOAT-Bench）与双半径对账工具。
 
-Zero simulator, CUDA, or PyTorch dependencies. Computes honest legal-viewpoint
-geodesic SR, OSR, and SPL across multiple benchmark radii (0.25 m, 1.0 m, 1.8 m),
-reconciles inclusion/exclusion/crash/timeout denominators from closed-loop
-``habitat_eval_report.json`` + ``agent_cot_traces.jsonl`` artifacts, and splits
-results strictly between the 5-scene Dev set (00800/00802/00803/00808/00810) and
-unseen validation scenes.
+零仿真器、零 CUDA、零 PyTorch 依赖。跨多种基准半径（0.25 m、1.0 m、1.8 m）计算
+严格口径的合法视点测地线 SR、OSR 与 SPL，从闭环产物 ``habitat_eval_report.json`` +
+``agent_cot_traces.jsonl`` 中对账包含/排除/崩溃/超时等分母统计，并严格区分
+5 场景开发集（00800/00802/00803/00808/00810）与未见验证场景的结果。
 """
 
 from __future__ import annotations
@@ -29,10 +27,10 @@ _SCENE_CODE_RE = re.compile(r"(?:^|[/\\])(\d{5})(?:-[A-Za-z0-9]+)?(?:[/\\]|$)")
 
 @dataclass(frozen=True)
 class BenchmarkScorerProfile:
-    """Configuration for one Habitat / OVON / GOAT-Bench scoring protocol."""
+    """单个 Habitat / OVON / GOAT-Bench 评分协议的配置项。"""
 
     name: str
-    criterion: str  # "viewpoint_geodesic" | "dual_gate"
+    criterion: str  # 判定准则："viewpoint_geodesic" | "dual_gate"
     success_distance_m: float
     require_stop: bool = True
     description: str = ""
@@ -80,7 +78,7 @@ DEFAULT_PARITY_COLUMNS: tuple[tuple[str, str, float], ...] = (
 
 
 def extract_scene_code(scene_id: str) -> str:
-    """Extract canonical 5-digit HM3D scene code (e.g. ``'00800'``) from path or folder name."""
+    """从路径或文件夹名中提取标准的 5 位 HM3D 场景编码（例如 ``'00800'``）。"""
     raw = str(scene_id or "").strip()
     if not raw:
         return "unknown"
@@ -92,7 +90,7 @@ def extract_scene_code(scene_id: str) -> str:
 
 
 def classify_scene_split(scene_id: str) -> str:
-    """Strictly separate the 5-scene Dev subset from unseen validation scenes."""
+    """严格分离 5 场景 Dev 子集与未见验证集场景。"""
     code = extract_scene_code(scene_id)
     if code in DEV_5_SCENES:
         return "dev_5scenes"
@@ -100,7 +98,7 @@ def classify_scene_split(scene_id: str) -> str:
 
 
 def wilson_ci(successes: int, total: int, z: float = 1.959963984540054) -> tuple[float, float]:
-    """Return 95% Wilson score confidence interval ``(low, high)`` in ``[0.0, 1.0]``."""
+    """返回 ``[0.0, 1.0]`` 区间内的 95% Wilson 置信区间 ``(low, high)``。"""
     n = int(total)
     if n <= 0:
         return (0.0, 0.0)
@@ -114,7 +112,7 @@ def wilson_ci(successes: int, total: int, z: float = 1.959963984540054) -> tuple
 
 
 def is_official_viewpoint_reached(geo_to_vp_m: float, success_distance_m: float) -> bool:
-    """True iff geodesic distance to nearest valid object viewpoint is strictly < ``success_distance_m``."""
+    """当且仅当到最近有效物体视点的测地线距离严格小于 ``success_distance_m`` 时返回 True。"""
     return (
         math.isfinite(float(geo_to_vp_m))
         and float(geo_to_vp_m) >= 0.0
@@ -190,7 +188,7 @@ def evaluate_subtask_parity(
     scene_status: str = "ok",
     trace_audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute official viewpoint-geodesic & dual-radius parity metrics for one subtask."""
+    """计算单个子任务的官方视点测地线与双半径对账指标。"""
     scene_code = extract_scene_code(scene_id)
     split = classify_scene_split(scene_id)
     valid_gt = bool(subtask_row.get("valid_gt", True))
@@ -216,7 +214,7 @@ def evaluate_subtask_parity(
     reached_map = subtask_row.get("reached_by_radius")
     first_stop_reached_map = subtask_row.get("first_stop_reached_by_radius")
 
-    # Official single-stop (vp_geo_*) terminates on the FIRST finish_task call without retries.
+    # 官方单次停靠口径（vp_geo_*）在首次调用 finish_task 时即终止，不允许重试。
     has_first_stop_geo = subtask_row.get("first_stop_gt_geo_m") is not None
     first_stop_rejected_or_false = (
         int(subtask_row.get("false_stops", 0) or 0) > 0
@@ -287,8 +285,8 @@ def evaluate_subtask_parity(
                     isinstance(reached_map, Mapping)
                     and isinstance(reached_map.get(col_name), bool)
                 )
-                # Legacy reports only provide independent minima; their old point
-                # estimate is an upper bound on a same-instance endpoint hit.
+                # 旧版报告仅提供各自独立的最优距离；其旧点估计只是同一实例
+                # 终点命中的上界。
                 matching_radius = _to_finite_float(row_stop_radius) == radius_m
                 recorded_sr = subtask_row.get("sr")
                 recorded_hit = matching_radius and recorded_sr == 1
@@ -300,8 +298,8 @@ def evaluate_subtask_parity(
                     end_reached = recorded_hit
                 else:
                     endpoint_possible = is_geodesic_target_reached(end_geo, end_euc, radius_m)
-                    # Preserve the old scored success estimate only for scored legacy
-                    # rows. Independent minima alone cannot establish a positive hit.
+                    # 仅对已记分的旧版记录保留原先的成功估计值；
+                    # 单靠各自独立最小值本身不足以证明正命中。
                     end_reached = recorded_sr == 1 and endpoint_possible
                 path_known = True
                 if has_same_step_flag:
@@ -324,7 +322,7 @@ def evaluate_subtask_parity(
                 sr_known = subtask_row.get("first_stop_status") == "unreachable"
             osr = float(traj_reached or success)
             sr = float(success)
-            # A prefix miss is unproven when only the first STOP sample exists.
+            # 当仅存在首次 STOP 样本时，无法证明前缀未命中。
             osr_lo = osr if paired else float(recorded_hit or (matching_radius and recorded_osr))
             osr_hi = osr if osr_exact or osr else 1.0
             metrics[col_name] = {
@@ -387,7 +385,7 @@ def evaluate_subtask_parity(
 
 
 def audit_cot_trace_file(trace_path: Path) -> dict[str, dict[str, Any]]:
-    """Parse ``agent_cot_traces.jsonl`` into per-subtask execution & STOP audit summaries."""
+    """将 ``agent_cot_traces.jsonl`` 解析为每子任务的执行与 STOP 审计摘要。"""
     if not trace_path.is_file():
         return {}
     by_subtask: dict[str, dict[str, Any]] = {}
@@ -542,7 +540,7 @@ def replay_run_directory(
     *,
     expected_scenes: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Replay all closed-loop Habitat reports & traces under ``run_dir`` for parity & reconciliation."""
+    """回放 ``run_dir`` 下全部闭环 Habitat 报告与轨迹，完成指标对齐与分母对账。"""
     root = Path(run_dir)
     manifest_path = root / "manifest.json"
     manifest_info: dict[str, Any] = {}
@@ -705,7 +703,7 @@ def replay_run_directory(
 
 
 def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
-    """Render a concise Markdown parity & denominator reconciliation summary."""
+    """渲染简洁的 Markdown 指标对齐与分母对账摘要。"""
     denom = report.get("denominator_reconciliation", {})
     lines = [
         f"# Habitat Official Scorer Parity & Dual-Radius Reconciliation (`{report.get('run_dir_name', '')}`)",
@@ -773,7 +771,7 @@ def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
 
 
 def build_dual_radius_summary(subtask_reports: Sequence[Mapping[str, Any]], *, scene_id: str) -> dict[str, Any]:
-    """Compute compact dual-radius (`1.0 m` / `1.8 m`) & `0.25 m` summary for live episode reports."""
+    """为实时 episode 报告计算紧凑的双半径（`1.0 m` / `1.8 m`）及 `0.25 m` 汇总指标。"""
     recs = [
         evaluate_subtask_parity(row, scene_id=scene_id, subtask_index=idx)
         for idx, row in enumerate(subtask_reports, start=1)

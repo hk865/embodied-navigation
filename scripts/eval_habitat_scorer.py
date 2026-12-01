@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI for offline Habitat Official Scorer Parity & Dual-Radius reconciliation."""
+"""用于离线 Habitat 官方评测器对齐及双半径对账的精简 CLI 入口。"""
 
 from __future__ import annotations
 

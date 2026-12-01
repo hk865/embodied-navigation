@@ -1,9 +1,9 @@
-"""Top-level Embodied Agent Layer (Layer 7).
+"""顶层具身 Agent 层（第 7 层）。
 
-Orchestrates multi-turn LLM reasoning, prefix-stable context & lazy compaction,
-generic embodied tools/verifiers, and pluggable environment adapters while
-strictly depending downward on perception, localization_mapping, planning,
-control/navigation, robot, and simulation layers.
+负责编排多轮 LLM 推理、前缀稳定的上下文与惰性压缩、
+通用具身工具/校验器以及可插拔环境适配器，
+并严格自上而下单向依赖 perception、localization_mapping、planning、
+control/navigation、robot 与 simulation 层。
 """
 
 from embodied_navigation.agent.adapters import (

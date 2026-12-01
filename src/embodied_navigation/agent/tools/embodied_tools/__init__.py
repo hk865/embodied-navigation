@@ -1,4 +1,4 @@
-"""Generic embodied tool contracts and handlers registered onto EmbodiedAgentRuntime."""
+"""注册到 EmbodiedAgentRuntime 上的通用具身工具契约与处理函数包。"""
 
 from __future__ import annotations
 

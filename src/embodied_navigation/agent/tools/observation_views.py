@@ -1,7 +1,6 @@
-"""360-degree surround view rendering, compact map feeds, and PixelGoal 3D depth backprojection.
+"""360 度环视视图渲染、紧凑地图摘要馈送以及 PixelGoal 3D 深度反投影模块。
 
-Pure-CPU module consuming ONLY robot poses and RGB-D sensor observations (never
-ground-truth semantic sensors or future simulator state).
+纯 CPU 模块，仅消费机器人位姿与 RGB-D 传感器观测（绝不读取真值语义传感器或未来仿真状态）。
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ APPROACH_PROFILES: tuple[str, ...] = ("standard", "strict_viewpoint")
 
 @dataclass(frozen=True)
 class SurroundViewSpec:
-    """Calibration metadata for one horizontal camera slot on the robot body."""
+    """机器人机身上单个水平相机槽位的标定元数据。"""
 
     name: str
     color_uuid: str
@@ -44,7 +43,7 @@ VIEW_BY_NAME: dict[str, SurroundViewSpec] = {sp.name: sp for sp in SURROUND_VIEW
 
 
 def normalize_surround_mode(mode: str | None) -> str:
-    """Validate and normalize surround observation mode."""
+    """校验并归一化环视观测模式。"""
     norm = str(mode or "none").strip().lower()
     if norm not in SURROUND_MODES:
         raise ValueError(f"Unsupported surround_mode {mode!r}; expected one of {SURROUND_MODES}")
@@ -52,7 +51,7 @@ def normalize_surround_mode(mode: str | None) -> str:
 
 
 def normalize_map_feed_mode(mode: str | None) -> str:
-    """Validate and normalize global/local map image feeding mode."""
+    """校验并归一化全局/局部地图图像馈送模式。"""
     norm = str(mode or "global_only").strip().lower()
     if norm not in MAP_FEED_MODES:
         raise ValueError(f"Unsupported map_feed_mode {mode!r}; expected one of {MAP_FEED_MODES}")
@@ -60,7 +59,7 @@ def normalize_map_feed_mode(mode: str | None) -> str:
 
 
 def normalize_approach_profile(profile: str | None) -> str:
-    """Validate and normalize terminal approach & stop-gate profile."""
+    """校验并归一化末端逼近与停止门控配置文件。"""
     norm = str(profile or "standard").strip().lower()
     if norm not in APPROACH_PROFILES:
         raise ValueError(
@@ -70,7 +69,7 @@ def normalize_approach_profile(profile: str | None) -> str:
 
 
 def update_surround_occupancy(daemon: Any, obs: Mapping[str, Any] | None) -> int:
-    """Fuse side/back sensor depth views into ``daemon.occ_grid`` without modifying daemon."""
+    """在不修改 daemon 状态的前提下，将侧视/后视深度帧融合进 ``daemon.occ_grid``。"""
     if not isinstance(obs, Mapping) or not hasattr(daemon, "occ_grid"):
         return 0
     robot_mem, yaw_rad, _ = daemon.agent_pose()
@@ -119,7 +118,7 @@ def render_surround_images(
     keyframe_id: str | None = None,
     sensor_poses: Mapping[str, tuple] | None = None,
 ) -> list[ImageAttachment]:
-    """Render clickable RGB content, preserving each source camera's calibration."""
+    """渲染可供点击查询的 RGB 视图内容，并完整保留各源相机的标定参数。"""
     from PIL import Image
 
     captured_at = time.monotonic_ns()
@@ -133,7 +132,7 @@ def render_surround_images(
         if mode == "none" and sp.name != "front":
             continue
         arr = _extract_rgb_uint8(obs, sp.color_uuid)
-        # Only same-capture raw RGB is eligible for registered pixel queries.
+        # 仅同一采集批次的原始 RGB 图像才具备已注册像素查询资格。
         if sp.name == "front" and frame_store is None:
             for source in (front_vis_path, front_raw_path):
                 saved = _load_rgb_file(source)
@@ -186,7 +185,7 @@ def compute_body_4dir_clearance(
     *,
     max_range_m: float = 4.5,
 ) -> dict[str, float]:
-    """Legacy range-censored distance to an obstacle ray hit (unknown is transparent)."""
+    """旧版基于量程截断的射线障碍物命中距离（未知区域视为透明）。"""
     _, sectors = occ_grid.estimate_clearance_profile(
         robot_xyz_mem, num_sectors=16, max_range_m=max_range_m
     )
@@ -214,7 +213,7 @@ def compute_bearing_clearance_m(
     bearing_deg: float = 0.0,
     max_range_m: float = 4.5,
 ) -> float | None:
-    """Sample walkable occupancy clearance along a robot-relative horizontal bearing."""
+    """沿机器人相对水平方位角采样可通行占据栅格净空距离。"""
     if hasattr(occ_grid, "swept_clearance"):
         sweep = occ_grid.swept_clearance(robot_xyz_mem, yaw_rad + math.radians(bearing_deg),
                                          max_range_m=max_range_m)
@@ -235,7 +234,7 @@ def compute_bearing_clearance_m(
 
 
 def build_compact_map_digest(daemon: Any, target_label: str) -> dict[str, Any]:
-    """Build a compact, token-efficient global+local spatial digest for the Agent."""
+    """为 Agent 构建紧凑、省 token 的全局+局部空间摘要。"""
     robot_mem, yaw_rad, _ = daemon.agent_pose()
     cands = daemon.current_candidates(target_label)
     f_cnt = sum(1 for c in cands if str(c.get("id", "")).startswith("F"))
@@ -285,7 +284,7 @@ def render_map_attachments(
     force_floorplan: bool = False,
     prefix: str = "",
 ) -> list[ImageAttachment]:
-    """Render global 2.5D floorplan and/or ego-centric 2D local depth map attachments."""
+    """渲染全局 2.5D 平面图和/或以机器人为中心的 2D 局部深度图附件。"""
     from PIL import Image
 
     mode = normalize_map_feed_mode(map_feed_mode)
@@ -342,7 +341,7 @@ def resolve_pixel_in_view(
     normalized: bool = False,
     surround_mode: str = "none",
 ) -> tuple[str, float, float]:
-    """Resolve user/VLM pixel coordinates (including ``mosaic2x2`` tiles) to ``(view, u, v)``."""
+    """将用户/VLM 给出的像素坐标（含 ``mosaic2x2`` 拼图）解析为 ``(view, u, v)``。"""
     if not isinstance(pixel_xy, (list, tuple)) or len(pixel_xy) != 2:
         raise ValueError("pixel_xy must be a 2-element [x, y] coordinate")
     px, py = float(pixel_xy[0]), float(pixel_xy[1])
@@ -393,7 +392,7 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
 
 
 def _depth_component(patch, center, min_range, max_range):
-    """Select a depth-contiguous component with bilateral support at a missing center."""
+    """选择深度连续的连通分量，并在中心像素缺失时利用双侧邻域支撑插值。"""
     valid = np.isfinite(patch) & (patch >= min_range) & (patch <= max_range)
     cy, cx = center
     ys, xs = np.nonzero(valid)
@@ -402,8 +401,8 @@ def _depth_component(patch, center, min_range, max_range):
     center_valid = valid[cy, cx]
     nearest = np.argmin((ys-cy)**2 + (xs-cx)**2)
     seed = (cy, cx) if center_valid else (ys[nearest], xs[nearest])
-    # Local adjacency lets a continuous sloped surface span more than the
-    # per-edge depth tolerance without absorbing an occlusion boundary.
+    # 局部邻接判定允许连续斜坡表面跨越超过单边深度容差的范围，
+    # 同时避免把遮挡边界误吸纳进来。
     component = np.zeros_like(valid)
     component[seed] = True
     pending = [seed]
@@ -420,7 +419,7 @@ def _depth_component(patch, center, min_range, max_range):
                 pending.append((y, x))
     ys, xs = np.nonzero(component)
     if not center_valid:
-        # Interpolate an interior hole only, with nearby support on both axes.
+        # 仅当中心点两侧轴向均有近邻有效支撑时，才对内部空洞进行插值。
         near = (np.abs(ys-cy) <= 2) & (np.abs(xs-cx) <= 2)
         if (np.sum(near) < 5 or len(ys) < 0.5 * patch.size
                 or not (xs[near].min() < cx < xs[near].max()
@@ -449,7 +448,7 @@ def backproject_pixel_3d(
     min_range_m: float = 0.25,
     max_range_m: float = 10.0,
 ) -> dict[str, Any] | None:
-    """Backproject one pixel ``(u, v)`` from a calibrated RGB-D view into Z-up world coordinates."""
+    """将已标定 RGB-D 视图中的单个像素 ``(u, v)`` 反投影至 Z-up 世界坐标系。"""
     if depth_m is None or not isinstance(depth_m, np.ndarray) or depth_m.ndim < 2 or depth_m.size == 0:
         return None
     sp = VIEW_BY_NAME.get(str(view).strip().lower())
@@ -476,8 +475,8 @@ def backproject_pixel_3d(
     if not (0.0 < hfov_deg < 180.0):
         raise ValueError("hfov_deg must lie between 0 and 180 degrees")
     fx = (0.5 * w) / math.tan(math.radians(hfov_deg) * 0.5)
-    # Legacy yaw-only callers use their historical calibration. Habitat camera
-    # samples at pixel centers, with the principal point between center pixels.
+    # 旧版仅含偏航角的调用方沿用历史标定；Habitat 相机在像素中心采样，
+    # 其主点位于中心像素交界处。
     cx, cy = ((w-1)/2, (h-1)/2) if sensor_pose is not None else (0.5*w, 0.5*h)
     rx, ry, rz = map(float, robot_xyz_mem)
     if sensor_pose is not None:
@@ -488,7 +487,7 @@ def backproject_pixel_3d(
     else:
         yaw = robot_yaw_rad + math.radians(sp.yaw_offset_deg)
         c, s = math.cos(yaw), math.sin(yaw)
-        # Habitat optics are right/up/back.
+        # Habitat 光学坐标系为右/上/后（right/up/back）。
         rotation = np.array([[s, 0, -c], [-c, 0, -s], [0, 1, 0]])
         origin = np.array([rx, ry, rz + camera_height_m])
 
@@ -503,7 +502,7 @@ def backproject_pixel_3d(
         points = np.column_stack(((xs+c0-cx)*depths/fx, -(ys+r0-cy)*depths/fx, -depths))
         weights = 1.0 / (1.0 + (ys + r0 - vc)**2 + (xs + c0 - uc)**2)
         eig, vectors = np.linalg.eigh(np.cov(points.T, aweights=weights))
-        # Reject rank-one structures (railings, silhouettes) and rough surfaces.
+        # 剔除一维秩退化结构（如栏杆、轮廓边缘）以及粗糙表面。
         if eig[1] > max(1e-10, 0.01*eig[2]) and eig[0] / eig[1] < 0.05:
             n = rotation @ vectors[:, 0]
             ray_unit = ray / np.linalg.norm(ray)
@@ -541,7 +540,7 @@ def measure_detection_foreground_depth_m(
     max_range_m: float = 10.0,
     percentile: float = 20.0,
 ) -> float | None:
-    """Measure horizontal foreground surface distance (m) from live depth inside mask or eroded box."""
+    """从掩码或内缩边框内的实时深度图中测量水平前景表面距离（米）。"""
     if depth_m is not None and isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0:
         arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
         h, w = int(arr.shape[0]), int(arr.shape[1])

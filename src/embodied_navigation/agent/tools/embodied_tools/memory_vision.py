@@ -1,4 +1,4 @@
-"""Vision inspection, world memory query, evidence recall, belief, and finish handlers."""
+"""视觉检验、世界记忆查询、历史证据回溯、置信更新及完成处理函数。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 
 
 def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Run local contrastive SAM 3 pixel segmentation + depth grounding."""
+    """运行本地对比式 SAM 3 像素分割与深度三维定位。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     raw_prompts = call.arguments.get("prompts") or [target_label or "chair"]
@@ -49,7 +49,7 @@ def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Query L0-L3 spatial memory and optionally attach floorplan or local depth maps."""
+    """查询 L0-L3 空间记忆，并按需附加全局平面图或局部深度图。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     q = str(call.arguments.get("query") or target_label or "").strip()
@@ -117,7 +117,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Attach raw historical L3 keyframe RGB(s) by keyframe_id or region_id."""
+    """按 keyframe_id 或 region_id 附加历史 L3 关键帧原始 RGB 图像。"""
     daemon = ctx.daemon
     kf_id = str(call.arguments.get("keyframe_id", "")).strip()
     reg_id = str(call.arguments.get("region_id", "")).strip()
@@ -186,7 +186,7 @@ def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Confirm or refute a memory object or annotate the current functional Zone."""
+    """确认或否定记忆物体，或标注当前所处的功能区（Zone）。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
     oid = str(call.arguments.get("object_id", "")).strip()
@@ -220,7 +220,7 @@ def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Ground a visible object along a horizontal camera-relative bearing into 3D memory."""
+    """沿相机水平相对方位角将可见物体锚定至三维记忆中。"""
     daemon = ctx.daemon
     label = str(call.arguments.get("label") or "").strip()
     if not label or daemon.current_kf_id is None:
@@ -273,7 +273,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_finish_task(_ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """Fallback completion handler; actual gating is enforced by BeforeFinishHook."""
+    """兜底完成处理函数；实际的完成门控由 BeforeFinishHook 强制执行。"""
     return ToolResult(
         call_id=call.call_id,
         name=call.name,

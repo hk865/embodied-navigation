@@ -1,4 +1,4 @@
-"""Self-updating Habitat-Sim WorldDaemon bridging sensors into layered spatial memory."""
+"""自更新 Habitat-Sim WorldDaemon，将传感器数据桥接至分层空间记忆。"""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ _pose_matrix_zup = pose_matrix_zup
 
 @dataclass(frozen=True)
 class MotionFrameIndex:
-    """Lightweight trajectory index for high-frequency frames between keyframes."""
+    """用于保存关键帧之间高频位姿帧的轻量级轨迹索引。"""
 
     step_seq: int
     xyz_mem: tuple[float, float, float]
@@ -56,7 +56,7 @@ class MotionFrameIndex:
 
 
 class HabitatWorldDaemon:
-    """Self-updating Habitat perception, occupancy, surface-visibility keyframes, and global region archive."""
+    """自更新 Habitat 感知、占据栅格、表面可见性关键帧及全局区域档案管理器。"""
 
     def __init__(
         self,
@@ -150,7 +150,7 @@ class HabitatWorldDaemon:
     def is_within_observed_map(
         self, goal_mem: Sequence[float], *, max_margin_m: float = 1.2
     ) -> bool:
-        """True iff ``goal_mem`` lies inside or adjacent to observed cells (including stair-linked floors)."""
+        """当且仅当 ``goal_mem`` 位于已观测栅格内部或相邻栅格（含楼梯连通楼层）时返回 True。"""
         rx, ry, rz = float(goal_mem[0]), float(goal_mem[1]), float(goal_mem[2])
         cell_margin = max(1, int(math.ceil(float(max_margin_m) / self.occ_grid.resolution_m)))
         gx, gy = self.occ_grid._to_cell(rx, ry)
@@ -243,7 +243,7 @@ class HabitatWorldDaemon:
         return fused
 
     def _refresh_recent_keyframe_clearances(self, max_recent: int = 8) -> None:
-        """Re-estimate 360-deg occupancy clearance for recent keyframes as walls are revealed."""
+        """随着墙体逐步建图，重新估计近期关键帧的 360 度占据净空。"""
         kf_ids = list(self.memory.graph.keyframe_poses.keys())[-max(1, int(max_recent)) :]
         for kid in kf_ids:
             pose = self.memory.graph.keyframe_poses.get(kid)
@@ -263,7 +263,7 @@ class HabitatWorldDaemon:
         run_baseline_vision: bool = False,
         active_target: str = "",
     ) -> dict[str, Any]:
-        """Synchronize occupancy, surface-visibility keyframes, real clearance topology, and region summaries."""
+        """同步更新占据栅格、表面可见性关键帧、真实净空拓扑与区域摘要。"""
         from PIL import Image
 
         robot_mem, yaw_rad, _ = self.agent_pose()
@@ -280,7 +280,7 @@ class HabitatWorldDaemon:
             robot_mem, median_depth_m=med_depth, step_seq=seq
         )
 
-        # Surface-visibility texture coverage admission (replaces naive fixed-distance/angle triggers)
+        # 基于表面可见性与纹理覆盖率的关键帧准入（替代朴素的固定距离/角度触发）
         T_world_body = _pose_matrix_zup(robot_mem, yaw_rad)
         vox_q = extract_rgbd_surface_voxels(
             depth,
@@ -310,7 +310,7 @@ class HabitatWorldDaemon:
                 sector_clearances=sec_clr,
             )
             self.region_memory.record_keyframe_depth(kf_id, med_depth)
-            # Admit to minimal texture keyframe candidate pool whenever surface visibility gained
+            # 只要获得新的表面可见性，即准入最小纹理关键帧候选池
             if tex_dec.admit_texture or (not self.texture_selector.records and len(vox_q) >= 8):
                 self.texture_selector.commit_candidate(
                     kf_id,
@@ -328,11 +328,11 @@ class HabitatWorldDaemon:
             self._last_kf_yaw = float(yaw_rad)
             promoted_kf_id = kf_id
 
-        # Refresh occupancy clearances of recent keyframes so newly mapped walls expose doorways cleanly
+        # 刷新近期关键帧的占据净空，使新建图墙体能够清晰暴露门洞通道
         if promoted_kf_id is not None or run_baseline_vision:
             self._refresh_recent_keyframe_clearances(max_recent=8)
 
-        # Record lightweight motion index for frames between texture keyframes
+        # 为纹理关键帧之间的中间帧记录轻量级运动索引
         motion_dist = (
             float("inf")
             if self._last_motion_xyz is None
@@ -397,7 +397,7 @@ class HabitatWorldDaemon:
             self.current_detections = grounded_vdets
             self.current_vis_rgb_path = vis_path
 
-        # Sync geometric+semantic region archive, delayed Set-Cover pruning, and event-driven VLM summaries
+        # 同步几何与语义区域档案、延迟 Set-Cover 裁剪以及事件驱动的 VLM 摘要
         frontiers = self.occ_grid.extract_frontiers(robot_mem, max_candidates=6)
         reg_sync = self.region_memory.sync_from_scene_graph(
             robot_mem,
@@ -483,7 +483,7 @@ class HabitatWorldDaemon:
         active_target: str = "",
         mode: str = "disambiguate",
     ) -> tuple[list[GroundedDetection], Path | None]:
-        """Run agent-chosen open-vocabulary prompts with multi-label clustering & abstain gate."""
+        """使用 Agent 指定的开放词汇提示词执行多标签聚类与拒答门控检测。"""
         if (
             self.vision_client is None
             or not self.vision_has_seg
@@ -561,7 +561,7 @@ class HabitatWorldDaemon:
         *,
         max_kfs: int = 2,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Scan Top-K historical clean L3 keyframes locally with zero VLM token overhead."""
+        """在零 VLM token 开销下，本地扫描 Top-K 历史清晰 L3 关键帧。"""
         if self.vision_client is None or not self.vision_has_seg:
             return [], []
         out_root = self.output_dir.resolve()
@@ -608,7 +608,7 @@ class HabitatWorldDaemon:
         return hits, hit_rgbs
 
     def milestone_summary(self, active_target: str) -> str:
-        """Build a compact global semantic-region milestone for lazy context compaction."""
+        """构建用于惰性上下文压缩的紧凑全局语义区域里程碑。"""
         region_digest = self.region_memory.format_global_digest(max_regions=10)
         cands = self.current_candidates(active_target)
         refuted = [

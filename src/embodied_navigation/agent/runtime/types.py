@@ -1,4 +1,4 @@
-"""Core value types for the standalone Layer-7 EmbodiedAgentRuntime."""
+"""独立第 7 层 EmbodiedAgentRuntime 的核心值类型定义。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """JSON-schema definition of one agent-callable tool."""
+    """单个可由 Agent 调用的工具的 JSON-schema 定义。"""
 
     name: str
     description: str
@@ -28,7 +28,7 @@ class ToolSpec:
 
 @dataclass(frozen=True)
 class ToolCall:
-    """Normalized tool invocation emitted by the LLM planner."""
+    """由 LLM 规划器发出的归一化工具调用请求。"""
 
     call_id: str
     name: str
@@ -38,7 +38,7 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class ImageAttachment:
-    """Validated local image path with a short semantic label for the multimodal turn."""
+    """附带简短语义标签的已校验本地图像路径，用于多轮多模态输入。"""
 
     path: Path
     label: str = ""
@@ -48,7 +48,7 @@ class ImageAttachment:
 
 @dataclass(frozen=True)
 class ToolResult:
-    """Result returned by a tool handler (plus optional fresh image observations)."""
+    """工具处理函数返回的结果（及可选的新图像观测）。"""
 
     call_id: str
     name: str
@@ -59,7 +59,7 @@ class ToolResult:
 
 @dataclass(frozen=True)
 class TurnUsage:
-    """Token and latency accounting reported by the model gateway for one turn."""
+    """模型网关针对单轮对话上报的 token 与延迟统计。"""
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -70,7 +70,7 @@ class TurnUsage:
 
 @dataclass(frozen=True)
 class AssistantTurn:
-    """Parsed multi-turn response containing optional reasoning, text, and tool calls."""
+    """解析后的多轮模型响应，包含可选推理内容、文本与工具调用。"""
 
     content: str = ""
     reasoning_content: str = ""
@@ -86,7 +86,7 @@ class AssistantTurn:
 
 @dataclass(frozen=True)
 class FinishCheckResult:
-    """Decision returned by a pluggable task completion verifier hook."""
+    """可插拔任务完成校验钩子返回的判定结果。"""
 
     allowed: bool
     reason: str

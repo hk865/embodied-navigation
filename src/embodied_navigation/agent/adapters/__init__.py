@@ -1,4 +1,4 @@
-"""Environment adapters plugging lower robotic/simulation stacks into the Agent layer."""
+"""将下层机器人/仿真栈接入 Agent 层的环境适配器包。"""
 
 from embodied_navigation.agent.adapters.habitat_daemon import (
     HabitatWorldDaemon,

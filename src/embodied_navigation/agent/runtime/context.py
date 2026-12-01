@@ -1,4 +1,4 @@
-"""Prefix-stable multi-turn context manager with lazy 200K compaction for KV-cache efficiency."""
+"""支持惰性 200K 上下文压缩以提升 KV-cache 命中率的前缀稳定多轮上下文管理器。"""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ _DS_FALLBACK_IMAGE_TOKENS = 652
 
 
 def deepseek_image_tokens(width: int, height: int) -> int:
-    """Exact port of DeepSeek vision-token calculator (PATCH=14, RATIO=3, MIN=544^2, MAX=1024)."""
+    """严格移植的 DeepSeek 视觉 token 计算器（PATCH=14，RATIO=3，MIN=544^2，MAX=1024）。"""
     w = int(width)
     h = int(height)
     if w <= 0 or h <= 0:
@@ -101,7 +101,7 @@ def deepseek_image_tokens(width: int, height: int) -> int:
 
 
 def _image_size_from_url(url: str) -> tuple[int, int] | None:
-    """Read image dimensions after transport compression and resizing."""
+    """读取经过传输压缩与缩放后的图像尺寸。"""
     if not url.startswith("data:") or ";base64," not in url:
         return None
     try:
@@ -130,7 +130,7 @@ def _estimate_message_metrics(
     *,
     image_url_tokens: Mapping[str, int] | None = None,
 ) -> tuple[int, int, int]:
-    """Return conservative ``(token_estimate, image_count, payload_bytes_est)`` for one message."""
+    """返回单条消息的保守估计值 ``(token_estimate, image_count, payload_bytes_est)``。"""
     chars = 0
     imgs = 0
     img_tokens = 0
@@ -182,18 +182,17 @@ def _estimate_message_tokens(
 
 
 class PrefixStableContextManager:
-    """Maintains an append-only multi-turn message list inside a 200K token budget.
+    """在 200K token 预算内维护仅追加的多轮消息列表。
 
-    Layout between compactions (strictly immutable prefix for server KV-cache hits):
-      1. ``_system_msg`` (FROZEN system prompt)
-      2. ``_initial_user_msg`` (FROZEN initial goal prompt)
-      3. ``_milestone_msg`` (optional, set ONLY when lazy compaction fires)
-      4. ``_turn_groups`` (atomic append-only groups; never mutated after emission)
+    两次压缩之间的消息布局（严格保持前缀不可变以命中服务端 KV-cache）：
+      1. ``_system_msg``（冻结的系统提示词）
+      2. ``_initial_user_msg``（冻结的初始目标提示词）
+      3. ``_milestone_msg``（可选，仅在触发惰性压缩时设置）
+      4. ``_turn_groups``（原子化仅追加轮次组；发出后绝不原地修改）
 
-    Tool-call atomicity invariant: an ``assistant`` message carrying ``tool_calls``
-    and all its corresponding ``tool`` response messages (plus any trailing ``user``
-    multimodal observation) reside inside the SAME group element so compaction never
-    orphans tool results from their tool call IDs.
+    工具调用原子性不变量：携带 ``tool_calls`` 的 ``assistant`` 消息及其全部对应的
+    ``tool`` 响应消息（以及末尾附带的 ``user`` 多模态观测）位于同一个组元素内，
+    确保压缩操作永远不会将工具返回结果与其 tool call ID 拆散。
     """
 
     def __init__(
@@ -245,14 +244,14 @@ class PrefixStableContextManager:
         }
         self._milestone_msg: dict[str, Any] | None = None
         self._turn_groups: list[list[dict[str, Any]]] = []
-        # Out-of-band vision-token cache (never serialized onto OpenAI JSON payloads)
+        # 带外视觉 token 缓存（绝不序列化到 OpenAI JSON 请求负载中）
         self._image_url_tokens: dict[str, int] = {}
         self._pending_frame_receipts = {}
         self._has_active_ref_override: bool = False
         self._active_ref_urls: set[str] = set()
         self._active_ref_items: list[tuple[str, dict[str, Any]]] = []
 
-        # Telemetry metrics
+        # 遥测统计指标
         self.last_prompt_tokens: int = 0
         self._last_measured_group_count: int = 0
         self.max_prompt_tokens_seen: int = 0
@@ -274,7 +273,7 @@ class PrefixStableContextManager:
         return url
 
     def set_active_reference_images(self, images: Sequence[ImageAttachment]) -> None:
-        """Register the current subtask's active reference images and unpin prior subtasks' refs."""
+        """注册当前子任务的活跃参考图像，并取消固定先前子任务的参考图像。"""
         self._has_active_ref_override = True
         self._active_ref_urls.clear()
         self._active_ref_items.clear()
@@ -297,7 +296,7 @@ class PrefixStableContextManager:
                 self._active_ref_urls.add(url)
             self._active_ref_items.append((lbl, part))
 
-        # Immediately unpin/strip any stale prior-subtask reference image still embedded in _milestone_msg
+        # 立即取消固定并剥离仍嵌入在 _milestone_msg 中的过期前序子任务参考图
         if self._milestone_msg is not None and isinstance(self._milestone_msg.get("content"), list):
             new_blocks: list[dict[str, Any]] = []
             for blk in self._milestone_msg["content"]:
@@ -370,7 +369,7 @@ class PrefixStableContextManager:
         *,
         images: Sequence[ImageAttachment] = (),
     ) -> None:
-        """Append a fresh user observation group without modifying prior prefix."""
+        """追加一条新的用户观测组，不修改任何先前前缀。"""
         msg = self._build_user_multimodal_msg(text, images)
         self._turn_groups.append([msg])
 
@@ -381,7 +380,7 @@ class PrefixStableContextManager:
         initial_images: Sequence[ImageAttachment] = (),
         state_text: str = "",
     ) -> None:
-        """Append a sequential subtask switch into the live conversation preserving KV-cache."""
+        """在保留 KV-cache 的前提下向实时对话追加顺序子任务切换消息。"""
         parts = [p for p in (subtask_prompt.strip(), state_text.strip()) if p]
         self.append_observation_turn("\n".join(parts), images=initial_images)
 
@@ -393,12 +392,11 @@ class PrefixStableContextManager:
         followup_text: str = "",
         followup_images: Sequence[ImageAttachment] = (),
     ) -> None:
-        """Atomically append assistant tool calls, serialized tool outputs, and new images.
+        """原子化追加助手工具调用、序列化后的工具输出以及新图像。
 
-        Note: OpenAI/OpenCode multimodal gateways expect ``image_url`` blocks inside
-        ``role="user"`` messages rather than ``role="tool"``; therefore ``role="tool"``
-        always carries compact JSON text, and any newly rendered RGB/floorplan images
-        are attached in a trailing ``role="user"`` message within the same atomic group.
+        注意：OpenAI/OpenCode 多模态网关要求 ``image_url`` 块放在 ``role="user"``
+        消息而非 ``role="tool"`` 中；因此 ``role="tool"`` 始终只携带紧凑 JSON 文本，
+        所有新渲染的 RGB/平面图图像均附在同一个原子组末尾的 ``role="user"`` 消息中。
         """
         group: list[dict[str, Any]] = []
         asst_msg: dict[str, Any] = {
@@ -452,7 +450,7 @@ class PrefixStableContextManager:
         self._turn_groups.append(group)
 
     def append_nudge(self, turn: AssistantTurn, nudge_text: str) -> None:
-        """Append a non-tool assistant reply followed by a compact tool-use nudge."""
+        """追加一条不含工具调用的助手回复，并附带紧凑的工具使用提醒。"""
         asst_msg: dict[str, Any] = {
             "role": "assistant",
             "content": turn.content if turn.content else "",
@@ -467,7 +465,7 @@ class PrefixStableContextManager:
     def _merge_adjacent_user_messages(
         msgs: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Merge consecutive ``role='user'`` entries cleanly without altering storage."""
+        """在不改动底层存储的前提下，干净地合并连续的 ``role='user'`` 条目。"""
         merged: list[dict[str, Any]] = []
         for msg in msgs:
             if msg.get("role") == "user" and merged and merged[-1].get("role") == "user":
@@ -489,7 +487,7 @@ class PrefixStableContextManager:
         return merged
 
     def build_messages(self) -> list[dict[str, Any]]:
-        """Assemble full OpenAI ``messages`` array preserving exact prefix identity."""
+        """在严格保持前缀一致性的前提下组装完整的 OpenAI ``messages`` 数组。"""
         msgs: list[dict[str, Any]] = [self._system_msg, self._initial_user_msg]
         if self._milestone_msg is not None:
             msgs.append(self._milestone_msg)
@@ -500,7 +498,7 @@ class PrefixStableContextManager:
     def acknowledge_frame_delivery(
         self, messages: list[dict[str, Any]], *, omitted: bool = False,
     ) -> None:
-        """Activate only attachments retained in a successful provider request."""
+        """仅激活在成功的服务端请求中实际保留的图像附件。"""
         if not self._pending_frame_receipts:
             return
         pending = {}
@@ -569,7 +567,7 @@ class PrefixStableContextManager:
 
     @staticmethod
     def _protected_image_ordinals(content: Sequence[Any]) -> set[int]:
-        """Identify 1-based image ordinals pinned as TARGET_REFERENCE_IMAGE."""
+        """识别被固定为 TARGET_REFERENCE_IMAGE 的 1-based 图像序号。"""
         if not content or not isinstance(content[0], dict) or content[0].get("type") != "text":
             return set()
         txt = str(content[0].get("text", ""))
@@ -614,7 +612,7 @@ class PrefixStableContextManager:
         return False
 
     def _degrade_oldest_images(self, *, min_drop: int = 0) -> int:
-        """Downgrade oldest non-pinned ``image_url`` blocks using live byte/image counters."""
+        """利用实时字节与图像计数器降级最旧的非固定 ``image_url`` 块。"""
         dropped = 0
         rem_imgs = self.active_image_count()
         rem_bytes = self.estimate_payload_bytes()
@@ -664,7 +662,7 @@ class PrefixStableContextManager:
     def estimate_next_turn_tokens(
         self, *, tool_schema_overhead: int = 1200, completion_reserve: int = 4096
     ) -> int:
-        """Estimate next request size including deltas added after last measured prompt."""
+        """估算下一次请求的 token 规模，包含上次实测提示词之后新增的增量。"""
         if self.last_prompt_tokens > 0 and self._last_measured_group_count <= len(self._turn_groups):
             delta = 0
             for grp in self._turn_groups[self._last_measured_group_count :]:
@@ -692,7 +690,7 @@ class PrefixStableContextManager:
         return self._exceeds_image_or_payload_limits()
 
     def offload_oldest_images(self, batch_size: int | None = None) -> dict[str, Any]:
-        """In-place batch offload of oldest unpinned images without dropping ``_turn_groups``."""
+        """在不丢弃 ``_turn_groups`` 的情况下原地批量卸载最旧的非固定图像。"""
         target = int(batch_size) if batch_size is not None else self.image_offload_batch
         target = max(1, target)
         before_imgs = self.active_image_count()
@@ -716,7 +714,7 @@ class PrefixStableContextManager:
         }
 
     def compact(self, milestone_summary_text: str, *, force_shrink: bool = False) -> dict[str, Any]:
-        """Fold older turn groups into one goal-conditioned world milestone."""
+        """将较早的轮次组折叠为一条以目标为条件的世界里程碑消息。"""
         before_groups = len(self._turn_groups)
         before_est = self.estimate_next_turn_tokens()
         before_imgs = self.active_image_count()
@@ -738,7 +736,7 @@ class PrefixStableContextManager:
             drop_target = max(1, self.active_image_count() // 2)
             downgraded_imgs = self._degrade_oldest_images(min_drop=drop_target)
 
-        # Preserve any active reference images into _milestone_msg if their turn group was dropped
+        # 若活跃参考图所在轮次组被裁剪，则将其保留到 _milestone_msg 中
         present_urls: set[str] = set()
         for grp in self._turn_groups:
             for msg in grp:

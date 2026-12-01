@@ -1,23 +1,21 @@
-"""Actor-model Shared-Scene Habitat Host for true 3-tier decoupled concurrency.
+"""用于实现真三层解耦并发的 Actor 模型共享场景 Habitat 宿主。
 
-Architecture:
-1. Vision Server (Tier 1): single stateless GPU FastAPI service (SAM 3 + SigLIP).
-2. Agent Sessions (Tier 2): N concurrent worker threads, each owning isolated
-   ``PrefixStableContextManager``, ``HierarchicalMemoryStore``, ``GlobalRegionMemory``,
-   ``TextureKeyframeSelector``, ``DepthOccupancyGrid``, lightweight ``VisionToolClient``,
-   and failover LLM client.
-3. Shared Simulation Host (Tier 3): ONE loaded Habitat-Sim scene instance bound to
-   a dedicated EGL owner thread, multiplexing per-session robot pose slots via an
-   atomic RPC queue.
+架构：
+1. Vision Server（第 1 层）：单一无状态 GPU FastAPI 服务（SAM 3 + SigLIP）。
+2. Agent Sessions（第 2 层）：N 个并发工作线程，各自拥有独立的
+   ``PrefixStableContextManager``、``HierarchicalMemoryStore``、``GlobalRegionMemory``、
+   ``TextureKeyframeSelector``、``DepthOccupancyGrid``、轻量 ``VisionToolClient``
+   以及带故障转移的 LLM 客户端。
+3. Shared Simulation Host（第 3 层）：绑定到专用 EGL 宿主线程的单个已加载 Habitat-Sim 场景实例，
+   通过原子 RPC 队列复用各会话的机器人位姿槽位。
 
-Isolation Contract:
-- Slot isolation covers robot **body pose (position + rotation)** in **static** HM3D
-  scenes under the three fixed discrete body actions (``move_forward``, ``turn_left``,
-  ``turn_right``). Dynamic objects, independent sensor mounts, and physics simulation
-  time are NOT isolated per slot.
-- Each ``create_session()`` call allocates a unique monotonic ``generation`` handle;
-  duplicate active session IDs are rejected, and stale proxies after ``drop_session()``
-  fail loudly without mutating any other active session's pose.
+隔离契约：
+- 槽位隔离覆盖**静态** HM3D 场景下三种固定离散身体动作（``move_forward``、``turn_left``、
+  ``turn_right``）中的机器人**身体位姿（位置 + 旋转）**；动态物体、独立传感器安装位姿
+  与物理仿真时间不按槽位隔离。
+- 每次 ``create_session()`` 调用分配唯一的单调 ``generation`` 句柄；
+  重复的活跃会话 ID 会被拒绝，``drop_session()`` 之后的过期代理会显式报错，
+  而不会篡改其他活跃会话的位姿。
 """
 
 from __future__ import annotations
@@ -45,7 +43,7 @@ _SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class ReferenceStateRestoreError(RuntimeError):
-    """A reference camera capture failed to restore shared simulation state."""
+    """参考相机采集失败后无法恢复共享仿真状态的异常。"""
 
 
 @dataclass
@@ -90,7 +88,7 @@ class _PureAgentState:
 
 
 def _snapshot_agent_state(st: Any) -> _PureAgentState:
-    """Copy a Habitat/pybind11 AgentState into pure-Python thread-safe objects."""
+    """将 Habitat/pybind11 的 AgentState 复制为纯 Python 线程安全对象。"""
     pos = np.asarray(st.position, dtype=np.float32).copy()
     rot = st.rotation
     if hasattr(rot, "w") and hasattr(rot, "x") and hasattr(rot, "y") and hasattr(rot, "z"):
@@ -104,7 +102,7 @@ def _validate_session_output_dirs(
     out_root: Path,
     session_specs: Sequence[tuple[str, Sequence[HabitatSubtaskSpec], int]],
 ) -> list[tuple[str, Path, Sequence[HabitatSubtaskSpec], int]]:
-    """Validate that every session name maps to a unique direct child directory of ``out_root``."""
+    """校验每个会话名称都映射到 ``out_root`` 下唯一的直接子目录。"""
     root_res = out_root.resolve()
     seen_names: set[str] = set()
     seen_dirs: set[Path] = set()
@@ -132,7 +130,7 @@ def _validate_session_output_dirs(
 
 
 class _ProxyAgentView:
-    """Minimal ``sim.agents[0]`` proxy backed by ``HabitatSessionProxy.run_atomic``."""
+    """由 ``HabitatSessionProxy.run_atomic`` 支撑的最小 ``sim.agents[0]`` 代理视图。"""
 
     def __init__(self, proxy: HabitatSessionProxy) -> None:
         self._proxy = proxy
@@ -159,12 +157,12 @@ class _ProxyAgentView:
 
 
 class HabitatSessionProxy:
-    """Thread-safe per-session simulator facade backed by ``SharedHabitatSceneHost``.
+    """由 ``SharedHabitatSceneHost`` 支撑的线程安全单会话仿真器门面。
 
-    Compatible with ``HabitatWorldDaemon`` (``agents[0]``, ``get_sensor_observations``,
-    ``step``) while exposing ``run_atomic(fn)`` for multi-step follower / NavMesh ops.
-    Fixed proxy methods (``get_state``, ``get_sensor_observations``, ``step``) copy all
-    native pybind11 buffers into thread-safe Python/NumPy objects before crossing threads.
+    与 ``HabitatWorldDaemon`` 接口兼容（``agents[0]``、``get_sensor_observations``、``step``），
+    同时暴露 ``run_atomic(fn)`` 用于多步 follower / NavMesh 操作。
+    固定代理方法（``get_state``、``get_sensor_observations``、``step``）在跨线程前
+    会将所有原生 pybind11 缓冲区复制为线程安全的 Python/NumPy 对象。
     """
 
     def __init__(self, host: SharedHabitatSceneHost, session_id: str, *, generation: int) -> None:
@@ -189,12 +187,11 @@ class HabitatSessionProxy:
 
 
 class SharedHabitatSceneHost:
-    """Single-EGL-thread Habitat scene host serving multiple concurrent isolated sessions.
+    """服务多个并发隔离会话的单 EGL 线程 Habitat 场景宿主。
 
-    Isolates robot **body pose** (position + rotation) across concurrent sessions on a
-    static scene. Callers MUST NOT return raw pybind11 ``sim`` / ``agent`` / ``pathfinder``
-    objects from ``run_atomic`` callbacks or invoke host RPCs re-entrantly from inside
-    a callback.
+    在静态场景上隔离并发会话之间的机器人**身体位姿**（位置 + 旋转）。
+    调用方绝对不能从 ``run_atomic`` 回调返回原生 pybind11 ``sim`` / ``agent`` / ``pathfinder`` 对象，
+    也不得在回调内部重入调用宿主 RPC。
     """
 
     def __init__(
@@ -298,8 +295,8 @@ class SharedHabitatSceneHost:
                         try:
                             res = fn(sim) if fn is not None else None
                         finally:
-                            # Always persist the simulator's real post-RPC pose back into the
-                            # active slot so partial steps before an exception never diverge.
+                            # 始终将仿真器 RPC 结束后的真实位姿回写至当前活跃槽位，
+                            # 防止异常发生前的部分步进造成状态分叉。
                             if sid in self._slots and self._slots[sid].generation == slot.generation:
                                 st_after = sim.agents[0].get_state()
                                 self._slots[sid] = _SessionPoseSlot(
@@ -328,7 +325,7 @@ class SharedHabitatSceneHost:
         position: Any = None,
         rotation: Any = None,
     ) -> HabitatSessionProxy:
-        """Register an isolated robot pose slot on this shared scene host."""
+        """在此共享场景宿主上注册一个隔离的机器人位姿槽位。"""
         sid = str(session_id).strip()
         if not sid:
             raise ValueError("session_id must be non-empty")
@@ -355,7 +352,7 @@ class SharedHabitatSceneHost:
         return HabitatSessionProxy(self, sid, generation=gen)
 
     def drop_session(self, session_id: str, *, generation: int | None = None) -> bool:
-        """Unregister an active session slot. When ``generation`` is given, drops only if matching."""
+        """注销活跃会话槽位；若传入 ``generation``，则仅在代次匹配时注销。"""
         sid = str(session_id).strip()
 
         def _drop(_sim: Any) -> bool:
@@ -443,11 +440,11 @@ def run_concurrent_scene_sessions(
     gt_num_samples: int = 260,
     gt_seed: int = 42,
 ) -> dict[str, dict[str, Any]]:
-    """Run multiple independent Agent sessions concurrently on ONE loaded Habitat scene.
+    """在单个已加载的 Habitat 场景上并发运行多个独立的 Agent 会话。
 
-    Each entry in ``session_specs`` is ``(session_name, subtasks, seed)`` and gets its own
-    validated direct-child output directory, isolated memory/context, cloned LLM client
-    session, lightweight ``VisionToolClient``, and robot pose slot.
+    ``session_specs`` 中的每一项为 ``(session_name, subtasks, seed)``，各自拥有
+    经校验的直接子输出目录、隔离的记忆与上下文、克隆的 LLM 客户端会话、
+    轻量 ``VisionToolClient`` 以及机器人位姿槽位。
     """
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 

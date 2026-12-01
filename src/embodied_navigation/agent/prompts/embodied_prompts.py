@@ -1,4 +1,4 @@
-"""System prompts and event-driven VLM region summarization helpers for the Agent layer."""
+"""Agent 层的系统提示词与事件驱动 VLM 区域摘要辅助函数。"""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def build_agent_system_prompt(
     enable_pixel_goal: bool = True,
     approach_profile: str = "standard",
 ) -> str:
-    """Build system prompt dynamically aligned with active camera/map/PixelGoal capabilities."""
+    """根据当前启用的相机/地图/PixelGoal 能力动态构建系统提示词。"""
     extras: list[str] = []
     sm = str(surround_mode or "none").strip().lower()
     if sm == "separate4":
@@ -111,7 +111,7 @@ def _build_vlm_region_summarizer(
     *,
     summary_model: str = "qwen3.8-flash",
 ) -> Callable[[RegionArchiveEntry, Sequence[str]], tuple[str | None, str | None] | None] | None:
-    """Create a fast non-thinking background VLM region summarizer for event-driven archive updates."""
+    """创建用于事件驱动档案更新的快速非思考后台 VLM 区域摘要器。"""
     if not base_cfg.provider or base_cfg.provider == "mock":
         return None
     fast_cfg = LlmClientConfig(
