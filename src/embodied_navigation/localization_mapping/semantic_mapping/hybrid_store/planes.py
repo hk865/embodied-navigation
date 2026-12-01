@@ -13,11 +13,14 @@ from embodied_navigation.localization_mapping.backend.pose_graph import invert
 from ..object_mesh_memory import ObjectMeshConfig
 from .types import DetailPointResidual, PlanarMeshPatch, _to_anchor_local
 
+
 def _fit_planar_quads_world(
     pts: np.ndarray,
     normal_unit: np.ndarray,
     *,
     cell_m: float = 0.25,
+    center: np.ndarray | None = None,
+    return_indices: bool = False,
 ) -> list[tuple[np.ndarray, np.ndarray, float, float, np.ndarray]]:
     """Decompose a 3D plane point cluster into hole-preserving maximal planar quads.
 
@@ -25,7 +28,8 @@ def _fit_planar_quads_world(
     windows, and L-shaped footprints stay unblocked instead of being sealed by
     a single bounding rectangle.
     """
-    center = pts.mean(axis=0)
+    if center is None:
+        center = pts.mean(axis=0)
     n = normal_unit / max(1e-9, float(np.linalg.norm(normal_unit)))
     ref = np.array([0.0, 0.0, 1.0], dtype=np.float64) if abs(n[2]) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
     u = np.cross(ref, n)
@@ -61,7 +65,10 @@ def _fit_planar_quads_world(
     iu = np.floor((cu - cu_min) / step).astype(np.int64)
     iv = np.floor((cv - cv_min) / step).astype(np.int64)
 
-    occupied = {(int(a), int(b)) for a, b in zip(iu.tolist(), iv.tolist())}
+    cell_points: dict[tuple[int, int], list[int]] = {}
+    for index, key in enumerate(zip(iu.tolist(), iv.tolist())):
+        cell_points.setdefault(key, []).append(index)
+    occupied = cell_points.keys()
     if not occupied:
         return []
 
@@ -77,13 +84,13 @@ def _fit_planar_quads_world(
         v1 = cell_v
         while all((uu, v1 + 1) in unconsumed for uu in range(cell_u, u1 + 1)):
             v1 += 1
+        indices = []
         for uu in range(cell_u, u1 + 1):
             for vv in range(cell_v, v1 + 1):
-                unconsumed.discard((uu, vv))
+                key = (uu, vv)
+                unconsumed.remove(key)
+                indices.extend(cell_points[key])
 
-        in_rect = (iu >= cell_u) & (iu <= u1) & (iv >= cell_v) & (iv <= v1)
-        if not np.any(in_rect):
-            continue
         u0_m = max(cu_min, float(cell_u) * step + cu_min)
         u1_m = min(cu_max, float(u1 + 1) * step + cu_min)
         v0_m = max(cv_min, float(cell_v) * step + cv_min)
@@ -99,9 +106,14 @@ def _fit_planar_quads_world(
                 center + u0_m * u + v1_m * v,
             ]
         )
-        cn_rect = cn[in_rect]
+        cn_rect = cn[indices]
         rms = float(np.sqrt(np.mean(cn_rect * cn_rect))) if len(cn_rect) > 0 else 0.0
-        quads.append((corners, faces, area, rms, in_rect))
+        selected = np.asarray(indices, dtype=np.int64)
+        if not return_indices:
+            mask = np.zeros(len(pts), dtype=bool)
+            mask[selected] = True
+            selected = mask
+        quads.append((corners, faces, area, rms, selected))
 
     return quads
 
@@ -117,6 +129,45 @@ def _dominant_anchor(
     return obs_ids[best_idx], submap_ids[best_idx], all_obs
 
 
+def _robust_plane(points, expected_normal, ranges, tolerance, min_points):
+    """Fit normal-constrained three-point consensus followed by range-weighted TLS."""
+    sigma = max(tolerance, 1e-9) * (1.0 + 0.02 * ranges)
+    rng = np.random.default_rng(0)
+    best = None
+    best_score = (0, -np.inf)
+    for _ in range(48):
+        a, b, c = points[rng.choice(len(points), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        length = np.linalg.norm(normal)
+        if length < 1e-10:
+            continue
+        normal /= length
+        if abs(normal @ expected_normal) < 0.75:
+            continue
+        error = np.abs(np.einsum("ij,j->i", points - a, normal)) / sigma
+        inliers = error <= 1.0
+        count = np.count_nonzero(inliers)
+        if count < min_points:
+            continue
+        score = (count, -error[inliers].sum())
+        if score > best_score:
+            best, best_score = inliers, score
+        if count == len(points):
+            break
+    if best is None:
+        return None
+    weights = 1.0 / sigma[best] ** 2
+    center = np.average(points[best], axis=0, weights=weights)
+    offsets = points[best] - center
+    values, axes = np.linalg.eigh((offsets * weights[:, None]).T @ offsets)
+    if values[1] <= 1e-12 * values[2]:
+        return None
+    normal = axes[:, 0]
+    if normal @ expected_normal < 0:
+        normal = -normal
+    return center, normal, best
+
+
 def _extract_structural_plane_patches(
     pts_world: np.ndarray,
     normals_world: np.ndarray,
@@ -129,13 +180,16 @@ def _extract_structural_plane_patches(
     *,
     plane_residual_tol_m: float = 0.08,
     min_plane_points: int = 24,
+    pose_revision: int = 0,
+    patch_offset: int = 0,
 ) -> tuple[list[PlanarMeshPatch], list[DetailPointResidual]]:
     """Compress floor, ceiling, and wall point sets into planar quad meshes + residuals."""
     patches: list[PlanarMeshPatch] = []
     residuals: list[DetailPointResidual] = []
     struct_idx = np.where(~fg_mask)[0]
-    if len(struct_idx) < min_plane_points:
+    if not len(struct_idx):
         return patches, residuals
+    represented = np.zeros(len(struct_idx), dtype=bool)
 
     s_pts = pts_world[struct_idx]
     s_nrm = normals_world[struct_idx]
@@ -144,35 +198,45 @@ def _extract_structural_plane_patches(
     horiz_mask = np.abs(s_nrm[:, 2]) >= 0.65
     vert_mask = ~horiz_mask
 
-    patch_seq = 0
+    patch_seq = patch_offset
+    origins = {i: obs_poses[obs_ids[i]][:3, 3] for i in np.unique(s_obs)}
+    ranges = np.linalg.norm(s_pts - np.array([origins[i] for i in s_obs]), axis=1)
 
     def _emit_patch(
         local_indices: np.ndarray,
         kind: str,
-        fixed_normal: np.ndarray | None = None,
+        orientation: np.ndarray | None = None,
     ) -> None:
         nonlocal patch_seq
-        if len(local_indices) < min_plane_points:
+        if len(local_indices) < max(3, min_plane_points):
             return
         c_pts = s_pts[local_indices]
         c_nrm = s_nrm[local_indices]
         c_obs = s_obs[local_indices]
-        if fixed_normal is not None:
-            n_w = fixed_normal
-        else:
-            # Align two-sided wall normals into one consistent hemisphere before averaging
-            ref_idx = int(np.argmax(np.linalg.norm(c_nrm, axis=1)))
-            ref_n = c_nrm[ref_idx]
-            signs = np.where((c_nrm @ ref_n) >= 0.0, 1.0, -1.0)[:, None]
-            n_w = (c_nrm * signs).mean(axis=0)
-            nn = float(np.linalg.norm(n_w))
-            n_w = (n_w / nn) if nn > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        # Measured surface normals constrain consensus, including inclined floors.
+        # Gravity selects the floor/ceiling hemisphere only.
+        ref_n = c_nrm[np.argmax(np.linalg.norm(c_nrm, axis=1))]
+        signs = np.where((c_nrm @ ref_n) >= 0.0, 1.0, -1.0)
+        n_w = (c_nrm * signs[:, None]).mean(axis=0)
+        length = np.linalg.norm(n_w)
+        if length <= 1e-9:
+            return
+        n_w /= length
+        if orientation is not None and n_w @ orientation < 0:
+            n_w = -n_w
 
+        fit = _robust_plane(c_pts, n_w, ranges[local_indices], plane_residual_tol_m, max(3, min_plane_points))
+        if fit is None:
+            return
+        center, n_w, inliers = fit
+        local_indices = local_indices[inliers]
+        c_pts, c_obs = c_pts[inliers], c_obs[inliers]
         cell_size = 0.25 if kind == "wall" else 0.35
-        quads = _fit_planar_quads_world(c_pts, n_w, cell_m=cell_size)
+        quads = _fit_planar_quads_world(c_pts, n_w, cell_m=cell_size, center=center, return_indices=True)
         for corners_w, faces, area_m2, rms_m, in_rect in quads:
-            if area_m2 < 0.12 or int(in_rect.sum()) < 4:
+            if area_m2 < 0.12 or len(in_rect) < 4:
                 continue
+            represented[local_indices[in_rect]] = True
             r_pts = c_pts[in_rect]
             r_obs = c_obs[in_rect]
             anchor_obs_id, submap_id, used_obs = _dominant_anchor(r_obs, obs_ids, submap_ids)
@@ -197,6 +261,8 @@ def _extract_structural_plane_patches(
                     normal_anchor=(float(n_a[0]), float(n_a[1]), float(n_a[2])),
                     center_anchor_xyz=(float(center_a[0]), float(center_a[1]), float(center_a[2])),
                     area_m2=round(area_m2, 4),
+                    pose_revision=pose_revision,
+                    source_observation_ids=used_obs,
                     source_point_count=int(len(r_pts)),
                     residual_rms_m=round(rms_m, 4),
                     center_world_xyz=(float(center_w[0]), float(center_w[1]), float(center_w[2])),
@@ -217,7 +283,8 @@ def _extract_structural_plane_patches(
                         anchor_observation_id=anchor_obs_id,
                         points_anchor=res_pts_a,
                         mean_residual_m=round(float(signed_dist[res_mask].mean()), 4),
-                        source_observation_ids=used_obs,
+                        source_observation_ids=tuple(obs_ids[i] for i in np.unique(r_obs[res_mask])),
+                        pose_revision=pose_revision,
                     )
                 )
 
@@ -263,7 +330,7 @@ def _extract_structural_plane_patches(
                                 if nb in cell_map and nb not in visited_cells:
                                     visited_cells.add(nb)
                                     q.append(nb)
-                    _emit_patch(np.asarray(comp, dtype=np.int64), kind, fixed_normal=fixed_n)
+                    _emit_patch(np.asarray(comp, dtype=np.int64), kind, orientation=fixed_n)
 
     # 2. Structural wall patches (15 deg normal bins + plane intercept + 0.8m gap split)
     v_idx = np.where(vert_mask)[0]
@@ -283,7 +350,7 @@ def _extract_structural_plane_patches(
                 bin_mean_ang[b] = 0.5 * math.atan2(float(np.sin(a2).mean()), float(np.cos(a2).mean()))
         eff_ang = bin_mean_ang[ang_bin]
         plane_d = np.cos(eff_ang) * v_pts[:, 0] + np.sin(eff_ang) * v_pts[:, 1]
-        d_bin = np.floor(plane_d / max(0.05, config.wall_plane_tol_m)).astype(np.int64)
+        d_bin = np.rint(plane_d / max(0.05, config.wall_plane_tol_m)).astype(np.int64)
         tang_s = -np.sin(eff_ang) * v_pts[:, 0] + np.cos(eff_ang) * v_pts[:, 1]
 
         plane_groups: dict[tuple[int, int], list[int]] = {}
@@ -299,6 +366,22 @@ def _extract_structural_plane_patches(
             splits = np.where(np.diff(tang_s[li]) > 0.80)[0] + 1
             for seg in np.split(li, splits):
                 if len(seg) >= min_plane_points:
-                    _emit_patch(v_idx[seg], "wall", fixed_normal=None)
+                    _emit_patch(v_idx[seg], "wall", orientation=None)
+
+    missing_by_obs: dict[int, list[int]] = {}
+    for index in np.flatnonzero(~represented):
+        missing_by_obs.setdefault(int(s_obs[index]), []).append(index)
+    for obs_index, indices in missing_by_obs.items():
+        oid = obs_ids[obs_index]
+        residuals.append(DetailPointResidual(
+            residual_id=f"res_structure_{obs_index}",
+            parent_entity_id="structure_unmeshed",
+            submap_id=submap_ids[obs_index],
+            anchor_observation_id=oid,
+            points_anchor=_to_anchor_local(s_pts[indices], obs_poses[oid]),
+            mean_residual_m=0.0,
+            source_observation_ids=(oid,),
+            pose_revision=pose_revision,
+        ))
 
     return patches, residuals

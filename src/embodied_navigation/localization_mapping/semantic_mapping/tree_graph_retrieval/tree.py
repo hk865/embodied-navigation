@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections import deque
+import math
+from functools import lru_cache
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
@@ -43,6 +44,8 @@ class TreePruneResult:
     matched_branch_ids: tuple[str, ...]
     fallback_triggered: bool
     global_leaf_count: int
+    leaf_evidence: dict[str, tuple[int, int]] = field(default_factory=dict)
+    leaf_membership: dict[str, float] = field(default_factory=dict)
 
 
 class HierarchicalMemoryTree:
@@ -62,7 +65,10 @@ class HierarchicalMemoryTree:
         self._nodes: dict[str, TreeNode] = {}
         self._by_level: dict[str, set[str]] = {lvl: set() for lvl in TREE_LEVELS}
         self._edge_created_ns: dict[tuple[str, str], int] = {}
-        self._edge_stale_ns: dict[tuple[str, str], int] = {}
+        self._text_history: dict[str, dict[str, dict[tuple[int, int], set[str]]]] = {}
+        self._withdrawals: set[tuple[int, int]] = set()
+        self._source_stale: dict[str, set[tuple[int, int]]] = {}
+        self._links: dict[tuple[str, str], dict[str, dict[tuple[int, int], float]]] = {}
 
     @property
     def node_count(self) -> int:
@@ -76,6 +82,8 @@ class HierarchicalMemoryTree:
         label: str,
         created_ns: int = 0,
         parent_ids: Iterable[str] = (),
+        required_revision: int = 0,
+        source_id: str = "",
         submap_id: str = "",
         observation_id: str = "",
         description: str = "",
@@ -112,8 +120,13 @@ class HierarchicalMemoryTree:
                 node.metadata.update(metadata)
             node.created_ns = min(node.created_ns, int(created_ns))
 
+        evidence = (int(created_ns), int(required_revision))
+        tokens = _tokenize(" ".join((label, description, *tags)))
+        history = self._text_history.setdefault(node_id, {}).setdefault(source_id, {})
+        history.setdefault(evidence, set()).update(tokens)
         for pid in parent_ids:
-            self.link_parent(child_id=node_id, parent_id=pid)
+            self.link_parent(child_id=node_id, parent_id=pid, created_ns=created_ns,
+                             required_revision=required_revision, source_id=source_id)
         return node
 
     def link_parent(
@@ -122,6 +135,9 @@ class HierarchicalMemoryTree:
         child_id: str,
         parent_id: str,
         created_ns: int | None = None,
+        required_revision: int = 0,
+        source_id: str = "",
+        weight: float = 1.0,
     ) -> None:
         """Links ``parent_id -> child_id`` allowing multiple parents per node."""
         if child_id == parent_id:
@@ -131,43 +147,53 @@ class HierarchicalMemoryTree:
         if child is None or parent is None:
             raise KeyError(f"Missing node for tree link {parent_id!r} -> {child_id!r}")
         key = (parent_id, child_id)
-        already_linked = parent_id in child.parent_ids
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Parent support must have a finite positive weight")
+        if parent_id not in child.parent_ids and child.child_ids:
+            ancestors = [parent_id]
+            visited = set()
+            while ancestors:
+                ancestor = ancestors.pop()
+                if ancestor == child_id:
+                    raise ValueError("Parent link would introduce a cycle in the tree")
+                if ancestor not in visited:
+                    visited.add(ancestor)
+                    ancestors.extend(self._nodes[ancestor].parent_ids)
         child.parent_ids.add(parent_id)
         parent.child_ids.add(child_id)
-        if created_ns is not None:
-            ts_val = int(created_ns)
-            if not already_linked:
-                self._edge_created_ns[key] = ts_val
-            elif key in self._edge_created_ns:
-                self._edge_created_ns[key] = min(self._edge_created_ns[key], ts_val)
+        ts = int(created_ns) if created_ns is not None else max(child.created_ns, parent.created_ns)
+        self._edge_created_ns[key] = min(self._edge_created_ns.get(key, ts), ts)
+        history = self._links.setdefault(key, {}).setdefault(source_id, {})
+        history[(ts, int(required_revision))] = float(weight)
 
     def mark_link_stale(
-        self,
-        *,
-        parent_id: str,
-        child_id: str,
-        stale_since_ns: int,
+        self, *, parent_id: str, child_id: str, stale_since_ns: int,
+        required_revision: int = 0, source_id: str = "",
     ) -> None:
-        """Marks a prior-created parent link stale from ``stale_since_ns`` onward."""
-        key = (parent_id, child_id)
-        prev = self._edge_stale_ns.get(key)
-        ts_val = int(stale_since_ns)
-        self._edge_stale_ns[key] = ts_val if prev is None else min(prev, ts_val)
+        history = self._links.setdefault((parent_id, child_id), {}).setdefault(source_id, {})
+        key = (int(stale_since_ns), int(required_revision))
+        history[key] = 0.0
+        self._withdrawals.add(key)
 
-    def _is_link_valid_at(
-        self, parent_id: str, child_id: str, as_of_ns: int | None
-    ) -> bool:
-        key = (parent_id, child_id)
-        created = self._edge_created_ns.get(key)
-        stale_ns = self._edge_stale_ns.get(key)
-        if as_of_ns is None:
-            return stale_ns is None
-        t = int(as_of_ns)
-        if created is not None and created > t:
-            return False
-        if stale_ns is not None and t >= stale_ns:
-            return False
-        return True
+    def mark_source_stale(self, source_id: str, *, stale_since_ns: int,
+                          required_revision: int = 0) -> None:
+        """Withdraw only this source's earlier text and membership assertions."""
+        if not source_id:
+            raise ValueError("A named source is required for a source retraction")
+        key = (int(stale_since_ns), int(required_revision))
+        self._source_stale.setdefault(source_id, set()).add(key)
+        self._withdrawals.add(key)
+
+    def _source_cutoff(self, source, as_of_ns, pose_revision):
+        return max((key for key in self._source_stale.get(source, ())
+                    if _visible(key, as_of_ns, pose_revision)), default=None)
+
+    def _visible_text(self, nid, as_of_ns, pose_revision):
+        for source, history in self._text_history[nid].items():
+            cutoff = self._source_cutoff(source, as_of_ns, pose_revision)
+            for key, words in history.items():
+                if _visible(key, as_of_ns, pose_revision) and (cutoff is None or key > cutoff):
+                    yield key, words
 
     def parents_of(self, node_id: str) -> tuple[str, ...]:
         node = self._nodes.get(node_id)
@@ -175,175 +201,228 @@ class HierarchicalMemoryTree:
             return ()
         return tuple(sorted(node.parent_ids))
 
-    def _collect_descendant_leaves(
-        self, start_ids: Iterable[str], *, as_of_ns: int | None
-    ) -> set[str]:
-        leaves: set[str] = set()
-        queue = deque(start_ids)
-        visited: set[str] = set()
-        while queue:
-            nid = queue.popleft()
-            if nid in visited:
-                continue
-            visited.add(nid)
-            node = self._nodes.get(nid)
-            if node is None:
-                continue
-            if as_of_ns is not None and node.created_ns > int(as_of_ns):
-                continue
-            if node.level == "leaf":
-                leaves.add(nid)
-            else:
-                for cid in node.child_ids:
-                    if cid not in visited and self._is_link_valid_at(nid, cid, as_of_ns):
-                        queue.append(cid)
-        return leaves
-
-    def all_leaves(self, *, as_of_ns: int | None = None) -> tuple[str, ...]:
-        leaves = [
-            nid
-            for nid in self._by_level["leaf"]
-            if as_of_ns is None or self._nodes[nid].created_ns <= int(as_of_ns)
-        ]
-        leaves.sort()
-        return tuple(leaves)
-
-    def _branch_match_score(
-        self,
-        node: TreeNode,
-        query_tokens: set[str],
-        region_hints: set[str],
-    ) -> float:
-        text_pool = " ".join([node.label, node.description, *node.tags]).strip()
-        node_tokens = _strip_generic_branch_tokens(_tokenize(text_pool))
-        score = 0.0
-        if region_hints:
-            eff_hints = _strip_generic_branch_tokens(region_hints)
-            overlap = eff_hints.intersection(node_tokens)
-            if overlap:
-                score += float(len(overlap)) / float(max(1, len(eff_hints)))
-        if query_tokens:
-            eff_query = _strip_generic_branch_tokens(query_tokens)
-            overlap_q = eff_query.intersection(node_tokens)
-            if overlap_q:
-                score += 0.5 * float(len(overlap_q)) / float(max(1, len(eff_query)))
-        return score
+    def all_leaves(self, *, as_of_ns: int | None = None,
+                   pose_revision: int | None = None) -> tuple[str, ...]:
+        return tuple(sorted(nid for nid in self._by_level["leaf"]
+                            if next(self._visible_text(nid, as_of_ns, pose_revision), None)))
 
     def prune_candidates(
-        self,
-        query_text: str,
-        *,
-        region_hints: Sequence[str] = (),
-        floor_hints: Sequence[str] = (),
-        as_of_ns: int | None = None,
-        min_branch_score: float = 0.15,
+        self, query_text: str, *, region_hints: Sequence[str] = (),
+        floor_hints: Sequence[str] = (), as_of_ns: int | None = None,
+        pose_revision: int | None = None, min_branch_score: float = 0.15,
     ) -> TreePruneResult:
-        """Top-down branch pruning with multi-parent preservation and global fallback."""
-        global_leaves = self.all_leaves(as_of_ns=as_of_ns)
-        if not global_leaves:
-            return TreePruneResult(
-                leaf_ids=(),
-                matched_branch_ids=(),
-                fallback_triggered=False,
-                global_leaf_count=0,
-            )
+        """Aggregate visible parent support, retaining the evidence of each decision."""
+        leaves = self.all_leaves(as_of_ns=as_of_ns, pose_revision=pose_revision)
+        if not leaves:
+            return TreePruneResult((), (), False, 0)
 
-        q_tokens = _tokenize(query_text)
-        r_hints = set()
-        for hint in region_hints:
-            r_hints.update(_tokenize(hint))
-        f_hints = set()
-        for hint in floor_hints:
-            f_hints.update(_tokenize(hint))
+        def visible(key):
+            return _visible(key, as_of_ns, pose_revision)
 
-        # Top-down pass: building -> floor -> room -> trajectory_segment
-        active_branches: list[str] = [
-            nid
-            for nid in self._by_level["building"]
-            if as_of_ns is None or self._nodes[nid].created_ns <= int(as_of_ns)
-        ]
-
-        # Narrow at floor level if floor_hints are supplied.
-        if f_hints:
-            matched_floors: list[str] = []
-            for fid in self._by_level["floor"]:
-                fnode = self._nodes[fid]
-                if as_of_ns is not None and fnode.created_ns > int(as_of_ns):
-                    continue
-                if self._branch_match_score(fnode, q_tokens, f_hints) >= min_branch_score:
-                    matched_floors.append(fid)
-            if matched_floors:
-                active_branches = matched_floors
-            else:
-                return TreePruneResult(
-                    leaf_ids=global_leaves,
-                    matched_branch_ids=(),
-                    fallback_triggered=True,
-                    global_leaf_count=len(global_leaves),
-                )
-
-        # Narrow at room / trajectory_segment level using region hints or query tokens.
-        matched_mid: list[str] = []
-        candidate_mid_ids: set[str] = set()
-        if f_hints and active_branches:
-            # Descend only from matched floors.
-            q_bfs = deque(active_branches)
-            seen_bfs: set[str] = set()
-            while q_bfs:
-                nid = q_bfs.popleft()
-                if nid in seen_bfs:
-                    continue
-                seen_bfs.add(nid)
-                node = self._nodes[nid]
-                if node.level in ("room", "trajectory_segment"):
-                    candidate_mid_ids.add(nid)
-                for cid in node.child_ids:
-                    cnode = self._nodes.get(cid)
-                    if (
-                        cnode is not None
-                        and self._is_link_valid_at(nid, cid, as_of_ns)
-                        and (as_of_ns is None or cnode.created_ns <= int(as_of_ns))
-                    ):
-                        q_bfs.append(cid)
-        else:
-            candidate_mid_ids = {
-                nid
-                for lvl in ("room", "trajectory_segment")
-                for nid in self._by_level[lvl]
-                if as_of_ns is None or self._nodes[nid].created_ns <= int(as_of_ns)
+        def global_fallback():
+            cutoff = withdrawn_selection() if self._withdrawals else (0, 0)
+            evidence = {
+                nid: _upper((cutoff, min(key for key, _ in
+                                        self._visible_text(nid, as_of_ns, pose_revision))))
+                for nid in leaves
             }
+            return TreePruneResult(leaves, (), True, len(leaves), evidence)
 
-        search_hints = r_hints if r_hints else q_tokens
-        if search_hints:
-            for mid_id in sorted(candidate_mid_ids):
-                mnode = self._nodes[mid_id]
-                if self._branch_match_score(mnode, q_tokens, search_hints) >= min_branch_score:
-                    matched_mid.append(mid_id)
+        q_tokens = _strip_generic_branch_tokens(_tokenize(query_text))
+        floor = _strip_generic_branch_tokens(_tokenize(" ".join(floor_hints)))
+        region = _strip_generic_branch_tokens(_tokenize(" ".join(region_hints)))
 
-        if matched_mid:
-            leaves = self._collect_descendant_leaves(matched_mid, as_of_ns=as_of_ns)
-            if leaves:
-                return TreePruneResult(
-                    leaf_ids=tuple(sorted(leaves)),
-                    matched_branch_ids=tuple(sorted(matched_mid)),
-                    fallback_triggered=False,
-                    global_leaf_count=len(global_leaves),
-                )
-        elif f_hints and active_branches and not r_hints:
-            # Floor-only query matched a floor branch without narrower room hints.
-            leaves = self._collect_descendant_leaves(active_branches, as_of_ns=as_of_ns)
-            if leaves:
-                return TreePruneResult(
-                    leaf_ids=tuple(sorted(leaves)),
-                    matched_branch_ids=tuple(sorted(active_branches)),
-                    fallback_triggered=False,
-                    global_leaf_count=len(global_leaves),
-                )
+        def live_text(nid):
+            return self._visible_text(nid, as_of_ns, pose_revision)
 
-        # Permanent fallback: never return empty when global memory has leaves.
-        return TreePruneResult(
-            leaf_ids=global_leaves,
-            matched_branch_ids=(),
-            fallback_triggered=True,
-            global_leaf_count=len(global_leaves),
-        )
+        def matches(levels, hints, text=live_text):
+            result = {}
+            for level in levels:
+                for nid in self._by_level[level]:
+                    words = {}
+                    for key, tokens in text(nid):
+                        for token in tokens:
+                            words[token] = min(words.get(token, key), key)
+                    specific = _strip_generic_branch_tokens(set(words))
+                    hint_hits = hints & specific
+                    query_hits = q_tokens & specific
+                    score = len(hint_hits) / max(1, len(hints))
+                    score += 0.5 * len(query_hits) / max(1, len(q_tokens))
+                    if (hint_hits or query_hits) and score >= min_branch_score:
+                        result[nid] = _upper(words[t] for t in hint_hits | query_hits)
+            return result
+
+        @lru_cache(None)
+        def parents(nid):
+            weights = {}
+            evidence = []
+            for pid in sorted(self._nodes[nid].parent_ids):
+                creations = [key for key, _ in self._visible_text(pid, as_of_ns, pose_revision)]
+                if not creations:
+                    for source in self._text_history[pid]:
+                        cutoff = self._source_cutoff(source, as_of_ns, pose_revision)
+                        if cutoff is not None:
+                            evidence.append(cutoff)
+                    continue
+                sources = self._links[(pid, nid)]
+                support = 0.0
+                for source, history in sources.items():
+                    key = max((k for k in history if visible(k)), default=None)
+                    if key is None:
+                        continue
+                    cutoff = self._source_cutoff(source, as_of_ns, pose_revision)
+                    if cutoff is not None and key <= cutoff:
+                        evidence.append(cutoff)
+                        continue
+                    weight = history[key]
+                    # An uninterrupted support replay does not refresh its provenance.
+                    earlier = sorted(k for k in history if k < key and visible(k))
+                    for k in reversed(earlier):
+                        if history[k] != weight or (cutoff is not None and k <= cutoff):
+                            break
+                        key = k
+                    evidence.append(key)
+                    support = max(support, weight)
+                if support:
+                    weights[pid] = support
+                    evidence.append(min(creations))
+            total = sum(weights.values())
+            return [(pid, w / total) for pid, w in weights.items()], _upper(evidence)
+
+        def descend(roots):
+            @lru_cache(None)
+            def membership(nid):
+                if nid in roots:
+                    return roots[nid]
+                parent_weights, edge_key = parents(nid)
+                score = 0.0
+                deps = [edge_key]
+                for pid, fraction in parent_weights:
+                    parent_score, parent_key = membership(pid)
+                    if parent_score:
+                        score += fraction * parent_score
+                        deps.append(parent_key)
+                return score, _upper(deps)
+            return membership
+
+        def withdrawn_selection():
+            """Find withdrawals on formerly supported matching paths only."""
+            live = (0, 0)
+
+            def alternatives(keys):
+                keys = list(keys)
+                if not keys:
+                    return None  # No supporting assertion in this prefix.
+                return live if live in keys else _upper(keys)
+
+            def withdrawn_after(source, key):
+                return min((k for k in self._source_stale.get(source, ())
+                            if k >= key and visible(k)), default=live)
+
+            @lru_cache(None)
+            def historical_text(nid):
+                tokens = {}
+                assertions = []
+                for source, history in self._text_history[nid].items():
+                    for key, words in history.items():
+                        if visible(key):
+                            cutoff = withdrawn_after(source, key)
+                            assertions.append(cutoff)
+                            for word in words:
+                                tokens.setdefault(word, []).append(cutoff)
+                return ([(alternatives(keys), (word,)) for word, keys in tokens.items()],
+                        alternatives(assertions))
+
+            @lru_cache(None)
+            def link_cutoff(parent, child):
+                cutoffs = []
+                for source, history in self._links[parent, child].items():
+                    positives = [k for k, w in history.items() if w > 0 and visible(k)]
+                    if positives:
+                        last = max(positives)
+                        closed = [k for k, w in history.items()
+                                  if w == 0 and k >= last and visible(k)]
+                        source_end = withdrawn_after(source, last)
+                        if source_end != live:
+                            closed.append(source_end)
+                        cutoffs.append(min(closed, default=live))
+                return alternatives(cutoffs)
+
+            def paths(roots):
+                @lru_cache(None)
+                def visit(nid):
+                    if nid in roots:
+                        return roots[nid]
+                    existence = historical_text(nid)[1]
+                    if existence is None:
+                        return None
+                    ends = []
+                    for parent in self._nodes[nid].parent_ids:
+                        upstream = visit(parent)
+                        if upstream is not None:
+                            edge = link_cutoff(parent, nid)
+                            if edge is not None:
+                                ends.append(_upper((upstream, edge, existence)))
+                    return alternatives(ends)
+                return visit
+
+            def words(nid):
+                return historical_text(nid)[0]
+
+            floor_roots = matches(("floor",), floor, words) if floor else {}
+            from_floor = paths(floor_roots)
+            middle = matches(("room", "trajectory_segment"), region or q_tokens, words)
+            roots = {}
+            for nid, end in middle.items():
+                floor_end = from_floor(nid) if floor else live
+                if floor_end is not None:
+                    roots[nid] = _upper((end, floor_end))
+            if not roots and floor and not region:
+                roots = floor_roots
+            if not roots:
+                return live
+            from_root = paths(roots)
+            return _upper(end for nid in self._by_level["leaf"]
+                          if (end := from_root(nid)) is not None)
+
+        floors = matches(("floor",), floor) if floor else {}
+        if floor and not floors:
+            return global_fallback()
+        roots = {nid: (1.0, key) for nid, key in floors.items()}
+        in_floor = descend(roots)
+        middle = matches(("room", "trajectory_segment"), region or q_tokens)
+        room_roots = {}
+        for nid, key in middle.items():
+            fraction, floor_key = in_floor(nid) if floor else (1.0, (0, 0))
+            if fraction:
+                room_roots[nid] = fraction, _upper((key, floor_key))
+        if room_roots:
+            roots = room_roots
+        elif region or not floor:
+            return global_fallback()
+        membership = descend(roots)
+        weights = {}
+        provenance = {}
+        for nid in leaves:
+            weight, key = membership(nid)
+            if weight:
+                weights[nid] = weight
+                creation = min(k for k, _ in self._visible_text(nid, as_of_ns, pose_revision))
+                provenance[nid] = _upper((creation, key))
+        if not weights:
+            return global_fallback()
+        return TreePruneResult(tuple(weights), tuple(sorted(roots)), False, len(leaves),
+                               provenance, weights)
+
+
+def _visible(key, as_of_ns, pose_revision):
+    return ((as_of_ns is None or key[0] <= as_of_ns)
+            and (pose_revision is None or key[1] <= pose_revision))
+
+
+def _upper(keys):
+    stamp = revision = 0
+    for ts, rev in keys:
+        stamp = max(stamp, ts)
+        revision = max(revision, rev)
+    return stamp, revision

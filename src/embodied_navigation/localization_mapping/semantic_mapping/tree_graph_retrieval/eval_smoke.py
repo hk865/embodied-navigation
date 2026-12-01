@@ -13,14 +13,47 @@ from ..causal_memory import (
     ImmutableObservation,
     InstanceObservationLink,
 )
+from ..hybrid_store import HybridSceneStore
+from ..scene_graph import DoorwayEdge, KeyframeSceneGraph
 from ..scene_delta import (
     InstanceRerankerHead,
     PairedEpisodeOutcome,
-    RerankCandidateFeatures,
     evaluate_persistent_vs_cleared_episodes,
     evaluate_same_room_instance_rerank,
 )
 from .retriever import TreeGraphRetriever
+
+
+def _same_room_case(room: str, label: str, offsets: tuple[float, float]):
+    """Collect production retrieval features from a labelled synthetic two-object scene."""
+    ledger = CausalMemoryLedger()
+    ledger.publish_submap_pose(room, 1, np.eye(4), published_ns=1)
+    for i, offset in enumerate(offsets):
+        oid, iid = f"{room}_view_{i}", f"{room}_{label}_{i}"
+        frame, stamp = str(i), 10 + i
+        transform = np.eye(4)
+        transform[0, 3] = offset
+        ledger.record_observation(ImmutableObservation(
+            oid, stamp, frame, room, T_submap_obs=transform, metadata={"room_label": room},
+        ))
+        ledger.attach_instance_observation(InstanceObservationLink(
+            link_id=iid, instance_id=iid, observation_id=oid, frame_id=frame,
+            timestamp_ns=stamp, learned_ns=stamp, local_center_xyz=(0., 0., 0.),
+            local_extent_xyz=(0.4, 0.4, 0.4), confidence=0.9, label=label, feature_model_ver="smoke",
+        ))
+        ledger.attach_appearance_embedding(
+            observation_id=oid, frame_id=frame, feature_model_ver="smoke",
+            vector=(0.8, 0.6) if i == 0 else (1., 0.), produced_ns=stamp + 1,
+        )
+    retriever = TreeGraphRetriever()
+    retriever.sync_from_sources(ledger, as_of_ns=20, pose_revision=1)
+    result = retriever.retrieve(label, query_visual_vec=(1., 0.), feature_model_ver="smoke",
+                                query_world_xyz=(0., 0., 0.), region_hints=(room,),
+                                as_of_ns=20, pose_revision=1, max_hops=0)
+    features = [candidate.features for candidate in result.candidates]
+    target = f"inst:{room}_{label}_0"
+    target_index = next((i for i, f in enumerate(features) if f.candidate_id == target), -1)
+    return features, target_index
 
 
 def _build_smoke_suite() -> dict[str, Any]:
@@ -168,22 +201,39 @@ def _build_smoke_suite() -> dict[str, Any]:
         source_label="chair",
     )
 
+    doorway = KeyframeSceneGraph()
+    doorway.doorways.append(DoorwayEdge("hallway", "kitchen", [3., 0., 0.], 0.8,
+                                        ["obs_doorway_1"]))
+    hybrid = HybridSceneStore(
+        anchor_poses_world={"obs_doorway_1": T_obs1}, pose_revision=1,
+        anchor_submaps={"obs_doorway_1": "submap_0"})
+    hybrid.attach_scene_graph_skeleton(doorway)
     retriever = TreeGraphRetriever()
-    retriever.sync_from_sources(ledger, as_of_ns=3500, pose_revision=1)
-    # Multi-parent link: doorway instance belongs to both kitchen & hallway branches.
-    if "room:kitchen" in retriever.tree._nodes and "inst:chair_blue_door" in retriever.tree._nodes:
-        retriever.tree.link_parent(child_id="inst:chair_blue_door", parent_id="room:kitchen")
+    retriever.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=2200,
+                                as_of_ns=3500, pose_revision=1)
 
+    def counters():
+        idx = retriever.appearance_index
+        graph = retriever.graph
+        return dict(matrix_rows=idx.matrix_row_count, matrix_builds=idx.matrix_build_count,
+                    similarity_products=idx.similarity_product_count, edge_builds=graph.edge_build_count,
+                    edge_redirects=graph.edge_redirect_count,
+                    odometry_recomputes=graph.odometry_edge_recompute_count,
+                    appearance_recomputes=graph.appearance_recompute_count)
+
+    initial_counts = counters()
     # Apply a loop closure revision upgrade and confirm 0 appearance/odometry recomputation.
     T1_loop = np.eye(4)
     T1_loop[0, 3] = 4.2
     T1_loop[1, 3] = -0.3
     ledger.publish_submap_pose("submap_1", 2, T1_loop, published_ns=4000)
-    retriever.sync_from_sources(ledger, as_of_ns=4500, pose_revision=2)
+    retriever.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=2200,
+                                as_of_ns=4500, pose_revision=2)
+    loop_counts = {k: v - initial_counts[k] for k, v in counters().items()}
 
     res_door = retriever.retrieve(
         "blue chair",
-        query_visual_vec=(0.15, 0.92, 0.25, 0.05),
+        query_visual_vec=(0.15, 0.92, 0.25, 0.05), feature_model_ver="siglip_v1",
         region_hints=("kitchen",),
         as_of_ns=4500,
         pose_revision=2,
@@ -196,111 +246,10 @@ def _build_smoke_suite() -> dict[str, Any]:
         pose_revision=2,
     )
 
-    # Disjoint train vs unseen test cases for same-room hard-negative rerank evaluation.
-    train_cases = [
-        (
-            [
-                RerankCandidateFeatures(
-                    candidate_id="train_target_red_leather_chair",
-                    appearance_cosine=0.72,
-                    label_match=0.80,
-                    description_match=0.90,
-                    process_proximity=0.85,
-                    topo_relation_score=0.90,
-                    extent_prior_match=0.85,
-                    view_quality_score=0.85,
-                ),
-                RerankCandidateFeatures(
-                    candidate_id="train_distractor_gray_chair",
-                    appearance_cosine=0.76,
-                    label_match=0.80,
-                    description_match=0.20,
-                    process_proximity=0.20,
-                    topo_relation_score=0.10,
-                    extent_prior_match=0.30,
-                    view_quality_score=0.40,
-                ),
-            ],
-            0,
-        ),
-        (
-            [
-                RerankCandidateFeatures(
-                    candidate_id="train_target_desk_lamp",
-                    appearance_cosine=0.68,
-                    label_match=0.85,
-                    description_match=0.85,
-                    process_proximity=0.75,
-                    topo_relation_score=0.85,
-                    extent_prior_match=0.80,
-                    view_quality_score=0.90,
-                ),
-                RerankCandidateFeatures(
-                    candidate_id="train_distractor_floor_lamp",
-                    appearance_cosine=0.72,
-                    label_match=0.85,
-                    description_match=0.15,
-                    process_proximity=0.35,
-                    topo_relation_score=0.20,
-                    extent_prior_match=0.25,
-                    view_quality_score=0.50,
-                ),
-            ],
-            0,
-        ),
-    ]
-    unseen_test_cases = [
-        (
-            [
-                RerankCandidateFeatures(
-                    candidate_id="unseen_target_wooden_stool",
-                    appearance_cosine=0.66,
-                    label_match=0.82,
-                    description_match=0.91,
-                    process_proximity=0.82,
-                    topo_relation_score=0.87,
-                    extent_prior_match=0.83,
-                    view_quality_score=0.89,
-                ),
-                RerankCandidateFeatures(
-                    candidate_id="unseen_distractor_bar_stool",
-                    appearance_cosine=0.74,
-                    label_match=0.82,
-                    description_match=0.14,
-                    process_proximity=0.22,
-                    topo_relation_score=0.11,
-                    extent_prior_match=0.24,
-                    view_quality_score=0.38,
-                ),
-            ],
-            0,
-        ),
-        (
-            [
-                RerankCandidateFeatures(
-                    candidate_id="unseen_target_coffee_table_mug",
-                    appearance_cosine=0.70,
-                    label_match=0.84,
-                    description_match=0.88,
-                    process_proximity=0.79,
-                    topo_relation_score=0.84,
-                    extent_prior_match=0.86,
-                    view_quality_score=0.84,
-                ),
-                RerankCandidateFeatures(
-                    candidate_id="unseen_distractor_sink_mug",
-                    appearance_cosine=0.77,
-                    label_match=0.84,
-                    description_match=0.18,
-                    process_proximity=0.28,
-                    topo_relation_score=0.15,
-                    extent_prior_match=0.29,
-                    view_quality_score=0.42,
-                ),
-            ],
-            0,
-        ),
-    ]
+    train_cases = [_same_room_case("studio", "chair", (0.1, 4.0)),
+                   _same_room_case("attic", "lamp", (0.3, 3.9))]
+    unseen_test_cases = [_same_room_case("office", "stool", (0.2, 3.5)),
+                         _same_room_case("kitchen", "mug", (0.1, 3.8))]
     reranker = InstanceRerankerHead()
     reranker.fit_pairwise_logistic(train_cases, epochs=120)
     rerank_metrics = evaluate_same_room_instance_rerank(unseen_test_cases, reranker)
@@ -315,6 +264,14 @@ def _build_smoke_suite() -> dict[str, Any]:
 
     return {
         "mode": "smoke",
+        "evidence_scope": "synthetic CPU fixtures with online retrieval features and supplied episode outcomes",
+        "construction_work": initial_counts,
+        "rigid_loop_work": loop_counts,
+        "doorway_memberships": {
+            room: retriever.tree.prune_candidates("", region_hints=(room,), as_of_ns=4500,
+                pose_revision=2).leaf_membership.get("inst:chair_blue_door", 0.)
+            for room in ("kitchen", "hallway")
+        },
         "multi_parent_recall_top1": res_door.candidates[0].entity_id if res_door.candidates else "",
         "fallback_triggered": res_fallback.fallback_triggered,
         "fallback_top1": res_fallback.candidates[0].entity_id if res_fallback.candidates else "",

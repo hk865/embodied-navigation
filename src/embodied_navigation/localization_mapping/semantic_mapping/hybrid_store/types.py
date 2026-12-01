@@ -41,6 +41,7 @@ class PlanarMeshPatch:
     residual_rms_m: float
     pose_revision: int = 0
     center_world_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    source_observation_ids: tuple[str, ...] = ()
 
     @property
     def compression_ratio(self) -> float:
@@ -86,6 +87,7 @@ class HybridObjectRecord:
     pose_revision: int = 0
     semantic_label: str | None = None
     observation_ids: tuple[str, ...] = ()
+    bottom_polygon_anchor: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass
@@ -108,6 +110,7 @@ class SupportSurfaceMeta:
     traversable: bool = False
     supported_object_ids: tuple[str, ...] = ()
     pose_revision: int = 0
+    contact_polygon_anchor: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,3 +128,6 @@ class SkeletonEdge:
     joint_axis_anchor: tuple[float, float, float] = (0.0, 0.0, 1.0)
     joint_limits: tuple[float, float] = (0.0, 0.0)
     clearance_m: float | None = None
+    end_anchor_xyz: tuple[float, float, float] | None = None
+    end_anchor_observation_id: str | None = None
+    source_observation_ids: tuple[str, ...] = ()

@@ -39,8 +39,10 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 │   ├── __init__.py      # 门面重导出 HybridSceneStore 及 5 类几何 dataclass
 │   ├── types.py         # 锚点坐标变换与 PlanarMeshPatch / DetailPointResidual / HybridObjectRecord / SupportSurfaceMeta / SkeletonEdge
 │   ├── planes.py        # 孔洞保留的平面四边网格分解与地板/天花板/墙体结构压片
-│   ├── raycast_io.py    # 世界三角汤 Möller–Trumbore 首交射线与 .npz/.json 磁盘序列化 mixin
+│   ├── contact.py       # 有限三角面距离、细节残差与支撑多边形相交
+│   ├── raycast_io.py    # 锚局部 BVH、双面射线首交与几何持久化
 │   └── store.py         # HybridSceneStore 构图、骨架接入、回环刚性重投影与统计
+├── occlusion_dataset.py # 观测局部点云、深度标定、候选可用时间和冻结位姿快照
 ├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
 ├── scene_graph/         # 关键帧锚定 3D 场景图子包（models / topology / graph / __init__，共 1,810 行）
 │   ├── __init__.py      # 29 行：门面重导出 7 个公开符号
@@ -91,6 +93,16 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [backend_adapter.py](backend_adapter.py) | 后端桥接：逐扇区净空估计（无有效点云返回 `None` 未知）；`load_rgb_index_report` 容错解析；`build_scene_graph_from_map_dir` 调用 `MapStore.iter_keyframes_from_dir` 逐帧流式构图；`sync_backend_loop_update` 显式双图原子同步。 | `estimate_keyframe_clearance_m`、`estimate_keyframe_clearance_profile`、`load_rgb_index_report`、`load_rgb_index`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` |
 | [query.py](query.py) | 只读、确定性快照过滤：`select`/`context_text`（schema `observed_scene_map_query/v1`）。 | `select`、`context_text` |
 | [scheduler.py](scheduler.py) | 传感器时钟上的语义准入（周期/事件/epoch）。 | `SemanticScheduler.request/complete` |
+
+## 离线遮挡评测数据契约
+
+`PYTHONPATH=src python3 scripts/eval_mesh_occlusion_rerank.py --dataset "$RUN/dataset.json"` 读取 `embodied_navigation.occlusion_dataset.v2`。顶层 `scenes` 按场景 ID 索引，`samples` 列出查询。可运行样例见 [专项测试](../../../../tests/unit/test_occlusion_snapshot_eval.py)。
+
+- 场景声明 `split`（`held_out`、`development` 或 `smoke`）。每个 `observations` 条目保存采集与可用时刻、子图 ID、机身局部点和可选的配对深度。当前深度标定模型 `body_forward_axial_depth_m` 使用机身 +X 轴向米制深度、方形像素、水平视场角和相机高度。深度条目必须匹配观测 ID、采集时刻、标定 ID 和图像尺寸。
+- 每个 `pose_snapshots` 条目保存发布时间和该次发布的观测位姿。样本记录 `as_of_ns`、`pose_snapshot_id`、源视点、局部视点坐标与查询 ID。候选记录源观测、局部表面采样点、几何及特征的可用时刻。四种方法在截断后共享候选与坐标。旧世界坐标数据仍可做诊断，报告标记 `unverified_world_geometry`。
+- 一条射线的距离容差为基础容差加量程的 1%。有效射线覆盖至少二分之一、其中至少四分之三有提前首交时抑制候选。覆盖不足或结论混合时保留外观顺序。报告区分畅通视线与距离容差内的表面匹配。
+- `visible_top1` 以全部已评查询为分母，`conditional_visible_top1` 以初始候选含可见真值的查询为分母。`metrics_pass` 使用未舍入的指标。`eligible_for_enable` 还要求至少三个留出场景、120 个唯一有效查询–视点对、完整证据与有效分母。同一场景内按查询 ID 和视点观测 ID 去重，内容冲突会报错。
+- 查询延迟按前缀首次查询和复用查询分别统计。前缀构建耗时、进程峰值驻留内存和前缀几何数组峰值字节数分别报告。运行 `--smoke` 可验证同帧点云与深度的四法链路。
 
 ## 显式同步契约（`sync_backend_loop_update`）
 

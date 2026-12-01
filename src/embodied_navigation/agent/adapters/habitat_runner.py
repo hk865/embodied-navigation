@@ -370,6 +370,7 @@ class HabitatAgentRunner:
                         r_map[k] = True
 
             def _step_goal(goal_mem: Sequence[float]) -> dict[str, Any]:
+                daemon.begin_action()
                 goal_hab = np.asarray(mem_to_hab(goal_mem), dtype=np.float32)
 
                 def _snap(raw_sim: Any) -> np.ndarray | None:
@@ -470,6 +471,7 @@ class HabitatAgentRunner:
                 }
 
             def _step_prims(act_name: str, count: int) -> dict[str, Any]:
+                daemon.begin_action()
                 rem = max(0, int(active_state["max_prim_budget"]) - int(active_state["primitives_used"]))
                 n_run = min(max(1, int(count)), rem)
                 traveled = 0.0
@@ -518,6 +520,7 @@ class HabitatAgentRunner:
             def _step_stairs(
                 direction: str, anchor_xy: Sequence[float] | None = None
             ) -> dict[str, Any]:
+                daemon.begin_action()
                 rem_prims = max(
                     0, int(active_state["max_prim_budget"]) - int(active_state["primitives_used"])
                 )
@@ -730,6 +733,7 @@ class HabitatAgentRunner:
                     elif self.reset_occupancy_per_subtask:
                         daemon.reset_world(keep_memory=True, keep_occupancy=False)
 
+                daemon.set_active_target(subtask.target_category)
                 gt_list = private_gt.get(subtask.target_category.strip().lower(), [])
                 _, _, sub_start_h = daemon.agent_pose()
                 init_euc_m, optimal_geo_m, reached_init, _ = self._eval_gt_proximity(

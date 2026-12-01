@@ -125,6 +125,7 @@ class ObjectNavFinishVerifier:
                 if float(best_det.score) < min_req and not (
                     self.daemon.latest_disambiguated_ok
                     and self.daemon.latest_disambiguated_kf == kf_id
+                    and self.daemon.latest_disambiguated_target == self.target_category.strip().casefold()
                 ):
                     res = FinishCheckResult(
                         allowed=False,

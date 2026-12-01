@@ -120,7 +120,7 @@ class AppearanceAndVoxelIndexTests(unittest.TestCase):
         self.assertEqual(voxels.query_radius((4.0, 0.5, 0.0), radius_m=1.5), [])
 
         # Loop closure shifts s1 rigidly to x=3.0 -> chair now at (4.0, 0.5, 0.0)
-        reproj = voxels.on_loop_closure({"s1": (2, _se3_translation(3.0, 0.0, 0.0))})
+        reproj = voxels.on_loop_closure({"s1": (2, _se3_translation(3.0, 0.0, 0.0))}, published_ns=200)
         self.assertEqual(reproj, 0)
         self.assertEqual(voxels.rigid_loop_update_count, 1)
         hits = voxels.query_radius((4.0, 0.5, 0.0), radius_m=1.0)
@@ -131,6 +131,7 @@ class AppearanceAndVoxelIndexTests(unittest.TestCase):
         reproj2 = voxels.on_loop_closure(
             {"s1": (3, _se3_translation(3.0, 0.0, 0.0))},
             non_rigid_local_updates={"chair_s1": ("s1", (2.5, 0.5, 0.0))},
+            published_ns=300,
         )
         self.assertEqual(reproj2, 1)
         self.assertEqual(voxels.dirty_reprojected_count, 1)
@@ -728,7 +729,7 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
             "1",
             "siglip_v1",
             (1.0, 0.0, 0.0, 0.0),
-            produced_ns=130,
+            produced_ns=105,
             crop_id="crop_mug",
         )
         ledger.attach_appearance_embedding(
@@ -736,7 +737,7 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
             "1",
             "siglip_v1",
             (0.0, 1.0, 0.0, 0.0),
-            produced_ns=135,
+            produced_ns=115,
             crop_id="crop_plate",
         )
         ledger.attach_appearance_embedding(
@@ -943,6 +944,7 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         res_kitchen = retriever.retrieve(
             "mug",
             query_visual_vec=(1.0, 0.0, 0.0, 0.0),
+            feature_model_ver="siglip_v1",
             region_hints=("kitchen",),
             as_of_ns=300,
             pose_revision=1,
@@ -978,6 +980,7 @@ class EndToEndRetrieverAndSceneDeltaTests(unittest.TestCase):
         r_all = retriever.retrieve(
             "desk lamp",
             query_visual_vec=(0.0, 0.0, 1.0, 0.0),
+            feature_model_ver="siglip_v1",
             as_of_ns=None,
             emit_deltas=True,
         )
