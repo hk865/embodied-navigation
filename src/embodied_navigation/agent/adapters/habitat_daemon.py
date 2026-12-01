@@ -111,7 +111,10 @@ class HabitatWorldDaemon:
             str(self.vision_health.get("embed_model", "")).strip()
             or str(self.vision_backend or "none")
         )
+        self._vision_request = 0
         self.action_epoch: int = 0
+        self._active_target = ""
+        self.latest_disambiguated_target = ""
         self.occ_grid = DepthOccupancyGrid()
         self.texture_selector = TextureKeyframeSelector()
         self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
@@ -180,7 +183,29 @@ class HabitatWorldDaemon:
                         return True
         return False
 
+    def _next_event_ns(self, seq: int) -> int:
+        """Order capture and inference completion within a logical simulator step."""
+        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns + 1, seq * 1_000_000_000)
+        return self._last_ledger_ts_ns
+
+    def _clear_disambiguation(self) -> None:
+        self._vision_request += 1
+        self.latest_disambiguated_ok = False
+        self.latest_disambiguated_kf = None
+        self.latest_disambiguated_target = ""
+
+    def begin_action(self) -> None:
+        self.action_epoch += 1
+        self._clear_disambiguation()
+
+    def set_active_target(self, target: str) -> None:
+        target = target.strip().casefold()
+        if target != self._active_target:
+            self._active_target = target
+            self._clear_disambiguation()
+
     def reset_world(self, *, keep_memory: bool = True, keep_occupancy: bool = True) -> None:
+        self.begin_action()
         if not keep_memory:
             self.memory = HierarchicalMemoryStore(
                 KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
@@ -260,10 +285,10 @@ class HabitatWorldDaemon:
                     meta = self.memory._object_meta.get(node.object_id)
                     if meta is not None:
                         meta.label_scores = dict(gd.candidate_scores)
-                obs_rec = self.causal_ledger._observations.get(kf_id)
+                obs_rec = self.causal_ledger.get_observation(kf_id)
                 if obs_rec is not None:
                     self._link_seq += 1
-                    learned_ns = max(obs_rec.timestamp_ns, int(kf_seq) * 1_000_000_000)
+                    learned_ns = self._next_event_ns(kf_seq)
                     app_key: str | None = None
                     if gd.embedding is not None:
                         try:
@@ -360,8 +385,8 @@ class HabitatWorldDaemon:
                 region_hint=region_hint,
             )
 
-        ts_ns = max(self._last_ledger_ts_ns + 1, int(seq) * 1_000_000_000)
-        if submap_id not in self.causal_ledger._submap_revisions:
+        ts_ns = self._next_event_ns(seq)
+        if self.causal_ledger.resolve_submap_pose(submap_id) is None:
             self.causal_ledger.publish_submap_pose(
                 submap_id,
                 0,
@@ -374,6 +399,12 @@ class HabitatWorldDaemon:
             "width": depth_meta["width"],
             "height": depth_meta["height"],
             "valid_depth_pixels": depth_meta["valid_pixels"],
+            "overflow_pixels": depth_meta["overflow_pixels"],
+            "camera_convention": "pinhole_optical",
+            "K": [[0.5 * depth.shape[1], 0, 0.5 * depth.shape[1]],
+                  [0, 0.5 * depth.shape[1], 0.5 * depth.shape[0]], [0, 0, 1]],
+            "T_body_cam_optical": [[0, 0, 1, 0], [-1, 0, 0, 0],
+                                   [0, -1, 0, self.occ_grid.camera_height_m], [0, 0, 0, 1]],
         }
         reg_meta = self.region_memory.regions.get(submap_id)
         if reg_meta is None and self.current_zone_id:
@@ -409,7 +440,6 @@ class HabitatWorldDaemon:
             )
         self._last_ledger_kf_id = kf_id
         self._last_ledger_T = T_world_body.copy()
-        self._last_ledger_ts_ns = ts_ns
         if embed_image and self.vision_client is not None and self.vision_has_embed:
             emb = self.vision_client.embed_image(rgb)
             if emb is not None:
@@ -419,7 +449,7 @@ class HabitatWorldDaemon:
                     obs_rec.frame_id,
                     self.feature_model_ver,
                     emb,
-                    produced_ns=ts_ns,
+                    produced_ns=self._next_event_ns(seq),
                 )
         self.current_kf_id = kf_id
         self.current_raw_rgb_path = raw_path
@@ -437,6 +467,8 @@ class HabitatWorldDaemon:
         active_target: str = "",
     ) -> dict[str, Any]:
         """Synchronize occupancy, surface-visibility keyframes, real clearance topology, and region summaries."""
+        if active_target:
+            self.set_active_target(active_target)
         robot_mem, yaw_rad, _ = self.agent_pose()
         obs = self.sim.get_sensor_observations()
         rgb = obs["color_sensor"][:, :, :3]
@@ -467,17 +499,7 @@ class HabitatWorldDaemon:
         clr_m, sec_clr = self.occ_grid.estimate_clearance_profile(
             robot_mem, num_sectors=16, max_range_m=4.5
         )
-        cur_pose_matches = (
-            self.current_kf_id is not None
-            and self.current_kf_id in self.memory.graph.keyframe_poses
-            and np.allclose(
-                T_world_body,
-                self.memory.graph.keyframe_poses[self.current_kf_id],
-                rtol=0.0,
-                atol=1e-4,
-            )
-        )
-        need_vision_anchor = bool(run_baseline_vision and not cur_pose_matches)
+        need_vision_anchor = bool(run_baseline_vision and self.vision_has_seg)
         promoted_kf_id: str | None = None
         recorded_obs_id: str | None = None
         recorded_depth_path: Path | None = None
@@ -501,8 +523,8 @@ class HabitatWorldDaemon:
             )
             recorded_obs_id = kf_id
             recorded_depth_path = depth_path
-            if promote or need_vision_anchor:
-                promoted_kf_id = kf_id if (promote or self.current_kf_id == kf_id) else None
+            if promote:
+                promoted_kf_id = kf_id
 
         # Refresh occupancy clearances of recent keyframes so newly mapped walls expose doorways cleanly
         if promoted_kf_id is not None or run_baseline_vision:
@@ -534,14 +556,13 @@ class HabitatWorldDaemon:
             self._last_motion_yaw = float(yaw_rad)
 
         if run_baseline_vision:
-            self.latest_disambiguated_ok = False
-            self.latest_disambiguated_kf = None
+            self._clear_disambiguation()
             grounded_vdets: list[GroundedDetection] = []
             vis_path: Path | None = self.current_raw_rgb_path
             if (
                 self.vision_client is not None
                 and self.vision_has_seg
-                and self.current_kf_id is not None
+                and recorded_obs_id is not None
             ):
                 prompts = build_vision_prompts(
                     active_target or "chair", max_prompts=self.vision_max_prompts
@@ -558,7 +579,7 @@ class HabitatWorldDaemon:
                 self.total_vision_dets += len(grounded_vdets)
                 self._fuse_detections(
                     grounded_vdets,
-                    self.current_kf_id,
+                    recorded_obs_id,
                     seq,
                     min_score=self.vision_fuse_threshold,
                 )
@@ -585,20 +606,19 @@ class HabitatWorldDaemon:
         self.current_zone_id = active_rid
         cur_reg = self.region_memory.regions.get(str(active_rid))
         cur_reg_label = cur_reg.primary_label if cur_reg is not None else "open_area"
+        anchor_obs = self.causal_ledger.get_observation(self._last_ledger_kf_id) if self._last_ledger_kf_id else None
         if (
             cur_reg is not None
             and cur_reg_label not in ("", "open_area", "unknown")
-            and self._last_ledger_kf_id is not None
-            and self._last_ledger_kf_id in self.causal_ledger._observations
+            and anchor_obs is not None
         ):
             prior_sig = (str(active_rid), cur_reg_label, int(cur_reg.summary_revision))
             if prior_sig not in self._recorded_region_prior_sigs:
-                anchor_obs = self.causal_ledger._observations[self._last_ledger_kf_id]
                 self.causal_ledger.record_reasoning_prior(
                     ReasoningPrior(
                         prior_id=f"reg_{active_rid}_{cur_reg_label}_{cur_reg.summary_revision}",
                         timestamp_ns=anchor_obs.timestamp_ns,
-                        learned_ns=max(anchor_obs.timestamp_ns, int(seq) * 1_000_000_000),
+                        learned_ns=self._next_event_ns(seq),
                         observation_id=anchor_obs.observation_id,
                         submap_id=anchor_obs.submap_id,
                         prior_kind="room_hypothesis",
@@ -606,6 +626,7 @@ class HabitatWorldDaemon:
                         score=float(cur_reg.label_confidence),
                         rationale=str(cur_reg.detailed_description or "")[:200],
                         map_revision=self.memory.map_revision,
+                        pose_revision=0,
                         action_epoch=self.action_epoch,
                     )
                 )
@@ -688,6 +709,8 @@ class HabitatWorldDaemon:
         mode: str = "disambiguate",
     ) -> tuple[list[GroundedDetection], Path | None]:
         """Run agent-chosen open-vocabulary prompts with multi-label clustering & abstain gate."""
+        self.set_active_target(active_target)
+        self._clear_disambiguation()
         if (
             self.vision_client is None
             or not self.vision_has_seg
@@ -750,6 +773,8 @@ class HabitatWorldDaemon:
                 embed_image=False,
             )
 
+        request = self._vision_request
+        source_id = self.current_kf_id
         low_thr = 0.15 if mode == "disambiguate" else self.vision_score_threshold
         raw_dets = self.vision_client.segment_text(
             rgb,
@@ -765,10 +790,12 @@ class HabitatWorldDaemon:
             multilabel_cluster=(mode == "disambiguate"),
             abstain_threshold=self.vision_score_threshold,
         )
+        if self._vision_request != request or self.current_kf_id != source_id:
+            return grounded, None
         self.total_vision_dets += len(grounded)
         self._fuse_detections(
             grounded,
-            self.current_kf_id,
+            source_id,
             seq,
             min_score=self.vision_score_threshold,
         )
@@ -796,9 +823,10 @@ class HabitatWorldDaemon:
                 )
                 for g in grounded
             )
-            if matched_ok:
+            if matched_ok and mode == "disambiguate":
                 self.latest_disambiguated_ok = True
-                self.latest_disambiguated_kf = self.current_kf_id
+                self.latest_disambiguated_kf = source_id
+                self.latest_disambiguated_target = self._active_target
         return grounded, vis_path
 
     def deferred_scan_keyframes(

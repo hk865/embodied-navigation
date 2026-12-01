@@ -26,12 +26,14 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 ├── __init__.py          # 唯一门面：重导出核心、因果底账、混合存储、场景图与评测接口
 ├── core.py              # 点层、对象关联、修订/重投影、SE(3) 校验、快照与原子保存
 ├── causal_memory.py     # 不可变 observation_id 因果底账、SE(3) 不变过程链、推理先验与 16-bit 深度 PNG
-├── hybrid_store/        # 混合空间记忆子包（__init__ / types / planes / raycast_io / store，共 1,527 行）
+├── hybrid_store/        # 混合空间记忆子包
 │   ├── __init__.py      # 门面重导出 HybridSceneStore 及 5 类几何 dataclass
 │   ├── types.py         # 锚点坐标变换与 PlanarMeshPatch / DetailPointResidual / HybridObjectRecord / SupportSurfaceMeta / SkeletonEdge
 │   ├── planes.py        # 孔洞保留的平面四边网格分解与地板/天花板/墙体结构压片
-│   ├── raycast_io.py    # 世界三角汤 Möller–Trumbore 首交射线与 .npz/.json 磁盘序列化 mixin
+│   ├── contact.py       # 有限三角面距离、细节残差与支撑多边形相交
+│   ├── raycast_io.py    # 锚局部 BVH、双面射线首交与几何持久化
 │   └── store.py         # HybridSceneStore 构图、骨架接入、回环刚性重投影与统计
+├── occlusion_dataset.py # 观测局部点云、深度标定、候选可用时间和冻结位姿快照
 ├── occlusion_eval.py    # 离线因果遮挡重排对照（纯 Patch / 体素射线 / 深度重投影 / Mesh 首交）
 ├── scene_graph/         # 关键帧锚定 3D 场景图子包（models / topology / graph / __init__，共 1,810 行）
 │   ├── __init__.py      # 29 行：门面重导出 7 个公开符号
@@ -61,14 +63,24 @@ src/embodied_navigation/localization_mapping/semantic_mapping/
 | [__init__.py](__init__.py) | 唯一门面：重导出 `LayeredMap`、`Observation`、`PointMask`、`KeyframeSceneGraph`、`RgbIndexReport`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` 等。 | `from embodied_navigation.localization_mapping.semantic_mapping import KeyframeSceneGraph, ...` |
 | [core.py](core.py) | 点层与对象表：两个 frozen dataclass 与 `LayeredMap`；提供 `validate_rigid_pose` 校验有限刚体 SE(3) 矩阵。 | `Observation`、`PointMask`、`LayeredMap`、`read_snapshot`、`validate_rigid_pose` |
 | [causal_memory.py](causal_memory.py) | 唯一权威因果记忆底账：`ImmutableObservation`、`SubmapPoseRevision`、`EpisodicTrajectoryEdge`（SE(3) 刚体不变步间位移链）、`ReasoningPrior`、`AppearanceRecord`（仅按 `observation_id` 索引，严禁拼世界坐标）、`InstanceObservationLink`（迟到视觉仅归属源 `frame_id`）、严格前缀查询（零未来泄漏）及 16-bit 毫米压缩深度 PNG 编解码。 | `CausalMemoryLedger`、`ImmutableObservation`、`EpisodicTrajectoryEdge`、`ReasoningPrior`、`save_depth_16bit_png`、`load_depth_16bit_png`、`backproject_depth_16bit_to_points` |
-| [hybrid_store/](hybrid_store/__init__.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储子包（`types` / `planes` / `raycast_io` / `store` / `__init__`）：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，支持回环 O(1) 刚性重投影与向量化 Möller–Trumbore 首交查询。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
-| [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），按 ADR-0005 四项预注册门槛自动判定是否接入检索重排。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
+| [hybrid_store/](hybrid_store/__init__.py) | Mesh + 细部点云残差 + 支撑面/骨架混合存储子包：大面地板/墙体/天花板压缩为关键帧锚定 4 顶点平面 Mesh，前景物体构网并保留超容差残差点云，自动提取支撑平面与拓扑/运动学骨架边，回环复用各锚局部 BVH，更新受影响实体的位姿与支撑关系，以叶节点向量化 Möller–Trumbore 计算首交。 | `HybridSceneStore`、`PlanarMeshPatch`、`DetailPointResidual`、`HybridObjectRecord`、`SupportSurfaceMeta`、`SkeletonEdge` |
+| [occlusion_eval.py](occlusion_eval.py) | 离线遮挡重排对比基准（纯 CPU）：同因果前缀对比纯 Patch、3D 体素射线、历史深度重投影与局部 Mesh 首交（孔洞显式输出 `unknown`），分别报告四项数值门槛以及 ADR-0005 留出验收资格。 | `evaluate_occlusion_rerank_benchmark`、`check_adr0005_mesh_occlusion_gate`、`CausalVoxelRaycaster`、`check_occlusion_mesh_first_hit` |
 | [scene_graph/](scene_graph/__init__.py) | 关键帧锚定 3D 场景图子包（`models` / `topology` / `graph` / `__init__`）：按连续轨迹分段与局部纵坡 `\|dz/ds\|` 聚类楼层并做 Z 平移不变峰抑制（跨 epoch/时间断层不连楼梯）；用 `cKDTree` + 轨迹邻接/跨轨迹自由空间守卫与扇区视线检查分割房间；按瓶颈局部接触与轨迹穿越顺序建门洞（持久化 `bottleneck_anchor_ids`）；支持引用完整性校验、空间距离过滤查询与幂等/拓扑自愈重投影。 | `KeyframeSceneGraph`、`FloorNode`、`StairEdge`、`RoomNode`、`DoorwayEdge`、`ObjectNode` |
 | [hierarchical_memory/](hierarchical_memory/__init__.py) | 四层子地图检索、认知账本与 Zone 覆盖度子包（`types` / `retrieval` / `store` / `__init__`，共 `2,573` 行）：`L0` 全局拓扑 → `L1` 房间/Zone 摘要（默认 `zone_radius_m=3.2` 球距聚类，`close_views >= 2` 标为 `inspected_closeup`，否则 `glimpsed`）→ `L2` 物体与失败黑名单（`map_revision`、`stale`、`epistemic_status=tentative\|confirmed\|refuted`、默认 `fusion_radius_m=0.75` 内抑制 `refuted_labels` 同位置重建、认知改标将 `producer` 改为 `agent_relabeled`）→ `L3` 按需关键帧 RGB；提供 `Attempt & Failure Ledger` 候选过滤与 `verify_stop_claim` 几何/生产者门控（具体拦截范围由调用方传入 `excluded_producers`）。 | `HierarchicalMemoryStore`、`ZoneCoverageMeta`、`AttemptRecord`、`StopVerificationResult`、`update_object_belief`、`record_zone_observation`、`zone_coverage_summary` |
 | [object_mesh_memory.py](object_mesh_memory.py) | 纯 LiDAR Surface Nets 物体级 3D 网格与关键帧锚定空间记忆基线（L4 纯几何下界对照）。 | `build_object_mesh_memory` |
 | [backend_adapter.py](backend_adapter.py) | 后端桥接：逐扇区净空估计（无有效点云返回 `None` 未知）；`load_rgb_index_report` 容错解析；`build_scene_graph_from_map_dir` 调用 `MapStore.iter_keyframes_from_dir` 逐帧流式构图；`sync_backend_loop_update` 显式双图原子同步。 | `estimate_keyframe_clearance_m`、`estimate_keyframe_clearance_profile`、`load_rgb_index_report`、`load_rgb_index`、`build_scene_graph_from_map_dir`、`build_scene_graph_from_map_store`、`sync_backend_loop_update` |
 | [query.py](query.py) | 只读、确定性快照过滤：`select`/`context_text`（schema `observed_scene_map_query/v1`）。 | `select`、`context_text` |
 | [scheduler.py](scheduler.py) | 传感器时钟上的语义准入（周期/事件/epoch）。 | `SemanticScheduler.request/complete` |
+
+## 离线遮挡评测数据契约
+
+`PYTHONPATH=src python3 scripts/eval_mesh_occlusion_rerank.py --dataset "$RUN/dataset.json"` 读取 `embodied_navigation.occlusion_dataset.v2`。顶层 `scenes` 按场景 ID 索引，`samples` 列出查询。可运行样例见 [专项测试](../../../../tests/unit/test_occlusion_snapshot_eval.py)。
+
+- 场景声明 `split`（`held_out`、`development` 或 `smoke`）。每个 `observations` 条目保存采集与可用时刻、子图 ID、机身局部点和可选的配对深度。当前深度标定模型 `body_forward_axial_depth_m` 使用机身 +X 轴向米制深度、方形像素、水平视场角和相机高度。深度条目必须匹配观测 ID、采集时刻、标定 ID 和图像尺寸。
+- 每个 `pose_snapshots` 条目保存发布时间和该次发布的观测位姿。样本记录 `as_of_ns`、`pose_snapshot_id`、源视点、局部视点坐标与查询 ID。候选记录源观测、局部表面采样点、几何及特征的可用时刻。四种方法在截断后共享候选与坐标。旧世界坐标数据仍可做诊断，报告标记 `unverified_world_geometry`。
+- 一条射线的距离容差为基础容差加量程的 1%。有效射线覆盖至少二分之一、其中至少四分之三有提前首交时抑制候选。覆盖不足或结论混合时保留外观顺序。报告区分畅通视线与距离容差内的表面匹配。
+- `visible_top1` 以全部已评查询为分母，`conditional_visible_top1` 以初始候选含可见真值的查询为分母。`metrics_pass` 使用未舍入的指标。`eligible_for_enable` 还要求至少三个留出场景、120 个唯一有效查询–视点对、完整证据与有效分母。同一场景内按查询 ID 和视点观测 ID 去重，内容冲突会报错。
+- 查询延迟按前缀首次查询和复用查询分别统计。前缀构建耗时、进程峰值驻留内存和前缀几何数组峰值字节数分别报告。运行 `--smoke` 可验证同帧点云与深度的四法链路。
 
 ## 显式同步契约（`sync_backend_loop_update`）
 

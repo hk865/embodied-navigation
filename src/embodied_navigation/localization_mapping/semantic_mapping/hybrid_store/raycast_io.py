@@ -22,128 +22,141 @@ from .types import (
     PlanarMeshPatch,
     SkeletonEdge,
     SupportSurfaceMeta,
-    _to_world,
 )
 
 
+class _AnchorBVH:
+    """Median-split local AABBs with precomputed triangle edges in each leaf."""
+
+    def __init__(self, triangles, owners, order):
+        self.owners = owners
+        self.order = np.asarray(order)
+        self.a = triangles[:, 0].copy()
+        self.e1 = triangles[:, 1] - self.a
+        self.e2 = triangles[:, 2] - self.a
+        self.scale = np.linalg.norm(self.e1, axis=1) * np.linalg.norm(self.e2, axis=1)
+        lo, hi = triangles.min(axis=1), triangles.max(axis=1)
+        centers = (lo + hi) * 0.5
+        self.nodes = [None]
+        pending = [(0, np.arange(len(triangles)))]
+        while pending:
+            node, ids = pending.pop()
+            lower, upper = lo[ids].min(axis=0), hi[ids].max(axis=0)
+            children = ()
+            if len(ids) > 16:
+                axis = np.argmax(np.ptp(centers[ids], axis=0))
+                mid = len(ids) // 2
+                split = ids[np.argpartition(centers[ids, axis], mid)]
+                children = (len(self.nodes), len(self.nodes) + 1)
+                self.nodes.extend([None, None])
+                pending.extend(zip(children, (split[:mid], split[mid:])))
+                ids = None
+            self.nodes[node] = (lower.tolist(), upper.tolist(), children, ids)
+
+    def first_hit(self, origin, direction, lower_t, upper_t):
+        eps = 32 * np.finfo(float).eps
+        inv_dir = [1.0 / x if x else None for x in direction.tolist()]
+        o = origin.tolist()
+        pending = [0]
+        best = None
+        while pending:
+            lower, upper, children, ids = self.nodes[pending.pop()]
+            near, far = lower_t, upper_t
+            for i, inv in enumerate(inv_dir):
+                if inv is None:
+                    if o[i] < lower[i] or o[i] > upper[i]:
+                        break
+                else:
+                    t0, t1 = (lower[i] - o[i]) * inv, (upper[i] - o[i]) * inv
+                    near, far = max(near, min(t0, t1)), min(far, max(t0, t1))
+                    if near > far:
+                        break
+            else:
+                if children:
+                    pending.extend(children)
+                    continue
+                h = np.cross(direction, self.e2[ids])
+                det = np.einsum("ij,ij->i", self.e1[ids], h)
+                ok = np.abs(det) > eps * self.scale[ids]
+                divisor = np.where(ok, det, 1.0)
+                s = origin - self.a[ids]
+                q = np.cross(s, self.e1[ids])
+                u = np.einsum("ij,ij->i", s, h) / divisor
+                v = (q @ direction) / divisor
+                t = np.einsum("ij,ij->i", self.e2[ids], q) / divisor
+                hits = np.flatnonzero(ok & (u >= -eps) & (v >= -eps) & (u + v <= 1 + eps)
+                                      & (t >= lower_t) & (t <= upper_t))
+                if len(hits):
+                    i = min(hits, key=lambda j: (t[j], self.order[ids[j]]))
+                    candidate = (float(t[i]), self.order[ids[i]], self.owners[ids[i]])
+                    if best is None or candidate < best:
+                        best = candidate
+                        upper_t = best[0]
+        return best
+
+
 class _HybridStoreRaycastIOMixin:
-    """Mixin providing cached world triangle-soup raycasting and save/load serialization."""
+    """Query rigid local geometry and serialize its anchor bindings."""
 
-    def _build_world_triangle_soup(
-        self,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[str, str]]]:
-        if self._tri_cache is not None and self._tri_cache_rev == self.pose_revision:
-            return self._tri_cache
-
-        v0_list: list[np.ndarray] = []
-        v1_list: list[np.ndarray] = []
-        v2_list: list[np.ndarray] = []
-        owners: list[tuple[str, str]] = []
-
+    def _build_anchor_indices(self):
+        groups = {}
+        sequence = 0
+        def add(anchor, vertices, faces, owner):
+            nonlocal sequence
+            if len(faces):
+                triangles, owners, order = groups.setdefault(anchor, ([], [], []))
+                triangles.append(vertices[faces])
+                owners.extend([owner] * len(faces))
+                order.extend(range(sequence, sequence + len(faces)))
+                sequence += len(faces)
         for patch in self.planar_patches:
-            T_wa = self.anchor_poses_world.get(patch.anchor_observation_id)
-            if T_wa is None or len(patch.faces) == 0:
-                continue
-            vw = _to_world(patch.vertices_anchor, T_wa)
-            f = patch.faces
-            v0_list.append(vw[f[:, 0]])
-            v1_list.append(vw[f[:, 1]])
-            v2_list.append(vw[f[:, 2]])
-            owners.extend([(patch.plane_id, f"plane_{patch.plane_kind}")] * len(f))
-
+            add(patch.anchor_observation_id, patch.vertices_anchor, patch.faces,
+                (patch.plane_id, f"plane_{patch.plane_kind}"))
         for obj in self.objects:
-            T_wa = self.anchor_poses_world.get(obj.anchor_observation_id)
-            if T_wa is None or len(obj.mesh_faces) == 0:
-                continue
-            vw = _to_world(obj.mesh_vertices_anchor, T_wa)
-            f = obj.mesh_faces
-            v0_list.append(vw[f[:, 0]])
-            v1_list.append(vw[f[:, 1]])
-            v2_list.append(vw[f[:, 2]])
-            owners.extend([(obj.object_id, "object_mesh")] * len(f))
-
-        if not v0_list:
-            empty = np.empty((0, 3), dtype=np.float64)
-            self._tri_cache = (empty, empty, empty, [])
-        else:
-            self._tri_cache = (
-                np.vstack(v0_list),
-                np.vstack(v1_list),
-                np.vstack(v2_list),
-                owners,
-            )
-        self._tri_cache_rev = self.pose_revision
-        return self._tri_cache
+            add(obj.anchor_observation_id, obj.mesh_vertices_anchor, obj.mesh_faces,
+                (obj.object_id, "object_mesh"))
+        return {key: _AnchorBVH(np.concatenate(triangles), owners, order)
+                for key, (triangles, owners, order) in groups.items()}
 
     def raycast_first_hit(
-        self,
-        origin_world: Sequence[float],
-        direction_world: Sequence[float],
-        *,
-        max_range_m: float = 12.0,
-        min_range_m: float = 0.05,
+        self, origin_world: Sequence[float], direction_world: Sequence[float], *,
+        max_range_m: float = 12.0, min_range_m: float = 0.05,
     ) -> dict[str, Any] | None:
-        """Vectorized Moller-Trumbore ray-triangle first-hit query over hybrid meshes."""
-        orig = np.asarray(origin_world, dtype=np.float64).reshape(3)
-        d = np.asarray(direction_world, dtype=np.float64).reshape(3)
-        d_norm = float(np.linalg.norm(d))
-        if d_norm <= 1e-12:
+        """Find the closest double-sided triangle in metric ray range."""
+        origin = np.asarray(origin_world, dtype=float).reshape(3)
+        direction = np.asarray(direction_world, dtype=float).reshape(3)
+        if not (np.isfinite(origin).all() and np.isfinite(direction).all()):
+            raise ValueError("ray origin and direction must be finite")
+        if not (0 <= min_range_m <= max_range_m and math.isfinite(min_range_m)):
+            raise ValueError("invalid ray range")
+        scale = np.max(np.abs(direction))
+        if not scale:
             raise ValueError("direction_world must be non-zero")
-        d = d / d_norm
-
-        v0, v1, v2, owners = self._build_world_triangle_soup()
-        if len(v0) == 0:
+        direction = direction / scale
+        direction /= np.linalg.norm(direction)
+        with self._lock:
+            if self._anchor_indices is None:
+                self._anchor_indices = self._build_anchor_indices()
+            poses = self.anchor_poses_world
+        best = None
+        for anchor, tree in self._anchor_indices.items():
+            pose = poses[anchor]
+            rotation = pose[:3, :3]
+            hit = tree.first_hit((origin - pose[:3, 3]) @ rotation, direction @ rotation,
+                                 min_range_m, best[0] if best else max_range_m)
+            if hit is not None and (best is None or hit < best):
+                best = hit
+        if best is None:
             return None
-
-        e1 = v1 - v0
-        e2 = v2 - v0
-        h = np.cross(d[None, :], e2)
-        a = np.einsum("ij,ij->i", e1, h)
-        valid = np.abs(a) > 1e-8
-        if not np.any(valid):
-            return None
-
-        idx = np.where(valid)[0]
-        f = 1.0 / a[idx]
-        s = orig[None, :] - v0[idx]
-        u = f * np.einsum("ij,ij->i", s, h[idx])
-        keep_u = (u >= 0.0) & (u <= 1.0)
-        if not np.any(keep_u):
-            return None
-
-        idx = idx[keep_u]
-        f = f[keep_u]
-        s = s[keep_u]
-        u = u[keep_u]
-        q = np.cross(s, e1[idx])
-        v = f * (q @ d)
-        keep_v = (v >= 0.0) & ((u + v) <= 1.0)
-        if not np.any(keep_v):
-            return None
-
-        idx = idx[keep_v]
-        f = f[keep_v]
-        q = q[keep_v]
-        t = f * np.einsum("ij,ij->i", e2[idx], q)
-        keep_t = (t >= float(min_range_m)) & (t <= float(max_range_m))
-        if not np.any(keep_t):
-            return None
-
-        idx = idx[keep_t]
-        t = t[keep_t]
-        best_pos = int(np.argmin(t))
-        hit_t = float(t[best_pos])
-        ent_id, ent_kind = owners[int(idx[best_pos])]
-        hit_xyz = orig + hit_t * d
-        return {
-            "distance_m": hit_t,
-            "entity_id": ent_id,
-            "entity_kind": ent_kind,
-            "hit_world_xyz": [float(hit_xyz[0]), float(hit_xyz[1]), float(hit_xyz[2])],
-        }
-
+        distance, _, (entity, kind) = best
+        return {"distance_m": distance, "entity_id": entity, "entity_kind": kind,
+                "hit_world_xyz": (origin + distance * direction).tolist()}
 
     def save(self, directory: str | Path) -> Path:
+        with self._lock:
+            return self._save_snapshot(directory)
+
+    def _save_snapshot(self, directory: str | Path) -> Path:
         out_dir = Path(directory)
         out_dir.mkdir(parents=True, exist_ok=True)
         arrays: dict[str, np.ndarray] = {}
@@ -165,6 +178,7 @@ class _HybridStoreRaycastIOMixin:
                     "center_world_xyz": list(p.center_world_xyz),
                     "area_m2": p.area_m2,
                     "source_point_count": p.source_point_count,
+                    "source_observation_ids": list(p.source_observation_ids),
                     "residual_rms_m": p.residual_rms_m,
                     "pose_revision": p.pose_revision,
                     "v_key": v_key,
@@ -197,6 +211,7 @@ class _HybridStoreRaycastIOMixin:
                     "pose_revision": o.pose_revision,
                     "semantic_label": o.semantic_label,
                     "observation_ids": list(o.observation_ids),
+                    "bottom_polygon_anchor": o.bottom_polygon_anchor,
                     "v_key": v_key,
                     "f_key": f_key,
                     "c_key": c_key,
@@ -239,6 +254,9 @@ class _HybridStoreRaycastIOMixin:
             "geometry_file": geom_filename,
             "pose_revision": self.pose_revision,
             "raw_points_count": self.raw_points_count,
+            "geometry_file_bytes": geom_path.stat().st_size,
+            "resolved_revisions": self.resolved_revisions,
+            "anchor_submaps": self.anchor_submaps,
             "anchor_poses_world": {k: v.tolist() for k, v in self.anchor_poses_world.items()},
             "planar_patches": planes_meta,
             "objects": objects_meta,
@@ -274,6 +292,7 @@ class _HybridStoreRaycastIOMixin:
                     center_world_xyz=tuple(m["center_world_xyz"]),
                     area_m2=float(m["area_m2"]),
                     source_point_count=int(m["source_point_count"]),
+                    source_observation_ids=tuple(m.get("source_observation_ids", (m["anchor_observation_id"],))),
                     residual_rms_m=float(m["residual_rms_m"]),
                     pose_revision=int(m["pose_revision"]),
                 )
@@ -308,6 +327,7 @@ class _HybridStoreRaycastIOMixin:
                     pose_revision=int(m["pose_revision"]),
                     semantic_label=m.get("semantic_label"),
                     observation_ids=tuple(m.get("observation_ids", ())),
+                    bottom_polygon_anchor=tuple(map(tuple, m.get("bottom_polygon_anchor", ()))),
                 )
                 for m in manifest.get("objects", [])
             ]
@@ -357,6 +377,7 @@ class _HybridStoreRaycastIOMixin:
                         ),
                     )
                 ),
+                contact_polygon_anchor=tuple(map(tuple, s.get("contact_polygon_anchor", ()))),
                 traversable=bool(s.get("traversable", False)),
                 supported_object_ids=tuple(s.get("supported_object_ids", ())),
                 pose_revision=int(s.get("pose_revision", 0)),
@@ -376,6 +397,8 @@ class _HybridStoreRaycastIOMixin:
                 joint_axis_anchor=tuple(e.get("joint_axis_anchor", (0.0, 0.0, 1.0))),
                 joint_limits=tuple(e.get("joint_limits", (0.0, 0.0))),
                 clearance_m=e.get("clearance_m"),
+                end_anchor_xyz=tuple(e["end_anchor_xyz"]) if e.get("end_anchor_xyz") is not None else None,
+                end_anchor_observation_id=e.get("end_anchor_observation_id"),
             )
             for e in manifest.get("skeleton_edges", [])
         ]
@@ -390,6 +413,9 @@ class _HybridStoreRaycastIOMixin:
             support_surfaces=surfaces,
             skeleton_edges=edges,
             anchor_poses_world=poses,
+            resolved_revisions=manifest.get("resolved_revisions"),
+            anchor_submaps=manifest.get("anchor_submaps", {
+                e.anchor_observation_id: e.submap_id for e in [*planes, *objs, *residuals]}),
             pose_revision=int(manifest.get("pose_revision", 0)),
             raw_points_count=int(manifest.get("raw_points_count", 0)),
         )
