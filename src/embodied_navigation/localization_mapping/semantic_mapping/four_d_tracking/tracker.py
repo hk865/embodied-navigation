@@ -52,6 +52,7 @@ class FourDObjectTracker:
         ledger: CausalMemoryLedger | None = None,
         config: FourDTrackingConfig | None = None,
     ) -> None:
+        self._owns_default_ledger = ledger is None
         self.ledger = ledger if ledger is not None else CausalMemoryLedger()
         self.config = config or FourDTrackingConfig()
         self._entries: list[FourDStateEntry] = []
@@ -105,6 +106,14 @@ class FourDObjectTracker:
         frame_id: str,
         submap_id: str,
     ) -> None:
+        if self._owns_default_ledger and submap_id not in self.ledger._submap_revisions:
+            self.ledger.publish_submap_pose(
+                submap_id,
+                0,
+                np.eye(4, dtype=np.float64),
+                published_ns=0,
+                source="standalone_default",
+            )
         if obs_id in self.ledger._observations:
             return
         self.ledger.record_observation(
