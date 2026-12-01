@@ -1,10 +1,9 @@
-"""Fast stdlib-only async LLM/VLM sentinel client for embodied navigation.
+"""仅依赖标准库的具身导航高速异步 LLM/VLM 哨兵客户端。
 
-Provides OpenAI-compatible chat-completion transport for text-only reasoning
-(e.g. DeepSeek) and multimodal RGB + visual-map evaluation (e.g. Qwen3.8-Flash
-or local SGLang/vLLM servers), backed by SSE early-stop streaming, monotonic
-deadline enforcement, abortable connections, a single-worker latest-wins mailbox,
-and fail-open parsing so inference hiccups never stall System 0 control.
+提供兼容 OpenAI 的 chat-completion 传输，支持纯文本推理（如 DeepSeek）及多模态
+RGB + 局部视图评估（如 Qwen3.8-Flash 或本地 SGLang/vLLM 服务），底层基于 SSE
+早停流式读取、单调时钟截止时间控制、可中止连接、单工作线程最新覆盖邮箱，以及
+fail-open 解析，确保推理抖动绝不阻塞 System 0 控制。
 """
 
 from __future__ import annotations
@@ -41,7 +40,7 @@ from embodied_navigation.common.llm_config import (
     validate_image_path,
 )
 
-# Preserve backward-compatible private module attributes without cross-package _ imports.
+# 保留向后兼容的私有模块属性，避免跨包导入下划线私有符号。
 _detect_image_mime = detect_image_mime
 _encode_image_part = encode_image_part
 _finite_float = finite_float
@@ -73,7 +72,7 @@ _SYSTEM_PROMPT = (
 
 @dataclass(frozen=True)
 class SentinelVerdict:
-    """Structured sentinel decision with latency, frame/epoch identity and fail-open flag."""
+    """包含耗时、帧/epoch 标识及 fail-open 标记的结构化哨兵决策。"""
 
     act: str
     target_id: str | None = None
@@ -85,7 +84,7 @@ class SentinelVerdict:
 
 
 class ActiveSlamSpinTracker:
-    """Deduplicate active-SLAM spin recommendations across repeated status polls."""
+    """在重复状态轮询中对主动 SLAM 旋转建议进行去重。"""
 
     def __init__(
         self,
@@ -215,7 +214,7 @@ def active_slam_health(
     spin_tracker: ActiveSlamSpinTracker | None = None,
     now_s: float | None = None,
 ) -> dict[str, Any]:
-    """Summarize backend loop freshness and distinguish unknown/prior/healthy/needs_active_loop."""
+    """汇总后端回环新鲜度并区分 unknown/prior/healthy/needs_active_loop 状态。"""
     max_travel = _finite_float(max_travel_since_loop_m, "max_travel_since_loop_m")
     max_age = _finite_float(max_loop_age_s, "max_loop_age_s")
     if max_travel <= 0.0:
@@ -424,7 +423,7 @@ def build_visual_first_messages(
     supports_vision: bool = True,
     allowed_image_roots: Iterable[str | Path] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build an ultra-compact OpenAI-compatible sentinel prompt with optional dual images."""
+    """构造支持可选双图的超精简 OpenAI 兼容哨兵提示词。"""
     obs = observation_summary if isinstance(observation_summary, dict) else {}
     pose = obs.get("pose") if isinstance(obs.get("pose"), dict) else {}
     waypoints = obs.get("waypoints") if isinstance(obs.get("waypoints"), dict) else {}
@@ -538,7 +537,7 @@ def parse_sentinel_verdict(
     frame_seq: int | None = None,
     action_epoch: int | None = None,
 ) -> SentinelVerdict:
-    """Parse JSON verdict from model output, failing open to CONT on malformed or invalid target."""
+    """从模型输出解析 JSON 裁决；若格式错误或目标无效则 fail-open 回退为 CONT。"""
     latency = float(latency_ms) if math.isfinite(float(latency_ms)) else 0.0
     if not isinstance(raw_text, str) or not raw_text.strip():
         return SentinelVerdict(
@@ -670,7 +669,7 @@ def _extract_sse_delta_content(chunk_json: dict[str, Any]) -> str:
 
 
 class _RequestCancelToken:
-    """Thread-safe abort handle that shuts down an in-flight HTTP socket immediately."""
+    """线程安全的中止句柄，用于立即关闭正在进行的 HTTP socket。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -705,15 +704,15 @@ class _RequestCancelToken:
 
 
 class _DeadlineExceededError(TimeoutError):
-    """Raised when the monotonic end-to-end request deadline elapses."""
+    """当单调时钟端到端请求截止时间耗尽时抛出。"""
 
 
 class _RequestCancelledError(RuntimeError):
-    """Raised when an active request is aborted by shutdown or cancellation."""
+    """当活跃请求因关闭或取消而中止时抛出。"""
 
 
 class FastSentinelClient:
-    """OpenAI-compatible HTTP client for low-latency embodied sentinel decisions."""
+    """用于低延迟具身哨兵决策的 OpenAI 兼容 HTTP 客户端。"""
 
     def __init__(
         self,
@@ -776,7 +775,7 @@ class FastSentinelClient:
         }
 
     def build_request_body(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Build the OpenAI-compatible /chat/completions JSON request payload."""
+        """构造 OpenAI 兼容的 /chat/completions JSON 请求载荷。"""
         body: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
@@ -913,7 +912,7 @@ class FastSentinelClient:
         deadline_monotonic: float | None = None,
         cancel_token: _RequestCancelToken | None = None,
     ) -> SentinelVerdict:
-        """Send pre-built messages to /chat/completions; fails open to CONT on error."""
+        """将预构造的消息发送至 /chat/completions；出错时 fail-open 回退为 CONT。"""
         self._record_modalities_from_messages(messages)
         body = json.dumps(
             self.build_request_body(messages), allow_nan=False
@@ -1042,7 +1041,7 @@ class FastSentinelClient:
         deadline_monotonic: float | None = None,
         cancel_token: _RequestCancelToken | None = None,
     ) -> SentinelVerdict:
-        """Build a visual-first prompt respecting provider vision support and evaluate."""
+        """根据提供方的视觉支持能力构造视觉优先提示词并执行评估。"""
         candidate_list = list(candidates) if candidates is not None else None
         candidate_ids = (
             _candidate_ids_from(candidate_list) if candidate_list is not None else None
@@ -1090,7 +1089,7 @@ class _QueuedDecisionJob:
 
 
 class AsyncDecisionRunner:
-    """Single-worker background thread with a 1-slot latest-wins mailbox."""
+    """带单槽最新覆盖（latest-wins）邮箱的单工作后台线程。"""
 
     def __init__(
         self,
@@ -1291,7 +1290,7 @@ class AsyncDecisionRunner:
         candidate_ids: Iterable[str] | None = None,
         capture_time_s: float | None = None,
     ) -> bool:
-        """Overwrite the 1-slot mailbox with the newest frame/epoch payload without blocking."""
+        """以非阻塞方式用最新的帧/epoch 载荷覆盖单槽邮箱。"""
         resolved_candidates: tuple[str, ...] | None = None
         if candidate_ids is not None:
             resolved_candidates = tuple(
@@ -1348,7 +1347,7 @@ class AsyncDecisionRunner:
                 self._latest_submitted_frame_seq, resolved_seq
             )
             if self._stale_policy == "latest_submitted":
-                # Never expose a stale verdict once a newer frame or epoch is submitted.
+                # 一旦提交了更新的帧或 epoch，绝不暴露旧的裁决结果。
                 self._latest_verdict = None
                 self._latest_verdict_capture_time_s = None
             elif (
@@ -1374,7 +1373,7 @@ class AsyncDecisionRunner:
             return True
 
     def poll_latest(self, *, now_s: float | None = None) -> SentinelVerdict | None:
-        """Consume and return the latest fresh completed verdict without blocking, or None."""
+        """以非阻塞方式消费并返回最新且未过期的已完成裁决，无则返回 None。"""
         check_now = (
             _finite_float(now_s, "now_s")
             if now_s is not None
@@ -1424,7 +1423,7 @@ class AsyncDecisionRunner:
             return verdict
 
     def stats(self) -> dict[str, Any]:
-        """Return latency percentiles and call/timeout/drop counters."""
+        """返回延迟分位数及调用/超时/丢弃计数器。"""
         with self._lock:
             sorted_lat = sorted(self._latencies_ms)
             result: dict[str, Any] = {
@@ -1479,7 +1478,7 @@ class AsyncDecisionRunner:
         return self.stats()["p95_ms"]
 
     def shutdown(self, timeout_s: float = 2.0) -> bool:
-        """Abort any in-flight request, stop the worker, and report whether it exited."""
+        """中止所有在途请求、停止工作线程并报告其是否已退出。"""
         with self._cond:
             self._closed = True
             self._pending_slot = _EMPTY

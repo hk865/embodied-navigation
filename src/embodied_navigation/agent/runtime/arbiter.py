@@ -1,4 +1,4 @@
-"""Slim event-driven task arbiter and lightweight cross-mainline contracts (ADR-0005)."""
+"""精简的事件驱动任务仲裁器与轻量跨主线契约（ADR-0005）。"""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def _optional_vec3(values: Sequence[Any] | None, name: str) -> tuple[float, floa
 
 @dataclass(frozen=True)
 class DynamicOccupancy:
-    """Mainline 3 -> SCAN / Mainline 1 dynamic track occupancy contract."""
+    """Mainline 3 -> SCAN / Mainline 1 动态轨迹占用契约。"""
 
     track_id: str
     frame_id: str = "map"
@@ -156,7 +156,7 @@ class DynamicOccupancy:
 
 @dataclass(frozen=True)
 class LocalizationHealth:
-    """Mainline 3 -> Mainline 1 localization degradation and loop revision summary."""
+    """Mainline 3 -> Mainline 1 定位退化与回环修正摘要。"""
 
     status: str = "unknown"
     degradation_type: str = "none"
@@ -267,7 +267,7 @@ class LocalizationHealth:
 
 @dataclass(frozen=True)
 class SceneDelta:
-    """Mainline 2 / 4D -> Mainline 1 incremental semantic memory delta."""
+    """Mainline 2 / 4D -> Mainline 1 增量语义记忆变更量。"""
 
     kind: str
     observation_id: str
@@ -330,7 +330,7 @@ class SceneDelta:
 
 @dataclass(frozen=True)
 class TaskEvent:
-    """Mainline 1 -> Planning / Execution task intervention contract."""
+    """Mainline 1 -> 规划/执行层任务干预契约。"""
 
     run_id: str
     action_epoch: int
@@ -376,7 +376,7 @@ class TaskEvent:
 
 @dataclass(frozen=True)
 class ActiveTaskSegment:
-    """Current active task and waypoint segment state consumed by the arbiter."""
+    """供仲裁器消费的当前激活任务与航点段状态。"""
 
     run_id: str
     action_epoch: int
@@ -397,7 +397,7 @@ class ActiveTaskSegment:
 
 @dataclass(frozen=True)
 class ArbiterDecision:
-    """Structured decision emitted by EventDrivenTaskArbiter."""
+    """由 EventDrivenTaskArbiter 输出的结构化决策。"""
 
     task_event: TaskEvent
     should_fork: bool = False
@@ -428,13 +428,12 @@ def _point_to_segment_dist_2d(
 
 
 class EventDrivenTaskArbiter:
-    """Slim ADR-0005 event-driven arbiter replacing continuous 2-3 Hz fork polling.
+    """精简的 ADR-0005 事件驱动仲裁器，用于替代 2-3 Hz 持续 fork 轮询。
 
-    Consumes Mainline 3 (`DynamicOccupancy`, `LocalizationHealth`) and Mainline 2
-    (`SceneDelta`) events silently against the active task segment. Triggers a single
-    deduplicated lightweight fork only on approaching junctions or semantic ambiguity.
-    All mid-run replanning interrupts emit recoverable `cancel` or `preempt` (never
-    run-terminating `stop`).
+    针对当前激活任务段静默消费 Mainline 3（`DynamicOccupancy`、`LocalizationHealth`）与
+    Mainline 2（`SceneDelta`）事件。仅在接近路口或存在语义歧义时触发一次去重的轻量
+    fork。所有运行期重规划中断均发出可恢复的 `cancel` 或 `preempt`（绝不发出终止运行的
+    `stop`）。
     """
 
     def __init__(
@@ -518,7 +517,7 @@ class EventDrivenTaskArbiter:
     ) -> tuple[str, tuple[float, float, float]] | None:
         seg_frame = segment.frame_id.strip()
         if any(tr.frame_id.strip() != seg_frame for tr in blocked_tracks):
-            # Never auto-preempt across mismatched coordinate frames; fall back to cancel.
+            # 禁止跨越不匹配的坐标系自动抢占；退回 cancel。
             return None
         default_z = segment.robot_xyz_m[2] if segment.robot_xyz_m is not None else 0.0
         for cand in segment.available_candidates:
@@ -689,8 +688,8 @@ class EventDrivenTaskArbiter:
                 source_frame_seq=verdict.frame_seq,
             )
 
-        # STOP or CANCEL from a mid-run fork always translates to recoverable cancel,
-        # while honoring the safe-brake suppression gate aligned to submission frame_seq.
+        # 来自运行期 fork 的 STOP 或 CANCEL 一律转换为可恢复的 cancel，
+        # 同时遵守与提交时 frame_seq 对齐的安全制动抑制门。
         v_phase, v_tc_safe = (
             submitted_state
             if submitted_state is not None
@@ -746,7 +745,7 @@ class EventDrivenTaskArbiter:
         now_s: float | None = None,
         fork_capture_time_s: float | None = None,
     ) -> ArbiterDecision:
-        """Evaluate upstream events and decide continue/cancel/preempt/yaw/wake/on-demand-fork."""
+        """评估上游事件并决策 continue/cancel/preempt/yaw/wake 或按需 fork。"""
         cur_now = float(now_s) if now_s is not None else time.monotonic()
         self._metrics["evaluations"] += 1
 
@@ -757,7 +756,7 @@ class EventDrivenTaskArbiter:
 
         fork_decision = self._consume_pending_fork(segment, cur_now)
 
-        # 1) LocalizationHealth from Mainline 3 (always checked before any Fork PREEMPT/yaw)
+        # 1) 来自 Mainline 3 的 LocalizationHealth（总是在任何 Fork PREEMPT/yaw 之前检查）
         if localization_health is not None:
             if localization_health.status in ("degraded_vio", "degraded_lidar"):
                 self._metrics["health_interventions"] += 1
@@ -810,7 +809,7 @@ class EventDrivenTaskArbiter:
                         record_in_main_context=False,
                     )
 
-        # 2) DynamicOccupancy from Mainline 3 (no independent geometric hazard small model)
+        # 2) 来自 Mainline 3 的 DynamicOccupancy（不使用独立的几何障碍小模型）
         fresh_blocks: list[DynamicOccupancy] = []
         seg_frame = segment.frame_id.strip()
         for occ in dynamic_occupancies:
@@ -818,8 +817,8 @@ class EventDrivenTaskArbiter:
                 continue
             if occ.occupancy == "free":
                 continue
-            # First-frame unknown foreground is NOT blindly cleared, and only interrupts
-            # if it explicitly blocks the corridor within dynamic_block_distance_m.
+            # 首帧未知前景不会盲目清空，仅当其在 dynamic_block_distance_m
+            # 内明确阻塞通道时才触发中断。
             dist = occ.min_distance_m
             if dist is None:
                 occ_frame = occ.frame_id.strip()
@@ -868,7 +867,7 @@ class EventDrivenTaskArbiter:
                 ),
             )
 
-        # 3) SceneDelta from Mainline 2 / 4D
+        # 3) 来自 Mainline 2 / 4D 的 SceneDelta
         delta_ambiguous = False
         delta_junction = False
         fork_obs_id: str | None = None
@@ -878,7 +877,7 @@ class EventDrivenTaskArbiter:
         for delta in scene_deltas:
             if not delta.is_valid(cur_now, min_pose_revision=segment.active_pose_revision):
                 continue
-            # Per ADR-0005: not_visible NEVER negates an active target or cancels navigation.
+            # 依据 ADR-0005：not_visible 绝不否定当前激活目标或取消导航。
             if delta.evidence_status == "not_visible":
                 continue
 
@@ -959,11 +958,11 @@ class EventDrivenTaskArbiter:
                 fork_context_key = f"place:{delta.region_id or delta.observation_id}"
                 fork_reason = f"junction_or_place:{delta.kind}"
 
-        # Safety gates & hard SceneDeltas passed; now apply any non-continue Fork verdict.
+        # 安全门与硬性 SceneDelta 均已通过；现在应用所有非 continue 的 Fork 裁决。
         if fork_decision is not None and fork_decision.task_event.action != "continue":
             return fork_decision
 
-        # 4) On-demand lightweight Fork ONLY near junctions or on semantic ambiguity
+        # 4) 仅在靠近路口或存在语义歧义时按需触发轻量 Fork
         need_fork = bool(segment.near_junction or segment.semantic_ambiguity or delta_junction or delta_ambiguous)
         if need_fork:
             resolved_key = (
@@ -1031,7 +1030,7 @@ class EventDrivenTaskArbiter:
                     observation_id=fork_obs_id,
                 )
 
-        # Silent continue (no LLM calls, no context writes)
+        # 静默 continue（不调用 LLM，不写入上下文）
         if fork_decision is not None:
             return fork_decision
         return self._make_decision(

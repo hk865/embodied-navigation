@@ -1,4 +1,4 @@
-"""Operator-side closed-loop coordinator tying async LLM/VLM sentinel to mailbox actions."""
+"""将异步 LLM/VLM 哨兵与邮箱动作衔接的调度端闭环协调器。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from embodied_navigation.planning.exploration import waypoint_mailbox
 
 
 class SentinelCoordinator:
-    """Bridge observations, active-SLAM health, async sentinel verdicts, and mailbox actions."""
+    """桥接观测状态、主动 SLAM 健康度、异步哨兵裁决与邮箱动作。"""
 
     def __init__(
         self,
@@ -112,7 +112,7 @@ class SentinelCoordinator:
         now_s: float | None = None,
         capture_time_s: float | None = None,
     ) -> dict[str, Any]:
-        """Build/submit one observation frame to the async sentinel runner."""
+        """构造并向异步哨兵执行器提交一帧观测数据。"""
         obs = (
             observation
             if observation is not None
@@ -225,7 +225,7 @@ class SentinelCoordinator:
         wait_timeout_s: float | None = None,
         expected_active_seq: int | None = None,
     ) -> dict[str, Any] | None:
-        """Consume latest fresh sentinel verdict and submit any preemptive mailbox action."""
+        """消费最新的有效哨兵裁决，并提交对应的抢占式邮箱动作。"""
         verdict: SentinelVerdict | None = self.runner.poll_latest()
         if verdict is None:
             return None

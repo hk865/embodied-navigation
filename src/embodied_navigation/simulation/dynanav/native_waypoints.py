@@ -1,10 +1,9 @@
-"""Live-SLAM mailbox adapter for the existing RoboGauge RouteTracker.
+"""用于现有 RoboGauge RouteTracker 的实时 SLAM 邮箱适配器。
 
-DSH supplies goals, not velocity commands. No map, truth pose, perception proof,
-operator heartbeat or request TTL participates in this adapter. RouteTracker
-retains its original control law and physical arrival/stall bounds. A completed
-or failed single goal returns to zero-command idle; stop requests normal
-terminal parking and the run's finite motion budget remains terminal.
+DSH 提供目标航点而非速度指令；地图、真值位姿、感知证明、操作员心跳或请求 TTL
+均不参与本适配器。RouteTracker 保留原有的控制律以及物理到达与卡滞边界。单个目标
+完成或失败后均回到零速度空闲态；stop 请求正常的终端停车，且运行的有限运动预算
+仍保持终止语义。
 """
 from collections import deque
 import json
@@ -44,7 +43,7 @@ def _number(value, name, *, positive=False, nonnegative=False):
 
 
 class NativeWaypointTracker:
-    """Adapt measured odometry and goto/cancel/stop files to native tracking."""
+    """将实测里程计及 goto/cancel/stop 文件接口适配到原生跟踪器。"""
 
     controller_name = "native_route"
 
@@ -80,7 +79,7 @@ class NativeWaypointTracker:
             stop_on_stall=experiment.get("stop_on_stall", True),
             capture_remaining_m=experiment.get("interactive_capture_remaining_m", .20),
             capture_distance_m=experiment.get("interactive_capture_distance_m", .30))
-        # Validate the native constructor's capture parameters before accepting work.
+        # 在接收任务前校验原生构造函数的捕获参数。
         RouteTracker([[1., 0., 0.]], [0., 0.], **self._route_kwargs)
         self.tracker = None
         self.active_waypoint = None
@@ -140,7 +139,7 @@ class NativeWaypointTracker:
         return self._events + (self.tracker.events if self.tracker else [])
 
     def observe_native_guards(self, **values):
-        """Capture owns physical guards; native truth never enters navigation."""
+        """物理安全护栏由采集层持有；原生真值绝不进入导航链路。"""
 
     def invalidate_measurement(self):
         if self.tracker:
@@ -160,7 +159,7 @@ class NativeWaypointTracker:
         return row
 
     def _fail_waypoint(self, reason, evidence):
-        """End this goal, not the live sensing/SLAM session or the next choice."""
+        """仅结束当前目标，不终止实时传感/SLAM 会话或后续选择。"""
         failed = self.active_waypoint
         self._events.extend(self.tracker.events)
         self._last_waypoint_failure = self._receipt(
@@ -170,8 +169,8 @@ class NativeWaypointTracker:
             position_xyz_m=evidence["aligned_position_xyz_m"],
             command=[0., 0., 0.], run_continues=True)
         self._failed += 1
-        # Already queued choices must not resume motion behind the model's
-        # back after this failure. Each receives its own closing feedback.
+        # 此次失败后，已排队的选择不得在模型不知情的情况下恢复运动，
+        # 每个排队项都会收到各自独立的关闭回执。
         while self._pending:
             self._receipt("waypoint_dropped", **self._pending.popleft(),
                           reason="preceding_waypoint_failed", failed_seq=failed["seq"])
@@ -180,7 +179,7 @@ class NativeWaypointTracker:
         return self._finish("idle", "waypoint_failed", evidence)
 
     def _fail_run(self, reason, evidence):
-        """Keep the original finite session deadline a global terminal event."""
+        """将原有的有限会话截止时间保持为全局终止事件。"""
         self._close_yaw("yaw_failed", reason=reason, evidence=evidence)
         self._failure = reason
         self._receipt("terminal", reason=reason,
@@ -190,7 +189,7 @@ class NativeWaypointTracker:
         return self._finish("terminal", reason, evidence)
 
     def _drain_inbox(self, now_wall=None):
-        """Consume ordered per-sequence inbox entries before falling back to request.json."""
+        """在回退到 request.json 之前，按序号顺序消费 inbox 中的条目。"""
         if not self._inbox_dir.is_dir():
             return
         try:
@@ -223,7 +222,7 @@ class NativeWaypointTracker:
             self._handle_request(payload, now_wall)
 
     def poll_request(self, now_wall=None):
-        """Consume ordered inbox entries and legacy request.json revisions once."""
+        """消费有序 inbox 条目以及旧版 request.json 修订（每版仅一次）。"""
         self._drain_inbox(now_wall)
         try:
             raw = self.request_path.read_bytes()
@@ -396,7 +395,7 @@ class NativeWaypointTracker:
         return self._action_epoch if action_epoch is None else action_epoch
 
     def _cancel_all(self, *, reason, cancelled_by_seq, run_continues):
-        """Emit action_cancelled receipts for active and every queued item."""
+        """为当前激活项及所有排队项发出 action_cancelled 回执。"""
         self._close_yaw(
             "action_cancelled",
             reason=reason,
@@ -432,7 +431,7 @@ class NativeWaypointTracker:
         self.invalidate_measurement()
 
     def _supersede_active(self, *, action_name):
-        """Close active yaw/maneuver and drop queued waypoints for non-preempt local actions."""
+        """针对非抢占式局部动作，关闭当前 yaw/maneuver 并丢弃排队航点。"""
         self._close_yaw("action_cancelled", reason="superseded_by_" + action_name)
         if self.tracker is not None:
             self._events.extend(self.tracker.events)
@@ -445,7 +444,7 @@ class NativeWaypointTracker:
         self.invalidate_measurement()
 
     def _preempt_active(self, *, preempted_by_seq, action_name):
-        """Atomically emit action_preempted for active/queued work and clear state."""
+        """原子地为激活项与排队工作发出 action_preempted 回执并清空状态。"""
         reason = "preempted_by_" + action_name
         if self._action is not None:
             self._close_yaw(
@@ -492,11 +491,11 @@ class NativeWaypointTracker:
         self.invalidate_measurement()
 
     def _create_tracker(self, candidate, position, evidence):
-        """Construct the original follower; planned adapters override this hook."""
+        """构造原始跟踪器；规划适配器可覆盖此钩子。"""
         return RouteTracker([candidate["goal_xyz_m"]], position[:2].tolist(), reverse=candidate.get("reverse", False), **self._route_kwargs)
 
     def _close_yaw(self, event, *, reason=None, evidence=None, completion=None, **extra_fields):
-        """Close the active local action (yaw or direct maneuver), leaving the sensing session alive."""
+        """关闭当前激活的局部动作（yaw 或直接 maneuver），保持传感会话存活。"""
         action = self._action
         if action is None:
             return
@@ -553,7 +552,7 @@ class NativeWaypointTracker:
         self.invalidate_measurement()
 
     def _tick_maneuver(self, evidence, sim):
-        """Execute a bounded direct body-velocity recovery maneuver without PCT/SCAN dependency."""
+        """在不依赖 PCT/SCAN 的情况下执行有界的机体系直接速度脱困 maneuver。"""
         action = self._action
         if action["start_sim_s"] is None:
             action["start_sim_s"] = sim
@@ -564,7 +563,7 @@ class NativeWaypointTracker:
         return self._finish("tracking", "maneuver_recovery", evidence, action["command"])
 
     def _yaw_clearance(self, evidence):
-        """Use the owned SCAN map reply; missing or stale evidence permits no turn."""
+        """使用持有的 SCAN 地图回复；证据缺失或过期时禁止转向。"""
         action = self._action
         if "query" not in action:
             action["query"] = dict(version=1, run_id=self.run_id, seq=action["seq"],
@@ -698,7 +697,7 @@ class NativeWaypointTracker:
              estimated_velocity, measured_yaw_rate, ready, now_wall, arrival_wall,
              *, frame_id=None, child_frame_id=None, pose_source=None,
              imu_source_stamp_s=None, imu_arrival_wall_s=None, imu_frame=None, imu_valid=None, **kwargs):
-        """Use source time for native dwell; duplicate poses cannot advance it."""
+        """使用源时间戳计算原生驻留；重复位姿不能推进驻留计时。"""
         self.poll_request(now_wall)
         evidence = dict(current_sim_s=None, odom_stamp_s=None, now_wall_s=None,
             frame_id=frame_id, child_frame_id=child_frame_id, distinct_measurement=False)
@@ -715,8 +714,8 @@ class NativeWaypointTracker:
                     self._close_yaw("action_expired", reason="maneuver_ttl_expired")
                     return self._finish("hold", "maneuver_ttl_expired", evidence)
                 self._close_yaw("yaw_failed", reason="yaw_ttl_expired")
-                # This tick has not admitted a pose; do not label an empty pose
-                # fresh merely because the expired action returned to idle.
+                # 当前 tick 尚未接纳有效位姿；切勿仅因过期动作退回空闲态就将空位姿
+                # 标记为新鲜。
                 return self._finish("hold", "yaw_ttl_expired", evidence)
             if self.terminal_reason or self.failure:
                 return self._finish("terminal", self.terminal_reason or self.failure, evidence)
@@ -733,8 +732,8 @@ class NativeWaypointTracker:
             arrival = _number(arrival_wall, "arrival_wall", nonnegative=True)
             age, wall_age = sim - stamp, now - arrival
             evidence.update(odom_stamp_s=stamp, sim_age_s=max(0., age), wall_age_s=wall_age)
-            # RTX source time is float32; sim time is float64. Bound same-tick
-            # rounding by half the existing 0.005 s physical tick.
+            # RTX 源时间为 float32，仿真时间为 float64。同拍舍入容差
+            # 以现有 0.005 s 物理步长的一半为界。
             future_tolerance = min(max(self.parameters["future_tolerance_s"],
                                        float32_time_half_ulp(sim) + 1e-7), 0.0025)
             evidence.update(raw_sim_age_s=age,
@@ -783,12 +782,12 @@ class NativeWaypointTracker:
                 distinct=distinct, imu_yaw_rate=omega, measured_yaw_rate_rps=omega,
                 imu_source_stamp_s=imu_source_stamp_s,
                 imu_arrival_wall_s=imu_arrival_wall_s, imu_frame=imu_frame, imu_valid=imu_valid)
-            # Evaluate the inherited 50 Hz dwell on fresh duplicates too. Its
-            # distinct-source and gyro-span checks still prevent false completion.
+            # 对新鲜重复样本同样评估继承的 50 Hz 驻留门；其中的
+            # 独立源与陀螺跨度检查仍可防止误判完成。
             result = self._tick_yaw(evidence, context)
             self._last_consumed = stamp
             return result
-        # Activation occurs only on an actual measured pose, without frame alignment.
+        # 仅在收到实际实测位姿时激活，不进行跨帧对齐。
         if self.tracker is None and self._pending:
             candidate = self._pending.popleft()
             goal = candidate["goal_xyz_m"]

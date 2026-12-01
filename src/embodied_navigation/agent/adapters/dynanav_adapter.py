@@ -1,4 +1,4 @@
-"""Thin Layer-7 adapter connecting EmbodiedAgentRuntime to DynaNav / Isaac Sim mailbox."""
+"""连接 EmbodiedAgentRuntime 与 DynaNav / Isaac Sim 邮箱接口的轻量 Layer-7 适配器。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ DYNANAV_AGENT_SYSTEM_PROMPT = (
 
 
 class DynaNavAdapter:
-    """Bridge L7 EmbodiedAgentRuntime + EventDrivenTaskArbiter into DynaNav's mailbox."""
+    """将 L7 EmbodiedAgentRuntime 与 EventDrivenTaskArbiter 桥接到 DynaNav 邮箱接口。"""
 
     def __init__(
         self,
@@ -339,7 +339,7 @@ class DynaNavAdapter:
         action_epoch: int | None = None,
         obs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Issue a recoverable cancel (never latches interactive_stop)."""
+        """发出可恢复的 cancel（绝不锁存 interactive_stop）。"""
         cur_obs = self.read_observation() if obs is None else obs
         if obs is not None:
             self._sync_epoch_from_obs(cur_obs)
@@ -359,7 +359,7 @@ class DynaNavAdapter:
         action_epoch: int | None = None,
         obs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Issue a terminal stop ONLY when ending the entire run."""
+        """仅在结束整个运行会话时发出终止性 stop。"""
         cur_obs = self.read_observation() if obs is None else obs
         if obs is not None:
             self._sync_epoch_from_obs(cur_obs)
@@ -529,14 +529,14 @@ class DynaNavAdapter:
                     break
 
         if require_index_match and matched_index_stamp is None:
-            # Index record has not landed yet (or obs.sim_s unavailable): withhold rgb_live
-            # rather than falling back to st_mtime and risking a future RGB leak.
+            # 索引记录尚未落盘（或 obs.sim_s 不可用）：暂扣 rgb_live，避免回退到 st_mtime
+            # 导致未来 RGB 帧泄漏。
             return None, None
 
         if not deltas:
             return None, None
-        # Never clamp future frame deltas (< -max_future_skew_s) to 0.0: preserve future offset
-        # so downstream capture-time gates reject future evidence leakage.
+        # 绝不将未来帧时间差（< -max_future_skew_s）截断为 0.0：保留超前偏移量，
+        # 以便下游采集时间门拒绝未来证据泄漏。
         if any(d < -max_future_skew_s for d in deltas):
             return None, time.monotonic() - min(deltas)
         return resolved_rgb, time.monotonic() - max(0.0, max(deltas))
@@ -608,7 +608,7 @@ class DynaNavAdapter:
         junction_key: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """Monitor active waypoint/action with event-driven arbitration until terminal or replan."""
+        """通过事件驱动仲裁持续监控当前激活的航点或动作，直至终止或触发重规划。"""
         active_seq = int(payload["seq"])
         active_kind = str(payload.get("action") or "goto")
         active_goal = payload.get("goal_xyz_m")
@@ -1075,7 +1075,7 @@ class DynaNavAdapter:
         active_target_getter: Callable[[], str] | None = None,
         allowed_image_roots: Sequence[str | Path] | None = None,
     ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
-        """Build L7 ToolSpec + handler pairs backed by DynaNav's action_epoch mailbox."""
+        """构建由 DynaNav action_epoch 邮箱驱动的 L7 ToolSpec 与处理器对。"""
         target_fn = active_target_getter or (lambda: self._active_target)
         img_roots = (
             [Path(r) for r in allowed_image_roots]
@@ -1298,7 +1298,7 @@ class DynaNavAdapter:
         allowed_image_roots: Sequence[str | Path] | None = None,
         max_consecutive_zero_motion_turns: int = 12,
     ) -> tuple[EmbodiedAgentRuntime, PrefixStableContextManager]:
-        """Instantiate an L7 EmbodiedAgentRuntime wired to DynaNav tools and context."""
+        """实例化接入 DynaNav 工具与上下文的 L7 EmbodiedAgentRuntime。"""
         roots = (
             [Path(r) for r in allowed_image_roots]
             if allowed_image_roots is not None
@@ -1347,7 +1347,7 @@ class DynaNavAdapter:
         max_turns: int | None = None,
         terminate_on_complete: bool = False,
     ) -> AgentRunResult:
-        """Run a closed-loop L7 EmbodiedAgentRuntime task over DynaNav's mailbox."""
+        """基于 DynaNav 邮箱接口运行闭环 L7 EmbodiedAgentRuntime 任务。"""
         self._active_target = str(task_label)
         prompt = initial_task_prompt or f"Navigate to target: {task_label}"
         runtime, _ = self.build_runtime(
