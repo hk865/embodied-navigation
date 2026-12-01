@@ -1,19 +1,17 @@
-"""Single immutable causal memory ledger, SE(3)-invariant episodic chain, and 16-bit depth I/O.
+"""单一不可变因果记忆账本、SE(3) 不变情景链及 16 位深度图 I/O。
 
-Pure CPU implementation (NumPy + Pillow + stdlib) shared by both Habitat RGB-D
-and DynaNav/Isaac SLAM stacks. Enforces the four cross-layer invariants:
+由 Habitat RGB-D 与 DynaNav/Isaac SLAM 栈共享的纯 CPU 实现（NumPy + Pillow + stdlib），
+强制执行以下四项跨层不变量：
 
-1. Single ``pose_revision`` read authority per query (no mixed pre/post-loop poses).
-2. Late async vision results bind strictly to source ``observation_id`` and ``frame_id``.
-3. Negative existence (``observed_empty_at_old_pose``) requires ``in_fov`` AND
-   ``not occluded`` AND ``within_range`` simultaneously; otherwise ``not_visible``.
-4. Causal prefix queries (``as_of_ns``) strictly exclude any observation, pose
-   revision, reasoning prior, or vision update with ``timestamp_ns > as_of_ns`` or
-   ``learned_ns > as_of_ns`` (zero future evidence leakage).
+1. 单次查询仅采用单一 ``pose_revision`` 读取权威（严禁混用回环前后位姿）。
+2. 迟到的异步视觉结果严格绑定到源 ``observation_id`` 与 ``frame_id``。
+3. 负存在判定（``observed_empty_at_old_pose``）必须同时满足 ``in_fov``、
+   ``not occluded`` 与 ``within_range``；否则退化为 ``not_visible``。
+4. 因果前缀查询（``as_of_ns``）严格排除任何满足 ``timestamp_ns > as_of_ns`` 或
+   ``learned_ns > as_of_ns`` 的观测、位姿修订、推理先验或视觉更新（零未来证据泄漏）。
 
-Appearance feature vectors are indexed strictly by ``observation_id`` (or
-``observation_id::crop_id``) and never concatenate absolute world coordinates,
-ensuring zero appearance recomputation across global loop closures.
+外观特征向量严格按 ``observation_id``（或 ``observation_id::crop_id``）索引，
+绝不拼接绝对世界坐标，从而保证全局回环闭合时无需重算外观特征。
 """
 
 from __future__ import annotations
@@ -78,7 +76,7 @@ def _l2_normalize(vector: Sequence[float], name: str = "vector") -> tuple[float,
 
 
 # ---------------------------------------------------------------------------
-# 16-bit lossless compressed depth PNG helpers (shared across Habitat & D-path)
+# 16 位无损压缩深度 PNG 辅助函数（Habitat 与 D 路径共用）
 # ---------------------------------------------------------------------------
 
 
@@ -89,11 +87,10 @@ def save_depth_16bit_png(
     scale_m_per_unit: float = 0.001,
     compress_level: int = 6,
 ) -> dict[str, Any]:
-    """Encode metric depth (meters) into a lossless 16-bit compressed PNG.
+    """将米制深度（米）编码为无损 16 位压缩 PNG。
 
-    Zero encodes invalid/missing and out-of-range depth. Values within the
-    representable range are rounded to the nearest unit. With default
-    ``scale_m_per_unit = 0.001`` (1 mm), representable range is ``0.001..65.535 m``.
+    0 值表示无效/缺失或超量程深度；可表示范围内的深度按最近单位取整。
+    采用默认 ``scale_m_per_unit = 0.001``（1 mm）时，可表示范围为 ``0.001..65.535 m``。
     """
     from PIL import Image
     from PIL.PngImagePlugin import PngInfo
@@ -155,15 +152,15 @@ def load_depth_16bit_png(
     scale_m_per_unit: float | None = None,
     invalid_value: float = 0.0,
 ) -> np.ndarray:
-    """Decode metric depth using the frozen scale, or a supplied legacy scale.
+    """使用冻结的尺度参数（或传入的旧版尺度）解码米制深度。
 
-    Untagged legacy images use millimetres when no explicit scale is supplied.
+    未显式提供尺度且图像缺少标签的旧版图片默认按毫米单位解码。
     """
     from PIL import Image
 
     with Path(path).open("rb") as stream:
-        # Pillow may expose 16-bit grayscale PNGs as 32-bit mode I. Inspect IHDR
-        # on the same stream that is decoded, before any dtype conversion.
+        # Pillow 可能将 16 位灰度 PNG 暴露为 32 位 mode I；须在任何 dtype 转换前，
+        # 对同一解码输入流检查 IHDR 头。
         header = stream.read(26)
         if (header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
                 or header[24:26] != b"\x10\x00"):
@@ -200,11 +197,11 @@ def backproject_depth_16bit_to_points(
     max_range_m: float = 8.0,
     stride: int = 4,
 ) -> np.ndarray:
-    """Backproject metric depth into 3D points (body/local or world frame).
+    """将米制深度图反投影为三维点云（机体/局部坐标系或世界坐标系）。
 
-    Supports both ``robotics_zup`` (Habitat Z-up convention matching
-    ``DepthOccupancyGrid`` and ``extract_rgbd_surface_voxels``) and
-    ``pinhole_optical`` (standard OpenCV/ROS optical frame + ``T_body_cam_optical``).
+    同时支持 ``robotics_zup``（与 ``DepthOccupancyGrid`` 及
+    ``extract_rgbd_surface_voxels`` 一致的 Habitat Z-up 约定）与
+    ``pinhole_optical``（标准 OpenCV/ROS 光学坐标系 + ``T_body_cam_optical``）。
     """
     arr = np.asarray(depth_m, dtype=np.float64)
     if arr.ndim == 3 and arr.shape[2] == 1:
@@ -260,13 +257,13 @@ def backproject_depth_16bit_to_points(
 
 
 # ---------------------------------------------------------------------------
-# Immutable Causal Primitives
+# 不可变因果原语
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class ImmutableObservation:
-    """Single immutable observation primitive shared across Habitat & D-path SLAM."""
+    """Habitat 与 D 路径 SLAM 共用的单一不可变观测原语。"""
 
     observation_id: str
     timestamp_ns: int
@@ -359,7 +356,7 @@ class ImmutableObservation:
 
 @dataclass(frozen=True)
 class SubmapPoseRevision:
-    """Versioned submap pose ``T_world_submap`` indexed by ``(submap_id, pose_revision)``."""
+    """按 ``(submap_id, pose_revision)`` 索引的版本化子图位姿 ``T_world_submap``。"""
 
     submap_id: str
     pose_revision: int
@@ -405,7 +402,7 @@ class SubmapPoseRevision:
 
 @dataclass(frozen=True)
 class EpisodicTrajectoryEdge:
-    """SE(3) rigid-invariant odometry process step between consecutive observations."""
+    """相邻观测之间满足 SE(3) 刚体不变性的里程计过程步。"""
 
     edge_id: str
     from_observation_id: str
@@ -453,7 +450,7 @@ class EpisodicTrajectoryEdge:
     ) -> "EpisodicTrajectoryEdge":
         T_a = validate_rigid_pose(T_world_from)
         T_b = validate_rigid_pose(T_world_to)
-        # Strictly SE(3)-invariant relative increment: inv(T_a) @ T_b
+        # 严格满足 SE(3) 不变性的相对增量：inv(T_a) @ T_b
         R_a_T = T_a[:3, :3].T
         inv_a = np.eye(4, dtype=np.float64)
         inv_a[:3, :3] = R_a_T
@@ -532,7 +529,7 @@ class EpisodicTrajectoryEdge:
 
 @dataclass(frozen=True)
 class ReasoningPrior:
-    """Versioned exploration reasoning prior / semantic intuition anchored to an observation."""
+    """锚定到某条观测的版本化探索推理先验 / 语义直觉。"""
 
     prior_id: str
     timestamp_ns: int
@@ -631,7 +628,7 @@ class ReasoningPrior:
 
 @dataclass(frozen=True)
 class AppearanceRecord:
-    """Pure visual embedding indexed strictly by ``observation_id`` (zero world XYZ)."""
+    """严格按 ``observation_id`` 索引的纯视觉嵌入向量（不含任何世界 XYZ 坐标）。"""
 
     appearance_key: str
     observation_id: str
@@ -691,7 +688,7 @@ class AppearanceRecord:
 
 @dataclass(frozen=True)
 class InstanceObservationLink:
-    """Provenance-bound link from a semantic instance to an immutable observation."""
+    """将语义实例严格绑定到其源不可变观测的溯源关联边。"""
 
     link_id: str
     instance_id: str
@@ -821,12 +818,12 @@ class InstanceObservationLink:
 
 
 # ---------------------------------------------------------------------------
-# Causal Memory Ledger
+# 因果记忆账本
 # ---------------------------------------------------------------------------
 
 
 def _serialized(method):
-    """Keep an ingestion event or a prefix read on one ledger state."""
+    """保证单次写入事件或前缀读取操作锁定在同一个账本状态上。"""
     @wraps(method)
     def guarded(self, *args, **kwargs):
         with self._lock:
@@ -835,7 +832,7 @@ def _serialized(method):
 
 
 class CausalMemoryLedger:
-    """Authoritative causal memory ledger with versioned submaps & zero future leakage."""
+    """支持子图版本化且保证零未来证据泄漏的权威因果记忆账本。"""
 
     def __init__(self) -> None:
         self._lock = RLock()
@@ -848,11 +845,11 @@ class CausalMemoryLedger:
         self._appearance_index: dict[str, AppearanceRecord] = {}
         self._instance_links: dict[str, InstanceObservationLink] = {}
 
-    # -- Write / Ingestion APIs (idempotent on identical replays) --
+    # -- 写入 / 摄入接口（对完全相同的重放具备幂等性） --
 
     @_serialized
     def record_observation(self, obs: ImmutableObservation) -> bool:
-        """Register an immutable observation; return False if identical duplicate."""
+        """注册一条不可变观测记录；若为完全相同的重复写入则返回 False。"""
         existing = self._observations.get(obs.observation_id)
         if existing is not None:
             if existing.matches_payload(obs):
@@ -865,7 +862,7 @@ class CausalMemoryLedger:
 
     @_serialized
     def get_observation(self, observation_id: str) -> ImmutableObservation | None:
-        """Return a detached source record for consumers that bind derived evidence."""
+        """为绑定派生证据的下游消费者返回一份独立的源观测记录副本。"""
         obs = self._observations.get(observation_id)
         return replace(obs) if obs is not None else None
 
@@ -879,7 +876,7 @@ class CausalMemoryLedger:
         published_ns: int,
         source: str = "slam_loop",
     ) -> bool:
-        """Publish a monotonic ``(submap_id, pose_revision)`` transform."""
+        """发布单调递增的 ``(submap_id, pose_revision)`` 坐标变换。"""
         rev = SubmapPoseRevision(
             submap_id=submap_id,
             pose_revision=pose_revision,
@@ -906,7 +903,7 @@ class CausalMemoryLedger:
 
     @_serialized
     def append_trajectory_step(self, edge: EpisodicTrajectoryEdge) -> bool:
-        """Append an SE(3)-invariant odometry process edge; idempotent on duplicates."""
+        """追加一条 SE(3) 不变的里程计过程边；重复写入时保持幂等。"""
         if edge.from_observation_id not in self._observations:
             raise ValueError(f"unknown from_observation_id: {edge.from_observation_id!r}")
         if edge.to_observation_id not in self._observations:
@@ -925,12 +922,12 @@ class CausalMemoryLedger:
         source_key = (edge.segment_id, edge.from_observation_id)
         prior = self._step_by_source.get(source_key)
         if prior is not None:
-            # An alternative edge name for the same measured increment is a replay.
+            # 使用不同 edge_id 表示同一实测增量的写入视为重放。
             if prior.matches_payload(replace(edge, edge_id=prior.edge_id, visit_order=prior.visit_order)):
                 return False
             raise ValueError("trajectory segment cannot fork")
-        # visit_order disambiguates distinct captures with equal timestamps.
-        # Reject cycles explicitly because time no longer excludes same-tick loops.
+        # visit_order 用于消解时间戳相同的不同采集步。
+        # 由于时间戳不再自动排除同刻环路，此处需显式拒绝环边。
         if edge.from_observation_id == edge.to_observation_id or (
             edge.segment_id, edge.to_observation_id
         ) in self._step_by_source:
@@ -957,7 +954,7 @@ class CausalMemoryLedger:
         edge_id: str | None = None,
         segment_id: str = "default",
     ) -> tuple[EpisodicTrajectoryEdge, bool]:
-        """Compute SE(3)-invariant ``delta_T`` between two observations and append."""
+        """根据两条观测的位姿计算 SE(3) 不变相对增量 ``delta_T`` 并追加边。"""
         obs_from = self._observations.get(from_observation_id)
         obs_to = self._observations.get(to_observation_id)
         if obs_from is None or obs_to is None:
@@ -986,7 +983,7 @@ class CausalMemoryLedger:
 
     @_serialized
     def record_reasoning_prior(self, prior: ReasoningPrior) -> bool:
-        """Record an exploration reasoning prior anchored to an existing observation."""
+        """记录一条锚定到既有观测的探索推理先验。"""
         if prior.observation_id not in self._observations:
             raise ValueError(f"unknown observation_id for prior: {prior.observation_id!r}")
         obs = self._observations[prior.observation_id]
@@ -1025,10 +1022,9 @@ class CausalMemoryLedger:
         crop_id: str = "",
         source_label: str = "",
     ) -> tuple[str, bool]:
-        """Bind an appearance vector strictly to ``observation_id`` and source ``frame_id``.
+        """将外观特征向量严格绑定到 ``observation_id`` 与源 ``frame_id``。
 
-        Appearance vectors never include world coordinates and are never modified
-        when ``pose_revision`` upgrades.
+        外观向量绝不包含世界坐标，且在 ``pose_revision`` 升级时永不修改。
         """
         obs = self._observations.get(observation_id)
         if obs is None:
@@ -1061,7 +1057,7 @@ class CausalMemoryLedger:
 
     @_serialized
     def attach_instance_observation(self, link: InstanceObservationLink) -> bool:
-        """Bind an async/late detection strictly to its source ``observation_id`` & ``frame_id``."""
+        """将异步/延迟到达的检测结果严格绑定到其源 ``observation_id`` 与 ``frame_id``。"""
         obs = self._observations.get(link.observation_id)
         if obs is None:
             raise ValueError(f"unknown observation_id for instance link: {link.observation_id!r}")
@@ -1098,7 +1094,7 @@ class CausalMemoryLedger:
         self._instance_links[link.link_id] = link
         return True
 
-    # -- Cross-layer physical invariants & causal prefix queries --
+    # -- 跨层物理不变量与因果前缀查询 --
 
     @staticmethod
     def evaluate_negative_existence(
@@ -1107,7 +1103,7 @@ class CausalMemoryLedger:
         occluded: bool,
         within_range: bool,
     ) -> str:
-        """Enforce ADR-0005 negative-evidence rule: all 3 conditions required for empty."""
+        """执行 ADR-0005 负存在证据规则：必须同时满足全部 3 个条件才判定为空。"""
         if bool(in_fov) and (not bool(occluded)) and bool(within_range):
             return "observed_empty_at_old_pose"
         return "not_visible"
@@ -1120,7 +1116,7 @@ class CausalMemoryLedger:
         pose_revision: int | None = None,
         as_of_ns: int | None = None,
     ) -> SubmapPoseRevision | None:
-        """Resolve one consistent submap pose under a single revision/time cap."""
+        """在单一修订号与时间上限约束下解析一致的子图位姿。"""
         history = self._submap_revisions.get(submap_id)
         if not history:
             return None
@@ -1143,7 +1139,7 @@ class CausalMemoryLedger:
         pose_revision: int | None = None,
         as_of_ns: int | None = None,
     ) -> tuple[np.ndarray | None, int | None]:
-        """Compute ``T_world_obs = T_world_submap(rev) @ T_submap_obs`` under one revision."""
+        """在单一修订号下计算 ``T_world_obs = T_world_submap(rev) @ T_submap_obs``。"""
         obs = self._observations.get(observation_id)
         if obs is None:
             raise ValueError(f"unknown observation_id: {observation_id!r}")
@@ -1176,7 +1172,7 @@ class CausalMemoryLedger:
         submap_id: str | None = None,
         action_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Strictly causal prefix query with zero future evidence leakage."""
+        """严格保证零未来证据泄漏的因果前缀查询。"""
         cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
         if pose_revision is not None:
             _require_nonneg_int(pose_revision, "pose_revision")
@@ -1234,7 +1230,7 @@ class CausalMemoryLedger:
         ]
         links.sort(key=lambda lk: (lk.timestamp_ns, lk.learned_ns, lk.instance_version, lk.link_id))
 
-        # Group instance links into pose-synchronized instance summaries
+        # 将实例关联边按位姿同步聚合为实例级摘要
         grouped: dict[str, list[InstanceObservationLink]] = {}
         for lk in links:
             grouped.setdefault(lk.instance_id, []).append(lk)
@@ -1247,7 +1243,7 @@ class CausalMemoryLedger:
             if label_filter and label_filter not in latest_link.label.lower():
                 continue
 
-            # A closed existence interval contributes historical evidence only.
+            # 已闭合的存在区间仅贡献历史证据。
             start = len(inst_links) - 1
             closed = {"identity_swapped", "observed_empty_at_old_pose"}
             while start > 0:
@@ -1270,8 +1266,8 @@ class CausalMemoryLedger:
                     continue
                 T_wo = revision.T_world_submap @ obs.T_submap_obs
                 center = T_wo[:3, :3] @ np.asarray(lk.local_center_xyz) + T_wo[:3, 3]
-                # Disjoint enclosing spheres prove that these observations cannot
-                # describe a stationary object, even when its tracker reused the version.
+                # 不相交的包围球证明这些观测不可能对应同一静止物体，
+                # 即使跟踪器复用了相同的 instance_version。
                 radius = 0.5 * np.linalg.norm(lk.local_extent_xyz)
                 if last_center is not None and np.linalg.norm(center - last_center) > last_radius + radius:
                     interval_start = idx
@@ -1319,7 +1315,7 @@ class CausalMemoryLedger:
             "instances": instances,
         }
 
-    # -- Serialization --
+    # -- 序列化 --
 
     @_serialized
     def to_dict(self) -> dict[str, Any]:
@@ -1398,8 +1394,8 @@ class CausalMemoryLedger:
         for row in data.get("instance_links", []):
             link = InstanceObservationLink.from_dict(row)
             if data.get("schema") == _LEGACY_LEDGER_SCHEMA and link.appearance_key:
-                # Older writers accepted links before their claimed input existed.
-                # The earliest defensible availability is the later of the two times.
+                # 旧版写入器曾接受早于其所依赖输入存在时刻的关联边。
+                # 可辩护的最早可用时间应取两者中的较晚者。
                 appearance = ledger._appearance_index.get(link.appearance_key)
                 if appearance is not None and link.learned_ns < appearance.produced_ns:
                     link = replace(link, learned_ns=appearance.produced_ns)

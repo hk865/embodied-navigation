@@ -1,4 +1,4 @@
-"""Planar quad mesh decomposition and structural plane compression helpers."""
+"""平面四边形网格分解与建筑结构平面压缩辅助函数。"""
 
 from __future__ import annotations
 
@@ -22,11 +22,10 @@ def _fit_planar_quads_world(
     center: np.ndarray | None = None,
     return_indices: bool = False,
 ) -> list[tuple[np.ndarray, np.ndarray, float, float, np.ndarray]]:
-    """Decompose a 3D plane point cluster into hole-preserving maximal planar quads.
+    """将三维平面点簇分解为保留孔洞的极大平面四边形。
 
-    Uses a 2D occupancy grid in the plane's PCA frame so doorway openings,
-    windows, and L-shaped footprints stay unblocked instead of being sealed by
-    a single bounding rectangle.
+    在平面的 PCA 局部坐标系中使用二维占据网格，确保门洞、窗户与 L 形轮廓
+    保持敞开，不会被单一外接矩形封闭。
     """
     if center is None:
         center = pts.mean(axis=0)
@@ -42,7 +41,7 @@ def _fit_planar_quads_world(
     cv = rel @ v
     cn = rel @ n
 
-    # 2D PCA rotation in (u, v) plane for tight oriented axes
+    # 在 (u, v) 平面内执行二维 PCA 旋转，以获得紧凑的定向主轴
     uv = np.column_stack([cu, cv])
     if len(uv) >= 3:
         cov = np.cov(uv.T)
@@ -130,7 +129,7 @@ def _dominant_anchor(
 
 
 def _robust_plane(points, expected_normal, ranges, tolerance, min_points):
-    """Fit normal-constrained three-point consensus followed by range-weighted TLS."""
+    """先执行法向约束的三点共识拟合，再进行距离加权总体最小二乘（TLS）精修。"""
     sigma = max(tolerance, 1e-9) * (1.0 + 0.02 * ranges)
     rng = np.random.default_rng(0)
     best = None
@@ -183,7 +182,7 @@ def _extract_structural_plane_patches(
     pose_revision: int = 0,
     patch_offset: int = 0,
 ) -> tuple[list[PlanarMeshPatch], list[DetailPointResidual]]:
-    """Compress floor, ceiling, and wall point sets into planar quad meshes + residuals."""
+    """将地面、天花板与墙面点集压缩为平面四边形网格及残差点。"""
     patches: list[PlanarMeshPatch] = []
     residuals: list[DetailPointResidual] = []
     struct_idx = np.where(~fg_mask)[0]
@@ -213,8 +212,8 @@ def _extract_structural_plane_patches(
         c_pts = s_pts[local_indices]
         c_nrm = s_nrm[local_indices]
         c_obs = s_obs[local_indices]
-        # Measured surface normals constrain consensus, including inclined floors.
-        # Gravity selects the floor/ceiling hemisphere only.
+        # 由实测表面法向约束共识拟合（包含倾斜地面）。
+        # 重力方向仅用于区分地面或天花板半球。
         ref_n = c_nrm[np.argmax(np.linalg.norm(c_nrm, axis=1))]
         signs = np.where((c_nrm @ ref_n) >= 0.0, 1.0, -1.0)
         n_w = (c_nrm * signs[:, None]).mean(axis=0)
@@ -269,7 +268,7 @@ def _extract_structural_plane_patches(
                 )
             )
 
-            # Keep fine-detail residual points where planar approximation error exceeds tolerance
+            # 保留平面近似误差超过容差的高细节残差点
             signed_dist = np.abs((r_pts - center_w) @ n_w)
             res_mask = signed_dist > float(plane_residual_tol_m)
             if np.any(res_mask):
@@ -288,7 +287,7 @@ def _extract_structural_plane_patches(
                     )
                 )
 
-    # 1. Floor & ceiling patches (clustered by 0.25m Z bin + 2.0m XY connectivity)
+    # 1. 地面与天花板面片（按 0.25 m Z 分箱与 2.0 m XY 连通性聚类）
     h_idx = np.where(horiz_mask)[0]
     if len(h_idx) >= min_plane_points:
         z_vals = s_pts[h_idx, 2]
@@ -297,7 +296,7 @@ def _extract_structural_plane_patches(
             in_z = h_idx[z_bins == zb]
             if len(in_z) < min_plane_points:
                 continue
-            # Split floor (+Z normal) vs ceiling (-Z normal)
+            # 区分地面（+Z 法向）与天花板（-Z 法向）
             nz = s_nrm[in_z, 2]
             for kind, mask_dir, fixed_n in (
                 ("floor", nz >= 0.0, np.array([0.0, 0.0, 1.0], dtype=np.float64)),
@@ -306,7 +305,7 @@ def _extract_structural_plane_patches(
                 dir_idx = in_z[mask_dir]
                 if len(dir_idx) < min_plane_points:
                     continue
-                # Connected XY grid components (cell = tile_size_m)
+                # XY 网格连通分量（单元尺寸 = tile_size_m）
                 cell = max(0.5, float(config.tile_size_m))
                 xy_keys = np.floor(s_pts[dir_idx, :2] / cell).astype(np.int64)
                 cell_map: dict[tuple[int, int], list[int]] = {}
@@ -332,7 +331,7 @@ def _extract_structural_plane_patches(
                                     q.append(nb)
                     _emit_patch(np.asarray(comp, dtype=np.int64), kind, orientation=fixed_n)
 
-    # 2. Structural wall patches (15 deg normal bins + plane intercept + 0.8m gap split)
+    # 2. 结构墙面面片（15 度法向分箱 + 平面截距 + 0.8 m 间隙切分）
     v_idx = np.where(vert_mask)[0]
     if len(v_idx) >= min_plane_points:
         v_pts = s_pts[v_idx]

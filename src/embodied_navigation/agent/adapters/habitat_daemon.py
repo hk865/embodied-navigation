@@ -1,4 +1,4 @@
-"""Self-updating Habitat-Sim WorldDaemon bridging sensors into layered spatial memory."""
+"""自更新的 Habitat-Sim WorldDaemon，负责将传感器数据桥接至分层空间记忆。"""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ _pose_matrix_zup = pose_matrix_zup
 
 @dataclass(frozen=True)
 class MotionFrameIndex:
-    """Lightweight trajectory index for high-frequency frames between keyframes."""
+    """用于关键帧之间高频帧的轻量级轨迹索引。"""
 
     step_seq: int
     xyz_mem: tuple[float, float, float]
@@ -60,7 +60,7 @@ class MotionFrameIndex:
 
 
 class HabitatWorldDaemon:
-    """Self-updating Habitat perception, occupancy, surface-visibility keyframes, and global region archive."""
+    """自更新的 Habitat 感知、占据栅格、表面可见性关键帧与全局区域档案。"""
 
     def __init__(
         self,
@@ -168,7 +168,7 @@ class HabitatWorldDaemon:
     def is_within_observed_map(
         self, goal_mem: Sequence[float], *, max_margin_m: float = 1.2
     ) -> bool:
-        """True iff ``goal_mem`` lies inside or adjacent to observed cells (including stair-linked floors)."""
+        """当且仅当 ``goal_mem`` 位于已观测栅格内或其邻域（含楼梯连通楼层）时返回 True。"""
         rx, ry, rz = float(goal_mem[0]), float(goal_mem[1]), float(goal_mem[2])
         cell_margin = max(1, int(math.ceil(float(max_margin_m) / self.occ_grid.resolution_m)))
         gx, gy = self.occ_grid._to_cell(rx, ry)
@@ -184,7 +184,7 @@ class HabitatWorldDaemon:
         return False
 
     def _next_event_ns(self, seq: int) -> int:
-        """Order capture and inference completion within a logical simulator step."""
+        """在逻辑仿真步内对采集与推理完成事件进行定序。"""
         self._last_ledger_ts_ns = max(self._last_ledger_ts_ns + 1, seq * 1_000_000_000)
         return self._last_ledger_ts_ns
 
@@ -325,7 +325,7 @@ class HabitatWorldDaemon:
         return fused
 
     def _refresh_recent_keyframe_clearances(self, max_recent: int = 8) -> None:
-        """Re-estimate 360-deg occupancy clearance for recent keyframes as walls are revealed."""
+        """随着墙体被逐步建图，重新估计近期关键帧的 360 度占据净空。"""
         kf_ids = list(self.memory.graph.keyframe_poses.keys())[-max(1, int(max_recent)) :]
         for kid in kf_ids:
             pose = self.memory.graph.keyframe_poses.get(kid)
@@ -356,7 +356,7 @@ class HabitatWorldDaemon:
         region_hint: str = "",
         embed_image: bool = True,
     ) -> tuple[str, Path]:
-        """Persist RGB + 16-bit depth PNG and bind an immutable observation in causal_ledger."""
+        """持久化 RGB 与 16 位深度 PNG，并在 causal_ledger 中绑定不可变观测记录。"""
         from PIL import Image
 
         self._file_seq += 1
@@ -466,7 +466,7 @@ class HabitatWorldDaemon:
         run_baseline_vision: bool = False,
         active_target: str = "",
     ) -> dict[str, Any]:
-        """Synchronize occupancy, surface-visibility keyframes, real clearance topology, and region summaries."""
+        """同步占据栅格、表面可见性关键帧、真实净空拓扑与区域摘要。"""
         if active_target:
             self.set_active_target(active_target)
         robot_mem, yaw_rad, _ = self.agent_pose()
@@ -483,7 +483,7 @@ class HabitatWorldDaemon:
             robot_mem, median_depth_m=med_depth, step_seq=seq
         )
 
-        # Surface-visibility texture coverage admission (replaces naive fixed-distance/angle triggers)
+        # 基于表面可见性纹理覆盖度的准入判定（替代简单的固定距离/角度触发）
         T_world_body = _pose_matrix_zup(robot_mem, yaw_rad)
         vox_q = extract_rgbd_surface_voxels(
             depth,
@@ -526,11 +526,11 @@ class HabitatWorldDaemon:
             if promote:
                 promoted_kf_id = kf_id
 
-        # Refresh occupancy clearances of recent keyframes so newly mapped walls expose doorways cleanly
+        # 刷新近期关键帧的占据净空，使新近建图的墙体清晰暴露门洞通道
         if promoted_kf_id is not None or run_baseline_vision:
             self._refresh_recent_keyframe_clearances(max_recent=8)
 
-        # Record lightweight motion index for frames between texture keyframes
+        # 为纹理关键帧之间的帧记录轻量级运动索引
         motion_dist = (
             float("inf")
             if self._last_motion_xyz is None
@@ -594,7 +594,7 @@ class HabitatWorldDaemon:
             self.current_detections = grounded_vdets
             self.current_vis_rgb_path = vis_path
 
-        # Sync geometric+semantic region archive, delayed Set-Cover pruning, and event-driven VLM summaries
+        # 同步几何+语义区域档案、延迟集合覆盖（Set-Cover）剪枝及事件驱动的 VLM 摘要
         frontiers = self.occ_grid.extract_frontiers(robot_mem, max_candidates=6)
         reg_sync = self.region_memory.sync_from_scene_graph(
             robot_mem,
@@ -708,7 +708,7 @@ class HabitatWorldDaemon:
         active_target: str = "",
         mode: str = "disambiguate",
     ) -> tuple[list[GroundedDetection], Path | None]:
-        """Run agent-chosen open-vocabulary prompts with multi-label clustering & abstain gate."""
+        """使用 Agent 选定的开放词汇提示词运行多标签聚类与拒识门控检测。"""
         self.set_active_target(active_target)
         self._clear_disambiguation()
         if (
@@ -836,7 +836,7 @@ class HabitatWorldDaemon:
         *,
         max_kfs: int = 2,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Scan Top-K historical clean L3 keyframes locally with zero VLM token overhead."""
+        """在本地扫描 Top-K 历史干净 L3 关键帧，不产生额外 VLM token 开销。"""
         if self.vision_client is None or not self.vision_has_seg:
             return [], []
         out_root = self.output_dir.resolve()
@@ -883,7 +883,7 @@ class HabitatWorldDaemon:
         return hits, hit_rgbs
 
     def milestone_summary(self, active_target: str) -> str:
-        """Build a compact global semantic-region milestone for lazy context compaction."""
+        """构建紧凑的全局语义区域里程碑摘要，用于惰性上下文压缩。"""
         region_digest = self.region_memory.format_global_digest(max_regions=10)
         cands = self.current_candidates(active_target)
         refuted = [
@@ -908,7 +908,7 @@ class HabitatWorldDaemon:
         pose_revision: int | None = None,
         label: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only causal prefix query over the immutable observation & trajectory ledger."""
+        """对不可变观测与轨迹账本执行只读因果前缀查询。"""
         return self.causal_ledger.query_prefix(
             as_of_ns=as_of_ns,
             pose_revision=pose_revision,
@@ -916,5 +916,5 @@ class HabitatWorldDaemon:
         )
 
     def export_causal_ledger(self, path: str | Path) -> Path:
-        """Atomically persist the immutable causal observation ledger + 16-bit depth refs."""
+        """原子持久化不可变因果观测账本及 16 位深度图引用。"""
         return self.causal_ledger.save(path)

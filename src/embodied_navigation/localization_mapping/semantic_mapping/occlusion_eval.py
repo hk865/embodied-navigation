@@ -1,17 +1,14 @@
-"""Lightweight offline occlusion-reranking comparison for ADR-0005 validation.
+"""用于 ADR-0005 验证的轻量级离线遮挡重排对比模块。
 
-Compares four visibility / occlusion strategies over identical causal-prefix
-top-K candidates without GPU or simulator dependencies:
+在无需 GPU 或仿真器依赖的条件下，基于完全相同的因果前缀 Top-K 候选比较四种可见性/遮挡判定策略：
 
-- ``patch_only`` (A): pure appearance score without geometric occlusion filtering.
-- ``voxel_ray`` (B): true 3D DDA (Amanatides-Woo) voxel traversal on causal prefix points.
-- ``depth_reproj``: cheap strong baseline reprojecting ray & target into causal
-  historical depth maps.
-- ``mesh_first_hit`` (C): ``HybridSceneStore.raycast_first_hit`` Moller-Trumbore
-  first-intersection check, emitting ``unknown`` on mesh holes.
+- ``patch_only`` (A)：仅使用外观分数，不进行几何遮挡过滤。
+- ``voxel_ray`` (B)：在因果前缀点云上执行精确 3D DDA（Amanatides-Woo）体素射线遍历。
+- ``depth_reproj``：将射线与目标重投影至因果历史深度图的低成本强基线。
+- ``mesh_first_hit`` (C)：调用 ``HybridSceneStore.raycast_first_hit`` 执行 Moller-Trumbore
+  首次相交检测，网格空洞处输出 ``unknown``。
 
-Verified datasets resolve observation-local geometry against a published pose
-snapshot per query. Legacy world-frame inputs are diagnostic only.
+经验证的数据集会将观测局部几何解析到每个查询对应的已发布位姿快照上；旧版世界坐标系输入仅作诊断用途。
 """
 
 from __future__ import annotations
@@ -38,7 +35,7 @@ from .hybrid_store import HybridSceneStore
 
 @dataclass(frozen=True)
 class CandidateOcclusionInput:
-    """One candidate inside a query's top-K retrieval list."""
+    """查询 Top-K 检索列表中的单个候选条目。"""
 
     candidate_id: str
     instance_id: str
@@ -51,7 +48,7 @@ class CandidateOcclusionInput:
 
 @dataclass(frozen=True)
 class OcclusionPairSample:
-    """One frozen causal-prefix ``(query, viewpoint)`` evaluation pair."""
+    """单个冻结因果前缀 ``(query, viewpoint)`` 评测样本对。"""
 
     sample_id: str
     query_timestamp_ns: int
@@ -67,7 +64,7 @@ class OcclusionPairSample:
 
 @dataclass(frozen=True)
 class CausalDepthView:
-    """Historical causal depth frame available prior to ``query_timestamp_ns``."""
+    """早于 ``query_timestamp_ns`` 可用的历史因果深度帧。"""
 
     observation_id: str
     timestamp_ns: int
@@ -79,7 +76,7 @@ class CausalDepthView:
 
 @dataclass(frozen=True)
 class CausalOcclusionScene:
-    """Legacy world-frame bundle with unverified pose publication times."""
+    """未校验位姿发布时间的旧版世界坐标系场景打包数据。"""
 
     points_world: np.ndarray
     point_timestamps_ns: np.ndarray
@@ -115,12 +112,12 @@ class MethodEvalMetrics:
 
 
 # ---------------------------------------------------------------------------
-# Causal 3D DDA Voxel Raycast (Method B)
+# 因果 3D DDA 体素射线投射（方法 B）
 # ---------------------------------------------------------------------------
 
 
 class CausalVoxelRaycaster:
-    """Sparse 3D voxel occupancy raycaster using true Amanatides-Woo 3D DDA."""
+    """基于精确 Amanatides-Woo 3D DDA 的稀疏三维体素占据射线投射器。"""
 
     def __init__(self, points_world: np.ndarray, *, voxel_m: float = 0.10) -> None:
         self.voxel_m = max(0.02, float(voxel_m))
@@ -199,7 +196,7 @@ class CausalVoxelRaycaster:
 
 
 # ---------------------------------------------------------------------------
-# Causal Depth-Map Reprojection (Cheap Strong Baseline)
+# 因果深度图重投影（低成本强基线）
 # ---------------------------------------------------------------------------
 
 
@@ -212,7 +209,7 @@ def _depth_ray(
     depth_margin_m: float = 0.18,
     sample_step_m: float = 0.25,
 ) -> str:
-    """Check ray occlusion by reprojecting ray & target into causal historical depth frames."""
+    """将射线与目标点重投影到因果历史深度帧中以检测遮挡。"""
     if not causal_views:
         return "unknown"
     orig = np.asarray(origin_w, dtype=np.float64).reshape(3)
@@ -240,7 +237,7 @@ def _depth_ray(
         fy = fx
         cx, cy = 0.5 * float(w), 0.5 * float(h)
 
-        # 1. Check ray interior samples for physical occluders observed by this causal frame
+        # 1. 检查射线内部采样点是否被该因果帧观测到的物理遮挡物阻挡
         coincident = np.linalg.norm(cam_eye_w - orig) <= 1e-6
         if not coincident and len(ray_pts) > 0:
             pts_b = ray_pts @ R_bw.T + t_bw[None, :]
@@ -257,7 +254,7 @@ def _depth_ray(
                     if np.any(valid & (np.abs(d_meas - d_ray) <= float(depth_margin_m))):
                         return "occluded"
 
-        # 2. Direct target check ONLY when historical camera eye matches query viewpoint orig
+        # 2. 仅当历史相机光心与查询视点 orig 重合时，才直接校验目标深度
         if coincident:
             tgt_b = R_bw @ tgt + t_bw
             if tgt_b[0] > 0:
@@ -280,7 +277,7 @@ def _depth_ray(
 
 
 # ---------------------------------------------------------------------------
-# Hybrid Mesh First-Hit Occlusion Check (Method C)
+# 混合网格首次命中遮挡检测（方法 C）
 # ---------------------------------------------------------------------------
 
 
@@ -293,7 +290,7 @@ def _mesh_ray(
     target_margin_m: float = 0.30,
     min_range_m: float = 0.15,
 ) -> str:
-    """Check visibility using ``HybridSceneStore.raycast_first_hit`` (``unknown`` on holes)."""
+    """使用 ``HybridSceneStore.raycast_first_hit`` 检查可见性（网格空洞返回 ``unknown``）。"""
     orig = np.asarray(origin_w, dtype=np.float64).reshape(3)
     tgt = np.asarray(target_w, dtype=np.float64).reshape(3)
     delta = tgt - orig
@@ -309,7 +306,7 @@ def _mesh_ray(
     if hit is None:
         return "unknown"
     hit_dist = float(hit["distance_m"])
-    # Entity ordinals may change between prefixes. All methods use range evidence.
+    # 实体序号可能随前缀变化，因此所有方法均基于距离证据进行判定。
     if hit_dist < dist - target_margin_m:
         return "occluded"
     return "surface_match"
@@ -330,7 +327,7 @@ def check_occlusion_mesh_first_hit(origin_w, target_w, hybrid_store, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Benchmark Evaluator & ADR-0005 Gate Checker
+# 基准评测器与 ADR-0005 准入门禁检查器
 # ---------------------------------------------------------------------------
 
 
@@ -398,7 +395,7 @@ def _candidate_evidence(method, origin, cand, voxel, mesh, views, margin):
     targets = cand.surface_points_w or (cand.target_xyz_w,)
     rays = []
     for target in targets:
-        # Absolute surface uncertainty plus 1% range-dependent uncertainty.
+        # 绝对表面不确定度加上 1% 的距离相关不确定度。
         tolerance = margin + 0.01 * float(np.linalg.norm(np.subtract(target, origin)))
         if method == "voxel_ray" and voxel is not None:
             ray = voxel.ray_evidence(origin, target, target_margin_m=tolerance)
@@ -411,8 +408,8 @@ def _candidate_evidence(method, origin, cand, voxel, mesh, views, margin):
         rays.append(ray)
     valid = len(rays) - rays.count("unknown")
     blocked = rays.count("occluded")
-    # Require half the projected samples to carry evidence and a supermajority
-    # for suppression. Mixed evidence is retained without changing patch order.
+    # 要求至少半数投影采样点具备有效证据，且满足四分之三多数才判为遮挡抑制；
+    # 混合/矛盾证据予以保留，不改变面片排序。
     verdict = "unknown"
     if valid and valid * 2 >= len(rays):
         if blocked * 4 >= valid * 3:
@@ -439,7 +436,7 @@ def evaluate_occlusion_rerank_benchmark(
     top_k: int = 20,
     target_margin_m: float = 0.30,
 ) -> dict[str, Any]:
-    """Run A / B / depth_reproj / C on frozen ``(query, viewpoint)`` pairs with strict causality."""
+    """在严格因果约束下，于冻结的 ``(query, viewpoint)`` 样本对上运行 A / B / depth_reproj / C。"""
     if top_k < 1 or not math.isfinite(target_margin_m) or target_margin_m < 0:
         raise ValueError("top_k must be positive and target_margin_m must be finite and nonnegative")
     if causal_scene is None and (voxel_raycaster is not None or hybrid_store is not None):
@@ -457,7 +454,7 @@ def evaluate_occlusion_rerank_benchmark(
     verified = isinstance(causal_scene, FrozenBenchmark)
     frozen_samples = set(causal_scene.samples) if verified else set()
     views_pool = causal_scene.causal_views if isinstance(causal_scene, CausalOcclusionScene) else causal_views
-    # Keep only the active prefix. Per-query cutoffs need no unbounded store cache.
+    # 仅保留当前活跃前缀；按查询截止时间切片无需无界缓存。
     active_key = None
     build_latencies = []
     peak_payload = 0
@@ -643,7 +640,7 @@ def check_adr0005_mesh_occlusion_gate(
     metrics_by_method: Mapping[str, MethodEvalMetrics],
     *, held_out_pairs: Sequence[tuple[str, str, str]] = (), verified_holdout: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate ADR-0005 pre-registered acceptance gates for Method C vs cheap baselines."""
+    """评测方法 C 相对低成本基线的 ADR-0005 预注册验收门禁。"""
     c = metrics_by_method["mesh_first_hit"]
     cheap_candidates = [metrics_by_method["voxel_ray"], metrics_by_method["depth_reproj"]]
     if "patch_only" in metrics_by_method:
@@ -698,12 +695,12 @@ def check_adr0005_mesh_occlusion_gate(
 
 
 # ---------------------------------------------------------------------------
-# Offline Dataset Loading & Orchestration (invoked by thin CLI)
+# 离线数据集加载与编排（由轻量 CLI 调用）
 # ---------------------------------------------------------------------------
 
 
 def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], CausalOcclusionScene | FrozenBenchmark]:
-    """Load a frozen offline occlusion evaluation JSON into samples + causal scene."""
+    """将冻结的离线遮挡评测 JSON 加载为样本列表与因果场景。"""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if raw.get("schema") == "embodied_navigation.occlusion_dataset.v2":
         benchmark = FrozenBenchmark.load(raw)
@@ -779,7 +776,7 @@ def load_occlusion_dataset(path: Path) -> tuple[list[OcclusionPairSample], Causa
 
 
 def build_smoke_occlusion_benchmark() -> tuple[list[OcclusionPairSample], FrozenBenchmark]:
-    """Construct paired local point clouds and axial depth from the same pixels."""
+    """基于同一组像素构造成对的局部点云与轴向深度图。"""
     pose = np.eye(4)
     pose[0, 3] = -1.5
     depth = np.full((64, 64), 1.5)
@@ -822,7 +819,7 @@ def run_occlusion_eval(
     smoke: bool = False,
     top_k: int = 20,
 ) -> dict[str, Any]:
-    """Run offline occlusion comparison on a frozen dataset or synthetic smoke benchmark."""
+    """在冻结数据集或合成烟测基准上运行离线遮挡对比。"""
     if dataset is not None:
         samples, scene = load_occlusion_dataset(dataset)
     elif smoke:
