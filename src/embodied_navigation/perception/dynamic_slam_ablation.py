@@ -364,8 +364,22 @@ def sample_static_scene_voxels(voxel_m: float = 0.15) -> set[tuple[int, int, int
     return set(map(tuple, keys.tolist()))
 
 
-def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
-    """Run same-input 3-way ablation across crossing, head-on, occluded, and weak-texture."""
+def sample_truth_trajectory(
+    duration_s: float = 3.0,
+    dt_s: float = 0.005,
+) -> list[tuple[float, np.ndarray]]:
+    """采样仿真真值位姿轨迹，供基准消融与带噪运动代理共享同一真值基准。"""
+    traj_times = np.arange(0.0, duration_s + dt_s, dt_s)
+    return [(float(t), _robot_pose_fn(float(t))) for t in traj_times]
+
+
+def run_ablation_suite(
+    *,
+    duration_s: float = 3.0,
+    estimator_traj_samples: list[tuple[float, np.ndarray]] | None = None,
+    static_estimator_traj_samples: list[tuple[float, np.ndarray]] | None = None,
+) -> dict[str, Any]:
+    """在同一物理传感流上执行三路动态 SLAM 消融，可选注入带噪自车估计轨迹。"""
     rng = np.random.default_rng(42)
     T_bl, T_bc, K_full = default_extrinsics()
     img_res = 160
@@ -373,9 +387,11 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
     K_img = K_full.copy()
     K_img[:2] *= scale_k
 
-    # Pre-sample 200 Hz causal trajectory up to current evaluation horizon.
-    traj_times = np.arange(0.0, duration_s + 0.005, 0.005)
-    traj_samples = [(float(t), _robot_pose_fn(float(t))) for t in traj_times]
+    # 采样 200 Hz 物理真值轨迹（传感器渲染与光线求交始终以真实世界位姿为准）。
+    traj_samples = sample_truth_trajectory(duration_s=duration_s, dt_s=0.005)
+    est_samples = traj_samples if estimator_traj_samples is None else list(estimator_traj_samples)
+    if not est_samples:
+        raise ValueError("estimator_traj_samples 不能为空")
 
     # Scenario segments:
     # A) Crossing textured pedestrian (accelerates & zig-zags across corridor)
@@ -415,15 +431,17 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
             t_cur = round((step + 1) * dt_rgb, 6)
             if t_cur > duration_s:
                 break
-            causal_traj = Se3Trajectory([(ts, T) for ts, T in traj_samples if ts <= t_cur + 1e-9])
-            T_wb_cur = causal_traj.pose_at(t_cur)
+            truth_causal_traj = Se3Trajectory([(ts, T) for ts, T in traj_samples if ts <= t_cur + 1e-9])
+            T_wb_truth = truth_causal_traj.pose_at(t_cur)
+            est_causal_traj = Se3Trajectory([(ts, T) for ts, T in est_samples if ts <= t_cur + 1e-9])
+            T_wb_est = est_causal_traj.pose_at(t_cur)
             is_lidar_tick = (step % 3 == 2)
             lidar_pkt = (
-                simulate_32beam_scan(causal_traj, T_bl, t_cur, actors_fn, rng=rng)
+                simulate_32beam_scan(truth_causal_traj, T_bl, t_cur, actors_fn, rng=rng)
                 if is_lidar_tick
                 else None
             )
-            stream.append((step, t_cur, causal_traj, T_wb_cur, lidar_pkt))
+            stream.append((step, t_cur, est_causal_traj, T_wb_est, lidar_pkt, T_wb_truth))
         return stream
 
     def eval_mode(phase: str, mode: str, stream) -> dict[str, Any]:
@@ -452,8 +470,8 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
         occluded_phase_rejects = 0
         last_static_world = np.empty((0, 3), dtype=np.float64)
 
-        for step, t_cur, causal_traj, T_wb_cur, lidar_pkt in stream:
-            T_cw_cur = np.linalg.inv(T_wb_cur @ T_bc)
+        for step, t_cur, est_causal_traj, T_wb_est, lidar_pkt, T_wb_truth in stream:
+            T_cw_est = np.linalg.inv(T_wb_est @ T_bc)
             if lidar_pkt is not None:
                 pts_l, pt_times, gt_dyn = lidar_pkt
                 dyn_cnt = int(np.count_nonzero(gt_dyn))
@@ -465,7 +483,7 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
                         ghost_static_pts += dyn_cnt
                     continue
 
-                fres = lidar_filter.filter_scan(pts_l, pt_times, causal_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
+                fres = lidar_filter.filter_scan(pts_l, pt_times, est_causal_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
                 last_static_world = fres.static_points_world
                 if step >= 9:  # after initial 0.3s scene sweep builds ever-free
                     pred_dyn = fres.dynamic_mask
@@ -474,27 +492,27 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
                     fn += int(np.count_nonzero(~pred_dyn & gt_dyn))
                     ghost_static_pts += int(np.count_nonzero(~pred_dyn & gt_dyn))
 
-                tracker.update_from_lidar(fres.dynamic_points_world, t_cur, robot_pose_world=T_wb_cur)
+                tracker.update_from_lidar(fres.dynamic_points_world, t_cur, robot_pose_world=T_wb_est)
                 if mode == "lidar_kf_imm_tangential_photo" and tracker.last_lidar_matched_ids:
-                    gray = render_camera_frame(T_wb_cur, T_bc, K_full, actors_fn(t_cur), width=img_res, height=img_res, scale_k=scale_k)
+                    gray = render_camera_frame(T_wb_truth, T_bc, K_full, actors_fn(t_cur), width=img_res, height=img_res, scale_k=scale_k)
                     for tid in sorted(tracker.last_lidar_matched_ids):
                         tr = tracker.tracks.get(tid)
                         if tr is not None:
                             updater.build_reference_patch(
-                                tr, gray, K_img, T_cw_cur, ref_time_s=t_cur, static_points_world=last_static_world
+                                tr, gray, K_img, T_cw_est, ref_time_s=t_cur, static_points_world=last_static_world
                             )
             else:
                 if mode == "static_only":
                     continue
-                tracker.predict_all(t_cur, robot_pose_world=T_wb_cur)
+                tracker.predict_all(t_cur, robot_pose_world=T_wb_est)
                 if mode == "lidar_kf_imm_tangential_photo" and tracker.tracks:
-                    gray = render_camera_frame(T_wb_cur, T_bc, K_full, actors_fn(t_cur), width=img_res, height=img_res, scale_k=scale_k)
+                    gray = render_camera_frame(T_wb_truth, T_bc, K_full, actors_fn(t_cur), width=img_res, height=img_res, scale_k=scale_k)
                     for tr in tracker.tracks.values():
                         if tr.ref_visual_patch is None:
                             continue
                         vision_attempts += 1
                         vres = updater.evaluate_and_update(
-                            tr, gray, K_img, T_cw_cur, cur_time_s=t_cur, static_points_world=last_static_world
+                            tr, gray, K_img, T_cw_est, cur_time_s=t_cur, static_points_world=last_static_world
                         )
                         if vres.accepted:
                             vision_accepts += 1
@@ -516,7 +534,7 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
                             id_switches += 1
                         prev_best_tid = best_tr.track_id
                         err_vec = best_tr.position_world - gt_p
-                        cam_pos = (T_wb_cur @ T_bc)[:3, 3]
+                        cam_pos = (T_wb_truth @ T_bc)[:3, 3]
                         los = gt_p - cam_pos
                         los_u = los / max(1e-6, float(np.linalg.norm(los)))
                         rad_err = abs(float(np.dot(err_vec, los_u)))
@@ -546,17 +564,23 @@ def run_ablation_suite(*, duration_s: float = 3.0) -> dict[str, Any]:
             "_per_step_errs": per_step_errs,
         }
 
-    # Static 32-beam gap false-clear verification (walls + thin pillar + 14-deg ramp, zero actors)
-    # Independent 1.3s trajectory so short ablation runs (e.g. duration_s=0.5) never crash.
+    # 静态 32 线间隙防误擦验证：激光生成使用真值位姿，过滤器消费估计位姿轨迹。
     static_traj_samples = [(float(t), _robot_pose_fn(float(t))) for t in np.arange(0.0, 1.305, 0.005)]
+    if static_estimator_traj_samples is not None:
+        static_est_samples = list(static_estimator_traj_samples)
+    elif estimator_traj_samples is not None and est_samples[-1][0] >= 1.2 - 1e-9:
+        static_est_samples = [(ts, T) for ts, T in est_samples if ts <= 1.305]
+    else:
+        static_est_samples = static_traj_samples
     static_filter = PerPointDynamicLidarFilter(DynamicLidarFilterConfig(voxel_m=0.15))
     static_false_pts = 0
     static_total_pts = 0
     for step in range(12):
         t_cur = round((step + 1) * 0.1, 3)
-        causal_traj = Se3Trajectory([(ts, T) for ts, T in static_traj_samples if ts <= t_cur + 1e-9])
-        pts_l, pt_times, _ = simulate_32beam_scan(causal_traj, T_bl, t_cur, lambda _t: [], rng=rng)
-        res = static_filter.filter_scan(pts_l, pt_times, causal_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
+        truth_static_traj = Se3Trajectory([(ts, T) for ts, T in static_traj_samples if ts <= t_cur + 1e-9])
+        est_static_traj = Se3Trajectory([(ts, T) for ts, T in static_est_samples if ts <= t_cur + 1e-9])
+        pts_l, pt_times, _ = simulate_32beam_scan(truth_static_traj, T_bl, t_cur, lambda _t: [], rng=rng)
+        res = static_filter.filter_scan(pts_l, pt_times, est_static_traj, T_body_lidar=T_bl, ref_time_s=t_cur)
         static_total_pts += len(pts_l)
         static_false_pts += int(np.count_nonzero(res.dynamic_mask))
     gt_static_voxels = sample_static_scene_voxels(static_filter.config.voxel_m)
