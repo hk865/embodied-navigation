@@ -1024,7 +1024,15 @@ def _enrich_episode_record(
     *,
     resolved_scene: str,
     run_config: Mapping[str, Any],
+    effective_episode_id: str | None = None,
+    occurrence_index: int = 1,
 ) -> dict[str, Any]:
+    out_ep_id = effective_episode_id or ep.episode_id
+    dup_meta: dict[str, Any] = (
+        {"source_episode_id": ep.episode_id, "occurrence_index": int(occurrence_index)}
+        if (int(occurrence_index) > 1 or out_ep_id != ep.episode_id)
+        else {}
+    )
     raw_subs = [dict(s) for s in (rep.get("subtasks") or ()) if isinstance(s, Mapping)]
     by_id: dict[str, dict[str, Any]] = {
         str(s.get("subtask_id") or ""): s for s in raw_subs if s.get("subtask_id")
@@ -1061,7 +1069,8 @@ def _enrich_episode_record(
             "status": "crashed",
             "executor_mode": EXECUTOR_MODE,
             "benchmark": ep.benchmark,
-            "episode_id": ep.episode_id,
+            "episode_id": out_ep_id,
+            **dup_meta,
             "scene_id": ep.scene_id,
             "scene_code": ep.scene_code,
             "scene_split": classify_scene_split(ep.scene_id),
@@ -1080,7 +1089,8 @@ def _enrich_episode_record(
         "status": "ok",
         "executor_mode": EXECUTOR_MODE,
         "benchmark": ep.benchmark,
-        "episode_id": ep.episode_id,
+        "episode_id": out_ep_id,
+        **dup_meta,
         "scene_id": ep.scene_id,
         "scene_code": ep.scene_code,
         "scene_split": classify_scene_split(ep.scene_id),
@@ -1123,6 +1133,8 @@ def run_official_benchmark(
     memory_carryover: bool = True,
     goat_object_category_pool: bool = False,
     stop_advances_subtask: bool = False,
+    pre_stop_sensor_gate: bool = False,
+    max_pre_stop_rejects: int = 2,
     reset_occupancy_per_subtask: bool = False,
     parity_profile: str | None = None,
     max_context_tokens: int = 1_000_000,
@@ -1164,13 +1176,8 @@ def run_official_benchmark(
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
-    manifest = [
-        {"benchmark": bench, "scene_id": ep.scene_id, "episode_id": ep.episode_id,
-         "subtask_id": st.subtask_id, "report_path": str(_episode_artifact_path(out_root, ep).relative_to(out_root))}
-        for ep in episodes for st in ep.subtasks
-    ]
-    atomic_write_json(out_root / "manifest.json", {"planned_subtasks": manifest})
     if not episodes:
+        atomic_write_json(out_root / "manifest.json", {"planned_subtasks": []})
         empty = summarize_official_benchmark_records(
             [], benchmark=bench, total_target_episodes=0, parity_profile=profile.name,
         )
@@ -1186,13 +1193,6 @@ def run_official_benchmark(
     resolved_vision_endpoint = str(vision_endpoint or "").strip()
     if not resolved_vision_endpoint and vision_client is not None:
         resolved_vision_endpoint = str(getattr(vision_client, "endpoint", "") or "").strip()
-
-    records_by_key: dict[str, dict[str, Any]] = {}
-    grouped_pending: dict[str, list[tuple[str, OfficialEpisodeSpec, Path, dict[str, Any]]]] = {}
-    summary_lock = threading.Lock()
-
-    def _ep_key(ep: OfficialEpisodeSpec) -> str:
-        return f"{ep.scene_id}::{ep.episode_id}"
 
     # 避免将凭据和瞬态连接状态写入运行收据。
     client_config = getattr(chat_client, "config", None)
@@ -1211,16 +1211,15 @@ def run_official_benchmark(
         "dual_gate_euclidean_reference": "object_center",
     }
 
-    def _expected_run_config(ep: OfficialEpisodeSpec) -> dict[str, Any]:
-        seed_material = json.dumps([int(seed), bench, ep.scene_id, ep.episode_id]).encode()
+    def _expected_run_config(ep: OfficialEpisodeSpec, eff_ep_id: str, ep_sha: str) -> dict[str, Any]:
+        seed_material = json.dumps([int(seed), bench, ep.scene_id, eff_ep_id]).encode()
         effective_seed = int.from_bytes(hashlib.sha256(seed_material).digest()[:4], "big")
-        episode_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode()
         return {
             "benchmark": bench,
             "executor_mode": EXECUTOR_MODE,
             "evaluator_protocol": "profile_event_ledger",
             "parity_profile": {**asdict(profile), "column": profile.column, "comparator": profile.comparator},
-            "episode_sha256": hashlib.sha256(episode_bytes).hexdigest(),
+            "episode_sha256": ep_sha,
             "scene_dataset_config": str(scene_cfg_path.resolve()),
             "scene_config_sha256": config_digest,
             "scene_root": str(Path(scene_root).resolve()) if scene_root else None,
@@ -1249,6 +1248,8 @@ def run_official_benchmark(
             "memory_carryover": memory_carryover,
             "goat_object_category_pool": ep.goat_object_category_pool,
             "stop_advances_subtask": stop_advances_subtask,
+            "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
+            "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
             "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
             "surround_mode": surround_mode,
             "map_feed_mode": map_feed_mode,
@@ -1259,10 +1260,61 @@ def run_official_benchmark(
             "subtask_ids": [st.subtask_id for st in ep.subtasks],
         }
 
-    def _resume_matches(existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any]) -> bool:
+    # 为同场景内重复出现的 episode_id 生成确定性去重后缀，并在 manifest 同步记录输入与配置双指纹
+    seen_ep_keys: set[tuple[str, str]] = set()
+    seen_art_paths: set[Path] = set()
+    ep_slots: list[tuple[OfficialEpisodeSpec, str, Path, int, dict[str, Any]]] = []
+    for ep in episodes:
+        base_art = _episode_artifact_path(out_root, ep)
+        occ = 1
+        eff_ep_id = ep.episode_id
+        art_path = base_art
+        while (ep.scene_id, eff_ep_id) in seen_ep_keys or art_path in seen_art_paths:
+            occ += 1
+            eff_ep_id = f"{ep.episode_id}__dup{occ}"
+            art_path = base_art.with_name(f"{base_art.stem}__dup{occ}{base_art.suffix}")
+        seen_ep_keys.add((ep.scene_id, eff_ep_id))
+        seen_art_paths.add(art_path)
+        ep_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode()
+        ep_sha = hashlib.sha256(ep_bytes).hexdigest()
+        slot_cfg = _expected_run_config(ep, eff_ep_id, ep_sha)
+        cfg_bytes = json.dumps(slot_cfg, sort_keys=True, separators=(",", ":")).encode()
+        slot_cfg["fingerprint_sha256"] = hashlib.sha256(cfg_bytes).hexdigest()
+        ep_slots.append((ep, eff_ep_id, art_path, occ, slot_cfg))
+
+    manifest = [
+        {
+            "benchmark": bench,
+            "scene_id": ep.scene_id,
+            "episode_id": eff_ep_id,
+            "subtask_id": st.subtask_id,
+            "report_path": str(art_path.relative_to(out_root)),
+            "episode_sha256": slot_cfg["episode_sha256"],
+            "run_config_sha256": slot_cfg["fingerprint_sha256"],
+            **({"source_episode_id": ep.episode_id, "occurrence_index": occ} if occ > 1 else {}),
+        }
+        for ep, eff_ep_id, art_path, occ, slot_cfg in ep_slots
+        for st in ep.subtasks
+    ]
+    atomic_write_json(out_root / "manifest.json", {"planned_subtasks": manifest})
+
+    records_by_key: dict[str, dict[str, Any]] = {}
+    grouped_pending: dict[
+        str, list[tuple[str, OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
+    ] = {}
+    summary_lock = threading.Lock()
+
+    def _ep_key(scene_id: str, eff_ep_id: str) -> str:
+        return f"{scene_id}::{eff_ep_id}"
+
+    ordered_keys = [_ep_key(ep.scene_id, eff_ep_id) for ep, eff_ep_id, _, _, _ in ep_slots]
+
+    def _resume_matches(
+        existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any], eff_ep_id: str
+    ) -> bool:
         if existing.get("status") != "ok":
             return False
-        if existing.get("scene_id") != ep.scene_id or str(existing.get("episode_id")) != str(ep.episode_id):
+        if existing.get("scene_id") != ep.scene_id or str(existing.get("episode_id")) != str(eff_ep_id):
             return False
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
@@ -1270,12 +1322,23 @@ def run_official_benchmark(
         return rc == exp_cfg
 
     def _record_failure(
-        ep: OfficialEpisodeSpec, art_path: Path, run_config: Mapping[str, Any], reason: str,
-        resolved_scene: str = "", subtask_errors: Mapping[str, str] | None = None,
+        ep: OfficialEpisodeSpec,
+        eff_ep_id: str,
+        occ: int,
+        art_path: Path,
+        run_config: Mapping[str, Any],
+        reason: str,
+        resolved_scene: str = "",
+        subtask_errors: Mapping[str, str] | None = None,
     ) -> None:
+        dup_meta: dict[str, Any] = (
+            {"source_episode_id": ep.episode_id, "occurrence_index": occ}
+            if (occ > 1 or eff_ep_id != ep.episode_id)
+            else {}
+        )
         record = {
             "status": "crashed", "executor_mode": EXECUTOR_MODE, "error": reason, "benchmark": ep.benchmark,
-            "episode_id": ep.episode_id, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
+            "episode_id": eff_ep_id, **dup_meta, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
             "run_config": run_config, "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0, "episode_all_subtasks_sr_1_0m": 0.0,
@@ -1290,18 +1353,14 @@ def run_official_benchmark(
         }
         art_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(art_path, record)
-        records_by_key[_ep_key(ep)] = record
+        records_by_key[_ep_key(ep.scene_id, eff_ep_id)] = record
 
-    for ep in episodes:
-        art_path = _episode_artifact_path(out_root, ep)
-        key = _ep_key(ep)
-        exp_cfg = _expected_run_config(ep)
-        config_bytes = json.dumps(exp_cfg, sort_keys=True, separators=(",", ":")).encode()
-        exp_cfg["fingerprint_sha256"] = hashlib.sha256(config_bytes).hexdigest()
+    for ep, eff_ep_id, art_path, occ, exp_cfg in ep_slots:
+        key = _ep_key(ep.scene_id, eff_ep_id)
         if resume and art_path.is_file():
             try:
                 existing = json.loads(art_path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict) and _resume_matches(existing, ep, exp_cfg):
+                if isinstance(existing, dict) and _resume_matches(existing, ep, exp_cfg, eff_ep_id):
                     records_by_key[key] = existing
                     continue
             except (OSError, ValueError):
@@ -1310,19 +1369,19 @@ def run_official_benchmark(
         invalid_start = ep.start_position_hab is None or ep.start_rotation_xyzw is None
         if invalid_start or errors:
             reason = "invalid_episode_start" if invalid_start else "invalid_subtask_input"
-            _record_failure(ep, art_path, exp_cfg, reason, subtask_errors=errors)
+            _record_failure(ep, eff_ep_id, occ, art_path, exp_cfg, reason, subtask_errors=errors)
             continue
         try:
             resolved_scene = resolve_scene_path(
                 ep.scene_id, scene_dataset_config=scene_dataset_config, scene_root=scene_root,
             )
         except OSError as exc:
-            _record_failure(ep, art_path, exp_cfg, f"scene_resolution_failed: {exc}")
+            _record_failure(ep, eff_ep_id, occ, art_path, exp_cfg, f"scene_resolution_failed: {exc}")
             continue
-        grouped_pending.setdefault(resolved_scene, []).append((key, ep, art_path, exp_cfg))
+        grouped_pending.setdefault(resolved_scene, []).append((key, ep, eff_ep_id, occ, art_path, exp_cfg))
 
     def _flush_summary_locked() -> dict[str, Any]:
-        ordered = [records_by_key[_ep_key(ep)] for ep in episodes if _ep_key(ep) in records_by_key]
+        ordered = [records_by_key[k] for k in ordered_keys if k in records_by_key]
         summary = summarize_official_benchmark_records(
             ordered,
             benchmark=bench,
@@ -1332,6 +1391,8 @@ def run_official_benchmark(
         summary["subtasks_planned"] = len(manifest)
         summary["executor_privileges"] = privileges
         summary["stop_advances_subtask"] = stop_advances_subtask
+        summary["pre_stop_sensor_gate"] = bool(pre_stop_sensor_gate)
+        summary["max_pre_stop_rejects"] = max(0, int(max_pre_stop_rejects))
         summary["reset_occupancy_per_subtask"] = reset_occupancy_per_subtask
         summary["goat_object_category_pool"] = all(ep.goat_object_category_pool for ep in episodes) if episodes else False
         summary["turn_angle_deg"] = round(float(turn_angle_deg), 3)
@@ -1359,6 +1420,8 @@ def run_official_benchmark(
                 "stop_radius_m": float(stop_radius_m),
                 "memory_carryover": bool(memory_carryover),
                 "stop_advances_subtask": stop_advances_subtask,
+                "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
+                "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
                 "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
                 "vision_client": worker_vision,
                 "vision_enhance_overlay": bool(vision_enhance_overlay),
@@ -1403,22 +1466,32 @@ def run_official_benchmark(
             )
 
         except Exception as exc:
-            for key, ep, art_path, exp_cfg in scene_items:
-                _record_failure(ep, art_path, exp_cfg, f"scene_initialization_failed: {exc}", resolved_scene)
-            _flush_summary_locked()
+            with summary_lock:
+                for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items:
+                    _record_failure(
+                        ep, eff_ep_id, occ, art_path, exp_cfg,
+                        f"scene_initialization_failed: {exc}", resolved_scene,
+                    )
+                _flush_summary_locked()
             continue
 
         with host:
             def _run_episode(
                 key: str,
                 ep: OfficialEpisodeSpec,
+                eff_ep_id: str,
+                occ: int,
                 art_path: Path,
                 exp_cfg: Mapping[str, Any],
             ) -> tuple[str, dict[str, Any], Path]:
                 t0 = time.perf_counter()
-                safe_scene = _sanitize_token(ep.scene_code or Path(ep.scene_id).stem, "scene")
-                safe_ep = _sanitize_token(ep.episode_id, "episode")
-                sess_dir = out_root / "sessions" / f"{safe_scene}__{safe_ep}"
+                # 对完整相对报告路径追加短哈希后缀，彻底避免跨目录同分隔符的会话目录与 session_id 碰撞
+                rel_art = art_path.relative_to(out_root).as_posix()
+                rel_tag = hashlib.sha256(rel_art.encode("utf-8")).hexdigest()[:8]
+                safe_scene = art_path.parent.name
+                safe_ep = art_path.stem
+                sess_key = f"{safe_scene}__{safe_ep}__{rel_tag}"
+                sess_dir = out_root / "sessions" / sess_key
                 sess_dir.mkdir(parents=True, exist_ok=True)
                 sess_client = (
                     chat_client.clone_for_session()
@@ -1461,7 +1534,7 @@ def run_official_benchmark(
                         else {}
                     ),
                     shared_scene_host=host,
-                    session_id=f"{safe_scene}_{safe_ep}",
+                    session_id=sess_key,
                     eval_mode_label=f"official_{bench}",
                 )
                 record = _enrich_episode_record(
@@ -1469,6 +1542,8 @@ def run_official_benchmark(
                     rep,
                     resolved_scene=resolved_scene,
                     run_config=exp_cfg,
+                    effective_episode_id=eff_ep_id,
+                    occurrence_index=occ,
                 )
                 record["wall_s"] = round(float(record.get("wall_s") or (time.perf_counter() - t0)), 3)
                 return key, record, art_path
@@ -1476,16 +1551,22 @@ def run_official_benchmark(
             workers = max(1, min(workers_req, len(scene_items)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_to_meta = {
-                    pool.submit(_run_episode, key, ep, art_path, exp_cfg): (key, ep, art_path, exp_cfg)
-                    for key, ep, art_path, exp_cfg in scene_items
+                    pool.submit(_run_episode, key, ep, eff_ep_id, occ, art_path, exp_cfg): (
+                        key, ep, eff_ep_id, occ, art_path, exp_cfg
+                    )
+                    for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items
                 }
                 for fut in as_completed(fut_to_meta):
-                    key, ep, art_path, exp_cfg = fut_to_meta[fut]
+                    key, ep, eff_ep_id, occ, art_path, exp_cfg = fut_to_meta[fut]
                     try:
                         out_key, record, out_art = fut.result()
                     except Exception as exc:
-                        _record_failure(ep, art_path, exp_cfg, f"{type(exc).__name__}: {exc}", resolved_scene)
-                        _flush_summary_locked()
+                        with summary_lock:
+                            _record_failure(
+                                ep, eff_ep_id, occ, art_path, exp_cfg,
+                                f"{type(exc).__name__}: {exc}", resolved_scene,
+                            )
+                            _flush_summary_locked()
                         continue
                     with summary_lock:
                         out_art.parent.mkdir(parents=True, exist_ok=True)

@@ -93,12 +93,19 @@ def build_agent_system_prompt(
             "view=...)` to navigate directly toward a doorway, floor patch, or glimpsed object."
         )
     ap = str(approach_profile or "standard").strip().lower()
-    if ap == "strict_viewpoint":
+    if ap == "stretch_viewpoint":
+        extras.append(
+            "- Stretch Viewpoint Approach: for strict 0.10-0.25 m viewpoint benchmarks, do NOT call "
+            "`finish_task` from > 0.60 m away when floor space ahead is walkable. Close in right up "
+            "to the target front contour (via `goto_pixel` without overriding `standoff_m` so it auto-tightens "
+            "to ~0.15 m within 1.50 m, or `M*`) so visible foreground surface depth is <= 0.60 m before stopping."
+        )
+    elif ap == "strict_viewpoint":
         extras.append(
             "- Strict Viewpoint Approach: do NOT call `finish_task` from > 0.90 m away when floor "
-            "space ahead is walkable. Walk right up to the object's front edge (~0.35-0.45 m "
-            "standoff via `goto_pixel(..., standoff_m=0.38)` or `M*`) so visible foreground surface "
-            "depth is <= 0.90 m before stopping."
+            "space ahead is walkable. Walk right up to the object's front edge (via `goto_pixel` without "
+            "overriding `standoff_m`—~0.40 m far and auto-tightening to ~0.15 m when <= 1.25 m—or `M*`) "
+            "so visible foreground surface depth is <= 0.90 m before stopping."
         )
     if not extras:
         return AGENT_RUNTIME_SYSTEM_PROMPT

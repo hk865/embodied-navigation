@@ -573,6 +573,9 @@ def replay_run_directory(
         report_paths = sorted((root / "episodes").rglob("*.json"))
 
     observations = defaultdict(list)
+    report_ep_sha_by_path: dict[str, str] = {}
+    report_cfg_sha_by_path: dict[str, str] = {}
+    scene_meta_by_rel: dict[str, tuple[str, str, str, Any, dict[str, Any]]] = {}
     per_scene: dict[str, dict[str, Any]] = {}
     seen_scene_codes: set[str] = set()
     crashed_scenes: list[dict[str, Any]] = []
@@ -586,6 +589,13 @@ def replay_run_directory(
             scene_id = str(rep.get("scene_id") or "unknown")
             scene_code = extract_scene_code(scene_id)
             scene_status = str(rep.get("status") or "ok")
+            run_cfg = rep.get("run_config")
+            report_ep_sha_by_path[relative] = (
+                str(run_cfg.get("episode_sha256") or "") if isinstance(run_cfg, Mapping) else ""
+            )
+            report_cfg_sha_by_path[relative] = (
+                str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
+            )
             trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
             scene_recs = []
             for idx, sub in enumerate(rep["subtasks"], start=1):
@@ -618,15 +628,17 @@ def replay_run_directory(
                 "completed_subtasks": sum(1 for r in scene_recs if r.get("included")),
                 "error": str(rep.get("error") or "scene_crashed"),
             })
-        per_scene[relative] = {
-            "scene_id": scene_id, "scene_code": scene_code, "split": classify_scene_split(scene_id),
-            "status": scene_status, "eval_mode": rep.get("eval_mode"),
-            "reported_1p8m": {k: rep.get(k) for k in ("sr", "osr", "spl", "false_stops")},
-            "parity": _aggregate_records(scene_recs),
-        }
+        scene_meta_by_rel[relative] = (
+            scene_id,
+            scene_code,
+            scene_status,
+            rep.get("eval_mode"),
+            {k: rep.get(k) for k in ("sr", "osr", "spl", "false_stops")},
+        )
 
     records = []
     reconciliation = []
+    reconciled_by_rel: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for key in sorted(set(planned) | set(observations)):
         rows = observations.get(key, ())
         if has_plan and key not in planned:
@@ -634,8 +646,17 @@ def replay_run_directory(
         elif len(rows) > 1:
             status = "duplicate"
         elif rows:
-            status = "read"
-            records.append(rows[0])
+            plan_row = planned.get(key) or {}
+            plan_sha = str(plan_row.get("episode_sha256") or "")
+            rep_sha = report_ep_sha_by_path.get(rows[0]["report_path"], "")
+            plan_cfg_sha = str(plan_row.get("run_config_sha256") or "")
+            rep_cfg_sha = report_cfg_sha_by_path.get(rows[0]["report_path"], "")
+            if has_plan and ((plan_sha and rep_sha != plan_sha) or (plan_cfg_sha and rep_cfg_sha != plan_cfg_sha)):
+                status = "stale"
+            else:
+                status = "read"
+                records.append(rows[0])
+                reconciled_by_rel[rows[0]["report_path"]].append(rows[0])
         elif planned[key].get("report_path") in corrupt_reports:
             status = "corrupt"
         elif key[:3] in failed_episodes:
@@ -646,6 +667,14 @@ def replay_run_directory(
             **dict(zip(key_fields, key)), "status": status,
             "report_paths": [r["report_path"] for r in rows] or [planned[key].get("report_path")],
         })
+
+    for relative, (scene_id, scene_code, scene_status, eval_mode, rep_1p8) in scene_meta_by_rel.items():
+        per_scene[relative] = {
+            "scene_id": scene_id, "scene_code": scene_code, "split": classify_scene_split(scene_id),
+            "status": scene_status, "eval_mode": eval_mode,
+            "reported_1p8m": rep_1p8,
+            "parity": _aggregate_records(reconciled_by_rel.get(relative, ())),
+        }
 
     expected_codes = sorted({extract_scene_code(s) for s in expected_scenes if str(s).strip()}
                             or {extract_scene_code(key[1]) for key in planned})

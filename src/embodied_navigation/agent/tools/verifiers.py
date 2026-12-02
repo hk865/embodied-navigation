@@ -26,6 +26,8 @@ class ObjectNavFinishVerifier:
         max_surface_distance_m: float | None = None,
         min_forward_clearance_m: float = 0.40,
         stop_advances_subtask: bool = False,
+        pre_stop_sensor_gate: bool = False,
+        max_pre_stop_rejects: int = 2,
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
         self.daemon = daemon
@@ -37,10 +39,29 @@ class ObjectNavFinishVerifier:
             else None
         )
         self.min_forward_clearance_m = max(0.0, float(min_forward_clearance_m))
-        self.stop_advances_subtask = stop_advances_subtask
+        self.stop_advances_subtask = bool(stop_advances_subtask)
+        self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
+        self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
+        self.pre_stop_rejects = 0
+        self.pre_stop_reject_reasons: list[str] = []
         self.on_attempt_cb = on_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
+
+    def _finalize_gate_result(self, res: FinishCheckResult) -> FinishCheckResult:
+        """统一收口停前门控结果：官方首停模式下仅记录/放行真正提交环境的 STOP，防死锁计数器拦截内部早退。"""
+        if self.stop_advances_subtask:
+            if not res.allowed:
+                self.pre_stop_rejects += 1
+                self.pre_stop_reject_reasons.append(str(res.reason))
+                meta = dict(res.metadata)
+                meta["pre_stop_reject_count"] = self.pre_stop_rejects
+                meta["max_pre_stop_rejects"] = self.max_pre_stop_rejects
+                return FinishCheckResult(allowed=False, reason=res.reason, metadata=meta)
+            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata=dict(res.metadata))
+        if self.on_attempt_cb:
+            self.on_attempt_cb(res)
+        return res
 
     def __call__(self, call: ToolCall) -> FinishCheckResult:
         claimed = call.arguments.get("target_label")
@@ -52,14 +73,30 @@ class ObjectNavFinishVerifier:
             res = FinishCheckResult(
                 allowed=False,
                 reason="target_label_mismatch",
-                metadata={"claimed": claimed, "expected": self.target_category},
+                metadata={
+                    "claimed": claimed,
+                    "expected": self.target_category,
+                    "hint": (
+                        f"STOP rejected: target_label '{claimed}' does not match '{self.target_category}'. "
+                        f"Pass target_label='{self.target_category}' or omit target_label."
+                    ),
+                },
             )
             if self.on_attempt_cb and not self.stop_advances_subtask:
                 self.on_attempt_cb(res)
             return res
 
-        if self.stop_advances_subtask:
-            res = FinishCheckResult(allowed=True, reason="subtask_stop")
+        if self.stop_advances_subtask and (
+            not self.pre_stop_sensor_gate or self.pre_stop_rejects >= self.max_pre_stop_rejects
+        ):
+            meta: dict[str, Any] = {}
+            if self.pre_stop_sensor_gate and self.pre_stop_rejects >= self.max_pre_stop_rejects:
+                meta = {
+                    "pre_stop_bypassed_after_limit": True,
+                    "pre_stop_reject_count": self.pre_stop_rejects,
+                    "max_pre_stop_rejects": self.max_pre_stop_rejects,
+                }
+            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata=meta)
             if self.on_attempt_cb:
                 self.on_attempt_cb(res)
             return res
@@ -69,7 +106,7 @@ class ObjectNavFinishVerifier:
         best_det: Any = None
 
         # 当前帧检测结果的易混淆类别与低置信度停止拦截（防止卧室床头柜/
-        # 斗柜/玄关桌绕过 'table' 停止门控）。
+        # 斗柜/玄关桌绕过 'table' 停止门控，并防止镜面/窗户/门框误触发 'mirror' 早停）。
         _CONFUSABLE_FOR_TARGET: dict[str, frozenset[str]] = {
             "table": frozenset(
                 {
@@ -91,6 +128,7 @@ class ObjectNavFinishVerifier:
             "chair": frozenset({"bed", "couch", "sofa", "table", "cabinet", "toilet"}),
             "couch": frozenset({"bed", "chair", "table", "ottoman", "bench"}),
             "bed": frozenset({"couch", "sofa", "table", "dresser"}),
+            "mirror": frozenset({"window", "window with daylight", "glass", "door", "picture", "painting", "tv", "screen"}),
         }
         _MIN_TARGET_SCORE: dict[str, float] = {"table": 0.45}
 
@@ -104,34 +142,43 @@ class ObjectNavFinishVerifier:
                 and float(g.surface_distance_m) <= (self.stop_radius_m + 0.6)
             ]
             if near_matches:
-                best_det = max(near_matches, key=lambda d: float(d.score))
-                conf_winner: tuple[str, float] | None = None
-                for clbl, csc in (best_det.candidate_scores or {}).items():
-                    cl_norm = str(clbl).strip().lower()
-                    if (
-                        any(cf in cl_norm for cf in conf_set)
-                        and float(csc) >= float(best_det.score) - 0.08
-                    ):
-                        if conf_winner is None or float(csc) > conf_winner[1]:
-                            conf_winner = (cl_norm, float(csc))
-                # 同时检查同一帧上空间重叠且置信度更高的易混淆类别检测框
-                if conf_winner is None and conf_set:
-                    for other in self.daemon.current_detections:
-                        ol_norm = str(other.label).strip().lower()
-                        if not any(cf in ol_norm for cf in conf_set):
-                            continue
-                        dx = float(other.local_xyz[0]) - float(best_det.local_xyz[0])
-                        dy = float(other.local_xyz[1]) - float(best_det.local_xyz[1])
-                        if math.hypot(dx, dy) <= 0.65 and float(other.score) >= float(best_det.score) - 0.05:
-                            conf_winner = (ol_norm, float(other.score))
-                            break
-                if best_det.abstain or conf_winner is not None:
-                    cname = conf_winner[0] if conf_winner is not None else "ambiguous_confusor"
+                # 逐个评估近距同类检测是否被混淆类别压倒，避免单块噪声检测连累同帧的清晰目标实例
+                clean_matches: list[Any] = []
+                rejected_reasons: list[tuple[Any, str]] = []
+                for cand in near_matches:
+                    conf_winner: tuple[str, float] | None = None
+                    for clbl, csc in (cand.candidate_scores or {}).items():
+                        cl_norm = str(clbl).strip().lower()
+                        if (
+                            any(cf in cl_norm for cf in conf_set)
+                            and float(csc) >= float(cand.score) - 0.08
+                        ):
+                            if conf_winner is None or float(csc) > conf_winner[1]:
+                                conf_winner = (cl_norm, float(csc))
+                    # 同时检查同一帧上空间重叠且置信度更高的易混淆类别检测框
+                    if conf_winner is None and conf_set:
+                        for other in self.daemon.current_detections:
+                            ol_norm = str(other.label).strip().lower()
+                            if not any(cf in ol_norm for cf in conf_set):
+                                continue
+                            dx = float(other.local_xyz[0]) - float(cand.local_xyz[0])
+                            dy = float(other.local_xyz[1]) - float(cand.local_xyz[1])
+                            if math.hypot(dx, dy) <= 0.65 and float(other.score) >= float(cand.score) - 0.05:
+                                conf_winner = (ol_norm, float(other.score))
+                                break
+                    if cand.abstain or conf_winner is not None:
+                        cname = conf_winner[0] if conf_winner is not None else "ambiguous_confusor"
+                        rejected_reasons.append((cand, cname))
+                    else:
+                        clean_matches.append(cand)
+
+                if not clean_matches:
+                    bad_det, cname = max(rejected_reasons, key=lambda item: float(item[0].score))
                     res = FinishCheckResult(
                         allowed=False,
                         reason="confusable_class_override",
                         metadata={
-                            "target_score": round(float(best_det.score), 3),
+                            "target_score": round(float(bad_det.score), 3),
                             "confusable_label": cname,
                             "hint": (
                                 f"STOP rejected: this object looks more like '{cname}' than a genuine "
@@ -139,9 +186,8 @@ class ObjectNavFinishVerifier:
                             ),
                         },
                     )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
+                    return self._finalize_gate_result(res)
+                best_det = max(clean_matches, key=lambda d: float(d.score))
                 if float(best_det.score) < min_req and not (
                     self.daemon.latest_disambiguated_ok
                     and self.daemon.latest_disambiguated_kf == kf_id
@@ -159,9 +205,7 @@ class ObjectNavFinishVerifier:
                             ),
                         },
                     )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
+                    return self._finalize_gate_result(res)
 
         # 当启用精确像素掩码后端（SAM 3）时，要求当前关键帧具备视觉掩码共识，
         # 以免无根据的 VLM 臆测或楼梯扶手误检幻觉通过停止校验。
@@ -211,6 +255,12 @@ class ObjectNavFinishVerifier:
                 ):
                     clearance_m = sweep["verified_free_m"] if sweep else None
                     clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
+                    near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25
+                    approach_hint = (
+                        "goto_pixel(..., standoff_m=0.15)"
+                        if float(measured_surface_m) <= near_thresh
+                        else "goto_pixel(...) without overriding standoff_m"
+                    )
                     res = FinishCheckResult(
                         allowed=False,
                         reason="target_surface_too_far",
@@ -225,13 +275,11 @@ class ObjectNavFinishVerifier:
                                 f"STOP rejected: visible '{self.target_category}' foreground depth is "
                                 f"{measured_surface_m:.2f} m (> {self.max_surface_distance_m:.2f} m strict gate) "
                                 f"with {clr_note} walkable clearance ahead (bearing {bearing_deg:+.0f}deg). "
-                                f"Approach closer via goto_pixel(standoff_m=0.38) or maneuver before stopping."
+                                f"Approach closer via {approach_hint} or maneuver before stopping."
                             ),
                         },
                     )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
+                    return self._finalize_gate_result(res)
 
         if not ver.allowed and self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3":
             hint = (
@@ -248,9 +296,7 @@ class ObjectNavFinishVerifier:
             reason=ver.reason,
             metadata={**ver.to_dict(), "hint": hint},
         )
-        if self.on_attempt_cb:
-            self.on_attempt_cb(res)
-        return res
+        return self._finalize_gate_result(res)
 
 
 class ReportFinishVerifier:

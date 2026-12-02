@@ -17,6 +17,18 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 )
 
 
+_FOLLOWER_GOAL_RADIUS_BY_PROFILE: dict[str, float] = {
+    "stretch_viewpoint": 0.08,
+    "strict_viewpoint": 0.12,
+    "standard": 0.45,
+}
+_STRAIGHT_THRESH_BY_PROFILE: dict[str, float] = {
+    "stretch_viewpoint": 0.18,
+    "strict_viewpoint": 0.25,
+    "standard": 0.65,
+}
+
+
 class EpisodeStepper:
     """封装有界 Habitat-Sim 步进执行与每步 oracle 接近度统计。"""
 
@@ -121,8 +133,8 @@ class EpisodeStepper:
 
                 def _run_chunk(raw_sim: Any, n_steps: int = chunk, p: dict[str, Any] = prog) -> None:
                     if follower_box[0] is None:
-                        follower_radius = (
-                            0.25 if self.approach_profile == "strict_viewpoint" else 0.45
+                        follower_radius = _FOLLOWER_GOAL_RADIUS_BY_PROFILE.get(
+                            self.approach_profile, 0.45
                         )
                         follower_box[0] = habitat_sim.GreedyGeodesicFollower(
                             raw_sim.pathfinder,
@@ -172,8 +184,8 @@ class EpisodeStepper:
             float(goal_mem[0]) - float(end_mem[0]),
             float(goal_mem[1]) - float(end_mem[1]),
         )
-        straight_thresh = 0.35 if self.approach_profile == "strict_viewpoint" else 0.65
-        if residual_geo <= straight_thresh and abs(float(end_h[1] - snapped[1])) <= 0.35:
+        straight_thresh = _STRAIGHT_THRESH_BY_PROFILE.get(self.approach_profile, 0.65)
+        if ferr is None and residual_geo <= straight_thresh and abs(float(end_h[1] - snapped[1])) <= 0.35:
             st_str, reason = "completed", "waypoint_reached"
         elif taken == 0:
             st_str, reason = "blocked", (ferr or "follower_no_action")

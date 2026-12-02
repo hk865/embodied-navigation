@@ -31,6 +31,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Accept every instance in the GOAT object task category.")
     parser.add_argument("--stop-advances-subtask", action="store_true",
                         help="Advance the sequential task at its first STOP.")
+    parser.add_argument("--pre-stop-sensor-gate", action="store_true",
+                        help="Run pure-sensor pre-STOP gate before committing subtask STOP.")
+    parser.add_argument("--max-pre-stop-rejects", type=int, default=2,
+                        help="Maximum internal sensor pre-STOP rejections per subtask before allowing STOP (target_label_mismatch stays hard-rejected).")
     parser.add_argument("--reset-occupancy-per-subtask", action="store_true",
                         help="Start each subtask with a fresh occupancy map.")
     parser.add_argument("--episodes", required=True, help="Path to .json.gz file or dataset directory.")
@@ -136,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         parity_profile=args.parity_profile or ("objectnav_v2_stretch" if args.benchmark == "objectnav_v2" else None),
         goat_object_category_pool=args.goat_object_category_pool,
         stop_advances_subtask=args.stop_advances_subtask,
+        pre_stop_sensor_gate=args.pre_stop_sensor_gate,
+        max_pre_stop_rejects=int(args.max_pre_stop_rejects),
         reset_occupancy_per_subtask=args.reset_occupancy_per_subtask,
         chat_client=chat_client,
         benchmark=args.benchmark,

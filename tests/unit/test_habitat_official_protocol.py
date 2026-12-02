@@ -173,3 +173,111 @@ class OfficialProtocolTests(unittest.TestCase):
         self.assertEqual(seeds, [first_seed] * 4)
         run([changed], seed=43)
         self.assertNotEqual(seeds[-1], first_seed)
+
+    def test_duplicate_scene_episode_ids_preserve_unique_files_and_replay_denominator(self):
+        """验证同场景重复 episode_id 写盘不互相覆盖，且离线回放与断点续跑 100% 对账。"""
+        out = self.root / "dup_out"
+        ep1 = self.load("objectnav_v2")
+        ep2 = replace(ep1, start_position_hab=(2.0, 0.0, 0.0))
+        ep3 = replace(ep1, start_position_hab=(3.0, 0.0, 0.0))
+        ran_starts: list[tuple[float, ...]] = []
+
+        class Client:
+            model = "model-dup"
+
+        class Runner:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def run_sequential_episode(self, subtasks, *, start_hab, **kwargs):
+                ran_starts.append(tuple(float(v) for v in start_hab))
+                return {"subtasks": [{"subtask_id": subtasks[0].subtask_id, "valid_gt": True,
+                                      "stop_called": True, "first_stop_gt_geo_m": 0.08,
+                                      "first_stop_traveled_m": 2.0, "optimal_geodesic_m": 2.0}]}
+
+        with patch.object(official, "SharedHabitatSceneHost", return_value=nullcontext()):
+            summary = official.run_official_benchmark(
+                [ep1, ep2, ep3],
+                scene_dataset_config=self.config,
+                output_dir=out,
+                chat_client=Client(),
+                benchmark="objectnav_v2",
+                max_workers=1,
+                pre_stop_sensor_gate=True,
+                sim_factory_override=lambda scene: lambda: None,
+                runner_factory_override=lambda **kw: Runner(**kw),
+            )
+        self.assertEqual(summary["episodes_completed_ok"], 3)
+        self.assertTrue(summary["pre_stop_sensor_gate"])
+        self.assertEqual(len(ran_starts), 3)
+        self.assertTrue((out / "episodes/00801/a.json").is_file())
+        self.assertTrue((out / "episodes/00801/a__dup2.json").is_file())
+        self.assertTrue((out / "episodes/00801/a__dup3.json").is_file())
+
+        replay = replay_run_directory(out)
+        denom = replay["denominator_reconciliation"]
+        self.assertEqual((denom["subtasks_planned"], denom["subtasks_read"], denom["subtasks_valid_gt"]), (3, 3, 3))
+        self.assertEqual({r["status"] for r in denom["subtask_receipts"]}, {"read"})
+        self.assertEqual(
+            {r["report_paths"][0] for r in denom["subtask_receipts"]},
+            {"episodes/00801/a.json", "episodes/00801/a__dup2.json", "episodes/00801/a__dup3.json"},
+        )
+
+        # 断点续跑时全部 3 个去重槽位均应命中缓存、零重跑
+        with patch.object(official, "SharedHabitatSceneHost", return_value=nullcontext()):
+            official.run_official_benchmark(
+                [ep1, ep2, ep3],
+                scene_dataset_config=self.config,
+                output_dir=out,
+                chat_client=Client(),
+                benchmark="objectnav_v2",
+                max_workers=1,
+                pre_stop_sensor_gate=True,
+                resume=True,
+                sim_factory_override=lambda scene: lambda: None,
+                runner_factory_override=lambda **kw: Runner(**kw),
+            )
+        self.assertEqual(len(ran_starts), 3)
+
+        # 验证乱序后的 manifest 若尚未覆盖磁盘旧报告，或配置 run_config_sha256 变更时，replay_run_directory 均标为 stale
+        man = json.loads((out / "manifest.json").read_text())
+        swapped = list(man["planned_subtasks"])
+        swapped[0]["episode_sha256"], swapped[1]["episode_sha256"] = (
+            swapped[1]["episode_sha256"], swapped[0]["episode_sha256"]
+        )
+        swapped[2]["run_config_sha256"] = "cfg_changed_sha"
+        (out / "manifest.json").write_text(json.dumps({"planned_subtasks": swapped}))
+        stale_replay = replay_run_directory(out)
+        stale_statuses = {r["episode_id"]: r["status"] for r in stale_replay["denominator_reconciliation"]["subtask_receipts"]}
+        self.assertEqual(stale_statuses, {"a": "stale", "a__dup2": "stale", "a__dup3": "stale"})
+        # 过期 stale 旧报告不得污染逐场景 per_scene 指标
+        self.assertEqual(stale_replay["per_scene"]["episodes/00801/a.json"]["parity"]["n_included"], 0)
+        self.assertEqual(stale_replay["per_scene"]["episodes/00801/a__dup3.json"]["parity"]["n_included"], 0)
+
+        # 验证跨场景同分隔符 (a/b__c vs a__b/c) 与字面量 a_b__dup2 的会话目录和 session_id 严格隔离
+        col_out = self.root / "col_out"
+        ep_s1 = replace(ep1, episode_id="a/b", start_position_hab=(1.0, 0.0, 0.0))
+        ep_s2 = replace(ep1, episode_id="a/b", start_position_hab=(2.0, 0.0, 0.0))
+        ep_s3 = replace(ep1, episode_id="a_b__dup2", start_position_hab=(3.0, 0.0, 0.0))
+        ep_s4 = replace(ep1, scene_code="a", scene_id="a-house/h.glb", episode_id="b__c")
+        ep_s5 = replace(ep1, scene_code="a__b", scene_id="a__b-house/h.glb", episode_id="c")
+        seen_sessions: list[tuple[str, str]] = []
+
+        class SessRunner(Runner):
+            def run_sequential_episode(self, subtasks, *, session_id=None, **kwargs):
+                seen_sessions.append((str(self.kwargs["output_dir"].name), str(session_id)))
+                return super().run_sequential_episode(subtasks, **kwargs)
+
+        with patch.object(official, "SharedHabitatSceneHost", return_value=nullcontext()):
+            official.run_official_benchmark(
+                [ep_s1, ep_s2, ep_s3, ep_s4, ep_s5],
+                scene_dataset_config=self.config,
+                output_dir=col_out,
+                chat_client=Client(),
+                benchmark="objectnav_v2",
+                max_workers=1,
+                sim_factory_override=lambda scene: lambda: None,
+                runner_factory_override=lambda **kw: SessRunner(**kw),
+            )
+        self.assertEqual(len({d for d, _ in seen_sessions}), 5)
+        self.assertEqual(len({sid for _, sid in seen_sessions}), 5)

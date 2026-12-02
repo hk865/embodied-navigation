@@ -1510,6 +1510,183 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             tool_map["scan_surroundings"](ToolCall("sc1", "scan_surroundings", {"angle_deg": 60, "direction": "left"}))
             self.assertEqual(prim_calls, [("turn_left", 2)])
 
+    def test_pre_stop_sensor_gate_under_stop_advances_subtask(self) -> None:
+        """验证首停切题模式下停前纯感知门控会先拦截远距/易混淆误判，并在达上限后防死锁放行。"""
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            daemon = _StrictVerifierFakeDaemon(out_dir, depth_val=1.22)
+            attempts: list[object] = []
+            verifier = ObjectNavFinishVerifier(
+                daemon=daemon,
+                target_category="chair",
+                stop_radius_m=1.2,
+                max_surface_distance_m=0.92,
+                stop_advances_subtask=True,
+                pre_stop_sensor_gate=True,
+                max_pre_stop_rejects=2,
+                on_attempt_cb=attempts.append,
+            )
+            # 1) 1.22 m 超出 0.92 m 且前方可走 -> 内部拦截，不触发 on_attempt_cb
+            r1 = verifier(ToolCall("f1", "finish_task", {"target_label": "chair"}))
+            self.assertFalse(r1.allowed)
+            self.assertEqual(r1.reason, "target_surface_too_far")
+            self.assertEqual(r1.metadata["pre_stop_reject_count"], 1)
+            self.assertEqual(len(attempts), 0)
+
+            # 2) 拉近到 0.78 m -> 放行并保持 reason='subtask_stop'，只触发 1 次 on_attempt_cb
+            daemon.sim.depth_val = 0.78
+            r2 = verifier(ToolCall("f2", "finish_task", {"target_label": "chair"}))
+            self.assertTrue(r2.allowed)
+            self.assertEqual(r2.reason, "subtask_stop")
+            self.assertEqual(len(attempts), 1)
+
+            # 3) 连续被拒停达到 max_pre_stop_rejects=2 上限后，防死锁放行提交环境 STOP
+            daemon_cap = _StrictVerifierFakeDaemon(out_dir / "cap", depth_val=1.22)
+            cap_attempts: list[object] = []
+            verifier_cap = ObjectNavFinishVerifier(
+                daemon=daemon_cap,
+                target_category="chair",
+                stop_radius_m=1.2,
+                max_surface_distance_m=0.92,
+                stop_advances_subtask=True,
+                pre_stop_sensor_gate=True,
+                max_pre_stop_rejects=2,
+                on_attempt_cb=cap_attempts.append,
+            )
+            self.assertFalse(verifier_cap(ToolCall("c1", "finish_task", {"target_label": "chair"})).allowed)
+            self.assertFalse(verifier_cap(ToolCall("c2", "finish_task", {"target_label": "chair"})).allowed)
+            self.assertEqual(len(cap_attempts), 0)
+            c3 = verifier_cap(ToolCall("c3", "finish_task", {"target_label": "chair"}))
+            self.assertTrue(c3.allowed)
+            self.assertEqual(c3.reason, "subtask_stop")
+            self.assertTrue(c3.metadata.get("pre_stop_bypassed_after_limit"))
+            self.assertEqual(len(cap_attempts), 1)
+
+            # 4) mirror 遇到高分 confusor（如 window with daylight）应被拦截
+            daemon_mirror = _StrictVerifierFakeDaemon(out_dir / "mirror", depth_val=0.80)
+            daemon_mirror.det = GroundedDetection(
+                det_id="V1",
+                label="mirror",
+                score=0.90,
+                box_xyxy=(20.0, 16.0, 44.0, 48.0),
+                local_xyz=(0.80, 0.0, 0.0),
+                extent_xyz_m=(0.5, 0.5, 0.6),
+                surface_distance_m=0.80,
+                planar_depth_m=0.80,
+                bearing_deg=0.0,
+                valid_pixels=int(daemon_mirror.det.mask.sum()),  # type: ignore[union-attr]
+                backend="sam3",
+                mask=daemon_mirror.det.mask,
+                abstain=False,
+                candidate_scores={"mirror": 0.90, "window with daylight": 0.88},
+            )
+            daemon_mirror.current_detections = [daemon_mirror.det]
+            verifier_mirror = ObjectNavFinishVerifier(
+                daemon=daemon_mirror,
+                target_category="mirror",
+                stop_radius_m=1.2,
+                max_surface_distance_m=0.92,
+                stop_advances_subtask=True,
+                pre_stop_sensor_gate=True,
+            )
+            rm = verifier_mirror(ToolCall("m1", "finish_task", {"target_label": "mirror"}))
+            self.assertFalse(rm.allowed)
+            self.assertEqual(rm.reason, "confusable_class_override")
+
+            # 5) 同帧高分噪声 mirror (0.90) 与清晰干净 mirror (0.80) 共存时，不被高分噪声候选误杀
+            clean_mirror = GroundedDetection(
+                det_id="V2",
+                label="mirror",
+                score=0.80,
+                box_xyxy=(24.0, 18.0, 40.0, 44.0),
+                local_xyz=(0.75, 0.0, 0.0),
+                extent_xyz_m=(0.5, 0.5, 0.6),
+                surface_distance_m=0.75,
+                planar_depth_m=0.75,
+                bearing_deg=0.0,
+                valid_pixels=int(daemon_mirror.det.mask.sum()),  # type: ignore[union-attr]
+                backend="sam3",
+                mask=daemon_mirror.det.mask,
+                abstain=False,
+                candidate_scores={"mirror": 0.80},
+            )
+            daemon_mirror.memory.add_or_fuse_object(
+                label="mirror", keyframe_id="kf_0001", local_xyz=[0.75, 0.0, 0.0],
+                confidence=0.80, producer="sam3",
+            )
+            daemon_mirror.current_detections = [daemon_mirror.det, clean_mirror]
+            rm_clean = verifier_mirror(ToolCall("m2", "finish_task", {"target_label": "mirror"}))
+            self.assertTrue(rm_clean.allowed)
+            self.assertEqual(rm_clean.reason, "subtask_stop")
+
+            # 6) target_label_mismatch 应附带明确的恢复提示 hint
+            rm_lbl = verifier_mirror(ToolCall("m3", "finish_task", {"target_label": "chair"}))
+            self.assertFalse(rm_lbl.allowed)
+            self.assertEqual(rm_lbl.reason, "target_label_mismatch")
+            self.assertIn("target_label", rm_lbl.metadata.get("hint", ""))
+
+    def test_strict_two_stage_and_stretch_viewpoint_tight_approach(self) -> None:
+        """验证 strict 二阶段近距收紧至 0.15 m 与 stretch_viewpoint 配置文件行为。"""
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            daemon = _StrictVerifierFakeDaemon(out_dir, depth_val=1.0)
+            daemon.memory.graph.objects.clear()
+            daemon.memory.add_or_fuse_object(
+                label="chair",
+                keyframe_id="kf_0001",
+                local_xyz=[1.0, 0.0, 0.4],
+                confidence=0.95,
+                producer="sam3",
+            )
+            captured_goals: list[list[float]] = []
+
+            def _step_goal(goal_mem):
+                captured_goals.append([float(v) for v in goal_mem])
+                return {"status": "completed", "traveled_m": 0.6, "primitives": 3}
+
+            # 1) strict_viewpoint 在 <= 1.25 m 近距时自动收缩至 0.15 m standoff
+            tools_strict = build_agent_tools(
+                daemon=daemon,
+                active_target_getter=lambda: "chair",
+                step_goal_fn=_step_goal,
+                step_primitives_fn=lambda a, c: {"status": "completed", "primitives": c},
+                approach_profile="strict_viewpoint",
+            )
+            t_strict = {sp.name: fn for sp, fn in tools_strict}
+            t_strict["navigate_to"](ToolCall("n_near", "navigate_to", {"target_id": "M1"}))
+            self.assertAlmostEqual(captured_goals[-1][0], 0.85, delta=0.05)
+
+            g_res = t_strict["goto_pixel"](ToolCall("g_near", "goto_pixel", {"pixel_xy": [32, 8], "view": "front"}))
+            self.assertAlmostEqual(captured_goals[-1][0], 0.85, delta=0.05)
+            self.assertAlmostEqual(g_res.payload["pixel_query"]["effective_standoff_m"], 0.15, delta=1e-6)
+
+            # 2) stretch_viewpoint 的 M* 与 goto_pixel 在 1.8 m 处保持相同 0.25 m 远距分界
+            daemon_far = _StrictVerifierFakeDaemon(out_dir / "far", depth_val=1.8)
+            daemon_far.memory.graph.objects.clear()
+            daemon_far.memory.add_or_fuse_object(
+                label="chair",
+                keyframe_id="kf_0001",
+                local_xyz=[1.8, 0.0, 0.4],
+                confidence=0.95,
+                producer="sam3",
+            )
+            tools_stretch = build_agent_tools(
+                daemon=daemon_far,
+                active_target_getter=lambda: "chair",
+                step_goal_fn=_step_goal,
+                step_primitives_fn=lambda a, c: {"status": "completed", "primitives": c},
+                approach_profile="stretch_viewpoint",
+            )
+            t_stretch = {sp.name: fn for sp, fn in tools_stretch}
+            t_stretch["navigate_to"](ToolCall("n_stretch_far", "navigate_to", {"target_id": "M1"}))
+            self.assertAlmostEqual(captured_goals[-1][0], 1.55, delta=0.05)
+
+            g_far = t_stretch["goto_pixel"](ToolCall("g_far", "goto_pixel", {"pixel_xy": [32, 8], "view": "front"}))
+            self.assertAlmostEqual(g_far.payload["pixel_query"]["effective_standoff_m"], 0.25, delta=1e-6)
+            self.assertAlmostEqual(captured_goals[-1][0], 1.55, delta=0.08)
+
+            self.assertIn("Stretch Viewpoint Approach", build_agent_system_prompt(approach_profile="stretch_viewpoint"))
+
 
 if __name__ == "__main__":
     unittest.main()

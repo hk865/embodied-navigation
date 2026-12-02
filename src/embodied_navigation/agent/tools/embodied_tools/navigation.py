@@ -41,15 +41,26 @@ def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                         selected_stair_dir = "down" if kind == "stair_down" else "up"
                         selected_stair_xy = [float(xy[0]), float(xy[1])]
                     elif (
-                        ctx.approach_norm == "strict_viewpoint"
+                        ctx.approach_norm in ("strict_viewpoint", "stretch_viewpoint")
                         and (kind == "memory_target" or tid_s.startswith("M"))
                         and hasattr(daemon, "memory")
                         and hasattr(daemon.memory, "memory_goal_candidates")
                     ):
+                        # 优先按真实记忆目标距离 dist_m 分段，避免用预退距后的候选坐标造成 M* 与 goto_pixel 分界不一致
+                        raw_obj_dist = c.get("dist_m")
+                        dist_to_obj = (
+                            float(raw_obj_dist)
+                            if isinstance(raw_obj_dist, (int, float)) and math.isfinite(float(raw_obj_dist))
+                            else math.hypot(goal_mem[0] - robot_mem[0], goal_mem[1] - robot_mem[1])
+                        )
+                        if ctx.approach_norm == "stretch_viewpoint":
+                            cand_standoff = 0.15 if dist_to_obj <= 1.50 else 0.25
+                        else:
+                            cand_standoff = 0.15 if dist_to_obj <= 1.25 else 0.38
                         tight_cands = daemon.memory.memory_goal_candidates(
                             robot_mem,
                             target_label=target_label,
-                            standoff_m=0.38,
+                            standoff_m=cand_standoff,
                         )
                         obj_id = c.get("object_id")
                         for tc in tight_cands:
@@ -465,8 +476,15 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     rx, ry, rz = float(robot_mem[0]), float(robot_mem[1]), float(robot_mem[2])
     h_above = float(projected["height_above_floor_m"])
 
+    current_dist = math.hypot(wx - rx, wy - ry)
     support_hit = h_above < 0.25 or projected["upward_facing_surface"]
-    default_standoff = 0.40 if ctx.approach_norm == "strict_viewpoint" else 0.60
+    if ctx.approach_norm == "stretch_viewpoint":
+        default_standoff = 0.15 if current_dist <= 1.50 else 0.25
+    elif ctx.approach_norm == "strict_viewpoint":
+        # 远距沿 0.40 m 安全切入，近距（<= 1.25 m）自动收缩至 0.15 m 以覆盖 0.1 m 视点断层
+        default_standoff = 0.15 if current_dist <= 1.25 else 0.40
+    else:
+        default_standoff = 0.60
     raw_standoff = call.arguments.get("standoff_m")
     if raw_standoff is not None and not isinstance(raw_standoff, bool):
         try:
@@ -476,7 +494,7 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     else:
         standoff = 0.0 if support_hit else default_standoff
 
-    current_dist = math.hypot(wx-rx, wy-ry)
+    projected["effective_standoff_m"] = round(float(standoff), 3)
     origin = projected["source_camera_xyz"]
     retreat = projected.get("surface_normal_world")
     projected["standoff_direction_source"] = "surface_normal" if retreat else "source_observer"

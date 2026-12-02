@@ -97,3 +97,30 @@ class TestEpisodeStepper(unittest.TestCase):
                 b.get_sensor_observations()
             a.drop()
             b.drop()
+
+    def test_approach_profile_follower_goal_radius_and_straight_thresh(self):
+        """验证不同 approach_profile 对 GreedyGeodesicFollower goal_radius 与到达阈值的影响，及阻塞不误判到达。"""
+        for profile, expected_r in (("standard", 0.45), ("strict_viewpoint", 0.12), ("stretch_viewpoint", 0.08)):
+            self.hab.GreedyGeodesicFollower.reset_mock()
+            self.hab.GreedyGeodesicFollower.return_value.next_action_along.side_effect = None
+            self.hab.GreedyGeodesicFollower.return_value.next_action_along.return_value = "stop"
+            self.sim.pathfinder.find_path.side_effect = None
+            self.sim.pathfinder.find_path.return_value = True
+            self.stepper.approach_profile = profile
+            # 重置 find_path 使残余测地距离返回 0.15 m
+            self.sim.pathfinder.find_path.side_effect = lambda q: setattr(q, "geodesic_distance", 0.15) or True
+            res = self.stepper.step_goal([0, 0, 0])
+            self.assertEqual(res["status"], "completed")
+            _, kwargs = self.hab.GreedyGeodesicFollower.call_args
+            self.assertAlmostEqual(kwargs["goal_radius"], expected_r, delta=1e-6)
+
+        # 当 follower 抛出 GreedyFollowerError 且零步移动时，即使残距 <= 0.18 m 也不应误报 waypoint_reached
+        class _DummyFollowerErr(Exception):
+            pass
+
+        self.hab.errors = SimpleNamespace(GreedyFollowerError=_DummyFollowerErr)
+        self.hab.GreedyGeodesicFollower.return_value.next_action_along.side_effect = _DummyFollowerErr("blocked")
+        self.stepper.approach_profile = "stretch_viewpoint"
+        blocked_res = self.stepper.step_goal([0, 0, 0])
+        self.assertEqual(blocked_res["status"], "blocked")
+        self.assertEqual(blocked_res["reason"], "follower_blocked")

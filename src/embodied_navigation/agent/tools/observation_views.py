@@ -19,7 +19,7 @@ from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
 MAP_FEED_MODES: tuple[str, ...] = ("global_only", "local_and_global", "compact_panel")
-APPROACH_PROFILES: tuple[str, ...] = ("standard", "strict_viewpoint")
+APPROACH_PROFILES: tuple[str, ...] = ("standard", "strict_viewpoint", "stretch_viewpoint")
 
 
 @dataclass(frozen=True)

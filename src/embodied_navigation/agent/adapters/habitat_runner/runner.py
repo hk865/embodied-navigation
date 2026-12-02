@@ -71,6 +71,8 @@ class HabitatAgentRunner:
         stop_radius_m: float = 1.8,
         memory_carryover: bool = True,
         stop_advances_subtask: bool = False,
+        pre_stop_sensor_gate: bool = False,
+        max_pre_stop_rejects: int = 2,
         reset_occupancy_per_subtask: bool = False,
         vision_client: VisionToolClient | None = None,
         vision_enhance_overlay: bool = True,
@@ -99,7 +101,9 @@ class HabitatAgentRunner:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.stop_radius_m = float(stop_radius_m)
         self.memory_carryover = bool(memory_carryover)
-        self.stop_advances_subtask = stop_advances_subtask
+        self.stop_advances_subtask = bool(stop_advances_subtask)
+        self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
+        self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.reset_occupancy_per_subtask = bool(reset_occupancy_per_subtask)
         self.vision_client = vision_client
         self.vision_enhance_overlay = bool(vision_enhance_overlay)
@@ -587,14 +591,17 @@ class HabitatAgentRunner:
                         else:
                             active_state["false_stops"] += 1
 
+                _max_surface_by_profile = {"stretch_viewpoint": 0.60, "strict_viewpoint": 0.92}
+                _min_clearance_by_profile = {"stretch_viewpoint": 0.25}
                 verifier = ObjectNavFinishVerifier(
                     daemon=daemon,
                     target_category=subtask.target_category,
                     stop_radius_m=subtask.stop_radius_m,
-                    max_surface_distance_m=(
-                        0.92 if self.approach_profile == "strict_viewpoint" else None
-                    ),
+                    max_surface_distance_m=_max_surface_by_profile.get(self.approach_profile),
+                    min_forward_clearance_m=_min_clearance_by_profile.get(self.approach_profile, 0.40),
                     stop_advances_subtask=self.stop_advances_subtask,
+                    pre_stop_sensor_gate=self.pre_stop_sensor_gate,
+                    max_pre_stop_rejects=self.max_pre_stop_rejects,
                     on_attempt_cb=_on_stop_attempt,
                 )
 
@@ -728,6 +735,8 @@ class HabitatAgentRunner:
                     "steps_used": res.turns_used,
                     "primitives_used": int(active_state["primitives_used"]),
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
+                    "pre_stop_gate_rejects": int(verifier.pre_stop_rejects),
+                    "pre_stop_gate_reasons": list(verifier.pre_stop_reject_reasons),
                     "context_metrics": res.context_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),
                     "official_parity": parity_res["metrics"],
@@ -756,6 +765,8 @@ class HabitatAgentRunner:
                 "executor_mode": EXECUTOR_MODE,
                 "executor_mode_note": EXECUTOR_MODE_NOTE,
                 "stop_advances_subtask": self.stop_advances_subtask,
+                "pre_stop_sensor_gate": self.pre_stop_sensor_gate,
+                "max_pre_stop_rejects": self.max_pre_stop_rejects,
                 "runtime": "standalone_embodied_agent_runtime_v1",
                 "eval_mode": resolved_eval_mode,
                 "surround_mode": self.surround_mode,
