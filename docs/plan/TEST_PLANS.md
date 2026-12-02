@@ -131,4 +131,5 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 
 - **评测产物位置**：本轮 30 组干净（`dirty=False`、统一机身原点 `--imu-in-base-xyz`）离线评测 JSON、NPZ、TUM 轨迹与图表归档于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261122-slam-backend-phase4-clean/<run-id>/`（附完整 `manifest.json` 与 `loop_events.json`）；历史前期归档保留于 `runs/20261122-slam-backend-phase4/` 与 `runs/20261122-slam-backend-phase4-v2/`。
 - **仓库结论报告与公式手册**：30 组完整结果、D3 根因复盘与 GPT-6.2-Astra 审计闭环见 [experiments/slam-backend-phase4/REPORT.md](../../experiments/slam-backend-phase4/REPORT.md)；各分支完整机制、参数配比与代码核验数学公式见 [docs/design/slam-backend-branches-guide.md](../design/slam-backend-branches-guide.md)。
+- **跨分支动态/记忆/Habitat 专项实验**：V4 联调、B1 2x2 分层消融、B2–B8 动态闭环与 B3/B4 记忆融合消融见 [BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md)。
 - **合并原则**：出现回归、缺少同输入可比证据、或收益不足以覆盖复杂度时，**保留分支与结论并停止推广**；达到判据且通过 Codex 审计后，由用户审阅 diff 并执行合并与推送。

@@ -1,6 +1,6 @@
 # 活体任务板（TASKS）
 
-> 盘点日期：2026-11-28 · 集成基线 `main` `2144e5f`（= `origin/main`） · 主力记忆/Agent 分支 `feat/static-memory-streaming`（文档基线 `a7fd71a` / 代码基线 `e159c8a`，948 单测 / 60 回归全绿） · D 路径 V4 闭环分支 `exp/live-v4-ba-sliding-window`（`aada1f1`） · 冻结基线与边界见 [BASELINES.md](BASELINES.md) · 阶段目标与完成判据见 [ROADMAP.md](ROADMAP.md)，最新权衡与 [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) 见 [3D/4D 表征 Trade-Off](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)，协作规则见 [AGENTS.md](../../AGENTS.md)。
+> 盘点日期：2026-12-03 · 集成基线 `main` `2144e5f`（= `origin/main`） · Phase 5 八支线（`B1–B8`）与 `exp/proprio-motion-observer-train` 初版及文档/图谱已对齐收口 · 冻结基线与边界见 [BASELINES.md](BASELINES.md) · 阶段目标与完成判据见 [ROADMAP.md](ROADMAP.md)，全分支动态与消融实验设计见 [BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md)，全分支架构与记忆视角图谱见 [architecture/README.md](../architecture/README.md)，最新权衡与 [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) 见 [3D/4D 表征 Trade-Off](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)，协作规则见 [AGENTS.md](../../AGENTS.md)。
 
 ## 使用说明
 
@@ -34,6 +34,7 @@
 | L7 独立 `agent/` 运行时 + 常驻视觉服务 + 三态熔断 + `SharedHabitatSceneHost` 并发 (`agent-v4`) | 主控 + Flash + Codex | `src/embodied_navigation/agent/`、`localization_mapping/semantic_mapping/`、`perception/vision_tools.py` | `feat/static-memory-streaming`（`e159c8a`，**948 单测 / 60 回归全绿**）；5 场景 HM3D Dev（16 有效子任务，1.8 m，单目 90° RGB-D，GT 位姿）跑出 `SR 81.25% (13/16)`（95% Wilson CI `57%–93%`）、`OSR 87.50% (14/16)`、Sub 2–4 `81.82% (9/11)`、KV `96.40%`、压缩 `79.54%`、`0` 超时 |
 | 3D/4D 表征与混合检索 Trade-Off、2026.1–2026.11 文献校准、`ADR-0005` 与 `gpt-6.2-astra` 深度评审 | 主控 + Codex | [2026-11-3d-representation-memory-reconstruction-tradeoffs.md](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ROADMAP.md](ROADMAP.md) | 核实 `CGFM-Nav` (`36 ep/278` vs 全量 `360 ep/2,669`)、`SuperNav` (`120 题 1 m/0.25 m/学习执行器`)、`GOAT nav.py` 实现；定稿 4 项跨层因果契约、3 天 Mesh 证伪实验、11 分支推进清单与 Colab `1,000 CU` 封顶预算 |
 | 单目虚拟双目与 Object-Centric 光度追踪数学严审 + 3 主线/4D 8 分支分工解构 | 主控 + Codex | [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ROADMAP.md](ROADMAP.md)、[TASKS.md](TASKS.md) | 放弃纯单目三角化硬算深度，拍板 `FAST-LIVO2 + 10 Hz LiDAR 静中剥动 + 30 Hz KF/IMM + 切向光度可拒绝修正`；取消独立几何动态危险模型并瘦身流式监控为事件驱动仲裁器；核实并登记 2 处现存流式抢占 Bug（`llm_agent_client.py` 判旧、`native_waypoints.py` `stop` 语义） |
+| 2026-12-03 Phase 5 `B1–B8` + 本体观测初版、B1 停前门控/去重修复、全分支架构与记忆视角图谱 + 带噪真值代理动态闭环 | 主控 + Codex / Pro / Swarm | `agent/`、`proprio_observer/`、`docs/architecture/`、[BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md) | ① `B1–B8` 8 条主支线与 `exp/proprio-motion-observer-train` 初版编码与中文注释落地；② `feat/agent-habitat-benchmarks` 完成纯传感器停前门控、`strict/stretch_viewpoint`、`manifest` 去重校验；③ 全仓 5 篇架构图谱（含记忆双出口视角）+ `BRANCH_EXPERIMENTS.md` 经独立审查零 P0/P1；④ `exp/proprio-motion-observer-train` 完成准确标定轮速/GPS 代理与 B6 动态 `--smoke` 验证 |
 
 ## 进行中（用户审阅与实机收口）
 

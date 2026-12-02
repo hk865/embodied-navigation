@@ -60,7 +60,7 @@ flowchart TB
 5. **控制跟踪与机器人执行层**：`navigation/` 的 `RouteTracker` 与 `yaw_action` 把路线转为身体速度命令；`robot/unitree/robogauge/` 由 MoE-CTS TorchScript 策略转为 Go2 关节目标。
 6. **顶层 Agent 层（Layer 7，`agent/`）**：D 路径实机/仿真仍通过 `scripts/explore_waypoint_client.py` + `.agents/skills/dynanav-explore/` 经文件 mailbox 交互；而新的 `agent/`（`runtime/` + `prompts/` + `tools/` + `adapters/`，单向向下调用底层各模块并由 AST 单测守卫）已通过 `scripts/run_habitat_agent_eval.py` 接入 Habitat 闭环评测。
 
-本地分支 `feat/agent-habitat-benchmarks` 的官方 episode 入口为 [run_habitat_official_benchmark.py](scripts/run_habitat_official_benchmark.py)（2026-12-01）。ObjectNav CLI 默认用 `objectnav_v2_stretch` 的 0.1 m 合法视点列，Python API 默认沿用 `hm3d_objectnav_v2` 的 0.25 m 列。GOAT 连续任务可用 `--goat-object-category-pool`、`--stop-advances-subtask`、`--reset-occupancy-per-subtask` 分别选择同类别实例池、首次 STOP 切题和占据图重置。报告以 `headline_column` 标明评分列，以 `executor_mode` 标明 NavMesh follower 的执行权限。
+本地分支 `feat/agent-habitat-benchmarks` 的官方 episode 入口为 [run_habitat_official_benchmark.py](scripts/run_habitat_official_benchmark.py)（2026-12-03 盘点）。ObjectNav CLI 默认用 `objectnav_v2_stretch` 的 0.1 m 合法视点列，Python API 默认沿用 `hm3d_objectnav_v2` 的 0.25 m 列，现支持 `--pre-stop-sensor-gate`（在 `--stop-advances-subtask` 下保留停前纯感知自检与 `--max-pre-stop-rejects` 防死锁上限）、`stretch_viewpoint`（`0.15/0.25 m` standoff 与 `0.08 m` follower 半径）及 `strict_viewpoint` `<= 1.25 m` 自动末段贴近，并为同场景重复 `episode_id` 分配 `__dupN` 去重路径及 `manifest` 内的 `episode_sha256` 对账指纹。GOAT 连续任务可用 `--goat-object-category-pool`、`--stop-advances-subtask`、`--reset-occupancy-per-subtask` 分别选择同类别实例池、首次 STOP 切题和占据图重置。报告以 `headline_column` 标明评分列，以 `executor_mode` 标明 NavMesh follower 的执行权限。全仓 16 条分支模块与数据流排障图见 [全分支架构图谱](docs/architecture/README.md)。
 
 ## 2. 顶层目录与职责总览
 
