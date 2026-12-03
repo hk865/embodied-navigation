@@ -292,7 +292,7 @@ def build_fk_ekf_observer(
             )
 
             vel_list, p_list = [], []
-            lr_leg_list, dv_leg_list, lr_zupt_list, da_imu_list = [], [], [], []
+            lr_leg_list, dv_leg_list, lr_zupt_list, lq_imu_list, da_imu_list = [], [], [], [], []
             for t in range(seq_len):
                 if reset_mask is not None:
                     rm = reset_mask[:, t].bool()
@@ -321,6 +321,7 @@ def build_fk_ekf_observer(
                 lr_leg_list.append(ex["log_r_legs"])
                 dv_leg_list.append(ex["dv_legs"])
                 lr_zupt_list.append(ex["log_r_zupt"])
+                lq_imu_list.append(ex["log_q_imu"])
                 da_imu_list.append(ex["da_imu"])
 
             vel_seq = torch.stack(vel_list, dim=1)
@@ -333,6 +334,7 @@ def build_fk_ekf_observer(
                 "log_r_legs": torch.stack(lr_leg_list, dim=1),
                 "dv_legs": torch.stack(dv_leg_list, dim=1),
                 "log_r_zupt": torch.stack(lr_zupt_list, dim=1),
+                "log_q_imu": torch.stack(lq_imu_list, dim=1),
                 "da_imu": torch.stack(da_imu_list, dim=1),
                 "next_state": (h1, h2, v_prev, p_prev),
             }
