@@ -94,6 +94,7 @@ class PolicyStep:
     target_q: torch.Tensor
     latent: torch.Tensor
     latent_valid: torch.Tensor
+    gates: torch.Tensor | None = None
 
 
 class PolicyMixtureSampler:
@@ -189,7 +190,7 @@ class PolicyMixtureSampler:
             ), dim=1)
 
         # 学生回合也用真实执行历史通过同一编码器，保证各类轨迹的隐变量物理含义一致。
-        raw, latent, _ = self.moe(observation(slice(None), self.moe_order, 0.25, self.command_scale))
+        raw, latent, gates = self.moe(observation(slice(None), self.moe_order, 0.25, self.command_scale))
         action = raw[:, self.moe_inverse].clamp(-100., 100.)
         rows = self.student_rows
         if len(rows):
@@ -205,7 +206,13 @@ class PolicyMixtureSampler:
                 noise = action_noise[rows]
             action[rows] = (action[rows] + noise).clamp(-100., 100.)
         self.last_action.copy_(action)
-        return PolicyStep(action, self.qdefault + 0.25 * action, latent, torch.ones_like(self.policy_ids, dtype=torch.bool))
+        return PolicyStep(
+            action,
+            self.qdefault + 0.25 * action,
+            latent,
+            torch.ones_like(self.policy_ids, dtype=torch.bool),
+            gates=gates,
+        )
 
     def metadata(self):
         """记录实际权重、导出缓冲、单位和命名关节的顺序。"""

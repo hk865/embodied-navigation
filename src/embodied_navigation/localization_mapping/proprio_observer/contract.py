@@ -116,7 +116,17 @@ class _MixSpec:
 
 
 class TerrainMixSpec(_MixSpec):
-    names = {"flat", "rough", "slope", "stairs", "slippery_low_friction", "push_disturbance"}
+    names = {
+        "flat",
+        "rough",
+        "slope",
+        "stairs",
+        "slippery_low_friction",
+        "push_disturbance",
+        "high_friction_rough",
+        "steep_stairs",
+        "blocked_wall",
+    }
 
 
 class PolicyMixSpec(_MixSpec):

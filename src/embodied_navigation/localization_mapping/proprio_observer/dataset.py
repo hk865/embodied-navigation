@@ -16,7 +16,9 @@ from .contract import CHANNELS, ProprioHistoryWindow, finite_array
 
 def write_episode(directory, episode_id, terrain, policy, *, timestamp_ns, imu_accel, imu_gyro,
                   joint_pos, joint_vel, action, command, foot_contact, pos_world, quat_wxyz,
-                  vel_body, slip, zupt, policy_latent=None):
+                  vel_body, slip, zupt, policy_latent=None, projected_gravity=None,
+                  policy_gates=None, stalled=None, unstable=None):
+    """将单条轨迹以独立目录和校验后的浮点数组形式原子写入磁盘。"""
     if not isinstance(episode_id, str) or episode_id in ("", ".", "..") or Path(episode_id).name != episode_id:
         raise ValueError("轨迹编号须为单个非空目录名")
     window = ProprioHistoryWindow(timestamp_ns, imu_accel, imu_gyro, joint_pos, joint_vel,
@@ -29,13 +31,25 @@ def write_episode(directory, episode_id, terrain, policy, *, timestamp_ns, imu_a
             "features": np.column_stack([getattr(window, field) for field in CHANNELS]).astype("f4"),
             "pos_world": finite_array(pos_world, (n, 3), "pos_world"),
             "quat_wxyz": quat, "vel_body": finite_array(vel_body, (n, 3), "vel_body").astype("f4")}
-    for name, values in (("slip", slip), ("zupt", zupt)):
+    binary_fields = [("slip", slip), ("zupt", zupt)]
+    if stalled is not None:
+        binary_fields.append(("stalled", stalled))
+    if unstable is not None:
+        binary_fields.append(("unstable", unstable))
+    for name, values in binary_fields:
         label = finite_array(values, (n,), name)
         if np.any((label != 0) & (label != 1)):
             raise ValueError(f"{name} 需要二元标签")
         data[name] = label.astype("f4")
     if window.policy_latent is not None:
         data["policy_latent"] = window.policy_latent.astype("f4")
+    if projected_gravity is not None:
+        data["projected_gravity"] = finite_array(projected_gravity, (n, 3), "projected_gravity").astype("f4")
+    if policy_gates is not None:
+        gates = np.asarray(policy_gates)
+        if gates.ndim != 2 or gates.shape[1] == 0:
+            raise ValueError("策略门控权重需要二维非空通道")
+        data["policy_gates"] = finite_array(gates, (n, gates.shape[1]), "policy_gates").astype("f4")
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
     dest = root / episode_id
@@ -93,6 +107,35 @@ def split_episodes(records, val_fraction, seed):
             terrains[record["terrain"]].append(record["episode_id"])
         for terrain, slots in _quotas(terrains, count, rng).items():
             ids = rng.permutation(sorted(terrains[terrain]))
+            val.update(ids[:slots].tolist())
+    return sorted(seen - val), sorted(val)
+
+
+def stratified_terrain_split(records, val_fraction, seed):
+    """先按地形分配验证名额再按策略分层，保证每种样本数不少于2的地形都覆盖验证集。"""
+    if not 0 < val_fraction < 1 or len(records) < 2:
+        raise ValueError("需要至少两条轨迹，验证比例在零与一之间")
+    terrains = defaultdict(list)
+    seen = set()
+    for record in records:
+        eid = record["episode_id"]
+        if eid in seen:
+            raise ValueError("重复轨迹编号")
+        seen.add(eid)
+        terrains[record["terrain"]].append(record)
+    target = min(len(seen) - 1, max(1, round(len(seen) * val_fraction)))
+    rng = np.random.default_rng(seed)
+    val = set()
+    for terrain, count in _quotas(terrains, target, rng).items():
+        if count <= 0:
+            continue
+        policies = defaultdict(list)
+        for record in terrains[terrain]:
+            policies[record["policy"]].append(record["episode_id"])
+        for policy, slots in _quotas(policies, count, rng).items():
+            if slots <= 0:
+                continue
+            ids = rng.permutation(sorted(policies[policy]))
             val.update(ids[:slots].tolist())
     return sorted(seen - val), sorted(val)
 

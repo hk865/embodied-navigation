@@ -18,12 +18,54 @@ def terrain_profile(kind, rng):
             x.extend([x[-1], 0.28 + (i + 1) * 0.29])
             h.extend([level * height] * 2)
         return np.r_[x, 4.0], np.r_[h, 0.0]
+    if kind == "steep_stairs":
+        x = [-4.0, 0.25]
+        h = [0.0, 0.0]
+        height = rng.uniform(0.095, 0.145)
+        for i, level in enumerate([1, 2, 3, 4, 3, 2, 1, 0]):
+            x.extend([x[-1], 0.25 + (i + 1) * 0.28])
+            h.extend([level * height] * 2)
+        return np.r_[x, 4.0], np.r_[h, 0.0]
     if kind == "rough":
         x = np.linspace(-4, 4, 81)
         heights = rng.uniform(-0.03, 0.03, len(x))
         return x, heights - heights[len(x) // 2]
+    if kind == "high_friction_rough":
+        x = np.linspace(-4, 4, 81)
+        heights = rng.uniform(-0.055, 0.055, len(x))
+        return x, heights - heights[len(x) // 2]
+    if kind == "blocked_wall":
+        return np.array([-4.0, 4.0]), np.array([0.0, 0.0])
     x = np.array([-4.0, 4.0])
     return x, x * (rng.uniform(0.08, 0.18) if kind == "slope" else 0.0)
+
+
+def _append_box_mesh(vertices, triangles, x0, x1, y0, y1, z0, z1):
+    """向静态碰撞网格追加封闭六面体刚性障碍墙，外法线严格朝外。"""
+    base = len(vertices)
+    vertices.extend([
+        (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+        (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+    ])
+    # 顶面(+z)、底面(-z)、左面(-x)、右面(+x)、前面(-y)、后面(+y)
+    faces = [
+        (4, 5, 6), (4, 6, 7),
+        (0, 3, 2), (0, 2, 1),
+        (0, 4, 7), (0, 7, 3),
+        (1, 2, 6), (1, 6, 5),
+        (0, 1, 5), (0, 5, 4),
+        (3, 7, 6), (3, 6, 2),
+    ]
+    triangles.extend([(base + a, base + b, base + c) for a, b, c in faces])
+
+
+def _terrain_material_group(kind):
+    """将地形映射到三种静态摩擦材质组之一。"""
+    if kind == "slippery_low_friction":
+        return "Ice"
+    if kind == "high_friction_rough":
+        return "HighGrip"
+    return "Ground"
 
 
 def add_terrain(stage, origins, terrains, rng):
@@ -31,10 +73,15 @@ def add_terrain(stage, origins, terrains, rng):
     from pxr import PhysxSchema, UsdGeom, UsdPhysics, UsdShade
     from pxr import Vt
 
-    for slippery in (False, True):
+    material_params = {
+        "Ice": (0.06, 0.04),
+        "HighGrip": (1.80, 1.60),
+        "Ground": (0.85, 0.70),
+    }
+    for name, (static_mu, dynamic_mu) in material_params.items():
         vertices, triangles = [], []
         for (ox, oy, oz), kind in zip(origins, terrains):
-            if (kind == "slippery_low_friction") != slippery:
+            if _terrain_material_group(kind) != name:
                 continue
             x, h = terrain_profile(kind, rng)
             base = len(vertices)
@@ -42,9 +89,12 @@ def add_terrain(stage, origins, terrains, rng):
                 vertices.extend([(ox + xi, oy - 4, oz + zi), (ox + xi, oy + 4, oz + zi)])
             for j in range(base, len(vertices) - 2, 2):
                 triangles.extend([(j, j + 2, j + 1), (j + 2, j + 3, j + 1)])
+            if kind == "blocked_wall":
+                # 前后各布置一道实体障碍墙，使机器狗行进约一秒即顶死墙面但腿部继续蹬踏
+                _append_box_mesh(vertices, triangles, ox + 0.50, ox + 0.70, oy - 4.0, oy + 4.0, oz, oz + 0.65)
+                _append_box_mesh(vertices, triangles, ox - 0.70, ox - 0.50, oy - 4.0, oy + 4.0, oz, oz + 0.65)
         if not vertices:
             continue
-        name = "Ice" if slippery else "Ground"
         mesh = UsdGeom.Mesh.Define(stage, "/World/" + name)
         mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.asarray(vertices, dtype=np.float32)))
         mesh.CreateFaceVertexIndicesAttr(np.asarray(triangles).ravel().tolist())
@@ -53,8 +103,8 @@ def add_terrain(stage, origins, terrains, rng):
         UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
         material = UsdShade.Material.Define(stage, "/World/" + name + "Material")
         props = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
-        props.CreateStaticFrictionAttr(0.08 if slippery else 0.85)
-        props.CreateDynamicFrictionAttr(0.05 if slippery else 0.7)
+        props.CreateStaticFrictionAttr(static_mu)
+        props.CreateDynamicFrictionAttr(dynamic_mu)
         PhysxSchema.PhysxMaterialAPI.Apply(material.GetPrim()).CreateFrictionCombineModeAttr("min")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material, materialPurpose="physics")
 
@@ -98,11 +148,7 @@ def create_scene(asset, terrains, rng, device):
     sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(device=device, dt=0.005))
     cfg = Go2SceneCfg(num_envs=len(terrains), env_spacing=9.0,
                      lazy_sensor_update=False, filter_collisions=False)
-    surfaces = []
-    if any(name != "slippery_low_friction" for name in terrains):
-        surfaces.append("/World/Ground")
-    if "slippery_low_friction" in terrains:
-        surfaces.append("/World/Ice")
+    surfaces = sorted({f"/World/{_terrain_material_group(name)}" for name in terrains})
     for leg in LEGS:
         parent = "{ENV_REGEX_NS}/Robot/Geometry/base"
         sensor = ContactSensorCfg(prim_path=f"{parent}/{leg}_hip/{leg}_thigh/{leg}_calf",
