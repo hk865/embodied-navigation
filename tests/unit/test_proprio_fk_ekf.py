@@ -17,6 +17,10 @@ from embodied_navigation.localization_mapping.proprio_observer.go2_kinematics im
     go2_leg_fk_velocity_torch,
     go2hv_torque_torch,
 )
+from embodied_navigation.localization_mapping.proprio_observer.trajectory_eval import (
+    estimate_error_corr_time,
+    evaluate_trajectory_metrics,
+)
 from embodied_navigation.robot.unitree.robogauge.contract import QDEFAULT, go2hv_torque
 
 
@@ -176,3 +180,47 @@ class ProprioFkEkfChecks(unittest.TestCase):
         _, final_info = fk_ekf_loss(obs(phys, acc, gyro, pg, vl, moe=moe), vl, v_gt)
         self.assertLess(final_info["huber"], init_info["huber"] * 0.6)
         self.assertLess(final_info["nll"], init_info["nll"] - 0.5)
+
+    def test_trajectory_ate_and_cov_bias_evaluator(self):
+        rng = np.random.default_rng(42)
+        dt = 0.02
+        length = 120
+        vel_gt = np.tile([0.8, 0.0, 0.0], (length, 1)).astype("f4")
+        pos_gt = np.column_stack([np.arange(length) * dt * 0.8, np.zeros(length), np.zeros(length)]).astype("f4")
+        quat = np.tile([1.0, 0.0, 0.0, 0.0], (length, 1)).astype("f4")
+
+        # 构造一条常值有偏轨迹 (v_pred = v_gt + 0.10 m/s) 以精确核对 ATE 与漂移率公式
+        ep_biased = {
+            "vel_pred": vel_gt + np.array([0.10, 0.0, 0.0], dtype="f4"),
+            "vel_gt": vel_gt,
+            "var_vel": np.full((length, 3), 0.01, dtype="f4"),
+            "pos_gt": pos_gt,
+            "quat_wxyz": quat,
+            "terrain": "flat",
+        }
+        res_b = evaluate_trajectory_metrics([ep_biased], dt=dt, burn_in=4)
+        ov_b = res_b["overall"]
+        self.assertAlmostEqual(ov_b["vel_bias_norm"], 0.10, places=4)
+        # 120-4-1 = 115 步 (2.30 s) 恒定 0.10 m/s 偏差 -> 终点漂移 0.230 m，行程 1.840 m -> drift_pct = 12.5%
+        self.assertAlmostEqual(ov_b["mean_endpoint_drift_m"], 0.230, places=3)
+        self.assertAlmostEqual(ov_b["drift_pct"], 12.5, places=1)
+        # 恒定正偏置导致长期相关时间较大，因此 corr_factor 远大于 1
+        self.assertGreater(res_b["corr_factor"], 5.0)
+
+        # 构造白噪声零偏多条轨迹，校验相关时间靠近 1.0 且独立位置 NEES 接近 3.0
+        eps_white = []
+        for _ in range(30):
+            noise = rng.normal(0.0, 0.05, size=(length, 3)).astype("f4")
+            eps_white.append({
+                "vel_pred": vel_gt + noise,
+                "vel_gt": vel_gt,
+                "var_vel": np.full((length, 3), 0.0025, dtype="f4"),
+                "pos_gt": pos_gt,
+                "quat_wxyz": quat,
+                "terrain": "flat",
+            })
+        corr_w = estimate_error_corr_time([e["vel_pred"][4:] - e["vel_gt"][4:] for e in eps_white], dt=dt)
+        res_w = evaluate_trajectory_metrics(eps_white, dt=dt, corr_time_s=corr_w["corr_time_s"], burn_in=4)
+        self.assertLess(corr_w["corr_factor"], 2.0)
+        self.assertAlmostEqual(res_w["overall"]["vel_nees_3d"], 3.0, delta=0.4)
+        self.assertAlmostEqual(res_w["overall"]["pos_nees_indep"], 3.0, delta=0.9)

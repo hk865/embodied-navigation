@@ -22,6 +22,10 @@ from embodied_navigation.localization_mapping.proprio_observer.go2_kinematics im
     go2hv_torque_torch,
 )
 from embodied_navigation.localization_mapping.proprio_observer.run_io import run_root
+from embodied_navigation.localization_mapping.proprio_observer.trajectory_eval import (
+    estimate_error_corr_time,
+    evaluate_trajectory_metrics,
+)
 from embodied_navigation.localization_mapping.proprio_observer.v2_observer import (
     build_moe_features,
     reconstruct_projected_gravity,
@@ -267,13 +271,17 @@ class ProprioRlVectorEnv:
 
         self.reset_envs(self.all_ids, difficulty=0.25)
 
-    def _sample_commands_gpu(self, ids, difficulty):
+    def _sample_commands_gpu(self, ids, env_diff):
         """纯 GPU 向量化采样包含前进、倒退、自旋、斜移、急停及顶墙行进的多样化控制指令。"""
         import torch
 
         m = len(ids)
         if m == 0:
             return
+        if torch.is_tensor(env_diff):
+            diff_t = env_diff.to(device=self.device, dtype=torch.float32)
+        else:
+            diff_t = torch.full((m,), float(env_diff), device=self.device, dtype=torch.float32)
         u = torch.rand(m, device=self.device)
         cmds = torch.zeros((m, 3), device=self.device)
 
@@ -283,12 +291,12 @@ class ProprioRlVectorEnv:
         spin = (u >= 0.65) & (u < 0.85)
         if fwd.any():
             k = int(fwd.sum())
-            cmds[fwd, 0] = 0.25 + torch.rand(k, device=self.device) * (0.55 + 0.45 * difficulty)
+            cmds[fwd, 0] = 0.25 + torch.rand(k, device=self.device) * (0.55 + 0.45 * diff_t[fwd])
             cmds[fwd, 1] = (torch.rand(k, device=self.device) * 2 - 1) * 0.18
             cmds[fwd, 2] = (torch.rand(k, device=self.device) * 2 - 1) * 0.50
         if bwd.any():
             k = int(bwd.sum())
-            cmds[bwd, 0] = -(0.18 + torch.rand(k, device=self.device) * (0.35 + 0.40 * difficulty))
+            cmds[bwd, 0] = -(0.18 + torch.rand(k, device=self.device) * (0.35 + 0.40 * diff_t[bwd]))
             cmds[bwd, 1] = (torch.rand(k, device=self.device) * 2 - 1) * 0.12
             cmds[bwd, 2] = (torch.rand(k, device=self.device) * 2 - 1) * 0.35
         if spin.any():
@@ -296,7 +304,7 @@ class ProprioRlVectorEnv:
             cmds[spin, 0] = (torch.rand(k, device=self.device) * 2 - 1) * 0.25
             cmds[spin, 1] = (torch.rand(k, device=self.device) * 2 - 1) * 0.25
             signs = torch.where(torch.rand(k, device=self.device) < 0.5, -1.0, 1.0)
-            cmds[spin, 2] = signs * (0.60 + torch.rand(k, device=self.device) * (0.50 + 0.60 * difficulty))
+            cmds[spin, 2] = signs * (0.60 + torch.rand(k, device=self.device) * (0.50 + 0.60 * diff_t[spin]))
 
         # 顶墙地形优先前/后顶墙，确保高频受阻停滞
         wall_sub = self.is_wall_env[ids]
@@ -359,11 +367,15 @@ class ProprioRlVectorEnv:
         for buf in self.prev_obs_cache.values():
             buf[ids] = 0.0
 
-    def collect_chunk(self, chunk_len=64, difficulty=0.7):
+    def collect_chunk(self, chunk_len=64, difficulty=0.7, eval_difficulty=None):
         """纯 GPU 原地仿真推进 chunk_len 个 50Hz 控制步（零 CPU 拷贝与零磁盘 I/O）。"""
         import torch
 
         n = self.num_envs
+        env_diff = torch.full((n,), float(difficulty), device=self.device, dtype=torch.float32)
+        if eval_difficulty is not None:
+            env_diff[self.train_count :] = float(eval_difficulty)
+
         buf_phys = torch.empty((n, chunk_len, 78), device=self.device, dtype=torch.float32)
         buf_moe = torch.empty((n, chunk_len, 42), device=self.device, dtype=torch.float32)
         buf_acc = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
@@ -371,6 +383,8 @@ class ProprioRlVectorEnv:
         buf_pg = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
         buf_vleg = torch.empty((n, chunk_len, 4, 3), device=self.device, dtype=torch.float32)
         buf_vgt = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
+        buf_pos = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
+        buf_quat = torch.empty((n, chunk_len, 4), device=self.device, dtype=torch.float32)
         buf_reset = torch.empty((n, chunk_len), device=self.device, dtype=torch.bool)
         buf_valid = torch.empty((n, chunk_len), device=self.device, dtype=torch.bool)
 
@@ -384,7 +398,7 @@ class ProprioRlVectorEnv:
             # 每 96 步随机重采变指令；强制保持停下切原地转与急停切换
             change_ids = torch.nonzero((self.ep_steps % 96 == 0) & (~reset_now), as_tuple=False).flatten()
             if len(change_ids):
-                self._sample_commands_gpu(change_ids, difficulty)
+                self._sample_commands_gpu(change_ids, env_diff[change_ids])
 
             # 策略观测（来自真实物理传感）
             q_sim = self.data.joint_pos.torch
@@ -416,24 +430,25 @@ class ProprioRlVectorEnv:
             wrench = self.robot.permanent_wrench_composer
             if self.step_counter % 48 == 20:
                 do_push = self.is_push_env | (
-                    (difficulty >= 0.35) & self.is_hard_disturb & (torch.rand(n, device=self.device) < 0.40)
+                    (env_diff >= 0.35) & self.is_hard_disturb & (torch.rand(n, device=self.device) < 0.40)
                 )
                 push_ids = torch.nonzero(do_push, as_tuple=False).flatten()
                 if len(push_ids):
                     m = len(push_ids)
+                    d_push = env_diff[push_ids]
                     force = torch.zeros((n, 1, 3), device=self.device)
                     torque = torch.zeros((n, 1, 3), device=self.device)
                     mag = torch.where(
                         self.is_push_env[push_ids],
-                        65.0 + torch.rand(m, device=self.device) * (125.0 * difficulty),
-                        40.0 + torch.rand(m, device=self.device) * (60.0 * difficulty),
+                        65.0 + torch.rand(m, device=self.device) * (125.0 * d_push),
+                        40.0 + torch.rand(m, device=self.device) * (60.0 * d_push),
                     )
                     ang = torch.rand(m, device=self.device) * (2.0 * np.pi)
                     force[push_ids, 0, 0] = mag * torch.cos(ang)
                     force[push_ids, 0, 1] = mag * torch.sin(ang)
                     tmag = torch.where(
                         self.is_push_env[push_ids],
-                        12.0 + torch.rand(m, device=self.device) * (35.0 * difficulty),
+                        12.0 + torch.rand(m, device=self.device) * (35.0 * d_push),
                         torch.zeros(m, device=self.device),
                     )
                     torque[push_ids, 0, 0] = tmag * torch.where(torch.rand(m, device=self.device) < 0.5, -1.0, 1.0)
@@ -552,12 +567,14 @@ class ProprioRlVectorEnv:
             buf_pg[:, t] = pg_used
             buf_vleg[:, t] = v_leg
             buf_vgt[:, t] = v_gt
+            buf_pos[:, t] = self.data.root_link_pos_w.torch
+            buf_quat[:, t] = self.data.root_link_quat_w.torch[:, [3, 0, 1, 2]]
             # 有效训练掩码：跳过刚复位第 1 帧及已倾覆无效终止后重置帧
             buf_valid[:, t] = (~reset_now) & torch.isfinite(v_gt).all(dim=-1)
 
             if done.any():
                 done_ids = torch.nonzero(done, as_tuple=False).flatten()
-                self.reset_envs(done_ids, difficulty=difficulty)
+                self.reset_envs(done_ids, difficulty=env_diff[done_ids])
             pending_reset = done
 
         return {
@@ -568,9 +585,31 @@ class ProprioRlVectorEnv:
             "pg": buf_pg,
             "v_leg": buf_vleg,
             "v_gt": buf_vgt,
+            "pos_world": buf_pos,
+            "quat_wxyz": buf_quat,
             "reset": buf_reset,
             "valid": buf_valid,
         }
+
+
+def _split_continuous_episodes(vel_pred, vel_gt, var_vel, pos_gt, quat_wxyz, reset_mask, terrains, min_len=24):
+    """按复位掩码将多环境长序列切分为独立无中断轨迹列表，供 ATE 与协方差偏差评测使用。"""
+    episodes = []
+    num_envs, seq_len, _ = vel_pred.shape
+    for i in range(num_envs):
+        r_idx = np.flatnonzero(reset_mask[i])
+        cuts = sorted(set([0] + r_idx.tolist() + [seq_len]))
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            if b - a >= min_len:
+                episodes.append({
+                    "vel_pred": vel_pred[i, a:b],
+                    "vel_gt": vel_gt[i, a:b],
+                    "var_vel": var_vel[i, a:b],
+                    "pos_gt": pos_gt[i, a:b],
+                    "quat_wxyz": quat_wxyz[i, a:b],
+                    "terrain": str(terrains[i]),
+                })
+    return episodes
 
 
 def _summarize_eval(err_arr, var_arr, terrain_arr):
@@ -630,7 +669,7 @@ def evaluate_offline_v2_dataset(observer, dataset_dir, device="cuda:0", use_moe=
     rec_map = {r["episode_id"]: r for r in records}
 
     observer.eval()
-    all_err, all_var, all_ter = [], [], []
+    all_err, all_var, all_ter, episodes = [], [], [], []
     qdef_np = QDEFAULT.astype(np.float32)
 
     with torch.no_grad():
@@ -638,11 +677,13 @@ def evaluate_offline_v2_dataset(observer, dataset_dir, device="cuda:0", use_moe=
             ep_dir = root / eid
             feat = np.load(ep_dir / "features.npy")
             v_gt = np.load(ep_dir / "vel_body.npy")
+            pos_gt = np.load(ep_dir / "pos_world.npy")
+            quat_wxyz = np.load(ep_dir / "quat_wxyz.npy")
             pg_path = ep_dir / "projected_gravity.npy"
             if pg_path.is_file():
                 pg = np.load(pg_path)
             else:
-                pg = reconstruct_projected_gravity(np.load(ep_dir / "quat_wxyz.npy"))
+                pg = reconstruct_projected_gravity(quat_wxyz)
 
             acc = feat[:, 0:3]
             gyro = feat[:, 3:6]
@@ -679,17 +720,28 @@ def evaluate_offline_v2_dataset(observer, dataset_dir, device="cuda:0", use_moe=
             out = observer(phys, acc_t, gyro_t, pg_t, vl_t, moe=moe_t)
 
             burn = 4
-            err = out["vel_body"][0, burn:].cpu().numpy() - v_gt[burn:]
-            var = out["var_vel"][0, burn:].cpu().numpy()
+            v_pred = out["vel_body"][0].cpu().numpy()
+            var = out["var_vel"][0].cpu().numpy()
+            err = v_pred[burn:] - v_gt[burn:]
             all_err.append(err)
-            all_var.append(var)
+            all_var.append(var[burn:])
             all_ter.append(np.full(len(err), rec_map[eid]["terrain"]))
+            episodes.append({
+                "vel_pred": v_pred,
+                "vel_gt": v_gt,
+                "var_vel": var,
+                "pos_gt": pos_gt,
+                "quat_wxyz": quat_wxyz,
+                "terrain": rec_map[eid]["terrain"],
+            })
 
-    return _summarize_eval(
+    summary = _summarize_eval(
         np.concatenate(all_err, axis=0),
         np.concatenate(all_var, axis=0),
         np.concatenate(all_ter, axis=0),
     )
+    summary["trajectory_eval"] = evaluate_trajectory_metrics(episodes, dt=0.02)
+    return summary
 
 
 def benchmark_cpu_inference_latency(observer, steps=2000):
@@ -734,7 +786,7 @@ def run_online_rl_training(
     *,
     num_envs=4096,
     eval_envs=256,
-    num_iters=60,
+    num_iters=100,
     chunk_len=64,
     batch_envs=512,
     lr=1.5e-3,
@@ -744,10 +796,11 @@ def run_online_rl_training(
     zupt_aux_weight=0.05,
     use_moe=True,
     moe_dropout=0.15,
+    eval_difficulty=0.75,
     eval_offline_dataset=None,
     seed=20261204,
 ):
-    """在 4096 并行 RL 环境中在线流式训练物理主导观测器，并运行跨代与消融对比评测。"""
+    """在 4096 并行 RL 环境中在线流式训练物理主导观测器，并运行轨迹 ATE 与协方差偏差评测。"""
     from isaaclab.app import AppLauncher
     import torch
 
@@ -765,7 +818,7 @@ def run_online_rl_training(
 
         # 使用前 3 个 chunk 锁定物理及 MoE 归一化统计，绝不在循环中间漂移
         for _ in range(3):
-            chunk = env.collect_chunk(chunk_len=chunk_len, difficulty=0.45)
+            chunk = env.collect_chunk(chunk_len=chunk_len, difficulty=0.45, eval_difficulty=eval_difficulty)
             observer.update_running_stats(chunk["phys"][:train_n], chunk["moe"][:train_n])
 
         tr_state = observer.init_state(train_n, device=torch.device(device))
@@ -778,11 +831,15 @@ def run_online_rl_training(
         best_path = out / "best_v3.pt"
         total_frames = 0
         t_start = time.time()
+        ramp_iters = max(1, int(round(0.6 * num_iters)))
 
         for it in range(1, num_iters + 1):
-            difficulty = 0.25 + 0.75 * ((it - 1) / max(num_iters - 1, 1))
+            if it <= ramp_iters:
+                difficulty = 0.25 + 0.75 * ((it - 1) / max(ramp_iters - 1, 1))
+            else:
+                difficulty = 0.70 + 0.30 * (0.5 + 0.5 * float(np.sin((it - ramp_iters) * 0.7)))
             t_col = time.time()
-            chunk = env.collect_chunk(chunk_len=chunk_len, difficulty=difficulty)
+            chunk = env.collect_chunk(chunk_len=chunk_len, difficulty=difficulty, eval_difficulty=eval_difficulty)
             dt_col = time.time() - t_col
             frames_now = train_n * chunk_len
             total_frames += frames_now
@@ -893,12 +950,12 @@ def run_online_rl_training(
         observer.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
         observer.eval()
 
-        # 使用最优权重在 3 个新鲜多样难度 chunk 上对隔离 eval_envs 连续递推（第 1 chunk 校准，后 2 chunk 测试）
-        fresh_err, fresh_var, fresh_ter = [], [], []
+        # 使用最优权重在恒定 eval_difficulty 下连续跑 4 个 chunk（256步=5.12s 长轨迹）做轨迹级校准与评测
+        seq_vp, seq_vg, seq_vv, seq_pos, seq_quat, seq_rst, seq_vld = [], [], [], [], [], [], []
         fresh_state = observer.init_state(eval_envs, device=torch.device(device))
         with torch.no_grad():
-            for diff in (0.45, 0.70, 0.95):
-                ch = env.collect_chunk(chunk_len=chunk_len, difficulty=diff)
+            for _ in range(4):
+                ch = env.collect_chunk(chunk_len=chunk_len, difficulty=eval_difficulty, eval_difficulty=eval_difficulty)
                 out_f = observer(
                     ch["phys"][train_n:],
                     ch["acc"][train_n:],
@@ -910,23 +967,48 @@ def run_online_rl_training(
                     reset_mask=ch["reset"][train_n:],
                 )
                 fresh_state = tuple(s.detach() for s in out_f["next_state"])
-                mk = ch["valid"][train_n:].cpu().numpy()
-                fresh_err.append((out_f["vel_body"] - ch["v_gt"][train_n:]).cpu().numpy()[mk])
-                fresh_var.append(out_f["var_vel"].cpu().numpy()[mk])
-                fresh_ter.append(np.broadcast_to(eval_ter[:, None], mk.shape)[mk])
+                seq_vp.append(out_f["vel_body"].cpu().numpy())
+                seq_vg.append(ch["v_gt"][train_n:].cpu().numpy())
+                seq_vv.append(out_f["var_vel"].cpu().numpy())
+                seq_pos.append(ch["pos_world"][train_n:].cpu().numpy())
+                seq_quat.append(ch["quat_wxyz"][train_n:].cpu().numpy())
+                seq_rst.append(ch["reset"][train_n:].cpu().numpy())
+                seq_vld.append(ch["valid"][train_n:].cpu().numpy())
 
-        cal_e_arr, cal_v_arr = fresh_err[0], fresh_var[0]
+        cat_vp = np.concatenate(seq_vp, axis=1)
+        cat_vg = np.concatenate(seq_vg, axis=1)
+        cat_vv = np.concatenate(seq_vv, axis=1)
+        cat_pos = np.concatenate(seq_pos, axis=1)
+        cat_quat = np.concatenate(seq_quat, axis=1)
+        cat_rst = np.concatenate(seq_rst, axis=1)
+        cat_vld = np.concatenate(seq_vld, axis=1)
+
+        half = max(1, eval_envs // 2)
+        cal_eps = _split_continuous_episodes(
+            cat_vp[:half], cat_vg[:half], cat_vv[:half], cat_pos[:half], cat_quat[:half], cat_rst[:half], eval_ter[:half]
+        )
+        test_eps = _split_continuous_episodes(
+            cat_vp[half:], cat_vg[half:], cat_vv[half:], cat_pos[half:], cat_quat[half:], cat_rst[half:], eval_ter[half:]
+        )
+
+        cal_e_arr = (cat_vp[:half] - cat_vg[:half])[cat_vld[:half]]
+        cal_v_arr = cat_vv[:half][cat_vld[:half]]
         raw_nees = float(np.mean(np.sum((cal_e_arr ** 2) / np.maximum(cal_v_arr, 1e-8), axis=-1)))
         temp_scale = float(np.clip(np.sqrt(max(raw_nees, 1e-4) / 3.0), 0.3, 3.0))
         observer.set_cov_temp(temp_scale)
         torch.save(observer.state_dict(), best_path)
 
         scale_sq = temp_scale ** 2
-        online_eval = _summarize_eval(
-            np.concatenate(fresh_err[1:], axis=0),
-            np.concatenate(fresh_var[1:], axis=0) * scale_sq,
-            np.concatenate(fresh_ter[1:], axis=0),
-        )
+        for ep in test_eps:
+            ep["var_vel"] = ep["var_vel"] * scale_sq
+        corr_info = estimate_error_corr_time([ep["vel_pred"][4:] - ep["vel_gt"][4:] for ep in cal_eps], dt=0.02)
+
+        test_err_flat = (cat_vp[half:] - cat_vg[half:])[cat_vld[half:]]
+        test_var_flat = (cat_vv[half:] * scale_sq)[cat_vld[half:]]
+        test_ter_flat = np.broadcast_to(eval_ter[half:, None], cat_vld[half:].shape)[cat_vld[half:]]
+        online_eval = _summarize_eval(test_err_flat, test_var_flat, test_ter_flat)
+        trajectory_eval_online = evaluate_trajectory_metrics(test_eps, dt=0.02, corr_time_s=corr_info["corr_time_s"])
+
         offline_eval = (
             evaluate_offline_v2_dataset(observer, eval_offline_dataset, device=device, use_moe=use_moe)
             if eval_offline_dataset
@@ -944,10 +1026,13 @@ def run_online_rl_training(
             "elapsed_sec": round(time.time() - t_start, 2),
             "mass_randomized_kg": env.mass_randomized,
             "free_vram_mb": round(free_b / 1e6, 1),
+            "eval_difficulty": eval_difficulty,
             "cal_raw_nees": round(raw_nees, 4),
             "temp_scale": round(temp_scale, 5),
+            "corr_info_cal": corr_info,
             "cpu_latency": cpu_latency,
             "online_eval": online_eval,
+            "trajectory_eval_online": trajectory_eval_online,
             "offline_v2_val_eval": offline_eval,
             "checkpoint": str(best_path),
         }

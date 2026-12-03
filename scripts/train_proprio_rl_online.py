@@ -14,7 +14,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--eval-envs", type=int, default=256)
-    parser.add_argument("--num-iters", type=int, default=60)
+    parser.add_argument("--num-iters", type=int, default=100)
     parser.add_argument("--chunk-len", type=int, default=64)
     parser.add_argument("--batch-envs", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1.5e-3)
