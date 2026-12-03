@@ -1,6 +1,6 @@
 # 活体任务板（TASKS）
 
-> 盘点日期：2026-12-03 · 集成基线 `main` `2144e5f`（= `origin/main`） · Phase 5 八支线（`B1–B8`）与 `exp/proprio-motion-observer-train` 初版及文档/图谱已对齐收口 · 冻结基线与边界见 [BASELINES.md](BASELINES.md) · 阶段目标与完成判据见 [ROADMAP.md](ROADMAP.md)，全分支动态与消融实验设计见 [BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md)，全分支架构与记忆视角图谱见 [architecture/README.md](../architecture/README.md)，最新权衡与 [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) 见 [3D/4D 表征 Trade-Off](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)，协作规则见 [AGENTS.md](../../AGENTS.md)。
+> 盘点日期：2026-12-04 · 集成基线 `main` `2144e5f`（= `origin/main`） · Phase 5 八支线（`B1–B8`）、本体观测 V3（`6501fe9`）与 `exp/proprio-joint-ekf-tight-coupling`（Astra 审计修复与 6D/9D/12D-OU 对照）及文档/图谱已对齐收口 · 冻结基线与边界见 [BASELINES.md](BASELINES.md) · 阶段目标与完成判据见 [ROADMAP.md](ROADMAP.md)，全分支动态与消融实验设计见 [BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md)，全分支成果总览见 [BRANCH_ACHIEVEMENTS.md](BRANCH_ACHIEVEMENTS.md)，全分支架构与记忆视角图谱见 [architecture/README.md](../architecture/README.md)，协作规则见 [AGENTS.md](../../AGENTS.md)。
 
 ## 使用说明
 
@@ -35,6 +35,7 @@
 | 3D/4D 表征与混合检索 Trade-Off、2026.1–2026.11 文献校准、`ADR-0005` 与 `gpt-6.2-astra` 深度评审 | 主控 + Codex | [2026-11-3d-representation-memory-reconstruction-tradeoffs.md](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ROADMAP.md](ROADMAP.md) | 核实 `CGFM-Nav` (`36 ep/278` vs 全量 `360 ep/2,669`)、`SuperNav` (`120 题 1 m/0.25 m/学习执行器`)、`GOAT nav.py` 实现；定稿 4 项跨层因果契约、3 天 Mesh 证伪实验、11 分支推进清单与 Colab `1,000 CU` 封顶预算 |
 | 单目虚拟双目与 Object-Centric 光度追踪数学严审 + 3 主线/4D 8 分支分工解构 | 主控 + Codex | [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ROADMAP.md](ROADMAP.md)、[TASKS.md](TASKS.md) | 放弃纯单目三角化硬算深度，拍板 `FAST-LIVO2 + 10 Hz LiDAR 静中剥动 + 30 Hz KF/IMM + 切向光度可拒绝修正`；取消独立几何动态危险模型并瘦身流式监控为事件驱动仲裁器；核实并登记 2 处现存流式抢占 Bug（`llm_agent_client.py` 判旧、`native_waypoints.py` `stop` 语义） |
 | 2026-12-03 Phase 5 `B1–B8` + 本体观测初版、B1 停前门控/去重修复、全分支架构与记忆视角图谱 + 带噪真值代理动态闭环 | 主控 + Codex / Pro / Swarm | `agent/`、`proprio_observer/`、`docs/architecture/`、[BRANCH_EXPERIMENTS.md](BRANCH_EXPERIMENTS.md) | ① `B1–B8` 8 条主支线与 `exp/proprio-motion-observer-train` 初版编码与中文注释落地；② `feat/agent-habitat-benchmarks` 完成纯传感器停前门控、`strict/stretch_viewpoint`、`manifest` 去重校验；③ 全仓 5 篇架构图谱（含记忆双出口视角）+ `BRANCH_EXPERIMENTS.md` 经独立审查零 P0/P1；④ `exp/proprio-motion-observer-train` 完成准确标定轮速/GPS 代理与 B6 动态 `--smoke` 验证 |
+| 2026-12-04 本体观测 V3 4096-RL + 6D/9D/12D-OU 联合 EKF 与 GPT-6.2-Astra P1/P2 审计修复 | 主控 + Codex | `proprio_observer/`、`simulation/proprio_rl_env.py`、`scripts/compare_joint_ekf_approaches.py` | ① `exp/proprio-motion-observer-train`（`6501fe9`）：4096 RL 100 轮（`24.58M` 帧，`+0..3.5 kg` DR），`2.16 kHz` CPU 推理；② `exp/proprio-joint-ekf-tight-coupling`：按 Astra 审计修复 `A1–A5/B1–B7`（Cholesky 求逆、4 子步世界系预积分、零双消费对齐、`mass_dr_verified=True` `[7.287..10.761] kg`、9D 完整连续零偏 $Q_b$ 与 `true_loose` 对照）并新增 `ColoredSlipEkf12D`，在 `287` 条 Mass-DR 轨上跑出 `tight_12d_ou` 零倍乘长轨 `pos_nees=1.4001`（`cov95=96.94%`）与 `2.0 s` 盲区 `1.9241`（`96.85%`），`29/29` 本体单测全绿 |
 
 ## 进行中（用户审阅与实机收口）
 
@@ -70,6 +71,7 @@
 | [ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md) | 单主干流式 Fork 异步控制与关键帧锚定语义图片图数据库 | 提案 / 2026-11-28 按 ADR-0005 瘦身 | System 1 已按 ADR-0005 瘦身为事件驱动任务仲裁器（取消独立几何动态危险模型，并发/停止两处现存 Bug 留分支 `2` 对齐） |
 | [ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) | 面向 FAST-LIVO2 的增量 Mesh / 3DGS 演进与三层 SLAM 后端评测口径 | 提案 / 评测规范（2026-11-21） | Phase 4 首项评测器与三项后端修复的唯一打分尺 |
 | [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) | 因果关键帧记忆、Mesh+骨架混合底座、树/图过程检索与 3 主线 + 4D 8 分支规划 | 已定稿 · 2026-11-28 修订 | 3 主线 + 4D 叠加 4 阶段 8 分支施工表、4 条跨主线契约、动态前端切向光度拍板与 Colab `1,000 CU` 预算 |
+| [ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md) | 非因果双向清理、静态物体持久度追踪与 SLAM 后端三层反哺闭环 | 已采纳（2026-12-03） | `B6: exp/slam-dynamic-and-generalize` 三层半静态驱逐、星座回环与表面子图反哺，`Dynamic03` 降至 `1.5387 m` |
 
 ## 远期 / 触发式架构优化（关联 ADR，达触发条件时立项）
 
@@ -90,13 +92,13 @@
 - 本机若无 Isaac/ROS，只能做 CPU 单测与文档工作；仿真验证须在有 Isaac 的 Linux 主机执行。数据包体积大（≈9.3 GB / ≈80 GB），离线评测先做关键帧缓存，禁止在调参循环里反复扫描原始 MCAP。
 - 数据卷路径由 `.env.local` 的 `PROJECT_DATA_ROOT` 提供；缺失时脚本 fail-closed，不回退到仓库内路径。
 
-## 当前基线快照（2026-11-28）
+## 当前基线快照（2026-12-04）
 
 | 项 | 值 |
 | --- | --- |
 | 集成基线 | `main` = `origin/main` = `2144e5f`（`fix(viz): use dynanav_lio_map as Fixed Frame in dynanav_live_pointcloud.rviz`） |
-| 活跃工作分支 | **主力记忆/Agent 底座（`H`）**：`feat/static-memory-streaming`（文档基线 `a7fd71a` / 代码 `e159c8a`，**948 单测 / 60 回归**）；**D 路径 V4 闭环底座（`D`）**：`exp/live-v4-ba-sliding-window`（`aada1f1`）；**可提取能力分支**：`feat/semantic-keyframe-graph`（`46e0b48` → `3/4`）、`feat/agent-preemptable-active-slam`（`8aebc95` → `2`）、`perf/slam-backend-cpp-icp`（`ffd7882` → `6`）；**Phase 4 底座**：`exp/slam-backend-stabilization`（`6e1a489`）及 `exp/slam-v2-*` |
-| 测试基线 | `feat/static-memory-streaming`（`a7fd71a` / 代码 `e159c8a`）：`tests/unit` **948 条 OK、0 失败 0 跳过**；`tests/regression` **60 条 OK、0 失败**（本机 3 条按环境 skip）；`exp/live-v4-ba-sliding-window@aada1f1` 保持 `807` 单测全绿；`main@2144e5f` 保持 `650` 单测全绿 |
+| 活跃工作分支 | **主力记忆/Agent 底座（`H`）**：`feat/static-memory-streaming`（`a7fd71a` / 代码 `e159c8a`）；**B1/B6/Proprio 推进**：`feat/agent-habitat-benchmarks`（`bb23d98`）、`exp/slam-dynamic-and-generalize`（`5555d55`，`965` 单测）、`exp/proprio-motion-observer-train`（`6501fe9`）→ `exp/proprio-joint-ekf-tight-coupling`（`29/29` 本体单测）；**Phase 5 记忆与 4D 支线（`B2–B5, B7–B8`）**：详见 [BRANCH_ACHIEVEMENTS.md](BRANCH_ACHIEVEMENTS.md) |
+| 测试基线 | `B6: exp/slam-dynamic-and-generalize@5555d55`：`965` 单测 / `60` 回归全绿；`exp/proprio-joint-ekf-tight-coupling`：`test_proprio*.py` `29/29` OK；`main@2144e5f`：`650` 单测全绿 |
 | 默认入口 | `scripts/run_dynanav_native_exploration.sh`（默认 FAST-LIVO2 + PCT/SCAN + RoboGauge），`--truth-pose` 切真值模式；冻结基线配置见 [BASELINES.md](BASELINES.md) |
 | 数据卷与云端算力 | `$PROJECT_DATA_ROOT/embodied-navigation/`（核心冻结包 `D-Indoor-2F` / `D-Outdoor-R3LIVE` / `D-Dynamic-M3DGR`、`agent_v4` HM3D 归档）；云端增援 **Google Colab `1,000 CU`**（封顶分配见 [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)） |
 | 文档入口 | 根 [README.md](../../README.md)、[ROADMAP.md](ROADMAP.md)、[BASELINES.md](BASELINES.md)、本文件、[TEST_PLANS.md](TEST_PLANS.md)、[2026-11 学术查重总评](research/2026-11-novelty-audit-and-directions.md)、[VLN 评测真相与三轴演进总纲](research/2026-11-vln-perception-memory-strategy-synthesis.md)、[3D/4D 表征与混合检索 Trade-Off](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR-0001–0005](adr/)、[Agent 教程](../agent-tutorial/README.md)、[SLAM 教程](../slam-tutorial/README.md) |

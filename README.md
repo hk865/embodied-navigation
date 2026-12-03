@@ -1,12 +1,12 @@
 # Embodied Navigation · 具身导航
 
-> 盘点日期：2026-11-27 · 集成基线 `main` `2144e5f`（已推送 `origin/main`） · 当前检出分支 `feat/static-memory-streaming`（远端同步至 `0311bd0`，本地叠加主备熔断降级与共享场景并发改造；另含推进分支 `exp/startup-walk-imu-bias`） · 活体文档
+> 盘点日期：2026-12-04 · 集成基线 `main` `2144e5f` · 当前检出分支 `feat/agent-habitat-benchmarks` · 各活跃分支汇总见 [BRANCH_ACHIEVEMENTS.md](docs/plan/BRANCH_ACHIEVEMENTS.md) · 活体文档
 
 Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统（唯一工程主线）：仿真传感器 → FAST-LIVO2 定位建图 → PCT 全局 + 原生 SCAN 局部规划 → RouteTracker 跟踪 → RoboGauge MoE-CTS 关节执行；在其之上新增纯 CPU 开放词表视觉工具、层次化语义记忆与顶层 `agent/` 编排层（已完成 **Habitat-Sim HM3D** 5 栋 `hm3d/val` 开发子集 3 并发闭环验证及单场景共享宿主改造，31 栋未见全量盲测待跑；DynaNav D 路径主线仍走 `explore_waypoint_client.py` / mailbox）。
 
 ## 0. 新接手者 3 分钟导读
 
-1. **读**（按顺序）：本文件 → [开发路线图](docs/plan/ROADMAP.md)（阶段状态、**活跃分支关键提交 Log 摘要**、数据卷约定）→ [活体任务板](docs/plan/TASKS.md)（已完成 / 进行中 / 下一阶段主线）→ 架构决策记录 [ADR-0001](docs/plan/adr/0001-livo-yaw-pipeline-overlap.md) · [ADR-0002](docs/plan/adr/0002-embodied-agent-async-and-map-outlook.md) · [ADR-0003](docs/plan/adr/0003-streaming-fork-control-and-semantic-scene-graph.md) · [ADR-0004](docs/plan/adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) → 需要的模块 `README.md`；协作与提交规则见 [AGENTS.md](AGENTS.md)。
+1. **读**（按顺序）：本文件 → [全分支成果全景总览](docs/plan/BRANCH_ACHIEVEMENTS.md) → [开发路线图](docs/plan/ROADMAP.md) → [活体任务板](docs/plan/TASKS.md) → [专题实验设计](docs/plan/BRANCH_EXPERIMENTS.md) → 架构决策记录 [ADR-0001](docs/plan/adr/0001-livo-yaw-pipeline-overlap.md) · [ADR-0005](docs/plan/adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) · [ADR-0006](docs/plan/adr/0006-noncausal-static-object-persistence-and-slam-feedback.md) → 需要的模块 `README.md`；协作与提交规则见 [AGENTS.md](AGENTS.md)。
 2. **核**：开工先跑 `git status --short --branch` 与 `git branch -avv`，核对实际分支、HEAD 与远端同步状态，不要只看旧结论。
 3. **验**（仓库根，CPU 离线，约 45 s；完整入口见 §4.5）：
 
@@ -195,19 +195,16 @@ python3 docker/build_native.py --execute
 | [AGENTS.md](AGENTS.md) | 硬规则、测试与分支验收、数据卷规则、README 维护要求 |
 | [docs/README.md](docs/README.md) | 文档分类索引（权威说明 / 计划 / 实验历史 / 审查 / 验证 / 依赖） |
 
-### 5.2 分支管理（摘要，2026-11-27 核对）
+### 5.2 分支管理（摘要，2026-12-04 核对）
 
 | 分支 | HEAD / 远端同步 | 用途 |
 | --- | --- | --- |
-| `main` / `origin/main` | `2144e5f`（一致） | 集成、发布与独立验收入口；已含 `fix/livo-yaw-and-imu-patch`（`5049ec7`，merge `9b6dc85`）、ADR-0001/0002（`9816a2b`）与 RViz 实时点云配置/录制 CLI（`ca754ab`、`2144e5f`） |
-| **`feat/static-memory-streaming`**（当前本地开发分支） | `0311bd0` 已同步远端，本地叠加新提交 | 离线/Habitat 闭环探索与认知记忆主试验支线：共享无状态视觉服务（SAM 3 / GDINO + SigLIP）、`HierarchicalMemoryStore` 认知账本、顶层 `agent/`（200K 上下文 + 主备三态熔断降级 + `SharedHabitatSceneHost` 单场景多会话并发） |
-| **`exp/startup-walk-imu-bias`**（D 路径推进分支） | `9e3408d`（领先 origin 6） | 起步预热稳态门 + 物理级带噪 IMU、RViz RGB8 彩色重建图层、局部滑窗建图与 `--backend-pose` 订阅、PCT 净空 0.95 m、不依赖 PCT/SCAN 的直通脱困 `maneuver`、ADR-0003/0004；共 12 个提交（基线 `main`） |
-| `refactor/00-plan-docs` … `refactor/06-clean-base` | 已验收栈 | 分包重构历史；`06-clean-base`（`f061a7e`）是干净底座，Phase 1/2 成果所在 |
-| `exp/slam-measured-submaps` / `exp/slam-surface-gate` / `exp/slam-visual-retrieval` | `5b300b0` / `958ec01` / `16883d1`（与远端一致） | Phase 4 三条后端对照分支（Codex 审计后，待同输入、同时间轴评测）；均基于 `9816a2b` 切出 |
-| `exp/pct-scan-stairs-truth` | `bb2eef2`（已并入 `refactor/06-clean-base` 历史） | 真值闭环复现入口（Phase 2） |
-| `fix/livo-yaw-and-imu-patch` | `5049ec7`（已并入 `main`） | LIVO 独立 `yaw` 延迟修复 + 0011 IMU patch 原生构建接线，保留作证据 |
-| `ref/dynanav-dynamic-pedestrian` | `f62c83c` | 动态行人参考分支，按需提取重构 |
-| `exp/loop-*`、`refactor/05-loop-evidence-base`、`archive/*`、`backup/*`、`wip/*` | 历史 | 历史回环对照、审查前档案与在途快照，只读查证 |
+| `main` / `origin/main` | `2144e5f`（一致） | 集成、发布与独立验收入口 |
+| `feat/agent-habitat-benchmarks`（当前检出） | `bb23d98`（领先 origin） | `B1` Habitat 三榜对齐（停前门控、`stretch/strict` 视点、去重校验）与全局文档总汇（含 `ADR-0006`、`BRANCH_ACHIEVEMENTS.md`） |
+| `exp/slam-dynamic-and-generalize` | `5555d55`（领先 origin 1） | `B6` 动态 LiDAR+IMU+切向光度 SLAM 与三层静态物体增强（`965` 单测全绿） |
+| `exp/proprio-motion-observer-train` → `exp/proprio-joint-ekf-tight-coupling` | `6501fe9` → 本地提交（独立 worktree） | Go2 本体动力学 V3 4096-RL 观测器 + 6D/9D/12D-OU 联合 EKF 与 GPT-6.2-Astra 审计修复（`29/29` 本体单测全绿） |
+| `feat/memory-hybrid-store-build`（B3）、`feat/memory-tree-graph-retrieval`（B4）、`exp/recon-3d-mesh-assets`（B5）、`feat/agent-streaming-monitor`（B2）、`feat/4d-object-seg-tracking`（B7）、`feat/4d-memory-and-embodied-loop`（B8） | Phase 5 各专项分支 | 因果记忆、零重算树图检索、离线网格/2DGS 重建、事件仲裁与 4D 动态追踪闭环（详情见 [BRANCH_ACHIEVEMENTS.md](docs/plan/BRANCH_ACHIEVEMENTS.md)） |
+| `exp/live-v4-ba-sliding-window`、`exp/slam-v4-oriented-planar-ba`、`exp/slam-backend-stabilization` | V4 与 Phase 4 稳定底座 | 在线定向平面 BA（两层 2.02 cm）与 `D1/D2/D3` 后端基线 |
 
 各活跃分支的完整关键提交 Log 摘要见 [ROADMAP 第 3 节](docs/plan/ROADMAP.md)；分支复核要求见 [AGENTS.md 第 5 节](AGENTS.md)。agent 只提交本地分支，**合并与推送由用户完成**。
 

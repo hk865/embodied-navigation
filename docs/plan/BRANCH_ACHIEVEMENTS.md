@@ -1,6 +1,6 @@
 # 全分支成果全景总览（BRANCH ACHIEVEMENTS）
 
-> 盘点日期：2026-12-03 · 本文档汇总当前仓库唯一 D 路径（Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS）下各活跃工程与科研分支的核心成果、已验证实测数据（Phase 4、Wave 1、Wave 2 及 B6 三层静态增强）与明确未验证边界，供后续合入评审与实验排期直接检索。
+> 盘点日期：2026-12-04 · 本文档汇总当前仓库唯一 D 路径（Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS）下各活跃工程与科研分支的核心成果、已验证实测数据（Phase 4、Wave 1、Wave 2、B6 三层静态增强及本体动力学 V3 + 6D/9D/12D-OU 联合 EKF）与明确未验证边界，供后续合入评审与实验排期直接检索。
 >
 > 合规口径：仓库内不写任何本机绝对路径，大体积评测与训练产物均存于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`；各分支详细数据流图与排障速查请同步查阅 [docs/architecture/README.md](../architecture/README.md)。
 
@@ -20,8 +20,9 @@ flowchart LR
   S1 --> APAS["feat/agent-preemptable-active-slam 8aebc95"]
   S1 --> V4
 
-  MAIN --> PROP["exp/proprio-motion-observer-train 3642f19"]
   V4 --> B6["B6: exp/slam-dynamic-and-generalize 5555d55"]
+  B6 --> PROP["Proprio-V3: exp/proprio-motion-observer-train 6501fe9"]
+  PROP --> PROP_EKF["Proprio-EKF: exp/proprio-joint-ekf-tight-coupling"]
   PROP -. "Se3Trajectory 动力学先验桥" .-> B6
 
   V4 --> SMS["feat/static-memory-streaming a7fd71a\n(Phase 5 Base)"]
@@ -52,7 +53,8 @@ flowchart LR
 | **V4-PlanarBA** | `exp/slam-v4-oriented-planar-ba` | `6da00f3` (`+45`) | 法向定向 3D 平面 BA（BALM2 充分统计量 + C++ Matrix-Free Schur 补 PCG）、统一 PGO+BA 防乒乓、`propose_immediate` 修复、`slam_combined_lidar_ba_outdoor.json` | Wave 2：`D1` 终图 **`0.0324 m`**（Umeyama **`0.0211 m`**，Tilt **`1.29°`**）；`D2` Umeyama **`0.0241 m`**（`Z 0.0184 m`）；`R3LIVE park_00` `outdoor_ba` Z 闭合 **`0.0007 m`** vs `indoor_gravity_ba` `0.8793 m` | 需根据室内/户外大斜坡选对应预设 |
 | **V4-Live** | `exp/live-v4-ba-sliding-window` | `aada1f1` (`+49`) | 在线滑窗定向平面 BA、`object_mesh_memory.py` Surface Nets、`7` 层冻结基线与阶段五蓝图 | 1h 51m / `343.72 m` 两层真物理闭环：Umeyama 终图 **`2.02 cm`** / 在线 **`2.68 cm`**，点云体积压缩至 **`29 MB`** Mesh | 待与 B6 动态滤除集成入实机主脚本 |
 | **APAS** | `feat/agent-preemptable-active-slam` | `8aebc95` (`+33`) | `EventLoop` / 1-slot SSE 哨兵、`action_epoch` 抢占邮箱、`PCT` 子进程快停、陀螺仪 `yaw` 阻尼安全门 | 纯 CPU 回归与邮箱抢占测试全绿（`stale_action_epoch` 拒收率 100%） | 能力已抽出并重构进 `B2` |
-| **Proprio** | `exp/proprio-motion-observer-train` | `3642f19` (`+95`) | MoE-CTS Isaac Lab 多地形采数、异方差 TCN 本体速度+协方差观测器、calibrated/slip 带噪真值代理、`b6_bridge.py` 注入 `B6` | Wave 1/2：PyTorch 单测 **23/23 OK**；Wave 2 12-epoch CUDA 全训 `best_epoch=12`, `val_nll=-2.2775`, **`val_vel_rmse=0.1292 m/s`**, `cov_95=99.20%`, `zupt_vel_norm=0.0414 m/s` | 数据根缺少 AirIO 预训练权重；待 Wave 3 Isaac Lab 在线闭环 |
+| **Proprio-V3** | `exp/proprio-motion-observer-train` | `6501fe9` | 冻结 MoE-CTS + 4096 并行 Isaac Lab 在线 DR 采数、`go2_kinematics.py` 精确滚动 FK、`fk_ekf_observer.py` 物理主导 3×3 可微信息 EKF（`PHYS_DIM=78`，零 `foot_contact`）、`trajectory_eval.py` ATE/RPE/NEES 评测、`b6_bridge.py` 注入 `B6` | V3-100it（`24,576,000` 帧，含 `+0..3.5 kg` 负载 DR）：在线 201 长轨迹 `vel_rmse=0.10393`, `vel_nees_3d=2.8882`, `ate_rmse=0.1581 m`, CPU 单线程 `0.4629 ms/step` (`2160.3 Hz`)；PyTorch/CPU 单测全通过 | 3×3 速度积分丢弃 $P_{pv}$ 需靠 Bartlett `15.6×` 补丁；见下方 `Proprio-EKF` 分支 |
+| **Proprio-EKF** | `exp/proprio-joint-ekf-tight-coupling` | `HEAD`（本地已提交） | 纯 NumPy/SciPy `JointPvEkf6D`（解析 $P_{pv}$ + 0.1 s 短窗复位）、`TightCoupledEkf9D`（完整连续零偏 $Q_b$）、**`ColoredSlipEkf12D`（3D OU 慢变滑移）**；**经 GPT-6.2-Astra 高推理审阅修复 `A1–A5/B1–B7`**（Cholesky 3×3 求逆、4 子步世界系预积分、延迟包零双消费、`mass_dr_verified=True`、真松耦合 vs 紧耦合盲区公平对照） | 干净 Isaac Mass-DR（`287` 轨/`64,284` 帧，`7.287..10.761 kg` 读回核验）：**`tight_12d_ou` 零 `r_scale` 长轨 `pos_nees=1.4001`（`cov95=96.94%`）、2.0 s 盲区 `blackout_pos_nees=1.9241`（`cov95=96.85%`）**；`tight_9d_res(r_scale=4)` 取得最低 `vel_rmse=0.08637 m/s`、`0.1 s dp_rmse=0.008074 m`；`29/29` 本体单测全绿 | 尚未接回在线 `FAST-LIVO2`/B6 实景动态大闭环（需先按路径 2/3 将 0.1 s 联合先验接入 `b6_bridge`） |
 | **B1** | `feat/agent-habitat-benchmarks` | `8c4df9c` (`+103`) | Habitat 官方 `ObjectNav v2 / OVON / GOAT` Scorer 对齐、360° `separate4 / mosaic2x2` + `PixelGoal`、`pre_stop_sensor_gate`、`stretch_viewpoint`、`manifest` 防篡改校验 | Wave 2 配对 5 集消融：`G10` 停靠门拦截 `6` 次使 `vp@0.1m` 提升至 `20.00%`（`G01=0.00%`）、`SPL 0.4213`；`G11` 在 `00853/3` 把误停从 `12.79 m` 救回至 `0.58 m`，**15 集基线** `vp@1.0m=86.67%` / `vp@0.25m=66.67%` / `dual@1.8m=66.67%` | 待合入 `S1-S3`（环视 SAM3 + SigLIP 前沿 + B3/B4），补齐 ≥50 集分层评测；修复 `00824/3` 门控过拒回退 |
 | **B2** | `feat/agent-streaming-monitor` | `815c81d` (`+97`) | 瘦身版 `EventDrivenTaskArbiter`（取消独立危险小模型）、`AsyncDecisionRunner` 按需轻量 Fork、修旧版 `llm_agent_client` / `native_waypoints` 2 Bug、`DynaNavAdapter` 接回 Isaac | 10k 并发压力测试（`p50 ~75 ns`）、流式 `cancel/preempt` 状态机与 `idle/brake` 运行期禁发 `STOP` 单测全通过 | 尚缺 Isaac Sim Tier-3 实机连跑 |
 | **B3** | `feat/memory-hybrid-store-build` | `4a0ca70` (`+99`) | `CausalMemoryLedger`（只追加幂等 + 单调 `pose_revision` + 负存在 3 条件）、16-bit 深度 PNG 落盘、`HybridSceneStore`（平面片 + Surface Nets + 0.06 m 细部残差）+ `_AnchorBVH` 零重建遮挡检测 | 真数据 HM3D 三场景（`00800/00824/00827`）：整体存储压缩 **`9.1x–14.44x`**、`ledger_roundtrip_equal=True`；遮挡三场景汇总因 `top1_gain=-3.08 pp` 按 ADR-0005 门槛关闭 `enable_mesh_rerank=false` | 与 B4 共同待合入 B1 (`S3`) 后测端到端任务增益 |
@@ -71,8 +73,9 @@ flowchart LR
 1. **为什么 V4 能把 343 m 两层室内压进 2 cm**：
    - 经 `exp/slam-v4-gravity-calibration`（`e459e67`）与 `exp/slam-v4-oriented-planar-ba`（`6da00f3`）两级突破：首帧地面法向标定统一重力方向后，再将**面片观测原点朝向约束（$n \cdot (-ray) > 0$）**融入 C++ Matrix-Free Schur 补 3D 平面 BA，从数学上根除了跨楼层薄楼板正反异面误合并与“压扁效应”；同帧 PGO-vs-BA 统一调度彻底消除了在线位姿乒乓抖动（1h 51m 长轨均值累计修订抖动从 `4.97 m` 降至 `0.34 m`，Umeyama 终图 **`2.02 cm`**）。
    - 同时通过 `R3LIVE hku_park_00` 对照证实了**室内平地重力先验与户外长斜坡的严格隔离必要性**（错误开启室内重力先验导致 209 m 户外坡道在线 Z 闭合漂移达 `0.8793 m`，切换 `outdoor_ba` 后立即归零至 `0.0007 m`）。
-2. **动态前端与本体动力学先验桥（`B6` + `Proprio`）**：
-   - `exp/proprio-motion-observer-train` 完成 12 轮 CUDA 异方差 TCN 训练后验证：**95% 不确定度椭球覆盖率高达 `99.20%`、`val_vel_rmse_mps = 0.1292 m/s`**，配合 `b6_bridge.py` 可直接在外部静态点严重遮挡时提供有物理误差界的 `Se3Trajectory` 托底，无需依赖脆弱的行人恒速反拉假设。
+2. **动态前端与本体动力学先验桥（`B6` + `Proprio-V3 / Joint-EKF`）**：
+   - `exp/proprio-motion-observer-train`（`6501fe9`）完成了 V1 TCN → V2 解耦因果 Transformer → V3 4096 并行 Isaac Lab 物理主导 FK-EKF（100 轮 `24.58M` 帧 `+0..3.5 kg` 负载 DR，`vel_rmse ≈ 0.088~0.104 m/s`、CPU `2.16 kHz`）；
+   - `exp/proprio-joint-ekf-tight-coupling` 经 **GPT-6.2-Astra** 严审并修复 A1–A5/B1–B7 后，在 `287` 条 Mass-DR 干净轨上拆清了位置置信度失准的双重物理根因（状态 $\mathbf{P}_{pv}$ 交叉项与 50 Hz 接触滑移时间自相关），证明 **`ColoredSlipEkf12D` 无需人工倍乘系数** 即可在正常行走与 `2.0 s` LiDAR 盲区均稳定维持 `pos_nees ∈ [1.40, 2.12]`（`cov_95 ≈ 97%`），而 `JointPvEkf6D / TightCoupledEkf9D(r_scale=4.0)` 在 `0.1 s` 短窗可输出 `8.1~8.2 mm` 精度、`dp_cov_95 > 98%` 的先验供 `b6_bridge.py` 接入 `B6`。
    - **ADR-0006 三层优化补齐了纯点云动态剔除的盲区**：针对因果过滤在视野边缘残留动态点（非因果滞后）以及过度删点导致强遮挡场景丢回环的问题（如 `M3DGR Dynamic03` 纯过滤后回环 `7 -> 4`），新增 Layer 2 半静态体素驱逐与历史残影清洗、Layer 1 静态物体星座图 SE(3) 回环提议及 Layer 3 多视角融合表面子图增强。
 
 ### 3.2 主线 1：具身 Agent 评测基线与事件驱动流式控制（`B1` + `B2`）

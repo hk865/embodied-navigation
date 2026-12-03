@@ -1,6 +1,6 @@
 # 开发路线图（ROADMAP）
 
-> 盘点日期：2026-11-28 · 集成基线 `main` `2144e5f`（= `origin/main`） · 当前主力记忆/Agent 开发分支 `feat/static-memory-streaming`（文档基线 `a7fd71a` / 代码基线 `e159c8a`，**948 单测 / 60 回归全绿**，`agent-v4` 5 场景 HM3D Dev `81.25%` SR） · D 路径真物理闭环分支 `exp/live-v4-ba-sliding-window`（`aada1f1`，V4 在线定向 Planar BA + 29 MB Object Surface Nets） · Phase 4 稳定化底座 `exp/slam-backend-stabilization`（`6e1a489`） · 活体文档，随阶段推进更新。
+> 盘点日期：2026-12-04 · 集成基线 `main` `2144e5f`（= `origin/main`） · 全分支阶段成果与测试汇总见 [BRANCH_ACHIEVEMENTS.md](BRANCH_ACHIEVEMENTS.md) · 当前本体观测 V3 + 6D/9D/12D-OU 推进分支 `exp/proprio-motion-observer-train` (`6501fe9`) → `exp/proprio-joint-ekf-tight-coupling`；动态 SLAM 支线 `exp/slam-dynamic-and-generalize` (`5555d55`)；Habitat 评测 `feat/agent-habitat-benchmarks` (`bb23d98`)；记忆与 4D 支线 `B2–B8` 均已完成首轮对齐。
 
 本文件是项目唯一主线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [BASELINES.md](BASELINES.md)（七层架构冻结基线与子模块优化边界）→ [2026-11 学术创新查重与论文方向总评](research/2026-11-novelty-audit-and-directions.md)（2025–2026 顶会排雷与五大候选方向决策矩阵）→ [VLN 评测真相与「感知 + 记忆 + 失败驱动控制」演进总纲](research/2026-11-vln-perception-memory-strategy-synthesis.md)（Benchmark Tricks 核查、Agent 弱点与下一阶段三轴蓝图）→ [3D/4D 表征、混合记忆检索与算力策略 Trade-Off](research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)（Mesh 平面压缩与骨架地基、树/图过程检索、3 天遮挡实验、视觉 vs LiDAR 裁决与 Colab 1,000 CU 规划）→ [TASKS.md](TASKS.md) → [TEST_PLANS.md](TEST_PLANS.md)（各活跃分支测试与验收计划） → [Phase 4 后端评测报告](../../experiments/slam-backend-phase4/REPORT.md) & [各后端分支机制与公式手册](../design/slam-backend-branches-guide.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)）、[ADR 深度调研蓝图](research/adr-0002-0003-0004-survey.md) 与 [四大方向入门精讲与总施工图](research/four-directions-roadmap-and-blueprint.md) → [Agent 教程](../agent-tutorial/README.md) & [SLAM 教程](../slam-tutorial/README.md) → 各模块 `README.md`。协作与提交规则以 [AGENTS.md](../../AGENTS.md) 为准。
 
@@ -115,11 +115,15 @@
 
 ## 3. 活跃分支现状与关键提交 Log 摘要
 
-2026-11-28 本地 `git branch -vv` 核对结果；所有本地分支均交由用户审核后自行合并与推送。
+2026-12-04 本地 `git branch -vv` 与各分支独立 worktree 核对结果（详细验证指标见 [BRANCH_ACHIEVEMENTS.md](BRANCH_ACHIEVEMENTS.md)）；所有本地分支均交由用户审核后自行合并与推送。
 
 | 分支 | HEAD | 定位 |
 | --- | --- | --- |
 | `main` | `2144e5f` | 集成、发布与独立验收入口（Phase 3 已收口，与 `origin/main` 一致） |
+| **`feat/agent-habitat-benchmarks`** | **`bb23d98`** | **B1 Habitat 官方三榜评测 + ADR-0006/全景文档入口**：对齐官方 `ObjectNav v2 / OVON / GOAT` Scorer、纯传感器停前门控、`strict/stretch` 视点与 `manifest` 去重校验 |
+| **`exp/slam-dynamic-and-generalize`** | **`5555d55`** | **B6 动态 LiDAR+IMU SLAM 与 ADR-0006 三层增强**：逐点去畸变 + 32 线保护锥 + IMM-切向光度 + 半静态驱逐/星座回环（`965` 单测全绿） |
+| **`exp/proprio-motion-observer-train`** | **`6501fe9`** | **本体动力学观测器（V1→V2→V3 4096-RL）**：Go2 精确滚动 FK + 78 维物理主导 3×3 可微 EKF + `b6_bridge` 注入（`24.58M` 帧 `+0..3.5 kg` 负载 DR，`2.16 kHz` CPU） |
+| **`exp/proprio-joint-ekf-tight-coupling`** | **`HEAD`（本地）** | **本体 6D/9D/12D-OU 联合 EKF 与 Astra P1/P2 审计收口**：`JointPvEkf6D`、`TightCoupledEkf9D`（完整 $Q_b$）、`ColoredSlipEkf12D`（零 `r_scale` 长轨/盲区 `pos_nees=1.40/1.92`、`29/29` 本体单测全绿） |
 | **`feat/static-memory-streaming`** | **`a7fd71a`** | **主力记忆与 L7 Agent 分支（代码基线 `e159c8a` / 文档 `a7fd71a`，与远端一致）**：独立 `agent/` 运行时、`SAM 3 + SigLIP` 服务、Set-Cover 关键帧（`79.54%` 压缩）、`GlobalRegionMemory`、`ObjectNavFinishVerifier`、三态熔断、`SharedHabitatSceneHost`（**948 单测 / 60 回归全绿**） |
 | **`exp/live-v4-ba-sliding-window`** | **`aada1f1`** | **D 路径 V4 在线闭环基线（领先远端 2）**：1h 51m / 343.72 m 两层闭环（Umeyama 终图 `2.02 cm` / 在线 `2.68 cm`）、29 MB Object Surface Nets、冻结基线与三轴总纲 |
 | `exp/slam-v4-oriented-planar-ba` | `6da00f3` | V4 室外通用对照配置（R3LIVE / M3DGR 边界实测） |
@@ -247,6 +251,7 @@
 | [ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md) | 单主干流式 Fork 异步控制与关键帧锚定语义图片图数据库 | 提案 / 2026-11-28 按 ADR-0005 瘦身 | System 0/1/2 职责红线；语义节点绑定 `keyframe_id`；后端停驻期 ZUPT/重力先验；**System 1 已瘦身为事件驱动任务仲裁器（取消独立几何动态模型）** |
 | [ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) | 面向 FAST-LIVO2 的增量 Mesh / 3DGS 重建演进与三层 SLAM 后端评测口径 | 提案 / 评测规范（2026-11-21） | 在线/终图 ATE·AOE·RTE·ROE + 逐关键帧演化曲线 + 逐秒位姿分布 + TUM 导出；先做离线关键帧缓存（200–500 MB） |
 | [ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) | 因果关键帧记忆、Mesh+骨架混合底座、树/图过程检索与 3 主线 + 4D 8 分支规划 | 已定稿 · 2026-11-28 修订 | `observation_id` + 过程链 + 推理先验权威账本与 4 条跨主线契约；事件驱动流式瘦身；动态前端切向光度拍板；4 阶段 8 分支与 Colab `1,000 CU` 封顶 |
+| [ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md) | 非因果双向清理、静态物体持久度追踪与 SLAM 后端三层反哺闭环 | 已采纳（2026-12-03） | 解决 `M3DGR Dynamic03` 纯动态过滤丢回环问题，结合三层静态增强将终图 Umeyama 3D 压至 `1.5387 m`、Z 压至 `0.0520 m` |
 
 ## 5. 数据卷与产物约定
 
