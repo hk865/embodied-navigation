@@ -17,13 +17,14 @@
 ```text
 src/embodied_navigation/localization_mapping/
 ├── backend/                      # 点云 SLAM 后端（9 个 .py），见 backend/README.md
-├── semantic_mapping/             # 纯 CPU 语义点层与查询（4 个 .py），见 semantic_mapping/README.md
+├── proprio_observer/             # 本体动力学速度观测与 6D/9D/12D-OU 联合 EKF，见 proprio_observer/README.md
+├── semantic_mapping/             # 纯 CPU 语义点层与查询，见 semantic_mapping/README.md
 ├── README.md                     # 本文件
 ├── __init__.py                   # 1 行：模块 docstring
 └── fast_livo2_source.py          # 构建期暂存 vendored FAST-LIVO2 并应用 patches/（不原地改 third_party/）
 ```
 
-18 个跟踪文件（15 个 `.py` + 3 个 README）。**只有 `backend/node.py` import ROS**（`git grep rclpy` 只命中该文件），其余模块可被纯 CPU 测试直接导入。
+> 注（2026-12-04 更新）：当前分支新增 `proprio_observer/` 子模块（物理主导 FK-EKF、`JointPvEkf6D`、`TightCoupledEkf9D`、`ColoredSlipEkf12D` 与 `b6_bridge.py` 动态前端桥接），具体逐文件职责与验证入口见 [proprio_observer/README.md](proprio_observer/README.md)。**只有 `backend/node.py` import ROS**（`git grep rclpy` 只命中该文件），核心滤波与语义模块可直接在纯 CPU 测试中导入。
 
 ## 逐文件职责
 

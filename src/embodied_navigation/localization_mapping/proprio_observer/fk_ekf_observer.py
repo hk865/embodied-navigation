@@ -36,15 +36,20 @@ def build_phys_features_torch(imu_accel, imu_gyro, proj_g, q_delta, qd, tau_prox
 
 
 def _rodrigues_neg_rot(omega_dt):
-    """由角速度增量精确构造旋转矩阵 exp(-[omega*dt]_x)，无小角近似截断误差。"""
+    """由角速度增量精确构造旋转矩阵 exp(-[omega*dt]_x)，并消除零角梯度奇异。"""
     import torch
 
     wx, wy, wz = omega_dt.unbind(dim=-1)
     theta2 = wx * wx + wy * wy + wz * wz
-    theta = torch.sqrt(theta2 + 1e-12)
     small = theta2 < 1e-8
-    sin_c = torch.where(small, 1.0 - theta2 / 6.0, torch.sin(theta) / theta)
-    cos_c = torch.where(small, 0.5 - theta2 / 24.0, (1.0 - torch.cos(theta)) / theta2)
+    safe_theta2 = torch.where(small, torch.ones_like(theta2), theta2)
+    safe_theta = torch.sqrt(safe_theta2)
+    sin_c = torch.where(small, 1.0 - theta2 / 6.0, torch.sin(safe_theta) / safe_theta)
+    cos_c = torch.where(
+        small,
+        0.5 - theta2 / 24.0,
+        (2.0 * torch.sin(0.5 * safe_theta).pow(2)) / safe_theta2,
+    )
 
     zeros = torch.zeros_like(wx)
     k = torch.stack(
@@ -60,28 +65,22 @@ def _rodrigues_neg_rot(omega_dt):
 
 
 def _sym_inv_3x3(mat):
-    """使用高精度闭式伴随矩阵稳健求 3x3 对称正定矩阵之逆，消除小矩阵 LU 分解开销。"""
+    """使用 float64 批量 Cholesky 分解稳健求 3x3 对称正定矩阵之逆，消除低方差行列式截断。"""
     import torch
 
-    m = 0.5 * (mat + mat.transpose(-1, -2))
-    a00, a01, a02 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2]
-    a11, a12, a22 = m[..., 1, 1], m[..., 1, 2], m[..., 2, 2]
-
-    c00 = a11 * a22 - a12 * a12
-    c01 = a02 * a12 - a01 * a22
-    c02 = a01 * a12 - a02 * a11
-    c11 = a00 * a22 - a02 * a02
-    c12 = a02 * a01 - a00 * a12
-    c22 = a00 * a11 - a01 * a01
-
-    det = a00 * c00 + a01 * c01 + a02 * c02
-    inv_det = 1.0 / det.clamp(min=1e-9)
-
-    row0 = torch.stack([c00, c01, c02], dim=-1)
-    row1 = torch.stack([c01, c11, c12], dim=-1)
-    row2 = torch.stack([c02, c12, c22], dim=-1)
-    inv = torch.stack([row0, row1, row2], dim=-2) * inv_det.unsqueeze(-1).unsqueeze(-1)
-    return 0.5 * (inv + inv.transpose(-1, -2))
+    m = mat.to(torch.float64)
+    m = 0.5 * (m + m.transpose(-1, -2))
+    chol, info = torch.linalg.cholesky_ex(m)
+    bad = info != 0
+    if bool(bad.any()):
+        eye = torch.eye(3, device=m.device, dtype=torch.float64)
+        scale = torch.diagonal(m, dim1=-2, dim2=-1).abs().mean(dim=-1).clamp(min=1e-9)
+        jitter = (1e-6 * scale).unsqueeze(-1).unsqueeze(-1) * eye
+        m_reg = torch.where(bad.unsqueeze(-1).unsqueeze(-1), m + jitter, m)
+        chol, _ = torch.linalg.cholesky_ex(m_reg)
+    inv = torch.cholesky_inverse(chol)
+    inv = 0.5 * (inv + inv.transpose(-1, -2))
+    return inv.to(mat.dtype)
 
 
 def build_fk_ekf_observer(
@@ -163,15 +162,25 @@ def build_fk_ekf_observer(
                     self.moe_std.copy_(flat_m.std(dim=0, unbiased=False).clamp(min=1e-3))
             else:
                 alpha = 1.0 / (n_prev + 1.0)
+                prev_mean = self.phys_mean.clone()
                 self.phys_mean.lerp_(b_mean, alpha)
-                new_var = self.phys_std.pow(2) * (1.0 - alpha) + b_var * alpha
+                new_var = (
+                    self.phys_std.pow(2) * (1.0 - alpha)
+                    + b_var * alpha
+                    + alpha * (1.0 - alpha) * (b_mean - prev_mean).pow(2)
+                )
                 self.phys_std.copy_(torch.sqrt(new_var).clamp(min=1e-3))
                 if self.use_moe and moe is not None:
                     flat_m = moe.detach().reshape(-1, self.moe_dim)
                     m_mean = flat_m.mean(dim=0)
                     m_var = flat_m.var(dim=0, unbiased=False)
+                    prev_m_mean = self.moe_mean.clone()
                     self.moe_mean.lerp_(m_mean, alpha)
-                    new_m_var = self.moe_std.pow(2) * (1.0 - alpha) + m_var * alpha
+                    new_m_var = (
+                        self.moe_std.pow(2) * (1.0 - alpha)
+                        + m_var * alpha
+                        + alpha * (1.0 - alpha) * (m_mean - prev_m_mean).pow(2)
+                    )
                     self.moe_std.copy_(torch.sqrt(new_m_var).clamp(min=1e-3))
             self.stats_count.add_(1.0)
 
@@ -223,7 +232,7 @@ def build_fk_ekf_observer(
             extras.update({
                 "vel_body": v_new,
                 "cov_mat": p_new * (self.cov_temp ** 2),
-                "var_vel": torch.diagonal(p_new, dim1=-2, dim2=-1) * (self.cov_temp ** 2),
+                "var_vel": torch.diagonal(p_new, dim1=-2, dim2=-1).clamp(min=1e-7) * (self.cov_temp ** 2),
                 "next_state": (h1_new, h2_new, v_new, p_new),
             })
             return extras
@@ -357,35 +366,37 @@ def fk_ekf_loss(
 
     v_hat = out["vel_body"]
     var_vel = out["var_vel"].clamp(min=1e-6)
-    err = v_hat - v_gt
-
-    huber = F.huber_loss(v_hat, v_gt, delta=0.05, reduction="none").mean(dim=-1)
-    nll_ekf = 0.5 * (torch.log(var_vel) + (err ** 2) / var_vel)
-    beta_ekf = ((var_vel.detach() ** beta_nll) * nll_ekf).mean(dim=-1)
-
-    err_legs = (v_leg + out["dv_legs"]) - v_gt.unsqueeze(-2)
-    log_r_legs = out["log_r_legs"]
-    r_legs = torch.exp(log_r_legs).clamp(min=1e-6)
-    nll_legs = 0.5 * (log_r_legs + (err_legs.detach() ** 2) / r_legs)
-    loss_legs = ((r_legs.detach() ** beta_nll) * nll_legs).mean(dim=(-1, -2))
-
-    log_r_zupt = out["log_r_zupt"]
-    r_zupt = torch.exp(log_r_zupt).clamp(min=1e-6)
-    nll_zupt = 0.5 * (log_r_zupt + (v_gt ** 2) / r_zupt)
-    loss_zupt = ((r_zupt.detach() ** beta_nll) * nll_zupt).mean(dim=-1)
-
-    dv_reg = 0.01 * (out["dv_legs"] ** 2).mean(dim=(-1, -2)) + 0.002 * (out["da_imu"] ** 2).mean(dim=-1)
-    total_per_step = huber + 0.5 * beta_ekf + leg_aux_weight * loss_legs + zupt_aux_weight * loss_zupt + dv_reg
 
     if valid_mask is not None:
-        mask = valid_mask.to(total_per_step.dtype)
-        denom = mask.sum().clamp(min=1.0)
-        loss = (total_per_step * mask).sum() / denom
-        mean_huber = (huber * mask).sum() / denom
-        mean_nll = (nll_ekf.mean(dim=-1) * mask).sum() / denom
+        mask = valid_mask.bool()
+        if not bool(mask.any()):
+            return (v_hat * 0.0).sum(), {"huber": 0.0, "nll": 0.0}
+        v_sel, gt_sel, var_sel = v_hat[mask], v_gt[mask], var_vel[mask]
+        vl_sel, dv_sel, da_sel = v_leg[mask], out["dv_legs"][mask], out["da_imu"][mask]
+        lr_legs_sel, lr_zupt_sel = out["log_r_legs"][mask], out["log_r_zupt"][mask]
     else:
-        loss = total_per_step.mean()
-        mean_huber = huber.mean()
-        mean_nll = nll_ekf.mean()
+        v_sel, gt_sel, var_sel = v_hat, v_gt, var_vel
+        vl_sel, dv_sel, da_sel = v_leg, out["dv_legs"], out["da_imu"]
+        lr_legs_sel, lr_zupt_sel = out["log_r_legs"], out["log_r_zupt"]
+
+    err_sel = v_sel - gt_sel
+    huber = F.huber_loss(v_sel, gt_sel, delta=0.05, reduction="none").mean(dim=-1)
+    nll_ekf = 0.5 * (torch.log(var_sel) + (err_sel ** 2) / var_sel)
+    beta_ekf = ((var_sel.detach() ** beta_nll) * nll_ekf).mean(dim=-1)
+
+    err_legs = (vl_sel + dv_sel) - gt_sel.unsqueeze(-2)
+    r_legs = torch.exp(lr_legs_sel).clamp(min=1e-6)
+    nll_legs = 0.5 * (lr_legs_sel + (err_legs.detach() ** 2) / r_legs)
+    loss_legs = ((r_legs.detach() ** beta_nll) * nll_legs).mean(dim=(-1, -2))
+
+    r_zupt = torch.exp(lr_zupt_sel).clamp(min=1e-6)
+    nll_zupt = 0.5 * (lr_zupt_sel + (gt_sel ** 2) / r_zupt)
+    loss_zupt = ((r_zupt.detach() ** beta_nll) * nll_zupt).mean(dim=-1)
+
+    dv_reg = 0.01 * (dv_sel ** 2).mean(dim=(-1, -2)) + 0.002 * (da_sel ** 2).mean(dim=-1)
+    total_per_step = huber + 0.5 * beta_ekf + leg_aux_weight * loss_legs + zupt_aux_weight * loss_zupt + dv_reg
+    loss = total_per_step.mean()
+    mean_huber = huber.mean()
+    mean_nll = nll_ekf.mean()
 
     return loss, {"huber": float(mean_huber.detach()), "nll": float(mean_nll.detach())}

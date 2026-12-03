@@ -220,7 +220,9 @@ class ProprioRlVectorEnv:
         self.imu_data = self.scene["imu"].data
 
         self.base_id = torch.tensor(self.robot.find_bodies("base")[0], device=self.device)
-        # 实机机身额外负载随机化 (+0.0 ~ +3.5 kg)，模拟激光雷达、计算盒与外挂电池组
+        # 实机机身额外负载随机化 (+0.0 ~ +3.5 kg)，模拟激光雷达、计算盒与外挂电池组并核验物理引擎读回
+        self.mass_dr_verified = False
+        self.mass_dr_stats = {}
         try:
             base_mass = self.data.default_mass.torch[:, self.base_id].clone()
             extra_mass = torch.rand((self.num_envs, 1), device=self.device, dtype=base_mass.dtype) * 3.5
@@ -228,6 +230,20 @@ class ProprioRlVectorEnv:
             env_ids_i32 = torch.arange(self.num_envs, device=self.device, dtype=torch.int32)
             body_ids_i32 = self.base_id.to(dtype=torch.int32)
             self.robot.set_masses(new_mass, body_ids=body_ids_i32, env_ids=env_ids_i32)
+            try:
+                readback = self.data.body_mass.torch[:, self.base_id]
+                self.mass_dr_stats = {
+                    "min_kg": round(float(readback.min()), 3),
+                    "mean_kg": round(float(readback.mean()), 3),
+                    "max_kg": round(float(readback.max()), 3),
+                }
+                self.mass_dr_verified = bool(float(readback.max() - readback.min()) > 0.5)
+            except Exception:
+                self.mass_dr_stats = {
+                    "min_kg": round(float(new_mass.min()), 3),
+                    "mean_kg": round(float(new_mass.mean()), 3),
+                    "max_kg": round(float(new_mass.max()), 3),
+                }
             self.mass_randomized = (round(float(new_mass.min()), 2), round(float(new_mass.max()), 2))
         except Exception as exc:
             self.mass_randomized = f"skipped:{exc!r}"
@@ -385,8 +401,19 @@ class ProprioRlVectorEnv:
         buf_vgt = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
         buf_pos = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
         buf_quat = torch.empty((n, chunk_len, 4), device=self.device, dtype=torch.float32)
+        buf_obs_vgt = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
+        buf_obs_pos = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
+        buf_obs_quat = torch.empty((n, chunk_len, 4), device=self.device, dtype=torch.float32)
+        buf_obs_ba = torch.empty((n, chunk_len, 3), device=self.device, dtype=torch.float32)
         buf_reset = torch.empty((n, chunk_len), device=self.device, dtype=torch.bool)
         buf_valid = torch.empty((n, chunk_len), device=self.device, dtype=torch.bool)
+
+        def _quat_xyzw_to_rot_wb(q_xyzw):
+            qx, qy, qz, qw = q_xyzw.unbind(dim=-1)
+            r0 = torch.stack([1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw)], dim=-1)
+            r1 = torch.stack([2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw)], dim=-1)
+            r2 = torch.stack([2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy)], dim=-1)
+            return torch.stack([r0, r1, r2], dim=-2)
 
         pending_reset = self.ep_steps == 0
         for t in range(chunk_len):
@@ -463,10 +490,15 @@ class ProprioRlVectorEnv:
                 if len(exp_ids):
                     wrench.reset(exp_ids)
 
-            # 200 Hz 物理步进：纯 GPU 力矩 + 抗混叠四步平均 IMU
-            acc_sum = torch.zeros((n, 3), device=self.device)
+            # 200 Hz 物理步进：按子步真实姿态预积分比力并在子步内注入 200 Hz 传感白噪声
+            self.accel_bias.add_(torch.randn_like(self.accel_bias) * 0.002).clamp_(-0.30, 0.30)
+            self.gyro_bias.add_(torch.randn_like(self.gyro_bias) * 0.0005).clamp_(-0.06, 0.06)
+            self.proj_g_drift.mul_(0.95).add_(torch.randn_like(self.proj_g_drift) * 0.008)
+
+            acc_w_sum = torch.zeros((n, 3), device=self.device)
             gyro_sum = torch.zeros((n, 3), device=self.device)
-            for _ in range(4):
+            gyro_inst_noise = torch.zeros((n, 3), device=self.device)
+            for _sub in range(4):
                 torque = go2hv_torque_torch(
                     target_q_sim,
                     self.data.joint_pos.torch,
@@ -479,33 +511,45 @@ class ProprioRlVectorEnv:
                 self.scene.write_data_to_sim()
                 self.sim.step(render=False)
                 self.scene.update(0.005)
-                acc_sum.add_(self.imu_data.lin_acc_b.torch)
-                gyro_sum.add_(self.imu_data.ang_vel_b.torch)
+                r_sub_wb = _quat_xyzw_to_rot_wb(self.data.root_link_quat_w.torch)
+                acc_sub = self.imu_data.lin_acc_b.torch + self.accel_bias + torch.randn((n, 3), device=self.device) * 0.16
+                acc_w_sum.add_(torch.bmm(r_sub_wb, acc_sub.unsqueeze(-1)).squeeze(-1))
+                g_sub_noise = torch.randn((n, 3), device=self.device) * 0.036
+                gyro_sum.add_(self.imu_data.ang_vel_b.torch + self.gyro_bias + g_sub_noise)
+                if _sub == 3:
+                    gyro_inst_noise = torch.randn((n, 3), device=self.device) * 0.018
 
-            acc_mean = acc_sum * 0.25
-            gyro_mean = gyro_sum * 0.25
-
-            # 注入实机传感退化（IMU 随机游走零偏 + 动态重力 AR(1) 漂移 + 关节零偏/噪声 + 1 帧通信延迟）
-            self.accel_bias.add_(torch.randn_like(self.accel_bias) * 0.002).clamp_(-0.30, 0.30)
-            self.gyro_bias.add_(torch.randn_like(self.gyro_bias) * 0.0005).clamp_(-0.06, 0.06)
-            self.proj_g_drift.mul_(0.95).add_(torch.randn_like(self.proj_g_drift) * 0.008)
+            r_end_wb = _quat_xyzw_to_rot_wb(self.data.root_link_quat_w.torch)
+            # 将世界系预积分平均比力旋回末帧机体系，确保翻滚/俯仰时不产生虚假平动加速度
+            acc_obs = torch.bmm(r_end_wb.transpose(-1, -2), (acc_w_sum * 0.25).unsqueeze(-1)).squeeze(-1)
+            gyro_obs = gyro_sum * 0.25
+            # 末帧瞬时角速度专门匹配末帧关节 q/qd，供 FK 与位置特征使用
+            gyro_fk_obs = self.imu_data.ang_vel_b.torch + self.gyro_bias + gyro_inst_noise
 
             pg_obs = self.data.projected_gravity_b.torch + self.proj_g_drift
             pg_obs = pg_obs / pg_obs.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            acc_obs = acc_mean + self.accel_bias + torch.randn_like(acc_mean) * 0.08
-            gyro_obs = gyro_mean + self.gyro_bias + torch.randn_like(gyro_mean) * 0.018
 
             q_native_obs = self.data.joint_pos.torch[:, self.native] + self.q_bias[:, self.native] + torch.randn((n, 12), device=self.device) * 0.006
             qd_native_obs = self.data.joint_vel.torch[:, self.native] + torch.randn((n, 12), device=self.device) * 0.12
             act_native = action[:, self.native]
 
-            # 对约 35% 环境施加 1 帧 (20ms) 通信延迟，贴合真机异步传感延时
+            cur_vgt = self.data.root_link_lin_vel_b.torch
+            cur_pos = self.data.root_link_pos_w.torch
+            cur_quat = self.data.root_link_quat_w.torch[:, [3, 0, 1, 2]]
+            cur_ba = self.accel_bias.clone()
+
+            # 对约 35% 环境施加 1 帧 (20ms) 通信延迟，同时保存观测采样时刻真值以避免错帧旋转与双消费
             cur_obs = {
                 "acc": acc_obs,
                 "gyro": gyro_obs,
+                "gyro_fk": gyro_fk_obs,
                 "pg": pg_obs,
                 "q": q_native_obs,
                 "qd": qd_native_obs,
+                "obs_vgt": cur_vgt,
+                "obs_pos": cur_pos,
+                "obs_quat": cur_quat,
+                "obs_ba": cur_ba,
             }
             if not self.prev_obs_cache:
                 self.prev_obs_cache = {k: v.clone() for k, v in cur_obs.items()}
@@ -513,27 +557,39 @@ class ProprioRlVectorEnv:
             if dmask.any():
                 acc_used = torch.where(dmask[:, None], self.prev_obs_cache["acc"], cur_obs["acc"])
                 gyro_used = torch.where(dmask[:, None], self.prev_obs_cache["gyro"], cur_obs["gyro"])
+                gyro_fk_used = torch.where(dmask[:, None], self.prev_obs_cache["gyro_fk"], cur_obs["gyro_fk"])
                 pg_used = torch.where(dmask[:, None], self.prev_obs_cache["pg"], cur_obs["pg"])
                 q_used = torch.where(dmask[:, None], self.prev_obs_cache["q"], cur_obs["q"])
                 qd_used = torch.where(dmask[:, None], self.prev_obs_cache["qd"], cur_obs["qd"])
+                obs_vgt_used = torch.where(dmask[:, None], self.prev_obs_cache["obs_vgt"], cur_obs["obs_vgt"])
+                obs_pos_used = torch.where(dmask[:, None], self.prev_obs_cache["obs_pos"], cur_obs["obs_pos"])
+                obs_quat_used = torch.where(dmask[:, None], self.prev_obs_cache["obs_quat"], cur_obs["obs_quat"])
+                obs_ba_used = torch.where(dmask[:, None], self.prev_obs_cache["obs_ba"], cur_obs["obs_ba"])
             else:
-                acc_used, gyro_used, pg_used, q_used, qd_used = (
+                acc_used, gyro_used, gyro_fk_used, pg_used, q_used, qd_used = (
                     cur_obs["acc"],
                     cur_obs["gyro"],
+                    cur_obs["gyro_fk"],
                     cur_obs["pg"],
                     cur_obs["q"],
                     cur_obs["qd"],
                 )
+                obs_vgt_used, obs_pos_used, obs_quat_used, obs_ba_used = (
+                    cur_obs["obs_vgt"],
+                    cur_obs["obs_pos"],
+                    cur_obs["obs_quat"],
+                    cur_obs["obs_ba"],
+                )
             for k, v in cur_obs.items():
                 self.prev_obs_cache[k].copy_(v)
 
-            # 实机部署侧只知标称半径 FOOT_RADIUS=0.022，用它计算精确解析 FK 速度
-            p_foot, v_leg = go2_leg_fk_velocity_torch(q_used, qd_used, gyro_used, pg_used, r_foot=FOOT_RADIUS)
+            # 实机部署侧只知标称半径 FOOT_RADIUS=0.022，用与关节同时刻的瞬时陀螺仪计算精确解析 FK
+            p_foot, v_leg = go2_leg_fk_velocity_torch(q_used, qd_used, gyro_fk_used, pg_used, r_foot=FOOT_RADIUS)
             target_q_native = self.qdefault_native + 0.25 * act_native
             tau_proxy = go2hv_torque_torch(target_q_native, q_used, qd_used) / 23.4
             phys_feat = build_phys_features_torch(
                 acc_used,
-                gyro_used,
+                gyro_fk_used,
                 pg_used,
                 q_used - self.qdefault_native,
                 qd_used,
@@ -553,8 +609,8 @@ class ProprioRlVectorEnv:
             self.prev_gates.copy_(gates)
             moe_feat = torch.cat([latent, gates, entropy, g_delta], dim=-1)
 
-            v_gt = self.data.root_link_lin_vel_b.torch
-            disp = self.data.root_link_pos_w.torch - self.scene.env_origins
+            v_gt = cur_vgt
+            disp = cur_pos - self.scene.env_origins
             fell = (self.data.projected_gravity_b.torch[:, 2] > -0.45) | (disp[:, 2] < -0.60)
             outside = disp[:, :2].abs().amax(dim=1) > 2.45
             horizon_done = self.ep_steps >= 512
@@ -567,8 +623,12 @@ class ProprioRlVectorEnv:
             buf_pg[:, t] = pg_used
             buf_vleg[:, t] = v_leg
             buf_vgt[:, t] = v_gt
-            buf_pos[:, t] = self.data.root_link_pos_w.torch
-            buf_quat[:, t] = self.data.root_link_quat_w.torch[:, [3, 0, 1, 2]]
+            buf_pos[:, t] = cur_pos
+            buf_quat[:, t] = cur_quat
+            buf_obs_vgt[:, t] = obs_vgt_used
+            buf_obs_pos[:, t] = obs_pos_used
+            buf_obs_quat[:, t] = obs_quat_used
+            buf_obs_ba[:, t] = obs_ba_used
             # 有效训练掩码：跳过刚复位第 1 帧及已倾覆无效终止后重置帧
             buf_valid[:, t] = (~reset_now) & torch.isfinite(v_gt).all(dim=-1)
 
@@ -587,6 +647,10 @@ class ProprioRlVectorEnv:
             "v_gt": buf_vgt,
             "pos_world": buf_pos,
             "quat_wxyz": buf_quat,
+            "obs_v_gt": buf_obs_vgt,
+            "obs_pos_world": buf_obs_pos,
+            "obs_quat_wxyz": buf_obs_quat,
+            "obs_accel_bias": buf_obs_ba,
             "reset": buf_reset,
             "valid": buf_valid,
         }

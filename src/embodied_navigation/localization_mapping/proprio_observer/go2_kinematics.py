@@ -51,15 +51,19 @@ def go2_leg_fk_velocity_np(q12, qd12, gyro, proj_g, r_foot=FOOT_RADIUS):
     p_foot = np.stack([px, py, pz], axis=-1)
     dp_foot = np.stack([dpx, dpy, dpz], axis=-1)
 
-    zeros = np.zeros_like(qd0)
     w_leg_local = np.stack([qd0, dth12 * c0, dth12 * s0], axis=-1)
     w_base = gyro_arr[..., None, :]
     w_calf = w_base + w_leg_local
     r_arr = np.asarray(r_foot, dtype=np.float32)
     if r_arr.ndim == 0:
-        r_vec = r_arr * g_arr[..., None, :]
+        r_scale = r_arr
+    elif r_arr.shape == leading:
+        r_scale = r_arr[..., None, None]
+    elif r_arr.shape == (*leading, 4):
+        r_scale = r_arr[..., None]
     else:
-        r_vec = r_arr[..., None] * g_arr[..., None, :]
+        raise ValueError(f"r_foot 形状 {r_arr.shape} 与 q12 前导维度 {leading} 不匹配")
+    r_vec = r_scale * g_arr[..., None, :]
 
     v_leg = -(dp_foot + np.cross(w_base, p_foot, axis=-1) + np.cross(w_calf, r_vec, axis=-1))
     return p_foot.astype("f4"), v_leg.astype("f4")
@@ -111,9 +115,15 @@ def go2_leg_fk_velocity_torch(q12, qd12, gyro, proj_g, r_foot=FOOT_RADIUS):
 
     if torch.is_tensor(r_foot):
         r_tensor = r_foot.to(device=device, dtype=dtype)
-        while r_tensor.ndim < p_foot.ndim - 1:
-            r_tensor = r_tensor.unsqueeze(-1)
-        r_vec = r_tensor.unsqueeze(-1) * proj_g.unsqueeze(-2)
+        if r_tensor.ndim == 0:
+            r_scale = r_tensor
+        elif tuple(r_tensor.shape) == leading:
+            r_scale = r_tensor.unsqueeze(-1).unsqueeze(-1)
+        elif tuple(r_tensor.shape) == (*leading, 4):
+            r_scale = r_tensor.unsqueeze(-1)
+        else:
+            raise ValueError(f"r_foot 形状 {tuple(r_tensor.shape)} 与 q12 前导维度 {leading} 不匹配")
+        r_vec = r_scale * proj_g.unsqueeze(-2)
     else:
         r_vec = float(r_foot) * proj_g.unsqueeze(-2)
 

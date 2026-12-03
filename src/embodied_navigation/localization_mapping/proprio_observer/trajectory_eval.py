@@ -90,7 +90,12 @@ def evaluate_trajectory_metrics(episodes, dt=0.02, corr_time_s=None, burn_in=4):
         m = len(vp_s)
 
         vw_pred = np.einsum("tij,tj->ti", rot_wb, vp_s)
-        cov_w = np.einsum("tij,tj,tkj->tik", rot_wb, vv_s, rot_wb)
+        cov_body = ep.get("cov_mat")
+        if cov_body is not None:
+            cb_s = np.asarray(cov_body[burn_in:], dtype=np.float64)
+            cov_w = np.einsum("tij,tjk,tlk->til", rot_wb, cb_s, rot_wb)
+        else:
+            cov_w = np.einsum("tij,tj,tkj->tik", rot_wb, vv_s, rot_wb)
 
         p_hat = np.empty_like(pg_s)
         p_hat[0] = pg_s[0]
@@ -100,11 +105,15 @@ def evaluate_trajectory_metrics(episodes, dt=0.02, corr_time_s=None, burn_in=4):
         p_corr[0] = np.eye(3) * 1e-8
 
         dt2 = dt * dt
+        interior_cov_sum = np.zeros((3, 3), dtype=np.float64)
         for k in range(m - 1):
             p_hat[k + 1] = p_hat[k] + 0.5 * (vw_pred[k] + vw_pred[k + 1]) * dt
-            step_cov = 0.5 * (cov_w[k] + cov_w[k + 1])
-            p_indep[k + 1] = p_indep[k] + dt2 * step_cov
-            p_corr[k + 1] = p_corr[k] + (corr_factor * dt2) * step_cov
+            # 严格梯形独立方差权重：首末点权重 T/2（方差系数 T^2/4），中间点权重 T（方差系数 T^2）
+            if k >= 1:
+                interior_cov_sum = interior_cov_sum + cov_w[k]
+            indep_acc = (0.25 * dt2) * (cov_w[0] + cov_w[k + 1]) + dt2 * interior_cov_sum
+            p_indep[k + 1] = indep_acc + np.eye(3, dtype=np.float64) * 1e-8
+            p_corr[k + 1] = corr_factor * indep_acc + np.eye(3, dtype=np.float64) * 1e-8
 
         pos_err = p_hat[1:] - pg_s[1:]
         p_i_eval = p_indep[1:]

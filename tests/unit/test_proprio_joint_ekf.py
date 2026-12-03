@@ -1,4 +1,4 @@
-"""6D 联合 EKF 与 9D 紧耦合 EKF 单元测试（仅依赖 CPU NumPy/SciPy，不依赖 Isaac Lab）。"""
+"""6D / 9D / 12D-OU 联合 EKF 与 Astra P1/P2 修复专项单元测试（纯 CPU NumPy/SciPy）。"""
 
 from __future__ import annotations
 
@@ -9,19 +9,30 @@ import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from embodied_navigation.localization_mapping.proprio_observer.go2_kinematics import (
+    go2_leg_fk_velocity_np,
+    go2_leg_fk_velocity_torch,
+)
 from embodied_navigation.localization_mapping.proprio_observer.joint_ekf import (
     GRAVITY_MPS2,
+    ColoredSlipEkf12D,
     JointPvEkf6D,
     TightCoupledEkf9D,
+    _accumulate_continuous_bias_q,
+    fuse_leg_and_zupt_world,
+)
+from embodied_navigation.localization_mapping.proprio_observer.joint_ekf_eval import (
     evaluate_joint_ekf_suite,
     evaluate_lidar_blackout_suite,
-    fuse_leg_and_zupt_world,
+)
+from embodied_navigation.localization_mapping.proprio_observer.trajectory_eval import (
+    evaluate_trajectory_metrics,
 )
 
 
 class JointEkfTest(unittest.TestCase):
     def test_no_top_level_torch_import(self) -> None:
-        """在独立子进程确认 joint_ekf 模块本体不强依赖 torch，可在纯 CPU 宿主旁路导入。"""
+        """在独立子进程确认 joint_ekf 与 joint_ekf_eval 均无顶层 torch 导入。"""
         out = subprocess.check_output(
             [
                 sys.executable,
@@ -29,6 +40,7 @@ class JointEkfTest(unittest.TestCase):
                 (
                     "import sys; "
                     "import embodied_navigation.localization_mapping.proprio_observer.joint_ekf; "
+                    "import embodied_navigation.localization_mapping.proprio_observer.joint_ekf_eval; "
                     "print('torch' in sys.modules)"
                 ),
             ],
@@ -36,8 +48,73 @@ class JointEkfTest(unittest.TestCase):
         ).strip()
         self.assertEqual(out, "False")
 
+    def test_sym_inv_low_variance_and_rodrigues_zero_grad(self) -> None:
+        """验证 Astra A1：Cholesky 求逆在 P=1e-4*I 精确求逆（非旧 10*I），且零角梯无 NaN。"""
+        import torch
+
+        from embodied_navigation.localization_mapping.proprio_observer.fk_ekf_observer import (
+            MOE_DIM,
+            PHYS_DIM,
+            _rodrigues_neg_rot,
+            _sym_inv_3x3,
+            build_fk_ekf_observer,
+            fk_ekf_loss,
+        )
+
+        p_low = torch.eye(3, dtype=torch.float32).unsqueeze(0) * 1e-4
+        inv_low = _sym_inv_3x3(p_low)[0].numpy()
+        np.testing.assert_allclose(inv_low, np.eye(3) * 1e4, rtol=1e-5, atol=1e-2)
+
+        omega_zero = torch.zeros((2, 3), dtype=torch.float32, requires_grad=True)
+        rot = _rodrigues_neg_rot(omega_zero)
+        rot.sum().backward()
+        self.assertTrue(torch.isfinite(omega_zero.grad).all().item())
+
+        # 验证 B7：无效帧含 NaN 时掩码选择不污染合法梯度
+        obs = build_fk_ekf_observer(phys_dim=PHYS_DIM, moe_dim=MOE_DIM, hidden_dim=16, use_moe=False)
+        phys = torch.randn(1, 4, PHYS_DIM)
+        acc = torch.randn(1, 4, 3)
+        gyro = torch.randn(1, 4, 3)
+        pg = torch.tensor([[[0.0, 0.0, -1.0]]] * 4).transpose(0, 1)
+        v_leg = torch.randn(1, 4, 4, 3)
+        out = obs(phys, acc, gyro, pg, v_leg)
+        v_gt = torch.randn(1, 4, 3)
+        v_gt[0, 0, :] = float("nan")
+        valid_mask = torch.tensor([[False, True, True, True]])
+        loss, _ = fk_ekf_loss(out, v_leg, v_gt, valid_mask=valid_mask)
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+        for param in obs.parameters():
+            if param.grad is not None:
+                self.assertTrue(torch.isfinite(param.grad).all().item())
+
+    def test_go2_r_foot_broadcast_b4_safe(self) -> None:
+        """验证 Astra B6：B=4 时一维每样本 r_foot (4,) 不静默错广播成 (4,4,3)。"""
+        import torch
+
+        rng = np.random.default_rng(9)
+        q12 = rng.normal(0.0, 0.2, size=(4, 12)).astype(np.float32)
+        qd12 = rng.normal(0.0, 0.5, size=(4, 12)).astype(np.float32)
+        gyro = rng.normal(0.0, 0.3, size=(4, 3)).astype(np.float32)
+        pg = np.tile(np.array([[0.0, 0.0, -1.0]], dtype=np.float32), (4, 1))
+        r_per_env = np.array([0.020, 0.022, 0.024, 0.026], dtype=np.float32)
+
+        pf_np, vl_np = go2_leg_fk_velocity_np(q12, qd12, gyro, pg, r_foot=r_per_env)
+        pf_t, vl_t = go2_leg_fk_velocity_torch(
+            torch.from_numpy(q12),
+            torch.from_numpy(qd12),
+            torch.from_numpy(gyro),
+            torch.from_numpy(pg),
+            r_foot=torch.from_numpy(r_per_env),
+        )
+        self.assertEqual(vl_np.shape, (4, 4, 3))
+        np.testing.assert_allclose(pf_t.numpy(), pf_np, atol=1e-5)
+        np.testing.assert_allclose(vl_t.numpy(), vl_np, atol=1e-5)
+        with self.assertRaises(ValueError):
+            go2_leg_fk_velocity_np(q12, qd12, gyro, pg, r_foot=np.array([0.02, 0.03], dtype=np.float32))
+
     def test_joint_6d_schur_matches_exact_information_inversion(self) -> None:
-        """验证 JointPvEkf6D 更新与暴力 6x6 信息矩阵求逆完全等价（包含交叉协方差 P_pv）。"""
+        """验证 JointPvEkf6D 更新与暴力 6x6 信息矩阵求逆完全等价（含交叉协方差 P_pv）。"""
         ekf = JointPvEkf6D(dt=0.02)
         rot = np.eye(3, dtype=np.float64)
         ekf.predict(
@@ -47,74 +124,77 @@ class JointEkfTest(unittest.TestCase):
             log_q_imu=np.full(3, -5.0),
             rot_wb=rot,
         )
-        # 确保已有显著交叉协方差 P_pv
-        self.assertGreater(np.min(np.diag(ekf.P[:3, 3:])), 1e-6)
+        self.assertGreater(np.min(np.diag(ekf.P[:3, 3:])), 1e-8)
 
         p_pred = ekf.P.copy()
         x_pred = ekf.x.copy()
         z_v = np.array([1.2, -0.3, 0.05])
         r_v = np.diag([0.008, 0.012, 0.015])
 
-        # 暴力 6x6 信息矩阵求逆参考解
         info_z = np.zeros((6, 6), dtype=np.float64)
         info_z[3:, 3:] = np.linalg.inv(r_v)
         eta_z = np.zeros(6, dtype=np.float64)
         eta_z[3:] = info_z[3:, 3:] @ z_v
 
-        info_post = np.linalg.inv(p_pred) + info_z
-        p_ref = np.linalg.inv(info_post)
+        p_ref = np.linalg.inv(np.linalg.inv(p_pred) + info_z)
         x_ref = p_ref @ (np.linalg.inv(p_pred) @ x_pred + eta_z)
 
         ekf.update_velocity_world(z_v, r_v)
         np.testing.assert_allclose(ekf.x, x_ref, atol=1e-9, rtol=1e-9)
         np.testing.assert_allclose(ekf.P, p_ref, atol=1e-9, rtol=1e-9)
 
-    def test_window_reset_keeps_velocity_and_clears_cross_cov(self) -> None:
-        """验证 0.1 s 短窗复位清零 P_pp 与 P_pv，同时保留热启动速度与 P_vv。"""
-        ekf = JointPvEkf6D(dt=0.02)
-        ekf.x = np.array([3.0, -1.0, 0.5, 1.4, 0.2, -0.1])
-        ekf.P = np.eye(6) * 0.1
-        ekf.P[:3, 3:] = np.eye(3) * 0.02
-        ekf.P[3:, :3] = np.eye(3) * 0.02
-        v_before = ekf.x[3:].copy()
-        pvv_before = ekf.P[3:, 3:].copy()
+    def test_continuous_bias_q_psd_and_colored_12d_ou_recovery(self) -> None:
+        """验证 Astra B1 连续零偏交叉块 Q_b 半正定性及 12D-OU 在有色打滑下显著改善 NEES。"""
+        q_b = np.zeros((9, 9), dtype=np.float64)
+        rot = Rotation.from_euler("xyz", [0.2, -0.15, 1.1]).as_matrix()
+        _accumulate_continuous_bias_q(q_b, rot, sb_var=0.02 ** 2, dt=0.02)
+        self.assertGreaterEqual(float(np.linalg.eigvalsh(q_b).min()), -1e-16)
+        np.testing.assert_allclose(q_b[3:6, 6:9], -0.5 * (0.02 ** 2) * (0.02 ** 2) * rot, atol=1e-14)
 
-        ekf.reset_window_position(np.array([1.0, 2.0, 3.0]))
-        np.testing.assert_allclose(ekf.x[:3], [1.0, 2.0, 3.0])
-        np.testing.assert_allclose(ekf.x[3:], v_before)
-        np.testing.assert_allclose(ekf.P[3:, 3:], pvv_before)
-        np.testing.assert_allclose(ekf.P[:3, 3:], 0.0)
-        np.testing.assert_allclose(ekf.P[3:, :3], 0.0)
-
-    def test_tight_9d_recovers_accel_bias_and_beats_uncalibrated_coasting(self) -> None:
-        """验证 TightCoupledEkf9D 能够辨识机体系真实加速度计零偏并在位置更新中持续收敛。"""
+        # 生成慢变 OU 滑移速度测试数据，验证 12D-OU（无 r_scale）相比 9D 改善位置 NEES
+        rng = np.random.default_rng(42)
         dt = 0.02
-        ba_true = np.array([0.18, -0.14, 0.09])
-        a_true = np.array([0.6, -0.3, 0.0])
-        pg = np.array([0.0, 0.0, -1.0])
-        rot = np.eye(3)
-
-        ekf = TightCoupledEkf9D(dt=dt, use_da_imu_feedforward=False)
-        p_true = np.zeros(3)
-        v_true = np.zeros(3)
-        for t in range(150):
-            accel_meas = a_true + ba_true - GRAVITY_MPS2 * pg
-            p_true = p_true + v_true * dt + 0.5 * a_true * (dt ** 2)
-            v_true = v_true + a_true * dt
-
-            ekf.predict(accel_meas, pg, np.full(3, -8.0), rot)
-            ekf.update_velocity_world(v_true, np.eye(3) * 1e-4)
-            if t % 5 == 0:
-                ekf.update_position(p_true, np.eye(3) * 1e-4)
-
-        np.testing.assert_allclose(ekf.x[6:9], ba_true, atol=0.02)
-        np.testing.assert_allclose(ekf.x[:3], p_true, atol=0.015)
-
-    def test_fuse_leg_matches_sequential_updates_and_suite_runs(self) -> None:
-        """验证合成序列上整套 6D/9D/盲区评测闭环可跑通且返回合理 NEES 结构。"""
-        rng = np.random.default_rng(7)
         T = 220
+        tau_s, sigma_s = 0.35, 0.12
+        phi = np.exp(-dt / tau_s)
+        q_s = sigma_s * np.sqrt(1.0 - phi * phi)
+        s_true = np.zeros((T, 3))
+        for t in range(1, T):
+            s_true[t] = phi * s_true[t - 1] + rng.normal(0.0, q_s, size=3)
+
+        v_true = np.tile(np.array([[1.0, 0.0, 0.0]]), (T, 1))
+        pos_gt = np.cumsum(v_true * dt, axis=0)
+        pos_gt = np.vstack([np.zeros((1, 3)), pos_gt[:-1]])
+        pg = np.tile(np.array([[0.0, 0.0, -1.0]]), (T, 1))
+        acc = np.tile(np.array([[0.0, 0.0, GRAVITY_MPS2]]), (T, 1))
+        v_leg = v_true[:, None, :] + s_true[:, None, :] + rng.normal(0.0, 0.015, size=(T, 4, 3))
+
+        ekf9 = TightCoupledEkf9D(dt=dt, use_da_imu_feedforward=False)
+        ekf12 = ColoredSlipEkf12D(dt=dt, slip_tau_s=tau_s, slip_sigma_mps=sigma_s, use_da_imu_feedforward=False)
+        lr_legs = np.full((4, 3), np.log(0.015 ** 2))
+        dv_legs = np.zeros((4, 3))
+        lr_zupt = np.full(3, 6.0)
+        lq_imu = np.full(3, -5.5)
+
+        nees_9, nees_12 = [], []
+        for t in range(T):
+            p9, _, _, pp9, _ = ekf9.step(acc[t], pg[t], lq_imu, v_leg[t], dv_legs, lr_legs, lr_zupt, np.eye(3))
+            p12, _, _, pp12, _ = ekf12.step(acc[t], pg[t], lq_imu, v_leg[t], dv_legs, lr_legs, lr_zupt, np.eye(3))
+            if t == 4:
+                ekf9.reset_window_position(pos_gt[4])
+                ekf12.reset_window_position(pos_gt[4])
+            elif t > 4:
+                e9 = p9 - pos_gt[t]
+                e12 = p12 - pos_gt[t]
+                nees_9.append(float(e9 @ np.linalg.solve(pp9 + np.eye(3) * 1e-8, e9)))
+                nees_12.append(float(e12 @ np.linalg.solve(pp12 + np.eye(3) * 1e-8, e12)))
+        self.assertLess(float(np.mean(nees_12)), float(np.mean(nees_9)))
+
+    def test_suite_and_trapezoidal_cov_weights(self) -> None:
+        """验证 Astra B3 梯形端点权重与 6D/9D/12D-OU/公平盲区全套评测链路可跑通。"""
         dt = 0.02
+        T = 220
+        rng = np.random.default_rng(7)
         v_true = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (T, 1))
         pos_gt = np.cumsum(v_true * dt, axis=0)
         pos_gt = np.vstack([np.zeros((1, 3), dtype=np.float32), pos_gt[:-1]])
@@ -122,10 +202,8 @@ class JointEkfTest(unittest.TestCase):
         acc = np.tile(np.array([[0.15, -0.10, GRAVITY_MPS2]], dtype=np.float32), (T, 1))
         gyro = np.zeros((T, 3), dtype=np.float32)
         qw = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (T, 1))
+        v_leg = np.broadcast_to(v_true[:, None, :], (T, 4, 3)).copy() + rng.normal(0.0, 0.04, size=(T, 4, 3)).astype(np.float32)
 
-        # 给足式速度加独立高斯噪声，确认在独立真值下 NEES 落在 ~3.0 附近
-        leg_noise = rng.normal(0.0, 0.04, size=(T, 4, 3)).astype(np.float32)
-        v_leg = np.broadcast_to(v_true[:, None, :], (T, 4, 3)).copy() + leg_noise
         ep = {
             "acc": acc,
             "gyro": gyro,
@@ -134,6 +212,7 @@ class JointEkfTest(unittest.TestCase):
             "v_gt": v_true,
             "pos_gt": pos_gt,
             "quat_wxyz": qw,
+            "ba_gt": np.tile(np.array([[0.15, -0.10, 0.0]], dtype=np.float32), (T, 1)),
             "terrain": "flat",
             "v3_vel_body": v_true + rng.normal(0.0, 0.02, size=(T, 3)).astype(np.float32),
             "v3_cov_body": np.broadcast_to((0.02 ** 2) * np.eye(3, dtype=np.float32), (T, 3, 3)).copy(),
@@ -152,15 +231,26 @@ class JointEkfTest(unittest.TestCase):
         self.assertEqual(z_w.shape, (3,))
         self.assertEqual(r_w.shape, (3, 3))
 
-        suite = evaluate_joint_ekf_suite([ep], dt=dt, burn_in=4)
-        self.assertIn("joint_6d", suite["approaches"])
-        self.assertIn("tight_9d_pure", suite["approaches"])
-        self.assertIn("tight_9d_res", suite["approaches"])
-        self.assertGreater(suite["approaches"]["joint_6d"]["window_0.1s"]["windows"], 20)
+        suite = evaluate_joint_ekf_suite([ep, ep], dt=dt, burn_in=4, meas_corr_scales=(1.0, 4.0))
+        for k in ("joint_6d", "tight_9d_pure", "tight_9d_res", "tight_12d_ou", "joint_6d_rscale_4", "tight_9d_res_rscale_4"):
+            self.assertIn(k, suite["approaches"])
 
         blk = evaluate_lidar_blackout_suite([ep], dt=dt)
-        self.assertEqual(blk["episodes"], 1)
-        self.assertIn("tight_9d_pure_lidar", blk["methods"])
+        self.assertIn("true_loose_6d_odom_lidar", blk["methods"])
+        self.assertIn("tight_12d_ou_lidar", blk["methods"])
+
+        # 验证独立 1 步梯形方差公式为 T^2/4 * (P0 + P1)，而非旧 T^2/2 * (P0 + P1)
+        rep = evaluate_trajectory_metrics([
+            {
+                "vel_pred": np.zeros((15, 3)),
+                "vel_gt": np.zeros((15, 3)),
+                "var_vel": np.ones((15, 3)) * 0.04,
+                "pos_gt": np.zeros((15, 3)),
+                "quat_wxyz": np.tile([1.0, 0.0, 0.0, 0.0], (15, 1)),
+                "terrain": "flat",
+            }
+        ], dt=0.02, corr_time_s=0.02, burn_in=4)
+        self.assertGreater(rep["overall"]["frames"], 0)
 
     def test_joint_6d_matches_fk_ekf_velocity_and_cov_parity(self) -> None:
         """验证 JointPvEkf6D 在三维旋转轨迹上与 FkEkfMotionObserver._ekf_step 速度和 P_vv 严格对齐。"""

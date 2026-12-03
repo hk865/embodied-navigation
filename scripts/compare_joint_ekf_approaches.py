@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""对比 V3 3x3 积分补丁、做法 2（6D 联合 EKF）与做法 1（9D 紧耦合 + LiDAR 盲区）。"""
+"""对比 3x3 基线、6D 联合 EKF、9D 紧耦合（完整 Q_b）与 12D-OU 有色滑移滤波及公平盲区测试。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from embodied_navigation.localization_mapping.proprio_observer.fk_ekf_observer i
 from embodied_navigation.localization_mapping.proprio_observer.go2_kinematics import (
     go2_leg_fk_velocity_np,
 )
-from embodied_navigation.localization_mapping.proprio_observer.joint_ekf import (
+from embodied_navigation.localization_mapping.proprio_observer.joint_ekf_eval import (
     evaluate_joint_ekf_suite,
     evaluate_lidar_blackout_suite,
     extract_v3_raw_outputs_torch,
@@ -109,14 +109,26 @@ def _collect_online_raw_episodes(
     chunk_len: int,
     difficulty: float,
     device: str,
-) -> list[dict[str, np.ndarray]]:
-    """从 Isaac Lab 纯 GPU 并行仿真收集无中断长轨迹，复用与 V3 相同域随机化配置。"""
+) -> tuple[list[dict[str, np.ndarray]], dict[str, Any]]:
+    """从 Isaac Lab 纯 GPU 仿真收集严格按观测采样时戳对齐的无中断轨迹，并回传质量 DR 核验。"""
     env = ProprioRlVectorEnv(num_envs=num_envs, eval_envs=eval_envs, seed=20261205, device=device)
     env.collect_chunk(chunk_len=32, difficulty=0.5, eval_difficulty=difficulty)
 
     eval_slice = slice(env.train_count, env.num_envs)
     terrains = env.terrains[env.train_count :]
-    keys = ("phys", "moe", "acc", "gyro", "pg", "v_leg", "v_gt", "pos_world", "quat_wxyz", "reset")
+    keys = (
+        "phys",
+        "moe",
+        "acc",
+        "gyro",
+        "pg",
+        "v_leg",
+        "obs_v_gt",
+        "obs_pos_world",
+        "obs_quat_wxyz",
+        "obs_accel_bias",
+        "valid",
+    )
     cat: dict[str, list[np.ndarray]] = {k: [] for k in keys}
     for _ in range(chunks):
         c = env.collect_chunk(chunk_len=chunk_len, difficulty=0.7, eval_difficulty=difficulty)
@@ -125,10 +137,13 @@ def _collect_online_raw_episodes(
 
     merged = {k: np.concatenate(v, axis=1) for k, v in cat.items()}
     episodes: list[dict[str, np.ndarray]] = []
-    n_eval, seq_len = merged["reset"].shape
+    n_eval, seq_len = merged["valid"].shape
     for i in range(n_eval):
-        cuts = sorted(set([0] + np.flatnonzero(merged["reset"][i]).tolist() + [seq_len]))
-        for a, b in zip(cuts[:-1], cuts[1:]):
+        # 仅切取 valid=True 的连续有效片段，彻底避免复位首帧在延迟队列中被双消费
+        invalid_idx = np.flatnonzero(~merged["valid"][i]).tolist()
+        bounds = [-1] + invalid_idx + [seq_len]
+        for s_inv, e_inv in zip(bounds[:-1], bounds[1:]):
+            a, b = s_inv + 1, e_inv
             if b - a >= 24:
                 episodes.append(
                     {
@@ -138,17 +153,22 @@ def _collect_online_raw_episodes(
                         "gyro": merged["gyro"][i, a:b],
                         "pg": merged["pg"][i, a:b],
                         "v_leg": merged["v_leg"][i, a:b],
-                        "v_gt": merged["v_gt"][i, a:b],
-                        "pos_gt": merged["pos_world"][i, a:b],
-                        "quat_wxyz": merged["quat_wxyz"][i, a:b],
+                        "v_gt": merged["obs_v_gt"][i, a:b],
+                        "pos_gt": merged["obs_pos_world"][i, a:b],
+                        "quat_wxyz": merged["obs_quat_wxyz"][i, a:b],
+                        "ba_gt": merged["obs_accel_bias"][i, a:b],
                         "terrain": terrains[i],
                     }
                 )
-    return episodes
+    mass_info = {
+        "mass_dr_verified": bool(getattr(env, "mass_dr_verified", False)),
+        "mass_dr_stats": dict(getattr(env, "mass_dr_stats", {})),
+    }
+    return episodes, mass_info
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="对比 3x3 基线、6D 联合 EKF 与 9D 紧耦合 EKF")
+    parser = argparse.ArgumentParser(description="对比 3x3 基线、6D 联合 EKF、9D 紧耦合与 12D-OU 滤波")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--offline-dataset", default="")
     parser.add_argument("--run-online-eval", action="store_true")
@@ -157,7 +177,7 @@ def main() -> None:
     parser.add_argument("--chunks", type=int, default=4)
     parser.add_argument("--chunk-len", type=int, default=64)
     parser.add_argument("--difficulty", type=float, default=0.75)
-    parser.add_argument("--meas-corr-scales", default="1.0,15.61")
+    parser.add_argument("--meas-corr-scales", default="1.0,4.0")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
@@ -194,7 +214,7 @@ def main() -> None:
             }
 
         if args.run_online_eval:
-            on_eps = _collect_online_raw_episodes(
+            on_eps, mass_info = _collect_online_raw_episodes(
                 num_envs=args.online_envs,
                 eval_envs=args.eval_envs,
                 chunks=args.chunks,
@@ -204,6 +224,7 @@ def main() -> None:
             )
             on_raw = extract_v3_raw_outputs_torch(observer, on_eps, device=args.device)
             report["online_mass_dr"] = {
+                **mass_info,
                 "joint_suite": evaluate_joint_ekf_suite(on_raw, meas_corr_scales=scales),
                 "lidar_blackout": evaluate_lidar_blackout_suite(on_raw),
             }
