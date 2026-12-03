@@ -50,6 +50,12 @@ from .planar_ba import PlanarBaResult, refine_poses_oriented_planar_ba, refine_w
 from .pose_graph import PoseGraph, invert, pose_difference, project_so3, rotation_angle
 from .registration import IcpResult, _correspondences, _normals, icp_point_to_plane
 from .scan_context import ScanContextConfig, ScanContextIndex, descriptor
+from .static_landmarks import (
+    StaticLandmarkConfig,
+    StaticLandmarkMap,
+    StaticLandmarkObs,
+    extract_keyframe_static_landmarks,
+)
 from .submaps import SubmapConfig, build_submap
 from .surfaces import SurfaceConfig, compare_surfaces, model_surfaces
 from .visual import verify_visual
@@ -182,6 +188,17 @@ class BackendConfig:
     dynamic_surface_tolerance_m: float = 0.25
     dynamic_vertical_beam_gait_margin_deg: float = 2.5
     dynamic_azimuth_guard_deg: float = 1.5
+    # 三层动态 SLAM 增强开关（默认全部关闭/0，保持既有静态 2 cm 基准零变化）：
+    # Layer 2: 半静态体素驱逐阈值与非因果固定滞后回溯清洗
+    dynamic_semi_static_evict_clears: int = 0
+    dynamic_retroactive_prune_enabled: bool = False
+    dynamic_retroactive_lag_keyframes: int = 30
+    dynamic_retroactive_min_removed_points: int = 4
+    # Layer 1 & Layer 3: 静态物体持久地标星座回环提议与多视角子图表面增强
+    static_landmark_loop_enabled: bool = False
+    static_landmark_surface_aug_enabled: bool = False
+    static_landmark_max_candidates: int = 3
+    static_landmark: StaticLandmarkConfig = field(default_factory=StaticLandmarkConfig)
 
     def __post_init__(self) -> None:
         self.odometry_information()
@@ -195,6 +212,10 @@ class BackendConfig:
         if not isinstance(self.visual_retrieval, VisualRetrievalConfig):
             raise ValueError(
                 f"visual_retrieval must be a VisualRetrievalConfig, got {type(self.visual_retrieval).__name__}"
+            )
+        if not isinstance(self.static_landmark, StaticLandmarkConfig):
+            raise ValueError(
+                f"static_landmark must be a StaticLandmarkConfig, got {type(self.static_landmark).__name__}"
             )
         if self.use_surface_verification and not self.gravity_aligned:
             raise ValueError("use_surface_verification requires gravity_aligned=True")
@@ -235,6 +256,10 @@ class BackendConfig:
         if "visual_retrieval" in values:
             values["visual_retrieval"] = _nested_config_from_dict(
                 "visual_retrieval", VisualRetrievalConfig, values["visual_retrieval"]
+            )
+        if "static_landmark" in values:
+            values["static_landmark"] = _nested_config_from_dict(
+                "static_landmark", StaticLandmarkConfig, values["static_landmark"]
             )
         config = cls(**values)
         config._validate()
@@ -409,6 +434,9 @@ class BackendConfig:
             "color_sc_enabled",
             "planar_ba_enabled",
             "dynamic_filter_enabled",
+            "dynamic_retroactive_prune_enabled",
+            "static_landmark_loop_enabled",
+            "static_landmark_surface_aug_enabled",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a bool, got {getattr(self, name)!r}")
@@ -419,6 +447,13 @@ class BackendConfig:
             "dynamic_azimuth_guard_deg",
         ):
             _positive(name, getattr(self, name))
+        _nonnegative_int("dynamic_semi_static_evict_clears", self.dynamic_semi_static_evict_clears)
+        for name in (
+            "dynamic_retroactive_lag_keyframes",
+            "dynamic_retroactive_min_removed_points",
+            "static_landmark_max_candidates",
+        ):
+            _count(name, getattr(self, name))
 
 
 def _nested_config_from_dict(field_name: str, cls, data: dict):
@@ -630,6 +665,13 @@ class SlamBackend:
             "planar_ba_clusters": 0,
             "planar_ba_obs": 0,
             "planar_ba_wall_s": 0.0,
+            "retroactive_pruned_keyframes": 0,
+            "retroactive_pruned_points": 0,
+            "semi_static_voxels_evicted": 0,
+            "static_landmarks_total": 0,
+            "static_landmarks_evicted": 0,
+            "static_landmark_candidates_proposed": 0,
+            "static_landmark_loops_accepted": 0,
         }
         self._correction: np.ndarray | None = None
         self._tracking = False
@@ -642,11 +684,20 @@ class SlamBackend:
                     surface_tolerance_m=config.dynamic_surface_tolerance_m,
                     vertical_beam_gait_margin_deg=config.dynamic_vertical_beam_gait_margin_deg,
                     azimuth_guard_deg=config.dynamic_azimuth_guard_deg,
+                    semi_static_evict_clears=config.dynamic_semi_static_evict_clears,
                 )
             )
             if config.dynamic_filter_enabled
             else None
         )
+        self.static_landmarks: StaticLandmarkMap | None = (
+            StaticLandmarkMap(config.static_landmark)
+            if (config.static_landmark_loop_enabled or config.static_landmark_surface_aug_enabled)
+            else None
+        )
+        self._current_static_obs: list[StaticLandmarkObs] = []
+        self._current_static_persistence: np.ndarray | None = None
+        self._last_match_constellation: bool = False
         if prior_map is not None:
             for key, desc in prior_map.descriptors.items():
                 self.index.add(key, desc)
@@ -711,9 +762,66 @@ class SlamBackend:
                 "hybrid_same_heading_visual_accepted": int(self.hybrid_same_heading_visual_accepted),
                 "hybrid_same_heading_visual_rejected": int(self.hybrid_same_heading_visual_rejected),
                 "hybrid_reverse_lidar_accepted": int(self.hybrid_reverse_lidar_accepted),
+                "static_landmarks_total": 0 if self.static_landmarks is None else int(self.static_landmarks.landmark_count),
+                "static_landmarks_evicted": 0 if self.static_landmarks is None else int(self.static_landmarks.evicted_count),
             }
         )
         return stats
+
+    def _sync_map_poses(self, poses: dict) -> None:
+        """同步更新地图缓存与静态持久地标的世界系位姿（零重算锚点重投影）。"""
+        self.map.update_poses(poses)
+        if self.static_landmarks is not None:
+            self.static_landmarks.update_poses(poses)
+
+    def _retroactively_prune_history(
+        self,
+        cleared_voxel_keys: frozenset[tuple[int, int, int]],
+        *,
+        exclude_key: object = None,
+    ) -> tuple[int, int]:
+        """Layer 2 非因果回溯：剔除滞后窗口内历史关键帧残留的已清空体素动态残影并刷新 SC 索引。"""
+        if self.dynamic_filter is None or not cleared_voxel_keys or len(self.map.keyframes) == 0:
+            return 0, 0
+        lag = self.config.dynamic_retroactive_lag_keyframes
+        min_rem = self.config.dynamic_retroactive_min_removed_points
+        inv_voxel = 1.0 / float(self.dynamic_filter.config.voxel_m)
+        recent_keys = list(self.map.keyframes)[-lag:]
+        pruned_kfs = 0
+        pruned_pts = 0
+        source_by_key = {sf.key: i for i, sf in enumerate(self._source_frames)}
+        for old_key in recent_keys:
+            if old_key == exclude_key:
+                continue
+            kf_old = self.map.keyframes.get(old_key)
+            if kf_old is None or len(kf_old.points_lidar) < 8:
+                continue
+            # 前端体素网格运行于连续 odom 系（无回环跳变），必须用 T_odom_body 对齐后再比对体素键。
+            pts_odom = transform_points(kf_old.T_odom_body @ kf_old.T_body_lidar, kf_old.points_lidar)
+            v_idx = np.floor(pts_odom * inv_voxel).astype(np.int64)
+            hit_cleared = np.fromiter(
+                ((int(r[0]), int(r[1]), int(r[2])) in cleared_voxel_keys for r in v_idx),
+                dtype=bool,
+                count=len(v_idx),
+            )
+            n_hit = int(np.count_nonzero(hit_cleared))
+            if n_hit < min_rem or int(len(pts_odom) - n_hit) < 8:
+                continue
+            pts_lidar_clean = kf_old.points_lidar[~hit_cleared]
+            pts_body_clean = transform_points(kf_old.T_body_lidar, pts_lidar_clean)
+            desc_clean = descriptor(pts_body_clean, self.config.scan_context)
+            removed = self.map.update_points(old_key, pts_lidar_clean, desc_clean)
+            if removed <= 0:
+                continue
+            self.index.update(old_key, desc_clean)
+            if old_key in source_by_key:
+                src_i = source_by_key[old_key]
+                self._source_frames[src_i] = self.map.keyframes[old_key]
+            pruned_kfs += 1
+            pruned_pts += removed
+        self._stats["retroactive_pruned_keyframes"] += pruned_kfs
+        self._stats["retroactive_pruned_points"] += pruned_pts
+        return pruned_kfs, pruned_pts
 
     def _node_points_body(self, node_idx: int) -> np.ndarray:
         """按图节点下标懒加载单帧 body 系点云（供滑窗 BA 避免全图拷贝）。"""
@@ -762,7 +870,7 @@ class SlamBackend:
         )
         if committed:
             self.graph.poses = [p.copy() for p in result.poses]
-            self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+            self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
             self._graph_version += 1
             if update_correction and self._previous is not None and self._previous.key in self.graph.index:
                 # 统一经由 CorrectionAdmission 发布，保持 admission.current 与 _correction 严格一致。
@@ -806,7 +914,7 @@ class SlamBackend:
             for node_idx, pose in updated_map.items():
                 self.graph.poses[node_idx] = pose.copy()
                 pose_updates[self.graph.keys[node_idx]] = pose
-            self.map.update_poses(pose_updates)
+            self._sync_map_poses(pose_updates)
             self._graph_version += 1
         return result
 
@@ -853,12 +961,24 @@ class SlamBackend:
             if len(keyframe.points_lidar) == 0:
                 raise ValueError(f"keyframe {keyframe.key} has no points")
             active_kf = keyframe
-            if self.dynamic_filter is not None and point_times_s is not None and trajectory is not None:
+            if self.dynamic_filter is not None:
                 ref_t = float(keyframe.stamp_ns) * 1e-9
+                if point_times_s is not None and trajectory is not None:
+                    use_times = point_times_s
+                    use_traj = trajectory
+                else:
+                    # 离线评估等无逐点时间戳场景：复用已去畸变帧与连续 T_odom_body 构造局部轨迹
+                    use_times = np.full(len(keyframe.points_lidar), ref_t, dtype=np.float64)
+                    use_traj = Se3Trajectory(
+                        [
+                            (ref_t - 0.005, keyframe.T_odom_body),
+                            (ref_t, keyframe.T_odom_body),
+                        ]
+                    )
                 filt = self.dynamic_filter.filter_scan(
                     keyframe.points_lidar,
-                    point_times_s,
-                    trajectory,
+                    use_times,
+                    use_traj,
                     T_body_lidar=keyframe.T_body_lidar,
                     ref_time_s=ref_t,
                 )
@@ -881,6 +1001,25 @@ class SlamBackend:
                     points_lidar=static_lidar,
                     visual=keyframe.visual,
                 )
+                self._stats["semi_static_voxels_evicted"] += len(filt.evicted_static_voxel_keys)
+                if self.static_landmarks is not None:
+                    self._current_static_persistence = self.dynamic_filter.query_voxel_persistence(
+                        filt.static_points_world
+                    )
+                    if filt.cleared_voxel_keys:
+                        odom_poses = {k: kf.T_odom_body for k, kf in self.map.keyframes.items()}
+                        self.static_landmarks.evict_cleared_voxels(
+                            filt.cleared_voxel_keys,
+                            self.dynamic_filter.config.voxel_m,
+                            poses_override=odom_poses,
+                        )
+                if self.config.dynamic_retroactive_prune_enabled and filt.cleared_voxel_keys:
+                    pruned_kfs, pruned_pts = self._retroactively_prune_history(
+                        filt.cleared_voxel_keys, exclude_key=keyframe.key
+                    )
+                    if pruned_kfs > 0:
+                        event["retroactive_pruned_keyframes"] = pruned_kfs
+                        event["retroactive_pruned_points"] = pruned_pts
             desc = descriptor(active_kf.points_body(), self.config.scan_context)
             if self.prior is None:
                 event.update(self._map_step(active_kf, desc))
@@ -896,6 +1035,8 @@ class SlamBackend:
         except Exception as error:  # one bad keyframe must not stop the backend
             self.last_error = f"{type(error).__name__}: {error}"
             event["error"] = self.last_error
+        finally:
+            self._current_static_persistence = None
         event["T_world_odom"] = None if self._correction is None else self._correction.tolist()
         return event
 
@@ -907,6 +1048,21 @@ class SlamBackend:
         self._graph_version += 1
         self._current_visual_pair = self.visual_index.extract(keyframe) if self.visual_index is not None else None
         self._current_color_desc = self.color_index.compute(keyframe) if self.color_index is not None else None
+        if self.static_landmarks is not None and len(keyframe.points_lidar) > 0:
+            pts_body = keyframe.points_body()
+            pw = (
+                self._current_static_persistence
+                if self._current_static_persistence is not None and len(self._current_static_persistence) == len(pts_body)
+                else None
+            )
+            self._current_static_obs = extract_keyframe_static_landmarks(
+                pts_body,
+                self.graph.pose(keyframe.key),
+                self.static_landmarks.config,
+                persistence_weights=pw,
+            )
+        else:
+            self._current_static_obs = []
         try:
             loop_key, rejected, rejected_kind = self._find_loop(keyframe, desc, is_zupt=zupt_mode is not None)
             self.map.add(keyframe, self.graph.pose(keyframe.key), desc)
@@ -915,9 +1071,17 @@ class SlamBackend:
                 self.visual_index.add(self.map.keyframes[keyframe.key], precomputed=self._current_visual_pair)
             if self.color_index is not None:
                 self.color_index.add(keyframe.key, self._current_color_desc)
+            if self.static_landmarks is not None:
+                self.static_landmarks.add_keyframe(
+                    keyframe.key,
+                    keyframe.points_body(),
+                    self.graph.pose(keyframe.key),
+                    precomputed_obs=self._current_static_obs,
+                )
         finally:
             self._current_visual_pair = None
             self._current_color_desc = None
+            self._current_static_obs = []
         optimized = False
         c = self.config
         n_nodes = len(self.graph.keys)
@@ -940,6 +1104,8 @@ class SlamBackend:
                 self.visual_loops_accepted += 1
                 if self._last_match_visual_only:
                     self.visual_only_loops_accepted += 1
+            if self._last_match_constellation:
+                self._stats["static_landmark_loops_accepted"] += 1
             if online_global_ba:
                 # 统一目标函数：仅当新回环残差超出体素聚类吸引域时先运行纯 PGO 拉近拓扑初值，
                 # 随后立即在同一帧内执行联合 3D 平面 BA，杜绝裸 PGO 覆盖已收敛 BA 位姿造成乒乓抖动。
@@ -971,13 +1137,13 @@ class SlamBackend:
                         if ba_res.accepted_steps > 0:
                             optimized = True
                         elif need_coarse_pgo:
-                            self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+                            self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
                             self._graph_version += 1
                             optimized = True
                     else:
                         if not need_coarse_pgo:
                             self.graph.optimize(c.optimize_iterations)
-                        self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+                        self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
                         self._graph_version += 1
                         optimized = True
                 else:
@@ -994,12 +1160,12 @@ class SlamBackend:
                             optimized = True
                     else:
                         self.graph.optimize(c.optimize_iterations)
-                        self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+                        self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
                         self._graph_version += 1
                         optimized = True
             else:
                 self.graph.optimize(c.optimize_iterations)
-                self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+                self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
                 self._last_gravity_opt_count = self._stats["floor_gravity_priors_added"]
                 self._graph_version += 1
                 optimized = True
@@ -1010,7 +1176,7 @@ class SlamBackend:
             >= c.gravity_optimize_every
         ):
             self.graph.optimize(c.optimize_iterations)
-            self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
+            self._sync_map_poses({key: self.graph.pose(key) for key in self.graph.keys})
             self._last_gravity_opt_count = self._stats["floor_gravity_priors_added"]
             self._graph_version += 1
             optimized = True
@@ -1638,11 +1804,19 @@ class SlamBackend:
             self._candidate_target_keys[key] = tuple(measured.source_keys)
             self.measured_target_submaps += 1
             self.measured_target_frames_total += len(measured.source_keys)
-            return transform_points(self.map.poses[key], measured.points_body)
-        window = set(self._loop_window(key, effective_excluded))
-        self._candidate_target_keys[key] = tuple(k for k in self.map.keyframes if k in window)
-        others = [k for k in self.map.keyframes if k not in window]
-        return self.map.submap(self.map.poses[key][:3, 3], self.config.submap_radius_m, exclude_keys=others)
+            base_world = transform_points(self.map.poses[key], measured.points_body)
+        else:
+            window = set(self._loop_window(key, effective_excluded))
+            self._candidate_target_keys[key] = tuple(k for k in self.map.keyframes if k in window)
+            others = [k for k in self.map.keyframes if k not in window]
+            base_world = self.map.submap(self.map.poses[key][:3, 3], self.config.submap_radius_m, exclude_keys=others)
+        if self.static_landmarks is not None and self.config.static_landmark_surface_aug_enabled:
+            # Layer 3: 将多视角融合且高持久的静态地标表面点回填进目标子图，增强遮挡下的 ICP 几何支撑。
+            aug_world = self.static_landmarks.augmented_submap_points(self._candidate_target_keys[key])
+            if len(aug_world) > 0:
+                merged = aug_world if len(base_world) == 0 else np.vstack([base_world, aug_world])
+                return voxel_downsample(merged, self.map.voxel_m)
+        return base_world
 
     # Relocalization mode -------------------------------------------------
 
@@ -1870,15 +2044,87 @@ class SlamBackend:
                     return None
             return result
 
+        best_constellation = False
+
+        def _try_constellation_candidates(tried_keys: set) -> None:
+            """Layer 1: 尝试静态物体星座候选，且每个候选必须通过同等 ICP 与完整四门控检验。"""
+            nonlocal best, best_visual, best_from_sc, best_hybrid_mode, best_constellation
+            if (
+                self.static_landmarks is None
+                or not self.config.static_landmark_loop_enabled
+                or not self._current_static_obs
+                or store is not self.map
+            ):
+                return
+            # 1) 若 ScanContext/视觉已拿到高精度已验回环，直接跳过补充星座搜索
+            if best is not None and best[1].rmse_m <= 0.06:
+                return
+
+            use_odom_bound = apply_odom_gate and keyframe.key in self.graph.index and keyframe.key in self._path_m
+            curr_pos = self.graph.pose(keyframe.key)[:3, 3] if use_odom_bound else None
+            curr_path = float(self._path_m.get(keyframe.key, 0.0)) if use_odom_bound else 0.0
+            c_cfg = self.config
+
+            def _odom_budget_m(cand_key: object) -> float:
+                d_m = max(0.0, curr_path - float(self._path_m.get(cand_key, curr_path)))
+                return float(c_cfg.loop_budget_translation_m + c_cfg.loop_budget_translation_per_m * d_m)
+
+            def _constellation_exclude(cand_key: object) -> bool:
+                if (exclude is not None and exclude(cand_key)) or (cand_key in query_source_keys) or (cand_key in tried_keys):
+                    return True
+                if use_odom_bound and cand_key in store.poses:
+                    # 2a) O(1) 远距粗界剪枝（保留 10 m 跨视点观测半径 + 里程计误差预算，数学上不误剪有效回环）
+                    if float(np.linalg.norm(store.poses[cand_key][:3, 3] - curr_pos)) > (_odom_budget_m(cand_key) + 10.0):
+                        return True
+                return False
+
+            const_cands = self.static_landmarks.query_constellation_candidates(
+                self._current_static_obs,
+                exclude=_constellation_exclude,
+                max_candidates=self.config.static_landmark_max_candidates,
+            )
+            if not const_cands:
+                return
+            src_cloud = _get_source()
+            for cand in const_cands:
+                if cand.key not in store.poses:
+                    continue
+                T_init = store.poses[cand.key] @ cand.T_target_query
+                if use_odom_bound:
+                    # 2b) 调用 ICP/子图前再以初猜位置核对里程计预算（+3 m 宽松容差），避免注定拒止的冗余 ICP
+                    if float(np.linalg.norm(T_init[:3, 3] - curr_pos)) > (_odom_budget_m(cand.key) + 3.0):
+                        continue
+                self._stats["static_landmark_candidates_proposed"] += 1
+                target = _get_target(cand.key)
+                checked = _check_gates(
+                    cand.key,
+                    self._register(
+                        src_cloud,
+                        target,
+                        T_init,
+                        source_up_body=up_body,
+                        return_hessian=return_hessian,
+                    ),
+                    target,
+                )
+                if checked is not None and (best is None or checked.rmse_m < best[1].rmse_m):
+                    best = (cand.key, checked)
+                    best_visual = False
+                    best_from_sc = False
+                    best_hybrid_mode = None
+                    best_constellation = True
+
         # Fast path when visual retrieval, visual verification, and Color-SC are all disabled.
         if (
             not self.config.use_visual_retrieval
             and not self.config.use_visual_verification
             and self.color_index is None
         ):
+            tried_fast: set = set()
             for key, dist, yaw in candidates[: self.config.icp_candidates]:
                 if dist > self.config.max_scan_context_distance:
                     break
+                tried_fast.add(key)
                 src_cloud = _get_source()
                 if key in query_source_keys:
                     continue
@@ -1897,8 +2143,10 @@ class SlamBackend:
                 )
                 if result is not None and (best is None or result.rmse_m < best[1].rmse_m):
                     best = (key, result)
+            _try_constellation_candidates(tried_fast)
             self._last_match_visual = False
             self._last_match_visual_only = False
+            self._last_match_constellation = bool(best is not None and best_constellation)
             if best is not None:
                 return best, None, None
             return None, last_reject, last_reject_kind
@@ -2148,8 +2396,11 @@ class SlamBackend:
                     if hybrid_active:
                         best_hybrid_mode = "same_heading_visual"
 
+        _try_constellation_candidates(sc_pool_keys | tried_visual_keys)
+
         self._last_match_visual = best is not None and best_visual
         self._last_match_visual_only = self._last_match_visual and not best_from_sc
+        self._last_match_constellation = bool(best is not None and best_constellation)
         if best is not None:
             if hybrid_active:
                 if best_hybrid_mode == "same_heading_visual":

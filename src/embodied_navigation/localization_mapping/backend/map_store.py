@@ -58,6 +58,25 @@ class MapStore:
         for key, pose in poses.items():
             self.poses[key] = np.array(pose, dtype=np.float64)
 
+    def update_points(
+        self,
+        key,
+        points_lidar: np.ndarray,
+        descriptor: np.ndarray | None = None,
+    ) -> int:
+        """原位更新指定关键帧的体素降采样 LiDAR 点云与可选描述子，返回被剔除的点数。"""
+        if key not in self.keyframes:
+            return 0
+        kf = self.keyframes[key]
+        old_n = int(len(kf.points_lidar))
+        pts = voxel_downsample(np.asarray(points_lidar, dtype=np.float64), self.voxel_m)
+        if len(pts) < 8:
+            return 0
+        self.keyframes[key] = replace(kf, points_lidar=pts)
+        if descriptor is not None:
+            self.descriptors[key] = descriptor
+        return max(0, old_n - int(len(pts)))
+
     def points_world(self, key) -> np.ndarray:
         keyframe = self.keyframes[key]
         return transform_points(self.poses[key] @ keyframe.T_body_lidar, keyframe.points_lidar)

@@ -254,6 +254,8 @@ class DynamicLidarFilterConfig:
     min_dynamic_cluster_points: int = 4
     min_seed_points: int = 2
     shield_hit_one_ring: bool = True
+    # 当已确认静态体素被自由射线连续击穿达到此次数时触发半静态驱逐（0 表示保持永久锁定）
+    semi_static_evict_clears: int = 0
 
     def __post_init__(self) -> None:
         for name in (
@@ -277,6 +279,8 @@ class DynamicLidarFilterConfig:
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or val < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if isinstance(self.semi_static_evict_clears, bool) or not isinstance(self.semi_static_evict_clears, int) or self.semi_static_evict_clears < 0:
+            raise ValueError("semi_static_evict_clears must be a non-negative integer")
 
 
 @dataclass(frozen=True)
@@ -296,6 +300,8 @@ class DynamicFilterResult:
     newly_cleared_voxels: int
     total_ever_free_voxels: int
     total_static_confirmed_voxels: int
+    cleared_voxel_keys: frozenset[tuple[int, int, int]] = frozenset()
+    evicted_static_voxel_keys: frozenset[tuple[int, int, int]] = frozenset()
 
 
 _ONE_RING_OFFSETS = np.array(
@@ -328,6 +334,8 @@ class PerPointDynamicLidarFilter:
         self.ever_free_voxels: set[tuple[int, int, int]] = set()
         self.static_confirmed_voxels: set[tuple[int, int, int]] = set()
         self.static_hit_counts: dict[tuple[int, int, int], int] = {}
+        self.free_clear_counts: dict[tuple[int, int, int], int] = {}
+        self.semi_static_evicted_voxels: set[tuple[int, int, int]] = set()
         self.scan_count: int = 0
 
     def seed_static_voxels(self, static_points_world: np.ndarray) -> None:
@@ -339,7 +347,7 @@ class PerPointDynamicLidarFilter:
             return
         unique_keys = np.unique(_voxel_keys(pts, self.config.voxel_m), axis=0)
         for key in _tuples_from_keys(unique_keys):
-            if key not in self.ever_free_voxels:
+            if key not in self.ever_free_voxels and key not in self.semi_static_evicted_voxels:
                 self.static_confirmed_voxels.add(key)
                 self.static_hit_counts[key] = max(
                     self.config.static_confirm_scans, self.static_hit_counts.get(key, 0)
@@ -349,7 +357,34 @@ class PerPointDynamicLidarFilter:
         self.ever_free_voxels.clear()
         self.static_confirmed_voxels.clear()
         self.static_hit_counts.clear()
+        self.free_clear_counts.clear()
+        self.semi_static_evicted_voxels.clear()
         self.scan_count = 0
+
+    def query_voxel_persistence(self, points_world: np.ndarray) -> np.ndarray:
+        """查询世界系点对应的体素静态持久度评分 ``p in [0, 1]``。
+
+        已被标记为 ``ever_free`` 或发生半静态驱逐的体素评分为 ``0.0``；其余体素按
+        ``hits / (hits + 2 * clears + 1)`` 估计持久度，未受自由射线击穿的已确认静态体素不低于 ``0.75``。
+        """
+        pts = np.asarray(points_world, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError("points_world must have shape (N, 3)")
+        if len(pts) == 0:
+            return np.empty((0,), dtype=np.float64)
+        keys = _tuples_from_keys(_voxel_keys(pts, self.config.voxel_m))
+        scores = np.empty(len(keys), dtype=np.float64)
+        for i, key in enumerate(keys):
+            if key in self.ever_free_voxels or key in self.semi_static_evicted_voxels:
+                scores[i] = 0.0
+                continue
+            hits = float(self.static_hit_counts.get(key, 0))
+            clears = float(self.free_clear_counts.get(key, 0))
+            score = hits / (hits + 2.0 * clears + 1.0)
+            if key in self.static_confirmed_voxels and clears == 0.0:
+                score = max(score, 0.75)
+            scores[i] = score
+        return scores
 
     def filter_scan(
         self,
@@ -438,7 +473,9 @@ class PerPointDynamicLidarFilter:
                         self.static_confirmed_voxels.add(key)
 
         # 3) Update strictly-interior ever_free voxels along measured hit rays only.
-        newly_cleared = self._update_ever_free_rays(points_world, origins_world, voxel_keys_arr)
+        newly_cleared, cleared_keys, evicted_keys = self._update_ever_free_rays(
+            points_world, origins_world, voxel_keys_arr
+        )
         self.scan_count += 1
 
         return DynamicFilterResult(
@@ -455,6 +492,8 @@ class PerPointDynamicLidarFilter:
             newly_cleared_voxels=newly_cleared,
             total_ever_free_voxels=len(self.ever_free_voxels),
             total_static_confirmed_voxels=len(self.static_confirmed_voxels),
+            cleared_voxel_keys=cleared_keys,
+            evicted_static_voxel_keys=evicted_keys,
         )
 
     def _expand_dynamic_clusters(
@@ -559,26 +598,28 @@ class PerPointDynamicLidarFilter:
         points_world: np.ndarray,
         origins_world: np.ndarray,
         hit_voxel_keys: np.ndarray,
-    ) -> int:
+    ) -> tuple[int, frozenset[tuple[int, int, int]], frozenset[tuple[int, int, int]]]:
+        """沿有效命中射线内部更新 ``ever_free`` 状态，并在启用半静态阈值时驱逐被击穿的静态体素。"""
         c = self.config
+        empty_keys: frozenset[tuple[int, int, int]] = frozenset()
         dvec = points_world - origins_world
         ranges = np.linalg.norm(dvec, axis=1)
         valid = (ranges >= c.min_ray_range_m) & (ranges <= c.max_ray_range_m)
         if not np.any(valid):
-            return 0
+            return 0, empty_keys, empty_keys
 
         r_val = ranges[valid]
         o_val = origins_world[valid]
         u_val = dvec[valid] / r_val[:, None]
 
-        # Build shielded voxel set: all hit voxels in this scan (+ optional 1-ring) + static_confirmed.
+        # 本帧命中保护集：所有当前帧命中体素及可选 1-ring 邻域，防止掠射擦伤静态边沿。
         unique_hits = np.unique(hit_voxel_keys, axis=0)
-        shielded: set[tuple[int, int, int]] = set(self.static_confirmed_voxels)
+        hit_shielded: set[tuple[int, int, int]] = set()
         if c.shield_hit_one_ring and len(unique_hits) > 0:
             dilated = (unique_hits[:, None, :] + _ONE_RING_OFFSETS[None, :, :]).reshape(-1, 3)
-            shielded.update(_tuples_from_keys(np.unique(dilated, axis=0)))
-        else:
-            shielded.update(_tuples_from_keys(unique_hits))
+            hit_shielded.update(_tuples_from_keys(np.unique(dilated, axis=0)))
+        elif len(unique_hits) > 0:
+            hit_shielded.update(_tuples_from_keys(unique_hits))
 
         # Guard cone range across adjacent beams & gait pitch uncertainty.
         r_guard = self._spherical_guard_ranges(u_val, r_val)
@@ -590,7 +631,7 @@ class PerPointDynamicLidarFilter:
 
         active = t_end > c.min_ray_range_m
         if not np.any(active):
-            return 0
+            return 0, empty_keys, empty_keys
 
         o_act = o_val[active]
         u_act = u_val[active]
@@ -600,9 +641,9 @@ class PerPointDynamicLidarFilter:
         max_t = float(np.max(t_act))
         t_grid = np.arange(c.min_ray_range_m, max_t + 0.5 * step, step, dtype=np.float64)
         if len(t_grid) == 0:
-            return 0
+            return 0, empty_keys, empty_keys
 
-        newly_cleared = 0
+        scan_cleared_candidates: set[tuple[int, int, int]] = set()
         core_limit = c.core_half_ratio * c.voxel_m
         chunk_size = 512
         for start in range(0, len(o_act), chunk_size):
@@ -625,9 +666,37 @@ class PerPointDynamicLidarFilter:
                 continue
 
             cand_voxels = np.unique(v_idx[keep], axis=0)
-            for key in _tuples_from_keys(cand_voxels):
-                if key not in shielded and key not in self.ever_free_voxels:
-                    self.ever_free_voxels.add(key)
-                    newly_cleared += 1
+            scan_cleared_candidates.update(_tuples_from_keys(cand_voxels))
 
-        return newly_cleared
+        newly_cleared = 0
+        cleared_keys: set[tuple[int, int, int]] = set()
+        evicted_keys: set[tuple[int, int, int]] = set()
+        evict_thresh = c.semi_static_evict_clears
+
+        # 按“每帧每体素最多累计 1 次穿空”语义更新自由与半静态驱逐集合。
+        for key in scan_cleared_candidates:
+            if key in hit_shielded:
+                continue
+            if evict_thresh == 0:
+                if key not in self.static_confirmed_voxels and key not in self.ever_free_voxels:
+                    self.ever_free_voxels.add(key)
+                    cleared_keys.add(key)
+                    newly_cleared += 1
+                continue
+
+            clear_cnt = self.free_clear_counts.get(key, 0) + 1
+            self.free_clear_counts[key] = clear_cnt
+            if key in self.static_confirmed_voxels:
+                if clear_cnt >= evict_thresh:
+                    self.static_confirmed_voxels.remove(key)
+                    self.semi_static_evicted_voxels.add(key)
+                    self.ever_free_voxels.add(key)
+                    evicted_keys.add(key)
+                    cleared_keys.add(key)
+                    newly_cleared += 1
+            elif key not in self.ever_free_voxels:
+                self.ever_free_voxels.add(key)
+                cleared_keys.add(key)
+                newly_cleared += 1
+
+        return newly_cleared, frozenset(cleared_keys), frozenset(evicted_keys)
