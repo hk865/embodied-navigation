@@ -1,0 +1,117 @@
+# 全分支成果全景总览（BRANCH ACHIEVEMENTS）
+
+> 盘点日期：2026-12-03 · 本文档汇总当前仓库唯一 D 路径（Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS）下各活跃工程与科研分支的核心成果、已验证实测数据（Phase 4、Wave 1、Wave 2 及 B6 三层静态增强）与明确未验证边界，供后续合入评审与实验排期直接检索。
+>
+> 合规口径：仓库内不写任何本机绝对路径，大体积评测与训练产物均存于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`；各分支详细数据流图与排障速查请同步查阅 [docs/architecture/README.md](../architecture/README.md)。
+
+---
+
+## 1. 仓库分支演进拓扑总览
+
+```mermaid
+flowchart LR
+  MAIN["main 2144e5f\n(D路径 7层干净基线)"] --> S1["feat/stage1-exploration-and-backend-wiring ce523f9"]
+  MAIN --> V3["exp/slam-v3-combined 31214e8"]
+  V3 --> G4["exp/slam-v4-gravity-calibration e459e67"]
+  G4 --> P4["exp/slam-v4-oriented-planar-ba 6da00f3"]
+  P4 --> V4["exp/live-v4-ba-sliding-window aada1f1"]
+
+  S1 --> SKG["feat/semantic-keyframe-graph 46e0b48"]
+  S1 --> APAS["feat/agent-preemptable-active-slam 8aebc95"]
+  S1 --> V4
+
+  MAIN --> PROP["exp/proprio-motion-observer-train 3642f19"]
+  V4 --> B6["B6: exp/slam-dynamic-and-generalize 5555d55"]
+  PROP -. "Se3Trajectory 动力学先验桥" .-> B6
+
+  V4 --> SMS["feat/static-memory-streaming a7fd71a\n(Phase 5 Base)"]
+  SKG --> SMS
+  APAS --> SMS
+
+  SMS --> B1["B1: feat/agent-habitat-benchmarks 8c4df9c"]
+  SMS --> B2["B2: feat/agent-streaming-monitor 815c81d"]
+  SMS --> B3["B3: feat/memory-hybrid-store-build 4a0ca70"]
+  B3 --> B4["B4: feat/memory-tree-graph-retrieval 3c19618"]
+  B3 --> B5["B5: exp/recon-3d-mesh-assets 4febc3d"]
+
+  B6 --> B7["B7: feat/4d-object-seg-tracking 01e45f5"]
+  B3 --> B7
+  B2 --> B8["B8: feat/4d-memory-and-embodied-loop 7941d3c"]
+  B4 --> B8
+  B7 --> B8
+```
+
+---
+
+## 2. 活跃分支成果总表
+
+| 编号 / 归属 | 分支名 | 当前 HEAD（相对 `main`） | 核心交付能力与模块 | 关键实测验证成果 | 当前缺口 / 下一步 |
+|---|---|---|---|---|---|
+| **Base-Main** | `main` | `2144e5f` (`+0`) | D 路径 7 层干净底座（A/B/C 路径退役）、`FAST-LIVO2` 0011 IMU + yaw 延迟修复、严格 `BackendConfig`、`650` 单测 | Phase 3 真机/仿真爬梯 `+0.53 m` 零碰撞；`D3` 同口径 `876 KFs` 基线奠基 | 集成评审总汇分支 |
+| **V4-Grav** | `exp/slam-v4-gravity-calibration` | `e459e67` (`+40`) | `kf_0` 地面法向重力世界校准、`add_gravity_prior` / `add_z_prior`、闭环前周期开环调平 | 室内两层 `Roll/Pitch Max` 稳压 `< 1.5°`，消除无回环段 Z/俯仰漂移 | 室外大斜坡需切换禁用 `floor_gravity_world_calibration` |
+| **V4-PlanarBA** | `exp/slam-v4-oriented-planar-ba` | `6da00f3` (`+45`) | 法向定向 3D 平面 BA（BALM2 充分统计量 + C++ Matrix-Free Schur 补 PCG）、统一 PGO+BA 防乒乓、`propose_immediate` 修复、`slam_combined_lidar_ba_outdoor.json` | Wave 2：`D1` 终图 **`0.0324 m`**（Umeyama **`0.0211 m`**，Tilt **`1.29°`**）；`D2` Umeyama **`0.0241 m`**（`Z 0.0184 m`）；`R3LIVE park_00` `outdoor_ba` Z 闭合 **`0.0007 m`** vs `indoor_gravity_ba` `0.8793 m` | 需根据室内/户外大斜坡选对应预设 |
+| **V4-Live** | `exp/live-v4-ba-sliding-window` | `aada1f1` (`+49`) | 在线滑窗定向平面 BA、`object_mesh_memory.py` Surface Nets、`7` 层冻结基线与阶段五蓝图 | 1h 51m / `343.72 m` 两层真物理闭环：Umeyama 终图 **`2.02 cm`** / 在线 **`2.68 cm`**，点云体积压缩至 **`29 MB`** Mesh | 待与 B6 动态滤除集成入实机主脚本 |
+| **APAS** | `feat/agent-preemptable-active-slam` | `8aebc95` (`+33`) | `EventLoop` / 1-slot SSE 哨兵、`action_epoch` 抢占邮箱、`PCT` 子进程快停、陀螺仪 `yaw` 阻尼安全门 | 纯 CPU 回归与邮箱抢占测试全绿（`stale_action_epoch` 拒收率 100%） | 能力已抽出并重构进 `B2` |
+| **Proprio** | `exp/proprio-motion-observer-train` | `3642f19` (`+95`) | MoE-CTS Isaac Lab 多地形采数、异方差 TCN 本体速度+协方差观测器、calibrated/slip 带噪真值代理、`b6_bridge.py` 注入 `B6` | Wave 1/2：PyTorch 单测 **23/23 OK**；Wave 2 12-epoch CUDA 全训 `best_epoch=12`, `val_nll=-2.2775`, **`val_vel_rmse=0.1292 m/s`**, `cov_95=99.20%`, `zupt_vel_norm=0.0414 m/s` | 数据根缺少 AirIO 预训练权重；待 Wave 3 Isaac Lab 在线闭环 |
+| **B1** | `feat/agent-habitat-benchmarks` | `8c4df9c` (`+103`) | Habitat 官方 `ObjectNav v2 / OVON / GOAT` Scorer 对齐、360° `separate4 / mosaic2x2` + `PixelGoal`、`pre_stop_sensor_gate`、`stretch_viewpoint`、`manifest` 防篡改校验 | Wave 2 配对 5 集消融：`G10` 停靠门拦截 `6` 次使 `vp@0.1m` 提升至 `20.00%`（`G01=0.00%`）、`SPL 0.4213`；`G11` 在 `00853/3` 把误停从 `12.79 m` 救回至 `0.58 m`，**15 集基线** `vp@1.0m=86.67%` / `vp@0.25m=66.67%` / `dual@1.8m=66.67%` | 待合入 `S1-S3`（环视 SAM3 + SigLIP 前沿 + B3/B4），补齐 ≥50 集分层评测；修复 `00824/3` 门控过拒回退 |
+| **B2** | `feat/agent-streaming-monitor` | `815c81d` (`+97`) | 瘦身版 `EventDrivenTaskArbiter`（取消独立危险小模型）、`AsyncDecisionRunner` 按需轻量 Fork、修旧版 `llm_agent_client` / `native_waypoints` 2 Bug、`DynaNavAdapter` 接回 Isaac | 10k 并发压力测试（`p50 ~75 ns`）、流式 `cancel/preempt` 状态机与 `idle/brake` 运行期禁发 `STOP` 单测全通过 | 尚缺 Isaac Sim Tier-3 实机连跑 |
+| **B3** | `feat/memory-hybrid-store-build` | `4a0ca70` (`+99`) | `CausalMemoryLedger`（只追加幂等 + 单调 `pose_revision` + 负存在 3 条件）、16-bit 深度 PNG 落盘、`HybridSceneStore`（平面片 + Surface Nets + 0.06 m 细部残差）+ `_AnchorBVH` 零重建遮挡检测 | 真数据 HM3D 三场景（`00800/00824/00827`）：整体存储压缩 **`9.1x–14.44x`**、`ledger_roundtrip_equal=True`；遮挡三场景汇总因 `top1_gain=-3.08 pp` 按 ADR-0005 门槛关闭 `enable_mesh_rerank=false` | 与 B4 共同待合入 B1 (`S3`) 后测端到端任务增益 |
+| **B4** | `feat/memory-tree-graph-retrieval` | `3c19618` (`+116`) | `TreeGraphRetriever`（5 层多父树剪枝 + 全局回退 + `0.75 m` 局部体素 + 4 边图扩散 + 7 维无坐标重排）、`SceneDeltaStream`、回环零重算重投影 | 真数据 HM3D 三场景 `top1 = 0.7714 / 0.7273 / 0.6759`、`mrr = 0.8661 / 0.8329 / 0.8125`（远超 flat SigLIP `0.10 / 0.05 / 0.06`）、回环 `appearance/odom_recompute_count == 0` | P95 时延 `51–83 ms` 待进一步压优；待 `B1+B3+B4` 联调 |
+| **B5** | `exp/recon-3d-mesh-assets` | `4febc3d` (`+112`) | `offline_recon_assets`：严格因果前缀重放导出、`GravityLockedSurfaceAligner` + `FreeSpaceRay` 惩罚、PBR（OBJ/MTL/USDA）、COLMAP 稀疏导出与 `2DGS` 串行显存调度计划 | Wave 2 真数据 `00800-TEEsavR23oF` 实跑导出 `1,120` 派生实体、COLMAP `83/83` 图像 + `4,000` 3D 点 + `causal_scene` 掩码、生成 `16 GB` 串行 `2dgs` 执行计划 | 本机缺 Hunyuan3D 本地权重走 CPU 几何原型降级；`2DGS` 为 `planned_dry_run` 待真训 |
+| **B6** | `exp/slam-dynamic-and-generalize` | `5555d55` (`+93`) | 逐点 SE(3) 去畸变 + 32 线保护锥防误擦 `PerPointDynamicLidarFilter`、`IMMTracker` + 切向光度四门控更新、**新增 ADR-0006 三层静态增强**（半静态体素驱逐+非因果 `odom` 系滞后清洗+`static_landmarks.py` 星座回环+多视角子图表面增强） | 合成烟雾零静物误擦、`crossing F1 > 0.70`；`Dynamic01` 因果过滤将终图 ATE 从 `0.9678 -> 0.1741 m`（三层在线 **`1.1681 m`**）；`Dynamic03` 三层全开把终图 Umeyama 3D 从 `1.7903 m`（因果 `2.0683 m`）降至 **`1.5387 m`（Z `0.0520 m`）**；`D1` 默认全关维持 `0.0324 m / 0.0211 m` 零回归、全开零误回环（`0.0207 m`）；**965 单测 / 60 回归通过** | `Dynamic03` 室外杂簇致纯几何星座相对 `arm2` 多 `+77.3 ms/kf`，后续接入 `B3/B4/B7` 语义实例过滤误提案并继续降耗 |
+| **B7** | `feat/4d-object-seg-tracking` | `01e45f5` (`+114`) | `FourDObjectTracker`（`track_id ↔ instance_id`、`estimate_background_shift` 回环平移剥离、延迟外观消歧、3D Ray-AABB `occluded_predicted` 防护、`min_articulation_samples >= 5` 铰接门） | `--smoke` 五场景全部达标：回环偏移误报 `0`、`zero_future_leak_before_learned_ns`、开关门/抽屉 held-out RMSE 低于刚体基线 | 尚待接真实视频分割（GroundSAM2/SAM3）跑实景多行人序列 |
+| **B8** | `feat/4d-memory-and-embodied-loop` | `7941d3c` (`+156`) | `FourDMemoryBridge`（同/跨子图 `pose_revision` 对齐）、`LoopClearanceGate`、`validate_stop_with_4d_memory`、`FourDEmbodiedLoop` 汇合 `B2 + B4 + B7` | `--smoke` 五场景通过：`static_false_cancels == 0`、`not_visible_false_deltas == 0`、行人挡路取消/离开恢复、家具搬空停前全拦截 | 尚待 Wave 3 Isaac Sim 动态行人联机物理大闭环与 B1 合流 |
+
+---
+
+## 3. 分主线关键成果与工程洞察
+
+### 3.1 主线 0 & 主线 3：静态 V4 高精度底座、本体动态观测器与 B6 动态 SLAM 演进
+
+1. **为什么 V4 能把 343 m 两层室内压进 2 cm**：
+   - 经 `exp/slam-v4-gravity-calibration`（`e459e67`）与 `exp/slam-v4-oriented-planar-ba`（`6da00f3`）两级突破：首帧地面法向标定统一重力方向后，再将**面片观测原点朝向约束（$n \cdot (-ray) > 0$）**融入 C++ Matrix-Free Schur 补 3D 平面 BA，从数学上根除了跨楼层薄楼板正反异面误合并与“压扁效应”；同帧 PGO-vs-BA 统一调度彻底消除了在线位姿乒乓抖动（1h 51m 长轨均值累计修订抖动从 `4.97 m` 降至 `0.34 m`，Umeyama 终图 **`2.02 cm`**）。
+   - 同时通过 `R3LIVE hku_park_00` 对照证实了**室内平地重力先验与户外长斜坡的严格隔离必要性**（错误开启室内重力先验导致 209 m 户外坡道在线 Z 闭合漂移达 `0.8793 m`，切换 `outdoor_ba` 后立即归零至 `0.0007 m`）。
+2. **动态前端与本体动力学先验桥（`B6` + `Proprio`）**：
+   - `exp/proprio-motion-observer-train` 完成 12 轮 CUDA 异方差 TCN 训练后验证：**95% 不确定度椭球覆盖率高达 `99.20%`、`val_vel_rmse_mps = 0.1292 m/s`**，配合 `b6_bridge.py` 可直接在外部静态点严重遮挡时提供有物理误差界的 `Se3Trajectory` 托底，无需依赖脆弱的行人恒速反拉假设。
+   - **ADR-0006 三层优化补齐了纯点云动态剔除的盲区**：针对因果过滤在视野边缘残留动态点（非因果滞后）以及过度删点导致强遮挡场景丢回环的问题（如 `M3DGR Dynamic03` 纯过滤后回环 `7 -> 4`），新增 Layer 2 半静态体素驱逐与历史残影清洗、Layer 1 静态物体星座图 SE(3) 回环提议及 Layer 3 多视角融合表面子图增强。
+
+### 3.2 主线 1：具身 Agent 评测基线与事件驱动流式控制（`B1` + `B2`）
+
+1. **Habitat 三榜对齐与首停传感器门控真实收益与局限（`B1`）**：
+   - 基于常驻 `:8114`（SAM 3 + SigLIP）与统一 `eval_habitat_scorer.py`，解决了视点距离口径对齐、多集去重与断点防篡改问题。
+   - 5 集同起点消融证明：`--pre-stop-sensor-gate` 成功在 `G10` / `G11` 上各自拦截 `6` / `5` 次远距/混淆类别错停（例如把 `00853/3` 从 `12.79 m` 错停救回至 `0.58 m`），并将 `vp@0.1m` 从 `0.00%` 提高到 `20.00%`；但也暴露出 **门控过拒与路径漂移回退**（`00824/3` `chair` 从 `G01` 的 `0.12 m` 退步到 `G10/G11` 的 `4.89 / 5.43 m`），且当前 B1 仍只有前视入库（待合入环视感知与 B3/B4）。
+2. **事件驱动仲裁与抢占安全性（`B2` + `APAS`）**：
+   - 将冗余的 2–3 Hz 高频动态危险小模型和重复语义建图从决策层剥离，保留纯轻量看门狗 + 1-slot SSE + `action_epoch` 抢占控制，并在状态机层面彻底封死“导航运动过程中误发终止 `STOP`”的历史隐患。
+
+### 3.3 主线 2 & 4D：因果底层记忆、零重算树图检索与 4D 演化闭环（`B3`–`B5`, `B7`–`B8`）
+
+1. **可回溯、零重算的记忆底座设计（`B3` + `B4`）**：
+   - 确立不可变 `observation_id` 与单调 `pose_revision` 账本制度，将大平面 Mesh、Surface Nets 与 0.06 m 细部残差压缩至原点数体积的 **1/9–1/14**，并将外观向量与过程里程碑完全解耦出绝对世界坐标，真数据实测回环重投影实现 **`0` 次外观或里程边重算**、树图检索准确率 **5–14 倍优于扁平 SigLIP 检索**。
+   - 对“Mesh 遮挡重排”采取严格的 ADR-0005 定量门槛检验：在三场景实测对比体素射线暂呈 `-3.08 pp`，按纪律诚实保持禁用，不虚增复杂性。
+2. **从静态 3D 记忆到 4D 动态实例闭环（`B5` + `B7` + `B8`）**：
+   - 离线重建旁路（`B5`）已跑通 HM3D 真实场景因果前缀导出、COLMAP 稀疏包与 `2DGS` 16 GB 显存安全调度；
+   - `B7` 与 `B8` 已在纯 CPU 严格五场景协议下验证“回环跳变免误报移动”、“遮挡休眠不假删”、“行人在场可恢复绕行/离开即复航”、“家具搬空拦截旧址 `STOP`”。
+
+---
+
+## 4. 已验证 vs 未验证边界与后续集成路线
+
+1. **明确尚未验证的高优先级工作**：
+   - **跨分支融合（`S1 -> S2 -> S3`）**：将环视 SAM 3 入库、SigLIP 前沿启发与 `B3/B4` 记忆内核真正合入 `B1`，跑 `ObjectNav v2 / OVON / GOAT` **≥ 50 集分层 2×2 消融**；
+   - **重权重 GPU 生成与微调**：`exp/proprio-motion-observer-train` 接入真实 `AirIO` 预训练权重对照，以及 `B5` 本地安装 `Hunyuan3D` 权重和实跑 `2DGS` 训练；
+   - **Wave 3 Isaac Sim / Isaac Lab 全链路真物理动态闭环**：在带实时行人穿梭与关节/IMU 物理噪声的 Isaac 场景下联合跑通 `V4/B6 + Proprio + B8 (B2+B4+B7) + PCT/SCAN`。
+2. **建议合入推进顺序**（遵守 `AGENTS.md` 逐包独立审阅）：
+   - 第一批：`V4-PlanarBA` (`6da00f3`) + `B6`（`exp/slam-dynamic-and-generalize` 三层静态增强）经同数据集复核后并入运行主干；
+   - 第二批：`B3` (`4a0ca70`) → `B4` (`3c19618`) 合入主记忆接口，随后接入 `B1` (`8c4df9c`) 完成 `S1–S3` 评测；
+   - 第三批：`B2` (`815c81d`) + `B7` (`01e45f5`) → `B8` (`7941d3c`) 合流打通 Wave 3 Isaac 动态闭环；`B5` (`4febc3d`) 保持离线旁路按需调用。
+
+---
+
+## 5. 架构决策与设计文档索引
+
+- [ADR-0001: LIVO Yaw 延迟修复与管道重叠](adr/0001-livo-yaw-pipeline-overlap.md)
+- [ADR-0002: 具身 Agent 异步控制与地图演进](adr/0002-embodied-agent-async-and-map-outlook.md)
+- [ADR-0003: 流式 Fork 控制与语义场景图](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)
+- [ADR-0004: 增量 Mesh/3DGS 旁路与三层 SLAM 后端评测器](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)
+- [ADR-0005: 因果关键帧记忆、混合检索与 3 主线+4D 8 分支规划](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)
+- [ADR-0006: 非因果双向清理、静态物体持久度追踪与 SLAM 后端三层反哺闭环](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)
