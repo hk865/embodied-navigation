@@ -159,6 +159,11 @@ def _classify_failure_bucket(
         return skipped_reason or "no_reachable_gt"
     term = str(termination_reason or "").strip().lower()
     st = str(scene_status or "ok").strip().lower()
+    if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
+        return "completed"
+    # 若所属 episode / scene 已崩溃且当前子任务未达成正常完成态，统一归入 crashed（含 TimeoutError）
+    if st in ("error", "crashed"):
+        return "crashed"
     if "timeout" in term or "timed_out" in term or "http_504" in term:
         return "timed_out"
     if any(
@@ -175,8 +180,6 @@ def _classify_failure_bucket(
         )
     ):
         return "crashed"
-    if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
-        return "completed"
     if term == "environment_budget_exhausted":
         return "budget_exhausted"
     if term == "zero_motion_deadlock":
@@ -185,8 +188,6 @@ def _classify_failure_bucket(
         return "max_turns_reached"
     if term == "no_tool_calls_after_nudges":
         return "no_tool_calls_after_nudges"
-    if st in ("error", "crashed"):
-        return "crashed"
     if trace_audit and int(trace_audit.get("gateway_error_turns", 0)) > 0 and not term:
         return "timed_out"
     return "completed"
@@ -833,7 +834,12 @@ def format_reconciliation_markdown(report: Mapping[str, Any]) -> str:
 def build_dual_radius_summary(subtask_reports: Sequence[Mapping[str, Any]], *, scene_id: str) -> dict[str, Any]:
     """为实时 episode 报告计算紧凑的双半径（`1.0 m` / `1.8 m`）及 `0.25 m` 汇总指标。"""
     recs = [
-        evaluate_subtask_parity(row, scene_id=scene_id, subtask_index=idx)
+        evaluate_subtask_parity(
+            row,
+            scene_id=str(row.get("scene_id") or scene_id),
+            subtask_index=int(row.get("subtask_index") or idx),
+            scene_status=str(row.get("scene_status") or "ok"),
+        )
         for idx, row in enumerate(subtask_reports, start=1)
         if isinstance(row, Mapping)
     ]

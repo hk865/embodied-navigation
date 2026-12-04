@@ -8,7 +8,9 @@ daemon、记忆图或校验工具。
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+import fcntl
 import gzip
 import hashlib
 import json
@@ -982,20 +984,36 @@ def _build_episode_subtask_specs(
 
 
 def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """从全部 episode 记录（含 ``ok`` 与 ``crashed``）抽取带 ``scene_status`` 的统一子任务行，供在线与离线共用聚合器消费。"""
     rows: list[dict[str, Any]] = []
     for rec in records:
-        if rec.get("status") != "ok":
-            continue
+        rec_status = str(rec.get("status") or "ok")
         scene_id = str(rec.get("scene_id") or "")
-        for idx, sub in enumerate(rec.get("subtasks") or (), start=1):
-            if not isinstance(sub, Mapping):
-                continue
-            rows.append({
-                **sub,
-                "scene_id": scene_id,
-                "episode_id": str(rec.get("episode_id") or ""),
-                "subtask_id": str(sub.get("subtask_id") or f"sub_{idx}"),
-            })
+        ep_id = str(rec.get("episode_id") or "")
+        subs = [sub for sub in (rec.get("subtasks") or ()) if isinstance(sub, Mapping)]
+        if subs:
+            for idx, sub in enumerate(subs, start=1):
+                rows.append({
+                    **sub,
+                    "scene_id": scene_id,
+                    "scene_status": rec_status,
+                    "episode_id": ep_id,
+                    "subtask_id": str(sub.get("subtask_id") or f"sub_{idx}"),
+                    "subtask_index": idx,
+                })
+        elif rec_status.lower() in ("error", "crashed"):
+            n_sub = max(1, int(rec.get("subtasks_count", 1) or 1))
+            err = str(rec.get("error") or "crashed")
+            for idx in range(1, n_sub + 1):
+                rows.append({
+                    "scene_id": scene_id,
+                    "scene_status": rec_status,
+                    "episode_id": ep_id,
+                    "subtask_id": f"sub_{idx}",
+                    "subtask_index": idx,
+                    "valid_gt": True,
+                    "termination_reason": err,
+                })
     return rows
 
 
@@ -1011,35 +1029,32 @@ def _is_transport_error_reason(reason: str) -> bool:
     )
 
 
-def _merge_crashed_into_column(
-    col_stats: Mapping[str, Any],
+def _format_shared_dual_column(
+    dual_summary: Mapping[str, Any],
+    column: str,
     *,
-    n_included: int,
-    crashed_subtasks: int,
-    crashed_valid_gt_subtasks: int | None = None,
+    invalid_gt_crashed_receipts: int = 0,
     n_transport_errors: int = 0,
 ) -> dict[str, Any]:
-    """将崩溃与 transport_error 子任务按失败（0 命中、0 SPL）计入分母，并与离线 scorer 的有效真值分母严格对齐。"""
+    """将共享 ``habitat_scorer._aggregate_records`` 列输出格式化为在线 summary 口径，保持分母与指标 1:1 一致。"""
+    col_stats = (dual_summary.get("columns") or {}).get(column) or {}
+    n_inc = int(dual_summary.get("n_included", 0) or 0)
+    n_valid_gt_with_crashed = int(col_stats.get("n_valid_gt_with_crashed", 0) or 0)
+    n_crashed_valid_gt = max(0, n_valid_gt_with_crashed - n_inc)
+    n_denom = n_valid_gt_with_crashed + int(invalid_gt_crashed_receipts)
+    if n_denom <= 0:
+        return {}
     hits = int(col_stats.get("sr_hits", 0) or 0)
     osr_hits = int(col_stats.get("osr_hits", 0) or 0)
-    completed_spl = float(col_stats.get("spl_sum", col_stats.get("spl", 0.0) * n_included))
-    denom = int(n_included) + int(crashed_subtasks)
-    eff_crashed_valid_gt = (
-        int(crashed_subtasks) if crashed_valid_gt_subtasks is None else int(crashed_valid_gt_subtasks)
-    )
-    denom_valid_gt = int(n_included) + eff_crashed_valid_gt
-    if denom <= 0:
-        return {}
-    rate_denom = denom_valid_gt if denom_valid_gt > 0 else denom
-    lo, hi = wilson_ci(hits, rate_denom)
-    non_transport_denom = max(0, rate_denom - int(n_transport_errors))
+    sr_ok = float(col_stats.get("sr_completed_ok", 0.0) or 0.0)
+    sr_all = float(col_stats.get("sr_including_crashed", 0.0) or 0.0)
+    osr_ok = float(col_stats.get("osr_completed_ok", 0.0) or 0.0)
+    osr_all = float(col_stats.get("osr_including_crashed", 0.0) or 0.0)
+    spl_ok = float(col_stats.get("spl_completed_ok", 0.0) or 0.0)
+    spl_all = float(col_stats.get("spl_including_crashed", 0.0) or 0.0)
+    lo, hi = wilson_ci(hits, n_valid_gt_with_crashed) if n_valid_gt_with_crashed > 0 else (0.0, 0.0)
+    non_transport_denom = max(0, n_valid_gt_with_crashed - int(n_transport_errors))
     non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
-    sr_all = round(hits / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
-    sr_ok = round(float(col_stats.get("sr", 0.0) or 0.0), 4)
-    osr_all = round(osr_hits / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
-    osr_ok = round(float(col_stats.get("osr", 0.0) or 0.0), 4)
-    spl_all = round(completed_spl / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
-    spl_ok = round(float(col_stats.get("spl", 0.0) or 0.0), 4)
     return {
         "sr": sr_all,
         "sr_including_crashed": sr_all,
@@ -1047,11 +1062,11 @@ def _merge_crashed_into_column(
         "completed_ok_sr": sr_ok,
         "non_transport_error_sr": non_transport_sr,
         "sr_hits": hits,
-        "n_included_ok": int(n_included),
-        "n_crashed_subtasks": int(crashed_subtasks),
+        "n_included_ok": n_inc,
+        "n_crashed_subtasks": n_crashed_valid_gt + int(invalid_gt_crashed_receipts),
         "n_transport_errors": int(n_transport_errors),
-        "n_denominator": denom,
-        "n_valid_gt_with_crashed": denom_valid_gt,
+        "n_denominator": n_denom,
+        "n_valid_gt_with_crashed": n_valid_gt_with_crashed,
         "sr_wilson_ci95": [lo, hi],
         "osr": osr_all,
         "osr_including_crashed": osr_all,
@@ -1064,16 +1079,16 @@ def _merge_crashed_into_column(
     }
 
 
-def _crashed_valid_gt_subtasks(rec: Mapping[str, Any]) -> int:
-    """统计崩溃 episode 中拥有有效真值的子任务数，与离线 scorer 分母保持 1:1 一致。"""
-    subs = rec.get("subtasks")
-    if isinstance(subs, Sequence) and not isinstance(subs, (str, bytes)) and len(subs) > 0:
-        return sum(
-            1
-            for sub in subs
-            if isinstance(sub, Mapping) and bool(sub.get("valid_gt", True))
-        )
-    return max(1, int(rec.get("subtasks_count", 1) or 1))
+def _count_invalid_gt_crashed_receipts(records: Sequence[Mapping[str, Any]]) -> int:
+    """统计崩溃 episode 回执中无有效真值的子任务数，仅用于保留 ``n_denominator`` 回执口径。"""
+    total = 0
+    for rec in records:
+        if str(rec.get("status") or "").lower() not in ("error", "crashed"):
+            continue
+        for sub in rec.get("subtasks") or ():
+            if isinstance(sub, Mapping) and not bool(sub.get("valid_gt", True)):
+                total += 1
+    return total
 
 
 def summarize_official_benchmark_records(
@@ -1083,22 +1098,12 @@ def summarize_official_benchmark_records(
     total_target_episodes: int,
     parity_profile: str | None = None,
 ) -> dict[str, Any]:
-    """汇总官方基准评测记录，生成官方口径对齐指标与数据划分明细。"""
+    """汇总官方基准评测记录，与离线 ``habitat_scorer`` 共用逐子任务分类与聚合逻辑实现 1:1 对账。"""
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     parity_rows = _extract_parity_rows(records)
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
     crashed = sum(1 for r in records if r.get("status") == "crashed")
-    crashed_episode_subtasks = sum(
-        max(1, int(r.get("subtasks_count", 1) or 1))
-        for r in records
-        if r.get("status") == "crashed"
-    )
-    crashed_episode_valid_gt_subtasks = sum(
-        _crashed_valid_gt_subtasks(r)
-        for r in records
-        if r.get("status") == "crashed"
-    )
     n_transport_errors = sum(
         1
         for r in parity_rows
@@ -1113,69 +1118,53 @@ def summarize_official_benchmark_records(
         if parity_rows
         else {}
     )
-    # 注意：habitat_scorer 会把以 transport_error/http_* 结束的有效真值子任务归入 n_crashed！
-    # 同时累加崩溃 episode 的有效真值子任务数与 dual.n_crashed，确保在线与离线分母精确一致。
-    dual_crashed = int(overall_dual.get("n_crashed", 0) or 0)
-    crashed_subtasks_total = crashed_episode_subtasks + dual_crashed
-    crashed_valid_gt_total = crashed_episode_valid_gt_subtasks + dual_crashed
+    invalid_crashed_all = _count_invalid_gt_crashed_receipts(records)
 
     by_split: dict[str, Any] = {}
     for split_name in ("dev_5scenes", "unseen", "unknown"):
+        split_recs = [
+            rec
+            for rec in records
+            if classify_scene_split(str(rec.get("scene_id") or "")) == split_name
+        ]
         split_rows = [
             row
             for row in parity_rows
             if classify_scene_split(str(row.get("scene_id") or "")) == split_name
         ]
-        split_crashed_ep_subs = sum(
-            max(1, int(r.get("subtasks_count", 1) or 1))
-            for r in records
-            if r.get("status") == "crashed"
-            and classify_scene_split(str(r.get("scene_id") or "")) == split_name
-        )
-        split_crashed_ep_valid_gt_subs = sum(
-            _crashed_valid_gt_subtasks(r)
-            for r in records
-            if r.get("status") == "crashed"
-            and classify_scene_split(str(r.get("scene_id") or "")) == split_name
-        )
+        split_invalid_crashed = _count_invalid_gt_crashed_receipts(split_recs)
         split_transport_errs = sum(
             1
             for r in split_rows
             if r.get("valid_gt", True) and _is_transport_error_reason(str(r.get("termination_reason") or ""))
         )
-        if split_rows or split_crashed_ep_subs > 0:
-            split_dual = (
-                build_dual_radius_summary(
-                    split_rows,
-                    scene_id=str(split_rows[0].get("scene_id") or split_name),
-                )
-                if split_rows
-                else {"n_total": 0, "n_included": 0, "n_crashed": 0, "columns": {}}
+        if split_rows:
+            split_dual = build_dual_radius_summary(
+                split_rows,
+                scene_id=str(split_rows[0].get("scene_id") or split_name),
             )
-            s_inc = int(split_dual.get("n_included", 0) or 0)
-            s_dual_crashed = int(split_dual.get("n_crashed", 0) or 0)
-            s_crashed_total = split_crashed_ep_subs + s_dual_crashed
-            s_crashed_valid_gt_total = split_crashed_ep_valid_gt_subs + s_dual_crashed
-            s_cols = split_dual.get("columns", {})
-            split_dual["n_crashed_subtasks"] = s_crashed_total
+            s_crashed_valid_gt = max(
+                0,
+                int(((split_dual.get("columns") or {}).get(profile.column) or {}).get("n_valid_gt_with_crashed", 0) or 0)
+                - int(split_dual.get("n_included", 0) or 0),
+            )
+            split_dual["n_crashed_subtasks"] = s_crashed_valid_gt + split_invalid_crashed
             split_dual["n_transport_errors"] = split_transport_errs
             for column, _, _ in DEFAULT_PARITY_COLUMNS:
-                split_dual[column] = _merge_crashed_into_column(
-                    s_cols.get(column, {}),
-                    n_included=s_inc,
-                    crashed_subtasks=s_crashed_total,
-                    crashed_valid_gt_subtasks=s_crashed_valid_gt_total,
+                split_dual[column] = _format_shared_dual_column(
+                    split_dual,
+                    column,
+                    invalid_gt_crashed_receipts=split_invalid_crashed,
                     n_transport_errors=split_transport_errs,
                 )
             split_dual["headline_metrics"] = split_dual[profile.column]
             by_split[split_name] = split_dual
 
     columns = {
-        column: _merge_crashed_into_column(
-            overall_dual.get("columns", {}).get(column, {}),
-            n_included=int(overall_dual.get("n_included", 0)),
-            crashed_subtasks=crashed_subtasks_total,
-            crashed_valid_gt_subtasks=crashed_valid_gt_total,
+        column: _format_shared_dual_column(
+            overall_dual,
+            column,
+            invalid_gt_crashed_receipts=invalid_crashed_all,
             n_transport_errors=n_transport_errors,
         )
         for column, _, _ in DEFAULT_PARITY_COLUMNS
@@ -1202,11 +1191,19 @@ def summarize_official_benchmark_records(
                 )
 
     reg_summary_agg = {"calls": 0, "skipped_budget": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    observed_views_agg: set[str] = set()
+    missing_views_agg: set[str] = set()
+    incomplete_frames_agg = 0
     for r in records:
         vm = r.get("vlm_region_summary_metrics")
         if isinstance(vm, Mapping):
             for k in reg_summary_agg:
                 reg_summary_agg[k] += int(vm.get(k, 0) or 0)
+        for vn in r.get("observed_ingest_view_names") or ():
+            observed_views_agg.add(str(vn))
+        for vn in r.get("missing_ingest_view_names") or ():
+            missing_views_agg.add(str(vn))
+        incomplete_frames_agg += int(r.get("incomplete_surround_frames", 0) or 0)
 
     return {
         "benchmark": bench,
@@ -1214,6 +1211,9 @@ def summarize_official_benchmark_records(
         "parity_profile": profile.name,
         "profile_definition": {**asdict(profile), "comparator": profile.comparator},
         "vlm_region_summary_metrics": reg_summary_agg,
+        "observed_ingest_view_names": sorted(observed_views_agg),
+        "missing_ingest_view_names": sorted(missing_views_agg),
+        "incomplete_surround_frames": int(incomplete_frames_agg),
         "headline_column": profile.column,
         "episodes_total_requested": int(total_target_episodes),
         "episodes_recorded": n_ep_recorded,
@@ -1320,6 +1320,9 @@ def _enrich_episode_record(
             "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0,
             "episode_all_subtasks_sr_1_0m": 0.0,
+            "observed_ingest_view_names": sorted(str(v) for v in (rep.get("observed_ingest_view_names") or ())),
+            "missing_ingest_view_names": sorted(str(v) for v in (rep.get("missing_ingest_view_names") or ())),
+            "incomplete_surround_frames": int(rep.get("incomplete_surround_frames", 0) or 0),
             "error": err_msg,
             "subtasks": fallback_subs,
         }
@@ -1341,6 +1344,9 @@ def _enrich_episode_record(
         "episode_all_subtasks_sr_1_0m": (1.0 if (sr_100_flags and all(sr_100_flags)) else 0.0),
         "episode_headline_sr": float(bool(enriched_subs) and all(sub["headline_metrics"]["sr"] for sub in enriched_subs)),
         "subtasks_count": len(enriched_subs),
+        "observed_ingest_view_names": sorted(str(v) for v in (rep.get("observed_ingest_view_names") or ())),
+        "missing_ingest_view_names": sorted(str(v) for v in (rep.get("missing_ingest_view_names") or ())),
+        "incomplete_surround_frames": int(rep.get("incomplete_surround_frames", 0) or 0),
         "sr": rep.get("sr", 0.0),
         "first_stop_sr": rep.get("first_stop_sr", 0.0),
         "osr": rep.get("osr", 0.0),
@@ -1353,6 +1359,27 @@ def _enrich_episode_record(
         "dual_radius_summary": rep.get("dual_radius_summary") or {},
         "subtasks": enriched_subs,
     }
+
+
+@contextmanager
+def _arm_directory_lock(out_root: Path):
+    """持有目录级 ``fcntl.flock`` 非阻塞排他锁，阻止同臂或异臂多进程并发写入同一输出目录。"""
+    lock_path = out_root / ".arm_run.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(
+                f"Refusing concurrent overwrite in {out_root}: directory is locked by another active run"
+            ) from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
 
 
 def run_official_benchmark(
@@ -1463,6 +1490,103 @@ def run_official_benchmark(
         episodes = expanded
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    with _arm_directory_lock(out_root):
+        return _run_official_benchmark_locked(
+            episodes=episodes,
+            scene_dataset_config=scene_dataset_config,
+            out_root=out_root,
+            chat_client=chat_client,
+            bench=bench,
+            scene_root=scene_root,
+            vision_client=vision_client,
+            vision_endpoint=vision_endpoint,
+            vision_enhance_overlay=vision_enhance_overlay,
+            vision_score_threshold=vision_score_threshold,
+            vision_fuse_threshold=vision_fuse_threshold,
+            max_workers=max_workers,
+            stop_radius_m=stop_radius_m,
+            memory_carryover=memory_carryover,
+            goat_object_category_pool=goat_object_category_pool,
+            stop_advances_subtask=stop_advances_subtask,
+            pre_stop_sensor_gate=pre_stop_sensor_gate,
+            max_pre_stop_rejects=max_pre_stop_rejects,
+            reset_occupancy_per_subtask=reset_occupancy_per_subtask,
+            parity_profile=parity_profile,
+            max_context_tokens=max_context_tokens,
+            soft_compaction_tokens=soft_compaction_tokens,
+            max_active_images=max_active_images,
+            max_payload_bytes=max_payload_bytes,
+            image_offload_batch=image_offload_batch,
+            image_compress_max_bytes=image_compress_max_bytes,
+            image_jpeg_quality=image_jpeg_quality,
+            enable_vlm_region_summary=enable_vlm_region_summary,
+            mem_backend=mem_backend,
+            ing_views=ing_views,
+            resolved_surround_mode=resolved_surround_mode,
+            strict_ingest_parity=strict_ingest_parity,
+            eff_max_turns=eff_max_turns,
+            map_feed_mode=map_feed_mode,
+            enable_pixel_goal=enable_pixel_goal,
+            approach_profile=approach_profile,
+            turn_angle_deg=turn_angle_deg,
+            gpu_device_id=gpu_device_id,
+            seed=seed,
+            resume=resume,
+            episodes_manifest=episodes_manifest,
+            sim_factory_override=sim_factory_override,
+            runner_factory_override=runner_factory_override,
+        )
+
+
+def _run_official_benchmark_locked(
+    *,
+    episodes: Sequence[OfficialEpisodeSpec],
+    scene_dataset_config: str | Path,
+    out_root: Path,
+    chat_client: Any,
+    bench: str,
+    scene_root: str | Path | None,
+    vision_client: Any,
+    vision_endpoint: str,
+    vision_enhance_overlay: bool,
+    vision_score_threshold: float,
+    vision_fuse_threshold: float,
+    max_workers: int,
+    stop_radius_m: float,
+    memory_carryover: bool,
+    goat_object_category_pool: bool,
+    stop_advances_subtask: bool,
+    pre_stop_sensor_gate: bool,
+    max_pre_stop_rejects: int,
+    reset_occupancy_per_subtask: bool,
+    parity_profile: str | None,
+    max_context_tokens: int,
+    soft_compaction_tokens: int,
+    max_active_images: int | None,
+    max_payload_bytes: int | None,
+    image_offload_batch: int,
+    image_compress_max_bytes: int | None,
+    image_jpeg_quality: int,
+    enable_vlm_region_summary: bool,
+    mem_backend: str,
+    ing_views: str,
+    resolved_surround_mode: str,
+    strict_ingest_parity: bool,
+    eff_max_turns: int,
+    map_feed_mode: str,
+    enable_pixel_goal: bool,
+    approach_profile: str,
+    turn_angle_deg: float,
+    gpu_device_id: int,
+    seed: int,
+    resume: bool,
+    episodes_manifest: str | Path | None,
+    sim_factory_override: Callable[[str], Callable[[], Any]] | None,
+    runner_factory_override: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """在目录级排他锁保护下执行签名认领、并发场景评测与汇总写入。"""
+    from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+
     arm_signature = {
         "benchmark": bench,
         "memory_backend": mem_backend,
@@ -1725,6 +1849,9 @@ def run_official_benchmark(
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
             "run_config": run_config, "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0, "episode_all_subtasks_sr_1_0m": 0.0,
+            "observed_ingest_view_names": [],
+            "missing_ingest_view_names": [],
+            "incomplete_surround_frames": 0,
             "subtasks": [
                 {
                     "subtask_id": st.subtask_id,

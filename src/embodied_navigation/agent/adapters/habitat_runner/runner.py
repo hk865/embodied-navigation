@@ -260,6 +260,7 @@ class HabitatAgentRunner:
                 vision_fuse_threshold=self.vision_fuse_threshold,
                 memory_backend=self.memory_backend,
                 ingest_views=self.ingest_views,
+                strict_ingest_parity=self.strict_ingest_parity,
                 region_summarizer_fn=reg_summarizer,
             )
 
@@ -791,6 +792,8 @@ class HabitatAgentRunner:
                 "ingest_views": self.ingest_views,
                 "surround_mode": self.surround_mode,
                 "observed_ingest_view_names": sorted(daemon.observed_ingest_view_names),
+                "missing_ingest_view_names": sorted(daemon.missing_ingest_view_names),
+                "incomplete_surround_frames": int(daemon.incomplete_surround_frames),
                 "pose_revision": daemon.pose_revision,
                 "tree_graph_diagnostics": {
                     "queries": daemon.total_tree_queries,

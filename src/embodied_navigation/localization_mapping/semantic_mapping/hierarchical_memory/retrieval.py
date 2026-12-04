@@ -788,7 +788,8 @@ class _HierarchicalRetrievalMixin:
         """Verify whether an agent's STOP claim is geometrically & freshly supported."""
         pos = _finite_xyz(robot_xyz, "robot_xyz")
         max_dist = self.default_stop_radius_m if stop_radius_m is None else float(stop_radius_m)
-        excluded_set = {str(p).strip() for p in excluded_producers if str(p).strip()}
+        # 无论调用方是否传入 excluded_producers，默认强制拒绝未知来源 ("unknown") 的历史/缺失三元组
+        excluded_set = {str(p).strip() for p in excluded_producers if str(p).strip()} | {"unknown"}
         robot_floor = self._floor_for_robot(pos)
 
         object_requested = (target_object_id is not None) or (target_label is not None)
@@ -826,7 +827,7 @@ class _HierarchicalRetrievalMixin:
                     and require_current_keyframe_id in meta.keyframe_verified_obs
                 ):
                     kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
-                    kf_prod = kf_item[2] if len(kf_item) >= 3 else (meta.producer if meta is not None else obj.producer)
+                    kf_prod = str(kf_item[2]).strip() if len(kf_item) >= 3 else "unknown"
                     if kf_prod in excluded_set:
                         continue
                 else:

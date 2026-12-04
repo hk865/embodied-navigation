@@ -100,6 +100,7 @@ class TreeGraphRetriever:
         self._submap_revs: dict[str, int] = {}
         self._instance_history: dict[str, dict[str, dict]] = {}
         self._pair_edges: dict[tuple[str, str], set[str]] = {}
+        self._pending_appearance_pairs: dict[tuple[str, str], float] = {}
         self._obs_by_id: dict[str, dict[str, Any]] = {}
         self._obs_T_submap: dict[str, np.ndarray] = {}
         self._obs_seg_id: dict[str, str] = {}
@@ -495,13 +496,20 @@ class TreeGraphRetriever:
         for nid, update in updates.items():
             sid, point = update[:2]
             pose = submap_poses.get(sid)
-            ts = update[2] if len(update) == 3 else (
-                pose[2] if pose is not None and len(pose) == 3 else published_ns)
+            if published_ns is not None:
+                if len(update) == 3 and int(update[2]) != int(published_ns):
+                    raise ValueError("non_rigid_local_updates timestamp cannot override batch published_ns")
+                ts = int(published_ns)
+            else:
+                ts = update[2] if len(update) == 3 else (
+                    pose[2] if pose is not None and len(pose) == 3 else None)
             if ts is None:
                 raise ValueError("local anchor correction requires published_ns")
             if nid not in self.graph._nodes or nid not in self.voxel_index._entities:
                 raise KeyError(nid)
             current_pose = self.graph.resolve_submap_pose_with_meta(sid, as_of_ns=ts)
+            if pose is None and (current_pose is None or int(ts) < int(current_pose[2])):
+                raise ValueError("local anchor correction timestamp cannot precede its submap pose revision")
             revision = pose[0] if pose is not None else (current_pose[1] if current_pose else 0)
             snap = self.graph._nodes[nid].resolve_snapshot(as_of_ns=ts, pose_revision=revision)
             state = self.voxel_index._resolve_entity_state(nid, as_of_ns=ts, pose_revision=revision)
@@ -669,10 +677,14 @@ class TreeGraphRetriever:
         changed, removed = self.appearance_index.update_neighbors(
             min_similarity=min_similarity, max_neighbors=max_neighbors)
         for pair in removed:
+            self._pending_appearance_pairs.pop(pair, None)
             for edge_id in self._pair_edges.pop(pair, ()):
                 self.graph.remove_edge(edge_id)
         pairs_to_sync = dict(changed)
-        # 若图索引刚重建并复用了既有外观缓存，必须补回尚未入图的未变化 (A, B) 近邻边
+        # 重试此前部分端点尚未可见的配对，并在图重建复用外观缓存时补回未写入的近邻边
+        for pair, sim in self._pending_appearance_pairs.items():
+            if pair not in removed:
+                pairs_to_sync.setdefault(pair, float(sim))
         for later, row in self.appearance_index._neighbors.items():
             for early, sim in row.items():
                 pair = (early, later)
@@ -716,15 +728,17 @@ class TreeGraphRetriever:
                             learned_ns=t_k, stale_since_ns=next_cp,
                         ), bidirectional=True)
                     else:
-                        # 只要任一有效分段端点尚未进入当前可见图，就暂不锁定该配对的已同步记录
+                        # 只要任一有效分段端点尚未进入当前可见图，就保留在待补建集合中供后续同步补齐
                         all_endpoints_visible = False
 
             for edge_id in previous_ids - current_ids:
                 self.graph.remove_edge(edge_id)
+            # 始终完整记录已写入图的边集合，防止近邻淘汰时遗漏清理残留分段边
+            self._pair_edges[pair] = current_ids
             if all_endpoints_visible:
-                self._pair_edges[pair] = current_ids
+                self._pending_appearance_pairs.pop(pair, None)
             else:
-                self._pair_edges.pop(pair, None)
+                self._pending_appearance_pairs[pair] = float(sim)
 
     def retrieve(
         self,

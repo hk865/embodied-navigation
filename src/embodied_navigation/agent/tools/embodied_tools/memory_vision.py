@@ -298,33 +298,18 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     d_meas, ext_xyz = patch
     lx, ly = depth_bearing_to_local_xy(d_meas, bearing)
     seq = daemon.memory.allocate_step_seq()
-    if hasattr(daemon.memory, "add_or_fuse_object_with_status"):
-        node, fusion_status = daemon.memory.add_or_fuse_object_with_status(
-            label=label,
-            keyframe_id=daemon.current_kf_id,
-            local_xyz=[lx, ly, 0.0],
-            local_extent_xyz=ext_xyz,
-            confidence=0.8,
-            producer="vlm_depth_grounded",
-            range_source="habitat_depth_raycast",
-            attributes=("height_unknown",),
-            evidence_frame="habitat_world",
-            evidence_stamp_s=float(seq),
-        )
-    else:
-        node, _ = daemon.memory.add_or_fuse_object(
-            label=label,
-            keyframe_id=daemon.current_kf_id,
-            local_xyz=[lx, ly, 0.0],
-            local_extent_xyz=ext_xyz,
-            confidence=0.8,
-            producer="vlm_depth_grounded",
-            range_source="habitat_depth_raycast",
-            attributes=("height_unknown",),
-            evidence_frame="habitat_world",
-            evidence_stamp_s=float(seq),
-        )
-        fusion_status = "fused"
+    node, fusion_status = daemon.memory.add_or_fuse_object_with_status(
+        label=label,
+        keyframe_id=daemon.current_kf_id,
+        local_xyz=[lx, ly, 0.0],
+        local_extent_xyz=ext_xyz,
+        confidence=0.8,
+        producer="vlm_depth_grounded",
+        range_source="habitat_depth_raycast",
+        attributes=("height_unknown",),
+        evidence_frame="habitat_world",
+        evidence_stamp_s=float(seq),
+    )
     meta = daemon.memory._object_meta.get(node.object_id)
     if fusion_status == "suppressed" or (
         meta is not None and (meta.stale or daemon.memory._is_object_refuted_for_query(node, meta, label))
@@ -335,6 +320,17 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             payload={
                 "grounded": False,
                 "reason": "refuted_label_suppressed",
+                "object_id": node.object_id,
+                "label": node.label,
+            },
+        )
+    if fusion_status == "blocked_low_trust":
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "grounded": False,
+                "reason": "sensor_evidence_preserved",
                 "object_id": node.object_id,
                 "label": node.label,
             },

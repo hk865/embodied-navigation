@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
+import copy
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 import math
@@ -121,6 +122,39 @@ class AppearanceMatrixIndex:
         self.similarity_product_count = 0
         self.query_product_count = 0
         self.last_rebound_count: int = 0
+
+    def __deepcopy__(self, memo: dict[int, object]) -> AppearanceMatrixIndex:
+        """浅共享不可变只读外观向量与已满矩阵分片，仅复制可变映射状态。"""
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        clone._entries = dict(self._entries)
+        clone._obs_to_keys = {k: list(v) for k, v in self._obs_to_keys.items()}
+        clone._entity_to_keys = {k: list(v) for k, v in self._entity_to_keys.items()}
+        clone._shards = {}
+        for skey, blocks in self._shards.items():
+            copied_blocks: list[tuple[list[str], np.ndarray]] = []
+            for keys, block in blocks:
+                if len(keys) >= block.shape[0]:
+                    # 已写满的只读分片矩阵直接复用，不复制向量数据也不破坏只读属性
+                    copied_blocks.append((list(keys), block))
+                else:
+                    copied_blocks.append((list(keys), block.copy()))
+            clone._shards[skey] = copied_blocks
+        clone._zero_keys = set(self._zero_keys)
+        clone._positions = dict(self._positions)
+        clone._pending_keys = list(self._pending_keys)
+        clone._rebound_keys = set(self._rebound_keys)
+        clone._neighbors = {k: dict(v) for k, v in self._neighbors.items()}
+        clone._incoming = {k: set(v) for k, v in self._incoming.items()}
+        clone._neighbor_params = self._neighbor_params
+        clone.recompute_count = int(self.recompute_count)
+        clone.matrix_row_count = int(self.matrix_row_count)
+        clone.matrix_build_count = int(self.matrix_build_count)
+        clone.similarity_product_count = int(self.similarity_product_count)
+        clone.query_product_count = int(self.query_product_count)
+        clone.last_rebound_count = int(self.last_rebound_count)
+        return clone
 
     @property
     def size(self) -> int:

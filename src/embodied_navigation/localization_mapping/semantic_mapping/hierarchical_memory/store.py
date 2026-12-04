@@ -512,7 +512,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 meta.embedding = _normalize_embedding(avg_emb)
             else:
                 meta.embedding = new_emb
-        return best_match, "fused"
+        return best_match, ("fused" if allow_evidence_write else "blocked_low_trust")
 
     @staticmethod
     def _is_object_refuted_for_query(

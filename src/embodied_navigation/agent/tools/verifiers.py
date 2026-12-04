@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
+
 from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
+from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.observation_views import (
+    SURROUND_VIEW_SPECS,
     measure_detection_foreground_depth_m,
 )
+from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
 )
@@ -260,15 +266,69 @@ class ObjectNavFinishVerifier:
                         depth_m = obs.get("depth_sensor")
                 cur_obs = (
                     self.daemon.causal_ledger.get_observation(kf_id)
-                    if (kf_id is not None and hasattr(self.daemon, "causal_ledger") and self.daemon.causal_ledger is not None)
+                    if (
+                        kf_id is not None
+                        and hasattr(self.daemon, "causal_ledger")
+                        and self.daemon.causal_ledger is not None
+                    )
                     else None
                 )
                 obs_meta = cur_obs.metadata if cur_obs is not None else {}
+                meas_K: Any = obs_meta.get("K")
+                meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
+                if (
+                    sim is not None
+                    and hasattr(self.daemon, "_resolve_view_pose_mem")
+                    and hasattr(self.daemon, "_build_camera_K")
+                    and isinstance(depth_m, np.ndarray)
+                    and depth_m.ndim >= 2
+                    and depth_m.size > 0
+                ):
+                    sensor_poses = capture_sensor_poses(sim)
+                    _, _, _, live_T_wb, live_T_bc, live_has_sp = self.daemon._resolve_view_pose_mem(
+                        SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
+                    )
+                    live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                    aligned_live = False
+                    if (
+                        cur_obs is not None
+                        and "K" in obs_meta
+                        and "T_body_cam_optical" in obs_meta
+                        and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])
+                        and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])
+                    ):
+                        kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
+                        aligned_live = bool(
+                            kf_pose is not None
+                            and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
+                            and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                            and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                        )
+                    if aligned_live:
+                        meas_K = live_K
+                        meas_T_bc = live_T_bc
+                    elif (
+                        cur_obs is not None
+                        and cur_obs.depth_16bit_png_ref
+                        and Path(cur_obs.depth_16bit_png_ref).is_file()
+                        and "K" in obs_meta
+                        and "T_body_cam_optical" in obs_meta
+                    ):
+                        # 若关键帧与实时深度帧位姿或标定不一致，回读该关键帧自身冻结深度图以杜绝跨帧混用
+                        depth_m = load_depth_16bit_png(
+                            Path(cur_obs.depth_16bit_png_ref),
+                            scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
+                        )
+                        meas_K = obs_meta["K"]
+                        meas_T_bc = obs_meta["T_body_cam_optical"]
+                    else:
+                        meas_K = live_K
+                        meas_T_bc = live_T_bc
                 measured_surface_m = measure_detection_foreground_depth_m(
                     depth_m,
                     surface_det,
-                    K=obs_meta.get("K"),
-                    T_body_cam_optical=obs_meta.get("T_body_cam_optical"),
+                    K=meas_K,
+                    T_body_cam_optical=meas_T_bc,
                 )
                 bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
                 grid = getattr(self.daemon, "occ_grid", None)
