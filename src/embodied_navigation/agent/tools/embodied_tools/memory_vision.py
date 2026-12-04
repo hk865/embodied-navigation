@@ -80,7 +80,15 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             max_l3_images=2,
         )
     )
-    def_hits, def_rgbs = daemon.deferred_scan_keyframes(q, c2f["top_keyframes"], max_kfs=2)
+    scan_kwargs: dict[str, object] = {"max_kfs": 2}
+    if c2f.get("as_of_ns") is not None or c2f.get("pose_revision") is not None:
+        scan_kwargs["as_of_ns"] = c2f.get("as_of_ns")
+        scan_kwargs["pose_revision"] = c2f.get("pose_revision")
+    def_hits, def_rgbs = daemon.deferred_scan_keyframes(
+        q,
+        c2f["top_keyframes"],
+        **scan_kwargs,  # type: ignore[arg-type]
+    )
     safe_objs = [{k: v for k, v in o.items() if k != "rgb_path"} for o in c2f["top_objects"]]
     safe_kfs = [{k: v for k, v in kf.items() if k != "rgb_path"} for kf in c2f["top_keyframes"]]
     imgs: list[ImageAttachment] = []
@@ -107,7 +115,6 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                 imgs.append(ImageAttachment(resolved, f"recalled L3 frame ({resolved.stem})"))
     payload: dict[str, object] = {
         "query": q,
-        "memory_backend": c2f.get("memory_backend", getattr(daemon, "memory_backend", "legacy")),
         "map_revision": c2f["map_revision"],
         "map_digest": build_compact_map_digest(daemon, target_label),
         "top1_prob": c2f["top1_prob"],
@@ -121,19 +128,6 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         "zone_coverage": daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"],
         "candidates": daemon.current_candidates(target_label),
     }
-    if c2f.get("memory_backend") == "tree_graph":
-        for diag_key in (
-            "pose_revision",
-            "as_of_ns",
-            "tree_fallback_triggered",
-            "matched_branch_ids",
-            "pruned_leaf_count",
-            "global_leaf_count",
-            "appearance_recompute_count",
-            "odometry_edge_recompute_count",
-        ):
-            if diag_key in c2f:
-                payload[diag_key] = c2f[diag_key]
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -287,6 +281,15 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         evidence_frame="habitat_world",
         evidence_stamp_s=float(seq),
     )
+    if hasattr(daemon, "record_landmark_to_causal_ledger"):
+        daemon.record_landmark_to_causal_ledger(
+            node.object_id,
+            keyframe_id=daemon.current_kf_id,
+            label=node.label,
+            local_xyz=[lx, ly, 0.0],
+            extent_xyz=ext_xyz,
+            confidence=0.8,
+        )
     return ToolResult(
         call_id=call.call_id,
         name=call.name,

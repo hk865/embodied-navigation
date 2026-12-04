@@ -955,7 +955,11 @@ def select_episodes_from_manifest(
     return selected
 
 
-def _build_episode_subtask_specs(ep: OfficialEpisodeSpec) -> list[HabitatSubtaskSpec]:
+def _build_episode_subtask_specs(
+    ep: OfficialEpisodeSpec, *, max_steps: int | None = 120
+) -> list[HabitatSubtaskSpec]:
+    """将官方 episode 子任务转换为执行器所需的有限步预算任务规格。"""
+    step_limit = max(1, int(max_steps)) if max_steps is not None else None
     return [
         HabitatSubtaskSpec(
             subtask_id=st.subtask_id,
@@ -963,6 +967,7 @@ def _build_episode_subtask_specs(ep: OfficialEpisodeSpec) -> list[HabitatSubtask
             instruction=st.instruction,
             stop_radius_m=st.stop_radius_m,
             max_primitive_steps=st.max_primitive_steps,
+            max_steps=step_limit,
         )
         for st in ep.subtasks
     ]
@@ -1309,6 +1314,8 @@ def run_official_benchmark(
     memory_backend: str = "legacy",
     ingest_views: str = "front",
     surround_mode: str | None = None,
+    strict_ingest_parity: bool = True,
+    max_subtask_turns: int | None = 120,
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
     approach_profile: str = "standard",
@@ -1320,14 +1327,48 @@ def run_official_benchmark(
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """按场景分组以 5 路并发运行官方 episodes，支持原子写盘、消融开关与断点续跑。"""
+    """按场景分组以 5 路并发运行官方 episodes，支持严格消融校验、防跨臂覆写与断点续跑。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
     mem_backend = normalize_memory_backend(memory_backend)
     ing_views, resolved_surround_mode = resolve_ingest_and_surround_modes(
-        ingest_views, surround_mode
+        ingest_views, surround_mode, strict_match=bool(strict_ingest_parity)
     )
+    eff_max_turns = max(1, int(max_subtask_turns)) if max_subtask_turns is not None else None
     bench = normalize_benchmark_name(benchmark)
+
+    if episodes_manifest is not None and str(episodes_manifest).strip():
+        mpath = Path(episodes_manifest)
+        if not mpath.is_file():
+            raise FileNotFoundError(f"episodes_manifest does not exist: {mpath}")
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mrows = mdata.get("episodes") if isinstance(mdata, Mapping) else None
+        if not isinstance(mrows, list):
+            raise ValueError(f"Invalid episodes_manifest format: {mpath}")
+        if len(episodes) != len(mrows):
+            raise ValueError(
+                f"episodes length ({len(episodes)}) does not match episodes_manifest ({len(mrows)})"
+            )
+        for idx, (ep_item, mrow) in enumerate(zip(episodes, mrows)):
+            if not isinstance(mrow, Mapping):
+                raise ValueError(f"Invalid episodes_manifest entry at index {idx}: {mrow!r}")
+            row_bench = normalize_benchmark_name(str(mrow.get("benchmark") or bench))
+            row_ep = str(mrow.get("episode_id") or "")
+            row_scene = str(mrow.get("scene_id") or "")
+            row_code = str(mrow.get("scene_code") or "")
+            row_sha = str(mrow.get("episode_sha256") or "")
+            if (
+                row_bench != ep_item.benchmark
+                or row_ep != ep_item.episode_id
+                or (row_scene and row_scene != ep_item.scene_id)
+                or (row_code and row_code != ep_item.scene_code)
+                or (row_sha and row_sha != _episode_sha256(ep_item))
+            ):
+                raise ValueError(
+                    f"Episode at slot {idx} does not match episodes_manifest fingerprint: "
+                    f"got ({ep_item.benchmark}, {ep_item.scene_id}, {ep_item.episode_id})"
+                )
+
     if goat_object_category_pool and bench == "goat":
         expanded = []
         for ep in episodes:
@@ -1343,12 +1384,57 @@ def run_official_benchmark(
         episodes = expanded
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    arm_signature = {
+        "benchmark": bench,
+        "memory_backend": mem_backend,
+        "ingest_views": ing_views,
+        "surround_mode": resolved_surround_mode,
+    }
+    for check_name in ("summary.json", "manifest.json"):
+        check_path = out_root / check_name
+        if not check_path.is_file():
+            continue
+        try:
+            existing_doc = json.loads(check_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(existing_doc, Mapping):
+            continue
+        existing_arm = existing_doc.get("arm_signature")
+        if isinstance(existing_arm, Mapping):
+            if any(
+                existing_arm.get(k) is not None and existing_arm.get(k) != v
+                for k, v in arm_signature.items()
+            ):
+                raise ValueError(
+                    f"Refusing cross-arm overwrite in {out_root}: "
+                    f"existing={dict(existing_arm)} current={arm_signature}"
+                )
+        elif check_name == "summary.json":
+            prev_fields = {
+                k: existing_doc.get(k)
+                for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
+                if existing_doc.get(k) is not None
+            }
+            if any(prev_fields.get(k) != arm_signature[k] for k in prev_fields):
+                raise ValueError(
+                    f"Refusing cross-arm overwrite in {out_root}: "
+                    f"existing={prev_fields} current={arm_signature}"
+                )
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     if not episodes:
-        atomic_write_json(out_root / "manifest.json", {"planned_subtasks": []})
+        atomic_write_json(
+            out_root / "manifest.json",
+            {"arm_signature": arm_signature, "planned_subtasks": []},
+        )
         empty = summarize_official_benchmark_records(
             [], benchmark=bench, total_target_episodes=0, parity_profile=profile.name,
         )
+        empty["arm_signature"] = arm_signature
+        empty["memory_backend"] = mem_backend
+        empty["ingest_views"] = ing_views
+        empty["surround_mode"] = resolved_surround_mode
+        empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
         return empty
 
@@ -1422,6 +1508,8 @@ def run_official_benchmark(
             "memory_backend": mem_backend,
             "ingest_views": ing_views,
             "surround_mode": resolved_surround_mode,
+            "strict_ingest_parity": bool(strict_ingest_parity),
+            "max_subtask_turns": eff_max_turns,
             "map_feed_mode": map_feed_mode,
             "enable_pixel_goal": enable_pixel_goal,
             "turn_angle_deg": turn_angle_deg,
@@ -1474,7 +1562,10 @@ def run_official_benchmark(
         for slot_idx, (ep, eff_ep_id, art_path, occ, slot_cfg) in enumerate(ep_slots)
         for st in ep.subtasks
     ]
-    atomic_write_json(out_root / "manifest.json", {"planned_subtasks": manifest})
+    atomic_write_json(
+        out_root / "manifest.json",
+        {"arm_signature": arm_signature, "planned_subtasks": manifest},
+    )
 
     records_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     grouped_pending: dict[
@@ -1572,9 +1663,12 @@ def run_official_benchmark(
         summary["pre_stop_sensor_gate"] = bool(pre_stop_sensor_gate)
         summary["max_pre_stop_rejects"] = max(0, int(max_pre_stop_rejects))
         summary["reset_occupancy_per_subtask"] = reset_occupancy_per_subtask
+        summary["arm_signature"] = arm_signature
         summary["memory_backend"] = mem_backend
         summary["ingest_views"] = ing_views
         summary["surround_mode"] = resolved_surround_mode
+        summary["strict_ingest_parity"] = bool(strict_ingest_parity)
+        summary["max_subtask_turns"] = eff_max_turns
         summary["episodes_manifest"] = (str(episodes_manifest) if episodes_manifest else None)
         summary["goat_object_category_pool"] = all(ep.goat_object_category_pool for ep in episodes) if episodes else False
         summary["turn_angle_deg"] = round(float(turn_angle_deg), 3)
@@ -1694,7 +1788,7 @@ def run_official_benchmark(
                     worker_vision=worker_vision,
                     ep_seed=ep_seed,
                 )
-                subtasks = _build_episode_subtask_specs(ep)
+                subtasks = _build_episode_subtask_specs(ep, max_steps=eff_max_turns)
                 priv_gt = official_subtask_to_private_gt(ep.subtasks)
                 private_ref_poses = {
                     st.subtask_id: (

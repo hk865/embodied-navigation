@@ -383,6 +383,11 @@ class ObjectEvidenceMeta:
     last_verified_label: str = ""
     last_verified_world_xyz: tuple[float, float, float] | None = None
     keyframe_local_obs: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    # 按观测关键帧 ID 记录已验证标签与世界坐标，避免多视角融合覆盖前视 STOP 锚点
+    keyframe_verified_obs: dict[str, tuple[str, tuple[float, float, float]]] = field(
+        default_factory=dict
+    )
+    instance_version: int = 1
     epistemic_status: str = "tentative"
     refuted_labels: tuple[str, ...] = ()
     label_scores: dict[str, float] = field(default_factory=dict)
@@ -422,6 +427,13 @@ class ObjectEvidenceMeta:
             out["keyframe_local_obs"] = {
                 kid: [round(v, 4) for v in xyz] for kid, xyz in self.keyframe_local_obs.items()
             }
+        if self.keyframe_verified_obs:
+            out["keyframe_verified_obs"] = {
+                kid: {"label": lbl, "world_xyz": [round(v, 4) for v in xyz]}
+                for kid, (lbl, xyz) in self.keyframe_verified_obs.items()
+            }
+        if int(self.instance_version) != 1:
+            out["instance_version"] = int(self.instance_version)
         if self.epistemic_status != "tentative":
             out["epistemic_status"] = self.epistemic_status
         if self.refuted_labels:
@@ -454,6 +466,20 @@ class ObjectEvidenceMeta:
                     kf_obs[str(kid)] = _finite_xyz(xyz, "keyframe_local_obs")
                 except ValueError:
                     continue
+        raw_kf_ver = data.get("keyframe_verified_obs") or {}
+        kf_ver: dict[str, tuple[str, tuple[float, float, float]]] = {}
+        if isinstance(raw_kf_ver, dict):
+            for kid, entry in raw_kf_ver.items():
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    lbl = str(entry.get("label", "")).strip()
+                    xyz = _finite_xyz(entry.get("world_xyz", ()), "keyframe_verified_obs")
+                    if lbl:
+                        kf_ver[str(kid)] = (lbl, xyz)
+                except ValueError:
+                    continue
+        inst_ver = max(1, int(data.get("instance_version", 1)))
         stamp_raw = data.get("evidence_stamp_s")
         raw_attrs = data.get("attributes") or ()
         attrs = tuple(str(a).strip() for a in raw_attrs if str(a).strip())
@@ -493,6 +519,8 @@ class ObjectEvidenceMeta:
             last_verified_label=str(data.get("last_verified_label", "")).strip(),
             last_verified_world_xyz=last_ver_xyz,
             keyframe_local_obs=kf_obs,
+            keyframe_verified_obs=kf_ver,
+            instance_version=inst_ver,
             epistemic_status=ep_status,
             refuted_labels=refuted,
             label_scores=lscores,

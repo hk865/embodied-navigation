@@ -731,6 +731,7 @@ class TreeGraphRetriever:
         max_hops: int = 2,
         top_k: int = 10,
         emit_deltas: bool = False,
+        action_epoch: int = 0,
     ) -> RetrievalResult:
         """执行树剪枝 -> 精确 O(Nd) + 体素召回 -> h 跳扩散 -> 重排序全流程。"""
         t0 = time.perf_counter()
@@ -980,6 +981,7 @@ class TreeGraphRetriever:
                         confidence=min(1.0, max(0.0, cand.score)),
                         reason="retrieval_hit",
                         world_xyz=cand.world_xyz,
+                        action_epoch=int(action_epoch),
                     )
                 )
 

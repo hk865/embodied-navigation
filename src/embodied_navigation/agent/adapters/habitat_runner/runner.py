@@ -46,6 +46,7 @@ from embodied_navigation.agent.tools import (
     normalize_surround_mode,
     render_map_attachments,
     render_surround_images,
+    resolve_ingest_and_surround_modes,
     update_surround_occupancy,
 )
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
@@ -90,7 +91,8 @@ class HabitatAgentRunner:
         enable_vlm_region_summary: bool = True,
         memory_backend: str = "legacy",
         ingest_views: str = "front",
-        surround_mode: str = "none",
+        surround_mode: str | None = "none",
+        strict_ingest_parity: bool = False,
         map_feed_mode: str = "global_only",
         enable_pixel_goal: bool = True,
         approach_profile: str = "standard",
@@ -122,8 +124,12 @@ class HabitatAgentRunner:
         self.image_jpeg_quality = int(image_jpeg_quality)
         self.enable_vlm_region_summary = bool(enable_vlm_region_summary)
         self.memory_backend = normalize_memory_backend(memory_backend)
-        self.ingest_views = normalize_ingest_views(ingest_views)
-        self.surround_mode = normalize_surround_mode(surround_mode)
+        self.ingest_views, self.surround_mode = resolve_ingest_and_surround_modes(
+            ingest_views,
+            surround_mode,
+            strict_match=bool(strict_ingest_parity),
+        )
+        self.strict_ingest_parity = bool(strict_ingest_parity)
         self.map_feed_mode = normalize_map_feed_mode(map_feed_mode)
         self.enable_pixel_goal = bool(enable_pixel_goal)
         self.approach_profile = normalize_approach_profile(approach_profile)
@@ -813,6 +819,17 @@ class HabitatAgentRunner:
                     fc.to_safe_dict() for fc in getattr(self.chat_client, "fallback_configs", ())
                 ],
                 "vlm_region_summary_route_policy": "primary_route_only",
+                "vlm_region_summary_metrics": (
+                    reg_summarizer.metrics_dict()
+                    if reg_summarizer is not None and hasattr(reg_summarizer, "metrics_dict")
+                    else {
+                        "calls": 0,
+                        "max_calls": 0,
+                        "skipped_budget": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                    }
+                ),
                 "subtasks_count": len(subtask_reports),
                 "valid_subtasks_count": len(valid_reports),
                 "invalid_subtasks_count": len(subtask_reports) - len(valid_reports),

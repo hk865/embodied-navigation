@@ -76,6 +76,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vision-fuse-threshold", type=float, default=0.35)
     parser.add_argument("--stop-radius-m", type=float, default=1.0)
     parser.add_argument("--max-primitive-steps", type=int, default=500)
+    parser.add_argument("--max-subtask-turns", type=int, default=120)
     parser.add_argument("--concurrent-workers", type=int, default=5)
     parser.add_argument("--scenes", nargs="*", default=[])
     parser.add_argument("--max-episodes", type=int, default=0)
@@ -207,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
         memory_backend=str(args.memory_backend),
         ingest_views=ingest_views,
         surround_mode=surround_mode,
+        strict_ingest_parity=True,
+        max_subtask_turns=int(args.max_subtask_turns),
         episodes_manifest=(args.episodes_manifest or None),
         map_feed_mode=str(args.map_feed_mode),
         enable_pixel_goal=not bool(args.no_pixel_goal),

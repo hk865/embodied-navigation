@@ -726,10 +726,10 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         self.assertGreaterEqual(t_en, 180.0)
 
     def test_agent_layer_unidirectional_dependency_guard(self) -> None:
-        """Enforce top-level agent/ boundary including package aliases and relative imports."""
+        """强制校验 agent/ 顶层单向依赖边界（兼容包别名、相对导入与 __init__.py 包语义）。"""
         import ast
 
-        def _extract_targets(tree: ast.AST, file_mod_parts: tuple[str, ...]) -> list[str]:
+        def _extract_targets(tree: ast.AST, file_pkg_parts: tuple[str, ...]) -> list[str]:
             targets: list[str] = []
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -737,7 +737,12 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                         targets.append(alias.name)
                 elif isinstance(node, ast.ImportFrom):
                     if node.level > 0:
-                        base_parts = file_mod_parts[: max(0, len(file_mod_parts) - node.level)]
+                        pop = node.level - 1
+                        base_parts = (
+                            file_pkg_parts[: len(file_pkg_parts) - pop]
+                            if pop <= len(file_pkg_parts)
+                            else ()
+                        )
                         base = ".".join(base_parts)
                         mod = f"{base}.{node.module}" if (base and node.module) else (node.module or base)
                     else:
@@ -749,15 +754,22 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                             targets.append(f"{mod}.{alias.name}" if mod else alias.name)
             return targets
 
-        # Self-test: verify package-alias and relative imports are detected
+        # 自检：验证包别名、普通模块相对导入与 __init__.py 包内相对导入均可正确解析
         sample_alias = _extract_targets(
-            ast.parse("from embodied_navigation import agent"), ("embodied_navigation", "planning", "x")
+            ast.parse("from embodied_navigation import agent"), ("embodied_navigation", "planning")
         )
         self.assertIn("embodied_navigation.agent", sample_alias)
         sample_rel = _extract_targets(
-            ast.parse("from ..agent import runtime"), ("embodied_navigation", "planning", "x")
+            ast.parse("from ..agent import runtime"), ("embodied_navigation", "planning")
         )
         self.assertIn("embodied_navigation.agent.runtime", sample_rel)
+        # 模拟 planning/__init__.py（其 __package__ 为 ("embodied_navigation", "planning")）执行 from .sub import x 与 from ..agent import y
+        sample_init_rel = _extract_targets(
+            ast.parse("from .sub import x\nfrom ..agent import runtime"),
+            ("embodied_navigation", "planning"),
+        )
+        self.assertIn("embodied_navigation.planning.sub", sample_init_rel)
+        self.assertIn("embodied_navigation.agent.runtime", sample_init_rel)
 
         pkg_root = Path(__file__).resolve().parents[2] / "src" / "embodied_navigation"
         lower_layers = (
@@ -778,17 +790,16 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             for py in sorted(ldir.rglob("*.py")):
                 rel = py.relative_to(pkg_root)
                 mod_parts = ("embodied_navigation", *rel.with_suffix("").parts)
-                if mod_parts[-1] == "__init__":
-                    mod_parts = mod_parts[:-1]
+                pkg_parts = mod_parts[:-1]
                 tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-                for tgt in _extract_targets(tree, mod_parts):
+                for tgt in _extract_targets(tree, pkg_parts):
                     if tgt == "embodied_navigation.agent" or tgt.startswith(
                         ("embodied_navigation.agent.", "embodied_navigation.agent_runtime")
                     ):
                         lower_violations.append(f"{rel} -> {tgt}")
         self.assertEqual(lower_violations, [], f"Lower layers imported agent/: {lower_violations}")
 
-        # Also enforce pure agent/runtime/ never imports lower domain/visualization layers
+        # 同时强制约束纯 agent/runtime/ 不得逆向导入底层领域或可视化模块
         rt_dir = pkg_root / "agent" / "runtime"
         rt_violations: list[str] = []
         forbidden_rt = (
@@ -803,10 +814,9 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         for py in sorted(rt_dir.rglob("*.py")):
             rel = py.relative_to(pkg_root)
             mod_parts = ("embodied_navigation", *rel.with_suffix("").parts)
-            if mod_parts[-1] == "__init__":
-                mod_parts = mod_parts[:-1]
+            pkg_parts = mod_parts[:-1]
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-            for tgt in _extract_targets(tree, mod_parts):
+            for tgt in _extract_targets(tree, pkg_parts):
                 if tgt == forbidden_rt or tgt.startswith(forbidden_rt):
                     rt_violations.append(f"{rel} -> {tgt}")
         self.assertEqual(rt_violations, [], f"agent/runtime/ leaked domain imports: {rt_violations}")

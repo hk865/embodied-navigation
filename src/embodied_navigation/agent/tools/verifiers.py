@@ -209,7 +209,16 @@ class ObjectNavFinishVerifier:
                     return self._finalize_gate_result(res)
 
         # 当启用精确像素掩码后端（SAM 3）时，要求当前关键帧具备视觉掩码共识，
-        # 以免无根据的 VLM 臆测或楼梯扶手误检幻觉通过停止校验。
+        # 以免无根据的 VLM 臆测或楼梯扶手误检幻觉通过停止校验；若无当前前视关键帧则直接拒绝。
+        if self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3" and kf_id is None:
+            res = FinishCheckResult(
+                allowed=False,
+                reason="missing_current_keyframe",
+                metadata={
+                    "hint": "STOP rejected: no active front keyframe observation is anchored yet."
+                },
+            )
+            return self._finalize_gate_result(res)
         excluded: tuple[str, ...] = (
             ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled")
             if (self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3")

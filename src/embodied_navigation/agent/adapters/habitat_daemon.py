@@ -19,7 +19,7 @@ from embodied_navigation.agent.tools.observation_views import (
     normalize_ingest_views,
     normalize_memory_backend,
 )
-from embodied_navigation.common.geometry import wrap_angle
+from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
 from embodied_navigation.localization_mapping.semantic_mapping import (
     ROOM_PROTOTYPE_PROMPTS,
     CausalMemoryLedger,
@@ -36,6 +36,9 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     extract_rgbd_surface_voxels,
     load_depth_16bit_png,
     save_depth_16bit_png,
+)
+from embodied_navigation.localization_mapping.semantic_mapping.core import (
+    validate_rigid_pose,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
@@ -138,6 +141,8 @@ class HabitatWorldDaemon:
         )
         self._hybrid_dirty: bool = False
         self._retriever_dirty: bool = False
+        self._ledger_mutation_gen: int = 0
+        self._synced_live_state: tuple[int, int, int] | None = None
         self.depth_scale_m_per_unit: float = 0.001
         self.feature_model_ver: str = (
             str(self.vision_health.get("embed_model", "")).strip()
@@ -254,6 +259,8 @@ class HabitatWorldDaemon:
             )
             self._hybrid_dirty = False
             self._retriever_dirty = False
+            self._ledger_mutation_gen = 0
+            self._synced_live_state = None
             self.total_tree_queries = 0
             self.total_tree_fallbacks = 0
             self.keyframe_depth_paths.clear()
@@ -310,24 +317,65 @@ class HabitatWorldDaemon:
         robot_mem: Sequence[float],
         yaw_rad: float,
         sensor_poses: Mapping[str, Any] | None,
-    ) -> tuple[tuple[float, float, float], float, float, np.ndarray]:
-        """将单个相机槽位的外参（Habitat Y-up）精确变换到 Z-up 记忆坐标系 ``(x, -z, y)``。"""
+    ) -> tuple[
+        tuple[float, float, float],
+        float,
+        float,
+        np.ndarray,
+        np.ndarray,
+        bool,
+    ]:
+        """将单个相机槽位外参（Habitat Y-up 6-DoF）精确变换到 Z-up 记忆坐标系 ``(x, -z, y)`` 与针孔光学外参。"""
         base_z = float(robot_mem[2])
         cam_h = float(self.occ_grid.camera_height_m)
         sp_pose = (sensor_poses or {}).get(view_spec.depth_uuid)
+        has_sensor_pose = False
+        T_body_cam_optical: np.ndarray | None = None
         if sp_pose is not None and len(sp_pose) >= 2:
-            pos_hab, quat_wxyz = sp_pose[0], sp_pose[1]
-            pos_mem = hab_to_mem(pos_hab)
-            view_yaw = float(hab_quat_to_mem_yaw(quat_wxyz))
-            dz = float(pos_mem[2]) - base_z
-            if math.isfinite(dz) and dz > 0.05:
-                cam_h = dz
-            view_xyz = (float(pos_mem[0]), float(pos_mem[1]), base_z)
-        else:
+            pos_hab = np.asarray(sp_pose[0], dtype=np.float64).reshape(3)
+            quat_arr = np.asarray(sp_pose[1], dtype=np.float64).reshape(4)
+            q_norm = float(np.linalg.norm(quat_arr))
+            if np.all(np.isfinite(pos_hab)) and np.all(np.isfinite(quat_arr)) and q_norm > 1e-9:
+                quat_wxyz = quat_arr / q_norm
+                pos_mem = hab_to_mem(pos_hab)
+                view_yaw = float(hab_quat_to_mem_yaw(quat_wxyz))
+                dz = float(pos_mem[2]) - base_z
+                if math.isfinite(dz) and dz > 0.05:
+                    cam_h = dz
+                view_xyz = (float(pos_mem[0]), float(pos_mem[1]), base_z)
+                T_world_view = _pose_matrix_zup(view_xyz, view_yaw)
+                # Habitat 世界向 Z-up 记忆世界转换矩阵（行列式为 +1）：(x_h, -z_h, y_h)
+                M_hab_to_mem = np.array(
+                    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+                    dtype=np.float64,
+                )
+                R_hab = quaternion_matrix(
+                    float(quat_wxyz[0]),
+                    float(quat_wxyz[1]),
+                    float(quat_wxyz[2]),
+                    float(quat_wxyz[3]),
+                )
+                # Habitat 相机局部轴为右/上/后，标准针孔光学轴为右/下/前，右乘 diag(1, -1, -1)
+                R_opt_world = M_hab_to_mem @ R_hab @ np.diag([1.0, -1.0, -1.0])
+                T_world_cam_opt = np.eye(4, dtype=np.float64)
+                T_world_cam_opt[:3, :3] = R_opt_world
+                T_world_cam_opt[:3, 3] = np.asarray(pos_mem, dtype=np.float64)
+                T_body_cam_optical = validate_rigid_pose(np.linalg.inv(T_world_view) @ T_world_cam_opt)
+                has_sensor_pose = True
+        if not has_sensor_pose:
             view_yaw = float(wrap_angle(float(yaw_rad) + math.radians(view_spec.yaw_offset_deg)))
             view_xyz = (float(robot_mem[0]), float(robot_mem[1]), base_z)
-        T_world_view = _pose_matrix_zup(view_xyz, view_yaw)
-        return view_xyz, view_yaw, cam_h, T_world_view
+            T_world_view = _pose_matrix_zup(view_xyz, view_yaw)
+            T_body_cam_optical = np.array(
+                [
+                    [0.0, 0.0, 1.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, cam_h],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+        return view_xyz, view_yaw, cam_h, T_world_view, T_body_cam_optical, has_sensor_pose
 
     @staticmethod
     def _median_valid_depth(depth_m: np.ndarray) -> float:
@@ -346,8 +394,11 @@ class HabitatWorldDaemon:
         kf_seq: int,
         *,
         min_score: float,
+        T_body_cam_optical: np.ndarray | None = None,
+        cam_height_m: float | None = None,
     ) -> int:
         fused = 0
+        eff_h = float(cam_height_m if cam_height_m is not None else self.occ_grid.camera_height_m)
         for gd in detections:
             if gd.abstain:
                 continue
@@ -357,10 +408,17 @@ class HabitatWorldDaemon:
                 and gd.valid_pixels >= 30
                 and gd.surface_distance_m <= 8.0
             ):
+                if T_body_cam_optical is not None:
+                    lx, ly, lz = (float(v) for v in gd.local_xyz)
+                    opt_vec = np.array([-ly, eff_h - lz, lx, 1.0], dtype=np.float64)
+                    body_vec = np.asarray(T_body_cam_optical, dtype=np.float64) @ opt_vec
+                    local_xyz = (float(body_vec[0]), float(body_vec[1]), float(body_vec[2]))
+                else:
+                    local_xyz = tuple(float(v) for v in gd.local_xyz)
                 node, _ = self.memory.add_or_fuse_object(
                     label=gd.label,
                     keyframe_id=kf_id,
-                    local_xyz=list(gd.local_xyz),
+                    local_xyz=list(local_xyz),
                     local_extent_xyz=gd.extent_xyz_m,
                     confidence=gd.score,
                     producer=f"{gd.backend}_depth_grounded",
@@ -369,10 +427,15 @@ class HabitatWorldDaemon:
                     evidence_stamp_s=float(kf_seq),
                     embedding=gd.embedding,
                 )
-                if len(gd.candidate_scores) > 1:
-                    meta = self.memory._object_meta.get(node.object_id)
-                    if meta is not None:
-                        meta.label_scores = dict(gd.candidate_scores)
+                meta = self.memory._object_meta.get(node.object_id)
+                if meta is not None and (
+                    meta.stale or self.memory._is_object_refuted_for_query(node, meta, gd.label)
+                ):
+                    # 已被显式否定或淘汰的标签不再向因果账本追加正观测，也不计入新融合命中
+                    continue
+                if len(gd.candidate_scores) > 1 and meta is not None:
+                    meta.label_scores = dict(gd.candidate_scores)
+                inst_ver = max(1, int(meta.instance_version)) if meta is not None else 1
                 obs_rec = self.causal_ledger.get_observation(kf_id)
                 if obs_rec is not None:
                     self._link_seq += 1
@@ -387,7 +450,7 @@ class HabitatWorldDaemon:
                                 gd.embedding,
                                 produced_ns=learned_ns,
                                 crop_id=f"det_{self._link_seq:05d}",
-                                source_label=gd.label,
+                                source_label=node.label,
                             )
                         except ValueError:
                             app_key = None
@@ -399,19 +462,60 @@ class HabitatWorldDaemon:
                             frame_id=obs_rec.frame_id,
                             timestamp_ns=obs_rec.timestamp_ns,
                             learned_ns=learned_ns,
-                            local_center_xyz=tuple(float(v) for v in gd.local_xyz),
+                            local_center_xyz=local_xyz,
                             local_extent_xyz=tuple(float(v) for v in gd.extent_xyz_m),
-                            label=gd.label,
+                            label=node.label,
                             confidence=float(gd.score),
                             feature_model_ver=self.feature_model_ver,
                             appearance_key=app_key,
                             action_epoch=self.action_epoch,
+                            instance_version=inst_ver,
                         )
                     )
+                    self._ledger_mutation_gen += 1
                     self._retriever_dirty = True
                 fused += 1
                 self.total_vision_fused += 1
         return fused
+
+    def record_landmark_to_causal_ledger(
+        self,
+        object_id: str,
+        *,
+        keyframe_id: str,
+        label: str,
+        local_xyz: Sequence[float],
+        extent_xyz: Sequence[float],
+        confidence: float = 0.8,
+    ) -> None:
+        """将 ``observe_landmark`` 锚定的物体同步写入因果账本，消除 B3/B4 与旧记忆分裂。"""
+        obs_rec = self.causal_ledger.get_observation(keyframe_id)
+        if obs_rec is None:
+            return
+        meta = self.memory._object_meta.get(object_id)
+        inst_ver = max(1, int(meta.instance_version)) if meta is not None else 1
+        self._link_seq += 1
+        learned_ns = self._next_event_ns(self.memory.allocate_step_seq())
+        self.causal_ledger.attach_instance_observation(
+            InstanceObservationLink(
+                link_id=f"link_{self._link_seq:06d}",
+                instance_id=object_id,
+                observation_id=keyframe_id,
+                frame_id=obs_rec.frame_id,
+                timestamp_ns=obs_rec.timestamp_ns,
+                learned_ns=learned_ns,
+                local_center_xyz=tuple(float(v) for v in local_xyz),
+                local_extent_xyz=tuple(float(v) for v in extent_xyz),
+                label=str(label).strip(),
+                confidence=float(confidence),
+                feature_model_ver=self.feature_model_ver,
+                appearance_key=None,
+                action_epoch=self.action_epoch,
+                instance_version=inst_ver,
+            )
+        )
+        self._ledger_mutation_gen += 1
+        self._retriever_dirty = True
 
     def sync_object_belief_to_causal_ledger(
         self,
@@ -421,7 +525,8 @@ class HabitatWorldDaemon:
         new_label: str | None = None,
         note: str = "",
     ) -> None:
-        """将 ``update_belief`` 的否定或更名结论同步到因果账本，保持树图检索一致。"""
+        """将 ``update_belief`` 的否定、改名或再确认结论同步到因果账本，保持双库与版本一致。"""
+        del note
         if self.memory_backend != "tree_graph":
             return
         prior_links = [
@@ -434,9 +539,18 @@ class HabitatWorldDaemon:
         anchor_obs = self.causal_ledger.get_observation(latest.observation_id)
         if anchor_obs is None:
             return
-        self._link_seq += 1
-        learned_ns = self._next_event_ns(self.memory.allocate_step_seq())
-        if status == "refuted":
+        meta = self.memory._object_meta.get(object_id)
+        obj = self.memory.graph.objects.get(object_id)
+        clean_new = str(new_label or "").strip()
+        meta_ver = (
+            max(1, int(meta.instance_version))
+            if meta is not None
+            else (latest.instance_version + (1 if clean_new else 0))
+        )
+        norm_status = str(status or "").strip().lower()
+        if norm_status == "refuted":
+            self._link_seq += 1
+            learned_close_ns = self._next_event_ns(self.memory.allocate_step_seq())
             self.causal_ledger.attach_instance_observation(
                 InstanceObservationLink(
                     link_id=f"link_{self._link_seq:06d}",
@@ -444,7 +558,7 @@ class HabitatWorldDaemon:
                     observation_id=anchor_obs.observation_id,
                     frame_id=anchor_obs.frame_id,
                     timestamp_ns=anchor_obs.timestamp_ns,
-                    learned_ns=learned_ns,
+                    learned_ns=learned_close_ns,
                     local_center_xyz=latest.local_center_xyz,
                     local_extent_xyz=latest.local_extent_xyz,
                     label=latest.label,
@@ -459,8 +573,48 @@ class HabitatWorldDaemon:
                     within_range=True,
                 )
             )
+            if clean_new:
+                target_ver = max(latest.instance_version + 1, meta_ver)
+                if meta is not None and meta.instance_version < target_ver:
+                    meta.instance_version = target_ver
+                self._link_seq += 1
+                learned_open_ns = self._next_event_ns(self.memory.allocate_step_seq())
+                self.causal_ledger.attach_instance_observation(
+                    InstanceObservationLink(
+                        link_id=f"link_{self._link_seq:06d}",
+                        instance_id=object_id,
+                        observation_id=anchor_obs.observation_id,
+                        frame_id=anchor_obs.frame_id,
+                        timestamp_ns=anchor_obs.timestamp_ns,
+                        learned_ns=learned_open_ns,
+                        local_center_xyz=latest.local_center_xyz,
+                        local_extent_xyz=latest.local_extent_xyz,
+                        label=clean_new,
+                        confidence=latest.confidence,
+                        feature_model_ver=latest.feature_model_ver,
+                        appearance_key=latest.appearance_key,
+                        action_epoch=self.action_epoch,
+                        existence_status="observed",
+                        instance_version=target_ver,
+                        in_fov=True,
+                        occluded=False,
+                        within_range=True,
+                    )
+                )
+            self._ledger_mutation_gen += 1
             self._retriever_dirty = True
-        elif status == "confirmed" and new_label:
+        elif norm_status in ("confirmed", "tentative") and (
+            clean_new or latest.existence_status == "identity_swapped"
+        ):
+            eff_lbl = clean_new or (obj.label if obj is not None else latest.label)
+            target_ver = max(
+                latest.instance_version + (1 if (clean_new or latest.existence_status == "identity_swapped") else 0),
+                meta_ver,
+            )
+            if meta is not None and meta.instance_version < target_ver:
+                meta.instance_version = target_ver
+            self._link_seq += 1
+            learned_ns = self._next_event_ns(self.memory.allocate_step_seq())
             self.causal_ledger.attach_instance_observation(
                 InstanceObservationLink(
                     link_id=f"link_{self._link_seq:06d}",
@@ -471,18 +625,19 @@ class HabitatWorldDaemon:
                     learned_ns=learned_ns,
                     local_center_xyz=latest.local_center_xyz,
                     local_extent_xyz=latest.local_extent_xyz,
-                    label=str(new_label).strip(),
+                    label=eff_lbl,
                     confidence=latest.confidence,
                     feature_model_ver=latest.feature_model_ver,
                     appearance_key=latest.appearance_key,
                     action_epoch=self.action_epoch,
                     existence_status="observed",
-                    instance_version=latest.instance_version + 1,
+                    instance_version=target_ver,
                     in_fov=True,
                     occluded=False,
                     within_range=True,
                 )
             )
+            self._ledger_mutation_gen += 1
             self._retriever_dirty = True
 
     def _refresh_recent_keyframe_clearances(self, max_recent: int = 8) -> None:
@@ -524,6 +679,8 @@ class HabitatWorldDaemon:
         view_name: str = "front",
         yaw_offset_deg: float = 0.0,
         cam_height_m: float | None = None,
+        T_body_cam_optical: np.ndarray | None = None,
+        has_sensor_pose: bool = False,
     ) -> tuple[str, Path]:
         """持久化 RGB 与 16 位深度 PNG，并在 causal_ledger 中绑定不可变观测记录。"""
         from PIL import Image
@@ -569,19 +726,36 @@ class HabitatWorldDaemon:
                 )
         T_submap_obs = np.linalg.inv(T_ws) @ T_world_body
         eff_cam_h = float(cam_height_m if cam_height_m is not None else self.occ_grid.camera_height_m)
+        w_px = int(depth_meta["width"])
+        h_px = int(depth_meta["height"])
+        fx_px = 0.5 * float(w_px)
+        cx_px = 0.5 * float(w_px - 1) if has_sensor_pose else 0.5 * float(w_px)
+        cy_px = 0.5 * float(h_px - 1) if has_sensor_pose else 0.5 * float(h_px)
+        eff_T_bc = (
+            np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
+            if T_body_cam_optical is not None
+            else np.array(
+                [
+                    [0.0, 0.0, 1.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, eff_cam_h],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+        )
         obs_metadata: dict[str, Any] = {
             "depth_encoding": depth_meta["encoding"],
-            "width": depth_meta["width"],
-            "height": depth_meta["height"],
+            "width": w_px,
+            "height": h_px,
             "valid_depth_pixels": depth_meta["valid_pixels"],
             "overflow_pixels": depth_meta["overflow_pixels"],
             "view_name": str(view_name),
             "yaw_offset_deg": float(yaw_offset_deg),
+            "sensor_pose_used": bool(has_sensor_pose),
             "camera_convention": "pinhole_optical",
-            "K": [[0.5 * depth.shape[1], 0, 0.5 * depth.shape[1]],
-                  [0, 0.5 * depth.shape[1], 0.5 * depth.shape[0]], [0, 0, 1]],
-            "T_body_cam_optical": [[0, 0, 1, 0], [-1, 0, 0, 0],
-                                   [0, -1, 0, eff_cam_h], [0, 0, 0, 1]],
+            "K": [[fx_px, 0.0, cx_px], [0.0, fx_px, cy_px], [0.0, 0.0, 1.0]],
+            "T_body_cam_optical": eff_T_bc.tolist(),
         }
         reg_meta = self.region_memory.regions.get(submap_id)
         if reg_meta is None and self.current_zone_id:
@@ -646,6 +820,7 @@ class HabitatWorldDaemon:
             self.current_depth_path = depth_path
             self._last_kf_xyz = np.asarray(robot_mem, dtype=np.float64).copy()
             self._last_kf_yaw = float(yaw_rad)
+        self._ledger_mutation_gen += 1
         self._hybrid_dirty = True
         self._retriever_dirty = True
         return kf_id, depth_path
@@ -662,20 +837,31 @@ class HabitatWorldDaemon:
             self.set_active_target(active_target)
         robot_mem, yaw_rad, _ = self.agent_pose()
         obs = self.sim.get_sensor_observations()
-        sensor_poses = capture_sensor_poses(self.sim) if self.ingest_views == "surround4" else {}
+        # 无论 front 还是 surround4 均采集传感器外参，保证占据栅格、体素、账本与像素工具口径一致
+        sensor_poses = capture_sensor_poses(self.sim)
         front_spec = SURROUND_VIEW_SPECS[0]
-        front_xyz, front_yaw, front_cam_h, T_world_body = self._resolve_view_pose_mem(
-            front_spec, robot_mem, yaw_rad, sensor_poses
+        front_xyz, front_yaw, front_cam_h, T_world_body, front_T_bc, front_has_sp = (
+            self._resolve_view_pose_mem(front_spec, robot_mem, yaw_rad, sensor_poses)
         )
         rgb = self._extract_rgb_uint8(obs.get(front_spec.color_uuid))
         if rgb is None:
             rgb = obs["color_sensor"][:, :, :3]
         depth = obs[front_spec.depth_uuid]
-        self.occ_grid.update(depth, front_xyz, front_yaw)
+        self.occ_grid.update(depth, front_xyz, front_yaw, camera_height_m=front_cam_h)
 
         # 若启用四向环视入库，同步融合右/后/左相机深度到占据栅格并预解析各视角外参
         aux_views: list[
-            tuple[SurroundViewSpec, np.ndarray, np.ndarray, tuple[float, float, float], float, float, np.ndarray]
+            tuple[
+                SurroundViewSpec,
+                np.ndarray,
+                np.ndarray,
+                tuple[float, float, float],
+                float,
+                float,
+                np.ndarray,
+                np.ndarray,
+                bool,
+            ]
         ] = []
         if self.ingest_views == "surround4":
             for vspec in SURROUND_VIEW_SPECS[1:]:
@@ -687,11 +873,13 @@ class HabitatWorldDaemon:
                     and v_depth.ndim >= 2
                     and v_depth.size > 0
                 ):
-                    v_xyz, v_yaw, v_cam_h, T_world_view = self._resolve_view_pose_mem(
-                        vspec, robot_mem, yaw_rad, sensor_poses
+                    v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp = (
+                        self._resolve_view_pose_mem(vspec, robot_mem, yaw_rad, sensor_poses)
                     )
-                    self.occ_grid.update(v_depth, v_xyz, v_yaw)
-                    aux_views.append((vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view))
+                    self.occ_grid.update(v_depth, v_xyz, v_yaw, camera_height_m=v_cam_h)
+                    aux_views.append(
+                        (vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp)
+                    )
 
         pos_arr = np.asarray(robot_mem, dtype=np.float64)
         med_depth = self._median_valid_depth(depth)
@@ -721,7 +909,7 @@ class HabitatWorldDaemon:
         recorded_obs_id: str | None = None
         recorded_depth_path: Path | None = None
         recorded_aux_views: list[
-            tuple[SurroundViewSpec, str, np.ndarray, np.ndarray, float]
+            tuple[SurroundViewSpec, str, np.ndarray, np.ndarray, float, np.ndarray]
         ] = []
         if promote or need_vision_anchor:
             submap_id = str(prev_zone or fallback_zone_id or "submap_0")
@@ -743,12 +931,14 @@ class HabitatWorldDaemon:
                 view_name=front_spec.name,
                 yaw_offset_deg=front_spec.yaw_offset_deg,
                 cam_height_m=front_cam_h,
+                T_body_cam_optical=front_T_bc,
+                has_sensor_pose=front_has_sp,
             )
             recorded_obs_id = kf_id
             recorded_depth_path = depth_path
             if promote:
                 promoted_kf_id = kf_id
-            for vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view in aux_views:
+            for vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp in aux_views:
                 v_vox_q = extract_rgbd_surface_voxels(
                     v_depth,
                     T_world_view,
@@ -782,8 +972,10 @@ class HabitatWorldDaemon:
                     view_name=vspec.name,
                     yaw_offset_deg=vspec.yaw_offset_deg,
                     cam_height_m=v_cam_h,
+                    T_body_cam_optical=v_T_bc,
+                    has_sensor_pose=v_has_sp,
                 )
-                recorded_aux_views.append((vspec, v_kf_id, v_rgb, v_depth, v_cam_h))
+                recorded_aux_views.append((vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_T_bc))
 
         # 刷新近期关键帧的占据净空，使新建图墙体能够清晰暴露门洞通道
         if promoted_kf_id is not None or run_baseline_vision:
@@ -843,6 +1035,8 @@ class HabitatWorldDaemon:
                     recorded_obs_id,
                     seq,
                     min_score=self.vision_fuse_threshold,
+                    T_body_cam_optical=front_T_bc,
+                    cam_height_m=front_cam_h,
                 )
                 if self.vision_enhance_overlay and grounded_vdets:
                     self._vis_seq += 1
@@ -854,7 +1048,7 @@ class HabitatWorldDaemon:
                     )
                 # 仅在四向入库模式时对右/后/左相机执行感知检测并按各自外参融合入记忆与因果账本，
                 # 不覆盖 current_detections / current_kf_id，确保停前门控始终与前视传感器对齐。
-                for _vspec, v_kf_id, v_rgb, v_depth, v_cam_h in recorded_aux_views:
+                for _vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_T_bc in recorded_aux_views:
                     v_raw_dets = self.vision_client.segment_text(
                         v_rgb,
                         prompts,
@@ -872,6 +1066,8 @@ class HabitatWorldDaemon:
                         v_kf_id,
                         seq,
                         min_score=self.vision_fuse_threshold,
+                        T_body_cam_optical=v_T_bc,
+                        cam_height_m=v_cam_h,
                     )
             self.current_detections = grounded_vdets
             self.current_vis_rgb_path = vis_path
@@ -896,23 +1092,33 @@ class HabitatWorldDaemon:
         ):
             prior_sig = (str(active_rid), cur_reg_label, int(cur_reg.summary_revision))
             if prior_sig not in self._recorded_region_prior_sigs:
+                prior_learned_ns = self._next_event_ns(seq)
+                submap_pose_rec = self.causal_ledger.resolve_submap_pose(
+                    anchor_obs.submap_id, as_of_ns=prior_learned_ns
+                )
+                prior_pose_rev = (
+                    int(submap_pose_rec.pose_revision)
+                    if submap_pose_rec is not None
+                    else int(self.pose_revision)
+                )
                 self.causal_ledger.record_reasoning_prior(
                     ReasoningPrior(
                         prior_id=f"reg_{active_rid}_{cur_reg_label}_{cur_reg.summary_revision}",
                         timestamp_ns=anchor_obs.timestamp_ns,
-                        learned_ns=self._next_event_ns(seq),
+                        learned_ns=prior_learned_ns,
                         observation_id=anchor_obs.observation_id,
                         submap_id=anchor_obs.submap_id,
                         prior_kind="room_hypothesis",
                         label=cur_reg_label,
                         score=float(cur_reg.label_confidence),
                         rationale=str(cur_reg.detailed_description or "")[:200],
-                        map_revision=self.memory.map_revision,
-                        pose_revision=self.pose_revision,
+                        map_revision=0,
+                        pose_revision=prior_pose_rev,
                         action_epoch=self.action_epoch,
                     )
                 )
                 self._recorded_region_prior_sigs.add(prior_sig)
+                self._ledger_mutation_gen += 1
                 self._retriever_dirty = True
 
         return {
@@ -1120,9 +1326,110 @@ class HabitatWorldDaemon:
     ) -> tuple[int, int]:
         """解析严格的因果前缀边界（严禁越过当前已观测时刻）。"""
         max_seen_ns = int(self._last_ledger_ts_ns)
-        eff_ns = max_seen_ns if as_of_ns is None else min(int(as_of_ns), max_seen_ns)
+        eff_ns = max_seen_ns if as_of_ns is None else max(0, min(int(as_of_ns), max_seen_ns))
         eff_rev = self.pose_revision if pose_revision is None else int(pose_revision)
         return eff_ns, eff_rev
+
+    def _attach_prefix_safe_skeleton(self, hybrid_store: HybridSceneStore) -> None:
+        """仅挂载端点与源观测全部落入当前 ``hybrid_store`` 前缀内的门洞与楼梯骨架边。"""
+        visible_obs = set(hybrid_store.anchor_submaps.keys())
+        safe_doors = [
+            door
+            for door in self.memory.graph.doorways
+            if getattr(door, "bottleneck_anchor_ids", None)
+            and set(door.bottleneck_anchor_ids).issubset(visible_obs)
+        ]
+        safe_stairs = [
+            stair
+            for stair in self.memory.graph.stairs
+            if getattr(stair, "keyframe_ids", None)
+            and set(stair.keyframe_ids).issubset(visible_obs)
+        ]
+        if not safe_doors and not safe_stairs:
+            return
+
+        class _PrefixSkeletonProxy:
+            def __init__(self, doorways: list[Any], stairs: list[Any]) -> None:
+                self.doorways = doorways
+                self.stairs = stairs
+
+        hybrid_store.attach_scene_graph_skeleton(_PrefixSkeletonProxy(safe_doors, safe_stairs))
+
+    def _build_isolated_prefix_retriever(
+        self, eff_ns: int, eff_rev: int
+    ) -> tuple[TreeGraphRetriever, dict[str, Any]]:
+        """构造完全隔离的历史因果前缀检索器与快照，严禁读写/污染实时状态。"""
+        prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
+        temp_hybrid = HybridSceneStore.build_from_causal_ledger(
+            self.causal_ledger,
+            as_of_ns=eff_ns,
+            pose_revision=eff_rev,
+            published_ns=eff_ns,
+            stride=16,
+        )
+        self._attach_prefix_safe_skeleton(temp_hybrid)
+        temp_ret = TreeGraphRetriever()
+        temp_ret.sync_from_sources(
+            self.causal_ledger,
+            hybrid_store=temp_hybrid,
+            hybrid_published_ns=temp_hybrid.published_ns,
+            as_of_ns=eff_ns,
+            pose_revision=eff_rev,
+        )
+        return temp_ret, prefix
+
+    @staticmethod
+    def _prefix_region_hints_and_coverage(
+        prefix: Mapping[str, Any], query_text: str
+    ) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+        """严格从因果账本前缀恢复区域提示与覆盖摘要，避免泄漏未来区域先验。"""
+        obs_by_submap: dict[str, int] = {}
+        obs_room_label: dict[str, str] = {}
+        for obs_row in prefix.get("observations") or ():
+            sid = str(obs_row.get("submap_id") or "").strip()
+            if not sid:
+                continue
+            obs_by_submap[sid] = obs_by_submap.get(sid, 0) + 1
+            meta = obs_row.get("metadata") or {}
+            rl = str(meta.get("room_label") or "").strip()
+            if rl and rl not in ("open_area", "unknown"):
+                obs_room_label[sid] = rl
+
+        latest_prior_by_submap: dict[str, tuple[int, str, float]] = {}
+        for prior in prefix.get("reasoning_priors") or ():
+            if prior.get("prior_kind") != "room_hypothesis":
+                continue
+            sid = str(prior.get("submap_id") or "").strip()
+            lbl = str(prior.get("label") or "").strip()
+            if not sid or not lbl or lbl in ("open_area", "unknown"):
+                continue
+            learned = int(prior.get("learned_ns", 0))
+            prev = latest_prior_by_submap.get(sid)
+            if prev is None or learned >= prev[0]:
+                latest_prior_by_submap[sid] = (learned, lbl, float(prior.get("score", 0.5)))
+
+        zone_cov: list[dict[str, Any]] = []
+        cand_labels: list[str] = []
+        for sid in sorted(obs_by_submap.keys() | latest_prior_by_submap.keys()):
+            prior_info = latest_prior_by_submap.get(sid)
+            lbl = prior_info[1] if prior_info is not None else obs_room_label.get(sid, "open_area")
+            if lbl not in ("", "open_area", "unknown") and lbl not in cand_labels:
+                cand_labels.append(lbl)
+            zone_cov.append(
+                {
+                    "zone_id": sid,
+                    "label": lbl,
+                    "observation_count": obs_by_submap.get(sid, 0),
+                }
+            )
+        q_tokens = {tok for tok in query_text.lower().replace("_", " ").split() if len(tok) >= 2}
+        matched_hints: list[str] = []
+        if q_tokens:
+            for lbl in cand_labels:
+                lbl_tokens = set(lbl.lower().replace("_", " ").split())
+                if q_tokens & lbl_tokens:
+                    matched_hints.append(lbl)
+        return tuple(matched_hints[:2]), zone_cov
 
     def sync_tree_graph_retriever(
         self,
@@ -1131,10 +1438,12 @@ class HabitatWorldDaemon:
         pose_revision: int | None = None,
         rebuild_hybrid: bool = True,
     ) -> dict[str, int]:
-        """将因果账本与混合存储同步至 ``TreeGraphRetriever``（仅同步当前因果前缀）。"""
+        """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（仅同步当前因果前缀）。"""
         if self.tree_retriever is None:
             return {"observations": 0, "appearance_added": 0, "tree_nodes": 0, "graph_nodes": 0, "graph_edges": 0}
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
+        covers_live = eff_ns >= int(self._last_ledger_ts_ns) and eff_rev >= int(self.pose_revision)
+        rebuilt_hybrid = False
         if rebuild_hybrid and self._hybrid_dirty and self.causal_ledger._observations:
             self.hybrid_store = HybridSceneStore.build_from_causal_ledger(
                 self.causal_ledger,
@@ -1143,8 +1452,17 @@ class HabitatWorldDaemon:
                 published_ns=eff_ns,
                 stride=16,
             )
-            self.hybrid_store.attach_scene_graph_skeleton(self.memory.graph)
-            self._hybrid_dirty = False
+            self._attach_prefix_safe_skeleton(self.hybrid_store)
+            if covers_live:
+                self._hybrid_dirty = False
+            rebuilt_hybrid = True
+        if rebuilt_hybrid:
+            # 全前缀聚类可能重排 geom_* ID；保留外观向量缓存（零重算）与 delta 流并原子重建图/树索引
+            prev_app = self.tree_retriever.appearance_index
+            prev_stream = self.tree_retriever.delta_stream
+            fresh_ret = TreeGraphRetriever(delta_stream=prev_stream)
+            fresh_ret.appearance_index = prev_app
+            self.tree_retriever = fresh_ret
         stats = self.tree_retriever.sync_from_sources(
             self.causal_ledger,
             hybrid_store=self.hybrid_store,
@@ -1152,7 +1470,9 @@ class HabitatWorldDaemon:
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
         )
-        self._retriever_dirty = False
+        if covers_live and not self._hybrid_dirty:
+            self._retriever_dirty = False
+            self._synced_live_state = (eff_ns, eff_rev, self._ledger_mutation_gen)
         return stats
 
     def reproject_pose_revision(
@@ -1163,52 +1483,94 @@ class HabitatWorldDaemon:
         published_ns: int | None = None,
         non_rigid_local_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """发布单调递增的 ``pose_revision`` 并同步更新混合存储与树图索引（保持视觉特征零重算）。"""
+        """先整批校验再原子发布单调递增的 ``pose_revision``，同步更新双库位姿并保持视觉特征零重算。"""
         rev_int = int(pose_revision)
         if rev_int <= self.pose_revision:
             raise ValueError(
                 f"pose_revision must increase monotonically: {rev_int} <= {self.pose_revision}"
             )
-        ts_ns = (
-            self._next_event_ns(self.memory.allocate_step_seq())
-            if published_ns is None
-            else int(published_ns)
-        )
-        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+        if not submap_poses:
+            raise ValueError("submap_poses must not be empty")
         clean_poses: dict[str, np.ndarray] = {}
         for sid, mat in submap_poses.items():
-            T_ws = np.asarray(mat, dtype=np.float64).reshape(4, 4).copy()
+            sid_str = str(sid).strip()
+            if not sid_str:
+                raise ValueError("submap_id must be a non-empty string")
+            clean_poses[sid_str] = validate_rigid_pose(mat).copy()
+        if published_ns is not None:
+            if isinstance(published_ns, bool) or not isinstance(published_ns, int) or published_ns < 0:
+                raise ValueError("published_ns must be a nonnegative integer")
+            ts_ns = int(published_ns)
+        else:
+            ts_ns = max(self._last_ledger_ts_ns + 1, self.memory._next_step_seq * 1_000_000_000)
+
+        # 预校验账本约束（单调修订号/时间戳及冲突位姿），防止中途抛错造成半提交或时钟前推
+        for sid_str, T_ws in clean_poses.items():
+            history = self.causal_ledger._submap_revisions.get(sid_str, ())
+            for prior in history:
+                if prior.pose_revision == rev_int and not (
+                    np.allclose(prior.T_world_submap, T_ws, atol=1e-9, rtol=0.0)
+                    and prior.published_ns == ts_ns
+                    and prior.source == "pose_revision_update"
+                ):
+                    raise ValueError(
+                        f"conflicting pose at revision {rev_int} for submap {sid_str!r}"
+                    )
+            if history and rev_int < history[-1].pose_revision:
+                raise ValueError(
+                    f"non-monotonic pose_revision {rev_int} < {history[-1].pose_revision} for {sid_str!r}"
+                )
+            if history and ts_ns < history[-1].published_ns:
+                raise ValueError("pose publication time cannot precede the previous revision")
+
+        # 全部校验通过后才分配步序并原子提交
+        if published_ns is None:
+            ts_ns = self._next_event_ns(self.memory.allocate_step_seq())
+        else:
+            self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+
+        for sid_str, T_ws in clean_poses.items():
             self.causal_ledger.publish_submap_pose(
-                str(sid),
+                sid_str,
                 rev_int,
                 T_ws,
                 published_ns=ts_ns,
                 source="pose_revision_update",
             )
-            self._submap_poses_world[str(sid)] = T_ws
-            clean_poses[str(sid)] = T_ws
+            self._submap_poses_world[sid_str] = T_ws
 
-        # 同步刷新轻量级场景图中的关键帧位姿，保持局部候选点坐标一致
+        # 通过 memory.sync_poses 同步刷新关键帧位姿、物体中心、最近验证点与房间几何
+        updated_kf_poses: dict[str, np.ndarray] = {}
         for obs_rec in self.causal_ledger._observations.values():
             T_ws = clean_poses.get(obs_rec.submap_id)
             if T_ws is not None and obs_rec.observation_id in self.memory.graph.keyframe_poses:
-                self.memory.graph.keyframe_poses[obs_rec.observation_id] = T_ws @ obs_rec.T_submap_obs
+                updated_kf_poses[obs_rec.observation_id] = T_ws @ obs_rec.T_submap_obs
+        if updated_kf_poses:
+            self.memory.sync_poses(updated_kf_poses)
+
+        self.pose_revision = rev_int
+        self._ledger_mutation_gen += 1
 
         if self.hybrid_store is not None and self.hybrid_store.anchor_poses_world and not self._hybrid_dirty:
             self.hybrid_store.reproject_from_ledger(
                 self.causal_ledger, as_of_ns=ts_ns, pose_revision=rev_int
             )
         if self.tree_retriever is not None:
-            self.tree_retriever.sync_from_sources(
-                self.causal_ledger,
-                hybrid_store=self.hybrid_store,
-                hybrid_published_ns=(self.hybrid_store.published_ns if self.hybrid_store is not None else None),
-                as_of_ns=ts_ns,
-                pose_revision=rev_int,
-                non_rigid_local_updates=non_rigid_local_updates,
-            )
+            if self._hybrid_dirty and self.causal_ledger._observations:
+                self.sync_tree_graph_retriever(as_of_ns=ts_ns, pose_revision=rev_int, rebuild_hybrid=True)
+            if non_rigid_local_updates or not self._hybrid_dirty:
+                self.tree_retriever.sync_from_sources(
+                    self.causal_ledger,
+                    hybrid_store=self.hybrid_store,
+                    hybrid_published_ns=(
+                        self.hybrid_store.published_ns if self.hybrid_store is not None else None
+                    ),
+                    as_of_ns=ts_ns,
+                    pose_revision=rev_int,
+                    non_rigid_local_updates=non_rigid_local_updates,
+                )
             self._retriever_dirty = False
-        self.pose_revision = rev_int
+            self._synced_live_state = (ts_ns, rev_int, self._ledger_mutation_gen)
         return {
             "pose_revision": self.pose_revision,
             "as_of_ns": ts_ns,
@@ -1234,7 +1596,12 @@ class HabitatWorldDaemon:
         pose_revision: int | None = None,
     ) -> dict[str, Any]:
         """按 ``memory_backend`` 路由世界记忆检索（``legacy`` 扁平检索 vs B3+B4 因果树图检索）。"""
+        is_historical = as_of_ns is not None or pose_revision is not None
         if self.memory_backend != "tree_graph" or self.tree_retriever is None:
+            if is_historical:
+                raise ValueError(
+                    "legacy memory_backend does not support as_of_ns or pose_revision prefix queries"
+                )
             res = self.memory.coarse_to_fine_search(
                 query,
                 robot_xyz=robot_xyz,
@@ -1254,38 +1621,51 @@ class HabitatWorldDaemon:
                 "memory_backend": "tree_graph",
                 "pose_revision": eff_rev,
                 "as_of_ns": eff_ns,
-                "map_revision": self.memory.map_revision,
+                "map_revision": 0 if is_historical else self.memory.map_revision,
                 "top_objects": [],
                 "top_keyframes": [],
                 "top1_prob": 0.0,
                 "confidence_margin": 0.0,
                 "needs_l3_verification": False,
                 "l3_verify_rgb_paths": [],
-                "zone_coverage": self.memory.zone_coverage_summary(robot_xyz),
+                "zone_coverage": [] if is_historical else self.memory.zone_coverage_summary(robot_xyz),
                 "tree_fallback_triggered": False,
                 "matched_branch_ids": [],
                 "pruned_leaf_count": 0,
                 "global_leaf_count": 0,
-                "appearance_recompute_count": self.tree_retriever.appearance_index.recompute_count,
-                "odometry_edge_recompute_count": self.tree_retriever.graph.odometry_edge_recompute_count,
+                "appearance_recompute_count": (
+                    0 if is_historical else self.tree_retriever.appearance_index.recompute_count
+                ),
+                "odometry_edge_recompute_count": (
+                    0 if is_historical else self.tree_retriever.graph.odometry_edge_recompute_count
+                ),
                 "emitted_deltas_count": 0,
             }
 
-        if self._retriever_dirty or self._hybrid_dirty or as_of_ns is not None or pose_revision is not None:
-            self.sync_tree_graph_retriever(as_of_ns=eff_ns, pose_revision=eff_rev)
-
-        eff_region_hints: tuple[str, ...]
-        if region_hints:
-            eff_region_hints = tuple(str(r).strip() for r in region_hints if str(r or "").strip())
-        else:
-            matched_regs = self.region_memory.search_regions(q_str, top_k=2) if q_str else []
-            eff_region_hints = tuple(
-                str(r["primary_label"]).strip()
-                for r in matched_regs
-                if str(r.get("primary_label") or "").strip() not in ("", "open_area", "unknown")
+        if is_historical:
+            active_retriever, prefix = self._build_isolated_prefix_retriever(eff_ns, eff_rev)
+            prefix_hints, prefix_zone_cov = self._prefix_region_hints_and_coverage(prefix, q_str)
+            eff_region_hints = (
+                tuple(str(r).strip() for r in region_hints if str(r or "").strip())
+                if region_hints
+                else prefix_hints
             )
+        else:
+            live_sig = (eff_ns, eff_rev, self._ledger_mutation_gen)
+            if self._retriever_dirty or self._hybrid_dirty or self._synced_live_state != live_sig:
+                self.sync_tree_graph_retriever(as_of_ns=eff_ns, pose_revision=eff_rev)
+            active_retriever = self.tree_retriever
+            if region_hints:
+                eff_region_hints = tuple(str(r).strip() for r in region_hints if str(r or "").strip())
+            else:
+                matched_regs = self.region_memory.search_regions(q_str, top_k=2) if q_str else []
+                eff_region_hints = tuple(
+                    str(r["primary_label"]).strip()
+                    for r in matched_regs
+                    if str(r.get("primary_label") or "").strip() not in ("", "open_area", "unknown")
+                )
 
-        ret = self.tree_retriever.retrieve(
+        ret = active_retriever.retrieve(
             q_str,
             query_visual_vec=query_embedding,
             feature_model_ver=(self.feature_model_ver if query_embedding is not None else None),
@@ -1296,11 +1676,13 @@ class HabitatWorldDaemon:
             pose_revision=eff_rev,
             max_hops=2,
             top_k=max(8, int(top_k_objects) + int(top_k_keyframes) + 2),
-            emit_deltas=True,
+            emit_deltas=not is_historical,
+            action_epoch=(0 if is_historical else self.action_epoch),
         )
-        self.total_tree_queries += 1
-        if ret.fallback_triggered:
-            self.total_tree_fallbacks += 1
+        if not is_historical:
+            self.total_tree_queries += 1
+            if ret.fallback_triggered:
+                self.total_tree_fallbacks += 1
 
         ref_arr = (
             np.asarray(robot_xyz, dtype=np.float64).reshape(3)
@@ -1328,12 +1710,13 @@ class HabitatWorldDaemon:
             best_obs = app_obs or obs_rec
             if cand.entity_id.startswith(("inst:", "geom:")):
                 raw_oid = cand.entity_id.split(":", 1)[1]
-                meta = self.memory._object_meta.get(raw_oid)
-                obj_node = self.memory.graph.objects.get(raw_oid)
-                if meta is not None and (
-                    meta.stale or self.memory._is_object_refuted_for_query(obj_node, meta, q_str)
-                ):
-                    continue
+                if not is_historical:
+                    meta = self.memory._object_meta.get(raw_oid)
+                    obj_node = self.memory.graph.objects.get(raw_oid)
+                    if meta is not None and (
+                        meta.stale or self.memory._is_object_refuted_for_query(obj_node, meta, q_str)
+                    ):
+                        continue
                 if len(top_objects) < max(1, int(top_k_objects)):
                     dist_m = (
                         round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
@@ -1396,10 +1779,10 @@ class HabitatWorldDaemon:
             rp = kf_obs.rgb_ref
             if not rp or rp in seen_kf_paths or kf_id in seen_kf_ids:
                 continue
-            obs_node = self.tree_retriever.graph._nodes.get(f"obs:{kf_id}")
+            obs_node = active_retriever.graph._nodes.get(f"obs:{kf_id}")
             pose_xyz = None
             if obs_node is not None:
-                pose_arr, _ = self.tree_retriever.graph.resolve_node_world_xyz(
+                pose_arr, _ = active_retriever.graph.resolve_node_world_xyz(
                     obs_node, as_of_ns=eff_ns, pose_revision=eff_rev
                 )
                 if pose_arr is not None:
@@ -1457,14 +1840,16 @@ class HabitatWorldDaemon:
             "memory_backend": "tree_graph",
             "pose_revision": eff_rev,
             "as_of_ns": eff_ns,
-            "map_revision": self.memory.map_revision,
+            "map_revision": (0 if is_historical else self.memory.map_revision),
             "top_objects": top_objects,
             "top_keyframes": top_keyframes,
             "top1_prob": round(top1_prob, 3),
             "confidence_margin": round(margin, 3),
             "needs_l3_verification": bool(needs_l3),
             "l3_verify_rgb_paths": l3_paths,
-            "zone_coverage": self.memory.zone_coverage_summary(robot_xyz),
+            "zone_coverage": (
+                prefix_zone_cov if is_historical else self.memory.zone_coverage_summary(robot_xyz)
+            ),
             "tree_fallback_triggered": bool(ret.fallback_triggered),
             "matched_branch_ids": list(ret.matched_branch_ids),
             "pruned_leaf_count": int(ret.pruned_leaf_count),
@@ -1480,33 +1865,43 @@ class HabitatWorldDaemon:
         top_keyframes: Sequence[dict[str, Any]],
         *,
         max_kfs: int = 2,
+        as_of_ns: int | None = None,
+        pose_revision: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """在零 VLM token 开销下，本地扫描 Top-K 历史清晰 L3 关键帧（tree_graph 下严格守卫因果前缀）。"""
+        is_explicit_prefix = as_of_ns is not None or pose_revision is not None
+        if self.memory_backend != "tree_graph" and is_explicit_prefix:
+            raise ValueError(
+                "legacy memory_backend does not support as_of_ns or pose_revision in deferred_scan_keyframes"
+            )
         if self.vision_client is None or not self.vision_has_seg:
             return [], []
         out_root = self.output_dir.resolve()
-        eff_ns, eff_rev = self._causal_prefix_bounds()
+        eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
         hits: list[dict[str, Any]] = []
         hit_rgbs: list[str] = []
         scanned = 0
         for kf in top_keyframes:
             if scanned >= max(1, int(max_kfs)):
                 break
-            kf_id = str(kf.get("keyframe_id", ""))
+            kf_id = str(kf.get("keyframe_id", "")).strip()
             pose_xyz = kf.get("pose_xyz")
-            if self.memory_backend == "tree_graph" and kf_id:
+            if self.memory_backend == "tree_graph":
+                if not kf_id:
+                    continue
                 obs_rec = self.causal_ledger.get_observation(kf_id)
                 if obs_rec is None or int(obs_rec.timestamp_ns) > eff_ns:
                     continue
-                if self.tree_retriever is not None:
-                    obs_node = self.tree_retriever.graph._nodes.get(f"obs:{kf_id}")
-                    if obs_node is not None:
-                        pose_arr, _ = self.tree_retriever.graph.resolve_node_world_xyz(
-                            obs_node, as_of_ns=eff_ns, pose_revision=eff_rev
-                        )
-                        if pose_arr is not None:
-                            pose_xyz = [round(float(v), 3) for v in pose_arr]
-            rp = kf.get("rgb_path")
+                submap_pose = self.causal_ledger.resolve_submap_pose(
+                    obs_rec.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
+                )
+                if submap_pose is None:
+                    continue
+                world_mat = submap_pose.T_world_submap @ obs_rec.T_submap_obs
+                pose_xyz = [round(float(v), 3) for v in world_mat[:3, 3]]
+                rp = obs_rec.rgb_ref
+            else:
+                rp = kf.get("rgb_path")
             if not isinstance(rp, str) or not rp:
                 continue
             try:
@@ -1539,7 +1934,8 @@ class HabitatWorldDaemon:
             )
             if str(resolved) not in hit_rgbs:
                 hit_rgbs.append(str(resolved))
-        self.total_deferred_hits += len(hits)
+        if as_of_ns is None or int(as_of_ns) >= int(self._last_ledger_ts_ns):
+            self.total_deferred_hits += len(hits)
         return hits, hit_rgbs
 
     def milestone_summary(self, active_target: str) -> str:

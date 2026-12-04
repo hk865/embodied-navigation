@@ -1,4 +1,4 @@
-"""Waypoint, staircase and shared-state boundary tests with deterministic NavMesh doubles."""
+"""基于确定性 NavMesh 替身的航点推进、楼梯通行与共享状态边界单元测试。"""
 
 from __future__ import annotations
 

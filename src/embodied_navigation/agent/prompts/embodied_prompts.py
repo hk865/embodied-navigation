@@ -117,8 +117,9 @@ def _build_vlm_region_summarizer(
     output_root: Path,
     *,
     summary_model: str = "qwen3.8-flash",
+    max_calls: int = 12,
 ) -> Callable[[RegionArchiveEntry, Sequence[str]], tuple[str | None, str | None] | None] | None:
-    """创建用于事件驱动档案更新的快速非思考后台 VLM 区域摘要器。"""
+    """创建用于事件驱动档案更新的快速非思考后台 VLM 区域摘要器（带调用上限与 token 统计）。"""
     if not base_cfg.provider or base_cfg.provider == "mock":
         return None
     fast_cfg = LlmClientConfig(
@@ -137,12 +138,22 @@ def _build_vlm_region_summarizer(
         return None
     client = OpenCodeToolChatClient(fast_cfg)
     root_resolved = output_root.resolve()
+    stats = {
+        "calls": 0,
+        "max_calls": max(0, int(max_calls)),
+        "skipped_budget": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+    }
 
     def _summarize(
         region: RegionArchiveEntry, rgb_paths: Sequence[str]
     ) -> tuple[str | None, str | None] | None:
         import json as _json
 
+        if stats["calls"] >= stats["max_calls"]:
+            stats["skipped_budget"] += 1
+            return None
         parts: list[dict[str, Any]] = [
             {
                 "type": "text",
@@ -183,6 +194,11 @@ def _build_vlm_region_summarizer(
             ],
             tools=(),
         )
+        stats["calls"] += 1
+        usage = getattr(turn, "usage", None)
+        if usage is not None:
+            stats["prompt_tokens"] += max(0, int(getattr(usage, "prompt_tokens", 0) or 0))
+            stats["completion_tokens"] += max(0, int(getattr(usage, "completion_tokens", 0) or 0))
         if turn.fallback or not turn.content.strip():
             return None
         txt = turn.content.strip()
@@ -200,6 +216,7 @@ def _build_vlm_region_summarizer(
         desc = str(parsed.get("detailed_description") or "").strip() or None
         return (lbl, desc) if (lbl or desc) else None
 
+    _summarize.metrics_dict = lambda: dict(stats)  # type: ignore[attr-defined]
     return _summarize
 
 build_vlm_region_summarizer = _build_vlm_region_summarizer

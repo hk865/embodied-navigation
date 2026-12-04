@@ -878,24 +878,33 @@ class _HierarchicalRetrievalMixin:
                 in_cur_kf = True
                 eval_xyz = np.asarray(obj.world_center_xyz, dtype=np.float64)
                 if require_current_keyframe_id is not None:
-                    last_kf = meta.last_observed_keyframe_id if meta is not None else None
-                    kf_match = (
-                        obj.anchor_keyframe_id == require_current_keyframe_id
-                        or last_kf == require_current_keyframe_id
-                    )
-                    # Current-frame STOP must match the CURRENT frame's observed label & measured point
-                    # (never allowing a coarser current detection or older closer measurement to vouch).
-                    cur_label = (
-                        meta.last_verified_label
-                        if (meta is not None and meta.last_verified_label)
-                        else obj.label
-                    )
-                    lbl_ok = True if target_label is None else _label_strict_match(
-                        target_label, cur_label, allowed_aliases
-                    )
-                    in_cur_kf = bool(kf_match and lbl_ok)
-                    if in_cur_kf and meta is not None and meta.last_verified_world_xyz is not None:
-                        eval_xyz = np.asarray(meta.last_verified_world_xyz, dtype=np.float64)
+                    if meta is not None and require_current_keyframe_id in meta.keyframe_verified_obs:
+                        cur_label, cur_world_xyz = meta.keyframe_verified_obs[require_current_keyframe_id]
+                        lbl_ok = True if target_label is None else _label_strict_match(
+                            target_label, cur_label, allowed_aliases
+                        )
+                        in_cur_kf = bool(lbl_ok)
+                        if in_cur_kf:
+                            eval_xyz = np.asarray(cur_world_xyz, dtype=np.float64)
+                    else:
+                        last_kf = meta.last_observed_keyframe_id if meta is not None else None
+                        kf_match = (
+                            obj.anchor_keyframe_id == require_current_keyframe_id
+                            or last_kf == require_current_keyframe_id
+                        )
+                        # 当前帧 STOP 必须严格匹配当前帧实测标签与实测三维坐标
+                        # （严禁由更粗粒度的当前检测或更早期的近距观测代为背书）。
+                        cur_label = (
+                            meta.last_verified_label
+                            if (meta is not None and meta.last_verified_label)
+                            else obj.label
+                        )
+                        lbl_ok = True if target_label is None else _label_strict_match(
+                            target_label, cur_label, allowed_aliases
+                        )
+                        in_cur_kf = bool(kf_match and lbl_ok)
+                        if in_cur_kf and meta is not None and meta.last_verified_world_xyz is not None:
+                            eval_xyz = np.asarray(meta.last_verified_world_xyz, dtype=np.float64)
                 dist = float(np.linalg.norm(eval_xyz - np.asarray(pos)))
                 obj_floor = self._floor_for_object(obj)
                 support_z = self._support_z_for_object(obj)

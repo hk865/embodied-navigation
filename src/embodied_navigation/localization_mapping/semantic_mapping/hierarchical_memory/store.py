@@ -194,6 +194,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             last_verified_label=str(label).strip(),
             last_verified_world_xyz=world_t,
             keyframe_local_obs={keyframe_id: local_t},
+            keyframe_verified_obs=(
+                {keyframe_id: (str(label).strip(), world_t)}
+                if str(producer) not in ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled")
+                else {}
+            ),
         )
         return node
 
@@ -306,6 +311,9 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         # Maintain per-keyframe local observations so non-rigid loop updates reproject fused means accurately
         if new_verified and not old_verified:
             meta.keyframe_local_obs = {keyframe_id: local_t}
+            meta.keyframe_verified_obs = {
+                keyframe_id: (str(label).strip(), (float(world_new[0]), float(world_new[1]), float(world_new[2])))
+            }
             meta.producer = str(producer)
             meta.range_source = str(range_source)
             best_match.producer = str(producer)
@@ -314,6 +322,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         elif new_verified == old_verified:
             if len(meta.keyframe_local_obs) < 8 or keyframe_id in meta.keyframe_local_obs:
                 meta.keyframe_local_obs[keyframe_id] = local_t
+            if new_verified:
+                meta.keyframe_verified_obs[keyframe_id] = (
+                    str(label).strip(),
+                    (float(world_new[0]), float(world_new[1]), float(world_new[2])),
+                )
             # Recompute fused world center directly from stored per-KF observations
             reproj_pts: list[np.ndarray] = []
             for kid, lxyz in meta.keyframe_local_obs.items():
@@ -489,6 +502,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 obj.label = clean_new
                 meta.producer = "agent_relabeled"
                 obj.producer = "agent_relabeled"
+                meta.instance_version = max(1, int(meta.instance_version)) + 1
             else:
                 meta.stale = True
                 meta.stale_reason = "agent_refuted"
@@ -498,6 +512,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             meta.stale_reason = ""
             if clean_new:
                 obj.label = clean_new
+                meta.instance_version = max(1, int(meta.instance_version)) + 1
                 meta.refuted_labels = tuple(
                     rl
                     for rl in meta.refuted_labels
@@ -511,6 +526,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             meta.epistemic_status = "tentative"
             if clean_new:
                 obj.label = clean_new
+                meta.instance_version = max(1, int(meta.instance_version)) + 1
                 if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
                     meta.producer = "agent_relabeled"
                     obj.producer = "agent_relabeled"
@@ -525,6 +541,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             "epistemic_status": meta.epistemic_status,
             "refuted_labels": list(meta.refuted_labels),
             "stale": meta.stale,
+            "instance_version": int(meta.instance_version),
             "map_revision": self.map_revision,
         }
 
@@ -691,6 +708,13 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 if reproj_pts:
                     mean_w = np.mean(np.vstack(reproj_pts), axis=0)
                     obj.world_center_xyz = (float(mean_w[0]), float(mean_w[1]), float(mean_w[2]))
+            if meta is not None and meta.keyframe_verified_obs:
+                for kid, (klbl, _) in list(meta.keyframe_verified_obs.items()):
+                    if kid in meta.keyframe_local_obs and kid in self.graph.keyframe_poses:
+                        kp_k = self.graph.keyframe_poses[kid]
+                        lk = meta.keyframe_local_obs[kid]
+                        wk = (kp_k @ np.array([lk[0], lk[1], lk[2], 1.0]))[:3]
+                        meta.keyframe_verified_obs[kid] = (klbl, (float(wk[0]), float(wk[1]), float(wk[2])))
             if (
                 meta is not None
                 and meta.last_observed_keyframe_id

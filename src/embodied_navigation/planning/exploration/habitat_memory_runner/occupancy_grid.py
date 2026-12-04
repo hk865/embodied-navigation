@@ -59,6 +59,7 @@ class DepthOccupancyGrid:
         yaw_rad: float,
         *,
         stride: int = 8,
+        camera_height_m: float | None = None,
     ) -> None:
         """将深度图像反投影到机器人当前楼层的自由/占据 2D 栅格中。"""
         rx, ry, rz = float(robot_xyz_mem[0]), float(robot_xyz_mem[1]), float(robot_xyz_mem[2])
@@ -89,9 +90,10 @@ class DepthOccupancyGrid:
         v = vs[valid].astype(np.float64)
 
         # 相机坐标系（Z-up 机器人约定）：前向 = +x_cam，左向 = +y_cam，上向 = +z_cam
+        eff_cam_h = float(self.camera_height_m if camera_height_m is None else camera_height_m)
         x_cam = d
         y_cam = -(u - cx) * d / fx
-        z_cam = -(v - cy) * d / fy + self.camera_height_m
+        z_cam = -(v - cy) * d / fy + eff_cam_h
 
         c_y, s_y = math.cos(yaw_rad), math.sin(yaw_rad)
         wx = rx + c_y * x_cam - s_y * y_cam
