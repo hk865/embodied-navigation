@@ -500,6 +500,65 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             with self.assertRaises(ProcessLookupError):
                 os.kill(orphan_pid, 0)
 
+        # 4. Verify startup early-exit write failure to capture_exit.txt does not mask capture exit code 42.
+        with tempfile.TemporaryDirectory(prefix="launcher-early-cap-exit-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            run_dir = root / "run_early_cap"
+            (root / "python_transport.py").write_text(
+                f"""import pathlib, signal, subprocess, sys
+run_dir = pathlib.Path({str(run_dir)!r})
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    # Pre-create capture_exit.txt as a directory so writing $CODE fails, then exit 42 before interactive exists.
+    (run_dir / 'capture_exit.txt').mkdir(parents=True, exist_ok=True)
+    raise SystemExit(42)
+elif args and args[0] == '-m':
+    stop = __import__('threading').Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    stop.wait()
+    if '--save-map' in args:
+        save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{{"schema":"embodied_navigation_map/v1","keyframes":[]}}\\n')
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(run_dir),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 42, done.stdout + done.stderr)
+
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
         non_backend_pos = text.index('[[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue')
@@ -1215,6 +1274,7 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                 json.dumps({"schema": "wrong_schema", "keyframes": []}),
                 json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0], "file": "README.txt"}]}),
                 json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0], "file": "kf_0_9.npz"}]}),
+                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0], "file": "kf_0_0.backup.npz"}]}),
                 json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0]}]}),
             ):
                 (corrupt_dir / "map.json").write_text(bad_content, encoding="utf-8")
@@ -1225,13 +1285,16 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
 
             sym_dir = root / "symlink_map"
             sym_dir.mkdir()
-            (sym_dir / "outside.json").write_text("{}", encoding="utf-8")
+            (sym_dir / "outside.json").write_text(
+                json.dumps({"schema": "embodied_navigation_map/v1", "voxel_m": 0.2, "keyframes": []}),
+                encoding="utf-8",
+            )
             (sym_dir / "map.json").symlink_to(sym_dir / "outside.json")
             with self.assertRaises(ValueError):
                 store_b.save(sym_dir)
             self.assertTrue((sym_dir / "map.json").is_symlink())
 
-            # 5. Concurrent save() + load() under directory lock never sees ENOENT or corrupt JSON.
+            # 5. Concurrent save() + load() under directory lock never sees ENOENT or mixed-generation data.
             concurrent_dir = root / "concurrent_map"
             store_a.save(concurrent_dir)
             errors: list[Exception] = []
@@ -1247,7 +1310,15 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                 try:
                     for _ in range(12):
                         loaded = MapStore.load(concurrent_dir)
-                        self.assertEqual(len(loaded.keyframes), 2)
+                        keys = sorted(loaded.keyframes.keys())
+                        if keys == [(0, 0), (0, 1)]:
+                            np.testing.assert_array_equal(loaded.descriptors[(0, 0)], np.zeros((20, 60)))
+                            np.testing.assert_array_equal(loaded.descriptors[(0, 1)], np.zeros((20, 60)))
+                        elif keys == [(1, 0), (1, 1)]:
+                            np.testing.assert_array_equal(loaded.descriptors[(1, 0)], np.ones((20, 60)))
+                            np.testing.assert_array_equal(loaded.descriptors[(1, 1)], np.ones((20, 60)))
+                        else:
+                            raise AssertionError(f"mixed-generation map keys: {keys}")
                 except Exception as exc:
                     errors.append(exc)
 
@@ -1257,6 +1328,8 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             t_r.start()
             t_w.join(timeout=10.0)
             t_r.join(timeout=10.0)
+            self.assertFalse(t_w.is_alive())
+            self.assertFalse(t_r.is_alive())
             self.assertEqual(errors, [])
 
     def test_planar_ba_degraded_without_cpp_accel_falls_back_to_periodic_gravity_pgo(self) -> None:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -33,29 +34,16 @@ SCHEMA = "embodied_navigation_map/v1"
 
 @contextlib.contextmanager
 def _map_lock(directory: Path, *, exclusive: bool):
-    """目录级文件锁，防止并发 ``save()`` 与 ``load()`` 在清理旧代文件时相互干扰。"""
-    lock_path = directory / ".map.lock"
-    mode = "a+" if exclusive else "r+"
+    """目录级文件锁：直接对地图目录 fd 加 ``flock``，只读读者与写者无需写锁文件即可互斥。"""
+    fd = os.open(directory, os.O_RDONLY)
     try:
-        fh = lock_path.open(mode if exclusive or lock_path.exists() else "a+", encoding="utf-8")
-    except OSError:
-        if exclusive:
-            raise
-        if lock_path.exists():
-            try:
-                fh = lock_path.open("r", encoding="utf-8")
-            except OSError:
-                yield
-                return
-        else:
-            yield
-            return
-    with fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str]:
@@ -91,7 +79,7 @@ def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str
         if (
             not isinstance(raw_file, str)
             or Path(raw_file).name != raw_file
-            or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[A-Za-z0-9_]+)?\.npz", raw_file)
+            or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?\.npz", raw_file)
         ):
             raise ValueError(f"{directory}: invalid file reference in existing map.json: {raw_file!r}")
         old_files.add(raw_file)
@@ -100,7 +88,7 @@ def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str
             if (
                 not isinstance(raw_visual, str)
                 or Path(raw_visual).name != raw_visual
-                or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[A-Za-z0-9_]+)?_visual\.npz", raw_visual)
+                or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?_visual\.npz", raw_visual)
             ):
                 raise ValueError(f"{directory}: invalid visual_file reference in existing map.json: {raw_visual!r}")
             old_files.add(raw_visual)

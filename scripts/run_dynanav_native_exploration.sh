@@ -433,7 +433,8 @@ for _ in $(seq 1 900); do
     [[ -d "$RUN/capture/interactive" ]] && break
     if ! kill -0 "$CAP" 2>/dev/null; then
         set +e; wait "$CAP"; CODE=$?; set -e
-        echo "$CODE" > "$RUN/capture_exit.txt"; exit "$CODE"
+        echo "$CODE" > "$RUN/capture_exit.txt" 2>/dev/null || true
+        exit "$CODE"
     fi
     sleep .1
 done
