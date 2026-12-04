@@ -303,6 +303,7 @@ while (($#)); do
 done
 mkdir -p "$out"
 printf '{{}}\\n' > "$out/ready.json"
+echo "observer_pgid=$(ps -o pgid= -p $$ | tr -d ' ')" >> "{timeline}"
 trap 'echo "observer_term" >> "{timeline}"; exit 0' TERM INT
 while true; do sleep 0.1; done
 """,
@@ -367,11 +368,13 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             self.assertEqual(done.returncode, 8, done.stdout + done.stderr)
             self.assertIn("without saving", done.stderr)
             events = timeline.read_text(encoding="utf-8").splitlines()
+            obs_line = next(line for line in events if line.startswith("observer_pgid="))
+            obs_pgid = obs_line.split("=", 1)[1].strip()
             start_line = next(line for line in events if line.startswith("backend_start"))
-            m = re.search(r"pid=(\d+) pgid=(\d+) parent_pgid=(\d+)", start_line)
+            m = re.search(r"pid=(\d+) pgid=(\d+)", start_line)
             self.assertIsNotNone(m, start_line)
-            self.assertEqual(m.group(1), m.group(2))
-            self.assertNotEqual(m.group(2), m.group(3))
+            # Backend child runs inside supervisor's isolated PGID (different from launcher/observer PGID).
+            self.assertNotEqual(m.group(2), obs_pgid)
             self.assertLess(events.index("observer_term"), events.index("backend_term"))
 
         # 2. Verify non-zero backend exit propagates as non-zero launcher status.
@@ -499,6 +502,41 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     break
             with self.assertRaises(ProcessLookupError):
                 os.kill(orphan_pid, 0)
+
+        # 3b. Verify launcher NEVER issues `kill -KILL -- -<BACKEND>` once supervisor has exited.
+        with tempfile.TemporaryDirectory(prefix="launcher-no-stale-pgid-kill-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            kill_log = root / "kill_pgid.log"
+            (root / "prelude.bash").write_text(
+                (root / "prelude.bash").read_text(encoding="utf-8")
+                + f'\nkill() {{ if [[ "$*" == *"-KILL -- -"* ]]; then echo "$*" >> "{kill_log}"; fi; builtin kill "$@"; }}\n',
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_clean_pgid"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertFalse(kill_log.exists(), f"Unexpected kill -KILL -- -PGID on clean exit: {kill_log.read_text() if kill_log.exists() else ''}")
 
         # 4. Verify startup early-exit write failure to capture_exit.txt does not mask capture exit code 42.
         with tempfile.TemporaryDirectory(prefix="launcher-early-cap-exit-") as directory:

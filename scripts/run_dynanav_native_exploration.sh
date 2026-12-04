@@ -264,21 +264,17 @@ cleanup() {
         [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue
         owned_child_running "$pid" && kill -KILL "$pid" 2>/dev/null || true
     done
-    if [[ -n "$BACKEND" ]]; then
+    if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then
+        kill -TERM "$BACKEND" 2>/dev/null || true
+        # 留足退出缓冲，确保监督子进程等待 node.py 完成在途回调排空、finalize() 全局平面 BA
+        # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
+        deadline=$((SECONDS + 90))
+        while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
         if owned_child_running "$BACKEND"; then
-            kill -TERM "$BACKEND" 2>/dev/null || true
-            # 留足退出缓冲，确保 node.py 完成在途回调排空、finalize() 全局平面 BA
-            # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
-            deadline=$((SECONDS + 90))
-            while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
-            if owned_child_running "$BACKEND"; then
-                kill -KILL -- "-$BACKEND" 2>/dev/null || true
-                kill -KILL "$BACKEND" 2>/dev/null || true
-            fi
+            # 仅当监督进程仍在运行（PGID 确定由其持有且未发生 PID 复用）时才强杀进程组。
+            kill -KILL -- "-$BACKEND" 2>/dev/null || true
+            kill -KILL "$BACKEND" 2>/dev/null || true
         fi
-        # 在 wait 回收 PID 前统一清组，无论组长超时强杀、宽限期内自行退出还是先于 cleanup 退出，
-        # 都能确保隔离进程组内的残留子进程（如冷编译子进程）被安全回收且无 PID 复用风险。
-        kill -KILL -- "-$BACKEND" 2>/dev/null || true
     fi
     for pid in "${PIDS[@]}"; do
         child_status=0
@@ -392,15 +388,58 @@ if $RUN_SLAM; then
     if [[ -n "${PRIOR_MAP:-}" ]]; then
         BACKEND_ARGS+=(--prior-map "$PRIOR_MAP")
     fi
-    # 独立进程组启动后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端；
-    # 同时延后信号直到拿到 $!，消除 & 与 BACKEND=$! 之间的漏记竞态。
+    # 独立进程组启动轻量监督子进程持有 PGID 并拉起后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端，
+    # 且由监督子进程在 node.py 退出后立即清扫本 PGID 残余子孙进程，消除按数字 PGID 误杀新进程组的复用窗口。
     SIGNAL_RECEIVED=""
     trap 'SIGNAL_RECEIVED=130' INT
     trap 'SIGNAL_RECEIVED=143' TERM
     trap 'SIGNAL_RECEIVED=129' HUP
     set -m
-    python3 -m embodied_navigation.localization_mapping.backend.node "${BACKEND_ARGS[@]}" \
-        > "$RUN/backend.log" 2>&1 &
+    (
+        trap - EXIT HUP
+        backend_child=""
+        sup_sig=""
+        trap 'sup_sig=TERM; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' TERM
+        trap 'sup_sig=INT; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' INT
+        python3 -m embodied_navigation.localization_mapping.backend.node "${BACKEND_ARGS[@]}" \
+            > "$RUN/backend.log" 2>&1 &
+        backend_child=$!
+        if [[ -n "$sup_sig" ]]; then
+            kill -TERM "$backend_child" 2>/dev/null || true
+        fi
+        backend_rc=0
+        while true; do
+            set +e
+            wait "$backend_child"
+            backend_rc=$?
+            set -e
+            kill -0 "$backend_child" 2>/dev/null || break
+        done
+        command python3 - "$BASHPID" <<'PY_REAP_PGID' || true
+import os
+import pathlib
+import signal
+import sys
+
+sup_pid = int(sys.argv[1])
+pgid = os.getpgid(sup_pid)
+my_pid = os.getpid()
+for entry in pathlib.Path("/proc").iterdir():
+    if not entry.name.isdigit():
+        continue
+    pid = int(entry.name)
+    if pid in (sup_pid, my_pid):
+        continue
+    try:
+        stat = (entry / "stat").read_text()
+        after = stat[stat.rindex(")") + 2 :].split()
+        if after[0] != "Z" and int(after[2]) == pgid:
+            os.kill(pid, signal.SIGKILL)
+    except (OSError, ValueError, IndexError):
+        pass
+PY_REAP_PGID
+        exit "$backend_rc"
+    ) &
     BACKEND=$!; PIDS+=("$BACKEND")
     set +m
     trap 'exit 130' INT
