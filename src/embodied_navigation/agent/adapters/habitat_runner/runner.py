@@ -400,7 +400,11 @@ class HabitatAgentRunner:
                     self._on_sim(sim, _respawn)
                 elif sub_idx > 1:
                     if not self.memory_carryover:
-                        daemon.reset_world(keep_memory=False, keep_occupancy=not self.reset_occupancy_per_subtask)
+                        daemon.reset_world(
+                            keep_memory=False,
+                            keep_occupancy=not self.reset_occupancy_per_subtask,
+                            preserve_ingest_telemetry=True,
+                        )
                         shared_context = None
                         runtime = None
                     elif self.reset_occupancy_per_subtask:

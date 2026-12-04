@@ -10,13 +10,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
-from embodied_navigation.agent.tools.observation_views import validate_ingest_parity_record
+from embodied_navigation.agent.tools.observation_views import (
+    record_requires_strict_ingest_parity,
+    validate_ingest_parity_record,
+)
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     compute_spl,
     is_geodesic_target_reached,
@@ -155,9 +159,12 @@ def _classify_failure_bucket(
     termination_reason: str,
     scene_status: str,
     trace_audit: Mapping[str, Any] | None,
+    force_crashed: bool = False,
 ) -> str:
     if not valid_gt or skipped_reason:
         return skipped_reason or "no_reachable_gt"
+    if force_crashed:
+        return "crashed"
     term = str(termination_reason or "").strip().lower()
     st = str(scene_status or "ok").strip().lower()
     if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
@@ -201,6 +208,7 @@ def evaluate_subtask_parity(
     subtask_index: int = 1,
     scene_status: str = "ok",
     trace_audit: Mapping[str, Any] | None = None,
+    force_crashed: bool = False,
 ) -> dict[str, Any]:
     """计算单个子任务的官方视点测地线与双半径对账指标。"""
     scene_code = extract_scene_code(scene_id)
@@ -214,6 +222,7 @@ def evaluate_subtask_parity(
         termination_reason=term,
         scene_status=scene_status,
         trace_audit=trace_audit,
+        force_crashed=force_crashed,
     )
 
     opt_geo = _to_finite_float(subtask_row.get("optimal_geodesic_m"))
@@ -608,6 +617,7 @@ def replay_run_directory(
     observations = defaultdict(list)
     report_ep_sha_by_path: dict[str, str] = {}
     report_cfg_sha_by_path: dict[str, str] = {}
+    report_arm_mismatch_by_path: set[str] = set()
     scene_meta_by_rel: dict[str, tuple[str, str, str, Any, dict[str, Any]]] = {}
     per_scene: dict[str, dict[str, Any]] = {}
     seen_scene_codes: set[str] = set()
@@ -624,24 +634,29 @@ def replay_run_directory(
             scene_status = str(rep.get("status") or "ok")
             run_cfg = rep.get("run_config")
             arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
-            exp_ingest = (
-                run_cfg.get("ingest_views")
-                if isinstance(run_cfg, Mapping) and run_cfg.get("ingest_views")
-                else (arm_sig.get("ingest_views") if isinstance(arm_sig, Mapping) else None)
+            if isinstance(run_cfg, Mapping) and "fingerprint_sha256" in run_cfg:
+                recorded_fp = str(run_cfg.get("fingerprint_sha256") or "")
+                cfg_no_fp = {k: v for k, v in run_cfg.items() if k != "fingerprint_sha256"}
+                recomputed_fp = hashlib.sha256(
+                    json.dumps(cfg_no_fp, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                if recorded_fp != recomputed_fp:
+                    raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
+            if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
+                if any(
+                    arm_sig.get(k) is not None and run_cfg.get(k) != arm_sig.get(k)
+                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
+                ):
+                    report_arm_mismatch_by_path.add(relative)
+            strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+                rep,
+                run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
+                arm_signature=(arm_sig if isinstance(arm_sig, Mapping) else None),
             )
-            has_obs_fields = (
-                bool(rep.get("observed_ingest_view_names"))
-                or bool(rep.get("missing_ingest_view_names"))
-                or int(rep.get("incomplete_surround_frames", 0) or 0) > 0
-            )
-            strict_tel = bool(
-                (isinstance(run_cfg, Mapping) and (run_cfg.get("strict_ablation_telemetry") or run_cfg.get("ingest_views") == "surround4"))
-                or (isinstance(arm_sig, Mapping) and arm_sig.get("ingest_views") == "surround4")
-                or has_obs_fields
-            )
-            parity_err = ""
-            if scene_status.lower() == "ok" and exp_ingest and strict_tel:
-                ok_parity, p_reason = validate_ingest_parity_record(rep, ingest_views=str(exp_ingest))
+            raw_err = str(rep.get("error") or "")
+            parity_err = raw_err if raw_err.startswith("ingest_parity_violation:") else ""
+            if strict_tel:
+                ok_parity, p_reason = validate_ingest_parity_record(rep, ingest_views=exp_ingest)
                 if not ok_parity:
                     scene_status = "crashed"
                     parity_err = f"ingest_parity_violation:{p_reason}"
@@ -660,6 +675,7 @@ def replay_run_directory(
                 rec = evaluate_subtask_parity(
                     sub, scene_id=scene_id, subtask_index=idx,
                     scene_status=scene_status, trace_audit=trace_map.get(sid),
+                    force_crashed=bool(parity_err),
                 )
                 rec["gt_status"] = (
                     "unknown" if "valid_gt" not in sub and rec["outcome_bucket"] == "crashed"
@@ -706,7 +722,8 @@ def replay_run_directory(
             rep_sha = report_ep_sha_by_path.get(rows[0]["report_path"], "")
             plan_cfg_sha = str(plan_row.get("run_config_sha256") or "")
             rep_cfg_sha = report_cfg_sha_by_path.get(rows[0]["report_path"], "")
-            if has_plan and ((plan_sha and rep_sha != plan_sha) or (plan_cfg_sha and rep_cfg_sha != plan_cfg_sha)):
+            arm_bad = rows[0]["report_path"] in report_arm_mismatch_by_path
+            if (has_plan and ((plan_sha and rep_sha != plan_sha) or (plan_cfg_sha and rep_cfg_sha != plan_cfg_sha))) or arm_bad:
                 status = "stale"
             else:
                 status = "read"
@@ -862,6 +879,7 @@ def build_dual_radius_summary(subtask_reports: Sequence[Mapping[str, Any]], *, s
             scene_id=str(row.get("scene_id") or scene_id),
             subtask_index=int(row.get("subtask_index") or idx),
             scene_status=str(row.get("scene_status") or "ok"),
+            force_crashed=bool(row.get("force_crashed", False)),
         )
         for idx, row in enumerate(subtask_reports, start=1)
         if isinstance(row, Mapping)

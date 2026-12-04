@@ -108,6 +108,8 @@ class TreeGraphRetriever:
         self._active_skeleton_attachments: dict[
             str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]]]
         ] = {}
+        self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
+        self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
 
     @staticmethod
     def _region_ids(meta, submap_id, room_label=None):
@@ -427,6 +429,15 @@ class TreeGraphRetriever:
                     positives.pop(link["link_id"], None)
                     self.tree.mark_source_stale(link["link_id"], stale_since_ns=stamp)
                     self.graph.mark_edge_stale(f"obs_inst:{link['link_id']}", stale_since_ns=stamp)
+                    # 同步撤销依赖已关闭正向 link_id 的骨架次级父节点归属，防止后续同步再次复活
+                    for parent_rid, child_nid, inst_src in self._inst_skeleton_links.pop(link["link_id"], ()):
+                        self.tree.mark_link_stale(
+                            parent_id=parent_rid,
+                            child_id=child_nid,
+                            stale_since_ns=stamp,
+                            required_revision=max(0, self._last_pose_revision),
+                            source_id=inst_src,
+                        )
                 self.voxel_index.set_entity_active(inst_nid, learned_ns=stamp, active=bool(positives))
                 for link in added:
                     learned_ns = link["learned_ns"]
@@ -490,6 +501,7 @@ class TreeGraphRetriever:
                         ),
                         bidirectional=True,
                     )
+            self._active_instance_links[inst_nid] = dict(positives)
 
     def on_loop_closure(
         self,
@@ -533,17 +545,28 @@ class TreeGraphRetriever:
             point = np.asarray(point, dtype=np.float64).reshape(3)
             if not np.isfinite(point).all():
                 raise ValueError("local anchor coordinates must be finite")
-            prepared.append((nid, point, ts, revision))
+            prepared.append((nid, sid, point, int(ts), int(revision)))
         self.voxel_index.on_loop_closure(
             submap_poses,
             published_ns=published_ns,
-            non_rigid_local_updates=updates,
+            non_rigid_local_updates=None,
             batch_pose_revision=batch_pose_revision,
         )
-        for nid, point, ts, revision in prepared:
+        # 按统一解析好的 (ts, revision) 同步写入体素索引与图索引，保证双库版本时间戳完全同源
+        voxel_batches: dict[tuple[int, int], dict[str, tuple[str, np.ndarray, int]]] = {}
+        for nid, sid, point, ts, revision in prepared:
+            voxel_batches.setdefault((ts, revision), {})[nid] = (sid, point, ts)
+        for (ts, revision), batch_updates in voxel_batches.items():
+            self.voxel_index.on_loop_closure(
+                {},
+                published_ns=ts,
+                non_rigid_local_updates=batch_updates,
+                batch_pose_revision=revision,
+            )
+        for nid, _sid, point, ts, revision in prepared:
             self.graph.update_local_anchor(nid, point, learned_ns=ts, required_revision=revision)
         # 即使仅发生局部位置修正，也刷新关联边的缓存距离。
-        for nid, _, _, _ in prepared:
+        for nid, _sid, _pt, _ts, _rev in prepared:
             sid = self.graph._nodes[nid].submap_id
             if sid not in submap_poses:
                 pose = self.graph.resolve_submap_pose_with_meta(sid)
@@ -652,6 +675,7 @@ class TreeGraphRetriever:
         revoke_rev = int(
             pose_revision if pose_revision is not None else max(0, self._last_pose_revision, hybrid_store.pose_revision)
         )
+        just_revoked_eids: set[str] = set()
         for old_eid in list(self._active_skeleton_attachments.keys()):
             old_sig, old_g_eids, old_tree_links = self._active_skeleton_attachments[old_eid]
             cur_item = desired_skel.get(old_eid)
@@ -665,14 +689,36 @@ class TreeGraphRetriever:
                     required_revision=revoke_rev,
                     source_id=link_source_id,
                 )
+                if "::" in link_source_id:
+                    raw_lid = link_source_id.split("::", 1)[1]
+                    rem = [
+                        row
+                        for row in self._inst_skeleton_links.get(raw_lid, ())
+                        if row != (parent_rid, child_nid, link_source_id)
+                    ]
+                    if rem:
+                        self._inst_skeleton_links[raw_lid] = rem
+                    else:
+                        self._inst_skeleton_links.pop(raw_lid, None)
             for geid in old_g_eids:
                 for full_eid in (geid, geid + "::rev"):
                     if full_eid in self.graph._edge_history:
                         self.graph._edge_history[full_eid][(revoke_ns, revoke_rev)] = None
                         self.graph._refresh_latest_edge(full_eid)
             self._active_skeleton_attachments.pop(old_eid, None)
+            just_revoked_eids.add(old_eid)
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
+            if edge_key in self._active_skeleton_attachments:
+                continue
+            skel_eid = f"topo_skel:{edge.edge_id}"
+            has_prior_history = (
+                edge_key in just_revoked_eids
+                or skel_eid in self.graph._edge_history
+                or skel_eid in self.graph._revocations
+            )
+            write_ts = max(ts, revoke_ns) if has_prior_history else ts
+            write_rev = max(rev, revoke_rev) if has_prior_history else rev
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             relation = edge.relation
@@ -682,36 +728,43 @@ class TreeGraphRetriever:
                 kind = "room" if relation == "doorway_pass" else "floor"
                 endpoints = []
                 for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
+                    ep_submap_id = obs_by_id[oid]["submap_id"]
                     meta = obs_by_id[oid].get("metadata") or {}
-                    _, room_id = self._region_ids(meta, edge.submap_id, str(name))
+                    _, room_id = self._region_ids(meta, ep_submap_id, str(name))
                     rid = room_id if kind == "room" else (
                         str(name) if str(name).startswith("floor:") else f"floor:{name}")
-                    self.graph.upsert_node(GraphNode(rid, "region", str(name), edge.submap_id,
-                                                     oid, created_ns=ts, pose_revision=rev))
-                    self.tree.add_node(node_id=rid, level=kind, label=str(name), created_ns=ts,
-                                       required_revision=rev)
+                    self.graph.upsert_node(GraphNode(rid, "region", str(name), ep_submap_id,
+                                                     oid, created_ns=write_ts, pose_revision=write_rev))
+                    self.tree.add_node(node_id=rid, level=kind, label=str(name), created_ns=write_ts,
+                                       required_revision=write_rev)
                     endpoints.append(rid)
                 for oid in sorted(source_ids):
                     obs_nid = f"obs:{oid}"
                     for rid in endpoints:
                         self.tree.link_parent(child_id=obs_nid, parent_id=rid,
-                            created_ns=ts, required_revision=rev, source_id=edge.edge_id, weight=0.5)
+                            created_ns=write_ts, required_revision=write_rev, source_id=edge.edge_id, weight=0.5)
                         tree_links.append((rid, obs_nid, str(edge.edge_id)))
                         gw_eid = f"gateway:{edge.edge_id}:{oid}:{rid}"
                         self.graph.add_edge(GraphEdge(
                             gw_eid, obs_nid, rid,
-                            EDGE_TOPO_ADJACENCY, 0.5, learned_ns=ts, pose_revision=rev,
+                            EDGE_TOPO_ADJACENCY, 0.5, learned_ns=write_ts, pose_revision=write_rev,
                             metadata={"relation": relation}))
                         g_eids.append(gw_eid)
-                        # 仅在物理边界处观测到的实例才获得次级父节点归属；使用骨架前缀限定 source_id 便于版本化撤销。
-                        for nid, history in self._instance_history.items():
-                            for h in history.values():
+                        # 仅从当前仍有效的正向实例观测创建次级父节点归属，彻底隔离已关闭/撤销的 link_id。
+                        for nid, active_links in self._active_instance_links.items():
+                            for h in active_links.values():
                                 if h["observation_id"] == oid and h["existence_status"] == "observed":
                                     inst_src = f"{edge.edge_id}::{h['link_id']}"
-                                    self.tree.link_parent(child_id=nid, parent_id=rid,
-                                        created_ns=max(ts, h["learned_ns"]), required_revision=rev,
-                                        source_id=inst_src, weight=0.5)
+                                    self.tree.link_parent(
+                                        child_id=nid,
+                                        parent_id=rid,
+                                        created_ns=max(write_ts, h["learned_ns"]),
+                                        required_revision=write_rev,
+                                        source_id=inst_src,
+                                        weight=0.5,
+                                    )
                                     tree_links.append((rid, nid, inst_src))
+                                    self._inst_skeleton_links.setdefault(h["link_id"], []).append((rid, nid, inst_src))
                 src, dst = endpoints
             else:
                 child = geometries.get(edge.child_id)
@@ -730,11 +783,11 @@ class TreeGraphRetriever:
                 if parent is None or child is None:
                     continue
                 src, dst = parent[0], child[0]
-                ts, rev = max(ts, parent[1], child[1]), max(rev, parent[2], child[2])
-            skel_eid = f"topo_skel:{edge.edge_id}"
+                write_ts = max(write_ts, parent[1], child[1])
+                write_rev = max(write_rev, parent[2], child[2])
             self.graph.add_edge(GraphEdge(
                 skel_eid, src, dst, EDGE_TOPO_ADJACENCY, 0.85,
-                learned_ns=ts, pose_revision=rev, metadata={"relation": relation},
+                learned_ns=write_ts, pose_revision=write_rev, metadata={"relation": relation},
                 distance_gated=relation not in ("doorway_pass", "stair_link")),
                 bidirectional=True)
             g_eids.append(skel_eid)

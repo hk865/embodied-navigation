@@ -597,6 +597,37 @@ def validate_ingest_parity_record(
     return True, "ok"
 
 
+def record_requires_strict_ingest_parity(
+    record: Mapping[str, Any],
+    *,
+    run_config: Mapping[str, Any] | None = None,
+    arm_signature: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """统一判断落盘或在线 episode 记录是否必须执行严格视角入库一致性门控。"""
+    exp_ingest = "front"
+    if isinstance(run_config, Mapping) and run_config.get("ingest_views"):
+        exp_ingest = normalize_ingest_views(str(run_config["ingest_views"]))
+    elif isinstance(arm_signature, Mapping) and arm_signature.get("ingest_views"):
+        exp_ingest = normalize_ingest_views(str(arm_signature["ingest_views"]))
+    has_obs_keys = any(
+        k in record
+        for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
+    )
+    explicit_tel_off = isinstance(run_config, Mapping) and (run_config.get("strict_ablation_telemetry") is False)
+    has_nondefault_obs = (
+        record.get("observed_ingest_view_names") != []
+        or record.get("missing_ingest_view_names") != []
+        or record.get("incomplete_surround_frames") != 0
+        or isinstance(record.get("incomplete_surround_frames"), bool)
+    )
+    strict_tel = bool(
+        (isinstance(run_config, Mapping) and run_config.get("strict_ablation_telemetry"))
+        or exp_ingest == "surround4"
+        or (has_obs_keys and (not explicit_tel_off or has_nondefault_obs))
+    )
+    return strict_tel, exp_ingest
+
+
 def measure_detection_foreground_surface(
     depth_m: np.ndarray | None,
     det: Any,
@@ -930,6 +961,7 @@ __all__ = [
     "normalize_map_feed_mode",
     "normalize_memory_backend",
     "normalize_surround_mode",
+    "record_requires_strict_ingest_parity",
     "render_map_attachments",
     "render_surround_images",
     "resolve_ingest_and_surround_modes",

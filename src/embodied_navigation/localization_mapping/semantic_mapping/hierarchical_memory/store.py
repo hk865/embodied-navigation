@@ -815,7 +815,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             if meta is not None and meta.keyframe_verified_obs:
                 for kid, item in list(meta.keyframe_verified_obs.items()):
                     klbl = item[0]
-                    kprod = (str(item[2]).strip() or "unknown") if len(item) >= 3 else "unknown"
+                    kprod = (
+                        (str(item[2]).strip() or "unknown")
+                        if (len(item) >= 3 and item[2] is not None)
+                        else "unknown"
+                    )
                     if kid in meta.keyframe_local_obs and kid in self.graph.keyframe_poses:
                         kp_k = self.graph.keyframe_poses[kid]
                         lk = meta.keyframe_local_obs[kid]

@@ -74,6 +74,36 @@ _VLM_KEYFRAME_WHITELIST = frozenset(
 )
 
 
+def _parse_nonneg_int_arg(raw: Any) -> int | None:
+    """严格校验可选非负整数参数，拒绝 bool、浮点及非数字字符串截断。"""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("bool is not a valid non-negative integer")
+    if isinstance(raw, (int, np.integer)):
+        val = int(raw)
+        if val < 0:
+            raise ValueError("must be non-negative")
+        return val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isdigit():
+            raise ValueError("must be an integer string")
+        return int(text)
+    raise ValueError("must be an integer")
+
+
+def _build_prefix_map_digest(c2f: Mapping[str, Any], target_label: str) -> str:
+    """严格基于历史因果前缀查询结果生成摘要，避免调用实时图/区域状态。"""
+    zone_cov = c2f.get("zone_coverage") or ()
+    top_objs = c2f.get("top_objects") or ()
+    return (
+        f"target={target_label or 'none'} | map_rev={c2f.get('map_revision', 0)} | "
+        f"zones={len(zone_cov)} | prefix_objs={len(top_objs)} | "
+        f"pose_rev={c2f.get('pose_revision', 0)}"
+    )
+
+
 def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     """查询 L0-L3 空间记忆，并按需附加全局平面图或局部深度图。"""
     daemon = ctx.daemon
@@ -81,42 +111,36 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     q = str(call.arguments.get("query") or target_label or "").strip()
     include_fp = bool(call.arguments.get("include_floorplan", False))
     include_local = bool(call.arguments.get("include_local_map", False))
-    robot_mem, _, _ = daemon.agent_pose()
-    raw_as_of = call.arguments.get("as_of_ns")
-    raw_rev = call.arguments.get("pose_revision")
-    as_of_ns: int | None = None
-    pose_revision: int | None = None
-    if raw_as_of is not None:
-        if isinstance(raw_as_of, bool):
-            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
-        try:
-            as_of_ns = int(raw_as_of)
-        except (TypeError, ValueError):
-            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
-    if raw_rev is not None:
-        if isinstance(raw_rev, bool):
-            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
-        try:
-            pose_revision = int(raw_rev)
-        except (TypeError, ValueError):
-            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
+    try:
+        as_of_ns = _parse_nonneg_int_arg(call.arguments.get("as_of_ns"))
+    except ValueError:
+        return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
+    try:
+        pose_revision = _parse_nonneg_int_arg(call.arguments.get("pose_revision"))
+    except ValueError:
+        return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
     is_explicit_prefix = as_of_ns is not None or pose_revision is not None
+    # 显式因果前缀回放严禁读取当前实时机器人位姿、文本编码器与实时地图渲染/摘要，防止未来姿态或文本权重泄漏
+    robot_mem = None if is_explicit_prefix else daemon.agent_pose()[0]
     q_emb = (
         daemon.vision_client.embed_text(f"a photo of a {q}")
         if (not is_explicit_prefix and daemon.vision_client is not None and daemon.vision_has_embed and q)
         else None
     )
     if hasattr(daemon, "query_world_memory"):
-        c2f = daemon.query_world_memory(
-            q,
-            robot_xyz=robot_mem,
-            query_embedding=q_emb,
-            top_k_objects=5,
-            top_k_keyframes=3,
-            max_l3_images=2,
-            as_of_ns=as_of_ns,
-            pose_revision=pose_revision,
-        )
+        try:
+            c2f = daemon.query_world_memory(
+                q,
+                robot_xyz=robot_mem,
+                query_embedding=q_emb,
+                top_k_objects=5,
+                top_k_keyframes=3,
+                max_l3_images=2,
+                as_of_ns=as_of_ns,
+                pose_revision=pose_revision,
+            )
+        except ValueError as exc:
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": str(exc)}, is_error=True)
     else:
         if is_explicit_prefix:
             return ToolResult(
@@ -135,13 +159,16 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         )
     # 若调用方显式指定历史前缀则严格透传至 deferred_scan_keyframes；否则运行实时延迟扫描
     if is_explicit_prefix:
-        def_hits, def_rgbs = daemon.deferred_scan_keyframes(
-            q,
-            c2f["top_keyframes"],
-            max_kfs=2,
-            as_of_ns=as_of_ns,
-            pose_revision=pose_revision,
-        )
+        try:
+            def_hits, def_rgbs = daemon.deferred_scan_keyframes(
+                q,
+                c2f["top_keyframes"],
+                max_kfs=2,
+                as_of_ns=as_of_ns,
+                pose_revision=pose_revision,
+            )
+        except ValueError as exc:
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": str(exc)}, is_error=True)
     else:
         def_hits, def_rgbs = daemon.deferred_scan_keyframes(
             q,
@@ -157,7 +184,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         for kf in c2f["top_keyframes"]
     ]
     imgs: list[ImageAttachment] = []
-    if include_fp or include_local:
+    if not is_explicit_prefix and (include_fp or include_local):
         seq = ctx.next_seq()
         imgs.extend(
             render_map_attachments(
@@ -181,7 +208,11 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     payload: dict[str, object] = {
         "query": q,
         "map_revision": c2f["map_revision"],
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": (
+            _build_prefix_map_digest(c2f, target_label)
+            if is_explicit_prefix
+            else build_compact_map_digest(daemon, target_label)
+        ),
         "top1_prob": c2f["top1_prob"],
         "confidence_margin": c2f["confidence_margin"],
         "needs_l3_verification": c2f["needs_l3_verification"],
@@ -197,6 +228,9 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         ),
         "candidates": [] if is_explicit_prefix else daemon.current_candidates(target_label),
     }
+    if is_explicit_prefix:
+        payload["as_of_ns"] = c2f.get("as_of_ns", as_of_ns)
+        payload["pose_revision"] = c2f.get("pose_revision", pose_revision)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -328,8 +362,20 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     except (TypeError, ValueError):
         bearing = 0.0
     obs = daemon.sim.get_sensor_observations()
-    depth_arr = obs.get("depth_sensor")
-    if not isinstance(depth_arr, np.ndarray) or depth_arr.ndim < 2 or depth_arr.size == 0:
+    raw_depth = obs.get("depth_sensor")
+    depth_arr = (
+        daemon._validate_depth_array(raw_depth)
+        if hasattr(daemon, "_validate_depth_array")
+        else (
+            raw_depth
+            if isinstance(raw_depth, np.ndarray)
+            and raw_depth.shape[0] > 0
+            and raw_depth.shape[1] > 0
+            and (raw_depth.ndim == 2 or (raw_depth.ndim == 3 and raw_depth.shape[2] == 1))
+            else None
+        )
+    )
+    if depth_arr is None:
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
@@ -346,7 +392,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
         )
         live_K = daemon._build_camera_K(depth_arr, has_sensor_pose=has_sp)
-        # 若当前位姿或标定已相对 current_kf_id 移动/切换且有实时 RGB，同步写入真实实时来源帧以防冒充旧 RGB 证据
+        # 若当前位姿或标定已相对 current_kf_id 移动/切换，必须以成对有效的实时 RGB-D 新建来源帧，否则直接拒绝落盘
         kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
         cur_obs = (
             daemon.causal_ledger.get_observation(daemon.current_kf_id)
@@ -359,17 +405,27 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
             and "K" in cur_meta
             and "T_body_cam_optical" in cur_meta
+            and int(cur_meta.get("height", -1)) == int(depth_arr.shape[0])
+            and int(cur_meta.get("width", -1)) == int(depth_arr.shape[1])
             and np.allclose(live_K, np.asarray(cur_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
             and np.allclose(live_T_bc, np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
         )
-        raw_rgb = obs.get("color_sensor")
-        if (
-            not pose_aligned
-            and hasattr(daemon, "_record_observation_and_keyframe")
-            and hasattr(daemon, "_extract_rgb_uint8")
-            and daemon._extract_rgb_uint8(raw_rgb) is not None
-        ):
-            rgb_live = daemon._extract_rgb_uint8(raw_rgb)
+        if not pose_aligned:
+            rgb_live = (
+                daemon._extract_rgb_uint8(obs.get("color_sensor"))
+                if hasattr(daemon, "_extract_rgb_uint8")
+                else None
+            )
+            if (
+                not hasattr(daemon, "_record_observation_and_keyframe")
+                or rgb_live is None
+                or rgb_live.shape[:2] != depth_arr.shape[:2]
+            ):
+                return ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={"grounded": False, "reason": "stale_keyframe_missing_matching_live_rgbd"},
+                )
             seq_obs = daemon.memory.allocate_step_seq()
             clr_m, sec_clr = daemon.occ_grid.estimate_clearance_profile(
                 robot_mem, num_sectors=16, max_range_m=4.5

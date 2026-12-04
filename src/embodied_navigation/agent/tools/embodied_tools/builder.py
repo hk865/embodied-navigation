@@ -177,6 +177,8 @@ def build_agent_tools(
                         "query": {"type": "string"},
                         "include_floorplan": {"type": "boolean", "default": False},
                         "include_local_map": {"type": "boolean", "default": False},
+                        "as_of_ns": {"type": "integer", "minimum": 0},
+                        "pose_revision": {"type": "integer", "minimum": 0},
                     },
                     "required": ["query"],
                 },

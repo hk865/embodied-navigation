@@ -221,8 +221,8 @@ class ObjectNavFinishVerifier:
                     )
                     return self._finalize_gate_result(res)
 
-        # 当启用精确像素掩码分割后端时，要求当前关键帧具备视觉掩码共识；若无当前前视关键帧则一律直接拒绝。
-        if self.daemon.vision_has_seg and kf_id is None:
+        # 无论是否启用语义分割后端，均要求存在当前前视关键帧 ID，禁止回退到对象级跨帧来源。
+        if kf_id is None:
             res = FinishCheckResult(
                 allowed=False,
                 reason="missing_current_keyframe",
@@ -257,156 +257,194 @@ class ObjectNavFinishVerifier:
                         cand_matches,
                         key=lambda d: float(getattr(d, "surface_distance_m", float("inf"))),
                     )
-            if surface_det is not None:
-                depth_m = None
-                sim = getattr(self.daemon, "sim", None)
-                if sim is not None and hasattr(sim, "get_sensor_observations"):
-                    obs = sim.get_sensor_observations()
-                    if isinstance(obs, dict):
-                        depth_m = obs.get("depth_sensor")
-                cur_obs = (
-                    self.daemon.causal_ledger.get_observation(kf_id)
-                    if (
-                        kf_id is not None
-                        and hasattr(self.daemon, "causal_ledger")
-                        and self.daemon.causal_ledger is not None
-                    )
-                    else None
+            if surface_det is None:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="missing_current_detection_for_surface_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "hint": "STOP rejected: strict surface distance gate requires a matching foreground detection on the current frame.",
+                    },
                 )
-                obs_meta = cur_obs.metadata if cur_obs is not None else {}
-                meas_K: Any = obs_meta.get("K")
-                meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
-                meas_T_wb: Any = None
-                meas_origin_xy: tuple[float, float] | None = None
-                meas_origin_yaw: float | None = None
-                live_depth_ok = isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0
+                return self._finalize_gate_result(res)
+            depth_m = None
+            sim = getattr(self.daemon, "sim", None)
+            if sim is not None and hasattr(sim, "get_sensor_observations"):
+                obs = sim.get_sensor_observations()
+                if isinstance(obs, dict):
+                    depth_m = obs.get("depth_sensor")
+            cur_obs = (
+                self.daemon.causal_ledger.get_observation(kf_id)
                 if (
-                    sim is not None
-                    and hasattr(self.daemon, "_resolve_view_pose_mem")
-                    and hasattr(self.daemon, "_build_camera_K")
+                    kf_id is not None
+                    and hasattr(self.daemon, "causal_ledger")
+                    and self.daemon.causal_ledger is not None
+                )
+                else None
+            )
+            obs_meta = cur_obs.metadata if cur_obs is not None else {}
+            meas_K: Any = obs_meta.get("K")
+            meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
+            meas_T_wb: Any = None
+            meas_origin_xy: tuple[float, float] | None = None
+            meas_origin_yaw: float | None = None
+            live_depth_ok = (
+                isinstance(depth_m, np.ndarray)
+                and (
+                    depth_m.ndim == 2
+                    or (depth_m.ndim == 3 and depth_m.shape[2] == 1)
+                )
+                and depth_m.shape[0] > 0
+                and depth_m.shape[1] > 0
+            )
+            if (
+                sim is not None
+                and hasattr(self.daemon, "_resolve_view_pose_mem")
+                and hasattr(self.daemon, "_build_camera_K")
+            ):
+                sensor_poses = capture_sensor_poses(sim)
+                _, _, _, live_T_wb, live_T_bc, live_has_sp = self.daemon._resolve_view_pose_mem(
+                    SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
+                )
+                aligned_live = False
+                if (
+                    live_depth_ok
+                    and cur_obs is not None
+                    and "K" in obs_meta
+                    and "T_body_cam_optical" in obs_meta
+                    and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])  # type: ignore[union-attr]
+                    and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])  # type: ignore[union-attr]
                 ):
-                    sensor_poses = capture_sensor_poses(sim)
-                    _, _, _, live_T_wb, live_T_bc, live_has_sp = self.daemon._resolve_view_pose_mem(
-                        SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
+                    live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                    kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
+                    aligned_live = bool(
+                        kf_pose is not None
+                        and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
+                        and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                        and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
                     )
-                    aligned_live = False
-                    if (
-                        live_depth_ok
-                        and cur_obs is not None
-                        and "K" in obs_meta
-                        and "T_body_cam_optical" in obs_meta
-                        and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])  # type: ignore[union-attr]
-                        and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])  # type: ignore[union-attr]
-                    ):
-                        live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
-                        kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
-                        aligned_live = bool(
-                            kf_pose is not None
-                            and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
-                            and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
-                            and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
-                        )
-                    else:
-                        live_K = (
-                            self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
-                            if live_depth_ok
-                            else None
-                        )
-                    if aligned_live:
-                        meas_K = live_K
-                        meas_T_bc = live_T_bc
-                    elif (
-                        cur_obs is not None
-                        and cur_obs.depth_16bit_png_ref
-                        and Path(cur_obs.depth_16bit_png_ref).is_file()
-                        and "K" in obs_meta
-                        and "T_body_cam_optical" in obs_meta
-                        and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
-                    ):
-                        # 独立于实时深度传感器是否缺失，回读冻结深度并投回世界系计算相对当前机器人基座的水平距与实时方位角
+                else:
+                    live_K = (
+                        self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                        if live_depth_ok
+                        else None
+                    )
+                if aligned_live:
+                    # 对齐实时分支同样投影到机器人基座世界坐标并扣减 yaw_rad，避免相机偏航安装角与 swept_clearance 错位
+                    meas_K = live_K
+                    meas_T_bc = live_T_bc
+                    meas_T_wb = live_T_wb
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+                elif (
+                    cur_obs is not None
+                    and cur_obs.depth_16bit_png_ref
+                    and Path(cur_obs.depth_16bit_png_ref).is_file()
+                    and "K" in obs_meta
+                    and "T_body_cam_optical" in obs_meta
+                    and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
+                ):
+                    # 独立于实时深度传感器是否缺失，回读冻结深度并投回世界系计算相对当前机器人基座的水平距与实时方位角
+                    try:
                         depth_m = load_depth_16bit_png(
                             Path(cur_obs.depth_16bit_png_ref),
                             scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
                         )
-                        meas_K = obs_meta["K"]
-                        meas_T_bc = obs_meta["T_body_cam_optical"]
-                        meas_T_wb = self.daemon.memory.graph.keyframe_poses[kf_id]
-                        meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
-                        meas_origin_yaw = float(yaw_rad)
-                    elif cur_obs is not None:
+                    except (OSError, ValueError) as exc:
                         res = FinishCheckResult(
                             allowed=False,
-                            reason="stale_current_keyframe_for_surface_gate",
+                            reason="corrupt_frozen_depth_for_surface_gate",
                             metadata={
                                 **ver.to_dict(),
                                 "current_kf_id": kf_id,
-                                "hint": "Current keyframe observation is misaligned or missing live/frozen depth; re-inspect before stopping.",
+                                "error": str(exc),
+                                "hint": "Frozen keyframe depth PNG is unreadable; re-inspect before stopping.",
                             },
                         )
                         return self._finalize_gate_result(res)
-                    else:
-                        meas_K = live_K
-                        meas_T_bc = live_T_bc
-                measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
-                    depth_m,
-                    surface_det,
-                    K=meas_K,
-                    T_body_cam_optical=meas_T_bc,
-                    T_world_body=meas_T_wb,
-                    origin_world_xy=meas_origin_xy,
-                    origin_yaw_rad=meas_origin_yaw,
-                )
-                if measured_surface_m is None:
+                    meas_K = obs_meta["K"]
+                    meas_T_bc = obs_meta["T_body_cam_optical"]
+                    meas_T_wb = self.daemon.memory.graph.keyframe_poses[kf_id]
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+                elif cur_obs is not None:
                     res = FinishCheckResult(
                         allowed=False,
-                        reason="unmeasurable_surface_distance_for_gate",
+                        reason="stale_current_keyframe_for_surface_gate",
                         metadata={
                             **ver.to_dict(),
-                            "max_surface_distance_m": self.max_surface_distance_m,
-                            "hint": "STOP rejected: valid foreground depth could not be measured under strict surface distance gate.",
+                            "current_kf_id": kf_id,
+                            "hint": "Current keyframe observation is misaligned or missing live/frozen depth; re-inspect before stopping.",
                         },
                     )
                     return self._finalize_gate_result(res)
-                bearing_deg = (
-                    float(live_bearing_deg)
-                    if live_bearing_deg is not None
-                    else float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+                else:
+                    meas_K = live_K
+                    meas_T_bc = live_T_bc
+                    meas_T_wb = live_T_wb
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+            measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
+                depth_m,
+                surface_det,
+                K=meas_K,
+                T_body_cam_optical=meas_T_bc,
+                T_world_body=meas_T_wb,
+                origin_world_xy=meas_origin_xy,
+                origin_yaw_rad=meas_origin_yaw,
+            )
+            if measured_surface_m is None:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="unmeasurable_surface_distance_for_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "hint": "STOP rejected: valid foreground depth could not be measured under strict surface distance gate.",
+                    },
                 )
-                grid = getattr(self.daemon, "occ_grid", None)
-                sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))
-                         if grid is not None else None)
-                obstacle = sweep["obstacle_m"] if sweep else None
-                if (
-                    measured_surface_m > self.max_surface_distance_m
-                    and (obstacle is None or obstacle >= self.min_forward_clearance_m)
-                ):
-                    clearance_m = sweep["verified_free_m"] if sweep else None
-                    clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
-                    near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25
-                    approach_hint = (
-                        "goto_pixel(..., standoff_m=0.15)"
-                        if float(measured_surface_m) <= near_thresh
-                        else "goto_pixel(...) without overriding standoff_m"
-                    )
-                    res = FinishCheckResult(
-                        allowed=False,
-                        reason="target_surface_too_far",
-                        metadata={
-                            **ver.to_dict(),
-                            "measured_surface_m": measured_surface_m,
-                            "max_surface_distance_m": self.max_surface_distance_m,
-                            "forward_clearance_m": clearance_m,
-                            "forward_clearance_evidence": sweep,
-                            "bearing_deg": round(bearing_deg, 1),
-                            "hint": (
-                                f"STOP rejected: visible '{self.target_category}' foreground depth is "
-                                f"{measured_surface_m:.2f} m (> {self.max_surface_distance_m:.2f} m strict gate) "
-                                f"with {clr_note} walkable clearance ahead (bearing {bearing_deg:+.0f}deg). "
-                                f"Approach closer via {approach_hint} or maneuver before stopping."
-                            ),
-                        },
-                    )
-                    return self._finalize_gate_result(res)
+                return self._finalize_gate_result(res)
+            bearing_deg = (
+                float(live_bearing_deg)
+                if live_bearing_deg is not None
+                else float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+            )
+            grid = getattr(self.daemon, "occ_grid", None)
+            sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))
+                     if grid is not None else None)
+            obstacle = sweep["obstacle_m"] if sweep else None
+            if (
+                measured_surface_m > self.max_surface_distance_m
+                and (obstacle is None or obstacle >= self.min_forward_clearance_m)
+            ):
+                clearance_m = sweep["verified_free_m"] if sweep else None
+                clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
+                near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25
+                approach_hint = (
+                    "goto_pixel(..., standoff_m=0.15)"
+                    if float(measured_surface_m) <= near_thresh
+                    else "goto_pixel(...) without overriding standoff_m"
+                )
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="target_surface_too_far",
+                    metadata={
+                        **ver.to_dict(),
+                        "measured_surface_m": measured_surface_m,
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "forward_clearance_m": clearance_m,
+                        "forward_clearance_evidence": sweep,
+                        "bearing_deg": round(bearing_deg, 1),
+                        "hint": (
+                            f"STOP rejected: visible '{self.target_category}' foreground depth is "
+                            f"{measured_surface_m:.2f} m (> {self.max_surface_distance_m:.2f} m strict gate) "
+                            f"with {clr_note} walkable clearance ahead (bearing {bearing_deg:+.0f}deg). "
+                            f"Approach closer via {approach_hint} or maneuver before stopping."
+                        ),
+                    },
+                )
+                return self._finalize_gate_result(res)
 
         if not ver.allowed and self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3":
             hint = (

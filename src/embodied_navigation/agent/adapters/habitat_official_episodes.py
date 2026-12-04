@@ -29,6 +29,7 @@ from embodied_navigation.agent.runtime import StrictIngestParityError
 from embodied_navigation.agent.tools.observation_views import (
     normalize_ingest_views,
     normalize_memory_backend,
+    record_requires_strict_ingest_parity,
     resolve_ingest_and_surround_modes,
     validate_ingest_parity_record,
 )
@@ -990,6 +991,18 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
     rows: list[dict[str, Any]] = []
     for rec in records:
         rec_status = str(rec.get("status") or "ok")
+        rec_err = str(rec.get("error") or "")
+        run_cfg = rec.get("run_config")
+        strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+            rec,
+            run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
+        )
+        parity_bad = rec_err.startswith("ingest_parity_violation:")
+        if strict_tel and not parity_bad:
+            ok_p, _ = validate_ingest_parity_record(rec, ingest_views=exp_ingest)
+            if not ok_p:
+                parity_bad = True
+                rec_status = "crashed"
         scene_id = str(rec.get("scene_id") or "")
         ep_id = str(rec.get("episode_id") or "")
         subs = [sub for sub in (rec.get("subtasks") or ()) if isinstance(sub, Mapping)]
@@ -999,6 +1012,7 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
                     **sub,
                     "scene_id": scene_id,
                     "scene_status": rec_status,
+                    "force_crashed": parity_bad,
                     "episode_id": ep_id,
                     "subtask_id": str(sub.get("subtask_id") or f"sub_{idx}"),
                     "subtask_index": idx,
@@ -1010,6 +1024,7 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
                 rows.append({
                     "scene_id": scene_id,
                     "scene_status": rec_status,
+                    "force_crashed": parity_bad,
                     "episode_id": ep_id,
                     "subtask_id": f"sub_{idx}",
                     "subtask_index": idx,
@@ -1298,8 +1313,42 @@ def _enrich_episode_record(
         sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
+    # 严格先行使用原始未清洗遥测字段做一致性校验，防止默认值或强转掩盖缺失/类型异常
+    raw_obs_views = rep.get("observed_ingest_view_names")
+    raw_miss_views = rep.get("missing_ingest_view_names")
+    raw_inc_frames = rep.get("incomplete_surround_frames")
+    has_ingest_keys = any(
+        k in rep for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
+    )
+    exp_ingest = str(run_config.get("ingest_views") or "front")
+    strict_telemetry = bool(run_config.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_ingest_keys)
+    ok_parity = True
+    parity_reason = "ok"
+    if strict_telemetry:
+        ok_parity, parity_reason = validate_ingest_parity_record(rep, ingest_views=exp_ingest)
+
+    safe_obs_views = (
+        sorted(str(v) for v in raw_obs_views)
+        if isinstance(raw_obs_views, (list, tuple))
+        else []
+    )
+    safe_miss_views = (
+        sorted(str(v) for v in raw_miss_views)
+        if isinstance(raw_miss_views, (list, tuple))
+        else []
+    )
+    safe_inc_frames = (
+        int(raw_inc_frames)
+        if (isinstance(raw_inc_frames, int) and not isinstance(raw_inc_frames, bool))
+        else 0
+    )
+
     if not aligned:
-        err_msg = f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
+        err_msg = (
+            f"ingest_parity_violation:{parity_reason}"
+            if not ok_parity
+            else f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
+        )
         fallback_subs = [
             {
                 "subtask_id": st.subtask_id,
@@ -1322,9 +1371,9 @@ def _enrich_episode_record(
             "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0,
             "episode_all_subtasks_sr_1_0m": 0.0,
-            "observed_ingest_view_names": sorted(str(v) for v in (rep.get("observed_ingest_view_names") or ())),
-            "missing_ingest_view_names": sorted(str(v) for v in (rep.get("missing_ingest_view_names") or ())),
-            "incomplete_surround_frames": int(rep.get("incomplete_surround_frames", 0) or 0),
+            "observed_ingest_view_names": safe_obs_views,
+            "missing_ingest_view_names": safe_miss_views,
+            "incomplete_surround_frames": safe_inc_frames,
             "error": err_msg,
             "subtasks": fallback_subs,
         }
@@ -1346,9 +1395,9 @@ def _enrich_episode_record(
         "episode_all_subtasks_sr_1_0m": (1.0 if (sr_100_flags and all(sr_100_flags)) else 0.0),
         "episode_headline_sr": float(bool(enriched_subs) and all(sub["headline_metrics"]["sr"] for sub in enriched_subs)),
         "subtasks_count": len(enriched_subs),
-        "observed_ingest_view_names": sorted(str(v) for v in (rep.get("observed_ingest_view_names") or ())),
-        "missing_ingest_view_names": sorted(str(v) for v in (rep.get("missing_ingest_view_names") or ())),
-        "incomplete_surround_frames": int(rep.get("incomplete_surround_frames", 0) or 0),
+        "observed_ingest_view_names": safe_obs_views,
+        "missing_ingest_view_names": safe_miss_views,
+        "incomplete_surround_frames": safe_inc_frames,
         "sr": rep.get("sr", 0.0),
         "first_stop_sr": rep.get("first_stop_sr", 0.0),
         "osr": rep.get("osr", 0.0),
@@ -1361,18 +1410,36 @@ def _enrich_episode_record(
         "dual_radius_summary": rep.get("dual_radius_summary") or {},
         "subtasks": enriched_subs,
     }
-    has_ingest_keys = any(
-        k in rep for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
-    )
-    exp_ingest = str(run_config.get("ingest_views") or "front")
-    if run_config.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_ingest_keys:
-        ok_parity, parity_reason = validate_ingest_parity_record(out_rec, ingest_views=exp_ingest)
-        if not ok_parity:
-            out_rec["status"] = "crashed"
-            out_rec["error"] = f"ingest_parity_violation:{parity_reason}"
-            out_rec["episode_all_subtasks_sr_0_25m"] = 0.0
-            out_rec["episode_all_subtasks_sr_1_0m"] = 0.0
-            out_rec["episode_headline_sr"] = 0.0
+    if not ok_parity:
+        violation_err = f"ingest_parity_violation:{parity_reason}"
+        out_rec["status"] = "crashed"
+        out_rec["error"] = violation_err
+        out_rec["sr"] = 0.0
+        out_rec["first_stop_sr"] = 0.0
+        out_rec["osr"] = 0.0
+        out_rec["spl"] = 0.0
+        out_rec["episode_all_subtasks_sr_0_25m"] = 0.0
+        out_rec["episode_all_subtasks_sr_1_0m"] = 0.0
+        out_rec["episode_headline_sr"] = 0.0
+        for idx, sub in enumerate(enriched_subs, start=1):
+            sub["termination_reason"] = violation_err
+            sub["sr"] = 0.0
+            sub["first_stop_sr"] = 0.0
+            sub["osr"] = 0.0
+            sub["spl"] = 0.0
+            crashed_parity = evaluate_subtask_parity(
+                sub, scene_id=ep.scene_id, subtask_index=idx,
+                scene_status="crashed", force_crashed=True,
+            )["metrics"]
+            sub["official_parity"] = crashed_parity
+            sub["headline_metrics"] = crashed_parity[headline_column]
+        out_rec["dual_radius_summary"] = build_dual_radius_summary(
+            [
+                {**sub, "scene_id": ep.scene_id, "scene_status": "crashed", "force_crashed": True}
+                for sub in enriched_subs
+            ],
+            scene_id=ep.scene_id,
+        )
     return out_rec
 
 
@@ -1851,12 +1918,16 @@ def _run_official_benchmark_locked(
             return False
         if rc != exp_cfg:
             return False
-        exp_ingest = str(exp_cfg.get("ingest_views") or "front")
-        has_obs = bool(existing.get("observed_ingest_view_names")) or bool(existing.get("missing_ingest_view_names")) or int(existing.get("incomplete_surround_frames", 0) or 0) > 0
-        if exp_cfg.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_obs:
+        strict_tel, exp_ingest = record_requires_strict_ingest_parity(existing, run_config=exp_cfg)
+        if strict_tel:
             ok_parity, _ = validate_ingest_parity_record(existing, ingest_views=exp_ingest)
             if not ok_parity:
                 return False
+        if any(
+            isinstance(sub, Mapping) and str(sub.get("termination_reason") or "").startswith("ingest_parity_violation:")
+            for sub in (existing.get("subtasks") or ())
+        ):
+            return False
         return True
 
     def _record_failure(
