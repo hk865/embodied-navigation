@@ -373,7 +373,14 @@ def main(argv=None) -> int:
         while not stop.is_set():
             executor.spin_once(timeout_sec=0.1)
     finally:
-        node.begin_shutdown_and_wait()
+        try:
+            node.begin_shutdown_and_wait()
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend shutdown barrier failed: {err}", file=sys.stderr)
+            exit_code = 1
+
         try:
             timer = getattr(node, "_poll_timer", None)
             if timer is not None:
@@ -381,6 +388,13 @@ def main(argv=None) -> int:
                     timer.cancel()
                 if hasattr(node, "destroy_timer"):
                     node.destroy_timer(timer)
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend timer teardown failed: {err}", file=sys.stderr)
+            exit_code = 1
+
+        try:
             executor.shutdown()
         except Exception as error:
             err = f"{type(error).__name__}: {error}"
@@ -388,24 +402,41 @@ def main(argv=None) -> int:
             print(f"SLAM backend executor shutdown failed: {err}", file=sys.stderr)
             exit_code = 1
 
-        # 所有在途回调已在 begin_shutdown_and_wait() 退出，主线程按目录独立保护排空 spool 末帧。
+        # 所有在途回调已在 begin_shutdown_and_wait() 退出，主线程逐帧独立保护排空 spool。
         try:
-            if node.spool.is_dir():
-                for directory in ready_directories(node.spool):
-                    node.ingest(directory)
+            ready_dirs = ready_directories(node.spool) if node.spool.is_dir() else []
         except Exception as error:
             err = f"{type(error).__name__}: {error}"
             backend.last_error = err
-            print(f"SLAM backend spool drain failed: {err}", file=sys.stderr)
+            print(f"SLAM backend spool scan failed: {err}", file=sys.stderr)
             exit_code = 1
+            ready_dirs = []
+        for directory in ready_dirs:
+            try:
+                node.ingest(directory)
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(
+                    f"SLAM backend spool drain failed ({directory.name}): {err}",
+                    file=sys.stderr,
+                )
+                exit_code = 1
 
         try:
             node.destroy_node()
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend destroy_node failed: {err}", file=sys.stderr)
+            exit_code = 1
+
+        try:
             rclpy.shutdown()
         except Exception as error:
             err = f"{type(error).__name__}: {error}"
             backend.last_error = err
-            print(f"SLAM backend ROS shutdown failed: {err}", file=sys.stderr)
+            print(f"SLAM backend rclpy shutdown failed: {err}", file=sys.stderr)
             exit_code = 1
 
         if args.save_map is not None:

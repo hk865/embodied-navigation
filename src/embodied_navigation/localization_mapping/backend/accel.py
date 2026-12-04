@@ -52,12 +52,13 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
         if not _CPP_SOURCE.is_file():
             return None, f"missing C++ accelerator source: {_CPP_SOURCE}"
         digest = hashlib.sha256(_CPP_SOURCE.read_bytes()).hexdigest()[:16]
+        arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
+        out_dir = _cache_dir()
+        so_path = out_dir / f"libslam_backend_accel_{arch}_{digest}.so"
+        so_cached = so_path.is_file()
     except OSError as error:
-        return None, f"failed to read C++ accelerator source: {error}"
-    arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
-    out_dir = _cache_dir()
-    so_path = out_dir / f"libslam_backend_accel_{arch}_{digest}.so"
-    if not so_path.is_file():
+        return None, f"failed to probe C++ accelerator cache/source: {error}"
+    if not so_cached:
         cxx = shutil.which("g++")
         eigen_inc = _find_eigen_include()
         if cxx is None:
@@ -88,14 +89,18 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+                lines = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+                err = lines[-1] if lines else f"exit {proc.returncode}"
                 return None, f"g++ compilation failed: {err}"
             tmp_path.replace(so_path)
         except (OSError, subprocess.SubprocessError) as error:
             return None, f"C++ accelerator build failed: {error}"
         finally:
             if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     try:
         lib = ctypes.CDLL(str(so_path))
         _bind_signatures(lib)

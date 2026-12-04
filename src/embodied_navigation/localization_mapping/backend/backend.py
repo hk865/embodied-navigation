@@ -703,7 +703,14 @@ class SlamBackend:
     def _graph_points_body_list(self) -> list[np.ndarray]:
         return [self._node_points_body(i) for i in range(len(self.graph.keys))]
 
-    def _record_planar_ba_stats(self, result: PlanarBaResult, *, is_window: bool, committed: bool) -> None:
+    def _record_planar_ba_stats(
+        self,
+        result: PlanarBaResult,
+        *,
+        is_window: bool,
+        committed: bool,
+        eligible: bool = True,
+    ) -> None:
         self._stats["planar_ba_attempts"] += 1
         if result.used_cpp:
             self._stats["planar_ba_runs"] += 1
@@ -713,7 +720,7 @@ class SlamBackend:
             self._stats["planar_ba_wall_s"] = float(self._stats["planar_ba_wall_s"]) + float(result.wall_s)
             if committed:
                 self._stats["planar_ba_committed"] += 1
-        elif accel.get_accel_lib() is None and len(self.graph.poses) > 1:
+        elif eligible and accel.get_accel_lib() is None:
             self._stats["planar_ba_skipped_no_cpp"] += 1
 
     def refine_planar_ba(
@@ -736,7 +743,12 @@ class SlamBackend:
                 wall_s=0.0,
                 used_cpp=False,
             )
-            self._record_planar_ba_stats(result, is_window=False, committed=False)
+            self._record_planar_ba_stats(
+                result,
+                is_window=False,
+                committed=False,
+                eligible=len(self.graph.poses) > 1,
+            )
             return result
         c = self.config
         result = refine_poses_oriented_planar_ba(
@@ -760,7 +772,12 @@ class SlamBackend:
             and result.accepted_steps > 0
             and len(result.poses) == len(self.graph.poses)
         )
-        self._record_planar_ba_stats(result, is_window=False, committed=committed)
+        self._record_planar_ba_stats(
+            result,
+            is_window=False,
+            committed=committed,
+            eligible=len(self.graph.poses) > 1,
+        )
         if committed:
             self.graph.poses = [p.copy() for p in result.poses]
             self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
@@ -798,7 +815,12 @@ class SlamBackend:
             inner_iterations=c.planar_ba_online_iterations if inner_iterations is None else int(inner_iterations),
         )
         committed = bool(result.used_cpp and result.clusters_used > 0 and result.accepted_steps > 0 and updated_map)
-        self._record_planar_ba_stats(result, is_window=True, committed=committed)
+        self._record_planar_ba_stats(
+            result,
+            is_window=True,
+            committed=committed,
+            eligible=(len(self.graph.poses) > 2 and win > 1),
+        )
         if committed:
             pose_updates = {}
             for node_idx, pose in updated_map.items():

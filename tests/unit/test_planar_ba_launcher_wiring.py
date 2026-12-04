@@ -431,7 +431,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
         non_backend_pos = text.index('[[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue')
-        backend_term_pos = text.index('if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then')
+        backend_term_pos = text.index('kill -TERM "$BACKEND"', non_backend_pos)
         self.assertLess(non_backend_pos, backend_term_pos)
         backend_block = text[backend_term_pos : backend_term_pos + 500]
         match = re.search(r"deadline=\$\(\(SECONDS \+ (\d+)\)\)", backend_block)
@@ -834,12 +834,13 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                     node_mod = importlib.import_module(NODE_MODULE)
                     orig_rmtree = node_mod.shutil.rmtree
 
-                    def _fail_spool_rmtree(path, *a, **kw):
-                        if Path(path).resolve().parent == spool.resolve():
+                    def _fail_first_spool_rmtree(path, *a, **kw):
+                        p = Path(path)
+                        if p.resolve().parent == spool.resolve() and p.name == "kf_0_0":
                             raise PermissionError("rmtree blocked")
                         return orig_rmtree(path, *a, **kw)
 
-                    with mock.patch.object(node_mod.shutil, "rmtree", side_effect=_fail_spool_rmtree):
+                    with mock.patch.object(node_mod.shutil, "rmtree", side_effect=_fail_first_spool_rmtree):
                         rc = node_mod.main(
                             [
                                 "--spool",
@@ -863,7 +864,8 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("node_destroy", events)
             self.assertIn("rclpy_shutdown", events)
-            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 1)
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 2)
+            self.assertFalse((spool / "kf_0_1").exists(), "healthy trailing keyframe must still be drained")
             status_data = json.loads(status_file.read_text(encoding="utf-8"))
             self.assertIn("rmtree blocked", status_data["last_error"])
 
@@ -983,7 +985,7 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertIn("simulated finalize failure", status_data["finalize"]["error"])
             self.assertIn("simulated finalize failure", status_data["last_error"])
 
-    def test_map_store_save_preserves_unrelated_files_cleans_expired_and_survives_publish_rollback_failures(self) -> None:
+    def test_map_store_save_rejects_corrupt_manifest_preserves_unrelated_files_and_cleans_expired(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mapstore-atomic-") as td:
             root = Path(td)
             target = root / "map"
@@ -992,6 +994,9 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             for idx, (stamp_ns, T, pts) in enumerate(frames):
                 store_a.add(Keyframe((0, idx), stamp_ns, T, F.T_BODY_LIDAR, pts), T, np.zeros((20, 60)))
             store_a.save(target)
+            old_files = [
+                row["file"] for row in json.loads((target / "map.json").read_text(encoding="utf-8"))["keyframes"]
+            ]
             # Add unrelated non-map files inside target directory that must never be deleted.
             (target / "README.txt").write_text("keep me", encoding="utf-8")
             (target / "extra_dir").mkdir()
@@ -1020,11 +1025,7 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertTrue((target / "extra_dir" / "notes.json").is_file())
             self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
 
-            # 2. Failure during publish replace (on colliding keyframe) rolls back cleanly.
-            store_collide = MapStore()
-            store_collide.add(Keyframe((0, 0), frames[0][0], frames[0][1], F.T_BODY_LIDAR, frames[0][2]), frames[0][1], np.ones((20, 60)))
-            store_collide.add(Keyframe((0, 1), frames[1][0], frames[1][1], F.T_BODY_LIDAR, frames[1][2]), frames[1][1], np.ones((20, 60)))
-
+            # 2. Failure during publish replace leaves old map.json + old .npz untouched (zero ENOENT / mixed-read).
             orig_replace = Path.replace
 
             def _fail_on_map_json(self_p, dst_p):
@@ -1034,33 +1035,35 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
 
             with mock.patch.object(Path, "replace", _fail_on_map_json):
                 with self.assertRaises(OSError):
-                    store_collide.save(target)
+                    store_b.save(target)
             loaded_after_pub_fail = MapStore.load(target)
             self.assertEqual(sorted(loaded_after_pub_fail.keyframes.keys()), [(0, 0), (0, 1)])
             np.testing.assert_array_equal(loaded_after_pub_fail.descriptors[(0, 0)], np.zeros((20, 60)))
+            self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
 
-            # 3. Failure during rollback MUST keep backup inside .save_tmp.* instead of deleting it.
-            def _fail_publish_and_rollback(self_p, dst_p):
-                if self_p.name == "map.json" or self_p.name.startswith(".bak."):
-                    raise OSError("rollback blocked")
-                return orig_replace(self_p, dst_p)
-
-            with mock.patch.object(Path, "replace", _fail_publish_and_rollback):
-                with self.assertRaises(OSError):
-                    store_collide.save(target)
-            retained_staging = list(target.glob(".save_tmp.*"))
-            self.assertEqual(len(retained_staging), 1)
-            self.assertTrue((retained_staging[0] / ".bak.kf_0_0.npz").is_file())
-            shutil.rmtree(retained_staging[0])
-
-            # 4. Successful save with new keys cleans up expired old .npz files while keeping non-map files.
+            # 3. Successful overwrite cleans up expired old .npz files while keeping non-map files.
             store_b.save(target)
             self.assertEqual(sorted(MapStore.load(target).keyframes.keys()), [(1, 0), (1, 1)])
-            self.assertFalse((target / "kf_0_0.npz").exists())
-            self.assertFalse((target / "kf_0_1.npz").exists())
+            for expired in old_files:
+                self.assertFalse((target / expired).exists())
             self.assertEqual((target / "README.txt").read_text(encoding="utf-8"), "keep me")
             self.assertTrue((target / "extra_dir" / "notes.json").is_file())
             self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
+
+            # 4. Corrupt or non-canonical existing map.json rejects overwrite before modifying target.
+            corrupt_dir = root / "corrupt_map"
+            corrupt_dir.mkdir()
+            (corrupt_dir / "README.txt").write_text("untouched", encoding="utf-8")
+            for bad_content in (
+                "{not json",
+                json.dumps({"schema": "wrong_schema", "keyframes": []}),
+                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"file": "README.txt"}]}),
+            ):
+                (corrupt_dir / "map.json").write_text(bad_content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    store_b.save(corrupt_dir)
+                self.assertEqual((corrupt_dir / "README.txt").read_text(encoding="utf-8"), "untouched")
+                self.assertEqual(list(corrupt_dir.glob("kf_*.npz")), [])
 
     def test_planar_ba_degraded_without_cpp_accel_falls_back_to_periodic_gravity_pgo(self) -> None:
         world = F.make_world()
@@ -1105,17 +1108,46 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertFalse(summary["committed"])
             self.assertGreaterEqual(backend.observability_stats()["planar_ba_skipped_no_cpp"], 1)
 
+            # Early return from refine_window_planar_ba with <= 2 nodes must not inflate skipped_no_cpp.
+            small_be = SlamBackend(cfg)
+            small_be.ingest(Keyframe((0, 0), frames[0][0], frames[0][1], F.T_BODY_LIDAR, frames[0][2]))
+            small_be.ingest(Keyframe((0, 1), frames[1][0], frames[1][1], F.T_BODY_LIDAR, frames[1][2]))
+            small_be.refine_window_planar_ba(window_size=30)
+            self.assertEqual(small_be.observability_stats()["planar_ba_skipped_no_cpp"], 0)
+
             out_dir = Path(td) / "map"
             backend.save_map(out_dir)
             self.assertEqual(len(MapStore.load(out_dir).keyframes), 12)
 
-    def test_accel_load_handles_symbol_bind_error_cleanly(self) -> None:
+    def test_accel_load_handles_cache_permission_error_and_symbol_bind_error_cleanly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="accel-bad-so-") as td:
             so_dir = Path(td) / "embodied_navigation" / "slam_backend_accel"
             so_dir.mkdir(parents=True)
             fake_lib = types.SimpleNamespace()  # Missing cpp_voxel_downsample -> AttributeError on bind
             orig_loaded, orig_lib, orig_err = accel._LOADED, accel._LIB, accel._LOAD_ERROR
             try:
+                # 1. PermissionError while probing cached .so must degrade cleanly.
+                accel._LOADED = False
+                accel._LIB = None
+                accel._LOAD_ERROR = None
+                orig_is_file = Path.is_file
+
+                def _deny_so_stat(self_p):
+                    if self_p.name.startswith("libslam_backend_accel_"):
+                        raise PermissionError("cache chmod 000")
+                    return orig_is_file(self_p)
+
+                with (
+                    mock.patch.object(accel, "_cache_dir", return_value=so_dir),
+                    mock.patch.object(Path, "is_file", _deny_so_stat),
+                ):
+                    avail, err = accel.get_accel_status()
+                self.assertFalse(avail)
+                self.assertIsNotNone(err)
+                self.assertIn("cache/source", err)
+                self.assertTrue(accel._LOADED)
+
+                # 2. Symbol bind AttributeError on stale .so must degrade cleanly with _LOADED=True.
                 accel._LOADED = False
                 accel._LIB = None
                 accel._LOAD_ERROR = None

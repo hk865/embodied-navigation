@@ -15,10 +15,10 @@ file name; each ``kf_<epoch>_<sequence>.npz`` holds ``points_lidar`` and
 from __future__ import annotations
 
 import json
-import os
+import re
 import shutil
 import tempfile
-import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
@@ -27,6 +27,7 @@ import numpy as np
 from .keyframes import Keyframe, VisualObservation, transform_points, voxel_downsample
 
 SCHEMA = "embodied_navigation_map/v1"
+_MAP_NPZ_RE = re.compile(r"^kf_-?\d+_-?\d+(?:\.[A-Za-z0-9_]+)?(?:_visual)?\.npz$")
 
 
 class MapStore:
@@ -75,29 +76,40 @@ class MapStore:
 
         old_referenced_files: set[str] = set()
         map_json_path = directory / "map.json"
-        if map_json_path.is_file():
+        if map_json_path.exists():
+            if not map_json_path.is_file():
+                raise ValueError(f"{directory}: existing map.json is not a regular file")
             try:
-                prev_doc = json.loads(map_json_path.read_text())
-                if isinstance(prev_doc, dict):
-                    for prev_row in prev_doc.get("keyframes", []):
-                        if isinstance(prev_row, dict):
-                            if prev_row.get("file"):
-                                old_referenced_files.add(Path(str(prev_row["file"])).name)
-                            if prev_row.get("visual_file"):
-                                old_referenced_files.add(Path(str(prev_row["visual_file"])).name)
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                pass
+                prev_doc = json.loads(map_json_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise ValueError(f"{directory}: cannot overwrite unreadable/corrupt map.json ({error})") from error
+            if not isinstance(prev_doc, dict) or prev_doc.get("schema") != SCHEMA:
+                raise ValueError(f"{directory}: existing map.json schema is not {SCHEMA}")
+            prev_kfs = prev_doc.get("keyframes")
+            if not isinstance(prev_kfs, list):
+                raise ValueError(f"{directory}: existing map.json keyframes must be a list")
+            for prev_row in prev_kfs:
+                if not isinstance(prev_row, dict):
+                    raise ValueError(f"{directory}: existing map.json keyframe entry must be an object")
+                for field in ("file", "visual_file"):
+                    raw_name = prev_row.get(field)
+                    if raw_name is None:
+                        continue
+                    if not isinstance(raw_name, str) or Path(raw_name).name != raw_name or not _MAP_NPZ_RE.fullmatch(raw_name):
+                        raise ValueError(f"{directory}: invalid {field} reference in existing map.json: {raw_name!r}")
+                    old_referenced_files.add(raw_name)
 
+        tag = uuid.uuid4().hex[:12]
         staging = Path(tempfile.mkdtemp(dir=directory, prefix=".save_tmp."))
         rows = []
         staged_files: list[str] = []
         moved_in: list[Path] = []
-        backups: list[tuple[Path, Path]] = []
         committed = False
-        rollback_failed = False
         try:
             for key, keyframe in self.keyframes.items():
-                name = f"kf_{key[0]}_{key[1]}.npz"
+                name = f"kf_{key[0]}_{key[1]}.{tag}.npz"
+                if (directory / name).exists():
+                    raise FileExistsError(f"Refusing to overwrite existing map file: {directory / name}")
                 np.savez(staging / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
                 staged_files.append(name)
                 row = {
@@ -109,7 +121,9 @@ class MapStore:
                     "file": name,
                 }
                 if keyframe.visual is not None:
-                    vname = f"kf_{key[0]}_{key[1]}_visual.npz"
+                    vname = f"kf_{key[0]}_{key[1]}.{tag}_visual.npz"
+                    if (directory / vname).exists():
+                        raise FileExistsError(f"Refusing to overwrite existing visual file: {directory / vname}")
                     save_kwargs = {
                         "gray": keyframe.visual.gray,
                         "K": keyframe.visual.K,
@@ -123,14 +137,10 @@ class MapStore:
                     row["visual_file"] = vname
                 rows.append(row)
             document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
-            (staging / "map.json").write_text(json.dumps(document))
+            (staging / "map.json").write_text(json.dumps(document), encoding="utf-8")
 
             for fname in staged_files:
                 dst = directory / fname
-                if dst.exists():
-                    bak = staging / f".bak.{fname}"
-                    dst.replace(bak)
-                    backups.append((bak, dst))
                 (staging / fname).replace(dst)
                 moved_in.append(dst)
             (staging / "map.json").replace(map_json_path)
@@ -138,29 +148,22 @@ class MapStore:
         except BaseException:
             if not committed:
                 for dst in reversed(moved_in):
-                    if dst.exists():
-                        try:
-                            dst.unlink()
-                        except OSError:
-                            rollback_failed = True
-                for bak, dst in reversed(backups):
-                    if bak.exists():
-                        try:
-                            bak.replace(dst)
-                        except OSError:
-                            rollback_failed = True
+                    try:
+                        dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise
         finally:
             if committed:
                 new_files = set(staged_files)
                 for expired in old_referenced_files - new_files:
                     expired_path = directory / expired
-                    if expired_path.is_file():
-                        try:
+                    try:
+                        if not expired_path.is_symlink() and expired_path.is_file():
                             expired_path.unlink()
-                        except OSError:
-                            pass
-            if not rollback_failed and staging.exists():
+                    except OSError:
+                        pass
+            if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
 
     @classmethod

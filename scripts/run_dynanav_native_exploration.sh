@@ -264,43 +264,49 @@ cleanup() {
         [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue
         owned_child_running "$pid" && kill -KILL "$pid" 2>/dev/null || true
     done
-    if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then
-        kill -TERM "$BACKEND" 2>/dev/null || true
-        # 留足退出缓冲，确保 node.py 完成在途回调排空、finalize() 全局平面 BA
-        # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
-        deadline=$((SECONDS + 90))
-        while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
+    if [[ -n "$BACKEND" ]]; then
         if owned_child_running "$BACKEND"; then
+            kill -TERM "$BACKEND" 2>/dev/null || true
+            # 留足退出缓冲，确保 node.py 完成在途回调排空、finalize() 全局平面 BA
+            # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
+            deadline=$((SECONDS + 90))
+            while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
+            if owned_child_running "$BACKEND"; then
+                kill -KILL -- "-$BACKEND" 2>/dev/null || true
+                kill -KILL "$BACKEND" 2>/dev/null || true
+            fi
+        else
+            # 若组长已先退但孤立进程组仍有残留子进程（如冷编译子进程），在 wait 回收 PID 前清组。
             kill -KILL -- "-$BACKEND" 2>/dev/null || true
-            kill -KILL "$BACKEND" 2>/dev/null || true
         fi
     fi
     for pid in "${PIDS[@]}"; do
         child_status=0
         wait "$pid" 2>/dev/null || child_status=$?
         if [[ "$pid" == "$CAP" && ! -f "$RUN/capture_exit.txt" ]]; then
-            printf '%s\n' "$child_status" > "$RUN/capture_exit.txt"
+            printf '%s\n' "$child_status" > "$RUN/capture_exit.txt" 2>/dev/null || true
         elif [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]]; then
             backend_exit=$child_status
-            printf '%s\n' "$backend_exit" > "$RUN/backend_exit.txt"
-            # 确保后端隔离进程组内遗留子进程（如冷编译子进程）一并回收。
-            kill -KILL -- "-$BACKEND" 2>/dev/null || true
+            printf '%s\n' "$backend_exit" > "$RUN/backend_exit.txt" 2>/dev/null || {
+                echo "Failed to write $RUN/backend_exit.txt" >&2
+                if ((status == 0)); then status=1; fi
+            }
         fi
     done
     if [[ -n "$BACKEND" ]]; then
         if ((backend_exit != 0)); then
-            printf 'backend_failed exit=%s %s\n' "$backend_exit" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+            printf 'backend_failed exit=%s %s\n' "$backend_exit" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log" 2>/dev/null || true
             echo "SLAM backend failed (exit=$backend_exit)" >&2
             if ((status == 0)); then
                 status=$backend_exit
             fi
         elif ((status == 0)) && [[ ! -f "$RUN/map/map.json" || ! -s "$RUN/map/map.json" ]]; then
-            printf 'backend_map_missing %s\n' "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+            printf 'backend_map_missing %s\n' "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log" 2>/dev/null || true
             echo "SLAM backend exited 0 without saving $RUN/map/map.json" >&2
             status=8
         fi
     fi
-    printf 'cleanup %s status=%s\n' "$(date -u +%FT%T.%NZ)" "$status" >> "$RUN/lifecycle.log"
+    printf 'cleanup %s status=%s\n' "$(date -u +%FT%T.%NZ)" "$status" >> "$RUN/lifecycle.log" 2>/dev/null || true
     exit "$status"
 }
 trap cleanup EXIT
