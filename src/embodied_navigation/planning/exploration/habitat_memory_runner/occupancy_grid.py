@@ -60,8 +60,10 @@ class DepthOccupancyGrid:
         *,
         stride: int = 8,
         camera_height_m: float | None = None,
+        K: np.ndarray | Sequence[Sequence[float]] | None = None,
+        T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
     ) -> None:
-        """将深度图像反投影到机器人当前楼层的自由/占据 2D 栅格中。"""
+        """将深度图像反投影到机器人当前楼层的自由/占据 2D 栅格中（支持内参 K 与 6-DoF 光学外参）。"""
         rx, ry, rz = float(robot_xyz_mem[0]), float(robot_xyz_mem[1]), float(robot_xyz_mem[2])
         self._visited_trail.append((rx, ry, rz))
         grid = self._grid_for(rz)
@@ -76,9 +78,13 @@ class DepthOccupancyGrid:
             return
         arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
         h, w = arr.shape
-        fx = (0.5 * w) / math.tan(math.radians(self.hfov_deg) * 0.5)
-        fy = fx
-        cx, cy = 0.5 * w, 0.5 * h
+        if K is not None:
+            K_mat = np.asarray(K, dtype=np.float64)
+            fx, fy, cx, cy = float(K_mat[0, 0]), float(K_mat[1, 1]), float(K_mat[0, 2]), float(K_mat[1, 2])
+        else:
+            fx = (0.5 * w) / math.tan(math.radians(self.hfov_deg) * 0.5)
+            fy = fx
+            cx, cy = 0.5 * w, 0.5 * h
 
         sub = arr[::stride, ::stride]
         vs, us = np.mgrid[0:h:stride, 0:w:stride]
@@ -91,9 +97,17 @@ class DepthOccupancyGrid:
 
         # 相机坐标系（Z-up 机器人约定）：前向 = +x_cam，左向 = +y_cam，上向 = +z_cam
         eff_cam_h = float(self.camera_height_m if camera_height_m is None else camera_height_m)
-        x_cam = d
-        y_cam = -(u - cx) * d / fx
-        z_cam = -(v - cy) * d / fy + eff_cam_h
+        if T_body_cam_optical is not None:
+            T_bc = np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
+            pts_opt = np.column_stack([(u - cx) * d / fx, (v - cy) * d / fy, d])
+            pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
+            x_cam = pts_body[:, 0]
+            y_cam = pts_body[:, 1]
+            z_cam = pts_body[:, 2]
+        else:
+            x_cam = d
+            y_cam = -(u - cx) * d / fx
+            z_cam = -(v - cy) * d / fy + eff_cam_h
 
         c_y, s_y = math.cos(yaw_rad), math.sin(yaw_rad)
         wx = rx + c_y * x_cam - s_y * y_cam

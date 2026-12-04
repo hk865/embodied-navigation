@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -1020,20 +1021,33 @@ def _merge_crashed_into_column(
     lo, hi = wilson_ci(hits, denom)
     non_transport_denom = max(0, denom - int(n_transport_errors))
     non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
+    sr_all = round(hits / denom, 4)
+    sr_ok = round(float(col_stats.get("sr", 0.0) or 0.0), 4)
+    osr_all = round(osr_hits / denom, 4)
+    osr_ok = round(float(col_stats.get("osr", 0.0) or 0.0), 4)
+    spl_all = round(completed_spl / denom, 4)
+    spl_ok = round(float(col_stats.get("spl", 0.0) or 0.0), 4)
     return {
-        "sr": round(hits / denom, 4),
-        "completed_ok_sr": round(float(col_stats.get("sr", 0.0) or 0.0), 4),
+        "sr": sr_all,
+        "sr_including_crashed": sr_all,
+        "sr_completed_ok": sr_ok,
+        "completed_ok_sr": sr_ok,
         "non_transport_error_sr": non_transport_sr,
         "sr_hits": hits,
         "n_included_ok": int(n_included),
         "n_crashed_subtasks": int(crashed_subtasks),
         "n_transport_errors": int(n_transport_errors),
         "n_denominator": denom,
+        "n_valid_gt_with_crashed": denom,
         "sr_wilson_ci95": [lo, hi],
-        "osr": round(osr_hits / denom, 4),
+        "osr": osr_all,
+        "osr_including_crashed": osr_all,
+        "osr_completed_ok": osr_ok,
         "osr_hits": osr_hits,
         "osr_exact": bool(col_stats.get("osr_exact", False)),
-        "spl": round(completed_spl / denom, 4),
+        "spl": spl_all,
+        "spl_including_crashed": spl_all,
+        "spl_completed_ok": spl_ok,
     }
 
 
@@ -1143,11 +1157,19 @@ def summarize_official_benchmark_records(
                     abs(float(sub["official_geodesic_m"]) - float(sub["optimal_geodesic_m"]))
                 )
 
+    reg_summary_agg = {"calls": 0, "skipped_budget": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    for r in records:
+        vm = r.get("vlm_region_summary_metrics")
+        if isinstance(vm, Mapping):
+            for k in reg_summary_agg:
+                reg_summary_agg[k] += int(vm.get(k, 0) or 0)
+
     return {
         "benchmark": bench,
         "executor_mode": EXECUTOR_MODE,
         "parity_profile": profile.name,
         "profile_definition": {**asdict(profile), "comparator": profile.comparator},
+        "vlm_region_summary_metrics": reg_summary_agg,
         "headline_column": profile.column,
         "episodes_total_requested": int(total_target_episodes),
         "episodes_recorded": n_ep_recorded,
@@ -1276,6 +1298,7 @@ def _enrich_episode_record(
         "total_traveled_m": rep.get("total_traveled_m", 0.0),
         "total_primitives": rep.get("total_primitives", 0),
         "wall_s": rep.get("wall_s", 0.0),
+        "vlm_region_summary_metrics": dict(rep.get("vlm_region_summary_metrics") or {}),
         "dual_radius_summary": rep.get("dual_radius_summary") or {},
         "subtasks": enriched_subs,
     }
@@ -1331,10 +1354,14 @@ def run_official_benchmark(
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
     mem_backend = normalize_memory_backend(memory_backend)
+    if not strict_ingest_parity:
+        raise ValueError("strict_ingest_parity cannot be disabled in official benchmark ablation")
     ing_views, resolved_surround_mode = resolve_ingest_and_surround_modes(
-        ingest_views, surround_mode, strict_match=bool(strict_ingest_parity)
+        ingest_views, surround_mode, strict_match=True
     )
-    eff_max_turns = max(1, int(max_subtask_turns)) if max_subtask_turns is not None else None
+    if max_subtask_turns is None or int(max_subtask_turns) <= 0:
+        raise ValueError("max_subtask_turns must be a positive integer in official benchmark")
+    eff_max_turns = int(max_subtask_turns)
     bench = normalize_benchmark_name(benchmark)
 
     if episodes_manifest is not None and str(episodes_manifest).strip():
@@ -1358,11 +1385,12 @@ def run_official_benchmark(
             row_code = str(mrow.get("scene_code") or "")
             row_sha = str(mrow.get("episode_sha256") or "")
             if (
-                row_bench != ep_item.benchmark
+                not row_sha
+                or row_bench != ep_item.benchmark
                 or row_ep != ep_item.episode_id
                 or (row_scene and row_scene != ep_item.scene_id)
                 or (row_code and row_code != ep_item.scene_code)
-                or (row_sha and row_sha != _episode_sha256(ep_item))
+                or row_sha != _episode_sha256(ep_item)
             ):
                 raise ValueError(
                     f"Episode at slot {idx} does not match episodes_manifest fingerprint: "
@@ -1390,37 +1418,68 @@ def run_official_benchmark(
         "ingest_views": ing_views,
         "surround_mode": resolved_surround_mode,
     }
-    for check_name in ("summary.json", "manifest.json"):
-        check_path = out_root / check_name
-        if not check_path.is_file():
-            continue
+    # 通过 O_CREAT|O_EXCL 原子认领实验臂身份锁文件，彻底阻断并发跨臂覆写与损坏签名
+    claim_path = out_root / ".arm_claim.json"
+    claim_payload = json.dumps({"arm_signature": arm_signature}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    created_claim = False
+    try:
+        claim_fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
         try:
-            existing_doc = json.loads(check_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(existing_doc, Mapping):
-            continue
-        existing_arm = existing_doc.get("arm_signature")
-        if isinstance(existing_arm, Mapping):
-            if any(
-                existing_arm.get(k) is not None and existing_arm.get(k) != v
-                for k, v in arm_signature.items()
-            ):
-                raise ValueError(
-                    f"Refusing cross-arm overwrite in {out_root}: "
-                    f"existing={dict(existing_arm)} current={arm_signature}"
-                )
-        elif check_name == "summary.json":
-            prev_fields = {
-                k: existing_doc.get(k)
-                for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
-                if existing_doc.get(k) is not None
-            }
-            if any(prev_fields.get(k) != arm_signature[k] for k in prev_fields):
-                raise ValueError(
-                    f"Refusing cross-arm overwrite in {out_root}: "
-                    f"existing={prev_fields} current={arm_signature}"
-                )
+            existing_claim = json.loads(claim_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Corrupted arm claim in {out_root}: {claim_path}") from exc
+        if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
+            raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
+        if dict(existing_claim["arm_signature"]) != arm_signature:
+            raise ValueError(
+                f"Refusing cross-arm overwrite in {out_root}: "
+                f"existing={dict(existing_claim['arm_signature'])} current={arm_signature}"
+            )
+    else:
+        created_claim = True
+        try:
+            os.write(claim_fd, claim_payload)
+            os.fsync(claim_fd)
+        finally:
+            os.close(claim_fd)
+
+    try:
+        for check_name in ("summary.json", "manifest.json"):
+            check_path = out_root / check_name
+            if not check_path.is_file():
+                continue
+            try:
+                existing_doc = json.loads(check_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Corrupted {check_name} in {out_root}; refusing overwrite") from exc
+            if not isinstance(existing_doc, Mapping):
+                raise ValueError(f"Invalid {check_name} structure in {out_root}; refusing overwrite")
+            existing_arm = existing_doc.get("arm_signature")
+            if isinstance(existing_arm, Mapping):
+                if any(
+                    existing_arm.get(k) is not None and existing_arm.get(k) != v
+                    for k, v in arm_signature.items()
+                ):
+                    raise ValueError(
+                        f"Refusing cross-arm overwrite in {out_root}: "
+                        f"existing={dict(existing_arm)} current={arm_signature}"
+                    )
+            elif check_name == "summary.json":
+                prev_fields = {
+                    k: existing_doc.get(k)
+                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
+                    if existing_doc.get(k) is not None
+                }
+                if any(prev_fields.get(k) != arm_signature[k] for k in prev_fields):
+                    raise ValueError(
+                        f"Refusing cross-arm overwrite in {out_root}: "
+                        f"existing={prev_fields} current={arm_signature}"
+                    )
+    except Exception:
+        if created_claim:
+            claim_path.unlink(missing_ok=True)
+        raise
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     if not episodes:
         atomic_write_json(

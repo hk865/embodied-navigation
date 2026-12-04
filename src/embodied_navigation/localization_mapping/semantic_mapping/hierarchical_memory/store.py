@@ -71,6 +71,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self._next_object_seq = 1
         self._next_attempt_seq = 1
         self._next_zone_seq = 1
+        self.last_add_or_fuse_suppressed = False
 
         for obj_id, obj in self.graph.objects.items():
             self._object_meta[obj_id] = ObjectEvidenceMeta(
@@ -194,11 +195,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             last_verified_label=str(label).strip(),
             last_verified_world_xyz=world_t,
             keyframe_local_obs={keyframe_id: local_t},
-            keyframe_verified_obs=(
-                {keyframe_id: (str(label).strip(), world_t)}
-                if str(producer) not in ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled")
-                else {}
-            ),
+            keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, str(producer))},
         )
         return node
 
@@ -248,7 +245,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             if _label_match_score(label, existing.label) < 50.0:
                 continue
             ex_xyz = np.asarray(existing.world_center_xyz, dtype=np.float64)
-            if abs(float(ex_xyz[2]) - float(world_new[2])) > min(0.8, self.same_floor_dz_m):
+            is_h_unk = "height_unknown" in attributes or (
+                meta is not None and "height_unknown" in meta.attributes
+            )
+            max_dz = max(self.same_floor_dz_m, 1.2) if is_h_unk else min(0.8, self.same_floor_dz_m)
+            if abs(float(ex_xyz[2]) - float(world_new[2])) > max_dz:
                 continue
             d_xy = math.hypot(float(ex_xyz[0] - world_new[0]), float(ex_xyz[1] - world_new[1]))
             if d_xy <= float(fusion_radius_m) and d_xy < best_dist:
@@ -263,15 +264,19 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 if meta_ex is None or not meta_ex.refuted_labels:
                     continue
                 ex_xyz = np.asarray(existing.world_center_xyz, dtype=np.float64)
-                if abs(float(ex_xyz[2]) - float(world_new[2])) > min(0.8, self.same_floor_dz_m):
+                is_h_unk_ex = "height_unknown" in attributes or "height_unknown" in meta_ex.attributes
+                max_dz_ex = max(self.same_floor_dz_m, 1.2) if is_h_unk_ex else min(0.8, self.same_floor_dz_m)
+                if abs(float(ex_xyz[2]) - float(world_new[2])) > max_dz_ex:
                     continue
                 d_xy = math.hypot(float(ex_xyz[0] - world_new[0]), float(ex_xyz[1] - world_new[1]))
                 if d_xy <= float(fusion_radius_m) and any(
                     _label_strict_match(label, rl) or _label_strict_match(rl, label)
                     for rl in meta_ex.refuted_labels
                 ):
+                    self.last_add_or_fuse_suppressed = True
                     return existing, True
 
+            self.last_add_or_fuse_suppressed = False
             oid = object_id or f"obj_{self.allocate_object_seq():04d}"
             node = self.add_object(
                 object_id=oid,
@@ -308,11 +313,16 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         is_new_kf = keyframe_id not in meta.keyframe_local_obs
         local_t = (float(local_arr[0]), float(local_arr[1]), float(local_arr[2]))
 
+        self.last_add_or_fuse_suppressed = False
         # Maintain per-keyframe local observations so non-rigid loop updates reproject fused means accurately
         if new_verified and not old_verified:
             meta.keyframe_local_obs = {keyframe_id: local_t}
             meta.keyframe_verified_obs = {
-                keyframe_id: (str(label).strip(), (float(world_new[0]), float(world_new[1]), float(world_new[2])))
+                keyframe_id: (
+                    str(label).strip(),
+                    (float(world_new[0]), float(world_new[1]), float(world_new[2])),
+                    str(producer),
+                )
             }
             meta.producer = str(producer)
             meta.range_source = str(range_source)
@@ -320,12 +330,13 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             fused_world = world_new
             meta.observation_count = 1
         elif new_verified == old_verified:
-            if len(meta.keyframe_local_obs) < 8 or keyframe_id in meta.keyframe_local_obs:
-                meta.keyframe_local_obs[keyframe_id] = local_t
+            # 保留全量观测关键帧的局部坐标，避免超过 8 帧后回环重投影丢失坐标
+            meta.keyframe_local_obs[keyframe_id] = local_t
             if new_verified:
                 meta.keyframe_verified_obs[keyframe_id] = (
                     str(label).strip(),
                     (float(world_new[0]), float(world_new[1]), float(world_new[2])),
+                    str(producer),
                 )
             # Recompute fused world center directly from stored per-KF observations
             reproj_pts: list[np.ndarray] = []
@@ -525,8 +536,16 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         else:
             meta.epistemic_status = "tentative"
             if clean_new:
+                # 携带新标签切回 tentative 时同步解除旧库 stale 标记，避免与因果账本裂脑
+                meta.stale = False
+                meta.stale_reason = ""
                 obj.label = clean_new
                 meta.instance_version = max(1, int(meta.instance_version)) + 1
+                meta.refuted_labels = tuple(
+                    rl
+                    for rl in meta.refuted_labels
+                    if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
+                )
                 if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
                     meta.producer = "agent_relabeled"
                     obj.producer = "agent_relabeled"
@@ -709,12 +728,18 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                     mean_w = np.mean(np.vstack(reproj_pts), axis=0)
                     obj.world_center_xyz = (float(mean_w[0]), float(mean_w[1]), float(mean_w[2]))
             if meta is not None and meta.keyframe_verified_obs:
-                for kid, (klbl, _) in list(meta.keyframe_verified_obs.items()):
+                for kid, item in list(meta.keyframe_verified_obs.items()):
+                    klbl = item[0]
+                    kprod = item[2] if len(item) >= 3 else meta.producer
                     if kid in meta.keyframe_local_obs and kid in self.graph.keyframe_poses:
                         kp_k = self.graph.keyframe_poses[kid]
                         lk = meta.keyframe_local_obs[kid]
                         wk = (kp_k @ np.array([lk[0], lk[1], lk[2], 1.0]))[:3]
-                        meta.keyframe_verified_obs[kid] = (klbl, (float(wk[0]), float(wk[1]), float(wk[2])))
+                        meta.keyframe_verified_obs[kid] = (
+                            klbl,
+                            (float(wk[0]), float(wk[1]), float(wk[2])),
+                            kprod,
+                        )
             if (
                 meta is not None
                 and meta.last_observed_keyframe_id

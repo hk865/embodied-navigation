@@ -753,6 +753,8 @@ class HabitatAgentRunner:
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
                     "pre_stop_gate_rejects": int(verifier.pre_stop_rejects),
                     "pre_stop_gate_reasons": list(verifier.pre_stop_reject_reasons),
+                    "front_evidence_gate_rejects": int(verifier.front_evidence_rejects),
+                    "front_evidence_gate_reasons": list(verifier.front_evidence_reject_reasons),
                     "context_metrics": res.context_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),
                     "official_parity": parity_res["metrics"],

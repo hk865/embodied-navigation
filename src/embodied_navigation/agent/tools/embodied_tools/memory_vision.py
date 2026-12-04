@@ -48,6 +48,40 @@ def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
+_VLM_OBJECT_WHITELIST = frozenset(
+    {
+        "object_id",
+        "label",
+        "room_id",
+        "floor_id",
+        "keyframe_id",
+        "world_xyz",
+        "extent_xyz_m",
+        "observation_count",
+        "confidence",
+        "coarse_score",
+        "label_score",
+        "description",
+        "attributes",
+        "spatial_context",
+        "distance_m",
+        "prob",
+    }
+)
+_VLM_KEYFRAME_WHITELIST = frozenset(
+    {
+        "keyframe_id",
+        "pose_xyz",
+        "coarse_score",
+        "match_reasons",
+        "room_type",
+        "scene_description",
+        "surfaces",
+        "distance_m",
+    }
+)
+
+
 def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     """查询 L0-L3 空间记忆，并按需附加全局平面图或局部深度图。"""
     daemon = ctx.daemon
@@ -89,8 +123,14 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         c2f["top_keyframes"],
         **scan_kwargs,  # type: ignore[arg-type]
     )
-    safe_objs = [{k: v for k, v in o.items() if k != "rgb_path"} for o in c2f["top_objects"]]
-    safe_kfs = [{k: v for k, v in kf.items() if k != "rgb_path"} for kf in c2f["top_keyframes"]]
+    safe_objs = [
+        {k: v for k, v in o.items() if k in _VLM_OBJECT_WHITELIST}
+        for o in c2f["top_objects"]
+    ]
+    safe_kfs = [
+        {k: v for k, v in kf.items() if k in _VLM_KEYFRAME_WHITELIST}
+        for kf in c2f["top_keyframes"]
+    ]
     imgs: list[ImageAttachment] = []
     if include_fp or include_local:
         seq = ctx.next_seq()
@@ -281,6 +321,20 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         evidence_frame="habitat_world",
         evidence_stamp_s=float(seq),
     )
+    meta = daemon.memory._object_meta.get(node.object_id)
+    if getattr(daemon.memory, "last_add_or_fuse_suppressed", False) or (
+        meta is not None and (meta.stale or daemon.memory._is_object_refuted_for_query(node, meta, label))
+    ):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "grounded": False,
+                "reason": "refuted_label_suppressed",
+                "object_id": node.object_id,
+                "label": node.label,
+            },
+        )
     if hasattr(daemon, "record_landmark_to_causal_ledger"):
         daemon.record_landmark_to_causal_ledger(
             node.object_id,

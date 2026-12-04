@@ -383,8 +383,8 @@ class ObjectEvidenceMeta:
     last_verified_label: str = ""
     last_verified_world_xyz: tuple[float, float, float] | None = None
     keyframe_local_obs: dict[str, tuple[float, float, float]] = field(default_factory=dict)
-    # 按观测关键帧 ID 记录已验证标签与世界坐标，避免多视角融合覆盖前视 STOP 锚点
-    keyframe_verified_obs: dict[str, tuple[str, tuple[float, float, float]]] = field(
+    # 按观测关键帧 ID 记录已验证标签、世界坐标及逐帧来源 producer，避免多视角融合覆盖或借用身份
+    keyframe_verified_obs: dict[str, tuple[str, tuple[float, float, float], str]] = field(
         default_factory=dict
     )
     instance_version: int = 1
@@ -429,8 +429,12 @@ class ObjectEvidenceMeta:
             }
         if self.keyframe_verified_obs:
             out["keyframe_verified_obs"] = {
-                kid: {"label": lbl, "world_xyz": [round(v, 4) for v in xyz]}
-                for kid, (lbl, xyz) in self.keyframe_verified_obs.items()
+                kid: {
+                    "label": item[0],
+                    "world_xyz": [round(v, 4) for v in item[1]],
+                    "producer": (item[2] if len(item) >= 3 else self.producer),
+                }
+                for kid, item in self.keyframe_verified_obs.items()
             }
         if int(self.instance_version) != 1:
             out["instance_version"] = int(self.instance_version)
@@ -467,7 +471,8 @@ class ObjectEvidenceMeta:
                 except ValueError:
                     continue
         raw_kf_ver = data.get("keyframe_verified_obs") or {}
-        kf_ver: dict[str, tuple[str, tuple[float, float, float]]] = {}
+        kf_ver: dict[str, tuple[str, tuple[float, float, float], str]] = {}
+        fallback_prod = str(data.get("producer", "hierarchical_memory"))
         if isinstance(raw_kf_ver, dict):
             for kid, entry in raw_kf_ver.items():
                 if not isinstance(entry, dict):
@@ -475,8 +480,9 @@ class ObjectEvidenceMeta:
                 try:
                     lbl = str(entry.get("label", "")).strip()
                     xyz = _finite_xyz(entry.get("world_xyz", ()), "keyframe_verified_obs")
+                    prod = str(entry.get("producer", fallback_prod)).strip() or fallback_prod
                     if lbl:
-                        kf_ver[str(kid)] = (lbl, xyz)
+                        kf_ver[str(kid)] = (lbl, xyz, prod)
                 except ValueError:
                     continue
         inst_ver = max(1, int(data.get("instance_version", 1)))

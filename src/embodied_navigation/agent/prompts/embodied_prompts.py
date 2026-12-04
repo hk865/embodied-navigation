@@ -184,6 +184,8 @@ def _build_vlm_region_summarizer(
                 attached += 1
         if attached == 0:
             return None
+        # 发起请求前即扣减调用预算，确保网络异常/超时请求同样计入上限
+        stats["calls"] += 1
         turn = client.complete_turn(
             [
                 {
@@ -194,7 +196,6 @@ def _build_vlm_region_summarizer(
             ],
             tools=(),
         )
-        stats["calls"] += 1
         usage = getattr(turn, "usage", None)
         if usage is not None:
             stats["prompt_tokens"] += max(0, int(getattr(usage, "prompt_tokens", 0) or 0))

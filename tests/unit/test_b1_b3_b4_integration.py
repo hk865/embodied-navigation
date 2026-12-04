@@ -26,14 +26,21 @@ from embodied_navigation.agent.tools import (
     replay_run_directory,
     resolve_ingest_and_surround_modes,
 )
-from embodied_navigation.agent.tools.embodied_tools.memory_vision import handle_observe_landmark
 from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
+    _VLM_KEYFRAME_WHITELIST,
+    _VLM_OBJECT_WHITELIST,
+    handle_observe_landmark,
+)
 from embodied_navigation.agent.tools.observation_frames import ObservationFrameStore
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.localization_mapping.semantic_mapping import (
+    EDGE_APPEARANCE_CROSS_VIEW,
     RegionArchiveEntry,
     backproject_depth_16bit_to_points,
+    extract_rgbd_surface_voxels,
 )
+from embodied_navigation.localization_mapping.semantic_mapping.scene_graph import DoorwayEdge
 from embodied_navigation.perception.vision_tools import VisionDetection
 
 
@@ -422,6 +429,15 @@ class TestB1B3B4Integration(unittest.TestCase):
             )
             legacy_q = legacy_tools["query_world"](ToolCall("c_leg", "query_world", {"query": "table"}))
             self.assertEqual(set(legacy_q.payload.keys()), set(q_res.payload.keys()))
+            # 验证嵌套对象/关键帧行同样严格遵守两臂公共白名单，不泄露任何树图专属键
+            for obj_row in q_res.payload["top_objects"]:
+                self.assertTrue(set(obj_row.keys()).issubset(_VLM_OBJECT_WHITELIST))
+                for leak_k in ("entity_id", "hop", "via_edge_kinds", "learned_ns", "required_revision", "rerank_score"):
+                    self.assertNotIn(leak_k, obj_row)
+            for kf_row in q_res.payload["top_keyframes"]:
+                self.assertTrue(set(kf_row.keys()).issubset(_VLM_KEYFRAME_WHITELIST))
+                for leak_k in ("hop", "via_edge_kinds", "rerank_score", "rgb_path"):
+                    self.assertNotIn(leak_k, kf_row)
 
     def test_pose_revision_zero_recompute_and_cross_episode_reset_isolation(self) -> None:
         """验证 pose_revision 升级时外观特征零重算、几何重投影正确且跨 episode 完全隔离。"""
@@ -664,12 +680,55 @@ class TestB1B3B4Integration(unittest.TestCase):
                 recon = replay["denominator_reconciliation"]
                 self.assertEqual(recon["subtasks_planned"], 3)
                 self.assertEqual(recon["subtasks_read"], 3)
+                self.assertEqual(recon["subtasks_included"], 3)
+                off_col = replay["splits"]["all"]["overall"]["columns"]["vp_geo_0_1m"]
+                on_col = summary["vp_geo_0_1m"]
+                self.assertEqual(off_col["sr_completed_ok"], on_col["sr_completed_ok"])
+                self.assertEqual(off_col["sr_including_crashed"], on_col["sr_including_crashed"])
+                self.assertEqual(off_col["spl_completed_ok"], on_col["spl_completed_ok"])
+                self.assertEqual(off_col["spl_including_crashed"], on_col["spl_including_crashed"])
                 run_man = json.loads((arm_dir / "manifest.json").read_text(encoding="utf-8"))
                 fingerprints.append(run_man["planned_subtasks"][0]["run_config_sha256"])
 
-            self.assertTrue(all(ms == 77 for ms in seen_max_steps))
+            self.assertEqual(seen_max_steps, [77] * len(seen_max_steps))
             # 四臂配置指纹必须两两互异，避免 resume 误复用
             self.assertEqual(len(set(fingerprints)), 4)
+
+            # 损坏 .arm_claim.json、禁用 strict_ingest_parity、或非法步数上限必须立即拒跑
+            (root / "arm_0" / ".arm_claim.json").write_text("{corrupt", encoding="utf-8")
+            with patch.object(official, "SharedHabitatSceneHost", return_value=nullcontext()):
+                with self.assertRaises(ValueError):
+                    official.run_official_benchmark(
+                        selected,
+                        scene_dataset_config=ds_cfg,
+                        scene_root=root,
+                        output_dir=root / "arm_0",
+                        chat_client=_FakeClient(),
+                        benchmark="objectnav_v2",
+                        memory_backend="legacy",
+                        ingest_views="front",
+                        episodes_manifest=manifest_file,
+                    )
+                with self.assertRaises(ValueError):
+                    official.run_official_benchmark(
+                        selected,
+                        scene_dataset_config=ds_cfg,
+                        scene_root=root,
+                        output_dir=root / "bad_strict_off",
+                        chat_client=_FakeClient(),
+                        benchmark="objectnav_v2",
+                        strict_ingest_parity=False,
+                    )
+                with self.assertRaises(ValueError):
+                    official.run_official_benchmark(
+                        selected,
+                        scene_dataset_config=ds_cfg,
+                        scene_root=root,
+                        output_dir=root / "bad_max_turns",
+                        chat_client=_FakeClient(),
+                        benchmark="objectnav_v2",
+                        max_subtask_turns=0,
+                    )
 
             # 跨臂写同一 output_dir 必须直接拒绝（防跨臂污染），direct call 也必须强制 strict_ingest_parity 和 manifest 一致性
             with patch.object(official, "SharedHabitatSceneHost", return_value=nullcontext()):
@@ -915,8 +974,21 @@ class TestB1B3B4Integration(unittest.TestCase):
             self.assertEqual(daemon._last_ledger_ts_ns, ts_before)
             self.assertEqual(len(daemon.causal_ledger._submap_revisions[sid]), 1)
 
-            # 合法刚体平移 (+5, -3, +1.5) 后，memory.sync_poses 与 current_candidates 必须同步偏移
+            # 合法刚体平移 + 非法局部修正必须整体回滚（不留半提交且允许后续正确重试）
             T_shift = _se3_zup((5.0, -3.0, 1.5), 0.0)
+            map_rev_before = daemon.memory.map_revision
+            with self.assertRaises(KeyError):
+                daemon.reproject_pose_revision(
+                    {sid: T_shift},
+                    pose_revision=1,
+                    non_rigid_local_updates={"inst:does_not_exist": (sid, [1.0, 2.0, 3.0])},
+                )
+            self.assertEqual(daemon.pose_revision, 0)
+            self.assertEqual(daemon._last_ledger_ts_ns, ts_before)
+            self.assertEqual(daemon.memory.map_revision, map_rev_before)
+            self.assertEqual(len(daemon.causal_ledger._submap_revisions[sid]), 1)
+
+            # 合法刚体平移 (+5, -3, +1.5) 后，memory.sync_poses 与 current_candidates 必须同步偏移
             daemon.reproject_pose_revision({sid: T_shift}, pose_revision=1)
             np.testing.assert_allclose(
                 np.asarray(obj.world_center_xyz, dtype=np.float64) - obj_xyz_before,
@@ -977,7 +1049,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             z_opt_in_body = T_bc[:3, 2]
             self.assertAlmostEqual(float(z_opt_in_body[2]), math.sin(pitch_rad), places=4)
 
-            # 在整数网格像素 (32, 32) 上对比 ledger 反投影与 backproject_pixel_3d，误差必须极小
+            # 在同一个整数像素 (32, 32) 上对比 ledger 反投影、表面体素与 backproject_pixel_3d 的严格一致性
             sp_tuple = (np.array([0.0, 1.25, 0.0]), np.array(q_pitch))
             px_res = backproject_pixel_3d(
                 sim.obs["depth_sensor"],
@@ -991,16 +1063,26 @@ class TestB1B3B4Integration(unittest.TestCase):
             from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 
             d_arr = load_depth_16bit_png(obs_rec.depth_16bit_png_ref)  # type: ignore[arg-type]
-            pts_w = backproject_depth_16bit_to_points(
-                d_arr,
+            # 对 (u=32, v=32) 用与账本完全一致的 K 与 T_body_cam_optical 直接反投影该像素
+            d_px = float(d_arr[32, 32])
+            x_opt = (32.0 - float(K[0, 2])) * d_px / float(K[0, 0])
+            y_opt = (32.0 - float(K[1, 2])) * d_px / float(K[1, 1])
+            exact_px_world = (
+                obs_rec.T_submap_obs @ T_bc @ np.array([x_opt, y_opt, d_px, 1.0], dtype=np.float64)
+            )[:3]
+            np.testing.assert_allclose(exact_px_world, np.asarray(px_res["world_xyz"]), atol=0.002)
+
+            # 同倾斜像素所在的体素必须出现在 extract_rgbd_surface_voxels 输出中
+            vox_tilted = extract_rgbd_surface_voxels(
+                sim.obs["depth_sensor"],
                 obs_rec.T_submap_obs,
+                voxel_m=0.20,
+                stride=4,
                 K=obs_rec.metadata["K"],
                 T_body_cam_optical=obs_rec.metadata["T_body_cam_optical"],
-                convention="pinhole_optical",
-                stride=1,
             )
-            min_dist = float(np.min(np.linalg.norm(pts_w - np.asarray(px_res["world_xyz"]), axis=1)))
-            self.assertLess(min_dist, 0.01)
+            exp_vox = tuple(int(math.floor(float(c) / 0.20)) for c in px_res["world_xyz"])
+            self.assertIn(exp_vox, vox_tilted)
 
     def test_vlm_region_summarizer_budget_and_metrics(self) -> None:
         """验证后台区域 VLM 摘要器的调用上限与 prompt/completion token 统计。"""
@@ -1037,6 +1119,184 @@ class TestB1B3B4Integration(unittest.TestCase):
                 self.assertEqual(metrics["skipped_budget"], 1)
                 self.assertEqual(metrics["prompt_tokens"], 240)
                 self.assertEqual(metrics["completion_tokens"], 60)
+
+    def test_historical_replay_blocks_future_doorway_and_pose_revision_leak(self) -> None:
+        """验证在 t1 后追加门洞拓扑边与 pose_revision=1，重查 as_of_ns=t1 时修订号与候选零泄漏。"""
+        with tempfile.TemporaryDirectory() as td:
+            sim = _SurroundDummySim(use_sensor_states=True)
+            vis = _TrackingVisionClient()
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=Path(td),
+                vision_client=vis,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
+            t1 = daemon._last_ledger_ts_ns
+            kf1 = daemon.current_kf_id
+            assert kf1 is not None
+            snap_before = daemon.query_world_memory("table", robot_xyz=(0.0, 0.0, 0.0), as_of_ns=t1)
+            self.assertEqual(snap_before["pose_revision"], 0)
+
+            # 未来才识别出绑定到早期锚帧 kf1 的门洞边，且随后升级子图位姿到 pose_revision=1
+            daemon.memory.graph.doorways.append(
+                DoorwayEdge(
+                    room_a="kitchen",
+                    room_b="hallway",
+                    gateway_xyz=[1.0, 1.0, 0.0],
+                    clearance_m=1.1,
+                    bottleneck_anchor_ids=[kf1],
+                )
+            )
+            sim.agents[0].pos_hab = (0.0, 0.0, -3.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
+            sid = next(iter(daemon._submap_poses_world.keys()))
+            daemon.reproject_pose_revision({sid: _se3_zup((3.0, 0.0, 0.0), 0.0)}, pose_revision=1)
+
+            # 仅传 as_of_ns=t1 不传 pose_revision 时，必须按 t1 账本解析 pose_revision=0 且完整匹配 snap_before
+            snap_after = daemon.query_world_memory("table", robot_xyz=(0.0, 0.0, 0.0), as_of_ns=t1)
+            self.assertEqual(snap_after["pose_revision"], 0)
+            self.assertEqual(snap_after, snap_before)
+
+    def test_tree_rebuild_preserves_existing_appearance_edges_after_new_keyframe(self) -> None:
+        """验证摄入 C 触发全前缀重建后，先前 A-B 跨视角外观边仍完整保留在图索引中。"""
+
+        class _SeqEmbedVision(_TrackingVisionClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self._vecs = [
+                    (1.0, 0.0, 0.0, 0.0),
+                    (0.99, 0.14, 0.0, 0.0),
+                    (0.0, 0.0, 1.0, 0.0),
+                ]
+                self._idx = 0
+
+            def embed_image(self, image: object) -> tuple[float, ...]:
+                self.embed_image_calls += 1
+                v = self._vecs[min(self._idx, len(self._vecs) - 1)]
+                self._idx += 1
+                return v
+
+        with tempfile.TemporaryDirectory() as td:
+            sim = _SurroundDummySim(use_sensor_states=True)
+            vis = _SeqEmbedVision()
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=Path(td),
+                vision_client=vis,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            # 摄入 A 与 B（外观相似），先同步一次并验证 A-B 外观边已建立
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            sim.agents[0].pos_hab = (0.0, 0.0, -3.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            daemon.sync_tree_graph_retriever()
+            assert daemon.tree_retriever is not None
+            ab_edges_before = [
+                e for e in daemon.tree_retriever.graph._edges.values()
+                if e.edge_kind == EDGE_APPEARANCE_CROSS_VIEW and "kf_0001" in e.edge_id and "kf_0002" in e.edge_id
+            ]
+            self.assertGreaterEqual(len(ab_edges_before), 1)
+            recompute_before = daemon.tree_retriever.appearance_index.recompute_count
+
+            # 摄入正交外观 C 触发全前缀重建后，原 A-B 外观边必须依然存在且零特征重算
+            sim.agents[0].pos_hab = (0.0, 0.0, -6.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            daemon.sync_tree_graph_retriever()
+            ab_edges_after = [
+                e for e in daemon.tree_retriever.graph._edges.values()
+                if e.edge_kind == EDGE_APPEARANCE_CROSS_VIEW and "kf_0001" in e.edge_id and "kf_0002" in e.edge_id
+            ]
+            self.assertGreaterEqual(len(ab_edges_after), 1)
+            self.assertEqual(daemon.tree_retriever.appearance_index.recompute_count, recompute_before)
+
+    def test_per_frame_producer_provenance_landmark_suppression_and_9plus_kf_sync(self) -> None:
+        """验证逐帧 producer 防借用、否定地标抑制、以及第 9 帧以上融合仍随 sync_poses 同步重投影。"""
+        with tempfile.TemporaryDirectory() as td:
+            sim = _SurroundDummySim(use_sensor_states=True)
+            vis = _TrackingVisionClient()
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=Path(td),
+                vision_client=vis,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
+            table_node = next(o for o in daemon.memory.graph.objects.values() if o.label == "table")
+            daemon.memory.update_object_belief(table_node.object_id, status="refuted", note="bad")
+            daemon.sync_object_belief_to_causal_ledger(table_node.object_id, status="refuted")
+
+            # 1. observe_landmark 对已被否定的标签必须被抑制，绝不能写入 causal_ledger
+            lm_ctx = _ToolContext(
+                daemon=daemon,
+                active_target_getter=lambda: "table",
+                step_goal_fn=lambda g: {"status": "completed"},
+                step_primitives_fn=lambda a, c: {"status": "completed"},
+                step_stairs_fn=None,
+                record_zone_annotation_fn=None,
+                out_root=Path(td),
+                frames_dir=Path(td) / "frames",
+                surround_norm="none",
+                map_feed_norm="global_only",
+                approach_norm="standard",
+                cam_hfov_deg=90.0,
+                turn_step_val=30.0,
+                frame_store=ObservationFrameStore(),
+            )
+            links_before = len(daemon.causal_ledger._instance_links)
+            sup_res = handle_observe_landmark(
+                lm_ctx, ToolCall("lm_sup", "observe_landmark", {"label": "table", "bearing_deg": 0.0})
+            )
+            self.assertFalse(sup_res.payload["grounded"])
+            self.assertEqual(sup_res.payload["reason"], "refuted_label_suppressed")
+            self.assertEqual(len(daemon.causal_ledger._instance_links), links_before)
+
+            # 2. 新物体先在前视由 vlm_depth_grounded 锚定，再在侧视由 sam3_depth_grounded 融合；
+            #    当前帧为前视时，STOP 门控不得借用侧视 SAM3 producer 放行前视未验证地标
+            front_kf = daemon.current_kf_id
+            assert front_kf is not None
+            daemon.memory.graph.add_keyframe("kf_side", _se3_zup((0.0, 0.0, 0.0), -math.pi / 2.0))
+            lm_chair = handle_observe_landmark(
+                lm_ctx, ToolCall("lm_ch", "observe_landmark", {"label": "armchair", "bearing_deg": 0.0})
+            )
+            self.assertTrue(lm_chair.payload["grounded"])
+            daemon.memory.add_or_fuse_object(
+                label="armchair",
+                keyframe_id="kf_side",
+                local_xyz=[0.0, 2.0, 0.88],
+                confidence=0.9,
+                producer="sam3_depth_grounded",
+            )
+            verifier = ObjectNavFinishVerifier(
+                daemon=daemon,
+                target_category="armchair",
+                stop_radius_m=4.0,
+                pre_stop_sensor_gate=False,
+            )
+            ver_res = verifier(ToolCall("f_prov", "finish_task", {"target": "armchair"}))
+            self.assertFalse(ver_res.allowed)
+
+            # 3. 连续 10 帧融合后，第 10 帧仍保留在 keyframe_local_obs 且 sync_poses 时必须重投影第 10 帧坐标
+            for idx in range(1, 11):
+                kid = f"kf_multi_{idx:02d}"
+                daemon.memory.graph.add_keyframe(kid, _se3_zup((0.0, 0.0, 0.0), 0.0))
+                daemon.memory.add_or_fuse_object(
+                    label="sofa",
+                    keyframe_id=kid,
+                    local_xyz=[2.0, 0.0, 0.5],
+                    confidence=0.9,
+                    producer="sam3_depth_grounded",
+                )
+            sofa_node = next(o for o in daemon.memory.graph.objects.values() if o.label == "sofa")
+            sofa_meta = daemon.memory._object_meta[sofa_node.object_id]
+            self.assertIn("kf_multi_10", sofa_meta.keyframe_local_obs)
+            daemon.memory.sync_poses(
+                {f"kf_multi_{idx:02d}": _se3_zup((4.0, 0.0, 0.0), 0.0) for idx in range(1, 11)}
+            )
+            self.assertAlmostEqual(sofa_meta.keyframe_verified_obs["kf_multi_10"][1][0], 6.0, places=3)
 
 
 if __name__ == "__main__":

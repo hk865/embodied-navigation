@@ -72,12 +72,10 @@ def extract_rgbd_surface_voxels(
     min_range_m: float = 0.30,
     max_range_m: float = 6.0,
     stride: int = 8,
+    K: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> dict[tuple[int, int, int], float]:
-    """Project an RGB-D depth frame into world surface voxels with viewing-quality weights.
-
-    Quality per surface sample is ``cos(incidence) / (0.35 + d^2)``, rewarding close,
-    fronto-parallel views and penalizing grazing oblique angles or distant views.
-    """
+    """将 RGB-D 深度帧投影至世界表面体素并计算视角质量权重（支持完整 6-DoF 光学外参与内参 K）。"""
     arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
     h, w = arr.shape[:2]
     if h < 4 or w < 4:
@@ -89,10 +87,14 @@ def extract_rgbd_surface_voxels(
     if sh < 3 or sw < 3:
         return {}
 
-    fx = (0.5 * float(w)) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-    fy = fx
-    cx = 0.5 * float(w)
-    cy = 0.5 * float(h)
+    if K is not None:
+        K_mat = np.asarray(K, dtype=np.float64)
+        fx, fy, cx, cy = float(K_mat[0, 0]), float(K_mat[1, 1]), float(K_mat[0, 2]), float(K_mat[1, 2])
+    else:
+        fx = (0.5 * float(w)) / math.tan(math.radians(float(hfov_deg)) * 0.5)
+        fy = fx
+        cx = 0.5 * float(w)
+        cy = 0.5 * float(h)
 
     us = np.arange(0, w, st, dtype=np.float64)[None, :]
     vs = np.arange(0, h, st, dtype=np.float64)[:, None]
@@ -102,12 +104,25 @@ def extract_rgbd_surface_voxels(
     if not np.any(valid):
         return {}
 
-    x_c = np.where(valid, sub, 0.0)
-    y_c = np.where(valid, -(us - cx) * sub / fx, 0.0)
-    z_c = np.where(valid, -(vs - cy) * sub / fy + float(camera_height_m), 0.0)
-
-    # Estimate surface normals via central finite differences on the subsampled 3D grid
-    pts_grid = np.stack([x_c, y_c, z_c], axis=-1)  # (sh, sw, 3)
+    if T_body_cam_optical is not None:
+        T_bc = np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
+        R_bc = T_bc[:3, :3]
+        t_bc = T_bc[:3, 3]
+        d_eff = np.where(valid, sub, 0.0)
+        x_opt = (us - cx) * d_eff / fx
+        y_opt = (vs - cy) * d_eff / fy
+        pts_opt = np.stack([x_opt, y_opt, d_eff], axis=-1)
+        pts_grid = pts_opt @ R_bc.T + t_bc[None, None, :]
+        x_c = pts_grid[..., 0]
+        y_c = pts_grid[..., 1]
+        z_c = pts_grid[..., 2]
+        cam_origin = t_bc
+    else:
+        x_c = np.where(valid, sub, 0.0)
+        y_c = np.where(valid, -(us - cx) * sub / fx, 0.0)
+        z_c = np.where(valid, -(vs - cy) * sub / fy + float(camera_height_m), 0.0)
+        pts_grid = np.stack([x_c, y_c, z_c], axis=-1)  # (sh, sw, 3)
+        cam_origin = np.array([0.0, 0.0, float(camera_height_m)], dtype=np.float64)
     du = np.zeros_like(pts_grid)
     dv = np.zeros_like(pts_grid)
     du[:, 1:-1, :] = pts_grid[:, 2:, :] - pts_grid[:, :-2, :]
@@ -131,9 +146,9 @@ def extract_rgbd_surface_voxels(
     normals_unit = np.zeros_like(normals)
     normals_unit[good_n] = normals[good_n] / n_norm[good_n]
 
-    # Viewing direction from surface point back to camera center (0, 0, camera_height_m)
+    # 表面点指向当前相机光心的视线方向
     view_vec = np.stack(
-        [-x_c, -y_c, float(camera_height_m) - z_c],
+        [cam_origin[0] - x_c, cam_origin[1] - y_c, cam_origin[2] - z_c],
         axis=-1,
     )
     v_norm = np.linalg.norm(view_vec, axis=-1, keepdims=True)

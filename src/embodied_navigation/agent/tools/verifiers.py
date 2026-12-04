@@ -44,12 +44,18 @@ class ObjectNavFinishVerifier:
         self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.pre_stop_rejects = 0
         self.pre_stop_reject_reasons: list[str] = []
+        # 将前视证据校验拒绝与 B1 首停限次旁路计数分列统计，防止语义混淆
+        self.front_evidence_rejects = 0
+        self.front_evidence_reject_reasons: list[str] = []
         self.on_attempt_cb = on_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
 
     def _finalize_gate_result(self, res: FinishCheckResult) -> FinishCheckResult:
-        """统一收口停前门控结果：官方首停模式下仅记录/放行真正提交环境的 STOP，防死锁计数器拦截内部早退。"""
+        """统一收口停前门控结果：分列记录前视证据拒绝与 B1 首停限次状态。"""
+        if not res.allowed:
+            self.front_evidence_rejects += 1
+            self.front_evidence_reject_reasons.append(str(res.reason))
         if self.stop_advances_subtask:
             if not res.allowed:
                 self.pre_stop_rejects += 1
@@ -57,6 +63,7 @@ class ObjectNavFinishVerifier:
                 meta = dict(res.metadata)
                 meta["pre_stop_reject_count"] = self.pre_stop_rejects
                 meta["max_pre_stop_rejects"] = self.max_pre_stop_rejects
+                meta["front_evidence_reject_count"] = self.front_evidence_rejects
                 return FinishCheckResult(allowed=False, reason=res.reason, metadata=meta)
             res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata=dict(res.metadata))
         if self.on_attempt_cb:
@@ -208,9 +215,8 @@ class ObjectNavFinishVerifier:
                     )
                     return self._finalize_gate_result(res)
 
-        # 当启用精确像素掩码后端（SAM 3）时，要求当前关键帧具备视觉掩码共识，
-        # 以免无根据的 VLM 臆测或楼梯扶手误检幻觉通过停止校验；若无当前前视关键帧则直接拒绝。
-        if self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3" and kf_id is None:
+        # 当启用精确像素掩码分割后端时，要求当前关键帧具备视觉掩码共识；若无当前前视关键帧则一律直接拒绝。
+        if self.daemon.vision_has_seg and kf_id is None:
             res = FinishCheckResult(
                 allowed=False,
                 reason="missing_current_keyframe",

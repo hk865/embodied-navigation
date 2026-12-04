@@ -820,9 +820,19 @@ class _HierarchicalRetrievalMixin:
             verified_matches: list[ObjectNode] = []
             for obj in raw_matches:
                 meta = self._object_meta.get(obj.object_id)
-                prod = meta.producer if meta is not None else obj.producer
-                if prod in excluded_set or obj.producer in excluded_set:
-                    continue
+                if (
+                    require_current_keyframe_id is not None
+                    and meta is not None
+                    and require_current_keyframe_id in meta.keyframe_verified_obs
+                ):
+                    kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
+                    kf_prod = kf_item[2] if len(kf_item) >= 3 else (meta.producer if meta is not None else obj.producer)
+                    if kf_prod in excluded_set:
+                        continue
+                else:
+                    prod = meta.producer if meta is not None else obj.producer
+                    if prod in excluded_set or obj.producer in excluded_set:
+                        continue
                 verified_matches.append(obj)
 
             if not verified_matches:
@@ -879,11 +889,14 @@ class _HierarchicalRetrievalMixin:
                 eval_xyz = np.asarray(obj.world_center_xyz, dtype=np.float64)
                 if require_current_keyframe_id is not None:
                     if meta is not None and require_current_keyframe_id in meta.keyframe_verified_obs:
-                        cur_label, cur_world_xyz = meta.keyframe_verified_obs[require_current_keyframe_id]
+                        kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
+                        cur_label = kf_item[0]
+                        cur_world_xyz = kf_item[1]
+                        cur_producer = kf_item[2] if len(kf_item) >= 3 else meta.producer
                         lbl_ok = True if target_label is None else _label_strict_match(
                             target_label, cur_label, allowed_aliases
                         )
-                        in_cur_kf = bool(lbl_ok)
+                        in_cur_kf = bool(lbl_ok and (cur_producer not in excluded_set))
                         if in_cur_kf:
                             eval_xyz = np.asarray(cur_world_xyz, dtype=np.float64)
                     else:

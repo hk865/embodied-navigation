@@ -482,9 +482,14 @@ def audit_cot_trace_file(trace_path: Path) -> dict[str, dict[str, Any]]:
 def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     included = [r for r in records if r.get("included")]
     n = len(included)
+    n_crashed_valid_gt = sum(
+        1 for r in records if r.get("valid_gt", True) and r.get("outcome_bucket") == "crashed"
+    )
+    n_denom_with_crashed = n + n_crashed_valid_gt
     out: dict[str, Any] = {
         "n_total": len(records),
         "n_included": n,
+        "n_valid_gt_with_crashed": n_denom_with_crashed,
         "n_excluded_no_gt": sum(1 for r in records if not r.get("valid_gt", True)),
         "n_crashed": sum(1 for r in records if r.get("outcome_bucket") == "crashed"),
         "n_timed_out": sum(1 for r in records if r.get("outcome_bucket") == "timed_out"),
@@ -501,20 +506,34 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         spl_sum = sum(float(r["metrics"][col_name]["spl"]) for r in included)
         osr_exact_all = all(bool(r["metrics"][col_name]["osr_exact"]) for r in included) if n else False
         ci_lo, ci_hi = wilson_ci(sr_hits, n)
+        sr_ok = round(sr_hits / n, 4) if n else 0.0
+        osr_ok = round(osr_hits / n, 4) if n else 0.0
+        spl_ok = round(spl_sum / n, 4) if n else 0.0
+        sr_all = round(sr_hits / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
+        osr_all = round(osr_hits / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
+        spl_all = round(spl_sum / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
         out["columns"][col_name] = {
-            "sr": round(sr_hits / n, 4) if n else 0.0,
+            "sr": sr_ok,
+            "sr_completed_ok": sr_ok,
+            "sr_including_crashed": sr_all,
             "sr_hits": sr_hits,
+            "n_included_ok": n,
+            "n_valid_gt_with_crashed": n_denom_with_crashed,
             "same_instance_unverified": sum(not r["metrics"][col_name]["same_instance_exact"] for r in included),
             **{metric + "_bounds": [
                 round(sum(r["metrics"][col_name][metric + "_bounds"][i] for r in included) / n, 4)
                 if n else 0.0 for i in range(2)
             ] for metric in ("sr", "osr")},
             "sr_wilson_ci95": [ci_lo, ci_hi],
-            "osr": round(osr_hits / n, 4) if n else 0.0,
+            "osr": osr_ok,
+            "osr_completed_ok": osr_ok,
+            "osr_including_crashed": osr_all,
             "osr_hits": osr_hits,
             "osr_exact": osr_exact_all,
             "spl_sum": spl_sum,
-            "spl": round(spl_sum / n, 4) if n else 0.0,
+            "spl": spl_ok,
+            "spl_completed_ok": spl_ok,
+            "spl_including_crashed": spl_all,
         }
     return out
 

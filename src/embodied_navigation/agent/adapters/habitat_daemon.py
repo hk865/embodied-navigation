@@ -394,11 +394,8 @@ class HabitatWorldDaemon:
         kf_seq: int,
         *,
         min_score: float,
-        T_body_cam_optical: np.ndarray | None = None,
-        cam_height_m: float | None = None,
     ) -> int:
         fused = 0
-        eff_h = float(cam_height_m if cam_height_m is not None else self.occ_grid.camera_height_m)
         for gd in detections:
             if gd.abstain:
                 continue
@@ -408,13 +405,7 @@ class HabitatWorldDaemon:
                 and gd.valid_pixels >= 30
                 and gd.surface_distance_m <= 8.0
             ):
-                if T_body_cam_optical is not None:
-                    lx, ly, lz = (float(v) for v in gd.local_xyz)
-                    opt_vec = np.array([-ly, eff_h - lz, lx, 1.0], dtype=np.float64)
-                    body_vec = np.asarray(T_body_cam_optical, dtype=np.float64) @ opt_vec
-                    local_xyz = (float(body_vec[0]), float(body_vec[1]), float(body_vec[2]))
-                else:
-                    local_xyz = tuple(float(v) for v in gd.local_xyz)
+                local_xyz = tuple(float(v) for v in gd.local_xyz)
                 node, _ = self.memory.add_or_fuse_object(
                     label=gd.label,
                     keyframe_id=kf_id,
@@ -428,8 +419,9 @@ class HabitatWorldDaemon:
                     embedding=gd.embedding,
                 )
                 meta = self.memory._object_meta.get(node.object_id)
-                if meta is not None and (
-                    meta.stale or self.memory._is_object_refuted_for_query(node, meta, gd.label)
+                if getattr(self.memory, "last_add_or_fuse_suppressed", False) or (
+                    meta is not None
+                    and (meta.stale or self.memory._is_object_refuted_for_query(node, meta, gd.label))
                 ):
                     # 已被显式否定或淘汰的标签不再向因果账本追加正观测，也不计入新融合命中
                     continue
@@ -603,9 +595,10 @@ class HabitatWorldDaemon:
                 )
             self._ledger_mutation_gen += 1
             self._retriever_dirty = True
-        elif norm_status in ("confirmed", "tentative") and (
-            clean_new or latest.existence_status == "identity_swapped"
-        ):
+        elif (
+            norm_status == "confirmed"
+            and (clean_new or latest.existence_status == "identity_swapped")
+        ) or (norm_status == "tentative" and clean_new):
             eff_lbl = clean_new or (obj.label if obj is not None else latest.label)
             target_ver = max(
                 latest.instance_version + (1 if (clean_new or latest.existence_status == "identity_swapped") else 0),
@@ -825,6 +818,18 @@ class HabitatWorldDaemon:
         self._retriever_dirty = True
         return kf_id, depth_path
 
+    @staticmethod
+    def _build_camera_K(depth_arr: np.ndarray, *, has_sensor_pose: bool) -> np.ndarray:
+        """构造与像素工具、栅格及账本完全一致的针孔相机内参矩阵 K。"""
+        h_px, w_px = int(depth_arr.shape[0]), int(depth_arr.shape[1])
+        fx_px = 0.5 * float(w_px)
+        cx_px = 0.5 * float(w_px - 1) if has_sensor_pose else 0.5 * float(w_px)
+        cy_px = 0.5 * float(h_px - 1) if has_sensor_pose else 0.5 * float(h_px)
+        return np.array(
+            [[fx_px, 0.0, cx_px], [0.0, fx_px, cy_px], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
     def ingest_sensor_frame(
         self,
         *,
@@ -847,7 +852,15 @@ class HabitatWorldDaemon:
         if rgb is None:
             rgb = obs["color_sensor"][:, :, :3]
         depth = obs[front_spec.depth_uuid]
-        self.occ_grid.update(depth, front_xyz, front_yaw, camera_height_m=front_cam_h)
+        front_K = self._build_camera_K(depth, has_sensor_pose=front_has_sp)
+        self.occ_grid.update(
+            depth,
+            front_xyz,
+            front_yaw,
+            camera_height_m=front_cam_h,
+            K=front_K,
+            T_body_cam_optical=front_T_bc,
+        )
 
         # 若启用四向环视入库，同步融合右/后/左相机深度到占据栅格并预解析各视角外参
         aux_views: list[
@@ -858,6 +871,7 @@ class HabitatWorldDaemon:
                 tuple[float, float, float],
                 float,
                 float,
+                np.ndarray,
                 np.ndarray,
                 np.ndarray,
                 bool,
@@ -876,9 +890,17 @@ class HabitatWorldDaemon:
                     v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp = (
                         self._resolve_view_pose_mem(vspec, robot_mem, yaw_rad, sensor_poses)
                     )
-                    self.occ_grid.update(v_depth, v_xyz, v_yaw, camera_height_m=v_cam_h)
+                    v_K = self._build_camera_K(v_depth, has_sensor_pose=v_has_sp)
+                    self.occ_grid.update(
+                        v_depth,
+                        v_xyz,
+                        v_yaw,
+                        camera_height_m=v_cam_h,
+                        K=v_K,
+                        T_body_cam_optical=v_T_bc,
+                    )
                     aux_views.append(
-                        (vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp)
+                        (vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_K, v_T_bc, v_has_sp)
                     )
 
         pos_arr = np.asarray(robot_mem, dtype=np.float64)
@@ -889,7 +911,7 @@ class HabitatWorldDaemon:
             robot_mem, median_depth_m=med_depth, step_seq=seq
         )
 
-        # 基于表面可见性与纹理覆盖率的关键帧准入（替代朴素的固定距离/角度触发）
+        # 基于表面可见性与纹理覆盖率的关键帧准入（共用同一帧内参 K 与 6-DoF 外参）
         vox_q = extract_rgbd_surface_voxels(
             depth,
             T_world_body,
@@ -897,6 +919,8 @@ class HabitatWorldDaemon:
             hfov_deg=90.0,
             camera_height_m=front_cam_h,
             stride=8,
+            K=front_K,
+            T_body_cam_optical=front_T_bc,
         )
         tex_dec = self.texture_selector.evaluate_voxels(vox_q, force=False)
         promote = bool(force_keyframe or tex_dec.admit_texture)
@@ -909,7 +933,7 @@ class HabitatWorldDaemon:
         recorded_obs_id: str | None = None
         recorded_depth_path: Path | None = None
         recorded_aux_views: list[
-            tuple[SurroundViewSpec, str, np.ndarray, np.ndarray, float, np.ndarray]
+            tuple[SurroundViewSpec, str, np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]
         ] = []
         if promote or need_vision_anchor:
             submap_id = str(prev_zone or fallback_zone_id or "submap_0")
@@ -938,7 +962,7 @@ class HabitatWorldDaemon:
             recorded_depth_path = depth_path
             if promote:
                 promoted_kf_id = kf_id
-            for vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_T_bc, v_has_sp in aux_views:
+            for vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_K, v_T_bc, v_has_sp in aux_views:
                 v_vox_q = extract_rgbd_surface_voxels(
                     v_depth,
                     T_world_view,
@@ -946,6 +970,8 @@ class HabitatWorldDaemon:
                     hfov_deg=90.0,
                     camera_height_m=v_cam_h,
                     stride=8,
+                    K=v_K,
+                    T_body_cam_optical=v_T_bc,
                 )
                 v_tex_dec = self.texture_selector.evaluate_voxels(v_vox_q, force=False)
                 v_kf_id = f"{kf_id}__{vspec.name}"
@@ -975,7 +1001,7 @@ class HabitatWorldDaemon:
                     T_body_cam_optical=v_T_bc,
                     has_sensor_pose=v_has_sp,
                 )
-                recorded_aux_views.append((vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_T_bc))
+                recorded_aux_views.append((vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_K, v_T_bc))
 
         # 刷新近期关键帧的占据净空，使新建图墙体能够清晰暴露门洞通道
         if promoted_kf_id is not None or run_baseline_vision:
@@ -1027,7 +1053,11 @@ class HabitatWorldDaemon:
                     include_crop_embeddings=self.vision_has_embed,
                 )
                 grounded_vdets = ground_detections_with_depth(
-                    raw_dets, depth, camera_height_m=front_cam_h
+                    raw_dets,
+                    depth,
+                    camera_height_m=front_cam_h,
+                    K=front_K,
+                    T_body_cam_optical=front_T_bc,
                 )
                 self.total_vision_dets += len(grounded_vdets)
                 self._fuse_detections(
@@ -1035,8 +1065,6 @@ class HabitatWorldDaemon:
                     recorded_obs_id,
                     seq,
                     min_score=self.vision_fuse_threshold,
-                    T_body_cam_optical=front_T_bc,
-                    cam_height_m=front_cam_h,
                 )
                 if self.vision_enhance_overlay and grounded_vdets:
                     self._vis_seq += 1
@@ -1048,7 +1076,7 @@ class HabitatWorldDaemon:
                     )
                 # 仅在四向入库模式时对右/后/左相机执行感知检测并按各自外参融合入记忆与因果账本，
                 # 不覆盖 current_detections / current_kf_id，确保停前门控始终与前视传感器对齐。
-                for _vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_T_bc in recorded_aux_views:
+                for _vspec, v_kf_id, v_rgb, v_depth, v_cam_h, v_K, v_T_bc in recorded_aux_views:
                     v_raw_dets = self.vision_client.segment_text(
                         v_rgb,
                         prompts,
@@ -1058,7 +1086,11 @@ class HabitatWorldDaemon:
                         include_crop_embeddings=self.vision_has_embed,
                     )
                     v_grounded = ground_detections_with_depth(
-                        v_raw_dets, v_depth, camera_height_m=v_cam_h
+                        v_raw_dets,
+                        v_depth,
+                        camera_height_m=v_cam_h,
+                        K=v_K,
+                        T_body_cam_optical=v_T_bc,
                     )
                     self.total_vision_dets += len(v_grounded)
                     self._fuse_detections(
@@ -1066,8 +1098,6 @@ class HabitatWorldDaemon:
                         v_kf_id,
                         seq,
                         min_score=self.vision_fuse_threshold,
-                        T_body_cam_optical=v_T_bc,
-                        cam_height_m=v_cam_h,
                     )
             self.current_detections = grounded_vdets
             self.current_vis_rgb_path = vis_path
@@ -1216,7 +1246,11 @@ class HabitatWorldDaemon:
             return [], self.current_vis_rgb_path
 
         robot_mem, yaw_rad, _ = self.agent_pose()
-        T_world_body = _pose_matrix_zup(robot_mem, yaw_rad)
+        sensor_poses = capture_sensor_poses(self.sim)
+        front_spec = SURROUND_VIEW_SPECS[0]
+        front_xyz, front_yaw, front_cam_h, T_world_body, front_T_bc, front_has_sp = (
+            self._resolve_view_pose_mem(front_spec, robot_mem, yaw_rad, sensor_poses)
+        )
         seq = self.memory.allocate_step_seq()
         cur_pose_matches = (
             self.current_kf_id in self.memory.graph.keyframe_poses
@@ -1241,10 +1275,18 @@ class HabitatWorldDaemon:
             depth = load_depth_16bit_png(
                 self.current_depth_path, scale_m_per_unit=self.depth_scale_m_per_unit
             )
+            cur_obs = self.causal_ledger.get_observation(self.current_kf_id)
+            if cur_obs is not None and "K" in cur_obs.metadata and "T_body_cam_optical" in cur_obs.metadata:
+                front_K = np.asarray(cur_obs.metadata["K"], dtype=np.float64)
+                front_T_bc = np.asarray(cur_obs.metadata["T_body_cam_optical"], dtype=np.float64)
+                front_cam_h = float(front_T_bc[2, 3])
+            else:
+                front_K = self._build_camera_K(depth, has_sensor_pose=front_has_sp)
         else:
             obs = self.sim.get_sensor_observations()
             rgb = obs["color_sensor"][:, :, :3]
             depth = obs["depth_sensor"]
+            front_K = self._build_camera_K(depth, has_sensor_pose=front_has_sp)
             clr_m, sec_clr = self.occ_grid.estimate_clearance_profile(
                 robot_mem, num_sectors=16, max_range_m=4.5
             )
@@ -1252,14 +1294,19 @@ class HabitatWorldDaemon:
                 seq=seq,
                 rgb=rgb,
                 depth=depth,
-                robot_mem=robot_mem,
-                yaw_rad=yaw_rad,
+                robot_mem=front_xyz,
+                yaw_rad=front_yaw,
                 T_world_body=T_world_body,
                 clr_m=clr_m,
                 sec_clr=sec_clr,
                 med_depth=self._median_valid_depth(depth),
                 submap_id=str(self.current_zone_id or "submap_0"),
                 embed_image=False,
+                view_name=front_spec.name,
+                yaw_offset_deg=front_spec.yaw_offset_deg,
+                cam_height_m=front_cam_h,
+                T_body_cam_optical=front_T_bc,
+                has_sensor_pose=front_has_sp,
             )
 
         request = self._vision_request
@@ -1276,8 +1323,11 @@ class HabitatWorldDaemon:
         grounded = ground_detections_with_depth(
             raw_dets,
             depth,
+            camera_height_m=front_cam_h,
             multilabel_cluster=(mode == "disambiguate"),
             abstain_threshold=self.vision_score_threshold,
+            K=front_K,
+            T_body_cam_optical=front_T_bc,
         )
         if self._vision_request != request or self.current_kf_id != source_id:
             return grounded, None
@@ -1324,10 +1374,23 @@ class HabitatWorldDaemon:
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
     ) -> tuple[int, int]:
-        """解析严格的因果前缀边界（严禁越过当前已观测时刻）。"""
+        """解析严格的因果前缀边界（严禁越过当前已观测时刻，历史查询的缺省修订号从账本按时间解析）。"""
         max_seen_ns = int(self._last_ledger_ts_ns)
         eff_ns = max_seen_ns if as_of_ns is None else max(0, min(int(as_of_ns), max_seen_ns))
-        eff_rev = self.pose_revision if pose_revision is None else int(pose_revision)
+        if pose_revision is not None:
+            eff_rev = int(pose_revision)
+        elif as_of_ns is not None:
+            eff_rev = max(
+                (
+                    int(rev.pose_revision)
+                    for history in self.causal_ledger._submap_revisions.values()
+                    for rev in history
+                    if int(rev.published_ns) <= eff_ns
+                ),
+                default=0,
+            )
+        else:
+            eff_rev = int(self.pose_revision)
         return eff_ns, eff_rev
 
     def _attach_prefix_safe_skeleton(self, hybrid_store: HybridSceneStore) -> None:
@@ -1358,7 +1421,7 @@ class HabitatWorldDaemon:
     def _build_isolated_prefix_retriever(
         self, eff_ns: int, eff_rev: int
     ) -> tuple[TreeGraphRetriever, dict[str, Any]]:
-        """构造完全隔离的历史因果前缀检索器与快照，严禁读写/污染实时状态。"""
+        """构造完全隔离的历史因果前缀检索器与快照，不挂实时拓扑骨架且不读写实时状态。"""
         prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
         temp_hybrid = HybridSceneStore.build_from_causal_ledger(
             self.causal_ledger,
@@ -1367,7 +1430,7 @@ class HabitatWorldDaemon:
             published_ns=eff_ns,
             stride=16,
         )
-        self._attach_prefix_safe_skeleton(temp_hybrid)
+        # 历史前缀回放省略无时间戳的实时 memory.graph.doorways/stairs 骨架，防止未来拓扑边泄漏
         temp_ret = TreeGraphRetriever()
         temp_ret.sync_from_sources(
             self.causal_ledger,
@@ -1504,7 +1567,7 @@ class HabitatWorldDaemon:
         else:
             ts_ns = max(self._last_ledger_ts_ns + 1, self.memory._next_step_seq * 1_000_000_000)
 
-        # 预校验账本约束（单调修订号/时间戳及冲突位姿），防止中途抛错造成半提交或时钟前推
+        # 预校验账本约束与局部非刚体更新（基于隔离临时检索器），防止中途抛错造成半提交或时钟前推
         for sid_str, T_ws in clean_poses.items():
             history = self.causal_ledger._submap_revisions.get(sid_str, ())
             for prior in history:
@@ -1522,6 +1585,31 @@ class HabitatWorldDaemon:
                 )
             if history and ts_ns < history[-1].published_ns:
                 raise ValueError("pose publication time cannot precede the previous revision")
+
+        if non_rigid_local_updates and self.tree_retriever is not None:
+            stage_hybrid = self.hybrid_store
+            if self._hybrid_dirty and self.causal_ledger._observations:
+                stage_hybrid = HybridSceneStore.build_from_causal_ledger(
+                    self.causal_ledger,
+                    as_of_ns=self._last_ledger_ts_ns,
+                    pose_revision=self.pose_revision,
+                    published_ns=self._last_ledger_ts_ns,
+                    stride=16,
+                )
+            stage_ret = TreeGraphRetriever()
+            stage_ret.sync_from_sources(
+                self.causal_ledger,
+                hybrid_store=stage_hybrid,
+                hybrid_published_ns=(stage_hybrid.published_ns if stage_hybrid is not None else None),
+                as_of_ns=self._last_ledger_ts_ns,
+                pose_revision=self.pose_revision,
+            )
+            stage_submaps = {sid_str: (rev_int, T_ws, ts_ns) for sid_str, T_ws in clean_poses.items()}
+            stage_ret.on_loop_closure(
+                stage_submaps,
+                published_ns=ts_ns,
+                non_rigid_local_updates=non_rigid_local_updates,
+            )
 
         # 全部校验通过后才分配步序并原子提交
         if published_ns is None:
@@ -1678,6 +1766,7 @@ class HabitatWorldDaemon:
             top_k=max(8, int(top_k_objects) + int(top_k_keyframes) + 2),
             emit_deltas=not is_historical,
             action_epoch=(0 if is_historical else self.action_epoch),
+            emit_at_ns=(None if is_historical else eff_ns),
         )
         if not is_historical:
             self.total_tree_queries += 1
@@ -1934,7 +2023,9 @@ class HabitatWorldDaemon:
             )
             if str(resolved) not in hit_rgbs:
                 hit_rgbs.append(str(resolved))
-        if as_of_ns is None or int(as_of_ns) >= int(self._last_ledger_ts_ns):
+        is_past_ns = as_of_ns is not None and int(as_of_ns) < int(self._last_ledger_ts_ns)
+        is_past_rev = pose_revision is not None and int(pose_revision) < int(self.pose_revision)
+        if not is_past_ns and not is_past_rev:
             self.total_deferred_hits += len(hits)
         return hits, hit_rgbs
 

@@ -671,7 +671,14 @@ class TreeGraphRetriever:
         for pair in removed:
             for edge_id in self._pair_edges.pop(pair, ()):
                 self.graph.remove_edge(edge_id)
-        for pair, sim in changed.items():
+        pairs_to_sync = dict(changed)
+        # 若图索引刚重建并复用了既有外观缓存，必须补回尚未入图的未变化 (A, B) 近邻边
+        for later, row in self.appearance_index._neighbors.items():
+            for early, sim in row.items():
+                pair = (early, later)
+                if pair not in self._pair_edges and pair not in removed:
+                    pairs_to_sync[pair] = float(sim)
+        for pair, sim in pairs_to_sync.items():
             previous_ids = self._pair_edges.get(pair, set())
             current_ids = set()
             ei, ej = (self.appearance_index._entries[key] for key in pair)
@@ -732,6 +739,7 @@ class TreeGraphRetriever:
         top_k: int = 10,
         emit_deltas: bool = False,
         action_epoch: int = 0,
+        emit_at_ns: int | None = None,
     ) -> RetrievalResult:
         """执行树剪枝 -> 精确 O(Nd) + 体素召回 -> h 跳扩散 -> 重排序全流程。"""
         t0 = time.perf_counter()
@@ -966,7 +974,11 @@ class TreeGraphRetriever:
             if emit_deltas and cand.observation_id:
                 obs_rec = self._obs_by_id.get(cand.observation_id)
                 obs_ts = int(obs_rec["timestamp_ns"]) if obs_rec is not None else int(cand_evidence_ns)
-                delta_learned = max(obs_ts, int(cand_evidence_ns))
+                delta_learned = (
+                    max(obs_ts, int(cand_evidence_ns), int(emit_at_ns))
+                    if emit_at_ns is not None
+                    else max(obs_ts, int(cand_evidence_ns))
+                )
                 delta_rev = int(resolved_pose_rev)
                 emitted.append(
                     self.delta_stream.emit(
