@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
 
+from embodied_navigation.agent.tools.observation_views import validate_ingest_parity_record
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     compute_spl,
     is_geodesic_target_reached,
@@ -622,6 +623,28 @@ def replay_run_directory(
             scene_code = extract_scene_code(scene_id)
             scene_status = str(rep.get("status") or "ok")
             run_cfg = rep.get("run_config")
+            arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
+            exp_ingest = (
+                run_cfg.get("ingest_views")
+                if isinstance(run_cfg, Mapping) and run_cfg.get("ingest_views")
+                else (arm_sig.get("ingest_views") if isinstance(arm_sig, Mapping) else None)
+            )
+            has_obs_fields = (
+                bool(rep.get("observed_ingest_view_names"))
+                or bool(rep.get("missing_ingest_view_names"))
+                or int(rep.get("incomplete_surround_frames", 0) or 0) > 0
+            )
+            strict_tel = bool(
+                (isinstance(run_cfg, Mapping) and (run_cfg.get("strict_ablation_telemetry") or run_cfg.get("ingest_views") == "surround4"))
+                or (isinstance(arm_sig, Mapping) and arm_sig.get("ingest_views") == "surround4")
+                or has_obs_fields
+            )
+            parity_err = ""
+            if scene_status.lower() == "ok" and exp_ingest and strict_tel:
+                ok_parity, p_reason = validate_ingest_parity_record(rep, ingest_views=str(exp_ingest))
+                if not ok_parity:
+                    scene_status = "crashed"
+                    parity_err = f"ingest_parity_violation:{p_reason}"
             report_ep_sha_by_path[relative] = (
                 str(run_cfg.get("episode_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )
@@ -658,7 +681,7 @@ def replay_run_directory(
                 "scene_id": scene_id, "scene_code": scene_code,
                 "split": classify_scene_split(scene_id),
                 "completed_subtasks": sum(1 for r in scene_recs if r.get("included")),
-                "error": str(rep.get("error") or "scene_crashed"),
+                "error": str(parity_err or rep.get("error") or "scene_crashed"),
             })
         scene_meta_by_rel[relative] = (
             scene_id,

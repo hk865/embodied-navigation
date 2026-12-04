@@ -8,11 +8,20 @@ from typing import Any, Callable
 
 
 class StrictIngestParityError(RuntimeError):
-    """严格四向环视入库缺视角时的致命运行时异常，必须立即终止当前回合而不得被吞为普通工具错。"""
+    """严格四向环视入库缺视角或缓冲异常时的致命运行时异常，必须立即终止当前回合而不得被吞为普通工具错。"""
 
-    def __init__(self, message: str, *, missing_views: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_views: tuple[str, ...] = (),
+        observed_views: tuple[str, ...] = (),
+        incomplete_frames: int = 1,
+    ) -> None:
         super().__init__(message)
         self.missing_views: tuple[str, ...] = tuple(str(v) for v in missing_views)
+        self.observed_views: tuple[str, ...] = tuple(str(v) for v in observed_views)
+        self.incomplete_frames: int = max(1, int(incomplete_frames))
 
 
 @dataclass(frozen=True)

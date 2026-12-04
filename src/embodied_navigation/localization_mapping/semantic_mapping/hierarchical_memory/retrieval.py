@@ -827,7 +827,7 @@ class _HierarchicalRetrievalMixin:
                     and require_current_keyframe_id in meta.keyframe_verified_obs
                 ):
                     kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
-                    kf_prod = str(kf_item[2]).strip() if len(kf_item) >= 3 else "unknown"
+                    kf_prod = (str(kf_item[2]).strip() or "unknown") if len(kf_item) >= 3 else "unknown"
                     if kf_prod in excluded_set:
                         continue
                 else:
@@ -893,7 +893,7 @@ class _HierarchicalRetrievalMixin:
                         kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
                         cur_label = kf_item[0]
                         cur_world_xyz = kf_item[1]
-                        cur_producer = kf_item[2] if len(kf_item) >= 3 else "unknown"
+                        cur_producer = (str(kf_item[2]).strip() or "unknown") if len(kf_item) >= 3 else "unknown"
                         lbl_ok = True if target_label is None else _label_strict_match(
                             target_label, cur_label, allowed_aliases
                         )

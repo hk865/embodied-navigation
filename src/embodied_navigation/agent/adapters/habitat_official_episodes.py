@@ -30,6 +30,7 @@ from embodied_navigation.agent.tools.observation_views import (
     normalize_ingest_views,
     normalize_memory_backend,
     resolve_ingest_and_surround_modes,
+    validate_ingest_parity_record,
 )
 from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
@@ -1328,7 +1329,7 @@ def _enrich_episode_record(
             "subtasks": fallback_subs,
         }
 
-    return {
+    out_rec = {
         "status": "ok",
         "executor_mode": EXECUTOR_MODE,
         "benchmark": ep.benchmark,
@@ -1360,6 +1361,19 @@ def _enrich_episode_record(
         "dual_radius_summary": rep.get("dual_radius_summary") or {},
         "subtasks": enriched_subs,
     }
+    has_ingest_keys = any(
+        k in rep for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
+    )
+    exp_ingest = str(run_config.get("ingest_views") or "front")
+    if run_config.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_ingest_keys:
+        ok_parity, parity_reason = validate_ingest_parity_record(out_rec, ingest_views=exp_ingest)
+        if not ok_parity:
+            out_rec["status"] = "crashed"
+            out_rec["error"] = f"ingest_parity_violation:{parity_reason}"
+            out_rec["episode_all_subtasks_sr_0_25m"] = 0.0
+            out_rec["episode_all_subtasks_sr_1_0m"] = 0.0
+            out_rec["episode_headline_sr"] = 0.0
+    return out_rec
 
 
 @contextmanager
@@ -1442,6 +1456,12 @@ def run_official_benchmark(
         raise ValueError("max_subtask_turns must be a positive integer in official benchmark")
     eff_max_turns = int(max_subtask_turns)
     bench = normalize_benchmark_name(benchmark)
+    for idx, ep_item in enumerate(episodes):
+        ep_bench = normalize_benchmark_name(ep_item.benchmark)
+        if ep_bench != bench:
+            raise ValueError(
+                f"Episode at index {idx} has benchmark {ep_item.benchmark!r} != target benchmark {bench!r}"
+            )
 
     if episodes_manifest is not None and str(episodes_manifest).strip():
         mpath = Path(episodes_manifest)
@@ -1749,6 +1769,7 @@ def _run_official_benchmark_locked(
             "ingest_views": ing_views,
             "surround_mode": resolved_surround_mode,
             "strict_ingest_parity": bool(strict_ingest_parity),
+            "strict_ablation_telemetry": bool(runner_factory_override is None or ing_views == "surround4"),
             "max_subtask_turns": eff_max_turns,
             "map_feed_mode": map_feed_mode,
             "enable_pixel_goal": enable_pixel_goal,
@@ -1830,13 +1851,11 @@ def _run_official_benchmark_locked(
             return False
         if rc != exp_cfg:
             return False
-        if exp_cfg.get("ingest_views") == "surround4":
-            if int(existing.get("incomplete_surround_frames", 0) or 0) > 0:
-                return False
-            if existing.get("missing_ingest_view_names"):
-                return False
-            observed = {str(v) for v in (existing.get("observed_ingest_view_names") or ())}
-            if observed != {"front", "right", "back", "left"}:
+        exp_ingest = str(exp_cfg.get("ingest_views") or "front")
+        has_obs = bool(existing.get("observed_ingest_view_names")) or bool(existing.get("missing_ingest_view_names")) or int(existing.get("incomplete_surround_frames", 0) or 0) > 0
+        if exp_cfg.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_obs:
+            ok_parity, _ = validate_ingest_parity_record(existing, ingest_views=exp_ingest)
+            if not ok_parity:
                 return False
         return True
 
@@ -1849,6 +1868,7 @@ def _run_official_benchmark_locked(
         reason: str,
         resolved_scene: str = "",
         subtask_errors: Mapping[str, str] | None = None,
+        observed_views: Sequence[str] = (),
         missing_views: Sequence[str] = (),
         incomplete_frames: int = 0,
     ) -> None:
@@ -1863,7 +1883,7 @@ def _run_official_benchmark_locked(
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
             "run_config": run_config, "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0, "episode_all_subtasks_sr_1_0m": 0.0,
-            "observed_ingest_view_names": [],
+            "observed_ingest_view_names": sorted(str(v) for v in observed_views),
             "missing_ingest_view_names": sorted(str(v) for v in missing_views),
             "incomplete_surround_frames": int(incomplete_frames),
             "subtasks": [
@@ -2095,12 +2115,14 @@ def _run_official_benchmark_locked(
                     try:
                         out_key, record, out_art = fut.result()
                     except Exception as exc:
+                        ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
                         mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
-                        inc = 1 if isinstance(exc, StrictIngestParityError) else 0
+                        inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
                         with summary_lock:
                             _record_failure(
                                 ep, eff_ep_id, occ, art_path, exp_cfg,
                                 f"{type(exc).__name__}: {exc}", resolved_scene,
+                                observed_views=ov,
                                 missing_views=mv,
                                 incomplete_frames=inc,
                             )

@@ -432,7 +432,7 @@ class ObjectEvidenceMeta:
                 kid: {
                     "label": item[0],
                     "world_xyz": [round(v, 4) for v in item[1]],
-                    "producer": (item[2] if len(item) >= 3 else self.producer),
+                    "producer": ((str(item[2]).strip() or "unknown") if len(item) >= 3 else "unknown"),
                 }
                 for kid, item in self.keyframe_verified_obs.items()
             }

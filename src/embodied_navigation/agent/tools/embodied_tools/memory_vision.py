@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
@@ -15,10 +18,6 @@ from embodied_navigation.agent.tools.observation_views import (
     render_map_attachments,
 )
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
-    depth_bearing_to_local_xy,
-    measure_depth_bearing_patch,
-)
 
 
 def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
@@ -83,13 +82,50 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     include_fp = bool(call.arguments.get("include_floorplan", False))
     include_local = bool(call.arguments.get("include_local_map", False))
     robot_mem, _, _ = daemon.agent_pose()
+    raw_as_of = call.arguments.get("as_of_ns")
+    raw_rev = call.arguments.get("pose_revision")
+    as_of_ns: int | None = None
+    pose_revision: int | None = None
+    if raw_as_of is not None:
+        if isinstance(raw_as_of, bool):
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
+        try:
+            as_of_ns = int(raw_as_of)
+        except (TypeError, ValueError):
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
+    if raw_rev is not None:
+        if isinstance(raw_rev, bool):
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
+        try:
+            pose_revision = int(raw_rev)
+        except (TypeError, ValueError):
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
+    is_explicit_prefix = as_of_ns is not None or pose_revision is not None
     q_emb = (
         daemon.vision_client.embed_text(f"a photo of a {q}")
-        if (daemon.vision_client is not None and daemon.vision_has_embed and q)
+        if (not is_explicit_prefix and daemon.vision_client is not None and daemon.vision_has_embed and q)
         else None
     )
-    c2f = (
-        daemon.query_world_memory(
+    if hasattr(daemon, "query_world_memory"):
+        c2f = daemon.query_world_memory(
+            q,
+            robot_xyz=robot_mem,
+            query_embedding=q_emb,
+            top_k_objects=5,
+            top_k_keyframes=3,
+            max_l3_images=2,
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
+        )
+    else:
+        if is_explicit_prefix:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={"error": "prefix_query_requires_causal_daemon"},
+                is_error=True,
+            )
+        c2f = daemon.memory.coarse_to_fine_search(
             q,
             robot_xyz=robot_mem,
             query_embedding=q_emb,
@@ -97,22 +133,21 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             top_k_keyframes=3,
             max_l3_images=2,
         )
-        if hasattr(daemon, "query_world_memory")
-        else daemon.memory.coarse_to_fine_search(
+    # 若调用方显式指定历史前缀则严格透传至 deferred_scan_keyframes；否则运行实时延迟扫描
+    if is_explicit_prefix:
+        def_hits, def_rgbs = daemon.deferred_scan_keyframes(
             q,
-            robot_xyz=robot_mem,
-            query_embedding=q_emb,
-            top_k_objects=5,
-            top_k_keyframes=3,
-            max_l3_images=2,
+            c2f["top_keyframes"],
+            max_kfs=2,
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
         )
-    )
-    # 实时 query_world 不透传历史前缀参数，确保即时扫帧只由实时代理查询触发；历史前缀回放由显式调用方负责
-    def_hits, def_rgbs = daemon.deferred_scan_keyframes(
-        q,
-        c2f["top_keyframes"],
-        max_kfs=2,
-    )
+    else:
+        def_hits, def_rgbs = daemon.deferred_scan_keyframes(
+            q,
+            c2f["top_keyframes"],
+            max_kfs=2,
+        )
     safe_objs = [
         {k: v for k, v in o.items() if k in _VLM_OBJECT_WHITELIST}
         for o in c2f["top_objects"]
@@ -153,10 +188,14 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         "top_objects": safe_objs,
         "top_keyframes": safe_kfs,
         "deferred_vision_hits": def_hits,
-        "matched_regions": daemon.region_memory.search_regions(q, top_k=4),
-        "global_regions": daemon.region_memory.region_summaries(robot_mem),
-        "zone_coverage": daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"],
-        "candidates": daemon.current_candidates(target_label),
+        "matched_regions": [] if is_explicit_prefix else daemon.region_memory.search_regions(q, top_k=4),
+        "global_regions": [] if is_explicit_prefix else daemon.region_memory.region_summaries(robot_mem),
+        "zone_coverage": (
+            c2f["zone_coverage"]
+            if is_explicit_prefix
+            else (daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"])
+        ),
+        "candidates": [] if is_explicit_prefix else daemon.current_candidates(target_label),
     }
     return ToolResult(
         call_id=call.call_id,
@@ -290,45 +329,90 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         bearing = 0.0
     obs = daemon.sim.get_sensor_observations()
     depth_arr = obs.get("depth_sensor")
+    if not isinstance(depth_arr, np.ndarray) or depth_arr.ndim < 2 or depth_arr.size == 0:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
+        )
     live_K = None
     live_T_bc = None
     live_T_wb = None
-    if hasattr(daemon, "_resolve_view_pose_mem") and hasattr(daemon, "_build_camera_K") and depth_arr is not None:
+    T_anchor_body = None
+    if hasattr(daemon, "_resolve_view_pose_mem") and hasattr(daemon, "_build_camera_K"):
         robot_mem, yaw_rad, _ = daemon.agent_pose()
         sensor_poses = capture_sensor_poses(daemon.sim)
-        _, _, _, live_T_wb, live_T_bc, has_sp = daemon._resolve_view_pose_mem(
+        front_xyz, front_yaw, front_cam_h, live_T_wb, live_T_bc, has_sp = daemon._resolve_view_pose_mem(
             SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
         )
         live_K = daemon._build_camera_K(depth_arr, has_sensor_pose=has_sp)
+        # 若当前位姿或标定已相对 current_kf_id 移动/切换且有实时 RGB，同步写入真实实时来源帧以防冒充旧 RGB 证据
+        kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
+        cur_obs = (
+            daemon.causal_ledger.get_observation(daemon.current_kf_id)
+            if hasattr(daemon, "causal_ledger") and daemon.causal_ledger is not None
+            else None
+        )
+        cur_meta = cur_obs.metadata if cur_obs is not None else {}
+        pose_aligned = bool(
+            kf_pose is not None
+            and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
+            and "K" in cur_meta
+            and "T_body_cam_optical" in cur_meta
+            and np.allclose(live_K, np.asarray(cur_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
+            and np.allclose(live_T_bc, np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
+        )
+        raw_rgb = obs.get("color_sensor")
+        if (
+            not pose_aligned
+            and hasattr(daemon, "_record_observation_and_keyframe")
+            and hasattr(daemon, "_extract_rgb_uint8")
+            and daemon._extract_rgb_uint8(raw_rgb) is not None
+        ):
+            rgb_live = daemon._extract_rgb_uint8(raw_rgb)
+            seq_obs = daemon.memory.allocate_step_seq()
+            clr_m, sec_clr = daemon.occ_grid.estimate_clearance_profile(
+                robot_mem, num_sectors=16, max_range_m=4.5
+            )
+            daemon._record_observation_and_keyframe(
+                seq=seq_obs,
+                rgb=rgb_live,
+                depth=depth_arr,
+                robot_mem=front_xyz,
+                yaw_rad=front_yaw,
+                T_world_body=live_T_wb,
+                clr_m=clr_m,
+                sec_clr=sec_clr,
+                med_depth=daemon._median_valid_depth(depth_arr),
+                submap_id=str(getattr(daemon, "current_zone_id", None) or "submap_0"),
+                embed_image=False,
+                view_name=SURROUND_VIEW_SPECS[0].name,
+                yaw_offset_deg=SURROUND_VIEW_SPECS[0].yaw_offset_deg,
+                cam_height_m=front_cam_h,
+                T_body_cam_optical=live_T_bc,
+                has_sensor_pose=has_sp,
+            )
+            kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
+        if kf_pose is not None and not np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4):
+            T_anchor_body = invert(kf_pose) @ live_T_wb
+
     bp = backproject_bearing_depth_to_body_xyz(
         depth_arr,
         bearing,
         hfov_deg=ctx.cam_hfov_deg,
         K=live_K,
         T_body_cam_optical=live_T_bc,
+        T_anchor_body=T_anchor_body,
     )
     if bp is None:
-        patch = measure_depth_bearing_patch(depth_arr, bearing, hfov_deg=ctx.cam_hfov_deg) if depth_arr is not None else None
-        if patch is None:
-            return ToolResult(
-                call_id=call.call_id,
-                name=call.name,
-                payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
-            )
-        d_meas, ext_xyz = patch
-        lx_live, ly_live = depth_bearing_to_local_xy(d_meas, bearing)
-        lz_live = 0.0
-    else:
-        (lx_live, ly_live, lz_live), ext_xyz, d_meas = bp
-
-    local_for_kf = [lx_live, ly_live, lz_live]
-    kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
-    if live_T_wb is not None and kf_pose is not None:
-        # 若当前位姿已相对 current_kf_id 移动，先把机体系坐标转换回 current_kf_id 锚定坐标系，同时保留相对当前基座的水平距
-        T_kf_world = invert(kf_pose)
-        p_world = live_T_wb[:3, :3] @ [lx_live, ly_live, lz_live] + live_T_wb[:3, 3]
-        p_kf = T_kf_world[:3, :3] @ p_world + T_kf_world[:3, 3]
-        local_for_kf = [float(p_kf[0]), float(p_kf[1]), float(p_kf[2])]
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
+        )
+    local_for_kf_tup, ext_xyz, d_meas, live_body_tup = bp
+    local_for_kf = [float(local_for_kf_tup[0]), float(local_for_kf_tup[1]), float(local_for_kf_tup[2])]
+    lx_live, ly_live, _ = live_body_tup
 
     seq = daemon.memory.allocate_step_seq()
     node, fusion_status = daemon.memory.add_or_fuse_object_with_status(

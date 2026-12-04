@@ -627,6 +627,94 @@ class ReasoningPrior:
 
 
 @dataclass(frozen=True)
+class DeferredScanDiscovery:
+    """锚定到源关键帧与发现时刻 ``learned_ns`` 的延迟本地扫描发现记录。"""
+
+    discovery_id: str
+    observation_id: str
+    frame_id: str
+    timestamp_ns: int
+    learned_ns: int
+    query: str
+    label: str
+    score: float
+    box_px: tuple[int, int, int, int]
+    backend: str
+    verified_instance_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "discovery_id", _require_nonempty_str(self.discovery_id, "discovery_id"))
+        object.__setattr__(self, "observation_id", _require_nonempty_str(self.observation_id, "observation_id"))
+        object.__setattr__(self, "frame_id", _require_nonempty_str(self.frame_id, "frame_id"))
+        ts = _require_nonneg_int(self.timestamp_ns, "timestamp_ns")
+        lns = _require_nonneg_int(self.learned_ns, "learned_ns")
+        if lns < ts:
+            raise ValueError("learned_ns must be >= timestamp_ns")
+        object.__setattr__(self, "timestamp_ns", ts)
+        object.__setattr__(self, "learned_ns", lns)
+        object.__setattr__(self, "query", str(self.query or "").strip())
+        object.__setattr__(self, "label", _require_nonempty_str(self.label, "label"))
+        sc = float(self.score)
+        if not math.isfinite(sc):
+            raise ValueError("score must be finite")
+        object.__setattr__(self, "score", sc)
+        if len(self.box_px) != 4:
+            raise ValueError("box_px must contain 4 integers")
+        object.__setattr__(self, "box_px", tuple(int(v) for v in self.box_px))
+        object.__setattr__(self, "backend", _require_nonempty_str(self.backend, "backend"))
+        if self.verified_instance_id is not None:
+            object.__setattr__(
+                self, "verified_instance_id", _require_nonempty_str(self.verified_instance_id, "verified_instance_id")
+            )
+
+    def matches_payload(self, other: "DeferredScanDiscovery") -> bool:
+        return (
+            self.discovery_id == other.discovery_id
+            and self.observation_id == other.observation_id
+            and self.frame_id == other.frame_id
+            and self.timestamp_ns == other.timestamp_ns
+            and self.learned_ns == other.learned_ns
+            and self.query == other.query
+            and self.label == other.label
+            and math.isclose(self.score, other.score, rel_tol=0.0, abs_tol=1e-9)
+            and self.box_px == other.box_px
+            and self.backend == other.backend
+            and self.verified_instance_id == other.verified_instance_id
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "discovery_id": self.discovery_id,
+            "observation_id": self.observation_id,
+            "frame_id": self.frame_id,
+            "timestamp_ns": self.timestamp_ns,
+            "learned_ns": self.learned_ns,
+            "query": self.query,
+            "label": self.label,
+            "score": self.score,
+            "box_px": list(self.box_px),
+            "backend": self.backend,
+            "verified_instance_id": self.verified_instance_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "DeferredScanDiscovery":
+        return cls(
+            discovery_id=str(data["discovery_id"]),
+            observation_id=str(data["observation_id"]),
+            frame_id=str(data["frame_id"]),
+            timestamp_ns=int(data["timestamp_ns"]),
+            learned_ns=int(data["learned_ns"]),
+            query=str(data.get("query", "")),
+            label=str(data["label"]),
+            score=float(data["score"]),
+            box_px=tuple(int(v) for v in data["box_px"]),  # type: ignore[arg-type]
+            backend=str(data["backend"]),
+            verified_instance_id=data.get("verified_instance_id"),
+        )
+
+
+@dataclass(frozen=True)
 class AppearanceRecord:
     """严格按 ``observation_id`` 索引的纯视觉嵌入向量（不含任何世界 XYZ 坐标）。"""
 
@@ -844,6 +932,7 @@ class CausalMemoryLedger:
         self._priors: dict[str, ReasoningPrior] = {}
         self._appearance_index: dict[str, AppearanceRecord] = {}
         self._instance_links: dict[str, InstanceObservationLink] = {}
+        self._deferred_discoveries: dict[str, DeferredScanDiscovery] = {}
 
     def __deepcopy__(self, memo: dict[int, Any]) -> CausalMemoryLedger:
         """深拷贝因果账本数据并为其分配独立可重入锁，支持沙箱原子演练。"""
@@ -1107,6 +1196,28 @@ class CausalMemoryLedger:
         self._instance_links[link.link_id] = link
         return True
 
+    @_serialized
+    def record_deferred_discovery(self, rec: DeferredScanDiscovery) -> bool:
+        """将延迟局部视觉扫描发现记录写入不可变因果账本（绑定源帧、查询、框、分数与发现时刻）。"""
+        obs = self._observations.get(rec.observation_id)
+        if obs is None:
+            raise ValueError(f"unknown observation_id for deferred discovery: {rec.observation_id!r}")
+        if obs.frame_id != rec.frame_id:
+            raise ValueError(
+                f"frame_id mismatch for {rec.observation_id!r}: expected {obs.frame_id!r}, got {rec.frame_id!r}"
+            )
+        if obs.timestamp_ns != rec.timestamp_ns:
+            raise ValueError(
+                f"timestamp_ns mismatch for {rec.observation_id!r}: expected {obs.timestamp_ns}, got {rec.timestamp_ns}"
+            )
+        existing = self._deferred_discoveries.get(rec.discovery_id)
+        if existing is not None:
+            if existing.matches_payload(rec):
+                return False
+            raise ValueError(f"conflicting deferred discovery for {rec.discovery_id!r}")
+        self._deferred_discoveries[rec.discovery_id] = rec
+        return True
+
     # -- 跨层物理不变量与因果前缀查询 --
 
     @staticmethod
@@ -1315,6 +1426,15 @@ class CausalMemoryLedger:
             )
 
         submap_poses = {sm_id: rev.to_dict() for sm_id, rev in selected_poses.items() if rev is not None}
+        deferred_discoveries = [
+            rec.to_dict()
+            for rec in sorted(
+                self._deferred_discoveries.values(),
+                key=lambda x: (x.timestamp_ns, x.learned_ns, x.discovery_id),
+            )
+            if rec.observation_id in visible_obs_ids
+            and (cutoff is None or (rec.timestamp_ns <= cutoff and rec.learned_ns <= cutoff))
+        ]
 
         return {
             "schema": CAUSAL_LEDGER_SCHEMA,
@@ -1326,6 +1446,7 @@ class CausalMemoryLedger:
             "reasoning_priors": [p.to_dict() for p in priors],
             "appearance_keys": sorted(appearances.keys()),
             "instances": instances,
+            "deferred_discoveries": deferred_discoveries,
         }
 
     # -- 序列化 --
@@ -1368,6 +1489,13 @@ class CausalMemoryLedger:
                 for lk in sorted(
                     self._instance_links.values(),
                     key=lambda x: (x.timestamp_ns, x.learned_ns, x.instance_version, x.link_id),
+                )
+            ],
+            "deferred_discoveries": [
+                rec.to_dict()
+                for rec in sorted(
+                    self._deferred_discoveries.values(),
+                    key=lambda x: (x.timestamp_ns, x.learned_ns, x.discovery_id),
                 )
             ],
         }
@@ -1413,6 +1541,8 @@ class CausalMemoryLedger:
                 if appearance is not None and link.learned_ns < appearance.produced_ns:
                     link = replace(link, learned_ns=appearance.produced_ns)
             ledger.attach_instance_observation(link)
+        for row in data.get("deferred_discoveries", []):
+            ledger.record_deferred_discovery(DeferredScanDiscovery.from_dict(row))
         return ledger
 
     def save(self, path: str | Path) -> Path:

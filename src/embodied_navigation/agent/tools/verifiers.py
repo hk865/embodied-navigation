@@ -12,7 +12,7 @@ from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
-    measure_detection_foreground_depth_m,
+    measure_detection_foreground_surface,
 )
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
@@ -276,27 +276,29 @@ class ObjectNavFinishVerifier:
                 obs_meta = cur_obs.metadata if cur_obs is not None else {}
                 meas_K: Any = obs_meta.get("K")
                 meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
+                meas_T_wb: Any = None
+                meas_origin_xy: tuple[float, float] | None = None
+                meas_origin_yaw: float | None = None
+                live_depth_ok = isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0
                 if (
                     sim is not None
                     and hasattr(self.daemon, "_resolve_view_pose_mem")
                     and hasattr(self.daemon, "_build_camera_K")
-                    and isinstance(depth_m, np.ndarray)
-                    and depth_m.ndim >= 2
-                    and depth_m.size > 0
                 ):
                     sensor_poses = capture_sensor_poses(sim)
                     _, _, _, live_T_wb, live_T_bc, live_has_sp = self.daemon._resolve_view_pose_mem(
                         SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
                     )
-                    live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
                     aligned_live = False
                     if (
-                        cur_obs is not None
+                        live_depth_ok
+                        and cur_obs is not None
                         and "K" in obs_meta
                         and "T_body_cam_optical" in obs_meta
-                        and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])
-                        and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])
+                        and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])  # type: ignore[union-attr]
+                        and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])  # type: ignore[union-attr]
                     ):
+                        live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
                         kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
                         aligned_live = bool(
                             kf_pose is not None
@@ -304,11 +306,15 @@ class ObjectNavFinishVerifier:
                             and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
                             and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
                         )
+                    else:
+                        live_K = (
+                            self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                            if live_depth_ok
+                            else None
+                        )
                     if aligned_live:
                         meas_K = live_K
                         meas_T_bc = live_T_bc
-                        meas_T_wb = None
-                        meas_origin_xy = None
                     elif (
                         cur_obs is not None
                         and cur_obs.depth_16bit_png_ref
@@ -317,7 +323,7 @@ class ObjectNavFinishVerifier:
                         and "T_body_cam_optical" in obs_meta
                         and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
                     ):
-                        # 若关键帧与实时深度帧位姿或标定不一致，回读该关键帧自身冻结深度图并将空间点投回世界系计算相对当前机器人基座的水平距离
+                        # 独立于实时深度传感器是否缺失，回读冻结深度并投回世界系计算相对当前机器人基座的水平距与实时方位角
                         depth_m = load_depth_16bit_png(
                             Path(cur_obs.depth_16bit_png_ref),
                             scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
@@ -326,42 +332,52 @@ class ObjectNavFinishVerifier:
                         meas_T_bc = obs_meta["T_body_cam_optical"]
                         meas_T_wb = self.daemon.memory.graph.keyframe_poses[kf_id]
                         meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                        meas_origin_yaw = float(yaw_rad)
                     elif cur_obs is not None:
-                        # 无冻结深度（或缺少标定/位姿）时严禁把旧帧框直接套用到错位实时深度图
                         res = FinishCheckResult(
                             allowed=False,
                             reason="stale_current_keyframe_for_surface_gate",
                             metadata={
                                 **ver.to_dict(),
                                 "current_kf_id": kf_id,
-                                "hint": "Current keyframe observation is misaligned with live pose and lacks frozen depth; re-inspect before stopping.",
+                                "hint": "Current keyframe observation is misaligned or missing live/frozen depth; re-inspect before stopping.",
                             },
                         )
                         return self._finalize_gate_result(res)
                     else:
                         meas_K = live_K
                         meas_T_bc = live_T_bc
-                        meas_T_wb = None
-                        meas_origin_xy = None
-                else:
-                    meas_T_wb = None
-                    meas_origin_xy = None
-                measured_surface_m = measure_detection_foreground_depth_m(
+                measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
                     depth_m,
                     surface_det,
                     K=meas_K,
                     T_body_cam_optical=meas_T_bc,
                     T_world_body=meas_T_wb,
                     origin_world_xy=meas_origin_xy,
+                    origin_yaw_rad=meas_origin_yaw,
                 )
-                bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+                if measured_surface_m is None:
+                    res = FinishCheckResult(
+                        allowed=False,
+                        reason="unmeasurable_surface_distance_for_gate",
+                        metadata={
+                            **ver.to_dict(),
+                            "max_surface_distance_m": self.max_surface_distance_m,
+                            "hint": "STOP rejected: valid foreground depth could not be measured under strict surface distance gate.",
+                        },
+                    )
+                    return self._finalize_gate_result(res)
+                bearing_deg = (
+                    float(live_bearing_deg)
+                    if live_bearing_deg is not None
+                    else float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+                )
                 grid = getattr(self.daemon, "occ_grid", None)
                 sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))
                          if grid is not None else None)
                 obstacle = sweep["obstacle_m"] if sweep else None
                 if (
-                    measured_surface_m is not None
-                    and measured_surface_m > self.max_surface_distance_m
+                    measured_surface_m > self.max_surface_distance_m
                     and (obstacle is None or obstacle >= self.min_forward_clearance_m)
                 ):
                     clearance_m = sweep["verified_free_m"] if sweep else None

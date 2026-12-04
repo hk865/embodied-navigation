@@ -727,6 +727,7 @@ class SubmapLocalVoxelIndex:
         ]
         | None = None,
         published_ns: int | None = None,
+        batch_pose_revision: int | None = None,
     ) -> int:
         """按子图 O(1) 复杂度更新位姿，并完整保留各子图自身的 ``published_ns``。"""
         prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
@@ -742,15 +743,28 @@ class SubmapLocalVoxelIndex:
                 timestamp = prepared[sid][2]
             if timestamp is None:
                 raise ValueError("published_ns required for a local geometry update")
-            rev = prepared[sid][0] if sid in prepared else max(
-                (r for r, (ts, _) in self._submap_pose_history.get(sid, {}).items()
-                 if ts <= timestamp), default=0)
-            previous = self._resolve_entity_state(eid, as_of_ns=timestamp, pose_revision=rev)
+            vis_rev = (
+                int(batch_pose_revision)
+                if batch_pose_revision is not None
+                else (
+                    prepared[sid][0]
+                    if sid in prepared
+                    else max(
+                        (
+                            r
+                            for r, (ts, _) in self._submap_pose_history.get(sid, {}).items()
+                            if ts <= timestamp
+                        ),
+                        default=0,
+                    )
+                )
+            )
+            previous = self._resolve_entity_state(eid, as_of_ns=timestamp, pose_revision=vis_rev)
             if previous is not None:
                 point = np.asarray(position, dtype=float).reshape(3)
                 if not np.isfinite(point).all():
                     raise ValueError("Local geometry update requires finite coordinates")
-                dirty.append((previous, sid, point, int(timestamp), rev))
+                dirty.append((previous, sid, point, int(timestamp), vis_rev))
 
         for sid, (rev, pose, timestamp) in prepared.items():
             self.set_submap_pose(sid, pose, pose_revision=rev, published_ns=timestamp)

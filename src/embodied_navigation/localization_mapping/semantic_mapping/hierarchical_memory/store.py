@@ -349,6 +349,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             return node, "created"
 
         meta = self._object_meta.get(best_match.object_id)
+        created_meta = meta is None
         if meta is None:
             meta = ObjectEvidenceMeta(
                 object_id=best_match.object_id,
@@ -356,7 +357,6 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 producer=best_match.producer,
                 recorded_world_xyz=tuple(float(v) for v in best_match.world_center_xyz),
             )
-            self._object_meta[best_match.object_id] = meta
 
         n_prev = max(1, int(meta.observation_count))
         old_prod = str(meta.producer).strip()
@@ -369,8 +369,10 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             old_is_sensor and new_is_non_sensor
         )
         if not allow_evidence_write:
-            # 低可信来源被拒绝时必须零副作用返回，不得污染原对象的 attributes/description/embedding
+            # 低可信来源被拒绝时必须零副作用返回，不得污染 _object_meta 或原对象的 attributes/description/embedding
             return best_match, "blocked_low_trust"
+        if created_meta:
+            self._object_meta[best_match.object_id] = meta
         is_new_kf = keyframe_id not in meta.keyframe_local_obs
         local_t = (float(local_arr[0]), float(local_arr[1]), float(local_arr[2]))
 
@@ -813,7 +815,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             if meta is not None and meta.keyframe_verified_obs:
                 for kid, item in list(meta.keyframe_verified_obs.items()):
                     klbl = item[0]
-                    kprod = item[2] if len(item) >= 3 else meta.producer
+                    kprod = (str(item[2]).strip() or "unknown") if len(item) >= 3 else "unknown"
                     if kid in meta.keyframe_local_obs and kid in self.graph.keyframe_poses:
                         kp_k = self.graph.keyframe_poses[kid]
                         lk = meta.keyframe_local_obs[kid]
