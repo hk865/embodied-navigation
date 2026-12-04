@@ -234,15 +234,14 @@ def ground_mask_with_depth(
     K: np.ndarray | Sequence[Sequence[float]] | None = None,
     T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> dict[str, Any] | None:
-    """Backproject a 2D segmentation mask (or fallback box) into robot-local 3D Z-up coordinates.
+    """将二维分割掩码或回退边框反投影到机器人局部 Z 轴朝上三维坐标系。
 
-    Matches ``DepthOccupancyGrid`` pinhole camera geometry exactly:
-    ``x_cam = d`` (+forward), ``y_cam = -(u - cx) * d / fx`` (+left),
-    ``z_cam = -(v - cy) * d / fy + camera_height_m`` (+up above floor).
+    当显式提供相机内参矩阵 ``K`` 或光学外参 ``T_body_cam_optical`` 时按 6 自由度光学外参反投影；
+    未提供时退化为与 ``DepthOccupancyGrid`` 一致的水平针孔相机模型：
+    ``x_cam = d``（前向），``y_cam = -(u - cx) * d / fx``（左向），
+    ``z_cam = -(v - cy) * d / fy + camera_height_m``（相对地面的高度）。
 
-    Isolates the nearest foreground depth cluster anchored around the 25th depth
-    percentile so background walls visible through thin objects (even when >50% of
-    mask pixels bleed onto the background) never pull the 3D centroid off-object.
+    通过锚定在前景深度第 25 百分位附近的近距聚簇，避免掩码边缘渗入背景墙体导致中心偏移。
     """
     if depth_m is None or depth_m.ndim < 2 or depth_m.size == 0:
         return None

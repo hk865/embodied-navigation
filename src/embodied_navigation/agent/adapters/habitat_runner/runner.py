@@ -790,6 +790,7 @@ class HabitatAgentRunner:
                 "memory_backend": self.memory_backend,
                 "ingest_views": self.ingest_views,
                 "surround_mode": self.surround_mode,
+                "observed_ingest_view_names": sorted(daemon.observed_ingest_view_names),
                 "pose_revision": daemon.pose_revision,
                 "tree_graph_diagnostics": {
                     "queries": daemon.total_tree_queries,

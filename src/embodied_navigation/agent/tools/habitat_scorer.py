@@ -161,7 +161,19 @@ def _classify_failure_bucket(
     st = str(scene_status or "ok").strip().lower()
     if "timeout" in term or "timed_out" in term or "http_504" in term:
         return "timed_out"
-    if any(k in term for k in ("error", "exception", "corrupt", "content_filter")):
+    if any(
+        k in term
+        for k in (
+            "error",
+            "exception",
+            "corrupt",
+            "content_filter",
+            "http_413",
+            "http_4",
+            "payload_too_large",
+            "transport_error",
+        )
+    ):
         return "crashed"
     if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
         return "completed"

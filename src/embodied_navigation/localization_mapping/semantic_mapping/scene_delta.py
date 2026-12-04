@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections import deque
+import copy
 from dataclasses import dataclass
 import json
 import math
@@ -136,6 +137,19 @@ class SceneDeltaStream:
         self._events: deque[SceneDelta] = deque(maxlen=max(1, int(max_events)))
         self._next_seq: int = 1
         self._lock = threading.RLock()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> SceneDeltaStream:
+        """深拷贝事件缓冲区并分配独立锁，供沙箱拷贝安全使用。"""
+        with self._lock:
+            cls = self.__class__
+            clone = cls.__new__(cls)
+            memo[id(self)] = clone
+            clone._lock = threading.RLock()
+            for key, val in self.__dict__.items():
+                if key == "_lock":
+                    continue
+                setattr(clone, key, copy.deepcopy(val, memo))
+            return clone
 
     def emit(
         self,

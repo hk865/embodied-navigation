@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -142,7 +143,10 @@ class HabitatWorldDaemon:
         self._hybrid_dirty: bool = False
         self._retriever_dirty: bool = False
         self._ledger_mutation_gen: int = 0
-        self._synced_live_state: tuple[int, int, int] | None = None
+        self._synced_live_state: tuple[int, int] | None = None
+        self._last_delta_emit_ns: int = 0
+        self._applied_local_updates: list[tuple[int, dict[str, Any]]] = []
+        self.observed_ingest_view_names: set[str] = set()
         self.depth_scale_m_per_unit: float = 0.001
         self.feature_model_ver: str = (
             str(self.vision_health.get("embed_model", "")).strip()
@@ -222,8 +226,12 @@ class HabitatWorldDaemon:
         return False
 
     def _next_event_ns(self, seq: int) -> int:
-        """在逻辑仿真步内对采集与推理完成事件进行定序。"""
-        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns + 1, seq * 1_000_000_000)
+        """在逻辑仿真步内对采集、增量学习与推理完成事件统一定序。"""
+        self._last_ledger_ts_ns = max(
+            self._last_ledger_ts_ns + 1,
+            self._last_delta_emit_ns + 1,
+            seq * 1_000_000_000,
+        )
         return self._last_ledger_ts_ns
 
     def _clear_disambiguation(self) -> None:
@@ -261,6 +269,9 @@ class HabitatWorldDaemon:
             self._retriever_dirty = False
             self._ledger_mutation_gen = 0
             self._synced_live_state = None
+            self._last_delta_emit_ns = 0
+            self._applied_local_updates.clear()
+            self.observed_ingest_view_names.clear()
             self.total_tree_queries = 0
             self.total_tree_fallbacks = 0
             self.keyframe_depth_paths.clear()
@@ -406,20 +417,35 @@ class HabitatWorldDaemon:
                 and gd.surface_distance_m <= 8.0
             ):
                 local_xyz = tuple(float(v) for v in gd.local_xyz)
-                node, _ = self.memory.add_or_fuse_object(
-                    label=gd.label,
-                    keyframe_id=kf_id,
-                    local_xyz=list(local_xyz),
-                    local_extent_xyz=gd.extent_xyz_m,
-                    confidence=gd.score,
-                    producer=f"{gd.backend}_depth_grounded",
-                    range_source=gd.range_source,
-                    evidence_frame="habitat_world",
-                    evidence_stamp_s=float(kf_seq),
-                    embedding=gd.embedding,
-                )
+                if hasattr(self.memory, "add_or_fuse_object_with_status"):
+                    node, fusion_status = self.memory.add_or_fuse_object_with_status(
+                        label=gd.label,
+                        keyframe_id=kf_id,
+                        local_xyz=list(local_xyz),
+                        local_extent_xyz=gd.extent_xyz_m,
+                        confidence=gd.score,
+                        producer=f"{gd.backend}_depth_grounded",
+                        range_source=gd.range_source,
+                        evidence_frame="habitat_world",
+                        evidence_stamp_s=float(kf_seq),
+                        embedding=gd.embedding,
+                    )
+                else:
+                    node, _ = self.memory.add_or_fuse_object(
+                        label=gd.label,
+                        keyframe_id=kf_id,
+                        local_xyz=list(local_xyz),
+                        local_extent_xyz=gd.extent_xyz_m,
+                        confidence=gd.score,
+                        producer=f"{gd.backend}_depth_grounded",
+                        range_source=gd.range_source,
+                        evidence_frame="habitat_world",
+                        evidence_stamp_s=float(kf_seq),
+                        embedding=gd.embedding,
+                    )
+                    fusion_status = "fused"
                 meta = self.memory._object_meta.get(node.object_id)
-                if getattr(self.memory, "last_add_or_fuse_suppressed", False) or (
+                if fusion_status == "suppressed" or (
                     meta is not None
                     and (meta.stale or self.memory._is_object_refuted_for_query(node, meta, gd.label))
                 ):
@@ -721,9 +747,7 @@ class HabitatWorldDaemon:
         eff_cam_h = float(cam_height_m if cam_height_m is not None else self.occ_grid.camera_height_m)
         w_px = int(depth_meta["width"])
         h_px = int(depth_meta["height"])
-        fx_px = 0.5 * float(w_px)
-        cx_px = 0.5 * float(w_px - 1) if has_sensor_pose else 0.5 * float(w_px)
-        cy_px = 0.5 * float(h_px - 1) if has_sensor_pose else 0.5 * float(h_px)
+        K_mat = self._build_camera_K(depth, has_sensor_pose=has_sensor_pose)
         eff_T_bc = (
             np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
             if T_body_cam_optical is not None
@@ -747,7 +771,7 @@ class HabitatWorldDaemon:
             "yaw_offset_deg": float(yaw_offset_deg),
             "sensor_pose_used": bool(has_sensor_pose),
             "camera_convention": "pinhole_optical",
-            "K": [[fx_px, 0.0, cx_px], [0.0, fx_px, cy_px], [0.0, 0.0, 1.0]],
+            "K": K_mat.tolist(),
             "T_body_cam_optical": eff_T_bc.tolist(),
         }
         reg_meta = self.region_memory.regions.get(submap_id)
@@ -1151,6 +1175,9 @@ class HabitatWorldDaemon:
                 self._ledger_mutation_gen += 1
                 self._retriever_dirty = True
 
+        ingested_names = [front_spec.name, *(item[0].name for item in aux_views)]
+        self.observed_ingest_view_names.update(ingested_names)
+
         return {
             "seq": seq,
             "robot_mem": [round(v, 3) for v in robot_mem],
@@ -1166,6 +1193,7 @@ class HabitatWorldDaemon:
             "observation_id": recorded_obs_id,
             "depth_path": (str(recorded_depth_path) if recorded_depth_path is not None else None),
             "depth_scale_m_per_unit": self.depth_scale_m_per_unit,
+            "ingested_views": ingested_names,
         }
 
     def current_candidates(self, target_label: str) -> list[dict[str, Any]]:
@@ -1252,6 +1280,27 @@ class HabitatWorldDaemon:
             self._resolve_view_pose_mem(front_spec, robot_mem, yaw_rad, sensor_poses)
         )
         seq = self.memory.allocate_step_seq()
+        cur_obs = (
+            self.causal_ledger.get_observation(self.current_kf_id)
+            if self.current_kf_id is not None
+            else None
+        )
+        cur_obs_meta = cur_obs.metadata if cur_obs is not None else {}
+        cur_K_ok = False
+        if (
+            "K" in cur_obs_meta
+            and "T_body_cam_optical" in cur_obs_meta
+            and "height" in cur_obs_meta
+            and "width" in cur_obs_meta
+        ):
+            expected_K = self._build_camera_K(
+                np.empty((int(cur_obs_meta["height"]), int(cur_obs_meta["width"])), dtype=np.uint8),
+                has_sensor_pose=front_has_sp,
+            )
+            cur_K_ok = bool(
+                np.allclose(front_T_bc, np.asarray(cur_obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                and np.allclose(expected_K, np.asarray(cur_obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
+            )
         cur_pose_matches = (
             self.current_kf_id in self.memory.graph.keyframe_poses
             and np.allclose(
@@ -1260,6 +1309,7 @@ class HabitatWorldDaemon:
                 rtol=0.0,
                 atol=1e-4,
             )
+            and cur_K_ok
         )
         if (
             cur_pose_matches
@@ -1275,13 +1325,9 @@ class HabitatWorldDaemon:
             depth = load_depth_16bit_png(
                 self.current_depth_path, scale_m_per_unit=self.depth_scale_m_per_unit
             )
-            cur_obs = self.causal_ledger.get_observation(self.current_kf_id)
-            if cur_obs is not None and "K" in cur_obs.metadata and "T_body_cam_optical" in cur_obs.metadata:
-                front_K = np.asarray(cur_obs.metadata["K"], dtype=np.float64)
-                front_T_bc = np.asarray(cur_obs.metadata["T_body_cam_optical"], dtype=np.float64)
-                front_cam_h = float(front_T_bc[2, 3])
-            else:
-                front_K = self._build_camera_K(depth, has_sensor_pose=front_has_sp)
+            front_K = np.asarray(cur_obs_meta["K"], dtype=np.float64)
+            front_T_bc = np.asarray(cur_obs_meta["T_body_cam_optical"], dtype=np.float64)
+            front_cam_h = float(front_T_bc[2, 3])
         else:
             obs = self.sim.get_sensor_observations()
             rgb = obs["color_sensor"][:, :, :3]
@@ -1501,11 +1547,18 @@ class HabitatWorldDaemon:
         pose_revision: int | None = None,
         rebuild_hybrid: bool = True,
     ) -> dict[str, int]:
-        """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（仅同步当前因果前缀）。"""
+        """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（严格禁止回退到历史前缀）。"""
         if self.tree_retriever is None:
             return {"observations": 0, "appearance_added": 0, "tree_nodes": 0, "graph_nodes": 0, "graph_edges": 0}
+        if as_of_ns is not None and int(as_of_ns) < int(self._last_ledger_ts_ns):
+            raise ValueError(
+                f"sync_tree_graph_retriever does not allow past as_of_ns={as_of_ns} < {self._last_ledger_ts_ns}"
+            )
+        if pose_revision is not None and int(pose_revision) < int(self.pose_revision):
+            raise ValueError(
+                f"sync_tree_graph_retriever does not allow past pose_revision={pose_revision} < {self.pose_revision}"
+            )
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        covers_live = eff_ns >= int(self._last_ledger_ts_ns) and eff_rev >= int(self.pose_revision)
         rebuilt_hybrid = False
         if rebuild_hybrid and self._hybrid_dirty and self.causal_ledger._observations:
             self.hybrid_store = HybridSceneStore.build_from_causal_ledger(
@@ -1516,8 +1569,7 @@ class HabitatWorldDaemon:
                 stride=16,
             )
             self._attach_prefix_safe_skeleton(self.hybrid_store)
-            if covers_live:
-                self._hybrid_dirty = False
+            self._hybrid_dirty = False
             rebuilt_hybrid = True
         if rebuilt_hybrid:
             # 全前缀聚类可能重排 geom_* ID；保留外观向量缓存（零重算）与 delta 流并原子重建图/树索引
@@ -1533,9 +1585,17 @@ class HabitatWorldDaemon:
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
         )
-        if covers_live and not self._hybrid_dirty:
+        if rebuilt_hybrid and self._applied_local_updates:
+            # 重建检索器图索引后按时序回放历史非刚体局部节点更新
+            for upd_ts, upd_map in self._applied_local_updates:
+                self.tree_retriever.on_loop_closure(
+                    {},
+                    published_ns=upd_ts,
+                    non_rigid_local_updates=upd_map,
+                )
+        if not self._hybrid_dirty:
             self._retriever_dirty = False
-            self._synced_live_state = (eff_ns, eff_rev, self._ledger_mutation_gen)
+            self._synced_live_state = (self._ledger_mutation_gen, self.pose_revision)
         return stats
 
     def reproject_pose_revision(
@@ -1546,7 +1606,7 @@ class HabitatWorldDaemon:
         published_ns: int | None = None,
         non_rigid_local_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """先整批校验再原子发布单调递增的 ``pose_revision``，同步更新双库位姿并保持视觉特征零重算。"""
+        """基于深拷贝沙箱整批推演并原子提交单调递增的 ``pose_revision``，任何中途失败均零残留回滚。"""
         rev_int = int(pose_revision)
         if rev_int <= self.pose_revision:
             raise ValueError(
@@ -1564,101 +1624,110 @@ class HabitatWorldDaemon:
             if isinstance(published_ns, bool) or not isinstance(published_ns, int) or published_ns < 0:
                 raise ValueError("published_ns must be a nonnegative integer")
             ts_ns = int(published_ns)
-        else:
-            ts_ns = max(self._last_ledger_ts_ns + 1, self.memory._next_step_seq * 1_000_000_000)
-
-        # 预校验账本约束与局部非刚体更新（基于隔离临时检索器），防止中途抛错造成半提交或时钟前推
-        for sid_str, T_ws in clean_poses.items():
-            history = self.causal_ledger._submap_revisions.get(sid_str, ())
-            for prior in history:
-                if prior.pose_revision == rev_int and not (
-                    np.allclose(prior.T_world_submap, T_ws, atol=1e-9, rtol=0.0)
-                    and prior.published_ns == ts_ns
-                    and prior.source == "pose_revision_update"
-                ):
-                    raise ValueError(
-                        f"conflicting pose at revision {rev_int} for submap {sid_str!r}"
-                    )
-            if history and rev_int < history[-1].pose_revision:
+            if ts_ns <= int(self._last_ledger_ts_ns):
                 raise ValueError(
-                    f"non-monotonic pose_revision {rev_int} < {history[-1].pose_revision} for {sid_str!r}"
+                    f"published_ns must advance strictly beyond sealed ledger time: {ts_ns} <= {self._last_ledger_ts_ns}"
                 )
-            if history and ts_ns < history[-1].published_ns:
-                raise ValueError("pose publication time cannot precede the previous revision")
-
-        if non_rigid_local_updates and self.tree_retriever is not None:
-            stage_hybrid = self.hybrid_store
-            if self._hybrid_dirty and self.causal_ledger._observations:
-                stage_hybrid = HybridSceneStore.build_from_causal_ledger(
-                    self.causal_ledger,
-                    as_of_ns=self._last_ledger_ts_ns,
-                    pose_revision=self.pose_revision,
-                    published_ns=self._last_ledger_ts_ns,
-                    stride=16,
-                )
-            stage_ret = TreeGraphRetriever()
-            stage_ret.sync_from_sources(
-                self.causal_ledger,
-                hybrid_store=stage_hybrid,
-                hybrid_published_ns=(stage_hybrid.published_ns if stage_hybrid is not None else None),
-                as_of_ns=self._last_ledger_ts_ns,
-                pose_revision=self.pose_revision,
-            )
-            stage_submaps = {sid_str: (rev_int, T_ws, ts_ns) for sid_str, T_ws in clean_poses.items()}
-            stage_ret.on_loop_closure(
-                stage_submaps,
-                published_ns=ts_ns,
-                non_rigid_local_updates=non_rigid_local_updates,
-            )
-
-        # 全部校验通过后才分配步序并原子提交
-        if published_ns is None:
-            ts_ns = self._next_event_ns(self.memory.allocate_step_seq())
         else:
-            self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+            seq_peek = self.memory._next_step_seq
+            ts_ns = max(
+                self._last_ledger_ts_ns + 1,
+                self._last_delta_emit_ns + 1,
+                seq_peek * 1_000_000_000,
+            )
 
+        # 全流程沙箱演练：在拷贝上完成账本发布、混合库重投影与树图同步/局部更新，全部成功后再原子替换
+        staged_ledger = copy.deepcopy(self.causal_ledger)
         for sid_str, T_ws in clean_poses.items():
-            self.causal_ledger.publish_submap_pose(
+            staged_ledger.publish_submap_pose(
                 sid_str,
                 rev_int,
                 T_ws,
                 published_ns=ts_ns,
                 source="pose_revision_update",
             )
-            self._submap_poses_world[sid_str] = T_ws
 
-        # 通过 memory.sync_poses 同步刷新关键帧位姿、物体中心、最近验证点与房间几何
         updated_kf_poses: dict[str, np.ndarray] = {}
-        for obs_rec in self.causal_ledger._observations.values():
+        for obs_rec in staged_ledger._observations.values():
             T_ws = clean_poses.get(obs_rec.submap_id)
             if T_ws is not None and obs_rec.observation_id in self.memory.graph.keyframe_poses:
                 updated_kf_poses[obs_rec.observation_id] = T_ws @ obs_rec.T_submap_obs
-        if updated_kf_poses:
-            self.memory.sync_poses(updated_kf_poses)
 
-        self.pose_revision = rev_int
-        self._ledger_mutation_gen += 1
+        staged_hybrid: HybridSceneStore | None = None
+        staged_ret: TreeGraphRetriever | None = None
+        prev_stream = self.tree_retriever.delta_stream if self.tree_retriever is not None else None
+        if self.memory_backend == "tree_graph":
+            if self._hybrid_dirty and staged_ledger._observations:
+                staged_hybrid = HybridSceneStore.build_from_causal_ledger(
+                    staged_ledger,
+                    as_of_ns=ts_ns,
+                    pose_revision=rev_int,
+                    published_ns=ts_ns,
+                    stride=16,
+                )
+                self._attach_prefix_safe_skeleton(staged_hybrid)
+            elif self.hybrid_store is not None:
+                staged_hybrid = copy.deepcopy(self.hybrid_store)
+                if staged_hybrid.anchor_poses_world:
+                    staged_hybrid.reproject_from_ledger(
+                        staged_ledger, as_of_ns=ts_ns, pose_revision=rev_int
+                    )
 
-        if self.hybrid_store is not None and self.hybrid_store.anchor_poses_world and not self._hybrid_dirty:
-            self.hybrid_store.reproject_from_ledger(
-                self.causal_ledger, as_of_ns=ts_ns, pose_revision=rev_int
-            )
-        if self.tree_retriever is not None:
-            if self._hybrid_dirty and self.causal_ledger._observations:
-                self.sync_tree_graph_retriever(as_of_ns=ts_ns, pose_revision=rev_int, rebuild_hybrid=True)
-            if non_rigid_local_updates or not self._hybrid_dirty:
-                self.tree_retriever.sync_from_sources(
-                    self.causal_ledger,
-                    hybrid_store=self.hybrid_store,
+            if self.tree_retriever is not None:
+                rebuilt_in_stage = bool(self._hybrid_dirty and staged_ledger._observations)
+                if rebuilt_in_stage:
+                    staged_ret = TreeGraphRetriever(delta_stream=copy.deepcopy(prev_stream))
+                    staged_ret.appearance_index = copy.deepcopy(self.tree_retriever.appearance_index)
+                else:
+                    staged_ret = copy.deepcopy(self.tree_retriever)
+                staged_ret.sync_from_sources(
+                    staged_ledger,
+                    hybrid_store=staged_hybrid,
                     hybrid_published_ns=(
-                        self.hybrid_store.published_ns if self.hybrid_store is not None else None
+                        staged_hybrid.published_ns if staged_hybrid is not None else None
                     ),
                     as_of_ns=ts_ns,
                     pose_revision=rev_int,
-                    non_rigid_local_updates=non_rigid_local_updates,
                 )
-            self._retriever_dirty = False
-            self._synced_live_state = (ts_ns, rev_int, self._ledger_mutation_gen)
+                if rebuilt_in_stage and self._applied_local_updates:
+                    for upd_ts, upd_map in self._applied_local_updates:
+                        staged_ret.on_loop_closure(
+                            {},
+                            published_ns=upd_ts,
+                            non_rigid_local_updates=upd_map,
+                        )
+                if non_rigid_local_updates:
+                    staged_ret.on_loop_closure(
+                        {},
+                        published_ns=ts_ns,
+                        non_rigid_local_updates=non_rigid_local_updates,
+                    )
+
+        # 沙箱推演全部通过，开始原子提交各状态分量
+        if published_ns is None:
+            self.memory.allocate_step_seq()
+        self.causal_ledger = staged_ledger
+        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+        self._submap_poses_world.update(clean_poses)
+        self.pose_revision = rev_int
+        self._ledger_mutation_gen += 1
+
+        if updated_kf_poses:
+            self.memory.sync_poses(updated_kf_poses)
+
+        if self.memory_backend == "tree_graph":
+            self.hybrid_store = staged_hybrid
+            if staged_hybrid is not None or not self.causal_ledger._observations:
+                self._hybrid_dirty = False
+            if staged_ret is not None:
+                if prev_stream is not None:
+                    staged_ret.delta_stream = prev_stream
+                self.tree_retriever = staged_ret
+                self._retriever_dirty = False
+                self._synced_live_state = (self._ledger_mutation_gen, self.pose_revision)
+        if non_rigid_local_updates:
+            self._applied_local_updates.append((ts_ns, copy.deepcopy(dict(non_rigid_local_updates))))
+
         return {
             "pose_revision": self.pose_revision,
             "as_of_ns": ts_ns,
@@ -1739,7 +1808,7 @@ class HabitatWorldDaemon:
                 else prefix_hints
             )
         else:
-            live_sig = (eff_ns, eff_rev, self._ledger_mutation_gen)
+            live_sig = (self._ledger_mutation_gen, self.pose_revision)
             if self._retriever_dirty or self._hybrid_dirty or self._synced_live_state != live_sig:
                 self.sync_tree_graph_retriever(as_of_ns=eff_ns, pose_revision=eff_rev)
             active_retriever = self.tree_retriever
@@ -1753,6 +1822,7 @@ class HabitatWorldDaemon:
                     if str(r.get("primary_label") or "").strip() not in ("", "open_area", "unknown")
                 )
 
+        emit_ts = None if is_historical else max(eff_ns, self._last_delta_emit_ns) + 1
         ret = active_retriever.retrieve(
             q_str,
             query_visual_vec=query_embedding,
@@ -1766,9 +1836,14 @@ class HabitatWorldDaemon:
             top_k=max(8, int(top_k_objects) + int(top_k_keyframes) + 2),
             emit_deltas=not is_historical,
             action_epoch=(0 if is_historical else self.action_epoch),
-            emit_at_ns=(None if is_historical else eff_ns),
+            emit_at_ns=emit_ts,
         )
         if not is_historical:
+            if ret.emitted_deltas:
+                self._last_delta_emit_ns = max(
+                    self._last_delta_emit_ns,
+                    *(int(d.learned_ns) for d in ret.emitted_deltas),
+                )
             self.total_tree_queries += 1
             if ret.fallback_triggered:
                 self.total_tree_fallbacks += 1

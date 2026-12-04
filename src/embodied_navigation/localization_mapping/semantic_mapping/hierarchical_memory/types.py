@@ -472,7 +472,6 @@ class ObjectEvidenceMeta:
                     continue
         raw_kf_ver = data.get("keyframe_verified_obs") or {}
         kf_ver: dict[str, tuple[str, tuple[float, float, float], str]] = {}
-        fallback_prod = str(data.get("producer", "hierarchical_memory"))
         if isinstance(raw_kf_ver, dict):
             for kid, entry in raw_kf_ver.items():
                 if not isinstance(entry, dict):
@@ -480,7 +479,8 @@ class ObjectEvidenceMeta:
                 try:
                     lbl = str(entry.get("label", "")).strip()
                     xyz = _finite_xyz(entry.get("world_xyz", ()), "keyframe_verified_obs")
-                    prod = str(entry.get("producer", fallback_prod)).strip() or fallback_prod
+                    # 历史 JSON 缺省三元组 producer 时禁止继承对象级传感器来源，统一记为 unknown
+                    prod = str(entry.get("producer") or "unknown").strip() or "unknown"
                     if lbl:
                         kf_ver[str(kid)] = (lbl, xyz, prod)
                 except ValueError:

@@ -580,8 +580,14 @@ def measure_detection_foreground_depth_m(
     min_range_m: float = 0.20,
     max_range_m: float = 10.0,
     percentile: float = 20.0,
+    K: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> float | None:
-    """从掩码或内缩边框内的实时深度图中测量水平前景表面距离（米）。"""
+    """从掩码或内缩边框内的实时深度图中测量水平前景表面距离（米）。
+
+    当提供相机内参矩阵 ``K`` 或光学系外参 ``T_body_cam_optical`` 时，先按光学坐标系反投影并变换到机体坐标系，
+    再取机体水平面上 ``sqrt(x^2 + y^2)``，确保俯仰角或标定主点场景与建图射线完全一致。
+    """
     if depth_m is not None and isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0:
         arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
         h, w = int(arr.shape[0]), int(arr.shape[1])
@@ -618,9 +624,29 @@ def measure_detection_foreground_depth_m(
             if bool(np.any(keep)):
                 d_kept = d_vals[keep]
                 xs_kept = xs[keep].astype(np.float64, copy=False)
-                fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-                cx = 0.5 * w
-                horiz = np.hypot(d_kept, (xs_kept - cx) * d_kept / fx)
+                ys_kept = ys[keep].astype(np.float64, copy=False)
+                if K is not None:
+                    K_arr = np.asarray(K, dtype=np.float64)
+                    fx = float(K_arr[0, 0])
+                    fy = float(K_arr[1, 1])
+                    cx = float(K_arr[0, 2])
+                    cy = float(K_arr[1, 2])
+                else:
+                    fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
+                    fy = fx
+                    cx = 0.5 * w
+                    cy = 0.5 * h
+                if T_body_cam_optical is not None:
+                    T_bc = np.asarray(T_body_cam_optical, dtype=np.float64)
+                    pts_opt = np.column_stack((
+                        (xs_kept - cx) * d_kept / fx,
+                        (ys_kept - cy) * d_kept / fy,
+                        d_kept,
+                    ))
+                    pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
+                    horiz = np.hypot(pts_body[:, 0], pts_body[:, 1])
+                else:
+                    horiz = np.hypot(d_kept, (xs_kept - cx) * d_kept / fx)
                 return round(float(np.percentile(horiz, float(percentile))), 3)
 
     for attr in ("surface_distance_m", "planar_depth_m"):

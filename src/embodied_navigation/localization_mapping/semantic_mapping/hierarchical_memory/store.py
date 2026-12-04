@@ -32,6 +32,15 @@ from .types import (
 )
 
 
+_NON_SENSOR_PRODUCERS = frozenset({
+    "opencode_vlm",
+    "opencode_vlm_unverified",
+    "vlm_depth_grounded",
+    "agent_relabeled",
+    "unknown",
+})
+
+
 class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
     """Versioned L0-L3 spatial memory and failure ledger over KeyframeSceneGraph."""
 
@@ -71,7 +80,6 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self._next_object_seq = 1
         self._next_attempt_seq = 1
         self._next_zone_seq = 1
-        self.last_add_or_fuse_suppressed = False
 
         for obj_id, obj in self.graph.objects.items():
             self._object_meta[obj_id] = ObjectEvidenceMeta(
@@ -221,11 +229,56 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         fusion_radius_m: float = 0.75,
         unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
     ) -> tuple[ObjectNode, bool]:
-        """Insert a new 3D object or fuse into a matching nearby instance.
+        """插入新三维物体或将其融合到邻近同类实例中。
 
-        Returns ``(node, fused_into_existing)``. Multi-view fusion prevents duplicate
-        fragmentation and tracks ``observation_count`` and ``last_observed_keyframe_id``.
+        返回 ``(node, fused_into_existing)``；其中抑制重复创建已反驳标签时亦返回 ``True``，
+        需要显式区分 ``created / fused / suppressed`` 的调用方应改用 ``add_or_fuse_object_with_status``。
         """
+        node, status = self.add_or_fuse_object_with_status(
+            label,
+            keyframe_id,
+            local_xyz,
+            object_id=object_id,
+            local_extent_xyz=local_extent_xyz,
+            confidence=confidence,
+            producer=producer,
+            room_id=room_id,
+            wall_s=wall_s,
+            range_source=range_source,
+            evidence_frame=evidence_frame,
+            evidence_stamp_s=evidence_stamp_s,
+            description=description,
+            attributes=attributes,
+            spatial_context=spatial_context,
+            embedding=embedding,
+            fusion_radius_m=fusion_radius_m,
+            unverified_producers=unverified_producers,
+        )
+        return node, status != "created"
+
+    def add_or_fuse_object_with_status(
+        self,
+        label: str,
+        keyframe_id: str,
+        local_xyz: Sequence[float],
+        *,
+        object_id: str | None = None,
+        local_extent_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+        confidence: float = 1.0,
+        producer: str = "hierarchical_memory",
+        room_id: str | None = None,
+        wall_s: float | None = None,
+        range_source: str = "memory_anchor",
+        evidence_frame: str | None = None,
+        evidence_stamp_s: float | None = None,
+        description: str = "",
+        attributes: Sequence[str] = (),
+        spatial_context: str = "",
+        embedding: Sequence[float] | None = None,
+        fusion_radius_m: float = 0.75,
+        unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
+    ) -> tuple[ObjectNode, str]:
+        """插入或融合三维物体并显式返回状态（``created``、``fused`` 或 ``suppressed``）。"""
         kf_pose = self.graph.keyframe_poses.get(keyframe_id)
         if kf_pose is None:
             raise ValueError(f"unknown keyframe_id for fusion: {keyframe_id!r}")
@@ -257,8 +310,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 best_match = existing
 
         if best_match is None:
-            # Suppress re-creating an object with a label that was already explicitly
-            # refuted at the same physical location (even if later confirmed under another label).
+            # 同一物理位置若存在已被显式反驳的同标签历史对象，直接抑制重新创建
             for existing in self.graph.objects.values():
                 meta_ex = self._object_meta.get(existing.object_id)
                 if meta_ex is None or not meta_ex.refuted_labels:
@@ -273,10 +325,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                     _label_strict_match(label, rl) or _label_strict_match(rl, label)
                     for rl in meta_ex.refuted_labels
                 ):
-                    self.last_add_or_fuse_suppressed = True
-                    return existing, True
+                    return existing, "suppressed"
 
-            self.last_add_or_fuse_suppressed = False
             oid = object_id or f"obj_{self.allocate_object_seq():04d}"
             node = self.add_object(
                 object_id=oid,
@@ -296,7 +346,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 spatial_context=spatial_context,
                 embedding=embedding,
             )
-            return node, False
+            return node, "created"
 
         meta = self._object_meta.get(best_match.object_id)
         if meta is None:
@@ -309,11 +359,18 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             self._object_meta[best_match.object_id] = meta
 
         n_prev = max(1, int(meta.observation_count))
-        old_verified = meta.producer not in unverified_set
+        old_prod = str(meta.producer).strip()
+        new_prod = str(producer).strip()
+        old_verified = old_prod not in unverified_set
+        old_is_sensor = old_prod not in _NON_SENSOR_PRODUCERS
+        new_is_non_sensor = new_prod in _NON_SENSOR_PRODUCERS
+        # 已有高精度传感器确认的对象不被非传感器观测（如 VLM 深度锚定）覆盖身份、几何与关键帧三元组
+        allow_evidence_write = (new_verified or not old_verified) and not (
+            old_is_sensor and new_is_non_sensor
+        )
         is_new_kf = keyframe_id not in meta.keyframe_local_obs
         local_t = (float(local_arr[0]), float(local_arr[1]), float(local_arr[2]))
 
-        self.last_add_or_fuse_suppressed = False
         # Maintain per-keyframe local observations so non-rigid loop updates reproject fused means accurately
         if new_verified and not old_verified:
             meta.keyframe_local_obs = {keyframe_id: local_t}
@@ -321,23 +378,39 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 keyframe_id: (
                     str(label).strip(),
                     (float(world_new[0]), float(world_new[1]), float(world_new[2])),
-                    str(producer),
+                    new_prod,
                 )
             }
-            meta.producer = str(producer)
+            meta.producer = new_prod
             meta.range_source = str(range_source)
-            best_match.producer = str(producer)
+            best_match.producer = new_prod
             fused_world = world_new
             meta.observation_count = 1
-        elif new_verified == old_verified:
+        elif new_verified == old_verified and allow_evidence_write:
             # 保留全量观测关键帧的局部坐标，避免超过 8 帧后回环重投影丢失坐标
             meta.keyframe_local_obs[keyframe_id] = local_t
             if new_verified:
-                meta.keyframe_verified_obs[keyframe_id] = (
-                    str(label).strip(),
-                    (float(world_new[0]), float(world_new[1]), float(world_new[2])),
-                    str(producer),
+                existing_ver = meta.keyframe_verified_obs.get(keyframe_id)
+                existing_prod = (
+                    str(existing_ver[2]).strip()
+                    if (existing_ver is not None and len(existing_ver) >= 3)
+                    else ""
                 )
+                if not (
+                    existing_ver is not None
+                    and existing_prod not in _NON_SENSOR_PRODUCERS
+                    and new_is_non_sensor
+                ):
+                    meta.keyframe_verified_obs[keyframe_id] = (
+                        str(label).strip(),
+                        (float(world_new[0]), float(world_new[1]), float(world_new[2])),
+                        new_prod,
+                    )
+                if not old_is_sensor and not new_is_non_sensor:
+                    # 传感器分割观测升级既有 VLM 深度锚定身份
+                    meta.producer = new_prod
+                    meta.range_source = str(range_source)
+                    best_match.producer = new_prod
             # Recompute fused world center directly from stored per-KF observations
             reproj_pts: list[np.ndarray] = []
             for kid, lxyz in meta.keyframe_local_obs.items():
@@ -352,11 +425,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             if is_new_kf:
                 meta.observation_count = max(n_prev + 1, len(meta.keyframe_local_obs))
         else:
-            # Unverified guess fusing into verified object: never alter verified geometry or counts
+            # 未校验猜测或低权限非传感器写融合进高精度传感器对象时：绝不篡改已确认几何与计数
             fused_world = np.asarray(best_match.world_center_xyz, dtype=np.float64)
 
         # Re-anchor fused world coordinate cleanly into latest keyframe if verified
-        if new_verified or not old_verified:
+        if allow_evidence_write:
             try:
                 inv_kf = np.linalg.inv(kf_pose)
                 fused_local = (inv_kf @ np.array([fused_world[0], fused_world[1], fused_world[2], 1.0]))[:3]
@@ -376,7 +449,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         )
         ext_arr = np.asarray(local_extent_xyz, dtype=np.float64).reshape(-1)
         if (
-            (new_verified or not old_verified)
+            allow_evidence_write
             and ext_arr.shape == (3,)
             and np.all(np.isfinite(ext_arr))
             and float(np.max(ext_arr)) > 0.0
@@ -394,19 +467,19 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
 
         # Keep more specific label if new label is a stricter phrase
         if (
-            (new_verified or not old_verified)
+            allow_evidence_write
             and len(_tokenize_list(label)) > len(_tokenize_list(best_match.label))
             and _label_match_score(best_match.label, label) >= 50.0
         ):
             best_match.label = str(label).strip()
 
-        if new_verified or not old_verified:
+        if allow_evidence_write:
             meta.confidence = max(float(meta.confidence), float(confidence))
             best_match.confidence = meta.confidence
         meta.observed_wall_s = time.time() if wall_s is None else float(wall_s)
         meta.map_revision = self.map_revision
         meta.recorded_world_xyz = best_match.world_center_xyz
-        if new_verified or not old_verified:
+        if allow_evidence_write:
             meta.last_observed_keyframe_id = keyframe_id
             meta.last_verified_label = str(label).strip()
             meta.last_verified_world_xyz = (
@@ -439,7 +512,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 meta.embedding = _normalize_embedding(avg_emb)
             else:
                 meta.embedding = new_emb
-        return best_match, True
+        return best_match, "fused"
 
     @staticmethod
     def _is_object_refuted_for_query(
@@ -533,6 +606,13 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                     # Relabeling via cognitive belief must NOT impersonate detector confirmation
                     meta.producer = "agent_relabeled"
                     obj.producer = "agent_relabeled"
+            else:
+                # 无新标签直接恢复为 confirmed 时同步清除原标签的 refuted_labels，防止旧库抑制再观测
+                meta.refuted_labels = tuple(
+                    rl
+                    for rl in meta.refuted_labels
+                    if not (_label_strict_match(obj.label, rl) or _label_strict_match(rl, obj.label))
+                )
         else:
             meta.epistemic_status = "tentative"
             if clean_new:

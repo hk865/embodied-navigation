@@ -898,6 +898,8 @@ def export_episodes_manifest(
 def select_episodes_from_manifest(
     episodes: Sequence[OfficialEpisodeSpec],
     manifest_path: str | Path,
+    *,
+    require_sha256: bool = True,
 ) -> list[OfficialEpisodeSpec]:
     """严格按冻结的 ``episodes_manifest.json`` 顺序与内容指纹筛选同构 episode 子集。"""
     mpath = Path(manifest_path)
@@ -937,7 +939,12 @@ def select_episodes_from_manifest(
         scene_id = str(row.get("scene_id") or "")
         scene_code = str(row.get("scene_code") or extract_scene_code(scene_id) or "")
         ep_id = str(row.get("episode_id") or "")
-        sha = str(row.get("episode_sha256") or "")
+        sha = str(row.get("episode_sha256") or "").strip()
+        if require_sha256 and not sha:
+            raise ValueError(
+                f"Manifest entry missing required episode_sha256: "
+                f"benchmark={bench} scene_code={scene_code} episode_id={ep_id}"
+            )
         matched_idx: int | None = None
         if sha:
             matched_idx = _pop_unused(by_sha.get((bench, scene_id, ep_id, sha)))
@@ -1009,23 +1016,29 @@ def _merge_crashed_into_column(
     *,
     n_included: int,
     crashed_subtasks: int,
+    crashed_valid_gt_subtasks: int | None = None,
     n_transport_errors: int = 0,
 ) -> dict[str, Any]:
-    """将崩溃与 transport_error 子任务按失败（0 命中、0 SPL）计入分母。"""
+    """将崩溃与 transport_error 子任务按失败（0 命中、0 SPL）计入分母，并与离线 scorer 的有效真值分母严格对齐。"""
     hits = int(col_stats.get("sr_hits", 0) or 0)
     osr_hits = int(col_stats.get("osr_hits", 0) or 0)
     completed_spl = float(col_stats.get("spl_sum", col_stats.get("spl", 0.0) * n_included))
     denom = int(n_included) + int(crashed_subtasks)
+    eff_crashed_valid_gt = (
+        int(crashed_subtasks) if crashed_valid_gt_subtasks is None else int(crashed_valid_gt_subtasks)
+    )
+    denom_valid_gt = int(n_included) + eff_crashed_valid_gt
     if denom <= 0:
         return {}
-    lo, hi = wilson_ci(hits, denom)
-    non_transport_denom = max(0, denom - int(n_transport_errors))
+    rate_denom = denom_valid_gt if denom_valid_gt > 0 else denom
+    lo, hi = wilson_ci(hits, rate_denom)
+    non_transport_denom = max(0, rate_denom - int(n_transport_errors))
     non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
-    sr_all = round(hits / denom, 4)
+    sr_all = round(hits / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
     sr_ok = round(float(col_stats.get("sr", 0.0) or 0.0), 4)
-    osr_all = round(osr_hits / denom, 4)
+    osr_all = round(osr_hits / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
     osr_ok = round(float(col_stats.get("osr", 0.0) or 0.0), 4)
-    spl_all = round(completed_spl / denom, 4)
+    spl_all = round(completed_spl / denom_valid_gt, 4) if denom_valid_gt > 0 else 0.0
     spl_ok = round(float(col_stats.get("spl", 0.0) or 0.0), 4)
     return {
         "sr": sr_all,
@@ -1038,7 +1051,7 @@ def _merge_crashed_into_column(
         "n_crashed_subtasks": int(crashed_subtasks),
         "n_transport_errors": int(n_transport_errors),
         "n_denominator": denom,
-        "n_valid_gt_with_crashed": denom,
+        "n_valid_gt_with_crashed": denom_valid_gt,
         "sr_wilson_ci95": [lo, hi],
         "osr": osr_all,
         "osr_including_crashed": osr_all,
@@ -1049,6 +1062,18 @@ def _merge_crashed_into_column(
         "spl_including_crashed": spl_all,
         "spl_completed_ok": spl_ok,
     }
+
+
+def _crashed_valid_gt_subtasks(rec: Mapping[str, Any]) -> int:
+    """统计崩溃 episode 中拥有有效真值的子任务数，与离线 scorer 分母保持 1:1 一致。"""
+    subs = rec.get("subtasks")
+    if isinstance(subs, Sequence) and not isinstance(subs, (str, bytes)) and len(subs) > 0:
+        return sum(
+            1
+            for sub in subs
+            if isinstance(sub, Mapping) and bool(sub.get("valid_gt", True))
+        )
+    return max(1, int(rec.get("subtasks_count", 1) or 1))
 
 
 def summarize_official_benchmark_records(
@@ -1069,6 +1094,11 @@ def summarize_official_benchmark_records(
         for r in records
         if r.get("status") == "crashed"
     )
+    crashed_episode_valid_gt_subtasks = sum(
+        _crashed_valid_gt_subtasks(r)
+        for r in records
+        if r.get("status") == "crashed"
+    )
     n_transport_errors = sum(
         1
         for r in parity_rows
@@ -1084,9 +1114,10 @@ def summarize_official_benchmark_records(
         else {}
     )
     # 注意：habitat_scorer 会把以 transport_error/http_* 结束的有效真值子任务归入 n_crashed！
-    # 同时累加崩溃 episode 的子任务数与 dual.n_crashed，可确保每个 transport_error 子任务
-    # 都被严格保留在分母中记为失败，而不会被静默丢弃。
-    crashed_subtasks_total = crashed_episode_subtasks + int(overall_dual.get("n_crashed", 0) or 0)
+    # 同时累加崩溃 episode 的有效真值子任务数与 dual.n_crashed，确保在线与离线分母精确一致。
+    dual_crashed = int(overall_dual.get("n_crashed", 0) or 0)
+    crashed_subtasks_total = crashed_episode_subtasks + dual_crashed
+    crashed_valid_gt_total = crashed_episode_valid_gt_subtasks + dual_crashed
 
     by_split: dict[str, Any] = {}
     for split_name in ("dev_5scenes", "unseen", "unknown"):
@@ -1097,6 +1128,12 @@ def summarize_official_benchmark_records(
         ]
         split_crashed_ep_subs = sum(
             max(1, int(r.get("subtasks_count", 1) or 1))
+            for r in records
+            if r.get("status") == "crashed"
+            and classify_scene_split(str(r.get("scene_id") or "")) == split_name
+        )
+        split_crashed_ep_valid_gt_subs = sum(
+            _crashed_valid_gt_subtasks(r)
             for r in records
             if r.get("status") == "crashed"
             and classify_scene_split(str(r.get("scene_id") or "")) == split_name
@@ -1116,13 +1153,18 @@ def summarize_official_benchmark_records(
                 else {"n_total": 0, "n_included": 0, "n_crashed": 0, "columns": {}}
             )
             s_inc = int(split_dual.get("n_included", 0) or 0)
-            s_crashed_total = split_crashed_ep_subs + int(split_dual.get("n_crashed", 0) or 0)
+            s_dual_crashed = int(split_dual.get("n_crashed", 0) or 0)
+            s_crashed_total = split_crashed_ep_subs + s_dual_crashed
+            s_crashed_valid_gt_total = split_crashed_ep_valid_gt_subs + s_dual_crashed
             s_cols = split_dual.get("columns", {})
             split_dual["n_crashed_subtasks"] = s_crashed_total
             split_dual["n_transport_errors"] = split_transport_errs
             for column, _, _ in DEFAULT_PARITY_COLUMNS:
                 split_dual[column] = _merge_crashed_into_column(
-                    s_cols.get(column, {}), n_included=s_inc, crashed_subtasks=s_crashed_total,
+                    s_cols.get(column, {}),
+                    n_included=s_inc,
+                    crashed_subtasks=s_crashed_total,
+                    crashed_valid_gt_subtasks=s_crashed_valid_gt_total,
                     n_transport_errors=split_transport_errs,
                 )
             split_dual["headline_metrics"] = split_dual[profile.column]
@@ -1132,7 +1174,9 @@ def summarize_official_benchmark_records(
         column: _merge_crashed_into_column(
             overall_dual.get("columns", {}).get(column, {}),
             n_included=int(overall_dual.get("n_included", 0)),
-            crashed_subtasks=crashed_subtasks_total, n_transport_errors=n_transport_errors,
+            crashed_subtasks=crashed_subtasks_total,
+            crashed_valid_gt_subtasks=crashed_valid_gt_total,
+            n_transport_errors=n_transport_errors,
         )
         for column, _, _ in DEFAULT_PARITY_COLUMNS
     }
@@ -1253,6 +1297,15 @@ def _enrich_episode_record(
         enriched_subs.append(sub_d)
 
     if not aligned:
+        err_msg = f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
+        fallback_subs = [
+            {
+                "subtask_id": st.subtask_id,
+                "valid_gt": not bool(_goal_input_error(st.goals)),
+                "termination_reason": err_msg,
+            }
+            for st in ep.subtasks
+        ]
         return {
             "status": "crashed",
             "executor_mode": EXECUTOR_MODE,
@@ -1267,10 +1320,8 @@ def _enrich_episode_record(
             "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0,
             "episode_all_subtasks_sr_1_0m": 0.0,
-            "error": (
-                f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
-            ),
-            "subtasks": enriched_subs,
+            "error": err_msg,
+            "subtasks": fallback_subs,
         }
 
     return {
@@ -1418,31 +1469,35 @@ def run_official_benchmark(
         "ingest_views": ing_views,
         "surround_mode": resolved_surround_mode,
     }
-    # 通过 O_CREAT|O_EXCL 原子认领实验臂身份锁文件，彻底阻断并发跨臂覆写与损坏签名
+    # 先写入临时文件并 fsync 再通过 os.link 原子认领实验臂身份锁，消除空文件竞态读取窗口
     claim_path = out_root / ".arm_claim.json"
     claim_payload = json.dumps({"arm_signature": arm_signature}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    tmp_claim_path = out_root / f".arm_claim.{os.getpid()}.{threading.get_ident()}.tmp"
     created_claim = False
+    tmp_fd = os.open(tmp_claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
-        claim_fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
         try:
-            existing_claim = json.loads(claim_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Corrupted arm claim in {out_root}: {claim_path}") from exc
-        if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
-            raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
-        if dict(existing_claim["arm_signature"]) != arm_signature:
-            raise ValueError(
-                f"Refusing cross-arm overwrite in {out_root}: "
-                f"existing={dict(existing_claim['arm_signature'])} current={arm_signature}"
-            )
-    else:
-        created_claim = True
-        try:
-            os.write(claim_fd, claim_payload)
-            os.fsync(claim_fd)
+            os.write(tmp_fd, claim_payload)
+            os.fsync(tmp_fd)
         finally:
-            os.close(claim_fd)
+            os.close(tmp_fd)
+        try:
+            os.link(tmp_claim_path, claim_path)
+            created_claim = True
+        except FileExistsError:
+            try:
+                existing_claim = json.loads(claim_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"Corrupted arm claim in {out_root}: {claim_path}") from exc
+            if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
+                raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
+            if dict(existing_claim["arm_signature"]) != arm_signature:
+                raise ValueError(
+                    f"Refusing cross-arm overwrite in {out_root}: "
+                    f"existing={dict(existing_claim['arm_signature'])} current={arm_signature}"
+                )
+    finally:
+        tmp_claim_path.unlink(missing_ok=True)
 
     try:
         for check_name in ("summary.json", "manifest.json"):
@@ -1773,6 +1828,7 @@ def run_official_benchmark(
                 "memory_backend": mem_backend,
                 "ingest_views": ing_views,
                 "surround_mode": resolved_surround_mode,
+                "strict_ingest_parity": bool(strict_ingest_parity),
                 "map_feed_mode": str(map_feed_mode),
                 "enable_pixel_goal": bool(enable_pixel_goal),
                 "approach_profile": str(approach_profile),

@@ -697,6 +697,7 @@ class TreeGraphRetriever:
                     cps.add(ts)
             sorted_cps = sorted(cps)
 
+            all_endpoints_visible = True
             for idx_cp, t_k in enumerate(sorted_cps):
                 ent_i = self.appearance_index.entity_id_at(ei, t_k)
                 ent_j = self.appearance_index.entity_id_at(ej, t_k)
@@ -706,21 +707,24 @@ class TreeGraphRetriever:
                     sorted_cps[idx_cp + 1] if idx_cp + 1 < len(sorted_cps) else None
                 )
                 seg_edge_id = f"app:seg:{t_k}:{ei.appearance_key}<->{ej.appearance_key}"
-                if (
-                    src_k != dst_k
-                    and src_k in self.graph._nodes
-                    and dst_k in self.graph._nodes
-                ):
-                    current_ids.add(seg_edge_id)
-                    self.graph.add_edge(GraphEdge(
-                        edge_id=seg_edge_id, src_id=src_k, dst_id=dst_k,
-                        edge_kind=EDGE_APPEARANCE_CROSS_VIEW, weight=w,
-                        learned_ns=t_k, stale_since_ns=next_cp,
-                    ), bidirectional=True)
+                if src_k != dst_k:
+                    if src_k in self.graph._nodes and dst_k in self.graph._nodes:
+                        current_ids.add(seg_edge_id)
+                        self.graph.add_edge(GraphEdge(
+                            edge_id=seg_edge_id, src_id=src_k, dst_id=dst_k,
+                            edge_kind=EDGE_APPEARANCE_CROSS_VIEW, weight=w,
+                            learned_ns=t_k, stale_since_ns=next_cp,
+                        ), bidirectional=True)
+                    else:
+                        # 只要任一有效分段端点尚未进入当前可见图，就暂不锁定该配对的已同步记录
+                        all_endpoints_visible = False
 
             for edge_id in previous_ids - current_ids:
                 self.graph.remove_edge(edge_id)
-            self._pair_edges[pair] = current_ids
+            if all_endpoints_visible:
+                self._pair_edges[pair] = current_ids
+            else:
+                self._pair_edges.pop(pair, None)
 
     def retrieve(
         self,

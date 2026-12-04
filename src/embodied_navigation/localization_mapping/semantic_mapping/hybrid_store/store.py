@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
@@ -81,6 +82,19 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         self.resolved_revisions = dict(resolved_revisions) if resolved_revisions is not None else {
             oid: self.pose_revision for oid in self.anchor_poses_world
         }
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> HybridSceneStore:
+        """深拷贝混合存储内容并分配独立锁，支持沙箱原子重投影推演。"""
+        with self._lock:
+            cls = self.__class__
+            clone = cls.__new__(cls)
+            memo[id(self)] = clone
+            clone._lock = RLock()
+            for key, val in self.__dict__.items():
+                if key == "_lock":
+                    continue
+                setattr(clone, key, copy.deepcopy(val, memo))
+            return clone
 
     @classmethod
     def build_from_point_observations(

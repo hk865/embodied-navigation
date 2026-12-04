@@ -226,9 +226,9 @@ class ObjectNavFinishVerifier:
             )
             return self._finalize_gate_result(res)
         excluded: tuple[str, ...] = (
-            ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled")
+            ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled", "unknown")
             if (self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3")
-            else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled")
+            else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled", "unknown")
         )
         ver = self.daemon.memory.verify_stop_claim(
             robot_mem,
@@ -258,7 +258,18 @@ class ObjectNavFinishVerifier:
                     obs = sim.get_sensor_observations()
                     if isinstance(obs, dict):
                         depth_m = obs.get("depth_sensor")
-                measured_surface_m = measure_detection_foreground_depth_m(depth_m, surface_det)
+                cur_obs = (
+                    self.daemon.causal_ledger.get_observation(kf_id)
+                    if (kf_id is not None and hasattr(self.daemon, "causal_ledger") and self.daemon.causal_ledger is not None)
+                    else None
+                )
+                obs_meta = cur_obs.metadata if cur_obs is not None else {}
+                measured_surface_m = measure_detection_foreground_depth_m(
+                    depth_m,
+                    surface_det,
+                    K=obs_meta.get("K"),
+                    T_body_cam_optical=obs_meta.get("T_body_cam_optical"),
+                )
                 bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
                 grid = getattr(self.daemon, "occ_grid", None)
                 sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))

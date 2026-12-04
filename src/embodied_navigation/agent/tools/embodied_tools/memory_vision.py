@@ -48,22 +48,15 @@ def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
+# 严格对等输出集合：legacy 与 tree_graph 交集白名单，确保双臂暴露给 VLM 的结构与字段完全一致
 _VLM_OBJECT_WHITELIST = frozenset(
     {
         "object_id",
         "label",
-        "room_id",
-        "floor_id",
         "keyframe_id",
         "world_xyz",
-        "extent_xyz_m",
-        "observation_count",
-        "confidence",
         "coarse_score",
-        "label_score",
         "description",
-        "attributes",
-        "spatial_context",
         "distance_m",
         "prob",
     }
@@ -73,10 +66,6 @@ _VLM_KEYFRAME_WHITELIST = frozenset(
         "keyframe_id",
         "pose_xyz",
         "coarse_score",
-        "match_reasons",
-        "room_type",
-        "scene_description",
-        "surfaces",
         "distance_m",
     }
 )
@@ -309,20 +298,35 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     d_meas, ext_xyz = patch
     lx, ly = depth_bearing_to_local_xy(d_meas, bearing)
     seq = daemon.memory.allocate_step_seq()
-    node, _ = daemon.memory.add_or_fuse_object(
-        label=label,
-        keyframe_id=daemon.current_kf_id,
-        local_xyz=[lx, ly, 0.0],
-        local_extent_xyz=ext_xyz,
-        confidence=0.8,
-        producer="vlm_depth_grounded",
-        range_source="habitat_depth_raycast",
-        attributes=("height_unknown",),
-        evidence_frame="habitat_world",
-        evidence_stamp_s=float(seq),
-    )
+    if hasattr(daemon.memory, "add_or_fuse_object_with_status"):
+        node, fusion_status = daemon.memory.add_or_fuse_object_with_status(
+            label=label,
+            keyframe_id=daemon.current_kf_id,
+            local_xyz=[lx, ly, 0.0],
+            local_extent_xyz=ext_xyz,
+            confidence=0.8,
+            producer="vlm_depth_grounded",
+            range_source="habitat_depth_raycast",
+            attributes=("height_unknown",),
+            evidence_frame="habitat_world",
+            evidence_stamp_s=float(seq),
+        )
+    else:
+        node, _ = daemon.memory.add_or_fuse_object(
+            label=label,
+            keyframe_id=daemon.current_kf_id,
+            local_xyz=[lx, ly, 0.0],
+            local_extent_xyz=ext_xyz,
+            confidence=0.8,
+            producer="vlm_depth_grounded",
+            range_source="habitat_depth_raycast",
+            attributes=("height_unknown",),
+            evidence_frame="habitat_world",
+            evidence_stamp_s=float(seq),
+        )
+        fusion_status = "fused"
     meta = daemon.memory._object_meta.get(node.object_id)
-    if getattr(daemon.memory, "last_add_or_fuse_suppressed", False) or (
+    if fusion_status == "suppressed" or (
         meta is not None and (meta.stale or daemon.memory._is_object_refuted_for_query(node, meta, label))
     ):
         return ToolResult(

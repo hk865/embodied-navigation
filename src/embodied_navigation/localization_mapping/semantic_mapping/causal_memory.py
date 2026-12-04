@@ -845,6 +845,19 @@ class CausalMemoryLedger:
         self._appearance_index: dict[str, AppearanceRecord] = {}
         self._instance_links: dict[str, InstanceObservationLink] = {}
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> CausalMemoryLedger:
+        """深拷贝因果账本数据并为其分配独立可重入锁，支持沙箱原子演练。"""
+        with self._lock:
+            cls = self.__class__
+            clone = cls.__new__(cls)
+            memo[id(self)] = clone
+            clone._lock = RLock()
+            for key, val in self.__dict__.items():
+                if key == "_lock":
+                    continue
+                setattr(clone, key, copy.deepcopy(val, memo))
+            return clone
+
     # -- 写入 / 摄入接口（对完全相同的重放具备幂等性） --
 
     @_serialized
