@@ -1067,6 +1067,11 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 root = Path(directory)
                 launch_without_external_processes(directory, [])
                 shutil.rmtree(root / "run")
+                prelude_text = (root / "prelude.bash").read_text(encoding="utf-8").replace("flock() { return 0; }\n", "")
+                self.assertNotIn("flock()", prelude_text)
+                (root / "prelude.bash").write_text(prelude_text, encoding="utf-8")
+                lock_file = root / "embodied-navigation-isaac-exclusive.lock"
+                lock_probe_file = root / "lock_probe.txt"
                 sup_pid_file = root / "sup_pid.txt"
                 pids_file = root / "backend_pids.log"
                 fd9_file = root / "fd9.txt"
@@ -1090,7 +1095,9 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     else ""
                 )
                 (root / "python_transport.py").write_text(
-                    f"""import os, pathlib, signal, subprocess, sys, time
+                    f"""import fcntl, os, pathlib, signal, subprocess, sys, time
+lock_file = pathlib.Path({str(lock_file)!r})
+lock_probe_file = pathlib.Path({str(lock_probe_file)!r})
 sup_pid_file = pathlib.Path({str(sup_pid_file)!r})
 pids_file = pathlib.Path({str(pids_file)!r})
 fd9_file = pathlib.Path({str(fd9_file)!r})
@@ -1109,6 +1116,13 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
     deadline = time.monotonic() + 5.0
     while (not sup_pid_file.is_file() or not pids_file.is_file() or len(pids_file.read_text().splitlines()) < 3) and time.monotonic() < deadline:
         time.sleep(0.02)
+    with lock_file.open('r+') as lfh:
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            lock_probe_file.write_text('unlocked')
+        except BlockingIOError:
+            lock_probe_file.write_text('locked')
 {cap_hook}elif args and args[0] == '-m':
 {term_handler}    fd9_file.write_text('open' if pathlib.Path('/proc/self/fd/9').exists() else 'closed')
     pids_file.open('a').write(f'{{os.getpid()}}\\n')
@@ -1166,19 +1180,61 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     if killer_thread is not None:
                         killer_thread.join(timeout=5)
                 self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(lock_probe_file.read_text(encoding="utf-8"), "locked")
                 self.assertEqual(fd9_file.read_text(encoding="utf-8"), "closed")
                 recorded = [int(p.strip()) for p in pids_file.read_text(encoding="utf-8").splitlines() if p.strip()]
                 self.assertEqual(len(recorded), 3, recorded)
                 for raw_pid in recorded:
                     self._assert_pid_not_running(raw_pid)
 
-                with open("/tmp/embodied-navigation-isaac-exclusive.lock", "r+") as lock_fh:
+                with lock_file.open("r+") as lock_fh:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
-                next_dir = root / "next_run"
-                next_dir.mkdir()
-                done_next, _ = launch_without_external_processes(str(next_dir), [])
+                (root / "python_transport.py").write_text(
+                    """import pathlib, signal, subprocess, sys, threading, time
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output') + 1])
+    (run / 'interactive').mkdir(parents=True)
+    time.sleep(0.2)
+elif args and args[0] == '-m':
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    stop.wait()
+    if '--save-map' in args:
+        save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{"schema":"embodied_navigation_map/v1","keyframes":[]}\\n')
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                    encoding="utf-8",
+                )
+                done_next = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "scripts/run_dynanav_native_exploration.sh"),
+                        str(root / "run_next"),
+                        "--until-stopped",
+                        "--isaac-root",
+                        str(root / "isaac_stub"),
+                    ],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
                 self.assertEqual(done_next.returncode, 0, done_next.stdout + done_next.stderr)
 
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
