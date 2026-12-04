@@ -1,0 +1,45 @@
+# VoxelMap 配置：M3DGR Livox Mid-360（概率自适应体素平面）
+common:
+    lid_topic: "/livox/mid360/lidar_custom_v1"
+    imu_topic: "/livox/mid360/imu_mps2"
+
+preprocess:
+    lidar_type: 1
+    scan_line: 4
+    blind: 0.25
+    point_filter_num: 1
+    calib_laser: false
+
+mapping:
+    down_sample_size: 0.15
+    max_iteration: 5
+    voxel_size: 0.5
+    max_layer: 2
+    layer_point_size: [5, 5, 5, 5, 5]
+    plannar_threshold: 0.005
+    max_points_size: 100
+    max_cov_points_size: 100
+
+noise_model:
+    ranging_cov: 0.02
+    angle_cov: 0.05
+    acc_cov_scale: 0.5
+    gyr_cov_scale: 0.1
+
+imu:
+    imu_en: true
+    extrinsic_T: [-0.011, -0.02329, 0.04412]
+    extrinsic_R: [1, 0, 0,
+                  0, 1, 0,
+                  0, 0, 1]
+
+visualization:
+    pub_voxel_map: false
+    publish_max_voxel_layer: 1
+    pub_point_cloud: false
+    dense_map_enable: false
+    pub_point_cloud_skip: 5
+
+Result:
+    write_kitti_log: false
+    result_path: "/tmp/voxelmap_kitti.txt"
