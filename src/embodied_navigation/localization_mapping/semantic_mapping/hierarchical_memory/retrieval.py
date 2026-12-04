@@ -23,6 +23,7 @@ from .types import (
     _tokenize,
     _tokenize_list,
     _xy_dist,
+    normalize_producer,
 )
 
 
@@ -789,7 +790,7 @@ class _HierarchicalRetrievalMixin:
         pos = _finite_xyz(robot_xyz, "robot_xyz")
         max_dist = self.default_stop_radius_m if stop_radius_m is None else float(stop_radius_m)
         # 无论调用方是否传入 excluded_producers，默认强制拒绝未知来源 ("unknown") 的历史/缺失三元组
-        excluded_set = {str(p).strip() for p in excluded_producers if str(p).strip()} | {"unknown"}
+        excluded_set = {normalize_producer(p) for p in excluded_producers if p is not None and str(p).strip()} | {"unknown"}
         robot_floor = self._floor_for_robot(pos)
 
         object_requested = (target_object_id is not None) or (target_label is not None)
@@ -828,15 +829,16 @@ class _HierarchicalRetrievalMixin:
                 ):
                     kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
                     kf_prod = (
-                        (str(kf_item[2]).strip() or "unknown")
-                        if (len(kf_item) >= 3 and kf_item[2] is not None)
+                        normalize_producer(kf_item[2])
+                        if len(kf_item) >= 3
                         else "unknown"
                     )
                     if kf_prod in excluded_set:
                         continue
                 else:
-                    prod = meta.producer if meta is not None else obj.producer
-                    if prod in excluded_set or obj.producer in excluded_set:
+                    prod = normalize_producer(meta.producer if meta is not None else obj.producer)
+                    obj_prod = normalize_producer(obj.producer)
+                    if prod in excluded_set or obj_prod in excluded_set:
                         continue
                 verified_matches.append(obj)
 
@@ -898,8 +900,8 @@ class _HierarchicalRetrievalMixin:
                         cur_label = kf_item[0]
                         cur_world_xyz = kf_item[1]
                         cur_producer = (
-                            (str(kf_item[2]).strip() or "unknown")
-                            if (len(kf_item) >= 3 and kf_item[2] is not None)
+                            normalize_producer(kf_item[2])
+                            if len(kf_item) >= 3
                             else "unknown"
                         )
                         lbl_ok = True if target_label is None else _label_strict_match(

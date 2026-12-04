@@ -27,6 +27,7 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUT
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
 from embodied_navigation.agent.runtime import StrictIngestParityError
 from embodied_navigation.agent.tools.observation_views import (
+    detect_ingest_parity_violation,
     normalize_ingest_views,
     normalize_memory_backend,
     record_requires_strict_ingest_parity,
@@ -993,16 +994,13 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
         rec_status = str(rec.get("status") or "ok")
         rec_err = str(rec.get("error") or "")
         run_cfg = rec.get("run_config")
-        strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+        parity_err = detect_ingest_parity_violation(
             rec,
             run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
         )
-        parity_bad = rec_err.startswith("ingest_parity_violation:")
-        if strict_tel and not parity_bad:
-            ok_p, _ = validate_ingest_parity_record(rec, ingest_views=exp_ingest)
-            if not ok_p:
-                parity_bad = True
-                rec_status = "crashed"
+        parity_bad = parity_err is not None
+        if parity_bad:
+            rec_status = "crashed"
         scene_id = str(rec.get("scene_id") or "")
         ep_id = str(rec.get("episode_id") or "")
         subs = [sub for sub in (rec.get("subtasks") or ()) if isinstance(sub, Mapping)]
@@ -1313,19 +1311,17 @@ def _enrich_episode_record(
         sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
-    # 严格先行使用原始未清洗遥测字段做一致性校验，防止默认值或强转掩盖缺失/类型异常
+    # 严格先行使用原始未清洗字段做整集一致性校验（共用 detect_ingest_parity_violation，与续跑/离线口径 1:1）
     raw_obs_views = rep.get("observed_ingest_view_names")
     raw_miss_views = rep.get("missing_ingest_view_names")
     raw_inc_frames = rep.get("incomplete_surround_frames")
-    has_ingest_keys = any(
-        k in rep for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
+    parity_violation_err = detect_ingest_parity_violation(rep, run_config=run_config)
+    ok_parity = parity_violation_err is None
+    parity_reason = (
+        parity_violation_err.split(":", 1)[1]
+        if (parity_violation_err and ":" in parity_violation_err)
+        else (parity_violation_err or "ok")
     )
-    exp_ingest = str(run_config.get("ingest_views") or "front")
-    strict_telemetry = bool(run_config.get("strict_ablation_telemetry") or exp_ingest == "surround4" or has_ingest_keys)
-    ok_parity = True
-    parity_reason = "ok"
-    if strict_telemetry:
-        ok_parity, parity_reason = validate_ingest_parity_record(rep, ingest_views=exp_ingest)
 
     safe_obs_views = (
         sorted(str(v) for v in raw_obs_views)
@@ -1916,17 +1912,12 @@ def _run_official_benchmark_locked(
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
             return False
-        if rc != exp_cfg:
-            return False
-        strict_tel, exp_ingest = record_requires_strict_ingest_parity(existing, run_config=exp_cfg)
-        if strict_tel:
-            ok_parity, _ = validate_ingest_parity_record(existing, ingest_views=exp_ingest)
-            if not ok_parity:
-                return False
-        if any(
-            isinstance(sub, Mapping) and str(sub.get("termination_reason") or "").startswith("ingest_parity_violation:")
-            for sub in (existing.get("subtasks") or ())
+        # 用规范 JSON 序列化对比，防止 Python 中 True == 1 放过配置类型篡改
+        if json.dumps(dict(rc), sort_keys=True, separators=(",", ":")) != json.dumps(
+            dict(exp_cfg), sort_keys=True, separators=(",", ":")
         ):
+            return False
+        if detect_ingest_parity_violation(existing, run_config=exp_cfg) is not None:
             return False
         return True
 

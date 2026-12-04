@@ -367,7 +367,11 @@ class HabitatAgentRunner:
                 if sub_idx > 1 and (independent_subtasks or not self.memory_carryover):
                     frame_store.clear_history()
                 if independent_subtasks and sub_idx > 1:
-                    daemon.reset_world(keep_memory=False, keep_occupancy=False)
+                    daemon.reset_world(
+                        keep_memory=False,
+                        keep_occupancy=False,
+                        preserve_ingest_telemetry=True,
+                    )
                     shared_context = None
                     runtime = None
                     cat_gts = (
@@ -400,9 +404,10 @@ class HabitatAgentRunner:
                     self._on_sim(sim, _respawn)
                 elif sub_idx > 1:
                     if not self.memory_carryover:
+                        # 冷启动消融臂在跨子任务时同步清空占据图与运动索引，但保留整集级视角入库遥测
                         daemon.reset_world(
                             keep_memory=False,
-                            keep_occupancy=not self.reset_occupancy_per_subtask,
+                            keep_occupancy=False,
                             preserve_ingest_telemetry=True,
                         )
                         shared_context = None

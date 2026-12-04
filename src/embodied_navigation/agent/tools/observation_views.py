@@ -621,11 +621,38 @@ def record_requires_strict_ingest_parity(
         or isinstance(record.get("incomplete_surround_frames"), bool)
     )
     strict_tel = bool(
-        (isinstance(run_config, Mapping) and run_config.get("strict_ablation_telemetry"))
+        (isinstance(run_config, Mapping) and (run_config.get("strict_ablation_telemetry") is True))
         or exp_ingest == "surround4"
         or (has_obs_keys and (not explicit_tel_off or has_nondefault_obs))
     )
     return strict_tel, exp_ingest
+
+
+def detect_ingest_parity_violation(
+    record: Mapping[str, Any],
+    *,
+    run_config: Mapping[str, Any] | None = None,
+    arm_signature: Mapping[str, Any] | None = None,
+) -> str | None:
+    """统一检测单集记录的整集视角一致性违规（覆盖顶层 error、任一子任务终止原因与严格遥测）。"""
+    top_err = str(record.get("error") or "")
+    if top_err.startswith("ingest_parity_violation:"):
+        return top_err
+    for sub in record.get("subtasks") or ():
+        if isinstance(sub, Mapping):
+            sub_term = str(sub.get("termination_reason") or "")
+            if sub_term.startswith("ingest_parity_violation:"):
+                return sub_term
+    strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+        record,
+        run_config=run_config,
+        arm_signature=arm_signature,
+    )
+    if strict_tel:
+        ok_p, p_reason = validate_ingest_parity_record(record, ingest_views=exp_ingest)
+        if not ok_p:
+            return f"ingest_parity_violation:{p_reason}"
+    return None
 
 
 def measure_detection_foreground_surface(
@@ -652,6 +679,9 @@ def measure_detection_foreground_surface(
             mask_2d = mask[:, :, 0] if (mask.ndim == 3 and mask.shape[2] == 1) else mask
             if mask_2d.ndim == 2 and mask_2d.shape == (h, w):
                 roi_mask = mask_2d.astype(bool)
+            else:
+                # 若分割掩码已存在但与当前深度图尺寸不一致，直接拒绝测量，禁止回退旧检测框
+                return None, None
         if roi_mask is None:
             box = getattr(det, "box_xyxy", None)
             if isinstance(box, (list, tuple, np.ndarray)) and len(box) >= 4:
@@ -953,6 +983,7 @@ __all__ = [
     "build_compact_map_digest",
     "compute_bearing_clearance_m",
     "compute_body_4dir_clearance",
+    "detect_ingest_parity_violation",
     "measure_box_foreground_body_xyz",
     "measure_detection_foreground_depth_m",
     "measure_detection_foreground_surface",

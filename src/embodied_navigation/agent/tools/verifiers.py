@@ -99,17 +99,9 @@ class ObjectNavFinishVerifier:
                 self.on_attempt_cb(res)
             return res
 
-        if self.stop_advances_subtask and (
-            not self.pre_stop_sensor_gate or self.pre_stop_rejects >= self.max_pre_stop_rejects
-        ):
-            meta: dict[str, Any] = {}
-            if self.pre_stop_sensor_gate and self.pre_stop_rejects >= self.max_pre_stop_rejects:
-                meta = {
-                    "pre_stop_bypassed_after_limit": True,
-                    "pre_stop_reject_count": self.pre_stop_rejects,
-                    "max_pre_stop_rejects": self.max_pre_stop_rejects,
-                }
-            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata=meta)
+        # 仅当显式关闭停前传感器门控时直接放行；开启严格门控后先完成前视帧与检测核验，仅对超距拒停计次放行
+        if self.stop_advances_subtask and not self.pre_stop_sensor_gate:
+            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata={})
             if self.on_attempt_cb:
                 self.on_attempt_cb(res)
             return res
@@ -343,14 +335,22 @@ class ObjectNavFinishVerifier:
                     and Path(cur_obs.depth_16bit_png_ref).is_file()
                     and "K" in obs_meta
                     and "T_body_cam_optical" in obs_meta
+                    and "height" in obs_meta
+                    and "width" in obs_meta
                     and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
                 ):
-                    # 独立于实时深度传感器是否缺失，回读冻结深度并投回世界系计算相对当前机器人基座的水平距与实时方位角
+                    # 独立于实时深度传感器是否缺失，回读冻结深度并严格核对观测尺寸后再投回世界系计算水平距与方位角
                     try:
+                        exp_h = int(obs_meta["height"])
+                        exp_w = int(obs_meta["width"])
                         depth_m = load_depth_16bit_png(
                             Path(cur_obs.depth_16bit_png_ref),
                             scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
                         )
+                        if exp_h <= 0 or exp_w <= 0 or int(depth_m.shape[0]) != exp_h or int(depth_m.shape[1]) != exp_w:
+                            raise ValueError(
+                                f"frozen depth shape {depth_m.shape[:2]} mismatches metadata ({exp_h}, {exp_w})"
+                            )
                     except (OSError, ValueError) as exc:
                         res = FinishCheckResult(
                             allowed=False,
@@ -359,7 +359,7 @@ class ObjectNavFinishVerifier:
                                 **ver.to_dict(),
                                 "current_kf_id": kf_id,
                                 "error": str(exc),
-                                "hint": "Frozen keyframe depth PNG is unreadable; re-inspect before stopping.",
+                                "hint": "Frozen keyframe depth PNG is unreadable or shape-mismatched; re-inspect before stopping.",
                             },
                         )
                         return self._finalize_gate_result(res)
@@ -418,6 +418,26 @@ class ObjectNavFinishVerifier:
                 measured_surface_m > self.max_surface_distance_m
                 and (obstacle is None or obstacle >= self.min_forward_clearance_m)
             ):
+                if (
+                    self.stop_advances_subtask
+                    and self.pre_stop_sensor_gate
+                    and self.pre_stop_rejects >= self.max_pre_stop_rejects
+                ):
+                    res = FinishCheckResult(
+                        allowed=True,
+                        reason="subtask_stop",
+                        metadata={
+                            **ver.to_dict(),
+                            "measured_surface_m": measured_surface_m,
+                            "max_surface_distance_m": self.max_surface_distance_m,
+                            "pre_stop_bypassed_after_limit": True,
+                            "pre_stop_reject_count": self.pre_stop_rejects,
+                            "max_pre_stop_rejects": self.max_pre_stop_rejects,
+                        },
+                    )
+                    if self.on_attempt_cb:
+                        self.on_attempt_cb(res)
+                    return res
                 clearance_m = sweep["verified_free_m"] if sweep else None
                 clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
                 near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25

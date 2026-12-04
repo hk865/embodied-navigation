@@ -709,7 +709,31 @@ class TreeGraphRetriever:
             just_revoked_eids.add(old_eid)
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
-            if edge_key in self._active_skeleton_attachments:
+            existing_att = self._active_skeleton_attachments.get(edge_key)
+            if existing_att is not None:
+                # 即使骨架边本身未换端，后续新增的有效实例链接也必须增量补挂次级父节点归属
+                if edge.relation in ("doorway_pass", "stair_link"):
+                    _old_sig, _old_g_eids, cur_tree_links = existing_att
+                    anchor = edge.anchor_observation_id
+                    end = edge.end_anchor_observation_id or anchor
+                    kind = "room" if edge.relation == "doorway_pass" else "floor"
+                    ep_rids: list[str] = []
+                    for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
+                        ep_submap_id = obs_by_id[oid]["submap_id"]
+                        meta = obs_by_id[oid].get("metadata") or {}
+                        _, room_id = self._region_ids(meta, ep_submap_id, str(name))
+                        rid = room_id if kind == "room" else (
+                            str(name) if str(name).startswith("floor:") else f"floor:{name}"
+                        )
+                        ep_rids.append(rid)
+                    self._reconcile_skeleton_secondary_instances(
+                        edge_id=str(edge.edge_id),
+                        source_ids=source_ids,
+                        endpoints=ep_rids,
+                        write_ts=ts,
+                        write_rev=rev,
+                        tree_links=cur_tree_links,
+                    )
                 continue
             skel_eid = f"topo_skel:{edge.edge_id}"
             has_prior_history = (
@@ -750,21 +774,14 @@ class TreeGraphRetriever:
                             EDGE_TOPO_ADJACENCY, 0.5, learned_ns=write_ts, pose_revision=write_rev,
                             metadata={"relation": relation}))
                         g_eids.append(gw_eid)
-                        # 仅从当前仍有效的正向实例观测创建次级父节点归属，彻底隔离已关闭/撤销的 link_id。
-                        for nid, active_links in self._active_instance_links.items():
-                            for h in active_links.values():
-                                if h["observation_id"] == oid and h["existence_status"] == "observed":
-                                    inst_src = f"{edge.edge_id}::{h['link_id']}"
-                                    self.tree.link_parent(
-                                        child_id=nid,
-                                        parent_id=rid,
-                                        created_ns=max(write_ts, h["learned_ns"]),
-                                        required_revision=write_rev,
-                                        source_id=inst_src,
-                                        weight=0.5,
-                                    )
-                                    tree_links.append((rid, nid, inst_src))
-                                    self._inst_skeleton_links.setdefault(h["link_id"], []).append((rid, nid, inst_src))
+                self._reconcile_skeleton_secondary_instances(
+                    edge_id=str(edge.edge_id),
+                    source_ids=source_ids,
+                    endpoints=endpoints,
+                    write_ts=write_ts,
+                    write_rev=write_rev,
+                    tree_links=tree_links,
+                )
                 src, dst = endpoints
             else:
                 child = geometries.get(edge.child_id)
@@ -792,6 +809,39 @@ class TreeGraphRetriever:
                 bidirectional=True)
             g_eids.append(skel_eid)
             self._active_skeleton_attachments[edge_key] = (sig, g_eids, tree_links)
+
+    def _reconcile_skeleton_secondary_instances(
+        self,
+        *,
+        edge_id: str,
+        source_ids: set[str],
+        endpoints: Sequence[str],
+        write_ts: int,
+        write_rev: int,
+        tree_links: list[tuple[str, str, str]],
+    ) -> None:
+        """为边界骨架边上的当前有效实例幂等补挂次级父节点归属，绝不复用已关闭的 link_id。"""
+        existing_set = set(tree_links)
+        for oid in sorted(source_ids):
+            for rid in endpoints:
+                for nid, active_links in self._active_instance_links.items():
+                    for h in active_links.values():
+                        if h["observation_id"] == oid and h["existence_status"] == "observed":
+                            inst_src = f"{edge_id}::{h['link_id']}"
+                            triple = (rid, nid, inst_src)
+                            if triple in existing_set:
+                                continue
+                            self.tree.link_parent(
+                                child_id=nid,
+                                parent_id=rid,
+                                created_ns=max(write_ts, h["learned_ns"]),
+                                required_revision=write_rev,
+                                source_id=inst_src,
+                                weight=0.5,
+                            )
+                            tree_links.append(triple)
+                            existing_set.add(triple)
+                            self._inst_skeleton_links.setdefault(h["link_id"], []).append(triple)
 
     def _build_appearance_cross_view_edges(
         self,

@@ -359,6 +359,16 @@ class ZoneCoverageMeta:
         )
 
 
+def normalize_producer(raw: Any, *, default: str = "unknown") -> str:
+    """归一化对象及关键帧观测来源标识，将 None、空串和字面字符串 'None' 统一收敛。"""
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text or text.casefold() == "none":
+        return default
+    return text
+
+
 @dataclass
 class ObjectEvidenceMeta:
     """Revision, freshness, epistemic status, and rich indexing metadata for an object."""
@@ -401,7 +411,7 @@ class ObjectEvidenceMeta:
             "confidence": round(self.confidence, 3),
             "stale": self.stale,
             "stale_reason": self.stale_reason,
-            "producer": self.producer,
+            "producer": normalize_producer(self.producer),
             "range_source": self.range_source,
             "evidence_frame": self.evidence_frame,
             "evidence_stamp_s": self.evidence_stamp_s,
@@ -433,8 +443,8 @@ class ObjectEvidenceMeta:
                     "label": item[0],
                     "world_xyz": [round(v, 4) for v in item[1]],
                     "producer": (
-                        (str(item[2]).strip() or "unknown")
-                        if (len(item) >= 3 and item[2] is not None)
+                        normalize_producer(item[2])
+                        if len(item) >= 3
                         else "unknown"
                     ),
                 }
@@ -483,8 +493,8 @@ class ObjectEvidenceMeta:
                 try:
                     lbl = str(entry.get("label", "")).strip()
                     xyz = _finite_xyz(entry.get("world_xyz", ()), "keyframe_verified_obs")
-                    # 历史 JSON 缺省三元组 producer 时禁止继承对象级传感器来源，统一记为 unknown
-                    prod = str(entry.get("producer") or "unknown").strip() or "unknown"
+                    # 历史 JSON 缺省或无效三元组 producer 时禁止继承对象级传感器来源，统一记为 unknown
+                    prod = normalize_producer(entry.get("producer"))
                     if lbl:
                         kf_ver[str(kid)] = (lbl, xyz, prod)
                 except ValueError:
@@ -515,7 +525,7 @@ class ObjectEvidenceMeta:
             confidence=float(data.get("confidence", 1.0)),
             stale=bool(data.get("stale", False)),
             stale_reason=str(data.get("stale_reason", "")),
-            producer=str(data.get("producer", "hierarchical_memory")),
+            producer=normalize_producer(data.get("producer", "hierarchical_memory")),
             range_source=str(data.get("range_source", "memory_anchor")),
             evidence_frame=data.get("evidence_frame"),
             evidence_stamp_s=(None if stamp_raw is None else float(stamp_raw)),

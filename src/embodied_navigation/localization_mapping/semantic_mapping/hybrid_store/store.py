@@ -557,9 +557,14 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
 
             obs_K = calibration(K, "K")
             obs_T_bc = calibration(T_body_cam_optical, "T_body_cam_optical")
-            depth_m = load_depth_16bit_png(
-                dpath, scale_m_per_unit=float(row.get("depth_scale_m_per_unit", 0.001))
-            )
+            depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+            if not math.isfinite(depth_scale) or depth_scale <= 0.0:
+                continue
+            try:
+                depth_m = load_depth_16bit_png(dpath, scale_m_per_unit=depth_scale)
+            except (OSError, ValueError):
+                # 损坏或无法解码的冻结深度图仅跳过该帧 3D 重建，保留显式内/外参校验的 ValueError 语义
+                continue
             pts_w = backproject_depth_16bit_to_points(
                 depth_m,
                 T_wo,

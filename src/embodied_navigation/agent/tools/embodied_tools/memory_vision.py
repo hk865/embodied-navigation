@@ -74,31 +74,22 @@ _VLM_KEYFRAME_WHITELIST = frozenset(
 )
 
 
-def _parse_nonneg_int_arg(raw: Any) -> int | None:
-    """严格校验可选非负整数参数，拒绝 bool、浮点及非数字字符串截断。"""
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        raise ValueError("bool is not a valid non-negative integer")
-    if isinstance(raw, (int, np.integer)):
-        val = int(raw)
-        if val < 0:
-            raise ValueError("must be non-negative")
-        return val
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text or not text.isdigit():
-            raise ValueError("must be an integer string")
-        return int(text)
-    raise ValueError("must be an integer")
+def _parse_nonneg_int_arg(raw: Any) -> int:
+    """严格校验显式非负整数参数，拒绝 bool、None、浮点与字符串截断。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+        raise ValueError("must be an integer")
+    val = int(raw)
+    if val < 0:
+        raise ValueError("must be non-negative")
+    return val
 
 
-def _build_prefix_map_digest(c2f: Mapping[str, Any], target_label: str) -> str:
-    """严格基于历史因果前缀查询结果生成摘要，避免调用实时图/区域状态。"""
+def _build_prefix_map_digest(c2f: Mapping[str, Any]) -> str:
+    """严格基于显式历史前缀查询结果生成摘要，避免读取实时激活目标或图状态。"""
     zone_cov = c2f.get("zone_coverage") or ()
     top_objs = c2f.get("top_objects") or ()
     return (
-        f"target={target_label or 'none'} | map_rev={c2f.get('map_revision', 0)} | "
+        f"query={c2f.get('query') or 'none'} | map_rev={c2f.get('map_revision', 0)} | "
         f"zones={len(zone_cov)} | prefix_objs={len(top_objs)} | "
         f"pose_rev={c2f.get('pose_revision', 0)}"
     )
@@ -107,19 +98,25 @@ def _build_prefix_map_digest(c2f: Mapping[str, Any], target_label: str) -> str:
 def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     """查询 L0-L3 空间记忆，并按需附加全局平面图或局部深度图。"""
     daemon = ctx.daemon
-    target_label = ctx.active_target_getter()
+    has_as_of = "as_of_ns" in call.arguments
+    has_rev = "pose_revision" in call.arguments
+    as_of_ns: int | None = None
+    pose_revision: int | None = None
+    if has_as_of:
+        try:
+            as_of_ns = _parse_nonneg_int_arg(call.arguments["as_of_ns"])
+        except ValueError:
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
+    if has_rev:
+        try:
+            pose_revision = _parse_nonneg_int_arg(call.arguments["pose_revision"])
+        except ValueError:
+            return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
+    is_explicit_prefix = has_as_of or has_rev
+    target_label = "" if is_explicit_prefix else ctx.active_target_getter()
     q = str(call.arguments.get("query") or target_label or "").strip()
     include_fp = bool(call.arguments.get("include_floorplan", False))
     include_local = bool(call.arguments.get("include_local_map", False))
-    try:
-        as_of_ns = _parse_nonneg_int_arg(call.arguments.get("as_of_ns"))
-    except ValueError:
-        return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
-    try:
-        pose_revision = _parse_nonneg_int_arg(call.arguments.get("pose_revision"))
-    except ValueError:
-        return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
-    is_explicit_prefix = as_of_ns is not None or pose_revision is not None
     # 显式因果前缀回放严禁读取当前实时机器人位姿、文本编码器与实时地图渲染/摘要，防止未来姿态或文本权重泄漏
     robot_mem = None if is_explicit_prefix else daemon.agent_pose()[0]
     q_emb = (
@@ -209,7 +206,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         "query": q,
         "map_revision": c2f["map_revision"],
         "map_digest": (
-            _build_prefix_map_digest(c2f, target_label)
+            _build_prefix_map_digest(c2f)
             if is_explicit_prefix
             else build_compact_map_digest(daemon, target_label)
         ),
@@ -405,27 +402,60 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
             and "K" in cur_meta
             and "T_body_cam_optical" in cur_meta
-            and int(cur_meta.get("height", -1)) == int(depth_arr.shape[0])
-            and int(cur_meta.get("width", -1)) == int(depth_arr.shape[1])
+            and "height" in cur_meta
+            and "width" in cur_meta
+            and int(cur_meta["height"]) == int(depth_arr.shape[0])
+            and int(cur_meta["width"]) == int(depth_arr.shape[1])
             and np.allclose(live_K, np.asarray(cur_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
             and np.allclose(live_T_bc, np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
         )
-        if not pose_aligned:
-            rgb_live = (
-                daemon._extract_rgb_uint8(obs.get("color_sensor"))
-                if hasattr(daemon, "_extract_rgb_uint8")
-                else None
-            )
-            if (
-                not hasattr(daemon, "_record_observation_and_keyframe")
-                or rgb_live is None
-                or rgb_live.shape[:2] != depth_arr.shape[:2]
-            ):
+        rgb_live = (
+            daemon._extract_rgb_uint8(obs.get("color_sensor"))
+            if hasattr(daemon, "_extract_rgb_uint8")
+            else None
+        )
+        live_rgbd_paired = bool(rgb_live is not None and rgb_live.shape[:2] == depth_arr.shape[:2])
+        reuse_frozen_depth: np.ndarray | None = None
+        need_new_frame = not pose_aligned
+        if pose_aligned and cur_obs is not None:
+            frozen_ok = False
+            if cur_obs.depth_16bit_png_ref and Path(cur_obs.depth_16bit_png_ref).is_file():
+                try:
+                    from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
+
+                    cand_frozen = load_depth_16bit_png(
+                        Path(cur_obs.depth_16bit_png_ref),
+                        scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
+                    )
+                    if cand_frozen.shape[:2] == (int(cur_meta["height"]), int(cur_meta["width"])):
+                        reuse_frozen_depth = cand_frozen
+                        frozen_ok = True
+                except (OSError, ValueError):
+                    frozen_ok = False
+            if live_rgbd_paired:
+                # 实时 RGB-D 配对且深度相对当前帧变化时写入新来源帧；一致或无变化时使用冻结深度复用旧帧
+                if not frozen_ok or not np.allclose(
+                    np.where(np.isfinite(reuse_frozen_depth), reuse_frozen_depth, 0.0),  # type: ignore[arg-type]
+                    np.where(np.isfinite(depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr), depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr, 0.0),
+                    rtol=0.0,
+                    atol=5e-3,
+                ):
+                    need_new_frame = True
+            elif not frozen_ok:
                 return ToolResult(
                     call_id=call.call_id,
                     name=call.name,
                     payload={"grounded": False, "reason": "stale_keyframe_missing_matching_live_rgbd"},
                 )
+
+        if need_new_frame:
+            if not hasattr(daemon, "_record_observation_and_keyframe") or not live_rgbd_paired:
+                return ToolResult(
+                    call_id=call.call_id,
+                    name=call.name,
+                    payload={"grounded": False, "reason": "stale_keyframe_missing_matching_live_rgbd"},
+                )
+            assert rgb_live is not None
             seq_obs = daemon.memory.allocate_step_seq()
             clr_m, sec_clr = daemon.occ_grid.estimate_clearance_profile(
                 robot_mem, num_sectors=16, max_range_m=4.5
@@ -449,6 +479,11 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                 has_sensor_pose=has_sp,
             )
             kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
+        elif reuse_frozen_depth is not None:
+            # 复用旧关键帧时严格使用该帧自身冻结深度与内参，绝不把未配对新实时深度写入旧帧 ID
+            depth_arr = reuse_frozen_depth
+            live_K = np.asarray(cur_meta["K"], dtype=np.float64)
+            live_T_bc = np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64)
         if kf_pose is not None and not np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4):
             T_anchor_body = invert(kf_pose) @ live_T_wb
 

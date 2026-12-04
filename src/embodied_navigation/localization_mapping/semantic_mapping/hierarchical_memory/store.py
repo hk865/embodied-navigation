@@ -29,6 +29,7 @@ from .types import (
     _normalize_embedding,
     _tokenize_list,
     _xy_dist,
+    normalize_producer,
 )
 
 
@@ -167,6 +168,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         embedding: Sequence[float] | None = None,
     ) -> ObjectNode:
         """Register an object in the underlying scene graph with version & rich metadata."""
+        norm_prod = normalize_producer(producer)
         node = self.graph.add_object(
             label=label,
             anchor_keyframe_id=keyframe_id,
@@ -174,7 +176,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             local_extent_xyz=local_extent_xyz,
             object_id=object_id,
             confidence=confidence,
-            producer=producer,
+            producer=norm_prod,
             room_id=room_id,
         )
         clean_attrs = tuple(
@@ -189,7 +191,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             confidence=float(confidence),
             stale=False,
             stale_reason="",
-            producer=str(producer),
+            producer=norm_prod,
             range_source=str(range_source),
             evidence_frame=evidence_frame,
             evidence_stamp_s=(None if evidence_stamp_s is None else float(evidence_stamp_s)),
@@ -203,7 +205,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             last_verified_label=str(label).strip(),
             last_verified_world_xyz=world_t,
             keyframe_local_obs={keyframe_id: local_t},
-            keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, str(producer))},
+            keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, norm_prod)},
         )
         return node
 
@@ -284,8 +286,9 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             raise ValueError(f"unknown keyframe_id for fusion: {keyframe_id!r}")
         local_arr = np.asarray(_finite_xyz(local_xyz, "local_xyz"), dtype=np.float64)
         world_new = (kf_pose @ np.array([local_arr[0], local_arr[1], local_arr[2], 1.0]))[:3]
-        unverified_set = {str(p).strip() for p in unverified_producers if str(p).strip()}
-        new_verified = str(producer) not in unverified_set
+        new_prod = normalize_producer(producer)
+        unverified_set = {normalize_producer(p) for p in unverified_producers if str(p or "").strip()}
+        new_verified = new_prod not in unverified_set
 
         best_match: ObjectNode | None = None
         best_dist = float("inf")
@@ -359,8 +362,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             )
 
         n_prev = max(1, int(meta.observation_count))
-        old_prod = str(meta.producer).strip()
-        new_prod = str(producer).strip()
+        old_prod = normalize_producer(meta.producer)
         old_verified = old_prod not in unverified_set
         old_is_sensor = old_prod not in _NON_SENSOR_PRODUCERS
         new_is_non_sensor = new_prod in _NON_SENSOR_PRODUCERS
@@ -397,7 +399,7 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             if new_verified:
                 existing_ver = meta.keyframe_verified_obs.get(keyframe_id)
                 existing_prod = (
-                    str(existing_ver[2]).strip()
+                    normalize_producer(existing_ver[2])
                     if (existing_ver is not None and len(existing_ver) >= 3)
                     else ""
                 )
@@ -816,8 +818,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 for kid, item in list(meta.keyframe_verified_obs.items()):
                     klbl = item[0]
                     kprod = (
-                        (str(item[2]).strip() or "unknown")
-                        if (len(item) >= 3 and item[2] is not None)
+                        normalize_producer(item[2])
+                        if len(item) >= 3
                         else "unknown"
                     )
                     if kid in meta.keyframe_local_obs and kid in self.graph.keyframe_poses:

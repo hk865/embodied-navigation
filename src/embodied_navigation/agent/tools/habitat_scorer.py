@@ -18,6 +18,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from embodied_navigation.agent.tools.observation_views import (
+    detect_ingest_parity_violation,
     record_requires_strict_ingest_parity,
     validate_ingest_parity_record,
 )
@@ -161,10 +162,12 @@ def _classify_failure_bucket(
     trace_audit: Mapping[str, Any] | None,
     force_crashed: bool = False,
 ) -> str:
-    if not valid_gt or skipped_reason:
+    if not valid_gt:
         return skipped_reason or "no_reachable_gt"
     if force_crashed:
         return "crashed"
+    if skipped_reason:
+        return skipped_reason
     term = str(termination_reason or "").strip().lower()
     st = str(scene_status or "ok").strip().lower()
     if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
@@ -644,22 +647,17 @@ def replay_run_directory(
                     raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
             if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
                 if any(
-                    arm_sig.get(k) is not None and run_cfg.get(k) != arm_sig.get(k)
-                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
+                    v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
+                    for k, v in arm_sig.items()
                 ):
                     report_arm_mismatch_by_path.add(relative)
-            strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+            parity_err = detect_ingest_parity_violation(
                 rep,
                 run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
                 arm_signature=(arm_sig if isinstance(arm_sig, Mapping) else None),
-            )
-            raw_err = str(rep.get("error") or "")
-            parity_err = raw_err if raw_err.startswith("ingest_parity_violation:") else ""
-            if strict_tel:
-                ok_parity, p_reason = validate_ingest_parity_record(rep, ingest_views=exp_ingest)
-                if not ok_parity:
-                    scene_status = "crashed"
-                    parity_err = f"ingest_parity_violation:{p_reason}"
+            ) or ""
+            if parity_err:
+                scene_status = "crashed"
             report_ep_sha_by_path[relative] = (
                 str(run_cfg.get("episode_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )

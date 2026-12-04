@@ -227,8 +227,12 @@ class _TrackingVisionClient:
         lbl = label_by_color[color]
         if prompts and lbl not in [p.lower() for p in prompts]:
             return []
-        mask = np.zeros((64, 64), dtype=bool)
-        mask[26:38, 26:38] = True
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        mask = np.zeros((h, w), dtype=bool)
+        r0, r1 = min(h, 26), min(h, 38)
+        c0, c1 = min(w, 26), min(w, 38)
+        if r1 > r0 and c1 > c0:
+            mask[r0:r1, c0:c1] = True
         return [
             VisionDetection(
                 label=lbl,
@@ -3062,7 +3066,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                     valid_pixels=int(m_nod.sum()), backend="sam3", mask=m_nod,
                 )
             ]
-            # 机器人后退并转身 90 度，同时清空实时 depth_sensor：依然通过冻结深度测出 >3.5m 与新方位角并拒停
+            # 机器人后退并分别左转 +90° 与右转 -90°，同时清空实时 depth_sensor：依然通过冻结深度测出 >3.5m 与有符号世界航向并拒停
             sim_nod.agents[0].pos_hab = (0.0, 0.0, 3.0)
             sim_nod.agents[0].yaw_hab_rad = math.pi / 2.0
             sim_nod.obs.pop("depth_sensor", None)
@@ -3070,11 +3074,29 @@ class TestB1B3B4Integration(unittest.TestCase):
                 daemon=d_nod, target_category="chair", stop_radius_m=8.0,
                 max_surface_distance_m=1.5, min_forward_clearance_m=0.0, pre_stop_sensor_gate=False,
             )
-            res_nod = ver_nod(ToolCall("f_n", "finish_task", {"target": "chair"}))
+            nod_headings: list[float] = []
+            orig_nod_swept = d_nod.occ_grid.swept_clearance
+
+            def _cap_nod_swept(pos, hdg_rad, *a, **kw):
+                nod_headings.append(float(hdg_rad))
+                return orig_nod_swept(pos, hdg_rad, *a, **kw)
+
+            with patch.object(d_nod.occ_grid, "swept_clearance", side_effect=_cap_nod_swept):
+                res_nod = ver_nod(ToolCall("f_n", "finish_task", {"target": "chair"}))
+                sim_nod.agents[0].yaw_hab_rad = -math.pi / 2.0
+                res_nod_neg = ver_nod(ToolCall("f_n_neg", "finish_task", {"target": "chair"}))
             self.assertFalse(res_nod.allowed)
             self.assertEqual(res_nod.reason, "target_surface_too_far")
-            # 转向 90° 后不再沿用旧 bearing_deg=0.0
-            self.assertGreater(abs(float(res_nod.metadata["bearing_deg"])), 45.0)
+            self.assertFalse(res_nod_neg.allowed)
+            self.assertEqual(res_nod_neg.reason, "target_surface_too_far")
+            # 冻结分支转向 +90° / -90° 后方位角符号相反且不再沿用旧 bearing_deg=0.0
+            self.assertLess(float(res_nod.metadata["bearing_deg"]), -45.0)
+            self.assertGreater(float(res_nod_neg.metadata["bearing_deg"]), 45.0)
+            self.assertEqual(len(nod_headings), 2)
+            # 两次旋转相反方向后目标世界视线仍指向 -Z_hab（即 Memory +Y，90°）；符号变换若出错会偏到 ±180°/0°
+            self.assertAlmostEqual(math.degrees(nod_headings[0]), 90.0, delta=15.0)
+            self.assertAlmostEqual(math.degrees(nod_headings[1]), 90.0, delta=15.0)
+            sim_nod.agents[0].yaw_hab_rad = math.pi / 2.0
 
             # 全 NaN 实时深度且当前帧与实时一致时必须拒停（unmeasurable_surface_distance_for_gate），不得跳过门控放行
             sim_nod.agents[0].pos_hab = (0.0, 0.0, 0.0)
@@ -3136,37 +3158,60 @@ class TestB1B3B4Integration(unittest.TestCase):
             qw_props = tools["query_world"].parameters["properties"]
             self.assertEqual(qw_props["as_of_ns"], {"type": "integer", "minimum": 0})
             self.assertEqual(qw_props["pose_revision"], {"type": "integer", "minimum": 0})
+
+            # 空账本首查 pose_revision=0 锁定截止时间 0，随后摄入新帧也绝不漂移
+            q_empty_rev0 = daemon.query_world_memory("chair", pose_revision=0)
+            self.assertEqual(q_empty_rev0["as_of_ns"], 0)
+            self.assertEqual(q_empty_rev0["top_objects"], [])
+
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
             kf1 = daemon.current_kf_id
             assert kf1 is not None
             t1 = daemon._last_ledger_ts_ns
-            # rev=0 在尚未发布 rev=1 前也必须固定在 t1，不随后续新增帧漂移
-            q_rev0_before = daemon.query_world_memory("chair", pose_revision=0)
-            prefix_rev0_before = daemon.causal_prefix_query(pose_revision=0)
+            self.assertEqual(daemon.query_world_memory("chair", pose_revision=0), q_empty_rev0)
+
+            # 另一台 daemon：先摄入帧并发布 pose_revision=1（此前从未查过 rev=0），再查 rev=0 不得抛 UnboundLocalError
+            d_pub_first = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d_pub_first",
+                vision_client=_TrackingVisionClient(),
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d_pub_first.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
+            t_pf0 = d_pub_first._last_ledger_ts_ns
+            sid_pf = next(iter(d_pub_first._submap_poses_world))
+            d_pub_first.reproject_pose_revision({sid_pf: _se3_zup((1.0, 0.0, 0.0), 0.0)}, pose_revision=1)
+            q_pf0 = d_pub_first.query_world_memory("chair", pose_revision=0)
+            self.assertLessEqual(int(q_pf0["as_of_ns"]), t_pf0)
+            self.assertEqual(q_pf0["pose_revision"], 0)
+
+            # 非连续修订跳号与未来 as_of_ns 均必须拒绝
+            with self.assertRaises(ValueError):
+                daemon.query_world_memory("chair", as_of_ns=t1 + 999_000)
 
             sim.agents[0].pos_hab = (0.0, 0.0, -4.0)
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
             kf2 = daemon.current_kf_id
             assert kf2 is not None
-            q_rev0_after = daemon.query_world_memory("chair", pose_revision=0)
-            prefix_rev0_after = daemon.causal_prefix_query(pose_revision=0)
-            self.assertEqual(q_rev0_before["as_of_ns"], t1)
-            self.assertEqual(q_rev0_after, q_rev0_before)
-            self.assertEqual(prefix_rev0_after, prefix_rev0_before)
 
-            # 未发布 pose_revision 在三个公开入口与 handle_query_world 中均必须被拒绝
-            for bad_rev in (-1, 5):
+            # 未发布 pose_revision 与类型欺骗在三个公开入口均必须被拒绝
+            for bad_rev in (-1, 5, True, 0.5, "1"):
                 with self.assertRaises(ValueError):
-                    daemon.query_world_memory("chair", pose_revision=bad_rev)
+                    daemon.query_world_memory("chair", pose_revision=bad_rev)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
-                    daemon.causal_prefix_query(pose_revision=bad_rev)
+                    daemon.causal_prefix_query(pose_revision=bad_rev)  # type: ignore[arg-type]
                 with self.assertRaises(ValueError):
-                    daemon.deferred_scan_keyframes("chair", [{"keyframe_id": kf1}], pose_revision=bad_rev)
+                    daemon.deferred_scan_keyframes("chair", [{"keyframe_id": kf1}], pose_revision=bad_rev)  # type: ignore[arg-type]
+            for bad_ns in (-1, True, 0.5, "1"):
+                with self.assertRaises(ValueError):
+                    daemon.query_world_memory("chair", as_of_ns=bad_ns)  # type: ignore[arg-type]
 
-            # 非法参数类型（bool / float / 负数字符串）必须被 handle_query_world 拒绝且不触碰实时 agent_pose
+            # 非法参数类型（含显式 None、"1"、bool、float）必须被 handle_query_world 拒绝且不触碰实时 agent_pose
+            active_tgt_holder = ["chair"]
             ctx = _ToolContext(
                 daemon=daemon,
-                active_target_getter=lambda: "chair",
+                active_target_getter=lambda: active_tgt_holder[0],
                 step_goal_fn=lambda g: {"status": "completed"},
                 step_primitives_fn=lambda a, c: {"status": "completed"},
                 step_stairs_fn=None,
@@ -3181,15 +3226,18 @@ class TestB1B3B4Integration(unittest.TestCase):
                 frame_store=ObservationFrameStore(),
             )
             with patch.object(daemon, "agent_pose", side_effect=AssertionError("must not read live pose")):
-                for bad_arg in (True, 1.5, "-2", "abc"):
+                for bad_arg in (None, True, 1.5, "-2", "1", "abc"):
                     res_bad_ns = handle_query_world(ctx, ToolCall("qbad1", "query_world", {"query": "chair", "as_of_ns": bad_arg}))
                     self.assertTrue(res_bad_ns.is_error)
                     res_bad_rev = handle_query_world(ctx, ToolCall("qbad2", "query_world", {"query": "chair", "pose_revision": bad_arg}))
                     self.assertTrue(res_bad_rev.is_error)
                 res_unpub = handle_query_world(ctx, ToolCall("qunpub", "query_world", {"query": "chair", "pose_revision": 9}))
                 self.assertTrue(res_unpub.is_error)
+                t_latest = int(daemon._last_ledger_ts_ns)
+                res_future = handle_query_world(ctx, ToolCall("qfut", "query_world", {"query": "chair", "as_of_ns": t_latest + 999_000_000}))
+                self.assertTrue(res_future.is_error)
 
-            # 显式前缀调用即使传 include_floorplan/include_local_map 也绝不调用实时位姿、文本编码、区域摘要或渲染地图
+            # 显式前缀调用即使传 include_floorplan/include_local_map 且切换实时目标也绝不改变历史结果或 map_digest
             with (
                 patch.object(daemon, "agent_pose", side_effect=AssertionError("live pose leak")),
                 patch.object(vis, "embed_text", side_effect=AssertionError("live embed_text leak")),
@@ -3211,14 +3259,20 @@ class TestB1B3B4Integration(unittest.TestCase):
                         },
                     ),
                 )
+                active_tgt_holder[0] = "bed"
+                pref_tool_switched = handle_query_world(
+                    ctx,
+                    ToolCall("qpref2", "query_world", {"query": "chair", "as_of_ns": t1}),
+                )
             self.assertFalse(pref_tool.is_error)
+            self.assertEqual(pref_tool.payload, pref_tool_switched.payload)
             self.assertEqual(pref_tool.payload["matched_regions"], [])
             self.assertEqual(pref_tool.payload["global_regions"], [])
             self.assertEqual(pref_tool.payload["candidates"], [])
             self.assertEqual(pref_tool.images, ())
 
-            # 2D-before-3D 与历史并列消歧：损坏冻结深度 PNG 时仍保留 2D DeferredScanDiscovery 且不建假 3D 链接；
-            # 当 kf3 与 instances 同分同时间戳并列时，历史回放优先返回含 box_px/query 的 deferred_discoveries
+            # 2D-before-3D 与公开 handle_query_world 回放：kf3 位于 top-2 且冻结深度 PNG 损坏时，
+            # 仍保留纯 2D DeferredScanDiscovery、handle_query_world(as_of_ns=...) 不崩溃，且高分实例不压过带 box_px 发现
             sim.agents[0].pos_hab = (0.0, 0.0, -8.0)
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="toaster")
             kf3 = daemon.current_kf_id
@@ -3233,8 +3287,8 @@ class TestB1B3B4Integration(unittest.TestCase):
             daemon.vision_client = vis_toaster
             hits_2d, _ = daemon.deferred_scan_keyframes(
                 "toaster",
-                [{"keyframe_id": kf1}, {"keyframe_id": kf2}, {"keyframe_id": kf3}],
-                max_kfs=3,
+                [{"keyframe_id": kf3}, {"keyframe_id": kf1}, {"keyframe_id": kf2}],
+                max_kfs=2,
             )
             self.assertTrue(any(h["keyframe_id"] == kf3 and h["label"] == "toaster" for h in hits_2d))
             hit_kf3 = next(h for h in hits_2d if h["keyframe_id"] == kf3)
@@ -3242,7 +3296,15 @@ class TestB1B3B4Integration(unittest.TestCase):
             disc_kf3 = [d for d in daemon.causal_ledger._deferred_discoveries.values() if d.observation_id == kf3]
             self.assertEqual(len(disc_kf3), 1)
             self.assertIsNone(disc_kf3[0].verified_instance_id)
-            # 在同 learned_ns 下追加同分 InstanceObservationLink 测试并列优先级
+            # 经公开 handle_query_world(as_of_ns=...) 回放坏深度帧，HybridSceneStore 重建不得崩溃
+            with patch.object(daemon, "query_world_memory", wraps=daemon.query_world_memory):
+                hq_2d = handle_query_world(
+                    ctx,
+                    ToolCall("q_2d", "query_world", {"query": "toaster", "as_of_ns": disc_kf3[0].learned_ns}),
+                )
+            self.assertFalse(hq_2d.is_error)
+
+            # 在同 learned_ns 下追加更高分 (0.95 > 0.88) InstanceObservationLink 测试：必须仍优先返回带 box_px/query 的发现
             daemon.causal_ledger.attach_instance_observation(
                 InstanceObservationLink(
                     link_id="link_tie_001",
@@ -3254,7 +3316,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                     local_center_xyz=(1.5, 0.0, 0.0),
                     local_extent_xyz=(0.3, 0.3, 0.3),
                     label="toaster",
-                    confidence=0.88,
+                    confidence=0.95,
                     feature_model_ver="v1",
                     appearance_key=None,
                     action_epoch=0,
@@ -3429,6 +3491,39 @@ class TestB1B3B4Integration(unittest.TestCase):
             rep_tamper = replay_run_directory(bench_dir)
             self.assertTrue(rep_tamper["denominator_reconciliation"]["reports_corrupt"])
 
+            # 恢复 report 原样后仅篡改 strict_ingest_parity 为 int 1 (True == 1 陷阱) -> 必须标记为 corrupt；
+            # 即便重算 fingerprint_sha256，resume=True 仍必须拒绝复用并重跑，且 replay_run_directory 标为 stale
+            ep_file.write_text(orig_bytes, encoding="utf-8")
+            doc_bool_int = json.loads(orig_bytes)
+            doc_bool_int["run_config"]["strict_ingest_parity"] = 1
+            ep_file.write_text(json.dumps(doc_bool_int), encoding="utf-8")
+            rep_bool_int = replay_run_directory(bench_dir)
+            self.assertTrue(rep_bool_int["denominator_reconciliation"]["reports_corrupt"])
+
+            import hashlib as _hashlib
+
+            cfg_rehash = {k: v for k, v in doc_bool_int["run_config"].items() if k != "fingerprint_sha256"}
+            doc_bool_int["run_config"]["fingerprint_sha256"] = _hashlib.sha256(
+                json.dumps(cfg_rehash, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            ep_file.write_text(json.dumps(doc_bool_int), encoding="utf-8")
+            rep_bool_int_stale = replay_run_directory(bench_dir)
+            self.assertEqual(rep_bool_int_stale["denominator_reconciliation"]["subtask_receipts"][0]["status"], "stale")
+            sum3 = official.run_official_benchmark(
+                [ep],
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root,
+                output_dir=bench_dir,
+                chat_client=_ParityChatClient(),
+                benchmark="objectnav_v2",
+                ingest_views="surround4",
+                resume=True,
+                sim_factory_override=lambda _scene_path: (lambda: _SimWrap()),
+                runner_factory_override=lambda **kw: _ParityRunner(**kw),
+            )
+            self.assertEqual(attempt[0], 3)
+            self.assertEqual(sum3["episodes_completed_ok"], 1)
+
             # 恢复 report 原样后仅篡改 manifest.arm_signature -> reconciliation 标为 stale
             ep_file.write_text(orig_bytes, encoding="utf-8")
             man_path = bench_dir / "manifest.json"
@@ -3438,9 +3533,91 @@ class TestB1B3B4Integration(unittest.TestCase):
             rep_arm_stale = replay_run_directory(bench_dir)
             self.assertEqual(rep_arm_stale["denominator_reconciliation"]["subtask_receipts"][0]["status"], "stale")
 
-            # 跨子图 memory_carryover=False 时 preserve_ingest_telemetry=True 不得丢失前序子图视角的入库遥测
-            daemon.reset_world(keep_memory=False, preserve_ingest_telemetry=True)
+            # 多子图违规整集清零与普通崩溃阳性对照（含 skipped_reason="unreachable_from_start" 与 task_finished 共存）
+            off_mix_dir = root / "off_mix"
+            (off_mix_dir / "episodes" / "00800" / "ep_viol").mkdir(parents=True)
+            (off_mix_dir / "episodes" / "00855" / "ep_crash_pos").mkdir(parents=True)
+            (off_mix_dir / "episodes" / "00800" / "ep_viol" / "habitat_eval_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "benchmark": "objectnav_v2",
+                        "scene_id": "00800-a",
+                        "episode_id": "ep_viol",
+                        "error": "ingest_parity_violation:missing_right",
+                        "subtasks": [
+                            {"subtask_id": "s1", "valid_gt": True, "skipped_reason": "unreachable_from_start", "sr": 0.0},
+                            {"subtask_id": "s2", "valid_gt": True, "termination_reason": "task_finished", "sr": 1.0, "osr": 1.0, "spl": 0.9},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (off_mix_dir / "episodes" / "00855" / "ep_crash_pos" / "habitat_eval_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "benchmark": "objectnav_v2",
+                        "scene_id": "00855-b",
+                        "episode_id": "ep_crash_pos",
+                        "error": "RuntimeError: EGL_BAD_ALLOC",
+                        "subtasks": [
+                            {
+                                "subtask_id": "s1",
+                                "valid_gt": True,
+                                "termination_reason": "verified_object_proximity",
+                                "sr": 1.0,
+                                "first_stop_sr": 1.0,
+                                "osr": 1.0,
+                                "spl": 0.8,
+                                "optimal_geodesic_m": 2.0,
+                                "traveled_m": 2.5,
+                                "end_gt_geo_m": 0.2,
+                                "end_gt_euc_m": 0.5,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_mix = replay_run_directory(off_mix_dir)
+            viol_overall = rep_mix["splits"]["dev_5scenes"]["overall"]
+            viol_cols = viol_overall["columns"]["vp_geo_0_25m"]
+            self.assertEqual(viol_overall["n_total"], 2)
+            self.assertEqual(viol_overall["n_crashed"], 2)
+            self.assertEqual(viol_overall["n_included"], 0)
+            self.assertEqual(viol_cols["sr_hits"], 0)
+            self.assertEqual(viol_cols["osr_hits"], 0)
+            self.assertEqual(viol_cols["spl_sum"], 0.0)
+            pos_overall = rep_mix["splits"]["unseen"]["overall"]
+            pos_cols = pos_overall["columns"]["vp_geo_0_25m"]
+            self.assertEqual(pos_overall["n_included"], 1)
+            self.assertEqual(pos_cols["sr_hits"], 1)
+
+            # run_contrastive_vision 在损坏冻结 PNG 且缺实时 RGB 时，不得改写 active_target / _vision_request / step_seq
+            d_cv = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d_cv",
+                vision_client=_TrackingVisionClient(),
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d_cv.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            Path(d_cv.current_depth_path).write_bytes(b"corrupt")  # type: ignore[arg-type]
+            d_cv.sim.obs.pop("color_sensor", None)
+            req_b4 = d_cv._vision_request
+            seq_b4 = d_cv.memory._next_step_seq
+            d_cv.run_contrastive_vision(["table"], active_target="table")
+            self.assertEqual(d_cv._active_target, "chair")
+            self.assertEqual(d_cv._vision_request, req_b4)
+            self.assertEqual(d_cv.memory._next_step_seq, seq_b4)
+
+            # 跨子图 memory_carryover=False 时 preserve_ingest_telemetry=True 清理占据图与运动索引且保留视角遥测
+            daemon.motion_index.append(daemon.motion_index[-1] if daemon.motion_index else (0, [0.0, 0.0, 0.0], 0.0))  # type: ignore[arg-type]
+            daemon.reset_world(keep_memory=False, keep_occupancy=False, preserve_ingest_telemetry=True)
             self.assertEqual(daemon.observed_ingest_view_names, {"front", "right", "back", "left"})
+            self.assertEqual(daemon.occ_grid._grids, {})
+            self.assertEqual(daemon.motion_index, [])
             daemon.reset_world(keep_memory=False)
             self.assertEqual(daemon.observed_ingest_view_names, set())
 
@@ -3529,7 +3706,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             self.assertIsNotNone(vox_snap)
             self.assertEqual((node_snap.ts_ns, node_snap.pose_revision), (25, 1))  # type: ignore[union-attr]
             self.assertEqual((vox_snap.learned_ns, vox_snap.pose_revision), (25, 1))  # type: ignore[union-attr]
-            # 先验证撤销 lk_pos 后次级归属不再复活
+            # 同版本 (instance_version=1) 有效负观测撤销（in_fov=True, occluded=False, within_range=True），并在异地 kf_C 复现
             ledger.attach_instance_observation(
                 InstanceObservationLink(
                     link_id="lk_close",
@@ -3545,8 +3722,11 @@ class TestB1B3B4Integration(unittest.TestCase):
                     feature_model_ver="m1",
                     appearance_key=None,
                     action_epoch=0,
-                    instance_version=2,
+                    instance_version=1,
                     existence_status="observed_empty_at_old_pose",
+                    in_fov=True,
+                    occluded=False,
+                    within_range=True,
                 )
             )
             # 换端楼梯 stair_ab 从 [kf_A, kf_B] 改到 [kf_A, kf_C]（均为 rev=0 观测），仅 sm_B 升级到 (rev=2, ts=30)
@@ -3564,19 +3744,58 @@ class TestB1B3B4Integration(unittest.TestCase):
             ]
             hybrid.attach_scene_graph_skeleton(g_skel)
             ret.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=30, as_of_ns=30, pose_revision=2)
-            # 已撤销的正向 link 不会在再次同步时被重新挂到 floor_2 下，也不会在叶子结果中出现
+            # 已撤销的正向 link 不会在再次同步时被重新挂到 floor_2 下，且同版本于 kf_C 复现后旧 floor_1 仍不复活
             prune_f2 = ret.tree.prune_candidates("chair", floor_hints=["floor_2"])
             self.assertNotIn("inst:chair_x", prune_f2.leaf_ids)
             self.assertNotIn(("floor:floor_2", "inst:chair_x"), ret.tree._links)
-            # 换端后的楼梯边本身及网关必须保持非过期且图上可直达 floor:floor_2
+            # 换端后的楼梯边本身及网关必须保持非过期且从 obs:kf_A 到 obs:kf_C 图遍历实际可达
             swapped_edge = ret.graph._edge_at("topo_skel:stair_stair_ab", 30, 2)
             self.assertIsNotNone(swapped_edge)
             self.assertEqual((swapped_edge.src_id, swapped_edge.dst_id), ("floor:floor_0", "floor:floor_2"))  # type: ignore[union-attr]
             gw_new = ret.graph._edge_at("gateway:stair_stair_ab:kf_C:floor:floor_2", 30, 2)
             self.assertIsNotNone(gw_new)
+            bfs_q = ["obs:kf_A"]
+            bfs_seen = {"obs:kf_A"}
+            while bfs_q:
+                cur_n = bfs_q.pop(0)
+                for e in ret.graph.outgoing_edges(cur_n, as_of_ns=30, pose_revision=2):
+                    if e.dst_id not in bfs_seen:
+                        bfs_seen.add(e.dst_id)
+                        bfs_q.append(e.dst_id)
+            self.assertIn("obs:kf_C", bfs_seen)
+            diff_hits = ret.graph.diffuse({"obs:kf_A": 1.0}, max_hops=6, as_of_ns=30, max_pose_revision=2)
+            self.assertIn("obs:kf_C", diff_hits)
 
-            # 2) HabitatWorldDaemon 隔离历史前缀回放必须保留前缀阶段已同步门洞/楼梯而不泄漏未来修改
+            # 异地 kf_C 复现（instance_version=2）+ 先梯后实例补挂次级连接
+            ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lk_reappear",
+                    instance_id="chair_x",
+                    observation_id="kf_C",
+                    frame_id="kf_C",
+                    timestamp_ns=18,
+                    learned_ns=32,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.4),
+                    label="chair",
+                    confidence=0.9,
+                    feature_model_ver="m1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=2,
+                    existence_status="observed",
+                )
+            )
+            ret.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=30, as_of_ns=35, pose_revision=2)
+            self.assertIn(("floor:floor_2", "inst:chair_x"), ret.tree._links)
+            self.assertIn("inst:chair_x", ret.tree.prune_candidates("chair", floor_hints=["floor_2"]).leaf_ids)
+
+            # 2) HabitatWorldDaemon 隔离历史前缀保留前缀阶段楼梯，同账本时间改图后旧前缀不漂移，且缺/歧义 geom:* 修正拒止
             sim = _SurroundDummySim(use_sensor_states=True)
+            sim.obs["color_sensor"] = np.full((256, 256, 3), 120, dtype=np.uint8)
+            d_256 = np.full((256, 256), 2.5, dtype=np.float32)
+            d_256[96:176, 96:176] = 1.4
+            sim.obs["depth_sensor"] = d_256
             vis = _TrackingVisionClient()
             daemon = HabitatWorldDaemon(
                 sim=sim,
@@ -3603,32 +3822,111 @@ class TestB1B3B4Integration(unittest.TestCase):
             )
             daemon.sync_tree_graph_retriever()
             t_snap = int(daemon._last_ledger_ts_ns)
+            # 在无新观测情况下修改楼梯后同步：旧 t_snap 前缀仍保留 stair_iso 而新实时同步反映 stair_v2
+            daemon.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="stair_v2",
+                    from_floor="floor_0",
+                    to_floor="floor_3",
+                    keyframe_ids=[kf1, kf2],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[3.0, 0.0, 4.0],
+                )
+            ]
+            daemon.sync_tree_graph_retriever()
+            self.assertGreater(int(daemon._last_ledger_ts_ns), t_snap)
+            iso_old, _ = daemon._build_isolated_prefix_retriever(t_snap, 0)
+            self.assertIsNotNone(iso_old.graph._edge_at("topo_skel:stair_stair_iso", t_snap, 0))
+            self.assertNotIn("topo_skel:stair_stair_v2", iso_old.graph._edge_history)
+            self.assertFalse(
+                any(
+                    e.edge_id == "topo_skel:stair_stair_v2"
+                    for e in iso_old.graph.outgoing_edges("floor:floor_0", as_of_ns=t_snap, pose_revision=0)
+                )
+            )
+            iso_new, _ = daemon._build_isolated_prefix_retriever(int(daemon._last_ledger_ts_ns), 0)
+            self.assertIsNotNone(iso_new.graph._edge_at("topo_skel:stair_stair_v2", int(daemon._last_ledger_ts_ns), 0))
+
             sid = next(iter(daemon._submap_poses_world))
-            daemon.memory.graph.stairs.clear()
-            daemon.reproject_pose_revision({sid: _se3_zup((1.0, 0.0, 0.0), 0.0)}, pose_revision=1)
-            iso_ret, _ = daemon._build_isolated_prefix_retriever(t_snap, 0)
-            self.assertIsNotNone(iso_ret.graph._edge_at("topo_skel:stair_stair_iso", t_snap, 0))
+            with self.assertRaises(ValueError):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                    pose_revision=1,
+                    non_rigid_local_updates={"geom:nonexistent_cluster": (sid, [1.0, 0.0, 0.0])},
+                )
+
+            # 模糊二选一与多对一碰撞检测：同一描述符匹配两个集群（ambiguous）及两个源键坍缩到同一集群（many-to-one）均拒止
+            from dataclasses import replace as _dc_replace
+
+            assert daemon.hybrid_store is not None and daemon.tree_retriever is not None
+            self.assertTrue(daemon.hybrid_store.objects or daemon.hybrid_store.planar_patches)
+            use_obj = bool(daemon.hybrid_store.objects)
+            pool = daemon.hybrid_store.objects if use_obj else daemon.hybrid_store.planar_patches
+            orig_rec = pool[0]
+            orig_raw_id = orig_rec.object_id if use_obj else orig_rec.plane_id  # type: ignore[union-attr]
+            dup_raw_id = f"{orig_raw_id}_dup"
+            dup_kw = {"object_id": dup_raw_id} if use_obj else {"plane_id": dup_raw_id}
+            dup_rec = _dc_replace(
+                orig_rec,
+                center_anchor_xyz=(
+                    float(orig_rec.center_anchor_xyz[0]) + 0.1,
+                    float(orig_rec.center_anchor_xyz[1]),
+                    float(orig_rec.center_anchor_xyz[2]),
+                ),
+                **dup_kw,
+            )
+            pool.append(dup_rec)  # type: ignore[arg-type]
+            daemon.tree_retriever.sync_from_sources(
+                daemon.causal_ledger,
+                hybrid_store=daemon.hybrid_store,
+                hybrid_published_ns=daemon.hybrid_store.published_ns,
+                as_of_ns=int(daemon._last_ledger_ts_ns),
+                pose_revision=0,
+            )
+            # 1) 不重聚（_hybrid_dirty=False）时存在两个候选，匹配数量 len(matches)==2 -> ambiguous ValueError
+            daemon._hybrid_dirty = False
+            with self.assertRaises(ValueError):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                    pose_revision=1,
+                    non_rigid_local_updates={f"geom:{orig_raw_id}": (sid, [1.0, 0.0, 0.0])},
+                )
+            # 2) 重聚（_hybrid_dirty=True）后合并回单个集群时，传入两个相邻键 -> many-to-one collision ValueError
+            daemon._hybrid_dirty = True
+            with self.assertRaises(ValueError):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                    pose_revision=1,
+                    non_rigid_local_updates={
+                        f"geom:{orig_raw_id}": (sid, [1.0, 0.0, 0.0]),
+                        f"geom:{dup_raw_id}": (sid, [1.2, 0.0, 0.0]),
+                    },
+                )
 
     def test_stop_gate_camera_yaw_offset_fov_bounds_none_producer_and_observe_landmark_rgbd(self) -> None:
         """验证严格 STOP 门控全边界、相机偏航外参对 swept_clearance 对齐、45° 视场角精确边界及 None producer 序列化。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # 1) ObjectEvidenceMeta to_dict/from_dict 保留 (label, xyz, None) 为 "unknown" 且拒停
+            # 1) 公开写入口 add_or_fuse_object_with_status/add_object(producer=None/"None") 归一化为 "unknown" 且完整 to_dict 往返一致
             mem = HierarchicalMemoryStore(KeyframeSceneGraph(), default_stop_radius_m=2.0)
             mem.graph.add_keyframe("kf_1", _se3_zup((0.0, 0.0, 0.0), 0.0))
-            node, _ = mem.add_or_fuse_object_with_status(
-                label="chair", keyframe_id="kf_1", local_xyz=[0.5, 0.0, 0.0], producer="opencode_vlm"
+            node, st_none = mem.add_or_fuse_object_with_status(
+                label="chair", keyframe_id="kf_1", local_xyz=[0.5, 0.0, 0.0], producer=None  # type: ignore[arg-type]
             )
-            mem._object_meta[node.object_id].keyframe_verified_obs["kf_1"] = ("chair", (0.5, 0.0, 0.0), None)  # type: ignore[assignment]
-            ser = mem._object_meta[node.object_id].to_dict()
-            self.assertEqual(ser["keyframe_verified_obs"]["kf_1"]["producer"], "unknown")
-            mem_rt = HierarchicalMemoryStore.from_dict(mem.to_dict())
+            self.assertEqual(st_none, "created")
+            self.assertEqual(node.producer, "unknown")
+            self.assertEqual(mem._object_meta[node.object_id].producer, "unknown")
+            node_str_none = mem.add_object("obj_sn", "lamp", "kf_1", [0.4, 0.0, 0.0], producer="None")
+            self.assertEqual(node_str_none.producer, "unknown")
+            full_dict = mem.to_dict()
+            mem_rt = HierarchicalMemoryStore.from_dict(full_dict)
+            self.assertEqual(mem_rt.to_dict(), full_dict)
             ver_none_prod = mem_rt.verify_stop_claim(
                 [0.0, 0.0, 0.0],
                 target_label="chair",
                 stop_radius_m=2.0,
                 require_current_keyframe_id="kf_1",
-                excluded_producers=("unknown", "opencode_vlm"),
+                excluded_producers=(),
             )
             self.assertFalse(ver_none_prod.allowed)
 
@@ -3696,14 +3994,42 @@ class TestB1B3B4Integration(unittest.TestCase):
             # yaw_hab=0 对应 Z-up 机身航向 +90°，相机左偏 +30° 对应世界方向 +120°
             self.assertAlmostEqual(math.degrees(recorded_headings[0]), 120.0, delta=3.0)
 
-            # 4) 无当前检测（even with valid memory）、损坏冻结 PNG、以及 current_kf_id is None (vision_has_seg=False) 均必须严格拒停
+            # 4) 无当前检测、尺寸不符 mask/PNG、损坏冻结 PNG、以及 limit bypass 对缺帧/缺检测的不放行验证
+            # 尺寸不符分割 mask (32x32 vs 64x64 深度) 必须拒绝测量，绝不回退 box_xyxy
+            bad_mask_det = GroundedDetection(
+                det_id="bm", label="chair", score=0.95, box_xyxy=(28.0, 28.0, 36.0, 36.0),
+                local_xyz=(1.7, 1.0, 0.0), extent_xyz_m=(0.4, 0.4, 0.4),
+                surface_distance_m=2.0, planar_depth_m=2.0, bearing_deg=0.0,
+                valid_pixels=64, backend="sam3", mask=np.ones((32, 32), dtype=bool),
+            )
+            daemon.current_detections = [bad_mask_det]
+            res_bad_mask = verifier(ToolCall("s_bm", "finish_task", {"target": "chair"}))
+            self.assertFalse(res_bad_mask.allowed)
+            self.assertEqual(res_bad_mask.reason, "unmeasurable_surface_distance_for_gate")
+
             daemon.current_detections = []
             res_nodet = verifier(ToolCall("s_nd", "finish_task", {"target": "chair"}))
             self.assertFalse(res_nodet.allowed)
             self.assertEqual(res_nodet.reason, "missing_current_detection_for_surface_gate")
 
+            # stop_advances_subtask=True, pre_stop_sensor_gate=True, max_pre_stop_rejects=0 下仍不得放行缺检测或无帧 STOP
+            ver_strict_cap = ObjectNavFinishVerifier(
+                daemon=daemon, target_category="chair", stop_radius_m=5.0,
+                max_surface_distance_m=1.2, min_forward_clearance_m=0.0,
+                stop_advances_subtask=True, pre_stop_sensor_gate=True, max_pre_stop_rejects=0,
+            )
+            self.assertFalse(ver_strict_cap(ToolCall("s_cap_nd", "finish_task", {"target": "chair"})).allowed)
+
+            # 尺寸不符可解码 16-bit PNG (32x32 vs obs_meta 64x64) 必须拒绝
+            from embodied_navigation.localization_mapping.semantic_mapping import save_depth_16bit_png
+
             daemon.current_detections = [det_c]
             sim.obs.pop("depth_sensor", None)
+            save_depth_16bit_png(Path(daemon.current_depth_path), np.full((32, 32), 2.0, dtype=np.float32), scale_m_per_unit=0.001)  # type: ignore[arg-type]
+            res_wrong_dim_png = verifier(ToolCall("s_wd", "finish_task", {"target": "chair"}))
+            self.assertFalse(res_wrong_dim_png.allowed)
+            self.assertEqual(res_wrong_dim_png.reason, "corrupt_frozen_depth_for_surface_gate")
+
             Path(daemon.current_depth_path).write_bytes(b"bad_png")  # type: ignore[arg-type]
             res_bad_png = verifier(ToolCall("s_bp", "finish_task", {"target": "chair"}))
             self.assertFalse(res_bad_png.allowed)
@@ -3711,12 +4037,14 @@ class TestB1B3B4Integration(unittest.TestCase):
 
             daemon.current_kf_id = None
             daemon.vision_has_seg = False
+            self.assertFalse(ver_strict_cap(ToolCall("s_cap_nk", "finish_task", {"target": "chair"})).allowed)
             res_nokf = verifier(ToolCall("s_nk", "finish_task", {"target": "chair"}))
             self.assertFalse(res_nokf.allowed)
             self.assertEqual(res_nokf.reason, "missing_current_keyframe")
 
-            # 5) handle_observe_landmark 在位姿旋转且缺少实时 RGB 或畸形深度时必须拒绝，有匹配实时 RGB-D 时新建实时帧
+            # 5) handle_observe_landmark：pose_aligned=True 时移除实时 RGB 并换掉深度仍用该帧冻结深度；切帧时清理旧检测并写新账本帧
             sim2 = _SurroundDummySim(use_sensor_states=True)
+            sim2.obs["depth_sensor"] = np.full((64, 64), 2.0, dtype=np.float32)
             d_lm = HabitatWorldDaemon(
                 sim=sim2, output_dir=root / "d_lm", vision_client=None, memory_backend="tree_graph", ingest_views="front"
             )
@@ -3738,8 +4066,17 @@ class TestB1B3B4Integration(unittest.TestCase):
                 turn_step_val=30.0,
                 frame_store=ObservationFrameStore(),
             )
-            sim2.agents[0].yaw_hab_rad = math.pi / 2.0
+            # 同位姿移除实时 RGB 并篡改实时深度为 5.0 m -> 必须回读 kf_init 冻结深度 2.0 m（绝不把 5.0 m 写到 kf_init）
             saved_rgb = sim2.obs.pop("color_sensor")
+            sim2.obs["depth_sensor"] = np.full((64, 64), 5.0, dtype=np.float32)
+            r_reuse_frozen = handle_observe_landmark(lm_ctx, ToolCall("lm_rf", "observe_landmark", {"label": "stool", "bearing_deg": 0.0}))
+            self.assertTrue(r_reuse_frozen.payload["grounded"])
+            self.assertEqual(d_lm.current_kf_id, kf_init)
+            self.assertAlmostEqual(float(r_reuse_frozen.payload["planar_depth_m"]), 2.0, delta=0.1)
+
+            # 旋转后缺少实时 RGB 或畸形深度必须拒绝，补齐匹配实时 RGB-D 后新建账本帧并清理旧检测
+            d_lm.current_detections = [det_c]
+            sim2.agents[0].yaw_hab_rad = math.pi / 2.0
             r_no_rgb = handle_observe_landmark(lm_ctx, ToolCall("lm_no_rgb", "observe_landmark", {"label": "bench", "bearing_deg": 0.0}))
             self.assertFalse(r_no_rgb.payload["grounded"])
             self.assertEqual(d_lm.current_kf_id, kf_init)
@@ -3753,7 +4090,14 @@ class TestB1B3B4Integration(unittest.TestCase):
             sim2.obs["depth_sensor"] = np.full((64, 64), 2.0, dtype=np.float32)
             r_ok_lm = handle_observe_landmark(lm_ctx, ToolCall("lm_ok", "observe_landmark", {"label": "bench", "bearing_deg": 0.0}))
             self.assertTrue(r_ok_lm.payload["grounded"])
-            self.assertNotEqual(d_lm.current_kf_id, kf_init)
+            new_kf_id = d_lm.current_kf_id
+            self.assertIsNotNone(new_kf_id)
+            self.assertNotEqual(new_kf_id, kf_init)
+            self.assertEqual(d_lm.current_detections, [])
+            new_obs_lm = d_lm.causal_ledger.get_observation(new_kf_id or "")
+            self.assertIsNotNone(new_obs_lm)
+            self.assertEqual((new_obs_lm.metadata["height"], new_obs_lm.metadata["width"]), (64, 64))  # type: ignore[union-attr]
+            self.assertTrue(any(lk.observation_id == new_kf_id and lk.label == "bench" for lk in d_lm.causal_ledger._instance_links.values()))
 
 
 if __name__ == "__main__":
