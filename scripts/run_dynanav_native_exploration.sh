@@ -278,7 +278,9 @@ while True:
                     owned_active.add(child_pid)
                     frontier.append(child_pid)
         descendants = [pid for pid in owned_active if pid not in seeds]
-        targets = descendants if descendants else sorted(seeds)
+        parent_pids = {members[pid] for pid in owned_active if pid in members}
+        leaves = [pid for pid in descendants if pid not in parent_pids]
+        targets = sorted(leaves) if leaves else (sorted(descendants) if descendants else sorted(seeds))
 
     if not targets:
         clean_rounds += 1
@@ -384,24 +386,27 @@ cleanup() {
         [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue
         owned_child_running "$pid" && kill -KILL "$pid" 2>/dev/null || true
     done
-    if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then
-        kill -TERM "$BACKEND" 2>/dev/null || true
-        # 留足退出缓冲，确保监督子进程等待 node.py 完成在途回调排空、finalize() 全局平面 BA
-        # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
-        deadline=$((SECONDS + 90))
-        while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
+    if [[ -n "$BACKEND" ]]; then
         if owned_child_running "$BACKEND"; then
-            # 仅当监督进程仍为我方未收割子进程且 pidfd+/proc 二次核对通过时才强杀进程组。
-            if ! reap_pgid_processes "$BACKEND" owned "$RUN/map" "$$"; then
-                echo "Failed to reap timed-out backend PGID $BACKEND" >&2
-                if ((status == 0)); then status=1; fi
+            kill -TERM "$BACKEND" 2>/dev/null || true
+            # 留足退出缓冲，确保监督子进程等待 node.py 完成在途回调排空、finalize() 全局平面 BA
+            # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
+            deadline=$((SECONDS + 90))
+            while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
+            if owned_child_running "$BACKEND"; then
+                # 仅当监督进程仍为我方未收割子进程且 pidfd+/proc 二次核对通过时才强杀进程组。
+                if ! reap_pgid_processes "$BACKEND" owned "$RUN/map" "$$"; then
+                    echo "Failed to reap timed-out backend PGID $BACKEND" >&2
+                    if ((status == 0)); then status=1; fi
+                fi
             fi
         fi
-    elif [[ -n "$BACKEND" ]]; then
-        # 若监督进程已被外部 SIGKILL 提前打死，基于 PGID + cmdline("$RUN/map") 所有权校验清扫残留后端。
-        if ! reap_pgid_processes "$BACKEND" escaped "$RUN/map" "$$"; then
-            echo "Failed to reap escaped backend PGID $BACKEND" >&2
-            if ((status == 0)); then status=1; fi
+        if ! owned_child_running "$BACKEND"; then
+            # 若监督进程已于 cleanup() 前或宽限期内提前退出/被外部 SIGKILL，按 PGID + cmdline("$RUN/map") 兜底清扫。
+            if ! reap_pgid_processes "$BACKEND" escaped "$RUN/map" "$$"; then
+                echo "Failed to reap escaped backend PGID $BACKEND" >&2
+                if ((status == 0)); then status=1; fi
+            fi
         fi
     fi
     for pid in "${PIDS[@]}"; do

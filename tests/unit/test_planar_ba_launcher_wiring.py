@@ -886,7 +886,8 @@ elif args and args[0] == '-m':
             shutil.rmtree(proc_dir / "5004")
             for pid, text, cmd in (
                 (5010, f"5010 (node) S {sup_pid} {pgid} {pgid}\n", b"python3\0--save-map\0/tmp/run/map\0"),
-                (5011, f"5011 (worker) S 5010 {pgid} {pgid}\n", b"python3\0-c\0sleep\0"),
+                (5011, f"5011 (worker) S 5010 {pgid} {pgid}\n", b"python3\0-c\0worker\0"),
+                (5013, f"5013 (leaf) S 5011 {pgid} {pgid}\n", b"python3\0-c\0leaf\0"),
                 (5012, f"5012 (other) S 1 {pgid} {pgid}\n", b"bash\0unrelated\0"),
             ):
                 (proc_dir / str(pid)).mkdir()
@@ -908,7 +909,7 @@ elif args and args[0] == '-m':
                 mock.patch.object(pathlib.PosixPath, "read_text", autospec=True, side_effect=_fake_read_text),
             ):
                 exec(compile(reap_code, "PY_REAP_PGID", "exec"), {})
-            self.assertEqual(sent_kills, [5011, 5010])
+            self.assertEqual(sent_kills, [5013, 5011, 5010])
             self.assertEqual(sorted(opened_fds), sorted(closed_fds))
 
             # Owned mode: kills descendants first, then launcher-owned supervisor last.
@@ -1054,16 +1055,42 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             self.assertEqual(len(term_lines), 1, term_lines)
             self._assert_pid_not_running(int(child_pid_file.read_text(encoding="utf-8").strip()))
 
-        # 2. External SIGKILL on supervisor PID: backend had no fd 9, cleanup reaps backend+descendant, and next run locks fd 9.
-        with tempfile.TemporaryDirectory(prefix="launcher-sup-sigkill-") as directory:
-            root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
-            sup_pid_file = root / "sup_pid.txt"
-            pids_file = root / "backend_pids.log"
-            fd9_file = root / "fd9.txt"
-            (root / "python_transport.py").write_text(
-                f"""import os, pathlib, signal, subprocess, sys, time
+        # 2. External SIGKILL on supervisor PID (before cleanup and inside 90s grace window):
+        #    backend had no fd 9, cleanup reaps backend -> worker -> grandchild, and flock + next run re-acquire fd 9.
+        import fcntl, time
+
+        for kill_phase in ("before_cleanup", "grace_window"):
+            with (
+                self.subTest(kill_phase=kill_phase),
+                tempfile.TemporaryDirectory(prefix=f"launcher-sup-sigkill-{kill_phase}-") as directory,
+            ):
+                root = Path(directory)
+                launch_without_external_processes(directory, [])
+                shutil.rmtree(root / "run")
+                sup_pid_file = root / "sup_pid.txt"
+                pids_file = root / "backend_pids.log"
+                fd9_file = root / "fd9.txt"
+                grace_flag = root / "in_grace.flag"
+                worker_code = (
+                    "import os, pathlib, subprocess, sys, time; "
+                    f"pf = pathlib.Path({str(pids_file)!r}); "
+                    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                    "pf.open('a').write(f'{os.getpid()}\\n{gc.pid}\\n'); "
+                    "time.sleep(30)"
+                )
+                cap_hook = (
+                    "    os.kill(int(sup_pid_file.read_text().strip()), signal.SIGKILL)\n    time.sleep(0.35)\n"
+                    if kill_phase == "before_cleanup"
+                    else "    time.sleep(0.05)\n"
+                )
+                term_handler = (
+                    "    signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
+                    f"{str(grace_flag)!r}).write_text('1'))\n"
+                    if kill_phase == "grace_window"
+                    else ""
+                )
+                (root / "python_transport.py").write_text(
+                    f"""import os, pathlib, signal, subprocess, sys, time
 sup_pid_file = pathlib.Path({str(sup_pid_file)!r})
 pids_file = pathlib.Path({str(pids_file)!r})
 fd9_file = pathlib.Path({str(fd9_file)!r})
@@ -1080,14 +1107,15 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
     (run / 'interactive').mkdir(parents=True)
     time.sleep(0.25)
     deadline = time.monotonic() + 5.0
-    while (not sup_pid_file.is_file() or not pids_file.is_file()) and time.monotonic() < deadline:
+    while (not sup_pid_file.is_file() or not pids_file.is_file() or len(pids_file.read_text().splitlines()) < 3) and time.monotonic() < deadline:
         time.sleep(0.02)
-    os.kill(int(sup_pid_file.read_text().strip()), signal.SIGKILL)
-    time.sleep(0.35)
-elif args and args[0] == '-m':
-    fd9_file.write_text('open' if pathlib.Path('/proc/self/fd/9').exists() else 'closed')
-    gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-    pids_file.write_text(f'{{os.getpid()}}\\n{{gc.pid}}\\n')
+{cap_hook}elif args and args[0] == '-m':
+{term_handler}    fd9_file.write_text('open' if pathlib.Path('/proc/self/fd/9').exists() else 'closed')
+    pids_file.open('a').write(f'{{os.getpid()}}\\n')
+    subprocess.Popen([sys.executable, '-c', {worker_code!r}])
+    deadline = time.monotonic() + 5.0
+    while (not pids_file.is_file() or len(pids_file.read_text().splitlines()) < 3) and time.monotonic() < deadline:
+        time.sleep(0.01)
     sup_pid_file.write_text(str(os.getppid()))
     while True:
         signal.pause()
@@ -1096,36 +1124,62 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
     while True:
         signal.pause()
 """,
-                encoding="utf-8",
-            )
-            env = dict(
-                os.environ,
-                BASH_ENV=str(root / "prelude.bash"),
-                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
-                PYTHONPATH=str(REPO / "src"),
-            )
-            done = subprocess.run(
-                [
-                    "bash",
-                    str(root / "scripts/run_dynanav_native_exploration.sh"),
-                    str(root / "run_kill_sup"),
-                    "--until-stopped",
-                    "--isaac-root",
-                    str(root / "isaac_stub"),
-                ],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(done.returncode, 0)
-            self.assertEqual(fd9_file.read_text(encoding="utf-8"), "closed")
-            for raw_pid in pids_file.read_text(encoding="utf-8").splitlines():
-                self._assert_pid_not_running(int(raw_pid.strip()))
+                    encoding="utf-8",
+                )
+                killer_stop = threading.Event()
+                killer_thread = None
+                if kill_phase == "grace_window":
+                    def _kill_in_grace() -> None:
+                        deadline = time.monotonic() + 10.0
+                        while not killer_stop.is_set() and time.monotonic() < deadline:
+                            if grace_flag.is_file() and sup_pid_file.is_file():
+                                os.kill(int(sup_pid_file.read_text().strip()), signal.SIGKILL)
+                                return
+                            killer_stop.wait(0.02)
 
-            done_next, _ = launch_without_external_processes(str(root / "next_run"), [])
-            self.assertEqual(done_next.returncode, 0, done_next.stdout + done_next.stderr)
+                    killer_thread = threading.Thread(target=_kill_in_grace, daemon=True)
+                    killer_thread.start()
+                env = dict(
+                    os.environ,
+                    BASH_ENV=str(root / "prelude.bash"),
+                    ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                    PYTHONPATH=str(REPO / "src"),
+                )
+                try:
+                    done = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "scripts/run_dynanav_native_exploration.sh"),
+                            str(root / "run_kill_sup"),
+                            "--until-stopped",
+                            "--isaac-root",
+                            str(root / "isaac_stub"),
+                        ],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                finally:
+                    killer_stop.set()
+                    if killer_thread is not None:
+                        killer_thread.join(timeout=5)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(fd9_file.read_text(encoding="utf-8"), "closed")
+                recorded = [int(p.strip()) for p in pids_file.read_text(encoding="utf-8").splitlines() if p.strip()]
+                self.assertEqual(len(recorded), 3, recorded)
+                for raw_pid in recorded:
+                    self._assert_pid_not_running(raw_pid)
+
+                with open("/tmp/embodied-navigation-isaac-exclusive.lock", "r+") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+                next_dir = root / "next_run"
+                next_dir.mkdir()
+                done_next, _ = launch_without_external_processes(str(next_dir), [])
+                self.assertEqual(done_next.returncode, 0, done_next.stdout + done_next.stderr)
 
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
