@@ -111,8 +111,17 @@ def launch_without_external_processes(directory, extra_cli):
         shutil.copyfile(REPO / 'configs/simulation/dynanav' / name, config / name)
     backend_cfg_dir = root / 'configs/localization_mapping'
     backend_cfg_dir.mkdir(parents=True)
-    for src in (REPO / 'configs/localization_mapping').glob('*.json'):
-        shutil.copyfile(src, backend_cfg_dir / src.name)
+    for name in (
+        'slam_combined_lidar_gravity_ba.json',
+        'slam_combined_lidar_ba_outdoor.json',
+        'slam_backend_stabilized.json',
+    ):
+        shutil.copyfile(REPO / 'configs/localization_mapping' / name, backend_cfg_dir / name)
+    isaac_stub = root / 'isaac_stub'
+    isaac_stub.mkdir()
+    isaac_py = isaac_stub / 'python.sh'
+    isaac_py.write_text('#!/usr/bin/env bash\nexit 0\n')
+    isaac_py.chmod(0o755)
     launcher = (REPO / 'scripts/run_dynanav_native_exploration.sh').read_text()
     for old in ('/tmp/embodied-navigation-isaac-exclusive.lock',
                 '/tmp/embodied-navigation-native-exploration-current'):
@@ -149,8 +158,18 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
     run = pathlib.Path(args[args.index('--output')+1])
     (run/'interactive').mkdir(parents=True)
     time.sleep(.5)
-elif ((args and args[0] == '-m')
-      or (args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+elif args and args[0] == '-m':
+    import signal, threading
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    while not stop.is_set():
+        signal.pause()
+    if '--save-map' in args:
+        save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{"schema":"embodied_navigation_map/v1","keyframes":[]}\\n')
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
       or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
     # Runtime sidecars stay alive until the launcher's owned-process cleanup,
     # as their real counterparts do. Build-only and capture remain finite.
@@ -177,7 +196,10 @@ function /usr/bin/python3 { python3 "$@"; }
                PYTHONPATH=str(REPO / 'src'))
     for key in ('MULTICAMERA_OBSERVATION', 'MULTICAMERA_HORIZONTAL_FOV', 'PRIOR_MAP'):
         env.pop(key, None)
-    done = subprocess.run(['bash', str(script), str(root / 'run'), '--until-stopped', *extra_cli],
+    cli_args = list(extra_cli)
+    if '--isaac-root' not in cli_args:
+        cli_args = ['--isaac-root', str(isaac_stub), *cli_args]
+    done = subprocess.run(['bash', str(script), str(root / 'run'), '--until-stopped', *cli_args],
         cwd=root, env=env, capture_output=True, text=True, timeout=10)
     commands = [json.loads(line) for line in (root / 'argv.jsonl').read_text().splitlines()] \
         if (root / 'argv.jsonl').exists() else []

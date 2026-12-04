@@ -10,8 +10,9 @@ Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [
 
 Defaults:
   --backend-config configs/localization_mapping/slam_combined_lidar_gravity_ba.json
-                   (V4 indoor gravity + online sliding-window/global planar BA;
-                    use configs/localization_mapping/slam_combined_lidar_ba_outdoor.json for outdoor slopes)
+                   (indoor gravity calibration + online sliding-window/global planar BA;
+                    for outdoor slopes use configs/localization_mapping/slam_combined_lidar_ba_outdoor.json;
+                    relative paths resolve against the caller's PWD, so pass an absolute path outside repo root)
 EOF
         exit 0
     fi
@@ -146,9 +147,22 @@ RUN_SLAM=true
 if $TRUTH_POSE && ! $WITH_SLAM_OBSERVER; then
     RUN_SLAM=false
 fi
+BACKEND_SUMMARY=""
 if $RUN_SLAM; then
     [[ -f "$LIVO_CONFIG" ]] || { echo "LIVO config not found: $LIVO_CONFIG"; exit 2; }
     [[ -f "$BACKEND_CONFIG" ]] || { echo "Backend config not found: $BACKEND_CONFIG"; exit 2; }
+    BACKEND_SUMMARY="$(python3 - "$BACKEND_CONFIG" <<'PY_BACKEND_CFG'
+import sys
+from embodied_navigation.localization_mapping.backend.backend import BackendConfig
+
+try:
+    cfg = BackendConfig.from_json(sys.argv[1])
+except Exception as exc:
+    print(f"Invalid backend config ({sys.argv[1]}): {exc}", file=sys.stderr)
+    raise SystemExit(2)
+print(f"planar_ba={cfg.planar_ba_enabled} floor_gravity_world_calibration={cfg.floor_gravity_world_calibration}")
+PY_BACKEND_CFG
+)" || exit 2
 fi
 [[ -x "$ISAAC_ROOT/python.sh" ]] || {
     echo "Isaac Sim launcher not executable at $ISAAC_ROOT/python.sh (pass --isaac-root DIRECTORY)"; exit 2
@@ -170,6 +184,11 @@ if $RUN_SLAM; then
     cp -- configs/simulation/dynanav/camera_rgbd.yaml \
         configs/simulation/dynanav/fastlivo_rtx_os1_32.yaml "$RUN/configuration/"
     cp -- "$BACKEND_CONFIG" "$RUN/configuration/slam_backend_config.json"
+    printf 'backend_config source=%s %s %s\n' "$BACKEND_CONFIG" "$BACKEND_SUMMARY" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+    echo "SLAM backend config: $BACKEND_CONFIG ($BACKEND_SUMMARY)"
+    if [[ "$BACKEND_SUMMARY" == *"floor_gravity_world_calibration=True"* ]]; then
+        echo "Note: floor_gravity_world_calibration=True assumes a flat starting floor; pass --backend-config configs/localization_mapping/slam_combined_lidar_ba_outdoor.json on sloped terrain."
+    fi
 fi
 # BUILD provides dynanav_sensor_msgs (CompleteLidarScan) required by DYNANAV_RTX_COMPLETE_SCAN=1
 # in both SLAM and --truth-pose modes.
@@ -202,7 +221,7 @@ except (OSError, ValueError, KeyError, TypeError):
 PY_CAPTURE_GROUP
 }
 cleanup() {
-    local status=$? deadline pid child_status
+    local status=$? deadline pid child_status backend_exit=0
     trap - EXIT
     trap '' INT TERM HUP
     # Leave the measurement chain alive while native terminal parking runs.
@@ -252,8 +271,24 @@ cleanup() {
         wait "$pid" 2>/dev/null || child_status=$?
         if [[ "$pid" == "$CAP" && ! -f "$RUN/capture_exit.txt" ]]; then
             printf '%s\n' "$child_status" > "$RUN/capture_exit.txt"
+        elif [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]]; then
+            backend_exit=$child_status
+            printf '%s\n' "$backend_exit" > "$RUN/backend_exit.txt"
         fi
     done
+    if [[ -n "$BACKEND" ]]; then
+        if ((backend_exit != 0)); then
+            printf 'backend_failed exit=%s %s\n' "$backend_exit" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+            echo "SLAM backend failed (exit=$backend_exit)" >&2
+            if ((status == 0)); then
+                status=$backend_exit
+            fi
+        elif ((status == 0)) && [[ ! -s "$RUN/map/map.json" ]]; then
+            printf 'backend_map_missing %s\n' "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+            echo "SLAM backend exited 0 without saving $RUN/map/map.json" >&2
+            status=8
+        fi
+    fi
     printf 'cleanup %s status=%s\n' "$(date -u +%FT%T.%NZ)" "$status" >> "$RUN/lifecycle.log"
     exit "$status"
 }
@@ -340,9 +375,12 @@ if $RUN_SLAM; then
     if [[ -n "${PRIOR_MAP:-}" ]]; then
         BACKEND_ARGS+=(--prior-map "$PRIOR_MAP")
     fi
+    # 独立进程组启动后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端。
+    set -m
     python3 -m embodied_navigation.localization_mapping.backend.node "${BACKEND_ARGS[@]}" \
         > "$RUN/backend.log" 2>&1 &
     BACKEND=$!; PIDS+=("$BACKEND")
+    set +m
 fi
 # Default mode renders sensor physics only (no truth passed to planner/follower);
 # --truth-pose explicitly publishes /dynanav/truth/* for SLAM-free PCT+SCAN verification.

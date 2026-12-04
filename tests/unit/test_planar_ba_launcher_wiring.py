@@ -1,0 +1,792 @@
+"""Unit tests for planar BA launcher wiring, atomic persistence, shutdown barrier, and C++ fallback."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+
+_UNIT_DIR = str(Path(__file__).resolve().parent)
+if _UNIT_DIR not in sys.path:
+    sys.path.insert(0, _UNIT_DIR)
+
+import slam_backend_fixtures as F
+from embodied_navigation.localization_mapping.backend import accel
+from embodied_navigation.localization_mapping.backend.backend import BackendConfig, SlamBackend
+from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
+from embodied_navigation.localization_mapping.backend.map_store import MapStore
+from pct_budget_acceptance_fixtures import REPO, launch_without_external_processes
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_dynanav_native_exploration.sh"
+INDOOR_PLANAR_BA_CONFIG = REPO_ROOT / "configs" / "localization_mapping" / "slam_combined_lidar_gravity_ba.json"
+OUTDOOR_PLANAR_BA_CONFIG = REPO_ROOT / "configs" / "localization_mapping" / "slam_combined_lidar_ba_outdoor.json"
+STABILIZED_CONFIG = REPO_ROOT / "configs" / "localization_mapping" / "slam_backend_stabilized.json"
+NODE_MODULE = "embodied_navigation.localization_mapping.backend.node"
+
+
+def _make_ros_stubs(events: list[str], *, executor_cls=None, node_base_cls=None):
+    def module(name, **attributes):
+        stub = types.ModuleType(name)
+        stub.__dict__.update(attributes)
+        return stub
+
+    class _TransformStamped:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=None, frame_id="")
+            self.child_frame_id = ""
+            self.transform = types.SimpleNamespace(
+                translation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                rotation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+            )
+
+    class _FakeTimer:
+        def cancel(self):
+            events.append("timer_cancel")
+
+    class _DefaultNode:
+        def __init__(self, name):
+            self._callbacks = []
+
+        def create_publisher(self, *a, **kw):
+            return types.SimpleNamespace(publish=lambda msg: None)
+
+        def create_subscription(self, *a, **kw):
+            return None
+
+        def create_timer(self, period, cb, callback_group=None):
+            self._callbacks.append(cb)
+            return _FakeTimer()
+
+        def destroy_timer(self, timer):
+            events.append("timer_destroy")
+
+        def destroy_node(self):
+            events.append("node_destroy")
+
+        def get_clock(self):
+            return types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: 0))
+
+        def get_logger(self):
+            return types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+
+    return {
+        "rclpy": module(
+            "rclpy",
+            init=lambda **kw: events.append("rclpy_init"),
+            shutdown=lambda: events.append("rclpy_shutdown"),
+        ),
+        "rclpy.node": module("rclpy.node", Node=node_base_cls or _DefaultNode),
+        "rclpy.callback_groups": module("rclpy.callback_groups", MutuallyExclusiveCallbackGroup=object),
+        "rclpy.executors": module("rclpy.executors", MultiThreadedExecutor=executor_cls),
+        "rclpy.signals": module("rclpy.signals", SignalHandlerOptions=types.SimpleNamespace(NO=0)),
+        "geometry_msgs": module("geometry_msgs"),
+        "geometry_msgs.msg": module("geometry_msgs.msg", TransformStamped=_TransformStamped),
+        "nav_msgs": module("nav_msgs"),
+        "nav_msgs.msg": module("nav_msgs.msg", Odometry=object),
+        "std_msgs": module("std_msgs"),
+        "std_msgs.msg": module("std_msgs.msg", String=lambda data="": types.SimpleNamespace(data=data)),
+        "sensor_msgs": module("sensor_msgs"),
+        "tf2_ros": module(
+            "tf2_ros",
+            TransformBroadcaster=lambda node: types.SimpleNamespace(sendTransform=lambda *a: None),
+        ),
+    }
+
+
+def _fixture_spool_frames(count: int = 4, *, drift_z_step: float = 0.0):
+    world = F.make_world()
+    frames = []
+    for i in range(count):
+        T_scene_body = F.loop_pose_at(1.2 * i)
+        T_odom_body = F.inverse(F.loop_pose_at(0.0)) @ T_scene_body
+        if i > 0 and drift_z_step != 0.0:
+            T_odom_body = T_odom_body @ F.pose(z=drift_z_step * i)
+        pts_lidar, _ = world.scan_body(T_scene_body, F.SEED + i, F.T_BODY_LIDAR)
+        frames.append((int((i + 1) * 1_000_000_000), T_odom_body, pts_lidar))
+    return frames
+
+
+class PlanarBaPresetAndLauncherTests(unittest.TestCase):
+    def test_launcher_help_documents_indoor_default_outdoor_override_and_cwd_note(self) -> None:
+        proc = subprocess.run(
+            ["bash", str(LAUNCHER_PATH), "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--backend-config", proc.stdout)
+        self.assertIn("slam_combined_lidar_gravity_ba.json", proc.stdout)
+        self.assertIn("slam_combined_lidar_ba_outdoor.json", proc.stdout)
+        self.assertIn("caller's PWD", proc.stdout)
+
+    def test_indoor_and_outdoor_planar_ba_presets_parse_strictly(self) -> None:
+        indoor = BackendConfig.from_json(INDOOR_PLANAR_BA_CONFIG)
+        outdoor = BackendConfig.from_json(OUTDOOR_PLANAR_BA_CONFIG)
+        stabilized = BackendConfig.from_json(STABILIZED_CONFIG)
+
+        for cfg in (indoor, outdoor):
+            self.assertTrue(cfg.planar_ba_enabled)
+            self.assertEqual(cfg.planar_ba_window_size, 30)
+            self.assertEqual(cfg.planar_ba_every, 10)
+            self.assertEqual(cfg.planar_ba_global_every, 50)
+            self.assertEqual(cfg.planar_ba_outer_rounds, 2)
+            self.assertEqual(cfg.planar_ba_iterations, 8)
+            self.assertEqual(cfg.planar_ba_online_iterations, 6)
+            self.assertTrue(cfg.use_measured_submaps)
+            self.assertTrue(cfg.use_surface_verification)
+            self.assertTrue(cfg.xicp_enabled)
+            self.assertTrue(cfg.zupt_enabled)
+
+        self.assertFalse(stabilized.planar_ba_enabled)
+        self.assertTrue(indoor.floor_gravity_world_calibration)
+        self.assertTrue(indoor.floor_plane_enabled)
+        self.assertTrue(indoor.floor_normal_gravity_enabled)
+        self.assertEqual(indoor.floor_normal_graph_sigma_rad, 0.02)
+        self.assertEqual(indoor.gravity_optimize_every, 10)
+
+        self.assertFalse(outdoor.floor_gravity_world_calibration)
+        self.assertFalse(outdoor.floor_plane_enabled)
+        self.assertFalse(outdoor.floor_normal_gravity_enabled)
+        self.assertIsNone(outdoor.floor_normal_graph_sigma_rad)
+        self.assertEqual(outdoor.gravity_optimize_every, 0)
+
+    def test_launcher_defaults_to_indoor_planar_ba_logs_calibration_notice_and_supports_overrides(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="launcher-default-") as directory:
+            done, commands = launch_without_external_processes(directory, [])
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("floor_gravity_world_calibration=True", done.stdout)
+            self.assertIn("slam_combined_lidar_ba_outdoor.json", done.stdout)
+            backend_cmds = [
+                argv
+                for argv in commands
+                if len(argv) >= 2 and argv[0] == "-m" and argv[1] == NODE_MODULE
+            ]
+            self.assertEqual(len(backend_cmds), 1, commands)
+            cmd = backend_cmds[0]
+            frozen_cfg = Path(cmd[cmd.index("--config") + 1])
+            self.assertEqual(frozen_cfg.name, "slam_backend_config.json")
+            self.assertEqual(
+                json.loads(frozen_cfg.read_text(encoding="utf-8")),
+                json.loads(INDOOR_PLANAR_BA_CONFIG.read_text(encoding="utf-8")),
+            )
+            parsed = BackendConfig.from_json(frozen_cfg)
+            self.assertTrue(parsed.planar_ba_enabled)
+            self.assertTrue(parsed.floor_gravity_world_calibration)
+            self.assertEqual(Path(cmd[cmd.index("--save-map") + 1]).name, "map")
+            self.assertEqual(Path(cmd[cmd.index("--status-file") + 1]).name, "backend_status.json")
+            lifecycle = (Path(directory) / "run" / "lifecycle.log").read_text(encoding="utf-8")
+            self.assertIn("backend_config source=configs/localization_mapping/slam_combined_lidar_gravity_ba.json", lifecycle)
+
+        for rel_override, expect_ba, expect_floor_cal in (
+            ("configs/localization_mapping/slam_combined_lidar_ba_outdoor.json", True, False),
+            ("configs/localization_mapping/slam_backend_stabilized.json", False, False),
+        ):
+            with (
+                self.subTest(override=rel_override),
+                tempfile.TemporaryDirectory(prefix="launcher-override-") as directory,
+            ):
+                done, commands = launch_without_external_processes(
+                    directory, ["--backend-config", rel_override]
+                )
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                backend_cmds = [
+                    argv
+                    for argv in commands
+                    if len(argv) >= 2 and argv[0] == "-m" and argv[1] == NODE_MODULE
+                ]
+                self.assertEqual(len(backend_cmds), 1, commands)
+                frozen_cfg = Path(backend_cmds[0][backend_cmds[0].index("--config") + 1])
+                expected_src = REPO_ROOT / rel_override
+                self.assertEqual(
+                    json.loads(frozen_cfg.read_text(encoding="utf-8")),
+                    json.loads(expected_src.read_text(encoding="utf-8")),
+                )
+                parsed = BackendConfig.from_json(frozen_cfg)
+                self.assertEqual(parsed.planar_ba_enabled, expect_ba)
+                self.assertEqual(parsed.floor_gravity_world_calibration, expect_floor_cal)
+
+    def test_launcher_rejects_invalid_json_missing_config_bad_isaac_and_resolves_caller_pwd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="launcher-bad-json-") as directory:
+            bad_cfg = Path(directory) / "bad.json"
+            bad_cfg.write_text("{not valid json", encoding="utf-8")
+            done, commands = launch_without_external_processes(
+                directory, ["--backend-config", str(bad_cfg)]
+            )
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("Invalid backend config", done.stderr)
+            self.assertEqual(commands, [])
+
+        with tempfile.TemporaryDirectory(prefix="launcher-missing-cfg-") as directory:
+            done, commands = launch_without_external_processes(
+                directory, ["--backend-config", "does_not_exist.json"]
+            )
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("Backend config not found", done.stdout + done.stderr)
+            self.assertEqual(commands, [])
+
+        with tempfile.TemporaryDirectory(prefix="launcher-bad-isaac-") as directory:
+            missing_isaac = Path(directory) / "no_isaac"
+            missing_isaac.mkdir()
+            done, commands = launch_without_external_processes(
+                directory, ["--isaac-root", str(missing_isaac)]
+            )
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("Isaac Sim launcher not executable", done.stdout + done.stderr)
+            self.assertEqual(commands, [])
+
+        # Cross-CWD relative --backend-config resolves against caller's PWD, not repo root.
+        with tempfile.TemporaryDirectory(prefix="launcher-cross-cwd-") as directory:
+            root = Path(directory)
+            caller_dir = root / "caller_subdir"
+            caller_dir.mkdir()
+            rel_cfg = caller_dir / "rel_outdoor.json"
+            shutil.copyfile(OUTDOOR_PLANAR_BA_CONFIG, rel_cfg)
+            # First run from repo root with just the filename -> fails because not in repo root.
+            bad_rel = launch_without_external_processes(directory, ["--backend-config", "rel_outdoor.json"])
+            self.assertEqual(bad_rel[0].returncode, 2)
+            # Run script from caller_subdir with relative "rel_outdoor.json" -> succeeds.
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_cross"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                    "--backend-config",
+                    "rel_outdoor.json",
+                ],
+                cwd=caller_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            frozen = json.loads((root / "run_cross/configuration/slam_backend_config.json").read_text())
+            self.assertEqual(frozen, json.loads(OUTDOOR_PLANAR_BA_CONFIG.read_text()))
+
+    def test_launcher_isolates_backend_pgid_orders_observer_stop_and_propagates_backend_failures(self) -> None:
+        # 1. Verify isolated PGID, observer-before-backend stop order, and non-zero exit when map.json is missing.
+        with tempfile.TemporaryDirectory(prefix="launcher-pgid-missing-map-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            timeline = root / "timeline.log"
+            (root / "scripts/run_dynanav_lio.sh").write_text(
+                f"""#!/usr/bin/env bash
+while (($#)); do
+    if [[ "$1" == --output-dir ]]; then out=$2; shift 2; continue; fi
+    shift
+done
+mkdir -p "$out"
+printf '{{}}\\n' > "$out/ready.json"
+trap 'echo "observer_term" >> "{timeline}"; exit 0' TERM INT
+while true; do sleep 0.1; done
+""",
+                encoding="utf-8",
+            )
+            # Replace backend stub: record PGID, omit map.json on SIGTERM -> launcher must fail (exit 8).
+            (root / "python_transport.py").write_text(
+                f"""import json, os, pathlib, signal, subprocess, sys, threading, time
+root = pathlib.Path(__file__).parent
+timeline = pathlib.Path({str(timeline)!r})
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output')+1])
+    (run/'interactive').mkdir(parents=True)
+    time.sleep(.4)
+elif args and args[0] == '-m':
+    with timeline.open('a') as fh:
+        fh.write(f"backend_start pid={{os.getpid()}} pgid={{os.getpgid(0)}} parent_pgid={{os.getpgid(os.getppid())}}\\n")
+    stop = threading.Event()
+    def _stop(_sig, _frame):
+        with timeline.open('a') as fh:
+            fh.write("backend_term\\n")
+        stop.set()
+    signal.signal(signal.SIGTERM, _stop)
+    while not stop.is_set():
+        signal.pause()
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_order"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 8, done.stdout + done.stderr)
+            self.assertIn("without saving", done.stderr)
+            events = timeline.read_text(encoding="utf-8").splitlines()
+            start_line = next(line for line in events if line.startswith("backend_start"))
+            m = re.search(r"pid=(\d+) pgid=(\d+) parent_pgid=(\d+)", start_line)
+            self.assertIsNotNone(m, start_line)
+            self.assertEqual(m.group(1), m.group(2))
+            self.assertNotEqual(m.group(2), m.group(3))
+            self.assertLess(events.index("observer_term"), events.index("backend_term"))
+
+        # 2. Verify non-zero backend exit propagates as non-zero launcher status.
+        with tempfile.TemporaryDirectory(prefix="launcher-backend-nonzero-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            (root / "python_transport.py").write_text(
+                """import pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output')+1])
+    (run/'interactive').mkdir(parents=True)
+    time.sleep(.4)
+elif args and args[0] == '-m':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(42))
+    while True:
+        signal.pause()
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_nonzero"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 42, done.stdout + done.stderr)
+            self.assertEqual((root / "run_nonzero/backend_exit.txt").read_text().strip(), "42")
+
+    def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
+        text = LAUNCHER_PATH.read_text(encoding="utf-8")
+        non_backend_pos = text.index('[[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue')
+        backend_term_pos = text.index('if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then')
+        self.assertLess(non_backend_pos, backend_term_pos)
+        backend_block = text[backend_term_pos : backend_term_pos + 500]
+        match = re.search(r"deadline=\$\(\(SECONDS \+ (\d+)\)\)", backend_block)
+        self.assertIsNotNone(match, backend_block)
+        self.assertGreaterEqual(int(match.group(1)), 60)
+
+
+class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
+    def test_node_main_waits_for_in_flight_poll_barrier_before_spool_drain(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-barrier-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            frames = _fixture_spool_frames(count=3)
+            F.write_spool(spool, frames[:2], epoch=0, first_sequence=0)
+
+            test_case = self
+            events: list[str] = []
+            poll_entered = threading.Event()
+            release_poll = threading.Event()
+            ingest_keys: list[tuple[int, int]] = []
+            orig_ingest = SlamBackend.ingest
+
+            def _tracked_ingest(self_be, kf):
+                ingest_keys.append(kf.key)
+                if kf.key == (0, 0):
+                    poll_entered.set()
+                    test_case.assertTrue(release_poll.wait(timeout=5.0))
+                return orig_ingest(self_be, kf)
+
+            class _BarrierExecutor:
+                def __init__(self, num_threads=2):
+                    self._node = None
+                    self._worker = None
+
+                def add_node(self, node):
+                    self._node = node
+
+                def spin_once(self, timeout_sec=0.1):
+                    if self._worker is None:
+                        self._worker = threading.Thread(
+                            target=lambda: [cb() for cb in self._node._callbacks],
+                            daemon=True,
+                        )
+                        self._worker.start()
+                        test_case.assertTrue(poll_entered.wait(timeout=5.0))
+                        # Write 3rd keyframe while poll() is blocked in kf_0_0, then SIGTERM immediately.
+                        F.write_spool(spool, [frames[2]], epoch=0, first_sequence=2)
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                        def _unblock():
+                            # Wait slightly so main() reaches begin_shutdown_and_wait() before unblocking.
+                            threading.Event().wait(0.05)
+                            release_poll.set()
+
+                        threading.Thread(target=_unblock, daemon=True).start()
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+                    # Intentionally DO NOT join self._worker (simulating Jazzy MultiThreadedExecutor.shutdown).
+
+            stubs = _make_ros_stubs(events, executor_cls=_BarrierExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.dict(sys.modules, stubs),
+                    mock.patch.object(SlamBackend, "ingest", _tracked_ingest),
+                ):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    rc = node_mod.main(
+                        [
+                            "--spool",
+                            str(spool),
+                            "--odometry-topic",
+                            "/dynanav/rtx_livo/post_vio_odometry",
+                            "--namespace",
+                            "/dynanav/backend",
+                            "--config",
+                            str(INDOOR_PLANAR_BA_CONFIG),
+                            "--save-map",
+                            str(save_map_dir),
+                            "--status-file",
+                            str(status_file),
+                        ]
+                    )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(ingest_keys), [(0, 0), (0, 1), (0, 2)])
+            self.assertEqual(len(ingest_keys), 3, f"Duplicate ingest race detected: {ingest_keys}")
+            self.assertEqual(list(spool.iterdir()), [])
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 3)
+
+    def test_node_main_runs_real_cpp_finalize_before_save_map_and_records_status(self) -> None:
+        if accel.get_accel_lib() is None:
+            self.skipTest("C++ accelerator unavailable")
+        with tempfile.TemporaryDirectory(prefix="node-cpp-finalize-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            frames = _fixture_spool_frames(count=4, drift_z_step=0.04)
+            F.write_spool(spool, frames[:3], epoch=0, first_sequence=0)
+
+            events: list[str] = []
+            spin_calls = 0
+
+            class _SeqExecutor:
+                def __init__(self, num_threads=2):
+                    self._node = None
+
+                def add_node(self, node):
+                    self._node = node
+
+                def spin_once(self, timeout_sec=0.1):
+                    nonlocal spin_calls
+                    spin_calls += 1
+                    if spin_calls == 1:
+                        for cb in self._node._callbacks:
+                            cb()
+                        F.write_spool(spool, [frames[3]], epoch=0, first_sequence=3)
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_SeqExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            orig_finalize = SlamBackend.finalize
+            orig_save_map = SlamBackend.save_map
+
+            def _tracked_finalize(self_be):
+                events.append("backend_finalize")
+                return orig_finalize(self_be)
+
+            def _tracked_save_map(self_be, directory):
+                events.append("backend_save_map")
+                return orig_save_map(self_be, directory)
+
+            try:
+                with (
+                    mock.patch.dict(sys.modules, stubs),
+                    mock.patch.object(SlamBackend, "finalize", _tracked_finalize),
+                    mock.patch.object(SlamBackend, "save_map", _tracked_save_map),
+                ):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    rc = node_mod.main(
+                        [
+                            "--spool",
+                            str(spool),
+                            "--odometry-topic",
+                            "/dynanav/rtx_livo/post_vio_odometry",
+                            "--namespace",
+                            "/dynanav/backend",
+                            "--config",
+                            str(INDOOR_PLANAR_BA_CONFIG),
+                            "--save-map",
+                            str(save_map_dir),
+                            "--status-file",
+                            str(status_file),
+                        ]
+                    )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 0)
+            self.assertLess(events.index("rclpy_shutdown"), events.index("backend_finalize"))
+            self.assertLess(events.index("backend_finalize"), events.index("backend_save_map"))
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 4)
+            status_data = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(status_data["keyframes"], 4)
+            self.assertTrue(status_data["finalize"]["ran"])
+            self.assertTrue(status_data["finalize"]["used_cpp"])
+            self.assertGreater(status_data["finalize"]["clusters_used"], 0)
+            self.assertGreater(status_data["finalize"]["accepted_steps"], 0)
+            self.assertTrue(status_data["finalize"]["committed"])
+            self.assertGreaterEqual(status_data["stats"]["planar_ba_global_runs"], 1)
+            self.assertTrue(status_data["stats"]["planar_ba_cpp_available"])
+            self.assertFalse(status_data["stats"]["planar_ba_degraded"])
+
+    def test_node_main_saves_map_and_records_error_when_finalize_raises(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-finalize-err-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            F.write_spool(spool, _fixture_spool_frames(count=2), epoch=0, first_sequence=0)
+
+            events: list[str] = []
+
+            class _ImmediateExitExecutor:
+                def __init__(self, num_threads=2):
+                    pass
+
+                def add_node(self, node):
+                    pass
+
+                def spin_once(self, timeout_sec=0.1):
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_ImmediateExitExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.dict(sys.modules, stubs),
+                    mock.patch.object(SlamBackend, "finalize", side_effect=ValueError("simulated finalize failure")),
+                ):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    rc = node_mod.main(
+                        [
+                            "--spool",
+                            str(spool),
+                            "--odometry-topic",
+                            "/dynanav/rtx_livo/post_vio_odometry",
+                            "--namespace",
+                            "/dynanav/backend",
+                            "--config",
+                            str(INDOOR_PLANAR_BA_CONFIG),
+                            "--save-map",
+                            str(save_map_dir),
+                            "--status-file",
+                            str(status_file),
+                        ]
+                    )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 2)
+            status_data = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertIn("simulated finalize failure", status_data["finalize"]["error"])
+            self.assertIn("simulated finalize failure", status_data["last_error"])
+
+    def test_map_store_save_is_atomic_and_preserves_existing_map_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mapstore-atomic-") as td:
+            root = Path(td)
+            target = root / "map"
+            frames = _fixture_spool_frames(count=2)
+            store_a = MapStore()
+            for idx, (stamp_ns, T, pts) in enumerate(frames):
+                store_a.add(Keyframe((0, idx), stamp_ns, T, F.T_BODY_LIDAR, pts), T, np.zeros((20, 60)))
+            store_a.save(target)
+
+            store_b = MapStore()
+            for idx, (stamp_ns, T, pts) in enumerate(frames[:1]):
+                store_b.add(Keyframe((1, idx), stamp_ns, T, F.T_BODY_LIDAR, pts), T, np.ones((20, 60)))
+            store_b.add(Keyframe((1, 1), frames[1][0], frames[1][1], F.T_BODY_LIDAR, frames[1][2]), frames[1][1], np.ones((20, 60)))
+
+            real_savez = np.savez
+            calls = 0
+
+            def _flaky_savez(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("disk full mid-save")
+                return real_savez(*args, **kwargs)
+
+            with mock.patch("embodied_navigation.localization_mapping.backend.map_store.np.savez", side_effect=_flaky_savez):
+                with self.assertRaises(OSError):
+                    store_b.save(target)
+
+            loaded = MapStore.load(target)
+            self.assertEqual(sorted(loaded.keyframes.keys()), [(0, 0), (0, 1)])
+            leftovers = [p.name for p in root.iterdir() if p.name != "map"]
+            self.assertEqual(leftovers, [])
+
+    def test_planar_ba_degraded_without_cpp_accel_falls_back_to_periodic_gravity_pgo(self) -> None:
+        world = F.make_world()
+        frames = []
+        for idx in range(12):
+            # Raise body 0.35 m above the z=0 floor so detect_floor_plane observes ground in [-0.70, -0.15] m.
+            T_scene_body = F.pose(z=0.35) @ F.loop_pose_at(1.2 * idx)
+            T_odom_body = F.inverse(F.pose(z=0.35) @ F.loop_pose_at(0.0)) @ T_scene_body
+            pts_lidar, _ = world.scan_body(T_scene_body, F.SEED + idx, F.T_BODY_LIDAR)
+            frames.append((int((idx + 1) * 1_000_000_000), T_odom_body, pts_lidar))
+        cfg = BackendConfig.from_json(INDOOR_PLANAR_BA_CONFIG)
+        with (
+            mock.patch.object(accel, "get_accel_lib", return_value=None),
+            mock.patch.object(accel, "get_accel_status", return_value=(False, "missing g++")),
+            tempfile.TemporaryDirectory(prefix="ba-no-cpp-") as td,
+        ):
+            backend = SlamBackend(cfg)
+            pgo_calls = 0
+            orig_opt = backend.graph.optimize
+
+            def _counting_opt(*a, **kw):
+                nonlocal pgo_calls
+                pgo_calls += 1
+                return orig_opt(*a, **kw)
+
+            backend.graph.optimize = _counting_opt  # type: ignore[method-assign]
+            for idx, (stamp_ns, T, pts) in enumerate(frames):
+                ev = backend.ingest(Keyframe((0, idx), stamp_ns, T, F.T_BODY_LIDAR, pts))
+                self.assertNotIn("error", ev)
+
+            stats = backend.observability_stats()
+            self.assertTrue(stats["planar_ba_degraded"])
+            self.assertFalse(stats["planar_ba_cpp_available"])
+            self.assertEqual(stats["cpp_accel_error"], "missing g++")
+            self.assertEqual(stats["planar_ba_global_runs"], 0)
+            self.assertEqual(stats["planar_ba_window_runs"], 0)
+            self.assertGreaterEqual(pgo_calls, 1, "periodic gravity_optimize_every PGO fallback must not be suppressed")
+
+            summary = backend.finalize()
+            self.assertFalse(summary["ran"])
+            self.assertFalse(summary["used_cpp"])
+            self.assertFalse(summary["committed"])
+            self.assertGreaterEqual(backend.observability_stats()["planar_ba_skipped_no_cpp"], 1)
+
+            out_dir = Path(td) / "map"
+            backend.save_map(out_dir)
+            self.assertEqual(len(MapStore.load(out_dir).keyframes), 12)
+
+    def test_accel_load_handles_symbol_bind_error_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="accel-bad-so-") as td:
+            so_dir = Path(td) / "embodied_navigation" / "slam_backend_accel"
+            so_dir.mkdir(parents=True)
+            fake_lib = types.SimpleNamespace()  # Missing cpp_voxel_downsample -> AttributeError on bind
+            orig_loaded, orig_lib, orig_err = accel._LOADED, accel._LIB, accel._LOAD_ERROR
+            try:
+                accel._LOADED = False
+                accel._LIB = None
+                accel._LOAD_ERROR = None
+                with (
+                    mock.patch.object(accel, "_cache_dir", return_value=so_dir),
+                    mock.patch.object(accel.ctypes, "CDLL", return_value=fake_lib),
+                ):
+                    digest = accel.hashlib.sha256(accel._CPP_SOURCE.read_bytes()).hexdigest()[:16]
+                    arch = accel.re.sub(r"[^A-Za-z0-9_.-]", "_", accel.platform.machine() or "unknown")
+                    (so_dir / f"libslam_backend_accel_{arch}_{digest}.so").write_bytes(b"stub")
+                    avail, err = accel.get_accel_status()
+                self.assertFalse(avail)
+                self.assertIsNotNone(err)
+                self.assertIn("failed to load/bind", err)
+                self.assertIsNone(accel.get_accel_lib())
+            finally:
+                accel._LOADED = orig_loaded
+                accel._LIB = orig_lib
+                accel._LOAD_ERROR = orig_err
+
+
+if __name__ == "__main__":
+    unittest.main()

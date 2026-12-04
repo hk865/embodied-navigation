@@ -35,6 +35,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ...common.geometry import wrap_angle
+from . import accel
 from .color_scan_context import ColorScanContextIndex
 from .correction import CorrectionAdmission
 from .floor_plane import FloorPlaneMeasurement, detect_floor_plane, project_coplanar_odom_delta
@@ -604,9 +605,12 @@ class SlamBackend:
             "xicp_degenerate_loops": 0,
             "odometry_icp_checked": 0,
             "odometry_icp_repaired": 0,
+            "planar_ba_attempts": 0,
             "planar_ba_runs": 0,
             "planar_ba_window_runs": 0,
             "planar_ba_global_runs": 0,
+            "planar_ba_committed": 0,
+            "planar_ba_skipped_no_cpp": 0,
             "planar_ba_clusters": 0,
             "planar_ba_obs": 0,
             "planar_ba_wall_s": 0.0,
@@ -678,6 +682,13 @@ class SlamBackend:
                 "hybrid_same_heading_visual_accepted": int(self.hybrid_same_heading_visual_accepted),
                 "hybrid_same_heading_visual_rejected": int(self.hybrid_same_heading_visual_rejected),
                 "hybrid_reverse_lidar_accepted": int(self.hybrid_reverse_lidar_accepted),
+                "planar_ba_enabled": bool(self.config.planar_ba_enabled),
+                "planar_ba_cpp_available": bool(accel.get_accel_status()[0]),
+                "planar_ba_degraded": bool(self.config.planar_ba_enabled and not accel.get_accel_status()[0]),
+                "cpp_accel_error": accel.get_accel_status()[1],
+                "floor_gravity_world_calibration_enabled": bool(self.config.floor_gravity_world_calibration),
+                "gravity_world_calibrated": bool(self._gravity_world_calibrated),
+                "gravity_world": self._gravity_world.tolist(),
             }
         )
         return stats
@@ -691,6 +702,19 @@ class SlamBackend:
 
     def _graph_points_body_list(self) -> list[np.ndarray]:
         return [self._node_points_body(i) for i in range(len(self.graph.keys))]
+
+    def _record_planar_ba_stats(self, result: PlanarBaResult, *, is_window: bool, committed: bool) -> None:
+        self._stats["planar_ba_attempts"] += 1
+        if result.used_cpp:
+            self._stats["planar_ba_runs"] += 1
+            self._stats["planar_ba_window_runs" if is_window else "planar_ba_global_runs"] += 1
+            self._stats["planar_ba_clusters"] = int(result.clusters_used)
+            self._stats["planar_ba_obs"] = int(result.obs_used)
+            self._stats["planar_ba_wall_s"] = float(self._stats["planar_ba_wall_s"]) + float(result.wall_s)
+            if committed:
+                self._stats["planar_ba_committed"] += 1
+        elif len(self.graph.poses) > 1:
+            self._stats["planar_ba_skipped_no_cpp"] += 1
 
     def refine_planar_ba(
         self,
@@ -716,17 +740,13 @@ class SlamBackend:
             outer_rounds=c.planar_ba_outer_rounds if outer_rounds is None else int(outer_rounds),
             inner_iterations=c.planar_ba_iterations if inner_iterations is None else int(inner_iterations),
         )
-        self._stats["planar_ba_runs"] += 1
-        self._stats["planar_ba_global_runs"] += 1
-        self._stats["planar_ba_clusters"] = int(result.clusters_used)
-        self._stats["planar_ba_obs"] = int(result.obs_used)
-        self._stats["planar_ba_wall_s"] = float(self._stats["planar_ba_wall_s"]) + float(result.wall_s)
         committed = (
             result.used_cpp
             and result.clusters_used > 0
             and result.accepted_steps > 0
             and len(result.poses) == len(self.graph.poses)
         )
+        self._record_planar_ba_stats(result, is_window=False, committed=committed)
         if committed:
             self.graph.poses = [p.copy() for p in result.poses]
             self.map.update_poses({key: self.graph.pose(key) for key in self.graph.keys})
@@ -763,12 +783,9 @@ class SlamBackend:
             outer_rounds=int(outer_rounds),
             inner_iterations=c.planar_ba_online_iterations if inner_iterations is None else int(inner_iterations),
         )
-        self._stats["planar_ba_runs"] += 1
-        self._stats["planar_ba_window_runs"] += 1
-        self._stats["planar_ba_clusters"] = int(result.clusters_used)
-        self._stats["planar_ba_obs"] = int(result.obs_used)
-        self._stats["planar_ba_wall_s"] = float(self._stats["planar_ba_wall_s"]) + float(result.wall_s)
-        if result.used_cpp and result.clusters_used > 0 and result.accepted_steps > 0 and updated_map:
+        committed = bool(result.used_cpp and result.clusters_used > 0 and result.accepted_steps > 0 and updated_map)
+        self._record_planar_ba_stats(result, is_window=True, committed=committed)
+        if committed:
             pose_updates = {}
             for node_idx, pose in updated_map.items():
                 self.graph.poses[node_idx] = pose.copy()
@@ -849,13 +866,15 @@ class SlamBackend:
         optimized = False
         c = self.config
         n_nodes = len(self.graph.keys)
-        online_ba_configured = c.planar_ba_enabled and (
+        cpp_ba_available = accel.get_accel_lib() is not None
+        online_ba_configured = cpp_ba_available and c.planar_ba_enabled and (
             c.planar_ba_global_every > 0
             or (c.planar_ba_every > 0 and c.planar_ba_window_size > 1)
         )
-        online_global_ba = c.planar_ba_enabled and c.planar_ba_global_every > 0 and n_nodes >= 4
+        online_global_ba = cpp_ba_available and c.planar_ba_enabled and c.planar_ba_global_every > 0 and n_nodes >= 4
         online_window_ba = (
-            c.planar_ba_enabled
+            cpp_ba_available
+            and c.planar_ba_enabled
             and c.planar_ba_every > 0
             and c.planar_ba_window_size > 1
             and n_nodes >= 4

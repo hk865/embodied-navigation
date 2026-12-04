@@ -15,6 +15,10 @@ file name; each ``kf_<epoch>_<sequence>.npz`` holds ``points_lidar`` and
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -67,34 +71,52 @@ class MapStore:
 
     def save(self, directory: Path) -> None:
         directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        rows = []
-        for key, keyframe in self.keyframes.items():
-            name = f"kf_{key[0]}_{key[1]}.npz"
-            np.savez(directory / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
-            row = {
-                "key": list(key),
-                "stamp_ns": keyframe.stamp_ns,
-                "T_odom_body": keyframe.T_odom_body.tolist(),
-                "T_world_body": self.poses[key].tolist(),
-                "T_body_lidar": keyframe.T_body_lidar.tolist(),
-                "file": name,
-            }
-            if keyframe.visual is not None:
-                vname = f"kf_{key[0]}_{key[1]}_visual.npz"
-                save_kwargs = {
-                    "gray": keyframe.visual.gray,
-                    "K": keyframe.visual.K,
-                    "T_body_camera": keyframe.visual.T_body_camera,
-                    "stamp_ns": np.int64(keyframe.visual.stamp_ns),
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(
+            tempfile.mkdtemp(dir=directory.parent, prefix=f".{directory.name}.tmp.")
+        )
+        backup: Path | None = None
+        try:
+            rows = []
+            for key, keyframe in self.keyframes.items():
+                name = f"kf_{key[0]}_{key[1]}.npz"
+                np.savez(staging / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
+                row = {
+                    "key": list(key),
+                    "stamp_ns": keyframe.stamp_ns,
+                    "T_odom_body": keyframe.T_odom_body.tolist(),
+                    "T_world_body": self.poses[key].tolist(),
+                    "T_body_lidar": keyframe.T_body_lidar.tolist(),
+                    "file": name,
                 }
-                if keyframe.visual.rgb is not None:
-                    save_kwargs["rgb"] = keyframe.visual.rgb
-                np.savez_compressed(directory / vname, **save_kwargs)
-                row["visual_file"] = vname
-            rows.append(row)
-        document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
-        (directory / "map.json").write_text(json.dumps(document))
+                if keyframe.visual is not None:
+                    vname = f"kf_{key[0]}_{key[1]}_visual.npz"
+                    save_kwargs = {
+                        "gray": keyframe.visual.gray,
+                        "K": keyframe.visual.K,
+                        "T_body_camera": keyframe.visual.T_body_camera,
+                        "stamp_ns": np.int64(keyframe.visual.stamp_ns),
+                    }
+                    if keyframe.visual.rgb is not None:
+                        save_kwargs["rgb"] = keyframe.visual.rgb
+                    np.savez_compressed(staging / vname, **save_kwargs)
+                    row["visual_file"] = vname
+                rows.append(row)
+            document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
+            (staging / "map.json").write_text(json.dumps(document))
+            if directory.exists():
+                backup = directory.parent / f".{directory.name}.old.{os.getpid()}.{time.monotonic_ns()}"
+                directory.replace(backup)
+            staging.replace(directory)
+        except BaseException:
+            if backup is not None and backup.exists() and not directory.exists():
+                backup.replace(directory)
+            raise
+        finally:
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
 
     @classmethod
     def load(cls, directory: Path) -> "MapStore":

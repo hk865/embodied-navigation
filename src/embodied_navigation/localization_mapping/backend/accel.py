@@ -27,6 +27,7 @@ _CPP_SOURCE = Path(__file__).resolve().parent / "_cpp" / "slam_backend_accel.cpp
 _LOCK = threading.Lock()
 _LOADED = False
 _LIB: ctypes.CDLL | None = None
+_LOAD_ERROR: str | None = None
 
 _DOUBLE_PTR = ctypes.POINTER(ctypes.c_double)
 _INT_PTR = ctypes.POINTER(ctypes.c_int)
@@ -46,18 +47,20 @@ def _find_eigen_include() -> Path | None:
     return None
 
 
-def _compile_and_load() -> ctypes.CDLL | None:
+def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
     if not _CPP_SOURCE.is_file():
-        return None
-    cxx = shutil.which("g++")
-    eigen_inc = _find_eigen_include()
-    if cxx is None or eigen_inc is None:
-        return None
+        return None, f"missing C++ accelerator source: {_CPP_SOURCE}"
     digest = hashlib.sha256(_CPP_SOURCE.read_bytes()).hexdigest()[:16]
     arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
     out_dir = _cache_dir()
     so_path = out_dir / f"libslam_backend_accel_{arch}_{digest}.so"
     if not so_path.is_file():
+        cxx = shutil.which("g++")
+        eigen_inc = _find_eigen_include()
+        if cxx is None:
+            return None, "g++ not found in PATH"
+        if eigen_inc is None:
+            return None, "Eigen3 headers not found in /usr/include/eigen3 or /usr/local/include/eigen3"
         tmp_path: Path | None = None
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -82,19 +85,20 @@ def _compile_and_load() -> ctypes.CDLL | None:
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if proc.returncode != 0:
-                return None
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1]
+                return None, f"g++ compilation failed: {err}"
             tmp_path.replace(so_path)
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, subprocess.SubprocessError) as error:
+            return None, f"C++ accelerator build failed: {error}"
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
     try:
         lib = ctypes.CDLL(str(so_path))
-    except OSError:
-        return None
-    _bind_signatures(lib)
-    return lib
+        _bind_signatures(lib)
+    except (OSError, AttributeError) as error:
+        return None, f"failed to load/bind {so_path.name}: {error}"
+    return lib, None
 
 
 def _bind_signatures(lib: ctypes.CDLL) -> None:
@@ -138,14 +142,20 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
 def get_accel_lib() -> ctypes.CDLL | None:
     """Return the loaded C++ accelerator library, or ``None`` if unavailable."""
-    global _LOADED, _LIB
+    global _LOADED, _LIB, _LOAD_ERROR
     if _LOADED:
         return _LIB
     with _LOCK:
         if not _LOADED:
-            _LIB = _compile_and_load()
+            _LIB, _LOAD_ERROR = _compile_and_load()
             _LOADED = True
     return _LIB
+
+
+def get_accel_status() -> tuple[bool, str | None]:
+    """返回 C++ 加速库是否可用以及不可用时的明确降级原因。"""
+    lib = get_accel_lib()
+    return (lib is not None, None if lib is not None else _LOAD_ERROR)
 
 
 def _validate_points_array(points: np.ndarray, name: str) -> np.ndarray:

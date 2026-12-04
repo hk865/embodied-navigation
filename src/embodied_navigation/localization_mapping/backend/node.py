@@ -24,6 +24,7 @@ import json
 import math
 import shutil
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -40,6 +41,7 @@ from scipy.spatial.transform import Rotation
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 
+from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
@@ -159,6 +161,10 @@ class BackendNode(Node):
         self._last_global_map_publish_s = -math.inf
         self._last_global_map_state: tuple[int, int] | None = None
         self._cached_global_map_pts: np.ndarray | None = None
+        self._cb_cond = threading.Condition()
+        self._active_callbacks = 0
+        self._stopping = False
+        self._finalize_summary: dict | None = None
         self.tf = TransformBroadcaster(self)
         self.create_subscription(
             Odometry, args.odometry_topic, self.on_odometry, 50, callback_group=MutuallyExclusiveCallbackGroup()
@@ -167,6 +173,7 @@ class BackendNode(Node):
             args.poll_s, self.poll, callback_group=MutuallyExclusiveCallbackGroup()
         )
         cfg = backend.config
+        cpp_available, cpp_error = accel.get_accel_status()
         config_label = "defaults" if args.config is None else str(args.config)
         self.get_logger().info(
             f"SLAM backend initialized: config={config_label} "
@@ -174,25 +181,67 @@ class BackendNode(Node):
             f"graph_gravity_sigma_rad={cfg.graph_gravity_sigma_rad} "
             f"min_loop_travel_m={cfg.min_loop_travel_m} min_loop_spacing_m={cfg.min_loop_spacing_m} "
             f"loop_max_jump_translation_m={cfg.loop_max_jump_translation_m} "
-            f"planar_ba={cfg.planar_ba_enabled} planar_ba_window_size={cfg.planar_ba_window_size} "
+            f"floor_gravity_world_calibration={cfg.floor_gravity_world_calibration} "
+            f"planar_ba={cfg.planar_ba_enabled} planar_ba_cpp_available={cpp_available} "
+            f"planar_ba_window_size={cfg.planar_ba_window_size} "
             f"planar_ba_every={cfg.planar_ba_every} planar_ba_global_every={cfg.planar_ba_global_every}"
         )
+        if cfg.planar_ba_enabled and not cpp_available:
+            self.get_logger().warning(
+                f"Planar BA enabled in config but C++ accelerator is unavailable ({cpp_error}); "
+                "falling back to periodic gravity PGO."
+            )
+        if cfg.floor_gravity_world_calibration:
+            self.get_logger().info(
+                "Indoor flat-floor gravity world calibration is enabled "
+                "(floor_gravity_world_calibration=True); use outdoor preset on sloped terrain."
+            )
+
+    def _enter_callback(self) -> bool:
+        with self._cb_cond:
+            if self._stopping:
+                return False
+            self._active_callbacks += 1
+            return True
+
+    def _exit_callback(self) -> None:
+        with self._cb_cond:
+            self._active_callbacks -= 1
+            if self._active_callbacks == 0:
+                self._cb_cond.notify_all()
+
+    def begin_shutdown_and_wait(self) -> None:
+        """拒收后续 ROS 回调并等待所有在途 poll/odometry 回调退出。"""
+        with self._cb_cond:
+            self._stopping = True
+            while self._active_callbacks > 0:
+                self._cb_cond.wait()
 
     def on_odometry(self, message: Odometry) -> None:
-        in_frame = message.header.frame_id or self.args.odom_frame
-        self._last_odom_header = (in_frame, message.header.stamp)
-        C = self.backend.T_world_odom
-        write_pose(message.pose.pose, (np.eye(4) if C is None else C) @ pose_matrix(message.pose.pose))
-        message.header.frame_id = self.args.world_frame
-        self.odometry_pub.publish(message)
+        if not self._enter_callback():
+            return
+        try:
+            in_frame = message.header.frame_id or self.args.odom_frame
+            self._last_odom_header = (in_frame, message.header.stamp)
+            C = self.backend.T_world_odom
+            write_pose(message.pose.pose, (np.eye(4) if C is None else C) @ pose_matrix(message.pose.pose))
+            message.header.frame_id = self.args.world_frame
+            self.odometry_pub.publish(message)
+        finally:
+            self._exit_callback()
 
     def poll(self) -> None:
-        if self.spool.is_dir():
-            for directory in ready_directories(self.spool):
-                self.ingest(directory)
-        self.publish_tf()
-        self.publish_global_map()
-        self.publish_status()
+        if not self._enter_callback():
+            return
+        try:
+            if self.spool.is_dir():
+                for directory in ready_directories(self.spool):
+                    self.ingest(directory)
+            self.publish_tf()
+            self.publish_global_map()
+            self.publish_status()
+        finally:
+            self._exit_callback()
 
     def publish_global_map(self, *, force: bool = False) -> bool:
         """Publish deduplicated world-frame global map at ``--global-map-hz`` or immediately after loop closure."""
@@ -280,6 +329,7 @@ class BackendNode(Node):
             "odom_frame": self._last_odom_header[0] if self._last_odom_header is not None else self.args.odom_frame,
             "T_world_odom": None if C is None else C.tolist(),
             "stats": self.backend.observability_stats(),
+            "finalize": self._finalize_summary,
         }
         return json.dumps(status, allow_nan=False)
 
@@ -303,20 +353,22 @@ class BackendNode(Node):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    prior = None if args.prior_map is None else MapStore.load(args.prior_map)
-    config = BackendConfig() if args.config is None else BackendConfig.from_json(args.config)
-    backend = SlamBackend(config, prior_map=prior)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    prior = None if args.prior_map is None else MapStore.load(args.prior_map)
+    config = BackendConfig() if args.config is None else BackendConfig.from_json(args.config)
+    backend = SlamBackend(config, prior_map=prior)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = BackendNode(args, backend)
     executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
+    exit_code = 0
     try:
         while not stop.is_set():
             executor.spin_once(timeout_sec=0.1)
     finally:
+        node.begin_shutdown_and_wait()
         timer = getattr(node, "_poll_timer", None)
         if timer is not None:
             if hasattr(timer, "cancel"):
@@ -324,18 +376,37 @@ def main(argv=None) -> int:
             if hasattr(node, "destroy_timer"):
                 node.destroy_timer(timer)
         executor.shutdown()
-        # Drain any final ready keyframes flushed by the frontend only after
-        # the executor has stopped so no poll callback can race on the spool.
+        # 所有在途回调已在 begin_shutdown_and_wait() 退出，主线程独占排空 spool 末帧。
         if node.spool.is_dir():
             for directory in ready_directories(node.spool):
                 node.ingest(directory)
         node.destroy_node()
         rclpy.shutdown()
         if args.save_map is not None:
-            backend.finalize()
-            backend.save_map(args.save_map)
+            try:
+                node._finalize_summary = backend.finalize()
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                node._finalize_summary = {
+                    "ran": False,
+                    "used_cpp": False,
+                    "committed": False,
+                    "error": err,
+                }
+                print(
+                    f"SLAM backend finalize() failed; saving current map anyway: {err}",
+                    file=sys.stderr,
+                )
+            try:
+                backend.save_map(args.save_map)
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(f"SLAM backend save_map() failed: {err}", file=sys.stderr)
+                exit_code = 1
         node.write_status_file()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
