@@ -14,6 +14,8 @@ file name; each ``kf_<epoch>_<sequence>.npz`` holds ``points_lidar`` and
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import re
 import shutil
@@ -27,7 +29,82 @@ import numpy as np
 from .keyframes import Keyframe, VisualObservation, transform_points, voxel_downsample
 
 SCHEMA = "embodied_navigation_map/v1"
-_MAP_NPZ_RE = re.compile(r"^kf_-?\d+_-?\d+(?:\.[A-Za-z0-9_]+)?(?:_visual)?\.npz$")
+
+
+@contextlib.contextmanager
+def _map_lock(directory: Path, *, exclusive: bool):
+    """目录级文件锁，防止并发 ``save()`` 与 ``load()`` 在清理旧代文件时相互干扰。"""
+    lock_path = directory / ".map.lock"
+    mode = "a+" if exclusive else "r+"
+    try:
+        fh = lock_path.open(mode if exclusive or lock_path.exists() else "a+", encoding="utf-8")
+    except OSError:
+        if exclusive:
+            raise
+        if lock_path.exists():
+            try:
+                fh = lock_path.open("r", encoding="utf-8")
+            except OSError:
+                yield
+                return
+        else:
+            yield
+            return
+    with fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str]:
+    """严格校验既有 ``map.json``（拒绝对软链、损坏或越界清单执行覆盖与清理）。"""
+    if map_json_path.is_symlink():
+        raise ValueError(f"{directory}: refusing to overwrite symlinked map.json")
+    if not map_json_path.exists():
+        return set()
+    if not map_json_path.is_file():
+        raise ValueError(f"{directory}: existing map.json is not a regular file")
+    try:
+        prev_doc = json.loads(map_json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError(f"{directory}: cannot overwrite unreadable/corrupt map.json ({error})") from error
+    if not isinstance(prev_doc, dict) or prev_doc.get("schema") != SCHEMA:
+        raise ValueError(f"{directory}: existing map.json schema is not {SCHEMA}")
+    prev_kfs = prev_doc.get("keyframes")
+    if not isinstance(prev_kfs, list):
+        raise ValueError(f"{directory}: existing map.json keyframes must be a list")
+    old_files: set[str] = set()
+    for prev_row in prev_kfs:
+        if not isinstance(prev_row, dict):
+            raise ValueError(f"{directory}: existing map.json keyframe entry must be an object")
+        raw_key = prev_row.get("key")
+        if (
+            not isinstance(raw_key, list)
+            or len(raw_key) != 2
+            or any(isinstance(k, bool) or not isinstance(k, int) for k in raw_key)
+        ):
+            raise ValueError(f"{directory}: invalid key in existing map.json: {raw_key!r}")
+        ep, seq = raw_key
+        raw_file = prev_row.get("file")
+        if (
+            not isinstance(raw_file, str)
+            or Path(raw_file).name != raw_file
+            or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[A-Za-z0-9_]+)?\.npz", raw_file)
+        ):
+            raise ValueError(f"{directory}: invalid file reference in existing map.json: {raw_file!r}")
+        old_files.add(raw_file)
+        raw_visual = prev_row.get("visual_file")
+        if raw_visual is not None:
+            if (
+                not isinstance(raw_visual, str)
+                or Path(raw_visual).name != raw_visual
+                or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[A-Za-z0-9_]+)?_visual\.npz", raw_visual)
+            ):
+                raise ValueError(f"{directory}: invalid visual_file reference in existing map.json: {raw_visual!r}")
+            old_files.add(raw_visual)
+    return old_files
 
 
 class MapStore:
@@ -73,133 +150,112 @@ class MapStore:
     def save(self, directory: Path) -> None:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
+        with _map_lock(directory, exclusive=True):
+            map_json_path = directory / "map.json"
+            old_referenced_files = _validate_existing_manifest(directory, map_json_path)
 
-        old_referenced_files: set[str] = set()
-        map_json_path = directory / "map.json"
-        if map_json_path.exists():
-            if not map_json_path.is_file():
-                raise ValueError(f"{directory}: existing map.json is not a regular file")
+            tag = uuid.uuid4().hex[:12]
+            staging = Path(tempfile.mkdtemp(dir=directory, prefix=".save_tmp."))
+            rows = []
+            staged_files: list[str] = []
+            moved_in: list[Path] = []
+            committed = False
             try:
-                prev_doc = json.loads(map_json_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
-                raise ValueError(f"{directory}: cannot overwrite unreadable/corrupt map.json ({error})") from error
-            if not isinstance(prev_doc, dict) or prev_doc.get("schema") != SCHEMA:
-                raise ValueError(f"{directory}: existing map.json schema is not {SCHEMA}")
-            prev_kfs = prev_doc.get("keyframes")
-            if not isinstance(prev_kfs, list):
-                raise ValueError(f"{directory}: existing map.json keyframes must be a list")
-            for prev_row in prev_kfs:
-                if not isinstance(prev_row, dict):
-                    raise ValueError(f"{directory}: existing map.json keyframe entry must be an object")
-                for field in ("file", "visual_file"):
-                    raw_name = prev_row.get(field)
-                    if raw_name is None:
-                        continue
-                    if not isinstance(raw_name, str) or Path(raw_name).name != raw_name or not _MAP_NPZ_RE.fullmatch(raw_name):
-                        raise ValueError(f"{directory}: invalid {field} reference in existing map.json: {raw_name!r}")
-                    old_referenced_files.add(raw_name)
-
-        tag = uuid.uuid4().hex[:12]
-        staging = Path(tempfile.mkdtemp(dir=directory, prefix=".save_tmp."))
-        rows = []
-        staged_files: list[str] = []
-        moved_in: list[Path] = []
-        committed = False
-        try:
-            for key, keyframe in self.keyframes.items():
-                name = f"kf_{key[0]}_{key[1]}.{tag}.npz"
-                if (directory / name).exists():
-                    raise FileExistsError(f"Refusing to overwrite existing map file: {directory / name}")
-                np.savez(staging / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
-                staged_files.append(name)
-                row = {
-                    "key": list(key),
-                    "stamp_ns": keyframe.stamp_ns,
-                    "T_odom_body": keyframe.T_odom_body.tolist(),
-                    "T_world_body": self.poses[key].tolist(),
-                    "T_body_lidar": keyframe.T_body_lidar.tolist(),
-                    "file": name,
-                }
-                if keyframe.visual is not None:
-                    vname = f"kf_{key[0]}_{key[1]}.{tag}_visual.npz"
-                    if (directory / vname).exists():
-                        raise FileExistsError(f"Refusing to overwrite existing visual file: {directory / vname}")
-                    save_kwargs = {
-                        "gray": keyframe.visual.gray,
-                        "K": keyframe.visual.K,
-                        "T_body_camera": keyframe.visual.T_body_camera,
-                        "stamp_ns": np.int64(keyframe.visual.stamp_ns),
+                for key, keyframe in self.keyframes.items():
+                    name = f"kf_{key[0]}_{key[1]}.{tag}.npz"
+                    if (directory / name).exists():
+                        raise FileExistsError(f"Refusing to overwrite existing map file: {directory / name}")
+                    np.savez(staging / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
+                    staged_files.append(name)
+                    row = {
+                        "key": list(key),
+                        "stamp_ns": keyframe.stamp_ns,
+                        "T_odom_body": keyframe.T_odom_body.tolist(),
+                        "T_world_body": self.poses[key].tolist(),
+                        "T_body_lidar": keyframe.T_body_lidar.tolist(),
+                        "file": name,
                     }
-                    if keyframe.visual.rgb is not None:
-                        save_kwargs["rgb"] = keyframe.visual.rgb
-                    np.savez_compressed(staging / vname, **save_kwargs)
-                    staged_files.append(vname)
-                    row["visual_file"] = vname
-                rows.append(row)
-            document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
-            (staging / "map.json").write_text(json.dumps(document), encoding="utf-8")
+                    if keyframe.visual is not None:
+                        vname = f"kf_{key[0]}_{key[1]}.{tag}_visual.npz"
+                        if (directory / vname).exists():
+                            raise FileExistsError(f"Refusing to overwrite existing visual file: {directory / vname}")
+                        save_kwargs = {
+                            "gray": keyframe.visual.gray,
+                            "K": keyframe.visual.K,
+                            "T_body_camera": keyframe.visual.T_body_camera,
+                            "stamp_ns": np.int64(keyframe.visual.stamp_ns),
+                        }
+                        if keyframe.visual.rgb is not None:
+                            save_kwargs["rgb"] = keyframe.visual.rgb
+                        np.savez_compressed(staging / vname, **save_kwargs)
+                        staged_files.append(vname)
+                        row["visual_file"] = vname
+                    rows.append(row)
+                document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
+                (staging / "map.json").write_text(json.dumps(document), encoding="utf-8")
 
-            for fname in staged_files:
-                dst = directory / fname
-                (staging / fname).replace(dst)
-                moved_in.append(dst)
-            (staging / "map.json").replace(map_json_path)
-            committed = True
-        except BaseException:
-            if not committed:
-                for dst in reversed(moved_in):
-                    try:
-                        dst.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            raise
-        finally:
-            if committed:
-                new_files = set(staged_files)
-                for expired in old_referenced_files - new_files:
-                    expired_path = directory / expired
-                    try:
-                        if not expired_path.is_symlink() and expired_path.is_file():
-                            expired_path.unlink()
-                    except OSError:
-                        pass
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+                for fname in staged_files:
+                    dst = directory / fname
+                    (staging / fname).replace(dst)
+                    moved_in.append(dst)
+                (staging / "map.json").replace(map_json_path)
+                committed = True
+            except BaseException:
+                if not committed:
+                    for dst in reversed(moved_in):
+                        try:
+                            dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                raise
+            finally:
+                if committed:
+                    new_files = set(staged_files)
+                    for expired in old_referenced_files - new_files:
+                        expired_path = directory / expired
+                        try:
+                            if not expired_path.is_symlink() and expired_path.is_file():
+                                expired_path.unlink()
+                        except OSError:
+                            pass
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
 
     @classmethod
     def load(cls, directory: Path) -> "MapStore":
         directory = Path(directory)
-        document = json.loads((directory / "map.json").read_text())
-        if document.get("schema") != SCHEMA:
-            raise ValueError(f"{directory}: schema is not {SCHEMA}")
-        store = cls(document["voxel_m"])
-        for row in document["keyframes"]:
-            key = tuple(row["key"])
-            with np.load(directory / Path(row["file"]).name) as arrays:
-                points, descriptor = arrays["points_lidar"], arrays["descriptor"]
-            visual = None
-            vfile = row.get("visual_file")
-            if vfile:
-                vpath = directory / Path(vfile).name
-                if vpath.is_file():
-                    with np.load(vpath, allow_pickle=False) as vdata:
-                        rgb = np.asarray(vdata["rgb"]) if "rgb" in vdata.files else None
-                        visual = VisualObservation(
-                            gray=np.asarray(vdata["gray"]),
-                            K=np.asarray(vdata["K"], dtype=np.float64),
-                            T_body_camera=np.asarray(vdata["T_body_camera"], dtype=np.float64),
-                            stamp_ns=int(np.asarray(vdata["stamp_ns"]).item()),
-                            rgb=rgb,
-                        )
-            keyframe = Keyframe(
-                key,
-                row["stamp_ns"],
-                np.array(row["T_odom_body"]),
-                np.array(row["T_body_lidar"]),
-                points,
-                visual=visual,
-            )
-            store.keyframes[key] = keyframe
-            store.poses[key] = np.array(row["T_world_body"])
-            store.descriptors[key] = descriptor
-        return store
+        with _map_lock(directory, exclusive=False):
+            document = json.loads((directory / "map.json").read_text())
+            if document.get("schema") != SCHEMA:
+                raise ValueError(f"{directory}: schema is not {SCHEMA}")
+            store = cls(document["voxel_m"])
+            for row in document["keyframes"]:
+                key = tuple(row["key"])
+                with np.load(directory / Path(row["file"]).name) as arrays:
+                    points, descriptor = arrays["points_lidar"], arrays["descriptor"]
+                visual = None
+                vfile = row.get("visual_file")
+                if vfile:
+                    vpath = directory / Path(vfile).name
+                    if vpath.is_file():
+                        with np.load(vpath, allow_pickle=False) as vdata:
+                            rgb = np.asarray(vdata["rgb"]) if "rgb" in vdata.files else None
+                            visual = VisualObservation(
+                                gray=np.asarray(vdata["gray"]),
+                                K=np.asarray(vdata["K"], dtype=np.float64),
+                                T_body_camera=np.asarray(vdata["T_body_camera"], dtype=np.float64),
+                                stamp_ns=int(np.asarray(vdata["stamp_ns"]).item()),
+                                rgb=rgb,
+                            )
+                keyframe = Keyframe(
+                    key,
+                    row["stamp_ns"],
+                    np.array(row["T_odom_body"]),
+                    np.array(row["T_body_lidar"]),
+                    points,
+                    visual=visual,
+                )
+                store.keyframes[key] = keyframe
+                store.poses[key] = np.array(row["T_world_body"])
+                store.descriptors[key] = descriptor
+            return store

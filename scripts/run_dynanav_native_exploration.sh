@@ -275,10 +275,10 @@ cleanup() {
                 kill -KILL -- "-$BACKEND" 2>/dev/null || true
                 kill -KILL "$BACKEND" 2>/dev/null || true
             fi
-        else
-            # 若组长已先退但孤立进程组仍有残留子进程（如冷编译子进程），在 wait 回收 PID 前清组。
-            kill -KILL -- "-$BACKEND" 2>/dev/null || true
         fi
+        # 在 wait 回收 PID 前统一清组，无论组长超时强杀、宽限期内自行退出还是先于 cleanup 退出，
+        # 都能确保隔离进程组内的残留子进程（如冷编译子进程）被安全回收且无 PID 复用风险。
+        kill -KILL -- "-$BACKEND" 2>/dev/null || true
     fi
     for pid in "${PIDS[@]}"; do
         child_status=0
@@ -466,6 +466,6 @@ while owned_child_running "$CAP"; do
     sleep .2
 done
 set +e; wait "$CAP"; CODE=$?; set -e
-echo "$CODE" > "$RUN/capture_exit.txt"
-printf 'capture_exit %s %s\n' "$CODE" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
+echo "$CODE" > "$RUN/capture_exit.txt" 2>/dev/null || true
+printf 'capture_exit %s %s\n' "$CODE" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log" 2>/dev/null || true
 exit "$CODE"

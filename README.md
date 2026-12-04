@@ -120,7 +120,7 @@ bash scripts/run_dynanav_native_exploration.sh
 bash scripts/run_dynanav_native_exploration.sh "$PROJECT_DATA_ROOT/embodied-navigation/runs/native-exploration/my-run"
 ```
 
-启动器负责构建/装配原生 SCAN 闭包、起 FAST-LIVO2 与 PCT/SCAN worker、绑定采集与估计器进程，并打印 run 目录。可选参数：`--until-stopped`、`--scan-prefix`、`--isaac-root`、`--pct-max-grid-cells`、`--overview-eye-base`、`--overview-focus-base`。完整边界见 [PCT/SCAN 说明](docs/dynanav-pct-scan.md)。
+启动器负责构建/装配原生 SCAN 闭包、起 FAST-LIVO2、SLAM 后端与 PCT/SCAN worker、绑定采集与估计器进程，并打印 run 目录。默认后端配置为 `configs/localization_mapping/slam_combined_lidar_gravity_ba.json`（室内平地重力校准 + 在线滑窗/全局定向平面 BA，冻结复制到 `<RUN>/configuration/slam_backend_config.json`）；室外坡道场景请传 `--backend-config configs/localization_mapping/slam_combined_lidar_ba_outdoor.json`（若从仓库根外调用，请传绝对路径或相对当前工作目录的路径）。其他可选参数：`--until-stopped`、`--backend-pose`、`--scan-prefix`、`--isaac-root`、`--pct-max-grid-cells`、`--overview-eye-base`、`--overview-focus-base`。完整边界见 [PCT/SCAN 说明](docs/dynanav-pct-scan.md)。
 
 ### 4.3 真值位姿调试模式
 

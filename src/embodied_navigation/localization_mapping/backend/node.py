@@ -288,7 +288,7 @@ class BackendNode(Node):
         if not target.exists():
             directory.rename(target)
 
-    def ingest(self, directory: Path) -> None:
+    def ingest(self, directory: Path) -> bool:
         directory = directory.resolve()
         if directory.parent != self.spool:
             raise RuntimeError(f"refusing to remove {directory} outside {self.spool}")
@@ -299,13 +299,14 @@ class BackendNode(Node):
         except ValueError as error:
             self.backend.last_error = str(error)
             self._quarantine(directory)
-            return
+            return False
         event = self.backend.ingest(keyframe)
         if "error" in event:
             self.get_logger().warning(event["error"])
             self._quarantine(directory)
-            return
+            return False
         shutil.rmtree(directory)
+        return True
 
     def publish_tf(self) -> None:
         C = self.backend.T_world_odom
@@ -353,7 +354,10 @@ class BackendNode(Node):
     def publish_status(self) -> None:
         payload = self._status_payload()
         self.status_pub.publish(String(data=payload))
-        self.write_status_file(payload)
+        try:
+            self.write_status_file(payload)
+        except OSError as error:
+            self.get_logger().warning(f"Failed to write runtime status file: {error}")
 
 
 def main(argv=None) -> int:
@@ -381,18 +385,24 @@ def main(argv=None) -> int:
             print(f"SLAM backend shutdown barrier failed: {err}", file=sys.stderr)
             exit_code = 1
 
-        try:
-            timer = getattr(node, "_poll_timer", None)
-            if timer is not None:
+        timer = getattr(node, "_poll_timer", None)
+        if timer is not None:
+            try:
                 if hasattr(timer, "cancel"):
                     timer.cancel()
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(f"SLAM backend timer cancel failed: {err}", file=sys.stderr)
+                exit_code = 1
+            try:
                 if hasattr(node, "destroy_timer"):
                     node.destroy_timer(timer)
-        except Exception as error:
-            err = f"{type(error).__name__}: {error}"
-            backend.last_error = err
-            print(f"SLAM backend timer teardown failed: {err}", file=sys.stderr)
-            exit_code = 1
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(f"SLAM backend timer destroy failed: {err}", file=sys.stderr)
+                exit_code = 1
 
         try:
             executor.shutdown()
@@ -413,7 +423,12 @@ def main(argv=None) -> int:
             ready_dirs = []
         for directory in ready_dirs:
             try:
-                node.ingest(directory)
+                if not node.ingest(directory):
+                    print(
+                        f"SLAM backend rejected keyframe during shutdown drain: {directory.name}",
+                        file=sys.stderr,
+                    )
+                    exit_code = 1
             except Exception as error:
                 err = f"{type(error).__name__}: {error}"
                 backend.last_error = err
@@ -455,6 +470,7 @@ def main(argv=None) -> int:
                     f"SLAM backend finalize() failed; saving current map anyway: {err}",
                     file=sys.stderr,
                 )
+                exit_code = 1
             try:
                 backend.save_map(args.save_map)
             except Exception as error:

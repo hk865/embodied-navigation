@@ -428,6 +428,78 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             self.assertEqual(done.returncode, 42, done.stdout + done.stderr)
             self.assertEqual((root / "run_nonzero/backend_exit.txt").read_text().strip(), "42")
 
+        # 3. Verify orphaned grandchild in backend PGID is killed even when group leader exits cleanly on SIGTERM.
+        with tempfile.TemporaryDirectory(prefix="launcher-pgid-orphan-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            child_pid_file = root / "orphan_child.pid"
+            (root / "python_transport.py").write_text(
+                f"""import pathlib, signal, subprocess, sys, threading, time
+child_pid_file = pathlib.Path({str(child_pid_file)!r})
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output')+1])
+    (run/'interactive').mkdir(parents=True)
+    time.sleep(.4)
+elif args and args[0] == '-m':
+    proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    child_pid_file.write_text(str(proc.pid))
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    stop.wait()
+    if '--save-map' in args:
+        save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{{"schema":"embodied_navigation_map/v1","keyframes":[]}}\\n')
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_orphan"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            orphan_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            # Give OS a brief moment to clean up SIGKILLed process, then assert it is gone.
+            deadline = threading.Event()
+            for _ in range(20):
+                try:
+                    os.kill(orphan_pid, 0)
+                    deadline.wait(0.05)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(orphan_pid, 0)
+
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
         non_backend_pos = text.index('[[ -n "$BACKEND" && "$pid" == "$BACKEND" ]] && continue')
@@ -979,11 +1051,95 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                 signal.signal(signal.SIGINT, orig_sigint)
                 signal.signal(signal.SIGTERM, orig_sigterm)
 
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)
             self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 2)
             status_data = json.loads(status_file.read_text(encoding="utf-8"))
             self.assertIn("simulated finalize failure", status_data["finalize"]["error"])
             self.assertIn("simulated finalize failure", status_data["last_error"])
+
+    def test_node_main_survives_runtime_status_write_error_and_flags_rejected_drain_frame(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-rt-status-drain-rej-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            frames = _fixture_spool_frames(count=3)
+            F.write_spool(spool, [frames[0]], epoch=0, first_sequence=0)
+
+            events: list[str] = []
+            spin_calls = 0
+
+            class _TwoPollExecutor:
+                def __init__(self, num_threads=2):
+                    self._node = None
+
+                def add_node(self, node):
+                    self._node = node
+
+                def spin_once(self, timeout_sec=0.1):
+                    nonlocal spin_calls
+                    spin_calls += 1
+                    if spin_calls == 1:
+                        # Runtime status write error during poll #1 must NOT crash the spin loop.
+                        for cb in self._node._callbacks:
+                            cb()
+                        F.write_spool(spool, [frames[1]], epoch=0, first_sequence=1)
+                    elif spin_calls == 2:
+                        # Poll #2 must still ingest kf_0_1 despite earlier status write error.
+                        for cb in self._node._callbacks:
+                            cb()
+                        # Add one bad keyframe + one healthy keyframe for shutdown drain.
+                        bad_dir = spool / "kf_0_2"
+                        bad_dir.mkdir(parents=True)
+                        (bad_dir / "metadata.json").write_text("{corrupt", encoding="utf-8")
+                        (bad_dir / "points_lidar.pcd").write_text("DATA ascii\n0 0 0\n", encoding="utf-8")
+                        F.write_spool(spool, [frames[2]], epoch=0, first_sequence=3)
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_TwoPollExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with mock.patch.dict(sys.modules, stubs):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    orig_write_status = node_mod.BackendNode.write_status_file
+
+                    def _fail_runtime_status_only(self_node, payload=None):
+                        if payload is not None:
+                            raise OSError("transient runtime status error")
+                        return orig_write_status(self_node, payload=None)
+
+                    with mock.patch.object(node_mod.BackendNode, "write_status_file", _fail_runtime_status_only):
+                        rc = node_mod.main(
+                            [
+                                "--spool",
+                                str(spool),
+                                "--odometry-topic",
+                                "/dynanav/rtx_livo/post_vio_odometry",
+                                "--namespace",
+                                "/dynanav/backend",
+                                "--config",
+                                str(INDOOR_PLANAR_BA_CONFIG),
+                                "--save-map",
+                                str(save_map_dir),
+                                "--status-file",
+                                str(status_file),
+                            ]
+                        )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            # Rejected keyframe during shutdown drain sets rc=1 while still draining healthy kf_0_3.
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 3)
+            self.assertTrue((spool / "rejected_kf_0_2").is_dir())
+            self.assertFalse((spool / "kf_0_3").exists())
+            self.assertEqual(json.loads(status_file.read_text(encoding="utf-8"))["keyframes"], 3)
 
     def test_map_store_save_rejects_corrupt_manifest_preserves_unrelated_files_and_cleans_expired(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mapstore-atomic-") as td:
@@ -1050,20 +1206,58 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertTrue((target / "extra_dir" / "notes.json").is_file())
             self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
 
-            # 4. Corrupt or non-canonical existing map.json rejects overwrite before modifying target.
+            # 4. Corrupt, mismatched, missing-file, or symlinked existing map.json rejects overwrite cleanly.
             corrupt_dir = root / "corrupt_map"
             corrupt_dir.mkdir()
             (corrupt_dir / "README.txt").write_text("untouched", encoding="utf-8")
             for bad_content in (
                 "{not json",
                 json.dumps({"schema": "wrong_schema", "keyframes": []}),
-                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"file": "README.txt"}]}),
+                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0], "file": "README.txt"}]}),
+                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0], "file": "kf_0_9.npz"}]}),
+                json.dumps({"schema": "embodied_navigation_map/v1", "keyframes": [{"key": [0, 0]}]}),
             ):
                 (corrupt_dir / "map.json").write_text(bad_content, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     store_b.save(corrupt_dir)
                 self.assertEqual((corrupt_dir / "README.txt").read_text(encoding="utf-8"), "untouched")
                 self.assertEqual(list(corrupt_dir.glob("kf_*.npz")), [])
+
+            sym_dir = root / "symlink_map"
+            sym_dir.mkdir()
+            (sym_dir / "outside.json").write_text("{}", encoding="utf-8")
+            (sym_dir / "map.json").symlink_to(sym_dir / "outside.json")
+            with self.assertRaises(ValueError):
+                store_b.save(sym_dir)
+            self.assertTrue((sym_dir / "map.json").is_symlink())
+
+            # 5. Concurrent save() + load() under directory lock never sees ENOENT or corrupt JSON.
+            concurrent_dir = root / "concurrent_map"
+            store_a.save(concurrent_dir)
+            errors: list[Exception] = []
+
+            def _writer():
+                try:
+                    for i in range(6):
+                        (store_a if i % 2 == 0 else store_b).save(concurrent_dir)
+                except Exception as exc:
+                    errors.append(exc)
+
+            def _reader():
+                try:
+                    for _ in range(12):
+                        loaded = MapStore.load(concurrent_dir)
+                        self.assertEqual(len(loaded.keyframes), 2)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t_w = threading.Thread(target=_writer)
+            t_r = threading.Thread(target=_reader)
+            t_w.start()
+            t_r.start()
+            t_w.join(timeout=10.0)
+            t_r.join(timeout=10.0)
+            self.assertEqual(errors, [])
 
     def test_planar_ba_degraded_without_cpp_accel_falls_back_to_periodic_gravity_pgo(self) -> None:
         world = F.make_world()
@@ -1147,7 +1341,38 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                 self.assertIn("cache/source", err)
                 self.assertTrue(accel._LOADED)
 
-                # 2. Symbol bind AttributeError on stale .so must degrade cleanly with _LOADED=True.
+                # 2. Cold-cache PermissionError in _find_eigen_include() must degrade cleanly and allow BackendNode init.
+                accel._LOADED = False
+                accel._LIB = None
+                accel._LOAD_ERROR = None
+                with (
+                    mock.patch.object(accel, "_cache_dir", return_value=so_dir / "empty_cache"),
+                    mock.patch.object(accel, "_find_eigen_include", side_effect=PermissionError("eigen chmod 000")),
+                ):
+                    avail, err = accel.get_accel_status()
+                    self.assertFalse(avail)
+                    self.assertIsNotNone(err)
+                    self.assertIn("toolchain/Eigen3", err)
+                    events: list[str] = []
+                    with mock.patch.dict(sys.modules, _make_ros_stubs(events)):
+                        sys.modules.pop(NODE_MODULE, None)
+                        node_mod = importlib.import_module(NODE_MODULE)
+                        args = node_mod.parse_args(
+                            [
+                                "--spool",
+                                str(td),
+                                "--odometry-topic",
+                                "/odom",
+                                "--namespace",
+                                "/backend",
+                                "--config",
+                                str(INDOOR_PLANAR_BA_CONFIG),
+                            ]
+                        )
+                        node = node_mod.BackendNode(args, SlamBackend(BackendConfig.from_json(INDOOR_PLANAR_BA_CONFIG)))
+                        self.assertFalse(node.backend.observability_stats()["planar_ba_cpp_available"])
+
+                # 3. Symbol bind AttributeError on stale .so must degrade cleanly with _LOADED=True.
                 accel._LOADED = False
                 accel._LIB = None
                 accel._LOAD_ERROR = None

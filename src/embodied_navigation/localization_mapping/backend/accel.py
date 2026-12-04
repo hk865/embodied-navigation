@@ -59,8 +59,11 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
     except OSError as error:
         return None, f"failed to probe C++ accelerator cache/source: {error}"
     if not so_cached:
-        cxx = shutil.which("g++")
-        eigen_inc = _find_eigen_include()
+        try:
+            cxx = shutil.which("g++")
+            eigen_inc = _find_eigen_include()
+        except OSError as error:
+            return None, f"failed to probe C++ toolchain/Eigen3: {error}"
         if cxx is None:
             return None, "g++ not found in PATH"
         if eigen_inc is None:
