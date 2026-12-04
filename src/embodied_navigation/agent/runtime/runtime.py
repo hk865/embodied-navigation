@@ -16,6 +16,7 @@ from embodied_navigation.agent.runtime.types import (
     AssistantTurn,
     FinishCheckResult,
     ImageAttachment,
+    StrictIngestParityError,
     ToolCall,
     ToolResult,
     ToolSpec,
@@ -135,6 +136,8 @@ class EmbodiedAgentRuntime:
 
         try:
             raw_res = handler(call)
+        except StrictIngestParityError:
+            raise
         except Exception as exc:
             raw_res = ToolResult(
                 call_id=call.call_id,

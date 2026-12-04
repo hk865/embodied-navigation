@@ -307,28 +307,52 @@ class ObjectNavFinishVerifier:
                     if aligned_live:
                         meas_K = live_K
                         meas_T_bc = live_T_bc
+                        meas_T_wb = None
+                        meas_origin_xy = None
                     elif (
                         cur_obs is not None
                         and cur_obs.depth_16bit_png_ref
                         and Path(cur_obs.depth_16bit_png_ref).is_file()
                         and "K" in obs_meta
                         and "T_body_cam_optical" in obs_meta
+                        and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
                     ):
-                        # 若关键帧与实时深度帧位姿或标定不一致，回读该关键帧自身冻结深度图以杜绝跨帧混用
+                        # 若关键帧与实时深度帧位姿或标定不一致，回读该关键帧自身冻结深度图并将空间点投回世界系计算相对当前机器人基座的水平距离
                         depth_m = load_depth_16bit_png(
                             Path(cur_obs.depth_16bit_png_ref),
                             scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
                         )
                         meas_K = obs_meta["K"]
                         meas_T_bc = obs_meta["T_body_cam_optical"]
+                        meas_T_wb = self.daemon.memory.graph.keyframe_poses[kf_id]
+                        meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    elif cur_obs is not None:
+                        # 无冻结深度（或缺少标定/位姿）时严禁把旧帧框直接套用到错位实时深度图
+                        res = FinishCheckResult(
+                            allowed=False,
+                            reason="stale_current_keyframe_for_surface_gate",
+                            metadata={
+                                **ver.to_dict(),
+                                "current_kf_id": kf_id,
+                                "hint": "Current keyframe observation is misaligned with live pose and lacks frozen depth; re-inspect before stopping.",
+                            },
+                        )
+                        return self._finalize_gate_result(res)
                     else:
                         meas_K = live_K
                         meas_T_bc = live_T_bc
+                        meas_T_wb = None
+                        meas_origin_xy = None
+                else:
+                    meas_T_wb = None
+                    meas_origin_xy = None
                 measured_surface_m = measure_detection_foreground_depth_m(
                     depth_m,
                     surface_det,
                     K=meas_K,
                     T_body_cam_optical=meas_T_bc,
+                    T_world_body=meas_T_wb,
+                    origin_world_xy=meas_origin_xy,
                 )
                 bearing_deg = float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
                 grid = getattr(self.daemon, "occ_grid", None)

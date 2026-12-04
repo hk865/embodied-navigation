@@ -7,6 +7,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+class StrictIngestParityError(RuntimeError):
+    """严格四向环视入库缺视角时的致命运行时异常，必须立即终止当前回合而不得被吞为普通工具错。"""
+
+    def __init__(self, message: str, *, missing_views: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.missing_views: tuple[str, ...] = tuple(str(v) for v in missing_views)
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """单个可由 Agent 调用的工具的 JSON-schema 定义。"""

@@ -16,6 +16,7 @@ from embodied_navigation.agent.tools.embodied_tools import (
 )
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
+    StrictIngestParityError,
     SurroundViewSpec,
     normalize_ingest_views,
     normalize_memory_backend,
@@ -870,16 +871,8 @@ class HabitatWorldDaemon:
             rgb = obs["color_sensor"][:, :, :3]
         depth = obs[front_spec.depth_uuid]
         front_K = self._build_camera_K(depth, has_sensor_pose=front_has_sp)
-        self.occ_grid.update(
-            depth,
-            front_xyz,
-            front_yaw,
-            camera_height_m=front_cam_h,
-            K=front_K,
-            T_body_cam_optical=front_T_bc,
-        )
 
-        # 若启用四向环视入库，同步融合右/后/左相机深度到占据栅格并预解析各视角外参
+        # 先完成四向环视全部侧视观测的完整性校验；严格模式缺失任何视角时在污染占据栅格前立刻报错中止
         aux_views: list[
             tuple[
                 SurroundViewSpec,
@@ -909,14 +902,6 @@ class HabitatWorldDaemon:
                         self._resolve_view_pose_mem(vspec, robot_mem, yaw_rad, sensor_poses)
                     )
                     v_K = self._build_camera_K(v_depth, has_sensor_pose=v_has_sp)
-                    self.occ_grid.update(
-                        v_depth,
-                        v_xyz,
-                        v_yaw,
-                        camera_height_m=v_cam_h,
-                        K=v_K,
-                        T_body_cam_optical=v_T_bc,
-                    )
                     aux_views.append(
                         (vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_K, v_T_bc, v_has_sp)
                     )
@@ -926,9 +911,28 @@ class HabitatWorldDaemon:
                 self.missing_ingest_view_names.update(missing_views)
                 self.incomplete_surround_frames += 1
                 if self.strict_ingest_parity:
-                    raise RuntimeError(
-                        f"strict surround4 ingest missing side camera observations: {missing_views}"
+                    raise StrictIngestParityError(
+                        f"strict surround4 ingest missing side camera observations: {missing_views}",
+                        missing_views=tuple(missing_views),
                     )
+
+        self.occ_grid.update(
+            depth,
+            front_xyz,
+            front_yaw,
+            camera_height_m=front_cam_h,
+            K=front_K,
+            T_body_cam_optical=front_T_bc,
+        )
+        for vspec, v_rgb, v_depth, v_xyz, v_yaw, v_cam_h, T_world_view, v_K, v_T_bc, v_has_sp in aux_views:
+            self.occ_grid.update(
+                v_depth,
+                v_xyz,
+                v_yaw,
+                camera_height_m=v_cam_h,
+                K=v_K,
+                T_body_cam_optical=v_T_bc,
+            )
 
         pos_arr = np.asarray(robot_mem, dtype=np.float64)
         med_depth = self._median_valid_depth(depth)
@@ -1463,14 +1467,13 @@ class HabitatWorldDaemon:
             if getattr(stair, "keyframe_ids", None)
             and set(stair.keyframe_ids).issubset(visible_obs)
         ]
-        if not safe_doors and not safe_stairs:
-            return
 
         class _PrefixSkeletonProxy:
             def __init__(self, doorways: list[Any], stairs: list[Any]) -> None:
                 self.doorways = doorways
                 self.stairs = stairs
 
+        # 即使当前前缀下门洞或楼梯为空，也必须调用 attach_scene_graph_skeleton 清理已失效的历史骨架边
         hybrid_store.attach_scene_graph_skeleton(_PrefixSkeletonProxy(safe_doors, safe_stairs))
 
     def _replay_local_updates(
@@ -1479,6 +1482,8 @@ class HabitatWorldDaemon:
         *,
         max_ns: int | None = None,
         max_rev: int | None = None,
+        skip_nids: set[str] | frozenset[str] = (),
+        force_ts_ns: int | None = None,
     ) -> None:
         """按严格因果边界将历史非刚体局部修正逐批重放到目标检索器上。"""
         for upd_ts, upd_rev, upd_map in self._applied_local_updates:
@@ -1488,10 +1493,16 @@ class HabitatWorldDaemon:
                 continue
             grouped_by_ts: dict[int, dict[str, tuple[str, Any]]] = {}
             for nid, upd in upd_map.items():
+                if nid in skip_nids:
+                    continue
                 if nid not in retriever.graph._nodes or nid not in retriever.voxel_index._entities:
                     continue
                 node = retriever.graph._nodes[nid]
-                eff_ts = max(int(upd_ts), int(node.created_ns))
+                snap = node.resolve_snapshot(as_of_ns=max_ns, pose_revision=max_rev)
+                base_ns = int(snap.ts_ns) if snap is not None else int(node.created_ns)
+                eff_ts = max(int(upd_ts), base_ns)
+                if force_ts_ns is not None:
+                    eff_ts = max(eff_ts, int(force_ts_ns))
                 if max_ns is not None and eff_ts > int(max_ns):
                     continue
                 grouped_by_ts.setdefault(eff_ts, {})[nid] = (upd[0], upd[1])
@@ -1745,6 +1756,7 @@ class HabitatWorldDaemon:
                     staged_hybrid.reproject_from_ledger(
                         staged_ledger, as_of_ns=ts_ns, pose_revision=rev_int
                     )
+                self._attach_prefix_safe_skeleton(staged_hybrid, graph=staged_memory.graph)
 
             if self.tree_retriever is not None:
                 rebuilt_in_stage = bool(self._hybrid_dirty and staged_ledger._observations)
@@ -1753,6 +1765,25 @@ class HabitatWorldDaemon:
                     staged_ret.appearance_index = copy.deepcopy(live_app)  # type: ignore[assignment]
                 else:
                     staged_ret = copy.deepcopy(self.tree_retriever)
+                    # 干净缓存分支同样需要基于重投影后的新门洞/楼梯骨架撤销已失效的拓扑骨架边，并保留历史前缀边与零里程计重算
+                    if staged_hybrid is not None:
+                        active_skel_ids = {str(e.edge_id) for e in staged_hybrid.skeleton_edges}
+                        revoked_eids: list[str] = []
+                        for eid, edge in list(staged_ret.graph._edges.items()):
+                            if eid.endswith("::rev"):
+                                continue
+                            if eid.startswith("topo_skel:"):
+                                raw_sid = eid[len("topo_skel:"):]
+                                if raw_sid.startswith(("door_", "stair_")) and raw_sid not in active_skel_ids:
+                                    revoked_eids.append(eid)
+                            elif eid.startswith("gateway:") and edge.metadata.get("relation") in ("doorway_pass", "stair_link"):
+                                if not any(eid.startswith(f"gateway:{sid}:") for sid in active_skel_ids):
+                                    revoked_eids.append(eid)
+                        for eid in revoked_eids:
+                            for full_eid in (eid, eid + "::rev"):
+                                if full_eid in staged_ret.graph._edge_history:
+                                    staged_ret.graph._edge_history[full_eid][(ts_ns, rev_int)] = None
+                                    staged_ret.graph._refresh_latest_edge(full_eid)
                 staged_ret.sync_from_sources(
                     staged_ledger,
                     hybrid_store=staged_hybrid,
@@ -1762,8 +1793,14 @@ class HabitatWorldDaemon:
                     as_of_ns=ts_ns,
                     pose_revision=rev_int,
                 )
-                if rebuilt_in_stage and self._applied_local_updates:
-                    self._replay_local_updates(staged_ret, max_ns=ts_ns, max_rev=rev_int)
+                if self._applied_local_updates:
+                    self._replay_local_updates(
+                        staged_ret,
+                        max_ns=ts_ns,
+                        max_rev=rev_int,
+                        skip_nids=set(clean_local_updates.keys()),
+                        force_ts_ns=(None if rebuilt_in_stage else ts_ns),
+                    )
                 if clean_local_updates:
                     staged_ret.on_loop_closure(
                         {},
@@ -1771,10 +1808,16 @@ class HabitatWorldDaemon:
                         non_rigid_local_updates=clean_local_updates,
                     )
 
-        # 沙箱推演全部通过，一次性原子提交全部分量并原地回写原 memory / appearance_index 保持外部持有引用与只读分片
+        # 沙箱推演全部通过，一次性原子提交全部分量并原地回写原 memory / ObjectNode / appearance_index 保持外部持有引用与只读分片
         if published_ns is None:
             staged_memory.allocate_step_seq()
         self.causal_ledger = staged_ledger
+        prev_objects = self.memory.graph.objects
+        for oid, new_node in staged_memory.graph.objects.items():
+            old_node = prev_objects.get(oid)
+            if old_node is not None and old_node is not new_node:
+                old_node.__dict__.update(new_node.__dict__)
+                staged_memory.graph.objects[oid] = old_node
         self.memory.graph.__dict__.update(staged_memory.graph.__dict__)
         staged_memory.graph = self.memory.graph
         self.memory.__dict__.update(staged_memory.__dict__)
@@ -2112,11 +2155,10 @@ class HabitatWorldDaemon:
             )
         out_root = self.output_dir.resolve()
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        is_past_ns = as_of_ns is not None and int(as_of_ns) < int(self._last_ledger_ts_ns)
-        is_past_rev = pose_revision is not None and int(pose_revision) < int(self.pose_revision)
 
-        # 历史前缀回放绝不可调用当前实时 vision_client.segment_text 冒充“截至当时已知”，仅从因果账本读取历史已学链接
-        if self.memory_backend == "tree_graph" and (is_past_ns or is_past_rev):
+        # 任何显式传入 as_of_ns 或 pose_revision 的因果前缀查询都必须完全确定性且无副作用，
+        # 绝不可调用当前实时 vision_client.segment_text 或改写 total_deferred_hits，保证跨写入的前缀不变性
+        if self.memory_backend == "tree_graph" and is_explicit_prefix:
             prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
             q_tokens = {tok for tok in str(query or "").lower().replace("_", " ").split() if len(tok) >= 2}
             hits: list[dict[str, Any]] = []

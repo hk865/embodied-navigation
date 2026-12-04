@@ -6,11 +6,15 @@ import math
 from pathlib import Path
 
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
+from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
 from embodied_navigation.agent.tools.observation_views import (
+    SURROUND_VIEW_SPECS,
+    backproject_bearing_depth_to_body_xyz,
     build_compact_map_digest,
     render_map_attachments,
 )
+from embodied_navigation.localization_mapping.backend.pose_graph import invert
 from embodied_navigation.planning.exploration.habitat_memory_runner import (
     depth_bearing_to_local_xy,
     measure_depth_bearing_patch,
@@ -103,14 +107,11 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             max_l3_images=2,
         )
     )
-    scan_kwargs: dict[str, object] = {"max_kfs": 2}
-    if c2f.get("as_of_ns") is not None or c2f.get("pose_revision") is not None:
-        scan_kwargs["as_of_ns"] = c2f.get("as_of_ns")
-        scan_kwargs["pose_revision"] = c2f.get("pose_revision")
+    # 实时 query_world 不透传历史前缀参数，确保即时扫帧只由实时代理查询触发；历史前缀回放由显式调用方负责
     def_hits, def_rgbs = daemon.deferred_scan_keyframes(
         q,
         c2f["top_keyframes"],
-        **scan_kwargs,  # type: ignore[arg-type]
+        max_kfs=2,
     )
     safe_objs = [
         {k: v for k, v in o.items() if k in _VLM_OBJECT_WHITELIST}
@@ -288,20 +289,52 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     except (TypeError, ValueError):
         bearing = 0.0
     obs = daemon.sim.get_sensor_observations()
-    patch = measure_depth_bearing_patch(obs["depth_sensor"], bearing, hfov_deg=ctx.cam_hfov_deg)
-    if patch is None:
-        return ToolResult(
-            call_id=call.call_id,
-            name=call.name,
-            payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
+    depth_arr = obs.get("depth_sensor")
+    live_K = None
+    live_T_bc = None
+    live_T_wb = None
+    if hasattr(daemon, "_resolve_view_pose_mem") and hasattr(daemon, "_build_camera_K") and depth_arr is not None:
+        robot_mem, yaw_rad, _ = daemon.agent_pose()
+        sensor_poses = capture_sensor_poses(daemon.sim)
+        _, _, _, live_T_wb, live_T_bc, has_sp = daemon._resolve_view_pose_mem(
+            SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
         )
-    d_meas, ext_xyz = patch
-    lx, ly = depth_bearing_to_local_xy(d_meas, bearing)
+        live_K = daemon._build_camera_K(depth_arr, has_sensor_pose=has_sp)
+    bp = backproject_bearing_depth_to_body_xyz(
+        depth_arr,
+        bearing,
+        hfov_deg=ctx.cam_hfov_deg,
+        K=live_K,
+        T_body_cam_optical=live_T_bc,
+    )
+    if bp is None:
+        patch = measure_depth_bearing_patch(depth_arr, bearing, hfov_deg=ctx.cam_hfov_deg) if depth_arr is not None else None
+        if patch is None:
+            return ToolResult(
+                call_id=call.call_id,
+                name=call.name,
+                payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
+            )
+        d_meas, ext_xyz = patch
+        lx_live, ly_live = depth_bearing_to_local_xy(d_meas, bearing)
+        lz_live = 0.0
+    else:
+        (lx_live, ly_live, lz_live), ext_xyz, d_meas = bp
+
+    local_for_kf = [lx_live, ly_live, lz_live]
+    kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
+    if live_T_wb is not None and kf_pose is not None:
+        # 若当前位姿已相对 current_kf_id 移动，先把机体系坐标转换回 current_kf_id 锚定坐标系，同时保留相对当前基座的水平距
+        T_kf_world = invert(kf_pose)
+        p_world = live_T_wb[:3, :3] @ [lx_live, ly_live, lz_live] + live_T_wb[:3, 3]
+        p_kf = T_kf_world[:3, :3] @ p_world + T_kf_world[:3, 3]
+        local_for_kf = [float(p_kf[0]), float(p_kf[1]), float(p_kf[2])]
+
     seq = daemon.memory.allocate_step_seq()
     node, fusion_status = daemon.memory.add_or_fuse_object_with_status(
         label=label,
         keyframe_id=daemon.current_kf_id,
-        local_xyz=[lx, ly, 0.0],
+        local_xyz=local_for_kf,
         local_extent_xyz=ext_xyz,
         confidence=0.8,
         producer="vlm_depth_grounded",
@@ -340,7 +373,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             node.object_id,
             keyframe_id=daemon.current_kf_id,
             label=node.label,
-            local_xyz=[lx, ly, 0.0],
+            local_xyz=local_for_kf,
             extent_xyz=ext_xyz,
             confidence=0.8,
         )
@@ -351,7 +384,7 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             "grounded": True,
             "object_id": node.object_id,
             "label": node.label,
-            "surface_dist_m": round(math.hypot(lx, ly), 2),
+            "surface_dist_m": round(math.hypot(lx_live, ly_live), 2),
             "planar_depth_m": d_meas,
             "height_valid": False,
             "keyframe_id": daemon.current_kf_id,

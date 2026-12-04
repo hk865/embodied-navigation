@@ -368,6 +368,9 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         allow_evidence_write = (new_verified or not old_verified) and not (
             old_is_sensor and new_is_non_sensor
         )
+        if not allow_evidence_write:
+            # 低可信来源被拒绝时必须零副作用返回，不得污染原对象的 attributes/description/embedding
+            return best_match, "blocked_low_trust"
         is_new_kf = keyframe_id not in meta.keyframe_local_obs
         local_t = (float(local_arr[0]), float(local_arr[1]), float(local_arr[2]))
 

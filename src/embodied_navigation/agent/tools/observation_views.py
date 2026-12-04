@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from embodied_navigation.agent.runtime import ImageAttachment
+from embodied_navigation.agent.runtime import ImageAttachment, StrictIngestParityError
 from embodied_navigation.agent.tools.observation_frames import ObservationFrameStore
 from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
 
@@ -582,11 +582,14 @@ def measure_detection_foreground_depth_m(
     percentile: float = 20.0,
     K: np.ndarray | Sequence[Sequence[float]] | None = None,
     T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_world_body: np.ndarray | Sequence[Sequence[float]] | None = None,
+    origin_world_xy: Sequence[float] | None = None,
 ) -> float | None:
-    """从掩码或内缩边框内的实时深度图中测量水平前景表面距离（米）。
+    """从掩码或内缩边框内的深度图中测量相对当前机器人基座的水平前景表面距离（米）。
 
-    当提供相机内参矩阵 ``K`` 或光学系外参 ``T_body_cam_optical`` 时，先按光学坐标系反投影并变换到机体坐标系，
-    再取机体水平面上 ``sqrt(x^2 + y^2)``，确保俯仰角或标定主点场景与建图射线完全一致。
+    当提供相机内参矩阵 ``K`` 或光学系外参 ``T_body_cam_optical`` 时，先按光学坐标系反投影并变换到机体坐标系；
+    若同时提供冻结关键帧对应的 ``T_world_body`` 与当前机器人基座平面坐标 ``origin_world_xy``，则进一步投影到
+    世界坐标并计算到当前机器人基座的水平距离 ``sqrt((wx-rx)^2 + (wy-ry)^2)``。
     """
     if depth_m is not None and isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0:
         arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
@@ -636,18 +639,38 @@ def measure_detection_foreground_depth_m(
                     fy = fx
                     cx = 0.5 * w
                     cy = 0.5 * h
+                pts_opt = np.column_stack((
+                    (xs_kept - cx) * d_kept / fx,
+                    (ys_kept - cy) * d_kept / fy,
+                    d_kept,
+                ))
                 if T_body_cam_optical is not None:
                     T_bc = np.asarray(T_body_cam_optical, dtype=np.float64)
-                    pts_opt = np.column_stack((
-                        (xs_kept - cx) * d_kept / fx,
-                        (ys_kept - cy) * d_kept / fy,
-                        d_kept,
-                    ))
                     pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
-                    horiz = np.hypot(pts_body[:, 0], pts_body[:, 1])
+                    if T_world_body is not None and origin_world_xy is not None:
+                        T_wb = np.asarray(T_world_body, dtype=np.float64)
+                        pts_world = pts_body @ T_wb[:3, :3].T + T_wb[:3, 3]
+                        horiz = np.hypot(
+                            pts_world[:, 0] - float(origin_world_xy[0]),
+                            pts_world[:, 1] - float(origin_world_xy[1]),
+                        )
+                    else:
+                        horiz = np.hypot(pts_body[:, 0], pts_body[:, 1])
+                elif T_world_body is not None and origin_world_xy is not None:
+                    # 无显式相机外参时按标准光学系（前=+Z, 左=-X, 上=-Y）先转机体再转世界系
+                    pts_body = np.column_stack((pts_opt[:, 2], -pts_opt[:, 0], -pts_opt[:, 1]))
+                    T_wb = np.asarray(T_world_body, dtype=np.float64)
+                    pts_world = pts_body @ T_wb[:3, :3].T + T_wb[:3, 3]
+                    horiz = np.hypot(
+                        pts_world[:, 0] - float(origin_world_xy[0]),
+                        pts_world[:, 1] - float(origin_world_xy[1]),
+                    )
                 else:
                     horiz = np.hypot(d_kept, (xs_kept - cx) * d_kept / fx)
                 return round(float(np.percentile(horiz, float(percentile))), 3)
+
+    if T_world_body is not None and origin_world_xy is not None:
+        return None
 
     for attr in ("surface_distance_m", "planar_depth_m"):
         val = getattr(det, attr, None)
@@ -666,6 +689,90 @@ def measure_detection_foreground_depth_m(
     return None
 
 
+def backproject_bearing_depth_to_body_xyz(
+    depth_m: np.ndarray | None,
+    bearing_deg: float,
+    *,
+    hfov_deg: float = 90.0,
+    min_range_m: float = 0.25,
+    max_range_m: float = 10.0,
+    band_half_deg: float = 6.0,
+    K: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float] | None:
+    """按完整相机内参 ``K`` 与光学外参 ``T_body_cam_optical`` 反投影方位角采样条带，返回机体系 ``(xyz, extent, depth)``。"""
+    if depth_m is None or not isinstance(depth_m, np.ndarray) or depth_m.ndim < 2 or depth_m.size == 0:
+        return None
+    arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if K is not None:
+        K_arr = np.asarray(K, dtype=np.float64)
+        fx = float(K_arr[0, 0])
+        fy = float(K_arr[1, 1])
+        cx = float(K_arr[0, 2])
+        cy = float(K_arr[1, 2])
+        half_fov = math.degrees(math.atan2(0.5 * w, max(1e-6, fx)))
+    else:
+        half_fov = 0.5 * float(hfov_deg)
+        fx = (0.5 * w) / math.tan(math.radians(half_fov))
+        fy = fx
+        cx = 0.5 * w
+        cy = 0.5 * h
+
+    b_deg = float(bearing_deg)
+    if abs(b_deg) >= half_fov:
+        return None
+    b_lo = math.radians(max(-half_fov + 0.5, b_deg - band_half_deg))
+    b_hi = math.radians(min(half_fov - 0.5, b_deg + band_half_deg))
+    col_a = int(round(cx - fx * math.tan(b_hi)))
+    col_b = int(round(cx - fx * math.tan(b_lo)))
+    c0 = max(0, min(w - 1, min(col_a, col_b)))
+    c1 = max(c0 + 1, min(w, max(col_a, col_b) + 1))
+    r0 = int(0.25 * h)
+    r1 = max(r0 + 1, int(0.75 * h))
+    patch = arr[r0:r1, c0:c1].astype(np.float64, copy=False)
+    valid_mask = np.isfinite(patch) & (patch >= float(min_range_m)) & (patch <= float(max_range_m))
+    valid_vals = patch[valid_mask]
+    if valid_vals.size == 0:
+        return None
+    d_med = float(np.percentile(valid_vals, 25))
+    near_mask = valid_mask & (np.abs(patch - d_med) <= max(0.35, 0.2 * d_med))
+    ys, xs = np.nonzero(near_mask)
+
+    u_target = float(cx - fx * math.tan(math.radians(b_deg)))
+    v_target = float(np.median(ys) + r0) if ys.size > 0 else float(cy)
+    p_opt = np.array([(u_target - cx) * d_med / fx, (v_target - cy) * d_med / fy, d_med], dtype=np.float64)
+    if T_body_cam_optical is not None:
+        T_bc = np.asarray(T_body_cam_optical, dtype=np.float64)
+        R_bc = T_bc[:3, :3]
+        t_bc = T_bc[:3, 3]
+        p_body = R_bc @ p_opt + t_bc
+    else:
+        R_bc = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float64)
+        t_bc = np.zeros(3, dtype=np.float64)
+        p_body = R_bc @ p_opt
+
+    if ys.size < 4:
+        ext_xyz = (0.2, 0.2, 0.2)
+    else:
+        d_in = patch[ys, xs]
+        pts_opt = np.column_stack((
+            (xs.astype(np.float64) + c0 - cx) * d_in / fx,
+            (ys.astype(np.float64) + r0 - cy) * d_in / fy,
+            d_in,
+        ))
+        pts_body = pts_opt @ R_bc.T + t_bc
+        dx = max(0.1, min(3.0, float(np.percentile(pts_body[:, 0], 90) - np.percentile(pts_body[:, 0], 10))))
+        dy = max(0.1, min(3.0, float(np.percentile(pts_body[:, 1], 90) - np.percentile(pts_body[:, 1], 10))))
+        dz = max(0.1, min(2.5, float(np.percentile(pts_body[:, 2], 90) - np.percentile(pts_body[:, 2], 10))))
+        ext_xyz = (round(dx, 2), round(dy, 2), round(dz, 2))
+    return (
+        (float(p_body[0]), float(p_body[1]), float(p_body[2])),
+        ext_xyz,
+        round(d_med, 3),
+    )
+
+
 __all__ = [
     "APPROACH_PROFILES",
     "INGEST_VIEW_MODES",
@@ -673,8 +780,10 @@ __all__ = [
     "MEMORY_BACKENDS",
     "SURROUND_MODES",
     "SURROUND_VIEW_SPECS",
+    "StrictIngestParityError",
     "SurroundViewSpec",
     "VIEW_BY_NAME",
+    "backproject_bearing_depth_to_body_xyz",
     "backproject_pixel_3d",
     "build_compact_map_digest",
     "compute_bearing_clearance_m",
