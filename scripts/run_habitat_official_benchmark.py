@@ -11,11 +11,21 @@ from embodied_navigation.agent import (
     OFFICIAL_BENCHMARKS,
     OpenCodeToolChatClient,
     build_default_deepseek_fallback,
+    export_episodes_manifest,
     load_official_episodes,
     resolve_agent_thinking,
     run_official_benchmark,
+    sample_stratified_episodes,
+    select_episodes_from_manifest,
 )
-from embodied_navigation.agent.tools import APPROACH_PROFILES, MAP_FEED_MODES, SURROUND_MODES
+from embodied_navigation.agent.tools import (
+    APPROACH_PROFILES,
+    INGEST_VIEW_MODES,
+    MAP_FEED_MODES,
+    MEMORY_BACKENDS,
+    SURROUND_MODES,
+    resolve_ingest_and_surround_modes,
+)
 from embodied_navigation.agent.tools.habitat_scorer import BENCHMARK_PROFILES
 from embodied_navigation.common.llm_config import LlmClientConfig
 
@@ -40,7 +50,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--episodes", required=True, help="Path to .json.gz file or dataset directory.")
     parser.add_argument("--scene-dataset", required=True, help="Path to .scene_dataset_config.json.")
     parser.add_argument("--scene-root", default="", help="Optional HM3D scene root for relative scene_id.")
-    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--memory-backend", choices=MEMORY_BACKENDS, default="legacy")
+    parser.add_argument("--ingest-views", choices=INGEST_VIEW_MODES, default="front")
+    parser.add_argument("--episodes-manifest", default="")
+    parser.add_argument("--freeze-episodes-manifest", action="store_true", default=False)
     parser.add_argument("--provider", default="opencode")
     parser.add_argument("--model", default="deepseek-v4.1-flash")
     parser.add_argument(
@@ -68,7 +82,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--episodes-per-scene", type=int, default=0)
     parser.add_argument("--no-memory-carryover", action="store_true", default=False)
     parser.add_argument("--no-vlm-region-summary", action="store_true", default=False)
-    parser.add_argument("--surround-mode", choices=SURROUND_MODES, default="separate4")
+    parser.add_argument("--surround-mode", choices=SURROUND_MODES, default=None)
     parser.add_argument("--map-feed-mode", choices=MAP_FEED_MODES, default="local_and_global")
     parser.add_argument("--no-pixel-goal", action="store_true", default=False)
     parser.add_argument("--approach-profile", choices=APPROACH_PROFILES, default="strict_viewpoint")
@@ -81,6 +95,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.freeze_episodes_manifest:
+        if not str(args.episodes_manifest or "").strip():
+            raise SystemExit("ERROR: --freeze-episodes-manifest requires --episodes-manifest.")
+        all_eps = load_official_episodes(
+            args.episodes,
+            benchmark=args.benchmark,
+            stop_radius_m=float(args.stop_radius_m),
+            max_primitive_steps=int(args.max_primitive_steps),
+            goat_object_category_pool=args.goat_object_category_pool,
+            scenes=args.scenes or None,
+        )
+        sampled = sample_stratified_episodes(
+            all_eps,
+            max_episodes=(int(args.max_episodes) if int(args.max_episodes) > 0 else None),
+            episodes_per_scene=(
+                int(args.episodes_per_scene) if int(args.episodes_per_scene) > 0 else None
+            ),
+            seed=int(args.seed),
+        )
+        out_manifest = export_episodes_manifest(
+            sampled,
+            args.episodes_manifest,
+            seed=int(args.seed),
+            metadata={"benchmark": args.benchmark, "scenes": list(args.scenes or [])},
+        )
+        print(json.dumps({"episodes_manifest": str(out_manifest), "count": len(sampled)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if not str(args.output_dir or "").strip():
+        raise SystemExit("ERROR: --output-dir is required unless --freeze-episodes-manifest is set.")
+    ingest_views, surround_mode = resolve_ingest_and_surround_modes(
+        args.ingest_views, args.surround_mode, strict_match=True
+    )
+
     extra_body, timeout_s, max_tokens = resolve_agent_thinking(
         args.model,
         args.thinking_mode,
@@ -120,18 +168,21 @@ def main(argv: list[str] | None = None) -> int:
         fallback_configs=fallbacks,
         circuit_open_s=float(args.circuit_open_s),
     )
+    use_manifest = bool(str(args.episodes_manifest or "").strip())
     episodes = load_official_episodes(
         args.episodes,
         benchmark=args.benchmark,
         stop_radius_m=float(args.stop_radius_m),
         max_primitive_steps=int(args.max_primitive_steps),
         goat_object_category_pool=args.goat_object_category_pool,
-        scenes=args.scenes or None,
-        max_episodes=(int(args.max_episodes) if int(args.max_episodes) > 0 else None),
+        scenes=(None if use_manifest else (args.scenes or None)),
+        max_episodes=(None if use_manifest else (int(args.max_episodes) if int(args.max_episodes) > 0 else None)),
         episodes_per_scene=(
-            int(args.episodes_per_scene) if int(args.episodes_per_scene) > 0 else None
+            None if use_manifest else (int(args.episodes_per_scene) if int(args.episodes_per_scene) > 0 else None)
         ),
     )
+    if use_manifest:
+        episodes = select_episodes_from_manifest(episodes, args.episodes_manifest)
     summary = run_official_benchmark(
         episodes,
         scene_dataset_config=args.scene_dataset,
@@ -153,7 +204,10 @@ def main(argv: list[str] | None = None) -> int:
         stop_radius_m=float(args.stop_radius_m),
         memory_carryover=not bool(args.no_memory_carryover),
         enable_vlm_region_summary=not bool(args.no_vlm_region_summary),
-        surround_mode=str(args.surround_mode),
+        memory_backend=str(args.memory_backend),
+        ingest_views=ingest_views,
+        surround_mode=surround_mode,
+        episodes_manifest=(args.episodes_manifest or None),
         map_feed_mode=str(args.map_feed_mode),
         enable_pixel_goal=not bool(args.no_pixel_goal),
         approach_profile=str(args.approach_profile),

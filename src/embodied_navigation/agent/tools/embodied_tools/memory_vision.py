@@ -61,13 +61,24 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         if (daemon.vision_client is not None and daemon.vision_has_embed and q)
         else None
     )
-    c2f = daemon.memory.coarse_to_fine_search(
-        q,
-        robot_xyz=robot_mem,
-        query_embedding=q_emb,
-        top_k_objects=5,
-        top_k_keyframes=3,
-        max_l3_images=2,
+    c2f = (
+        daemon.query_world_memory(
+            q,
+            robot_xyz=robot_mem,
+            query_embedding=q_emb,
+            top_k_objects=5,
+            top_k_keyframes=3,
+            max_l3_images=2,
+        )
+        if hasattr(daemon, "query_world_memory")
+        else daemon.memory.coarse_to_fine_search(
+            q,
+            robot_xyz=robot_mem,
+            query_embedding=q_emb,
+            top_k_objects=5,
+            top_k_keyframes=3,
+            max_l3_images=2,
+        )
     )
     def_hits, def_rgbs = daemon.deferred_scan_keyframes(q, c2f["top_keyframes"], max_kfs=2)
     safe_objs = [{k: v for k, v in o.items() if k != "rgb_path"} for o in c2f["top_objects"]]
@@ -94,24 +105,39 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             resolved = ctx.resolve_contained_path(rp)
             if resolved is not None:
                 imgs.append(ImageAttachment(resolved, f"recalled L3 frame ({resolved.stem})"))
+    payload: dict[str, object] = {
+        "query": q,
+        "memory_backend": c2f.get("memory_backend", getattr(daemon, "memory_backend", "legacy")),
+        "map_revision": c2f["map_revision"],
+        "map_digest": build_compact_map_digest(daemon, target_label),
+        "top1_prob": c2f["top1_prob"],
+        "confidence_margin": c2f["confidence_margin"],
+        "needs_l3_verification": c2f["needs_l3_verification"],
+        "top_objects": safe_objs,
+        "top_keyframes": safe_kfs,
+        "deferred_vision_hits": def_hits,
+        "matched_regions": daemon.region_memory.search_regions(q, top_k=4),
+        "global_regions": daemon.region_memory.region_summaries(robot_mem),
+        "zone_coverage": daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"],
+        "candidates": daemon.current_candidates(target_label),
+    }
+    if c2f.get("memory_backend") == "tree_graph":
+        for diag_key in (
+            "pose_revision",
+            "as_of_ns",
+            "tree_fallback_triggered",
+            "matched_branch_ids",
+            "pruned_leaf_count",
+            "global_leaf_count",
+            "appearance_recompute_count",
+            "odometry_edge_recompute_count",
+        ):
+            if diag_key in c2f:
+                payload[diag_key] = c2f[diag_key]
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
-        payload={
-            "query": q,
-            "map_revision": c2f["map_revision"],
-            "map_digest": build_compact_map_digest(daemon, target_label),
-            "top1_prob": c2f["top1_prob"],
-            "confidence_margin": c2f["confidence_margin"],
-            "needs_l3_verification": c2f["needs_l3_verification"],
-            "top_objects": safe_objs,
-            "top_keyframes": safe_kfs,
-            "deferred_vision_hits": def_hits,
-            "matched_regions": daemon.region_memory.search_regions(q, top_k=4),
-            "global_regions": daemon.region_memory.region_summaries(robot_mem),
-            "zone_coverage": daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"],
-            "candidates": daemon.current_candidates(target_label),
-        },
+        payload=payload,
         images=tuple(imgs),
     )
 
@@ -212,6 +238,10 @@ def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             name=call.name,
             payload={"error": str(exc)},
             is_error=True,
+        )
+    if hasattr(daemon, "sync_object_belief_to_causal_ledger"):
+        daemon.sync_object_belief_to_causal_ledger(
+            oid, status=status, new_label=(new_lbl or None), note=note
         )
     if status == "refuted":
         daemon.total_refutations += 1

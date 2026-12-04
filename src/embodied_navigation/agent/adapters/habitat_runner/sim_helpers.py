@@ -47,6 +47,7 @@ def create_habitat_sim(
     surround_mode: str,
     turn_angle_deg: float,
     gpu_device_id: int,
+    ingest_views: str = "front",
 ) -> Any:
     """创建配置好 RGB-D（及可选语义与环视传感器）的 Habitat-Sim 仿真器。"""
     import habitat_sim
@@ -70,7 +71,7 @@ def create_habitat_sim(
         sp.position = [0.0, 0.88, 0.0]
         specs.append(sp)
 
-    if surround_mode != "none":
+    if surround_mode != "none" or ingest_views == "surround4":
         for vspec in SURROUND_VIEW_SPECS[1:]:
             for uuid_name, stype in (
                 (vspec.color_uuid, habitat_sim.SensorType.COLOR),

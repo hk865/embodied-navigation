@@ -40,7 +40,9 @@ from embodied_navigation.agent.tools import (
     build_dual_radius_summary,
     evaluate_subtask_parity,
     normalize_approach_profile,
+    normalize_ingest_views,
     normalize_map_feed_mode,
+    normalize_memory_backend,
     normalize_surround_mode,
     render_map_attachments,
     render_surround_images,
@@ -86,6 +88,8 @@ class HabitatAgentRunner:
         image_compress_max_bytes: int | None = 200_000,
         image_jpeg_quality: int = 85,
         enable_vlm_region_summary: bool = True,
+        memory_backend: str = "legacy",
+        ingest_views: str = "front",
         surround_mode: str = "none",
         map_feed_mode: str = "global_only",
         enable_pixel_goal: bool = True,
@@ -117,6 +121,8 @@ class HabitatAgentRunner:
         self.image_compress_max_bytes = image_compress_max_bytes
         self.image_jpeg_quality = int(image_jpeg_quality)
         self.enable_vlm_region_summary = bool(enable_vlm_region_summary)
+        self.memory_backend = normalize_memory_backend(memory_backend)
+        self.ingest_views = normalize_ingest_views(ingest_views)
         self.surround_mode = normalize_surround_mode(surround_mode)
         self.map_feed_mode = normalize_map_feed_mode(map_feed_mode)
         self.enable_pixel_goal = bool(enable_pixel_goal)
@@ -135,6 +141,7 @@ class HabitatAgentRunner:
             surround_mode=self.surround_mode,
             turn_angle_deg=self.turn_angle_deg,
             gpu_device_id=self.gpu_device_id,
+            ingest_views=self.ingest_views,
         )
 
     @staticmethod
@@ -245,6 +252,8 @@ class HabitatAgentRunner:
                 vision_enhance_overlay=self.vision_enhance_overlay,
                 vision_score_threshold=self.vision_score_threshold,
                 vision_fuse_threshold=self.vision_fuse_threshold,
+                memory_backend=self.memory_backend,
+                ingest_views=self.ingest_views,
                 region_summarizer_fn=reg_summarizer,
             )
 
@@ -390,6 +399,7 @@ class HabitatAgentRunner:
                     elif self.reset_occupancy_per_subtask:
                         daemon.reset_world(keep_memory=True, keep_occupancy=False)
 
+                daemon.set_active_target(subtask.target_category)
                 gt_list = (
                     private_gt[subtask.subtask_id]
                     if subtask.subtask_id in private_gt
@@ -454,7 +464,7 @@ class HabitatAgentRunner:
                     active_target=subtask.target_category,
                 )
                 init_obs_raw = sim.get_sensor_observations()
-                if self.surround_mode != "none":
+                if self.surround_mode != "none" and self.ingest_views != "surround4":
                     update_surround_occupancy(daemon, init_obs_raw)
                 init_obs_seq[0] += 1
                 init_imgs: list[ImageAttachment] = []
@@ -769,7 +779,19 @@ class HabitatAgentRunner:
                 "max_pre_stop_rejects": self.max_pre_stop_rejects,
                 "runtime": "standalone_embodied_agent_runtime_v1",
                 "eval_mode": resolved_eval_mode,
+                "memory_backend": self.memory_backend,
+                "ingest_views": self.ingest_views,
                 "surround_mode": self.surround_mode,
+                "pose_revision": daemon.pose_revision,
+                "tree_graph_diagnostics": {
+                    "queries": daemon.total_tree_queries,
+                    "fallbacks": daemon.total_tree_fallbacks,
+                    "appearance_recompute_count": (
+                        daemon.tree_retriever.appearance_index.recompute_count
+                        if daemon.tree_retriever is not None
+                        else 0
+                    ),
+                },
                 "map_feed_mode": self.map_feed_mode,
                 "enable_pixel_goal": self.enable_pixel_goal,
                 "approach_profile": self.approach_profile,

@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import re
 import threading
 import time
@@ -21,6 +22,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
+from embodied_navigation.agent.tools.observation_views import (
+    normalize_ingest_views,
+    normalize_memory_backend,
+    resolve_ingest_and_surround_modes,
+)
 from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
     DEFAULT_PARITY_COLUMNS,
@@ -794,6 +800,161 @@ def _episode_artifact_path(output_root: Path, ep: OfficialEpisodeSpec) -> Path:
     return output_root / "episodes" / scene_dir / f"{ep_name}.json"
 
 
+def _episode_sha256(ep: OfficialEpisodeSpec) -> str:
+    """计算单个归一化 ``OfficialEpisodeSpec`` 的确定性 SHA-256 内容指纹。"""
+    ep_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(ep_bytes).hexdigest()
+
+
+def sample_stratified_episodes(
+    episodes: Sequence[OfficialEpisodeSpec],
+    *,
+    max_episodes: int | None = None,
+    episodes_per_scene: int | None = None,
+    seed: int = 42,
+) -> list[OfficialEpisodeSpec]:
+    """按场景编码（并在 GOAT 场景内兼顾目标模态）进行确定性分层轮询采样。"""
+    if not episodes:
+        return []
+    rng = random.Random(int(seed))
+    by_scene: dict[str, list[OfficialEpisodeSpec]] = {}
+    for ep in episodes:
+        skey = str(ep.scene_code or Path(ep.scene_id).stem or ep.scene_id)
+        by_scene.setdefault(skey, []).append(ep)
+
+    scene_queues: list[list[OfficialEpisodeSpec]] = []
+    for skey in sorted(by_scene):
+        bucket = list(by_scene[skey])
+        rng.shuffle(bucket)
+        # 在同场景内按首个子任务模态交错排序，保证 GOAT 模态覆盖均衡
+        mod_buckets: dict[str, list[OfficialEpisodeSpec]] = {}
+        for ep in bucket:
+            gtype = ep.subtasks[0].goal_type if ep.subtasks else "object"
+            mod_buckets.setdefault(gtype, []).append(ep)
+        interleaved: list[OfficialEpisodeSpec] = []
+        mod_keys = sorted(mod_buckets)
+        while any(mod_buckets[m] for m in mod_keys):
+            for m in mod_keys:
+                if mod_buckets[m]:
+                    interleaved.append(mod_buckets[m].pop(0))
+        if episodes_per_scene is not None and int(episodes_per_scene) > 0:
+            interleaved = interleaved[: int(episodes_per_scene)]
+        if interleaved:
+            scene_queues.append(interleaved)
+
+    selected: list[OfficialEpisodeSpec] = []
+    limit = int(max_episodes) if (max_episodes is not None and int(max_episodes) > 0) else None
+    while any(scene_queues):
+        for q in scene_queues:
+            if not q:
+                continue
+            selected.append(q.pop(0))
+            if limit is not None and len(selected) >= limit:
+                return selected
+    return selected
+
+
+def export_episodes_manifest(
+    episodes: Sequence[OfficialEpisodeSpec],
+    out_path: str | Path,
+    *,
+    seed: int = 42,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """将固定 episode 子集清单以原子方式冻结导出到 JSON，供 2×2 消融四臂复用。"""
+    target = Path(out_path)
+    seen_occ: dict[tuple[str, str], int] = {}
+    rows: list[dict[str, Any]] = []
+    for idx, ep in enumerate(episodes):
+        key = (str(ep.scene_code or ep.scene_id), str(ep.episode_id))
+        occ = seen_occ.get(key, 0) + 1
+        seen_occ[key] = occ
+        rows.append(
+            {
+                "slot_index": idx,
+                "benchmark": ep.benchmark,
+                "scene_id": ep.scene_id,
+                "scene_code": ep.scene_code,
+                "episode_id": ep.episode_id,
+                "occurrence_index": occ,
+                "episode_sha256": _episode_sha256(ep),
+                "subtasks_count": len(ep.subtasks),
+                "goal_types": [st.goal_type for st in ep.subtasks],
+            }
+        )
+    payload: dict[str, Any] = {
+        "schema": "embodied_navigation.episodes_manifest.v1",
+        "seed": int(seed),
+        "count": len(rows),
+        "episodes": rows,
+    }
+    if metadata:
+        payload["metadata"] = dict(metadata)
+    atomic_write_json(target, payload)
+    return target
+
+
+def select_episodes_from_manifest(
+    episodes: Sequence[OfficialEpisodeSpec],
+    manifest_path: str | Path,
+) -> list[OfficialEpisodeSpec]:
+    """严格按冻结的 ``episodes_manifest.json`` 顺序与内容指纹筛选同构 episode 子集。"""
+    mpath = Path(manifest_path)
+    if not mpath.is_file():
+        raise FileNotFoundError(f"episodes_manifest does not exist: {mpath}")
+    data = json.loads(mpath.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping) or not isinstance(data.get("episodes"), list):
+        raise ValueError(f"Invalid episodes_manifest format: {mpath}")
+
+    pool = list(episodes)
+    used_indices: set[int] = set()
+    by_sha: dict[tuple[str, str, str, str], list[int]] = {}
+    by_code_sha: dict[tuple[str, str, str, str], list[int]] = {}
+    by_id: dict[tuple[str, str, str], list[int]] = {}
+    by_code_id: dict[tuple[str, str, str], list[int]] = {}
+    for idx, ep in enumerate(pool):
+        sha = _episode_sha256(ep)
+        by_sha.setdefault((ep.benchmark, ep.scene_id, ep.episode_id, sha), []).append(idx)
+        by_code_sha.setdefault((ep.benchmark, ep.scene_code, ep.episode_id, sha), []).append(idx)
+        by_id.setdefault((ep.benchmark, ep.scene_id, ep.episode_id), []).append(idx)
+        by_code_id.setdefault((ep.benchmark, ep.scene_code, ep.episode_id), []).append(idx)
+
+    def _pop_unused(indices: Sequence[int] | None) -> int | None:
+        if not indices:
+            return None
+        for idx in indices:
+            if idx not in used_indices:
+                used_indices.add(idx)
+                return idx
+        return None
+
+    selected: list[OfficialEpisodeSpec] = []
+    for row in data["episodes"]:
+        if not isinstance(row, Mapping):
+            raise ValueError(f"Invalid manifest entry in {mpath}: {row!r}")
+        bench = normalize_benchmark_name(str(row.get("benchmark") or "objectnav_v2"))
+        scene_id = str(row.get("scene_id") or "")
+        scene_code = str(row.get("scene_code") or extract_scene_code(scene_id) or "")
+        ep_id = str(row.get("episode_id") or "")
+        sha = str(row.get("episode_sha256") or "")
+        matched_idx: int | None = None
+        if sha:
+            matched_idx = _pop_unused(by_sha.get((bench, scene_id, ep_id, sha)))
+            if matched_idx is None:
+                matched_idx = _pop_unused(by_code_sha.get((bench, scene_code, ep_id, sha)))
+        if matched_idx is None and not sha:
+            matched_idx = _pop_unused(by_id.get((bench, scene_id, ep_id)))
+            if matched_idx is None:
+                matched_idx = _pop_unused(by_code_id.get((bench, scene_code, ep_id)))
+        if matched_idx is None:
+            raise ValueError(
+                f"Manifest episode missing or fingerprint mismatch: "
+                f"benchmark={bench} scene_code={scene_code} episode_id={ep_id}"
+            )
+        selected.append(pool[matched_idx])
+    return selected
+
+
 def _build_episode_subtask_specs(ep: OfficialEpisodeSpec) -> list[HabitatSubtaskSpec]:
     return [
         HabitatSubtaskSpec(
@@ -1145,7 +1306,9 @@ def run_official_benchmark(
     image_compress_max_bytes: int | None = 200_000,
     image_jpeg_quality: int = 85,
     enable_vlm_region_summary: bool = True,
-    surround_mode: str = "none",
+    memory_backend: str = "legacy",
+    ingest_views: str = "front",
+    surround_mode: str | None = None,
     map_feed_mode: str = "global_only",
     enable_pixel_goal: bool = True,
     approach_profile: str = "standard",
@@ -1153,12 +1316,17 @@ def run_official_benchmark(
     gpu_device_id: int = 0,
     seed: int = 42,
     resume: bool = True,
+    episodes_manifest: str | Path | None = None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """按场景分组以 5 路并发运行官方 episodes，支持原子写盘与断点续跑。"""
+    """按场景分组以 5 路并发运行官方 episodes，支持原子写盘、消融开关与断点续跑。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
+    mem_backend = normalize_memory_backend(memory_backend)
+    ing_views, resolved_surround_mode = resolve_ingest_and_surround_modes(
+        ingest_views, surround_mode
+    )
     bench = normalize_benchmark_name(benchmark)
     if goat_object_category_pool and bench == "goat":
         expanded = []
@@ -1251,7 +1419,9 @@ def run_official_benchmark(
             "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
             "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
             "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
-            "surround_mode": surround_mode,
+            "memory_backend": mem_backend,
+            "ingest_views": ing_views,
+            "surround_mode": resolved_surround_mode,
             "map_feed_mode": map_feed_mode,
             "enable_pixel_goal": enable_pixel_goal,
             "turn_angle_deg": turn_angle_deg,
@@ -1260,8 +1430,9 @@ def run_official_benchmark(
             "subtask_ids": [st.subtask_id for st in ep.subtasks],
         }
 
-    # 为同场景内重复出现的 episode_id 生成确定性去重后缀，并在 manifest 同步记录输入与配置双指纹
+    # 为同 scene_id 或同 (scene_code, episode_id) 生成确定性去重后缀，彻底防止磁盘互相覆盖
     seen_ep_keys: set[tuple[str, str]] = set()
+    seen_scene_code_keys: set[tuple[str, str]] = set()
     seen_art_paths: set[Path] = set()
     ep_slots: list[tuple[OfficialEpisodeSpec, str, Path, int, dict[str, Any]]] = []
     for ep in episodes:
@@ -1269,14 +1440,19 @@ def run_official_benchmark(
         occ = 1
         eff_ep_id = ep.episode_id
         art_path = base_art
-        while (ep.scene_id, eff_ep_id) in seen_ep_keys or art_path in seen_art_paths:
+        sc_key = ep.scene_code or Path(ep.scene_id).stem
+        while (
+            (ep.scene_id, eff_ep_id) in seen_ep_keys
+            or (sc_key, eff_ep_id) in seen_scene_code_keys
+            or art_path in seen_art_paths
+        ):
             occ += 1
             eff_ep_id = f"{ep.episode_id}__dup{occ}"
             art_path = base_art.with_name(f"{base_art.stem}__dup{occ}{base_art.suffix}")
         seen_ep_keys.add((ep.scene_id, eff_ep_id))
+        seen_scene_code_keys.add((sc_key, eff_ep_id))
         seen_art_paths.add(art_path)
-        ep_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode()
-        ep_sha = hashlib.sha256(ep_bytes).hexdigest()
+        ep_sha = _episode_sha256(ep)
         slot_cfg = _expected_run_config(ep, eff_ep_id, ep_sha)
         cfg_bytes = json.dumps(slot_cfg, sort_keys=True, separators=(",", ":")).encode()
         slot_cfg["fingerprint_sha256"] = hashlib.sha256(cfg_bytes).hexdigest()
@@ -1284,8 +1460,10 @@ def run_official_benchmark(
 
     manifest = [
         {
+            "slot_index": slot_idx,
             "benchmark": bench,
             "scene_id": ep.scene_id,
+            "scene_code": ep.scene_code,
             "episode_id": eff_ep_id,
             "subtask_id": st.subtask_id,
             "report_path": str(art_path.relative_to(out_root)),
@@ -1293,21 +1471,21 @@ def run_official_benchmark(
             "run_config_sha256": slot_cfg["fingerprint_sha256"],
             **({"source_episode_id": ep.episode_id, "occurrence_index": occ} if occ > 1 else {}),
         }
-        for ep, eff_ep_id, art_path, occ, slot_cfg in ep_slots
+        for slot_idx, (ep, eff_ep_id, art_path, occ, slot_cfg) in enumerate(ep_slots)
         for st in ep.subtasks
     ]
     atomic_write_json(out_root / "manifest.json", {"planned_subtasks": manifest})
 
-    records_by_key: dict[str, dict[str, Any]] = {}
+    records_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     grouped_pending: dict[
-        str, list[tuple[str, OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
+        str, list[tuple[tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
     ] = {}
     summary_lock = threading.Lock()
 
-    def _ep_key(scene_id: str, eff_ep_id: str) -> str:
-        return f"{scene_id}::{eff_ep_id}"
+    def _ep_key(ep_obj: OfficialEpisodeSpec, eff_ep_id: str, occ_idx: int) -> tuple[str, str, str, int]:
+        return (ep_obj.scene_id, ep_obj.scene_code, eff_ep_id, occ_idx)
 
-    ordered_keys = [_ep_key(ep.scene_id, eff_ep_id) for ep, eff_ep_id, _, _, _ in ep_slots]
+    ordered_keys = [_ep_key(ep, eff_ep_id, occ) for ep, eff_ep_id, _, occ, _ in ep_slots]
 
     def _resume_matches(
         existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any], eff_ep_id: str
@@ -1353,10 +1531,10 @@ def run_official_benchmark(
         }
         art_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(art_path, record)
-        records_by_key[_ep_key(ep.scene_id, eff_ep_id)] = record
+        records_by_key[_ep_key(ep, eff_ep_id, occ)] = record
 
     for ep, eff_ep_id, art_path, occ, exp_cfg in ep_slots:
-        key = _ep_key(ep.scene_id, eff_ep_id)
+        key = _ep_key(ep, eff_ep_id, occ)
         if resume and art_path.is_file():
             try:
                 existing = json.loads(art_path.read_text(encoding="utf-8"))
@@ -1394,6 +1572,10 @@ def run_official_benchmark(
         summary["pre_stop_sensor_gate"] = bool(pre_stop_sensor_gate)
         summary["max_pre_stop_rejects"] = max(0, int(max_pre_stop_rejects))
         summary["reset_occupancy_per_subtask"] = reset_occupancy_per_subtask
+        summary["memory_backend"] = mem_backend
+        summary["ingest_views"] = ing_views
+        summary["surround_mode"] = resolved_surround_mode
+        summary["episodes_manifest"] = (str(episodes_manifest) if episodes_manifest else None)
         summary["goat_object_category_pool"] = all(ep.goat_object_category_pool for ep in episodes) if episodes else False
         summary["turn_angle_deg"] = round(float(turn_angle_deg), 3)
         atomic_write_json(out_root / "summary.json", summary)
@@ -1435,7 +1617,9 @@ def run_official_benchmark(
                 "image_compress_max_bytes": image_compress_max_bytes,
                 "image_jpeg_quality": int(image_jpeg_quality),
                 "enable_vlm_region_summary": bool(enable_vlm_region_summary),
-                "surround_mode": str(surround_mode),
+                "memory_backend": mem_backend,
+                "ingest_views": ing_views,
+                "surround_mode": resolved_surround_mode,
                 "map_feed_mode": str(map_feed_mode),
                 "enable_pixel_goal": bool(enable_pixel_goal),
                 "approach_profile": str(approach_profile),
@@ -1477,13 +1661,13 @@ def run_official_benchmark(
 
         with host:
             def _run_episode(
-                key: str,
+                key: tuple[str, str, str, int],
                 ep: OfficialEpisodeSpec,
                 eff_ep_id: str,
                 occ: int,
                 art_path: Path,
                 exp_cfg: Mapping[str, Any],
-            ) -> tuple[str, dict[str, Any], Path]:
+            ) -> tuple[tuple[str, str, str, int], dict[str, Any], Path]:
                 t0 = time.perf_counter()
                 # 对完整相对报告路径追加短哈希后缀，彻底避免跨目录同分隔符的会话目录与 session_id 碰撞
                 rel_art = art_path.relative_to(out_root).as_posix()
@@ -1584,10 +1768,13 @@ __all__ = [
     "OfficialGoalObject",
     "OfficialSubtaskGoal",
     "evaluate_official_viewpoints_geodesic",
+    "export_episodes_manifest",
     "load_official_episodes",
     "normalize_benchmark_name",
     "official_subtask_to_private_gt",
     "resolve_scene_path",
     "run_official_benchmark",
+    "sample_stratified_episodes",
+    "select_episodes_from_manifest",
     "summarize_official_benchmark_records",
 ]

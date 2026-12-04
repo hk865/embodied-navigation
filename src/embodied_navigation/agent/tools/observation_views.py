@@ -18,6 +18,8 @@ from embodied_navigation.agent.tools.observation_frames import ObservationFrameS
 from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
+INGEST_VIEW_MODES: tuple[str, ...] = ("front", "surround4")
+MEMORY_BACKENDS: tuple[str, ...] = ("legacy", "tree_graph")
 MAP_FEED_MODES: tuple[str, ...] = ("global_only", "local_and_global", "compact_panel")
 APPROACH_PROFILES: tuple[str, ...] = ("standard", "strict_viewpoint", "stretch_viewpoint")
 
@@ -48,6 +50,45 @@ def normalize_surround_mode(mode: str | None) -> str:
     if norm not in SURROUND_MODES:
         raise ValueError(f"Unsupported surround_mode {mode!r}; expected one of {SURROUND_MODES}")
     return norm
+
+
+def normalize_ingest_views(mode: str | None) -> str:
+    """校验并归一化感知入库视角模式（``front`` 或 ``surround4``）。"""
+    norm = str(mode or "front").strip().lower()
+    if norm not in INGEST_VIEW_MODES:
+        raise ValueError(f"Unsupported ingest_views {mode!r}; expected one of {INGEST_VIEW_MODES}")
+    return norm
+
+
+def normalize_memory_backend(backend: str | None) -> str:
+    """校验并归一化记忆检索后端模式（``legacy`` 或 ``tree_graph``）。"""
+    norm = str(backend or "legacy").strip().lower()
+    if norm not in MEMORY_BACKENDS:
+        raise ValueError(f"Unsupported memory_backend {backend!r}; expected one of {MEMORY_BACKENDS}")
+    return norm
+
+
+def resolve_ingest_and_surround_modes(
+    ingest_views: str | None = "front",
+    surround_mode: str | None = None,
+    *,
+    strict_match: bool = False,
+) -> tuple[str, str]:
+    """统一解析入库视角与主观测环视模式，确保代理主观测与特征入库同口径一致。"""
+    ing = normalize_ingest_views(ingest_views)
+    if surround_mode is None or not str(surround_mode).strip():
+        return ing, ("separate4" if ing == "surround4" else "none")
+    sur = normalize_surround_mode(surround_mode)
+    if ing == "surround4" and sur == "none":
+        raise ValueError(
+            "ingest_views='surround4' requires surround RGB-D sensors (surround_mode != 'none')"
+        )
+    if strict_match and ing == "front" and sur != "none":
+        raise ValueError(
+            "strict_match requires surround_mode='none' when ingest_views='front' "
+            "so agent observation matches feature ingestion"
+        )
+    return ing, sur
 
 
 def normalize_map_feed_mode(mode: str | None) -> str:
@@ -601,7 +642,9 @@ def measure_detection_foreground_depth_m(
 
 __all__ = [
     "APPROACH_PROFILES",
+    "INGEST_VIEW_MODES",
     "MAP_FEED_MODES",
+    "MEMORY_BACKENDS",
     "SURROUND_MODES",
     "SURROUND_VIEW_SPECS",
     "SurroundViewSpec",
@@ -612,10 +655,13 @@ __all__ = [
     "compute_body_4dir_clearance",
     "measure_detection_foreground_depth_m",
     "normalize_approach_profile",
+    "normalize_ingest_views",
     "normalize_map_feed_mode",
+    "normalize_memory_backend",
     "normalize_surround_mode",
     "render_map_attachments",
     "render_surround_images",
+    "resolve_ingest_and_surround_modes",
     "resolve_pixel_in_view",
     "update_surround_occupancy",
 ]

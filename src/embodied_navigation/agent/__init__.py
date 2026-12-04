@@ -16,9 +16,12 @@ from embodied_navigation.agent.adapters import (
     OfficialGoalObject,
     OfficialSubtaskGoal,
     SharedHabitatSceneHost,
+    export_episodes_manifest,
     load_official_episodes,
     run_concurrent_scene_sessions,
     run_official_benchmark,
+    sample_stratified_episodes,
+    select_episodes_from_manifest,
 )
 from embodied_navigation.agent.prompts import (
     AGENT_RUNTIME_SYSTEM_PROMPT,
@@ -83,9 +86,12 @@ __all__ = [
     "build_vlm_region_summarizer",
     "deepseek_image_tokens",
     "default_after_tool_hook",
+    "export_episodes_manifest",
     "format_agent_candidates",
     "load_official_episodes",
     "resolve_agent_thinking",
     "run_concurrent_scene_sessions",
     "run_official_benchmark",
+    "sample_stratified_episodes",
+    "select_episodes_from_manifest",
 ]

@@ -73,7 +73,8 @@ class _ToolContext:
         if self.surround_norm == "none":
             return obs
         cur_obs = obs if obs is not None else self.daemon.sim.get_sensor_observations()
-        update_surround_occupancy(self.daemon, cur_obs)
+        if getattr(self.daemon, "ingest_views", "front") != "surround4":
+            update_surround_occupancy(self.daemon, cur_obs)
         return cur_obs
 
     def obs_images(

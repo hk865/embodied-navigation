@@ -89,6 +89,7 @@ class EpisodeStepper:
                 r_map[k] = True
 
     def step_goal(self, goal_mem: Sequence[float]) -> dict[str, Any]:
+        self.daemon.begin_action()
         rem_prims = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
         max_prims = min(24, rem_prims)
         if max_prims <= 0:
@@ -209,6 +210,7 @@ class EpisodeStepper:
         }
 
     def step_prims(self, act_name: str, count: int) -> dict[str, Any]:
+        self.daemon.begin_action()
         rem = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
         if rem == 0:
             return {"status": "failed", "reason": "primitive_budget_exhausted",
@@ -258,6 +260,7 @@ class EpisodeStepper:
         }
 
     def step_stairs(self, direction: str, anchor_xy: Sequence[float] | None = None) -> dict[str, Any]:
+        self.daemon.begin_action()
         import habitat_sim
 
         rem_prims = max(
