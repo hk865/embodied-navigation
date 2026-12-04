@@ -71,16 +71,35 @@ class MapStore:
 
     def save(self, directory: Path) -> None:
         directory = Path(directory)
-        directory.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(
-            tempfile.mkdtemp(dir=directory.parent, prefix=f".{directory.name}.tmp.")
-        )
-        backup: Path | None = None
+        directory.mkdir(parents=True, exist_ok=True)
+
+        old_referenced_files: set[str] = set()
+        map_json_path = directory / "map.json"
+        if map_json_path.is_file():
+            try:
+                prev_doc = json.loads(map_json_path.read_text())
+                if isinstance(prev_doc, dict):
+                    for prev_row in prev_doc.get("keyframes", []):
+                        if isinstance(prev_row, dict):
+                            if prev_row.get("file"):
+                                old_referenced_files.add(Path(str(prev_row["file"])).name)
+                            if prev_row.get("visual_file"):
+                                old_referenced_files.add(Path(str(prev_row["visual_file"])).name)
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+        staging = Path(tempfile.mkdtemp(dir=directory, prefix=".save_tmp."))
+        rows = []
+        staged_files: list[str] = []
+        moved_in: list[Path] = []
+        backups: list[tuple[Path, Path]] = []
+        committed = False
+        rollback_failed = False
         try:
-            rows = []
             for key, keyframe in self.keyframes.items():
                 name = f"kf_{key[0]}_{key[1]}.npz"
                 np.savez(staging / name, points_lidar=keyframe.points_lidar, descriptor=self.descriptors[key])
+                staged_files.append(name)
                 row = {
                     "key": list(key),
                     "stamp_ns": keyframe.stamp_ns,
@@ -100,22 +119,48 @@ class MapStore:
                     if keyframe.visual.rgb is not None:
                         save_kwargs["rgb"] = keyframe.visual.rgb
                     np.savez_compressed(staging / vname, **save_kwargs)
+                    staged_files.append(vname)
                     row["visual_file"] = vname
                 rows.append(row)
             document = {"schema": SCHEMA, "voxel_m": self.voxel_m, "keyframes": rows}
             (staging / "map.json").write_text(json.dumps(document))
-            if directory.exists():
-                backup = directory.parent / f".{directory.name}.old.{os.getpid()}.{time.monotonic_ns()}"
-                directory.replace(backup)
-            staging.replace(directory)
+
+            for fname in staged_files:
+                dst = directory / fname
+                if dst.exists():
+                    bak = staging / f".bak.{fname}"
+                    dst.replace(bak)
+                    backups.append((bak, dst))
+                (staging / fname).replace(dst)
+                moved_in.append(dst)
+            (staging / "map.json").replace(map_json_path)
+            committed = True
         except BaseException:
-            if backup is not None and backup.exists() and not directory.exists():
-                backup.replace(directory)
+            if not committed:
+                for dst in reversed(moved_in):
+                    if dst.exists():
+                        try:
+                            dst.unlink()
+                        except OSError:
+                            rollback_failed = True
+                for bak, dst in reversed(backups):
+                    if bak.exists():
+                        try:
+                            bak.replace(dst)
+                        except OSError:
+                            rollback_failed = True
             raise
         finally:
-            if backup is not None and backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            if staging.exists():
+            if committed:
+                new_files = set(staged_files)
+                for expired in old_referenced_files - new_files:
+                    expired_path = directory / expired
+                    if expired_path.is_file():
+                        try:
+                            expired_path.unlink()
+                        except OSError:
+                            pass
+            if not rollback_failed and staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
 
     @classmethod

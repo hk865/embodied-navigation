@@ -163,8 +163,7 @@ elif args and args[0] == '-m':
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    while not stop.is_set():
-        signal.pause()
+    stop.wait()
     if '--save-map' in args:
         save_dir = pathlib.Path(args[args.index('--save-map') + 1])
         save_dir.mkdir(parents=True, exist_ok=True)

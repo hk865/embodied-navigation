@@ -48,9 +48,12 @@ def _find_eigen_include() -> Path | None:
 
 
 def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
-    if not _CPP_SOURCE.is_file():
-        return None, f"missing C++ accelerator source: {_CPP_SOURCE}"
-    digest = hashlib.sha256(_CPP_SOURCE.read_bytes()).hexdigest()[:16]
+    try:
+        if not _CPP_SOURCE.is_file():
+            return None, f"missing C++ accelerator source: {_CPP_SOURCE}"
+        digest = hashlib.sha256(_CPP_SOURCE.read_bytes()).hexdigest()[:16]
+    except OSError as error:
+        return None, f"failed to read C++ accelerator source: {error}"
     arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
     out_dir = _cache_dir()
     so_path = out_dir / f"libslam_backend_accel_{arch}_{digest}.so"

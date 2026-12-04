@@ -438,6 +438,83 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         self.assertIsNotNone(match, backend_block)
         self.assertGreaterEqual(int(match.group(1)), 60)
 
+    def test_launcher_truth_pose_mode_skips_backend_unless_with_slam_observer(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="launcher-truth-only-") as directory:
+            done, commands = launch_without_external_processes(directory, ["--truth-pose"])
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            backend_cmds = [
+                argv for argv in commands if len(argv) >= 2 and argv[0] == "-m" and argv[1] == NODE_MODULE
+            ]
+            self.assertEqual(backend_cmds, [])
+            self.assertFalse((Path(directory) / "run/configuration/slam_backend_config.json").exists())
+
+        with tempfile.TemporaryDirectory(prefix="launcher-truth-observer-") as directory:
+            done, commands = launch_without_external_processes(
+                directory, ["--truth-pose", "--with-slam-observer"]
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            backend_cmds = [
+                argv for argv in commands if len(argv) >= 2 and argv[0] == "-m" and argv[1] == NODE_MODULE
+            ]
+            self.assertEqual(len(backend_cmds), 1)
+            self.assertTrue((Path(directory) / "run/configuration/slam_backend_config.json").is_file())
+
+    def test_launcher_rejects_directory_named_map_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="launcher-dir-mapjson-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            (root / "python_transport.py").write_text(
+                """import pathlib, signal, subprocess, sys, threading, time
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output')+1])
+    (run/'interactive').mkdir(parents=True)
+    time.sleep(.3)
+elif args and args[0] == '-m':
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    stop.wait()
+    if '--save-map' in args:
+        save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+        (save_dir / 'map.json').mkdir(parents=True, exist_ok=True)
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_dirmap"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 8, done.stdout + done.stderr)
+
 
 class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
     def test_node_main_waits_for_in_flight_poll_barrier_before_spool_drain(self) -> None:
@@ -530,9 +607,7 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertEqual(list(spool.iterdir()), [])
             self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 3)
 
-    def test_node_main_runs_real_cpp_finalize_before_save_map_and_records_status(self) -> None:
-        if accel.get_accel_lib() is None:
-            self.skipTest("C++ accelerator unavailable")
+    def test_node_main_runs_finalize_before_save_map_and_records_status(self) -> None:
         with tempfile.TemporaryDirectory(prefix="node-cpp-finalize-") as td:
             root = Path(td)
             spool = root / "spool"
@@ -606,19 +681,248 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
                 signal.signal(signal.SIGTERM, orig_sigterm)
 
             self.assertEqual(rc, 0)
+            self.assertLess(events.index("executor_shutdown"), events.index("rclpy_shutdown"))
             self.assertLess(events.index("rclpy_shutdown"), events.index("backend_finalize"))
             self.assertLess(events.index("backend_finalize"), events.index("backend_save_map"))
             self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 4)
             status_data = json.loads(status_file.read_text(encoding="utf-8"))
             self.assertEqual(status_data["keyframes"], 4)
-            self.assertTrue(status_data["finalize"]["ran"])
-            self.assertTrue(status_data["finalize"]["used_cpp"])
-            self.assertGreater(status_data["finalize"]["clusters_used"], 0)
-            self.assertGreater(status_data["finalize"]["accepted_steps"], 0)
-            self.assertTrue(status_data["finalize"]["committed"])
-            self.assertGreaterEqual(status_data["stats"]["planar_ba_global_runs"], 1)
-            self.assertTrue(status_data["stats"]["planar_ba_cpp_available"])
-            self.assertFalse(status_data["stats"]["planar_ba_degraded"])
+            self.assertIsNotNone(status_data["finalize"])
+            if accel.get_accel_lib() is not None:
+                self.assertTrue(status_data["finalize"]["ran"])
+                self.assertTrue(status_data["finalize"]["used_cpp"])
+                self.assertGreater(status_data["finalize"]["clusters_used"], 0)
+                self.assertGreater(status_data["finalize"]["accepted_steps"], 0)
+                self.assertTrue(status_data["finalize"]["committed"])
+                self.assertGreaterEqual(status_data["stats"]["planar_ba_global_runs"], 1)
+                self.assertTrue(status_data["stats"]["planar_ba_cpp_available"])
+                self.assertFalse(status_data["stats"]["planar_ba_degraded"])
+
+    def test_node_main_waits_for_in_flight_on_odometry_barrier(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-odom-barrier-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            test_case = self
+            events: list[str] = []
+            odom_entered = threading.Event()
+            release_odom = threading.Event()
+            sub_callbacks = []
+
+            class _OdomNode:
+                def __init__(self, name):
+                    pass
+
+                def create_publisher(self, *a, **kw):
+                    return types.SimpleNamespace(publish=lambda msg: events.append("odom_pub"))
+
+                def create_subscription(self, _msg_type, _topic, cb, _qos, callback_group=None):
+                    sub_callbacks.append(cb)
+
+                def create_timer(self, period, cb, callback_group=None):
+                    return types.SimpleNamespace(cancel=lambda: events.append("timer_cancel"))
+
+                def destroy_timer(self, timer):
+                    events.append("timer_destroy")
+
+                def destroy_node(self):
+                    events.append("node_destroy")
+
+                def get_clock(self):
+                    return types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: 0))
+
+                def get_logger(self):
+                    return types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
+
+            class _OdomBarrierExecutor:
+                def __init__(self, num_threads=2):
+                    self._worker = None
+
+                def add_node(self, node):
+                    pass
+
+                def spin_once(self, timeout_sec=0.1):
+                    if self._worker is None:
+                        msg = types.SimpleNamespace(
+                            header=types.SimpleNamespace(frame_id="dynanav_lio_map", stamp=1),
+                            pose=types.SimpleNamespace(
+                                pose=types.SimpleNamespace(
+                                    position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                                    orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                                )
+                            ),
+                        )
+                        self._worker = threading.Thread(target=lambda: sub_callbacks[0](msg), daemon=True)
+                        self._worker.start()
+                        test_case.assertTrue(odom_entered.wait(timeout=5.0))
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                        def _unblock():
+                            threading.Event().wait(0.05)
+                            release_odom.set()
+
+                        threading.Thread(target=_unblock, daemon=True).start()
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_OdomBarrierExecutor, node_base_cls=_OdomNode)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with mock.patch.dict(sys.modules, stubs):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    orig_write_pose = node_mod.write_pose
+
+                    def _blocking_write_pose(pose, T):
+                        odom_entered.set()
+                        test_case.assertTrue(release_odom.wait(timeout=5.0))
+                        return orig_write_pose(pose, T)
+
+                    with mock.patch.object(node_mod, "write_pose", _blocking_write_pose):
+                        rc = node_mod.main(
+                            [
+                                "--spool",
+                                str(spool),
+                                "--odometry-topic",
+                                "/dynanav/rtx_livo/post_vio_odometry",
+                                "--namespace",
+                                "/dynanav/backend",
+                                "--config",
+                                str(INDOOR_PLANAR_BA_CONFIG),
+                                "--save-map",
+                                str(save_map_dir),
+                            ]
+                        )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 0)
+            self.assertLess(events.index("odom_pub"), events.index("node_destroy"))
+
+    def test_node_main_continues_cleanup_and_saves_map_when_spool_drain_rmtree_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-drain-err-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            F.write_spool(spool, _fixture_spool_frames(count=2), epoch=0, first_sequence=0)
+
+            events: list[str] = []
+
+            class _ImmediateExitExecutor:
+                def __init__(self, num_threads=2):
+                    pass
+
+                def add_node(self, node):
+                    pass
+
+                def spin_once(self, timeout_sec=0.1):
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_ImmediateExitExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with mock.patch.dict(sys.modules, stubs):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    orig_rmtree = node_mod.shutil.rmtree
+
+                    def _fail_spool_rmtree(path, *a, **kw):
+                        if Path(path).resolve().parent == spool.resolve():
+                            raise PermissionError("rmtree blocked")
+                        return orig_rmtree(path, *a, **kw)
+
+                    with mock.patch.object(node_mod.shutil, "rmtree", side_effect=_fail_spool_rmtree):
+                        rc = node_mod.main(
+                            [
+                                "--spool",
+                                str(spool),
+                                "--odometry-topic",
+                                "/dynanav/rtx_livo/post_vio_odometry",
+                                "--namespace",
+                                "/dynanav/backend",
+                                "--config",
+                                str(INDOOR_PLANAR_BA_CONFIG),
+                                "--save-map",
+                                str(save_map_dir),
+                                "--status-file",
+                                str(status_file),
+                            ]
+                        )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 1)
+            self.assertIn("node_destroy", events)
+            self.assertIn("rclpy_shutdown", events)
+            self.assertEqual(len(MapStore.load(save_map_dir).keyframes), 1)
+            status_data = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertIn("rmtree blocked", status_data["last_error"])
+
+    def test_node_main_returns_nonzero_and_writes_status_when_save_map_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="node-savemap-err-") as td:
+            root = Path(td)
+            spool = root / "spool"
+            save_map_dir = root / "map"
+            status_file = root / "backend_status.json"
+            F.write_spool(spool, _fixture_spool_frames(count=2), epoch=0, first_sequence=0)
+
+            events: list[str] = []
+
+            class _ImmediateExitExecutor:
+                def __init__(self, num_threads=2):
+                    pass
+
+                def add_node(self, node):
+                    pass
+
+                def spin_once(self, timeout_sec=0.1):
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                def shutdown(self):
+                    events.append("executor_shutdown")
+
+            stubs = _make_ros_stubs(events, executor_cls=_ImmediateExitExecutor)
+            orig_sigint = signal.getsignal(signal.SIGINT)
+            orig_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                with (
+                    mock.patch.dict(sys.modules, stubs),
+                    mock.patch.object(SlamBackend, "save_map", side_effect=OSError("save failed")),
+                ):
+                    sys.modules.pop(NODE_MODULE, None)
+                    node_mod = importlib.import_module(NODE_MODULE)
+                    rc = node_mod.main(
+                        [
+                            "--spool",
+                            str(spool),
+                            "--odometry-topic",
+                            "/dynanav/rtx_livo/post_vio_odometry",
+                            "--namespace",
+                            "/dynanav/backend",
+                            "--config",
+                            str(INDOOR_PLANAR_BA_CONFIG),
+                            "--save-map",
+                            str(save_map_dir),
+                            "--status-file",
+                            str(status_file),
+                        ]
+                    )
+            finally:
+                signal.signal(signal.SIGINT, orig_sigint)
+                signal.signal(signal.SIGTERM, orig_sigterm)
+
+            self.assertEqual(rc, 1)
+            status_data = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertIn("save failed", status_data["last_error"])
 
     def test_node_main_saves_map_and_records_error_when_finalize_raises(self) -> None:
         with tempfile.TemporaryDirectory(prefix="node-finalize-err-") as td:
@@ -679,7 +983,7 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             self.assertIn("simulated finalize failure", status_data["finalize"]["error"])
             self.assertIn("simulated finalize failure", status_data["last_error"])
 
-    def test_map_store_save_is_atomic_and_preserves_existing_map_on_failure(self) -> None:
+    def test_map_store_save_preserves_unrelated_files_cleans_expired_and_survives_publish_rollback_failures(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mapstore-atomic-") as td:
             root = Path(td)
             target = root / "map"
@@ -688,12 +992,16 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             for idx, (stamp_ns, T, pts) in enumerate(frames):
                 store_a.add(Keyframe((0, idx), stamp_ns, T, F.T_BODY_LIDAR, pts), T, np.zeros((20, 60)))
             store_a.save(target)
+            # Add unrelated non-map files inside target directory that must never be deleted.
+            (target / "README.txt").write_text("keep me", encoding="utf-8")
+            (target / "extra_dir").mkdir()
+            (target / "extra_dir" / "notes.json").write_text("{}", encoding="utf-8")
 
             store_b = MapStore()
-            for idx, (stamp_ns, T, pts) in enumerate(frames[:1]):
+            for idx, (stamp_ns, T, pts) in enumerate(frames):
                 store_b.add(Keyframe((1, idx), stamp_ns, T, F.T_BODY_LIDAR, pts), T, np.ones((20, 60)))
-            store_b.add(Keyframe((1, 1), frames[1][0], frames[1][1], F.T_BODY_LIDAR, frames[1][2]), frames[1][1], np.ones((20, 60)))
 
+            # 1. Failure during staging np.savez preserves old map & unrelated files.
             real_savez = np.savez
             calls = 0
 
@@ -707,11 +1015,52 @@ class BackendNodeShutdownAndFallbackTests(unittest.TestCase):
             with mock.patch("embodied_navigation.localization_mapping.backend.map_store.np.savez", side_effect=_flaky_savez):
                 with self.assertRaises(OSError):
                     store_b.save(target)
+            self.assertEqual(sorted(MapStore.load(target).keyframes.keys()), [(0, 0), (0, 1)])
+            self.assertEqual((target / "README.txt").read_text(encoding="utf-8"), "keep me")
+            self.assertTrue((target / "extra_dir" / "notes.json").is_file())
+            self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
 
-            loaded = MapStore.load(target)
-            self.assertEqual(sorted(loaded.keyframes.keys()), [(0, 0), (0, 1)])
-            leftovers = [p.name for p in root.iterdir() if p.name != "map"]
-            self.assertEqual(leftovers, [])
+            # 2. Failure during publish replace (on colliding keyframe) rolls back cleanly.
+            store_collide = MapStore()
+            store_collide.add(Keyframe((0, 0), frames[0][0], frames[0][1], F.T_BODY_LIDAR, frames[0][2]), frames[0][1], np.ones((20, 60)))
+            store_collide.add(Keyframe((0, 1), frames[1][0], frames[1][1], F.T_BODY_LIDAR, frames[1][2]), frames[1][1], np.ones((20, 60)))
+
+            orig_replace = Path.replace
+
+            def _fail_on_map_json(self_p, dst_p):
+                if self_p.name == "map.json":
+                    raise OSError("publish map.json failed")
+                return orig_replace(self_p, dst_p)
+
+            with mock.patch.object(Path, "replace", _fail_on_map_json):
+                with self.assertRaises(OSError):
+                    store_collide.save(target)
+            loaded_after_pub_fail = MapStore.load(target)
+            self.assertEqual(sorted(loaded_after_pub_fail.keyframes.keys()), [(0, 0), (0, 1)])
+            np.testing.assert_array_equal(loaded_after_pub_fail.descriptors[(0, 0)], np.zeros((20, 60)))
+
+            # 3. Failure during rollback MUST keep backup inside .save_tmp.* instead of deleting it.
+            def _fail_publish_and_rollback(self_p, dst_p):
+                if self_p.name == "map.json" or self_p.name.startswith(".bak."):
+                    raise OSError("rollback blocked")
+                return orig_replace(self_p, dst_p)
+
+            with mock.patch.object(Path, "replace", _fail_publish_and_rollback):
+                with self.assertRaises(OSError):
+                    store_collide.save(target)
+            retained_staging = list(target.glob(".save_tmp.*"))
+            self.assertEqual(len(retained_staging), 1)
+            self.assertTrue((retained_staging[0] / ".bak.kf_0_0.npz").is_file())
+            shutil.rmtree(retained_staging[0])
+
+            # 4. Successful save with new keys cleans up expired old .npz files while keeping non-map files.
+            store_b.save(target)
+            self.assertEqual(sorted(MapStore.load(target).keyframes.keys()), [(1, 0), (1, 1)])
+            self.assertFalse((target / "kf_0_0.npz").exists())
+            self.assertFalse((target / "kf_0_1.npz").exists())
+            self.assertEqual((target / "README.txt").read_text(encoding="utf-8"), "keep me")
+            self.assertTrue((target / "extra_dir" / "notes.json").is_file())
+            self.assertEqual([p.name for p in target.glob(".save_tmp.*")], [])
 
     def test_planar_ba_degraded_without_cpp_accel_falls_back_to_periodic_gravity_pgo(self) -> None:
         world = F.make_world()

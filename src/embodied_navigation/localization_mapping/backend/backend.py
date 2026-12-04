@@ -713,7 +713,7 @@ class SlamBackend:
             self._stats["planar_ba_wall_s"] = float(self._stats["planar_ba_wall_s"]) + float(result.wall_s)
             if committed:
                 self._stats["planar_ba_committed"] += 1
-        elif len(self.graph.poses) > 1:
+        elif accel.get_accel_lib() is None and len(self.graph.poses) > 1:
             self._stats["planar_ba_skipped_no_cpp"] += 1
 
     def refine_planar_ba(
@@ -724,6 +724,20 @@ class SlamBackend:
         update_correction: bool = False,
     ) -> PlanarBaResult:
         """对全图执行法向定向 3D 平面 BA，并仅在实际降低代价时提交图与地图位姿。"""
+        if accel.get_accel_lib() is None:
+            result = PlanarBaResult(
+                poses=[p.copy() for p in self.graph.poses],
+                converged=False,
+                clusters_used=0,
+                obs_used=0,
+                accepted_steps=0,
+                error_before=0.0,
+                error_after=0.0,
+                wall_s=0.0,
+                used_cpp=False,
+            )
+            self._record_planar_ba_stats(result, is_window=False, committed=False)
+            return result
         c = self.config
         result = refine_poses_oriented_planar_ba(
             self.graph,

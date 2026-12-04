@@ -148,17 +148,21 @@ if $TRUTH_POSE && ! $WITH_SLAM_OBSERVER; then
     RUN_SLAM=false
 fi
 BACKEND_SUMMARY=""
+STAGED_BACKEND_CONFIG=""
 if $RUN_SLAM; then
     [[ -f "$LIVO_CONFIG" ]] || { echo "LIVO config not found: $LIVO_CONFIG"; exit 2; }
     [[ -f "$BACKEND_CONFIG" ]] || { echo "Backend config not found: $BACKEND_CONFIG"; exit 2; }
-    BACKEND_SUMMARY="$(python3 - "$BACKEND_CONFIG" <<'PY_BACKEND_CFG'
+    trap 'rm -f "${STAGED_BACKEND_CONFIG:-}"' EXIT
+    STAGED_BACKEND_CONFIG="$(mktemp)"
+    cp -- "$BACKEND_CONFIG" "$STAGED_BACKEND_CONFIG"
+    BACKEND_SUMMARY="$(python3 - "$STAGED_BACKEND_CONFIG" "$BACKEND_CONFIG" <<'PY_BACKEND_CFG'
 import sys
 from embodied_navigation.localization_mapping.backend.backend import BackendConfig
 
 try:
     cfg = BackendConfig.from_json(sys.argv[1])
 except Exception as exc:
-    print(f"Invalid backend config ({sys.argv[1]}): {exc}", file=sys.stderr)
+    print(f"Invalid backend config ({sys.argv[2]}): {exc}", file=sys.stderr)
     raise SystemExit(2)
 print(f"planar_ba={cfg.planar_ba_enabled} floor_gravity_world_calibration={cfg.floor_gravity_world_calibration}")
 PY_BACKEND_CFG
@@ -183,7 +187,8 @@ if $RUN_SLAM; then
     cp -- "$LIVO_CONFIG" "$RUN/configuration/fastlivo_livo.yaml"
     cp -- configs/simulation/dynanav/camera_rgbd.yaml \
         configs/simulation/dynanav/fastlivo_rtx_os1_32.yaml "$RUN/configuration/"
-    cp -- "$BACKEND_CONFIG" "$RUN/configuration/slam_backend_config.json"
+    mv -- "$STAGED_BACKEND_CONFIG" "$RUN/configuration/slam_backend_config.json"
+    STAGED_BACKEND_CONFIG=""
     printf 'backend_config source=%s %s %s\n' "$BACKEND_CONFIG" "$BACKEND_SUMMARY" "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
     echo "SLAM backend config: $BACKEND_CONFIG ($BACKEND_SUMMARY)"
     if [[ "$BACKEND_SUMMARY" == *"floor_gravity_world_calibration=True"* ]]; then
@@ -224,6 +229,7 @@ cleanup() {
     local status=$? deadline pid child_status backend_exit=0
     trap - EXIT
     trap '' INT TERM HUP
+    rm -f "${STAGED_BACKEND_CONFIG:-}"
     # Leave the measurement chain alive while native terminal parking runs.
     if [[ -n "$CAP" ]] && { owned_child_running "$CAP" || capture_group check; }; then
         if [[ -d "$RUN/capture/interactive" ]]; then
@@ -260,11 +266,14 @@ cleanup() {
     done
     if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then
         kill -TERM "$BACKEND" 2>/dev/null || true
-        # 留足退出缓冲，确保 node.py 完成在途回调排空、V4 finalize() 全局平面 BA
-        # （outer_rounds=2, iterations=8）以及 save_map() 落盘，不被过早 SIGKILL 截断。
+        # 留足退出缓冲，确保 node.py 完成在途回调排空、finalize() 全局平面 BA
+        # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
         deadline=$((SECONDS + 90))
         while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
-        owned_child_running "$BACKEND" && kill -KILL "$BACKEND" 2>/dev/null || true
+        if owned_child_running "$BACKEND"; then
+            kill -KILL -- "-$BACKEND" 2>/dev/null || true
+            kill -KILL "$BACKEND" 2>/dev/null || true
+        fi
     fi
     for pid in "${PIDS[@]}"; do
         child_status=0
@@ -274,6 +283,8 @@ cleanup() {
         elif [[ -n "$BACKEND" && "$pid" == "$BACKEND" ]]; then
             backend_exit=$child_status
             printf '%s\n' "$backend_exit" > "$RUN/backend_exit.txt"
+            # 确保后端隔离进程组内遗留子进程（如冷编译子进程）一并回收。
+            kill -KILL -- "-$BACKEND" 2>/dev/null || true
         fi
     done
     if [[ -n "$BACKEND" ]]; then
@@ -283,7 +294,7 @@ cleanup() {
             if ((status == 0)); then
                 status=$backend_exit
             fi
-        elif ((status == 0)) && [[ ! -s "$RUN/map/map.json" ]]; then
+        elif ((status == 0)) && [[ ! -f "$RUN/map/map.json" || ! -s "$RUN/map/map.json" ]]; then
             printf 'backend_map_missing %s\n' "$(date -u +%FT%T.%NZ)" >> "$RUN/lifecycle.log"
             echo "SLAM backend exited 0 without saving $RUN/map/map.json" >&2
             status=8
@@ -375,12 +386,23 @@ if $RUN_SLAM; then
     if [[ -n "${PRIOR_MAP:-}" ]]; then
         BACKEND_ARGS+=(--prior-map "$PRIOR_MAP")
     fi
-    # 独立进程组启动后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端。
+    # 独立进程组启动后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端；
+    # 同时延后信号直到拿到 $!，消除 & 与 BACKEND=$! 之间的漏记竞态。
+    SIGNAL_RECEIVED=""
+    trap 'SIGNAL_RECEIVED=130' INT
+    trap 'SIGNAL_RECEIVED=143' TERM
+    trap 'SIGNAL_RECEIVED=129' HUP
     set -m
     python3 -m embodied_navigation.localization_mapping.backend.node "${BACKEND_ARGS[@]}" \
         > "$RUN/backend.log" 2>&1 &
     BACKEND=$!; PIDS+=("$BACKEND")
     set +m
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if [[ -n "$SIGNAL_RECEIVED" ]]; then
+        exit "$SIGNAL_RECEIVED"
+    fi
 fi
 # Default mode renders sensor physics only (no truth passed to planner/follower);
 # --truth-pose explicitly publishes /dynanav/truth/* for SLAM-free PCT+SCAN verification.

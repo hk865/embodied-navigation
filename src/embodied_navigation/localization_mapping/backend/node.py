@@ -187,9 +187,14 @@ class BackendNode(Node):
             f"planar_ba_every={cfg.planar_ba_every} planar_ba_global_every={cfg.planar_ba_global_every}"
         )
         if cfg.planar_ba_enabled and not cpp_available:
+            fallback_desc = (
+                f"periodic gravity PGO (gravity_optimize_every={cfg.gravity_optimize_every})"
+                if cfg.gravity_optimize_every > 0
+                else "loop-closure PGO only (gravity_optimize_every=0)"
+            )
             self.get_logger().warning(
                 f"Planar BA enabled in config but C++ accelerator is unavailable ({cpp_error}); "
-                "falling back to periodic gravity PGO."
+                f"falling back to {fallback_desc}."
             )
         if cfg.floor_gravity_world_calibration:
             self.get_logger().info(
@@ -369,19 +374,40 @@ def main(argv=None) -> int:
             executor.spin_once(timeout_sec=0.1)
     finally:
         node.begin_shutdown_and_wait()
-        timer = getattr(node, "_poll_timer", None)
-        if timer is not None:
-            if hasattr(timer, "cancel"):
-                timer.cancel()
-            if hasattr(node, "destroy_timer"):
-                node.destroy_timer(timer)
-        executor.shutdown()
-        # 所有在途回调已在 begin_shutdown_and_wait() 退出，主线程独占排空 spool 末帧。
-        if node.spool.is_dir():
-            for directory in ready_directories(node.spool):
-                node.ingest(directory)
-        node.destroy_node()
-        rclpy.shutdown()
+        try:
+            timer = getattr(node, "_poll_timer", None)
+            if timer is not None:
+                if hasattr(timer, "cancel"):
+                    timer.cancel()
+                if hasattr(node, "destroy_timer"):
+                    node.destroy_timer(timer)
+            executor.shutdown()
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend executor shutdown failed: {err}", file=sys.stderr)
+            exit_code = 1
+
+        # 所有在途回调已在 begin_shutdown_and_wait() 退出，主线程按目录独立保护排空 spool 末帧。
+        try:
+            if node.spool.is_dir():
+                for directory in ready_directories(node.spool):
+                    node.ingest(directory)
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend spool drain failed: {err}", file=sys.stderr)
+            exit_code = 1
+
+        try:
+            node.destroy_node()
+            rclpy.shutdown()
+        except Exception as error:
+            err = f"{type(error).__name__}: {error}"
+            backend.last_error = err
+            print(f"SLAM backend ROS shutdown failed: {err}", file=sys.stderr)
+            exit_code = 1
+
         if args.save_map is not None:
             try:
                 node._finalize_summary = backend.finalize()
@@ -405,7 +431,15 @@ def main(argv=None) -> int:
                 backend.last_error = err
                 print(f"SLAM backend save_map() failed: {err}", file=sys.stderr)
                 exit_code = 1
-        node.write_status_file()
+
+        try:
+            node.write_status_file()
+        except Exception as error:
+            print(
+                f"SLAM backend status file write failed: {type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
+            exit_code = 1
     return exit_code
 
 
