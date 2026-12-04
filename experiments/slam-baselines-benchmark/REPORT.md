@@ -93,24 +93,71 @@
 
 ---
 
-## 5. 失败与编译阻断诚实说明
+## 5. 我方 SLAM 算法历史阶段性分支实测指标演进
 
-1. **`ORB-SLAM3`（`orbslam3_mono_imu` / `orbslam3_rgbd_imu`）**：在 Ubuntu 24.04 GCC 13 下，Pangolin v0.6 缺失 `<cstdint>`，升级 Pangolin v0.8 后其 `epoxy/gl.h` GLSL 声明仍与上游 `ORB_SLAM3` Viewer 源码冲突。经 3 次构建尝试后按止损规则终止并记为 `build_blocked`，由 `OpenVINS` 承担 VIO 基线对比。
-2. **`VoxelMap` 在 `Isaac_TwoFloor_Explore` 发散**：打通 `OUSTER64` 分支后，前 `1,230 s`（含一楼全遍历与完整爬楼梯至二楼）跟踪正常，但约 `1,380 s` 进入二楼窄走廊转角后概率体素平面滤波器发散（轨迹飞散至百公里级），属于动态/退化几何下 IEKF 协方差坍缩的真实算法失败。
-3. **`OpenVINS` 在 `Isaac_TwoFloor_Explore` 尺度发散**：单目 MSCKF 在弱纹理长走廊与静止重访过渡区无法稳定约束尺度（`Sim3 s = 0.030`，ZUPT 前速度估计已漂至 `3.67 m/s`），在 `M3DGR` 动态场景也受运动目标干扰呈米级误差（`1.15–3.27 m`），说明纯单目 VIO 不适用于本项目的长时工业与楼宇场景。
-4. **`FAST-LIO2` 在 `M3DGR` 动态序列显式漂移**：无多帧面元/因子图约束时，单帧 ikd-Tree IEKF 在 `Dynamic01` 出现 `Z=309.1 mm` 漂移，在 `Dynamic03` 严重滑移至 `ATE=4167.4 mm / Z=2438.3 mm`（与我方纯前端 `fast_livo2_frontend` `4616.7 mm` 量级一致）。
+为避免将“未上线最新后端的在线录包”误判为我方算法上限，下表汇总关键历史里程碑分支在同一机身原点与 5 s 初窗 / Umeyama SE(3) 口径下的实测演进（统一折算为 mm）。
+
+### 5.1 室内与跨两层核心演进（`D1 / D2 / D3 / D4_twofloor` 与 `343.7 m` 实机长轨）
+
+| 阶段 / 分支（关键提交） | 核心机制与里程碑突破 | `D1` (219 KF) Final / UME | `D2` (1,567 KF) Final / UME | `D3` (876 KF) Final / UME | `D4_twofloor` (1,916 KF, 284 m) Online / Final / UME |
+|---|---|---:|---:|---:|---:|
+| 前端基线 (`FAST-LIVO2`) | 纯 LIO 前端（无后端闭环） | 192.3 / — | 77.2 / — | 208.5 / — | `Z=1057.3 mm` / `3091.7 max` |
+| **Phase 4 底座 + 三路 v2** (`exp/slam-backend-stabilization @ 2b77a5d`, `v2-ms/sg/visual`) | 修复机身杆臂、精确 $\mathcal{J}_r^{-1}(e)$、ZUPT 原地抑制、软平面门/子图/AKAZE 检索 | **99.7 / 66.9** | **55.4 / 45.4** (`v2_sg_soft 60.8/44.4`) | 188.2 / 75.4 (`HBA 317.2`) | `stabilized`: 951.1 / — / 329.8 |
+| **C++17 + V3 融合与跳变修复** (`perf/slam-backend-cpp-icp @ ffd7882`, `exp/slam-v3-combined @ 63d6975`) | C++ 热点加速（`D4` 308s→107s）、宽幅地面法向、X-ICP、保旋转 ICP 跳变修复 + Cauchy 核 | 98.8 / 63.9 | 117.2 / **38.8** (`XY 30.2`) | 94.0 / **53.3** (`fine`) | 130.0 / **121.2 / 85.2** (`XY 34.6`) |
+| **V4a+V4b 重力校准与定向 Planar BA** (`exp/slam-v4-gravity-calibration @ e459e67`, `exp/slam-v4-oriented-planar-ba @ 6da00f3`) | 首帧 `kf_0` 重力校准 + 有向法向聚类（杜绝薄楼板压扁）+ Matrix-Free PCG（`D4` BA `1313.9s→1.82s`） | **33.7 / 20.8** (`Online 44.1`) | 83.7 / **25.7** (`Online 135.5`) | **36.4 / 13.5** (`Online 75.4`) | **46.0 / 17.0 / 13.4** (`fine`, Tilt `0.15°`, `105–115 ms/step`) |
+
+- **超长轨实机带噪 IMU 统一目标函数验证**（`exp/live-v4-ba-sliding-window @ aada1f1`，`343.72 m / 2,460 KF` 两层架构）：修复“纯 PGO 与联合 Planar BA 乒乓拉扯”并统一 $E_{\text{PGO+BA}}$ 后，Online Umeyama ATE 从 `85.6 mm` 降至 **`26.8 mm`（↓68.7%）**，Final Umeyama ATE 达 **`20.2 mm`**（Init-SE3 `66.2 mm`），历史累计抖动从 `13.67 m` 压至 `1.52 m`（↓88.9%）。
+- **与第 4.1 节 `dynanav_backend_online` 差异说明**：`Isaac_TwoFloor_Explore` 中录到的 `87.2 mm` 源自 Stage 1 `stabilized` 在线底座（尚未接线 V4 定向 Planar BA）；而在 `D4_twofloor` 离线回放上 V4 已达到 **Online `46.0 mm` / Umeyama `13.4–13.9 mm`**，显著优于 `fast_lio2`（`79.7 mm`）与 `ig_lio`（`118.7 mm`），并逼近 `glim_global`（`47.2 mm`）。
+
+### 5.2 真实室外起伏与动态场景泛化演进（V4 室外分流 & B6 动态 3 层）
+
+| 分支 / 方案 | 数据集（场景与里程） | 前端基线 | 我方优化结果（Online / Final） | 关键说明 |
+|---|---|---:|---:|---|
+| **`exp/slam-v4-oriented-planar-ba`** (`slam_combined_lidar_ba_outdoor.json`) | `R3LIVE hku_campus_seq_02` (332 m 校园) | 闭合 `282.3 mm` | **63.3 / 52.9 mm** (`Z 0.3 mm`) | 零代码改动关闭平地假设，闭合漂移 ↓81% |
+| 同上（室外斜坡公园） | `R3LIVE hku_park_00` (209 m, 7.2 m 坡) | 闭合 `21.9 mm` | **25.2 / 32.5 mm** (`Z 0.6 mm`) | 消除室内平地先验导致的 `894 mm` 坡度发散 |
+| 同上（长环斜坡公园） | `R3LIVE hku_park_01` (350 m, 8.1 m 坡) | 闭合 `1071.8 mm` (`Z 764.8`) | **532.9 / 533.9 mm** (`Z 1.2 mm`) | Z 轴漂移压降 >600×，消除 `3498 mm` 发散 |
+| 同上（`arm0_raw_v4_outdoor`） | `M3DGR Dynamic01 / Dynamic03` | `2457.6 / 4609.6 mm` | Final **`967.8 / 1790.3 mm`** | 室外/动态下 3D ATE ↓60.6%–61.2% |
+| **`exp/slam-dynamic-and-generalize` (`5555d55`, B6)** | `M3DGR Dynamic01` (`arm1/2/3`) | `2457.6 mm` | `arm1 174.1` / `arm3` **1168.1 / 301.5 mm** | 3 层半静态剔除 + 回溯剪枝 + 静态地标，↓87.7% |
+| 同上 (`B6 arm3_b6_full_3layer`) | `M3DGR Dynamic03` (284 s 广场车流) | `4609.6 mm` | Online `4530.1` / Final **`1538.7 mm`** | 同口径 `baseline_benchmark` 复算为 `1560.8 mm` |
 
 ---
 
-## 6. 核心结论与面向 ±10 mm 工业停靠的工程路线建议
+## 6. 参数调优情况与公平性说明
 
-1. **我方现有后端的有效性与差距定位**：在 `M3DGR_Dynamic01` 与 `Dynamic03` 上，我方 `b6_dynamic_3layer` 相比 `fast_livo2_frontend` 分别将 ATE 压低 **87.7%**（`2457.7 -> 301.6 mm`）和 **66.2%**（`4616.7 -> 1560.8 mm`），重访一致性分别提升至 `402.8 mm` / `186.9 mm`；在 `Isaac_TwoFloor_Explore` 上，`dynanav_backend_online` 将 ATE 从 `419.5 mm` 降至 `87.2 mm`（`Z: 414.7 -> 80.7 mm`）。但对照成熟前沿 LIO，`GLIM`（`47.2 mm / 148.8 mm / 190.9 mm`）、`IG-LIO`（`118.7 mm / 139.2 mm / 169.1 mm`）与室内 `VoxelMap`（`Dynamic01: 117.7 mm`）在多场景均显著领先我方前端+后端方案，说明我方前端与局部配准核（点云子图扫描匹配 vs 单扫描 IEKF、动态外点剔除与体素/GICP 因子）仍有 **2x–3x 提升空间**。
-2. **单一在线 SLAM 无法触及多车 ±10 mm 红线**：即便表现最强的外部 SOTA 基线（`GLIM`、`IG-LIO`、`FAST-LIO2`、`VoxelMap`），在三大数据集上的最好单次在线水平也处于 **ATE `47.2–169.1 mm`、RPE-1m `27.1–67.7 mm`、重访一致性 `29.4–115.8 mm`**（P95 更达 `52.9–325.2 mm`），距离多车厂内 `±10 mm` 质检标准仍有 **3x–10x** 物理鸿沟。
-3. **达标 `±10 mm` 的唯一工程可行架构**（分层解耦而非无限压榨前端里程计）：
-   - **全局导航层（15–50 mm 级足够）**：借鉴 `GLIM / IG-LIO`，在我方后端补入滑动窗口 GICP/VGICP 子图配准与动态物体掩码剔除，或以离线高精建图 + 先验点云图重定位替代每次从零建图，把跨区重访稳在 `20–40 mm` 以内。
-   - **末端停靠层（冲击 ±5–10 mm 质检线）**：在充电桩/工位前最后 `1–3 m` 脱离全局地图累积漂移，切换至与**工位固定参照系紧耦合**的局部精定位——如固定 V 形块/反光柱的局部激光点云 ICP 模板匹配，或高精 AprilTag/工业靶标 + 手眼标定视觉伺服，并配合底盘微动闭环控制直接消除车辆间零点与建图尺度差异。
+本次所有外部基线均严格遵循 **“仅做传感器物理适配 + 通用默认参数（Sensor-Adapted Defaults）”** 原则：**未针对任何单条序列 GT 做超参网格搜索或逐序列精调**；同一传感平台的两条 M3DGR 序列（`Dynamic01` 与 `Dynamic03`）严格共用同一份 YAML/JSON。
 
-## 7. 复现命令
+| 算法 | 是否调优 | 具体修改项（相对上游默认模板） | 未调优/保持默认项 |
+|---|---|---|---|
+| `kiss_icp` | **否（零调参）** | 无超参改动；仅将 `RosbagDataset` 时间戳读取由 `log_time` 改为 `msg.header.stamp` | 体素/阈值/运动补偿全部保持 pip 原版默认 |
+| `fast_lio2` | **仅传感适配** | 基于上游 `mid360.yaml` / `ouster64.yaml` 填入外参、盲区（`0.5 / 0.35`）、降采样（`1 / 2`）及 IMU 噪声阶量级（M3DGR `0.05/0.01`，Isaac `0.2/0.01`） | 未针对 `Dynamic03` Z 漂移调整退化阈值或动态剔除；`Dynamic01/03` 共用同一份配置 |
+| `glim_odom` / `glim_global` | **通用分辨率适配** | 按传感器填 `T_lidar_imu`、`perpoint_time_scale: 1e-9`、IMU 噪声，设通用室内体素（`downsample=0.25, vgicp=0.35, target=12000`）；`odom` 版仅关闭全局回环开关 | 未调局部滑窗深度、子图大小、回环分数门限或平台专属权重；`Dynamic01/03` 共用 |
+| `ig_lio` | **通用分辨率适配** | 设外参、`scan/voxel=0.25/0.35`（上游 `avia.yaml` 为 `0.5/0.5`）及因 SI 换算关闭 `enable_acc_correct` | 保留上游默认约束增益（`gicp=100, point2plane=1000, iter=10`） |
+| `voxelmap` | **仅场景网格适配** | 设中小场景网格（`voxel_size=0.5, down_sample=0.15, plannar_threshold=0.005`）并补齐 `OUSTER64` 分支 | 未针对 Isaac 二楼 1,380 s 发散调大平面噪声容限或重初始化 |
+| `openvins` | **仅补全必选键** | 按手册填内外参、开 `try_zupt` 与在线外参标定、补全 `init_dyn_*` / `aruco` 等必需键 | 保留 `euroc_mav` 默认滑窗 (`max_clones=11, max_slam=50, num_pts=250`)，未针对发散调优 |
+| **我方 V3/V4/B6** | **架构消融 + 场景分流** | 历史做过消融（如 `v2_sg_soft`、`fine` 体素、室内 `gravity_ba` vs 室外 `ba_outdoor` 双预设） | 同场景内锁定唯一预设统一跑分，禁止按单序列 GT 特调参数 |
+
+> **公平性结论**：`FAST-LIO2` 与 `VoxelMap` 若针对动态剔除/平面协方差再精调，其 `M3DGR` / `Isaac` 指标仍有改进空间；但即使处于最有利表现的 `GLIM`（47.2–190.9 mm）与我方静态室内 V4（13.4–25.7 mm），纯在线单次里程计仍不可能仅靠调参跨入多车 **±10 mm** 工厂出货质检红线。
+
+---
+
+## 7. 失败与编译阻断诚实说明
+
+1. **`ORB-SLAM3`（`orbslam3_mono_imu` / `orbslam3_rgbd_imu`）**：在 Ubuntu 24.04 GCC 13 下，Pangolin v0.6 缺失 `<cstdint>`，升级 Pangolin v0.8 后其 `epoxy/gl.h` GLSL 声明仍与上游 `ORB_SLAM3` Viewer 源码冲突。经 3 次构建尝试后按止损规则终止并记为 `build_blocked`，由 `OpenVINS` 承担 VIO 基线对比。
+2. **`VoxelMap` 在 `Isaac_TwoFloor_Explore` 发散**：打通 `OUSTER64` 分支后，前 `1,230 s`（含一楼全遍历与完整爬楼梯至二楼）跟踪正常，但约 `1,380 s` 进入二楼窄走廊转角后概率体素平面滤波器发散（轨迹飞散至百公里级），属于退化几何下 IEKF 协方差坍缩的真实算法失败。
+3. **`OpenVINS` 在 `Isaac_TwoFloor_Explore` 尺度发散**：单目 MSCKF 在弱纹理长走廊与静止重访过渡区无法稳定约束尺度（`Sim3 s = 0.030`，ZUPT 前速度估计已漂至 `3.67 m/s`），在 `M3DGR` 动态场景也受运动目标干扰呈米级误差（`1.15–3.27 m`）。
+4. **`FAST-LIO2` 在 `M3DGR` 动态序列显式漂移**：无多帧面元/因子图约束时，单帧 ikd-Tree IEKF 在 `Dynamic01` 出现 `Z=309.1 mm` 漂移，在 `Dynamic03` 滑移至 `ATE=4167.4 mm / Z=2438.3 mm`（与纯前端 `fast_livo2_frontend` `4616.7 mm` 同量级）。
+
+---
+
+## 8. 核心结论与面向 ±10 mm 工业停靠的工程路线建议
+
+1. **我方算法在静/动态两端的真实位置**：我方 V4 定向 Planar BA 在静态及跨两层室内基准已达成 **`13.4–25.7 mm` Umeyama ATE**（`343.7 m` 实机长轨 `20.2 mm`），B6 3 层在 `M3DGR Dynamic01 / Dynamic03` 上将纯前端分别压低 **87.7% / 66.2%**（`301.5 / 1538.7 mm`）；但因仍受限于 `FAST-LIVO2` 单扫描输入，动态与通用鲁棒性尚落后于基于滑窗 VGICP / 增量 GICP 的 `GLIM`（`47.2–190.9 mm`）和 `IG-LIO`（`118.7–169.1 mm`）。
+2. **单一在线 SLAM 无法触及多车 ±10 mm 红线**：即便最强外部基线，重访一致性也处于 `29.4–115.8 mm`（P95 达 `52.9–325.2 mm`），距多车厂内 `±10 mm` 质检仍有 **3x–10x** 物理鸿沟。
+3. **达标 `±10 mm` 的分层工程架构**：
+   - **全局导航层（15–40 mm 足够）**：将 V4 定向 Planar BA + B6 动态剔除正式接入主启动器（替代 Stage 1 `stabilized`），并吸收 `GLIM / IG-LIO` 的局部子图 VGICP/GICP 扫描匹配强化动态前端；固定产线优先采用先验高精点云图重定位。
+   - **末端停靠层（冲击 ±5–10 mm 质检线）**：在工位前最后 `1–3 m` 脱离全局建图坐标系，切换至与**工位固定物理基准紧耦合**的局部精定位——如固定 V 形块/反光柱的局部点云 ICP 模板匹配，或工位工业靶标手眼视觉伺服 + 底盘闭环微调，彻底消除多车建图零点与跨车一致性误差。
+
+## 9. 复现命令
 
 ```bash
 source .env.local
