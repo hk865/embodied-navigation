@@ -205,6 +205,126 @@ PIDS=(); CAP=""
 owned_child_running() {
     [[ " $(jobs -pr | tr '\n' ' ') " == *" $1 "* ]]
 }
+# 统一使用 pidfd_open + /proc 二次校验清理后端进程组，避免按数字 PID/PGID 复用误杀。
+reap_pgid_processes() {
+    local target_pgid=$1 mode=$2 run_map=$3 launcher_pid=${4:-0}
+    command python3 - "$target_pgid" "$mode" "$run_map" "$launcher_pid" <<'PY_REAP_PGID'
+import os
+import pathlib
+import signal
+import sys
+import time
+
+target_pgid = int(sys.argv[1])
+mode = sys.argv[2]
+run_map_bytes = os.fsencode(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else b""
+launcher_pid = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+my_pid = os.getpid()
+proc_root = pathlib.Path("/proc")
+deadline = time.monotonic() + 2.0
+clean_rounds = 0
+
+
+def _read_proc_state_pgid(proc_entry: pathlib.Path) -> tuple[str, int, int] | None:
+    try:
+        stat = (proc_entry / "stat").read_text()
+        after = stat[stat.rindex(")") + 2 :].split()
+        return after[0], int(after[1]), int(after[2])
+    except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError, IndexError):
+        return None
+
+
+def _has_run_map_cmdline(proc_entry: pathlib.Path) -> bool:
+    if not run_map_bytes:
+        return False
+    try:
+        cmdline = (proc_entry / "cmdline").read_bytes()
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return False
+    return run_map_bytes in cmdline.split(b"\0")
+
+
+while True:
+    members: dict[int, int] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == my_pid:
+            continue
+        info = _read_proc_state_pgid(entry)
+        if info is None:
+            continue
+        state, ppid, proc_pgid = info
+        if state != "Z" and proc_pgid == target_pgid:
+            members[pid] = ppid
+
+    seeds: set[int] = set()
+    owned_active: set[int] = set()
+    sup_owned = mode == "owned" and members.get(target_pgid) == launcher_pid
+    if mode == "supervisor":
+        targets = [pid for pid in members if pid != target_pgid]
+    elif sup_owned:
+        descendants = [pid for pid in members if pid != target_pgid]
+        targets = descendants if descendants else [target_pgid]
+    else:
+        seeds = {pid for pid in members if _has_run_map_cmdline(proc_root / str(pid))}
+        owned_active = set(seeds)
+        frontier = list(seeds)
+        while frontier:
+            parent = frontier.pop()
+            for child_pid, child_ppid in members.items():
+                if child_ppid == parent and child_pid not in owned_active:
+                    owned_active.add(child_pid)
+                    frontier.append(child_pid)
+        descendants = [pid for pid in owned_active if pid not in seeds]
+        targets = descendants if descendants else sorted(seeds)
+
+    if not targets:
+        clean_rounds += 1
+        if clean_rounds >= 2:
+            break
+        continue
+
+    if time.monotonic() >= deadline:
+        print(
+            f"timed out reaping PGID {target_pgid} ({mode}): remaining {targets}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    clean_rounds = 0
+    for pid in targets:
+        fd = None
+        try:
+            fd = os.pidfd_open(pid)
+            info = _read_proc_state_pgid(proc_root / str(pid))
+            if info is None:
+                continue
+            state, ppid, proc_pgid = info
+            if state == "Z" or proc_pgid != target_pgid:
+                continue
+            if sup_owned and pid == target_pgid and ppid != launcher_pid:
+                continue
+            if not sup_owned and mode != "supervisor":
+                if pid in seeds:
+                    if not _has_run_map_cmdline(proc_root / str(pid)):
+                        continue
+                elif ppid not in owned_active:
+                    continue
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            print(f"failed to reap PGID {target_pgid} pid {pid}: {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    time.sleep(0.01)
+PY_REAP_PGID
+}
 # The logger owns a separate capture session. Recover only that run's group,
 # including when the logger dies before it can forward a termination signal.
 capture_group() {
@@ -271,9 +391,17 @@ cleanup() {
         deadline=$((SECONDS + 90))
         while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
         if owned_child_running "$BACKEND"; then
-            # 仅当监督进程仍在运行（PGID 确定由其持有且未发生 PID 复用）时才强杀进程组。
-            kill -KILL -- "-$BACKEND" 2>/dev/null || true
-            kill -KILL "$BACKEND" 2>/dev/null || true
+            # 仅当监督进程仍为我方未收割子进程且 pidfd+/proc 二次核对通过时才强杀进程组。
+            if ! reap_pgid_processes "$BACKEND" owned "$RUN/map" "$$"; then
+                echo "Failed to reap timed-out backend PGID $BACKEND" >&2
+                if ((status == 0)); then status=1; fi
+            fi
+        fi
+    elif [[ -n "$BACKEND" ]]; then
+        # 若监督进程已被外部 SIGKILL 提前打死，基于 PGID + cmdline("$RUN/map") 所有权校验清扫残留后端。
+        if ! reap_pgid_processes "$BACKEND" escaped "$RUN/map" "$$"; then
+            echo "Failed to reap escaped backend PGID $BACKEND" >&2
+            if ((status == 0)); then status=1; fi
         fi
     fi
     for pid in "${PIDS[@]}"; do
@@ -420,92 +548,21 @@ if $RUN_SLAM; then
                 continue
             fi
             backend_rc=$rc
+            backend_child=""
             break
         done
+        backend_child=""
+        trap '' TERM INT HUP
         reap_rc=0
         set +e
-        command python3 - "$BASHPID" <<'PY_REAP_PGID'
-import os
-import pathlib
-import signal
-import sys
-import time
-
-sup_pid = int(sys.argv[1])
-pgid = os.getpgid(sup_pid)
-my_pid = os.getpid()
-proc_root = pathlib.Path("/proc")
-deadline = time.monotonic() + 2.0
-clean_rounds = 0
-
-
-def _read_proc_state_pgid(proc_entry: pathlib.Path) -> tuple[str, int] | None:
-    try:
-        stat = (proc_entry / "stat").read_text()
-        after = stat[stat.rindex(")") + 2 :].split()
-        return after[0], int(after[2])
-    except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError, IndexError):
-        return None
-
-
-while True:
-    active_pids = []
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid in (sup_pid, my_pid):
-            continue
-        info = _read_proc_state_pgid(entry)
-        if info is None:
-            continue
-        state, proc_pgid = info
-        if state != "Z" and proc_pgid == pgid:
-            active_pids.append(pid)
-
-    if not active_pids:
-        clean_rounds += 1
-        if clean_rounds >= 2:
-            break
-        continue
-
-    if time.monotonic() >= deadline:
-        print(
-            f"timed out reaping PGID {pgid}: remaining {active_pids}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    clean_rounds = 0
-    for pid in active_pids:
-        fd = None
-        try:
-            fd = os.pidfd_open(pid)
-            info = _read_proc_state_pgid(proc_root / str(pid))
-            if info is None:
-                continue
-            state, proc_pgid = info
-            if state == "Z" or proc_pgid != pgid:
-                continue
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
-        except ProcessLookupError:
-            continue
-        except PermissionError as exc:
-            print(f"failed to reap PGID {pgid} pid {pid}: {exc}", file=sys.stderr)
-            sys.exit(1)
-        finally:
-            if fd is not None:
-                os.close(fd)
-
-    time.sleep(0.01)
-PY_REAP_PGID
+        reap_pgid_processes "$BASHPID" supervisor "$RUN/map" "$$"
         reap_rc=$?
         set -e
         if ((backend_rc != 0)); then
             exit "$backend_rc"
         fi
         exit "$reap_rc"
-    ) &
+    ) 9>&- &
     BACKEND=$!; PIDS+=("$BACKEND")
     set +m
     trap 'exit 130' INT
