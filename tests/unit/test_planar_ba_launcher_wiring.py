@@ -328,7 +328,8 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
     time.sleep(.4)
 elif args and args[0] == '-m':
     with timeline.open('a') as fh:
-        fh.write(f"backend_start pid={{os.getpid()}} pgid={{os.getpgid(0)}} parent_pgid={{os.getpgid(os.getppid())}}\\n")
+        sup_pid = os.getppid()
+        fh.write(f"backend_start pid={{os.getpid()}} pgid={{os.getpgid(0)}} sup_pid={{sup_pid}} sup_pgid={{os.getpgid(sup_pid)}}\\n")
     stop = threading.Event()
     def _stop(_sig, _frame):
         with timeline.open('a') as fh:
@@ -371,10 +372,13 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             obs_line = next(line for line in events if line.startswith("observer_pgid="))
             obs_pgid = obs_line.split("=", 1)[1].strip()
             start_line = next(line for line in events if line.startswith("backend_start"))
-            m = re.search(r"pid=(\d+) pgid=(\d+)", start_line)
+            m = re.search(r"pid=(\d+) pgid=(\d+) sup_pid=(\d+) sup_pgid=(\d+)", start_line)
             self.assertIsNotNone(m, start_line)
-            # Backend child runs inside supervisor's isolated PGID (different from launcher/observer PGID).
-            self.assertNotEqual(m.group(2), obs_pgid)
+            backend_pgid, sup_pid, sup_pgid = m.group(2), m.group(3), m.group(4)
+            # Backend child shares the supervisor's isolated PGID (distinct from launcher/observer PGID).
+            self.assertEqual(backend_pgid, sup_pid)
+            self.assertEqual(sup_pid, sup_pgid)
+            self.assertNotEqual(backend_pgid, obs_pgid)
             self.assertLess(events.index("observer_term"), events.index("backend_term"))
 
         # 2. Verify non-zero backend exit propagates as non-zero launcher status.
@@ -596,6 +600,241 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 timeout=15,
             )
             self.assertEqual(done.returncode, 42, done.stdout + done.stderr)
+
+    def test_launcher_supervisor_handles_sighup_fast_exit_and_multi_round_reap(self) -> None:
+        for sig, backend_rc, label in (
+            (signal.SIGHUP, 42, "sighup-42"),
+            (signal.SIGTERM, 0, "sigterm-0"),
+        ):
+            with self.subTest(signal=sig.name, backend_rc=backend_rc):
+                with tempfile.TemporaryDirectory(prefix=f"launcher-sup-{label}-") as directory:
+                    root = Path(directory)
+                    launch_without_external_processes(directory, [])
+                    shutil.rmtree(root / "run")
+                    sup_pid_file = root / "sup_pid.txt"
+                    desc_file = root / "descendants.log"
+                    timeline = root / "timeline.log"
+                    child_code = (
+                        "import os, pathlib, subprocess, sys, time; "
+                        f"desc = pathlib.Path({str(desc_file)!r}); "
+                        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                        "desc.open('a').write(f'{os.getpid()}\\n{gc.pid}\\n'); "
+                        "time.sleep(30)"
+                    )
+                    (root / "python_transport.py").write_text(
+                        f"""import os, pathlib, signal, subprocess, sys, time
+sup_pid_file = pathlib.Path({str(sup_pid_file)!r})
+desc_file = pathlib.Path({str(desc_file)!r})
+timeline = pathlib.Path({str(timeline)!r})
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output') + 1])
+    (run / 'interactive').mkdir(parents=True)
+    time.sleep(0.25)
+    deadline = time.monotonic() + 5.0
+    while not sup_pid_file.is_file() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sup_pid = int(sup_pid_file.read_text().strip())
+    os.kill(sup_pid, {int(sig)})
+    while time.monotonic() < deadline:
+        try:
+            stat = pathlib.Path(f'/proc/{{sup_pid}}/stat').read_text()
+            if stat[stat.rindex(')') + 2 :].split()[0] == 'Z':
+                break
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        time.sleep(0.02)
+    time.sleep(0.35)
+elif args and args[0] == '-m':
+    save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+    def _on_term(_signum, _frame):
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{{"schema":"embodied_navigation_map/v1","keyframes":[]}}\\n')
+        timeline.open('a').write('backend_term\\n')
+        os._exit({backend_rc})
+    signal.signal(signal.SIGTERM, _on_term)
+    subprocess.Popen([sys.executable, '-c', {child_code!r}])
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if desc_file.is_file() and len(desc_file.read_text().splitlines()) >= 2:
+            break
+        time.sleep(0.01)
+    sup_pid_file.write_text(str(os.getppid()))
+    while True:
+        signal.pause()
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                        encoding="utf-8",
+                    )
+                    env = dict(
+                        os.environ,
+                        BASH_ENV=str(root / "prelude.bash"),
+                        ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                        PYTHONPATH=str(REPO / "src"),
+                    )
+                    done = subprocess.run(
+                        [
+                            "bash",
+                            str(root / "scripts/run_dynanav_native_exploration.sh"),
+                            str(root / "run_sup"),
+                            "--until-stopped",
+                            "--isaac-root",
+                            str(root / "isaac_stub"),
+                        ],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    # Supervisor exits mid-capture in response to the direct signal -> launcher exits 7,
+                    # while backend_exit.txt must preserve the real backend exit code (not 129/143).
+                    self.assertEqual(done.returncode, 7, done.stdout + done.stderr)
+                    self.assertEqual(
+                        (root / "run_sup/backend_exit.txt").read_text(encoding="utf-8").strip(),
+                        str(backend_rc),
+                    )
+                    self.assertIn("backend_term", timeline.read_text(encoding="utf-8"))
+                    desc_pids = [int(p) for p in desc_file.read_text(encoding="utf-8").splitlines() if p.strip()]
+                    self.assertEqual(len(desc_pids), 2)
+                    wait_ev = threading.Event()
+                    for dpid in desc_pids:
+                        for _ in range(20):
+                            try:
+                                os.kill(dpid, 0)
+                                wait_ev.wait(0.05)
+                            except ProcessLookupError:
+                                break
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(dpid, 0)
+
+        # Verify cleanup SIGTERM fast backend exit 0 preserves launcher exit 0 (never overwritten by 143).
+        with tempfile.TemporaryDirectory(prefix="launcher-sup-cleanup-fast-zero-") as directory:
+            root = Path(directory)
+            launch_without_external_processes(directory, [])
+            shutil.rmtree(root / "run")
+            (root / "python_transport.py").write_text(
+                """import os, pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
+    from unittest.mock import patch
+    from embodied_navigation.simulation.dynanav import pct_scan_worker as worker
+    with patch.object(worker, 'build_scan'), patch.object(worker, 'run'):
+        worker.main(args[1:])
+if args and args[0] == '-':
+    raise SystemExit(subprocess.run([sys.executable, *args], stdin=sys.stdin).returncode)
+if args and args[0] == 'scripts/run_with_bounded_log.py':
+    run = pathlib.Path(args[args.index('--output') + 1])
+    (run / 'interactive').mkdir(parents=True)
+    time.sleep(0.4)
+elif args and args[0] == '-m':
+    save_dir = pathlib.Path(args[args.index('--save-map') + 1])
+    def _on_term(_signum, _frame):
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / 'map.json').write_text('{"schema":"embodied_navigation_map/v1","keyframes":[]}\\n')
+        os._exit(0)
+    signal.signal(signal.SIGTERM, _on_term)
+    while True:
+        signal.pause()
+elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+      or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
+    while True:
+        signal.pause()
+""",
+                encoding="utf-8",
+            )
+            env = dict(
+                os.environ,
+                BASH_ENV=str(root / "prelude.bash"),
+                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                PYTHONPATH=str(REPO / "src"),
+            )
+            done = subprocess.run(
+                [
+                    "bash",
+                    str(root / "scripts/run_dynanav_native_exploration.sh"),
+                    str(root / "run_fast_zero"),
+                    "--until-stopped",
+                    "--isaac-root",
+                    str(root / "isaac_stub"),
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual((root / "run_fast_zero/backend_exit.txt").read_text(encoding="utf-8").strip(), "0")
+
+        # Verify PY_REAP_PGID runs multi-round rescan, tolerates ProcessLookupError, and fails non-zero on PermissionError.
+        launcher_text = LAUNCHER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("PY_REAP_PGID' || true", launcher_text)
+        m_reap = re.search(r"<<'PY_REAP_PGID'\n(.*?)\nPY_REAP_PGID", launcher_text, flags=re.DOTALL)
+        self.assertIsNotNone(m_reap)
+        reap_code = m_reap.group(1)
+
+        with tempfile.TemporaryDirectory(prefix="reap-pgid-proc-") as proc_tmp:
+            proc_dir = Path(proc_tmp)
+            sup_pid, pgid, reaper_pid = 9001, 9001, 9002
+            (proc_dir / str(sup_pid)).mkdir()
+            (proc_dir / str(sup_pid) / "stat").write_text(f"{sup_pid} (bash) S 1 {pgid} {pgid}\n")
+            (proc_dir / "5001").mkdir()
+            (proc_dir / "5001/stat").write_text(f"5001 (child) S {sup_pid} {pgid} {pgid}\n")
+            kill_calls: list[int] = []
+
+            def _fake_kill(pid: int, sig: int) -> None:
+                kill_calls.append(pid)
+                if pid == 5001:
+                    shutil.rmtree(proc_dir / "5001")
+                    (proc_dir / "5002").mkdir()
+                    (proc_dir / "5002/stat").write_text(f"5002 (grandchild) S 5001 {pgid} {pgid}\n")
+                elif pid == 5002:
+                    shutil.rmtree(proc_dir / "5002")
+                    raise ProcessLookupError(pid)
+                elif pid == 5003:
+                    raise PermissionError("EPERM")
+
+            def _fake_path(arg: str) -> Path:
+                return proc_dir if arg == "/proc" else Path(arg)
+
+            import contextlib, io, pathlib
+
+            with (
+                mock.patch.object(sys, "argv", ["reap", str(sup_pid)]),
+                mock.patch.object(os, "getpgid", return_value=pgid),
+                mock.patch.object(os, "getpid", return_value=reaper_pid),
+                mock.patch.object(os, "kill", side_effect=_fake_kill),
+                mock.patch.object(pathlib, "Path", side_effect=_fake_path),
+            ):
+                exec(compile(reap_code, "PY_REAP_PGID", "exec"), {})
+            self.assertEqual(kill_calls, [5001, 5002])
+
+            (proc_dir / "5003").mkdir()
+            (proc_dir / "5003/stat").write_text(f"5003 (locked) S {sup_pid} {pgid} {pgid}\n")
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["reap", str(sup_pid)]),
+                mock.patch.object(os, "getpgid", return_value=pgid),
+                mock.patch.object(os, "getpid", return_value=reaper_pid),
+                mock.patch.object(os, "kill", side_effect=_fake_kill),
+                mock.patch.object(pathlib, "Path", side_effect=_fake_path),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    exec(compile(reap_code, "PY_REAP_PGID", "exec"), {})
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("EPERM", err_buf.getvalue())
 
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")

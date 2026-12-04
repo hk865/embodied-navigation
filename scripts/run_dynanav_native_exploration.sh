@@ -396,11 +396,13 @@ if $RUN_SLAM; then
     trap 'SIGNAL_RECEIVED=129' HUP
     set -m
     (
-        trap - EXIT HUP
+        trap - EXIT
         backend_child=""
         sup_sig=""
-        trap 'sup_sig=TERM; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' TERM
-        trap 'sup_sig=INT; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' INT
+        sup_interrupted=0
+        trap 'sup_sig=TERM; sup_interrupted=1; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' TERM
+        trap 'sup_sig=INT; sup_interrupted=1; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' INT
+        trap 'sup_sig=HUP; sup_interrupted=1; [[ -n "$backend_child" ]] && kill -TERM "$backend_child" 2>/dev/null || true' HUP
         python3 -m embodied_navigation.localization_mapping.backend.node "${BACKEND_ARGS[@]}" \
             > "$RUN/backend.log" 2>&1 &
         backend_child=$!
@@ -409,36 +411,84 @@ if $RUN_SLAM; then
         fi
         backend_rc=0
         while true; do
+            sup_interrupted=0
             set +e
             wait "$backend_child"
-            backend_rc=$?
+            rc=$?
             set -e
-            kill -0 "$backend_child" 2>/dev/null || break
+            if ((sup_interrupted)) && [[ "$rc" != 127 ]]; then
+                backend_rc=$rc
+                continue
+            fi
+            if [[ "$rc" != 127 ]]; then
+                backend_rc=$rc
+            fi
+            break
         done
-        command python3 - "$BASHPID" <<'PY_REAP_PGID' || true
+        reap_rc=0
+        set +e
+        command python3 - "$BASHPID" <<'PY_REAP_PGID'
 import os
 import pathlib
 import signal
 import sys
+import time
 
 sup_pid = int(sys.argv[1])
 pgid = os.getpgid(sup_pid)
 my_pid = os.getpid()
-for entry in pathlib.Path("/proc").iterdir():
-    if not entry.name.isdigit():
+deadline = time.monotonic() + 2.0
+clean_rounds = 0
+
+while True:
+    active_pids = []
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (sup_pid, my_pid):
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            after = stat[stat.rindex(")") + 2 :].split()
+            state = after[0]
+            proc_pgid = int(after[2])
+        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+            continue
+        if state != "Z" and proc_pgid == pgid:
+            active_pids.append(pid)
+
+    if not active_pids:
+        clean_rounds += 1
+        if clean_rounds >= 2:
+            break
         continue
-    pid = int(entry.name)
-    if pid in (sup_pid, my_pid):
-        continue
-    try:
-        stat = (entry / "stat").read_text()
-        after = stat[stat.rindex(")") + 2 :].split()
-        if after[0] != "Z" and int(after[2]) == pgid:
+
+    if time.monotonic() >= deadline:
+        print(
+            f"timed out reaping PGID {pgid}: remaining {active_pids}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    clean_rounds = 0
+    for pid in active_pids:
+        try:
             os.kill(pid, signal.SIGKILL)
-    except (OSError, ValueError, IndexError):
-        pass
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            print(f"failed to reap PGID {pgid} pid {pid}: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    time.sleep(0.01)
 PY_REAP_PGID
-        exit "$backend_rc"
+        reap_rc=$?
+        set -e
+        if ((backend_rc != 0)); then
+            exit "$backend_rc"
+        fi
+        exit "$reap_rc"
     ) &
     BACKEND=$!; PIDS+=("$BACKEND")
     set +m
