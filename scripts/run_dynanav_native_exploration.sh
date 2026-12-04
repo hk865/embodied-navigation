@@ -5,7 +5,14 @@
 set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
-        echo "Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH]"
+        cat <<'EOF'
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH]
+
+Defaults:
+  --backend-config configs/localization_mapping/slam_combined_lidar_gravity_ba.json
+                   (V4 indoor gravity + online sliding-window/global planar BA;
+                    use configs/localization_mapping/slam_combined_lidar_ba_outdoor.json for outdoor slopes)
+EOF
         exit 0
     fi
 done
@@ -31,7 +38,7 @@ ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
 EXPERIMENT_CONFIG=""
 LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
-BACKEND_CONFIG="configs/localization_mapping/slam_backend_stabilized.json"
+BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
 HAS_LOCAL_MAP_RADIUS=false
@@ -234,7 +241,9 @@ cleanup() {
     done
     if [[ -n "$BACKEND" ]] && owned_child_running "$BACKEND"; then
         kill -TERM "$BACKEND" 2>/dev/null || true
-        deadline=$((SECONDS + 20))
+        # 留足退出缓冲，确保 node.py 完成在途回调排空、V4 finalize() 全局平面 BA
+        # （outer_rounds=2, iterations=8）以及 save_map() 落盘，不被过早 SIGKILL 截断。
+        deadline=$((SECONDS + 90))
         while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
         owned_child_running "$BACKEND" && kill -KILL "$BACKEND" 2>/dev/null || true
     fi

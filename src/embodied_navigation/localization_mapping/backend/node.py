@@ -173,7 +173,9 @@ class BackendNode(Node):
             f"zupt={cfg.zupt_enabled} icp_gravity_sigma_rad={cfg.icp_gravity_sigma_rad} "
             f"graph_gravity_sigma_rad={cfg.graph_gravity_sigma_rad} "
             f"min_loop_travel_m={cfg.min_loop_travel_m} min_loop_spacing_m={cfg.min_loop_spacing_m} "
-            f"loop_max_jump_translation_m={cfg.loop_max_jump_translation_m}"
+            f"loop_max_jump_translation_m={cfg.loop_max_jump_translation_m} "
+            f"planar_ba={cfg.planar_ba_enabled} planar_ba_window_size={cfg.planar_ba_window_size} "
+            f"planar_ba_every={cfg.planar_ba_every} planar_ba_global_every={cfg.planar_ba_global_every}"
         )
 
     def on_odometry(self, message: Odometry) -> None:
@@ -266,7 +268,7 @@ class BackendNode(Node):
         t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w = x, y, z, w
         self.tf.sendTransform(message)
 
-    def publish_status(self) -> None:
+    def _status_payload(self) -> str:
         C = self.backend.T_world_odom
         status = {
             "adopted": C is not None,
@@ -279,14 +281,24 @@ class BackendNode(Node):
             "T_world_odom": None if C is None else C.tolist(),
             "stats": self.backend.observability_stats(),
         }
-        payload = json.dumps(status, allow_nan=False)
-        self.status_pub.publish(String(data=payload))
+        return json.dumps(status, allow_nan=False)
+
+    def write_status_file(self, payload: str | None = None) -> None:
+        """将后端状态快照原子写入 ``--status-file``，供运行期与退出收尾后同步统计。"""
         status_file = getattr(self.args, "status_file", None)
-        if status_file is not None:
-            path = Path(status_file)
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(payload + "\n", encoding="utf-8")
-            tmp.replace(path)
+        if status_file is None:
+            return
+        text = self._status_payload() if payload is None else payload
+        path = Path(status_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text + "\n", encoding="utf-8")
+        tmp.replace(path)
+
+    def publish_status(self) -> None:
+        payload = self._status_payload()
+        self.status_pub.publish(String(data=payload))
+        self.write_status_file(payload)
 
 
 def main(argv=None) -> int:
@@ -322,6 +334,7 @@ def main(argv=None) -> int:
         if args.save_map is not None:
             backend.finalize()
             backend.save_map(args.save_map)
+        node.write_status_file()
     return 0
 
 

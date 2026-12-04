@@ -111,10 +111,8 @@ def launch_without_external_processes(directory, extra_cli):
         shutil.copyfile(REPO / 'configs/simulation/dynanav' / name, config / name)
     backend_cfg_dir = root / 'configs/localization_mapping'
     backend_cfg_dir.mkdir(parents=True)
-    shutil.copyfile(
-        REPO / 'configs/localization_mapping/slam_backend_stabilized.json',
-        backend_cfg_dir / 'slam_backend_stabilized.json',
-    )
+    for src in (REPO / 'configs/localization_mapping').glob('*.json'):
+        shutil.copyfile(src, backend_cfg_dir / src.name)
     launcher = (REPO / 'scripts/run_dynanav_native_exploration.sh').read_text()
     for old in ('/tmp/embodied-navigation-isaac-exclusive.lock',
                 '/tmp/embodied-navigation-native-exploration-current'):
