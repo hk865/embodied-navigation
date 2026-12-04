@@ -416,13 +416,10 @@ if $RUN_SLAM; then
             wait "$backend_child"
             rc=$?
             set -e
-            if ((sup_interrupted)) && [[ "$rc" != 127 ]]; then
-                backend_rc=$rc
+            if ((sup_interrupted)); then
                 continue
             fi
-            if [[ "$rc" != 127 ]]; then
-                backend_rc=$rc
-            fi
+            backend_rc=$rc
             break
         done
         reap_rc=0
@@ -437,24 +434,32 @@ import time
 sup_pid = int(sys.argv[1])
 pgid = os.getpgid(sup_pid)
 my_pid = os.getpid()
+proc_root = pathlib.Path("/proc")
 deadline = time.monotonic() + 2.0
 clean_rounds = 0
 
+
+def _read_proc_state_pgid(proc_entry: pathlib.Path) -> tuple[str, int] | None:
+    try:
+        stat = (proc_entry / "stat").read_text()
+        after = stat[stat.rindex(")") + 2 :].split()
+        return after[0], int(after[2])
+    except (FileNotFoundError, PermissionError, ProcessLookupError, ValueError, IndexError):
+        return None
+
+
 while True:
     active_pids = []
-    for entry in pathlib.Path("/proc").iterdir():
+    for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid in (sup_pid, my_pid):
             continue
-        try:
-            stat = (entry / "stat").read_text()
-            after = stat[stat.rindex(")") + 2 :].split()
-            state = after[0]
-            proc_pgid = int(after[2])
-        except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+        info = _read_proc_state_pgid(entry)
+        if info is None:
             continue
+        state, proc_pgid = info
         if state != "Z" and proc_pgid == pgid:
             active_pids.append(pid)
 
@@ -473,13 +478,24 @@ while True:
 
     clean_rounds = 0
     for pid in active_pids:
+        fd = None
         try:
-            os.kill(pid, signal.SIGKILL)
+            fd = os.pidfd_open(pid)
+            info = _read_proc_state_pgid(proc_root / str(pid))
+            if info is None:
+                continue
+            state, proc_pgid = info
+            if state == "Z" or proc_pgid != pgid:
+                continue
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
         except ProcessLookupError:
             continue
         except PermissionError as exc:
             print(f"failed to reap PGID {pgid} pid {pid}: {exc}", file=sys.stderr)
             sys.exit(1)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     time.sleep(0.01)
 PY_REAP_PGID

@@ -121,6 +121,28 @@ def _fixture_spool_frames(count: int = 4, *, drift_z_step: float = 0.0):
 
 
 class PlanarBaPresetAndLauncherTests(unittest.TestCase):
+    def _assert_pid_not_running(self, pid: int) -> None:
+        """确认目标 PID 已退出或仅余未被 1 号进程收割的僵尸态。"""
+        wait_ev = threading.Event()
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat[stat.rindex(")") + 2 :].split()[0] == "Z":
+                    return
+            except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+                return
+            wait_ev.wait(0.05)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        self.assertEqual(stat[stat.rindex(")") + 2 :].split()[0], "Z", stat)
+
     def test_launcher_help_documents_indoor_default_outdoor_override_and_cwd_note(self) -> None:
         proc = subprocess.run(
             ["bash", str(LAUNCHER_PATH), "--help"],
@@ -496,16 +518,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             )
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             orphan_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-            # Give OS a brief moment to clean up SIGKILLed process, then assert it is gone.
-            deadline = threading.Event()
-            for _ in range(20):
-                try:
-                    os.kill(orphan_pid, 0)
-                    deadline.wait(0.05)
-                except ProcessLookupError:
-                    break
-            with self.assertRaises(ProcessLookupError):
-                os.kill(orphan_pid, 0)
+            self._assert_pid_not_running(orphan_pid)
 
         # 3b. Verify launcher NEVER issues `kill -KILL -- -<BACKEND>` once supervisor has exited.
         with tempfile.TemporaryDirectory(prefix="launcher-no-stale-pgid-kill-") as directory:
@@ -605,6 +618,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         for sig, backend_rc, label in (
             (signal.SIGHUP, 42, "sighup-42"),
             (signal.SIGTERM, 0, "sigterm-0"),
+            (signal.SIGTERM, 127, "sigterm-127"),
         ):
             with self.subTest(signal=sig.name, backend_rc=backend_rc):
                 with tempfile.TemporaryDirectory(prefix=f"launcher-sup-{label}-") as directory:
@@ -709,22 +723,37 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     self.assertEqual(len(desc_pids), 2)
                     wait_ev = threading.Event()
                     for dpid in desc_pids:
-                        for _ in range(20):
-                            try:
-                                os.kill(dpid, 0)
-                                wait_ev.wait(0.05)
-                            except ProcessLookupError:
-                                break
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(dpid, 0)
+                        self._assert_pid_not_running(dpid)
 
-        # Verify cleanup SIGTERM fast backend exit 0 preserves launcher exit 0 (never overwritten by 143).
-        with tempfile.TemporaryDirectory(prefix="launcher-sup-cleanup-fast-zero-") as directory:
-            root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
-            (root / "python_transport.py").write_text(
-                """import os, pathlib, signal, subprocess, sys, time
+        # Verify cleanup SIGTERM fast exit (0 and 127) and direct un-signaled exit 127 preserve real exit codes.
+        for mode, backend_rc, expected_launcher_rc in (
+            ("cleanup_term", 0, 0),
+            ("cleanup_term", 127, 127),
+            ("direct_exit", 127, 7),
+        ):
+            with (
+                self.subTest(mode=mode, backend_rc=backend_rc),
+                tempfile.TemporaryDirectory(prefix=f"launcher-sup-{mode}-{backend_rc}-") as directory,
+            ):
+                root = Path(directory)
+                launch_without_external_processes(directory, [])
+                shutil.rmtree(root / "run")
+                if mode == "cleanup_term":
+                    backend_body = (
+                        "    def _on_term(_signum, _frame):\n"
+                        "        save_dir.mkdir(parents=True, exist_ok=True)\n"
+                        "        (save_dir / 'map.json').write_text('{\"schema\":\"embodied_navigation_map/v1\",\"keyframes\":[]}\\n')\n"
+                        f"        os._exit({backend_rc})\n"
+                        "    signal.signal(signal.SIGTERM, _on_term)\n"
+                        "    while True:\n"
+                        "        signal.pause()\n"
+                    )
+                    cap_delay = 0.4
+                else:
+                    backend_body = f"    time.sleep(0.15)\n    os._exit({backend_rc})\n"
+                    cap_delay = 0.8
+                (root / "python_transport.py").write_text(
+                    f"""import os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 if args and args[0] == 'scripts/run_dynanav_pct_scan.py':
     from unittest.mock import patch
@@ -736,48 +765,44 @@ if args and args[0] == '-':
 if args and args[0] == 'scripts/run_with_bounded_log.py':
     run = pathlib.Path(args[args.index('--output') + 1])
     (run / 'interactive').mkdir(parents=True)
-    time.sleep(0.4)
+    time.sleep({cap_delay})
 elif args and args[0] == '-m':
     save_dir = pathlib.Path(args[args.index('--save-map') + 1])
-    def _on_term(_signum, _frame):
-        save_dir.mkdir(parents=True, exist_ok=True)
-        (save_dir / 'map.json').write_text('{"schema":"embodied_navigation_map/v1","keyframes":[]}\\n')
-        os._exit(0)
-    signal.signal(signal.SIGTERM, _on_term)
-    while True:
-        signal.pause()
-elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
+{backend_body}elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
       or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
     while True:
         signal.pause()
 """,
-                encoding="utf-8",
-            )
-            env = dict(
-                os.environ,
-                BASH_ENV=str(root / "prelude.bash"),
-                ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
-                PYTHONPATH=str(REPO / "src"),
-            )
-            done = subprocess.run(
-                [
-                    "bash",
-                    str(root / "scripts/run_dynanav_native_exploration.sh"),
-                    str(root / "run_fast_zero"),
-                    "--until-stopped",
-                    "--isaac-root",
-                    str(root / "isaac_stub"),
-                ],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertEqual((root / "run_fast_zero/backend_exit.txt").read_text(encoding="utf-8").strip(), "0")
+                    encoding="utf-8",
+                )
+                env = dict(
+                    os.environ,
+                    BASH_ENV=str(root / "prelude.bash"),
+                    ACCEPTANCE_TRANSPORT=str(root / "python_transport.py"),
+                    PYTHONPATH=str(REPO / "src"),
+                )
+                done = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "scripts/run_dynanav_native_exploration.sh"),
+                        str(root / "run_rc"),
+                        "--until-stopped",
+                        "--isaac-root",
+                        str(root / "isaac_stub"),
+                    ],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(done.returncode, expected_launcher_rc, done.stdout + done.stderr)
+                self.assertEqual(
+                    (root / "run_rc/backend_exit.txt").read_text(encoding="utf-8").strip(),
+                    str(backend_rc),
+                )
 
-        # Verify PY_REAP_PGID runs multi-round rescan, tolerates ProcessLookupError, and fails non-zero on PermissionError.
+        # Verify PY_REAP_PGID: /proc PermissionError skip, pidfd re-check against PID reuse, multi-round reap, and fail-closed PermissionError.
         launcher_text = LAUNCHER_PATH.read_text(encoding="utf-8")
         self.assertNotIn("PY_REAP_PGID' || true", launcher_text)
         m_reap = re.search(r"<<'PY_REAP_PGID'\n(.*?)\nPY_REAP_PGID", launcher_text, flags=re.DOTALL)
@@ -789,12 +814,26 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             sup_pid, pgid, reaper_pid = 9001, 9001, 9002
             (proc_dir / str(sup_pid)).mkdir()
             (proc_dir / str(sup_pid) / "stat").write_text(f"{sup_pid} (bash) S 1 {pgid} {pgid}\n")
+            (proc_dir / "6001").mkdir()
+            (proc_dir / "6001/stat").write_text("6001 (other_user) S 1 8888 8888\n")
             (proc_dir / "5001").mkdir()
             (proc_dir / "5001/stat").write_text(f"5001 (child) S {sup_pid} {pgid} {pgid}\n")
-            kill_calls: list[int] = []
+            (proc_dir / "5004").mkdir()
+            (proc_dir / "5004/stat").write_text(f"5004 (old) S {sup_pid} {pgid} {pgid}\n")
+            sent_kills: list[int] = []
+            opened_fds: list[int] = []
+            closed_fds: list[int] = []
 
-            def _fake_kill(pid: int, sig: int) -> None:
-                kill_calls.append(pid)
+            def _fake_pidfd_open(pid: int) -> int:
+                fd = 10000 + pid
+                opened_fds.append(fd)
+                if pid == 5004:
+                    (proc_dir / "5004/stat").write_text("5004 (reused) S 1 9999 9999\n")
+                return fd
+
+            def _fake_pidfd_send_signal(fd: int, sig: int) -> None:
+                pid = fd - 10000
+                sent_kills.append(pid)
                 if pid == 5001:
                     shutil.rmtree(proc_dir / "5001")
                     (proc_dir / "5002").mkdir()
@@ -805,21 +844,42 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 elif pid == 5003:
                     raise PermissionError("EPERM")
 
+            orig_close = os.close
+
+            def _fake_close(fd: int) -> None:
+                if fd >= 10000:
+                    closed_fds.append(fd)
+                    return
+                orig_close(fd)
+
             def _fake_path(arg: str) -> Path:
                 return proc_dir if arg == "/proc" else Path(arg)
 
             import contextlib, io, pathlib
 
+            orig_read_text = pathlib.PosixPath.read_text
+
+            def _fake_read_text(self_path: pathlib.PosixPath, *args, **kwargs) -> str:
+                if self_path == proc_dir / "6001/stat":
+                    raise PermissionError("hidepid")
+                return orig_read_text(self_path, *args, **kwargs)
+
             with (
                 mock.patch.object(sys, "argv", ["reap", str(sup_pid)]),
                 mock.patch.object(os, "getpgid", return_value=pgid),
                 mock.patch.object(os, "getpid", return_value=reaper_pid),
-                mock.patch.object(os, "kill", side_effect=_fake_kill),
+                mock.patch.object(os, "pidfd_open", side_effect=_fake_pidfd_open),
+                mock.patch.object(os, "close", side_effect=_fake_close),
+                mock.patch.object(signal, "pidfd_send_signal", side_effect=_fake_pidfd_send_signal),
                 mock.patch.object(pathlib, "Path", side_effect=_fake_path),
+                mock.patch.object(pathlib.PosixPath, "read_text", autospec=True, side_effect=_fake_read_text),
             ):
                 exec(compile(reap_code, "PY_REAP_PGID", "exec"), {})
-            self.assertEqual(kill_calls, [5001, 5002])
+            self.assertEqual(sent_kills, [5001, 5002])
+            self.assertEqual(sorted(opened_fds), sorted(closed_fds))
 
+            opened_fds.clear()
+            closed_fds.clear()
             (proc_dir / "5003").mkdir()
             (proc_dir / "5003/stat").write_text(f"5003 (locked) S {sup_pid} {pgid} {pgid}\n")
             err_buf = io.StringIO()
@@ -827,14 +887,18 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 mock.patch.object(sys, "argv", ["reap", str(sup_pid)]),
                 mock.patch.object(os, "getpgid", return_value=pgid),
                 mock.patch.object(os, "getpid", return_value=reaper_pid),
-                mock.patch.object(os, "kill", side_effect=_fake_kill),
+                mock.patch.object(os, "pidfd_open", side_effect=_fake_pidfd_open),
+                mock.patch.object(os, "close", side_effect=_fake_close),
+                mock.patch.object(signal, "pidfd_send_signal", side_effect=_fake_pidfd_send_signal),
                 mock.patch.object(pathlib, "Path", side_effect=_fake_path),
+                mock.patch.object(pathlib.PosixPath, "read_text", autospec=True, side_effect=_fake_read_text),
                 contextlib.redirect_stderr(err_buf),
             ):
                 with self.assertRaises(SystemExit) as cm:
                     exec(compile(reap_code, "PY_REAP_PGID", "exec"), {})
             self.assertEqual(cm.exception.code, 1)
             self.assertIn("EPERM", err_buf.getvalue())
+            self.assertEqual(opened_fds, closed_fds)
 
     def test_launcher_cleanup_gives_backend_grace_window_for_finalize_and_save(self) -> None:
         text = LAUNCHER_PATH.read_text(encoding="utf-8")
