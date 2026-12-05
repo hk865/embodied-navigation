@@ -491,6 +491,17 @@ def validate_episode_record_top_level(
         run_cfg = rep["run_config"]
         if not isinstance(run_cfg, Mapping):
             raise ValueError("run_config must be a mapping")
+        apv = run_cfg.get("ablation_protocol_version")
+        is_current_official_cfg = (
+            isinstance(apv, int) and not isinstance(apv, bool) and int(apv) >= 3
+        ) or run_cfg.get("evaluator_protocol") == "profile_event_ledger"
+        if is_persisted_official and is_current_official_cfg:
+            if "fingerprint_sha256" not in run_cfg:
+                raise ValueError("missing run_config fingerprint_sha256 in official episode report")
+            if "subtasks_count" not in run_cfg:
+                raise ValueError("missing run_config subtasks_count in official episode report")
+            if "subtask_ids" not in run_cfg:
+                raise ValueError("missing run_config subtask_ids in official episode report")
         if "fingerprint_sha256" in run_cfg:
             recorded_fp = run_cfg.get("fingerprint_sha256")
             if not isinstance(recorded_fp, str) or not recorded_fp.strip():

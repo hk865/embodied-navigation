@@ -1329,7 +1329,15 @@ class TreeGraphRetriever:
                 if old_ek not in self._active_geom_edges:
                     need_recompile_fast.add(old_ek)
             for ek in desired_geom:
-                if ek in known_geom_eks and ek not in self._active_geom_edges:
+                item = desired_geom[ek]
+                write_ts, write_rev = int(item[4]), int(item[5])
+                has_later_for_ek = any(
+                    sk > (write_ts, write_rev) for sk in self._geom_full_snaps
+                ) or any(
+                    ev_k > (write_ts, write_rev)
+                    for ev_k in self._geom_positive_events.get(ek, {})
+                )
+                if has_later_for_ek or (ek in known_geom_eks and ek not in self._active_geom_edges):
                     need_recompile_fast.add(ek)
             for ek in sorted(need_recompile_fast):
                 self._recompile_geometric_skeleton_edge(ek)
@@ -1339,11 +1347,7 @@ class TreeGraphRetriever:
                 _osig, _osrc, _odst, o_ts, o_rev = self._active_geom_edges[old_ek]
                 if (g_ts, g_rev) < (o_ts, o_rev):
                     continue
-                skel_eid = f"topo_skel:{old_ek}"
-                for full_eid in (skel_eid, skel_eid + "::rev"):
-                    if full_eid in self.graph._edge_history:
-                        self.graph._edge_history[full_eid][(g_ts, g_rev)] = None
-                        self.graph._refresh_latest_edge(full_eid)
+                self.graph.revoke_edge_at(f"topo_skel:{old_ek}", (g_ts, g_rev))
                 self._active_geom_edges.pop(old_ek, None)
 
             for ek, (edge, src_nid, dst_nid, sig, write_ts, write_rev) in desired_geom.items():
@@ -1440,10 +1444,7 @@ class TreeGraphRetriever:
                 if j <= first_emit_idx:
                     continue
                 c_ts, c_rev = timeline[j]
-                for full_eid in (skel_eid, skel_eid + "::rev"):
-                    if full_eid in self.graph._edge_history:
-                        self.graph._edge_history[full_eid][(c_ts, c_rev)] = None
-                        self.graph._refresh_latest_edge(full_eid)
+                self.graph.revoke_edge_at(skel_eid, (c_ts, c_rev))
 
             last_emit_idx = max(emitted.keys())
             has_later_absence = any(j > last_emit_idx for j in absent_at)
@@ -1542,6 +1543,7 @@ class TreeGraphRetriever:
         obs_by_id: Mapping[str, Any],
         max_instance_learned_ns: int | None,
         revision_ordered: bool,
+        stop_emit_ns: int | None = None,
         emitted_link_keys: dict[tuple[str, str, str], list[tuple[int, int]]] | None = None,
     ) -> tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]] | None:
         """向图与树写入单个拓扑骨架边版本（含区域节点证据、主边、双向网关及实例交集区间内的二级父链接）。"""
@@ -1610,6 +1612,7 @@ class TreeGraphRetriever:
             write_rev=write_rev,
             tree_links=tree_links,
             max_instance_learned_ns=max_instance_learned_ns,
+            stop_emit_ns=stop_emit_ns,
             revision_ordered=revision_ordered,
             emitted_link_keys=emitted_link_keys,
         )
@@ -1694,12 +1697,8 @@ class TreeGraphRetriever:
                     if n_item is None or n_item[2] != sig:
                         next_same_ts = n_ts
                         break
-            if next_same_ts is not None and ext_vu is not None:
-                eff_vu: int | None = min(next_same_ts, ext_vu)
-            elif next_same_ts is not None:
-                eff_vu = next_same_ts
-            else:
-                eff_vu = ext_vu
+            # 外部/实例失效上限与骨架替换截止分开计算，避免高修订/跨版本切换把后续接管版本的共有楼层标旧覆盖
+            eff_vu = ext_vu
 
             prev_att, prev_idx, prev_ext_vu = last_in_group.get(group_key, (None, None, None))
             if prev_att is not None and prev_att[0] == sig and prev_ext_vu == ext_vu and prev_idx is not None:
@@ -1725,6 +1724,7 @@ class TreeGraphRetriever:
                     write_rev=prev_att[4],
                     tree_links=prev_att[2],
                     max_instance_learned_ns=eff_vu,
+                    stop_emit_ns=next_same_ts,
                     revision_ordered=use_rev_ord,
                     emitted_link_keys=shared_vkeys,
                 )
@@ -1743,6 +1743,7 @@ class TreeGraphRetriever:
                 write_rev=s_rev,
                 obs_by_id=obs_by_id,
                 max_instance_learned_ns=eff_vu,
+                stop_emit_ns=next_same_ts,
                 revision_ordered=use_rev_ord,
                 emitted_link_keys=cur_vkeys,
             )
@@ -1796,10 +1797,7 @@ class TreeGraphRetriever:
                     )
             for close_ts, close_rev, keep_g, keep_t in close_targets:
                 for geid in set(g_eids) - keep_g:
-                    for full_eid in (geid, geid + "::rev"):
-                        if full_eid in self.graph._edge_history:
-                            self.graph._edge_history[full_eid][(close_ts, close_rev)] = None
-                            self.graph._refresh_latest_edge(full_eid)
+                    self.graph.revoke_edge_at(geid, (close_ts, close_rev))
                 for parent_rid, child_nid, link_source_id in set(tree_links) - keep_t:
                     self.tree.mark_link_stale(
                         parent_id=parent_rid,
@@ -1808,24 +1806,34 @@ class TreeGraphRetriever:
                         required_revision=close_rev,
                         source_id=link_source_id,
                     )
-                    if not use_rev_ord:
-                        # 仅对本骨架版本自身产生的晚到实例正支持键（且严格早于同/低修订后续恢复时刻）补充高修订撤销
+                    if not use_rev_ord or close_rev == s_rev:
+                        # 仅对本骨架版本自身产生的晚到实例正支持键（且严格早于同/低修订后续恢复时刻）补充关闭凭证
                         triple_k = (parent_rid, child_nid, link_source_id)
                         reopen_ts = min(
                             (
                                 timeline[k_idx][0]
                                 for k_idx, k_att in emitted_by_idx.items()
-                                if k_idx > idx and timeline[k_idx][1] <= close_rev and triple_k in k_att[2]
+                                if k_idx > idx
+                                and (
+                                    timeline[k_idx][1] == close_rev
+                                    if use_rev_ord
+                                    else timeline[k_idx][1] <= close_rev
+                                )
+                                and triple_k in k_att[2]
                             ),
                             default=None,
                         )
                         for pos_ts, pos_rev in ver_link_keys.get(idx, {}).get(triple_k, ()):
-                            if pos_rev <= close_rev and pos_ts >= close_ts and (reopen_ts is None or pos_ts < reopen_ts):
+                            if (
+                                (not use_rev_ord or pos_rev <= close_rev)
+                                and pos_ts >= close_ts
+                                and (reopen_ts is None or pos_ts < reopen_ts)
+                            ):
                                 self.tree.mark_link_stale(
                                     parent_id=parent_rid,
                                     child_id=child_nid,
                                     stale_since_ns=pos_ts,
-                                    required_revision=close_rev,
+                                    required_revision=max(close_rev, pos_rev),
                                     source_id=link_source_id,
                                 )
 
@@ -1865,6 +1873,7 @@ class TreeGraphRetriever:
         write_rev: int,
         tree_links: list[tuple[str, str, str]],
         max_instance_learned_ns: int | None = None,
+        stop_emit_ns: int | None = None,
         revision_ordered: bool = False,
         emitted_link_keys: dict[tuple[str, str, str], list[tuple[int, int]]] | None = None,
     ) -> None:
@@ -1877,6 +1886,8 @@ class TreeGraphRetriever:
                     if h["observation_id"] != oid or h["existence_status"] != "observed":
                         continue
                     link_start = max(int(write_ts), int(inst_start))
+                    if stop_emit_ns is not None and link_start >= int(stop_emit_ns):
+                        continue
                     eff_end: int | None
                     if max_instance_learned_ns is not None and inst_end is not None:
                         eff_end = min(int(max_instance_learned_ns), int(inst_end))

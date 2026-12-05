@@ -1490,10 +1490,10 @@ def _enrich_episode_record(
 ) -> dict[str, Any]:
     if not isinstance(rep, Mapping):
         raise ValueError("expected runner report mapping")
-    rep_fmt = classify_episode_report_format(rep)
-    validate_episode_record_top_level(
+    # 明确按 runner_summary 口径校验，防止原生运行器摘要含 executor_mode + episode_id 被误判为 persisted_receipt
+    norm_status, _raw_status, _ = validate_episode_record_top_level(
         rep,
-        rep_format=rep_fmt,
+        rep_format="runner_summary",
         forbid_null_optional_fields=True,
         require_scene_id=("scene_id" in rep),
     )
@@ -1560,7 +1560,12 @@ def _enrich_episode_record(
         run_config=run_config,
         record_format="runner_summary",
     )
+    runner_failed = norm_status in ("crashed", "error")
     ok_parity = (parity_violation_err is None) and (skipped_err is None)
+    ok_outcome = ok_parity and (not runner_failed)
+    runner_err = (
+        str(rep.get("error") or f"runner_status:{norm_status}").strip() or "runner_crashed"
+    )
     if parity_violation_err is not None:
         parity_reason = (
             parity_violation_err.split(":", 1)[1]
@@ -1592,11 +1597,12 @@ def _enrich_episode_record(
     )
 
     if not aligned:
-        err_msg = (
-            f"{violation_prefix}:{parity_reason}"
-            if not ok_parity
-            else f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
-        )
+        if not ok_parity:
+            err_msg = f"{violation_prefix}:{parity_reason}"
+        elif runner_failed:
+            err_msg = runner_err
+        else:
+            err_msg = f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
         fallback_subs = [
             {
                 "subtask_id": st.subtask_id,
@@ -1619,6 +1625,7 @@ def _enrich_episode_record(
             "subtasks_count": len(ep.subtasks),
             "episode_all_subtasks_sr_0_25m": 0.0,
             "episode_all_subtasks_sr_1_0m": 0.0,
+            "episode_headline_sr": 0.0,
             "observed_ingest_view_names": safe_obs_views,
             "missing_ingest_view_names": safe_miss_views,
             "incomplete_surround_frames": safe_inc_frames,
@@ -1658,8 +1665,10 @@ def _enrich_episode_record(
         "dual_radius_summary": rep.get("dual_radius_summary") or {},
         "subtasks": enriched_subs,
     }
-    if not ok_parity:
-        violation_err = f"{violation_prefix}:{parity_reason}"
+    if not ok_outcome:
+        violation_err = (
+            f"{violation_prefix}:{parity_reason}" if not ok_parity else runner_err
+        )
         out_rec["status"] = "crashed"
         out_rec["error"] = violation_err
         out_rec["sr"] = 0.0

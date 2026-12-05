@@ -443,22 +443,37 @@ class SpatioTemporalMemoryGraph:
         for eid, entry in ((edge.edge_id, edge), (rev_id, reverse)):
             if revision_ordered:
                 self._revision_ordered_eids.add(eid)
-            history = self._edge_history.setdefault(eid, {})
-            prev_entry = history.get(key)
-            history[key] = entry
-            if prev_entry is not None and (entry is None or prev_entry.src_id != entry.src_id):
-                if not any(
-                    other is not None and other.src_id == prev_entry.src_id
-                    for other in history.values()
-                ):
-                    adj_old = self._adj.get(prev_entry.src_id)
-                    if adj_old is not None and eid in adj_old:
-                        adj_old.remove(eid)
-            if entry is not None:
-                adjacent = self._adj.setdefault(entry.src_id, [])
-                if eid not in adjacent:
-                    adjacent.append(eid)
-            self._refresh_latest_edge(eid)
+            self._set_edge_history_entry(eid, key, entry)
+
+    def _set_edge_history_entry(
+        self,
+        eid: str,
+        key: tuple[int, int],
+        entry: GraphEdge | None,
+    ) -> None:
+        """统一更新单条边的历史键值、正反邻接索引与最新视图。"""
+        history = self._edge_history.setdefault(eid, {})
+        prev_entry = history.get(key)
+        history[key] = entry
+        if prev_entry is not None and (entry is None or prev_entry.src_id != entry.src_id):
+            if not any(
+                other is not None and other.src_id == prev_entry.src_id
+                for other in history.values()
+            ):
+                adj_old = self._adj.get(prev_entry.src_id)
+                if adj_old is not None and eid in adj_old:
+                    adj_old.remove(eid)
+        if entry is not None:
+            adjacent = self._adj.setdefault(entry.src_id, [])
+            if eid not in adjacent:
+                adjacent.append(eid)
+        self._refresh_latest_edge(eid)
+
+    def revoke_edge_at(self, edge_id: str, key: tuple[int, int]) -> None:
+        """在指定 (ts, rev) 键撤销正反边并清理残留邻接。"""
+        for full_eid in (edge_id, edge_id + "::rev"):
+            if full_eid in self._edge_history:
+                self._set_edge_history_entry(full_eid, key, None)
 
     def _refresh_latest_edge(self, eid):
         history = self._edge_history.get(eid)

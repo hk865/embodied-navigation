@@ -1765,6 +1765,124 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     self.assertEqual(sum_zero_sub["episodes_completed_ok"], 0)
                     self.assertEqual(sum_zero_sub["episode_all_subtasks_sr_1_0m"], 0.0)
 
+                # #216 P1 #4/#5:
+                # 1) 原生 runner 摘要仅带 executor_mode + episode_id（无 status/benchmark）不得误判为 persisted_receipt，并可断点命中；
+                native_exec_dir = root / "official_native_exec_ep_only"
+                native_exec_runs = [0]
+
+                class _NativeExecEpRunner(_ResumeRunner):
+                    def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                        native_exec_runs[0] += 1
+                        out = copy.deepcopy(raw_single_win)
+                        out["executor_mode"] = "standalone_embodied_agent_runtime_v1"
+                        out["episode_id"] = ep_single.episode_id
+                        return out
+
+                sum_native_exec = official.run_official_benchmark(
+                    [ep_single],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=native_exec_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    resume=False,
+                    runner_factory_override=_NativeExecEpRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                self.assertEqual(sum_native_exec["episodes_completed_ok"], 1)
+                self.assertEqual(sum_native_exec["episodes_crashed"], 0)
+                sum_native_exec_res = official.run_official_benchmark(
+                    [ep_single],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=native_exec_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    resume=True,
+                    runner_factory_override=_NativeExecEpRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                self.assertEqual(native_exec_runs[0], 1)
+                self.assertEqual(sum_native_exec_res["episodes_completed_ok"], 1)
+
+                # 2) runner 摘要显式上报 status="crashed" / "error" + error="runner_failed" 时必须透传为 crashed 且 resume=True 重跑；
+                for fail_st in ("crashed", "error"):
+                    fail_dir = root / f"official_runner_status_{fail_st}"
+                    fail_runs = [0]
+
+                    class _FailedStatusRunner(_ResumeRunner):
+                        _st = fail_st
+
+                        def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                            fail_runs[0] += 1
+                            out = copy.deepcopy(raw_single_win)
+                            out["status"] = self._st
+                            out["error"] = "runner_failed"
+                            return out
+
+                    sum_fail = official.run_official_benchmark(
+                        [ep_single],
+                        benchmark="objectnav_v2",
+                        scene_dataset_config=ep_cfg,
+                        output_dir=fail_dir,
+                        chat_client=_LocalZeroChat(),
+                        memory_backend="tree_graph",
+                        ingest_views="front",
+                        resume=False,
+                        runner_factory_override=_FailedStatusRunner,
+                        sim_factory_override=lambda _s: (lambda: None),
+                    )
+                    self.assertEqual(sum_fail["episodes_completed_ok"], 0, msg=fail_st)
+                    self.assertEqual(sum_fail["episodes_crashed"], 1, msg=fail_st)
+                    self.assertEqual(sum_fail["episodes_corrupt"], 0, msg=fail_st)
+                    self.assertEqual(sum_fail["episode_headline_sr"], 0.0, msg=fail_st)
+                    fail_art = next((fail_dir / "episodes").rglob("*.json"))
+                    fail_doc = json.loads(fail_art.read_text(encoding="utf-8"))
+                    self.assertEqual(fail_doc["status"], "crashed", msg=fail_st)
+                    self.assertEqual(fail_doc["error"], "runner_failed", msg=fail_st)
+                    self.assertEqual(fail_doc["sr"], 0.0, msg=fail_st)
+                    rep_fail = replay_run_directory(fail_dir)
+                    self.assertEqual(rep_fail["denominator_reconciliation"]["reports_corrupt"], {}, msg=fail_st)
+                    self.assertEqual(rep_fail["denominator_reconciliation"]["scenes_crashed"], 1, msg=fail_st)
+                    self.assertEqual(rep_fail["splits"]["all"]["overall"]["n_crashed"], 1, msg=fail_st)
+                    official.run_official_benchmark(
+                        [ep_single],
+                        benchmark="objectnav_v2",
+                        scene_dataset_config=ep_cfg,
+                        output_dir=fail_dir,
+                        chat_client=_LocalZeroChat(),
+                        memory_backend="tree_graph",
+                        ingest_views="front",
+                        resume=True,
+                        runner_factory_override=_FailedStatusRunner,
+                        sim_factory_override=lambda _s: (lambda: None),
+                    )
+                    self.assertEqual(fail_runs[0], 2, msg=fail_st)
+
+                # 3) 剪裁回执仅删 run_config.fingerprint_sha256（保留 ablation_protocol_version=3）必在汇总与回放双口径判为 corrupt；
+                clipped_no_fp_doc = copy.deepcopy(clipped_win_doc)
+                if isinstance(clipped_no_fp_doc.get("run_config"), dict):
+                    clipped_no_fp_doc["run_config"].pop("fingerprint_sha256", None)
+                sum_no_fp = official.summarize_official_benchmark_records(
+                    [clipped_no_fp_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_no_fp["episodes_corrupt"], 1)
+                self.assertEqual(sum_no_fp["episodes_completed_ok"], 0)
+                self.assertEqual(sum_no_fp["episodes_crashed"], 0)
+                clipped_no_fp_dir = root / "clipped_no_fp"
+                (clipped_no_fp_dir / "episodes" / "sc6").mkdir(parents=True, exist_ok=True)
+                (clipped_no_fp_dir / "episodes" / "sc6" / "ep_6.json").write_text(
+                    json.dumps(clipped_no_fp_doc),
+                    encoding="utf-8",
+                )
+                rep_no_fp = replay_run_directory(clipped_no_fp_dir)
+                self.assertIn("episodes/sc6/ep_6.json", rep_no_fp["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_no_fp["splits"]["all"]["overall"]["n_crashed"], 0)
+
                 # status=" ERROR " 合法崩溃（timeout 终态、无视角违规）必计入 episodes_crashed=1 且保留原错误原因
                 err_status_doc = copy.deepcopy(full_win_doc)
                 err_status_doc["status"] = " ERROR "
