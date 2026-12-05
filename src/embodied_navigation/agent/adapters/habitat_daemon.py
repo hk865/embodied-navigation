@@ -50,6 +50,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     label_strict_match,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
+    original_standoff_projection,
     project_object_xy,
     viewpoint_standoff_m,
 )
@@ -1306,10 +1307,15 @@ class HabitatWorldDaemon:
 
         def _project(center_xyz, robot_xyz):
             dist_m = math.hypot(center_xyz[0] - robot_xyz[0], center_xyz[1] - robot_xyz[1])
+            standoff = viewpoint_standoff_m(self.approach_profile, dist_m)
+            # 远距跨房间目标（>2.2 m）超出局部 1000 格 BFS 半径，保留精停退让量的解析投影供全局寻路；
+            # 进入 2.2 m 精停区后再切换为实测自由足印贴靠点，避免把跨室目标截断在当前房间或误丢弃。
+            if dist_m > 2.2:
+                return original_standoff_projection(center_xyz, robot_xyz, standoff)
             return self.occ_grid.nearest_approach_xy(
                 robot_xyz, (center_xyz[0], center_xyz[1]),
                 (robot_xyz[0] - center_xyz[0], robot_xyz[1] - center_xyz[1]),
-                viewpoint_standoff_m(self.approach_profile, dist_m))
+                standoff)
 
         return _project
 

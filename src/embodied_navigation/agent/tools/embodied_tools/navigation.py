@@ -512,8 +512,9 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     projected["standoff_direction_source"] = "surface_normal" if retreat else "source_observer"
     ax, ay = retreat[:2] if retreat else (origin[0] - wx, origin[1] - wy)
     click_x, click_y = wx, wy
-    if ctx.approach_norm in ("strict_viewpoint", "stretch_viewpoint"):
-        # 精停：直接落到实测可通行足印，避免解析退让点落进家具实体内部。
+    if ctx.approach_norm in ("strict_viewpoint", "stretch_viewpoint") and current_dist <= 2.2:
+        # 2.2 m 精停区内直接落到实测可通行足印，避免解析退让点落进家具实体内部；
+        # 远距目标（>2.2 m）超出局部 1000 格 BFS 半径，沿用裁剪后退让量的解析投影直走（上限 5.5 m）。
         xy = daemon.occ_grid.nearest_approach_xy(robot_mem, (click_x, click_y), (ax, ay), standoff)
         if xy is None:
             # 栅格尚未观测到目标周边自由格（首帧/稀疏单测）：回退解析退让。
