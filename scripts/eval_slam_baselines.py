@@ -38,22 +38,28 @@ def _align_plot_trajectory(
 
 
 def _clipping_label(
-    algo: str, p_aligned: np.ndarray, gt_matched: np.ndarray, gt_view: np.ndarray, z_limit_m: float,
+    algo: str, p_aligned: np.ndarray, gt_matched: np.ndarray,
+    xy_lim: tuple[tuple[float, float], tuple[float, float]], z_limit_m: float, status: str,
 ) -> str:
-    """GT 视图裁剪发散轨迹时，在图例公开越界事实及峰值偏移。"""
+    """按实际视图轴限标注裁剪；发散仅取评分记录，不与轻微裁剪混淆。"""
     if len(p_aligned) == 0:
         return algo
-    outside = np.any(p_aligned < gt_view.min(axis=0), axis=1) | np.any(p_aligned > gt_view.max(axis=0), axis=1)
-    outside |= np.abs(_signed_z_error(p_aligned[:, 2], gt_matched[:, 2])) > z_limit_m
-    if not np.any(outside):
+    (x_min, x_max), (y_min, y_max) = xy_lim
+    outside_xy = (
+        np.any((p_aligned[:, 0] < x_min) | (p_aligned[:, 0] > x_max))
+        | np.any((p_aligned[:, 1] < y_min) | (p_aligned[:, 1] > y_max))
+    )
+    outside_z = np.any(np.abs(_signed_z_error(p_aligned[:, 2], gt_matched[:, 2])) > z_limit_m)
+    if not (outside_xy or outside_z):
         return algo
     peak_offset_m = float(np.max(np.linalg.norm(p_aligned - gt_matched, axis=1)))
-    return f"{algo} — diverged / clipped (peak offset {peak_offset_m:.1f} m)"
+    state = "diverged / clipped" if status == "diverged" else "clipped"
+    return f"{algo} — {state} (peak offset {peak_offset_m:.1f} m)"
 
 
 def _save_dataset_plot(
     dataset: str, gt_path: Path, algo_tums: dict[str, Path], out_dir: Path,
-    max_diff_s: float = 0.05,
+    max_diff_s: float = 0.05, algo_statuses: dict[str, str] | None = None,
 ) -> str | None:
     """为同一数据集绘制多算法 XY 与带符号 Z 误差叠加图。"""
     try:
@@ -74,6 +80,13 @@ def _save_dataset_plot(
 
     z_span = float(gt_p[:, 2].max() - gt_p[:, 2].min())
     pad_z = max(0.5, 0.25 * z_span)
+    x_span = float(gt_p[:, 0].max() - gt_p[:, 0].min())
+    y_span = float(gt_p[:, 1].max() - gt_p[:, 1].min())
+    pad_xy = max(2.0, 0.15 * max(x_span, y_span))
+    xy_lim = (
+        (float(gt_p[:, 0].min()) - pad_xy, float(gt_p[:, 0].max()) + pad_xy),
+        (float(gt_p[:, 1].min()) - pad_xy, float(gt_p[:, 1].max()) + pad_xy),
+    )
     for algo, tum_path in sorted(algo_tums.items()):
         est_t, est_p, est_q = load_tum_trajectory(tum_path)
         p_aligned, gt_matched, elapsed_s = _align_plot_trajectory(
@@ -81,7 +94,10 @@ def _save_dataset_plot(
         )
         if len(p_aligned) < 3:
             continue
-        label = _clipping_label(algo, p_aligned, gt_matched, gt_p, z_limit_m=pad_z)
+        label = _clipping_label(
+            algo, p_aligned, gt_matched, xy_lim, z_limit_m=pad_z,
+            status=(algo_statuses or {}).get(algo, "unknown"),
+        )
         ax_xy.plot(p_aligned[:, 0], p_aligned[:, 1], linewidth=1.1, alpha=0.85, label=label)
         ax_z.plot(elapsed_s, _signed_z_error(p_aligned[:, 2], gt_matched[:, 2]), linewidth=1.1, alpha=0.85, label=label)
 
@@ -89,11 +105,8 @@ def _save_dataset_plot(
     ax_xy.set_xlabel("X (m)")
     ax_xy.set_ylabel("Y (m)")
     ax_xy.set_aspect("equal", adjustable="box")
-    x_span = float(gt_p[:, 0].max() - gt_p[:, 0].min())
-    y_span = float(gt_p[:, 1].max() - gt_p[:, 1].min())
-    pad_xy = max(2.0, 0.15 * max(x_span, y_span))
-    ax_xy.set_xlim(float(gt_p[:, 0].min()) - pad_xy, float(gt_p[:, 0].max()) + pad_xy)
-    ax_xy.set_ylim(float(gt_p[:, 1].min()) - pad_xy, float(gt_p[:, 1].max()) + pad_xy)
+    ax_xy.set_xlim(*xy_lim[0])
+    ax_xy.set_ylim(*xy_lim[1])
     ax_xy.grid(True, alpha=0.3)
     ax_xy.legend(fontsize=8)
 
@@ -154,6 +167,7 @@ def _run_batch(args: argparse.Namespace) -> int:
             continue
 
         algo_tums: dict[str, Path] = {}
+        algo_statuses: dict[str, str] = {}
         for algo_dir in sorted(p for p in ds_dir.iterdir() if p.is_dir()):
             algo = algo_dir.name
             meta_path = algo_dir / "run_meta.json"
@@ -186,10 +200,14 @@ def _run_batch(args: argparse.Namespace) -> int:
             for key in ("runtime_wall_s", "failure_reason", "note", "mode"):
                 if key in meta:
                     rec[key] = meta[key]
+            algo_statuses[algo] = str(rec["status"])
             (algo_dir / "eval.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
             records.append(rec)
 
-        _save_dataset_plot(dataset, gt_path, algo_tums, summary_dir, max_diff_s=args.max_diff_s)
+        _save_dataset_plot(
+            dataset, gt_path, algo_tums, summary_dir,
+            max_diff_s=args.max_diff_s, algo_statuses=algo_statuses,
+        )
 
     table_md, flat_rows = aggregate_benchmark_table(records)
     (summary_dir / "benchmark_table.md").write_text(table_md + "\n", encoding="utf-8")

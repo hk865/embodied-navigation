@@ -314,21 +314,59 @@ def has_valid_orientations(quats_xyzw: np.ndarray, path_length_m: float) -> bool
 
 
 def trajectory_type_for_algo(algo: str) -> str:
-    """区分因果在线输出与使用未来帧的全局优化终轨；未知算法按因果在线保守处理。"""
-    if algo in {"glim_global", "v4_planar_ba_final", "b6_dynamic_3layer"}:
-        return "global_final"
-    return "causal_online"
+    """区分因果在线输出与使用未来帧的全局优化终轨；未收录算法保持 unknown。"""
+    trajectory_types = {
+        "glim_global": "global_final",
+        "v4_planar_ba_final": "global_final",
+        "b6_dynamic_3layer": "global_final",
+        "glim_odom": "causal_online",
+        "fast_lio2": "causal_online",
+        "ig_lio": "causal_online",
+        "voxelmap": "causal_online",
+        "kiss_icp": "causal_online",
+        "openvins": "causal_online",
+        "orbslam3_mono_imu": "causal_online",
+        "orbslam3_rgbd_imu": "causal_online",
+        "fast_livo2_frontend": "causal_online",
+        "fast_livo2_post_vio": "causal_online",
+        "dynanav_backend_online": "causal_online",
+    }
+    return trajectory_types.get(algo, "unknown")
+
+
+def _record_trajectory_type(rec: dict) -> str:
+    """显式记录优先；旧记录才按算法名回填，未命中不得猜测。"""
+    value = str(rec.get("trajectory_type") or trajectory_type_for_algo(str(rec.get("algo", ""))))
+    return value if value in {"causal_online", "global_final", "unknown"} else "unknown"
+
+
+def _record_rpe_frame(rec: dict) -> str:
+    """兼容旧记录：仅依据 has_gt_rot 回填，不把未知真值当作完整姿态。"""
+    explicit = rec.get("rpe_frame")
+    if explicit:
+        return str(explicit)
+    if rec.get("has_gt_rot") is False:
+        return "world_pos_increment"
+    if rec.get("has_gt_rot") is True:
+        return "se3_body"
+    return "unknown"
 
 
 def accuracy_failure_reasons(rec: dict, ate_rmse_diverged_m: float = 10.0) -> list[str]:
     """识别进程成功但精度严重失效的轨迹，并保留可审计的触发原因。"""
     reasons: list[str] = []
     ate_m = (rec.get("umeyama_se3") or {}).get("ate_3d_rmse_mm")
-    if ate_m is not None and math.isfinite(float(ate_m)) and float(ate_m) / 1000.0 > float(ate_rmse_diverged_m):
-        reasons.append(f"ate_rmse_m>{ate_rmse_diverged_m:g}m")
+    if ate_m is not None:
+        if not math.isfinite(float(ate_m)):
+            reasons.append("non_finite_ate")
+        elif float(ate_m) / 1000.0 > float(ate_rmse_diverged_m):
+            reasons.append(f"ate_rmse_m>{ate_rmse_diverged_m:g}m")
     scale = (rec.get("sim3") or {}).get("scale")
-    if scale is not None and math.isfinite(float(scale)) and not 0.1 <= float(scale) <= 10.0:
-        reasons.append("sim3_scale_outside_[0.1,10]")
+    if scale is not None:
+        if not math.isfinite(float(scale)):
+            reasons.append("non_finite_sim3_scale")
+        elif not 0.1 <= float(scale) <= 10.0:
+            reasons.append("sim3_scale_outside_[0.1,10]")
     return reasons
 
 
@@ -672,6 +710,8 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
         dataset = str(rec.get("dataset", ""))
         algo = str(rec.get("algo", ""))
         status = str(rec.get("status", "unknown"))
+        trajectory_type = _record_trajectory_type(rec)
+        rpe_frame = _record_rpe_frame(rec)
         wall_s = rec.get("runtime_wall_s")
         gt_dur = rec.get("gt_duration_s")
         rtf = (float(wall_s) / float(gt_dur)) if (wall_s and gt_dur and float(gt_dur) > 0) else None
@@ -680,8 +720,8 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
                 {
                     "dataset": dataset,
                     "algo": algo,
-                    "trajectory_type": rec.get("trajectory_type", trajectory_type_for_algo(algo)),
-                    "rpe_frame": rec.get("rpe_frame", "se3_body"),
+                    "trajectory_type": trajectory_type,
+                    "rpe_frame": rpe_frame,
                     "aoe_rmse_deg": None,
                     "tilt_rmse_deg": None,
                     "yaw_rmse_deg": None,
@@ -713,12 +753,12 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
             {
                 "dataset": dataset,
                 "algo": algo,
-                "trajectory_type": rec.get("trajectory_type", trajectory_type_for_algo(algo)),
-                "rpe_frame": rec.get("rpe_frame", "se3_body"),
-                "aoe_rmse_deg": ume.get("aoe_rmse_deg"),
-                "tilt_rmse_deg": ume.get("tilt_rmse_deg"),
-                "yaw_rmse_deg": (rec.get("orientation_metrics") or {}).get("yaw_rmse_deg"),
-                "rpe_rot_deg": rpe.get("1m", {}).get("rot_rmse_deg"),
+                "trajectory_type": trajectory_type,
+                "rpe_frame": rpe_frame,
+                "aoe_rmse_deg": ume.get("aoe_rmse_deg") if rpe_frame == "se3_body" else None,
+                "tilt_rmse_deg": ume.get("tilt_rmse_deg") if rpe_frame == "se3_body" else None,
+                "yaw_rmse_deg": (rec.get("orientation_metrics") or {}).get("yaw_rmse_deg") if rpe_frame == "se3_body" else None,
+                "rpe_rot_deg": rpe.get("1m", {}).get("rot_rmse_deg") if rpe_frame == "se3_body" else None,
                 "status": status,
                 "time_coverage_pct": rec.get("time_coverage_pct"),
                 "ate_ume_rmse_mm": ume.get("ate_3d_rmse_mm"),
@@ -736,40 +776,56 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
             }
         )
 
+    type_order = {"causal_online": 0, "global_final": 1, "unknown": 2}
+
+    def rank_value(value: float | None) -> float:
+        return float(value) if value is not None and math.isfinite(float(value)) else float("inf")
+
     flat_rows.sort(
         key=lambda r: (
+            type_order.get(r["trajectory_type"], 2),
             r["dataset"],
-            0 if r["trajectory_type"] == "causal_online" else 1,
             0 if r["status"] == "ok" and (r["time_coverage_pct"] or 0.0) >= 80.0 else 1,
-            float(r["ate_ume_rmse_mm"]) if r["ate_ume_rmse_mm"] is not None else 1e12,
+            rank_value(r["ate_ume_rmse_mm"]),
             r["algo"],
         )
     )
 
     position_only = any(row["rpe_frame"] == "world_pos_increment" for row in flat_rows)
     increment_label = "RPE / PosInc_1m / PosInc_5m (mm)"
-    lines = [
-        "| 数据集 | 算法 | 轨迹类型 | rpe_frame | 状态 | 覆盖率 | Umeyama ATE (mm) | Z RMSE (mm) | Init-SE3 ATE (mm) | " + increment_label + " | AOE / Tilt / Yaw / RPE-Rot (deg) | 重访一致性 RMSE/P95 (mm) | Sim3 ATE (mm / scale) | 耗时 RTF |",
-        "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
-    for row in flat_rows:
-        rev_str = "—"
-        if row["revisit_rmse_mm"] is not None and math.isfinite(float(row["revisit_rmse_mm"])):
-            rev_str = f"{_fmt_mm(row['revisit_rmse_mm'])} / {_fmt_mm(row['revisit_p95_mm'])}"
-        sim3_str = "—"
-        if row["sim3_ate_rmse_mm"] is not None and math.isfinite(float(row["sim3_ate_rmse_mm"])):
-            sim3_str = f"{_fmt_mm(row['sim3_ate_rmse_mm'])} ({float(row['sim3_scale']):.3f})"
-        rtf_str = f"{float(row['rtf']):.2f}x" if row["rtf"] is not None else "—"
-        attitude_str = " / ".join(_fmt_mm(row[key]) for key in ("aoe_rmse_deg", "tilt_rmse_deg", "yaw_rmse_deg", "rpe_rot_deg"))
-        increment_str = f"{_fmt_mm(row['rpe_1m_rmse_mm'])} / {_fmt_mm(row['rpe_5m_rmse_mm'])}"
-        lines.append(
-            f"| {row['dataset']} | {row['algo']} | {row['trajectory_type']} | {row['rpe_frame']} | {row['status']} | {_fmt_pct(row['time_coverage_pct'])} | "
-            f"{_fmt_mm(row['ate_ume_rmse_mm'])} | {_fmt_mm(row['ate_ume_z_rmse_mm'])} | "
-            f"{_fmt_mm(row['ate_init_rmse_mm'])} | {increment_str} | {attitude_str} | {rev_str} | {sim3_str} | {rtf_str} |"
-        )
+    header = (
+        "| 数据集 | 算法 | 轨迹类型 | rpe_frame | 状态 | 覆盖率 | Umeyama ATE (mm) | Z RMSE (mm) | Init-SE3 ATE (mm) | "
+        + increment_label + " | AOE / Tilt / Yaw / RPE-Rot (deg) | 重访一致性 RMSE/P95 (mm) | Sim3 ATE (mm / scale) | 耗时 RTF |"
+    )
+    separator = "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    lines: list[str] = []
+    for trajectory_type, title in (
+        ("causal_online", "Causal Online"),
+        ("global_final", "Global Final"),
+        ("unknown", "Unknown Trajectory Type"),
+    ):
+        group = [row for row in flat_rows if row["trajectory_type"] == trajectory_type]
+        if not group:
+            continue
+        lines.extend(["", f"### {title}", "", header, separator])
+        for row in group:
+            rev_str = "—"
+            if row["revisit_rmse_mm"] is not None and math.isfinite(float(row["revisit_rmse_mm"])):
+                rev_str = f"{_fmt_mm(row['revisit_rmse_mm'])} / {_fmt_mm(row['revisit_p95_mm'])}"
+            sim3_str = "—"
+            if row["sim3_ate_rmse_mm"] is not None and math.isfinite(float(row["sim3_ate_rmse_mm"])):
+                sim3_str = f"{_fmt_mm(row['sim3_ate_rmse_mm'])} ({float(row['sim3_scale']):.3f})"
+            rtf_str = f"{float(row['rtf']):.2f}x" if row["rtf"] is not None else "—"
+            attitude_str = " / ".join(_fmt_mm(row[key]) for key in ("aoe_rmse_deg", "tilt_rmse_deg", "yaw_rmse_deg", "rpe_rot_deg"))
+            increment_str = f"{_fmt_mm(row['rpe_1m_rmse_mm'])} / {_fmt_mm(row['rpe_5m_rmse_mm'])}"
+            lines.append(
+                f"| {row['dataset']} | {row['algo']} | {row['trajectory_type']} | {row['rpe_frame']} | {row['status']} | {_fmt_pct(row['time_coverage_pct'])} | "
+                f"{_fmt_mm(row['ate_ume_rmse_mm'])} | {_fmt_mm(row['ate_ume_z_rmse_mm'])} | "
+                f"{_fmt_mm(row['ate_init_rmse_mm'])} | {increment_str} | {attitude_str} | {rev_str} | {sim3_str} | {rtf_str} |"
+            )
     if position_only:
         lines.append("\n注：rpe_frame=world_pos_increment 时，1m/5m 列为 PosInc_1m / PosInc_5m (world, no GT rot)，不是 SE(3) 机体 RPE；姿态指标为 N/A。")
-    return "\n".join(lines), flat_rows
+    return "\n".join(lines).lstrip("\n"), flat_rows
 
 
 def write_flat_csv(path: Path, flat_rows: Sequence[dict]) -> Path:

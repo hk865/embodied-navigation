@@ -77,6 +77,7 @@ class TestEvalSlamBaselines(unittest.TestCase):
             self.assertEqual(evaluate.call_args.kwargs["max_diff_s"], 0.2)
             self.assertEqual(evaluate.call_args.kwargs["ate_rmse_diverged_m"], 15.0)
             self.assertEqual(plot.call_args.kwargs["max_diff_s"], 0.2)
+            self.assertEqual(plot.call_args.kwargs["algo_statuses"], {"fast_lio2": "ok"})
             summary = json.loads((root / "summary/benchmark_summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["max_diff_s"], 0.2)
             self.assertEqual(summary["ate_rmse_diverged_m"], 15.0)
@@ -114,6 +115,7 @@ class TestEvalSlamBaselines(unittest.TestCase):
         self.assertEqual(trajectory_type_for_algo("glim_global"), "global_final")
         for algo in ("glim_odom", "fast_lio2", "ig_lio", "voxelmap", "kiss_icp", "openvins", "dynanav_backend_online"):
             self.assertEqual(trajectory_type_for_algo(algo), "causal_online")
+        self.assertEqual(trajectory_type_for_algo("unlisted_algo"), "unknown")
 
     def test_diverged_accuracy_keeps_raw_metrics(self) -> None:
         rec = {
@@ -145,12 +147,113 @@ class TestEvalSlamBaselines(unittest.TestCase):
         z_est = np.array([1.2, 1.8, 4.0])
         np.testing.assert_allclose(eval_script._signed_z_error(z_est, z_gt), [0.2, -0.2, 1.0])
         gt_view = np.column_stack([np.arange(3.0), np.arange(3.0), z_gt])
-        diverged = np.column_stack([np.arange(3.0), np.arange(3.0), z_est])
-        label = eval_script._clipping_label("openvins", diverged, gt_view, gt_view, z_limit_m=0.1)
-        self.assertIn("diverged / clipped", label)
+        xy_lim = ((-2.0, 5.0), (-2.0, 2.0))
+        clipped = np.column_stack([np.arange(3.0) + 10.0, np.arange(3.0), z_gt])
+        label = eval_script._clipping_label("openvins", clipped, gt_view, xy_lim, z_limit_m=0.5, status="ok")
+        self.assertIn("clipped", label)
+        self.assertNotIn("diverged", label)
         self.assertIn("peak offset", label)
-        calm = eval_script._clipping_label("fast_lio2", gt_view, gt_view, gt_view, z_limit_m=0.5)
-        self.assertEqual(calm, "fast_lio2")
+        label = eval_script._clipping_label("openvins", clipped, gt_view, xy_lim, z_limit_m=0.5, status="diverged")
+        self.assertIn("diverged / clipped", label)
+
+    def test_flat_gt_small_z_error_is_not_clipped_or_diverged(self) -> None:
+        gt_p = np.column_stack([np.arange(3.0), np.zeros(3), np.full(3, 2.0)])
+        est_p = gt_p.copy()
+        est_p[:, 2] += 0.01
+        label = eval_script._clipping_label(
+            "fast_lio2", est_p, gt_p, ((-2.0, 5.0), (-2.0, 2.0)), z_limit_m=0.5, status="ok",
+        )
+        self.assertNotIn("clipped", label)
+        self.assertNotIn("diverged", label)
+
+    def test_historical_rpe_frame_fallback_and_attitude_na(self) -> None:
+        records = [
+            {
+                "dataset": "old", "algo": "position_algo", "status": "ok", "has_gt_rot": False,
+                "umeyama_se3": {"ate_3d_rmse_mm": 1.0, "aoe_rmse_deg": 99.0, "tilt_rmse_deg": 88.0},
+                "rpe_se3": {"1m": {"trans_rmse_mm": 2.0, "rot_rmse_deg": 77.0}},
+            },
+            {
+                "dataset": "old", "algo": "fast_lio2", "status": "ok", "has_gt_rot": True,
+                "umeyama_se3": {"ate_3d_rmse_mm": 2.0, "aoe_rmse_deg": 1.0, "tilt_rmse_deg": 2.0},
+                "rpe_se3": {"1m": {"trans_rmse_mm": 3.0, "rot_rmse_deg": 3.0}},
+            },
+            {"dataset": "old", "algo": "unlisted_algo", "status": "ok", "umeyama_se3": {"ate_3d_rmse_mm": 3.0}},
+        ]
+        table, rows = aggregate_benchmark_table(records)
+        by_algo = {row["algo"]: row for row in rows}
+        self.assertEqual(by_algo["position_algo"]["rpe_frame"], "world_pos_increment")
+        self.assertIsNone(by_algo["position_algo"]["aoe_rmse_deg"])
+        self.assertIsNone(by_algo["position_algo"]["tilt_rmse_deg"])
+        self.assertIsNone(by_algo["position_algo"]["rpe_rot_deg"])
+        self.assertEqual(by_algo["fast_lio2"]["rpe_frame"], "se3_body")
+        self.assertEqual(by_algo["fast_lio2"]["aoe_rmse_deg"], 1.0)
+        self.assertEqual(by_algo["unlisted_algo"]["rpe_frame"], "unknown")
+        self.assertEqual(by_algo["unlisted_algo"]["trajectory_type"], "unknown")
+        self.assertIn("Unknown Trajectory Type", table)
+
+    def test_non_finite_accuracy_metrics_fail(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    accuracy_failure_reasons({"umeyama_se3": {"ate_3d_rmse_mm": value}}),
+                    ["non_finite_ate"],
+                )
+                self.assertEqual(
+                    accuracy_failure_reasons({"sim3": {"scale": value}}),
+                    ["non_finite_sim3_scale"],
+                )
+
+    def test_non_finite_evaluation_status_is_diverged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t = np.linspace(0.0, 2.0, 11)
+            gt_p = np.column_stack([t, np.zeros(len(t)), np.zeros(len(t))])
+            gt_q = np.tile([0.0, 0.0, 0.0, 1.0], (len(t), 1))
+            gt_path = save_tum_trajectory(root / "gt.tum", t, gt_p, gt_q)
+            est_path = save_tum_trajectory(root / "est.tum", t, gt_p, gt_q)
+            with patch(
+                "embodied_navigation.localization_mapping.backend.baseline_benchmark.compute_ate_metrics",
+                return_value={"ate_3d_rmse_mm": float("nan")},
+            ):
+                rec = evaluate_tum_against_gt(est_path, gt_path, dataset="finite_check", algo="fast_lio2")
+            self.assertEqual(rec["status"], "diverged")
+            self.assertIn("non_finite_ate", rec["accuracy_failure_reasons"])
+
+    def test_non_finite_sim3_scale_status_is_diverged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t = np.linspace(0.0, 2.0, 11)
+            gt_p = np.column_stack([t, np.zeros(len(t)), np.zeros(len(t))])
+            gt_q = np.tile([0.0, 0.0, 0.0, 1.0], (len(t), 1))
+            gt_path = save_tum_trajectory(root / "gt.tum", t, gt_p, gt_q)
+            est_path = save_tum_trajectory(root / "est.tum", t, gt_p, gt_q)
+            with patch(
+                "embodied_navigation.localization_mapping.backend.baseline_benchmark.align_umeyama_sim3",
+                return_value=(float("nan"), np.eye(3), np.zeros(3)),
+            ):
+                rec = evaluate_tum_against_gt(
+                    est_path, gt_path, dataset="finite_check", algo="openvins", eval_sim3=True,
+                )
+            self.assertEqual(rec["status"], "diverged")
+            self.assertIn("non_finite_sim3_scale", rec["accuracy_failure_reasons"])
+
+    def test_markdown_groups_trajectory_types_and_ranks_separately(self) -> None:
+        records = [
+            {"dataset": "d", "algo": "online_b", "status": "ok", "trajectory_type": "causal_online", "umeyama_se3": {"ate_3d_rmse_mm": 20.0}},
+            {"dataset": "d", "algo": "final_a", "status": "ok", "trajectory_type": "global_final", "umeyama_se3": {"ate_3d_rmse_mm": 1.0}},
+            {"dataset": "d", "algo": "online_a", "status": "ok", "trajectory_type": "causal_online", "umeyama_se3": {"ate_3d_rmse_mm": 10.0}},
+            {"dataset": "d", "algo": "mystery", "status": "ok", "umeyama_se3": {"ate_3d_rmse_mm": 2.0}},
+        ]
+        table, rows = aggregate_benchmark_table(records)
+        self.assertLess(table.index("### Causal Online"), table.index("### Global Final"))
+        self.assertLess(table.index("### Global Final"), table.index("### Unknown Trajectory Type"))
+        self.assertEqual(table.count("| 数据集 | 算法 | 轨迹类型 |"), 3)
+        online_section = table.split("### Causal Online", 1)[1].split("### Global Final", 1)[0]
+        self.assertIn("online_a", online_section)
+        self.assertNotIn("final_a", online_section)
+        self.assertLess(online_section.index("online_a"), online_section.index("online_b"))
+        self.assertEqual([row["trajectory_type"] for row in rows], ["causal_online", "causal_online", "global_final", "unknown"])
 
 
 if __name__ == "__main__":
