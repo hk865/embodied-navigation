@@ -17,6 +17,7 @@ from embodied_navigation.agent.runtime import ImageAttachment
 from embodied_navigation.common.geometry import wrap_angle
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
+INGEST_VIEW_MODES: tuple[str, ...] = ("front", "surround4")
 MAP_FEED_MODES: tuple[str, ...] = ("global_only", "local_and_global", "compact_panel")
 
 
@@ -45,6 +46,14 @@ def normalize_surround_mode(mode: str | None) -> str:
     norm = str(mode or "none").strip().lower()
     if norm not in SURROUND_MODES:
         raise ValueError(f"Unsupported surround_mode {mode!r}; expected one of {SURROUND_MODES}")
+    return norm
+
+
+def normalize_ingest_views(mode: str | None) -> str:
+    """校验并归一化感知入库视角模式（``front`` 或 ``surround4``）。"""
+    norm = str(mode or "front").strip().lower()
+    if norm not in INGEST_VIEW_MODES:
+        raise ValueError(f"Unsupported ingest_views {mode!r}; expected one of {INGEST_VIEW_MODES}")
     return norm
 
 
@@ -463,7 +472,91 @@ def backproject_pixel_3d(
     }
 
 
+def validate_ingest_parity_record(
+    record: Mapping[str, Any],
+    *,
+    ingest_views: str,
+) -> tuple[bool, str]:
+    """统一校验单集落盘/内存记录的四向或前视入库视角完整性与计数器一致性。"""
+    norm_views = normalize_ingest_views(ingest_views)
+    expected = {"front"} if norm_views == "front" else {"front", "right", "back", "left"}
+    obs_raw = record.get("observed_ingest_view_names")
+    miss_raw = record.get("missing_ingest_view_names")
+    inc_raw = record.get("incomplete_surround_frames")
+    if not isinstance(obs_raw, (list, tuple)) or not isinstance(miss_raw, (list, tuple)):
+        return False, "missing_ingest_view_lists"
+    if isinstance(inc_raw, bool) or not isinstance(inc_raw, int):
+        return False, "invalid_incomplete_surround_frames"
+    if int(inc_raw) != 0:
+        return False, f"incomplete_surround_frames:{int(inc_raw)}"
+    if len(miss_raw) > 0:
+        return False, f"missing_ingest_view_names:{[str(v) for v in miss_raw]}"
+    observed = {str(v).strip() for v in obs_raw if str(v).strip()}
+    if observed != expected:
+        return False, f"observed_views_mismatch:{sorted(observed)}!={sorted(expected)}"
+    return True, "ok"
+
+
+def record_requires_strict_ingest_parity(
+    record: Mapping[str, Any],
+    *,
+    run_config: Mapping[str, Any] | None = None,
+    arm_signature: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """统一判断落盘或在线 episode 记录是否必须执行严格视角入库一致性门控。"""
+    exp_ingest = "front"
+    if isinstance(run_config, Mapping) and run_config.get("ingest_views"):
+        exp_ingest = normalize_ingest_views(str(run_config["ingest_views"]))
+    elif isinstance(arm_signature, Mapping) and arm_signature.get("ingest_views"):
+        exp_ingest = normalize_ingest_views(str(arm_signature["ingest_views"]))
+    has_obs_keys = any(
+        k in record
+        for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")
+    )
+    explicit_tel_off = isinstance(run_config, Mapping) and (run_config.get("strict_ablation_telemetry") is False)
+    has_nondefault_obs = (
+        record.get("observed_ingest_view_names") != []
+        or record.get("missing_ingest_view_names") != []
+        or record.get("incomplete_surround_frames") != 0
+        or isinstance(record.get("incomplete_surround_frames"), bool)
+    )
+    strict_tel = bool(
+        (isinstance(run_config, Mapping) and (run_config.get("strict_ablation_telemetry") is True))
+        or exp_ingest == "surround4"
+        or (has_obs_keys and (not explicit_tel_off or has_nondefault_obs))
+    )
+    return strict_tel, exp_ingest
+
+
+def detect_ingest_parity_violation(
+    record: Mapping[str, Any],
+    *,
+    run_config: Mapping[str, Any] | None = None,
+    arm_signature: Mapping[str, Any] | None = None,
+) -> str | None:
+    """统一检测单集记录的整集视角一致性违规。"""
+    top_err = str(record.get("error") or "")
+    if top_err.startswith("ingest_parity_violation:"):
+        return top_err
+    for sub in record.get("subtasks") or ():
+        if isinstance(sub, Mapping):
+            sub_term = str(sub.get("termination_reason") or "")
+            if sub_term.startswith("ingest_parity_violation:"):
+                return sub_term
+    strict_tel, exp_ingest = record_requires_strict_ingest_parity(
+        record,
+        run_config=run_config,
+        arm_signature=arm_signature,
+    )
+    if strict_tel:
+        ok_p, p_reason = validate_ingest_parity_record(record, ingest_views=exp_ingest)
+        if not ok_p:
+            return f"ingest_parity_violation:{p_reason}"
+    return None
+
+
 __all__ = [
+    "INGEST_VIEW_MODES",
     "MAP_FEED_MODES",
     "SURROUND_MODES",
     "SURROUND_VIEW_SPECS",
@@ -472,10 +565,14 @@ __all__ = [
     "backproject_pixel_3d",
     "build_compact_map_digest",
     "compute_body_4dir_clearance",
+    "detect_ingest_parity_violation",
+    "normalize_ingest_views",
     "normalize_map_feed_mode",
+    "record_requires_strict_ingest_parity",
     "normalize_surround_mode",
     "render_map_attachments",
     "render_surround_images",
     "resolve_pixel_in_view",
     "update_surround_occupancy",
+    "validate_ingest_parity_record",
 ]
