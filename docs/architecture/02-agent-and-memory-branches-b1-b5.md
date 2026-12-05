@@ -168,7 +168,7 @@ flowchart TD
 
 #### 2.2.1 B1 记忆系统读写与延迟回扫视角
 
-> B1 跑在 Phase 5 Base 底座上，尚未合入 B3（Mesh 遮挡账本）与 B4（7 维无坐标重排树图检索）。以下从**记忆写入、多路消费与断链缺口**三个维度拆解真实数据流：
+> 本小节图示原 B1 分支 `feat/agent-habitat-benchmarks` 的记忆链路；该原分支尚未合入 B3（Mesh 遮挡账本）与 B4（7 维无坐标重排树图检索），但 B1+B3+B4 的集成工作已在 `feat/b1-b3-b4-memory-integration` 完成。以下从**记忆写入、多路消费与断链缺口**三个维度拆解真实数据流：
 
 ```mermaid
 flowchart TD
@@ -191,8 +191,8 @@ flowchart TD
   AGT -->|"update_belief(...)"| Q3["写入 VLM 主观语义状态与笔记至 update_object_belief"]
   AGT -->|"finish_task -> verify_stop_claim"| VFY["ObjectNavFinishVerifier: 核查当前帧/记忆 consensus + stop_radius_m"]
 
-  B3G["B3 CausalMemoryLedger / HybridSceneStore"] -. "缺口3: 尚未合入 -> 无 Mesh 遮挡裁决" .-> VFY
-  B4G["B4 TreeGraphRetriever (7维重排)"] -. "缺口4: 尚未合入 -> 仅靠粗到细 + 延迟 Top-2 框扫" .-> Q1
+  B3G["B3 CausalMemoryLedger / HybridSceneStore"] -. "原 B1 分支缺口3: 尚未合入 -> 无 Mesh 遮挡裁决" .-> VFY
+  B4G["B4 TreeGraphRetriever (7维重排)"] -. "原 B1 分支缺口4: 尚未合入 -> 仅靠粗到细 + 延迟 Top-2 框扫" .-> Q1
 ```
 
 ### 2.3 边界条件与排障速查表
@@ -205,6 +205,8 @@ flowchart TD
 | `agent/tools/observation_frames.py` | `ObservationFrameStore` | `bind -> _encoded -> _delivered` 三段激活；`mosaic2x2` 四象限自动解析 | 拦截未送达 `frame_id` 反投影 (`unknown_or_unsent_frame_id`) |
 | `agent/adapters/habitat_official_episodes.py` | `run_official_benchmark` | 重复 `(scene_id, episode_id)` 分配 `__dupN`，用 `art_path + rel_tag(sha256[:8])` 彻底隔离跨目录同分隔符会话目录；`manifest` 带 `episode_sha256` 与 `run_config_sha256` | 防并发会话踩踏与覆盖写盘；`source_episode_id`, `occurrence_index` |
 | `agent/tools/habitat_scorer.py` | `replay_run_directory` | 核对 `manifest.json` 键 `(benchmark, scene_id, episode_id, subtask_id)`、`episode_sha256` 与 `run_config_sha256`；`per_scene` 仅聚合同对账通过的记录 | 指纹不符记 `status='stale'` 并从总指标及 `per_scene` 剔除；全状态集 `read/stale/duplicate/corrupt/crashed/missing/unexpected` |
+
+> 学术评测边界：当前 Habitat 评测使用 `privileged_navmesh_follower` 特权执行器与抽样 episode，定位为“官方数据抽样上的特权执行器高层决策研究”，不可直接与无特权官方榜单横向对比；`dual_gate_1_8m` 为内部诊断指标，ObjectNav 默认 profile 为 `hm3d_objectnav_v2`（`0.25 m`）。
 
 ---
 
@@ -245,7 +247,7 @@ flowchart TD
 
 #### 3.2.1 B2 记忆事件流消费视角
 
-> 与 B1 不同，B2 是 **DynaNav 流式仲裁运行时**，自身不维护 3D 实体记忆，而是将记忆定位降格为“可选 `HierarchicalMemoryStore` 候选过滤 + 被动订阅上游 `SceneDelta` 事件流”（直到 **B8** 才把 B4 + B7 真正接进该通道；注意 B4 的 `TreeGraphRetriever` 未直接实现 `filter_candidates` / `l0_global_topology`）：
+> B2 采用双入口分工：`feat/static-memory-streaming` 是记忆与事件底座，`feat/agent-streaming-monitor` 是只读流式监控与事件仲裁消费端。与 B1 不同，B2 消费端自身不维护 3D 实体记忆，而是将记忆定位降格为“可选 `HierarchicalMemoryStore` 候选过滤 + 被动订阅上游 `SceneDelta` 事件流”（直到 **B8** 才把 B4 + B7 真正接进该通道；注意 B4 的 `TreeGraphRetriever` 未直接实现 `filter_candidates` / `l0_global_topology`）：
 
 ```mermaid
 flowchart LR

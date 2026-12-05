@@ -27,17 +27,19 @@ flowchart LR
   APAS --> SMS
 
   SMS --> B1["B1: feat/agent-habitat-benchmarks (Habitat 三榜闭环 + 本轮停前门控修复)"]
-  SMS --> B2["B2: feat/agent-streaming-monitor (流式异步监控与 EventDrivenTaskArbiter)"]
+  SMS --> B2["B2 消费端: feat/agent-streaming-monitor (只读流式监控与 EventDrivenTaskArbiter)"]
   SMS --> B3["B3: feat/memory-hybrid-store-build (CausalMemoryLedger + HybridSceneStore)"]
   B3 --> B4["B4: feat/memory-tree-graph-retrieval (TreeGraphRetriever + 7维重排)"]
   B3 --> B5["B5: exp/recon-3d-mesh-assets (Surface Nets + Hunyuan3D + 2DGS 导出)"]
 
   DYN --> B7["feat/4d-object-seg-tracking 01e45f5"]
-  B3 --> B7
-  B2 --> B8["feat/4d-memory-and-embodied-loop 7941d3c"]
-  B4 --> B8
+  B3 -. "内容同步/功能依赖（非 Git 祖先）" .-> B7
+  B2 -. "内容同步/功能依赖（非 Git 祖先）" .-> B8["feat/4d-memory-and-embodied-loop 7941d3c"]
+  B4 -. "内容同步/功能依赖（非 Git 祖先）" .-> B8
   B7 --> B8
 ```
+
+> 关系口径：实线表示 Git 提交祖先/派生关系；虚线表示内容同步或功能依赖，不表示 Git 祖先。`feat/b1-b3-b4-memory-integration` 才是 B1+B3+B4 的真实 Git 集成活头。
 
 ---
 
@@ -82,3 +84,5 @@ flowchart TB
 | **反手抢占与 `action_epoch` 一致性** | 所有 `preempt=True` 请求携带严格递增 `action_epoch`；邮箱旧 `epoch` 一律拒收并触发 `action_preempted` 与 PCT 子进程 `terminate()` | `request_rejected(stale_action_epoch)` 或 `superseded_by_newer_action` | [03](03-4d-and-active-slam-branches.md) |
 | **运行期不发终止 `STOP` 原则** | 异步探索（B2 / 4D Loop）运行期即使哨兵建议 `STOP`，在仲裁侧也强制降级为可恢复 `cancel(recoverable=True)`；B1 正式评测由 `ObjectNavFinishVerifier` 控制 | `suppressed_stop_safe_brake_phase` 或 `target_surface_too_far` | [02](02-agent-and-memory-branches-b1-b5.md)、[03](03-4d-and-active-slam-branches.md) |
 | **评测分母与配置防篡改** | B1 使用 `manifest.json`（含 `episode_sha256`）与 `__dupN` 去重路径对账；`run_official_benchmark` 严格比对 `run_config` 后才允许断点续跑 | `replay_run_directory` 输出 `stale` / `duplicate` / `corrupt` / `missing` | [02](02-agent-and-memory-branches-b1-b5.md#b1-featagent-habitat-benchmarks) |
+
+> 学术评测边界：当前 Habitat 评测使用 `privileged_navmesh_follower` 特权执行器与抽样 episode，定位为“官方数据抽样上的特权执行器高层决策研究”，不可直接与无特权官方榜单横向对比；`dual_gate_1_8m` 为内部诊断指标，ObjectNav 默认 profile 为 `hm3d_objectnav_v2`（`0.25 m`）。
