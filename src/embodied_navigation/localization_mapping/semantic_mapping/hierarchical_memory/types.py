@@ -8,6 +8,10 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from embodied_navigation.localization_mapping.semantic_mapping.scene_graph.models import (
+    normalize_producer,
+)
+
 MEMORY_SCHEMA = "embodied_navigation.hierarchical_memory.v1"
 
 FAILURE_OUTCOMES = frozenset(
@@ -358,15 +362,6 @@ class ZoneCoverageMeta:
             last_visited_seq=max(0, int(data.get("last_visited_seq", 0))),
         )
 
-
-def normalize_producer(raw: Any, *, default: str = "unknown") -> str:
-    """归一化对象及关键帧观测来源标识，将 None、空串和字面字符串 'None' 统一收敛。"""
-    if raw is None:
-        return default
-    text = str(raw).strip()
-    if not text or text.casefold() == "none":
-        return default
-    return text
 
 
 @dataclass

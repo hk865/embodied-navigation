@@ -235,7 +235,7 @@ class ObjectNavFinishVerifier:
             require_current_keyframe_id=kf_id,
             excluded_producers=excluded,
         )
-        if ver.allowed and self.max_surface_distance_m is not None:
+        if ver.allowed and (self.pre_stop_sensor_gate or self.max_surface_distance_m is not None):
             surface_det = best_det
             if surface_det is None:
                 cand_matches = [
@@ -415,7 +415,8 @@ class ObjectNavFinishVerifier:
                      if grid is not None else None)
             obstacle = sweep["obstacle_m"] if sweep else None
             if (
-                measured_surface_m > self.max_surface_distance_m
+                self.max_surface_distance_m is not None
+                and measured_surface_m > self.max_surface_distance_m
                 and (obstacle is None or obstacle >= self.min_forward_clearance_m)
             ):
                 if (

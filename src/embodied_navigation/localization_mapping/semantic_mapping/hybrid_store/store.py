@@ -505,6 +505,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         stride: int = 4,
         config: ObjectMeshConfig | None = None,
         base_dir: str | Path | None = None,
+        tolerate_invalid_frames: bool = False,
     ) -> "HybridSceneStore":
         """按账本时钟从 ``CausalMemoryLedger`` 的 16 位深度 PNG 构建因果前缀存储。
 
@@ -546,6 +547,8 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             if not dpath.is_absolute() and root is not None:
                 dpath = root / dpath
             if not dpath.is_file():
+                if tolerate_invalid_frames:
+                    continue
                 raise FileNotFoundError(f"observation {oid!r} references missing depth {dpath}")
             if revision is None:
                 continue
@@ -565,17 +568,59 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             except (OSError, ValueError):
                 # 损坏或无法解码的冻结深度图仅跳过该帧 3D 重建，保留显式内/外参校验的 ValueError 语义
                 continue
-            pts_w = backproject_depth_16bit_to_points(
-                depth_m,
-                T_wo,
-                hfov_deg=hfov_deg,
-                camera_height_m=camera_height_m,
-                K=obs_K,
-                T_body_cam_optical=obs_T_bc,
-                convention=convention or meta.get("camera_convention",
-                    "pinhole_optical" if obs_T_bc is not None else "robotics_zup"),
-                stride=stride,
+            # 若观测记录绑定了期望尺寸，则禁止将异尺寸（例如被篡改的 32x32 PNG）按旧内参 K 错误反投影
+            if "height" in meta and "width" in meta:
+                try:
+                    exp_h = int(meta["height"])
+                    exp_w = int(meta["width"])
+                except (TypeError, ValueError):
+                    continue
+                if exp_h <= 0 or exp_w <= 0 or int(depth_m.shape[0]) != exp_h or int(depth_m.shape[1]) != exp_w:
+                    continue
+            eff_conv = convention or meta.get(
+                "camera_convention",
+                "pinhole_optical" if obs_T_bc is not None else "robotics_zup",
             )
+            if tolerate_invalid_frames:
+                try:
+                    if obs_K is not None:
+                        k_arr = np.asarray(obs_K, dtype=np.float64)
+                        if (
+                            k_arr.shape != (3, 3)
+                            or not np.all(np.isfinite(k_arr))
+                            or float(k_arr[0, 0]) <= 0.0
+                            or float(k_arr[1, 1]) <= 0.0
+                            or abs(float(k_arr[2, 2]) - 1.0) > 1e-6
+                            or abs(float(k_arr[1, 0])) > 1e-6
+                            or abs(float(k_arr[2, 0])) > 1e-6
+                            or abs(float(k_arr[2, 1])) > 1e-6
+                        ):
+                            raise ValueError(f"invalid intrinsics K for observation {oid!r}")
+                    if obs_T_bc is not None:
+                        validate_rigid_pose(obs_T_bc)
+                    pts_w = backproject_depth_16bit_to_points(
+                        depth_m,
+                        T_wo,
+                        hfov_deg=hfov_deg,
+                        camera_height_m=camera_height_m,
+                        K=obs_K,
+                        T_body_cam_optical=obs_T_bc,
+                        convention=eff_conv,
+                        stride=stride,
+                    )
+                except (ValueError, TypeError, np.linalg.LinAlgError):
+                    continue
+            else:
+                pts_w = backproject_depth_16bit_to_points(
+                    depth_m,
+                    T_wo,
+                    hfov_deg=hfov_deg,
+                    camera_height_m=camera_height_m,
+                    K=obs_K,
+                    T_body_cam_optical=obs_T_bc,
+                    convention=eff_conv,
+                    stride=stride,
+                )
             if len(pts_w) == 0:
                 continue
             all_pts.append(pts_w)

@@ -1792,7 +1792,7 @@ def _run_official_benchmark_locked(
         effective_seed = int.from_bytes(hashlib.sha256(seed_material).digest()[:4], "big")
         return {
             "benchmark": bench,
-            "ablation_protocol_version": 2,
+            "ablation_protocol_version": 3,
             "executor_mode": EXECUTOR_MODE,
             "evaluator_protocol": "profile_event_ledger",
             "parity_profile": {**asdict(profile), "column": profile.column, "comparator": profile.comparator},
@@ -1915,6 +1915,20 @@ def _run_official_benchmark_locked(
         # 用规范 JSON 序列化对比，防止 Python 中 True == 1 放过配置类型篡改
         if json.dumps(dict(rc), sort_keys=True, separators=(",", ":")) != json.dumps(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
+        ):
+            return False
+        # 严格校验回执实际 subtasks 数量、唯一性与 ID 集合，防止缺失或重复子任务缩减分母后被续跑复用
+        existing_subtasks = existing.get("subtasks")
+        if not isinstance(existing_subtasks, list) or len(existing_subtasks) != len(ep.subtasks):
+            return False
+        if not all(isinstance(row, Mapping) for row in existing_subtasks):
+            return False
+        actual_sub_ids = [str(row.get("subtask_id") or "").strip() for row in existing_subtasks]
+        expected_sub_ids = [str(st.subtask_id).strip() for st in ep.subtasks]
+        if (
+            not all(actual_sub_ids)
+            or len(set(actual_sub_ids)) != len(actual_sub_ids)
+            or set(actual_sub_ids) != set(expected_sub_ids)
         ):
             return False
         if detect_ingest_parity_violation(existing, run_config=exp_cfg) is not None:

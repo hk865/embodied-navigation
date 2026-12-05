@@ -360,11 +360,13 @@ class HabitatAgentRunner:
                 turn_step_deg=self.turn_angle_deg,
             )
 
+            eff_memory_carryover = (not independent_subtasks) and bool(self.memory_carryover)
+            eff_occupancy_carryover = eff_memory_carryover and (not self.reset_occupancy_per_subtask)
             subtask_reports: list[dict[str, Any]] = []
             raw_parity_reports: list[dict[str, Any]] = []
             init_obs_seq = [0]
             for sub_idx, subtask in enumerate(subtasks, start=1):
-                if sub_idx > 1 and (independent_subtasks or not self.memory_carryover):
+                if sub_idx > 1 and not eff_memory_carryover:
                     frame_store.clear_history()
                 if independent_subtasks and sub_idx > 1:
                     daemon.reset_world(
@@ -403,7 +405,7 @@ class HabitatAgentRunner:
 
                     self._on_sim(sim, _respawn)
                 elif sub_idx > 1:
-                    if not self.memory_carryover:
+                    if not eff_memory_carryover:
                         # 冷启动消融臂在跨子任务时同步清空占据图与运动索引，但保留整集级视角入库遥测
                         daemon.reset_world(
                             keep_memory=False,
@@ -412,8 +414,12 @@ class HabitatAgentRunner:
                         )
                         shared_context = None
                         runtime = None
-                    elif self.reset_occupancy_per_subtask:
-                        daemon.reset_world(keep_memory=True, keep_occupancy=False)
+                    elif not eff_occupancy_carryover:
+                        daemon.reset_world(
+                            keep_memory=True,
+                            keep_occupancy=False,
+                            preserve_ingest_telemetry=True,
+                        )
 
                 daemon.set_active_target(subtask.target_category)
                 gt_list = (
@@ -817,8 +823,8 @@ class HabitatAgentRunner:
                 "enable_pixel_goal": self.enable_pixel_goal,
                 "approach_profile": self.approach_profile,
                 "turn_angle_deg": self.turn_angle_deg,
-                "memory_carryover": (False if independent_subtasks else self.memory_carryover),
-                "occupancy_carryover": (False if independent_subtasks else not self.reset_occupancy_per_subtask),
+                "memory_carryover": eff_memory_carryover,
+                "occupancy_carryover": eff_occupancy_carryover,
                 "vision_tools": {
                     "enabled": bool(daemon.vision_client is not None and daemon.vision_ok),
                     "backend": daemon.vision_backend,

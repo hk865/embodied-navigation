@@ -137,6 +137,9 @@ class TreeGraphRetriever:
         *,
         hybrid_store: HybridSceneStore | None = None,
         hybrid_published_ns: int | None = None,
+        skeleton_published_ns: int | None = None,
+        skeleton_pose_revision: int | None = None,
+        skeleton_only: bool = False,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
         non_rigid_local_updates: dict | None = None,
@@ -310,8 +313,14 @@ class TreeGraphRetriever:
         if hybrid_store is not None:
             with hybrid_store._lock:
                 self._sync_hybrid_store(
-                    hybrid_store, obs_by_id=obs_by_id, as_of_ns=as_of_ns,
-                    pose_revision=pose_revision, published_ns=hybrid_published_ns,
+                    hybrid_store,
+                    obs_by_id=obs_by_id,
+                    as_of_ns=as_of_ns,
+                    pose_revision=pose_revision,
+                    published_ns=hybrid_published_ns,
+                    skeleton_published_ns=skeleton_published_ns,
+                    skeleton_pose_revision=skeleton_pose_revision,
+                    skeleton_only=skeleton_only,
                 )
 
         added_apps = self.appearance_index.sync_from_ledger(ledger, as_of_ns=as_of_ns)
@@ -580,7 +589,18 @@ class TreeGraphRetriever:
             self._submap_revs[sid] = max(self._submap_revs.get(sid, -1), pose[0])
         self._last_pose_revision = max(self._last_pose_revision, revision)
 
-    def _sync_hybrid_store(self, hybrid_store: HybridSceneStore, *, obs_by_id, as_of_ns, pose_revision, published_ns):
+    def _sync_hybrid_store(
+        self,
+        hybrid_store: HybridSceneStore,
+        *,
+        obs_by_id,
+        as_of_ns,
+        pose_revision,
+        published_ns,
+        skeleton_published_ns: int | None = None,
+        skeleton_pose_revision: int | None = None,
+        skeleton_only: bool = False,
+    ):
         def evidence(record, sources):
             ids = set(sources) | {record.anchor_observation_id}
             if not sources:
@@ -620,6 +640,9 @@ class TreeGraphRetriever:
             if plane or raw_id.startswith("geom_") or nid in self._ledger_instance_nids:
                 nid = f"geom:{raw_id}"
             geometries[raw_id] = (nid, ts, rev)
+            if skeleton_only:
+                # 仅发布拓扑骨架变更时不改写既有几何节点与体素索引，防止覆写近期已提交的局部修正
+                continue
             anchor = obj.anchor_observation_id
             transform = self._obs_T_submap[anchor]
             center = _transform_point(transform, obj.center_anchor_xyz)
@@ -661,6 +684,15 @@ class TreeGraphRetriever:
             if bound is None:
                 continue
             ts, rev = bound
+            if edge.relation in ("doorway_pass", "stair_link"):
+                if skeleton_published_ns is not None:
+                    ts = max(ts, int(skeleton_published_ns))
+                if skeleton_pose_revision is not None:
+                    rev = max(rev, int(skeleton_pose_revision))
+                if (as_of_ns is not None and ts > as_of_ns) or (
+                    pose_revision is not None and rev > pose_revision
+                ):
+                    continue
             sig = (
                 edge.relation,
                 edge.parent_id,
@@ -671,9 +703,19 @@ class TreeGraphRetriever:
             )
             desired_skel[str(edge.edge_id)] = (edge, source_ids, sig, ts, rev)
 
-        revoke_ns = int(as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
+        revoke_ns = int(
+            skeleton_published_ns
+            if skeleton_published_ns is not None
+            else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
+        )
         revoke_rev = int(
-            pose_revision if pose_revision is not None else max(0, self._last_pose_revision, hybrid_store.pose_revision)
+            skeleton_pose_revision
+            if skeleton_pose_revision is not None
+            else (
+                pose_revision
+                if pose_revision is not None
+                else max(0, self._last_pose_revision, hybrid_store.pose_revision)
+            )
         )
         just_revoked_eids: set[str] = set()
         for old_eid in list(self._active_skeleton_attachments.keys()):

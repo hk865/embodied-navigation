@@ -124,6 +124,13 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         if (not is_explicit_prefix and daemon.vision_client is not None and daemon.vision_has_embed and q)
         else None
     )
+    prefix_kwargs: dict[str, int] = {}
+    if has_as_of:
+        assert as_of_ns is not None
+        prefix_kwargs["as_of_ns"] = as_of_ns
+    if has_rev:
+        assert pose_revision is not None
+        prefix_kwargs["pose_revision"] = pose_revision
     if hasattr(daemon, "query_world_memory"):
         try:
             c2f = daemon.query_world_memory(
@@ -133,8 +140,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                 top_k_objects=5,
                 top_k_keyframes=3,
                 max_l3_images=2,
-                as_of_ns=as_of_ns,
-                pose_revision=pose_revision,
+                **prefix_kwargs,
             )
         except ValueError as exc:
             return ToolResult(call_id=call.call_id, name=call.name, payload={"error": str(exc)}, is_error=True)
@@ -154,15 +160,14 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             top_k_keyframes=3,
             max_l3_images=2,
         )
-    # 若调用方显式指定历史前缀则严格透传至 deferred_scan_keyframes；否则运行实时延迟扫描
+    # 若调用方显式指定历史前缀则严格透传实际参数至 deferred_scan_keyframes；否则运行实时延迟扫描
     if is_explicit_prefix:
         try:
             def_hits, def_rgbs = daemon.deferred_scan_keyframes(
                 q,
                 c2f["top_keyframes"],
                 max_kfs=2,
-                as_of_ns=as_of_ns,
-                pose_revision=pose_revision,
+                **prefix_kwargs,
             )
         except ValueError as exc:
             return ToolResult(call_id=call.call_id, name=call.name, payload={"error": str(exc)}, is_error=True)
@@ -432,14 +437,43 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                         frozen_ok = True
                 except (OSError, ValueError):
                     frozen_ok = False
+            frozen_rgb: np.ndarray | None = None
+            if cur_obs.rgb_ref and Path(cur_obs.rgb_ref).is_file() and hasattr(daemon, "_extract_rgb_uint8"):
+                try:
+                    from PIL import Image
+
+                    with Image.open(cur_obs.rgb_ref) as im:
+                        cand_rgb = daemon._extract_rgb_uint8(np.asarray(im.convert("RGB"), dtype=np.uint8))
+                    if cand_rgb is not None and cand_rgb.shape[:2] == (
+                        int(cur_meta["height"]),
+                        int(cur_meta["width"]),
+                    ):
+                        frozen_rgb = cand_rgb
+                except (OSError, ValueError):
+                    frozen_rgb = None
             if live_rgbd_paired:
-                # 实时 RGB-D 配对且深度相对当前帧变化时写入新来源帧；一致或无变化时使用冻结深度复用旧帧
-                if not frozen_ok or not np.allclose(
-                    np.where(np.isfinite(reuse_frozen_depth), reuse_frozen_depth, 0.0),  # type: ignore[arg-type]
-                    np.where(np.isfinite(depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr), depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr, 0.0),
-                    rtol=0.0,
-                    atol=5e-3,
-                ):
+                assert rgb_live is not None
+                # 实时 RGB-D 配对且 RGB 或深度相对当前帧变化时必须写入新来源帧，防止新语义覆写旧图像帧
+                depth_same = bool(
+                    frozen_ok
+                    and reuse_frozen_depth is not None
+                    and np.allclose(
+                        np.where(np.isfinite(reuse_frozen_depth), reuse_frozen_depth, 0.0),
+                        np.where(
+                            np.isfinite(depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr),
+                            depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr,
+                            0.0,
+                        ),
+                        rtol=0.0,
+                        atol=5e-3,
+                    )
+                )
+                rgb_same = bool(
+                    frozen_rgb is not None
+                    and frozen_rgb.shape == rgb_live.shape
+                    and np.array_equal(frozen_rgb, rgb_live)
+                )
+                if not depth_same or not rgb_same:
                     need_new_frame = True
             elif not frozen_ok:
                 return ToolResult(
