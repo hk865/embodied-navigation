@@ -273,31 +273,36 @@ class SpatioTemporalMemoryGraph:
         )
         return world_xyz, snap
 
+    def _order_key(self, eid: str, key: tuple[int, int]) -> tuple[int, int]:
+        """按边自身声明的排序规则返回比较键：普通边时间优先，显式快照编译边修订优先。"""
+        return (key[1], key[0]) if eid in self._revision_ordered_eids else key
+
     def _edge_at(self, eid, as_of_ns, pose_revision):
         history = self._edge_history[eid]
         def visible(key):
             return ((as_of_ns is None or key[0] <= as_of_ns)
                     and (pose_revision is None or key[1] <= pose_revision))
-        # 普通图边保持 (ts_ns, pose_revision) 时间优先；仅显式骨架快照注册边按 (pose_revision, ts_ns) 选版
-        if eid in self._revision_ordered_eids:
-            keys = sorted(
-                (key for key in history if visible(key)),
-                key=lambda k: (k[1], k[0]),
-                reverse=True,
-            )
-        else:
-            keys = sorted((key for key in history if visible(key)), reverse=True)
+        keys = sorted(
+            (key for key in history if visible(key)),
+            key=lambda k: self._order_key(eid, k),
+            reverse=True,
+        )
         if not keys:
             return None
-        stale = max((key for key in self._revocations.get(eid, ()) if visible(key)),
-                    default=None)
-        current = history[keys[0]]
-        if current is None or (stale is not None and stale >= keys[0]):
+        stale = max(
+            (key for key in self._revocations.get(eid, ()) if visible(key)),
+            key=lambda k: self._order_key(eid, k),
+            default=None,
+        )
+        if current := history[keys[0]]:
+            if stale is not None and self._order_key(eid, stale) >= self._order_key(eid, keys[0]):
+                return None
+        else:
             return None
         # 重复的不可变观测沿用最早未中断的来源凭证。
         for key in keys[1:]:
             old = history[key]
-            if old is None or (stale is not None and stale >= key):
+            if old is None or (stale is not None and self._order_key(eid, stale) >= self._order_key(eid, key)):
                 break
             if (old.src_id != current.src_id or old.dst_id != current.dst_id
                     or old.edge_kind != current.edge_kind or old.weight != current.weight
@@ -450,17 +455,21 @@ class SpatioTemporalMemoryGraph:
         history = self._edge_history.get(eid)
         if not history:
             return
-        latest_key = (
-            max(history, key=lambda k: (k[1], k[0]))
-            if eid in self._revision_ordered_eids
-            else max(history)
-        )
+        latest_key = max(history, key=lambda k: self._order_key(eid, k))
         latest = history[latest_key]
         if latest is None:
             self._edges.pop(eid, None)
             return
-        stale = min((key for key in self._revocations.get(eid, ()) if key >= latest_key),
-                    default=None)
+        latest_ord = self._order_key(eid, latest_key)
+        stale = min(
+            (
+                key
+                for key in self._revocations.get(eid, ())
+                if self._order_key(eid, key) >= latest_ord
+            ),
+            key=lambda k: self._order_key(eid, k),
+            default=None,
+        )
         if stale is None:
             self._edges[eid] = replace(latest)
         else:

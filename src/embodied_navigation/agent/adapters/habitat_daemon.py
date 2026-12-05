@@ -1918,6 +1918,9 @@ class HabitatWorldDaemon:
             valid_until: dict[str, int] = {}
             for eid, e_sig in timeline_sigs[idx].items():
                 for later_idx in range(idx + 1, len(timeline)):
+                    # 仅同修订后继替换/删除构成当前修订的实例截止界；跨修订替换由后继修订写撤销，避免给低修订加全局时间截止
+                    if int(timeline[later_idx][1]) != int(s_rev):
+                        continue
                     if timeline_sigs[later_idx].get(eid) != e_sig:
                         valid_until[eid] = int(timeline[later_idx][0])
                         break

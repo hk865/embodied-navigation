@@ -950,7 +950,7 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                         msg=bad_tag_sum,
                     )
 
-                # 仅删双子任务 front 回执第 2 个 missing_gt 行的 first_stop_status：官方生成、续跑、直接汇总、无计划回放与有计划回放必须全部拦截
+                # 仅删双子任务 front 回执第 2 个 missing_gt 行的 first_stop_status：官方生成、真 ok 缓存命中后单删键续跑、直接汇总、无计划回放与有计划回放必须全部拦截
                 class _MissingFsRunner(_ResumeRunner):
                     def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
                         out = super().run_sequential_episode(subtasks, **_kw)
@@ -975,12 +975,46 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     gen_fs_doc.get("error"),
                     "invalid_skipped_subtask:missing_first_stop_status_on_skipped",
                 )
-                prev_resume_cnt = _ResumeRunner.runs
-                sum_gen_fs_resume = official.run_official_benchmark(
+
+                # 先生成完好 status="ok" 目录，原样续跑验证计数不变，再保持 status="ok" 仅删 first_stop_status 验证续跑重跑并恢复该键
+                ok_fs_dir = root / "ok_resume_fs"
+                official.run_official_benchmark(
                     [ep6],
                     benchmark="objectnav_v2",
                     scene_dataset_config=ep_cfg,
-                    output_dir=gen_fs_dir,
+                    output_dir=ok_fs_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    runner_factory_override=_ResumeRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                prev_resume_cnt = _ResumeRunner.runs
+                sum_ok_fs_hit = official.run_official_benchmark(
+                    [ep6],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=ok_fs_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    resume=True,
+                    runner_factory_override=_ResumeRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                self.assertEqual(_ResumeRunner.runs, prev_resume_cnt)
+                self.assertEqual(sum_ok_fs_hit["episodes_completed_ok"], 1)
+
+                ok_fs_art = next((ok_fs_dir / "episodes").rglob("*.json"))
+                ok_fs_bad = json.loads(ok_fs_art.read_text(encoding="utf-8"))
+                self.assertEqual(ok_fs_bad["status"], "ok")
+                ok_fs_bad["subtasks"][1].pop("first_stop_status", None)
+                ok_fs_art.write_text(json.dumps(ok_fs_bad), encoding="utf-8")
+                sum_ok_fs_rerun = official.run_official_benchmark(
+                    [ep6],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=ok_fs_dir,
                     chat_client=_LocalZeroChat(),
                     memory_backend="tree_graph",
                     ingest_views="front",
@@ -989,7 +1023,9 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     sim_factory_override=lambda _s: (lambda: None),
                 )
                 self.assertEqual(_ResumeRunner.runs, prev_resume_cnt + 1)
-                self.assertEqual(sum_gen_fs_resume["episodes_completed_ok"], 1)
+                self.assertEqual(sum_ok_fs_rerun["episodes_completed_ok"], 1)
+                ok_fs_restored = json.loads(ok_fs_art.read_text(encoding="utf-8"))
+                self.assertEqual(ok_fs_restored["subtasks"][1].get("first_stop_status"), "not_attempted")
                 bad_fs_only = copy.deepcopy(good_rec_doc)
                 bad_fs_only["subtasks"][1].pop("first_stop_status", None)
                 sum_fs_only = official.summarize_official_benchmark_records(
@@ -1060,13 +1096,30 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(rep_planless_shrunk["denominator_reconciliation"]["scenes_crashed"], 0)
                 self.assertEqual(rep_planless_shrunk["splits"]["all"]["overall"]["n_crashed"], 0)
 
-                # 直接汇总遇结构完整但 surround4 实测仅 ["front"] 的 ok 回执时，同步退出完成集；遇带空格大写 " CRASHED " + 无效 GT 行时必计入崩溃分母
-                ok_bad_views = copy.deepcopy(good_rec_doc)
+                # 从整集 SR=1 起步的完好 ok 回执出发：surround4 实测仅 ["front"] 时必须从 1.0 同步跌落至 0.0 并退出完成集
+                full_win_doc = copy.deepcopy(base_doc)
+                full_win_doc["subtasks"] = [copy.deepcopy(base_doc["subtasks"][0])]
+                full_win_doc["subtasks_count"] = 1
+                full_win_doc["episode_all_subtasks_sr_0_25m"] = 1.0
+                full_win_doc["episode_all_subtasks_sr_1_0m"] = 1.0
+                full_win_doc["episode_headline_sr"] = 1.0
+                sum_full_win = official.summarize_official_benchmark_records(
+                    [full_win_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_full_win["episodes_completed_ok"], 1)
+                self.assertEqual(sum_full_win["episode_all_subtasks_sr_1_0m"], 1.0)
+                self.assertEqual(sum_full_win["headline_metrics"]["sr_completed_ok"], 1.0)
+
+                ok_bad_views = copy.deepcopy(full_win_doc)
                 ok_bad_views["ingest_views"] = "surround4"
                 ok_bad_views["observed_ingest_view_names"] = ["front"]
                 if isinstance(ok_bad_views.get("run_config"), dict):
                     rc_bv = dict(ok_bad_views["run_config"])
                     rc_bv["ingest_views"] = "surround4"
+                    rc_bv["subtasks_count"] = 1
+                    rc_bv["subtask_ids"] = [full_win_doc["subtasks"][0]["subtask_id"]]
                     rc_bv.pop("fingerprint_sha256", None)
                     import hashlib as _hashlib2
 
@@ -1084,6 +1137,119 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(sum_bad_views["episode_all_subtasks_sr_1_0m"], 0.0)
                 self.assertEqual(sum_bad_views["headline_metrics"]["n_included_ok"], 0)
                 self.assertEqual(sum_bad_views["dual_radius_summary"]["n_crashed"], 1)
+
+                # 无 manifest 计划且目录采用真实官方布局 episodes/<scene>/ep_6.json（并含 sessions/ 干扰摘要）：
+                # 1) 完好时仅读取 episodes/<scene>/ep_6.json，不重复计入 sessions/
+                # 2) 单点损坏 episodes/<scene>/ep_6.json 必进入 reports_corrupt 且 n_crashed == 0
+                planless_ep_dir = root / "planless_real_episodes"
+                planless_ep_file = planless_ep_dir / "episodes" / "sc6" / "ep_6.json"
+                planless_ep_file.parent.mkdir(parents=True)
+                planless_ep_file.write_text(json.dumps(base_doc), encoding="utf-8")
+                planless_sess_file = planless_ep_dir / "sessions" / "sc6__ep_6__deadbeef" / "habitat_eval_report.json"
+                planless_sess_file.parent.mkdir(parents=True)
+                planless_sess_file.write_text(
+                    json.dumps(
+                        {
+                            "scene_id": str(ep_scene),
+                            "status": "ok",
+                            "runtime": "standalone_embodied_agent_runtime_v1",
+                            "subtasks": copy.deepcopy(base_doc["subtasks"]),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rep_planless_real_ok = replay_run_directory(planless_ep_dir)
+                self.assertEqual(rep_planless_real_ok["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_planless_real_ok["denominator_reconciliation"]["subtasks_read"], 2)
+                self.assertEqual(list(rep_planless_real_ok["per_scene"].keys()), ["episodes/sc6/ep_6.json"])
+
+                bad_planless_ep = copy.deepcopy(base_doc)
+                bad_planless_ep["subtasks"][1].pop("first_stop_status", None)
+                planless_ep_file.write_text(json.dumps(bad_planless_ep), encoding="utf-8")
+                rep_planless_real_bad = replay_run_directory(planless_ep_dir)
+                self.assertIn("episodes/sc6/ep_6.json", rep_planless_real_bad["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_planless_real_bad["denominator_reconciliation"]["scenes_crashed"], 0)
+                self.assertEqual(rep_planless_real_bad["splits"]["all"]["overall"]["n_crashed"], 0)
+
+                # 保留合法执行行仅篡改 official_parity["vp_geo_1_0m"] 为列表，叠加 surround4->["front"] 视角违规：
+                # 直接汇总、有计划回放、无计划真实路径回放均必须判为损坏且 n_crashed == 0；续跑亦必拒绝复用
+                bad_nested_parity = copy.deepcopy(ok_bad_views)
+                bad_nested_parity["subtasks"][0]["official_parity"]["vp_geo_1_0m"] = []
+                sum_nested_bad = official.summarize_official_benchmark_records(
+                    [bad_nested_parity],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_nested_bad["episodes_corrupt"], 1)
+                self.assertEqual(sum_nested_bad["episodes_crashed"], 0)
+                planless_ep_file.write_text(json.dumps(bad_nested_parity), encoding="utf-8")
+                rep_nested_planless = replay_run_directory(planless_ep_dir)
+                self.assertIn("episodes/sc6/ep_6.json", rep_nested_planless["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_nested_planless["splits"]["all"]["overall"]["n_crashed"], 0)
+                bad_nested_two = copy.deepcopy(bad_nested_parity)
+                bad_nested_two["subtasks"] = [
+                    bad_nested_parity["subtasks"][0],
+                    copy.deepcopy(base_doc["subtasks"][1]),
+                ]
+                bad_nested_two["subtasks_count"] = 2
+                if isinstance(bad_nested_two.get("run_config"), dict):
+                    rc_bn2 = dict(bad_nested_two["run_config"])
+                    rc_bn2["subtasks_count"] = 2
+                    rc_bn2["subtask_ids"] = [s["subtask_id"] for s in bad_nested_two["subtasks"]]
+                    rc_bn2.pop("fingerprint_sha256", None)
+                    rc_bn2["fingerprint_sha256"] = _hashlib2.sha256(
+                        json.dumps(rc_bn2, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    bad_nested_two["run_config"] = rc_bn2
+                art6.write_text(json.dumps(bad_nested_two), encoding="utf-8")
+                rep_nested_planned = replay_run_directory(res_dir)
+                self.assertTrue(rep_nested_planned["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_nested_planned["splits"]["all"]["overall"]["n_crashed"], 0)
+                prev_bn_runs = _ResumeRunner.runs
+                official.run_official_benchmark(
+                    [ep6],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=res_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    resume=True,
+                    runner_factory_override=_ResumeRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                self.assertEqual(_ResumeRunner.runs, prev_bn_runs + 1)
+
+                # status=" ERROR " 合法崩溃（timeout 终态、无视角违规）必计入 episodes_crashed=1 且保留原错误原因
+                err_status_doc = copy.deepcopy(full_win_doc)
+                err_status_doc["status"] = " ERROR "
+                err_status_doc["error"] = "TimeoutError: step_budget"
+                err_status_doc["episode_all_subtasks_sr_0_25m"] = 0.0
+                err_status_doc["episode_all_subtasks_sr_1_0m"] = 0.0
+                err_status_doc["episode_headline_sr"] = 0.0
+                err_status_doc["subtasks"][0]["termination_reason"] = "timeout"
+                err_status_doc["subtasks"][0]["sr"] = 0.0
+                err_status_doc["subtasks"][0]["osr"] = 0.0
+                err_status_doc["subtasks"][0]["spl"] = 0.0
+                err_status_doc["subtasks"][0]["first_stop_sr"] = 0.0
+                sum_err_status = official.summarize_official_benchmark_records(
+                    [err_status_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_err_status["episodes_recorded"], 1)
+                self.assertEqual(sum_err_status["episodes_completed_ok"], 0)
+                self.assertEqual(sum_err_status["episodes_crashed"], 1)
+                self.assertEqual(sum_err_status["episodes_corrupt"], 0)
+                self.assertEqual(sum_err_status["headline_metrics"]["n_crashed_subtasks"], 1)
+                planless_ep_file.write_text(json.dumps(err_status_doc), encoding="utf-8")
+                rep_err_status = replay_run_directory(planless_ep_dir)
+                self.assertEqual(rep_err_status["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_err_status["denominator_reconciliation"]["scenes_crashed"], 1)
+                self.assertEqual(
+                    rep_err_status["denominator_reconciliation"]["crashed_scene_details"][0]["error"],
+                    "TimeoutError: step_budget",
+                )
 
                 crashed_inv_gt = copy.deepcopy(good_rec_doc)
                 crashed_inv_gt["status"] = " CRASHED "
@@ -1339,10 +1505,17 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 raw_skip_path = next(raw_skip_dir.rglob("habitat_eval_report.json"))
                 raw_skip_orig = raw_skip_path.read_text(encoding="utf-8")
                 raw_skip_bad = json.loads(raw_skip_orig)
+                raw_skip_bad.pop("executor_mode", None)
                 raw_skip_bad["subtasks"][0].pop("first_stop_status", None)
                 raw_skip_path.write_text(json.dumps(raw_skip_bad), encoding="utf-8")
                 rep_raw_skip_bad = replay_run_directory(raw_skip_dir)
                 self.assertTrue(rep_raw_skip_bad["denominator_reconciliation"]["reports_corrupt"])
+                sum_raw_skip_bad = official.summarize_official_benchmark_records(
+                    [raw_skip_bad],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_raw_skip_bad["episodes_corrupt"], 1)
                 raw_skip_path.write_text(raw_skip_orig, encoding="utf-8")
                 raw_report_path = next(raw_runner_dir.rglob("habitat_eval_report.json"))
                 raw_report_doc = json.loads(raw_report_path.read_text(encoding="utf-8"))

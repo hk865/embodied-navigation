@@ -347,14 +347,89 @@ def validate_official_subtask_spec_consistency(
     if not skipped and not valid_gt_raw:
         return "missing_skipped_reason_for_invalid_gt"
     if not skipped and not allow_crashed_fallback:
-        # 官方 ok 执行行即使无外部计划也必须具备独立结果与类型必需键，防止三键占位行冒充完成子任务
+        # 官方 ok 执行行即使无外部计划也必须具备独立结果与嵌套对账列结构，防止损坏/缺列回执混入崩溃集
         if not isinstance(row.get("stop_called"), bool):
             return "missing_or_invalid_stop_called"
         gt_str = row.get("goal_type")
         if not isinstance(gt_str, str) or not gt_str.strip():
             return "missing_or_invalid_goal_type"
-        if not isinstance(row.get("official_parity"), Mapping) or not isinstance(row.get("headline_metrics"), Mapping):
-            return "missing_or_invalid_parity_maps"
+        parity_maps_err = validate_official_parity_maps(
+            row,
+            require_official_parity=True,
+            require_headline_metrics=True,
+        )
+        if parity_maps_err is not None:
+            return parity_maps_err
+    elif "official_parity" in row or "headline_metrics" in row:
+        parity_maps_err = validate_official_parity_maps(
+            row,
+            require_official_parity="official_parity" in row,
+            require_headline_metrics="headline_metrics" in row,
+        )
+        if parity_maps_err is not None:
+            return parity_maps_err
+    return None
+
+
+_MODERN_RUNNER_REPORT_MARKERS: tuple[str, ...] = (
+    "executor_mode",
+    "runtime",
+    "session_id",
+    "memory_backend",
+    "ingest_views",
+    "surround_mode",
+    "observed_ingest_view_names",
+    "tree_graph_diagnostics",
+    "runtime_metrics",
+    "vision_tools",
+)
+
+
+def is_modern_runner_report_mapping(rep: Mapping[str, Any]) -> bool:
+    """识别现代 ``HabitatAgentRunner`` 报告，不依赖单一 ``executor_mode`` 字段，防删双字段绕过校验。"""
+    return any(k in rep for k in _MODERN_RUNNER_REPORT_MARKERS)
+
+
+def validate_official_parity_maps(
+    row: Mapping[str, Any],
+    *,
+    require_official_parity: bool = True,
+    require_headline_metrics: bool = True,
+) -> str | None:
+    """共用校验子任务 ``official_parity`` 全列及 ``headline_metrics`` 嵌套字典与有限/二值数值类型。"""
+    def _finite_real(val: Any) -> bool:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(val))
+        except OverflowError:
+            return False
+
+    parity_map = row.get("official_parity")
+    if parity_map is not None or require_official_parity:
+        if not isinstance(parity_map, Mapping):
+            return "missing_or_invalid_official_parity"
+        for col_name, _crit, _rad in DEFAULT_PARITY_COLUMNS:
+            col_entry = parity_map.get(col_name)
+            if not isinstance(col_entry, Mapping):
+                return f"missing_or_invalid_parity_column:{col_name}"
+            for metric_k in ("sr", "osr", "spl"):
+                mv = col_entry.get(metric_k)
+                if not _finite_real(mv):
+                    return f"invalid_parity_metric:{col_name}:{metric_k}"
+                if metric_k in ("sr", "osr") and float(mv) not in (0.0, 1.0):
+                    return f"nonbinary_parity_metric:{col_name}:{metric_k}"
+
+    headline_map = row.get("headline_metrics")
+    if headline_map is not None or require_headline_metrics:
+        if not isinstance(headline_map, Mapping):
+            return "missing_or_invalid_headline_metrics"
+        for metric_k in ("sr", "osr", "spl"):
+            mv = headline_map.get(metric_k)
+            if not _finite_real(mv):
+                return f"invalid_headline_metric:{metric_k}"
+            if metric_k in ("sr", "osr") and float(mv) not in (0.0, 1.0):
+                return f"nonbinary_headline_metric:{metric_k}"
     return None
 
 
@@ -814,8 +889,16 @@ def _aggregate_split_bundle(records: Sequence[Mapping[str, Any]]) -> dict[str, A
 
 def _discover_report_files(run_dir: Path) -> list[Path]:
     root = Path(run_dir)
+    episodes_dir = root / "episodes"
+    if episodes_dir.is_dir():
+        # 无 manifest 计划时同样识别正式 episodes/<scene>/<ep>.json 布局，且绝不误读配套 sessions/ 摘要
+        return sorted(p for p in episodes_dir.rglob("*.json") if p.is_file())
     found = sorted(root.glob("**/habitat_eval_report.json"))
-    return [p for p in found if p.is_file()]
+    return [
+        p
+        for p in found
+        if p.is_file() and "sessions" not in p.relative_to(root).parts
+    ]
 
 
 def replay_run_directory(
@@ -882,14 +965,25 @@ def replay_run_directory(
             in_official_plan = has_official_plan_schema and (
                 relative in planned_rel_paths or relative.startswith("episodes/")
             )
-            # 仅未登记在官方计划且不含 run_config/benchmark 的报告才按原始 runner 汇总处理，防止 episode_id="habitat_eval_report" 误绕过官方校验
+            # 仅未登记在官方计划、非 episodes/ 目录且不含 run_config/benchmark 的报告才按原始 runner 汇总处理，防止 episode_id="habitat_eval_report" 误绕过官方校验
             is_raw_runner_report = (not in_official_plan) and (
                 rp.name == "habitat_eval_report.json"
+                and not relative.startswith("episodes/")
                 and "run_config" not in rep
                 and "benchmark" not in rep
             )
+            is_planless_official_ep_file = (
+                not has_plan
+                and relative.startswith("episodes/")
+                and (
+                    rp.name != "habitat_eval_report.json"
+                    or "run_config" in rep
+                    or "executor_mode" in rep
+                )
+            )
             is_official_rep = (not is_raw_runner_report) and bool(
                 in_official_plan
+                or is_planless_official_ep_file
                 or "run_config" in rep
                 or "executor_mode" in rep
                 or has_official_plan_schema
@@ -980,14 +1074,31 @@ def replay_run_directory(
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)
-                elif is_raw_runner_report and "executor_mode" in rep and str(sub.get("skipped_reason") or "").strip():
-                    skip_err = validate_skipped_subtask_fields(
-                        sub,
-                        valid_gt=bool(sub.get("valid_gt", True)),
-                        require_all_keys=True,
-                    )
-                    if skip_err is not None:
-                        raise ValueError(skip_err)
+                elif is_raw_runner_report and is_modern_runner_report_mapping(rep):
+                    nested_err = validate_parity_subtask_nested_types(sub)
+                    if nested_err is not None:
+                        raise ValueError(nested_err)
+                    if "valid_gt" in sub and not isinstance(sub["valid_gt"], bool):
+                        raise ValueError("missing_or_invalid_valid_gt")
+                    sub_vgt = bool(sub.get("valid_gt", True))
+                    if str(sub.get("skipped_reason") or "").strip() or not sub_vgt:
+                        skip_err = validate_skipped_subtask_fields(
+                            sub,
+                            valid_gt=sub_vgt,
+                            require_all_keys=True,
+                        )
+                        if skip_err is not None:
+                            raise ValueError(skip_err)
+                        if not str(sub.get("skipped_reason") or "").strip() and not sub_vgt:
+                            raise ValueError("missing_skipped_reason_for_invalid_gt")
+                    if "official_parity" in sub or "headline_metrics" in sub:
+                        pm_err = validate_official_parity_maps(
+                            sub,
+                            require_official_parity="official_parity" in sub,
+                            require_headline_metrics="headline_metrics" in sub,
+                        )
+                        if pm_err is not None:
+                            raise ValueError(pm_err)
             if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
                 if any(
                     v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
@@ -1243,9 +1354,12 @@ __all__ = [
     "evaluate_subtask_parity",
     "extract_scene_code",
     "format_reconciliation_markdown",
+    "is_modern_runner_report_mapping",
     "is_official_viewpoint_reached",
     "replay_run_directory",
+    "validate_official_parity_maps",
     "validate_official_subtask_spec_consistency",
     "validate_parity_subtask_nested_types",
+    "validate_skipped_subtask_fields",
     "wilson_ci",
 ]

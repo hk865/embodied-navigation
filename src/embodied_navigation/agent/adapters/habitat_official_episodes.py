@@ -41,7 +41,9 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     classify_scene_split,
     evaluate_subtask_parity,
     extract_scene_code,
+    is_modern_runner_report_mapping,
     is_official_viewpoint_reached,
+    validate_official_parity_maps,
     validate_official_subtask_spec_consistency,
     validate_parity_subtask_nested_types,
     validate_skipped_subtask_fields,
@@ -994,29 +996,37 @@ def _build_episode_subtask_specs(
     ]
 
 
-def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _extract_parity_rows(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    effective_status: str | None = None,
+    force_crashed: bool | None = None,
+) -> list[dict[str, Any]]:
     """从全部 episode 记录（含 ``ok`` 与 ``crashed``）抽取带 ``scene_status`` 的统一子任务行，供在线与离线共用聚合器消费。"""
     rows: list[dict[str, Any]] = []
     for rec in records:
-        rec_format = "persisted_receipt" if ("run_config" in rec or "executor_mode" in rec) else "auto"
-        if rec_format == "persisted_receipt":
-            raw_status = rec.get("status")
-            if not isinstance(raw_status, str) or raw_status.strip().lower() not in ("ok", "crashed", "error"):
-                raise ValueError(f"invalid status in persisted official record: {raw_status!r}")
-            rec_status = raw_status.strip().lower()
+        if effective_status is not None and force_crashed is not None:
+            rec_status = str(effective_status).strip().lower() or "ok"
+            parity_bad = bool(force_crashed)
         else:
-            rec_status = str(rec.get("status") or "ok").strip().lower()
-        rec_err = str(rec.get("error") or "")
-        run_cfg = rec.get("run_config")
-        norm_rec_for_parity = {**rec, "status": rec_status} if "status" in rec and rec["status"] is not None else rec
-        parity_err = detect_ingest_parity_violation(
-            norm_rec_for_parity,
-            run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
-            record_format=rec_format,
-        )
-        parity_bad = parity_err is not None
-        if parity_bad:
-            rec_status = "crashed"
+            rec_format = "persisted_receipt" if ("run_config" in rec or "executor_mode" in rec) else "auto"
+            if rec_format == "persisted_receipt":
+                raw_status = rec.get("status")
+                if not isinstance(raw_status, str) or raw_status.strip().lower() not in ("ok", "crashed", "error"):
+                    raise ValueError(f"invalid status in persisted official record: {raw_status!r}")
+                rec_status = raw_status.strip().lower()
+            else:
+                rec_status = str(rec.get("status") or "ok").strip().lower()
+            run_cfg = rec.get("run_config")
+            norm_rec_for_parity = {**rec, "status": rec_status} if "status" in rec and rec["status"] is not None else rec
+            parity_err = detect_ingest_parity_violation(
+                norm_rec_for_parity,
+                run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
+                record_format=rec_format,
+            )
+            parity_bad = parity_err is not None
+            if parity_bad:
+                rec_status = "crashed"
         scene_id = str(rec.get("scene_id") or "")
         ep_id = str(rec.get("episode_id") or "")
         subs = [sub for sub in (rec.get("subtasks") or ()) if isinstance(sub, Mapping)]
@@ -1142,11 +1152,12 @@ def summarize_official_benchmark_records(
             continue
         try:
             has_official_markers = "run_config" in rec or "executor_mode" in rec
+            is_modern_runner = has_official_markers or is_modern_runner_report_mapping(rec)
             if has_official_markers and (
                 "status" not in rec or not isinstance(rec["status"], str) or not rec["status"].strip()
             ):
                 raise ValueError("missing or non-string status in persisted official record")
-            # 统一在入口规范化 status 一次，避免校验接受大写而统计只认小写
+            # 统一在入口规范化 status 一次，并将 error 与 crashed 归入同一崩溃有效状态（保留原错误原因）
             norm_status = ""
             if "status" in rec and rec["status"] is not None:
                 if not isinstance(rec["status"], str) or rec["status"].strip().lower() not in ("ok", "crashed", "error"):
@@ -1171,6 +1182,31 @@ def summarize_official_benchmark_records(
                         )
                         if spec_err is not None:
                             raise ValueError(spec_err)
+                    elif is_modern_runner:
+                        nested_err = validate_parity_subtask_nested_types(sub)
+                        if nested_err is not None:
+                            raise ValueError(nested_err)
+                        if "valid_gt" in sub and not isinstance(sub["valid_gt"], bool):
+                            raise ValueError("missing_or_invalid_valid_gt")
+                        sub_vgt = bool(sub.get("valid_gt", True))
+                        if str(sub.get("skipped_reason") or "").strip() or not sub_vgt:
+                            skip_err = validate_skipped_subtask_fields(
+                                sub,
+                                valid_gt=sub_vgt,
+                                require_all_keys=True,
+                            )
+                            if skip_err is not None:
+                                raise ValueError(skip_err)
+                            if not str(sub.get("skipped_reason") or "").strip() and not sub_vgt:
+                                raise ValueError("missing_skipped_reason_for_invalid_gt")
+                        if "official_parity" in sub or "headline_metrics" in sub:
+                            pm_err = validate_official_parity_maps(
+                                sub,
+                                require_official_parity="official_parity" in sub,
+                                require_headline_metrics="headline_metrics" in sub,
+                            )
+                            if pm_err is not None:
+                                raise ValueError(pm_err)
                     elif str(sub.get("skipped_reason") or "").strip():
                         skip_err = validate_skipped_subtask_fields(
                             sub,
@@ -1179,6 +1215,14 @@ def summarize_official_benchmark_records(
                         )
                         if skip_err is not None:
                             raise ValueError(skip_err)
+                    elif "official_parity" in sub or "headline_metrics" in sub:
+                        pm_err = validate_official_parity_maps(
+                            sub,
+                            require_official_parity="official_parity" in sub,
+                            require_headline_metrics="headline_metrics" in sub,
+                        )
+                        if pm_err is not None:
+                            raise ValueError(pm_err)
             if "subtasks_count" in rec:
                 sc_val = rec["subtasks_count"]
                 if isinstance(sc_val, bool) or not isinstance(sc_val, int) or int(sc_val) < 0:
@@ -1219,8 +1263,8 @@ def summarize_official_benchmark_records(
                 inc_v = rec["incomplete_surround_frames"]
                 if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
                     raise ValueError("invalid incomplete_surround_frames")
-            # 结构校验通过后仅计算一次有效评分状态，确保视角违规整集同步退出完成计数、episode SR 与无效 GT 统计
-            norm_rec = {**rec, "status": norm_status} if norm_status else dict(rec)
+            # 结构校验通过后仅计算一次有效评分状态（error 与 crashed 统一归为 crashed 并保留原错误原因），直接透传展平函数
+            norm_rec = {**rec, "status": (norm_status or "ok")}
             run_cfg_rec = norm_rec.get("run_config")
             rec_fmt = "persisted_receipt" if has_official_markers else "auto"
             parity_err = detect_ingest_parity_violation(
@@ -1228,14 +1272,25 @@ def summarize_official_benchmark_records(
                 run_config=(run_cfg_rec if isinstance(run_cfg_rec, Mapping) else None),
                 record_format=rec_fmt,
             )
-            eff_status = "crashed" if parity_err is not None else norm_status
-            if parity_err is not None:
+            parity_bad = parity_err is not None
+            eff_status = (
+                "crashed"
+                if (parity_bad or norm_status in ("error", "crashed"))
+                else (norm_status or "ok")
+            )
+            if parity_bad:
                 norm_rec["status"] = "crashed"
                 norm_rec["error"] = parity_err
                 norm_rec["episode_all_subtasks_sr_0_25m"] = 0.0
                 norm_rec["episode_all_subtasks_sr_1_0m"] = 0.0
                 norm_rec["episode_headline_sr"] = 0.0
-            ep_rows = _extract_parity_rows([norm_rec])
+            elif eff_status == "crashed":
+                norm_rec["status"] = "crashed"
+            ep_rows = _extract_parity_rows(
+                [norm_rec],
+                effective_status=eff_status,
+                force_crashed=parity_bad,
+            )
             if ep_rows:
                 build_dual_radius_summary(
                     ep_rows,
@@ -2162,24 +2217,17 @@ def _run_official_benchmark_locked(
             return None
         valid_gt_raw = row["valid_gt"]
 
-        parity_map = row.get("official_parity")
-        headline_map = row.get("headline_metrics")
-        if not isinstance(parity_map, Mapping) or not isinstance(headline_map, Mapping):
+        if (
+            validate_official_parity_maps(
+                row,
+                require_official_parity=True,
+                require_headline_metrics=True,
+            )
+            is not None
+        ):
             return None
-        for metric_k in ("sr", "osr", "spl"):
-            if not _is_finite_num(headline_map.get(metric_k)):
-                return None
-        if not _is_binary_metric(headline_map.get("sr")) or not _is_binary_metric(headline_map.get("osr")):
-            return None
-        for col_name, _crit, _rad in DEFAULT_PARITY_COLUMNS:
-            col_entry = parity_map.get(col_name)
-            if not isinstance(col_entry, Mapping):
-                return None
-            for metric_k in ("sr", "osr", "spl"):
-                if not _is_finite_num(col_entry.get(metric_k)):
-                    return None
-            if not _is_binary_metric(col_entry.get("sr")) or not _is_binary_metric(col_entry.get("osr")):
-                return None
+        parity_map = row["official_parity"]
+        headline_map = row["headline_metrics"]
 
         skipped = str(row.get("skipped_reason") or "").strip()
         if not valid_gt_raw or skipped:
