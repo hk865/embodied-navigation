@@ -23,7 +23,7 @@
 | Phase 1–3 集成收口 | 用户 | 仓库 | `88156de` → `9b6dc85` → `2144e5f`；关闭“Phase 3 待合 `main`”与“yaw/IMU 修复待合”旧待办 |
 | SLAM V1/V2/V3/V4 离线演进与 C++ 热路径 | 主控 + Codex | `localization_mapping/backend/` | V2 `D1/D2/D3` 30/30 组离线对照已完成；V4 重力/定向 BA 与 `perf/slam-backend-cpp-icp @ ffd7882` 已形成离线证据；详见 [ROADMAP Phase 4](ROADMAP.md) |
 | 多算法 SLAM 基准学术口径修复 | 主控 + Codex | `experiments/slam-baselines-benchmark/` | `exp/slam-baselines-benchmark @ 2b3718f`：分阶段口径、无姿态真值防护、裁剪/非有限指标与跨序列表述已修复；尚未推送 |
-| Habitat 评测学术协议隔离修复 | 待确认 | Habitat 评测 | `fix/eval-habitat-academic-protocol @ 246b9e2`：历史 profile 优先级、逐集/重放协议与学术声明修复；待联合验收 |
+| Habitat 评测学术协议隔离修复 | 待确认 | Habitat 评测 | `fix/eval-habitat-academic-protocol @ a1f888e`：历史 profile 优先级、逐集/重放协议与学术声明修复；待联合验收 |
 
 ## 活跃分支登记表
 
@@ -36,11 +36,11 @@
 | `exp/slam-baselines-benchmark` | 待确认 | `2b3718f` | `2144e5f` | 6 / 0 | 多算法基准、历史指标与学术评测规范 | 本地修复头；远端仍为 `7c331ad` | 核对未推送提交、冻结输入/报告；Online/Final 分表、外参与停靠边界复核 |
 | `exp/slam-dynamic-and-generalize` | 待确认 | `5555d55` | `2144e5f` | 93 / 0 | 动态 SLAM 与泛化 | 已有离线动态序列与三层静态增强结果 | 同序列静态/动态消融、误擦/漏检/耗时；Isaac 在线闭环与回归 |
 | `exp/proprio-joint-ekf-tight-coupling` | 待确认 | `b494469` | `2144e5f` | 100 / 0 | 本体 6D/9D/12D-OU 联合 EKF | 已有审计修复与训练/仿真轨迹证据 | 冻结松耦合对照与协方差口径；接入 FAST-LIVO2/B6 在线链路并验收 |
-| `feat/b1-b3-b4-memory-integration` | 待确认 | `e868a09` | `2144e5f` | 147 / 0 | B1+B3+B4 Agent/记忆联合验收 | 本地领先远端 2（远端 `e9ac5df`）；不含 B2/B5/B7/B8 全部能力 | 复核本地两提交；合并 `fix/eval-habitat-academic-protocol @ 246b9e2` 的协议修复；因果前缀、遮挡、检索消融与在线配对闭环 |
-| `feat/4d-memory-and-embodied-loop` | 待确认 | `7941d3c` | `2144e5f` | 156 / 0 | 4D 记忆与具身闭环 | 已有 smoke；与记忆集成是内容同步而非分支祖先 | 真实动态行人/目标搬移 Isaac 物理闭环；核对与 B1/B3/B4 的接口、可见性和评分口径 |
+| `feat/b1-b3-b4-memory-integration` | 待确认 | `e868a09` | `2144e5f` | 147 / 0 | B1+B3+B4 Agent/记忆联合验收 | 本地领先远端 2（远端 `e9ac5df`）；不含 B2/B5/B7/B8 全部能力 | 复核本地两提交；合并 `fix/eval-habitat-academic-protocol @ a1f888e` 的协议修复；因果前缀、遮挡、检索消融与在线配对闭环 |
+| `feat/4d-memory-and-embodied-loop` | 待确认 | `d334324` | `2144e5f` | 157 / 0 | 4D 记忆与具身闭环 | 已有 smoke；与记忆集成是内容同步而非分支祖先 | 真实动态行人/目标搬移 Isaac 物理闭环；核对与 B1/B3/B4 的接口、可见性和评分口径 |
 | `exp/recon-3d-mesh-assets` | 待确认 | `4febc3d` | `2144e5f` | 112 / 0 | 离线重建与资产导出 | B3 真后代；部分生成能力仍为计划/降级实现 | 固定输入前缀与资产来源；几何/材质指标、Isaac 导入验证；保持离线旁路 |
 | `backup/b1-b3-b4-overaudited-20261205` | 待确认 | `36b83ef` | `2144e5f` | 161 / 0 | 回滚前未决 WIP 快照 | 与记忆集成分叉；`#218`、`1126/1127`、`crashed_inv_gt` 未决 | **禁止直接合并或清理**；7 天 TTL 内逐项回收，到期择优摘取或转 tag 并登记延期 |
-| `fix/eval-habitat-academic-protocol`（短期） | 待确认 | `246b9e2` | `2144e5f` | 150 / 0 | Habitat 学术评测协议隔离修复 | 本地短期修复头 | 与记忆集成联合复核后合入目标验收分支；不单独冒充功能主线 |
+| `fix/eval-habitat-academic-protocol`（短期） | 待确认 | `a1f888e` | `2144e5f` | 151 / 0 | Habitat 学术评测协议隔离修复 | 本地短期修复头 | 与记忆集成联合复核后合入目标验收分支；不单独冒充功能主线 |
 | `docs/repo-governance-and-roadmap`（短期） | DSH（本单） | `2144e5f`（分叉基线） | `2144e5f` | 0 / 0 | 纯治理文档更新 | 从固定 `main` 切出；本单提交后的头以 `git rev-parse --short HEAD` 为准 | 五份文档事实/SHA/链接/路径校验与 `compileall`；提交后由用户审阅，不合入 Phase 5 功能代码 |
 
 **备份 TTL 登记**：`backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成在 `5fc48a7` 分叉（backup 独有 17、integration 独有 3），owner 待确认，恢复用途为 `#218` 未提交修复回滚点，登记日 2026-12-05，到期日 **2026-12-12**。到期仍有唯一材料时，须先转附注 tag 或登记延期原因与新日期，再由用户决定清理；本单不删除该分支。
@@ -53,8 +53,8 @@
 | `[ ]` | 审阅并发布多算法 SLAM 基准本地修复 | 用户 + Codex | `exp/slam-baselines-benchmark @ 2b3718f` | 核对相对远端 `7c331ad` 的 4 个修复提交；复现报告；Online/Final 分表；用户决定推送/合并 |
 | `[ ]` | 动态 SLAM 同条件消融与在线验收 | 主控 + Codex | `exp/slam-dynamic-and-generalize @ 5555d55` | 固定序列、外参、前端与时间轴；报告动态收益、误擦/漏检、耗时和 Online/Final；补齐 Isaac 在线闭环 |
 | `[ ]` | 本体 EKF 在线接线与公平对照 | 主控 + Codex | `exp/proprio-joint-ekf-tight-coupling @ b494469` | 冻结 6D/9D/12D-OU 与松耦合对照；报告轨迹、盲区、协方差和延迟；确认目标消费者 |
-| `[ ]` | 记忆联合验收：协议修复、本地两提交与在线配对闭环 | 主控 + Codex | `feat/b1-b3-b4-memory-integration @ e868a09` + `fix/eval-habitat-academic-protocol @ 246b9e2` | 复核 `2cc0a5b`、`e868a09`；因果前缀、离线遮挡、树图检索消融、同条件在线 SR/SPL；冻结异常分母 |
-| `[ ]` | 4D 闭环真实动态场景联机验收 | 主控 | `feat/4d-memory-and-embodied-loop @ 7941d3c` | 行人穿越、取消/恢复、目标搬移与停前门；与记忆集成接口/评分对账；Isaac 物理闭环收据 |
+| `[ ]` | 记忆联合验收：协议修复、本地两提交与在线配对闭环 | 主控 + Codex | `feat/b1-b3-b4-memory-integration @ e868a09` + `fix/eval-habitat-academic-protocol @ a1f888e` | 复核 `2cc0a5b`、`e868a09`；因果前缀、离线遮挡、树图检索消融、同条件在线 SR/SPL；冻结异常分母 |
+| `[ ]` | 4D 闭环真实动态场景联机验收 | 主控 | `feat/4d-memory-and-embodied-loop @ d334324` | 行人穿越、取消/恢复、目标搬移与停前门；与记忆集成接口/评分对账；Isaac 物理闭环收据 |
 | `[ ]` | 离线重建资产质量与导入验收 | 主控 + DSH | `exp/recon-3d-mesh-assets @ 4febc3d` | 输入前缀、资产来源、Chamfer/watertight IoU、材质与 Isaac 导入；区分实测与计划项 |
 | `[~]` | 未决记忆备份回收 | 待确认 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 2026-12-12 前列出 `#218` 反例、回收去向与 `crashed_inv_gt` 决定；转 tag/延期或经用户批准清理 |
 | `[ ]` | 按三档台账迁移历史分支 | 用户 | 历史分支与 tag | 先文档/tag、后删 ref；活头祖先延后；核对工作树、未提交状态、下游依赖与恢复材料；本单不执行删除 |

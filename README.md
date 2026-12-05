@@ -183,7 +183,7 @@ python3 docker/build_native.py --execute
 | `exp/slam-dynamic-and-generalize @ 5555d55` | 动态 SLAM 与泛化 |
 | `exp/proprio-joint-ekf-tight-coupling @ b494469` | 本体联合 EKF |
 | `feat/b1-b3-b4-memory-integration @ e868a09` | Agent + 混合记忆 + 树图检索联合验收 |
-| `feat/4d-memory-and-embodied-loop @ 7941d3c` | 4D 记忆与具身闭环 |
+| `feat/4d-memory-and-embodied-loop @ d334324` | 4D 记忆与具身闭环 |
 | `exp/recon-3d-mesh-assets @ 4febc3d` | 离线重建与资产导出 |
 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL，禁止直接合并或清理 |
 

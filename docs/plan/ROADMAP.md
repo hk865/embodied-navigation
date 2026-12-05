@@ -69,8 +69,8 @@ Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研
 | --- | --- | --- |
 | 动态 SLAM | `exp/slam-dynamic-and-generalize @ 5555d55`：逐点动态过滤、IMM、半静态驱逐、静态星座/表面回环；已有离线动态序列结果 | 固定序列与外参，做同前端静态/动态消融，报告 Online/Final、误擦/漏检与耗时；再安排 Isaac 在线闭环 |
 | 本体 EKF | `exp/proprio-joint-ekf-tight-coupling @ b494469`：6D/9D/12D-OU 联合 EKF 与审计修复，已有训练/仿真轨迹证据 | 与 FAST-LIVO2/B6 在线接线，冻结松耦合对照、盲区与协方差口径，验收后再决定集成范围 |
-| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ e868a09` 包含 B1/B3/B4；本地领先远端 2；`fix/eval-habitat-academic-protocol @ 246b9e2` 隔离修复评测协议 | 先复核本地两笔未推送提交与 Habitat 协议，再做因果前缀、遮挡、检索消融和同条件在线配对闭环 |
-| 4D 闭环 | `feat/4d-memory-and-embodied-loop @ 7941d3c`：4D 桥、回环净空门、停前校验与具身循环，已有 smoke 证据 | 真实动态行人/目标搬移的 Isaac 联机物理闭环，并与记忆集成核对接口和评分口径 |
+| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ e868a09` 包含 B1/B3/B4；本地领先远端 2；`fix/eval-habitat-academic-protocol @ a1f888e` 隔离修复评测协议 | 先复核本地两笔未推送提交与 Habitat 协议，再做因果前缀、遮挡、检索消融和同条件在线配对闭环 |
+| 4D 闭环 | `feat/4d-memory-and-embodied-loop @ d334324`：4D 桥、回环净空门、停前校验与具身循环，已有 smoke 证据 | 真实动态行人/目标搬移的 Isaac 联机物理闭环，并与记忆集成核对接口和评分口径 |
 | 离线重建 | `exp/recon-3d-mesh-assets @ 4febc3d`：离线网格、Hunyuan3D 补全、7-DoF 对齐与资产导出；部分能力仍为计划/降级实现 | 固定输入前缀与资产来源，完成几何/材质指标和 Isaac 导入验证；保持离线旁路，不干扰在线帧率 |
 | 未决备份 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成分叉，含 `#218` WIP、`1126/1127` 与 `crashed_inv_gt` 未决冲突 | 7 天 TTL 内逐项回收反例；禁止直接合并、禁止把测试数更多当作验收依据 |
 
@@ -102,11 +102,11 @@ Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研
 | `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 0 | 动态 SLAM 平行活线 |
 | `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 0 | 本体联合 EKF 平行活线 |
 | `feat/b1-b3-b4-memory-integration` | `e868a09` | 147 / 0 | 记忆联合验收；远端 `e9ac5df`，本地领先 2 |
-| `feat/4d-memory-and-embodied-loop` | `7941d3c` | 156 / 0 | 4D 闭环合龙头 |
+| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 0 | 4D 闭环合龙头 |
 | `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 0 | 离线重建活线 |
 | `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 0 | 未决本地备份，7 天 TTL |
 
-短期隔离/文档分支：`fix/eval-habitat-academic-protocol @ 246b9e2`（+150/-0）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
+短期隔离/文档分支：`fix/eval-habitat-academic-protocol @ a1f888e`（+151/-0）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
 
 ## 4. 数据卷与产物约定
 

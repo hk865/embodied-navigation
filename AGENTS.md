@@ -116,11 +116,11 @@
 | `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 0 | 动态 SLAM 与跨场景泛化 |
 | `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 0 | 本体 6D/9D/12D-OU 联合 EKF |
 | `feat/b1-b3-b4-memory-integration` | `e868a09` | 147 / 0 | Agent、混合存储与树图检索联合验收入口；本地领先远端 2 |
-| `feat/4d-memory-and-embodied-loop` | `7941d3c` | 156 / 0 | 4D 记忆与具身闭环 |
+| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 0 | 4D 记忆与具身闭环 |
 | `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 0 | 离线重建与资产导出 |
 | `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 0 | 未决 WIP 备份；7 天 TTL，禁止直接合并或清理 |
 
-短期分支：`fix/eval-habitat-academic-protocol @ 246b9e2`（相对 `main` +150/-0，Habitat 学术评测协议隔离修复）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出，仅更新治理文档）。历史分支不在这里长期展开，统一收拢到 [TASKS.md](docs/plan/TASKS.md) 的三档归档索引。
+短期分支：`fix/eval-habitat-academic-protocol @ a1f888e`（相对 `main` +151/-0，Habitat 学术评测协议隔离修复）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出，仅更新治理文档）。历史分支不在这里长期展开，统一收拢到 [TASKS.md](docs/plan/TASKS.md) 的三档归档索引。
 
 旧回环比较的设计见数据卷 `runs/20261117-loop-comparison/20261117T134243Z/REPORT.zh-CN.md`，同输入、同时间轴与同对齐结果见 `runs/20261119-hba-project-comparison/`。出现回归、证据不足或用户搁置时保留结论并停止推广；官方 `hku-mars/HBA` 是外部离线基线。
 
