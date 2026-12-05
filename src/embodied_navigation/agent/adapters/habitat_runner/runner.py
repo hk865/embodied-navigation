@@ -813,6 +813,9 @@ class HabitatAgentRunner:
                 "tree_graph_diagnostics": {
                     "queries": daemon.total_tree_queries,
                     "fallbacks": daemon.total_tree_fallbacks,
+                    "candidate_queries": int(
+                        getattr(daemon, "total_tree_candidate_queries", 0)
+                    ),
                     "appearance_recompute_count": (
                         daemon.tree_retriever.appearance_index.recompute_count
                         if daemon.tree_retriever is not None

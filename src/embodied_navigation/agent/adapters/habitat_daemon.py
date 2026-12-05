@@ -205,6 +205,9 @@ class HabitatWorldDaemon:
         self.total_vlm_region_summaries = 0
         self.total_tree_queries = 0
         self.total_tree_fallbacks = 0
+        self.total_tree_candidate_queries = 0
+        # 目标文本向量只与查询文本有关、与场景无关，按归一化标签缓存以避免每步重复请求嵌入服务
+        self._target_text_emb_cache: dict[str, list[float] | None] = {}
         self._file_seq = 0
         self._vis_seq = 0
         self._map_seq = 0
@@ -302,6 +305,7 @@ class HabitatWorldDaemon:
                 self.incomplete_surround_frames = 0
             self.total_tree_queries = 0
             self.total_tree_fallbacks = 0
+            self.total_tree_candidate_queries = 0
             self.keyframe_depth_paths.clear()
             self.texture_selector = TextureKeyframeSelector()
             self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
@@ -1270,19 +1274,159 @@ class HabitatWorldDaemon:
             "missing_views": missing_views,
         }
 
+    def _target_text_embedding(self, target_label: str) -> list[float] | None:
+        """按归一化目标标签缓存视觉服务的文本向量，避免每步候选生成重复请求嵌入服务。"""
+        key = " ".join(str(target_label or "").strip().lower().split())
+        if not key:
+            return None
+        if key in self._target_text_emb_cache:
+            return self._target_text_emb_cache[key]
+        vec: list[float] | None = None
+        if self.vision_client is not None and self.vision_ok:
+            embed_fn = getattr(self.vision_client, "embed_text", None)
+            if embed_fn is not None:
+                raw = embed_fn(key)
+                if raw is not None:
+                    vec = [float(v) for v in raw]
+        self._target_text_emb_cache[key] = vec
+        return vec
+
+    def _tree_graph_goal_candidates(
+        self, target_label: str, robot_mem: Sequence[float]
+    ) -> list[dict[str, Any]]:
+        """把 B3+B4 树图检索命中投影为与 legacy memory_goal_candidates 同构的 M* 候选。"""
+        res = self.query_world_memory(
+            target_label,
+            robot_xyz=robot_mem,
+            query_embedding=self._target_text_embedding(target_label),
+            top_k_objects=5,
+            top_k_keyframes=3,
+            max_l3_images=0,
+        )
+        self.total_tree_candidate_queries += 1
+        pos = np.asarray(robot_mem, dtype=np.float64).reshape(3)
+        standoff_m = min(1.0, self.stop_radius_m * 0.5)
+        max_candidates = 3
+        out: list[dict[str, Any]] = []
+        for row in res.get("top_objects", ()):
+            if len(out) >= max_candidates:
+                break
+            oid = str(row.get("object_id") or "").strip()
+            if not oid:
+                continue
+            node = self.memory.graph.objects.get(oid)
+            meta = self.memory._object_meta.get(oid)
+            if meta is not None and (
+                meta.stale
+                or (node is not None and self.memory._is_object_refuted_for_query(node, meta, target_label))
+            ):
+                continue
+            world_xyz = row.get("world_xyz")
+            if world_xyz is None and node is not None:
+                world_xyz = list(node.world_center_xyz)
+            if world_xyz is None or len(world_xyz) < 3:
+                continue
+            obj_xyz = np.asarray(world_xyz[:3], dtype=np.float64)
+            delta = pos - obj_xyz
+            xy_norm = math.hypot(float(delta[0]), float(delta[1]))
+            if xy_norm > max(0.25, standoff_m):
+                goal_x = float(obj_xyz[0] + delta[0] / xy_norm * standoff_m)
+                goal_y = float(obj_xyz[1] + delta[1] / xy_norm * standoff_m)
+            else:
+                goal_x, goal_y = float(pos[0]), float(pos[1])
+            goal_z = (
+                self.memory._support_z_for_object(node)
+                if node is not None
+                else float(obj_xyz[2])
+            )
+            out.append(
+                {
+                    "kind": "memory_target",
+                    "object_id": oid,
+                    "label": (
+                        node.label if node is not None else str(row.get("label") or target_label)
+                    ),
+                    "description": str(meta.description if meta is not None else "")[:80],
+                    "spatial_context": str(meta.spatial_context if meta is not None else "")[:60],
+                    "observation_count": int(meta.observation_count if meta is not None else 1),
+                    "room_id": (node.room_id if node is not None else None),
+                    "keyframe_id": (
+                        node.anchor_keyframe_id
+                        if node is not None
+                        else row.get("keyframe_id")
+                    ),
+                    "xy": [round(goal_x, 2), round(goal_y, 2)],
+                    "z": round(goal_z, 3),
+                    "object_xyz": [round(float(v), 3) for v in obj_xyz],
+                    "dist_m": round(float(np.linalg.norm(obj_xyz - pos)), 2),
+                    "clearance_m": None,
+                    "clearance_known": False,
+                    "turn_safe": None,
+                }
+            )
+        if len(out) < max_candidates:
+            seen_kf = {str(c.get("keyframe_id") or "") for c in out}
+            for kf in res.get("top_keyframes", ()):
+                if len(out) >= max_candidates:
+                    break
+                kf_id = str(kf.get("keyframe_id") or "").strip()
+                if not kf_id or kf_id in seen_kf:
+                    continue
+                if float(kf.get("coarse_score", 0.0) or 0.0) <= 0.0:
+                    continue
+                kf_pose = self.memory.graph.keyframe_poses.get(kf_id)
+                if kf_pose is None:
+                    continue
+                pose_xyz = np.asarray(kf_pose[:3, 3], dtype=np.float64)
+                if not np.all(np.isfinite(pose_xyz)):
+                    continue
+                seen_kf.add(kf_id)
+                out.append(
+                    {
+                        "kind": "memory_target",
+                        "object_id": f"kf:{kf_id}",
+                        "label": target_label,
+                        "description": "",
+                        "spatial_context": "",
+                        "observation_count": 1,
+                        "room_id": None,
+                        "keyframe_id": kf_id,
+                        "xy": [round(float(pose_xyz[0]), 2), round(float(pose_xyz[1]), 2)],
+                        "z": round(float(pose_xyz[2]), 3),
+                        "object_xyz": [round(float(v), 3) for v in pose_xyz],
+                        "dist_m": round(float(np.linalg.norm(pose_xyz - pos)), 2),
+                        "clearance_m": None,
+                        "clearance_known": False,
+                        "turn_safe": None,
+                    }
+                )
+        for idx, cand in enumerate(out, start=1):
+            cand["id"] = f"M{idx}"
+        return out
+
     def current_candidates(self, target_label: str) -> list[dict[str, Any]]:
+        """生成本轮供 VLM 选择的前沿/楼梯/记忆目标候选；tree_graph 臂的记忆候选自动走 B3+B4 检索。"""
         robot_mem, _, _ = self.agent_pose()
         f_cands = self.occ_grid.extract_frontiers(robot_mem, max_candidates=6)
         s_cands = self.occ_grid.extract_stair_portals(robot_mem, max_portals=3)
-        m_cands = (
-            self.memory.memory_goal_candidates(
-                robot_mem,
-                target_label=target_label,
-                standoff_m=min(1.0, self.stop_radius_m * 0.5),
+        if (
+            self.memory_backend == "tree_graph"
+            and target_label
+            and self.tree_retriever is not None
+            and self.causal_ledger._observations
+        ):
+            m_cands = self._tree_graph_goal_candidates(target_label, robot_mem)
+        else:
+            # legacy 臂与 tree_graph 尚无观测时完全沿用旧的扁平记忆候选路径
+            m_cands = (
+                self.memory.memory_goal_candidates(
+                    robot_mem,
+                    target_label=target_label,
+                    standoff_m=min(1.0, self.stop_radius_m * 0.5),
+                )
+                if target_label
+                else []
             )
-            if target_label
-            else []
-        )
         allowed, _blocked = self.memory.filter_candidates(
             [*m_cands, *s_cands, *f_cands], default_z=robot_mem[2]
         )
