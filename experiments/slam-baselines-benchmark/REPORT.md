@@ -130,7 +130,7 @@
 
 ### 5.1 室内与跨两层核心演进（`D1 / D2 / D3 / D4_twofloor` 与 `343.7 m` 实机长轨）
 
-> **跨序列口径**：`D4_twofloor` V4 锚点与 `Isaac_TwoFloor_Explore` **非同一输入序列**，且分属 Global Final 与 Causal Online；本节仅作历史参考，不作跨序列直接优劣排序。
+> **跨序列口径**：`D4_twofloor` V4 锚点与 `Isaac_TwoFloor_Explore` **非同一输入序列**，其中 `D4_twofloor` 分别列示了 Causal Online 与 Global Final 两阶段指标；本节仅作历史参考，不作跨序列直接优劣排序。
 
 | 阶段 / 分支（关键提交） | 核心机制与里程碑突破 | `D1` (219 KF) Final / UME | `D2` (1,567 KF) Final / UME | `D3` (876 KF) Final / UME | `D4_twofloor` (1,916 KF, 284 m) Online / Final / UME |
 |---|---|---:|---:|---:|---:|
@@ -140,7 +140,7 @@
 | **V4a+V4b 重力校准与定向 Planar BA** (`exp/slam-v4-gravity-calibration @ e459e67`, `exp/slam-v4-oriented-planar-ba @ 6da00f3`) | 首帧 `kf_0` 重力校准 + 有向法向聚类（杜绝薄楼板压扁）+ Matrix-Free PCG（`D4` BA `1313.9s→1.82s`） | **33.7 / 20.8** (`Online 44.1`) | 83.7 / **25.7** (`Online 135.5`) | **36.4 / 13.5** (`Online 75.4`) | **46.0 / 17.0 / 13.4** (`fine`, Tilt `0.15°`, `105–115 ms/step`) |
 
 - **超长轨实机带噪 IMU 统一目标函数验证**（`exp/live-v4-ba-sliding-window @ aada1f1`，`343.72 m / 2,460 KF` 两层架构）：修复“纯 PGO 与联合 Planar BA 乒乓拉扯”并统一 $E_{\text{PGO+BA}}$ 后，Online Umeyama ATE 从 `85.6 mm` 降至 **`26.8 mm`（↓68.7%）**，Final Umeyama ATE 达 **`20.2 mm`**（Init-SE3 `66.2 mm`），历史累计抖动从 `13.67 m` 压至 `1.52 m`（↓88.9%）。
-- **与第 4.1 节 `dynanav_backend_online` 差异说明**：`Isaac_TwoFloor_Explore` 中录到的 `87.2 mm` 源自 Stage 1 `stabilized` 在线底座（尚未接线 V4 定向 Planar BA）；`D4_twofloor` 离线回放上 V4 达到 **Online `46.0 mm` / Umeyama `13.4–13.9 mm`**。两者输入序列与输出阶段均不同，后者为 Global Final、前者为 Causal Online，仅作历史参考，不作跨序列直接优劣排序。
+- **与第 4.1 节 `dynanav_backend_online` 差异说明**：`Isaac_TwoFloor_Explore` 中录到的 `87.2 mm` 源自 Stage 1 `stabilized` 在线底座（尚未接线 V4 定向 Planar BA）；`D4_twofloor` 离线回放上 V4 分别达到 **Causal Online `46.0 mm`** 与 **Global Final Init-SE3 `17.0 mm` / Umeyama `13.4–13.9 mm`**。两者输入序列不同，且两阶段口径不同，仅作历史参考，不作跨序列直接优劣排序。
 
 ### 5.2 真实室外起伏与动态场景泛化演进（V4 室外分流 & B6 动态 3 层）
 
