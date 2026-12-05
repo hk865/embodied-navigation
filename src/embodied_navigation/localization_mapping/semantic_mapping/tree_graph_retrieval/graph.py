@@ -277,7 +277,12 @@ class SpatioTemporalMemoryGraph:
         def visible(key):
             return ((as_of_ns is None or key[0] <= as_of_ns)
                     and (pose_revision is None or key[1] <= pose_revision))
-        keys = sorted((key for key in history if visible(key)), reverse=True)
+        # 按 (pose_revision, learned_ns) 降序选取最新版本，防止低修订历史墓碑遮蔽已发布的高修订边版本
+        keys = sorted(
+            (key for key in history if visible(key)),
+            key=lambda k: (k[1], k[0]),
+            reverse=True,
+        )
         if not keys:
             return None
         stale = max((key for key in self._revocations.get(eid, ()) if visible(key)),
@@ -439,7 +444,7 @@ class SpatioTemporalMemoryGraph:
         history = self._edge_history.get(eid)
         if not history:
             return
-        latest_key = max(history)
+        latest_key = max(history, key=lambda k: (k[1], k[0]))
         latest = history[latest_key]
         if latest is None:
             self._edges.pop(eid, None)

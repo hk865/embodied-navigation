@@ -44,6 +44,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     is_official_viewpoint_reached,
     validate_official_subtask_spec_consistency,
     validate_parity_subtask_nested_types,
+    validate_skipped_subtask_fields,
     wilson_ci,
 )
 from embodied_navigation.common.runtime_io import atomic_write_json
@@ -1002,13 +1003,14 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
             raw_status = rec.get("status")
             if not isinstance(raw_status, str) or raw_status.strip().lower() not in ("ok", "crashed", "error"):
                 raise ValueError(f"invalid status in persisted official record: {raw_status!r}")
-            rec_status = raw_status.strip()
+            rec_status = raw_status.strip().lower()
         else:
-            rec_status = str(rec.get("status") or "ok")
+            rec_status = str(rec.get("status") or "ok").strip().lower()
         rec_err = str(rec.get("error") or "")
         run_cfg = rec.get("run_config")
+        norm_rec_for_parity = {**rec, "status": rec_status} if "status" in rec and rec["status"] is not None else rec
         parity_err = detect_ingest_parity_violation(
-            rec,
+            norm_rec_for_parity,
             run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
             record_format=rec_format,
         )
@@ -1154,8 +1156,29 @@ def summarize_official_benchmark_records(
             if "subtasks" in rec:
                 if not isinstance(raw_subs, (list, tuple)) or any(not isinstance(sub, Mapping) for sub in raw_subs):
                     raise ValueError("subtasks must be a sequence of mappings")
+                if norm_status == "ok" and len(raw_subs) == 0:
+                    raise ValueError("empty subtasks in ok episode record")
             elif norm_status == "ok":
                 raise ValueError("missing subtasks in ok episode record")
+            if raw_subs is not None:
+                allow_crashed_sub = norm_status in ("error", "crashed")
+                for sub in raw_subs:
+                    if has_official_markers:
+                        spec_err = validate_official_subtask_spec_consistency(
+                            sub,
+                            require_spec_keys=False,
+                            allow_crashed_fallback=allow_crashed_sub,
+                        )
+                        if spec_err is not None:
+                            raise ValueError(spec_err)
+                    elif str(sub.get("skipped_reason") or "").strip():
+                        skip_err = validate_skipped_subtask_fields(
+                            sub,
+                            valid_gt=bool(sub.get("valid_gt", True)),
+                            require_all_keys=not allow_crashed_sub,
+                        )
+                        if skip_err is not None:
+                            raise ValueError(skip_err)
             if "subtasks_count" in rec:
                 sc_val = rec["subtasks_count"]
                 if isinstance(sc_val, bool) or not isinstance(sc_val, int) or int(sc_val) < 0:
@@ -1196,7 +1219,8 @@ def summarize_official_benchmark_records(
                 inc_v = rec["incomplete_surround_frames"]
                 if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
                     raise ValueError("invalid incomplete_surround_frames")
-            ep_rows = _extract_parity_rows([rec])
+            norm_rec = {**rec, "status": norm_status} if norm_status else rec
+            ep_rows = _extract_parity_rows([norm_rec])
             if ep_rows:
                 build_dual_radius_summary(
                     ep_rows,
@@ -1440,6 +1464,19 @@ def _enrich_episode_record(
         sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
+    skipped_err: str | None = None
+    for sub_d in enriched_subs:
+        if str(sub_d.get("skipped_reason") or "").strip() or sub_d.get("valid_gt") is False:
+            skipped_err = validate_skipped_subtask_fields(
+                sub_d,
+                valid_gt=bool(sub_d.get("valid_gt", True)),
+                require_all_keys=True,
+            )
+            if skipped_err is None and not str(sub_d.get("skipped_reason") or "").strip() and sub_d.get("valid_gt") is False:
+                skipped_err = "missing_skipped_reason_for_invalid_gt"
+            if skipped_err is not None:
+                break
+
     # 严格先行使用原始未清洗字段做整集一致性校验（共用 detect_ingest_parity_violation，与续跑/离线口径 1:1）
     raw_obs_views = rep.get("observed_ingest_view_names")
     raw_miss_views = rep.get("missing_ingest_view_names")
@@ -1449,12 +1486,20 @@ def _enrich_episode_record(
         run_config=run_config,
         record_format="runner_summary",
     )
-    ok_parity = parity_violation_err is None
-    parity_reason = (
-        parity_violation_err.split(":", 1)[1]
-        if (parity_violation_err and ":" in parity_violation_err)
-        else (parity_violation_err or "ok")
-    )
+    ok_parity = (parity_violation_err is None) and (skipped_err is None)
+    if parity_violation_err is not None:
+        parity_reason = (
+            parity_violation_err.split(":", 1)[1]
+            if ":" in parity_violation_err
+            else parity_violation_err
+        )
+        violation_prefix = "ingest_parity_violation"
+    elif skipped_err is not None:
+        parity_reason = skipped_err
+        violation_prefix = "invalid_skipped_subtask"
+    else:
+        parity_reason = "ok"
+        violation_prefix = "ingest_parity_violation"
 
     safe_obs_views = (
         sorted(str(v) for v in raw_obs_views)
@@ -1474,7 +1519,7 @@ def _enrich_episode_record(
 
     if not aligned:
         err_msg = (
-            f"ingest_parity_violation:{parity_reason}"
+            f"{violation_prefix}:{parity_reason}"
             if not ok_parity
             else f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
         )
@@ -1540,7 +1585,7 @@ def _enrich_episode_record(
         "subtasks": enriched_subs,
     }
     if not ok_parity:
-        violation_err = f"ingest_parity_violation:{parity_reason}"
+        violation_err = f"{violation_prefix}:{parity_reason}"
         out_rec["status"] = "crashed"
         out_rec["error"] = violation_err
         out_rec["sr"] = 0.0

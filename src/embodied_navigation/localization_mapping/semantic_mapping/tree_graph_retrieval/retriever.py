@@ -667,9 +667,13 @@ class TreeGraphRetriever:
                     rev = max(rev, bound_rev)
                     ns = max(ns, pub_ns, obs_ts)
                 else:
-                    # 缺失 resolved_revisions 的旧档沿用当前全局 pose_revision，防止旧归档在低修订重放中被误判为有效
+                    # 缺失 resolved_revisions 的旧档沿用未解析锚原始下界（默认全局 pose_revision），防止旧归档在低修订重放中被误判为有效
                     fallback_unmapped = (
-                        int(hybrid_store.pose_revision)
+                        int(
+                            hybrid_store.legacy_revision_floor
+                            if getattr(hybrid_store, "legacy_revision_floor", None) is not None
+                            else hybrid_store.pose_revision
+                        )
                         if getattr(hybrid_store, "legacy_missing_revisions", False)
                         else record_revision
                     )
@@ -779,11 +783,26 @@ class TreeGraphRetriever:
             ]
             if not visible:
                 return None
-            # 按目标前缀时钟选取当时最新可见版本（同 (ts, rev) 并列时以后写入者为准，避免删除墓碑遮蔽同刻替换边）
+            # 按目标前缀时钟选取当时最新可见版本（按 (pose_revision, ts_ns, 写入序号) 选优，防低修订墓碑遮蔽高修订版本）
             return max(
                 enumerate(visible),
-                key=lambda iv: (int(iv[1][3]), int(iv[1][4]), iv[0]),
+                key=lambda iv: (int(iv[1][4]), int(iv[1][3]), iv[0]),
             )[1]
+
+        def _recompute_active_skeleton_att(edge_key: str) -> None:
+            hist_vers = self._skeleton_attachment_history.get(edge_key, ())
+            top_att = (
+                max(
+                    enumerate(hist_vers),
+                    key=lambda iv: (int(iv[1][4]), int(iv[1][3]), iv[0]),
+                )[1]
+                if hist_vers
+                else None
+            )
+            if top_att is None or top_att[0] is None:
+                self._active_skeleton_attachments.pop(edge_key, None)
+            else:
+                self._active_skeleton_attachments[edge_key] = top_att
 
         fallback_revoke_rev = int(
             pose_revision
@@ -813,7 +832,7 @@ class TreeGraphRetriever:
             if cur_item is not None and cur_item[2] == old_sig:
                 continue
             if skeleton_pose_revision is not None:
-                edge_revoke_rev = int(skeleton_pose_revision)
+                edge_revoke_rev = eff_skel_upper_rev if eff_skel_upper_rev is not None else int(skeleton_pose_revision)
             elif skeleton_published_ns is not None:
                 # 逐边仅汇总该可见版本（及其替换项）依赖子图在 <= revoke_ns 下已发布的修订，绝不让无关未来边 C@(80,3) 抬高撤销修订
                 dep_submaps = set(old_submaps)
@@ -869,14 +888,10 @@ class TreeGraphRetriever:
                     if full_eid in self.graph._edge_history:
                         self.graph._edge_history[full_eid][(revoke_ns, edge_revoke_rev)] = None
                         self.graph._refresh_latest_edge(full_eid)
-            cur_active = self._active_skeleton_attachments.get(old_eid)
-            if cur_active is not None and (
-                skeleton_published_ns is None or int(cur_active[3]) <= revoke_ns
-            ):
-                self._active_skeleton_attachments.pop(old_eid, None)
             self._skeleton_attachment_history[old_eid].append(
                 (None, [], [], revoke_ns, edge_revoke_rev, ())
             )
+            _recompute_active_skeleton_att(old_eid)
             just_revoked_info[old_eid] = (revoke_ns, edge_revoke_rev)
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
@@ -1033,10 +1048,44 @@ class TreeGraphRetriever:
                 write_rev,
                 edge_submaps,
             )
+            prior_vers = list(self._skeleton_attachment_history.get(edge_key, ()))
+            # 乱序补发旧版本时，必须在已知的同修订与更高修订最近后继版本时刻关闭旧版本独有的网关与树父链接
+            same_rev_later = [
+                (idx, v)
+                for idx, v in enumerate(prior_vers)
+                if int(v[4]) == int(write_rev) and int(v[3]) > int(write_ts)
+            ]
+            higher_rev_later = [
+                (idx, v)
+                for idx, v in enumerate(prior_vers)
+                if int(v[4]) > int(write_rev)
+            ]
+            succ_vers: list[tuple[Any, ...]] = []
+            if same_rev_later:
+                succ_vers.append(
+                    min(same_rev_later, key=lambda iv: (int(iv[1][3]), -iv[0]))[1]
+                )
+            if higher_rev_later:
+                succ_vers.append(
+                    min(higher_rev_later, key=lambda iv: (int(iv[1][4]), int(iv[1][3]), -iv[0]))[1]
+                )
+            for succ_ver in succ_vers:
+                next_ts, next_rev = int(succ_ver[3]), int(succ_ver[4])
+                for geid in set(g_eids) - set(succ_ver[1]):
+                    for full_eid in (geid, geid + "::rev"):
+                        if full_eid in self.graph._edge_history:
+                            self.graph._edge_history[full_eid][(next_ts, next_rev)] = None
+                            self.graph._refresh_latest_edge(full_eid)
+                for parent_rid, child_nid, link_source_id in set(tree_links) - set(succ_ver[2]):
+                    self.tree.mark_link_stale(
+                        parent_id=parent_rid,
+                        child_id=child_nid,
+                        stale_since_ns=next_ts,
+                        required_revision=next_rev,
+                        source_id=link_source_id,
+                    )
             self._skeleton_attachment_history.setdefault(edge_key, []).append(att_record)
-            cur_att = self._active_skeleton_attachments.get(edge_key)
-            if cur_att is None or (int(write_ts), int(write_rev)) >= (int(cur_att[3]), int(cur_att[4])):
-                self._active_skeleton_attachments[edge_key] = att_record
+            _recompute_active_skeleton_att(edge_key)
 
     def _reconcile_skeleton_secondary_instances(
         self,

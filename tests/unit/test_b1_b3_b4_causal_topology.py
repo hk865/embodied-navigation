@@ -1377,6 +1377,42 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             )
             self.assertNotIn("topo_skel:stair_a_rev3", ret_unrec.graph._edge_history)
 
+            # 同份缺修订旧档存后再重载与空更新：必须持久化原始下界（不丢失 legacy_missing_revisions）、保留显式回放未知语义、且空重投影不把修订降为 0
+            resaved_dir = root / "legacy_arch_resaved"
+            st_unrec.save(resaved_dir)
+            st_reloaded = HybridSceneStore.load(resaved_dir)
+            self.assertTrue(st_reloaded.legacy_missing_revisions)
+            self.assertEqual(st_reloaded.legacy_revision_floor, 3)
+            self.assertEqual(st_reloaded.resolved_revisions, {})
+            self.assertEqual(st_reloaded.skeleton_edges[0].anchor_revisions, ())
+            self.assertEqual(int(st_reloaded.pose_revision), 3)
+            with self.assertRaises(ValueError):
+                st_reloaded.reproject_poses(
+                    dict(st_reloaded.anchor_poses_world),
+                    pose_revision=2,
+                )
+            ret_reload_low = TreeGraphRetriever()
+            ret_reload_low.sync_from_sources(
+                led_rev_bnd,
+                hybrid_store=st_reloaded,
+                pose_revision=2,
+            )
+            self.assertNotIn("topo_skel:stair_a_rev3", ret_reload_low.graph._edge_history)
+            ret_reload_explicit = TreeGraphRetriever()
+            ret_reload_explicit.sync_from_sources(
+                led_rev_bnd,
+                hybrid_store=st_reloaded,
+                skeleton_published_ns=80,
+                as_of_ns=80,
+                pose_revision=3,
+            )
+            self.assertNotIn("topo_skel:stair_a_rev3", ret_reload_explicit.graph._edge_history)
+            st_empty_reproj = HybridSceneStore(pose_revision=3)
+            st_empty_reproj.reproject_poses({}, pose_revision=2)
+            self.assertEqual(int(st_empty_reproj.pose_revision), 3)
+            st_reloaded.reproject_poses({}, pose_revision=2)
+            self.assertEqual(int(st_reloaded.pose_revision), 3)
+
             # 3e) AB-v1@(45,2) -> (80,3) 同 ID 换版发 AB-v2 且独立 C@(80,3) -> 再回放 (50,2) 空快照：
             #     AB@45 可见 v1、AB@50 必须不可见、AB@80 保留 v2、C@80 保留独立边
             led_iso = CausalMemoryLedger()
@@ -1495,8 +1531,8 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             self.assertEqual(int(e_ab_v2.pose_revision), 3)
             self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_c", 80, 3))
 
-            # 3f) 乱序写入 AB@(80,2)->AB@(45,2) 与跨版本替换 AB-v2@(80,3)->AB-v1@(45,2)（改楼层端点与 end_xyz）：
-            #     按 skeleton_published_ns=90, skeleton_pose_revision=2, as_of_ns=90, pose_revision=3 回放必须命中 v1 端点与 geom_sig 且不抹除 v2
+            # 3f) 乱序写入 AB@(80,2)->AB@(45,2)（含同签名与换端点）、跨版本替换 AB-v2@(80,3)->AB-v1@(45,2) 再发真 [] 空快照 @(90,2)：
+            #     在修订 2 与修订 3 分别断言主边、两端网关与树父链接一致性
             led_ooo = CausalMemoryLedger()
             led_ooo.publish_submap_pose("sm_ab", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
             led_ooo.record_observation(
@@ -1508,10 +1544,28 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     T_submap_obs=np.eye(4, dtype=np.float64),
                 )
             )
+            led_ooo.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="link_ooo_chair",
+                    instance_id="inst_ooo_chair",
+                    observation_id="obs_ab",
+                    frame_id="habitat_rgbd:front",
+                    timestamp_ns=20,
+                    learned_ns=25,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.8),
+                    label="chair",
+                    confidence=0.95,
+                    feature_model_ver="v1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                )
+            )
             led_ooo.publish_submap_pose("sm_ab", 2, np.eye(4, dtype=np.float64), published_ns=40, source="loop")
             led_ooo.publish_submap_pose("sm_ab", 3, np.eye(4, dtype=np.float64), published_ns=80, source="loop_v2")
 
-            # 先写 (80, 2)，再乱序写入 (45, 2)
+            # 先写 floor_2@(80, 2)，再乱序补发换端点 floor_8@(45, 2)
             ret_ooo_same_rev = TreeGraphRetriever()
             st_ooo_80 = HybridSceneStore(
                 anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
@@ -1569,12 +1623,50 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             self.assertIsNotNone(e_same_45)
             assert e_same_45 is not None
             self.assertEqual(e_same_45.dst_id, "floor:floor_8")
+            self.assertIsNotNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_0", 50, 2))
+            self.assertIsNotNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_8", 50, 2))
+            self.assertIsNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2", 50, 2))
+            self.assertFalse(ret_ooo_same_rev.tree.prune_candidates("chair", floor_hints=("floor_8",), as_of_ns=50, pose_revision=2).fallback_triggered)
+            self.assertTrue(ret_ooo_same_rev.tree.prune_candidates("chair", floor_hints=("floor_2",), as_of_ns=50, pose_revision=2).fallback_triggered)
+
             e_same_80 = ret_ooo_same_rev.graph._edge_at("topo_skel:stair_ab", 80, 2)
             self.assertIsNotNone(e_same_80)
             assert e_same_80 is not None
             self.assertEqual(e_same_80.dst_id, "floor:floor_2")
+            self.assertIsNotNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_0", 80, 2))
+            self.assertIsNotNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2", 80, 2))
+            self.assertIsNone(ret_ooo_same_rev.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_8", 80, 2))
+            self.assertFalse(ret_ooo_same_rev.tree.prune_candidates("chair", floor_hints=("floor_2",), as_of_ns=80, pose_revision=2).fallback_triggered)
+            self.assertTrue(ret_ooo_same_rev.tree.prune_candidates("chair", floor_hints=("floor_8",), as_of_ns=80, pose_revision=2).fallback_triggered)
 
-            # 先写 AB-v2@(80,3) 再乱序写回 AB-v1@(45,2)（换楼层端点与 end_xyz），再以 (skel=90, skel_rev=2, as_of=90, rev=3) 回放
+            # 同签名乱序补发：先发 floor_2@(80,2)，再同签名补发 floor_2@(45,2) -> (50,2) 与 (80,2) 主边、两端网关、树父链接均可见
+            ret_ooo_samesig = TreeGraphRetriever()
+            ret_ooo_samesig.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_ooo_80,
+                skeleton_published_ns=80,
+                skeleton_pose_revision=2,
+                as_of_ns=80,
+                pose_revision=2,
+            )
+            ret_ooo_samesig.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_ooo_80,
+                skeleton_published_ns=45,
+                skeleton_pose_revision=2,
+                as_of_ns=80,
+                pose_revision=2,
+            )
+            for ts_chk in (50, 80):
+                e_ss = ret_ooo_samesig.graph._edge_at("topo_skel:stair_ab", ts_chk, 2)
+                self.assertIsNotNone(e_ss)
+                assert e_ss is not None
+                self.assertEqual(e_ss.dst_id, "floor:floor_2")
+                self.assertIsNotNone(ret_ooo_samesig.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_0", ts_chk, 2))
+                self.assertIsNotNone(ret_ooo_samesig.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2", ts_chk, 2))
+                self.assertFalse(ret_ooo_samesig.tree.prune_candidates("chair", floor_hints=("floor_2",), as_of_ns=ts_chk, pose_revision=2).fallback_triggered)
+
+            # 先写 AB-v2@(80,3) 再乱序写回 AB-v1@(45,2)（换楼层端点与 end_xyz），再以 (skel=90, skel_rev=2, as_of=90, rev=3) 回放与发真 [] 空快照 @(90,2)
             ret_ooo_cross = TreeGraphRetriever()
             st_v2 = HybridSceneStore(
                 anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
@@ -1585,7 +1677,7 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             sc_v2 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
             stair_v2 = StairEdge(
                 edge_id="ab",
-                from_floor="floor_0",
+                from_floor="floor_7",
                 to_floor="floor_1",
                 keyframe_ids=("obs_ab",),
                 start_xyz=(0.0, 0.0, 0.0),
@@ -1611,7 +1703,7 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             sc_v1 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
             stair_v1 = StairEdge(
                 edge_id="ab",
-                from_floor="floor_0",
+                from_floor="floor_7",
                 to_floor="floor_9",
                 keyframe_ids=("obs_ab",),
                 start_xyz=(0.0, 0.0, 0.0),
@@ -1640,14 +1732,58 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             assert e_r2 is not None
             self.assertEqual(e_r2.dst_id, "floor:floor_9")
             self.assertEqual(e_r2.metadata.get("geom_sig"), skeleton_edge_version_sig(st_v1.skeleton_edges[0])[3:])
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_7", 90, 2))
             self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_9", 90, 2))
             self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 2))
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_7",), as_of_ns=90, pose_revision=2).fallback_triggered)
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_9",), as_of_ns=90, pose_revision=2).fallback_triggered)
+            self.assertTrue(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_1",), as_of_ns=90, pose_revision=2).fallback_triggered)
+
             e_r3 = ret_ooo_cross.graph._edge_at("topo_skel:stair_ab", 90, 3)
             self.assertIsNotNone(e_r3)
             assert e_r3 is not None
             self.assertEqual(e_r3.dst_id, "floor:floor_1")
             self.assertEqual(e_r3.metadata.get("geom_sig"), skeleton_edge_version_sig(st_v2.skeleton_edges[0])[3:])
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_7", 90, 3))
             self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 3))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_9", 90, 3))
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_7",), as_of_ns=90, pose_revision=3).fallback_triggered)
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_1",), as_of_ns=90, pose_revision=3).fallback_triggered)
+            self.assertTrue(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_9",), as_of_ns=90, pose_revision=3).fallback_triggered)
+
+            # 再在 (90, 2) 发真 [] 空快照：仅撤销 rev=2 对应 v1 主边/网关/树父链接，rev=3 的 v2 主边、两端网关及树父链接必须全部保持完整
+            st_empty_90 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 2},
+                pose_revision=2,
+            )
+            ret_ooo_cross.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_empty_90,
+                skeleton_published_ns=90,
+                skeleton_pose_revision=2,
+                as_of_ns=90,
+                pose_revision=3,
+            )
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("topo_skel:stair_ab", 90, 2))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_7", 90, 2))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_9", 90, 2))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 2))
+            self.assertTrue(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_9",), as_of_ns=90, pose_revision=2).fallback_triggered)
+            self.assertTrue(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_7",), as_of_ns=90, pose_revision=2).fallback_triggered)
+
+            e_r3_after = ret_ooo_cross.graph._edge_at("topo_skel:stair_ab", 90, 3)
+            self.assertIsNotNone(e_r3_after)
+            assert e_r3_after is not None
+            self.assertEqual(e_r3_after.dst_id, "floor:floor_1")
+            self.assertEqual(e_r3_after.metadata.get("geom_sig"), skeleton_edge_version_sig(st_v2.skeleton_edges[0])[3:])
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_7", 90, 3))
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 3))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_9", 90, 3))
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_7",), as_of_ns=90, pose_revision=3).fallback_triggered)
+            self.assertFalse(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_1",), as_of_ns=90, pose_revision=3).fallback_triggered)
+            self.assertTrue(ret_ooo_cross.tree.prune_candidates("chair", floor_hints=("floor_9",), as_of_ns=90, pose_revision=3).fallback_triggered)
 
 
 if __name__ == "__main__":

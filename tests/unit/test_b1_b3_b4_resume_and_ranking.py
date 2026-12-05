@@ -915,10 +915,12 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     ("bad_vlm_calls", lambda d: d.__setitem__("vlm_region_summary_metrics", {"calls": "bad"})),
                     ("non_mapping_subtask", lambda d: d.__setitem__("subtasks", [d["subtasks"][0], 123])),
                     ("null_subtasks", lambda d: d.__setitem__("subtasks", None)),
+                    ("empty_subtasks_ok", lambda d: (d.__setitem__("subtasks", []), d.__setitem__("subtasks_count", 0))),
                     ("bad_ep_sr_3", lambda d: d.__setitem__("episode_all_subtasks_sr_1_0m", 3.0)),
                     ("neg_vlm_calls", lambda d: d.__setitem__("vlm_region_summary_metrics", {"calls": -1})),
                 ):
                     bad_case = copy.deepcopy(bad_base)
+                    bad_case["vlm_region_summary_metrics"] = {"calls": 7}
                     bad_mut(bad_case)
                     dir_sum = official.summarize_official_benchmark_records(
                         [base_doc, bad_case],
@@ -928,6 +930,8 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     self.assertEqual(dir_sum["episodes_completed_ok"], 1, msg=bad_tag_sum)
                     self.assertEqual(dir_sum["episodes_corrupt"], 1, msg=bad_tag_sum)
                     self.assertEqual(dir_sum["corrupt_episodes"][0]["episode_id"], "ep_6_bad", msg=bad_tag_sum)
+                    self.assertEqual(dir_sum["headline_metrics"]["n_included_ok"], 1, msg=bad_tag_sum)
+                    self.assertEqual(dir_sum["headline_metrics"]["sr_completed_ok"], 1.0, msg=bad_tag_sum)
                     self.assertEqual(dir_sum["headline_metrics"], pure_good_sum["headline_metrics"], msg=bad_tag_sum)
                     self.assertEqual(dir_sum["vp_geo_0_1m"], pure_good_sum["vp_geo_0_1m"], msg=bad_tag_sum)
                     self.assertEqual(
@@ -945,6 +949,70 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                         pure_good_sum["observed_ingest_view_names"],
                         msg=bad_tag_sum,
                     )
+
+                # 仅删双子任务 front 回执第 2 个 missing_gt 行的 first_stop_status：官方生成、直接汇总、无计划回放与有计划回放必须全部拦截
+                class _MissingFsRunner(_ResumeRunner):
+                    def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                        out = super().run_sequential_episode(subtasks, **_kw)
+                        out["subtasks"][1].pop("first_stop_status", None)
+                        return out
+
+                sum_gen_fs = official.run_official_benchmark(
+                    [ep6],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=root / "gen_missing_fs",
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    runner_factory_override=_MissingFsRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                self.assertEqual(sum_gen_fs["episodes_crashed"], 1)
+                bad_fs_only = copy.deepcopy(good_rec_doc)
+                bad_fs_only["subtasks"][1].pop("first_stop_status", None)
+                sum_fs_only = official.summarize_official_benchmark_records(
+                    [bad_fs_only],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_fs_only["episodes_corrupt"], 1)
+                planless_fs_dir = root / "planless_fs_dir"
+                (planless_fs_dir / "ep_fs").mkdir(parents=True)
+                (planless_fs_dir / "ep_fs" / "habitat_eval_report.json").write_text(
+                    json.dumps(bad_fs_only),
+                    encoding="utf-8",
+                )
+                rep_planless_fs = replay_run_directory(planless_fs_dir)
+                self.assertTrue(rep_planless_fs["denominator_reconciliation"]["reports_corrupt"])
+
+                # 保留 status="ok"、总里程与 subtasks_count，把有效 GT 行缩为 3 键最小占位并制造视角缺失：必须进 reports_corrupt
+                ok_shrunk_parity = copy.deepcopy(good_rec_doc)
+                ok_shrunk_parity["ingest_views"] = "surround4"
+                ok_shrunk_parity["observed_ingest_view_names"] = ["front"]
+                if isinstance(ok_shrunk_parity.get("run_config"), dict):
+                    rc_sh = dict(ok_shrunk_parity["run_config"])
+                    rc_sh["ingest_views"] = "surround4"
+                    rc_sh.pop("fingerprint_sha256", None)
+                    import hashlib as _hashlib
+
+                    rc_sh["fingerprint_sha256"] = _hashlib.sha256(
+                        json.dumps(rc_sh, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    ok_shrunk_parity["run_config"] = rc_sh
+                ok_shrunk_parity["subtasks"] = [
+                    {
+                        "subtask_id": "sub_1",
+                        "valid_gt": True,
+                        "termination_reason": "timeout",
+                    },
+                    copy.deepcopy(good_rec_doc["subtasks"][1]),
+                ]
+                art_good_two.write_text(json.dumps(ok_shrunk_parity), encoding="utf-8")
+                rep_ok_shrunk = replay_run_directory(two_dir)
+                self.assertTrue(rep_ok_shrunk["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_ok_shrunk["splits"]["all"]["overall"]["n_crashed"], 0)
+                art_good_two.write_text(json.dumps(good_rec_doc), encoding="utf-8")
 
                 # 跳过子任务缺失/置空四键、以及 crashed 集附带停止证据却缺规格键均必须判 corrupt
                 for sk_k in ("steps_used", "traveled_m", "first_stop_attempted", "first_stop_status"):
@@ -1178,7 +1246,10 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(rep_raw_ok["splits"]["all"]["overall"]["n_crashed"], 0)
                 rep_raw_skip = replay_run_directory(raw_skip_dir)
                 self.assertEqual(rep_raw_skip["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_raw_skip["denominator_reconciliation"]["subtasks_read"], 1)
+                self.assertEqual(rep_raw_skip["denominator_reconciliation"]["scenes_crashed"], 0)
                 self.assertEqual(rep_raw_skip["splits"]["all"]["overall"]["n_crashed"], 0)
+                self.assertEqual(next(iter(rep_raw_skip["per_scene"].values()))["status"], "ok")
                 raw_report_path = next(raw_runner_dir.rglob("habitat_eval_report.json"))
                 raw_report_doc = json.loads(raw_report_path.read_text(encoding="utf-8"))
                 raw_report_doc["observed_ingest_view_names"] = ["front"]
@@ -1396,6 +1467,26 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                         sim_factory_override=lambda _s: (lambda: None),
                     )
                     self.assertEqual(unreach_runs[0], prev_u_runs + 1, msg=del_key)
+                art_unreach.write_text(json.dumps(orig_unreach_doc), encoding="utf-8")
+                # 合法全跳过 surround4 回执携带 status="OK"（大写）时，汇总与离线回放均必须规范化小写并保持整集完成、valid_gt=True 行不判崩溃
+                upper_unreach = copy.deepcopy(orig_unreach_doc)
+                upper_unreach["status"] = "OK"
+                sum_upper_unreach = official.summarize_official_benchmark_records(
+                    [upper_unreach],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_upper_unreach["episodes_completed_ok"], 1)
+                self.assertEqual(sum_upper_unreach["episodes_crashed"], 0)
+                self.assertEqual(sum_upper_unreach["episodes_corrupt"], 0)
+                self.assertEqual(sum_upper_unreach["dual_radius_summary"]["n_crashed"], 0)
+                self.assertEqual(sum_upper_unreach["dual_radius_summary"]["n_included"], 1)
+                self.assertEqual(sum_upper_unreach["headline_metrics"]["n_included_ok"], 1)
+                art_unreach.write_text(json.dumps(upper_unreach), encoding="utf-8")
+                rep_upper_unreach = replay_run_directory(unreach_dir)
+                self.assertEqual(rep_upper_unreach["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_upper_unreach["denominator_reconciliation"]["scenes_crashed"], 0)
+                self.assertEqual(rep_upper_unreach["splits"]["all"]["overall"]["n_crashed"], 0)
                 art_unreach.write_text(json.dumps(orig_unreach_doc), encoding="utf-8")
 
             # 7) 深度有效性门控：全零拒检、12m 远景正常通过、0.5m 近景正常通过

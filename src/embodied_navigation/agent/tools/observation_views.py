@@ -588,13 +588,15 @@ def _is_pre_ingest_all_skipped_episode(
         if record_format == "auto"
         else record_format
     )
+    raw_rec_st = record.get("status")
+    norm_rec_st = raw_rec_st.strip().lower() if isinstance(raw_rec_st, str) else None
     if eff_format == "persisted_receipt":
-        # 落盘官方回执必须显式具备 status=="ok" 及全套顶层零计数/零行驶字段，禁止借删字段伪装成原始 runner 摘要
-        if record.get("status") != "ok":
+        # 落盘官方回执必须显式具备规范化小写 status=="ok" 及全套顶层零计数/零行驶字段，禁止借删字段伪装成原始 runner 摘要
+        if norm_rec_st != "ok":
             return False
     else:
         if "status" in record:
-            if record["status"] != "ok":
+            if norm_rec_st != "ok":
                 return False
         elif not any(k in record for k in ("runtime", "session_id", "dual_radius_summary")):
             return False

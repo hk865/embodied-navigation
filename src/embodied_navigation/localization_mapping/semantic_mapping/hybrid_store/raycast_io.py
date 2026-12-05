@@ -257,6 +257,18 @@ class _HybridStoreRaycastIOMixin:
             "raw_points_count": self.raw_points_count,
             "geometry_file_bytes": geom_path.stat().st_size,
             "resolved_revisions": self.resolved_revisions,
+            **(
+                {
+                    "legacy_missing_revisions": True,
+                    "legacy_revision_floor": int(
+                        self.legacy_revision_floor
+                        if self.legacy_revision_floor is not None
+                        else self.pose_revision
+                    ),
+                }
+                if self.legacy_missing_revisions
+                else {}
+            ),
             "anchor_submaps": self.anchor_submaps,
             "anchor_poses_world": {k: v.tolist() for k, v in self.anchor_poses_world.items()},
             "planar_patches": planes_meta,
@@ -435,6 +447,15 @@ class _HybridStoreRaycastIOMixin:
             for k, v in (manifest.get("anchor_poses_world") or {}).items()
         }
         has_resolved_revs = manifest.get("resolved_revisions") is not None
+        legacy_missing = (not has_resolved_revs) or bool(
+            manifest.get("legacy_missing_revisions", False)
+        )
+        raw_legacy_floor = manifest.get("legacy_revision_floor")
+        legacy_floor = (
+            int(manifest.get("pose_revision", 0))
+            if raw_legacy_floor is None
+            else int(raw_legacy_floor)
+        ) if legacy_missing else None
         return cls(
             planar_patches=planes,
             objects=objs,
@@ -443,7 +464,8 @@ class _HybridStoreRaycastIOMixin:
             skeleton_edges=edges,
             anchor_poses_world=poses,
             resolved_revisions=resolved_rev_map,
-            legacy_missing_revisions=not has_resolved_revs,
+            legacy_missing_revisions=legacy_missing,
+            legacy_revision_floor=legacy_floor,
             anchor_submaps=manifest.get("anchor_submaps", {
                 e.anchor_observation_id: e.submap_id for e in [*planes, *objs, *residuals]}),
             pose_revision=int(manifest.get("pose_revision", 0)),

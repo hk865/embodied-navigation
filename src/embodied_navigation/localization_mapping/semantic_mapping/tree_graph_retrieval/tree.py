@@ -265,7 +265,11 @@ class HierarchicalMemoryTree:
                 sources = self._links[(pid, nid)]
                 support = 0.0
                 for source, history in sources.items():
-                    key = max((k for k in history if visible(k)), default=None)
+                    key = max(
+                        (k for k in history if visible(k)),
+                        key=lambda k: (k[1], k[0]),
+                        default=None,
+                    )
                     if key is None:
                         continue
                     cutoff = self._source_cutoff(source, as_of_ns, pose_revision)
@@ -274,7 +278,10 @@ class HierarchicalMemoryTree:
                         continue
                     weight = history[key]
                     # 连续不断的支持度重放不会刷新其最早来源凭证。
-                    earlier = sorted(k for k in history if k < key and visible(k))
+                    earlier = sorted(
+                        (k for k in history if (k[1], k[0]) < (key[1], key[0]) and visible(k)),
+                        key=lambda k: (k[1], k[0]),
+                    )
                     for k in reversed(earlier):
                         if history[k] != weight or (cutoff is not None and k <= cutoff):
                             break
@@ -337,9 +344,12 @@ class HierarchicalMemoryTree:
                 for source, history in self._links[parent, child].items():
                     positives = [k for k, w in history.items() if w > 0 and visible(k)]
                     if positives:
-                        last = max(positives)
-                        closed = [k for k, w in history.items()
-                                  if w == 0 and k >= last and visible(k)]
+                        last = max(positives, key=lambda k: (k[1], k[0]))
+                        closed = [
+                            k
+                            for k, w in history.items()
+                            if w == 0 and (k[1], k[0]) >= (last[1], last[0]) and visible(k)
+                        ]
                         source_end = withdrawn_after(source, last)
                         if source_end != live:
                             closed.append(source_end)

@@ -204,6 +204,68 @@ _ALLOWED_SKIPPED_REASONS_VALID_GT: frozenset[str] = frozenset({"unreachable_from
 _ALLOWED_SKIPPED_REASONS_INVALID_GT: frozenset[str] = frozenset({"missing_gt", "no_reachable_gt"})
 
 
+def validate_skipped_subtask_fields(
+    row: Mapping[str, Any],
+    *,
+    valid_gt: bool,
+    require_all_keys: bool = True,
+) -> str | None:
+    """共用校验跳过子任务的终止原因、零步数、零行驶与未尝试首停四项必需字段，不依赖外部计划。"""
+    raw_skip = row.get("skipped_reason")
+    if raw_skip is not None and not isinstance(raw_skip, str):
+        return "invalid_skipped_reason_type"
+    skipped = str(raw_skip or "").strip()
+    if skipped:
+        if valid_gt:
+            if skipped not in _ALLOWED_SKIPPED_REASONS_VALID_GT:
+                return f"invalid_skipped_reason_for_valid_gt:{skipped}"
+        else:
+            if skipped not in _ALLOWED_SKIPPED_REASONS_INVALID_GT:
+                return f"invalid_skipped_reason_for_invalid_gt:{skipped}"
+        if row.get("stop_called") is True:
+            return f"stop_called_with_skipped_reason:{skipped}"
+        if "steps_used" in row and row["steps_used"] is not None:
+            su = row["steps_used"]
+            if isinstance(su, bool) or not isinstance(su, int) or int(su) != 0:
+                return f"nonzero_steps_on_skipped:{su!r}"
+        elif require_all_keys:
+            return "missing_steps_on_skipped"
+        if "traveled_m" in row and row["traveled_m"] is not None:
+            tm = row["traveled_m"]
+            try:
+                if (
+                    isinstance(tm, bool)
+                    or not isinstance(tm, (int, float))
+                    or not math.isfinite(float(tm))
+                    or float(tm) != 0.0
+                ):
+                    return f"nonzero_travel_on_skipped:{tm!r}"
+            except (TypeError, ValueError, OverflowError):
+                return "invalid_travel_on_skipped"
+        elif require_all_keys:
+            return "missing_travel_on_skipped"
+        if "first_stop_attempted" in row and row["first_stop_attempted"] is not None:
+            if row["first_stop_attempted"] is not False:
+                return "first_stop_attempted_on_skipped"
+        elif require_all_keys:
+            return "missing_first_stop_attempted_on_skipped"
+        if "first_stop_status" in row and row["first_stop_status"] is not None:
+            if row["first_stop_status"] != "not_attempted":
+                return "invalid_first_stop_status_on_skipped"
+        elif require_all_keys:
+            return "missing_first_stop_status_on_skipped"
+    if not valid_gt or skipped:
+        for mk in ("sr", "osr", "spl", "first_stop_sr"):
+            mv = row.get(mk)
+            if mv is not None:
+                try:
+                    if isinstance(mv, bool) or float(mv) != 0.0:
+                        return f"nonzero_metric_on_skipped:{mk}"
+                except (TypeError, ValueError, OverflowError):
+                    return f"invalid_metric_on_skipped:{mk}"
+    return None
+
+
 def validate_official_subtask_spec_consistency(
     row: Mapping[str, Any],
     *,
@@ -268,60 +330,18 @@ def validate_official_subtask_spec_consistency(
         elif "closest_goal_object_id" in row and row["closest_goal_object_id"] != expected_closest_goal_object_id:
             return "spec_mismatch:closest_goal_object_id"
 
-    raw_skip = row.get("skipped_reason")
-    if raw_skip is not None and not isinstance(raw_skip, str):
-        return "invalid_skipped_reason_type"
-    skipped = str(raw_skip or "").strip()
-    if skipped:
-        if valid_gt_raw:
-            if skipped not in _ALLOWED_SKIPPED_REASONS_VALID_GT:
-                return f"invalid_skipped_reason_for_valid_gt:{skipped}"
-        else:
-            if skipped not in _ALLOWED_SKIPPED_REASONS_INVALID_GT:
-                return f"invalid_skipped_reason_for_invalid_gt:{skipped}"
-        if row.get("stop_called") is True:
-            return f"stop_called_with_skipped_reason:{skipped}"
-        if "steps_used" in row:
-            su = row["steps_used"]
-            if su is None:
-                return "missing_steps_on_skipped"
-            if isinstance(su, bool) or not isinstance(su, int) or int(su) != 0:
-                return f"nonzero_steps_on_skipped:{su!r}"
-        elif eff_req:
-            return "missing_steps_on_skipped"
-        if "traveled_m" in row:
-            tm = row["traveled_m"]
-            if tm is None:
-                return "missing_travel_on_skipped"
-            try:
-                if isinstance(tm, bool) or not isinstance(tm, (int, float)) or not math.isfinite(float(tm)) or float(tm) != 0.0:
-                    return f"nonzero_travel_on_skipped:{tm!r}"
-            except (TypeError, ValueError, OverflowError):
-                return "invalid_travel_on_skipped"
-        elif eff_req:
-            return "missing_travel_on_skipped"
-        if "first_stop_attempted" in row:
-            if row["first_stop_attempted"] is not False:
-                return "first_stop_attempted_on_skipped"
-        elif eff_req:
-            return "missing_first_stop_attempted_on_skipped"
-        if "first_stop_status" in row:
-            if row["first_stop_status"] != "not_attempted":
-                return "invalid_first_stop_status_on_skipped"
-        elif eff_req:
-            return "missing_first_stop_status_on_skipped"
-    elif not valid_gt_raw and not is_minimal_crashed_placeholder:
+    if is_minimal_crashed_placeholder:
+        return None
+    skip_err = validate_skipped_subtask_fields(
+        row,
+        valid_gt=valid_gt_raw,
+        require_all_keys=not allow_crashed_fallback,
+    )
+    if skip_err is not None:
+        return skip_err
+    skipped = str(row.get("skipped_reason") or "").strip()
+    if not skipped and not valid_gt_raw:
         return "missing_skipped_reason_for_invalid_gt"
-
-    if not valid_gt_raw or skipped:
-        for mk in ("sr", "osr", "spl", "first_stop_sr"):
-            mv = row.get(mk)
-            if mv is not None:
-                try:
-                    if isinstance(mv, bool) or float(mv) != 0.0:
-                        return f"nonzero_metric_on_skipped:{mk}"
-                except (TypeError, ValueError, OverflowError):
-                    return f"invalid_metric_on_skipped:{mk}"
     return None
 
 
@@ -887,6 +907,8 @@ def replay_run_directory(
                 if recorded_fp != recomputed_fp:
                     raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
             # 结构与数值校验必须在 parity_err 覆写 scene_status 之前执行，确保缺字段的 "ok" 回执落入 corrupt_reports 而非 n_crashed
+            if is_official_rep and raw_status_lower == "ok" and len(rep["subtasks"]) == 0:
+                raise ValueError("empty subtasks in ok official episode report")
             if is_official_rep and "subtasks_count" not in rep:
                 raise ValueError("missing subtasks_count in official episode report")
             if "subtasks_count" in rep:
@@ -908,33 +930,7 @@ def replay_run_directory(
                     ev = rep[ep_sr_k]
                     if isinstance(ev, bool) or not isinstance(ev, (int, float)) or float(ev) not in (0.0, 1.0):
                         raise ValueError(f"invalid {ep_sr_k} in episode report")
-            if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
-                if any(
-                    v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
-                    for k, v in arm_sig.items()
-                ):
-                    report_arm_mismatch_by_path.add(relative)
-            parity_err = detect_ingest_parity_violation(
-                rep,
-                run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
-                arm_signature=(arm_sig if isinstance(arm_sig, Mapping) else None),
-                record_format=(
-                    "runner_summary"
-                    if is_raw_runner_report
-                    else ("persisted_receipt" if is_official_rep else "auto")
-                ),
-            ) or ""
-            if parity_err:
-                scene_status = "crashed"
-            report_ep_sha_by_path[relative] = (
-                str(run_cfg.get("episode_sha256") or "") if isinstance(run_cfg, Mapping) else ""
-            )
-            report_cfg_sha_by_path[relative] = (
-                str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
-            )
-            trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
-            scene_recs = []
-            is_crashed_scene = scene_status.lower() in ("error", "crashed")
+            is_declared_crashed = raw_status_lower in ("error", "crashed")
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):
                     raise ValueError("expected subtask object")
@@ -959,7 +955,7 @@ def replay_run_directory(
                             plan_row["closest_goal_object_id"] if "closest_goal_object_id" in plan_row else _UNSET_SPEC
                         ),
                         require_spec_keys=True,
-                        allow_crashed_fallback=is_crashed_scene,
+                        allow_crashed_fallback=is_declared_crashed,
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)
@@ -967,10 +963,39 @@ def replay_run_directory(
                     spec_err = validate_official_subtask_spec_consistency(
                         sub,
                         require_spec_keys=False,
-                        allow_crashed_fallback=is_crashed_scene,
+                        allow_crashed_fallback=is_declared_crashed,
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)
+            if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
+                if any(
+                    v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
+                    for k, v in arm_sig.items()
+                ):
+                    report_arm_mismatch_by_path.add(relative)
+            # 先按回执自身声明状态完成全部子任务结构与规格校验，最后再由视角合规性决定评分状态
+            parity_err = detect_ingest_parity_violation(
+                rep,
+                run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
+                arm_signature=(arm_sig if isinstance(arm_sig, Mapping) else None),
+                record_format=(
+                    "runner_summary"
+                    if is_raw_runner_report
+                    else ("persisted_receipt" if is_official_rep else "auto")
+                ),
+            ) or ""
+            if parity_err:
+                scene_status = "crashed"
+            report_ep_sha_by_path[relative] = (
+                str(run_cfg.get("episode_sha256") or "") if isinstance(run_cfg, Mapping) else ""
+            )
+            report_cfg_sha_by_path[relative] = (
+                str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
+            )
+            trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
+            scene_recs = []
+            for idx, sub in enumerate(rep["subtasks"], start=1):
+                sid = str(sub.get("subtask_id") or f"goal_{idx:02d}")
                 rec = evaluate_subtask_parity(
                     sub, scene_id=scene_id, subtask_index=idx,
                     scene_status=scene_status, trace_audit=trace_map.get(sid),
