@@ -18,6 +18,7 @@ from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     StrictIngestParityError,
     SurroundViewSpec,
+    is_valid_real_depth_array,
     measure_box_foreground_body_xyz,
     normalize_ingest_views,
     normalize_memory_backend,
@@ -359,20 +360,16 @@ class HabitatWorldDaemon:
     @staticmethod
     def _validate_depth_array(raw_depth: Any) -> np.ndarray | None:
         """校验深度数组为受支持的实数数值数组且形状符合 16 位 PNG 编码器口径（2D 或单通道 3D）。"""
-        if not isinstance(raw_depth, np.ndarray):
-            return None
-        if np.issubdtype(raw_depth.dtype, np.bool_) or not (
-            np.issubdtype(raw_depth.dtype, np.floating)
-            or np.issubdtype(raw_depth.dtype, np.integer)
-        ):
-            return None
-        if raw_depth.ndim == 2:
-            if raw_depth.shape[0] <= 0 or raw_depth.shape[1] <= 0:
-                return None
-            return raw_depth
-        if raw_depth.ndim == 3 and raw_depth.shape[0] > 0 and raw_depth.shape[1] > 0 and raw_depth.shape[2] == 1:
-            return raw_depth
-        return None
+        return raw_depth if is_valid_real_depth_array(raw_depth) else None
+
+    @staticmethod
+    def _has_valid_depth_samples(raw_depth: Any) -> bool:
+        """判断深度数组是否至少包含一个有限且在有效米制范围内的正深度像素（区分真实观测与全零/全 NaN）。"""
+        if not is_valid_real_depth_array(raw_depth):
+            return False
+        arr = raw_depth[:, :, 0] if raw_depth.ndim == 3 else raw_depth
+        vals = np.asarray(arr, dtype=np.float64)
+        return bool(np.any(np.isfinite(vals) & (vals > 0.0) & (vals <= 10.0)))
 
     def _resolve_view_pose_mem(
         self,
@@ -1410,6 +1407,7 @@ class HabitatWorldDaemon:
                     or cand_depth is None
                     or cand_rgb.shape[:2] != (live_h, live_w)
                     or cand_depth.shape[:2] != (live_h, live_w)
+                    or not self._has_valid_depth_samples(cand_depth)
                 ):
                     use_frozen_current = False
                 else:
@@ -1418,7 +1416,14 @@ class HabitatWorldDaemon:
             except (OSError, ValueError):
                 use_frozen_current = False
 
-        if not use_frozen_current and (live_rgb is None or live_rgb.shape[:2] != live_depth.shape[:2]):
+        if not use_frozen_current and (
+            live_rgb is None
+            or live_rgb.shape[:2] != live_depth.shape[:2]
+            or not self._has_valid_depth_samples(live_depth)
+        ):
+            return [], self.current_vis_rgb_path
+        chosen_depth = frozen_depth if use_frozen_current else live_depth
+        if not self._has_valid_depth_samples(chosen_depth):
             return [], self.current_vis_rgb_path
 
         live_clr_m: float | None = None
@@ -1615,12 +1620,13 @@ class HabitatWorldDaemon:
         return eff_ns, eff_rev
 
     def _current_topology_sig(self) -> tuple[Any, ...]:
-        """提取当前记忆图中门洞与楼梯拓扑签名，用于干净缓存下的待发布变更检测。"""
+        """提取当前记忆图中门洞与楼梯的完整拓扑与几何签名，用于干净缓存下的待发布变更检测。"""
         doors = tuple(
             (
                 str(d.room_a),
                 str(d.room_b),
-                tuple(round(float(v), 4) for v in (getattr(d, "gateway_xyz", None) or ())),
+                tuple(round(float(v), 5) for v in (getattr(d, "gateway_xyz", None) or ())),
+                round(float(getattr(d, "clearance_m", 0.0) or 0.0), 5),
                 tuple(str(k) for k in (getattr(d, "bottleneck_anchor_ids", None) or ())),
             )
             for d in self.memory.graph.doorways
@@ -1631,6 +1637,8 @@ class HabitatWorldDaemon:
                 str(s.from_floor),
                 str(s.to_floor),
                 tuple(str(k) for k in (getattr(s, "keyframe_ids", None) or ())),
+                tuple(round(float(v), 5) for v in (getattr(s, "start_xyz", None) or ())),
+                tuple(round(float(v), 5) for v in (getattr(s, "end_xyz", None) or ())),
             )
             for s in self.memory.graph.stairs
         )
@@ -1855,6 +1863,60 @@ class HabitatWorldDaemon:
                 batch_pose_revision=eff_rev,
             )
 
+    def _replay_skeleton_history(
+        self,
+        retriever: TreeGraphRetriever,
+        hybrid_store: HybridSceneStore,
+        *,
+        ledger: CausalMemoryLedger | None = None,
+        max_ns: int,
+        max_rev: int,
+        extra_topology_edges: Sequence[Any] | None = None,
+        extra_ts: int | None = None,
+        extra_rev: int | None = None,
+    ) -> None:
+        """按因果发布顺序逐批重放骨架快照，使保留旧边严格保持原发布时间与修订而不受新边影响。"""
+        eff_ledger = ledger if ledger is not None else self.causal_ledger
+        visible_obs = set(hybrid_store.anchor_submaps.keys())
+        non_topo = [
+            e
+            for e in hybrid_store.skeleton_edges
+            if getattr(e, "relation", None) not in ("stair_link", "doorway_pass")
+        ]
+        for s_ts, s_rev, s_edges in self._skeleton_history:
+            if int(s_ts) > int(max_ns) or int(s_rev) > int(max_rev):
+                continue
+            kept_skel = [
+                copy.deepcopy(e)
+                for e in s_edges
+                if e.anchor_observation_id in visible_obs
+                and (e.end_anchor_observation_id is None or e.end_anchor_observation_id in visible_obs)
+                and set(e.source_observation_ids).issubset(visible_obs)
+            ]
+            hybrid_store.skeleton_edges = list(non_topo) + kept_skel
+            retriever.sync_from_sources(
+                eff_ledger,
+                hybrid_store=hybrid_store,
+                hybrid_published_ns=hybrid_store.published_ns,
+                skeleton_published_ns=int(s_ts),
+                skeleton_pose_revision=int(s_rev),
+                skeleton_only=True,
+                as_of_ns=max_ns,
+                pose_revision=max_rev,
+            )
+        if extra_topology_edges is not None:
+            hybrid_store.skeleton_edges = list(non_topo) + [copy.deepcopy(e) for e in extra_topology_edges]
+            retriever.sync_from_sources(
+                eff_ledger,
+                hybrid_store=hybrid_store,
+                hybrid_published_ns=hybrid_store.published_ns,
+                skeleton_published_ns=extra_ts,
+                skeleton_pose_revision=extra_rev,
+                skeleton_only=True,
+                as_of_ns=max_ns,
+                pose_revision=max_rev,
+            )
+
     def _build_isolated_prefix_retriever(
         self, eff_ns: int, eff_rev: int
     ) -> tuple[TreeGraphRetriever, dict[str, Any]]:
@@ -1872,35 +1934,25 @@ class HabitatWorldDaemon:
             stride=16,
             tolerate_invalid_frames=True,
         )
-        # 仅恢复 (ts <= eff_ns, rev <= eff_rev) 时刻已同步过的因果骨架边，不读取未来拓扑边
-        visible_obs = set(temp_hybrid.anchor_submaps.keys())
-        matched_snap: tuple[int, int, tuple[Any, ...]] | None = None
-        for s_ts, s_rev, s_edges in self._skeleton_history:
-            if s_ts <= eff_ns and s_rev <= eff_rev:
-                matched_snap = (int(s_ts), int(s_rev), s_edges)
-        skel_pub_ns: int | None = None
-        skel_pub_rev: int | None = None
-        if matched_snap is not None:
-            skel_pub_ns, skel_pub_rev, snap_edges = matched_snap
-            kept_skel = [
-                copy.deepcopy(e)
-                for e in snap_edges
-                if e.anchor_observation_id in visible_obs
-                and (e.end_anchor_observation_id is None or e.end_anchor_observation_id in visible_obs)
-                and set(e.source_observation_ids).issubset(visible_obs)
-            ]
-            temp_hybrid.skeleton_edges = [
-                e for e in temp_hybrid.skeleton_edges if getattr(e, "relation", None) not in ("stair_link", "doorway_pass")
-            ] + kept_skel
+        # 仅恢复 (ts <= eff_ns, rev <= eff_rev) 时刻逐批同步过的因果骨架边，保留每条边自身的发布时间与修订
+        temp_hybrid.skeleton_edges = [
+            e
+            for e in temp_hybrid.skeleton_edges
+            if getattr(e, "relation", None) not in ("stair_link", "doorway_pass")
+        ]
         temp_ret = TreeGraphRetriever()
         temp_ret.sync_from_sources(
             self.causal_ledger,
             hybrid_store=temp_hybrid,
             hybrid_published_ns=temp_hybrid.published_ns,
-            skeleton_published_ns=skel_pub_ns,
-            skeleton_pose_revision=skel_pub_rev,
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
+        )
+        self._replay_skeleton_history(
+            temp_ret,
+            temp_hybrid,
+            max_ns=eff_ns,
+            max_rev=eff_rev,
         )
         self._replay_local_updates(
             temp_ret,
@@ -1970,11 +2022,11 @@ class HabitatWorldDaemon:
         pose_revision: Any = _UNSET,
         rebuild_hybrid: bool = True,
     ) -> dict[str, int]:
-        """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（严格禁止回退到历史前缀）。"""
-        if self.tree_retriever is None:
-            return {"observations": 0, "appearance_added": 0, "tree_nodes": 0, "graph_nodes": 0, "graph_edges": 0}
+        """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（严格禁止回退到历史前缀或显式边界偷写未发布拓扑）。"""
         req_ns = self._validate_nonneg_int(as_of_ns, "as_of_ns")
         req_rev = self._validate_nonneg_int(pose_revision, "pose_revision")
+        if self.tree_retriever is None:
+            return {"observations": 0, "appearance_added": 0, "tree_nodes": 0, "graph_nodes": 0, "graph_edges": 0}
         if req_ns is not None and int(req_ns) < int(self._last_ledger_ts_ns):
             raise ValueError(
                 f"sync_tree_graph_retriever does not allow past as_of_ns={req_ns} < {self._last_ledger_ts_ns}"
@@ -1984,6 +2036,18 @@ class HabitatWorldDaemon:
                 f"sync_tree_graph_retriever does not allow past pose_revision={req_rev} < {self.pose_revision}"
             )
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
+        explicit_bound = as_of_ns is not _UNSET or pose_revision is not _UNSET
+        if explicit_bound and eff_ns < int(self._last_ledger_ts_ns):
+            raise ValueError(
+                f"sync_tree_graph_retriever resolved causal boundary {eff_ns} precedes ledger clock {self._last_ledger_ts_ns}"
+            )
+        topo_sig_now = self._current_topology_sig()
+        topo_sig_changed = topo_sig_now != self._synced_topology_sig
+        if explicit_bound and topo_sig_changed:
+            raise ValueError(
+                "sync_tree_graph_retriever with explicit boundary cannot publish pending topology edits"
+            )
+
         rebuilt_hybrid = False
         skel_changed = False
         if rebuild_hybrid and self._hybrid_dirty and self.causal_ledger._observations:
@@ -2009,9 +2073,7 @@ class HabitatWorldDaemon:
         elif self.hybrid_store is not None:
             skel_changed = bool(self._attach_prefix_safe_skeleton(self.hybrid_store, graph=self.memory.graph))
 
-        # 实时拓扑变更先冻结新骨架边并分配独立于几何 published_ns 的骨架发布时间，绝不覆写既有局部几何修正
-        topo_sig_now = self._current_topology_sig()
-        topo_sig_changed = topo_sig_now != self._synced_topology_sig
+        # 实时拓扑变更先冻结新骨架边并分配严格递增的骨架发布时间，绝不写回旧时刻或覆写既有局部几何修正
         skel_pub_ns: int | None = None
         skel_pub_rev: int | None = None
         topo_updated = False
@@ -2022,11 +2084,7 @@ class HabitatWorldDaemon:
                 if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
             )
             latest_hist_skel = self._skeleton_history[-1][2] if self._skeleton_history else ()
-            if (
-                (skel_changed or cur_skel != latest_hist_skel or topo_sig_changed)
-                and as_of_ns is _UNSET
-                and pose_revision is _UNSET
-            ):
+            if (skel_changed or cur_skel != latest_hist_skel or topo_sig_changed) and not explicit_bound:
                 snap_ts = self._next_event_ns(self.memory.allocate_step_seq())
                 eff_ns = snap_ts
                 skel_pub_ns = snap_ts
@@ -2046,6 +2104,12 @@ class HabitatWorldDaemon:
             fresh_ret = TreeGraphRetriever(delta_stream=prev_stream)
             fresh_ret.appearance_index = prev_app
             self.tree_retriever = fresh_ret
+            if self.hybrid_store is not None:
+                self.hybrid_store.skeleton_edges = [
+                    e
+                    for e in self.hybrid_store.skeleton_edges
+                    if getattr(e, "relation", None) not in ("stair_link", "doorway_pass")
+                ]
         live_sig_now = (self._ledger_mutation_gen, self.pose_revision)
         skeleton_only = bool(
             not rebuilt_hybrid
@@ -2063,6 +2127,13 @@ class HabitatWorldDaemon:
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
         )
+        if rebuilt_hybrid and self.hybrid_store is not None:
+            self._replay_skeleton_history(
+                self.tree_retriever,
+                self.hybrid_store,
+                max_ns=eff_ns,
+                max_rev=eff_rev,
+            )
         if not skeleton_only and self._applied_local_updates:
             self._replay_local_updates(
                 self.tree_retriever,
@@ -2191,9 +2262,21 @@ class HabitatWorldDaemon:
 
             if self.tree_retriever is not None:
                 rebuilt_in_stage = bool(self._hybrid_dirty and staged_ledger._observations)
+                staged_topo_edges: list[Any] = []
                 if rebuilt_in_stage:
                     staged_ret = TreeGraphRetriever(delta_stream=copy.deepcopy(prev_stream))
                     staged_ret.appearance_index = copy.deepcopy(live_app)  # type: ignore[assignment]
+                    if staged_hybrid is not None:
+                        staged_topo_edges = [
+                            e
+                            for e in staged_hybrid.skeleton_edges
+                            if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
+                        ]
+                        staged_hybrid.skeleton_edges = [
+                            e
+                            for e in staged_hybrid.skeleton_edges
+                            if getattr(e, "relation", None) not in ("stair_link", "doorway_pass")
+                        ]
                 else:
                     staged_ret = copy.deepcopy(self.tree_retriever)
                 if staged_skel_changed:
@@ -2216,6 +2299,17 @@ class HabitatWorldDaemon:
                     as_of_ns=ts_ns,
                     pose_revision=rev_int,
                 )
+                if rebuilt_in_stage and staged_hybrid is not None:
+                    self._replay_skeleton_history(
+                        staged_ret,
+                        staged_hybrid,
+                        ledger=staged_ledger,
+                        max_ns=ts_ns,
+                        max_rev=rev_int,
+                        extra_topology_edges=(staged_topo_edges if staged_skel_changed else None),
+                        extra_ts=ts_ns,
+                        extra_rev=rev_int,
+                    )
                 applied_clean_updates: dict[str, tuple[str, list[float]]] = {}
                 if clean_local_updates:
                     for nid, upd_pair in clean_local_updates.items():
@@ -2308,21 +2402,29 @@ class HabitatWorldDaemon:
         }
 
     @staticmethod
-    def _deferred_query_matches(query: str, label: str, d_query: str) -> bool:
-        """判断延迟扫描发现记录的标签或检索词是否与当前查询语义匹配（空查询不泛化召回）。"""
+    def _deferred_query_match_tier(query: str, label: str, d_query: str) -> int:
+        """对延迟扫描发现执行分级匹配：完整类别/别名/整串命中为 2 级，仅部分词重合为 1 级，不匹配为 0 级。"""
         q_str = str(query or "").strip()
         if not q_str:
-            return False
-        q_tokens = {tok for tok in q_str.lower().replace("_", " ").split() if len(tok) >= 2}
+            return 0
+        q_norm = " ".join(q_str.lower().replace("_", " ").split())
+        q_tokens = {tok for tok in q_norm.split() if len(tok) >= 2}
         lbl = str(label or "").strip()
         dq = str(d_query or "").strip()
-        lbl_tokens = set(lbl.lower().replace("_", " ").split())
-        dq_tokens = set(dq.lower().replace("_", " ").split())
-        return bool(
-            (q_tokens and (q_tokens <= lbl_tokens or (q_tokens & lbl_tokens) or q_tokens <= dq_tokens or (q_tokens & dq_tokens)))
-            or (lbl and label_strict_match(q_str, lbl))
+        lbl_norm = " ".join(lbl.lower().replace("_", " ").split())
+        dq_norm = " ".join(dq.lower().replace("_", " ").split())
+        lbl_tokens = set(lbl_norm.split()) if lbl_norm else set()
+        dq_tokens = set(dq_norm.split()) if dq_norm else set()
+        if (
+            (lbl and label_strict_match(q_str, lbl))
             or (dq and label_strict_match(q_str, dq))
-        )
+            or (q_norm and (q_norm == lbl_norm or q_norm == dq_norm))
+            or (q_tokens and (q_tokens <= lbl_tokens or q_tokens <= dq_tokens))
+        ):
+            return 2
+        if q_tokens and ((q_tokens & lbl_tokens) or (q_tokens & dq_tokens)):
+            return 1
+        return 0
 
     def query_world_memory(
         self,
@@ -2529,13 +2631,14 @@ class HabitatWorldDaemon:
                     )
                 )
 
-        # 先从可见因果账本按查询召回纯 2D 延迟发现帧，与检索树/图召回候选共同参与关键帧限额
-        disc_kf_best: dict[str, tuple[float, int, ImmutableObservation]] = {}
+        # 先从可见因果账本按分级匹配（完整类别/别名优先于部分词重合）召回纯 2D 延迟发现帧，再参与关键帧限额
+        disc_kf_best: dict[str, tuple[int, float, int, ImmutableObservation]] = {}
         if q_str:
             for disc in self.causal_ledger._deferred_discoveries.values():
                 if int(disc.learned_ns) > eff_ns:
                     continue
-                if not self._deferred_query_matches(q_str, disc.label, disc.query):
+                tier = self._deferred_query_match_tier(q_str, disc.label, disc.query)
+                if tier <= 0:
                     continue
                 d_obs = _visible_obs(disc.observation_id)
                 if d_obs is None:
@@ -2549,13 +2652,17 @@ class HabitatWorldDaemon:
                     continue
                 raw_sc = float(disc.score)
                 cur_best = disc_kf_best.get(d_obs.observation_id)
-                if cur_best is None or (raw_sc, int(disc.learned_ns)) > (cur_best[0], cur_best[1]):
-                    disc_kf_best[d_obs.observation_id] = (raw_sc, int(disc.learned_ns), d_obs)
+                if cur_best is None or (tier, raw_sc, int(disc.learned_ns)) > (
+                    cur_best[0],
+                    cur_best[1],
+                    cur_best[2],
+                ):
+                    disc_kf_best[d_obs.observation_id] = (tier, raw_sc, int(disc.learned_ns), d_obs)
         disc_seeds: list[tuple[str, ImmutableObservation, float, float, int, tuple[str, ...]]] = [
             (oid, d_obs, sc, sc, 0, ("deferred_discovery",))
-            for oid, (sc, _lns, d_obs) in sorted(
+            for oid, (_tier, sc, _lns, d_obs) in sorted(
                 disc_kf_best.items(),
-                key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+                key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
             )
         ]
 
@@ -2675,15 +2782,16 @@ class HabitatWorldDaemon:
             hits: list[dict[str, Any]] = []
             hit_rgbs: list[str] = []
 
-            # 先从可见账本按查询召回已落账 2D/3D 发现帧，再与普通候选帧合并限额，避免被 max_kfs 截断丢失
-            disc_best_by_kf: dict[str, tuple[float, int]] = {}
+            # 先从可见账本按分级查询（完整匹配优先于部分词重合）召回已落账发现帧，再与普通候选合并限额
+            disc_best_by_kf: dict[str, tuple[int, float, int]] = {}
             if q_str:
                 for disc in prefix.get("deferred_discoveries", ()):
                     if int(disc.get("learned_ns", eff_ns + 1)) > eff_ns:
                         continue
-                    if not self._deferred_query_matches(
+                    tier = self._deferred_query_match_tier(
                         q_str, str(disc.get("label") or ""), str(disc.get("query") or "")
-                    ):
+                    )
+                    if tier <= 0:
                         continue
                     d_kf = str(disc.get("observation_id") or "").strip()
                     if not d_kf:
@@ -2701,13 +2809,13 @@ class HabitatWorldDaemon:
                     raw_sc = float(disc.get("score", 0.0))
                     lns = int(disc.get("learned_ns", 0))
                     prev_b = disc_best_by_kf.get(d_kf)
-                    if prev_b is None or (raw_sc, lns) > prev_b:
-                        disc_best_by_kf[d_kf] = (raw_sc, lns)
+                    if prev_b is None or (tier, raw_sc, lns) > prev_b:
+                        disc_best_by_kf[d_kf] = (tier, raw_sc, lns)
             ordered_kf_ids: list[str] = [
                 k
                 for k, _ in sorted(
                     disc_best_by_kf.items(),
-                    key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+                    key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
                 )
             ]
             seen_cand_kfs: set[str] = set(ordered_kf_ids)
@@ -2783,7 +2891,8 @@ class HabitatWorldDaemon:
                         continue
                     lbl = str(disc.get("label") or "").strip()
                     d_query = str(disc.get("query") or "").strip()
-                    if q_str and not self._deferred_query_matches(q_str, lbl, d_query):
+                    tier = self._deferred_query_match_tier(q_str, lbl, d_query) if q_str else 2
+                    if tier <= 0:
                         continue
                     raw_sc = float(disc.get("score", 0.0))
                     matched_hist.append(
@@ -2791,6 +2900,7 @@ class HabitatWorldDaemon:
                             "keyframe_id": kf_id,
                             "pose_xyz": pose_xyz,
                             "label": lbl,
+                            "_match_tier": tier,
                             "_raw_score": raw_sc,
                             "score": round(raw_sc, 2),
                             "box_px": list(disc.get("box_px") or []),
@@ -2804,11 +2914,14 @@ class HabitatWorldDaemon:
                         matched_hist,
                         key=lambda item: (
                             1 if "box_px" in item else 0,
+                            int(item.get("_match_tier", 2)),
                             float(item["_raw_score"]),
                             int(item["learned_ns"]),
                         ),
                     )
-                    best_hist = {k: v for k, v in best_hist.items() if k != "_raw_score"}
+                    best_hist = {
+                        k: v for k, v in best_hist.items() if k not in ("_raw_score", "_match_tier")
+                    }
                     hits.append(best_hist)
                     if resolved_rgb is not None and resolved_rgb not in hit_rgbs:
                         hit_rgbs.append(resolved_rgb)

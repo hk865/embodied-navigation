@@ -12,6 +12,7 @@ from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
+    is_valid_real_depth_array,
     measure_detection_foreground_surface,
 )
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
@@ -281,15 +282,7 @@ class ObjectNavFinishVerifier:
             meas_T_wb: Any = None
             meas_origin_xy: tuple[float, float] | None = None
             meas_origin_yaw: float | None = None
-            live_depth_ok = (
-                isinstance(depth_m, np.ndarray)
-                and (
-                    depth_m.ndim == 2
-                    or (depth_m.ndim == 3 and depth_m.shape[2] == 1)
-                )
-                and depth_m.shape[0] > 0
-                and depth_m.shape[1] > 0
-            )
+            live_depth_ok = is_valid_real_depth_array(depth_m)
             if (
                 sim is not None
                 and hasattr(self.daemon, "_resolve_view_pose_mem")
@@ -394,7 +387,7 @@ class ObjectNavFinishVerifier:
                 origin_world_xy=meas_origin_xy,
                 origin_yaw_rad=meas_origin_yaw,
             )
-            if measured_surface_m is None:
+            if measured_surface_m is None or not math.isfinite(float(measured_surface_m)):
                 res = FinishCheckResult(
                     allowed=False,
                     reason="unmeasurable_surface_distance_for_gate",

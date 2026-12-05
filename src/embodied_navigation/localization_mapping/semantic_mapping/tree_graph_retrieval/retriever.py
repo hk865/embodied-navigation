@@ -106,7 +106,7 @@ class TreeGraphRetriever:
         self._obs_seg_id: dict[str, str] = {}
         self._ledger_instance_nids: set[str] = set()
         self._active_skeleton_attachments: dict[
-            str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]]]
+            str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int]
         ] = {}
         self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
         self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
@@ -700,6 +700,9 @@ class TreeGraphRetriever:
                 anchor,
                 end,
                 tuple(sorted(source_ids)),
+                tuple(round(float(v), 5) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
+                tuple(round(float(v), 5) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
+                round(float(getattr(edge, "clearance_m", 0.0) or 0.0), 5),
             )
             desired_skel[str(edge.edge_id)] = (edge, source_ids, sig, ts, rev)
 
@@ -719,7 +722,7 @@ class TreeGraphRetriever:
         )
         just_revoked_eids: set[str] = set()
         for old_eid in list(self._active_skeleton_attachments.keys()):
-            old_sig, old_g_eids, old_tree_links = self._active_skeleton_attachments[old_eid]
+            old_sig, old_g_eids, old_tree_links, _old_ts, _old_rev = self._active_skeleton_attachments[old_eid]
             cur_item = desired_skel.get(old_eid)
             if cur_item is not None and cur_item[2] == old_sig:
                 continue
@@ -753,9 +756,9 @@ class TreeGraphRetriever:
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
             existing_att = self._active_skeleton_attachments.get(edge_key)
             if existing_att is not None:
-                # 即使骨架边本身未换端，后续新增的有效实例链接也必须增量补挂次级父节点归属
+                # 即使骨架边本身未换端，后续新增的有效实例链接也必须沿用该边自身的发布时间/修订补挂次级归属，绝不因另添新边被推高
                 if edge.relation in ("doorway_pass", "stair_link"):
-                    _old_sig, _old_g_eids, cur_tree_links = existing_att
+                    _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev = existing_att
                     anchor = edge.anchor_observation_id
                     end = edge.end_anchor_observation_id or anchor
                     kind = "room" if edge.relation == "doorway_pass" else "floor"
@@ -772,8 +775,8 @@ class TreeGraphRetriever:
                         edge_id=str(edge.edge_id),
                         source_ids=source_ids,
                         endpoints=ep_rids,
-                        write_ts=ts,
-                        write_rev=rev,
+                        write_ts=edge_ts,
+                        write_rev=edge_rev,
                         tree_links=cur_tree_links,
                     )
                 continue
@@ -850,7 +853,7 @@ class TreeGraphRetriever:
                 distance_gated=relation not in ("doorway_pass", "stair_link")),
                 bidirectional=True)
             g_eids.append(skel_eid)
-            self._active_skeleton_attachments[edge_key] = (sig, g_eids, tree_links)
+            self._active_skeleton_attachments[edge_key] = (sig, g_eids, tree_links, write_ts, write_rev)
 
     def _reconcile_skeleton_secondary_instances(
         self,

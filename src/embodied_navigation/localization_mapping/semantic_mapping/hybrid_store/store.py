@@ -560,23 +560,44 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
 
             obs_K = calibration(K, "K")
             obs_T_bc = calibration(T_body_cam_optical, "T_body_cam_optical")
-            depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+            try:
+                depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+            except (TypeError, ValueError, OverflowError):
+                if tolerate_invalid_frames:
+                    continue
+                raise
             if not math.isfinite(depth_scale) or depth_scale <= 0.0:
                 continue
+            # 任一已声明尺寸必须精确匹配深度图尺寸；且 Habitat RGB-D 帧在容错模式下必须具备完整宽高、内参 K 与外参 T_bc
+            is_habitat_rgbd = str(row.get("frame_id") or "").startswith("habitat_rgbd:") or (
+                meta.get("camera_convention") == "pinhole_optical"
+            )
+            if tolerate_invalid_frames and is_habitat_rgbd:
+                if (
+                    "height" not in meta
+                    or "width" not in meta
+                    or obs_K is None
+                    or obs_T_bc is None
+                ):
+                    continue
             try:
                 depth_m = load_depth_16bit_png(dpath, scale_m_per_unit=depth_scale)
             except (OSError, ValueError):
                 # 损坏或无法解码的冻结深度图仅跳过该帧 3D 重建，保留显式内/外参校验的 ValueError 语义
                 continue
-            # 若观测记录绑定了期望尺寸，则禁止将异尺寸（例如被篡改的 32x32 PNG）按旧内参 K 错误反投影
-            if "height" in meta and "width" in meta:
-                try:
-                    exp_h = int(meta["height"])
-                    exp_w = int(meta["width"])
-                except (TypeError, ValueError):
-                    continue
-                if exp_h <= 0 or exp_w <= 0 or int(depth_m.shape[0]) != exp_h or int(depth_m.shape[1]) != exp_w:
-                    continue
+            dim_mismatch = False
+            for dim_key, actual_dim in (("height", int(depth_m.shape[0])), ("width", int(depth_m.shape[1]))):
+                if dim_key in meta:
+                    try:
+                        exp_dim = int(meta[dim_key])
+                    except (TypeError, ValueError, OverflowError):
+                        dim_mismatch = True
+                        break
+                    if exp_dim <= 0 or actual_dim != exp_dim:
+                        dim_mismatch = True
+                        break
+            if dim_mismatch:
+                continue
             eff_conv = convention or meta.get(
                 "camera_convention",
                 "pinhole_optical" if obs_T_bc is not None else "robotics_zup",
@@ -608,7 +629,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                         convention=eff_conv,
                         stride=stride,
                     )
-                except (ValueError, TypeError, np.linalg.LinAlgError):
+                except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError):
                     continue
             else:
                 pts_w = backproject_depth_16bit_to_points(

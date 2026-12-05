@@ -1902,6 +1902,63 @@ def _run_official_benchmark_locked(
 
     ordered_keys = [_ep_key(ep, eff_ep_id, occ) for ep, eff_ep_id, _, occ, _ in ep_slots]
 
+    def _is_finite_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+    def _resume_subtask_row_has_required_metrics(
+        row: Mapping[str, Any], ep_scene_id: str, sub_idx: int
+    ) -> bool:
+        # 严格校验子任务行完成/跳过状态所需的必需对账与评分字段，防止删字段缩水或篡改评分后被续跑复用
+        valid_gt_raw = row.get("valid_gt", True)
+        if not isinstance(valid_gt_raw, bool):
+            return False
+        parity_map = row.get("official_parity")
+        headline_map = row.get("headline_metrics")
+        if not isinstance(parity_map, Mapping) or not isinstance(headline_map, Mapping):
+            return False
+        for metric_k in ("sr", "osr", "spl"):
+            if not _is_finite_num(headline_map.get(metric_k)):
+                return False
+        for col_name, _crit, _rad in DEFAULT_PARITY_COLUMNS:
+            col_entry = parity_map.get(col_name)
+            if not isinstance(col_entry, Mapping):
+                return False
+            for metric_k in ("sr", "osr", "spl"):
+                if not _is_finite_num(col_entry.get(metric_k)):
+                    return False
+        skipped = str(row.get("skipped_reason") or "").strip()
+        if not valid_gt_raw or skipped:
+            recomputed = evaluate_subtask_parity(row, scene_id=ep_scene_id, subtask_index=sub_idx)["metrics"]
+            return all(
+                abs(float(parity_map[c][m]) - float(recomputed[c][m])) <= 1e-9
+                for c, _, _ in DEFAULT_PARITY_COLUMNS
+                for m in ("sr", "osr", "spl")
+            )
+        if not isinstance(row.get("stop_called"), bool):
+            return False
+        if row["stop_called"]:
+            if not _is_finite_num(row.get("optimal_geodesic_m")) or float(row["optimal_geodesic_m"]) < 0.0:
+                return False
+            if not (_is_finite_num(row.get("traveled_m")) or _is_finite_num(row.get("first_stop_traveled_m"))):
+                return False
+            has_outcome_geo = (
+                _is_finite_num(row.get("first_stop_gt_geo_m"))
+                or _is_finite_num(row.get("end_gt_geo_m"))
+                or row.get("first_stop_status") == "unreachable"
+            )
+            if not has_outcome_geo:
+                return False
+        for metric_k in ("sr", "osr", "spl", "first_stop_sr"):
+            if metric_k in row and row[metric_k] is not None and not _is_finite_num(row[metric_k]):
+                return False
+        # 若原始 row 显式声明了子任务级 sr/osr/spl，至少要求与 official_parity 口径非空自洽
+        recomputed = evaluate_subtask_parity(row, scene_id=ep_scene_id, subtask_index=sub_idx)["metrics"]
+        for c, _, _ in DEFAULT_PARITY_COLUMNS:
+            for m in ("sr", "osr", "spl"):
+                if abs(float(parity_map[c][m]) - float(recomputed[c][m])) > 1e-9:
+                    return False
+        return True
+
     def _resume_matches(
         existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any], eff_ep_id: str
     ) -> bool:
@@ -1917,19 +1974,22 @@ def _run_official_benchmark_locked(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
         ):
             return False
-        # 严格校验回执实际 subtasks 数量、唯一性与 ID 集合，防止缺失或重复子任务缩减分母后被续跑复用
+        # 严格校验回执实际 subtasks 数量、顺序、未裁剪字符串精确 ID 及必需评分字段，防止反序/空白 ID/缺字段被复用
         existing_subtasks = existing.get("subtasks")
         if not isinstance(existing_subtasks, list) or len(existing_subtasks) != len(ep.subtasks):
             return False
-        if not all(isinstance(row, Mapping) for row in existing_subtasks):
-            return False
-        actual_sub_ids = [str(row.get("subtask_id") or "").strip() for row in existing_subtasks]
-        expected_sub_ids = [str(st.subtask_id).strip() for st in ep.subtasks]
-        if (
-            not all(actual_sub_ids)
-            or len(set(actual_sub_ids)) != len(actual_sub_ids)
-            or set(actual_sub_ids) != set(expected_sub_ids)
-        ):
+        expected_sub_ids = [str(st.subtask_id) for st in ep.subtasks]
+        actual_sub_ids: list[str] = []
+        for idx_s, row in enumerate(existing_subtasks, start=1):
+            if not isinstance(row, Mapping):
+                return False
+            raw_sid = row.get("subtask_id")
+            if not isinstance(raw_sid, str) or not raw_sid:
+                return False
+            actual_sub_ids.append(raw_sid)
+            if not _resume_subtask_row_has_required_metrics(row, ep.scene_id, idx_s):
+                return False
+        if actual_sub_ids != expected_sub_ids or len(set(actual_sub_ids)) != len(actual_sub_ids):
             return False
         if detect_ingest_parity_violation(existing, run_config=exp_cfg) is not None:
             return False

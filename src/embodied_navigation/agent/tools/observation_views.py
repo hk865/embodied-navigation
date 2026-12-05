@@ -655,6 +655,25 @@ def detect_ingest_parity_violation(
     return None
 
 
+def is_valid_real_depth_array(raw_depth: Any) -> bool:
+    """校验深度数组为受支持的实数数值数组且形状符合 2D 或单通道 3D（拒绝布尔、字符串、对象与复数）。"""
+    if not isinstance(raw_depth, np.ndarray):
+        return False
+    if np.issubdtype(raw_depth.dtype, np.bool_) or not (
+        np.issubdtype(raw_depth.dtype, np.floating)
+        or np.issubdtype(raw_depth.dtype, np.integer)
+    ):
+        return False
+    if raw_depth.ndim == 2:
+        return raw_depth.shape[0] > 0 and raw_depth.shape[1] > 0
+    return (
+        raw_depth.ndim == 3
+        and raw_depth.shape[0] > 0
+        and raw_depth.shape[1] > 0
+        and raw_depth.shape[2] == 1
+    )
+
+
 def measure_detection_foreground_surface(
     depth_m: np.ndarray | None,
     det: Any,
@@ -670,6 +689,8 @@ def measure_detection_foreground_surface(
     origin_yaw_rad: float | None = None,
 ) -> tuple[float | None, float | None]:
     """测量检测前景相对当前机器人基座的水平距离（米）与当前实时方位角（度）。"""
+    if depth_m is not None and not is_valid_real_depth_array(depth_m):
+        return None, None
     if depth_m is not None and isinstance(depth_m, np.ndarray) and depth_m.ndim >= 2 and depth_m.size > 0:
         arr = depth_m[:, :, 0] if depth_m.ndim == 3 else depth_m
         h, w = int(arr.shape[0]), int(arr.shape[1])
@@ -755,7 +776,10 @@ def measure_detection_foreground_surface(
                         if math.hypot(med_bx, med_by) > 1e-6
                         else None
                     )
-                return round(float(np.percentile(horiz, float(percentile))), 3), bearing_out
+                dist_out = round(float(np.percentile(horiz, float(percentile))), 3)
+                if not math.isfinite(dist_out):
+                    return None, None
+                return dist_out, bearing_out
 
     if T_world_body is not None and origin_world_xy is not None:
         return None, None
