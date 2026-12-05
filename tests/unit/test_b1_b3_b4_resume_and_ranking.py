@@ -1096,20 +1096,80 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(rep_planless_shrunk["denominator_reconciliation"]["scenes_crashed"], 0)
                 self.assertEqual(rep_planless_shrunk["splits"]["all"]["overall"]["n_crashed"], 0)
 
-                # 从整集 SR=1 起步的完好 ok 回执出发：surround4 实测仅 ["front"] 时必须从 1.0 同步跌落至 0.0 并退出完成集
-                full_win_doc = copy.deepcopy(base_doc)
-                full_win_doc["subtasks"] = [copy.deepcopy(base_doc["subtasks"][0])]
-                full_win_doc["subtasks_count"] = 1
-                full_win_doc["episode_all_subtasks_sr_0_25m"] = 1.0
-                full_win_doc["episode_all_subtasks_sr_1_0m"] = 1.0
-                full_win_doc["episode_headline_sr"] = 1.0
+                # 1) 裁剪子任务却保留双子任务冻结 run_config.subtask_ids 的回执，必须在离线无计划回放与在线汇总双入口均判 corrupt 且 n_crashed=0
+                from dataclasses import replace as _dc_replace
+                import hashlib as _hashlib2
+
+                clipped_win_doc = copy.deepcopy(base_doc)
+                clipped_win_doc["subtasks"] = [copy.deepcopy(base_doc["subtasks"][0])]
+                clipped_win_doc["subtasks_count"] = 1
+                clipped_win_doc["episode_all_subtasks_sr_0_25m"] = 1.0
+                clipped_win_doc["episode_all_subtasks_sr_1_0m"] = 1.0
+                clipped_win_doc["episode_headline_sr"] = 1.0
+                clipped_dir = root / "clipped_frozen_subtask_ids"
+                (clipped_dir / "episodes" / "sc6").mkdir(parents=True, exist_ok=True)
+                (clipped_dir / "episodes" / "sc6" / "ep_6.json").write_text(
+                    json.dumps(clipped_win_doc),
+                    encoding="utf-8",
+                )
+                rep_clipped = replay_run_directory(clipped_dir)
+                self.assertTrue(rep_clipped["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_clipped["denominator_reconciliation"]["scenes_crashed"], 0)
+                self.assertEqual(rep_clipped["splits"]["all"]["overall"]["n_crashed"], 0)
+                sum_clipped = official.summarize_official_benchmark_records(
+                    [clipped_win_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_clipped["episodes_corrupt"], 1)
+                self.assertEqual(sum_clipped["episodes_completed_ok"], 0)
+                self.assertEqual(sum_clipped["episodes_crashed"], 0)
+
+                # 2) 用真实单任务规格造合法 100% 满分正例 full_win_doc（run_config 与 subtasks 完整自洽）
+                ep_single = _dc_replace(
+                    ep6,
+                    episode_id="ep_single",
+                    subtasks=(ep6.subtasks[0],),
+                )
+                rc_single = dict(base_doc["run_config"])
+                rc_single["episode_id"] = "ep_single"
+                rc_single["subtasks_count"] = 1
+                rc_single["subtask_ids"] = [ep6.subtasks[0].subtask_id]
+                rc_single.pop("fingerprint_sha256", None)
+                rc_single["fingerprint_sha256"] = _hashlib2.sha256(
+                    json.dumps(rc_single, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                raw_single_win = {
+                    "subtasks": [copy.deepcopy(base_doc["subtasks"][0])],
+                    "total_traveled_m": float(base_doc["total_traveled_m"]),
+                    "sr": 1.0,
+                    "first_stop_sr": 1.0,
+                    "osr": 1.0,
+                    "spl": 1.0,
+                    "wall_s": 0.5,
+                    "false_stops": 0,
+                    "total_primitives": 1,
+                    "observed_ingest_view_names": ["front"],
+                    "missing_ingest_view_names": [],
+                    "incomplete_surround_frames": 0,
+                    "vlm_region_summary_metrics": {"calls": 0, "skipped_budget": 0, "prompt_tokens": 0, "completion_tokens": 0},
+                    "dual_radius_summary": {"n_included": 1},
+                }
+                full_win_doc = official._enrich_episode_record(
+                    ep_single,
+                    raw_single_win,
+                    resolved_scene=str(base_doc["resolved_scene_path"]),
+                    run_config=rc_single,
+                )
                 sum_full_win = official.summarize_official_benchmark_records(
                     [full_win_doc],
                     benchmark="objectnav_v2",
                     total_target_episodes=1,
                 )
                 self.assertEqual(sum_full_win["episodes_completed_ok"], 1)
+                self.assertEqual(sum_full_win["episode_all_subtasks_sr_0_25m"], 1.0)
                 self.assertEqual(sum_full_win["episode_all_subtasks_sr_1_0m"], 1.0)
+                self.assertEqual(sum_full_win["episode_headline_sr"], 1.0)
                 self.assertEqual(sum_full_win["headline_metrics"]["sr_completed_ok"], 1.0)
 
                 ok_bad_views = copy.deepcopy(full_win_doc)
@@ -1121,8 +1181,6 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     rc_bv["subtasks_count"] = 1
                     rc_bv["subtask_ids"] = [full_win_doc["subtasks"][0]["subtask_id"]]
                     rc_bv.pop("fingerprint_sha256", None)
-                    import hashlib as _hashlib2
-
                     rc_bv["fingerprint_sha256"] = _hashlib2.sha256(
                         json.dumps(rc_bv, sort_keys=True, separators=(",", ":")).encode()
                     ).hexdigest()
@@ -1262,13 +1320,24 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(sum_raw_mid["episode_all_subtasks_sr_0_25m"], 0.0)
                 self.assertEqual(sum_raw_mid["episode_all_subtasks_sr_1_0m"], 1.0)
                 self.assertEqual(sum_raw_mid["episode_headline_sr"], 0.0)
-                sum_raw_mid_ovon = official.summarize_official_benchmark_records(
-                    [raw_runner_mid],
-                    benchmark="hm3d_ovon",
-                    total_target_episodes=1,
-                )
-                self.assertEqual(sum_raw_mid_ovon["episode_headline_sr"], 1.0)
-                self.assertEqual(sum_raw_mid_ovon["episode_all_subtasks_sr_0_25m"], 0.0)
+                # 切换评分口径 hm3d_objectnav_legacy_1m (vp_geo_1_0m)：同源 0.50m 样本的 runner 与正式回执 headline SR 均必须为 1.0
+                for prof_name, exp_hl in (("hm3d_objectnav_v2", 0.0), ("hm3d_objectnav_legacy_1m", 1.0)):
+                    s_r_p = official.summarize_official_benchmark_records(
+                        [raw_runner_mid],
+                        benchmark="objectnav_v2",
+                        total_target_episodes=1,
+                        parity_profile=prof_name,
+                    )
+                    s_p_p = official.summarize_official_benchmark_records(
+                        [persisted_mid],
+                        benchmark="objectnav_v2",
+                        total_target_episodes=1,
+                        parity_profile=prof_name,
+                    )
+                    self.assertEqual(s_r_p["episode_headline_sr"], exp_hl, msg=prof_name)
+                    self.assertEqual(s_p_p["episode_headline_sr"], exp_hl, msg=prof_name)
+                    self.assertEqual(s_r_p["completed_ok_episode_headline_sr"], exp_hl, msg=prof_name)
+                    self.assertEqual(s_p_p["completed_ok_episode_headline_sr"], exp_hl, msg=prof_name)
 
                 sum_pair_raw = official.summarize_official_benchmark_records(
                     [raw_runner_win, raw_runner_mid],
@@ -1306,12 +1375,18 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(sum_raw_fail["episode_all_subtasks_sr_1_0m"], 0.0)
                 self.assertEqual(sum_raw_fail["episode_headline_sr"], 0.0)
 
-                # 单点损坏（崩溃官方回执删 subtasks、ok 回执单删 episode_all_subtasks_sr_1_0m、ok 回执 top-level sr=None）
-                # 在离线 replay_run_directory 与在线 summarize_official_benchmark_records 中必须同口径判 corrupt 且 n_crashed=0
+                # 单点损坏（崩溃官方回执删 subtasks、崩溃空 subtasks=[]/subtasks_count=0、删整集 SR、数值 null、三项 SR 单比特 0<->1 翻转）
+                # 在离线 replay_run_directory（含 scenes_crashed==0）与在线 summarize_official_benchmark_records 中同口径判 corrupt，并核对错误原因键名
                 crashed_no_subs = copy.deepcopy(full_win_doc)
                 crashed_no_subs["status"] = "crashed"
                 crashed_no_subs["subtasks_count"] = 1
                 crashed_no_subs.pop("subtasks", None)
+
+                crashed_empty_subs = copy.deepcopy(full_win_doc)
+                crashed_empty_subs.pop("run_config", None)
+                crashed_empty_subs["status"] = "crashed"
+                crashed_empty_subs["subtasks"] = []
+                crashed_empty_subs["subtasks_count"] = 0
 
                 ok_no_ep10 = copy.deepcopy(full_win_doc)
                 ok_no_ep10.pop("episode_all_subtasks_sr_1_0m", None)
@@ -1319,11 +1394,49 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 ok_null_sr = copy.deepcopy(full_win_doc)
                 ok_null_sr["sr"] = None
 
-                for mut_tag, mut_doc in (
-                    ("crashed_missing_subtasks", crashed_no_subs),
-                    ("ok_missing_ep_sr_1_0m", ok_no_ep10),
-                    ("ok_null_top_sr", ok_null_sr),
+                ok_null_wall = copy.deepcopy(full_win_doc)
+                ok_null_wall["wall_s"] = None
+
+                ok_null_fs = copy.deepcopy(full_win_doc)
+                ok_null_fs["false_stops"] = None
+
+                ok_null_prim = copy.deepcopy(full_win_doc)
+                ok_null_prim["total_primitives"] = None
+
+                mut_cases: list[tuple[str, dict[str, Any], str | None]] = [
+                    ("crashed_missing_subtasks", crashed_no_subs, None),
+                    ("crashed_empty_subtasks", crashed_empty_subs, None),
+                    ("ok_missing_ep_sr_1_0m", ok_no_ep10, "episode_all_subtasks_sr_1_0m"),
+                    ("ok_null_top_sr", ok_null_sr, "sr"),
+                    ("ok_null_wall_s", ok_null_wall, "wall_s"),
+                    ("ok_null_false_stops", ok_null_fs, "false_stops"),
+                    ("ok_null_total_primitives", ok_null_prim, "total_primitives"),
+                ]
+                raw_single_fail = copy.deepcopy(raw_single_win)
+                raw_single_fail["subtasks"][0]["end_gt_geo_m"] = 2.5
+                raw_single_fail["subtasks"][0]["first_stop_gt_geo_m"] = 2.5
+                raw_single_fail["subtasks"][0]["sr"] = 0.0
+                raw_single_fail["subtasks"][0]["first_stop_sr"] = 0.0
+                raw_single_fail["subtasks"][0]["spl"] = 0.0
+                full_zero_doc = official._enrich_episode_record(
+                    ep_single,
+                    raw_single_fail,
+                    resolved_scene=str(base_doc["resolved_scene_path"]),
+                    run_config=rc_single,
+                )
+                for sr_key in (
+                    "episode_all_subtasks_sr_0_25m",
+                    "episode_all_subtasks_sr_1_0m",
+                    "episode_headline_sr",
                 ):
+                    flip_to_zero = copy.deepcopy(full_win_doc)
+                    flip_to_zero[sr_key] = 0.0
+                    mut_cases.append((f"flip_1_to_0_{sr_key}", flip_to_zero, sr_key))
+                    flip_to_one = copy.deepcopy(full_zero_doc)
+                    flip_to_one[sr_key] = 1.0
+                    mut_cases.append((f"flip_0_to_1_{sr_key}", flip_to_one, sr_key))
+
+                for mut_tag, mut_doc, exp_err_substr in mut_cases:
                     mut_dir = root / f"parity_corrupt_{mut_tag}"
                     (mut_dir / "episodes" / "sc6").mkdir(parents=True, exist_ok=True)
                     (mut_dir / "episodes" / "sc6" / "ep_6.json").write_text(
@@ -1331,7 +1444,9 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                         encoding="utf-8",
                     )
                     rep_mut = replay_run_directory(mut_dir)
-                    self.assertTrue(rep_mut["denominator_reconciliation"]["reports_corrupt"], msg=mut_tag)
+                    corrupt_map = rep_mut["denominator_reconciliation"]["reports_corrupt"]
+                    self.assertTrue(corrupt_map, msg=mut_tag)
+                    self.assertEqual(rep_mut["denominator_reconciliation"]["scenes_crashed"], 0, msg=mut_tag)
                     self.assertEqual(rep_mut["splits"]["all"]["overall"]["n_crashed"], 0, msg=mut_tag)
                     sum_mut_doc = official.summarize_official_benchmark_records(
                         [mut_doc],
@@ -1341,6 +1456,49 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     self.assertEqual(sum_mut_doc["episodes_corrupt"], 1, msg=mut_tag)
                     self.assertEqual(sum_mut_doc["episodes_crashed"], 0, msg=mut_tag)
                     self.assertEqual(sum_mut_doc["episodes_completed_ok"], 0, msg=mut_tag)
+                    if exp_err_substr is not None:
+                        self.assertIn(exp_err_substr, next(iter(corrupt_map.values())), msg=mut_tag)
+                        self.assertIn(exp_err_substr, sum_mut_doc["corrupt_episodes"][0]["error"], msg=mut_tag)
+
+                # 验证 wall_s=None 与 sr=None 在真实续跑中各自触发实际重跑 1 次
+                for resume_null_tag, resume_null_field in (("wall_s_null", "wall_s"), ("sr_null", "sr")):
+                    r_null_dir = root / f"resume_{resume_null_tag}"
+                    null_runs = [0]
+
+                    class _SingleNullResumeRunner(_ResumeRunner):
+                        def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                            null_runs[0] += 1
+                            return copy.deepcopy(raw_single_win)
+
+                    official.run_official_benchmark(
+                        [ep_single],
+                        benchmark="objectnav_v2",
+                        scene_dataset_config=ep_cfg,
+                        output_dir=r_null_dir,
+                        chat_client=_LocalZeroChat(),
+                        memory_backend="tree_graph",
+                        ingest_views="front",
+                        runner_factory_override=_SingleNullResumeRunner,
+                        sim_factory_override=lambda _s: (lambda: None),
+                    )
+                    self.assertEqual(null_runs[0], 1, msg=resume_null_tag)
+                    art_null = next((r_null_dir / "episodes").rglob("*.json"))
+                    doc_null = json.loads(art_null.read_text(encoding="utf-8"))
+                    doc_null[resume_null_field] = None
+                    art_null.write_text(json.dumps(doc_null), encoding="utf-8")
+                    official.run_official_benchmark(
+                        [ep_single],
+                        benchmark="objectnav_v2",
+                        scene_dataset_config=ep_cfg,
+                        output_dir=r_null_dir,
+                        chat_client=_LocalZeroChat(),
+                        memory_backend="tree_graph",
+                        ingest_views="front",
+                        resume=True,
+                        runner_factory_override=_SingleNullResumeRunner,
+                        sim_factory_override=lambda _s: (lambda: None),
+                    )
+                    self.assertEqual(null_runs[0], 2, msg=resume_null_tag)
 
                 raw_no_scene_dir = root / "raw_runner_no_scene"
                 raw_no_scene_dir.mkdir(parents=True)

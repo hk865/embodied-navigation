@@ -468,8 +468,8 @@ def validate_episode_record_top_level(
     if raw_subs is not None:
         if any(not isinstance(sub, Mapping) for sub in raw_subs):
             raise ValueError("subtasks must be a sequence of mappings")
-        if norm_status == "ok" and len(raw_subs) == 0:
-            raise ValueError("empty subtasks in ok episode report")
+        if (norm_status == "ok" or is_persisted_official or is_runner_summary) and len(raw_subs) == 0:
+            raise ValueError("empty subtasks in episode report")
         sub_list = list(raw_subs)
 
     if is_persisted_official and "subtasks_count" not in rep:
@@ -480,6 +480,20 @@ def validate_episode_record_top_level(
             raise ValueError(f"invalid subtasks_count {sc_top!r}")
         if sub_list is not None and int(sc_top) != len(sub_list):
             raise ValueError(f"subtasks_count mismatch: {int(sc_top)} != {len(sub_list)}")
+
+    run_cfg = rep.get("run_config")
+    if norm_status == "ok" and isinstance(run_cfg, Mapping) and sub_list is not None:
+        if "subtasks_count" in run_cfg:
+            rc_sc = run_cfg["subtasks_count"]
+            if isinstance(rc_sc, bool) or not isinstance(rc_sc, int) or int(rc_sc) != len(sub_list):
+                raise ValueError("run_config subtasks_count mismatch")
+        if "subtask_ids" in run_cfg:
+            rc_sids = run_cfg["subtask_ids"]
+            if not isinstance(rc_sids, (list, tuple)) or any(not isinstance(x, str) or not x for x in rc_sids):
+                raise ValueError("invalid run_config subtask_ids")
+            actual_sids = [str(sub.get("subtask_id") or "") for sub in sub_list]
+            if actual_sids != list(rc_sids):
+                raise ValueError(f"subtasks do not match frozen run_config subtask_ids: {actual_sids!r} != {list(rc_sids)!r}")
 
     if is_persisted_official and norm_status == "ok":
         if (
@@ -504,6 +518,7 @@ def validate_episode_record_top_level(
         "first_stop_sr",
         "osr",
         "spl",
+        "wall_s",
         "episode_all_subtasks_sr_0_25m",
         "episode_all_subtasks_sr_1_0m",
         "episode_headline_sr",
@@ -514,25 +529,40 @@ def validate_episode_record_top_level(
                 raise ValueError(f"null metric field {ep_num_k}")
             if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
                 raise ValueError(f"invalid numeric field {ep_num_k}")
+            if ep_num_k == "wall_s" and float(ev) < 0.0:
+                raise ValueError("invalid negative wall_s")
             if ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
                 raise ValueError(f"invalid binary episode metric {ep_num_k}: {ev!r}")
 
-    vm = rep.get("vlm_region_summary_metrics")
-    if vm is not None:
-        if not isinstance(vm, Mapping):
-            raise ValueError("vlm_region_summary_metrics must be a mapping")
-        for vk, vv in vm.items():
-            if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int) or int(vv) < 0:
-                raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
+    for int_k in ("false_stops", "total_primitives", "total_steps", "incomplete_surround_frames"):
+        if int_k in rep:
+            iv = rep[int_k]
+            if iv is None:
+                if is_persisted_official or is_runner_summary:
+                    raise ValueError(f"null integer field {int_k}")
+                continue
+            if isinstance(iv, bool) or not isinstance(iv, int) or int(iv) < 0:
+                raise ValueError(f"invalid {int_k}")
+
+    if "vlm_region_summary_metrics" in rep:
+        vm = rep["vlm_region_summary_metrics"]
+        if vm is None:
+            if is_persisted_official or is_runner_summary:
+                raise ValueError("null vlm_region_summary_metrics")
+        else:
+            if not isinstance(vm, Mapping):
+                raise ValueError("vlm_region_summary_metrics must be a mapping")
+            for vk, vv in vm.items():
+                if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int) or int(vv) < 0:
+                    raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
     for list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
-        if list_k in rep and rep[list_k] is not None:
+        if list_k in rep:
             lv = rep[list_k]
-            if not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
+            if lv is None:
+                if is_persisted_official or is_runner_summary:
+                    raise ValueError(f"null list field {list_k}")
+            elif not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
                 raise ValueError(f"invalid list field {list_k}")
-    if "incomplete_surround_frames" in rep and rep["incomplete_surround_frames"] is not None:
-        inc_v = rep["incomplete_surround_frames"]
-        if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
-            raise ValueError("invalid incomplete_surround_frames")
 
     return norm_status, raw_status, sub_list
 

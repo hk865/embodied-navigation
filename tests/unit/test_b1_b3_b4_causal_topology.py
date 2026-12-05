@@ -2707,18 +2707,248 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             self.assertEqual(list(ret_gn_samekey.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=80, pose_revision=2)), [])
             self.assertNotIn("anch_gn", ret_gn_samekey._active_geom_edges)
 
-            # 7c-3) 几何跨修订乱序：[]@(60,3) -> 补正事件 A@(80,2) -> []@(100,3)，(ts,rev) 下 (85,2)/(85,3) 均可见且 (100,3) 准确关闭
+            # 7c-3) 几何跨修订乱序：[]@(60,3) -> 补正事件 A@(80,2) -> []@(100,3)，(ts,rev) 下 (85,2)/(85,3) 均可见正/反边与两端 outgoing，且 (100,3) 准确关闭
             st_gn_empty_60_r3 = HybridSceneStore(anchor_poses_world={"obs_gn": np.eye(4)}, anchor_submaps={"obs_gn": "sm_gn"}, resolved_revisions={"obs_gn": 3}, pose_revision=3, published_ns=60)
             ret_gn_cross = TreeGraphRetriever()
             ret_gn_cross.sync_from_sources(led_g_narrow, hybrid_store=st_gn_empty_60_r3, as_of_ns=60, pose_revision=3)
             ret_gn_cross.sync_from_sources(led_g_narrow, hybrid_store=st_gn_wide, as_of_ns=80, pose_revision=2)
             self.assertIsNotNone(ret_gn_cross.graph._edge_at("topo_skel:anch_gn", 80, 2))
             ret_gn_cross.sync_from_sources(led_g_narrow, hybrid_store=st_gn_empty_100, as_of_ns=100, pose_revision=3)
-            self.assertIsNotNone(ret_gn_cross.graph._edge_at("topo_skel:anch_gn", 85, 2))
-            self.assertIsNotNone(ret_gn_cross.graph._edge_at("topo_skel:anch_gn", 85, 3))
+            for q_rev in (2, 3):
+                ef_c = ret_gn_cross.graph._edge_at("topo_skel:anch_gn", 85, q_rev)
+                er_c = ret_gn_cross.graph._edge_at("topo_skel:anch_gn::rev", 85, q_rev)
+                assert ef_c is not None and er_c is not None
+                self.assertEqual((ef_c.src_id, ef_c.dst_id), ("obs:obs_gn", "geom:geom_obj_gn"))
+                self.assertEqual((er_c.src_id, er_c.dst_id), ("geom:geom_obj_gn", "obs:obs_gn"))
+                self.assertEqual(
+                    [e.edge_id for e in ret_gn_cross.graph.outgoing_edges("obs:obs_gn", as_of_ns=85, pose_revision=q_rev)],
+                    ["topo_skel:anch_gn"],
+                )
+                self.assertEqual(
+                    [e.edge_id for e in ret_gn_cross.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=85, pose_revision=q_rev)],
+                    ["topo_skel:anch_gn::rev"],
+                )
             self.assertIsNone(ret_gn_cross.graph._edge_at("topo_skel:anch_gn", 100, 3))
+            self.assertIsNone(ret_gn_cross.graph._edge_at("topo_skel:anch_gn::rev", 100, 3))
+            self.assertEqual(list(ret_gn_cross.graph.outgoing_edges("obs:obs_gn", as_of_ns=100, pose_revision=3)), [])
+            self.assertEqual(list(ret_gn_cross.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=100, pose_revision=3)), [])
             self.assertNotIn("topo_skel:anch_gn", ret_gn_cross.graph._edges)
+            self.assertNotIn("topo_skel:anch_gn::rev", ret_gn_cross.graph._edges)
             self.assertNotIn("anch_gn", ret_gn_cross._active_geom_edges)
+
+            # 7c-4) 几何连续两次空快照 A@(80,2)->[]@(100,3)->[]@(110,2) 与 同键换回 A@(80,2)->[]@(80,3)->A@(80,3)
+            st_gn_r2_80 = HybridSceneStore(
+                objects=[obj_gn],
+                skeleton_edges=[e_gn],
+                anchor_poses_world={"obs_gn": np.eye(4)},
+                anchor_submaps={"obs_gn": "sm_gn"},
+                resolved_revisions={"obs_gn": 2},
+                pose_revision=2,
+                published_ns=80,
+            )
+            st_gn_empty_110_r2 = HybridSceneStore(anchor_poses_world={"obs_gn": np.eye(4)}, anchor_submaps={"obs_gn": "sm_gn"}, resolved_revisions={"obs_gn": 2}, pose_revision=2, published_ns=110)
+            ret_gn_2empty = TreeGraphRetriever()
+            ret_gn_2empty.sync_from_sources(led_g_narrow, hybrid_store=st_gn_r2_80, as_of_ns=80, pose_revision=2)
+            ret_gn_2empty.sync_from_sources(led_g_narrow, hybrid_store=st_gn_empty_100, as_of_ns=100, pose_revision=3)
+            ret_gn_2empty.sync_from_sources(led_g_narrow, hybrid_store=st_gn_empty_110_r2, as_of_ns=110, pose_revision=2)
+            self.assertIsNotNone(ret_gn_2empty.graph._edge_at("topo_skel:anch_gn", 85, 2))
+            self.assertIsNone(ret_gn_2empty.graph._edge_at("topo_skel:anch_gn", 100, 3))
+            self.assertIsNone(ret_gn_2empty.graph._edge_at("topo_skel:anch_gn", 110, 2))
+            self.assertIsNone(ret_gn_2empty.graph._edge_at("topo_skel:anch_gn::rev", 110, 2))
+            self.assertEqual(list(ret_gn_2empty.graph.outgoing_edges("obs:obs_gn", as_of_ns=110, pose_revision=2)), [])
+            self.assertEqual(list(ret_gn_2empty.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=110, pose_revision=2)), [])
+            self.assertNotIn("topo_skel:anch_gn", ret_gn_2empty.graph._edges)
+            self.assertNotIn("anch_gn", ret_gn_2empty._active_geom_edges)
+
+            ret_gn_restore = TreeGraphRetriever()
+            ret_gn_restore.sync_from_sources(led_g_narrow, hybrid_store=st_gn_r2_80, as_of_ns=80, pose_revision=2)
+            ret_gn_restore.sync_from_sources(led_g_narrow, hybrid_store=st_gn_empty_80, as_of_ns=80, pose_revision=3)
+            self.assertIsNone(ret_gn_restore.graph._edge_at("topo_skel:anch_gn", 80, 3))
+            ret_gn_restore.sync_from_sources(led_g_narrow, hybrid_store=st_gn_wide, as_of_ns=80, pose_revision=3)
+            for q_rev in (2, 3):
+                ef_r = ret_gn_restore.graph._edge_at("topo_skel:anch_gn", 80, q_rev)
+                er_r = ret_gn_restore.graph._edge_at("topo_skel:anch_gn::rev", 80, q_rev)
+                assert ef_r is not None and er_r is not None
+                self.assertEqual((ef_r.src_id, ef_r.dst_id), ("obs:obs_gn", "geom:geom_obj_gn"))
+                self.assertEqual((er_r.src_id, er_r.dst_id), ("geom:geom_obj_gn", "obs:obs_gn"))
+                self.assertEqual(
+                    [e.edge_id for e in ret_gn_restore.graph.outgoing_edges("obs:obs_gn", as_of_ns=80, pose_revision=q_rev)],
+                    ["topo_skel:anch_gn"],
+                )
+                self.assertEqual(
+                    [e.edge_id for e in ret_gn_restore.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=80, pose_revision=q_rev)],
+                    ["topo_skel:anch_gn::rev"],
+                )
+            self.assertIn("topo_skel:anch_gn", ret_gn_restore.graph._edges)
+            self.assertEqual(
+                ret_gn_restore._active_geom_edges.get("anch_gn"),
+                (skeleton_edge_version_sig(e_gn), "obs:obs_gn", "geom:geom_obj_gn", 80, 2),
+            )
+
+            # 7c-5) 同边 ID 按序 A@(45,2)->B@(60,3)->A@(80,2)（B 换端点）再补早先 []@(30,2) 触发重编：重编前后 (80,2)/(80,3) 均指向 A
+            led_aba_g = CausalMemoryLedger()
+            led_aba_g.publish_submap_pose("sm_aba", 0, np.eye(4), published_ns=10, source="init")
+            led_aba_g.publish_submap_pose("sm_aba", 2, np.eye(4), published_ns=45, source="r2")
+            led_aba_g.publish_submap_pose("sm_aba", 3, np.eye(4), published_ns=60, source="r3")
+            led_aba_g.record_observation(ImmutableObservation("obs_gn_e", 20, "habitat_rgbd:front", "sm_aba", T_submap_obs=np.eye(4)))
+            led_aba_g.record_observation(ImmutableObservation("obs_gn2", 55, "habitat_rgbd:front", "sm_aba", T_submap_obs=np.eye(4)))
+            led_aba_g.record_observation(ImmutableObservation("obs_gn_sup80", 80, "habitat_rgbd:front", "sm_aba", T_submap_obs=np.eye(4)))
+            obj_gn_45 = HybridObjectRecord(
+                object_id="geom_obj_gn",
+                geometric_category="table",
+                submap_id="sm_aba",
+                anchor_observation_id="obs_gn_e",
+                mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                center_anchor_xyz=(0.5, 0.0, 0.0),
+                center_world_xyz=(0.5, 0.0, 0.0),
+                obb_extent_lwh_m=(0.8, 0.8, 0.8),
+                obb_yaw_anchor_rad=0.0,
+                height_above_floor_m=0.8,
+                point_count=12,
+                semantic_label="table",
+                observation_ids=("obs_gn_e",),
+            )
+            obj_gn_60 = HybridObjectRecord(
+                object_id="geom_obj_gn",
+                geometric_category="table",
+                submap_id="sm_aba",
+                anchor_observation_id="obs_gn2",
+                mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                center_anchor_xyz=(0.5, 0.0, 0.0),
+                center_world_xyz=(0.5, 0.0, 0.0),
+                obb_extent_lwh_m=(0.8, 0.8, 0.8),
+                obb_yaw_anchor_rad=0.0,
+                height_above_floor_m=0.8,
+                point_count=12,
+                semantic_label="table",
+                observation_ids=("obs_gn2",),
+            )
+            obj_gn_80 = HybridObjectRecord(
+                object_id="geom_obj_gn",
+                geometric_category="table",
+                submap_id="sm_aba",
+                anchor_observation_id="obs_gn_e",
+                mesh_vertices_anchor=np.zeros((3, 3), dtype=np.float32),
+                mesh_faces=np.array([[0, 1, 2]], dtype=np.int32),
+                mesh_colors_rgb=np.zeros((3, 3), dtype=np.uint8),
+                center_anchor_xyz=(0.5, 0.0, 0.0),
+                center_world_xyz=(0.5, 0.0, 0.0),
+                obb_extent_lwh_m=(0.8, 0.8, 0.8),
+                obb_yaw_anchor_rad=0.0,
+                height_above_floor_m=0.8,
+                point_count=12,
+                semantic_label="table",
+                observation_ids=("obs_gn_e", "obs_gn_sup80"),
+            )
+            e_gn_a = SkeletonEdge("anch_gn", "obs_gn_e", "geom_obj_gn", "anchored_to", "sm_aba", "obs_gn_e", source_observation_ids=("obs_gn_e",))
+            e_gn_b = SkeletonEdge("anch_gn", "obs_gn2", "geom_obj_gn", "anchored_to", "sm_aba", "obs_gn2", source_observation_ids=("obs_gn2",))
+            st_gn_a_45 = HybridSceneStore(
+                objects=[obj_gn_45],
+                skeleton_edges=[e_gn_a],
+                anchor_poses_world={"obs_gn_e": np.eye(4)},
+                anchor_submaps={"obs_gn_e": "sm_aba"},
+                resolved_revisions={"obs_gn_e": 2},
+                pose_revision=2,
+                published_ns=45,
+            )
+            st_gn_b_60 = HybridSceneStore(
+                objects=[obj_gn_60],
+                skeleton_edges=[e_gn_b],
+                anchor_poses_world={"obs_gn2": np.eye(4)},
+                anchor_submaps={"obs_gn2": "sm_aba"},
+                resolved_revisions={"obs_gn2": 3},
+                pose_revision=3,
+                published_ns=60,
+            )
+            st_gn_a_80 = HybridSceneStore(
+                objects=[obj_gn_80],
+                skeleton_edges=[e_gn_a],
+                anchor_poses_world={"obs_gn_e": np.eye(4), "obs_gn_sup80": np.eye(4)},
+                anchor_submaps={"obs_gn_e": "sm_aba", "obs_gn_sup80": "sm_aba"},
+                resolved_revisions={"obs_gn_e": 2, "obs_gn_sup80": 2},
+                pose_revision=2,
+                published_ns=80,
+            )
+            st_gn_empty_30_r2 = HybridSceneStore(anchor_poses_world={"obs_gn_e": np.eye(4)}, anchor_submaps={"obs_gn_e": "sm_aba"}, resolved_revisions={"obs_gn_e": 2}, pose_revision=2, published_ns=30)
+            ret_aba_geom = TreeGraphRetriever()
+            ret_aba_geom.sync_from_sources(led_aba_g, hybrid_store=st_gn_a_45, as_of_ns=80, pose_revision=3)
+            ret_aba_geom.sync_from_sources(led_aba_g, hybrid_store=st_gn_b_60, as_of_ns=80, pose_revision=3)
+            ret_aba_geom.sync_from_sources(led_aba_g, hybrid_store=st_gn_a_80, as_of_ns=80, pose_revision=3)
+            for phase_tag in ("before_recomp", "after_recomp"):
+                if phase_tag == "after_recomp":
+                    ret_aba_geom.sync_from_sources(led_aba_g, hybrid_store=st_gn_empty_30_r2, as_of_ns=80, pose_revision=3)
+                    self.assertEqual(ret_aba_geom.graph._edge_at("topo_skel:anch_gn", 50, 2).src_id, "obs:obs_gn_e")  # type: ignore[union-attr]
+                    self.assertEqual(ret_aba_geom.graph._edge_at("topo_skel:anch_gn", 65, 3).src_id, "obs:obs_gn2")  # type: ignore[union-attr]
+                for q_rev in (2, 3):
+                    ef_aba = ret_aba_geom.graph._edge_at("topo_skel:anch_gn", 80, q_rev)
+                    er_aba = ret_aba_geom.graph._edge_at("topo_skel:anch_gn::rev", 80, q_rev)
+                    assert ef_aba is not None and er_aba is not None
+                    self.assertEqual((ef_aba.src_id, ef_aba.dst_id), ("obs:obs_gn_e", "geom:geom_obj_gn"), msg=f"{phase_tag} rev={q_rev}")
+                    self.assertEqual((er_aba.src_id, er_aba.dst_id), ("geom:geom_obj_gn", "obs:obs_gn_e"), msg=f"{phase_tag} rev={q_rev}")
+                    self.assertEqual(
+                        [e.edge_id for e in ret_aba_geom.graph.outgoing_edges("obs:obs_gn_e", as_of_ns=80, pose_revision=q_rev)],
+                        ["topo_skel:anch_gn"],
+                        msg=f"{phase_tag} rev={q_rev}",
+                    )
+                    self.assertEqual(
+                        [e.edge_id for e in ret_aba_geom.graph.outgoing_edges("geom:geom_obj_gn", as_of_ns=80, pose_revision=q_rev)],
+                        ["topo_skel:anch_gn::rev"],
+                        msg=f"{phase_tag} rev={q_rev}",
+                    )
+                self.assertEqual(ret_aba_geom.graph._edges["topo_skel:anch_gn"].src_id, "obs:obs_gn_e", msg=phase_tag)
+                self.assertEqual(
+                    ret_aba_geom._active_geom_edges.get("anch_gn"),
+                    (skeleton_edge_version_sig(e_gn_a), "obs:obs_gn_e", "geom:geom_obj_gn", 80, 2),
+                    msg=phase_tag,
+                )
+
+            # 7f) 普通 A@(45,2)->[]@(80,3) 后给同观测补录 learned_ns=90 实例并同步到 90：
+            #     同一检索器直查 (90,2) 保留旧 floor_2 与双向网关，直查 (90,3) 必须彻底撤销
+            led_late_90 = CausalMemoryLedger()
+            led_late_90.publish_submap_pose("sm_o", 0, np.eye(4), published_ns=10, source="init")
+            led_late_90.record_observation(ImmutableObservation("obs_ab", 20, "habitat_rgbd:front", "sm_o", T_submap_obs=np.eye(4)))
+            led_late_90.publish_submap_pose("sm_o", 2, np.eye(4), published_ns=40, source="r2")
+            led_late_90.publish_submap_pose("sm_o", 3, np.eye(4), published_ns=70, source="r3")
+            ret_late_90 = TreeGraphRetriever()
+            ret_late_90.sync_from_sources(led_late_90, hybrid_store=st_ooo_80, hybrid_published_ns=45, as_of_ns=45, pose_revision=2)
+            ret_late_90.sync_from_sources(led_late_90, hybrid_store=st_empty_r3, hybrid_published_ns=80, as_of_ns=80, pose_revision=3)
+            led_late_90.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lnk_late_90",
+                    instance_id="inst_late_90",
+                    observation_id="obs_ab",
+                    frame_id="habitat_rgbd:front",
+                    timestamp_ns=20,
+                    learned_ns=90,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.8),
+                    label="sofa",
+                    confidence=0.95,
+                    feature_model_ver="v1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                )
+            )
+            ret_late_90.sync_from_sources(led_late_90, hybrid_store=None, as_of_ns=90, pose_revision=3)
+            pr_l90_r2 = ret_late_90.tree.prune_candidates("sofa", floor_hints=("floor_2",), as_of_ns=90, pose_revision=2)
+            self.assertFalse(pr_l90_r2.fallback_triggered)
+            self.assertIn("inst:inst_late_90", pr_l90_r2.leaf_ids)
+            self.assertIsNotNone(ret_late_90.graph._edge_at("topo_skel:stair_ab", 90, 2))
+            self.assertIsNotNone(ret_late_90.graph._edge_at("topo_skel:stair_ab::rev", 90, 2))
+            self.assertIsNotNone(ret_late_90.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2", 90, 2))
+            self.assertIsNotNone(ret_late_90.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2::rev", 90, 2))
+
+            pr_l90_r3 = ret_late_90.tree.prune_candidates("sofa", floor_hints=("floor_2",), as_of_ns=90, pose_revision=3)
+            self.assertTrue(pr_l90_r3.fallback_triggered)
+            self.assertIsNone(ret_late_90.graph._edge_at("topo_skel:stair_ab", 90, 3))
+            self.assertIsNone(ret_late_90.graph._edge_at("topo_skel:stair_ab::rev", 90, 3))
+            self.assertIsNone(ret_late_90.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2", 90, 3))
+            self.assertIsNone(ret_late_90.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_2::rev", 90, 3))
 
             # 7d) 非 anchored_to 几何边 supports 引用账本实例（存在 t=40 与 t=90 快照）且在 t=100 后同步 st_45：必须取 <=45 快照，并与直连 t=50 检索器在端点坐标/修订/正反边证据完全一致
             led_sup = CausalMemoryLedger()

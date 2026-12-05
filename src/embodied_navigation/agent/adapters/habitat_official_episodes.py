@@ -1259,8 +1259,8 @@ def summarize_official_benchmark_records(
                     ep_rows,
                     scene_id=str(ep_rows[0].get("scene_id") or bench),
                 )
-            if eff_status == "ok" and ep_rows and (is_runner_summary or rep_format == "legacy_record"):
-                # 原始 HabitatAgentRunner 摘要按实际子任务重算覆盖整集三项指标（禁止伪造 1.0 压过重算）；历史记录仅补缺失的 headline SR
+            if eff_status == "ok" and ep_rows:
+                # 保留回执自身口径完整性校验的同时，汇总期统一按本次请求的 profile.column 重算整集 headline SR，消除切换口径分歧
                 ep_sub_metrics = [
                     evaluate_subtask_parity(
                         row,
@@ -1276,9 +1276,7 @@ def summarize_official_benchmark_records(
                 if is_runner_summary:
                     norm_rec["episode_all_subtasks_sr_0_25m"] = re_025
                     norm_rec["episode_all_subtasks_sr_1_0m"] = re_100
-                    norm_rec["episode_headline_sr"] = re_hl
-                else:
-                    norm_rec.setdefault("episode_headline_sr", re_hl)
+                norm_rec["episode_headline_sr"] = re_hl
         except (ValueError, TypeError, OverflowError) as exc:
             corrupt_episodes.append(
                 {
@@ -2263,6 +2261,14 @@ def _run_official_benchmark_locked(
     def _resume_matches(
         existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any], eff_ep_id: str
     ) -> bool:
+        try:
+            validate_episode_record_top_level(
+                existing,
+                rep_format="persisted_receipt",
+                require_subtasks_list_on_crashed=True,
+            )
+        except (ValueError, TypeError, OverflowError):
+            return False
         if existing.get("status") != "ok":
             return False
         if existing.get("executor_mode") != EXECUTOR_MODE:

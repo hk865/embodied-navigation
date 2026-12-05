@@ -1219,8 +1219,15 @@ class TreeGraphRetriever:
             new_geom_owned.add((ek, ev_key))
 
         evicted_geom_eks: set[str] = set()
+        prev_raw_at_snap = self._geom_full_snaps.get(snap_key)
+        force_recompile_geom_eks: set[str] = set()
         if snap_in_prefix:
             self._geom_full_snaps[snap_key] = raw_geom_keys
+            if prev_raw_at_snap is not None:
+                # 若同一快照键此前缺少某些边而本次重新补回，强制重编以清除历史同键 None 撤销
+                force_recompile_geom_eks.update(
+                    ek for ek in raw_geom_keys if ek not in prev_raw_at_snap
+                )
             prev_geom_owned = self._geom_snap_owners.get(snap_key, set())
             for removed_ek, removed_ev_key in prev_geom_owned - new_geom_owned:
                 still_owned = any(
@@ -1304,11 +1311,23 @@ class TreeGraphRetriever:
             return
 
         if not later_snaps_exist and not later_events_exist:
-            # 对本次被所有者回收的几何边强制全量重编，清除其旧事件正/反边历史与邻接缓存，再增量处理其余边
-            for ek in sorted(evicted_geom_eks):
+            # 失主边与此前在同快照键缺席/已关闭的历史正事件边一律全量重编，清除残余历史与撤销后同步更新正反边、邻接及活动缓存
+            known_geom_eks = (
+                self._compiled_geom_eids.keys()
+                | self._active_geom_edges.keys()
+                | self._geom_positive_events.keys()
+            )
+            need_recompile_fast = set(evicted_geom_eks) | (force_recompile_geom_eks & known_geom_eks)
+            for old_ek in known_geom_eks - raw_geom_keys:
+                if old_ek not in self._active_geom_edges:
+                    need_recompile_fast.add(old_ek)
+            for ek in desired_geom:
+                if ek in known_geom_eks and ek not in self._active_geom_edges:
+                    need_recompile_fast.add(ek)
+            for ek in sorted(need_recompile_fast):
                 self._recompile_geometric_skeleton_edge(ek)
             for old_ek in list(self._active_geom_edges.keys()):
-                if old_ek in evicted_geom_eks or old_ek in desired_geom or old_ek in raw_geom_keys:
+                if old_ek in need_recompile_fast or old_ek in desired_geom or old_ek in raw_geom_keys:
                     continue
                 _osig, _osrc, _odst, o_ts, o_rev = self._active_geom_edges[old_ek]
                 if (g_ts, g_rev) < (o_ts, o_rev):
@@ -1321,7 +1340,7 @@ class TreeGraphRetriever:
                 self._active_geom_edges.pop(old_ek, None)
 
             for ek, (edge, src_nid, dst_nid, sig, write_ts, write_rev) in desired_geom.items():
-                if ek in evicted_geom_eks:
+                if ek in need_recompile_fast:
                     continue
                 prev = self._active_geom_edges.get(ek)
                 if prev is not None and prev[0] == sig and prev[1] == src_nid and prev[2] == dst_nid:
@@ -1374,18 +1393,13 @@ class TreeGraphRetriever:
         timeline = sorted(merged.keys())
         emitted: dict[int, tuple[tuple[Any, ...], str, str, int, int]] = {}
         absent_at: set[int] = set()
-        last_in_rev: dict[int, tuple[tuple[Any, ...], str, str]] = {}
         for idx, sk in enumerate(timeline):
             item = merged[sk]
             if item is None:
                 absent_at.add(idx)
-                last_in_rev.clear()
                 continue
             edge, src_nid, dst_nid, sig, write_ts, write_rev = item
-            prev_r = last_in_rev.get(sk[1])
-            if prev_r is not None and prev_r == (sig, src_nid, dst_nid):
-                emitted[idx] = emitted[max(j for j in emitted if timeline[j][1] == sk[1])]
-                continue
+            # 保留每个改变可见前缀的正事件，避免跨高修订换端点后的同修订回归事件被旧去重跳过
             skel_eid = f"topo_skel:{ek}"
             self.graph.add_edge(
                 GraphEdge(
@@ -1404,7 +1418,6 @@ class TreeGraphRetriever:
             )
             self._compiled_geom_eids.setdefault(ek, set()).add(skel_eid)
             emitted[idx] = (sig, src_nid, dst_nid, write_ts, write_rev)
-            last_in_rev[sk[1]] = (sig, src_nid, dst_nid)
 
         if emitted:
             first_emit_idx = min(emitted.keys())
@@ -1772,6 +1785,19 @@ class TreeGraphRetriever:
                         required_revision=close_rev,
                         source_id=link_source_id,
                     )
+                    if not use_rev_ord:
+                        # 普通树链接按 (ts, rev) 排序：若实例正支持在撤销时戳之后启动 (如 learned_ns=90 > 80)，
+                        # 必须在每个该正支持键处同步补充 (pos_ts, close_rev) 撤销，保留低修订正支持同时关闭高修订查询
+                        link_hist = self.tree._links.get((parent_rid, child_nid), {}).get(link_source_id, {})
+                        for pos_ts, pos_rev in list(link_hist.keys()):
+                            if link_hist.get((pos_ts, pos_rev), 0.0) > 0.0 and pos_rev <= close_rev and pos_ts >= close_ts:
+                                self.tree.mark_link_stale(
+                                    parent_id=parent_rid,
+                                    child_id=child_nid,
+                                    stale_since_ns=pos_ts,
+                                    required_revision=close_rev,
+                                    source_id=link_source_id,
+                                )
 
         if compiled_geids:
             self._compiled_skel_graph_eids[edge_key] = compiled_geids
