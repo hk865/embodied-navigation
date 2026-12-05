@@ -166,6 +166,14 @@ class TestEvalSlamBaselines(unittest.TestCase):
         self.assertNotIn("clipped", label)
         self.assertNotIn("diverged", label)
 
+    def test_diverged_but_not_clipped_keeps_diverged_label(self) -> None:
+        gt_p = np.column_stack([np.arange(3.0), np.zeros(3), np.full(3, 2.0)])
+        label = eval_script._clipping_label(
+            "openvins", gt_p, gt_p, ((-2.0, 5.0), (-2.0, 2.0)), z_limit_m=0.5, status="diverged",
+        )
+        self.assertIn("diverged", label)
+        self.assertNotIn("clipped", label)
+
     def test_historical_rpe_frame_fallback_and_attitude_na(self) -> None:
         records = [
             {
@@ -249,10 +257,18 @@ class TestEvalSlamBaselines(unittest.TestCase):
         self.assertLess(table.index("### Causal Online"), table.index("### Global Final"))
         self.assertLess(table.index("### Global Final"), table.index("### Unknown Trajectory Type"))
         self.assertEqual(table.count("| 数据集 | 算法 | 轨迹类型 |"), 3)
+        table_lines = [line for line in table.splitlines() if line.startswith("|")]
+        self.assertEqual({len(line.split("|")) - 2 for line in table_lines}, {14})
         online_section = table.split("### Causal Online", 1)[1].split("### Global Final", 1)[0]
         self.assertIn("online_a", online_section)
         self.assertNotIn("final_a", online_section)
         self.assertLess(online_section.index("online_a"), online_section.index("online_b"))
+        online_a_line = next(line for line in online_section.splitlines() if "online_a" in line)
+        online_b_line = next(line for line in online_section.splitlines() if "online_b" in line)
+        final_a_line = next(line for line in table.splitlines() if "final_a" in line)
+        self.assertIn("**10.0**", online_a_line)
+        self.assertNotIn("**20.0**", online_b_line)
+        self.assertIn("**1.0**", final_a_line)
         self.assertEqual([row["trajectory_type"] for row in rows], ["causal_online", "causal_online", "global_final", "unknown"])
 
 

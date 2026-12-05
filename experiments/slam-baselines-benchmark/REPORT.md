@@ -46,7 +46,7 @@
 ### 4.1 `Isaac_TwoFloor_Explore`（1805 s，两层上下楼，174.12 m）
 
 
-**类型口径**：`Online` = 因果在线输出；`Final` = 使用未来帧的全局优化终轨。两者分表，不直接混比；`glim_global` 与我方 Final 锚点为 Final，因果在线算法为 Online，**最优加粗仅在各自组内独立评选**。默认 `ATE RMSE > 10 m`、Sim3 尺度超出 `[0.1, 10]` 或指标非有限时标记 `diverged`，保留原始数值。
+**类型口径**：`Online` = 因果在线输出；`Final` = 使用未来帧的全局优化终轨。两者分表，不直接混比；`glim_global` 与我方 Final 锚点为 Final，因果在线算法为 Online，**最优加粗仅在各自组内独立评选**。以下情形标记 `diverged` 并保留原始数值：`Umeyama ATE RMSE > 10 m`；Sim3 尺度超出 `[0.1, 10]`；或 Umeyama ATE 或 Sim3 尺度非有限。
 
 **Causal Online**
 
@@ -107,7 +107,7 @@
 | `kiss_icp` | ok | 100.0% | 200.1 | 68.6 | 67216.3 | 78.8 | 125.0 | 139.2 / 333.4 | — | 0.07x |
 | `glim_odom` | ok | 98.9% | 387.0 | 70.4 | 67529.5 | 62.8 | 111.5 | 983.7 / 1026.8 | — | 0.08x |
 | `voxelmap` | ok | 99.5% | 606.4 | 60.9 | 66859.3 | 145.8 | 395.3 | **102.6** / **278.2** | — | 0.54x |
-| `openvins` | ok | 94.3% | 3268.0 | 551.2 | **3935.9** | 179.0 | 727.8 | 4276.1 / 6241.1 | 1766.2 (0.919) | 0.16x |
+| `openvins` | ok | 94.3% | 3268.0 | 551.2 | 3935.9 | 179.0 | 727.8 | 4276.1 / 6241.1 | 1766.2 (0.919) | 0.16x |
 | `fast_lio2` | ok | 99.9% | 4167.4 | 2438.3 | 57595.2 | 324.5 | 1180.0 | 16137.1 / 18479.9 | — | 0.54x |
 | `fast_livo2_frontend` | ok | 98.3% | 4616.7 | 114.6 | 69154.8 | 82.1 | 782.0 | 9717.4 / 9876.0 | — | — |
 | `orbslam3_mono_imu` | build_blocked | 0.0% | — | — | — | — | — | — | — | — |
@@ -119,7 +119,7 @@
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `glim_global` | ok | 98.9% | **190.9** | **42.5** | 67560.3 | **62.6** | **106.6** | **178.6** / 340.0 | — | 0.09x |
 | `b6_dynamic_3layer` | ok | 98.3% | 1560.8 | 55.1 | 66494.7 | 104.2 | 755.8 | 186.9 / **330.6** | — | 0.73x |
-| `v4_planar_ba_final` | ok | 98.3% | 1767.5 | 81.9 | **66335.3** | 102.4 | 890.1 | 200.9 / 390.3 | — | 0.40x |
+| `v4_planar_ba_final` | ok | 98.3% | 1767.5 | 81.9 | 66335.3 | 102.4 | 890.1 | 200.9 / 390.3 | — | 0.40x |
 
 
 ---
@@ -130,6 +130,8 @@
 
 ### 5.1 室内与跨两层核心演进（`D1 / D2 / D3 / D4_twofloor` 与 `343.7 m` 实机长轨）
 
+> **跨序列口径**：`D4_twofloor` V4 锚点与 `Isaac_TwoFloor_Explore` **非同一输入序列**，且分属 Global Final 与 Causal Online；本节仅作历史参考，不作跨序列直接优劣排序。
+
 | 阶段 / 分支（关键提交） | 核心机制与里程碑突破 | `D1` (219 KF) Final / UME | `D2` (1,567 KF) Final / UME | `D3` (876 KF) Final / UME | `D4_twofloor` (1,916 KF, 284 m) Online / Final / UME |
 |---|---|---:|---:|---:|---:|
 | 前端基线 (`FAST-LIVO2`) | 纯 LIO 前端（无后端闭环） | 192.3 / — | 77.2 / — | 208.5 / — | `Z=1057.3 mm` / `3091.7 max` |
@@ -138,7 +140,7 @@
 | **V4a+V4b 重力校准与定向 Planar BA** (`exp/slam-v4-gravity-calibration @ e459e67`, `exp/slam-v4-oriented-planar-ba @ 6da00f3`) | 首帧 `kf_0` 重力校准 + 有向法向聚类（杜绝薄楼板压扁）+ Matrix-Free PCG（`D4` BA `1313.9s→1.82s`） | **33.7 / 20.8** (`Online 44.1`) | 83.7 / **25.7** (`Online 135.5`) | **36.4 / 13.5** (`Online 75.4`) | **46.0 / 17.0 / 13.4** (`fine`, Tilt `0.15°`, `105–115 ms/step`) |
 
 - **超长轨实机带噪 IMU 统一目标函数验证**（`exp/live-v4-ba-sliding-window @ aada1f1`，`343.72 m / 2,460 KF` 两层架构）：修复“纯 PGO 与联合 Planar BA 乒乓拉扯”并统一 $E_{\text{PGO+BA}}$ 后，Online Umeyama ATE 从 `85.6 mm` 降至 **`26.8 mm`（↓68.7%）**，Final Umeyama ATE 达 **`20.2 mm`**（Init-SE3 `66.2 mm`），历史累计抖动从 `13.67 m` 压至 `1.52 m`（↓88.9%）。
-- **与第 4.1 节 `dynanav_backend_online` 差异说明**：`Isaac_TwoFloor_Explore` 中录到的 `87.2 mm` 源自 Stage 1 `stabilized` 在线底座（尚未接线 V4 定向 Planar BA）；而在 `D4_twofloor` 离线回放上 V4 已达到 **Online `46.0 mm` / Umeyama `13.4–13.9 mm`**，显著优于 `fast_lio2`（`79.7 mm`）与 `ig_lio`（`118.7 mm`），并逼近 `glim_global`（`47.2 mm`）。
+- **与第 4.1 节 `dynanav_backend_online` 差异说明**：`Isaac_TwoFloor_Explore` 中录到的 `87.2 mm` 源自 Stage 1 `stabilized` 在线底座（尚未接线 V4 定向 Planar BA）；`D4_twofloor` 离线回放上 V4 达到 **Online `46.0 mm` / Umeyama `13.4–13.9 mm`**。两者输入序列与输出阶段均不同，后者为 Global Final、前者为 Causal Online，仅作历史参考，不作跨序列直接优劣排序。
 
 ### 5.2 真实室外起伏与动态场景泛化演进（V4 室外分流 & B6 动态 3 层）
 

@@ -43,7 +43,7 @@ def _clipping_label(
 ) -> str:
     """按实际视图轴限标注裁剪；发散仅取评分记录，不与轻微裁剪混淆。"""
     if len(p_aligned) == 0:
-        return algo
+        return f"{algo} (diverged)" if status == "diverged" else algo
     (x_min, x_max), (y_min, y_max) = xy_lim
     outside_xy = (
         np.any((p_aligned[:, 0] < x_min) | (p_aligned[:, 0] > x_max))
@@ -51,7 +51,7 @@ def _clipping_label(
     )
     outside_z = np.any(np.abs(_signed_z_error(p_aligned[:, 2], gt_matched[:, 2])) > z_limit_m)
     if not (outside_xy or outside_z):
-        return algo
+        return f"{algo} (diverged)" if status == "diverged" else algo
     peak_offset_m = float(np.max(np.linalg.norm(p_aligned - gt_matched, axis=1)))
     state = "diverged / clipped" if status == "diverged" else "clipped"
     return f"{algo} — {state} (peak offset {peak_offset_m:.1f} m)"

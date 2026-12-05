@@ -697,6 +697,18 @@ def _fmt_mm(value: float | None) -> str:
     return f"{float(value):.1f}"
 
 
+def _format_best_ate(row: dict, best_by_dataset: dict[str, float]) -> str:
+    """仅在当前数据集、当前轨迹类型组内加粗 status=ok 的最优 Umeyama ATE。"""
+    value = row["ate_ume_rmse_mm"]
+    text = _fmt_mm(value)
+    if (
+        row["status"] == "ok" and value is not None and math.isfinite(float(value))
+        and float(value) == best_by_dataset.get(row["dataset"])
+    ):
+        return f"**{text}**"
+    return text
+
+
 def _fmt_pct(value: float | None) -> str:
     if value is None or not math.isfinite(float(value)):
         return "—"
@@ -797,7 +809,7 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
         "| 数据集 | 算法 | 轨迹类型 | rpe_frame | 状态 | 覆盖率 | Umeyama ATE (mm) | Z RMSE (mm) | Init-SE3 ATE (mm) | "
         + increment_label + " | AOE / Tilt / Yaw / RPE-Rot (deg) | 重访一致性 RMSE/P95 (mm) | Sim3 ATE (mm / scale) | 耗时 RTF |"
     )
-    separator = "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    separator = "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     lines: list[str] = []
     for trajectory_type, title in (
         ("causal_online", "Causal Online"),
@@ -807,6 +819,12 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
         group = [row for row in flat_rows if row["trajectory_type"] == trajectory_type]
         if not group:
             continue
+        best_ate_by_dataset: dict[str, float] = {}
+        for row in group:
+            value = row["ate_ume_rmse_mm"]
+            if row["status"] == "ok" and value is not None and math.isfinite(float(value)):
+                dataset = row["dataset"]
+                best_ate_by_dataset[dataset] = min(best_ate_by_dataset.get(dataset, float("inf")), float(value))
         lines.extend(["", f"### {title}", "", header, separator])
         for row in group:
             rev_str = "—"
@@ -820,7 +838,7 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
             increment_str = f"{_fmt_mm(row['rpe_1m_rmse_mm'])} / {_fmt_mm(row['rpe_5m_rmse_mm'])}"
             lines.append(
                 f"| {row['dataset']} | {row['algo']} | {row['trajectory_type']} | {row['rpe_frame']} | {row['status']} | {_fmt_pct(row['time_coverage_pct'])} | "
-                f"{_fmt_mm(row['ate_ume_rmse_mm'])} | {_fmt_mm(row['ate_ume_z_rmse_mm'])} | "
+                f"{_format_best_ate(row, best_ate_by_dataset)} | {_fmt_mm(row['ate_ume_z_rmse_mm'])} | "
                 f"{_fmt_mm(row['ate_init_rmse_mm'])} | {increment_str} | {attitude_str} | {rev_str} | {sim3_str} | {rtf_str} |"
             )
     if position_only:
