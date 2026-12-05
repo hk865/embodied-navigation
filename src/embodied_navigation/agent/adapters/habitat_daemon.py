@@ -19,6 +19,7 @@ from embodied_navigation.agent.tools.observation_views import (
     StrictIngestParityError,
     SurroundViewSpec,
     measure_box_foreground_body_xyz,
+    normalize_approach_profile,
     normalize_ingest_views,
     normalize_memory_backend,
 )
@@ -45,7 +46,12 @@ from embodied_navigation.localization_mapping.semantic_mapping.core import (
     validate_rigid_pose,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
+    label_match_score,
     label_strict_match,
+)
+from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
+    project_object_xy,
+    viewpoint_standoff_m,
 )
 from embodied_navigation.perception.vision_tools import (
     GroundedDetection,
@@ -97,6 +103,7 @@ class HabitatWorldDaemon:
         vision_max_prompts: int = 5,
         memory_backend: str = "legacy",
         ingest_views: str = "front",
+        approach_profile: str = "standard",
         strict_ingest_parity: bool = False,
         region_summarizer_fn: Callable[
             [RegionArchiveEntry, Sequence[str]], tuple[str | None, str | None] | None
@@ -110,6 +117,7 @@ class HabitatWorldDaemon:
         self.stop_radius_m = float(stop_radius_m)
         self.memory_backend = normalize_memory_backend(memory_backend)
         self.ingest_views = normalize_ingest_views(ingest_views)
+        self.approach_profile = normalize_approach_profile(approach_profile)
         self.strict_ingest_parity = bool(strict_ingest_parity)
 
         self.vision_client = vision_client
@@ -1291,6 +1299,20 @@ class HabitatWorldDaemon:
         self._target_text_emb_cache[key] = vec
         return vec
 
+    def _precise_approach_xy(self):
+        """精停 profile 返回实测站位投影回调；standard 返回 None（沿用解析退让）。"""
+        if self.approach_profile not in ("strict_viewpoint", "stretch_viewpoint"):
+            return None
+
+        def _project(center_xyz, robot_xyz):
+            dist_m = math.hypot(center_xyz[0] - robot_xyz[0], center_xyz[1] - robot_xyz[1])
+            return self.occ_grid.nearest_approach_xy(
+                robot_xyz, (center_xyz[0], center_xyz[1]),
+                (robot_xyz[0] - center_xyz[0], robot_xyz[1] - center_xyz[1]),
+                viewpoint_standoff_m(self.approach_profile, dist_m))
+
+        return _project
+
     def _tree_graph_goal_candidates(
         self, target_label: str, robot_mem: Sequence[float]
     ) -> list[dict[str, Any]]:
@@ -1306,13 +1328,16 @@ class HabitatWorldDaemon:
         self.total_tree_candidate_queries += 1
         pos = np.asarray(robot_mem, dtype=np.float64).reshape(3)
         standoff_m = min(1.0, self.stop_radius_m * 0.5)
+        # 精停 profile：先按真实标签筛掉检索噪声，再投影到实测最近可通行足印。
+        approach_xy = self._precise_approach_xy()
+        precise = approach_xy is not None
         max_candidates = 3
         out: list[dict[str, Any]] = []
         for row in res.get("top_objects", ()):
             if len(out) >= max_candidates:
                 break
             oid = str(row.get("object_id") or "").strip()
-            if not oid:
+            if not oid or (precise and oid.startswith("kf:")):
                 continue
             node = self.memory.graph.objects.get(oid)
             meta = self.memory._object_meta.get(oid)
@@ -1326,19 +1351,19 @@ class HabitatWorldDaemon:
                 world_xyz = list(node.world_center_xyz)
             if world_xyz is None or len(world_xyz) < 3:
                 continue
-            obj_xyz = np.asarray(world_xyz[:3], dtype=np.float64)
-            delta = pos - obj_xyz
-            xy_norm = math.hypot(float(delta[0]), float(delta[1]))
-            if xy_norm > max(0.25, standoff_m):
-                goal_x = float(obj_xyz[0] + delta[0] / xy_norm * standoff_m)
-                goal_y = float(obj_xyz[1] + delta[1] / xy_norm * standoff_m)
-            else:
-                goal_x, goal_y = float(pos[0]), float(pos[1])
-            goal_z = (
-                self.memory._support_z_for_object(node)
-                if node is not None
-                else float(obj_xyz[2])
+            label = str(node.label if node is not None else row.get("label") or "").strip()
+            # 与扁平检索共用同一类别相容规则；缺失标签不得用查询词填补。
+            if precise and (not label or label_match_score(target_label, label) <= 0.0):
+                continue
+            projection = project_object_xy(
+                world_xyz, pos, standoff_m=standoff_m, approach_xy=approach_xy
             )
+            if projection is None:
+                continue
+            (goal_x, goal_y), dist_to_obj = projection
+            obj_xyz = np.asarray(world_xyz[:3], dtype=np.float64)
+            goal_z = (self.memory._support_z_for_object(node) if node is not None
+                      else float(obj_xyz[2]))
             out.append(
                 {
                     "kind": "memory_target",
@@ -1358,13 +1383,14 @@ class HabitatWorldDaemon:
                     "xy": [round(goal_x, 2), round(goal_y, 2)],
                     "z": round(goal_z, 3),
                     "object_xyz": [round(float(v), 3) for v in obj_xyz],
-                    "dist_m": round(float(np.linalg.norm(obj_xyz - pos)), 2),
+                    "dist_m": round(dist_to_obj, 2),
                     "clearance_m": None,
                     "clearance_known": False,
                     "turn_safe": None,
                 }
             )
-        if len(out) < max_candidates:
+        # 精停路径只给真实物体分配 M1..M3；关键帧继续作为检索证据而不冒充目标实例。
+        if not precise and len(out) < max_candidates:
             seen_kf = {str(c.get("keyframe_id") or "") for c in out}
             for kf in res.get("top_keyframes", ()):
                 if len(out) >= max_candidates:
@@ -1409,6 +1435,9 @@ class HabitatWorldDaemon:
         robot_mem, _, _ = self.agent_pose()
         f_cands = self.occ_grid.extract_frontiers(robot_mem, max_candidates=6)
         s_cands = self.occ_grid.extract_stair_portals(robot_mem, max_portals=3)
+        # 精停 profile 下扁平与树图共用一个“实测最近可通行足印”投影回调；
+        # standard/缺省 profile 返回 None，完全保留旧解析退让。
+        approach_xy = self._precise_approach_xy()
         if (
             self.memory_backend == "tree_graph"
             and target_label
@@ -1423,6 +1452,7 @@ class HabitatWorldDaemon:
                     robot_mem,
                     target_label=target_label,
                     standoff_m=min(1.0, self.stop_radius_m * 0.5),
+                    approach_xy=approach_xy,
                 )
                 if target_label
                 else []

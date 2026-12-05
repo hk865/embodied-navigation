@@ -57,6 +57,17 @@ AGENT_RUNTIME_SYSTEM_PROMPT = (
 )
 
 
+def precise_stop_guidance() -> str:
+    """精停 profile 下系统提示与 finish_task 工具描述共用的同一段停靠口径。"""
+    return (
+        "After the target instance is confirmed, keep closing in toward its visible near edge while "
+        "an observed walkable stand point ahead is closer. Never back off or side-step just to frame "
+        "the whole object, get a frontal photo, or reproduce a reference-view composition; turn in "
+        "place to re-check. Call `finish_task` once the target is on the same floor, currently "
+        "visible, and you are at the nearest walkable stand point."
+    )
+
+
 def build_agent_system_prompt(
     *,
     surround_mode: str = "none",
@@ -98,14 +109,16 @@ def build_agent_system_prompt(
             "- Stretch Viewpoint Approach: for strict 0.10-0.25 m viewpoint benchmarks, do NOT call "
             "`finish_task` from > 0.60 m away when floor space ahead is walkable. Close in right up "
             "to the target front contour (via `goto_pixel` without overriding `standoff_m` so it auto-tightens "
-            "to ~0.15 m within 1.50 m, or `M*`) so visible foreground surface depth is <= 0.60 m before stopping."
+            "to ~0.15 m within 1.50 m, or `M*`) so visible foreground surface depth is <= 0.60 m before stopping. "
+            + precise_stop_guidance()
         )
     elif ap == "strict_viewpoint":
         extras.append(
             "- Strict Viewpoint Approach: do NOT call `finish_task` from > 0.90 m away when floor "
             "space ahead is walkable. Walk right up to the object's front edge (via `goto_pixel` without "
             "overriding `standoff_m`—~0.40 m far and auto-tightening to ~0.15 m when <= 1.25 m—or `M*`) "
-            "so visible foreground surface depth is <= 0.90 m before stopping."
+            "so visible foreground surface depth is <= 0.90 m before stopping. "
+            + precise_stop_guidance()
         )
     if not extras:
         return AGENT_RUNTIME_SYSTEM_PROMPT

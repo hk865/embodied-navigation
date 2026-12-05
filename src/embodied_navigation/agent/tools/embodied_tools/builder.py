@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guidance
 from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
 from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
@@ -78,6 +79,13 @@ def build_agent_tools(
         turn_step_val=turn_step_val,
         frame_store=frame_store,
     )
+
+    finish_description = (
+        "Declare task completion (for ObjectNav, call ONLY when directly visible within "
+        "stop_radius_m on the same floor; for map_report/eqa, provide summary & evidence_ids)."
+    )
+    if approach_norm != "standard":
+        finish_description = f"{finish_description} {precise_stop_guidance()}"
 
     tools_list: list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]] = [
         (
@@ -229,10 +237,7 @@ def build_agent_tools(
         (
             ToolSpec(
                 name="finish_task",
-                description=(
-                    "Declare task completion (for ObjectNav, call ONLY when directly visible within "
-                    "stop_radius_m on the same floor; for map_report/eqa, provide summary & evidence_ids)."
-                ),
+                description=finish_description,
                 parameters={
                     "type": "object",
                     "properties": {
@@ -338,7 +343,11 @@ def build_agent_tools(
                                 "normalized": {"type": "boolean", "default": False},
                                 "standoff_m": {
                                     "type": "number",
-                                    "description": "Optional standoff in meters before elevated surfaces.",
+                                    "description": (
+                                        "Optional standoff in meters before elevated surfaces. Under "
+                                        "viewpoint profiles omit it so the automatic per-range limit "
+                                        "applies; explicit values are clamped to that limit."
+                                    ),
                                 },
                                 "reason": {"type": "string"},
                             },

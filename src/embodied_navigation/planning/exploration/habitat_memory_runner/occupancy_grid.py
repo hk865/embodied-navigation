@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -220,6 +221,55 @@ class DepthOccupancyGrid:
         if self._grid_for(source_floor_z).get((ix, iy)) == 1:
             return None
         return self._support_heights.get((self._floor_key(source_floor_z), ix, iy))
+
+    def _footprint_offsets(self) -> tuple[tuple[int, int], ...]:
+        """机身足印覆盖的栅格偏移：格心到机身中心的距离不超过机身半径。"""
+        half = self.body_width_m * 0.5
+        r_cells = int(math.ceil(half / self.resolution_m - 1e-9))
+        return tuple((dx, dy) for dx in range(-r_cells, r_cells + 1)
+                     for dy in range(-r_cells, r_cells + 1)
+                     if math.hypot(dx, dy) * self.resolution_m <= half + 1e-9)
+
+    def nearest_approach_xy(
+        self, robot_xyz: Sequence[float], anchor_xy: Sequence[float],
+        outward_xy: Sequence[float], standoff_m: float,
+    ) -> tuple[float, float] | None:
+        """找当前楼层上离期望站位最近、且机身足印完全可通行的实测自由格。
+
+        锚点为表面/中心，outward_xy 指向观测侧；未知与占据格阻断扩展，隔墙自由格不会被
+        误认为可达。1000 格扩展上限把查询控制在约 1.8 m 内；起点周围无自由足印时返回 None。
+        """
+        rx, ry, ax, ay = (float(robot_xyz[0]), float(robot_xyz[1]),
+                         float(anchor_xy[0]), float(anchor_xy[1]))
+        norm = math.hypot(float(outward_xy[0]), float(outward_xy[1]))
+        dist_anchor = math.hypot(rx - ax, ry - ay)
+        if norm <= 1e-9 or dist_anchor <= 1e-9:
+            return None
+        ux, uy = float(outward_xy[0]) / norm, float(outward_xy[1]) / norm
+        reach = min(float(standoff_m), dist_anchor)
+        ideal_x, ideal_y = ax + ux * reach, ay + uy * reach
+        grid = self._grids.get(self._floor_key(robot_xyz[2]), {})
+        start = self._to_cell(rx, ry)
+        offsets = self._footprint_offsets()
+        radius = int(math.ceil(min(dist_anchor + 0.6, 5.5) / self.resolution_m))
+        best = None
+        seen, queue, explored = {start}, deque([(start, 0)]), 0
+        while queue and explored < 1000:
+            cell, steps = queue.popleft()
+            explored += 1
+            x, y = (rx, ry) if cell == start else self._from_cell(*cell)
+            if (x - ax) * ux + (y - ay) * uy >= 0 and (x - ax) ** 2 + (y - ay) ** 2 <= dist_anchor ** 2:
+                score = ((x - ideal_x) ** 2 + (y - ideal_y) ** 2, steps)
+                if best is None or score < best[0]:
+                    best = (score, (x, y))
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nb = (cell[0] + dx, cell[1] + dy)
+                if nb in seen or max(abs(nb[0] - start[0]), abs(nb[1] - start[1])) > radius:
+                    continue
+                seen.add(nb)
+                if all(grid.get((nb[0] + ox, nb[1] + oy)) == 0 for ox, oy in offsets):
+                    queue.append((nb, steps + 1))
+        return None if best is None or explored < 2 else best[1]
 
     def swept_clearance(self, pose_xyz_mem: Sequence[float], heading: float, *,
                         max_range_m: float = 4.5) -> dict:

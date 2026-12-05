@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -25,6 +25,50 @@ from .types import (
     _xy_dist,
     normalize_producer,
 )
+
+
+def viewpoint_standoff_m(profile: str | None, horizontal_dist_m: float) -> float | None:
+    """精停 profile 的自动退让量：近距收至 0.15 m，远距按 profile 收敛；standard 返回 None。"""
+    p = str(profile or "standard").strip().lower()
+    if p == "stretch_viewpoint":
+        return 0.15 if horizontal_dist_m <= 1.50 else 0.25
+    if p == "strict_viewpoint":
+        return 0.15 if horizontal_dist_m <= 1.25 else 0.40
+    return None
+
+
+def original_standoff_projection(center_xyz: Sequence[float], robot_xyz: Sequence[float],
+                                 standoff_m: float) -> tuple[float, float]:
+    """旧版解析退让：沿物体中心→机器人方向后退 standoff_m，过近时保持原地不动。"""
+    dx = float(robot_xyz[0]) - float(center_xyz[0])
+    dy = float(robot_xyz[1]) - float(center_xyz[1])
+    xy_norm = math.hypot(dx, dy)
+    if xy_norm <= max(0.25, float(standoff_m)):
+        return float(robot_xyz[0]), float(robot_xyz[1])
+    return (float(center_xyz[0]) + dx / xy_norm * float(standoff_m),
+            float(center_xyz[1]) + dy / xy_norm * float(standoff_m))
+
+
+def project_object_xy(
+    center_xyz: Sequence[float],
+    robot_xyz: Sequence[float],
+    *,
+    standoff_m: float,
+    approach_xy: Callable[[Sequence[float], Sequence[float]], tuple[float, float] | None]
+    | None = None,
+) -> tuple[tuple[float, float], float] | None:
+    """把物体中心投影为 M* 站位，返回 (goal_xy, 距机器人三维距离)。
+
+    精停回调能在实测栅格上给出最近可通行足印时优先采用；跨楼层目标沿用解析退让，
+    回调失败则返回 None 由调用方丢弃该候选。
+    """
+    pos = np.asarray(_finite_xyz(robot_xyz, "robot_xyz"), dtype=np.float64)
+    center = np.asarray(center_xyz, dtype=np.float64).reshape(3)
+    dist_m = float(np.linalg.norm(center - pos))
+    if approach_xy is None or abs(float(center[2]) - float(pos[2])) > 1.0:
+        return original_standoff_projection(center, pos, standoff_m), dist_m
+    xy = approach_xy(center, pos)
+    return None if xy is None else ((float(xy[0]), float(xy[1])), dist_m)
 
 
 class _HierarchicalRetrievalMixin:
@@ -712,31 +756,29 @@ class _HierarchicalRetrievalMixin:
         target_label: str | None = None,
         standoff_m: float = 1.0,
         max_candidates: int = 3,
+        approach_xy: Callable[[Sequence[float], Sequence[float]], tuple[float, float] | None]
+        | None = None,
     ) -> list[dict[str, Any]]:
-        """Project globally remembered target objects into safe standoff M1..M* goto candidates."""
+        """Project globally remembered target objects into safe standoff M1..M* goto candidates.
+
+        ``approach_xy`` 为精停 profile 的实测站位投影回调；缺省时完全沿用解析退让旧行为。
+        """
         pos = np.asarray(_finite_xyz(robot_xyz, "robot_xyz"), dtype=np.float64)
         matches = self.l2_submap_entities(label=target_label, include_stale=False)["objects"]
         if not matches:
             return []
 
-        ranked: list[tuple[float, float, dict[str, Any]]] = []
+        ranked: list[tuple[float, float, float, dict[str, Any]]] = []
         for obj in matches:
-            obj_xyz = np.asarray(obj["world_xyz"], dtype=np.float64)
-            delta = pos - obj_xyz
-            xy_norm = math.hypot(float(delta[0]), float(delta[1]))
-            if xy_norm > max(0.25, standoff_m):
-                ux, uy = float(delta[0]) / xy_norm, float(delta[1]) / xy_norm
-                goal_x = float(obj_xyz[0] + ux * standoff_m)
-                goal_y = float(obj_xyz[1] + uy * standoff_m)
-            else:
-                goal_x, goal_y = float(pos[0]), float(pos[1])
             node = self.graph.objects.get(obj["object_id"])
-            goal_z = (
-                self._support_z_for_object(node)
-                if node is not None
-                else float(obj_xyz[2])
+            goal_z = (self._support_z_for_object(node) if node is not None
+                      else float(obj["world_xyz"][2]))
+            projection = project_object_xy(
+                obj["world_xyz"], pos, standoff_m=standoff_m, approach_xy=approach_xy
             )
-            dist_to_obj = float(np.linalg.norm(obj_xyz - pos))
+            if projection is None:
+                continue
+            (goal_x, goal_y), dist_to_obj = projection
             ranked.append(
                 (
                     -float(obj.get("match_score", 1.0)),

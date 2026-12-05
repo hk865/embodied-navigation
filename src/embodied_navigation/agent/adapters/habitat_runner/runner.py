@@ -260,6 +260,7 @@ class HabitatAgentRunner:
                 vision_fuse_threshold=self.vision_fuse_threshold,
                 memory_backend=self.memory_backend,
                 ingest_views=self.ingest_views,
+                approach_profile=self.approach_profile,
                 strict_ingest_parity=self.strict_ingest_parity,
                 region_summarizer_fn=reg_summarizer,
             )

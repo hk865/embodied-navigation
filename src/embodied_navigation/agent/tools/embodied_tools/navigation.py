@@ -15,6 +15,9 @@ from embodied_navigation.agent.tools.observation_views import (
     build_compact_map_digest,
     resolve_pixel_in_view,
 )
+from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
+    viewpoint_standoff_m,
+)
 
 
 def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
@@ -53,14 +56,14 @@ def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                             if isinstance(raw_obj_dist, (int, float)) and math.isfinite(float(raw_obj_dist))
                             else math.hypot(goal_mem[0] - robot_mem[0], goal_mem[1] - robot_mem[1])
                         )
-                        if ctx.approach_norm == "stretch_viewpoint":
-                            cand_standoff = 0.15 if dist_to_obj <= 1.50 else 0.25
-                        else:
-                            cand_standoff = 0.15 if dist_to_obj <= 1.25 else 0.38
+                        # 与 goto_pixel 共用同一精停上限；daemon 已按实测足印投影时沿用同一回调。
+                        cand_standoff = viewpoint_standoff_m(ctx.approach_norm, dist_to_obj)
+                        tight_approach = getattr(daemon, "_precise_approach_xy", lambda: None)()
                         tight_cands = daemon.memory.memory_goal_candidates(
                             robot_mem,
                             target_label=target_label,
                             standoff_m=cand_standoff,
+                            approach_xy=tight_approach,
                         )
                         obj_id = c.get("object_id")
                         for tc in tight_cands:
@@ -463,6 +466,30 @@ def handle_query_pixel_3d(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
+def _resolve_standoff_m(ctx, call: ToolCall, current_dist_m: float, support_hit: bool) -> float:
+    """解析本轮退让量：精停 profile 用同一自动上限并按上限裁剪显式值。"""
+    limit = viewpoint_standoff_m(ctx.approach_norm, current_dist_m)
+    default = 0.0 if support_hit else (0.60 if limit is None else limit)
+    raw = call.arguments.get("standoff_m")
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return max(0.0, min(2.0 if limit is None else limit, float(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _analytic_standoff_xy(hit_xy, origin_xyz, normal_xy, standoff_m):
+    """沿表面法向解析后退 standoff_m 且不越过源相机位置；水平法向退化时原地不动。"""
+    length = math.hypot(float(normal_xy[0]), float(normal_xy[1]))
+    if length <= 0.0:
+        return hit_xy
+    reach = min(float(standoff_m), math.hypot(float(origin_xyz[0]) - hit_xy[0],
+                                              float(origin_xyz[1]) - hit_xy[1]))
+    return (hit_xy[0] + float(normal_xy[0]) * reach / length,
+            hit_xy[1] + float(normal_xy[1]) * reach / length)
+
+
 def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     """沿可通行 NavMesh 向反投影得到的像素目标位置导航。"""
     daemon = ctx.daemon
@@ -478,32 +505,30 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
     current_dist = math.hypot(wx - rx, wy - ry)
     support_hit = h_above < 0.25 or projected["upward_facing_surface"]
-    if ctx.approach_norm == "stretch_viewpoint":
-        default_standoff = 0.15 if current_dist <= 1.50 else 0.25
-    elif ctx.approach_norm == "strict_viewpoint":
-        # 远距沿 0.40 m 安全切入，近距（<= 1.25 m）自动收缩至 0.15 m 以覆盖 0.1 m 视点断层
-        default_standoff = 0.15 if current_dist <= 1.25 else 0.40
-    else:
-        default_standoff = 0.60
-    raw_standoff = call.arguments.get("standoff_m")
-    if raw_standoff is not None and not isinstance(raw_standoff, bool):
-        try:
-            standoff = max(0.0, min(2.0, float(raw_standoff)))
-        except (TypeError, ValueError):
-            standoff = 0.0 if support_hit else default_standoff
-    else:
-        standoff = 0.0 if support_hit else default_standoff
-
+    standoff = _resolve_standoff_m(ctx, call, current_dist, support_hit)
     projected["effective_standoff_m"] = round(float(standoff), 3)
     origin = projected["source_camera_xyz"]
     retreat = projected.get("surface_normal_world")
     projected["standoff_direction_source"] = "surface_normal" if retreat else "source_observer"
-    ax, ay = retreat[:2] if retreat else (origin[0]-wx, origin[1]-wy)
-    length = math.hypot(ax, ay)
-    if length > 0:
-        offset = min(standoff, math.hypot(origin[0]-wx, origin[1]-wy))
-        wx += ax * offset / length
-        wy += ay * offset / length
+    ax, ay = retreat[:2] if retreat else (origin[0] - wx, origin[1] - wy)
+    click_x, click_y = wx, wy
+    if ctx.approach_norm in ("strict_viewpoint", "stretch_viewpoint"):
+        # 精停：直接落到实测可通行足印，避免解析退让点落进家具实体内部。
+        xy = daemon.occ_grid.nearest_approach_xy(robot_mem, (click_x, click_y), (ax, ay), standoff)
+        if xy is None:
+            # 栅格尚未观测到目标周边自由格（首帧/稀疏单测）：回退解析退让。
+            xy = _analytic_standoff_xy((click_x, click_y), origin, (ax, ay), standoff)
+        elif math.hypot(xy[0] - rx, xy[1] - ry) <= 1e-6:
+            # 当前已是精停最近可达点：明确告知调用方不要再下发原地动作。
+            return ToolResult(call.call_id, call.name, {
+                "status": "already_at_nearest_approach",
+                "reason": "no_closer_standable_cell",
+                "pixel_query": projected,
+                "goal_xyz": [round(rx, 3), round(ry, 3), round(rz, 3)],
+            }, is_error=False)
+        wx, wy = xy
+    else:
+        wx, wy = _analytic_standoff_xy((click_x, click_y), origin, (ax, ay), standoff)
     dx, dy = wx - rx, wy - ry
     goal_dist = math.hypot(dx, dy)
     frac = min(1.0, 5.5 / goal_dist) if goal_dist else 1.0
@@ -511,10 +536,12 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     projected["current_horizontal_dist_m"] = current_dist
     projected["waypoint_truncated"] = frac < 1.0
     measured_z = daemon.occ_grid.observed_support_height(gx, gy, rz)
+    # 只有最终 XY 仍是原点击位置时，才沿用点击表面的高度。
+    at_clicked_xy = math.hypot(gx - click_x, gy - click_y) <= 1e-6
     if measured_z is not None:
         gz = measured_z
         projected["goal_height_source"] = "observed_support_cell"
-    elif support_hit and frac == 1.0 and standoff == 0.0 and abs(wz-rz) <= 1.5:
+    elif support_hit and frac == 1.0 and standoff == 0.0 and abs(wz - rz) <= 1.5 and at_clicked_xy:
         gz = wz
         projected["goal_height_source"] = "clicked_surface"
     else:
