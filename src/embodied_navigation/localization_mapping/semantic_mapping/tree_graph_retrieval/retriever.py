@@ -107,7 +107,7 @@ class TreeGraphRetriever:
         self._obs_seg_id: dict[str, str] = {}
         self._ledger_instance_nids: set[str] = set()
         self._active_skeleton_attachments: dict[
-            str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int]
+            str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]
         ] = {}
         self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
         self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
@@ -641,24 +641,31 @@ class TreeGraphRetriever:
                 else {}
             )
             for oid in ids:
+                obs_ts = int(obs_by_id[oid]["timestamp_ns"])
                 sid = obs_by_id[oid]["submap_id"]
+                history = self.graph._submap_pose_history.get(sid, {})
                 if use_explicit_skel_clock:
                     assert target_skel_ts is not None
-                    # 逐锚解析截至骨架发布时刻的活跃位姿，任一锚不可解析即拒绝整条骨架边
-                    resolved = self.graph.resolve_submap_pose_with_meta(
-                        sid,
-                        as_of_ns=target_skel_ts,
-                        pose_revision=upper_skel_rev,
-                    )
-                    if resolved is None:
+                    # 骨架发布时刻必须已观测到全部来源锚，且边绑定/存档恢复的锚修订在该时刻对对应子图真实可见
+                    if obs_ts > target_skel_ts:
                         return None
-                    _T_ws, dep, pub_ns = resolved
                     if oid in edge_anch_revs:
-                        dep = max(int(dep), int(edge_anch_revs[oid]))
-                    rev = max(rev, int(dep))
-                    ns = max(ns, int(pub_ns))
+                        bound_rev = int(edge_anch_revs[oid])
+                    elif oid in hybrid_store.resolved_revisions:
+                        bound_rev = int(hybrid_store.resolved_revisions[oid])
+                    else:
+                        return None
+                    if upper_skel_rev is not None and bound_rev > upper_skel_rev:
+                        return None
+                    pose_entry = history.get(bound_rev)
+                    if pose_entry is None:
+                        return None
+                    pub_ns = int(pose_entry[0])
+                    if pub_ns > target_skel_ts:
+                        return None
+                    rev = max(rev, bound_rev)
+                    ns = max(ns, pub_ns, obs_ts)
                 else:
-                    history = self.graph._submap_pose_history.get(sid, {})
                     dep = hybrid_store.resolved_revisions.get(oid, record_revision)
                     rev = max(rev, dep)
                     if dep in history:
@@ -743,42 +750,60 @@ class TreeGraphRetriever:
             if skeleton_published_ns is not None
             else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
         )
-        if skeleton_pose_revision is not None:
-            revoke_rev = int(skeleton_pose_revision)
-        elif skeleton_published_ns is not None:
-            # 仅传 skeleton_published_ns 时，撤销/换版修订严格取该发布时刻已可见的子图修订，绝不误用未来全局 pose_revision
-            target_rev_ts = int(skeleton_published_ns)
-            upper_r = int(pose_revision) if pose_revision is not None else None
-            hist_rev_at_ts = max(
-                (
-                    int(r)
-                    for hist in self.graph._submap_pose_history.values()
-                    for r, (pns, _t) in hist.items()
-                    if int(pns) <= target_rev_ts and (upper_r is None or int(r) <= upper_r)
-                ),
-                default=0,
-            )
-            desired_max_rev = max((int(item[4]) for item in desired_skel.values()), default=0)
-            att_max_rev = max((int(att[4]) for att in self._active_skeleton_attachments.values()), default=0)
-            revoke_rev = max(hist_rev_at_ts, desired_max_rev, att_max_rev)
-        else:
-            revoke_rev = int(
-                pose_revision
-                if pose_revision is not None
-                else max(0, self._last_pose_revision, hybrid_store.pose_revision)
-            )
-        just_revoked_eids: set[str] = set()
+        upper_r = int(pose_revision) if pose_revision is not None else None
+        fallback_revoke_rev = int(
+            pose_revision
+            if pose_revision is not None
+            else max(0, self._last_pose_revision, hybrid_store.pose_revision)
+        )
+        just_revoked_info: dict[str, tuple[int, int]] = {}
         for old_eid in list(self._active_skeleton_attachments.keys()):
-            old_sig, old_g_eids, old_tree_links, _old_ts, _old_rev = self._active_skeleton_attachments[old_eid]
+            old_sig, old_g_eids, old_tree_links, old_ts, old_rev, old_submaps = self._active_skeleton_attachments[old_eid]
             cur_item = desired_skel.get(old_eid)
             if cur_item is not None and cur_item[2] == old_sig:
                 continue
+            # 显式骨架发布时钟早于该独立旧边发布时间且当前快照未重定义它时，保留未来独立边事件，绝不跨时刻误撤销
+            if cur_item is None and skeleton_published_ns is not None and int(old_ts) > revoke_ns:
+                continue
+            if skeleton_pose_revision is not None:
+                edge_revoke_rev = int(skeleton_pose_revision)
+            elif skeleton_published_ns is not None:
+                # 逐边仅汇总该边（及其替换项）依赖子图在 <= revoke_ns 下已发布的修订，绝不让无关未来边 C@(80,3) 抬高撤销修订
+                dep_submaps = set(old_submaps)
+                if cur_item is not None:
+                    dep_submaps.update(
+                        obs_by_id[oid]["submap_id"]
+                        for oid in cur_item[1]
+                        if oid in obs_by_id
+                    )
+                edge_hist_rev = max(
+                    (
+                        int(r)
+                        for sid in dep_submaps
+                        for r, (pns, _t) in self.graph._submap_pose_history.get(sid, {}).items()
+                        if int(pns) <= revoke_ns and (upper_r is None or int(r) <= upper_r)
+                    ),
+                    default=0,
+                )
+                edge_base_rev = (
+                    int(old_rev)
+                    if int(old_ts) <= revoke_ns and (upper_r is None or int(old_rev) <= upper_r)
+                    else 0
+                )
+                cur_base_rev = (
+                    int(cur_item[4])
+                    if (cur_item is not None and int(cur_item[3]) <= revoke_ns and (upper_r is None or int(cur_item[4]) <= upper_r))
+                    else 0
+                )
+                edge_revoke_rev = max(edge_hist_rev, edge_base_rev, cur_base_rev)
+            else:
+                edge_revoke_rev = fallback_revoke_rev
             for parent_rid, child_nid, link_source_id in old_tree_links:
                 self.tree.mark_link_stale(
                     parent_id=parent_rid,
                     child_id=child_nid,
                     stale_since_ns=revoke_ns,
-                    required_revision=revoke_rev,
+                    required_revision=edge_revoke_rev,
                     source_id=link_source_id,
                 )
                 if "::" in link_source_id:
@@ -795,17 +820,17 @@ class TreeGraphRetriever:
             for geid in old_g_eids:
                 for full_eid in (geid, geid + "::rev"):
                     if full_eid in self.graph._edge_history:
-                        self.graph._edge_history[full_eid][(revoke_ns, revoke_rev)] = None
+                        self.graph._edge_history[full_eid][(revoke_ns, edge_revoke_rev)] = None
                         self.graph._refresh_latest_edge(full_eid)
             self._active_skeleton_attachments.pop(old_eid, None)
-            just_revoked_eids.add(old_eid)
+            just_revoked_info[old_eid] = (revoke_ns, edge_revoke_rev)
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
             existing_att = self._active_skeleton_attachments.get(edge_key)
             if existing_att is not None:
                 # 即使骨架边本身未换端，后续新增的有效实例链接也必须沿用该边自身的发布时间/修订补挂次级归属，绝不因另添新边被推高
                 if edge.relation in ("doorway_pass", "stair_link"):
-                    _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev = existing_att
+                    _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = existing_att
                     anchor = edge.anchor_observation_id
                     end = edge.end_anchor_observation_id or anchor
                     kind = "room" if edge.relation == "doorway_pass" else "floor"
@@ -834,13 +859,26 @@ class TreeGraphRetriever:
                     )
                 continue
             skel_eid = f"topo_skel:{edge.edge_id}"
-            has_prior_history = (
-                edge_key in just_revoked_eids
-                or skel_eid in self.graph._edge_history
-                or skel_eid in self.graph._revocations
-            )
-            write_ts = max(ts, revoke_ns) if has_prior_history else ts
-            write_rev = max(rev, revoke_rev) if has_prior_history else rev
+            if edge_key in just_revoked_info:
+                prior_ts, prior_rev = just_revoked_info[edge_key]
+                write_ts = max(ts, prior_ts)
+                write_rev = max(rev, prior_rev)
+            elif skel_eid in self.graph._edge_history or skel_eid in self.graph._revocations:
+                edge_limit_ts = max(ts, revoke_ns)
+                prior_keys = [
+                    k
+                    for k in (
+                        *self.graph._edge_history.get(skel_eid, {}).keys(),
+                        *self.graph._revocations.get(skel_eid, ()),
+                    )
+                    if k[0] <= edge_limit_ts and (upper_r is None or k[1] <= upper_r)
+                ]
+                prior_rev = max((int(k[1]) for k in prior_keys), default=0)
+                write_ts = max(ts, revoke_ns)
+                write_rev = max(rev, prior_rev)
+            else:
+                write_ts = ts
+                write_rev = rev
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             relation = edge.relation
@@ -917,7 +955,15 @@ class TreeGraphRetriever:
                 distance_gated=relation not in ("doorway_pass", "stair_link")),
                 bidirectional=True)
             g_eids.append(skel_eid)
-            self._active_skeleton_attachments[edge_key] = (sig, g_eids, tree_links, write_ts, write_rev)
+            edge_submaps = tuple(sorted({obs_by_id[oid]["submap_id"] for oid in source_ids if oid in obs_by_id}))
+            self._active_skeleton_attachments[edge_key] = (
+                sig,
+                g_eids,
+                tree_links,
+                write_ts,
+                write_rev,
+                edge_submaps,
+            )
 
     def _reconcile_skeleton_secondary_instances(
         self,

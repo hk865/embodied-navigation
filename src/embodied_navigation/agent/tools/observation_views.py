@@ -573,16 +573,31 @@ def backproject_pixel_3d(
     }
 
 
-def _is_pre_ingest_all_skipped_episode(record: Mapping[str, Any]) -> bool:
+def _is_pre_ingest_all_skipped_episode(
+    record: Mapping[str, Any],
+    *,
+    record_format: str = "auto",
+) -> bool:
     """判定单集是否所有子任务均在首次传感器摄入前因无真值或起点不可达合法跳过，并严校真零步、零行驶与合法终态。"""
+    if record_format not in ("auto", "runner_summary", "persisted_receipt"):
+        raise ValueError(f"Unsupported record_format {record_format!r}")
     if str(record.get("error") or "").strip():
         return False
-    # 区分落盘/已封装回执（必须显式为 "ok"）与 runner 原始返回摘要（未写入 status 但含 runtime/session_id/dual_radius_summary）
-    if "status" in record:
-        if record["status"] != "ok":
+    eff_format = (
+        ("persisted_receipt" if ("run_config" in record or "executor_mode" in record) else "runner_summary")
+        if record_format == "auto"
+        else record_format
+    )
+    if eff_format == "persisted_receipt":
+        # 落盘官方回执必须显式具备 status=="ok" 及全套顶层零计数/零行驶字段，禁止借删字段伪装成原始 runner 摘要
+        if record.get("status") != "ok":
             return False
-    elif not any(k in record for k in ("runtime", "session_id", "dual_radius_summary")):
-        return False
+    else:
+        if "status" in record:
+            if record["status"] != "ok":
+                return False
+        elif not any(k in record for k in ("runtime", "session_id", "dual_radius_summary")):
+            return False
     if "termination_reason" in record and record["termination_reason"] is not None:
         top_term = record["termination_reason"]
         if not isinstance(top_term, str) or top_term.strip() not in ("", "unreachable_from_start", "missing_gt"):
@@ -590,17 +605,25 @@ def _is_pre_ingest_all_skipped_episode(record: Mapping[str, Any]) -> bool:
     subtasks = record.get("subtasks")
     if not isinstance(subtasks, (list, tuple)) or len(subtasks) == 0:
         return False
-    if "subtasks_count" in record:
+    if eff_format == "persisted_receipt" or "subtasks_count" in record:
+        if "subtasks_count" not in record:
+            return False
         sc_top = record["subtasks_count"]
         if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(subtasks):
             return False
     for int_top in ("total_steps", "total_primitives", "false_stops"):
-        if int_top in record:
+        req_int = eff_format == "persisted_receipt" and int_top in ("total_primitives", "false_stops")
+        if req_int or int_top in record:
+            if int_top not in record:
+                return False
             tv = record[int_top]
             if isinstance(tv, bool) or not isinstance(tv, int) or int(tv) != 0:
                 return False
     for num_top in ("total_traveled_m", "sr", "first_stop_sr", "osr", "spl"):
-        if num_top in record:
+        req_num = eff_format == "persisted_receipt"
+        if req_num or num_top in record:
+            if num_top not in record:
+                return False
             nv = record[num_top]
             try:
                 if isinstance(nv, bool) or not isinstance(nv, (int, float)) or float(nv) != 0.0:
@@ -658,6 +681,7 @@ def validate_ingest_parity_record(
     record: Mapping[str, Any],
     *,
     ingest_views: str,
+    record_format: str = "auto",
 ) -> tuple[bool, str]:
     """统一校验单集落盘/内存记录的四向或前视入库视角完整性与计数器一致性。"""
     norm_views = normalize_ingest_views(ingest_views)
@@ -674,7 +698,7 @@ def validate_ingest_parity_record(
     if len(miss_raw) > 0:
         return False, f"missing_ingest_view_names:{[str(v) for v in miss_raw]}"
     observed = {str(v).strip() for v in obs_raw if str(v).strip()}
-    if not observed and _is_pre_ingest_all_skipped_episode(record):
+    if not observed and _is_pre_ingest_all_skipped_episode(record, record_format=record_format):
         return True, "ok_pre_ingest_all_skipped"
     if observed != expected:
         return False, f"observed_views_mismatch:{sorted(observed)}!={sorted(expected)}"
@@ -717,6 +741,7 @@ def detect_ingest_parity_violation(
     *,
     run_config: Mapping[str, Any] | None = None,
     arm_signature: Mapping[str, Any] | None = None,
+    record_format: str = "auto",
 ) -> str | None:
     """统一检测单集记录的整集视角一致性违规（覆盖顶层 error、任一子任务终止原因与严格遥测）。"""
     top_err = str(record.get("error") or "")
@@ -733,7 +758,11 @@ def detect_ingest_parity_violation(
         arm_signature=arm_signature,
     )
     if strict_tel:
-        ok_p, p_reason = validate_ingest_parity_record(record, ingest_views=exp_ingest)
+        ok_p, p_reason = validate_ingest_parity_record(
+            record,
+            ingest_views=exp_ingest,
+            record_format=record_format,
+        )
         if not ok_p:
             return f"ingest_parity_violation:{p_reason}"
     return None

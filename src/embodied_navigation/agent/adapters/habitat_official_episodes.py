@@ -42,6 +42,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     evaluate_subtask_parity,
     extract_scene_code,
     is_official_viewpoint_reached,
+    validate_official_subtask_spec_consistency,
     validate_parity_subtask_nested_types,
     wilson_ci,
 )
@@ -66,7 +67,11 @@ _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 def normalize_benchmark_name(benchmark: str | None) -> str:
     """校验并归一化官方基准测试集标识符。"""
-    norm = str(benchmark or "objectnav_v2").strip().lower()
+    if benchmark is None:
+        return "objectnav_v2"
+    if not isinstance(benchmark, str) or not benchmark.strip():
+        raise ValueError(f"Unsupported benchmark {benchmark!r}; expected one of {OFFICIAL_BENCHMARKS}")
+    norm = benchmark.strip().lower()
     aliases = {
         "hm3d_objectnav_v2": "objectnav_v2",
         "objectnav": "objectnav_v2",
@@ -992,12 +997,20 @@ def _extract_parity_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
     """从全部 episode 记录（含 ``ok`` 与 ``crashed``）抽取带 ``scene_status`` 的统一子任务行，供在线与离线共用聚合器消费。"""
     rows: list[dict[str, Any]] = []
     for rec in records:
-        rec_status = str(rec.get("status") or "ok")
+        rec_format = "persisted_receipt" if ("run_config" in rec or "executor_mode" in rec) else "auto"
+        if rec_format == "persisted_receipt":
+            raw_status = rec.get("status")
+            if not isinstance(raw_status, str) or raw_status.strip().lower() not in ("ok", "crashed", "error"):
+                raise ValueError(f"invalid status in persisted official record: {raw_status!r}")
+            rec_status = raw_status.strip()
+        else:
+            rec_status = str(rec.get("status") or "ok")
         rec_err = str(rec.get("error") or "")
         run_cfg = rec.get("run_config")
         parity_err = detect_ingest_parity_violation(
             rec,
             run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
+            record_format=rec_format,
         )
         parity_bad = parity_err is not None
         if parity_bad:
@@ -1114,12 +1127,51 @@ def summarize_official_benchmark_records(
     total_target_episodes: int,
     parity_profile: str | None = None,
 ) -> dict[str, Any]:
-    """汇总官方基准评测记录，与离线 ``habitat_scorer`` 共用逐子任务分类与聚合逻辑实现 1:1 对账。"""
+    """汇总官方基准评测记录，展平前逐集隔离损坏回执并与离线 ``habitat_scorer`` 保持 1:1 分母对账。"""
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
-    parity_rows = _extract_parity_rows(records)
-    completed_ok = sum(1 for r in records if r.get("status") == "ok")
-    crashed = sum(1 for r in records if r.get("status") == "crashed")
+    valid_records: list[Mapping[str, Any]] = []
+    parity_rows: list[dict[str, Any]] = []
+    corrupt_episodes: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            corrupt_episodes.append({"scene_id": "", "episode_id": "", "error": "expected episode record mapping"})
+            continue
+        try:
+            for ep_num_k in (
+                "sr",
+                "first_stop_sr",
+                "osr",
+                "spl",
+                "episode_all_subtasks_sr_0_25m",
+                "episode_all_subtasks_sr_1_0m",
+                "episode_headline_sr",
+            ):
+                if ep_num_k in rec and rec[ep_num_k] is not None:
+                    ev = rec[ep_num_k]
+                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
+                        raise ValueError(f"invalid numeric field {ep_num_k}")
+            ep_rows = _extract_parity_rows([rec])
+            if ep_rows:
+                build_dual_radius_summary(
+                    ep_rows,
+                    scene_id=str(ep_rows[0].get("scene_id") or bench),
+                )
+        except (ValueError, TypeError, OverflowError) as exc:
+            corrupt_episodes.append(
+                {
+                    "scene_id": str(rec.get("scene_id") or ""),
+                    "episode_id": str(rec.get("episode_id") or ""),
+                    "error": str(exc),
+                }
+            )
+            continue
+        valid_records.append(rec)
+        parity_rows.extend(ep_rows)
+
+    completed_ok = sum(1 for r in valid_records if r.get("status") == "ok")
+    crashed = sum(1 for r in valid_records if r.get("status") == "crashed")
+    n_corrupt = len(corrupt_episodes)
     n_transport_errors = sum(
         1
         for r in parity_rows
@@ -1134,13 +1186,13 @@ def summarize_official_benchmark_records(
         if parity_rows
         else {}
     )
-    invalid_crashed_all = _count_invalid_gt_crashed_receipts(records)
+    invalid_crashed_all = _count_invalid_gt_crashed_receipts(valid_records)
 
     by_split: dict[str, Any] = {}
     for split_name in ("dev_5scenes", "unseen", "unknown"):
         split_recs = [
             rec
-            for rec in records
+            for rec in valid_records
             if classify_scene_split(str(rec.get("scene_id") or "")) == split_name
         ]
         split_rows = [
@@ -1187,12 +1239,12 @@ def summarize_official_benchmark_records(
     }
     headline = columns[profile.column]
 
-    # Episode 级全子任务成功判定；崩溃的 episode 在分母中记为失败（0.0）
-    ep_ok_records = [r for r in records if r.get("status") == "ok"]
+    # Episode 级全子任务成功判定；崩溃或损坏的 episode 在分母中记为失败（0.0）
+    ep_ok_records = [r for r in valid_records if r.get("status") == "ok"]
     ep_sr_vals = [float(r.get("episode_all_subtasks_sr_1_0m", 0.0)) for r in ep_ok_records]
     ep_sr_025_vals = [float(r.get("episode_all_subtasks_sr_0_25m", 0.0)) for r in ep_ok_records]
     n_ep_ok = len(ep_ok_records)
-    n_ep_recorded = len(records)
+    n_ep_recorded = len(valid_records) + n_corrupt
 
     info_geo_diffs: list[float] = []
     for r in ep_ok_records:
@@ -1214,7 +1266,7 @@ def summarize_official_benchmark_records(
     observed_views_agg: set[str] = set()
     missing_views_agg: set[str] = set()
     incomplete_frames_agg = 0
-    for r in records:
+    for r in valid_records:
         vm = r.get("vlm_region_summary_metrics")
         if isinstance(vm, Mapping):
             for k in reg_summary_agg:
@@ -1229,7 +1281,8 @@ def summarize_official_benchmark_records(
         sc_raw = rec.get("subtasks_count")
         if isinstance(sc_raw, int) and not isinstance(sc_raw, bool):
             return int(sc_raw)
-        return len(rec.get("subtasks") or ())
+        subs_raw = rec.get("subtasks")
+        return len(subs_raw) if isinstance(subs_raw, (list, tuple)) else 0
 
     return {
         "benchmark": bench,
@@ -1243,10 +1296,17 @@ def summarize_official_benchmark_records(
         "headline_column": profile.column,
         "episodes_total_requested": int(total_target_episodes),
         "episodes_recorded": n_ep_recorded,
-        "subtasks_recorded": sum(_safe_subtasks_count(record) for record in records),
-        "subtasks_valid_gt": sum(sub.get("valid_gt") is True for record in records for sub in record.get("subtasks") or ()),
+        "subtasks_recorded": sum(_safe_subtasks_count(record) for record in valid_records),
+        "subtasks_valid_gt": sum(
+            sub.get("valid_gt") is True
+            for record in valid_records
+            for sub in (record.get("subtasks") or ())
+            if isinstance(sub, Mapping)
+        ),
         "episodes_completed_ok": int(completed_ok),
         "episodes_crashed": int(crashed),
+        "episodes_corrupt": int(n_corrupt),
+        "corrupt_episodes": corrupt_episodes,
         "n_transport_errors": int(n_transport_errors),
         "non_transport_error_sr": headline.get("non_transport_error_sr", 0.0),
         "headline_metrics": headline,
@@ -1328,7 +1388,11 @@ def _enrich_episode_record(
     raw_obs_views = rep.get("observed_ingest_view_names")
     raw_miss_views = rep.get("missing_ingest_view_names")
     raw_inc_frames = rep.get("incomplete_surround_frames")
-    parity_violation_err = detect_ingest_parity_violation(rep, run_config=run_config)
+    parity_violation_err = detect_ingest_parity_violation(
+        rep,
+        run_config=run_config,
+        record_format="runner_summary",
+    )
     ok_parity = parity_violation_err is None
     parity_reason = (
         parity_violation_err.split(":", 1)[1]
@@ -1891,6 +1955,11 @@ def _run_official_benchmark_locked(
             "scene_code": ep.scene_code,
             "episode_id": eff_ep_id,
             "subtask_id": st.subtask_id,
+            "expected_valid_gt": not bool(_goal_input_error(st.goals)),
+            "goal_type": str(st.goal_type),
+            "official_geodesic_m": st.official_geodesic_m,
+            "official_euclidean_m": st.official_euclidean_m,
+            "closest_goal_object_id": st.closest_goal_object_id,
             "report_path": str(art_path.relative_to(out_root)),
             "episode_sha256": slot_cfg["episode_sha256"],
             "run_config_sha256": slot_cfg["fingerprint_sha256"],
@@ -1938,29 +2007,24 @@ def _run_official_benchmark_locked(
         st_spec: OfficialSubtaskGoal,
     ) -> dict[str, Any] | None:
         # 严格校验子任务行完成/跳过状态、全部嵌套字段类型、二进制 SR/OSR 与官方子任务规格一致性，返回重算指标供整集导出
-        if "valid_gt" not in row or not isinstance(row["valid_gt"], bool):
-            return None
         if validate_parity_subtask_nested_types(row) is not None:
             return None
-        valid_gt_raw = row["valid_gt"]
         st_has_valid_gt = not bool(_goal_input_error(st_spec.goals))
-
-        # 核对子任务官方规格字段与当前任务定义一致，防止篡改或跨任务复刻
-        for opt_num_k, spec_num in (
-            ("official_geodesic_m", st_spec.official_geodesic_m),
-            ("official_euclidean_m", st_spec.official_euclidean_m),
+        if (
+            validate_official_subtask_spec_consistency(
+                row,
+                expected_valid_gt=st_has_valid_gt,
+                expected_goal_type=str(st_spec.goal_type),
+                expected_official_geodesic_m=st_spec.official_geodesic_m,
+                expected_official_euclidean_m=st_spec.official_euclidean_m,
+                expected_closest_goal_object_id=st_spec.closest_goal_object_id,
+                require_spec_keys=True,
+                allow_crashed_fallback=False,
+            )
+            is not None
         ):
-            if spec_num is None:
-                if row.get(opt_num_k) is not None:
-                    return None
-            else:
-                if not _is_finite_num(row.get(opt_num_k)) or abs(float(row[opt_num_k]) - float(spec_num)) > 1e-6:
-                    return None
-        if "goal_type" in row and str(row.get("goal_type") or "") != str(st_spec.goal_type):
             return None
-        if st_spec.closest_goal_object_id is not None and "closest_goal_object_id" in row:
-            if row.get("closest_goal_object_id") != st_spec.closest_goal_object_id:
-                return None
+        valid_gt_raw = row["valid_gt"]
 
         parity_map = row.get("official_parity")
         headline_map = row.get("headline_metrics")
@@ -1982,16 +2046,6 @@ def _run_official_benchmark_locked(
                 return None
 
         skipped = str(row.get("skipped_reason") or "").strip()
-        if skipped == "missing_gt":
-            if valid_gt_raw is not False or st_has_valid_gt or bool(row.get("stop_called", False)):
-                return None
-        elif skipped == "unreachable_from_start":
-            if valid_gt_raw is not True or not st_has_valid_gt or bool(row.get("stop_called", False)):
-                return None
-        if not st_has_valid_gt and not bool(row.get("stop_called", False)) and valid_gt_raw is not False:
-            return None
-        if not valid_gt_raw and not skipped:
-            return None
         if not valid_gt_raw or skipped:
             if any(
                 float(row.get(k) or 0.0) != 0.0
@@ -2034,14 +2088,16 @@ def _run_official_benchmark_locked(
             return False
         if existing.get("executor_mode") != EXECUTOR_MODE:
             return False
-        if existing.get("scene_id") != ep.scene_id or str(existing.get("episode_id")) != str(eff_ep_id):
+        if (
+            not isinstance(existing.get("scene_id"), str)
+            or existing["scene_id"] != ep.scene_id
+            or not isinstance(existing.get("episode_id"), str)
+            or existing["episode_id"] != str(eff_ep_id)
+        ):
             return False
-        if str(existing.get("scene_code") or "") != str(ep.scene_code):
+        if not isinstance(existing.get("scene_code"), str) or existing["scene_code"] != ep.scene_code:
             return False
-        try:
-            if normalize_benchmark_name(str(existing.get("benchmark") or "")) != normalize_benchmark_name(ep.benchmark):
-                return False
-        except ValueError:
+        if not isinstance(existing.get("benchmark"), str) or existing["benchmark"] != ep.benchmark:
             return False
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
@@ -2128,7 +2184,14 @@ def _run_official_benchmark_locked(
             or abs(float(existing["episode_headline_sr"]) - exp_ep_hl) > 1e-9
         ):
             return False
-        if detect_ingest_parity_violation(existing, run_config=exp_cfg) is not None:
+        if (
+            detect_ingest_parity_violation(
+                existing,
+                run_config=exp_cfg,
+                record_format="persisted_receipt",
+            )
+            is not None
+        ):
             return False
         return True
 

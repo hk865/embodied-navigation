@@ -1353,7 +1353,14 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                         target_category="chair",
                         goal_type="object",
                         instruction="Find chair",
-                        goals=(),
+                        goals=(
+                            official.OfficialGoalObject(
+                                object_id="g1_chair",
+                                category="chair",
+                                position_hab=(0.0, 0.0, -2.0),
+                                view_points_hab=((0.0, 0.0, -2.0),),
+                            ),
+                        ),
                         stop_radius_m=1.0,
                         max_primitive_steps=40,
                     ),
@@ -1514,7 +1521,14 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                         target_category="bed",
                         goal_type="object",
                         instruction="Find bed",
-                        goals=(),
+                        goals=(
+                            official.OfficialGoalObject(
+                                object_id="g2_bed",
+                                category="bed",
+                                position_hab=(0.0, 0.0, -3.0),
+                                view_points_hab=((0.0, 0.0, -3.0),),
+                            ),
+                        ),
                         stop_radius_m=1.0,
                         max_primitive_steps=40,
                     ),
@@ -2510,7 +2524,7 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     instance_version=1,
                 )
             )
-            # 同一帧 C 额外挂一条低分 deferred discovery (0.10 + box_px)，最终必须保留 0.55 高分并附上 box_px
+            # 同一帧 C 额外挂一条验证绑定到 inst_active_c 的低分 deferred discovery (0.10 + box_px)，最终保留 0.55 并记录框来源/时间
             ns_c_def = d5_evict._next_event_ns(d5_evict.memory.allocate_step_seq())
             d5_evict.causal_ledger.record_deferred_discovery(
                 DeferredScanDiscovery(
@@ -2524,7 +2538,7 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     score=0.10,
                     box_px=(1, 2, 3, 4),
                     backend="sam3",
-                    verified_instance_id=None,
+                    verified_instance_id="inst_active_c",
                 )
             )
             d5_evict._ledger_mutation_gen += 1
@@ -2539,8 +2553,76 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
             self.assertEqual([h["keyframe_id"] for h in hits_ev], [kfs_ev[2], kfs_ev[3]])
             self.assertAlmostEqual(float(hits_ev[0]["score"]), 0.55, places=6)
             self.assertEqual(hits_ev[0].get("box_px"), [1, 2, 3, 4])
+            self.assertEqual(hits_ev[0].get("box_source"), "verified_deferred_discovery")
+            self.assertEqual(hits_ev[0].get("box_source_discovery_id"), "def_ev_c_box")
+            self.assertEqual(hits_ev[0].get("box_learned_ns"), ns_c_def)
 
-            # 14 个高分 desk chair 实例与 1 个 desk lamp (0.60)：query_world_memory(top_k_keyframes=5) 仍必须召回 desk lamp
+            # 同帧双同级目标（floor lamp 0.99 实例 + 未验证归属的 desk lamp 0.10 发现）查 lamp 时，绝不错拼 box_px 到 floor lamp 并保留独立发现
+            d5_same_tier = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d5_same_tier",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d5_same_tier.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="lamp")
+            kf_st = d5_same_tier.current_kf_id or ""
+            assert d5_same_tier.causal_ledger is not None
+            obs_st = d5_same_tier.causal_ledger.get_observation(kf_st)
+            assert obs_st is not None
+            ns_fl = d5_same_tier._next_event_ns(d5_same_tier.memory.allocate_step_seq())
+            d5_same_tier.causal_ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="link_floor_lamp",
+                    instance_id="inst_floor_lamp",
+                    observation_id=kf_st,
+                    frame_id=obs_st.frame_id,
+                    timestamp_ns=obs_st.timestamp_ns,
+                    learned_ns=ns_fl,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 1.2),
+                    label="floor lamp",
+                    confidence=0.99,
+                    feature_model_ver="v1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                )
+            )
+            ns_dl = d5_same_tier._next_event_ns(d5_same_tier.memory.allocate_step_seq())
+            d5_same_tier.causal_ledger.record_deferred_discovery(
+                DeferredScanDiscovery(
+                    discovery_id="def_desk_lamp_unverified",
+                    observation_id=kf_st,
+                    frame_id=obs_st.frame_id,
+                    timestamp_ns=obs_st.timestamp_ns,
+                    learned_ns=ns_dl,
+                    query="lamp",
+                    label="desk lamp",
+                    score=0.10,
+                    box_px=(10, 20, 30, 40),
+                    backend="sam3",
+                    verified_instance_id=None,
+                )
+            )
+            d5_same_tier._ledger_mutation_gen += 1
+            d5_same_tier.sync_tree_graph_retriever()
+            hits_st, _ = d5_same_tier.deferred_scan_keyframes(
+                "lamp",
+                [{"keyframe_id": kf_st}],
+                max_kfs=1,
+                as_of_ns=d5_same_tier._last_ledger_ts_ns,
+                pose_revision=0,
+            )
+            self.assertEqual(len(hits_st), 2)
+            self.assertEqual(hits_st[0]["label"], "floor lamp")
+            self.assertAlmostEqual(float(hits_st[0]["score"]), 0.99, places=6)
+            self.assertNotIn("box_px", hits_st[0])
+            self.assertEqual(hits_st[1]["label"], "desk lamp")
+            self.assertAlmostEqual(float(hits_st[1]["score"]), 0.10, places=6)
+            self.assertEqual(hits_st[1].get("box_px"), [10, 20, 30, 40])
+
+            # 14 个高视觉相似度且近距离 lamp 干扰实例会挤占 retrieve(top_k=10)，但 query_world_memory 全池重排仍召回精确 desk lamp，且 emit_deltas 精确截断为 5
             d5_crowd = HabitatWorldDaemon(
                 sim=_SurroundDummySim(use_sensor_states=True),
                 output_dir=root / "d5_crowd",
@@ -2558,20 +2640,30 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                 obs_r = d5_crowd.causal_ledger.get_observation(kfs_cr[idx_r])
                 assert obs_r is not None
                 ns_r = d5_crowd._next_event_ns(d5_crowd.memory.allocate_step_seq())
+                vec = [1.0, 0.05 * (idx_r + 1), 0.0, 0.0]
+                app_k, _ = d5_crowd.causal_ledger.attach_appearance_embedding(
+                    kfs_cr[idx_r],
+                    obs_r.frame_id,
+                    "v1",
+                    vec,
+                    produced_ns=ns_r,
+                    crop_id=f"cr_{idx_r}",
+                    source_label="lamp",
+                )
                 d5_crowd.causal_ledger.attach_instance_observation(
                     InstanceObservationLink(
                         link_id=f"link_cr_{idx_r}",
-                        instance_id=f"inst_cr_chair_{idx_r}",
+                        instance_id=f"inst_cr_lamp_{idx_r}",
                         observation_id=kfs_cr[idx_r],
                         frame_id=obs_r.frame_id,
                         timestamp_ns=obs_r.timestamp_ns,
                         learned_ns=ns_r,
-                        local_center_xyz=(1.0, 0.0, 0.0),
+                        local_center_xyz=(0.5, 0.0, 0.0),
                         local_extent_xyz=(0.5, 0.5, 0.8),
-                        label="desk chair",
-                        confidence=0.95 - 0.005 * idx_r,
+                        label="lamp",
+                        confidence=0.95,
                         feature_model_ver="v1",
-                        appearance_key=None,
+                        appearance_key=app_k,
                         action_epoch=0,
                         instance_version=1,
                     )
@@ -2579,6 +2671,15 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
             obs_cr_lamp = d5_crowd.causal_ledger.get_observation(kfs_cr[14])
             assert obs_cr_lamp is not None
             ns_cr_lamp = d5_crowd._next_event_ns(d5_crowd.memory.allocate_step_seq())
+            app_target_k, _ = d5_crowd.causal_ledger.attach_appearance_embedding(
+                kfs_cr[14],
+                obs_cr_lamp.frame_id,
+                "v1",
+                (0.0, 1.0, 0.0, 0.0),
+                produced_ns=ns_cr_lamp,
+                crop_id="cr_target",
+                source_label="desk lamp",
+            )
             d5_crowd.causal_ledger.attach_instance_observation(
                 InstanceObservationLink(
                     link_id="link_cr_lamp",
@@ -2592,20 +2693,43 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     label="desk lamp",
                     confidence=0.60,
                     feature_model_ver="v1",
-                    appearance_key=None,
+                    appearance_key=app_target_k,
                     action_epoch=0,
                     instance_version=1,
                 )
             )
             d5_crowd._ledger_mutation_gen += 1
             d5_crowd.sync_tree_graph_retriever()
-            q_cr = d5_crowd.query_world_memory("desk lamp", top_k_keyframes=5)
+            assert d5_crowd.tree_retriever is not None
+            q_vec = [1.0, 0.0, 0.0, 0.0]
+            ret_narrow = d5_crowd.tree_retriever.retrieve(
+                "desk lamp",
+                query_visual_vec=q_vec,
+                feature_model_ver="v1",
+                query_world_xyz=[0.0, 0.0, 0.0],
+                top_k=10,
+                emit_deltas=False,
+            )
+            self.assertFalse(any(c.label == "desk lamp" for c in ret_narrow.candidates))
+            q_cr = d5_crowd.query_world_memory(
+                "desk lamp",
+                query_embedding=q_vec,
+                robot_xyz=[0.0, 0.0, 0.0],
+                top_k_keyframes=5,
+            )
             self.assertEqual(q_cr["top_keyframes"][0]["keyframe_id"], kfs_cr[14])
             self.assertEqual(q_cr["top_objects"][0]["label"], "desk lamp")
             self.assertLessEqual(int(q_cr["emitted_deltas_count"]), 12)
-            assert d5_crowd.tree_retriever is not None
-            ret_cr = d5_crowd.tree_retriever.retrieve("desk lamp", top_k=10, max_emit_deltas=5)
-            self.assertLessEqual(len(ret_cr.emitted_deltas), 5)
+            ret_cr = d5_crowd.tree_retriever.retrieve(
+                "desk lamp",
+                query_visual_vec=q_vec,
+                feature_model_ver="v1",
+                query_world_xyz=[0.0, 0.0, 0.0],
+                top_k=64,
+                emit_deltas=True,
+                max_emit_deltas=5,
+            )
+            self.assertEqual(len(ret_cr.emitted_deltas), 5)
             self.assertTrue(any(c.label == "desk lamp" for c in ret_cr.candidates))
 
             # 6) 断点续跑校验：completed+skipped 正例复用；删 valid_gt、改 headline_metrics/episode SR、10**500 溢出 JSON 均拒绝/不崩溃重跑
@@ -2789,24 +2913,56 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     + ("9" * 500) + '}]}',
                     10,
                 )
-                # (j) 合法 GT 子任务伪报 missing_gt 时，resume 必须拒绝复用并重跑
-                m10 = copy.deepcopy(base_doc)
-                m10["subtasks"][0]["valid_gt"] = False
-                m10["subtasks"][0]["skipped_reason"] = "missing_gt"
-                m10["subtasks"][0]["stop_called"] = False
-                _assert_tamper_reruns(m10, 11)
+                # (j) 合法 GT 子任务伪报 missing_gt、缺 benchmark、整数 scene_code、缺 goal_type、任意 skipped_reason 均必须拒绝续跑
+                m_missing_gt = copy.deepcopy(base_doc)
+                m_missing_gt["subtasks"][0]["valid_gt"] = False
+                m_missing_gt["subtasks"][0]["skipped_reason"] = "missing_gt"
+                m_missing_gt["subtasks"][0]["stop_called"] = False
+                _assert_tamper_reruns(m_missing_gt, 11)
 
-                # (k) 离线 replay_run_directory 遇 first_stop_radius_flags 字符串 "false" 必须标 corrupt 且不计入成功
-                m_str_flag = copy.deepcopy(base_doc)
-                m_str_flag["subtasks"][0]["first_stop_radius_flags"] = {"vp_geo_0_25m": "false"}
-                art6.write_text(json.dumps(m_str_flag), encoding="utf-8")
-                rep_str_flag = replay_run_directory(res_dir)
-                self.assertTrue(rep_str_flag["denominator_reconciliation"]["reports_corrupt"])
-                self.assertEqual(rep_str_flag["denominator_reconciliation"]["subtasks_included"], 0)
+                m_no_bench = copy.deepcopy(base_doc)
+                m_no_bench.pop("benchmark", None)
+                _assert_tamper_reruns(m_no_bench, 12)
+
+                m_int_sc = copy.deepcopy(base_doc)
+                m_int_sc["scene_code"] = 123
+                _assert_tamper_reruns(m_int_sc, 13)
+
+                m_no_goal_type = copy.deepcopy(base_doc)
+                m_no_goal_type["subtasks"][0].pop("goal_type", None)
+                _assert_tamper_reruns(m_no_goal_type, 14)
+
+                m_arb_skip = copy.deepcopy(base_doc)
+                m_arb_skip["subtasks"][0]["skipped_reason"] = "arbitrary_skip"
+                m_arb_skip["subtasks"][0]["stop_called"] = False
+                _assert_tamper_reruns(m_arb_skip, 15)
+
+                # (k) 离线 replay_run_directory 遇以下任一篡改均必须标 corrupt 且不计入成功
+                for off_tag, off_mut_fn in (
+                    ("str_bool_flag", lambda d: d["subtasks"][0].__setitem__("first_stop_radius_flags", {"vp_geo_0_25m": "false"})),
+                    ("null_valid_gt", lambda d: d["subtasks"][0].__setitem__("valid_gt", None)),
+                    ("false_missing_gt", lambda d: (
+                        d["subtasks"][0].__setitem__("valid_gt", False),
+                        d["subtasks"][0].__setitem__("skipped_reason", "missing_gt"),
+                        d["subtasks"][0].__setitem__("stop_called", False),
+                        d["subtasks"][0].__setitem__("sr", 0.0),
+                        d["subtasks"][0].__setitem__("osr", 0.0),
+                        d["subtasks"][0].__setitem__("spl", 0.0),
+                        d["subtasks"][0].__setitem__("first_stop_sr", 0.0),
+                    )),
+                    ("tamper_opt_geo", lambda d: d["subtasks"][0].__setitem__("official_geodesic_m", 99.0)),
+                    ("tamper_goal_type", lambda d: d["subtasks"][0].__setitem__("goal_type", "eqa")),
+                    ("missing_status", lambda d: d.pop("status", None)),
+                ):
+                    m_off = copy.deepcopy(base_doc)
+                    off_mut_fn(m_off)
+                    art6.write_text(json.dumps(m_off), encoding="utf-8")
+                    rep_off_bad = replay_run_directory(res_dir)
+                    self.assertTrue(rep_off_bad["denominator_reconciliation"]["reports_corrupt"], msg=off_tag)
+                    self.assertEqual(rep_off_bad["denominator_reconciliation"]["subtasks_included"], 0, msg=off_tag)
                 art6.write_text(json.dumps(base_doc), encoding="utf-8")
 
-                # (l) 两集批次下，坏回执（subtasks_count=None / stop_called=False 伴随 10**400 / 篡改 benchmark）仅重跑坏集，好集零重跑且汇总不崩溃
-                ep6_bad = copy.deepcopy(ep6)
+                # (l) 两集批次（ep6 成功 + ep6_bad 真实未 STOP 零分行）与直接调用 summarize_official_benchmark_records 隔离坏集对账
                 ep6_bad = official.OfficialEpisodeSpec(
                     benchmark=ep6.benchmark,
                     episode_id="ep_6_bad",
@@ -2817,8 +2973,46 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     start_rotation_xyzw=ep6.start_rotation_xyzw,
                     subtasks=ep6.subtasks,
                 )
+
+                class _MixedZeroNoStopRunner:
+                    runs = 0
+
+                    def __init__(self, **_kw: Any) -> None:
+                        pass
+
+                    def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                        _MixedZeroNoStopRunner.runs += 1
+                        return {
+                            "status": "ok",
+                            "observed_ingest_view_names": ["front"],
+                            "missing_ingest_view_names": [],
+                            "incomplete_surround_frames": 0,
+                            "subtasks": [
+                                {
+                                    "subtask_id": subtasks[0].subtask_id,
+                                    "valid_gt": True,
+                                    "stop_called": False,
+                                    "optimal_geodesic_m": 1.0,
+                                    "traveled_m": 1.0,
+                                    "end_gt_geo_m": 2.0,
+                                    "first_stop_attempted": False,
+                                    "first_stop_status": "not_attempted",
+                                    "termination_reason": "max_turns_reached",
+                                    "sr": 0.0,
+                                    "osr": 0.0,
+                                    "spl": 0.0,
+                                    "first_stop_sr": 0.0,
+                                },
+                                {
+                                    "subtask_id": subtasks[1].subtask_id,
+                                    "valid_gt": False,
+                                    "skipped_reason": "missing_gt",
+                                    "stop_called": False,
+                                },
+                            ],
+                        }
+
                 two_dir = root / "resume_two_6"
-                _ResumeRunner.runs = 0
                 official.run_official_benchmark(
                     [ep6, ep6_bad],
                     benchmark="objectnav_v2",
@@ -2827,24 +3021,36 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     chat_client=_LocalZeroChat(),
                     memory_backend="tree_graph",
                     ingest_views="front",
-                    runner_factory_override=_ResumeRunner,
+                    runner_factory_override=_MixedZeroNoStopRunner,
                     sim_factory_override=lambda _s: (lambda: None),
                 )
-                self.assertEqual(_ResumeRunner.runs, 2)
+                self.assertEqual(_MixedZeroNoStopRunner.runs, 2)
+                art_good_two = next(p for p in (two_dir / "episodes").rglob("*.json") if p.name.endswith("_ep_6.json") or p.name == "ep_6.json")
                 art_bad = next(p for p in (two_dir / "episodes").rglob("*.json") if "ep_6_bad" in p.name)
+                good_rec_doc = json.loads(art_good_two.read_text(encoding="utf-8"))
                 bad_base = json.loads(art_bad.read_text(encoding="utf-8"))
+
+                # 直接调用 summarize_official_benchmark_records([good, bad]) 遇未 STOP 零分行 optimal_geodesic_m=10**400 必隔离坏集且不崩溃
+                bad_ovf_only = copy.deepcopy(bad_base)
+                bad_ovf_only["subtasks"][0]["optimal_geodesic_m"] = 10**400
+                dir_sum = official.summarize_official_benchmark_records(
+                    [good_rec_doc, bad_ovf_only],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=2,
+                )
+                self.assertEqual(dir_sum["episodes_completed_ok"], 1)
+                self.assertEqual(dir_sum["episodes_corrupt"], 1)
+                self.assertEqual(dir_sum["headline_metrics"]["n_included_ok"], 1)
+
                 for mut_fn in (
                     lambda d: d.__setitem__("subtasks_count", None),
-                    lambda d: (
-                        d["subtasks"][0].__setitem__("stop_called", False),
-                        d["subtasks"][0].__setitem__("optimal_geodesic_m", 10**400),
-                    ),
+                    lambda d: d["subtasks"][0].__setitem__("optimal_geodesic_m", 10**400),
                     lambda d: d.__setitem__("benchmark", "eqa_v0"),
                 ):
                     bad_mut = copy.deepcopy(bad_base)
                     mut_fn(bad_mut)
                     art_bad.write_text(json.dumps(bad_mut), encoding="utf-8")
-                    prev_runs = _ResumeRunner.runs
+                    prev_runs = _MixedZeroNoStopRunner.runs
                     sum_two = official.run_official_benchmark(
                         [ep6, ep6_bad],
                         benchmark="objectnav_v2",
@@ -2854,10 +3060,10 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                         memory_backend="tree_graph",
                         ingest_views="front",
                         resume=True,
-                        runner_factory_override=_ResumeRunner,
+                        runner_factory_override=_MixedZeroNoStopRunner,
                         sim_factory_override=lambda _s: (lambda: None),
                     )
-                    self.assertEqual(_ResumeRunner.runs, prev_runs + 1)
+                    self.assertEqual(_MixedZeroNoStopRunner.runs, prev_runs + 1)
                     self.assertEqual(sum_two["episodes_completed_ok"], 2)
 
             # 6b) 首帧摄入前全子任务均因起点不可达合法跳过（observed_ingest_view_names=[]）不得误判 crashed；
@@ -2983,6 +3189,34 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     )
                     self.assertEqual(sum_mut["episodes_crashed"], 1, msg=bad_tag)
 
+                # 已落盘的全跳过官方回执若仅删 status 或仅删 total_traveled_m：离线 replay 与续跑均必须拒认豁免
+                art_unreach = next((unreach_dir / "episodes").rglob("*.json"))
+                orig_unreach_doc = json.loads(art_unreach.read_text(encoding="utf-8"))
+                for del_key in ("status", "total_traveled_m"):
+                    mut_persisted = copy.deepcopy(orig_unreach_doc)
+                    mut_persisted.pop(del_key, None)
+                    art_unreach.write_text(json.dumps(mut_persisted), encoding="utf-8")
+                    rep_del = replay_run_directory(unreach_dir)
+                    if del_key == "status":
+                        self.assertTrue(rep_del["denominator_reconciliation"]["reports_corrupt"])
+                    else:
+                        self.assertEqual(rep_del["splits"]["all"]["overall"]["n_crashed"], 1)
+                    prev_u_runs = unreach_runs[0]
+                    official.run_official_benchmark(
+                        [ep6_unreach],
+                        benchmark="objectnav_v2",
+                        scene_dataset_config=ep_cfg,
+                        output_dir=unreach_dir,
+                        chat_client=_LocalZeroChat(),
+                        memory_backend="tree_graph",
+                        ingest_views="surround4",
+                        resume=True,
+                        runner_factory_override=_AllUnreachRunner,
+                        sim_factory_override=lambda _s: (lambda: None),
+                    )
+                    self.assertEqual(unreach_runs[0], prev_u_runs + 1, msg=del_key)
+                art_unreach.write_text(json.dumps(orig_unreach_doc), encoding="utf-8")
+
             # 7) 深度有效性门控：全零拒检、12m 远景正常通过、0.5m 近景正常通过
             class _CountingVis:
                 def __init__(self) -> None:
@@ -3060,14 +3294,14 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                     backend="sam3",
                 )
             ]
-            for max_surf_8 in (None, 1.5):
+            for surface_limit_m in (None, 1.5):
                 sv = ObjectNavFinishVerifier(
                     daemon=d8,
                     target_category="chair",
                     stop_radius_m=1.2,
                     stop_advances_subtask=False,
                     pre_stop_sensor_gate=True,
-                    max_surface_distance_m=max_surf_8,
+                    max_surface_distance_m=surface_limit_m,
                 )
                 for bad_arr in (
                     np.ones((64, 64), dtype=bool),
@@ -3076,12 +3310,12 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                 ):
                     sim8.obs["depth_sensor"] = bad_arr  # type: ignore[assignment]
                     chk = sv(ToolCall("stop_8", "finish_task", {"target_label": "chair"}))
-                    self.assertFalse(chk.allowed, msg=f"max_surf={max_surf_8}")
+                    self.assertFalse(chk.allowed, msg=f"max_surf={surface_limit_m}")
                     self.assertEqual(chk.reason, "corrupt_live_depth_for_surface_gate")
                     # 移除 _resolve_view_pose_mem 对照第 3 分支也必须直接拒停
                     with patch.object(d8, "_resolve_view_pose_mem", None):
                         chk3 = sv(ToolCall("stop_8b", "finish_task", {"target_label": "chair"}))
-                        self.assertFalse(chk3.allowed, msg=f"max_surf={max_surf_8}")
+                        self.assertFalse(chk3.allowed, msg=f"max_surf={surface_limit_m}")
                         self.assertEqual(chk3.reason, "corrupt_live_depth_for_surface_gate")
 
                 # 实时深度有效但标定损坏（10**400 溢出 K、2x2 K 无冻结 PNG、fx=0 无冻结 PNG、NaN K 无冻结 PNG、全零 T_body_cam_optical 有冻结 PNG）必须均在门控内安全拒停
@@ -3107,8 +3341,8 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
                         metadata={**orig_meta8, **meta_patch},
                     )
                     chk_cal = sv(ToolCall("stop_8k", "finish_task", {"target_label": "chair"}))
-                    self.assertFalse(chk_cal.allowed, msg=f"{cal_tag} max_surf={max_surf_8}")
-                    self.assertEqual(chk_cal.reason, "corrupt_calibration_for_surface_gate", msg=f"{cal_tag} max_surf={max_surf_8}")
+                    self.assertFalse(chk_cal.allowed, msg=f"{cal_tag} max_surf={surface_limit_m}")
+                    self.assertEqual(chk_cal.reason, "corrupt_calibration_for_surface_gate", msg=f"{cal_tag} max_surf={surface_limit_m}")
                 # 含 NaN 的非 JSON 合规 K 且无冻结 PNG 时同样必须拒判 corrupt_calibration_for_surface_gate
                 class _NanObs:
                     depth_16bit_png_ref = None
@@ -3117,8 +3351,8 @@ class TestB1B3B4ParityAndGates(unittest.TestCase):
 
                 with patch.object(d8.causal_ledger, "get_observation", return_value=_NanObs()):
                     chk_nan = sv(ToolCall("stop_8nan", "finish_task", {"target_label": "chair"}))
-                    self.assertFalse(chk_nan.allowed, msg=f"nan_K_no_png max_surf={max_surf_8}")
-                    self.assertEqual(chk_nan.reason, "corrupt_calibration_for_surface_gate", msg=f"nan_K_no_png max_surf={max_surf_8}")
+                    self.assertFalse(chk_nan.allowed, msg=f"nan_K_no_png max_surf={surface_limit_m}")
+                    self.assertEqual(chk_nan.reason, "corrupt_calibration_for_surface_gate", msg=f"nan_K_no_png max_surf={surface_limit_m}")
                 d8.causal_ledger._observations[kf8] = obs8
 
 

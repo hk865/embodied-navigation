@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import uuid
 
 import numpy as np
@@ -385,6 +385,31 @@ class _HybridStoreRaycastIOMixin:
             )
             for s in manifest.get("support_surfaces", [])
         ]
+        resolved_rev_map = {
+            str(k): int(v) for k, v in (manifest.get("resolved_revisions") or {}).items()
+        }
+
+        def _load_anchor_revisions(edge_dict: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
+            if "anchor_revisions" in edge_dict and edge_dict.get("anchor_revisions") is not None:
+                return tuple((str(pair[0]), int(pair[1])) for pair in edge_dict["anchor_revisions"])
+            # 旧档缺 anchor_revisions 字段时，仅在存档 resolved_revisions 完整覆盖全部锚点时恢复绑定，否则置空拒绝历史回放
+            req_oids = tuple(
+                dict.fromkeys(
+                    [
+                        *(str(x) for x in (edge_dict.get("source_observation_ids") or ())),
+                        str(edge_dict["anchor_observation_id"]),
+                        *(
+                            [str(edge_dict["end_anchor_observation_id"])]
+                            if edge_dict.get("end_anchor_observation_id")
+                            else []
+                        ),
+                    ]
+                )
+            )
+            if req_oids and all(oid in resolved_rev_map for oid in req_oids):
+                return tuple((oid, resolved_rev_map[oid]) for oid in req_oids)
+            return ()
+
         edges = [
             SkeletonEdge(
                 edge_id=e["edge_id"],
@@ -401,9 +426,7 @@ class _HybridStoreRaycastIOMixin:
                 end_anchor_xyz=tuple(e["end_anchor_xyz"]) if e.get("end_anchor_xyz") is not None else None,
                 end_anchor_observation_id=e.get("end_anchor_observation_id"),
                 source_observation_ids=tuple(e.get("source_observation_ids", ())),
-                anchor_revisions=tuple(
-                    (str(pair[0]), int(pair[1])) for pair in e.get("anchor_revisions", ())
-                ),
+                anchor_revisions=_load_anchor_revisions(e),
             )
             for e in manifest.get("skeleton_edges", [])
         ]

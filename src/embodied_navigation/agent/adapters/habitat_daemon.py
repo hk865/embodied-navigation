@@ -2883,6 +2883,8 @@ class HabitatWorldDaemon:
                             "keyframe_id": oid_l,
                             "pose_xyz": f_info[0],
                             "label": lbl,
+                            "_label_norm": " ".join(lbl.lower().split()),
+                            "_instance_id": str(inst.get("instance_id") or "").strip(),
                             "_match_tier": tier,
                             "_raw_score": raw_sc,
                             "score": round(raw_sc, 2),
@@ -2912,6 +2914,9 @@ class HabitatWorldDaemon:
                         "keyframe_id": oid_d,
                         "pose_xyz": f_info[0],
                         "label": lbl,
+                        "_label_norm": " ".join(lbl.lower().split()),
+                        "_discovery_id": str(disc.get("discovery_id") or "").strip(),
+                        "_verified_instance_id": str(disc.get("verified_instance_id") or "").strip(),
                         "_match_tier": tier,
                         "_raw_score": raw_sc,
                         "score": round(raw_sc, 2),
@@ -2924,25 +2929,48 @@ class HabitatWorldDaemon:
                 )
 
             frame_best_hit: dict[str, dict[str, Any]] = {}
+            frame_all_hits: dict[str, list[dict[str, Any]]] = {}
             for oid_k, rows in matched_by_kf.items():
-                best_row = dict(
-                    max(
-                        rows,
-                        key=lambda item: (
-                            int(item["_match_tier"]),
-                            float(item["_raw_score"]),
-                            int(item["learned_ns"]),
-                            1 if "box_px" in item else 0,
-                        ),
-                    )
+                best_src = max(
+                    rows,
+                    key=lambda item: (
+                        int(item["_match_tier"]),
+                        float(item["_raw_score"]),
+                        int(item["learned_ns"]),
+                        1 if "box_px" in item else 0,
+                    ),
                 )
-                if "box_px" not in best_row:
-                    # 仅从同分级发现补充 box_px/query 附件，绝不让低分发现覆盖高分实例的主排名分数与标签
+                best_row = dict(best_src)
+                merged_disc_id: str | None = None
+                best_inst_id = str(best_row.get("_instance_id") or "")
+                best_lbl_norm = str(best_row.get("_label_norm") or "")
+                if "box_px" not in best_row and best_inst_id:
+                    same_lbl_ns_insts = {
+                        str(r.get("_instance_id") or "")
+                        for r in rows
+                        if r.get("_instance_id")
+                        and str(r.get("_label_norm") or "") == best_lbl_norm
+                        and int(r["learned_ns"]) == int(best_row["learned_ns"])
+                    }
+
+                    def _is_confirmed_same_obj(disc_row: Mapping[str, Any]) -> bool:
+                        v_id = str(disc_row.get("_verified_instance_id") or "")
+                        if v_id:
+                            return v_id == best_inst_id
+                        # 仅当无显式冲突归属且与唯一同标签实例共享同一写入时序 learned_ns 时才确认同源，其余异标签/异时发现保留独立条目
+                        return (
+                            len(same_lbl_ns_insts) == 1
+                            and str(disc_row.get("_label_norm") or "") == best_lbl_norm
+                            and int(disc_row["learned_ns"]) == int(best_row["learned_ns"])
+                        )
+
                     box_donor = max(
                         (
                             r
                             for r in rows
-                            if "box_px" in r and int(r["_match_tier"]) == int(best_row["_match_tier"])
+                            if "box_px" in r
+                            and int(r["_match_tier"]) == int(best_row["_match_tier"])
+                            and _is_confirmed_same_obj(r)
                         ),
                         key=lambda r: (float(r["_raw_score"]), int(r["learned_ns"])),
                         default=None,
@@ -2950,7 +2978,27 @@ class HabitatWorldDaemon:
                     if box_donor is not None:
                         best_row["box_px"] = list(box_donor["box_px"])
                         best_row["query"] = box_donor["query"]
+                        best_row["box_source"] = "verified_deferred_discovery"
+                        best_row["box_source_discovery_id"] = box_donor.get("_discovery_id", "")
+                        best_row["box_learned_ns"] = int(box_donor["learned_ns"])
+                        merged_disc_id = str(box_donor.get("_discovery_id") or "")
                 frame_best_hit[oid_k] = best_row
+                extra_rows = sorted(
+                    (
+                        dict(r)
+                        for r in rows
+                        if r is not best_src
+                        and "_discovery_id" in r
+                        and (not merged_disc_id or str(r.get("_discovery_id") or "") != merged_disc_id)
+                    ),
+                    key=lambda item: (
+                        -int(item["_match_tier"]),
+                        -float(item["_raw_score"]),
+                        -int(item["learned_ns"]),
+                        str(item.get("_discovery_id") or ""),
+                    ),
+                )
+                frame_all_hits[oid_k] = [best_row, *extra_rows]
 
             ordered_kf_ids: list[str] = [
                 oid_k
@@ -2972,9 +3020,9 @@ class HabitatWorldDaemon:
                     ordered_kf_ids.append(cand_id)
 
             hits = [
-                frame_best_hit[kf_id]
+                row
                 for kf_id in ordered_kf_ids[: max(1, int(max_kfs))]
-                if kf_id in frame_best_hit
+                for row in frame_all_hits.get(kf_id, ())
             ]
             hit_rgbs = [
                 str(rp)
@@ -2988,7 +3036,16 @@ class HabitatWorldDaemon:
                 {
                     k: v
                     for k, v in item.items()
-                    if k not in ("_raw_score", "_match_tier", "_resolved_rgb")
+                    if k
+                    not in (
+                        "_raw_score",
+                        "_match_tier",
+                        "_resolved_rgb",
+                        "_instance_id",
+                        "_discovery_id",
+                        "_verified_instance_id",
+                        "_label_norm",
+                    )
                 }
                 for item in hits
             ]
