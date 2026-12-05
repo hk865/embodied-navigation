@@ -43,6 +43,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     evaluate_subtask_parity,
     extract_scene_code,
     is_official_viewpoint_reached,
+    validate_episode_record_top_level,
     validate_official_parity_maps,
     validate_official_subtask_spec_consistency,
     validate_parity_subtask_nested_types,
@@ -1154,29 +1155,11 @@ def summarize_official_benchmark_records(
             rep_format = classify_episode_report_format(rec)
             is_persisted_official = rep_format == "persisted_receipt"
             is_runner_summary = rep_format == "runner_summary"
-            if is_persisted_official and (
-                "status" not in rec or not isinstance(rec["status"], str) or not rec["status"].strip()
-            ):
-                raise ValueError("missing or non-string status in persisted official record")
-            if is_runner_summary and (
-                "scene_id" not in rec or not isinstance(rec["scene_id"], str) or not rec["scene_id"].strip()
-            ):
-                raise ValueError("missing or non-string scene_id in runner summary record")
-            # 先按格式确定声明状态，再据此校验 subtasks（缺 status 的非持久化摘要统一视作待完整 subtasks 校验的 ok）
-            if "status" in rec:
-                if not isinstance(rec["status"], str) or rec["status"].strip().lower() not in ("ok", "crashed", "error"):
-                    raise ValueError(f"invalid status {rec['status']!r}")
-                norm_status = rec["status"].strip().lower()
-            else:
-                norm_status = "ok"
-            raw_subs = rec.get("subtasks")
-            if "subtasks" in rec:
-                if not isinstance(raw_subs, (list, tuple)) or any(not isinstance(sub, Mapping) for sub in raw_subs):
-                    raise ValueError("subtasks must be a sequence of mappings")
-                if norm_status == "ok" and len(raw_subs) == 0:
-                    raise ValueError("empty subtasks in ok episode record")
-            elif norm_status == "ok":
-                raise ValueError("missing subtasks in ok episode record")
+            norm_status, _raw_status, raw_subs = validate_episode_record_top_level(
+                rec,
+                rep_format=rep_format,
+                require_subtasks_list_on_crashed=False,
+            )
             if raw_subs is not None:
                 allow_crashed_sub = norm_status in ("error", "crashed")
                 for sub in raw_subs:
@@ -1229,46 +1212,6 @@ def summarize_official_benchmark_records(
                         )
                         if pm_err is not None:
                             raise ValueError(pm_err)
-            if "subtasks_count" in rec:
-                sc_val = rec["subtasks_count"]
-                if isinstance(sc_val, bool) or not isinstance(sc_val, int) or int(sc_val) < 0:
-                    raise ValueError(f"invalid subtasks_count {sc_val!r}")
-                if raw_subs is not None and int(sc_val) != len(raw_subs):
-                    raise ValueError(f"subtasks_count mismatch: {int(sc_val)} != {len(raw_subs)}")
-            for ep_num_k in (
-                "sr",
-                "first_stop_sr",
-                "osr",
-                "spl",
-                "episode_all_subtasks_sr_0_25m",
-                "episode_all_subtasks_sr_1_0m",
-                "episode_headline_sr",
-            ):
-                if ep_num_k in rec:
-                    ev = rec[ep_num_k]
-                    if ev is None:
-                        if ep_num_k.startswith("episode_"):
-                            raise ValueError(f"null metric field {ep_num_k}")
-                    elif isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
-                        raise ValueError(f"invalid numeric field {ep_num_k}")
-                    elif ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
-                        raise ValueError(f"invalid binary episode metric {ep_num_k}: {ev!r}")
-            vm = rec.get("vlm_region_summary_metrics")
-            if vm is not None:
-                if not isinstance(vm, Mapping):
-                    raise ValueError("vlm_region_summary_metrics must be a mapping")
-                for vk, vv in vm.items():
-                    if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int) or int(vv) < 0:
-                        raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
-            for list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
-                if list_k in rec and rec[list_k] is not None:
-                    lv = rec[list_k]
-                    if not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
-                        raise ValueError(f"invalid list field {list_k}")
-            if "incomplete_surround_frames" in rec and rec["incomplete_surround_frames"] is not None:
-                inc_v = rec["incomplete_surround_frames"]
-                if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
-                    raise ValueError("invalid incomplete_surround_frames")
             # 结构校验通过后仅计算一次有效评分状态（error 与 crashed 统一归为 crashed 并保留原错误原因），直接透传展平函数
             norm_rec = {**rec, "status": norm_status}
             run_cfg_rec = norm_rec.get("run_config")
@@ -1301,6 +1244,29 @@ def summarize_official_benchmark_records(
                 build_dual_radius_summary(
                     ep_rows,
                     scene_id=str(ep_rows[0].get("scene_id") or bench),
+                )
+            if is_runner_summary and eff_status == "ok" and ep_rows:
+                # 原始 HabitatAgentRunner 摘要未落盘整集双半径全过标识，汇总前按双半径对账列补全与持久化回执同口径指标
+                ep_sub_metrics = [
+                    evaluate_subtask_parity(
+                        row,
+                        scene_id=str(row.get("scene_id") or bench),
+                        subtask_index=int(row.get("subtask_index") or idx),
+                        scene_status=eff_status,
+                    )["metrics"]
+                    for idx, row in enumerate(ep_rows, start=1)
+                ]
+                norm_rec.setdefault(
+                    "episode_all_subtasks_sr_0_25m",
+                    1.0 if all(bool(m["vp_geo_0_25m"]["sr"]) for m in ep_sub_metrics) else 0.0,
+                )
+                norm_rec.setdefault(
+                    "episode_all_subtasks_sr_1_0m",
+                    1.0 if all(bool(m["vp_geo_1_0m"]["sr"]) for m in ep_sub_metrics) else 0.0,
+                )
+                norm_rec.setdefault(
+                    "episode_headline_sr",
+                    1.0 if all(bool(m[profile.column]["sr"]) for m in ep_sub_metrics) else 0.0,
                 )
         except (ValueError, TypeError, OverflowError) as exc:
             corrupt_episodes.append(

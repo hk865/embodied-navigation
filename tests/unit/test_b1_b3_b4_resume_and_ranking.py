@@ -1138,6 +1138,97 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(sum_bad_views["headline_metrics"]["n_included_ok"], 0)
                 self.assertEqual(sum_bad_views["dual_radius_summary"]["n_crashed"], 1)
 
+                # 顶层结构在线汇总与离线回放同口径：1) front 完好 ok 回执单删 total_traveled_m 双向均判 corrupt；
+                # 2) runner_summary 单删 scene_id 双向均判 corrupt；3) 完整 runner_summary 胜出摘要不缺整集 dual SR=1.0
+                no_ttm_front = copy.deepcopy(full_win_doc)
+                no_ttm_front.pop("total_traveled_m", None)
+                sum_no_ttm = official.summarize_official_benchmark_records(
+                    [no_ttm_front],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_no_ttm["episodes_corrupt"], 1)
+                self.assertEqual(sum_no_ttm["episodes_crashed"], 0)
+                self.assertEqual(sum_no_ttm["episodes_completed_ok"], 0)
+
+                raw_runner_win = {
+                    "scene_id": str(ep_scene),
+                    "session_id": "sess_raw_win",
+                    "runtime": "standalone_embodied_agent_runtime_v1",
+                    "executor_mode": full_win_doc.get("executor_mode", "habitat_native"),
+                    "memory_backend": "tree_graph",
+                    "ingest_views": "front",
+                    "observed_ingest_view_names": ["front"],
+                    "missing_ingest_view_names": [],
+                    "incomplete_surround_frames": 0,
+                    "dual_radius_summary": {"n_included": 1},
+                    "subtasks": [
+                        {
+                            "subtask_id": "goal_01",
+                            "target": "chair",
+                            "valid_gt": True,
+                            "stop_called": True,
+                            "optimal_geodesic_m": 2.0,
+                            "traveled_m": 2.0,
+                            "end_gt_geo_m": 0.1,
+                            "end_gt_euc_m": 0.1,
+                            "min_gt_geo_m": 0.1,
+                            "min_gt_euc_m": 0.1,
+                            "first_stop_gt_geo_m": 0.1,
+                            "first_stop_gt_euc_m": 0.1,
+                            "first_stop_traveled_m": 2.0,
+                            "sr": 1.0,
+                            "first_stop_sr": 1.0,
+                            "osr": 1.0,
+                            "spl": 1.0,
+                        }
+                    ],
+                }
+                sum_raw_win = official.summarize_official_benchmark_records(
+                    [raw_runner_win],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_raw_win["episodes_completed_ok"], 1)
+                self.assertEqual(sum_raw_win["episodes_corrupt"], 0)
+                self.assertEqual(sum_raw_win["headline_metrics"]["sr_completed_ok"], 1.0)
+                self.assertEqual(sum_raw_win["episode_all_subtasks_sr_0_25m"], 1.0)
+                self.assertEqual(sum_raw_win["episode_all_subtasks_sr_1_0m"], 1.0)
+
+                raw_runner_fail = copy.deepcopy(raw_runner_win)
+                raw_runner_fail["subtasks"][0]["end_gt_geo_m"] = 2.5
+                raw_runner_fail["subtasks"][0]["first_stop_gt_geo_m"] = 2.5
+                raw_runner_fail["subtasks"][0]["sr"] = 0.0
+                raw_runner_fail["subtasks"][0]["first_stop_sr"] = 0.0
+                raw_runner_fail["subtasks"][0]["spl"] = 0.0
+                sum_raw_fail = official.summarize_official_benchmark_records(
+                    [raw_runner_fail],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_raw_fail["episodes_completed_ok"], 1)
+                self.assertEqual(sum_raw_fail["episode_all_subtasks_sr_0_25m"], 0.0)
+                self.assertEqual(sum_raw_fail["episode_all_subtasks_sr_1_0m"], 0.0)
+
+                raw_no_scene_dir = root / "raw_runner_no_scene"
+                raw_no_scene_dir.mkdir(parents=True)
+                raw_no_scene_doc = copy.deepcopy(raw_runner_win)
+                raw_no_scene_doc.pop("scene_id", None)
+                (raw_no_scene_dir / "habitat_eval_report.json").write_text(
+                    json.dumps(raw_no_scene_doc),
+                    encoding="utf-8",
+                )
+                rep_raw_no_scene = replay_run_directory(raw_no_scene_dir)
+                self.assertTrue(rep_raw_no_scene["denominator_reconciliation"]["reports_corrupt"])
+                self.assertEqual(rep_raw_no_scene["splits"]["all"]["overall"]["n_crashed"], 0)
+                sum_raw_no_scene = official.summarize_official_benchmark_records(
+                    [raw_no_scene_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_raw_no_scene["episodes_corrupt"], 1)
+                self.assertEqual(sum_raw_no_scene["episodes_crashed"], 0)
+
                 # 无 manifest 计划且目录采用真实官方布局 episodes/<scene>/ep_6.json（并含 sessions/ 干扰摘要）：
                 # 1) 完好时仅读取 episodes/<scene>/ep_6.json，不重复计入 sessions/
                 # 2) 单点损坏 episodes/<scene>/ep_6.json 必进入 reports_corrupt 且 n_crashed == 0

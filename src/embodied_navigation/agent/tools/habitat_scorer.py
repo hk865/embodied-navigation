@@ -416,6 +416,121 @@ def classify_episode_report_format(
     return "legacy_record"
 
 
+def validate_episode_record_top_level(
+    rep: Mapping[str, Any],
+    *,
+    rep_format: str,
+    require_subtasks_list_on_crashed: bool = False,
+) -> tuple[str, str, list[Mapping[str, Any]] | None]:
+    """统一校验单集回执/摘要顶层结构与数值字段，保证离线回放与在线汇总同口径拦截残缺记录。"""
+    is_persisted_official = rep_format == "persisted_receipt"
+    is_runner_summary = rep_format == "runner_summary"
+    if is_persisted_official:
+        if "status" not in rep or not isinstance(rep["status"], str) or not rep["status"].strip():
+            raise ValueError("missing or non-string status in official episode report")
+        raw_status = rep["status"].strip()
+        norm_status = raw_status.lower()
+        if norm_status not in ("ok", "crashed", "error"):
+            raise ValueError(f"unsupported official episode status {raw_status!r}")
+        if "benchmark" not in rep or not isinstance(rep["benchmark"], str) or not rep["benchmark"].strip():
+            raise ValueError("missing or non-string benchmark in official episode report")
+        if "scene_code" in rep and (
+            not isinstance(rep["scene_code"], str) or not rep["scene_code"].strip()
+        ):
+            raise ValueError("non-string scene_code in official episode report")
+    else:
+        if is_runner_summary and (
+            "scene_id" not in rep or not isinstance(rep["scene_id"], str) or not rep["scene_id"].strip()
+        ):
+            raise ValueError("missing or non-string scene_id in runner summary record")
+        if "status" in rep:
+            if not isinstance(rep["status"], str) or not rep["status"].strip():
+                raise ValueError(f"invalid status {rep['status']!r}")
+            raw_status = rep["status"].strip()
+            norm_status = raw_status.lower()
+            if norm_status not in ("ok", "crashed", "error"):
+                raise ValueError(f"invalid status {rep['status']!r}")
+        else:
+            raw_status = "ok"
+            norm_status = "ok"
+
+    raw_subs = rep.get("subtasks")
+    if require_subtasks_list_on_crashed:
+        if not isinstance(raw_subs, list):
+            raise ValueError("expected report object with subtask list")
+    elif "subtasks" in rep:
+        if not isinstance(raw_subs, (list, tuple)):
+            raise ValueError("subtasks must be a sequence of mappings")
+    elif norm_status == "ok":
+        raise ValueError("missing subtasks in ok episode record")
+
+    sub_list: list[Mapping[str, Any]] | None = None
+    if raw_subs is not None:
+        if any(not isinstance(sub, Mapping) for sub in raw_subs):
+            raise ValueError("subtasks must be a sequence of mappings")
+        if norm_status == "ok" and len(raw_subs) == 0:
+            raise ValueError("empty subtasks in ok episode report")
+        sub_list = list(raw_subs)
+
+    if is_persisted_official and "subtasks_count" not in rep:
+        raise ValueError("missing subtasks_count in official episode report")
+    if "subtasks_count" in rep:
+        sc_top = rep["subtasks_count"]
+        if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) < 0:
+            raise ValueError(f"invalid subtasks_count {sc_top!r}")
+        if sub_list is not None and int(sc_top) != len(sub_list):
+            raise ValueError(f"subtasks_count mismatch: {int(sc_top)} != {len(sub_list)}")
+
+    if is_persisted_official and norm_status == "ok":
+        if (
+            "total_traveled_m" not in rep
+            or isinstance(rep["total_traveled_m"], bool)
+            or not isinstance(rep["total_traveled_m"], (int, float))
+        ):
+            raise ValueError("missing or invalid total_traveled_m in official episode report")
+        ttm_f = float(rep["total_traveled_m"])
+        if not math.isfinite(ttm_f) or ttm_f < 0.0:
+            raise ValueError("invalid total_traveled_m in official episode report")
+
+    for ep_num_k in (
+        "sr",
+        "first_stop_sr",
+        "osr",
+        "spl",
+        "episode_all_subtasks_sr_0_25m",
+        "episode_all_subtasks_sr_1_0m",
+        "episode_headline_sr",
+    ):
+        if ep_num_k in rep:
+            ev = rep[ep_num_k]
+            if ev is None:
+                if ep_num_k.startswith("episode_"):
+                    raise ValueError(f"null metric field {ep_num_k}")
+            elif isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
+                raise ValueError(f"invalid numeric field {ep_num_k}")
+            elif ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
+                raise ValueError(f"invalid binary episode metric {ep_num_k}: {ev!r}")
+
+    vm = rep.get("vlm_region_summary_metrics")
+    if vm is not None:
+        if not isinstance(vm, Mapping):
+            raise ValueError("vlm_region_summary_metrics must be a mapping")
+        for vk, vv in vm.items():
+            if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int) or int(vv) < 0:
+                raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
+    for list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
+        if list_k in rep and rep[list_k] is not None:
+            lv = rep[list_k]
+            if not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
+                raise ValueError(f"invalid list field {list_k}")
+    if "incomplete_surround_frames" in rep and rep["incomplete_surround_frames"] is not None:
+        inc_v = rep["incomplete_surround_frames"]
+        if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
+            raise ValueError("invalid incomplete_surround_frames")
+
+    return norm_status, raw_status, sub_list
+
+
 def validate_official_parity_maps(
     row: Mapping[str, Any],
     *,
@@ -986,7 +1101,7 @@ def replay_run_directory(
         relative = rp.relative_to(root).as_posix()
         try:
             rep = json.loads(rp.read_text(encoding="utf-8"))
-            if not isinstance(rep, dict) or not isinstance(rep.get("subtasks"), list):
+            if not isinstance(rep, dict):
                 raise ValueError("expected report object with subtask list")
             rel_parts = rp.relative_to(root).parts
             in_official_plan = has_official_plan_schema and (
@@ -1003,21 +1118,14 @@ def replay_run_directory(
             is_raw_runner_report = (not is_official_rep) and (
                 rep_format == "runner_summary" or rp.name == "habitat_eval_report.json"
             )
+            # 顶层结构与数值校验必须在 parity_err 覆写状态前执行，并与 summarize_official_benchmark_records 共用同口径规则
+            raw_status_lower, scene_status, _ = validate_episode_record_top_level(
+                rep,
+                rep_format=rep_format,
+                require_subtasks_list_on_crashed=True,
+            )
             scene_id = str(rep.get("scene_id") or "unknown")
             scene_code = extract_scene_code(scene_id)
-            if is_official_rep:
-                if "status" not in rep or not isinstance(rep["status"], str) or not rep["status"].strip():
-                    raise ValueError("missing or non-string status in official episode report")
-                scene_status = rep["status"].strip()
-                if scene_status.lower() not in ("ok", "crashed", "error"):
-                    raise ValueError(f"unsupported official episode status {scene_status!r}")
-                if "benchmark" not in rep or not isinstance(rep["benchmark"], str) or not rep["benchmark"].strip():
-                    raise ValueError("missing or non-string benchmark in official episode report")
-                if "scene_code" in rep and (not isinstance(rep["scene_code"], str) or not rep["scene_code"].strip()):
-                    raise ValueError("non-string scene_code in official episode report")
-            else:
-                scene_status = str(rep.get("status") or "ok")
-            raw_status_lower = scene_status.lower()
             run_cfg = rep.get("run_config")
             arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
             if isinstance(run_cfg, Mapping) and "fingerprint_sha256" in run_cfg:
@@ -1028,30 +1136,6 @@ def replay_run_directory(
                 ).hexdigest()
                 if recorded_fp != recomputed_fp:
                     raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
-            # 结构与数值校验必须在 parity_err 覆写 scene_status 之前执行，确保缺字段的 "ok" 回执落入 corrupt_reports 而非 n_crashed
-            if is_official_rep and raw_status_lower == "ok" and len(rep["subtasks"]) == 0:
-                raise ValueError("empty subtasks in ok official episode report")
-            if is_official_rep and "subtasks_count" not in rep:
-                raise ValueError("missing subtasks_count in official episode report")
-            if "subtasks_count" in rep:
-                sc_top = rep["subtasks_count"]
-                if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(rep["subtasks"]):
-                    raise ValueError("invalid subtasks_count in episode report")
-            if is_official_rep and raw_status_lower == "ok":
-                if "total_traveled_m" not in rep or isinstance(rep["total_traveled_m"], bool) or not isinstance(rep["total_traveled_m"], (int, float)):
-                    raise ValueError("missing or invalid total_traveled_m in official episode report")
-                ttm_f = float(rep["total_traveled_m"])
-                if not math.isfinite(ttm_f) or ttm_f < 0.0:
-                    raise ValueError("invalid total_traveled_m in official episode report")
-            for ep_sr_k in (
-                "episode_all_subtasks_sr_0_25m",
-                "episode_all_subtasks_sr_1_0m",
-                "episode_headline_sr",
-            ):
-                if ep_sr_k in rep and rep[ep_sr_k] is not None:
-                    ev = rep[ep_sr_k]
-                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or float(ev) not in (0.0, 1.0):
-                        raise ValueError(f"invalid {ep_sr_k} in episode report")
             is_declared_crashed = raw_status_lower in ("error", "crashed")
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):
@@ -1373,6 +1457,7 @@ __all__ = [
     "is_modern_runner_report_mapping",
     "is_official_viewpoint_reached",
     "replay_run_directory",
+    "validate_episode_record_top_level",
     "validate_official_parity_maps",
     "validate_official_subtask_spec_consistency",
     "validate_parity_subtask_nested_types",
