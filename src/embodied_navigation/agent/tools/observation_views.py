@@ -16,6 +16,7 @@ import numpy as np
 from embodied_navigation.agent.runtime import ImageAttachment, StrictIngestParityError
 from embodied_navigation.agent.tools.observation_frames import ObservationFrameStore
 from embodied_navigation.common.geometry import quaternion_matrix, wrap_angle
+from embodied_navigation.localization_mapping.semantic_mapping.core import validate_rigid_pose
 
 SURROUND_MODES: tuple[str, ...] = ("none", "separate4", "mosaic2x2")
 INGEST_VIEW_MODES: tuple[str, ...] = ("front", "surround4")
@@ -573,31 +574,83 @@ def backproject_pixel_3d(
 
 
 def _is_pre_ingest_all_skipped_episode(record: Mapping[str, Any]) -> bool:
-    """判定单集是否所有子任务均在首次传感器摄入前因无真值或起点不可达合法跳过，从而合理存在零观测视角。"""
+    """判定单集是否所有子任务均在首次传感器摄入前因无真值或起点不可达合法跳过，并严校真零步、零行驶与合法终态。"""
     if str(record.get("error") or "").strip():
         return False
-    if str(record.get("status") or "").strip().lower() not in ("ok", ""):
+    # 区分落盘/已封装回执（必须显式为 "ok"）与 runner 原始返回摘要（未写入 status 但含 runtime/session_id/dual_radius_summary）
+    if "status" in record:
+        if record["status"] != "ok":
+            return False
+    elif not any(k in record for k in ("runtime", "session_id", "dual_radius_summary")):
         return False
+    if "termination_reason" in record and record["termination_reason"] is not None:
+        top_term = record["termination_reason"]
+        if not isinstance(top_term, str) or top_term.strip() not in ("", "unreachable_from_start", "missing_gt"):
+            return False
     subtasks = record.get("subtasks")
     if not isinstance(subtasks, (list, tuple)) or len(subtasks) == 0:
         return False
+    if "subtasks_count" in record:
+        sc_top = record["subtasks_count"]
+        if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(subtasks):
+            return False
+    for int_top in ("total_steps", "total_primitives", "false_stops"):
+        if int_top in record:
+            tv = record[int_top]
+            if isinstance(tv, bool) or not isinstance(tv, int) or int(tv) != 0:
+                return False
+    for num_top in ("total_traveled_m", "sr", "first_stop_sr", "osr", "spl"):
+        if num_top in record:
+            nv = record[num_top]
+            try:
+                if isinstance(nv, bool) or not isinstance(nv, (int, float)) or float(nv) != 0.0:
+                    return False
+            except OverflowError:
+                return False
     for sub in subtasks:
         if not isinstance(sub, Mapping):
             return False
-        reason = str(sub.get("skipped_reason") or "").strip()
-        if reason not in ("unreachable_from_start", "missing_gt"):
+        reason = sub.get("skipped_reason")
+        if not isinstance(reason, str) or reason.strip() not in ("unreachable_from_start", "missing_gt"):
             return False
-        if bool(sub.get("stop_called", False)):
+        reason_norm = reason.strip()
+        if "valid_gt" not in sub or not isinstance(sub["valid_gt"], bool):
             return False
-        steps = sub.get("steps_used", 0)
+        if reason_norm == "missing_gt" and sub["valid_gt"] is not False:
+            return False
+        if reason_norm == "unreachable_from_start" and sub["valid_gt"] is not True:
+            return False
+        if "stop_called" not in sub or sub["stop_called"] is not False:
+            return False
+        if "first_stop_attempted" in sub and sub["first_stop_attempted"] is not False:
+            return False
+        if "first_stop_status" in sub and sub["first_stop_status"] != "not_attempted":
+            return False
+        if "termination_reason" in sub and sub["termination_reason"] is not None:
+            term = sub["termination_reason"]
+            if not isinstance(term, str) or term.strip() not in ("", reason_norm):
+                return False
+        if "steps_used" not in sub:
+            return False
+        steps = sub["steps_used"]
         if isinstance(steps, bool) or not isinstance(steps, int) or steps != 0:
             return False
-        trav = sub.get("traveled_m", 0.0)
+        if "traveled_m" not in sub:
+            return False
+        trav = sub["traveled_m"]
         try:
             if isinstance(trav, bool) or not isinstance(trav, (int, float)) or float(trav) != 0.0:
                 return False
         except OverflowError:
             return False
+        for metric_k in ("sr", "first_stop_sr", "osr", "spl"):
+            if metric_k in sub:
+                mv = sub[metric_k]
+                try:
+                    if isinstance(mv, bool) or not isinstance(mv, (int, float)) or float(mv) != 0.0:
+                        return False
+                except OverflowError:
+                    return False
     return True
 
 
@@ -686,6 +739,23 @@ def detect_ingest_parity_violation(
     return None
 
 
+def validate_camera_intrinsics_matrix(K: Any) -> np.ndarray:
+    """校验 3×3 针孔相机内参矩阵 ``K``（有限数值、正焦距且归一化末行 ``[0, 0, 1]``）。"""
+    k_arr = np.asarray(K, dtype=np.float64)
+    if (
+        k_arr.shape != (3, 3)
+        or not np.all(np.isfinite(k_arr))
+        or float(k_arr[0, 0]) <= 0.0
+        or float(k_arr[1, 1]) <= 0.0
+        or abs(float(k_arr[2, 2]) - 1.0) > 1e-6
+        or abs(float(k_arr[1, 0])) > 1e-6
+        or abs(float(k_arr[2, 0])) > 1e-6
+        or abs(float(k_arr[2, 1])) > 1e-6
+    ):
+        raise ValueError("invalid camera intrinsics K")
+    return k_arr
+
+
 def is_valid_real_depth_array(raw_depth: Any) -> bool:
     """校验深度数组为受支持的实数数值数组（仅允许 int/uint/float，拒绝 bool/timedelta64/datetime64/字符串/复数/对象）且为 2D 或单通道 3D。"""
     if not isinstance(raw_depth, np.ndarray):
@@ -760,7 +830,7 @@ def measure_detection_foreground_surface(
                 xs_kept = xs[keep].astype(np.float64, copy=False)
                 ys_kept = ys[keep].astype(np.float64, copy=False)
                 if K is not None:
-                    K_arr = np.asarray(K, dtype=np.float64)
+                    K_arr = validate_camera_intrinsics_matrix(K)
                     fx = float(K_arr[0, 0])
                     fy = float(K_arr[1, 1])
                     cx = float(K_arr[0, 2])
@@ -776,12 +846,12 @@ def measure_detection_foreground_surface(
                     d_kept,
                 ))
                 if T_body_cam_optical is not None:
-                    T_bc = np.asarray(T_body_cam_optical, dtype=np.float64)
+                    T_bc = validate_rigid_pose(T_body_cam_optical)
                     pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
                 else:
                     pts_body = np.column_stack((pts_opt[:, 2], -pts_opt[:, 0], -pts_opt[:, 1]))
                 if T_world_body is not None and origin_world_xy is not None:
-                    T_wb = np.asarray(T_world_body, dtype=np.float64)
+                    T_wb = validate_rigid_pose(T_world_body)
                     pts_world = pts_body @ T_wb[:3, :3].T + T_wb[:3, 3]
                     dx_w = pts_world[:, 0] - float(origin_world_xy[0])
                     dy_w = pts_world[:, 1] - float(origin_world_xy[1])

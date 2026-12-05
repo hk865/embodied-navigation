@@ -635,27 +635,36 @@ class TreeGraphRetriever:
                 if skeleton_pose_revision is not None
                 else (int(pose_revision) if pose_revision is not None else None)
             )
+            edge_anch_revs = (
+                dict(getattr(record, "anchor_revisions", ()) or ())
+                if use_explicit_skel_clock
+                else {}
+            )
             for oid in ids:
                 sid = obs_by_id[oid]["submap_id"]
-                history = self.graph._submap_pose_history.get(sid, {})
                 if use_explicit_skel_clock:
                     assert target_skel_ts is not None
-                    eligible_revs = [
-                        int(r)
-                        for r, h_row in history.items()
-                        if int(h_row[0]) <= target_skel_ts
-                        and (upper_skel_rev is None or int(r) <= upper_skel_rev)
-                    ]
-                    if history and not eligible_revs:
+                    # 逐锚解析截至骨架发布时刻的活跃位姿，任一锚不可解析即拒绝整条骨架边
+                    resolved = self.graph.resolve_submap_pose_with_meta(
+                        sid,
+                        as_of_ns=target_skel_ts,
+                        pose_revision=upper_skel_rev,
+                    )
+                    if resolved is None:
                         return None
-                    dep = max(eligible_revs, default=record_revision)
+                    _T_ws, dep, pub_ns = resolved
+                    if oid in edge_anch_revs:
+                        dep = max(int(dep), int(edge_anch_revs[oid]))
+                    rev = max(rev, int(dep))
+                    ns = max(ns, int(pub_ns))
                 else:
+                    history = self.graph._submap_pose_history.get(sid, {})
                     dep = hybrid_store.resolved_revisions.get(oid, record_revision)
-                rev = max(rev, dep)
-                if dep in history:
-                    ns = max(ns, history[dep][0])
-                elif dep or (not use_explicit_skel_clock and oid in hybrid_store.resolved_revisions):
-                    return None
+                    rev = max(rev, dep)
+                    if dep in history:
+                        ns = max(ns, history[dep][0])
+                    elif dep or oid in hybrid_store.resolved_revisions:
+                        return None
             if ((as_of_ns is not None and ns > as_of_ns)
                     or (pose_revision is not None and rev > pose_revision)):
                 return None
@@ -734,15 +743,30 @@ class TreeGraphRetriever:
             if skeleton_published_ns is not None
             else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
         )
-        revoke_rev = int(
-            skeleton_pose_revision
-            if skeleton_pose_revision is not None
-            else (
+        if skeleton_pose_revision is not None:
+            revoke_rev = int(skeleton_pose_revision)
+        elif skeleton_published_ns is not None:
+            # 仅传 skeleton_published_ns 时，撤销/换版修订严格取该发布时刻已可见的子图修订，绝不误用未来全局 pose_revision
+            target_rev_ts = int(skeleton_published_ns)
+            upper_r = int(pose_revision) if pose_revision is not None else None
+            hist_rev_at_ts = max(
+                (
+                    int(r)
+                    for hist in self.graph._submap_pose_history.values()
+                    for r, (pns, _t) in hist.items()
+                    if int(pns) <= target_rev_ts and (upper_r is None or int(r) <= upper_r)
+                ),
+                default=0,
+            )
+            desired_max_rev = max((int(item[4]) for item in desired_skel.values()), default=0)
+            att_max_rev = max((int(att[4]) for att in self._active_skeleton_attachments.values()), default=0)
+            revoke_rev = max(hist_rev_at_ts, desired_max_rev, att_max_rev)
+        else:
+            revoke_rev = int(
                 pose_revision
                 if pose_revision is not None
                 else max(0, self._last_pose_revision, hybrid_store.pose_revision)
             )
-        )
         just_revoked_eids: set[str] = set()
         for old_eid in list(self._active_skeleton_attachments.keys()):
             old_sig, old_g_eids, old_tree_links, _old_ts, _old_rev = self._active_skeleton_attachments[old_eid]
@@ -1023,6 +1047,7 @@ class TreeGraphRetriever:
         emit_deltas: bool = False,
         action_epoch: int = 0,
         emit_at_ns: int | None = None,
+        max_emit_deltas: int | None = None,
     ) -> RetrievalResult:
         """执行树剪枝 -> 精确 O(Nd) + 体素召回 -> h 跳扩散 -> 重排序全流程。"""
         t0 = time.perf_counter()
@@ -1252,8 +1277,13 @@ class TreeGraphRetriever:
         top_entries = list(groups.values())[:top_k]
         candidates = [item[3] for item in top_entries]
         emitted: list[SceneDelta] = []
+        delta_entries = (
+            top_entries
+            if max_emit_deltas is None
+            else top_entries[: max(0, int(max_emit_deltas))]
+        )
 
-        for _, _, _, cand, cand_evidence_ns, resolved_pose_rev in top_entries:
+        for _, _, _, cand, cand_evidence_ns, resolved_pose_rev in delta_entries:
             if emit_deltas and cand.observation_id:
                 obs_rec = self._obs_by_id.get(cand.observation_id)
                 obs_ts = int(obs_rec["timestamp_ns"]) if obs_rec is not None else int(cand_evidence_ns)

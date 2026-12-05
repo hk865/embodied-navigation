@@ -2553,6 +2553,7 @@ class HabitatWorldDaemon:
                 )
 
         emit_ts = None if is_historical else max(eff_ns, self._last_delta_emit_ns) + 1
+        delta_limit = max(8, int(top_k_objects) + int(top_k_keyframes) + 2)
         ret = active_retriever.retrieve(
             q_str,
             query_visual_vec=query_embedding,
@@ -2563,10 +2564,12 @@ class HabitatWorldDaemon:
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
             max_hops=2,
-            top_k=max(8, int(top_k_objects) + int(top_k_keyframes) + 2),
+            # 在跨队列分级截断前拉取完整可见节点池，避免低分精确目标被高频干扰实例提前截断
+            top_k=max(64, int(active_retriever.graph.node_count), delta_limit),
             emit_deltas=not is_historical,
             action_epoch=(0 if is_historical else self.action_epoch),
             emit_at_ns=emit_ts,
+            max_emit_deltas=delta_limit,
         )
         if not is_historical:
             if ret.emitted_deltas:
@@ -2590,7 +2593,7 @@ class HabitatWorldDaemon:
                 return None
             return obs_rec
 
-        top_objects: list[dict[str, Any]] = []
+        top_object_pool: list[tuple[tuple[int, float, float, str], dict[str, Any]]] = []
         # 统一汇总“树图检索实例/体素候选”与“延迟扫描发现帧”按帧最优证据，先合并比较级别与得分再统一排序截断
         merged_kf_best: dict[
             str, tuple[tuple[int, float, float, int], ImmutableObservation, float, float, int, tuple[str, ...]]
@@ -2632,37 +2635,38 @@ class HabitatWorldDaemon:
                         continue
                 if q_str and cand.label:
                     c_tier = self._deferred_query_match_tier(q_str, cand.label, "")
-                if len(top_objects) < max(1, int(top_k_objects)):
-                    dist_m = (
-                        round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
-                        if (cand.world_xyz is not None and ref_arr is not None)
+                dist_m = (
+                    round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
+                    if (cand.world_xyz is not None and ref_arr is not None)
+                    else None
+                )
+                row: dict[str, Any] = {
+                    "object_id": raw_oid,
+                    "entity_id": cand.entity_id,
+                    "label": cand.label,
+                    "keyframe_id": cand.observation_id,
+                    "rgb_path": best_obs.rgb_ref,
+                    "world_xyz": (
+                        [round(float(v), 3) for v in cand.world_xyz]
+                        if cand.world_xyz is not None
                         else None
-                    )
-                    row: dict[str, Any] = {
-                        "object_id": raw_oid,
-                        "entity_id": cand.entity_id,
-                        "label": cand.label,
-                        "keyframe_id": cand.observation_id,
-                        "rgb_path": best_obs.rgb_ref,
-                        "world_xyz": (
-                            [round(float(v), 3) for v in cand.world_xyz]
-                            if cand.world_xyz is not None
-                            else None
-                        ),
-                        "coarse_score": round(float(cand.score), 4),
-                        "rerank_score": round(float(cand.rerank_score), 4),
-                        "hop": int(cand.hop),
-                        "via_edge_kinds": list(cand.via_edge_kinds),
-                        "learned_ns": int(cand.learned_ns),
-                        "required_revision": int(cand.required_revision),
-                    }
-                    if cand.appearance_observation_id:
-                        row["appearance_observation_id"] = cand.appearance_observation_id
-                    if cand.description:
-                        row["description"] = cand.description
-                    if dist_m is not None:
-                        row["distance_m"] = dist_m
-                    top_objects.append(row)
+                    ),
+                    "coarse_score": round(float(cand.score), 4),
+                    "rerank_score": round(float(cand.rerank_score), 4),
+                    "hop": int(cand.hop),
+                    "via_edge_kinds": list(cand.via_edge_kinds),
+                    "learned_ns": int(cand.learned_ns),
+                    "required_revision": int(cand.required_revision),
+                }
+                if cand.appearance_observation_id:
+                    row["appearance_observation_id"] = cand.appearance_observation_id
+                if cand.description:
+                    row["description"] = cand.description
+                if dist_m is not None:
+                    row["distance_m"] = dist_m
+                top_object_pool.append(
+                    ((-c_tier, -float(cand.score), -float(cand.rerank_score), str(cand.entity_id)), row)
+                )
             _offer_kf_seed(
                 best_obs, c_tier, float(cand.score), float(cand.rerank_score), int(cand.hop), cand.via_edge_kinds
             )
@@ -2670,6 +2674,8 @@ class HabitatWorldDaemon:
                 _offer_kf_seed(
                     obs_rec, c_tier, float(cand.score), float(cand.rerank_score), int(cand.hop), cand.via_edge_kinds
                 )
+        top_object_pool.sort(key=lambda item: item[0])
+        top_objects = [item[1] for item in top_object_pool[: max(1, int(top_k_objects))]]
 
         if q_str:
             for disc in self.causal_ledger._deferred_discoveries.values():
@@ -2811,181 +2817,165 @@ class HabitatWorldDaemon:
         if self.memory_backend == "tree_graph" and is_explicit_prefix:
             prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
             q_str = str(query or "").strip()
-            hits: list[dict[str, Any]] = []
+            frame_meta_cache: dict[str, tuple[list[float], str | None] | None] = {}
 
-            # 统一汇总可见账本内的常规实例与延迟发现帧（各自按帧取最高分级与置信度），再统一排序与按 max_kfs 截断
-            best_by_kf: dict[str, tuple[int, float, int]] = {}
-
-            def _record_best_kf(kf_cand: str, tier_val: int, sc_val: float, ns_val: int) -> None:
-                if not kf_cand or tier_val <= 0:
-                    return
-                d_obs = self.causal_ledger.get_observation(kf_cand)
-                if d_obs is None or int(d_obs.timestamp_ns) > eff_ns:
-                    return
-                if (
-                    self.causal_ledger.resolve_submap_pose(
-                        d_obs.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
-                    )
-                    is None
-                ):
-                    return
-                prev_b = best_by_kf.get(kf_cand)
-                cand_tuple = (int(tier_val), float(sc_val), int(ns_val))
-                if prev_b is None or cand_tuple > prev_b:
-                    best_by_kf[kf_cand] = cand_tuple
-
-            if q_str:
-                for inst in prefix.get("instances", ()):
-                    if inst.get("existence_status") != "observed":
-                        continue
-                    lbl_i = str(inst.get("label") or "").strip()
-                    tier_i = self._deferred_query_match_tier(q_str, lbl_i, "") if lbl_i else 0
-                    if tier_i <= 0:
-                        continue
-                    for lk in (inst.get("history") or ()):
-                        if (
-                            lk.get("existence_status") != "observed"
-                            or int(lk.get("learned_ns", eff_ns + 1)) > eff_ns
-                        ):
-                            continue
-                        _record_best_kf(
-                            str(lk.get("observation_id") or "").strip(),
-                            tier_i,
-                            float(lk.get("confidence", inst.get("confidence", 0.0))),
-                            int(lk.get("learned_ns", 0)),
-                        )
-                for disc in prefix.get("deferred_discoveries", ()):
-                    if int(disc.get("learned_ns", eff_ns + 1)) > eff_ns:
-                        continue
-                    tier_d = self._deferred_query_match_tier(
-                        q_str, str(disc.get("label") or ""), str(disc.get("query") or "")
-                    )
-                    _record_best_kf(
-                        str(disc.get("observation_id") or "").strip(),
-                        tier_d,
-                        float(disc.get("score", 0.0)),
-                        int(disc.get("learned_ns", 0)),
-                    )
-            ordered_kf_ids: list[str] = [
-                k
-                for k, _ in sorted(
-                    best_by_kf.items(),
-                    key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
-                )
-            ]
-            seen_cand_kfs: set[str] = set(ordered_kf_ids)
-            for kf in top_keyframes:
-                cand_id = str(kf.get("keyframe_id", "")).strip()
-                if cand_id and cand_id not in seen_cand_kfs:
-                    seen_cand_kfs.add(cand_id)
-                    ordered_kf_ids.append(cand_id)
-
-            scanned = 0
-            for kf_id in ordered_kf_ids:
-                if scanned >= max(1, int(max_kfs)):
-                    break
-                obs_rec = self.causal_ledger.get_observation(kf_id)
+            def _resolve_visible_frame(kf_cand: str) -> tuple[list[float], str | None] | None:
+                if kf_cand in frame_meta_cache:
+                    return frame_meta_cache[kf_cand]
+                obs_rec = self.causal_ledger.get_observation(kf_cand)
                 if obs_rec is None or int(obs_rec.timestamp_ns) > eff_ns:
-                    continue
+                    frame_meta_cache[kf_cand] = None
+                    return None
                 submap_pose = self.causal_ledger.resolve_submap_pose(
                     obs_rec.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
                 )
                 if submap_pose is None:
-                    continue
+                    frame_meta_cache[kf_cand] = None
+                    return None
                 world_mat = submap_pose.T_world_submap @ obs_rec.T_submap_obs
-                pose_xyz = [round(float(v), 3) for v in world_mat[:3, 3]]
-                resolved_rgb: str | None = None
+                p_xyz = [round(float(v), 3) for v in world_mat[:3, 3]]
+                r_rgb: str | None = None
                 rp = obs_rec.rgb_ref
                 if isinstance(rp, str) and rp:
                     try:
                         resolved = Path(rp).resolve()
                         resolved.relative_to(out_root)
                         if resolved.is_file():
-                            resolved_rgb = str(resolved)
+                            r_rgb = str(resolved)
                     except (OSError, ValueError):
-                        resolved_rgb = None
-                scanned += 1
-                matched_hist: list[dict[str, Any]] = []
-                for inst in prefix.get("instances", ()):
-                    if inst.get("existence_status") != "observed":
+                        r_rgb = None
+                frame_meta_cache[kf_cand] = (p_xyz, r_rgb)
+                return frame_meta_cache[kf_cand]
+
+            # 只从当前有效链接与可见发现构建每帧唯一候选记录，供截断排序与最终输出完全共用
+            matched_by_kf: dict[str, list[dict[str, Any]]] = {}
+            for inst in prefix.get("instances", ()):
+                if inst.get("existence_status") != "observed":
+                    continue
+                active_obs_ids = {str(oid) for oid in (inst.get("observation_ids") or ()) if oid}
+                if not active_obs_ids:
+                    continue
+                lbl = str(inst.get("label") or "").strip()
+                if not lbl:
+                    continue
+                tier = self._deferred_query_match_tier(q_str, lbl, "") if q_str else 4
+                if tier <= 0:
+                    continue
+                by_obs_newest: dict[str, Mapping[str, Any]] = {}
+                for lk in (inst.get("history") or ()):
+                    oid_l = str(lk.get("observation_id") or "").strip()
+                    if (
+                        oid_l not in active_obs_ids
+                        or lk.get("existence_status") != "observed"
+                        or int(lk.get("learned_ns", eff_ns + 1)) > eff_ns
+                    ):
                         continue
-                    if kf_id not in (inst.get("observation_ids") or ()):
+                    prev_lk = by_obs_newest.get(oid_l)
+                    if prev_lk is None or int(lk.get("learned_ns", 0)) > int(prev_lk.get("learned_ns", 0)):
+                        by_obs_newest[oid_l] = lk
+                for oid_l, newest_lk in by_obs_newest.items():
+                    f_info = _resolve_visible_frame(oid_l)
+                    if f_info is None:
                         continue
-                    lbl = str(inst.get("label") or "").strip()
-                    if not lbl:
-                        continue
-                    tier = self._deferred_query_match_tier(q_str, lbl, "") if q_str else 4
-                    if tier <= 0:
-                        continue
-                    hist_links = [
-                        lk
-                        for lk in (inst.get("history") or ())
-                        if lk.get("observation_id") == kf_id
-                        and lk.get("existence_status") == "observed"
-                        and int(lk.get("learned_ns", eff_ns + 1)) <= eff_ns
-                    ]
-                    if not hist_links:
-                        continue
-                    newest_lk = max(hist_links, key=lambda lk: int(lk.get("learned_ns", 0)))
                     raw_sc = float(newest_lk.get("confidence", inst.get("confidence", 0.0)))
-                    matched_hist.append(
+                    matched_by_kf.setdefault(oid_l, []).append(
                         {
-                            "keyframe_id": kf_id,
-                            "pose_xyz": pose_xyz,
+                            "keyframe_id": oid_l,
+                            "pose_xyz": f_info[0],
                             "label": lbl,
                             "_match_tier": tier,
                             "_raw_score": raw_sc,
                             "score": round(raw_sc, 2),
                             "learned_ns": int(newest_lk.get("learned_ns", eff_ns)),
                             "backend": "causal_ledger_prefix",
+                            **({"_resolved_rgb": f_info[1]} if f_info[1] is not None else {}),
                         }
                     )
-                for disc in prefix.get("deferred_discoveries", ()):
-                    if disc.get("observation_id") != kf_id:
-                        continue
-                    if int(disc.get("learned_ns", eff_ns + 1)) > eff_ns:
-                        continue
-                    lbl = str(disc.get("label") or "").strip()
-                    d_query = str(disc.get("query") or "").strip()
-                    tier = self._deferred_query_match_tier(q_str, lbl, d_query) if q_str else 4
-                    if tier <= 0:
-                        continue
-                    raw_sc = float(disc.get("score", 0.0))
-                    matched_hist.append(
-                        {
-                            "keyframe_id": kf_id,
-                            "pose_xyz": pose_xyz,
-                            "label": lbl,
-                            "_match_tier": tier,
-                            "_raw_score": raw_sc,
-                            "score": round(raw_sc, 2),
-                            "box_px": list(disc.get("box_px") or []),
-                            "query": d_query,
-                            "learned_ns": int(disc.get("learned_ns", eff_ns)),
-                            "backend": "causal_ledger_prefix",
-                        }
-                    )
-                if matched_hist:
-                    best_hist = max(
-                        matched_hist,
+
+            for disc in prefix.get("deferred_discoveries", ()):
+                if int(disc.get("learned_ns", eff_ns + 1)) > eff_ns:
+                    continue
+                oid_d = str(disc.get("observation_id") or "").strip()
+                if not oid_d:
+                    continue
+                lbl = str(disc.get("label") or "").strip()
+                d_query = str(disc.get("query") or "").strip()
+                tier = self._deferred_query_match_tier(q_str, lbl, d_query) if q_str else 4
+                if tier <= 0:
+                    continue
+                f_info = _resolve_visible_frame(oid_d)
+                if f_info is None:
+                    continue
+                raw_sc = float(disc.get("score", 0.0))
+                matched_by_kf.setdefault(oid_d, []).append(
+                    {
+                        "keyframe_id": oid_d,
+                        "pose_xyz": f_info[0],
+                        "label": lbl,
+                        "_match_tier": tier,
+                        "_raw_score": raw_sc,
+                        "score": round(raw_sc, 2),
+                        "box_px": list(disc.get("box_px") or []),
+                        "query": d_query,
+                        "learned_ns": int(disc.get("learned_ns", eff_ns)),
+                        "backend": "causal_ledger_prefix",
+                        **({"_resolved_rgb": f_info[1]} if f_info[1] is not None else {}),
+                    }
+                )
+
+            frame_best_hit: dict[str, dict[str, Any]] = {}
+            for oid_k, rows in matched_by_kf.items():
+                best_row = dict(
+                    max(
+                        rows,
                         key=lambda item: (
-                            int(item.get("_match_tier", 0)),
-                            1 if "box_px" in item else 0,
+                            int(item["_match_tier"]),
                             float(item["_raw_score"]),
                             int(item["learned_ns"]),
+                            1 if "box_px" in item else 0,
                         ),
                     )
-                    if resolved_rgb is not None:
-                        best_hist["_resolved_rgb"] = resolved_rgb
-                    hits.append(best_hist)
-            hits.sort(
-                key=lambda item: (
-                    -int(item.get("_match_tier", 0)),
-                    -float(item.get("_raw_score", 0.0)),
-                    -int(item.get("learned_ns", 0)),
-                    str(item.get("keyframe_id") or ""),
                 )
-            )
+                if "box_px" not in best_row:
+                    # 仅从同分级发现补充 box_px/query 附件，绝不让低分发现覆盖高分实例的主排名分数与标签
+                    box_donor = max(
+                        (
+                            r
+                            for r in rows
+                            if "box_px" in r and int(r["_match_tier"]) == int(best_row["_match_tier"])
+                        ),
+                        key=lambda r: (float(r["_raw_score"]), int(r["learned_ns"])),
+                        default=None,
+                    )
+                    if box_donor is not None:
+                        best_row["box_px"] = list(box_donor["box_px"])
+                        best_row["query"] = box_donor["query"]
+                frame_best_hit[oid_k] = best_row
+
+            ordered_kf_ids: list[str] = [
+                oid_k
+                for oid_k, _ in sorted(
+                    frame_best_hit.items(),
+                    key=lambda kv: (
+                        -int(kv[1]["_match_tier"]),
+                        -float(kv[1]["_raw_score"]),
+                        -int(kv[1]["learned_ns"]),
+                        kv[0],
+                    ),
+                )
+            ]
+            seen_cand_kfs: set[str] = set(ordered_kf_ids)
+            for kf in top_keyframes:
+                cand_id = str(kf.get("keyframe_id", "")).strip()
+                if cand_id and cand_id not in seen_cand_kfs and _resolve_visible_frame(cand_id) is not None:
+                    seen_cand_kfs.add(cand_id)
+                    ordered_kf_ids.append(cand_id)
+
+            hits = [
+                frame_best_hit[kf_id]
+                for kf_id in ordered_kf_ids[: max(1, int(max_kfs))]
+                if kf_id in frame_best_hit
+            ]
             hit_rgbs = [
                 str(rp)
                 for rp in dict.fromkeys(

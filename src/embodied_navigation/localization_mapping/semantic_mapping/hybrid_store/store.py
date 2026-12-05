@@ -678,11 +678,15 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 rooms = sorted((door.room_a, door.room_b))
                 identity = json.dumps([rooms, anchors], separators=(",", ":"))
                 gateway = _to_anchor_local(np.asarray([door.gateway_xyz]), self.anchor_poses_world[anchor])[0]
+                door_anch_revs = (
+                    (str(anchor), int(self.resolved_revisions.get(anchor, self.pose_revision))),
+                )
                 edge = SkeletonEdge(
                     edge_id=f"door_{identity}", parent_id=rooms[0], child_id=rooms[1],
                     relation="doorway_pass", submap_id=self.anchor_submaps[anchor],
                     anchor_observation_id=anchor, joint_origin_anchor=tuple(gateway),
-                    clearance_m=float(door.clearance_m), source_observation_ids=tuple(anchors))
+                    clearance_m=float(door.clearance_m), source_observation_ids=tuple(anchors),
+                    anchor_revisions=door_anch_revs)
                 topology[edge.edge_id] = edge
             for stair in scene_graph.stairs:
                 if not stair.keyframe_ids:
@@ -692,11 +696,16 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                     continue
                 start = _to_anchor_local(np.asarray([stair.start_xyz]), self.anchor_poses_world[first])[0]
                 end = _to_anchor_local(np.asarray([stair.end_xyz]), self.anchor_poses_world[last])[0]
+                stair_anch_revs = tuple(
+                    (str(oid), int(self.resolved_revisions.get(oid, self.pose_revision)))
+                    for oid in dict.fromkeys((first, last))
+                )
                 edge = SkeletonEdge(
                     edge_id=f"stair_{stair.edge_id}", parent_id=stair.from_floor, child_id=stair.to_floor,
                     relation="stair_link", submap_id=self.anchor_submaps[first], anchor_observation_id=first,
                     joint_origin_anchor=tuple(start), end_anchor_xyz=tuple(end), end_anchor_observation_id=last,
-                    source_observation_ids=tuple(dict.fromkeys(stair.keyframe_ids)))
+                    source_observation_ids=tuple(dict.fromkeys(stair.keyframe_ids)),
+                    anchor_revisions=stair_anch_revs)
                 topology[edge.edge_id] = edge
             previous = {e.edge_id for e in self.skeleton_edges}
             self.skeleton_edges = [e for e in self.skeleton_edges if e.relation not in

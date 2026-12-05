@@ -14,8 +14,10 @@ from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     is_valid_real_depth_array,
     measure_detection_foreground_surface,
+    validate_camera_intrinsics_matrix,
 )
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
+from embodied_navigation.localization_mapping.semantic_mapping.core import validate_rigid_pose
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
 )
@@ -277,6 +279,26 @@ class ObjectNavFinishVerifier:
                 else None
             )
             obs_meta = cur_obs.metadata if cur_obs is not None else {}
+            obs_k_arr: np.ndarray | None = None
+            obs_t_arr: np.ndarray | None = None
+            try:
+                # 在实时对齐检查与冻结 PNG 回退前先做刚体/内参合同校验，防止坏标定退化成 stale_current_keyframe
+                if "K" in obs_meta:
+                    obs_k_arr = validate_camera_intrinsics_matrix(obs_meta["K"])
+                if "T_body_cam_optical" in obs_meta:
+                    obs_t_arr = validate_rigid_pose(obs_meta["T_body_cam_optical"])
+            except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as exc:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="corrupt_calibration_for_surface_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "current_kf_id": kf_id,
+                        "error": str(exc),
+                        "hint": "Calibration metadata K/T_body_cam_optical failed validation under strict surface distance gate.",
+                    },
+                )
+                return self._finalize_gate_result(res)
             meas_K: Any = obs_meta.get("K")
             meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
             meas_T_wb: Any = None
@@ -309,8 +331,8 @@ class ObjectNavFinishVerifier:
                 if (
                     live_depth_ok
                     and cur_obs is not None
-                    and "K" in obs_meta
-                    and "T_body_cam_optical" in obs_meta
+                    and obs_k_arr is not None
+                    and obs_t_arr is not None
                     and not isinstance(obs_meta.get("height"), bool)
                     and isinstance(obs_meta.get("height"), (int, np.integer))
                     and not isinstance(obs_meta.get("width"), bool)
@@ -320,21 +342,6 @@ class ObjectNavFinishVerifier:
                 ):
                     live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
                     kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
-                    try:
-                        obs_k_arr = np.asarray(obs_meta["K"], dtype=np.float64)
-                        obs_t_arr = np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64)
-                    except (ValueError, TypeError, OverflowError) as exc:
-                        res = FinishCheckResult(
-                            allowed=False,
-                            reason="corrupt_calibration_for_surface_gate",
-                            metadata={
-                                **ver.to_dict(),
-                                "current_kf_id": kf_id,
-                                "error": str(exc),
-                                "hint": "Keyframe calibration metadata K/T_body_cam_optical is non-finite or overflowed under strict surface distance gate.",
-                            },
-                        )
-                        return self._finalize_gate_result(res)
                     aligned_live = bool(
                         kf_pose is not None
                         and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
@@ -421,13 +428,11 @@ class ObjectNavFinishVerifier:
                     meas_origin_yaw = float(yaw_rad)
             try:
                 if meas_K is not None:
-                    k_chk = np.asarray(meas_K, dtype=np.float64)
-                    if k_chk.shape != (3, 3) or not np.all(np.isfinite(k_chk)):
-                        raise ValueError("non-finite K in surface gate")
+                    validate_camera_intrinsics_matrix(meas_K)
                 if meas_T_bc is not None:
-                    t_chk = np.asarray(meas_T_bc, dtype=np.float64)
-                    if t_chk.shape != (4, 4) or not np.all(np.isfinite(t_chk)):
-                        raise ValueError("non-finite T_body_cam_optical in surface gate")
+                    validate_rigid_pose(meas_T_bc)
+                if meas_T_wb is not None:
+                    validate_rigid_pose(meas_T_wb)
                 measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
                     depth_m,
                     surface_det,

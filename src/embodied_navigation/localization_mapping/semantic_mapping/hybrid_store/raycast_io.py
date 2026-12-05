@@ -401,6 +401,9 @@ class _HybridStoreRaycastIOMixin:
                 end_anchor_xyz=tuple(e["end_anchor_xyz"]) if e.get("end_anchor_xyz") is not None else None,
                 end_anchor_observation_id=e.get("end_anchor_observation_id"),
                 source_observation_ids=tuple(e.get("source_observation_ids", ())),
+                anchor_revisions=tuple(
+                    (str(pair[0]), int(pair[1])) for pair in e.get("anchor_revisions", ())
+                ),
             )
             for e in manifest.get("skeleton_edges", [])
         ]

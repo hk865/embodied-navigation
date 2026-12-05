@@ -42,6 +42,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     evaluate_subtask_parity,
     extract_scene_code,
     is_official_viewpoint_reached,
+    validate_parity_subtask_nested_types,
     wilson_ci,
 )
 from embodied_navigation.common.runtime_io import atomic_write_json
@@ -1201,9 +1202,13 @@ def summarize_official_benchmark_records(
                 and sub.get("official_geodesic_m") is not None
                 and sub.get("optimal_geodesic_m") is not None
             ):
-                info_geo_diffs.append(
-                    abs(float(sub["official_geodesic_m"]) - float(sub["optimal_geodesic_m"]))
-                )
+                try:
+                    off_g = float(sub["official_geodesic_m"])
+                    opt_g = float(sub["optimal_geodesic_m"])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(off_g) and math.isfinite(opt_g):
+                    info_geo_diffs.append(abs(off_g - opt_g))
 
     reg_summary_agg = {"calls": 0, "skipped_budget": 0, "prompt_tokens": 0, "completion_tokens": 0}
     observed_views_agg: set[str] = set()
@@ -1220,6 +1225,12 @@ def summarize_official_benchmark_records(
             missing_views_agg.add(str(vn))
         incomplete_frames_agg += int(r.get("incomplete_surround_frames", 0) or 0)
 
+    def _safe_subtasks_count(rec: Mapping[str, Any]) -> int:
+        sc_raw = rec.get("subtasks_count")
+        if isinstance(sc_raw, int) and not isinstance(sc_raw, bool):
+            return int(sc_raw)
+        return len(rec.get("subtasks") or ())
+
     return {
         "benchmark": bench,
         "executor_mode": EXECUTOR_MODE,
@@ -1232,7 +1243,7 @@ def summarize_official_benchmark_records(
         "headline_column": profile.column,
         "episodes_total_requested": int(total_target_episodes),
         "episodes_recorded": n_ep_recorded,
-        "subtasks_recorded": sum(int(record.get("subtasks_count", len(record.get("subtasks") or []))) for record in records),
+        "subtasks_recorded": sum(_safe_subtasks_count(record) for record in records),
         "subtasks_valid_gt": sum(sub.get("valid_gt") is True for record in records for sub in record.get("subtasks") or ()),
         "episodes_completed_ok": int(completed_ok),
         "episodes_crashed": int(crashed),
@@ -1924,63 +1935,32 @@ def _run_official_benchmark_locked(
         sub_idx: int,
         headline_column: str,
         *,
-        st_has_valid_gt: bool,
+        st_spec: OfficialSubtaskGoal,
     ) -> dict[str, Any] | None:
-        # 严格校验子任务行完成/跳过状态、全部嵌套字段类型、二进制 SR/OSR 与真值一致性，返回重算指标供整集导出
+        # 严格校验子任务行完成/跳过状态、全部嵌套字段类型、二进制 SR/OSR 与官方子任务规格一致性，返回重算指标供整集导出
         if "valid_gt" not in row or not isinstance(row["valid_gt"], bool):
             return None
+        if validate_parity_subtask_nested_types(row) is not None:
+            return None
         valid_gt_raw = row["valid_gt"]
-        for str_k in (
-            "skipped_reason",
-            "target_category",
-            "termination_reason",
-            "first_stop_status",
-            "goal_type",
-            "closest_goal_object_id",
+        st_has_valid_gt = not bool(_goal_input_error(st_spec.goals))
+
+        # 核对子任务官方规格字段与当前任务定义一致，防止篡改或跨任务复刻
+        for opt_num_k, spec_num in (
+            ("official_geodesic_m", st_spec.official_geodesic_m),
+            ("official_euclidean_m", st_spec.official_euclidean_m),
         ):
-            if str_k in row and row[str_k] is not None and not isinstance(row[str_k], str):
-                return None
-        for num_k in (
-            "official_geodesic_m",
-            "official_euclidean_m",
-            "traveled_m",
-            "first_stop_traveled_m",
-            "first_stop_gt_geo_m",
-            "first_stop_gt_euc_m",
-            "end_gt_geo_m",
-            "end_gt_euc_m",
-            "min_gt_geo_m",
-            "min_gt_euc_m",
-            "stop_radius_m",
-            "sr",
-            "osr",
-            "spl",
-            "first_stop_sr",
-        ):
-            if num_k in row and row[num_k] is not None and not _is_finite_num(row[num_k]):
-                return None
-        for bin_k in ("sr", "osr", "first_stop_sr"):
-            if bin_k in row and row[bin_k] is not None and not _is_binary_metric(row[bin_k]):
-                return None
-        for int_k in ("false_stops", "steps_used", "primitives_used", "subtask_index"):
-            if int_k in row and row[int_k] is not None and not _is_valid_int_counter(row[int_k]):
-                return None
-        for bool_k in ("stop_called", "first_stop_attempted", "first_stop_success"):
-            if bool_k in row and row[bool_k] is not None and not isinstance(row[bool_k], bool):
-                return None
-        for fmap_k in (
-            "first_stop_radius_flags",
-            "end_radius_flags",
-            "reached_by_radius",
-            "first_stop_reached_by_radius",
-        ):
-            if fmap_k in row and row[fmap_k] is not None:
-                fmap_val = row[fmap_k]
-                if not isinstance(fmap_val, Mapping) or not all(
-                    isinstance(fk, str) and isinstance(fv, bool)
-                    for fk, fv in fmap_val.items()
-                ):
+            if spec_num is None:
+                if row.get(opt_num_k) is not None:
                     return None
+            else:
+                if not _is_finite_num(row.get(opt_num_k)) or abs(float(row[opt_num_k]) - float(spec_num)) > 1e-6:
+                    return None
+        if "goal_type" in row and str(row.get("goal_type") or "") != str(st_spec.goal_type):
+            return None
+        if st_spec.closest_goal_object_id is not None and "closest_goal_object_id" in row:
+            if row.get("closest_goal_object_id") != st_spec.closest_goal_object_id:
+                return None
 
         parity_map = row.get("official_parity")
         headline_map = row.get("headline_metrics")
@@ -2003,7 +1983,7 @@ def _run_official_benchmark_locked(
 
         skipped = str(row.get("skipped_reason") or "").strip()
         if skipped == "missing_gt":
-            if valid_gt_raw is not False or bool(row.get("stop_called", False)):
+            if valid_gt_raw is not False or st_has_valid_gt or bool(row.get("stop_called", False)):
                 return None
         elif skipped == "unreachable_from_start":
             if valid_gt_raw is not True or not st_has_valid_gt or bool(row.get("stop_called", False)):
@@ -2052,7 +2032,16 @@ def _run_official_benchmark_locked(
     ) -> bool:
         if existing.get("status") != "ok":
             return False
+        if existing.get("executor_mode") != EXECUTOR_MODE:
+            return False
         if existing.get("scene_id") != ep.scene_id or str(existing.get("episode_id")) != str(eff_ep_id):
+            return False
+        if str(existing.get("scene_code") or "") != str(ep.scene_code):
+            return False
+        try:
+            if normalize_benchmark_name(str(existing.get("benchmark") or "")) != normalize_benchmark_name(ep.benchmark):
+                return False
+        except ValueError:
             return False
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
@@ -2065,7 +2054,13 @@ def _run_official_benchmark_locked(
         for ep_num_k in ("sr", "first_stop_sr", "osr", "spl", "total_traveled_m", "wall_s"):
             if ep_num_k in existing and existing[ep_num_k] is not None and not _is_finite_num(existing[ep_num_k]):
                 return False
-        for ep_int_k in ("false_stops", "total_primitives", "subtasks_count", "incomplete_surround_frames"):
+        if (
+            "subtasks_count" not in existing
+            or not _is_valid_int_counter(existing["subtasks_count"])
+            or int(existing["subtasks_count"]) != len(ep.subtasks)
+        ):
+            return False
+        for ep_int_k in ("false_stops", "total_primitives", "incomplete_surround_frames"):
             if ep_int_k in existing and existing[ep_int_k] is not None and not _is_valid_int_counter(existing[ep_int_k]):
                 return False
         for ep_list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
@@ -2100,13 +2095,12 @@ def _run_official_benchmark_locked(
             if not isinstance(raw_sid, str) or not raw_sid:
                 return False
             actual_sub_ids.append(raw_sid)
-            st_has_valid_gt = not bool(_goal_input_error(st_spec.goals))
             recomputed = _resume_subtask_row_has_required_metrics(
                 row,
                 ep.scene_id,
                 idx_s,
                 headline_col,
-                st_has_valid_gt=st_has_valid_gt,
+                st_spec=st_spec,
             )
             if recomputed is None:
                 return False

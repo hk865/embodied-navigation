@@ -126,6 +126,74 @@ def is_official_viewpoint_reached(geo_to_vp_m: float, success_distance_m: float)
     )
 
 
+def validate_parity_subtask_nested_types(row: Mapping[str, Any]) -> str | None:
+    """严格校验子任务报告中供离线/在线评分与汇总消费的全部标量、整数字段与嵌套映射类型。"""
+    for str_k in (
+        "skipped_reason",
+        "target_category",
+        "termination_reason",
+        "first_stop_status",
+        "goal_type",
+        "closest_goal_object_id",
+    ):
+        if str_k in row and row[str_k] is not None and not isinstance(row[str_k], str):
+            return f"invalid_string_field:{str_k}"
+    for num_k in (
+        "official_geodesic_m",
+        "official_euclidean_m",
+        "optimal_geodesic_m",
+        "traveled_m",
+        "first_stop_traveled_m",
+        "first_stop_gt_geo_m",
+        "first_stop_gt_euc_m",
+        "end_gt_geo_m",
+        "end_gt_euc_m",
+        "min_gt_geo_m",
+        "min_gt_euc_m",
+        "stop_radius_m",
+        "sr",
+        "osr",
+        "spl",
+        "first_stop_sr",
+    ):
+        if num_k in row and row[num_k] is not None:
+            val = row[num_k]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return f"invalid_numeric_field:{num_k}"
+            try:
+                fval = float(val)
+            except OverflowError:
+                return f"overflow_numeric_field:{num_k}"
+            if not math.isfinite(fval):
+                return f"nonfinite_numeric_field:{num_k}"
+            if num_k == "optimal_geodesic_m" and fval < 0.0:
+                return "negative_optimal_geodesic_m"
+            if num_k in ("sr", "osr", "first_stop_sr") and fval not in (0.0, 1.0):
+                return f"nonbinary_metric:{num_k}"
+    for int_k in ("false_stops", "steps_used", "primitives_used", "subtask_index"):
+        if int_k in row and row[int_k] is not None:
+            ival = row[int_k]
+            if isinstance(ival, bool) or not isinstance(ival, int) or abs(ival) >= 10**12:
+                return f"invalid_int_field:{int_k}"
+    for bool_k in ("valid_gt", "stop_called", "first_stop_attempted", "first_stop_success"):
+        if bool_k in row and row[bool_k] is not None and not isinstance(row[bool_k], bool):
+            return f"invalid_bool_field:{bool_k}"
+    for fmap_k in (
+        "first_stop_radius_flags",
+        "end_radius_flags",
+        "reached_by_radius",
+        "first_stop_reached_by_radius",
+    ):
+        if fmap_k in row and row[fmap_k] is not None:
+            fmap_val = row[fmap_k]
+            if not isinstance(fmap_val, Mapping) or not all(
+                isinstance(fk, str) and isinstance(fv, bool)
+                for fk, fv in fmap_val.items()
+            ):
+                return f"invalid_bool_map_field:{fmap_k}"
+    return None
+
+
 def _to_finite_float(val: Any) -> float:
     if val is None or isinstance(val, bool):
         return float("inf")
@@ -215,6 +283,9 @@ def evaluate_subtask_parity(
     force_crashed: bool = False,
 ) -> dict[str, Any]:
     """计算单个子任务的官方视点测地线与双半径对账指标。"""
+    nested_err = validate_parity_subtask_nested_types(subtask_row)
+    if nested_err is not None:
+        raise ValueError(nested_err)
     scene_code = extract_scene_code(scene_id)
     split = classify_scene_split(scene_id)
     valid_gt = bool(subtask_row.get("valid_gt", True))
@@ -668,6 +739,19 @@ def replay_run_directory(
                 str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )
             trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
+            if "subtasks_count" in rep:
+                sc_top = rep["subtasks_count"]
+                if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(rep["subtasks"]):
+                    raise ValueError("invalid subtasks_count in episode report")
+            for ep_sr_k in (
+                "episode_all_subtasks_sr_0_25m",
+                "episode_all_subtasks_sr_1_0m",
+                "episode_headline_sr",
+            ):
+                if ep_sr_k in rep and rep[ep_sr_k] is not None:
+                    ev = rep[ep_sr_k]
+                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or float(ev) not in (0.0, 1.0):
+                        raise ValueError(f"invalid {ep_sr_k} in episode report")
             scene_recs = []
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):

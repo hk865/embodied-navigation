@@ -131,6 +131,7 @@ class SkeletonEdge:
     end_anchor_xyz: tuple[float, float, float] | None = None
     end_anchor_observation_id: str | None = None
     source_observation_ids: tuple[str, ...] = ()
+    anchor_revisions: tuple[tuple[str, int], ...] = ()
 
 
 def skeleton_edge_version_sig(edge: Any) -> tuple[Any, ...]:
