@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
+
 from embodied_navigation.localization_mapping.backend.baseline_benchmark import (
     aggregate_benchmark_table,
     associate_trajectories,
@@ -14,12 +16,46 @@ from embodied_navigation.localization_mapping.backend.baseline_benchmark import 
     apply_transform,
     evaluate_tum_against_gt,
     load_tum_trajectory,
+    trajectory_type_for_algo,
     write_flat_csv,
 )
+def _signed_z_error(z_est_aligned: np.ndarray, z_gt: np.ndarray) -> np.ndarray:
+    """带符号高程误差 e_z = z_est - z_gt；不得用绝对高度冒充漂移。"""
+    return np.asarray(z_est_aligned, dtype=float) - np.asarray(z_gt, dtype=float)
 
 
-def _save_dataset_plot(dataset: str, gt_path: Path, algo_tums: dict[str, Path], out_dir: Path) -> str | None:
-    """为同一数据集绘制多算法 XY 与 Z 轨迹叠加图。"""
+def _align_plot_trajectory(
+    est_t: np.ndarray, est_p: np.ndarray, est_q: np.ndarray,
+    gt_t: np.ndarray, gt_p: np.ndarray, max_diff_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """绘图复用与评分相同的时间关联阈值及全程 SE(3) 对齐。"""
+    est_idx, gt_idx = associate_trajectories(est_t, gt_t, max_diff_s=max_diff_s)
+    if len(est_idx) < 3:
+        return np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0,))
+    r_ume, t_ume = align_umeyama_se3(est_p[est_idx], gt_p[gt_idx])
+    p_aligned, _ = apply_transform(est_p[est_idx], est_q[est_idx], 1.0, r_ume, t_ume)
+    return p_aligned, gt_p[gt_idx], est_t[est_idx] - gt_t[0]
+
+
+def _clipping_label(
+    algo: str, p_aligned: np.ndarray, gt_matched: np.ndarray, gt_view: np.ndarray, z_limit_m: float,
+) -> str:
+    """GT 视图裁剪发散轨迹时，在图例公开越界事实及峰值偏移。"""
+    if len(p_aligned) == 0:
+        return algo
+    outside = np.any(p_aligned < gt_view.min(axis=0), axis=1) | np.any(p_aligned > gt_view.max(axis=0), axis=1)
+    outside |= np.abs(_signed_z_error(p_aligned[:, 2], gt_matched[:, 2])) > z_limit_m
+    if not np.any(outside):
+        return algo
+    peak_offset_m = float(np.max(np.linalg.norm(p_aligned - gt_matched, axis=1)))
+    return f"{algo} — diverged / clipped (peak offset {peak_offset_m:.1f} m)"
+
+
+def _save_dataset_plot(
+    dataset: str, gt_path: Path, algo_tums: dict[str, Path], out_dir: Path,
+    max_diff_s: float = 0.05,
+) -> str | None:
+    """为同一数据集绘制多算法 XY 与带符号 Z 误差叠加图。"""
     try:
         import matplotlib
 
@@ -34,17 +70,20 @@ def _save_dataset_plot(dataset: str, gt_path: Path, algo_tums: dict[str, Path], 
 
     fig, (ax_xy, ax_z) = plt.subplots(1, 2, figsize=(13, 5.5))
     ax_xy.plot(gt_p[:, 0], gt_p[:, 1], "k--", linewidth=1.6, label="GT", zorder=10)
-    ax_z.plot(gt_t - gt_t[0], gt_p[:, 2], "k--", linewidth=1.5, label="GT", zorder=10)
+    ax_z.plot(gt_t - gt_t[0], np.zeros(len(gt_t)), "k--", linewidth=1.5, label="GT e_z=0", zorder=10)
 
+    z_span = float(gt_p[:, 2].max() - gt_p[:, 2].min())
+    pad_z = max(0.5, 0.25 * z_span)
     for algo, tum_path in sorted(algo_tums.items()):
         est_t, est_p, est_q = load_tum_trajectory(tum_path)
-        est_idx, gt_idx = associate_trajectories(est_t, gt_t, max_diff_s=0.05)
-        if len(est_idx) < 3:
+        p_aligned, gt_matched, elapsed_s = _align_plot_trajectory(
+            est_t, est_p, est_q, gt_t, gt_p, max_diff_s=max_diff_s,
+        )
+        if len(p_aligned) < 3:
             continue
-        r_ume, t_ume = align_umeyama_se3(est_p[est_idx], gt_p[gt_idx])
-        p_aligned, _ = apply_transform(est_p[est_idx], est_q[est_idx], 1.0, r_ume, t_ume)
-        ax_xy.plot(p_aligned[:, 0], p_aligned[:, 1], linewidth=1.1, alpha=0.85, label=algo)
-        ax_z.plot(est_t[est_idx] - gt_t[0], p_aligned[:, 2], linewidth=1.1, alpha=0.85, label=algo)
+        label = _clipping_label(algo, p_aligned, gt_matched, gt_p, z_limit_m=pad_z)
+        ax_xy.plot(p_aligned[:, 0], p_aligned[:, 1], linewidth=1.1, alpha=0.85, label=label)
+        ax_z.plot(elapsed_s, _signed_z_error(p_aligned[:, 2], gt_matched[:, 2]), linewidth=1.1, alpha=0.85, label=label)
 
     ax_xy.set_title(f"{dataset} - XY Trajectory (Umeyama SE3)")
     ax_xy.set_xlabel("X (m)")
@@ -58,12 +97,11 @@ def _save_dataset_plot(dataset: str, gt_path: Path, algo_tums: dict[str, Path], 
     ax_xy.grid(True, alpha=0.3)
     ax_xy.legend(fontsize=8)
 
-    ax_z.set_title(f"{dataset} - Z Drift Profile")
+    ax_z.set_title(f"{dataset} - Z Drift Profile (signed error)")
     ax_z.set_xlabel("Time (s)")
-    ax_z.set_ylabel("Z (m)")
-    z_span = float(gt_p[:, 2].max() - gt_p[:, 2].min())
-    pad_z = max(0.5, 0.25 * z_span)
-    ax_z.set_ylim(float(gt_p[:, 2].min()) - pad_z, float(gt_p[:, 2].max()) + pad_z)
+    ax_z.set_ylabel("Z Error e_z (m)")
+    ax_z.axhline(0.0, color="k", linestyle="--", linewidth=1.5)
+    ax_z.set_ylim(-pad_z, pad_z)
     ax_z.grid(True, alpha=0.3)
     ax_z.legend(fontsize=8)
 
@@ -83,6 +121,8 @@ def _run_single(args: argparse.Namespace) -> int:
         max_diff_s=args.max_diff_s,
         init_window_s=args.init_window_s,
         eval_sim3=args.eval_sim3,
+        ate_rmse_diverged_m=args.ate_rmse_diverged_m,
+        trajectory_type=trajectory_type_for_algo(args.algo),
     )
     if args.meta_json and args.meta_json.is_file():
         meta = json.loads(args.meta_json.read_text(encoding="utf-8"))
@@ -129,12 +169,17 @@ def _run_batch(args: argparse.Namespace) -> int:
                     max_diff_s=args.max_diff_s,
                     init_window_s=args.init_window_s,
                     eval_sim3=eval_sim3,
+                    ate_rmse_diverged_m=args.ate_rmse_diverged_m,
+                    trajectory_type=trajectory_type_for_algo(algo),
                 )
                 algo_tums[algo] = tum_path
             else:
                 rec = {
                     "dataset": dataset,
                     "algo": algo,
+                    "trajectory_type": trajectory_type_for_algo(algo),
+                    "rpe_frame": "unknown",
+                    "orientation_metrics": {"aoe_rmse_deg": None, "tilt_rmse_deg": None, "yaw_rmse_deg": None, "rpe_rot_deg": None},
                     "status": meta.get("status", "missing_trajectory"),
                     "time_coverage_pct": 0.0,
                 }
@@ -144,12 +189,12 @@ def _run_batch(args: argparse.Namespace) -> int:
             (algo_dir / "eval.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
             records.append(rec)
 
-        _save_dataset_plot(dataset, gt_path, algo_tums, summary_dir)
+        _save_dataset_plot(dataset, gt_path, algo_tums, summary_dir, max_diff_s=args.max_diff_s)
 
     table_md, flat_rows = aggregate_benchmark_table(records)
     (summary_dir / "benchmark_table.md").write_text(table_md + "\n", encoding="utf-8")
     (summary_dir / "benchmark_summary.json").write_text(
-        json.dumps({"records": records, "rows": flat_rows}, indent=2, ensure_ascii=False),
+        json.dumps({"max_diff_s": args.max_diff_s, "ate_rmse_diverged_m": args.ate_rmse_diverged_m, "records": records, "rows": flat_rows}, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
     write_flat_csv(summary_dir / "benchmark_summary.csv", flat_rows)
@@ -168,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_single.add_argument("--dataset", required=True)
     p_single.add_argument("--algo", required=True)
     p_single.add_argument("--max-diff-s", type=float, default=0.05)
+    p_single.add_argument("--ate-rmse-diverged-m", type=float, default=10.0, help="超过此 ATE RMSE (m) 标记精度发散，默认 10 m")
     p_single.add_argument("--init-window-s", type=float, default=5.0)
     p_single.add_argument("--eval-sim3", action="store_true")
     p_single.add_argument("--meta-json", type=Path, default=None)
@@ -177,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--batch-dir", type=Path, required=True)
     p_batch.add_argument("--cache-dir", type=Path, default=None)
     p_batch.add_argument("--max-diff-s", type=float, default=0.05)
+    p_batch.add_argument("--ate-rmse-diverged-m", type=float, default=10.0, help="超过此 ATE RMSE (m) 标记精度发散，默认 10 m")
     p_batch.add_argument("--init-window-s", type=float, default=5.0)
     return parser
 

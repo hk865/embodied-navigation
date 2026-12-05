@@ -26,6 +26,19 @@ def _normalize_quats_xyzw(quats_xyzw: np.ndarray) -> np.ndarray:
     return out
 
 
+def gt_has_valid_orientation(gt_quats: np.ndarray, min_rotation_rad: float = 1e-3) -> bool:
+    """识别纯位置真值的恒等/近恒等四元数占位，而非把安装朝向当作动态姿态。"""
+    q = _normalize_quats_xyzw(gt_quats)
+    if len(q) == 0:
+        return False
+    rotations = quats_xyzw_to_matrices(q)
+    # 与首帧比较可容忍四元数 q/-q 符号跳变，也覆盖仅一帧的恒等占位真值。
+    relative = np.einsum("ji,njk->nik", rotations[0], rotations)
+    cos_angle = np.clip((np.trace(relative, axis1=1, axis2=2) - 1.0) * 0.5, -1.0, 1.0)
+    max_rotation_rad = float(np.max(np.arccos(cos_angle)))
+    return bool(max_rotation_rad >= float(min_rotation_rad))
+
+
 def quats_xyzw_to_matrices(quats_xyzw: np.ndarray) -> np.ndarray:
     """将 (N, 4) xyzw 四元数批量转为 (N, 3, 3) 旋转矩阵，复用 common.geometry 实现。"""
     q = _normalize_quats_xyzw(quats_xyzw)
@@ -296,15 +309,27 @@ def compute_path_length_m(positions: np.ndarray) -> float:
 
 
 def has_valid_orientations(quats_xyzw: np.ndarray, path_length_m: float) -> bool:
-    """判断真值轨迹是否包含有效动态姿态（排除 RTK/纯位置真值全零/单位四元数占位）。"""
-    if path_length_m < 2.0 or len(quats_xyzw) < 3:
-        return True
-    r_mats = quats_xyzw_to_matrices(quats_xyzw)
-    r0 = r_mats[0]
-    r_rel = np.einsum("ij,njk->nik", r0.T, r_mats)
-    cos_ang = np.clip((np.trace(r_rel, axis1=1, axis2=2) - 1.0) * 0.5, -1.0, 1.0)
-    max_ang_deg = float(np.degrees(np.max(np.arccos(cos_ang))))
-    return max_ang_deg >= 0.5
+    """兼容旧调用签名；姿态有效性与轨迹长度无关，占位检测统一委托可复用 helper。"""
+    return gt_has_valid_orientation(quats_xyzw)
+
+
+def trajectory_type_for_algo(algo: str) -> str:
+    """区分因果在线输出与使用未来帧的全局优化终轨；未知算法按因果在线保守处理。"""
+    if algo in {"glim_global", "v4_planar_ba_final", "b6_dynamic_3layer"}:
+        return "global_final"
+    return "causal_online"
+
+
+def accuracy_failure_reasons(rec: dict, ate_rmse_diverged_m: float = 10.0) -> list[str]:
+    """识别进程成功但精度严重失效的轨迹，并保留可审计的触发原因。"""
+    reasons: list[str] = []
+    ate_m = (rec.get("umeyama_se3") or {}).get("ate_3d_rmse_mm")
+    if ate_m is not None and math.isfinite(float(ate_m)) and float(ate_m) / 1000.0 > float(ate_rmse_diverged_m):
+        reasons.append(f"ate_rmse_m>{ate_rmse_diverged_m:g}m")
+    scale = (rec.get("sim3") or {}).get("scale")
+    if scale is not None and math.isfinite(float(scale)) and not 0.1 <= float(scale) <= 10.0:
+        reasons.append("sim3_scale_outside_[0.1,10]")
+    return reasons
 
 
 def compute_ate_metrics(
@@ -354,7 +379,7 @@ def compute_rpe_distance_metrics(
     distances_m: Sequence[float] = (1.0, 5.0, 10.0),
     scale: float = 1.0,
     has_gt_rot: bool = True,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | str | None]]:
     """按真值累计里程采样计算局部相对位姿误差（有 GT 姿态时用 SE(3)，纯位置 GT 时用对齐后相对平移）。"""
     p_est = np.asarray(est_p, dtype=np.float64) * float(scale)
     p_gt = np.asarray(gt_p, dtype=np.float64)
@@ -368,7 +393,7 @@ def compute_rpe_distance_metrics(
     seg = np.linalg.norm(np.diff(p_gt, axis=0), axis=1)
     cum = np.concatenate(([0.0], np.cumsum(seg)))
 
-    results: dict[str, dict[str, float]] = {}
+    results: dict[str, dict[str, float | str | None]] = {}
     for dist_m in distances_m:
         key = f"{float(dist_m):g}m"
         j_indices = np.searchsorted(cum, cum + float(dist_m), side="left")
@@ -487,6 +512,8 @@ def evaluate_tum_against_gt(
     init_window_s: float = 5.0,
     eval_sim3: bool = False,
     rpe_distances_m: Sequence[float] = (1.0, 5.0, 10.0),
+    ate_rmse_diverged_m: float = 10.0,
+    trajectory_type: str | None = None,
 ) -> dict:
     """对单条估计轨迹执行完整的同口径基准评测，返回 JSON 可序列化摘要。"""
     est_t, est_p, est_q = load_tum_trajectory(est_tum_path)
@@ -496,10 +523,14 @@ def evaluate_tum_against_gt(
     gt_path_m = compute_path_length_m(gt_p)
 
     est_idx, gt_idx = associate_trajectories(est_t, gt_t, max_diff_s=max_diff_s)
+    has_gt_rot = gt_has_valid_orientation(gt_q)
     if len(est_idx) < 3:
         return {
             "dataset": dataset,
             "algo": algo,
+            "trajectory_type": trajectory_type or trajectory_type_for_algo(algo),
+            "rpe_frame": "se3_body" if has_gt_rot else "world_pos_increment",
+            "orientation_metrics": {"aoe_rmse_deg": None, "tilt_rmse_deg": None, "yaw_rmse_deg": None, "rpe_rot_deg": None} if not has_gt_rot else {},
             "status": "insufficient_matches",
             "est_poses": int(len(est_t)),
             "gt_poses": int(len(gt_t)),
@@ -521,7 +552,7 @@ def evaluate_tum_against_gt(
     time_cov_pct = (matched_duration_s / gt_duration_s * 100.0) if gt_duration_s > 1e-6 else 0.0
     path_cov_pct = (matched_gt_path_m / gt_path_m * 100.0) if gt_path_m > 1e-6 else 0.0
 
-    has_gt_rot = has_valid_orientations(m_gt_q, matched_gt_path_m)
+    rpe_frame = "se3_body" if has_gt_rot else "world_pos_increment"
 
     r_ume, t_ume = align_umeyama_se3(m_est_p, m_gt_p)
     est_p_ume, est_q_ume = apply_transform(m_est_p, m_est_q, 1.0, r_ume, t_ume)
@@ -548,6 +579,11 @@ def evaluate_tum_against_gt(
         # 无姿态真值时使用 Umeyama 对齐后的世界系相对平移算 RPE
         rpe_se3 = compute_rpe_distance_metrics(est_p_ume, est_q_ume, m_gt_p, m_gt_q, distances_m=rpe_distances_m, scale=1.0, has_gt_rot=False)
 
+    for metrics in rpe_se3.values():
+        metrics["frame"] = rpe_frame
+        if not has_gt_rot:
+            metrics["rot_rmse_deg"] = None
+
     revisit_se3 = compute_revisit_consistency_mm(m_t, est_p_ume, m_gt_p)
 
     # 起点与终点闭合误差（使用未作局部弯折的相对位姿，直接取初始窗口对齐后末帧与首帧偏差对照真值变化）
@@ -558,8 +594,16 @@ def evaluate_tum_against_gt(
     out = {
         "dataset": dataset,
         "algo": algo,
+        "trajectory_type": trajectory_type or trajectory_type_for_algo(algo),
         "status": "ok",
         "has_gt_rot": has_gt_rot,
+        "rpe_frame": rpe_frame,
+        "orientation_metrics": ({
+            "aoe_rmse_deg": ate_ume.get("aoe_rmse_deg"),
+            "tilt_rmse_deg": ate_ume.get("tilt_rmse_deg"),
+            "yaw_rmse_deg": None,
+            "rpe_rot_deg": rpe_se3.get("1m", {}).get("rot_rmse_deg"),
+        }),
         "est_poses": int(len(est_t)),
         "gt_poses": int(len(gt_t)),
         "matched_poses": int(len(est_idx)),
@@ -598,12 +642,20 @@ def evaluate_tum_against_gt(
                 "rpe": compute_rpe_distance_metrics(est_p_sim3, est_q_sim3, m_gt_p, m_gt_q, distances_m=rpe_distances_m, scale=1.0, has_gt_rot=False),
                 "revisit": compute_revisit_consistency_mm(m_t, est_p_sim3, m_gt_p),
             }
+        for metrics in out["sim3"]["rpe"].values():
+            metrics["frame"] = rpe_frame
+            if not has_gt_rot:
+                metrics["rot_rmse_deg"] = None
+    failure_reasons = accuracy_failure_reasons(out, ate_rmse_diverged_m=ate_rmse_diverged_m)
+    if failure_reasons:
+        out["status"] = "diverged"
+        out["accuracy_failure_reasons"] = failure_reasons
     return out
 
 
 def _fmt_mm(value: float | None) -> str:
     if value is None or not math.isfinite(float(value)):
-        return "—"
+        return "N/A"
     return f"{float(value):.1f}"
 
 
@@ -623,11 +675,17 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
         wall_s = rec.get("runtime_wall_s")
         gt_dur = rec.get("gt_duration_s")
         rtf = (float(wall_s) / float(gt_dur)) if (wall_s and gt_dur and float(gt_dur) > 0) else None
-        if status != "ok":
+        if status != "ok" and not rec.get("umeyama_se3"):
             flat_rows.append(
                 {
                     "dataset": dataset,
                     "algo": algo,
+                    "trajectory_type": rec.get("trajectory_type", trajectory_type_for_algo(algo)),
+                    "rpe_frame": rec.get("rpe_frame", "se3_body"),
+                    "aoe_rmse_deg": None,
+                    "tilt_rmse_deg": None,
+                    "yaw_rmse_deg": None,
+                    "rpe_rot_deg": None,
                     "status": status,
                     "time_coverage_pct": rec.get("time_coverage_pct", 0.0),
                     "ate_ume_rmse_mm": None,
@@ -655,6 +713,12 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
             {
                 "dataset": dataset,
                 "algo": algo,
+                "trajectory_type": rec.get("trajectory_type", trajectory_type_for_algo(algo)),
+                "rpe_frame": rec.get("rpe_frame", "se3_body"),
+                "aoe_rmse_deg": ume.get("aoe_rmse_deg"),
+                "tilt_rmse_deg": ume.get("tilt_rmse_deg"),
+                "yaw_rmse_deg": (rec.get("orientation_metrics") or {}).get("yaw_rmse_deg"),
+                "rpe_rot_deg": rpe.get("1m", {}).get("rot_rmse_deg"),
                 "status": status,
                 "time_coverage_pct": rec.get("time_coverage_pct"),
                 "ate_ume_rmse_mm": ume.get("ate_3d_rmse_mm"),
@@ -675,15 +739,18 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
     flat_rows.sort(
         key=lambda r: (
             r["dataset"],
+            0 if r["trajectory_type"] == "causal_online" else 1,
             0 if r["status"] == "ok" and (r["time_coverage_pct"] or 0.0) >= 80.0 else 1,
             float(r["ate_ume_rmse_mm"]) if r["ate_ume_rmse_mm"] is not None else 1e12,
             r["algo"],
         )
     )
 
+    position_only = any(row["rpe_frame"] == "world_pos_increment" for row in flat_rows)
+    increment_label = "RPE / PosInc_1m / PosInc_5m (mm)"
     lines = [
-        "| 数据集 | 算法 | 状态 | 覆盖率 | Umeyama ATE (mm) | Z RMSE (mm) | Init-SE3 ATE (mm) | RPE-1m (mm) | RPE-5m (mm) | 重访一致性 RMSE/P95 (mm) | Sim3 ATE (mm / scale) | 耗时 RTF |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 数据集 | 算法 | 轨迹类型 | rpe_frame | 状态 | 覆盖率 | Umeyama ATE (mm) | Z RMSE (mm) | Init-SE3 ATE (mm) | " + increment_label + " | AOE / Tilt / Yaw / RPE-Rot (deg) | 重访一致性 RMSE/P95 (mm) | Sim3 ATE (mm / scale) | 耗时 RTF |",
+        "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in flat_rows:
         rev_str = "—"
@@ -693,12 +760,15 @@ def aggregate_benchmark_table(eval_records: Iterable[dict]) -> tuple[str, list[d
         if row["sim3_ate_rmse_mm"] is not None and math.isfinite(float(row["sim3_ate_rmse_mm"])):
             sim3_str = f"{_fmt_mm(row['sim3_ate_rmse_mm'])} ({float(row['sim3_scale']):.3f})"
         rtf_str = f"{float(row['rtf']):.2f}x" if row["rtf"] is not None else "—"
+        attitude_str = " / ".join(_fmt_mm(row[key]) for key in ("aoe_rmse_deg", "tilt_rmse_deg", "yaw_rmse_deg", "rpe_rot_deg"))
+        increment_str = f"{_fmt_mm(row['rpe_1m_rmse_mm'])} / {_fmt_mm(row['rpe_5m_rmse_mm'])}"
         lines.append(
-            f"| {row['dataset']} | {row['algo']} | {row['status']} | {_fmt_pct(row['time_coverage_pct'])} | "
+            f"| {row['dataset']} | {row['algo']} | {row['trajectory_type']} | {row['rpe_frame']} | {row['status']} | {_fmt_pct(row['time_coverage_pct'])} | "
             f"{_fmt_mm(row['ate_ume_rmse_mm'])} | {_fmt_mm(row['ate_ume_z_rmse_mm'])} | "
-            f"{_fmt_mm(row['ate_init_rmse_mm'])} | {_fmt_mm(row['rpe_1m_rmse_mm'])} | "
-            f"{_fmt_mm(row['rpe_5m_rmse_mm'])} | {rev_str} | {sim3_str} | {rtf_str} |"
+            f"{_fmt_mm(row['ate_init_rmse_mm'])} | {increment_str} | {attitude_str} | {rev_str} | {sim3_str} | {rtf_str} |"
         )
+    if position_only:
+        lines.append("\n注：rpe_frame=world_pos_increment 时，1m/5m 列为 PosInc_1m / PosInc_5m (world, no GT rot)，不是 SE(3) 机体 RPE；姿态指标为 N/A。")
     return "\n".join(lines), flat_rows
 
 
@@ -713,5 +783,7 @@ def write_flat_csv(path: Path, flat_rows: Sequence[dict]) -> Path:
     with out.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(flat_rows)
+        attitude_fields = {"aoe_rmse_deg", "tilt_rmse_deg", "yaw_rmse_deg", "rpe_rot_deg"}
+        for row in flat_rows:
+            writer.writerow({key: "N/A" if key in attitude_fields and value is None else value for key, value in row.items()})
     return out
