@@ -647,9 +647,9 @@ def _is_pre_ingest_all_skipped_episode(
             return False
         if "stop_called" not in sub or sub["stop_called"] is not False:
             return False
-        if "first_stop_attempted" in sub and sub["first_stop_attempted"] is not False:
+        if "first_stop_attempted" not in sub or sub["first_stop_attempted"] is not False:
             return False
-        if "first_stop_status" in sub and sub["first_stop_status"] != "not_attempted":
+        if "first_stop_status" not in sub or sub["first_stop_status"] != "not_attempted":
             return False
         if "termination_reason" in sub and sub["termination_reason"] is not None:
             term = sub["termination_reason"]

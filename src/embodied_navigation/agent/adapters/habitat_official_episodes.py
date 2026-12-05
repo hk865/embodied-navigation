@@ -1114,7 +1114,7 @@ def _count_invalid_gt_crashed_receipts(records: Sequence[Mapping[str, Any]]) -> 
     """统计崩溃 episode 回执中无有效真值的子任务数，仅用于保留 ``n_denominator`` 回执口径。"""
     total = 0
     for rec in records:
-        if str(rec.get("status") or "").lower() not in ("error", "crashed"):
+        if str(rec.get("status") or "").strip().lower() not in ("error", "crashed"):
             continue
         for sub in rec.get("subtasks") or ():
             if isinstance(sub, Mapping) and not bool(sub.get("valid_gt", True)):
@@ -1175,7 +1175,7 @@ def summarize_official_benchmark_records(
                         skip_err = validate_skipped_subtask_fields(
                             sub,
                             valid_gt=bool(sub.get("valid_gt", True)),
-                            require_all_keys=not allow_crashed_sub,
+                            require_all_keys=True,
                         )
                         if skip_err is not None:
                             raise ValueError(skip_err)
@@ -1219,7 +1219,22 @@ def summarize_official_benchmark_records(
                 inc_v = rec["incomplete_surround_frames"]
                 if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
                     raise ValueError("invalid incomplete_surround_frames")
-            norm_rec = {**rec, "status": norm_status} if norm_status else rec
+            # 结构校验通过后仅计算一次有效评分状态，确保视角违规整集同步退出完成计数、episode SR 与无效 GT 统计
+            norm_rec = {**rec, "status": norm_status} if norm_status else dict(rec)
+            run_cfg_rec = norm_rec.get("run_config")
+            rec_fmt = "persisted_receipt" if has_official_markers else "auto"
+            parity_err = detect_ingest_parity_violation(
+                norm_rec,
+                run_config=(run_cfg_rec if isinstance(run_cfg_rec, Mapping) else None),
+                record_format=rec_fmt,
+            )
+            eff_status = "crashed" if parity_err is not None else norm_status
+            if parity_err is not None:
+                norm_rec["status"] = "crashed"
+                norm_rec["error"] = parity_err
+                norm_rec["episode_all_subtasks_sr_0_25m"] = 0.0
+                norm_rec["episode_all_subtasks_sr_1_0m"] = 0.0
+                norm_rec["episode_headline_sr"] = 0.0
             ep_rows = _extract_parity_rows([norm_rec])
             if ep_rows:
                 build_dual_radius_summary(
@@ -1235,8 +1250,8 @@ def summarize_official_benchmark_records(
                 }
             )
             continue
-        valid_records.append(rec)
-        valid_statuses.append(norm_status)
+        valid_records.append(norm_rec)
+        valid_statuses.append(eff_status)
         parity_rows.extend(ep_rows)
 
     completed_ok = sum(1 for st in valid_statuses if st == "ok")
@@ -1595,7 +1610,25 @@ def _enrich_episode_record(
         out_rec["episode_all_subtasks_sr_0_25m"] = 0.0
         out_rec["episode_all_subtasks_sr_1_0m"] = 0.0
         out_rec["episode_headline_sr"] = 0.0
+        crashed_subs: list[dict[str, Any]] = []
         for idx, sub in enumerate(enriched_subs, start=1):
+            if str(sub.get("skipped_reason") or "").strip() and (
+                validate_skipped_subtask_fields(
+                    sub,
+                    valid_gt=bool(sub.get("valid_gt", True)),
+                    require_all_keys=True,
+                )
+                is not None
+            ):
+                # 跑途中缺失跳过四键而崩溃时改写为严格 3 键最小崩溃占位行，绝不写出半残跳过回执
+                crashed_subs.append(
+                    {
+                        "subtask_id": sub["subtask_id"],
+                        "valid_gt": bool(sub.get("valid_gt", True)),
+                        "termination_reason": violation_err,
+                    }
+                )
+                continue
             sub["termination_reason"] = violation_err
             sub["sr"] = 0.0
             sub["first_stop_sr"] = 0.0
@@ -1607,10 +1640,12 @@ def _enrich_episode_record(
             )["metrics"]
             sub["official_parity"] = crashed_parity
             sub["headline_metrics"] = crashed_parity[headline_column]
+            crashed_subs.append(sub)
+        out_rec["subtasks"] = crashed_subs
         out_rec["dual_radius_summary"] = build_dual_radius_summary(
             [
                 {**sub, "scene_id": ep.scene_id, "scene_status": "crashed", "force_crashed": True}
-                for sub in enriched_subs
+                for sub in crashed_subs
             ],
             scene_id=ep.scene_id,
         )

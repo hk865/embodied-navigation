@@ -332,16 +332,29 @@ def validate_official_subtask_spec_consistency(
 
     if is_minimal_crashed_placeholder:
         return None
+    nested_err = validate_parity_subtask_nested_types(row)
+    if nested_err is not None:
+        return nested_err
+    # 非最小占位跳过行（无论 ok 还是 crashed）均必须严格满足跳过四键校验
     skip_err = validate_skipped_subtask_fields(
         row,
         valid_gt=valid_gt_raw,
-        require_all_keys=not allow_crashed_fallback,
+        require_all_keys=True,
     )
     if skip_err is not None:
         return skip_err
     skipped = str(row.get("skipped_reason") or "").strip()
     if not skipped and not valid_gt_raw:
         return "missing_skipped_reason_for_invalid_gt"
+    if not skipped and not allow_crashed_fallback:
+        # 官方 ok 执行行即使无外部计划也必须具备独立结果与类型必需键，防止三键占位行冒充完成子任务
+        if not isinstance(row.get("stop_called"), bool):
+            return "missing_or_invalid_stop_called"
+        gt_str = row.get("goal_type")
+        if not isinstance(gt_str, str) or not gt_str.strip():
+            return "missing_or_invalid_goal_type"
+        if not isinstance(row.get("official_parity"), Mapping) or not isinstance(row.get("headline_metrics"), Mapping):
+            return "missing_or_invalid_parity_maps"
     return None
 
 
@@ -967,6 +980,14 @@ def replay_run_directory(
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)
+                elif is_raw_runner_report and "executor_mode" in rep and str(sub.get("skipped_reason") or "").strip():
+                    skip_err = validate_skipped_subtask_fields(
+                        sub,
+                        valid_gt=bool(sub.get("valid_gt", True)),
+                        require_all_keys=True,
+                    )
+                    if skip_err is not None:
+                        raise ValueError(skip_err)
             if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
                 if any(
                     v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)

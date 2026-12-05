@@ -113,6 +113,13 @@ class TreeGraphRetriever:
         self._skeleton_attachment_history: dict[
             str, list[tuple[tuple[Any, ...] | None, list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]]
         ] = {}
+        # 完整显式骨架快照台账（含空快照与重复签名）：按 (snap_ts, snap_rev) 保存，乱序到达时重编受影响骨架边与实例交集区间
+        self._skeleton_snapshots: dict[
+            tuple[int, int],
+            tuple[dict[str, tuple[Any, set[str], tuple[Any, ...], int, int]], dict[str, int]],
+        ] = {}
+        self._compiled_skel_graph_eids: dict[str, set[str]] = {}
+        self._compiled_skel_tree_links: dict[str, set[tuple[str, str, str]]] = {}
         self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
         self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
 
@@ -734,6 +741,22 @@ class TreeGraphRetriever:
                 required_revision=rev, parent_ids=(self._obs_seg_id[anchor],),
                 submap_id=obj.submap_id, observation_id=anchor)
 
+        # 显式骨架快照若自身时间或修订超出本次查询前缀，跳过写入，绝不用查询上界篡改快照真实发布修订
+        if skeleton_published_ns is not None:
+            explicit_snap_ts = int(skeleton_published_ns)
+            explicit_snap_rev: int | None = (
+                int(skeleton_pose_revision) if skeleton_pose_revision is not None else None
+            )
+            if (as_of_ns is not None and explicit_snap_ts > int(as_of_ns)) or (
+                explicit_snap_rev is not None
+                and pose_revision is not None
+                and explicit_snap_rev > int(pose_revision)
+            ):
+                return
+            if explicit_snap_rev is None and not hybrid_store.skeleton_edges:
+                if pose_revision is not None and int(hybrid_store.pose_revision) > int(pose_revision):
+                    return
+
         # 先对比当前骨架边完整端点/来源签名，撤销已失效或换端点的旧图边、网关边以及树上观测/实例次级父归属
         desired_skel: dict[str, tuple[Any, set[str], tuple[Any, ...], int, int]] = {}
         for edge in hybrid_store.skeleton_edges:
@@ -756,54 +779,37 @@ class TreeGraphRetriever:
             sig = skeleton_edge_version_sig(edge)
             desired_skel[str(edge.edge_id)] = (edge, source_ids, sig, ts, rev)
 
-        revoke_ns = int(
-            skeleton_published_ns
-            if skeleton_published_ns is not None
-            else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
-        )
-        upper_r = int(pose_revision) if pose_revision is not None else None
-        # 骨架前缀版本必须同时受 skeleton_pose_revision 与 pose_revision 上界约束
-        if skeleton_pose_revision is not None and upper_r is not None:
-            eff_skel_upper_rev: int | None = min(int(skeleton_pose_revision), upper_r)
-        elif skeleton_pose_revision is not None:
-            eff_skel_upper_rev = int(skeleton_pose_revision)
-        else:
-            eff_skel_upper_rev = upper_r
-
-        def _select_visible_skeleton_att(
-            hist_vers: Sequence[tuple[Any, ...]],
-            *,
-            max_ts: int,
-            max_rev: int | None,
-        ) -> tuple[Any, ...] | None:
-            visible = [
-                v
-                for v in hist_vers
-                if int(v[3]) <= int(max_ts) and (max_rev is None or int(v[4]) <= int(max_rev))
-            ]
-            if not visible:
-                return None
-            # 按目标前缀时钟选取当时最新可见版本（按 (pose_revision, ts_ns, 写入序号) 选优，防低修订墓碑遮蔽高修订版本）
-            return max(
-                enumerate(visible),
-                key=lambda iv: (int(iv[1][4]), int(iv[1][3]), iv[0]),
-            )[1]
-
-        def _recompute_active_skeleton_att(edge_key: str) -> None:
-            hist_vers = self._skeleton_attachment_history.get(edge_key, ())
-            top_att = (
-                max(
-                    enumerate(hist_vers),
-                    key=lambda iv: (int(iv[1][4]), int(iv[1][3]), iv[0]),
-                )[1]
-                if hist_vers
-                else None
-            )
-            if top_att is None or top_att[0] is None:
-                self._active_skeleton_attachments.pop(edge_key, None)
+        if skeleton_published_ns is not None:
+            snap_ts = int(skeleton_published_ns)
+            if skeleton_pose_revision is not None:
+                snap_rev = int(skeleton_pose_revision)
+            elif desired_skel:
+                snap_rev = max(int(v[4]) for v in desired_skel.values())
             else:
-                self._active_skeleton_attachments[edge_key] = top_att
+                snap_rev = int(hybrid_store.pose_revision)
+            if pose_revision is not None and snap_rev > int(pose_revision):
+                return
+            valid_until_map = {
+                str(k): int(v) for k, v in (skeleton_valid_until_ns or {}).items()
+            }
+            self._skeleton_snapshots[(snap_ts, snap_rev)] = (desired_skel, valid_until_map)
+            affected_keys = sorted(
+                set(self._compiled_skel_graph_eids.keys())
+                | set(self._compiled_skel_tree_links.keys())
+                | {k for snap_edges, _vu in self._skeleton_snapshots.values() for k in snap_edges.keys()}
+            )
+            for edge_key in affected_keys:
+                self._recompile_skeleton_edge_from_snapshots(
+                    edge_key=edge_key,
+                    obs_by_id=obs_by_id,
+                    geometries=geometries,
+                    as_of_ns=as_of_ns,
+                    pose_revision=pose_revision,
+                )
+            return
 
+        revoke_ns = int(as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
+        upper_r = int(pose_revision) if pose_revision is not None else None
         fallback_revoke_rev = int(
             pose_revision
             if pose_revision is not None
@@ -811,59 +817,16 @@ class TreeGraphRetriever:
         )
         just_revoked_info: dict[str, tuple[int, int]] = {}
         for old_eid in list(self._skeleton_attachment_history.keys()):
-            hist_vers = self._skeleton_attachment_history.get(old_eid, ())
             cur_item = desired_skel.get(old_eid)
-            if skeleton_published_ns is not None:
-                vis_ver = _select_visible_skeleton_att(
-                    hist_vers,
-                    max_ts=revoke_ns,
-                    max_rev=eff_skel_upper_rev,
-                )
-                if vis_ver is None:
-                    continue
-            else:
-                active_att = self._active_skeleton_attachments.get(old_eid)
-                if active_att is None:
-                    continue
-                vis_ver = active_att
-            old_sig, old_g_eids, old_tree_links, old_ts, old_rev, old_submaps = vis_ver
+            active_att = self._active_skeleton_attachments.get(old_eid)
+            if active_att is None:
+                continue
+            old_sig, old_g_eids, old_tree_links, _old_ts, _old_rev, _old_submaps = active_att
             if old_sig is None:
                 continue
             if cur_item is not None and cur_item[2] == old_sig:
                 continue
-            if skeleton_pose_revision is not None:
-                edge_revoke_rev = eff_skel_upper_rev if eff_skel_upper_rev is not None else int(skeleton_pose_revision)
-            elif skeleton_published_ns is not None:
-                # 逐边仅汇总该可见版本（及其替换项）依赖子图在 <= revoke_ns 下已发布的修订，绝不让无关未来边 C@(80,3) 抬高撤销修订
-                dep_submaps = set(old_submaps)
-                if cur_item is not None:
-                    dep_submaps.update(
-                        obs_by_id[oid]["submap_id"]
-                        for oid in cur_item[1]
-                        if oid in obs_by_id
-                    )
-                edge_hist_rev = max(
-                    (
-                        int(r)
-                        for sid in dep_submaps
-                        for r, (pns, _t) in self.graph._submap_pose_history.get(sid, {}).items()
-                        if int(pns) <= revoke_ns and (upper_r is None or int(r) <= upper_r)
-                    ),
-                    default=0,
-                )
-                edge_base_rev = (
-                    int(old_rev)
-                    if int(old_ts) <= revoke_ns and (upper_r is None or int(old_rev) <= upper_r)
-                    else 0
-                )
-                cur_base_rev = (
-                    int(cur_item[4])
-                    if (cur_item is not None and int(cur_item[3]) <= revoke_ns and (upper_r is None or int(cur_item[4]) <= upper_r))
-                    else 0
-                )
-                edge_revoke_rev = max(edge_hist_rev, edge_base_rev, cur_base_rev)
-            else:
-                edge_revoke_rev = fallback_revoke_rev
+            edge_revoke_rev = fallback_revoke_rev
             for parent_rid, child_nid, link_source_id in old_tree_links:
                 self.tree.mark_link_stale(
                     parent_id=parent_rid,
@@ -888,54 +851,44 @@ class TreeGraphRetriever:
                     if full_eid in self.graph._edge_history:
                         self.graph._edge_history[full_eid][(revoke_ns, edge_revoke_rev)] = None
                         self.graph._refresh_latest_edge(full_eid)
+            self._active_skeleton_attachments.pop(old_eid, None)
             self._skeleton_attachment_history[old_eid].append(
                 (None, [], [], revoke_ns, edge_revoke_rev, ())
             )
-            _recompute_active_skeleton_att(old_eid)
             just_revoked_info[old_eid] = (revoke_ns, edge_revoke_rev)
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
             existing_att = self._active_skeleton_attachments.get(edge_key)
-            if existing_att is not None:
-                # 显式时间轴下严格按 (ts, eff_skel_upper_rev) 查找可见历史版本；缺失时不得回退到未来/高修订 active 记录
-                if skeleton_published_ns is not None:
-                    latest_at_ts = _select_visible_skeleton_att(
-                        self._skeleton_attachment_history.get(edge_key, ()),
-                        max_ts=int(ts),
-                        max_rev=eff_skel_upper_rev,
+            if existing_att is not None and existing_att[0] == sig:
+                if edge.relation in ("doorway_pass", "stair_link"):
+                    _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = existing_att
+                    anchor = edge.anchor_observation_id
+                    end = edge.end_anchor_observation_id or anchor
+                    kind = "room" if edge.relation == "doorway_pass" else "floor"
+                    ep_rids: list[str] = []
+                    for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
+                        ep_submap_id = obs_by_id[oid]["submap_id"]
+                        meta = obs_by_id[oid].get("metadata") or {}
+                        _, room_id = self._region_ids(meta, ep_submap_id, str(name))
+                        rid = room_id if kind == "room" else (
+                            str(name) if str(name).startswith("floor:") else f"floor:{name}"
+                        )
+                        ep_rids.append(rid)
+                    edge_until_ns = (
+                        int(skeleton_valid_until_ns[edge_key])
+                        if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
+                        else None
                     )
-                else:
-                    latest_at_ts = existing_att
-                if latest_at_ts is not None and latest_at_ts[0] == sig:
-                    if edge.relation in ("doorway_pass", "stair_link"):
-                        _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = latest_at_ts
-                        anchor = edge.anchor_observation_id
-                        end = edge.end_anchor_observation_id or anchor
-                        kind = "room" if edge.relation == "doorway_pass" else "floor"
-                        ep_rids: list[str] = []
-                        for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
-                            ep_submap_id = obs_by_id[oid]["submap_id"]
-                            meta = obs_by_id[oid].get("metadata") or {}
-                            _, room_id = self._region_ids(meta, ep_submap_id, str(name))
-                            rid = room_id if kind == "room" else (
-                                str(name) if str(name).startswith("floor:") else f"floor:{name}"
-                            )
-                            ep_rids.append(rid)
-                        edge_until_ns = (
-                            int(skeleton_valid_until_ns[edge_key])
-                            if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
-                            else None
-                        )
-                        self._reconcile_skeleton_secondary_instances(
-                            edge_id=str(edge.edge_id),
-                            source_ids=source_ids,
-                            endpoints=ep_rids,
-                            write_ts=edge_ts,
-                            write_rev=edge_rev,
-                            tree_links=cur_tree_links,
-                            max_instance_learned_ns=edge_until_ns,
-                        )
-                    continue
+                    self._reconcile_skeleton_secondary_instances(
+                        edge_id=str(edge.edge_id),
+                        source_ids=source_ids,
+                        endpoints=ep_rids,
+                        write_ts=edge_ts,
+                        write_rev=edge_rev,
+                        tree_links=cur_tree_links,
+                        max_instance_learned_ns=edge_until_ns,
+                    )
+                continue
             skel_eid = f"topo_skel:{edge.edge_id}"
             if edge_key in just_revoked_info:
                 prior_ts, prior_rev = just_revoked_info[edge_key]
@@ -943,19 +896,17 @@ class TreeGraphRetriever:
                 write_rev = max(rev, prior_rev)
             elif skel_eid in self.graph._edge_history or skel_eid in self.graph._revocations:
                 edge_limit_ts = max(ts, revoke_ns)
-                rev_limit = eff_skel_upper_rev if skeleton_published_ns is not None else upper_r
                 prior_keys = [
                     k
                     for k in (
                         *self.graph._edge_history.get(skel_eid, {}).keys(),
                         *self.graph._revocations.get(skel_eid, ()),
                     )
-                    if k[0] <= edge_limit_ts and (rev_limit is None or k[1] <= rev_limit)
+                    if k[0] <= edge_limit_ts and (upper_r is None or k[1] <= upper_r)
                 ]
                 if prior_keys:
-                    prior_ts = max(int(k[0]) for k in prior_keys)
                     prior_rev = max(int(k[1]) for k in prior_keys)
-                    write_ts = max(ts, prior_ts if skeleton_published_ns is not None else revoke_ns)
+                    write_ts = max(ts, revoke_ns)
                     write_rev = max(rev, prior_rev)
                 else:
                     write_ts = ts
@@ -963,129 +914,334 @@ class TreeGraphRetriever:
             else:
                 write_ts = ts
                 write_rev = rev
-            anchor = edge.anchor_observation_id
-            end = edge.end_anchor_observation_id or anchor
-            relation = edge.relation
-            topo_edge_meta = (
-                {"relation": relation, "geom_sig": sig[3:]}
-                if relation in ("doorway_pass", "stair_link")
-                else {"relation": relation}
-            )
             edge_until_ns = (
                 int(skeleton_valid_until_ns[edge_key])
                 if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
                 else None
             )
-            g_eids: list[str] = []
-            tree_links: list[tuple[str, str, str]] = []
-            if relation in ("doorway_pass", "stair_link"):
-                kind = "room" if relation == "doorway_pass" else "floor"
-                endpoints = []
-                for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
-                    ep_submap_id = obs_by_id[oid]["submap_id"]
-                    meta = obs_by_id[oid].get("metadata") or {}
-                    _, room_id = self._region_ids(meta, ep_submap_id, str(name))
-                    rid = room_id if kind == "room" else (
-                        str(name) if str(name).startswith("floor:") else f"floor:{name}")
-                    self.graph.upsert_node(GraphNode(rid, "region", str(name), ep_submap_id,
-                                                     oid, created_ns=write_ts, pose_revision=write_rev))
-                    self.tree.add_node(node_id=rid, level=kind, label=str(name), created_ns=write_ts,
-                                       required_revision=write_rev)
-                    endpoints.append(rid)
-                for oid in sorted(source_ids):
-                    obs_nid = f"obs:{oid}"
-                    for rid in endpoints:
-                        self.tree.link_parent(child_id=obs_nid, parent_id=rid,
-                            created_ns=write_ts, required_revision=write_rev, source_id=edge.edge_id, weight=0.5)
-                        tree_links.append((rid, obs_nid, str(edge.edge_id)))
-                        gw_eid = f"gateway:{edge.edge_id}:{oid}:{rid}"
-                        self.graph.add_edge(GraphEdge(
+            att_record = self._emit_skeleton_edge_version(
+                edge=edge,
+                source_ids=source_ids,
+                sig=sig,
+                write_ts=write_ts,
+                write_rev=write_rev,
+                obs_by_id=obs_by_id,
+                geometries=geometries,
+                as_of_ns=as_of_ns,
+                pose_revision=pose_revision,
+                max_instance_learned_ns=edge_until_ns,
+                revision_ordered=False,
+            )
+            if att_record is not None:
+                self._skeleton_attachment_history.setdefault(edge_key, []).append(att_record)
+                self._active_skeleton_attachments[edge_key] = att_record
+
+    def _clear_compiled_skeleton_edge(self, edge_key: str) -> None:
+        """清除指定骨架边此前由快照编译器写入的图边、树父链接与实例二级挂载，供乱序重编。"""
+        for geid in self._compiled_skel_graph_eids.pop(edge_key, ()):
+            self.graph.remove_edge(geid)
+        for parent_rid, child_nid, link_source_id in self._compiled_skel_tree_links.pop(edge_key, ()):
+            by_src = self.tree._links.get((parent_rid, child_nid))
+            if by_src is not None:
+                by_src.pop(link_source_id, None)
+                self.tree._revision_ordered_links.discard((parent_rid, child_nid, link_source_id))
+                if not by_src:
+                    self.tree._links.pop((parent_rid, child_nid), None)
+                    self.tree._edge_created_ns.pop((parent_rid, child_nid), None)
+                    c_node = self.tree._nodes.get(child_nid)
+                    p_node = self.tree._nodes.get(parent_rid)
+                    if c_node is not None:
+                        c_node.parent_ids.discard(parent_rid)
+                    if p_node is not None:
+                        p_node.child_ids.discard(child_nid)
+            if "::" in link_source_id:
+                raw_lid = link_source_id.split("::", 1)[1]
+                rem = [
+                    row
+                    for row in self._inst_skeleton_links.get(raw_lid, ())
+                    if row != (parent_rid, child_nid, link_source_id)
+                ]
+                if rem:
+                    self._inst_skeleton_links[raw_lid] = rem
+                else:
+                    self._inst_skeleton_links.pop(raw_lid, None)
+
+    def _emit_skeleton_edge_version(
+        self,
+        *,
+        edge: Any,
+        source_ids: set[str],
+        sig: tuple[Any, ...],
+        write_ts: int,
+        write_rev: int,
+        obs_by_id: Mapping[str, Any],
+        geometries: dict[str, tuple[str, int, int]],
+        as_of_ns: int | None,
+        pose_revision: int | None,
+        max_instance_learned_ns: int | None,
+        revision_ordered: bool,
+    ) -> tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]] | None:
+        """向图与树写入单个骨架边版本（含主边、双向网关及实例交集区间内的二级父链接）。"""
+        skel_eid = f"topo_skel:{edge.edge_id}"
+        anchor = edge.anchor_observation_id
+        end = edge.end_anchor_observation_id or anchor
+        relation = edge.relation
+        topo_edge_meta = (
+            {"relation": relation, "geom_sig": sig[3:]}
+            if relation in ("doorway_pass", "stair_link")
+            else {"relation": relation}
+        )
+        g_eids: list[str] = []
+        tree_links: list[tuple[str, str, str]] = []
+        if relation in ("doorway_pass", "stair_link"):
+            kind = "room" if relation == "doorway_pass" else "floor"
+            endpoints = []
+            for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
+                obs_rec = obs_by_id.get(oid) or self._obs_by_id[oid]
+                ep_submap_id = obs_rec["submap_id"]
+                meta = obs_rec.get("metadata") or {}
+                _, room_id = self._region_ids(meta, ep_submap_id, str(name))
+                rid = room_id if kind == "room" else (
+                    str(name) if str(name).startswith("floor:") else f"floor:{name}"
+                )
+                self.graph.upsert_node(GraphNode(rid, "region", str(name), ep_submap_id,
+                                                 oid, created_ns=write_ts, pose_revision=write_rev))
+                self.tree.add_node(node_id=rid, level=kind, label=str(name), created_ns=write_ts,
+                                   required_revision=write_rev)
+                endpoints.append(rid)
+            for oid in sorted(source_ids):
+                obs_nid = f"obs:{oid}"
+                for rid in endpoints:
+                    self.tree.link_parent(
+                        child_id=obs_nid,
+                        parent_id=rid,
+                        created_ns=write_ts,
+                        required_revision=write_rev,
+                        source_id=edge.edge_id,
+                        weight=0.5,
+                        revision_ordered=revision_ordered,
+                    )
+                    tree_links.append((rid, obs_nid, str(edge.edge_id)))
+                    gw_eid = f"gateway:{edge.edge_id}:{oid}:{rid}"
+                    self.graph.add_edge(
+                        GraphEdge(
                             gw_eid, obs_nid, rid,
                             EDGE_TOPO_ADJACENCY, 0.5, learned_ns=write_ts, pose_revision=write_rev,
-                            metadata=dict(topo_edge_meta)))
-                        g_eids.append(gw_eid)
-                self._reconcile_skeleton_secondary_instances(
-                    edge_id=str(edge.edge_id),
-                    source_ids=source_ids,
-                    endpoints=endpoints,
-                    write_ts=write_ts,
-                    write_rev=write_rev,
-                    tree_links=tree_links,
-                    max_instance_learned_ns=edge_until_ns,
-                )
-                src, dst = endpoints
-            else:
-                child = geometries.get(edge.child_id)
-                parent = geometries.get(edge.parent_id)
-                if relation != "anchored_to":
-                    for raw_id in (edge.parent_id, edge.child_id):
-                        nid = f"inst:{raw_id}"
-                        if raw_id not in geometries and nid in self._ledger_instance_nids:
-                            snap = self.graph._nodes.get(nid)
-                            snap = snap.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision) if snap else None
-                            if snap is not None:
-                                geometries[raw_id] = (nid, snap.ts_ns, snap.pose_revision)
-                    parent, child = geometries.get(edge.parent_id), geometries.get(edge.child_id)
-                if relation == "anchored_to" and edge.parent_id in obs_by_id:
-                    parent = (f"obs:{edge.parent_id}", obs_by_id[edge.parent_id]["timestamp_ns"], 0)
-                if parent is None or child is None:
-                    continue
-                src, dst = parent[0], child[0]
-                write_ts = max(write_ts, parent[1], child[1])
-                write_rev = max(write_rev, parent[2], child[2])
-            self.graph.add_edge(GraphEdge(
+                            metadata=dict(topo_edge_meta),
+                        ),
+                        bidirectional=True,
+                        revision_ordered=revision_ordered,
+                    )
+                    g_eids.append(gw_eid)
+            self._reconcile_skeleton_secondary_instances(
+                edge_id=str(edge.edge_id),
+                source_ids=source_ids,
+                endpoints=endpoints,
+                write_ts=write_ts,
+                write_rev=write_rev,
+                tree_links=tree_links,
+                max_instance_learned_ns=max_instance_learned_ns,
+                revision_ordered=revision_ordered,
+            )
+            src, dst = endpoints
+        else:
+            child = geometries.get(edge.child_id)
+            parent = geometries.get(edge.parent_id)
+            if relation != "anchored_to":
+                for raw_id in (edge.parent_id, edge.child_id):
+                    nid = f"inst:{raw_id}"
+                    if raw_id not in geometries and nid in self._ledger_instance_nids:
+                        snap = self.graph._nodes.get(nid)
+                        snap = snap.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision) if snap else None
+                        if snap is not None:
+                            geometries[raw_id] = (nid, snap.ts_ns, snap.pose_revision)
+                parent, child = geometries.get(edge.parent_id), geometries.get(edge.child_id)
+            if relation == "anchored_to" and edge.parent_id in obs_by_id:
+                parent = (f"obs:{edge.parent_id}", obs_by_id[edge.parent_id]["timestamp_ns"], 0)
+            if parent is None or child is None:
+                return None
+            src, dst = parent[0], child[0]
+            write_ts = max(write_ts, parent[1], child[1])
+            write_rev = max(write_rev, parent[2], child[2])
+        self.graph.add_edge(
+            GraphEdge(
                 skel_eid, src, dst, EDGE_TOPO_ADJACENCY, 0.85,
                 learned_ns=write_ts, pose_revision=write_rev, metadata=dict(topo_edge_meta),
-                distance_gated=relation not in ("doorway_pass", "stair_link")),
-                bidirectional=True)
-            g_eids.append(skel_eid)
-            edge_submaps = tuple(sorted({obs_by_id[oid]["submap_id"] for oid in source_ids if oid in obs_by_id}))
-            att_record = (
-                sig,
-                g_eids,
-                tree_links,
-                write_ts,
-                write_rev,
-                edge_submaps,
+                distance_gated=relation not in ("doorway_pass", "stair_link"),
+            ),
+            bidirectional=True,
+            revision_ordered=revision_ordered,
+        )
+        g_eids.append(skel_eid)
+        edge_submaps = tuple(
+            sorted(
+                {
+                    (obs_by_id.get(oid) or self._obs_by_id[oid])["submap_id"]
+                    for oid in source_ids
+                    if oid in obs_by_id or oid in self._obs_by_id
+                }
             )
-            prior_vers = list(self._skeleton_attachment_history.get(edge_key, ()))
-            # 乱序补发旧版本时，必须在已知的同修订与更高修订最近后继版本时刻关闭旧版本独有的网关与树父链接
-            same_rev_later = [
-                (idx, v)
-                for idx, v in enumerate(prior_vers)
-                if int(v[4]) == int(write_rev) and int(v[3]) > int(write_ts)
-            ]
-            higher_rev_later = [
-                (idx, v)
-                for idx, v in enumerate(prior_vers)
-                if int(v[4]) > int(write_rev)
-            ]
-            succ_vers: list[tuple[Any, ...]] = []
-            if same_rev_later:
-                succ_vers.append(
-                    min(same_rev_later, key=lambda iv: (int(iv[1][3]), -iv[0]))[1]
+        )
+        return (sig, g_eids, tree_links, write_ts, write_rev, edge_submaps)
+
+    def _recompile_skeleton_edge_from_snapshots(
+        self,
+        *,
+        edge_key: str,
+        obs_by_id: Mapping[str, Any],
+        geometries: dict[str, tuple[str, int, int]],
+        as_of_ns: int | None,
+        pose_revision: int | None,
+    ) -> None:
+        """按规范 (pose_revision, snap_ts) 时间线重编单条骨架边，使乱序到达与正序写入结果完全一致。"""
+        self._clear_compiled_skeleton_edge(edge_key)
+        self._skeleton_attachment_history.pop(edge_key, None)
+        self._active_skeleton_attachments.pop(edge_key, None)
+        timeline = sorted(self._skeleton_snapshots.keys(), key=lambda k: (k[1], k[0]))
+        if not timeline:
+            return
+        emitted_by_idx: dict[int, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]] = {}
+        compiled_geids: set[str] = set()
+        compiled_tlinks: set[tuple[str, str, str]] = set()
+        hist_entries: list[tuple[tuple[Any, ...] | None, list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]] = []
+        last_in_rev: dict[int, tuple[tuple[Any, ...] | None, int | None, int | None]] = {}
+
+        # 第一遍：按各版本自身同修订有效期与实例已知交集写入正支持；同修订连续无中断相同签名沿用最早来源凭证
+        for idx, snap_key in enumerate(timeline):
+            s_ts, s_rev = snap_key
+            snap_edges, vu_map = self._skeleton_snapshots[snap_key]
+            item = snap_edges.get(edge_key)
+            if item is None:
+                hist_entries.append((None, [], [], s_ts, s_rev, ()))
+                last_in_rev[s_rev] = (None, None, None)
+                continue
+            edge, source_ids, sig, _e_ts, _e_rev = item
+            next_same_ts: int | None = None
+            for n_ts, n_rev in timeline[idx + 1:]:
+                if n_rev == s_rev:
+                    n_item = self._skeleton_snapshots[(n_ts, n_rev)][0].get(edge_key)
+                    if n_item is None or n_item[2] != sig:
+                        next_same_ts = n_ts
+                        break
+            ext_vu = vu_map.get(edge_key)
+            if next_same_ts is not None and ext_vu is not None:
+                eff_vu: int | None = min(next_same_ts, ext_vu)
+            elif next_same_ts is not None:
+                eff_vu = next_same_ts
+            else:
+                eff_vu = ext_vu
+
+            prev_att, prev_idx, prev_ext_vu = last_in_rev.get(s_rev, (None, None, None))
+            if prev_att is not None and prev_att[0] == sig and prev_ext_vu == ext_vu and prev_idx is not None:
+                if edge.relation in ("doorway_pass", "stair_link"):
+                    ep_rids: list[str] = []
+                    anchor = edge.anchor_observation_id
+                    end = edge.end_anchor_observation_id or anchor
+                    kind = "room" if edge.relation == "doorway_pass" else "floor"
+                    for name, oid in ((edge.parent_id, anchor), (edge.child_id, end)):
+                        obs_rec = obs_by_id.get(oid) or self._obs_by_id[oid]
+                        ep_submap_id = obs_rec["submap_id"]
+                        meta = obs_rec.get("metadata") or {}
+                        _, room_id = self._region_ids(meta, ep_submap_id, str(name))
+                        rid = room_id if kind == "room" else (
+                            str(name) if str(name).startswith("floor:") else f"floor:{name}"
+                        )
+                        ep_rids.append(rid)
+                    self._reconcile_skeleton_secondary_instances(
+                        edge_id=str(edge.edge_id),
+                        source_ids=source_ids,
+                        endpoints=ep_rids,
+                        write_ts=prev_att[3],
+                        write_rev=prev_att[4],
+                        tree_links=prev_att[2],
+                        max_instance_learned_ns=eff_vu,
+                        revision_ordered=True,
+                    )
+                    compiled_tlinks.update(prev_att[2])
+                emitted_by_idx[idx] = prev_att
+                hist_entries.append(prev_att)
+                continue
+
+            att = self._emit_skeleton_edge_version(
+                edge=edge,
+                source_ids=source_ids,
+                sig=sig,
+                write_ts=s_ts,
+                write_rev=s_rev,
+                obs_by_id=obs_by_id,
+                geometries=geometries,
+                as_of_ns=as_of_ns,
+                pose_revision=pose_revision,
+                max_instance_learned_ns=eff_vu,
+                revision_ordered=True,
+            )
+            if att is None:
+                hist_entries.append((None, [], [], s_ts, s_rev, ()))
+                last_in_rev[s_rev] = (None, None, None)
+                continue
+            emitted_by_idx[idx] = att
+            compiled_geids.update(att[1])
+            compiled_tlinks.update(att[2])
+            hist_entries.append(att)
+            last_in_rev[s_rev] = (att, idx, ext_vu)
+
+        # 第二遍：关闭在同修订后继或每个更高修订最早快照中被替换/删除的边、独有网关与树父链接
+        for idx, att in emitted_by_idx.items():
+            s_ts, s_rev = timeline[idx]
+            sig, g_eids, tree_links, _w_ts, _w_rev, _submaps = att
+            close_targets: list[tuple[int, int, set[str], set[tuple[str, str, str]]]] = []
+            for j in range(idx + 1, len(timeline)):
+                n_ts, n_rev = timeline[j]
+                if n_rev != s_rev:
+                    continue
+                n_att = emitted_by_idx.get(j)
+                if n_att is None or n_att[0] != sig:
+                    close_targets.append(
+                        (
+                            n_ts,
+                            n_rev,
+                            set(n_att[1]) if n_att is not None else set(),
+                            set(n_att[2]) if n_att is not None else set(),
+                        )
+                    )
+                    break
+            seen_higher_revs: set[int] = set()
+            for j in range(idx + 1, len(timeline)):
+                n_ts, n_rev = timeline[j]
+                if n_rev <= s_rev or n_rev in seen_higher_revs:
+                    continue
+                seen_higher_revs.add(n_rev)
+                n_att = emitted_by_idx.get(j)
+                close_targets.append(
+                    (
+                        n_ts,
+                        n_rev,
+                        set(n_att[1]) if n_att is not None else set(),
+                        set(n_att[2]) if n_att is not None else set(),
+                    )
                 )
-            if higher_rev_later:
-                succ_vers.append(
-                    min(higher_rev_later, key=lambda iv: (int(iv[1][4]), int(iv[1][3]), -iv[0]))[1]
-                )
-            for succ_ver in succ_vers:
-                next_ts, next_rev = int(succ_ver[3]), int(succ_ver[4])
-                for geid in set(g_eids) - set(succ_ver[1]):
+            for close_ts, close_rev, keep_g, keep_t in close_targets:
+                for geid in set(g_eids) - keep_g:
                     for full_eid in (geid, geid + "::rev"):
                         if full_eid in self.graph._edge_history:
-                            self.graph._edge_history[full_eid][(next_ts, next_rev)] = None
+                            self.graph._edge_history[full_eid][(close_ts, close_rev)] = None
                             self.graph._refresh_latest_edge(full_eid)
-                for parent_rid, child_nid, link_source_id in set(tree_links) - set(succ_ver[2]):
+                for parent_rid, child_nid, link_source_id in set(tree_links) - keep_t:
                     self.tree.mark_link_stale(
                         parent_id=parent_rid,
                         child_id=child_nid,
-                        stale_since_ns=next_ts,
-                        required_revision=next_rev,
+                        stale_since_ns=close_ts,
+                        required_revision=close_rev,
                         source_id=link_source_id,
                     )
-            self._skeleton_attachment_history.setdefault(edge_key, []).append(att_record)
-            _recompute_active_skeleton_att(edge_key)
+
+        if compiled_geids:
+            self._compiled_skel_graph_eids[edge_key] = compiled_geids
+        if compiled_tlinks:
+            self._compiled_skel_tree_links[edge_key] = compiled_tlinks
+        self._skeleton_attachment_history[edge_key] = hist_entries
+        if hist_entries and hist_entries[-1][0] is not None:
+            self._active_skeleton_attachments[edge_key] = hist_entries[-1]
 
     def _reconcile_skeleton_secondary_instances(
         self,
@@ -1097,6 +1253,7 @@ class TreeGraphRetriever:
         write_rev: int,
         tree_links: list[tuple[str, str, str]],
         max_instance_learned_ns: int | None = None,
+        revision_ordered: bool = False,
     ) -> None:
         """为边界骨架边上的当前有效实例幂等补挂次级父节点归属，绝不复用已关闭的 link_id，且不跨骨架撤销界限写入未来实例链接。"""
         existing_set = set(tree_links)
@@ -1121,6 +1278,7 @@ class TreeGraphRetriever:
                                 required_revision=write_rev,
                                 source_id=inst_src,
                                 weight=0.5,
+                                revision_ordered=revision_ordered,
                             )
                             tree_links.append(triple)
                             existing_set.add(triple)

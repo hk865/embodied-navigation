@@ -157,6 +157,7 @@ class SpatioTemporalMemoryGraph:
         self._nodes: dict[str, GraphNode] = {}
         self._edges: dict[str, GraphEdge] = {}
         self._edge_history: dict[str, dict[tuple[int, int], GraphEdge | None]] = {}
+        self._revision_ordered_eids: set[str] = set()
         self._revocations: dict[str, set[tuple[int, int]]] = {}
         self.edge_build_count = 0
         self.edge_redirect_count = 0
@@ -277,12 +278,15 @@ class SpatioTemporalMemoryGraph:
         def visible(key):
             return ((as_of_ns is None or key[0] <= as_of_ns)
                     and (pose_revision is None or key[1] <= pose_revision))
-        # 按 (pose_revision, learned_ns) 降序选取最新版本，防止低修订历史墓碑遮蔽已发布的高修订边版本
-        keys = sorted(
-            (key for key in history if visible(key)),
-            key=lambda k: (k[1], k[0]),
-            reverse=True,
-        )
+        # 普通图边保持 (ts_ns, pose_revision) 时间优先；仅显式骨架快照注册边按 (pose_revision, ts_ns) 选版
+        if eid in self._revision_ordered_eids:
+            keys = sorted(
+                (key for key in history if visible(key)),
+                key=lambda k: (k[1], k[0]),
+                reverse=True,
+            )
+        else:
+            keys = sorted((key for key in history if visible(key)), reverse=True)
         if not keys:
             return None
         stale = max((key for key in self._revocations.get(eid, ()) if visible(key)),
@@ -410,7 +414,7 @@ class SpatioTemporalMemoryGraph:
             view_quality_score=snap.view_quality_score,
         ))
 
-    def add_edge(self, edge: GraphEdge, *, bidirectional: bool = True) -> None:
+    def add_edge(self, edge: GraphEdge, *, bidirectional: bool = True, revision_ordered: bool = False) -> None:
         if edge.edge_kind not in VALID_EDGE_KINDS:
             raise ValueError(f"Unknown edge_kind: {edge.edge_kind!r}")
         if not np.isfinite(edge.weight) or not 0 <= edge.weight <= 1:
@@ -432,6 +436,8 @@ class SpatioTemporalMemoryGraph:
         reverse = (replace(edge, edge_id=rev_id, src_id=edge.dst_id, dst_id=edge.src_id)
                    if bidirectional and edge.dst_id != edge.src_id else None)
         for eid, entry in ((edge.edge_id, edge), (rev_id, reverse)):
+            if revision_ordered:
+                self._revision_ordered_eids.add(eid)
             history = self._edge_history.setdefault(eid, {})
             history[key] = entry
             if entry is not None:
@@ -444,7 +450,11 @@ class SpatioTemporalMemoryGraph:
         history = self._edge_history.get(eid)
         if not history:
             return
-        latest_key = max(history, key=lambda k: (k[1], k[0]))
+        latest_key = (
+            max(history, key=lambda k: (k[1], k[0]))
+            if eid in self._revision_ordered_eids
+            else max(history)
+        )
         latest = history[latest_key]
         if latest is None:
             self._edges.pop(eid, None)
@@ -473,6 +483,7 @@ class SpatioTemporalMemoryGraph:
             for source in {e.src_id for e in history.values() if e is not None}:
                 self._adj[source].remove(eid)
             self._revocations.pop(eid, None)
+            self._revision_ordered_eids.discard(eid)
             self._edges.pop(eid, None)
 
     def get_edges(self, edge_kind: str | None = None) -> list[GraphEdge]:

@@ -67,6 +67,7 @@ class HierarchicalMemoryTree:
         self._withdrawals: set[tuple[int, int]] = set()
         self._source_stale: dict[str, set[tuple[int, int]]] = {}
         self._links: dict[tuple[str, str], dict[str, dict[tuple[int, int], float]]] = {}
+        self._revision_ordered_links: set[tuple[str, str, str]] = set()
 
     @property
     def node_count(self) -> int:
@@ -136,6 +137,7 @@ class HierarchicalMemoryTree:
         required_revision: int = 0,
         source_id: str = "",
         weight: float = 1.0,
+        revision_ordered: bool = False,
     ) -> None:
         """建立 ``parent_id -> child_id`` 链接，允许同一节点拥有多个父节点。"""
         if child_id == parent_id:
@@ -163,6 +165,8 @@ class HierarchicalMemoryTree:
         self._edge_created_ns[key] = min(self._edge_created_ns.get(key, ts), ts)
         history = self._links.setdefault(key, {}).setdefault(source_id, {})
         history[(ts, int(required_revision))] = float(weight)
+        if revision_ordered:
+            self._revision_ordered_links.add((parent_id, child_id, source_id))
 
     def mark_link_stale(
         self, *, parent_id: str, child_id: str, stale_since_ns: int,
@@ -265,9 +269,11 @@ class HierarchicalMemoryTree:
                 sources = self._links[(pid, nid)]
                 support = 0.0
                 for source, history in sources.items():
+                    is_rev_ord = (pid, nid, source) in self._revision_ordered_links
+                    ord_fn = (lambda k: (k[1], k[0])) if is_rev_ord else (lambda k: k)
                     key = max(
                         (k for k in history if visible(k)),
-                        key=lambda k: (k[1], k[0]),
+                        key=ord_fn,
                         default=None,
                     )
                     if key is None:
@@ -279,8 +285,8 @@ class HierarchicalMemoryTree:
                     weight = history[key]
                     # 连续不断的支持度重放不会刷新其最早来源凭证。
                     earlier = sorted(
-                        (k for k in history if (k[1], k[0]) < (key[1], key[0]) and visible(k)),
-                        key=lambda k: (k[1], k[0]),
+                        (k for k in history if ord_fn(k) < ord_fn(key) and visible(k)),
+                        key=ord_fn,
                     )
                     for k in reversed(earlier):
                         if history[k] != weight or (cutoff is not None and k <= cutoff):
@@ -342,13 +348,15 @@ class HierarchicalMemoryTree:
             def link_cutoff(parent, child):
                 cutoffs = []
                 for source, history in self._links[parent, child].items():
+                    is_rev_ord = (parent, child, source) in self._revision_ordered_links
+                    ord_fn = (lambda k: (k[1], k[0])) if is_rev_ord else (lambda k: k)
                     positives = [k for k, w in history.items() if w > 0 and visible(k)]
                     if positives:
-                        last = max(positives, key=lambda k: (k[1], k[0]))
+                        last = max(positives, key=ord_fn)
                         closed = [
                             k
                             for k, w in history.items()
-                            if w == 0 and (k[1], k[0]) >= (last[1], last[0]) and visible(k)
+                            if w == 0 and ord_fn(k) >= ord_fn(last) and visible(k)
                         ]
                         source_end = withdrawn_after(source, last)
                         if source_end != live:

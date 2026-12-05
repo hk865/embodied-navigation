@@ -162,6 +162,27 @@ class GraphPrefixTests(unittest.TestCase):
             self.graph.on_loop_closure({"s": (5, 2 * identity)}, pose_revision=5)
         self.assertEqual(self.graph.resolve_submap_pose_with_meta("s", as_of_ns=22)[1], 1)
 
+    def test_ordinary_graph_redirect_and_tree_stale_keep_time_first_order(self):
+        # 普通图边由早期高修订双向重定向为晚期低修订单向边时，查询与最新缓存仍按时间优先选新版并失效旧反向边
+        self.edge("e", "a", "b", time=10, rev=1, bidirectional=True)
+        self.edge("e", "a", "c", time=20, rev=0, bidirectional=False)
+        e_cur = self.graph._edge_at("e", 20, 1)
+        self.assertIsNotNone(e_cur)
+        assert e_cur is not None
+        self.assertEqual(e_cur.dst_id, "c")
+        self.assertEqual(self.graph._edges["e"].dst_id, "c")
+        self.assertIsNone(self.graph._edge_at("e::rev", 20, 1))
+        self.assertNotIn("e::rev", self.graph._edges)
+
+        # 普通树链接在 (10,1) 建立后以默认 required_revision=0 在 t=20 标旧，查 (20,1) 必须撤销正支持
+        tree = HierarchicalMemoryTree()
+        tree.add_node(node_id="r", level="room", label="kitchen", created_ns=1)
+        tree.add_node(node_id="l", level="leaf", label="mug", created_ns=2)
+        tree.link_parent(child_id="l", parent_id="r", created_ns=10, required_revision=1, source_id="s")
+        tree.mark_link_stale(child_id="l", parent_id="r", stale_since_ns=20, source_id="s")
+        self.assertFalse(tree.prune_candidates("mug", region_hints=("kitchen",), as_of_ns=15, pose_revision=1).fallback_triggered)
+        self.assertTrue(tree.prune_candidates("mug", region_hints=("kitchen",), as_of_ns=20, pose_revision=1).fallback_triggered)
+
 
 class SkeletonSourceTests(unittest.TestCase):
     def test_door_and_stair_keep_contributors_on_disk(self):
