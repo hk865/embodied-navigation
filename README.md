@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 盘点日期：2026-11-20 · 分支 `refactor/06-clean-base` · HEAD `5b880b2`
+> 盘点日期：2026-12-06 · 固定集成基线 `main @ 2144e5f`（`origin/main` 同 SHA）
 
 Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统：仿真传感器 → FAST-LIVO2 定位建图 → PCT 全局 + 原生 SCAN 局部规划 → RouteTracker 跟踪 → RoboGauge MoE-CTS 关节执行，上层挂载 Agent 感知与控制介入层。
 
@@ -8,7 +8,16 @@ Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统：仿真传感�
 
 ## 1. 项目定位与端到端架构
 
-项目唯一主线是 **D 路径：Isaac Sim / DynaNav**。Gazebo 旧主线（A 路径，`start.py` / `launch/` / `control/` / 私有 Fast DDS）已在干净底座中整块退役删除，仅保全于历史分支；动态行人支线已移出到参考分支 `ref/dynanav-dynamic-pedestrian`。
+项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav**，唯一固定集成/发布基线是低频更新的 `main`。Gazebo 旧主线（A 路径，`start.py` / `launch/` / `control/` / 私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到 `7ef3cf6`），不要恢复。动态行人源码也已移出 `main`，当前动态 SLAM 在活跃实验分支独立演进。
+
+### 1.1 `main` 当前能力与活跃分支在研能力
+
+| 视图 | 能力 | 边界 |
+| --- | --- | --- |
+| **`main @ 2144e5f` 已有** | FAST-LIVO2 前端、SLAM 后端基础、PCT/SCAN、RouteTracker、RoboGauge MoE-CTS 执行、既有语义/航点 Agent 接口、Phase 1–3 成果与 LIVO yaw/IMU 修复 | 这是当前 README 架构图和默认启动命令对应的代码状态 |
+| **活跃分支在研** | V4 Planar BA 启动器接线、多算法 SLAM 基准、动态 SLAM、本体联合 EKF、顶层 `agent/` 与 Habitat 官方 benchmark、B3/B4 混合记忆、4D 闭环、离线重建 | 均未合入 `main`；文件、命令和测试数必须绑定各自分支 SHA，不能当成 `main` 能力 |
+
+活跃开发通过独立验证后分批合入 `main`；阶段状态、验收门槛与真实分支头见 [ROADMAP](docs/plan/ROADMAP.md) 和 [TASKS](docs/plan/TASKS.md)。
 
 ```mermaid
 flowchart LR
@@ -65,7 +74,7 @@ Linux 检出还会有数据卷软链 `assets/`、`models/`、`runs/`，以及本
 | `docker/` | CPU / Native 镜像构建、源码 pin 与 PCT 原生编译校验 | [依赖与构建](docs/dependencies/BUILD.md) |
 | `.agents/skills/dynanav-explore/` | Agent 自主探索 SOP、参考接口与辅助脚本 | [SKILL.md](.agents/skills/dynanav-explore/SKILL.md) |
 
-> 说明：实验定义与结论已不在仓库内单独建目录，统一放数据卷 `$PROJECT_DATA_ROOT/embodied-navigation/` 的 `runs/`、`experiments/`；仓库只保留代码、配置、文档与不超过 300 行的结论报告。
+> 说明：仓库允许存放实验定义与不超过 300 行的 `experiments/<topic>/REPORT.md` 结论报告；原始产物、日志、点云、视频、bag 与逐帧回执一律落在 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`（历史材料沿用其报告登记的数据卷路径）。仓库不保存运行产物，单个文件超过 200 KB 默认不提交。
 
 ## 3. 核心模块导航
 
@@ -138,10 +147,10 @@ python3 scripts/explore_waypoint_client.py stop --run-dir <RUN>
 # 语法编译检查
 PYTHONPATH=src python3 -B -m compileall -q src scripts
 
-# 单元测试：当前基线 646 条全绿
+# 单元测试：main @ 2144e5f 沿用 646/650 级别历史基线，验收以目标 SHA 实测为准
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 
-# 回归测试：当前基线 60 条全绿（本机 3 条按环境 skip）
+# 回归测试：main @ 2144e5f 沿用 60 条历史基线（本机 3 条按环境 skip）
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 
 # 原生源码 pin 校验与 PCT CPU 编译冒烟（不联网、不加载模型）
@@ -159,22 +168,26 @@ python3 docker/build_native.py --execute
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md) | 唯一主线、七层边界、Phase 1–4 里程碑与状态、分支归属表、数据卷约定 |
+| [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md) | 唯一固定基线、七层边界、Phase 1–5 里程碑与状态、分批合入门槛、数据卷约定 |
 | [docs/plan/TASKS.md](docs/plan/TASKS.md) | 活体任务板：已完成 / 进行中 / 待办队列，含建议角色、模块与验收标准 |
-| [AGENTS.md](AGENTS.md) | 硬规则、测试与分支验收、数据卷规则、README 维护要求 |
+| [AGENTS.md](AGENTS.md) | 硬规则、SHA 绑定测试基线、分支命名与生命周期、数据卷规则、README 维护要求 |
 | [docs/README.md](docs/README.md) | 文档分类索引（权威说明 / 计划 / 实验历史 / 审查 / 验证 / 依赖） |
 
 ### 5.2 分支管理（摘要）
 
 | 分支 | 用途 |
 | --- | --- |
-| `main` / `origin/main` | 集成与发布基线；Phase 3 收口后由用户合并推送为新干净 `main` |
-| `refactor/00-plan-docs` … `refactor/06-clean-base` | 分包重构栈；`06-clean-base` 是当前工作基线（含 Phase 2/3 成果） |
-| `exp/pct-scan-stairs-truth` | 真值闭环复现入口（已合入 `bb2eef2`） |
-| `ref/dynanav-dynamic-pedestrian` | 动态行人参考分支，按需重构 |
-| `exp/loop-*`、`refactor/05-loop-evidence-base`、`archive/*`、`backup/*` | 历史回环对照、审查前档案与在途快照，只读查证 |
+| `main` / `origin/main` | 唯一固定集成与发布基线；当前锚定 `2144e5f`，已包含 Phase 1–3 |
+| `feat/v4-planar-ba-launcher-wiring @ 46b52a9` | V4 后端累计与启动器接线，待完整 Isaac 在线闭环 |
+| `exp/slam-baselines-benchmark @ 2b3718f` | 多算法 SLAM 基准与学术评测规范修复 |
+| `exp/slam-dynamic-and-generalize @ 5555d55` | 动态 SLAM 与泛化 |
+| `exp/proprio-joint-ekf-tight-coupling @ b494469` | 本体联合 EKF |
+| `feat/b1-b3-b4-memory-integration @ e868a09` | Agent + 混合记忆 + 树图检索联合验收 |
+| `feat/4d-memory-and-embodied-loop @ 7941d3c` | 4D 记忆与具身闭环 |
+| `exp/recon-3d-mesh-assets @ 4febc3d` | 离线重建与资产导出 |
+| `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL，禁止直接合并或清理 |
 
-分支用途与复核要求的权威版本见 [AGENTS.md 第 5 节](AGENTS.md)；agent 只提交本地分支，**合并与推送由用户完成**。
+`refactor/06-clean-base @ f061a7e`、`exp/pct-scan-stairs-truth @ bb2eef2`、`fix/livo-yaw-and-imu-patch @ 5049ec7` 等已合入 `main`，只作为历史里程碑/复现入口；旧分支按 SHA 与用途收拢到 [TASKS.md 历史台账](docs/plan/TASKS.md)，不再复制长期分支名册。完整命名、登记、归档与 TTL 制度见 [AGENTS.md 第 5 节](AGENTS.md)；agent 只提交本地分支，**合并、tag 发布、删除与推送由用户完成**。
 
 ### 5.3 数据卷
 

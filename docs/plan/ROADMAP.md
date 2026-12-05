@@ -1,12 +1,14 @@
 # 开发路线图（ROADMAP）
 
-> 盘点日期：2026-11-20 · 当前分支 `refactor/06-clean-base` · HEAD `5b880b2` · 活体文档，随阶段推进更新。
+> 盘点日期：2026-12-06 · 固定代码基线 `main @ 2144e5f`（`origin/main` 同 SHA） · 活体文档，随阶段推进更新。
 
-本文件是项目唯一主线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作与提交规则以 [AGENTS.md](../../AGENTS.md) 为准。
+本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
-## 1. 唯一主线与七层架构边界
+> 基线口径：`2144e5f` 是本次盘点的代码锚点，不是文档更新后的永久 HEAD。`main` 低频接收独立验收成果；活跃分支的在研能力不得写成 `main` 已交付能力。
 
-项目唯一主线是 **D 路径：Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS**。A 路径（Gazebo、`start.py` → `launch/main.py`、`control/`、私有 Fast DDS）已在干净底座中整块退役删除，仅保留于 `main`、`archive/pre-review-20261109` 等历史分支，不再恢复。
+## 1. 唯一固定基线与七层架构边界
+
+项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS**，唯一官方集成/发布基线是 `main`。A 路径（Gazebo、`start.py → launch/main.py`、`control/`、私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到原 `archive/pre-review-20261109 @ 7ef3cf6`），不再恢复。动态行人源码也已移出 `main`，当前动态 SLAM 在活跃实验分支独立演进。
 
 代码按七层边界组织，跨层只走显式接口，不越层直连：
 
@@ -20,82 +22,100 @@
 | 6 | 机器人执行 | `robot/` | Go2 关节契约、RoboGauge MoE-CTS 策略运行时、策略原生观察与执行桥 |
 | 7 | Agent 感知与控制介入层 | `simulation/dynanav/operator_map.py`、`localization_mapping/semantic_mapping/`、`planning/exploration/`、`scripts/explore_waypoint_client.py`、`.agents/skills/dynanav-explore/` | 目标下发、运行中干预、状态/地图查询、语义建图与稀疏航点决策；不写速度命令、不读仿真真值 |
 
-默认端到端入口见 [根 README 的快速启动](../../README.md)；PCT/SCAN 时序与证据边界见 [PCT/SCAN 说明](../dynanav-pct-scan.md)。
+默认端到端入口见 [根 README 的快速启动](../../README.md)；PCT/SCAN 时序与证据边界见 [PCT/SCAN 说明](../dynanav-pct-scan.md)。顶层 `agent/`、Habitat 官方 benchmark、混合记忆与 4D 闭环属于活跃分支在研能力，不是上述 `main` 目录视图的既交付内容。
 
 ## 2. 阶段里程碑
 
-### Phase 1 — 干净底座重构（已完成）
+### Phase 1 — 干净底座重构（已完成并合入 `main`）
 
-- 分支：`refactor/06-clean-base`（基于 `refactor/05-agents-rules`）。
-- 成果：累计删减 >8.2 万行；A 路径整块退役；P1/P2 废弃模块清理；动态行人支线完整归档至参考分支 `ref/dynanav-dynamic-pedestrian`；单测零失败。
-- 验收：全量单测/回归失败名单相对起点不新增；逐行 diff 复核后由用户决定合并。
+- 历史分支：`refactor/06-clean-base @ f061a7e`（基于 `refactor/05-agents-rules`）。
+- 合入里程碑：`88156de`，现已包含在 `main @ 2144e5f`。
+- 成果：A 路径整块退役，P1/P2 死代码与废弃实验清理，动态行人源码移出主底座，七层边界与模块文档重建。
+- 验收边界：保留当时的全量单测/回归失败名单记录；本次文档更新不重新宣称代码测试已复跑。
 
-### Phase 2 — 第一优先真值闭环验证（已完成并合入 `refactor/06-clean-base`）
+### Phase 2 — 第一优先真值闭环验证（已完成并合入 `main`）
 
-- 分支：`exp/pct-scan-stairs-truth`（合入提交 `bb2eef2`）。
-- 目标：跳过 SLAM 定位漂移干扰，用仿真真值位姿 + 200 Hz 真值去畸变 RTX 点云验证规划完整性。
-- 通用 3D PCT+SCAN：
-  - `third_party/scan/patches/reference_z_profile.patch` 提供参考 z 上包络；
-  - PCT 全局规划接入起点脚印邻域实测支撑，不再依赖场景先验；
-  - 零楼梯特化规则、零场景 tomogram、零目标吸附、零直线兜底。
-- 结果：完成地下室至二楼大厅全链路，净爬升 **+3.25 m**，零撞墙 / 零撞扶手、零 SCAN 失败。
-- 保留：分支保留作复现入口；不改变默认 FAST-LIVO2 前端链路。
+- 分支：`exp/pct-scan-stairs-truth @ bb2eef2`，其成果随 Phase 1 合入 `main`。
+- 方法：仿真真值位姿 + 200 Hz 真值去畸变 RTX 点云驱动通用 3D PCT + SCAN，跳过 SLAM 定位漂移干扰；不作为 SLAM 或实机验收证据。
+- 结果：地下室至二楼大厅全链路，净爬升 **+3.25 m**，零撞墙/扶手、零 SCAN 失败、零楼梯特化规则。
+- 复现：保留 `bb2eef2` 与运行报告身份；后续若撤分支指针，先创建附注 tag 并登记 [TASKS.md](TASKS.md)。
 
-### Phase 3 — 当前收口冲刺（进行中，准备合入 `main` 基线）
+### Phase 3 — 干净基线收口与 yaw/IMU 修复（已完成并合入 `main`）
 
-目标：把已验证能力收口成可交付、可审核的干净基线。四项收口工作：
+- SLAM 公共接口初步规范化：IMU 偏置协方差参数、各向异性信息矩阵、`BackendConfig.from_dict/from_json` 严格配置加载与 `node.py --config`。
+- 默认 FAST-LIVO2 + PCT/SCAN + Agent 探索烟雾测试完成；全仓库计划与模块文档重建完成。
+- 修复分支 `fix/livo-yaw-and-imu-patch @ 5049ec7` 已通过 `9b6dc85` 合入，当前 `main @ 2144e5f` 已包含。
+- 结论：Phase 3 不再保留“待合 `main`”待办；测试数字按目标 SHA 单独记录，不把特性分支测试数升级为 `main` 基线。
 
-1. **SLAM 公共接口初步规范化（已完成，`5b880b2`）**：
-   - `third_party/fast_livo2/patches/0011-imu-bias-covariance-params.patch`：IMU 偏置协方差进参数，不再写死；
-   - 后端 `anisotropic_information` 各向异性信息矩阵；
-   - `BackendConfig.from_dict/from_json` 严格配置加载（未知键/类型错误直接失败），`node.py --config` 显式入口。
-2. **默认 FAST-LIVO2 前端 + PCT/SCAN + Agent 探索实机烟雾测试（已完成，`livo-frontend-smoke-01`）**：用 `scripts/run_dynanav_native_exploration.sh` 默认链路在 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261120-main-smoke/livo-frontend-smoke-01` 跑通平地导航与 180° 折返爬楼梯（+0.53 m），`capture_exit=0`、零撞墙/扶手、零实质躯干碰撞、零 SCAN 失败（仅记录独立 `yaw` 动作因 LIVO 点云/位姿 0.1 s 时差被外层新鲜度门拦停，记入 [TASKS.md](TASKS.md) 后续微调）。
-3. **全仓库计划与模块文档重建（已完成）**：根 `README.md`、`docs/plan/`、全部活跃模块 `README.md` 与 `git ls-files` 对齐（本文件即该工作的产物之一）。
-4. **交付用户审核**：用户新开会话阅读讲解并逐行审核 diff 与文档后，由用户合并、推送为新的干净 `main` 基线（agent 不 push、不 force-push）。
+### Phase 4 — SLAM 后端演进与统一基准（已完成离线验证，待按序收口）
 
-Phase 3 完成判据（全部满足才算收口）：
+**演进脉络**：V1 三路独立对照（实测子图、表面门、视觉检索）→ V2 配置/在线加载/锚点与去重修复 → V3 组合、平面、颜色视觉与表面子图消融 → V4 重力校准、有向 Planar BA、滑窗与全局图 → C++ 热路径加速 → 多算法统一基准与启动器接线。
 
-- [x] `git diff --check` 通过，工作树只包含文档与已审核代码改动；
-- [x] 646 条单测、60 条回归全绿（本机 3 条回归按环境 skip），失败名单相对 `5b880b2` 不新增；
-- [x] 默认入口烟雾测试有可复核的 run 目录与结论（含 `--truth-pose` 对照 `truth-stairs-09` 与默认 LIVO `livo-frontend-smoke-01`）；
-- [x] 根 README 与 `docs/plan/` 链接全部可达，模块 README 与 `git ls-files` 一致；
-- [ ] 用户完成审核、合并并推送 `main`。
+| 工作线 | 当前证据 | 尚未完成的验收 |
+| --- | --- | --- |
+| V1/V2/V3 离线对照 | 历史分支与报告已保存；V2 完成 `D1/D2/D3` 30/30 组同输入、同时间轴、同对齐的离线对照 | 旧实验按 SHA/用途归档，不继续叠加；结论只适用于对应输入与预设 |
+| V4 Planar BA | `exp/slam-v4-oriented-planar-ba @ 6da00f3`、`exp/live-v4-ba-sliding-window @ aada1f1` 等形成室外/长轨离线证据；与 `feat/sliding-window-and-backend-global-map @ 6f1bf63` 为补丁等价而非祖先 | 不得把补丁等价写成 Git 祖先；跨数据集指标不直接排名 |
+| C++ 加速 | `perf/slam-backend-cpp-icp @ ffd7882` 提供 C++17/Eigen3 体素、ICP 与 SE(3) 位姿图热路径 | 与 Python 基线数值等价、性能收益和构建依赖需在目标 SHA 独立验收 |
+| 学术评测规范 | `exp/slam-baselines-benchmark @ 2b3718f` 已修复分阶段口径、无姿态真值防护、裁剪/非有限指标与跨序列表述 | 本地头尚未推送；复现与合并前核对实际源码、冻结输入和报告 |
+| 启动器工程接线 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 已过工程接线审计与离线等价，显式冻结后端配置并补齐关停/落盘 | **待完整 Isaac 在线闭环**（实时 FAST-LIVO2 + V4 后端 + PCT/SCAN + RoboGauge）后晋升 `main` |
 
-### Phase 4 — 下一阶段重点（Phase 3 合入后启动）
+收口顺序：先验收 `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 的在线闭环，再独立审阅 `exp/slam-baselines-benchmark @ 2b3718f` 的基准工具/文档；两者分开提交，不整支打包成第二条主线。
 
-- 从新 `main` 基线切出 3 条精简、互不耦合的 SLAM 后端对照分支，做**同输入、同时间轴**横向评测：
-  | 分支 | 对照点 |
-  | --- | --- |
-  | `exp/slam-measured-submaps` | 多帧实测 LiDAR 子图对回环配准的影响 |
-  | `exp/slam-surface-gate` | 平面 / 表面覆盖门控对 ICP 回环误配与漏配的影响 |
-  | `exp/slam-visual-retrieval` | 图像检索补充候选、几何配准验证相对位姿 |
-- 每条分支只带自己的最小改动与独立配置，禁止互相叠加；评测口径固定为同一份输入、同一时间轴、同一对齐方式，报告收益、失败与适用场景。
-- 依据评测结论按需重构动态行人支线（从 `ref/dynanav-dynamic-pedestrian` 提取，不整支合并）。
+### Phase 5 — 多活头并行推进与分批合入 `main` 路线
 
-## 3. 分支归属
+Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研究/功能线并行验证，达到准入门槛后分批合入固定基线 `main`。
 
-2026-11-20 本地与远端核对结果；提交号是分支头，复现时以运行记录的源码为准。
+| 工作线 | 真实状态（2026-12-06） | 下一道门槛 |
+| --- | --- | --- |
+| 动态 SLAM | `exp/slam-dynamic-and-generalize @ 5555d55`：逐点动态过滤、IMM、半静态驱逐、静态星座/表面回环；已有离线动态序列结果 | 固定序列与外参，做同前端静态/动态消融，报告 Online/Final、误擦/漏检与耗时；再安排 Isaac 在线闭环 |
+| 本体 EKF | `exp/proprio-joint-ekf-tight-coupling @ b494469`：6D/9D/12D-OU 联合 EKF 与审计修复，已有训练/仿真轨迹证据 | 与 FAST-LIVO2/B6 在线接线，冻结松耦合对照、盲区与协方差口径，验收后再决定集成范围 |
+| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ e868a09` 包含 B1/B3/B4；本地领先远端 2；`fix/eval-habitat-academic-protocol @ 246b9e2` 隔离修复评测协议 | 先复核本地两笔未推送提交与 Habitat 协议，再做因果前缀、遮挡、检索消融和同条件在线配对闭环 |
+| 4D 闭环 | `feat/4d-memory-and-embodied-loop @ 7941d3c`：4D 桥、回环净空门、停前校验与具身循环，已有 smoke 证据 | 真实动态行人/目标搬移的 Isaac 联机物理闭环，并与记忆集成核对接口和评分口径 |
+| 离线重建 | `exp/recon-3d-mesh-assets @ 4febc3d`：离线网格、Hunyuan3D 补全、7-DoF 对齐与资产导出；部分能力仍为计划/降级实现 | 固定输入前缀与资产来源，完成几何/材质指标和 Isaac 导入验证；保持离线旁路，不干扰在线帧率 |
+| 未决备份 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成分叉，含 `#218` WIP、`1126/1127` 与 `crashed_inv_gt` 未决冲突 | 7 天 TTL 内逐项回收反例；禁止直接合并、禁止把测试数更多当作验收依据 |
 
-| 分支 | 状态 | 用途 | 后续动作 |
+#### 学术评测红线
+
+1. **特权执行器必须声明**：每份报告明确是否使用真值位姿、全局定位、Oracle 地图、特权动作/目标信息或其他非公开信息；不得把特权设置下的成绩写成普通在线策略成绩。
+2. **Online 与 Final 分表**：Online 只使用决策时已到达的因果信息；Final 允许未来帧做全局优化。两者分别报告、分别排名，禁止混比，禁止把离线 Online 误称包含 ROS 发布延迟的在线闭环。
+3. **`Dynamic01` 外参独立复核**：当前约 `178°` 安装旋转由测试段估计，正式结果须由独立标定段冻结外参并复跑；不得用测试段真值拟合外参作为主结果。
+4. **±10 mm 停靠独立实测**：轨迹 ATE、重访一致性或在线里程计结果不能直接换算为卷尺停靠合格率；须在独立停靠台架/工位实测各轴偏差、测量不确定度与通过率。
+5. **冻结评分器与分母**：固定任务、起点、种子、动作/时间预算、指标和异常处理；`crashed_inv_gt` 等异常同时给出全量任务结局，不能只保留成功样本。报告源码 SHA、工作树差异、配置、输入和运行收据。
+
+#### 向 `main` 分批收口的准入门槛
+
+- 固定来源 SHA、实际工作树差异、merge-base 与目标消费者；明确哪些是 Git 祖先、哪些只是内容提取。
+- 在 LF 换行的独立克隆按目标 SHA 重跑全量单测/回归，失败名单相对基线不新增；不得靠删断言、加 skip 或调大超时通过。
+- 达到该能力的证据层级：CPU/离线回放、在线接线、在线任务成绩分开写；导航结论必须绑定 run 目录、时间轴与回执。
+- 完成独立审阅与逐行 diff 复核；学术结果满足上述红线，性能结果有同输入基准与数值等价。
+- 更新 [README.md](../../README.md)、本文件与 [TASKS.md](TASKS.md)，把已合入能力与仍在研能力分开；由用户执行合并、tag 发布、删除和推送。
+
+## 3. 活跃分支归属
+
+2026-12-06 在现场 worktree 用 `git rev-parse --short` 与 `git rev-list --left-right --count main...<ref>` 核对。以下活头的 merge-base 均为 `main @ 2144e5f`，behind 均为 0；owner 未在审计中确认的事项在 [TASKS.md](TASKS.md) 标为“待确认”。
+
+| 分支 | SHA | ahead / behind `main` | 职责 / 状态 |
 | --- | --- | --- | --- |
-| `main` / `origin/main` | 集成与发布 | 独立验收入口（当前 `51209ba`，仍是旧底座） | Phase 3 收口后由用户合并推送为新基线 |
-| `refactor/00-plan-docs` … `refactor/05-agents-rules` | 已验收栈 | 计划、几何去重、死代码、旧路径移除、SLAM 后端、协作规则逐包叠加 | 保留历史 |
-| `refactor/06-clean-base` | **当前工作基线** | 干净底座 + Phase 2 成果（`bb2eef2`）+ Phase 3 SLAM 规范化（`5b880b2`） | 收口冲刺，交付用户审核 |
-| `exp/pct-scan-stairs-truth` | 已完成 | 真值位姿 + 200 Hz 真值去畸变 RTX 驱动 PCT/SCAN 多层闭环 | 保留作复现入口 |
-| `ref/dynanav-dynamic-pedestrian` | 参考 | 动态行人 / 学习分割支线完整保全 | Phase 4 按需提取重构 |
-| `exp/loop-measured-submaps`、`exp/loop-surface-gate`、`exp/loop-visual-retrieval` | 历史实验 | 上一轮回环共同比较口径下的三条对照（远端已核实） | 结论保留，Phase 4 重新按新基线切分支 |
-| `refactor/05-loop-evidence-base` | 历史 | 回环比较实现、配置与证据保全 | 按需查证 |
-| `archive/pre-review-20261109`、`wip/navigation-local-snapshot-20261115`、`backup/slam-controlled-experiment-20261116`、`backup/exp-two-floor-demo-wip-20261120`、本地 `exp/two-floor-demo` | 归档 / 备份 | 审查前源码、在途快照、受控 SLAM 追踪、拆分前两层联调 | 只读查证，不继续叠加 |
-| `improve/module-docs-readability`、本地 `feat/navigation-review-web` | 文档 / 工具 | 模块文档与阅读入口、导航审阅页面 | 按需摘取 |
+| `main` | `2144e5f` | 0 / 0 | 唯一固定集成/发布基线 |
+| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 0 | V4 累计活头，待完整 Isaac 在线闭环 |
+| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 0 | 本地学术评测修复头；远端仍为 `7c331ad` |
+| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 0 | 动态 SLAM 平行活线 |
+| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 0 | 本体联合 EKF 平行活线 |
+| `feat/b1-b3-b4-memory-integration` | `e868a09` | 147 / 0 | 记忆联合验收；远端 `e9ac5df`，本地领先 2 |
+| `feat/4d-memory-and-embodied-loop` | `7941d3c` | 156 / 0 | 4D 闭环合龙头 |
+| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 0 | 离线重建活线 |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 0 | 未决本地备份，7 天 TTL |
+
+短期隔离/文档分支：`fix/eval-habitat-academic-protocol @ 246b9e2`（+150/-0）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
 
 ## 4. 数据卷与产物约定
 
-工程数据根统一为 `$PROJECT_DATA_ROOT/embodied-navigation/`（由 checkout 的 `.env.local` 提供，Linux 上解析到数据盘），仓库只放源码、配置、实验定义与结论。
+工程数据根统一为 `$PROJECT_DATA_ROOT/embodied-navigation/`（由 checkout 的 `.env.local` 提供，Linux 上解析到数据盘）。仓库可放实验定义和不超过 300 行的 `experiments/<topic>/REPORT.md`；原始产物、日志、点云、视频、bag、逐帧 JSON 与运行收据放数据卷。
 
 | 路径 | 内容 |
 | --- | --- |
 | `runs/<批次>/<run-id>/` | 新原生运行与回放的完整产物：冻结配置、`runtime_context.json`、日志、回执、`manifest.json` 等 |
-| `experiments/<run>/` | DynaNav / Isaac 实验产物（capture、observer、点云与逐帧回执） |
+| `experiments/<run>/` | 数据卷中的 DynaNav / Isaac 历史实验产物（capture、observer、点云与逐帧回执） |
 | `build_cache/` | 原生 SCAN / LIO 构建产物与安装前缀 |
 | `runtime_assets/{assets,models,runs}/` | 仓库根 `assets/`、`models/`、`runs/` 软链指向的部署资产、权重与历史运行 |
 | `reports/`、`deliverables/` | 整理后的报告与交付物 |
@@ -104,8 +124,9 @@ Phase 3 完成判据（全部满足才算收口）：
 
 ## 5. 推进原则
 
-1. **一条主线**：只做 D 路径；不恢复 A 路径、B/C 基准或已移出的行人支线。
-2. **分支按主题切**：一个分支只验证一个假设，不在地基分支上叠加混合改动；验证通过的行为就是唯一实现，不用环境变量做开关。
-3. **证据优先**：CPU / 合成测试 / 进程退出码都不等于物理到达；结论必须绑定 run 目录与时间轴。
-4. **先收口再扩张**：Phase 3 未完成前不开新的 SLAM 对照分支；新分支从干净 `main` 切出。
-5. **由用户推送**：agent 只提交到本地分支，合并与推送由用户完成。
+1. **一个固定基线**：只做 D 路径；仅 `main` 承担集成/发布，日常研发在主题分支推进，不恢复 A/B/C 源码。
+2. **分支按主题与职责命名**：一个实验只验证一个假设；功能、修复、重构、性能与文档使用 [AGENTS.md 第 5 节](../../AGENTS.md) 规定的可读前缀。
+3. **证据优先**：CPU / 合成测试 / 进程退出码 / 离线终图都不等于物理到达或在线任务收益；结论绑定 SHA、run 目录、时间轴、指标分母与回执。
+4. **双基线区分**：Git merge-base、内容提取来源和目标集成分支分别记录；功能依赖或同步不得写成提交祖先。
+5. **先验收再收口**：达到本文件门槛后按主题分批合入 `main`；出现回归、证据不足或用户搁置时保留结论并停止推广。
+6. **用户执行发布操作**：agent 只提交到授权本地分支，合并、tag 发布、删除与推送由用户完成。
