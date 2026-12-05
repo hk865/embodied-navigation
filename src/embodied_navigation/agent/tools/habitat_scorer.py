@@ -390,6 +390,32 @@ def is_modern_runner_report_mapping(rep: Mapping[str, Any]) -> bool:
     return any(k in rep for k in _MODERN_RUNNER_REPORT_MARKERS)
 
 
+def classify_episode_report_format(
+    rep: Mapping[str, Any],
+    *,
+    rel_parts: tuple[str, ...] = (),
+    in_official_plan: bool = False,
+    has_plan: bool = False,
+    has_official_plan_schema: bool = False,
+) -> str:
+    """统一识别单集回执格式（``persisted_receipt`` | ``runner_summary`` | ``legacy_record``）。"""
+    is_official_ep_layout = (
+        len(rel_parts) == 3
+        and rel_parts[0] == "episodes"
+        and rel_parts[2].endswith(".json")
+    )
+    if in_official_plan or has_official_plan_schema or (not has_plan and is_official_ep_layout):
+        return "persisted_receipt"
+    if "run_config" in rep:
+        return "persisted_receipt"
+    has_official_wrapper = "benchmark" in rep or "episode_id" in rep
+    if "executor_mode" in rep and has_official_wrapper:
+        return "persisted_receipt"
+    if not has_official_wrapper and is_modern_runner_report_mapping(rep):
+        return "runner_summary"
+    return "legacy_record"
+
+
 def validate_official_parity_maps(
     row: Mapping[str, Any],
     *,
@@ -962,31 +988,20 @@ def replay_run_directory(
             rep = json.loads(rp.read_text(encoding="utf-8"))
             if not isinstance(rep, dict) or not isinstance(rep.get("subtasks"), list):
                 raise ValueError("expected report object with subtask list")
+            rel_parts = rp.relative_to(root).parts
             in_official_plan = has_official_plan_schema and (
                 relative in planned_rel_paths or relative.startswith("episodes/")
             )
-            # 仅未登记在官方计划、非 episodes/ 目录且不含 run_config/benchmark 的报告才按原始 runner 汇总处理，防止 episode_id="habitat_eval_report" 误绕过官方校验
-            is_raw_runner_report = (not in_official_plan) and (
-                rp.name == "habitat_eval_report.json"
-                and not relative.startswith("episodes/")
-                and "run_config" not in rep
-                and "benchmark" not in rep
+            rep_format = classify_episode_report_format(
+                rep,
+                rel_parts=rel_parts,
+                in_official_plan=in_official_plan,
+                has_plan=has_plan,
+                has_official_plan_schema=has_official_plan_schema,
             )
-            is_planless_official_ep_file = (
-                not has_plan
-                and relative.startswith("episodes/")
-                and (
-                    rp.name != "habitat_eval_report.json"
-                    or "run_config" in rep
-                    or "executor_mode" in rep
-                )
-            )
-            is_official_rep = (not is_raw_runner_report) and bool(
-                in_official_plan
-                or is_planless_official_ep_file
-                or "run_config" in rep
-                or "executor_mode" in rep
-                or has_official_plan_schema
+            is_official_rep = rep_format == "persisted_receipt"
+            is_raw_runner_report = (not is_official_rep) and (
+                rep_format == "runner_summary" or rp.name == "habitat_eval_report.json"
             )
             scene_id = str(rep.get("scene_id") or "unknown")
             scene_code = extract_scene_code(scene_id)
@@ -1350,6 +1365,7 @@ __all__ = [
     "DEV_5_SCENES",
     "audit_cot_trace_file",
     "build_dual_radius_summary",
+    "classify_episode_report_format",
     "classify_scene_split",
     "evaluate_subtask_parity",
     "extract_scene_code",

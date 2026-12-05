@@ -1205,6 +1205,10 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 rep_nested_planned = replay_run_directory(res_dir)
                 self.assertTrue(rep_nested_planned["denominator_reconciliation"]["reports_corrupt"])
                 self.assertEqual(rep_nested_planned["splits"]["all"]["overall"]["n_crashed"], 0)
+                # 续跑测试使用与调用方完全匹配的 front 配置，确保重跑确实由损坏嵌套 official_parity["vp_geo_1_0m"]=[] 触发
+                bad_nested_front = copy.deepcopy(base_doc)
+                bad_nested_front["subtasks"][0]["official_parity"]["vp_geo_1_0m"] = []
+                art6.write_text(json.dumps(bad_nested_front), encoding="utf-8")
                 prev_bn_runs = _ResumeRunner.runs
                 official.run_official_benchmark(
                     [ep6],
@@ -1219,6 +1223,20 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     sim_factory_override=lambda _s: (lambda: None),
                 )
                 self.assertEqual(_ResumeRunner.runs, prev_bn_runs + 1)
+
+                # 直接汇总零子任务且缺 status 记录（如 {"episode_all_subtasks_sr_1_0m": 1.0}）必须判为损坏且完成数与整集 SR 均为 0
+                for zero_sub_bad in (
+                    {"episode_all_subtasks_sr_1_0m": 1.0},
+                    {"episode_all_subtasks_sr_1_0m": 1.0, "subtasks": []},
+                ):
+                    sum_zero_sub = official.summarize_official_benchmark_records(
+                        [zero_sub_bad],
+                        benchmark="objectnav_v2",
+                        total_target_episodes=1,
+                    )
+                    self.assertEqual(sum_zero_sub["episodes_corrupt"], 1)
+                    self.assertEqual(sum_zero_sub["episodes_completed_ok"], 0)
+                    self.assertEqual(sum_zero_sub["episode_all_subtasks_sr_1_0m"], 0.0)
 
                 # status=" ERROR " 合法崩溃（timeout 终态、无视角违规）必计入 episodes_crashed=1 且保留原错误原因
                 err_status_doc = copy.deepcopy(full_win_doc)
@@ -1504,7 +1522,18 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(next(iter(rep_raw_skip["per_scene"].values()))["status"], "ok")
                 raw_skip_path = next(raw_skip_dir.rglob("habitat_eval_report.json"))
                 raw_skip_orig = raw_skip_path.read_text(encoding="utf-8")
-                raw_skip_bad = json.loads(raw_skip_orig)
+                raw_skip_ok_doc = json.loads(raw_skip_orig)
+                self.assertNotIn("status", raw_skip_ok_doc)
+                self.assertIn("executor_mode", raw_skip_ok_doc)
+                # 先验同一份完好原始 runner 摘要在直接汇总与目录回放两入口均可通过（不误拒为缺失 status）
+                sum_raw_ok = official.summarize_official_benchmark_records(
+                    [raw_skip_ok_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_raw_ok["episodes_corrupt"], 0)
+                self.assertEqual(sum_raw_ok["episodes_completed_ok"], 1)
+                raw_skip_bad = copy.deepcopy(raw_skip_ok_doc)
                 raw_skip_bad.pop("executor_mode", None)
                 raw_skip_bad["subtasks"][0].pop("first_stop_status", None)
                 raw_skip_path.write_text(json.dumps(raw_skip_bad), encoding="utf-8")
@@ -1555,6 +1584,18 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 art_named_raw.write_text(json.dumps(bad_named), encoding="utf-8")
                 rep_named_bad = replay_run_directory(named_raw_dir)
                 self.assertTrue(rep_named_bad["denominator_reconciliation"]["reports_corrupt"])
+                # 无 manifest 计划且同名 episodes/sc6/habitat_eval_report.json 同时删 run_config、executor_mode 与 total_traveled_m 也必入 corrupt 且 n_crashed=0
+                (named_raw_dir / "manifest.json").unlink(missing_ok=True)
+                bad_named_stripped = copy.deepcopy(bad_named)
+                bad_named_stripped.pop("run_config", None)
+                bad_named_stripped.pop("executor_mode", None)
+                art_named_raw.write_text(json.dumps(bad_named_stripped), encoding="utf-8")
+                rep_named_planless_bad = replay_run_directory(named_raw_dir)
+                self.assertIn(
+                    "episodes/sc6/habitat_eval_report.json",
+                    rep_named_planless_bad["denominator_reconciliation"]["reports_corrupt"],
+                )
+                self.assertEqual(rep_named_planless_bad["splits"]["all"]["overall"]["n_crashed"], 0)
 
                 for mut_fn in (
                     lambda d: d.__setitem__("subtasks_count", None),

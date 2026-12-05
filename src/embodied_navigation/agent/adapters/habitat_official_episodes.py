@@ -38,10 +38,10 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
     DEFAULT_PARITY_COLUMNS,
     build_dual_radius_summary,
+    classify_episode_report_format,
     classify_scene_split,
     evaluate_subtask_parity,
     extract_scene_code,
-    is_modern_runner_report_mapping,
     is_official_viewpoint_reached,
     validate_official_parity_maps,
     validate_official_subtask_spec_consistency,
@@ -1151,18 +1151,24 @@ def summarize_official_benchmark_records(
             corrupt_episodes.append({"scene_id": "", "episode_id": "", "error": "expected episode record mapping"})
             continue
         try:
-            has_official_markers = "run_config" in rec or "executor_mode" in rec
-            is_modern_runner = has_official_markers or is_modern_runner_report_mapping(rec)
-            if has_official_markers and (
+            rep_format = classify_episode_report_format(rec)
+            is_persisted_official = rep_format == "persisted_receipt"
+            is_runner_summary = rep_format == "runner_summary"
+            if is_persisted_official and (
                 "status" not in rec or not isinstance(rec["status"], str) or not rec["status"].strip()
             ):
                 raise ValueError("missing or non-string status in persisted official record")
-            # 统一在入口规范化 status 一次，并将 error 与 crashed 归入同一崩溃有效状态（保留原错误原因）
-            norm_status = ""
-            if "status" in rec and rec["status"] is not None:
+            if is_runner_summary and (
+                "scene_id" not in rec or not isinstance(rec["scene_id"], str) or not rec["scene_id"].strip()
+            ):
+                raise ValueError("missing or non-string scene_id in runner summary record")
+            # 先按格式确定声明状态，再据此校验 subtasks（缺 status 的非持久化摘要统一视作待完整 subtasks 校验的 ok）
+            if "status" in rec:
                 if not isinstance(rec["status"], str) or rec["status"].strip().lower() not in ("ok", "crashed", "error"):
                     raise ValueError(f"invalid status {rec['status']!r}")
                 norm_status = rec["status"].strip().lower()
+            else:
+                norm_status = "ok"
             raw_subs = rec.get("subtasks")
             if "subtasks" in rec:
                 if not isinstance(raw_subs, (list, tuple)) or any(not isinstance(sub, Mapping) for sub in raw_subs):
@@ -1174,7 +1180,7 @@ def summarize_official_benchmark_records(
             if raw_subs is not None:
                 allow_crashed_sub = norm_status in ("error", "crashed")
                 for sub in raw_subs:
-                    if has_official_markers:
+                    if is_persisted_official:
                         spec_err = validate_official_subtask_spec_consistency(
                             sub,
                             require_spec_keys=False,
@@ -1182,7 +1188,7 @@ def summarize_official_benchmark_records(
                         )
                         if spec_err is not None:
                             raise ValueError(spec_err)
-                    elif is_modern_runner:
+                    elif is_runner_summary:
                         nested_err = validate_parity_subtask_nested_types(sub)
                         if nested_err is not None:
                             raise ValueError(nested_err)
@@ -1264,9 +1270,9 @@ def summarize_official_benchmark_records(
                 if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
                     raise ValueError("invalid incomplete_surround_frames")
             # 结构校验通过后仅计算一次有效评分状态（error 与 crashed 统一归为 crashed 并保留原错误原因），直接透传展平函数
-            norm_rec = {**rec, "status": (norm_status or "ok")}
+            norm_rec = {**rec, "status": norm_status}
             run_cfg_rec = norm_rec.get("run_config")
-            rec_fmt = "persisted_receipt" if has_official_markers else "auto"
+            rec_fmt = "auto" if rep_format == "legacy_record" else rep_format
             parity_err = detect_ingest_parity_violation(
                 norm_rec,
                 run_config=(run_cfg_rec if isinstance(run_cfg_rec, Mapping) else None),

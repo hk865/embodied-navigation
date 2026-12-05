@@ -121,12 +121,19 @@ class TreeGraphRetriever:
         self._topo_explicit_snaps: dict[
             tuple[int, int], tuple[frozenset[str], dict[str, int]]
         ] = {}
+        self._topo_explicit_snap_owners: dict[
+            tuple[int, int], set[tuple[str, tuple[int, int]]]
+        ] = {}
         self._topo_ordinary_events: dict[
             str, dict[tuple[int, int], tuple[Any, set[str], tuple[Any, ...], int | None] | None]
         ] = {}
+        self._topo_ordinary_snaps: dict[tuple[int, int], frozenset[str]] = {}
         self._geom_skel_snapshots: dict[
             tuple[int, int],
-            dict[str, tuple[Any, str, str, tuple[Any, ...], int, int]],
+            tuple[
+                frozenset[str],
+                dict[str, tuple[Any, str, str, tuple[Any, ...], int, int]],
+            ],
         ] = {}
         self._compiled_geom_eids: dict[str, set[str]] = {}
         self._active_geom_edges: dict[str, tuple[tuple[Any, ...], str, str, int, int]] = {}
@@ -357,12 +364,22 @@ class TreeGraphRetriever:
             sid: {int(hr.pose_revision): int(hr.published_ns) for hr in rev_list}
             for sid, rev_list in ledger._submap_revisions.items()
         }
+        ledger_obs_map: dict[str, dict[str, Any]] = {
+            str(oid): {
+                "observation_id": str(obs.observation_id),
+                "submap_id": str(obs.submap_id),
+                "timestamp_ns": int(obs.timestamp_ns),
+            }
+            for oid, obs in ledger._observations.items()
+        }
+        recompiled_topo_keys: set[str] = set()
         if hybrid_store is not None:
             with hybrid_store._lock:
-                self._sync_hybrid_store(
+                recompiled_topo_keys = self._sync_hybrid_store(
                     hybrid_store,
                     obs_by_id=obs_by_id,
                     ledger_pose_map=ledger_pose_map,
+                    ledger_obs_map=ledger_obs_map,
                     as_of_ns=as_of_ns,
                     pose_revision=pose_revision,
                     published_ns=hybrid_published_ns,
@@ -371,14 +388,17 @@ class TreeGraphRetriever:
                     skeleton_only=skeleton_only,
                     skeleton_valid_until_ns=skeleton_valid_until_ns,
                 )
-        elif instances_changed and self._active_skeleton_attachments:
-            # 仅实例状态变更且未重入混合库时，按历史正支持区间刷新已编译拓扑边的次级实例链接
-            for edge_key in sorted(self._topo_explicit_events.keys() | self._topo_ordinary_events.keys()):
-                if self._topo_explicit_events.get(edge_key) or self._topo_explicit_snaps:
-                    self._recompile_skeleton_edge_from_snapshots(
-                        edge_key=edge_key,
-                        obs_by_id=obs_by_id,
-                    )
+        if instances_changed:
+            # 无论当前是否仍有活跃骨架边（含显式/普通历史已关闭场景），实例历史变更时重算受影响拓扑边次级链接
+            all_topo_keys = sorted(
+                (self._topo_explicit_events.keys() | self._topo_ordinary_events.keys())
+                - recompiled_topo_keys
+            )
+            for edge_key in all_topo_keys:
+                self._recompile_skeleton_edge_from_snapshots(
+                    edge_key=edge_key,
+                    obs_by_id=obs_by_id,
+                )
 
         added_apps = self.appearance_index.sync_from_ledger(ledger, as_of_ns=as_of_ns)
         self._build_appearance_cross_view_edges(
@@ -659,6 +679,7 @@ class TreeGraphRetriever:
         *,
         obs_by_id,
         ledger_pose_map: Mapping[str, Mapping[int, int]] | None = None,
+        ledger_obs_map: Mapping[str, Mapping[str, Any]] | None = None,
         as_of_ns,
         pose_revision,
         published_ns,
@@ -666,15 +687,26 @@ class TreeGraphRetriever:
         skeleton_pose_revision: int | None = None,
         skeleton_only: bool = False,
         skeleton_valid_until_ns: Mapping[str, int] | None = None,
-    ):
+    ) -> set[str]:
+        def _resolve_obs_rec(oid: str) -> Mapping[str, Any] | None:
+            if oid in obs_by_id:
+                return obs_by_id[oid]
+            if ledger_obs_map and oid in ledger_obs_map:
+                return ledger_obs_map[oid]
+            return None
+
         def evidence(record, sources, *, apply_query_filter: bool = True):
             ids = set(sources) | {record.anchor_observation_id}
             if not sources:
                 # 早于逐实体贡献者列表的旧档案仍可能依赖其他输入锚点；此时纳入该子图内全部潜在贡献锚点。
                 ids.update(oid for oid in hybrid_store.anchor_poses_world
                            if hybrid_store.anchor_submaps.get(oid, record.submap_id) == record.submap_id)
-            if not ids.issubset(obs_by_id):
-                return None
+            obs_lookup: dict[str, Mapping[str, Any]] = {}
+            for oid in ids:
+                rec_o = obs_by_id.get(oid) if apply_query_filter else _resolve_obs_rec(oid)
+                if rec_o is None:
+                    return None
+                obs_lookup[oid] = rec_o
             # 仅当调用方显式提供独立骨架发布时钟（skeleton_published_ns）时才与几何刷新/重聚类时钟解耦；
             # 未提供独立骨架时钟（如直接以 hybrid_published_ns 同步整库）时沿用混合库发布时间与修订
             is_topo_skel = getattr(record, "relation", None) in ("doorway_pass", "stair_link")
@@ -687,7 +719,7 @@ class TreeGraphRetriever:
             ns = max(
                 base_pub_ns,
                 int(getattr(record, "learned_ns", 0)),
-                *(obs_by_id[oid]["timestamp_ns"] for oid in ids),
+                *(int(obs_lookup[oid]["timestamp_ns"]) for oid in ids),
             )
             rev = int(getattr(record, "pose_revision", 0))
             record_revision = rev
@@ -703,8 +735,8 @@ class TreeGraphRetriever:
                 else {}
             )
             for oid in ids:
-                obs_ts = int(obs_by_id[oid]["timestamp_ns"])
-                sid = obs_by_id[oid]["submap_id"]
+                obs_ts = int(obs_lookup[oid]["timestamp_ns"])
+                sid = obs_lookup[oid]["submap_id"]
                 history = self.graph._submap_pose_history.get(sid, {})
                 if use_explicit_skel_clock:
                     assert target_skel_ts is not None
@@ -740,7 +772,9 @@ class TreeGraphRetriever:
                     dep = hybrid_store.resolved_revisions.get(oid, fallback_unmapped)
                     rev = max(rev, dep)
                     if dep in history:
-                        ns = max(ns, history[dep][0])
+                        ns = max(ns, int(history[dep][0]))
+                    elif not apply_query_filter and ledger_pose_map and dep in ledger_pose_map.get(sid, {}):
+                        ns = max(ns, int(ledger_pose_map[sid][dep]))
                     elif dep or oid in hybrid_store.resolved_revisions:
                         return None
             if use_explicit_skel_clock:
@@ -756,16 +790,24 @@ class TreeGraphRetriever:
             return ns, rev
 
         geometries: dict[str, tuple[str, int, int]] = {}
+        geometries_unfiltered: dict[str, tuple[str, int, int]] = {}
         for obj in [*hybrid_store.planar_patches, *hybrid_store.objects]:
             plane = hasattr(obj, "plane_id")
-            bound = evidence(obj, obj.source_observation_ids if plane else obj.observation_ids)
-            if bound is None:
-                continue
-            ts, rev = bound
             raw_id = obj.plane_id if plane else obj.object_id
             nid = f"inst:{raw_id}"
             if plane or raw_id.startswith("geom_") or nid in self._ledger_instance_nids:
                 nid = f"geom:{raw_id}"
+            bound_raw = evidence(
+                obj,
+                obj.source_observation_ids if plane else obj.observation_ids,
+                apply_query_filter=False,
+            )
+            if bound_raw is not None:
+                geometries_unfiltered[raw_id] = (nid, int(bound_raw[0]), int(bound_raw[1]))
+            bound = evidence(obj, obj.source_observation_ids if plane else obj.observation_ids)
+            if bound is None:
+                continue
+            ts, rev = bound
             geometries[raw_id] = (nid, ts, rev)
             if skeleton_only:
                 # 仅发布拓扑骨架变更时不改写既有几何节点与体素索引，防止覆写近期已提交的局部修正
@@ -801,18 +843,16 @@ class TreeGraphRetriever:
                 required_revision=rev, parent_ids=(self._obs_seg_id[anchor],),
                 submap_id=obj.submap_id, observation_id=anchor)
 
-        # 非拓扑几何骨架边（如 anchored_to / supports）按混合库自身发布历史独立维护，不受拓扑空快照回放篡改
+        # 非拓扑几何骨架边（如 anchored_to / supports）按几何自身时钟/修订与查询解耦维护
         if not skeleton_only:
             self._sync_geometric_skeleton_edges(
                 hybrid_store=hybrid_store,
                 evidence=evidence,
-                obs_by_id=obs_by_id,
-                geometries=geometries,
+                resolve_obs_rec=_resolve_obs_rec,
+                geometries=geometries_unfiltered,
                 as_of_ns=as_of_ns,
                 pose_revision=pose_revision,
                 published_ns=published_ns,
-                skeleton_published_ns=skeleton_published_ns,
-                skeleton_pose_revision=skeleton_pose_revision,
             )
 
         # 显式拓扑骨架快照若自身时间或修订超出本次查询前缀，跳过拓扑写入，绝不用查询上界篡改快照真实发布修订
@@ -826,7 +866,7 @@ class TreeGraphRetriever:
                 and pose_revision is not None
                 and explicit_snap_rev > int(pose_revision)
             ):
-                return
+                return set()
             topo_edges_in_store = [
                 e
                 for e in hybrid_store.skeleton_edges
@@ -834,7 +874,7 @@ class TreeGraphRetriever:
             ]
             if explicit_snap_rev is None and not topo_edges_in_store:
                 if pose_revision is not None and int(hybrid_store.pose_revision) > int(pose_revision):
-                    return
+                    return set()
 
             # 先在查询过滤前确定每条边的固有发布 (e_ts, e_rev)，再按 (as_of_ns, pose_revision) 过滤
             desired_topo: dict[str, tuple[Any, set[str], tuple[Any, ...], int, int]] = {}
@@ -861,26 +901,33 @@ class TreeGraphRetriever:
                     (explicit_snap_ts, int(e_rev))
                 ] = (edge, source_ids, sig, vu_map.get(edge_key))
 
-            if explicit_snap_rev is not None:
-                snap_abs_rev = int(explicit_snap_rev)
-                present_keys = frozenset(desired_topo.keys())
-                self._topo_explicit_snaps[(explicit_snap_ts, snap_abs_rev)] = (
-                    present_keys,
-                    vu_map,
+            snap_abs_rev = (
+                int(explicit_snap_rev)
+                if explicit_snap_rev is not None
+                else max([int(hybrid_store.pose_revision), *unfiltered_revs])
+            )
+            snap_key_exp = (explicit_snap_ts, snap_abs_rev)
+            if explicit_snap_rev is not None or pose_revision is None or snap_abs_rev <= int(pose_revision):
+                member_keys = (
+                    frozenset(desired_topo.keys())
+                    if explicit_snap_rev is not None
+                    else frozenset(str(e.edge_id) for e in topo_edges_in_store)
                 )
-                for ek, ev_map in self._topo_explicit_events.items():
-                    if ek not in present_keys:
-                        ev_map.pop((explicit_snap_ts, snap_abs_rev), None)
-            else:
-                snap_abs_rev = max(
-                    [int(hybrid_store.pose_revision), *unfiltered_revs]
-                )
-                if pose_revision is None or snap_abs_rev <= int(pose_revision):
-                    raw_topo_keys = frozenset(str(e.edge_id) for e in topo_edges_in_store)
-                    self._topo_explicit_snaps[(explicit_snap_ts, snap_abs_rev)] = (
-                        raw_topo_keys,
-                        vu_map,
+                self._topo_explicit_snaps[snap_key_exp] = (member_keys, vu_map)
+                new_owned = {
+                    (ek, (explicit_snap_ts, int(ev[4])))
+                    for ek, ev in desired_topo.items()
+                }
+                prev_owned = self._topo_explicit_snap_owners.get(snap_key_exp, set())
+                for removed_ek, removed_ev_key in prev_owned - new_owned:
+                    still_owned = any(
+                        (removed_ek, removed_ev_key) in owned
+                        for other_sk, owned in self._topo_explicit_snap_owners.items()
+                        if other_sk != snap_key_exp
                     )
+                    if not still_owned:
+                        self._topo_explicit_events.get(removed_ek, {}).pop(removed_ev_key, None)
+                self._topo_explicit_snap_owners[snap_key_exp] = new_owned
 
             affected_keys = sorted(
                 self._topo_explicit_events.keys()
@@ -894,13 +941,16 @@ class TreeGraphRetriever:
                     edge_key=edge_key,
                     obs_by_id=obs_by_id,
                 )
-            return
+            return set(affected_keys)
 
-        # 普通 sync_from_sources 路径：仅处理拓扑骨架边并写入 _topo_ordinary_events，与显式快照互通撤销/重放
+        # 普通 sync_from_sources 路径：按实际发布键记录完整成员集与正事件，合并后再统一去重与按前缀产生撤销
+        topo_edges_ord = [
+            e
+            for e in hybrid_store.skeleton_edges
+            if getattr(e, "relation", None) in ("doorway_pass", "stair_link")
+        ]
         desired_topo_ord: dict[str, tuple[Any, set[str], tuple[Any, ...], int, int]] = {}
-        for edge in hybrid_store.skeleton_edges:
-            if getattr(edge, "relation", None) not in ("doorway_pass", "stair_link"):
-                continue
+        for edge in topo_edges_ord:
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             source_ids = set(edge.source_observation_ids) | {anchor, end}
@@ -911,35 +961,83 @@ class TreeGraphRetriever:
             sig = skeleton_edge_version_sig(edge)
             desired_topo_ord[str(edge.edge_id)] = (edge, source_ids, sig, int(ts), int(rev))
 
-        revoke_ns = int(as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
-        upper_r = int(pose_revision) if pose_revision is not None else None
-        fallback_revoke_rev = int(
-            pose_revision
-            if pose_revision is not None
-            else max(0, self._last_pose_revision, hybrid_store.pose_revision)
+        if published_ns is not None:
+            ord_pub_ts = int(published_ns)
+        elif hybrid_store.published_ns is not None:
+            ord_pub_ts = int(hybrid_store.published_ns)
+        elif as_of_ns is not None:
+            ord_pub_ts = int(as_of_ns)
+        else:
+            ord_pub_ts = max(
+                [
+                    0,
+                    *(v[3] for v in desired_topo_ord.values()),
+                    *(int(o["timestamp_ns"]) for o in obs_by_id.values()),
+                ]
+            )
+        if hybrid_store.pose_revision > 0 and (
+            pose_revision is None or int(hybrid_store.pose_revision) <= int(pose_revision)
+        ):
+            ord_pub_rev = int(hybrid_store.pose_revision)
+        elif pose_revision is not None:
+            ord_pub_rev = int(pose_revision)
+        else:
+            ord_pub_rev = max(
+                0,
+                int(self._last_pose_revision),
+                int(hybrid_store.pose_revision),
+                *(v[4] for v in desired_topo_ord.values()),
+            )
+        ord_snap_key = (ord_pub_ts, ord_pub_rev)
+        has_prior_topo_history = bool(
+            self._topo_explicit_events
+            or self._topo_explicit_snaps
+            or self._topo_ordinary_events
+            or self._topo_ordinary_snaps
+            or self._active_skeleton_attachments
         )
-        just_revoked_info: dict[str, tuple[int, int]] = {}
-        for old_eid in list(self._active_skeleton_attachments.keys()):
-            if old_eid in desired_topo_ord:
-                continue
-            active_att = self._active_skeleton_attachments.get(old_eid)
-            if active_att is None:
-                continue
-            if upper_r is not None and active_att[4] > upper_r:
-                continue
-            edge_revoke_rev = fallback_revoke_rev
-            self._topo_ordinary_events.setdefault(old_eid, {})[
-                (revoke_ns, edge_revoke_rev)
-            ] = None
-            just_revoked_info[old_eid] = (revoke_ns, edge_revoke_rev)
-            self._recompile_skeleton_edge_from_snapshots(
-                edge_key=old_eid,
-                obs_by_id=obs_by_id,
+        # 当历史尚无任何拓扑骨架边且本次普通库亦无拓扑边时，不写入空快照，防止隔离前缀回放误覆盖后续显式重放
+        if (topo_edges_ord or has_prior_topo_history) and (
+            (as_of_ns is None or ord_pub_ts <= int(as_of_ns))
+            and (pose_revision is None or ord_pub_rev <= int(pose_revision))
+        ):
+            self._topo_ordinary_snaps[ord_snap_key] = frozenset(
+                str(e.edge_id) for e in topo_edges_ord
             )
 
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_topo_ord.items():
+            edge_until_ns = (
+                int(skeleton_valid_until_ns[edge_key])
+                if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
+                else None
+            )
+            self._topo_ordinary_events.setdefault(edge_key, {})[
+                (int(ts), int(rev))
+            ] = (edge, source_ids, sig, edge_until_ns)
+
+        affected_ord = sorted(
+            self._topo_explicit_events.keys()
+            | self._topo_ordinary_events.keys()
+            | self._compiled_skel_graph_eids.keys()
+            | self._compiled_skel_tree_links.keys()
+            | self._active_skeleton_attachments.keys()
+        )
+        later_ord_snaps = any(
+            k > ord_snap_key for k in self._topo_ordinary_snaps
+        )
+        has_any_explicit = bool(self._topo_explicit_events or self._topo_explicit_snaps)
+        recompiled_ord: set[str] = set()
+        for edge_key in affected_ord:
             existing_att = self._active_skeleton_attachments.get(edge_key)
-            if existing_att is not None and existing_att[0] == sig:
+            cur_item = desired_topo_ord.get(edge_key)
+            if (
+                not has_any_explicit
+                and not later_ord_snaps
+                and cur_item is not None
+                and existing_att is not None
+                and existing_att[0] == cur_item[2]
+            ):
+                edge, source_ids, _sig, _ts, _rev = cur_item
                 _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = existing_att
                 anchor = edge.anchor_observation_id
                 end = edge.end_anchor_observation_id or anchor
@@ -959,9 +1057,6 @@ class TreeGraphRetriever:
                     if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
                     else None
                 )
-                use_rev_ord = bool(
-                    self._topo_explicit_events.get(edge_key) or self._topo_explicit_snaps
-                )
                 self._reconcile_skeleton_secondary_instances(
                     edge_id=str(edge.edge_id),
                     source_ids=source_ids,
@@ -970,70 +1065,41 @@ class TreeGraphRetriever:
                     write_rev=edge_rev,
                     tree_links=cur_tree_links,
                     max_instance_learned_ns=edge_until_ns,
-                    revision_ordered=use_rev_ord,
+                    revision_ordered=False,
                 )
+                recompiled_ord.add(edge_key)
                 continue
-            skel_eid = f"topo_skel:{edge.edge_id}"
-            if edge_key in just_revoked_info:
-                prior_ts, prior_rev = just_revoked_info[edge_key]
-                write_ts = max(ts, prior_ts)
-                write_rev = max(rev, prior_rev)
-            elif skel_eid in self.graph._edge_history or skel_eid in self.graph._revocations:
-                edge_limit_ts = max(ts, revoke_ns)
-                prior_keys = [
-                    k
-                    for k in (
-                        *self.graph._edge_history.get(skel_eid, {}).keys(),
-                        *self.graph._revocations.get(skel_eid, ()),
-                    )
-                    if k[0] <= edge_limit_ts and (upper_r is None or k[1] <= upper_r)
-                ]
-                if prior_keys:
-                    prior_rev = max(int(k[1]) for k in prior_keys)
-                    write_ts = max(ts, revoke_ns)
-                    write_rev = max(rev, prior_rev)
-                else:
-                    write_ts = ts
-                    write_rev = rev
-            else:
-                write_ts = ts
-                write_rev = rev
-            edge_until_ns = (
-                int(skeleton_valid_until_ns[edge_key])
-                if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
-                else None
-            )
-            self._topo_ordinary_events.setdefault(edge_key, {})[
-                (write_ts, write_rev)
-            ] = (edge, source_ids, sig, edge_until_ns)
             self._recompile_skeleton_edge_from_snapshots(
                 edge_key=edge_key,
                 obs_by_id=obs_by_id,
             )
+            recompiled_ord.add(edge_key)
+        return recompiled_ord
 
     def _sync_geometric_skeleton_edges(
         self,
         *,
         hybrid_store: HybridSceneStore,
         evidence: Any,
-        obs_by_id: Mapping[str, Any],
+        resolve_obs_rec: Any,
         geometries: dict[str, tuple[str, int, int]],
         as_of_ns: int | None,
         pose_revision: int | None,
         published_ns: int | None,
-        skeleton_published_ns: int | None,
-        skeleton_pose_revision: int | None,
     ) -> None:
-        """按非拓扑几何骨架边自身的发布历史与保存端点维护图边，防止旧快照抹除更新的 anchored_to/supports 边。"""
-        desired_geom: dict[str, tuple[Any, str, str, tuple[Any, ...], int, int]] = {}
-        for edge in hybrid_store.skeleton_edges:
+        """按非拓扑几何骨架边自身的发布时钟/修订与查询解耦维护图边，防止窄查询或换锚乱序抹除最新正/反边。"""
+        geom_edges_in_store = [
+            e
+            for e in hybrid_store.skeleton_edges
+            if getattr(e, "relation", "") not in ("doorway_pass", "stair_link")
+        ]
+        all_geom_edges: dict[str, tuple[Any, str, str, tuple[Any, ...], int, int]] = {}
+        for edge in geom_edges_in_store:
             relation = getattr(edge, "relation", "")
-            if relation in ("doorway_pass", "stair_link"):
-                continue
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             source_ids = set(edge.source_observation_ids) | {anchor, end}
-            bound = evidence(edge, source_ids)
+            bound = evidence(edge, source_ids, apply_query_filter=False)
             if bound is None:
                 continue
             write_ts, write_rev = int(bound[0]), int(bound[1])
@@ -1044,53 +1110,84 @@ class TreeGraphRetriever:
                     nid = f"inst:{raw_id}"
                     if raw_id not in geometries and nid in self._ledger_instance_nids:
                         snap = self.graph._nodes.get(nid)
-                        snap = (
-                            snap.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision)
-                            if snap is not None
-                            else None
-                        )
+                        snap = snap.resolve_snapshot(as_of_ns=None, pose_revision=None) if snap is not None else None
                         if snap is not None:
-                            geometries[raw_id] = (nid, snap.ts_ns, snap.pose_revision)
+                            geometries[raw_id] = (nid, int(snap.ts_ns), int(snap.pose_revision))
                 parent, child = geometries.get(edge.parent_id), geometries.get(edge.child_id)
-            if relation == "anchored_to" and edge.parent_id in obs_by_id:
-                parent = (f"obs:{edge.parent_id}", obs_by_id[edge.parent_id]["timestamp_ns"], 0)
+            if relation == "anchored_to":
+                obs_parent = resolve_obs_rec(edge.parent_id)
+                if obs_parent is not None:
+                    parent = (f"obs:{edge.parent_id}", int(obs_parent["timestamp_ns"]), 0)
             if parent is None or child is None:
                 continue
             src_nid, dst_nid = parent[0], child[0]
             write_ts = max(write_ts, int(parent[1]), int(child[1]))
             write_rev = max(write_rev, int(parent[2]), int(child[2]))
             sig = skeleton_edge_version_sig(edge)
-            desired_geom[str(edge.edge_id)] = (edge, src_nid, dst_nid, sig, write_ts, write_rev)
+            all_geom_edges[str(edge.edge_id)] = (edge, src_nid, dst_nid, sig, write_ts, write_rev)
 
         if published_ns is not None:
             g_ts = int(published_ns)
         elif hybrid_store.published_ns is not None:
             g_ts = int(hybrid_store.published_ns)
-        elif skeleton_published_ns is not None:
-            g_ts = int(skeleton_published_ns)
         elif as_of_ns is not None:
             g_ts = int(as_of_ns)
         else:
-            g_ts = max((v[4] for v in desired_geom.values()), default=0)
+            g_ts = max((v[4] for v in all_geom_edges.values()), default=0)
 
-        if skeleton_pose_revision is not None:
-            g_rev = max(int(skeleton_pose_revision), int(hybrid_store.pose_revision))
-        else:
-            g_rev = max(
-                [int(hybrid_store.pose_revision), *(int(v[5]) for v in desired_geom.values())]
-            )
+        g_rev = max(
+            [int(hybrid_store.pose_revision), *(int(v[5]) for v in all_geom_edges.values())]
+        )
 
+        # 仅当该几何快照自身属于本次 (as_of_ns, pose_revision) 前缀时才写入快照台账，防止窄查询覆写未来宽快照
+        snap_in_prefix = (as_of_ns is None or g_ts <= int(as_of_ns)) and (
+            pose_revision is None or g_rev <= int(pose_revision)
+        )
+        desired_geom = {
+            ek: item
+            for ek, item in all_geom_edges.items()
+            if (as_of_ns is None or item[4] <= int(as_of_ns))
+            and (pose_revision is None or item[5] <= int(pose_revision))
+        }
+        raw_geom_keys = frozenset(str(e.edge_id) for e in geom_edges_in_store)
         snap_key = (g_ts, g_rev)
+
+        if not snap_in_prefix:
+            # 窄查询遇到未来混合库时：仅发射自己落在查询前缀内的几何边，绝不写入缺失或删除快照
+            for ek, (edge, src_nid, dst_nid, sig, write_ts, write_rev) in desired_geom.items():
+                prev = self._active_geom_edges.get(ek)
+                if prev is not None and prev[0] == sig and prev[1] == src_nid and prev[2] == dst_nid:
+                    continue
+                skel_eid = f"topo_skel:{ek}"
+                self.graph.add_edge(
+                    GraphEdge(
+                        skel_eid,
+                        src_nid,
+                        dst_nid,
+                        EDGE_TOPO_ADJACENCY,
+                        0.85,
+                        learned_ns=write_ts,
+                        pose_revision=write_rev,
+                        metadata={"relation": edge.relation},
+                        distance_gated=True,
+                    ),
+                    bidirectional=True,
+                    revision_ordered=False,
+                )
+                self._compiled_geom_eids.setdefault(ek, set()).add(skel_eid)
+                self._active_geom_edges[ek] = (sig, src_nid, dst_nid, write_ts, write_rev)
+            return
+
         later_snaps_exist = any(
             (k[1], k[0]) > (snap_key[1], snap_key[0])
             for k in self._geom_skel_snapshots
         )
-        self._geom_skel_snapshots[snap_key] = desired_geom
+        self._geom_skel_snapshots[snap_key] = (raw_geom_keys, desired_geom)
 
         if not later_snaps_exist:
-            # 顺序递增发布：相同签名不重复重建，避免额外累加图构建/重定向计数
+            # 顺序递增发布：相同签名不重复重建，避免额外累加图构建/重定向计数；仍在原始集合中的不可见成员不产删边
             for old_ek in list(self._active_geom_edges.keys()):
-                if old_ek in desired_geom:
+                if old_ek in desired_geom or old_ek in raw_geom_keys:
                     continue
                 _osig, _osrc, _odst, o_ts, o_rev = self._active_geom_edges[old_ek]
                 if (g_rev, g_ts) < (o_rev, o_ts):
@@ -1126,11 +1223,11 @@ class TreeGraphRetriever:
                 self._active_geom_edges[ek] = (sig, src_nid, dst_nid, write_ts, write_rev)
             return
 
-        # 检测到乱序几何快照到达：按 (g_rev, g_ts) 时间线从各快照已保存端点重编受影响几何边
+        # 检测到乱序几何快照到达：按 (g_rev, g_ts) 时间线从各快照已保存端点重编受影响几何边；有后继替换时不写 None 覆盖新端点
         affected_geom = sorted(
             self._compiled_geom_eids.keys()
             | self._active_geom_edges.keys()
-            | {ek for snap_d in self._geom_skel_snapshots.values() for ek in snap_d.keys()}
+            | {ek for _raw, snap_d in self._geom_skel_snapshots.values() for ek in snap_d.keys()}
         )
         timeline = sorted(self._geom_skel_snapshots.keys(), key=lambda k: (k[1], k[0]))
         for ek in affected_geom:
@@ -1138,11 +1235,15 @@ class TreeGraphRetriever:
                 self.graph.remove_edge(geid)
             self._active_geom_edges.pop(ek, None)
             emitted: dict[int, tuple[tuple[Any, ...], str, str, int, int]] = {}
+            absent_at: set[int] = set()
             last_in_rev: dict[int, tuple[tuple[Any, ...], str, str]] = {}
             for idx, sk in enumerate(timeline):
-                item = self._geom_skel_snapshots[sk].get(ek)
+                raw_keys, snap_d = self._geom_skel_snapshots[sk]
+                item = snap_d.get(ek)
                 if item is None:
-                    last_in_rev.pop(sk[1], None)
+                    if ek not in raw_keys:
+                        absent_at.add(idx)
+                        last_in_rev.pop(sk[1], None)
                     continue
                 edge, src_nid, dst_nid, sig, write_ts, write_rev = item
                 prev_r = last_in_rev.get(sk[1])
@@ -1171,25 +1272,27 @@ class TreeGraphRetriever:
 
             for idx, info in emitted.items():
                 s_ts, s_rev = timeline[idx]
-                sig, src_nid, dst_nid, _wt, _wr = info
                 close_keys: list[tuple[int, int]] = []
                 for j in range(idx + 1, len(timeline)):
                     n_ts, n_rev = timeline[j]
                     if n_rev != s_rev:
                         continue
-                    n_info = emitted.get(j)
-                    if n_info is None or n_info[:3] != (sig, src_nid, dst_nid):
+                    if j in absent_at:
                         close_keys.append((n_ts, n_rev))
+                        break
+                    if j in emitted and emitted[j][:3] != info[:3]:
+                        # 已有后继正边在同修订替代旧端点：保留新端点，绝不写入 None 覆盖新边
                         break
                 seen_hr: set[int] = set()
                 for j in range(idx + 1, len(timeline)):
                     n_ts, n_rev = timeline[j]
                     if n_rev <= s_rev or n_rev in seen_hr:
                         continue
-                    seen_hr.add(n_rev)
-                    n_info = emitted.get(j)
-                    if n_info is None or n_info[:3] != (sig, src_nid, dst_nid):
+                    if j in absent_at:
+                        seen_hr.add(n_rev)
                         close_keys.append((n_ts, n_rev))
+                    elif j in emitted:
+                        seen_hr.add(n_rev)
                 skel_eid = f"topo_skel:{ek}"
                 for c_ts, c_rev in close_keys:
                     for full_eid in (skel_eid, skel_eid + "::rev"):
@@ -1197,9 +1300,11 @@ class TreeGraphRetriever:
                             self.graph._edge_history[full_eid][(c_ts, c_rev)] = None
                             self.graph._refresh_latest_edge(full_eid)
 
-            if timeline and emitted.get(len(timeline) - 1) is not None:
-                last_info = emitted[len(timeline) - 1]
-                self._active_geom_edges[ek] = last_info
+            if emitted:
+                last_emit_idx = max(emitted.keys())
+                has_later_absence = any(j > last_emit_idx for j in absent_at)
+                if not has_later_absence:
+                    self._active_geom_edges[ek] = emitted[last_emit_idx]
 
     def _rebuild_region_graph_node(self, rid: str) -> None:
         """确定性重建区域图节点快照，保留非骨架来源及剩余有效骨架边的贡献。"""
@@ -1399,15 +1504,17 @@ class TreeGraphRetriever:
         ord_ev = self._topo_ordinary_events.get(edge_key, {})
         has_explicit = bool(exp_pos or self._topo_explicit_snaps)
 
-        # 合并同一骨架 ID 来自普通同步与显式快照的全部发布/撤销事件；显式优先级覆盖同键空位
+        # 合并同一骨架 ID 来自普通同步与显式快照的全部发布/撤销事件；同签名去重延后至合并后的第一遍中统一执行
         merged: dict[tuple[int, int], tuple[Any, set[str], tuple[Any, ...], int | None] | None] = {}
+        for snap_key, present_keys in self._topo_ordinary_snaps.items():
+            if edge_key not in present_keys:
+                merged[snap_key] = None
         for k, val in ord_ev.items():
             merged[k] = val
-        for snap_key, (present_keys, vu_map) in self._topo_explicit_snaps.items():
+        for snap_key, (present_keys, _vu_map) in self._topo_explicit_snaps.items():
             if edge_key not in present_keys and snap_key not in exp_pos:
                 merged[snap_key] = None
         for k, val in exp_pos.items():
-            # 若已有同键显式 vu_map 覆盖（如显式 valid_until），保留之
             merged[k] = val
 
         if not merged:
