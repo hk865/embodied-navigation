@@ -758,11 +758,6 @@ def _profile_from_source(source: Any, *, benchmark: str = "") -> tuple[str | Non
         return (name, profile.success_distance_m if profile else None) if name else None
     if not isinstance(source, Mapping):
         return None
-    name = next((
-        str(source[key]).strip()
-        for key in ("official_profile_name", "parity_profile_name", "name")
-        if source.get(key)
-    ), "")
     radius_raw = next((
         source[key]
         for key in ("official_success_distance_m", "success_distance_m", "radius_m")
@@ -770,15 +765,28 @@ def _profile_from_source(source: Any, *, benchmark: str = "") -> tuple[str | Non
     ), None)
     radius = _to_finite_float(radius_raw)
     radius = radius if math.isfinite(radius) else None
-    if not name and radius is not None:
-        name = _infer_profile_name(benchmark, radius) or ""
-    if name or radius is not None:
-        profile = BENCHMARK_PROFILES.get(name)
-        return name or None, radius if radius is not None else (profile.success_distance_m if profile else None)
+    dedicated_name = next((
+        str(source[key]).strip()
+        for key in ("official_profile_name", "parity_profile_name")
+        if source.get(key)
+    ), "")
+    if dedicated_name:
+        profile = BENCHMARK_PROFILES.get(dedicated_name)
+        return dedicated_name, radius if radius is not None else (profile.success_distance_m if profile else None)
     for key in ("parity_profile", "profile_definition"):
         nested = _profile_from_source(source.get(key), benchmark=benchmark)
         if nested is not None:
             return nested
+    generic_name = str(source.get("name") or "").strip()
+    has_definition_fields = any(key in source for key in ("success_distance_m", "radius_m", "column", "criterion"))
+    has_outer_profile_fields = any(
+        key in source for key in ("official_profile_name", "parity_profile_name", "parity_profile", "profile_definition")
+    )
+    if generic_name in BENCHMARK_PROFILES and (has_definition_fields or not has_outer_profile_fields):
+        profile = BENCHMARK_PROFILES[generic_name]
+        return generic_name, radius if radius is not None else profile.success_distance_m
+    if radius is not None:
+        return _infer_profile_name(benchmark, radius), radius
     return None
 
 

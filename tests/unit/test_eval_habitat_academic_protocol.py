@@ -144,6 +144,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
     def test_replay_honors_legacy_stretch_profile_fields(self) -> None:
         cases = (
             ("summary_parity_profile", {"parity_profile": "objectnav_v2_stretch"}, {}),
+            ("summary_generic_name", {"name": "run_x", "parity_profile": "objectnav_v2_stretch"}, {}),
             ("summary_profile_definition", {"profile_definition": {
                 "name": "objectnav_v2_stretch", "success_distance_m": 0.1,
             }}, {}),
@@ -284,6 +285,41 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             record["dual_radius_summary"]["metric_metadata"]["dual_gate_1_8m"]["surface_distance_source"],
             "center_fallback",
         )
+
+    def test_legacy_sr_only_row_has_same_stop_source_online_and_replay(self) -> None:
+        goal = OfficialGoalObject(
+            object_id="obj_target", category="chair", position_hab=(1.0, 0.0, 0.0),
+            view_points_hab=((0.9, 0.0, 0.0),),
+        )
+        subtask = OfficialSubtaskGoal(
+            subtask_index=1, subtask_id="g1", target_category="chair", goal_type="object",
+            instruction="find chair", goals=(goal,), stop_radius_m=0.25,
+        )
+        episode = OfficialEpisodeSpec(
+            benchmark="objectnav_v2", episode_id="ep1", scene_id="00800-test", scene_code="00800",
+            scene_dataset_config="", start_position_hab=(0.0, 0.0, 0.0),
+            start_rotation_xyzw=(0.0, 0.0, 0.0, 1.0), subtasks=(subtask,),
+        )
+        old_row = {"subtask_id": "g1", "sr": 1.0, "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}
+        run_config = {
+            "parity_profile": {"name": "hm3d_objectnav_v2"},
+            "strict_ingest_parity": True, "ingest_views": "front", "surround_mode": "none",
+        }
+        online = _enrich_episode_record(
+            episode, {"subtasks": [old_row]}, resolved_scene="scene.glb", run_config=run_config,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report_dir = root / "episode"
+            report_dir.mkdir()
+            (report_dir / "habitat_eval_report.json").write_text(json.dumps({
+                "benchmark": "objectnav_v2", "scene_id": episode.scene_id,
+                "episode_id": episode.episode_id, "status": "ok",
+                "run_config": run_config, "subtasks": [old_row],
+            }), encoding="utf-8")
+            replay = replay_run_directory(root)
+        self.assertEqual(online["academic_protocol"]["stop_event_source"], "legacy_inferred")
+        self.assertEqual(replay["academic_protocol"]["stop_event_source"], "legacy_inferred")
 
     def test_dual_gate_metadata_distinguishes_surface_and_center(self) -> None:
         base = {"stop_called": True, "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}

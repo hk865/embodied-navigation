@@ -1342,7 +1342,7 @@ def _enrich_episode_record(
         "run_config": run_config,
     }
     episode_protocol = build_academic_protocol(
-        enriched_subs,
+        episode_parity_records,
         run_configs=[run_config], episode_runs=[episode_run], executor_mode=EXECUTOR_MODE,
     )
 
