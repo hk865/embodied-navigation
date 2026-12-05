@@ -57,6 +57,12 @@ _STRETCH_CONFIG = "https://github.com/facebookresearch/habitat-challenge/blob/ma
 _OVON_MEASURE = "https://github.com/naokiyokoyama/ovon/blob/main/ovon/measurements/nav.py"
 _GOAT_MEASURE = "https://github.com/Ram81/goat-bench/blob/main/goat_bench/measurements/nav.py"
 
+DEFAULT_PARITY_PROFILES: dict[str, str] = {
+    "objectnav_v2": "hm3d_objectnav_v2",
+    "hm3d_ovon": "hm3d_ovon",
+    "goat": "goat_bench_025m",
+}
+
 BENCHMARK_PROFILES = {
     p.name: p for p in (
         BenchmarkScorerProfile("objectnav_v2_stretch", "viewpoint_geodesic", 0.1, source=_STRETCH_CONFIG),
@@ -136,21 +142,99 @@ def _to_finite_float(val: Any) -> float:
     return out if math.isfinite(out) else float("inf")
 
 
+def _resolve_stop_event(
+    subtask_row: Mapping[str, Any],
+    trace_audit: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """返回 STOP 判定及其证据来源，区分环境显式记录与旧日志推断。"""
+    if isinstance(subtask_row.get("stop_called"), bool):
+        return bool(subtask_row["stop_called"]), "explicit_env_stop"
+    if trace_audit is not None and isinstance(trace_audit.get("stop_called_accepted"), bool):
+        if trace_audit["stop_called_accepted"]:
+            return True, "explicit_env_stop"
+    term = str(subtask_row.get("termination_reason") or "").strip().lower()
+    if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
+        return True, "legacy_inferred"
+    if float(subtask_row.get("sr", 0.0) or 0.0) > 0.0:
+        return True, "legacy_inferred"
+    return False, "legacy_inferred"
+
+
 def _infer_stop_called(
     subtask_row: Mapping[str, Any],
     trace_audit: Mapping[str, Any] | None = None,
 ) -> bool:
-    if isinstance(subtask_row.get("stop_called"), bool):
-        return bool(subtask_row["stop_called"])
-    if trace_audit is not None and isinstance(trace_audit.get("stop_called_accepted"), bool):
-        if trace_audit["stop_called_accepted"]:
-            return True
-    term = str(subtask_row.get("termination_reason") or "").strip().lower()
-    if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
-        return True
-    if float(subtask_row.get("sr", 0.0) or 0.0) > 0.0:
-        return True
-    return False
+    return _resolve_stop_event(subtask_row, trace_audit)[0]
+
+
+def dual_gate_metadata(surface_distance_source: str) -> dict[str, Any]:
+    """标注双门诊断的非官方属性及欧氏距离实际来源。"""
+    return {
+        "diagnostic_only": True,
+        "surface_distance_source": (
+            "measured_surface" if surface_distance_source == "measured_surface" else "center_fallback"
+        ),
+    }
+
+
+def aggregate_dual_gate_metadata(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """汇总双门距离来源；任一目标回退中心距即如实标注为中心距。"""
+    sources = [
+        str((r.get("metric_metadata") or {}).get("dual_gate_1_8m", {}).get("surface_distance_source", ""))
+        for r in records
+    ]
+    source = "measured_surface" if sources and all(s == "measured_surface" for s in sources) else "center_fallback"
+    return dual_gate_metadata(source)
+
+
+def build_academic_protocol(
+    parity_rows: Sequence[Mapping[str, Any]],
+    *,
+    run_configs: Sequence[Mapping[str, Any]] = (),
+    executor_mode: str = "privileged_navmesh_follower",
+) -> dict[str, Any]:
+    """构建样本范围、STOP 证据与视觉记忆耦合的学术协议声明。"""
+    scenes = {
+        str(row.get("scene_code") or row.get("scene_id") or "")
+        for row in parity_rows if row.get("scene_code") or row.get("scene_id")
+    }
+    episodes = {
+        (str(row.get("scene_id") or ""), str(row.get("episode_id") or ""))
+        for row in parity_rows if row.get("episode_id")
+    }
+    sources = {
+        str(row.get("stop_event_source") or (
+            "explicit_env_stop" if isinstance(row.get("stop_called"), bool) else "legacy_inferred"
+        ))
+        for row in parity_rows
+    }
+    if not sources:
+        stop_source = "legacy_inferred"
+    elif sources == {"explicit_env_stop"}:
+        stop_source = "explicit_env_stop"
+    elif sources == {"legacy_inferred"}:
+        stop_source = "legacy_inferred"
+    else:
+        stop_source = "mixed"
+    coupled = [
+        bool(cfg.get("strict_ingest_parity"))
+        and (
+            str(cfg.get("ingest_views") or "") == "surround4"
+            or str(cfg.get("surround_mode") or "") in ("separate4", "mosaic2x2")
+        )
+        for cfg in run_configs if isinstance(cfg, Mapping)
+    ]
+    return {
+        "executor_mode": str(executor_mode),
+        "comparable_to_unprivileged_leaderboard": False,
+        "sample_scope": {
+            "num_scenes": len(scenes),
+            "num_episodes": len(episodes),
+            "is_full_official_split": False,
+        },
+        "stop_event_source": stop_source,
+        "view_memory_coupled": bool(coupled) and all(coupled),
+    }
 
 
 def _classify_failure_bucket(
@@ -236,7 +320,7 @@ def evaluate_subtask_parity(
     min_geo = _to_finite_float(subtask_row.get("min_gt_geo_m"))
     min_euc = _to_finite_float(subtask_row.get("min_gt_euc_m"))
     recorded_osr = float(subtask_row.get("osr", 0.0) or 0.0) > 0.0
-    stop_called = _infer_stop_called(subtask_row, trace_audit)
+    stop_called, stop_event_source = _resolve_stop_event(subtask_row, trace_audit)
     reached_map = subtask_row.get("reached_by_radius")
     first_stop_reached_map = subtask_row.get("first_stop_reached_by_radius")
 
@@ -381,6 +465,10 @@ def evaluate_subtask_parity(
         "included": bool(valid_gt and bucket != "crashed"),
         "outcome_bucket": bucket,
         "stop_called": bool(stop_called),
+        "stop_event_source": stop_event_source,
+        "metric_metadata": {
+            "dual_gate_1_8m": dual_gate_metadata(str(subtask_row.get("surface_distance_source") or "")),
+        },
         "first_stop_attempted": (
             explicit_attempt if isinstance(explicit_attempt, bool)
             else (True if first_event or vp_stop_called else None)
@@ -512,7 +600,9 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         1 for r in records if r.get("valid_gt", True) and r.get("outcome_bucket") == "crashed"
     )
     n_denom_with_crashed = n + n_crashed_valid_gt
+    dual_meta = aggregate_dual_gate_metadata(records)
     out: dict[str, Any] = {
+        "metric_metadata": {"dual_gate_1_8m": dual_meta},
         "n_total": len(records),
         "n_included": n,
         "n_valid_gt_with_crashed": n_denom_with_crashed,
@@ -539,6 +629,7 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         osr_all = round(osr_hits / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
         spl_all = round(spl_sum / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
         out["columns"][col_name] = {
+            **({"metric_metadata": {"dual_gate_1_8m": dual_meta}} if col_name == "dual_gate_1_8m" else {}),
             "sr": sr_ok,
             "sr_completed_ok": sr_ok,
             "sr_including_crashed": sr_all,
@@ -590,6 +681,9 @@ def replay_run_directory(
     manifest_path = root / "manifest.json"
     manifest_info: dict[str, Any] = {}
     corrupt_reports: dict[str, str] = {}
+    report_run_configs: list[Mapping[str, Any]] = []
+    observed_benchmarks: set[str] = set()
+    observed_executor_modes: set[str] = set()
     if manifest_path.is_file():
         try:
             manifest_info = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -665,6 +759,12 @@ def replay_run_directory(
                 str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )
             trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
+            if isinstance(run_cfg, Mapping):
+                report_run_configs.append(run_cfg)
+            if rep.get("benchmark"):
+                observed_benchmarks.add(str(rep["benchmark"]))
+            if rep.get("executor_mode"):
+                observed_executor_modes.add(str(rep["executor_mode"]))
             scene_recs = []
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):
@@ -758,8 +858,36 @@ def replay_run_directory(
         b = str(r.get("outcome_bucket") or "unknown")
         bucket_counts[b] = int(bucket_counts.get(b, 0)) + 1
 
+    summary_info: dict[str, Any] = {}
+    summary_path = root / "summary.json"
+    if summary_path.is_file():
+        try:
+            loaded_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_summary, dict):
+                summary_info = loaded_summary
+        except (OSError, ValueError):
+            summary_info = {}
+    profile_name = (
+        manifest_info.get("official_profile_name")
+        or summary_info.get("official_profile_name")
+        or (DEFAULT_PARITY_PROFILES.get(next(iter(observed_benchmarks))) if len(observed_benchmarks) == 1 else None)
+    )
+    profile = BENCHMARK_PROFILES.get(str(profile_name or ""))
+    executor_mode = (
+        summary_info.get("executor_mode")
+        or (next(iter(observed_executor_modes)) if len(observed_executor_modes) == 1 else "privileged_navmesh_follower")
+    )
+    protocol = build_academic_protocol(records, run_configs=report_run_configs, executor_mode=str(executor_mode))
+    if isinstance(summary_info.get("academic_protocol"), Mapping):
+        recorded_protocol = dict(summary_info["academic_protocol"])
+        for key in ("executor_mode", "view_memory_coupled"):
+            if key in recorded_protocol:
+                protocol[key] = recorded_protocol[key]
     return {
         "run_dir_name": root.name,
+        "official_profile_name": profile.name if profile else profile_name,
+        "official_success_distance_m": profile.success_distance_m if profile else None,
+        "academic_protocol": protocol,
         "manifest": {
             "batch": manifest_info.get("batch"),
             "git_commit": manifest_info.get("git_commit"),
@@ -889,8 +1017,10 @@ __all__ = [
     "BENCHMARK_PROFILES",
     "BenchmarkScorerProfile",
     "DEFAULT_PARITY_COLUMNS",
+    "DEFAULT_PARITY_PROFILES",
     "DEV_5_SCENES",
     "audit_cot_trace_file",
+    "build_academic_protocol",
     "build_dual_radius_summary",
     "classify_scene_split",
     "evaluate_subtask_parity",

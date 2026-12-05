@@ -38,7 +38,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--profile",
         choices=("all", *tuple(BENCHMARK_PROFILES.keys())),
         default="all",
-        help="Optional benchmark profile highlight (default: all columns).",
+        help=(
+            "Optional benchmark profile highlight (default: all columns). ObjectNav fallback is "
+            "hm3d_objectnav_v2 (0.25 m); choose objectnav_v2_stretch for Stretch (0.1 m). "
+            "Recorded artifact profiles take precedence during replay."
+        ),
     )
     parser.add_argument(
         "--out-json",

@@ -36,9 +36,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--benchmark", choices=OFFICIAL_BENCHMARKS, required=True)
     parser.add_argument("--parity-profile", choices=sorted(BENCHMARK_PROFILES),
-                        help="Headline scoring profile. ObjectNav CLI defaults to HM3Dv2 Stretch (0.1 m).")
+                        help=(
+                            "Headline scoring profile. ObjectNav defaults to hm3d_objectnav_v2 (0.25 m); "
+                            "pass --parity-profile objectnav_v2_stretch for Stretch (0.1 m)."
+                        ))
     parser.add_argument("--goat-object-category-pool", action="store_true",
-                        help="Accept every instance in the GOAT object task category.")
+                        help=(
+                            "Accept every instance in the GOAT object task category only; "
+                            "image and language/description tasks remain bound to their target instance."
+                        ))
     parser.add_argument("--stop-advances-subtask", action="store_true",
                         help="Advance the sequential task at its first STOP.")
     parser.add_argument("--pre-stop-sensor-gate", action="store_true",
@@ -120,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             args.episodes_manifest,
             seed=int(args.seed),
             metadata={"benchmark": args.benchmark, "scenes": list(args.scenes or [])},
+            parity_profile=args.parity_profile,
         )
         print(json.dumps({"episodes_manifest": str(out_manifest), "count": len(sampled)}, ensure_ascii=False, indent=2))
         return 0
@@ -189,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         scene_dataset_config=args.scene_dataset,
         scene_root=(args.scene_root or None),
         output_dir=args.output_dir,
-        parity_profile=args.parity_profile or ("objectnav_v2_stretch" if args.benchmark == "objectnav_v2" else None),
+        parity_profile=args.parity_profile,
         goat_object_category_pool=args.goat_object_category_pool,
         stop_advances_subtask=args.stop_advances_subtask,
         pre_stop_sensor_gate=args.pre_stop_sensor_gate,

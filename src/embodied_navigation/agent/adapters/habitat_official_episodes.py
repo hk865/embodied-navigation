@@ -37,6 +37,9 @@ from embodied_navigation.agent.tools.observation_views import (
 from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
     DEFAULT_PARITY_COLUMNS,
+    DEFAULT_PARITY_PROFILES,
+    aggregate_dual_gate_metadata,
+    build_academic_protocol,
     build_dual_radius_summary,
     classify_scene_split,
     evaluate_subtask_parity,
@@ -54,11 +57,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 
 OFFICIAL_BENCHMARKS: tuple[str, ...] = ("objectnav_v2", "hm3d_ovon", "goat")
 
-_DEFAULT_PARITY_PROFILE: dict[str, str] = {
-    "objectnav_v2": "hm3d_objectnav_v2",
-    "hm3d_ovon": "hm3d_ovon",
-    "goat": "goat_bench_025m",
-}
+_DEFAULT_PARITY_PROFILE = DEFAULT_PARITY_PROFILES
 
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -331,7 +330,7 @@ def _build_subtask_instruction(
     stop_radius_m: float,
     lang_desc: str = "",
 ) -> str:
-    if goal_type == "description" and lang_desc:
+    if goal_type in ("description", "language") and lang_desc:
         return (
             f"Find the specific '{target_category}' matching description: \"{lang_desc}\". "
             f"Verify its appearance/location contrastively, approach within {stop_radius_m:.2f} m "
@@ -571,7 +570,7 @@ def _parse_goat_subtasks(
                         ig_hfov = None
                 if ig_pos is None or ig_rot is None or ig_hfov is None or not 0 < ig_hfov < 180:
                     input_error = input_error or "invalid_reference_camera"
-        elif goal_type == "description" and (len(norm_goals) != 1 or not lang_desc):
+        elif goal_type in ("description", "language") and (len(norm_goals) != 1 or not lang_desc):
             input_error = input_error or "missing_or_ambiguous_description"
 
         instr = custom_instr or _build_subtask_instruction(
@@ -867,9 +866,17 @@ def export_episodes_manifest(
     *,
     seed: int = 42,
     metadata: Mapping[str, Any] | None = None,
+    parity_profile: str | None = None,
 ) -> Path:
     """将固定 episode 子集清单以原子方式冻结导出到 JSON，供 2×2 消融四臂复用。"""
     target = Path(out_path)
+    benchmarks = {ep.benchmark for ep in episodes}
+    if not benchmarks and metadata and metadata.get("benchmark"):
+        benchmarks = {normalize_benchmark_name(str(metadata["benchmark"]))}
+    default_profile = (
+        parity_profile or (_DEFAULT_PARITY_PROFILE.get(next(iter(benchmarks))) if len(benchmarks) == 1 else None)
+    )
+    profile = BENCHMARK_PROFILES.get(default_profile or "")
     seen_occ: dict[tuple[str, str], int] = {}
     rows: list[dict[str, Any]] = []
     for idx, ep in enumerate(episodes):
@@ -893,6 +900,8 @@ def export_episodes_manifest(
         "schema": "embodied_navigation.episodes_manifest.v1",
         "seed": int(seed),
         "count": len(rows),
+        "official_profile_name": profile.name if profile else default_profile,
+        "official_success_distance_m": profile.success_distance_m if profile else None,
         "episodes": rows,
     }
     if metadata:
@@ -1071,6 +1080,8 @@ def _format_shared_dual_column(
     non_transport_denom = max(0, n_valid_gt_with_crashed - int(n_transport_errors))
     non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
     return {
+        **({"metric_metadata": dict((dual_summary.get("metric_metadata") or {}).get("dual_gate_1_8m") or {})}
+           if column == "dual_gate_1_8m" else {}),
         "sr": sr_all,
         "sr_including_crashed": sr_all,
         "sr_completed_ok": sr_ok,
@@ -1117,6 +1128,7 @@ def summarize_official_benchmark_records(
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     parity_rows = _extract_parity_rows(records)
+    run_configs = [r["run_config"] for r in records if isinstance(r.get("run_config"), Mapping)]
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
     crashed = sum(1 for r in records if r.get("status") == "crashed")
     n_transport_errors = sum(
@@ -1224,7 +1236,12 @@ def summarize_official_benchmark_records(
         "benchmark": bench,
         "executor_mode": EXECUTOR_MODE,
         "parity_profile": profile.name,
+        "official_profile_name": profile.name,
+        "official_success_distance_m": profile.success_distance_m,
         "profile_definition": {**asdict(profile), "comparator": profile.comparator},
+        "academic_protocol": build_academic_protocol(
+            parity_rows, run_configs=run_configs, executor_mode=EXECUTOR_MODE,
+        ),
         "vlm_region_summary_metrics": reg_summary_agg,
         "observed_ingest_view_names": sorted(observed_views_agg),
         "missing_ingest_view_names": sorted(missing_views_agg),
@@ -1311,6 +1328,14 @@ def _enrich_episode_record(
         sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
+    episode_protocol = build_academic_protocol(
+        [
+            {**sub, "scene_id": ep.scene_id, "scene_code": ep.scene_code, "episode_id": out_ep_id}
+            for sub in enriched_subs
+        ],
+        run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+    )
+
     # 严格先行使用原始未清洗字段做整集一致性校验（共用 detect_ingest_parity_violation，与续跑/离线口径 1:1）
     raw_obs_views = rep.get("observed_ingest_view_names")
     raw_miss_views = rep.get("missing_ingest_view_names")
@@ -1348,6 +1373,9 @@ def _enrich_episode_record(
         fallback_subs = [
             {
                 "subtask_id": st.subtask_id,
+                "scene_id": ep.scene_id,
+                "scene_code": ep.scene_code,
+                "episode_id": out_ep_id,
                 "valid_gt": not bool(_goal_input_error(st.goals)),
                 "termination_reason": err_msg,
             }
@@ -1357,6 +1385,11 @@ def _enrich_episode_record(
             "status": "crashed",
             "executor_mode": EXECUTOR_MODE,
             "benchmark": ep.benchmark,
+            "official_profile_name": profile_key,
+            "official_success_distance_m": BENCHMARK_PROFILES[profile_key].success_distance_m,
+            "academic_protocol": build_academic_protocol(
+                fallback_subs, run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+            ),
             "episode_id": out_ep_id,
             **dup_meta,
             "scene_id": ep.scene_id,
@@ -1374,10 +1407,20 @@ def _enrich_episode_record(
             "subtasks": fallback_subs,
         }
 
+    dual_summary = dict(rep.get("dual_radius_summary") or {})
+    dual_metadata = dict(dual_summary.get("metric_metadata") or {})
+    dual_metadata.setdefault(
+        "dual_gate_1_8m",
+        aggregate_dual_gate_metadata([sub["official_parity"] for sub in enriched_subs]),
+    )
+    dual_summary["metric_metadata"] = dual_metadata
     out_rec = {
         "status": "ok",
         "executor_mode": EXECUTOR_MODE,
         "benchmark": ep.benchmark,
+        "official_profile_name": profile_key,
+        "official_success_distance_m": BENCHMARK_PROFILES[profile_key].success_distance_m,
+        "academic_protocol": episode_protocol,
         "episode_id": out_ep_id,
         **dup_meta,
         "scene_id": ep.scene_id,
@@ -1403,7 +1446,7 @@ def _enrich_episode_record(
         "total_primitives": rep.get("total_primitives", 0),
         "wall_s": rep.get("wall_s", 0.0),
         "vlm_region_summary_metrics": dict(rep.get("vlm_region_summary_metrics") or {}),
-        "dual_radius_summary": rep.get("dual_radius_summary") or {},
+        "dual_radius_summary": dual_summary,
         "subtasks": enriched_subs,
     }
     if not ok_parity:
@@ -1458,6 +1501,28 @@ def _arm_directory_lock(out_root: Path):
         except OSError:
             pass
         os.close(lock_fd)
+
+
+def _expand_goat_object_category_pool(
+    episodes: Sequence[OfficialEpisodeSpec],
+    *,
+    enabled: bool,
+) -> list[OfficialEpisodeSpec]:
+    """仅扩展 object 子任务类别池，图像与语言子任务保持实例绑定。"""
+    if not enabled:
+        return list(episodes)
+    expanded: list[OfficialEpisodeSpec] = []
+    for ep in episodes:
+        subtasks: list[OfficialSubtaskGoal] = []
+        for st in ep.subtasks:
+            if st.goal_type == "object" and st.category_goal_pool is not None:
+                pool = st.category_goal_pool
+                st = replace(st, goals=pool, input_error=_goal_input_error(pool), closest_goal_object_id=None)
+            elif st.goal_type == "object" and not ep.goat_object_category_pool and st.closest_goal_object_id:
+                st = replace(st, input_error="missing_full_object_category_pool")
+            subtasks.append(st)
+        expanded.append(replace(ep, subtasks=tuple(subtasks), goat_object_category_pool=True))
+    return expanded
 
 
 def run_official_benchmark(
@@ -1560,18 +1625,7 @@ def run_official_benchmark(
                 )
 
     if goat_object_category_pool and bench == "goat":
-        expanded = []
-        for ep in episodes:
-            subtasks = []
-            for st in ep.subtasks:
-                if st.goal_type == "object" and st.category_goal_pool is not None:
-                    pool = st.category_goal_pool
-                    st = replace(st, goals=pool, input_error=_goal_input_error(pool), closest_goal_object_id=None)
-                elif st.goal_type == "object" and not ep.goat_object_category_pool and st.closest_goal_object_id:
-                    st = replace(st, input_error="missing_full_object_category_pool")
-                subtasks.append(st)
-            expanded.append(replace(ep, subtasks=tuple(subtasks), goat_object_category_pool=True))
-        episodes = expanded
+        episodes = _expand_goat_object_category_pool(episodes, enabled=True)
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     with _arm_directory_lock(out_root):
@@ -1747,7 +1801,12 @@ def _run_official_benchmark_locked(
     if not episodes:
         atomic_write_json(
             out_root / "manifest.json",
-            {"arm_signature": arm_signature, "planned_subtasks": []},
+            {
+                "arm_signature": arm_signature,
+                "planned_subtasks": [],
+                "official_profile_name": profile.name,
+                "official_success_distance_m": profile.success_distance_m,
+            },
         )
         empty = summarize_official_benchmark_records(
             [], benchmark=bench, total_target_episodes=0, parity_profile=profile.name,
@@ -1756,6 +1815,9 @@ def _run_official_benchmark_locked(
         empty["memory_backend"] = mem_backend
         empty["ingest_views"] = ing_views
         empty["surround_mode"] = resolved_surround_mode
+        empty["academic_protocol"]["view_memory_coupled"] = bool(
+            strict_ingest_parity and (ing_views == "surround4" or resolved_surround_mode != "none")
+        )
         empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
         return empty
@@ -1881,6 +1943,8 @@ def _run_official_benchmark_locked(
             "report_path": str(art_path.relative_to(out_root)),
             "episode_sha256": slot_cfg["episode_sha256"],
             "run_config_sha256": slot_cfg["fingerprint_sha256"],
+            "official_profile_name": profile.name,
+            "official_success_distance_m": profile.success_distance_m,
             **({"source_episode_id": ep.episode_id, "occurrence_index": occ} if occ > 1 else {}),
         }
         for slot_idx, (ep, eff_ep_id, art_path, occ, slot_cfg) in enumerate(ep_slots)
@@ -1888,7 +1952,12 @@ def _run_official_benchmark_locked(
     ]
     atomic_write_json(
         out_root / "manifest.json",
-        {"arm_signature": arm_signature, "planned_subtasks": manifest},
+        {
+            "arm_signature": arm_signature,
+            "planned_subtasks": manifest,
+            "official_profile_name": profile.name,
+            "official_success_distance_m": profile.success_distance_m,
+        },
     )
 
     records_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
@@ -1953,8 +2022,24 @@ def _run_official_benchmark_locked(
             if (occ > 1 or eff_ep_id != ep.episode_id)
             else {}
         )
+        failure_subtasks = [
+            {
+                "subtask_id": st.subtask_id,
+                "scene_id": ep.scene_id,
+                "scene_code": ep.scene_code,
+                "episode_id": eff_ep_id,
+                "valid_gt": not bool(_goal_input_error(st.goals)),
+                "termination_reason": (subtask_errors or {}).get(st.subtask_id, reason),
+            }
+            for st in ep.subtasks
+        ]
         record = {
             "status": "crashed", "executor_mode": EXECUTOR_MODE, "error": reason, "benchmark": ep.benchmark,
+            "official_profile_name": run_config["parity_profile"]["name"],
+            "official_success_distance_m": run_config["parity_profile"]["success_distance_m"],
+            "academic_protocol": build_academic_protocol(
+                failure_subtasks, run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+            ),
             "episode_id": eff_ep_id, **dup_meta, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
             "run_config": run_config, "subtasks_count": len(ep.subtasks),
@@ -1962,14 +2047,7 @@ def _run_official_benchmark_locked(
             "observed_ingest_view_names": sorted(str(v) for v in observed_views),
             "missing_ingest_view_names": sorted(str(v) for v in missing_views),
             "incomplete_surround_frames": int(incomplete_frames),
-            "subtasks": [
-                {
-                    "subtask_id": st.subtask_id,
-                    "valid_gt": not bool(_goal_input_error(st.goals)),
-                    "termination_reason": (subtask_errors or {}).get(st.subtask_id, reason),
-                }
-                for st in ep.subtasks
-            ],
+            "subtasks": failure_subtasks,
         }
         art_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(art_path, record)
