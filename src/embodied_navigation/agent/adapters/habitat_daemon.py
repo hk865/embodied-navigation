@@ -2941,25 +2941,26 @@ class HabitatWorldDaemon:
                     ),
                 )
                 best_row = dict(best_src)
-                merged_disc_id: str | None = None
+                merged_companion: Mapping[str, Any] | None = None
                 best_inst_id = str(best_row.get("_instance_id") or "")
                 best_lbl_norm = str(best_row.get("_label_norm") or "")
+                same_lbl_ns_inst_rows = [
+                    r
+                    for r in rows
+                    if r.get("_instance_id")
+                    and str(r.get("_label_norm") or "") == best_lbl_norm
+                    and int(r["learned_ns"]) == int(best_row["learned_ns"])
+                ]
+                same_lbl_ns_insts = {str(r.get("_instance_id") or "") for r in same_lbl_ns_inst_rows}
+                same_lbl_ns_unverified_discs = [
+                    r
+                    for r in rows
+                    if "_discovery_id" in r
+                    and not str(r.get("_verified_instance_id") or "")
+                    and str(r.get("_label_norm") or "") == best_lbl_norm
+                    and int(r["learned_ns"]) == int(best_row["learned_ns"])
+                ]
                 if "box_px" not in best_row and best_inst_id:
-                    same_lbl_ns_insts = {
-                        str(r.get("_instance_id") or "")
-                        for r in rows
-                        if r.get("_instance_id")
-                        and str(r.get("_label_norm") or "") == best_lbl_norm
-                        and int(r["learned_ns"]) == int(best_row["learned_ns"])
-                    }
-                    same_lbl_ns_unverified_discs = [
-                        r
-                        for r in rows
-                        if "_discovery_id" in r
-                        and not str(r.get("_verified_instance_id") or "")
-                        and str(r.get("_label_norm") or "") == best_lbl_norm
-                        and int(r["learned_ns"]) == int(best_row["learned_ns"])
-                    ]
 
                     def _is_confirmed_same_obj(disc_row: Mapping[str, Any]) -> bool:
                         v_id = str(disc_row.get("_verified_instance_id") or "")
@@ -2977,7 +2978,8 @@ class HabitatWorldDaemon:
                         (
                             r
                             for r in rows
-                            if "box_px" in r
+                            if "_discovery_id" in r
+                            and "box_px" in r
                             and int(r["_match_tier"]) == int(best_row["_match_tier"])
                             and _is_confirmed_same_obj(r)
                         ),
@@ -2990,21 +2992,45 @@ class HabitatWorldDaemon:
                         best_row["box_source"] = "verified_deferred_discovery"
                         best_row["box_source_discovery_id"] = box_donor.get("_discovery_id", "")
                         best_row["box_learned_ns"] = int(box_donor["learned_ns"])
-                        merged_disc_id = str(box_donor.get("_discovery_id") or "")
+                        merged_companion = box_donor
+                elif "_discovery_id" in best_row:
+                    # 当已验证发现行或 1:1 同帧发现领跑时，同样只与其唯一对应实例对称合并去重，绝不误删其他独立实例
+                    best_v_id = str(best_row.get("_verified_instance_id") or "")
+                    if best_v_id:
+                        paired_inst = next(
+                            (
+                                r
+                                for r in rows
+                                if str(r.get("_instance_id") or "") == best_v_id
+                                and int(r["_match_tier"]) == int(best_row["_match_tier"])
+                            ),
+                            None,
+                        )
+                    elif (
+                        len(same_lbl_ns_insts) == 1
+                        and len(same_lbl_ns_unverified_discs) == 1
+                        and int(same_lbl_ns_inst_rows[0]["_match_tier"]) == int(best_row["_match_tier"])
+                    ):
+                        paired_inst = same_lbl_ns_inst_rows[0]
+                    else:
+                        paired_inst = None
+                    if paired_inst is not None:
+                        merged_companion = paired_inst
                 frame_best_hit[oid_k] = best_row
+                # 保留除最优行与已合并配对行外的全部独立实例与未合并发现，避免发现行领跑时丢失较低分独立实例
                 extra_rows = sorted(
                     (
                         dict(r)
                         for r in rows
-                        if r is not best_src
-                        and "_discovery_id" in r
-                        and (not merged_disc_id or str(r.get("_discovery_id") or "") != merged_disc_id)
+                        if r is not best_src and r is not merged_companion
                     ),
                     key=lambda item: (
                         -int(item["_match_tier"]),
                         -float(item["_raw_score"]),
                         -int(item["learned_ns"]),
-                        str(item.get("_discovery_id") or ""),
+                        -1 if "box_px" in item else 0,
+                        0 if "_instance_id" in item else 1,
+                        str(item.get("_instance_id") or item.get("_discovery_id") or ""),
                     ),
                 )
                 frame_all_hits[oid_k] = [best_row, *extra_rows]

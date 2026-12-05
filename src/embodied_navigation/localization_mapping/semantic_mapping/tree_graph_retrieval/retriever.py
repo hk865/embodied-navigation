@@ -667,7 +667,13 @@ class TreeGraphRetriever:
                     rev = max(rev, bound_rev)
                     ns = max(ns, pub_ns, obs_ts)
                 else:
-                    dep = hybrid_store.resolved_revisions.get(oid, record_revision)
+                    # 缺失 resolved_revisions 的旧档沿用当前全局 pose_revision，防止旧归档在低修订重放中被误判为有效
+                    fallback_unmapped = (
+                        int(hybrid_store.pose_revision)
+                        if getattr(hybrid_store, "legacy_missing_revisions", False)
+                        else record_revision
+                    )
+                    dep = hybrid_store.resolved_revisions.get(oid, fallback_unmapped)
                     rev = max(rev, dep)
                     if dep in history:
                         ns = max(ns, history[dep][0])
@@ -752,6 +758,33 @@ class TreeGraphRetriever:
             else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
         )
         upper_r = int(pose_revision) if pose_revision is not None else None
+        # 骨架前缀版本必须同时受 skeleton_pose_revision 与 pose_revision 上界约束
+        if skeleton_pose_revision is not None and upper_r is not None:
+            eff_skel_upper_rev: int | None = min(int(skeleton_pose_revision), upper_r)
+        elif skeleton_pose_revision is not None:
+            eff_skel_upper_rev = int(skeleton_pose_revision)
+        else:
+            eff_skel_upper_rev = upper_r
+
+        def _select_visible_skeleton_att(
+            hist_vers: Sequence[tuple[Any, ...]],
+            *,
+            max_ts: int,
+            max_rev: int | None,
+        ) -> tuple[Any, ...] | None:
+            visible = [
+                v
+                for v in hist_vers
+                if int(v[3]) <= int(max_ts) and (max_rev is None or int(v[4]) <= int(max_rev))
+            ]
+            if not visible:
+                return None
+            # 按目标前缀时钟选取当时最新可见版本（同 (ts, rev) 并列时以后写入者为准，避免删除墓碑遮蔽同刻替换边）
+            return max(
+                enumerate(visible),
+                key=lambda iv: (int(iv[1][3]), int(iv[1][4]), iv[0]),
+            )[1]
+
         fallback_revoke_rev = int(
             pose_revision
             if pose_revision is not None
@@ -762,18 +795,13 @@ class TreeGraphRetriever:
             hist_vers = self._skeleton_attachment_history.get(old_eid, ())
             cur_item = desired_skel.get(old_eid)
             if skeleton_published_ns is not None:
-                visible_vers = [
-                    v
-                    for v in hist_vers
-                    if int(v[3]) <= revoke_ns and (upper_r is None or int(v[4]) <= upper_r)
-                ]
-                if not visible_vers:
+                vis_ver = _select_visible_skeleton_att(
+                    hist_vers,
+                    max_ts=revoke_ns,
+                    max_rev=eff_skel_upper_rev,
+                )
+                if vis_ver is None:
                     continue
-                # 按目标前缀时钟选取当时最新可见版本（同 (ts, rev) 并列时以后写入者为准，避免删除墓碑遮蔽同刻替换边）
-                vis_ver = max(
-                    enumerate(visible_vers),
-                    key=lambda iv: (int(iv[1][3]), int(iv[1][4]), iv[0]),
-                )[1]
             else:
                 active_att = self._active_skeleton_attachments.get(old_eid)
                 if active_att is None:
@@ -854,20 +882,16 @@ class TreeGraphRetriever:
         for edge_key, (edge, source_ids, sig, ts, rev) in desired_skel.items():
             existing_att = self._active_skeleton_attachments.get(edge_key)
             if existing_att is not None:
-                hist_for_key = [
-                    v
-                    for v in self._skeleton_attachment_history.get(edge_key, ())
-                    if int(v[3]) <= int(ts) and (upper_r is None or int(v[4]) <= upper_r)
-                ]
-                latest_at_ts = (
-                    max(
-                        enumerate(hist_for_key),
-                        key=lambda iv: (int(iv[1][3]), int(iv[1][4]), iv[0]),
-                    )[1]
-                    if (skeleton_published_ns is not None and hist_for_key)
-                    else existing_att
-                )
-                if latest_at_ts[0] == sig:
+                # 显式时间轴下严格按 (ts, eff_skel_upper_rev) 查找可见历史版本；缺失时不得回退到未来/高修订 active 记录
+                if skeleton_published_ns is not None:
+                    latest_at_ts = _select_visible_skeleton_att(
+                        self._skeleton_attachment_history.get(edge_key, ()),
+                        max_ts=int(ts),
+                        max_rev=eff_skel_upper_rev,
+                    )
+                else:
+                    latest_at_ts = existing_att
+                if latest_at_ts is not None and latest_at_ts[0] == sig:
                     if edge.relation in ("doorway_pass", "stair_link"):
                         _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = latest_at_ts
                         anchor = edge.anchor_observation_id
@@ -904,17 +928,23 @@ class TreeGraphRetriever:
                 write_rev = max(rev, prior_rev)
             elif skel_eid in self.graph._edge_history or skel_eid in self.graph._revocations:
                 edge_limit_ts = max(ts, revoke_ns)
+                rev_limit = eff_skel_upper_rev if skeleton_published_ns is not None else upper_r
                 prior_keys = [
                     k
                     for k in (
                         *self.graph._edge_history.get(skel_eid, {}).keys(),
                         *self.graph._revocations.get(skel_eid, ()),
                     )
-                    if k[0] <= edge_limit_ts and (upper_r is None or k[1] <= upper_r)
+                    if k[0] <= edge_limit_ts and (rev_limit is None or k[1] <= rev_limit)
                 ]
-                prior_rev = max((int(k[1]) for k in prior_keys), default=0)
-                write_ts = max(ts, revoke_ns)
-                write_rev = max(rev, prior_rev)
+                if prior_keys:
+                    prior_ts = max(int(k[0]) for k in prior_keys)
+                    prior_rev = max(int(k[1]) for k in prior_keys)
+                    write_ts = max(ts, prior_ts if skeleton_published_ns is not None else revoke_ns)
+                    write_rev = max(rev, prior_rev)
+                else:
+                    write_ts = ts
+                    write_rev = rev
             else:
                 write_ts = ts
                 write_rev = rev

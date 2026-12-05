@@ -376,68 +376,84 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
             self.assertAlmostEqual(float(hits_st[1]["score"]), 0.10, places=6)
             self.assertEqual(hits_st[1].get("box_px"), [10, 20, 30, 40])
 
-            # 同帧 1 个 lamp (0.99) 实例 + 2 个同标签同 learned_ns 未绑定 lamp 发现 (0.40/0.30)：两侧非唯一，绝不拼框
-            d_dual_disc = HabitatWorldDaemon(
-                sim=_SurroundDummySim(use_sensor_states=True),
-                output_dir=root / "d_dual_disc",
-                vision_client=None,
-                memory_backend="tree_graph",
-                ingest_views="front",
-            )
-            d_dual_disc.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="lamp")
-            kf_dd = d_dual_disc.current_kf_id or ""
-            assert d_dual_disc.causal_ledger is not None
-            obs_dd = d_dual_disc.causal_ledger.get_observation(kf_dd)
-            assert obs_dd is not None
-            ns_dd = d_dual_disc._next_event_ns(d_dual_disc.memory.allocate_step_seq())
-            d_dual_disc.causal_ledger.attach_instance_observation(
-                InstanceObservationLink(
-                    link_id="link_lamp_single",
-                    instance_id="inst_lamp_single",
-                    observation_id=kf_dd,
-                    frame_id=obs_dd.frame_id,
-                    timestamp_ns=obs_dd.timestamp_ns,
-                    learned_ns=ns_dd,
-                    local_center_xyz=(1.0, 0.0, 0.0),
-                    local_extent_xyz=(0.4, 0.4, 1.0),
-                    label="lamp",
-                    confidence=0.99,
-                    feature_model_ver="v1",
-                    appearance_key=None,
-                    action_epoch=0,
-                    instance_version=1,
+            # 同帧 1 个未框 lamp 实例 + 2 个同标签同 learned_ns 未绑定 lamp 发现 (0.40/0.30)：
+            # 覆盖实例最高 (0.99)、发现最高 (0.20 vs 0.40/0.30) 与同分并列 (0.40 vs 0.40/0.30) 三种排序，全部必留 3 条（2 框发现 + 1 无框实例）
+            for ord_tag, inst_sc in (("inst_top", 0.99), ("disc_top", 0.20), ("tie", 0.40)):
+                d_dual_disc = HabitatWorldDaemon(
+                    sim=_SurroundDummySim(use_sensor_states=True),
+                    output_dir=root / f"d_dual_disc_{ord_tag}",
+                    vision_client=None,
+                    memory_backend="tree_graph",
+                    ingest_views="front",
                 )
-            )
-            for disc_tag, sc_dd, bpx_dd in (("def_lamp_a", 0.40, (1, 1, 10, 10)), ("def_lamp_b", 0.30, (20, 20, 30, 30))):
-                d_dual_disc.causal_ledger.record_deferred_discovery(
-                    DeferredScanDiscovery(
-                        discovery_id=disc_tag,
+                d_dual_disc.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="lamp")
+                kf_dd = d_dual_disc.current_kf_id or ""
+                assert d_dual_disc.causal_ledger is not None
+                obs_dd = d_dual_disc.causal_ledger.get_observation(kf_dd)
+                assert obs_dd is not None
+                ns_dd = d_dual_disc._next_event_ns(d_dual_disc.memory.allocate_step_seq())
+                d_dual_disc.causal_ledger.attach_instance_observation(
+                    InstanceObservationLink(
+                        link_id=f"link_lamp_single_{ord_tag}",
+                        instance_id=f"inst_lamp_single_{ord_tag}",
                         observation_id=kf_dd,
                         frame_id=obs_dd.frame_id,
                         timestamp_ns=obs_dd.timestamp_ns,
                         learned_ns=ns_dd,
-                        query="lamp",
+                        local_center_xyz=(1.0, 0.0, 0.0),
+                        local_extent_xyz=(0.4, 0.4, 1.0),
                         label="lamp",
-                        score=sc_dd,
-                        box_px=bpx_dd,
-                        backend="sam3",
-                        verified_instance_id=None,
+                        confidence=inst_sc,
+                        feature_model_ver="v1",
+                        appearance_key=None,
+                        action_epoch=0,
+                        instance_version=1,
                     )
                 )
-            d_dual_disc._ledger_mutation_gen += 1
-            d_dual_disc.sync_tree_graph_retriever()
-            hits_dd, _ = d_dual_disc.deferred_scan_keyframes(
-                "lamp",
-                [{"keyframe_id": kf_dd}],
-                max_kfs=1,
-                as_of_ns=d_dual_disc._last_ledger_ts_ns,
-                pose_revision=0,
-            )
-            self.assertEqual(len(hits_dd), 3)
-            self.assertAlmostEqual(float(hits_dd[0]["score"]), 0.99, places=6)
-            self.assertNotIn("box_px", hits_dd[0])
-            self.assertEqual(hits_dd[1].get("box_px"), [1, 1, 10, 10])
-            self.assertEqual(hits_dd[2].get("box_px"), [20, 20, 30, 30])
+                for disc_tag, sc_dd, bpx_dd in (
+                    (f"def_lamp_a_{ord_tag}", 0.40, (1, 1, 10, 10)),
+                    (f"def_lamp_b_{ord_tag}", 0.30, (20, 20, 30, 30)),
+                ):
+                    d_dual_disc.causal_ledger.record_deferred_discovery(
+                        DeferredScanDiscovery(
+                            discovery_id=disc_tag,
+                            observation_id=kf_dd,
+                            frame_id=obs_dd.frame_id,
+                            timestamp_ns=obs_dd.timestamp_ns,
+                            learned_ns=ns_dd,
+                            query="lamp",
+                            label="lamp",
+                            score=sc_dd,
+                            box_px=bpx_dd,
+                            backend="sam3",
+                            verified_instance_id=None,
+                        )
+                    )
+                d_dual_disc._ledger_mutation_gen += 1
+                d_dual_disc.sync_tree_graph_retriever()
+                hits_dd, _ = d_dual_disc.deferred_scan_keyframes(
+                    "lamp",
+                    [{"keyframe_id": kf_dd}],
+                    max_kfs=1,
+                    as_of_ns=d_dual_disc._last_ledger_ts_ns,
+                    pose_revision=0,
+                )
+                self.assertEqual(len(hits_dd), 3, msg=ord_tag)
+                boxed_dd = [h for h in hits_dd if "box_px" in h]
+                unboxed_dd = [h for h in hits_dd if "box_px" not in h]
+                self.assertEqual(len(boxed_dd), 2, msg=ord_tag)
+                self.assertEqual(len(unboxed_dd), 1, msg=ord_tag)
+                self.assertAlmostEqual(float(unboxed_dd[0]["score"]), round(inst_sc, 2), places=6, msg=ord_tag)
+                self.assertEqual([h.get("box_px") for h in boxed_dd], [[1, 1, 10, 10], [20, 20, 30, 30]], msg=ord_tag)
+                if ord_tag == "inst_top":
+                    self.assertNotIn("box_px", hits_dd[0])
+                elif ord_tag == "disc_top":
+                    self.assertEqual(hits_dd[0].get("box_px"), [1, 1, 10, 10])
+                    self.assertNotIn("box_px", hits_dd[2])
+                else:
+                    self.assertEqual(hits_dd[0].get("box_px"), [1, 1, 10, 10])
+                    self.assertNotIn("box_px", hits_dd[1])
+                    self.assertEqual(hits_dd[2].get("box_px"), [20, 20, 30, 30])
 
             # 14 个高视觉相似度且近距离 lamp 干扰实例与 1 个 desk lamp 共享同一 feature_model_ver="v1"、前缀与区域提示：
             # 仅改变 top_k (10 vs 64/全池)，分别断言窄池落选、query_world_memory 召回、emit_deltas 截断为 5
@@ -548,6 +564,7 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
             )
             self.assertEqual(q_cr["top_keyframes"][0]["keyframe_id"], kfs_cr[14])
             self.assertEqual(q_cr["top_objects"][0]["label"], "desk lamp")
+            self.assertLessEqual(int(q_cr["emitted_deltas_count"]), 12)
             ret_cr = d_crowd.tree_retriever.retrieve(
                 "desk lamp",
                 query_visual_vec=q_vec,
@@ -650,6 +667,10 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                                 "valid_gt": False,
                                 "skipped_reason": "missing_gt",
                                 "stop_called": False,
+                                "steps_used": 0,
+                                "traveled_m": 0.0,
+                                "first_stop_attempted": False,
+                                "first_stop_status": "not_attempted",
                             },
                         ],
                     }
@@ -839,6 +860,10 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                                     "valid_gt": False,
                                     "skipped_reason": "missing_gt",
                                     "stop_called": False,
+                                    "steps_used": 0,
+                                    "traveled_m": 0.0,
+                                    "first_stop_attempted": False,
+                                    "first_stop_status": "not_attempted",
                                 }
                             )
                         return {
@@ -868,11 +893,30 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 bad_base = json.loads(art_bad.read_text(encoding="utf-8"))
 
                 # 直接调用 summarize_official_benchmark_records([good, bad])：good 取真 STOP 命中回执(base_doc)，bad 取真未 STOP 零分行并单点损坏
+                pure_good_sum = official.summarize_official_benchmark_records(
+                    [base_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=2,
+                )
+                good_upper = copy.deepcopy(base_doc)
+                good_upper["status"] = "OK"
+                upper_sum = official.summarize_official_benchmark_records(
+                    [good_upper],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=2,
+                )
+                self.assertEqual(upper_sum["episodes_completed_ok"], pure_good_sum["episodes_completed_ok"])
+                self.assertEqual(upper_sum["completed_ok_episode_sr_1_0m"], pure_good_sum["completed_ok_episode_sr_1_0m"])
+                self.assertEqual(upper_sum["headline_metrics"], pure_good_sum["headline_metrics"])
+
                 for bad_tag_sum, bad_mut in (
                     ("overflow_opt_geo", lambda d: d["subtasks"][0].__setitem__("optimal_geodesic_m", 10**400)),
                     ("null_ep_sr", lambda d: d.__setitem__("episode_all_subtasks_sr_1_0m", None)),
                     ("bad_vlm_calls", lambda d: d.__setitem__("vlm_region_summary_metrics", {"calls": "bad"})),
                     ("non_mapping_subtask", lambda d: d.__setitem__("subtasks", [d["subtasks"][0], 123])),
+                    ("null_subtasks", lambda d: d.__setitem__("subtasks", None)),
+                    ("bad_ep_sr_3", lambda d: d.__setitem__("episode_all_subtasks_sr_1_0m", 3.0)),
+                    ("neg_vlm_calls", lambda d: d.__setitem__("vlm_region_summary_metrics", {"calls": -1})),
                 ):
                     bad_case = copy.deepcopy(bad_base)
                     bad_mut(bad_case)
@@ -884,8 +928,51 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     self.assertEqual(dir_sum["episodes_completed_ok"], 1, msg=bad_tag_sum)
                     self.assertEqual(dir_sum["episodes_corrupt"], 1, msg=bad_tag_sum)
                     self.assertEqual(dir_sum["corrupt_episodes"][0]["episode_id"], "ep_6_bad", msg=bad_tag_sum)
-                    self.assertEqual(dir_sum["headline_metrics"]["n_included_ok"], 1, msg=bad_tag_sum)
-                    self.assertEqual(dir_sum["headline_metrics"]["sr_completed_ok"], 1.0, msg=bad_tag_sum)
+                    self.assertEqual(dir_sum["headline_metrics"], pure_good_sum["headline_metrics"], msg=bad_tag_sum)
+                    self.assertEqual(dir_sum["vp_geo_0_1m"], pure_good_sum["vp_geo_0_1m"], msg=bad_tag_sum)
+                    self.assertEqual(
+                        dir_sum["completed_ok_episode_sr_1_0m"],
+                        pure_good_sum["completed_ok_episode_sr_1_0m"],
+                        msg=bad_tag_sum,
+                    )
+                    self.assertEqual(
+                        dir_sum["vlm_region_summary_metrics"],
+                        pure_good_sum["vlm_region_summary_metrics"],
+                        msg=bad_tag_sum,
+                    )
+                    self.assertEqual(
+                        dir_sum["observed_ingest_view_names"],
+                        pure_good_sum["observed_ingest_view_names"],
+                        msg=bad_tag_sum,
+                    )
+
+                # 跳过子任务缺失/置空四键、以及 crashed 集附带停止证据却缺规格键均必须判 corrupt
+                for sk_k in ("steps_used", "traveled_m", "first_stop_attempted", "first_stop_status"):
+                    for sk_mode in ("pop", "null"):
+                        bad_sk = copy.deepcopy(good_rec_doc)
+                        if sk_mode == "pop":
+                            bad_sk["subtasks"][1].pop(sk_k, None)
+                        else:
+                            bad_sk["subtasks"][1][sk_k] = None
+                        art_good_two.write_text(json.dumps(bad_sk), encoding="utf-8")
+                        rep_sk = replay_run_directory(two_dir)
+                        self.assertTrue(rep_sk["denominator_reconciliation"]["reports_corrupt"], msg=f"{sk_mode}:{sk_k}")
+                bad_crash_stop = copy.deepcopy(good_rec_doc)
+                bad_crash_stop["status"] = "crashed"
+                bad_crash_stop["subtasks"] = [
+                    {
+                        "subtask_id": "sub_1",
+                        "valid_gt": True,
+                        "termination_reason": "timeout",
+                        "first_stop_attempted": True,
+                        "first_stop_gt_geo_m": 0.1,
+                    },
+                    good_rec_doc["subtasks"][1],
+                ]
+                art_good_two.write_text(json.dumps(bad_crash_stop), encoding="utf-8")
+                rep_crash_stop = replay_run_directory(two_dir)
+                self.assertTrue(rep_crash_stop["denominator_reconciliation"]["reports_corrupt"])
+                art_good_two.write_text(json.dumps(good_rec_doc), encoding="utf-8")
 
                 # 正常 front 完成回执删 total_traveled_m、顶层 status 篡改为 crashed 后改规格、跳过行写非零步数均必须拦截
                 art_good_orig = art_good_two.read_text(encoding="utf-8")
@@ -984,66 +1071,152 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     )
                     self.assertEqual(_MixedZeroNoStopRunner.runs, prev_g_runs + 1)
 
-                # 真实 runner 写出的原始 habitat_eval_report.json（含 executor_mode 与 ingest_views 但无 status/benchmark）离线回放必须正常通过并严格核对自身 ingest_views
-                from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
+                # 由真实 HabitatAgentRunner 写出的原始 habitat_eval_report.json（正常 surround4 与真实全跳过两例）离线回放必须正常通过并严格核对 ingest_views
+                from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+                from embodied_navigation.agent.runtime import AssistantTurn, TurnUsage
+                from embodied_navigation.planning.exploration.habitat_memory_runner import HabitatSubtaskSpec
+                import sys
+                import types
+
+                class _RawQuatMod(types.ModuleType):
+                    def __init__(self) -> None:
+                        super().__init__("quaternion")
+
+                    @staticmethod
+                    def quaternion(w: float, x: float, y: float, z: float) -> _QuatObj:
+                        return _QuatObj(w, x, y, z)
+
+                    @staticmethod
+                    def from_rotation_vector(_vec: Sequence[float]) -> _QuatObj:
+                        return _QuatObj(1.0, 0.0, 0.0, 0.0)
+
+                class _RawPF:
+                    def seed(self, _s: int) -> None:
+                        pass
+
+                    def get_random_navigable_point(self):
+                        return np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+                class _RawSim(_SurroundDummySim):
+                    def __init__(self) -> None:
+                        super().__init__(use_sensor_states=True)
+                        self.pathfinder = _RawPF()
+                        agent0 = self.agents[0]
+                        agent0.set_state = lambda st: setattr(  # type: ignore[attr-defined]
+                            agent0, "pos_hab", tuple(float(v) for v in st.position)
+                        )
+
+                class _RawHost:
+                    gt_precomputed = True
+                    private_gt = {"goal_01": [object()]}
+
+                    def create_session(self, _sid: str):
+                        return _RawSim()
+
+                    def drop_session(self, _sid: str) -> None:
+                        pass
+
+                class _RawStopChat:
+                    model = "dummy-stop"
+                    config = LlmClientConfig(provider="opencode", base_url="http://localhost", api_key="k", model="dummy-stop")
+                    fallback_configs = ()
+
+                    def clone_for_session(self) -> "_RawStopChat":
+                        return self
+
+                    def complete_turn(self, *_args: Any, **_kw: Any) -> AssistantTurn:
+                        return AssistantTurn(
+                            content="done",
+                            tool_calls=(ToolCall("fin", "finish_task", {"target": "chair"}),),
+                            usage=TurnUsage(),
+                        )
 
                 raw_runner_dir = root / "raw_runner_ok"
-                raw_scene_dir = raw_runner_dir / "00800-a"
-                raw_scene_dir.mkdir(parents=True)
-                (raw_scene_dir / "habitat_eval_report.json").write_text(
-                    json.dumps(
-                        {
-                            "scene_id": "00800-a",
-                            "session_id": "sess_raw",
-                            "executor_mode": EXECUTOR_MODE,
-                            "runtime": "standalone_embodied_agent_runtime_v1",
-                            "ingest_views": "surround4",
-                            "observed_ingest_view_names": ["back", "front", "left", "right"],
-                            "missing_ingest_view_names": [],
-                            "incomplete_surround_frames": 0,
-                            "subtasks": [
-                                {
-                                    "subtask_id": "goal_01",
-                                    "target_category": "chair",
-                                    "valid_gt": True,
-                                    "stop_called": True,
-                                    "optimal_geodesic_m": 2.0,
-                                    "traveled_m": 2.0,
-                                    "end_gt_geo_m": 0.1,
-                                    "first_stop_gt_geo_m": 0.1,
-                                    "first_stop_traveled_m": 2.0,
-                                    "termination_reason": "verified_object_proximity",
-                                    "sr": 1.0,
-                                    "osr": 1.0,
-                                    "spl": 1.0,
-                                }
-                            ],
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                raw_skip_dir = root / "raw_runner_all_skip"
+                with patch.dict(sys.modules, {"quaternion": _RawQuatMod()}), patch.object(
+                    HabitatAgentRunner, "_eval_gt_proximity", return_value=(0.1, 0.1, True, None, {})
+                ):
+                    runner_raw = HabitatAgentRunner(
+                        scene_dataset_config=str(ep_cfg),
+                        scene_id=str(ep_scene),
+                        chat_client=_RawStopChat(),  # type: ignore[arg-type]
+                        output_dir=raw_runner_dir,
+                        vision_client=None,
+                        memory_backend="tree_graph",
+                        ingest_views="surround4",
+                        surround_mode="separate4",
+                        pre_stop_sensor_gate=False,
+                        strict_ingest_parity=True,
+                    )
+                    runner_raw.run_sequential_episode(
+                        [HabitatSubtaskSpec(subtask_id="goal_01", target_category="chair", instruction="Find chair", stop_radius_m=1.2, max_steps=2)],
+                        private_gt_override={"goal_01": [object()]},
+                        start_hab=(0.0, 0.0, 0.0),
+                        shared_scene_host=_RawHost(),  # type: ignore[arg-type]
+                    )
+                    runner_raw_skip = HabitatAgentRunner(
+                        scene_dataset_config=str(ep_cfg),
+                        scene_id=str(ep_scene),
+                        chat_client=_RawStopChat(),  # type: ignore[arg-type]
+                        output_dir=raw_skip_dir,
+                        vision_client=None,
+                        memory_backend="tree_graph",
+                        ingest_views="surround4",
+                        surround_mode="separate4",
+                        pre_stop_sensor_gate=False,
+                        strict_ingest_parity=True,
+                    )
+                    runner_raw_skip.run_sequential_episode(
+                        [HabitatSubtaskSpec(subtask_id="skip_01", target_category="chair", instruction="Skip chair", stop_radius_m=1.2, max_steps=2)],
+                        private_gt_override={},
+                        start_hab=(0.0, 0.0, 0.0),
+                        shared_scene_host=_RawHost(),  # type: ignore[arg-type]
+                    )
                 rep_raw_ok = replay_run_directory(raw_runner_dir)
                 self.assertEqual(rep_raw_ok["denominator_reconciliation"]["reports_corrupt"], {})
                 self.assertEqual(rep_raw_ok["splits"]["all"]["overall"]["n_included"], 1)
                 self.assertEqual(rep_raw_ok["splits"]["all"]["overall"]["n_crashed"], 0)
-                (raw_scene_dir / "habitat_eval_report.json").write_text(
-                    json.dumps(
-                        {
-                            "scene_id": "00800-a",
-                            "session_id": "sess_raw_bad",
-                            "executor_mode": EXECUTOR_MODE,
-                            "runtime": "standalone_embodied_agent_runtime_v1",
-                            "ingest_views": "surround4",
-                            "observed_ingest_view_names": ["front"],
-                            "missing_ingest_view_names": [],
-                            "incomplete_surround_frames": 0,
-                            "subtasks": [{"subtask_id": "goal_01", "valid_gt": True, "sr": 1.0}],
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                rep_raw_skip = replay_run_directory(raw_skip_dir)
+                self.assertEqual(rep_raw_skip["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_raw_skip["splits"]["all"]["overall"]["n_crashed"], 0)
+                raw_report_path = next(raw_runner_dir.rglob("habitat_eval_report.json"))
+                raw_report_doc = json.loads(raw_report_path.read_text(encoding="utf-8"))
+                raw_report_doc["observed_ingest_view_names"] = ["front"]
+                raw_report_path.write_text(json.dumps(raw_report_doc), encoding="utf-8")
                 rep_raw_bad = replay_run_directory(raw_runner_dir)
                 self.assertEqual(rep_raw_bad["splits"]["all"]["overall"]["n_crashed"], 1)
+
+                # 官方 episode_id="habitat_eval_report" 落盘为同名 JSON 时绝不能混作原始 runner 汇总而绕过官方校验
+                ep_named_raw = official.OfficialEpisodeSpec(
+                    benchmark="objectnav_v2",
+                    episode_id="habitat_eval_report",
+                    scene_id=str(ep_scene),
+                    scene_code="sc6",
+                    scene_dataset_config=str(ep_cfg),
+                    start_position_hab=(0.0, 0.0, 0.0),
+                    start_rotation_xyzw=(0.0, 0.0, 0.0, 1.0),
+                    subtasks=ep6.subtasks,
+                )
+                named_raw_dir = root / "ep_named_raw"
+                official.run_official_benchmark(
+                    [ep_named_raw],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=named_raw_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="front",
+                    runner_factory_override=_ResumeRunner,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                art_named_raw = next((named_raw_dir / "episodes").rglob("*.json"))
+                self.assertEqual(art_named_raw.name, "habitat_eval_report.json")
+                bad_named = json.loads(art_named_raw.read_text(encoding="utf-8"))
+                self.assertEqual(bad_named.get("status"), "ok")
+                bad_named.pop("total_traveled_m", None)
+                art_named_raw.write_text(json.dumps(bad_named), encoding="utf-8")
+                rep_named_bad = replay_run_directory(named_raw_dir)
+                self.assertTrue(rep_named_bad["denominator_reconciliation"]["reports_corrupt"])
 
                 for mut_fn in (
                     lambda d: d.__setitem__("subtasks_count", None),
@@ -1104,6 +1277,8 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                             "stop_called": False,
                             "steps_used": 0,
                             "traveled_m": 0.0,
+                            "first_stop_attempted": False,
+                            "first_stop_status": "not_attempted",
                         }
                         for st in subtasks
                     ]
@@ -1205,10 +1380,8 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     mut_persisted.pop(del_key, None)
                     art_unreach.write_text(json.dumps(mut_persisted), encoding="utf-8")
                     rep_del = replay_run_directory(unreach_dir)
-                    if del_key == "status":
-                        self.assertTrue(rep_del["denominator_reconciliation"]["reports_corrupt"])
-                    else:
-                        self.assertEqual(rep_del["splits"]["all"]["overall"]["n_crashed"], 1)
+                    self.assertTrue(rep_del["denominator_reconciliation"]["reports_corrupt"], msg=del_key)
+                    self.assertEqual(rep_del["splits"]["all"]["overall"]["n_crashed"], 0, msg=del_key)
                     prev_u_runs = unreach_runs[0]
                     official.run_official_benchmark(
                         [ep6_unreach],

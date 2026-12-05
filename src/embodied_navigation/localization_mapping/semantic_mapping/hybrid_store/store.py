@@ -60,6 +60,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         raw_points_count: int = 0,
         resolved_revisions: Mapping[str, int] | None = None,
         anchor_submaps: Mapping[str, str] | None = None,
+        legacy_missing_revisions: bool = False,
     ) -> None:
         self.planar_patches: list[PlanarMeshPatch] = list(planar_patches or [])
         self.objects: list[HybridObjectRecord] = list(objects or [])
@@ -79,6 +80,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
         self._lock = RLock()
         self._anchor_indices = None
         self.anchor_submaps = dict(anchor_submaps or {})
+        self.legacy_missing_revisions = bool(legacy_missing_revisions)
         self.resolved_revisions = dict(resolved_revisions) if resolved_revisions is not None else {
             oid: self.pose_revision for oid in self.anchor_poses_world
         }
@@ -731,15 +733,19 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             for oid, value in updates.items():
                 rev = revisions[oid]
                 pose = np.array(validate_rigid_pose(value), copy=True)
-                previous = self.resolved_revisions.get(oid, -1)
+                previous = self.resolved_revisions.get(
+                    oid,
+                    self.pose_revision if self.legacy_missing_revisions else -1,
+                )
                 if rev < previous:
                     raise ValueError(f"stale pose revision for {oid}; build a historical prefix instead")
-                if rev == previous and not np.array_equal(pose, poses[oid]):
+                if rev == previous and oid in poses and not np.array_equal(pose, poses[oid]):
                     raise ValueError(f"conflicting pose for {oid} at revision {rev}")
                 poses[oid] = pose
             self.anchor_poses_world = poses
             self.resolved_revisions = {**self.resolved_revisions, **revisions}
-            self.pose_revision = max(self.resolved_revisions.values(), default=self.pose_revision)
+            rev_floor = self.pose_revision if self.legacy_missing_revisions else 0
+            self.pose_revision = max([rev_floor, *self.resolved_revisions.values()], default=self.pose_revision)
             return self._refresh_entity_poses(set(updates))
 
     def _refresh_entity_poses(self, changed):

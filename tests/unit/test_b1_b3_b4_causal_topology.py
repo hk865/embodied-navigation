@@ -1199,7 +1199,6 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                 )
             )
             led_miss.publish_submap_pose("sm_b", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
-            led_miss.publish_submap_pose("sm_b", 3, np.eye(4, dtype=np.float64), published_ns=80, source="loop")
             led_miss.record_observation(
                 ImmutableObservation(
                     observation_id="obs_b",
@@ -1222,11 +1221,12 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     end_xyz=(1.0, 0.0, 1.5),
                 )
             )
+            # 单因子隔离：obs_a/obs_b 均仅在 rev=0@t=10 发布，仅 obs_b 晚于 t=80 到达，验证缺锚点时间门独立生效
             st_miss = HybridSceneStore(
                 anchor_poses_world={"obs_a": np.eye(4, dtype=np.float64), "obs_b": np.eye(4, dtype=np.float64)},
                 anchor_submaps={"obs_a": "sm_a", "obs_b": "sm_b"},
-                resolved_revisions={"obs_a": 0, "obs_b": 3},
-                pose_revision=3,
+                resolved_revisions={"obs_a": 0, "obs_b": 0},
+                pose_revision=0,
             )
             st_miss.attach_scene_graph_skeleton(sc_miss)
             from embodied_navigation.localization_mapping.semantic_mapping.hybrid_store.types import (
@@ -1320,7 +1320,7 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             )
             self.assertIsNotNone(ret_rb.graph._edge_at("topo_skel:stair_a_rev3", 80, 3))
 
-            # 旧档同时缺 anchor_revisions 与 resolved_revisions 时加载置空，哪怕 (80, 3) 显式回放也不得复活
+            # 旧档同时缺 anchor_revisions 与 resolved_revisions 时：三条路径（rev=3 常规同步、reproject_poses(rev=2) 降级拒绝、(80,3) 显式回放）均不得放行或复活
             arch_dir = root / "legacy_arch"
             st_rb.save(arch_dir)
             man_path = arch_dir / "hybrid_store.json"
@@ -1329,11 +1329,44 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             man_path.write_text(json.dumps(man_doc), encoding="utf-8")
             st_rec = HybridSceneStore.load(arch_dir)
             self.assertEqual(st_rec.skeleton_edges[0].anchor_revisions, (("obs_r", 3),))
+            self.assertFalse(st_rec.legacy_missing_revisions)
             man_doc.pop("resolved_revisions", None)
             man_path.write_text(json.dumps(man_doc), encoding="utf-8")
             st_unrec = HybridSceneStore.load(arch_dir)
             self.assertEqual(st_unrec.skeleton_edges[0].anchor_revisions, ())
             self.assertEqual(st_unrec.resolved_revisions, {})
+            self.assertTrue(st_unrec.legacy_missing_revisions)
+            self.assertEqual(int(st_unrec.pose_revision), 3)
+            ret_unrec_low = TreeGraphRetriever()
+            ret_unrec_low.sync_from_sources(
+                led_rev_bnd,
+                hybrid_store=st_unrec,
+                pose_revision=2,
+            )
+            self.assertNotIn("topo_skel:stair_a_rev3", ret_unrec_low.graph._edge_history)
+            ret_unrec_early = TreeGraphRetriever()
+            ret_unrec_early.sync_from_sources(
+                led_rev_bnd,
+                hybrid_store=st_unrec,
+                as_of_ns=50,
+                pose_revision=3,
+            )
+            self.assertNotIn("topo_skel:stair_a_rev3", ret_unrec_early.graph._edge_history)
+            ret_unrec_live = TreeGraphRetriever()
+            ret_unrec_live.sync_from_sources(
+                led_rev_bnd,
+                hybrid_store=st_unrec,
+                pose_revision=3,
+            )
+            e_unrec_live = ret_unrec_live.graph._edge_at("topo_skel:stair_a_rev3", 80, 3)
+            self.assertIsNotNone(e_unrec_live)
+            assert e_unrec_live is not None
+            self.assertEqual(int(e_unrec_live.pose_revision), 3)
+            with self.assertRaises(ValueError):
+                st_unrec.reproject_poses(
+                    dict(st_unrec.anchor_poses_world),
+                    pose_revision=2,
+                )
             ret_unrec = TreeGraphRetriever()
             ret_unrec.sync_from_sources(
                 led_rev_bnd,
@@ -1461,6 +1494,160 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             self.assertEqual(int(e_ab_v2.learned_ns), 80)
             self.assertEqual(int(e_ab_v2.pose_revision), 3)
             self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_c", 80, 3))
+
+            # 3f) 乱序写入 AB@(80,2)->AB@(45,2) 与跨版本替换 AB-v2@(80,3)->AB-v1@(45,2)（改楼层端点与 end_xyz）：
+            #     按 skeleton_published_ns=90, skeleton_pose_revision=2, as_of_ns=90, pose_revision=3 回放必须命中 v1 端点与 geom_sig 且不抹除 v2
+            led_ooo = CausalMemoryLedger()
+            led_ooo.publish_submap_pose("sm_ab", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
+            led_ooo.record_observation(
+                ImmutableObservation(
+                    observation_id="obs_ab",
+                    frame_id="habitat_rgbd:front",
+                    submap_id="sm_ab",
+                    timestamp_ns=20,
+                    T_submap_obs=np.eye(4, dtype=np.float64),
+                )
+            )
+            led_ooo.publish_submap_pose("sm_ab", 2, np.eye(4, dtype=np.float64), published_ns=40, source="loop")
+            led_ooo.publish_submap_pose("sm_ab", 3, np.eye(4, dtype=np.float64), published_ns=80, source="loop_v2")
+
+            # 先写 (80, 2)，再乱序写入 (45, 2)
+            ret_ooo_same_rev = TreeGraphRetriever()
+            st_ooo_80 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 2},
+                pose_revision=2,
+            )
+            sc_ooo_80 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
+            sc_ooo_80.stairs.append(
+                StairEdge(
+                    edge_id="ab",
+                    from_floor="floor_0",
+                    to_floor="floor_2",
+                    keyframe_ids=("obs_ab",),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(3.0, 0.0, 2.5),
+                )
+            )
+            st_ooo_80.attach_scene_graph_skeleton(sc_ooo_80)
+            ret_ooo_same_rev.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_ooo_80,
+                skeleton_published_ns=80,
+                skeleton_pose_revision=2,
+                as_of_ns=80,
+                pose_revision=2,
+            )
+            st_ooo_45 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 2},
+                pose_revision=2,
+            )
+            sc_ooo_45 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
+            sc_ooo_45.stairs.append(
+                StairEdge(
+                    edge_id="ab",
+                    from_floor="floor_0",
+                    to_floor="floor_8",
+                    keyframe_ids=("obs_ab",),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(4.0, 0.0, 3.0),
+                )
+            )
+            st_ooo_45.attach_scene_graph_skeleton(sc_ooo_45)
+            ret_ooo_same_rev.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_ooo_45,
+                skeleton_published_ns=45,
+                skeleton_pose_revision=2,
+                as_of_ns=80,
+                pose_revision=2,
+            )
+            e_same_45 = ret_ooo_same_rev.graph._edge_at("topo_skel:stair_ab", 50, 2)
+            self.assertIsNotNone(e_same_45)
+            assert e_same_45 is not None
+            self.assertEqual(e_same_45.dst_id, "floor:floor_8")
+            e_same_80 = ret_ooo_same_rev.graph._edge_at("topo_skel:stair_ab", 80, 2)
+            self.assertIsNotNone(e_same_80)
+            assert e_same_80 is not None
+            self.assertEqual(e_same_80.dst_id, "floor:floor_2")
+
+            # 先写 AB-v2@(80,3) 再乱序写回 AB-v1@(45,2)（换楼层端点与 end_xyz），再以 (skel=90, skel_rev=2, as_of=90, rev=3) 回放
+            ret_ooo_cross = TreeGraphRetriever()
+            st_v2 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 3},
+                pose_revision=3,
+            )
+            sc_v2 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
+            stair_v2 = StairEdge(
+                edge_id="ab",
+                from_floor="floor_0",
+                to_floor="floor_1",
+                keyframe_ids=("obs_ab",),
+                start_xyz=(0.0, 0.0, 0.0),
+                end_xyz=(2.0, 0.0, 1.5),
+            )
+            sc_v2.stairs.append(stair_v2)
+            st_v2.attach_scene_graph_skeleton(sc_v2)
+            ret_ooo_cross.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_v2,
+                skeleton_published_ns=80,
+                skeleton_pose_revision=3,
+                as_of_ns=80,
+                pose_revision=3,
+            )
+
+            st_v1 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 2},
+                pose_revision=2,
+            )
+            sc_v1 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
+            stair_v1 = StairEdge(
+                edge_id="ab",
+                from_floor="floor_0",
+                to_floor="floor_9",
+                keyframe_ids=("obs_ab",),
+                start_xyz=(0.0, 0.0, 0.0),
+                end_xyz=(5.0, 0.0, 4.0),
+            )
+            sc_v1.stairs.append(stair_v1)
+            st_v1.attach_scene_graph_skeleton(sc_v1)
+            ret_ooo_cross.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_v1,
+                skeleton_published_ns=45,
+                skeleton_pose_revision=2,
+                as_of_ns=90,
+                pose_revision=3,
+            )
+            ret_ooo_cross.sync_from_sources(
+                led_ooo,
+                hybrid_store=st_v1,
+                skeleton_published_ns=90,
+                skeleton_pose_revision=2,
+                as_of_ns=90,
+                pose_revision=3,
+            )
+            e_r2 = ret_ooo_cross.graph._edge_at("topo_skel:stair_ab", 90, 2)
+            self.assertIsNotNone(e_r2)
+            assert e_r2 is not None
+            self.assertEqual(e_r2.dst_id, "floor:floor_9")
+            self.assertEqual(e_r2.metadata.get("geom_sig"), skeleton_edge_version_sig(st_v1.skeleton_edges[0])[3:])
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_9", 90, 2))
+            self.assertIsNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 2))
+            e_r3 = ret_ooo_cross.graph._edge_at("topo_skel:stair_ab", 90, 3)
+            self.assertIsNotNone(e_r3)
+            assert e_r3 is not None
+            self.assertEqual(e_r3.dst_id, "floor:floor_1")
+            self.assertEqual(e_r3.metadata.get("geom_sig"), skeleton_edge_version_sig(st_v2.skeleton_edges[0])[3:])
+            self.assertIsNotNone(ret_ooo_cross.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_1", 90, 3))
 
 
 if __name__ == "__main__":

@@ -222,10 +222,10 @@ def validate_official_subtask_spec_consistency(
     if expected_valid_gt is not None and valid_gt_raw is not bool(expected_valid_gt):
         return f"valid_gt_mismatch:{valid_gt_raw}!={bool(expected_valid_gt)}"
 
-    # 仅对精简崩溃占位行豁免缺失字段，完整行（即便顶层 status 标为 crashed）及占位行已提供的规格仍全量严校
+    # 仅对严格最小崩溃占位行（字段严格限于 subtask_id / valid_gt / termination_reason）豁免缺失字段，防停止证据行绕过规格校验
     is_minimal_crashed_placeholder = bool(
         allow_crashed_fallback
-        and not any(k in row for k in ("stop_called", "sr", "official_parity", "headline_metrics", "traveled_m"))
+        and set(row.keys()).issubset({"subtask_id", "valid_gt", "termination_reason"})
     )
     eff_req = False if is_minimal_crashed_placeholder else require_spec_keys
 
@@ -281,21 +281,35 @@ def validate_official_subtask_spec_consistency(
                 return f"invalid_skipped_reason_for_invalid_gt:{skipped}"
         if row.get("stop_called") is True:
             return f"stop_called_with_skipped_reason:{skipped}"
-        if "steps_used" in row and row["steps_used"] is not None:
+        if "steps_used" in row:
             su = row["steps_used"]
+            if su is None:
+                return "missing_steps_on_skipped"
             if isinstance(su, bool) or not isinstance(su, int) or int(su) != 0:
                 return f"nonzero_steps_on_skipped:{su!r}"
-        if "traveled_m" in row and row["traveled_m"] is not None:
+        elif eff_req:
+            return "missing_steps_on_skipped"
+        if "traveled_m" in row:
+            tm = row["traveled_m"]
+            if tm is None:
+                return "missing_travel_on_skipped"
             try:
-                tm = row["traveled_m"]
-                if isinstance(tm, bool) or float(tm) != 0.0:
+                if isinstance(tm, bool) or not isinstance(tm, (int, float)) or not math.isfinite(float(tm)) or float(tm) != 0.0:
                     return f"nonzero_travel_on_skipped:{tm!r}"
             except (TypeError, ValueError, OverflowError):
                 return "invalid_travel_on_skipped"
-        if "first_stop_attempted" in row and row["first_stop_attempted"] is not False:
-            return "first_stop_attempted_on_skipped"
-        if "first_stop_status" in row and row["first_stop_status"] != "not_attempted":
-            return "invalid_first_stop_status_on_skipped"
+        elif eff_req:
+            return "missing_travel_on_skipped"
+        if "first_stop_attempted" in row:
+            if row["first_stop_attempted"] is not False:
+                return "first_stop_attempted_on_skipped"
+        elif eff_req:
+            return "missing_first_stop_attempted_on_skipped"
+        if "first_stop_status" in row:
+            if row["first_stop_status"] != "not_attempted":
+                return "invalid_first_stop_status_on_skipped"
+        elif eff_req:
+            return "missing_first_stop_status_on_skipped"
     elif not valid_gt_raw and not is_minimal_crashed_placeholder:
         return "missing_skipped_reason_for_invalid_gt"
 
@@ -803,6 +817,15 @@ def replay_run_directory(
     if plan_rows is not None and not has_plan:
         corrupt_reports["manifest.json"] = "invalid planned_subtasks"
     planned = {key_for(row): row for row in plan_rows} if has_plan else {}
+    planned_rel_paths = (
+        {str(pr.get("report_path") or "") for pr in planned.values() if pr.get("report_path")}
+        if has_plan
+        else set()
+    )
+    has_official_plan_schema = has_plan and any(
+        "expected_valid_gt" in pr or "run_config_sha256" in pr
+        for pr in planned.values()
+    )
     report_paths = _discover_report_files(root)
     if has_plan and any(str(row.get("report_path", "")).startswith("episodes/")
                         for row in planned.values()):
@@ -823,17 +846,20 @@ def replay_run_directory(
             rep = json.loads(rp.read_text(encoding="utf-8"))
             if not isinstance(rep, dict) or not isinstance(rep.get("subtasks"), list):
                 raise ValueError("expected report object with subtask list")
-            is_raw_runner_report = rp.name == "habitat_eval_report.json"
+            in_official_plan = has_official_plan_schema and (
+                relative in planned_rel_paths or relative.startswith("episodes/")
+            )
+            # 仅未登记在官方计划且不含 run_config/benchmark 的报告才按原始 runner 汇总处理，防止 episode_id="habitat_eval_report" 误绕过官方校验
+            is_raw_runner_report = (not in_official_plan) and (
+                rp.name == "habitat_eval_report.json"
+                and "run_config" not in rep
+                and "benchmark" not in rep
+            )
             is_official_rep = (not is_raw_runner_report) and bool(
-                "run_config" in rep
+                in_official_plan
+                or "run_config" in rep
                 or "executor_mode" in rep
-                or (
-                    has_plan
-                    and any(
-                        "expected_valid_gt" in pr or "run_config_sha256" in pr
-                        for pr in planned.values()
-                    )
-                )
+                or has_official_plan_schema
             )
             scene_id = str(rep.get("scene_id") or "unknown")
             scene_code = extract_scene_code(scene_id)
@@ -849,6 +875,7 @@ def replay_run_directory(
                     raise ValueError("non-string scene_code in official episode report")
             else:
                 scene_status = str(rep.get("status") or "ok")
+            raw_status_lower = scene_status.lower()
             run_cfg = rep.get("run_config")
             arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
             if isinstance(run_cfg, Mapping) and "fingerprint_sha256" in run_cfg:
@@ -859,6 +886,28 @@ def replay_run_directory(
                 ).hexdigest()
                 if recorded_fp != recomputed_fp:
                     raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
+            # 结构与数值校验必须在 parity_err 覆写 scene_status 之前执行，确保缺字段的 "ok" 回执落入 corrupt_reports 而非 n_crashed
+            if is_official_rep and "subtasks_count" not in rep:
+                raise ValueError("missing subtasks_count in official episode report")
+            if "subtasks_count" in rep:
+                sc_top = rep["subtasks_count"]
+                if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(rep["subtasks"]):
+                    raise ValueError("invalid subtasks_count in episode report")
+            if is_official_rep and raw_status_lower == "ok":
+                if "total_traveled_m" not in rep or isinstance(rep["total_traveled_m"], bool) or not isinstance(rep["total_traveled_m"], (int, float)):
+                    raise ValueError("missing or invalid total_traveled_m in official episode report")
+                ttm_f = float(rep["total_traveled_m"])
+                if not math.isfinite(ttm_f) or ttm_f < 0.0:
+                    raise ValueError("invalid total_traveled_m in official episode report")
+            for ep_sr_k in (
+                "episode_all_subtasks_sr_0_25m",
+                "episode_all_subtasks_sr_1_0m",
+                "episode_headline_sr",
+            ):
+                if ep_sr_k in rep and rep[ep_sr_k] is not None:
+                    ev = rep[ep_sr_k]
+                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or float(ev) not in (0.0, 1.0):
+                        raise ValueError(f"invalid {ep_sr_k} in episode report")
             if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
                 if any(
                     v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
@@ -884,27 +933,6 @@ def replay_run_directory(
                 str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )
             trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
-            if is_official_rep and "subtasks_count" not in rep:
-                raise ValueError("missing subtasks_count in official episode report")
-            if "subtasks_count" in rep:
-                sc_top = rep["subtasks_count"]
-                if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(rep["subtasks"]):
-                    raise ValueError("invalid subtasks_count in episode report")
-            if is_official_rep and scene_status.lower() == "ok":
-                if "total_traveled_m" not in rep or isinstance(rep["total_traveled_m"], bool) or not isinstance(rep["total_traveled_m"], (int, float)):
-                    raise ValueError("missing or invalid total_traveled_m in official episode report")
-                ttm_f = float(rep["total_traveled_m"])
-                if not math.isfinite(ttm_f) or ttm_f < 0.0:
-                    raise ValueError("invalid total_traveled_m in official episode report")
-            for ep_sr_k in (
-                "episode_all_subtasks_sr_0_25m",
-                "episode_all_subtasks_sr_1_0m",
-                "episode_headline_sr",
-            ):
-                if ep_sr_k in rep and rep[ep_sr_k] is not None:
-                    ev = rep[ep_sr_k]
-                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or float(ev) not in (0.0, 1.0):
-                        raise ValueError(f"invalid {ep_sr_k} in episode report")
             scene_recs = []
             is_crashed_scene = scene_status.lower() in ("error", "crashed")
             for idx, sub in enumerate(rep["subtasks"], start=1):

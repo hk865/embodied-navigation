@@ -1131,6 +1131,7 @@ def summarize_official_benchmark_records(
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
     valid_records: list[Mapping[str, Any]] = []
+    valid_statuses: list[str] = []
     parity_rows: list[dict[str, Any]] = []
     corrupt_episodes: list[dict[str, Any]] = []
     for rec in records:
@@ -1138,17 +1139,23 @@ def summarize_official_benchmark_records(
             corrupt_episodes.append({"scene_id": "", "episode_id": "", "error": "expected episode record mapping"})
             continue
         try:
-            if ("run_config" in rec or "executor_mode" in rec) and (
+            has_official_markers = "run_config" in rec or "executor_mode" in rec
+            if has_official_markers and (
                 "status" not in rec or not isinstance(rec["status"], str) or not rec["status"].strip()
             ):
                 raise ValueError("missing or non-string status in persisted official record")
+            # 统一在入口规范化 status 一次，避免校验接受大写而统计只认小写
+            norm_status = ""
             if "status" in rec and rec["status"] is not None:
                 if not isinstance(rec["status"], str) or rec["status"].strip().lower() not in ("ok", "crashed", "error"):
                     raise ValueError(f"invalid status {rec['status']!r}")
+                norm_status = rec["status"].strip().lower()
             raw_subs = rec.get("subtasks")
-            if raw_subs is not None:
+            if "subtasks" in rec:
                 if not isinstance(raw_subs, (list, tuple)) or any(not isinstance(sub, Mapping) for sub in raw_subs):
                     raise ValueError("subtasks must be a sequence of mappings")
+            elif norm_status == "ok":
+                raise ValueError("missing subtasks in ok episode record")
             if "subtasks_count" in rec:
                 sc_val = rec["subtasks_count"]
                 if isinstance(sc_val, bool) or not isinstance(sc_val, int) or int(sc_val) < 0:
@@ -1171,12 +1178,14 @@ def summarize_official_benchmark_records(
                             raise ValueError(f"null metric field {ep_num_k}")
                     elif isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
                         raise ValueError(f"invalid numeric field {ep_num_k}")
+                    elif ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
+                        raise ValueError(f"invalid binary episode metric {ep_num_k}: {ev!r}")
             vm = rec.get("vlm_region_summary_metrics")
             if vm is not None:
                 if not isinstance(vm, Mapping):
                     raise ValueError("vlm_region_summary_metrics must be a mapping")
                 for vk, vv in vm.items():
-                    if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int):
+                    if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int) or int(vv) < 0:
                         raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
             for list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
                 if list_k in rec and rec[list_k] is not None:
@@ -1203,10 +1212,11 @@ def summarize_official_benchmark_records(
             )
             continue
         valid_records.append(rec)
+        valid_statuses.append(norm_status)
         parity_rows.extend(ep_rows)
 
-    completed_ok = sum(1 for r in valid_records if r.get("status") == "ok")
-    crashed = sum(1 for r in valid_records if r.get("status") == "crashed")
+    completed_ok = sum(1 for st in valid_statuses if st == "ok")
+    crashed = sum(1 for st in valid_statuses if st == "crashed")
     n_corrupt = len(corrupt_episodes)
     n_transport_errors = sum(
         1
@@ -1276,7 +1286,7 @@ def summarize_official_benchmark_records(
     headline = columns[profile.column]
 
     # Episode 级全子任务成功判定；崩溃或损坏的 episode 在分母中记为失败（0.0）
-    ep_ok_records = [r for r in valid_records if r.get("status") == "ok"]
+    ep_ok_records = [r for r, st in zip(valid_records, valid_statuses) if st == "ok"]
     ep_sr_vals = [
         float(r["episode_all_subtasks_sr_1_0m"])
         if r.get("episode_all_subtasks_sr_1_0m") is not None

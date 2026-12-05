@@ -434,6 +434,7 @@ class _HybridStoreRaycastIOMixin:
             k: np.asarray(v, dtype=np.float64)
             for k, v in (manifest.get("anchor_poses_world") or {}).items()
         }
+        has_resolved_revs = manifest.get("resolved_revisions") is not None
         return cls(
             planar_patches=planes,
             objects=objs,
@@ -442,6 +443,7 @@ class _HybridStoreRaycastIOMixin:
             skeleton_edges=edges,
             anchor_poses_world=poses,
             resolved_revisions=resolved_rev_map,
+            legacy_missing_revisions=not has_resolved_revs,
             anchor_submaps=manifest.get("anchor_submaps", {
                 e.anchor_observation_id: e.submap_id for e in [*planes, *objs, *residuals]}),
             pose_revision=int(manifest.get("pose_revision", 0)),
