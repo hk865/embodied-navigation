@@ -421,6 +421,8 @@ def validate_episode_record_top_level(
     *,
     rep_format: str,
     require_subtasks_list_on_crashed: bool = False,
+    forbid_null_optional_fields: bool = False,
+    require_scene_id: bool = True,
 ) -> tuple[str, str, list[Mapping[str, Any]] | None]:
     """统一校验单集回执/摘要顶层结构与数值字段，保证离线回放与在线汇总同口径拦截残缺记录。"""
     is_persisted_official = rep_format == "persisted_receipt"
@@ -439,10 +441,14 @@ def validate_episode_record_top_level(
         ):
             raise ValueError("non-string scene_code in official episode report")
     else:
-        if is_runner_summary and (
+        if is_runner_summary and require_scene_id and (
             "scene_id" not in rep or not isinstance(rep["scene_id"], str) or not rep["scene_id"].strip()
         ):
             raise ValueError("missing or non-string scene_id in runner summary record")
+        if "scene_id" in rep and (
+            not isinstance(rep["scene_id"], str) or not rep["scene_id"].strip()
+        ):
+            raise ValueError("missing or non-string scene_id in episode record")
         if "status" in rep:
             if not isinstance(rep["status"], str) or not rep["status"].strip():
                 raise ValueError(f"invalid status {rep['status']!r}")
@@ -481,30 +487,51 @@ def validate_episode_record_top_level(
         if sub_list is not None and int(sc_top) != len(sub_list):
             raise ValueError(f"subtasks_count mismatch: {int(sc_top)} != {len(sub_list)}")
 
-    run_cfg = rep.get("run_config")
-    if norm_status == "ok" and isinstance(run_cfg, Mapping) and sub_list is not None:
-        if "subtasks_count" in run_cfg:
-            rc_sc = run_cfg["subtasks_count"]
-            if isinstance(rc_sc, bool) or not isinstance(rc_sc, int) or int(rc_sc) != len(sub_list):
-                raise ValueError("run_config subtasks_count mismatch")
-        if "subtask_ids" in run_cfg:
-            rc_sids = run_cfg["subtask_ids"]
-            if not isinstance(rc_sids, (list, tuple)) or any(not isinstance(x, str) or not x for x in rc_sids):
-                raise ValueError("invalid run_config subtask_ids")
-            actual_sids = [str(sub.get("subtask_id") or "") for sub in sub_list]
-            if actual_sids != list(rc_sids):
-                raise ValueError(f"subtasks do not match frozen run_config subtask_ids: {actual_sids!r} != {list(rc_sids)!r}")
+    if "run_config" in rep:
+        run_cfg = rep["run_config"]
+        if not isinstance(run_cfg, Mapping):
+            raise ValueError("run_config must be a mapping")
+        if "fingerprint_sha256" in run_cfg:
+            recorded_fp = run_cfg.get("fingerprint_sha256")
+            if not isinstance(recorded_fp, str) or not recorded_fp.strip():
+                raise ValueError("invalid run_config fingerprint_sha256")
+            cfg_no_fp = {k: v for k, v in run_cfg.items() if k != "fingerprint_sha256"}
+            recomputed_fp = hashlib.sha256(
+                json.dumps(cfg_no_fp, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            if recorded_fp != recomputed_fp:
+                raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
+        if norm_status == "ok" and sub_list is not None:
+            if "subtasks_count" in run_cfg:
+                rc_sc = run_cfg["subtasks_count"]
+                if isinstance(rc_sc, bool) or not isinstance(rc_sc, int) or int(rc_sc) != len(sub_list):
+                    raise ValueError("run_config subtasks_count mismatch")
+            if "subtask_ids" in run_cfg:
+                rc_sids = run_cfg["subtask_ids"]
+                if not isinstance(rc_sids, (list, tuple)) or any(not isinstance(x, str) or not x for x in rc_sids):
+                    raise ValueError("invalid run_config subtask_ids")
+                raw_actual_sids: list[str] = []
+                for sub in sub_list:
+                    raw_sid = sub.get("subtask_id")
+                    if not isinstance(raw_sid, str) or not raw_sid:
+                        raise ValueError("missing or non-string subtask_id in subtasks")
+                    raw_actual_sids.append(raw_sid)
+                if raw_actual_sids != list(rc_sids):
+                    raise ValueError(
+                        f"subtasks do not match frozen run_config subtask_ids: {raw_actual_sids!r} != {list(rc_sids)!r}"
+                    )
+
+    if "total_traveled_m" in rep:
+        ttm_raw = rep["total_traveled_m"]
+        if ttm_raw is None:
+            if is_persisted_official or is_runner_summary or forbid_null_optional_fields:
+                raise ValueError("null total_traveled_m in episode report")
+        elif isinstance(ttm_raw, bool) or not isinstance(ttm_raw, (int, float)) or not math.isfinite(float(ttm_raw)) or float(ttm_raw) < 0.0:
+            raise ValueError("invalid total_traveled_m in official episode report")
 
     if is_persisted_official and norm_status == "ok":
-        if (
-            "total_traveled_m" not in rep
-            or isinstance(rep["total_traveled_m"], bool)
-            or not isinstance(rep["total_traveled_m"], (int, float))
-        ):
+        if "total_traveled_m" not in rep:
             raise ValueError("missing or invalid total_traveled_m in official episode report")
-        ttm_f = float(rep["total_traveled_m"])
-        if not math.isfinite(ttm_f) or ttm_f < 0.0:
-            raise ValueError("invalid total_traveled_m in official episode report")
         for req_ep_k in (
             "episode_all_subtasks_sr_0_25m",
             "episode_all_subtasks_sr_1_0m",
@@ -538,7 +565,7 @@ def validate_episode_record_top_level(
         if int_k in rep:
             iv = rep[int_k]
             if iv is None:
-                if is_persisted_official or is_runner_summary:
+                if is_persisted_official or is_runner_summary or forbid_null_optional_fields:
                     raise ValueError(f"null integer field {int_k}")
                 continue
             if isinstance(iv, bool) or not isinstance(iv, int) or int(iv) < 0:
@@ -547,7 +574,7 @@ def validate_episode_record_top_level(
     if "vlm_region_summary_metrics" in rep:
         vm = rep["vlm_region_summary_metrics"]
         if vm is None:
-            if is_persisted_official or is_runner_summary:
+            if is_persisted_official or is_runner_summary or forbid_null_optional_fields:
                 raise ValueError("null vlm_region_summary_metrics")
         else:
             if not isinstance(vm, Mapping):
@@ -559,7 +586,7 @@ def validate_episode_record_top_level(
         if list_k in rep:
             lv = rep[list_k]
             if lv is None:
-                if is_persisted_official or is_runner_summary:
+                if is_persisted_official or is_runner_summary or forbid_null_optional_fields:
                     raise ValueError(f"null list field {list_k}")
             elif not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
                 raise ValueError(f"invalid list field {list_k}")
@@ -1224,14 +1251,6 @@ def replay_run_directory(
             scene_code = extract_scene_code(scene_id)
             run_cfg = rep.get("run_config")
             arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
-            if isinstance(run_cfg, Mapping) and "fingerprint_sha256" in run_cfg:
-                recorded_fp = str(run_cfg.get("fingerprint_sha256") or "")
-                cfg_no_fp = {k: v for k, v in run_cfg.items() if k != "fingerprint_sha256"}
-                recomputed_fp = hashlib.sha256(
-                    json.dumps(cfg_no_fp, sort_keys=True, separators=(",", ":")).encode()
-                ).hexdigest()
-                if recorded_fp != recomputed_fp:
-                    raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
             is_declared_crashed = raw_status_lower in ("error", "crashed")
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):

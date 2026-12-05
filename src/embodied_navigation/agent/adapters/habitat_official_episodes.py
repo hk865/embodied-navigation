@@ -1488,6 +1488,17 @@ def _enrich_episode_record(
     effective_episode_id: str | None = None,
     occurrence_index: int = 1,
 ) -> dict[str, Any]:
+    if not isinstance(rep, Mapping):
+        raise ValueError("expected runner report mapping")
+    rep_fmt = classify_episode_report_format(rep)
+    validate_episode_record_top_level(
+        rep,
+        rep_format=rep_fmt,
+        forbid_null_optional_fields=True,
+        require_scene_id=("scene_id" in rep),
+    )
+    if "dual_radius_summary" in rep and not isinstance(rep["dual_radius_summary"], Mapping):
+        raise ValueError("invalid dual_radius_summary in runner report")
     out_ep_id = effective_episode_id or ep.episode_id
     dup_meta: dict[str, Any] = (
         {"source_episode_id": ep.episode_id, "occurrence_index": int(occurrence_index)}

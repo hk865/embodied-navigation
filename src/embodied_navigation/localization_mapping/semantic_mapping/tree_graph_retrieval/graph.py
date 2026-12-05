@@ -444,7 +444,16 @@ class SpatioTemporalMemoryGraph:
             if revision_ordered:
                 self._revision_ordered_eids.add(eid)
             history = self._edge_history.setdefault(eid, {})
+            prev_entry = history.get(key)
             history[key] = entry
+            if prev_entry is not None and (entry is None or prev_entry.src_id != entry.src_id):
+                if not any(
+                    other is not None and other.src_id == prev_entry.src_id
+                    for other in history.values()
+                ):
+                    adj_old = self._adj.get(prev_entry.src_id)
+                    if adj_old is not None and eid in adj_old:
+                        adj_old.remove(eid)
             if entry is not None:
                 adjacent = self._adj.setdefault(entry.src_id, [])
                 if eid not in adjacent:
