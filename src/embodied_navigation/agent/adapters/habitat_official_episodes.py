@@ -1596,11 +1596,13 @@ def _enrich_episode_record(
         else 0
     )
 
+    parity_only_err = f"{violation_prefix}:{parity_reason}" if not ok_parity else ""
+
     if not aligned:
-        if not ok_parity:
-            err_msg = f"{violation_prefix}:{parity_reason}"
-        elif runner_failed:
+        if runner_failed:
             err_msg = runner_err
+        elif not ok_parity:
+            err_msg = parity_only_err
         else:
             err_msg = f"incomplete_subtasks_mismatch: expected {len(ep.subtasks)}, got {len(raw_subs)}"
         fallback_subs = [
@@ -1611,7 +1613,7 @@ def _enrich_episode_record(
             }
             for st in ep.subtasks
         ]
-        return {
+        crashed_out: dict[str, Any] = {
             "status": "crashed",
             "executor_mode": EXECUTOR_MODE,
             "benchmark": ep.benchmark,
@@ -1632,6 +1634,12 @@ def _enrich_episode_record(
             "error": err_msg,
             "subtasks": fallback_subs,
         }
+        if runner_failed:
+            crashed_out["runner_failed"] = True
+            crashed_out["runner_error"] = runner_err
+        if not ok_parity:
+            crashed_out["ingest_parity_error"] = parity_only_err
+        return crashed_out
 
     out_rec = {
         "status": "ok",
@@ -1666,11 +1674,16 @@ def _enrich_episode_record(
         "subtasks": enriched_subs,
     }
     if not ok_outcome:
-        violation_err = (
-            f"{violation_prefix}:{parity_reason}" if not ok_parity else runner_err
-        )
+        # 分离保存 runner 原始失败与视角一致性违规原因；仅视角违规强制崩溃，确保落盘/汇总/回放对混入跳过子任务计数完全一致
+        effective_ep_err = runner_err if runner_failed else parity_only_err
+        force_parity_crash = not ok_parity
         out_rec["status"] = "crashed"
-        out_rec["error"] = violation_err
+        out_rec["error"] = effective_ep_err
+        if runner_failed:
+            out_rec["runner_failed"] = True
+            out_rec["runner_error"] = runner_err
+        if not ok_parity:
+            out_rec["ingest_parity_error"] = parity_only_err
         out_rec["sr"] = 0.0
         out_rec["first_stop_sr"] = 0.0
         out_rec["osr"] = 0.0
@@ -1680,7 +1693,10 @@ def _enrich_episode_record(
         out_rec["episode_headline_sr"] = 0.0
         crashed_subs: list[dict[str, Any]] = []
         for idx, sub in enumerate(enriched_subs, start=1):
-            if str(sub.get("skipped_reason") or "").strip() and (
+            orig_term = str(sub.get("termination_reason") or "").strip()
+            sub_skipped = str(sub.get("skipped_reason") or "").strip()
+            preserved_transport = _is_transport_error_reason(orig_term)
+            if sub_skipped and (
                 validate_skipped_subtask_fields(
                     sub,
                     valid_gt=bool(sub.get("valid_gt", True)),
@@ -1693,18 +1709,25 @@ def _enrich_episode_record(
                     {
                         "subtask_id": sub["subtask_id"],
                         "valid_gt": bool(sub.get("valid_gt", True)),
-                        "termination_reason": violation_err,
+                        "termination_reason": (
+                            orig_term if preserved_transport else effective_ep_err
+                        ),
                     }
                 )
                 continue
-            sub["termination_reason"] = violation_err
+            if preserved_transport:
+                sub["termination_reason"] = orig_term
+            elif runner_failed and _is_transport_error_reason(runner_err) and not sub_skipped:
+                sub["termination_reason"] = runner_err
+            elif not sub_skipped:
+                sub["termination_reason"] = effective_ep_err
             sub["sr"] = 0.0
             sub["first_stop_sr"] = 0.0
             sub["osr"] = 0.0
             sub["spl"] = 0.0
             crashed_parity = evaluate_subtask_parity(
                 sub, scene_id=ep.scene_id, subtask_index=idx,
-                scene_status="crashed", force_crashed=True,
+                scene_status="crashed", force_crashed=force_parity_crash,
             )["metrics"]
             sub["official_parity"] = crashed_parity
             sub["headline_metrics"] = crashed_parity[headline_column]
@@ -1712,7 +1735,12 @@ def _enrich_episode_record(
         out_rec["subtasks"] = crashed_subs
         out_rec["dual_radius_summary"] = build_dual_radius_summary(
             [
-                {**sub, "scene_id": ep.scene_id, "scene_status": "crashed", "force_crashed": True}
+                {
+                    **sub,
+                    "scene_id": ep.scene_id,
+                    "scene_status": "crashed",
+                    "force_crashed": force_parity_crash,
+                }
                 for sub in crashed_subs
             ],
             scene_id=ep.scene_id,

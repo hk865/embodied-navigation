@@ -1861,10 +1861,9 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     )
                     self.assertEqual(fail_runs[0], 2, msg=fail_st)
 
-                # 3) 剪裁回执仅删 run_config.fingerprint_sha256（保留 ablation_protocol_version=3）必在汇总与回放双口径判为 corrupt；
-                clipped_no_fp_doc = copy.deepcopy(clipped_win_doc)
-                if isinstance(clipped_no_fp_doc.get("run_config"), dict):
-                    clipped_no_fp_doc["run_config"].pop("fingerprint_sha256", None)
+                # 3) 从已匹配单行数的 clipped_stale_fp 复制并仅删 run_config.fingerprint_sha256，精确验证报错含 missing run_config fingerprint_sha256；
+                clipped_no_fp_doc = copy.deepcopy(clipped_stale_fp)
+                clipped_no_fp_doc["run_config"].pop("fingerprint_sha256", None)
                 sum_no_fp = official.summarize_official_benchmark_records(
                     [clipped_no_fp_doc],
                     benchmark="objectnav_v2",
@@ -1873,6 +1872,7 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                 self.assertEqual(sum_no_fp["episodes_corrupt"], 1)
                 self.assertEqual(sum_no_fp["episodes_completed_ok"], 0)
                 self.assertEqual(sum_no_fp["episodes_crashed"], 0)
+                self.assertIn("missing run_config fingerprint_sha256", sum_no_fp["corrupt_episodes"][0]["error"])
                 clipped_no_fp_dir = root / "clipped_no_fp"
                 (clipped_no_fp_dir / "episodes" / "sc6").mkdir(parents=True, exist_ok=True)
                 (clipped_no_fp_dir / "episodes" / "sc6" / "ep_6.json").write_text(
@@ -1880,8 +1880,179 @@ class TestB1B3B4ResumeAndRanking(unittest.TestCase):
                     encoding="utf-8",
                 )
                 rep_no_fp = replay_run_directory(clipped_no_fp_dir)
-                self.assertIn("episodes/sc6/ep_6.json", rep_no_fp["denominator_reconciliation"]["reports_corrupt"])
+                self.assertIn(
+                    "missing run_config fingerprint_sha256",
+                    rep_no_fp["denominator_reconciliation"]["reports_corrupt"]["episodes/sc6/ep_6.json"],
+                )
                 self.assertEqual(rep_no_fp["splits"]["all"]["overall"]["n_crashed"], 0)
+
+                # 4) 当前协议 crashed/error 双子任务回执删 1 行且顶层 subtasks_count 改 1（保留完整双任务 run_config 与指纹）必在两入口判为 corrupt；
+                for cr_state in ("crashed", "error"):
+                    crashed_trimmed = copy.deepcopy(base_doc)
+                    crashed_trimmed["status"] = cr_state
+                    crashed_trimmed["error"] = "runner_failed"
+                    crashed_trimmed["episode_all_subtasks_sr_0_25m"] = 0.0
+                    crashed_trimmed["episode_all_subtasks_sr_1_0m"] = 0.0
+                    crashed_trimmed["episode_headline_sr"] = 0.0
+                    crashed_trimmed["subtasks"] = [copy.deepcopy(base_doc["subtasks"][0])]
+                    crashed_trimmed["subtasks"][0]["sr"] = 0.0
+                    crashed_trimmed["subtasks"][0]["first_stop_sr"] = 0.0
+                    crashed_trimmed["subtasks"][0]["termination_reason"] = "runner_failed"
+                    crashed_trimmed["subtasks_count"] = 1
+                    sum_ct = official.summarize_official_benchmark_records(
+                        [crashed_trimmed],
+                        benchmark="objectnav_v2",
+                        total_target_episodes=1,
+                    )
+                    self.assertEqual(sum_ct["episodes_corrupt"], 1, msg=cr_state)
+                    self.assertEqual(sum_ct["episodes_crashed"], 0, msg=cr_state)
+                    self.assertIn("subtasks_count mismatch", sum_ct["corrupt_episodes"][0]["error"], msg=cr_state)
+                    ct_dir = root / f"crashed_trimmed_{cr_state}"
+                    (ct_dir / "episodes" / "sc6").mkdir(parents=True, exist_ok=True)
+                    (ct_dir / "episodes" / "sc6" / "ep_6.json").write_text(
+                        json.dumps(crashed_trimmed),
+                        encoding="utf-8",
+                    )
+                    rep_ct = replay_run_directory(ct_dir)
+                    self.assertIn("episodes/sc6/ep_6.json", rep_ct["denominator_reconciliation"]["reports_corrupt"], msg=cr_state)
+                    self.assertEqual(rep_ct["splits"]["all"]["overall"]["n_crashed"], 0, msg=cr_state)
+
+                # 5) 混合子任务（1 正常 + 1 unreachable_from_start，均 valid_gt=True）下 runner status="error" 且视角完整 -> 三口一致 n_crashed=1, n_included=1；
+                #    若同时发生 transport_error 与 surround4 视角不完整，保留原始 error/termination_reason 且 n_transport_errors=1, n_crashed=2, n_included=0
+                ep_mix_vgt = _dc_replace(
+                    ep6,
+                    episode_id="ep_mix_vgt",
+                    subtasks=(
+                        ep6.subtasks[0],
+                        _dc_replace(
+                            ep6.subtasks[1],
+                            goals=ep6.subtasks[0].goals,
+                            official_geodesic_m=1.0,
+                            official_euclidean_m=1.0,
+                            closest_goal_object_id="g1",
+                        ),
+                    ),
+                )
+                mix_dir = root / "official_mixed_runner_fail"
+
+                class _MixedRunnerCrash(_ResumeRunner):
+                    def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                        rows = copy.deepcopy(base_doc["subtasks"])
+                        rows[1] = {
+                            "subtask_id": rows[1]["subtask_id"],
+                            "valid_gt": True,
+                            "skipped_reason": "unreachable_from_start",
+                            "stop_called": False,
+                            "steps_used": 0,
+                            "traveled_m": 0.0,
+                            "first_stop_attempted": False,
+                            "first_stop_status": "not_attempted",
+                        }
+                        return {
+                            "status": "error",
+                            "error": "runner_failed",
+                            "total_traveled_m": 1.0,
+                            "wall_s": 0.2,
+                            "observed_ingest_view_names": ["front", "right", "back", "left"],
+                            "missing_ingest_view_names": [],
+                            "incomplete_surround_frames": 0,
+                            "subtasks": rows,
+                        }
+
+                sum_mix = official.run_official_benchmark(
+                    [ep_mix_vgt],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=mix_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="surround4",
+                    resume=False,
+                    runner_factory_override=_MixedRunnerCrash,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                art_mix = next((mix_dir / "episodes").rglob("*.json"))
+                mix_doc = json.loads(art_mix.read_text(encoding="utf-8"))
+                self.assertEqual(mix_doc["dual_radius_summary"]["n_included"], 1)
+                self.assertEqual(mix_doc["dual_radius_summary"]["columns"]["vp_geo_1_0m"]["n_valid_gt_with_crashed"], 2)
+                self.assertEqual(sum_mix["headline_metrics"]["n_crashed_subtasks"], 1)
+                self.assertEqual(sum_mix["headline_metrics"]["n_included_ok"], 1)
+                self.assertEqual(sum_mix["dual_radius_summary"]["n_included"], 1)
+                sum_mix_direct = official.summarize_official_benchmark_records(
+                    [mix_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_mix_direct["headline_metrics"]["n_crashed_subtasks"], 1)
+                self.assertEqual(sum_mix_direct["headline_metrics"]["n_included_ok"], 1)
+                self.assertEqual(sum_mix_direct["dual_radius_summary"]["n_included"], 1)
+                rep_mix_disk = replay_run_directory(mix_dir)
+                self.assertEqual(rep_mix_disk["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_mix_disk["splits"]["all"]["overall"]["n_crashed"], 1)
+                self.assertEqual(rep_mix_disk["splits"]["all"]["overall"]["n_included"], 1)
+
+                mix_tr_dir = root / "official_mixed_transport_and_parity"
+
+                class _MixedTransportParityCrash(_ResumeRunner):
+                    def run_sequential_episode(self, subtasks: Sequence[Any], **_kw: Any) -> dict[str, Any]:
+                        rows = copy.deepcopy(base_doc["subtasks"])
+                        rows[0]["termination_reason"] = "transport_error:http_400:bad_req"
+                        rows[1] = {
+                            "subtask_id": rows[1]["subtask_id"],
+                            "valid_gt": True,
+                            "skipped_reason": "unreachable_from_start",
+                            "stop_called": False,
+                            "steps_used": 0,
+                            "traveled_m": 0.0,
+                            "first_stop_attempted": False,
+                            "first_stop_status": "not_attempted",
+                        }
+                        return {
+                            "status": "error",
+                            "error": "transport_error:http_400:bad_req",
+                            "total_traveled_m": 1.0,
+                            "wall_s": 0.2,
+                            "observed_ingest_view_names": ["front"],
+                            "missing_ingest_view_names": ["right", "back", "left"],
+                            "incomplete_surround_frames": 1,
+                            "subtasks": rows,
+                        }
+
+                sum_tr_mix = official.run_official_benchmark(
+                    [ep_mix_vgt],
+                    benchmark="objectnav_v2",
+                    scene_dataset_config=ep_cfg,
+                    output_dir=mix_tr_dir,
+                    chat_client=_LocalZeroChat(),
+                    memory_backend="tree_graph",
+                    ingest_views="surround4",
+                    resume=False,
+                    runner_factory_override=_MixedTransportParityCrash,
+                    sim_factory_override=lambda _s: (lambda: None),
+                )
+                art_tr_mix = next((mix_tr_dir / "episodes").rglob("*.json"))
+                tr_mix_doc = json.loads(art_tr_mix.read_text(encoding="utf-8"))
+                self.assertEqual(tr_mix_doc["error"], "transport_error:http_400:bad_req")
+                self.assertEqual(tr_mix_doc["runner_error"], "transport_error:http_400:bad_req")
+                self.assertTrue(str(tr_mix_doc.get("ingest_parity_error") or "").startswith("ingest_parity_violation:"))
+                self.assertEqual(tr_mix_doc["dual_radius_summary"]["n_included"], 0)
+                self.assertEqual(sum_tr_mix["n_transport_errors"], 1)
+                self.assertEqual(sum_tr_mix["headline_metrics"]["n_crashed_subtasks"], 2)
+                self.assertEqual(sum_tr_mix["headline_metrics"]["n_included_ok"], 0)
+                self.assertEqual(sum_tr_mix["dual_radius_summary"]["n_included"], 0)
+                sum_tr_direct = official.summarize_official_benchmark_records(
+                    [tr_mix_doc],
+                    benchmark="objectnav_v2",
+                    total_target_episodes=1,
+                )
+                self.assertEqual(sum_tr_direct["n_transport_errors"], 1)
+                self.assertEqual(sum_tr_direct["headline_metrics"]["n_crashed_subtasks"], 2)
+                self.assertEqual(sum_tr_direct["headline_metrics"]["n_included_ok"], 0)
+                self.assertEqual(sum_tr_direct["dual_radius_summary"]["n_included"], 0)
+                rep_tr_disk = replay_run_directory(mix_tr_dir)
+                self.assertEqual(rep_tr_disk["denominator_reconciliation"]["reports_corrupt"], {})
+                self.assertEqual(rep_tr_disk["splits"]["all"]["overall"]["n_crashed"], 2)
+                self.assertEqual(rep_tr_disk["splits"]["all"]["overall"]["n_included"], 0)
 
                 # status=" ERROR " 合法崩溃（timeout 终态、无视角违规）必计入 episodes_crashed=1 且保留原错误原因
                 err_status_doc = copy.deepcopy(full_win_doc)

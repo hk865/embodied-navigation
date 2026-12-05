@@ -110,6 +110,7 @@ class TreeGraphRetriever:
         self._active_skeleton_attachments: dict[
             str, tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]
         ] = {}
+        self._active_skeleton_ext_vu: dict[str, int | None] = {}
         # 按发布时序/修订保留每条骨架边的挂接与撤销历史，支持异版交错回放时按目标时钟精确撤销旧版并保留新版
         self._skeleton_attachment_history: dict[
             str, list[tuple[tuple[Any, ...] | None, list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]]
@@ -1063,12 +1064,26 @@ class TreeGraphRetriever:
         for edge_key in affected_ord:
             existing_att = self._active_skeleton_attachments.get(edge_key)
             cur_item = desired_topo_ord.get(edge_key)
+            cur_ext_vu = (
+                int(skeleton_valid_until_ns[edge_key])
+                if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
+                else None
+            )
+            later_ord_events = False
+            if cur_item is not None:
+                cur_ev_key = (int(cur_item[3]), int(cur_item[4]))
+                later_ord_events = any(
+                    ev_k > cur_ev_key for ev_k in self._topo_ordinary_events.get(edge_key, ())
+                )
             if (
                 not has_any_explicit
                 and not later_ord_snaps
+                and not later_ord_events
                 and cur_item is not None
                 and existing_att is not None
                 and existing_att[0] == cur_item[2]
+                and int(cur_item[4]) >= int(existing_att[4])
+                and cur_ext_vu == self._active_skeleton_ext_vu.get(edge_key)
             ):
                 edge, source_ids, _sig, _ts, _rev = cur_item
                 _old_sig, _old_g_eids, cur_tree_links, edge_ts, edge_rev, _old_submaps = existing_att
@@ -1545,6 +1560,7 @@ class TreeGraphRetriever:
         revision_ordered: bool,
         stop_emit_ns: int | None = None,
         emitted_link_keys: dict[tuple[str, str, str], list[tuple[int, int]]] | None = None,
+        deferred_ext_closures: list[tuple[str, str, str, int, int]] | None = None,
     ) -> tuple[tuple[Any, ...], list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]] | None:
         """向图与树写入单个拓扑骨架边版本（含区域节点证据、主边、双向网关及实例交集区间内的二级父链接）。"""
         edge_key = str(edge.edge_id)
@@ -1615,6 +1631,7 @@ class TreeGraphRetriever:
             stop_emit_ns=stop_emit_ns,
             revision_ordered=revision_ordered,
             emitted_link_keys=emitted_link_keys,
+            deferred_ext_closures=deferred_ext_closures,
         )
         src, dst = endpoints
         self.graph.add_edge(
@@ -1648,6 +1665,7 @@ class TreeGraphRetriever:
         self._clear_compiled_skeleton_edge(edge_key)
         self._skeleton_attachment_history.pop(edge_key, None)
         self._active_skeleton_attachments.pop(edge_key, None)
+        self._active_skeleton_ext_vu.pop(edge_key, None)
 
         exp_pos = self._topo_explicit_events.get(edge_key, {})
         ord_ev = self._topo_ordinary_events.get(edge_key, {})
@@ -1679,6 +1697,7 @@ class TreeGraphRetriever:
         hist_entries: list[tuple[tuple[Any, ...] | None, list[str], list[tuple[str, str, str]], int, int, tuple[str, ...]]] = []
         last_in_group: dict[int, tuple[tuple[Any, ...] | None, int | None, int | None]] = {}
         ver_link_keys: dict[int, dict[tuple[str, str, str], list[tuple[int, int]]]] = {}
+        ver_ext_closures: dict[int, list[tuple[str, str, str, int, int]]] = {}
 
         # 第一遍：按同修订/时序有效期与实例正区间交集写入正支持；同修订连续相同签名沿用最早凭证
         for idx, snap_key in enumerate(timeline):
@@ -1701,7 +1720,14 @@ class TreeGraphRetriever:
             eff_vu = ext_vu
 
             prev_att, prev_idx, prev_ext_vu = last_in_group.get(group_key, (None, None, None))
-            if prev_att is not None and prev_att[0] == sig and prev_ext_vu == ext_vu and prev_idx is not None:
+            # 仅当同组最新已发版本的实际修订不高于当前所需修订（s_rev >= prev_att[4]）且签名与到期一致时才复用；降修订必须补写低修订版本
+            if (
+                prev_att is not None
+                and prev_att[0] == sig
+                and prev_ext_vu == ext_vu
+                and s_rev >= int(prev_att[4])
+                and prev_idx is not None
+            ):
                 ep_rids: list[str] = []
                 anchor = edge.anchor_observation_id
                 end = edge.end_anchor_observation_id or anchor
@@ -1716,6 +1742,7 @@ class TreeGraphRetriever:
                     )
                     ep_rids.append(rid)
                 shared_vkeys = ver_link_keys.setdefault(prev_idx, {})
+                shared_ext_closures = ver_ext_closures.setdefault(prev_idx, [])
                 self._reconcile_skeleton_secondary_instances(
                     edge_id=str(edge.edge_id),
                     source_ids=source_ids,
@@ -1727,14 +1754,17 @@ class TreeGraphRetriever:
                     stop_emit_ns=next_same_ts,
                     revision_ordered=use_rev_ord,
                     emitted_link_keys=shared_vkeys,
+                    deferred_ext_closures=shared_ext_closures,
                 )
                 ver_link_keys[idx] = shared_vkeys
+                ver_ext_closures[idx] = shared_ext_closures
                 compiled_tlinks.update(prev_att[2])
                 emitted_by_idx[idx] = prev_att
                 hist_entries.append(prev_att)
                 continue
 
             cur_vkeys: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+            cur_ext_closures: list[tuple[str, str, str, int, int]] = []
             att = self._emit_skeleton_edge_version(
                 edge=edge,
                 source_ids=source_ids,
@@ -1746,12 +1776,14 @@ class TreeGraphRetriever:
                 stop_emit_ns=next_same_ts,
                 revision_ordered=use_rev_ord,
                 emitted_link_keys=cur_vkeys,
+                deferred_ext_closures=cur_ext_closures,
             )
             if att is None:
                 hist_entries.append((None, [], [], s_ts, s_rev, ()))
                 last_in_group[group_key] = (None, None, None)
                 continue
             ver_link_keys[idx] = cur_vkeys
+            ver_ext_closures[idx] = cur_ext_closures
             emitted_by_idx[idx] = att
             compiled_geids.update(att[1])
             compiled_tlinks.update(att[2])
@@ -1836,6 +1868,24 @@ class TreeGraphRetriever:
                                     required_revision=max(close_rev, pos_rev),
                                     source_id=link_source_id,
                                 )
+            # 外部骨架到期仅在到期时刻尚未被接管版本承接该链接时才写入，避免旧版本到期抢关后续接管版本的共有楼层
+            for parent_rid, child_nid, link_source_id, ext_end_ns, ext_rev in ver_ext_closures.get(idx, ()):
+                triple_k = (parent_rid, child_nid, link_source_id)
+                taken_over = any(
+                    k_idx > idx
+                    and timeline[k_idx][0] <= ext_end_ns
+                    and (not use_rev_ord or timeline[k_idx][1] == s_rev)
+                    and triple_k in k_att[2]
+                    for k_idx, k_att in emitted_by_idx.items()
+                )
+                if not taken_over:
+                    self.tree.mark_link_stale(
+                        parent_id=parent_rid,
+                        child_id=child_nid,
+                        stale_since_ns=ext_end_ns,
+                        required_revision=ext_rev,
+                        source_id=link_source_id,
+                    )
 
         if compiled_geids:
             self._compiled_skel_graph_eids[edge_key] = compiled_geids
@@ -1844,6 +1894,9 @@ class TreeGraphRetriever:
         self._skeleton_attachment_history[edge_key] = hist_entries
         if hist_entries and hist_entries[-1][0] is not None:
             self._active_skeleton_attachments[edge_key] = hist_entries[-1]
+            last_raw_item = merged.get(timeline[-1])
+            if last_raw_item is not None:
+                self._active_skeleton_ext_vu[edge_key] = last_raw_item[3]
 
     def _instance_positive_intervals(self) -> list[tuple[str, dict[str, Any], int, int | None]]:
         """从全部实例观测历史重建 ``(inst_nid, link_dict, start_ns, end_ns)`` 正支持区间列表。"""
@@ -1876,10 +1929,12 @@ class TreeGraphRetriever:
         stop_emit_ns: int | None = None,
         revision_ordered: bool = False,
         emitted_link_keys: dict[tuple[str, str, str], list[tuple[int, int]]] | None = None,
+        deferred_ext_closures: list[tuple[str, str, str, int, int]] | None = None,
     ) -> None:
         """按“实例正支持区间 ∩ 同修订骨架有效期”重建边界次级父节点归属，并在实例关闭点标旧。"""
         existing_set = set(tree_links)
         intervals = self._instance_positive_intervals()
+        ext_end = int(max_instance_learned_ns) if max_instance_learned_ns is not None else None
         for oid in sorted(source_ids):
             for rid in endpoints:
                 for nid, h, inst_start, inst_end in intervals:
@@ -1888,13 +1943,13 @@ class TreeGraphRetriever:
                     link_start = max(int(write_ts), int(inst_start))
                     if stop_emit_ns is not None and link_start >= int(stop_emit_ns):
                         continue
-                    eff_end: int | None
-                    if max_instance_learned_ns is not None and inst_end is not None:
-                        eff_end = min(int(max_instance_learned_ns), int(inst_end))
-                    elif max_instance_learned_ns is not None:
-                        eff_end = int(max_instance_learned_ns)
+                    i_end = int(inst_end) if inst_end is not None else None
+                    if ext_end is not None and i_end is not None:
+                        eff_end: int | None = min(ext_end, i_end)
+                    elif ext_end is not None:
+                        eff_end = ext_end
                     else:
-                        eff_end = int(inst_end) if inst_end is not None else None
+                        eff_end = i_end
                     if eff_end is not None and link_start >= eff_end:
                         continue
                     inst_src = f"{edge_id}::{h['link_id']}"
@@ -1918,13 +1973,20 @@ class TreeGraphRetriever:
                                 (rid, nid, inst_src, int(write_rev))
                             )
                     if eff_end is not None:
-                        self.tree.mark_link_stale(
-                            parent_id=rid,
-                            child_id=nid,
-                            stale_since_ns=eff_end,
-                            required_revision=write_rev,
-                            source_id=inst_src,
-                        )
+                        from_ext_only = ext_end is not None and (i_end is None or ext_end < i_end)
+                        if from_ext_only and deferred_ext_closures is not None:
+                            deferred_ext_closures.append((rid, nid, inst_src, eff_end, int(write_rev)))
+                        elif not from_ext_only and stop_emit_ns is not None and eff_end > int(stop_emit_ns):
+                            # 实例自身结束晚于骨架替换时刻时，交由后续接管版本关闭，避免旧高修订误关接管者
+                            continue
+                        else:
+                            self.tree.mark_link_stale(
+                                parent_id=rid,
+                                child_id=nid,
+                                stale_since_ns=eff_end,
+                                required_revision=write_rev,
+                                source_id=inst_src,
+                            )
 
     def _build_appearance_cross_view_edges(
         self,

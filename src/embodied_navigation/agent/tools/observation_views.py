@@ -751,6 +751,9 @@ def detect_ingest_parity_violation(
     top_err = str(record.get("error") or "")
     if top_err.startswith("ingest_parity_violation:"):
         return top_err
+    parity_err_field = str(record.get("ingest_parity_error") or "")
+    if parity_err_field.startswith("ingest_parity_violation:"):
+        return parity_err_field
     for sub in record.get("subtasks") or ():
         if isinstance(sub, Mapping):
             sub_term = str(sub.get("termination_reason") or "")

@@ -512,7 +512,12 @@ def validate_episode_record_top_level(
             ).hexdigest()
             if recorded_fp != recomputed_fp:
                 raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
-        if norm_status == "ok" and sub_list is not None:
+        # 当前官方协议回执在 ok/crashed/error 三态下均必须核对冻结数量与有序 ID，防止崩溃回执裁剪行缩分母
+        check_frozen_subtasks = (
+            sub_list is not None
+            and (norm_status == "ok" or (is_persisted_official and is_current_official_cfg))
+        )
+        if check_frozen_subtasks:
             if "subtasks_count" in run_cfg:
                 rc_sc = run_cfg["subtasks_count"]
                 if isinstance(rc_sc, bool) or not isinstance(rc_sc, int) or int(rc_sc) != len(sub_list):
