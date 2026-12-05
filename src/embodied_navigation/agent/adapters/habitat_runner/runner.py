@@ -723,10 +723,12 @@ class HabitatAgentRunner:
                 fs_euc_raw = active_state.get("first_stop_gt_euc_m")
                 fs_trav_raw = active_state.get("first_stop_traveled_m")
                 fs_reached_map = active_state.get("first_stop_reached_by_radius")
+                surface_sources = {bool(getattr(gt, "surface_points_mem", ())) for gt in gt_list}
                 surface_distance_source = (
-                    "measured_surface"
-                    if gt_list and all(getattr(gt, "surface_points_mem", ()) for gt in gt_list)
-                    else "center_fallback"
+                    "measured_surface" if surface_sources == {True}
+                    else "center_fallback" if surface_sources == {False}
+                    else "mixed" if surface_sources == {True, False}
+                    else "no_evidence"
                 )
                 raw_parity_row: dict[str, Any] = {
                     "subtask_id": subtask.subtask_id,

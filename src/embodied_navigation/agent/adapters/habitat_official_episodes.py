@@ -41,6 +41,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     aggregate_dual_gate_metadata,
     build_academic_protocol,
     build_dual_radius_summary,
+    dual_gate_metadata,
     classify_scene_split,
     evaluate_subtask_parity,
     extract_scene_code,
@@ -1080,8 +1081,9 @@ def _format_shared_dual_column(
     non_transport_denom = max(0, n_valid_gt_with_crashed - int(n_transport_errors))
     non_transport_sr = round(hits / non_transport_denom, 4) if non_transport_denom > 0 else 0.0
     return {
-        **({"metric_metadata": dict((dual_summary.get("metric_metadata") or {}).get("dual_gate_1_8m") or {})}
-           if column == "dual_gate_1_8m" else {}),
+        **({"metric_metadata": {"dual_gate_1_8m": dual_gate_metadata(
+            str(((dual_summary.get("metric_metadata") or {}).get("dual_gate_1_8m") or {}).get("surface_distance_source", ""))
+        )}} if column == "dual_gate_1_8m" else {}),
         "sr": sr_all,
         "sr_including_crashed": sr_all,
         "sr_completed_ok": sr_ok,
@@ -1240,7 +1242,7 @@ def summarize_official_benchmark_records(
         "official_success_distance_m": profile.success_distance_m,
         "profile_definition": {**asdict(profile), "comparator": profile.comparator},
         "academic_protocol": build_academic_protocol(
-            parity_rows, run_configs=run_configs, executor_mode=EXECUTOR_MODE,
+            parity_rows, run_configs=run_configs, episode_runs=records, executor_mode=EXECUTOR_MODE,
         ),
         "vlm_region_summary_metrics": reg_summary_agg,
         "observed_ingest_view_names": sorted(observed_views_agg),
@@ -1302,6 +1304,7 @@ def _enrich_episode_record(
         str(s.get("subtask_id") or ""): s for s in raw_subs if s.get("subtask_id")
     }
     enriched_subs: list[dict[str, Any]] = []
+    episode_parity_records: list[dict[str, Any]] = []
     profile_key = run_config.get("parity_profile", {}).get("name") or _DEFAULT_PARITY_PROFILE[ep.benchmark]
     headline_column = BENCHMARK_PROFILES[profile_key].column
     sr_025_flags: list[bool] = []
@@ -1321,19 +1324,26 @@ def _enrich_episode_record(
         sub_d["official_geodesic_m"] = st.official_geodesic_m
         sub_d["official_euclidean_m"] = st.official_euclidean_m
         sub_d["closest_goal_object_id"] = st.closest_goal_object_id
-        metrics = evaluate_subtask_parity(sub_d, scene_id=ep.scene_id, subtask_index=idx + 1)["metrics"]
+        parity_record = evaluate_subtask_parity(sub_d, scene_id=ep.scene_id, subtask_index=idx + 1)
+        episode_parity_records.append(parity_record)
+        metrics = parity_record["metrics"]
         sub_d["official_parity"] = metrics
         sub_d["headline_metrics"] = metrics[headline_column]
         sr_025_flags.append(bool(metrics["vp_geo_0_25m"]["sr"]))
         sr_100_flags.append(bool(metrics["vp_geo_1_0m"]["sr"]))
         enriched_subs.append(sub_d)
 
+    episode_run = {
+        **rep,
+        "scene_id": ep.scene_id,
+        "scene_code": ep.scene_code,
+        "episode_id": out_ep_id,
+        "subtasks": enriched_subs,
+        "run_config": run_config,
+    }
     episode_protocol = build_academic_protocol(
-        [
-            {**sub, "scene_id": ep.scene_id, "scene_code": ep.scene_code, "episode_id": out_ep_id}
-            for sub in enriched_subs
-        ],
-        run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+        enriched_subs,
+        run_configs=[run_config], episode_runs=[episode_run], executor_mode=EXECUTOR_MODE,
     )
 
     # 严格先行使用原始未清洗字段做整集一致性校验（共用 detect_ingest_parity_violation，与续跑/离线口径 1:1）
@@ -1388,7 +1398,13 @@ def _enrich_episode_record(
             "official_profile_name": profile_key,
             "official_success_distance_m": BENCHMARK_PROFILES[profile_key].success_distance_m,
             "academic_protocol": build_academic_protocol(
-                fallback_subs, run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+                fallback_subs,
+                run_configs=[run_config],
+                episode_runs=[{
+                    "scene_id": ep.scene_id, "scene_code": ep.scene_code,
+                    "episode_id": out_ep_id, "subtasks": fallback_subs, "run_config": run_config,
+                }],
+                executor_mode=EXECUTOR_MODE,
             ),
             "episode_id": out_ep_id,
             **dup_meta,
@@ -1411,7 +1427,7 @@ def _enrich_episode_record(
     dual_metadata = dict(dual_summary.get("metric_metadata") or {})
     dual_metadata.setdefault(
         "dual_gate_1_8m",
-        aggregate_dual_gate_metadata([sub["official_parity"] for sub in enriched_subs]),
+        aggregate_dual_gate_metadata(episode_parity_records),
     )
     dual_summary["metric_metadata"] = dual_metadata
     out_rec = {
@@ -1815,8 +1831,14 @@ def _run_official_benchmark_locked(
         empty["memory_backend"] = mem_backend
         empty["ingest_views"] = ing_views
         empty["surround_mode"] = resolved_surround_mode
-        empty["academic_protocol"]["view_memory_coupled"] = bool(
-            strict_ingest_parity and (ing_views == "surround4" or resolved_surround_mode != "none")
+        empty["academic_protocol"] = build_academic_protocol(
+            [],
+            run_configs=[{
+                "strict_ingest_parity": strict_ingest_parity,
+                "ingest_views": ing_views,
+                "surround_mode": resolved_surround_mode,
+            }],
+            executor_mode=EXECUTOR_MODE,
         )
         empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
@@ -2038,7 +2060,13 @@ def _run_official_benchmark_locked(
             "official_profile_name": run_config["parity_profile"]["name"],
             "official_success_distance_m": run_config["parity_profile"]["success_distance_m"],
             "academic_protocol": build_academic_protocol(
-                failure_subtasks, run_configs=[run_config], executor_mode=EXECUTOR_MODE,
+                failure_subtasks,
+                run_configs=[run_config],
+                episode_runs=[{
+                    "scene_id": ep.scene_id, "scene_code": ep.scene_code,
+                    "episode_id": eff_ep_id, "subtasks": failure_subtasks, "run_config": run_config,
+                }],
+                executor_mode=EXECUTOR_MODE,
             ),
             "episode_id": eff_ep_id, **dup_meta, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,

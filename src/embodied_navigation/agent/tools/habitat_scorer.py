@@ -146,9 +146,11 @@ def _resolve_stop_event(
     subtask_row: Mapping[str, Any],
     trace_audit: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
-    """返回 STOP 判定及其证据来源，区分环境显式记录与旧日志推断。"""
+    """返回 STOP 判定及其证据来源，区分环境显式记录、旧日志推断与无证据。"""
     if isinstance(subtask_row.get("stop_called"), bool):
-        return bool(subtask_row["stop_called"]), "explicit_env_stop"
+        return bool(subtask_row["stop_called"]), (
+            "explicit_env_stop" if subtask_row["stop_called"] else "no_stop_evidence"
+        )
     if trace_audit is not None and isinstance(trace_audit.get("stop_called_accepted"), bool):
         if trace_audit["stop_called_accepted"]:
             return True, "explicit_env_stop"
@@ -157,7 +159,7 @@ def _resolve_stop_event(
         return True, "legacy_inferred"
     if float(subtask_row.get("sr", 0.0) or 0.0) > 0.0:
         return True, "legacy_inferred"
-    return False, "legacy_inferred"
+    return False, "no_stop_evidence"
 
 
 def _infer_stop_called(
@@ -169,71 +171,130 @@ def _infer_stop_called(
 
 def dual_gate_metadata(surface_distance_source: str) -> dict[str, Any]:
     """标注双门诊断的非官方属性及欧氏距离实际来源。"""
-    return {
-        "diagnostic_only": True,
-        "surface_distance_source": (
-            "measured_surface" if surface_distance_source == "measured_surface" else "center_fallback"
-        ),
-    }
+    source = str(surface_distance_source or "no_evidence")
+    if source not in ("measured_surface", "center_fallback", "mixed", "no_evidence"):
+        source = "no_evidence"
+    return {"diagnostic_only": True, "surface_distance_source": source}
+
+
+def _has_dual_gate_distance_evidence(subtask_row: Mapping[str, Any]) -> bool:
+    """判断当前行是否实际产生过双门距离或同一步命中证据。"""
+    end_flags = subtask_row.get("end_radius_flags")
+    if isinstance(end_flags, Mapping) and isinstance(end_flags.get("dual_gate_1_8m"), bool):
+        return True
+    return (
+        _to_finite_float(subtask_row.get("end_gt_geo_m")) < float("inf")
+        and _to_finite_float(subtask_row.get("end_gt_euc_m")) < float("inf")
+    )
 
 
 def aggregate_dual_gate_metadata(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """汇总双门距离来源；任一目标回退中心距即如实标注为中心距。"""
-    sources = [
+    """仅汇总实际参与双门计算的距离来源，忽略无距离证据的崩溃行。"""
+    sources = {
         str((r.get("metric_metadata") or {}).get("dual_gate_1_8m", {}).get("surface_distance_source", ""))
         for r in records
-    ]
-    source = "measured_surface" if sources and all(s == "measured_surface" for s in sources) else "center_fallback"
+    } & {"measured_surface", "center_fallback", "mixed"}
+    if not sources:
+        source = "no_evidence"
+    elif len(sources) == 1:
+        source = next(iter(sources))
+    else:
+        source = "mixed"
     return dual_gate_metadata(source)
+
+
+def _view_memory_coupling(cfg: Mapping[str, Any]) -> bool | str:
+    """按单次运行配置判定 VLM 视角与记忆入库是否严格耦合。"""
+    keys = ("strict_ingest_parity", "ingest_views", "surround_mode")
+    if not any(key in cfg for key in keys):
+        return "unknown"
+    strict = cfg.get("strict_ingest_parity")
+    if strict is not True:
+        return False if strict is False else "unknown"
+    if "ingest_views" not in cfg and "surround_mode" not in cfg:
+        return "unknown"
+    multi_view = (
+        str(cfg.get("ingest_views") or "") == "surround4"
+        or str(cfg.get("surround_mode") or "") in ("separate4", "mosaic2x2")
+    )
+    return bool(multi_view)
+
+
+def _source_episode_key(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
+    """按场景与源 episode ID 去重，保留重复槽位为独立运行。"""
+    episode_id = row.get("source_episode_id") or row.get("episode_id")
+    if not episode_id:
+        return None
+    return (
+        str(row.get("benchmark") or ""),
+        str(row.get("scene_id") or row.get("scene_code") or ""),
+        str(episode_id),
+    )
 
 
 def build_academic_protocol(
     parity_rows: Sequence[Mapping[str, Any]],
     *,
     run_configs: Sequence[Mapping[str, Any]] = (),
+    episode_runs: Sequence[Mapping[str, Any]] = (),
+    manifest_rows: Sequence[Mapping[str, Any]] = (),
+    coverage_verified: bool = False,
     executor_mode: str = "privileged_navmesh_follower",
 ) -> dict[str, Any]:
     """构建样本范围、STOP 证据与视觉记忆耦合的学术协议声明。"""
+    runs = list(episode_runs)
+    if not runs:
+        fallback_runs: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for row in parity_rows:
+            run_key = (
+                str(row.get("report_path") or row.get("scene_id") or ""),
+                str(row.get("episode_id") or ""),
+            )
+            fallback_runs.setdefault(run_key, {**row, "subtasks": [row]})
+        runs = list(fallback_runs.values())
+    scope_rows = runs or list(manifest_rows) or list(parity_rows)
     scenes = {
         str(row.get("scene_code") or row.get("scene_id") or "")
-        for row in parity_rows if row.get("scene_code") or row.get("scene_id")
+        for row in scope_rows if row.get("scene_code") or row.get("scene_id")
     }
-    episodes = {
-        (str(row.get("scene_id") or ""), str(row.get("episode_id") or ""))
-        for row in parity_rows if row.get("episode_id")
-    }
+    episodes = {key for row in scope_rows if (key := _source_episode_key(row)) is not None}
     sources = {
         str(row.get("stop_event_source") or (
-            "explicit_env_stop" if isinstance(row.get("stop_called"), bool) else "legacy_inferred"
+            "explicit_env_stop" if isinstance(row.get("stop_called"), bool) and row.get("stop_called")
+            else "no_stop_evidence"
         ))
         for row in parity_rows
     }
+    for run in runs:
+        if not run.get("subtasks"):
+            sources.add("no_stop_evidence")
     if not sources:
-        stop_source = "legacy_inferred"
-    elif sources == {"explicit_env_stop"}:
-        stop_source = "explicit_env_stop"
-    elif sources == {"legacy_inferred"}:
-        stop_source = "legacy_inferred"
+        stop_source = "no_stop_evidence"
+    elif len(sources) == 1:
+        stop_source = next(iter(sources))
     else:
         stop_source = "mixed"
-    coupled = [
-        bool(cfg.get("strict_ingest_parity"))
-        and (
-            str(cfg.get("ingest_views") or "") == "surround4"
-            or str(cfg.get("surround_mode") or "") in ("separate4", "mosaic2x2")
-        )
-        for cfg in run_configs if isinstance(cfg, Mapping)
-    ]
+    configs = list(run_configs)
+    if not configs:
+        configs = [run["run_config"] for run in runs if isinstance(run.get("run_config"), Mapping)]
+    couplings = [_view_memory_coupling(cfg) for cfg in configs if isinstance(cfg, Mapping)]
+    if not couplings or all(value == "unknown" for value in couplings):
+        coupling: bool | str = "unknown"
+    elif all(value == couplings[0] for value in couplings):
+        coupling = couplings[0]
+    else:
+        coupling = "mixed"
     return {
         "executor_mode": str(executor_mode),
         "comparable_to_unprivileged_leaderboard": False,
         "sample_scope": {
-            "num_scenes": len(scenes),
             "num_episodes": len(episodes),
-            "is_full_official_split": False,
+            "num_runs": len(runs),
+            "num_scenes": len(scenes),
+            "is_full_official_split": bool(coverage_verified),
         },
         "stop_event_source": stop_source,
-        "view_memory_coupled": bool(coupled) and all(coupled),
+        "view_memory_coupled": coupling,
     }
 
 
@@ -467,7 +528,11 @@ def evaluate_subtask_parity(
         "stop_called": bool(stop_called),
         "stop_event_source": stop_event_source,
         "metric_metadata": {
-            "dual_gate_1_8m": dual_gate_metadata(str(subtask_row.get("surface_distance_source") or "")),
+            "dual_gate_1_8m": dual_gate_metadata(
+                str(subtask_row.get("surface_distance_source") or "center_fallback")
+                if valid_gt and bucket != "crashed" and _has_dual_gate_distance_evidence(subtask_row)
+                else "no_evidence"
+            ),
         },
         "first_stop_attempted": (
             explicit_attempt if isinstance(explicit_attempt, bool)
@@ -671,6 +736,76 @@ def _discover_report_files(run_dir: Path) -> list[Path]:
     return [p for p in found if p.is_file()]
 
 
+def _infer_profile_name(benchmark: str, radius_m: float) -> str | None:
+    """在旧产物未记录 profile 名时，按基准与半径恢复可识别的名称。"""
+    bench = str(benchmark or "").strip().lower()
+    preferred = {
+        "objectnav_v2": {0.1: "objectnav_v2_stretch", 0.25: "hm3d_objectnav_v2", 1.0: "hm3d_objectnav_legacy_1m"},
+        "hm3d_ovon": {0.25: "ovon_025m", 1.0: "hm3d_ovon"},
+        "goat": {0.25: "goat_bench_025m", 1.0: "goat_bench_1m"},
+    }
+    for candidate_radius, name in preferred.get(bench, {}).items():
+        if abs(float(radius_m) - candidate_radius) <= 1e-9:
+            return name
+    return None
+
+
+def _profile_from_source(source: Any, *, benchmark: str = "") -> tuple[str | None, float | None] | None:
+    """从新旧 profile 字段中提取实际名称与半径。"""
+    if isinstance(source, str):
+        name = source.strip()
+        profile = BENCHMARK_PROFILES.get(name)
+        return (name, profile.success_distance_m if profile else None) if name else None
+    if not isinstance(source, Mapping):
+        return None
+    name = next((
+        str(source[key]).strip()
+        for key in ("official_profile_name", "parity_profile_name", "name")
+        if source.get(key)
+    ), "")
+    radius_raw = next((
+        source[key]
+        for key in ("official_success_distance_m", "success_distance_m", "radius_m")
+        if source.get(key) is not None
+    ), None)
+    radius = _to_finite_float(radius_raw)
+    radius = radius if math.isfinite(radius) else None
+    if not name and radius is not None:
+        name = _infer_profile_name(benchmark, radius) or ""
+    if name or radius is not None:
+        profile = BENCHMARK_PROFILES.get(name)
+        return name or None, radius if radius is not None else (profile.success_distance_m if profile else None)
+    for key in ("parity_profile", "profile_definition"):
+        nested = _profile_from_source(source.get(key), benchmark=benchmark)
+        if nested is not None:
+            return nested
+    return None
+
+
+def _resolve_replay_profile(
+    manifest_info: Mapping[str, Any],
+    summary_info: Mapping[str, Any],
+    report_sources: Sequence[Mapping[str, Any]],
+    observed_benchmarks: set[str],
+) -> tuple[str | None, float | None]:
+    """按显式新字段、历史 summary、episode 配置、默认值的顺序解析重放 profile。"""
+    benchmark = (
+        str(summary_info.get("benchmark") or "")
+        or str((manifest_info.get("metadata") or {}).get("benchmark") or "")
+        or (next(iter(observed_benchmarks)) if len(observed_benchmarks) == 1 else "")
+    )
+    candidates = [manifest_info, summary_info, *report_sources]
+    for source in candidates:
+        resolved = _profile_from_source(source, benchmark=benchmark)
+        if resolved is not None and (resolved[0] or resolved[1] is not None):
+            return resolved
+    if benchmark:
+        name = DEFAULT_PARITY_PROFILES.get(benchmark)
+        profile = BENCHMARK_PROFILES.get(name or "")
+        return name, profile.success_distance_m if profile else None
+    return None, None
+
+
 def replay_run_directory(
     run_dir: str | Path,
     *,
@@ -682,6 +817,8 @@ def replay_run_directory(
     manifest_info: dict[str, Any] = {}
     corrupt_reports: dict[str, str] = {}
     report_run_configs: list[Mapping[str, Any]] = []
+    report_profile_sources: list[Mapping[str, Any]] = []
+    episode_runs: list[dict[str, Any]] = []
     observed_benchmarks: set[str] = set()
     observed_executor_modes: set[str] = set()
     if manifest_path.is_file():
@@ -706,6 +843,9 @@ def replay_run_directory(
     if plan_rows is not None and not has_plan:
         corrupt_reports["manifest.json"] = "invalid planned_subtasks"
     planned = {key_for(row): row for row in plan_rows} if has_plan else {}
+    planned_by_report_path = {
+        str(row.get("report_path") or ""): row for row in planned.values() if row.get("report_path")
+    }
     report_paths = _discover_report_files(root)
     if has_plan and any(str(row.get("report_path", "")).startswith("episodes/")
                         for row in planned.values()):
@@ -759,12 +899,6 @@ def replay_run_directory(
                 str(run_cfg.get("fingerprint_sha256") or "") if isinstance(run_cfg, Mapping) else ""
             )
             trace_map = audit_cot_trace_file(rp.parent / "agent_cot_traces.jsonl")
-            if isinstance(run_cfg, Mapping):
-                report_run_configs.append(run_cfg)
-            if rep.get("benchmark"):
-                observed_benchmarks.add(str(rep["benchmark"]))
-            if rep.get("executor_mode"):
-                observed_executor_modes.add(str(rep["executor_mode"]))
             scene_recs = []
             for idx, sub in enumerate(rep["subtasks"], start=1):
                 if not isinstance(sub, dict):
@@ -785,6 +919,23 @@ def replay_run_directory(
         except (ValueError, TypeError, OSError, AttributeError, OverflowError) as exc:
             corrupt_reports[relative] = str(exc)
             continue
+
+        if isinstance(run_cfg, Mapping):
+            report_run_configs.append(run_cfg)
+            report_profile_sources.append(run_cfg)
+        report_profile_sources.append(rep)
+        plan_row = planned_by_report_path.get(relative, {})
+        episode_runs.append({
+            **rep,
+            "run_config": run_cfg if isinstance(run_cfg, Mapping) else {},
+            "source_episode_id": (
+                rep.get("source_episode_id") or plan_row.get("source_episode_id") or rep.get("episode_id")
+            ),
+        })
+        if rep.get("benchmark"):
+            observed_benchmarks.add(str(rep["benchmark"]))
+        if rep.get("executor_mode"):
+            observed_executor_modes.add(str(rep["executor_mode"]))
 
         seen_scene_codes.add(scene_code)
         for rec in scene_recs:
@@ -867,26 +1018,35 @@ def replay_run_directory(
                 summary_info = loaded_summary
         except (OSError, ValueError):
             summary_info = {}
-    profile_name = (
-        manifest_info.get("official_profile_name")
-        or summary_info.get("official_profile_name")
-        or (DEFAULT_PARITY_PROFILES.get(next(iter(observed_benchmarks))) if len(observed_benchmarks) == 1 else None)
+    profile_name, profile_distance = _resolve_replay_profile(
+        manifest_info, summary_info, report_profile_sources, observed_benchmarks,
     )
-    profile = BENCHMARK_PROFILES.get(str(profile_name or ""))
     executor_mode = (
         summary_info.get("executor_mode")
         or (next(iter(observed_executor_modes)) if len(observed_executor_modes) == 1 else "privileged_navmesh_follower")
     )
-    protocol = build_academic_protocol(records, run_configs=report_run_configs, executor_mode=str(executor_mode))
-    if isinstance(summary_info.get("academic_protocol"), Mapping):
-        recorded_protocol = dict(summary_info["academic_protocol"])
-        for key in ("executor_mode", "view_memory_coupled"):
-            if key in recorded_protocol:
-                protocol[key] = recorded_protocol[key]
+    coverage_doc = manifest_info.get("coverage_verification") or summary_info.get("coverage_verification")
+    coverage_verified = (
+        manifest_info.get("official_split_coverage_verified") is True
+        or summary_info.get("official_split_coverage_verified") is True
+        or (
+            isinstance(coverage_doc, Mapping)
+            and coverage_doc.get("is_full_official_split") is True
+            and coverage_doc.get("all_planned_episodes_reported") is True
+        )
+    )
+    protocol = build_academic_protocol(
+        records,
+        run_configs=report_run_configs,
+        episode_runs=episode_runs,
+        manifest_rows=plan_rows if has_plan else (),
+        coverage_verified=coverage_verified,
+        executor_mode=str(executor_mode),
+    )
     return {
         "run_dir_name": root.name,
-        "official_profile_name": profile.name if profile else profile_name,
-        "official_success_distance_m": profile.success_distance_m if profile else None,
+        "official_profile_name": profile_name,
+        "official_success_distance_m": profile_distance,
         "academic_protocol": protocol,
         "manifest": {
             "batch": manifest_info.get("batch"),

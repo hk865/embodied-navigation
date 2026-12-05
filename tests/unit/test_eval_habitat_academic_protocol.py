@@ -25,6 +25,7 @@ from embodied_navigation.agent.adapters.habitat_official_episodes import (
     summarize_official_benchmark_records,
 )
 from embodied_navigation.agent.tools.habitat_scorer import (
+    aggregate_dual_gate_metadata,
     build_academic_protocol,
     evaluate_subtask_parity,
     replay_run_directory,
@@ -59,6 +60,9 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
                 ("obj_wrong_same_cat", [0.0, 0.0, 0.0], [-0.1, 0.0, 0.0]),
             )
         ]
+        goals[0]["image_goals"] = [{
+            "position": [9.8, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "hfov": 90.0,
+        }]
         payload = {
             "episodes": [{
                 "episode_id": "goat_1",
@@ -67,7 +71,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
                 "start_rotation": [0.0, 0.0, 0.0, 1.0],
                 "tasks": [
                     ["chair", "object", "obj_target"],
-                    ["chair", "image", "obj_target"],
+                    ["chair", "image", {"object_id": "obj_target", "image_id": "0"}],
                     ["chair", "language", {"object_id": "obj_target", "lang_desc": "target chair"}],
                     ["chair", "description", {"object_id": "obj_target", "lang_desc": "target chair"}],
                 ],
@@ -79,41 +83,48 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
         return path
 
     def test_goat_category_pool_is_isolated_by_modality(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            episodes = load_official_episodes(
-                self._write_goat(Path(tmp)), benchmark="goat", stop_radius_m=0.25,
-                goat_object_category_pool=True,
-            )
-        episodes = _expand_goat_object_category_pool(episodes, enabled=True)
-        subtasks = episodes[0].subtasks
-        self.assertEqual(
-            {goal.object_id for goal in subtasks[0].goals},
-            {"obj_target", "obj_wrong_same_cat"},
-        )
-        for subtask in subtasks[1:]:
-            self.assertEqual([goal.object_id for goal in subtask.goals], ["obj_target"])
-
         fake_sim = types.SimpleNamespace(pathfinder=_FakePathfinder())
         fake_habitat = types.SimpleNamespace(ShortestPath=_FakeShortestPath)
-        with mock.patch.dict(sys.modules, {"habitat_sim": fake_habitat}):
-            for subtask in subtasks:
-                private_gt = official_subtask_to_private_gt(subtasks)[subtask.subtask_id]
-                for robot, expected in (([0.0, 0.0, 0.0], subtask.goal_type == "object"),
-                                        ([10.0, 0.0, 0.0], True)):
-                    proximity = evaluate_official_viewpoints_geodesic(
-                        fake_sim, robot, subtask.goals, radius_m=0.25,
+        for expand_at_load in (True, False):
+            with self.subTest(expand_at_load=expand_at_load), tempfile.TemporaryDirectory() as tmp:
+                episodes = load_official_episodes(
+                    self._write_goat(Path(tmp)), benchmark="goat", stop_radius_m=0.25,
+                    goat_object_category_pool=expand_at_load,
+                )
+                if not expand_at_load:
+                    episodes = _expand_goat_object_category_pool(episodes, enabled=True)
+                subtasks = episodes[0].subtasks
+                self.assertEqual(
+                    {goal.object_id for goal in subtasks[0].goals},
+                    {"obj_target", "obj_wrong_same_cat"},
+                )
+                by_type = {subtask.goal_type: subtask for subtask in subtasks}
+                for goal_type in ("object", "image", "language", "description"):
+                    self.assertEqual(by_type[goal_type].input_error, "")
+                for goal_type in ("image", "language", "description"):
+                    self.assertEqual(
+                        [goal.object_id for goal in by_type[goal_type].goals], ["obj_target"],
                     )
-                    target = min(private_gt, key=lambda gt: math.dist(robot, gt.center_hab))
-                    parity = evaluate_subtask_parity(
-                        {
-                            "subtask_id": subtask.subtask_id,
-                            "stop_called": True,
-                            "end_gt_geo_m": proximity["best_geodesic_m"],
-                            "end_gt_euc_m": math.dist(robot, target.center_hab),
-                        },
-                        scene_id=episodes[0].scene_id,
-                    )
-                    self.assertEqual(parity["metrics"]["vp_geo_0_25m"]["sr"], float(expected))
+
+                with mock.patch.dict(sys.modules, {"habitat_sim": fake_habitat}):
+                    for subtask in subtasks:
+                        private_gt = official_subtask_to_private_gt(subtasks)[subtask.subtask_id]
+                        for robot, expected in (([0.0, 0.0, 0.0], subtask.goal_type == "object"),
+                                                ([10.0, 0.0, 0.0], True)):
+                            proximity = evaluate_official_viewpoints_geodesic(
+                                fake_sim, robot, subtask.goals, radius_m=0.25,
+                            )
+                            target = min(private_gt, key=lambda gt: math.dist(robot, gt.center_hab))
+                            parity = evaluate_subtask_parity(
+                                {
+                                    "subtask_id": subtask.subtask_id,
+                                    "stop_called": True,
+                                    "end_gt_geo_m": proximity["best_geodesic_m"],
+                                    "end_gt_euc_m": math.dist(robot, target.center_hab),
+                                },
+                                scene_id=episodes[0].scene_id,
+                            )
+                            self.assertEqual(parity["metrics"]["vp_geo_0_25m"]["sr"], float(expected))
 
     def test_default_profile_manifest_and_summary_are_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +140,35 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
         self.assertEqual(summary["official_profile_name"], "hm3d_objectnav_v2")
         self.assertEqual(summary["official_success_distance_m"], 0.25)
         self.assertEqual(summary["academic_protocol"]["sample_scope"]["num_episodes"], 0)
+
+    def test_replay_honors_legacy_stretch_profile_fields(self) -> None:
+        cases = (
+            ("summary_parity_profile", {"parity_profile": "objectnav_v2_stretch"}, {}),
+            ("summary_profile_definition", {"profile_definition": {
+                "name": "objectnav_v2_stretch", "success_distance_m": 0.1,
+            }}, {}),
+            ("summary_radius_only", {"profile_definition": {"success_distance_m": 0.1}}, {}),
+            ("report_run_config", {}, {"parity_profile": {
+                "name": "objectnav_v2_stretch", "success_distance_m": 0.1,
+            }}),
+        )
+        for name, summary, run_config in cases:
+            with self.subTest(source=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+                report_dir = root / "episode"
+                report_dir.mkdir()
+                (report_dir / "habitat_eval_report.json").write_text(json.dumps({
+                    "benchmark": "objectnav_v2",
+                    "scene_id": "00800-TEEsavR23oF/TEEsavR23oF.basis.glb",
+                    "episode_id": "ep1",
+                    "run_config": run_config,
+                    "subtasks": [{"subtask_id": "g1", "stop_called": True,
+                                  "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}],
+                }), encoding="utf-8")
+                report = replay_run_directory(root)
+            self.assertEqual(report["official_profile_name"], "objectnav_v2_stretch")
+            self.assertEqual(report["official_success_distance_m"], 0.1)
 
     def test_cli_default_help_and_stretch_switch(self) -> None:
         from scripts.run_habitat_official_benchmark import parse_args
@@ -153,6 +193,8 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
                 "status": "ok", "scene_id": "00800-test", "episode_id": "ep1",
                 "run_config": {"strict_ingest_parity": True, "ingest_views": "surround4",
                                "surround_mode": "separate4"},
+                "observed_ingest_view_names": ["front", "right", "back", "left"],
+                "missing_ingest_view_names": [], "incomplete_surround_frames": 0,
                 "subtasks": [{"subtask_id": "ep1_g1", "stop_called": True,
                               "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1,
                               "surface_distance_source": "measured_surface"}],
@@ -165,6 +207,50 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
         self.assertEqual(
             summary["dual_radius_summary"]["metric_metadata"]["dual_gate_1_8m"],
             {"diagnostic_only": True, "surface_distance_source": "measured_surface"},
+        )
+
+    def test_dual_gate_metadata_ignores_distanceless_crash_online_and_replay(self) -> None:
+        measured_row = {
+            "subtask_id": "ep1_g1", "stop_called": True,
+            "optimal_geodesic_m": 1.0, "traveled_m": 1.0,
+            "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1,
+            "surface_distance_source": "measured_surface",
+        }
+        online_records = [
+            {"status": "ok", "scene_id": "00800-test", "episode_id": "ep1",
+             "run_config": {}, "subtasks": [measured_row]},
+            {"status": "crashed", "scene_id": "00800-test", "episode_id": "ep2",
+             "run_config": {}, "subtasks_count": 1, "subtasks": []},
+        ]
+        online = summarize_official_benchmark_records(
+            online_records, benchmark="objectnav_v2", total_target_episodes=2,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for episode_id, status, subtasks in (
+                ("ep1", "ok", [measured_row]),
+                ("ep2", "crashed", [{"subtask_id": "ep2_g1", "valid_gt": True,
+                                     "termination_reason": "scene_initialization_failed"}]),
+            ):
+                report_dir = root / episode_id
+                report_dir.mkdir()
+                (report_dir / "habitat_eval_report.json").write_text(json.dumps({
+                    "benchmark": "objectnav_v2", "scene_id": "00800-test",
+                    "episode_id": episode_id, "status": status, "run_config": {},
+                    "subtasks": subtasks,
+                }), encoding="utf-8")
+            replay = replay_run_directory(root)
+        online_column = online["vp_geo_0_25m"]
+        replay_column = replay["splits"]["all"]["overall"]["columns"]["vp_geo_0_25m"]
+        self.assertEqual(online_column["sr"], 0.5)
+        self.assertEqual(online_column["spl"], 0.5)
+        self.assertEqual(online_column["sr"], replay_column["sr_including_crashed"])
+        self.assertEqual(online_column["spl"], replay_column["spl_including_crashed"])
+        expected = {"diagnostic_only": True, "surface_distance_source": "measured_surface"}
+        self.assertEqual(online["dual_gate_1_8m"]["metric_metadata"]["dual_gate_1_8m"], expected)
+        self.assertEqual(
+            replay["splits"]["all"]["overall"]["columns"]["dual_gate_1_8m"]["metric_metadata"]["dual_gate_1_8m"],
+            expected,
         )
 
     def test_episode_artifact_declares_protocol_and_profile(self) -> None:
@@ -192,6 +278,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
         self.assertEqual(record["official_profile_name"], "hm3d_objectnav_v2")
         self.assertEqual(record["official_success_distance_m"], 0.25)
         self.assertEqual(record["academic_protocol"]["sample_scope"]["num_episodes"], 1)
+        self.assertEqual(record["academic_protocol"]["sample_scope"]["num_runs"], 1)
         self.assertEqual(record["academic_protocol"]["stop_event_source"], "explicit_env_stop")
         self.assertEqual(
             record["dual_radius_summary"]["metric_metadata"]["dual_gate_1_8m"]["surface_distance_source"],
@@ -212,6 +299,15 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             measured["metric_metadata"]["dual_gate_1_8m"],
             {"diagnostic_only": True, "surface_distance_source": "measured_surface"},
         )
+        crash = evaluate_subtask_parity(
+            {"surface_distance_source": "measured_surface", "termination_reason": "scene_initialization_failed"},
+            scene_id="00800-test", scene_status="crashed",
+        )
+        self.assertEqual(crash["metric_metadata"]["dual_gate_1_8m"]["surface_distance_source"], "no_evidence")
+        self.assertEqual(aggregate_dual_gate_metadata([crash])["surface_distance_source"], "no_evidence")
+        self.assertEqual(
+            aggregate_dual_gate_metadata([measured, legacy])["surface_distance_source"], "mixed",
+        )
 
     def test_academic_protocol_counts_unique_episodes_and_coupling(self) -> None:
         rows = [
@@ -226,7 +322,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             "strict_ingest_parity": True, "ingest_views": "surround4", "surround_mode": "separate4",
         }])
         self.assertEqual(protocol["sample_scope"], {
-            "num_scenes": 1, "num_episodes": 2, "is_full_official_split": False,
+            "num_scenes": 1, "num_episodes": 2, "num_runs": 2, "is_full_official_split": False,
         })
         self.assertEqual(protocol["stop_event_source"], "mixed")
         self.assertTrue(protocol["view_memory_coupled"])
@@ -235,6 +331,51 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             {"scene_id": "00800-a", "episode_id": "ep1", "stop_called": True},
         ])
         self.assertEqual(explicit["stop_event_source"], "explicit_env_stop")
+        unknown = build_academic_protocol([], run_configs=[{"strict_ingest_parity": True}])
+        self.assertEqual(unknown["view_memory_coupled"], "unknown")
+        covered = build_academic_protocol([], coverage_verified=True)
+        self.assertTrue(covered["sample_scope"]["is_full_official_split"])
+
+    def test_replay_mixed_coupling_pre_execution_crash_and_duplicate_slots(self) -> None:
+        crash_summary = summarize_official_benchmark_records(
+            [{"status": "crashed", "scene_id": "00800-test", "episode_id": "ep0",
+              "run_config": {}, "subtasks_count": 0, "subtasks": []}],
+            benchmark="objectnav_v2", total_target_episodes=1,
+        )
+        self.assertEqual(crash_summary["academic_protocol"]["stop_event_source"], "no_stop_evidence")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "summary.json").write_text(json.dumps({
+                "academic_protocol": {"view_memory_coupled": False},
+            }), encoding="utf-8")
+            reports = (
+                ("a", "ep1", "source1", "ok",
+                 {"strict_ingest_parity": True, "ingest_views": "surround4", "surround_mode": "separate4"},
+                 [{"subtask_id": "g1", "stop_called": True, "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}]),
+                ("b", "ep1__dup2", "source1", "ok",
+                 {"strict_ingest_parity": True, "ingest_views": "front", "surround_mode": "none"},
+                 [{"subtask_id": "g1", "stop_called": True, "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}]),
+                ("c", "ep2", "ep2", "crashed",
+                 {"strict_ingest_parity": True, "ingest_views": "surround4", "surround_mode": "separate4"},
+                 []),
+            )
+            for dirname, episode_id, source_id, status, run_config, subtasks in reports:
+                report_dir = root / dirname
+                report_dir.mkdir()
+                (report_dir / "habitat_eval_report.json").write_text(json.dumps({
+                    "benchmark": "objectnav_v2", "scene_id": "00800-test",
+                    "episode_id": episode_id, "source_episode_id": source_id,
+                    "status": status, "error": "scene_initialization_failed" if status == "crashed" else "",
+                    "run_config": run_config, "subtasks": subtasks,
+                }), encoding="utf-8")
+            report = replay_run_directory(root)
+        scope = report["academic_protocol"]["sample_scope"]
+        self.assertEqual(scope["num_episodes"], 2)
+        self.assertEqual(scope["num_runs"], 3)
+        self.assertEqual(scope["num_scenes"], 1)
+        self.assertFalse(scope["is_full_official_split"])
+        self.assertEqual(report["academic_protocol"]["stop_event_source"], "mixed")
+        self.assertEqual(report["academic_protocol"]["view_memory_coupled"], "mixed")
 
     def test_replay_fills_protocol_for_historical_and_explicit_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +397,8 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
                     "episode_id": episode_id,
                     "run_config": {"strict_ingest_parity": True, "ingest_views": "surround4",
                                    "surround_mode": "separate4"},
+                    "observed_ingest_view_names": ["front", "right", "back", "left"],
+                    "missing_ingest_view_names": [], "incomplete_surround_frames": 0,
                     "subtasks": [{"subtask_id": f"{episode_id}_g1", **row}],
                 }), encoding="utf-8")
             report = replay_run_directory(root)
