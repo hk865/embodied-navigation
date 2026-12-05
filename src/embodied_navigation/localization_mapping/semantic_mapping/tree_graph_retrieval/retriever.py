@@ -13,6 +13,7 @@ from embodied_navigation.common.geometry import wrap_angle
 
 from ..causal_memory import CausalMemoryLedger
 from ..hybrid_store import HybridSceneStore
+from ..hybrid_store.types import skeleton_edge_version_sig
 from ..scene_delta import (
     InstanceRerankerHead,
     RerankCandidateFeatures,
@@ -628,15 +629,29 @@ class TreeGraphRetriever:
             )
             rev = int(getattr(record, "pose_revision", 0))
             record_revision = rev
+            target_skel_ts = int(skeleton_published_ns) if use_explicit_skel_clock else None
+            upper_skel_rev = (
+                int(skeleton_pose_revision)
+                if skeleton_pose_revision is not None
+                else (int(pose_revision) if pose_revision is not None else None)
+            )
             for oid in ids:
-                dep = (
-                    record_revision
-                    if use_explicit_skel_clock
-                    else hybrid_store.resolved_revisions.get(oid, record_revision)
-                )
-                rev = max(rev, dep)
                 sid = obs_by_id[oid]["submap_id"]
                 history = self.graph._submap_pose_history.get(sid, {})
+                if use_explicit_skel_clock:
+                    assert target_skel_ts is not None
+                    eligible_revs = [
+                        int(r)
+                        for r, h_row in history.items()
+                        if int(h_row[0]) <= target_skel_ts
+                        and (upper_skel_rev is None or int(r) <= upper_skel_rev)
+                    ]
+                    if history and not eligible_revs:
+                        return None
+                    dep = max(eligible_revs, default=record_revision)
+                else:
+                    dep = hybrid_store.resolved_revisions.get(oid, record_revision)
+                rev = max(rev, dep)
                 if dep in history:
                     ns = max(ns, history[dep][0])
                 elif dep or (not use_explicit_skel_clock and oid in hybrid_store.resolved_revisions):
@@ -711,17 +726,7 @@ class TreeGraphRetriever:
                     pose_revision is not None and rev > pose_revision
                 ):
                     continue
-            sig = (
-                edge.relation,
-                edge.parent_id,
-                edge.child_id,
-                anchor,
-                end,
-                tuple(sorted(source_ids)),
-                tuple(float(v) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
-                tuple(float(v) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
-                float(getattr(edge, "clearance_m", 0.0) or 0.0),
-            )
+            sig = skeleton_edge_version_sig(edge)
             desired_skel[str(edge.edge_id)] = (edge, source_ids, sig, ts, rev)
 
         revoke_ns = int(
@@ -816,7 +821,7 @@ class TreeGraphRetriever:
             end = edge.end_anchor_observation_id or anchor
             relation = edge.relation
             topo_edge_meta = (
-                {"relation": relation, "geom_sig": sig[5:]}
+                {"relation": relation, "geom_sig": sig[3:]}
                 if relation in ("doorway_pass", "stair_link")
                 else {"relation": relation}
             )

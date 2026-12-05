@@ -1905,57 +1905,147 @@ def _run_official_benchmark_locked(
     ordered_keys = [_ep_key(ep, eff_ep_id, occ) for ep, eff_ep_id, _, occ, _ in ep_slots]
 
     def _is_finite_num(val: Any) -> bool:
-        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(val))
+        except OverflowError:
+            return False
+
+    def _is_binary_metric(val: Any) -> bool:
+        return _is_finite_num(val) and float(val) in (0.0, 1.0)
+
+    def _is_valid_int_counter(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and abs(val) < 10**12
 
     def _resume_subtask_row_has_required_metrics(
-        row: Mapping[str, Any], ep_scene_id: str, sub_idx: int, headline_column: str
-    ) -> bool:
-        # 严格校验子任务行完成/跳过状态所需的必需对账与评分字段，防止删 valid_gt 或篡改 headline_metrics 后被续跑复用
+        row: Mapping[str, Any],
+        ep_scene_id: str,
+        sub_idx: int,
+        headline_column: str,
+        *,
+        st_has_valid_gt: bool,
+    ) -> dict[str, Any] | None:
+        # 严格校验子任务行完成/跳过状态、全部嵌套字段类型、二进制 SR/OSR 与真值一致性，返回重算指标供整集导出
         if "valid_gt" not in row or not isinstance(row["valid_gt"], bool):
-            return False
+            return None
         valid_gt_raw = row["valid_gt"]
+        for str_k in (
+            "skipped_reason",
+            "target_category",
+            "termination_reason",
+            "first_stop_status",
+            "goal_type",
+            "closest_goal_object_id",
+        ):
+            if str_k in row and row[str_k] is not None and not isinstance(row[str_k], str):
+                return None
+        for num_k in (
+            "official_geodesic_m",
+            "official_euclidean_m",
+            "traveled_m",
+            "first_stop_traveled_m",
+            "first_stop_gt_geo_m",
+            "first_stop_gt_euc_m",
+            "end_gt_geo_m",
+            "end_gt_euc_m",
+            "min_gt_geo_m",
+            "min_gt_euc_m",
+            "stop_radius_m",
+            "sr",
+            "osr",
+            "spl",
+            "first_stop_sr",
+        ):
+            if num_k in row and row[num_k] is not None and not _is_finite_num(row[num_k]):
+                return None
+        for bin_k in ("sr", "osr", "first_stop_sr"):
+            if bin_k in row and row[bin_k] is not None and not _is_binary_metric(row[bin_k]):
+                return None
+        for int_k in ("false_stops", "steps_used", "primitives_used", "subtask_index"):
+            if int_k in row and row[int_k] is not None and not _is_valid_int_counter(row[int_k]):
+                return None
+        for bool_k in ("stop_called", "first_stop_attempted", "first_stop_success"):
+            if bool_k in row and row[bool_k] is not None and not isinstance(row[bool_k], bool):
+                return None
+        for fmap_k in (
+            "first_stop_radius_flags",
+            "end_radius_flags",
+            "reached_by_radius",
+            "first_stop_reached_by_radius",
+        ):
+            if fmap_k in row and row[fmap_k] is not None:
+                fmap_val = row[fmap_k]
+                if not isinstance(fmap_val, Mapping) or not all(
+                    isinstance(fk, str) and isinstance(fv, bool)
+                    for fk, fv in fmap_val.items()
+                ):
+                    return None
+
         parity_map = row.get("official_parity")
         headline_map = row.get("headline_metrics")
         if not isinstance(parity_map, Mapping) or not isinstance(headline_map, Mapping):
-            return False
+            return None
         for metric_k in ("sr", "osr", "spl"):
             if not _is_finite_num(headline_map.get(metric_k)):
-                return False
+                return None
+        if not _is_binary_metric(headline_map.get("sr")) or not _is_binary_metric(headline_map.get("osr")):
+            return None
         for col_name, _crit, _rad in DEFAULT_PARITY_COLUMNS:
             col_entry = parity_map.get(col_name)
             if not isinstance(col_entry, Mapping):
-                return False
+                return None
             for metric_k in ("sr", "osr", "spl"):
                 if not _is_finite_num(col_entry.get(metric_k)):
-                    return False
+                    return None
+            if not _is_binary_metric(col_entry.get("sr")) or not _is_binary_metric(col_entry.get("osr")):
+                return None
+
         skipped = str(row.get("skipped_reason") or "").strip()
-        if valid_gt_raw and not skipped:
+        if skipped == "missing_gt":
+            if valid_gt_raw is not False or bool(row.get("stop_called", False)):
+                return None
+        elif skipped == "unreachable_from_start":
+            if valid_gt_raw is not True or not st_has_valid_gt or bool(row.get("stop_called", False)):
+                return None
+        if not st_has_valid_gt and not bool(row.get("stop_called", False)) and valid_gt_raw is not False:
+            return None
+        if not valid_gt_raw and not skipped:
+            return None
+        if not valid_gt_raw or skipped:
+            if any(
+                float(row.get(k) or 0.0) != 0.0
+                for k in ("sr", "osr", "spl", "first_stop_sr")
+            ):
+                return None
+        else:
             if not isinstance(row.get("stop_called"), bool):
-                return False
+                return None
             if row["stop_called"]:
                 if not _is_finite_num(row.get("optimal_geodesic_m")) or float(row["optimal_geodesic_m"]) < 0.0:
-                    return False
+                    return None
                 if not (_is_finite_num(row.get("traveled_m")) or _is_finite_num(row.get("first_stop_traveled_m"))):
-                    return False
+                    return None
                 has_outcome_geo = (
                     _is_finite_num(row.get("first_stop_gt_geo_m"))
                     or _is_finite_num(row.get("end_gt_geo_m"))
                     or row.get("first_stop_status") == "unreachable"
                 )
                 if not has_outcome_geo:
-                    return False
-            for metric_k in ("sr", "osr", "spl", "first_stop_sr"):
-                if metric_k in row and row[metric_k] is not None and not _is_finite_num(row[metric_k]):
-                    return False
+                    return None
+            else:
+                if float(row.get("sr") or 0.0) != 0.0 or float(row.get("first_stop_sr") or 0.0) != 0.0:
+                    return None
+
         recomputed = evaluate_subtask_parity(row, scene_id=ep_scene_id, subtask_index=sub_idx)["metrics"]
         for metric_k in ("sr", "osr", "spl"):
             if abs(float(headline_map[metric_k]) - float(recomputed[headline_column][metric_k])) > 1e-9:
-                return False
+                return None
         for c, _, _ in DEFAULT_PARITY_COLUMNS:
             for m in ("sr", "osr", "spl"):
                 if abs(float(parity_map[c][m]) - float(recomputed[c][m])) > 1e-9:
-                    return False
-        return True
+                    return None
+        return recomputed
 
     def _resume_matches(
         existing: Mapping[str, Any], ep: OfficialEpisodeSpec, exp_cfg: Mapping[str, Any], eff_ep_id: str
@@ -1972,7 +2062,24 @@ def _run_official_benchmark_locked(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
         ):
             return False
-        # 严格校验回执实际 subtasks 数量、顺序、未裁剪精确 ID、必需评分字段与整集汇总 SR，防止篡改或缩水报告被复用
+        for ep_num_k in ("sr", "first_stop_sr", "osr", "spl", "total_traveled_m", "wall_s"):
+            if ep_num_k in existing and existing[ep_num_k] is not None and not _is_finite_num(existing[ep_num_k]):
+                return False
+        for ep_int_k in ("false_stops", "total_primitives", "subtasks_count", "incomplete_surround_frames"):
+            if ep_int_k in existing and existing[ep_int_k] is not None and not _is_valid_int_counter(existing[ep_int_k]):
+                return False
+        for ep_list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
+            if ep_list_k in existing and existing[ep_list_k] is not None:
+                lv = existing[ep_list_k]
+                if not isinstance(lv, list) or not all(isinstance(x, str) for x in lv):
+                    return False
+        if "vlm_region_summary_metrics" in existing and existing["vlm_region_summary_metrics"] is not None:
+            vm = existing["vlm_region_summary_metrics"]
+            if not isinstance(vm, Mapping) or not all(
+                isinstance(vk, str) and _is_valid_int_counter(vv) for vk, vv in vm.items()
+            ):
+                return False
+        # 严格校验回执实际 subtasks 数量、顺序、未裁剪精确 ID、必需评分字段与三个整集汇总 SR，防止篡改或缩水报告被复用
         existing_subtasks = existing.get("subtasks")
         if not isinstance(existing_subtasks, list) or len(existing_subtasks) != len(ep.subtasks):
             return False
@@ -1986,35 +2093,44 @@ def _run_official_benchmark_locked(
         sr_025_flags: list[bool] = []
         sr_100_flags: list[bool] = []
         headline_sr_flags: list[bool] = []
-        for idx_s, row in enumerate(existing_subtasks, start=1):
+        for idx_s, (row, st_spec) in enumerate(zip(existing_subtasks, ep.subtasks), start=1):
             if not isinstance(row, Mapping):
                 return False
             raw_sid = row.get("subtask_id")
             if not isinstance(raw_sid, str) or not raw_sid:
                 return False
             actual_sub_ids.append(raw_sid)
-            if not _resume_subtask_row_has_required_metrics(row, ep.scene_id, idx_s, headline_col):
+            st_has_valid_gt = not bool(_goal_input_error(st_spec.goals))
+            recomputed = _resume_subtask_row_has_required_metrics(
+                row,
+                ep.scene_id,
+                idx_s,
+                headline_col,
+                st_has_valid_gt=st_has_valid_gt,
+            )
+            if recomputed is None:
                 return False
-            sr_025_flags.append(bool(row["official_parity"]["vp_geo_0_25m"]["sr"]))
-            sr_100_flags.append(bool(row["official_parity"]["vp_geo_1_0m"]["sr"]))
-            headline_sr_flags.append(bool(row["headline_metrics"]["sr"]))
+            sr_025_flags.append(bool(recomputed["vp_geo_0_25m"]["sr"]))
+            sr_100_flags.append(bool(recomputed["vp_geo_1_0m"]["sr"]))
+            headline_sr_flags.append(bool(recomputed[headline_col]["sr"]))
         if actual_sub_ids != expected_sub_ids or len(set(actual_sub_ids)) != len(actual_sub_ids):
             return False
         exp_ep_025 = 1.0 if (sr_025_flags and all(sr_025_flags)) else 0.0
         exp_ep_100 = 1.0 if (sr_100_flags and all(sr_100_flags)) else 0.0
         exp_ep_hl = float(bool(headline_sr_flags) and all(headline_sr_flags))
         if (
-            not _is_finite_num(existing.get("episode_all_subtasks_sr_0_25m"))
+            not _is_binary_metric(existing.get("episode_all_subtasks_sr_0_25m"))
             or abs(float(existing["episode_all_subtasks_sr_0_25m"]) - exp_ep_025) > 1e-9
         ):
             return False
         if (
-            not _is_finite_num(existing.get("episode_all_subtasks_sr_1_0m"))
+            not _is_binary_metric(existing.get("episode_all_subtasks_sr_1_0m"))
             or abs(float(existing["episode_all_subtasks_sr_1_0m"]) - exp_ep_100) > 1e-9
         ):
             return False
-        if "episode_headline_sr" in existing and (
-            not _is_finite_num(existing.get("episode_headline_sr"))
+        if (
+            "episode_headline_sr" not in existing
+            or not _is_binary_metric(existing.get("episode_headline_sr"))
             or abs(float(existing["episode_headline_sr"]) - exp_ep_hl) > 1e-9
         ):
             return False

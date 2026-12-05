@@ -131,3 +131,22 @@ class SkeletonEdge:
     end_anchor_xyz: tuple[float, float, float] | None = None
     end_anchor_observation_id: str | None = None
     source_observation_ids: tuple[str, ...] = ()
+
+
+def skeleton_edge_version_sig(edge: Any) -> tuple[Any, ...]:
+    """生成骨架边精确结构与有序锚点签名（含首末锚、去重保序来源列表与几何参数），供图检索与快照去重共用。"""
+    anchor = str(edge.anchor_observation_id)
+    end = str(edge.end_anchor_observation_id or anchor)
+    raw_sources = tuple(str(oid) for oid in (getattr(edge, "source_observation_ids", None) or ()))
+    ordered_sources = tuple(dict.fromkeys([*raw_sources, anchor, end]))
+    return (
+        str(edge.relation),
+        str(edge.parent_id),
+        str(edge.child_id),
+        anchor,
+        end,
+        ordered_sources,
+        tuple(float(v) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
+        tuple(float(v) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
+        float(getattr(edge, "clearance_m", 0.0) or 0.0),
+    )

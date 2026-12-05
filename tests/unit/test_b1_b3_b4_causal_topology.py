@@ -1,0 +1,1181 @@
+"""B1 + B3 + B4 因果前缀、拓扑几何签名与骨架历史重放单元测试。"""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+from b1_b3_b4_test_fixtures import *  # noqa: F401,F403
+from b1_b3_b4_test_fixtures import (
+    _AgentStateObj,
+    _DummyCamState,
+    _QuatObj,
+    _SurroundDummyAgent,
+    _SurroundDummySim,
+    _ToolContext,
+    _TrackingVisionClient,
+    _VLM_KEYFRAME_WHITELIST,
+    _VLM_OBJECT_WHITELIST,
+    _hab_yaw_quat,
+    _se3_zup,
+)
+
+
+class TestB1B3B4CausalTopology(unittest.TestCase):
+    """验证因果前缀隔离、有序骨架签名、非零修订继承与删边重投影一致性。"""
+
+    def test_explicit_prefix_deferred_scan_and_clean_cache_reprojection_parity(self) -> None:
+        """验证显式前缀 deferred_scan 零副作用、低可信屏蔽、严格帧实测门及干净缓存重投影保持骨架与局部修正。"""
+        sim = _SurroundDummySim()
+        sim.obs["color_sensor"] = np.full((128, 128, 3), (20, 40, 200), dtype=np.uint8)
+        sim.obs["depth_sensor"] = np.full((128, 128), 2.0, dtype=np.float32)
+        vis = _TrackingVisionClient()
+        with tempfile.TemporaryDirectory() as td:
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=Path(td),
+                memory_backend="tree_graph",
+                ingest_views="front",
+                vision_client=vis,
+            )
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
+            kf1 = daemon.current_kf_id
+            assert kf1 is not None
+            sim.agents[0].pos_hab = (4.0, 0.0, 0.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            kf2 = daemon.current_kf_id
+            assert kf2 is not None
+            sid = next(iter(daemon.causal_ledger._submap_revisions))
+
+            # 插入一条仅属于 kf1->kf2 的门洞，先 sync 清空 _hybrid_dirty 使后续走干净缓存分支
+            daemon.memory.graph.doorways.append(
+                DoorwayEdge(
+                    room_a="room_0",
+                    room_b="room_1",
+                    gateway_xyz=[2.0, 0.0, 0.0],
+                    clearance_m=1.1,
+                    bottleneck_anchor_ids=(kf1, kf2),
+                )
+            )
+            daemon.sync_tree_graph_retriever()
+            assert daemon.tree_retriever is not None
+            assert daemon.hybrid_store is not None
+            target_nid = next(
+                nid
+                for nid in sorted(daemon.tree_retriever.voxel_index._entities)
+                if nid.startswith(("geom:", "inst:"))
+            )
+            door_eids_before = [
+                eid for eid in daemon.tree_retriever.graph._edges if "door_" in eid and not eid.endswith("::rev")
+            ]
+            self.assertGreaterEqual(len(door_eids_before), 1)
+
+            # 1) 在 rev=1 发出 delta 后（learned_ns > _last_ledger_ts_ns），以 t_last == _last_ledger_ts_ns
+            # 调用 deferred_scan_keyframes 必须严格只读账本前缀且永不触发 segment_text
+            vis.segment_calls = 0
+            t_last = int(daemon._last_ledger_ts_ns)
+            kfs_payload = [{"keyframe_id": kf1, "pose_xyz": [0.0, 0.0, 0.0]}]
+            res_before = daemon.deferred_scan_keyframes("chair", kfs_payload, as_of_ns=t_last)
+            self.assertEqual(vis.segment_calls, 0)
+            self.assertEqual(daemon.total_deferred_hits, 0)
+
+            # 2) rev=1 施加局部修正到 target_nid，随后写一帧新观测（t_last + ...），原 as_of_ns=t_last 回放结果必须完全不变
+            daemon.reproject_pose_revision(
+                {sid: _se3_zup((0.0, 0.0, 0.0), 0.0)},
+                pose_revision=1,
+                non_rigid_local_updates={target_nid: (sid, [5.5, 0.0, 0.0])},
+            )
+            res_same_after_rev1 = daemon.deferred_scan_keyframes("chair", kfs_payload, as_of_ns=t_last)
+            self.assertEqual(res_before, res_same_after_rev1)
+            self.assertEqual(vis.segment_calls, 0)
+
+            # 3) 干净缓存分支（_hybrid_dirty == False）：移除门洞并升级 rev=2 后，
+            # 旧门洞骨架边必须在 rev=2 撤销且 target_nid 非刚体局部修正 [5.5, 0, 0] 必须保留
+            daemon.memory.graph.doorways.clear()
+            daemon.reproject_pose_revision(
+                {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                pose_revision=2,
+            )
+            self.assertEqual(daemon.hybrid_store.skeleton_edges, [])
+            door_eids_after = [
+                eid for eid in daemon.tree_retriever.graph._edges if "door_" in eid and not eid.endswith("::rev")
+            ]
+            self.assertEqual(door_eids_after, [])
+            # 历史前缀 (rev=1) 仍保留旧门洞边
+            hist_door = daemon.tree_retriever.graph._edge_at(door_eids_before[0], None, 1)
+            self.assertIsNotNone(hist_door)
+            node_rev2 = daemon.tree_retriever.graph._nodes[target_nid].resolve_snapshot(
+                as_of_ns=daemon._last_ledger_ts_ns, pose_revision=2
+            )
+            vox_rev2 = daemon.tree_retriever.voxel_index._resolve_entity_state(
+                target_nid, as_of_ns=daemon._last_ledger_ts_ns, pose_revision=2
+            )
+            self.assertIsNotNone(node_rev2)
+            self.assertIsNotNone(vox_rev2)
+            np.testing.assert_allclose(node_rev2.p_submap, [5.5, 0.0, 0.0], atol=1e-4)  # type: ignore[union-attr]
+            np.testing.assert_allclose(vox_rev2.p_submap, [5.5, 0.0, 0.0], atol=1e-4)  # type: ignore[union-attr]
+
+            # 4) blocked_low_trust 绝不能向传感器对象泄露 height_unknown 属性，保证上下距 1.0 m 的新对象不被强行合并
+            sensor_obj, _ = daemon.memory.add_or_fuse_object_with_status(
+                label="chair",
+                keyframe_id=kf2,
+                local_xyz=[0.0, 0.0, 0.0],
+                producer="sam3_depth_grounded",
+                attributes=("floor_contact",),
+            )
+            _, st_blk = daemon.memory.add_or_fuse_object_with_status(
+                label="chair",
+                keyframe_id=kf2,
+                local_xyz=[0.05, 0.0, 0.0],
+                producer="vlm_depth_grounded",
+                attributes=("height_unknown",),
+            )
+            self.assertEqual(st_blk, "blocked_low_trust")
+            sensor_meta = daemon.memory._object_meta[sensor_obj.object_id]
+            self.assertNotIn("height_unknown", sensor_meta.attributes)
+            upper_obj, st_up = daemon.memory.add_or_fuse_object_with_status(
+                label="chair",
+                keyframe_id=kf2,
+                local_xyz=[0.0, 0.0, 1.0],
+                producer="sam3_depth_grounded",
+            )
+            self.assertEqual(st_up, "created")
+            self.assertNotEqual(upper_obj.object_id, sensor_obj.object_id)
+
+            # 5) 缺少当前帧 keyframe_verified_obs 三元组的旧格式对象不得凭 anchor_keyframe_id 放行 STOP
+            desk_obj, _ = daemon.memory.add_or_fuse_object_with_status(
+                label="desk",
+                keyframe_id=kf2,
+                local_xyz=[0.1, 0.0, 0.0],
+                producer="sam3_depth_grounded",
+            )
+            daemon.memory._object_meta[desk_obj.object_id].keyframe_verified_obs.pop(kf2, None)
+            ver_missing_obs = daemon.memory.verify_stop_claim(
+                [4.0, 0.0, 0.0],
+                target_label="desk",
+                stop_radius_m=5.0,
+                require_current_keyframe_id=kf2,
+            )
+            self.assertFalse(ver_missing_obs.allowed)
+            self.assertEqual(ver_missing_obs.reason, "requires_current_frame_visual_confirmation")
+
+    def test_deferred_scan_causal_replay_stair_swap_and_cross_submap_parity(self) -> None:
+        """验证延迟扫描入账三组回放、断网/删图解耦、楼梯换端点图树撤销、同修订防漂移与跨子图局部修正对齐。"""
+        from embodied_navigation.perception.vision_tools import GroundedDetection
+
+        class _DeferredSpyVis:
+            def __init__(self) -> None:
+                self.segment_calls = 0
+                self.deferred_hits_enabled = True
+
+            def health(self):  # type: ignore[no-untyped-def]
+                return {"ok": True, "has_segmentation": True, "has_embed": False, "backend": "sam3"}
+
+            def segment_text(self, image_input, prompts, **kwargs):  # type: ignore[no-untyped-def]
+                self.segment_calls += 1
+                p_list = [str(p).lower() for p in prompts]
+                if "microwave" in p_list and self.deferred_hits_enabled:
+                    return [
+                        GroundedDetection(
+                            det_id="def1",
+                            label="microwave",
+                            score=0.88,
+                            box_xyxy=(24.0, 24.0, 40.0, 40.0),
+                            local_xyz=(2.0, 0.0, 0.0),
+                            extent_xyz_m=(0.4, 0.4, 0.3),
+                            surface_distance_m=2.0,
+                            planar_depth_m=2.0,
+                            bearing_deg=0.0,
+                            valid_pixels=64,
+                            backend="sam3",
+                        )
+                    ]
+                return []
+
+        sim = _SurroundDummySim()
+        vis = _DeferredSpyVis()
+        with tempfile.TemporaryDirectory() as td:
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=Path(td),
+                memory_backend="tree_graph",
+                ingest_views="front",
+                vision_client=vis,
+            )
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="microwave")
+            kf1 = daemon.current_kf_id
+            assert kf1 is not None
+            t_before = int(daemon._last_ledger_ts_ns)
+
+            # 1) 学习前：显式前缀查询 microwave 必须为空且零 segment_text 调用
+            vis.segment_calls = 0
+            pre_hits, _ = daemon.deferred_scan_keyframes(
+                "microwave", [{"keyframe_id": kf1}], as_of_ns=t_before
+            )
+            self.assertEqual(pre_hits, [])
+            self.assertEqual(vis.segment_calls, 0)
+
+            # 2) 实时触发延迟扫描命中 microwave -> 写入因果账本（含 3D 实例验证）且实时返回口径与 legacy 一致
+            live_hits, live_rgbs = daemon.deferred_scan_keyframes(
+                "microwave", [{"keyframe_id": kf1}], max_kfs=1
+            )
+            self.assertEqual(len(live_hits), 1)
+            self.assertEqual(len(live_rgbs), 1)
+            self.assertNotIn("learned_ns", live_hits[0])
+            self.assertEqual(len(daemon.causal_ledger._deferred_discoveries), 1)
+            t_learned = int(next(iter(daemon.causal_ledger._deferred_discoveries.values())).learned_ns)
+            self.assertGreater(t_learned, t_before)
+            mw_links = [
+                lk for lk in daemon.causal_ledger._instance_links.values() if lk.label == "microwave"
+            ]
+            self.assertEqual(len(mw_links), 1)
+
+            # 3) handle_query_world 透传显式前缀 (as_of_ns=t_before vs as_of_ns=t_learned)
+            ctx = _ToolContext(
+                daemon=daemon,
+                active_target_getter=lambda: "microwave",
+                step_goal_fn=lambda g: {"status": "completed"},
+                step_primitives_fn=lambda a, c: {"status": "completed"},
+                step_stairs_fn=None,
+                record_zone_annotation_fn=None,
+                out_root=Path(td),
+                frames_dir=Path(td) / "frames",
+                surround_norm="none",
+                map_feed_norm="global_only",
+                approach_norm="standard",
+                cam_hfov_deg=90.0,
+                turn_step_val=30.0,
+                frame_store=ObservationFrameStore(),
+            )
+            vis.segment_calls = 0
+            q_before = handle_query_world(
+                ctx, ToolCall("qw1", "query_world", {"query": "microwave", "as_of_ns": t_before})
+            )
+            self.assertEqual(q_before.payload["deferred_vision_hits"], [])
+            self.assertEqual(vis.segment_calls, 0)
+            q_after = handle_query_world(
+                ctx, ToolCall("qw2", "query_world", {"query": "microwave", "as_of_ns": t_learned})
+            )
+            self.assertEqual(len(q_after.payload["deferred_vision_hits"]), 1)  # type: ignore[arg-type]
+            self.assertEqual(vis.segment_calls, 0)
+
+            # 4) 删除磁盘 RGB 后以 as_of_ns=t_learned 回放：账本命中不得被抹除，仅 hit_rgbs 为空
+            obs_kf1 = daemon.causal_ledger.get_observation(kf1)
+            assert obs_kf1 is not None
+            Path(obs_kf1.rgb_ref).unlink()
+            detached_hits, detached_rgbs = daemon.deferred_scan_keyframes(
+                "microwave", [{"keyframe_id": kf1}], as_of_ns=t_learned
+            )
+            self.assertEqual(len(detached_hits), 1)
+            self.assertEqual(detached_hits[0]["label"], "microwave")
+            self.assertEqual(detached_rgbs, [])
+
+            # 5) 仅传 pose_revision=1 查询在同修订下继续追加新观测/新发现后不得漂移
+            sim.agents[0].pos_hab = (3.0, 0.0, 0.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="microwave")
+            kf2 = daemon.current_kf_id
+            assert kf2 is not None
+            sid = next(iter(daemon.causal_ledger._submap_revisions))
+            daemon.reproject_pose_revision({sid: _se3_zup((0.0, 0.0, 0.0), 0.0)}, pose_revision=1)
+            rev1_hits_before, _ = daemon.deferred_scan_keyframes(
+                "microwave", [{"keyframe_id": kf1}, {"keyframe_id": kf2}], pose_revision=1
+            )
+            sim.agents[0].pos_hab = (6.0, 0.0, 0.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="microwave")
+            kf3 = daemon.current_kf_id
+            assert kf3 is not None
+            daemon.deferred_scan_keyframes("microwave", [{"keyframe_id": kf3}], max_kfs=1)
+            rev1_hits_after, _ = daemon.deferred_scan_keyframes(
+                "microwave",
+                [{"keyframe_id": kf1}, {"keyframe_id": kf2}, {"keyframe_id": kf3}],
+                pose_revision=1,
+            )
+            self.assertEqual(rev1_hits_before, rev1_hits_after)
+
+            # 6) 干净缓存分支（楼梯同 edge_id="stair_00" 换端点）+ 图/树撤销 + 公开 query_world_memory 零里程计重算
+            daemon.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_00",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=[kf1, kf2],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[3.0, 0.0, 2.0],
+                )
+            )
+            daemon.sync_tree_graph_retriever()
+            assert daemon.tree_retriever is not None
+            inst_nid = f"inst:{mw_links[0].instance_id}"
+            prune_f1_before = daemon.tree_retriever.tree.prune_candidates(
+                "microwave", floor_hints=["floor_1"]
+            )
+            self.assertIn(inst_nid, prune_f1_before.leaf_ids)
+            self.assertFalse(prune_f1_before.fallback_triggered)
+
+            # 楼梯 stair_00 换端点到 (floor_0 -> floor_2, [kf2, kf3]) 后升级 pose_revision=2
+            daemon.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="stair_00",
+                    from_floor="floor_0",
+                    to_floor="floor_2",
+                    keyframe_ids=[kf2, kf3],
+                    start_xyz=[3.0, 0.0, 0.0],
+                    end_xyz=[6.0, 0.0, 3.0],
+                )
+            ]
+            daemon.reproject_pose_revision({sid: _se3_zup((1.0, 0.0, 0.0), 0.0)}, pose_revision=2)
+            pub_q = daemon.query_world_memory("microwave", robot_xyz=[0.0, 0.0, 0.0])
+            self.assertEqual(pub_q["odometry_edge_recompute_count"], 0)
+            # 旧 gateway:stair_stair_00:kf1 与树上次级父关系 floor:floor_1 必须均已撤销
+            old_gw_key = f"gateway:stair_stair_00:{kf1}:floor:floor_1"
+            self.assertNotIn(old_gw_key, daemon.tree_retriever.graph._edges)
+            prune_f1_after = daemon.tree_retriever.tree.prune_candidates(
+                "microwave", floor_hints=["floor_1"]
+            )
+            # floor_1 在 rev=2 已无任何可见叶子，触发全局回退（fallback_triggered=True）
+            self.assertTrue(prune_f1_after.fallback_triggered)
+
+            # 7) 局部修正之后若有更新的关键帧观测同一 inst，不得用旧局部修正覆写新观测；且跨子图局部修正修订号对齐
+            t_local_upd = int(daemon._last_ledger_ts_ns) + 100
+            daemon.reproject_pose_revision(
+                {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                pose_revision=3,
+                published_ns=t_local_upd,
+                non_rigid_local_updates={inst_nid: (sid, [9.9, 0.0, 0.0])},
+            )
+            # 历史前缀 rev=2 不应泄漏 rev=3 的非刚体修正
+            snap_rev2 = daemon.tree_retriever.graph._nodes[inst_nid].resolve_snapshot(
+                as_of_ns=t_local_upd, pose_revision=2
+            )
+            self.assertIsNotNone(snap_rev2)
+            self.assertFalse(np.allclose(snap_rev2.p_submap, [9.9, 0.0, 0.0], atol=1e-3))  # type: ignore[union-attr]
+            # 对同实体 inst_nid 在更大 learned_ns 追加新实测 [2.2, 0.0, 0.0] 后再做 rev=4 刚体更新：必须保留 [2.2, 0.0, 0.0]
+            self._append_verified_obs = daemon.causal_ledger.get_observation(kf3)
+            assert self._append_verified_obs is not None
+            daemon.causal_ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="link_newer_mw",
+                    instance_id=mw_links[0].instance_id,
+                    observation_id=kf3,
+                    frame_id=self._append_verified_obs.frame_id,
+                    timestamp_ns=self._append_verified_obs.timestamp_ns,
+                    learned_ns=t_local_upd + 50,
+                    local_center_xyz=(2.2, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.3),
+                    label="microwave",
+                    confidence=0.95,
+                    feature_model_ver=daemon.feature_model_ver,
+                    appearance_key=None,
+                    action_epoch=daemon.action_epoch,
+                    instance_version=1,
+                )
+            )
+            daemon._last_ledger_ts_ns = max(daemon._last_ledger_ts_ns, t_local_upd + 50)
+            daemon.reproject_pose_revision(
+                {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
+                pose_revision=4,
+                published_ns=t_local_upd + 100,
+            )
+            snap_rev4 = daemon.tree_retriever.graph._nodes[inst_nid].resolve_snapshot(
+                as_of_ns=t_local_upd + 100, pose_revision=4
+            )
+            self.assertIsNotNone(snap_rev4)
+            np.testing.assert_allclose(snap_rev4.p_submap, [6.0, 2.2, 0.0], atol=1e-4)  # type: ignore[union-attr]
+
+    def test_dual_submap_secondary_retraction_swapped_stair_reachability_and_direct_loop_closure(self) -> None:
+        """验证双子图 A/B 下次级连接撤销不复活、换端楼梯在新修订可直达、历史回放保留前缀楼梯与局部修正对齐。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            depth = np.full((64, 64), 2.0, dtype=np.float32)
+            from embodied_navigation.localization_mapping.semantic_mapping import save_depth_16bit_png
+
+            dpath = root / "d.png"
+            rpath = root / "r.png"
+            save_depth_16bit_png(dpath, depth, scale_m_per_unit=0.001)
+            rpath.write_bytes(b"png")
+
+            # 1) 双子图 A/B + 撤销正向实例 link_id 后再次同步，次级 floor/room 父链接不得复活；
+            #    且在 submap_B 升版但 stair 换到 submap_C (旧版本时间戳) 时，替换边在批次时间下必须可达
+            ledger = CausalMemoryLedger()
+            ledger.publish_submap_pose("sm_A", 0, _se3_zup((0.0, 0.0, 0.0), 0.0), published_ns=5)
+            ledger.publish_submap_pose("sm_B", 0, _se3_zup((4.0, 0.0, 0.0), 0.0), published_ns=6)
+            ledger.publish_submap_pose("sm_C", 0, _se3_zup((8.0, 0.0, 0.0), 0.0), published_ns=7)
+            for oid, sid, ts in (("kf_A", "sm_A", 10), ("kf_B", "sm_B", 15), ("kf_C", "sm_C", 18)):
+                ledger.record_observation(
+                    ImmutableObservation(
+                        observation_id=oid,
+                        timestamp_ns=ts,
+                        frame_id=oid,
+                        submap_id=sid,
+                        rgb_ref=str(rpath),
+                        depth_16bit_png_ref=str(dpath),
+                        depth_scale_m_per_unit=0.001,
+                        extrinsic_ver="v1",
+                        feature_model_ver="m1",
+                        lighting_anchor="static",
+                        T_submap_obs=np.eye(4, dtype=np.float64),
+                    )
+                )
+            ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lk_pos",
+                    instance_id="chair_x",
+                    observation_id="kf_A",
+                    frame_id="kf_A",
+                    timestamp_ns=10,
+                    learned_ns=12,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.4),
+                    label="chair",
+                    confidence=0.9,
+                    feature_model_ver="m1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                    existence_status="observed",
+                )
+            )
+            hybrid = HybridSceneStore.build_from_causal_ledger(ledger, as_of_ns=20, pose_revision=0, published_ns=20)
+            g_skel = KeyframeSceneGraph()
+            g_skel.stairs.append(
+                StairEdge(
+                    edge_id="stair_ab",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=["kf_A", "kf_B"],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[4.0, 0.0, 2.0],
+                )
+            )
+            hybrid.attach_scene_graph_skeleton(g_skel)
+            ret = TreeGraphRetriever()
+            ret.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=20, as_of_ns=20, pose_revision=0)
+            self.assertFalse(ret.tree.prune_candidates("chair", floor_hints=["floor_1"]).fallback_triggered)
+
+            # 直接调用 on_loop_closure 配对 2 元组局部修正时，voxel_index 与 graph 修订时间戳必须对齐
+            ret.on_loop_closure(
+                {
+                    "sm_A": (1, _se3_zup((0.0, 0.0, 0.0), 0.0), 25),
+                    "sm_B": (1, _se3_zup((4.5, 0.0, 0.0), 0.0), 25),
+                },
+                published_ns=None,
+                non_rigid_local_updates={"inst:chair_x": ("sm_A", [1.8, 0.2, 0.0])},
+            )
+            node_snap = ret.graph._nodes["inst:chair_x"].resolve_snapshot(as_of_ns=25, pose_revision=1)
+            vox_snap = ret.voxel_index._resolve_entity_state("inst:chair_x", as_of_ns=25, pose_revision=1)
+            self.assertIsNotNone(node_snap)
+            self.assertIsNotNone(vox_snap)
+            self.assertEqual((node_snap.ts_ns, node_snap.pose_revision), (25, 1))  # type: ignore[union-attr]
+            self.assertEqual((vox_snap.learned_ns, vox_snap.pose_revision), (25, 1))  # type: ignore[union-attr]
+            # 同版本 (instance_version=1) 有效负观测撤销（in_fov=True, occluded=False, within_range=True），并在异地 kf_C 复现
+            ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lk_close",
+                    instance_id="chair_x",
+                    observation_id="kf_A",
+                    frame_id="kf_A",
+                    timestamp_ns=10,
+                    learned_ns=26,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.4),
+                    label="chair",
+                    confidence=0.9,
+                    feature_model_ver="m1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                    existence_status="observed_empty_at_old_pose",
+                    in_fov=True,
+                    occluded=False,
+                    within_range=True,
+                )
+            )
+            # 换端楼梯 stair_ab 从 [kf_A, kf_B] 改到 [kf_A, kf_C]（均为 rev=0 观测），仅 sm_B 升级到 (rev=2, ts=30)
+            ledger.publish_submap_pose("sm_B", 2, _se3_zup((4.5, 0.0, 0.0), 0.0), published_ns=30)
+            hybrid.reproject_from_ledger(ledger, as_of_ns=30, pose_revision=2)
+            g_skel.stairs = [
+                StairEdge(
+                    edge_id="stair_ab",
+                    from_floor="floor_0",
+                    to_floor="floor_2",
+                    keyframe_ids=["kf_A", "kf_C"],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[8.0, 0.0, 3.0],
+                )
+            ]
+            hybrid.attach_scene_graph_skeleton(g_skel)
+            ret.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=30, as_of_ns=30, pose_revision=2)
+            # 已撤销的正向 link 不会在再次同步时被重新挂到 floor_2 下，且同版本于 kf_C 复现后旧 floor_1 仍不复活
+            prune_f2 = ret.tree.prune_candidates("chair", floor_hints=["floor_2"])
+            self.assertNotIn("inst:chair_x", prune_f2.leaf_ids)
+            self.assertNotIn(("floor:floor_2", "inst:chair_x"), ret.tree._links)
+            # 换端后的楼梯边本身及网关必须保持非过期且从 obs:kf_A 到 obs:kf_C 图遍历实际可达
+            swapped_edge = ret.graph._edge_at("topo_skel:stair_stair_ab", 30, 2)
+            self.assertIsNotNone(swapped_edge)
+            self.assertEqual((swapped_edge.src_id, swapped_edge.dst_id), ("floor:floor_0", "floor:floor_2"))  # type: ignore[union-attr]
+            gw_new = ret.graph._edge_at("gateway:stair_stair_ab:kf_C:floor:floor_2", 30, 2)
+            self.assertIsNotNone(gw_new)
+            bfs_q = ["obs:kf_A"]
+            bfs_seen = {"obs:kf_A"}
+            while bfs_q:
+                cur_n = bfs_q.pop(0)
+                for e in ret.graph.outgoing_edges(cur_n, as_of_ns=30, pose_revision=2):
+                    if e.dst_id not in bfs_seen:
+                        bfs_seen.add(e.dst_id)
+                        bfs_q.append(e.dst_id)
+            self.assertIn("obs:kf_C", bfs_seen)
+            diff_hits = ret.graph.diffuse({"obs:kf_A": 1.0}, max_hops=6, as_of_ns=30, max_pose_revision=2)
+            self.assertIn("obs:kf_C", diff_hits)
+
+            # 异地 kf_C 复现（instance_version=2）+ 先梯后实例补挂次级连接
+            ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lk_reappear",
+                    instance_id="chair_x",
+                    observation_id="kf_C",
+                    frame_id="kf_C",
+                    timestamp_ns=18,
+                    learned_ns=32,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.4, 0.4, 0.4),
+                    label="chair",
+                    confidence=0.9,
+                    feature_model_ver="m1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=2,
+                    existence_status="observed",
+                )
+            )
+            ret.sync_from_sources(ledger, hybrid_store=hybrid, hybrid_published_ns=30, as_of_ns=35, pose_revision=2)
+            self.assertIn(("floor:floor_2", "inst:chair_x"), ret.tree._links)
+            self.assertIn("inst:chair_x", ret.tree.prune_candidates("chair", floor_hints=["floor_2"]).leaf_ids)
+            # 复现并同步后再次查旧 floor_1 来源仍必须保持失效且不得复活（floor_1 无有效子节点而触发全局回退）
+            self.assertTrue(
+                all(
+                    hist[max((k for k in hist if k[0] <= 35 and k[1] <= 2))] <= 0.0
+                    for hist in ret.tree._links.get(("floor:floor_1", "inst:chair_x"), {}).values()
+                    if any(k[0] <= 35 and k[1] <= 2 for k in hist)
+                )
+            )
+            self.assertTrue(ret.tree.prune_candidates("chair", floor_hints=["floor_1"]).fallback_triggered)
+
+            # 2) HabitatWorldDaemon 隔离历史前缀保留前缀阶段楼梯，同账本时间走正式 query_world_memory 改图后旧前缀不漂移，
+            #    且仅改拓扑不覆写已提交的 geom:* 局部修正，缺/歧义/多对一碰撞 geom:* 修正拒止且不改图/体素/修订
+            sim = _SurroundDummySim(use_sensor_states=True)
+            sim.obs["color_sensor"] = np.full((256, 256, 3), 120, dtype=np.uint8)
+            d_256 = np.full((256, 256), 2.5, dtype=np.float32)
+            d_256[96:176, 96:176] = 1.4
+            sim.obs["depth_sensor"] = d_256
+            vis = _TrackingVisionClient()
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=root / "d_iso",
+                vision_client=vis,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            kf1 = daemon.current_kf_id
+            sim.agents[0].pos_hab = (3.0, 0.0, 0.0)
+            daemon.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            kf2 = daemon.current_kf_id
+            assert kf1 is not None and kf2 is not None
+            daemon.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_iso",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=[kf1, kf2],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[3.0, 0.0, 2.0],
+                )
+            )
+            q_live_init = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])
+            t_snap = int(q_live_init["as_of_ns"])
+            q_hist_t_snap = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_snap)
+            # 在无新观测、缓存完全干净情况下修改楼梯后，显式边界 sync_tree_graph_retriever(as_of_ns=t_snap / pose_revision=0) 必须拒止；
+            # 直接调用正式实时入口 query_world_memory() 则自动检测到拓扑变更并分配新发布时间（> t_snap），且再次回放 t_snap 绝不读到 stair_v2
+            daemon.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="stair_v2",
+                    from_floor="floor_0",
+                    to_floor="floor_3",
+                    keyframe_ids=[kf1, kf2],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[3.0, 0.0, 4.0],
+                )
+            ]
+            with self.assertRaises(ValueError):
+                daemon.sync_tree_graph_retriever(as_of_ns=t_snap)
+            with self.assertRaises(ValueError):
+                daemon.sync_tree_graph_retriever(pose_revision=0)
+            self.assertEqual(daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_snap), q_hist_t_snap)
+
+            q_live_after_topo = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])
+            self.assertGreater(int(q_live_after_topo["as_of_ns"]), t_snap)
+            self.assertEqual(daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_snap), q_hist_t_snap)
+
+            # 保持 edge_id/楼层/锚帧不变，仅修改楼梯 end_xyz 或门洞 clearance_m 必须触发签名变化与新发版
+            t_before_end_edit = int(q_live_after_topo["as_of_ns"])
+            daemon.memory.graph.stairs[0].end_xyz = [3.0, 0.0, 9.5]
+            q_after_end_edit = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])
+            self.assertGreater(int(q_after_end_edit["as_of_ns"]), t_before_end_edit)
+
+            from embodied_navigation.localization_mapping.semantic_mapping.scene_graph.models import DoorwayEdge
+
+            daemon.memory.graph.doorways.append(
+                DoorwayEdge(room_a="Z1", room_b="Z2", gateway_xyz=[1.5, 0.0, 0.0], clearance_m=0.9, bottleneck_anchor_ids=[kf1, kf2])
+            )
+            t_after_door_add = int(daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])["as_of_ns"])
+            daemon.memory.graph.doorways[0].clearance_m = 0.45
+            t_after_clr_edit = int(daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])["as_of_ns"])
+            self.assertGreater(t_after_clr_edit, t_after_door_add)
+
+            # 单独验证：t1 发布楼梯 A、t2 保留 A 新增楼梯 B、t3 在 kf_A 上新增实例后，
+            # 实时与隔离前缀下 A 均严格保持 t1、B 保持 t2，后补次级边均取 edge_ts 与 link_ns 上界 t3（绝不漂移到 t2）
+            d_ab = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d_ab_sep",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d_ab.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            ab_kf1 = d_ab.current_kf_id
+            d_ab.sim.agents[0].pos_hab = (3.0, 0.0, 0.0)
+            d_ab.ingest_sensor_frame(force_keyframe=True, active_target="chair")
+            ab_kf2 = d_ab.current_kf_id
+            assert ab_kf1 is not None and ab_kf2 is not None
+            d_ab.memory.graph.stairs = [
+                StairEdge("stair_A", "floor_0", "floor_1", [ab_kf1, ab_kf2], [0.0, 0.0, 0.0], [3.0, 0.0, 2.0])
+            ]
+            t_pub_A = int(d_ab.query_world_memory("chair")["as_of_ns"])
+            d_ab.memory.graph.stairs.append(
+                StairEdge("stair_B", "floor_1", "floor_2", [ab_kf1, ab_kf2], [0.0, 0.0, 2.0], [3.0, 0.0, 4.0])
+            )
+            t_pub_B = int(d_ab.query_world_memory("chair")["as_of_ns"])
+            self.assertGreater(t_pub_B, t_pub_A)
+            obs_ab1 = d_ab.causal_ledger.get_observation(ab_kf1)
+            assert obs_ab1 is not None
+            t_inst_3 = d_ab._next_event_ns(d_ab.memory.allocate_step_seq())
+            d_ab.causal_ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="lk_ab_lamp",
+                    instance_id="lamp_ab_1",
+                    observation_id=ab_kf1,
+                    frame_id=obs_ab1.frame_id,
+                    timestamp_ns=obs_ab1.timestamp_ns,
+                    learned_ns=t_inst_3,
+                    local_center_xyz=(1.0, 0.0, 0.0),
+                    local_extent_xyz=(0.3, 0.3, 0.3),
+                    label="lamp",
+                    confidence=0.9,
+                    feature_model_ver="m1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                    existence_status="observed",
+                )
+            )
+            d_ab._ledger_mutation_gen += 1
+            d_ab._retriever_dirty = True
+            d_ab.query_world_memory("lamp")
+            assert d_ab.tree_retriever is not None
+            iso_ab, _ = d_ab._build_isolated_prefix_retriever(t_inst_3, 0)
+            live_edge_A = d_ab.tree_retriever.graph._edge_at("topo_skel:stair_stair_A", t_inst_3, 0)
+            iso_edge_A = iso_ab.graph._edge_at("topo_skel:stair_stair_A", t_inst_3, 0)
+            live_edge_B = d_ab.tree_retriever.graph._edge_at("topo_skel:stair_stair_B", t_inst_3, 0)
+            iso_edge_B = iso_ab.graph._edge_at("topo_skel:stair_stair_B", t_inst_3, 0)
+            self.assertIsNotNone(live_edge_A)
+            self.assertIsNotNone(iso_edge_A)
+            self.assertEqual((live_edge_A.learned_ns, live_edge_A.pose_revision), (t_pub_A, 0))  # type: ignore[union-attr]
+            self.assertEqual((iso_edge_A.learned_ns, iso_edge_A.pose_revision), (t_pub_A, 0))  # type: ignore[union-attr]
+            self.assertEqual((live_edge_B.learned_ns, live_edge_B.pose_revision), (t_pub_B, 0))  # type: ignore[union-attr]
+            self.assertEqual((iso_edge_B.learned_ns, iso_edge_B.pose_revision), (t_pub_B, 0))  # type: ignore[union-attr]
+            live_sec = d_ab.tree_retriever.tree._links[("floor:floor_0", "inst:lamp_ab_1")]["stair_stair_A::lk_ab_lamp"]
+            iso_sec = iso_ab.tree._links[("floor:floor_0", "inst:lamp_ab_1")]["stair_stair_A::lk_ab_lamp"]
+            self.assertEqual(live_sec, iso_sec)
+            self.assertEqual(max(k[0] for k in live_sec), t_inst_3)
+            self.assertEqual(max(k[1] for k in live_sec), 0)
+            iso_old, _ = daemon._build_isolated_prefix_retriever(t_snap, 0)
+            self.assertIsNotNone(iso_old.graph._edge_at("topo_skel:stair_stair_iso", t_snap, 0))
+            self.assertNotIn("topo_skel:stair_stair_v2", iso_old.graph._edge_history)
+            self.assertFalse(
+                any(
+                    e.edge_id == "topo_skel:stair_stair_v2"
+                    for e in iso_old.graph.outgoing_edges("floor:floor_0", as_of_ns=t_snap, pose_revision=0)
+                )
+            )
+            iso_new, _ = daemon._build_isolated_prefix_retriever(int(q_live_after_topo["as_of_ns"]), 0)
+            self.assertIsNotNone(iso_new.graph._edge_at("topo_skel:stair_stair_v2", int(q_live_after_topo["as_of_ns"]), 0))
+
+            sid = next(iter(daemon._submap_poses_world))
+            assert daemon.hybrid_store is not None and daemon.tree_retriever is not None
+            self.assertTrue(daemon.hybrid_store.objects or daemon.hybrid_store.planar_patches)
+            use_obj = bool(daemon.hybrid_store.objects)
+            pool = daemon.hybrid_store.objects if use_obj else daemon.hybrid_store.planar_patches
+            orig_rec = pool[0]
+            orig_raw_id = orig_rec.object_id if use_obj else orig_rec.plane_id  # type: ignore[union-attr]
+            target_geom_nid = f"geom:{orig_raw_id}"
+
+            # 提交唯一匹配 geom:* 局部修正 rev=1 后再单改楼梯并同步：绝不可因推进拓扑发布时间而把原始几何中心覆写回图和体素
+            daemon.reproject_pose_revision(
+                {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
+                pose_revision=1,
+                non_rigid_local_updates={target_geom_nid: (sid, [5.5, -1.2, 0.3])},
+            )
+            daemon.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="stair_v3",
+                    from_floor="floor_0",
+                    to_floor="floor_4",
+                    keyframe_ids=[kf1, kf2],
+                    start_xyz=[0.0, 0.0, 0.0],
+                    end_xyz=[3.0, 0.0, 5.0],
+                )
+            ]
+            q_after_topo_lu = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])
+            live_xyz, _ = daemon.tree_retriever.graph.resolve_node_world_xyz(
+                daemon.tree_retriever.graph._nodes[target_geom_nid]
+            )
+            self.assertIsNotNone(live_xyz)
+            # submap (1.0, 0.0, 0.0) @ local (5.5, -1.2, 0.3) = world (6.5, -1.2, 0.3)
+            np.testing.assert_allclose(live_xyz, [6.5, -1.2, 0.3], atol=1e-5)  # type: ignore[arg-type]
+            live_vox = daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid)
+            self.assertIsNotNone(live_vox)
+            np.testing.assert_allclose(live_vox.p_submap, [5.5, -1.2, 0.3], atol=1e-5)  # type: ignore[union-attr]
+            iso_after_lu, _ = daemon._build_isolated_prefix_retriever(int(q_after_topo_lu["as_of_ns"]), 1)
+            iso_xyz, _ = iso_after_lu.graph.resolve_node_world_xyz(iso_after_lu.graph._nodes[target_geom_nid])
+            np.testing.assert_allclose(iso_xyz, live_xyz, atol=1e-5)  # type: ignore[arg-type]
+
+            with self.assertRaisesRegex(ValueError, "missing pre-rebuild descriptor"):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
+                    pose_revision=2,
+                    non_rigid_local_updates={"geom:nonexistent_cluster": (sid, [1.0, 0.0, 0.0])},
+                )
+            self.assertEqual(daemon.pose_revision, 1)
+
+            # 模糊二选一与多对一碰撞检测：同一描述符匹配两个集群（ambiguous）及两个源键坍缩到同一集群（many-to-one）均按准确原因拒止，
+            # 且失败后图、体素与 pose_revision 必须完全不被改写
+            from dataclasses import replace as _dc_replace
+
+            dup_raw_id = f"{orig_raw_id}_dup"
+            dup_kw = {"object_id": dup_raw_id} if use_obj else {"plane_id": dup_raw_id}
+            dup_rec = _dc_replace(
+                orig_rec,
+                center_anchor_xyz=(
+                    float(orig_rec.center_anchor_xyz[0]) + 0.1,
+                    float(orig_rec.center_anchor_xyz[1]),
+                    float(orig_rec.center_anchor_xyz[2]),
+                ),
+                **dup_kw,
+            )
+            pool = daemon.hybrid_store.objects if use_obj else daemon.hybrid_store.planar_patches
+            pool.append(dup_rec)  # type: ignore[arg-type]
+            daemon.tree_retriever.sync_from_sources(
+                daemon.causal_ledger,
+                hybrid_store=daemon.hybrid_store,
+                hybrid_published_ns=daemon.hybrid_store.published_ns,
+                as_of_ns=int(daemon._last_ledger_ts_ns),
+                pose_revision=1,
+            )
+            snap_before_err = daemon.tree_retriever.graph._nodes[target_geom_nid].snapshots[-1].p_submap.copy()  # type: ignore[union-attr]
+            vox_before_err = daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid).p_submap.copy()  # type: ignore[union-attr]
+            # 1) 不重聚（_hybrid_dirty=False）时存在两个候选，匹配数量 len(matches)==2 -> ambiguous ValueError
+            daemon._hybrid_dirty = False
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
+                    pose_revision=2,
+                    non_rigid_local_updates={target_geom_nid: (sid, [9.0, 0.0, 0.0])},
+                )
+            self.assertEqual(daemon.pose_revision, 1)
+            np.testing.assert_allclose(
+                daemon.tree_retriever.graph._nodes[target_geom_nid].snapshots[-1].p_submap,  # type: ignore[arg-type]
+                snap_before_err,
+            )
+            np.testing.assert_allclose(
+                daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid).p_submap,  # type: ignore[arg-type,union-attr]
+                vox_before_err,
+            )
+            # 2) 重聚（_hybrid_dirty=True）后合并回单个集群时，传入两个相邻键 -> many-to-one collision ValueError
+            daemon._hybrid_dirty = True
+            with self.assertRaisesRegex(ValueError, "many-to-one local anchor collision"):
+                daemon.reproject_pose_revision(
+                    {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
+                    pose_revision=2,
+                    non_rigid_local_updates={
+                        target_geom_nid: (sid, [1.0, 0.0, 0.0]),
+                        f"geom:{dup_raw_id}": (sid, [1.2, 0.0, 0.0]),
+                    },
+                )
+            self.assertEqual(daemon.pose_revision, 1)
+            np.testing.assert_allclose(
+                daemon.tree_retriever.graph._nodes[target_geom_nid].snapshots[-1].p_submap,  # type: ignore[arg-type]
+                snap_before_err,
+            )
+            np.testing.assert_allclose(
+                daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid).p_submap,  # type: ignore[arg-type,union-attr]
+                vox_before_err,
+            )
+
+    def test_causal_prefix_cutoff_micro_topology_anchor_order_revision_and_stair_deletion(self) -> None:
+        """覆盖因果前缀防回滚、微米级/换锚序拓扑签名、只传发布时钟修订推导、删除重挂时序与脏库删梯重投影。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) 失败的 sync_tree_graph_retriever(pose_revision=0) 绝不可锁定 _revision_cutoff_ns[0]
+            d1 = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d1",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d1.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kf_a = d1.current_kf_id
+            assert kf_a is not None
+            d1.sync_tree_graph_retriever()
+            d1.sim.agents[0].pos_hab = (0.0, 0.0, -2.0)
+            d1.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kf_b = d1.current_kf_id
+            assert kf_b is not None
+            d1.memory.graph.doorways.append(
+                DoorwayEdge(
+                    room_a="r0",
+                    room_b="r1",
+                    gateway_xyz=(0.0, 1.0, 0.0),
+                    clearance_m=0.9,
+                    bottleneck_anchor_ids=(kf_a, kf_b),
+                )
+            )
+            with self.assertRaises(ValueError):
+                d1.sync_tree_graph_retriever(pose_revision=0)
+            self.assertNotIn(0, d1._revision_cutoff_ns)
+            d1.sync_tree_graph_retriever()
+            d1.sim.agents[0].pos_hab = (0.0, 0.0, -4.0)
+            d1.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kf_c = d1.current_kf_id
+            assert kf_c is not None
+            d1.sync_tree_graph_retriever()
+            q1 = d1.query_world_memory("chair", pose_revision=0, top_k_keyframes=5)
+            self.assertEqual(int(q1["as_of_ns"]), int(d1._last_ledger_ts_ns))
+            self.assertIn(
+                kf_c,
+                {o["observation_id"] for o in d1.causal_prefix_query(pose_revision=0)["observations"]},
+            )
+
+            # 2) 微小拓扑变更（0.9 -> 0.900001 及 end_xyz 1e-6）与换锚序 [A,B,C] -> [B,A,C] 均不得被合并抹平
+            d1.memory.graph.doorways = [
+                DoorwayEdge(
+                    room_a="r0",
+                    room_b="r1",
+                    gateway_xyz=(0.0, 1.0, 0.0),
+                    clearance_m=0.9,
+                    bottleneck_anchor_ids=(kf_a, kf_b),
+                )
+            ]
+            d1.sync_tree_graph_retriever()
+            d1.memory.graph.doorways[0].clearance_m = 0.900001
+            t_before_micro = int(d1._last_ledger_ts_ns)
+            with self.assertRaises(ValueError):
+                d1.sync_tree_graph_retriever(as_of_ns=t_before_micro, pose_revision=0)
+            d1.sync_tree_graph_retriever()
+            assert d1.tree_retriever is not None
+            door_edges = [
+                e for eid, e in d1.tree_retriever.graph._edges.items() if eid.startswith("topo_skel:")
+            ]
+            self.assertEqual(len(door_edges), 2)
+            self.assertGreater(int(door_edges[0].learned_ns), t_before_micro)
+            hist_door = d1.tree_retriever.graph._edge_at(door_edges[0].edge_id, t_before_micro, 0)
+            self.assertIsNotNone(hist_door)
+            assert hist_door is not None
+            self.assertLessEqual(int(hist_door.learned_ns), t_before_micro)
+            self.assertNotEqual(hist_door.metadata, door_edges[0].metadata)
+
+            # 换锚序 [A,B,C] -> [B,A,C]（局部端点皆 0）及真实 end_xyz 微调（0.0 -> 1e-6）必须在双时刻下各自独立解析
+            d_ord = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d_ord",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d_ord.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            ka_o = d_ord.current_kf_id or ""
+            d_ord.sim.agents[0].pos_hab = (0.0, 0.0, -1.0)
+            d_ord.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kb_o = d_ord.current_kf_id or ""
+            d_ord.sim.agents[0].pos_hab = (0.0, 0.0, -2.0)
+            d_ord.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kc_o = d_ord.current_kf_id or ""
+            d_ord.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="ord_s",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(ka_o, kb_o, kc_o),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 0.0, 0.0),
+                )
+            ]
+            d_ord.sync_tree_graph_retriever()
+            assert d_ord.tree_retriever is not None
+            t_ord_1 = int(d_ord.tree_retriever.graph._edges["topo_skel:stair_ord_s"].learned_ns)
+            d_ord.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="ord_s",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(kb_o, ka_o, kc_o),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 0.0, 0.0),
+                )
+            ]
+            d_ord.sync_tree_graph_retriever()
+            t_ord_2 = int(d_ord.tree_retriever.graph._edges["topo_skel:stair_ord_s"].learned_ns)
+            self.assertGreater(t_ord_2, t_ord_1)
+            e_ord_old = d_ord.tree_retriever.graph._edge_at("topo_skel:stair_ord_s", t_ord_1, 0)
+            e_ord_new = d_ord.tree_retriever.graph._edge_at("topo_skel:stair_ord_s", t_ord_2, 0)
+            self.assertIsNotNone(e_ord_old)
+            self.assertIsNotNone(e_ord_new)
+            assert e_ord_old is not None and e_ord_new is not None
+            self.assertEqual(int(e_ord_old.learned_ns), t_ord_1)
+            self.assertEqual(int(e_ord_new.learned_ns), t_ord_2)
+            self.assertNotEqual(e_ord_old.metadata["geom_sig"], e_ord_new.metadata["geom_sig"])
+            gw_eid_ord = f"gateway:stair_ord_s:{ka_o}:floor:floor_0"
+            gw_old = d_ord.tree_retriever.graph._edge_at(gw_eid_ord, t_ord_1, 0)
+            gw_new = d_ord.tree_retriever.graph._edge_at(gw_eid_ord, t_ord_2, 0)
+            assert gw_old is not None and gw_new is not None
+            self.assertEqual(int(gw_old.learned_ns), t_ord_1)
+            self.assertEqual(int(gw_new.learned_ns), t_ord_2)
+            # 再改 end_xyz 1e-6 并双时刻核验
+            d_ord.memory.graph.stairs = [
+                StairEdge(
+                    edge_id="ord_s",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(kb_o, ka_o, kc_o),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 0.0, 0.000001),
+                )
+            ]
+            d_ord.sync_tree_graph_retriever()
+            t_ord_3 = int(d_ord.tree_retriever.graph._edges["topo_skel:stair_ord_s"].learned_ns)
+            self.assertGreater(t_ord_3, t_ord_2)
+            e_ord_prev = d_ord.tree_retriever.graph._edge_at("topo_skel:stair_ord_s", t_ord_2, 0)
+            e_ord_curr = d_ord.tree_retriever.graph._edge_at("topo_skel:stair_ord_s", t_ord_3, 0)
+            assert e_ord_prev is not None and e_ord_curr is not None
+            self.assertEqual(int(e_ord_prev.learned_ns), t_ord_2)
+            self.assertEqual(int(e_ord_curr.learned_ns), t_ord_3)
+
+            # 2b) 仅传 skeleton_published_ns 而不传 skeleton_pose_revision 时必须从该时刻账本位姿修订推导（rev=2 非 0）
+            led_r2 = CausalMemoryLedger()
+            led_r2.publish_submap_pose("sm2", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
+            led_r2.record_observation(
+                ImmutableObservation(
+                    observation_id="obs_r2",
+                    frame_id="habitat_rgbd:front",
+                    submap_id="sm2",
+                    timestamp_ns=20,
+                    T_submap_obs=np.eye(4, dtype=np.float64),
+                )
+            )
+            led_r2.publish_submap_pose("sm2", 2, np.eye(4, dtype=np.float64), published_ns=40, source="loop")
+            sc_r2 = KeyframeSceneGraph(keyframe_poses={"obs_r2": np.eye(4, dtype=np.float64)})
+            sc_r2.stairs.append(
+                StairEdge(
+                    edge_id="s_rev2",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=("obs_r2",),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(1.0, 0.0, 1.0),
+                )
+            )
+            st_r2 = HybridSceneStore(
+                anchor_poses_world={"obs_r2": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_r2": "sm2"},
+                pose_revision=2,
+            )
+            st_r2.attach_scene_graph_skeleton(sc_r2)
+            ret_r2 = TreeGraphRetriever()
+            ret_r2.sync_from_sources(
+                led_r2,
+                hybrid_store=st_r2,
+                skeleton_published_ns=50,
+                as_of_ns=50,
+                pose_revision=2,
+            )
+            self.assertEqual(int(ret_r2.graph._edges["topo_skel:stair_s_rev2"].pose_revision), 2)
+            self.assertEqual(
+                int(ret_r2.graph._edges["gateway:stair_s_rev2:obs_r2:floor:floor_0"].pose_revision),
+                2,
+            )
+
+            # 3a) A -> B 后（含非零修订 rev=2）再摄入无关帧 C 重建 hybrid_store，A/B 骨架边必须保持各自原始发布时间与修订（< t3）
+            d3a = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d3a",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d3a.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            k1 = d3a.current_kf_id or ""
+            d3a.sim.agents[0].pos_hab = (0.0, 0.0, -2.0)
+            d3a.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            k2 = d3a.current_kf_id or ""
+            sid_3a = d3a.causal_ledger.get_observation(k1).submap_id  # type: ignore[union-attr]
+            d3a.reproject_pose_revision({sid_3a: np.eye(4, dtype=np.float64)}, pose_revision=2)
+            d3a.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_A",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(k1, k2),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 2.0, 1.5),
+                )
+            )
+            d3a.sync_tree_graph_retriever()
+            assert d3a.tree_retriever is not None
+            ts_a = int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_A"].learned_ns)
+            rev_a = int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_A"].pose_revision)
+            self.assertEqual(rev_a, 2)
+            d3a.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_B",
+                    from_floor="floor_1",
+                    to_floor="floor_2",
+                    keyframe_ids=(k1, k2),
+                    start_xyz=(0.0, 2.0, 1.5),
+                    end_xyz=(0.0, 4.0, 3.0),
+                )
+            )
+            d3a.sync_tree_graph_retriever()
+            ts_b = int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_B"].learned_ns)
+            saved_stairs_3a = list(d3a.memory.graph.stairs)
+            d3a.sim.agents[0].pos_hab = (0.0, 0.0, -4.0)
+            d3a.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            # 手动注入的测试楼梯不经真实楼层高差生成，ingest_sensor_frame 重建拓扑后予以恢复以专注验证脏库重建对旧边时钟与修订的影响
+            d3a.memory.graph.stairs = saved_stairs_3a
+            t3 = int(d3a._last_ledger_ts_ns)
+            d3a.sync_tree_graph_retriever()
+            self.assertEqual(int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_A"].learned_ns), ts_a)
+            self.assertEqual(int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_A"].pose_revision), 2)
+            self.assertEqual(int(d3a.tree_retriever.graph._edges["topo_skel:stair_stair_B"].learned_ns), ts_b)
+            self.assertLess(ts_a, t3)
+            self.assertLess(ts_b, t3)
+            iso_3a, _ = d3a._build_isolated_prefix_retriever(t3, 2)
+            self.assertEqual(int(iso_3a.graph._edges["topo_skel:stair_stair_A"].learned_ns), ts_a)
+            self.assertEqual(int(iso_3a.graph._edges["topo_skel:stair_stair_A"].pose_revision), 2)
+            self.assertEqual(int(iso_3a.graph._edges["topo_skel:stair_stair_B"].learned_ns), ts_b)
+
+            # 3b) t1 建 stair_A -> t2 删 stair_A -> t3 在 kf_A 上新建实例，实例本身可检索到但绝不可写回已删骨架次级父链
+            d3b = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d3b",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d3b.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            ka = d3b.current_kf_id or ""
+            obs_ka = d3b.causal_ledger.get_observation(ka)
+            assert obs_ka is not None
+            d3b.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_del",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(ka,),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 1.0, 1.0),
+                )
+            )
+            d3b.sync_tree_graph_retriever()
+            d3b.memory.graph.stairs.clear()
+            d3b.sync_tree_graph_retriever()
+            t_inst = d3b._next_event_ns(d3b.memory.allocate_step_seq())
+            d3b.causal_ledger.attach_instance_observation(
+                InstanceObservationLink(
+                    link_id="link_late_3b",
+                    instance_id="inst_chair_3b",
+                    observation_id=ka,
+                    frame_id=obs_ka.frame_id,
+                    timestamp_ns=obs_ka.timestamp_ns,
+                    learned_ns=t_inst,
+                    local_center_xyz=(1.2, 0.0, 0.0),
+                    local_extent_xyz=(0.5, 0.5, 0.8),
+                    label="chair",
+                    confidence=0.9,
+                    feature_model_ver="v1",
+                    appearance_key=None,
+                    action_epoch=0,
+                    instance_version=1,
+                )
+            )
+            d3b._ledger_mutation_gen += 1
+            d3b.sync_tree_graph_retriever()
+            assert d3b.tree_retriever is not None
+            iso_3b, _ = d3b._build_isolated_prefix_retriever(t_inst, 0)
+            for label_tag, ret_chk in (("live", d3b.tree_retriever), ("isolated", iso_3b)):
+                self.assertIn("inst:inst_chair_3b", ret_chk.tree._nodes, msg=label_tag)
+                ret_3b = ret_chk.retrieve("chair", as_of_ns=t_inst, pose_revision=0)
+                self.assertTrue(
+                    any(c.entity_id == "inst:inst_chair_3b" for c in ret_3b.candidates),
+                    msg=f"{label_tag} failed to retrieve inst:inst_chair_3b",
+                )
+                links_inst = ret_chk.tree._links
+                bad_sec = [
+                    (pid, cid, src)
+                    for (pid, cid), src_map in links_inst.items()
+                    for src in src_map
+                    if cid == "inst:inst_chair_3b" and src.startswith("stair_stair_del::")
+                ]
+                if bad_sec:
+                    # 即便历史出现过记录，在 t_inst 处也绝不可仍有效
+                    for pid, cid, src in bad_sec:
+                        created_keys = list(links_inst[(pid, cid)][src].keys())
+                        stale_keys = list(ret_chk.tree._source_stale.get(src, ()))
+                        self.assertTrue(
+                            any(sk[0] <= t_inst and sk >= max(created_keys) for sk in stale_keys),
+                            msg=f"{label_tag} revived secondary link on deleted stair: {(pid, cid, src)}",
+                        )
+
+            # 3c) 建 stair -> 摄入脏帧 -> 删 stair -> reproject_pose_revision 必须确保 stair 已撤销
+            d3c = HabitatWorldDaemon(
+                sim=_SurroundDummySim(use_sensor_states=True),
+                output_dir=root / "d3c",
+                vision_client=None,
+                memory_backend="tree_graph",
+                ingest_views="front",
+            )
+            d3c.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            kc = d3c.current_kf_id or ""
+            d3c.memory.graph.stairs.append(
+                StairEdge(
+                    edge_id="stair_reproj",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=(kc,),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(0.0, 1.0, 1.0),
+                )
+            )
+            d3c.sync_tree_graph_retriever()
+            t_stair_on = int(d3c._last_ledger_ts_ns)
+            d3c.sim.agents[0].pos_hab = (0.0, 0.0, -2.0)
+            d3c.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False, active_target="chair")
+            d3c.memory.graph.stairs.clear()
+            sid_3c = d3c.causal_ledger.get_observation(kc).submap_id  # type: ignore[union-attr]
+            d3c.reproject_pose_revision({sid_3c: np.eye(4, dtype=np.float64)}, pose_revision=1)
+            assert d3c.tree_retriever is not None
+            self.assertIsNone(d3c.tree_retriever.graph._edge_at("topo_skel:stair_stair_reproj", None, None))
+            self.assertIsNotNone(d3c.tree_retriever.graph._edge_at("topo_skel:stair_stair_reproj", max(t_stair_on, d3c._skeleton_history[0][0]), 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

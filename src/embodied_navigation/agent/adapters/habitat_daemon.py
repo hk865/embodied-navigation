@@ -53,6 +53,9 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     canonicalize_label_tokens,
     tokenize_list,
 )
+from embodied_navigation.localization_mapping.semantic_mapping.hybrid_store.types import (
+    skeleton_edge_version_sig,
+)
 from embodied_navigation.perception.vision_tools import (
     GroundedDetection,
     VisionToolClient,
@@ -1870,24 +1873,6 @@ class HabitatWorldDaemon:
                 batch_pose_revision=eff_rev,
             )
 
-    @staticmethod
-    def _skeleton_edge_version_sig(edge: Any) -> tuple[Any, ...]:
-        """返回骨架边精确结构与几何签名，用于跨快照区间生命周期计算。"""
-        anchor = str(edge.anchor_observation_id)
-        end = str(edge.end_anchor_observation_id or anchor)
-        source_ids = set(edge.source_observation_ids) | {anchor, end}
-        return (
-            edge.relation,
-            edge.parent_id,
-            edge.child_id,
-            anchor,
-            end,
-            tuple(sorted(source_ids)),
-            tuple(float(v) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
-            tuple(float(v) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
-            float(getattr(edge, "clearance_m", 0.0) or 0.0),
-        )
-
     def _replay_skeleton_history(
         self,
         retriever: TreeGraphRetriever,
@@ -1926,7 +1911,7 @@ class HabitatWorldDaemon:
             timeline.append((ex_ts, ex_rev, [copy.deepcopy(e) for e in extra_topology_edges]))
 
         timeline_sigs = [
-            {str(e.edge_id): self._skeleton_edge_version_sig(e) for e in step_edges}
+            {str(e.edge_id): skeleton_edge_version_sig(e) for e in step_edges}
             for _ts, _rev, step_edges in timeline
         ]
         for idx, (s_ts, s_rev, step_edges) in enumerate(timeline):
@@ -2606,7 +2591,25 @@ class HabitatWorldDaemon:
             return obs_rec
 
         top_objects: list[dict[str, Any]] = []
-        kf_seeds: list[tuple[str, ImmutableObservation, float, float, int, tuple[str, ...]]] = []
+        # 统一汇总“树图检索实例/体素候选”与“延迟扫描发现帧”按帧最优证据，先合并比较级别与得分再统一排序截断
+        merged_kf_best: dict[
+            str, tuple[tuple[int, float, float, int], ImmutableObservation, float, float, int, tuple[str, ...]]
+        ] = {}
+
+        def _offer_kf_seed(
+            kf_obs: ImmutableObservation,
+            tier: int,
+            sc_val: float,
+            rr_val: float,
+            hop_val: int,
+            via_kinds: tuple[str, ...],
+        ) -> None:
+            oid = kf_obs.observation_id
+            rank_key = (int(tier), float(rr_val), float(sc_val), -int(hop_val))
+            prev = merged_kf_best.get(oid)
+            if prev is None or rank_key > prev[0]:
+                merged_kf_best[oid] = (rank_key, kf_obs, float(sc_val), float(rr_val), int(hop_val), via_kinds)
+
         for cand in ret.candidates:
             obs_rec = _visible_obs(cand.observation_id)
             if obs_rec is None:
@@ -2617,6 +2620,7 @@ class HabitatWorldDaemon:
                 else None
             )
             best_obs = app_obs or obs_rec
+            c_tier = 0
             if cand.entity_id.startswith(("inst:", "geom:")):
                 raw_oid = cand.entity_id.split(":", 1)[1]
                 if not is_historical:
@@ -2626,6 +2630,8 @@ class HabitatWorldDaemon:
                         meta.stale or self.memory._is_object_refuted_for_query(obj_node, meta, q_str)
                     ):
                         continue
+                if q_str and cand.label:
+                    c_tier = self._deferred_query_match_tier(q_str, cand.label, "")
                 if len(top_objects) < max(1, int(top_k_objects)):
                     dist_m = (
                         round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
@@ -2657,30 +2663,14 @@ class HabitatWorldDaemon:
                     if dist_m is not None:
                         row["distance_m"] = dist_m
                     top_objects.append(row)
-            kf_seeds.append(
-                (
-                    best_obs.observation_id,
-                    best_obs,
-                    float(cand.score),
-                    float(cand.rerank_score),
-                    int(cand.hop),
-                    cand.via_edge_kinds,
-                )
+            _offer_kf_seed(
+                best_obs, c_tier, float(cand.score), float(cand.rerank_score), int(cand.hop), cand.via_edge_kinds
             )
             if best_obs.observation_id != obs_rec.observation_id:
-                kf_seeds.append(
-                    (
-                        obs_rec.observation_id,
-                        obs_rec,
-                        float(cand.score),
-                        float(cand.rerank_score),
-                        int(cand.hop),
-                        cand.via_edge_kinds,
-                    )
+                _offer_kf_seed(
+                    obs_rec, c_tier, float(cand.score), float(cand.rerank_score), int(cand.hop), cand.via_edge_kinds
                 )
 
-        # 先从可见因果账本按分级匹配（完整类别/别名优先于部分词重合）召回纯 2D 延迟发现帧，再参与关键帧限额
-        disc_kf_best: dict[str, tuple[int, float, int, ImmutableObservation]] = {}
         if q_str:
             for disc in self.causal_ledger._deferred_discoveries.values():
                 if int(disc.learned_ns) > eff_ns:
@@ -2699,25 +2689,20 @@ class HabitatWorldDaemon:
                 ):
                     continue
                 raw_sc = float(disc.score)
-                cur_best = disc_kf_best.get(d_obs.observation_id)
-                if cur_best is None or (tier, raw_sc, int(disc.learned_ns)) > (
-                    cur_best[0],
-                    cur_best[1],
-                    cur_best[2],
-                ):
-                    disc_kf_best[d_obs.observation_id] = (tier, raw_sc, int(disc.learned_ns), d_obs)
-        disc_seeds: list[tuple[str, ImmutableObservation, float, float, int, tuple[str, ...]]] = [
-            (oid, d_obs, sc, sc, 0, ("deferred_discovery",))
-            for oid, (_tier, sc, _lns, d_obs) in sorted(
-                disc_kf_best.items(),
-                key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
+                _offer_kf_seed(d_obs, tier, raw_sc, raw_sc, 0, ("deferred_discovery",))
+
+        ordered_kf_seeds = [
+            (oid, item[1], item[2], item[3], item[4], item[5])
+            for oid, item in sorted(
+                merged_kf_best.items(),
+                key=lambda kv: (-kv[1][0][0], -kv[1][0][1], -kv[1][0][2], -kv[1][0][3], kv[0]),
             )
         ]
 
         top_keyframes: list[dict[str, Any]] = []
         seen_kf_paths: set[str] = set()
         seen_kf_ids: set[str] = set()
-        for kf_id, kf_obs, sc_val, rr_val, hop_val, via_kinds in [*disc_seeds, *kf_seeds]:
+        for kf_id, kf_obs, sc_val, rr_val, hop_val, via_kinds in ordered_kf_seeds:
             if len(top_keyframes) >= max(1, int(top_k_keyframes)):
                 break
             rp = kf_obs.rgb_ref
@@ -2826,43 +2811,65 @@ class HabitatWorldDaemon:
         if self.memory_backend == "tree_graph" and is_explicit_prefix:
             prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
             q_str = str(query or "").strip()
-            q_tokens = {tok for tok in q_str.lower().replace("_", " ").split() if len(tok) >= 2}
             hits: list[dict[str, Any]] = []
-            hit_rgbs: list[str] = []
 
-            # 先从可见账本按分级查询（完整匹配优先于部分词重合）召回已落账发现帧，再与普通候选合并限额
-            disc_best_by_kf: dict[str, tuple[int, float, int]] = {}
+            # 统一汇总可见账本内的常规实例与延迟发现帧（各自按帧取最高分级与置信度），再统一排序与按 max_kfs 截断
+            best_by_kf: dict[str, tuple[int, float, int]] = {}
+
+            def _record_best_kf(kf_cand: str, tier_val: int, sc_val: float, ns_val: int) -> None:
+                if not kf_cand or tier_val <= 0:
+                    return
+                d_obs = self.causal_ledger.get_observation(kf_cand)
+                if d_obs is None or int(d_obs.timestamp_ns) > eff_ns:
+                    return
+                if (
+                    self.causal_ledger.resolve_submap_pose(
+                        d_obs.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
+                    )
+                    is None
+                ):
+                    return
+                prev_b = best_by_kf.get(kf_cand)
+                cand_tuple = (int(tier_val), float(sc_val), int(ns_val))
+                if prev_b is None or cand_tuple > prev_b:
+                    best_by_kf[kf_cand] = cand_tuple
+
             if q_str:
+                for inst in prefix.get("instances", ()):
+                    if inst.get("existence_status") != "observed":
+                        continue
+                    lbl_i = str(inst.get("label") or "").strip()
+                    tier_i = self._deferred_query_match_tier(q_str, lbl_i, "") if lbl_i else 0
+                    if tier_i <= 0:
+                        continue
+                    for lk in (inst.get("history") or ()):
+                        if (
+                            lk.get("existence_status") != "observed"
+                            or int(lk.get("learned_ns", eff_ns + 1)) > eff_ns
+                        ):
+                            continue
+                        _record_best_kf(
+                            str(lk.get("observation_id") or "").strip(),
+                            tier_i,
+                            float(lk.get("confidence", inst.get("confidence", 0.0))),
+                            int(lk.get("learned_ns", 0)),
+                        )
                 for disc in prefix.get("deferred_discoveries", ()):
                     if int(disc.get("learned_ns", eff_ns + 1)) > eff_ns:
                         continue
-                    tier = self._deferred_query_match_tier(
+                    tier_d = self._deferred_query_match_tier(
                         q_str, str(disc.get("label") or ""), str(disc.get("query") or "")
                     )
-                    if tier <= 0:
-                        continue
-                    d_kf = str(disc.get("observation_id") or "").strip()
-                    if not d_kf:
-                        continue
-                    d_obs = self.causal_ledger.get_observation(d_kf)
-                    if d_obs is None or int(d_obs.timestamp_ns) > eff_ns:
-                        continue
-                    if (
-                        self.causal_ledger.resolve_submap_pose(
-                            d_obs.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
-                        )
-                        is None
-                    ):
-                        continue
-                    raw_sc = float(disc.get("score", 0.0))
-                    lns = int(disc.get("learned_ns", 0))
-                    prev_b = disc_best_by_kf.get(d_kf)
-                    if prev_b is None or (tier, raw_sc, lns) > prev_b:
-                        disc_best_by_kf[d_kf] = (tier, raw_sc, lns)
+                    _record_best_kf(
+                        str(disc.get("observation_id") or "").strip(),
+                        tier_d,
+                        float(disc.get("score", 0.0)),
+                        int(disc.get("learned_ns", 0)),
+                    )
             ordered_kf_ids: list[str] = [
                 k
                 for k, _ in sorted(
-                    disc_best_by_kf.items(),
+                    best_by_kf.items(),
                     key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0]),
                 )
             ]
@@ -2968,9 +2975,9 @@ class HabitatWorldDaemon:
                             int(item["learned_ns"]),
                         ),
                     )
+                    if resolved_rgb is not None:
+                        best_hist["_resolved_rgb"] = resolved_rgb
                     hits.append(best_hist)
-                    if resolved_rgb is not None and resolved_rgb not in hit_rgbs:
-                        hit_rgbs.append(resolved_rgb)
             hits.sort(
                 key=lambda item: (
                     -int(item.get("_match_tier", 0)),
@@ -2979,8 +2986,20 @@ class HabitatWorldDaemon:
                     str(item.get("keyframe_id") or ""),
                 )
             )
+            hit_rgbs = [
+                str(rp)
+                for rp in dict.fromkeys(
+                    item.get("_resolved_rgb")
+                    for item in hits
+                    if item.get("_resolved_rgb")
+                )
+            ]
             clean_hits = [
-                {k: v for k, v in item.items() if k not in ("_raw_score", "_match_tier")}
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("_raw_score", "_match_tier", "_resolved_rgb")
+                }
                 for item in hits
             ]
             return clean_hits, hit_rgbs
@@ -3167,9 +3186,8 @@ class HabitatWorldDaemon:
                                 )
                             )
                             self._retriever_dirty = True
+            hit_entry["_resolved_rgb"] = str(resolved)
             hits.append(hit_entry)
-            if str(resolved) not in hit_rgbs:
-                hit_rgbs.append(str(resolved))
         hits.sort(
             key=lambda item: (
                 -int(item.get("_match_tier", 0)),
@@ -3178,8 +3196,20 @@ class HabitatWorldDaemon:
                 str(item.get("keyframe_id") or ""),
             )
         )
+        hit_rgbs = [
+            str(rp)
+            for rp in dict.fromkeys(
+                item.get("_resolved_rgb")
+                for item in hits
+                if item.get("_resolved_rgb")
+            )
+        ]
         clean_hits = [
-            {k: v for k, v in item.items() if k not in ("_match_tier", "_raw_score", "_sort_ns")}
+            {
+                k: v
+                for k, v in item.items()
+                if k not in ("_match_tier", "_raw_score", "_sort_ns", "_resolved_rgb")
+            }
             for item in hits
         ]
         self.total_deferred_hits += len(clean_hits)

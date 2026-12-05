@@ -572,6 +572,35 @@ def backproject_pixel_3d(
     }
 
 
+def _is_pre_ingest_all_skipped_episode(record: Mapping[str, Any]) -> bool:
+    """判定单集是否所有子任务均在首次传感器摄入前因无真值或起点不可达合法跳过，从而合理存在零观测视角。"""
+    if str(record.get("error") or "").strip():
+        return False
+    if str(record.get("status") or "").strip().lower() not in ("ok", ""):
+        return False
+    subtasks = record.get("subtasks")
+    if not isinstance(subtasks, (list, tuple)) or len(subtasks) == 0:
+        return False
+    for sub in subtasks:
+        if not isinstance(sub, Mapping):
+            return False
+        reason = str(sub.get("skipped_reason") or "").strip()
+        if reason not in ("unreachable_from_start", "missing_gt"):
+            return False
+        if bool(sub.get("stop_called", False)):
+            return False
+        steps = sub.get("steps_used", 0)
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps != 0:
+            return False
+        trav = sub.get("traveled_m", 0.0)
+        try:
+            if isinstance(trav, bool) or not isinstance(trav, (int, float)) or float(trav) != 0.0:
+                return False
+        except OverflowError:
+            return False
+    return True
+
+
 def validate_ingest_parity_record(
     record: Mapping[str, Any],
     *,
@@ -592,6 +621,8 @@ def validate_ingest_parity_record(
     if len(miss_raw) > 0:
         return False, f"missing_ingest_view_names:{[str(v) for v in miss_raw]}"
     observed = {str(v).strip() for v in obs_raw if str(v).strip()}
+    if not observed and _is_pre_ingest_all_skipped_episode(record):
+        return True, "ok_pre_ingest_all_skipped"
     if observed != expected:
         return False, f"observed_views_mismatch:{sorted(observed)}!={sorted(expected)}"
     return True, "ok"
@@ -656,13 +687,10 @@ def detect_ingest_parity_violation(
 
 
 def is_valid_real_depth_array(raw_depth: Any) -> bool:
-    """校验深度数组为受支持的实数数值数组且形状符合 2D 或单通道 3D（拒绝布尔、字符串、对象与复数）。"""
+    """校验深度数组为受支持的实数数值数组（仅允许 int/uint/float，拒绝 bool/timedelta64/datetime64/字符串/复数/对象）且为 2D 或单通道 3D。"""
     if not isinstance(raw_depth, np.ndarray):
         return False
-    if np.issubdtype(raw_depth.dtype, np.bool_) or not (
-        np.issubdtype(raw_depth.dtype, np.floating)
-        or np.issubdtype(raw_depth.dtype, np.integer)
-    ):
+    if raw_depth.dtype.kind not in ("i", "u", "f"):
         return False
     if raw_depth.ndim == 2:
         return raw_depth.shape[0] > 0 and raw_depth.shape[1] > 0
@@ -843,7 +871,7 @@ def measure_box_foreground_body_xyz(
     max_range_m: float = 10.0,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float], float] | None:
     """在冻结深度图与标定外参下反投影二维检测框内的前景点云，返回机体系 ``(center, extent, horiz_dist)``。"""
-    if depth_m is None or not isinstance(depth_m, np.ndarray) or depth_m.ndim < 2 or depth_m.size == 0:
+    if not is_valid_real_depth_array(depth_m):
         return None
     if len(box_xyxy) < 4:
         return None

@@ -320,11 +320,26 @@ class ObjectNavFinishVerifier:
                 ):
                     live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
                     kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
+                    try:
+                        obs_k_arr = np.asarray(obs_meta["K"], dtype=np.float64)
+                        obs_t_arr = np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64)
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        res = FinishCheckResult(
+                            allowed=False,
+                            reason="corrupt_calibration_for_surface_gate",
+                            metadata={
+                                **ver.to_dict(),
+                                "current_kf_id": kf_id,
+                                "error": str(exc),
+                                "hint": "Keyframe calibration metadata K/T_body_cam_optical is non-finite or overflowed under strict surface distance gate.",
+                            },
+                        )
+                        return self._finalize_gate_result(res)
                     aligned_live = bool(
                         kf_pose is not None
                         and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
-                        and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
-                        and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                        and np.allclose(live_T_bc, obs_t_arr, rtol=0.0, atol=1e-4)
+                        and np.allclose(live_K, obs_k_arr, rtol=0.0, atol=1e-4)
                     )
                 else:
                     live_K = (
@@ -404,15 +419,36 @@ class ObjectNavFinishVerifier:
                     meas_T_wb = live_T_wb
                     meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
                     meas_origin_yaw = float(yaw_rad)
-            measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
-                depth_m,
-                surface_det,
-                K=meas_K,
-                T_body_cam_optical=meas_T_bc,
-                T_world_body=meas_T_wb,
-                origin_world_xy=meas_origin_xy,
-                origin_yaw_rad=meas_origin_yaw,
-            )
+            try:
+                if meas_K is not None:
+                    k_chk = np.asarray(meas_K, dtype=np.float64)
+                    if k_chk.shape != (3, 3) or not np.all(np.isfinite(k_chk)):
+                        raise ValueError("non-finite K in surface gate")
+                if meas_T_bc is not None:
+                    t_chk = np.asarray(meas_T_bc, dtype=np.float64)
+                    if t_chk.shape != (4, 4) or not np.all(np.isfinite(t_chk)):
+                        raise ValueError("non-finite T_body_cam_optical in surface gate")
+                measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
+                    depth_m,
+                    surface_det,
+                    K=meas_K,
+                    T_body_cam_optical=meas_T_bc,
+                    T_world_body=meas_T_wb,
+                    origin_world_xy=meas_origin_xy,
+                    origin_yaw_rad=meas_origin_yaw,
+                )
+            except (ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as exc:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="corrupt_calibration_for_surface_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "current_kf_id": kf_id,
+                        "error": str(exc),
+                        "hint": "Calibration metadata K/T_body_cam_optical failed validation under strict surface distance gate.",
+                    },
+                )
+                return self._finalize_gate_result(res)
             if measured_surface_m is None or not math.isfinite(float(measured_surface_m)):
                 res = FinishCheckResult(
                     allowed=False,

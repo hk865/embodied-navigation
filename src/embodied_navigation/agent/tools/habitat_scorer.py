@@ -131,7 +131,7 @@ def _to_finite_float(val: Any) -> float:
         return float("inf")
     try:
         out = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float("inf")
     return out if math.isfinite(out) else float("inf")
 
@@ -148,7 +148,8 @@ def _infer_stop_called(
     term = str(subtask_row.get("termination_reason") or "").strip().lower()
     if term in ("verified_object_proximity", "task_finished", "report_verified", "arrived"):
         return True
-    if float(subtask_row.get("sr", 0.0) or 0.0) > 0.0:
+    sr_val = _to_finite_float(subtask_row.get("sr"))
+    if math.isfinite(sr_val) and sr_val > 0.0:
         return True
     return False
 
@@ -259,8 +260,10 @@ def evaluate_subtask_parity(
         or isinstance(first_stop_reached_map, Mapping) and bool(first_stop_reached_map)
         or subtask_row.get("first_stop_status") in ("reachable", "unreachable")
     )
-    first_flags = subtask_row.get("first_stop_radius_flags") or {}
-    end_flags = subtask_row.get("end_radius_flags") or {}
+    raw_first_flags = subtask_row.get("first_stop_radius_flags")
+    first_flags = raw_first_flags if isinstance(raw_first_flags, Mapping) else {}
+    raw_end_flags = subtask_row.get("end_radius_flags")
+    end_flags = raw_end_flags if isinstance(raw_end_flags, Mapping) else {}
     if first_event:
         vp_stop_called = True
         vp_stop_geo = _to_finite_float(subtask_row.get("first_stop_gt_geo_m"))
