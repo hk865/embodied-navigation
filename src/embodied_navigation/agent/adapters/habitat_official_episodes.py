@@ -1304,6 +1304,8 @@ def _enrich_episode_record(
         sub_d["official_geodesic_m"] = st.official_geodesic_m
         sub_d["official_euclidean_m"] = st.official_euclidean_m
         sub_d["closest_goal_object_id"] = st.closest_goal_object_id
+        if not isinstance(sub_d.get("valid_gt"), bool):
+            sub_d["valid_gt"] = not bool(_goal_input_error(st.goals))
         metrics = evaluate_subtask_parity(sub_d, scene_id=ep.scene_id, subtask_index=idx + 1)["metrics"]
         sub_d["official_parity"] = metrics
         sub_d["headline_metrics"] = metrics[headline_column]
@@ -1906,12 +1908,12 @@ def _run_official_benchmark_locked(
         return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
     def _resume_subtask_row_has_required_metrics(
-        row: Mapping[str, Any], ep_scene_id: str, sub_idx: int
+        row: Mapping[str, Any], ep_scene_id: str, sub_idx: int, headline_column: str
     ) -> bool:
-        # 严格校验子任务行完成/跳过状态所需的必需对账与评分字段，防止删字段缩水或篡改评分后被续跑复用
-        valid_gt_raw = row.get("valid_gt", True)
-        if not isinstance(valid_gt_raw, bool):
+        # 严格校验子任务行完成/跳过状态所需的必需对账与评分字段，防止删 valid_gt 或篡改 headline_metrics 后被续跑复用
+        if "valid_gt" not in row or not isinstance(row["valid_gt"], bool):
             return False
+        valid_gt_raw = row["valid_gt"]
         parity_map = row.get("official_parity")
         headline_map = row.get("headline_metrics")
         if not isinstance(parity_map, Mapping) or not isinstance(headline_map, Mapping):
@@ -1927,32 +1929,28 @@ def _run_official_benchmark_locked(
                 if not _is_finite_num(col_entry.get(metric_k)):
                     return False
         skipped = str(row.get("skipped_reason") or "").strip()
-        if not valid_gt_raw or skipped:
-            recomputed = evaluate_subtask_parity(row, scene_id=ep_scene_id, subtask_index=sub_idx)["metrics"]
-            return all(
-                abs(float(parity_map[c][m]) - float(recomputed[c][m])) <= 1e-9
-                for c, _, _ in DEFAULT_PARITY_COLUMNS
-                for m in ("sr", "osr", "spl")
-            )
-        if not isinstance(row.get("stop_called"), bool):
-            return False
-        if row["stop_called"]:
-            if not _is_finite_num(row.get("optimal_geodesic_m")) or float(row["optimal_geodesic_m"]) < 0.0:
+        if valid_gt_raw and not skipped:
+            if not isinstance(row.get("stop_called"), bool):
                 return False
-            if not (_is_finite_num(row.get("traveled_m")) or _is_finite_num(row.get("first_stop_traveled_m"))):
-                return False
-            has_outcome_geo = (
-                _is_finite_num(row.get("first_stop_gt_geo_m"))
-                or _is_finite_num(row.get("end_gt_geo_m"))
-                or row.get("first_stop_status") == "unreachable"
-            )
-            if not has_outcome_geo:
-                return False
-        for metric_k in ("sr", "osr", "spl", "first_stop_sr"):
-            if metric_k in row and row[metric_k] is not None and not _is_finite_num(row[metric_k]):
-                return False
-        # 若原始 row 显式声明了子任务级 sr/osr/spl，至少要求与 official_parity 口径非空自洽
+            if row["stop_called"]:
+                if not _is_finite_num(row.get("optimal_geodesic_m")) or float(row["optimal_geodesic_m"]) < 0.0:
+                    return False
+                if not (_is_finite_num(row.get("traveled_m")) or _is_finite_num(row.get("first_stop_traveled_m"))):
+                    return False
+                has_outcome_geo = (
+                    _is_finite_num(row.get("first_stop_gt_geo_m"))
+                    or _is_finite_num(row.get("end_gt_geo_m"))
+                    or row.get("first_stop_status") == "unreachable"
+                )
+                if not has_outcome_geo:
+                    return False
+            for metric_k in ("sr", "osr", "spl", "first_stop_sr"):
+                if metric_k in row and row[metric_k] is not None and not _is_finite_num(row[metric_k]):
+                    return False
         recomputed = evaluate_subtask_parity(row, scene_id=ep_scene_id, subtask_index=sub_idx)["metrics"]
+        for metric_k in ("sr", "osr", "spl"):
+            if abs(float(headline_map[metric_k]) - float(recomputed[headline_column][metric_k])) > 1e-9:
+                return False
         for c, _, _ in DEFAULT_PARITY_COLUMNS:
             for m in ("sr", "osr", "spl"):
                 if abs(float(parity_map[c][m]) - float(recomputed[c][m])) > 1e-9:
@@ -1974,12 +1972,20 @@ def _run_official_benchmark_locked(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
         ):
             return False
-        # 严格校验回执实际 subtasks 数量、顺序、未裁剪字符串精确 ID 及必需评分字段，防止反序/空白 ID/缺字段被复用
+        # 严格校验回执实际 subtasks 数量、顺序、未裁剪精确 ID、必需评分字段与整集汇总 SR，防止篡改或缩水报告被复用
         existing_subtasks = existing.get("subtasks")
         if not isinstance(existing_subtasks, list) or len(existing_subtasks) != len(ep.subtasks):
             return False
+        raw_prof = exp_cfg.get("parity_profile")
+        ep_profile_name = (
+            raw_prof.get("name") if isinstance(raw_prof, Mapping) else raw_prof
+        ) or profile.name
+        headline_col = BENCHMARK_PROFILES[str(ep_profile_name)].column
         expected_sub_ids = [str(st.subtask_id) for st in ep.subtasks]
         actual_sub_ids: list[str] = []
+        sr_025_flags: list[bool] = []
+        sr_100_flags: list[bool] = []
+        headline_sr_flags: list[bool] = []
         for idx_s, row in enumerate(existing_subtasks, start=1):
             if not isinstance(row, Mapping):
                 return False
@@ -1987,9 +1993,30 @@ def _run_official_benchmark_locked(
             if not isinstance(raw_sid, str) or not raw_sid:
                 return False
             actual_sub_ids.append(raw_sid)
-            if not _resume_subtask_row_has_required_metrics(row, ep.scene_id, idx_s):
+            if not _resume_subtask_row_has_required_metrics(row, ep.scene_id, idx_s, headline_col):
                 return False
+            sr_025_flags.append(bool(row["official_parity"]["vp_geo_0_25m"]["sr"]))
+            sr_100_flags.append(bool(row["official_parity"]["vp_geo_1_0m"]["sr"]))
+            headline_sr_flags.append(bool(row["headline_metrics"]["sr"]))
         if actual_sub_ids != expected_sub_ids or len(set(actual_sub_ids)) != len(actual_sub_ids):
+            return False
+        exp_ep_025 = 1.0 if (sr_025_flags and all(sr_025_flags)) else 0.0
+        exp_ep_100 = 1.0 if (sr_100_flags and all(sr_100_flags)) else 0.0
+        exp_ep_hl = float(bool(headline_sr_flags) and all(headline_sr_flags))
+        if (
+            not _is_finite_num(existing.get("episode_all_subtasks_sr_0_25m"))
+            or abs(float(existing["episode_all_subtasks_sr_0_25m"]) - exp_ep_025) > 1e-9
+        ):
+            return False
+        if (
+            not _is_finite_num(existing.get("episode_all_subtasks_sr_1_0m"))
+            or abs(float(existing["episode_all_subtasks_sr_1_0m"]) - exp_ep_100) > 1e-9
+        ):
+            return False
+        if "episode_headline_sr" in existing and (
+            not _is_finite_num(existing.get("episode_headline_sr"))
+            or abs(float(existing["episode_headline_sr"]) - exp_ep_hl) > 1e-9
+        ):
             return False
         if detect_ingest_parity_violation(existing, run_config=exp_cfg) is not None:
             return False
@@ -2043,7 +2070,7 @@ def _run_official_benchmark_locked(
                 if isinstance(existing, dict) and _resume_matches(existing, ep, exp_cfg, eff_ep_id):
                     records_by_key[key] = existing
                     continue
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, OverflowError, KeyError):
                 pass
         errors = {st.subtask_id: st.input_error for st in ep.subtasks if st.input_error}
         invalid_start = ep.start_position_hab is None or ep.start_rotation_xyzw is None

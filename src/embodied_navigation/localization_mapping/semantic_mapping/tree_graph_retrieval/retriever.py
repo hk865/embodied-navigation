@@ -140,6 +140,7 @@ class TreeGraphRetriever:
         skeleton_published_ns: int | None = None,
         skeleton_pose_revision: int | None = None,
         skeleton_only: bool = False,
+        skeleton_valid_until_ns: Mapping[str, int] | None = None,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
         non_rigid_local_updates: dict | None = None,
@@ -321,6 +322,7 @@ class TreeGraphRetriever:
                     skeleton_published_ns=skeleton_published_ns,
                     skeleton_pose_revision=skeleton_pose_revision,
                     skeleton_only=skeleton_only,
+                    skeleton_valid_until_ns=skeleton_valid_until_ns,
                 )
 
         added_apps = self.appearance_index.sync_from_ledger(ledger, as_of_ns=as_of_ns)
@@ -600,6 +602,7 @@ class TreeGraphRetriever:
         skeleton_published_ns: int | None = None,
         skeleton_pose_revision: int | None = None,
         skeleton_only: bool = False,
+        skeleton_valid_until_ns: Mapping[str, int] | None = None,
     ):
         def evidence(record, sources):
             ids = set(sources) | {record.anchor_observation_id}
@@ -609,19 +612,34 @@ class TreeGraphRetriever:
                            if hybrid_store.anchor_submaps.get(oid, record.submap_id) == record.submap_id)
             if not ids.issubset(obs_by_id):
                 return None
-            ns = max(published_ns or 0, hybrid_store.published_ns or 0,
-                     int(getattr(record, "learned_ns", 0)),
-                     *(obs_by_id[oid]["timestamp_ns"] for oid in ids))
+            # 仅当调用方显式提供独立骨架发布时钟（skeleton_published_ns）时才与几何刷新/重聚类时钟解耦；
+            # 未提供独立骨架时钟（如直接以 hybrid_published_ns 同步整库）时沿用混合库发布时间与修订
+            is_topo_skel = getattr(record, "relation", None) in ("doorway_pass", "stair_link")
+            use_explicit_skel_clock = is_topo_skel and skeleton_published_ns is not None
+            base_pub_ns = (
+                0
+                if use_explicit_skel_clock
+                else max(published_ns or 0, hybrid_store.published_ns or 0)
+            )
+            ns = max(
+                base_pub_ns,
+                int(getattr(record, "learned_ns", 0)),
+                *(obs_by_id[oid]["timestamp_ns"] for oid in ids),
+            )
             rev = int(getattr(record, "pose_revision", 0))
             record_revision = rev
             for oid in ids:
-                dep = hybrid_store.resolved_revisions.get(oid, record_revision)
+                dep = (
+                    record_revision
+                    if use_explicit_skel_clock
+                    else hybrid_store.resolved_revisions.get(oid, record_revision)
+                )
                 rev = max(rev, dep)
                 sid = obs_by_id[oid]["submap_id"]
                 history = self.graph._submap_pose_history.get(sid, {})
                 if dep in history:
                     ns = max(ns, history[dep][0])
-                elif dep or oid in hybrid_store.resolved_revisions:
+                elif dep or (not use_explicit_skel_clock and oid in hybrid_store.resolved_revisions):
                     return None
             if ((as_of_ns is not None and ns > as_of_ns)
                     or (pose_revision is not None and rev > pose_revision)):
@@ -700,9 +718,9 @@ class TreeGraphRetriever:
                 anchor,
                 end,
                 tuple(sorted(source_ids)),
-                tuple(round(float(v), 5) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
-                tuple(round(float(v), 5) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
-                round(float(getattr(edge, "clearance_m", 0.0) or 0.0), 5),
+                tuple(float(v) for v in (getattr(edge, "joint_origin_anchor", None) or ())),
+                tuple(float(v) for v in (getattr(edge, "end_anchor_xyz", None) or ())),
+                float(getattr(edge, "clearance_m", 0.0) or 0.0),
             )
             desired_skel[str(edge.edge_id)] = (edge, source_ids, sig, ts, rev)
 
@@ -771,6 +789,11 @@ class TreeGraphRetriever:
                             str(name) if str(name).startswith("floor:") else f"floor:{name}"
                         )
                         ep_rids.append(rid)
+                    edge_until_ns = (
+                        int(skeleton_valid_until_ns[edge_key])
+                        if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
+                        else None
+                    )
                     self._reconcile_skeleton_secondary_instances(
                         edge_id=str(edge.edge_id),
                         source_ids=source_ids,
@@ -778,6 +801,7 @@ class TreeGraphRetriever:
                         write_ts=edge_ts,
                         write_rev=edge_rev,
                         tree_links=cur_tree_links,
+                        max_instance_learned_ns=edge_until_ns,
                     )
                 continue
             skel_eid = f"topo_skel:{edge.edge_id}"
@@ -791,6 +815,16 @@ class TreeGraphRetriever:
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             relation = edge.relation
+            topo_edge_meta = (
+                {"relation": relation, "geom_sig": sig[5:]}
+                if relation in ("doorway_pass", "stair_link")
+                else {"relation": relation}
+            )
+            edge_until_ns = (
+                int(skeleton_valid_until_ns[edge_key])
+                if skeleton_valid_until_ns and edge_key in skeleton_valid_until_ns
+                else None
+            )
             g_eids: list[str] = []
             tree_links: list[tuple[str, str, str]] = []
             if relation in ("doorway_pass", "stair_link"):
@@ -817,7 +851,7 @@ class TreeGraphRetriever:
                         self.graph.add_edge(GraphEdge(
                             gw_eid, obs_nid, rid,
                             EDGE_TOPO_ADJACENCY, 0.5, learned_ns=write_ts, pose_revision=write_rev,
-                            metadata={"relation": relation}))
+                            metadata=dict(topo_edge_meta)))
                         g_eids.append(gw_eid)
                 self._reconcile_skeleton_secondary_instances(
                     edge_id=str(edge.edge_id),
@@ -826,6 +860,7 @@ class TreeGraphRetriever:
                     write_ts=write_ts,
                     write_rev=write_rev,
                     tree_links=tree_links,
+                    max_instance_learned_ns=edge_until_ns,
                 )
                 src, dst = endpoints
             else:
@@ -849,7 +884,7 @@ class TreeGraphRetriever:
                 write_rev = max(write_rev, parent[2], child[2])
             self.graph.add_edge(GraphEdge(
                 skel_eid, src, dst, EDGE_TOPO_ADJACENCY, 0.85,
-                learned_ns=write_ts, pose_revision=write_rev, metadata={"relation": relation},
+                learned_ns=write_ts, pose_revision=write_rev, metadata=dict(topo_edge_meta),
                 distance_gated=relation not in ("doorway_pass", "stair_link")),
                 bidirectional=True)
             g_eids.append(skel_eid)
@@ -864,14 +899,20 @@ class TreeGraphRetriever:
         write_ts: int,
         write_rev: int,
         tree_links: list[tuple[str, str, str]],
+        max_instance_learned_ns: int | None = None,
     ) -> None:
-        """为边界骨架边上的当前有效实例幂等补挂次级父节点归属，绝不复用已关闭的 link_id。"""
+        """为边界骨架边上的当前有效实例幂等补挂次级父节点归属，绝不复用已关闭的 link_id，且不跨骨架撤销界限写入未来实例链接。"""
         existing_set = set(tree_links)
         for oid in sorted(source_ids):
             for rid in endpoints:
                 for nid, active_links in self._active_instance_links.items():
                     for h in active_links.values():
                         if h["observation_id"] == oid and h["existence_status"] == "observed":
+                            if (
+                                max_instance_learned_ns is not None
+                                and int(h["learned_ns"]) >= int(max_instance_learned_ns)
+                            ):
+                                continue
                             inst_src = f"{edge_id}::{h['link_id']}"
                             triple = (rid, nid, inst_src)
                             if triple in existing_set:

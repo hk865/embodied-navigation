@@ -283,6 +283,19 @@ class ObjectNavFinishVerifier:
             meas_origin_xy: tuple[float, float] | None = None
             meas_origin_yaw: float | None = None
             live_depth_ok = is_valid_real_depth_array(depth_m)
+            if depth_m is not None and not live_depth_ok:
+                # 实时深度传感器返回布尔/字符串/非实数等非法数组时直接拒停，严禁借冻结 PNG 回退掩盖传感器损坏
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="corrupt_live_depth_for_surface_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "current_kf_id": kf_id,
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "hint": "STOP rejected: live depth sensor returned a non-real or corrupt array under strict surface distance gate.",
+                    },
+                )
+                return self._finalize_gate_result(res)
             if (
                 sim is not None
                 and hasattr(self.daemon, "_resolve_view_pose_mem")
@@ -298,8 +311,12 @@ class ObjectNavFinishVerifier:
                     and cur_obs is not None
                     and "K" in obs_meta
                     and "T_body_cam_optical" in obs_meta
-                    and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])  # type: ignore[union-attr]
-                    and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])  # type: ignore[union-attr]
+                    and not isinstance(obs_meta.get("height"), bool)
+                    and isinstance(obs_meta.get("height"), (int, np.integer))
+                    and not isinstance(obs_meta.get("width"), bool)
+                    and isinstance(obs_meta.get("width"), (int, np.integer))
+                    and int(obs_meta["height"]) == int(depth_m.shape[0])  # type: ignore[union-attr]
+                    and int(obs_meta["width"]) == int(depth_m.shape[1])  # type: ignore[union-attr]
                 ):
                     live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
                     kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
@@ -332,10 +349,19 @@ class ObjectNavFinishVerifier:
                     and "width" in obs_meta
                     and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
                 ):
-                    # 独立于实时深度传感器是否缺失，回读冻结深度并严格核对观测尺寸后再投回世界系计算水平距与方位角
+                    # 仅在实时深度缺失或已移位且存在合法冻结深度时，回读冻结深度并严格核对观测尺寸
                     try:
-                        exp_h = int(obs_meta["height"])
-                        exp_w = int(obs_meta["width"])
+                        raw_h = obs_meta["height"]
+                        raw_w = obs_meta["width"]
+                        if (
+                            isinstance(raw_h, bool)
+                            or not isinstance(raw_h, (int, np.integer))
+                            or isinstance(raw_w, bool)
+                            or not isinstance(raw_w, (int, np.integer))
+                        ):
+                            raise ValueError("non-integer observation dimensions")
+                        exp_h = int(raw_h)
+                        exp_w = int(raw_w)
                         depth_m = load_depth_16bit_png(
                             Path(cur_obs.depth_16bit_png_ref),
                             scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
@@ -344,7 +370,7 @@ class ObjectNavFinishVerifier:
                             raise ValueError(
                                 f"frozen depth shape {depth_m.shape[:2]} mismatches metadata ({exp_h}, {exp_w})"
                             )
-                    except (OSError, ValueError) as exc:
+                    except (OSError, ValueError, TypeError, OverflowError) as exc:
                         res = FinishCheckResult(
                             allowed=False,
                             reason="corrupt_frozen_depth_for_surface_gate",

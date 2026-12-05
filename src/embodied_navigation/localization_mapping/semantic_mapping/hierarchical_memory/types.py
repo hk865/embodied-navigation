@@ -122,6 +122,54 @@ def _is_contiguous_token_subsequence(short: Sequence[str], long: Sequence[str]) 
     return False
 
 
+_CANONICAL_SINGLE_TOKEN_ALIASES: dict[str, tuple[str, ...]] = {
+    "sofa": ("couch",),
+    "couch": ("couch",),
+    "tv": ("television",),
+    "television": ("television",),
+    "tvmonitor": ("television",),
+    "fridge": ("refrigerator",),
+    "refrigerator": ("refrigerator",),
+    "bathtub": ("tub",),
+    "tub": ("tub",),
+    "trashcan": ("trash", "can"),
+    "wastebasket": ("trash", "can"),
+    "nightstand": ("nightstand",),
+}
+
+_CANONICAL_PHRASE_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("bedside", "table"), ("nightstand",)),
+    (("tv", "monitor"), ("television",)),
+    (("garbage", "can"), ("trash", "can")),
+    (("trash", "can"), ("trash", "can")),
+    (("dining", "table"), ("dining", "table")),
+)
+
+
+def canonicalize_label_tokens(text: str | None) -> list[str]:
+    """将类别文本规整为统一同义词与短语词元序列（如 ``sofa`` 与 ``couch``）。"""
+    raw = _tokenize_list(text)
+    if not raw:
+        return []
+    out: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        matched_phrase = False
+        for src_seq, dst_seq in _CANONICAL_PHRASE_ALIASES:
+            n = len(src_seq)
+            if idx + n <= len(raw) and tuple(raw[idx : idx + n]) == src_seq:
+                out.extend(dst_seq)
+                idx += n
+                matched_phrase = True
+                break
+        if matched_phrase:
+            continue
+        tok = raw[idx]
+        out.extend(_CANONICAL_SINGLE_TOKEN_ALIASES.get(tok, (tok,)))
+        idx += 1
+    return out
+
+
 def _label_match_score(query: str | None, candidate_label: str) -> float:
     """Return semantic match specificity (>0 if matched, 0.0 if unrelated).
 

@@ -568,17 +568,21 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 raise
             if not math.isfinite(depth_scale) or depth_scale <= 0.0:
                 continue
-            # 任一已声明尺寸必须精确匹配深度图尺寸；且 Habitat RGB-D 帧在容错模式下必须具备完整宽高、内参 K 与外参 T_bc
-            is_habitat_rgbd = str(row.get("frame_id") or "").startswith("habitat_rgbd:") or (
-                meta.get("camera_convention") == "pinhole_optical"
+            eff_conv = convention or meta.get(
+                "camera_convention",
+                "pinhole_optical" if obs_T_bc is not None else "robotics_zup",
             )
-            if tolerate_invalid_frames and is_habitat_rgbd:
-                if (
+            is_habitat_rgbd = str(row.get("frame_id") or "").startswith("habitat_rgbd:")
+            # 在容错模式下：Habitat RGB-D 传感器帧必须具备完整宽高、K 与 T_bc；非 Habitat 针孔帧禁止缺 T_bc 时退化为 HFOV
+            if tolerate_invalid_frames:
+                if is_habitat_rgbd and (
                     "height" not in meta
                     or "width" not in meta
                     or obs_K is None
                     or obs_T_bc is None
                 ):
+                    continue
+                if eff_conv == "pinhole_optical" and obs_T_bc is None:
                     continue
             try:
                 depth_m = load_depth_16bit_png(dpath, scale_m_per_unit=depth_scale)
@@ -588,20 +592,16 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             dim_mismatch = False
             for dim_key, actual_dim in (("height", int(depth_m.shape[0])), ("width", int(depth_m.shape[1]))):
                 if dim_key in meta:
-                    try:
-                        exp_dim = int(meta[dim_key])
-                    except (TypeError, ValueError, OverflowError):
+                    raw_dim = meta[dim_key]
+                    if isinstance(raw_dim, bool) or not isinstance(raw_dim, (int, np.integer)):
                         dim_mismatch = True
                         break
+                    exp_dim = int(raw_dim)
                     if exp_dim <= 0 or actual_dim != exp_dim:
                         dim_mismatch = True
                         break
             if dim_mismatch:
                 continue
-            eff_conv = convention or meta.get(
-                "camera_convention",
-                "pinhole_optical" if obs_T_bc is not None else "robotics_zup",
-            )
             if tolerate_invalid_frames:
                 try:
                     if obs_K is not None:
