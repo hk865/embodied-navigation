@@ -1021,16 +1021,22 @@ class TreeGraphRetriever:
             )
             new_ord_owned.add((edge_key, ev_key))
 
-        # 当历史尚无任何拓扑骨架边且本次普通库亦无拓扑边时，不写入空快照；若快照本身超越查询前缀也不伪造缺失记录
+        # 当历史尚无任何拓扑骨架边且本次普通库亦无拓扑边时，不写入空快照；若快照本身超越查询前缀，仍按真实发布键暂存完整快照以待宽前缀读取，但保证窄前缀不伪造撤销
+        all_ord_keys = frozenset(str(e.edge_id) for e in topo_edges_ord)
         snap_ord_visible = (as_of_ns is None or ord_pub_ts <= int(as_of_ns)) and (
             pose_revision is None or ord_pub_rev <= int(pose_revision)
         )
-        if (topo_edges_ord or has_prior_topo_history) and snap_ord_visible:
-            self._topo_ordinary_snaps[ord_snap_key] = frozenset(
-                str(e.edge_id) for e in topo_edges_ord
-            )
+        if topo_edges_ord or has_prior_topo_history:
+            self._topo_ordinary_snaps[ord_snap_key] = all_ord_keys
             prev_ord_owned = self._topo_ordinary_snap_owners.get(ord_snap_key, set())
+            kept_wide_owned: set[tuple[str, tuple[int, int]]] = set()
             for removed_ek, removed_ev_key in prev_ord_owned - new_ord_owned:
+                in_query_prefix = (as_of_ns is None or removed_ev_key[0] <= int(as_of_ns)) and (
+                    pose_revision is None or removed_ev_key[1] <= int(pose_revision)
+                )
+                if not snap_ord_visible and removed_ek in all_ord_keys and not in_query_prefix:
+                    kept_wide_owned.add((removed_ek, removed_ev_key))
+                    continue
                 still_owned = any(
                     (removed_ek, removed_ev_key) in owned
                     for other_sk, owned in self._topo_ordinary_snap_owners.items()
@@ -1038,7 +1044,7 @@ class TreeGraphRetriever:
                 )
                 if not still_owned:
                     self._topo_ordinary_events.get(removed_ek, {}).pop(removed_ev_key, None)
-            self._topo_ordinary_snap_owners[ord_snap_key] = new_ord_owned
+            self._topo_ordinary_snap_owners[ord_snap_key] = kept_wide_owned | new_ord_owned
         elif new_ord_owned:
             self._topo_ordinary_snap_owners.setdefault(ord_snap_key, set()).update(new_ord_owned)
 
@@ -1212,6 +1218,7 @@ class TreeGraphRetriever:
             self._geom_positive_events.setdefault(ek, {})[ev_key] = item
             new_geom_owned.add((ek, ev_key))
 
+        evicted_geom_eks: set[str] = set()
         if snap_in_prefix:
             self._geom_full_snaps[snap_key] = raw_geom_keys
             prev_geom_owned = self._geom_snap_owners.get(snap_key, set())
@@ -1222,32 +1229,55 @@ class TreeGraphRetriever:
                     if other_sk != snap_key
                 )
                 if not still_owned:
-                    self._geom_positive_events.get(removed_ek, {}).pop(removed_ev_key, None)
+                    if self._geom_positive_events.get(removed_ek, {}).pop(removed_ev_key, None) is not None:
+                        evicted_geom_eks.add(removed_ek)
             self._geom_snap_owners[snap_key] = new_geom_owned
-        elif new_geom_owned:
-            self._geom_snap_owners.setdefault(snap_key, set()).update(new_geom_owned)
+        else:
+            prev_geom_owned = self._geom_snap_owners.get(snap_key, set())
+            kept_geom_owned: set[tuple[str, tuple[int, int]]] = set()
+            for removed_ek, removed_ev_key in prev_geom_owned - new_geom_owned:
+                in_query_prefix = (as_of_ns is None or removed_ev_key[0] <= int(as_of_ns)) and (
+                    pose_revision is None or removed_ev_key[1] <= int(pose_revision)
+                )
+                if removed_ek in raw_geom_keys and not in_query_prefix:
+                    kept_geom_owned.add((removed_ek, removed_ev_key))
+                    continue
+                still_owned = any(
+                    (removed_ek, removed_ev_key) in owned
+                    for other_sk, owned in self._geom_snap_owners.items()
+                    if other_sk != snap_key
+                )
+                if not still_owned:
+                    if self._geom_positive_events.get(removed_ek, {}).pop(removed_ev_key, None) is not None:
+                        evicted_geom_eks.add(removed_ek)
+            updated_geom_owned = kept_geom_owned | new_geom_owned
+            if updated_geom_owned:
+                self._geom_snap_owners[snap_key] = updated_geom_owned
+            else:
+                self._geom_snap_owners.pop(snap_key, None)
 
         later_snaps_exist = any(
-            (k[1], k[0]) > (snap_key[1], snap_key[0])
-            for k in self._geom_full_snaps
+            k > snap_key for k in self._geom_full_snaps
         )
         later_events_exist = any(
-            (ev_k[1], ev_k[0]) > (snap_key[1], snap_key[0])
+            ev_k > snap_key
             for by_ek in self._geom_positive_events.values()
             for ev_k in by_ek
         )
 
         if not snap_in_prefix:
-            # 窄查询遇到未来混合库时：仅发射/重编落在查询前缀内的几何正事件，绝不写入缺失或删除快照
+            # 窄查询遇到未来混合库时：重编失主边，并发射/重编落在查询前缀内的几何正事件，绝不写入缺失或删除快照
+            for ek in sorted(evicted_geom_eks - set(desired_geom.keys())):
+                self._recompile_geometric_skeleton_edge(ek)
             for ek, (edge, src_nid, dst_nid, sig, write_ts, write_rev) in desired_geom.items():
                 has_later_for_ek = any(
-                    (sk[1], sk[0]) > (write_rev, write_ts)
+                    sk > (write_ts, write_rev)
                     for sk in self._geom_full_snaps
                 ) or any(
-                    (ev_k[1], ev_k[0]) > (write_rev, write_ts)
+                    ev_k > (write_ts, write_rev)
                     for ev_k in self._geom_positive_events.get(ek, {})
                 )
-                if has_later_for_ek:
+                if has_later_for_ek or ek in evicted_geom_eks:
                     self._recompile_geometric_skeleton_edge(ek)
                     continue
                 prev = self._active_geom_edges.get(ek)
@@ -1274,12 +1304,14 @@ class TreeGraphRetriever:
             return
 
         if not later_snaps_exist and not later_events_exist:
-            # 顺序递增发布：相同签名不重复重建，避免额外累加图构建/重定向计数；仍在原始集合中的不可见成员不产删边
+            # 对本次被所有者回收的几何边强制全量重编，清除其旧事件正/反边历史与邻接缓存，再增量处理其余边
+            for ek in sorted(evicted_geom_eks):
+                self._recompile_geometric_skeleton_edge(ek)
             for old_ek in list(self._active_geom_edges.keys()):
-                if old_ek in desired_geom or old_ek in raw_geom_keys:
+                if old_ek in evicted_geom_eks or old_ek in desired_geom or old_ek in raw_geom_keys:
                     continue
                 _osig, _osrc, _odst, o_ts, o_rev = self._active_geom_edges[old_ek]
-                if (g_rev, g_ts) < (o_rev, o_ts):
+                if (g_ts, g_rev) < (o_ts, o_rev):
                     continue
                 skel_eid = f"topo_skel:{old_ek}"
                 for full_eid in (skel_eid, skel_eid + "::rev"):
@@ -1289,6 +1321,8 @@ class TreeGraphRetriever:
                 self._active_geom_edges.pop(old_ek, None)
 
             for ek, (edge, src_nid, dst_nid, sig, write_ts, write_rev) in desired_geom.items():
+                if ek in evicted_geom_eks:
+                    continue
                 prev = self._active_geom_edges.get(ek)
                 if prev is not None and prev[0] == sig and prev[1] == src_nid and prev[2] == dst_nid:
                     continue
@@ -1317,12 +1351,13 @@ class TreeGraphRetriever:
             self._compiled_geom_eids.keys()
             | self._active_geom_edges.keys()
             | self._geom_positive_events.keys()
+            | evicted_geom_eks
         )
         for ek in affected_geom:
             self._recompile_geometric_skeleton_edge(ek)
 
     def _recompile_geometric_skeleton_edge(self, ek: str) -> None:
-        """从非拓扑几何正事件表与全量快照表联合按 (rev, ts) 重编单条几何骨架边及反向边。"""
+        """从非拓扑几何正事件表与全量快照表联合按普通图边 ``(ts_ns, pose_revision)`` 重编单条几何骨架边及反向边。"""
         for geid in self._compiled_geom_eids.pop(ek, ()):
             self.graph.remove_edge(geid)
         self._active_geom_edges.pop(ek, None)
@@ -1336,7 +1371,7 @@ class TreeGraphRetriever:
         if not merged:
             return
 
-        timeline = sorted(merged.keys(), key=lambda k: (k[1], k[0]))
+        timeline = sorted(merged.keys())
         emitted: dict[int, tuple[tuple[Any, ...], str, str, int, int]] = {}
         absent_at: set[int] = set()
         last_in_rev: dict[int, tuple[tuple[Any, ...], str, str]] = {}
@@ -1344,7 +1379,7 @@ class TreeGraphRetriever:
             item = merged[sk]
             if item is None:
                 absent_at.add(idx)
-                last_in_rev.pop(sk[1], None)
+                last_in_rev.clear()
                 continue
             edge, src_nid, dst_nid, sig, write_ts, write_rev = item
             prev_r = last_in_rev.get(sk[1])
@@ -1371,37 +1406,18 @@ class TreeGraphRetriever:
             emitted[idx] = (sig, src_nid, dst_nid, write_ts, write_rev)
             last_in_rev[sk[1]] = (sig, src_nid, dst_nid)
 
-        for idx, info in emitted.items():
-            s_ts, s_rev = timeline[idx]
-            close_keys: list[tuple[int, int]] = []
-            for j in range(idx + 1, len(timeline)):
-                n_ts, n_rev = timeline[j]
-                if n_rev != s_rev:
-                    continue
-                if j in absent_at:
-                    close_keys.append((n_ts, n_rev))
-                    break
-                if j in emitted and emitted[j][:3] != info[:3]:
-                    # 已有后继正边在同修订替代旧端点：保留新端点，绝不写入 None 覆盖新边
-                    break
-            seen_hr: set[int] = set()
-            for j in range(idx + 1, len(timeline)):
-                n_ts, n_rev = timeline[j]
-                if n_rev <= s_rev or n_rev in seen_hr:
-                    continue
-                if j in absent_at:
-                    seen_hr.add(n_rev)
-                    close_keys.append((n_ts, n_rev))
-                elif j in emitted:
-                    seen_hr.add(n_rev)
+        if emitted:
+            first_emit_idx = min(emitted.keys())
             skel_eid = f"topo_skel:{ek}"
-            for c_ts, c_rev in close_keys:
+            for j in sorted(absent_at):
+                if j <= first_emit_idx:
+                    continue
+                c_ts, c_rev = timeline[j]
                 for full_eid in (skel_eid, skel_eid + "::rev"):
                     if full_eid in self.graph._edge_history:
                         self.graph._edge_history[full_eid][(c_ts, c_rev)] = None
                         self.graph._refresh_latest_edge(full_eid)
 
-        if emitted:
             last_emit_idx = max(emitted.keys())
             has_later_absence = any(j > last_emit_idx for j in absent_at)
             if not has_later_absence:
@@ -1643,7 +1659,7 @@ class TreeGraphRetriever:
             edge, source_ids, sig, ext_vu = item
             next_same_ts: int | None = None
             for n_ts, n_rev in timeline[idx + 1:]:
-                if (not use_rev_ord) or n_rev == s_rev:
+                if (n_rev == s_rev) if use_rev_ord else (n_rev <= s_rev):
                     n_item = merged[(n_ts, n_rev)]
                     if n_item is None or n_item[2] != sig:
                         next_same_ts = n_ts
@@ -1724,7 +1740,8 @@ class TreeGraphRetriever:
                             set(n_att[2]) if n_att is not None else set(),
                         )
                     )
-                    break
+                    if use_rev_ord or n_rev <= s_rev:
+                        break
             if use_rev_ord:
                 seen_higher_revs: set[int] = set()
                 for j in range(idx + 1, len(timeline)):

@@ -455,8 +455,8 @@ def validate_episode_record_top_level(
             norm_status = "ok"
 
     raw_subs = rep.get("subtasks")
-    if require_subtasks_list_on_crashed:
-        if not isinstance(raw_subs, list):
+    if require_subtasks_list_on_crashed or is_persisted_official or is_runner_summary:
+        if not isinstance(raw_subs, (list, tuple)):
             raise ValueError("expected report object with subtask list")
     elif "subtasks" in rep:
         if not isinstance(raw_subs, (list, tuple)):
@@ -491,6 +491,13 @@ def validate_episode_record_top_level(
         ttm_f = float(rep["total_traveled_m"])
         if not math.isfinite(ttm_f) or ttm_f < 0.0:
             raise ValueError("invalid total_traveled_m in official episode report")
+        for req_ep_k in (
+            "episode_all_subtasks_sr_0_25m",
+            "episode_all_subtasks_sr_1_0m",
+            "episode_headline_sr",
+        ):
+            if req_ep_k not in rep:
+                raise ValueError(f"missing {req_ep_k} in ok official episode report")
 
     for ep_num_k in (
         "sr",
@@ -504,11 +511,10 @@ def validate_episode_record_top_level(
         if ep_num_k in rep:
             ev = rep[ep_num_k]
             if ev is None:
-                if ep_num_k.startswith("episode_"):
-                    raise ValueError(f"null metric field {ep_num_k}")
-            elif isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
+                raise ValueError(f"null metric field {ep_num_k}")
+            if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
                 raise ValueError(f"invalid numeric field {ep_num_k}")
-            elif ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
+            if ep_num_k.startswith("episode_") and float(ev) not in (0.0, 1.0):
                 raise ValueError(f"invalid binary episode metric {ep_num_k}: {ev!r}")
 
     vm = rep.get("vlm_region_summary_metrics")
@@ -529,6 +535,66 @@ def validate_episode_record_top_level(
             raise ValueError("invalid incomplete_surround_frames")
 
     return norm_status, raw_status, sub_list
+
+
+_BENCHMARK_DEFAULT_PROFILE_MAP: dict[str, str] = {
+    "objectnav_v2": "hm3d_objectnav_v2",
+    "hm3d_objectnav_v2": "hm3d_objectnav_v2",
+    "hm3d_ovon": "hm3d_ovon",
+    "ovon": "hm3d_ovon",
+    "goat": "goat_bench_025m",
+    "goat_bench": "goat_bench_025m",
+}
+
+
+def resolve_headline_column_for_record(
+    rep: Mapping[str, Any],
+    *,
+    default_profile_column: str | None = None,
+) -> str:
+    """从回执的 ``run_config.parity_profile`` 或 ``benchmark`` 解析整集 ``episode_headline_sr`` 对应的对账列。"""
+    run_cfg = rep.get("run_config")
+    if isinstance(run_cfg, Mapping):
+        raw_prof = run_cfg.get("parity_profile")
+        prof_name = raw_prof.get("name") if isinstance(raw_prof, Mapping) else raw_prof
+        if isinstance(prof_name, str) and prof_name.strip() in BENCHMARK_PROFILES:
+            return BENCHMARK_PROFILES[prof_name.strip()].column
+    bench_key = str(rep.get("benchmark") or "").strip().lower()
+    mapped_prof = _BENCHMARK_DEFAULT_PROFILE_MAP.get(bench_key)
+    if mapped_prof is not None and mapped_prof in BENCHMARK_PROFILES:
+        return BENCHMARK_PROFILES[mapped_prof].column
+    return default_profile_column or "vp_geo_1_0m"
+
+
+def validate_persisted_episode_sr_consistency(
+    rep: Mapping[str, Any],
+    *,
+    scene_id: str,
+    headline_column: str,
+) -> None:
+    """按子任务重算三个整集二元 SR，并在 ``ok`` 正式回执中严格核对，防止单删或篡改整集汇总逃逸校验。"""
+    raw_subs = rep.get("subtasks") or ()
+    sub_metrics = [
+        evaluate_subtask_parity(
+            sub,
+            scene_id=str(sub.get("scene_id") or scene_id),
+            subtask_index=idx,
+            scene_status="ok",
+        )["metrics"]
+        for idx, sub in enumerate(raw_subs, start=1)
+        if isinstance(sub, Mapping)
+    ]
+    exp_025 = 1.0 if (sub_metrics and all(bool(m["vp_geo_0_25m"]["sr"]) for m in sub_metrics)) else 0.0
+    exp_100 = 1.0 if (sub_metrics and all(bool(m["vp_geo_1_0m"]["sr"]) for m in sub_metrics)) else 0.0
+    exp_hl = 1.0 if (sub_metrics and all(bool(m[headline_column]["sr"]) for m in sub_metrics)) else 0.0
+    for key_name, expected_val in (
+        ("episode_all_subtasks_sr_0_25m", exp_025),
+        ("episode_all_subtasks_sr_1_0m", exp_100),
+        ("episode_headline_sr", exp_hl),
+    ):
+        actual_val = float(rep[key_name])
+        if abs(actual_val - expected_val) > 1e-9:
+            raise ValueError(f"{key_name} mismatch: {actual_val} != {expected_val}")
 
 
 def validate_official_parity_maps(
@@ -1204,6 +1270,12 @@ def replay_run_directory(
                     for k, v in arm_sig.items()
                 ):
                     report_arm_mismatch_by_path.add(relative)
+            if is_official_rep and raw_status_lower == "ok":
+                validate_persisted_episode_sr_consistency(
+                    rep,
+                    scene_id=scene_id,
+                    headline_column=resolve_headline_column_for_record(rep),
+                )
             # 先按回执自身声明状态完成全部子任务结构与规格校验，最后再由视角合规性决定评分状态
             parity_err = detect_ingest_parity_violation(
                 rep,
@@ -1457,8 +1529,10 @@ __all__ = [
     "is_modern_runner_report_mapping",
     "is_official_viewpoint_reached",
     "replay_run_directory",
+    "resolve_headline_column_for_record",
     "validate_episode_record_top_level",
     "validate_official_parity_maps",
+    "validate_persisted_episode_sr_consistency",
     "validate_official_subtask_spec_consistency",
     "validate_parity_subtask_nested_types",
     "validate_skipped_subtask_fields",

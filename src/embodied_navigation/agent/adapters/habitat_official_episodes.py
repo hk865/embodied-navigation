@@ -43,10 +43,12 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     evaluate_subtask_parity,
     extract_scene_code,
     is_official_viewpoint_reached,
+    resolve_headline_column_for_record,
     validate_episode_record_top_level,
     validate_official_parity_maps,
     validate_official_subtask_spec_consistency,
     validate_parity_subtask_nested_types,
+    validate_persisted_episode_sr_consistency,
     validate_skipped_subtask_fields,
     wilson_ci,
 )
@@ -1043,6 +1045,9 @@ def _extract_parity_rows(
                     "subtask_index": idx,
                 })
         elif rec_status.lower() in ("error", "crashed"):
+            row_rep_format = classify_episode_report_format(rec)
+            if row_rep_format != "legacy_record":
+                raise ValueError("missing subtasks in crashed official/runner record")
             n_sub = max(1, int(rec.get("subtasks_count", 1) or 1))
             err = str(rec.get("error") or "crashed")
             for idx in range(1, n_sub + 1):
@@ -1212,6 +1217,15 @@ def summarize_official_benchmark_records(
                         )
                         if pm_err is not None:
                             raise ValueError(pm_err)
+            if is_persisted_official and norm_status == "ok":
+                validate_persisted_episode_sr_consistency(
+                    rec,
+                    scene_id=str(rec.get("scene_id") or "unknown"),
+                    headline_column=resolve_headline_column_for_record(
+                        rec,
+                        default_profile_column=profile.column,
+                    ),
+                )
             # 结构校验通过后仅计算一次有效评分状态（error 与 crashed 统一归为 crashed 并保留原错误原因），直接透传展平函数
             norm_rec = {**rec, "status": norm_status}
             run_cfg_rec = norm_rec.get("run_config")
@@ -1245,8 +1259,8 @@ def summarize_official_benchmark_records(
                     ep_rows,
                     scene_id=str(ep_rows[0].get("scene_id") or bench),
                 )
-            if is_runner_summary and eff_status == "ok" and ep_rows:
-                # 原始 HabitatAgentRunner 摘要未落盘整集双半径全过标识，汇总前按双半径对账列补全与持久化回执同口径指标
+            if eff_status == "ok" and ep_rows and (is_runner_summary or rep_format == "legacy_record"):
+                # 原始 HabitatAgentRunner 摘要按实际子任务重算覆盖整集三项指标（禁止伪造 1.0 压过重算）；历史记录仅补缺失的 headline SR
                 ep_sub_metrics = [
                     evaluate_subtask_parity(
                         row,
@@ -1256,18 +1270,15 @@ def summarize_official_benchmark_records(
                     )["metrics"]
                     for idx, row in enumerate(ep_rows, start=1)
                 ]
-                norm_rec.setdefault(
-                    "episode_all_subtasks_sr_0_25m",
-                    1.0 if all(bool(m["vp_geo_0_25m"]["sr"]) for m in ep_sub_metrics) else 0.0,
-                )
-                norm_rec.setdefault(
-                    "episode_all_subtasks_sr_1_0m",
-                    1.0 if all(bool(m["vp_geo_1_0m"]["sr"]) for m in ep_sub_metrics) else 0.0,
-                )
-                norm_rec.setdefault(
-                    "episode_headline_sr",
-                    1.0 if all(bool(m[profile.column]["sr"]) for m in ep_sub_metrics) else 0.0,
-                )
+                re_025 = 1.0 if all(bool(m["vp_geo_0_25m"]["sr"]) for m in ep_sub_metrics) else 0.0
+                re_100 = 1.0 if all(bool(m["vp_geo_1_0m"]["sr"]) for m in ep_sub_metrics) else 0.0
+                re_hl = 1.0 if all(bool(m[profile.column]["sr"]) for m in ep_sub_metrics) else 0.0
+                if is_runner_summary:
+                    norm_rec["episode_all_subtasks_sr_0_25m"] = re_025
+                    norm_rec["episode_all_subtasks_sr_1_0m"] = re_100
+                    norm_rec["episode_headline_sr"] = re_hl
+                else:
+                    norm_rec.setdefault("episode_headline_sr", re_hl)
         except (ValueError, TypeError, OverflowError) as exc:
             corrupt_episodes.append(
                 {
@@ -1365,6 +1376,12 @@ def summarize_official_benchmark_records(
         else 0.0
         for r in ep_ok_records
     ]
+    ep_hl_vals = [
+        float(r["episode_headline_sr"])
+        if r.get("episode_headline_sr") is not None
+        else 0.0
+        for r in ep_ok_records
+    ]
     n_ep_ok = len(ep_ok_records)
     n_ep_recorded = len(valid_records) + n_corrupt
 
@@ -1439,11 +1456,17 @@ def summarize_official_benchmark_records(
         "episode_all_subtasks_sr_1_0m": (
             round(sum(ep_sr_vals) / n_ep_recorded, 4) if n_ep_recorded else 0.0
         ),
+        "episode_headline_sr": (
+            round(sum(ep_hl_vals) / n_ep_recorded, 4) if n_ep_recorded else 0.0
+        ),
         "completed_ok_episode_sr_0_25m": (
             round(sum(ep_sr_025_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
         ),
         "completed_ok_episode_sr_1_0m": (
             round(sum(ep_sr_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
+        ),
+        "completed_ok_episode_headline_sr": (
+            round(sum(ep_hl_vals) / n_ep_ok, 4) if n_ep_ok else 0.0
         ),
         "episode_sr_1_0m_wilson95": list(
             wilson_ci(int(round(sum(ep_sr_vals))), n_ep_recorded)
