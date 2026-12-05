@@ -717,6 +717,8 @@ def record_requires_strict_ingest_parity(
         exp_ingest = normalize_ingest_views(str(run_config["ingest_views"]))
     elif isinstance(arm_signature, Mapping) and arm_signature.get("ingest_views"):
         exp_ingest = normalize_ingest_views(str(arm_signature["ingest_views"]))
+    elif isinstance(record.get("ingest_views"), str) and str(record["ingest_views"]).strip():
+        exp_ingest = normalize_ingest_views(str(record["ingest_views"]))
     has_obs_keys = any(
         k in record
         for k in ("observed_ingest_view_names", "missing_ingest_view_names", "incomplete_surround_frames")

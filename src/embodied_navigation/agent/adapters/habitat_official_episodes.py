@@ -1138,6 +1138,23 @@ def summarize_official_benchmark_records(
             corrupt_episodes.append({"scene_id": "", "episode_id": "", "error": "expected episode record mapping"})
             continue
         try:
+            if ("run_config" in rec or "executor_mode" in rec) and (
+                "status" not in rec or not isinstance(rec["status"], str) or not rec["status"].strip()
+            ):
+                raise ValueError("missing or non-string status in persisted official record")
+            if "status" in rec and rec["status"] is not None:
+                if not isinstance(rec["status"], str) or rec["status"].strip().lower() not in ("ok", "crashed", "error"):
+                    raise ValueError(f"invalid status {rec['status']!r}")
+            raw_subs = rec.get("subtasks")
+            if raw_subs is not None:
+                if not isinstance(raw_subs, (list, tuple)) or any(not isinstance(sub, Mapping) for sub in raw_subs):
+                    raise ValueError("subtasks must be a sequence of mappings")
+            if "subtasks_count" in rec:
+                sc_val = rec["subtasks_count"]
+                if isinstance(sc_val, bool) or not isinstance(sc_val, int) or int(sc_val) < 0:
+                    raise ValueError(f"invalid subtasks_count {sc_val!r}")
+                if raw_subs is not None and int(sc_val) != len(raw_subs):
+                    raise ValueError(f"subtasks_count mismatch: {int(sc_val)} != {len(raw_subs)}")
             for ep_num_k in (
                 "sr",
                 "first_stop_sr",
@@ -1147,10 +1164,29 @@ def summarize_official_benchmark_records(
                 "episode_all_subtasks_sr_1_0m",
                 "episode_headline_sr",
             ):
-                if ep_num_k in rec and rec[ep_num_k] is not None:
+                if ep_num_k in rec:
                     ev = rec[ep_num_k]
-                    if isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
+                    if ev is None:
+                        if ep_num_k.startswith("episode_"):
+                            raise ValueError(f"null metric field {ep_num_k}")
+                    elif isinstance(ev, bool) or not isinstance(ev, (int, float)) or not math.isfinite(float(ev)):
                         raise ValueError(f"invalid numeric field {ep_num_k}")
+            vm = rec.get("vlm_region_summary_metrics")
+            if vm is not None:
+                if not isinstance(vm, Mapping):
+                    raise ValueError("vlm_region_summary_metrics must be a mapping")
+                for vk, vv in vm.items():
+                    if not isinstance(vk, str) or isinstance(vv, bool) or not isinstance(vv, int):
+                        raise ValueError(f"invalid vlm_region_summary_metrics entry {vk!r}")
+            for list_k in ("observed_ingest_view_names", "missing_ingest_view_names"):
+                if list_k in rec and rec[list_k] is not None:
+                    lv = rec[list_k]
+                    if not isinstance(lv, (list, tuple)) or not all(isinstance(x, str) for x in lv):
+                        raise ValueError(f"invalid list field {list_k}")
+            if "incomplete_surround_frames" in rec and rec["incomplete_surround_frames"] is not None:
+                inc_v = rec["incomplete_surround_frames"]
+                if isinstance(inc_v, bool) or not isinstance(inc_v, int) or int(inc_v) < 0:
+                    raise ValueError("invalid incomplete_surround_frames")
             ep_rows = _extract_parity_rows([rec])
             if ep_rows:
                 build_dual_radius_summary(
@@ -1241,8 +1277,18 @@ def summarize_official_benchmark_records(
 
     # Episode 级全子任务成功判定；崩溃或损坏的 episode 在分母中记为失败（0.0）
     ep_ok_records = [r for r in valid_records if r.get("status") == "ok"]
-    ep_sr_vals = [float(r.get("episode_all_subtasks_sr_1_0m", 0.0)) for r in ep_ok_records]
-    ep_sr_025_vals = [float(r.get("episode_all_subtasks_sr_0_25m", 0.0)) for r in ep_ok_records]
+    ep_sr_vals = [
+        float(r["episode_all_subtasks_sr_1_0m"])
+        if r.get("episode_all_subtasks_sr_1_0m") is not None
+        else 0.0
+        for r in ep_ok_records
+    ]
+    ep_sr_025_vals = [
+        float(r["episode_all_subtasks_sr_0_25m"])
+        if r.get("episode_all_subtasks_sr_0_25m") is not None
+        else 0.0
+        for r in ep_ok_records
+    ]
     n_ep_ok = len(ep_ok_records)
     n_ep_recorded = len(valid_records) + n_corrupt
 
@@ -2107,7 +2153,13 @@ def _run_official_benchmark_locked(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
         ):
             return False
-        for ep_num_k in ("sr", "first_stop_sr", "osr", "spl", "total_traveled_m", "wall_s"):
+        if (
+            "total_traveled_m" not in existing
+            or not _is_finite_num(existing["total_traveled_m"])
+            or float(existing["total_traveled_m"]) < 0.0
+        ):
+            return False
+        for ep_num_k in ("sr", "first_stop_sr", "osr", "spl", "wall_s"):
             if ep_num_k in existing and existing[ep_num_k] is not None and not _is_finite_num(existing[ep_num_k]):
                 return False
         if (

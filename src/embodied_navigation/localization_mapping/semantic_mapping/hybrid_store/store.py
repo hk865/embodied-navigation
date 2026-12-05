@@ -678,12 +678,11 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 rooms = sorted((door.room_a, door.room_b))
                 identity = json.dumps([rooms, anchors], separators=(",", ":"))
                 gateway = _to_anchor_local(np.asarray([door.gateway_xyz]), self.anchor_poses_world[anchor])[0]
-                door_anch_oids = tuple(
-                    dict.fromkeys([a for a in anchors if a in self.anchor_submaps or a in self.resolved_revisions] or [anchor])
-                )
+                door_sources = tuple(dict.fromkeys([*anchors, anchor]))
                 door_anch_revs = tuple(
-                    (str(oid), int(self.resolved_revisions.get(oid, self.pose_revision)))
-                    for oid in door_anch_oids
+                    (str(oid), int(self.resolved_revisions[oid]))
+                    for oid in door_sources
+                    if oid in self.resolved_revisions
                 )
                 edge = SkeletonEdge(
                     edge_id=f"door_{identity}", parent_id=rooms[0], child_id=rooms[1],
@@ -700,13 +699,11 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                     continue
                 start = _to_anchor_local(np.asarray([stair.start_xyz]), self.anchor_poses_world[first])[0]
                 end = _to_anchor_local(np.asarray([stair.end_xyz]), self.anchor_poses_world[last])[0]
-                stair_anch_oids = tuple(
-                    oid for oid in dict.fromkeys((*stair.keyframe_ids, first, last))
-                    if oid in self.anchor_submaps or oid in self.resolved_revisions
-                )
+                stair_sources = tuple(dict.fromkeys((*stair.keyframe_ids, first, last)))
                 stair_anch_revs = tuple(
-                    (str(oid), int(self.resolved_revisions.get(oid, self.pose_revision)))
-                    for oid in stair_anch_oids
+                    (str(oid), int(self.resolved_revisions[oid]))
+                    for oid in stair_sources
+                    if oid in self.resolved_revisions
                 )
                 edge = SkeletonEdge(
                     edge_id=f"stair_{stair.edge_id}", parent_id=stair.from_floor, child_id=stair.to_floor,

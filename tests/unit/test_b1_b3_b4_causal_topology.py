@@ -1186,10 +1186,10 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             self.assertIsNone(d3c.tree_retriever.graph._edge_at("topo_skel:stair_stair_reproj", None, None))
             self.assertIsNotNone(d3c.tree_retriever.graph._edge_at("topo_skel:stair_stair_reproj", max(t_stair_on, d3c._skeleton_history[0][0]), 0))
 
-            # 3d) 骨架边另一锚点观测 B（pub=80）在前缀 t=50 尚未观测时，skeleton_published_ns=50 / as_of_ns=50 必须拒收该边，t=80 后才生效
-            led_3d = CausalMemoryLedger()
-            led_3d.publish_submap_pose("sm_a", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
-            led_3d.record_observation(
+            # 3d) 骨架发布时刻 t=50 即使外层 as_of_ns=80/pose_revision=3，若锚观测在 t=80 才入账或绑定修订 A:3 在 t=80 才发布，均必须拒收
+            led_miss = CausalMemoryLedger()
+            led_miss.publish_submap_pose("sm_a", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
+            led_miss.record_observation(
                 ImmutableObservation(
                     observation_id="obs_a",
                     frame_id="habitat_rgbd:front",
@@ -1198,8 +1198,9 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     T_submap_obs=np.eye(4, dtype=np.float64),
                 )
             )
-            led_3d.publish_submap_pose("sm_b", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
-            led_3d.record_observation(
+            led_miss.publish_submap_pose("sm_b", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
+            led_miss.publish_submap_pose("sm_b", 3, np.eye(4, dtype=np.float64), published_ns=80, source="loop")
+            led_miss.record_observation(
                 ImmutableObservation(
                     observation_id="obs_b",
                     frame_id="habitat_rgbd:front",
@@ -1208,10 +1209,10 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     T_submap_obs=np.eye(4, dtype=np.float64),
                 )
             )
-            sc_3d = KeyframeSceneGraph(
+            sc_miss = KeyframeSceneGraph(
                 keyframe_poses={"obs_a": np.eye(4, dtype=np.float64), "obs_b": np.eye(4, dtype=np.float64)}
             )
-            sc_3d.stairs.append(
+            sc_miss.stairs.append(
                 StairEdge(
                     edge_id="miss_b",
                     from_floor="floor_0",
@@ -1221,36 +1222,36 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     end_xyz=(1.0, 0.0, 1.5),
                 )
             )
-            st_3d = HybridSceneStore(
+            st_miss = HybridSceneStore(
                 anchor_poses_world={"obs_a": np.eye(4, dtype=np.float64), "obs_b": np.eye(4, dtype=np.float64)},
                 anchor_submaps={"obs_a": "sm_a", "obs_b": "sm_b"},
-                pose_revision=0,
+                resolved_revisions={"obs_a": 0, "obs_b": 3},
+                pose_revision=3,
             )
-            st_3d.attach_scene_graph_skeleton(sc_3d)
+            st_miss.attach_scene_graph_skeleton(sc_miss)
             from embodied_navigation.localization_mapping.semantic_mapping.hybrid_store.types import (
                 SkeletonEdge,
                 skeleton_edge_version_sig,
             )
 
-            # 3d) 即使外层 as_of_ns=80/pose_revision=3，若锚观测在 t=80 才入账或绑定修订 A:3 在 t=80 才发布，skeleton_published_ns=50 必须拒收
-            ret_3d = TreeGraphRetriever()
-            ret_3d.sync_from_sources(
-                led_3d,
-                hybrid_store=st_3d,
+            ret_miss = TreeGraphRetriever()
+            ret_miss.sync_from_sources(
+                led_miss,
+                hybrid_store=st_miss,
                 skeleton_published_ns=50,
                 as_of_ns=80,
-                pose_revision=0,
+                pose_revision=3,
             )
-            self.assertNotIn("topo_skel:stair_miss_b", ret_3d.graph._edge_history)
-            self.assertNotIn("topo_skel:stair_miss_b", ret_3d.graph._edges)
-            ret_3d.sync_from_sources(
-                led_3d,
-                hybrid_store=st_3d,
+            self.assertNotIn("topo_skel:stair_miss_b", ret_miss.graph._edge_history)
+            self.assertNotIn("topo_skel:stair_miss_b", ret_miss.graph._edges)
+            ret_miss.sync_from_sources(
+                led_miss,
+                hybrid_store=st_miss,
                 skeleton_published_ns=80,
                 as_of_ns=80,
-                pose_revision=0,
+                pose_revision=3,
             )
-            self.assertIsNotNone(ret_3d.graph._edge_at("topo_skel:stair_miss_b", 80, 0))
+            self.assertIsNotNone(ret_miss.graph._edge_at("topo_skel:stair_miss_b", 80, 3))
 
             # 锚 A 在 t=10 建 rev=0、t=80 升 rev=3，绑定 A:3 的边以 skeleton_published_ns=50, as_of_ns=80, pose_revision=3 回放必拒收
             led_rev_bnd = CausalMemoryLedger()
@@ -1319,7 +1320,7 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             )
             self.assertIsNotNone(ret_rb.graph._edge_at("topo_skel:stair_a_rev3", 80, 3))
 
-            # 旧档缺少 anchor_revisions 时：存档 resolved_revisions 完整则可恢复回放，缺锚绑定则拒用于历史显式时钟回放
+            # 旧档同时缺 anchor_revisions 与 resolved_revisions 时加载置空，哪怕 (80, 3) 显式回放也不得复活
             arch_dir = root / "legacy_arch"
             st_rb.save(arch_dir)
             man_path = arch_dir / "hybrid_store.json"
@@ -1328,10 +1329,11 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             man_path.write_text(json.dumps(man_doc), encoding="utf-8")
             st_rec = HybridSceneStore.load(arch_dir)
             self.assertEqual(st_rec.skeleton_edges[0].anchor_revisions, (("obs_r", 3),))
-            man_doc["resolved_revisions"] = {}
+            man_doc.pop("resolved_revisions", None)
             man_path.write_text(json.dumps(man_doc), encoding="utf-8")
             st_unrec = HybridSceneStore.load(arch_dir)
             self.assertEqual(st_unrec.skeleton_edges[0].anchor_revisions, ())
+            self.assertEqual(st_unrec.resolved_revisions, {})
             ret_unrec = TreeGraphRetriever()
             ret_unrec.sync_from_sources(
                 led_rev_bnd,
@@ -1342,11 +1344,11 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
             )
             self.assertNotIn("topo_skel:stair_a_rev3", ret_unrec.graph._edge_history)
 
-            # 3e) 无关子图 C 在 (t=80, rev=3) 挂接独立骨架边 stair_c 后，按 t=50 删边回放 stair_ab：
-            #     stair_ab 必须在 (50, 2) 撤销（绝不被 C 的 rev=3 抬高），同时 stair_c@(80, 3) 必须完整保留
-            led_3e = CausalMemoryLedger()
-            led_3e.publish_submap_pose("sm_ab", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
-            led_3e.record_observation(
+            # 3e) AB-v1@(45,2) -> (80,3) 同 ID 换版发 AB-v2 且独立 C@(80,3) -> 再回放 (50,2) 空快照：
+            #     AB@45 可见 v1、AB@50 必须不可见、AB@80 保留 v2、C@80 保留独立边
+            led_iso = CausalMemoryLedger()
+            led_iso.publish_submap_pose("sm_ab", 0, np.eye(4, dtype=np.float64), published_ns=10, source="init")
+            led_iso.record_observation(
                 ImmutableObservation(
                     observation_id="obs_ab",
                     frame_id="habitat_rgbd:front",
@@ -1355,9 +1357,10 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     T_submap_obs=np.eye(4, dtype=np.float64),
                 )
             )
-            led_3e.publish_submap_pose("sm_ab", 2, np.eye(4, dtype=np.float64), published_ns=40, source="loop")
-            led_3e.publish_submap_pose("sm_c", 3, np.eye(4, dtype=np.float64), published_ns=80, source="future_loop")
-            led_3e.record_observation(
+            led_iso.publish_submap_pose("sm_ab", 2, np.eye(4, dtype=np.float64), published_ns=40, source="loop")
+            led_iso.publish_submap_pose("sm_ab", 3, np.eye(4, dtype=np.float64), published_ns=80, source="loop_v2")
+            led_iso.publish_submap_pose("sm_c", 3, np.eye(4, dtype=np.float64), published_ns=80, source="future_loop")
+            led_iso.record_observation(
                 ImmutableObservation(
                     observation_id="obs_c",
                     frame_id="habitat_rgbd:front",
@@ -1366,10 +1369,39 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     T_submap_obs=np.eye(4, dtype=np.float64),
                 )
             )
-            sc_3e_on = KeyframeSceneGraph(
+            sc_iso_v1 = KeyframeSceneGraph(keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64)})
+            sc_iso_v1.stairs.append(
+                StairEdge(
+                    edge_id="ab",
+                    from_floor="floor_0",
+                    to_floor="floor_1",
+                    keyframe_ids=("obs_ab",),
+                    start_xyz=(0.0, 0.0, 0.0),
+                    end_xyz=(1.0, 0.0, 1.0),
+                )
+            )
+            st_iso_v1 = HybridSceneStore(
+                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
+                anchor_submaps={"obs_ab": "sm_ab"},
+                resolved_revisions={"obs_ab": 2},
+                pose_revision=2,
+            )
+            st_iso_v1.attach_scene_graph_skeleton(sc_iso_v1)
+            ret_iso = TreeGraphRetriever()
+            ret_iso.sync_from_sources(
+                led_iso,
+                hybrid_store=st_iso_v1,
+                skeleton_published_ns=45,
+                as_of_ns=80,
+                pose_revision=3,
+            )
+            self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_ab", 45, 2))
+            self.assertIsNotNone(ret_iso.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_0", 45, 2))
+
+            sc_iso_v2 = KeyframeSceneGraph(
                 keyframe_poses={"obs_ab": np.eye(4, dtype=np.float64), "obs_c": np.eye(4, dtype=np.float64)}
             )
-            sc_3e_on.stairs.extend(
+            sc_iso_v2.stairs.extend(
                 [
                     StairEdge(
                         edge_id="ab",
@@ -1377,7 +1409,7 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                         to_floor="floor_1",
                         keyframe_ids=("obs_ab",),
                         start_xyz=(0.0, 0.0, 0.0),
-                        end_xyz=(1.0, 0.0, 1.0),
+                        end_xyz=(2.0, 0.0, 1.5),
                     ),
                     StairEdge(
                         edge_id="c",
@@ -1389,75 +1421,46 @@ class TestB1B3B4CausalTopology(unittest.TestCase):
                     ),
                 ]
             )
-            st_3e_on = HybridSceneStore(
+            st_iso_v2 = HybridSceneStore(
                 anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64), "obs_c": np.eye(4, dtype=np.float64)},
                 anchor_submaps={"obs_ab": "sm_ab", "obs_c": "sm_c"},
-                resolved_revisions={"obs_ab": 2, "obs_c": 3},
+                resolved_revisions={"obs_ab": 3, "obs_c": 3},
                 pose_revision=3,
             )
-            st_3e_on.attach_scene_graph_skeleton(sc_3e_on)
-            ret_3e = TreeGraphRetriever()
-            ret_3e.sync_from_sources(
-                led_3e,
-                hybrid_store=st_3e_on,
-                skeleton_published_ns=45,
-                as_of_ns=80,
-                pose_revision=3,
-            )
-            self.assertIsNotNone(ret_3e.graph._edge_at("topo_skel:stair_ab", 45, 2))
-            ret_3e.sync_from_sources(
-                led_3e,
-                hybrid_store=st_3e_on,
+            st_iso_v2.attach_scene_graph_skeleton(sc_iso_v2)
+            ret_iso.sync_from_sources(
+                led_iso,
+                hybrid_store=st_iso_v2,
                 skeleton_published_ns=80,
                 as_of_ns=80,
                 pose_revision=3,
             )
-            self.assertIsNotNone(ret_3e.graph._edge_at("topo_skel:stair_c", 80, 3))
+            self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_ab", 80, 3))
+            self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_c", 80, 3))
 
-            # 情形 A：t=50 快照中仍包含未来 stair_c 且仅删除 stair_ab（skeleton_pose_revision=None）
-            sc_3e_only_c = KeyframeSceneGraph(keyframe_poses={"obs_c": np.eye(4, dtype=np.float64)})
-            sc_3e_only_c.stairs.append(
-                StairEdge(
-                    edge_id="c",
-                    from_floor="floor_1",
-                    to_floor="floor_2",
-                    keyframe_ids=("obs_c",),
-                    start_xyz=(2.0, 0.0, 1.0),
-                    end_xyz=(3.0, 0.0, 2.0),
-                )
-            )
-            st_3e_off = HybridSceneStore(
-                anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64), "obs_c": np.eye(4, dtype=np.float64)},
-                anchor_submaps={"obs_ab": "sm_ab", "obs_c": "sm_c"},
-                resolved_revisions={"obs_ab": 2, "obs_c": 3},
-                pose_revision=3,
-            )
-            st_3e_off.attach_scene_graph_skeleton(sc_3e_only_c)
-            ret_3e.sync_from_sources(
-                led_3e,
-                hybrid_store=st_3e_off,
-                skeleton_published_ns=50,
-                as_of_ns=80,
-                pose_revision=3,
-            )
-            self.assertIsNone(ret_3e.graph._edge_at("topo_skel:stair_ab", 50, 2))
-            self.assertIsNotNone(ret_3e.graph._edge_at("topo_skel:stair_c", 80, 3))
-
-            # 情形 B：t=50 空快照（未包含未来 t=80 独立边 stair_c）同样必须保留 t=80 独立边事件
-            st_3e_empty_50 = HybridSceneStore(
+            # 后补 t=50 空快照（删除了 AB-v1），必须只对 AB-v1 在 (50,2) 写撤销，并完整保留 AB-v2@(80,3) 与独立 C@(80,3)
+            st_empty_prefix = HybridSceneStore(
                 anchor_poses_world={"obs_ab": np.eye(4, dtype=np.float64)},
                 anchor_submaps={"obs_ab": "sm_ab"},
                 resolved_revisions={"obs_ab": 2},
                 pose_revision=2,
             )
-            ret_3e.sync_from_sources(
-                led_3e,
-                hybrid_store=st_3e_empty_50,
+            ret_iso.sync_from_sources(
+                led_iso,
+                hybrid_store=st_empty_prefix,
                 skeleton_published_ns=50,
                 as_of_ns=80,
                 pose_revision=3,
             )
-            self.assertIsNotNone(ret_3e.graph._edge_at("topo_skel:stair_c", 80, 3))
+            self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_ab", 45, 2))
+            self.assertIsNone(ret_iso.graph._edge_at("topo_skel:stair_ab", 50, 2))
+            self.assertIsNone(ret_iso.graph._edge_at("gateway:stair_ab:obs_ab:floor:floor_0", 50, 2))
+            e_ab_v2 = ret_iso.graph._edge_at("topo_skel:stair_ab", 80, 3)
+            self.assertIsNotNone(e_ab_v2)
+            assert e_ab_v2 is not None
+            self.assertEqual(int(e_ab_v2.learned_ns), 80)
+            self.assertEqual(int(e_ab_v2.pose_revision), 3)
+            self.assertIsNotNone(ret_iso.graph._edge_at("topo_skel:stair_c", 80, 3))
 
 
 if __name__ == "__main__":

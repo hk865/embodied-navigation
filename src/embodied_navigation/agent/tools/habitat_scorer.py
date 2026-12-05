@@ -221,8 +221,13 @@ def validate_official_subtask_spec_consistency(
     valid_gt_raw = row["valid_gt"]
     if expected_valid_gt is not None and valid_gt_raw is not bool(expected_valid_gt):
         return f"valid_gt_mismatch:{valid_gt_raw}!={bool(expected_valid_gt)}"
-    if allow_crashed_fallback:
-        return None
+
+    # 仅对精简崩溃占位行豁免缺失字段，完整行（即便顶层 status 标为 crashed）及占位行已提供的规格仍全量严校
+    is_minimal_crashed_placeholder = bool(
+        allow_crashed_fallback
+        and not any(k in row for k in ("stop_called", "sr", "official_parity", "headline_metrics", "traveled_m"))
+    )
+    eff_req = False if is_minimal_crashed_placeholder else require_spec_keys
 
     for opt_k, spec_num in (
         ("official_geodesic_m", expected_official_geodesic_m),
@@ -230,8 +235,10 @@ def validate_official_subtask_spec_consistency(
     ):
         if spec_num is _UNSET_SPEC:
             continue
+        if is_minimal_crashed_placeholder and opt_k not in row:
+            continue
         if spec_num is None:
-            if (require_spec_keys and opt_k not in row) or row.get(opt_k) is not None:
+            if (eff_req and opt_k not in row) or row.get(opt_k) is not None:
                 return f"spec_mismatch:{opt_k}"
         else:
             raw_val = row.get(opt_k)
@@ -245,14 +252,17 @@ def validate_official_subtask_spec_consistency(
                 return f"spec_mismatch:{opt_k}"
 
     if expected_goal_type is not _UNSET_SPEC and expected_goal_type is not None:
-        if require_spec_keys:
+        if eff_req:
             if "goal_type" not in row or not isinstance(row["goal_type"], str) or row["goal_type"] != expected_goal_type:
                 return "spec_mismatch:goal_type"
         elif "goal_type" in row and row["goal_type"] != expected_goal_type:
             return "spec_mismatch:goal_type"
 
-    if expected_closest_goal_object_id is not _UNSET_SPEC and expected_closest_goal_object_id is not None:
-        if require_spec_keys:
+    if expected_closest_goal_object_id is not _UNSET_SPEC:
+        if expected_closest_goal_object_id is None:
+            if (eff_req and "closest_goal_object_id" not in row) or row.get("closest_goal_object_id") is not None:
+                return "spec_mismatch:closest_goal_object_id"
+        elif eff_req:
             if "closest_goal_object_id" not in row or row["closest_goal_object_id"] != expected_closest_goal_object_id:
                 return "spec_mismatch:closest_goal_object_id"
         elif "closest_goal_object_id" in row and row["closest_goal_object_id"] != expected_closest_goal_object_id:
@@ -271,7 +281,22 @@ def validate_official_subtask_spec_consistency(
                 return f"invalid_skipped_reason_for_invalid_gt:{skipped}"
         if row.get("stop_called") is True:
             return f"stop_called_with_skipped_reason:{skipped}"
-    elif not valid_gt_raw:
+        if "steps_used" in row and row["steps_used"] is not None:
+            su = row["steps_used"]
+            if isinstance(su, bool) or not isinstance(su, int) or int(su) != 0:
+                return f"nonzero_steps_on_skipped:{su!r}"
+        if "traveled_m" in row and row["traveled_m"] is not None:
+            try:
+                tm = row["traveled_m"]
+                if isinstance(tm, bool) or float(tm) != 0.0:
+                    return f"nonzero_travel_on_skipped:{tm!r}"
+            except (TypeError, ValueError, OverflowError):
+                return "invalid_travel_on_skipped"
+        if "first_stop_attempted" in row and row["first_stop_attempted"] is not False:
+            return "first_stop_attempted_on_skipped"
+        if "first_stop_status" in row and row["first_stop_status"] != "not_attempted":
+            return "invalid_first_stop_status_on_skipped"
+    elif not valid_gt_raw and not is_minimal_crashed_placeholder:
         return "missing_skipped_reason_for_invalid_gt"
 
     if not valid_gt_raw or skipped:
@@ -798,7 +823,8 @@ def replay_run_directory(
             rep = json.loads(rp.read_text(encoding="utf-8"))
             if not isinstance(rep, dict) or not isinstance(rep.get("subtasks"), list):
                 raise ValueError("expected report object with subtask list")
-            is_official_rep = bool(
+            is_raw_runner_report = rp.name == "habitat_eval_report.json"
+            is_official_rep = (not is_raw_runner_report) and bool(
                 "run_config" in rep
                 or "executor_mode" in rep
                 or (
@@ -843,7 +869,11 @@ def replay_run_directory(
                 rep,
                 run_config=(run_cfg if isinstance(run_cfg, Mapping) else None),
                 arm_signature=(arm_sig if isinstance(arm_sig, Mapping) else None),
-                record_format=("persisted_receipt" if is_official_rep else "auto"),
+                record_format=(
+                    "runner_summary"
+                    if is_raw_runner_report
+                    else ("persisted_receipt" if is_official_rep else "auto")
+                ),
             ) or ""
             if parity_err:
                 scene_status = "crashed"
@@ -860,6 +890,12 @@ def replay_run_directory(
                 sc_top = rep["subtasks_count"]
                 if isinstance(sc_top, bool) or not isinstance(sc_top, int) or int(sc_top) != len(rep["subtasks"]):
                     raise ValueError("invalid subtasks_count in episode report")
+            if is_official_rep and scene_status.lower() == "ok":
+                if "total_traveled_m" not in rep or isinstance(rep["total_traveled_m"], bool) or not isinstance(rep["total_traveled_m"], (int, float)):
+                    raise ValueError("missing or invalid total_traveled_m in official episode report")
+                ttm_f = float(rep["total_traveled_m"])
+                if not math.isfinite(ttm_f) or ttm_f < 0.0:
+                    raise ValueError("invalid total_traveled_m in official episode report")
             for ep_sr_k in (
                 "episode_all_subtasks_sr_0_25m",
                 "episode_all_subtasks_sr_1_0m",
@@ -884,20 +920,26 @@ def replay_run_directory(
                     spec_err = validate_official_subtask_spec_consistency(
                         sub,
                         expected_valid_gt=bool(plan_row["expected_valid_gt"]),
-                        expected_goal_type=plan_row.get("goal_type"),
-                        expected_official_geodesic_m=plan_row.get("official_geodesic_m"),
-                        expected_official_euclidean_m=plan_row.get("official_euclidean_m"),
-                        expected_closest_goal_object_id=plan_row.get("closest_goal_object_id"),
-                        require_spec_keys=not is_crashed_scene,
+                        expected_goal_type=plan_row["goal_type"] if "goal_type" in plan_row else _UNSET_SPEC,
+                        expected_official_geodesic_m=(
+                            plan_row["official_geodesic_m"] if "official_geodesic_m" in plan_row else _UNSET_SPEC
+                        ),
+                        expected_official_euclidean_m=(
+                            plan_row["official_euclidean_m"] if "official_euclidean_m" in plan_row else _UNSET_SPEC
+                        ),
+                        expected_closest_goal_object_id=(
+                            plan_row["closest_goal_object_id"] if "closest_goal_object_id" in plan_row else _UNSET_SPEC
+                        ),
+                        require_spec_keys=True,
                         allow_crashed_fallback=is_crashed_scene,
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)
-                elif is_official_rep and not is_crashed_scene:
+                elif is_official_rep:
                     spec_err = validate_official_subtask_spec_consistency(
                         sub,
                         require_spec_keys=False,
-                        allow_crashed_fallback=False,
+                        allow_crashed_fallback=is_crashed_scene,
                     )
                     if spec_err is not None:
                         raise ValueError(spec_err)

@@ -441,7 +441,7 @@ class _HybridStoreRaycastIOMixin:
             support_surfaces=surfaces,
             skeleton_edges=edges,
             anchor_poses_world=poses,
-            resolved_revisions=manifest.get("resolved_revisions"),
+            resolved_revisions=resolved_rev_map,
             anchor_submaps=manifest.get("anchor_submaps", {
                 e.anchor_observation_id: e.submap_id for e in [*planes, *objs, *residuals]}),
             pose_revision=int(manifest.get("pose_revision", 0)),

@@ -2952,14 +2952,23 @@ class HabitatWorldDaemon:
                         and str(r.get("_label_norm") or "") == best_lbl_norm
                         and int(r["learned_ns"]) == int(best_row["learned_ns"])
                     }
+                    same_lbl_ns_unverified_discs = [
+                        r
+                        for r in rows
+                        if "_discovery_id" in r
+                        and not str(r.get("_verified_instance_id") or "")
+                        and str(r.get("_label_norm") or "") == best_lbl_norm
+                        and int(r["learned_ns"]) == int(best_row["learned_ns"])
+                    ]
 
                     def _is_confirmed_same_obj(disc_row: Mapping[str, Any]) -> bool:
                         v_id = str(disc_row.get("_verified_instance_id") or "")
                         if v_id:
                             return v_id == best_inst_id
-                        # 仅当无显式冲突归属且与唯一同标签实例共享同一写入时序 learned_ns 时才确认同源，其余异标签/异时发现保留独立条目
+                        # 依赖时序回退时必须实例与同帧未绑定发现两侧均唯一，否则归属不明保留独立条目
                         return (
                             len(same_lbl_ns_insts) == 1
+                            and len(same_lbl_ns_unverified_discs) == 1
                             and str(disc_row.get("_label_norm") or "") == best_lbl_norm
                             and int(disc_row["learned_ns"]) == int(best_row["learned_ns"])
                         )
