@@ -120,6 +120,21 @@ def compute_geodesic_dist(sim: Any, start_hab: Sequence[float], end_hab: Sequenc
     return float("inf")
 
 
+def record_accepted_viewpoint_stop(
+    state: dict[str, Any], geodesic_m: float, stop_radius_m: float, *, is_first: bool,
+) -> None:
+    """按该子任务的合法视点半径登记已执行的 STOP。"""
+    from ..habitat_official_episodes import is_official_viewpoint_reached
+
+    if is_official_viewpoint_reached(geodesic_m, stop_radius_m):
+        state["stop_verified_gt"] = True
+        state["oracle_reached"] = True
+        if is_first:
+            state["first_stop_success"] = True
+    else:
+        state["false_stops"] += 1
+
+
 def eval_gt_proximity(
     sim: Any,
     robot_hab: Sequence[float],

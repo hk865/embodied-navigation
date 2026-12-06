@@ -122,6 +122,45 @@ def _is_contiguous_token_subsequence(short: Sequence[str], long: Sequence[str]) 
     return False
 
 
+_RETRIEVAL_STOPWORDS = frozenset(
+    'a an the find locate look search for go navigate to of in on at near next '
+    'with by from please me that is it which and'.split()
+)
+
+_RETRIEVAL_ALIASES = {
+    'water heater': 'boiler',
+    'sofa': 'couch',
+    'pillow': 'cushion',
+    'carpet': 'rug',
+    'television': 'tv',
+    'refrigerator': 'fridge',
+    'bedside table': 'nightstand',
+    'armchair': 'chair',
+    'trash can': 'bin',
+    'garbage can': 'bin',
+    'garbage': 'bin',
+    'basin': 'sink',
+}
+
+
+def _retrieval_tokens(text: str | None) -> list[str]:
+    words = _tokenize_list(text)
+    result: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if index < len(words):
+            phrase = f'{word} {words[index]}'
+            if phrase in _RETRIEVAL_ALIASES:
+                result.append(_RETRIEVAL_ALIASES[phrase])
+                index += 1
+                continue
+        if word not in _RETRIEVAL_STOPWORDS:
+            result.append(_RETRIEVAL_ALIASES.get(word, word))
+    return result
+
+
 def _label_match_score(query: str | None, candidate_label: str) -> float:
     """Return semantic match specificity (>0 if matched, 0.0 if unrelated).
 
@@ -130,8 +169,8 @@ def _label_match_score(query: str | None, candidate_label: str) -> float:
     """
     if not query:
         return 1.0
-    q_list = _tokenize_list(query)
-    c_list = _tokenize_list(candidate_label)
+    q_list = _retrieval_tokens(query)
+    c_list = _retrieval_tokens(candidate_label)
     if not q_list or not c_list:
         return 0.0
     if q_list == c_list:
@@ -146,8 +185,6 @@ def _label_match_score(query: str | None, candidate_label: str) -> float:
     if overlap == 0:
         return 0.0
     recall = overlap / len(q_toks)
-    if len(q_toks) >= 2 and recall < 0.5:
-        return 0.0
     jaccard = overlap / len(q_toks | c_toks)
     return 20.0 * recall + 10.0 * jaccard
 

@@ -118,6 +118,7 @@ class OfficialGoalObject:
     image_goal_pos_hab: tuple[float, float, float] | None = None
     image_goal_rot_xyzw: tuple[float, float, float, float] | None = None
     image_goal_hfov_deg: float | None = None
+    surface_points_mem: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -266,6 +267,7 @@ def _normalize_goal_entry(raw_goal: Mapping[str, Any], default_category: str) ->
         view_points_hab=vps_hab,
         lang_desc=str(raw_goal.get("lang_desc") or raw_goal.get("description") or "").strip(),
         image_id=str(raw_goal.get("image_id") or "").strip(),
+        surface_points_mem=_goal_surface_points_mem(raw_goal),
     )
 
 
@@ -459,7 +461,7 @@ def _parse_goat_subtasks(
             else:
                 target_cat = raw_cat_key
 
-            cat_pool = _lookup_goals_for_category(
+            category_pool_raw = cat_pool = _lookup_goals_for_category(
                 goals_by_category, scene_id=scene_id, category=target_cat
             )
             if not cat_pool and inline_ep_goals:
@@ -508,7 +510,7 @@ def _parse_goat_subtasks(
                 task_goals_raw = _coerce_goal_collection(item.get("goals"))
             elif item.get("position") is not None or item.get("view_points") is not None:
                 task_goals_raw = [item]
-            cat_pool = _lookup_goals_for_category(
+            category_pool_raw = cat_pool = _lookup_goals_for_category(
                 goals_by_category, scene_id=scene_id, category=target_cat
             )
             if not cat_pool and inline_ep_goals:
@@ -519,11 +521,10 @@ def _parse_goat_subtasks(
                     == target_cat.lower()
                 ]
         else:
-            cat_pool = []
+            category_pool_raw = cat_pool = []
 
-        category_pool_raw = cat_pool or task_goals_raw
-        if goat_object_category_pool and goal_type == "object":
-            task_goals_raw = cat_pool or task_goals_raw
+        if goat_object_category_pool and goal_type == "object" and category_pool_raw:
+            task_goals_raw = category_pool_raw
             target_obj_id = ""
         if not task_goals_raw:
             if target_obj_id:
@@ -541,7 +542,7 @@ def _parse_goat_subtasks(
 
         norm_goals = tuple(_normalize_goal_entry(g, target_cat) for g in task_goals_raw)
         category_pool = None
-        if goal_type == "object":
+        if goal_type == "object" and category_pool_raw:
             category_pool = norm_goals if task_goals_raw is category_pool_raw else tuple(
                 _normalize_goal_entry(g, target_cat) for g in category_pool_raw
             )
@@ -552,6 +553,8 @@ def _parse_goat_subtasks(
         ig_rot: tuple[float, float, float, float] | None = None
         ig_hfov: float | None = None
         input_error = _goal_input_error(norm_goals)
+        if goat_object_category_pool and goal_type == "object" and category_pool is None:
+            input_error = "missing_full_object_category_pool"
         if goal_type == "image":
             image_goals = task_goals_raw[0].get("image_goals") if len(task_goals_raw) == 1 else None
             try:
@@ -736,6 +739,50 @@ def resolve_scene_path(
     return str(scene_id)
 
 
+def _goal_surface_points_mem(raw: Mapping[str, Any]) -> tuple[tuple[float, float, float], ...]:
+    def xyz(value: Any) -> tuple[float, float, float] | None:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            return None
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in value):
+            return None
+        return float(value[0]), float(value[1]), float(value[2])
+
+    def to_mem(point: tuple[float, float, float]) -> tuple[float, float, float]:
+        x, y, z = hab_to_mem(point)
+        return float(x), float(y), float(z)
+
+    samples = raw.get("surface_points")
+    if isinstance(samples, (list, tuple)):
+        points = tuple(to_mem(p) for entry in samples if (p := xyz(entry)) is not None)
+        if points:
+            return points
+    for key in ("aabb", "object_bbox", "bounding_box", "bbox"):
+        box = raw.get(key)
+        if isinstance(box, Mapping):
+            if any(k in box for k in ("rotation", "orientation", "axes")):
+                continue
+            lo, hi = xyz(box.get("min")), xyz(box.get("max"))
+            if lo is None or hi is None:
+                center = xyz(box.get("center"))
+                size = xyz(box.get("sizes", box.get("size", box.get("dimensions"))))
+                if center is None or size is None:
+                    continue
+                lo = tuple(c - s / 2 for c, s in zip(center, size))
+                hi = tuple(c + s / 2 for c, s in zip(center, size))
+        elif isinstance(box, (list, tuple)) and len(box) == 2:
+            lo, hi = xyz(box[0]), xyz(box[1])
+        else:
+            continue
+        if lo is None or hi is None or any(a > b for a, b in zip(lo, hi)):
+            continue
+        x, y, z = ((a + b) / 2 for a, b in zip(lo, hi))
+        faces = ((lo[0], y, z), (hi[0], y, z), (x, lo[1], z),
+                 (x, hi[1], z), (x, y, lo[2]), (x, y, hi[2]))
+        corners = ((a, b, c) for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2]))
+        return tuple(dict.fromkeys(to_mem(p) for p in (*faces, *corners)))
+    return ()
+
+
 def official_subtask_to_private_gt(
     subtasks: Sequence[OfficialSubtaskGoal],
 ) -> dict[str, list[HabitatObjectGT]]:
@@ -754,7 +801,7 @@ def official_subtask_to_private_gt(
                     center_hab=g.position_hab,
                     center_mem=c_mem,
                     viewpoints_hab=g.view_points_hab,
-                    surface_points_mem=(),
+                    surface_points_mem=g.surface_points_mem,
                 )
             )
         out[st.subtask_id] = objs
@@ -809,7 +856,15 @@ def _episode_artifact_path(output_root: Path, ep: OfficialEpisodeSpec) -> Path:
 
 def _episode_sha256(ep: OfficialEpisodeSpec) -> str:
     """计算单个归一化 ``OfficialEpisodeSpec`` 的确定性 SHA-256 内容指纹。"""
-    ep_bytes = json.dumps(asdict(ep), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload = asdict(ep)
+    for st in payload.get("subtasks") or ():
+        if not isinstance(st, dict):
+            continue
+        for key in ("goals", "category_goal_pool"):
+            for goal in st.get(key) or ():
+                if isinstance(goal, dict) and not goal.get("surface_points_mem"):
+                    goal.pop("surface_points_mem", None)
+    ep_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(ep_bytes).hexdigest()
 
 
@@ -1534,7 +1589,7 @@ def _expand_goat_object_category_pool(
             if st.goal_type == "object" and st.category_goal_pool is not None:
                 pool = st.category_goal_pool
                 st = replace(st, goals=pool, input_error=_goal_input_error(pool), closest_goal_object_id=None)
-            elif st.goal_type == "object" and not ep.goat_object_category_pool and st.closest_goal_object_id:
+            elif st.goal_type == "object":
                 st = replace(st, input_error="missing_full_object_category_pool")
             subtasks.append(st)
         expanded.append(replace(ep, subtasks=tuple(subtasks), goat_object_category_pool=True))
@@ -1615,6 +1670,22 @@ def run_official_benchmark(
         mrows = mdata.get("episodes") if isinstance(mdata, Mapping) else None
         if not isinstance(mrows, list):
             raise ValueError(f"Invalid episodes_manifest format: {mpath}")
+        for key in ("official_profile_name", "parity_profile_name", "parity_profile"):
+            if key not in mdata:
+                continue
+            frozen_name = mdata[key]
+            if key == "parity_profile":
+                if not isinstance(frozen_name, Mapping):
+                    raise ValueError(f"Invalid frozen parity profile in {mpath}: expected an object at {key}")
+                frozen_name = frozen_name.get("name")
+            if not isinstance(frozen_name, str) or not frozen_name.strip():
+                raise ValueError(f"Invalid frozen parity profile in {mpath}: {key} has no valid name")
+            frozen_name = frozen_name.strip()
+            if parity_profile is not None and parity_profile != frozen_name:
+                raise ValueError(
+                    f"Parity profile {parity_profile!r} conflicts with frozen profile {frozen_name!r} in {mpath}"
+                )
+            parity_profile = frozen_name
         if len(episodes) != len(mrows):
             raise ValueError(
                 f"episodes length ({len(episodes)}) does not match episodes_manifest ({len(mrows)})"

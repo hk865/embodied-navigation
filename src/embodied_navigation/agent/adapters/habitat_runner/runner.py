@@ -422,7 +422,16 @@ class HabitatAgentRunner:
                             preserve_ingest_telemetry=True,
                         )
 
-                daemon.set_active_target(subtask.target_category)
+                category = subtask.target_category.strip()
+                description = (getattr(subtask, 'description', None) or '').strip()
+                instruction = (getattr(subtask, 'instruction', None) or '').strip()
+                target_description = next((
+                    text for text in (description, instruction)
+                    if text and text.rstrip('.!?').strip().casefold() != category.casefold()
+                ), None)
+                if target_description is None and getattr(subtask, 'goal_modality', None) == 'description':
+                    target_description = description or instruction or category
+                daemon.set_active_target(category, target_description=target_description)
                 gt_list = (
                     private_gt[subtask.subtask_id]
                     if subtask.subtask_id in private_gt
@@ -599,11 +608,13 @@ class HabitatAgentRunner:
                         image_jpeg_quality=self.image_jpeg_quality,
                     )
 
+                from .sim_helpers import record_accepted_viewpoint_stop
+
                 def _on_stop_attempt(ver: FinishCheckResult) -> None:
                     is_first = not active_state["first_stop_attempted"]
                     active_state["first_stop_attempted"] = True
                     _, _, r_hab = daemon.agent_pose()
-                    euc_now, geo_now, reached_now, _, fs_flags = proximity(
+                    euc_now, geo_now, _, _, fs_flags = proximity(
                         sim, r_hab, gt_list, subtask.stop_radius_m
                     )
                     if is_first:
@@ -616,13 +627,9 @@ class HabitatAgentRunner:
                             for k in fs_flags
                         }
                     if ver.allowed:
-                        if reached_now:
-                            active_state["stop_verified_gt"] = True
-                            active_state["oracle_reached"] = True
-                            if is_first:
-                                active_state["first_stop_success"] = True
-                        else:
-                            active_state["false_stops"] += 1
+                        record_accepted_viewpoint_stop(
+                            active_state, geo_now, subtask.stop_radius_m, is_first=is_first,
+                        )
 
                 _max_surface_by_profile = {"stretch_viewpoint": 0.60, "strict_viewpoint": 0.92}
                 _min_clearance_by_profile = {"stretch_viewpoint": 0.25}

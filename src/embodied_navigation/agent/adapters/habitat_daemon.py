@@ -271,10 +271,14 @@ class HabitatWorldDaemon:
         self.action_epoch += 1
         self._clear_disambiguation()
 
-    def set_active_target(self, target: str) -> None:
+    active_target_description: str | None = None
+
+    def set_active_target(self, target: str, *, target_description: str | None = None) -> None:
         target = target.strip().casefold()
-        if target != self._active_target:
+        description = (target_description or '').strip() or None
+        if (target, description) != (self._active_target, self.active_target_description):
             self._active_target = target
+            self.active_target_description = description
             self._clear_disambiguation()
 
     def reset_world(
@@ -1320,13 +1324,15 @@ class HabitatWorldDaemon:
         return _project
 
     def _tree_graph_goal_candidates(
-        self, target_label: str, robot_mem: Sequence[float]
+        self, target_label: str, robot_mem: Sequence[float], target_description: str | None = None
     ) -> list[dict[str, Any]]:
-        """把 B3+B4 树图检索命中投影为与 legacy memory_goal_candidates 同构的 M* 候选。"""
+        """把树图的物体命中投影为航点。类别仍用于核对已反驳的观测。"""
+        embedding_text = (target_description or '').strip() or target_label
         res = self.query_world_memory(
             target_label,
+            target_description=target_description,
             robot_xyz=robot_mem,
-            query_embedding=self._target_text_embedding(target_label),
+            query_embedding=self._target_text_embedding(embedding_text),
             top_k_objects=5,
             top_k_keyframes=3,
             max_l3_images=0,
@@ -1334,7 +1340,6 @@ class HabitatWorldDaemon:
         self.total_tree_candidate_queries += 1
         pos = np.asarray(robot_mem, dtype=np.float64).reshape(3)
         standoff_m = min(1.0, self.stop_radius_m * 0.5)
-        # 精停 profile：先按真实标签筛掉检索噪声，再投影到实测最近可通行足印。
         approach_xy = self._precise_approach_xy()
         precise = approach_xy is not None
         max_candidates = 3
@@ -1342,8 +1347,10 @@ class HabitatWorldDaemon:
         for row in res.get("top_objects", ()):
             if len(out) >= max_candidates:
                 break
+            if row.get("semantic_matched", True) is not True:
+                continue
             oid = str(row.get("object_id") or "").strip()
-            if not oid or (precise and oid.startswith("kf:")):
+            if not oid or oid.startswith("kf:"):
                 continue
             node = self.memory.graph.objects.get(oid)
             meta = self.memory._object_meta.get(oid)
@@ -1358,9 +1365,20 @@ class HabitatWorldDaemon:
             if world_xyz is None or len(world_xyz) < 3:
                 continue
             label = str(node.label if node is not None else row.get("label") or "").strip()
-            # 与扁平检索共用同一类别相容规则；缺失标签不得用查询词填补。
-            if precise and (not label or label_match_score(target_label, label) <= 0.0):
-                continue
+            if precise:
+                has_label_hit = bool(label) and label_match_score(target_label, label) > 0.0
+                desc_text = str(
+                    meta.description if meta is not None else row.get("description") or ""
+                ).strip()
+                has_desc_hit = bool(target_description) and (
+                    label_match_score(target_description, f"{label} {desc_text}".strip()) > 0.0
+                )
+                has_retriever_sem = row.get("semantic_matched") is True and (
+                    float(row.get("visual_score", 0.0) or 0.0) >= 0.05
+                    or float(row.get("description_score", 0.0) or 0.0) >= 0.05
+                )
+                if not (has_label_hit or has_desc_hit or has_retriever_sem):
+                    continue
             projection = project_object_xy(
                 world_xyz, pos, standoff_m=standoff_m, approach_xy=approach_xy
             )
@@ -1374,9 +1392,7 @@ class HabitatWorldDaemon:
                 {
                     "kind": "memory_target",
                     "object_id": oid,
-                    "label": (
-                        node.label if node is not None else str(row.get("label") or target_label)
-                    ),
+                    "label": label,
                     "description": str(meta.description if meta is not None else "")[:80],
                     "spatial_context": str(meta.spatial_context if meta is not None else "")[:60],
                     "observation_count": int(meta.observation_count if meta is not None else 1),
@@ -1395,7 +1411,6 @@ class HabitatWorldDaemon:
                     "turn_safe": None,
                 }
             )
-        # 精停路径只给真实物体分配 M1..M3；关键帧继续作为检索证据而不冒充目标实例。
         if not precise and len(out) < max_candidates:
             seen_kf = {str(c.get("keyframe_id") or "") for c in out}
             for kf in res.get("top_keyframes", ()):
@@ -1436,7 +1451,9 @@ class HabitatWorldDaemon:
             cand["id"] = f"M{idx}"
         return out
 
-    def current_candidates(self, target_label: str) -> list[dict[str, Any]]:
+    def current_candidates(
+        self, target_label: str, target_description: str | None = None
+    ) -> list[dict[str, Any]]:
         """生成本轮供 VLM 选择的前沿/楼梯/记忆目标候选；tree_graph 臂的记忆候选自动走 B3+B4 检索。"""
         robot_mem, _, _ = self.agent_pose()
         f_cands = self.occ_grid.extract_frontiers(robot_mem, max_candidates=6)
@@ -1450,7 +1467,12 @@ class HabitatWorldDaemon:
             and self.tree_retriever is not None
             and self.causal_ledger._observations
         ):
-            m_cands = self._tree_graph_goal_candidates(target_label, robot_mem)
+            if (target_description is None and self.active_target_description
+                    and target_label.strip().casefold() == self._active_target):
+                target_description = self.active_target_description
+            m_cands = self._tree_graph_goal_candidates(
+                target_label, robot_mem, target_description=target_description
+            )
         else:
             # legacy 臂与 tree_graph 尚无观测时完全沿用旧的扁平记忆候选路径
             m_cands = (
@@ -2512,6 +2534,7 @@ class HabitatWorldDaemon:
         query_embedding: Sequence[float] | None = None,
         region_hints: Sequence[str] = (),
         floor_hints: Sequence[str] = (),
+        target_description: str | None = None,
         top_k_objects: int = 5,
         top_k_keyframes: int = 3,
         max_l3_images: int = 2,
@@ -2600,6 +2623,7 @@ class HabitatWorldDaemon:
         emit_ts = None if is_historical else max(eff_ns, self._last_delta_emit_ns) + 1
         ret = active_retriever.retrieve(
             q_str,
+            description=target_description,
             query_visual_vec=query_embedding,
             feature_model_ver=(self.feature_model_ver if query_embedding is not None else None),
             query_world_xyz=robot_xyz,
@@ -2656,7 +2680,7 @@ class HabitatWorldDaemon:
                         meta.stale or self.memory._is_object_refuted_for_query(obj_node, meta, q_str)
                     ):
                         continue
-                if len(top_objects) < max(1, int(top_k_objects)):
+                if cand.semantic_matched and len(top_objects) < max(1, int(top_k_objects)):
                     dist_m = (
                         round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
                         if (cand.world_xyz is not None and ref_arr is not None)
@@ -2664,6 +2688,7 @@ class HabitatWorldDaemon:
                     )
                     row: dict[str, Any] = {
                         "object_id": raw_oid,
+                            "semantic_matched": bool(cand.semantic_matched),
                         "entity_id": cand.entity_id,
                         "label": cand.label,
                         "keyframe_id": cand.observation_id,

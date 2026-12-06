@@ -208,8 +208,9 @@ class HierarchicalMemoryTree:
         self, query_text: str, *, region_hints: Sequence[str] = (),
         floor_hints: Sequence[str] = (), as_of_ns: int | None = None,
         pose_revision: int | None = None, min_branch_score: float = 0.15,
+        soft_routing: bool = False,
     ) -> TreePruneResult:
-        """汇总可见的父节点支持度，并保留每次决策的因果证据边界。"""
+        """汇总分支支持度。软路由保留全部可见叶，另行返回分支支持及其证据。"""
         leaves = self.all_leaves(as_of_ns=as_of_ns, pose_revision=pose_revision)
         if not leaves:
             return TreePruneResult((), (), False, 0)
@@ -403,13 +404,17 @@ class HierarchicalMemoryTree:
         provenance = {}
         for nid in leaves:
             weight, key = membership(nid)
+            if not weight and not soft_routing:
+                continue
+            creation = min(k for k, _ in live_text(nid))
+            provenance[nid] = creation
             if weight:
                 weights[nid] = weight
-                creation = min(k for k, _ in self._visible_text(nid, as_of_ns, pose_revision))
                 provenance[nid] = _upper((creation, key))
         if not weights:
             return global_fallback()
-        return TreePruneResult(tuple(weights), tuple(sorted(roots)), False, len(leaves),
+        selected = leaves if soft_routing else tuple(weights)
+        return TreePruneResult(selected, tuple(sorted(roots)), False, len(leaves),
                                provenance, weights)
 
 

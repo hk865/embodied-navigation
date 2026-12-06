@@ -1540,7 +1540,8 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertEqual(r2.reason, "subtask_stop")
             self.assertEqual(len(attempts), 1)
 
-            # 3) 连续被拒停达到 max_pre_stop_rejects=2 上限后，防死锁放行提交环境 STOP
+            # 3) 连续被拒停达到 max_pre_stop_rejects=2 上限后仍保持严格 fail-closed，
+            # 仅记录 budget_exhausted=True，直到真实接近合格后才放行提交环境 STOP
             daemon_cap = _StrictVerifierFakeDaemon(out_dir / "cap", depth_val=1.22)
             cap_attempts: list[object] = []
             verifier_cap = ObjectNavFinishVerifier(
@@ -1557,9 +1558,17 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertFalse(verifier_cap(ToolCall("c2", "finish_task", {"target_label": "chair"})).allowed)
             self.assertEqual(len(cap_attempts), 0)
             c3 = verifier_cap(ToolCall("c3", "finish_task", {"target_label": "chair"}))
-            self.assertTrue(c3.allowed)
-            self.assertEqual(c3.reason, "subtask_stop")
-            self.assertTrue(c3.metadata.get("pre_stop_bypassed_after_limit"))
+            self.assertFalse(c3.allowed)
+            self.assertEqual(c3.reason, "target_surface_too_far")
+            self.assertEqual(c3.metadata.get("stop_decision"), "reject")
+            self.assertTrue(c3.metadata.get("budget_exhausted"))
+            self.assertEqual(c3.metadata.get("pre_stop_reject_count"), 3)
+            self.assertEqual(len(cap_attempts), 0)
+            daemon_cap.sim.depth_val = 0.78
+            c4 = verifier_cap(ToolCall("c4", "finish_task", {"target_label": "chair"}))
+            self.assertTrue(c4.allowed)
+            self.assertEqual(c4.reason, "subtask_stop")
+            self.assertEqual(c4.metadata.get("stop_decision"), "accept")
             self.assertEqual(len(cap_attempts), 1)
 
             # 4) mirror 遇到高分 confusor（如 window with daylight）应被拦截

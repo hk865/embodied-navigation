@@ -60,6 +60,7 @@ class RetrievalCandidate:
     learned_ns: int = 0
     required_revision: int = 0
     appearance_observation_id: str | None = None
+    semantic_matched: bool = True
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,12 @@ class RetrievalResult:
     odometry_edge_recompute_count: int
     elapsed_ms: float
     emitted_deltas: tuple[SceneDelta, ...] = ()
+    abstain_reason: str | None = None
+
+
+_MIN_SEMANTIC_RELEVANCE = 0.05
+_CONTEXT_BOOST = 0.10
+_BRANCH_BOOST = 0.05
 
 
 class TreeGraphRetriever:
@@ -958,8 +965,9 @@ class TreeGraphRetriever:
 
     def retrieve(
         self,
-        query_text: str,
+        query_text: str | None,
         *,
+        description: str | None = None,
         query_visual_vec: Sequence[float] | np.ndarray | None = None,
         feature_model_ver: str | None = None,
         diffusion_mode: str = "max_product",
@@ -978,12 +986,17 @@ class TreeGraphRetriever:
         """执行树剪枝 -> 精确 O(Nd) + 体素召回 -> h 跳扩散 -> 重排序全流程。"""
         t0 = time.perf_counter()
 
-        # 1. 自顶向下层次树剪枝（保留多父节点归属，并支持全局回退）。
+        query_text = query_text or ''
+        description = (description or '').strip()
+        label_query = query_text.strip() or description
+        detail_query = description or label_query
+        goal_directed = bool(label_query) or query_visual_vec is not None
         prune_res = self.tree.prune_candidates(
-            query_text,
+            label_query,
             region_hints=region_hints,
             floor_hints=floor_hints,
             as_of_ns=as_of_ns, pose_revision=pose_revision,
+            soft_routing=goal_directed,
         )
         if top_k <= 0:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1015,7 +1028,7 @@ class TreeGraphRetriever:
         allowed_obs = {nid[4:] for nid in pruned_set if nid.startswith("obs:")}
         for nid in pruned_set & active.keys():
             allowed_obs.update(active[nid])
-        q_tokens = _tokenize(query_text)
+        q_tokens = _tokenize(label_query) | _tokenize(detail_query)
         prefix = dict(as_of_ns=as_of_ns, pose_revision=pose_revision)
         appearance = {}
         visual_time = {}
@@ -1056,19 +1069,34 @@ class TreeGraphRetriever:
             return math.exp(-0.5 * (distance / 2.0) ** 2), True
 
         def text_features(snap):
-            desc = _tokenize(snap.description)
-            return (_label_match_score(query_text, snap.label) if q_tokens else 0.0,
-                    len(q_tokens & desc) / len(q_tokens) if q_tokens and desc else 0.0)
+            return (_label_match_score(label_query, snap.label),
+                    _label_match_score(detail_query, snap.description or ''))
 
-        def fuse(values, mask):
-            weights = self.reranker.weights * np.asarray(mask)
+        def weighted_score(values, weights):
             denominator = np.sum(np.abs(weights))
             if not denominator:
                 return None
-            # 训练得到的负权重系数同样提供互补证据。
             return float((np.dot(weights, values) - weights[weights < 0].sum()) / denominator)
 
-        prior_tokens = q_tokens | _tokenize(" ".join(region_hints))
+        def fuse(nid, values, mask, prior_score):
+            weights = self.reranker.weights * np.asarray(mask)
+            if not goal_directed:
+                return weighted_score(values, weights)
+            semantic = values[:3]
+            strongest = max(semantic)
+            if max(strongest, prior_score) < _MIN_SEMANTIC_RELEVANCE:
+                return None
+            base = weighted_score(semantic, weights[:3])
+            base = max(prior_score, strongest if base is None else base)
+            context = 0.0
+            if mask[3] or mask[5]:  # 查询提供了可比较的位置或尺寸。
+                context = weighted_score(values[3:], weights[3:]) or 0.0
+            branch = 0.0
+            if prune_res.matched_branch_ids and not prune_res.fallback_triggered:
+                branch = prune_res.leaf_membership.get(nid, 0.0)
+            return base + _CONTEXT_BOOST * context + _BRANCH_BOOST * branch
+
+        prior_tokens = q_tokens if goal_directed else _tokenize(" ".join(region_hints))
         def usable_edge(edge):
             if edge.edge_kind == EDGE_REASONING_PRIOR:
                 prior_id = edge.src_id if self.graph._nodes[edge.src_id].node_kind == "prior" else edge.dst_id
@@ -1102,9 +1130,10 @@ class TreeGraphRetriever:
             if not any((visual, lexical, desc, prox, prior_score)):
                 continue
             prox, has_space = spatial_feature(nid)
-            score = fuse((visual, lexical, desc, prox, prior_score, 0, 0),
+            score = fuse(nid, (visual, lexical, desc, prox, prior_score, 0, 0),
                          (nid in appearance, bool(q_tokens and snap.label),
-                          bool(q_tokens and snap.description), has_space, prior_score > 0, False, False))
+                          bool(q_tokens and snap.description), has_space, prior_score > 0, False, False),
+                         prior_score)
             if score is None or score <= 0:
                 continue
             tree_ns, tree_rev = prune_res.leaf_evidence.get(nid, (0, 0))
@@ -1112,7 +1141,7 @@ class TreeGraphRetriever:
             if has_space:
                 _, _, coord_rev, pose_stamp = self.graph.resolve_node_world_xyz_with_meta(node, **prefix)
                 stamp = max(stamp, pose_stamp)
-            seed_scores[nid] = score * prune_res.leaf_membership.get(nid, 1.0)
+            seed_scores[nid] = min(1.0, score) if goal_directed else score * prune_res.leaf_membership.get(nid, 1.0)
             seed_times[nid] = max(tree_ns, visual_time.get(nid, 0), stamp, snap.ts_ns, prior_time)
             seed_revs[nid] = max(tree_rev, snap.pose_revision, coord_rev, prior_rev)
 
@@ -1133,6 +1162,7 @@ class TreeGraphRetriever:
             stamp = max(hit.evidence_ns, snap.ts_ns, published, visual_time.get(nid, 0))
             revision = max(hit.required_revision, snap.pose_revision, coord_rev)
             relation, relation_ns, relation_rev = 0.0, 0, 0
+            prior_score, prior_ns, prior_rev = 0.0, 0, 0
             for edge in self.graph.outgoing_edges(nid, **prefix):
                 if edge.dst_id not in allowed or not usable_edge(edge):
                     continue
@@ -1144,6 +1174,8 @@ class TreeGraphRetriever:
                 dst = self.graph._nodes[edge.dst_id].resolve_snapshot(**prefix)
                 if edge.edge_kind == EDGE_REASONING_PRIOR:
                     bonus = 0.7 * edge.weight
+                    if (bonus, -ns, -rev) > (prior_score, -prior_ns, -prior_rev):
+                        prior_score, prior_ns, prior_rev = bonus, ns, rev
                 elif _tokenize(dst.label) & (q_tokens | set(SUPPORT_SURFACE_KEYWORDS)):
                     bonus = edge.weight
                 else:
@@ -1152,8 +1184,8 @@ class TreeGraphRetriever:
                     relation, relation_ns, relation_rev = bonus, ns, rev
             prox, has_space = spatial_feature(nid)
             spatial_ns = spatial.get(nid, (0.0, 0))[1]
-            stamp = max(stamp, spatial_ns, relation_ns)
-            revision = max(revision, relation_rev)
+            stamp = max(stamp, spatial_ns, relation_ns, prior_ns)
+            revision = max(revision, relation_rev, prior_rev)
             extent_match = 0.0
             has_extent = target_extent_xyz is not None and snap.extent_xyz is not None
             if has_extent:
@@ -1162,21 +1194,28 @@ class TreeGraphRetriever:
                                         / max(0.25, np.linalg.norm(target)))
             feat = RerankCandidateFeatures(nid, appearance.get(nid, 0), lexical, desc,
                                            prox, relation, extent_match, snap.view_quality_score)
-            raw = fuse(feat.as_array(), (nid in appearance, bool(q_tokens and snap.label),
+            raw = fuse(nid, feat.as_array(), (nid in appearance, bool(q_tokens and snap.label),
                        bool(q_tokens and snap.description), has_space, relation > 0,
-                       has_extent, snap.view_quality_score > 0))
-            # 通过扩散到达的节点同时携带入射路径的因果证据。
-            if raw is None and hit.hop == 0:
-                continue
-            score = hit.score if raw is None else 0.55 * raw + 0.45 * hit.score
+                       has_extent, snap.view_quality_score > 0), prior_score)
+            if raw is None:
+                if hit.hop == 0:
+                    continue
+                # 目标查询的间接命中须有从语义种子出发的图边证据。
+                if goal_directed and (not hit.via_edge_kinds or hit.path[0] not in seed_scores):
+                    continue
+            rank_score = raw if raw is not None else 0.0
+            rerank_score = min(1.0, rank_score)
+            score = min(1.0, hit.score if raw is None else 0.55 * rerank_score + 0.45 * hit.score)
+            own_semantic_score = max(appearance.get(nid, 0.0), lexical, desc, prior_score)
             cand = RetrievalCandidate(
                 entity_id=nid, label=snap.label, observation_id=snap.observation_id,
-                submap_id=snap.submap_id, score=score, rerank_score=raw or 0.0,
+                submap_id=snap.submap_id, score=score, rerank_score=rerank_score,
+                semantic_matched=bool(own_semantic_score >= _MIN_SEMANTIC_RELEVANCE),
                 world_xyz=tuple(map(float, xyz)) if xyz is not None else None,
                 hop=hit.hop, via_edge_kinds=hit.via_edge_kinds, features=feat,
                 description=snap.description, learned_ns=stamp, required_revision=revision,
                 appearance_observation_id=visual_observation.get(nid) or visual_observation.get(hit.path[0]))
-            scored_entries.append((score, cand.rerank_score, nid, cand, stamp, coord_rev))
+            scored_entries.append((score, rank_score, nid, cand, stamp, coord_rev))
 
         # 仅隶属单一已知实例的视角参与该物理实例所属分组的竞争。
         # 当该实例自身已被召回时，优先采用实例节点的坐标与标签。
@@ -1198,7 +1237,7 @@ class TreeGraphRetriever:
                                features=replace(cand.features, candidate_id=group),
                                learned_ns=stamp,
                                required_revision=max(cand.required_revision, coord_rev, snap.pose_revision))
-                item = (cand.score, cand.rerank_score, group, cand, stamp, coord_rev)
+                item = (cand.score, item[1], group, cand, stamp, coord_rev)
             groups.setdefault(group, item)
         top_entries = list(groups.values())[:top_k]
         candidates = [item[3] for item in top_entries]
@@ -1246,4 +1285,5 @@ class TreeGraphRetriever:
             odometry_edge_recompute_count=self.graph.odometry_edge_recompute_count,
             elapsed_ms=float(elapsed_ms),
             emitted_deltas=tuple(emitted),
+            abstain_reason='no_semantic_match' if goal_directed and not candidates else None,
         )

@@ -50,7 +50,7 @@ class ObjectNavFinishVerifier:
         self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.pre_stop_rejects = 0
         self.pre_stop_reject_reasons: list[str] = []
-        # 将前视证据校验拒绝与 B1 首停限次旁路计数分列统计，防止语义混淆
+        # 分别记录前视证据拒绝和子任务停前拒绝。
         self.front_evidence_rejects = 0
         self.front_evidence_reject_reasons: list[str] = []
         self.on_attempt_cb = on_attempt_cb
@@ -59,19 +59,23 @@ class ObjectNavFinishVerifier:
 
     def _finalize_gate_result(self, res: FinishCheckResult) -> FinishCheckResult:
         """统一收口停前门控结果：分列记录前视证据拒绝与 B1 首停限次状态。"""
+        meta = dict(res.metadata)
+        meta["stop_decision"] = "accept" if res.allowed else "reject"
+        reason = res.reason
         if not res.allowed:
             self.front_evidence_rejects += 1
-            self.front_evidence_reject_reasons.append(str(res.reason))
-        if self.stop_advances_subtask:
-            if not res.allowed:
+            self.front_evidence_reject_reasons.append(str(reason))
+            if self.stop_advances_subtask:
                 self.pre_stop_rejects += 1
-                self.pre_stop_reject_reasons.append(str(res.reason))
-                meta = dict(res.metadata)
+                self.pre_stop_reject_reasons.append(str(reason))
                 meta["pre_stop_reject_count"] = self.pre_stop_rejects
                 meta["max_pre_stop_rejects"] = self.max_pre_stop_rejects
                 meta["front_evidence_reject_count"] = self.front_evidence_rejects
-                return FinishCheckResult(allowed=False, reason=res.reason, metadata=meta)
-            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata=dict(res.metadata))
+                meta["budget_exhausted"] = self.pre_stop_rejects >= self.max_pre_stop_rejects
+                return FinishCheckResult(allowed=False, reason=reason, metadata=meta)
+        elif self.stop_advances_subtask:
+            reason = "subtask_stop"
+        res = FinishCheckResult(allowed=res.allowed, reason=reason, metadata=meta)
         if self.on_attempt_cb:
             self.on_attempt_cb(res)
         return res
@@ -87,6 +91,7 @@ class ObjectNavFinishVerifier:
                 allowed=False,
                 reason="target_label_mismatch",
                 metadata={
+                    "stop_decision": "reject",
                     "claimed": claimed,
                     "expected": self.target_category,
                     "hint": (
@@ -99,9 +104,12 @@ class ObjectNavFinishVerifier:
                 self.on_attempt_cb(res)
             return res
 
-        # 仅当显式关闭停前传感器门控时直接放行；开启严格门控后先完成前视帧与检测核验，仅对超距拒停计次放行
         if self.stop_advances_subtask and not self.pre_stop_sensor_gate:
-            res = FinishCheckResult(allowed=True, reason="subtask_stop", metadata={})
+            res = FinishCheckResult(
+                allowed=True,
+                reason="subtask_stop",
+                metadata={"stop_decision": "bypassed_sensor_gate_disabled"},
+            )
             if self.on_attempt_cb:
                 self.on_attempt_cb(res)
             return res
@@ -138,8 +146,23 @@ class ObjectNavFinishVerifier:
         _MIN_TARGET_SCORE: dict[str, float] = {"table": 0.45}
 
         if self.daemon.vision_has_seg and self.daemon.current_detections:
-            conf_set = _CONFUSABLE_FOR_TARGET.get(self.target_category, frozenset())
-            min_req = _MIN_TARGET_SCORE.get(self.target_category, 0.35)
+            target = self.target_category.strip().casefold()
+            conf_set = _CONFUSABLE_FOR_TARGET.get("couch" if target == "sofa" else target, frozenset())
+            # 只把严格标签匹配器区分的近义标签作为竞争类别。
+            label_groups = (
+                ("carpet", "rug"), ("flower vase", "vase", "bowl"),
+                ("pillow", "cushion"), ("boiler", "water heater"),
+                ("sofa", "couch"), ("tv", "monitor", "television"),
+            )
+            competing_labels = {
+                label for group in label_groups if target in group
+                for label in group if not label_strict_match(target, label)
+            }
+
+            def is_confusable(label: str) -> bool:
+                return label in competing_labels or any(cf in label for cf in conf_set)
+
+            min_req = _MIN_TARGET_SCORE.get(target, 0.35)
             near_matches = [
                 g
                 for g in self.daemon.current_detections
@@ -155,16 +178,16 @@ class ObjectNavFinishVerifier:
                     for clbl, csc in (cand.candidate_scores or {}).items():
                         cl_norm = str(clbl).strip().lower()
                         if (
-                            any(cf in cl_norm for cf in conf_set)
+                            is_confusable(cl_norm)
                             and float(csc) >= float(cand.score) - 0.08
                         ):
                             if conf_winner is None or float(csc) > conf_winner[1]:
                                 conf_winner = (cl_norm, float(csc))
                     # 同时检查同一帧上空间重叠且置信度更高的易混淆类别检测框
-                    if conf_winner is None and conf_set:
+                    if conf_winner is None and (conf_set or competing_labels):
                         for other in self.daemon.current_detections:
                             ol_norm = str(other.label).strip().lower()
-                            if not any(cf in ol_norm for cf in conf_set):
+                            if not is_confusable(ol_norm):
                                 continue
                             dx = float(other.local_xyz[0]) - float(cand.local_xyz[0])
                             dy = float(other.local_xyz[1]) - float(cand.local_xyz[1])
@@ -419,26 +442,6 @@ class ObjectNavFinishVerifier:
                 and measured_surface_m > self.max_surface_distance_m
                 and (obstacle is None or obstacle >= self.min_forward_clearance_m)
             ):
-                if (
-                    self.stop_advances_subtask
-                    and self.pre_stop_sensor_gate
-                    and self.pre_stop_rejects >= self.max_pre_stop_rejects
-                ):
-                    res = FinishCheckResult(
-                        allowed=True,
-                        reason="subtask_stop",
-                        metadata={
-                            **ver.to_dict(),
-                            "measured_surface_m": measured_surface_m,
-                            "max_surface_distance_m": self.max_surface_distance_m,
-                            "pre_stop_bypassed_after_limit": True,
-                            "pre_stop_reject_count": self.pre_stop_rejects,
-                            "max_pre_stop_rejects": self.max_pre_stop_rejects,
-                        },
-                    )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
                 clearance_m = sweep["verified_free_m"] if sweep else None
                 clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
                 near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25
