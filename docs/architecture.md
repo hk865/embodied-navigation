@@ -1,5 +1,8 @@
 # 系统模块与开发入口
 
+> [!WARNING]
+> 历史文档（2026-11-09 快照，含已从 `main` 退役的 A 路径 Gazebo 内容），仅作溯源参考；当前架构分层、活头分支与外部标杆请以 [AGENTS.md](../AGENTS.md)、[docs/plan/ROADMAP.md](plan/ROADMAP.md)、[docs/plan/TASKS.md](plan/TASKS.md) 和 [docs/plan/BASELINES.md](plan/BASELINES.md) 为准。
+
 ## 代码与数据边界
 
 真实开发源码位于src/embodied_navigation，配置在configs，原生第三方源码在third_party。

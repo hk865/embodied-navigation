@@ -88,7 +88,7 @@ valid frames remain reachable, without filled or synthetic points.
 From the repository root, with the ROS Jazzy host dependencies installed:
 
 ```sh
-export PROJECT_DATA_ROOT=/media/hyh001/新加卷/6.project_data
+export PROJECT_DATA_ROOT="${PROJECT_DATA_ROOT:?set PROJECT_DATA_ROOT (see .env.example)}"
 scripts/run_dynanav_lio.sh --check
 ROS_DOMAIN_ID=91 scripts/run_dynanav_lio.sh --output-dir \
   "$PROJECT_DATA_ROOT/embodied-navigation/experiments/UNIQUE_LIO_OBSERVER"
@@ -131,7 +131,7 @@ image-free LIO. The explicit visual experiment uses native defaults:
 settings, not an accuracy acceptance result.
 
 ```sh
-export PROJECT_DATA_ROOT='/media/hyh001/新加卷/6.project_data'
+export PROJECT_DATA_ROOT="${PROJECT_DATA_ROOT:?set PROJECT_DATA_ROOT (see .env.example)}"
 CALIBRATION_SOURCE="$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-20261109-basement-ground/capture/result.json"
 scripts/run_dynanav_lio.sh --check --mode livo \
   --capture-result "$CALIBRATION_SOURCE"
@@ -223,7 +223,7 @@ updates with positive observations. Native snapshot metadata
 update for that selected frame. Report update coverage separately from pose
 error and from image receipt/camera INIT/colored-cloud counts.
 
-The approximately 12 s [LIVO smoke run](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-20261109-livo-smoke)
+The approximately 12 s LIVO smoke run (`$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-20261109-livo-smoke`)
 completed capture at physics 12.015 s. Its four selected native snapshots contain
 three `livo` and one `lio_vio_skipped`; bridge written=4 with queue/pool/spool
 and I/O failures all zero. This is actual retained finite visual-update evidence
@@ -238,17 +238,17 @@ native lifecycle result below is separate from these selected visual frames.
 
 Each valid final image state is published at most once on `/post_vio_odometry` and paired `/post_vio_odometry_status`, with the original image stamp, configured map/child frames and `visual_update_applied`. A valid frame with no retained visual correction still has a final pose and status false; duplicate, backward, nonfinite or LIO-stage samples are rejected. Publication does not modify estimator arithmetic. Pose/twist covariance and twist are unavailable: diagonal 1e12 and explicit status flags mark this, and zero twist is a placeholder. Consumers must not infer rest from that placeholder; the experiment uses a pose window and actual SDK gyro.
 
-The completed paired run's [live integrity audit](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-no-timer-paired-full-20261109T052700Z/post-vio-live-audit/live-post-vio-integrity.json) matches all 2,196 pose/status records to post-processFrame diagnostics, with position difference 0, correct stamps/frames and status counts 2,195 true/1 false. Writer/bridge recorded drops are 0. This validates the live output contract, not route control. The old offline derived Odometry bag remains a different product.
+The completed paired run's live integrity audit (`$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-no-timer-paired-full-20261109T052700Z/post-vio-live-audit/live-post-vio-integrity.json`) matches all 2,196 pose/status records to post-processFrame diagnostics, with position difference 0, correct stamps/frames and status counts 2,195 true/1 false. Writer/bridge recorded drops are 0. This validates the live output contract, not route control. The old offline derived Odometry bag remains a different product.
 
-The current default [build identity](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/build-identity.json) and [CTest result](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/test-result.txt) record 2/2 native fixtures passing in 0.51 s. Core SHA256 is `d1ed90f137c1deb5949740bf2b11b9ae84406ca2492aa2151f397e9198c94e62`; runner SHA256 is `23eeac2abbc1531689e0317a8a3edf9f066294e6504fd62017225b9aaab88edd`. Both modes' actual `--check` have passed. See [native fixtures](../../../tests/native/dynanav_lio/README.md) for rebuilding the tests.
+The current default build identity (`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/build-identity.json`) and CTest result (`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/test-result.txt`) record 2/2 native fixtures passing in 0.51 s. Core SHA256 is `d1ed90f137c1deb5949740bf2b11b9ae84406ca2492aa2151f397e9198c94e62`; runner SHA256 is `23eeac2abbc1531689e0317a8a3edf9f066294e6504fd62017225b9aaab88edd`. Both modes' actual `--check` have passed. See [native fixtures](../../../tests/native/dynanav_lio/README.md) for rebuilding the tests.
 
 The new measured three-goal `livo_post_vio` reference is pose-only and repeat-spawn, with no global registration. The actual domain-110 closed-loop run used `/dynanav/livo_navigation/post_vio_odometry`; it completed two corners but ended in third-stage `route_low_progress_stall` at source268.714996338 s, with `arrived=false`. The continuation report links the final result and keeps the physical/control diagnosis pending. `--slam-reference`, `--odometry-topic`, `--slam-capture-remaining-m` and `--slam-capture-distance-m` select this route experiment; GT still supplies policy proprioception/physical guards/scoring, and never the route pose. The first run used 0.05/0.10 m capture bounds. New optional `--slam-final-capture-remaining-m` / `--slam-final-capture-distance-m` default to inherited bounds; an actual new run keeps intermediate 0.05/0.10 m and changes only the final goal to 0.15/0.20 m. Its controller reports arrival at source249.214996338 s and native parking samples end at254.415 s; all four supervised processes exit 0. The final independent review passes all 13 observed-run checks: three stages, two completed stop/turn transitions, measured final parking and exact controller-input provenance; it also has 2,367 exact pose/status/native correspondences. Its route journal includes 280 stale-sim-odometry zero-command holds (about 5.6 s of policy samples), so an empty legacy `freshness_hold_events` result array does not establish uninterrupted pose freshness. Capture subscribes only to final Odometry, not its status topic: guards use pose/frame/freshness, a pose-speed window and SDK gyro; configured unavailable twist is ignored. Status/covariance are not runtime controller gates, and their consistency is audited offline. Both visual closed-loop routes have no pedestrians; learned masks have not replaced the live oracle. Stall, speed, dwell and z checks remain in force. See the continuation report for repository-based launch commands, both run receipts and the final independent-review evidence. This actual repeat-spawn route completion is separate from earlier observer scores and from general navigation/perception certification.
 
-A separately archived [0005 reverse/forward patch audit](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-post-vio-final-capture-20261109T055946Z/audit/0005-patch-roundtrip/audit.json) verifies the two vendor source hashes against the manifest and the retained `bffa2b6` baseline without editing vendor files.
+A separately archived 0005 reverse/forward patch audit (`$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-post-vio-final-capture-20261109T055946Z/audit/0005-patch-roundtrip/audit.json`) verifies the two vendor source hashes against the manifest and the retained `bffa2b6` baseline without editing vendor files.
 
 ## Same-capture comparison and raw RGB evidence
 
-The completed [paired full route](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-no-timer-paired-full-20261109T052700Z) uses one GT-controlled capture and the same new core for both observers. The physical route ends at 235.415 s, all supervised processes exit 0, and acquired/published/archived/video RGB counts are all 2,354. This is an observer comparison, not visual navigation feedback.
+The completed paired full route (`$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-no-timer-paired-full-20261109T052700Z`) uses one GT-controlled capture and the same new core for both observers. The physical route ends at 235.415 s, all supervised processes exit 0, and acquired/published/archived/video RGB counts are all 2,354. This is an observer comparison, not visual navigation feedback.
 
 | Mode | Namespace | Final navigation pose topic |
 | --- | --- | --- |
@@ -261,7 +261,7 @@ The default observer namespace remains `/dynanav/lio_observer`; `--observer-name
 
 Earlier evidence remains in the historical report: the first complete standalone VIO route has a valid 185-KF score but a recorder-lock-truncated bag (675 cloud/CameraInfo, 644 RGB); two subsequent paired captures ended in SDK SIGSEGV with last persisted native truth near 36.11/62.71 s. Their prefix comparisons remain partial and are not replaced by new run identities. Later GDB stress directly observed a traceback-watchdog fault; it does not retroactively supply missing native stacks for those old runs. Removing unconditional periodic Python traceback dumping was followed by an 80 s capture test and the complete paired run above. Native lifecycle failure and SDK traceback failure are separate findings.
 
-Capture `--archive-rgb` uses [rgb_archive.py](../../../src/embodied_navigation/simulation/dynanav/rgb_archive.py) to save each pre-overlay renderer RGB sample as ZIP_STORED `rgb8` NPZ with source_ns, frame_index, frame_id and encoding. At 512×512 this is about 0.75 MiB/frame, roughly 1.8 GB per route. Interrupted runs retain `capture_completed=false`. Video is not a source of original RGB.
+Historical capture runs recorded with `--archive-rgb` used the now-retired `simulation/dynanav/rgb_archive.py` module (removed from `main`) to save each pre-overlay renderer RGB sample as ZIP_STORED `rgb8` NPZ with source_ns, frame_index, frame_id and encoding. At 512×512 this was about 0.75 MiB/frame, roughly 1.8 GB per route. Interrupted runs retained `capture_completed=false`. Video is not a source of original RGB.
 
 Recorders use explicit SQLite `write.pragmas` with WAL, synchronous NORMAL and busy_timeout 5000, as supported by [ROS 2 Jazzy rosbag2_storage_sqlite3](https://github.com/ros2/rosbag2/blob/jazzy/rosbag2_storage_sqlite3/README.md). These are recorded experiment settings, not permission to inspect an active writer; all bag validation waits for recorder shutdown.
 
@@ -314,8 +314,8 @@ receipts retain that core's hash; this source fix was rebuilt in a separate pref
 
 The then-default lifecycle prefix was
 `build_cache/dynanav_lio_lifetime_20261109T043801Z`. The current post-VIO prefix above includes this fix. Its
-[build identity](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_lio_lifetime_20261109T043801Z/build-identity.json)
-and [CTest result](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_lio_lifetime_20261109T043801Z/test-result.txt)
+build identity (`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_lio_lifetime_20261109T043801Z/build-identity.json`)
+and CTest result (`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_lio_lifetime_20261109T043801Z/test-result.txt`)
 record 1/1 native CTest passing in 0.28 s, covering deterministic poisoned
 storage, LIO motion, default guard and sparse/mutex paths. The launcher default
 was changed to that prefix and its file/hash/dependency `--check` passed.

@@ -1,16 +1,17 @@
 # DynaNav 探索工具：项目内可执行入口
 
-统一入口是 `scripts/dynanav_exploration.py`。代码只从当前 checkout 加载，不依赖 `Documents/Codex/.../task` 下的旧 Python 文件，也不调用个人安装目录里的 skill。
+> 更新日期：2026-12-07。本目录（`scripts/dynanav_exploration/`）当前实际包含 `README.md`、`review_generation.py`、`review_roi.py`；原目录内的采集/视图脚本及旧多相机实验脚本（`multicamera`、`shadow-audit`、`observe-multicamera`、`multicamera-ros`）已移除或随旧多相机栈退役。
+
+统一入口是 `scripts/dynanav_exploration.py`。代码只从当前 checkout 加载，不依赖旧任务目录或个人安装目录里的 skill。
 
 | 子命令 | 项目内实现 | 用途 |
 | --- | --- | --- |
 | `sop` | `.agents/skills/dynanav-explore/scripts/dynanav_sop.py` | 正式客户端的状态、快照、回执、journal 和显式操作；默认自动绑定当前 checkout 的 `--repo`。 |
-| `collect` | 同目录 `record_current_lio_cloud.py` | 有限时、只订阅的 exact-stamp LIO collector；需要匹配的 ROS 环境和 domain。 |
-| `view` | 同目录 `render_live_3d_views.py` | 实测点云局部/全域 XY、XZ、YZ、斜视 3D；不连接 ROS。 |
+| `collect` | `.agents/skills/dynanav-explore/scripts/`（由 `scripts/dynanav_exploration.py` 转发） | 有限时、只订阅的 exact-stamp LIO collector；需要匹配的 ROS 环境和 domain。 |
+| `view` | `.agents/skills/dynanav-explore/scripts/`（由 `scripts/dynanav_exploration.py` 转发） | 实测点云局部/全域 XY、XZ、YZ、斜视 3D；不连接 ROS。 |
 | `review` | `review_generation.py` | 同代输入审计、post-VIO 轨迹、回执前缀、实测点云和 height grids。 |
 | `roi` | `review_roi.py` | 显式 XY ROI 的 YZ/斜视辅助检查。 |
-| `multicamera` | `multicamera_snapshot.py` | 六向真实 RGB、共享 LIO 投影与源时间证据。 |
-| `shadow-audit` | `audit_multicamera_shadow.py` | 冻结 native 快照的只读分支审计与 CI 诊断；不回写定位。 |
+| `candidates` | `scripts/prepare_dynanav_waypoint_candidates.py` | 只读 PCT 路线候选航点准备工具。 |
 
 `review_generation.py` 与 `review_roi.py` 来自找回的原 generation/ROI 工具，作了最小可复用适配：同时支持旧快照 `measured_cloud.npz` / `level*_operator_map_*.json` 和当前 SOP 的 `measured_partial_cloud.npz` / `height_chart_*.json`；读取 journal 后关闭文件；检查快照/标签名；拒绝覆盖已有输出、把输出写回绑定输入或写入源码目录。采样、源时间、map-frame 和回执语义保留。两种 cloud 名同时存在时拒绝猜测。
 
@@ -107,8 +108,8 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/unit \
 五台 72° 间隔的真实采集、跟踪裁边与三/四台广视场候选比较见[相机数量对照](../../docs/experiments/dynanav-five-camera-comparison-20261112.md)。测试可显式设 `MULTICAMERA_OBSERVATION=1 MULTICAMERA_COUNT=5`；数量选项不会改变原约 82.4° 视场，也未切换默认定位输入。通用网格输出为 `view_grid.*`，六路保留兼容名称。
 
 
-## 四向观察、录制桥与原生实验更新
+## 四向观察、录制桥与原生实验更新（已退役历史子命令索引）
 
-`observe-multicamera --run-dir RUN --evidence-dir EVIDENCE --cloud-dir CLOUD --tag TAG` 将原SOP快照和选定数量的独立原生RGB归档一起冻结，并写出路间及位姿源时间偏差；它不发目标、不读真值。`multicamera-ros --capture RUN/capture --output NEW_BRIDGE --budget-wall-s BUDGET` 仅把本代已有1Hz PNG、32FC1深度、标定及LIO显示TF发布到审计话题，便于bag录制，不将额外图像插入定位。
+原 `observe-multicamera` 与 `multicamera-ros` 子命令已随旧多相机实验栈从 `scripts/dynanav_exploration.py` 移除，下方仅保留对应历史实验报告的索引。
 
 真实SOL探索、分段MCAP与2×回放、单前/原生四路180s同包对照见[实验报告](../../docs/experiments/dynanav-multicamera-sol-exploration-20261112.md)。`FASTLIVO_MULTICAMERA_MODE=native_archive_marginal_ci_v1` 是默认关闭的已完成归档原生更新接口，不是实时四路10Hz验收；噪声/地图相关性未校准，当前不切换生产默认。报告保留失败和输入完整性限制。

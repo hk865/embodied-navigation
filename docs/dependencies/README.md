@@ -36,7 +36,7 @@ docs/dependencies/
 ## 模块内文件耦合
 
 - 依赖方向：`README.md → 其余 8 个文件` 是唯一索引关系；JSON 之间互不 import。
-- 外部引用：`BUILD.md` 被源码 README 引用（[src 包索引](../../src/embodied_navigation/README.md)、[PCT](../../src/embodied_navigation/planning/pct/README.md)、[native backend](../../src/embodied_navigation/localization_mapping/backend/native/README.md)、[native LIO fixtures](../../tests/native/dynanav_lio/README.md)）。这些是链接引用，不产生代码依赖。
+- 外部引用：`BUILD.md` 被源码与测试 README 引用（[src 包索引](../../src/embodied_navigation/README.md)、[PCT](../../src/embodied_navigation/planning/pct/README.md)、[robot](../../src/embodied_navigation/robot/README.md)、[simulation](../../src/embodied_navigation/simulation/README.md)、[dynanav](../../src/embodied_navigation/simulation/dynanav/README.md)、[native LIO fixtures](../../tests/native/dynanav_lio/README.md)）；原 `localization_mapping/backend/native/README.md` 已随旧原生图后端移除，当前后端与第三方 C++ 源码入口见 [backend README](../../src/embodied_navigation/localization_mapping/backend/README.md) 与 `third_party/`。这些是链接引用，不产生代码依赖。
 - 隐式契约：`vendored-source-manifest.json` 的 304 条记录与 `third_party/` 实际文件必须逐条一致（由 `docker/verify_native_sources.py` 校验）；`verification.json` 的 `manifest_files_verified` 只是某次核验的快照，不同步刷新就会与磁盘漂移。
 
 | 文件 | 行数 | 依赖 | 被谁依赖 | 判断 |

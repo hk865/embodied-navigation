@@ -1,6 +1,6 @@
 # Native exploration interface and executable SOP
 
-Use the actual checkout selected for the task (currently `/home/hyh001/projects/1.Project/embodied-navigation`), preserving unrelated work. The bundled scripts have no run directory, ROS domain or waypoint coordinates baked in. All examples below use explicit variables supplied from the current session; do not substitute a past run or route.
+Use the actual checkout selected for the task (currently `${PROJECT_ROOT}`), preserving unrelated work. The bundled scripts have no run directory, ROS domain or waypoint coordinates baked in. All examples below use explicit variables supplied from the current session; do not substitute a past run or route.
 
 ## Set the generation once
 

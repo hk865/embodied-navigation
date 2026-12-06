@@ -1,5 +1,8 @@
 # 术语与易混概念对照
 
+> [!WARNING]
+> 历史文档（2026-11-09 快照，含已从 `main` 退役的 A 路径 Gazebo 内容），仅作溯源参考；当前架构分层、活头分支与外部标杆请以 [AGENTS.md](../AGENTS.md)、[docs/plan/ROADMAP.md](plan/ROADMAP.md)、[docs/plan/TASKS.md](plan/TASKS.md) 和 [docs/plan/BASELINES.md](plan/BASELINES.md) 为准。
+
 本页只解释本仓库中反复出现、且容易读错的词。数值与契约以对应源码/配置为准；行号会漂移，按文件与符号查找。
 
 ## 运行与入口

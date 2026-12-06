@@ -1,10 +1,10 @@
 # 开发路线图（ROADMAP）
 
-> 盘点日期：2026-12-06 · 固定代码基线 `main @ 2144e5f`（`origin/main` 同 SHA） · 活体文档，随阶段推进更新。
+> 盘点日期：2026-12-07 · 固定集成基线 `main @ 16864a6`（`origin/main` 同 SHA，代码底座 `2144e5f`） · 活体文档，随阶段推进更新。
 
 本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
-> 基线口径：`2144e5f` 是本次盘点的代码锚点，不是文档更新后的永久 HEAD。`main` 低频接收独立验收成果；活跃分支的在研能力不得写成 `main` 已交付能力。
+> 基线口径：`16864a6` 是当前 `main` 集成基线（代码底座 `2144e5f` + 三笔治理/标杆文档提交）。`main` 低频接收独立验收成果；活跃分支的在研能力不得写成 `main` 已交付能力。
 
 ## 1. 唯一固定基线与七层架构边界
 
@@ -65,11 +65,11 @@
 
 Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研究/功能线并行验证，达到准入门槛后分批合入固定基线 `main`。
 
-| 工作线 | 真实状态（2026-12-06） | 下一道门槛 |
+| 工作线 | 真实状态（2026-12-07） | 下一道门槛 |
 | --- | --- | --- |
-| 动态 SLAM | `exp/slam-dynamic-and-generalize @ 5555d55`：逐点动态过滤、IMM、半静态驱逐、静态星座/表面回环；已有离线动态序列结果 | 固定序列与外参，做同前端静态/动态消融，报告 Online/Final、误擦/漏检与耗时；再安排 Isaac 在线闭环 |
+| 动态 SLAM | `exp/slam-dynamic-and-generalize @ 5555d55`：逐点动态过滤、IMM、半静态驱逐、静态星座/表面回环；`M3DGR_Dynamic01` 仅因果动态滤除臂 Final UME `174.1 mm`、完整三层 `301.5 mm` | 固定序列与独立标定外参，做同前端静态/动态消融，报告 Online/Final、误擦/漏检与耗时；再安排 Isaac 在线闭环 |
 | 本体 EKF | `exp/proprio-joint-ekf-tight-coupling @ b494469`：6D/9D/12D-OU 联合 EKF 与审计修复，已有训练/仿真轨迹证据 | 与 FAST-LIVO2/B6 在线接线，冻结松耦合对照、盲区与协方差口径，验收后再决定集成范围 |
-| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ e868a09` 包含 B1/B3/B4；本地领先远端 2；`fix/eval-habitat-academic-protocol @ a1f888e` 隔离修复评测协议 | 先复核本地两笔未推送提交与 Habitat 协议，再做因果前缀、遮挡、检索消融和同条件在线配对闭环 |
+| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ a1f888e` 已吸收 Habitat 学术评测协议修复（远端 `e9ac5df`，本地领先 6）；下游 `fix/memory-retrieval-and-stop-gate @ 3a14185` 完成 M1–M4 检索修复、S1 停前门控 fail-closed、`false_stops` 对齐与 E1–E2 校验（`1,161/1,161` + `60/60` 全绿）；`exp/step5-habitat-nav @ ed5196c` 推进 `--base-url` 与 `step-5` 真实 Habitat 验证 | 补齐 EGL `surround4` 对照与拒停阈值调优，扩至同 `CGFM-Nav`/`SuperNav` 口径（`36 ep` / `120` 题）、2×2 视野/入库解耦与去特权执行器闭环 |
 | 4D 闭环 | `feat/4d-memory-and-embodied-loop @ d334324`：4D 桥、回环净空门、停前校验与具身循环，已有 smoke 证据 | 真实动态行人/目标搬移的 Isaac 联机物理闭环，并与记忆集成核对接口和评分口径 |
 | 离线重建 | `exp/recon-3d-mesh-assets @ 4febc3d`：离线网格、Hunyuan3D 补全、7-DoF 对齐与资产导出；部分能力仍为计划/降级实现 | 固定输入前缀与资产来源，完成几何/材质指标和 Isaac 导入验证；保持离线旁路，不干扰在线帧率 |
 | 未决备份 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成分叉，含 `#218` WIP、`1126/1127` 与 `crashed_inv_gt` 未决冲突 | 7 天 TTL 内逐项回收反例；禁止直接合并、禁止把测试数更多当作验收依据 |
@@ -92,21 +92,23 @@ Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研
 
 ## 3. 活跃分支归属
 
-2026-12-06 在现场 worktree 用 `git rev-parse --short` 与 `git rev-list --left-right --count main...<ref>` 核对。以下活头的 merge-base 均为 `main @ 2144e5f`，behind 均为 0；owner 未在审计中确认的事项在 [TASKS.md](TASKS.md) 标为“待确认”。
+2026-12-07 在现场 worktree 用 `git rev-parse --short` 与 `git rev-list --left-right --count main...<ref>` 核对。以下 10 个活跃分支的 merge-base 均为 `2144e5f`，相对当前 `main @ 16864a6` 的 behind 均为 3；owner 未在审计中确认的事项在 [TASKS.md](TASKS.md) 标为“待确认”。
 
 | 分支 | SHA | ahead / behind `main` | 职责 / 状态 |
 | --- | --- | --- | --- |
-| `main` | `2144e5f` | 0 / 0 | 唯一固定集成/发布基线 |
-| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 0 | V4 累计活头，待完整 Isaac 在线闭环 |
-| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 0 | 本地学术评测修复头；远端仍为 `7c331ad` |
-| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 0 | 动态 SLAM 平行活线 |
-| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 0 | 本体联合 EKF 平行活线 |
-| `feat/b1-b3-b4-memory-integration` | `e868a09` | 147 / 0 | 记忆联合验收；远端 `e9ac5df`，本地领先 2 |
-| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 0 | 4D 闭环合龙头 |
-| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 0 | 离线重建活线 |
-| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 0 | 未决本地备份，7 天 TTL |
+| `main` | `16864a6` | 0 / 0 | 唯一固定集成/发布基线（代码底座 `2144e5f` + 治理/标杆文档） |
+| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 3 | V4 累计活头，待完整 Isaac 在线闭环 |
+| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 3 | 多算法基准与学术评测规范修复（已同步 `origin`） |
+| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 3 | 动态 SLAM 平行活线 |
+| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 3 | 本体联合 EKF 平行活线 |
+| `feat/b1-b3-b4-memory-integration` | `a1f888e` | 151 / 3 | 记忆联合验收（已吸收 Habitat 学术协议修复；远端 `e9ac5df`，本地领先 6） |
+| `fix/memory-retrieval-and-stop-gate` | `3a14185` | 152 / 3 | 记忆检索 M1–M4、停前门控 S1 fail-closed、`false_stops` 对齐与冻结清单校验 E1–E2（父基线 `a1f888e`；`1,161/1,161` + `60/60`（3 skip）全绿） |
+| `exp/step5-habitat-nav` | `ed5196c` | 153 / 3 | 通用 `--base-url` 与 `step-*` 思考档位配置、`step-5` 真实 Habitat 具身导航验证（父基线 `3a14185`） |
+| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 3 | 4D 闭环合龙头 |
+| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 3 | 离线重建活线 |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 3 | 未决本地备份，7 天 TTL |
 
-短期隔离/文档分支：`fix/eval-habitat-academic-protocol @ a1f888e`（+151/-0）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
+已合入清理的短期分支：`docs/repo-governance-and-roadmap` 与 `docs/external-baselines-registry` 已合入 `main @ 16864a6`，`fix/eval-habitat-academic-protocol` 已合入 `feat/b1-b3-b4-memory-integration @ a1f888e`；当前短期文档分支为 `docs/sync-20261207-status-and-baselines`（从 `main @ 16864a6` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
 
 ## 4. 数据卷与产物约定
 
