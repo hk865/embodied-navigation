@@ -62,6 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--episodes-manifest", default="")
     parser.add_argument("--freeze-episodes-manifest", action="store_true", default=False)
     parser.add_argument("--provider", default="opencode")
+    parser.add_argument("--base-url", default="", help="Optional OpenAI-compatible base URL override.")
     parser.add_argument("--model", default="deepseek-v4.1-flash")
     parser.add_argument(
         "--fallback-provider",
@@ -144,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg = LlmClientConfig(
         provider=args.provider,
+        base_url=(str(args.base_url or "").strip() or None),
         model=args.model,
         timeout_s=timeout_s,
         max_tokens=max_tokens,

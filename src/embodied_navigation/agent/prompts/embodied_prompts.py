@@ -135,17 +135,18 @@ def _build_vlm_region_summarizer(
     """创建用于事件驱动档案更新的快速非思考后台 VLM 区域摘要器（带调用上限与 token 统计）。"""
     if not base_cfg.provider or base_cfg.provider == "mock":
         return None
+    fast_model = summary_model if base_cfg.provider == "opencode" else base_cfg.model
     fast_cfg = LlmClientConfig(
         provider=base_cfg.provider,
         base_url=base_cfg.base_url,
-        model=summary_model if base_cfg.provider == "opencode" else base_cfg.model,
+        model=fast_model,
         api_key=base_cfg.api_key,
         timeout_s=22.0,
         max_tokens=220,
         temperature=0.1,
         supports_vision=True,
         stream=False,
-        extra_body={"enable_thinking": False} if "qwen" in summary_model.lower() else None,
+        extra_body={"enable_thinking": False} if "qwen" in str(fast_model or "").lower() else None,
     )
     if not fast_cfg.api_key:
         return None

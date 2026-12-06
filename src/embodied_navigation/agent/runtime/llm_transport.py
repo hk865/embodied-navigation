@@ -65,6 +65,17 @@ def resolve_agent_thinking(
             max(180.0, float(base_timeout_s)),
             max(16384, int(base_max_tokens)),
         )
+    if m.startswith("step-") or "/step-" in m:
+        if norm == "disabled":
+            return (None, max(60.0, float(base_timeout_s)), max(4096, int(base_max_tokens)))
+        if norm in ("medium", "high", "enabled"):
+            effort = "medium" if norm == "enabled" else norm
+            return (
+                {"reasoning_effort": effort},
+                max(180.0, float(base_timeout_s)),
+                max(16384, int(base_max_tokens)),
+            )
+        return (None, max(120.0, float(base_timeout_s)), max(8192, int(base_max_tokens)))
     return (None, max(45.0, float(base_timeout_s)), max(4096, int(base_max_tokens)))
 
 
