@@ -2,7 +2,7 @@
 
 > 盘点日期：2026-12-06 · 固定代码基线 `main @ 2144e5f`（`origin/main` 同 SHA） · 活体文档，随阶段推进更新。
 
-本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
+本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
 > 基线口径：`2144e5f` 是本次盘点的代码锚点，不是文档更新后的永久 HEAD。`main` 低频接收独立验收成果；活跃分支的在研能力不得写成 `main` 已交付能力。
 

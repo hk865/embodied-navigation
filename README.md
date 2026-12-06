@@ -4,7 +4,7 @@
 
 Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统：仿真传感器 → FAST-LIVO2 定位建图 → PCT 全局 + 原生 SCAN 局部规划 → RouteTracker 跟踪 → RoboGauge MoE-CTS 关节执行，上层挂载 Agent 感知与控制介入层。
 
-本文件面向“新开会话、快速讲透整个项目”的读者。阅读顺序：本文件 → [开发路线图](docs/plan/ROADMAP.md) → [活体任务板](docs/plan/TASKS.md) → [协作规则](AGENTS.md) → 需要的模块 `README.md`。
+本文件面向“新开会话、快速讲透整个项目”的读者。阅读顺序：本文件 → [开发路线图](docs/plan/ROADMAP.md) → [活体任务板](docs/plan/TASKS.md) → [外部与内部基线总表](docs/plan/BASELINES.md) → [协作规则](AGENTS.md) → 需要的模块 `README.md`。
 
 ## 1. 项目定位与端到端架构
 
@@ -170,6 +170,7 @@ python3 docker/build_native.py --execute
 | --- | --- |
 | [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md) | 唯一固定基线、七层边界、Phase 1–5 里程碑与状态、分批合入门槛、数据卷约定 |
 | [docs/plan/TASKS.md](docs/plan/TASKS.md) | 活体任务板：已完成 / 进行中 / 待办队列，含建议角色、模块与验收标准 |
+| [docs/plan/BASELINES.md](docs/plan/BASELINES.md) | 外部顶会论文标杆（`SuperNav` / `SuperMap` / `CGFM-Nav` / `GLIM` 等）与我方 L1–L7 最新实测对照及口径红线 |
 | [AGENTS.md](AGENTS.md) | 硬规则、SHA 绑定测试基线、分支命名与生命周期、数据卷规则、README 维护要求 |
 | [docs/README.md](docs/README.md) | 文档分类索引（权威说明 / 计划 / 实验历史 / 审查 / 验证 / 依赖） |
 

@@ -2,7 +2,7 @@
 
 所有 agent（Claude Code、Codex、DSH 及其子代理）在本仓库工作时必须遵守本文件。规则如果和某个任务书冲突，以本文件为准；需要改规则，先改本文件，并写明原因。详细的设计理由见 [docs/repo-hygiene.md](docs/repo-hygiene.md)。[docs/refactor/capability-map.md](docs/refactor/capability-map.md) 是 2026-11-20 之前的历史草案，只用于追证；当前能力分层以 [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md) 为准。
 
-**开发计划入口**：当前阶段目标、里程碑与分支归属见 [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md)；活体待办、角色分工与验收标准见 [docs/plan/TASKS.md](docs/plan/TASKS.md)。新会话先读这两份再动手。
+**开发计划入口**：当前阶段目标、里程碑与分支归属见 [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md)；活体待办、角色分工与验收标准见 [docs/plan/TASKS.md](docs/plan/TASKS.md)；外部顶会论文标杆（`SuperNav` / `SuperMap` / `CGFM-Nav` / `GLIM` 等）与我方 L1–L7 最新实测对照见 [docs/plan/BASELINES.md](docs/plan/BASELINES.md)。新会话先读这三份再动手。
 
 ## 1. 项目现状与推进顺序（2026-12-06）
 
@@ -106,21 +106,21 @@
 
 ### 5.4 活跃活头登记表（2026-12-06 现场核对）
 
-以下 9 个活头均相对 `main @ 2144e5f` 为 behind 0；详细 merge-base、owner、状态、合入前置条件与历史清理台账见 [TASKS.md](docs/plan/TASKS.md)。短期修复/文档分支单列，不改变九活头口径。
+以下 9 个活头共同 merge-base 为 `2144e5f`，相对当前 `main @ bef0517` 均为 behind 2（两笔纯治理文档提交）；详细 merge-base、owner、状态、合入前置条件与历史清理台账见 [TASKS.md](docs/plan/TASKS.md)。短期文档分支单列，不改变九活头口径。
 
 | 分支 | 现场短 SHA | ahead / behind `main` | 职责 |
 | --- | --- | --- | --- |
-| `main` | `2144e5f` | 0 / 0 | 唯一固定集成/发布基线 |
-| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 0 | V4 后端累计与启动器接线，待完整 Isaac 在线闭环 |
-| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 0 | 多算法基准与学术评测规范修复 |
-| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 0 | 动态 SLAM 与跨场景泛化 |
-| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 0 | 本体 6D/9D/12D-OU 联合 EKF |
-| `feat/b1-b3-b4-memory-integration` | `e868a09` | 147 / 0 | Agent、混合存储与树图检索联合验收入口；本地领先远端 2 |
-| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 0 | 4D 记忆与具身闭环 |
-| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 0 | 离线重建与资产导出 |
-| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 0 | 未决 WIP 备份；7 天 TTL，禁止直接合并或清理 |
+| `main` | `bef0517` | 0 / 0 | 唯一固定集成/发布基线（代码底座 `2144e5f` + 治理文档） |
+| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 2 | V4 后端累计与启动器接线，待完整 Isaac 在线闭环 |
+| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 2 | 多算法基准与学术评测规范修复（已同步 `origin`） |
+| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 2 | 动态 SLAM 与跨场景泛化 |
+| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 2 | 本体 6D/9D/12D-OU 联合 EKF |
+| `feat/b1-b3-b4-memory-integration` | `a1f888e` | 151 / 2 | Agent、混合存储与树图检索联合验收入口（已吸收 Habitat 学术协议修复；本地领先远端 6） |
+| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 2 | 4D 记忆与具身闭环（已同步 Habitat 学术协议修复） |
+| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 2 | 离线重建与资产导出 |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 2 | 未决 WIP 备份；7 天 TTL（至 2026-12-12），禁止直接合并或清理 |
 
-短期分支：`fix/eval-habitat-academic-protocol @ a1f888e`（相对 `main` +151/-0，Habitat 学术评测协议隔离修复）与 `docs/repo-governance-and-roadmap`（从 `main @ 2144e5f` 切出，仅更新治理文档）。历史分支不在这里长期展开，统一收拢到 [TASKS.md](docs/plan/TASKS.md) 的三档归档索引。
+短期文档分支：`docs/external-baselines-registry`（从 `main @ bef0517` 切出，新增 `docs/plan/BASELINES.md` 并同步台账锚点；原 `fix/eval-habitat-academic-protocol @ a1f888e` 已快进合入 `feat/b1-b3-b4-memory-integration` 并删除，原 `docs/repo-governance-and-roadmap` 已合入 `main @ bef0517`）。历史分支不在这里长期展开，统一收拢到 [TASKS.md](docs/plan/TASKS.md) 的三档归档索引。
 
 旧回环比较的设计见数据卷 `runs/20261117-loop-comparison/20261117T134243Z/REPORT.zh-CN.md`，同输入、同时间轴与同对齐结果见 `runs/20261119-hba-project-comparison/`。出现回归、证据不足或用户搁置时保留结论并停止推广；官方 `hku-mars/HBA` 是外部离线基线。
 
