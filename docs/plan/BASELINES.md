@@ -98,6 +98,7 @@
 | **Habitat 执行器** | 直接把 `privileged_navmesh_follower` 分数与无特权榜单（`UniGoal / MTU3D / VLFM`）横向对比 | 所有产物与报告必须输出 `academic_protocol.comparable_to_unprivileged_leaderboard = false`；真正打榜前必须切换非特权局部规划 + 离散动作 |
 | **Habitat 视野与入库** | `surround4` + `strict_match=True` 同时改了 VLM 视野与四向记忆入库 | 未跑 2×2 解耦（`front/mosaic2x2` vs `surround4/mosaic2x2`）前，仅报告“端到端 4 视角系统增益”，不宣称为“纯记忆入库增益” |
 | **Habitat 内部诊断门** | 用 `dual_gate_1_8m`（`surface_points_mem=()` 退回物体重心距）替代官方 `vp_geo` 排序 | 必须标注 `diagnostic_only=true` 与 `surface_distance_source=center_fallback`；严禁据其反驳官方 SR |
+| **Habitat 提示停靠半径错配** | 启动脚本给 OVON（官方 `1.0 m`）传入 `--stop-radius-m 1.8`，直接诱导 VLM 在 `1.5–1.7 m` 喊停（`00824:ep_3199` 实证）且令多题停在 `0.29–0.39 m` 擦出 `0.25 m` 线 | **强制待修 P0**：OVON 下轮必须改为 `--stop-radius-m 0.9`（并在 CLI/profile 侧按 `parity_profile` 自动约束上限，禁止把 `1.8 m` 误透传进 VLM 停靠提示词） |
 | **SLAM 轨迹类型与外参** | 把 `glim_global` / 离线 BA Final 与因果 Online 混表；用测试 GT 拟合外参 | Online 与 Final 严格分表、组内排名；`Dynamic01` 外参未独立标定复跑前不得作为发表主结论 |
 | **样本量与渲染器** | 把 6/20 题抽样写成全量 `val_unseen`；忽略软件渲染差异 | 报告必须显式列出场景数、episode 数、子任务数及渲染器（EGL vs Mesa `llvmpipe`） |
 
@@ -106,10 +107,11 @@
 ## 5. 下一阶段“对齐外部标杆”的最小验证清单
 
 1. **OVON 对标 `SuperNav`（缩小 `-13.3 pp / -18.3 pp` 差距）**：
-   - `3a14185` 已验证 `--pre-stop-sensor-gate` 可将 `0 m` 秒停清零（但 83 次拒停拖累效率至 `50.0% / 18.8%`），`step-5 @ ed5196c`（EGL）已将 `false_stops` 压至 `5` 且 `0 m` 失败为 `0`（`55.0% / 28.4%`）；下一步调优停前拒停阈值、补齐易混类（`carpet/vase/pillow/boiler`）并做思考档位消融；
+   - **P0 必改（已登记 `TASKS.md`）**：把 OVON 运行半径从 `--stop-radius-m 1.8` 修正为 **`0.9 m`**（代码侧按 `parity_profile` 校验防再复发），并在提示词/停前核验中显式区分 **独立块毯（area rug）vs 满铺地毯地板**、**独立中岛（freestanding island）vs 靠墙橱柜**，以及楼梯口停靠防踏出 NavMesh（实证 7 道全员 0/7 死题中可直救 3–4 题）；
+   - `3a14185` 已验证 `--pre-stop-sensor-gate` 可将 `0 m` 秒停清零（但 83 次无限拒停拖累效率至 `50.0% / 18.8%`），`step-5 @ ed5196c`（EGL）已将 `false_stops` 压至 `5` 且 `0 m` 失败为 `0`（`55.0% / 28.4%`）；下一步将拒停改为“触发换视角主动感知 + 有界退出”；
    - 验证有效后扩至与 `SuperNav` 同口径的 `120` 题 360° 冻结清单，并单独测试非特权离散执行器掉点。
-2. **GOAT 对标 `CGFM-Nav`（夯实 `66.7%` 水位并补齐 `description` 与 EGL 对照）**：
-   - `3a14185` 已将单前视 `front` 推进至 `64.4% / 36.3%`（`description` `33.3% → 66.7%`），`step-5 @ ed5196c` 在 Mesa `surround4` 达 `62.2% / 45.4%`；下一步补齐 NVIDIA EGL 下 `surround4` 同条件对照与 `front` 主动四向取证；
+2. **GOAT 对标 `CGFM-Nav`（夯实 `68.9%` 纯 EGL 新高并补齐 `description` 与去特权）**：
+   - `3a14185` 在纯 GPU EGL 下已将单前视 `front` 推至 `64.4% / 36.3%`（`description` `33.3% → 66.7%`），四视角 `surround4` 推至 **`68.89%`（`vp@1.0m` `91.11%`，`dual@1.8m` `77.78%`）**；`step-5 @ ed5196c` 纯 EGL `surround4` 正在实测；
    - 扩至与 `CGFM-Nav` 同口径的 `36 ep` 冻结清单，并切换非特权局部规划复验。
 3. **4D 记忆对标 `SuperMap` & SLAM 对标 `GLIM / IG-LIO`**：
    - 完成 `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 的完整 Isaac 在线闭环；
