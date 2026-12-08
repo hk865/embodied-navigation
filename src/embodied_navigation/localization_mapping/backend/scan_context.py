@@ -80,11 +80,22 @@ class ScanContextIndex:
         self.keys: list = []
         self.descriptors: list[np.ndarray] = []
         self.ring_keys: list[np.ndarray] = []
+        self._key_to_idx: dict[object, int] = {}
 
     def add(self, key, desc: np.ndarray) -> None:
+        self._key_to_idx[key] = len(self.keys)
         self.keys.append(key)
         self.descriptors.append(desc)
         self.ring_keys.append(ring_key(desc))
+
+    def update(self, key, desc: np.ndarray) -> bool:
+        """原位刷新既有关键帧的 ScanContext 描述子与 ring key（O(1) 索引）。"""
+        idx = self._key_to_idx.get(key)
+        if idx is None:
+            return False
+        self.descriptors[idx] = desc
+        self.ring_keys[idx] = ring_key(desc)
+        return True
 
     def query(
         self,

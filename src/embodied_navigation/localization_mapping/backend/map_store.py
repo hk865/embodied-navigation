@@ -24,6 +24,7 @@ import tempfile
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -95,6 +96,20 @@ def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str
     return old_files
 
 
+def _resolve_map_file(directory: Path, rel_file: str | Path) -> Path:
+    """Resolve a map-relative NPZ path inside ``directory``, preserving subdirectories."""
+    if not isinstance(rel_file, (str, Path)) or not str(rel_file).strip():
+        raise ValueError(f"{directory}: empty keyframe file path")
+    rel = Path(rel_file)
+    if rel.is_absolute():
+        raise ValueError(f"{directory}: keyframe file path must be relative: {rel_file}")
+    root = directory.resolve()
+    candidate = (root / rel).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(f"{directory}: keyframe file escapes map directory: {rel_file}")
+    return candidate
+
+
 class MapStore:
     def __init__(self, voxel_m: float = 0.2):
         self.voxel_m = voxel_m
@@ -112,6 +127,25 @@ class MapStore:
         """Replace ``T_world_body`` of the given keys (e.g. after optimisation)."""
         for key, pose in poses.items():
             self.poses[key] = np.array(pose, dtype=np.float64)
+
+    def update_points(
+        self,
+        key,
+        points_lidar: np.ndarray,
+        descriptor: np.ndarray | None = None,
+    ) -> int:
+        """原位更新指定关键帧的体素降采样 LiDAR 点云与可选描述子，返回被剔除的点数。"""
+        if key not in self.keyframes:
+            return 0
+        kf = self.keyframes[key]
+        old_n = int(len(kf.points_lidar))
+        pts = voxel_downsample(np.asarray(points_lidar, dtype=np.float64), self.voxel_m)
+        if len(pts) < 8:
+            return 0
+        self.keyframes[key] = replace(kf, points_lidar=pts)
+        if descriptor is not None:
+            self.descriptors[key] = descriptor
+        return max(0, old_n - int(len(pts)))
 
     def points_world(self, key) -> np.ndarray:
         keyframe = self.keyframes[key]
@@ -210,21 +244,58 @@ class MapStore:
                     shutil.rmtree(staging, ignore_errors=True)
 
     @classmethod
+    def iter_keyframes_from_dir(
+        cls,
+        directory: Path,
+        *,
+        include_descriptors: bool = False,
+    ) -> Iterator[tuple[Keyframe, np.ndarray, np.ndarray | None]]:
+        """Stream saved keyframes one at a time in numeric ``(epoch, sequence)`` order."""
+        directory = Path(directory)
+        document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
+        if document.get("schema") != SCHEMA:
+            raise ValueError(f"{directory}: schema is not {SCHEMA}")
+        rows = sorted(
+            document["keyframes"],
+            key=lambda r: (int(r["key"][0]), int(r["key"][1])),
+        )
+        for row in rows:
+            key = (int(row["key"][0]), int(row["key"][1]))
+            npz_path = _resolve_map_file(directory, row["file"])
+            with np.load(npz_path) as arrays:
+                points = np.array(arrays["points_lidar"], dtype=np.float64)
+                descriptor = (
+                    np.array(arrays["descriptor"])
+                    if include_descriptors and "descriptor" in arrays
+                    else None
+                )
+            keyframe = Keyframe(
+                key,
+                int(row["stamp_ns"]),
+                np.array(row["T_odom_body"], dtype=np.float64),
+                np.array(row["T_body_lidar"], dtype=np.float64),
+                points,
+            )
+            pose = np.array(row["T_world_body"], dtype=np.float64)
+            yield keyframe, pose, descriptor
+
+    @classmethod
     def load(cls, directory: Path) -> "MapStore":
         directory = Path(directory)
         with _map_lock(directory, exclusive=False):
-            document = json.loads((directory / "map.json").read_text())
+            document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
             if document.get("schema") != SCHEMA:
                 raise ValueError(f"{directory}: schema is not {SCHEMA}")
             store = cls(document["voxel_m"])
             for row in document["keyframes"]:
-                key = tuple(row["key"])
-                with np.load(directory / Path(row["file"]).name) as arrays:
+                key = (int(row["key"][0]), int(row["key"][1]))
+                npz_path = _resolve_map_file(directory, row["file"])
+                with np.load(npz_path) as arrays:
                     points, descriptor = arrays["points_lidar"], arrays["descriptor"]
                 visual = None
                 vfile = row.get("visual_file")
                 if vfile:
-                    vpath = directory / Path(vfile).name
+                    vpath = _resolve_map_file(directory, vfile)
                     if vpath.is_file():
                         with np.load(vpath, allow_pickle=False) as vdata:
                             rgb = np.asarray(vdata["rgb"]) if "rgb" in vdata.files else None
@@ -237,13 +308,13 @@ class MapStore:
                             )
                 keyframe = Keyframe(
                     key,
-                    row["stamp_ns"],
-                    np.array(row["T_odom_body"]),
-                    np.array(row["T_body_lidar"]),
+                    int(row["stamp_ns"]),
+                    np.array(row["T_odom_body"], dtype=np.float64),
+                    np.array(row["T_body_lidar"], dtype=np.float64),
                     points,
                     visual=visual,
                 )
                 store.keyframes[key] = keyframe
-                store.poses[key] = np.array(row["T_world_body"])
+                store.poses[key] = np.array(row["T_world_body"], dtype=np.float64)
                 store.descriptors[key] = descriptor
             return store

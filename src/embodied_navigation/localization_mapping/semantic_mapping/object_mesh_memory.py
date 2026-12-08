@@ -1006,3 +1006,7 @@ def build_object_mesh_memory_from_map(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     return summary
+
+
+compute_obb_xy = _compute_obb_xy
+estimate_oriented_normals = _estimate_oriented_normals

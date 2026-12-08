@@ -8,7 +8,7 @@
 - 输入：场景 USD 与机器人资产（数据卷）、`experiment.json` profile 与 CLI 参数、ROS 侧 `/dynanav/nav/approved_cmd` 与停车请求、FAST-LIVO2 输出的点云/里程计、operator 通过 mailbox 下发的 `request.json`。
 - 输出：`/dynanav/*` 传感器与真值话题（见下）、run 目录收据（`result.json`、JSONL、视频、`experiment.json`/`source_manifest.json`/`source_snapshot/`）、mailbox 里的 `observation.json`/`receipts.jsonl`/`planner_*` 文件。
 - 上游 / 下游：上游是 [scripts/run_dynanav_native_exploration.sh](../../../../scripts/run_dynanav_native_exploration.sh) 与 [scripts/run_dynanav_experiment.py](../../../../scripts/run_dynanav_experiment.py)；下游是 FAST-LIVO2/后端（`localization_mapping/`）、PCT/SCAN worker（`planning/`）、RouteTracker（`navigation/robogauge/`）与 RoboGauge 执行（`robot/`）。
-- 边界：本目录不实现 SLAM 前端/后端、不实现 PCT/SCAN 算法、不实现控制律；`operator_map.py` 只把**实测**点云与估计位姿变成占据/frontier 快照，拒绝真值来源；仿真真值只在显式 `--truth-pose` 模式进入导航，且明确不称为 SLAM。
+- 边界：本目录不实现 SLAM 前端/后端、不实现 PCT/SCAN 算法、不实现控制律；`operator_map/` 只把**实测**点云与估计位姿变成占据/frontier 快照，拒绝真值来源；仿真真值只在显式 `--truth-pose` 模式进入导航，且明确不称为 SLAM。
 
 ## 当前文件夹结构
 
@@ -21,7 +21,13 @@ src/embodied_navigation/simulation/dynanav/
 ├── collision_bounds.py          # 72 行：导出非机器人碰撞体包围盒证据
 ├── experiment.py                # 536 行：实验 CLI、profile、源码快照、runpy 入口
 ├── native_waypoints.py          # 529 行：native RouteTracker 的 mailbox 适配
-├── operator_map.py              # 3185 行：operator 侧实测占据/frontier 图（纯 NumPy）
+├── operator_map/                # operator 侧实测占据/frontier 图子包（3,408 行，6 个 .py 模块，兼容重导出）
+│   ├── __init__.py              # 227 行：门面重导出与 __all__
+│   ├── _common.py               # 194 行：常量、拒绝原因与基础校验 helper
+│   ├── poses.py                 # 454 行：位姿插值、外参与 PosePairer
+│   ├── grid.py                  # 527 行：LevelTracker、LevelGrid 与点云/深度投影
+│   ├── snapshot.py              # 882 行：地面证据、新鲜度、snapshot/to_json 与 build_map_snapshot
+│   └── accumulator.py           # 1,124 行：OccupancyAccumulator 状态门与帧累积
 ├── pct_scan_waypoints.py        # 254 行：PCT/SCAN 路线跟踪器与连续 SCAN 跟随
 ├── pct_scan_worker.py           # 782 行：PCT → native SCAN ROS sidecar
 ├── render_diagnostics.py        # 241 行：只读 USD/Fabric 渲染状态收据
@@ -50,7 +56,7 @@ src/embodied_navigation/simulation/dynanav/
 | `collision_bounds.py` | `export_bounds(stage, out)`：在 authored time 0 遍历 `/World/Go2` 之外启用的碰撞 prim，把 mesh 点/authoring 范围变换为世界 AABB，平面单独记录，输出 JSON 证据 | `export_bounds()` |
 | `experiment.py` | 实验 CLI：`make_profile()`（速度上界、时长、spawn、碰撞预算）、`configure_point_cloud_source()`（`rgbd`/`rtx_lidar`，RTX 强制 Fabric）、`slam_odometry_topic()`（LIO/post-VIO/真值话题绑定）、`joint_speed_observation()`（只报告不夹紧）、`main()`（`--check` 只校验资产与权重；实跑写 profile/源码快照后 `runpy`） | `main(argv)`、`make_profile()`、`slam_odometry_topic()` |
 | `native_waypoints.py` | `NativeWaypointTracker`：把实测里程计和 mailbox `request.json` 的 goto/cancel/stop 适配到原 `RouteTracker`；`PROTOCOL_VERSION=1`，每个文件 revision 只消费一次；持续写 `observation.json` 与 `receipts.jsonl`；yaw 动作向 `planner_yaw_query.json` 查询空间；失败只终止当前目标，不终止传感/SLAM 会话 | `NativeWaypointTracker.tick()`、`poll_request()` |
-| `operator_map.py` | Operator 侧实测占据/frontier 图（纯 NumPy/stdlib，模块级不 import rclpy/Isaac）：`PosePairer`（按 stamp 最近邻 + 线性/球面插值）、`LevelTracker`/`LevelGrid`（按实测 z 分层、稀疏占据、frontier 与 unknown 下界估计）、`OccupancyAccumulator`（多帧累积 + 时钟/新鲜度/地面证据门）、`build_map_snapshot()` 一次性快照；拒绝 `ground_truth`/`gt_mesh`/`oracle_mesh` 与裸旋转扫描 | `build_map_snapshot()`、`OccupancyAccumulator.add_frame()/snapshot()` |
+| `operator_map/` | Operator 侧实测占据/frontier 图子包（`_common` / `poses` / `grid` / `snapshot` / `accumulator` / `__init__`，模块级不 import rclpy/Isaac）：`PosePairer`（按 stamp 最近邻 + 线性/球面插值）、`LevelTracker`/`LevelGrid`（按实测 z 分层、稀疏占据、frontier 与 unknown 下界估计）、`OccupancyAccumulator`（多帧累积 + 时钟/新鲜度/地面证据门）、`build_map_snapshot()` 一次性快照；拒绝 `ground_truth`/`gt_mesh`/`oracle_mesh` 与裸旋转扫描 | `build_map_snapshot()`、`OccupancyAccumulator.add_frame()/snapshot()` |
 | `pct_scan_waypoints.py` | `PctScanWaypointTracker` 继承 `NativeWaypointTracker`，只替换路线生产/跟随：写 `planner_request.json`、读 `planner_path.json`、记 `planner_provenance.jsonl`；`ContinuousScanFollower` 连续投影/前瞻跟随 native SCAN 曲线，不在样点处停车，只在最终目标做一次物理停车 | `PctScanWaypointTracker`、`ContinuousScanFollower.tick()` |
 | `pct_scan_worker.py` | 独立 ROS sidecar（不 import Isaac）：订阅去畸变云/LIO/VIO 与 SCAN 的 `bspline`/`trajectory_metadata`/`odometry_consumption_ack`/`route_definition`/`reference_status`，线程池里跑实测分层 3D PCT（多层测量 tomogram），把实测地图写成 `planner_measured_map.npz`、路线诊断写 `planner_global_route.json`；每次请求只管理自己启动的 `OwnedScan` 子进程；`build_scan()` 只构建已 checkout 的原生 SCAN 包 | `main(argv)`、`run(args)`、`OwnedScan` |
 | `render_diagnostics.py` | `capture_stage_receipt(stage, paths)`：在一次采集完成渲染后**只读** USD 与既有 Fabric 矩阵，返回可 JSON 化的场景状态收据；不刷新、不设 transform、不改 stage | `capture_stage_receipt()` |
