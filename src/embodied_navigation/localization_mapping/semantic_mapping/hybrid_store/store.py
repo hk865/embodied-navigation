@@ -618,8 +618,13 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             if revision is None:
                 continue
 
+            raw_depth_scale = row.get("depth_scale_m_per_unit", 0.001)
+            if isinstance(raw_depth_scale, (bool, np.bool_)):
+                if tolerate_invalid_frames:
+                    continue
+                raise ValueError(f"invalid depth_scale_m_per_unit for observation {oid!r}")
             try:
-                depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+                depth_scale = float(raw_depth_scale)
             except (TypeError, ValueError, OverflowError) as exc:
                 if tolerate_invalid_frames:
                     continue
@@ -637,10 +642,10 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             height, width = depth_m.shape
             dim_invalid = False
             for dim_key, actual_dim in (("height", int(height)), ("width", int(width))):
-                if dim_key not in meta or meta[dim_key] is None:
+                if dim_key not in meta:
                     continue
                 raw_dim = meta[dim_key]
-                if isinstance(raw_dim, bool):
+                if isinstance(raw_dim, (bool, np.bool_)):
                     dim_invalid = True
                     break
                 if isinstance(raw_dim, (int, np.integer)):
@@ -650,13 +655,15 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                         dim_invalid = True
                         break
                     exp_dim = int(raw_dim)
-                else:
+                elif isinstance(raw_dim, str):
                     try:
-                        raw_str = str(raw_dim).strip()
-                        exp_dim = int(raw_str)
-                    except (TypeError, ValueError, OverflowError):
+                        exp_dim = int(raw_dim.strip())
+                    except (ValueError, OverflowError):
                         dim_invalid = True
                         break
+                else:
+                    dim_invalid = True
+                    break
                 if exp_dim <= 0 or exp_dim != actual_dim:
                     dim_invalid = True
                     break
