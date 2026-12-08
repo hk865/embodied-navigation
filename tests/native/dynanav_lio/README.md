@@ -76,7 +76,7 @@ tests/native/dynanav_lio/
 
 ```sh
 source /opt/ros/jazzy/setup.bash
-export PROJECT_DATA_ROOT='/media/hyh001/新加卷/6.project_data'
+export PROJECT_DATA_ROOT="${PROJECT_DATA_ROOT:?set PROJECT_DATA_ROOT (see .env.example)}"
 CORE_PREFIX="$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/install/ros"
 DEPENDENCY_PREFIX="$PROJECT_DATA_ROOT/embodied-navigation/build_cache/native_validation_20261108T124116Z/project/install/ros"
 TEST_BUILD="$PROJECT_DATA_ROOT/embodied-navigation/build_cache/native-lio-check-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -92,11 +92,11 @@ ctest --test-dir "$TEST_BUILD" --output-on-failure
 
 ## 实测与旧 core 反例
 
-当前 post-VIO core 的 [build-identity.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/build-identity.json) 和 [test-result.txt](/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/test-result.txt) 记录 **2/2 CTest 通过，0.51 s**。它包括已修复的 LIO/lifecycle 和新 final-pose 发布契约，不是物理楼梯、视觉定位精度或完整导航验收。先前 lifetime prefix 的 1/1、0.28 s 是历史阶段结果，原二进制未被覆盖。
+当前 post-VIO core 的 `build-identity.json`（`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/build-identity.json`）和 `test-result.txt`（`$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_post_vio_20261109T052245Z/test-result.txt`）记录 **2/2 CTest 通过，0.51 s**。它包括已修复的 LIO/lifecycle 和新 final-pose 发布契约，不是物理楼梯、视觉定位精度或完整导航验收。先前 lifetime prefix 的 1/1、0.28 s 是历史阶段结果，原二进制未被覆盖。
 
 旧 offset core SHA256 `9f13c15ad9f326c55772066c12adc6378ddd463a96bff6b487c417c3c4913c51` 的构造器没有初始化 submap 指针；`ONLY_LIO` 又跳过 `initializeVIO`，析构会 delete 不确定指针。真实 gdb 曾定位析构 SIGSEGV，切换 DDS transport 没有消除根因。相同 poisoned-storage fixture 对旧 core 确定性失败，输出 `VIOManager did not initialize visual_submap ownership`，而不是让偶然清零的 allocator 隐藏错误。
 
-证据见[原始生命周期诊断](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-20261109-slam-landing-sdk200/verification/native-lifecycle-diagnosis/lifecycle-diagnosis.json)及同目录反例日志。[0004 patch](../../../third_party/fast_livo2/patches/0004-safe-uninitialized-vio-lifecycle.patch) 仅建立 null ownership，正常 LIVO 仍按原初始化分配 submap，没有改变估计数学。旧 core/prefix 与旧运行哈希保留，未被新构建覆盖。
+证据见原始生命周期诊断（`$PROJECT_DATA_ROOT/embodied-navigation/experiments/dynanav-20261109-slam-landing-sdk200/verification/native-lifecycle-diagnosis/lifecycle-diagnosis.json`）及同目录反例日志。[0004 patch](../../../third_party/fast_livo2/patches/0004-safe-uninitialized-vio-lifecycle.patch) 仅建立 null ownership，正常 LIVO 仍按原初始化分配 submap，没有改变估计数学。旧 core/prefix 与旧运行哈希保留，未被新构建覆盖。
 
 ## 限制
 

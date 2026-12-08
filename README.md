@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 盘点日期：2026-12-06 · 固定集成基线 `main @ 2144e5f`（`origin/main` 同 SHA）
+> 盘点日期：2026-12-07 · 固定集成基线 `main @ 16864a6`（`origin/main` 同 SHA，代码底座 `2144e5f`）
 
 Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统：仿真传感器 → FAST-LIVO2 定位建图 → PCT 全局 + 原生 SCAN 局部规划 → RouteTracker 跟踪 → RoboGauge MoE-CTS 关节执行，上层挂载 Agent 感知与控制介入层。
 
@@ -14,7 +14,7 @@ Unitree Go2 在 **Isaac Sim / DynaNav** 中的具身导航系统：仿真传感�
 
 | 视图 | 能力 | 边界 |
 | --- | --- | --- |
-| **`main @ 2144e5f` 已有** | FAST-LIVO2 前端、SLAM 后端基础、PCT/SCAN、RouteTracker、RoboGauge MoE-CTS 执行、既有语义/航点 Agent 接口、Phase 1–3 成果与 LIVO yaw/IMU 修复 | 这是当前 README 架构图和默认启动命令对应的代码状态 |
+| **`main @ 16864a6`（代码底座 `2144e5f`）已有** | FAST-LIVO2 前端、SLAM 后端基础、PCT/SCAN、RouteTracker、RoboGauge MoE-CTS 执行、既有语义/航点 Agent 接口、Phase 1–3 成果与 LIVO yaw/IMU 修复 | 这是当前 README 架构图和默认启动命令对应的代码状态 |
 | **活跃分支在研** | V4 Planar BA 启动器接线、多算法 SLAM 基准、动态 SLAM、本体联合 EKF、顶层 `agent/` 与 Habitat 官方 benchmark、B3/B4 混合记忆、4D 闭环、离线重建 | 均未合入 `main`；文件、命令和测试数必须绑定各自分支 SHA，不能当成 `main` 能力 |
 
 活跃开发通过独立验证后分批合入 `main`；阶段状态、验收门槛与真实分支头见 [ROADMAP](docs/plan/ROADMAP.md) 和 [TASKS](docs/plan/TASKS.md)。
@@ -147,10 +147,10 @@ python3 scripts/explore_waypoint_client.py stop --run-dir <RUN>
 # 语法编译检查
 PYTHONPATH=src python3 -B -m compileall -q src scripts
 
-# 单元测试：main @ 2144e5f 沿用 646/650 级别历史基线，验收以目标 SHA 实测为准
+# 单元测试：main @ 16864a6（代码底座 2144e5f）沿用 646/650 级别历史基线，验收以目标 SHA 实测为准
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 
-# 回归测试：main @ 2144e5f 沿用 60 条历史基线（本机 3 条按环境 skip）
+# 回归测试：main @ 16864a6（代码底座 2144e5f）沿用 60 条历史基线（本机 3 条按环境 skip）
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 
 # 原生源码 pin 校验与 PCT CPU 编译冒烟（不联网、不加载模型）
@@ -178,12 +178,14 @@ python3 docker/build_native.py --execute
 
 | 分支 | 用途 |
 | --- | --- |
-| `main` / `origin/main` | 唯一固定集成与发布基线；当前锚定 `2144e5f`，已包含 Phase 1–3 |
+| `main` / `origin/main` | 唯一固定集成与发布基线；当前锚定 `16864a6`（代码底座 `2144e5f`），已包含 Phase 1–3 与治理/标杆文档 |
 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9` | V4 后端累计与启动器接线，待完整 Isaac 在线闭环 |
-| `exp/slam-baselines-benchmark @ 2b3718f` | 多算法 SLAM 基准与学术评测规范修复 |
+| `exp/slam-baselines-benchmark @ 2b3718f` | 多算法 SLAM 基准与学术评测规范修复（已同步 `origin`） |
 | `exp/slam-dynamic-and-generalize @ 5555d55` | 动态 SLAM 与泛化 |
 | `exp/proprio-joint-ekf-tight-coupling @ b494469` | 本体联合 EKF |
-| `feat/b1-b3-b4-memory-integration @ e868a09` | Agent + 混合记忆 + 树图检索联合验收 |
+| `feat/b1-b3-b4-memory-integration @ a1f888e` | Agent + 混合记忆 + 树图检索联合验收（已吸收 Habitat 学术协议修复；远端 `e9ac5df`，本地领先 6） |
+| `fix/memory-retrieval-and-stop-gate @ 3a14185` | 记忆检索 M1–M4、停前门控 S1 fail-closed、`false_stops` 对齐与冻结清单校验 E1–E2（父基线 `a1f888e`；`1,161/1,161` + `60/60`（3 skip）全绿） |
+| `exp/step5-habitat-nav @ ed5196c` | `--base-url` 与通用 `step-*` 思考档位、`step-5` 真实 Habitat 具身导航验证（父基线 `3a14185`） |
 | `feat/4d-memory-and-embodied-loop @ d334324` | 4D 记忆与具身闭环 |
 | `exp/recon-3d-mesh-assets @ 4febc3d` | 离线重建与资产导出 |
 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL，禁止直接合并或清理 |
