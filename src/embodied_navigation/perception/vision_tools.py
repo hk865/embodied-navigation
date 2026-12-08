@@ -231,16 +231,17 @@ def ground_mask_with_depth(
     min_range_m: float = 0.25,
     max_range_m: float = 10.0,
     min_valid_pixels: int = 16,
+    K: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> dict[str, Any] | None:
-    """Backproject a 2D segmentation mask (or fallback box) into robot-local 3D Z-up coordinates.
+    """将二维分割掩码或回退边框反投影到机器人局部 Z 轴朝上三维坐标系。
 
-    Matches ``DepthOccupancyGrid`` pinhole camera geometry exactly:
-    ``x_cam = d`` (+forward), ``y_cam = -(u - cx) * d / fx`` (+left),
-    ``z_cam = -(v - cy) * d / fy + camera_height_m`` (+up above floor).
+    当显式提供相机内参矩阵 ``K`` 或光学外参 ``T_body_cam_optical`` 时按 6 自由度光学外参反投影；
+    未提供时退化为与 ``DepthOccupancyGrid`` 一致的水平针孔相机模型：
+    ``x_cam = d``（前向），``y_cam = -(u - cx) * d / fx``（左向），
+    ``z_cam = -(v - cy) * d / fy + camera_height_m``（相对地面的高度）。
 
-    Isolates the nearest foreground depth cluster anchored around the 25th depth
-    percentile so background walls visible through thin objects (even when >50% of
-    mask pixels bleed onto the background) never pull the 3D centroid off-object.
+    通过锚定在前景深度第 25 百分位附近的近距聚簇，避免掩码边缘渗入背景墙体导致中心偏移。
     """
     if depth_m is None or depth_m.ndim < 2 or depth_m.size == 0:
         return None
@@ -284,14 +285,28 @@ def ground_mask_with_depth(
     us = us[fg]
     ds = ds[fg]
 
-    fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
-    fy = fx
-    cx = 0.5 * w
-    cy = 0.5 * h
+    if K is not None:
+        K_mat = np.asarray(K, dtype=np.float64)
+        fx, fy, cx, cy = float(K_mat[0, 0]), float(K_mat[1, 1]), float(K_mat[0, 2]), float(K_mat[1, 2])
+    else:
+        fx = (0.5 * w) / math.tan(math.radians(float(hfov_deg)) * 0.5)
+        fy = fx
+        cx = 0.5 * w
+        cy = 0.5 * h
 
-    x_cam = ds
-    y_cam = -(us.astype(np.float64) - cx) * ds / fx
-    z_cam = -(vs.astype(np.float64) - cy) * ds / fy + float(camera_height_m)
+    if T_body_cam_optical is not None:
+        T_bc = np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
+        pts_opt = np.column_stack(
+            [(us.astype(np.float64) - cx) * ds / fx, (vs.astype(np.float64) - cy) * ds / fy, ds]
+        )
+        pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
+        x_cam = pts_body[:, 0]
+        y_cam = pts_body[:, 1]
+        z_cam = pts_body[:, 2]
+    else:
+        x_cam = ds
+        y_cam = -(us.astype(np.float64) - cx) * ds / fx
+        z_cam = -(vs.astype(np.float64) - cy) * ds / fy + float(camera_height_m)
 
     lx = float(np.median(x_cam))
     ly = float(np.median(y_cam))
@@ -435,8 +450,10 @@ def ground_detections_with_depth(
     apply_nms: bool = True,
     multilabel_cluster: bool = False,
     abstain_threshold: float = 0.25,
+    K: np.ndarray | Sequence[Sequence[float]] | None = None,
+    T_body_cam_optical: np.ndarray | Sequence[Sequence[float]] | None = None,
 ) -> list[GroundedDetection]:
-    """Ground a sequence of 2D vision detections into metric 3D ``GroundedDetection`` items."""
+    """将二维视觉检测框/掩码反投影接地为带度量尺度的三维 ``GroundedDetection``（支持内参 K 与 6-DoF 外参）。"""
     if multilabel_cluster:
         clustered = cluster_multilabel_detections(
             detections, abstain_threshold=abstain_threshold
@@ -461,6 +478,8 @@ def ground_detections_with_depth(
             min_range_m=min_range_m,
             max_range_m=max_range_m,
             min_valid_pixels=min_valid_pixels,
+            K=K,
+            T_body_cam_optical=T_body_cam_optical,
         )
         if g is None:
             continue

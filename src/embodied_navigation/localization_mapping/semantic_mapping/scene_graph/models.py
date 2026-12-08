@@ -67,6 +67,16 @@ class ObjectNode:
     room_id: str | None = None
 
 
+def normalize_producer(raw: Any, *, default: str = "unknown") -> str:
+    """归一化对象及关键帧观测来源标识，将 None、空串和字面字符串 'None' 统一收敛。"""
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text or text.casefold() == "none":
+        return default
+    return text
+
+
 def _validate_pose(matrix: Any) -> np.ndarray:
     """Validate finite 4x4 SE(3) rigid transform and return writable float64 copy."""
     return np.array(validate_rigid_pose(matrix), dtype=np.float64, copy=True)

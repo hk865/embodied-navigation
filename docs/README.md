@@ -8,7 +8,9 @@
 - [七层冻结基线 BASELINES](plan/BASELINES.md)：L1–L7 内部冻结基线、单卡 16 GB 与 Colab 1,000 CU 算力红线、标准化数据集与子模块边界。
 - [活体任务板 TASKS](plan/TASKS.md)：已完成 / 进行中 / 待办队列与远期触发式架构优化，每条任务带建议角色、对应模块与验收标准。
 - [活跃分支测试计划 TEST_PLANS](plan/TEST_PLANS.md)：每个活跃分支的合入验收清单、Phase 4 统一评测数据集（D1/D2/D3）与 `B0–B3` / 三条回环分支消融口径。
+- [全分支动态与记忆专项实验设计 BRANCH_EXPERIMENTS](plan/BRANCH_EXPERIMENTS.md)：聚焦 `E-DYN-1..5`（B6/本体观测/B7/B8/B2 动态闭环）、`E-MEM-1..4`（B3/B4/B1融合/B5/SKG）与 B1 2x2 分层消融及三波次排期。
 - 专题调研与决策蓝图 `plan/research/`：[2026-11 学术创新查重与论文方向总评](plan/research/2026-11-novelty-audit-and-directions.md)、[VLN 评测真相与「感知 + 记忆 + 失败驱动控制」演进总纲](plan/research/2026-11-vln-perception-memory-strategy-synthesis.md)、[3D/4D 空间表征、混合记忆检索、动态视觉-LiDAR 与算力策略 Trade-Off](plan/research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR 深度调研蓝图](plan/research/adr-0002-0003-0004-survey.md)、[四大方向入门精讲与总施工图](plan/research/four-directions-roadmap-and-blueprint.md)。
+- [全分支模块与数据流排障图谱](architecture/README.md)：主线、V4 SLAM 后端、本体运动观测器、Phase 5 Base 与 B1–B5、4D/主动 SLAM 共 16 条分支的模块图、数据流图、跨分支[记忆系统第一视角总览](architecture/04-memory-perspective-overview.md)与边界速查表。
 - 模块教程：[Agent 技能/工具/视频流与记忆教程](agent-tutorial/README.md) · [SLAM 前端至 V4 后端教程](slam-tutorial/README.md)。
 - 架构决策记录 `plan/adr/`（5 篇，状态与关联分支见各文件首部）：[ADR-0001](plan/adr/0001-livo-yaw-pipeline-overlap.md)（LIVO 独立 `yaw` 延迟决策与边界，已采纳）、[ADR-0002](plan/adr/0002-embodied-agent-async-and-map-outlook.md)（具身 Agent 异步行动、语义/动态地图与热路径演进备忘）、[ADR-0003](plan/adr/0003-streaming-fork-control-and-semantic-scene-graph.md)（单主干流式 Fork 异步控制、关键帧锚定语义图片图数据库与停驻期 ZUPT 约束；已按 ADR-0005 瘦身为事件驱动仲裁）、[ADR-0004](plan/adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)（面向 FAST-LIVO2 的增量 Mesh / 3DGS 演进与三层 SLAM 后端评测口径）、[ADR-0005](plan/adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)（因果关键帧与过程记忆、Mesh+骨架压缩预测底座、树/图检索与 3 主线 + 4D 8 分支规划）。
 - 协作、分支与提交规则以 [AGENTS.md](../AGENTS.md) 为准；项目整体入口见根 [README.md](../README.md)。

@@ -1,4 +1,4 @@
-"""OpenAI-compatible streaming multi-turn tool & reasoning transport for EmbodiedAgentRuntime."""
+"""面向 EmbodiedAgentRuntime 的 OpenAI 兼容流式多轮工具调用与推理传输层。"""
 
 from __future__ import annotations
 
@@ -32,12 +32,12 @@ def resolve_agent_thinking(
     base_timeout_s: float = 60.0,
     base_max_tokens: int = 16384,
 ) -> tuple[dict[str, Any] | None, float, int]:
-    """Return ``(extra_body, timeout_s, max_tokens)`` for multi-turn tool-calling models.
+    """返回多轮工具调用模型所需的 ``(extra_body, timeout_s, max_tokens)``。
 
-    Unlike single-shot JSON mode, ``deepseek-v4.1-flash`` streams native
-    ``reasoning_content`` cleanly alongside ``tool_calls`` when passed
-    ``{"thinking": {"type": "enabled"}}``, achieving high prefix KV-cache reuse
-    when ``reasoning_content`` is echoed back on assistant tool-call turns.
+    与单轮 JSON 模式不同，``deepseek-v4.1-flash`` 在传入
+    ``{"thinking": {"type": "enabled"}}`` 时可同时流式输出原生 ``reasoning_content``
+    与 ``tool_calls``；在助手工具调用轮次中原样回传 ``reasoning_content``
+    可获得很高的前缀 KV-cache 复用率。
     """
     m = str(model_id or "").lower()
     norm = str(mode or "default").strip().lower()
@@ -65,6 +65,17 @@ def resolve_agent_thinking(
             max(180.0, float(base_timeout_s)),
             max(16384, int(base_max_tokens)),
         )
+    if m.startswith("step-") or "/step-" in m:
+        if norm == "disabled":
+            return (None, max(60.0, float(base_timeout_s)), max(4096, int(base_max_tokens)))
+        if norm in ("medium", "high", "enabled"):
+            effort = "medium" if norm == "enabled" else norm
+            return (
+                {"reasoning_effort": effort},
+                max(180.0, float(base_timeout_s)),
+                max(16384, int(base_max_tokens)),
+            )
+        return (None, max(120.0, float(base_timeout_s)), max(8192, int(base_max_tokens)))
     return (None, max(45.0, float(base_timeout_s)), max(4096, int(base_max_tokens)))
 
 
@@ -76,10 +87,10 @@ def build_default_deepseek_fallback(
     timeout_s: float | None = None,
     supports_vision: bool | None = None,
 ) -> LlmClientConfig | None:
-    """Build a validated DSH / DeepSeek official fallback route when credentials exist.
+    """当存在可用凭据时，构建经过校验的 DSH / DeepSeek 官方备用路由。
 
-    Used to fail over seamlessly when the OpenCode Go gateway times out or returns 5xx/429
-    on ``deepseek-v4.1-flash``. Returns ``None`` if no DeepSeek API key is configured.
+    用于在 OpenCode Go 网关访问 ``deepseek-v4.1-flash`` 超时或返回 5xx/429 时
+    无缝故障转移。若未配置 DeepSeek API key 则返回 ``None``。
     """
     extra_body, resolved_to, max_toks = resolve_agent_thinking(
         model,
@@ -113,7 +124,7 @@ def build_default_deepseek_fallback(
 
 
 def _is_retryable_failover_error(error_reason: str) -> bool:
-    """True for gateway timeouts, 429, any 5xx, stream truncation/corruption, and network errors."""
+    """对于网关超时、429、任意 5xx、流截断/损坏以及网络错误返回 True。"""
     err = str(error_reason or "").lower()
     if not err:
         return False
@@ -124,6 +135,7 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
             "http_401",
             "http_403",
             "http_404",
+            "http_413",
             "http_422",
             "content_filter",
             "refusal",
@@ -132,7 +144,7 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
         )
     ):
         return False
-    # Match any HTTP 5xx status code (http_500..http_599)
+    # 匹配任意 HTTP 5xx 状态码（http_500..http_599）
     import re
 
     if re.search(r"http_5\d\d", err):
@@ -157,8 +169,12 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
 
 
 def _classify_http_error(status: int, body_bytes: bytes) -> str:
-    """Produce a bounded, sanitized error code from an HTTP >= 400 status & body."""
+    """根据 HTTP >= 400 状态码与响应体生成有界、脱敏的错误码。"""
     snippet = body_bytes[:400].decode("utf-8", errors="replace").lower()
+    if status == 413 or any(
+        kw in snippet for kw in ("request too large", "payload too large", "body too large")
+    ):
+        return "http_413:payload_too_large"
     if status == 400:
         if any(
             kw in snippet
@@ -167,15 +183,50 @@ def _classify_http_error(status: int, body_bytes: bytes) -> str:
             return "http_400:context_length"
         if any(kw in snippet for kw in ("content_filter", "policy", "safety", "refusal")):
             return "http_400:content_filter"
+        if any(
+            kw in snippet
+            for kw in (
+                "too many images",
+                "image limit",
+                "max images",
+                "payload too large",
+                "payload_too_large",
+                "payload size",
+                "payload limit",
+                "payload exceeds",
+                "size limit",
+                "too large",
+                "exceeds maximum",
+            )
+        ):
+            return "http_400:invalid_request:payload_or_images"
         return "http_400:invalid_request"
     return f"http_{int(status)}"
 
 
 def _classify_sse_error(err_obj: dict[str, Any]) -> str:
-    """Classify an inline SSE ``error`` JSON object into retryable vs non-retryable codes."""
+    """将内联 SSE ``error`` JSON 对象分类为可重试或不可重试错误码。"""
     raw = json.dumps(err_obj, ensure_ascii=False)[:300].lower()
     if any(kw in raw for kw in ("content_filter", "policy", "safety", "refusal")):
         return "content_filter_refusal"
+    if any(kw in raw for kw in ("request too large", "payload too large", "413")):
+        return "http_413:payload_too_large"
+    if any(
+        kw in raw
+        for kw in (
+            "too many images",
+            "image limit",
+            "max images",
+            "payload too large",
+            "payload_too_large",
+            "payload size",
+            "payload limit",
+            "payload exceeds",
+            "size limit",
+            "too large",
+        )
+    ):
+        return "http_400:invalid_request:payload_or_images"
     if any(kw in raw for kw in ("context_length", "maximum context", "too long")):
         return "http_400:context_length"
     if any(kw in raw for kw in ("invalid_request", "authentication", "unauthorized", "invalid_api_key")):
@@ -184,7 +235,7 @@ def _classify_sse_error(err_obj: dict[str, Any]) -> str:
 
 
 def _strip_images_for_text_only(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip ``image_url`` blocks when a fallback route declares ``supports_vision=False``."""
+    """当备用路由声明 ``supports_vision=False`` 时剥离 ``image_url`` 块。"""
     out: list[dict[str, Any]] = []
     for m in messages:
         content = m.get("content")
@@ -263,16 +314,16 @@ def _read_chunk_with_deadline(resp: http.client.HTTPResponse, conn: Any, deadlin
 
 
 class _SharedCircuitState:
-    """Thread-safe 3-state (closed / open / half_open) circuit breaker shared across clones."""
+    """在克隆客户端间共享的线程安全三态（closed / open / half_open）熔断器。"""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.state: str = "closed"  # "closed" | "open" | "half_open"
+        self.state: str = "closed"  # 状态取值："closed" | "open" | "half_open"
         self.cooldown_until: float = 0.0
         self.probe_in_flight: bool = False
 
     def acquire_primary_decision(self, now: float) -> tuple[bool, bool]:
-        """Return ``(try_primary, is_half_open_probe)`` atomically under lock."""
+        """在锁保护下原子地返回 ``(try_primary, is_half_open_probe)``。"""
         with self.lock:
             if self.state == "closed":
                 return True, False
@@ -282,7 +333,7 @@ class _SharedCircuitState:
                     self.probe_in_flight = True
                     return True, True
                 return False, False
-            # state == "half_open": only one probe in flight; concurrent workers use fallback
+            # state == "half_open" 时仅允许一个探测请求在途；并发工作线程走备用路由
             if not self.probe_in_flight:
                 self.probe_in_flight = True
                 return True, True
@@ -306,7 +357,7 @@ class _SharedCircuitState:
 
 
 class OpenCodeToolChatClient:
-    """SSE streaming OpenAI-compatible client with native ``tools``, reasoning, and failover routing."""
+    """支持原生 ``tools``、推理输出与故障转移路由的 SSE 流式 OpenAI 兼容客户端。"""
 
     def __init__(
         self,
@@ -325,7 +376,7 @@ class OpenCodeToolChatClient:
         self.fallback_served_turns: int = 0
 
     def clone_for_session(self, *, session_id: str | None = None) -> OpenCodeToolChatClient:
-        """Create a per-session client sharing circuit-breaker state with isolated session IDs."""
+        """创建一个共享熔断器状态但拥有独立会话 ID 的每会话客户端。"""
         import uuid
 
         def _clone_cfg(c: LlmClientConfig, explicit_sid: str | None = None) -> LlmClientConfig:
@@ -360,7 +411,7 @@ class OpenCodeToolChatClient:
         messages: list[dict[str, Any]],
         tools: Sequence[ToolSpec],
     ) -> AssistantTurn:
-        """Execute one multi-turn completion with unified failover & 3-state circuit breaker."""
+        """通过统一故障转移与三态熔断器执行一轮多轮补全请求。"""
         if not self.fallback_configs:
             return self._complete_on_config(self.config, messages, tools)
 
@@ -381,7 +432,7 @@ class OpenCodeToolChatClient:
                 if is_primary:
                     self._circuit.record_primary_success()
                     return turn
-                # Served by a fallback route
+                # 由备用路由提供服务
                 total_ms = (time.perf_counter() - t_total) * 1000.0
                 if try_primary and first_primary_err:
                     switched_note = f"{self.config.provider}:{self.config.model} ({first_primary_err})"
@@ -408,9 +459,10 @@ class OpenCodeToolChatClient:
                     provider_used=cfg.provider,
                     model_used=cfg.model or "",
                     fallback_switched_from=switched_note,
+                    attachments_omitted=turn.attachments_omitted,
                 )
 
-            # Route failed
+            # 当前路由失败
             last_turn = turn
             retryable = _is_retryable_failover_error(turn.error_reason)
             if is_primary:
@@ -418,7 +470,7 @@ class OpenCodeToolChatClient:
                 if retryable:
                     self._circuit.record_primary_failure(time.monotonic(), self.circuit_open_s)
                 elif is_probe:
-                    # Release half-open probe lock on non-retryable client error without opening circuit
+                    # 遇到不可重试的客户端错误时释放 half_open 探测锁，但不触发熔断打开
                     self._circuit.record_primary_success()
             if not retryable:
                 return turn
@@ -431,7 +483,7 @@ class OpenCodeToolChatClient:
         messages: list[dict[str, Any]],
         tools: Sequence[ToolSpec],
     ) -> AssistantTurn:
-        """Execute one streaming multi-turn completion on a specific ``LlmClientConfig``."""
+        """在指定的 ``LlmClientConfig`` 上执行一次流式多轮补全请求。"""
         req_messages = messages if cfg.supports_vision else _strip_images_for_text_only(messages)
         payload: dict[str, Any] = {
             "model": cfg.model,
@@ -506,7 +558,8 @@ class OpenCodeToolChatClient:
                 data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 return self._parse_non_stream_response(
-                    data, latency_ms=dt_ms, provider_used=cfg.provider, model_used=cfg.model or ""
+                    data, latency_ms=dt_ms, provider_used=cfg.provider, model_used=cfg.model or "",
+                    attachments_omitted=not cfg.supports_vision,
                 )
 
             content_parts: list[str] = []
@@ -633,6 +686,7 @@ class OpenCodeToolChatClient:
                     )
                 )
             return AssistantTurn(
+                attachments_omitted=not cfg.supports_vision,
                 content="".join(content_parts),
                 reasoning_content="".join(reasoning_parts),
                 tool_calls=tuple(calls),
@@ -667,6 +721,7 @@ class OpenCodeToolChatClient:
         latency_ms: float,
         provider_used: str = "",
         model_used: str = "",
+        attachments_omitted: bool = False,
     ) -> AssistantTurn:
         choices = data.get("choices") or []
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
@@ -707,6 +762,7 @@ class OpenCodeToolChatClient:
                     )
                 )
         return AssistantTurn(
+            attachments_omitted=attachments_omitted,
             content=content,
             reasoning_content=reasoning,
             tool_calls=tuple(calls),

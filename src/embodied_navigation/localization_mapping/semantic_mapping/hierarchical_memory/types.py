@@ -8,6 +8,10 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from embodied_navigation.localization_mapping.semantic_mapping.scene_graph.models import (
+    normalize_producer,
+)
+
 MEMORY_SCHEMA = "embodied_navigation.hierarchical_memory.v1"
 
 FAILURE_OUTCOMES = frozenset(
@@ -118,6 +122,45 @@ def _is_contiguous_token_subsequence(short: Sequence[str], long: Sequence[str]) 
     return False
 
 
+_RETRIEVAL_STOPWORDS = frozenset(
+    'a an the find locate look search for go navigate to of in on at near next '
+    'with by from please me that is it which and'.split()
+)
+
+_RETRIEVAL_ALIASES = {
+    'water heater': 'boiler',
+    'sofa': 'couch',
+    'pillow': 'cushion',
+    'carpet': 'rug',
+    'television': 'tv',
+    'refrigerator': 'fridge',
+    'bedside table': 'nightstand',
+    'armchair': 'chair',
+    'trash can': 'bin',
+    'garbage can': 'bin',
+    'garbage': 'bin',
+    'basin': 'sink',
+}
+
+
+def _retrieval_tokens(text: str | None) -> list[str]:
+    words = _tokenize_list(text)
+    result: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        index += 1
+        if index < len(words):
+            phrase = f'{word} {words[index]}'
+            if phrase in _RETRIEVAL_ALIASES:
+                result.append(_RETRIEVAL_ALIASES[phrase])
+                index += 1
+                continue
+        if word not in _RETRIEVAL_STOPWORDS:
+            result.append(_RETRIEVAL_ALIASES.get(word, word))
+    return result
+
+
 def _label_match_score(query: str | None, candidate_label: str) -> float:
     """Return semantic match specificity (>0 if matched, 0.0 if unrelated).
 
@@ -126,8 +169,8 @@ def _label_match_score(query: str | None, candidate_label: str) -> float:
     """
     if not query:
         return 1.0
-    q_list = _tokenize_list(query)
-    c_list = _tokenize_list(candidate_label)
+    q_list = _retrieval_tokens(query)
+    c_list = _retrieval_tokens(candidate_label)
     if not q_list or not c_list:
         return 0.0
     if q_list == c_list:
@@ -142,8 +185,6 @@ def _label_match_score(query: str | None, candidate_label: str) -> float:
     if overlap == 0:
         return 0.0
     recall = overlap / len(q_toks)
-    if len(q_toks) >= 2 and recall < 0.5:
-        return 0.0
     jaccard = overlap / len(q_toks | c_toks)
     return 20.0 * recall + 10.0 * jaccard
 
@@ -359,6 +400,7 @@ class ZoneCoverageMeta:
         )
 
 
+
 @dataclass
 class ObjectEvidenceMeta:
     """Revision, freshness, epistemic status, and rich indexing metadata for an object."""
@@ -383,6 +425,11 @@ class ObjectEvidenceMeta:
     last_verified_label: str = ""
     last_verified_world_xyz: tuple[float, float, float] | None = None
     keyframe_local_obs: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    # 按观测关键帧 ID 记录已验证标签、世界坐标及逐帧来源 producer，避免多视角融合覆盖或借用身份
+    keyframe_verified_obs: dict[str, tuple[str, tuple[float, float, float], str]] = field(
+        default_factory=dict
+    )
+    instance_version: int = 1
     epistemic_status: str = "tentative"
     refuted_labels: tuple[str, ...] = ()
     label_scores: dict[str, float] = field(default_factory=dict)
@@ -396,7 +443,7 @@ class ObjectEvidenceMeta:
             "confidence": round(self.confidence, 3),
             "stale": self.stale,
             "stale_reason": self.stale_reason,
-            "producer": self.producer,
+            "producer": normalize_producer(self.producer),
             "range_source": self.range_source,
             "evidence_frame": self.evidence_frame,
             "evidence_stamp_s": self.evidence_stamp_s,
@@ -422,6 +469,21 @@ class ObjectEvidenceMeta:
             out["keyframe_local_obs"] = {
                 kid: [round(v, 4) for v in xyz] for kid, xyz in self.keyframe_local_obs.items()
             }
+        if self.keyframe_verified_obs:
+            out["keyframe_verified_obs"] = {
+                kid: {
+                    "label": item[0],
+                    "world_xyz": [round(v, 4) for v in item[1]],
+                    "producer": (
+                        normalize_producer(item[2])
+                        if len(item) >= 3
+                        else "unknown"
+                    ),
+                }
+                for kid, item in self.keyframe_verified_obs.items()
+            }
+        if int(self.instance_version) != 1:
+            out["instance_version"] = int(self.instance_version)
         if self.epistemic_status != "tentative":
             out["epistemic_status"] = self.epistemic_status
         if self.refuted_labels:
@@ -454,6 +516,22 @@ class ObjectEvidenceMeta:
                     kf_obs[str(kid)] = _finite_xyz(xyz, "keyframe_local_obs")
                 except ValueError:
                     continue
+        raw_kf_ver = data.get("keyframe_verified_obs") or {}
+        kf_ver: dict[str, tuple[str, tuple[float, float, float], str]] = {}
+        if isinstance(raw_kf_ver, dict):
+            for kid, entry in raw_kf_ver.items():
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    lbl = str(entry.get("label", "")).strip()
+                    xyz = _finite_xyz(entry.get("world_xyz", ()), "keyframe_verified_obs")
+                    # 历史 JSON 缺省或无效三元组 producer 时禁止继承对象级传感器来源，统一记为 unknown
+                    prod = normalize_producer(entry.get("producer"))
+                    if lbl:
+                        kf_ver[str(kid)] = (lbl, xyz, prod)
+                except ValueError:
+                    continue
+        inst_ver = max(1, int(data.get("instance_version", 1)))
         stamp_raw = data.get("evidence_stamp_s")
         raw_attrs = data.get("attributes") or ()
         attrs = tuple(str(a).strip() for a in raw_attrs if str(a).strip())
@@ -479,7 +557,7 @@ class ObjectEvidenceMeta:
             confidence=float(data.get("confidence", 1.0)),
             stale=bool(data.get("stale", False)),
             stale_reason=str(data.get("stale_reason", "")),
-            producer=str(data.get("producer", "hierarchical_memory")),
+            producer=normalize_producer(data.get("producer", "hierarchical_memory")),
             range_source=str(data.get("range_source", "memory_anchor")),
             evidence_frame=data.get("evidence_frame"),
             evidence_stamp_s=(None if stamp_raw is None else float(stamp_raw)),
@@ -493,6 +571,8 @@ class ObjectEvidenceMeta:
             last_verified_label=str(data.get("last_verified_label", "")).strip(),
             last_verified_world_xyz=last_ver_xyz,
             keyframe_local_obs=kf_obs,
+            keyframe_verified_obs=kf_ver,
+            instance_version=inst_ver,
             epistemic_status=ep_status,
             refuted_labels=refuted,
             label_scores=lscores,

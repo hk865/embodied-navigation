@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -23,7 +23,52 @@ from .types import (
     _tokenize,
     _tokenize_list,
     _xy_dist,
+    normalize_producer,
 )
+
+
+def viewpoint_standoff_m(profile: str | None, horizontal_dist_m: float) -> float | None:
+    """精停 profile 的自动退让量：近距收至 0.15 m，远距按 profile 收敛；standard 返回 None。"""
+    p = str(profile or "standard").strip().lower()
+    if p == "stretch_viewpoint":
+        return 0.15 if horizontal_dist_m <= 1.50 else 0.25
+    if p == "strict_viewpoint":
+        return 0.15 if horizontal_dist_m <= 1.25 else 0.40
+    return None
+
+
+def original_standoff_projection(center_xyz: Sequence[float], robot_xyz: Sequence[float],
+                                 standoff_m: float) -> tuple[float, float]:
+    """旧版解析退让：沿物体中心→机器人方向后退 standoff_m，过近时保持原地不动。"""
+    dx = float(robot_xyz[0]) - float(center_xyz[0])
+    dy = float(robot_xyz[1]) - float(center_xyz[1])
+    xy_norm = math.hypot(dx, dy)
+    if xy_norm <= max(0.25, float(standoff_m)):
+        return float(robot_xyz[0]), float(robot_xyz[1])
+    return (float(center_xyz[0]) + dx / xy_norm * float(standoff_m),
+            float(center_xyz[1]) + dy / xy_norm * float(standoff_m))
+
+
+def project_object_xy(
+    center_xyz: Sequence[float],
+    robot_xyz: Sequence[float],
+    *,
+    standoff_m: float,
+    approach_xy: Callable[[Sequence[float], Sequence[float]], tuple[float, float] | None]
+    | None = None,
+) -> tuple[tuple[float, float], float] | None:
+    """把物体中心投影为 M* 站位，返回 (goal_xy, 距机器人三维距离)。
+
+    精停回调能在实测栅格上给出最近可通行足印时优先采用；跨楼层目标沿用解析退让，
+    回调失败则返回 None 由调用方丢弃该候选。
+    """
+    pos = np.asarray(_finite_xyz(robot_xyz, "robot_xyz"), dtype=np.float64)
+    center = np.asarray(center_xyz, dtype=np.float64).reshape(3)
+    dist_m = float(np.linalg.norm(center - pos))
+    if approach_xy is None or abs(float(center[2]) - float(pos[2])) > 1.0:
+        return original_standoff_projection(center, pos, standoff_m), dist_m
+    xy = approach_xy(center, pos)
+    return None if xy is None else ((float(xy[0]), float(xy[1])), dist_m)
 
 
 class _HierarchicalRetrievalMixin:
@@ -711,31 +756,29 @@ class _HierarchicalRetrievalMixin:
         target_label: str | None = None,
         standoff_m: float = 1.0,
         max_candidates: int = 3,
+        approach_xy: Callable[[Sequence[float], Sequence[float]], tuple[float, float] | None]
+        | None = None,
     ) -> list[dict[str, Any]]:
-        """Project globally remembered target objects into safe standoff M1..M* goto candidates."""
+        """Project globally remembered target objects into safe standoff M1..M* goto candidates.
+
+        ``approach_xy`` 为精停 profile 的实测站位投影回调；缺省时完全沿用解析退让旧行为。
+        """
         pos = np.asarray(_finite_xyz(robot_xyz, "robot_xyz"), dtype=np.float64)
         matches = self.l2_submap_entities(label=target_label, include_stale=False)["objects"]
         if not matches:
             return []
 
-        ranked: list[tuple[float, float, dict[str, Any]]] = []
+        ranked: list[tuple[float, float, float, dict[str, Any]]] = []
         for obj in matches:
-            obj_xyz = np.asarray(obj["world_xyz"], dtype=np.float64)
-            delta = pos - obj_xyz
-            xy_norm = math.hypot(float(delta[0]), float(delta[1]))
-            if xy_norm > max(0.25, standoff_m):
-                ux, uy = float(delta[0]) / xy_norm, float(delta[1]) / xy_norm
-                goal_x = float(obj_xyz[0] + ux * standoff_m)
-                goal_y = float(obj_xyz[1] + uy * standoff_m)
-            else:
-                goal_x, goal_y = float(pos[0]), float(pos[1])
             node = self.graph.objects.get(obj["object_id"])
-            goal_z = (
-                self._support_z_for_object(node)
-                if node is not None
-                else float(obj_xyz[2])
+            goal_z = (self._support_z_for_object(node) if node is not None
+                      else float(obj["world_xyz"][2]))
+            projection = project_object_xy(
+                obj["world_xyz"], pos, standoff_m=standoff_m, approach_xy=approach_xy
             )
-            dist_to_obj = float(np.linalg.norm(obj_xyz - pos))
+            if projection is None:
+                continue
+            (goal_x, goal_y), dist_to_obj = projection
             ranked.append(
                 (
                     -float(obj.get("match_score", 1.0)),
@@ -788,7 +831,8 @@ class _HierarchicalRetrievalMixin:
         """Verify whether an agent's STOP claim is geometrically & freshly supported."""
         pos = _finite_xyz(robot_xyz, "robot_xyz")
         max_dist = self.default_stop_radius_m if stop_radius_m is None else float(stop_radius_m)
-        excluded_set = {str(p).strip() for p in excluded_producers if str(p).strip()}
+        # 无论调用方是否传入 excluded_producers，默认强制拒绝未知来源 ("unknown") 的历史/缺失三元组
+        excluded_set = {normalize_producer(p) for p in excluded_producers if p is not None and str(p).strip()} | {"unknown"}
         robot_floor = self._floor_for_robot(pos)
 
         object_requested = (target_object_id is not None) or (target_label is not None)
@@ -820,9 +864,24 @@ class _HierarchicalRetrievalMixin:
             verified_matches: list[ObjectNode] = []
             for obj in raw_matches:
                 meta = self._object_meta.get(obj.object_id)
-                prod = meta.producer if meta is not None else obj.producer
-                if prod in excluded_set or obj.producer in excluded_set:
-                    continue
+                if (
+                    require_current_keyframe_id is not None
+                    and meta is not None
+                    and require_current_keyframe_id in meta.keyframe_verified_obs
+                ):
+                    kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
+                    kf_prod = (
+                        normalize_producer(kf_item[2])
+                        if len(kf_item) >= 3
+                        else "unknown"
+                    )
+                    if kf_prod in excluded_set:
+                        continue
+                else:
+                    prod = normalize_producer(meta.producer if meta is not None else obj.producer)
+                    obj_prod = normalize_producer(obj.producer)
+                    if prod in excluded_set or obj_prod in excluded_set:
+                        continue
                 verified_matches.append(obj)
 
             if not verified_matches:
@@ -878,24 +937,25 @@ class _HierarchicalRetrievalMixin:
                 in_cur_kf = True
                 eval_xyz = np.asarray(obj.world_center_xyz, dtype=np.float64)
                 if require_current_keyframe_id is not None:
-                    last_kf = meta.last_observed_keyframe_id if meta is not None else None
-                    kf_match = (
-                        obj.anchor_keyframe_id == require_current_keyframe_id
-                        or last_kf == require_current_keyframe_id
-                    )
-                    # Current-frame STOP must match the CURRENT frame's observed label & measured point
-                    # (never allowing a coarser current detection or older closer measurement to vouch).
-                    cur_label = (
-                        meta.last_verified_label
-                        if (meta is not None and meta.last_verified_label)
-                        else obj.label
-                    )
-                    lbl_ok = True if target_label is None else _label_strict_match(
-                        target_label, cur_label, allowed_aliases
-                    )
-                    in_cur_kf = bool(kf_match and lbl_ok)
-                    if in_cur_kf and meta is not None and meta.last_verified_world_xyz is not None:
-                        eval_xyz = np.asarray(meta.last_verified_world_xyz, dtype=np.float64)
+                    if meta is not None and require_current_keyframe_id in meta.keyframe_verified_obs:
+                        kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
+                        cur_label = kf_item[0]
+                        cur_world_xyz = kf_item[1]
+                        cur_producer = (
+                            normalize_producer(kf_item[2])
+                            if len(kf_item) >= 3
+                            else "unknown"
+                        )
+                        lbl_ok = True if target_label is None else _label_strict_match(
+                            target_label, cur_label, allowed_aliases
+                        )
+                        in_cur_kf = bool(lbl_ok and (cur_producer not in excluded_set))
+                        if in_cur_kf:
+                            eval_xyz = np.asarray(cur_world_xyz, dtype=np.float64)
+                    else:
+                        # 严格当前帧验证只认 keyframe_verified_obs 中的本帧三元组实测记录；
+                        # 不再回退信任缺少逐帧记录的对象级 last_verified_label / anchor_keyframe_id。
+                        in_cur_kf = False
                 dist = float(np.linalg.norm(eval_xyz - np.asarray(pos)))
                 obj_floor = self._floor_for_object(obj)
                 support_z = self._support_z_for_object(obj)

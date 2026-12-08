@@ -25,6 +25,7 @@ from .models import (
     _validate_pose,
     _validate_sector_clearances,
     _validate_vec3,
+    normalize_producer,
 )
 from .topology import _SceneGraphTopologyMixin
 
@@ -686,7 +687,10 @@ class KeyframeSceneGraph(_SceneGraphTopologyMixin):
         for row in data.get("doorways", []):
             graph.doorways.append(DoorwayEdge(**row))
         for row in data.get("objects", []):
-            node = ObjectNode(**row)
+            # 在反序列化旧场景图边界即对 producer 执行归一化，避免 null/空串/"NoNe" 绕过信任策略
+            row_norm = dict(row)
+            row_norm["producer"] = normalize_producer(row_norm.get("producer"))
+            node = ObjectNode(**row_norm)
             graph.objects[node.object_id] = node
             if node.object_id.startswith("obj_") and node.object_id[4:].isdigit():
                 graph._next_object_seq = max(

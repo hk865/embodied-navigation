@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TD
   CLI["scripts/run_habitat_agent_eval.py (241 行)"] --> POOL["agent/adapters/habitat_scene_pool.py · run_concurrent_scene_sessions"]
-  CLI --> RUNNER["agent/adapters/habitat_runner.py · HabitatAgentRunner"]
+  CLI --> RUNNER["agent/adapters/habitat_runner/ · HabitatAgentRunner"]
 
   subgraph TIER2["Tier 2 · 多会话隔离并发层 (每会话独立记忆 + 上下文 + 轻量 VisionClient + 路由客户端)"]
     S1["Session 1 · EmbodiedAgentRuntime + PrefixStableContext + HierarchicalMemoryStore"]
@@ -103,12 +103,12 @@ src/embodied_navigation/agent/
 │   └── embodied_prompts.py       # 150 行：AGENT_RUNTIME_SYSTEM_PROMPT、build_vlm_region_summarizer（仅走主路由）
 ├── tools/                        # 通用具身工具集与可插拔终止验证门
 │   ├── __init__.py               # 19 行
-│   ├── embodied_tools.py         # 785 行：navigate_to / traverse_stairs / scan / maneuver / inspect_vision / query_world / get_evidence / update_belief / finish_task
+│   ├── embodied_tools/           # 工具契约与处理器子包（__init__ / context / navigation / memory_vision / builder）
 │   └── verifiers.py              # 201 行：ObjectNavFinishVerifier（易混淆类一票否决 + table 低分门控）、ReportFinishVerifier
 └── adapters/                     # 环境适配器（将底层仿真/机器人栈接入统一 WorldDaemon 接口）
     ├── __init__.py               # 21 行
     ├── habitat_daemon.py         # 618 行：HabitatWorldDaemon（自更新感知、Set-Cover 纹理帧、几何+语义区域记忆、2.5D 平面图）
-    ├── habitat_runner.py         # 916 行：HabitatAgentRunner（兼容独占 sim 与 SharedHabitatSceneHost、确定性会话 RNG、逐原子步预算提交、跨层楼梯通行）
+    ├── habitat_runner/           # HabitatAgentRunner 子包（__init__ / sim_helpers / stepping / runner）
     └── habitat_scene_pool.py     # 561 行：SharedHabitatSceneHost（单 EGL 线程 Actor 队列 + generation 句柄 + 重入防护）、HabitatSessionProxy、run_concurrent_scene_sessions
 ```
 

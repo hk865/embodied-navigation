@@ -1,4 +1,4 @@
-"""Task-agnostic multi-turn ReAct / tool-calling EmbodiedAgentRuntime."""
+"""任务无关的多轮 ReAct / 工具调用 EmbodiedAgentRuntime。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from embodied_navigation.agent.runtime.types import (
     AssistantTurn,
     FinishCheckResult,
     ImageAttachment,
+    StrictIngestParityError,
     ToolCall,
     ToolResult,
     ToolSpec,
@@ -26,7 +27,7 @@ ToolHandler = Callable[[ToolCall], ToolResult]
 
 @dataclass
 class AgentRunResult:
-    """Execution outcome, tool history, and full CoT/token telemetry for one task."""
+    """单次任务的执行结果、工具调用历史以及完整的思维链/token 遥测信息。"""
 
     completed: bool
     termination_reason: str
@@ -38,7 +39,7 @@ class AgentRunResult:
 
 
 class EmbodiedAgentRuntime:
-    """General multi-turn tool-calling agent runtime decoupled from specific tasks."""
+    """与具体任务解耦的通用多轮工具调用 Agent 运行时。"""
 
     def __init__(
         self,
@@ -68,7 +69,7 @@ class EmbodiedAgentRuntime:
         self._handlers: dict[str, ToolHandler] = {}
 
     def register_tool(self, spec: ToolSpec, handler: ToolHandler) -> None:
-        """Register an agent-callable tool with its JSON schema and handler."""
+        """注册一个可供 Agent 调用的工具及其 JSON schema 与处理函数。"""
         self._specs[spec.name] = spec
         self._handlers[spec.name] = handler
 
@@ -135,6 +136,8 @@ class EmbodiedAgentRuntime:
 
         try:
             raw_res = handler(call)
+        except StrictIngestParityError:
+            raise
         except Exception as exc:
             raw_res = ToolResult(
                 call_id=call.call_id,
@@ -154,7 +157,7 @@ class EmbodiedAgentRuntime:
         append_transition: bool = False,
         transition_prompt: str = "",
     ) -> AgentRunResult:
-        """Run one multi-turn agent loop until finished, atomic budget exhausted, or optional turn cap."""
+        """运行多轮 Agent 循环，直至任务完成、原子预算耗尽或达到可选轮次上限。"""
         if append_transition:
             self.context.append_subtask_transition(
                 transition_prompt,
@@ -187,13 +190,23 @@ class EmbodiedAgentRuntime:
                 break
 
             compaction_receipt: dict[str, Any] | None = None
-            if self.context.needs_compaction():
+            image_offload_receipt: dict[str, Any] | None = None
+            if self.context.needs_token_compaction():
                 ms_text = (
                     self.world_milestone_fn(task_label)
                     if self.world_milestone_fn is not None
                     else f"Active task: {task_label or 'unspecified'}."
                 )
                 compaction_receipt = self.context.compact(ms_text)
+            elif self.context.needs_image_offload():
+                image_offload_receipt = self.context.offload_oldest_images()
+                if self.context._exceeds_image_or_payload_limits() and len(self.context._turn_groups) > 1:
+                    ms_text = (
+                        self.world_milestone_fn(task_label)
+                        if self.world_milestone_fn is not None
+                        else f"Active task: {task_label or 'unspecified'}."
+                    )
+                    compaction_receipt = self.context.compact(ms_text)
 
             messages = self.context.build_messages()
             turn: AssistantTurn = self.chat_client.complete_turn(
@@ -231,6 +244,8 @@ class EmbodiedAgentRuntime:
                 trace_row["error_reason"] = turn.error_reason
             if compaction_receipt is not None:
                 trace_row["compaction"] = compaction_receipt
+            if image_offload_receipt is not None:
+                trace_row["image_offload"] = image_offload_receipt
 
             if turn.fallback:
                 consecutive_transport_errors += 1
@@ -238,9 +253,15 @@ class EmbodiedAgentRuntime:
                 if "content_filter" in turn.error_reason:
                     termination_reason = turn.error_reason
                     break
-                if (
-                    "context_length" in turn.error_reason
-                    and len(self.context._turn_groups) > 1
+                if any(
+                    tok in turn.error_reason
+                    for tok in (
+                        "context_length",
+                        "http_413",
+                        "http_400:invalid_request:payload_or_images",
+                    )
+                ) and (
+                    len(self.context._turn_groups) > 1 or self.context.active_image_count() > 0
                 ):
                     ms_text = (
                         self.world_milestone_fn(task_label)
@@ -253,6 +274,7 @@ class EmbodiedAgentRuntime:
                     break
                 continue
             consecutive_transport_errors = 0
+            self.context.acknowledge_frame_delivery(messages, omitted=turn.attachments_omitted)
 
             if not turn.tool_calls:
                 consecutive_non_tool += 1

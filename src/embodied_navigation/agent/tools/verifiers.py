@@ -1,18 +1,27 @@
-"""Pluggable BeforeFinishHook task verifiers (ObjectNav, EQA, mapping reports)."""
+"""可插拔的 BeforeFinishHook 任务完成校验器（ObjectNav、EQA、建图报告）。"""
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
+
 from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
+from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+from embodied_navigation.agent.tools.observation_views import (
+    SURROUND_VIEW_SPECS,
+    measure_detection_foreground_surface,
+)
+from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
 )
 
 
 class ObjectNavFinishVerifier:
-    """Sensor-only BeforeFinishHook enforcing current-frame proximity and mask consensus."""
+    """仅依赖传感器的 BeforeFinishHook，强制检查当前帧接近度与分割掩码共识。"""
 
     def __init__(
         self,
@@ -20,14 +29,56 @@ class ObjectNavFinishVerifier:
         daemon: Any,
         target_category: str,
         stop_radius_m: float,
+        max_surface_distance_m: float | None = None,
+        min_forward_clearance_m: float = 0.40,
+        stop_advances_subtask: bool = False,
+        pre_stop_sensor_gate: bool = False,
+        max_pre_stop_rejects: int = 2,
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
         self.daemon = daemon
         self.target_category = str(target_category).strip()
         self.stop_radius_m = float(stop_radius_m)
+        self.max_surface_distance_m = (
+            float(max_surface_distance_m)
+            if max_surface_distance_m is not None and float(max_surface_distance_m) > 0.0
+            else None
+        )
+        self.min_forward_clearance_m = max(0.0, float(min_forward_clearance_m))
+        self.stop_advances_subtask = bool(stop_advances_subtask)
+        self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
+        self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
+        self.pre_stop_rejects = 0
+        self.pre_stop_reject_reasons: list[str] = []
+        # 分别记录前视证据拒绝和子任务停前拒绝。
+        self.front_evidence_rejects = 0
+        self.front_evidence_reject_reasons: list[str] = []
         self.on_attempt_cb = on_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
+
+    def _finalize_gate_result(self, res: FinishCheckResult) -> FinishCheckResult:
+        """统一收口停前门控结果：分列记录前视证据拒绝与 B1 首停限次状态。"""
+        meta = dict(res.metadata)
+        meta["stop_decision"] = "accept" if res.allowed else "reject"
+        reason = res.reason
+        if not res.allowed:
+            self.front_evidence_rejects += 1
+            self.front_evidence_reject_reasons.append(str(reason))
+            if self.stop_advances_subtask:
+                self.pre_stop_rejects += 1
+                self.pre_stop_reject_reasons.append(str(reason))
+                meta["pre_stop_reject_count"] = self.pre_stop_rejects
+                meta["max_pre_stop_rejects"] = self.max_pre_stop_rejects
+                meta["front_evidence_reject_count"] = self.front_evidence_rejects
+                meta["budget_exhausted"] = self.pre_stop_rejects >= self.max_pre_stop_rejects
+                return FinishCheckResult(allowed=False, reason=reason, metadata=meta)
+        elif self.stop_advances_subtask:
+            reason = "subtask_stop"
+        res = FinishCheckResult(allowed=res.allowed, reason=reason, metadata=meta)
+        if self.on_attempt_cb:
+            self.on_attempt_cb(res)
+        return res
 
     def __call__(self, call: ToolCall) -> FinishCheckResult:
         claimed = call.arguments.get("target_label")
@@ -39,17 +90,36 @@ class ObjectNavFinishVerifier:
             res = FinishCheckResult(
                 allowed=False,
                 reason="target_label_mismatch",
-                metadata={"claimed": claimed, "expected": self.target_category},
+                metadata={
+                    "stop_decision": "reject",
+                    "claimed": claimed,
+                    "expected": self.target_category,
+                    "hint": (
+                        f"STOP rejected: target_label '{claimed}' does not match '{self.target_category}'. "
+                        f"Pass target_label='{self.target_category}' or omit target_label."
+                    ),
+                },
+            )
+            if self.on_attempt_cb and not self.stop_advances_subtask:
+                self.on_attempt_cb(res)
+            return res
+
+        if self.stop_advances_subtask and not self.pre_stop_sensor_gate:
+            res = FinishCheckResult(
+                allowed=True,
+                reason="subtask_stop",
+                metadata={"stop_decision": "bypassed_sensor_gate_disabled"},
             )
             if self.on_attempt_cb:
                 self.on_attempt_cb(res)
             return res
 
-        robot_mem, _, _ = self.daemon.agent_pose()
+        robot_mem, yaw_rad, _ = self.daemon.agent_pose()
         kf_id = self.daemon.current_kf_id
+        best_det: Any = None
 
-        # Confusable-class & low-score stop guard on current frame detections (prevents
-        # bedroom nightstands/dressers/consoles from slipping past a 'table' stop gate).
+        # 当前帧检测结果的易混淆类别与低置信度停止拦截（防止卧室床头柜/
+        # 斗柜/玄关桌绕过 'table' 停止门控，并防止镜面/窗户/门框误触发 'mirror' 早停）。
         _CONFUSABLE_FOR_TARGET: dict[str, frozenset[str]] = {
             "table": frozenset(
                 {
@@ -71,12 +141,28 @@ class ObjectNavFinishVerifier:
             "chair": frozenset({"bed", "couch", "sofa", "table", "cabinet", "toilet"}),
             "couch": frozenset({"bed", "chair", "table", "ottoman", "bench"}),
             "bed": frozenset({"couch", "sofa", "table", "dresser"}),
+            "mirror": frozenset({"window", "window with daylight", "glass", "door", "picture", "painting", "tv", "screen"}),
         }
         _MIN_TARGET_SCORE: dict[str, float] = {"table": 0.45}
 
         if self.daemon.vision_has_seg and self.daemon.current_detections:
-            conf_set = _CONFUSABLE_FOR_TARGET.get(self.target_category, frozenset())
-            min_req = _MIN_TARGET_SCORE.get(self.target_category, 0.35)
+            target = self.target_category.strip().casefold()
+            conf_set = _CONFUSABLE_FOR_TARGET.get("couch" if target == "sofa" else target, frozenset())
+            # 只把严格标签匹配器区分的近义标签作为竞争类别。
+            label_groups = (
+                ("carpet", "rug"), ("flower vase", "vase", "bowl"),
+                ("pillow", "cushion"), ("boiler", "water heater"),
+                ("sofa", "couch"), ("tv", "monitor", "television"),
+            )
+            competing_labels = {
+                label for group in label_groups if target in group
+                for label in group if not label_strict_match(target, label)
+            }
+
+            def is_confusable(label: str) -> bool:
+                return label in competing_labels or any(cf in label for cf in conf_set)
+
+            min_req = _MIN_TARGET_SCORE.get(target, 0.35)
             near_matches = [
                 g
                 for g in self.daemon.current_detections
@@ -84,34 +170,43 @@ class ObjectNavFinishVerifier:
                 and float(g.surface_distance_m) <= (self.stop_radius_m + 0.6)
             ]
             if near_matches:
-                best_det = max(near_matches, key=lambda d: float(d.score))
-                conf_winner: tuple[str, float] | None = None
-                for clbl, csc in (best_det.candidate_scores or {}).items():
-                    cl_norm = str(clbl).strip().lower()
-                    if (
-                        any(cf in cl_norm for cf in conf_set)
-                        and float(csc) >= float(best_det.score) - 0.08
-                    ):
-                        if conf_winner is None or float(csc) > conf_winner[1]:
-                            conf_winner = (cl_norm, float(csc))
-                # Also check spatially overlapping stronger confusable detection on the same frame
-                if conf_winner is None and conf_set:
-                    for other in self.daemon.current_detections:
-                        ol_norm = str(other.label).strip().lower()
-                        if not any(cf in ol_norm for cf in conf_set):
-                            continue
-                        dx = float(other.local_xyz[0]) - float(best_det.local_xyz[0])
-                        dy = float(other.local_xyz[1]) - float(best_det.local_xyz[1])
-                        if math.hypot(dx, dy) <= 0.65 and float(other.score) >= float(best_det.score) - 0.05:
-                            conf_winner = (ol_norm, float(other.score))
-                            break
-                if best_det.abstain or conf_winner is not None:
-                    cname = conf_winner[0] if conf_winner is not None else "ambiguous_confusor"
+                # 逐个评估近距同类检测是否被混淆类别压倒，避免单块噪声检测连累同帧的清晰目标实例
+                clean_matches: list[Any] = []
+                rejected_reasons: list[tuple[Any, str]] = []
+                for cand in near_matches:
+                    conf_winner: tuple[str, float] | None = None
+                    for clbl, csc in (cand.candidate_scores or {}).items():
+                        cl_norm = str(clbl).strip().lower()
+                        if (
+                            is_confusable(cl_norm)
+                            and float(csc) >= float(cand.score) - 0.08
+                        ):
+                            if conf_winner is None or float(csc) > conf_winner[1]:
+                                conf_winner = (cl_norm, float(csc))
+                    # 同时检查同一帧上空间重叠且置信度更高的易混淆类别检测框
+                    if conf_winner is None and (conf_set or competing_labels):
+                        for other in self.daemon.current_detections:
+                            ol_norm = str(other.label).strip().lower()
+                            if not is_confusable(ol_norm):
+                                continue
+                            dx = float(other.local_xyz[0]) - float(cand.local_xyz[0])
+                            dy = float(other.local_xyz[1]) - float(cand.local_xyz[1])
+                            if math.hypot(dx, dy) <= 0.65 and float(other.score) >= float(cand.score) - 0.05:
+                                conf_winner = (ol_norm, float(other.score))
+                                break
+                    if cand.abstain or conf_winner is not None:
+                        cname = conf_winner[0] if conf_winner is not None else "ambiguous_confusor"
+                        rejected_reasons.append((cand, cname))
+                    else:
+                        clean_matches.append(cand)
+
+                if not clean_matches:
+                    bad_det, cname = max(rejected_reasons, key=lambda item: float(item[0].score))
                     res = FinishCheckResult(
                         allowed=False,
                         reason="confusable_class_override",
                         metadata={
-                            "target_score": round(float(best_det.score), 3),
+                            "target_score": round(float(bad_det.score), 3),
                             "confusable_label": cname,
                             "hint": (
                                 f"STOP rejected: this object looks more like '{cname}' than a genuine "
@@ -119,12 +214,12 @@ class ObjectNavFinishVerifier:
                             ),
                         },
                     )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
+                    return self._finalize_gate_result(res)
+                best_det = max(clean_matches, key=lambda d: float(d.score))
                 if float(best_det.score) < min_req and not (
                     self.daemon.latest_disambiguated_ok
                     and self.daemon.latest_disambiguated_kf == kf_id
+                    and self.daemon.latest_disambiguated_target == self.target_category.strip().casefold()
                 ):
                     res = FinishCheckResult(
                         allowed=False,
@@ -139,16 +234,22 @@ class ObjectNavFinishVerifier:
                             ),
                         },
                     )
-                    if self.on_attempt_cb:
-                        self.on_attempt_cb(res)
-                    return res
+                    return self._finalize_gate_result(res)
 
-        # When an exact pixel-mask backend (SAM 3) is active, require vision-mask consensus
-        # on the current keyframe so ungrounded VLM guesses or stair-rail hallucinations fail.
+        # 无论是否启用语义分割后端，均要求存在当前前视关键帧 ID，禁止回退到对象级跨帧来源。
+        if kf_id is None:
+            res = FinishCheckResult(
+                allowed=False,
+                reason="missing_current_keyframe",
+                metadata={
+                    "hint": "STOP rejected: no active front keyframe observation is anchored yet."
+                },
+            )
+            return self._finalize_gate_result(res)
         excluded: tuple[str, ...] = (
-            ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled")
+            ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled", "unknown")
             if (self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3")
-            else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled")
+            else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled", "unknown")
         )
         ver = self.daemon.memory.verify_stop_claim(
             robot_mem,
@@ -157,6 +258,218 @@ class ObjectNavFinishVerifier:
             require_current_keyframe_id=kf_id,
             excluded_producers=excluded,
         )
+        if ver.allowed and (self.pre_stop_sensor_gate or self.max_surface_distance_m is not None):
+            surface_det = best_det
+            if surface_det is None:
+                cand_matches = [
+                    g
+                    for g in (getattr(self.daemon, "current_detections", ()) or ())
+                    if label_strict_match(self.target_category, getattr(g, "label", ""))
+                    and not bool(getattr(g, "abstain", False))
+                ]
+                if cand_matches:
+                    surface_det = min(
+                        cand_matches,
+                        key=lambda d: float(getattr(d, "surface_distance_m", float("inf"))),
+                    )
+            if surface_det is None:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="missing_current_detection_for_surface_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "hint": "STOP rejected: strict surface distance gate requires a matching foreground detection on the current frame.",
+                    },
+                )
+                return self._finalize_gate_result(res)
+            depth_m = None
+            sim = getattr(self.daemon, "sim", None)
+            if sim is not None and hasattr(sim, "get_sensor_observations"):
+                obs = sim.get_sensor_observations()
+                if isinstance(obs, dict):
+                    depth_m = obs.get("depth_sensor")
+            cur_obs = (
+                self.daemon.causal_ledger.get_observation(kf_id)
+                if (
+                    kf_id is not None
+                    and hasattr(self.daemon, "causal_ledger")
+                    and self.daemon.causal_ledger is not None
+                )
+                else None
+            )
+            obs_meta = cur_obs.metadata if cur_obs is not None else {}
+            meas_K: Any = obs_meta.get("K")
+            meas_T_bc: Any = obs_meta.get("T_body_cam_optical")
+            meas_T_wb: Any = None
+            meas_origin_xy: tuple[float, float] | None = None
+            meas_origin_yaw: float | None = None
+            live_depth_ok = (
+                isinstance(depth_m, np.ndarray)
+                and (
+                    depth_m.ndim == 2
+                    or (depth_m.ndim == 3 and depth_m.shape[2] == 1)
+                )
+                and depth_m.shape[0] > 0
+                and depth_m.shape[1] > 0
+            )
+            if (
+                sim is not None
+                and hasattr(self.daemon, "_resolve_view_pose_mem")
+                and hasattr(self.daemon, "_build_camera_K")
+            ):
+                sensor_poses = capture_sensor_poses(sim)
+                _, _, _, live_T_wb, live_T_bc, live_has_sp = self.daemon._resolve_view_pose_mem(
+                    SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
+                )
+                aligned_live = False
+                if (
+                    live_depth_ok
+                    and cur_obs is not None
+                    and "K" in obs_meta
+                    and "T_body_cam_optical" in obs_meta
+                    and int(obs_meta.get("height", -1)) == int(depth_m.shape[0])  # type: ignore[union-attr]
+                    and int(obs_meta.get("width", -1)) == int(depth_m.shape[1])  # type: ignore[union-attr]
+                ):
+                    live_K = self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                    kf_pose = self.daemon.memory.graph.keyframe_poses.get(kf_id)
+                    aligned_live = bool(
+                        kf_pose is not None
+                        and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
+                        and np.allclose(live_T_bc, np.asarray(obs_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                        and np.allclose(live_K, np.asarray(obs_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
+                    )
+                else:
+                    live_K = (
+                        self.daemon._build_camera_K(depth_m, has_sensor_pose=live_has_sp)
+                        if live_depth_ok
+                        else None
+                    )
+                if aligned_live:
+                    # 对齐实时分支同样投影到机器人基座世界坐标并扣减 yaw_rad，避免相机偏航安装角与 swept_clearance 错位
+                    meas_K = live_K
+                    meas_T_bc = live_T_bc
+                    meas_T_wb = live_T_wb
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+                elif (
+                    cur_obs is not None
+                    and cur_obs.depth_16bit_png_ref
+                    and Path(cur_obs.depth_16bit_png_ref).is_file()
+                    and "K" in obs_meta
+                    and "T_body_cam_optical" in obs_meta
+                    and "height" in obs_meta
+                    and "width" in obs_meta
+                    and self.daemon.memory.graph.keyframe_poses.get(kf_id) is not None
+                ):
+                    # 独立于实时深度传感器是否缺失，回读冻结深度并严格核对观测尺寸后再投回世界系计算水平距与方位角
+                    try:
+                        exp_h = int(obs_meta["height"])
+                        exp_w = int(obs_meta["width"])
+                        depth_m = load_depth_16bit_png(
+                            Path(cur_obs.depth_16bit_png_ref),
+                            scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
+                        )
+                        if exp_h <= 0 or exp_w <= 0 or int(depth_m.shape[0]) != exp_h or int(depth_m.shape[1]) != exp_w:
+                            raise ValueError(
+                                f"frozen depth shape {depth_m.shape[:2]} mismatches metadata ({exp_h}, {exp_w})"
+                            )
+                    except (OSError, ValueError) as exc:
+                        res = FinishCheckResult(
+                            allowed=False,
+                            reason="corrupt_frozen_depth_for_surface_gate",
+                            metadata={
+                                **ver.to_dict(),
+                                "current_kf_id": kf_id,
+                                "error": str(exc),
+                                "hint": "Frozen keyframe depth PNG is unreadable or shape-mismatched; re-inspect before stopping.",
+                            },
+                        )
+                        return self._finalize_gate_result(res)
+                    meas_K = obs_meta["K"]
+                    meas_T_bc = obs_meta["T_body_cam_optical"]
+                    meas_T_wb = self.daemon.memory.graph.keyframe_poses[kf_id]
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+                elif cur_obs is not None:
+                    res = FinishCheckResult(
+                        allowed=False,
+                        reason="stale_current_keyframe_for_surface_gate",
+                        metadata={
+                            **ver.to_dict(),
+                            "current_kf_id": kf_id,
+                            "hint": "Current keyframe observation is misaligned or missing live/frozen depth; re-inspect before stopping.",
+                        },
+                    )
+                    return self._finalize_gate_result(res)
+                else:
+                    meas_K = live_K
+                    meas_T_bc = live_T_bc
+                    meas_T_wb = live_T_wb
+                    meas_origin_xy = (float(robot_mem[0]), float(robot_mem[1]))
+                    meas_origin_yaw = float(yaw_rad)
+            measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
+                depth_m,
+                surface_det,
+                K=meas_K,
+                T_body_cam_optical=meas_T_bc,
+                T_world_body=meas_T_wb,
+                origin_world_xy=meas_origin_xy,
+                origin_yaw_rad=meas_origin_yaw,
+            )
+            if measured_surface_m is None:
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="unmeasurable_surface_distance_for_gate",
+                    metadata={
+                        **ver.to_dict(),
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "hint": "STOP rejected: valid foreground depth could not be measured under strict surface distance gate.",
+                    },
+                )
+                return self._finalize_gate_result(res)
+            bearing_deg = (
+                float(live_bearing_deg)
+                if live_bearing_deg is not None
+                else float(getattr(surface_det, "bearing_deg", 0.0) or 0.0)
+            )
+            grid = getattr(self.daemon, "occ_grid", None)
+            sweep = (grid.swept_clearance(robot_mem, yaw_rad + math.radians(bearing_deg))
+                     if grid is not None else None)
+            obstacle = sweep["obstacle_m"] if sweep else None
+            if (
+                self.max_surface_distance_m is not None
+                and measured_surface_m > self.max_surface_distance_m
+                and (obstacle is None or obstacle >= self.min_forward_clearance_m)
+            ):
+                clearance_m = sweep["verified_free_m"] if sweep else None
+                clr_note = f"{clearance_m:.2f} m confirmed" if sweep else "unknown"
+                near_thresh = 1.50 if self.max_surface_distance_m <= 0.65 else 1.25
+                approach_hint = (
+                    "goto_pixel(..., standoff_m=0.15)"
+                    if float(measured_surface_m) <= near_thresh
+                    else "goto_pixel(...) without overriding standoff_m"
+                )
+                res = FinishCheckResult(
+                    allowed=False,
+                    reason="target_surface_too_far",
+                    metadata={
+                        **ver.to_dict(),
+                        "measured_surface_m": measured_surface_m,
+                        "max_surface_distance_m": self.max_surface_distance_m,
+                        "forward_clearance_m": clearance_m,
+                        "forward_clearance_evidence": sweep,
+                        "bearing_deg": round(bearing_deg, 1),
+                        "hint": (
+                            f"STOP rejected: visible '{self.target_category}' foreground depth is "
+                            f"{measured_surface_m:.2f} m (> {self.max_surface_distance_m:.2f} m strict gate) "
+                            f"with {clr_note} walkable clearance ahead (bearing {bearing_deg:+.0f}deg). "
+                            f"Approach closer via {approach_hint} or maneuver before stopping."
+                        ),
+                    },
+                )
+                return self._finalize_gate_result(res)
+
         if not ver.allowed and self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3":
             hint = (
                 f"STOP rejected ({ver.reason}, dist={ver.distance_m}): no verified SAM 3 pixel mask "
@@ -172,13 +485,11 @@ class ObjectNavFinishVerifier:
             reason=ver.reason,
             metadata={**ver.to_dict(), "hint": hint},
         )
-        if self.on_attempt_cb:
-            self.on_attempt_cb(res)
-        return res
+        return self._finalize_gate_result(res)
 
 
 class ReportFinishVerifier:
-    """Task-agnostic BeforeFinishHook for EQA / mapping-report delivery tasks."""
+    """面向 EQA / 建图报告交付任务的任务无关 BeforeFinishHook。"""
 
     def __init__(self, daemon: Any) -> None:
         self.daemon = daemon
