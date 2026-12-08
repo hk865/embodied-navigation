@@ -1,0 +1,41 @@
+# 隔离评测镜像 C：ORB-SLAM3 无头离线评测镜像 (基于 Ubuntu 24.04 + OpenCV 4.6)
+FROM ros:jazzy-ros-base
+
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" update \
+    && apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" install -y --no-install-recommends \
+       build-essential cmake git pkg-config \
+       libeigen3-dev libopencv-dev libglew-dev libboost-serialization-dev libssl-dev \
+       libgl1-mesa-dev libegl1-mesa-dev libepoxy-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 安装轻量 Pangolin v0.8（补 -include cstdint 兼容 Ubuntu 24.04 GCC 13；运行时禁用 GUI）
+RUN git -c http.proxy="${HTTP_PROXY}" -c https.proxy="${HTTPS_PROXY}" clone --depth 1 --branch v0.8 https://github.com/stevenlovegrove/Pangolin.git /tmp/Pangolin \
+    && mkdir -p /tmp/Pangolin/build && cd /tmp/Pangolin/build \
+    && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_PANGOLIN_PYTHON=OFF -DCMAKE_CXX_FLAGS="-include cstdint" \
+    && make -j6 && make install && ldconfig \
+    && rm -rf /tmp/Pangolin
+
+COPY --from=src_repos ORB_SLAM3 /opt/ORB_SLAM3
+COPY orbslam3_bench_runner.cc /opt/ORB_SLAM3/Examples/orbslam3_bench_runner.cc
+
+RUN cd /opt/ORB_SLAM3 \
+    && sed -i 's/-std=c++11/-std=c++14/g; s/c++11/c++14/g' CMakeLists.txt \
+    && cd Thirdparty/DBoW2 && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j6 \
+    && cd ../../g2o && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j6 \
+    && cd ../../Sophus && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DCMAKE_CXX_FLAGS="-Wno-error" && make -j6 \
+    && cd /opt/ORB_SLAM3/Vocabulary && tar -xf ORBvoc.txt.tar.gz \
+    && cd /opt/ORB_SLAM3 && mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include cstdint -DHAVE_EPOXY -include epoxy/gl.h -Wno-error" && make -j4 ORB_SLAM3 \
+    && g++ -O3 -std=c++14 /opt/ORB_SLAM3/Examples/orbslam3_bench_runner.cc -o /opt/ORB_SLAM3/orbslam3_bench_runner \
+       -I/opt/ORB_SLAM3 -I/opt/ORB_SLAM3/include -I/opt/ORB_SLAM3/include/CameraModels \
+       -I/opt/ORB_SLAM3/Thirdparty/Sophus -I/usr/include/eigen3 $(pkg-config --cflags --libs opencv4) \
+       -L/opt/ORB_SLAM3/lib -lORB_SLAM3 \
+       -L/opt/ORB_SLAM3/Thirdparty/DBoW2/lib -lDBoW2 \
+       -L/opt/ORB_SLAM3/Thirdparty/g2o/lib -lg2o \
+       -lpangolin -lboost_serialization -lcrypto -pthread \
+       -Wl,-rpath,/opt/ORB_SLAM3/lib:/opt/ORB_SLAM3/Thirdparty/DBoW2/lib:/opt/ORB_SLAM3/Thirdparty/g2o/lib:/usr/local/lib
+
+WORKDIR /work

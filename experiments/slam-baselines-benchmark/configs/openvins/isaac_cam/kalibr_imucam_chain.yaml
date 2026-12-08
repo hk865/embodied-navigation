@@ -1,0 +1,15 @@
+%YAML:1.0
+# Isaac DynaNav Go2 camera -> go2_imu 外参（由 fastlivo_livo.yaml Rcl/Pcl 求逆得到）与 512x512 针孔内参
+cam0:
+  T_imu_cam:
+    - [0.0, 0.0, 1.0, 0.2798469357192516]
+    - [-1.0, 0.0, 0.0, 0.0]
+    - [0.0, -1.0, 0.0, 0.13510895531624556]
+    - [0.0, 0.0, 0.0, 1.0]
+  cam_overlaps: []
+  camera_model: pinhole
+  distortion_coeffs: [0.0, 0.0, 0.0, 0.0]
+  distortion_model: radtan
+  intrinsics: [292.57142857142856, 292.57142857142856, 256.0, 256.0]
+  resolution: [512, 512]
+  rostopic: /dynanav/camera

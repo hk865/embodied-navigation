@@ -1,0 +1,36 @@
+# FAST-LIO2 配置：Isaac DynaNav Ouster OS1-32 RTX 点云 + IMU
+common:
+    lid_topic: "/dynanav/lidar_rtx"
+    imu_topic: "/dynanav/imu"
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+
+preprocess:
+    lidar_type: 3
+    scan_line: 32
+    timestamp_unit: 3
+    blind: 0.35
+    point_filter_num: 2
+
+mapping:
+    acc_cov: 0.2
+    gyr_cov: 0.01
+    b_acc_cov: 0.001
+    b_gyr_cov: 0.0005
+    fov_degree: 360
+    det_range: 60.0
+    extrinsic_est_en: false
+    extrinsic_T: [0.0, 0.0, 0.0]
+    extrinsic_R: [1, 0, 0,
+                  0, 1, 0,
+                  0, 0, 1]
+
+publish:
+    path_en: false
+    scan_publish_en: false
+    dense_publish_en: false
+    scan_bodyframe_pub_en: false
+
+pcd_save:
+    pcd_save_en: false
+    interval: -1

@@ -1,0 +1,51 @@
+# 隔离评测镜像 A：GLIM (CPU-VGICP 因子图 LIO + 全局映射) & KISS-ICP & 格式转换工具 (ROS 2 Jazzy)
+FROM ros:jazzy-ros-base
+
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" update \
+    && apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" install -y --no-install-recommends \
+       build-essential cmake git pkg-config \
+       libgtsam-dev ros-jazzy-gtsam libspdlog-dev libfmt-dev \
+       libeigen3-dev libboost-all-dev libomp-dev \
+       ros-jazzy-cv-bridge ros-jazzy-pcl-conversions \
+       ros-jazzy-rosbag2-storage-mcap ros-jazzy-ament-cmake-auto \
+       python3-venv python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+# 安装 KISS-ICP 与 bag 格式转换 Python 工具到独立 venv（避免触发 PEP 668）
+RUN python3 -m venv /opt/bench_venv \
+    && /opt/bench_venv/bin/pip install --no-cache-dir \
+       ${HTTP_PROXY:+--proxy=$HTTP_PROXY} \
+       numpy scipy kiss-icp rosbags mcap mcap-ros2-support
+
+# 编译安装 gtsam_points + glim (CPU VGICP + OpenMP, 无头模式)
+COPY --from=src_repos gtsam_points /tmp/src_glim/gtsam_points
+COPY --from=src_repos glim /tmp/src_glim/glim
+COPY --from=src_repos glim_ros2 /tmp/ws_glim/src/glim_ros2
+
+RUN apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" update \
+    && apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" install -y --no-install-recommends \
+       ros-jazzy-image-transport ros-jazzy-rosbag2-compression ros-jazzy-rosbag2-cpp \
+       ros-jazzy-tf2-ros ros-jazzy-rclcpp-components \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN bash -c 'set -e \
+    && source /opt/ros/jazzy/setup.bash \
+    && GTSAM_CFG_DIR="$(dirname "$(find /opt/ros/jazzy -name GTSAMConfig.cmake | head -n1)")" \
+    && echo "Using GTSAM_DIR=${GTSAM_CFG_DIR}" \
+    && sed -i "s/pred_T_odom_imu.rotation()/pred_T_odom_imu.pose().rotation()/g" /tmp/src_glim/glim/src/glim/odometry/robust_initial_state_estimation_odom.cpp \
+    && mkdir -p /tmp/src_glim/gtsam_points/build && cd /tmp/src_glim/gtsam_points/build \
+    && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_CUDA=OFF -DBUILD_WITH_OPENMP=ON -DGTSAM_DIR="${GTSAM_CFG_DIR}" \
+    && make -j6 && make install \
+    && mkdir -p /tmp/src_glim/glim/build && cd /tmp/src_glim/glim/build \
+    && cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_CUDA=OFF -DBUILD_WITH_VIEWER=OFF -DBUILD_WITH_OPENCV=ON -DGTSAM_DIR="${GTSAM_CFG_DIR}" \
+    && make -j6 && make install \
+    && ldconfig \
+    && cd /tmp/ws_glim && colcon build --install-base /opt/glim_ros --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_WITH_CUDA=OFF -DBUILD_WITH_VIEWER=OFF -DGTSAM_DIR="${GTSAM_CFG_DIR}"' \
+    && rm -rf /tmp/src_glim /tmp/ws_glim
+
+ENV PATH="/opt/bench_venv/bin:${PATH}"
+WORKDIR /work

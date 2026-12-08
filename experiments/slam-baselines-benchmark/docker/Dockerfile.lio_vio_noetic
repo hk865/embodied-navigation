@@ -1,0 +1,39 @@
+# 隔离评测镜像 B：FAST-LIO2 + VoxelMap + IG-LIO + OpenVINS (ROS 1 Noetic)
+FROM ros:noetic-ros-base-focal
+
+ARG HTTP_PROXY=""
+ARG HTTPS_PROXY=""
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" update \
+    && apt-get -o Acquire::http::Proxy="${HTTP_PROXY}" -o Acquire::https::Proxy="${HTTPS_PROXY}" install -y --no-install-recommends \
+       build-essential cmake git pkg-config python3-catkin-tools python3-pip \
+       python3-opencv python3-numpy python3-yaml \
+       ros-noetic-pcl-ros ros-noetic-eigen-conversions ros-noetic-tf2-ros \
+       ros-noetic-cv-bridge ros-noetic-image-transport ros-noetic-cmake-modules \
+       libgoogle-glog-dev libgflags-dev libtbb-dev libceres-dev \
+       libeigen3-dev libboost-all-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /ws
+COPY --from=src_repos livox_ros_driver /ws/src/livox_ros_driver
+COPY --from=src_repos FAST_LIO /ws/src/FAST_LIO
+COPY --from=src_repos VoxelMap /ws/src/VoxelMap
+COPY --from=src_repos ig_lio /ws/src/ig_lio
+COPY --from=src_repos open_vins /ws/src/open_vins
+
+# 补齐上游缺失的消息依赖与 VoxelMap OUSTER64 分支后全核编译全部 LIO + OpenVINS 包
+RUN printf '\nadd_dependencies(fastlio_mapping ${PROJECT_NAME}_generate_messages_cpp)\n' >> /ws/src/FAST_LIO/CMakeLists.txt \
+    && printf '\nadd_dependencies(voxel_mapping_odom ${PROJECT_NAME}_generate_messages_cpp)\n' >> /ws/src/VoxelMap/CMakeLists.txt \
+    && python3 -c 'from pathlib import Path; p=Path("/ws/src/VoxelMap/src/preprocess.cpp"); s=p.read_text(); s=s.replace("  case VELO16:", "  case OUSTER64:\n    oust64_handler(msg);\n    break;\n\n  case VELO16:", 1); p.write_text(s)' \
+    && bash -c 'source /opt/ros/noetic/setup.bash \
+    && catkin init \
+    && catkin config --cmake-args -DCMAKE_BUILD_TYPE=Release -DENABLE_ARUCO_TAGS=OFF \
+    && catkin build --no-status -j4 livox_ros_driver \
+    && catkin build --no-status -j4 fast_lio voxel_map ig_lio ov_core ov_init ov_msckf ov_eval' \
+    && rm -rf /ws/build /ws/logs
+
+COPY record_odom_tum.py /opt/record_odom_tum.py
+RUN chmod +x /opt/record_odom_tum.py
+
+WORKDIR /work
