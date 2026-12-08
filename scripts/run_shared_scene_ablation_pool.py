@@ -4,17 +4,18 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 import time
 from typing import Any
 
-from embodied_navigation.agent.adapters import (
+from embodied_navigation.agent.adapters.habitat_multi_arm_pool import (
     OfficialBenchmarkArmSpec,
-    load_official_episodes,
     run_multi_arm_official_benchmark,
+)
+from embodied_navigation.agent.adapters.habitat_official_episodes import (
+    load_official_episodes,
     select_episodes_from_manifest,
 )
 from embodied_navigation.agent.runtime import (
@@ -23,6 +24,58 @@ from embodied_navigation.agent.runtime import (
     resolve_agent_thinking,
 )
 from embodied_navigation.common.llm_config import LlmClientConfig, load_llm_client_config
+
+_ALLOWED_PLAN_KEYS = frozenset(
+    {
+        "arm_id",
+        "benchmark",
+        "episodes",
+        "episodes_manifest",
+        "scene_dataset",
+        "scene_root",
+        "output_dir",
+        "provider",
+        "model",
+        "base_url",
+        "thinking_mode",
+        "timeout_s",
+        "fallback_provider",
+        "fallback_model",
+        "circuit_open_s",
+        "vision_endpoint",
+        "vision_enhance_overlay",
+        "vision_score_threshold",
+        "vision_fuse_threshold",
+        "stop_radius_m",
+        "max_primitive_steps",
+        "memory_carryover",
+        "goat_object_category_pool",
+        "stop_advances_subtask",
+        "pre_stop_sensor_gate",
+        "max_pre_stop_rejects",
+        "reset_occupancy_per_subtask",
+        "parity_profile",
+        "max_context_tokens",
+        "soft_compaction_tokens",
+        "max_active_images",
+        "max_payload_bytes",
+        "image_offload_batch",
+        "image_compress_max_bytes",
+        "image_jpeg_quality",
+        "enable_vlm_region_summary",
+        "memory_backend",
+        "ingest_views",
+        "surround_mode",
+        "max_subtask_turns",
+        "map_feed_mode",
+        "enable_pixel_goal",
+        "approach_profile",
+        "turn_angle_deg",
+        "gpu_device_id",
+        "seed",
+        "resume",
+    }
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -33,7 +86,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-workers", type=int, default=20)
     parser.add_argument("--max-concurrent-scenes", type=int, default=2)
     parser.add_argument("--max-llm-concurrency", type=int, default=20)
-    parser.add_argument("--vision-timeout-s", type=float, default=45.0)
+    parser.add_argument("--vision-timeout-s", type=float, default=30.0)
     parser.add_argument("--session-scratch-root", default="/dev/shm/embodied_nav_pool")
     return parser.parse_args(argv)
 
@@ -88,14 +141,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     plan_doc = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
     defaults: dict[str, Any] = dict(plan_doc.get("defaults") or {})
+    unknown_defaults = sorted(set(defaults) - _ALLOWED_PLAN_KEYS)
+    if unknown_defaults:
+        raise SystemExit(f"ERROR: unknown keys in plan defaults: {unknown_defaults}")
     raw_arms = plan_doc.get("arms")
     if not isinstance(raw_arms, list) or not raw_arms:
         raise SystemExit("ERROR: plan JSON must contain a non-empty 'arms' list.")
 
-    # 同一 LLM 路由配置共用一个主客户端，以便所有臂共享同一套熔断器与全局并发信号量
     client_cache: dict[str, OpenCodeToolChatClient] = {}
     arm_specs: list[OfficialBenchmarkArmSpec] = []
-    for raw in raw_arms:
+    for idx, raw in enumerate(raw_arms):
+        if not isinstance(raw, dict):
+            raise SystemExit(f"ERROR: arm entry at index {idx} must be a JSON object.")
+        unknown_arm = sorted(set(raw) - _ALLOWED_PLAN_KEYS)
+        if unknown_arm:
+            raise SystemExit(f"ERROR: unknown keys in arm[{idx}]: {unknown_arm}")
         merged = {**defaults, **raw}
         llm_key = json.dumps(
             {
@@ -152,6 +212,22 @@ def main(argv: list[str] | None = None) -> int:
                 max_pre_stop_rejects=int(merged.get("max_pre_stop_rejects", 2)),
                 reset_occupancy_per_subtask=bool(merged.get("reset_occupancy_per_subtask", False)),
                 parity_profile=merged.get("parity_profile"),
+                max_context_tokens=int(merged.get("max_context_tokens", 1_000_000)),
+                soft_compaction_tokens=int(merged.get("soft_compaction_tokens", 350_000)),
+                max_active_images=(
+                    None if "max_active_images" in merged and merged["max_active_images"] is None
+                    else int(merged.get("max_active_images", 50))
+                ),
+                max_payload_bytes=(
+                    None if "max_payload_bytes" in merged and merged["max_payload_bytes"] is None
+                    else int(merged.get("max_payload_bytes", 14 * 1024 * 1024))
+                ),
+                image_offload_batch=int(merged.get("image_offload_batch", 20)),
+                image_compress_max_bytes=(
+                    None if "image_compress_max_bytes" in merged and merged["image_compress_max_bytes"] is None
+                    else int(merged.get("image_compress_max_bytes", 200_000))
+                ),
+                image_jpeg_quality=int(merged.get("image_jpeg_quality", 85)),
                 enable_vlm_region_summary=bool(merged.get("enable_vlm_region_summary", True)),
                 memory_backend=str(merged.get("memory_backend", "tree_graph")),
                 ingest_views=str(merged.get("ingest_views", "surround4")),
@@ -178,21 +254,26 @@ def main(argv: list[str] | None = None) -> int:
         max_llm_concurrency=int(args.max_llm_concurrency) if int(args.max_llm_concurrency) > 0 else None,
         vision_timeout_s=float(args.vision_timeout_s),
         session_scratch_root=scratch_root,
+        write_arm_exit_receipts=True,
     )
     wall_s = int(round(time.perf_counter() - t0))
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for spec in arm_specs:
-        exit_p = Path(spec.output_dir) / "arm_exit.json"
-        exit_p.write_text(
-            json.dumps(
-                {"arm": spec.arm_id, "rc": 0, "wall_s": wall_s, "finished_at": now_iso, "mode": "shared_scene_pool"},
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
+    failed_arms = [
+        aid for aid, s in summaries.items()
+        if int(s.get("episodes_crashed") or 0) > 0
+        or int(s.get("episodes_completed_ok") or 0) != int(s.get("episodes_total_requested") or 0)
+    ]
+    print(
+        json.dumps(
+            {
+                "status": "ok" if not failed_arms else "partial_failure",
+                "arms": len(summaries),
+                "failed_arms": failed_arms,
+                "wall_s": wall_s,
+            },
+            ensure_ascii=False,
         )
-    print(json.dumps({"status": "ok", "arms": len(summaries), "wall_s": wall_s}, ensure_ascii=False))
-    return 0
+    )
+    return 0 if not failed_arms else 1
 
 
 if __name__ == "__main__":

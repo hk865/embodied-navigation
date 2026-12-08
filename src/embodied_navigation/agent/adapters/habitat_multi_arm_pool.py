@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_futures
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Callable, Sequence
 
 from embodied_navigation.agent.adapters.habitat_official_episodes import (
@@ -89,8 +91,9 @@ def run_multi_arm_official_benchmark(
     max_workers: int = 20,
     max_concurrent_scenes: int = 2,
     max_llm_concurrency: int | None = 20,
-    vision_timeout_s: float = 45.0,
+    vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
+    write_arm_exit_receipts: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """按场景聚合多个实验臂，在少量显存场景实例上以高并发内存线程跑完所有待测 episodes。"""
     if not arms:
@@ -221,15 +224,19 @@ def run_multi_arm_official_benchmark(
             spec_by_id[aid] = spec
 
         # 按完全兼容的底层仿真器参数键聚类所有跨臂待跑任务，实现单场景显存最大化复用
-        SceneHostKey = tuple[str, str, str, float, int, str, int]
+        SceneHostKey = tuple[str, str, str, float, int, str, int, int, int]
         scene_groups: dict[
             SceneHostKey,
             list[tuple[_PreparedOfficialArm, str, tuple[Any, ...]]],
         ] = {}
+        t_pool_start = time.perf_counter()
         for aid in arm_order:
             arm_ctx = prepared_by_id[aid]
             spec = spec_by_id[aid]
-            override_tag = id(spec.sim_factory_override) if spec.sim_factory_override is not None else 0
+            sim_override_tag = id(spec.sim_factory_override) if spec.sim_factory_override is not None else 0
+            runner_override_tag = id(spec.runner_factory_override) if spec.runner_factory_override is not None else 0
+            # 当使用自定义 runner 工厂建场时，将 seed 一并纳入分组键，防止首臂参数覆盖次臂自定义建场逻辑
+            seed_group_tag = int(spec.seed) if runner_override_tag != 0 else 0
             for resolved_scene, items in arm_ctx.grouped_pending.items():
                 skey: SceneHostKey = (
                     str(arm_ctx.scene_dataset_config),
@@ -238,7 +245,9 @@ def run_multi_arm_official_benchmark(
                     round(float(arm_ctx.turn_angle_deg), 6),
                     int(arm_ctx.gpu_device_id),
                     arm_ctx.ing_views,
-                    override_tag,
+                    sim_override_tag,
+                    runner_override_tag,
+                    seed_group_tag,
                 )
                 bucket = scene_groups.setdefault(skey, [])
                 for item in items:
@@ -302,34 +311,40 @@ def run_multi_arm_official_benchmark(
                             ): (arm_ctx, r_scene, item)
                             for arm_ctx, r_scene, item in tasks
                         }
-                        for fut in as_completed(fut_to_task):
-                            arm_ctx, r_scene, (key, ep, eff_ep_id, occ, art_path, exp_cfg) = fut_to_task[fut]
-                            try:
-                                out_key, record, out_art = fut.result()
-                            except Exception as exc:
-                                ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
-                                mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
-                                inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
+                        try:
+                            for fut in as_completed(fut_to_task):
+                                arm_ctx, r_scene, (key, ep, eff_ep_id, occ, art_path, exp_cfg) = fut_to_task[fut]
+                                try:
+                                    out_key, record, out_art = fut.result()
+                                except Exception as exc:
+                                    ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
+                                    mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
+                                    inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
+                                    with arm_ctx.summary_lock:
+                                        arm_ctx.record_failure(
+                                            ep,
+                                            eff_ep_id,
+                                            occ,
+                                            art_path,
+                                            exp_cfg,
+                                            f"{type(exc).__name__}: {exc}",
+                                            r_scene,
+                                            observed_views=ov,
+                                            missing_views=mv,
+                                            incomplete_frames=inc,
+                                        )
+                                        arm_ctx.flush_summary_locked()
+                                    continue
                                 with arm_ctx.summary_lock:
-                                    arm_ctx.record_failure(
-                                        ep,
-                                        eff_ep_id,
-                                        occ,
-                                        art_path,
-                                        exp_cfg,
-                                        f"{type(exc).__name__}: {exc}",
-                                        r_scene,
-                                        observed_views=ov,
-                                        missing_views=mv,
-                                        incomplete_frames=inc,
-                                    )
+                                    out_art.parent.mkdir(parents=True, exist_ok=True)
+                                    atomic_write_json(out_art, record)
+                                    arm_ctx.records_by_key[out_key] = record
                                     arm_ctx.flush_summary_locked()
-                                continue
-                            with arm_ctx.summary_lock:
-                                out_art.parent.mkdir(parents=True, exist_ok=True)
-                                atomic_write_json(out_art, record)
-                                arm_ctx.records_by_key[out_key] = record
-                                arm_ctx.flush_summary_locked()
+                        finally:
+                            # 异常退出时先取消未开始任务并等待全部在途任务退出，确保绝不在 worker 使用期间关闭 host
+                            for pending_fut in fut_to_task:
+                                pending_fut.cancel()
+                            wait_futures(list(fut_to_task.keys()))
 
                 with ThreadPoolExecutor(max_workers=active_scenes) as scene_pool:
                     scene_futs = [
@@ -340,10 +355,31 @@ def run_multi_arm_official_benchmark(
                         sfut.result()
 
         summaries: dict[str, dict[str, Any]] = {}
+        wall_s = int(round(time.perf_counter() - t_pool_start))
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for aid in arm_order:
             arm_ctx = prepared_by_id[aid]
             with arm_ctx.summary_lock:
-                summaries[aid] = arm_ctx.flush_summary_locked()
+                summary = arm_ctx.flush_summary_locked()
+                summaries[aid] = summary
+                if write_arm_exit_receipts:
+                    crashed = int(summary.get("episodes_crashed") or 0)
+                    planned = int(summary.get("episodes_total_requested") or 0)
+                    ok_eps = int(summary.get("episodes_completed_ok") or 0)
+                    arm_rc = 0 if (crashed == 0 and ok_eps == planned) else 1
+                    atomic_write_json(
+                        arm_ctx.out_root / "arm_exit.json",
+                        {
+                            "arm": aid,
+                            "rc": arm_rc,
+                            "episodes_completed_ok": ok_eps,
+                            "episodes_crashed": crashed,
+                            "episodes_total_requested": planned,
+                            "wall_s": wall_s,
+                            "finished_at": now_iso,
+                            "mode": "shared_scene_pool",
+                        },
+                    )
         return summaries
 
 

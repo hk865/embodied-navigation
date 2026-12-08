@@ -20,6 +20,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -1640,7 +1641,7 @@ def run_official_benchmark(
     seed: int = 42,
     resume: bool = True,
     episodes_manifest: str | Path | None = None,
-    vision_timeout_s: float = 10.0,
+    vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
@@ -1841,16 +1842,29 @@ class _PreparedOfficialArm:
 
 
 def _copy_scratch_traces_and_cleanup(scratch_dir: Path, persist_dir: Path) -> None:
-    """将 `/dev/shm` 临时会话目录中的轻量轨迹 JSONL 保留到结果盘，并清理重型帧缓存。"""
+    """将 `/dev/shm` 临时会话目录中的轻量轨迹 JSONL 原子保留到结果盘，全部成功后再清理重型帧缓存。"""
+    all_copied = True
     try:
         if scratch_dir.is_dir():
             for trace_file in scratch_dir.glob("*.jsonl"):
                 if trace_file.is_file():
                     persist_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(trace_file, persist_dir / trace_file.name)
+                    dst = persist_dir / trace_file.name
+                    tmp_dst = persist_dir / f".{trace_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    try:
+                        shutil.copy2(trace_file, tmp_dst)
+                        os.replace(tmp_dst, dst)
+                    except OSError:
+                        all_copied = False
+                        try:
+                            if tmp_dst.exists():
+                                tmp_dst.unlink()
+                        except OSError:
+                            pass
+                        break
     except OSError:
-        pass
-    finally:
+        all_copied = False
+    if all_copied:
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
@@ -1898,7 +1912,7 @@ def _prepare_official_benchmark_arm_locked(
     seed: int,
     resume: bool,
     episodes_manifest: str | Path | None,
-    vision_timeout_s: float = 10.0,
+    vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
     session_id_prefix: str = "",
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
@@ -2388,10 +2402,16 @@ def _prepare_official_benchmark_arm_locked(
         use_scratch = scratch_root_path is not None
         if use_scratch:
             arm_tag = session_id_prefix or hashlib.sha256(str(out_root.resolve()).encode("utf-8")).hexdigest()[:8]
-            sess_dir = scratch_root_path / f"p{os.getpid()}_{arm_tag}" / sess_key
+            scratch_root_path.mkdir(parents=True, exist_ok=True)
+            sess_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f"p{os.getpid()}_{arm_tag}_{sess_key}_",
+                    dir=str(scratch_root_path),
+                )
+            )
         else:
             sess_dir = persist_sess_dir
-        sess_dir.mkdir(parents=True, exist_ok=True)
+            sess_dir.mkdir(parents=True, exist_ok=True)
         try:
             sess_client = (
                 chat_client.clone_for_session()
@@ -2513,7 +2533,7 @@ def _run_official_benchmark_locked(
     seed: int,
     resume: bool,
     episodes_manifest: str | Path | None,
-    vision_timeout_s: float = 10.0,
+    vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
