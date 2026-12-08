@@ -618,9 +618,16 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             if revision is None:
                 continue
 
-            depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+            try:
+                depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
+            except (TypeError, ValueError) as exc:
+                if tolerate_invalid_frames:
+                    continue
+                raise ValueError(f"invalid depth_scale_m_per_unit for observation {oid!r}") from exc
             if not math.isfinite(depth_scale) or depth_scale <= 0.0:
-                continue
+                if tolerate_invalid_frames:
+                    continue
+                raise ValueError(f"non-positive or non-finite depth_scale_m_per_unit for observation {oid!r}")
             try:
                 depth_m = load_depth_16bit_png(dpath, scale_m_per_unit=depth_scale)
             except (OSError, ValueError):
@@ -628,14 +635,18 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 continue
             meta = row.get("metadata") or {}
             height, width = depth_m.shape
-            if "height" in meta and "width" in meta and tolerate_invalid_frames:
+            if "height" in meta and "width" in meta:
                 try:
                     exp_h = int(meta["height"])
                     exp_w = int(meta["width"])
-                except (TypeError, ValueError):
-                    continue
+                except (TypeError, ValueError) as exc:
+                    if tolerate_invalid_frames:
+                        continue
+                    raise ValueError("camera metadata dimensions must be positive integers") from exc
                 if exp_h <= 0 or exp_w <= 0 or int(height) != exp_h or int(width) != exp_w:
-                    continue
+                    if tolerate_invalid_frames:
+                        continue
+                    raise ValueError("camera metadata dimensions differ from image dimensions")
             rgb_ref = row.get("rgb_ref")
             if rgb_ref and ((root or Path()) / rgb_ref).is_file():
                 from PIL import Image, UnidentifiedImageError

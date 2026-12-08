@@ -77,22 +77,22 @@ def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str
             raise ValueError(f"{directory}: invalid key in existing map.json: {raw_key!r}")
         ep, seq = raw_key
         raw_file = prev_row.get("file")
-        if (
-            not isinstance(raw_file, str)
-            or Path(raw_file).name != raw_file
-            or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?\.npz", raw_file)
-        ):
+        if not isinstance(raw_file, str):
             raise ValueError(f"{directory}: invalid file reference in existing map.json: {raw_file!r}")
-        old_files.add(raw_file)
+        _resolve_map_file(directory, raw_file)
+        if not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?\.npz", Path(raw_file).name):
+            raise ValueError(f"{directory}: invalid file reference in existing map.json: {raw_file!r}")
+        if Path(raw_file).name == raw_file:
+            old_files.add(raw_file)
         raw_visual = prev_row.get("visual_file")
         if raw_visual is not None:
-            if (
-                not isinstance(raw_visual, str)
-                or Path(raw_visual).name != raw_visual
-                or not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?_visual\.npz", raw_visual)
-            ):
+            if not isinstance(raw_visual, str):
                 raise ValueError(f"{directory}: invalid visual_file reference in existing map.json: {raw_visual!r}")
-            old_files.add(raw_visual)
+            _resolve_map_file(directory, raw_visual)
+            if not re.fullmatch(rf"kf_{ep}_{seq}(?:\.[0-9a-f]{{12}})?_visual\.npz", Path(raw_visual).name):
+                raise ValueError(f"{directory}: invalid visual_file reference in existing map.json: {raw_visual!r}")
+            if Path(raw_visual).name == raw_visual:
+                old_files.add(raw_visual)
     return old_files
 
 
@@ -252,32 +252,33 @@ class MapStore:
     ) -> Iterator[tuple[Keyframe, np.ndarray, np.ndarray | None]]:
         """Stream saved keyframes one at a time in numeric ``(epoch, sequence)`` order."""
         directory = Path(directory)
-        document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
-        if document.get("schema") != SCHEMA:
-            raise ValueError(f"{directory}: schema is not {SCHEMA}")
-        rows = sorted(
-            document["keyframes"],
-            key=lambda r: (int(r["key"][0]), int(r["key"][1])),
-        )
-        for row in rows:
-            key = (int(row["key"][0]), int(row["key"][1]))
-            npz_path = _resolve_map_file(directory, row["file"])
-            with np.load(npz_path) as arrays:
-                points = np.array(arrays["points_lidar"], dtype=np.float64)
-                descriptor = (
-                    np.array(arrays["descriptor"])
-                    if include_descriptors and "descriptor" in arrays
-                    else None
-                )
-            keyframe = Keyframe(
-                key,
-                int(row["stamp_ns"]),
-                np.array(row["T_odom_body"], dtype=np.float64),
-                np.array(row["T_body_lidar"], dtype=np.float64),
-                points,
+        with _map_lock(directory, exclusive=False):
+            document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
+            if document.get("schema") != SCHEMA:
+                raise ValueError(f"{directory}: schema is not {SCHEMA}")
+            rows = sorted(
+                document["keyframes"],
+                key=lambda r: (int(r["key"][0]), int(r["key"][1])),
             )
-            pose = np.array(row["T_world_body"], dtype=np.float64)
-            yield keyframe, pose, descriptor
+            for row in rows:
+                key = (int(row["key"][0]), int(row["key"][1]))
+                npz_path = _resolve_map_file(directory, row["file"])
+                with np.load(npz_path) as arrays:
+                    points = np.array(arrays["points_lidar"], dtype=np.float64)
+                    descriptor = (
+                        np.array(arrays["descriptor"])
+                        if include_descriptors and "descriptor" in arrays
+                        else None
+                    )
+                keyframe = Keyframe(
+                    key,
+                    int(row["stamp_ns"]),
+                    np.array(row["T_odom_body"], dtype=np.float64),
+                    np.array(row["T_body_lidar"], dtype=np.float64),
+                    points,
+                )
+                pose = np.array(row["T_world_body"], dtype=np.float64)
+                yield keyframe, pose, descriptor
 
     @classmethod
     def load(cls, directory: Path) -> "MapStore":
