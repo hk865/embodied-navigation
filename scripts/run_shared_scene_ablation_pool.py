@@ -113,7 +113,7 @@ def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
         extra_body=extra_body,
     )
     fb_provider = str(cfg.get("fallback_provider", "auto"))
-    fb_model = str(cfg.get("fallback_model", "") or "").strip()
+    fb_model = str(cfg.get("fallback_model", "") or "").strip() or "deepseek-flash"
     fallbacks: list[LlmClientConfig] = []
     want_ds_fb = fb_provider == "deepseek_official" or (
         fb_provider == "auto"
@@ -124,7 +124,7 @@ def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
         fb = build_default_deepseek_fallback(
             primary,
             thinking_mode=thinking_mode,
-            model=(fb_model or None),
+            model=fb_model,
             timeout_s=timeout_s,
         )
         if fb is not None:

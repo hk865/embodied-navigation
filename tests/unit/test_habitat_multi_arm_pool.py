@@ -502,6 +502,22 @@ class TestHabitatMultiArmPool(unittest.TestCase):
         self.assertEqual(client.config.temperature, 0.1)
         self.assertTrue(client.config.stream)
 
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-dummy-test"}):
+            client_auto = cli_mod._build_chat_client(
+                {
+                    "provider": "opencode",
+                    "model": "deepseek-v4.1-flash",
+                    "thinking_mode": "default",
+                    "fallback_provider": "auto",
+                }
+            )
+        self.assertEqual(len(client_auto.fallback_configs), 1)
+        self.assertEqual(client_auto.fallback_configs[0].model, "deepseek-flash")
+        self.assertEqual(client_auto.fallback_configs[0].extra_body, {"thinking": {"type": "enabled"}})
+
         with self.assertRaises(SystemExit):
             cli_mod._strict_bool({"enable_pixel_goal": "false"}, "enable_pixel_goal", True, "arm1")
 
