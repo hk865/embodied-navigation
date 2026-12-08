@@ -638,7 +638,15 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             except (OSError, ValueError):
                 # 损坏或无法解码的冻结深度图仅跳过该帧 3D 重建，保留显式内/外参校验的 ValueError 语义
                 continue
-            meta = row.get("metadata") or {}
+            raw_meta = row.get("metadata")
+            if raw_meta is None:
+                meta: Mapping[str, Any] = {}
+            elif isinstance(raw_meta, Mapping):
+                meta = raw_meta
+            else:
+                if tolerate_invalid_frames:
+                    continue
+                raise ValueError(f"invalid metadata mapping for observation {oid!r}")
             height, width = depth_m.shape
             dim_invalid = False
             for dim_key, actual_dim in (("height", int(height)), ("width", int(width))):
@@ -672,19 +680,21 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                     continue
                 raise ValueError("camera metadata dimensions differ from image dimensions")
             rgb_ref = row.get("rgb_ref")
-            if rgb_ref and ((root or Path()) / rgb_ref).is_file():
+            if rgb_ref:
                 from PIL import Image, UnidentifiedImageError
 
                 try:
-                    with Image.open((root or Path()) / rgb_ref) as rgb:
-                        if rgb.size != (width, height):
-                            if tolerate_invalid_frames:
-                                continue
-                            raise ValueError("registered RGB and depth dimensions must match")
+                    rgb_path = (root or Path()) / rgb_ref
+                    if rgb_path.is_file():
+                        with Image.open(rgb_path) as rgb:
+                            if rgb.size != (width, height):
+                                if tolerate_invalid_frames:
+                                    continue
+                                raise ValueError("registered RGB and depth dimensions must match")
                 except UnidentifiedImageError:
                     # 非真实图像占位文件（如单元测试 stub）不阻塞深度点云反投影
                     pass
-                except OSError:
+                except (OSError, TypeError):
                     if tolerate_invalid_frames:
                         continue
                     raise
