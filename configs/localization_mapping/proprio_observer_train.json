@@ -1,0 +1,24 @@
+{
+  "seed": 42,
+  "num_envs": 8,
+  "steps_per_env": 4096,
+  "terrain_mixture": {
+    "flat": 0.2, "rough": 0.2, "slope": 0.15, "stairs": 0.2,
+    "slippery_low_friction": 0.15, "push_disturbance": 0.1
+  },
+  "policy_mixture": {
+    "robogauge_moe_cts": 0.55, "deterministic_student": 0.1,
+    "noisy_moe_cts": 0.2, "zupt": 0.15
+  },
+  "noise": {
+    "imu_accel_std": 0.12, "imu_gyro_std": 0.012, "joint_pos_std": 0.004,
+    "joint_vel_std": 0.08, "contact_flip_probability": 0.01, "action_std": 0.12
+  },
+  "init_mode": "from_scratch",
+  "model": {"hidden_channels": 32, "dropout": 0.05},
+  "training": {
+    "epochs": 12, "batch_size": 64, "learning_rate": 0.001, "seed": 42,
+    "val_fraction": 0.2, "window_size": 8, "use_latent": false,
+    "calibration_weight": 0.05, "zupt_weight": 0.5, "slip_weight": 0.2
+  }
+}

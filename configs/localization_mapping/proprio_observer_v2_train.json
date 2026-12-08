@@ -1,0 +1,37 @@
+{
+  "seed": 20261204,
+  "num_envs": 32,
+  "steps_per_env": 2048,
+  "terrain_mixture": {
+    "flat": 0.14,
+    "rough": 0.12,
+    "slope": 0.10,
+    "stairs": 0.10,
+    "steep_stairs": 0.12,
+    "slippery_low_friction": 0.14,
+    "high_friction_rough": 0.10,
+    "blocked_wall": 0.10,
+    "push_disturbance": 0.08
+  },
+  "policy_mixture": {
+    "robogauge_moe_cts": 0.55,
+    "noisy_moe_cts": 0.20,
+    "deterministic_student": 0.15,
+    "zupt": 0.10
+  },
+  "curriculum": {
+    "enabled": true,
+    "command_change_interval": 96,
+    "push_interval": 48,
+    "push_duration": 7,
+    "imu_bias_rw": true
+  },
+  "noise": {
+    "imu_accel_std": 0.08,
+    "imu_gyro_std": 0.015,
+    "joint_pos_std": 0.005,
+    "joint_vel_std": 0.08,
+    "contact_flip_probability": 0.02,
+    "action_std": 0.08
+  }
+}
