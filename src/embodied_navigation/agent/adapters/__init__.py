@@ -1,5 +1,13 @@
 """将下层机器人/仿真栈接入 Agent 层的环境适配器包。"""
 
+from embodied_navigation.agent.adapters.dynanav_adapter import (
+    DYNANAV_AGENT_SYSTEM_PROMPT,
+    DynaNavAdapter,
+)
+from embodied_navigation.agent.adapters.four_d_loop_wiring import (
+    build_default_four_d_components,
+    build_four_d_embodied_loop,
+)
 from embodied_navigation.agent.adapters.habitat_daemon import (
     HabitatWorldDaemon,
     MotionFrameIndex,
@@ -28,6 +36,8 @@ from embodied_navigation.agent.adapters.habitat_scene_pool import (
 )
 
 __all__ = [
+    "DYNANAV_AGENT_SYSTEM_PROMPT",
+    "DynaNavAdapter",
     "HabitatAgentRunner",
     "HabitatSessionProxy",
     "HabitatWorldDaemon",
@@ -37,6 +47,8 @@ __all__ = [
     "OfficialGoalObject",
     "OfficialSubtaskGoal",
     "SharedHabitatSceneHost",
+    "build_default_four_d_components",
+    "build_four_d_embodied_loop",
     "evaluate_official_viewpoints_geodesic",
     "export_episodes_manifest",
     "load_official_episodes",

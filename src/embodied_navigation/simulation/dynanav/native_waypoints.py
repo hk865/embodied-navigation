@@ -287,14 +287,20 @@ class NativeWaypointTracker:
             if action in ("stop", "cancel"):
                 if action_epoch is not None and action_epoch > self._action_epoch:
                     self._action_epoch = action_epoch
+                run_continues = action != "stop"
                 self._cancel_all(
                     reason="operator_" + action,
                     cancelled_by_seq=seq,
-                    run_continues=(action != "stop"),
+                    run_continues=run_continues,
                 )
                 if action == "stop":
                     self._terminal_reason = "interactive_stop"
-                self._receipt(action + "_accepted", seq=seq, action_epoch=self._action_epoch)
+                self._receipt(
+                    action + "_accepted",
+                    seq=seq,
+                    action_epoch=self._action_epoch,
+                    run_continues=run_continues,
+                )
                 return
             if action == "maneuver":
                 forward = _number(payload.get("body_forward_mps", 0.0), "body_forward_mps")
@@ -396,6 +402,7 @@ class NativeWaypointTracker:
             reason=reason,
             cancelled_by_seq=cancelled_by_seq,
             cancelled_by_epoch=self._action_epoch,
+            run_continues=run_continues,
         )
         if self.active_waypoint is not None:
             if self.tracker is not None:
