@@ -297,21 +297,21 @@ def run_multi_arm_official_benchmark(
                         return
 
                     with host:
-                        fut_to_task = {
-                            worker_pool.submit(
-                                arm_ctx.run_episode_on_host,
-                                host,
-                                r_scene,
-                                item[0],
-                                item[1],
-                                item[2],
-                                item[3],
-                                item[4],
-                                item[5],
-                            ): (arm_ctx, r_scene, item)
-                            for arm_ctx, r_scene, item in tasks
-                        }
+                        fut_to_task: dict[Any, tuple[_PreparedOfficialArm, str, tuple[Any, ...]]] = {}
                         try:
+                            for arm_ctx, r_scene, item in tasks:
+                                fut = worker_pool.submit(
+                                    arm_ctx.run_episode_on_host,
+                                    host,
+                                    r_scene,
+                                    item[0],
+                                    item[1],
+                                    item[2],
+                                    item[3],
+                                    item[4],
+                                    item[5],
+                                )
+                                fut_to_task[fut] = (arm_ctx, r_scene, item)
                             for fut in as_completed(fut_to_task):
                                 arm_ctx, r_scene, (key, ep, eff_ep_id, occ, art_path, exp_cfg) = fut_to_task[fut]
                                 try:

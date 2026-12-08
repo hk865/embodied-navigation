@@ -137,9 +137,25 @@ def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
     )
 
 
+def _strict_bool(cfg: dict[str, Any], key: str, default: bool, arm_id: str) -> bool:
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if not isinstance(val, bool):
+        raise SystemExit(
+            f"ERROR: arm {arm_id!r} field {key!r} must be a JSON boolean, got {type(val).__name__}: {val!r}"
+        )
+    return val
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     plan_doc = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
+    if not isinstance(plan_doc, dict):
+        raise SystemExit("ERROR: plan JSON root must be a JSON object.")
+    unknown_top = sorted(set(plan_doc) - {"defaults", "arms"})
+    if unknown_top:
+        raise SystemExit(f"ERROR: unknown top-level keys in plan JSON: {unknown_top}")
     defaults: dict[str, Any] = dict(plan_doc.get("defaults") or {})
     unknown_defaults = sorted(set(defaults) - _ALLOWED_PLAN_KEYS)
     if unknown_defaults:
@@ -177,9 +193,10 @@ def main(argv: list[str] | None = None) -> int:
             client_cache[llm_key] = _build_chat_client(merged)
 
         benchmark = str(merged["benchmark"])
+        arm_id = str(merged["arm_id"])
         stop_radius_m = float(merged.get("stop_radius_m", 1.0))
         max_primitive_steps = int(merged.get("max_primitive_steps", 500))
-        goat_pool = bool(merged.get("goat_object_category_pool", False))
+        goat_pool = _strict_bool(merged, "goat_object_category_pool", False, arm_id)
         episodes_manifest = merged.get("episodes_manifest")
         episodes = load_official_episodes(
             merged["episodes"],
@@ -193,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
 
         arm_specs.append(
             OfficialBenchmarkArmSpec(
-                arm_id=str(merged["arm_id"]),
+                arm_id=arm_id,
                 episodes=episodes,
                 scene_dataset_config=merged["scene_dataset"],
                 output_dir=merged["output_dir"],
@@ -201,16 +218,16 @@ def main(argv: list[str] | None = None) -> int:
                 benchmark=benchmark,
                 scene_root=merged.get("scene_root"),
                 vision_endpoint=str(merged.get("vision_endpoint", "") or "").strip(),
-                vision_enhance_overlay=bool(merged.get("vision_enhance_overlay", True)),
+                vision_enhance_overlay=_strict_bool(merged, "vision_enhance_overlay", True, arm_id),
                 vision_score_threshold=float(merged.get("vision_score_threshold", 0.25)),
                 vision_fuse_threshold=float(merged.get("vision_fuse_threshold", 0.35)),
                 stop_radius_m=stop_radius_m,
-                memory_carryover=bool(merged.get("memory_carryover", True)),
+                memory_carryover=_strict_bool(merged, "memory_carryover", True, arm_id),
                 goat_object_category_pool=goat_pool,
-                stop_advances_subtask=bool(merged.get("stop_advances_subtask", True)),
-                pre_stop_sensor_gate=bool(merged.get("pre_stop_sensor_gate", False)),
+                stop_advances_subtask=_strict_bool(merged, "stop_advances_subtask", True, arm_id),
+                pre_stop_sensor_gate=_strict_bool(merged, "pre_stop_sensor_gate", False, arm_id),
                 max_pre_stop_rejects=int(merged.get("max_pre_stop_rejects", 2)),
-                reset_occupancy_per_subtask=bool(merged.get("reset_occupancy_per_subtask", False)),
+                reset_occupancy_per_subtask=_strict_bool(merged, "reset_occupancy_per_subtask", False, arm_id),
                 parity_profile=merged.get("parity_profile"),
                 max_context_tokens=int(merged.get("max_context_tokens", 1_000_000)),
                 soft_compaction_tokens=int(merged.get("soft_compaction_tokens", 350_000)),
@@ -228,19 +245,19 @@ def main(argv: list[str] | None = None) -> int:
                     else int(merged.get("image_compress_max_bytes", 200_000))
                 ),
                 image_jpeg_quality=int(merged.get("image_jpeg_quality", 85)),
-                enable_vlm_region_summary=bool(merged.get("enable_vlm_region_summary", True)),
+                enable_vlm_region_summary=_strict_bool(merged, "enable_vlm_region_summary", True, arm_id),
                 memory_backend=str(merged.get("memory_backend", "tree_graph")),
                 ingest_views=str(merged.get("ingest_views", "surround4")),
                 surround_mode=merged.get("surround_mode"),
                 strict_ingest_parity=True,
                 max_subtask_turns=int(merged.get("max_subtask_turns", 120)),
                 map_feed_mode=str(merged.get("map_feed_mode", "compact_panel")),
-                enable_pixel_goal=bool(merged.get("enable_pixel_goal", True)),
+                enable_pixel_goal=_strict_bool(merged, "enable_pixel_goal", True, arm_id),
                 approach_profile=str(merged.get("approach_profile", "strict_viewpoint")),
                 turn_angle_deg=float(merged.get("turn_angle_deg", 30.0)),
                 gpu_device_id=int(merged.get("gpu_device_id", 0)),
                 seed=int(merged.get("seed", 42)),
-                resume=bool(merged.get("resume", True)),
+                resume=_strict_bool(merged, "resume", True, arm_id),
                 episodes_manifest=episodes_manifest,
             )
         )
