@@ -262,6 +262,82 @@ class BackendNodeConfigOptionTests(unittest.TestCase):
         args = self.node.parse_args(self._args("--config", "backend.json"))
         self.assertEqual(args.config, Path("backend.json"))
 
+    def test_backend_node_publishes_stats_and_logs_config(self):
+        published = []
+        logged = []
+
+        class _Pub:
+            def publish(self, msg):
+                published.append(msg)
+
+        class _Logger:
+            def info(self, text):
+                logged.append(text)
+
+            def warning(self, text):
+                logged.append(f"WARN:{text}")
+
+        class _String:
+            def __init__(self, data=""):
+                self.data = data
+
+        class _FakeNode:
+            def __init__(self, name):
+                self._name = name
+
+            def create_publisher(self, msg_type, topic, qos):
+                return _Pub()
+
+            def create_subscription(self, *a, **kw):
+                return None
+
+            def create_timer(self, *a, **kw):
+                return None
+
+            def get_logger(self):
+                return _Logger()
+
+        stubs = _stub_ros_modules()
+        stubs["rclpy.node"].Node = _FakeNode
+        stubs["std_msgs.msg"].String = _String
+        stubs["tf2_ros"].TransformBroadcaster = lambda node: None
+        with mock.patch.dict(sys.modules, stubs):
+            sys.modules.pop(NODE_MODULE, None)
+            node_mod = importlib.import_module(NODE_MODULE)
+            args = node_mod.parse_args(self._args("--config", "frozen_backend.json"))
+            backend = SlamBackend(BackendConfig.from_json(REPO_ROOT / "configs/localization_mapping/slam_backend_stabilized.json"))
+            node = node_mod.BackendNode(args, backend)
+            node.publish_status()
+
+        self.assertTrue(any("frozen_backend.json" in entry and "zupt=True" in entry for entry in logged))
+        self.assertEqual(len(published), 1)
+        payload = json.loads(published[0].data)
+        self.assertEqual(payload["config_path"], "frozen_backend.json")
+        self.assertIn("stats", payload)
+        self.assertEqual(payload["stats"]["travel_m"], 0.0)
+        self.assertEqual(payload["stats"]["travel_since_last_loop_m"], 0.0)
+        self.assertIsNone(payload["stats"]["last_loop_age_s"])
+        self.assertFalse(payload["stats"]["zupt_active"])
+
+    def test_malformed_keyframe_metadata_raises_value_error(self):
+        from embodied_navigation.localization_mapping.backend.keyframes import read_keyframe
+
+        with tempfile.TemporaryDirectory() as td:
+            kf_dir = Path(td) / "kf_1_0"
+            kf_dir.mkdir()
+            (kf_dir / "points_lidar.pcd").write_text("DATA ascii\n0 0 0\n", encoding="utf-8")
+            # JSON root is a list instead of dict
+            (kf_dir / "metadata.json").write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_keyframe(kf_dir)
+            # Missing required stamp_ns field
+            (kf_dir / "metadata.json").write_text(
+                json.dumps({"schema": "dynanav.fast_livo2.keyframe.v1", "epoch": 1, "sequence": 0}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                read_keyframe(kf_dir)
+
 
 class ImuBiasCovariancePatchTests(unittest.TestCase):
     def test_patch_file_exists(self):
@@ -283,8 +359,10 @@ class ImuBiasCovariancePatchTests(unittest.TestCase):
         )
 
         self.assertIn("0011-imu-bias-covariance-params.patch", FAST_LIVO2_BUILD_PATCHES)
+        self.assertIn("0012-lidar-merge-capacity.patch", FAST_LIVO2_BUILD_PATCHES)
         vendor_cpp = REPO_ROOT / "third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp"
         self.assertNotIn("imu.b_gyr_cov", vendor_cpp.read_text(encoding="utf-8"))
+        self.assertNotIn("meas.pcl_proc_cur->size() >= 262144", vendor_cpp.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as td:
             build_root = Path(td) / "fast_livo2_stage"
             staged = stage_fast_livo2_source(REPO_ROOT / "third_party/fast_livo2", build_root)
@@ -292,6 +370,7 @@ class ImuBiasCovariancePatchTests(unittest.TestCase):
             staged_h = (staged / "fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h").read_text(encoding="utf-8")
             self.assertIn("imu.b_gyr_cov", staged_cpp)
             self.assertIn("imu.b_acc_cov", staged_cpp)
+            self.assertIn("meas.pcl_proc_cur->size() >= 262144", staged_cpp)
             self.assertIn("b_gyr_cov", staged_h)
             receipt = json.loads((build_root / "source_stage.json").read_text(encoding="utf-8"))
             self.assertEqual(receipt["status"], "complete")

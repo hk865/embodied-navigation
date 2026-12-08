@@ -18,11 +18,15 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+import zipfile
 
 import numpy as np
 
+from .visual import VisualObservation
+
 SCHEMA = "livo_keyframe/v1"
 READY_NAME = re.compile(r"kf_(\d+)_(\d+)")
+MAX_VISUAL_IMAGE_DIM = 4096
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,7 @@ class Keyframe:
     T_odom_body: np.ndarray  # 4x4
     T_body_lidar: np.ndarray  # 4x4
     points_lidar: np.ndarray  # (N,3) float64, lidar frame
+    visual: VisualObservation | None = None
 
     def points_body(self) -> np.ndarray:
         """Cloud expressed in the body frame."""
@@ -58,23 +63,60 @@ def ready_directories(directory: Path) -> list[Path]:
     return [path for _, path in sorted(found)]
 
 
-def read_spool(directory: Path) -> list[Keyframe]:
+def read_spool(directory: Path, *, load_visual: bool = False) -> list[Keyframe]:
     """Read every ready keyframe in ``directory`` in numeric key order."""
-    return [read_keyframe(path) for path in ready_directories(directory)]
+    return [read_keyframe(path, load_visual=load_visual) for path in ready_directories(directory)]
 
 
-def read_keyframe(path: Path) -> Keyframe:
-    """Decode one ``kf_<epoch>_<sequence>`` directory; ValueError names the path."""
+def read_keyframe(path: Path, *, load_visual: bool = False) -> Keyframe:
+    """Decode one ``kf_<epoch>_<sequence>`` directory; ValueError names the path.
+
+    默认 ``load_visual=False`` 严格保持纯 LiDAR 基线读取路径，不探测也不解码 ``visual.npz``。
+    """
     path = Path(path)
-    row = json.loads((path / "metadata.json").read_text())
+    try:
+        row = json.loads((path / "metadata.json").read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"{path}: invalid metadata.json ({error})") from error
+    if not isinstance(row, dict):
+        raise ValueError(f"{path}: metadata.json root must be a JSON object")
     if row.get("schema") != SCHEMA:
         raise ValueError(f"{path}: schema is not {SCHEMA}")
+    try:
+        key = (int(row["epoch"]), int(row["sequence"]))
+        stamp_ns = int(row["stamp_ns"])
+        T_odom_body = _matrix(row["T_odom_body"], path)
+        T_body_lidar = _matrix(row["T_body_lidar"], path)
+        points_lidar = _read_ascii_pcd(path / "points_lidar.pcd")
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        if isinstance(error, ValueError) and str(error).startswith(f"{path}:"):
+            raise
+        raise ValueError(f"{path}: malformed keyframe ({error})") from error
+    visual = None
+    if load_visual and (path / "visual.npz").is_file():
+        # 仅当显式启用视觉读取时才解码可选旁文件，并对图像尺寸和时间戳标量做边界防护。
+        try:
+            with (path / "visual.npz").open("rb") as fh:
+                with np.load(fh, allow_pickle=False) as data:
+                    gray = data["gray"]
+                    if gray.ndim != 2 or max(gray.shape) > MAX_VISUAL_IMAGE_DIM:
+                        raise ValueError(f"灰度图尺寸非法或超过上限 {MAX_VISUAL_IMAGE_DIM}: {gray.shape}")
+                    rgb = data["rgb"] if "rgb" in data.files else None
+                    if rgb is not None and (rgb.ndim != 3 or max(rgb.shape[:2]) > MAX_VISUAL_IMAGE_DIM):
+                        raise ValueError(f"RGB 图尺寸非法或超过上限 {MAX_VISUAL_IMAGE_DIM}: {rgb.shape}")
+                    stamp_arr = np.asarray(data["stamp_ns"])
+                    if stamp_arr.ndim != 0 or not np.issubdtype(stamp_arr.dtype, np.integer):
+                        raise ValueError(f"stamp_ns 必须为整型标量，当前 dtype={stamp_arr.dtype}, shape={stamp_arr.shape}")
+                    visual = VisualObservation(gray, data["K"], data["T_body_camera"], int(stamp_arr.item()), rgb=rgb)
+        except (KeyError, OSError, TypeError, ValueError, zipfile.BadZipFile, EOFError) as error:
+            raise ValueError(f"{path}: 视觉观测 visual.npz 非法: {error}") from error
     return Keyframe(
-        key=(int(row["epoch"]), int(row["sequence"])),
-        stamp_ns=int(row["stamp_ns"]),
-        T_odom_body=_matrix(row["T_odom_body"], path),
-        T_body_lidar=_matrix(row["T_body_lidar"], path),
-        points_lidar=_read_ascii_pcd(path / "points_lidar.pcd"),
+        key=key,
+        stamp_ns=stamp_ns,
+        T_odom_body=T_odom_body,
+        T_body_lidar=T_body_lidar,
+        points_lidar=points_lidar,
+        visual=visual,
     )
 
 
@@ -95,7 +137,7 @@ def _read_ascii_pcd(path: Path) -> np.ndarray:
     return points
 
 
-def voxel_downsample(points: np.ndarray, voxel_m: float) -> np.ndarray:
+def voxel_downsample(points: np.ndarray, voxel_m: float, *, use_cpp: bool = True) -> np.ndarray:
     """Replace the points of each ``voxel_m`` cube by their centroid.
 
     The grid is anchored at the frame origin, so the result is independent of
@@ -103,6 +145,12 @@ def voxel_downsample(points: np.ndarray, voxel_m: float) -> np.ndarray:
     """
     if len(points) == 0:
         return np.empty((0, 3))
+    if use_cpp:
+        from .accel import cpp_voxel_downsample
+
+        fast = cpp_voxel_downsample(points, voxel_m)
+        if fast is not None:
+            return fast
     cells = np.floor(points / voxel_m).astype(np.int64)
     _, inverse, counts = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
     inverse = inverse.reshape(-1)
