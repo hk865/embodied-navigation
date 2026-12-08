@@ -620,7 +620,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
 
             try:
                 depth_scale = float(row.get("depth_scale_m_per_unit", 0.001))
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 if tolerate_invalid_frames:
                     continue
                 raise ValueError(f"invalid depth_scale_m_per_unit for observation {oid!r}") from exc
@@ -635,18 +635,35 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 continue
             meta = row.get("metadata") or {}
             height, width = depth_m.shape
-            if "height" in meta and "width" in meta:
-                try:
-                    exp_h = int(meta["height"])
-                    exp_w = int(meta["width"])
-                except (TypeError, ValueError) as exc:
-                    if tolerate_invalid_frames:
-                        continue
-                    raise ValueError("camera metadata dimensions must be positive integers") from exc
-                if exp_h <= 0 or exp_w <= 0 or int(height) != exp_h or int(width) != exp_w:
-                    if tolerate_invalid_frames:
-                        continue
-                    raise ValueError("camera metadata dimensions differ from image dimensions")
+            dim_invalid = False
+            for dim_key, actual_dim in (("height", int(height)), ("width", int(width))):
+                if dim_key not in meta or meta[dim_key] is None:
+                    continue
+                raw_dim = meta[dim_key]
+                if isinstance(raw_dim, bool):
+                    dim_invalid = True
+                    break
+                if isinstance(raw_dim, (int, np.integer)):
+                    exp_dim = int(raw_dim)
+                elif isinstance(raw_dim, (float, np.floating)):
+                    if not math.isfinite(float(raw_dim)) or not float(raw_dim).is_integer():
+                        dim_invalid = True
+                        break
+                    exp_dim = int(raw_dim)
+                else:
+                    try:
+                        raw_str = str(raw_dim).strip()
+                        exp_dim = int(raw_str)
+                    except (TypeError, ValueError, OverflowError):
+                        dim_invalid = True
+                        break
+                if exp_dim <= 0 or exp_dim != actual_dim:
+                    dim_invalid = True
+                    break
+            if dim_invalid:
+                if tolerate_invalid_frames:
+                    continue
+                raise ValueError("camera metadata dimensions differ from image dimensions")
             rgb_ref = row.get("rgb_ref")
             if rgb_ref and ((root or Path()) / rgb_ref).is_file():
                 from PIL import Image, UnidentifiedImageError
