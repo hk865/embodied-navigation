@@ -1,28 +1,29 @@
 # 开发路线图（ROADMAP）
 
-> 盘点日期：2026-12-07 · 固定集成基线 `main @ 16864a6`（`origin/main` 同 SHA，代码底座 `2144e5f`） · 活体文档，随阶段推进更新。
+> 盘点日期：`2026-12-08` · 统一全模块基线 `feat/unified-main-base`（基于 `main @ 16864a6` 已合入 7 大主线模块并含合龙审计修复 `49b0f5b`，待父会话全量测试签核后快进 `main`） · 活体文档，随阶段推进更新。
 
-本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
+本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → [全分支架构图谱](../architecture/README.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
-> 基线口径：`16864a6` 是当前 `main` 集成基线（代码底座 `2144e5f` + 三笔治理/标杆文档提交）。`main` 低频接收独立验收成果；活跃分支的在研能力不得写成 `main` 已交付能力。
+> 基线口径：`feat/unified-main-base` 已将 Phase 4 / Phase 5 的 7 大主线模块与教程/架构文档全部合龙至 `main` 预备基线（基于 `16864a6`）。**必须严格区分“源码已进 `main` 底座 + CPU/离线已验”与“尚待完整 Isaac 在线物理闭环 / 默认配置晋升”**：源码入库不代表已完成全部实机或在线动态场景验收。
 
-## 1. 唯一固定基线与七层架构边界
+## 1. 唯一固定基线与架构边界
 
-项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS**，唯一官方集成/发布基线是 `main`。A 路径（Gazebo、`start.py → launch/main.py`、`control/`、私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到原 `archive/pre-review-20261109 @ 7ef3cf6`），不再恢复。动态行人源码也已移出 `main`，当前动态 SLAM 在活跃实验分支独立演进。
+项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS**（并包含 Habitat-Sim HM3D 认知与记忆评测支线），唯一官方集成/发布基线是 `main`。A 路径（Gazebo、`start.py → launch/main.py`、`control/`、私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到原 `archive/pre-review-20261109 @ 7ef3cf6`），不再恢复。旧版动态行人源码仍以 `ref/dynanav-dynamic-pedestrian @ f62c83c` 追证，当前动态 SLAM 与 4D 场景图已通过全新实现集成至本统一底座。
 
-代码按七层边界组织，跨层只走显式接口，不越层直连：
+源码按九个一级子包组织，跨层只走显式接口，不越层直连（AST 单测守卫顶层 `agent/` 单向向下依赖）：
 
 | # | 层 | 主要目录 / 入口 | 职责边界 |
 | --- | --- | --- | --- |
-| 1 | 仿真 | `src/embodied_navigation/simulation/` | Isaac Sim / DynaNav 场景、Go2 RGB-D / RTX LiDAR / IMU 采集、`--truth-pose` 真值模式、仿真暂停与回执 |
-| 2 | 感知与通信 | `src/embodied_navigation/perception/` + `common/` | 传感器消息适配、去畸变配对、健康门、位姿/速度契约；`common/` 提供几何、运行时 IO、进程日志与遥测基础设施 |
-| 3 | 定位建图（前端 + 后端） | `localization_mapping/` + `third_party/fast_livo2/` | FAST-LIVO2 前端（post-VIO 位姿 / 实测点云）、SLAM 后端（关键帧、回环、位姿图、地图存取、先验重定位）、语义建图 |
-| 4 | 规划 PCT + SCAN | `planning/` + `third_party/pct/` + `third_party/scan/` | PCT 实测分层支撑全局路线、原生 SCAN 局部轨迹、扫描交接与来源、Agent 航点候选 |
+| 1 | 仿真 | `src/embodied_navigation/simulation/` | Isaac Sim / DynaNav 场景、Go2 RGB-D / RTX LiDAR / IMU 采集、`--truth-pose` 真值模式、`operator_map`、仿真暂停与回执 |
+| 2 | 感知与通信 | `src/embodied_navigation/perception/` + `common/` | 传感器消息适配、去畸变配对、健康门、视觉工具客户端（SAM3/SigLIP）与延迟服务；`common/` 提供几何、LLM 配置、运行时 IO、进程日志与遥测 |
+| 3 | 定位建图（前端 + 后端 + 本体 + 语义/4D/重建） | `localization_mapping/` + `third_party/fast_livo2/` | FAST-LIVO2 前端；`backend/`（V1–V4 Planar BA、`_cpp/slam_backend_accel.cpp`、原子 `MapStore`、动态逐出、`static_landmarks.py`、多算法基准）；`proprio_observer/`（6D/9D/12D-OU 联合 EKF）；`semantic_mapping/`（场景图、`hierarchical_memory/`、`hybrid_store/`、`tree_graph_retrieval/`、`four_d_tracking/`、4D 桥接、`offline_recon_assets/`） |
+| 4 | 规划 PCT + SCAN | `planning/` + `third_party/pct/` + `third_party/scan/` | PCT 实测分层支撑全局路线、原生 SCAN 局部轨迹、扫描交接、深度占用格网与探索航点候选 |
 | 5 | 控制跟踪 | `navigation/` | `RouteTracker` / `ContinuousScanFollower` 跟踪、`yaw_action.py` 转向动作、RoboGauge 路线跟踪接口；输出到身体速度命令为止 |
-| 6 | 机器人执行 | `robot/` | Go2 关节契约、RoboGauge MoE-CTS 策略运行时、策略原生观察与执行桥 |
-| 7 | Agent 感知与控制介入层 | `simulation/dynanav/operator_map.py`、`localization_mapping/semantic_mapping/`、`planning/exploration/`、`scripts/explore_waypoint_client.py`、`.agents/skills/dynanav-explore/` | 目标下发、运行中干预、状态/地图查询、语义建图与稀疏航点决策；不写速度命令、不读仿真真值 |
+| 6 | 机器人执行 | `robot/` | Go2 观测契约、RoboGauge MoE-CTS 策略运行时、策略原生观察与执行桥 |
+| 7 | Agent 运行与介入层 | `agent/` + `scripts/explore_waypoint_client.py` + `.agents/skills/dynanav-explore/` | 顶层具身 Agent 运行时（`EventDrivenTaskArbiter`、`LoopClearanceGate`、`FourDEmbodiedLoop`、提示词、工具、Habitat 适配器）与 DynaNav 航点客户端；不写速度命令、不读仿真真值 |
+| 8 | 可视化 | `visualization/` | Spring-Arm 防穿墙多机位相机与 RViz2 录制编排 |
 
-默认端到端入口见 [根 README 的快速启动](../../README.md)；PCT/SCAN 时序与证据边界见 [PCT/SCAN 说明](../dynanav-pct-scan.md)。顶层 `agent/`、Habitat 官方 benchmark、混合记忆与 4D 闭环属于活跃分支在研能力，不是上述 `main` 目录视图的既交付内容。
+默认端到端入口见 [根 README 的快速启动](../../README.md)；PCT/SCAN 时序与证据边界见 [PCT/SCAN 说明](../dynanav-pct-scan.md)。教程与架构图谱见 [docs/slam-tutorial/](../slam-tutorial/README.md)、[docs/agent-tutorial/](../agent-tutorial/README.md) 与 [docs/architecture/](../architecture/README.md)。
 
 ## 2. 阶段里程碑
 
@@ -47,32 +48,29 @@
 - 修复分支 `fix/livo-yaw-and-imu-patch @ 5049ec7` 已通过 `9b6dc85` 合入，当前 `main @ 2144e5f` 已包含。
 - 结论：Phase 3 不再保留“待合 `main`”待办；测试数字按目标 SHA 单独记录，不把特性分支测试数升级为 `main` 基线。
 
-### Phase 4 — SLAM 后端演进与统一基准（已完成离线验证，待按序收口）
+### Phase 4 — SLAM 后端演进、V4 接线与统一基准（已合入统一底座，仅余 1 次 GUI 冒烟）
 
-**演进脉络**：V1 三路独立对照（实测子图、表面门、视觉检索）→ V2 配置/在线加载/锚点与去重修复 → V3 组合、平面、颜色视觉与表面子图消融 → V4 重力校准、有向 Planar BA、滑窗与全局图 → C++ 热路径加速 → 多算法统一基准与启动器接线。
+**演进脉络**：V1 三路独立对照 → V2 配置/在线加载/锚点与去重修复 → V3 组合、平面、颜色视觉与表面子图消融 → V4 重力校准、有向 Planar BA、滑窗与全局图 → C++ 热路径加速（`_cpp/slam_backend_accel.cpp`）→ 多算法统一基准与启动器接线。
 
-| 工作线 | 当前证据 | 尚未完成的验收 |
+| 工作线 | 当前状态（已并入 `feat/unified-main-base`） | 尚未完成的验收 |
 | --- | --- | --- |
-| V1/V2/V3 离线对照 | 历史分支与报告已保存；V2 完成 `D1/D2/D3` 30/30 组同输入、同时间轴、同对齐的离线对照 | 旧实验按 SHA/用途归档，不继续叠加；结论只适用于对应输入与预设 |
-| V4 Planar BA | `exp/slam-v4-oriented-planar-ba @ 6da00f3`、`exp/live-v4-ba-sliding-window @ aada1f1` 等形成室外/长轨离线证据；与 `feat/sliding-window-and-backend-global-map @ 6f1bf63` 为补丁等价而非祖先 | 不得把补丁等价写成 Git 祖先；跨数据集指标不直接排名 |
-| C++ 加速 | `perf/slam-backend-cpp-icp @ ffd7882` 提供 C++17/Eigen3 体素、ICP 与 SE(3) 位姿图热路径 | 与 Python 基线数值等价、性能收益和构建依赖需在目标 SHA 独立验收 |
-| 学术评测规范 | `exp/slam-baselines-benchmark @ 2b3718f` 已修复分阶段口径、无姿态真值防护、裁剪/非有限指标与跨序列表述 | 本地头尚未推送；复现与合并前核对实际源码、冻结输入和报告 |
-| 启动器工程接线 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 已过工程接线审计与离线等价，显式冻结后端配置并补齐关停/落盘 | **待完整 Isaac 在线闭环**（实时 FAST-LIVO2 + V4 后端 + PCT/SCAN + RoboGauge）后晋升 `main` |
+| V1/V2/V3 离线对照 | V2 `D1/D2/D3` 30/30 组、V3 `D1–D4` 离线对照已完成并保存报告 | 旧实验按 SHA/用途归档，不继续叠加；结论只适用于对应输入与预设 |
+| V4 Planar BA + C++ 加速 + 启动器接线 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 已合入 `a8472a1`（含 `49b0f5b` `MapStore` 原子 flock 修复）：`run_dynanav_native_exploration.sh` 默认 V4 接线 + PGID 隔离；Isaac `343.72 m / 2,460 KF` 长轨实测 `2.68 cm` online / `2.02 cm` final + R3LIVE/M3DGR + D1–D4，Astra `AUDIT_GO` | **仅余新启动器壳 1 次完整端到端 Isaac GUI 冒烟** |
+| 多算法 SLAM 统一基准 | `exp/slam-baselines-benchmark @ 2b3718f` 已合入 `fd290fb`：`baseline_benchmark.py` + `eval_slam_baselines.py`，修复分阶段口径、无姿态真值防护与跨序列表述 | 后续新序列复测需同步遵守 Online/Final 分表与独立外参红线 |
 
-收口顺序：先验收 `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 的在线闭环，再独立审阅 `exp/slam-baselines-benchmark @ 2b3718f` 的基准工具/文档；两者分开提交，不整支打包成第二条主线。
+### Phase 5 — 全模块合龙底座收口、物理闭环门槛与 Arena 择优摘取
 
-### Phase 5 — 多活头并行推进与分批合入 `main` 路线
+截至 `2026-12-08`，以下全部主线模块源码已并入 `feat/unified-main-base`，下表严格区分**“已在 `main` 预备底座且通过 CPU/离线或局部实测”**与**“尚待在线物理闭环 / 外部 Arena 摘取”**：
 
-Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研究/功能线并行验证，达到准入门槛后分批合入固定基线 `main`。
-
-| 工作线 | 真实状态（2026-12-07） | 下一道门槛 |
+| 工作线 | `feat/unified-main-base` 真实状态（2026-12-08） | 下一道门槛（在线物理闭环 / 摘取条件） |
 | --- | --- | --- |
-| 动态 SLAM | `exp/slam-dynamic-and-generalize @ 5555d55`：逐点动态过滤、IMM、半静态驱逐、静态星座/表面回环；`M3DGR_Dynamic01` 仅因果动态滤除臂 Final UME `174.1 mm`、完整三层 `301.5 mm` | 固定序列与独立标定外参，做同前端静态/动态消融，报告 Online/Final、误擦/漏检与耗时；再安排 Isaac 在线闭环 |
-| 本体 EKF | `exp/proprio-joint-ekf-tight-coupling @ b494469`：6D/9D/12D-OU 联合 EKF 与审计修复，已有训练/仿真轨迹证据 | 与 FAST-LIVO2/B6 在线接线，冻结松耦合对照、盲区与协方差口径，验收后再决定集成范围 |
-| Agent + 记忆集成 | `feat/b1-b3-b4-memory-integration @ a1f888e` 已吸收 Habitat 学术评测协议修复（远端 `e9ac5df`，本地领先 6）；下游 `fix/memory-retrieval-and-stop-gate @ 3a14185` 完成 M1–M4 检索修复、S1 停前门控 fail-closed、`false_stops` 对齐与 E1–E2 校验（`1,161/1,161` + `60/60` 全绿）；`exp/step5-habitat-nav @ ed5196c` 推进 `--base-url` 与 `step-5` 真实 Habitat 验证 | 补齐 EGL `surround4` 对照与拒停阈值调优，扩至同 `CGFM-Nav`/`SuperNav` 口径（`36 ep` / `120` 题）、2×2 视野/入库解耦与去特权执行器闭环 |
-| 4D 闭环 | `feat/4d-memory-and-embodied-loop @ d334324`：4D 桥、回环净空门、停前校验与具身循环，已有 smoke 证据 | 真实动态行人/目标搬移的 Isaac 联机物理闭环，并与记忆集成核对接口和评分口径 |
-| 离线重建 | `exp/recon-3d-mesh-assets @ 4febc3d`：离线网格、Hunyuan3D 补全、7-DoF 对齐与资产导出；部分能力仍为计划/降级实现 | 固定输入前缀与资产来源，完成几何/材质指标和 Isaac 导入验证；保持离线旁路，不干扰在线帧率 |
-| 未决备份 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成分叉，含 `#218` WIP、`1126/1127` 与 `crashed_inv_gt` 未决冲突 | 7 天 TTL 内逐项回收反例；禁止直接合并、禁止把测试数更多当作验收依据 |
+| 动态 SLAM | 原 `exp/slam-dynamic-and-generalize @ 5555d55` 已合入 `6417e91`：3 层半静态驱逐、回溯剪枝与 `static_landmarks.py`；`M3DGR_Dynamic01` 因果动态滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | 独立标定段冻结外参并复跑、同序列静态/动态消融与 Isaac 在线动态闭环（外部 `arena/slam-dynamic-reactivation @ 4759890` 经 Astra P1 手术后待摘取） |
+| 本体联合 EKF | 原 `exp/proprio-joint-ekf-tight-coupling @ b494469` 已合入 `1a33ad8`：`localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF 与 Astra A1–A5/B1–B7 修复 | 与 FAST-LIVO2 / Isaac 在线联机接线，冻结松耦合对照、盲区与协方差口径后验收 |
+| 顶层 Agent + B1 Habitat + B3/B4 记忆与检索修复 | 原 `fix/memory-retrieval-and-stop-gate @ 3a14185` + `ed5196c`（源自 `a1f888e`）已合入 `a100531` + `eec6745` + `49b0f5b`：`agent/`、`hybrid_store/`、`tree_graph_retrieval/`、`hierarchical_memory/`、`scene_graph/`；纯 GPU EGL GOAT `68.89%`（`vp@1.0m 91.11%`）、OVON `55.0% / 0.3042` | **P0 OVON `--stop-radius-m 1.8 → 0.9`** + 开放词表歧义提示词；经 Astra P1 审查后摘取 Arena 新纪录 `eb46c0e`（EGL GOAT `73.33% / SPL 0.4565`）；5 路并发 2×2 解耦、36 ep / 120 题扩样与去特权闭环 |
+| 离线 3D 重建与资产导出 | 原 `exp/recon-3d-mesh-assets @ 4febc3d` 已合入 `c91263b`：`semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出），**保持离线旁路** | 固定输入前缀与资产来源，完成材质指标和 Isaac USD 导入验证（外部 `arena/mesh-anchor-reprojection @ e9617ac` 经 Astra P1 手术后待摘取） |
+| 4D 活体场景图 + 具身闭环 + B2 仲裁 | 原 `feat/4d-memory-and-embodied-loop @ d334324` 已合入 `2be8a9d`：`FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | 真实动态行人/目标搬移的 Isaac 联机物理闭环与动态重访存在率验收 |
+| 教程、架构图谱与 ADR | `docs/slam-tutorial/`、`docs/agent-tutorial/`、`docs/architecture/`、`docs/plan/adr/0001–0006`、`docs/plan/research/`、`TEST_PLANS.md`、`BRANCH_EXPERIMENTS.md` 已并入底座 | 随后续在线闭环与 Arena 摘取同步维护 |
+| 未决备份与外部 Arena 候选 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 仍在外部未合入；Arena 10 臂已于 `2026-12-08` 完成纯 GPU EGL 对照 | `backup` 分支 7 天 TTL 至 `2026-12-12` 回收反例，禁止直接合并；Arena 优胜臂必须先过 Astra P1 审查/手术再择优摘取 |
 
 #### 学术评测红线
 
@@ -90,25 +88,25 @@ Phase 5 不是“再建一条总集成分支”，而是多条职责单一的研
 - 完成独立审阅与逐行 diff 复核；学术结果满足上述红线，性能结果有同输入基准与数值等价。
 - 更新 [README.md](../../README.md)、本文件与 [TASKS.md](TASKS.md)，把已合入能力与仍在研能力分开；由用户执行合并、tag 发布、删除和推送。
 
-## 3. 活跃分支归属
+## 3. 分支归属与状态（2026-12-08）
 
-2026-12-07 在现场 worktree 用 `git rev-parse --short` 与 `git rev-list --left-right --count main...<ref>` 核对。以下 10 个活跃分支的 merge-base 均为 `2144e5f`，相对当前 `main @ 16864a6` 的 behind 均为 3；owner 未在审计中确认的事项在 [TASKS.md](TASKS.md) 标为“待确认”。
+2026-12-08 在现场 worktree 核对：`feat/unified-main-base`（当前头 `49b0f5b` + 本次文档更新，基于 `main @ 16864a6`）已将 7 大主线模块及治理/教程文档全部合龙，待父会话全量测试签核后快进 `main`。
 
-| 分支 | SHA | ahead / behind `main` | 职责 / 状态 |
-| --- | --- | --- | --- |
-| `main` | `16864a6` | 0 / 0 | 唯一固定集成/发布基线（代码底座 `2144e5f` + 治理/标杆文档） |
-| `feat/v4-planar-ba-launcher-wiring` | `46b52a9` | 63 / 3 | V4 累计活头，待完整 Isaac 在线闭环 |
-| `exp/slam-baselines-benchmark` | `2b3718f` | 6 / 3 | 多算法基准与学术评测规范修复（已同步 `origin`） |
-| `exp/slam-dynamic-and-generalize` | `5555d55` | 93 / 3 | 动态 SLAM 平行活线 |
-| `exp/proprio-joint-ekf-tight-coupling` | `b494469` | 100 / 3 | 本体联合 EKF 平行活线 |
-| `feat/b1-b3-b4-memory-integration` | `a1f888e` | 151 / 3 | 记忆联合验收（已吸收 Habitat 学术协议修复；远端 `e9ac5df`，本地领先 6） |
-| `fix/memory-retrieval-and-stop-gate` | `3a14185` | 152 / 3 | 记忆检索 M1–M4、停前门控 S1 fail-closed、`false_stops` 对齐与冻结清单校验 E1–E2（父基线 `a1f888e`；`1,161/1,161` + `60/60`（3 skip）全绿） |
-| `exp/step5-habitat-nav` | `ed5196c` | 153 / 3 | 通用 `--base-url` 与 `step-*` 思考档位配置、`step-5` 真实 Habitat 具身导航验证（父基线 `3a14185`） |
-| `feat/4d-memory-and-embodied-loop` | `d334324` | 157 / 3 | 4D 闭环合龙头 |
-| `exp/recon-3d-mesh-assets` | `4febc3d` | 112 / 3 | 离线重建活线 |
-| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 161 / 3 | 未决本地备份，7 天 TTL |
+| 分支 | SHA / 状态 | 职责 / 后续处置 |
+| --- | --- | --- |
+| `main` | `16864a6` | 唯一固定集成/发布基线，待快进至 `feat/unified-main-base` |
+| `feat/unified-main-base` | `49b0f5b`（当前合龙基线） | 2026-12-08 全模块统一基线（含 7 大主线模块 + 文档/教程 + Astra P1 合龙修复） |
+| `feat/v4-planar-ba-launcher-wiring` | `46b52a9`（已合入 `a8472a1`） | V1–V4 Planar BA + C++ 加速 + 启动器接线；待新启动器壳 1 次 Isaac GUI 冒烟后归档 ref |
+| `exp/slam-baselines-benchmark` | `2b3718f`（已合入 `fd290fb`） | 多算法 SLAM 统一基准；快进 `main` 后可归档 ref |
+| `exp/slam-dynamic-and-generalize` | `5555d55`（已合入 `6417e91`） | 动态 SLAM 三层逐出与 `static_landmarks.py`；待 `Dynamic01` 独立外参标定与 Isaac 在线闭环 |
+| `exp/proprio-joint-ekf-tight-coupling` | `b494469`（已合入 `1a33ad8`） | 本体联合 EKF `proprio_observer/`；待 FAST-LIVO2/Isaac 在线接线 |
+| `feat/b1-b3-b4-memory-integration` / `fix/memory-retrieval-and-stop-gate` / `exp/step5-habitat-nav` | `a1f888e` / `3a14185` / `ed5196c`（已合入 `a100531`） | 顶层 `agent/` + B1/B3/B4 + 检索/停前门控修复 + `--base-url`；待 P0 OVON `0.9m` 与 5 路并发扩样 |
+| `exp/recon-3d-mesh-assets` | `4febc3d`（已合入 `c91263b`） | 离线 3D 重建 `offline_recon_assets/`（离线旁路）；待材质与 Isaac USD 导入验证 |
+| `feat/4d-memory-and-embodied-loop` | `d334324`（已合入 `2be8a9d`） | 4D 活体场景图与具身闭环 + B2 仲裁；待真实动态行人/搬移 Isaac 物理闭环 |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合入 |
+| 外部 Arena 候选（`arena/*`） | `eb46c0e`、`e9617ac`、`4759890`、`830aac1`、`6bd2dc7`、`4ca4aae` | 未并入本底座；经 Astra P1 审查/手术后按需摘取（`4ca4aae` 保持 `EXPERIMENTAL-HOLD`） |
 
-已合入清理的短期分支：`docs/repo-governance-and-roadmap` 与 `docs/external-baselines-registry` 已合入 `main @ 16864a6`，`fix/eval-habitat-academic-protocol` 已合入 `feat/b1-b3-b4-memory-integration @ a1f888e`；当前短期文档分支为 `docs/sync-20261207-status-and-baselines`（从 `main @ 16864a6` 切出）。历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
+历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
 
 ## 4. 数据卷与产物约定
 
