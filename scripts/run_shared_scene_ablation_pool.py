@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""跨消融臂共享 Habitat 场景实例的高并发官方基准评测薄 CLI。"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from embodied_navigation.agent.adapters import (
+    OfficialBenchmarkArmSpec,
+    load_official_episodes,
+    run_multi_arm_official_benchmark,
+    select_episodes_from_manifest,
+)
+from embodied_navigation.agent.runtime import (
+    OpenCodeToolChatClient,
+    build_default_deepseek_fallback,
+    resolve_agent_thinking,
+)
+from embodied_navigation.common.llm_config import LlmClientConfig, load_llm_client_config
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run multiple Habitat official ablation arms over shared scene hosts."
+    )
+    parser.add_argument("--plan-json", required=True, help="JSON file describing multi-arm specs.")
+    parser.add_argument("--max-workers", type=int, default=20)
+    parser.add_argument("--max-concurrent-scenes", type=int, default=2)
+    parser.add_argument("--max-llm-concurrency", type=int, default=20)
+    parser.add_argument("--vision-timeout-s", type=float, default=45.0)
+    parser.add_argument("--session-scratch-root", default="/dev/shm/embodied_nav_pool")
+    return parser.parse_args(argv)
+
+
+def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
+    provider = str(cfg.get("provider", "opencode"))
+    model = str(cfg.get("model", "deepseek-v4.1-flash"))
+    thinking_mode = str(cfg.get("thinking_mode", "default"))
+    timeout_s = float(cfg.get("timeout_s", 120.0))
+    base_url = str(cfg.get("base_url", "") or "").strip()
+    primary = load_llm_client_config(
+        provider=provider,
+        model=model,
+        timeout_s=timeout_s,
+        extra_body=resolve_agent_thinking(model, thinking_mode),
+    )
+    if base_url:
+        primary = LlmClientConfig(
+            provider=primary.provider,
+            model=primary.model,
+            base_url=base_url,
+            api_key=primary.api_key,
+            timeout_s=primary.timeout_s,
+            max_tokens=primary.max_tokens,
+            temperature=primary.temperature,
+            supports_vision=primary.supports_vision,
+            stream=primary.stream,
+            extra_body=primary.extra_body,
+            session_id=primary.session_id,
+            user_agent=primary.user_agent,
+        )
+    fb_provider = str(cfg.get("fallback_provider", "auto"))
+    fb_model = str(cfg.get("fallback_model", "") or "").strip()
+    fallbacks: list[LlmClientConfig] = []
+    if fb_provider == "auto":
+        fb = build_default_deepseek_fallback(primary)
+        if fb is not None:
+            fallbacks.append(fb)
+    elif fb_provider == "deepseek_official":
+        fb = build_default_deepseek_fallback(primary, model=fb_model or None)
+        if fb is None:
+            raise SystemExit("ERROR: --fallback-provider deepseek_official requires DEEPSEEK_API_KEY.")
+        fallbacks.append(fb)
+    return OpenCodeToolChatClient(
+        primary,
+        fallback_configs=fallbacks,
+        circuit_open_s=float(cfg.get("circuit_open_s", 120.0)),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    plan_doc = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
+    defaults: dict[str, Any] = dict(plan_doc.get("defaults") or {})
+    raw_arms = plan_doc.get("arms")
+    if not isinstance(raw_arms, list) or not raw_arms:
+        raise SystemExit("ERROR: plan JSON must contain a non-empty 'arms' list.")
+
+    # 同一 LLM 路由配置共用一个主客户端，以便所有臂共享同一套熔断器与全局并发信号量
+    client_cache: dict[str, OpenCodeToolChatClient] = {}
+    arm_specs: list[OfficialBenchmarkArmSpec] = []
+    for raw in raw_arms:
+        merged = {**defaults, **raw}
+        llm_key = json.dumps(
+            {
+                k: merged.get(k)
+                for k in (
+                    "provider",
+                    "model",
+                    "base_url",
+                    "thinking_mode",
+                    "timeout_s",
+                    "fallback_provider",
+                    "fallback_model",
+                    "circuit_open_s",
+                )
+            },
+            sort_keys=True,
+        )
+        if llm_key not in client_cache:
+            client_cache[llm_key] = _build_chat_client(merged)
+
+        benchmark = str(merged["benchmark"])
+        stop_radius_m = float(merged.get("stop_radius_m", 1.0))
+        max_primitive_steps = int(merged.get("max_primitive_steps", 500))
+        goat_pool = bool(merged.get("goat_object_category_pool", False))
+        episodes_manifest = merged.get("episodes_manifest")
+        episodes = load_official_episodes(
+            merged["episodes"],
+            benchmark=benchmark,
+            stop_radius_m=stop_radius_m,
+            max_primitive_steps=max_primitive_steps,
+            goat_object_category_pool=goat_pool,
+        )
+        if episodes_manifest:
+            episodes = select_episodes_from_manifest(episodes, episodes_manifest)
+
+        arm_specs.append(
+            OfficialBenchmarkArmSpec(
+                arm_id=str(merged["arm_id"]),
+                episodes=episodes,
+                scene_dataset_config=merged["scene_dataset"],
+                output_dir=merged["output_dir"],
+                chat_client=client_cache[llm_key],
+                benchmark=benchmark,
+                scene_root=merged.get("scene_root"),
+                vision_endpoint=str(merged.get("vision_endpoint", "") or "").strip(),
+                vision_enhance_overlay=bool(merged.get("vision_enhance_overlay", True)),
+                vision_score_threshold=float(merged.get("vision_score_threshold", 0.25)),
+                vision_fuse_threshold=float(merged.get("vision_fuse_threshold", 0.35)),
+                stop_radius_m=stop_radius_m,
+                memory_carryover=bool(merged.get("memory_carryover", True)),
+                goat_object_category_pool=goat_pool,
+                stop_advances_subtask=bool(merged.get("stop_advances_subtask", True)),
+                pre_stop_sensor_gate=bool(merged.get("pre_stop_sensor_gate", False)),
+                max_pre_stop_rejects=int(merged.get("max_pre_stop_rejects", 2)),
+                reset_occupancy_per_subtask=bool(merged.get("reset_occupancy_per_subtask", False)),
+                parity_profile=merged.get("parity_profile"),
+                enable_vlm_region_summary=bool(merged.get("enable_vlm_region_summary", True)),
+                memory_backend=str(merged.get("memory_backend", "tree_graph")),
+                ingest_views=str(merged.get("ingest_views", "surround4")),
+                surround_mode=merged.get("surround_mode"),
+                strict_ingest_parity=True,
+                max_subtask_turns=int(merged.get("max_subtask_turns", 120)),
+                map_feed_mode=str(merged.get("map_feed_mode", "compact_panel")),
+                enable_pixel_goal=bool(merged.get("enable_pixel_goal", True)),
+                approach_profile=str(merged.get("approach_profile", "strict_viewpoint")),
+                turn_angle_deg=float(merged.get("turn_angle_deg", 30.0)),
+                gpu_device_id=int(merged.get("gpu_device_id", 0)),
+                seed=int(merged.get("seed", 42)),
+                resume=bool(merged.get("resume", True)),
+                episodes_manifest=episodes_manifest,
+            )
+        )
+
+    t0 = time.perf_counter()
+    scratch_root = str(args.session_scratch_root or "").strip() or None
+    summaries = run_multi_arm_official_benchmark(
+        arm_specs,
+        max_workers=int(args.max_workers),
+        max_concurrent_scenes=int(args.max_concurrent_scenes),
+        max_llm_concurrency=int(args.max_llm_concurrency) if int(args.max_llm_concurrency) > 0 else None,
+        vision_timeout_s=float(args.vision_timeout_s),
+        session_scratch_root=scratch_root,
+    )
+    wall_s = int(round(time.perf_counter() - t0))
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for spec in arm_specs:
+        exit_p = Path(spec.output_dir) / "arm_exit.json"
+        exit_p.write_text(
+            json.dumps(
+                {"arm": spec.arm_id, "rc": 0, "wall_s": wall_s, "finished_at": now_iso, "mode": "shared_scene_pool"},
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    print(json.dumps({"status": "ok", "arms": len(summaries), "wall_s": wall_s}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

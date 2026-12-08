@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import socket
@@ -365,11 +366,13 @@ class OpenCodeToolChatClient:
         *,
         fallback_configs: Sequence[LlmClientConfig] = (),
         circuit_open_s: float = 120.0,
+        concurrency_semaphore: threading.Semaphore | None = None,
         _circuit_state: _SharedCircuitState | None = None,
     ) -> None:
         self.config = config
         self.fallback_configs: tuple[LlmClientConfig, ...] = tuple(fallback_configs)
         self.circuit_open_s = max(0.0, float(circuit_open_s))
+        self._concurrency_semaphore = concurrency_semaphore
         self._circuit = _circuit_state if _circuit_state is not None else _SharedCircuitState()
         self._switch_lock = threading.Lock()
         self.fallback_switches: int = 0
@@ -403,6 +406,20 @@ class OpenCodeToolChatClient:
             _clone_cfg(self.config, explicit_sid=session_id),
             fallback_configs=[_clone_cfg(fb) for fb in self.fallback_configs],
             circuit_open_s=self.circuit_open_s,
+            concurrency_semaphore=self._concurrency_semaphore,
+            _circuit_state=self._circuit,
+        )
+
+    def with_concurrency_semaphore(
+        self,
+        semaphore: threading.Semaphore | None,
+    ) -> OpenCodeToolChatClient:
+        """返回绑定指定全局并发信号量、且共享熔断器状态的客户端副本（不修改原实例）。"""
+        return OpenCodeToolChatClient(
+            self.config,
+            fallback_configs=self.fallback_configs,
+            circuit_open_s=self.circuit_open_s,
+            concurrency_semaphore=semaphore,
             _circuit_state=self._circuit,
         )
 
@@ -478,6 +495,17 @@ class OpenCodeToolChatClient:
         return last_turn or AssistantTurn(fallback=True, error_reason="all_routes_failed")
 
     def _complete_on_config(
+        self,
+        cfg: LlmClientConfig,
+        messages: list[dict[str, Any]],
+        tools: Sequence[ToolSpec],
+    ) -> AssistantTurn:
+        """在指定的 ``LlmClientConfig`` 上执行一次流式多轮补全请求（按需受全局并发信号量约束）。"""
+        gate = self._concurrency_semaphore if self._concurrency_semaphore is not None else contextlib.nullcontext()
+        with gate:
+            return self._complete_on_config_unlocked(cfg, messages, tools)
+
+    def _complete_on_config_unlocked(
         self,
         cfg: LlmClientConfig,
         messages: list[dict[str, Any]],

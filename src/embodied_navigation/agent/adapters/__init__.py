@@ -12,6 +12,10 @@ from embodied_navigation.agent.adapters.habitat_daemon import (
     HabitatWorldDaemon,
     MotionFrameIndex,
 )
+from embodied_navigation.agent.adapters.habitat_multi_arm_pool import (
+    OfficialBenchmarkArmSpec,
+    run_multi_arm_official_benchmark,
+)
 from embodied_navigation.agent.adapters.habitat_official_episodes import (
     OFFICIAL_BENCHMARKS,
     OfficialEpisodeSpec,
@@ -43,6 +47,7 @@ __all__ = [
     "HabitatWorldDaemon",
     "MotionFrameIndex",
     "OFFICIAL_BENCHMARKS",
+    "OfficialBenchmarkArmSpec",
     "OfficialEpisodeSpec",
     "OfficialGoalObject",
     "OfficialSubtaskGoal",
@@ -56,6 +61,7 @@ __all__ = [
     "official_subtask_to_private_gt",
     "resolve_scene_path",
     "run_concurrent_scene_sessions",
+    "run_multi_arm_official_benchmark",
     "run_official_benchmark",
     "sample_stratified_episodes",
     "select_episodes_from_manifest",
