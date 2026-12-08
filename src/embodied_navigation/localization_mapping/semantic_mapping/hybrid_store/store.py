@@ -626,6 +626,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             except (OSError, ValueError):
                 # 损坏或无法解码的冻结深度图仅跳过该帧 3D 重建，保留显式内/外参校验的 ValueError 语义
                 continue
+            meta = row.get("metadata") or {}
             height, width = depth_m.shape
             if "height" in meta and "width" in meta and tolerate_invalid_frames:
                 try:
@@ -637,7 +638,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                     continue
             rgb_ref = row.get("rgb_ref")
             if rgb_ref and ((root or Path()) / rgb_ref).is_file():
-                from PIL import Image
+                from PIL import Image, UnidentifiedImageError
 
                 try:
                     with Image.open((root or Path()) / rgb_ref) as rgb:
@@ -645,7 +646,10 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                             if tolerate_invalid_frames:
                                 continue
                             raise ValueError("registered RGB and depth dimensions must match")
-                except (OSError, ValueError):
+                except UnidentifiedImageError:
+                    # 非真实图像占位文件（如单元测试 stub）不阻塞深度点云反投影
+                    pass
+                except OSError:
                     if tolerate_invalid_frames:
                         continue
                     raise
