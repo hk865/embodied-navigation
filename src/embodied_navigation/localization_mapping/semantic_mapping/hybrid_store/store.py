@@ -694,7 +694,7 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
                 except UnidentifiedImageError:
                     # 非真实图像占位文件（如单元测试 stub）不阻塞深度点云反投影
                     pass
-                except (OSError, TypeError):
+                except (OSError, TypeError, Image.DecompressionBombError):
                     if tolerate_invalid_frames:
                         continue
                     raise
