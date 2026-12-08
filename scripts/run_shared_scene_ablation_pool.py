@@ -23,7 +23,7 @@ from embodied_navigation.agent.runtime import (
     build_default_deepseek_fallback,
     resolve_agent_thinking,
 )
-from embodied_navigation.common.llm_config import LlmClientConfig, load_llm_client_config
+from embodied_navigation.common.llm_config import LlmClientConfig
 
 _ALLOWED_PLAN_KEYS = frozenset(
     {
@@ -95,41 +95,44 @@ def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
     provider = str(cfg.get("provider", "opencode"))
     model = str(cfg.get("model", "deepseek-v4.1-flash"))
     thinking_mode = str(cfg.get("thinking_mode", "default"))
-    timeout_s = float(cfg.get("timeout_s", 120.0))
+    base_timeout_s = float(cfg.get("timeout_s", 120.0))
     base_url = str(cfg.get("base_url", "") or "").strip()
-    primary = load_llm_client_config(
+    extra_body, timeout_s, max_tokens = resolve_agent_thinking(
+        model,
+        thinking_mode,
+        base_timeout_s=base_timeout_s,
+    )
+    primary = LlmClientConfig(
         provider=provider,
+        base_url=(base_url or None),
         model=model,
         timeout_s=timeout_s,
-        extra_body=resolve_agent_thinking(model, thinking_mode),
+        max_tokens=max_tokens,
+        temperature=0.1,
+        stream=True,
+        extra_body=extra_body,
     )
-    if base_url:
-        primary = LlmClientConfig(
-            provider=primary.provider,
-            model=primary.model,
-            base_url=base_url,
-            api_key=primary.api_key,
-            timeout_s=primary.timeout_s,
-            max_tokens=primary.max_tokens,
-            temperature=primary.temperature,
-            supports_vision=primary.supports_vision,
-            stream=primary.stream,
-            extra_body=primary.extra_body,
-            session_id=primary.session_id,
-            user_agent=primary.user_agent,
-        )
     fb_provider = str(cfg.get("fallback_provider", "auto"))
     fb_model = str(cfg.get("fallback_model", "") or "").strip()
     fallbacks: list[LlmClientConfig] = []
-    if fb_provider == "auto":
-        fb = build_default_deepseek_fallback(primary)
+    want_ds_fb = fb_provider == "deepseek_official" or (
+        fb_provider == "auto"
+        and provider in ("opencode", "opencode_go")
+        and "deepseek" in model.lower()
+    )
+    if want_ds_fb:
+        fb = build_default_deepseek_fallback(
+            primary,
+            thinking_mode=thinking_mode,
+            model=(fb_model or None),
+            timeout_s=timeout_s,
+        )
         if fb is not None:
             fallbacks.append(fb)
-    elif fb_provider == "deepseek_official":
-        fb = build_default_deepseek_fallback(primary, model=fb_model or None)
-        if fb is None:
-            raise SystemExit("ERROR: --fallback-provider deepseek_official requires DEEPSEEK_API_KEY.")
-        fallbacks.append(fb)
+        elif fb_provider == "deepseek_official":
+            raise SystemExit("ERROR: --fallback-provider deepseek_official missing DeepSeek key.")
+        else:
+            print("[WARN] --fallback-provider auto missing DeepSeek key; primary only.", file=sys.stderr)
     return OpenCodeToolChatClient(
         primary,
         fallback_configs=fallbacks,

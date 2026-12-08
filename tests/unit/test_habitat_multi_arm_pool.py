@@ -478,6 +478,39 @@ class TestHabitatMultiArmPool(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate output_dir"):
                 run_multi_arm_official_benchmark([a1, a3])
 
+    def test_cli_build_chat_client_and_strict_plan_validation(self) -> None:
+        """验证薄 CLI 可正常导入、构造与单臂等价的 LlmClientConfig 并严格拦截非法配置。"""
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "run_shared_scene_ablation_pool.py"
+        spec = importlib.util.spec_from_file_location("run_shared_scene_ablation_pool", script_path)
+        assert spec is not None and spec.loader is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli_mod)
+
+        client = cli_mod._build_chat_client(
+            {
+                "provider": "opencode",
+                "model": "deepseek-v4.1-flash",
+                "thinking_mode": "default",
+                "fallback_provider": "none",
+            }
+        )
+        self.assertIsInstance(client, OpenCodeToolChatClient)
+        self.assertEqual(client.config.provider, "opencode")
+        self.assertEqual(client.config.model, "deepseek-v4.1-flash")
+        self.assertEqual(client.config.temperature, 0.1)
+        self.assertTrue(client.config.stream)
+
+        with self.assertRaises(SystemExit):
+            cli_mod._strict_bool({"enable_pixel_goal": "false"}, "enable_pixel_goal", True, "arm1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_plan = Path(tmp) / "bad.json"
+            bad_plan.write_text(json.dumps({"defaults": {}, "arms": [], "typo": 1}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                cli_mod.main(["--plan-json", str(bad_plan)])
+
 
 if __name__ == "__main__":
     unittest.main()
