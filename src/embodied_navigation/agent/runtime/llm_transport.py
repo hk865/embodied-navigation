@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import http.client
 import json
+import random
+import re
 import socket
+import ssl
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import urllib.parse
 
 from embodied_navigation.agent.runtime.types import (
@@ -123,32 +127,199 @@ def build_default_deepseek_fallback(
     return cfg
 
 
-def _is_retryable_failover_error(error_reason: str) -> bool:
-    """对于网关超时、429、任意 5xx、流截断/损坏以及网络错误返回 True。"""
-    err = str(error_reason or "").lower()
+_DEFAULT_SAME_ROUTE_BACKOFF_S: tuple[float, ...] = (0.5, 1.5)
+# 仅使用带词边界的精确 TLS/证书错误正则，避免误杀 "http_503:unknown cache state" 等服务端错误
+_NON_RETRYABLE_CERT_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat)
+    for pat in (
+        r"\bcertificate_verify_failed\b",
+        r"\bcertificate\s+verify\s+failed\b",
+        r"\bsslcertverificationerror\b",
+        r"\bcert\s+verify\s+failed\b",
+        r"\bhostname\s+mismatch\b",
+        r"\bwrong_version_number\b",
+        r"\bunknown_ca\b",
+        r"\bunknown\s+ca\b",
+        r"\bcertificate_expired\b",
+        r"\bcertificate\s+expired\b",
+        r"\bself[_ ]signed(?:\s+certificate)?\b",
+        r"\buntrusted\s+(?:certificate|root)\b",
+    )
+)
+_HTTP_5XX_RE = re.compile(r"(?:^|[^a-z0-9_])http_5\d\d(?:$|[^0-9])")
+_HTTP_429_RE = re.compile(r"(?:^|[^a-z0-9_])http_429(?:$|[^0-9])")
+# 先剥离前导 transport_error: 再判定紧跟的 http_NNN；绝不把 http_503: 误当作异常类名吞掉
+_LEADING_HTTP_STATUS_RE = re.compile(r"^http_(\d{3})(?:$|[^0-9])")
+_EXC_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_PROTOCOL_ERROR_HEADS: frozenset[str] = frozenset(
+    {
+        "cross_model_response_mismatch",
+        "content_filter",
+        "content_filter_refusal",
+        "refusal",
+        "invalid_request",
+        "context_length",
+        "circuit_open",
+    }
+)
+# 仅在剥离外层传输/异常前缀后的精确前缀位置匹配异模型拒绝与策略拒绝，避免外层 5xx 正文子串抢占外层状态码
+_CROSS_MODEL_MISMATCH_PREFIX_RE = re.compile(r"^cross_model_response_mismatch(?:$|[^a-z0-9_])")
+_CONTENT_FILTER_PREFIX_RE = re.compile(
+    r"^(?:http_400:)?(?:content_filter(?:_refusal)?|refusal)(?:$|[^a-z0-9_])"
+)
+_NON_RETRYABLE_PROTO_PREFIX_RE = re.compile(r"^(?:invalid_request|context_length)(?:$|[^a-z0-9_])")
+
+
+class _TransportBoundaryError(RuntimeError):
+    """在传输边界保留结构化 HTTP 状态码与 TLS 证书异常类别，避免二次字符串解析失真。"""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        http_status: int | None = None,
+        is_cert_error: bool = False,
+    ) -> None:
+        super().__init__(code)
+        self.code = str(code)
+        self.http_status = int(http_status) if http_status is not None else None
+        self.is_cert_error = bool(is_cert_error)
+# 仅允许剥离已知官方网关命名空间前缀以匹配核验同模型别名表；
+# 未知组织/命名空间前缀绝不剥离，避免 org-a/model-x 与 org-b/model-x 误折叠。
+_VERIFIED_GATEWAY_PREFIXES: frozenset[str] = frozenset({"opencode", "deepseek", "deepseek_official"})
+# 经核验确认底层权重与推理参数完全一致的跨网关同模型别名等价类；
+# 未列入核验表的不同版本或参数规模模型严禁模糊折叠为同一身份。
+_VERIFIED_SAME_MODEL_ALIAS_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "deepseek-v4.1-flash",
+        frozenset({"deepseek-v4.1-flash", "deepseek-flash", "ds4.1-flash"}),
+    ),
+)
+
+
+def _resolve_model_family(model_id: str) -> str:
+    """将模型名归一化为经核验的底层模型身份标识；未知模型保留含命名空间的完整标识。"""
+    raw = str(model_id or "").strip().lower()
+    if not raw:
+        return ""
+    for canonical, aliases in _VERIFIED_SAME_MODEL_ALIAS_GROUPS:
+        if raw in aliases:
+            return canonical
+    if "/" in raw:
+        prefix, leaf = raw.split("/", 1)
+        if prefix.strip() in _VERIFIED_GATEWAY_PREFIXES:
+            leaf_norm = leaf.strip()
+            for canonical, aliases in _VERIFIED_SAME_MODEL_ALIAS_GROUPS:
+                if leaf_norm in aliases:
+                    return canonical
+    return raw
+
+
+def _is_same_model_family(primary_model: str, candidate_model: str) -> bool:
+    """判断备用路由与主路由是否为精确同模型或经核验的同模型双网关别名。"""
+    f1 = _resolve_model_family(primary_model)
+    f2 = _resolve_model_family(candidate_model)
+    return bool(f1) and f1 == f2
+
+
+def _is_cert_error_text(text: str) -> bool:
+    """用词边界正则判断文本是否属于明确的 TLS 证书校验/信任链错误。"""
+    low = str(text or "").lower()
+    if not low:
+        return False
+    return any(pat.search(low) is not None for pat in _NON_RETRYABLE_CERT_PATTERNS)
+
+
+def _strip_outer_transport_prefix(error_reason: str) -> str:
+    """先剥离前导 ``transport_error:``；按首冒号切分异常头（免疫多行正文换行），仅剥离非 ``http_NNN`` 非协议码的异常类名段。"""
+    rest = str(error_reason or "").strip().lower()
+    if not rest:
+        return ""
+    if rest.startswith("transport_error:"):
+        rest = rest[len("transport_error:") :]
+        if _LEADING_HTTP_STATUS_RE.match(rest) is not None:
+            return rest
+        seg, sep, tail = rest.partition(":")
+        if sep and _EXC_NAME_RE.match(seg) is not None and seg not in _PROTOCOL_ERROR_HEADS:
+            return tail
+    return rest
+
+
+def _extract_outer_http_status(error_reason: str) -> int | None:
+    """剥离外层传输/异常前缀后提取最外层 ``http_NNN`` 状态码，不扫描正文内嵌状态码。"""
+    head = _strip_outer_transport_prefix(error_reason)
+    if not head:
+        return None
+    m = _LEADING_HTTP_STATUS_RE.match(head)
+    if m is None:
+        return None
+    return int(m.group(1))
+
+
+def _is_cross_model_mismatch_error(error_reason: str) -> bool:
+    """仅按外层精确前缀判定严格同模型响应不匹配错误，避免外层 HTTP 5xx 正文子串误命中。"""
+    head = _strip_outer_transport_prefix(error_reason)
+    if not head:
+        return False
+    if _LEADING_HTTP_STATUS_RE.match(head) is not None:
+        return False
+    return _CROSS_MODEL_MISMATCH_PREFIX_RE.match(head) is not None
+
+
+def _is_content_filter_error(
+    error_reason: str,
+    *,
+    http_status: int | None = None,
+) -> bool:
+    """统一内容安全策略拒绝判定：外层 5xx/429 绝不被正文内嵌 content_filter 误判为策略终止。"""
+    if http_status is not None:
+        code = int(http_status)
+        if code == 429 or (500 <= code <= 599):
+            return False
+    head = _strip_outer_transport_prefix(error_reason)
+    if not head:
+        return False
+    m_http = _LEADING_HTTP_STATUS_RE.match(head)
+    if m_http is not None:
+        outer_status = int(m_http.group(1))
+        if outer_status == 429 or (500 <= outer_status <= 599):
+            return False
+        if outer_status != 400:
+            return False
+    return _CONTENT_FILTER_PREFIX_RE.match(head) is not None
+
+
+def _is_retryable_failover_error(
+    error_reason: str,
+    *,
+    http_status: int | None = None,
+    is_cert_error: bool | None = None,
+) -> bool:
+    """优先使用结构化 HTTP 状态码与 TLS 证书类别；兼容旧错误串时外层 HTTP 状态码绝对优先。"""
+    if is_cert_error is True:
+        return False
+    if http_status is not None:
+        code = int(http_status)
+        return code == 429 or (500 <= code <= 599)
+    err = str(error_reason or "").strip().lower()
     if not err:
         return False
-    if any(
-        non_retry in err
-        for non_retry in (
-            "http_400",
-            "http_401",
-            "http_403",
-            "http_404",
-            "http_413",
-            "http_422",
-            "content_filter",
-            "refusal",
-            "invalid_request",
-            "context_length",
-        )
+    head = _strip_outer_transport_prefix(err)
+    # 1) 识别到外层 HTTP 状态码后严格只按该状态码决策，绝不被正文内嵌的异模型或策略关键词抢占
+    m_http = _LEADING_HTTP_STATUS_RE.match(head)
+    if m_http is not None:
+        outer_status = int(m_http.group(1))
+        return outer_status == 429 or (500 <= outer_status <= 599)
+    # 2) 非 HTTP 状态前缀的严格同模型拒绝、内容策略拒绝与客户端协议错误按精确前缀立返 False
+    if (
+        _CROSS_MODEL_MISMATCH_PREFIX_RE.match(head) is not None
+        or _CONTENT_FILTER_PREFIX_RE.match(head) is not None
+        or _NON_RETRYABLE_PROTO_PREFIX_RE.match(head) is not None
     ):
         return False
-    # 匹配任意 HTTP 5xx 状态码（http_500..http_599）
-    import re
-
-    if re.search(r"http_5\d\d", err):
-        return True
+    # 3) 明确 TLS 证书校验错误立即 fail-fast 禁止重试
+    if _is_cert_error_text(err):
+        return False
     return any(
         tok in err
         for tok in (
@@ -157,11 +328,16 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
             "truncated_sse_stream",
             "corrupted_sse_stream",
             "sse_upstream_error",
-            "http_429",
             "connection",
+            "connectionreset",
             "remotedisconnected",
             "brokenpipe",
             "eof",
+            "unexpected eof",
+            "eof occurred",
+            "ssl",
+            "sslzeroreturn",
+            "incompleteread",
             "oserror",
             "gaierror",
         )
@@ -169,13 +345,17 @@ def _is_retryable_failover_error(error_reason: str) -> bool:
 
 
 def _classify_http_error(status: int, body_bytes: bytes) -> str:
-    """根据 HTTP >= 400 状态码与响应体生成有界、脱敏的错误码。"""
+    """根据 HTTP >= 400 状态码与响应体生成有界、脱敏的错误码；5xx/429 绝不被正文改写为 4xx。"""
+    code = int(status)
+    if code == 429 or (500 <= code <= 599):
+        return f"http_{code}"
     snippet = body_bytes[:400].decode("utf-8", errors="replace").lower()
-    if status == 413 or any(
-        kw in snippet for kw in ("request too large", "payload too large", "body too large")
+    if code == 413 or (
+        code == 400
+        and any(kw in snippet for kw in ("request too large", "payload too large", "body too large"))
     ):
         return "http_413:payload_too_large"
-    if status == 400:
+    if code == 400:
         if any(
             kw in snippet
             for kw in ("context_length", "maximum context", "too long", "token limit", "max_tokens")
@@ -201,7 +381,7 @@ def _classify_http_error(status: int, body_bytes: bytes) -> str:
         ):
             return "http_400:invalid_request:payload_or_images"
         return "http_400:invalid_request"
-    return f"http_{int(status)}"
+    return f"http_{code}"
 
 
 def _classify_sse_error(err_obj: dict[str, Any]) -> str:
@@ -298,8 +478,14 @@ def _extract_usage(usage_obj: Any, *, latency_ms: float) -> TurnUsage:
     )
 
 
-def _read_chunk_with_deadline(resp: http.client.HTTPResponse, conn: Any, deadline: float) -> bytes:
-    rem = deadline - time.monotonic()
+def _read_chunk_with_deadline(
+    resp: http.client.HTTPResponse,
+    conn: Any,
+    deadline: float,
+    *,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bytes:
+    rem = deadline - clock_fn()
     if rem <= 0.0:
         raise TimeoutError("request_deadline_exceeded")
     if conn.sock is not None:
@@ -308,56 +494,194 @@ def _read_chunk_with_deadline(resp: http.client.HTTPResponse, conn: Any, deadlin
         chunk = resp.read1(_READ_CHUNK_BYTES)
     except (TimeoutError, socket.timeout) as exc:
         raise TimeoutError("request_deadline_exceeded") from exc
-    if time.monotonic() > deadline:
+    if clock_fn() > deadline:
         raise TimeoutError("request_deadline_exceeded")
     return chunk
 
 
+@dataclass(frozen=True)
+class _CircuitLease:
+    """单次主路由尝试的原子代次与半开探测所有权凭据。"""
+
+    try_primary: bool
+    is_half_open_probe: bool
+    generation: int
+    probe_token: int = 0
+
+
 class _SharedCircuitState:
-    """在克隆客户端间共享的线程安全三态（closed / open / half_open）熔断器。"""
+    """在克隆客户端间共享的线程安全三态（closed / open / half_open）带代次与探测所有权熔断器。"""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.state: str = "closed"  # 状态取值："closed" | "open" | "half_open"
+        self.generation: int = 0
         self.cooldown_until: float = 0.0
         self.probe_in_flight: bool = False
+        self.active_probe_token: int = 0
+        self._next_probe_token: int = 0
+        self.consecutive_failures: int = 0
 
-    def acquire_primary_decision(self, now: float) -> tuple[bool, bool]:
-        """在锁保护下原子地返回 ``(try_primary, is_half_open_probe)``。"""
+    def acquire_primary_lease(self, now: float) -> _CircuitLease:
+        """在锁保护下原子签发本次主路由尝试的代次与探测凭据。"""
         with self.lock:
             if self.state == "closed":
-                return True, False
+                return _CircuitLease(True, False, self.generation, 0)
             if self.state == "open":
                 if now >= self.cooldown_until:
                     self.state = "half_open"
+                    self.generation += 1
+                    self._next_probe_token += 1
                     self.probe_in_flight = True
-                    return True, True
-                return False, False
-            # state == "half_open" 时仅允许一个探测请求在途；并发工作线程走备用路由
+                    self.active_probe_token = self._next_probe_token
+                    return _CircuitLease(True, True, self.generation, self.active_probe_token)
+                return _CircuitLease(False, False, self.generation, 0)
+            # state == "half_open" 时仅允许一个探测请求在途；并发工作线程走备用路由或快失败
             if not self.probe_in_flight:
+                self._next_probe_token += 1
                 self.probe_in_flight = True
-                return True, True
-            return False, False
+                self.active_probe_token = self._next_probe_token
+                return _CircuitLease(True, True, self.generation, self.active_probe_token)
+            return _CircuitLease(False, False, self.generation, 0)
 
-    def record_primary_success(self) -> None:
+    def acquire_primary_decision(self, now: float) -> tuple[bool, bool]:
+        """兼容接口：返回 ``(try_primary, is_half_open_probe)``。"""
+        lease = self.acquire_primary_lease(now)
+        return lease.try_primary, lease.is_half_open_probe
+
+    def _is_lease_valid_locked(self, lease: _CircuitLease) -> bool:
+        """在已持有 ``self.lock`` 的前提下校验主路由凭据代次与探测令牌是否仍然有效。"""
+        if not lease.try_primary:
+            return False
+        if lease.is_half_open_probe:
+            return (
+                self.state == "half_open"
+                and self.generation == lease.generation
+                and self.probe_in_flight
+                and self.active_probe_token == lease.probe_token
+            )
+        return self.state == "closed" and self.generation == lease.generation
+
+    def is_lease_still_valid(self, lease: _CircuitLease) -> bool:
+        """在退避睡醒准备同路由重发前短暂持锁核验原主路由凭据是否依然有效。"""
         with self.lock:
+            return self._is_lease_valid_locked(lease)
+
+    def record_primary_success(self, lease: _CircuitLease | None = None) -> bool:
+        """仅接受匹配当前代次或当前探测令牌的主路由成功结果，防止迟到旧请求误关熔断器。"""
+        with self.lock:
+            if lease is not None:
+                if lease.is_half_open_probe:
+                    if (
+                        self.state != "half_open"
+                        or self.generation != lease.generation
+                        or not self.probe_in_flight
+                        or self.active_probe_token != lease.probe_token
+                    ):
+                        return False
+                    self.state = "closed"
+                    self.generation += 1
+                    self.cooldown_until = 0.0
+                    self.probe_in_flight = False
+                    self.active_probe_token = 0
+                    self.consecutive_failures = 0
+                    return True
+                # 普通 closed 态发出的请求：若状态已切换或已换代，迟到成功不得关闭当前熔断
+                if self.state != "closed" or self.generation != lease.generation:
+                    return False
+                self.consecutive_failures = 0
+                return True
             self.state = "closed"
+            self.generation += 1
             self.cooldown_until = 0.0
             self.probe_in_flight = False
+            self.active_probe_token = 0
+            self.consecutive_failures = 0
+            return True
 
-    def record_primary_failure(self, now: float, cooldown_s: float) -> None:
+    def record_primary_failure(
+        self,
+        now: float,
+        cooldown_s: float,
+        *,
+        failure_threshold: int = 3,
+        lease: _CircuitLease | None = None,
+        is_half_open_probe: bool = False,
+    ) -> bool:
+        """按代次与探测所有权记录主路由失败；仅当匹配当前代次且达阈值或真探测失败时拉闸。"""
+        threshold = max(1, int(failure_threshold))
         with self.lock:
+            if lease is not None:
+                if lease.is_half_open_probe:
+                    if (
+                        self.state != "half_open"
+                        or self.generation != lease.generation
+                        or not self.probe_in_flight
+                        or self.active_probe_token != lease.probe_token
+                    ):
+                        return False
+                    self.probe_in_flight = False
+                    self.active_probe_token = 0
+                    self.consecutive_failures += 1
+                    if cooldown_s > 0.0:
+                        self.state = "open"
+                        self.generation += 1
+                        self.cooldown_until = now + cooldown_s
+                        return True
+                    self.state = "closed"
+                    self.generation += 1
+                    self.cooldown_until = 0.0
+                    return False
+                # 普通 closed 态请求迟到失败时不得干扰已进入 open / half_open 的熔断状态与真探测
+                if self.state != "closed" or self.generation != lease.generation:
+                    return False
+                self.consecutive_failures += 1
+                if cooldown_s > 0.0 and self.consecutive_failures >= threshold:
+                    self.state = "open"
+                    self.generation += 1
+                    self.cooldown_until = now + cooldown_s
+                    return True
+                return False
+
+            was_half_open = (self.state == "half_open") or bool(is_half_open_probe)
             self.probe_in_flight = False
-            if cooldown_s > 0.0:
+            self.active_probe_token = 0
+            self.consecutive_failures += 1
+            if cooldown_s > 0.0 and (was_half_open or self.consecutive_failures >= threshold):
                 self.state = "open"
+                self.generation += 1
                 self.cooldown_until = now + cooldown_s
-            else:
+                return True
+            if cooldown_s <= 0.0:
                 self.state = "closed"
+                self.generation += 1
                 self.cooldown_until = 0.0
+            return False
+
+    def release_half_open_probe(self, lease: _CircuitLease, *, close_circuit: bool = False) -> bool:
+        """释放持有正确探测令牌的半开探测锁（用于客户端 4xx 证明服务端可达或异常收尾）。"""
+        if not lease.is_half_open_probe:
+            return False
+        with self.lock:
+            if (
+                self.state != "half_open"
+                or self.generation != lease.generation
+                or not self.probe_in_flight
+                or self.active_probe_token != lease.probe_token
+            ):
+                return False
+            self.probe_in_flight = False
+            self.active_probe_token = 0
+            if close_circuit:
+                self.state = "closed"
+                self.generation += 1
+                self.cooldown_until = 0.0
+                self.consecutive_failures = 0
+            return True
 
 
 class OpenCodeToolChatClient:
-    """支持原生 ``tools``、推理输出与故障转移路由的 SSE 流式 OpenAI 兼容客户端。"""
+    """支持原生 ``tools``、推理输出、同路由带抖动退避重试与阈值熔断的 SSE 流式 OpenAI 兼容客户端。"""
 
     def __init__(
         self,
@@ -365,17 +689,122 @@ class OpenCodeToolChatClient:
         *,
         fallback_configs: Sequence[LlmClientConfig] = (),
         circuit_open_s: float = 120.0,
+        circuit_failure_threshold: int = 3,
+        max_same_route_retries: int = 2,
+        same_route_backoff_schedule_s: Sequence[float] = _DEFAULT_SAME_ROUTE_BACKOFF_S,
+        disallow_cross_model_fallback: bool = False,
+        expected_model: str | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        jitter_fn: Callable[[float, float], float] | None = None,
+        clock_fn: Callable[[], float] | None = None,
         _circuit_state: _SharedCircuitState | None = None,
     ) -> None:
         self.config = config
-        self.fallback_configs: tuple[LlmClientConfig, ...] = tuple(fallback_configs)
+        self.disallow_cross_model_fallback = bool(disallow_cross_model_fallback)
+        self.expected_model: str = str(
+            expected_model if expected_model is not None else (config.model or "")
+        ).strip()
+        if (
+            self.disallow_cross_model_fallback
+            and self.expected_model
+            and not _is_same_model_family(self.expected_model, config.model or "")
+        ):
+            raise ValueError(
+                f"Primary model {config.model!r} does not match expected model {self.expected_model!r}"
+            )
+        target_model_anchor = self.expected_model or (config.model or "")
+        allowed_fallbacks: list[LlmClientConfig] = []
+        blocked_fallbacks: list[str] = []
+        for fb in fallback_configs:
+            if self.disallow_cross_model_fallback and not _is_same_model_family(
+                target_model_anchor, fb.model or ""
+            ):
+                blocked_fallbacks.append(f"{fb.provider}:{fb.model}")
+                continue
+            allowed_fallbacks.append(fb)
+        self.fallback_configs: tuple[LlmClientConfig, ...] = tuple(allowed_fallbacks)
+        self.blocked_cross_model_fallbacks: tuple[str, ...] = tuple(blocked_fallbacks)
         self.circuit_open_s = max(0.0, float(circuit_open_s))
+        self.circuit_failure_threshold = max(1, int(circuit_failure_threshold))
+        self.max_same_route_retries = max(0, int(max_same_route_retries))
+        schedule = tuple(max(0.0, float(x)) for x in same_route_backoff_schedule_s)
+        self.same_route_backoff_schedule_s: tuple[float, ...] = (
+            schedule if schedule else _DEFAULT_SAME_ROUTE_BACKOFF_S
+        )
+        self._sleep_fn: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+        self._jitter_fn: Callable[[float, float], float] = (
+            jitter_fn if jitter_fn is not None else random.uniform
+        )
+        self._clock_fn: Callable[[], float] = clock_fn if clock_fn is not None else time.monotonic
         self._circuit = _circuit_state if _circuit_state is not None else _SharedCircuitState()
         self._switch_lock = threading.Lock()
+        self._boundary_tls = threading.local()
         self.fallback_switches: int = 0
         self.fallback_served_turns: int = 0
+        self.same_route_retries: int = 0
+        self.physical_requests: int = 0
+        self.retry_backoff_ms_total: float = 0.0
+        self.served_model_missing_turns: int = 0
+        self.attempt_failures_by_error: dict[str, int] = {}
 
-    def clone_for_session(self, *, session_id: str | None = None) -> OpenCodeToolChatClient:
+    def _record_boundary_error(
+        self,
+        turn: AssistantTurn,
+        *,
+        http_status: int | None,
+        is_cert_error: bool,
+    ) -> AssistantTurn:
+        """在当前线程记录本次传输边界产生的结构化 HTTP 状态与 TLS 证书错误分类。"""
+        self._boundary_tls.last_error = (turn, http_status, bool(is_cert_error))
+        return turn
+
+    def _is_turn_retryable(self, turn: AssistantTurn) -> bool:
+        """优先读取当前线程传输边界记录的结构化分类，未命中时回退外层错误串解析。"""
+        last = getattr(self._boundary_tls, "last_error", None)
+        if isinstance(last, tuple) and len(last) == 3 and last[0] is turn:
+            return _is_retryable_failover_error(
+                turn.error_reason,
+                http_status=last[1],
+                is_cert_error=last[2],
+            )
+        return _is_retryable_failover_error(turn.error_reason)
+
+    def _admit_physical_send(
+        self,
+        *,
+        eff_deadline: float,
+        lease: _CircuitLease | None,
+        is_retry: bool,
+    ) -> tuple[bool, float, str]:
+        """在最终发送准入临界区内原子复核熔断凭据代次与当前时钟截止时间并登记发送，网络 I/O 留在锁外。"""
+        if lease is not None:
+            with self._circuit.lock:
+                if not self._circuit._is_lease_valid_locked(lease):
+                    return False, 0.0, "transport_error:circuit_open"
+                with self._switch_lock:
+                    rem = eff_deadline - self._clock_fn()
+                    if rem <= 0.0:
+                        return False, 0.0, "request_deadline_exceeded"
+                    self.physical_requests += 1
+                    if is_retry:
+                        self.same_route_retries += 1
+                    return True, rem, ""
+        with self._switch_lock:
+            rem = eff_deadline - self._clock_fn()
+            if rem <= 0.0:
+                return False, 0.0, "request_deadline_exceeded"
+            self.physical_requests += 1
+            if is_retry:
+                self.same_route_retries += 1
+            return True, rem, ""
+
+    def clone_for_session(
+        self,
+        *,
+        session_id: str | None = None,
+        disallow_cross_model_fallback: bool | None = None,
+        expected_model: str | None = None,
+    ) -> OpenCodeToolChatClient:
         """创建一个共享熔断器状态但拥有独立会话 ID 的每会话客户端。"""
         import uuid
 
@@ -399,25 +828,232 @@ class OpenCodeToolChatClient:
                 user_agent=c.user_agent,
             )
 
+        eff_disallow = (
+            bool(disallow_cross_model_fallback)
+            if disallow_cross_model_fallback is not None
+            else self.disallow_cross_model_fallback
+        )
+        eff_expected = (
+            str(expected_model).strip()
+            if expected_model is not None
+            else self.expected_model
+        )
         return OpenCodeToolChatClient(
             _clone_cfg(self.config, explicit_sid=session_id),
             fallback_configs=[_clone_cfg(fb) for fb in self.fallback_configs],
             circuit_open_s=self.circuit_open_s,
+            circuit_failure_threshold=self.circuit_failure_threshold,
+            max_same_route_retries=self.max_same_route_retries,
+            same_route_backoff_schedule_s=self.same_route_backoff_schedule_s,
+            disallow_cross_model_fallback=eff_disallow,
+            expected_model=eff_expected,
+            sleep_fn=self._sleep_fn,
+            jitter_fn=self._jitter_fn,
+            clock_fn=self._clock_fn,
             _circuit_state=self._circuit,
         )
+
+    def _compute_retry_backoff_s(self, retry_index: int) -> float:
+        """根据退避表与随机抖动计算第 ``retry_index`` 次同路由重试前的等待秒数。"""
+        sched = self.same_route_backoff_schedule_s
+        if retry_index < len(sched):
+            base = sched[retry_index]
+        else:
+            overflow = retry_index - len(sched) + 1
+            base = min(6.0, sched[-1] * (2 ** overflow))
+        jitter = max(0.0, float(self._jitter_fn(0.75, 1.25)))
+        return max(0.0, base * jitter)
+
+    def _enforce_strict_served_model(self, turn: AssistantTurn) -> AssistantTurn:
+        """在严格同模型模式下交付工具调用前校验响应实际报告的模型身份，不符则拒收报错。"""
+        if turn.fallback:
+            return turn
+        served = str(turn.model_used or "").strip()
+        if not served:
+            with self._switch_lock:
+                self.served_model_missing_turns += 1
+            return turn
+        expected = self.expected_model or (self.config.model or "")
+        if self.disallow_cross_model_fallback and expected and not _is_same_model_family(
+            expected, served
+        ):
+            err_msg = (
+                f"cross_model_response_mismatch:requested={expected}:served={served}"
+            )
+            with self._switch_lock:
+                self.attempt_failures_by_error[err_msg] = (
+                    int(self.attempt_failures_by_error.get(err_msg, 0)) + 1
+                )
+            return AssistantTurn(
+                content="",
+                reasoning_content="",
+                tool_calls=(),
+                usage=turn.usage,
+                fallback=True,
+                error_reason=err_msg,
+                provider_used=turn.provider_used,
+                model_used=served,
+            )
+        return turn
+
+    def _complete_on_config_with_retries(
+        self,
+        cfg: LlmClientConfig,
+        messages: list[dict[str, Any]],
+        tools: Sequence[ToolSpec],
+        *,
+        max_retries: int | None = None,
+        lease: _CircuitLease | None = None,
+    ) -> AssistantTurn:
+        """在单条路由上执行受总超时与熔断凭据约束的有界退避重试，仅在真实发网前计入物理请求与重试。"""
+        eff_retries = self.max_same_route_retries if max_retries is None else max(0, int(max_retries))
+        t_route_start = self._clock_fn()
+        route_deadline = t_route_start + max(0.05, float(cfg.timeout_s))
+        last_turn: AssistantTurn | None = None
+        acc_attempt_latency_ms = 0.0
+        for attempt in range(eff_retries + 1):
+            if attempt > 0:
+                # 退避睡醒后先核验剩余截止时间与熔断器凭据有效性，防止旧请求穿过已开路的熔断器
+                if (route_deadline - self._clock_fn()) <= 0.05:
+                    break
+                if lease is not None and not self._circuit.is_lease_still_valid(lease):
+                    return AssistantTurn(
+                        fallback=True,
+                        error_reason="transport_error:circuit_open",
+                        usage=TurnUsage(latency_ms=max(0.0, (self._clock_fn() - t_route_start) * 1000.0)),
+                        provider_used=cfg.provider,
+                        model_used="",
+                    )
+            turn = self._complete_on_config(
+                cfg,
+                messages,
+                tools,
+                deadline=route_deadline,
+                is_retry=(attempt > 0),
+                lease=lease,
+            )
+            acc_attempt_latency_ms += max(0.0, float(turn.usage.latency_ms or 0.0))
+            if not turn.fallback:
+                checked = self._enforce_strict_served_model(turn)
+                if checked.fallback:
+                    return checked
+                elapsed_ms = max(0.0, (self._clock_fn() - t_route_start) * 1000.0)
+                total_ms = max(elapsed_ms, acc_attempt_latency_ms)
+                if total_ms > float(checked.usage.latency_ms or 0.0):
+                    return AssistantTurn(
+                        content=checked.content,
+                        reasoning_content=checked.reasoning_content,
+                        tool_calls=checked.tool_calls,
+                        usage=TurnUsage(
+                            prompt_tokens=checked.usage.prompt_tokens,
+                            completion_tokens=checked.usage.completion_tokens,
+                            reasoning_tokens=checked.usage.reasoning_tokens,
+                            cached_tokens=checked.usage.cached_tokens,
+                            latency_ms=total_ms,
+                        ),
+                        fallback=False,
+                        error_reason=checked.error_reason,
+                        provider_used=checked.provider_used,
+                        model_used=checked.model_used,
+                        fallback_switched_from=checked.fallback_switched_from,
+                        attachments_omitted=checked.attachments_omitted,
+                    )
+                return checked
+            if turn.error_reason == "transport_error:circuit_open":
+                return turn
+            last_turn = turn
+            err_key = str(turn.error_reason or "unknown_transport_error").strip()
+            with self._switch_lock:
+                self.attempt_failures_by_error[err_key] = (
+                    int(self.attempt_failures_by_error.get(err_key, 0)) + 1
+                )
+            if not self._is_turn_retryable(turn):
+                return turn
+            if attempt >= eff_retries:
+                break
+            rem = route_deadline - self._clock_fn()
+            if rem <= 0.05:
+                break
+            delay = min(self._compute_retry_backoff_s(attempt), max(0.0, rem - 0.05))
+            if delay > 0.0:
+                self._sleep_fn(delay)
+                acc_attempt_latency_ms += delay * 1000.0
+                with self._switch_lock:
+                    self.retry_backoff_ms_total += delay * 1000.0
+        if last_turn is not None:
+            elapsed_ms = max(0.0, (self._clock_fn() - t_route_start) * 1000.0)
+            total_ms = max(elapsed_ms, acc_attempt_latency_ms)
+            if total_ms > float(last_turn.usage.latency_ms or 0.0):
+                return AssistantTurn(
+                    content=last_turn.content,
+                    reasoning_content=last_turn.reasoning_content,
+                    tool_calls=last_turn.tool_calls,
+                    usage=TurnUsage(
+                        prompt_tokens=last_turn.usage.prompt_tokens,
+                        completion_tokens=last_turn.usage.completion_tokens,
+                        reasoning_tokens=last_turn.usage.reasoning_tokens,
+                        cached_tokens=last_turn.usage.cached_tokens,
+                        latency_ms=total_ms,
+                    ),
+                    fallback=last_turn.fallback,
+                    error_reason=last_turn.error_reason,
+                    provider_used=last_turn.provider_used,
+                    model_used=last_turn.model_used,
+                    fallback_switched_from=last_turn.fallback_switched_from,
+                    attachments_omitted=last_turn.attachments_omitted,
+                )
+            return last_turn
+        return AssistantTurn(fallback=True, error_reason="route_attempts_exhausted")
 
     def complete_turn(
         self,
         messages: list[dict[str, Any]],
         tools: Sequence[ToolSpec],
     ) -> AssistantTurn:
-        """通过统一故障转移与三态熔断器执行一轮多轮补全请求。"""
-        if not self.fallback_configs:
-            return self._complete_on_config(self.config, messages, tools)
+        """通过同路由重试、故障转移与带代次/所有权校验的连续失败阈值熔断器执行一轮补全请求。"""
+        t_total = self._clock_fn()
+        lease = self._circuit.acquire_primary_lease(self._clock_fn())
 
-        t_total = time.perf_counter()
-        try_primary, is_probe = self._circuit.acquire_primary_decision(time.monotonic())
-        if try_primary:
+        # 单路由无备用网关时同样受共享熔断器保护，熔断开启期间快速失败避免雪崩冲击
+        if not self.fallback_configs:
+            if not lease.try_primary:
+                return AssistantTurn(
+                    fallback=True,
+                    error_reason="transport_error:circuit_open",
+                    provider_used=self.config.provider,
+                    model_used=self.config.model or "",
+                )
+            settled = False
+            try:
+                turn = self._complete_on_config_with_retries(
+                    self.config,
+                    messages,
+                    tools,
+                    max_retries=(0 if lease.is_half_open_probe else self.max_same_route_retries),
+                    lease=lease,
+                )
+                if not turn.fallback:
+                    self._circuit.record_primary_success(lease)
+                    settled = True
+                    return turn
+                retryable = self._is_turn_retryable(turn)
+                if retryable:
+                    self._circuit.record_primary_failure(
+                        self._clock_fn(),
+                        self.circuit_open_s,
+                        failure_threshold=self.circuit_failure_threshold,
+                        lease=lease,
+                    )
+                    settled = True
+                elif lease.is_half_open_probe:
+                    self._circuit.release_half_open_probe(lease, close_circuit=True)
+                    settled = True
+                return turn
+            finally:
+                if lease.is_half_open_probe and not settled:
+                    self._circuit.release_half_open_probe(lease, close_circuit=False)
+
+        if lease.try_primary:
             attempt_order: list[tuple[bool, LlmClientConfig]] = [(True, self.config)] + [
                 (False, fb) for fb in self.fallback_configs
             ]
@@ -426,54 +1062,84 @@ class OpenCodeToolChatClient:
 
         first_primary_err = ""
         last_turn: AssistantTurn | None = None
-        for is_primary, cfg in attempt_order:
-            turn = self._complete_on_config(cfg, messages, tools)
-            if not turn.fallback:
-                if is_primary:
-                    self._circuit.record_primary_success()
-                    return turn
-                # 由备用路由提供服务
-                total_ms = (time.perf_counter() - t_total) * 1000.0
-                if try_primary and first_primary_err:
-                    switched_note = f"{self.config.provider}:{self.config.model} ({first_primary_err})"
-                    with self._switch_lock:
-                        self.fallback_switches += 1
-                        self.fallback_served_turns += 1
-                else:
-                    switched_note = f"{self.config.provider}:{self.config.model} (circuit_open)"
-                    with self._switch_lock:
-                        self.fallback_served_turns += 1
-                return AssistantTurn(
-                    content=turn.content,
-                    reasoning_content=turn.reasoning_content,
-                    tool_calls=turn.tool_calls,
-                    usage=TurnUsage(
-                        prompt_tokens=turn.usage.prompt_tokens,
-                        completion_tokens=turn.usage.completion_tokens,
-                        reasoning_tokens=turn.usage.reasoning_tokens,
-                        cached_tokens=turn.usage.cached_tokens,
-                        latency_ms=total_ms,
-                    ),
-                    fallback=False,
-                    error_reason="",
-                    provider_used=cfg.provider,
-                    model_used=cfg.model or "",
-                    fallback_switched_from=switched_note,
-                    attachments_omitted=turn.attachments_omitted,
+        probe_settled = False
+        try:
+            for is_primary, cfg in attempt_order:
+                # 半开探测最多执行 1 次物理尝试，禁止在探测锁内做嵌套同路由重试
+                route_retries = (
+                    0 if (is_primary and lease.is_half_open_probe) else self.max_same_route_retries
                 )
+                turn = self._complete_on_config_with_retries(
+                    cfg,
+                    messages,
+                    tools,
+                    max_retries=route_retries,
+                    lease=(lease if is_primary else None),
+                )
+                if not turn.fallback:
+                    if is_primary:
+                        self._circuit.record_primary_success(lease)
+                        probe_settled = True
+                        return turn
+                    # 由备用路由提供服务：保留响应真实返回的 model_used，禁止无条件用 cfg.model 覆盖
+                    total_ms = max(
+                        (self._clock_fn() - t_total) * 1000.0,
+                        float(turn.usage.latency_ms or 0.0),
+                    )
+                    if lease.try_primary and first_primary_err:
+                        switched_note = f"{self.config.provider}:{self.config.model} ({first_primary_err})"
+                        with self._switch_lock:
+                            self.fallback_switches += 1
+                            self.fallback_served_turns += 1
+                    else:
+                        switched_note = f"{self.config.provider}:{self.config.model} (circuit_open)"
+                        with self._switch_lock:
+                            self.fallback_served_turns += 1
+                    return AssistantTurn(
+                        content=turn.content,
+                        reasoning_content=turn.reasoning_content,
+                        tool_calls=turn.tool_calls,
+                        usage=TurnUsage(
+                            prompt_tokens=turn.usage.prompt_tokens,
+                            completion_tokens=turn.usage.completion_tokens,
+                            reasoning_tokens=turn.usage.reasoning_tokens,
+                            cached_tokens=turn.usage.cached_tokens,
+                            latency_ms=total_ms,
+                        ),
+                        fallback=False,
+                        error_reason="",
+                        provider_used=turn.provider_used or cfg.provider,
+                        model_used=turn.model_used,
+                        fallback_switched_from=switched_note,
+                        attachments_omitted=turn.attachments_omitted,
+                    )
 
-            # 当前路由失败
-            last_turn = turn
-            retryable = _is_retryable_failover_error(turn.error_reason)
-            if is_primary:
-                first_primary_err = turn.error_reason
-                if retryable:
-                    self._circuit.record_primary_failure(time.monotonic(), self.circuit_open_s)
-                elif is_probe:
-                    # 遇到不可重试的客户端错误时释放 half_open 探测锁，但不触发熔断打开
-                    self._circuit.record_primary_success()
-            if not retryable:
-                return turn
+                # 当前路由经尝试后仍失败
+                last_turn = turn
+                # 若主路由在同路由退避期间因其他线程开路而提前中止，直接转入备用路由而不重复记失败
+                if is_primary and turn.error_reason == "transport_error:circuit_open":
+                    first_primary_err = "circuit_open"
+                    continue
+                retryable = self._is_turn_retryable(turn)
+                if is_primary:
+                    first_primary_err = turn.error_reason
+                    if retryable:
+                        self._circuit.record_primary_failure(
+                            self._clock_fn(),
+                            self.circuit_open_s,
+                            failure_threshold=self.circuit_failure_threshold,
+                            lease=lease,
+                        )
+                        probe_settled = True
+                    elif lease.is_half_open_probe:
+                        # 遇到不可重试的客户端错误时释放 half_open 探测锁，不触发熔断打开
+                        self._circuit.release_half_open_probe(lease, close_circuit=True)
+                        probe_settled = True
+                if not retryable:
+                    return turn
+        finally:
+            if lease.is_half_open_probe and not probe_settled:
+                self._circuit.release_half_open_probe(lease, close_circuit=False)
 
         return last_turn or AssistantTurn(fallback=True, error_reason="all_routes_failed")
 
@@ -482,6 +1148,10 @@ class OpenCodeToolChatClient:
         cfg: LlmClientConfig,
         messages: list[dict[str, Any]],
         tools: Sequence[ToolSpec],
+        *,
+        deadline: float | None = None,
+        is_retry: bool = False,
+        lease: _CircuitLease | None = None,
     ) -> AssistantTurn:
         """在指定的 ``LlmClientConfig`` 上执行一次流式多轮补全请求。"""
         req_messages = messages if cfg.supports_vision else _strip_images_for_text_only(messages)
@@ -519,21 +1189,43 @@ class OpenCodeToolChatClient:
             else http.client.HTTPConnection
         )
         t0 = time.perf_counter()
-        deadline = time.monotonic() + cfg.timeout_s
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=cfg.timeout_s)
+        eff_deadline = (
+            float(deadline) if deadline is not None else (self._clock_fn() + cfg.timeout_s)
+        )
+        init_timeout = max(0.05, eff_deadline - self._clock_fn())
+        conn = conn_cls(parsed.hostname, parsed.port, timeout=init_timeout)
         try:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
+            init_rem = eff_deadline - self._clock_fn()
+            if init_rem <= 0.0:
                 raise TimeoutError("request_deadline_exceeded")
+            # 在最终准入临界区内原子复核熔断凭据代次、当前单调时钟截止时间并登记发送，网络 I/O 留在锁外
+            admitted, rem, reject_reason = self._admit_physical_send(
+                eff_deadline=eff_deadline,
+                lease=lease,
+                is_retry=is_retry,
+            )
+            if not admitted:
+                if reject_reason == "transport_error:circuit_open":
+                    return AssistantTurn(
+                        content="",
+                        reasoning_content="",
+                        tool_calls=(),
+                        usage=TurnUsage(latency_ms=(time.perf_counter() - t0) * 1000.0),
+                        fallback=True,
+                        error_reason="transport_error:circuit_open",
+                        provider_used=cfg.provider,
+                        model_used="",
+                    )
+                raise TimeoutError(reject_reason or "request_deadline_exceeded")
             conn.timeout = rem
             conn.request("POST", req_path, body=body, headers=headers)
             if conn.sock is not None:
-                rem = deadline - time.monotonic()
+                rem = eff_deadline - self._clock_fn()
                 if rem <= 0.0:
                     raise TimeoutError("request_deadline_exceeded")
                 conn.sock.settimeout(rem)
             resp = conn.getresponse()
-            if time.monotonic() > deadline:
+            if self._clock_fn() > eff_deadline:
                 raise TimeoutError("request_deadline_exceeded")
             if resp.status >= 400:
                 err_body = b""
@@ -541,14 +1233,19 @@ class OpenCodeToolChatClient:
                     err_body = resp.read(1024)
                 except Exception:
                     err_body = b""
-                raise RuntimeError(_classify_http_error(resp.status, err_body))
+                raise _TransportBoundaryError(
+                    _classify_http_error(resp.status, err_body),
+                    http_status=int(resp.status),
+                )
             ctype = (resp.getheader("Content-Type") or "").lower()
 
             if not cfg.stream or "text/event-stream" not in ctype:
                 chunks: list[bytes] = []
                 total_bytes = 0
                 while True:
-                    chunk = _read_chunk_with_deadline(resp, conn, deadline)
+                    chunk = _read_chunk_with_deadline(
+                        resp, conn, eff_deadline, clock_fn=self._clock_fn
+                    )
                     if not chunk:
                         break
                     total_bytes += len(chunk)
@@ -557,8 +1254,13 @@ class OpenCodeToolChatClient:
                     chunks.append(chunk)
                 data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
                 dt_ms = (time.perf_counter() - t0) * 1000.0
+                # 仅记录响应体实际报告的模型；缺失时保持空串绝不拿请求配置冒充服务模型
+                served_model = str(data.get("model") or "").strip() if isinstance(data, dict) else ""
                 return self._parse_non_stream_response(
-                    data, latency_ms=dt_ms, provider_used=cfg.provider, model_used=cfg.model or "",
+                    data,
+                    latency_ms=dt_ms,
+                    provider_used=cfg.provider,
+                    model_used=served_model,
                     attachments_omitted=not cfg.supports_vision,
                 )
 
@@ -566,6 +1268,7 @@ class OpenCodeToolChatClient:
             reasoning_parts: list[str] = []
             tc_accum: dict[int, dict[str, str]] = {}
             usage_obj: dict[str, Any] | None = None
+            sse_served_model = ""
             saw_done = False
             finish_reason: str | None = None
             stream_err = False
@@ -573,7 +1276,9 @@ class OpenCodeToolChatClient:
             total_bytes = 0
 
             while True:
-                chunk = _read_chunk_with_deadline(resp, conn, deadline)
+                chunk = _read_chunk_with_deadline(
+                    resp, conn, eff_deadline, clock_fn=self._clock_fn
+                )
                 if not chunk:
                     break
                 total_bytes += len(chunk)
@@ -596,6 +1301,30 @@ class OpenCodeToolChatClient:
                         continue
                     if isinstance(chunk_json.get("error"), dict):
                         raise RuntimeError(_classify_sse_error(chunk_json["error"]))
+                    if isinstance(chunk_json.get("model"), str) and chunk_json["model"].strip():
+                        chunk_model = chunk_json["model"].strip()
+                        sse_served_model = chunk_model
+                        expected_anchor = self.expected_model or (self.config.model or "")
+                        # 逐片核验流中每个非空模型身份，防止前序异模型工具分片被末尾同名分片覆盖放行
+                        if (
+                            self.disallow_cross_model_fallback
+                            and expected_anchor
+                            and not _is_same_model_family(expected_anchor, chunk_model)
+                        ):
+                            dt_ms = (time.perf_counter() - t0) * 1000.0
+                            return AssistantTurn(
+                                content="",
+                                reasoning_content="",
+                                tool_calls=(),
+                                usage=_extract_usage(usage_obj, latency_ms=dt_ms),
+                                fallback=True,
+                                error_reason=(
+                                    f"cross_model_response_mismatch:"
+                                    f"requested={expected_anchor}:served={chunk_model}"
+                                ),
+                                provider_used=cfg.provider,
+                                model_used=chunk_model,
+                            )
                     if isinstance(chunk_json.get("usage"), dict):
                         usage_obj = chunk_json["usage"]
                     choices = chunk_json.get("choices")
@@ -637,6 +1366,8 @@ class OpenCodeToolChatClient:
                     break
 
             dt_ms = (time.perf_counter() - t0) * 1000.0
+            # 流式响应同样仅保留上游实际报告的模型名，缺失时不伪填请求模型
+            resolved_served_model = sse_served_model
             if finish_reason in _REFUSAL_FINISH_REASONS:
                 return AssistantTurn(
                     content="",
@@ -646,7 +1377,7 @@ class OpenCodeToolChatClient:
                     fallback=True,
                     error_reason="content_filter_refusal",
                     provider_used=cfg.provider,
-                    model_used=cfg.model or "",
+                    model_used=resolved_served_model,
                 )
             if stream_err:
                 return AssistantTurn(
@@ -657,7 +1388,7 @@ class OpenCodeToolChatClient:
                     fallback=True,
                     error_reason="corrupted_sse_stream",
                     provider_used=cfg.provider,
-                    model_used=cfg.model or "",
+                    model_used=resolved_served_model,
                 )
             clean_termination = saw_done or (finish_reason in _VALID_FINISH_REASONS)
             if not clean_termination:
@@ -669,7 +1400,7 @@ class OpenCodeToolChatClient:
                     fallback=True,
                     error_reason="truncated_sse_stream",
                     provider_used=cfg.provider,
-                    model_used=cfg.model or "",
+                    model_used=resolved_served_model,
                 )
 
             calls: list[ToolCall] = []
@@ -692,24 +1423,44 @@ class OpenCodeToolChatClient:
                 tool_calls=tuple(calls),
                 usage=_extract_usage(usage_obj, latency_ms=dt_ms),
                 provider_used=cfg.provider,
-                model_used=cfg.model or "",
+                model_used=resolved_served_model,
             )
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            safe_msg = (
-                str(exc)
-                if isinstance(exc, (RuntimeError, TimeoutError))
-                else type(exc).__name__
+            http_status = exc.http_status if isinstance(exc, _TransportBoundaryError) else None
+            is_cert_err = (
+                exc.is_cert_error
+                if isinstance(exc, _TransportBoundaryError)
+                else (
+                    isinstance(exc, ssl.SSLCertVerificationError)
+                    or (isinstance(exc, ssl.SSLError) and _is_cert_error_text(str(exc)))
+                )
             )
-            return AssistantTurn(
-                content="",
-                reasoning_content="",
-                tool_calls=(),
-                usage=TurnUsage(latency_ms=dt_ms),
-                fallback=True,
-                error_reason=f"transport_error:{type(exc).__name__}:{safe_msg[:64]}",
-                provider_used=cfg.provider,
-                model_used=cfg.model or "",
+            if is_cert_err:
+                safe_msg = "certificate_verify_failed"
+                exc_name = type(exc).__name__
+            elif isinstance(exc, _TransportBoundaryError):
+                safe_msg = exc.code
+                exc_name = "RuntimeError"
+            elif isinstance(exc, (RuntimeError, TimeoutError)):
+                safe_msg = str(exc)
+                exc_name = type(exc).__name__
+            else:
+                safe_msg = type(exc).__name__
+                exc_name = type(exc).__name__
+            return self._record_boundary_error(
+                AssistantTurn(
+                    content="",
+                    reasoning_content="",
+                    tool_calls=(),
+                    usage=TurnUsage(latency_ms=dt_ms),
+                    fallback=True,
+                    error_reason=f"transport_error:{exc_name}:{safe_msg[:64]}",
+                    provider_used=cfg.provider,
+                    model_used="",
+                ),
+                http_status=http_status,
+                is_cert_error=is_cert_err,
             )
         finally:
             conn.close()

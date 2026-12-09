@@ -14,6 +14,12 @@ from embodied_navigation.agent.tools.capture_observation import capture_sensor_p
 from embodied_navigation.agent.tools.embodied_tools import (
     format_agent_candidates as _format_agent_candidates,
 )
+from embodied_navigation.agent.tools.embodied_tools.navigation import (
+    abort_candidate_rank_snapshot as _abort_candidate_rank_snapshot,
+    commit_candidate_rank_snapshot as _commit_candidate_rank_snapshot,
+    freeze_candidate_rank_snapshot as _freeze_candidate_rank_snapshot,
+    record_emitted_rank_bindings as _record_emitted_rank_bindings,
+)
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     StrictIngestParityError,
@@ -217,6 +223,14 @@ class HabitatWorldDaemon:
         self.total_tree_candidate_queries = 0
         # 目标文本向量只与查询文本有关、与场景无关，按归一化标签缓存以避免每步重复请求嵌入服务
         self._target_text_emb_cache: dict[str, list[float] | None] = {}
+        # 记录已返回给模型的动态槽位 M* 到持久 object_id 与世界坐标映射，按子任务隔离并支持批级冻结/提交
+        self._emitted_rank_bindings: dict[str, dict[str, Any]] = {}
+        self._emitted_object_coords: dict[str, list[float]] = {}
+        self._frozen_rank_bindings: dict[str, dict[str, Any]] | None = None
+        self._frozen_object_coords: dict[str, list[float]] | None = None
+        self._pending_rank_bindings: dict[str, dict[str, Any]] | None = None
+        self._pending_object_coords: dict[str, list[float]] | None = None
+        self._rank_binding_subtask_key: str | None = None
         self._file_seq = 0
         self._vis_seq = 0
         self._map_seq = 0
@@ -252,6 +266,14 @@ class HabitatWorldDaemon:
                         return True
         return False
 
+    @staticmethod
+    def event_ns_for_step_seq(step_seq: int) -> int:
+        """将存储临界区单调分配的 step_seq 确定性映射为纳秒级因果时间戳（不依赖投递顺序）。"""
+        seq_val = int(step_seq)
+        if seq_val <= 0:
+            raise ValueError(f"step_seq must be positive, got {step_seq!r}")
+        return seq_val * 1_000_000_000
+
     def _next_event_ns(self, seq: int) -> int:
         """在逻辑仿真步内对采集、增量学习与推理完成事件统一定序。"""
         self._last_ledger_ts_ns = max(
@@ -266,12 +288,49 @@ class HabitatWorldDaemon:
         self.latest_disambiguated_ok = False
         self.latest_disambiguated_kf = None
         self.latest_disambiguated_target = ""
+        self.latest_disambiguated_object_id = None
+        self.latest_disambiguated_det_id = None
 
     def begin_action(self) -> None:
         self.action_epoch += 1
         self._clear_disambiguation()
 
     active_target_description: str | None = None
+
+    def reset_candidate_rank_bindings(self, *, subtask_key: str | None = None) -> None:
+        """按子任务重置动态展示槽位 M*、对象坐标快照及批级冻结缓存，防止跨子任务串用旧绑定。"""
+        if isinstance(getattr(self, "_emitted_rank_bindings", None), dict):
+            self._emitted_rank_bindings.clear()
+        else:
+            self._emitted_rank_bindings = {}
+        if isinstance(getattr(self, "_emitted_object_coords", None), dict):
+            self._emitted_object_coords.clear()
+        else:
+            self._emitted_object_coords = {}
+        self._frozen_rank_bindings = None
+        self._frozen_object_coords = None
+        self._pending_rank_bindings = None
+        self._pending_object_coords = None
+        self._rank_binding_subtask_key = subtask_key
+
+    def freeze_candidate_rank_snapshot(self) -> None:
+        """在单轮模型批次执行多个工具前冻结当前展示槽快照，防同批前序调用覆盖后续调用看到的 M* 绑定。"""
+        _freeze_candidate_rank_snapshot(self)
+
+    def commit_candidate_rank_snapshot(
+        self,
+        delivered_results: Sequence[Any] | None = None,
+    ) -> None:
+        """在工具批次写入模型上下文（通用 after_tool_hook 裁剪之后）提交最终可见展示槽快照。"""
+        _commit_candidate_rank_snapshot(self, delivered_results=delivered_results)
+
+    def abort_candidate_rank_snapshot(self) -> None:
+        """在批次执行异常中止且未向模型上下文写入回执时释放冻结态，绝不覆盖旧绑定。"""
+        _abort_candidate_rank_snapshot(self)
+
+    def publish_candidates_snapshot(self, candidates: Sequence[dict[str, Any]]) -> None:
+        """显式登记已发送给模型的候选列表绑定（含首帧 init_obs），供下轮检测 M* 重排与漂移。"""
+        _record_emitted_rank_bindings(self, candidates)
 
     def set_active_target(self, target: str, *, target_description: str | None = None) -> None:
         target = target.strip().casefold()
@@ -280,6 +339,8 @@ class HabitatWorldDaemon:
             self._active_target = target
             self.active_target_description = description
             self._clear_disambiguation()
+            # 切换激活目标/子任务时自动隔离展示槽绑定，避免跨题沿用上一子任务的 M1 快照
+            self.reset_candidate_rank_bindings(subtask_key=f"{target}|{description or ''}")
 
     def reset_world(
         self,
@@ -337,6 +398,13 @@ class HabitatWorldDaemon:
             self.total_deferred_hits = 0
             self.total_refutations = 0
             self.total_vlm_region_summaries = 0
+            self._emitted_rank_bindings.clear()
+            self._emitted_object_coords.clear()
+            self._frozen_rank_bindings = None
+            self._frozen_object_coords = None
+            self._pending_rank_bindings = None
+            self._pending_object_coords = None
+            self._rank_binding_subtask_key = None
         if not keep_occupancy:
             self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
             self.motion_index.clear()
@@ -598,122 +666,251 @@ class HabitatWorldDaemon:
         status: str,
         new_label: str | None = None,
         note: str = "",
-    ) -> None:
-        """将 ``update_belief`` 的否定、改名或再确认结论同步到因果账本，保持双库与版本一致。"""
-        del note
+        event_id: str | None = None,
+        source_revision: int | None = None,
+        event_ns: int | None = None,
+    ) -> bool:
+        """将 ``update_belief`` 或跨题降级结论与实例关闭/重开边原子同步到因果账本，杜绝半写入撕裂。"""
         if self.memory_backend != "tree_graph":
-            return
-        prior_links = [
-            lnk for lnk in self.causal_ledger._instance_links.values()
-            if lnk.instance_id == object_id
-        ]
-        if not prior_links:
-            return
-        latest = max(prior_links, key=lambda lnk: (lnk.instance_version, lnk.learned_ns, lnk.link_id))
-        anchor_obs = self.causal_ledger.get_observation(latest.observation_id)
-        if anchor_obs is None:
-            return
-        meta = self.memory._object_meta.get(object_id)
-        obj = self.memory.graph.objects.get(object_id)
-        clean_new = str(new_label or "").strip()
-        meta_ver = (
-            max(1, int(meta.instance_version))
-            if meta is not None
-            else (latest.instance_version + (1 if clean_new else 0))
-        )
+            return False
         norm_status = str(status or "").strip().lower()
-        if norm_status == "refuted":
-            self._link_seq += 1
-            learned_close_ns = self._next_event_ns(self.memory.allocate_step_seq())
-            self.causal_ledger.attach_instance_observation(
-                InstanceObservationLink(
-                    link_id=f"link_{self._link_seq:06d}",
-                    instance_id=object_id,
-                    observation_id=anchor_obs.observation_id,
-                    frame_id=anchor_obs.frame_id,
-                    timestamp_ns=anchor_obs.timestamp_ns,
-                    learned_ns=learned_close_ns,
-                    local_center_xyz=latest.local_center_xyz,
-                    local_extent_xyz=latest.local_extent_xyz,
-                    label=latest.label,
-                    confidence=latest.confidence,
-                    feature_model_ver=latest.feature_model_ver,
-                    appearance_key=latest.appearance_key,
-                    action_epoch=self.action_epoch,
-                    existence_status="identity_swapped",
-                    instance_version=latest.instance_version,
-                    in_fov=True,
-                    occluded=False,
-                    within_range=True,
-                )
+        explicit_event_ns: int | None = None
+        if event_ns is not None:
+            if isinstance(event_ns, bool) or not isinstance(event_ns, int) or event_ns < 0:
+                raise ValueError("event_ns must be a nonnegative integer")
+            explicit_event_ns = int(event_ns)
+
+        clean_event_id = str(event_id or "").strip()
+        clean_new = str(new_label or "").strip()
+        store_status_lookup = "tentative" if norm_status == "candidate" else norm_status
+
+        # 在获取 causal_ledger._lock 之前完成全部 memory 侧只读查询与步序号预分配，严防与 store._lock 反向加锁
+        derived_event_ns: int | None = explicit_event_ns
+        eff_source_revision: int | None = source_revision
+        trans_rec: dict[str, Any] | None = None
+        if explicit_event_ns is None and hasattr(self.memory, "latest_belief_transition"):
+            trans_rec = self.memory.latest_belief_transition(
+                object_id,
+                status=store_status_lookup,
+                source_revision=source_revision,
             )
-            if clean_new:
-                target_ver = max(latest.instance_version + 1, meta_ver)
-                if meta is not None and meta.instance_version < target_ver:
-                    meta.instance_version = target_ver
-                self._link_seq += 1
-                learned_open_ns = self._next_event_ns(self.memory.allocate_step_seq())
-                self.causal_ledger.attach_instance_observation(
-                    InstanceObservationLink(
-                        link_id=f"link_{self._link_seq:06d}",
-                        instance_id=object_id,
-                        observation_id=anchor_obs.observation_id,
-                        frame_id=anchor_obs.frame_id,
-                        timestamp_ns=anchor_obs.timestamp_ns,
-                        learned_ns=learned_open_ns,
-                        local_center_xyz=latest.local_center_xyz,
-                        local_extent_xyz=latest.local_extent_xyz,
-                        label=clean_new,
-                        confidence=latest.confidence,
-                        feature_model_ver=latest.feature_model_ver,
-                        appearance_key=latest.appearance_key,
-                        action_epoch=self.action_epoch,
-                        existence_status="observed",
-                        instance_version=target_ver,
-                        in_fov=True,
-                        occluded=False,
-                        within_range=True,
+            if isinstance(trans_rec, Mapping) and trans_rec.get("step_seq") is not None:
+                # 复用存储临界区已固定的不可变 step_seq 做确定性时点映射，避免晚投递反超后续转换
+                derived_event_ns = self.event_ns_for_step_seq(int(trans_rec["step_seq"]))
+                if eff_source_revision is None and trans_rec.get("source_revision") is not None:
+                    eff_source_revision = int(trans_rec["source_revision"])
+
+        prealloc_seq = self.memory.allocate_step_seq() if derived_event_ns is None else 0
+        prealloc_open_seq = (
+            self.memory.allocate_step_seq()
+            if (
+                norm_status == "refuted"
+                and clean_new
+                and derived_event_ns is None
+                and not (clean_event_id or eff_source_revision is not None)
+            )
+            else 0
+        )
+        mem_lock = getattr(self.memory, "_lock", None)
+        if mem_lock is not None:
+            with mem_lock:
+                meta = self.memory._object_meta.get(object_id)
+                obj = self.memory.graph.objects.get(object_id)
+                meta_ver_snap = max(1, int(meta.instance_version)) if meta is not None else None
+                obj_label_snap = obj.label if obj is not None else None
+        else:
+            meta = self.memory._object_meta.get(object_id)
+            obj = self.memory.graph.objects.get(object_id)
+            meta_ver_snap = max(1, int(meta.instance_version)) if meta is not None else None
+            obj_label_snap = obj.label if obj is not None else None
+        if isinstance(trans_rec, Mapping) and trans_rec.get("instance_version") is not None:
+            meta_ver_snap = max(1, int(trans_rec["instance_version"]))
+
+        # 在账本锁同一事务内完成：解析原始事件 -> 读取前序边 -> 构造对应边 -> 原子提交事件与边
+        pending_meta_ver: int | None = None
+        with self.causal_ledger._lock:
+            existing_ev = None
+            if clean_event_id or eff_source_revision is not None:
+                lookup_event_id = (
+                    clean_event_id
+                    if clean_event_id
+                    else f"belief:{object_id}:rev{int(eff_source_revision)}:{norm_status}"  # type: ignore[arg-type]
+                )
+                # 省略 event_ns 时传 None 给解析器，命中已存事件直接复用其原始 event_ns，避免重试误抛 ValueError
+                existing_ev = self.causal_ledger.resolve_existing_belief_event(
+                    object_id,
+                    status=norm_status,
+                    event_id=lookup_event_id,
+                    source_revision=eff_source_revision,
+                    event_ns=explicit_event_ns,
+                )
+            is_replay = existing_ev is not None
+            if existing_ev is not None:
+                canonical_event_id = existing_ev.event_id
+                canonical_event_ns = existing_ev.event_ns
+            else:
+                canonical_event_ns = (
+                    derived_event_ns
+                    if derived_event_ns is not None
+                    else self._next_event_ns(prealloc_seq)
+                )
+                if clean_event_id:
+                    canonical_event_id = clean_event_id
+                elif eff_source_revision is not None:
+                    canonical_event_id = f"belief:{object_id}:rev{int(eff_source_revision)}:{norm_status}"
+                else:
+                    canonical_event_id = f"belief:{object_id}:ns{canonical_event_ns}:{norm_status}"
+
+            close_link_id = f"link_belief:{canonical_event_id}:close"
+            open_link_id = f"link_belief:{canonical_event_id}:open"
+            links_to_commit: list[InstanceObservationLink] = []
+            max_committed_ns = canonical_event_ns
+
+            # 无论首次晚到投递还是重放，前序边快照一律严格排除晚于 canonical_event_ns 的未来边
+            prior_links = [
+                lnk
+                for lnk in self.causal_ledger._instance_links.values()
+                if lnk.instance_id == object_id
+                and lnk.link_id not in (close_link_id, open_link_id)
+                and lnk.learned_ns <= canonical_event_ns
+            ]
+            if prior_links:
+                latest = max(prior_links, key=lambda lnk: (lnk.instance_version, lnk.learned_ns, lnk.link_id))
+                anchor_obs = self.causal_ledger.get_observation(latest.observation_id)
+                if anchor_obs is not None:
+                    meta_ver = (
+                        meta_ver_snap
+                        if meta_ver_snap is not None
+                        else (latest.instance_version + (1 if clean_new else 0))
                     )
-                )
+                    if norm_status == "refuted":
+                        learned_close_ns = max(canonical_event_ns, int(anchor_obs.timestamp_ns))
+                        max_committed_ns = max(max_committed_ns, learned_close_ns)
+                        links_to_commit.append(
+                            InstanceObservationLink(
+                                link_id=close_link_id,
+                                instance_id=object_id,
+                                observation_id=anchor_obs.observation_id,
+                                frame_id=anchor_obs.frame_id,
+                                timestamp_ns=anchor_obs.timestamp_ns,
+                                learned_ns=learned_close_ns,
+                                local_center_xyz=latest.local_center_xyz,
+                                local_extent_xyz=latest.local_extent_xyz,
+                                label=latest.label,
+                                confidence=latest.confidence,
+                                feature_model_ver=latest.feature_model_ver,
+                                appearance_key=latest.appearance_key,
+                                action_epoch=self.action_epoch,
+                                existence_status="identity_swapped",
+                                instance_version=latest.instance_version,
+                                in_fov=True,
+                                occluded=False,
+                                within_range=True,
+                            )
+                        )
+                        if clean_new:
+                            target_ver = max(latest.instance_version + 1, meta_ver)
+                            pending_meta_ver = target_ver
+                            learned_open_ns = (
+                                learned_close_ns + 1
+                                if (
+                                    clean_event_id
+                                    or eff_source_revision is not None
+                                    or is_replay
+                                    or derived_event_ns is not None
+                                )
+                                else max(
+                                    learned_close_ns + 1,
+                                    self._next_event_ns(prealloc_open_seq),
+                                )
+                            )
+                            max_committed_ns = max(max_committed_ns, learned_open_ns)
+                            links_to_commit.append(
+                                InstanceObservationLink(
+                                    link_id=open_link_id,
+                                    instance_id=object_id,
+                                    observation_id=anchor_obs.observation_id,
+                                    frame_id=anchor_obs.frame_id,
+                                    timestamp_ns=anchor_obs.timestamp_ns,
+                                    learned_ns=learned_open_ns,
+                                    local_center_xyz=latest.local_center_xyz,
+                                    local_extent_xyz=latest.local_extent_xyz,
+                                    label=clean_new,
+                                    confidence=latest.confidence,
+                                    feature_model_ver=latest.feature_model_ver,
+                                    appearance_key=latest.appearance_key,
+                                    action_epoch=self.action_epoch,
+                                    existence_status="observed",
+                                    instance_version=target_ver,
+                                    in_fov=True,
+                                    occluded=False,
+                                    within_range=True,
+                                )
+                            )
+                    elif (
+                        norm_status == "confirmed"
+                        and (clean_new or latest.existence_status == "identity_swapped")
+                    ) or (norm_status == "tentative" and clean_new):
+                        eff_lbl = clean_new or (obj_label_snap if obj_label_snap is not None else latest.label)
+                        target_ver = max(
+                            latest.instance_version
+                            + (1 if (clean_new or latest.existence_status == "identity_swapped") else 0),
+                            meta_ver,
+                        )
+                        pending_meta_ver = target_ver
+                        learned_ns = max(canonical_event_ns, int(anchor_obs.timestamp_ns))
+                        max_committed_ns = max(max_committed_ns, learned_ns)
+                        links_to_commit.append(
+                            InstanceObservationLink(
+                                link_id=open_link_id,
+                                instance_id=object_id,
+                                observation_id=anchor_obs.observation_id,
+                                frame_id=anchor_obs.frame_id,
+                                timestamp_ns=anchor_obs.timestamp_ns,
+                                learned_ns=learned_ns,
+                                local_center_xyz=latest.local_center_xyz,
+                                local_extent_xyz=latest.local_extent_xyz,
+                                label=eff_lbl,
+                                confidence=latest.confidence,
+                                feature_model_ver=latest.feature_model_ver,
+                                appearance_key=latest.appearance_key,
+                                action_epoch=self.action_epoch,
+                                existence_status="observed",
+                                instance_version=target_ver,
+                                in_fov=True,
+                                occluded=False,
+                                within_range=True,
+                            )
+                        )
+
+            committed = self.causal_ledger.commit_belief_transition(
+                object_id,
+                status=norm_status,
+                event_ns=canonical_event_ns,
+                event_id=canonical_event_id,
+                source_revision=eff_source_revision,
+                note=note,
+                links=links_to_commit,
+            )
+            if not committed:
+                return False
+
+            if max_committed_ns > self._last_ledger_ts_ns:
+                self._last_ledger_ts_ns = max_committed_ns
+            self._link_seq += len(links_to_commit)
             self._ledger_mutation_gen += 1
             self._retriever_dirty = True
-        elif (
-            norm_status == "confirmed"
-            and (clean_new or latest.existence_status == "identity_swapped")
-        ) or (norm_status == "tentative" and clean_new):
-            eff_lbl = clean_new or (obj.label if obj is not None else latest.label)
-            target_ver = max(
-                latest.instance_version + (1 if (clean_new or latest.existence_status == "identity_swapped") else 0),
-                meta_ver,
-            )
-            if meta is not None and meta.instance_version < target_ver:
-                meta.instance_version = target_ver
-            self._link_seq += 1
-            learned_ns = self._next_event_ns(self.memory.allocate_step_seq())
-            self.causal_ledger.attach_instance_observation(
-                InstanceObservationLink(
-                    link_id=f"link_{self._link_seq:06d}",
-                    instance_id=object_id,
-                    observation_id=anchor_obs.observation_id,
-                    frame_id=anchor_obs.frame_id,
-                    timestamp_ns=anchor_obs.timestamp_ns,
-                    learned_ns=learned_ns,
-                    local_center_xyz=latest.local_center_xyz,
-                    local_extent_xyz=latest.local_extent_xyz,
-                    label=eff_lbl,
-                    confidence=latest.confidence,
-                    feature_model_ver=latest.feature_model_ver,
-                    appearance_key=latest.appearance_key,
-                    action_epoch=self.action_epoch,
-                    existence_status="observed",
-                    instance_version=target_ver,
-                    in_fov=True,
-                    occluded=False,
-                    within_range=True,
-                )
-            )
-            self._ledger_mutation_gen += 1
-            self._retriever_dirty = True
+
+        # 释放 causal_ledger._lock 后再更新 memory 元数据版本，严守单向锁序
+        if pending_meta_ver is not None:
+            if mem_lock is not None:
+                with mem_lock:
+                    meta_now = self.memory._object_meta.get(object_id)
+                    if meta_now is not None and meta_now.instance_version < pending_meta_ver:
+                        meta_now.instance_version = pending_meta_ver
+            elif meta is not None and meta.instance_version < pending_meta_ver:
+                meta.instance_version = pending_meta_ver
+        return True
 
     def _refresh_recent_keyframe_clearances(self, max_recent: int = 8) -> None:
         """随着墙体逐步建图，重新估计近期关键帧的 360 度占据净空。"""
@@ -1488,6 +1685,7 @@ class HabitatWorldDaemon:
         allowed, _blocked = self.memory.filter_candidates(
             [*m_cands, *s_cands, *f_cands], default_z=robot_mem[2]
         )
+        # current_candidates 保持纯只读无发布副作用，展示槽绑定统一在对外发布/交付快照时登记
         return _format_agent_candidates(allowed)
 
     def render_floorplan_if_needed(
@@ -1708,8 +1906,10 @@ class HabitatWorldDaemon:
         self.current_detections = grounded
         self.current_vis_rgb_path = vis_path
         if active_target:
-            matched_ok = any(
-                not g.abstain
+            matched_dets = [
+                g
+                for g in grounded
+                if not g.abstain
                 and (
                     _label_strict_match(active_target, g.label)
                     or any(
@@ -1718,12 +1918,44 @@ class HabitatWorldDaemon:
                         for clbl, sc in g.candidate_scores.items()
                     )
                 )
-                for g in grounded
-            )
-            if matched_ok and mode == "disambiguate":
+            ]
+            if matched_dets and mode == "disambiguate":
                 self.latest_disambiguated_ok = True
                 self.latest_disambiguated_kf = source_id
                 self.latest_disambiguated_target = self._active_target
+                self.latest_disambiguated_object_id = None
+                self.latest_disambiguated_det_id = None
+                # 仅当本帧唯一命中 1 条非 abstain 目标检测且唯一归属单实例时，写入完整消歧三元组
+                if len(matched_dets) == 1:
+                    only_det = matched_dets[0]
+                    det_id_val = str(getattr(only_det, "det_id", "") or "").strip() or None
+                    bound_oid = str(getattr(only_det, "object_id", "") or "").strip() or None
+                    if bound_oid is None and source_id is not None:
+                        pose_mat = self.memory.graph.keyframe_poses.get(source_id)
+                        loc = getattr(only_det, "local_xyz", None)
+                        if pose_mat is not None and loc is not None and len(loc) >= 3:
+                            w_pt = pose_mat[:3, :3] @ np.asarray(loc[:3], dtype=np.float64) + pose_mat[:3, 3]
+                            scored_objs: list[tuple[float, str]] = []
+                            for oid_k, obj_k in self.memory.graph.objects.items():
+                                if not _label_strict_match(active_target, obj_k.label):
+                                    continue
+                                meta_k = self.memory._object_meta.get(oid_k)
+                                if meta_k is not None and (
+                                    meta_k.stale
+                                    or self.memory._is_object_refuted_for_query(obj_k, meta_k, active_target)
+                                ):
+                                    continue
+                                dist_k = float(np.linalg.norm(np.asarray(obj_k.world_center_xyz, dtype=np.float64) - w_pt))
+                                if dist_k <= 0.75:
+                                    scored_objs.append((dist_k, oid_k))
+                            scored_objs.sort(key=lambda pair: pair[0])
+                            if len(scored_objs) == 1 or (
+                                len(scored_objs) >= 2 and (scored_objs[1][0] - scored_objs[0][0]) >= 0.25
+                            ):
+                                bound_oid = scored_objs[0][1]
+                    if bound_oid is not None and det_id_val is not None:
+                        self.latest_disambiguated_object_id = bound_oid
+                        self.latest_disambiguated_det_id = det_id_val
         return grounded, vis_path
 
     @staticmethod
@@ -1748,6 +1980,12 @@ class HabitatWorldDaemon:
         req_ns = self._validate_nonneg_int(as_of_ns, "as_of_ns")
         req_rev = self._validate_nonneg_int(pose_revision, "pose_revision")
         max_seen_ns = int(self._last_ledger_ts_ns)
+        belief_events = getattr(self.causal_ledger, "_belief_events", None)
+        if isinstance(belief_events, dict) and belief_events:
+            max_seen_ns = max(
+                max_seen_ns,
+                max(int(ev.event_ns) for ev in belief_events.values()),
+            )
         if req_rev is not None:
             published_revs = {
                 int(rev.pose_revision)
@@ -2540,9 +2778,11 @@ class HabitatWorldDaemon:
         max_l3_images: int = 2,
         as_of_ns: Any = _UNSET,
         pose_revision: Any = _UNSET,
+        object_id: str | None = None,
     ) -> dict[str, Any]:
         """按 ``memory_backend`` 路由世界记忆检索（``legacy`` 扁平检索 vs B3+B4 因果树图检索）。"""
         is_historical = as_of_ns is not _UNSET or pose_revision is not _UNSET
+        target_oid = str(object_id or "").strip() or None
         if self.memory_backend != "tree_graph" or self.tree_retriever is None:
             if is_historical:
                 raise ValueError(
@@ -2557,6 +2797,51 @@ class HabitatWorldDaemon:
                 max_l3_images=max_l3_images,
             )
             res["memory_backend"] = "legacy"
+            if target_oid is not None:
+                filtered_objs = [o for o in res.get("top_objects", ()) if o.get("object_id") == target_oid]
+                if not filtered_objs and target_oid in self.memory.graph.objects:
+                    obj_node = self.memory.graph.objects[target_oid]
+                    meta_live = self.memory._object_meta.get(target_oid)
+                    ref_arr_leg = (
+                        np.asarray(robot_xyz, dtype=np.float64).reshape(3)
+                        if robot_xyz is not None
+                        else None
+                    )
+                    w_xyz = [round(float(v), 3) for v in obj_node.world_center_xyz]
+                    leg_row: dict[str, Any] = {
+                        "object_id": target_oid,
+                        "label": obj_node.label,
+                        "keyframe_id": obj_node.anchor_keyframe_id,
+                        "world_xyz": w_xyz,
+                        "coarse_score": round(float(obj_node.confidence), 4),
+                        "belief_status": (
+                            str(getattr(meta_live, "epistemic_status", "") or "tentative")
+                            if meta_live is not None
+                            else "tentative"
+                        ),
+                    }
+                    if ref_arr_leg is not None:
+                        leg_row["distance_m"] = round(
+                            float(np.linalg.norm(np.asarray(w_xyz) - ref_arr_leg)), 2
+                        )
+                    filtered_objs = [leg_row]
+                else:
+                    for obj_row in filtered_objs:
+                        meta_live = self.memory._object_meta.get(target_oid)
+                        obj_row["belief_status"] = (
+                            str(getattr(meta_live, "epistemic_status", "") or "tentative")
+                            if meta_live is not None
+                            else "tentative"
+                        )
+                res["top_objects"] = filtered_objs
+            live_non_stale = sum(
+                1
+                for oid in self.memory.graph.objects
+                if not (
+                    oid in self.memory._object_meta and self.memory._object_meta[oid].stale
+                )
+            )
+            res["total_objects"] = max(len(res.get("top_objects", ())), live_non_stale)
             return res
 
         q_str = str(query or "").strip()
@@ -2580,6 +2865,7 @@ class HabitatWorldDaemon:
                 "pose_revision": eff_rev,
                 "as_of_ns": eff_ns,
                 "map_revision": 0 if is_historical else self.memory.map_revision,
+                "total_objects": 0,
                 "top_objects": [],
                 "top_keyframes": [],
                 "top1_prob": 0.0,
@@ -2673,24 +2959,44 @@ class HabitatWorldDaemon:
             best_obs = app_obs or obs_rec
             if cand.entity_id.startswith(("inst:", "geom:")):
                 raw_oid = cand.entity_id.split(":", 1)[1]
-                if not is_historical:
+                if target_oid is not None and raw_oid != target_oid:
+                    continue
+                if not is_historical and target_oid is None:
                     meta = self.memory._object_meta.get(raw_oid)
                     obj_node = self.memory.graph.objects.get(raw_oid)
                     if meta is not None and (
                         meta.stale or self.memory._is_object_refuted_for_query(obj_node, meta, q_str)
                     ):
                         continue
-                if cand.semantic_matched and len(top_objects) < max(1, int(top_k_objects)):
+                if (cand.semantic_matched or target_oid == raw_oid) and len(top_objects) < max(1, int(top_k_objects)):
                     dist_m = (
                         round(float(np.linalg.norm(np.asarray(cand.world_xyz) - ref_arr)), 2)
                         if (cand.world_xyz is not None and ref_arr is not None)
                         else None
                     )
+                    ledger_belief = (
+                        self.causal_ledger.belief_status_as_of(raw_oid, eff_ns)
+                        if hasattr(self.causal_ledger, "belief_status_as_of")
+                        else None
+                    )
+                    if ledger_belief is not None:
+                        belief_status = ledger_belief
+                    elif not is_historical:
+                        meta_live = self.memory._object_meta.get(raw_oid)
+                        belief_status = (
+                            str(getattr(meta_live, "epistemic_status", "") or "tentative")
+                            if meta_live is not None
+                            else "tentative"
+                        )
+                    else:
+                        # 历史前缀查询严禁读取活体 meta，未记录显式信念事件时保持初始默认 tentative
+                        belief_status = "tentative"
                     row: dict[str, Any] = {
                         "object_id": raw_oid,
-                            "semantic_matched": bool(cand.semantic_matched),
+                        "semantic_matched": bool(cand.semantic_matched),
                         "entity_id": cand.entity_id,
                         "label": cand.label,
+                        "belief_status": belief_status,
                         "keyframe_id": cand.observation_id,
                         "rgb_path": best_obs.rgb_ref,
                         "world_xyz": (
@@ -2733,6 +3039,99 @@ class HabitatWorldDaemon:
                         cand.via_edge_kinds,
                     )
                 )
+
+        # 按 object_id 精准查询时：默认类别检索继续过滤 refuted，而指定对象可按因果前缀直读含 refuted 的完整三态
+        if target_oid is not None and not any(o.get("object_id") == target_oid for o in top_objects):
+            prefix_for_obj = (
+                prefix
+                if (is_historical and isinstance(prefix, Mapping))
+                else self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
+            )
+            inst_rows = prefix_for_obj.get("instances", ()) if isinstance(prefix_for_obj, Mapping) else ()
+            matched_inst = next(
+                (
+                    inst
+                    for inst in inst_rows
+                    if isinstance(inst, Mapping) and str(inst.get("instance_id") or "") == target_oid
+                ),
+                None,
+            )
+            if matched_inst is not None:
+                hist = matched_inst.get("history") or ()
+                latest_hist = hist[-1] if hist else {}
+                obs_id = str(latest_hist.get("observation_id") or "")
+                obs_rec_obj = _visible_obs(obs_id) if obs_id else None
+                world_xyz_obj = matched_inst.get("world_center_xyz")
+                if world_xyz_obj is None and hist:
+                    # 实例已被 identity_swapped 关闭时，回退该因果前缀内最后一条 observed 边在同一位姿修订下的重投影坐标
+                    last_obs_lnk = next(
+                        (h for h in reversed(hist) if h.get("existence_status") == "observed"),
+                        latest_hist,
+                    )
+                    l_oid = str(last_obs_lnk.get("observation_id") or "")
+                    l_center = last_obs_lnk.get("local_center_xyz")
+                    if l_oid and l_center is not None:
+                        try:
+                            T_wo, _ = self.causal_ledger.resolve_observation_world_pose(
+                                l_oid, pose_revision=eff_rev, as_of_ns=eff_ns
+                            )
+                            if T_wo is not None:
+                                w_pt = T_wo[:3, :3] @ np.asarray(l_center, dtype=np.float64) + T_wo[:3, 3]
+                                world_xyz_obj = w_pt.tolist()
+                        except ValueError:
+                            world_xyz_obj = None
+                w_xyz_rounded = (
+                    [round(float(v), 3) for v in world_xyz_obj]
+                    if world_xyz_obj is not None
+                    else None
+                )
+                dist_obj = (
+                    round(float(np.linalg.norm(np.asarray(w_xyz_rounded) - ref_arr)), 2)
+                    if (w_xyz_rounded is not None and ref_arr is not None)
+                    else None
+                )
+                ledger_belief_obj = (
+                    self.causal_ledger.belief_status_as_of(target_oid, eff_ns)
+                    if hasattr(self.causal_ledger, "belief_status_as_of")
+                    else None
+                )
+                ex_status = str(
+                    matched_inst.get("existence_status") or latest_hist.get("existence_status") or "observed"
+                )
+                if ledger_belief_obj is not None:
+                    b_status_obj = ledger_belief_obj
+                elif ex_status == "identity_swapped":
+                    b_status_obj = "refuted"
+                elif not is_historical:
+                    meta_live_obj = self.memory._object_meta.get(target_oid)
+                    b_status_obj = (
+                        str(getattr(meta_live_obj, "epistemic_status", "") or "tentative")
+                        if meta_live_obj is not None
+                        else "tentative"
+                    )
+                else:
+                    b_status_obj = "tentative"
+                obj_conf = round(float(matched_inst.get("confidence", 0.0) or 0.0), 4)
+                direct_row: dict[str, Any] = {
+                    "object_id": target_oid,
+                    "semantic_matched": True,
+                    "entity_id": f"inst:{target_oid}",
+                    "label": str(matched_inst.get("label") or latest_hist.get("label") or ""),
+                    "belief_status": b_status_obj,
+                    "existence_status": ex_status,
+                    "keyframe_id": obs_id,
+                    "rgb_path": obs_rec_obj.rgb_ref if obs_rec_obj is not None else None,
+                    "world_xyz": w_xyz_rounded,
+                    "coarse_score": obj_conf,
+                    "rerank_score": obj_conf,
+                    "hop": 0,
+                    "via_edge_kinds": [],
+                    "learned_ns": int(latest_hist.get("learned_ns", 0) or 0),
+                    "required_revision": int(eff_rev),
+                }
+                if dist_obj is not None:
+                    direct_row["distance_m"] = dist_obj
+                top_objects.append(direct_row)
 
         # 先从可见因果账本按查询召回纯 2D 延迟发现帧，与检索树/图召回候选共同参与关键帧限额
         disc_kf_best: dict[str, tuple[float, int, ImmutableObservation]] = {}
@@ -2829,12 +3228,33 @@ class HabitatWorldDaemon:
                 if len(l3_paths) >= limit_l3:
                     break
 
+        if is_historical:
+            prefix_instances = prefix.get("instances", ()) if isinstance(prefix, Mapping) else ()
+            total_objects_count = max(
+                len(top_objects),
+                sum(
+                    1
+                    for inst in prefix_instances
+                    if isinstance(inst, Mapping) and inst.get("existence_status") == "observed"
+                ),
+            )
+        else:
+            live_non_stale = sum(
+                1
+                for oid in self.memory.graph.objects
+                if not (
+                    oid in self.memory._object_meta and self.memory._object_meta[oid].stale
+                )
+            )
+            total_objects_count = max(len(top_objects), live_non_stale)
+
         return {
             "query": q_str,
             "memory_backend": "tree_graph",
             "pose_revision": eff_rev,
             "as_of_ns": eff_ns,
             "map_revision": (0 if is_historical else self.memory.map_revision),
+            "total_objects": total_objects_count,
             "top_objects": top_objects,
             "top_keyframes": top_keyframes,
             "top1_prob": round(top1_prob, 3),

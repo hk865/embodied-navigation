@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterable, Sequence
 
@@ -68,6 +70,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self.default_stop_radius_m = float(default_stop_radius_m)
         self.same_floor_dz_m = float(same_floor_dz_m)
         self.map_id = map_id
+        # 生产原生可重入锁：保护序号分配、信念状态变更、对象元信息与 map_revision 推进，与快照读锁共用。
+        self._lock = threading.RLock()
 
         self._attempts: list[AttemptRecord] = []
         self._object_meta: dict[str, ObjectEvidenceMeta] = {}
@@ -81,6 +85,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self._next_object_seq = 1
         self._next_attempt_seq = 1
         self._next_zone_seq = 1
+        # 在存储写锁临界区内原子定序的不可变信念转换日志，供因果账本确定性映射事件时点。
+        self._belief_transitions: list[dict[str, Any]] = []
 
         for obj_id, obj in self.graph.objects.items():
             self._object_meta[obj_id] = ObjectEvidenceMeta(
@@ -91,23 +97,51 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 last_observed_keyframe_id=obj.anchor_keyframe_id,
             )
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> HierarchicalMemoryStore:
+        """深拷贝记忆库时跳过不可序列化锁并为副本分配独立可重入锁。"""
+        with self._lock:
+            cls = self.__class__
+            clone = cls.__new__(cls)
+            memo[id(self)] = clone
+            for k, v in self.__dict__.items():
+                if k == "_lock":
+                    setattr(clone, "_lock", threading.RLock())
+                else:
+                    setattr(clone, k, copy.deepcopy(v, memo))
+            return clone
+
+    def __getstate__(self) -> dict[str, Any]:
+        """序列化状态时排除不可持久化的线程锁。"""
+        with self._lock:
+            state = dict(self.__dict__)
+            state.pop("_lock", None)
+            return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """反序列化恢复状态时重建独立可重入锁。"""
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
     def allocate_step_seq(self) -> int:
-        seq = self._next_step_seq
-        self._next_step_seq += 1
-        return seq
+        with self._lock:
+            seq = self._next_step_seq
+            self._next_step_seq += 1
+            return seq
 
     def allocate_object_seq(self) -> int:
-        seq = self._next_object_seq
-        self._next_object_seq += 1
-        return seq
+        with self._lock:
+            seq = self._next_object_seq
+            self._next_object_seq += 1
+            return seq
 
     def clear_episode_attempts(self) -> None:
-        """Reset transient per-episode attempts when reusing a prior map in a new episode."""
-        self._attempts.clear()
-        self._room_visits.clear()
-        self._repeat_failure_attempts = 0
-        self._premature_stop_rejects = 0
-        self._stale_belief_rejects = 0
+        """在跨题复用既有地图时重置本轮临时尝试记录（受生产可重入锁保护）。"""
+        with self._lock:
+            self._attempts.clear()
+            self._room_visits.clear()
+            self._repeat_failure_attempts = 0
+            self._premature_stop_rejects = 0
+            self._stale_belief_rejects = 0
 
     def annotate_keyframe(
         self,
@@ -167,47 +201,48 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         spatial_context: str = "",
         embedding: Sequence[float] | None = None,
     ) -> ObjectNode:
-        """Register an object in the underlying scene graph with version & rich metadata."""
-        norm_prod = normalize_producer(producer)
-        node = self.graph.add_object(
-            label=label,
-            anchor_keyframe_id=keyframe_id,
-            local_center_xyz=local_xyz,
-            local_extent_xyz=local_extent_xyz,
-            object_id=object_id,
-            confidence=confidence,
-            producer=norm_prod,
-            room_id=room_id,
-        )
-        clean_attrs = tuple(
-            dict.fromkeys(str(a).strip() for a in attributes if str(a).strip())
-        )
-        local_t = _finite_xyz(local_xyz, "local_xyz")
-        world_t = tuple(float(v) for v in node.world_center_xyz)
-        self._object_meta[node.object_id] = ObjectEvidenceMeta(
-            object_id=node.object_id,
-            map_revision=self.map_revision,
-            observed_wall_s=(time.time() if wall_s is None else float(wall_s)),
-            confidence=float(confidence),
-            stale=False,
-            stale_reason="",
-            producer=norm_prod,
-            range_source=str(range_source),
-            evidence_frame=evidence_frame,
-            evidence_stamp_s=(None if evidence_stamp_s is None else float(evidence_stamp_s)),
-            recorded_world_xyz=world_t,
-            description=str(description or "").strip()[:220],
-            attributes=clean_attrs[:8],
-            spatial_context=str(spatial_context or "").strip()[:140],
-            embedding=_normalize_embedding(embedding),
-            observation_count=1,
-            last_observed_keyframe_id=keyframe_id,
-            last_verified_label=str(label).strip(),
-            last_verified_world_xyz=world_t,
-            keyframe_local_obs={keyframe_id: local_t},
-            keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, norm_prod)},
-        )
-        return node
+        """在底层场景图中登记三维物体及其版本与元信息（受生产可重入锁保护）。"""
+        with self._lock:
+            norm_prod = normalize_producer(producer)
+            node = self.graph.add_object(
+                label=label,
+                anchor_keyframe_id=keyframe_id,
+                local_center_xyz=local_xyz,
+                local_extent_xyz=local_extent_xyz,
+                object_id=object_id,
+                confidence=confidence,
+                producer=norm_prod,
+                room_id=room_id,
+            )
+            clean_attrs = tuple(
+                dict.fromkeys(str(a).strip() for a in attributes if str(a).strip())
+            )
+            local_t = _finite_xyz(local_xyz, "local_xyz")
+            world_t = tuple(float(v) for v in node.world_center_xyz)
+            self._object_meta[node.object_id] = ObjectEvidenceMeta(
+                object_id=node.object_id,
+                map_revision=self.map_revision,
+                observed_wall_s=(time.time() if wall_s is None else float(wall_s)),
+                confidence=float(confidence),
+                stale=False,
+                stale_reason="",
+                producer=norm_prod,
+                range_source=str(range_source),
+                evidence_frame=evidence_frame,
+                evidence_stamp_s=(None if evidence_stamp_s is None else float(evidence_stamp_s)),
+                recorded_world_xyz=world_t,
+                description=str(description or "").strip()[:220],
+                attributes=clean_attrs[:8],
+                spatial_context=str(spatial_context or "").strip()[:140],
+                embedding=_normalize_embedding(embedding),
+                observation_count=1,
+                last_observed_keyframe_id=keyframe_id,
+                last_verified_label=str(label).strip(),
+                last_verified_world_xyz=world_t,
+                keyframe_local_obs={keyframe_id: local_t},
+                keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, norm_prod)},
+            )
+            return node
 
     def add_or_fuse_object(
         self,
@@ -280,7 +315,52 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         fusion_radius_m: float = 0.75,
         unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
     ) -> tuple[ObjectNode, str]:
-        """插入或融合三维物体并显式返回状态（``created``、``fused`` 或 ``suppressed``）。"""
+        """在生产可重入锁保护下插入或融合三维物体并显式返回状态（created、fused 或 suppressed）。"""
+        with self._lock:
+            return self._add_or_fuse_object_with_status_locked(
+                label,
+                keyframe_id,
+                local_xyz,
+                object_id=object_id,
+                local_extent_xyz=local_extent_xyz,
+                confidence=confidence,
+                producer=producer,
+                room_id=room_id,
+                wall_s=wall_s,
+                range_source=range_source,
+                evidence_frame=evidence_frame,
+                evidence_stamp_s=evidence_stamp_s,
+                description=description,
+                attributes=attributes,
+                spatial_context=spatial_context,
+                embedding=embedding,
+                fusion_radius_m=fusion_radius_m,
+                unverified_producers=unverified_producers,
+            )
+
+    def _add_or_fuse_object_with_status_locked(
+        self,
+        label: str,
+        keyframe_id: str,
+        local_xyz: Sequence[float],
+        *,
+        object_id: str | None = None,
+        local_extent_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+        confidence: float = 1.0,
+        producer: str = "hierarchical_memory",
+        room_id: str | None = None,
+        wall_s: float | None = None,
+        range_source: str = "memory_anchor",
+        evidence_frame: str | None = None,
+        evidence_stamp_s: float | None = None,
+        description: str = "",
+        attributes: Sequence[str] = (),
+        spatial_context: str = "",
+        embedding: Sequence[float] | None = None,
+        fusion_radius_m: float = 0.75,
+        unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
+    ) -> tuple[ObjectNode, str]:
+        """持有 self._lock 后的物体插入与融合实现。"""
         kf_pose = self.graph.keyframe_poses.get(keyframe_id)
         if kf_pose is None:
             raise ValueError(f"unknown keyframe_id for fusion: {keyframe_id!r}")
@@ -554,102 +634,147 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         note: str = "",
         wall_s: float | None = None,
     ) -> dict[str, Any]:
-        """Update an object's epistemic lifecycle (``tentative | confirmed | refuted``)."""
-        norm_status = str(status or "").strip().lower()
-        if norm_status not in ("tentative", "confirmed", "refuted"):
-            raise ValueError(f"invalid epistemic status: {status!r}")
-        oid = str(object_id or "").strip()
-        obj = self.graph.objects.get(oid)
-        if obj is None:
-            raise ValueError(f"unknown object_id: {oid!r}")
-        meta = self._object_meta.get(oid)
-        if meta is None:
-            meta = ObjectEvidenceMeta(
-                object_id=oid,
-                map_revision=self.map_revision,
-                producer=obj.producer,
-                recorded_world_xyz=tuple(float(v) for v in obj.world_center_xyz),
-                last_observed_keyframe_id=obj.anchor_keyframe_id,
-            )
-            self._object_meta[oid] = meta
-
-        prev_label = obj.label
-        clean_new = str(new_label or "").strip()
-        if label_scores:
-            meta.label_scores = {
-                str(k).strip().lower(): round(float(v), 3)
-                for k, v in label_scores.items()
-                if str(k).strip() and math.isfinite(float(v))
-            }
-        if note:
-            meta.note = str(note).strip()[:200]
-
-        if norm_status == "refuted":
-            meta.epistemic_status = "refuted"
-            meta.refuted_labels = tuple(
-                dict.fromkeys([*meta.refuted_labels, prev_label])
-            )
-            if clean_new:
-                obj.label = clean_new
-                meta.producer = "agent_relabeled"
-                obj.producer = "agent_relabeled"
-                meta.instance_version = max(1, int(meta.instance_version)) + 1
-            else:
-                meta.stale = True
-                meta.stale_reason = "agent_refuted"
-        elif norm_status == "confirmed":
-            meta.epistemic_status = "confirmed"
-            meta.stale = False
-            meta.stale_reason = ""
-            if clean_new:
-                obj.label = clean_new
-                meta.instance_version = max(1, int(meta.instance_version)) + 1
-                meta.refuted_labels = tuple(
-                    rl
-                    for rl in meta.refuted_labels
-                    if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
+        """更新对象的认知信念生命周期（tentative | confirmed | refuted），全程受生产可重入锁保护。"""
+        with self._lock:
+            norm_status = str(status or "").strip().lower()
+            if norm_status not in ("tentative", "confirmed", "refuted"):
+                raise ValueError(f"invalid epistemic status: {status!r}")
+            oid = str(object_id or "").strip()
+            obj = self.graph.objects.get(oid)
+            if obj is None:
+                raise ValueError(f"unknown object_id: {oid!r}")
+            meta = self._object_meta.get(oid)
+            if meta is None:
+                meta = ObjectEvidenceMeta(
+                    object_id=oid,
+                    map_revision=self.map_revision,
+                    producer=obj.producer,
+                    recorded_world_xyz=tuple(float(v) for v in obj.world_center_xyz),
+                    last_observed_keyframe_id=obj.anchor_keyframe_id,
                 )
-                if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
-                    # Relabeling via cognitive belief must NOT impersonate detector confirmation
+                self._object_meta[oid] = meta
+
+            prev_label = obj.label
+            clean_new = str(new_label or "").strip()
+            if label_scores:
+                meta.label_scores = {
+                    str(k).strip().lower(): round(float(v), 3)
+                    for k, v in label_scores.items()
+                    if str(k).strip() and math.isfinite(float(v))
+                }
+            if note:
+                meta.note = str(note).strip()[:200]
+
+            if norm_status == "refuted":
+                meta.epistemic_status = "refuted"
+                meta.refuted_labels = tuple(
+                    dict.fromkeys([*meta.refuted_labels, prev_label])
+                )
+                if clean_new:
+                    obj.label = clean_new
                     meta.producer = "agent_relabeled"
                     obj.producer = "agent_relabeled"
-            else:
-                # 无新标签直接恢复为 confirmed 时同步清除原标签的 refuted_labels，防止旧库抑制再观测
-                meta.refuted_labels = tuple(
-                    rl
-                    for rl in meta.refuted_labels
-                    if not (_label_strict_match(obj.label, rl) or _label_strict_match(rl, obj.label))
-                )
-        else:
-            meta.epistemic_status = "tentative"
-            if clean_new:
-                # 携带新标签切回 tentative 时同步解除旧库 stale 标记，避免与因果账本裂脑
+                    meta.instance_version = max(1, int(meta.instance_version)) + 1
+                else:
+                    meta.stale = True
+                    meta.stale_reason = "agent_refuted"
+            elif norm_status == "confirmed":
+                meta.epistemic_status = "confirmed"
                 meta.stale = False
                 meta.stale_reason = ""
-                obj.label = clean_new
-                meta.instance_version = max(1, int(meta.instance_version)) + 1
-                meta.refuted_labels = tuple(
-                    rl
-                    for rl in meta.refuted_labels
-                    if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
-                )
-                if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
-                    meta.producer = "agent_relabeled"
-                    obj.producer = "agent_relabeled"
+                if clean_new:
+                    obj.label = clean_new
+                    meta.instance_version = max(1, int(meta.instance_version)) + 1
+                    meta.refuted_labels = tuple(
+                        rl
+                        for rl in meta.refuted_labels
+                        if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
+                    )
+                    if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
+                        # 经认知信念改标后不得伪装为传感器已确认来源
+                        meta.producer = "agent_relabeled"
+                        obj.producer = "agent_relabeled"
+                else:
+                    # 无新标签直接恢复为 confirmed 时同步清除原标签的 refuted_labels，防止旧库抑制再观测
+                    meta.refuted_labels = tuple(
+                        rl
+                        for rl in meta.refuted_labels
+                        if not (_label_strict_match(obj.label, rl) or _label_strict_match(rl, obj.label))
+                    )
+            else:
+                meta.epistemic_status = "tentative"
+                if clean_new:
+                    # 携带新标签切回 tentative 时同步解除旧库 stale 标记，避免与因果账本裂脑
+                    meta.stale = False
+                    meta.stale_reason = ""
+                    obj.label = clean_new
+                    meta.instance_version = max(1, int(meta.instance_version)) + 1
+                    meta.refuted_labels = tuple(
+                        rl
+                        for rl in meta.refuted_labels
+                        if not (_label_strict_match(clean_new, rl) or _label_strict_match(rl, clean_new))
+                    )
+                    if not _label_strict_match(clean_new, meta.last_verified_label or prev_label):
+                        meta.producer = "agent_relabeled"
+                        obj.producer = "agent_relabeled"
 
-        meta.observed_wall_s = time.time() if wall_s is None else float(wall_s)
-        self.map_revision += 1
-        meta.map_revision = self.map_revision
-        return {
-            "object_id": oid,
-            "previous_label": prev_label,
-            "label": obj.label,
-            "epistemic_status": meta.epistemic_status,
-            "refuted_labels": list(meta.refuted_labels),
-            "stale": meta.stale,
-            "instance_version": int(meta.instance_version),
-            "map_revision": self.map_revision,
-        }
+            meta.observed_wall_s = time.time() if wall_s is None else float(wall_s)
+            source_revision = int(self.map_revision)
+            self.map_revision += 1
+            meta.map_revision = self.map_revision
+            # 在与信念状态修改、map_revision 推进相同的原子临界区内分配单调序号并固定不可变转换记录。
+            step_seq = self.allocate_step_seq()
+            transition_rec: dict[str, Any] = {
+                "object_id": oid,
+                "status": meta.epistemic_status,
+                "new_label": (clean_new or None),
+                "step_seq": int(step_seq),
+                "source_revision": source_revision,
+                "map_revision": int(self.map_revision),
+                "instance_version": int(meta.instance_version),
+                "note": str(note or "").strip()[:200],
+            }
+            self._belief_transitions.append(transition_rec)
+            return {
+                "object_id": oid,
+                "previous_label": prev_label,
+                "label": obj.label,
+                "epistemic_status": meta.epistemic_status,
+                "refuted_labels": list(meta.refuted_labels),
+                "stale": meta.stale,
+                "instance_version": int(meta.instance_version),
+                "step_seq": int(step_seq),
+                "source_revision": source_revision,
+                "map_revision": self.map_revision,
+            }
+
+    def latest_belief_transition(
+        self,
+        object_id: str,
+        *,
+        status: str | None = None,
+        source_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """持生产可重入锁只读查询指定对象最新匹配的不可变信念转换记录副本。"""
+        oid = str(object_id or "").strip()
+        if not oid:
+            return None
+        norm_status = str(status or "").strip().lower() if status is not None else None
+        target_src_rev = (
+            int(source_revision)
+            if isinstance(source_revision, (int, np.integer)) and not isinstance(source_revision, bool)
+            else None
+        )
+        with self._lock:
+            for rec in reversed(self._belief_transitions):
+                if rec.get("object_id") != oid:
+                    continue
+                if norm_status is not None and rec.get("status") != norm_status:
+                    continue
+                if target_src_rev is not None and rec.get("source_revision") != target_src_rev:
+                    continue
+                return dict(rec)
+            return None
 
     def record_zone_observation(
         self,
@@ -758,12 +883,13 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         return rows
 
     def mark_object_stale(self, object_id: str, reason: str = "reobserved_absent") -> None:
-        meta = self._object_meta.get(object_id)
-        if meta is None:
-            meta = ObjectEvidenceMeta(object_id=object_id, map_revision=self.map_revision)
-            self._object_meta[object_id] = meta
-        meta.stale = True
-        meta.stale_reason = str(reason)
+        with self._lock:
+            meta = self._object_meta.get(object_id)
+            if meta is None:
+                meta = ObjectEvidenceMeta(object_id=object_id, map_revision=self.map_revision)
+                self._object_meta[object_id] = meta
+            meta.stale = True
+            meta.stale_reason = str(reason)
 
     def sync_poses(
         self,
@@ -772,13 +898,22 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         failure_invalidation_shift_m: float = 0.25,
         object_staleness_shift_m: float | None = None,
     ) -> dict[str, Any]:
-        """Reproject scene graph from backend loop poses and advance map_revision.
+        """在生产可重入锁保护下按后端回环位姿重投影场景图并推进 map_revision。"""
+        with self._lock:
+            return self._sync_poses_locked(
+                updated_poses,
+                failure_invalidation_shift_m=failure_invalidation_shift_m,
+                object_staleness_shift_m=object_staleness_shift_m,
+            )
 
-        Uses true SE(3) anchor reprojection against each record's creation-time
-        world position so pure rotations and cumulative small shifts properly
-        invalidate stale geographic failure records. Repeated calls with
-        identical poses are idempotent and do not bump map_revision.
-        """
+    def _sync_poses_locked(
+        self,
+        updated_poses: dict[str, np.ndarray],
+        *,
+        failure_invalidation_shift_m: float = 0.25,
+        object_staleness_shift_m: float | None = None,
+    ) -> dict[str, Any]:
+        """持有 self._lock 后的回环位姿重投影与失效清理实现。"""
         shifts_m: dict[str, float] = {}
         max_pose_delta = 0.0
         for kf_id, new_pose in updated_poses.items():

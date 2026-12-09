@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import math
 from typing import Any, Callable, Iterable, Sequence
 
@@ -25,6 +26,601 @@ from .types import (
     _xy_dist,
     normalize_producer,
 )
+
+# 墙面/悬空高处目标同层垂直硬上限（米），独立封顶，不被更大的 same_floor_dz_m 放宽。
+ELEVATED_SAME_FLOOR_DZ_M = 2.0
+
+# 平铺地面目标触发脚下出画豁免的真实足印相交容差（米，对应机器人底盘半径）。
+FLOOR_FOOTPRINT_INTERSECTION_TOL_M = 0.15
+
+# 名词短语前置介词集合，用于在提取中心名词时截断修饰从句（如 mirror with silver frame -> mirror）。
+_NOUN_PHRASE_PREPOSITIONS: frozenset[str] = frozenset(
+    {
+        "with",
+        "of",
+        "on",
+        "in",
+        "at",
+        "for",
+        "by",
+        "near",
+        "next",
+        "above",
+        "below",
+        "under",
+        "beside",
+        "from",
+    }
+)
+
+# 形态学单复数确定性归一映射（避免 -ves/-ies/-os 误切 stoves/gloves/photos/movies 等词根）。
+_IRREGULAR_SINGULARS: dict[str, str] = {
+    "shelves": "shelf",
+    "bookshelves": "bookshelf",
+    "knives": "knife",
+    "leaves": "leaf",
+    "scarves": "scarf",
+    "loaves": "loaf",
+    "halves": "half",
+    "mirrors": "mirror",
+    "pictures": "picture",
+    "paintings": "painting",
+    "windows": "window",
+    "clocks": "clock",
+    "handrails": "handrail",
+    "railings": "railing",
+    "carpets": "carpet",
+    "rugs": "rug",
+    "mats": "mat",
+    "vases": "vase",
+    "flowerpots": "flowerpot",
+    "plants": "plant",
+    "microwaves": "microwave",
+    "toasters": "toaster",
+    "appliances": "appliance",
+    "islands": "island",
+    "cabinets": "cabinet",
+    "chairs": "chair",
+    "tables": "table",
+    "sofas": "sofa",
+    "couches": "couch",
+    "beds": "bed",
+    "pillows": "pillow",
+    "cushions": "cushion",
+    "lamps": "lamp",
+    "curtains": "curtain",
+    "monitors": "monitor",
+    "televisions": "television",
+    "tvs": "tv",
+    "refrigerators": "refrigerator",
+    "fridges": "fridge",
+    "toilets": "toilet",
+    "sinks": "sink",
+    "towels": "towel",
+    "counters": "counter",
+    "dressers": "dresser",
+    "nightstands": "nightstand",
+    "benches": "bench",
+    "stools": "stool",
+    "screens": "screen",
+    "doors": "door",
+    "boxes": "box",
+    "dishes": "dish",
+    "brushes": "brush",
+    "watches": "watch",
+    "pouches": "pouch",
+    "glasses": "glass",
+    "mattresses": "mattress",
+    "dresses": "dress",
+    "stoves": "stove",
+    "gloves": "glove",
+    "photos": "photo",
+    "videos": "video",
+    "radios": "radio",
+    "pianos": "piano",
+    "studios": "studio",
+    "stereos": "stereo",
+    "patios": "patio",
+    "movies": "movie",
+    "cookies": "cookie",
+    "hoodies": "hoodie",
+    "beanies": "beanie",
+    "brownies": "brownie",
+    "trophies": "trophy",
+    "vanities": "vanity",
+    "balconies": "balcony",
+    "pantries": "pantry",
+}
+
+# 保持原形不剥离词尾 s 的高频词集合，确保形态学归一幂等。
+_UNINFLECTED_S_TOKENS: frozenset[str] = frozenset(
+    {
+        "glass",
+        "grass",
+        "brass",
+        "mattress",
+        "dress",
+        "press",
+        "chess",
+        "cross",
+        "moss",
+        "loss",
+        "boss",
+        "pass",
+        "bus",
+        "gas",
+        "plus",
+        "canvas",
+        "cactus",
+        "status",
+        "focus",
+        "locus",
+        "lens",
+        "stairs",
+        "clothes",
+        "blinds",
+        "scissors",
+        "jeans",
+        "pants",
+        "shorts",
+        "goggles",
+        "tongs",
+        "pliers",
+        "headphones",
+        "earphones",
+        "upstairs",
+        "downstairs",
+        "outdoors",
+        "indoors",
+        "news",
+        "series",
+        "species",
+    }
+)
+
+# 墙面/高处悬空目标词表（按完整词序列与中心名词判定，不以子串匹配防误命中）。
+ELEVATED_WALL_TARGET_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("wall", "clock"),
+    ("wall", "lamp"),
+    ("wall", "cabinet"),
+    ("hanging", "clothes"),
+    ("flower", "vase"),
+    ("potted", "plant"),
+    ("water", "heater"),
+)
+ELEVATED_WALL_TARGET_TOKENS: frozenset[str] = frozenset(
+    {
+        "mirror",
+        "picture",
+        "painting",
+        "tv",
+        "television",
+        "monitor",
+        "screen",
+        "window",
+        "clock",
+        "shelf",
+        "bookshelf",
+        "microwave",
+        "handrail",
+        "railing",
+        "curtain",
+        "blinds",
+        "poster",
+        "artwork",
+        "photo",
+        "frame",
+        "sconce",
+        "whiteboard",
+        "blackboard",
+        "thermostat",
+        "vent",
+        "showerhead",
+        "towel",
+        "calendar",
+        "sign",
+        "refrigerator",
+        "fridge",
+        "boiler",
+        "vase",
+        "flowerpot",
+        "plant",
+        "lamp",
+    }
+)
+
+# 平铺地面目标词表（仅完整词序列与中心名词命中，floor mattress 绝不误命中 floor mat）。
+FLAT_FLOOR_TARGET_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("floor", "mat"),
+    ("door", "mat"),
+    ("bath", "mat"),
+    ("welcome", "mat"),
+    ("area", "rug"),
+    ("floor", "rug"),
+)
+FLAT_FLOOR_TARGET_TOKENS: frozenset[str] = frozenset(
+    {
+        "carpet",
+        "rug",
+        "mat",
+        "doormat",
+        "bathmat",
+        "runner",
+    }
+)
+
+
+def normalize_morphology_token(token: str) -> str:
+    """对英文词元执行确定性、幂等的单复数形态学归一。"""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return ""
+    if tok in _IRREGULAR_SINGULARS:
+        return _IRREGULAR_SINGULARS[tok]
+    if tok in _UNINFLECTED_S_TOKENS or len(tok) <= 3:
+        return tok
+    if tok.endswith("ies") and len(tok) > 4:
+        if tok.endswith(("vies", "kies", "dies", "nies")):
+            return tok[:-1]
+        return tok[:-3] + "y"
+    if tok.endswith(("ches", "shes", "xes", "zes", "sses")) and len(tok) > 4:
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def normalize_label_tokens(label: str | None) -> list[str]:
+    """切分标签并对每个词元应用单复数形态学归一。"""
+    return [normalize_morphology_token(tok) for tok in _tokenize_list(label) if tok]
+
+
+def _head_phrase_tokens(tokens: Sequence[str]) -> list[str]:
+    """截取名词短语主干（遇前置介词截断），使中心名词位于主干末尾。"""
+    head: list[str] = []
+    for tok in tokens:
+        if tok in _NOUN_PHRASE_PREPOSITIONS and head:
+            break
+        head.append(tok)
+    return head
+
+
+def _ends_with_token_phrase(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
+    """检查名词主干是否以完整目标短语结尾，拒绝 floor mat rack 等修饰复合词误命中 floor mat。"""
+    n = len(phrase)
+    if n == 0 or n > len(tokens):
+        return False
+    return tuple(tokens[-n:]) == tuple(phrase)
+
+
+def label_morphology_match(
+    target_label: str | None,
+    candidate_label: str,
+    allowed_aliases: Sequence[str] = (),
+) -> bool:
+    """带单复数归一与中心名词校验的严格整词匹配，拒绝 table 匹配 table lamp、mirror 匹配 mirror frame。"""
+    if not target_label:
+        return False
+    c_list = normalize_label_tokens(candidate_label)
+    if not c_list:
+        return False
+    c_set = set(c_list)
+    c_head = _head_phrase_tokens(c_list)
+    if not c_head:
+        return False
+    for ref in (target_label, *allowed_aliases):
+        r_list = normalize_label_tokens(ref)
+        if not r_list:
+            continue
+        if r_list == c_list:
+            return True
+        r_head = _head_phrase_tokens(r_list)
+        if not r_head:
+            continue
+        # 目标全部实词须在候选中完整出现，且目标中心名词与候选主干中心名词一致。
+        if set(r_list).issubset(c_set) and c_head[-1] == r_head[-1]:
+            return True
+    return False
+
+
+# 易混淆类别映射（键与值均为单数归一词形），作为帧内标签校验、工具回执与停前门控的唯一真源。
+CONFUSABLE_FOR_TARGET: dict[str, frozenset[str]] = {
+    "table": frozenset(
+        {
+            "nightstand",
+            "bedside table",
+            "dresser",
+            "chest of drawers",
+            "cabinet",
+            "vanity",
+            "counter",
+            "kitchen counter",
+            "shelf",
+            "bookshelf",
+            "console",
+            "stair railing",
+            "railing",
+        }
+    ),
+    "chair": frozenset({"bed", "couch", "sofa", "table", "cabinet", "toilet"}),
+    "couch": frozenset({"bed", "chair", "table", "ottoman", "bench"}),
+    "bed": frozenset({"couch", "sofa", "table", "dresser"}),
+    "mirror": frozenset(
+        {"window", "window with daylight", "glass", "door", "picture", "painting", "tv", "screen"}
+    ),
+    "window": frozenset({"mirror", "picture", "painting", "tv", "screen", "door"}),
+    "flower vase": frozenset(
+        {
+            "decorative vase",
+            "vase",
+            "bowl",
+            "jar",
+            "bottle",
+            "pitcher",
+            "pot",
+            "flowerpot",
+            "potted plant",
+            "candle",
+            "trophy",
+            "urn",
+        }
+    ),
+    "vase": frozenset({"bowl", "jar", "bottle", "pitcher", "pot", "flowerpot", "candle"}),
+    "flowerpot": frozenset({"potted plant", "plant", "vase", "flower vase", "bowl", "bucket", "bin", "basket"}),
+    "potted plant": frozenset({"flowerpot", "flower vase", "vase", "bush", "tree"}),
+    "microwave": frozenset(
+        {"toaster", "toaster oven", "small appliance", "appliance", "oven", "coffee maker", "printer", "speaker", "box"}
+    ),
+    "toaster": frozenset({"microwave", "small appliance", "coffee maker", "box"}),
+    "island": frozenset(
+        {"cabinet", "kitchen cabinet", "counter", "kitchen counter", "table", "dining table", "desk", "bar"}
+    ),
+    "kitchen island": frozenset(
+        {"cabinet", "kitchen cabinet", "counter", "kitchen counter", "table", "dining table", "desk"}
+    ),
+    "cabinet": frozenset(
+        {"island", "kitchen island", "dresser", "refrigerator", "fridge", "oven", "dishwasher", "wardrobe", "closet"}
+    ),
+    "refrigerator": frozenset(
+        {"chest freezer", "freezer", "cabinet", "pantry", "closet", "wardrobe", "door", "dishwasher"}
+    ),
+    "carpet": frozenset({"rug", "mat", "floor mat", "doormat", "bath mat", "towel", "blanket", "tile", "floor"}),
+    "rug": frozenset({"carpet", "mat", "floor mat", "doormat", "bath mat", "towel", "blanket"}),
+}
+
+# 高混淆近义标签分组：复合目标继承基类分组时自动排除自身及基类中心词（如 wall mirror 不把 mirror 视为混淆）。
+COMPETING_LABEL_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("carpet", "rug", "mat", "floor mat"),
+    ("flower vase", "decorative vase", "vase", "bowl"),
+    ("flowerpot", "potted plant"),
+    ("microwave", "toaster", "small appliance"),
+    ("island", "kitchen island", "cabinet", "kitchen cabinet"),
+    ("mirror", "window"),
+    ("refrigerator", "chest freezer", "freezer"),
+    ("pillow", "cushion"),
+    ("boiler", "water heater"),
+    ("sofa", "couch"),
+    ("tv", "monitor", "television"),
+)
+
+
+def confusable_sets_for_target(
+    target_label: str | None,
+) -> tuple[str, frozenset[str], frozenset[str]]:
+    """返回目标规范键、继承基类后的混淆词表与竞争近义集合；继承基类时显式排除目标自身与基类中心词。"""
+    toks = normalize_label_tokens(target_label)
+    target_norm = " ".join(toks) if toks else str(target_label or "").strip().casefold()
+    head = _head_phrase_tokens(toks)
+    head_noun = head[-1] if head else target_norm
+    target_key = "couch" if target_norm == "sofa" else target_norm
+    head_key = "couch" if head_noun == "sofa" else head_noun
+
+    merged_conf: set[str] = set()
+    if target_key in CONFUSABLE_FOR_TARGET:
+        merged_conf.update(CONFUSABLE_FOR_TARGET[target_key])
+    if head_key != target_key and head_key in CONFUSABLE_FOR_TARGET:
+        # 复合类别从基类继承混淆集合时，排除目标自身与基类中心词（保留细分类别自有显式规则）。
+        inherited = CONFUSABLE_FOR_TARGET[head_key]
+        if target_key not in CONFUSABLE_FOR_TARGET:
+            merged_conf.update(lbl for lbl in inherited if lbl not in (target_norm, head_noun))
+        else:
+            merged_conf.update(lbl for lbl in inherited if lbl != target_norm)
+    merged_conf.discard(target_norm)
+
+    competing: set[str] = set()
+    for group in COMPETING_LABEL_GROUPS:
+        direct_hit = target_norm in group
+        inherited_hit = (not direct_hit) and (head_noun in group)
+        if not direct_hit and not inherited_hit:
+            continue
+        for lbl in group:
+            if lbl == target_norm:
+                continue
+            if inherited_hit and lbl == head_noun:
+                # 继承基类竞争组时排除基类自身，防止 wall mirror 被同实例高分 mirror 误判混淆。
+                continue
+            if target_label and label_morphology_match(target_label, lbl):
+                continue
+            competing.add(lbl)
+    return target_norm, frozenset(merged_conf), frozenset(competing)
+
+
+def is_confusable_label(
+    target_label: str | None,
+    candidate_label: str | None,
+    *,
+    target_norm: str | None = None,
+    conf_set: frozenset[str] | None = None,
+    competing_labels: Iterable[str] | None = None,
+) -> bool:
+    """判断候选标签是否属于目标类别的高混淆错物或竞争类别。"""
+    if target_norm is None or conf_set is None or competing_labels is None:
+        target_norm, conf_set, competing_labels = confusable_sets_for_target(target_label)
+    lbl_toks = normalize_label_tokens(candidate_label)
+    lbl_norm = " ".join(lbl_toks)
+    if not lbl_norm or lbl_norm == target_norm:
+        return False
+    comp_set = competing_labels if isinstance(competing_labels, (set, frozenset)) else set(competing_labels)
+    if lbl_norm in comp_set:
+        return True
+    lbl_set = set(lbl_toks)
+    for cf in conf_set:
+        cf_toks = normalize_label_tokens(cf)
+        if cf_toks and set(cf_toks).issubset(lbl_set):
+            return True
+    return False
+
+
+def is_frame_label_consistent_with_target(
+    target_label: str | None,
+    frame_label: str | None,
+    allowed_aliases: Sequence[str] = (),
+) -> bool:
+    """统一帧内标签与混淆反证判据：工具回执、显式 ID STOP 与类别级 STOP 全部共用此函数。"""
+    if not target_label or not frame_label or not str(frame_label).strip():
+        return False
+    if not label_morphology_match(target_label, str(frame_label), allowed_aliases):
+        return False
+    return not is_confusable_label(target_label, str(frame_label))
+
+
+def classify_target_morphology(label: str | None) -> str:
+    """按目标主干结尾短语与中心名词划分测距形态：``flat_floor``、``elevated_wall`` 或 ``standard``。"""
+    toks = normalize_label_tokens(label)
+    if not toks:
+        return "standard"
+    head = _head_phrase_tokens(toks)
+    head_noun = head[-1] if head else toks[-1]
+    if any(_ends_with_token_phrase(head, phrase) for phrase in FLAT_FLOOR_TARGET_PHRASES) or (
+        head_noun in FLAT_FLOOR_TARGET_TOKENS
+    ):
+        return "flat_floor"
+    if any(_ends_with_token_phrase(head, phrase) for phrase in ELEVATED_WALL_TARGET_PHRASES) or (
+        head_noun in ELEVATED_WALL_TARGET_TOKENS
+    ):
+        return "elevated_wall"
+    return "standard"
+
+
+def compute_stop_distances(
+    robot_xyz: Sequence[float],
+    target_xyz: Sequence[float],
+    *,
+    extent_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+    morphology: str = "standard",
+    anchor_pose_wb: np.ndarray | Sequence[Sequence[float]] | None = None,
+) -> dict[str, Any]:
+    """按目标形态与世界朝向计算停前测距（返回未舍入原始值供硬阈值比较与舍入展示值）。"""
+    dx = float(target_xyz[0]) - float(robot_xyz[0])
+    dy = float(target_xyz[1]) - float(robot_xyz[1])
+    dz = float(target_xyz[2]) - float(robot_xyz[2])
+    dist_2d = float(math.hypot(dx, dy))
+    dist_3d = float(math.hypot(dist_2d, dz))
+    ex = (
+        max(0.0, float(extent_xyz[0]))
+        if len(extent_xyz) >= 1 and math.isfinite(float(extent_xyz[0]))
+        else 0.0
+    )
+    ey = (
+        max(0.0, float(extent_xyz[1]))
+        if len(extent_xyz) >= 2 and math.isfinite(float(extent_xyz[1]))
+        else 0.0
+    )
+    # 若提供锚点世界位姿，将位移向量投回物体局部水平坐标系后再扣减半跨度，正确处理旋转地毯/宽墙物。
+    local_dx, local_dy = dx, dy
+    if anchor_pose_wb is not None:
+        try:
+            pose_arr = np.asarray(anchor_pose_wb, dtype=np.float64)
+            if pose_arr.ndim == 2 and pose_arr.shape[0] >= 3 and pose_arr.shape[1] >= 3:
+                rx = float(pose_arr[0, 0])
+                ry = float(pose_arr[1, 0])
+                norm_xy = math.hypot(rx, ry)
+                if math.isfinite(norm_xy) and norm_xy > 1e-6:
+                    cos_y = rx / norm_xy
+                    sin_y = ry / norm_xy
+                    local_dx = cos_y * dx + sin_y * dy
+                    local_dy = -sin_y * dx + cos_y * dy
+        except (TypeError, ValueError):
+            pass
+
+    dx_edge = max(0.0, abs(local_dx) - 0.5 * ex)
+    dy_edge = max(0.0, abs(local_dy) - 0.5 * ey)
+    footprint_2d = float(math.hypot(dx_edge, dy_edge))
+    if morphology == "flat_floor":
+        effective_m = footprint_2d
+        metric_used = "footprint_2d_floor"
+    elif morphology == "elevated_wall":
+        # 墙面/宽幅高处目标同样采用朝向变换后的 2D 水平近表面距（无跨度时退化为 2D 水平中心距）。
+        effective_m = footprint_2d
+        metric_used = "horizontal_2d_elevated"
+    else:
+        effective_m = dist_3d
+        metric_used = "anchor_3d"
+    return {
+        "effective_raw_m": effective_m,
+        "footprint_2d_raw_m": footprint_2d,
+        "horizontal_2d_raw_m": dist_2d,
+        "anchor_3d_raw_m": dist_3d,
+        "vertical_delta_raw_m": abs(dz),
+        "effective_m": round(effective_m, 3),
+        "metric_used": metric_used,
+        "base_to_horizontal_2d_m": round(dist_2d, 3),
+        "base_to_footprint_2d_m": round(footprint_2d, 3),
+        "base_to_anchor_3d_m": round(dist_3d, 3),
+        "vertical_delta_m": round(abs(dz), 3),
+        "morphology": morphology,
+    }
+
+
+def compute_memory_stop_distances(
+    memory: Any,
+    robot_xyz: Sequence[float],
+    *,
+    object_id: str | None,
+    keyframe_id: str | None = None,
+    target_label: str | None = None,
+    excluded_producers: Sequence[str] = ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled", "unknown"),
+) -> dict[str, Any] | None:
+    """无状态计算指定记忆对象相对当前机器人基座的多口径距离拆解，仅采信来源与标签校验通过的当前帧观测。"""
+    if not object_id or memory is None:
+        return None
+    graph = getattr(memory, "graph", None)
+    objects = getattr(graph, "objects", None)
+    if not isinstance(objects, dict) or object_id not in objects:
+        return None
+    obj = objects[object_id]
+    eval_xyz = np.asarray(obj.world_center_xyz, dtype=np.float64)
+    obj_meta_map = getattr(memory, "_object_meta", None)
+    meta = obj_meta_map.get(object_id) if isinstance(obj_meta_map, dict) else None
+    excluded_set = {normalize_producer(p) for p in excluded_producers}
+    if (
+        keyframe_id is not None
+        and meta is not None
+        and isinstance(getattr(meta, "keyframe_verified_obs", None), dict)
+        and keyframe_id in meta.keyframe_verified_obs
+    ):
+        kf_item = meta.keyframe_verified_obs[keyframe_id]
+        if len(kf_item) >= 2:
+            kf_lbl = str(kf_item[0] or "")
+            kf_prod = normalize_producer(kf_item[2]) if len(kf_item) >= 3 else "unknown"
+            ref_lbl = target_label if target_label is not None else obj.label
+            lbl_ok = is_frame_label_consistent_with_target(ref_lbl, kf_lbl)
+            if lbl_ok and (kf_prod not in excluded_set):
+                eval_xyz = np.asarray(kf_item[1], dtype=np.float64)
+    kf_poses = getattr(graph, "keyframe_poses", None)
+    anchor_pose = (
+        kf_poses.get(obj.anchor_keyframe_id)
+        if isinstance(kf_poses, dict) and obj.anchor_keyframe_id
+        else None
+    )
+    morphology = classify_target_morphology(target_label or obj.label)
+    return compute_stop_distances(
+        robot_xyz,
+        eval_xyz,
+        extent_xyz=getattr(obj, "local_extent_xyz", (0.0, 0.0, 0.0)),
+        morphology=morphology,
+        anchor_pose_wb=anchor_pose,
+    )
 
 
 def viewpoint_standoff_m(profile: str | None, horizontal_dist_m: float) -> float | None:
@@ -827,39 +1423,197 @@ class _HierarchicalRetrievalMixin:
         require_current_keyframe_id: str | None = None,
         allowed_aliases: Sequence[str] = (),
         excluded_producers: Iterable[str] = (),
+        label_filter: Callable[[str], bool] | None = None,
     ) -> StopVerificationResult:
-        """Verify whether an agent's STOP claim is geometrically & freshly supported."""
+        """按目标形态校验停靠声明的几何接近度、同层关系与新鲜观测证据。"""
+        ver, _ = self.verify_stop_claim_with_snapshot(
+            robot_xyz,
+            target_label=target_label,
+            target_object_id=target_object_id,
+            target_room_id=target_room_id,
+            stop_radius_m=stop_radius_m,
+            require_fresh=require_fresh,
+            require_current_keyframe_id=require_current_keyframe_id,
+            allowed_aliases=allowed_aliases,
+            excluded_producers=excluded_producers,
+            label_filter=label_filter,
+        )
+        return ver
+
+    def verify_stop_claim_with_snapshot(
+        self,
+        robot_xyz: Sequence[float],
+        *,
+        target_label: str | None = None,
+        target_object_id: str | None = None,
+        target_room_id: str | None = None,
+        stop_radius_m: float | None = None,
+        require_fresh: bool = True,
+        require_current_keyframe_id: str | None = None,
+        allowed_aliases: Sequence[str] = (),
+        excluded_producers: Iterable[str] = (),
+        label_filter: Callable[[str], bool] | None = None,
+        readonly: bool = False,
+    ) -> tuple[StopVerificationResult, dict[str, Any]]:
+        """在锁保护与修订一致性复核重试下执行停靠校验，返回同一快照的距离拆解、来源与版本号。"""
         pos = _finite_xyz(robot_xyz, "robot_xyz")
         max_dist = self.default_stop_radius_m if stop_radius_m is None else float(stop_radius_m)
         # 无论调用方是否传入 excluded_producers，默认强制拒绝未知来源 ("unknown") 的历史/缺失三元组
         excluded_set = {normalize_producer(p) for p in excluded_producers if p is not None and str(p).strip()} | {"unknown"}
+
+        store_lock = getattr(self, "_lock", None)
+        lock_ctx = store_lock if (store_lock is not None and hasattr(store_lock, "__enter__")) else nullcontext()
+        max_attempts = 4
+        with lock_ctx:
+            for _attempt in range(max_attempts):
+                rev_before = int(self.map_revision)
+                ver, snap, inc_premature, inc_stale = self._verify_stop_claim_snapshot_once(
+                    pos=pos,
+                    snap_rev=rev_before,
+                    target_label=target_label,
+                    target_object_id=target_object_id,
+                    target_room_id=target_room_id,
+                    max_dist=max_dist,
+                    require_fresh=require_fresh,
+                    require_current_keyframe_id=require_current_keyframe_id,
+                    allowed_aliases=allowed_aliases,
+                    excluded_set=excluded_set,
+                    label_filter=label_filter,
+                )
+                rev_after = int(self.map_revision)
+                if rev_after == rev_before:
+                    if not readonly:
+                        if inc_stale:
+                            self._stale_belief_rejects += 1
+                        if inc_premature:
+                            self._premature_stop_rejects += 1
+                    return ver, snap
+
+            # 连续多次读取均遭遇中途修订推进时安全拒停，绝不输出撕裂快照。
+            latest_rev = int(self.map_revision)
+            if not readonly:
+                self._premature_stop_rejects += 1
+            return StopVerificationResult(
+                allowed=False,
+                reason="snapshot_revision_conflict",
+            ), {
+                "map_revision": latest_rev,
+                "matched_object_id": None,
+                "distances": None,
+                "range_source": None,
+                "in_current_keyframe": False,
+                "floor_overlap_ok": False,
+            }
+
+    def _verify_stop_claim_snapshot_once(
+        self,
+        *,
+        pos: tuple[float, float, float],
+        snap_rev: int,
+        target_label: str | None,
+        target_object_id: str | None,
+        target_room_id: str | None,
+        max_dist: float,
+        require_fresh: bool,
+        require_current_keyframe_id: str | None,
+        allowed_aliases: Sequence[str],
+        excluded_set: set[str],
+        label_filter: Callable[[str], bool] | None,
+    ) -> tuple[StopVerificationResult, dict[str, Any], bool, bool]:
+        """无副作用执行单次停靠快照判定，返回 (结果, 快照字典, 记早停拒停, 记过期拒停)。"""
+        empty_snap: dict[str, Any] = {
+            "map_revision": snap_rev,
+            "matched_object_id": None,
+            "distances": None,
+            "range_source": None,
+            "in_current_keyframe": False,
+            "floor_overlap_ok": False,
+        }
         robot_floor = self._floor_for_robot(pos)
+
+        def _label_allowed(cand_lbl: str, *, reference_label: str | None = None) -> bool:
+            ref = target_label if target_label is not None else reference_label
+            if ref is None:
+                return True
+            if not is_frame_label_consistent_with_target(ref, cand_lbl, allowed_aliases):
+                return False
+            return True if label_filter is None else bool(label_filter(cand_lbl))
 
         object_requested = (target_object_id is not None) or (target_label is not None)
         if object_requested:
             raw_matches: list[ObjectNode] = []
+            confusable_filtered: list[ObjectNode] = []
             if target_object_id is not None:
                 obj = self.graph.objects.get(target_object_id)
                 if obj is not None:
                     meta = self._object_meta.get(obj.object_id)
                     if not self._is_object_refuted_for_query(obj, meta, target_label):
-                        raw_matches.append(obj)
+                        if target_label is None:
+                            raw_matches.append(obj)
+                        elif label_morphology_match(target_label, obj.label, allowed_aliases):
+                            if _label_allowed(obj.label):
+                                raw_matches.append(obj)
+                            else:
+                                confusable_filtered.append(obj)
             elif target_label is not None:
-                for obj in self.graph.objects.values():
+                for obj in list(self.graph.objects.values()):
                     if target_room_id is not None and obj.room_id != target_room_id:
                         continue
                     meta = self._object_meta.get(obj.object_id)
                     if self._is_object_refuted_for_query(obj, meta, target_label):
                         continue
-                    if _label_strict_match(target_label, obj.label, allowed_aliases):
+                    if label_morphology_match(target_label, obj.label, allowed_aliases):
+                        # 类别级候选排序前先过滤混淆复合词节点（如 bedside table 冒充 table），
+                        # 使合法真餐桌不会被更近的床头柜抢占而误杀。
+                        if not _label_allowed(obj.label):
+                            confusable_filtered.append(obj)
+                            continue
                         raw_matches.append(obj)
 
             if not raw_matches:
-                self._premature_stop_rejects += 1
+                if confusable_filtered:
+                    nearest_conf = min(
+                        confusable_filtered,
+                        key=lambda o: float(
+                            compute_stop_distances(
+                                pos,
+                                o.world_center_xyz,
+                                extent_xyz=o.local_extent_xyz,
+                                morphology=classify_target_morphology(target_label or o.label),
+                                anchor_pose_wb=self.graph.keyframe_poses.get(o.anchor_keyframe_id),
+                            )["effective_raw_m"]
+                        ),
+                    )
+                    conf_dists = compute_stop_distances(
+                        pos,
+                        nearest_conf.world_center_xyz,
+                        extent_xyz=nearest_conf.local_extent_xyz,
+                        morphology=classify_target_morphology(target_label or nearest_conf.label),
+                        anchor_pose_wb=self.graph.keyframe_poses.get(nearest_conf.anchor_keyframe_id),
+                    )
+                    ver_conf = StopVerificationResult(
+                        allowed=False,
+                        reason="confusable_class_override",
+                        matched_object_id=nearest_conf.object_id,
+                        matched_room_id=nearest_conf.room_id,
+                        distance_m=float(conf_dists["effective_raw_m"]),
+                        same_floor=True,
+                        evidence_stale=False,
+                        range_source="memory_anchor",
+                    )
+                    return ver_conf, {
+                        "map_revision": snap_rev,
+                        "matched_object_id": nearest_conf.object_id,
+                        "confusable_label": str(nearest_conf.label).strip().lower(),
+                        "distances": conf_dists,
+                        "range_source": "memory_anchor",
+                        "in_current_keyframe": False,
+                        "floor_overlap_ok": False,
+                    }, True, False
                 return StopVerificationResult(
                     allowed=False,
                     reason="no_matching_target_in_memory",
-                )
+                ), empty_snap, True, False
 
             verified_matches: list[ObjectNode] = []
             for obj in raw_matches:
@@ -885,11 +1639,10 @@ class _HierarchicalRetrievalMixin:
                 verified_matches.append(obj)
 
             if not verified_matches:
-                self._premature_stop_rejects += 1
                 return StopVerificationResult(
                     allowed=False,
                     reason="unverified_self_reported_evidence",
-                )
+                ), empty_snap, True, False
 
             fresh_matches: list[ObjectNode] = []
             stale_matches: list[ObjectNode] = []
@@ -900,22 +1653,43 @@ class _HierarchicalRetrievalMixin:
                 else:
                     fresh_matches.append(obj)
 
+            # 仅对 elevated_wall 与 flat_floor 应用 2.0m 垂直封顶，普通 standard 目标保留自定义 same_floor_dz_m。
+            capped_morph_dz = min(float(self.same_floor_dz_m), ELEVATED_SAME_FLOOR_DZ_M)
+
             if require_fresh and not fresh_matches:
                 nearest_stale = min(
                     stale_matches,
-                    key=lambda o: float(np.linalg.norm(np.asarray(o.world_center_xyz) - np.asarray(pos))),
+                    key=lambda o: float(
+                        compute_stop_distances(
+                            pos,
+                            o.world_center_xyz,
+                            extent_xyz=o.local_extent_xyz,
+                            morphology=classify_target_morphology(target_label or o.label),
+                            anchor_pose_wb=self.graph.keyframe_poses.get(o.anchor_keyframe_id),
+                        )["effective_raw_m"]
+                    ),
                 )
-                dist = float(np.linalg.norm(np.asarray(nearest_stale.world_center_xyz) - np.asarray(pos)))
+                stale_morph = classify_target_morphology(target_label or nearest_stale.label)
+                stale_dists = compute_stop_distances(
+                    pos,
+                    nearest_stale.world_center_xyz,
+                    extent_xyz=nearest_stale.local_extent_xyz,
+                    morphology=stale_morph,
+                    anchor_pose_wb=self.graph.keyframe_poses.get(nearest_stale.anchor_keyframe_id),
+                )
+                dist = float(stale_dists["effective_raw_m"])
                 obj_floor = self._floor_for_object(nearest_stale)
                 support_z = self._support_z_for_object(nearest_stale)
+                stale_dz_tol = (
+                    capped_morph_dz if stale_morph in ("elevated_wall", "flat_floor") else float(self.same_floor_dz_m)
+                )
                 same_floor = (
                     (robot_floor == obj_floor)
                     if (robot_floor is not None and obj_floor is not None)
-                    else (abs(support_z - pos[2]) <= self.same_floor_dz_m)
+                    else (abs(support_z - pos[2]) <= stale_dz_tol)
                 )
                 meta = self._object_meta.get(nearest_stale.object_id)
-                self._stale_belief_rejects += 1
-                self._premature_stop_rejects += 1
+                r_src = meta.range_source if meta is not None else "memory_anchor"
                 return StopVerificationResult(
                     allowed=False,
                     reason="target_evidence_stale",
@@ -924,58 +1698,141 @@ class _HierarchicalRetrievalMixin:
                     distance_m=dist,
                     same_floor=same_floor,
                     evidence_stale=True,
-                    range_source=(meta.range_source if meta is not None else "memory_anchor"),
+                    range_source=r_src,
                     evidence_frame=(meta.evidence_frame if meta is not None else None),
                     evidence_stamp_s=(meta.evidence_stamp_s if meta is not None else None),
-                )
+                ), {
+                    "map_revision": snap_rev,
+                    "matched_object_id": nearest_stale.object_id,
+                    "distances": stale_dists,
+                    "range_source": r_src,
+                    "in_current_keyframe": False,
+                    "floor_overlap_ok": False,
+                }, True, True
 
             pool = fresh_matches if require_fresh else verified_matches
-            evaluated: list[tuple[bool, bool, float, ObjectNode, bool]] = []
+            evaluated: list[
+                tuple[bool, bool, float, ObjectNode, bool, bool, dict[str, Any], bool, str, str | None]
+            ] = []
             for obj in pool:
                 meta = self._object_meta.get(obj.object_id)
                 is_stale = bool(meta.stale) if meta is not None else False
-                in_cur_kf = True
+                # 将本帧传感器观测明确区分为三态：missing（确实无观测）/ consistent（标签一致）/ contradicted（可信观测明确矛盾）。
+                cur_kf_state = "consistent"
+                cur_kf_contradict_lbl: str | None = None
                 eval_xyz = np.asarray(obj.world_center_xyz, dtype=np.float64)
                 if require_current_keyframe_id is not None:
                     if meta is not None and require_current_keyframe_id in meta.keyframe_verified_obs:
                         kf_item = meta.keyframe_verified_obs[require_current_keyframe_id]
-                        cur_label = kf_item[0]
+                        cur_label = str(kf_item[0] or "")
                         cur_world_xyz = kf_item[1]
                         cur_producer = (
                             normalize_producer(kf_item[2])
                             if len(kf_item) >= 3
                             else "unknown"
                         )
-                        lbl_ok = True if target_label is None else _label_strict_match(
-                            target_label, cur_label, allowed_aliases
-                        )
-                        in_cur_kf = bool(lbl_ok and (cur_producer not in excluded_set))
-                        if in_cur_kf:
-                            eval_xyz = np.asarray(cur_world_xyz, dtype=np.float64)
+                        lbl_ok = _label_allowed(cur_label, reference_label=obj.label)
+                        if cur_producer not in excluded_set:
+                            if lbl_ok:
+                                cur_kf_state = "consistent"
+                                eval_xyz = np.asarray(cur_world_xyz, dtype=np.float64)
+                            else:
+                                cur_kf_state = "contradicted"
+                                cur_kf_contradict_lbl = cur_label.strip().lower() or None
+                        else:
+                            cur_kf_state = "missing"
                     else:
-                        # 严格当前帧验证只认 keyframe_verified_obs 中的本帧三元组实测记录；
-                        # 不再回退信任缺少逐帧记录的对象级 last_verified_label / anchor_keyframe_id。
-                        in_cur_kf = False
-                dist = float(np.linalg.norm(eval_xyz - np.asarray(pos)))
+                        cur_kf_state = "missing"
+                in_cur_kf = cur_kf_state == "consistent"
+                morphology = classify_target_morphology(target_label or obj.label)
+                anchor_pose = self.graph.keyframe_poses.get(obj.anchor_keyframe_id)
+                dist_info = compute_stop_distances(
+                    pos,
+                    eval_xyz,
+                    extent_xyz=obj.local_extent_xyz,
+                    morphology=morphology,
+                    anchor_pose_wb=anchor_pose,
+                )
+                dist_raw = float(dist_info["effective_raw_m"])
+                footprint_raw = float(dist_info["footprint_2d_raw_m"])
+                dz_raw = float(dist_info["vertical_delta_raw_m"])
                 obj_floor = self._floor_for_object(obj)
                 support_z = self._support_z_for_object(obj)
-                same_floor = (
-                    (robot_floor == obj_floor)
-                    if (robot_floor is not None and obj_floor is not None)
-                    else (abs(support_z - pos[2]) <= self.same_floor_dz_m)
+                has_support_anchor = (obj.anchor_keyframe_id in self.graph.keyframe_poses) or bool(
+                    obj.room_id and obj.room_id in self.graph.rooms
                 )
-                evaluated.append((same_floor, in_cur_kf, dist, obj, is_stale))
+                support_dz_tol = (
+                    capped_morph_dz if morphology in ("elevated_wall", "flat_floor") else float(self.same_floor_dz_m)
+                )
+                if robot_floor is not None and obj_floor is not None:
+                    same_floor = robot_floor == obj_floor
+                elif has_support_anchor:
+                    same_floor = abs(support_z - pos[2]) <= support_dz_tol
+                elif morphology == "elevated_wall":
+                    same_floor = dz_raw <= ELEVATED_SAME_FLOOR_DZ_M
+                else:
+                    same_floor = abs(support_z - pos[2]) <= support_dz_tol
+                if morphology == "elevated_wall" and dz_raw > ELEVATED_SAME_FLOOR_DZ_M:
+                    same_floor = False
+                # 平铺地面目标的脚下出画足印豁免仅限 cur_kf_state=="missing"，本帧存在明确标签矛盾（如 carpet 被标为 rug）绝不放行。
+                floor_overlap_ok = bool(
+                    require_current_keyframe_id is not None
+                    and cur_kf_state == "missing"
+                    and morphology == "flat_floor"
+                    and same_floor
+                    and dz_raw <= capped_morph_dz
+                    and footprint_raw <= min(FLOOR_FOOTPRINT_INTERSECTION_TOL_M, max_dist)
+                )
+                effective_cur_kf = bool(in_cur_kf or floor_overlap_ok)
+                evaluated.append(
+                    (
+                        same_floor,
+                        effective_cur_kf,
+                        dist_raw,
+                        obj,
+                        is_stale,
+                        floor_overlap_ok,
+                        dist_info,
+                        in_cur_kf,
+                        cur_kf_state,
+                        cur_kf_contradict_lbl,
+                    )
+                )
 
-            # Prefer same-floor + current-frame-confirmed candidates first, then shortest distance
             evaluated.sort(key=lambda item: (not item[0], not item[1], item[2]))
-            same_floor, in_cur_kf, best_dist, best_obj, is_stale = evaluated[0]
+            (
+                same_floor,
+                effective_cur_kf,
+                best_dist,
+                best_obj,
+                is_stale,
+                floor_overlap_ok,
+                best_dists,
+                raw_in_cur_kf,
+                best_kf_state,
+                best_contradict_lbl,
+            ) = evaluated[0]
             meta = self._object_meta.get(best_obj.object_id)
-            r_src = meta.range_source if meta is not None else "memory_anchor"
+            r_src = (
+                "floor_footprint_overlap"
+                if floor_overlap_ok
+                else (meta.range_source if meta is not None else "memory_anchor")
+            )
             ev_frame = meta.evidence_frame if meta is not None else None
             ev_stamp = meta.evidence_stamp_s if meta is not None else None
+            snap_out: dict[str, Any] = {
+                "map_revision": snap_rev,
+                "matched_object_id": best_obj.object_id,
+                "distances": best_dists,
+                "range_source": r_src,
+                "in_current_keyframe": raw_in_cur_kf,
+                "current_keyframe_obs_state": best_kf_state,
+                "floor_overlap_ok": floor_overlap_ok,
+            }
+            if best_contradict_lbl is not None:
+                snap_out["confusable_label"] = best_contradict_lbl
 
             if not same_floor:
-                self._premature_stop_rejects += 1
                 return StopVerificationResult(
                     allowed=False,
                     reason="different_floor_z_mismatch",
@@ -987,9 +1844,8 @@ class _HierarchicalRetrievalMixin:
                     range_source=r_src,
                     evidence_frame=ev_frame,
                     evidence_stamp_s=ev_stamp,
-                )
-            if require_current_keyframe_id is not None and not in_cur_kf:
-                self._premature_stop_rejects += 1
+                ), snap_out, True, False
+            if require_current_keyframe_id is not None and not effective_cur_kf:
                 return StopVerificationResult(
                     allowed=False,
                     reason="requires_current_frame_visual_confirmation",
@@ -1001,9 +1857,8 @@ class _HierarchicalRetrievalMixin:
                     range_source=r_src,
                     evidence_frame=ev_frame,
                     evidence_stamp_s=ev_stamp,
-                )
+                ), snap_out, True, False
             if best_dist > max_dist:
-                self._premature_stop_rejects += 1
                 return StopVerificationResult(
                     allowed=False,
                     reason="target_beyond_stop_radius",
@@ -1015,7 +1870,7 @@ class _HierarchicalRetrievalMixin:
                     range_source=r_src,
                     evidence_frame=ev_frame,
                     evidence_stamp_s=ev_stamp,
-                )
+                ), snap_out, True, False
             return StopVerificationResult(
                 allowed=True,
                 reason="verified_object_proximity",
@@ -1027,7 +1882,7 @@ class _HierarchicalRetrievalMixin:
                 range_source=r_src,
                 evidence_frame=ev_frame,
                 evidence_stamp_s=ev_stamp,
-            )
+            ), snap_out, False, False
 
         if target_room_id is not None and target_room_id in self.graph.rooms:
             room = self.graph.rooms[target_room_id]
@@ -1038,6 +1893,7 @@ class _HierarchicalRetrievalMixin:
                     np.asarray(room.bounds_max_xyz[:2]) - np.asarray(room.bounds_min_xyz[:2])
                 )
             )
+            room_snap = {**empty_snap, "range_source": "room_occupancy"}
             if same_floor and dist <= max(max_dist, room_half_diag):
                 return StopVerificationResult(
                     allowed=True,
@@ -1047,8 +1903,7 @@ class _HierarchicalRetrievalMixin:
                     same_floor=True,
                     evidence_stale=False,
                     range_source="room_occupancy",
-                )
-            self._premature_stop_rejects += 1
+                ), room_snap, False, False
             return StopVerificationResult(
                 allowed=False,
                 reason=("different_floor_z_mismatch" if not same_floor else "outside_target_room"),
@@ -1057,10 +1912,9 @@ class _HierarchicalRetrievalMixin:
                 same_floor=same_floor,
                 evidence_stale=False,
                 range_source="room_occupancy",
-            )
+            ), room_snap, True, False
 
-        self._premature_stop_rejects += 1
         return StopVerificationResult(
             allowed=False,
             reason="no_matching_target_in_memory",
-        )
+        ), empty_snap, True, False

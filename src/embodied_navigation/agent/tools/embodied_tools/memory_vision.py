@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
+from embodied_navigation.agent.runtime.hooks import strip_host_paths_recursive
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.navigation import (
+    ID_CONTRACT_NOTE,
+    compute_object_distances,
+    enrich_candidates_for_tool,
+    enrich_detections_for_tool,
+    extract_visible_rank_bindings_from_tool_result,
+    get_object_verification_state,
+    record_emitted_rank_bindings,
+    resolve_target_reference,
+)
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     backproject_bearing_depth_to_body_xyz,
@@ -18,6 +30,12 @@ from embodied_navigation.agent.tools.observation_views import (
     render_map_attachments,
 )
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
+
+
+# 记忆查询截断提醒固定文案前缀，防止模型把截断当成“记忆中不存在该物体”
+_QUERY_TRUNCATION_WARNING = (
+    "记忆被截断，仅展示前 K 项，切勿视为记忆中不存在该物体，请用关键词重试"
+)
 
 
 def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
@@ -44,8 +62,8 @@ def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             "backend": daemon.vision_backend,
             "mode": mode,
             "keyframe_id": daemon.current_kf_id,
-            "detections": [g.to_prompt_dict() for g in grounded[:10]],
-            "candidates": daemon.current_candidates(target_label),
+            "detections": enrich_detections_for_tool(grounded, max_items=10),
+            "candidates": enrich_candidates_for_tool(daemon, daemon.current_candidates(target_label)),
         },
         images=imgs,
     )
@@ -74,13 +92,17 @@ _VLM_KEYFRAME_WHITELIST = frozenset(
 )
 
 
+# 协议非负整数字段（as_of_ns / pose_revision）最大 64 位有符号整数上限，防极端超长整型撑爆序列化预算
+_MAX_PROTOCOL_INT64 = (1 << 63) - 1
+
+
 def _parse_nonneg_int_arg(raw: Any) -> int:
-    """严格校验显式非负整数参数，拒绝 bool、None、浮点与字符串截断。"""
+    """严格校验显式非负 64 位整数参数，拒绝 bool、None、浮点、字符串及超 64 位超大整型。"""
     if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
         raise ValueError("must be an integer")
     val = int(raw)
-    if val < 0:
-        raise ValueError("must be non-negative")
+    if val < 0 or val > _MAX_PROTOCOL_INT64:
+        raise ValueError("must be a non-negative 64-bit integer")
     return val
 
 
@@ -95,8 +117,240 @@ def _build_prefix_map_digest(c2f: Mapping[str, Any]) -> str:
     )
 
 
+def _compact_region_entry(
+    reg: Mapping[str, Any],
+    *,
+    max_desc_chars: int = 60,
+    max_objects: int = 4,
+    include_summary: bool = True,
+) -> dict[str, Any]:
+    """裁剪区域摘要字典体积，同时保留 connected_regions 拓扑连通字段，防止触发全局 6KB 盲截断。"""
+    out: dict[str, Any] = {}
+    for key in (
+        "region_id",
+        "zone_id",
+        "primary_label",
+        "zone_type",
+        "coverage_status",
+        "status",
+        "distance_m",
+        "unexplored_exits_count",
+    ):
+        if key in reg:
+            out[key] = reg[key]
+    raw_conn = reg.get("connected_regions")
+    if isinstance(raw_conn, (list, tuple)):
+        out["connected_regions"] = list(raw_conn)[:4]
+        if len(raw_conn) > 4:
+            out["connected_regions_total"] = len(raw_conn)
+            out["connected_regions_truncated"] = True
+    raw_objs = reg.get("objects")
+    if isinstance(raw_objs, (list, tuple)):
+        out["objects"] = list(raw_objs)[:max_objects]
+        if len(raw_objs) > max_objects:
+            out["objects_total"] = len(raw_objs)
+    if include_summary:
+        raw_desc = reg.get("detailed_description") or reg.get("summary")
+        if isinstance(raw_desc, str) and raw_desc.strip():
+            desc_s = raw_desc.strip()
+            out["summary"] = (desc_s[:max_desc_chars] + "...") if len(desc_s) > max_desc_chars else desc_s
+        raw_kfs = reg.get("texture_keyframe_ids")
+        if isinstance(raw_kfs, (list, tuple)):
+            out["texture_keyframe_ids"] = list(raw_kfs)[:2]
+    return out
+
+
+def _trim_query_world_payload_to_budget(
+    payload: dict[str, object],
+    *,
+    total_objects: int,
+    max_budget: int = 5600,
+) -> None:
+    """按 default_after_tool_hook 相同序列化方式强制保底裁剪，确保实时与历史前缀均 <= 5600 字符且 <= 5600 字节。"""
+
+    def _within_budget() -> bool:
+        cleaned = strip_host_paths_recursive(payload)
+        encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        return len(encoded) <= max_budget and len(encoded.encode("utf-8")) <= max_budget
+
+    def _sync_truncation() -> None:
+        top_objs = payload.get("top_objects")
+        ret_cnt = len(top_objs) if isinstance(top_objs, list) else int(payload.get("returned_objects", 0) or 0)
+        payload["returned_objects"] = ret_cnt
+        payload["truncated"] = True
+        payload["truncation_warning"] = (
+            f"{_QUERY_TRUNCATION_WARNING} (returned_objects={ret_cnt}/{total_objects})"
+        )
+
+    if _within_budget():
+        return
+    # 阶段 1：截断超长 query 回显并压缩区域与覆盖摘要条数
+    q_val = payload.get("query")
+    if isinstance(q_val, str) and len(q_val) > 160:
+        payload["query"] = q_val[:160] + "..."
+        _sync_truncation()
+    g_regs = payload.get("global_regions")
+    if isinstance(g_regs, list) and len(g_regs) > 3:
+        payload["global_regions"] = g_regs[:3]
+        _sync_truncation()
+    z_cov = payload.get("zone_coverage")
+    if isinstance(z_cov, list) and len(z_cov) > 4:
+        payload["zone_coverage"] = z_cov[:4]
+        _sync_truncation()
+    if _within_budget():
+        return
+    # 阶段 2：收紧长描述与地图诊断明细，尽量完整保留结构化 Top-K
+    top_objs = payload.get("top_objects")
+    if isinstance(top_objs, list):
+        for o in top_objs:
+            if isinstance(o, dict) and isinstance(o.get("description"), str) and len(o["description"]) > 48:
+                o["description"] = o["description"][:48] + "..."
+                _sync_truncation()
+    m_regs = payload.get("matched_regions")
+    if isinstance(m_regs, list):
+        for r in m_regs:
+            if isinstance(r, dict) and isinstance(r.get("summary"), str) and len(r["summary"]) > 40:
+                r["summary"] = r["summary"][:40] + "..."
+                _sync_truncation()
+    md = payload.get("map_digest")
+    if isinstance(md, dict) and "clearance_4dir_evidence" in md:
+        md_copy = dict(md)
+        md_copy.pop("clearance_4dir_evidence", None)
+        payload["map_digest"] = md_copy
+        _sync_truncation()
+    if _within_budget():
+        return
+    # 阶段 3：进一步收缩辅助列表（区域、候选、关键帧与延迟命中）
+    for key, cap in (
+        ("global_regions", 2),
+        ("matched_regions", 1),
+        ("zone_coverage", 3),
+        ("candidates", 4),
+        ("top_keyframes", 2),
+        ("deferred_vision_hits", 2),
+    ):
+        val = payload.get(key)
+        if isinstance(val, list) and len(val) > cap:
+            payload[key] = val[:cap]
+            _sync_truncation()
+    if _within_budget():
+        return
+    # 阶段 4：同步缩减 top_objects 与 objects_summary 条数并实时更新 returned_objects
+    objs = payload.get("top_objects")
+    sums = payload.get("objects_summary")
+    while not _within_budget() and isinstance(objs, list) and len(objs) > 1:
+        objs.pop()
+        if isinstance(sums, list) and len(sums) > len(objs):
+            sums.pop()
+        _sync_truncation()
+    if _within_budget():
+        return
+    # 阶段 5：极限保底裁剪（含字典型 map_digest 替换），确保任何超大输入都绝不触发全局 hook 盲截断
+    for key in ("global_regions", "matched_regions", "zone_coverage", "candidates", "deferred_vision_hits"):
+        val = payload.get(key)
+        if isinstance(val, list) and val:
+            payload[key] = []
+            _sync_truncation()
+    if not _within_budget():
+        md_val = payload.get("map_digest")
+        if isinstance(md_val, dict):
+            payload["map_digest"] = {
+                "map_rev": int(md_val.get("map_rev", payload.get("map_revision", 0)) or 0),
+                "truncated": True,
+            }
+            _sync_truncation()
+        elif isinstance(md_val, str) and len(md_val) > 120:
+            payload["map_digest"] = md_val[:120] + "..."
+            _sync_truncation()
+    if isinstance(payload.get("query"), str) and len(str(payload["query"])) > 80:
+        payload["query"] = str(payload["query"])[:80] + "..."
+        _sync_truncation()
+    while not _within_budget() and isinstance(objs, list) and objs:
+        objs.pop()
+        if isinstance(sums, list) and len(sums) > len(objs):
+            sums.pop()
+        _sync_truncation()
+    if not _within_budget() and isinstance(payload.get("top_keyframes"), list):
+        payload["top_keyframes"] = []
+        _sync_truncation()
+    # 阶段 6：可证大小后置保证——若极端载荷（含直接注入的超大协议字段）仍超预算，收缩为固定大小最小结构化回执
+    if not _within_budget():
+        payload["query"] = str(payload.get("query") or "")[:32]
+        payload["map_digest"] = f"map_rev={int(payload.get('map_revision', 0) or 0) if abs(int(payload.get('map_revision', 0) or 0)) <= _MAX_PROTOCOL_INT64 else 'overflow'}|truncated"
+        payload["id_contract_note"] = "Use persistent object_id."
+        payload["objects_summary"] = []
+        payload["top_objects"] = []
+        payload["top_keyframes"] = []
+        payload["deferred_vision_hits"] = []
+        payload["matched_regions"] = []
+        payload["global_regions"] = []
+        payload["zone_coverage"] = []
+        payload["candidates"] = []
+        for proto_k in ("as_of_ns", "pose_revision", "map_revision"):
+            if proto_k in payload:
+                raw_v = payload[proto_k]
+                if isinstance(raw_v, int) and abs(raw_v) > _MAX_PROTOCOL_INT64:
+                    payload[proto_k] = f"int_overflow_digits={len(str(abs(raw_v)))}"
+                elif isinstance(raw_v, str) and len(raw_v) > 32:
+                    payload[proto_k] = raw_v[:32] + "..."
+        _sync_truncation()
+        # 最终绝对硬上界检查：若仍超过 max_budget，收紧告警文案长度确保数学上严格 <= max_budget
+        if not _within_budget():
+            payload["truncation_warning"] = _QUERY_TRUNCATION_WARNING
+            for k in list(payload.keys()):
+                v = payload[k]
+                if isinstance(v, str) and len(v) > 96 and k != "truncation_warning":
+                    payload[k] = v[:64] + "..."
+        if not _within_budget():
+            raise RuntimeError("query_world payload exceeded hard budget after minimal compaction")
+
+
+def _compact_zone_coverage(raw_zones: Any, *, max_zones: int = 8) -> list[dict[str, Any]]:
+    """生成超紧凑区域覆盖度列表，避免在 query_world 中重复序列化整份区域明细。"""
+    if not isinstance(raw_zones, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for z in list(raw_zones)[:max_zones]:
+        if not isinstance(z, Mapping):
+            continue
+        item: dict[str, Any] = {}
+        if "region_id" in z:
+            item["region_id"] = z["region_id"]
+        if "zone_id" in z:
+            item["zone_id"] = z["zone_id"]
+        if "primary_label" in z:
+            item["primary_label"] = z["primary_label"]
+        elif "zone_type" in z:
+            item["zone_type"] = z["zone_type"]
+        if "coverage_status" in z:
+            item["status"] = z["coverage_status"]
+        elif "status" in z:
+            item["status"] = z["status"]
+        if "distance_m" in z:
+            item["distance_m"] = z["distance_m"]
+        out.append(item)
+    return out
+
+
+def _count_live_non_stale_objects(daemon: Any) -> int:
+    """统计当前实时记忆中未过期物体的总数，用于精确标记 query_world 是否发生截断。"""
+    memory = getattr(daemon, "memory", None)
+    graph = getattr(memory, "graph", None) if memory is not None else None
+    objects = getattr(graph, "objects", None) if graph is not None else None
+    meta_map = getattr(memory, "_object_meta", None) if memory is not None else None
+    if not isinstance(objects, dict):
+        return 0
+    total = 0
+    for oid in objects:
+        meta = meta_map.get(oid) if isinstance(meta_map, dict) else None
+        if meta is not None and bool(getattr(meta, "stale", False)):
+            continue
+        total += 1
+    return total
+
+
 def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """查询 L0-L3 空间记忆，并按需附加全局平面图或局部深度图。"""
+    """查询 L0-L3 空间记忆，返回精炼 Top-K 结构化对象摘要与防静默截断提示。"""
     daemon = ctx.daemon
     has_as_of = "as_of_ns" in call.arguments
     has_rev = "pose_revision" in call.arguments
@@ -117,6 +371,15 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     q = str(call.arguments.get("query") or target_label or "").strip()
     include_fp = bool(call.arguments.get("include_floorplan", False))
     include_local = bool(call.arguments.get("include_local_map", False))
+    raw_top_k = call.arguments.get("top_k", 5)
+    try:
+        top_k_obj = (
+            max(1, min(10, int(raw_top_k)))
+            if raw_top_k is not None and not isinstance(raw_top_k, bool)
+            else 5
+        )
+    except (TypeError, ValueError):
+        top_k_obj = 5
     # 显式因果前缀回放严禁读取当前实时机器人位姿、文本编码器与实时地图渲染/摘要，防止未来姿态或文本权重泄漏
     robot_mem = None if is_explicit_prefix else daemon.agent_pose()[0]
     q_emb = (
@@ -137,7 +400,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                 q,
                 robot_xyz=robot_mem,
                 query_embedding=q_emb,
-                top_k_objects=5,
+                top_k_objects=top_k_obj,
                 top_k_keyframes=3,
                 max_l3_images=2,
                 **prefix_kwargs,
@@ -156,7 +419,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             q,
             robot_xyz=robot_mem,
             query_embedding=q_emb,
-            top_k_objects=5,
+            top_k_objects=top_k_obj,
             top_k_keyframes=3,
             max_l3_images=2,
         )
@@ -177,10 +440,12 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             c2f["top_keyframes"],
             max_kfs=2,
         )
-    safe_objs = [
-        {k: v for k, v in o.items() if k in _VLM_OBJECT_WHITELIST}
-        for o in c2f["top_objects"]
-    ]
+    safe_objs = []
+    for o in c2f["top_objects"]:
+        row = {k: v for k, v in o.items() if k in _VLM_OBJECT_WHITELIST}
+        if not is_explicit_prefix and isinstance(row.get("description"), str) and len(row["description"]) > 80:
+            row["description"] = row["description"][:80] + "..."
+        safe_objs.append(row)
     safe_kfs = [
         {k: v for k, v in kf.items() if k in _VLM_KEYFRAME_WHITELIST}
         for kf in c2f["top_keyframes"]
@@ -207,32 +472,121 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             resolved = ctx.resolve_contained_path(rp)
             if resolved is not None:
                 imgs.append(ImageAttachment(resolved, f"recalled L3 frame ({resolved.stem})"))
+
+    if is_explicit_prefix:
+        enriched_cands: list[dict[str, Any]] = []
+        compact_matched_regions: list[dict[str, Any]] = []
+        compact_global_regions: list[dict[str, Any]] = []
+        zone_cov = c2f["zone_coverage"]
+        regions_truncated = False
+        rank_by_oid: dict[str, str] = {}
+        total_objects = max(len(safe_objs), int(c2f.get("total_objects", len(safe_objs))))
+    else:
+        # 先不登记绑定，待整包受预算裁剪定稿后再仅对最终交付给模型的候选登记槽位绑定
+        enriched_cands = enrich_candidates_for_tool(
+            daemon,
+            daemon.current_candidates(target_label),
+            robot_xyz=robot_mem,
+            record_bindings=False,
+        )
+        rank_by_oid = {
+            str(c.get("object_id")): str(c.get("candidate_rank") or c.get("id"))
+            for c in enriched_cands
+            if isinstance(c, dict) and c.get("object_id")
+        }
+        raw_matched = daemon.region_memory.search_regions(q, top_k=2)
+        raw_global = daemon.region_memory.region_summaries(robot_mem)
+        compact_matched_regions = [_compact_region_entry(r, include_summary=True) for r in raw_matched[:2]]
+        compact_global_regions = [_compact_region_entry(r, max_objects=3, include_summary=False) for r in raw_global[:4]]
+        regions_truncated = len(raw_global) > len(compact_global_regions)
+        zone_cov = (
+            _compact_zone_coverage(raw_global, max_zones=6)
+            if raw_global
+            else _compact_zone_coverage(c2f["zone_coverage"], max_zones=6)
+        )
+        live_total = _count_live_non_stale_objects(daemon)
+        total_objects = max(len(safe_objs), int(c2f.get("total_objects", live_total)))
+
+    # 精炼结构化 Top-K 摘要：包含稳定主键 object_id、展示槽位 candidate_rank、拆分距离与验证态
+    objects_summary: list[dict[str, Any]] = []
+    for o in safe_objs:
+        oid = str(o.get("object_id") or "").strip()
+        if is_explicit_prefix:
+            dists = {
+                "anchor_distance_m": o.get("distance_m"),
+                "candidate_surface_distance_m": None,
+            }
+            ver_state = "historical_prefix"
+        else:
+            dists = compute_object_distances(
+                daemon,
+                oid,
+                robot_mem,
+                fallback_dist_m=o.get("distance_m"),
+            )
+            ver_state = get_object_verification_state(daemon, oid)
+        objects_summary.append(
+            {
+                "object_id": oid,
+                "candidate_rank": rank_by_oid.get(oid),
+                "label": o.get("label"),
+                "score": o.get("coarse_score"),
+                "dist": o.get("distance_m"),
+                "anchor_distance_m": dists["anchor_distance_m"],
+                "candidate_surface_distance_m": dists["candidate_surface_distance_m"],
+                "verification_state": ver_state,
+            }
+        )
+
+    echo_q = (q[:256] + "...") if len(q) > 256 else q
+    query_truncated = len(q) > 256
+    returned_objects = len(safe_objs)
+    truncated = bool(total_objects > returned_objects or regions_truncated or query_truncated)
+    truncation_warning = (
+        f"{_QUERY_TRUNCATION_WARNING} (returned_objects={returned_objects}/{total_objects})"
+        if truncated
+        else ""
+    )
+
     payload: dict[str, object] = {
-        "query": q,
+        "query": echo_q,
         "map_revision": c2f["map_revision"],
         "map_digest": (
             _build_prefix_map_digest(c2f)
             if is_explicit_prefix
             else build_compact_map_digest(daemon, target_label)
         ),
+        "id_contract_note": ID_CONTRACT_NOTE,
         "top1_prob": c2f["top1_prob"],
         "confidence_margin": c2f["confidence_margin"],
         "needs_l3_verification": c2f["needs_l3_verification"],
+        "total_objects": total_objects,
+        "returned_objects": returned_objects,
+        "truncated": truncated,
+        "truncation_warning": truncation_warning,
+        "objects_summary": objects_summary,
         "top_objects": safe_objs,
         "top_keyframes": safe_kfs,
         "deferred_vision_hits": def_hits,
-        "matched_regions": [] if is_explicit_prefix else daemon.region_memory.search_regions(q, top_k=4),
-        "global_regions": [] if is_explicit_prefix else daemon.region_memory.region_summaries(robot_mem),
-        "zone_coverage": (
-            c2f["zone_coverage"]
-            if is_explicit_prefix
-            else (daemon.region_memory.region_summaries(robot_mem) or c2f["zone_coverage"])
-        ),
-        "candidates": [] if is_explicit_prefix else daemon.current_candidates(target_label),
+        "matched_regions": compact_matched_regions,
+        "global_regions": compact_global_regions,
+        "zone_coverage": zone_cov,
+        "candidates": enriched_cands,
     }
     if is_explicit_prefix:
         payload["as_of_ns"] = c2f.get("as_of_ns", as_of_ns)
         payload["pose_revision"] = c2f.get("pose_revision", pose_revision)
+    # 对实时与历史前缀统一执行受预算序列化保底裁剪，绝不触发全局 6KB 盲截断
+    _trim_query_world_payload_to_budget(
+        payload,
+        total_objects=total_objects,
+        max_budget=5600,
+    )
+    # 仅在最终交付给模型的 candidates / objects_summary 存在可见项且非历史前缀时登记槽位绑定
+    if not is_explicit_prefix:
+        visible_rows = extract_visible_rank_bindings_from_tool_result(payload)
+        if visible_rows:
+            record_emitted_rank_bindings(daemon, visible_rows)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -311,40 +665,170 @@ def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """确认或否定记忆物体，或标注当前所处的功能区（Zone）。"""
+    """更新记忆物体认知信念（显式 status、优先持久 object_id、不覆写传感器验证态），或标注当前功能区。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
-    oid = str(call.arguments.get("object_id", "")).strip()
-    status = str(call.arguments.get("status", "refuted")).strip().lower()
+    raw_oid = str(call.arguments.get("object_id", "")).strip()
+    raw_tid = str(call.arguments.get("target_id", "")).strip()
+    raw_status = call.arguments.get("status")
     new_lbl = str(call.arguments.get("new_label", "")).strip()
     note = str(call.arguments.get("note", "")).strip()
     zone_type = str(call.arguments.get("zone_type", "")).strip()
     if zone_type and ctx.record_zone_annotation_fn is not None:
         ctx.record_zone_annotation_fn(zone_type, note)
-    if not oid and zone_type:
+    if not raw_oid and not raw_tid and zone_type:
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
-            payload={"updated_zone_type": zone_type, "map_revision": daemon.memory.map_revision},
+            payload={
+                "ok": True,
+                "updated_zone_type": zone_type,
+                "verification_source": "agent_belief",
+                "map_revision": daemon.memory.map_revision,
+            },
         )
+
+    # 强制显式传入 status，取消静默默认 "refuted"，并统一外部词表 tentative/candidate/refuted
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "ok": False,
+                "error": "missing_or_invalid_status",
+                "allowed_statuses": ["tentative", "candidate", "refuted"],
+                "hint": "Explicitly pass status in ['tentative', 'candidate', 'refuted'].",
+            },
+            is_error=True,
+        )
+    req_status = raw_status.strip().lower()
+    # 严格与 builder.py schema 词表 ["tentative", "candidate", "refuted"] 100% 对齐，彻底拒绝外部传入 confirmed
+    if req_status not in ("tentative", "candidate", "refuted"):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "ok": False,
+                "error": "invalid_belief_status",
+                "received_status": req_status,
+                "allowed_statuses": ["tentative", "candidate", "refuted"],
+                "hint": (
+                    "Only 'tentative', 'candidate', or 'refuted' are allowed in update_belief; "
+                    "'confirmed' is disabled to prevent agent self-confirmation."
+                ),
+            },
+            is_error=True,
+        )
+    store_status = "tentative" if req_status == "candidate" else req_status
+
+    cands = daemon.current_candidates(target_label)
+    ref_info = resolve_target_reference(
+        daemon,
+        object_id=(raw_oid or None),
+        target_id=(raw_tid or None),
+        target_label=target_label,
+        candidates=cands,
+        approach_norm=ctx.approach_norm,
+    )
+    resolved_oid = ref_info["resolved_object_id"] or raw_oid or raw_tid
+
+    # 若动态槽位 M* 发生重排或坐标漂移超阈值，先中止写入并返回最新绑定，杜绝误改新对象 B
+    if ref_info["id_reassigned_warning"]:
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "ok": False,
+                "updated": False,
+                "status": "rejected_id_reassigned_or_drifted",
+                "reason": "slot_reassigned_or_drifted",
+                "requested_status": req_status,
+                "resolved_object_id": resolved_oid,
+                "resolved_goal_xyz": ref_info["resolved_goal_xyz"],
+                "candidate_rank": ref_info["candidate_rank"],
+                "id_reassigned_warning": True,
+                "reassigned_from_object_id": ref_info.get("reassigned_from_object_id"),
+                "coordinate_drift_m": ref_info["coordinate_drift_m"],
+                "id_warning": ref_info.get("warning"),
+                "verification_source": "agent_belief",
+                "hint": (
+                    "Belief update aborted because the referenced slot/object changed or drifted. "
+                    "Inspect the refreshed candidates and retry with the explicit persistent object_id."
+                ),
+                "candidates": enrich_candidates_for_tool(daemon, cands),
+            },
+            is_error=False,
+        )
+
+    ver_state_before = get_object_verification_state(daemon, resolved_oid)
+
+    # 禁止对从未经过传感器观测验证（unverified）的候选随意 refute，避免静默污染记忆
+    known_in_graph = resolved_oid in getattr(getattr(daemon.memory, "graph", None), "objects", {})
+    if store_status == "refuted" and (resolved_oid.startswith("kf:") or (known_in_graph and ver_state_before == "unverified")):
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "ok": False,
+                "updated": False,
+                "status": "refute_blocked_unverified",
+                "reason": "cannot_refute_unverified_candidate",
+                "requested_status": req_status,
+                "resolved_object_id": resolved_oid,
+                "resolved_goal_xyz": ref_info["resolved_goal_xyz"],
+                "candidate_rank": ref_info["candidate_rank"],
+                "id_reassigned_warning": False,
+                "coordinate_drift_m": ref_info["coordinate_drift_m"],
+                "verification_state": "unverified",
+                "verification_source": "agent_belief",
+                "hint": (
+                    "Cannot refute an unverified candidate (verification_state='unverified'). "
+                    "Move closer and observe/inspect it with sensors before refuting."
+                ),
+                "candidates": enrich_candidates_for_tool(daemon, cands),
+            },
+            is_error=False,
+        )
+
+    # 直接在 store 原子写入口更新信念字段（不回写快照字典，杜绝覆盖并发新帧传感器验证态）
     try:
         res = daemon.memory.update_object_belief(
-            oid, status=status, new_label=(new_lbl or None), note=note
+            resolved_oid, status=store_status, new_label=(new_lbl or None), note=note
         )
     except ValueError as exc:
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
-            payload={"error": str(exc)},
+            payload={"ok": False, "error": str(exc)},
             is_error=True,
         )
+
     if hasattr(daemon, "sync_object_belief_to_causal_ledger"):
         daemon.sync_object_belief_to_causal_ledger(
-            oid, status=status, new_label=(new_lbl or None), note=note
+            resolved_oid, status=store_status, new_label=(new_lbl or None), note=note
         )
-    if status == "refuted":
+    if store_status == "refuted":
         daemon.total_refutations += 1
-    res["candidates"] = daemon.current_candidates(target_label)
+
+    ver_state_after = get_object_verification_state(daemon, resolved_oid)
+    res.update(
+        {
+            "ok": True,
+            "updated": True,
+            "requested_status": req_status,
+            "agent_belief_status": req_status,
+            "verification_source": "agent_belief",
+            "sensor_verification_preserved": True,
+            "current_frame_sensor_verified": ver_state_after == "current_frame_verified",
+            "verification_state": ver_state_after,
+            "resolved_object_id": resolved_oid,
+            "resolved_goal_xyz": ref_info["resolved_goal_xyz"],
+            "candidate_rank": ref_info["candidate_rank"],
+            "id_reassigned_warning": False,
+            "coordinate_drift_m": ref_info["coordinate_drift_m"],
+            "candidates": enrich_candidates_for_tool(daemon, daemon.current_candidates(target_label)),
+        }
+    )
     return ToolResult(call_id=call.call_id, name=call.name, payload=res)
 
 
@@ -586,6 +1070,15 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             extent_xyz=ext_xyz,
             confidence=0.8,
         )
+    surf_d = round(math.hypot(lx_live, ly_live), 2)
+    anchor_d = round(
+        math.sqrt(
+            float(local_for_kf[0]) ** 2
+            + float(local_for_kf[1]) ** 2
+            + float(local_for_kf[2]) ** 2
+        ),
+        2,
+    )
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -593,7 +1086,9 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             "grounded": True,
             "object_id": node.object_id,
             "label": node.label,
-            "surface_dist_m": round(math.hypot(lx_live, ly_live), 2),
+            "surface_dist_m": surf_d,
+            "candidate_surface_distance_m": surf_d,
+            "anchor_distance_m": anchor_d,
             "planar_depth_m": d_meas,
             "height_valid": False,
             "keyframe_id": daemon.current_kf_id,
@@ -601,10 +1096,98 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_finish_task(_ctx: _ToolContext, call: ToolCall) -> ToolResult:
-    """兜底完成处理函数；实际的完成门控由 BeforeFinishHook 强制执行。"""
+def handle_finish_task(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+    """兜底完成处理函数：统一校验 object_id/target_object_id/target_id，未知、冲突或漂移一律拒绝。"""
+    daemon = ctx.daemon
+    target_label = ctx.active_target_getter()
+    raw_oid = call.arguments.get("object_id")
+    raw_toid = call.arguments.get("target_object_id")
+    raw_tid = call.arguments.get("target_id")
+    oid_s = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else None
+    toid_s = raw_toid.strip() if isinstance(raw_toid, str) and raw_toid.strip() else None
+    tid_s = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+    has_ref = bool(oid_s or toid_s or tid_s)
+
+    payload: dict[str, Any] = {
+        "allowed": True,
+        "reason": "default_finish",
+        **call.arguments,
+        "resolved_object_id": None,
+        "resolved_goal_xyz": None,
+        "candidate_rank": None,
+        "id_reassigned_warning": False,
+        "coordinate_drift_m": None,
+    }
+    if has_ref and daemon is not None:
+        cands = (
+            daemon.current_candidates(target_label)
+            if hasattr(daemon, "current_candidates")
+            else []
+        )
+        # 逐一解析三个兼容参数，检测显式引用冲突
+        resolved_refs: list[tuple[str, dict[str, Any]]] = []
+        for field_name, kw in (
+            ("object_id", {"object_id": oid_s}),
+            ("target_object_id", {"object_id": toid_s}),
+            ("target_id", {"target_id": tid_s}),
+        ):
+            val = next(iter(kw.values()))
+            if val is None:
+                continue
+            info = resolve_target_reference(
+                daemon,
+                target_label=target_label,
+                candidates=cands,
+                approach_norm=ctx.approach_norm,
+                **kw,
+            )
+            resolved_refs.append((field_name, info))
+
+        distinct_oids = {
+            str(info["resolved_object_id"])
+            for _, info in resolved_refs
+            if info.get("found") and info.get("resolved_object_id")
+        }
+        # 显式引用必须解析出真实持久 object_id，拒绝把无 object_id 的 F1/S1 前沿楼梯或 kf:* 放行
+        any_unresolved = any(
+            (not info.get("found"))
+            or (not info.get("resolved_object_id"))
+            or str(info.get("resolved_object_id") or "").startswith("kf:")
+            for _, info in resolved_refs
+        )
+        primary_info = resolved_refs[0][1]
+        payload["resolved_object_id"] = primary_info["resolved_object_id"]
+        payload["resolved_goal_xyz"] = primary_info["resolved_goal_xyz"]
+        payload["candidate_rank"] = primary_info["candidate_rank"]
+        payload["id_reassigned_warning"] = any(
+            bool(info.get("id_reassigned_warning")) for _, info in resolved_refs
+        )
+        drift_vals = [
+            float(info["coordinate_drift_m"])
+            for _, info in resolved_refs
+            if isinstance(info.get("coordinate_drift_m"), (int, float))
+        ]
+        payload["coordinate_drift_m"] = max(drift_vals) if drift_vals else None
+        for _, info in resolved_refs:
+            if info.get("reassigned_from_object_id"):
+                payload["reassigned_from_object_id"] = info["reassigned_from_object_id"]
+            if info.get("warning"):
+                payload["id_warning"] = info["warning"]
+
+        if len(distinct_oids) > 1:
+            payload["allowed"] = False
+            payload["reason"] = "conflicting_target_identifiers"
+            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
+        elif any_unresolved:
+            payload["allowed"] = False
+            payload["reason"] = "unresolved_target_identifier"
+            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
+        elif payload["id_reassigned_warning"]:
+            payload["allowed"] = False
+            payload["reason"] = "target_id_reassigned_or_drifted"
+            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
-        payload={"allowed": True, "reason": "default_finish", **call.arguments},
+        payload=payload,
     )

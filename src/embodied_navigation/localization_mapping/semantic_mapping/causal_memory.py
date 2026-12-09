@@ -42,6 +42,7 @@ VALID_PRIOR_KINDS = frozenset(
 VALID_EXISTENCE_STATUSES = frozenset(
     {"observed", "not_visible", "observed_empty_at_old_pose", "identity_swapped"}
 )
+VALID_BELIEF_STATUSES = frozenset({"confirmed", "tentative", "candidate", "refuted"})
 
 
 def _require_nonempty_str(value: Any, name: str) -> str:
@@ -905,6 +906,67 @@ class InstanceObservationLink:
         )
 
 
+@dataclass(frozen=True)
+class BeliefStateEvent:
+    """记录语义对象信念状态在特定因果时刻的不可变事件。"""
+
+    event_id: str
+    object_id: str
+    status: str
+    event_ns: int
+    seq: int
+    source_revision: int | None = None
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "event_id", _require_nonempty_str(self.event_id, "event_id"))
+        object.__setattr__(self, "object_id", _require_nonempty_str(self.object_id, "object_id"))
+        norm_status = _require_nonempty_str(self.status, "status").lower()
+        if norm_status not in VALID_BELIEF_STATUSES:
+            raise ValueError(f"belief status must be one of {sorted(VALID_BELIEF_STATUSES)}")
+        object.__setattr__(self, "status", norm_status)
+        object.__setattr__(self, "event_ns", _require_nonneg_int(self.event_ns, "event_ns"))
+        object.__setattr__(self, "seq", _require_nonneg_int(self.seq, "seq"))
+        if self.source_revision is not None:
+            object.__setattr__(
+                self, "source_revision", _require_nonneg_int(self.source_revision, "source_revision")
+            )
+        object.__setattr__(self, "note", str(self.note or ""))
+
+    def matches_payload(self, other: "BeliefStateEvent") -> bool:
+        return (
+            self.event_id == other.event_id
+            and self.object_id == other.object_id
+            and self.status == other.status
+            and self.event_ns == other.event_ns
+            and self.source_revision == other.source_revision
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "object_id": self.object_id,
+            "status": self.status,
+            "event_ns": self.event_ns,
+            "seq": self.seq,
+            "source_revision": self.source_revision,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "BeliefStateEvent":
+        src_rev = data.get("source_revision")
+        return cls(
+            event_id=str(data["event_id"]),
+            object_id=str(data["object_id"]),
+            status=str(data["status"]),
+            event_ns=int(data["event_ns"]),
+            seq=int(data.get("seq", 0)),
+            source_revision=(None if src_rev is None else int(src_rev)),
+            note=str(data.get("note", "")),
+        )
+
+
 # ---------------------------------------------------------------------------
 # 因果记忆账本
 # ---------------------------------------------------------------------------
@@ -933,6 +995,10 @@ class CausalMemoryLedger:
         self._appearance_index: dict[str, AppearanceRecord] = {}
         self._instance_links: dict[str, InstanceObservationLink] = {}
         self._deferred_discoveries: dict[str, DeferredScanDiscovery] = {}
+        self._belief_events: dict[str, BeliefStateEvent] = {}
+        self._belief_events_by_object: dict[str, list[BeliefStateEvent]] = {}
+        self._belief_dedup_keys: dict[tuple[str, int, str], str] = {}
+        self._belief_event_seq: int = 0
 
     def __deepcopy__(self, memo: dict[int, Any]) -> CausalMemoryLedger:
         """深拷贝因果账本数据并为其分配独立可重入锁，支持沙箱原子演练。"""
@@ -1218,6 +1284,312 @@ class CausalMemoryLedger:
         self._deferred_discoveries[rec.discovery_id] = rec
         return True
 
+    @_serialized
+    def record_belief_event(
+        self,
+        object_id: str,
+        *,
+        status: str,
+        event_ns: int,
+        event_id: str,
+        source_revision: int | None = None,
+        note: str = "",
+    ) -> bool:
+        """在账本锁保护下按 event_id 与 (object_id, source_revision, status) 原子去重写入信念事件。"""
+        oid = _require_nonempty_str(object_id, "object_id")
+        ev_id = _require_nonempty_str(event_id, "event_id")
+        norm_status = _require_nonempty_str(status, "status").lower()
+        if norm_status not in VALID_BELIEF_STATUSES:
+            raise ValueError(f"belief status must be one of {sorted(VALID_BELIEF_STATUSES)}")
+        ts_ns = _require_nonneg_int(event_ns, "event_ns")
+        src_rev = None if source_revision is None else _require_nonneg_int(source_revision, "source_revision")
+        clean_note = str(note or "")
+
+        existing = self._belief_events.get(ev_id)
+        if existing is not None:
+            probe = BeliefStateEvent(
+                event_id=ev_id,
+                object_id=oid,
+                status=norm_status,
+                event_ns=ts_ns,
+                seq=existing.seq,
+                source_revision=src_rev,
+                note=clean_note,
+            )
+            if existing.matches_payload(probe):
+                return False
+            raise ValueError(f"conflicting belief event for event_id {ev_id!r}")
+
+        if src_rev is not None:
+            dedup_key = (oid, src_rev, norm_status)
+            if dedup_key in self._belief_dedup_keys:
+                return False
+
+        self._belief_event_seq += 1
+        ev = BeliefStateEvent(
+            event_id=ev_id,
+            object_id=oid,
+            status=norm_status,
+            event_ns=ts_ns,
+            seq=self._belief_event_seq,
+            source_revision=src_rev,
+            note=clean_note,
+        )
+        self._belief_events[ev_id] = ev
+        bucket = self._belief_events_by_object.setdefault(oid, [])
+        bucket.append(ev)
+        # 始终按原始事件时间戳与序号排序，允许晚到的历史事件归入正确因果位置且不覆写后续状态
+        bucket.sort(key=lambda item: (item.event_ns, item.seq, item.event_id))
+        if src_rev is not None:
+            self._belief_dedup_keys[(oid, src_rev, norm_status)] = ev_id
+        return True
+
+    @_serialized
+    def resolve_existing_belief_event(
+        self,
+        object_id: str,
+        *,
+        status: str,
+        event_id: str,
+        source_revision: int | None = None,
+        event_ns: int | None = None,
+    ) -> BeliefStateEvent | None:
+        """在账本锁内查找是否已存在同 event_id 或同 (object_id, source_revision, status) 的原始信念事件。"""
+        oid = _require_nonempty_str(object_id, "object_id")
+        ev_id = _require_nonempty_str(event_id, "event_id")
+        norm_status = _require_nonempty_str(status, "status").lower()
+        if norm_status not in VALID_BELIEF_STATUSES:
+            raise ValueError(f"belief status must be one of {sorted(VALID_BELIEF_STATUSES)}")
+        src_rev = None if source_revision is None else _require_nonneg_int(source_revision, "source_revision")
+        ts_ns = None if event_ns is None else _require_nonneg_int(event_ns, "event_ns")
+
+        existing = self._belief_events.get(ev_id)
+        if existing is not None:
+            if ts_ns is not None:
+                probe = BeliefStateEvent(
+                    event_id=ev_id,
+                    object_id=oid,
+                    status=norm_status,
+                    event_ns=ts_ns,
+                    seq=existing.seq,
+                    source_revision=src_rev,
+                    note="",
+                )
+                if not existing.matches_payload(probe):
+                    raise ValueError(f"conflicting belief event for event_id {ev_id!r}")
+            elif (
+                existing.object_id != oid
+                or existing.status != norm_status
+                or existing.source_revision != src_rev
+            ):
+                raise ValueError(f"conflicting belief event for event_id {ev_id!r}")
+            return existing
+
+        if src_rev is not None:
+            orig_id = self._belief_dedup_keys.get((oid, src_rev, norm_status))
+            if orig_id is not None:
+                return self._belief_events.get(orig_id)
+        return None
+
+    @_serialized
+    def commit_belief_transition(
+        self,
+        object_id: str,
+        *,
+        status: str,
+        event_ns: int,
+        event_id: str,
+        source_revision: int | None = None,
+        note: str = "",
+        links: Sequence[InstanceObservationLink] = (),
+    ) -> bool:
+        """在账本锁内原子提交信念事件与对应实例关联边（边与事件纳入同一回滚事务；逻辑重复仅自愈原始边）。"""
+        oid = _require_nonempty_str(object_id, "object_id")
+        ev_id = _require_nonempty_str(event_id, "event_id")
+        norm_status = _require_nonempty_str(status, "status").lower()
+        if norm_status not in VALID_BELIEF_STATUSES:
+            raise ValueError(f"belief status must be one of {sorted(VALID_BELIEF_STATUSES)}")
+        ts_ns = _require_nonneg_int(event_ns, "event_ns")
+        src_rev = None if source_revision is None else _require_nonneg_int(source_revision, "source_revision")
+        clean_note = str(note or "")
+
+        # 1) 写前在锁内解析是否已有原始事件（区分全新事件与已存在事件的精确/逻辑重放）
+        existing_ev = self.resolve_existing_belief_event(
+            oid,
+            status=norm_status,
+            event_id=ev_id,
+            source_revision=src_rev,
+            event_ns=ts_ns,
+        )
+        event_already_recorded = existing_ev is not None
+
+        # 筛选本次允许提交的边：对所有已存在事件（含精确 event_id 与逻辑重复键）统一严格限定，
+        # 只允许补全原始事件精确的 :close / :open 边，且严格锚定原始历史前缀（<= existing_ev.event_ns）的观测、版本与时点，
+        # 绝不用待补边引用的未来观测抬高时间上限，也绝不接受版本 2 / T3 观测的关闭边
+        eff_links: list[InstanceObservationLink] = []
+        for link in links:
+            if link.instance_id != oid:
+                raise ValueError(
+                    f"instance link {link.link_id!r} targets {link.instance_id!r}, expected {oid!r}"
+                )
+            if existing_ev is not None:
+                allowed_close_id = f"link_belief:{existing_ev.event_id}:close"
+                allowed_open_id = f"link_belief:{existing_ev.event_id}:open"
+                if link.link_id not in (allowed_close_id, allowed_open_id):
+                    continue
+                if link.link_id in self._instance_links:
+                    continue
+                obs_rec = self._observations.get(link.observation_id)
+                if obs_rec is None or int(obs_rec.timestamp_ns) > existing_ev.event_ns:
+                    continue
+                hist_links = [
+                    cur
+                    for cur in self._instance_links.values()
+                    if cur.instance_id == oid
+                    and cur.link_id not in (allowed_close_id, allowed_open_id)
+                    and cur.learned_ns <= existing_ev.event_ns
+                ]
+                if not hist_links:
+                    continue
+                orig_latest = max(
+                    hist_links,
+                    key=lambda lnk: (lnk.instance_version, lnk.learned_ns, lnk.link_id),
+                )
+                if link.link_id == allowed_close_id:
+                    if existing_ev.status != "refuted" or link.existence_status != "identity_swapped":
+                        continue
+                    if link.observation_id != orig_latest.observation_id:
+                        continue
+                    if link.instance_version != orig_latest.instance_version:
+                        continue
+                    if link.learned_ns != existing_ev.event_ns:
+                        continue
+                    already_has_close = any(
+                        cur.instance_id == oid
+                        and cur.existence_status == "identity_swapped"
+                        and cur.instance_version == orig_latest.instance_version
+                        and cur.learned_ns == existing_ev.event_ns
+                        for cur in self._instance_links.values()
+                    )
+                    if already_has_close:
+                        continue
+                else:
+                    if link.existence_status != "observed":
+                        continue
+                    if link.observation_id != orig_latest.observation_id:
+                        continue
+                    if link.instance_version > orig_latest.instance_version + 1:
+                        continue
+                    max_open_ns = (
+                        existing_ev.event_ns + 1
+                        if existing_ev.status == "refuted"
+                        else existing_ev.event_ns
+                    )
+                    if link.learned_ns > max_open_ns:
+                        continue
+                    already_has_open = any(
+                        cur.instance_id == oid
+                        and cur.existence_status == "observed"
+                        and cur.instance_version == link.instance_version
+                        and cur.learned_ns == link.learned_ns
+                        for cur in self._instance_links.values()
+                    )
+                    if already_has_open:
+                        continue
+            eff_links.append(link)
+
+        # 2) 保存边表、信念事件表、对象桶、去重索引与序号的事务前快照，确保写边与写事件统一原子回滚
+        existing_link_ids_before = set(self._instance_links.keys())
+        prev_belief_seq = self._belief_event_seq
+        prev_event_present = ev_id in self._belief_events
+        prev_bucket = list(self._belief_events_by_object.get(oid, ()))
+        dedup_key = (oid, src_rev, norm_status) if src_rev is not None else None
+        had_dedup = (dedup_key in self._belief_dedup_keys) if dedup_key is not None else False
+        prev_dedup_val = self._belief_dedup_keys.get(dedup_key) if dedup_key is not None else None
+
+        any_link_added = False
+        recorded_event = False
+        try:
+            for link in eff_links:
+                if self.attach_instance_observation(link):
+                    any_link_added = True
+            if not event_already_recorded:
+                recorded_event = self.record_belief_event(
+                    oid,
+                    status=norm_status,
+                    event_ns=ts_ns,
+                    event_id=ev_id,
+                    source_revision=src_rev,
+                    note=clean_note,
+                )
+        except Exception:
+            # 边写入或事件写入任一步抛错时，统一回滚本次新增的全部边与全部事件索引状态（零孤立边/零孤立事件）
+            for lid in list(self._instance_links.keys()):
+                if lid not in existing_link_ids_before:
+                    self._instance_links.pop(lid, None)
+            if not prev_event_present:
+                self._belief_events.pop(ev_id, None)
+            if prev_bucket:
+                self._belief_events_by_object[oid] = prev_bucket
+            else:
+                self._belief_events_by_object.pop(oid, None)
+            if dedup_key is not None:
+                if had_dedup and prev_dedup_val is not None:
+                    self._belief_dedup_keys[dedup_key] = prev_dedup_val
+                else:
+                    self._belief_dedup_keys.pop(dedup_key, None)
+            self._belief_event_seq = prev_belief_seq
+            raise
+
+        return bool(recorded_event or any_link_added)
+
+    @_serialized
+    def _restore_belief_event(self, ev: BeliefStateEvent) -> None:
+        """反序列化恢复单条信念事件并保留原始序号，确保往返序列化完全等价。"""
+        if ev.event_id in self._belief_events:
+            return
+        self._belief_events[ev.event_id] = ev
+        bucket = self._belief_events_by_object.setdefault(ev.object_id, [])
+        bucket.append(ev)
+        bucket.sort(key=lambda item: (item.event_ns, item.seq, item.event_id))
+        if ev.source_revision is not None:
+            self._belief_dedup_keys[(ev.object_id, ev.source_revision, ev.status)] = ev.event_id
+        if ev.seq > self._belief_event_seq:
+            self._belief_event_seq = ev.seq
+
+    @_serialized
+    def belief_status_as_of(self, object_id: str, as_of_ns: int | None = None) -> str | None:
+        """按因果时间上限回放对象信念状态（按 (event_ns, seq) 严格排序，零未来状态泄漏）。"""
+        oid = _require_nonempty_str(object_id, "object_id")
+        cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
+        candidates: list[tuple[int, int, int, str]] = []
+        for ev in self._belief_events_by_object.get(oid, ()):
+            if cutoff is None or ev.event_ns <= cutoff:
+                candidates.append((ev.event_ns, 1, ev.seq, ev.status))
+        for lnk in self._instance_links.values():
+            if lnk.instance_id != oid:
+                continue
+            if lnk.existence_status == "identity_swapped" and (
+                cutoff is None or lnk.learned_ns <= cutoff
+            ):
+                candidates.append((lnk.learned_ns, 0, 0, "refuted"))
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: (item[0], item[1], item[2]))[3]
+
+    @_serialized
+    def belief_events_for_object(
+        self, object_id: str, *, as_of_ns: int | None = None
+    ) -> list[dict[str, Any]]:
+        """返回指定对象在因果前缀内按 (event_ns, seq) 排序的信念事件快照列表。"""
+        oid = _require_nonempty_str(object_id, "object_id")
+        cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
+        return [
+            ev.to_dict()
+            for ev in self._belief_events_by_object.get(oid, ())
+            if cutoff is None or ev.event_ns <= cutoff
+        ]
+
     # -- 跨层物理不变量与因果前缀查询 --
 
     @staticmethod
@@ -1498,6 +1870,13 @@ class CausalMemoryLedger:
                     key=lambda x: (x.timestamp_ns, x.learned_ns, x.discovery_id),
                 )
             ],
+            "belief_events": [
+                ev.to_dict()
+                for ev in sorted(
+                    self._belief_events.values(),
+                    key=lambda x: (x.event_ns, x.seq, x.event_id),
+                )
+            ],
         }
 
     @classmethod
@@ -1543,6 +1922,8 @@ class CausalMemoryLedger:
             ledger.attach_instance_observation(link)
         for row in data.get("deferred_discoveries", []):
             ledger.record_deferred_discovery(DeferredScanDiscovery.from_dict(row))
+        for row in data.get("belief_events", []):
+            ledger._restore_belief_event(BeliefStateEvent.from_dict(row))
         return ledger
 
     def save(self, path: str | Path) -> Path:

@@ -92,20 +92,33 @@ def build_agent_tools(
             ToolSpec(
                 name="navigate_to",
                 description=(
-                    "Navigate toward a frontier candidate (F1..F*), memory target (M1..M*), "
-                    "staircase portal (S1..S*), or [x,y,z] coordinate along the walkable NavMesh."
+                    "Navigate toward a persistent memory object_id (preferred; M1/M2 ranks re-sort "
+                    "every turn), frontier candidate (F1..F*), staircase portal (S1..S*), legacy "
+                    "memory rank (M1..M*), or 3D [x, y, z] coordinate along the walkable NavMesh."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "description": (
+                                "Preferred persistent object_id (e.g. 'obj_0001') for memory targets; "
+                                "stable across turns unlike volatile M1/M2 ranks."
+                            ),
+                        },
                         "target_id": {
                             "type": "string",
-                            "description": "Candidate ID like 'F1', 'M1', or stair portal 'S1'.",
+                            "description": (
+                                "Persistent object_id (preferred), frontier 'F1', stair portal 'S1', "
+                                "or legacy rank 'M1'."
+                            ),
                         },
                         "xyz": {
                             "type": "array",
                             "items": {"type": "number"},
-                            "description": "Optional [x, y, z] coordinates if not using target_id.",
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Optional 3D [x, y, z] coordinates in meters (2D lists are rejected).",
                         },
                         "reason": {"type": "string"},
                     },
@@ -117,8 +130,9 @@ def build_agent_tools(
             ToolSpec(
                 name="scan_surroundings",
                 description=(
-                    f"Turn in place ({int(round(turn_step_val))}..120 deg) "
-                    "to reveal hidden objects, doorways, or stairs."
+                    f"Turn in place ({int(round(turn_step_val))}..120 deg, quantized to multiples of "
+                    f"{int(round(turn_step_val))} deg) to reveal hidden objects, doorways, or stairs. "
+                    "Use returned executed_angle_deg and yaw_deg for true heading."
                 ),
                 parameters={
                     "type": "object",
@@ -135,12 +149,28 @@ def build_agent_tools(
         (
             ToolSpec(
                 name="maneuver",
-                description="Take 1..16 atomic steps forward or turn to align in doorways, corners, or staircases.",
+                description=(
+                    "Take 1..16 positive atomic steps: 'forward' translates forward (negative/zero "
+                    "steps are rejected; no reverse); 'turn_left'/'turn_right' (and aliases "
+                    "'left'/'right') TURN IN PLACE (rotation only, NOT lateral strafe)."
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "motion": {"type": "string", "enum": ["forward", "left", "right"]},
-                        "steps": {"type": "integer", "minimum": 1, "maximum": 16},
+                        "motion": {
+                            "type": "string",
+                            "enum": ["forward", "turn_left", "turn_right", "left", "right"],
+                            "description": (
+                                "forward = translate forward (positive steps only); "
+                                "turn_left/left and turn_right/right = turn_in_place (NOT lateral strafe)."
+                            ),
+                        },
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 16,
+                            "description": "Strict JSON integer in [1, 16] (<=0, >16, strings, and booleans are rejected).",
+                        },
                         "reason": {"type": "string"},
                     },
                     "required": ["motion", "steps"],
@@ -176,13 +206,15 @@ def build_agent_tools(
                 name="query_world",
                 description=(
                     "Query the L0-L3 spatial memory (SigLIP + text + negative zone coverage) for "
-                    "remembered objects/rooms/L3 frames, and optionally attach the global floorplan "
-                    "or ego-centric 2D local depth map."
+                    "compact Top-K remembered objects (with persistent object_id and verification_state), "
+                    "rooms/L3 frames, and optionally attach the global floorplan or ego-centric 2D local depth map. "
+                    "If truncated=true, retry with specific keywords rather than assuming absence."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
                         "include_floorplan": {"type": "boolean", "default": False},
                         "include_local_map": {"type": "boolean", "default": False},
                         "as_of_ns": {"type": "integer", "minimum": 0},
@@ -217,14 +249,28 @@ def build_agent_tools(
             ToolSpec(
                 name="update_belief",
                 description=(
-                    "Confirm or refute a memory object (removing false M* candidates) or label the "
-                    "current functional Zone."
+                    "Update agent belief ('tentative', 'candidate', or 'refuted') on a memory object "
+                    "by persistent object_id (preferred; legacy M1/M2 rejected if reassigned) or label "
+                    "the current functional Zone. Explicit status is required; records "
+                    "verification_source='agent_belief' without overwriting sensor verification; "
+                    "unverified candidates cannot be refuted or self-confirmed."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "object_id": {"type": "string"},
-                        "status": {"type": "string", "enum": ["confirmed", "refuted", "tentative"]},
+                        "object_id": {
+                            "type": "string",
+                            "description": "Preferred persistent object_id (e.g. 'obj_0001'); legacy M1/M2 accepted when unchanged.",
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "Optional alias for persistent object_id or legacy candidate rank.",
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["tentative", "candidate", "refuted"],
+                            "description": "Required explicit belief status ('candidate' maps to 'tentative'; 'refuted' requires prior sensor verification).",
+                        },
                         "new_label": {"type": "string"},
                         "note": {"type": "string"},
                         "zone_type": {"type": "string"},
@@ -245,6 +291,21 @@ def build_agent_tools(
                             "type": "string",
                             "enum": ["arrived", "map_report", "eqa_answer"],
                             "default": "arrived",
+                        },
+                        "object_id": {
+                            "type": "string",
+                            "description": (
+                                "Preferred persistent object_id of the reached target object "
+                                "(stable across turns; preferred over volatile M1/M2)."
+                            ),
+                        },
+                        "target_object_id": {
+                            "type": "string",
+                            "description": "Optional alias for persistent object_id of the reached target.",
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "Optional legacy candidate rank (e.g. 'M1') or persistent object_id.",
                         },
                         "target_label": {"type": "string"},
                         "summary": {"type": "string"},
@@ -379,4 +440,7 @@ def build_agent_tools(
                 partial(handle_observe_landmark, ctx),
             )
         )
+    # 在每个已注册处理器上挂载 daemon 引用，供 runtime 批级展示槽快照自动发现与冻结/提交
+    for _spec, handler in tools_list:
+        setattr(handler, "_rank_snapshot_daemon", daemon)
     return tools_list

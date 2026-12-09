@@ -298,6 +298,30 @@ def build_academic_protocol(
     }
 
 
+def _is_transport_error_termination(termination_reason: str) -> bool:
+    """判断子任务终止原因是否属于非策略性传输/网关/请求层错误（在线与离线统一口径）。"""
+    term = str(termination_reason or "").strip().lower()
+    if not term:
+        return False
+    if (
+        term.startswith("transport_error")
+        or term.startswith("repeated_transport_errors")
+        or term == "total_transport_error_budget_exhausted"
+    ):
+        return True
+    if re.search(r"http_5\d\d", term) or "http_429" in term or "http_400" in term or "http_413" in term:
+        return True
+    return any(
+        tok in term
+        for tok in (
+            "truncated_sse_stream",
+            "corrupted_sse_stream",
+            "sse_upstream_error",
+            "request_deadline_exceeded",
+        )
+    )
+
+
 def _classify_failure_bucket(
     *,
     valid_gt: bool,
@@ -334,7 +358,7 @@ def _classify_failure_bucket(
             "payload_too_large",
             "transport_error",
         )
-    ):
+    ) or _is_transport_error_termination(term):
         return "crashed"
     if term == "environment_budget_exhausted":
         return "budget_exhausted"
@@ -423,6 +447,15 @@ def evaluate_subtask_parity(
     )
 
     metrics: dict[str, dict[str, Any]] = {}
+    # 运行中因传输错误（如 SSLZeroReturnError）中断且非场景崩溃/入库违规时，
+    # sr/spl 必须为 0.0（未发有效 STOP），但必须真实保留轨迹历史到达状态 osr。
+    preserve_transport_osr = (
+        valid_gt
+        and bucket == "crashed"
+        and not force_crashed
+        and str(scene_status or "ok").strip().lower() not in ("error", "crashed")
+        and _is_transport_error_termination(term)
+    )
     if valid_gt and bucket not in ("crashed",):
         for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
             if criterion == "viewpoint_geodesic":
@@ -504,6 +537,96 @@ def evaluate_subtask_parity(
                 "sr": 1.0 if success else 0.0,
                 "osr": 1.0 if (traj_reached or success) else 0.0,
                 "spl": float(spl_val),
+                "osr_exact": osr_exact,
+            }
+    elif preserve_transport_osr:
+        for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
+            # 传输错误中断场景下全轨迹 OSR 始终优先全轨迹逐半径回执 reached_by_radius；
+            # 缺全轨迹逐半径回执（稀疏旧回执）时，对所有可信时间点命中取逻辑 OR，
+            # 绝不让首停未命中压过终点或全轨迹正证据。
+            if criterion == "viewpoint_geodesic":
+                if isinstance(reached_map, Mapping) and isinstance(
+                    reached_map.get(col_name), bool
+                ):
+                    traj_reached = bool(reached_map[col_name])
+                    osr_exact = True
+                else:
+                    min_hit = is_official_viewpoint_reached(min_geo, radius_m) if has_min_geo else False
+                    end_hit = is_official_viewpoint_reached(end_geo, radius_m)
+                    # 稀疏旧回执若仅有可信首停标量 first_stop_gt_geo_m，同样纳入全轨迹逻辑 OR
+                    fs_geo_hit = (
+                        is_official_viewpoint_reached(vp_stop_geo, radius_m)
+                        if (has_first_stop_geo and subtask_row.get("first_stop_status") != "unreachable")
+                        else False
+                    )
+                    fs_reached_hit = (
+                        bool(first_stop_reached_map[col_name])
+                        if (
+                            isinstance(first_stop_reached_map, Mapping)
+                            and isinstance(first_stop_reached_map.get(col_name), bool)
+                        )
+                        else False
+                    )
+                    fs_flag_hit = (
+                        bool(first_flags[col_name])
+                        if isinstance(first_flags.get(col_name), bool)
+                        else False
+                    )
+                    end_flag_hit = (
+                        bool(end_flags[col_name])
+                        if isinstance(end_flags.get(col_name), bool)
+                        else False
+                    )
+                    traj_reached = bool(
+                        min_hit or end_hit or fs_geo_hit or fs_reached_hit or fs_flag_hit or end_flag_hit
+                    )
+                    osr_exact = False
+                paired = True
+            else:
+                if isinstance(reached_map, Mapping) and isinstance(
+                    reached_map.get(col_name), bool
+                ):
+                    traj_reached = bool(reached_map[col_name])
+                    osr_exact = True
+                else:
+                    fs_reached_hit = (
+                        bool(first_stop_reached_map[col_name])
+                        if (
+                            isinstance(first_stop_reached_map, Mapping)
+                            and isinstance(first_stop_reached_map.get(col_name), bool)
+                        )
+                        else False
+                    )
+                    fs_flag_hit = (
+                        bool(first_flags[col_name])
+                        if isinstance(first_flags.get(col_name), bool)
+                        else False
+                    )
+                    end_flag_hit = (
+                        bool(end_flags[col_name])
+                        if isinstance(end_flags.get(col_name), bool)
+                        else False
+                    )
+                    explicit_1p8_hit = bool(col_name == "dual_gate_1_8m" and is_explicit_1p8m and recorded_osr)
+                    traj_reached = bool(
+                        fs_reached_hit or fs_flag_hit or end_flag_hit or explicit_1p8_hit
+                    )
+                    osr_exact = False
+                paired = (
+                    isinstance(end_flags.get(col_name), bool)
+                    or isinstance(first_flags.get(col_name), bool)
+                    or osr_exact
+                )
+            osr_val = 1.0 if traj_reached else 0.0
+            osr_hi = osr_val if (osr_exact or traj_reached) else 1.0
+            metrics[col_name] = {
+                "same_instance_exact": paired,
+                "sr_bounds": [0.0, 0.0],
+                "osr_bounds": [osr_val, osr_hi],
+                "spl_exact": True,
+                "sr": 0.0,
+                "osr": osr_val,
+                "spl": 0.0,
                 "osr_exact": osr_exact,
             }
     else:
@@ -681,17 +804,27 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "first_stop_sr": round(sum(float(r.get("first_stop_sr", 0.0)) for r in included) / n, 4) if n else 0.0,
         "columns": {},
     }
+    valid_with_crashed = [
+        r for r in records
+        if r.get("included") or (r.get("valid_gt", True) and r.get("outcome_bucket") == "crashed")
+    ]
     for col_name, _crit, _rad in DEFAULT_PARITY_COLUMNS:
         sr_hits = sum(1 for r in included if r["metrics"][col_name]["sr"] >= 0.5)
         osr_hits = sum(1 for r in included if r["metrics"][col_name]["osr"] >= 0.5)
+        osr_hits_all = sum(1 for r in valid_with_crashed if r["metrics"][col_name]["osr"] >= 0.5)
         spl_sum = sum(float(r["metrics"][col_name]["spl"]) for r in included)
-        osr_exact_all = all(bool(r["metrics"][col_name]["osr_exact"]) for r in included) if n else False
+        osr_exact_ok = all(bool(r["metrics"][col_name]["osr_exact"]) for r in included) if n else False
+        osr_exact_all = (
+            all(bool(r["metrics"][col_name]["osr_exact"]) for r in valid_with_crashed)
+            if n_denom_with_crashed
+            else False
+        )
         ci_lo, ci_hi = wilson_ci(sr_hits, n)
         sr_ok = round(sr_hits / n, 4) if n else 0.0
         osr_ok = round(osr_hits / n, 4) if n else 0.0
         spl_ok = round(spl_sum / n, 4) if n else 0.0
         sr_all = round(sr_hits / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
-        osr_all = round(osr_hits / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
+        osr_all = round(osr_hits_all / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
         spl_all = round(spl_sum / n_denom_with_crashed, 4) if n_denom_with_crashed else 0.0
         out["columns"][col_name] = {
             **({"metric_metadata": {"dual_gate_1_8m": dual_meta}} if col_name == "dual_gate_1_8m" else {}),
@@ -699,6 +832,8 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "sr_completed_ok": sr_ok,
             "sr_including_crashed": sr_all,
             "sr_hits": sr_hits,
+            "sr_hits_completed_ok": sr_hits,
+            "sr_hits_including_crashed": sr_hits,
             "n_included_ok": n,
             "n_valid_gt_with_crashed": n_denom_with_crashed,
             "same_instance_unverified": sum(not r["metrics"][col_name]["same_instance_exact"] for r in included),
@@ -707,11 +842,16 @@ def _aggregate_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 if n else 0.0 for i in range(2)
             ] for metric in ("sr", "osr")},
             "sr_wilson_ci95": [ci_lo, ci_hi],
-            "osr": osr_ok,
+            "osr": osr_all,
             "osr_completed_ok": osr_ok,
             "osr_including_crashed": osr_all,
-            "osr_hits": osr_hits,
+            "osr_hits": osr_hits_all,
+            "osr_hits_scope": "including_crashed",
+            "osr_hits_completed_ok": osr_hits,
+            "osr_hits_including_crashed": osr_hits_all,
             "osr_exact": osr_exact_all,
+            "osr_exact_completed_ok": osr_exact_ok,
+            "osr_exact_including_crashed": osr_exact_all,
             "spl_sum": spl_sum,
             "spl": spl_ok,
             "spl_completed_ok": spl_ok,

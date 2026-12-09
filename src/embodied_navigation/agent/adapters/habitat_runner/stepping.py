@@ -93,7 +93,19 @@ class EpisodeStepper:
         rem_prims = max(0, int(self.active_state["max_prim_budget"]) - int(self.active_state["primitives_used"]))
         max_prims = min(24, rem_prims)
         if max_prims <= 0:
-            return {"status": "failed", "reason": "primitive_budget_exhausted", "traveled_m": 0.0, "primitives": 0}
+            req_xyz = [round(float(v), 3) for v in goal_mem]
+            return {
+                "status": "failed",
+                "reason": "primitive_budget_exhausted",
+                "reached_goal": False,
+                "outcome": "failed",
+                "navigation_outcome": "failed",
+                "waypoint_residual_m": None,
+                "requested_goal_xyz": req_xyz,
+                "snapped_goal_xyz": None,
+                "traveled_m": 0.0,
+                "primitives": 0,
+            }
 
         import habitat_sim
 
@@ -113,7 +125,19 @@ class EpisodeStepper:
 
         snapped = self._on_sim(self.sim, _snap)
         if snapped is None:
-            return {"status": "blocked", "reason": "unreachable_goal", "traveled_m": 0.0, "primitives": 0}
+            req_xyz = [round(float(v), 3) for v in goal_mem]
+            return {
+                "status": "blocked",
+                "reason": "unreachable_goal",
+                "reached_goal": False,
+                "outcome": "blocked",
+                "navigation_outcome": "blocked",
+                "waypoint_residual_m": None,
+                "requested_goal_xyz": req_xyz,
+                "snapped_goal_xyz": None,
+                "traveled_m": 0.0,
+                "primitives": 0,
+            }
         traveled = 0.0
         taken = 0
         arrived = False
@@ -188,26 +212,53 @@ class EpisodeStepper:
         straight_thresh = _STRAIGHT_THRESH_BY_PROFILE.get(self.approach_profile, 0.65)
         if ferr is None and residual_geo <= straight_thresh and abs(float(end_h[1] - snapped[1])) <= 0.35:
             st_str, reason = "completed", "waypoint_reached"
+            reached_goal = True
+            outcome = "waypoint_reached"
         elif taken == 0:
             st_str, reason = "blocked", (ferr or "follower_no_action")
+            reached_goal = False
+            outcome = "blocked"
         elif ferr is not None and traveled < 0.25:
             st_str, reason = "blocked", ferr
+            reached_goal = False
+            outcome = "blocked"
         elif traveled < 0.25 and taken >= 4:
             st_str, reason = "stuck", "no_forward_progress"
+            reached_goal = False
+            outcome = "stuck"
         else:
-            st_str, reason = "completed", "partial_progress"
-        return {
+            # 拆分“部分推进”与“真正到达”，禁止把仍有残余距离的推进包进 status="completed"
+            st_str, reason = "partial_progress", "partial_progress"
+            reached_goal = False
+            outcome = "partial_progress"
+        waypoint_residual_m = (
+            round(float(residual_geo), 3)
+            if math.isfinite(residual_geo)
+            else round(float(straight_rem), 3)
+        )
+        res_payload: dict[str, Any] = {
             "status": st_str,
             "reason": reason,
+            "reached_goal": reached_goal,
+            "outcome": outcome,
+            "navigation_outcome": outcome,
             "traveled_m": traveled,
             "primitives": taken,
             "straight_line_to_goal_m": straight_rem,
             "remaining_geodesic_m": residual_geo if math.isfinite(residual_geo) else None,
+            "waypoint_residual_m": waypoint_residual_m,
             "requested_goal_xyz": list(map(float, goal_mem)),
             "snapped_goal_xyz": list(map(float, hab_to_mem(snapped))),
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],
         }
+        if outcome == "partial_progress":
+            res_payload["warning"] = (
+                f"Waypoint NOT reached yet (partial_progress only; "
+                f"waypoint_residual_m={waypoint_residual_m:.2f}m). "
+                "Continue navigating before assuming arrival or calling finish_task."
+            )
+        return res_payload
 
     def step_prims(self, act_name: str, count: int) -> dict[str, Any]:
         self.daemon.begin_action()
@@ -250,14 +301,33 @@ class EpisodeStepper:
                 self.flush_step_proximity(prog)
             if ct >= 3:
                 self.daemon.ingest_sensor_frame(force_keyframe=False)
-        return {
-            "status": "completed",
+        motion_type = (
+            "turn_in_place"
+            if act_name in ("turn_left", "turn_right")
+            else "translate_forward"
+        )
+        req_count = int(count)
+        is_partial = done < req_count
+        st_str = "partial_progress" if is_partial else "completed"
+        reason = "partial_primitive_execution" if is_partial else "primitives_completed"
+        res_prims: dict[str, Any] = {
+            "status": st_str,
+            "reason": reason,
+            "reached_goal": not is_partial,
+            "outcome": st_str,
             "action": act_name,
+            "motion_type": motion_type,
+            "requested_primitives": req_count,
             "primitives": done,
             "traveled_m": traveled,
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],
         }
+        if is_partial:
+            res_prims["warning"] = (
+                f"Only executed {done}/{req_count} requested primitive steps due to step budget limit."
+            )
+        return res_prims
 
     def step_stairs(self, direction: str, anchor_xy: Sequence[float] | None = None) -> dict[str, Any]:
         self.daemon.begin_action()
@@ -270,6 +340,9 @@ class EpisodeStepper:
             return {
                 "status": "failed",
                 "reason": "primitive_budget_exhausted",
+                "reached_goal": False,
+                "outcome": "failed",
+                "navigation_outcome": "failed",
                 "traveled_m": 0.0,
                 "primitives": 0,
             }
@@ -321,6 +394,9 @@ class EpisodeStepper:
             return {
                 "status": "blocked",
                 "reason": "no_connected_stair_landing",
+                "reached_goal": False,
+                "outcome": "blocked",
+                "navigation_outcome": "blocked",
                 "direction": direction,
                 "traveled_m": 0.0,
                 "primitives": 0,
@@ -389,27 +465,79 @@ class EpisodeStepper:
         finally:
             stair_follower_box[0] = None
 
-        end_mem, _, _ = self.daemon.agent_pose()
+        end_mem, _, end_h = self.daemon.agent_pose()
+        residual_stair_geo = self._on_sim(
+            self.sim, lambda raw: compute_geodesic_dist(raw, end_h, best_landing)
+        )
+        landing_mem = list(map(float, hab_to_mem(best_landing)))
+        finite_stair_geo = (
+            float(residual_stair_geo)
+            if isinstance(residual_stair_geo, (int, float)) and math.isfinite(float(residual_stair_geo))
+            else None
+        )
+        straight_stair_m = math.hypot(
+            landing_mem[0] - float(end_mem[0]),
+            landing_mem[1] - float(end_mem[1]),
+        )
+        # 展示用残差优先有限测地距，无穷时仅展示水平直线距，绝不拿直线距签认平台到达
+        stair_residual_m = round(
+            finite_stair_geo if finite_stair_geo is not None else straight_stair_m,
+            3,
+        )
         dz = float(end_mem[2]) - float(start_mem[2])
         directed_dz = -dz if direction == "down" else dz
-        if directed_dz >= 1.2:
+        landing_dz = abs(float(end_mem[2]) - float(landing_mem[2]))
+        # 平台到达严格要求有限且未舍入的测地距离 <= 0.75m（防止隔墙直线近距或 0.7504m 舍入误判）
+        floor_transition_progressed = bool(directed_dz >= 1.2)
+        reached_landing = bool(
+            ferr is None
+            and floor_transition_progressed
+            and landing_dz <= 0.45
+            and finite_stair_geo is not None
+            and finite_stair_geo <= 0.75
+        )
+        if reached_landing:
             st_str, reason = "completed", "floor_changed"
+            reached_goal = True
+            outcome = "floor_changed"
         elif directed_dz < -0.05:
             st_str, reason = "blocked", "opposite_stair_direction"
-        elif directed_dz >= 0.35 or (taken > 0 and traveled >= 0.5):
-            st_str, reason = "completed", "partial_stair_progress"
+            reached_goal = False
+            outcome = "blocked"
+        elif floor_transition_progressed or directed_dz >= 0.35 or (taken > 0 and traveled >= 0.5):
+            # 楼梯未完全抵达目标平台时拆分为 partial_progress，避免被误读为已到达平台
+            st_str, reason = "partial_progress", "partial_stair_progress"
+            reached_goal = False
+            outcome = "partial_stair_progress"
         else:
             st_str, reason = "blocked", (ferr or "stair_no_progress")
-        return {
+            reached_goal = False
+            outcome = "blocked"
+        stair_payload: dict[str, Any] = {
             "status": st_str,
             "reason": reason,
+            "reached_goal": reached_goal,
+            "floor_transition_progressed": floor_transition_progressed,
+            "outcome": outcome,
+            "navigation_outcome": outcome,
             "direction": direction,
             "dz_m": dz,
             "traveled_m": traveled,
             "primitives": taken,
+            "remaining_geodesic_m": finite_stair_geo,
+            "straight_line_to_goal_m": round(straight_stair_m, 3),
+            "waypoint_residual_m": stair_residual_m,
+            "requested_goal_xyz": landing_mem,
+            "snapped_goal_xyz": landing_mem,
             "atomic_steps_used": self.active_state["primitives_used"],
             "atomic_steps_budget": self.active_state["max_prim_budget"],
         }
+        if outcome == "partial_stair_progress":
+            stair_payload["warning"] = (
+                f"Stair landing NOT reached yet (partial_stair_progress; dz_m={dz:.2f}m, "
+                f"waypoint_residual_m={stair_residual_m:.2f}m). Continue traversing stairs to reach landing."
+            )
+        return stair_payload
 
     def record_zone_note(self, zone_type: str, note: str) -> None:
         robot_mem, _, _ = self.daemon.agent_pose()

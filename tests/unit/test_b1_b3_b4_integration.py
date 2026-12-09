@@ -961,9 +961,9 @@ class TestB1B3B4Integration(unittest.TestCase):
             self.assertEqual(daemon.total_vision_fused, fused_before)
             self.assertEqual(len(daemon.causal_ledger._instance_links), links_before)
 
-            # 3. confirmed + new_label 升级 version 至 3，再检测仍保持可见；observe_landmark 同步进 causal_ledger
+            # 3. tentative + new_label 升级 version 至 3，再检测仍保持可见；observe_landmark 同步进 causal_ledger
             tools["update_belief"](
-                ToolCall("u2", "update_belief", {"object_id": oid, "status": "confirmed", "new_label": "study desk"})
+                ToolCall("u2", "update_belief", {"object_id": oid, "status": "tentative", "new_label": "study desk"})
             )
             self.assertEqual(daemon.memory._object_meta[oid].instance_version, 3)
             study_res = daemon.query_world_memory("study desk", robot_xyz=(0.0, 0.0, 0.0))

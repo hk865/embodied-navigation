@@ -245,6 +245,7 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
                 stop_radius_m=1.2,
                 max_surface_distance_m=0.92,
                 min_forward_clearance_m=0.40,
+                allow_obstacle_surface_bypass=True,
             )
             # 1.22 m > 0.92 m with open walkable floor ahead -> rejected!
             r_far = verifier(ToolCall("f1", "finish_task", {"target_label": "chair"}))

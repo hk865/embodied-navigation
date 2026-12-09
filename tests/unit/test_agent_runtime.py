@@ -895,7 +895,13 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 supports_vision=False,
                 stream=False,
             )
-            cli = OpenCodeToolChatClient(p_cfg, fallback_configs=[fb_cfg], circuit_open_s=60.0)
+            cli = OpenCodeToolChatClient(
+                p_cfg,
+                fallback_configs=[fb_cfg],
+                circuit_open_s=60.0,
+                max_same_route_retries=0,
+                circuit_failure_threshold=1,
+            )
             cloned = cli.clone_for_session()
             self.assertNotEqual(cli.config.session_id, cloned.config.session_id)
 
@@ -1097,7 +1103,13 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 timeout_s=5.0,
                 stream=False,
             )
-            cli = OpenCodeToolChatClient(c1, fallback_configs=[c2, c3], circuit_open_s=0.0)
+            cli = OpenCodeToolChatClient(
+                c1,
+                fallback_configs=[c2, c3],
+                circuit_open_s=0.0,
+                max_same_route_retries=0,
+                circuit_failure_threshold=1,
+            )
             res = cli.complete_turn([{"role": "user", "content": "hi"}], [])
             self.assertTrue(res.fallback)
             self.assertIn("http_400", res.error_reason)
@@ -1187,7 +1199,13 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 timeout_s=5.0,
                 stream=False,
             )
-            base_cli = OpenCodeToolChatClient(c1, fallback_configs=[c2], circuit_open_s=0.06)
+            base_cli = OpenCodeToolChatClient(
+                c1,
+                fallback_configs=[c2],
+                circuit_open_s=0.06,
+                max_same_route_retries=0,
+                circuit_failure_threshold=1,
+            )
             # Trip circuit to open
             r0 = base_cli.complete_turn([{"role": "user", "content": "trip"}], [])
             self.assertEqual(r0.provider_used, "deepseek_official")
