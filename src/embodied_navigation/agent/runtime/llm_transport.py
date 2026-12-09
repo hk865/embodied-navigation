@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import http.client
+import inspect
 import json
 import random
 import re
@@ -192,7 +194,7 @@ _VERIFIED_GATEWAY_PREFIXES: frozenset[str] = frozenset({"opencode", "deepseek", 
 _VERIFIED_SAME_MODEL_ALIAS_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
     (
         "deepseek-v4.1-flash",
-        frozenset({"deepseek-v4.1-flash", "deepseek-flash", "ds4.1-flash"}),
+        frozenset({"deepseek-v4.1-flash", "deepseek-flash", "ds4.1-flash", "ds41-flash"}),
     ),
 )
 
@@ -689,6 +691,7 @@ class OpenCodeToolChatClient:
         *,
         fallback_configs: Sequence[LlmClientConfig] = (),
         circuit_open_s: float = 120.0,
+        concurrency_semaphore: threading.Semaphore | None = None,
         circuit_failure_threshold: int = 3,
         max_same_route_retries: int = 2,
         same_route_backoff_schedule_s: Sequence[float] = _DEFAULT_SAME_ROUTE_BACKOFF_S,
@@ -736,6 +739,7 @@ class OpenCodeToolChatClient:
             jitter_fn if jitter_fn is not None else random.uniform
         )
         self._clock_fn: Callable[[], float] = clock_fn if clock_fn is not None else time.monotonic
+        self._concurrency_semaphore = concurrency_semaphore
         self._circuit = _circuit_state if _circuit_state is not None else _SharedCircuitState()
         self._switch_lock = threading.Lock()
         self._boundary_tls = threading.local()
@@ -842,11 +846,33 @@ class OpenCodeToolChatClient:
             _clone_cfg(self.config, explicit_sid=session_id),
             fallback_configs=[_clone_cfg(fb) for fb in self.fallback_configs],
             circuit_open_s=self.circuit_open_s,
+            concurrency_semaphore=self._concurrency_semaphore,
             circuit_failure_threshold=self.circuit_failure_threshold,
             max_same_route_retries=self.max_same_route_retries,
             same_route_backoff_schedule_s=self.same_route_backoff_schedule_s,
             disallow_cross_model_fallback=eff_disallow,
             expected_model=eff_expected,
+            sleep_fn=self._sleep_fn,
+            jitter_fn=self._jitter_fn,
+            clock_fn=self._clock_fn,
+            _circuit_state=self._circuit,
+        )
+
+    def with_concurrency_semaphore(
+        self,
+        semaphore: threading.Semaphore | None,
+    ) -> OpenCodeToolChatClient:
+        """返回绑定指定全局并发信号量且保留同模型与重试配置的客户端副本。"""
+        return OpenCodeToolChatClient(
+            self.config,
+            fallback_configs=self.fallback_configs,
+            circuit_open_s=self.circuit_open_s,
+            concurrency_semaphore=semaphore,
+            circuit_failure_threshold=self.circuit_failure_threshold,
+            max_same_route_retries=self.max_same_route_retries,
+            same_route_backoff_schedule_s=self.same_route_backoff_schedule_s,
+            disallow_cross_model_fallback=self.disallow_cross_model_fallback,
+            expected_model=self.expected_model,
             sleep_fn=self._sleep_fn,
             jitter_fn=self._jitter_fn,
             clock_fn=self._clock_fn,
@@ -1144,6 +1170,38 @@ class OpenCodeToolChatClient:
         return last_turn or AssistantTurn(fallback=True, error_reason="all_routes_failed")
 
     def _complete_on_config(
+        self,
+        cfg: LlmClientConfig,
+        messages: list[dict[str, Any]],
+        tools: Sequence[ToolSpec],
+        *,
+        deadline: float | None = None,
+        is_retry: bool = False,
+        lease: _CircuitLease | None = None,
+    ) -> AssistantTurn:
+        """在指定的 ``LlmClientConfig`` 上执行一次流式多轮补全请求（按需受全局并发信号量约束）。"""
+        gate = self._concurrency_semaphore if self._concurrency_semaphore is not None else contextlib.nullcontext()
+        with gate:
+            # 兼容仅接受基础参数的内部替换实现，同时让正式实现接受到截止时间与熔断凭据
+            try:
+                params = inspect.signature(self._complete_on_config_unlocked).parameters
+                accepts_kwargs = "deadline" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_kwargs = True
+            if not accepts_kwargs:
+                return self._complete_on_config_unlocked(cfg, messages, tools)
+            return self._complete_on_config_unlocked(
+                cfg,
+                messages,
+                tools,
+                deadline=deadline,
+                is_retry=is_retry,
+                lease=lease,
+            )
+
+    def _complete_on_config_unlocked(
         self,
         cfg: LlmClientConfig,
         messages: list[dict[str, Any]],

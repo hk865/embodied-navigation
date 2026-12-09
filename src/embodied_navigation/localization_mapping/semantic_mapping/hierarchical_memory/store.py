@@ -118,8 +118,9 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """反序列化恢复状态时重建独立可重入锁。"""
+        """反序列化恢复旧状态时补齐信念转换日志并重建独立可重入锁。"""
         self.__dict__.update(state)
+        self._belief_transitions = state.get("_belief_transitions") or []
         self._lock = threading.RLock()
 
     def allocate_step_seq(self) -> int:

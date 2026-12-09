@@ -20,6 +20,8 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -2209,12 +2211,101 @@ def run_official_benchmark(
     expected_model: str | None = None,
     resume: bool = True,
     episodes_manifest: str | Path | None = None,
+    vision_timeout_s: float = 30.0,
+    session_scratch_root: str | Path | None = None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """按场景分组以 5 路并发运行官方 episodes，支持严格消融校验、防跨臂覆写与断点续跑。"""
-    from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+    """按场景分组以多路并发运行官方 episodes，支持严格消融校验、防跨臂覆写与断点续跑。"""
+    (
+        episodes,
+        bench,
+        mem_backend,
+        ing_views,
+        resolved_surround_mode,
+        eff_max_turns,
+        parity_profile,
+        out_root,
+    ) = _validate_and_normalize_official_arm_args(
+        episodes=episodes,
+        output_dir=output_dir,
+        benchmark=benchmark,
+        memory_backend=memory_backend,
+        ingest_views=ingest_views,
+        surround_mode=surround_mode,
+        strict_ingest_parity=strict_ingest_parity,
+        max_subtask_turns=max_subtask_turns,
+        goat_object_category_pool=goat_object_category_pool,
+        parity_profile=parity_profile,
+        episodes_manifest=episodes_manifest,
+    )
+    with _arm_directory_lock(out_root):
+        return _run_official_benchmark_locked(
+            episodes=episodes,
+            scene_dataset_config=scene_dataset_config,
+            out_root=out_root,
+            chat_client=chat_client,
+            bench=bench,
+            scene_root=scene_root,
+            vision_client=vision_client,
+            vision_endpoint=vision_endpoint,
+            vision_enhance_overlay=vision_enhance_overlay,
+            vision_score_threshold=vision_score_threshold,
+            vision_fuse_threshold=vision_fuse_threshold,
+            max_workers=max_workers,
+            stop_radius_m=stop_radius_m,
+            memory_carryover=memory_carryover,
+            goat_object_category_pool=goat_object_category_pool,
+            stop_advances_subtask=stop_advances_subtask,
+            pre_stop_sensor_gate=pre_stop_sensor_gate,
+            max_pre_stop_rejects=max_pre_stop_rejects,
+            reset_occupancy_per_subtask=reset_occupancy_per_subtask,
+            parity_profile=parity_profile,
+            max_context_tokens=max_context_tokens,
+            soft_compaction_tokens=soft_compaction_tokens,
+            max_active_images=max_active_images,
+            max_payload_bytes=max_payload_bytes,
+            image_offload_batch=image_offload_batch,
+            image_compress_max_bytes=image_compress_max_bytes,
+            image_jpeg_quality=image_jpeg_quality,
+            enable_vlm_region_summary=enable_vlm_region_summary,
+            mem_backend=mem_backend,
+            ing_views=ing_views,
+            resolved_surround_mode=resolved_surround_mode,
+            strict_ingest_parity=strict_ingest_parity,
+            eff_max_turns=eff_max_turns,
+            map_feed_mode=map_feed_mode,
+            enable_pixel_goal=enable_pixel_goal,
+            approach_profile=approach_profile,
+            turn_angle_deg=turn_angle_deg,
+            gpu_device_id=gpu_device_id,
+            seed=seed,
+            disallow_cross_model_fallback=disallow_cross_model_fallback,
+            expected_model=expected_model,
+            resume=resume,
+            episodes_manifest=episodes_manifest,
+            vision_timeout_s=vision_timeout_s,
+            session_scratch_root=session_scratch_root,
+            sim_factory_override=sim_factory_override,
+            runner_factory_override=runner_factory_override,
+        )
 
+
+def _validate_and_normalize_official_arm_args(
+    *,
+    episodes: Sequence[OfficialEpisodeSpec],
+    output_dir: str | Path,
+    benchmark: str,
+    memory_backend: str,
+    ingest_views: str,
+    surround_mode: str | None,
+    strict_ingest_parity: bool,
+    max_subtask_turns: int | None,
+    goat_object_category_pool: bool,
+    parity_profile: str | None,
+    episodes_manifest: str | Path | None,
+) -> tuple[Sequence[OfficialEpisodeSpec], str, str, str, str, int, str | None, Path]:
+    """统一校验单臂与多臂共享场景池的官方评测参数、冻结清单与输出目录。"""
     mem_backend = normalize_memory_backend(memory_backend)
     if not strict_ingest_parity:
         raise ValueError("strict_ingest_parity cannot be disabled in official benchmark ablation")
@@ -2285,58 +2376,73 @@ def run_official_benchmark(
         episodes = _expand_goat_object_category_pool(episodes, enabled=True)
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    with _arm_directory_lock(out_root):
-        return _run_official_benchmark_locked(
-            episodes=episodes,
-            scene_dataset_config=scene_dataset_config,
-            out_root=out_root,
-            chat_client=chat_client,
-            bench=bench,
-            scene_root=scene_root,
-            vision_client=vision_client,
-            vision_endpoint=vision_endpoint,
-            vision_enhance_overlay=vision_enhance_overlay,
-            vision_score_threshold=vision_score_threshold,
-            vision_fuse_threshold=vision_fuse_threshold,
-            max_workers=max_workers,
-            stop_radius_m=stop_radius_m,
-            memory_carryover=memory_carryover,
-            goat_object_category_pool=goat_object_category_pool,
-            stop_advances_subtask=stop_advances_subtask,
-            pre_stop_sensor_gate=pre_stop_sensor_gate,
-            max_pre_stop_rejects=max_pre_stop_rejects,
-            reset_occupancy_per_subtask=reset_occupancy_per_subtask,
-            parity_profile=parity_profile,
-            max_context_tokens=max_context_tokens,
-            soft_compaction_tokens=soft_compaction_tokens,
-            max_active_images=max_active_images,
-            max_payload_bytes=max_payload_bytes,
-            image_offload_batch=image_offload_batch,
-            image_compress_max_bytes=image_compress_max_bytes,
-            image_jpeg_quality=image_jpeg_quality,
-            enable_vlm_region_summary=enable_vlm_region_summary,
-            mem_backend=mem_backend,
-            ing_views=ing_views,
-            resolved_surround_mode=resolved_surround_mode,
-            strict_ingest_parity=strict_ingest_parity,
-            eff_max_turns=eff_max_turns,
-            map_feed_mode=map_feed_mode,
-            enable_pixel_goal=enable_pixel_goal,
-            approach_profile=approach_profile,
-            turn_angle_deg=turn_angle_deg,
-            gpu_device_id=gpu_device_id,
-            seed=seed,
-            disallow_cross_model_fallback=disallow_cross_model_fallback,
-            expected_model=expected_model,
-            resume=resume,
-            episodes_manifest=episodes_manifest,
-            sim_factory_override=sim_factory_override,
-            runner_factory_override=runner_factory_override,
-        )
+    return (
+        episodes,
+        bench,
+        mem_backend,
+        ing_views,
+        resolved_surround_mode,
+        eff_max_turns,
+        parity_profile,
+        out_root,
+    )
 
 
-def _run_official_benchmark_locked(
+@dataclass
+class _PreparedOfficialArm:
+    """已完成目录认领、断点恢复与待跑任务分组的实验臂运行时上下文。"""
+
+    arm_id: str
+    out_root: Path
+    scene_dataset_config: Path
+    resolved_surround_mode: str
+    ing_views: str
+    turn_angle_deg: float
+    gpu_device_id: int
+    summary_lock: threading.Lock
+    records_by_key: dict[tuple[str, str, str, int], dict[str, Any]]
+    grouped_pending: dict[
+        str, list[tuple[tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
+    ]
+    make_sim_factory: Callable[[str], Callable[[], Any]] | None
+    run_episode_on_host: Callable[
+        [SharedHabitatSceneHost, str, tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, Mapping[str, Any]],
+        tuple[tuple[str, str, str, int], dict[str, Any], Path],
+    ] | None
+    record_failure: Callable[..., None] | None
+    flush_summary_locked: Callable[[], dict[str, Any]]
+
+
+def _copy_scratch_traces_and_cleanup(scratch_dir: Path, persist_dir: Path) -> None:
+    """将 `/dev/shm` 临时会话目录中的轻量轨迹 JSONL 原子保留到结果盘，全部成功后再清理重型帧缓存。"""
+    all_copied = True
+    try:
+        if scratch_dir.is_dir():
+            for trace_file in scratch_dir.glob("*.jsonl"):
+                if trace_file.is_file():
+                    persist_dir.mkdir(parents=True, exist_ok=True)
+                    dst = persist_dir / trace_file.name
+                    tmp_dst = persist_dir / f".{trace_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    try:
+                        shutil.copy2(trace_file, tmp_dst)
+                        os.replace(tmp_dst, dst)
+                    except OSError:
+                        all_copied = False
+                        try:
+                            if tmp_dst.exists():
+                                tmp_dst.unlink()
+                        except OSError:
+                            pass
+                        break
+    except OSError:
+        all_copied = False
+    if all_copied:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+
+
+def _prepare_official_benchmark_arm_locked(
     *,
+    arm_id: str,
     episodes: Sequence[OfficialEpisodeSpec],
     scene_dataset_config: str | Path,
     out_root: Path,
@@ -2380,11 +2486,19 @@ def _run_official_benchmark_locked(
     expected_model: str | None,
     resume: bool,
     episodes_manifest: str | Path | None,
-    sim_factory_override: Callable[[str], Callable[[], Any]] | None,
-    runner_factory_override: Callable[..., Any] | None,
-) -> dict[str, Any]:
-    """在目录级排他锁保护下执行签名认领、并发场景评测与汇总写入。"""
+    vision_timeout_s: float = 30.0,
+    session_scratch_root: str | Path | None = None,
+    session_id_prefix: str = "",
+    sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
+    runner_factory_override: Callable[..., Any] | None = None,
+) -> _PreparedOfficialArm:
+    """在目录级排他锁保护下完成单臂签名认领、断点恢复与场景待跑分组。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
+
+    eff_vision_timeout = float(vision_timeout_s)
+    if not math.isfinite(eff_vision_timeout) or eff_vision_timeout <= 0.0:
+        raise ValueError(f"vision_timeout_s must be finite and positive, got {vision_timeout_s!r}")
+    scratch_root_path = Path(session_scratch_root) if session_scratch_root is not None and str(session_scratch_root).strip() else None
 
     arm_signature = {
         "benchmark": bench,
@@ -2487,7 +2601,23 @@ def _run_official_benchmark_locked(
         )
         empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
-        return empty
+        # 空臂同样返回统一运行时上下文，单臂与共享池只消费空待跑分组和汇总
+        return _PreparedOfficialArm(
+            arm_id=arm_id,
+            out_root=out_root,
+            scene_dataset_config=Path(scene_dataset_config).resolve(),
+            resolved_surround_mode=resolved_surround_mode,
+            ing_views=ing_views,
+            turn_angle_deg=float(turn_angle_deg),
+            gpu_device_id=int(gpu_device_id),
+            summary_lock=threading.Lock(),
+            records_by_key={},
+            grouped_pending={},
+            make_sim_factory=None,
+            run_episode_on_host=None,
+            record_failure=None,
+            flush_summary_locked=lambda: empty,
+        )
 
     workers_req = max(1, int(max_workers))
     if workers_req > 1 and not hasattr(chat_client, "clone_for_session"):
@@ -2900,198 +3030,350 @@ def _run_official_benchmark_locked(
     with summary_lock:
         _flush_summary_locked()
 
-    for resolved_scene, scene_items in grouped_pending.items():
-        scene_cfg = str(scene_dataset_config)
+    scene_cfg_str = str(scene_dataset_config)
 
-        def _make_runner(
-            *,
-            sess_client: Any,
-            sess_dir: Path,
-            worker_vision: Any,
-            ep_seed: int,
-        ) -> Any:
-            kwargs = {
-                "scene_dataset_config": scene_cfg,
-                "scene_id": resolved_scene,
-                "chat_client": sess_client,
-                "output_dir": sess_dir,
-                "stop_radius_m": float(stop_radius_m),
-                "memory_carryover": bool(memory_carryover),
-                "stop_advances_subtask": stop_advances_subtask,
-                "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
-                "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
-                "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
-                "vision_client": worker_vision,
-                "vision_enhance_overlay": bool(vision_enhance_overlay),
-                "vision_score_threshold": float(vision_score_threshold),
-                "vision_fuse_threshold": float(vision_fuse_threshold),
-                "max_context_tokens": int(max_context_tokens),
-                "soft_compaction_tokens": int(soft_compaction_tokens),
-                "max_active_images": max_active_images,
-                "max_payload_bytes": max_payload_bytes,
-                "image_offload_batch": int(image_offload_batch),
-                "image_compress_max_bytes": image_compress_max_bytes,
-                "image_jpeg_quality": int(image_jpeg_quality),
-                "enable_vlm_region_summary": bool(enable_vlm_region_summary),
-                "memory_backend": mem_backend,
-                "ingest_views": ing_views,
-                "surround_mode": resolved_surround_mode,
-                "strict_ingest_parity": bool(strict_ingest_parity),
-                "map_feed_mode": str(map_feed_mode),
-                "enable_pixel_goal": bool(enable_pixel_goal),
-                "approach_profile": str(approach_profile),
-                "turn_angle_deg": float(turn_angle_deg),
-                "gpu_device_id": int(gpu_device_id),
-                "seed": int(ep_seed),
-            }
-            if runner_factory_override is not None:
-                return runner_factory_override(**kwargs)
-            return HabitatAgentRunner(**kwargs)
+    def _make_runner_for_scene(
+        resolved_scene: str,
+        *,
+        sess_client: Any,
+        sess_dir: Path,
+        worker_vision: Any,
+        ep_seed: int,
+    ) -> Any:
+        kwargs = {
+            "scene_dataset_config": scene_cfg_str,
+            "scene_id": resolved_scene,
+            "chat_client": sess_client,
+            "output_dir": sess_dir,
+            "stop_radius_m": float(stop_radius_m),
+            "memory_carryover": bool(memory_carryover),
+            "stop_advances_subtask": stop_advances_subtask,
+            "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
+            "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
+            "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
+            "vision_client": worker_vision,
+            "vision_enhance_overlay": bool(vision_enhance_overlay),
+            "vision_score_threshold": float(vision_score_threshold),
+            "vision_fuse_threshold": float(vision_fuse_threshold),
+            "max_context_tokens": int(max_context_tokens),
+            "soft_compaction_tokens": int(soft_compaction_tokens),
+            "max_active_images": max_active_images,
+            "max_payload_bytes": max_payload_bytes,
+            "image_offload_batch": int(image_offload_batch),
+            "image_compress_max_bytes": image_compress_max_bytes,
+            "image_jpeg_quality": int(image_jpeg_quality),
+            "enable_vlm_region_summary": bool(enable_vlm_region_summary),
+            "memory_backend": mem_backend,
+            "ingest_views": ing_views,
+            "surround_mode": resolved_surround_mode,
+            "strict_ingest_parity": bool(strict_ingest_parity),
+            "map_feed_mode": str(map_feed_mode),
+            "enable_pixel_goal": bool(enable_pixel_goal),
+            "approach_profile": str(approach_profile),
+            "turn_angle_deg": float(turn_angle_deg),
+            "gpu_device_id": int(gpu_device_id),
+            "seed": int(ep_seed),
+        }
+        if runner_factory_override is not None:
+            return runner_factory_override(**kwargs)
+        return HabitatAgentRunner(**kwargs)
 
-        try:
-            if sim_factory_override is not None:
-                sim_factory = sim_factory_override(resolved_scene)
-            else:
-                probe_runner = _make_runner(
-                    sess_client=chat_client,
-                    sess_dir=out_root / "sessions" / "_probe",
-                    worker_vision=None,
-                    ep_seed=int(seed),
+    def _make_sim_factory(resolved_scene: str) -> Callable[[], Any]:
+        if sim_factory_override is not None:
+            return sim_factory_override(resolved_scene)
+        probe_runner = _make_runner_for_scene(
+            resolved_scene,
+            sess_client=chat_client,
+            sess_dir=out_root / "sessions" / "_probe",
+            worker_vision=None,
+            ep_seed=int(seed),
+        )
+        return probe_runner._create_sim
+
+    def _run_episode_on_host(
+        host: SharedHabitatSceneHost,
+        resolved_scene: str,
+        key: tuple[str, str, str, int],
+        ep: OfficialEpisodeSpec,
+        eff_ep_id: str,
+        occ: int,
+        art_path: Path,
+        exp_cfg: Mapping[str, Any],
+    ) -> tuple[tuple[str, str, str, int], dict[str, Any], Path]:
+        t0 = time.perf_counter()
+        # 对完整相对报告路径追加短哈希后缀，彻底避免跨目录同分隔符的会话目录与 session_id 碰撞
+        rel_art = art_path.relative_to(out_root).as_posix()
+        rel_tag = hashlib.sha256(rel_art.encode("utf-8")).hexdigest()[:8]
+        safe_scene = art_path.parent.name
+        safe_ep = art_path.stem
+        sess_key = f"{safe_scene}__{safe_ep}__{rel_tag}"
+        host_session_id = f"{session_id_prefix}__{sess_key}" if session_id_prefix else sess_key
+        persist_sess_dir = out_root / "sessions" / sess_key
+        use_scratch = scratch_root_path is not None
+        if use_scratch:
+            arm_tag = session_id_prefix or hashlib.sha256(str(out_root.resolve()).encode("utf-8")).hexdigest()[:8]
+            scratch_root_path.mkdir(parents=True, exist_ok=True)
+            sess_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f"p{os.getpid()}_{arm_tag}_{sess_key}_",
+                    dir=str(scratch_root_path),
                 )
-                sim_factory = probe_runner._create_sim
+            )
+        else:
+            sess_dir = persist_sess_dir
+            sess_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if hasattr(chat_client, "clone_for_session"):
+                clone_fn = chat_client.clone_for_session
+                clone_kwargs: dict[str, Any] = {}
+                # 分别探测严格同模型参数，保持只接收会话 ID 的旧客户端子类兼容
+                try:
+                    clone_params = inspect.signature(clone_fn).parameters
+                    accepts_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in clone_params.values()
+                    )
+                    if isinstance(chat_client, OpenCodeToolChatClient) and (
+                        accepts_var_kw or "disallow_cross_model_fallback" in clone_params
+                    ):
+                        clone_kwargs["disallow_cross_model_fallback"] = bool(
+                            disallow_cross_model_fallback
+                        )
+                    if (
+                        isinstance(chat_client, OpenCodeToolChatClient)
+                        and pinned_expected_model
+                        and (accepts_var_kw or "expected_model" in clone_params)
+                    ):
+                        clone_kwargs["expected_model"] = pinned_expected_model
+                except (TypeError, ValueError):
+                    pass
+                sess_client = clone_fn(**clone_kwargs)
+            else:
+                sess_client = chat_client
+            # 每个会话克隆重新准入并套逐轮响应校验，严格模式不得因并发降级
+            sess_can_complete = callable(getattr(sess_client, "complete_turn", None)) or (
+                runner_factory_override is None
+            )
+            _assert_strict_same_model_client(
+                sess_client,
+                label=f"session:{sess_key}",
+                expected_model_anchor=pinned_expected_model,
+                require_non_empty_anchor=sess_can_complete,
+            )
+            if disallow_cross_model_fallback and pinned_expected_model:
+                sess_client = _StrictSameModelChatClientProxy(
+                    sess_client,
+                    expected_model=pinned_expected_model,
+                )
+            worker_vision = (
+                VisionToolClient(resolved_vision_endpoint, timeout_s=eff_vision_timeout)
+                if resolved_vision_endpoint
+                else vision_client
+            )
+            ep_seed = exp_cfg["episode_seed"]
+            runner = _make_runner_for_scene(
+                resolved_scene,
+                sess_client=sess_client,
+                sess_dir=sess_dir,
+                worker_vision=worker_vision,
+                ep_seed=ep_seed,
+            )
+            subtasks = _build_episode_subtask_specs(ep, max_steps=eff_max_turns)
+            priv_gt = official_subtask_to_private_gt(ep.subtasks)
+            private_ref_poses = {
+                st.subtask_id: (
+                    st.image_goal_pos_hab,
+                    st.image_goal_rot_xyzw,
+                    st.image_goal_hfov_deg,
+                )
+                for st in ep.subtasks
+                if st.goal_type == "image"
+                and st.image_goal_pos_hab is not None
+                and st.image_goal_rot_xyzw is not None
+            }
+            rep = runner.run_sequential_episode(
+                subtasks,
+                start_hab=ep.start_position_hab,
+                start_rot_xyzw=ep.start_rotation_xyzw,
+                private_gt_override=priv_gt,
+                **(
+                    {"private_ref_poses_by_subtask_id": private_ref_poses}
+                    if private_ref_poses
+                    else {}
+                ),
+                shared_scene_host=host,
+                session_id=host_session_id,
+                eval_mode_label=f"official_{bench}",
+            )
+            record = _enrich_episode_record(
+                ep,
+                rep,
+                resolved_scene=resolved_scene,
+                run_config=exp_cfg,
+                effective_episode_id=eff_ep_id,
+                occurrence_index=occ,
+            )
+            record["wall_s"] = round(float(record.get("wall_s") or (time.perf_counter() - t0)), 3)
+            return key, record, art_path
+        finally:
+            if use_scratch:
+                _copy_scratch_traces_and_cleanup(sess_dir, persist_sess_dir)
 
+    return _PreparedOfficialArm(
+        arm_id=arm_id,
+        out_root=out_root,
+        scene_dataset_config=Path(scene_dataset_config).resolve(),
+        resolved_surround_mode=resolved_surround_mode,
+        ing_views=ing_views,
+        turn_angle_deg=float(turn_angle_deg),
+        gpu_device_id=int(gpu_device_id),
+        summary_lock=summary_lock,
+        records_by_key=records_by_key,
+        grouped_pending=grouped_pending,
+        make_sim_factory=_make_sim_factory,
+        run_episode_on_host=_run_episode_on_host,
+        record_failure=_record_failure,
+        flush_summary_locked=_flush_summary_locked,
+    )
+
+
+def _run_official_benchmark_locked(
+    *,
+    episodes: Sequence[OfficialEpisodeSpec],
+    scene_dataset_config: str | Path,
+    out_root: Path,
+    chat_client: Any,
+    bench: str,
+    scene_root: str | Path | None,
+    vision_client: Any,
+    vision_endpoint: str,
+    vision_enhance_overlay: bool,
+    vision_score_threshold: float,
+    vision_fuse_threshold: float,
+    max_workers: int,
+    stop_radius_m: float,
+    memory_carryover: bool,
+    goat_object_category_pool: bool,
+    stop_advances_subtask: bool,
+    pre_stop_sensor_gate: bool,
+    max_pre_stop_rejects: int,
+    reset_occupancy_per_subtask: bool,
+    parity_profile: str | None,
+    max_context_tokens: int,
+    soft_compaction_tokens: int,
+    max_active_images: int | None,
+    max_payload_bytes: int | None,
+    image_offload_batch: int,
+    image_compress_max_bytes: int | None,
+    image_jpeg_quality: int,
+    enable_vlm_region_summary: bool,
+    mem_backend: str,
+    ing_views: str,
+    resolved_surround_mode: str,
+    strict_ingest_parity: bool,
+    eff_max_turns: int,
+    map_feed_mode: str,
+    enable_pixel_goal: bool,
+    approach_profile: str,
+    turn_angle_deg: float,
+    gpu_device_id: int,
+    seed: int,
+    disallow_cross_model_fallback: bool,
+    expected_model: str | None,
+    resume: bool,
+    episodes_manifest: str | Path | None,
+    vision_timeout_s: float = 30.0,
+    session_scratch_root: str | Path | None = None,
+    sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
+    runner_factory_override: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """在目录级排他锁保护下执行单臂签名认领、并发场景评测与汇总写入。"""
+    workers_req = max(1, int(max_workers))
+    arm = _prepare_official_benchmark_arm_locked(
+        arm_id=out_root.name or "arm",
+        episodes=episodes,
+        scene_dataset_config=scene_dataset_config,
+        out_root=out_root,
+        chat_client=chat_client,
+        bench=bench,
+        scene_root=scene_root,
+        vision_client=vision_client,
+        vision_endpoint=vision_endpoint,
+        vision_enhance_overlay=vision_enhance_overlay,
+        vision_score_threshold=vision_score_threshold,
+        vision_fuse_threshold=vision_fuse_threshold,
+        max_workers=workers_req,
+        stop_radius_m=stop_radius_m,
+        memory_carryover=memory_carryover,
+        goat_object_category_pool=goat_object_category_pool,
+        stop_advances_subtask=stop_advances_subtask,
+        pre_stop_sensor_gate=pre_stop_sensor_gate,
+        max_pre_stop_rejects=max_pre_stop_rejects,
+        reset_occupancy_per_subtask=reset_occupancy_per_subtask,
+        parity_profile=parity_profile,
+        max_context_tokens=max_context_tokens,
+        soft_compaction_tokens=soft_compaction_tokens,
+        max_active_images=max_active_images,
+        max_payload_bytes=max_payload_bytes,
+        image_offload_batch=image_offload_batch,
+        image_compress_max_bytes=image_compress_max_bytes,
+        image_jpeg_quality=image_jpeg_quality,
+        enable_vlm_region_summary=enable_vlm_region_summary,
+        mem_backend=mem_backend,
+        ing_views=ing_views,
+        resolved_surround_mode=resolved_surround_mode,
+        strict_ingest_parity=strict_ingest_parity,
+        eff_max_turns=eff_max_turns,
+        map_feed_mode=map_feed_mode,
+        enable_pixel_goal=enable_pixel_goal,
+        approach_profile=approach_profile,
+        turn_angle_deg=turn_angle_deg,
+        gpu_device_id=gpu_device_id,
+        seed=seed,
+        disallow_cross_model_fallback=disallow_cross_model_fallback,
+        expected_model=expected_model,
+        resume=resume,
+        episodes_manifest=episodes_manifest,
+        vision_timeout_s=vision_timeout_s,
+        session_scratch_root=session_scratch_root,
+        session_id_prefix="",
+        sim_factory_override=sim_factory_override,
+        runner_factory_override=runner_factory_override,
+    )
+
+    for resolved_scene, scene_items in arm.grouped_pending.items():
+        try:
+            sim_factory = arm.make_sim_factory(resolved_scene)
             host = SharedHabitatSceneHost(
                 sim_factory=sim_factory,
                 target_categories=(),
                 precompute_gt=False,
             )
-
         except Exception as exc:
-            with summary_lock:
+            with arm.summary_lock:
                 for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items:
-                    _record_failure(
+                    arm.record_failure(
                         ep, eff_ep_id, occ, art_path, exp_cfg,
                         f"scene_initialization_failed: {exc}", resolved_scene,
                     )
-                _flush_summary_locked()
+                arm.flush_summary_locked()
             continue
 
         with host:
-            def _run_episode(
-                key: tuple[str, str, str, int],
-                ep: OfficialEpisodeSpec,
-                eff_ep_id: str,
-                occ: int,
-                art_path: Path,
-                exp_cfg: Mapping[str, Any],
-            ) -> tuple[tuple[str, str, str, int], dict[str, Any], Path]:
-                t0 = time.perf_counter()
-                # 对完整相对报告路径追加短哈希后缀，彻底避免跨目录同分隔符的会话目录与 session_id 碰撞
-                rel_art = art_path.relative_to(out_root).as_posix()
-                rel_tag = hashlib.sha256(rel_art.encode("utf-8")).hexdigest()[:8]
-                safe_scene = art_path.parent.name
-                safe_ep = art_path.stem
-                sess_key = f"{safe_scene}__{safe_ep}__{rel_tag}"
-                sess_dir = out_root / "sessions" / sess_key
-                sess_dir.mkdir(parents=True, exist_ok=True)
-                if hasattr(chat_client, "clone_for_session"):
-                    clone_fn = chat_client.clone_for_session
-                    clone_kwargs: dict[str, Any] = {}
-                    # 分别探测两个关键字参数，确保只接收 (*, session_id=None) 的旧子类绝不抛 TypeError
-                    try:
-                        clone_params = inspect.signature(clone_fn).parameters
-                        accepts_var_kw = any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in clone_params.values()
-                        )
-                        if isinstance(chat_client, OpenCodeToolChatClient) and (
-                            accepts_var_kw or "disallow_cross_model_fallback" in clone_params
-                        ):
-                            clone_kwargs["disallow_cross_model_fallback"] = bool(
-                                disallow_cross_model_fallback
-                            )
-                        if (
-                            isinstance(chat_client, OpenCodeToolChatClient)
-                            and pinned_expected_model
-                            and (accepts_var_kw or "expected_model" in clone_params)
-                        ):
-                            clone_kwargs["expected_model"] = pinned_expected_model
-                    except (TypeError, ValueError):
-                        pass
-                    sess_client = clone_fn(**clone_kwargs)
-                else:
-                    sess_client = chat_client
-                # 严格同模型模式下使用父运行固定的期望模型对会话克隆客户端做准入复验，并套上逐轮响应校验代理
-                sess_can_complete = callable(getattr(sess_client, "complete_turn", None)) or (
-                    runner_factory_override is None
-                )
-                _assert_strict_same_model_client(
-                    sess_client,
-                    label=f"session:{sess_key}",
-                    expected_model_anchor=pinned_expected_model,
-                    require_non_empty_anchor=sess_can_complete,
-                )
-                if disallow_cross_model_fallback and pinned_expected_model:
-                    sess_client = _StrictSameModelChatClientProxy(
-                        sess_client,
-                        expected_model=pinned_expected_model,
-                    )
-                worker_vision = (
-                    VisionToolClient(resolved_vision_endpoint, timeout_s=10.0)
-                    if resolved_vision_endpoint
-                    else vision_client
-                )
-                ep_seed = exp_cfg["episode_seed"]
-                runner = _make_runner(
-                    sess_client=sess_client,
-                    sess_dir=sess_dir,
-                    worker_vision=worker_vision,
-                    ep_seed=ep_seed,
-                )
-                subtasks = _build_episode_subtask_specs(ep, max_steps=eff_max_turns)
-                priv_gt = official_subtask_to_private_gt(ep.subtasks)
-                private_ref_poses = {
-                    st.subtask_id: (
-                        st.image_goal_pos_hab,
-                        st.image_goal_rot_xyzw,
-                        st.image_goal_hfov_deg,
-                    )
-                    for st in ep.subtasks
-                    if st.goal_type == "image"
-                    and st.image_goal_pos_hab is not None
-                    and st.image_goal_rot_xyzw is not None
-                }
-                rep = runner.run_sequential_episode(
-                    subtasks,
-                    start_hab=ep.start_position_hab,
-                    start_rot_xyzw=ep.start_rotation_xyzw,
-                    private_gt_override=priv_gt,
-                    **(
-                        {"private_ref_poses_by_subtask_id": private_ref_poses}
-                        if private_ref_poses
-                        else {}
-                    ),
-                    shared_scene_host=host,
-                    session_id=sess_key,
-                    eval_mode_label=f"official_{bench}",
-                )
-                record = _enrich_episode_record(
-                    ep,
-                    rep,
-                    resolved_scene=resolved_scene,
-                    run_config=exp_cfg,
-                    effective_episode_id=eff_ep_id,
-                    occurrence_index=occ,
-                )
-                record["wall_s"] = round(float(record.get("wall_s") or (time.perf_counter() - t0)), 3)
-                return key, record, art_path
-
             workers = max(1, min(workers_req, len(scene_items)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 fut_to_meta = {
-                    pool.submit(_run_episode, key, ep, eff_ep_id, occ, art_path, exp_cfg): (
-                        key, ep, eff_ep_id, occ, art_path, exp_cfg
-                    )
+                    pool.submit(
+                        arm.run_episode_on_host,
+                        host,
+                        resolved_scene,
+                        key,
+                        ep,
+                        eff_ep_id,
+                        occ,
+                        art_path,
+                        exp_cfg,
+                    ): (key, ep, eff_ep_id, occ, art_path, exp_cfg)
                     for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items
                 }
                 for fut in as_completed(fut_to_meta):
@@ -3102,24 +3384,24 @@ def _run_official_benchmark_locked(
                         ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
                         mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
                         inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
-                        with summary_lock:
-                            _record_failure(
+                        with arm.summary_lock:
+                            arm.record_failure(
                                 ep, eff_ep_id, occ, art_path, exp_cfg,
                                 f"{type(exc).__name__}: {exc}", resolved_scene,
                                 observed_views=ov,
                                 missing_views=mv,
                                 incomplete_frames=inc,
                             )
-                            _flush_summary_locked()
+                            arm.flush_summary_locked()
                         continue
-                    with summary_lock:
+                    with arm.summary_lock:
                         out_art.parent.mkdir(parents=True, exist_ok=True)
                         atomic_write_json(out_art, record)
-                        records_by_key[out_key] = record
-                        _flush_summary_locked()
+                        arm.records_by_key[out_key] = record
+                        arm.flush_summary_locked()
 
-    with summary_lock:
-        return _flush_summary_locked()
+    with arm.summary_lock:
+        return arm.flush_summary_locked()
 
 
 __all__ = [
