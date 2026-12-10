@@ -1,23 +1,23 @@
 # 活跃分支测试与验收计划（TEST_PLANS）
 
-> 盘点日期：2026-11-22 · 活体文档，与 [ROADMAP.md](ROADMAP.md)、[TASKS.md](TASKS.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) 同步维护。协作与测试红线见 [AGENTS.md](../../AGENTS.md)。
+> 盘点日期：2026-12-10 · 注：本文件第 1–2 节以下为 `2026-11-22` Phase 4 历史验收对照记录（所涉分支均已合入或归档）；当前 `main @ 03189e4` 与候选分支 `feat/soft-confirmation-stop-gate @ 0914143` 的最新实测基线与测试入口，以 [AGENTS.md](../../AGENTS.md)、[BASELINES.md](BASELINES.md)、[TASKS.md](TASKS.md) 及 [tests/README.md](../../tests/README.md) 为准。
 
-本文件回答两件事：**每个活跃分支改了什么、合入 `main` 前必须过哪些离线与实机测试**，以及 **Phase 4 SLAM 后端各分支如何用同一份数据、同一时间轴、同一把打分尺横向对照**。
+本文件原定回答两件事：Phase 3/4 分支合入 `main` 前的离线/实机门槛，以及 Phase 4 SLAM 后端各分支横向对照规则。
 
 ---
 
-## 0. 所有分支通用的合入底线（强制门禁）
+## 0. 所有分支通用的合入底线（强制门禁，2026-12-10 口径）
 
 任何分支向 `main` 发起审阅/合并前，必须在仓库根通过：
 
 ```bash
 git diff --check
-PYTHONPATH=src python3 -B -m compileall -q src scripts
+PYTHONPATH=src python3 -B -m compileall -q src scripts tests
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 ```
 
-- **单测/回归失败名单相对起点不得新增**（`main` 基线 650 单测 / 60 回归；`exp/startup-walk-imu-bias` 当前 679 单测 / 60 回归，本机 3 条按环境 skip）。
+- **单测/回归失败名单相对起点不得新增**（`main @ 03189e4` 基线：`tests/unit` 1,340 条中 1,330 通过 / 7 跳过 / 3 条缺 `torch` 前置错误，`tests/regression` 60 通过 / 3 跳过；`feat/soft-confirmation-stop-gate @ 0914143` 拆分后：`tests/unit` **1,476 条**中 1,466 通过 / 7 跳过 / 3 条缺 `torch` 错误，`tests/regression` 60 通过 / 3 跳过）。
 - 严禁通过删除/放松旧断言、加 skip 或调大超时来换取通过。
 - CPU 测试通过、进程退出码 0 **不等于**仿真或实机物理到达验收。
 

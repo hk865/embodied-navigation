@@ -1,4 +1,6 @@
-# 全分支架构图谱与数据流排障索引（2026-12-03）
+# 全分支架构图谱与数据流排障索引（2026-12-10 说明）
+
+> **时效同步说明（2026-12-10）**：本目录第 01–04 篇详文撰写于 `2026-12-03` 集成合龙前，保留各分支当时源码深度剖析与数据流排障图。截至 `2026-12-10`，图中 `V4-PlanarBA`、`B6`、`Proprio`、`B1–B8` 主干源码均已合入 `main @ 03189e4`，且候选分支 `feat/soft-confirmation-stop-gate` 已完成 `agent/` 目录与 `tests/unit/` 的模块拆分（最新目录树与文件行数见 [src/embodied_navigation/agent/README.md](../../src/embodied_navigation/agent/README.md) 与 [docs/plan/TASKS.md](../plan/TASKS.md)）。
 
 > 本目录系统梳理本仓库（D 路径 Isaac/DynaNav 主线、V4 SLAM 后端演进、本体运动观测器训练、Phase 5 Base 与 B1–B5 Agent/记忆支线、以及 4D 语义感知与主动 SLAM 分支）的**真实模块结构、端到端数据流、关键门控与边界回退路径**。所有符号、文件路径与阈值均核对自对应分支真实源码，便于故障定位与合入对齐。
 

@@ -1,6 +1,6 @@
 # agent · 顶层具身 Agent 编排层（Layer 7）
 
-> 盘点日期：2026-11-29 · 规模：24 个 `.py` · 分支 `feat/4d-memory-and-embodied-loop`
+> 盘点日期：`2026-12-10` · 规模：`43` 个 `.py` · 主线基线 `main @ 03189e4`，候选增量 `feat/soft-confirmation-stop-gate`（含 `0914143` 拆分）
 
 本包是仓库的**顶层独立 Agent 层**，遵循**单向向下依赖**原则：仅向上对接 CLI 入口，单向向下调用 `common/`、`perception/`、`localization_mapping/`、`planning/` 等能力层；底层 8 个子包严禁反向导入 `embodied_navigation.agent` 或 `agent_runtime`（包括包级别名与相对导入），且 `agent/runtime/` 严禁导入任何规划、感知、建图、可视化或仿真模块（由 `tests/unit/test_agent_runtime.py::test_agent_layer_unidirectional_dependency_guard` 做全仓 AST 机器校验）。
 
@@ -80,7 +80,8 @@ sequenceDiagram
       S-->>V: 可选 HTTP 视觉检测与 SigLIP 嵌入 (无状态共享服务)
       S->>S: 更新 DepthOccupancyGrid / TextureKeyframeSelector / GlobalRegionMemory
     else 工具调用为 finish_task
-      RT->>S: ObjectNavFinishVerifier (易混淆类一票否决 + table 低分门控)
+      RT->>S: ObjectNavFinishVerifier / SoftConfirmationVerifier
+      Note right of S: strict 模式强制阻断；soft_confirm 首次拦停并返回多视角与表面探测证据，待次轮显式确认后放行
     end
   end
 ```
@@ -89,46 +90,65 @@ sequenceDiagram
 
 ```text
 src/embodied_navigation/agent/
-├── README.md                     # 本文件
-├── __init__.py                   # 77 行：顶层统一导出契约
-├── runtime/                      # 纯任务无关、环境无关的多轮执行内核（禁止 import 下层业务/可视化包）
-│   ├── __init__.py               # 49 行
-│   ├── types.py                  # 90 行：ToolSpec/Call/Result、TurnUsage、AssistantTurn（含降级审计字段）、FinishCheckResult
-│   ├── hooks.py                  # 84 行：BeforeTurnHook、AfterToolHook（剥离宿主路径键 + 裁剪）、BeforeFinishHook
-│   ├── llm_transport.py          # 716 行：OpenCodeToolChatClient（SSE 流式、三态共享熔断、主备降级链、损坏帧/content_filter 阻断、text-only 图像降级清洗）
-│   ├── context.py                # 371 行：PrefixStableContextManager（冻结前缀 + Append-Only + 155K/200K 惰性压缩 + 跨路由测量重置）
-│   ├── arbiter.py                # ADR-0005 瘦身版事件驱动仲裁器（DynamicOccupancy/LocalizationHealth/SceneDelta/TaskEvent + 按需轻量 Fork）
-│   ├── loop_clearance_gate.py    # 回环机体系相对目标变换 $Y^{(k)}$ 风险门 + 4D 前置 STOP 几何校验器（validate_stop_with_4d_memory）
-│   ├── four_d_embodied_loop.py   # 全栈 4D 具身闭环编排器（纯 L7 运行时依赖注入，严守 AST 边界与可恢复控制）
-│   └── runtime.py                # 338 行：EmbodiedAgentRuntime（默认 max_turns=None 按原子步预算运行 + 连续 12 轮无新增原子步熔断 + content_filter 快速止损）
-├── prompts/                      # 系统提示词与事件驱动 VLM 区域摘要器
-│   ├── __init__.py               # 13 行
-│   └── embodied_prompts.py       # 150 行：AGENT_RUNTIME_SYSTEM_PROMPT、build_vlm_region_summarizer（仅走主路由）
-├── tools/                        # 通用具身工具集与可插拔终止验证门
-│   ├── __init__.py               # 19 行
-│   ├── embodied_tools/           # 工具契约与处理器子包（__init__ / context / navigation / memory_vision / builder）
-│   └── verifiers.py              # 201 行：ObjectNavFinishVerifier（易混淆类一票否决 + table 低分门控）、ReportFinishVerifier
-└── adapters/                     # 环境适配器（将底层仿真/机器人栈接入统一 WorldDaemon / Mailbox 接口）
-    ├── __init__.py               # 导出 Habitat 与 DynaNav 适配器
-    ├── dynanav_adapter.py        # DynaNavAdapter：将 L7 EmbodiedAgentRuntime + EventDrivenTaskArbiter 接通 DynaNav action_epoch 邮箱（仅用估算位姿，不写 cmd_vel）
-    ├── four_d_loop_wiring.py     # 将分支 6/7/4 具体实现（PerPointDynamicLidarFilter/IMM/FourDObjectTracker/FourDMemoryBridge/TreeGraphRetriever）装配进 FourDEmbodiedLoop
-    ├── four_d_embodied_eval.py   # 全栈 4D 闭环 5 工况纯 CPU 端到端评测套件（供 scripts/eval_4d_embodied_loop.py 调用）
-    ├── habitat_daemon.py         # 618 行：HabitatWorldDaemon（自更新感知、Set-Cover 纹理帧、几何+语义区域记忆、2.5D 平面图）
-    ├── habitat_runner/           # HabitatAgentRunner 子包（__init__ / sim_helpers / stepping / runner）
-    └── habitat_scene_pool.py     # 561 行：SharedHabitatSceneHost（单 EGL 线程 Actor 队列 + generation 句柄 + 重入防护）、HabitatSessionProxy、run_concurrent_scene_sessions
+├── README.md                              # 本文件
+├── __init__.py                            # 135 行：顶层统一导出契约
+├── runtime/                               # 纯任务无关、环境无关的多轮执行内核（禁止 import 下层业务/可视化包）
+│   ├── __init__.py                        # 93 行
+│   ├── types.py                           # 110 行：ToolSpec/Call/Result、TurnUsage、AssistantTurn、FinishCheckResult
+│   ├── hooks.py                           # 84 行：BeforeTurnHook、AfterToolHook（剥离宿主路径键 + 裁剪）、BeforeFinishHook
+│   ├── llm_transport.py                   # 1581 行：OpenCodeToolChatClient（SSE 流式、三态共享熔断、备站路由、损坏帧/content_filter 阻断）
+│   ├── context.py                         # 814 行：PrefixStableContextManager（冻结前缀 + Append-Only + 惰性压缩）
+│   ├── arbiter.py                         # 1045 行：ADR-0005 事件驱动仲裁器（DynamicOccupancy/LocalizationHealth/SceneDelta/TaskEvent）
+│   ├── loop_clearance_gate.py             # 612 行：回环净空门 + 4D 前置 STOP 几何校验器（validate_stop_with_4d_memory）
+│   ├── four_d_embodied_loop.py            # 973 行：全栈 4D 具身闭环编排器
+│   └── runtime.py                         # 742 行：EmbodiedAgentRuntime（原子步预算、工具契约门禁与软确认停靠联动）
+├── prompts/                               # 系统提示词与事件驱动 VLM 区域摘要器
+│   ├── __init__.py                        # 15 行
+│   └── embodied_prompts.py                # 629 行：AGENT_RUNTIME_SYSTEM_PROMPT、R1–R9 约束与区域摘要器
+├── tools/                                 # 通用具身工具集与可插拔终止验证门
+│   ├── __init__.py                        # 97 行
+│   ├── capture_observation.py             # 23 行：观测捕获契约辅助
+│   ├── observation_frames.py              # 129 行：帧数据结构与编码边界
+│   ├── observation_views.py               # 1002 行：四向环视 / mosaic2x2 / 视角渲染与图像封装
+│   ├── habitat_scorer.py                  # 1340 行：Habitat ObjectNav/OVON/GOAT 口径评分工具
+│   ├── soft_confirmation.py               # 565 行：R1–R9 二次确认软门禁（首停退回观测证据、次轮显式确认放行）
+│   ├── verifier_surface_checks.py         # 1188 行：从 verifiers.py 拆出的局部表面几何、距离与可视化验证辅助
+│   ├── verifiers.py                       # 1516 行：ObjectNavFinishVerifier、Strict/Soft 停止门控、ReportFinishVerifier
+│   └── embodied_tools/                    # 工具契约与处理器子包（__init__ / context / builder / memory_vision / navigation）
+└── adapters/                              # 环境适配器（将底层仿真/机器人栈接入统一 WorldDaemon / Mailbox 接口）
+    ├── __init__.py                        # 69 行：导出 Habitat 与 DynaNav 适配器
+    ├── dynanav_adapter.py                 # 1367 行：DynaNavAdapter 接通 DynaNav action_epoch 邮箱（不写 cmd_vel、不读仿真真值）
+    ├── four_d_loop_wiring.py              # 115 行：装配 B6/B7/B4 实现进 FourDEmbodiedLoop
+    ├── four_d_embodied_eval.py            # 831 行：全栈 4D 闭环 5 工况纯 CPU 端到端评测套件
+    ├── habitat_scene_pool.py              # 597 行：SharedHabitatSceneHost（单 EGL 线程 Actor + generation 句柄）、HabitatSessionProxy
+    ├── habitat_multi_arm_pool.py          # 398 行：多臂共享场景宿主的 24–32 路高并发基准调度器
+    ├── habitat_daemon.py                  # 514 行：HabitatWorldDaemon 主入口（核心建图/观测逻辑已拆分至下列两模块）
+    ├── habitat_daemon_ingest.py           # 1289 行：HabitatWorldDaemon 感知帧入库、Set-Cover 纹理帧与区域摘要逻辑
+    ├── habitat_daemon_causal.py           # 1945 行：HabitatWorldDaemon 因果记忆账本与跨子任务/树图检索衔接
+    ├── habitat_official_episodes.py       # 1452 行：Habitat 官方数据集批量评测编排
+    ├── habitat_official_episodes_data.py  # 1033 行：HM3D ObjectNav/OVON/GOAT 集加载与统一 episode 规范化
+    ├── habitat_official_episodes_metrics.py # 1097 行：official summary 汇总、runtime_metrics 与分模态口径输出
+    └── habitat_runner/                    # HabitatAgentRunner 子包
+        ├── __init__.py                    # 7 行
+        ├── sim_helpers.py                 # 303 行
+        ├── stepping.py                    # 553 行
+        ├── runner.py                      # 1970 行：单/多集 Agent 主运行器（从 198 KB 拆薄至 105 KB）
+        ├── runner_belief_sync.py          # 350 行：run/step 信仰态与局部记忆同步
+        └── runner_credentials.py          # 1998 行：R1–R9 停止凭证校验、停前门控交互与状态记录
 ```
 
 ## 四、关键工程边界与验证范围
 
-1. **反向依赖彻底清零**：共享的 `LlmClientConfig`、`PROVIDER_PRESETS`（新增支持视觉的 `deepseek_official` 预设，不改动原有 `deepseek` 预设）与安全图编码 `encode_image_part` 位于 `common/llm_config.py`。
-2. **线程安全与隔离边界**：
-   - `SharedHabitatSceneHost` 隔离**静态 HM3D 场景中的机器人机体位姿（位置与四元数）**，不隔离动态可动物体或独立传感器云台；`sim` 的创建、步进、渲染与 `close()` 全程绑定在单一 EGL 归属线程，并阻止归属线程内重入 RPC 死锁。
-   - 固定代理方法（`agents[0].get_state`、`get_sensor_observations`、`step`）将原生对象与 NumPy 观测缓冲复制为线程安全副本后再跨线程返回；每次 `create_session()` 分配单调 `generation` 句柄，拒绝重名活动会话与失效代理调用，且 `finally` 块始终回存真实位姿以防中途异常产生状态分叉。
-   - `DepthOccupancyGrid.render_global_floorplan()` / `render_local_map()` 已加 `_MATPLOTLIB_LOCK` 并在 `try/finally` 中执行 `plt.close(fig)`，防止并发渲染触发堆损坏或 figure 泄漏。
-3. **当前已验证 vs 待验证范围**：
-   - **本版本已验证**：
-     - Python 3.12 全仓编译与离线单测/回归：`PYTHONPATH=src python3 -B -m compileall -q src scripts`、`unittest discover -s tests/unit`（**948/948 通过**，含强化 AST 守卫、三态半开并发屏障、损坏 SSE/拒绝阻断、失效代理/目录越界/绘图清理测试）与 `tests/regression`（**60 条：57 通过、3 按环境跳过、0 失败**）；
-     - Python 3.9 Habitat 环境单测：`unittest tests.unit.test_agent_runtime`（**20/20 通过**）；
-     - Habitat-Sim 实机 `00802` 场景 GT 一致性（独占 vs 共享宿主同参数 `num_samples=260, seed=42, max_view_dist_m=1.8` 对象集合完全一致）与 3 会话并发步进+渲染平面图冒烟；
-     - 历史基线对照（提交 `0311bd0`，未含新降级链，数据卷 `runs/20261127-hm3d-val-5scenes-agent-v3-0311bd0/`）：从 `hm3d/val` 选取的 5 栋开发子集（`00800/00802/00803/00808/00810`，共 20 项子任务、16 项有效 GT）整体 SR `11/16 = 68.75%`、OSR `75.00%`、SPL `0.6196`、0 误停；排除 5 项 OpenCode Go 网关超时后的条件成功率为 `11/11 = 100%`。
-   - **待下一轮实测**：带自动 `opencode -> deepseek_official` 降级链的 5 栋开发子集复测与其余 31 栋未见 `hm3d/val` 全量盲测；以及通过 `adapters/dynanav_adapter.py` 将本层接回 Isaac Sim / DynaNav（D 路径真实 SLAM + PCT/SCAN 主线）。
+1. **反向依赖彻底清零**：共享的 `LlmClientConfig`、`PROVIDER_PRESETS` 与安全图编码 `encode_image_part` 位于 `common/llm_config.py`；AST 单测持续守卫 `agent/` 单向向下依赖及 `agent/runtime/` 隔离性。
+2. **线程安全与多臂并发边界**：
+   - `SharedHabitatSceneHost` 隔离**静态 HM3D 场景中的机器人机体位姿（位置与四元数）**，`habitat_multi_arm_pool.py` 在此之上调度跨臂同场景并发（24–32 路已跑通）；`finally` 始终回存真实位姿以防异常状态分叉。
+   - `DepthOccupancyGrid.render_global_floorplan()` / `render_local_map()` 已加 `_MATPLOTLIB_LOCK` 并在 `try/finally` 中执行 `plt.close(fig)`，防止并发渲染触发堆损坏或泄漏。
+3. **当前已验证 vs 待验证范围（2026-12-10）**：
+   - **已验证（`0914143` + 12-10 EGL 对照）**：
+     - 全仓编译 `compileall` 退出码 `0`；Python 3.12 `tests/unit` `1,476` 条（`1,466` 通过、`7` 环境跳过、`3` 条缺失 `torch` 前置错误，`0` 业务失败）与 `tests/regression` `60/60` 通过（`3` 跳过）。
+     - 32 路 R1–R9 契约 + P0 OVON `0.9 m` 基线（`dcbb2c6`，`runs/20261210-tool-contracts-32way/`）：`ovon__v2_r09__bounded_gate2` 达 `vp@1.0m = 50.0% / SPL 0.2196`、`vp@0.25m = 40.0% / 0.1516`，`ptok = 35.67M`（较 12-08 `152.31M` 降 76.6%）；GOAT strict 暴露过拒问题（`20.00%–24.44%`）。
+     - 24 路 `soft_confirm` 二次确认软门禁对照（`8310573`，`runs/20261210-soft-confirm-24way/`）：全 6 臂 `TE = 0`、`stop_gate_replan_exhausted = 0`。`goat__soft_tree_graph_r18_gate` 达 **`vp@0.25m = 75.56% / SPL 0.4255`**、**`vp@1.0m = 91.11% / SPL 0.5190`**；`ovon__soft_r09__legacy_gate` 达 **`vp@0.25m = 50.00% / SPL 0.2593`**、**`vp@1.0m = 65.00% / SPL 0.3002`**（`ptok = 9.05M`）。
+   - **待验证 / 未闭环边界**：
+     - `soft_confirm`、超大文件拆分（`0914143`）与本轮文档同步待独立 `gpt-6.2-astra` 只读审阅，R9 尚余 5 项窄 `strict` 待收口；
+     - 当前全部 Habitat EGL 成绩均基于 **3 栋 HM3D 开发子集**与特权底层跟踪器（`comparable_to_unprivileged_leaderboard=false`），未扩样至未见 31 栋或多模型盲测；
+     - 通过 `adapters/dynanav_adapter.py` 接回 Isaac Sim / DynaNav 主线的真实动态物理闭环仍在待验队列。

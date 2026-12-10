@@ -1,6 +1,9 @@
 # 测试入口、边界与逐文件职责
 
-项目自有的自动化验证都在本目录：两条 `unittest` 发现根（`tests/unit`、`tests/regression`）加一组需要 ROS 2/CMake 的原生 fixture（`tests/native/`）；vendored 包自带测试在 `third_party/` 内，不在此处。盘点日期 2026-11-20，基线 `refactor/06-clean-base`（HEAD `5b880b2`）。
+项目自有的自动化验证都在本目录：两条 `unittest` 发现根（`tests/unit`、`tests/regression`）加一组需要 ROS 2/CMake 的原生 fixture（`tests/native/`）；vendored 包自带测试在 `third_party/` 内，不在此处。盘点日期 `2026-12-10`，主基线 `main @ 03189e4`，候选增量 `feat/soft-confirmation-stop-gate @ 0914143`（含 `agent/` 与 `tests/unit/` 超大文件拆分）。
+
+> [!NOTE]
+> 下表第 2 节前半部分保留 `2026-11-20` 干净底座时期的 `61` 个 DynaNav/SLAM 逐条详单作历史对照；截至 `2026-12-10`，`tests/unit/` 已扩展为 **`141` 个 `test_*.py` + `12` 个 `*_fixtures.py`**，Python 3.12 全量实测基线见文末第 3 节与新增模块表。
 
 ## 模块定位与架构层级
 
@@ -15,7 +18,7 @@
 ```text
 tests/
 ├── README.md            # 本文件：命令、环境/skip 语义、逐文件职责
-├── unit/                # 61 个 test_*.py + 7 个 *_fixtures.py（共享 helper，非发现根）
+├── unit/                # 141 个 test_*.py + 12 个 *_fixtures.py（共享 helper，非发现根）
 ├── regression/          # 5 个 test_*.py，跨模块契约与入口闭包
 └── native/              # C++/ROS 原生 fixture，独立 CMake/CTest 或单独脚本，不在两条 unittest 命令内
     ├── dynanav_lio/           # CMakeLists.txt + README.md + 10 个 .cpp（9 个 CTest + 1 个回放工具）
@@ -25,7 +28,7 @@ tests/
     └── yaw_rotation/          # CMakeLists.txt + rotation_acceptance.cpp
 ```
 
-逐文件清单见下一节：93 个 git 跟踪文件全部在表内（含本文件）。
+第 2 节先保留 `2026-11-20` 干净底座 `61` 个基础文件的逐条明细，再补列 Phase 4 / Phase 5 及 `0914143` 拆分新增的 Agent/记忆/SLAM/本体测试与新增共享 fixtures。
 
 ## 逐文件职责
 
@@ -108,6 +111,16 @@ tests/
 | [`scan_worker_acceptance_fixtures.py`](unit/scan_worker_acceptance_fixtures.py) | 执行真实 measured SCAN worker 的受控 ROS/进程 transport（fake ROS 模块 + 子进程封装） | `WorkerRig`、`Process`、`Publisher`、`Node` |
 | [`slam_backend_fixtures.py`](unit/slam_backend_fixtures.py) | 合成世界、轨迹与 spool writer，供 `test_slam_backend_*` 共用 | `SyntheticWorld`、`transform_points`、`pose_error` |
 | [`yaw_acceptance_fixtures.py`](unit/yaw_acceptance_fixtures.py) | 驱动真实 measured-pose 适配器与临时 mailbox 的 yaw 装置 | `YawRig` |
+| [`agent_tool_contracts_fixtures.py`](unit/agent_tool_contracts_fixtures.py) | `0914143` 拆分出的 Agent 工具契约与因果信念转换共享桩 | `agent_tool_contracts` fixture |
+| [`b1_b3_b4_test_fixtures.py`](unit/b1_b3_b4_test_fixtures.py) | `0914143` 拆分出的 B1+B3+B4 集成与等价性测试共享桩 | `b1_b3_b4` fixture |
+| [`llm_transport_test_fixtures.py`](unit/llm_transport_test_fixtures.py) | `0914143` 拆分出的 LLM 传输、指标与记分卡测试共享桩 | `llm_transport` fixture |
+| [`prompt_stop_test_fixtures.py`](unit/prompt_stop_test_fixtures.py) | `0914143` 拆分出的 R1–R9 停止契约与并发/账本测试共享桩 | `prompt_stop` fixture |
+| [`stop_gate_test_fixtures.py`](unit/stop_gate_test_fixtures.py) | `0914143` 拆分出的停前门控与评测不变量测试共享桩 | `stop_gate` fixture |
+
+### `tests/unit/` Phase 4/5 与 `0914143` 拆分增量总览（共 80 个新增/拆分 `test_*.py`，截至 2026-12-10）
+
+- **Agent / Habitat / B1–B4 / 软确认拆分模块**：`test_agent_runtime.py`（1420 行）、`test_streaming_task_agent.py`（433 行）、`test_soft_confirmation_stop_gate.py`（588 行）、`test_agent_tool_contracts.py`（1161 行）+ `test_causal_belief_transitions.py`（862 行）、`test_prompt_stop_contract.py`（1901 行）+ `test_prompt_stop_credentials_r6_r9.py`（1427 行）+ `test_prompt_stop_concurrency_and_ledger.py`（1155 行）、`test_stop_gate_and_eval_invariants.py`（1684 行）+ `test_stop_gate_r6_r8_invariants.py`（667 行）、`test_llm_transport_and_metrics.py`（1161 行）+ `test_official_metrics_and_scorecard.py`（2291 行）、`test_b1_b3_b4_integration.py`（988 行）+ `test_b1_b3_b4_causal_parity.py`（1720 行）+ `test_b1_b3_b4_e2e_parity.py`（1845 行）、`test_habitat_official_episodes.py`（1702 行）、`test_habitat_multi_arm_pool.py`（652 行）、`test_habitat_benchmarks_and_views.py`（832 行）、`test_habitat_memory_runner.py`（384 行）、`test_habitat_frame_geometry.py`（186 行）、`test_habitat_official_protocol.py`（283 行）、`test_habitat_score_evidence.py`（175 行）、`test_habitat_stepper.py`（126 行）、`test_eval_habitat_scorer_protocol.py`（199 行）、`test_eval_habitat_academic_protocol.py`（454 行）；
+- **V4 SLAM / 动态 SLAM / 本体 EKF / 4D 记忆 / 离线重建增量模块**：涵盖 `test_slam_backend_*`、`test_v4_*`、`test_slam_dynamic_*`、`test_proprio_*`（其中 `test_proprio_joint_ekf.py` 依赖 PyTorch，纯 NumPy Python 3.12 环境会报 3 条缺 `torch` 错误）、`test_four_d_*`、`test_tree_graph_*`、`test_hybrid_store_*` 与 `test_offline_recon_assets_*` 等测试文件。
 
 ### `tests/regression/` —— 5 个文件，60 条用例（本次实测 0 失败，3 条按环境跳过）
 
@@ -149,9 +162,9 @@ tests/
 在仓库根目录执行（Python 3.12，`PYTHONPATH=src` 让 `embodied_navigation` 可 import）：
 
 ```sh
-PYTHONPATH=src python3 -B -m compileall -q src scripts
-PYTHONPATH=src python3 -B -m unittest discover -s tests/unit        # 646 tests, OK
-PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 60 tests, OK (skipped=3)
+PYTHONPATH=src python3 -B -m compileall -q src scripts tests
+PYTHONPATH=src python3 -B -m unittest discover -s tests/unit        # 0914143: 1,476 tests -> 1,466 pass, 7 skip, 3 torch-missing errors
+PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 0914143: 60 tests -> OK (skipped=3)
 ```
 
 - `-B`：不写 `__pycache__`，避免污染工作树（本仓库要求运行产物不进 Git）。
@@ -163,7 +176,10 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 60 tests, 
   PYTHONPATH=src:tests/unit python3 -B -m unittest test_layered_mapping.QueryCliTests -v
   ```
 
-- 基线（2026-11-20 本机实测，`refactor/06-clean-base` / `5b880b2`）：unit `Ran 646 tests` → `OK`（0 跳过）；regression `Ran 60 tests` → `OK (skipped=3)`，3 条均为 `test_dynanav_session_collision.FloorSessionRepair` 的 `CPU USD bindings unavailable`。
+- 基线对照（Python 3.12 本机无 PyTorch 环境实测）：
+  - `main @ 03189e4`：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过）。
+  - `feat/soft-confirmation-stop-gate @ 0914143`（拆分后）：unit **`1,476` 条**（`1,466` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 前置错误，`0` 业务失败）；regression **`60` 条**（`57` 通过、`3` 条 `CPU USD bindings unavailable` 跳过）。
+  - 历史上 `refactor/06-clean-base @ 5b880b2` 起步基线为 unit `646` 条、regression `60` 条（`3` 跳过）。
 - 环境相关：skip 既不是通过也不是失败；`rclpy`、USD 绑定、`g++`、外部构建 prefix 缺失时对应用例会如实 skip 或无法构建。换机器后 `Ran`/`skipped` 数字变化属于环境差异，不要直接判定回归。
 - 原生目录：`tests/native/dynanav_lio` 需已安装的 `fast_livo2_core` 与 ROS 2 Jazzy 依赖，构建命令见其 README；构建产物与 CTest 日志写到 `$PROJECT_DATA_ROOT/embodied-navigation/build_cache/` 这类外部目录，不入 Git。
 - 测试之间不共享可变状态：三个子目录是互不 import 的独立发现根，跨文件共用逻辑只通过 `*_fixtures.py` 或同目录 import。

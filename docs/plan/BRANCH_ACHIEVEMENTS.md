@@ -1,8 +1,18 @@
 # 全分支成果全景总览（BRANCH ACHIEVEMENTS）
 
-> 盘点日期：2026-12-04 · 本文档汇总当前仓库唯一 D 路径（Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS）下各活跃工程与科研分支的核心成果、已验证实测数据（Phase 4、Wave 1、Wave 2、B6 三层静态增强及本体动力学 V3 + 6D/9D/12D-OU 联合 EKF）与明确未验证边界，供后续合入评审与实验排期直接检索。
+> 盘点日期：2026-12-10 · 本文档汇总当前仓库唯一 D 路径（Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS）与 Habitat 具身评测支线下的分支演进成果：包括已并入 `main @ 03189e4` 的七大主线（Phase 4 V4 SLAM、B6 动态 SLAM、本体 6D/9D/12D-OU 联合 EKF、B1–B8 记忆/Agent/4D/离线重建）及 `2026-12-10` 候选分支 `feat/soft-confirmation-stop-gate` 的实测边界。
 >
-> 合规口径：仓库内不写任何本机绝对路径，大体积评测与训练产物均存于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`；各分支详细数据流图与排障速查请同步查阅 [docs/architecture/README.md](../architecture/README.md)。
+> 合规口径：仓库内不写任何本机绝对路径，大体积评测与训练产物均存于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`；实时任务队列与历史 24 个已合入分支台账请看 [TASKS.md](TASKS.md)，精确消融水位与禁混比红线请看 [BASELINES.md](BASELINES.md)。
+
+## 0. 2026-12-10 主线合龙与 Agent 最新实测补充
+
+- **`main @ 03189e4` 已吸收 Phase 4 / Phase 5 全主线底座**：原 `V4-PlanarBA`、`B6` 动态 SLAM、`Proprio-EKF`、`B1+B3+B4`、`B5` 离线重建、`B7+B8` 4D 闭环与多路共享场景池均已合入 `main`（详见 [TASKS.md 第 5 节](TASKS.md)）。
+- **2026-12-10 工具契约与二次确认软门禁（`feat/soft-confirmation-stop-gate`）**：
+  - **R1–R9 与 P0 OVON `0.9 m` 基线（`dcbb2c6`，32 路 8 臂）**：将 OVON 停止口径修回 `0.9 m`，验证 `ovon__v2_r09__bounded_gate2` 达 `vp@1.0m = 50.0% / SPL 0.2196`、`vp@0.25m = 40.0% / 0.1516`、`ptok = 35.67M`（较 12-08 `152.31M` 降 76.6%）；同时暴露过严 `strict` 凭证门把 GOAT 记忆延续臂压低至 `20.00%–24.44%`。
+  - **`soft_confirm` 二次确认软门禁（`8310573`，24 路 6 臂）**：`agent/tools/soft_confirmation.py` 允许首停返回多源观测证据并在二次确认轮显式复核后放行，`TE=0`、6 臂全部零熔断。`goat__soft_tree_graph_r18_gate` 取得 **`vp@0.25m = 75.56% / SPL 0.4255`**、**`vp@1.0m = 91.11% / SPL 0.5190`**（45/45 题，比无门 `55.56%` 高 `+20.00 pp`）；`ovon__soft_r09__legacy_gate` 在 `r=0.9m` 取得 **`vp@0.25m = 50.00% / SPL 0.2593`**、**`vp@1.0m = 65.00% / SPL 0.3002`**（20/20 题，仅 `9.05M` prompt tokens）。**严格口径**：以上仍为 3 栋开发楼特权局部规划/导航网格口径（`comparable_to_unprivileged_leaderboard=false`），未扩至未见 31 栋与真实动态物理闭环。
+  - **超大模块拆分（`0914143`）**：拆分 `agent/` 与 `tests/unit/` 内 >105 KB 超大文件，变动文件均 `<= 105 KB`，Python 3.12 单测基线扩展至 `1,476` 条（`1,466` 通过、`7` 环境跳过、`3` 条缺失 `torch` 前置错误）、回归 `60/60` 通过（`3` 跳过）。
+
+> 下文第 1–4 节保留 `2026-12-04` 历史谱系拆解，便于追溯各模块最初来自哪条分支及当时的专题实验结论；当前是否已并入 `main` 以第 0 节与 [TASKS.md](TASKS.md) 为准。
 
 ---
 

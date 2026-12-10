@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> Inventory Date: `2026-12-08` · Unified Full-Module Baseline `feat/unified-main-base` (integrated all 7 mainline modules onto `main @ 16864a6` with merge-audit fix `49b0f5b`, ready to fast-forward `main`) · [中文简版入口](README_zh.md)
+> Inventory Date: `2026-12-10` · Fixed Baseline `main @ 03189e4` · Candidate Integration Branch `feat/soft-confirmation-stop-gate` (shared-scene concurrency + hardened tool contracts + multi-observation soft-confirmation stop gate + oversized file split) · [中文简版入口](README_zh.md)
 
 Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat-Sim HM3D** cognitive/memory benchmarks): simulated sensors → FAST-LIVO2 frontend + V1–V4 Planar BA / dynamic SLAM backend + proprioceptive joint EKF → PCT global + native SCAN local planning → RouteTracker → RoboGauge MoE-CTS locomotion, topped by a unified Embodied Agent runtime (`agent/`), 3D/4D hierarchical hybrid memory (`semantic_mapping/`), offline 3D mesh reconstruction (`offline_recon_assets/`), and multi-camera visualization (`visualization/`).
 
@@ -10,20 +10,20 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav**，唯一固定集成/发布基线是低频更新的 `main`。Gazebo 旧主线（A 路径，`start.py` / `launch/` / `control/` / 私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到 `7ef3cf6`），不要恢复。旧版动态行人参考点为 `ref/dynanav-dynamic-pedestrian @ f62c83c`；当前动态 SLAM 与 4D 场景图能力已通过全新实现集成至本统一底座。
 
-### 1.1 统一全模块基线现状（2026-12-08）
+### 1.1 统一底座与 2026-12-10 最新演进现状
 
-截至 `2026-12-08`，7 大主线模块及全套教程/架构/ADR 文档均已合入 `feat/unified-main-base`（基于 `main @ 16864a6` 并通过合龙审计 `49b0f5b`），待父会话全量测试签核后快进 `main`。必须严格区分**“源码已入库 + CPU/离线或局部实测通过”**与**“尚待完整在线物理闭环 / 外部待摘取”**：
+截至 `2026-12-10`，`main @ 03189e4` 已正式集成 Phase 1–5 全部 7 大主线模块与全套教程/架构/ADR 文档；其后在 `feat/soft-confirmation-stop-gate` 上完成了共享场景高并发、工具契约与传输加固、多观测软确认停门以及超大文件模块化拆分。必须严格区分**“源码与抽样实测已闭环”**与**“尚待独立复审 / 未见扩样 / Isaac 物理闭环”**：
 
-| 模块域 | 已并入本统一底座的能力与已有实测 | 尚待在线闭环 / 后续门槛 |
+| 模块域 | 已验证能力与实测基线 | 尚待闭环 / 后续门槛 |
 | --- | --- | --- |
-| **1. SLAM V4 Planar BA + C++ 加速 + 启动器接线** | `feat/v4-planar-ba-launcher-wiring @ 46b52a9`：V1–V4 重力/定向 Planar BA、`_cpp/slam_backend_accel.cpp` 热路径、`run_dynanav_native_exploration.sh` 默认 V4 接线、PGID 隔离与原子 `MapStore` flock（含 `49b0f5b` 修复）；Isaac `343.72 m / 2,460 KF` 实测 `2.68 cm` online / `2.02 cm` final + R3LIVE/M3DGR + D1–D4，Astra `AUDIT_GO` | **新启动器壳 1 次完整端到端 Isaac GUI 冒烟** |
-| **2. 多算法 SLAM 统一基准** | `exp/slam-baselines-benchmark @ 2b3718f`：`backend/baseline_benchmark.py` + `scripts/eval_slam_baselines.py`，统一 Umeyama SE(3) Online vs Final 基准（`GLIM / IG-LIO / FAST-LIO2 / KISS-ICP / OpenVINS / ORB-SLAM3 / VoxelMap`） | 同步复核新加入数据的 Online/Final 与停靠边界 |
-| **3. 动态 SLAM** | `exp/slam-dynamic-and-generalize @ 5555d55`：3 层半静态驱逐、回溯剪枝、`static_landmarks.py`；`M3DGR_Dynamic01` 仅因果滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | **独立标定段冻结外参复跑**、同序列静态/动态消融与 Isaac 在线动态闭环 |
-| **4. 本体联合 EKF** | `exp/proprio-joint-ekf-tight-coupling @ b494469`：`localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF，完成 Astra A1–A5 / B1–B7 数学与评测修复 | **在线接入 FAST-LIVO2 / Isaac** 并与松耦合对照验收 |
-| **5. 顶层 Embodied Agent + Habitat + B3/B4 记忆** | `fix/memory-retrieval-and-stop-gate @ 3a14185` + `ed5196c`（源自 `a1f888e`）：`agent/`、B1 Habitat 基准、B3 `hybrid_store/`、B4 `tree_graph_retrieval/`、`hierarchical_memory/`、`scene_graph/` 与 `--base-url`；纯 GPU EGL GOAT `68.89%`（`vp@1.0m 91.11%`），OVON `55.0% / 0.3042` | **P0 修复 OVON `--stop-radius-m 1.8 → 0.9`** + 开放词表歧义提示词；5 路并发扩样（GOAT 36 ep / OVON 120 题）与去特权闭环 |
-| **6. 离线 3D 网格重建与资产导出** | `exp/recon-3d-mesh-assets @ 4febc3d`：`semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出） | **保持离线旁路**；固定输入前缀、材质指标与 Isaac USD 导入验收 |
-| **7. 4D 活体场景图与具身闭环 + B2 仲裁** | `feat/4d-memory-and-embodied-loop @ d334324`：`FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | **真实动态行人/目标搬移 Isaac 物理闭环**与动态重访存在率验收 |
-| **8. 外部 Arena 与备份（未并入本底座）** | `arena/memory-retrieval-openvocab @ eb46c0e`（EGL GOAT **`73.33% / SPL 0.4565`**）、`arena/mesh-anchor-reprojection @ e9617ac`、`arena/slam-dynamic-reactivation @ 4759890`；`backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 外部 Arena 候选先过 Astra P1 审查/手术再择优摘取；`backup` 分支 7 天 TTL 至 `2026-12-12`，禁止直接合入 |
+| **1. SLAM V4 Planar BA + C++ 加速 + 启动器**（已入 `main @ 03189e4`） | V1–V4 重力/定向 Planar BA、`_cpp/slam_backend_accel.cpp`、`run_dynanav_native_exploration.sh` 默认 V4 接线、PGID 隔离与原子 `MapStore` flock；Isaac `343.72 m / 2,460 KF` 实测 `2.68 cm` online / `2.02 cm` final + R3LIVE/M3DGR + D1–D4，Astra `AUDIT_GO` | **新启动器壳 1 次完整端到端 Isaac GUI 冒烟** |
+| **2. 多算法 SLAM 统一基准**（已入 `main @ 03189e4`） | `backend/baseline_benchmark.py` + `scripts/eval_slam_baselines.py`，统一 Umeyama SE(3) Online vs Final 基准（`GLIM / IG-LIO / FAST-LIO2 / KISS-ICP / OpenVINS / ORB-SLAM3 / VoxelMap`） | 同步复核新加入数据的 Online/Final 与停靠边界 |
+| **3. 动态 SLAM**（已入 `main @ 03189e4`） | 3 层半静态驱逐、回溯剪枝、`static_landmarks.py`；`M3DGR_Dynamic01` 仅因果滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | **独立标定段冻结外参复跑**、同序列静态/动态消融与 Isaac 在线动态闭环 |
+| **4. 本体联合 EKF**（已入 `main @ 03189e4`） | `localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF，完成 Astra A1–A5 / B1–B7 修复（PyTorch 2.7 `13/13`） | **在线接入 FAST-LIVO2 / Isaac** 并与松耦合对照验收 |
+| **5. 顶层 Agent + 高并发 + 工具契约 + 软门禁**（候选分支 `feat/soft-confirmation-stop-gate @ 0914143`） | 合齐共享 EGL 24–32 路高并发池（`43c5b01`）、9 轮 Astra 审查工具契约/传输/同模型加固（`8d76fab`）、`soft_confirm` 多观测证据包二次确认（`8310573`）与大文件拆分（`0914143`，全仓触达文件 `<= 105 KB`，`1,466/1,476` 单测 + `60/60` 回归）；24 路 3 场景实测全程 `TE=0`、`强杀=0`，GOAT `vp@0.25m` **`75.56% / SPL 0.4255`**（`vp@1.0m 91.11%`），OVON `r=0.9m` 达 **`60%–65% / SPL 0.30`**（Token `-90%+`） | **`soft_confirm` 尚待独立 `gpt-6.2-astra` 只读复审**；R9 遗留 `strict` 模式 5 处极窄边缘项；当前 Habitat 实测仍属 `comparable_to_unprivileged_leaderboard=false`（6 GOAT / 20 OVON 开发抽样 + 360° + 特权跟随），**待扩至全新未见建筑并测试非特权执行器** |
+| **6. 离线 3D 网格重建与资产导出**（已入 `main @ 03189e4`） | `semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出） | **保持离线旁路**；固定输入前缀、材质指标与 Isaac USD 导入验收 |
+| **7. 4D 活体场景图与具身闭环 + B2 仲裁**（已入 `main @ 03189e4`） | `FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | **真实动态行人/目标搬移 Isaac 物理闭环**与动态重访存在率验收 |
+| **8. 外部 Arena 与备份（未合入）** | `arena/memory-retrieval-openvocab @ eb46c0e`（EGL GOAT `73.33% / SPL 0.4565`）、`arena/mesh-anchor-reprojection @ e9617ac`、`arena/slam-dynamic-reactivation @ 4759890`；`backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | Arena 候选待 Astra P1 审查/手术后按需摘取；`backup` 7 天 TTL 至 `2026-12-12`，禁止直接合入 |
 
 阶段状态、验收门槛与完整分支台账见 [ROADMAP](docs/plan/ROADMAP.md) 和 [TASKS](docs/plan/TASKS.md)。
 
@@ -165,7 +165,7 @@ python3 scripts/explore_waypoint_client.py stop --run-dir <RUN>
 # 语法编译检查
 PYTHONPATH=src python3 -B -m compileall -q src scripts
 
-# 单元测试与回归测试（main @ 16864a6 沿用 646/650 + 60 历史记录；统一基线以目标 SHA 现场重跑为准）
+# 单元测试与回归测试（`main @ 03189e4` 基线 `1,330/1,340 + 60`；`feat/soft-confirmation-stop-gate @ 0914143` 实跑 `1,466/1,476 + 60`，7 skip + 3 既有缺 torch）
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 
@@ -191,13 +191,14 @@ python3 docker/build_native.py --execute
 | [AGENTS.md](AGENTS.md) | 硬规则、SHA 绑定测试基线、分支命名与生命周期、数据卷规则、README 维护要求 |
 | [docs/README.md](docs/README.md) | 文档分类索引（权威说明 / 计划 / 教程 / 架构图谱 / 实验历史 / 审查 / 验证 / 依赖） |
 
-### 5.2 分支管理（摘要）
+### 5.2 分支管理（摘要，2026-12-10）
 
 | 分支 | 状态 / 用途 |
 | --- | --- |
-| `main` / `origin/main` | 唯一固定集成与发布基线（`16864a6`，待快进至 `feat/unified-main-base`） |
-| `feat/unified-main-base` | 2026-12-08 统一全模块基线（含 7 大主线模块 + 教程/架构/ADR + 合龙 P1 修复 `49b0f5b`，待全量测试签核后快进 `main`） |
-| 已合入 `feat/unified-main-base` 的 7 大源分支 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9`、`exp/slam-baselines-benchmark @ 2b3718f`、`exp/slam-dynamic-and-generalize @ 5555d55`、`exp/proprio-joint-ekf-tight-coupling @ b494469`、`fix/memory-retrieval-and-stop-gate @ 3a14185` + `exp/step5-habitat-nav @ ed5196c`（源自 `a1f888e`）、`exp/recon-3d-mesh-assets @ 4febc3d`、`feat/4d-memory-and-embodied-loop @ d334324`（快进 `main` 后按第 5.3 节归档/退役） |
+| `main` / `origin/main` | 唯一固定集成与发布基线（`03189e4`，已包含原 `feat/unified-main-base` 全栈底座） |
+| `feat/soft-confirmation-stop-gate` | **最新全能力候选分支**（`0914143` + 文档同步）：串联 `43c5b01`（高并发池）→ `8d76fab`（9 轮 Astra 硬契约）→ `dcbb2c6`（32 路合并压测）→ `8310573`（多观测软确认门，GOAT `75.56%` / OVON `60–65%`）→ `0914143`（大文件拆分 `<= 105 KB`）；待 `gpt-6.2-astra` 独立只读审查后审阅合入 `main` |
+| `feat/shared-scene-high-concurrency @ 43c5b01` · `feat/agent-tool-contracts-and-stop-gate @ 8d76fab` · `exp/validate-tool-contracts-32way @ dcbb2c6` | 上述演进链的中间里程碑分支，现已完整收拢为 `feat/soft-confirmation-stop-gate` 的历史祖先 |
+| 已完整并入 `main @ 03189e4` 的 24 条历史分支 | 含 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring @ 46b52a9`、`exp/slam-baselines-benchmark @ 2b3718f`、`exp/slam-dynamic-and-generalize @ 5555d55`、`exp/proprio-joint-ekf-tight-coupling @ b494469`、`fix/memory-retrieval-and-stop-gate @ 3a14185`、`exp/step5-habitat-nav @ ed5196c`、`exp/recon-3d-mesh-assets @ 4febc3d`、`feat/4d-memory-and-embodied-loop @ d334324` 等（`ahead_of_main=0`，待用户集中退役） |
 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合并或清理 |
 | 外部 Arena 待摘取候选 | `arena/memory-retrieval-openvocab @ eb46c0e`、`arena/mesh-anchor-reprojection @ e9617ac`、`arena/slam-dynamic-reactivation @ 4759890`、`arena/agent-reachability-feedback @ 830aac1`、`arena/tool-result-budget @ 6bd2dc7`、`arena/dynamic-history-consistency @ 4ca4aae`（均待 Astra P1 审查/手术后按需摘取） |
 

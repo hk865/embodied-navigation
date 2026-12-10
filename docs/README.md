@@ -1,16 +1,16 @@
 # 工程文档索引
 
-本目录是工程文档与证据的入口：活体开发计划、当前功能说明、模块教程、历史实验记录、审查与验证回执、依赖与部署专题。文档不参与运行时，也没有代码读取本目录。盘点日期 `2026-12-08`，统一全模块基线 `feat/unified-main-base`（基于 `main @ 16864a6`，已合齐 V4 Planar BA 启动器、多算法 SLAM 基准、动态 SLAM、本体 EKF、Agent/Habitat + B3/B4 + 3a14185 修复、离线 3D 重建与 4D 记忆闭环）。
+本目录是工程文档与证据的入口：活体开发计划、当前功能说明、模块教程、历史实验记录、审查与验证回执、依赖与部署专题。文档不参与运行时，也没有代码读取本目录。盘点日期 `2026-12-10`，主基线为 `main @ 03189e4`（已合入 V4 Planar BA 启动器、多算法 SLAM 基准、动态 SLAM、本体 EKF、Agent/Habitat + B3/B4、离线 3D 重建与 4D 记忆闭环），候选分支 `feat/soft-confirmation-stop-gate` 在其之上完成了 R1–R9 / `soft_confirm` 二次确认软门禁与 `agent/`/`tests/unit/` 超大文件拆分。
 
 ## 开发计划入口（新会话先读）
 
 - [开发路线图 ROADMAP](plan/ROADMAP.md)：唯一主线（D 路径）、七层架构边界、Phase 1–5 里程碑与当前状态、分支归属、数据卷约定。
 - [活体任务板 TASKS](plan/TASKS.md)：已完成 / 进行中 / 待办队列与分支台账，每条任务带建议角色、对应模块与验收标准。
 - [外部与内部基线总表 BASELINES](plan/BASELINES.md)：外部顶会论文标杆（`SuperNav` / `SuperMap` / `CGFM-Nav` / `GLIM` 等）与我方 L1–L7 最新实测对照、本机算力红线与禁混比规则。
-- [活跃分支测试计划 TEST_PLANS](plan/TEST_PLANS.md) 与 [专项实验设计 BRANCH_EXPERIMENTS](plan/BRANCH_EXPERIMENTS.md)：各模块验收清单与分组实验排期。
+- [活跃分支测试计划 TEST_PLANS](plan/TEST_PLANS.md) 与 [专项实验设计 BRANCH_EXPERIMENTS](plan/BRANCH_EXPERIMENTS.md)：历史阶段验收清单与专项实验排期。
 - 专题调研与决策蓝图 `plan/research/`：[2026-11 学术创新查重与论文方向总评](plan/research/2026-11-novelty-audit-and-directions.md)、[VLN 评测真相与演进总纲](plan/research/2026-11-vln-perception-memory-strategy-synthesis.md)、[3D/4D 空间表征与算力 Trade-Off](plan/research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR 深度调研蓝图](plan/research/adr-0002-0003-0004-survey.md)、[四大方向入门精讲与总施工图](plan/research/four-directions-roadmap-and-blueprint.md)。
 - [全分支模块与数据流排障图谱](architecture/README.md) 与模块教程：[Agent 技能/工具/视频流与记忆教程](agent-tutorial/README.md) · [SLAM 前端至 V4 后端教程](slam-tutorial/README.md)。
-- 架构决策记录 `plan/adr/`（5 篇）：[ADR-0001](plan/adr/0001-livo-yaw-pipeline-overlap.md) · [ADR-0002](plan/adr/0002-embodied-agent-async-and-map-outlook.md) · [ADR-0003](plan/adr/0003-streaming-fork-control-and-semantic-scene-graph.md) · [ADR-0004](plan/adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) · [ADR-0005](plan/adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)。
+- 架构决策记录 `plan/adr/`（6 篇）：[ADR-0001](plan/adr/0001-livo-yaw-pipeline-overlap.md) · [ADR-0002](plan/adr/0002-embodied-agent-async-and-map-outlook.md) · [ADR-0003](plan/adr/0003-streaming-fork-control-and-semantic-scene-graph.md) · [ADR-0004](plan/adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) · [ADR-0005](plan/adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) · [ADR-0006](plan/adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)。
 - 协作、分支与提交规则以 [AGENTS.md](../AGENTS.md) 为准；项目整体入口见根 [README.md](../README.md)。
 
 `docs/plan/` 是 2026-11-20 文档重建时新增的活体计划目录（2026-11-21 起含 `plan/adr/` 架构决策记录），会随阶段推进更新；本文件其余各节是**相对稳定**的说明与历史证据索引。

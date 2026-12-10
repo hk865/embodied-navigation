@@ -1,6 +1,6 @@
 # 全栈外部论文标杆与内部基线总表（BASELINES）
 
-> 盘点日期：`2026-12-08` · 统一全模块基线：`feat/unified-main-base`（基于 `main @ 16864a6` 合龙 7 大主线模块，待快进 `main`） · 相关入口：[README.md](../../README.md) · [AGENTS.md](../../AGENTS.md) · [ROADMAP.md](ROADMAP.md) · [TASKS.md](TASKS.md)
+> 盘点日期：`2026-12-10` · 固定集成基线：`main @ 03189e4` · 最新实测候选：`feat/soft-confirmation-stop-gate @ 8310573 / 0914143` · 相关入口：[README.md](../../README.md) · [AGENTS.md](../../AGENTS.md) · [ROADMAP.md](ROADMAP.md) · [TASKS.md](TASKS.md)
 >
 > 本文件作为 `main` 的常驻一等公民文档，统一维护 **2025–2026 外部顶会/预印本标杆** 与 **我方 L1–L7 内部最新实测水位**，并显式标出所有**评测口径差异与禁混比红线**。早期专题调研与 ADR 设计文档（`docs/plan/research/`、`docs/plan/adr/0001–0006`）均已随本轮合龙并入统一底座。
 
@@ -23,7 +23,7 @@
 
 ---
 
-## 3. 外部标杆论文 vs 我方最新实测总览（2026-12-08）
+## 3. 外部标杆论文 vs 我方最新实测总览（2026-12-10）
 
 ### 3.1 Agent 决策、工具与开放词汇导航（L7 — GOAT-Bench / HM3D-OVON / ObjectNav）
 
@@ -43,6 +43,9 @@
 | *我方 `step-5 surround4`*<br>（`ed5196c` 已入统一底座，`step-5` 纯 GPU EGL） | *M1–M4 + `step-5`（过夜 10 臂实测）*（**水位参考**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | *`48.89%`* | *`34.20%`* | 同条件纯 GPU EGL 耗时 `7h31m`、路径 `501.7m`、`description 28.6%`，**明显落后 `ds41`**（早先 `Mesa` 抽样为 `62.2% / 45.4%`） |
 | *我方 `arena/memory-retrieval-openvocab`*<br>（`eb46c0e` **外部候选**，`ds41` 纯 GPU EGL） | *记忆检索与开放词汇增强*（**水位参考，待 Astra P1 审查**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | ***`73.33%`*** (`33/45`) | ***`45.65%`*** | **2026-12-08 新纪录**：`OSR 82.22%`（`object 85.7%`、`description 57.1%`、`image 76.5%`）；**头号优先摘取**（需先过 Astra P1 审查） |
 | *我方 `arena/agent-reachability-feedback` / `tool-result-budget`*<br>（`830aac1` / `6bd2dc7` **外部候选**，纯 GPU EGL） | *可达性反馈 / 工具预算消融*（**水位参考**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | *`51.11%` / `57.78%`* | — | 真实 EGL 实证了 Astra P1 警告：虽路径更短但 `0.25m` SR 明显回落；**需先做 Astra P1 手术** |
+| *我方 `bounded_gate2` 硬停门基线*<br>（`main @ 03189e4`，`12-08` 20 路纯 GPU EGL） | *无限/有限停门（修复前，双网关同模）*（**水位参考**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | *`68.89%`* | *`42.13%`* | `vp@1.0m 80.00%`、`OSR 84.4%`、`TE=3` |
+| *我方 `strict` 硬凭据门（`dcbb2c6`，`12-10` 32 路 EGL）*<br>`goat__v2_tree_graph_r18` / `bounded_gate2_r18` / `no_carryover` | *9 轮 Astra 严苛硬凭据门反例*（**水位参考**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | *`22.22%` / `20.00%` / `44.44%`* | *`7.47%` / `8.48%` / `19.68%`* | `OSR` 仍达 **`80.0%` / `73.3%` / `73.3%`**，`image` SR 跌至 `6%–12%`、`150–175M` tokens，实证硬凭据门对真实参考图/描述过杀 |
+| ***我方 `soft_confirm` 多观测软门禁（`8310573`，`12-10` 24 路 EGL）***<br>`goat__soft_tree_graph_r18_gate` / `r09_gate` / `r18_nogate` / `no_carryover` | ***多观测证据包 + 二次确认软门禁（最新最优）***（**水位参考，待 Astra 复审**） | *6 ep / 45 子任务抽样* | ***4 相机 360° + 特权 NavMesh*** | ***`75.56%`*** / `68.89%` / `55.56%` / `53.33%` | ***`42.55%`*** / `31.84%` / `31.60%` / `15.11%` | **`vp@1.0m 91.11%` / `OSR 86.7%`、`TE=0`、`强杀=0`**；比 `nogate`（`55.56%`）高 **`+20.0 pp`**（`image 82.3%` vs `52.9%`），比 `no_carryover`（`53.33%`）高 **`+22.23 pp`** |
 
 #### B. HM3D-OVON（`val_unseen`，官方主口径 `vp_geo_1_0m`）
 
@@ -60,8 +63,10 @@
 | *我方 `arena/memory-retrieval-openvocab`*<br>（`eb46c0e` **外部候选**，`ds41` 纯 GPU EGL） | *记忆检索与开放词汇增强*（**水位参考，待 Astra P1 审查**） | *20 eps 抽样* | ***4 相机 360° + 特权 NavMesh*** | *`55.0%`* | *`30.80%`* | 路径 `135.5 m`、耗时 `42m`；叠加 `--stop-radius-m 1.8 → 0.9` 后待重测 |
 | *我方 `tree_graph__surround4 + --pre-stop-sensor-gate`*<br>（`3a14185`，EGL） | *叠加 S1 停前门控消融*（**水位参考**） | *20 eps 抽样* | ***4 相机 360° + 特权 NavMesh*** | *`50.0%`* | *`18.8%`* | **`0 m` 秒停清零**，但 83 次拒停拖累效率；待调优拒停阈值 |
 | *我方 `step-5 surround4`*<br>（`ed5196c` 已入统一底座，EGL，无思考默认档） | *M1–M4 + `step-5`*（**水位参考**） | *20 eps 抽样* | ***4 相机 360° + 特权 NavMesh*** | *`55.0%`* | *`28.4%`* | **`false_stops=5`、`0 m` 失败为 `0`**；较 `SuperNav`（120 题）仍差 `-18.3 pp`（1m） |
+| *我方 `r09 bounded_gate2` 对比链（纯 GPU EGL，`r=0.9m`）*<br>12-08 (`03189e4`) → 12-10 (`dcbb2c6` 32 路) | *停门未修崩盘 → 9 轮契约修复恢复*（**水位参考**） | *20 eps 抽样* | ***4 相机 360° + 特权 NavMesh*** | *`30.0%` → **`50.0%`*** | *`7.08%` → **`21.96%`*** | `0.25m` `10.0% → 40.0%`（SPL `0.0155 → 0.1516`），Token `152.31M → 35.67M`（`-76.6%`） |
+| ***我方 `soft_confirm` 多观测软门禁（`8310573`，`12-10` 24 路 EGL）***<br>`ovon__soft_r09__legacy_gate` / `tree_graph_gate` | ***`r=0.9m` 多观测证据包二次确认（最新最优）***（**水位参考，待 Astra 复审**） | *20 eps 抽样* | ***4 相机 360° + 特权 NavMesh*** | ***`65.0%`*** / ***`60.0%`*** | ***`30.02%`*** / ***`30.05%`*** | **`0.25m` SR `50.0%` / `45.0%`（SPL `0.2593` / `0.2412`）**、**`TE=0`、强杀 `0`**、Token **`9.05M` / `14.63M`**（降 `90%–94%`）；待扩至 120 题未见集与非特权复测 |
 
-*(注：2026-12-08 过夜 10 臂纯 GPU EGL 实测全 10 臂 `rc=0`、`replay=0`；早先 `formal_v2_precise` 8 臂原始汇总位于数据卷 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261205-b1-b3-b4-ablation/formal_v2_precise/all_8_arms_summary.json`。同期关注论文另含 `ASENA` (`arXiv:2609.39207`)、`AgenticNav` (`arXiv:2606.10577`)、`EvoNav` (`arXiv:2611.22321`)、`NaVILA`、`TIC-VLA`。)*
+*(注：2026-12-08 过夜 10 臂（`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261208-ablation-5way/`）、2026-12-10 32 路 8 臂（`runs/20261210-tool-contracts-32way/`）及 2026-12-10 24 路软门禁 6 臂（`runs/20261210-soft-confirm-24way/`）全部 `rc=0` 落盘；早先 `formal_v2_precise` 8 臂汇总位于 `runs/20261205-b1-b3-b4-ablation/formal_v2_precise/all_8_arms_summary.json`。同期关注论文另含 `ASENA` (`arXiv:2609.39207`)、`AgenticNav` (`arXiv:2606.10577`)、`EvoNav` (`arXiv:2611.22321`)、`NaVILA`、`TIC-VLA`。)*
 
 ---
 
@@ -107,13 +112,12 @@
 
 ## 5. 下一阶段“对齐外部标杆”的最小验证清单
 
-1. **OVON 对标 `SuperNav`（缩小 `-18.3 pp` 差距）**：
-   - **P0 必改（已登记 `TASKS.md`）**：把 OVON 运行半径从 `--stop-radius-m 1.8` 修正为 **`0.9 m`**（代码侧按 `parity_profile` 校验防再复发），并在提示词/停前核验中显式区分 **独立块毯（area rug）vs 满铺地毯地板**、**独立中岛（freestanding island）vs 靠墙橱柜**，以及楼梯口停靠防踏出 NavMesh；
-   - `3a14185` 已验证 `--pre-stop-sensor-gate` 可将 `0 m` 秒停清零（但 83 次无限拒停拖累效率至 `50.0% / 18.8%`）；下一步将拒停改为“触发换视角主动感知 + 有界退出”；
-   - 按 **5 路并发规范**扩至与 `SuperNav` 同口径的 `120` 题 360° 冻结清单，并单独测试非特权离散执行器掉点。
-2. **GOAT 对标 `CGFM-Nav`（冲刺 `73.3%` 新纪录并补齐 `description` 与去特权）**：
-   - `3a14185`（`ds41`）纯 GPU EGL `surround4` 已入库 **`68.89% / 38.82%`**（`vp@1.0m 91.11%`，`false_stops=4`），`step-5 @ ed5196c` 纯 EGL 为 `48.89% / 34.20%`（明显落后 `ds41`）；
-   - 外部候选 `arena/memory-retrieval-openvocab @ eb46c0e`（`ds41` 纯 GPU EGL）进一步达到 **`73.33% (33/45) / SPL 0.4565 / OSR 82.22%`**（`object 85.7%`、`description 57.1%`、`image 76.5%`），经 **Astra P1 审查与手术**后优先摘取，并按 5 路并发扩至与 `CGFM-Nav` 同口径的 `36 ep` 冻结清单及非特权局部规划复验。
+1. **OVON 对标 `SuperNav`（当前 `60%–65% / 0.30`，仍待扩样与去特权）**：
+   - `--stop-radius-m 0.9`、`soft_confirm` 多观测软门禁与工具契约修复已将 20 集同题抽样从 `30.0% / 0.0708` 推升至 **`60.0%–65.0% SR / 0.3002–0.3005 SPL`**（`TE=0`、Token `-90%+`）；同时遗留一处值得归因的现象：在短单目标 20 集 OVON 上 `legacy_gate`（65%）仍略高过 `tree_graph_gate`（60%）；
+   - 下一步先对 `soft_confirm` 完成 **`gpt-6.2-astra` 独立只读审查**，随后用 **24 路 3 共享场景** 扩至与 `SuperNav` 同口径的 `120` 题**全新未见建筑**清单，并单独实测非特权离散执行器掉点。
+2. **GOAT 对标 `CGFM-Nav`（当前 `75.56% / 0.4255`，仍待未见扩样与去特权）**：
+   - `goat__soft_tree_graph_r18_gate @ 8310573` 已在同一 6 集 / 45 子任务开发集取得 `vp@0.25m` **`75.56% / SPL 0.4255`**（`vp@1.0m 91.11%`），并定量证明“传感器软证据包（`+20.0pp`）”与“跨题记忆（`+22.23pp`）”双增益；
+   - 必须诚实守住口径红线：该数字仍来自 `6 ep / 45 subtasks` + `360°` + `privileged_navmesh_follower`，**不可直接宣称全面超越无特权全量榜单的 `CGFM-Nav` (`63.0%`)**；下一步须按 **24 路 3 场景** 扩跑至 `36 ep` 未见建筑清单、评估去特权规划掉点，并让 `gpt-6.2-astra` 审查后对比/酌情摘取外部 `arena/memory-retrieval-openvocab @ eb46c0e`。
 3. **4D 记忆对标 `SuperMap` & SLAM 对标 `GLIM / IG-LIO`**：
    - 完成 V4 新启动器壳 **1 次完整端到端 Isaac GUI 冒烟**；
    - 完成 `Dynamic01` 独立外参标定复跑，并在 Astra P1 手术后摘取 `arena/mesh-anchor-reprojection @ e9617ac`（RMSE `0.6057 → 0.1085 m`）与 `arena/slam-dynamic-reactivation @ 4759890`（`static_recovery_rate 0.0569 → 0.8003`）；
