@@ -15,9 +15,13 @@ from world_transport_fixtures import InMemoryFake
 
 
 class DynaNavWorldContracts(unittest.TestCase):
+    def setUp(self):
+        td = TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.run_dir = Path(td.name)
+
     def test_legacy_tool_order_and_query(self):
-        run = Path(self.enterContext(TemporaryDirectory()))
-        adapter = DynaNavAdapter(run)
+        adapter = DynaNavAdapter(self.run_dir)
         self.addCleanup(adapter.close)
         tools = {s.name: fn for s, fn in adapter.build_tools()}
         self.assertEqual(list(tools), ["navigate_to", "scan_surroundings", "maneuver", "query_world", "finish_task"])
@@ -26,7 +30,7 @@ class DynaNavWorldContracts(unittest.TestCase):
         self.assertIn("arbiter_metrics", summary.payload)
 
     def test_shared_evidence_and_bound_stop_policy(self):
-        run = Path(self.enterContext(TemporaryDirectory()))
+        run = self.run_dir
         world = InMemoryFake(run)
         self.assertIsInstance(world, MemoryWorldPort)
         image = run / "keyframe.png"

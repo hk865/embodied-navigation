@@ -1595,6 +1595,12 @@ class OpenCodeToolChatClient:
                             reusable = not resp.read1(1)
                         except (OSError, http.client.HTTPException):
                             reusable = False
+                elif reusable and conn.sock is not None and not resp.chunked and resp.length == 0 and not resp.isclosed():
+                    # 定长正文读尽后，Python 3.9 的 read1 仍可能保留响应流。
+                    try:
+                        reusable = not resp.read(1)
+                    except (OSError, http.client.HTTPException):
+                        reusable = False
                 reusable = reusable and not resp.will_close and resp.isclosed() and not resp.length
                 resp.close()
             else:

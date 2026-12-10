@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import wraps
-import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch
 
+from embodied_navigation.common.runtime_io import sha256_file
 from embodied_navigation.project import project_root
 from embodied_navigation.robot.unitree.robogauge.contract import (
     MODEL_SHA256, NATIVE_NAMES, OFFICIAL_NAMES, Q0, joint_indices,
@@ -140,8 +140,7 @@ class PolicyMixtureSampler:
     def _load_student(self):
         import torch
 
-        with self.student_path.open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        actual = sha256_file(self.student_path)
         if actual != STUDENT_SHA256:
             raise ValueError(f"Student model SHA256 mismatch: {actual}")
         self.student = torch.jit.load(str(self.student_path), map_location=self.device).eval()

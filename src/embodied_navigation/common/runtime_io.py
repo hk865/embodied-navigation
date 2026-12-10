@@ -5,6 +5,7 @@ expires at the unchanged consumer watchdog, rather than becoming fresh on write.
 """
 
 from __future__ import annotations
+import hashlib
 import json
 from typing import Any
 import os
@@ -13,6 +14,15 @@ import queue
 import tempfile
 import threading
 import time
+
+
+def sha256_file(path: str | Path) -> str:
+    """分块读取文件并返回 SHA-256 十六进制摘要。"""
+    with Path(path).open("rb") as stream:
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(65536), b""):
+            hasher.update(chunk)
+        return hasher.hexdigest()
 
 
 def load_json(path: str | Path) -> Any:

@@ -1,13 +1,12 @@
 """采集与训练共用的数据卷定位、配置及运行收据。"""
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-from embodied_navigation.common.runtime_io import atomic_write_text, load_json
+from embodied_navigation.common.runtime_io import atomic_write_text, load_json, sha256_file
 from embodied_navigation.project import project_root
 
 from .contract import PolicyMixSpec, TerrainMixSpec
@@ -59,8 +58,7 @@ def write_manifest(directory, config, **extra):
     for name in changed:
         file = root / name
         if file.is_file() and not file.is_symlink():
-            with file.open("rb") as stream:
-                hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            hashes[name] = sha256_file(file)
     receipt = {"branch": git("branch", "--show-current"), "commit": git("rev-parse", "HEAD"),
                "worktree": git("status", "--porcelain"), "worktree_files_sha256": hashes, "config": config,
                "command": sys.argv, **extra}

@@ -1,9 +1,10 @@
 """按回合隔离训练和验证数据，保存验证似然最优的运动观测器。"""
 
-import hashlib
 import json
 import math
 from pathlib import Path
+
+from embodied_navigation.common.runtime_io import sha256_file
 
 from .dataset import MotionWindowDataset
 from .model import heteroscedastic_motion_loss
@@ -85,8 +86,7 @@ def train_observer(dataset_dir, output_dir, config_path, init_mode=None, smoke=F
             raise ValueError("from_airio_backbone 需要 --airio-checkpoint")
         source = Path(source).expanduser().resolve()
         keys = model.load_airio_backbone(source)
-        with source.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = sha256_file(source)
         transfer = {"checkpoint": str(source), "sha256": digest, "loaded_keys": keys}
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=options["learning_rate"])

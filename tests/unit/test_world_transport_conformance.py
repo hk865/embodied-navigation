@@ -17,9 +17,14 @@ from world_transport_fixtures import InMemoryFake
 
 
 class WorldTransportConformance(unittest.TestCase):
+    def _temp_dir(self):
+        td = TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return Path(td.name)
+
     def test_fake_and_mailbox_expose_same_waypoint_units(self):
         fake = InMemoryFake()
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = self._temp_dir()
         adapter = DynaNavAdapter(root)
         self.addCleanup(adapter.close)
         adapter.mailbox.mkdir()
@@ -35,7 +40,7 @@ class WorldTransportConformance(unittest.TestCase):
         self.assertEqual(fake.goals, [tuple(goal)])
 
     def test_camera_world_uses_injected_vision_and_shared_tools(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = self._temp_dir()
         fake = InMemoryFake()
         world = HabitatWorldDaemon(sim=fake.sim, output_dir=root, vision_client=fake)
         self.assertIsInstance(fake, VisionProvider)
@@ -56,7 +61,7 @@ class WorldTransportConformance(unittest.TestCase):
         self.assertTrue(history.images[0].path.is_file())
 
     def test_landmark_uses_only_world_frame_contract(self):
-        fake = InMemoryFake(Path(self.enterContext(TemporaryDirectory())))
+        fake = InMemoryFake(self._temp_dir())
         fake.vision_has_seg = False
         tools = dict((spec.name, handler) for spec, handler in build_agent_tools(
             daemon=fake, active_target_getter=lambda: "lamp", step_goal_fn=fake.submit_goto,

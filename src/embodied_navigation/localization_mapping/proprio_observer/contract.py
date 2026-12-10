@@ -1,5 +1,7 @@
 """本体历史、运动先验和采样配比的数组契约。"""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from numbers import Integral, Real
 from types import MappingProxyType

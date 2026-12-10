@@ -170,7 +170,9 @@ class RetrievalProperties(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from world_transport_fixtures import InMemoryFake
 
-        output_dir = Path(self.enterContext(TemporaryDirectory()))
+        td = TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        output_dir = Path(td.name)
         daemon = habitat_daemon.HabitatWorldDaemon(
             sim=InMemoryFake().sim, output_dir=output_dir, stop_radius_m=1.0,
             memory_backend='tree_graph', **options)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import bisect
-import itertools
 import json
 import math
 import statistics
@@ -60,7 +59,7 @@ def period_from(rows, key, explicit=None):
     if number(explicit) and explicit > 0:
         return float(explicit), "result_metadata"
     stamps = [r[key] for r in rows if number(r.get(key))]
-    gaps = [b - a for a, b in itertools.pairwise(stamps) if b > a]
+    gaps = [b - a for a, b in zip(stamps, stamps[1:]) if b > a]
     return (
         (statistics.median(gaps), "median_recorded_interval")
         if gaps

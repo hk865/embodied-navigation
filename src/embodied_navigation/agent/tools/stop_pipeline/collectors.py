@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-from pathlib import Path
 from typing import Any
 
+from embodied_navigation.common.runtime_io import sha256_file
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import label_morphology_match
 
 from .types import Evidence, EvidenceBundle, optional_score
@@ -153,8 +152,7 @@ class Modality(FrameCollector):
 def file_digest(path):
     if path:
         try:
-            with Path(path).open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest()
+            return sha256_file(path)
         except OSError:
             return None
     return None
