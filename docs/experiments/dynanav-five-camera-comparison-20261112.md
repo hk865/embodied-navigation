@@ -49,7 +49,7 @@
 
 ## 五台真实运行
 
-成功 run：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_count_ab_20261112/five_retry1_20s`，domain 226。保持前相机原产品、分辨率、内外参和原生单前相机 SLAM 输入；共用同一个 RTX LIO 与 native 快照导出核心。
+成功 run：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_count_ab_20261112/five_retry1_20s`，domain 226。保持前相机原产品、分辨率、内外参和原生单前相机 SLAM 输入；共用同一个 RTX LIO 与 native 快照导出核心。
 
 - 20 仿真秒，4,000 物理步，capture exit 0。
 - 每路接受 199 个原生帧，归档 20 对 RGB/深度，五台合计 100 对；无无效绑定帧、采集错误或残留 pending。
@@ -137,7 +137,7 @@ MULTICAMERA_OBSERVATION=1 MULTICAMERA_COUNT=5 \
 
 14 项多相机 CPU 测试（含新增五台几何、原前相机保持不变及五图归档测试）、7 项 RTX source 测试、12 项入口测试均通过，launcher shell 语法检查通过；native 回放目标已重新构建并实际运行五路数据，旧六台结果也通过新版审计。
 
-证据目录：`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_count`。
+证据目录：`${HOME}/Documents/Codex/2026-11-12/task/multicamera_count`。
 
 - `comparison_summary.json`、`layout_comparison.json`、`native_gf_fov_check.json`：实际结果、理想几何与 SDK FOV 验证。
 - `retry1/audit/`、`fixed5.jsonl`、`exposure5.jsonl`、`fixed_detail/`、`exposure_detail/`：每路实际视觉更新、协方差和原生像素记录。

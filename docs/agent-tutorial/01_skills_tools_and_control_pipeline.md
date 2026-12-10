@@ -60,9 +60,9 @@ Skill 是给大模型加载的「具身操作手册 + 标准化辅助脚本包�
 
 | 文件 | 角色与职责 |
 |---|---|
-| [SKILL.md](file:///home/hyh001/projects/1.Project/embodied-navigation/.agents/skills/dynanav-explore/SKILL.md) | **主规则与战术手册**：定义传感器真源红线、3D/2D 读图规范、ZUPT 停驻卫生（思考时保持静止避免微抖）、360° 全景 `scan` 时机、`maneuver` 门框脱困与直接爬楼流程、以及诚实覆蓋率台账要求。 |
-| [references/native-interface.md](file:///home/hyh001/projects/1.Project/embodied-navigation/.agents/skills/dynanav-explore/references/native-interface.md) | **接口契约与 SOP 命令速查**：精确列出每个状态文件（`observation.json`、`receipts.jsonl`、`operator_map/latest.json`、`operator_grid/*.npz`）的字段语义、坐标系约定和启动/退出校验步骤。 |
-| [references/two-floor-exploration-prompt.md](file:///home/hyh001/projects/1.Project/embodied-navigation/.agents/skills/dynanav-explore/references/two-floor-exploration-prompt.md) | **跨楼层长任务 Prompt 模板**：固化两层楼（地下室 + 楼梯 + 二楼全房间）自主探索的任务编排模板与预算参数（`--until-stopped --backend-pose --pct-max-grid-cells 8000000`）。 |
+| [SKILL.md](file://${PROJECT_ROOT}/.agents/skills/dynanav-explore/SKILL.md) | **主规则与战术手册**：定义传感器真源红线、3D/2D 读图规范、ZUPT 停驻卫生（思考时保持静止避免微抖）、360° 全景 `scan` 时机、`maneuver` 门框脱困与直接爬楼流程、以及诚实覆蓋率台账要求。 |
+| [references/native-interface.md](file://${PROJECT_ROOT}/.agents/skills/dynanav-explore/references/native-interface.md) | **接口契约与 SOP 命令速查**：精确列出每个状态文件（`observation.json`、`receipts.jsonl`、`operator_map/latest.json`、`operator_grid/*.npz`）的字段语义、坐标系约定和启动/退出校验步骤。 |
+| [references/two-floor-exploration-prompt.md](file://${PROJECT_ROOT}/.agents/skills/dynanav-explore/references/two-floor-exploration-prompt.md) | **跨楼层长任务 Prompt 模板**：固化两层楼（地下室 + 楼梯 + 二楼全房间）自主探索的任务编排模板与预算参数（`--until-stopped --backend-pose --pct-max-grid-cells 8000000`）。 |
 | `scripts/dynanav_sop.py` | **标准操作封装脚本**：提供 `status` / `launch` / `snapshot` / `goto` / `wait` / `cancel` / `stop` / `note` / `verify-exit` 子命令；自动保存原始证据清单（provenance manifest），生成视觉优先的 2D 标注地图与 3D 多视角投影。 |
 | `scripts/record_current_lio_cloud.py` | **只读实测点云采集器**：严格按整数时间戳配对 `/dynanav/rtx_livo/cloud_registered_full` 与 `/dynanav/rtx_livo/aft_mapped_to_init`，输出 `measured_partial_cloud.npz/.ply` 供 3D 视图渲染，不发任何控制指令。 |
 
@@ -89,10 +89,10 @@ Skill 是给大模型加载的「具身操作手册 + 标准化辅助脚本包�
 
 | 工具 / 模块 | 路径 | 输入 → 输出 | 核心价值 |
 |---|---|---|---|
-| **视觉优先 2D 叠加图渲染器** | [visual_map_overlay.py](file:///home/hyh001/projects/1.Project/embodied-navigation/src/embodied_navigation/planning/exploration/visual_map_overlay.py) | 实测 `operator_grid` + 估计轨迹 + 机器人位姿 → `height_chart_000.png`（全局）+ `height_chart_000_local.png`（±6 m 局部特写）+ `candidates` 坐标表 | 把 Go2 真实机身轮廓（`0.70 m × 0.31 m` 按 yaw 旋转）、`0.60 m` 原地转向安全圆（绿=可原地 `scan`、红=狭窄禁转）、同层已走轨迹、以及程序自动投影的 2D 可达候选点（`F1..F6` 未探索前沿、`W1..W4` 开阔方向）直接画在图上，让 VLM **“看图直接选点”**，彻底省去手写脚本算坐标。 |
-| **只读前沿候选生成器** | [scripts/dynanav_exploration.py](file:///home/hyh001/projects/1.Project/embodied-navigation/scripts/dynanav_exploration.py) + [waypoint_candidates.py](file:///home/hyh001/projects/1.Project/embodied-navigation/src/embodied_navigation/planning/exploration/waypoint_candidates.py) | `operator_map/level_*.json` + 实测点云 → 按信息增益排序的候选点列表 | 纯只读建议工具（绝不自动下发 `goto`），在离开当前楼层前做 2D 前沿漏检审计，避免遗漏半掩房门后的未访区域。 |
-| **路由信息增益评估** | [route_information.py](file:///home/hyh001/projects/1.Project/embodied-navigation/src/embodied_navigation/planning/exploration/route_information.py) | 候选轨迹 + 实测占据网格 → 沿途未知区域覆盖增益分数 | 量化评估哪条探索支路能看到最多新空间。 |
-| **一键仿真探索启动器** | [scripts/run_dynanav_native_exploration.sh](file:///home/hyh001/projects/1.Project/embodied-navigation/scripts/run_dynanav_native_exploration.sh) | `--until-stopped --backend-pose --backend-config <json> --pct-max-grid-cells 8000000` | 统一拉起 Isaac Sim、FAST-LIVO2 前端、V4 SLAM 后端、PCT/SCAN 规划器、RouteTracker、OperatorMap 与（可选）RViz2。 |
+| **视觉优先 2D 叠加图渲染器** | [visual_map_overlay.py](file://${PROJECT_ROOT}/src/embodied_navigation/planning/exploration/visual_map_overlay.py) | 实测 `operator_grid` + 估计轨迹 + 机器人位姿 → `height_chart_000.png`（全局）+ `height_chart_000_local.png`（±6 m 局部特写）+ `candidates` 坐标表 | 把 Go2 真实机身轮廓（`0.70 m × 0.31 m` 按 yaw 旋转）、`0.60 m` 原地转向安全圆（绿=可原地 `scan`、红=狭窄禁转）、同层已走轨迹、以及程序自动投影的 2D 可达候选点（`F1..F6` 未探索前沿、`W1..W4` 开阔方向）直接画在图上，让 VLM **“看图直接选点”**，彻底省去手写脚本算坐标。 |
+| **只读前沿候选生成器** | [scripts/dynanav_exploration.py](file://${PROJECT_ROOT}/scripts/dynanav_exploration.py) + [waypoint_candidates.py](file://${PROJECT_ROOT}/src/embodied_navigation/planning/exploration/waypoint_candidates.py) | `operator_map/level_*.json` + 实测点云 → 按信息增益排序的候选点列表 | 纯只读建议工具（绝不自动下发 `goto`），在离开当前楼层前做 2D 前沿漏检审计，避免遗漏半掩房门后的未访区域。 |
+| **路由信息增益评估** | [route_information.py](file://${PROJECT_ROOT}/src/embodied_navigation/planning/exploration/route_information.py) | 候选轨迹 + 实测占据网格 → 沿途未知区域覆盖增益分数 | 量化评估哪条探索支路能看到最多新空间。 |
+| **一键仿真探索启动器** | [scripts/run_dynanav_native_exploration.sh](file://${PROJECT_ROOT}/scripts/run_dynanav_native_exploration.sh) | `--until-stopped --backend-pose --backend-config <json> --pct-max-grid-cells 8000000` | 统一拉起 Isaac Sim、FAST-LIVO2 前端、V4 SLAM 后端、PCT/SCAN 规划器、RouteTracker、OperatorMap 与（可选）RViz2。 |
 
 ---
 

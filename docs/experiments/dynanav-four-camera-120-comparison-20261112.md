@@ -17,7 +17,7 @@
 
 ## 静止采集与时间
 
-成功 run：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_four120_ab_20261112/four120_20s`，domain 227。沿用上一轮隔离 native 快照核心；实际加载的 `.so` 路径有 `/proc/maps` 证据，核心 SHA256 保持 `3eb11213b6862025ef158181c1ae0eec66efa48c5f7b922f84cdfde45dedc1fc`。
+成功 run：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_four120_ab_20261112/four120_20s`，domain 227。沿用上一轮隔离 native 快照核心；实际加载的 `.so` 路径有 `/proc/maps` 证据，核心 SHA256 保持 `3eb11213b6862025ef158181c1ae0eec66efa48c5f7b922f84cdfde45dedc1fc`。
 
 - capture/launcher exit 0，4,000 物理步，20 仿真秒。
 - 每路接受 199 个原生帧、归档 20 对 RGB/深度；四路合计 796 个接受帧/80 对归档。无无效绑定帧、采集错误、残留 pending。
@@ -102,7 +102,7 @@ bash scripts/run_dynanav_native_exploration.sh "$NEW_RUN"
 
 只读 native 快照导出环境变量及两种回放模式沿用[原生快照报告](dynanav-multicamera-native-shadow-20261112.md)。本次完整 harness、准确实验标定、生命周期、GPU 采样、实际加载核心、原生更新审计、完整回放和投影计算脚本位于：
 
-`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_four120`
+`${HOME}/Documents/Codex/2026-11-12/task/multicamera_four120`
 
 主要文件：`comparison_summary.json`、`audit/audit.json`、`fixed4.jsonl`、`exposure4.jsonl`、`fixed_detail/`、`exposure_detail/`、`front_calibration120.json`、`run1/`、`four_views/view_grid.png`、`four_views/view_grid.mp4`；`feature_summary.json`、`features_four.jsonl`、`features_five.jsonl` 和两张 `*_native_tracking.png` 保存实际原生选点及等价性验证。`baseline/` 和 `initial.patch` 记录本轮开始前的已有修改，避免覆盖用户工作。
 

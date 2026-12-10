@@ -70,6 +70,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
     )
     parser.add_argument("--fallback-model", default="deepseek-flash")
+    parser.add_argument("--sticky-session-route", action="store_true", help="每个会话优先沿用已成功服务的路由")
     parser.add_argument("--circuit-open-s", type=float, default=120.0)
     parser.add_argument(
         "--thinking-mode",
@@ -177,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg,
         fallback_configs=fallbacks,
         circuit_open_s=float(args.circuit_open_s),
+        sticky_session_route=args.sticky_session_route,
     )
     use_manifest = bool(str(args.episodes_manifest or "").strip())
     episodes = load_official_episodes(

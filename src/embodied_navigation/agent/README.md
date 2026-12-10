@@ -142,7 +142,7 @@ src/embodied_navigation/agent/
 1. **反向依赖彻底清零**：共享的 `LlmClientConfig`、`PROVIDER_PRESETS` 与安全图编码 `encode_image_part` 位于 `common/llm_config.py`；AST 单测持续守卫 `agent/` 单向向下依赖及 `agent/runtime/` 隔离性。
 2. **线程安全与多臂并发边界**：
    - `SharedHabitatSceneHost` 隔离**静态 HM3D 场景中的机器人机体位姿（位置与四元数）**，`habitat_multi_arm_pool.py` 在此之上调度跨臂同场景并发（24–32 路已跑通）；`finally` 始终回存真实位姿以防异常状态分叉。
-   - `DepthOccupancyGrid.render_global_floorplan()` / `render_local_map()` 已加 `_MATPLOTLIB_LOCK` 并在 `try/finally` 中执行 `plt.close(fig)`，防止并发渲染触发堆损坏或泄漏。
+   - `DepthOccupancyGrid.render_global_floorplan()` / `render_local_map()` 采用 NumPy 与 PIL 在每次调用独占的像素画布上渲染，可并行绘图。
 3. **当前已验证 vs 待验证范围（2026-12-10）**：
    - **已验证（`0914143` + 12-10 EGL 对照）**：
      - 全仓编译 `compileall` 退出码 `0`；Python 3.12 `tests/unit` `1,476` 条（`0914143` 实跑 `1,466` 通过、`7` 跳过、`3` 缺 `torch` 错误，且与 `8310573` 逐 test ID 1:1 守恒；`d36b173` 最新全量复跑另见 1 条未改动文件 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错）与 `tests/regression` `60 条中 57 通过、3 跳过、0 失败`。

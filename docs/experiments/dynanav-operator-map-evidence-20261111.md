@@ -19,7 +19,7 @@ LIO full cloud 和同阶段 LIO odometry，这个标签确实错误。
 
 ## run4 的实际证据
 
-数据根目录：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_live_dsh4_20261110T202726Z`。
+数据根目录：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_live_dsh4_20261110T202726Z`。
 
 - `capture/operator_map/latest.json`：cloud `/dynanav/rtx_livo/cloud_registered_full`，pose `/dynanav/rtx_livo/aft_mapped_to_init`，`lio_estimate`，stage `LIO`，exact integer pair，无插值，cloud 以 `frame=map` 入图、不二次变换。ROS map frame 为 `dynanav_lio_map`。
 - 最后 pair：cloud / pose / reference stamp 都是 `109900000000 ns`。904 接受、3 拒绝。最后快照因 wall age 过期不可行动，不能拿结束后的快照 freshness 替代运行时判断。

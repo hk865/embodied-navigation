@@ -12,7 +12,7 @@ The exact map/image the user was referring to has not been identified. This audi
 
 ## Actual inputs and measurements
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_candidate_async_dsh_20261111T034100Z`.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_candidate_async_dsh_20261111T034100Z`.
 
 - Grid: `operator_grid/level_+0.01_operator_map_partial.npz`, SHA256 `4b97021413a44ab072299ea23378f74ae55418512ac56f751b7d1feef1d57ea0`. The manifest hash matched the actual NPZ before inspection.
 - Frame: `dynanav_lio_map`. Resolution: 0.05 m. Classification floor: −0.342991124 m. Global cells: 37,171 free / 4,007 occupied. FREE uses actual floor endpoints, not ray-carved space. Last exact LIO cloud/pose/reference stamp is 34.8 s.

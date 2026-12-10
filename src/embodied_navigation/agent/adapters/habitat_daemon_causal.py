@@ -18,6 +18,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     TreeGraphRetriever,
     load_depth_16bit_png,
 )
+from embodied_navigation.localization_mapping.semantic_mapping.hybrid_store import SkeletonEdge, scene_graph_skeleton
 from embodied_navigation.localization_mapping.semantic_mapping.core import validate_rigid_pose
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
@@ -387,6 +388,7 @@ class HabitatDaemonCausalMixin:
                 str(d.room_b),
                 tuple(round(float(v), 4) for v in (getattr(d, "gateway_xyz", None) or ())),
                 tuple(str(k) for k in (getattr(d, "bottleneck_anchor_ids", None) or ())),
+                float(d.clearance_m),
             )
             for d in self.memory.graph.doorways
         )
@@ -395,6 +397,8 @@ class HabitatDaemonCausalMixin:
                 str(s.edge_id),
                 str(s.from_floor),
                 str(s.to_floor),
+                tuple(s.start_xyz),
+                tuple(s.end_xyz),
                 tuple(str(k) for k in (getattr(s, "keyframe_ids", None) or ())),
             )
             for s in self.memory.graph.stairs
@@ -409,54 +413,25 @@ class HabitatDaemonCausalMixin:
     ) -> bool:
         """仅挂载端点与源观测全部落入当前 ``hybrid_store`` 前缀内的门洞与楼梯骨架边。"""
         src_graph = graph if graph is not None else self.memory.graph
-        visible_obs = set(hybrid_store.anchor_submaps.keys())
-        safe_doors = [
-            door
-            for door in src_graph.doorways
-            if getattr(door, "bottleneck_anchor_ids", None)
-            and set(door.bottleneck_anchor_ids).issubset(visible_obs)
-        ]
-        safe_stairs = [
-            stair
-            for stair in src_graph.stairs
-            if getattr(stair, "keyframe_ids", None)
-            and set(stair.keyframe_ids).issubset(visible_obs)
-        ]
-
-        class _PrefixSkeletonProxy:
-            def __init__(self, doorways: list[Any], stairs: list[Any]) -> None:
-                self.doorways = doorways
-                self.stairs = stairs
-
-        # 即使当前前缀下门洞或楼梯为空，也必须调用 attach_scene_graph_skeleton 清理已失效的历史骨架边
-        before_skel = tuple(
-            copy.deepcopy(e)
-            for e in hybrid_store.skeleton_edges
-            if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
-        )
-        hybrid_store.attach_scene_graph_skeleton(_PrefixSkeletonProxy(safe_doors, safe_stairs))
-        after_skel = tuple(
-            e
-            for e in hybrid_store.skeleton_edges
-            if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
-        )
-        return before_skel != after_skel
+        with hybrid_store._lock:
+            edges = scene_graph_skeleton(
+                src_graph, hybrid_store.anchor_poses_world, hybrid_store.anchor_submaps, require_all_sources=True
+            )
+            previous = [e for e in hybrid_store.skeleton_edges if e.relation in ("stair_link", "doorway_pass")]
+            hybrid_store.skeleton_edges = [
+                e for e in hybrid_store.skeleton_edges if e.relation not in ("stair_link", "doorway_pass")
+            ] + edges
+            return previous != edges
 
     def _record_skeleton_snapshot(
         self,
-        hybrid_store: HybridSceneStore | None,
+        skeleton: Sequence[SkeletonEdge],
         *,
         ts_ns: int,
         pose_revision: int,
     ) -> None:
         """按因果时刻与修订号记录已同步骨架边快照，供隔离历史前缀回放无未来泄漏地恢复门洞与楼梯。"""
-        if hybrid_store is None:
-            return
-        edges = tuple(
-            copy.deepcopy(e)
-            for e in hybrid_store.skeleton_edges
-            if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
-        )
+        edges = tuple(e for e in skeleton if e.relation in ("stair_link", "doorway_pass"))
         if not self._skeleton_history and not edges:
             return
         if self._skeleton_history and self._skeleton_history[-1][2] == edges:
@@ -470,7 +445,7 @@ class HabitatDaemonCausalMixin:
     ) -> dict[str, tuple[Any, ...]]:
         """记录局部修正目标实体的稳定跨重聚类描述符（子图、锚帧、类别与锚系初始中心）。"""
         meta: dict[str, tuple[Any, ...]] = {}
-        if hybrid_store is None:
+        if hybrid_store is None or not upd_map:
             return meta
         planes_by_id = {p.plane_id: p for p in hybrid_store.planar_patches}
         objs_by_id = {o.object_id: o for o in hybrid_store.objects}
@@ -728,12 +703,40 @@ class HabitatDaemonCausalMixin:
                     matched_hints.append(lbl)
         return tuple(matched_hints[:2]), zone_cov
 
+    def _build_live_hybrid(self, eff_ns: int, eff_rev: int) -> HybridSceneStore:
+        """从已冻结的深度数据生成指定前缀的几何快照。"""
+        latest = max(
+            (obs.timestamp_ns for obs in self.causal_ledger._observations.values() if obs.timestamp_ns <= eff_ns),
+            default=eff_ns,
+        )
+        store = HybridSceneStore.build_from_causal_ledger(
+            self.causal_ledger, as_of_ns=eff_ns, pose_revision=eff_rev,
+            published_ns=latest, stride=16, tolerate_invalid_frames=True,
+        )
+        self._attach_prefix_safe_skeleton(store)
+        return store
+
+    @property
+    def hybrid_store(self) -> HybridSceneStore | None:
+        """显式读取几何快照时按需物化；只读访问保留在线检索器与因果时钟。"""
+        if self.memory_backend != "tree_graph":
+            return None
+        if not self._hybrid_dirty:
+            if self._hybrid_store is None:
+                self._hybrid_store = HybridSceneStore()
+            return self._hybrid_store
+        if self._hybrid_preview is None:
+            self._hybrid_preview = self._build_live_hybrid(*self._causal_prefix_bounds())
+        else:
+            self._attach_prefix_safe_skeleton(self._hybrid_preview)
+        return self._hybrid_preview
+
     def sync_tree_graph_retriever(
         self,
         *,
         as_of_ns: Any = _UNSET,
         pose_revision: Any = _UNSET,
-        rebuild_hybrid: bool = True,
+        rebuild_hybrid: bool = False,
     ) -> dict[str, int]:
         """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（严格禁止回退到历史前缀）。"""
         if self.tree_retriever is None:
@@ -749,60 +752,33 @@ class HabitatDaemonCausalMixin:
                 f"sync_tree_graph_retriever does not allow past pose_revision={req_rev} < {self.pose_revision}"
             )
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        rebuilt_hybrid = False
-        skel_changed = False
-        if rebuild_hybrid and self._hybrid_dirty and self.causal_ledger._observations:
-            max_obs_ts = max(
-                (
-                    int(o.timestamp_ns)
-                    for o in self.causal_ledger._observations.values()
-                    if int(o.timestamp_ns) <= eff_ns
-                ),
-                default=eff_ns,
-            )
-            self.hybrid_store = HybridSceneStore.build_from_causal_ledger(
-                self.causal_ledger,
-                as_of_ns=eff_ns,
-                pose_revision=eff_rev,
-                published_ns=min(int(eff_ns), int(max_obs_ts)),
-                stride=16,
-                tolerate_invalid_frames=True,
-            )
-            skel_changed = self._attach_prefix_safe_skeleton(self.hybrid_store, graph=self.memory.graph)
+        rebuilt_hybrid = bool(rebuild_hybrid and self._hybrid_dirty and self.causal_ledger._observations)
+        if rebuilt_hybrid:
+            self._hybrid_store = self._build_live_hybrid(eff_ns, eff_rev)
             self._hybrid_dirty = False
-            rebuilt_hybrid = True
-        elif self.hybrid_store is not None:
-            skel_changed = bool(self._attach_prefix_safe_skeleton(self.hybrid_store, graph=self.memory.graph))
+            self._hybrid_preview = None
 
-        # 实时拓扑变更先冻结新骨架边并分配独立于几何 published_ns 的骨架发布时间，绝不覆写既有局部几何修正
+        # 在线拓扑只依赖账本中可见的源锚点；无需读取深度图或等待几何聚类。
+        scene = self.memory.graph
         topo_sig_now = self._current_topology_sig()
-        topo_sig_changed = topo_sig_now != self._synced_topology_sig
-        skel_pub_ns: int | None = None
-        skel_pub_rev: int | None = None
-        topo_updated = False
-        if self.hybrid_store is not None:
-            cur_skel = tuple(
-                e
-                for e in self.hybrid_store.skeleton_edges
-                if getattr(e, "relation", None) in ("stair_link", "doorway_pass")
-            )
-            latest_hist_skel = self._skeleton_history[-1][2] if self._skeleton_history else ()
-            if (
-                (skel_changed or cur_skel != latest_hist_skel or topo_sig_changed)
-                and as_of_ns is _UNSET
-                and pose_revision is _UNSET
-            ):
-                snap_ts = self._next_event_ns(self.memory.allocate_step_seq())
-                eff_ns = snap_ts
-                skel_pub_ns = snap_ts
-                skel_pub_rev = eff_rev
-                topo_updated = True
-                self._record_skeleton_snapshot(self.hybrid_store, ts_ns=snap_ts, pose_revision=eff_rev)
-            else:
-                self._record_skeleton_snapshot(self.hybrid_store, ts_ns=eff_ns, pose_revision=eff_rev)
-                if self._skeleton_history:
-                    skel_pub_ns = int(self._skeleton_history[-1][0])
-                    skel_pub_rev = int(self._skeleton_history[-1][1])
+        source_ids = {oid for door in scene.doorways for oid in door.bottleneck_anchor_ids}
+        source_ids.update(oid for stair in scene.stairs for oid in stair.keyframe_ids)
+        submaps = {
+            oid: obs.submap_id for oid in source_ids
+            if (obs := self.causal_ledger.get_observation(oid)) is not None
+            and oid in scene.keyframe_poses and obs.timestamp_ns <= eff_ns
+        }
+        skeleton = scene_graph_skeleton(scene, scene.keyframe_poses, submaps, require_all_sources=True)
+        if not self._hybrid_dirty and not rebuilt_hybrid and self._hybrid_store is not None:
+            self._attach_prefix_safe_skeleton(self._hybrid_store)
+        latest = self._skeleton_history[-1][2] if self._skeleton_history else ()
+        topo_changed = tuple(skeleton) != latest or topo_sig_now != self._synced_topology_sig
+        if topo_changed and as_of_ns is _UNSET and pose_revision is _UNSET:
+            eff_ns = self._next_event_ns(self.memory.allocate_step_seq())
+        self._record_skeleton_snapshot(skeleton, ts_ns=eff_ns, pose_revision=eff_rev)
+        skel_pub_ns, skel_pub_rev = (
+            self._skeleton_history[-1][:2] if self._skeleton_history else (None, None)
+        )
 
         if rebuilt_hybrid:
             # 全前缀聚类可能重排 geom_* ID；保留外观向量缓存（零重算）与 delta 流并原子重建图/树索引
@@ -811,34 +787,31 @@ class HabitatDaemonCausalMixin:
             fresh_ret = TreeGraphRetriever(delta_stream=prev_stream)
             fresh_ret.appearance_index = prev_app
             self.tree_retriever = fresh_ret
-        live_sig_now = (self._ledger_mutation_gen, self.pose_revision)
-        skeleton_only = bool(
-            not rebuilt_hybrid
-            and not self._retriever_dirty
-            and self._synced_live_state == live_sig_now
-            and topo_updated
+        topology_only_update = (
+            topo_changed and as_of_ns is _UNSET and pose_revision is _UNSET
+            and not self._retriever_dirty and self._synced_live_state == (self._ledger_mutation_gen, self.pose_revision)
         )
+        publish_geometry = rebuild_hybrid and (rebuilt_hybrid or not topology_only_update)
         stats = self.tree_retriever.sync_from_sources(
             self.causal_ledger,
-            hybrid_store=self.hybrid_store,
-            hybrid_published_ns=(self.hybrid_store.published_ns if self.hybrid_store is not None else None),
+            hybrid_store=self._hybrid_store,
+            scene_skeleton=skeleton,
             skeleton_published_ns=skel_pub_ns,
             skeleton_pose_revision=skel_pub_rev,
-            skeleton_only=skeleton_only,
+            skeleton_only=not publish_geometry,
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
         )
-        if not skeleton_only and self._applied_local_updates:
+        if self._applied_local_updates and (publish_geometry or self._retriever_dirty):
             self._replay_local_updates(
                 self.tree_retriever,
-                hybrid_store=self.hybrid_store,
+                hybrid_store=self._hybrid_store,
                 max_ns=eff_ns,
                 max_rev=eff_rev,
             )
-        if not self._hybrid_dirty:
-            self._retriever_dirty = False
-            self._synced_live_state = (self._ledger_mutation_gen, self.pose_revision)
-            self._synced_topology_sig = topo_sig_now
+        self._retriever_dirty = False
+        self._synced_live_state = (self._ledger_mutation_gen, self.pose_revision)
+        self._synced_topology_sig = topo_sig_now
         return stats
 
     def reproject_pose_revision(
@@ -915,12 +888,15 @@ class HabitatDaemonCausalMixin:
         if updated_kf_poses:
             staged_memory.sync_poses(updated_kf_poses)
 
-        prev_hybrid = self.hybrid_store
-        pre_rebuild_desc_meta = (
-            self._capture_local_update_meta(prev_hybrid, clean_local_updates)
-            if (clean_local_updates and prev_hybrid is not None)
-            else {}
-        )
+        pre_rebuild_desc_meta = self._capture_local_update_meta(self._hybrid_store, clean_local_updates)
+        missing_geom = {
+            nid: update for nid, update in clean_local_updates.items()
+            if nid.startswith("geom:") and nid not in pre_rebuild_desc_meta
+        }
+        if missing_geom and self._hybrid_dirty:
+            # 显式修正可来自尚未发布的当前几何快照；查询快照与否不影响解析结果。
+            current_mesh = self._hybrid_preview or self._build_live_hybrid(*self._causal_prefix_bounds())
+            pre_rebuild_desc_meta.update(self._capture_local_update_meta(current_mesh, missing_geom))
         staged_hybrid: HybridSceneStore | None = None
         staged_ret: TreeGraphRetriever | None = None
         prev_stream = self.tree_retriever.delta_stream if self.tree_retriever is not None else None
@@ -944,8 +920,8 @@ class HabitatDaemonCausalMixin:
                     tolerate_invalid_frames=True,
                 )
                 staged_skel_changed = self._attach_prefix_safe_skeleton(staged_hybrid, graph=staged_memory.graph)
-            elif self.hybrid_store is not None:
-                staged_hybrid = copy.deepcopy(self.hybrid_store)
+            elif self._hybrid_store is not None:
+                staged_hybrid = copy.deepcopy(self._hybrid_store)
                 if staged_hybrid.anchor_poses_world:
                     staged_hybrid.reproject_from_ledger(
                         staged_ledger, as_of_ns=ts_ns, pose_revision=rev_int
@@ -1043,9 +1019,10 @@ class HabitatDaemonCausalMixin:
         self._ledger_mutation_gen += 1
 
         if self.memory_backend == "tree_graph":
-            self.hybrid_store = staged_hybrid
+            self._hybrid_preview = None
+            self._hybrid_store = staged_hybrid
             if staged_hybrid is not None:
-                self._record_skeleton_snapshot(staged_hybrid, ts_ns=ts_ns, pose_revision=rev_int)
+                self._record_skeleton_snapshot(staged_hybrid.skeleton_edges, ts_ns=ts_ns, pose_revision=rev_int)
             if staged_hybrid is not None or not self.causal_ledger._observations:
                 self._hybrid_dirty = False
             if staged_ret is not None:
@@ -1176,7 +1153,6 @@ class HabitatDaemonCausalMixin:
             topo_dirty = self._current_topology_sig() != self._synced_topology_sig
             if (
                 self._retriever_dirty
-                or self._hybrid_dirty
                 or self._synced_live_state != live_sig
                 or topo_dirty
             ):

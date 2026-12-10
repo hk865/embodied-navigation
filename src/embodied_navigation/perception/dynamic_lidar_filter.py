@@ -69,14 +69,23 @@ def _slerp_wxyz(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
     return q / max(1e-12, float(np.linalg.norm(q)))
 
 
+_HOMOGENEOUS_ROW = np.array([0.0, 0.0, 0.0, 1.0])
+_ROTATION_IDENTITY = np.eye(3)
+# 保留原逐元素绝对误差及对角元的相对误差。
+_ROW_TOLERANCE = 1e-5 + 1e-5 * _HOMOGENEOUS_ROW
+_ROTATION_TOLERANCE = 1e-4 + 1e-5 * _ROTATION_IDENTITY
+
+
 def _validate_se3(transform: np.ndarray, name: str = "transform") -> np.ndarray:
     T = np.asarray(transform, dtype=np.float64)
     if T.shape != (4, 4) or not np.isfinite(T).all():
         raise ValueError(f"{name} must be a finite 4x4 SE(3) matrix")
-    if not np.allclose(T[3], [0.0, 0.0, 0.0, 1.0], atol=1e-5):
+    if (np.abs(T[3] - _HOMOGENEOUS_ROW) - _ROW_TOLERANCE).max() > 0.0:
         raise ValueError(f"{name} bottom row must be [0, 0, 0, 1]")
     R = T[:3, :3]
-    if not np.allclose(R.T @ R, np.eye(3), atol=1e-4) or float(np.linalg.det(R)) <= 0.0:
+    gram_error = np.abs(R.T @ R - _ROTATION_IDENTITY)
+    orthogonal = (gram_error - _ROTATION_TOLERANCE).max() <= 0.0
+    if not orthogonal or np.linalg.det(R) <= 0.0:
         raise ValueError(f"{name} rotation block must belong to SO(3)")
     return T.copy()
 
@@ -617,7 +626,7 @@ class PerPointDynamicLidarFilter:
         hit_shielded: set[tuple[int, int, int]] = set()
         if c.shield_hit_one_ring and len(unique_hits) > 0:
             dilated = (unique_hits[:, None, :] + _ONE_RING_OFFSETS[None, :, :]).reshape(-1, 3)
-            hit_shielded.update(_tuples_from_keys(np.unique(dilated, axis=0)))
+            hit_shielded.update(map(tuple, dilated.tolist()))
         elif len(unique_hits) > 0:
             hit_shielded.update(_tuples_from_keys(unique_hits))
 
@@ -660,13 +669,22 @@ class PerPointDynamicLidarFilter:
             in_span = tg[None, :] <= t_blk[:, None]
             v_idx = np.floor(q / c.voxel_m).astype(np.int64)
             centers = (v_idx.astype(np.float64) + 0.5) * c.voxel_m
-            in_core = np.max(np.abs(q - centers), axis=-1) <= core_limit
+            delta = np.abs(q - centers)
+            in_core = (delta[..., 0] <= core_limit) & (delta[..., 1] <= core_limit) & (delta[..., 2] <= core_limit)
             keep = in_span & in_core
             if not np.any(keep):
                 continue
 
-            cand_voxels = np.unique(v_idx[keep], axis=0)
-            scan_cleared_candidates.update(_tuples_from_keys(cand_voxels))
+            # 同一射线的连续采样常落入同一体素，跨射线重复项交给集合去重。
+            cand = v_idx[keep]
+            changed = np.empty(len(cand), dtype=bool)
+            changed[0] = True
+            changed[1:] = (
+                (cand[1:, 0] != cand[:-1, 0])
+                | (cand[1:, 1] != cand[:-1, 1])
+                | (cand[1:, 2] != cand[:-1, 2])
+            )
+            scan_cleared_candidates.update(map(tuple, cand[changed].tolist()))
 
         newly_cleared = 0
         cleared_keys: set[tuple[int, int, int]] = set()

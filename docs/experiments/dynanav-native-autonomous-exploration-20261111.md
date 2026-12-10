@@ -4,7 +4,7 @@
 
 Run `native_exploration_20261111T075212Z`, ROS domain 220, completed **five model-selected waypoints**, followed by stop seq6 and normal terminal parking. The model actually viewed this generation's front RGB images and read current measured occupancy and post-VIO poses before choosing each target. It progressively discovered the vending-machine-side corridor entrance from the lobby. This is a finite lobby/corridor-approach prototype, not complete basement, stair, room or building exploration.
 
-Run root: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/native_exploration_20261111T075212Z`.
+Run root: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/native_exploration_20261111T075212Z`.
 
 - seq1–5: five `waypoint_accepted` and five `waypoint_reached` receipts, no rejected/expired waypoint.
 - Native controller reached receipts at current simulation times 59.435, 141.395, 191.535, 232.555 and 276.515 seconds. Targets were chosen online, not preloaded.
@@ -56,7 +56,7 @@ The run shows short near-1m/s execution on sensor-selected segments. It does not
 - Original contact and COM-velocity conventions remain unvalidated. Shutdown retained SDK pending-writer warnings; normal capture exit/video encoding and process cleanup were verified separately.
 - No commit or push.
 
-Reusable skill installed at `/home/hyh001/.codex/skills/dynanav-explore/SKILL.md`, with `references/native-interface.md`. It covers sensor/map inputs, coordinate conversion, sparse goal choice, native control and actual feedback, stop/parking, provenance and measured-speed reporting. Skill validation and independent read-only forward-testing passed.
+Reusable skill installed at `${HOME}/.codex/skills/dynanav-explore/SKILL.md`, with `references/native-interface.md`. It covers sensor/map inputs, coordinate conversion, sparse goal choice, native control and actual feedback, stop/parking, provenance and measured-speed reporting. Skill validation and independent read-only forward-testing passed.
 
 Reproduce an authorized finite run from the checkout:
 

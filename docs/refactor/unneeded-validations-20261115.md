@@ -28,7 +28,7 @@
 - 同步 `certify` 的声明把条件写反了：它在 R88 **关闭**时才执行。
 
 **删除施工必须使用复核后的边界（每条的 `safe_delete` 字段），不能用初查给的行区间。** 原始结果保存在工作流记录里：
-`C:\Users\han001\.claude\projects\D--1-project-Software-embodied-navigation\cf4281ed-546c-4cbe-bc61-993edf7cec03\subagents\workflows\wf_a6466c54-98a\journal.jsonl`
+`${USERPROFILE}\.claude\projects\D--1-project-Software-embodied-navigation\cf4281ed-546c-4cbe-bc61-993edf7cec03\subagents\workflows\wf_a6466c54-98a\journal.jsonl`
 
 ## 根因：三个“假开关”
 

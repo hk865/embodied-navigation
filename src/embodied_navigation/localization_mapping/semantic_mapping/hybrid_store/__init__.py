@@ -7,7 +7,7 @@ from .planes import (
     _extract_structural_plane_patches,
     _fit_planar_quads_world,
 )
-from .store import HybridSceneStore
+from .store import HybridSceneStore, scene_graph_skeleton
 from .types import (
     HYBRID_STORE_SCHEMA,
     DetailPointResidual,
@@ -26,6 +26,7 @@ __all__ = [
     "HybridSceneStore",
     "PlanarMeshPatch",
     "SkeletonEdge",
+    "scene_graph_skeleton",
     "SupportSurfaceMeta",
     "_dominant_anchor",
     "_extract_structural_plane_patches",

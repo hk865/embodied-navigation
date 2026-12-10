@@ -682,6 +682,44 @@ class _SharedCircuitState:
             return True
 
 
+class _HttpConnectionPool:
+    """按来源保留空闲连接，借出期间由一次请求独占。"""
+
+    def __init__(self) -> None:
+        self.idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+        self.lock = threading.Lock()
+
+    def take(
+        self, origin: tuple[str, str, int], timeout: float, *, fresh: bool = False
+    ) -> http.client.HTTPConnection:
+        if not fresh:
+            with self.lock:
+                bucket = self.idle.get(origin)
+                if bucket:
+                    return bucket.pop()
+        scheme, host, port = origin
+        factory = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        return factory(host, port, timeout=timeout)
+
+    def put(self, origin: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        with self.lock:
+            bucket = self.idle.setdefault(origin, [])
+            if len(bucket) < 8:
+                bucket.append(conn)
+                return
+        conn.close()
+
+    def close(self) -> None:
+        with self.lock:
+            idle, self.idle = self.idle, {}
+        for bucket in idle.values():
+            for conn in bucket:
+                conn.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class OpenCodeToolChatClient:
     """支持原生 ``tools``、推理输出、同路由带抖动退避重试与阈值熔断的 SSE 流式 OpenAI 兼容客户端。"""
 
@@ -697,12 +735,16 @@ class OpenCodeToolChatClient:
         same_route_backoff_schedule_s: Sequence[float] = _DEFAULT_SAME_ROUTE_BACKOFF_S,
         disallow_cross_model_fallback: bool = False,
         expected_model: str | None = None,
+        sticky_session_route: bool = False,
         sleep_fn: Callable[[float], None] | None = None,
         jitter_fn: Callable[[float, float], float] | None = None,
         clock_fn: Callable[[], float] | None = None,
         _circuit_state: _SharedCircuitState | None = None,
     ) -> None:
         self.config = config
+        self.sticky_session_route = sticky_session_route
+        self._preferred_route = config
+        self._connections = _HttpConnectionPool()
         self.disallow_cross_model_fallback = bool(disallow_cross_model_fallback)
         self.expected_model: str = str(
             expected_model if expected_model is not None else (config.model or "")
@@ -852,6 +894,7 @@ class OpenCodeToolChatClient:
             same_route_backoff_schedule_s=self.same_route_backoff_schedule_s,
             disallow_cross_model_fallback=eff_disallow,
             expected_model=eff_expected,
+            sticky_session_route=self.sticky_session_route,
             sleep_fn=self._sleep_fn,
             jitter_fn=self._jitter_fn,
             clock_fn=self._clock_fn,
@@ -873,6 +916,7 @@ class OpenCodeToolChatClient:
             same_route_backoff_schedule_s=self.same_route_backoff_schedule_s,
             disallow_cross_model_fallback=self.disallow_cross_model_fallback,
             expected_model=self.expected_model,
+            sticky_session_route=self.sticky_session_route,
             sleep_fn=self._sleep_fn,
             jitter_fn=self._jitter_fn,
             clock_fn=self._clock_fn,
@@ -1086,6 +1130,12 @@ class OpenCodeToolChatClient:
         else:
             attempt_order = [(False, fb) for fb in self.fallback_configs]
 
+        # 首轮从主路由开始，后续优先沿用本会话成功路由；半开探测仍由共享熔断器裁定。
+        if self.sticky_session_route and not lease.is_half_open_probe:
+            with self._switch_lock:
+                preferred = self._preferred_route
+            attempt_order.sort(key=lambda route: route[1] is not preferred)
+
         first_primary_err = ""
         last_turn: AssistantTurn | None = None
         probe_settled = False
@@ -1104,6 +1154,9 @@ class OpenCodeToolChatClient:
                 )
                 if not turn.fallback:
                     if is_primary:
+                        if self.sticky_session_route:
+                            with self._switch_lock:
+                                self._preferred_route = cfg
                         self._circuit.record_primary_success(lease)
                         probe_settled = True
                         return turn
@@ -1112,15 +1165,22 @@ class OpenCodeToolChatClient:
                         (self._clock_fn() - t_total) * 1000.0,
                         float(turn.usage.latency_ms or 0.0),
                     )
-                    if lease.try_primary and first_primary_err:
-                        switched_note = f"{self.config.provider}:{self.config.model} ({first_primary_err})"
-                        with self._switch_lock:
+                    with self._switch_lock:
+                        self.fallback_served_turns += 1
+                        previous = self.config
+                        reason = first_primary_err or "circuit_open"
+                        if self.sticky_session_route:
+                            previous = self._preferred_route
+                            switched = previous is not cfg
+                            self._preferred_route = cfg
+                            if previous is not self.config:
+                                reason = "session_route_failed"
+                            switched_note = f"{previous.provider}:{previous.model} ({reason})" if switched else ""
+                        else:
+                            switched = bool(lease.try_primary and first_primary_err)
+                            switched_note = f"{previous.provider}:{previous.model} ({reason})"
+                        if switched:
                             self.fallback_switches += 1
-                            self.fallback_served_turns += 1
-                    else:
-                        switched_note = f"{self.config.provider}:{self.config.model} (circuit_open)"
-                        with self._switch_lock:
-                            self.fallback_served_turns += 1
                     return AssistantTurn(
                         content=turn.content,
                         reasoning_content=turn.reasoning_content,
@@ -1241,48 +1301,49 @@ class OpenCodeToolChatClient:
 
         parsed = urllib.parse.urlparse(cfg.base_url)
         req_path = f"{parsed.path.rstrip('/')}/chat/completions"
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection
-        )
+        default_port = 443 if parsed.scheme == "https" else 80
+        origin = (parsed.scheme, parsed.hostname, default_port if parsed.port is None else parsed.port)
         t0 = time.perf_counter()
         eff_deadline = (
             float(deadline) if deadline is not None else (self._clock_fn() + cfg.timeout_s)
         )
         init_timeout = max(0.05, eff_deadline - self._clock_fn())
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=init_timeout)
+        conn = self._connections.take(origin, init_timeout)
+        resp = None
+        reusable = False
         try:
-            init_rem = eff_deadline - self._clock_fn()
-            if init_rem <= 0.0:
-                raise TimeoutError("request_deadline_exceeded")
-            # 在最终准入临界区内原子复核熔断凭据代次、当前单调时钟截止时间并登记发送，网络 I/O 留在锁外
-            admitted, rem, reject_reason = self._admit_physical_send(
-                eff_deadline=eff_deadline,
-                lease=lease,
-                is_retry=is_retry,
-            )
-            if not admitted:
-                if reject_reason == "transport_error:circuit_open":
-                    return AssistantTurn(
-                        content="",
-                        reasoning_content="",
-                        tool_calls=(),
-                        usage=TurnUsage(latency_ms=(time.perf_counter() - t0) * 1000.0),
-                        fallback=True,
-                        error_reason="transport_error:circuit_open",
-                        provider_used=cfg.provider,
-                        model_used="",
-                    )
-                raise TimeoutError(reject_reason or "request_deadline_exceeded")
-            conn.timeout = rem
-            conn.request("POST", req_path, body=body, headers=headers)
-            if conn.sock is not None:
-                rem = eff_deadline - self._clock_fn()
-                if rem <= 0.0:
+            for reconnect in (False, True):
+                if eff_deadline <= self._clock_fn():
                     raise TimeoutError("request_deadline_exceeded")
-                conn.sock.settimeout(rem)
-            resp = conn.getresponse()
+                admitted, rem, reject_reason = self._admit_physical_send(
+                    eff_deadline=eff_deadline, lease=lease, is_retry=is_retry or reconnect,
+                )
+                if not admitted:
+                    if reject_reason == "transport_error:circuit_open":
+                        return AssistantTurn(
+                            usage=TurnUsage(latency_ms=(time.perf_counter() - t0) * 1000.0),
+                            fallback=True, error_reason=reject_reason, provider_used=cfg.provider,
+                        )
+                    raise TimeoutError(reject_reason or "request_deadline_exceeded")
+                try:
+                    conn.timeout = rem
+                    if conn.sock is not None:
+                        conn.sock.settimeout(rem)
+                    conn.request("POST", req_path, body=body, headers=headers)
+                    if conn.sock is not None:
+                        rem = eff_deadline - self._clock_fn()
+                        if rem <= 0.0:
+                            raise TimeoutError("request_deadline_exceeded")
+                        conn.sock.settimeout(rem)
+                    resp = conn.getresponse()
+                    break
+                except (http.client.RemoteDisconnected, EOFError, BrokenPipeError, ConnectionResetError,
+                        ssl.SSLEOFError):
+                    if reconnect or (lease is not None and lease.is_half_open_probe):
+                        raise
+                    conn.close()
+                    # 重连只在尚未收到响应头时发生。新连接仍须重新通过物理发送准入。
+                    conn = self._connections.take(origin, init_timeout, fresh=True)
             if self._clock_fn() > eff_deadline:
                 raise TimeoutError("request_deadline_exceeded")
             if resp.status >= 400:
@@ -1314,6 +1375,7 @@ class OpenCodeToolChatClient:
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 # 仅记录响应体实际报告的模型；缺失时保持空串绝不拿请求配置冒充服务模型
                 served_model = str(data.get("model") or "").strip() if isinstance(data, dict) else ""
+                reusable = True
                 return self._parse_non_stream_response(
                     data,
                     latency_ms=dt_ms,
@@ -1474,6 +1536,7 @@ class OpenCodeToolChatClient:
                         raw_arguments=slot["arguments"],
                     )
                 )
+            reusable = True
             return AssistantTurn(
                 attachments_omitted=not cfg.supports_vision,
                 content="".join(content_parts),
@@ -1521,7 +1584,28 @@ class OpenCodeToolChatClient:
                 is_cert_error=is_cert_err,
             )
         finally:
-            conn.close()
+            if isinstance(resp, http.client.HTTPResponse):
+                if reusable and conn.sock is not None and resp.chunked and not resp.isclosed():
+                    # 完整 SSE 常在 DONE 后紧跟 HTTP 结束块；限时读取它，拖延或多余数据均弃用连接。
+                    rem = eff_deadline - self._clock_fn()
+                    if rem > 0:
+                        try:
+                            conn.sock.settimeout(min(rem, 0.05))
+                            reusable = not resp.read1(1)
+                        except (OSError, http.client.HTTPException):
+                            reusable = False
+                reusable = reusable and not resp.will_close and resp.isclosed() and not resp.length
+                resp.close()
+            else:
+                reusable = False
+            if reusable and conn.sock is not None:
+                self._connections.put(origin, conn)
+            else:
+                conn.close()
+
+    def close(self) -> None:
+        """释放本会话持有的空闲连接。"""
+        self._connections.close()
 
     @staticmethod
     def _parse_non_stream_response(

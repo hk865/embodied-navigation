@@ -38,7 +38,7 @@
     "command": [
       "/usr/bin/python3",
       "-B",
-      "/home/hyh001/projects/1.Project/embodied-navigation/scripts/dynanav_exploration/archive_20261111/coverage_111150/render_generation.py",
+      "${PROJECT_ROOT}/scripts/dynanav_exploration/archive_20261111/coverage_111150/render_generation.py",
       "--binding",
       "/tmp/dynanav-tool-recovery-smoke-darct6z0/binding.json",
       "--snapshot",

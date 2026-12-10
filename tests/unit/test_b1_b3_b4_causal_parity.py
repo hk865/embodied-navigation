@@ -43,6 +43,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     EDGE_APPEARANCE_CROSS_VIEW,
     CausalMemoryLedger,
     HierarchicalMemoryStore,
+    HybridSceneStore,
     ImmutableObservation,
     InstanceObservationLink,
     TreeGraphRetriever,
@@ -107,6 +108,64 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             snap_after = daemon.query_world_memory("table", robot_xyz=(0.0, 0.0, 0.0), as_of_ns=t1)
             self.assertEqual(snap_after["pose_revision"], 0)
             self.assertEqual(snap_after, snap_before)
+
+    def test_live_topology_queries_preserve_index_without_disk_rebuild(self) -> None:
+        """逐帧查询同步新网关，几何重建仅在显式请求时发生。"""
+        with tempfile.TemporaryDirectory() as td, patch.object(
+            HybridSceneStore, "build_from_causal_ledger", wraps=HybridSceneStore.build_from_causal_ledger
+        ) as rebuild:
+            sim = _SurroundDummySim(use_sensor_states=True)
+            sim.obs["color_sensor"] = np.full((256, 256, 3), 120, dtype=np.uint8)
+            depth = np.full((256, 256), 2.5, dtype=np.float32)
+            depth[96:176, 96:176] = 1.4
+            sim.obs["depth_sensor"] = depth
+            daemon = HabitatWorldDaemon(sim=sim, output_dir=Path(td), memory_backend="tree_graph", ingest_views="front")
+            retriever = daemon.tree_retriever
+            ids = []
+            for step in range(6):
+                sim.agents[0].pos_hab = (3.0 * step, 0.0, 0.0)
+                daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+                ids.append(daemon.current_kf_id)
+                if step >= 1:
+                    daemon.memory.graph.doorways.append(
+                        DoorwayEdge("kitchen", "hall", [1.5, 0.0, 0.0], 1.0, ids[:2])
+                    )
+                if step >= 3:
+                    daemon.memory.graph.stairs.append(
+                        StairEdge("flight", "floor_0", "floor_1", ids[2:4], [6., 0., 0.], [9., 0., 2.])
+                    )
+                daemon.query_world_memory("chair")
+                self.assertIs(daemon.tree_retriever, retriever)
+                self.assertEqual(rebuild.call_count, 0)
+                self.assertFalse(any(nid.startswith("geom:") for nid in retriever.graph._nodes))
+                if step >= 1:
+                    self.assertTrue(any(e.metadata.get("relation") == "doorway_pass"
+                                        for e in retriever.graph.outgoing_edges(f"obs:{ids[1]}")))
+                if step >= 3:
+                    self.assertTrue(any(e.dst_id == "floor:floor_1"
+                                        for e in retriever.graph.outgoing_edges(f"obs:{ids[3]}")))
+            daemon.sync_tree_graph_retriever(rebuild_hybrid=True)
+            self.assertEqual(rebuild.call_count, 1)
+            self.assertIsNot(daemon.tree_retriever, retriever)
+            self.assertGreater(len(daemon.hybrid_store.anchor_poses_world), 0)
+            indexed = daemon.tree_retriever
+            geom = next(n for n in indexed.graph._nodes.values() if n.node_id.startswith("geom:"))
+            as_of = daemon.query_world_memory("chair")["as_of_ns"]
+            before = geom.resolve_snapshot(as_of_ns=as_of, pose_revision=0)
+            self.assertIsNotNone(before)
+            sim.agents[0].pos_hab = (18., 0., 0.)
+            daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            daemon.query_world_memory("chair")
+            self.assertEqual(rebuild.call_count, 1)
+            self.assertIs(daemon.tree_retriever, indexed)
+            after = indexed.graph._nodes[geom.node_id].resolve_snapshot(as_of_ns=as_of, pose_revision=0)
+            self.assertIs(after, before)
+            # 新修订重放几何后，同一历史截止点的独立检索仍能恢复原锚点。
+            sid = next(iter(daemon._submap_poses_world))
+            daemon.reproject_pose_revision({sid: _se3_zup((1., 0., 0.), 0.)}, pose_revision=1)
+            historical, _ = daemon._build_isolated_prefix_retriever(as_of, 0)
+            restored = historical.graph._nodes[geom.node_id].resolve_snapshot(as_of_ns=as_of, pose_revision=0)
+            np.testing.assert_allclose(restored.p_submap, before.p_submap)
 
     def test_tree_rebuild_preserves_existing_appearance_edges_after_new_keyframe(self) -> None:
         """验证摄入 C 触发全前缀重建后，先前 A-B 跨视角外观边仍完整保留在图索引中。"""

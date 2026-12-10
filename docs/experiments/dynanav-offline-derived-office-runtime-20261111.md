@@ -1,6 +1,6 @@
 # Offline-derived Office: one zero-action runtime test
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_offline_candidate_zero_20261111T032644Z` (domain 206). Reference: `rtx_waitidle_single_zero_20261111T024420Z` (202). Completed one authorized 20-s simulation; no retry, DSH task, waypoint, or navigation movement.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_offline_candidate_zero_20261111T032644Z` (domain 206). Reference: `rtx_waitidle_single_zero_20261111T024420Z` (202). Completed one authorized 20-s simulation; no retry, DSH task, waypoint, or navigation movement.
 
 ## Scope and provenance
 

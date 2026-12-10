@@ -15,6 +15,7 @@ import numpy as np
 
 from embodied_navigation.localization_mapping.backend.backend import BackendConfig, SlamBackend
 from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
+from embodied_navigation.localization_mapping.backend.planar_ba import PlanarBaResult
 from pct_budget_acceptance_fixtures import launch_without_external_processes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -190,6 +191,21 @@ class SlidingWindowAndGlobalMapTests(unittest.TestCase):
             self.assertEqual(len(msgs), 2)
             arr1 = np.frombuffer(msgs[1].data, dtype="<f4").reshape(-1, 3)
             self.assertGreater(float(arr1[:, 0].min()), 10.5)
+
+            # 固定关键帧和回环计数，通过真实 BA 提交入口更新地图，验证节流期内点云也刷新。
+            shifted_again = T_shifted.copy()
+            shifted_again[1, 3] = 3.5
+            result = PlanarBaResult([shifted_again], True, 1, 3, 1, 1.0, 0.5, 0.01, True)
+            backend_module = sys.modules[SlamBackend.__module__]
+            with mock.patch.object(backend_module.accel, "get_accel_lib", return_value=object()), mock.patch.object(
+                backend_module, "refine_poses_oriented_planar_ba", return_value=result
+            ):
+                backend.refine_planar_ba()
+            self.assertEqual((len(backend.map.keyframes), backend.loop_count), (1, 1))
+            self.assertTrue(node.publish_global_map())
+            arr2 = np.frombuffer(msgs[-1].data, dtype="<f4").reshape(-1, 3)
+            np.testing.assert_allclose(arr2, arr1 + [0.0, 3.5, 0.0])
+            self.assertFalse(node.publish_global_map())
 
             # Disabling via --global-map-hz 0 disables publisher creation
             args_off = node_mod.parse_args(

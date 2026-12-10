@@ -12,7 +12,7 @@
 
 ## 四档完整视觉闭环速度对照
 
-[最终final-review.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/final-review.json)和[可读报告](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/final-review.txt)记录已终止并独立核对的四档。三阶段/两次停车转向、arrived及物理停车均通过，各轮四进程退出0。18份冻结源码、策略/模型、测量参考、core与相机标定一致；目标及原有`max(0.65,target+0.5)`物理速度门随档位变化，没有增加楼梯限速。公平性依据实际[protocol-consistency.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/protocol-consistency.json)，不拿当前新增learned源码替代旧快照。
+[最终final-review.json](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/final-review.json)和[可读报告](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/final-review.txt)记录已终止并独立核对的四档。三阶段/两次停车转向、arrived及物理停车均通过，各轮四进程退出0。18份冻结源码、策略/模型、测量参考、core与相机标定一致；目标及原有`max(0.65,target+0.5)`物理速度门随档位变化，没有增加楼梯限速。公平性依据实际[protocol-consistency.json](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/protocol-consistency.json)，不拿当前新增learned源码替代旧快照。
 
 | 目标命令m/s | native总时长s | 全程XY均速m/s | cruise时长s | cruise XY均值/p95/max m/s | 末端world/base XY误差m |
 | --- | --- | --- | --- | --- | --- |
@@ -25,7 +25,7 @@
 
 cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用native post-step速度按物理时长加权，p95同样按时长计算。全程均速包含初始化、转向和停车。**1.0档是命令上限完整路线成功**：20.70s cruise中，实测XY≥1.0的累计时间只有1.57s（7.5845%），不能表述为持续或全程实测1.0m/s。
 
-1.0档[原门禁独立审计](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/gate-audit.json)核对4,630对control/request/actual command逐时间一致；63条stale hold、累计1.26s均零命令。五个stop/turn dwell各有6个distinct源测量、跨0.5s；87.515s arrived，87.615–92.615s连续物理停车5s。851条post-VIO pose/status与851原生状态按唯一原header配对，位置差0，4,410个controller pose输入逐双精度一致，writer/bridge无已记录drop/error。
+1.0档[原门禁独立审计](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-post-vio-speed-100-20261109T063742Z/speed-audit/gate-audit.json)核对4,630对control/request/actual command逐时间一致；63条stale hold、累计1.26s均零命令。五个stop/turn dwell各有6个distinct源测量、跨0.5s；87.515s arrived，87.615–92.615s连续物理停车5s。851条post-VIO pose/status与851原生状态按唯一原header配对，位置差0，4,410个controller pose输入逐双精度一致，writer/bridge无已记录drop/error。
 
 该档active窗口3D峰值1.137509m/s，小于原物理guard1.5；启动豁免期的初始下落峰1.337630另记。关节读回峰30.000221rad/s略高于名义30，但仍在既有30.001比较门内，没有钳制原始状态。末端误差是GT仅作离线评分的world/base误差，不能直接与另一estimated-map/IMU定义的0.20m capture门限比较。高层路线用实测post-VIO；底层SDK本体、物理guards和当时oracle诊断仍保留。四档没有验证行人、learned过滤或任意spawn定位。
 
@@ -35,7 +35,7 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 当前worker实验候选score0.1、mask0.5、高置信score0.5；这些是本轮operating point，不是过去已约定的通用阈值。低候选的二维时序支持不等于三维几何/身份验证。未调度帧不产生新语义；失败不复用旧mask伪造fresh，保持UNKNOWN并暂停这一帧估计候选云，连续失败按有界实验规则终止。物理在同步等待worker时暂停，不能用sim时间中的调用间隔证明实时deadline。
 
-[person-tiles receipt](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/person-tiles-20261109T064314Z/receipt.json)记录真实`--tile-grid 2`离线IPC：4个事先选定的旧miss（3个远小目标、1个近距离裁切），4次新请求、20次实际forward（每次full frame+4crop）、model_load_count=1。baseline TP/FP/FN为0/0/178，tile2为0/62/178；它没有恢复这些漏检，反而增加误报。在线片段显式使用`--tile-grid 1`，不能因tile功能存在就声称改善或推广到全数据集。
+[person-tiles receipt](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/person-tiles-20261109T064314Z/receipt.json)记录真实`--tile-grid 2`离线IPC：4个事先选定的旧miss（3个远小目标、1个近距离裁切），4次新请求、20次实际forward（每次full frame+4crop）、model_load_count=1。baseline TP/FP/FN为0/0/178，tile2为0/62/178；它没有恢复这些漏检，反而增加误报。在线片段显式使用`--tile-grid 1`，不能因tile功能存在就声称改善或推广到全数据集。
 
 ## 模块、几何候选与结构化context
 
@@ -48,13 +48,13 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 本评分协议的`raw_static`/`removed_static`等历史字段实际计已知非person负类，不能把它们称作全场物理静态。person-only LayeredMap只管动态ID/history，几何候选单独输出；Agent context披露实际model calls、exact匹配、全流UNKNOWN、pending/evicted及候选点数，不把动态子集的局部覆盖当全流完成。该context不是已实现VLN、主动探索、完整房间拓扑或通用重定位。VIO仍使用原RGB图像patch，未给native视觉前端加动态图像mask；输入过滤也不等于native内部地图已通过逐点无污染证明。
 
-此前[person几何helper离线receipt](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/person-geometry-tracker-offline-20261109T064230Z/receipt.json)有69 exact/5跳过、13,488 DYNAMIC/534,648 UNKNOWN/0 STATIC、2内部ID、33匹配/3歧义拒配和33可见运动样本。它只重放旧预测缓存，旧LIO上游仍是oracle-static cloud，end_to_end_oracle_free=false；不是在线通过、刚体运动恢复或IDF1。
+此前[person几何helper离线receipt](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/person-geometry-tracker-offline-20261109T064230Z/receipt.json)有69 exact/5跳过、13,488 DYNAMIC/534,648 UNKNOWN/0 STATIC、2内部ID、33匹配/3歧义拒配和33可见运动样本。它只重放旧预测缓存，旧LIO上游仍是oracle-static cloud，end_to_end_oracle_free=false；不是在线通过、刚体运动恢复或IDF1。
 
 ## 45s真实在线片段：技术链路已核实，质量问题保留
 
-实际目录：[dynanav-online-person-prefix-20261109T065302Z](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z)。[supervisor.py](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/supervisor.py)记录domain116、目标0.30m/s、duration45s、spawn-crossing、worker tile1、语义max/min间隔0.4/0.2s、SDK IMU200Hz，以及同一measured三目标参考。该调用间隔是本片段参数，不是历史固定语义频率。
+实际目录：[dynanav-online-person-prefix-20261109T065302Z](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z)。[supervisor.py](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/supervisor.py)记录domain116、目标0.30m/s、duration45s、spawn-crossing、worker tile1、语义max/min间隔0.4/0.2s、SDK IMU200Hz，以及同一measured三目标参考。该调用间隔是本片段参数，不是历史固定语义频率。
 
-[supervision.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/supervision.json)记录worker/LIVO/recorder/resource-monitor/capture五进程退出0；[最终独立审计JSON](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-review-online-person.json)和[可读报告](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-review-online-person.txt)进一步核对真实数据。`mission_completed=false`：9000个0.005s物理步完成，路线仍在stage0 cruise，40s运动预算截止置零，没有到达终点。监督success只代表技术字段，不等于完整导航或动态感知验收。
+[supervision.json](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/supervision.json)记录worker/LIVO/recorder/resource-monitor/capture五进程退出0；[最终独立审计JSON](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-review-online-person.json)和[可读报告](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-review-online-person.txt)进一步核对真实数据。`mission_completed=false`：9000个0.005s物理步完成，路线仍在stage0 cruise，40s运动预算截止置零，没有到达终点。监督success只代表技术字段，不等于完整导航或动态感知验收。
 
 ### 实际推理、投递与exact-pose接入
 
@@ -66,7 +66,7 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 ### Person漏过与几何支持票污染
 
-[独立perception复算](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-perception.json)按实际调度状态区分点级漏过：
+[独立perception复算](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-perception.json)按实际调度状态区分点级漏过：
 
 | 帧范围 | person采样点 | 保留person点 | 漏过比例 |
 | --- | --- | --- | --- |
@@ -80,9 +80,9 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 ### ID、hold及接触的限定
 
-[独立ID复算](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-ID.json)从450原始云按标定回像素，与41个归档KF pixel index精确一致，重算371次integrated状态/ID overlap。7个fresh exact-pose且person可见帧中只有4个有confirmed重叠，3个miss；匹配帧只有1个ID、0 switch。这不是多行人IDF1或完整追踪覆盖。末对象last8.015s、到最终查询已过期；历史可见中心导数不是当前刚体速度，过期也不证明场景无人。
+[独立ID复算](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-ID.json)从450原始云按标定回像素，与41个归档KF pixel index精确一致，重算371次integrated状态/ID overlap。7个fresh exact-pose且person可见帧中只有4个有confirmed重叠，3个miss；匹配帧只有1个ID、0 switch。这不是多行人IDF1或完整追踪覆盖。末对象last8.015s、到最终查询已过期；历史可见中心导数不是当前刚体速度，过期也不证明场景无人。
 
-[独立control/hold审计](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-control.json)记录4.6s hold命令全零（blocked2.3s、unknown0.6s、clear_pending1.7s）。阻挡/恢复frame事件为6.715→9.215、13.515→14.215、16.215→17.215s；第一次在起步之前，是阻止起步与恢复，不能称高速紧急制动测试。
+[独立control/hold审计](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/independent-online-control.json)记录4.6s hold命令全零（blocked2.3s、unknown0.6s、clear_pending1.7s）。阻挡/恢复frame事件为6.715→9.215、13.515→14.215、16.215→17.215s；第一次在起步之前，是阻止起步与恢复，不能称高速紧急制动测试。
 
 专用Go2-human contact列表0事件且未饱和，native body contact0；正常foot接触行8973，通用contact日志已达3000条存储上限，不能说所有接触为零。`contact_contract_validated=false`保留；停车距离等仍是实验参数，不是制动包络或安全净空验收。
 
@@ -90,7 +90,7 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 ## 同配置完整路线：路线完成，感知质量未通过
 
-实际目录为[dynanav-online-person-full-20261109T070008Z](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z)。[supervision.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/supervision.json)记录domain117、speed0.30m/s、duration上限210s；person-worker/LIVO/recorder/resource-monitor/capture五进程退出0，mission_completed=true。[现有记录最终汇总JSON](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/audit/final-existing-records-summary.json)和[可读摘要](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/audit/final-existing-records-summary.txt)只分析已结束数据，没有新测试、推理、仿真或算法重放。
+实际目录为[dynanav-online-person-full-20261109T070008Z](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z)。[supervision.json](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/supervision.json)记录domain117、speed0.30m/s、duration上限210s；person-worker/LIVO/recorder/resource-monitor/capture五进程退出0，mission_completed=true。[现有记录最终汇总JSON](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/audit/final-existing-records-summary.json)和[可读摘要](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/audit/final-existing-records-summary.txt)只分析已结束数据，没有新测试、推理、仿真或算法重放。
 
 该次实际完成三阶段、两次停车转向；source148.914993286s到达，first arrived policy为149.015s，最后policy tick154.095s，native末样本154.115s（154.1s物理）。末端连续零命令窗5.1s。目标仅为单人预设crossing的0.30m/s路线，不能把此前无行人1.0命令档拼接成“1m/s动态导航成功”。
 
@@ -106,9 +106,9 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 | 单人ID overlap | 5个fresh exact-pose person可见帧，3 confirmed/2 miss，1 ID/匹配帧0 switch，非IDF1或完整追踪 |
 | 动态hold与接触 | 动态hold累计5.1s全零命令（blocked3.1/unknown0.3/clear_pending1.7）；专用human contact0、body0，但foot接触行30,793、通用日志3000 cap、contact契约false，不是高速制动或全碰撞认证 |
 
-运行内[perception评分收据](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/capture/learned_scoring/receipt.json)与[mapping收据](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/capture/mapping/receipt.json)分别保留这些计数。路线完成和最终Python候选快照的person0都不等于质量验收：漏过、历史准入、未配对和未检出仍存在；VIO未加动态图像mask，native FAST-LIVO持久地图无污染没有得到证明。
+运行内[perception评分收据](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/capture/learned_scoring/receipt.json)与[mapping收据](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/capture/mapping/receipt.json)分别保留这些计数。路线完成和最终Python候选快照的person0都不等于质量验收：漏过、历史准入、未配对和未检出仍存在；VIO未加动态图像mask，native FAST-LIVO持久地图无污染没有得到证明。
 
-[45s prefix的原生污染可观测性审计](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/prefix-map-pollution-audit-20261109.json)另确认现有记录不足以逐点追溯native持久plane支持；Python最终clean不能推出FAST-LIVO内部clean。历史344个准入点也无法全部逐事件归因为撤销或支持票替换，最终快照不补造清理过程。
+[45s prefix的原生污染可观测性审计](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-prefix-20261109T065302Z/audit/prefix-map-pollution-audit-20261109.json)另确认现有记录不足以逐点追溯native持久plane支持；Python最终clean不能推出FAST-LIVO内部clean。历史344个准入点也无法全部逐事件归因为撤销或支持票替换，最终快照不补造清理过程。
 
 该完整基线没有启用新光流；未更改已冻结45s数据。repeat-spawn、旧测量参考上游oracle过滤、底层native本体/guards、单人预设路线和非完整办公室覆盖边界全部保留。
 
@@ -120,7 +120,7 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 基线已有RGB view-change/实测motion触发（本45s运行记录52次motion_new_view），它不等于跨地图、跨视角的新颖度记忆系统。worker模块未新增独立novelty helper；其它新增能力按各自实际停止点记录，均不能据构想推断已接入此基线。早先辅助geometry counterfactual脚本因IndexError退出，没有结果，暂停后不重跑。
 
-此文只记录已发生的运行和已完成的验证，不再等新试验改善数字。已按[resource-release.json](/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/resource-release.json)完成收尾：UTC07:09:37的核查中，已验证任务scope无存活进程，worker stopped/load1/inference353；本任务RViz进程已不存在，session39767退出0，GPU compute-apps为空。显存仍有1174/16303MiB图形等占用，未清理其他用户服务，不能称整张GPU显存为0。
+此文只记录已发生的运行和已完成的验证，不再等新试验改善数字。已按[resource-release.json](${PROJECT_DATA_ROOT}/embodied-navigation/experiments/dynanav-online-person-full-20261109T070008Z/resource-release.json)完成收尾：UTC07:09:37的核查中，已验证任务scope无存活进程，worker stopped/load1/inference353；本任务RViz进程已不存在，session39767退出0，GPU compute-apps为空。显存仍有1174/16303MiB图形等占用，未清理其他用户服务，不能称整张GPU显存为0。
 
 源码和本阶段文档保留在未提交工作树；root停止点通报28个源文件未提交，最近本地提交仍为`43cba33`，本阶段未推送远程。未把未验证光流等能力纳入运行结果；后续只有用户明确恢复后再安排工作。
 
@@ -130,7 +130,7 @@ cruise按`actual_command[0]>=0.95×目标`选实际命令保持区间，再用na
 
 ```sh
 source /opt/ros/jazzy/setup.bash
-export PROJECT_DATA_ROOT='/media/hyh001/新加卷/6.project_data'
+export PROJECT_DATA_ROOT='${PROJECT_DATA_ROOT}'
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export ROS_DOMAIN_ID=116  # 三个终端相同，复跑请用空闲隔离domain。
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -138,7 +138,7 @@ export FASTDDS_BUILTIN_TRANSPORTS=UDPv4
 DYNANAV_DATA="$PROJECT_DATA_ROOT/embodied-navigation"
 DYNANAV_RUN="$DYNANAV_DATA/experiments/online-person-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$DYNANAV_RUN"
-/home/hyh001/isaacsim/python.sh scripts/run_dynanav_person_worker.py \
+${HOME}/isaacsim/python.sh scripts/run_dynanav_person_worker.py \
   --channel "$DYNANAV_RUN/person-worker" \
   --weights "$DYNANAV_DATA/models/perception/maskrcnn_resnet50_fpn_v2_coco-73cbd019.pth" \
   --expected-sha256 73cbd0190fcbe3ba339921fbce2c3a0b6bb9126c9a133c85e43a2a8e060a109e \
@@ -169,7 +169,7 @@ scripts/run_dynanav_lio.sh --mode livo \
 第三终端同环境、同目录；`--pose-launch-receipt`须来自这次observer，topic与`ROS_DOMAIN_ID`都必须匹配。旧校准source只提供安装标定，不提供导航pose：
 
 ```sh
-/home/hyh001/isaacsim/python.sh scripts/run_dynanav_experiment.py \
+${HOME}/isaacsim/python.sh scripts/run_dynanav_experiment.py \
   --output "$DYNANAV_RUN/capture" --route basement-to-ground \
   --speed 0.30 --duration 45 --render-backend usd --imu-hz 200 --archive-rgb \
   --slam-reference "$DYNANAV_DATA/experiments/dynanav-20261109-post-vio-three-goal-reference-v1/reference.json" \

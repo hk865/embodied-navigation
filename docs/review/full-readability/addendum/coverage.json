@@ -2,8 +2,8 @@
   "schema": "full_readability_addendum_coverage/v1",
   "generated_at_utc": "2026-11-08T20:31:56Z",
   "baseline_commit": "5e7982ea3c82f2ae263b46e156a90cafca86780c",
-  "workspace": "/home/hyh001/projects/1.Project/embodied-navigation",
-  "scope_addendum": "/home/hyh001/Documents/Codex/2026-11-08/task-3/dsh-full-readability-20261109/scope-addendum.json",
+  "workspace": "${PROJECT_ROOT}",
+  "scope_addendum": "${HOME}/Documents/Codex/2026-11-08/task-3/dsh-full-readability-20261109/scope-addendum.json",
   "scope": {
     "entries_total": 14,
     "kinds": {

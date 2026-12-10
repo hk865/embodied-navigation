@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import zlib
 
 import numpy as np
 from PIL import Image
 
+from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
+from embodied_navigation.perception.vision_tool_server import VisionInference
 from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
     KeyframeSceneGraph,
@@ -37,6 +42,78 @@ from embodied_navigation.planning.exploration.llm_agent_client import LlmClientC
 from embodied_navigation.planning.exploration.streaming_task_agent import (
     OpenCodeTaskPlanner,
 )
+
+
+class TestVisionModelConcurrency(unittest.TestCase):
+    def test_embedding_runs_during_segmentation_and_masks_encode_after_unlock(self) -> None:
+        started, release = threading.Event(), threading.Event()
+        img = Image.new("RGB", (8, 8))
+        mask = np.ones((8, 8), dtype=bool)
+
+        def segment(*args, **kwargs):
+            started.set()
+            if not release.wait(2):
+                raise AssertionError("分割等待其他模型完成时超时")
+            return [{"box_xyxy": [1, 1, 6, 6], "mask_array": mask}]
+
+        embedder = Mock()
+        embedder.embed_images.return_value = [[0.0, 1.0]]
+        embedder.embed_texts.return_value = [[1.0, 0.0]]
+        inference = VisionInference(SimpleNamespace(segment_text=segment), embedder)
+
+        def encode(raw_mask):
+            self.assertFalse(inference.seg_lock.locked())
+            self.assertFalse(inference.embed_lock.locked())
+            return encode_mask_b64(raw_mask)
+
+        with patch("embodied_navigation.perception.vision_tool_server.encode_mask_b64", encode):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                result = pool.submit(inference.segment_text, img, ["bed"], score_threshold=0.5,
+                                     max_detections=2, include_masks=True, include_crop_embeddings=True)
+                try:
+                    self.assertTrue(started.wait(1))
+                    self.assertEqual(pool.submit(inference.embed_texts, ["bed"]).result(timeout=1), [[1.0, 0.0]])
+                    self.assertEqual(pool.submit(inference.embed_images, [img]).result(timeout=1), [[0.0, 1.0]])
+                finally:
+                    release.set()
+                det, = result.result(timeout=1)
+        np.testing.assert_array_equal(decode_mask_b64(det["mask"]), mask)
+        self.assertNotIn("mask_array", det)
+        self.assertEqual(det["embedding"], [0.0, 1.0])
+        self.assertLess(embedder.embed_images.call_args.args[0][0].width, img.width)
+
+    def test_room_prototype_cache_shares_successes_and_retries_missing_vectors(self) -> None:
+        sim = SimpleNamespace(agents=[SimpleNamespace()])
+        with tempfile.TemporaryDirectory() as td:
+            client = Mock(base_url=f"fixture:{td}")
+            client.health.return_value = {"ok": True, "backend": "none", "embed_model": "room-text"}
+            client.embed_text.side_effect = [(1, 0), None, (0, 1)]
+            prompts = {"office": "desk", "bedroom": "bed"}
+            def make_daemon():
+                return HabitatWorldDaemon(sim=sim, output_dir=Path(td), vision_client=client)
+
+            target = "embodied_navigation.agent.adapters.habitat_daemon.ROOM_PROTOTYPE_PROMPTS"
+            with patch.dict(target, prompts, clear=True):
+                partial = make_daemon().region_memory.prototype_embeddings
+                self.assertEqual(partial, {"office": (1, 0)})
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    completed = list(pool.map(lambda _: make_daemon(), range(4)))
+                self.assertEqual(client.embed_text.call_count, 3)
+                for daemon in completed:
+                    self.assertEqual(daemon.region_memory.prototype_embeddings,
+                                     {"office": (1, 0), "bedroom": (0, 1)})
+                self.assertEqual(partial, {"office": (1, 0)})
+                client.embed_text.side_effect = None
+                client.embed_text.return_value = (1, 1)
+                client.health.return_value["embed_model"] = "new-room-text"
+                make_daemon()
+                self.assertEqual(client.embed_text.call_count, 5)
+                client.base_url += "/second"
+                make_daemon()
+                self.assertEqual(client.embed_text.call_count, 7)
+            with patch.dict(target, {"office": "office with desk"}, clear=True):
+                make_daemon()
+                self.assertEqual(client.embed_text.call_count, 8)
 
 
 class TestMaskCodecAndPrompts(unittest.TestCase):

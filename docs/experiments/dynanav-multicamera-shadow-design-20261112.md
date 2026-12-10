@@ -93,7 +93,7 @@ CI 针对未知交叉相关；它的一致性结论要求输入均值/协方差�
 
 ## 证据
 
-本轮目录：`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_shadow`。
+本轮目录：`${HOME}/Documents/Codex/2026-11-12/task/multicamera_shadow`。
 
 - `native_test.log`、`native_packets.json`、`native_ci_result.json`：实际原生合成输入分支及离线输出。
 - `repo_configure.log`、`repo_build.log`、`repo_ctest.log`：从仓库 native target 构建与运行的结果。

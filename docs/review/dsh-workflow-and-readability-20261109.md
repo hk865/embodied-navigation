@@ -54,7 +54,7 @@
 3. 没有配置清单：43 个 config 文件里哪些是运行必需、哪些没人读，全仓无文档（本文 §10 / 附录 D）。
 4. 没有术语一致的中英约定：同一目录里 `configs/simulation/dynanav/README.md` 是中文、`README_LIO.md` 是英文。
 5. 没有把"当前处于暂停状态"写进任何已提交文档（只在未提交的最新实验报告里，见 §11 C-5）。
-6. 没有可移植的环境搭建说明：命令里写死 `/home/hyh001/isaacsim/python.sh`，Isaac 6.0.1 RC 的获取方式未核实。
+6. 没有可移植的环境搭建说明：命令里写死 `${HOME}/isaacsim/python.sh`，Isaac 6.0.1 RC 的获取方式未核实。
 
 ---
 
@@ -336,7 +336,7 @@
 | 2 | 估计器 observer（可选） | `scripts/run_dynanav_lio.sh --mode lio\|livo` | 隔离 namespace 下的 ONLY_LIO / LIVO；写 `launch.json` 收据（含输入话题、post-VIO 输出、domain、二进制/配置哈希） |
 | 3 | capture / 实验 | `scripts/run_dynanav_experiment.py` → `experiment.main` → `runpy` 在**本进程内**执行 `capture_go2_rgbd.py` | Isaac 场景 + 物理循环 + 传感器发布 + `RouteTracker`/`SlamRouteTracker` 控制 + 产物落盘 |
 
-- 前置：Isaac（原机 `/home/hyh001/isaacsim/python.sh`，6.0.1 RC，公开可获取性未核实）、`PROJECT_DATA_ROOT`、数据卷 `build_cache/` 下的 native 构建前缀（`run_dynanav_lio.sh` 默认用固定目录 `build_cache/dynanav_post_vio_20261109T052245Z`，可用 `--binary-prefix` 指定其它前缀）、模型权重与 SHA。
+- 前置：Isaac（原机 `${HOME}/isaacsim/python.sh`，6.0.1 RC，公开可获取性未核实）、`PROJECT_DATA_ROOT`、数据卷 `build_cache/` 下的 native 构建前缀（`run_dynanav_lio.sh` 默认用固定目录 `build_cache/dynanav_post_vio_20261109T052245Z`，可用 `--binary-prefix` 指定其它前缀）、模型权重与 SHA。
 - 节奏（DynaNav graph）：物理步 0.005 s；IMU 按 `experiment.py --imu-hz` 发布，**默认 200 Hz**（`choices=(100,200)`，`imu_publish_stride = 200 // args.imu_hz`：200→stride 1、100→stride 2）；直接跑 `capture_go2_rgbd.py` 且无 experiment profile 时才落 legacy `stride=2`（≈100 Hz）。最近实验实际用 200 Hz（报告记录 `--imu-hz 200`、SDK IMU 200 Hz）。RGB-D/点云 10 Hz（每 20 tick）；所有时间戳 = IMU source time `round(it*1e9)`（并断言与物理时间在 float32 半 ULP 内一致）。learned 推理是**同步阻塞**的：**代码设计**上同步等待期间物理暂停，已有运行报告记录了物理步/墙钟证据（45 s 物理 → loop wall 121.6 s），本轮未重测。
 - 产物：`$PROJECT_DATA_ROOT/embodied-navigation/experiments/<run>/`，含 `capture/result.json`、`experiment.json`、`source_manifest.json`、`launch.json`、RGB 归档（`--archive-rgb`，约 0.75 MiB/帧）、可选 bag。
 - 与主路径的关系：**共享代码、不共享进程图和话题**（`/dynanav/*` vs `/demo/*`）。rejoin 点是 `perception/depth.py`、`localization_mapping/semantic_mapping/`、`robot/unitree/robogauge/`、`control/safety/simulation_gate.py`。
@@ -664,7 +664,7 @@ docstring 说"反投影到 Go2 IMU 帧"，返回的点其实是相机射线旋�
 
 - **C-1** 超长单行段落：`configs/simulation/dynanav/README_LIO.md:197`（2167 字符）、多篇实验报告单行 800~1000 字符。
 - **C-2** 用实验日志当操作手册：根 `README.md:25` 指向 421 行日志来回答"启动命令"。
-- **C-3** 159 条 `/media/hyh001/新加卷/...` 绝对路径内联在文档里（本机可解析、不可移植）。
+- **C-3** 159 条 `<挂载卷>/...` 绝对路径内联在文档里（本机可解析、不可移植）。
 - **C-4** 免责声明密度过高：`perception/README.md:23` 一段含 3 个数字 + 2 条"不等于验收"；`simulation/dynanav/README.md:47` 一段 10+ 数字 + 3 条边界。建议事实/边界分两列。
 - **C-5** 术语中英混排无约定：同目录中文 README + 英文 README_LIO；测试 docstring 全英文。
 - **C-6** 历史 commit 哈希散落正文（b44f748d / 5e7982e / 5e32eb9 / bffa2b6 / 43cba33）且无含义说明。

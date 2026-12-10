@@ -8,7 +8,7 @@
 
 ## 本机 API 已查证
 
-本机 `/home/hyh001/isaacsim`，仅读源码，未启动 GPU：
+本机 `${HOME}/isaacsim`，仅读源码，未启动 GPU：
 
 - `extscache/omni.replicator.core-1.13.27+110.1.1.lx64.r.cp312/.../scripts/annotators_default.py` 注册 `distance_to_image_plane`、`CameraParams`、`instance_id_segmentation_fast` 和 `instance_id_segmentation`。
 - 最终使用 `instance_id_segmentation`：SDK `OgnInstanceIdSegmentationLegacy.py` 将 fast 节点的 IDs/prim-path labels 包装为同图 `data` + `info.idToLabels`。无需给环境附加语义，不读取环境 mesh，不根据路径判断地面。
@@ -34,7 +34,7 @@
 capture 命令参数（shell 环境/ROS domain/已有编译前缀由 GPU owner 模板负责）：
 
 ```bash
-/home/hyh001/isaacsim/python.sh .dsh-subagents/rtx-prod-harness/capture_entry_default.py \
+${HOME}/isaacsim/python.sh .dsh-subagents/rtx-prod-harness/capture_entry_default.py \
   --output "$RUN/capture" --point-cloud-source rtx_lidar \
   --interactive --interactive-pose-source livo_post_vio \
   --odometry-topic /dynanav/rtx_livo/post_vio_odometry --render-backend fabric \

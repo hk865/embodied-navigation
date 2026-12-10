@@ -22,6 +22,18 @@ from embodied_navigation.agent.runtime import (
 )
 from embodied_navigation.common.llm_config import LlmClientConfig
 
+_CHAT_CONFIG_KEYS = (
+    "provider",
+    "model",
+    "base_url",
+    "thinking_mode",
+    "timeout_s",
+    "fallback_provider",
+    "fallback_model",
+    "circuit_open_s",
+    "sticky_session_route",
+)
+
 _ALLOWED_PLAN_KEYS = frozenset(
     {
         "arm_id",
@@ -31,14 +43,7 @@ _ALLOWED_PLAN_KEYS = frozenset(
         "scene_dataset",
         "scene_root",
         "output_dir",
-        "provider",
-        "model",
-        "base_url",
-        "thinking_mode",
-        "timeout_s",
-        "fallback_provider",
-        "fallback_model",
-        "circuit_open_s",
+        *_CHAT_CONFIG_KEYS,
         "vision_endpoint",
         "vision_enhance_overlay",
         "vision_score_threshold",
@@ -134,6 +139,7 @@ def _build_chat_client(cfg: dict[str, Any]) -> OpenCodeToolChatClient:
     return OpenCodeToolChatClient(
         primary,
         fallback_configs=fallbacks,
+        sticky_session_route=_strict_bool(cfg, "sticky_session_route", False, str(cfg.get("arm_id", ""))),
         circuit_open_s=float(cfg.get("circuit_open_s", 120.0)),
     )
 
@@ -174,22 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown_arm:
             raise SystemExit(f"ERROR: unknown keys in arm[{idx}]: {unknown_arm}")
         merged = {**defaults, **raw}
-        llm_key = json.dumps(
-            {
-                k: merged.get(k)
-                for k in (
-                    "provider",
-                    "model",
-                    "base_url",
-                    "thinking_mode",
-                    "timeout_s",
-                    "fallback_provider",
-                    "fallback_model",
-                    "circuit_open_s",
-                )
-            },
-            sort_keys=True,
-        )
+        llm_key = json.dumps({k: merged.get(k) for k in _CHAT_CONFIG_KEYS}, sort_keys=True)
         if llm_key not in client_cache:
             client_cache[llm_key] = _build_chat_client(merged)
 

@@ -2,7 +2,7 @@
 
 ## Valid default-off baseline196
 
-Run `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_camera_binding_v2_off_retry1_20261111T013556Z`. Source release `c916aec2064063cb79dcd3a580944123f68a7723987c9e62e9b8ef924a802405`; camera manifest `918581639c72877cb8e6060eaa75b7486469ebe11a4c524bfa05ededdac76a50`.345 approved hashes matched before and after. Parent validation1110passed/8skipped and independent review precede this runtime test; CPU tests alone were not RTX acceptance.
+Run `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_camera_binding_v2_off_retry1_20261111T013556Z`. Source release `c916aec2064063cb79dcd3a580944123f68a7723987c9e62e9b8ef924a802405`; camera manifest `918581639c72877cb8e6060eaa75b7486469ebe11a4c524bfa05ededdac76a50`.345 approved hashes matched before and after. Parent validation1110passed/8skipped and independent review precede this runtime test; CPU tests alone were not RTX acceptance.
 
 New same-spawn yaw0 reset,12sim budget, no map reuse, no DSH/waypoint requests. Command ceiling0.1m/s, original physicalguard0.65, all original source/arrival/freshness/unknown/TTL and3cm/0.04rad mount checks unchanged. Native complete-scan watermark enabled. No lockstep, extra camera getter, heavy camera observer, accept wrapper, additional rendering/physics call or camera setting change. Native heavy detail10000–10001 outside budget.
 

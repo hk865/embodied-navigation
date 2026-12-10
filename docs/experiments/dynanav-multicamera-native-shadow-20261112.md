@@ -38,7 +38,7 @@ CBOR 快照保存：
 
 ## 真实运行与来源
 
-run：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_native_shadow_20261112/snapshot_20s`，ROS domain 223。沿用原 Office 场景、原 spawn、yaw 0、200Hz IMU、RTX OS1 complete scan、512×512 六向相机。机器人执行站立策略，4,000 物理步中 1,000 个导航控制 tick 的命令均为零。
+run：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_native_shadow_20261112/snapshot_20s`，ROS domain 223。沿用原 Office 场景、原 spawn、yaw 0、200Hz IMU、RTX OS1 complete scan、512×512 六向相机。机器人执行站立策略，4,000 物理步中 1,000 个导航控制 tick 的命令均为零。
 
 使用隔离目录中的新核心，原缓存 runner 逐字节复制；仅重编译含导出调用的 `LIVMapper.cpp` 和新导出模块。其余旧对象的对应源码、原有头文件及对象校验和逐一验证后复用，没有改动原缓存对象或二进制。仓库 CMake 也已加入新源文件，常规构建可重建全部源码。
 
@@ -110,7 +110,7 @@ run：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/mu
 原生工具现在可由仓库 `tests/native/dynanav_lio` CMake 构建 `replay_multicamera_shadow`。在正确 native/dependency prefix 环境下，对本次冻结数据：
 
 ```sh
-RUN=/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_native_shadow_20261112/snapshot_20s
+RUN=${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_native_shadow_20261112/snapshot_20s
 replay_multicamera_shadow "$RUN/capture" "$RUN/native_snapshots" "$NEW_FIXED_JSONL" fixed
 replay_multicamera_shadow "$RUN/capture" "$RUN/native_snapshots" "$NEW_EXPOSURE_JSONL" exposure
 python3 -B scripts/dynanav_exploration.py shadow-audit \
@@ -131,7 +131,7 @@ MULTICAMERA_OBSERVATION=1 NAVIGATION_BACKEND=native_route DURATION_SIM_S=20 \
 
 `NEW_RUN` 应为完整绝对路径且不存在；该启动器同时保留原项目数据根目录约束。普通未设置上述变量的运行不会启用导出。归档约 1Hz、原相机约 10Hz；本次没有伪造丢掉的时刻，也没有把 1Hz 回放当 10Hz 在线分支。
 
-本轮证据：`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_real`。
+本轮证据：`${HOME}/Documents/Codex/2026-11-12/task/multicamera_real`。
 
 - `real_validation_summary.json`、`native_prior_inspection.json`：实际 run、曝光交叉项、节点/点数、像素测量、观测开关对照及资源。
 - `audit/audit.json`、`source_integrity.json`、`ci_diagnostics.jsonl`：每相机结果、源文件 SHA256 与只读 CI。

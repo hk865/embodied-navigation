@@ -1,6 +1,6 @@
 # waitIdle TRUE / async-ON diagnostic: startup crash
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_waitidle_async_on_20261111T025010Z` (domain 203). This was one authorized 20-second simulation probe, with no retry and no DSH or waypoint requests.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_waitidle_async_on_20261111T025010Z` (domain 203). This was one authorized 20-second simulation probe, with no retry and no DSH or waypoint requests.
 
 ## Controlled configuration
 

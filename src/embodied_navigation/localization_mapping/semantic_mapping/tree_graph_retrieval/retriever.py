@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
 import time
@@ -12,7 +13,7 @@ import numpy as np
 from embodied_navigation.common.geometry import wrap_angle
 
 from ..causal_memory import CausalMemoryLedger
-from ..hybrid_store import HybridSceneStore
+from ..hybrid_store import HybridSceneStore, SkeletonEdge
 from ..scene_delta import (
     InstanceRerankerHead,
     RerankCandidateFeatures,
@@ -147,6 +148,7 @@ class TreeGraphRetriever:
         skeleton_published_ns: int | None = None,
         skeleton_pose_revision: int | None = None,
         skeleton_only: bool = False,
+        scene_skeleton: Sequence[SkeletonEdge] | None = None,
         as_of_ns: int | None = None,
         pose_revision: int | None = None,
         non_rigid_local_updates: dict | None = None,
@@ -317,8 +319,9 @@ class TreeGraphRetriever:
 
         self._sync_instances(instances_raw, obs_by_id, as_of_ns)
 
-        if hybrid_store is not None:
-            with hybrid_store._lock:
+        if hybrid_store is not None or scene_skeleton is not None:
+            store_lock = hybrid_store._lock if hybrid_store is not None else nullcontext()
+            with store_lock:
                 self._sync_hybrid_store(
                     hybrid_store,
                     obs_by_id=obs_by_id,
@@ -328,6 +331,7 @@ class TreeGraphRetriever:
                     skeleton_published_ns=skeleton_published_ns,
                     skeleton_pose_revision=skeleton_pose_revision,
                     skeleton_only=skeleton_only,
+                    scene_skeleton=scene_skeleton,
                 )
 
         added_apps = self.appearance_index.sync_from_ledger(ledger, as_of_ns=as_of_ns)
@@ -598,7 +602,7 @@ class TreeGraphRetriever:
 
     def _sync_hybrid_store(
         self,
-        hybrid_store: HybridSceneStore,
+        hybrid_store: HybridSceneStore | None,
         *,
         obs_by_id,
         as_of_ns,
@@ -607,28 +611,33 @@ class TreeGraphRetriever:
         skeleton_published_ns: int | None = None,
         skeleton_pose_revision: int | None = None,
         skeleton_only: bool = False,
+        scene_skeleton: Sequence[SkeletonEdge] | None = None,
     ):
+        store_ns = hybrid_store.published_ns if hybrid_store is not None else 0
+        store_rev = hybrid_store.pose_revision if hybrid_store is not None else 0
+        revisions = hybrid_store.resolved_revisions if hybrid_store is not None else {}
+
         def evidence(record, sources):
             ids = set(sources) | {record.anchor_observation_id}
-            if not sources:
+            if not sources and hybrid_store is not None:
                 # 早于逐实体贡献者列表的旧档案仍可能依赖其他输入锚点；此时纳入该子图内全部潜在贡献锚点。
                 ids.update(oid for oid in hybrid_store.anchor_poses_world
                            if hybrid_store.anchor_submaps.get(oid, record.submap_id) == record.submap_id)
             if not ids.issubset(obs_by_id):
                 return None
-            ns = max(published_ns or 0, hybrid_store.published_ns or 0,
+            ns = max(published_ns or 0, store_ns or 0,
                      int(getattr(record, "learned_ns", 0)),
                      *(obs_by_id[oid]["timestamp_ns"] for oid in ids))
             rev = int(getattr(record, "pose_revision", 0))
             record_revision = rev
             for oid in ids:
-                dep = hybrid_store.resolved_revisions.get(oid, record_revision)
+                dep = revisions.get(oid, record_revision)
                 rev = max(rev, dep)
                 sid = obs_by_id[oid]["submap_id"]
                 history = self.graph._submap_pose_history.get(sid, {})
                 if dep in history:
                     ns = max(ns, history[dep][0])
-                elif dep or oid in hybrid_store.resolved_revisions:
+                elif dep or oid in revisions:
                     return None
             if ((as_of_ns is not None and ns > as_of_ns)
                     or (pose_revision is not None and rev > pose_revision)):
@@ -636,7 +645,8 @@ class TreeGraphRetriever:
             return ns, rev
 
         geometries = {}
-        for obj in [*hybrid_store.planar_patches, *hybrid_store.objects]:
+        records = [*hybrid_store.planar_patches, *hybrid_store.objects] if hybrid_store is not None else ()
+        for obj in records:
             plane = hasattr(obj, "plane_id")
             bound = evidence(obj, obj.source_observation_ids if plane else obj.observation_ids)
             if bound is None:
@@ -683,15 +693,36 @@ class TreeGraphRetriever:
 
         # 先对比当前骨架边完整端点/来源签名，撤销已失效或换端点的旧图边、网关边以及树上观测/实例次级父归属
         desired_skel: dict[str, tuple[Any, set[str], tuple[Any, ...], int, int]] = {}
-        for edge in hybrid_store.skeleton_edges:
+        edges = list(hybrid_store.skeleton_edges) if hybrid_store is not None else []
+        if scene_skeleton is not None:
+            edges = [e for e in edges if e.relation not in ("doorway_pass", "stair_link")] + list(scene_skeleton)
+        for edge in edges:
             anchor = edge.anchor_observation_id
             end = edge.end_anchor_observation_id or anchor
             source_ids = set(edge.source_observation_ids) | {anchor, end}
-            bound = evidence(edge, source_ids)
-            if bound is None:
-                continue
-            ts, rev = bound
-            if edge.relation in ("doorway_pass", "stair_link"):
+            is_topology = edge.relation in ("doorway_pass", "stair_link")
+            if scene_skeleton is not None and is_topology:
+                # 直接来自关键帧图的边只依赖锚点位姿与拓扑发布时间，不依赖网格聚类发布时间。
+                if not source_ids.issubset(obs_by_id):
+                    continue
+                poses = [
+                    self.graph.resolve_submap_pose_with_meta(
+                        obs_by_id[oid]["submap_id"], as_of_ns=as_of_ns, pose_revision=skeleton_pose_revision
+                        if skeleton_pose_revision is not None else pose_revision,
+                    )
+                    for oid in source_ids
+                ]
+                if any(pose is None for pose in poses):
+                    continue
+                ts = max(max(obs_by_id[oid]["timestamp_ns"] for oid in source_ids),
+                         max(pose[2] for pose in poses))
+                rev = max(pose[1] for pose in poses)
+            else:
+                bound = evidence(edge, source_ids)
+                if bound is None:
+                    continue
+                ts, rev = bound
+            if is_topology:
                 if skeleton_published_ns is not None:
                     ts = max(ts, int(skeleton_published_ns))
                 if skeleton_pose_revision is not None:
@@ -713,7 +744,7 @@ class TreeGraphRetriever:
         revoke_ns = int(
             skeleton_published_ns
             if skeleton_published_ns is not None
-            else (as_of_ns if as_of_ns is not None else (published_ns or hybrid_store.published_ns or 0))
+            else (as_of_ns if as_of_ns is not None else (published_ns or store_ns or 0))
         )
         revoke_rev = int(
             skeleton_pose_revision
@@ -721,7 +752,7 @@ class TreeGraphRetriever:
             else (
                 pose_revision
                 if pose_revision is not None
-                else max(0, self._last_pose_revision, hybrid_store.pose_revision)
+                else max(0, self._last_pose_revision, store_rev)
             )
         )
         just_revoked_eids: set[str] = set()

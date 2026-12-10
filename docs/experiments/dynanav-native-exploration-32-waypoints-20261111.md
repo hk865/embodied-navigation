@@ -12,7 +12,7 @@ run `native_exploration_20261111T111150Z` 保存 **32次waypoint_accepted、32�
 
 新卷上的运行根目录：
 
-`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/native_exploration_20261111T111150Z`
+`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/native_exploration_20261111T111150Z`
 
 以下路径均相对于该根目录。大文件仍留新卷，本报告只保存说明和统计，不复制原云/地图/视频/日志进项目。
 

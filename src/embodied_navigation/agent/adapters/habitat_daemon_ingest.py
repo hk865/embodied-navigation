@@ -499,6 +499,7 @@ class HabitatDaemonIngestMixin:
             self._last_kf_xyz = np.asarray(robot_mem, dtype=np.float64).copy()
             self._last_kf_yaw = float(yaw_rad)
         self._ledger_mutation_gen += 1
+        self._hybrid_preview = None
         self._hybrid_dirty = True
         self._retriever_dirty = True
         return kf_id, depth_path

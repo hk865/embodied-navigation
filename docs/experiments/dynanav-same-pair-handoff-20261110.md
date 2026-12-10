@@ -25,7 +25,7 @@
 
 ## 构建与 native 验证
 
-BUILD_ROOT：`/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_same_pair_20261110T171010Z`
+BUILD_ROOT：`${PROJECT_DATA_ROOT}/embodied-navigation/build_cache/dynanav_same_pair_20261110T171010Z`
 
 - `install/ros/lib/libfast_livo2_core.so` SHA256：`667241240081236481f7d04f756aae148fda79962af96f4fba68ff3827f75f6b`
 - `install/ros/lib/fast_livo2_ros/fastlivo_mapping` SHA256：`0f47955abaee9d2666be294c42853f343ee87e6af63eadd1895456aaa0d4ec79`

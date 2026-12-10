@@ -3,7 +3,7 @@
 # Summary — third-party readability addendum (14 files)
 
 Baseline `5e7982ea3c82f2ae263b46e156a90cafca86780c`, worktree
-`/home/hyh001/projects/1.Project/embodied-navigation`. This task covers only the
+`${PROJECT_ROOT}`. This task covers only the
 14 files that the project (310) and vendor (265) readability tasks do not own:
 8 `.launch` XML, 2 `.idl`, 4 raw `.patch`. Per-file record: `coverage.json`;
 detailed evidence and follow-ups: `findings.md`.

@@ -16,7 +16,7 @@
 
 ## 三次真实仿真
 
-数据根目录：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_validation_20261112`。
+数据根目录：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_validation_20261112`。
 
 使用既有 `run_dynanav_native_exploration.sh`、缓存 Office 场景、同一原始 spawn/yaw=0、同一 FAST-LIVO2 二进制、200 Hz IMU、10 Hz RTX OS1 与原前 RGB。每次 20 仿真秒/4,000 物理步，`NAVIGATION_BACKEND=native_route`，命令上限 0.5 m/s，但不提交目标，实际导航命令为零。机器人仍由站立策略驱动。没有改动原有年龄、外参或其他控制检查。
 
@@ -66,7 +66,7 @@ MULTICAMERA_OBSERVATION=1 NAVIGATION_BACKEND=native_route \
 读取此次冻结的同代地图与真实帧：
 
 ```sh
-RUN=/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_validation_20261112/multicamera_map_20s
+RUN=${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_validation_20261112/multicamera_map_20s
 python3 -B scripts/dynanav_exploration.py multicamera \
   --run-dir "$RUN/capture" \
   --map-npz "$RUN/capture/multicamera/lio_measured_map.npz" \
@@ -75,7 +75,7 @@ python3 -B scripts/dynanav_exploration.py multicamera \
 
 只看六图时使用 `--images-only`，不需要地图。原快照工具默认地图路径仍为同代 `interactive/planner_measured_map.npz`，可用 `--map-npz` 显式指定已配对测量地图。
 
-本次证据目录：`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_validation`，含：
+本次证据目录：`${HOME}/Documents/Codex/2026-11-12/task/multicamera_validation`，含：
 
 - `validation_summary.json`：运行结果、原生序列计数、显存采样、原始输入索引重叠、交接后变更清单。
 - `six_views_lio/six_views.png`、`six_views_lio_overlay.png`、`six_views.mp4`、`snapshot.json`、`visible_input_indices.npz`。

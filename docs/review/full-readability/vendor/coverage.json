@@ -5620,7 +5620,7 @@
       "action": "changed",
       "readability_work": "完整读取 57 行（ruff 0.17.1 format 排版后）：ROS2 单 HAP 雷达 launch——用户配置区（xfer_format/multi_topic/data_src/publish_freq/output_type/frame_id/lvx_file_path/cmdline_bd_code）、按脚本位置解析 ../config 下的 rviz 与 HAP_config.json、把配置 1:1 组装成 livox_ros2_params 并启动 livox_ros_driver2_node，RViz 与退出事件处理器被注释。补充模块级 docstring：逐项说明 parameter 映射、路径解析方式与“只启动驱动、不启动 RViz”的设计。docstring 属 verify 明确忽略的 leading module docstring，AST 等价通过。",
       "read_evidence": "xfer_format = 1  # 0-Pointcloud2(PointXYZRTL), 1-customized pointcloud format",
-      "checks_and_thresholds": "核对：publish_freq 默认 10.0；lvx_file_path 为绝对路径 /home/livox/livox_test.lvx；cmdline_bd_code 为 16 字符广播码；config 路径由 __file__ 的 ../config 推导（安装到 share 后仍成立）；get_package_share_directory 导入但未使用、launch 仅在注释块中出现（记录为未使用导入，不改 import 以免改变 AST/行为）。",
+      "checks_and_thresholds": "核对：publish_freq 默认 10.0；lvx_file_path 为绝对路径 ~livox/livox_test.lvx；cmdline_bd_code 为 16 字符广播码；config 路径由 __file__ 的 ../config 推导（安装到 share 后仍成立）；get_package_share_directory 导入但未使用、launch 仅在注释块中出现（记录为未使用导入，不改 import 以免改变 AST/行为）。",
       "validation": "ruff 0.17.1 format: python_ast_equal=True",
       "validation_detail": {
         "python_ast_equal": true,
@@ -5660,7 +5660,7 @@
       "action": "changed",
       "readability_work": "完整读完 56 行（ruff format 后 60 行）。补充 2 处注释：本文件与 HAP launch 的差异（xfer_format=1 发 CustomMsg、使用 MID360_config.json，路径保持 launch 相对解析）、livox_ros2_params 参数含义（xfer_format/multi_topic/data_src）。",
       "read_evidence": "user_config_path = os.path.join(cur_config_path, \\\"MID360_config.json\\\") 且 xfer_format = 1（customized pointcloud format）",
-      "checks_and_thresholds": "观察：xfer_format=1 表示驱动自定义 CustomMsg（FAST-LIVO2 前端消费的格式），与 rviz_HAP_launch.py 的 0 形成对照；multi_topic=0 所有雷达共用话题；data_src=0 为实时雷达；lvx_file_path 硬编码 /home/livox/livox_test.lvx；末尾 ProcessExit 事件处理器被注释；config 目录中同时存在 MID360_config.json 与 MID360s_config.json，本文件引用的是前者（无 's'），两者都存在因此无断链。均未改动。",
+      "checks_and_thresholds": "观察：xfer_format=1 表示驱动自定义 CustomMsg（FAST-LIVO2 前端消费的格式），与 rviz_HAP_launch.py 的 0 形成对照；multi_topic=0 所有雷达共用话题；data_src=0 为实时雷达；lvx_file_path 硬编码 ~livox/livox_test.lvx；末尾 ProcessExit 事件处理器被注释；config 目录中同时存在 MID360_config.json 与 MID360s_config.json，本文件引用的是前者（无 's'），两者都存在因此无断链。均未改动。",
       "validation": "ruff 0.17.1 format: python_ast_equal=True",
       "validation_detail": {
         "python_ast_equal": true,
@@ -5740,7 +5740,7 @@
       "action": "changed",
       "readability_work": "完整读完 65 行（ruff format 后 72 行）。补充 3 处注释：配置路径相对 launch 文件解析（../config 下放 HAP 驱动 JSON 与 RViz 显示配置）、livox_ros2_params 各 ROS 参数的来源（user_config_path 指向 HAP_config.json、cmdline_input_bd_code 已声明/读取但不用于选择设备（InitLdsLidar 只接收 user_config_path））、generate_launch_description 里两个节点的分工。",
       "read_evidence": "user_config_path = os.path.join(cur_config_path, \\\"HAP_config.json\\\") 与 rviz_config_path 指向 display_point_cloud_ROS2.rviz",
-      "checks_and_thresholds": "观察：xfer_format=0（PointCloud2/PointXYZRTL）与 msg_MID360 的 xfer_format=1（CustomMsg）是主要差异；publish_freq 注释里 frequency 拼写为 freqency（上游原文）；lvx_file_path 硬编码 /home/livox/livox_test.lvx（仅 data_src 用 LVX 时相关）；模块 import 了 get_package_share_directory 与 launch 但当前未使用；末尾注册 ProcessExit 事件处理器被注释掉，即 RViz 退出不会连带关闭驱动。均未改动。",
+      "checks_and_thresholds": "观察：xfer_format=0（PointCloud2/PointXYZRTL）与 msg_MID360 的 xfer_format=1（CustomMsg）是主要差异；publish_freq 注释里 frequency 拼写为 freqency（上游原文）；lvx_file_path 硬编码 ~livox/livox_test.lvx（仅 data_src 用 LVX 时相关）；模块 import 了 get_package_share_directory 与 launch 但当前未使用；末尾注册 ProcessExit 事件处理器被注释掉，即 RViz 退出不会连带关闭驱动。均未改动。",
       "validation": "ruff 0.17.1 format: python_ast_equal=True",
       "validation_detail": {
         "python_ast_equal": true,
@@ -5820,7 +5820,7 @@
       "action": "changed",
       "readability_work": "完整读取最终版本全部 65 行（ruff format 后）。ROS2 launch：顶部参数镜像 livox_ros_driver2 的 ROS2 参数（xfer_format/multi_topic/data_src/publish_freq/output_type/frame_id/lvx_file_path/user_config_path/cmdline_input_bd_code），用包内 config/display_point_cloud_ROS2.rviz 与 MID360s_config.json 组 Node；generate_launch_description 返回 driver+rviz 两个 Node。补充了参数语义注释块（0/1 取值含义、频率单位 Hz），原上游注释掉的事件处理器保留。",
       "read_evidence": "cmdline_bd_code = \"livox0000000001\"",
-      "checks_and_thresholds": "等价性通过（python AST 相等；docstring 未新增，改为以 # 注释说明，避免旧版检查器差异）。观察（未改）：import launch 仅被注释掉的 RegisterEventHandler 使用，属未使用导入但保留；lvx_file_path 硬编码 /home/livox/livox_test.lvx 仅在 data_src 非 0 时使用；get_package_share_directory 已导入但未使用。",
+      "checks_and_thresholds": "等价性通过（python AST 相等；docstring 未新增，改为以 # 注释说明，避免旧版检查器差异）。观察（未改）：import launch 仅被注释掉的 RegisterEventHandler 使用，属未使用导入但保留；lvx_file_path 硬编码 ~livox/livox_test.lvx 仅在 data_src 非 0 时使用；get_package_share_directory 已导入但未使用。",
       "validation": "ruff 0.17.1 format: python_ast_equal=True",
       "validation_detail": {
         "python_ast_equal": true,

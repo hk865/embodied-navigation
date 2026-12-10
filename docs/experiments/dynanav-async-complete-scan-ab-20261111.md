@@ -14,7 +14,7 @@ Native prefix: `build_cache/dynanav_complete_scan_20261110T231145Z`, coreSHA `f7
 
 ## Valid A: legacy native admission, typed producer also active
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_async_ab_A_retry_20261110T235206Z`. Domain189. Native `common.complete_scan_watermark=false`; producer envelope enabled. New generation, no prior map reused.324 frozen source/build/helper hashes were checked at launch.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_async_ab_A_retry_20261110T235206Z`. Domain189. Native `common.complete_scan_watermark=false`; producer envelope enabled. New generation, no prior map reused.324 frozen source/build/helper hashes were checked at launch.
 
 Actual16.8sim seconds, loop31.10546wall seconds, loopRTF0.54010. Original terminal `interactive_pose_lost` occurred at11.715sim, followed by original parking/cleanup. Capture exit0. This label is not evidence that native VIO stopped: all124 LIO/post-VIO pairs were continuous from4.3–16.6s, including two±1ns floating conversions preserved exactly.
 
@@ -37,7 +37,7 @@ Evidence: `coarse_audit.json`, `full_cdr_audit.json`, `native_ab_audit.json`, `n
 
 ## Valid B190 and bounded A/B conclusion
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_async_ab_B190_20261111T000856Z`, domain190. Native watermark=true, same producer/tracker/native binary and steady-state recording as A189. Final combined readiness-v2 manifestSHA `85c17501a54d75b995ac380e290ba2a356dc62e858782c0ba7da443c1d3604c3`; launcherSHA `4f9f4317d13d8bcf985f3d516d5216f1e84276895ab30574f9594a94451d95ac`. Launcher helper revision differs only before capture admission. Startup/readiness times and script bytes are not identical and are not performance comparisons.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_async_ab_B190_20261111T000856Z`, domain190. Native watermark=true, same producer/tracker/native binary and steady-state recording as A189. Final combined readiness-v2 manifestSHA `85c17501a54d75b995ac380e290ba2a356dc62e858782c0ba7da443c1d3604c3`; launcherSHA `4f9f4317d13d8bcf985f3d516d5216f1e84276895ab30574f9594a94451d95ac`. Launcher helper revision differs only before capture admission. Startup/readiness times and script bytes are not identical and are not performance comparisons.
 
 B completed20sim/36.05512wall, loopRTF0.55471, exit0, all owned processes gone. Original interactive motion budget terminated commands at15sim, followed by parking through20sim. No source-loss terminal occurred. All1000 controller and1000 policy body commands were zero.
 

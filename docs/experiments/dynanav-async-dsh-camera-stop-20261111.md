@@ -2,7 +2,7 @@
 
 ## Result and scope
 
-Run `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_async_dsh_speed05_20261111T001350Z`, domain191. One genuine model-selected waypoint reached the original controller and produced limited physical motion. The target was not reached. The run failed closed at physics95.315s on the unchanged RGB camera-mount pose assertion, before the waypoint's30wall-second TTL expired. All owned capture/native/ROS processes exited; no new model or GPU trial is running.
+Run `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_async_dsh_speed05_20261111T001350Z`, domain191. One genuine model-selected waypoint reached the original controller and produced limited physical motion. The target was not reached. The run failed closed at physics95.315s on the unchanged RGB camera-mount pose assertion, before the waypoint's30wall-second TTL expired. All owned capture/native/ROS processes exited; no new model or GPU trial is running.
 
 This is asynchronous simulation, not the earlier nonrealtime lockstep mode. Requested budget180sim seconds, command ceiling0.5m/s, physical speed guard explicitly fixed at0.65m/s, original TTL30wall, unknown/freshness/source/IMU and hold5wall gates unchanged. The user’s1m/s navigation goal is not achieved. Same original spawn and yaw0 are an explicit new-generation reset, not navigation progress; no earlier map was reused.
 

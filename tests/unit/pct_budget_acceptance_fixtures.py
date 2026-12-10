@@ -92,13 +92,8 @@ class BudgetWorkerRig(WorkerRig):
                 worker.main(argv)
 
 
-def launch_without_external_processes(directory, extra_cli):
-    """Execute real shell parsing/dispatch with process/ROS environment stubs.
-
-    Only two shared /tmp operational filenames are relocated in this copy.
-    Launcher branches, arguments and dispatch are otherwise byte-for-byte.
-    No ROS, Isaac, real planner or estimator process starts.
-    """
+def prepare_launcher_fixture(directory):
+    """准备真实启动器、副本配置和进程替身，供首次启动或故障注入使用。"""
     root = Path(directory)
     (root / 'scripts').mkdir(parents=True)
     (root / 'build').mkdir()
@@ -139,7 +134,7 @@ while (($#)); do
 done
 mkdir -p "$out"
 printf '{}\\n' > "$out/ready.json"
-sleep 1
+exec sleep infinity
 ''')
     harness = root / 'python_transport.py'
     harness.write_text('''import json, pathlib, subprocess, sys, time
@@ -191,11 +186,19 @@ python3() {
 }
 function /usr/bin/python3 { python3 "$@"; }
 ''')
-    env = dict(os.environ, BASH_ENV=str(prelude), ACCEPTANCE_TRANSPORT=str(harness),
+    return script
+
+
+def launch_without_external_processes(directory, extra_cli):
+    """在隔离目录运行真实启动器并收集参数。"""
+    root = Path(directory)
+    script = prepare_launcher_fixture(directory)
+    isaac_stub = root / 'isaac_stub'
+    env = dict(os.environ, BASH_ENV=str(root / 'prelude.bash'), ACCEPTANCE_TRANSPORT=str(root / 'python_transport.py'),
                PYTHONPATH=str(REPO / 'src'))
     for key in ('MULTICAMERA_OBSERVATION', 'MULTICAMERA_HORIZONTAL_FOV', 'PRIOR_MAP'):
         env.pop(key, None)
-    cli_args = list(extra_cli)
+    cli_args = ['--shutdown-grace-s', '2', *extra_cli]
     if '--isaac-root' not in cli_args:
         cli_args = ['--isaac-root', str(isaac_stub), *cli_args]
     done = subprocess.run(['bash', str(script), str(root / 'run'), '--until-stopped', *cli_args],

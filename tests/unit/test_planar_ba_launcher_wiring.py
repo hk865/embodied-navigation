@@ -28,7 +28,7 @@ from embodied_navigation.localization_mapping.backend import accel
 from embodied_navigation.localization_mapping.backend.backend import BackendConfig, SlamBackend
 from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
 from embodied_navigation.localization_mapping.backend.map_store import MapStore
-from pct_budget_acceptance_fixtures import REPO, launch_without_external_processes
+from pct_budget_acceptance_fixtures import REPO, launch_without_external_processes, prepare_launcher_fixture
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_dynanav_native_exploration.sh"
@@ -153,6 +153,7 @@ class PlanarBaPresetAndLauncherTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--backend-config", proc.stdout)
+        self.assertIn("--shutdown-grace-s", proc.stdout)
         self.assertIn("slam_combined_lidar_gravity_ba.json", proc.stdout)
         self.assertIn("slam_combined_lidar_ba_outdoor.json", proc.stdout)
         self.assertIn("caller's PWD", proc.stdout)
@@ -294,7 +295,7 @@ class PlanarBaPresetAndLauncherTests(unittest.TestCase):
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_cross"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                     "--backend-config",
@@ -314,8 +315,7 @@ class PlanarBaPresetAndLauncherTests(unittest.TestCase):
         # 1. Verify isolated PGID, observer-before-backend stop order, and non-zero exit when map.json is missing.
         with tempfile.TemporaryDirectory(prefix="launcher-pgid-missing-map-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             timeline = root / "timeline.log"
             (root / "scripts/run_dynanav_lio.sh").write_text(
                 f"""#!/usr/bin/env bash
@@ -378,7 +378,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_order"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -406,8 +406,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         # 2. Verify non-zero backend exit propagates as non-zero launcher status.
         with tempfile.TemporaryDirectory(prefix="launcher-backend-nonzero-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             (root / "python_transport.py").write_text(
                 """import pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
@@ -444,7 +443,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_nonzero"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -460,8 +459,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         # 3. Verify orphaned grandchild in backend PGID is killed even when group leader exits cleanly on SIGTERM.
         with tempfile.TemporaryDirectory(prefix="launcher-pgid-orphan-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             child_pid_file = root / "orphan_child.pid"
             (root / "python_transport.py").write_text(
                 f"""import pathlib, signal, subprocess, sys, threading, time
@@ -506,7 +504,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_orphan"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -523,8 +521,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         # 3b. Verify launcher NEVER issues `kill -KILL -- -<BACKEND>` once supervisor has exited.
         with tempfile.TemporaryDirectory(prefix="launcher-no-stale-pgid-kill-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             kill_log = root / "kill_pgid.log"
             (root / "prelude.bash").write_text(
                 (root / "prelude.bash").read_text(encoding="utf-8")
@@ -542,7 +539,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_clean_pgid"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -558,8 +555,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
         # 4. Verify startup early-exit write failure to capture_exit.txt does not mask capture exit code 42.
         with tempfile.TemporaryDirectory(prefix="launcher-early-cap-exit-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             run_dir = root / "run_early_cap"
             (root / "python_transport.py").write_text(
                 f"""import pathlib, signal, subprocess, sys
@@ -602,7 +598,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(run_dir),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -623,8 +619,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
             with self.subTest(signal=sig.name, backend_rc=backend_rc):
                 with tempfile.TemporaryDirectory(prefix=f"launcher-sup-{label}-") as directory:
                     root = Path(directory)
-                    launch_without_external_processes(directory, [])
-                    shutil.rmtree(root / "run")
+                    prepare_launcher_fixture(directory)
                     sup_pid_file = root / "sup_pid.txt"
                     desc_file = root / "descendants.log"
                     timeline = root / "timeline.log"
@@ -665,7 +660,10 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
         except (FileNotFoundError, ProcessLookupError):
             break
         time.sleep(0.02)
-    time.sleep(0.35)
+    while not (run / 'stop_requested').exists():
+        time.sleep(0.01)
+elif args and 'stop' in args and '--run-dir' in args:
+    (pathlib.Path(args[args.index('--run-dir') + 1]) / 'stop_requested').touch()
 elif args and args[0] == '-m':
     save_dir = pathlib.Path(args[args.index('--save-map') + 1])
     def _on_term(_signum, _frame):
@@ -698,10 +696,12 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     )
                     done = subprocess.run(
                         [
+                            # 让子进程从默认 HUP 处置启动，覆盖测试宿主可能继承的忽略状态。
+                            "env", "--default-signal=HUP",
                             "bash",
                             str(root / "scripts/run_dynanav_native_exploration.sh"),
                             str(root / "run_sup"),
-                            "--until-stopped",
+                            "--shutdown-grace-s", "2", "--until-stopped",
                             "--isaac-root",
                             str(root / "isaac_stub"),
                         ],
@@ -736,8 +736,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 tempfile.TemporaryDirectory(prefix=f"launcher-sup-{mode}-{backend_rc}-") as directory,
             ):
                 root = Path(directory)
-                launch_without_external_processes(directory, [])
-                shutil.rmtree(root / "run")
+                prepare_launcher_fixture(directory)
                 if mode == "cleanup_term":
                     backend_body = (
                         "    def _on_term(_signum, _frame):\n"
@@ -786,7 +785,7 @@ elif args and args[0] == '-m':
                         "bash",
                         str(root / "scripts/run_dynanav_native_exploration.sh"),
                         str(root / "run_rc"),
-                        "--until-stopped",
+                        "--shutdown-grace-s", "2", "--until-stopped",
                         "--isaac-root",
                         str(root / "isaac_stub"),
                     ],
@@ -962,8 +961,7 @@ elif args and args[0] == '-m':
         # 1. After backend_child is reaped, repeated SIGTERM to supervisor never signals old backend PID again.
         with tempfile.TemporaryDirectory(prefix="launcher-post-wait-term-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             sup_pid_file = root / "sup_pid.txt"
             backend_pid_file = root / "backend_pid.txt"
             child_pid_file = root / "child_pid.txt"
@@ -1038,7 +1036,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_post_wait"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],
@@ -1065,8 +1063,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                 tempfile.TemporaryDirectory(prefix=f"launcher-sup-sigkill-{kill_phase}-") as directory,
             ):
                 root = Path(directory)
-                launch_without_external_processes(directory, [])
-                shutil.rmtree(root / "run")
+                prepare_launcher_fixture(directory)
                 prelude_text = (root / "prelude.bash").read_text(encoding="utf-8").replace("flock() { return 0; }\n", "")
                 self.assertNotIn("flock()", prelude_text)
                 (root / "prelude.bash").write_text(prelude_text, encoding="utf-8")
@@ -1116,6 +1113,7 @@ if args and args[0] == 'scripts/run_with_bounded_log.py':
     deadline = time.monotonic() + 5.0
     while (not sup_pid_file.is_file() or not pids_file.is_file() or len(pids_file.read_text().splitlines()) < 3) and time.monotonic() < deadline:
         time.sleep(0.02)
+    assert not pathlib.Path('/proc/self/fd/9').exists()
     with lock_file.open('r+') as lfh:
         try:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1165,7 +1163,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                             "bash",
                             str(root / "scripts/run_dynanav_native_exploration.sh"),
                             str(root / "run_kill_sup"),
-                            "--until-stopped",
+                            "--shutdown-grace-s", "2", "--until-stopped",
                             "--isaac-root",
                             str(root / "isaac_stub"),
                         ],
@@ -1225,7 +1223,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                         "bash",
                         str(root / "scripts/run_dynanav_native_exploration.sh"),
                         str(root / "run_next"),
-                        "--until-stopped",
+                        "--shutdown-grace-s", "2", "--until-stopped",
                         "--isaac-root",
                         str(root / "isaac_stub"),
                     ],
@@ -1271,8 +1269,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
     def test_launcher_rejects_directory_named_map_json(self) -> None:
         with tempfile.TemporaryDirectory(prefix="launcher-dir-mapjson-") as directory:
             root = Path(directory)
-            launch_without_external_processes(directory, [])
-            shutil.rmtree(root / "run")
+            prepare_launcher_fixture(directory)
             (root / "python_transport.py").write_text(
                 """import pathlib, signal, subprocess, sys, threading, time
 args = sys.argv[1:]
@@ -1312,7 +1309,7 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
                     "bash",
                     str(root / "scripts/run_dynanav_native_exploration.sh"),
                     str(root / "run_dirmap"),
-                    "--until-stopped",
+                    "--shutdown-grace-s", "2", "--until-stopped",
                     "--isaac-root",
                     str(root / "isaac_stub"),
                 ],

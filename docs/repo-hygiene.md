@@ -9,7 +9,7 @@
 |---|---|
 | 代码里以轮次命名的标识符（`_r85_*`、`r99_*`、`R85...Gate`…） | 1,408 处，387 个不同名字 |
 | 基线配置里以轮次命名的键（`configs/control/settings.json` 的 `r74_*`、`r85_*`…） | 23 个键，schema 也是 `r85_xxx/v1` |
-| 写死本机路径 `/home/hyh001`、`/media/hyh001`（不含 archive） | 34 个文件（docs 28、src 2、configs 2、tests 1） |
+| 写死用户家目录或数据卷挂载根（不含 archive） | 34 个文件（docs 28、src 2、configs 2、tests 1） |
 | 一次性审计 JSON 进仓库 | 4 个文件超过 200 KB，`docs/review` 共 +2.86 万行 |
 | 实验日志进 `docs/experiments/` | 45 个按日期命名的文件，和长期文档混在一起 |
 | vendored 源码原地改写，patches/ 无法应用 | `third_party/` +2.9 万 / −2.4 万行，约 57% 是空白 |
@@ -28,7 +28,7 @@
 
 1. **一次运行必须能从“git sha + 实验定义”重现。** 每个 run 目录写 `run_manifest.json`：git sha、工作树是否脏（脏就附 `git diff` 的 sha256 和 patch 文件）、合并后的最终配置、随机种子、Isaac/Gazebo 版本、命令行。`experiment.py` 已有的 `source_manifest.json` 并入这里。
 2. **实验 overlay 只写差异。** 不复制整份 yaml。现在 `configs/simulation/dynanav/fastlivo_lio.yaml`（100 行）、`fastlivo_livo.yaml`（129 行）就是基线 `localization_mapping/fastlivo.yaml` 的整份副本，应改成 overlay。
-3. **文档里引用产物只用占位符**：`${PROJECT_DATA_ROOT}/embodied-navigation/runs/...`。禁止 `/media/hyh001/新加卷/...` 这类本机路径。
+3. **文档里引用产物只用占位符**：`${PROJECT_DATA_ROOT}/embodied-navigation/runs/...`。禁止写入实际的本机挂载目录。
 4. **`docs/` 只放长期有效的文档**：架构、操作手册、依赖、配置说明。过程记录（实验日志、审查账本、DSH 实施记录）进 `experiments/<批次>/REPORT.md`，或留在数据卷里。
 5. **大文件不进仓库**：单个文件超过 200 KB 默认拒绝（白名单只留 `docs/dependencies/vendored-source-manifest.json`，因为 `docker/verify_native_sources.py` 要读它）。机器可读的审计台账放数据卷或 release asset，仓库里只留 summary。
 

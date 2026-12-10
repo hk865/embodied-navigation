@@ -6,9 +6,11 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
 
 Defaults:
+  --shutdown-grace-s SECONDS
+                   覆盖停靠、辅助进程退出和后端保存的宽限秒数，默认分别是 20、10、90。
   --backend-config configs/localization_mapping/slam_combined_lidar_gravity_ba.json
                    (indoor gravity calibration + online sliding-window/global planar BA;
                     for outdoor slopes use configs/localization_mapping/slam_combined_lidar_ba_outdoor.json;
@@ -43,8 +45,12 @@ BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
 HAS_LOCAL_MAP_RADIUS=false
+SHUTDOWN_GRACE_S=""
 while (($#)); do
     case "$1" in
+        --shutdown-grace-s)
+            [[ ${2:-} =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "Expected nonnegative integer for $1"; exit 2; }
+            SHUTDOWN_GRACE_S=$2; shift 2 ;;
         --until-stopped) UNTIL_STOPPED=true; shift ;;
         --truth-pose) TRUTH_POSE=true; shift ;;
         --backend-pose) BACKEND_POSE=true; shift ;;
@@ -358,6 +364,7 @@ cleanup() {
             timeout 5 python3 scripts/explore_waypoint_client.py stop --run-dir "$RUN/capture" \
                 >> "$RUN/lifecycle.log" 2>&1 || true
             deadline=$((SECONDS + 20))
+            if [[ -n "$SHUTDOWN_GRACE_S" ]]; then deadline=$((SECONDS + SHUTDOWN_GRACE_S)); fi
             while ((SECONDS < deadline)); do
                 if ! owned_child_running "$CAP" && ! capture_group check; then break; fi
                 sleep .2
@@ -372,6 +379,7 @@ cleanup() {
         owned_child_running "$pid" && kill -TERM "$pid" 2>/dev/null || true
     done
     deadline=$((SECONDS + 10))
+    if [[ -n "$SHUTDOWN_GRACE_S" ]]; then deadline=$((SECONDS + SHUTDOWN_GRACE_S)); fi
     while ((SECONDS < deadline)); do
         other_alive=false
         for pid in "${PIDS[@]}"; do
@@ -392,6 +400,7 @@ cleanup() {
             # 留足退出缓冲，确保监督子进程等待 node.py 完成在途回调排空、finalize() 全局平面 BA
             # （outer_rounds=2, iterations=8）以及原子 save_map() 落盘，不被过早 SIGKILL 截断。
             deadline=$((SECONDS + 90))
+            if [[ -n "$SHUTDOWN_GRACE_S" ]]; then deadline=$((SECONDS + SHUTDOWN_GRACE_S)); fi
             while ((SECONDS < deadline)) && owned_child_running "$BACKEND"; do sleep .2; done
             if owned_child_running "$BACKEND"; then
                 # 仅当监督进程仍为我方未收割子进程且 pidfd+/proc 二次核对通过时才强杀进程组。
@@ -504,7 +513,7 @@ if $RUN_SLAM; then
         --config-dir "$RUN/configuration" \
         --capture-result "$CAL" --observer-namespace /dynanav/rtx_livo \
         --output-dir "$RUN/observer" --lidar-topic /dynanav/lidar_rtx \
-        --parameter-override "$RUN/handoff_parameters.yaml" > "$RUN/observer.log" 2>&1 &
+        --parameter-override "$RUN/handoff_parameters.yaml" > "$RUN/observer.log" 2>&1 9>&- &
     OBS=$!; PIDS+=("$OBS")
     for _ in $(seq 1 200); do
         [[ -f "$RUN/observer/ready.json" ]] && break
@@ -588,7 +597,7 @@ fi
     --interactive-pose-source "$CAPTURE_POSE_SOURCE" --interactive-controller "$NAVIGATION_BACKEND" \
     --odometry-topic "$CAPTURE_ODOM_TOPIC" --render-backend fabric \
     --spawn-yaw "${SPAWN_YAW_RAD:-0}" --speed "$SPEED" "${EXTRA_CAPTURE_ARGS[@]}" \
-    > "$RUN/capture.log" 2>&1 &
+    > "$RUN/capture.log" 2>&1 9>&- &
 CAP=$!; PIDS=("$CAP" "${PIDS[@]}")
 printf '%s\n' "${PIDS[@]}" > "$RUN/owned_pids.txt"
 for _ in $(seq 1 900); do
@@ -609,7 +618,7 @@ if [[ "$NAVIGATION_BACKEND" == pct_scan ]]; then
     /usr/bin/python3 scripts/run_dynanav_pct_scan.py --run-dir "$RUN/capture" \
         --scan-prefix "$SCAN_PREFIX" --speed "$SPEED" --body-support-offset "$PCT_BODY_SUPPORT_OFFSET_M" --pct-start-blind-radius "$PCT_START_BLIND_RADIUS_M" \
         "${PLANNER_POSE_ARGS[@]}" "${EXTRA_PLANNER_ARGS[@]}" \
-        > "$RUN/planner.log" 2>&1 &
+        > "$RUN/planner.log" 2>&1 9>&- &
     PLANNER=$!; PIDS+=("$PLANNER")
 fi
 python3 scripts/explore_waypoint_client.py map --run-dir "$RUN/capture" \
@@ -618,7 +627,7 @@ python3 scripts/explore_waypoint_client.py map --run-dir "$RUN/capture" \
     --extrinsic-translation 0.020153064280748367 0 -0.005108955316245556 \
     --extrinsic-quaternion 0 0 0 1 --sensor-frame go2_imu --base-frame go2_base \
     --duration "$WALL_TIMEOUT_S" --snapshot-interval 1 \
-    --export-grid "$RUN/operator_grid" > "$RUN/map.log" 2>&1 &
+    --export-grid "$RUN/operator_grid" > "$RUN/map.log" 2>&1 9>&- &
 MAP=$!; PIDS+=("$MAP")
 printf '%s\n' "${PIDS[@]}" > "$RUN/owned_pids.txt"
 echo "Live exploration: $RUN"

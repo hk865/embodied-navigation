@@ -44,6 +44,50 @@ from .types import (
     _to_world,
 )
 
+def scene_graph_skeleton(
+    scene_graph: Any,
+    anchor_poses_world: Mapping[str, np.ndarray],
+    anchor_submaps: Mapping[str, str],
+    *,
+    require_all_sources: bool = False,
+) -> list[SkeletonEdge]:
+    """仅由已定位的关键帧锚点生成门洞与楼梯边，供在线索引与几何存储共用。"""
+    topology = {}
+    for door in scene_graph.doorways:
+        anchors = sorted(set(door.bottleneck_anchor_ids))
+        if require_all_sources and not all(k in anchor_submaps for k in anchors):
+            continue
+        anchor = next((a for a in anchors if a in anchor_submaps), None)
+        if anchor is None:
+            continue
+        rooms = sorted((door.room_a, door.room_b))
+        identity = json.dumps([rooms, anchors], separators=(",", ":"))
+        gateway = _to_anchor_local(np.asarray([door.gateway_xyz]), anchor_poses_world[anchor])[0]
+        edge = SkeletonEdge(
+            edge_id=f"door_{identity}", parent_id=rooms[0], child_id=rooms[1],
+            relation="doorway_pass", submap_id=anchor_submaps[anchor],
+            anchor_observation_id=anchor, joint_origin_anchor=tuple(gateway),
+            clearance_m=float(door.clearance_m), source_observation_ids=tuple(anchors))
+        topology[edge.edge_id] = edge
+    for stair in scene_graph.stairs:
+        if not stair.keyframe_ids:
+            continue
+        if require_all_sources and not all(k in anchor_submaps for k in stair.keyframe_ids):
+            continue
+        first, last = stair.keyframe_ids[0], stair.keyframe_ids[-1]
+        if first not in anchor_submaps or last not in anchor_poses_world:
+            continue
+        start = _to_anchor_local(np.asarray([stair.start_xyz]), anchor_poses_world[first])[0]
+        end = _to_anchor_local(np.asarray([stair.end_xyz]), anchor_poses_world[last])[0]
+        edge = SkeletonEdge(
+            edge_id=f"stair_{stair.edge_id}", parent_id=stair.from_floor, child_id=stair.to_floor,
+            relation="stair_link", submap_id=anchor_submaps[first], anchor_observation_id=first,
+            joint_origin_anchor=tuple(start), end_anchor_xyz=tuple(end), end_anchor_observation_id=last,
+            source_observation_ids=tuple(dict.fromkeys(stair.keyframe_ids)))
+        topology[edge.edge_id] = edge
+    return list(topology.values())
+
+
 class _PointEvidence:
     """为不含账本深度文件的点云输入提供重放数据源。"""
 
@@ -772,39 +816,11 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
     def attach_scene_graph_skeleton(self, scene_graph: Any) -> int:
         """利用源关键帧与几何信息同步建筑拓扑骨架边。"""
         with self._lock:
-            topology = {}
-            for door in scene_graph.doorways:
-                anchors = sorted(set(door.bottleneck_anchor_ids))
-                anchor = next((a for a in anchors if a in self.anchor_submaps), None)
-                if anchor is None:
-                    continue
-                rooms = sorted((door.room_a, door.room_b))
-                identity = json.dumps([rooms, anchors], separators=(",", ":"))
-                gateway = _to_anchor_local(np.asarray([door.gateway_xyz]), self.anchor_poses_world[anchor])[0]
-                edge = SkeletonEdge(
-                    edge_id=f"door_{identity}", parent_id=rooms[0], child_id=rooms[1],
-                    relation="doorway_pass", submap_id=self.anchor_submaps[anchor],
-                    anchor_observation_id=anchor, joint_origin_anchor=tuple(gateway),
-                    clearance_m=float(door.clearance_m), source_observation_ids=tuple(anchors))
-                topology[edge.edge_id] = edge
-            for stair in scene_graph.stairs:
-                if not stair.keyframe_ids:
-                    continue
-                first, last = stair.keyframe_ids[0], stair.keyframe_ids[-1]
-                if first not in self.anchor_submaps or last not in self.anchor_poses_world:
-                    continue
-                start = _to_anchor_local(np.asarray([stair.start_xyz]), self.anchor_poses_world[first])[0]
-                end = _to_anchor_local(np.asarray([stair.end_xyz]), self.anchor_poses_world[last])[0]
-                edge = SkeletonEdge(
-                    edge_id=f"stair_{stair.edge_id}", parent_id=stair.from_floor, child_id=stair.to_floor,
-                    relation="stair_link", submap_id=self.anchor_submaps[first], anchor_observation_id=first,
-                    joint_origin_anchor=tuple(start), end_anchor_xyz=tuple(end), end_anchor_observation_id=last,
-                    source_observation_ids=tuple(dict.fromkeys(stair.keyframe_ids)))
-                topology[edge.edge_id] = edge
+            edges = scene_graph_skeleton(scene_graph, self.anchor_poses_world, self.anchor_submaps)
             previous = {e.edge_id for e in self.skeleton_edges}
             self.skeleton_edges = [e for e in self.skeleton_edges if e.relation not in
-                                   ("stair_link", "doorway_pass")] + list(topology.values())
-            return len(topology.keys() - previous)
+                                   ("stair_link", "doorway_pass")] + edges
+            return sum(e.edge_id not in previous for e in edges)
 
     def reproject_poses(
         self, updated_obs_poses: Mapping[str, np.ndarray], *, pose_revision: int,

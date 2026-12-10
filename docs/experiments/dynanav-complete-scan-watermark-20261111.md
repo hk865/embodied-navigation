@@ -6,7 +6,7 @@
 
 - 原基线保留：`build_cache/dynanav_same_pair_20261110T171010Z`。
 - 新独立构建：`build_cache/dynanav_complete_scan_20261110T231145Z`，包含修改前 `baseline/`、冻结 `source/`、日志、测试和 manifest。
-- rosidl 的 CMake `file(STRINGS)` 在中文路径截断 IDL tuple；新构建使用同一目录的 ASCII symlink `/home/hyh001/.cache/dynanav_complete_scan_20261110T231145Z`，不修改旧构建。
+- rosidl 的 CMake `file(STRINGS)` 在中文路径截断 IDL tuple；新构建使用同一目录的 ASCII symlink `${HOME}/.cache/dynanav_complete_scan_20261110T231145Z`，不修改旧构建。
 
 ## 显式契约
 
@@ -38,8 +38,8 @@ Capture环境（在已有ROS/Isaac环境上追加）：
 
 ```sh
 source /opt/ros/jazzy/setup.bash
-source /home/hyh001/isaacsim/setup_python_env.sh
-PREFIX=/media/hyh001/新加卷/6.project_data/embodied-navigation/build_cache/dynanav_complete_scan_20261110T231145Z
+source ${HOME}/isaacsim/setup_python_env.sh
+PREFIX=${PROJECT_DATA_ROOT}/embodied-navigation/build_cache/dynanav_complete_scan_20261110T231145Z
 export PYTHONPATH="$PREFIX/install/ros/lib/python3.12/site-packages:$PYTHONPATH"
 export LD_LIBRARY_PATH="$PREFIX/install/ros/lib:$LD_LIBRARY_PATH"
 export AMENT_PREFIX_PATH="$PREFIX/install/ros:$AMENT_PREFIX_PATH"

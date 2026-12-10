@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 from pathlib import Path
 import tempfile
 import unittest
 
 import numpy as np
+from PIL import Image, ImageColor
 
 from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
@@ -32,6 +34,44 @@ from embodied_navigation.planning.exploration.streaming_task_agent import (
 
 
 class TestHabitatMemoryRunnerPrimitives(unittest.TestCase):
+    def test_map_parallel_rendering_preserves_dimensions_markers_and_floor(self) -> None:
+        grid = DepthOccupancyGrid()
+        grid._grids[0] = {(x, y): int(y % 13 == 2) for x in range(100) for y in range(20)}
+        grid._visited_trail = [(-1, -1, 0), (0, 0, 0)]
+        candidates = [{"xy": (-1.5, 2), "id": "M1"}, {"xy": (1, -2), "id": "S2"}]
+        zones = [{"center_xyz": (2, 0, 0), "zone_id": "a",
+                  "connected_regions": [{"to": "b", "via": "open_passage"}]},
+                 {"center_xyz": (4, 1, 0), "zone_id": "b"}]
+        objects = [{"world_xyz": (2, 2, 0), "label": "lamp"}]
+        with tempfile.TemporaryDirectory() as td:
+            def draw(i):
+                out = Path(td) / f"map_{i}.png"
+                if i % 2:
+                    grid.render_local_map(out, (0, 0, 0), 0, candidates)
+                else:
+                    grid.render_global_floorplan(out, (0, 0, 0), 0, candidates=candidates,
+                                                 zones=zones, objects=objects)
+                with Image.open(out) as img:
+                    return img.copy()
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                wide, local, wide_again, local_again = pool.map(draw, range(4))
+            self.assertEqual(local.size, (404, 418))
+            self.assertEqual(wide.size, (512, 425))
+            self.assertEqual(local.tobytes(), local_again.tobytes())
+            self.assertEqual(wide.tobytes(), wide_again.tobytes())
+            for img, colors in ((wide, ("#dce3ec", "#0f1116", "#10b981", "#60a5fa", "#d946ef")),
+                                (local, ("#d7dee8", "#111318", "#eab308"))):
+                palette = {color for _, color in img.getcolors(maxcolors=img.width * img.height)}
+                for color in (*colors, "#22c55e", "#3b82f6", "#f97316"):
+                    self.assertIn(ImageColor.getrgb(color), palette)
+            upstairs = grid.render_global_floorplan(Path(td) / "upper.png", (0, 0, 4), 0,
+                                                     zones=zones, objects=objects)
+            with Image.open(upstairs) as other:
+                self.assertEqual(other.size, (509, 523))
+                palette = {color for _, color in other.getcolors(maxcolors=other.width * other.height)}
+                self.assertNotIn(ImageColor.getrgb("#10b981"), palette)
+
     def test_coordinate_roundtrip_and_quat_yaw(self) -> None:
         pt_hab = (1.5, 2.8, -4.2)
         pt_mem = hab_to_mem(pt_hab)

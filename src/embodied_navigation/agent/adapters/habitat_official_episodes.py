@@ -790,6 +790,7 @@ def _prepare_official_benchmark_arm_locked(
             "expected_model": pinned_expected_model or None,
             "disallow_cross_model_fallback": bool(disallow_cross_model_fallback),
             "circuit_open_s": getattr(chat_client, "circuit_open_s", None),
+            **({"sticky_session_route": True} if getattr(chat_client, "sticky_session_route", False) else {}),
             "vision_endpoint_sha256": hashlib.sha256(resolved_vision_endpoint.encode()).hexdigest(),
             "vision_client": type(vision_client).__qualname__ if vision_client else None,
             "vision_enhance_overlay": vision_enhance_overlay,

@@ -54,7 +54,7 @@ This is successful finite moving-camera runtime evidence for the binding repair 
 
 ## Artifacts and lifecycle
 
-Run root: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_async_dsh_camera_v2_retry1_20261111T014449Z`.
+Run root: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_async_dsh_camera_v2_retry1_20261111T014449Z`.
 
 - `motion_audit.json`, `motion_seq1_ttl_window_audit.json`, `full_cdr_audit.json`, `dsh_round_audit.json`, `final_lifecycle_audit.json`
 - `capture/interactive/receipts.jsonl`, `capture/interactive_waypoint_control.jsonl`, `capture/policy_frames.jsonl`, `capture/truth_scoring_stream.jsonl`

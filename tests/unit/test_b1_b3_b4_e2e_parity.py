@@ -990,14 +990,20 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 config = LlmClientConfig(provider="opencode", base_url="http://localhost", api_key="k", model="dummy-stop")
                 fallback_configs = ()
 
+                def __init__(self):
+                    self.usages = []
+
                 def clone_for_session(self):
                     return self
 
                 def complete_turn(self, *_args, **_kw):
+                    n = len(self.usages) + 1
+                    usage = TurnUsage(prompt_tokens=101 * n, completion_tokens=7 * n, reasoning_tokens=n, cached_tokens=23 * n)
+                    self.usages.append(usage)
                     return AssistantTurn(
                         content="done",
                         tool_calls=(ToolCall("fin", "finish_task", {"target": "chair"}),),
-                        usage=TurnUsage(),
+                        usage=usage,
                     )
 
             real_dir = root / "real_runner_bench"
@@ -1036,10 +1042,11 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     lambda **_kw: _RunnerHost(drop_second=True),
                 ),
             ):
+                metered_chat = _StopChat()
                 runner_real = HabitatAgentRunner(
                     scene_dataset_config=str(scene_root / "hm3d.scene_dataset_config.json"),
                     scene_id="hm3d/val/00800-a/a.basis.glb",
-                    chat_client=_StopChat(),
+                    chat_client=metered_chat,
                     output_dir=real_dir,
                     vision_client=_TrackingVisionClient(),
                     memory_backend="tree_graph",
@@ -1062,6 +1069,15 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 )
                 self.assertFalse(rep_real["memory_carryover"])
                 self.assertFalse(rep_real["occupancy_carryover"])
+                # 两次冷启动各执行两轮，上报量必须精确等于四个网关响应的总和。
+                self.assertEqual(len(metered_chat.usages), 4)
+                for field in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "cached_tokens"):
+                    self.assertEqual(
+                        rep_real["runtime_metrics"]["total_" + field],
+                        sum(getattr(usage, field) for usage in metered_chat.usages),
+                    )
+                self.assertEqual(rep_real["runtime_metrics"]["effective_turns"], 4)
+                self.assertEqual(rep_real["runtime_metrics"]["cache_hit_rate"], round(23 / 101, 4))
 
                 # 再通过 run_official_benchmark 驱动真实 HabitatAgentRunner（2 子任务）在第 2 帧损视角触发 StrictIngestParityError
                 sum_real_fail = official.run_official_benchmark(

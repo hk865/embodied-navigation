@@ -789,20 +789,18 @@ class TestAstraAuditFixes12Items(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            # Overwrite _wait_control_receipt timeout by shrinking step_timeout_s & mocking short wait
+            clock = _FakeClock()
             adapter2 = DynaNavAdapter(
                 run_dir2,
                 pose_source="livo_post_vio",
+                clock_fn=clock,
+                sleep_fn=clock.advance,
                 arbiter=EventDrivenTaskArbiter(default_event_ttl_s=2.0),
                 localization_health_provider=lambda _obs: LocalizationHealth(status="degraded_vio"),
                 poll_interval_s=0.005,
                 step_timeout_s=0.3,
             )
             self.addCleanup(adapter2.close)
-            orig_wait = adapter2._wait_control_receipt
-            adapter2._wait_control_receipt = lambda c, s, e, since_index=0, timeout_s=0.06: orig_wait(
-                c, s, e, since_index=since_index, timeout_s=0.06
-            )
             res_unconf = adapter2.wait_for_action_with_arbiter(
                 {"seq": 1, "action": "goto", "goal_xyz_m": [3.0, 0.0, 0.0], "run_id": adapter2.run_id}
             )
@@ -1044,11 +1042,14 @@ class TestAstraAuditFixes12Items(unittest.TestCase):
             )
             self.addCleanup(runner.shutdown)
             arb = EventDrivenTaskArbiter(fork_runner=runner, fork_cooldown_s=0.0)
+            clock = _FakeClock()
             adapter = DynaNavAdapter(
                 run_dir,
                 pose_source="livo_post_vio",
                 arbiter=arb,
                 fork_runner=runner,
+                clock_fn=clock,
+                sleep_fn=clock.advance,
                 poll_interval_s=0.005,
                 step_timeout_s=0.15,
             )
@@ -1554,7 +1555,11 @@ class TestAstraRound3Fixes3Items(unittest.TestCase):
                 10.05, 10.05, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], None, 0.0, True,
                 now_w, now_w, frame_id="camera_init", child_frame_id="body", pose_source="livo_post_vio"
             )
-            adapter = DynaNavAdapter(run_dir, pose_source="livo_post_vio", poll_interval_s=0.005, step_timeout_s=0.05)
+            clock = _FakeClock()
+            adapter = DynaNavAdapter(
+                run_dir, pose_source="livo_post_vio", poll_interval_s=0.005, step_timeout_s=0.05,
+                clock_fn=clock, sleep_fn=clock.advance,
+            )
             self.addCleanup(adapter.close)
             p2 = adapter.submit_goto([4.0, 0.0, 0.0])  # seq=2, action_epoch=2 (not yet ticked -> obs still shows active_seq=1 < 2!)
             adapter.tick_hook = None

@@ -79,6 +79,8 @@ class DynaNavAdapter:
         | None = None,
         scene_delta_provider: Callable[[dict[str, Any] | None], Sequence[SceneDelta]] | None = None,
         tick_hook: Callable[[], None] | None = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if not isinstance(pose_source, str) or not pose_source.strip():
             raise ValueError("pose_source must be a non-empty string")
@@ -103,6 +105,8 @@ class DynaNavAdapter:
         self.localization_health_provider = localization_health_provider
         self.scene_delta_provider = scene_delta_provider
         self.tick_hook = tick_hook
+        self._poll_clock = clock_fn
+        self._poll_sleep = sleep_fn
 
         self._owns_fork_runner = False
         if fork_runner is not None:
@@ -381,14 +385,14 @@ class DynaNavAdapter:
         since_index: int = 0,
         timeout_s: float = 2.0,
     ) -> dict[str, Any] | None:
-        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        deadline = self._poll_clock() + max(0.05, float(timeout_s))
         rejection_events = {
             "request_rejected",
             "waypoint_rejected",
             "yaw_rejected",
             "maneuver_rejected",
         }
-        while time.monotonic() < deadline:
+        while self._poll_clock() < deadline:
             if self.tick_hook is not None:
                 self.tick_hook()
             rows = cursor.poll()
@@ -403,7 +407,7 @@ class DynaNavAdapter:
                         return row
                 if ev in waypoint_mailbox.GLOBAL_ACTION_STATUS:
                     return row
-            time.sleep(self.poll_interval_s)
+            self._poll_sleep(self.poll_interval_s)
         return None
 
     @staticmethod
@@ -625,7 +629,7 @@ class DynaNavAdapter:
         relocalize_yaw_seq: int | None = None
         run_id = payload.get("run_id") or self.run_id
         cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
-        deadline = time.monotonic() + (
+        deadline = self._poll_clock() + (
             self.step_timeout_s if timeout_s is None else float(timeout_s)
         )
         arbiter_events: list[dict[str, Any]] = []
@@ -646,7 +650,7 @@ class DynaNavAdapter:
                 "arbiter_events": arbiter_events,
             }
 
-        while time.monotonic() < deadline:
+        while self._poll_clock() < deadline:
             if self.tick_hook is not None:
                 self.tick_hook()
             rows = cursor.poll()
@@ -789,12 +793,12 @@ class DynaNavAdapter:
             )
             ev: TaskEvent = decision.task_event
             if ev.action == "continue":
-                time.sleep(self.poll_interval_s)
+                self._poll_sleep(self.poll_interval_s)
                 continue
 
             arbiter_events.append(ev.to_dict())
             if ev.action == "fork_query":
-                time.sleep(self.poll_interval_s)
+                self._poll_sleep(self.poll_interval_s)
                 continue
 
             obs_dispatch = self.read_observation()
@@ -897,7 +901,7 @@ class DynaNavAdapter:
                         "yaw_rad": yaw_cur,
                         "arbiter_events": arbiter_events,
                     }
-                time.sleep(self.poll_interval_s)
+                self._poll_sleep(self.poll_interval_s)
                 continue
 
             if ev.action == "yaw":
@@ -948,7 +952,7 @@ class DynaNavAdapter:
                     }
                 relocalize_yaw_seq = int(yaw_payload["seq"])
                 expected_epoch = self._action_epoch
-                time.sleep(self.poll_interval_s)
+                self._poll_sleep(self.poll_interval_s)
                 continue
 
             if ev.action in ("cancel", "wake_main_agent"):
@@ -1007,7 +1011,7 @@ class DynaNavAdapter:
                     "arbiter_events": arbiter_events,
                 }
 
-            time.sleep(self.poll_interval_s)
+            self._poll_sleep(self.poll_interval_s)
 
         obs_timeout = self.read_observation()
         monitored_seq_timeout = relocalize_yaw_seq if relocalize_yaw_seq is not None else active_seq

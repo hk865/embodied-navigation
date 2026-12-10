@@ -1,7 +1,7 @@
 {
   "schema": "dynanav_exploration_tool_archive/v1",
   "archived_on": "2026-11-11",
-  "source_root": "/home/hyh001/Documents/Codex/2026-11-11/task",
+  "source_root": "${HOME}/Documents/Codex/2026-11-11/task",
   "source_thread": {
     "id": "6af42200-32d4-8191-adc3-26fc5f6b0005",
     "title": "探索大厅与地下室",
@@ -340,25 +340,25 @@
   "verified_coverage_invocations": [
     {
       "item_id": "exec-45753e19-ddb8-486d-8073-40f1b8f5fa0e",
-      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/render_generation.py --binding /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot coverage_final --regions /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/physical_regions.json --reference-snapshot s38 --marker-from-postvio'",
+      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/render_generation.py --binding ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot coverage_final --regions ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/physical_regions.json --reference-snapshot s38 --marker-from-postvio'",
       "status": "completed",
       "exit_code": 0
     },
     {
       "item_id": "exec-9e44ec98-fbc9-4db7-be80-b5a7fb3594da",
-      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/render_observed_roi.py --binding /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot s20 --xy -10 -6 0 10 --label stair_platform_roi'",
+      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/render_observed_roi.py --binding ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot s20 --xy -10 -6 0 10 --label stair_platform_roi'",
       "status": "completed",
       "exit_code": 0
     },
     {
       "item_id": "exec-71776e0a-b461-41df-977c-55dd09f37a74",
-      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/render_upper_region.py --binding /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot coverage_final --model /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/upper_surface_reference_s25.json --first-source 1245.8 --reference-snapshot s38 --marker-from-postvio'",
+      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/render_upper_region.py --binding ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/generation_binding.json --snapshot coverage_final --model ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/upper_surface_reference_s25.json --first-source 1245.8 --reference-snapshot s38 --marker-from-postvio'",
       "status": "completed",
       "exit_code": 0
     },
     {
       "item_id": "exec-d42f86d9-a467-44cc-9a09-8b99066500f5",
-      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 /home/hyh001/Documents/Codex/2026-11-11/task/coverage_111150/render_final_lower_stage.py'",
+      "command": "/bin/bash -lc 'env MPLCONFIGDIR=/tmp/coverage_111150_mpl python3 ${HOME}/Documents/Codex/2026-11-11/task/coverage_111150/render_final_lower_stage.py'",
       "status": "completed",
       "exit_code": 0
     }

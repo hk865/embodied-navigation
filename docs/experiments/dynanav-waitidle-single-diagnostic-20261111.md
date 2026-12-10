@@ -48,7 +48,7 @@ Peak sampledVRAM:wholecard5272MiB includesdesktop; owned experiment sum4043MiB.1
 
 ## Artifacts
 
-Run root: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_waitidle_single_zero_20261111T024420Z`
+Run root: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_waitidle_single_zero_20261111T024420Z`
 
 - `wait_idle_startup.jsonl`, `single_variable_audit.json`, `mode.json`, `cpu_tests.log`
 - `runtime_binding_audit.json`, `full_cdr_audit.json`, `final_lifecycle_audit.json`

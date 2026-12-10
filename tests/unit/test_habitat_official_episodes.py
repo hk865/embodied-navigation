@@ -724,6 +724,22 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             )
             self.assertEqual(len(executed_eps), 8)
 
+            # 旧默认回执仍可续跑；启用新策略后必须按新指纹重做同一个已完成回合。
+            executed_eps.clear()
+            sticky = _FakeChatClient()
+            sticky.sticky_session_route = True
+            run_official_benchmark(
+                episodes[:1],
+                scene_dataset_config=scene_root / "hm3d.scene_dataset_config.json",
+                scene_root=scene_root, output_dir=out_dir, chat_client=sticky,
+                benchmark="objectnav_v2", max_workers=5, approach_profile="strict_viewpoint",
+                resume=True, sim_factory_override=_sim_factory,
+                runner_factory_override=lambda **kw: _FakeRunner(**kw),
+            )
+            self.assertEqual(len(executed_eps), 1)
+            receipt = json.loads((out_dir / "episodes" / "00800" / "a_0.json").read_text())
+            self.assertTrue(receipt["run_config"]["sticky_session_route"])
+
     def test_official_benchmark_cli_parse_args(self) -> None:
         import importlib.util
 
@@ -752,12 +768,14 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
                 "--approach-profile",
                 "strict_viewpoint",
                 "--resume",
+                "--sticky-session-route",
             ]
         )
         self.assertEqual(ns.benchmark, "goat")
         self.assertEqual(ns.concurrent_workers, 5)
         self.assertEqual(ns.approach_profile, "strict_viewpoint")
         self.assertTrue(ns.resume)
+        self.assertTrue(ns.sticky_session_route)
 
     def test_regression_fixes_appledouble_goat_goals_3dmask_and_subtask_mismatch(self) -> None:
         from embodied_navigation.agent.adapters.habitat_official_episodes import (

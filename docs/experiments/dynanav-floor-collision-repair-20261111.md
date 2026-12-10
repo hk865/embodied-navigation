@@ -21,7 +21,7 @@ The missing6m_17 and adjacent original floors are included. Independent source g
 
 ## Short actual crossing
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/floor_collision_crossing_20261111T101711Z`.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/floor_collision_crossing_20261111T101711Z`.
 
 - ROS domain223, maximum60sim-second budget, original native RouteTracker/RoboGauge interface, command ceiling1m/s.
 - Controlled regression target reused the prior failed run's estimated-map XY `[3.8,-4.0]`, with target Z from the current measured post-VIO pose. This was a scene-physics test, not an autonomous exploration decision. No truth pose entered the route follower.

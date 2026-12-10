@@ -39,6 +39,41 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class DynamicLidarFilterTests(unittest.TestCase):
+    def test_duplicate_signed_rays_clear_each_core_once_per_scan(self):
+        origin = np.full(3, 0.5)
+        ends = origin + 9.0 * np.concatenate([np.eye(3), -np.eye(3)])
+        # 重复各方向的射线并跨越处理块边界，体素只应计一次。
+        points = np.tile(ends, (90, 1))
+        origins = np.broadcast_to(origin, points.shape)
+        hits = np.floor(points).astype(np.int64)
+        lidar = PerPointDynamicLidarFilter(DynamicLidarFilterConfig(
+            voxel_m=1.0, core_half_ratio=0.5, semi_static_evict_clears=2,
+        ))
+        lidar.seed_static_voxels(origin.reshape(1, 3))
+        expected = {tuple(x) for axis in np.eye(3, dtype=int) for x in (np.arange(-6, 7)[:, None] * axis)}
+        center = (0, 0, 0)
+        first = lidar._update_ever_free_rays(points, origins, hits)
+        self.assertEqual(first, (len(expected) - 1, expected - {center}, set()))
+        self.assertEqual(lidar.free_clear_counts, dict.fromkeys(expected, 1))
+        second = lidar._update_ever_free_rays(points, origins, hits)
+        self.assertEqual(second, (1, {center}, {center}))
+        self.assertEqual(lidar.ever_free_voxels, expected)
+        self.assertEqual(lidar.free_clear_counts, dict.fromkeys(expected, 2))
+
+    def test_rotation_and_homogeneous_row_keep_elementwise_tolerances(self):
+        for diagonal_error, row_error, valid in (
+            (0.000105, 0.000019, True), (0.00012, 0.0, False), (0.0, 0.000021, False),
+        ):
+            transform = np.eye(4)
+            transform[0, 0] = math.sqrt(1.0 + diagonal_error)
+            transform[-1, -1] += row_error
+            with self.subTest(diagonal=diagonal_error, row=row_error):
+                if valid:
+                    Se3Trajectory([(0.0, transform)])
+                else:
+                    with self.assertRaises(ValueError):
+                        Se3Trajectory([(0.0, transform)])
+
     def test_se3_trajectory_slerp_and_causal_bounds(self) -> None:
         T0 = make_pose((0.0, 0.0, 0.0), yaw_rad=0.0)
         T1 = make_pose((2.0, 4.0, 1.0), yaw_rad=math.pi / 2.0)

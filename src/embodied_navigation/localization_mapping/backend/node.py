@@ -159,7 +159,7 @@ class BackendNode(Node):
             else None
         )
         self._last_global_map_publish_s = -math.inf
-        self._last_global_map_state: tuple[int, int] | None = None
+        self._last_global_map_state: tuple[int, int, int] | None = None
         self._cached_global_map_pts: np.ndarray | None = None
         self._cb_cond = threading.Condition()
         self._active_callbacks = 0
@@ -249,19 +249,22 @@ class BackendNode(Node):
             self._exit_callback()
 
     def publish_global_map(self, *, force: bool = False) -> bool:
-        """Publish deduplicated world-frame global map at ``--global-map-hz`` or immediately after loop closure."""
+        """按设定频率发布世界系点云，回环或现有位姿图精化后立即刷新。"""
         if self.global_map_pub is None or self._pc2_type is None or self._pfield_type is None:
             return False
         n_kf = len(self.backend.map.keyframes)
         if n_kf == 0:
             return False
         loops = int(self.backend.loop_count)
-        state = (n_kf, loops)
-        loop_increased = self._last_global_map_state is not None and loops > self._last_global_map_state[1]
+        state = (n_kf, loops, self.backend._graph_version)
+        previous = self._last_global_map_state
+        pose_update = previous is not None and (
+            loops > previous[1] or (n_kf == previous[0] and state[2] != previous[2])
+        )
         now = time.monotonic()
         hz = float(getattr(self.args, "global_map_hz", 0.5))
         min_period_s = 0.0 if hz <= 0.0 else (1.0 / hz)
-        if not force and not loop_increased:
+        if not force and not pose_update:
             if state == self._last_global_map_state:
                 return False
             if (now - self._last_global_map_publish_s) < min_period_s:

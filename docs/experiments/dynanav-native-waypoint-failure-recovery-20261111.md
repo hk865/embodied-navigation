@@ -8,7 +8,7 @@
 
 ## 历史问题的具体证据
 
-目录：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/native_exploration_20261111T102621Z`。
+目录：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/native_exploration_20261111T102621Z`。
 
 - seq 27：目标 `[14.0, 1.5, 4.61]`，`livo_post_vio` 坐标。
 - 第一次失败控制记录：sim **1297.135 s**，source **1297.0 s**，`route_low_progress_stall`。原生 8 s 窗口前向进度只有 **0.0002594206 m**，小于原来的 0.02 m；当时 sim age=0.135 s、wall age≈0.002355 s，并非里程计陈旧。
@@ -28,13 +28,13 @@
 - 同文件 observation 增加 `waypoints.failed_goals` 和 `waypoints.last_failure`。单目标失败不写全局 `failure` 或 `terminal_reason`，旧失败回执不会被删除。
 - 同文件 `:134–141,251–252,317–320`：sim 或 source time 达到原有 motion budget 仍生成全局 terminal。包括允许的微小未来时间容差内 source 先达预算的边界，不会误作可恢复目标失败。
 - `scripts/explore_waypoint_client.py:103`：官方 waiter 识别准确 seq 的 `waypoint_failed`，立即返回 failed/exit 1，不再把失败一直显示为 pending。observe summary 同时显示失败计数和最后失败详情。
-- `/home/hyh001/.codex/skills/dynanav-explore/scripts/dynanav_sop.py:114–157`：优先找该 seq 的原始关闭回执；旧目标失败不会关闭新 seq。没有明确 terminal 证据的单独 failure 字段不会被误报为全局退出。skill 入口和接口说明同步了恢复语义。
+- `${HOME}/.codex/skills/dynanav-explore/scripts/dynanav_sop.py:114–157`：优先找该 seq 的原始关闭回执；旧目标失败不会关闭新 seq。没有明确 terminal 证据的单独 failure 字段不会被误报为全局退出。skill 入口和接口说明同步了恢复语义。
 
 没有改动 `navigation/robogauge/route_tracker.py` 的控制、到达、低进展或横向偏离判断，也没有改 SCAN/PCT、学习策略或新增准入限制。
 
 ## 完整运行验证
 
-目录：`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/waypoint_failure_resume_20261111T110648Z`，domain 227，有限 180 s 预算，1 m/s 命令上限。
+目录：`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/waypoint_failure_resume_20261111T110648Z`，domain 227，有限 180 s 预算，1 m/s 命令上限。
 
 这是**控制状态恢复回归，不是自主探索或覆盖成绩**。先查看该次真实前视 RGB，使用当前估计位姿/朝向构造前方 5 cm、故意高 0.5 m 的目标，阻止正常到达，实际触发的是原生低进展失败。未用真值、USD 或原始地图选点。
 

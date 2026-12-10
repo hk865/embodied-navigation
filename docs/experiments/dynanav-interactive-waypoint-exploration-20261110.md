@@ -84,7 +84,7 @@ Executed (offline, CPU only):
   the live perception.json consumption cases); operator map module: 59 tests;
   operator client: 32 tests; those three files together: 163 passed.
 * Profile check through the real entry point (no simulation started):
-    /home/hyh001/isaacsim/python.sh scripts/run_dynanav_experiment.py --check \
+    ${HOME}/isaacsim/python.sh scripts/run_dynanav_experiment.py --check \
       --output $PROJECT_DATA_ROOT/embodied-navigation/experiments/<new> \
       --interactive --interactive-pose-source livo_post_vio --speed 1.0 --duration 300
   It exited 0 and printed the interactive profile, including
@@ -236,7 +236,7 @@ sequential and manual, and every step must be confirmed before the next:
 3. Environment, in this order: source /opt/ros/jazzy/setup.bash; load .env.local
    (set -a; . ./.env.local; set +a); export PYTHONPATH=<repo>/src (the entry script is
    a shim and does not inject sys.path); choose an isolated ROS_DOMAIN_ID shared by
-   the observer and the capture; then run /home/hyh001/isaacsim/python.sh.
+   the observer and the capture; then run ${HOME}/isaacsim/python.sh.
 4. Start the observer first, in livo mode, because this interactive profile reads
    /dynanav/lio_observer/post_vio_odometry:
      scripts/run_dynanav_lio.sh --mode livo --output-dir <observer dir under the run>

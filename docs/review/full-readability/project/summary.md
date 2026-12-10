@@ -4,7 +4,7 @@
 
 ## 范围、基线与环境
 
-- 仓库：`/home/hyh001/projects/1.Project/embodied-navigation`
+- 仓库：`${PROJECT_ROOT}`
 - 分支：`improve/module-docs-readability`
 - 基线：`5e7982ea3c82f2ae263b46e156a90cafca86780c`（本摘要中的 baseline_sha256 均取自该基线的 scope.json；worktree 在开始前与该提交一致）
 - 范围：`scope.json` 中 `ownership=project` 的全部 394 项 = 310 个代码/配置目标 + 84 个只读关联参考。目标组成为 265 code + 45 configuration；参考为 84 reference。

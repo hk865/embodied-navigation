@@ -24,11 +24,11 @@ SOL 读取当前[项目技能](../../.agents/skills/dynanav-explore/SKILL.md)与
 
 原运行目录：
 
-`/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/multicamera_sol_exploration_baseline_20261112`
+`${PROJECT_DATA_ROOT}/embodied-navigation/experiments/multicamera_sol_exploration_baseline_20261112`
 
 数据与分析工作目录（下文简称 EVIDENCE）：
 
-`/home/hyh001/Documents/Codex/2026-11-12/task/multicamera_explore`
+`${HOME}/Documents/Codex/2026-11-12/task/multicamera_explore`
 
 - domain 230，预算600仿真秒，主动停止后实际475.2s，95,040个物理步；命令上限1m/s。
 - 四台512×512理想pinhole，120°水平视场，朝向0/90/180/270°，前相机复用主渲染产品。原生内参逐帧校验，前端fx/fy≈147.801669，与相机标定一致。

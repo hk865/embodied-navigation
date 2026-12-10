@@ -56,7 +56,21 @@ def _crop_box(img: Image.Image, box_xyxy: list[float], pad_frac: float = 0.08) -
     return img.crop((cx0, cy0, cx1, cy1))
 
 
-class Sam3Backend:
+def _encode_detection_masks(detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for det in detections:
+        mask = det.pop("mask_array", None)
+        if mask is not None:
+            det["mask"] = encode_mask_b64(mask)
+    return detections
+
+
+class _MaskBackend:
+    def segment_text(self, img: Image.Image, prompts: list[str], **kwargs: Any) -> list[dict[str, Any]]:
+        """直接调用后端时也返回可序列化的掩码。"""
+        return _encode_detection_masks(self.segment_arrays(img, prompts, **kwargs))
+
+
+class Sam3Backend(_MaskBackend):
     """Open-vocabulary concept segmentation powered by local SAM 3."""
 
     name = "sam3"
@@ -86,7 +100,7 @@ class Sam3Backend:
             self._model, device=self._device, confidence_threshold=0.25
         )
 
-    def segment_text(
+    def segment_arrays(
         self,
         img: Image.Image,
         prompts: list[str],
@@ -134,13 +148,13 @@ class Sam3Backend:
                         "box_xyxy": bx,
                     }
                     if m_np is not None and idx < len(m_np) and m_np[idx].shape == (h, w):
-                        entry["mask"] = encode_mask_b64(m_np[idx])
+                        entry["mask_array"] = m_np[idx]
                     dets.append(entry)
         dets.sort(key=lambda d: -float(d["score"]))
         return dets[: max(1, int(max_detections))]
 
 
-class YoloeBackend:
+class YoloeBackend(_MaskBackend):
     """Fast open-vocabulary detection & segmentation powered by Ultralytics YOLOE."""
 
     name = "yoloe"
@@ -155,7 +169,7 @@ class YoloeBackend:
         self._pe_cache: dict[tuple[str, ...], Any] = {}
         self._active_key: tuple[str, ...] | None = None
 
-    def segment_text(
+    def segment_arrays(
         self,
         img: Image.Image,
         prompts: list[str],
@@ -215,7 +229,7 @@ class YoloeBackend:
                 "box_xyxy": bx,
             }
             if masks_np is not None and i < len(masks_np) and masks_np[i].shape == (h, w):
-                entry["mask"] = encode_mask_b64(masks_np[i])
+                entry["mask_array"] = masks_np[i]
             dets.append(entry)
         dets.sort(key=lambda d: -float(d["score"]))
         return dets[: max(1, int(max_detections))]
@@ -385,13 +399,47 @@ class ClipEmbedder:
         return [[round(float(v), 5) for v in row] for row in feats.float().cpu().tolist()]
 
 
+class VisionInference:
+    """各模型独占自己的推理锁，图像处理在调用模型前后完成。"""
+
+    def __init__(self, seg_backend: Any, embedder: Any) -> None:
+        self.seg_backend = seg_backend
+        self.embedder = embedder
+        self.seg_lock = threading.Lock()
+        self.embed_lock = threading.Lock()
+
+    def embed_images(self, images: list[Image.Image]) -> list[list[float]]:
+        with self.embed_lock:
+            return self.embedder.embed_images(images)
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        with self.embed_lock:
+            return self.embedder.embed_texts(texts)
+
+    def segment_text(
+        self, img: Image.Image, prompts: list[str], *, score_threshold: float,
+        max_detections: int, include_masks: bool, include_crop_embeddings: bool,
+    ) -> list[dict[str, Any]]:
+        # 内置掩码后端在释放锁后才压缩；外部检测器仍可直接返回协议结果。
+        segment = getattr(self.seg_backend, "segment_arrays", self.seg_backend.segment_text)
+        with self.seg_lock:
+            dets = segment(img, prompts, score_threshold=score_threshold,
+                           max_detections=max_detections, include_masks=include_masks)
+        _encode_detection_masks(dets)
+        if include_crop_embeddings and self.embedder is not None and dets:
+            crops = [_crop_box(img, d["box_xyxy"]) for d in dets[:max_detections]]
+            for det, emb in zip(dets, self.embed_images(crops)):
+                det["embedding"] = emb
+        return dets
+
+
 def create_vision_app(
     *,
     seg_backend: Any = None,
     embedder: Any = None,
     device: str = "cuda",
 ) -> Any:
-    """Create a FastAPI application with strict Pydantic validation and serialized GPU lock."""
+    """创建校验入参且按模型隔离推理队列的视觉服务。"""
     from typing import Union
 
     from fastapi import Body, FastAPI, HTTPException
@@ -437,7 +485,13 @@ def create_vision_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from None
 
-    lock = threading.Lock()
+    def _decode(image_b64: str) -> Image.Image:
+        try:
+            return _decode_image_b64(image_b64)
+        except (ValueError, OSError):
+            raise HTTPException(status_code=400, detail="invalid_image") from None
+
+    inference = VisionInference(seg_backend, embedder)
     app = FastAPI(title="Embodied Navigation Vision Tool Service")
 
     @app.get("/health")
@@ -458,23 +512,12 @@ def create_vision_app(
         if not prompts:
             raise HTTPException(status_code=400, detail="empty_prompts")
         t0 = time.perf_counter()
-        with lock:
-            try:
-                img = _decode_image_b64(req.image_b64)
-            except (ValueError, OSError):
-                raise HTTPException(status_code=400, detail="invalid_image") from None
-            dets = seg_backend.segment_text(
-                img,
-                prompts,
-                score_threshold=float(req.score_threshold),
-                max_detections=int(req.max_detections),
-                include_masks=bool(req.include_masks),
-            )
-            if req.include_crop_embeddings and embedder is not None and dets:
-                crops = [_crop_box(img, d["box_xyxy"]) for d in dets[: int(req.max_detections)]]
-                embs = embedder.embed_images(crops)
-                for det, emb in zip(dets, embs):
-                    det["embedding"] = emb
+        dets = inference.segment_text(
+            _decode(req.image_b64), prompts,
+            score_threshold=float(req.score_threshold),
+            max_detections=int(req.max_detections), include_masks=bool(req.include_masks),
+            include_crop_embeddings=bool(req.include_crop_embeddings),
+        )
         return {
             "backend": seg_backend.name,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -486,12 +529,7 @@ def create_vision_app(
         if embedder is None:
             raise HTTPException(status_code=503, detail="embedder_disabled")
         req = _validate(EmbedImageRequest, payload)
-        with lock:
-            try:
-                img = _decode_image_b64(req.image_b64)
-            except (ValueError, OSError):
-                raise HTTPException(status_code=400, detail="invalid_image") from None
-            emb = embedder.embed_images([img])[0]
+        emb = inference.embed_images([_decode(req.image_b64)])[0]
         return {"embed_model": embedder.model_name, "embedding": emb}
 
     @app.post("/embed_text")
@@ -502,8 +540,7 @@ def create_vision_app(
         clean = req.text.strip()
         if not clean:
             raise HTTPException(status_code=400, detail="empty_text")
-        with lock:
-            emb = embedder.embed_texts([clean])[0]
+        emb = inference.embed_texts([clean])[0]
         return {"embed_model": embedder.model_name, "embedding": emb}
 
     return app

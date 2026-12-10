@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
+from ..habitat_episode_metrics import daemon_episode_metrics, merge_runtime_metrics_from_episode
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     EXECUTOR_MODE,
     EXECUTOR_MODE_NOTE,
@@ -1845,6 +1846,7 @@ class HabitatAgentRunner:
                     "finish_latch_armed_turns": int(finish_latch_state["armed_turns_total"]),
                     "finish_latch_rechecks_blocked": int(finish_latch_state["recheck_calls_blocked"]),
                     "context_metrics": res.context_metrics,
+                    "runtime_metrics": res.runtime_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),
                     "official_parity": parity_res["metrics"],
                 }
@@ -1880,38 +1882,16 @@ class HabitatAgentRunner:
                 "memory_backend": self.memory_backend,
                 "ingest_views": self.ingest_views,
                 "surround_mode": self.surround_mode,
-                "observed_ingest_view_names": sorted(daemon.observed_ingest_view_names),
-                "missing_ingest_view_names": sorted(daemon.missing_ingest_view_names),
-                "incomplete_surround_frames": int(daemon.incomplete_surround_frames),
-                "pose_revision": daemon.pose_revision,
-                "tree_graph_diagnostics": {
-                    "queries": daemon.total_tree_queries,
-                    "fallbacks": daemon.total_tree_fallbacks,
-                    "candidate_queries": int(
-                        getattr(daemon, "total_tree_candidate_queries", 0)
-                    ),
-                    "appearance_recompute_count": (
-                        daemon.tree_retriever.appearance_index.recompute_count
-                        if daemon.tree_retriever is not None
-                        else 0
-                    ),
-                },
+                **daemon_episode_metrics(daemon),
                 "map_feed_mode": self.map_feed_mode,
                 "enable_pixel_goal": self.enable_pixel_goal,
                 "approach_profile": self.approach_profile,
                 "turn_angle_deg": self.turn_angle_deg,
                 "memory_carryover": eff_memory_carryover,
                 "occupancy_carryover": eff_occupancy_carryover,
-                "vision_tools": {
-                    "enabled": bool(daemon.vision_client is not None and daemon.vision_ok),
-                    "backend": daemon.vision_backend,
-                    "embed_model": str(daemon.vision_health.get("embed_model", "")),
-                    "total_detections": daemon.total_vision_dets,
-                    "total_fused": daemon.total_vision_fused,
-                    "total_deferred_hits": daemon.total_deferred_hits,
-                    "total_refutations": daemon.total_refutations,
-                },
-                "runtime_metrics": ctx_final,
+                "runtime_metrics": merge_runtime_metrics_from_episode(
+                    {"runtime_metrics": ctx_final, "memory_carryover": eff_memory_carryover}, subtask_reports
+                ),
                 "planner_config": self.chat_client.config.to_safe_dict(),
                 "fallback_configs": [
                     fc.to_safe_dict() for fc in getattr(self.chat_client, "fallback_configs", ())
@@ -1943,14 +1923,6 @@ class HabitatAgentRunner:
                 "total_traveled_m": round(sum(r["traveled_m"] for r in valid_reports), 2),
                 "total_steps": sum(r["steps_used"] for r in valid_reports),
                 "total_primitives": sum(int(r.get("primitives_used", 0)) for r in valid_reports),
-                "motion_index_frames": len(daemon.motion_index),
-                "keyframes_total": len(daemon.memory.graph.keyframe_poses),
-                "scene_graph_rooms": len(daemon.memory.graph.rooms),
-                "scene_graph_doorways": len(daemon.memory.graph.doorways),
-                "scene_graph_stairs": len(daemon.memory.graph.stairs),
-                "texture_keyframe_metrics": daemon.texture_selector.diagnostic_metrics(),
-                "vlm_region_summaries": daemon.total_vlm_region_summaries,
-                "global_regions": daemon.region_memory.region_summaries(),
                 "wall_s": round(time.perf_counter() - t_ep, 2),
                 "private_gt_counts": {k: len(v) for k, v in private_gt.items()},
                 "dual_radius_summary": build_dual_radius_summary(

@@ -22,8 +22,8 @@
 ## 2. V4a：世界重力校准与开环周期调平（`e459e67`）
 
 ### 2.1 首帧 `kf_0` 实测地面法向标定 $g_w$
-在 `SlamBackend._add_node()` 处理首帧 `kf_0` 时（[backend.py](file:///home/hyh001/projects/1.Project/embodied-navigation/src/embodied_navigation/localization_mapping/backend/backend.py#L1200-L1215)）：
-1. 用 LiDAR 点云调用 [detect_floor_plane()](file:///home/hyh001/projects/1.Project/embodied-navigation/src/embodied_navigation/localization_mapping/backend/floor_plane.py#L58-L210) 测出首帧机体坐标系下的真实向上地面法向 $n_{\text{floor},0}$；实测其相对真值重力的误差仅 **`0.010°~0.040°`**（比带噪 IMU 高一个量级）。
+在 `SlamBackend._add_node()` 处理首帧 `kf_0` 时（[backend.py](file://${PROJECT_ROOT}/src/embodied_navigation/localization_mapping/backend/backend.py#L1200-L1215)）：
+1. 用 LiDAR 点云调用 [detect_floor_plane()](file://${PROJECT_ROOT}/src/embodied_navigation/localization_mapping/backend/floor_plane.py#L58-L210) 测出首帧机体坐标系下的真实向上地面法向 $n_{\text{floor},0}$；实测其相对真值重力的误差仅 **`0.010°~0.040°`**（比带噪 IMU 高一个量级）。
 2. 将其映射到 `odom` / 地图坐标系，作为全局统一重力目标向量：
    $$
    g_w = \frac{R_{\text{odom},0}\, n_{\text{floor},0}}{\|R_{\text{odom},0}\, n_{\text{floor},0}\|}
@@ -54,7 +54,7 @@
 $$
 \text{ray}_i = \bar{p}_w - t_i, \qquad \text{若 } n_w^\top (-\text{ray}_i) < 0 \text{ 则 } n_w \leftarrow -n_w
 $$
-聚类时要求**有向点积** $n_{\text{ref}}^\top n_w \ge 0.85$ 且面间距 $|n_{\text{ref}}^\top(\bar{p}_w - \bar{p}_{\text{ref}})| \le 0.15\text{ m}$。这样地下室天花板（法向朝下 `[0,0,-1]`）与二楼地板（法向朝上 `[0,0,+1]`）点积为 $-1.0$，薄隔墙左右两面点积也为 $-1.0$，**数学上绝不会合并**（已在 [test_oriented_planar_ba.py](file:///home/hyh001/projects/1.Project/embodied-navigation/tests/unit/test_oriented_planar_ba.py) 中用 16 cm 薄楼板与 12 cm 薄隔墙单测锁死）。
+聚类时要求**有向点积** $n_{\text{ref}}^\top n_w \ge 0.85$ 且面间距 $|n_{\text{ref}}^\top(\bar{p}_w - \bar{p}_{\text{ref}})| \le 0.15\text{ m}$。这样地下室天花板（法向朝下 `[0,0,-1]`）与二楼地板（法向朝上 `[0,0,+1]`）点积为 $-1.0$，薄隔墙左右两面点积也为 $-1.0$，**数学上绝不会合并**（已在 [test_oriented_planar_ba.py](file://${PROJECT_ROOT}/tests/unit/test_oriented_planar_ba.py) 中用 16 cm 薄楼板与 12 cm 薄隔墙单测锁死）。
 
 ### 3.2 BALM2 10 标量充分统计量与精确 Schur 补消元
 联合目标函数同时包含四项因子（与 `PoseGraph` 目标严格一致）：

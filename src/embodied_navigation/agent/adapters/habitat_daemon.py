@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
+import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -84,6 +85,16 @@ from .habitat_daemon_ingest import (
 from .habitat_daemon_causal import HabitatDaemonCausalMixin, _UNSET
 
 
+@dataclass
+class _RoomPrototypeEmbeddings:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    vectors: dict[str, tuple[float, ...]] = field(default_factory=dict)
+
+
+_room_cache_lock = threading.Lock()
+_room_cache: dict[tuple[str, str, tuple[tuple[str, str], ...]], _RoomPrototypeEmbeddings] = {}
+
+
 class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
     """自更新 Habitat 感知、占据栅格、表面可见性关键帧及全局区域档案管理器。"""
 
@@ -148,12 +159,11 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.causal_ledger = CausalMemoryLedger()
         self.pose_revision: int = 0
         self._submap_poses_world: dict[str, np.ndarray] = {}
-        self.hybrid_store: HybridSceneStore | None = (
-            HybridSceneStore() if self.memory_backend == "tree_graph" else None
-        )
+        self._hybrid_store: HybridSceneStore | None = None
         self.tree_retriever: TreeGraphRetriever | None = (
             TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
         )
+        self._hybrid_preview: HybridSceneStore | None = None
         self._hybrid_dirty: bool = False
         self._retriever_dirty: bool = False
         self._ledger_mutation_gen: int = 0
@@ -230,13 +240,21 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
     def _init_room_prototypes(self) -> None:
         if self.vision_client is None or not self.vision_has_embed:
             return
-        protos: dict[str, tuple[float, ...]] = {}
-        for rtype, prompt in ROOM_PROTOTYPE_PROMPTS.items():
-            vec = self.vision_client.embed_text(prompt)
-            if vec is not None:
-                protos[rtype] = vec
-        if protos:
-            self.region_memory.set_prototype_embeddings(protos)
+        prompts = tuple(ROOM_PROTOTYPE_PROMPTS.items())
+        entry = _RoomPrototypeEmbeddings()
+        endpoint = getattr(self.vision_client, "base_url", None)
+        if endpoint:
+            key = (endpoint, self.vision_health["embed_model"], prompts)
+            with _room_cache_lock:
+                entry = _room_cache.setdefault(key, entry)
+        with entry.lock:
+            for room_type, prompt in prompts:
+                if room_type not in entry.vectors:
+                    vec = self.vision_client.embed_text(prompt)
+                    if vec is not None:
+                        entry.vectors[room_type] = tuple(vec)
+            if entry.vectors:
+                self.region_memory.set_prototype_embeddings(entry.vectors)
 
     def is_within_observed_map(
         self, goal_mem: Sequence[float], *, max_margin_m: float = 1.2
@@ -347,12 +365,11 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             self.causal_ledger = CausalMemoryLedger()
             self.pose_revision = 0
             self._submap_poses_world.clear()
-            self.hybrid_store = (
-                HybridSceneStore() if self.memory_backend == "tree_graph" else None
-            )
+            self._hybrid_store = None
             self.tree_retriever = (
                 TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
             )
+            self._hybrid_preview = None
             self._hybrid_dirty = False
             self._retriever_dirty = False
             self._ledger_mutation_gen = 0

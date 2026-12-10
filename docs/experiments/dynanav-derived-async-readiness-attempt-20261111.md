@@ -2,7 +2,7 @@
 
 ## Outcome
 
-Run: `/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_candidate_async_dsh_20261111T034100Z`.
+Run: `${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_candidate_async_dsh_20261111T034100Z`.
 
 The SDK, derived scene, typed RTX input, camera binding and asynchronous safety fusion ran. The owner readiness adapter incorrectly expected a perception stamp in successful controller journal rows. It therefore never dispatched the model. At 30 simulated seconds it requested the authorized zero-action stop; the original controller parked and capture completed at physics time 35.015 s. The run was not restarted or resumed.
 

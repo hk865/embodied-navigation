@@ -36,7 +36,7 @@
 
 ```sh
 python3 .dsh-subagents/basement_runtime_audit/replay_perception_consumption.py \
-  '/media/hyh001/新加卷/6.project_data/embodied-navigation/experiments/rtx_basement_nonrealtime_speed05_retry_20261110T230043Z'
+  '${PROJECT_DATA_ROOT}/embodied-navigation/experiments/rtx_basement_nonrealtime_speed05_retry_20261110T230043Z'
 ```
 
 脚本仅导入该run的source_snapshot，在临时本地mailbox调用 `_perception_gate`，不调用tracker.tick/client/policy/ROS。完整96tick按写出上下界分别回放，**两种正常模式的source和92 stale/4 unknown都逐条完全复现**。反事实每tick读新文件，保守上界有4个pass，乐观下界有6个；两种边界差异反映写出瞬间未单独记录，不能宣称精确6个。反事实只是诊断，未进入生产，不能据此宣称机器人会成功到达或异步链已经修好。

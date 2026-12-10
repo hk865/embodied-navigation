@@ -409,7 +409,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _SseHandler)
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             cfg = LlmClientConfig(
@@ -420,7 +420,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 stream=True,
                 timeout_s=5.0,
             )
-            cli = OpenCodeToolChatClient(cfg)
+            cli = OpenCodeToolChatClient(cfg, sleep_fn=lambda _s: None)
             turn = cli.complete_turn(
                 [{"role": "user", "content": "hi"}],
                 [ToolSpec("inspect_vision", "seg", {"type": "object", "properties": {}})],
@@ -507,7 +507,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedSseHandler)
         port = srv.server_address[1]
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         th.start()
         try:
             cfg = LlmClientConfig(
@@ -518,7 +518,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 stream=True,
                 timeout_s=5.0,
             )
-            cli = OpenCodeToolChatClient(cfg)
+            cli = OpenCodeToolChatClient(cfg, sleep_fn=lambda _s: None)
             turn = cli.complete_turn(
                 [{"role": "user", "content": "hi"}],
                 [ToolSpec("navigate_to", "nav", {"type": "object", "properties": {}})],
@@ -873,8 +873,8 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
 
         srv1 = ThreadingHTTPServer(("127.0.0.1", 0), _PrimaryHandler)
         srv2 = ThreadingHTTPServer(("127.0.0.1", 0), _FallbackHandler)
-        t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
-        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t1 = threading.Thread(target=srv1.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        t2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t1.start()
         t2.start()
         try:
@@ -1076,7 +1076,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         s2 = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("r2"))
         s3 = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler("r3"))
         for s in (s1, s2, s3):
-            threading.Thread(target=s.serve_forever, daemon=True).start()
+            threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         try:
             c1 = LlmClientConfig(
                 provider="opencode",
@@ -1132,7 +1132,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
 
     def test_circuit_breaker_half_open_single_probe_concurrency(self) -> None:
         """When cooldown expires, ONLY ONE concurrent worker probes primary while others use fallback."""
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
         primary_mode = ["503"]
         primary_probe_hits = [0]
@@ -1180,8 +1180,8 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
 
         s1 = ThreadingHTTPServer(("127.0.0.1", 0), _PHandler)
         s2 = ThreadingHTTPServer(("127.0.0.1", 0), _FHandler)
-        threading.Thread(target=s1.serve_forever, daemon=True).start()
-        threading.Thread(target=s2.serve_forever, daemon=True).start()
+        threading.Thread(target=s1.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        threading.Thread(target=s2.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         try:
             c1 = LlmClientConfig(
                 provider="opencode",
@@ -1199,9 +1199,11 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 timeout_s=5.0,
                 stream=False,
             )
+            now = [100.0]
             base_cli = OpenCodeToolChatClient(
                 c1,
                 fallback_configs=[c2],
+                clock_fn=lambda: now[0],
                 circuit_open_s=0.06,
                 max_same_route_retries=0,
                 circuit_failure_threshold=1,
@@ -1211,7 +1213,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             self.assertEqual(r0.provider_used, "deepseek_official")
 
             # Wait for cooldown expiry so next concurrent wave enters half_open
-            time.sleep(0.08)
+            now[0] += 0.08
             primary_mode[0] = "200"
             clones = [base_cli.clone_for_session() for _ in range(3)]
             barrier = threading.Barrier(3)
@@ -1224,8 +1226,10 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=3) as pool:
                 futs = [pool.submit(_call, cl) for cl in clones]
                 self.assertTrue(probe_entered.wait(timeout=2.0))
-                # Give other 2 workers a moment to observe half_open and route to fallback
-                time.sleep(0.05)
+                # 等两个备用请求完成后再释放主路探测。
+                completed = as_completed(futs, timeout=2.0)
+                for _ in range(2):
+                    self.assertEqual(next(completed).result(), "deepseek_official")
                 self.assertEqual(primary_probe_hits[0], 1)
                 release_probe.set()
                 providers = [f.result(timeout=3.0) for f in futs]
@@ -1281,7 +1285,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 self.wfile.write(b"data: [DONE]\n\n")
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         try:
             cfg = LlmClientConfig(
                 provider="deepseek_official",
@@ -1291,7 +1295,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
                 timeout_s=5.0,
                 stream=True,
             )
-            cli = OpenCodeToolChatClient(cfg)
+            cli = OpenCodeToolChatClient(cfg, sleep_fn=lambda _s: None)
             executed = [0]
 
             for mode_name, expected_err in (
@@ -1300,7 +1304,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             ):
                 sse_mode[0] = mode_name
                 ctx = PrefixStableContextManager(system_prompt="sys", initial_task_prompt="task")
-                rt = EmbodiedAgentRuntime(chat_client=cli, context=ctx)
+                rt = EmbodiedAgentRuntime(chat_client=cli, context=ctx, sleep_fn=lambda _s: None)
                 rt.register_tool(
                     ToolSpec("danger_tool", "test", {"type": "object", "properties": {}}),
                     lambda _args: (executed.__setitem__(0, executed[0] + 1) or {"ok": True}),

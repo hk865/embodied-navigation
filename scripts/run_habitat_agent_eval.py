@@ -40,6 +40,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="Failover provider on gateway timeout/5xx/429 (auto = deepseek_official for opencode+deepseek).",
     )
+    parser.add_argument("--sticky-session-route", action="store_true", help="每个会话优先沿用已成功服务的路由")
     parser.add_argument("--fallback-model", default="deepseek-flash")
     parser.add_argument("--circuit-open-s", type=float, default=120.0)
     parser.add_argument(
@@ -150,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     chat_client = OpenCodeToolChatClient(
         cfg,
         fallback_configs=fallbacks,
+        sticky_session_route=args.sticky_session_route,
         circuit_open_s=float(args.circuit_open_s),
     )
     vision_endpoint = str(args.vision_endpoint or "").strip()
