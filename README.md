@@ -20,7 +20,7 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 | **2. 多算法 SLAM 统一基准**（已入 `main @ 03189e4`） | `backend/baseline_benchmark.py` + `scripts/eval_slam_baselines.py`，统一 Umeyama SE(3) Online vs Final 基准（`GLIM / IG-LIO / FAST-LIO2 / KISS-ICP / OpenVINS / ORB-SLAM3 / VoxelMap`） | 同步复核新加入数据的 Online/Final 与停靠边界 |
 | **3. 动态 SLAM**（已入 `main @ 03189e4`） | 3 层半静态驱逐、回溯剪枝、`static_landmarks.py`；`M3DGR_Dynamic01` 仅因果滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | **独立标定段冻结外参复跑**、同序列静态/动态消融与 Isaac 在线动态闭环 |
 | **4. 本体联合 EKF**（已入 `main @ 03189e4`） | `localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF，完成 Astra A1–A5 / B1–B7 修复（PyTorch 2.7 `13/13`） | **在线接入 FAST-LIVO2 / Isaac** 并与松耦合对照验收 |
-| **5. 顶层 Agent + 高并发 + 工具契约 + 软门禁**（候选分支 `feat/soft-confirmation-stop-gate @ 0914143`） | 合齐共享 EGL 24–32 路高并发池（`43c5b01`）、9 轮 Astra 审查工具契约/传输/同模型加固（`8d76fab`）、`soft_confirm` 多观测证据包二次确认（`8310573`）与大文件拆分（`0914143`，全仓触达文件 `<= 105 KB`，`1,466/1,476` 单测 + `60/60` 回归）；24 路 3 场景实测全程 `TE=0`、`强杀=0`，GOAT `vp@0.25m` **`75.56% / SPL 0.4255`**（`vp@1.0m 91.11%`），OVON `r=0.9m` 达 **`60%–65% / SPL 0.30`**（Token `-90%+`） | **`soft_confirm` 尚待独立 `gpt-6.2-astra` 只读复审**；R9 遗留 `strict` 模式 5 处极窄边缘项；当前 Habitat 实测仍属 `comparable_to_unprivileged_leaderboard=false`（6 GOAT / 20 OVON 开发抽样 + 360° + 特权跟随），**待扩至全新未见建筑并测试非特权执行器** |
+| **5. 顶层 Agent + 高并发 + 工具契约 + 软门禁**（候选分支 `feat/soft-confirmation-stop-gate`，**Astra 审查：`BLOCK` 待修 P1**） | 合齐 `feat/shared-scene-high-concurrency @ 43c5b01`（多臂共享场景池）、`feat/agent-tool-contracts-and-stop-gate @ 8d76fab`（9 轮 Astra 审查硬契约）、`exp/validate-tool-contracts-32way @ dcbb2c6`（32 路汇合验证）、`8310573`（`soft_confirm` 二次确认软门禁）与 `0914143`（`<= 105 KB` 拆分）；`8310573` 24 路 3 共享场景 6 臂开发集（GOAT 3 栋 6 ep / 45 子任务；OVON 5 栋 20 ep）实测 `TE=0`，GOAT `vp@0.25m` **`75.56% / SPL 0.4255`**，OVON `r=0.9m` **`65.0% / 0.3002`**（Token 较 12-08 `152.31M` 降 `90.4%–94.1%`，较 12-10 `35.67M` 降 `59.0%–74.6%`） | **合入阻塞（P1-1..P1-5）**：`gpt-6.2-astra` 只读审查判 **`BLOCK`**（无令牌 `confirm=true` 绕过、`object_id=None` 挑战不可兑现、软门无有限重试退出、隐式声明重解析分叉、`r18_nogate` 实测仍走 `soft_confirm` 并触发 42 次 `modality_visual_check`）；另有 R9 5 处窄 `strict` 项；全系仍为特权 NavMesh 开发抽样（`comparable_to_unprivileged_leaderboard=false`），待修毕 P1、补齐拆分符号对照并扩样至未见场景 |
 | **6. 离线 3D 网格重建与资产导出**（已入 `main @ 03189e4`） | `semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出） | **保持离线旁路**；固定输入前缀、材质指标与 Isaac USD 导入验收 |
 | **7. 4D 活体场景图与具身闭环 + B2 仲裁**（已入 `main @ 03189e4`） | `FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | **真实动态行人/目标搬移 Isaac 物理闭环**与动态重访存在率验收 |
 | **8. 外部 Arena 与备份（未合入）** | `arena/memory-retrieval-openvocab @ eb46c0e`（EGL GOAT `73.33% / SPL 0.4565`）、`arena/mesh-anchor-reprojection @ e9617ac`、`arena/slam-dynamic-reactivation @ 4759890`；`backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | Arena 候选待 Astra P1 审查/手术后按需摘取；`backup` 7 天 TTL 至 `2026-12-12`，禁止直接合入 |
@@ -165,7 +165,7 @@ python3 scripts/explore_waypoint_client.py stop --run-dir <RUN>
 # 语法编译检查
 PYTHONPATH=src python3 -B -m compileall -q src scripts
 
-# 单元测试与回归测试（`main @ 03189e4` 基线 `1,330/1,340 + 60`；`feat/soft-confirmation-stop-gate @ 0914143` 实跑 `1,466/1,476 + 60`，7 skip + 3 既有缺 torch）
+# 单元测试与回归测试（`main @ 03189e4` 沿用 `52289fd` 基线：unit `1,330/1,340`、reg `57/60`；`0914143` 拆分：`1,466/1,476`、reg `57/60`；最新 `d36b173` 复跑见 `tests/README.md`）
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 
@@ -196,7 +196,7 @@ python3 docker/build_native.py --execute
 | 分支 | 状态 / 用途 |
 | --- | --- |
 | `main` / `origin/main` | 唯一固定集成与发布基线（`03189e4`，已包含原 `feat/unified-main-base` 全栈底座） |
-| `feat/soft-confirmation-stop-gate` | **最新全能力候选分支**（`0914143` + 文档同步）：串联 `43c5b01`（高并发池）→ `8d76fab`（9 轮 Astra 硬契约）→ `dcbb2c6`（32 路合并压测）→ `8310573`（多观测软确认门，GOAT `75.56%` / OVON `60–65%`）→ `0914143`（大文件拆分 `<= 105 KB`）；待 `gpt-6.2-astra` 独立只读审查后审阅合入 `main` |
+| `feat/soft-confirmation-stop-gate` | **待修后合并候选**（当前 `gpt-6.2-astra` 审查 **`BLOCK`**）：汇总 `43c5b01`（并发池）与 `8d76fab`（9 轮 Astra 契约）至 `dcbb2c6`（32 路），再合 `8310573`（`soft_confirm`）与 `0914143`（拆分 `<= 105 KB`）；须先修复 `soft_confirm` P1-1..P1-5 与拆分兼容对照并重测，再审阅合入 `main` |
 | `feat/shared-scene-high-concurrency @ 43c5b01` · `feat/agent-tool-contracts-and-stop-gate @ 8d76fab` · `exp/validate-tool-contracts-32way @ dcbb2c6` | 上述演进链的中间里程碑分支，现已完整收拢为 `feat/soft-confirmation-stop-gate` 的历史祖先 |
 | 已完整并入 `main @ 03189e4` 的 24 条历史分支 | 含 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring @ 46b52a9`、`exp/slam-baselines-benchmark @ 2b3718f`、`exp/slam-dynamic-and-generalize @ 5555d55`、`exp/proprio-joint-ekf-tight-coupling @ b494469`、`fix/memory-retrieval-and-stop-gate @ 3a14185`、`exp/step5-habitat-nav @ ed5196c`、`exp/recon-3d-mesh-assets @ 4febc3d`、`feat/4d-memory-and-embodied-loop @ d334324` 等（`ahead_of_main=0`，待用户集中退役） |
 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合并或清理 |

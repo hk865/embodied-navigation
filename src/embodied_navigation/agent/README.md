@@ -145,10 +145,11 @@ src/embodied_navigation/agent/
    - `DepthOccupancyGrid.render_global_floorplan()` / `render_local_map()` 已加 `_MATPLOTLIB_LOCK` 并在 `try/finally` 中执行 `plt.close(fig)`，防止并发渲染触发堆损坏或泄漏。
 3. **当前已验证 vs 待验证范围（2026-12-10）**：
    - **已验证（`0914143` + 12-10 EGL 对照）**：
-     - 全仓编译 `compileall` 退出码 `0`；Python 3.12 `tests/unit` `1,476` 条（`1,466` 通过、`7` 环境跳过、`3` 条缺失 `torch` 前置错误，`0` 业务失败）与 `tests/regression` `60/60` 通过（`3` 跳过）。
+     - 全仓编译 `compileall` 退出码 `0`；Python 3.12 `tests/unit` `1,476` 条（`0914143` 实跑 `1,466` 通过、`7` 跳过、`3` 缺 `torch` 错误，且与 `8310573` 逐 test ID 1:1 守恒；`d36b173` 最新全量复跑另见 1 条未改动文件 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错）与 `tests/regression` `60 条中 57 通过、3 跳过、0 失败`。
      - 32 路 R1–R9 契约 + P0 OVON `0.9 m` 基线（`dcbb2c6`，`runs/20261210-tool-contracts-32way/`）：`ovon__v2_r09__bounded_gate2` 达 `vp@1.0m = 50.0% / SPL 0.2196`、`vp@0.25m = 40.0% / 0.1516`，`ptok = 35.67M`（较 12-08 `152.31M` 降 76.6%）；GOAT strict 暴露过拒问题（`20.00%–24.44%`）。
-     - 24 路 `soft_confirm` 二次确认软门禁对照（`8310573`，`runs/20261210-soft-confirm-24way/`）：全 6 臂 `TE = 0`、`stop_gate_replan_exhausted = 0`。`goat__soft_tree_graph_r18_gate` 达 **`vp@0.25m = 75.56% / SPL 0.4255`**、**`vp@1.0m = 91.11% / SPL 0.5190`**；`ovon__soft_r09__legacy_gate` 达 **`vp@0.25m = 50.00% / SPL 0.2593`**、**`vp@1.0m = 65.00% / SPL 0.3002`**（`ptok = 9.05M`）。
-   - **待验证 / 未闭环边界**：
-     - `soft_confirm`、超大文件拆分（`0914143`）与本轮文档同步待独立 `gpt-6.2-astra` 只读审阅，R9 尚余 5 项窄 `strict` 待收口；
-     - 当前全部 Habitat EGL 成绩均基于 **3 栋 HM3D 开发子集**与特权底层跟踪器（`comparable_to_unprivileged_leaderboard=false`），未扩样至未见 31 栋或多模型盲测；
+     - 24 路 `soft_confirm` 首轮实测（`8310573`，`runs/20261210-soft-confirm-24way/`）：全 6 臂 `TE = 0`、`stop_gate_replan_exhausted = 0`。`goat__soft_tree_graph_r18_gate` 在 3 栋 6 ep / 45 子任务开发集取得 `vp@0.25m = 75.56% / SPL 0.4255`、`vp@1.0m = 91.11% / SPL 0.5190`；`ovon__soft_r09__legacy_gate` 在 5 栋 20 ep 取得 `vp@0.25m = 50.00% / SPL 0.2593`、`vp@1.0m = 65.00% / SPL 0.3002`（`ptok = 9.05M`）。
+   - **阻断项与未闭环边界（`gpt-6.2-astra` 审查：`BLOCK`）**：
+     - **`soft_confirm` P1-1..P1-5 待修**：`gpt-6.2-astra` 检出允许无令牌 `confirm=true` 绕过（P1-1）、`object_id=None` 挑战不可兑现（P1-2）、软门无有限退避退出（P1-3）、隐式声明重解析与证据不一致（P1-4），以及 `goat__soft_tree_graph_r18_nogate` 实测仍走 `soft_confirm` 并触发 `42` 次 `modality_visual_check`（P1-5），修毕并重测前不可合入 `main`；另余 R9 5 项窄 `strict` 边缘；
+     - 拆分兼容性已核验旧入口核心导出（`verifiers.py`、`habitat_daemon.py`、`habitat_official_episodes.py`、`runner.py`；注：`normalize_stop_gate_mode` 仅保留在 `habitat_official_episodes.py`），尚待补齐 `runner`/`verifier` 全套 `mock.patch` 专项核对；
+     - 当前全部 Habitat EGL 成绩均基于 **3 栋 GOAT / 5 栋 OVON 开发子集**与特权 NavMesh 跟随（`comparable_to_unprivileged_leaderboard=false`），未扩样至未见建筑或去特权闭环；
      - 通过 `adapters/dynanav_adapter.py` 接回 Isaac Sim / DynaNav 主线的真实动态物理闭环仍在待验队列。

@@ -6,11 +6,11 @@
 
 ## 0. 2026-12-10 主线合龙与 Agent 最新实测补充
 
-- **`main @ 03189e4` 已吸收 Phase 4 / Phase 5 全主线底座**：原 `V4-PlanarBA`、`B6` 动态 SLAM、`Proprio-EKF`、`B1+B3+B4`、`B5` 离线重建、`B7+B8` 4D 闭环与多路共享场景池均已合入 `main`（详见 [TASKS.md 第 5 节](TASKS.md)）。
-- **2026-12-10 工具契约与二次确认软门禁（`feat/soft-confirmation-stop-gate`）**：
+- **`main @ 03189e4` 已吸收 Phase 4 / Phase 5 全主线底座**：原 `V4-PlanarBA`、`B6` 动态 SLAM、`Proprio-EKF`、`B1+B3+B4`、`B5` 离线重建、`B7+B8` 4D 闭环及早期 `SharedHabitatSceneHost` 均已合入 `main`（详见 [TASKS.md 第 5 节](TASKS.md)）；**新增 `habitat_multi_arm_pool.py` 多臂调度池（`feat/shared-scene-high-concurrency @ 43c5b01`）尚在候选演进链中，未并入 `main`**。
+- **2026-12-10 工具契约与二次确认软门禁（`feat/soft-confirmation-stop-gate`，当前 `gpt-6.2-astra` 审查结论：`BLOCK`）**：
   - **R1–R9 与 P0 OVON `0.9 m` 基线（`dcbb2c6`，32 路 8 臂）**：将 OVON 停止口径修回 `0.9 m`，验证 `ovon__v2_r09__bounded_gate2` 达 `vp@1.0m = 50.0% / SPL 0.2196`、`vp@0.25m = 40.0% / 0.1516`、`ptok = 35.67M`（较 12-08 `152.31M` 降 76.6%）；同时暴露过严 `strict` 凭证门把 GOAT 记忆延续臂压低至 `20.00%–24.44%`。
-  - **`soft_confirm` 二次确认软门禁（`8310573`，24 路 6 臂）**：`agent/tools/soft_confirmation.py` 允许首停返回多源观测证据并在二次确认轮显式复核后放行，`TE=0`、6 臂全部零熔断。`goat__soft_tree_graph_r18_gate` 取得 **`vp@0.25m = 75.56% / SPL 0.4255`**、**`vp@1.0m = 91.11% / SPL 0.5190`**（45/45 题，比无门 `55.56%` 高 `+20.00 pp`）；`ovon__soft_r09__legacy_gate` 在 `r=0.9m` 取得 **`vp@0.25m = 50.00% / SPL 0.2593`**、**`vp@1.0m = 65.00% / SPL 0.3002`**（20/20 题，仅 `9.05M` prompt tokens）。**严格口径**：以上仍为 3 栋开发楼特权局部规划/导航网格口径（`comparable_to_unprivileged_leaderboard=false`），未扩至未见 31 栋与真实动态物理闭环。
-  - **超大模块拆分（`0914143`）**：拆分 `agent/` 与 `tests/unit/` 内 >105 KB 超大文件，变动文件均 `<= 105 KB`，Python 3.12 单测基线扩展至 `1,476` 条（`1,466` 通过、`7` 环境跳过、`3` 条缺失 `torch` 前置错误）、回归 `60/60` 通过（`3` 跳过）。
+  - **`soft_confirm` 二次确认软门禁（`8310573`，24 路 6 臂，待修 P1）**：`agent/tools/soft_confirmation.py` 在首次停靠返回观测证据包并在二次确认轮复核后放行，`TE=0`。在 **3 个并发共享场景池（含 GOAT 3 栋 6 ep / 45 子任务 + OVON 5 栋 20 ep）** 上，`goat__soft_tree_graph_r18_gate` 取得 **`vp@0.25m = 75.56% / SPL 0.4255`**、**`vp@1.0m = 91.11% / SPL 0.5190`**（较 `r18_nogate` `55.56%` 高 `+20.00 pp`、较 `no_carryover` `53.33%` 高 `+22.22 pp`）；`ovon__soft_r09__legacy_gate` 达 **`vp@0.25m = 50.00% / SPL 0.2593`**、**`vp@1.0m = 65.00% / SPL 0.3002`**（`9.05M` prompt tokens，较 `152.31M` 降 `94.1%`，较 `35.67M` 降 `74.6%`）。**严格纠偏与阻断边界**：① `r18_nogate` 实测仍处于 `soft_confirm` 且触发 `42` 次 `modality_visual_check`（仅设 `pre_stop_sensor_gate=False`），不可作为纯无门基线；② Astra 检出 `8310573` 存在 **P1-1..P1-5** 缺陷（允许无令牌 `confirm=true` 绕过、`object_id=None` 死结、软门内无界重试等），修毕并重测前不可合入 `main`；③ 全部 EGL 数据仍属特权局部规划/导航网格口径（`comparable_to_unprivileged_leaderboard=false`）。
+  - **超大模块拆分（`0914143`）**：拆分 `agent/` 与 `tests/unit/` 内 >105 KB 超大文件，变动文件均 `<= 105 KB`；相对 `8310573` 逐 test ID 1:1 守恒（`1,476` 条）；`0914143` 实测 `1,466/1,476` 通过（7 skip + 3 缺 `torch`），`tests/regression` `60 条中 57 通过、3 跳过、0 失败`；`d36b173` 最新复跑另见既有未改动 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错（1 条）。
 
 > 下文第 1–4 节保留 `2026-12-04` 历史谱系拆解，便于追溯各模块最初来自哪条分支及当时的专题实验结论；当前是否已并入 `main` 以第 0 节与 [TASKS.md](TASKS.md) 为准。
 

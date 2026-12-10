@@ -66,7 +66,7 @@
 | --- | --- | --- |
 | 动态 SLAM | 原 `exp/slam-dynamic-and-generalize @ 5555d55` 已合入 `main`：3 层半静态驱逐、回溯剪枝与 `static_landmarks.py`；`M3DGR_Dynamic01` 因果动态滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | 独立标定段冻结外参并复跑、同序列静态/动态消融与 Isaac 在线动态闭环（外部 `arena/slam-dynamic-reactivation @ 4759890` 经 Astra P1 手术后待摘取） |
 | 本体联合 EKF | 原 `exp/proprio-joint-ekf-tight-coupling @ b494469` 已合入 `main`：`localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF 与 Astra A1–A5/B1–B7 修复（PyTorch 缺失环境下 `test_proprio_joint_ekf.py` 存在 3 条前置环境报错） | 与 FAST-LIVO2 / Isaac 在线联机接线，冻结松耦合对照、盲区与协方差口径后验收 |
-| 顶层 Agent + B1 Habitat + B3/B4 记忆与工具门禁 | `main @ 03189e4` 已含 B1–B4 主线与 Arena `eb46c0e` 首轮修复；`feat/soft-confirmation-stop-gate` 完成 **R1–R9 与 P0 OVON `0.9 m` 对照**（`dcbb2c6`，32 路 8 臂）、**`soft_confirm` 二次确认软门禁**（`8310573`，24 路 6 臂：GOAT `r=1.8m` `vp@0.25m 75.56% / SPL 0.4255`，OVON `r=0.9m` `vp@0.25m 50.00% / SPL 0.2593`、`vp@1.0m 65.00%`）及源码/单测拆分（`0914143`） | 完成 `soft_confirm` + 拆分 + 文档的 `gpt-6.2-astra` 只读审查并收口 R9 5 项窄 `strict` 细节；从 3 栋开发集（45 GOAT / 20 OVON 子任务）扩展至未见场景扩样、多模型验证与去特权局部规划/控制闭环（当前全部 EGL 均 `comparable_to_unprivileged_leaderboard=false`） |
+| 顶层 Agent + B1 Habitat + B3/B4 记忆与工具门禁 | `main @ 03189e4` 已含 B1–B4 主线与 `a1f888e + 3a14185 + ed5196c + 49b0f5b` 首轮修复（**不含外部 `eb46c0e`**）；`feat/soft-confirmation-stop-gate`（`43c5b01` 与 `8d76fab` 汇合于 `dcbb2c6` → `8310573` → `0914143`）推进 32 路 R1–R9/OVON `0.9 m`、24 路 `soft_confirm`（GOAT 3 栋 6 ep / 45 子任务 `75.56% / SPL 0.4255`；OVON 5 栋 20 ep `r=0.9m` `65.00% / SPL 0.3002`）及 `<= 105 KB` 拆分 | **`gpt-6.2-astra` 只读审查已判 `BLOCK`**：须先修复 `soft_confirm` **P1-1..P1-5**（无令牌绕过、`object_id=None` 不可兑现、软门无界重试、隐式声明重解析分叉、`r18_nogate` 实走 `modality_visual_check` 42 次），补齐拆分逐符号/旧调用方验证并收口 R9 5 项窄 `strict` 边缘；此后扩样至未见建筑与非特权控制（当前均为 `comparable_to_unprivileged_leaderboard=false`） |
 | 离线 3D 重建与资产导出 | 原 `exp/recon-3d-mesh-assets @ 4febc3d` 已合入 `main`：`semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出），**保持离线旁路** | 固定输入前缀与资产来源，完成材质指标和 Isaac USD 导入验证（外部 `arena/mesh-anchor-reprojection @ e9617ac` 经 Astra P1 手术后待摘取） |
 | 4D 活体场景图 + 具身闭环 + B2 仲裁 | 原 `feat/4d-memory-and-embodied-loop @ d334324` 已合入 `main`：`FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | 真实动态行人/目标搬移的 Isaac 联机物理闭环与动态重访存在率验收 |
 | 教程、架构图谱与工程治理 | `docs/slam-tutorial/`、`docs/agent-tutorial/`、`docs/architecture/`、`docs/plan/adr/0001–0006`、`docs/plan/research/` 已入 `main`；`0914143` 完成 `agent/` 与 `tests/unit/` 超大文件拆分（变动文件上限 `<= 105 KB`） | 持续随后续在线闭环与 `backup/b1-b3-b4-overaudited-20261205` TTL（`2026-12-12`）清理同步维护 |
@@ -90,19 +90,19 @@
 
 ## 3. 分支归属与状态（2026-12-10）
 
-2026-12-10 在现场 worktree 核对：`main @ 03189e4` 已吸收原 7 大主线模块与首批 Agent 并发/记忆合龙提交（含 24 个历史已合入分支指针待用户归档退役）；当前工作候选分支 `feat/soft-confirmation-stop-gate`（串联 `43c5b01 → 8d76fab → dcbb2c6 → 8310573 → 0914143` + 本轮文档同步）待完成只读 Astra 审阅与用户确认合入。
+2026-12-10 在现场 worktree 核对：`main @ 03189e4` 已吸收原 7 大主线模块与首批 Agent 记忆修复（含 `a1f888e + 3a14185 + ed5196c`，早期 `SharedHabitatSceneHost` 已在 `main`），共 24 条已合入历史分支指针待用户归档退役；新增多臂调度链由 `feat/shared-scene-high-concurrency @ 43c5b01` 与 `feat/agent-tool-contracts-and-stop-gate @ 8d76fab` 并入 `exp/validate-tool-contracts-32way @ dcbb2c6`，再推进至当前候选分支 `feat/soft-confirmation-stop-gate`（`8310573 → 0914143` + 本轮文档同步，当前 **Astra 只读结论为 `BLOCK`**）。
 
 | 分支 | SHA / 状态 | 职责 / 后续处置 |
 | --- | --- | --- |
 | `main` | `03189e4` | 唯一固定集成/发布基线（已吸收七大主线及前序 Agent 基线） |
-| `feat/soft-confirmation-stop-gate` | `0914143` + 文档提交（待合入） | `soft_confirm` 二次确认软门禁（`8310573`） + R1–R9/OVON `0.9 m` 基线（`dcbb2c6`） + `agent/` 与 `tests/unit/` 超大文件拆分（`0914143`） |
-| `exp/validate-tool-contracts-32way` | `dcbb2c6`（已并入上分支） | 32 路 8 臂 R1–R9 工具契约与 OVON `--stop-radius-m 0.9` 对照基线 |
-| `fix/agent-tool-contracts-and-prompts` | `8d76fab`（已并入上分支） | P0 OVON `0.9 m`、凭证门与提示词 R1–R9 对齐修复 |
-| `feat/habitat-multi-arm-benchmark-pool` | `43c5b01`（已并入上分支） | 多臂纯 GPU EGL 共享场景宿主并发调度器（24–32 路验证） |
+| `feat/soft-confirmation-stop-gate` | `d36b173`（**Astra 审阅：`BLOCK`**） | `soft_confirm` 二次确认软门禁（`8310573`） + R1–R9/OVON `0.9 m` 基线（`dcbb2c6`） + 拆分（`0914143`）；须先修复 **P1-1..P1-5** 并重测，通过 Astra 复审后再合入 `main` |
+| `exp/validate-tool-contracts-32way` | `dcbb2c6`（汇合 `43c5b01 + 8d76fab`） | 32 路 8 臂 R1–R9 工具契约与 OVON `--stop-radius-m 0.9` 对照基线 |
+| `feat/agent-tool-contracts-and-stop-gate` | `8d76fab`（已汇入 `dcbb2c6`） | P0 OVON `0.9 m`、凭证门与提示词 R1–R9 对齐修复 |
+| `feat/shared-scene-high-concurrency` | `43c5b01`（已汇入 `dcbb2c6`） | 新增 `habitat_multi_arm_pool.py` 多臂共享场景调度器（复用 `main` 既有 `SharedHabitatSceneHost`） |
 | 已合入 `main @ 03189e4` 的 24 个历史指针 | 如 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring`、`exp/slam-baselines-benchmark` 等 | 代码已全量进入 `main`（`ahead=0`），清单见 [TASKS.md](TASKS.md)，待用户批量打 tag 归档或清理本地指针 |
 | `feat/agent-streaming-monitor` / `feat/static-memory-streaming` | `815c81d` / `e46b718`（未合入） | 历史分叉遗留，待对照核实无独有增量后按规范归档 |
-| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合入 |
-| 外部 Arena 候选（`arena/*`） | `e9617ac`、`4759890`、`830aac1`、`6bd2dc7`、`4ca4aae` | 未并入 `main`；经 Astra P1 审查/手术后按需摘取（`4ca4aae` 保持 `EXPERIMENTAL-HOLD`） |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合入或清理 |
+| 外部 Arena 候选（`arena/*`） | `eb46c0e`、`e9617ac`、`4759890`、`830aac1`、`6bd2dc7`、`4ca4aae` | **均未并入 `main`**；经 Astra P1 审查/手术后按需摘取（`4ca4aae` 保持 `EXPERIMENTAL-HOLD`） |
 
 历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
 

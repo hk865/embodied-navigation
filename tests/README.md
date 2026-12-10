@@ -164,7 +164,7 @@ tests/
 ```sh
 PYTHONPATH=src python3 -B -m compileall -q src scripts tests
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit        # 0914143: 1,476 tests -> 1,466 pass, 7 skip, 3 torch-missing errors
-PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 0914143: 60 tests -> OK (skipped=3)
+PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 60 tests -> 57 pass, 3 skip, 0 fail
 ```
 
 - `-B`：不写 `__pycache__`，避免污染工作树（本仓库要求运行产物不进 Git）。
@@ -177,8 +177,9 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 0914143: 6
   ```
 
 - 基线对照（Python 3.12 本机无 PyTorch 环境实测）：
-  - `main @ 03189e4`：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过）。
-  - `feat/soft-confirmation-stop-gate @ 0914143`（拆分后）：unit **`1,476` 条**（`1,466` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 前置错误，`0` 业务失败）；regression **`60` 条**（`57` 通过、`3` 条 `CPU USD bindings unavailable` 跳过）。
+  - `main @ 03189e4`（沿用合龙基线 `52289fd`）：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
+  - `feat/soft-confirmation-stop-gate @ 0914143`（拆分后）：unit **`1,476` 条**（`1,466` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 前置错误，`0` 业务失败；与 `8310573` 逐 test ID 1:1 完全守恒）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
+  - `d36b173`（仅增改文档后本机最新复跑）：unit `1,476` 条（`1,465` 通过、`7` 跳过、`3` 缺 `torch`，另有未改动 `test_planar_ba_launcher_wiring.py::test_launcher_handles_post_wait_term_and_external_sigkill_without_lock_leak` 在 `grace_window` 报 `BlockingIOError` 锁释放竞态，单跑复现）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - 历史上 `refactor/06-clean-base @ 5b880b2` 起步基线为 unit `646` 条、regression `60` 条（`3` 跳过）。
 - 环境相关：skip 既不是通过也不是失败；`rclpy`、USD 绑定、`g++`、外部构建 prefix 缺失时对应用例会如实 skip 或无法构建。换机器后 `Ran`/`skipped` 数字变化属于环境差异，不要直接判定回归。
 - 原生目录：`tests/native/dynanav_lio` 需已安装的 `fast_livo2_core` 与 ROS 2 Jazzy 依赖，构建命令见其 README；构建产物与 CTest 日志写到 `$PROJECT_DATA_ROOT/embodied-navigation/build_cache/` 这类外部目录，不入 Git。

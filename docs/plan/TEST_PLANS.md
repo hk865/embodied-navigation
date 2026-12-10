@@ -17,7 +17,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 ```
 
-- **单测/回归失败名单相对起点不得新增**（`main @ 03189e4` 基线：`tests/unit` 1,340 条中 1,330 通过 / 7 跳过 / 3 条缺 `torch` 前置错误，`tests/regression` 60 通过 / 3 跳过；`feat/soft-confirmation-stop-gate @ 0914143` 拆分后：`tests/unit` **1,476 条**中 1,466 通过 / 7 跳过 / 3 条缺 `torch` 错误，`tests/regression` 60 通过 / 3 跳过）。
+- **单测/回归失败名单相对起点不得新增**（`main @ 03189e4` 沿用 `52289fd` 基线：`tests/unit` 1,340 条中 1,330 通过 / 7 跳过 / 3 条缺 `torch` 前置错误，`tests/regression` `60 条中 57 通过、3 跳过、0 失败`；`feat/soft-confirmation-stop-gate @ 0914143` 拆分：`tests/unit` **1,476 条**中 1,466 通过 / 7 跳过 / 3 条缺 `torch` 错误，`tests/regression` `60 条中 57 通过、3 跳过、0 失败`；`d36b173` 最新复跑另见未改动 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错 1 条）。
 - 严禁通过删除/放松旧断言、加 skip 或调大超时来换取通过。
 - CPU 测试通过、进程退出码 0 **不等于**仿真或实机物理到达验收。
 
