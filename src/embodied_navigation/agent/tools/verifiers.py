@@ -14,6 +14,7 @@ from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     measure_detection_foreground_surface,
 )
+from embodied_navigation.agent.tools.soft_confirmation import SoftConfirmationMixin
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_strict_match,
@@ -39,6 +40,14 @@ _COMPETING_LABEL_GROUPS: tuple[tuple[str, ...], ...] = COMPETING_LABEL_GROUPS
 _MIN_TARGET_SCORE: dict[str, float] = {"table": 0.45}
 _COORDINATE_DRIFT_REJECT_M = 1.0
 _OWNERSHIP_AMBIGUITY_MARGIN_M = 0.15
+_SOFT_HARD_REASONS = frozenset(
+    {
+        "target_reference_drifted_or_reassigned",
+        "conflicting_target_references",
+        "unknown_target_object_id",
+        "target_object_refuted",
+    }
+)
 
 # 需直接重新搜寻/重观测的硬拒因集合。
 _REACQUIRE_REASONS: frozenset[str] = frozenset(
@@ -91,7 +100,7 @@ def _safe_xyz_tuple(raw: Any) -> tuple[float, float, float] | None:
     return None
 
 
-class ObjectNavFinishVerifier:
+class ObjectNavFinishVerifier(SoftConfirmationMixin):
     """仅依赖传感器的 BeforeFinishHook，执行 3D 实例唯一绑定、分形态测距、统一质量门与严格有限状态退避。"""
 
     def __init__(
@@ -104,12 +113,15 @@ class ObjectNavFinishVerifier:
         min_forward_clearance_m: float = 0.40,
         stop_advances_subtask: bool = False,
         pre_stop_sensor_gate: bool = False,
+        stop_gate_mode: str = "strict",
         max_pre_stop_rejects: int = 2,
         enable_pixel_goal: bool = True,
         allow_obstacle_surface_bypass: bool = False,
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
         on_gate_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
+        if stop_gate_mode not in ("strict", "soft_confirm"):
+            raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")
         self.daemon = daemon
         self.target_category = str(target_category).strip()
         self.target_morphology = classify_target_morphology(self.target_category)
@@ -122,6 +134,7 @@ class ObjectNavFinishVerifier:
         self.min_forward_clearance_m = max(0.0, float(min_forward_clearance_m))
         self.stop_advances_subtask = bool(stop_advances_subtask)
         self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
+        self.stop_gate_mode = str(stop_gate_mode)
         self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.max_subtask_pre_stop_rejects = (
             max(self.max_pre_stop_rejects * 3, self.max_pre_stop_rejects)
@@ -155,6 +168,31 @@ class ObjectNavFinishVerifier:
         self.on_gate_attempt_cb = on_gate_attempt_cb
         self.first_stop_attempted = False
         self.first_stop_success = False
+        # 软确认挑战仅绑定子任务、目标实例和签发位置，不绑定视角、关键帧或地图修订。
+        self.subtask_id = "subtask"
+        self.goal_modality = "object"
+        self.subtask_index = 1
+        self.reference_image_path: str | None = None
+        self._soft_challenge: dict[str, Any] | None = None
+        self._soft_repeat_prompts = 0
+        self._soft_challenge_generation = 0
+
+    def set_soft_context(
+        self,
+        *,
+        subtask_id: str,
+        goal_modality: str,
+        subtask_index: int,
+        reference_image_path: str | Path | None = None,
+    ) -> None:
+        """注入当前子任务身份与公开参考图路径，用于软确认令牌和证据包。"""
+        self.subtask_id = str(subtask_id)
+        self.goal_modality = str(goal_modality or "object")
+        self.subtask_index = max(1, int(subtask_index))
+        self.reference_image_path = str(reference_image_path) if reference_image_path else None
+        self.set_verified_credential_object_id(None)
+        self._soft_challenge = None
+        self._soft_repeat_prompts = 0
 
     def set_verified_credential_object_id(
         self,
@@ -1691,7 +1729,23 @@ class ObjectNavFinishVerifier:
             self.on_attempt_cb(ok_res)
         return ok_res
 
+    @staticmethod
+    def _soft_hard_reasons() -> frozenset[str]:
+        """返回软模式仍必须硬拦截的四类协议错误。"""
+        return _SOFT_HARD_REASONS
+
+    @staticmethod
+    def _safe_xyz(raw: Any) -> tuple[float, float, float] | None:
+        """复用有限坐标解析，供软确认挑战计算空间位移。"""
+        return _safe_xyz_tuple(raw)
+
     def __call__(self, call: ToolCall) -> FinishCheckResult:
+        """按显式模式分派严格门或多观测二次确认软门禁。"""
+        if self.stop_gate_mode == "soft_confirm":
+            return self._soft_handler(call)
+        return self._strict_call(call)
+
+    def _strict_call(self, call: ToolCall) -> FinishCheckResult:
         claimed = call.arguments.get("target_label")
         default_claim_key = self._normalized_target_key()
         target_norm, conf_set, competing_labels = self._confusable_sets()

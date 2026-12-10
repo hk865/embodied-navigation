@@ -68,6 +68,8 @@ _DEFAULT_PARITY_PROFILE = DEFAULT_PARITY_PROFILES
 
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
+_STOP_GATE_MODES = ("strict", "soft_confirm")
+
 
 def normalize_benchmark_name(benchmark: str | None) -> str:
     """校验并归一化官方基准测试集标识符。"""
@@ -82,6 +84,13 @@ def normalize_benchmark_name(benchmark: str | None) -> str:
     if norm not in OFFICIAL_BENCHMARKS:
         raise ValueError(f"Unsupported benchmark {benchmark!r}; expected one of {OFFICIAL_BENCHMARKS}")
     return norm
+
+
+def normalize_stop_gate_mode(mode: str) -> str:
+    """校验停止门模式；缺省严格门用于兼容既有评测与实验臂。"""
+    if not isinstance(mode, str) or mode not in _STOP_GATE_MODES:
+        raise ValueError(f"Unsupported stop_gate_mode {mode!r}; expected one of {_STOP_GATE_MODES}")
+    return mode
 
 
 def _sanitize_token(value: str, fallback: str = "item") -> str:
@@ -2185,6 +2194,7 @@ def run_official_benchmark(
     stop_advances_subtask: bool = False,
     pre_stop_sensor_gate: bool = False,
     max_pre_stop_rejects: int = 2,
+    stop_gate_mode: str = "strict",
     reset_occupancy_per_subtask: bool = False,
     parity_profile: str | None = None,
     max_context_tokens: int = 1_000_000,
@@ -2217,6 +2227,8 @@ def run_official_benchmark(
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """按场景分组以多路并发运行官方 episodes，支持严格消融校验、防跨臂覆写与断点续跑。"""
+    # 在任何目录写入、场景解析或底层运行器构造前拒绝非法停止门模式。
+    stop_gate_mode = normalize_stop_gate_mode(stop_gate_mode)
     (
         episodes,
         bench,
@@ -2259,6 +2271,7 @@ def run_official_benchmark(
             stop_advances_subtask=stop_advances_subtask,
             pre_stop_sensor_gate=pre_stop_sensor_gate,
             max_pre_stop_rejects=max_pre_stop_rejects,
+            stop_gate_mode=stop_gate_mode,
             reset_occupancy_per_subtask=reset_occupancy_per_subtask,
             parity_profile=parity_profile,
             max_context_tokens=max_context_tokens,
@@ -2461,6 +2474,7 @@ def _prepare_official_benchmark_arm_locked(
     stop_advances_subtask: bool,
     pre_stop_sensor_gate: bool,
     max_pre_stop_rejects: int,
+    stop_gate_mode: str,
     reset_occupancy_per_subtask: bool,
     parity_profile: str | None,
     max_context_tokens: int,
@@ -2495,6 +2509,7 @@ def _prepare_official_benchmark_arm_locked(
     """在目录级排他锁保护下完成单臂签名认领、断点恢复与场景待跑分组。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
+    stop_gate_mode = normalize_stop_gate_mode(stop_gate_mode)
     eff_vision_timeout = float(vision_timeout_s)
     if not math.isfinite(eff_vision_timeout) or eff_vision_timeout <= 0.0:
         raise ValueError(f"vision_timeout_s must be finite and positive, got {vision_timeout_s!r}")
@@ -2505,6 +2520,7 @@ def _prepare_official_benchmark_arm_locked(
         "memory_backend": mem_backend,
         "ingest_views": ing_views,
         "surround_mode": resolved_surround_mode,
+        "stop_gate_mode": stop_gate_mode,
     }
     # 先写入临时文件并 fsync 再通过 os.link 原子认领实验臂身份锁，消除空文件竞态读取窗口
     claim_path = out_root / ".arm_claim.json"
@@ -2528,10 +2544,13 @@ def _prepare_official_benchmark_arm_locked(
                 raise ValueError(f"Corrupted arm claim in {out_root}: {claim_path}") from exc
             if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
                 raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
-            if dict(existing_claim["arm_signature"]) != arm_signature:
+            existing_signature = dict(existing_claim["arm_signature"])
+            # 旧实验臂签名没有该字段时按严格门解释，避免默认配置无法续跑。
+            existing_signature.setdefault("stop_gate_mode", "strict")
+            if existing_signature != arm_signature:
                 raise ValueError(
                     f"Refusing cross-arm overwrite in {out_root}: "
-                    f"existing={dict(existing_claim['arm_signature'])} current={arm_signature}"
+                    f"existing={existing_signature} current={arm_signature}"
                 )
     finally:
         tmp_claim_path.unlink(missing_ok=True)
@@ -2549,20 +2568,23 @@ def _prepare_official_benchmark_arm_locked(
                 raise ValueError(f"Invalid {check_name} structure in {out_root}; refusing overwrite")
             existing_arm = existing_doc.get("arm_signature")
             if isinstance(existing_arm, Mapping):
+                existing_signature = dict(existing_arm)
+                existing_signature.setdefault("stop_gate_mode", "strict")
                 if any(
-                    existing_arm.get(k) is not None and existing_arm.get(k) != v
+                    existing_signature.get(k) is not None and existing_signature.get(k) != v
                     for k, v in arm_signature.items()
                 ):
                     raise ValueError(
                         f"Refusing cross-arm overwrite in {out_root}: "
-                        f"existing={dict(existing_arm)} current={arm_signature}"
+                        f"existing={existing_signature} current={arm_signature}"
                     )
             elif check_name == "summary.json":
                 prev_fields = {
                     k: existing_doc.get(k)
-                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode")
+                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode", "stop_gate_mode")
                     if existing_doc.get(k) is not None
                 }
+                prev_fields.setdefault("stop_gate_mode", "strict")
                 if any(prev_fields.get(k) != arm_signature[k] for k in prev_fields):
                     raise ValueError(
                         f"Refusing cross-arm overwrite in {out_root}: "
@@ -2590,12 +2612,14 @@ def _prepare_official_benchmark_arm_locked(
         empty["memory_backend"] = mem_backend
         empty["ingest_views"] = ing_views
         empty["surround_mode"] = resolved_surround_mode
+        empty["stop_gate_mode"] = stop_gate_mode
         empty["academic_protocol"] = build_academic_protocol(
             [],
             run_configs=[{
                 "strict_ingest_parity": strict_ingest_parity,
                 "ingest_views": ing_views,
                 "surround_mode": resolved_surround_mode,
+                "stop_gate_mode": stop_gate_mode,
             }],
             executor_mode=EXECUTOR_MODE,
         )
@@ -2802,6 +2826,7 @@ def _prepare_official_benchmark_arm_locked(
             "stop_advances_subtask": stop_advances_subtask,
             "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
             "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
+            "stop_gate_mode": stop_gate_mode,
             "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
             "memory_backend": mem_backend,
             "ingest_views": ing_views,
@@ -2895,6 +2920,21 @@ def _prepare_official_benchmark_arm_locked(
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
             return False
+        rc = dict(rc)
+        if "stop_gate_mode" not in rc:
+            # 旧 strict 收据通过迁移字段并重算指纹参与比对，不改变历史文件。
+            legacy_fingerprint = rc.get("fingerprint_sha256")
+            rc.pop("fingerprint_sha256", None)
+            legacy_recomputed = hashlib.sha256(
+                json.dumps(rc, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            if legacy_fingerprint != legacy_recomputed:
+                return False
+            rc["stop_gate_mode"] = "strict"
+            migrated_fingerprint = hashlib.sha256(
+                json.dumps(rc, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            rc["fingerprint_sha256"] = migrated_fingerprint
         # 用规范 JSON 序列化对比，防止 Python 中 True == 1 放过配置类型篡改
         if json.dumps(dict(rc), sort_keys=True, separators=(",", ":")) != json.dumps(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")
@@ -3014,6 +3054,7 @@ def _prepare_official_benchmark_arm_locked(
         summary["stop_advances_subtask"] = stop_advances_subtask
         summary["pre_stop_sensor_gate"] = bool(pre_stop_sensor_gate)
         summary["max_pre_stop_rejects"] = max(0, int(max_pre_stop_rejects))
+        summary["stop_gate_mode"] = stop_gate_mode
         summary["reset_occupancy_per_subtask"] = reset_occupancy_per_subtask
         summary["arm_signature"] = arm_signature
         summary["memory_backend"] = mem_backend
@@ -3050,6 +3091,7 @@ def _prepare_official_benchmark_arm_locked(
             "stop_advances_subtask": stop_advances_subtask,
             "pre_stop_sensor_gate": bool(pre_stop_sensor_gate),
             "max_pre_stop_rejects": max(0, int(max_pre_stop_rejects)),
+            "stop_gate_mode": stop_gate_mode,
             "reset_occupancy_per_subtask": reset_occupancy_per_subtask,
             "vision_client": worker_vision,
             "vision_enhance_overlay": bool(vision_enhance_overlay),
@@ -3257,6 +3299,7 @@ def _run_official_benchmark_locked(
     stop_advances_subtask: bool,
     pre_stop_sensor_gate: bool,
     max_pre_stop_rejects: int,
+    stop_gate_mode: str,
     reset_occupancy_per_subtask: bool,
     parity_profile: str | None,
     max_context_tokens: int,
@@ -3309,6 +3352,7 @@ def _run_official_benchmark_locked(
         stop_advances_subtask=stop_advances_subtask,
         pre_stop_sensor_gate=pre_stop_sensor_gate,
         max_pre_stop_rejects=max_pre_stop_rejects,
+        stop_gate_mode=stop_gate_mode,
         reset_occupancy_per_subtask=reset_occupancy_per_subtask,
         parity_profile=parity_profile,
         max_context_tokens=max_context_tokens,
@@ -3419,4 +3463,5 @@ __all__ = [
     "sample_stratified_episodes",
     "select_episodes_from_manifest",
     "summarize_official_benchmark_records",
+    "normalize_stop_gate_mode",
 ]

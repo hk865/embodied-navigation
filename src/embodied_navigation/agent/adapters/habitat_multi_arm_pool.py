@@ -28,6 +28,7 @@ from embodied_navigation.agent.adapters.habitat_official_episodes import (
     _arm_directory_lock,
     _prepare_official_benchmark_arm_locked,
     _validate_and_normalize_official_arm_args,
+    normalize_stop_gate_mode,
 )
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
 from embodied_navigation.agent.runtime import StrictIngestParityError
@@ -58,6 +59,7 @@ class OfficialBenchmarkArmSpec:
     stop_advances_subtask: bool = False
     pre_stop_sensor_gate: bool = False
     max_pre_stop_rejects: int = 2
+    stop_gate_mode: str = "strict"
     reset_occupancy_per_subtask: bool = False
     parity_profile: str | None = None
     max_context_tokens: int = 1_000_000
@@ -127,6 +129,8 @@ def run_multi_arm_official_benchmark(
             raise ValueError(f"Duplicate arm_id in multi-arm pool: {aid!r}")
         seen_arm_ids.add(aid)
 
+        # 多臂入口与单臂入口共用同一合法值校验，默认严格门以保持历史行为。
+        stop_gate_mode = normalize_stop_gate_mode(spec.stop_gate_mode)
         norm = _validate_and_normalize_official_arm_args(
             episodes=spec.episodes,
             output_dir=spec.output_dir,
@@ -193,6 +197,7 @@ def run_multi_arm_official_benchmark(
                 stop_advances_subtask=spec.stop_advances_subtask,
                 pre_stop_sensor_gate=spec.pre_stop_sensor_gate,
                 max_pre_stop_rejects=spec.max_pre_stop_rejects,
+                stop_gate_mode=stop_gate_mode,
                 reset_occupancy_per_subtask=spec.reset_occupancy_per_subtask,
                 parity_profile=parity_profile,
                 max_context_tokens=spec.max_context_tokens,

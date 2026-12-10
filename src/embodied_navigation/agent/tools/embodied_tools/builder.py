@@ -310,6 +310,16 @@ def build_agent_tools(
                         "target_label": {"type": "string"},
                         "summary": {"type": "string"},
                         "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                        "confirm": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "完成前是否已核对运行时附送的当前 RGB、目标裁切和参考图。",
+                        },
+                        "confirmation_token": {
+                            "type": "string",
+                            "default": "",
+                            "description": "完成确认凭据；默认空字符串，按运行时门控要求原样回传。",
+                        },
                     },
                 },
             ),

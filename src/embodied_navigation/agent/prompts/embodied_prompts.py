@@ -360,6 +360,22 @@ AGENT_RUNTIME_SYSTEM_PROMPT = (
 )
 
 
+SOFT_CONFIRMATION_SYSTEM_PROMPT = (
+    "## [SOFT CONFIRMATION STOP GATE]\n"
+    "When `finish_task` returns `needs_confirmation=true` with "
+    "`next_action=REVIEW_EVIDENCE_THEN_CONFIRM`, "
+    "carefully inspect `observation_bundle`: current front RGB, enlarged target crop, reference "
+    "image (for image goals), real detection scores and competing classes, measured foreground "
+    "depth, geometry, and memory belief. If the object is wrong (for example a bedside table "
+    "instead of a table, or color/material mismatch) or too far, move closer or continue "
+    "exploring to correct the mistake. If the multi-source evidence confirms the exact target "
+    "and arrival, immediately call `finish_task(confirm=true, confirmation_token=<returned_token>)` "
+    "to dock; do not loop without confirming. Turning in place, moving at most 0.75 m, or "
+    "unrelated map updates preserve the token; switching subtasks, moving farther, or refuting "
+    "the target invalidates it.\n"
+)
+
+
 def precise_stop_guidance() -> str:
     """精停 profile 下系统提示与 finish_task 工具描述共用的同一段停靠口径。"""
     return (
@@ -383,9 +399,12 @@ def build_agent_system_prompt(
     approach_profile: str = "standard",
     eval_mode_label: str | None = None,
     stop_radius_m: float | None = None,
+    stop_gate_mode: str = "strict",
 ) -> str:
     """根据当前启用的相机/地图/PixelGoal 与基准停止契约动态构建系统提示词。"""
     extras: list[str] = []
+    if stop_gate_mode == "soft_confirm":
+        extras.append(SOFT_CONFIRMATION_SYSTEM_PROMPT)
     sm = str(surround_mode or "none").strip().lower()
     if sm == "separate4":
         extras.append(

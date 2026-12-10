@@ -14,10 +14,7 @@ from embodied_navigation.agent.adapters.habitat_multi_arm_pool import (
     OfficialBenchmarkArmSpec,
     run_multi_arm_official_benchmark,
 )
-from embodied_navigation.agent.adapters.habitat_official_episodes import (
-    load_official_episodes,
-    select_episodes_from_manifest,
-)
+from embodied_navigation.agent.adapters.habitat_official_episodes import load_official_episodes, normalize_stop_gate_mode, select_episodes_from_manifest
 from embodied_navigation.agent.runtime import (
     OpenCodeToolChatClient,
     build_default_deepseek_fallback,
@@ -53,6 +50,7 @@ _ALLOWED_PLAN_KEYS = frozenset(
         "stop_advances_subtask",
         "pre_stop_sensor_gate",
         "max_pre_stop_rejects",
+        "stop_gate_mode",
         "reset_occupancy_per_subtask",
         "parity_profile",
         "max_context_tokens",
@@ -230,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop_advances_subtask=_strict_bool(merged, "stop_advances_subtask", True, arm_id),
                 pre_stop_sensor_gate=_strict_bool(merged, "pre_stop_sensor_gate", False, arm_id),
                 max_pre_stop_rejects=int(merged.get("max_pre_stop_rejects", 2)),
+                stop_gate_mode=normalize_stop_gate_mode(merged.get("stop_gate_mode", "strict")),
                 reset_occupancy_per_subtask=_strict_bool(merged, "reset_occupancy_per_subtask", False, arm_id),
                 parity_profile=merged.get("parity_profile"),
                 max_context_tokens=int(merged.get("max_context_tokens", 1_000_000)),

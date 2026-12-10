@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import inspect
+from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -230,6 +231,43 @@ class EmbodiedAgentRuntime:
             is_error=post.is_error,
         )
 
+    def _finish_observation_images(self, metadata: Mapping[str, Any]) -> tuple[ImageAttachment, ...]:
+        """将完成拒绝凭据中的观测图转换为允许根内的本地附件。"""
+        bundle = metadata.get("observation_bundle")
+        if not isinstance(bundle, Mapping):
+            return ()
+        visual_evidence = bundle.get("visual_evidence")
+        evidence = visual_evidence if isinstance(visual_evidence, Mapping) else bundle
+        roots = getattr(self.context, "allowed_image_roots", None)
+        if roots is None:
+            return ()
+        try:
+            allowed_roots = tuple(Path(root).resolve() for root in roots)
+        except (OSError, TypeError, ValueError):
+            return ()
+        labels = (
+            ("front_rgb_path", "当前正面 RGB（完成确认）"),
+            ("target_crop_path", "目标局部高清裁切（完成确认）"),
+            ("reference_image_path", "目标参考图（完成确认）"),
+        )
+        images: list[ImageAttachment] = []
+        seen_paths: set[Path] = set()
+        for key, label in labels:
+            raw_path = evidence.get(key)
+            if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+                continue
+            try:
+                resolved = Path(raw_path).resolve()
+                if not resolved.is_file() or resolved in seen_paths:
+                    continue
+                if not any(resolved.is_relative_to(root) for root in allowed_roots):
+                    continue
+            except (OSError, TypeError, ValueError):
+                continue
+            seen_paths.add(resolved)
+            images.append(ImageAttachment(resolved, label))
+        return tuple(images)
+
     def _run_tool(self, call: ToolCall) -> tuple[ToolResult, FinishCheckResult | None]:
         if call.arguments.get("_parse_error"):
             res = ToolResult(
@@ -248,10 +286,12 @@ class EmbodiedAgentRuntime:
             ver = self.before_finish_hook(call)
             if not ver.allowed:
                 rej_payload = {"allowed": False, "reason": ver.reason, **ver.metadata}
+                observation_images = self._finish_observation_images(ver.metadata)
                 res = ToolResult(
                     call_id=call.call_id,
                     name=call.name,
                     payload=rej_payload,
+                    images=observation_images,
                     is_error=False,
                 )
                 return self._bind_after_hook(call, res), ver
