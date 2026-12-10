@@ -12,7 +12,7 @@ from embodied_navigation.agent.tools import verifiers
 class StopGateTestBase(unittest.TestCase):
     """提供停门校验器与关键帧记忆仓构造的测试基类。"""
 
-    def verifier(self, target='chair', *, enabled=True, limit=2):
+    def verifier(self, target='chair', *, enabled=True, limit=2, surface_measurer=verifiers.measure_detection_foreground_surface):
         det = SimpleNamespace(label=target, surface_distance_m=0.4, score=0.9,
                               candidate_scores={}, local_xyz=(0.4, 0.0, 0.0), abstain=False)
         claim = SimpleNamespace(allowed=True, reason='verified', distance_m=0.4, to_dict=lambda: {})
@@ -22,6 +22,7 @@ class StopGateTestBase(unittest.TestCase):
         callback = Mock()
         gate = verifiers.ObjectNavFinishVerifier(daemon=daemon, target_category=target,
                     stop_radius_m=1., max_surface_distance_m=0.6, stop_advances_subtask=True,
+                    surface_measurer=surface_measurer,
                     pre_stop_sensor_gate=enabled, max_pre_stop_rejects=limit, on_attempt_cb=callback)
         return gate, daemon, callback
 

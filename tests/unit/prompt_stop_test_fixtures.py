@@ -9,7 +9,7 @@ import numpy as np
 from embodied_navigation.perception.vision_tools import GroundedDetection
 
 
-class _DummySimForSubtaskSwitch:
+class DummySimForSubtaskSwitch:
     """用于测试 HabitatAgentRunner 跨子任务状态切换的轻量仿真替身。"""
 
     def __init__(self, *, depth_val: float = 0.55) -> None:
@@ -45,6 +45,9 @@ class _DummySimForSubtaskSwitch:
 
     def close(self) -> None:
         self.closed = True
+
+
+_DummySimForSubtaskSwitch = DummySimForSubtaskSwitch
 
 
 def _flatten_content(raw_content: object) -> str:

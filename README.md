@@ -12,6 +12,8 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 ### 1.1 统一底座与 2026-12-10 最新演进现状
 
+本地 `refactor/orthogonal-core-and-perf`（2026-12-11）的 Habitat 停门入口沿用 `ObjectNavFinishVerifier`。它通过 [停门管道](src/embodied_navigation/agent/tools/stop_pipeline/) 解析实例、冻结观测并选择策略。启用软确认的风险声明以同一实例和非空令牌兑现，回执分别保留签发与确认时的实测前景距离。同一子任务最多允许 `max_soft_confirm_attempts` 次需重试的声明（默认 5 次），耗尽时退出子任务。顺序基准关闭传感器门后跳过软确认；独立任务的严格成功核验保留既有距离约束。四维净空和因果实例核验可经采集器接入。[停门合规测试](tests/unit/test_pre_stop_gate_conformance.py) 覆盖回调、重试预算和无门实验配置。
+
 截至 `2026-12-10`，`main @ 03189e4` 已正式集成 Phase 1–5 全部 7 大主线模块与全套教程/架构/ADR 文档；其后在 `feat/soft-confirmation-stop-gate` 上完成了共享场景高并发、工具契约与传输加固、多观测软确认停门以及超大文件模块化拆分。必须严格区分**“源码与抽样实测已闭环”**与**“尚待独立复审 / 未见扩样 / Isaac 物理闭环”**：
 
 | 模块域 | 已验证能力与实测基线 | 尚待闭环 / 后续门槛 |

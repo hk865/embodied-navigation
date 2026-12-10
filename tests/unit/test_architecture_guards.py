@@ -105,7 +105,13 @@ class ArchitectureGuards(unittest.TestCase):
         size = len(indices)
         graph = coo_matrix(([1] * len(rows), (rows, columns)), shape=(size, size)).tocsr()
         _, labels = connected_components(graph, directed=True, connection="strong")
-        cycles = sum(count > 1 for count in Counter(labels).values())
-        self.assertLessEqual(cycles, 6, "生产模块之间的强连通分量数量增加")
+        component_sizes = Counter(labels)
+        cyclic_tool_modules = [
+            name for name, index in indices.items()
+            if name.startswith("embodied_navigation.agent.tools") and component_sizes[labels[index]] > 1
+        ]
+        self.assertEqual(cyclic_tool_modules, [], "具身工具层重新引入循环依赖")
+        cycles = sum(count > 1 for count in component_sizes.values())
+        self.assertLessEqual(cycles, 5, "生产模块之间的强连通分量数量增加")
         self.assertLessEqual(private_imports, 334, "跨文件私有导入数量增加")
-        self.assertLessEqual(private_patches, 86, "针对私有属性的补丁数量增加")
+        self.assertLessEqual(private_patches, 78, "针对私有属性的补丁数量增加")

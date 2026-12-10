@@ -8,6 +8,8 @@ import re
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from embodied_navigation.agent.tools.embodied_tools.navigation import resolve_target_reference
+from embodied_navigation.agent.tools.stop_pipeline.types import StopClaim, optional_score
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
     classify_target_morphology,
     confusable_sets_for_target,
@@ -221,6 +223,29 @@ _NEIGHBOR_SPATIAL_CLAUSE_RE = re.compile(
 )
 
 
+def resolve_finish_claimed_oid(
+    daemon: Any, target_label: str, args_map: Mapping[str, Any]
+) -> tuple[str | None, str | None]:
+    """用规范声明的引用核对已签发凭据，保持相同实例的不同别名等价。"""
+    claim = StopClaim.from_arguments(args_map)
+    if not claim.references:
+        return None, None
+    candidates = daemon.current_candidates(target_label)
+    resolved = set()
+    for key, raw in claim.references:
+        info = resolve_target_reference(
+            daemon,
+            object_id=raw if key != "target_id" else None,
+            target_id=raw if key == "target_id" else None,
+            candidates=candidates,
+            target_label=target_label,
+        )
+        resolved.add(str(info.get("resolved_object_id") or raw).strip())
+    if len(resolved) > 1:
+        return None, "conflicting_target_references"
+    return resolved.pop(), None
+
+
 def _confusables_for_target_with_base(target_category: str) -> frozenset[str]:
     """统一委托 retrieval.confusable_sets_for_target，同时覆盖 CONFUSABLE_FOR_TARGET 与 COMPETING_LABEL_GROUPS。"""
     _target_norm, conf_set, competing_labels = confusable_sets_for_target(target_category)
@@ -242,9 +267,7 @@ def _det_has_competing_candidate_score(det: Any, target_category: str) -> bool:
         cand_scores = det.get("candidate_scores")
     if not isinstance(cand_scores, Mapping) or not cand_scores:
         return False
-    det_score = float(
-        det.get("score", 0.0) if isinstance(det, Mapping) else (getattr(det, "score", 0.0) or 0.0)
-    )
+    det_score = optional_score(det.get("score") if isinstance(det, Mapping) else getattr(det, "score", None))
     for clbl, csc in cand_scores.items():
         if not _is_confusable_label_for_target(str(clbl), target_category):
             continue
@@ -252,7 +275,7 @@ def _det_has_competing_candidate_score(det: Any, target_category: str) -> bool:
             score_val = float(csc)
         except (TypeError, ValueError):
             continue
-        if score_val >= det_score - 0.08:
+        if det_score is None or score_val >= det_score - 0.08:
             return True
     return False
 
@@ -278,8 +301,8 @@ def _has_competing_confusor_detection(
             if _det_has_competing_candidate_score(det, target_category):
                 return True
             continue
-        sc = float(getattr(det, "score", 0.0) or 0.0)
-        if sc < max(0.35, float(best_target_score) - 0.10):
+        sc = optional_score(getattr(det, "score", None))
+        if sc is None or sc < max(0.35, float(best_target_score) - 0.10):
             continue
         if _is_confusable_label_for_target(lbl, target_category):
             return True
@@ -297,8 +320,8 @@ def _matching_target_detections(
     for det in detections or ():
         if bool(getattr(det, "abstain", False)):
             continue
-        score = float(getattr(det, "score", 0.0) or 0.0)
-        if score < float(min_score):
+        score = optional_score(getattr(det, "score", None))
+        if score is None or score < float(min_score):
             continue
         lbl = str(getattr(det, "label", "") or "").strip()
         if (
@@ -666,7 +689,7 @@ def _resolve_localized_reference_crop(
                     continue
                 if bool(getattr(rd, "abstain", False)):
                     continue
-                rsc = float(getattr(rd, "score", 0.0) or 0.0)
+                rsc = optional_score(getattr(rd, "score", None))
                 rbox = getattr(rd, "box_xyxy", None)
                 has_valid_box = (
                     isinstance(rbox, (list, tuple))
@@ -683,7 +706,7 @@ def _resolve_localized_reference_crop(
                         rm_arr = np.any(rm_arr, axis=-1)
                     has_valid_mask = bool(rm_arr.shape[:2] == (rh, rw) and bool(np.any(rm_arr)))
                 # 先统计全部有依据的同类候选实例（含仅有有效框而缺掩码的候选），避免因另一实例缺掩码而丢失歧义
-                if has_valid_mask or has_valid_box or rsc >= 0.25:
+                if has_valid_mask or has_valid_box or (rsc is not None and rsc >= 0.25):
                     plausible_count += 1
                 if has_valid_mask and rm_arr is not None:
                     valid_masks.append(rm_arr)
@@ -1020,9 +1043,9 @@ def _verify_instance_modality_match(
         det_lbl = str(getattr(det, "label", "") or "").strip()
         if det_lbl:
             auth_text_parts.append(det_lbl)
-        det_score = float(getattr(det, "score", 0.0) or 0.0)
+        det_score = optional_score(getattr(det, "score", None))
         cand_scores = getattr(det, "candidate_scores", None)
-        if isinstance(cand_scores, Mapping):
+        if det_score is not None and isinstance(cand_scores, Mapping):
             for clbl, csc in cand_scores.items():
                 try:
                     sc_f = float(csc)
@@ -1334,7 +1357,9 @@ def _evaluate_inspect_vision_receipt(
             or not label_morphology_match(live_lbl, item_lbl)
         ):
             continue
-        live_sc = float(getattr(det_obj, "score", 0.0) or 0.0)
+        live_sc = optional_score(getattr(det_obj, "score", None))
+        if live_sc is None:
+            continue
         raw_item_sc = item.get("score")
         item_sc = float(raw_item_sc) if isinstance(raw_item_sc, (int, float)) and not isinstance(raw_item_sc, bool) else live_sc
         # 严禁回执虚报高分替代真实低分检测：回执分数与实测分数显著冲突时直接拒签，且阈值严格按真实分数判定
@@ -1534,14 +1559,14 @@ def _detect_explicit_visual_contradiction_for_object(
             if not _det_targets_bound_object(probe, did):
                 continue
             lbl = str(item.get("label") or (getattr(det_obj, "label", "") if det_obj is not None else "")).strip()
-            sc = float(item.get("score", getattr(det_obj, "score", 0.0) if det_obj is not None else 0.0) or 0.0)
+            sc = optional_score(item.get("score", getattr(det_obj, "score", None)))
             if bool(item.get("abstain", False)) or (det_obj is not None and bool(getattr(det_obj, "abstain", False))):
                 return True
             if _det_has_competing_candidate_score(item, target_category) or (
                 det_obj is not None and _det_has_competing_candidate_score(det_obj, target_category)
             ):
                 return True
-            if lbl and _is_confusable_label_for_target(lbl, target_category) and sc >= 0.35:
+            if lbl and _is_confusable_label_for_target(lbl, target_category) and sc is not None and sc >= 0.35:
                 return True
             if (
                 str(goal_modality or "object").strip().lower() in ("image", "description")
@@ -1790,7 +1815,7 @@ def _evaluate_subtask_verification_tool(
             return None
         hit_det, verified_oid, det_id = max(
             consistent_hits,
-            key=lambda item: float(getattr(item[0], "score", 0.0) or 0.0),
+            key=lambda item: float(item[0].score),
         )
         # 复核全局记忆中是否存在更近或直接重合的非目标对象解释该像素三维点（防前景遮挡物落入容差误签给目标）
         memory = getattr(daemon, "memory", None)
@@ -1914,7 +1939,7 @@ def _evaluate_subtask_verification_tool(
                 return None
             matched_det = cand_det
         else:
-            for d in sorted(target_dets, key=lambda x: float(getattr(x, "score", 0.0) or 0.0), reverse=True):
+            for d in sorted(target_dets, key=lambda x: float(x.score), reverse=True):
                 d_oid = _resolve_unique_detection_object_id(
                     daemon, target_category, kf_id=cur_kf_id, det=d
                 )
@@ -1970,7 +1995,7 @@ def _evaluate_subtask_verification_tool(
         # 严格按本次检测的唯一归属签发 (det_id, object_id)，绝不按机器人位置补选近邻对象 A
         sorted_dets = sorted(
             target_dets,
-            key=lambda d: float(getattr(d, "score", 0.0) or 0.0),
+            key=lambda d: float(d.score),
             reverse=True,
         )
         for cand_det in sorted_dets:

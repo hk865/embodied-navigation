@@ -1,4 +1,4 @@
-"""Unit and end-to-end tests for Branch 8 full-stack 4D embodied loop integration."""
+"""四维具身闭环的单元测试与端到端集成测试。"""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ class TestFourDMemoryBridge(unittest.TestCase):
         tracker.step_observations([obs_a, obs_b], pose_revision=0, step_time_ns=1_000_000_000)
         bridge.sync_from_tracker(tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0)
 
-        # Occluded rays stop short -> not_visible
+        # 遮挡光线提前终止时应判定目标不可见。
         occ_origins = np.array([[0.0, 0.0, 0.0]] * 4, dtype=np.float64)
         occ_hits = np.array([[1.5, dy, 0.0] for dy in (-0.2, -0.05, 0.05, 0.2)], dtype=np.float64)
         tracker.step_observations(
@@ -79,7 +79,7 @@ class TestFourDMemoryBridge(unittest.TestCase):
         self.assertEqual(res_nv["marked_stale"], 0)
         self.assertEqual(res_nv["emitted_deltas"], ())
 
-        # Crossing occlusion -> pending_ambiguity (must NOT emit target_stale!)
+        # 穿越遮挡时保留待判歧义，禁止发布目标过期事件。
         obs_cross = FourDObservationInput(
             observation_id="obs_cross",
             observation_time_ns=2_000_000_000,
@@ -122,7 +122,7 @@ class TestFourDMemoryBridge(unittest.TestCase):
         tracker.step_observations([obs0], static_anchors=[anchor0], pose_revision=0, step_time_ns=1_000_000_000)
         bridge.sync_from_tracker(tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0)
 
-        # Loop shift +0.28 m at pose_revision=1
+        # 在位姿修订 1 注入 0.28 米回环偏移。
         T_loop = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
         tracker.ledger.publish_submap_pose("sm0", 1, T_loop, published_ns=2_000_000_000)
         obs1 = FourDObservationInput(
@@ -219,7 +219,7 @@ class TestFourDMemoryBridge(unittest.TestCase):
         tracker.step_observations([obs0], pose_revision=0, step_time_ns=1_000_000_000)
         bridge.sync_from_tracker(tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0)
 
-        # At rev=1 (+0.28 m loop shift), chair ALSO physically moves +0.60 m in Y inside submap
+        # 位姿修订 1 将回环平移 0.28 米，同时椅子在子图内沿正 Y 方向实际移动 0.60 米。
         T_loop = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
         tracker.ledger.publish_submap_pose("sm0", 1, T_loop, published_ns=2_000_000_000)
         obs1 = FourDObservationInput(
@@ -249,10 +249,10 @@ class TestFourDMemoryBridge(unittest.TestCase):
         stale_deltas = [d for d in res_mv["emitted_deltas"] if d.delta_kind == "target_stale"]
         self.assertEqual(len(stale_deltas), 1)
         self.assertEqual(stale_deltas[0].reason, "moved_from_old_pose")
-        # Old pose MUST be loop-reprojected (2.28, 0.0, 0.0), NOT un-reprojected (2.0, 0.0, 0.0)!
+        # 旧位姿须经回环重投影到 (2.28, 0.0, 0.0)。
         self.assertAlmostEqual(stale_deltas[0].world_xyz[0], 2.28, places=4)
 
-        # Out-of-order retrospective sync at earlier timestamp must NOT emit backward false stale deltas
+        # 更早时间戳的乱序回溯同步不得发布逆时序的目标过期事件。
         res_retro = bridge.sync_from_tracker(
             tracker, retriever=retriever, as_of_ns=1_000_000_000, pose_revision=0
         )
@@ -269,7 +269,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         T_wb_0 = pose_from_xyz_yaw([1.0, 0.5, 0.0], 0.3)
         T_wg_0 = pose_from_xyz_yaw([4.0, 0.5, 0.0], 0.3)
 
-        # Apply rigid loop transform to both robot and submap-anchored goal
+        # 对机器人与锚定子图的目标同时应用刚性回环变换。
         T_loop = pose_from_xyz_yaw([0.28, -0.05, 0.0], 0.08)
         T_wb_1 = T_loop @ T_wb_0
         T_wg_1 = T_loop @ T_wg_0
@@ -291,7 +291,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         T0 = pose_from_xyz_yaw([0.0, 0.0, 0.0], 0.0)
         Tg = pose_from_xyz_yaw([4.0, 0.0, 0.0], 0.0)
 
-        # Safe alternate exists -> preempt
+        # 有安全备选航点时执行抢占。
         dec_preempt = gate.evaluate(
             T_w_b_prev=T0,
             T_w_g_prev=Tg,
@@ -308,7 +308,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         self.assertEqual(dec_preempt.selected_candidate_id, "safe_cand")
         self.assertTrue(dec_preempt.recoverable)
 
-        # No safe alternate -> recoverable cancel (never terminal stop)
+        # 没有安全备选时取消航点，允许恢复。
         dec_cancel = gate.evaluate(
             T_w_b_prev=T0,
             T_w_g_prev=Tg,
@@ -371,7 +371,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
             ).reason,
             "target_outside_body_fov",
         )
-        # Swapped target rejection
+        # 调包后的目标必须拒绝。
         swapped_inst = {
             "instance_id": "inst_2",
             "label": "chair",
@@ -413,7 +413,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
             "last_existence_evidence": "present_measured",
             "world_center_xyz": (1.3, 0.0, 0.0),
         }
-        # Empty target spec must be rejected rather than selecting an arbitrary instance
+        # 目标描述为空时拒绝，避免选择任意实例。
         res_empty = validate_stop_with_4d_memory(
             instances=[chair_valid],
             T_world_body=T_wb,
@@ -425,7 +425,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         self.assertFalse(res_empty.allowed)
         self.assertEqual(res_empty.reason, "missing_stop_target_spec")
 
-        # Multi-instance same-label must skip stale/behind instances and pass on valid chair_front
+        # 同类多实例中只接受有效的前方椅子，排除过期与后方实例。
         res_multi = validate_stop_with_4d_memory(
             instances=[chair_empty, chair_behind, chair_valid],
             T_world_body=T_wb,
@@ -437,7 +437,7 @@ class TestLoopClearanceGateAndPreStopValidator(unittest.TestCase):
         self.assertTrue(res_multi.allowed)
         self.assertEqual(res_multi.instance_id, "chair_front")
 
-        # Claimed goal at chair_empty must NOT pass via distant chair_valid
+        # 声明目标位于空椅处时，远处的有效椅子不能使其通过。
         res_claimed_old = validate_stop_with_4d_memory(
             instances=[chair_empty, chair_valid],
             T_world_body=T_wb,
@@ -529,7 +529,7 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
             run_dir = Path(tmp) / "direct_ctor"
             mb = run_dir / "interactive"
             mb.mkdir(parents=True, exist_ok=True)
-            # Direct public constructor with only run_dir must NOT raise TypeError!
+            # 仅向公开构造器传入运行目录也应成功。
             loop = FourDEmbodiedLoop(run_dir)
             try:
                 loop.dispatch_goal([4.0, 0.0, 0.0], target_label="chair", submap_id="submap:0")
@@ -544,7 +544,7 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                 )
                 self.assertEqual(r0.pose_revision, 0)
 
-                # Future submap pose (published_ns=3s > step_time_s=2s) MUST NOT leak!
+                # 当前时刻为 2 秒，尚不可见 3 秒后才发布的子图位姿。
                 T_future = pose_from_xyz_yaw([1.5, 0.0, 0.0], 0.0)
                 r_future = loop.step(
                     FourDLoopStepInput(
@@ -559,8 +559,8 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                 self.assertAlmostEqual(r_future.active_goal_xyz_m[0], 4.0, places=5)
                 self.assertTrue(np.allclose(loop._submap_poses["submap:0"], np.eye(4)))
 
-                # Once step_time_s reaches published_ns=3s WITHOUT re-passing submap_poses,
-                # the buffered revision in ledger must auto-activate!
+                # 当步骤时刻到达发布时刻，且未重新传入子图位姿时，
+                # 账本里缓存的修订应自动生效。
                 r_matured = loop.step(
                     FourDLoopStepInput(
                         step_time_s=3.0,
@@ -607,7 +607,7 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                         T_world_submap=np.eye(4),
                     )
                 )
-                # Walk +0.30 m (> 0.25 m!) in 0.5 s WITHOUT pre_loop_T_world_body during a +0.28 m loop shift
+                # 回环偏移 0.28 米时，机器人在 0.5 秒内步行 0.30 米，且没有提供回环前位姿。
                 T_sub_1 = pose_from_xyz_yaw([0.28, 0.0, 0.0], 0.0)
                 rep_walk = loop.step(
                     FourDLoopStepInput(
@@ -623,8 +623,8 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                 self.assertEqual(rep_walk.loop_gate_decision.decision, "continue")
                 self.assertEqual(rep_walk.action_taken, "continue")
 
-                # Loop clearance crisis picks alt_blocked, which is simultaneously blocked by
-                # a dynamic pedestrian in the SAME frame -> arbiter must catch & cancel!
+                # 净空告急时选中的备选航点同时被本帧行人占据，
+                # 仲裁器必须识别并取消航点。
                 loop.set_candidates(
                     [{"id": "alt_blocked", "goal_xyz_m": [2.0, -2.0, 0.0], "clearance_m": 0.9}]
                 )
@@ -652,7 +652,7 @@ class TestFourDEmbodiedLoopEndToEnd(unittest.TestCase):
                 self.assertEqual(rep_blocked_alt.action_taken, "cancel")
                 self.assertIsNone(rep_blocked_alt.active_seq)
 
-                # Dispatch new waypoint, complete it, and verify obs_mb reconciliation clears _active_seq
+                # 派发并完成新航点后，观测回执核对应清除活跃序列。
                 _tick_tracker(tr, 10.9, [0.58, 0.0, 0.0])
                 loop.dispatch_goal([1.5, 0.0, 0.0], target_label="chair", is_resume=True)
                 _tick_tracker(tr, 11.0, [0.58, 0.0, 0.0])

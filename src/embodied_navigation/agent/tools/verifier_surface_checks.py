@@ -8,12 +8,12 @@ from typing import Any
 
 import numpy as np
 
-from embodied_navigation.agent.runtime import ToolCall
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
-    measure_detection_foreground_surface,
+    measure_detection_foreground_surface as measure_detection_foreground_surface,
 )
+from embodied_navigation.agent.tools.stop_pipeline.types import StopClaim, optional_score
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
     compute_stop_distances,
@@ -230,7 +230,7 @@ class ReadOnlySurfaceCheckMixin:
                 return False, active_reason, active_hint, meta_out
         if cred_det_id is not None:
             # 只要凭据携带 detection_id，即使 current_detections 为空且 vision_has_seg=False 也严禁跳过存在性与归属检查。
-            all_dets = list(getattr(self.daemon, "current_detections", ()) or ())
+            all_dets = list(getattr(self.vision_provider, "current_detections", ()) or ())
             det_match = next(
                 (
                     d
@@ -262,7 +262,7 @@ class ReadOnlySurfaceCheckMixin:
                 rej_hit = next(
                     (
                         cname
-                        for d, cname in inst_rejected
+                        for d, cname, _ in inst_rejected
                         if str(getattr(d, "det_id", "") or "").strip() == cred_det_id
                     ),
                     None,
@@ -417,14 +417,10 @@ class ReadOnlySurfaceCheckMixin:
 
     def _resolve_explicit_instance_reference(
         self,
-        call: ToolCall,
+        claim: StopClaim,
     ) -> dict[str, Any]:
         """统一解析 finish_task 的 object_id / target_object_id / target_id，严格拦截未知、冲突或漂移引用。"""
-        provided: list[tuple[str, str]] = []
-        for key in ("object_id", "target_object_id", "target_id"):
-            val = call.arguments.get(key)
-            if isinstance(val, str) and val.strip():
-                provided.append((key, val.strip()))
+        provided = claim.references
         if not provided:
             return {"explicit": False, "ok": True, "resolved_object_id": None, "receipt": {}}
 
@@ -585,7 +581,7 @@ class ReadOnlySurfaceCheckMixin:
         target_score: float | None = None,
     ) -> tuple[Any, str] | None:
         """在世界系检查当前帧混淆错物是否与目标朝向足印/边界重叠，并兼顾相对置信度防弱噪声误杀。"""
-        if not (getattr(self.daemon, "vision_has_seg", False) and getattr(self.daemon, "current_detections", None)):
+        if not (getattr(self.vision_provider, "vision_has_seg", False) and getattr(self.vision_provider, "current_detections", None)):
             return None
         target_norm, conf_set, competing_labels = self._confusable_sets()
         if not conf_set and not competing_labels:
@@ -609,9 +605,9 @@ class ReadOnlySurfaceCheckMixin:
         )
         rob_xyz = _safe_xyz_tuple(robot_mem)
 
-        for det in self.daemon.current_detections:
-            det_score = float(getattr(det, "score", 0.0))
-            if det_score < min_conf_score:
+        for det in self.vision_provider.current_detections:
+            det_score = optional_score(getattr(det, "score", None))
+            if det_score is None or det_score < min_conf_score:
                 continue
             det_lbl = str(getattr(det, "label", "")).strip().lower()
             if not self._is_confusable_label(
@@ -656,10 +652,10 @@ class ReadOnlySurfaceCheckMixin:
         robot_mem: Any,
         yaw_rad: float,
         max_surface_filter_m: float | None,
-    ) -> tuple[list[Any], list[tuple[Any, str]]]:
+    ) -> tuple[list[Any], list[tuple[Any, str, float | None]]]:
         """统一质量门：按实例绑定筛选候选检测，对全部匹配候选执行混淆、abstain、竞争分与空间重叠检查。"""
         target_norm, conf_set, competing_labels = self._confusable_sets()
-        all_dets = list(getattr(self.daemon, "current_detections", ()) or ())
+        all_dets = list(getattr(self.vision_provider, "current_detections", ()) or ())
         if not all_dets:
             return [], []
 
@@ -691,20 +687,22 @@ class ReadOnlySurfaceCheckMixin:
             return [], []
 
         clean_matches: list[Any] = []
-        rejected_reasons: list[tuple[Any, str]] = []
-        has_seg = bool(getattr(self.daemon, "vision_has_seg", False))
+        rejected_reasons: list[tuple[Any, str, float | None]] = []
+        has_seg = bool(getattr(self.vision_provider, "vision_has_seg", False))
         for cand in matched_dets:
-            conf_winner: tuple[str, float] | None = None
+            cand_score = optional_score(getattr(cand, "score", None))
+            conf_winner: tuple[str, float | None] | None = None
             cand_lbl_norm = str(getattr(cand, "label", "")).strip().lower()
             if is_confusable(cand_lbl_norm):
-                conf_winner = (cand_lbl_norm, float(getattr(cand, "score", 0.0)))
+                conf_winner = (cand_lbl_norm, cand_score)
             cand_scores = getattr(cand, "candidate_scores", None) or {}
             if conf_winner is None and cand_scores:
                 for clbl, csc in cand_scores.items():
                     cl_norm = str(clbl).strip().lower()
-                    if is_confusable(cl_norm) and float(csc) >= float(getattr(cand, "score", 0.0)) - 0.08:
-                        if conf_winner is None or float(csc) > conf_winner[1]:
-                            conf_winner = (cl_norm, float(csc))
+                    score = optional_score(csc)
+                    if score is not None and is_confusable(cl_norm) and (cand_score is None or score >= cand_score - 0.08):
+                        if conf_winner is None or score > conf_winner[1]:
+                            conf_winner = (cl_norm, score)
             if conf_winner is None and has_seg and (conf_set or competing_labels):
                 cand_xyz = _safe_xyz_tuple(getattr(cand, "local_xyz", None))
                 for other in all_dets:
@@ -712,18 +710,19 @@ class ReadOnlySurfaceCheckMixin:
                     if not is_confusable(ol_norm):
                         continue
                     other_xyz = _safe_xyz_tuple(getattr(other, "local_xyz", None))
-                    if cand_xyz is None or other_xyz is None:
+                    other_score = optional_score(getattr(other, "score", None))
+                    if cand_xyz is None or other_xyz is None or other_score is None:
                         continue
                     if (
                         math.hypot(other_xyz[0] - cand_xyz[0], other_xyz[1] - cand_xyz[1]) <= 0.65
                         and abs(other_xyz[2] - cand_xyz[2]) <= 0.85
-                        and float(getattr(other, "score", 0.0)) >= float(getattr(cand, "score", 0.0)) - 0.05
+                        and (cand_score is None or other_score >= cand_score - 0.05)
                     ):
-                        conf_winner = (ol_norm, float(getattr(other, "score", 0.0)))
+                        conf_winner = (ol_norm, other_score)
                         break
             if bool(getattr(cand, "abstain", False)) or conf_winner is not None:
-                cname = conf_winner[0] if conf_winner is not None else "ambiguous_confusor"
-                rejected_reasons.append((cand, cname))
+                label, score = conf_winner or ("ambiguous_confusor", None)
+                rejected_reasons.append((cand, label, score))
             else:
                 clean_matches.append(cand)
         return clean_matches, rejected_reasons
@@ -929,7 +928,7 @@ class ReadOnlySurfaceCheckMixin:
                     "floor_footprint_accepted": False,
                 }
 
-        measured_surface_m, live_bearing_deg = measure_detection_foreground_surface(
+        measured_surface_m, live_bearing_deg = self.surface_measurer(
             depth_m,
             surface_det,
             K=meas_K,
@@ -1179,10 +1178,3 @@ class ReadOnlySurfaceCheckMixin:
         if reason == "target_surface_too_far":
             return "MOVE_TO_STANDOFF"
         return "REACQUIRE_TARGET" if budget_exhausted else "MOVE_TO_STANDOFF"
-
-
-def measure_detection_foreground_surface(*args: Any, **kwargs: Any) -> Any:
-    """惰性转发到 verifiers 模块的符号，保证外部 mock.patch 对该属性的替换仍然生效。"""
-    from embodied_navigation.agent.tools import verifiers as _verifiers_mod
-
-    return _verifiers_mod.measure_detection_foreground_surface(*args, **kwargs)

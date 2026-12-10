@@ -60,9 +60,12 @@ from embodied_navigation.agent.tools import (
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.embodied_tools.navigation import (
     enrich_candidates_for_tool,
-    resolve_target_reference,
 )
 from embodied_navigation.agent.tools.observation_views import ObservationFrameStore
+from embodied_navigation.agent.tools.stop_pipeline.policies import (
+    BoundedAttemptBudget, BypassPolicy, SoftConfirmPolicy, select_policy,
+)
+from embodied_navigation.agent.tools.stop_pipeline.types import EvidenceCollector, Predicate
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
     classify_target_morphology,
@@ -91,6 +94,7 @@ from .runner_belief_sync import (
     invalidate_subtask_confirmed_beliefs,
 )
 from .runner_credentials import (
+    resolve_finish_claimed_oid,
     _MOTION_VERIFICATION_TOOLS,
     _FAILED_TOOL_STATUSES,
     _OWNERSHIP_AMBIGUITY_MARGIN_M,
@@ -193,6 +197,9 @@ class HabitatAgentRunner:
         turn_angle_deg: float = 30.0,
         gpu_device_id: int = 0,
         seed: int = 42,
+        evidence_collectors: Sequence[EvidenceCollector] = (),
+        evidence_predicates: Sequence[Predicate] = (),
+        max_soft_confirm_attempts: int = 5,
     ) -> None:
         if stop_gate_mode not in ("strict", "soft_confirm"):
             raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")
@@ -206,6 +213,9 @@ class HabitatAgentRunner:
         self.stop_advances_subtask = bool(stop_advances_subtask)
         self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
         self.stop_gate_mode = str(stop_gate_mode)
+        self.evidence_collectors = tuple(evidence_collectors)
+        self.evidence_predicates = tuple(evidence_predicates)
+        self.max_soft_confirm_attempts = max_soft_confirm_attempts
         self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.reset_occupancy_per_subtask = bool(reset_occupancy_per_subtask)
         self.vision_client = vision_client
@@ -317,6 +327,9 @@ class HabitatAgentRunner:
                 f"stop_gate_mode must be strict or soft_confirm, got {episode_stop_gate_mode!r}"
             )
 
+        episode_policy = select_policy(self.pre_stop_sensor_gate, episode_stop_gate_mode)
+        soft_confirmation_enabled = isinstance(episode_policy, SoftConfirmPolicy)
+        direct_bypass = isinstance(episode_policy, BypassPolicy) and episode_stop_gate_mode == "soft_confirm"
         t_ep = time.perf_counter()
         owns_sim = shared_scene_host is None
         sid = str(session_id or f"sess_{self.seed}_{int(time.time() * 1000) % 100000}").strip()
@@ -699,7 +712,8 @@ class HabitatAgentRunner:
                 )
                 subtask_ref_embedding: Sequence[float] | None = None
                 if (
-                    subtask_goal_modality == "image"
+                    not direct_bypass
+                    and subtask_goal_modality == "image"
                     and subtask_ref_path is not None
                     and getattr(daemon, "vision_client", None) is not None
                     and callable(getattr(daemon.vision_client, "embed_image", None))
@@ -726,7 +740,8 @@ class HabitatAgentRunner:
                                 subtask_ref_embedding = None
                 subtask_desc_embedding: Sequence[float] | None = None
                 if (
-                    subtask_goal_modality == "description"
+                    not direct_bypass
+                    and subtask_goal_modality == "description"
                     and target_description
                     and getattr(daemon, "vision_client", None) is not None
                     and callable(getattr(daemon.vision_client, "embed_text", None))
@@ -739,7 +754,7 @@ class HabitatAgentRunner:
                 has_carried_memory_state = bool(
                     confirmed_demoted > 0 or len(daemon.memory.graph.objects) > 0
                 )
-                fresh_verification_required = bool(
+                fresh_verification_required = not direct_bypass and bool(
                     subtask_goal_modality in ("image", "description")
                     or (
                         sub_idx > 1
@@ -790,7 +805,7 @@ class HabitatAgentRunner:
                             approach_profile=self.approach_profile,
                             eval_mode_label=eval_mode_label,
                             stop_radius_m=float(subtask.stop_radius_m),
-                            stop_gate_mode=episode_stop_gate_mode,
+                            stop_gate_mode="bypass" if direct_bypass else episode_stop_gate_mode,
                         ),
                         initial_task_prompt=build_subtask_prompt(
                             subtask_index=sub_idx,
@@ -853,8 +868,11 @@ class HabitatAgentRunner:
                     max_pre_stop_rejects=self.max_pre_stop_rejects,
                     enable_pixel_goal=self.enable_pixel_goal,
                     on_attempt_cb=_on_stop_attempt,
+                    evidence_collectors=self.evidence_collectors,
+                    evidence_predicates=self.evidence_predicates,
+                    max_soft_confirm_attempts=self.max_soft_confirm_attempts,
                 )
-                if episode_stop_gate_mode == "soft_confirm":
+                if soft_confirmation_enabled:
                     verifier.set_soft_context(
                         subtask_id=subtask.subtask_id,
                         goal_modality=subtask_goal_modality,
@@ -885,14 +903,13 @@ class HabitatAgentRunner:
                     "consecutive_fresh_rejects": 0,
                 }
                 raw_subtask_cap = int(getattr(verifier, "max_subtask_pre_stop_rejects", 0) or 0)
-                max_subtask_reject_budget = (
+                subtask_reject_budget = BoundedAttemptBudget(
                     raw_subtask_cap
                     if raw_subtask_cap > 0
                     else max(6, int(self.max_pre_stop_rejects) * 3)
                 )
                 stop_gate_state: dict[str, Any] = {
                     "consecutive_claim_exhausted": 0,
-                    "subtask_total_rejects": 0,
                     "subtask_budget_exhausted": False,
                     "last_exhausted_sig": None,
                     "last_claim_key": None,
@@ -968,7 +985,7 @@ class HabitatAgentRunner:
 
                 def _refresh_finish_latch(*, advance_turn: bool = False) -> None:
                     """向只读 verifier 同步完整凭据（含签发修订）并判定 finish_latch；凭据过期立即解除武装释放复核额度。"""
-                    if episode_stop_gate_mode == "soft_confirm":
+                    if soft_confirmation_enabled or direct_bypass:
                         return
                     cur_kf = daemon.current_kf_id
                     cur_map_rev = int(getattr(daemon.memory, "map_revision", 0) or 0)
@@ -1144,8 +1161,6 @@ class HabitatAgentRunner:
 
                 def _consume_stop_gate_exhaustion(res_chk: FinishCheckResult) -> None:
                     """全入口统一记一次整题拒停计数，并独立消费单声明连续耗尽与整题总上限（绝不因换声明绕过整题上限）。"""
-                    if episode_stop_gate_mode == "soft_confirm":
-                        return
                     cur_sig = (daemon.current_kf_id, int(active_state["primitives_used"]))
                     if (
                         stop_gate_state["last_exhausted_sig"] is not None
@@ -1162,9 +1177,7 @@ class HabitatAgentRunner:
                         return
 
                     # 所有实际处理的 finish_task 拒绝（含缺凭据前置拦截、冲突引用与 verifier 拒绝）共用整题总计数
-                    stop_gate_state["subtask_total_rejects"] = (
-                        int(stop_gate_state["subtask_total_rejects"]) + 1
-                    )
+                    exhausted = subtask_reject_budget.consume()
                     meta = res_chk.metadata if isinstance(res_chk.metadata, Mapping) else {}
                     claim_key = str(
                         meta.get("claim_key")
@@ -1172,20 +1185,10 @@ class HabitatAgentRunner:
                         or res_chk.reason
                         or ""
                     ).strip()
-                    subtask_exhausted = bool(
-                        meta.get("subtask_budget_exhausted")
-                        or (
-                            max_subtask_reject_budget > 0
-                            and int(stop_gate_state["subtask_total_rejects"]) >= max_subtask_reject_budget
-                        )
-                    )
+                    subtask_exhausted = exhausted or bool(meta.get("subtask_budget_exhausted"))
                     if isinstance(res_chk.metadata, dict):
-                        res_chk.metadata["subtask_total_reject_count"] = int(
-                            stop_gate_state["subtask_total_rejects"]
-                        )
-                        res_chk.metadata["max_subtask_pre_stop_rejects"] = int(
-                            max_subtask_reject_budget
-                        )
+                        res_chk.metadata["subtask_total_reject_count"] = subtask_reject_budget.attempts
+                        res_chk.metadata["max_subtask_pre_stop_rejects"] = subtask_reject_budget.limit
                         if subtask_exhausted:
                             res_chk.metadata["subtask_budget_exhausted"] = True
                             res_chk.metadata["budget_exhausted"] = True
@@ -1241,37 +1244,7 @@ class HabitatAgentRunner:
                     if int(stop_gate_state["consecutive_claim_exhausted"]) >= 2:
                         active_state["stop_gate_replan_exhausted"] = True
 
-                def _resolve_finish_claimed_oid(args_map: Mapping[str, Any]) -> tuple[str | None, str | None]:
-                    """统一解析 finish_task 的 object_id / target_object_id / target_id 三参数并校验冲突。"""
-                    raw_oid = str(args_map.get("object_id") or "").strip()
-                    raw_toid = str(args_map.get("target_object_id") or "").strip()
-                    raw_tid = str(args_map.get("target_id") or "").strip()
-                    resolved_set: list[str] = []
-                    cands_now = daemon.current_candidates(subtask.target_category)
-                    for raw_ref, as_target_id in (
-                        (raw_oid, False),
-                        (raw_toid, False),
-                        (raw_tid, True),
-                    ):
-                        if not raw_ref:
-                            continue
-                        ref_info = resolve_target_reference(
-                            daemon,
-                            object_id=(None if as_target_id else raw_ref),
-                            target_id=(raw_ref if as_target_id else None),
-                            candidates=cands_now,
-                            target_label=subtask.target_category,
-                        )
-                        cand_oid = str(ref_info.get("resolved_object_id") or "").strip() or raw_ref
-                        if cand_oid not in resolved_set:
-                            resolved_set.append(cand_oid)
-                    if len(resolved_set) > 1:
-                        return None, "conflicting_target_references"
-                    return (resolved_set[0] if resolved_set else None), None
-
-                def _subtask_before_finish_hook(call: Any) -> FinishCheckResult:
-                    if episode_stop_gate_mode == "soft_confirm":
-                        return verifier(call)
+                def _finish_with_credentials(call: Any) -> FinishCheckResult:
                     # 若整题停门预算已耗尽，立即短路拦截，避免同轮批调用或交替切换声明继续消耗 STOP 尝试
                     if bool(active_state["stop_gate_replan_exhausted"]) or bool(
                         stop_gate_state["subtask_budget_exhausted"]
@@ -1293,7 +1266,7 @@ class HabitatAgentRunner:
                         )
 
                     args_map = call.arguments if isinstance(getattr(call, "arguments", None), Mapping) else {}
-                    claimed_oid, claim_err = _resolve_finish_claimed_oid(args_map)
+                    claimed_oid, claim_err = resolve_finish_claimed_oid(daemon, subtask.target_category, args_map)
                     if claim_err is not None:
                         # 冲突引用是一次独立的实际处理声明，必须打断前一个缺凭据声明的连续序列，同时照常计入整题总上限
                         subtask_credential["active_fresh_claim_key"] = None
@@ -1457,6 +1430,18 @@ class HabitatAgentRunner:
                     _consume_stop_gate_exhaustion(res_ver)
                     return res_ver
 
+                def _subtask_before_finish_hook(call: Any) -> FinishCheckResult:
+                    if not self.pre_stop_sensor_gate:
+                        # 严格模式沿用已签发的跨题凭据协议，软确认关闭后直接进入旁路。
+                        return verifier(call) if direct_bypass else _finish_with_credentials(call)
+                    if soft_confirmation_enabled:
+                        result = verifier(call)
+                        if result.metadata.get("soft_confirm_exhausted") and not active_state["stop_gate_replan_exhausted"]:
+                            active_state["stop_gate_exhausted_events"] += 1
+                            active_state["stop_gate_replan_exhausted"] = True
+                        return result
+                    return _finish_with_credentials(call)
+
                 runtime = EmbodiedAgentRuntime(
                     chat_client=self.chat_client,
                     context=shared_context,
@@ -1516,7 +1501,9 @@ class HabitatAgentRunner:
                                 daemon.latest_disambiguated_object_id = None
                                 daemon.latest_disambiguated_det_id = None
                             tool_res = fn(call_arg)
-                            if episode_stop_gate_mode == "soft_confirm":
+                            if direct_bypass:
+                                return tool_res
+                            if soft_confirmation_enabled:
                                 verifier.invalidate_soft_challenge_if_moved()
                             cur_prims = int(active_state["primitives_used"])
                             cur_kf = daemon.current_kf_id

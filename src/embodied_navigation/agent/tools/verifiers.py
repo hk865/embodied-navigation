@@ -12,9 +12,10 @@ from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
-    # 保留为 mock.patch 锚点：拆分后的实际调用在 verifier_surface_checks 中惰性转发到本模块属性
     measure_detection_foreground_surface,
 )
+from embodied_navigation.agent.tools.stop_pipeline.collectors import Frame, collect_frame, score_order
+from embodied_navigation.agent.tools.stop_pipeline.types import optional_score
 from embodied_navigation.agent.tools.soft_confirmation import SoftConfirmationMixin
 from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
@@ -44,6 +45,11 @@ from .verifier_surface_checks import (
     _REACQUIRE_REASONS,
 )
 from .verifier_surface_checks import ReadOnlySurfaceCheckMixin
+from .stop_pipeline.clearance import clearance_findings
+from .stop_pipeline.policies import BoundedAttemptBudget, Challenge, select_policy
+from .stop_pipeline.predicates import evaluate_predicates, label_findings
+from .stop_pipeline.resolver import IdentityResolver, Resolution
+from .stop_pipeline.types import EvidenceBundle, EvidenceCollector, Predicate, ResolvedClaim
 
 
 _CONFUSABLE_FOR_TARGET: dict[str, frozenset[str]] = CONFUSABLE_FOR_TARGET
@@ -53,16 +59,6 @@ _COMPETING_LABEL_GROUPS: tuple[tuple[str, ...], ...] = COMPETING_LABEL_GROUPS
 
 
 _MIN_TARGET_SCORE: dict[str, float] = {"table": 0.45}
-
-
-_SOFT_HARD_REASONS = frozenset(
-    {
-        "target_reference_drifted_or_reassigned",
-        "conflicting_target_references",
-        "unknown_target_object_id",
-        "target_object_refuted",
-    }
-)
 
 
 class ReportFinishVerifier:
@@ -106,12 +102,24 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         max_pre_stop_rejects: int = 2,
         enable_pixel_goal: bool = True,
         allow_obstacle_surface_bypass: bool = False,
+        surface_measurer: Callable[..., tuple[float | None, float | None]] = measure_detection_foreground_surface,
+        vision_provider: Any | None = None,
+        evidence_collectors: tuple[EvidenceCollector, ...] = (),
+        max_soft_confirm_attempts: int = 5,
+        evidence_predicates: tuple[Predicate, ...] = (),
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
         on_gate_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
     ) -> None:
         if stop_gate_mode not in ("strict", "soft_confirm"):
             raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")
         self.daemon = daemon
+        self.evidence_collectors = tuple(evidence_collectors)
+        self.evidence_predicates = (clearance_findings, *evidence_predicates)
+        if max_soft_confirm_attempts < 1:
+            raise ValueError("max_soft_confirm_attempts must be positive")
+        self.soft_confirm_budget = BoundedAttemptBudget(max_soft_confirm_attempts)
+        self.surface_measurer = surface_measurer
+        self.vision_provider = daemon if vision_provider is None else vision_provider
         self.target_category = str(target_category).strip()
         self.target_morphology = classify_target_morphology(self.target_category)
         self.stop_radius_m = float(stop_radius_m)
@@ -130,6 +138,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             if self.max_pre_stop_rejects > 0
             else 0
         )
+        self._strict_total_budget = BoundedAttemptBudget(self.max_subtask_pre_stop_rejects)
         self.enable_pixel_goal = bool(enable_pixel_goal)
         self.allow_obstacle_surface_bypass = bool(allow_obstacle_surface_bypass)
         # 由上层 runner 经可信属性注入的跨子任务已核验实例凭据（绝不从工具参数读取，防覆盖绕过）。
@@ -162,9 +171,9 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         self.goal_modality = "object"
         self.subtask_index = 1
         self.reference_image_path: str | None = None
-        self._soft_challenge: dict[str, Any] | None = None
+        self._soft_challenge: Challenge | None = None
         self._soft_repeat_prompts = 0
-        self._soft_challenge_generation = 0
+
 
     def set_soft_context(
         self,
@@ -175,6 +184,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         reference_image_path: str | Path | None = None,
     ) -> None:
         """注入当前子任务身份与公开参考图路径，用于软确认令牌和证据包。"""
+        self.soft_confirm_budget.attempts = 0
         self.subtask_id = str(subtask_id)
         self.goal_modality = str(goal_modality or "object")
         self.subtask_index = max(1, int(subtask_index))
@@ -316,7 +326,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
 
         excluded: tuple[str, ...] = (
             ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled", "unknown")
-            if (getattr(self.daemon, "vision_has_seg", False) and getattr(self.daemon, "vision_backend", None) == "sam3")
+            if (getattr(self.vision_provider, "vision_has_seg", False) and getattr(self.vision_provider, "vision_backend", None) == "sam3")
             else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled", "unknown")
         )
         verify_kwargs: dict[str, Any] = {
@@ -368,8 +378,8 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         if not inst_clean:
             return {"can_arm": False, "reason": "missing_current_detection_for_surface_gate", "matched_object_id": matched_obj_id, "surface_m": None}
 
-        best_det = max(inst_clean, key=lambda d: float(getattr(d, "score", 0.0)))
-        best_score = float(getattr(best_det, "score", 0.0))
+        best_det = max(inst_clean, key=score_order)
+        best_score = optional_score(getattr(best_det, "score", None))
         overlap_conf = self._find_overlapping_confusor(
             matched_obj_id=matched_obj_id,
             kf_id=kf_id,
@@ -381,10 +391,10 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             return {"can_arm": False, "reason": "confusable_class_override", "matched_object_id": matched_obj_id, "surface_m": None}
 
         min_req = max(
-            self._min_target_score() if getattr(self.daemon, "vision_has_seg", False) else 0.0,
+            self._min_target_score() if getattr(self.vision_provider, "vision_has_seg", False) else 0.0,
             float(min_det_score or 0.0),
         )
-        if best_score < min_req and not self._is_disambiguated_for_instance(
+        if (best_score is None or best_score < min_req) and not self._is_disambiguated_for_instance(
             kf_id=kf_id, matched_obj_id=matched_obj_id, det=best_det
         ):
             return {"can_arm": False, "reason": "low_confidence_target_detection", "matched_object_id": matched_obj_id, "surface_m": None}
@@ -471,6 +481,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 "gate_state": str(meta.get("gate_state", "accepted" if res.allowed else "reject_retry")),
                 "next_action": str(meta.get("next_action", "NONE")),
                 "budget_exhausted": bool(meta.get("budget_exhausted", False)),
+                "soft_confirm_exhausted": bool(meta.get("soft_confirm_exhausted", False)),
                 "force_replan_or_abort": bool(meta.get("force_replan_or_abort", False)),
             }
         )
@@ -526,36 +537,29 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             meta["claim_reject_count"] = new_claim
             meta["cluster_reject_count"] = new_cluster
             meta["same_evidence_reject_count"] = new_ev
+            total_exhausted = self._strict_total_budget.consume()
             if self.stop_advances_subtask:
                 self.pre_stop_rejects += 1
                 self.pre_stop_reject_reasons.append(orig_reason)
-                claim_exhausted = bool(consec_claim >= self.max_pre_stop_rejects)
-                subtask_exhausted = bool(self.pre_stop_rejects >= self.max_subtask_pre_stop_rejects)
-                budget_exhausted = bool(
-                    claim_exhausted
-                    or subtask_exhausted
-                    or (self.max_pre_stop_rejects > 0 and new_ev >= self.max_pre_stop_rejects)
+                meta.update(
+                    pre_stop_reject_count=self.pre_stop_rejects,
+                    max_pre_stop_rejects=self.max_pre_stop_rejects,
+                    max_subtask_pre_stop_rejects=self.max_subtask_pre_stop_rejects,
                 )
-                meta["pre_stop_reject_count"] = self.pre_stop_rejects
-                meta["max_pre_stop_rejects"] = self.max_pre_stop_rejects
-                meta["max_subtask_pre_stop_rejects"] = self.max_subtask_pre_stop_rejects
-                meta["claim_budget_exhausted"] = claim_exhausted
-                meta["subtask_budget_exhausted"] = subtask_exhausted
-                meta["budget_exhausted"] = budget_exhausted
-            else:
-                claim_exhausted = bool(self.max_pre_stop_rejects > 0 and consec_claim >= self.max_pre_stop_rejects)
-                subtask_exhausted = bool(
-                    self.max_subtask_pre_stop_rejects > 0
-                    and self.front_evidence_rejects >= self.max_subtask_pre_stop_rejects
-                )
-                budget_exhausted = bool(
-                    claim_exhausted
-                    or subtask_exhausted
-                    or (self.max_pre_stop_rejects > 0 and new_ev >= self.max_pre_stop_rejects)
-                )
-                meta["claim_budget_exhausted"] = claim_exhausted
-                meta["subtask_budget_exhausted"] = subtask_exhausted
-                meta["budget_exhausted"] = budget_exhausted
+            claim_exhausted = (
+                self.stop_advances_subtask or self.max_pre_stop_rejects > 0
+            ) and consec_claim >= self.max_pre_stop_rejects
+            subtask_exhausted = (
+                self.stop_advances_subtask or self.max_subtask_pre_stop_rejects > 0
+            ) and total_exhausted
+            budget_exhausted = claim_exhausted or subtask_exhausted or (
+                self.max_pre_stop_rejects > 0 and new_ev >= self.max_pre_stop_rejects
+            )
+            meta.update(
+                claim_budget_exhausted=claim_exhausted,
+                subtask_budget_exhausted=subtask_exhausted,
+                budget_exhausted=budget_exhausted,
+            )
 
             next_action = self._recommend_next_action(
                 orig_reason, dist_payload, budget_exhausted=budget_exhausted
@@ -620,23 +624,16 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         return ok_res
 
     @staticmethod
-    def _soft_hard_reasons() -> frozenset[str]:
-        """返回软模式仍必须硬拦截的四类协议错误。"""
-        return _SOFT_HARD_REASONS
-
-    @staticmethod
     def _safe_xyz(raw: Any) -> tuple[float, float, float] | None:
         """复用有限坐标解析，供软确认挑战计算空间位移。"""
         return _safe_xyz_tuple(raw)
 
     def __call__(self, call: ToolCall) -> FinishCheckResult:
         """按显式模式分派严格门或多观测二次确认软门禁。"""
-        if self.stop_gate_mode == "soft_confirm":
-            return self._soft_handler(call)
-        return self._strict_call(call)
+        policy = select_policy(self.pre_stop_sensor_gate, self.stop_gate_mode)
+        return policy.evaluate(self, call)
 
-    def _strict_call(self, call: ToolCall) -> FinishCheckResult:
-        claimed = call.arguments.get("target_label")
+    def _strict_call(self, call: ToolCall, *, bypass: bool = False) -> FinishCheckResult:
         default_claim_key = self._normalized_target_key()
         target_norm, conf_set, competing_labels = self._confusable_sets()
         robot_mem, yaw_rad, _ = self.daemon.agent_pose()
@@ -645,37 +642,32 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         snap_rev = self._map_revision()
         ev_ver = (str(kf_id or ""), snap_rev)
 
+        resolution = IdentityResolver().resolve(self, call, robot_xyz=robot_mem, kf_id=kf_id, infer_instance=False)
+        claimed = resolution.resolved.claim.target_label
         # 1) 目标标签合法性检查（纳入统一拒停计数与有界耗尽收口，杜绝永久 reject_retry 空转）。
-        if isinstance(claimed, str) and claimed.strip():
-            claimed_ok = label_morphology_match(self.target_category, claimed) and not self._is_confusable_label(
-                claimed,
-                target_norm=target_norm,
-                conf_set=conf_set,
-                competing_labels=competing_labels,
+        if tuple(label_findings(resolution.resolved, EvidenceBundle(()))):
+            res = FinishCheckResult(
+                allowed=False,
+                reason="target_label_mismatch",
+                metadata={
+                    "claimed": claimed,
+                    "expected": self.target_category,
+                    "hint": (
+                        f"STOP rejected: target_label '{claimed}' does not match '{self.target_category}'. "
+                        f"Pass target_label='{self.target_category}' or omit target_label."
+                    ),
+                },
             )
-            if not claimed_ok:
-                res = FinishCheckResult(
-                    allowed=False,
-                    reason="target_label_mismatch",
-                    metadata={
-                        "claimed": claimed,
-                        "expected": self.target_category,
-                        "hint": (
-                            f"STOP rejected: target_label '{claimed}' does not match '{self.target_category}'. "
-                            f"Pass target_label='{self.target_category}' or omit target_label."
-                        ),
-                    },
-                )
-                return self._finalize_gate_result(
-                    res,
-                    claim_key=f"label_mismatch:{default_claim_key}",
-                    evidence_version=ev_ver,
-                    pose_cluster=pose_cluster,
-                    distances=self._build_distances_payload(kf_id=kf_id, map_revision=snap_rev),
-                )
+            return self._finalize_gate_result(
+                res,
+                claim_key=f"label_mismatch:{default_claim_key}",
+                evidence_version=ev_ver,
+                pose_cluster=pose_cluster,
+                distances=self._build_distances_payload(kf_id=kf_id, map_revision=snap_rev),
+            )
 
         # 2) 统一解析显式实例引用（置于传感器门控旁路之前，防止旁路放过未知/冲突/漂移/错类 ID）。
-        ref_check = self._resolve_explicit_instance_reference(call)
+        ref_check = resolution.reference
         ref_receipt = dict(ref_check.get("receipt") or {})
         if not ref_check["ok"]:
             res = FinishCheckResult(
@@ -711,8 +703,9 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         )
         cred_kf = self.verified_credential_keyframe_id
         cred_rev = self.verified_credential_map_revision
-        cred_det = self.verified_credential_detection_id
-        cred_mod = self.verified_credential_modality_matched
+        read_detection = not bypass or self.stop_gate_mode == "strict"
+        cred_det = self.verified_credential_detection_id if read_detection else None
+        cred_mod = self.verified_credential_modality_matched if read_detection else None
 
         if (
             cred_oid is not None
@@ -752,7 +745,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 )
 
         # 3) 停前传感器门控显式关闭时按原契约旁路放行（触发回调前必经完整对象与凭据终检）。
-        if self.stop_advances_subtask and not self.pre_stop_sensor_gate:
+        if bypass:
             final_bypass_oid = explicit_obj_id or cred_oid
             if final_bypass_oid is not None:
                 bp_ok, bp_reason, bp_hint, bp_meta = self._check_verified_credential_for_stop(
@@ -835,7 +828,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             )
 
         # 5) 帧级高混淆前置拦截：当整帧（或显式绑定实例）的全部匹配近检均被混淆压倒时立即拒停。
-        if getattr(self.daemon, "vision_has_seg", False) and getattr(self.daemon, "current_detections", None):
+        if getattr(self.vision_provider, "vision_has_seg", False) and getattr(self.vision_provider, "current_detections", None):
             pre_clean, pre_rejected = self._evaluate_candidate_detections(
                 obj_id=explicit_obj_id,
                 kf_id=kf_id,
@@ -844,7 +837,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 max_surface_filter_m=self.stop_radius_m + 0.6,
             )
             if pre_rejected and not pre_clean:
-                bad_det, cname = max(pre_rejected, key=lambda item: float(getattr(item[0], "score", 0.0)))
+                bad_det, cname, competitor_score = max(pre_rejected, key=lambda item: score_order(item[0]))
                 dists = self._build_distances_payload(
                     mem_dists=None,
                     det=bad_det,
@@ -857,7 +850,8 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                     reason="confusable_class_override",
                     metadata={
                         **ref_receipt,
-                        "target_score": round(float(getattr(bad_det, "score", 0.0)), 3),
+                        "target_score": None,
+                        "competitor_score": competitor_score,
                         "confusable_label": cname,
                         "hint": (
                             f"STOP rejected: this object looks more like '{cname}' than a genuine "
@@ -877,7 +871,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         # 6) 记忆层硬校验：在同一快照返回判定、距离与修订；类别级查询先过滤混淆节点再排序。
         excluded: tuple[str, ...] = (
             ("opencode_vlm", "opencode_vlm_unverified", "vlm_depth_grounded", "agent_relabeled", "unknown")
-            if (self.daemon.vision_has_seg and self.daemon.vision_backend == "sam3")
+            if (self.vision_provider.vision_has_seg and self.vision_provider.vision_backend == "sam3")
             else ("opencode_vlm", "opencode_vlm_unverified", "agent_relabeled", "unknown")
         )
         verify_kwargs: dict[str, Any] = {
@@ -1065,15 +1059,11 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             )
 
         # 7) 选定实例后的统一质量门：严格绑定到 matched_obj_id，杜绝从原始检测中捞回不合格检测！
-        inst_clean, inst_rejected = self._evaluate_candidate_detections(
-            obj_id=matched_obj_id,
-            kf_id=kf_id,
-            robot_mem=robot_mem,
-            yaw_rad=yaw_rad,
-            max_surface_filter_m=None,
-        )
-        if inst_rejected and not inst_clean:
-            bad_det, cname = max(inst_rejected, key=lambda item: float(getattr(item[0], "score", 0.0)))
+        claim = ResolvedClaim(resolution.resolved.claim, self.target_category, matched_obj_id)
+        frame = Frame.read(self, Resolution(claim, ref_check, ver, ver_snap), kf_id, robot_mem, yaw_rad)
+        inst_rejected = frame.rejected
+        if inst_rejected and frame.best is None:
+            bad_det, cname, competitor_score = max(inst_rejected, key=lambda item: score_order(item[0]))
             dists = self._build_distances_payload(
                 mem_dists=mem_dists,
                 ver=ver,
@@ -1088,7 +1078,8 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 metadata={
                     **ref_receipt,
                     **ver.to_dict(),
-                    "target_score": round(float(getattr(bad_det, "score", 0.0)), 3),
+                    "target_score": None,
+                    "competitor_score": competitor_score,
                     "confusable_label": cname,
                     "hint": (
                         f"STOP rejected: matched instance '{matched_obj_id}' looks more like '{cname}' "
@@ -1104,8 +1095,8 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 distances=dists,
             )
 
-        best_det: Any = max(inst_clean, key=lambda d: float(getattr(d, "score", 0.0))) if inst_clean else None
-        best_score: float | None = float(getattr(best_det, "score", 0.0)) if best_det is not None else None
+        best_det = frame.best
+        best_score: float | None = optional_score(getattr(best_det, "score", None))
 
         # 8) 检查与目标足印/边界重叠的当前帧混淆错物（考虑相对置信度，防止弱窗口误杀清晰镜子且防止大毯边缘 rug 漏拦）。
         overlap_conf = self._find_overlapping_confusor(
@@ -1131,7 +1122,8 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 metadata={
                     **ref_receipt,
                     **ver.to_dict(),
-                    "target_score": round(float(getattr(conf_det, "score", 0.0)), 3),
+                    "target_score": round(best_score, 3) if best_score is not None else None,
+                    "competitor_score": optional_score(getattr(conf_det, "score", None)),
                     "confusable_label": cname,
                     "hint": (
                         f"STOP rejected: current frame sees high-confidence '{cname}' overlapping "
@@ -1148,9 +1140,9 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
             )
 
         # 9) 最低分硬拦截（复合目标继承基类阈值，消歧凭据严格绑定非空三元组 keyframe_id + object_id + detection_id）。
-        if getattr(self.daemon, "vision_has_seg", False) and best_det is not None:
+        if getattr(self.vision_provider, "vision_has_seg", False) and best_det is not None:
             min_req = self._min_target_score()
-            if float(getattr(best_det, "score", 0.0)) < min_req and not self._is_disambiguated_for_instance(
+            if (best_score is None or best_score < min_req) and not self._is_disambiguated_for_instance(
                 kf_id=kf_id,
                 matched_obj_id=matched_obj_id,
                 det=best_det,
@@ -1169,10 +1161,10 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                     metadata={
                         **ref_receipt,
                         **ver.to_dict(),
-                        "target_score": round(float(getattr(best_det, "score", 0.0)), 3),
+                        "target_score": round(best_score, 3) if best_score is not None else None,
                         "min_required": min_req,
                         "hint": (
-                            f"STOP rejected: '{self.target_category}' score={float(best_det.score):.2f} < {min_req:.2f}. "
+                            f"STOP rejected: '{self.target_category}' score={best_score} < {min_req:.2f}. "
                             f"Step back slightly or run inspect_vision(prompts=['{self.target_category}', ...], "
                             f"mode='disambiguate') with confusors to verify this exact instance before stopping."
                         ),
@@ -1187,21 +1179,35 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 )
 
         # 10) 严格前景表面距离门控（仅使用通过统一质量门且唯一绑定到 matched_obj_id 的 best_det）。
-        if self.pre_stop_sensor_gate or self.max_surface_distance_m is not None:
-            surface_det = best_det
-            footprint_raw: float | None = (
-                float(mem_dists["footprint_2d_raw_m"])
-                if isinstance(mem_dists, dict) and mem_dists.get("footprint_2d_raw_m") is not None
-                else None
-            )
-            cur_kf_obs_state = ver_snap.get("current_keyframe_obs_state") if isinstance(ver_snap, dict) else None
-            true_floor_intersection = bool(
-                self.target_morphology == "flat_floor"
-                and cur_kf_obs_state != "contradicted"
-                and footprint_raw is not None
-                and footprint_raw <= min(FLOOR_FOOTPRINT_INTERSECTION_TOL_M, self.stop_radius_m)
-            )
+        surface_gate = self.pre_stop_sensor_gate or self.max_surface_distance_m is not None
+        footprint_raw: float | None = (
+            float(mem_dists["footprint_2d_raw_m"])
+            if isinstance(mem_dists, dict) and mem_dists.get("footprint_2d_raw_m") is not None
+            else None
+        )
+        cur_kf_obs_state = ver_snap.get("current_keyframe_obs_state") if isinstance(ver_snap, dict) else None
+        true_floor_intersection = bool(
+            self.target_morphology == "flat_floor"
+            and cur_kf_obs_state != "contradicted"
+            and footprint_raw is not None
+            and footprint_raw <= min(FLOOR_FOOTPRINT_INTERSECTION_TOL_M, self.stop_radius_m)
+        )
 
+        revision = getattr(self.daemon, "pose_revision", None)
+        extra = self._extra_evidence(claim, kf_id, revision)
+        surf_eval = frame.measure(kf_id, floor_intersection=true_floor_intersection) if surface_gate else {}
+        bundle = collect_frame(frame, claim, kf_id=kf_id, pose_revision=revision, measured=surf_eval,
+                               additional=extra.items)
+        ref_receipt["observation_bundle"] = bundle.receipt()
+        findings = evaluate_predicates(claim, bundle, self.evidence_predicates)
+        if findings:
+            finding = findings[0]
+            return self._finalize_gate_result(
+                FinishCheckResult(False, finding.code, {**ref_receipt, "finding": finding.receipt()}),
+                claim_key=claim_key, evidence_version=ev_ver, pose_cluster=pose_cluster,
+            )
+        if surface_gate:
+            surface_det = best_det
             if surface_det is None:
                 dists = self._build_distances_payload(
                     mem_dists=mem_dists,
@@ -1253,14 +1259,6 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                     distances=dists,
                 )
 
-            # 调用与 finish_latch 完全共用的只读深度选取、冻结深度完整性校验、前景复测与阈值判定。
-            surf_eval = self._evaluate_surface_distance_readonly(
-                surface_det=surface_det,
-                kf_id=kf_id,
-                robot_mem=robot_mem,
-                yaw_rad=yaw_rad,
-                true_floor_intersection=true_floor_intersection,
-            )
             det_id_out = getattr(surface_det, "det_id", None)
             det_receipt = {"measured_det_id": det_id_out} if det_id_out is not None else {}
             surf_reason = str(surf_eval["reason"])

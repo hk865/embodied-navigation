@@ -19,7 +19,7 @@ class StopGateTests(StopGateTestBase):
         for limit in (0, 2):
             with self.subTest(limit=limit):
                 gate, daemon, callback = self.verifier(limit=limit)
-                with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(1.2, 0.)) as measure:
+                with patch.object(gate, 'surface_measurer', return_value=(1.2, 0.)) as measure:
                     for count in range(1, 5):
                         result = gate(call)
                         self.assertFalse(result.allowed)
@@ -56,21 +56,20 @@ class StopGateTests(StopGateTestBase):
         pairs = [('carpet', 'rug'), ('flower vase', 'vase'), ('flower vase', 'bowl'),
                  ('pillow', 'cushion'), ('boiler', 'water heater'), ('sofa', 'couch'),
                  ('tv', 'monitor'), ('television', 'monitor')]
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.4, 0.)):
-            for left, right in pairs:
-                for target, other in ((left, right), (right, left)):
-                    for overlap in (False, True):
-                        with self.subTest(target=target, other=other, overlap=overlap):
-                            gate, daemon, _ = self.verifier(target)
-                            candidate = daemon.current_detections[0]
-                            if overlap:
-                                daemon.current_detections.append(SimpleNamespace(**{**vars(candidate), 'label': other}))
-                            else:
-                                candidate.candidate_scores = {other: 0.92}
-                            result = gate(SimpleNamespace(arguments={}))
-                            self.assertEqual(result.allowed, verifiers.label_strict_match(target, other))
-                            if not result.allowed:
-                                self.assertEqual(result.reason, 'confusable_class_override')
+        for left, right in pairs:
+            for target, other in ((left, right), (right, left)):
+                for overlap in (False, True):
+                    with self.subTest(target=target, other=other, overlap=overlap):
+                        gate, daemon, _ = self.verifier(target, surface_measurer=Mock(return_value=(0.4, 0.0)))
+                        candidate = daemon.current_detections[0]
+                        if overlap:
+                            daemon.current_detections.append(SimpleNamespace(**{**vars(candidate), 'label': other}))
+                        else:
+                            candidate.candidate_scores = {other: 0.92}
+                        result = gate(SimpleNamespace(arguments={}))
+                        self.assertEqual(result.allowed, verifiers.label_strict_match(target, other))
+                        if not result.allowed:
+                            self.assertEqual(result.reason, 'confusable_class_override')
 
     def test_elevated_wall_mirror_passes_with_2d_horizontal_distance_and_rejects_wrong_floor_or_far(self):
         """墙镜水平 0.17m、高度差 1.33m 在 stop_radius_m=0.9 下正常通过；跨层、超 2m 硬上限或 3m 远距仍须拦截。"""
@@ -112,7 +111,7 @@ class StopGateTests(StopGateTestBase):
             on_attempt_cb=stop_attempts.append,
             on_gate_attempt_cb=gate_attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.17, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.17, 0.0)):
             res_ok = gate(SimpleNamespace(arguments={'target_label': 'mirror'}))
         self.assertTrue(res_ok.allowed)
         self.assertEqual(res_ok.metadata['stop_decision'], 'accept')
@@ -265,7 +264,7 @@ class StopGateTests(StopGateTestBase):
             abstain=False,
         )
         daemon_on.current_detections = [det_far_edge]
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(1.35, 0.0)):
+        with patch.object(gate_on, 'surface_measurer', return_value=(1.35, 0.0)):
             res_edge = gate_on(SimpleNamespace(arguments={'target_label': 'carpet'}))
         self.assertTrue(res_edge.allowed)
         self.assertAlmostEqual(res_edge.metadata['measured_surface_m'], 1.35, places=2)
@@ -383,7 +382,7 @@ class StopGateTests(StopGateTestBase):
             stop_advances_subtask=True,
             pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(2.2, 0.0)):
+        with patch.object(gate_obs, 'surface_measurer', return_value=(2.2, 0.0)):
             r_obs = gate_obs(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_obs.allowed)
         self.assertEqual(r_obs.reason, 'target_surface_unreachable_behind_obstacle')
@@ -399,7 +398,7 @@ class StopGateTests(StopGateTestBase):
             stop_advances_subtask=True,
             pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(2.2, 0.0)):
+        with patch.object(gate_none, 'surface_measurer', return_value=(2.2, 0.0)):
             r_none = gate_none(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_none.allowed)
         self.assertEqual(r_none.reason, 'target_surface_too_far')
@@ -442,7 +441,7 @@ class StopGateTests(StopGateTestBase):
         gate_tbl, daemon_tbl, _ = self.verifier('table', limit=2)
         daemon_tbl.current_detections[0].label = 'bedside table'
         daemon_tbl.current_detections[0].candidate_scores = {}
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.4, 0.0)):
+        with patch.object(gate_tbl, 'surface_measurer', return_value=(0.4, 0.0)):
             r_bedside = gate_tbl(SimpleNamespace(arguments={'target_label': 'table'}))
         self.assertFalse(r_bedside.allowed)
         self.assertEqual(r_bedside.reason, 'confusable_class_override')
@@ -457,22 +456,21 @@ class StopGateTests(StopGateTestBase):
             ('microwave', 'small appliance'),
             ('carpet', 'rug'),
         ]
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.4, 0.0)):
-            for target, confusor in confusable_cases:
-                with self.subTest(target=target, confusor=confusor):
-                    gate, daemon, cb = self.verifier(target, limit=2)
-                    daemon.current_detections[0].candidate_scores = {target: 0.85, confusor: 0.88}
-                    for attempt in range(1, 5):
-                        res = gate(SimpleNamespace(arguments={'target_label': target}))
-                        self.assertFalse(res.allowed)
-                        self.assertEqual(res.reason, 'confusable_class_override')
-                        self.assertEqual(res.metadata['next_action'], 'REACQUIRE_TARGET')
-                        if attempt >= 2:
-                            self.assertTrue(res.metadata['budget_exhausted'])
-                            self.assertEqual(res.metadata['gate_state'], 'reject_exhausted')
-                            self.assertTrue(res.metadata['force_replan_or_abort'])
-                            self.assertEqual(res.metadata['terminal_guidance'], 'abort_or_replan')
-                    cb.assert_not_called()
+        for target, confusor in confusable_cases:
+            with self.subTest(target=target, confusor=confusor):
+                gate, daemon, cb = self.verifier(target, limit=2, surface_measurer=Mock(return_value=(0.4, 0.0)))
+                daemon.current_detections[0].candidate_scores = {target: 0.85, confusor: 0.88}
+                for attempt in range(1, 5):
+                    res = gate(SimpleNamespace(arguments={'target_label': target}))
+                    self.assertFalse(res.allowed)
+                    self.assertEqual(res.reason, 'confusable_class_override')
+                    self.assertEqual(res.metadata['next_action'], 'REACQUIRE_TARGET')
+                    if attempt >= 2:
+                        self.assertTrue(res.metadata['budget_exhausted'])
+                        self.assertEqual(res.metadata['gate_state'], 'reject_exhausted')
+                        self.assertTrue(res.metadata['force_replan_or_abort'])
+                        self.assertEqual(res.metadata['terminal_guidance'], 'abort_or_replan')
+                cb.assert_not_called()
 
     def test_p0_1_fixed_evidence_never_auto_submits_stop_across_26_calls(self):
         """P0-1：固定缺失视觉证据连调 26 次，正式 STOP 回调必须为 0 且第 2 次起输出 reject_exhausted/force_replan_or_abort；仅真实新证据可解锁。"""
@@ -550,7 +548,7 @@ class StopGateTests(StopGateTestBase):
                 abstain=False,
             )
         ]
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.35, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.35, 0.0)):
             r_ok = gate(SimpleNamespace(arguments={'target_label': 'mirror'}))
         self.assertTrue(r_ok.allowed)
         self.assertEqual(r_ok.metadata['stop_decision'], 'accept')
@@ -669,7 +667,7 @@ class StopGateTests(StopGateTestBase):
             pre_stop_sensor_gate=True,
             on_attempt_cb=cb,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.45, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.45, 0.0)):
             # 1) 传未知 target_id，即使 B 完全有效也绝不退化为类别搜索。
             r_unk = gate(SimpleNamespace(arguments={'target_label': 'chair', 'target_id': 'nonexistent'}))
             self.assertFalse(r_unk.allowed)
@@ -724,7 +722,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon, target_category='chair', stop_radius_m=1.2, max_surface_distance_m=0.92,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=cb,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.45, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.45, 0.0)):
             # B 的检测位于 B 处（离 B=0m < 离 A=0.5m）：声称 A 必须拒绝，绝不由 B 顶替！
             r_a = gate(SimpleNamespace(arguments={'object_id': obj_a.object_id}))
             self.assertFalse(r_a.allowed)
@@ -767,7 +765,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_z, target_category='chair', stop_radius_m=1.2, max_surface_distance_m=0.92,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=cb_z,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.5, 0.0)):
+        with patch.object(gate_z, 'surface_measurer', return_value=(0.5, 0.0)):
             r_z = gate_z(SimpleNamespace(arguments={'object_id': obj_low.object_id}))
         self.assertFalse(r_z.allowed)
         self.assertEqual(r_z.reason, 'missing_current_detection_for_surface_gate')
@@ -810,7 +808,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon, target_category='table', stop_radius_m=1.2, max_surface_distance_m=0.92,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=cb1,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.5, 0.0)):
+        with patch.object(gate1, 'surface_measurer', return_value=(0.5, 0.0)):
             r_low = gate1(SimpleNamespace(arguments={'object_id': obj_a.object_id}))
         self.assertFalse(r_low.allowed)
         self.assertEqual(r_low.reason, 'low_confidence_target_detection')
@@ -840,7 +838,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon2, target_category='chair', stop_radius_m=1.8, max_surface_distance_m=0.92,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=cb2,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.4, 0.0)):
+        with patch.object(gate2, 'surface_measurer', return_value=(0.4, 0.0)):
             r_cat = gate2(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_cat.allowed)
         self.assertEqual(r_cat.reason, 'confusable_class_override')
@@ -951,7 +949,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_mir, target_category='mirror', stop_radius_m=0.9, max_surface_distance_m=0.92,
             stop_advances_subtask=True, pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.35, 0.0)):
+        with patch.object(gate_mir, 'surface_measurer', return_value=(0.35, 0.0)):
             r_mir = gate_mir(SimpleNamespace(arguments={'target_label': 'mirror'}))
         self.assertTrue(r_mir.allowed)
 
@@ -976,7 +974,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_goat, target_category='chair', stop_radius_m=1.0, max_surface_distance_m=0.60,
             min_forward_clearance_m=0.40, stop_advances_subtask=True, pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.80, 0.0)):
+        with patch.object(gate_goat, 'surface_measurer', return_value=(0.80, 0.0)):
             r_gap = gate_goat(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_gap.allowed)
         self.assertEqual(r_gap.reason, 'target_surface_unreachable_behind_obstacle')
@@ -998,7 +996,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_goat, target_category='chair', stop_radius_m=1.0, max_surface_distance_m=0.60,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, enable_pixel_goal=False,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.80, 0.0)):
+        with patch.object(gate_nopix, 'surface_measurer', return_value=(0.80, 0.0)):
             r_nopix = gate_nopix(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_nopix.allowed)
         self.assertEqual(r_nopix.reason, 'target_surface_too_far')
@@ -1057,7 +1055,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_dt, target_category='dining table', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=dt_attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate_dt, 'surface_measurer', return_value=(0.40, 0.0)):
             r_dt_exp = gate_dt(SimpleNamespace(arguments={'target_label': 'dining table', 'object_id': dt_id}))
             r_dt_cat = gate_dt(SimpleNamespace(arguments={'target_label': 'dining table'}))
         self.assertFalse(r_dt_exp.allowed)
@@ -1094,7 +1092,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_wm, target_category='wall mirror', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=wm_attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate_wm, 'surface_measurer', return_value=(0.40, 0.0)):
             r_wm_exp = gate_wm(SimpleNamespace(arguments={'target_label': 'wall mirror', 'object_id': wm_id}))
             r_wm_cat = gate_wm(SimpleNamespace(arguments={'target_label': 'wall mirror'}))
         self.assertFalse(r_wm_exp.allowed)
@@ -1127,7 +1125,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_low, target_category='dining table', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=low_attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate_low, 'surface_measurer', return_value=(0.40, 0.0)):
             r_no_det_id = gate_low(SimpleNamespace(arguments={'target_label': 'dining table', 'object_id': dt_id}))
         self.assertFalse(r_no_det_id.allowed)
         self.assertEqual(r_no_det_id.reason, 'low_confidence_target_detection')
@@ -1173,7 +1171,7 @@ class StopGateTests(StopGateTestBase):
         self.assertIsNotNone(issued)
         self.assertEqual(daemon_low.latest_disambiguated_object_id, dt_id)
         self.assertEqual(daemon_low.latest_disambiguated_det_id, 'det_dt_real')
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate_low, 'surface_measurer', return_value=(0.40, 0.0)):
             r_recovered = gate_low(SimpleNamespace(arguments={'target_label': 'dining table', 'object_id': dt_id}))
         self.assertTrue(r_recovered.allowed)
         self.assertEqual(len(low_attempts), 1)
@@ -1205,7 +1203,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon_ab, target_category='chair', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=ab_attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.50, 0.0)):
+        with patch.object(gate_ab, 'surface_measurer', return_value=(0.50, 0.0)):
             r_stale_bind = gate_ab(SimpleNamespace(arguments={'target_label': 'chair', 'object_id': chair_a}))
         self.assertFalse(r_stale_bind.allowed)
         self.assertEqual(r_stale_bind.reason, 'missing_current_detection_for_surface_gate')
@@ -1252,7 +1250,7 @@ class StopGateTests(StopGateTestBase):
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=omit_attempts.append,
         )
         gate_omit.set_verified_credential_object_id(oid_a)
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.35, 0.0)):
+        with patch.object(gate_omit, 'surface_measurer', return_value=(0.35, 0.0)):
             r_omit_mismatch = gate_omit(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r_omit_mismatch.allowed)
         self.assertEqual(r_omit_mismatch.reason, 'credential_object_mismatch')
@@ -1325,7 +1323,7 @@ class StopGateTests(StopGateTestBase):
             max_surface_distance_m=0.60, min_forward_clearance_m=0.40,
             stop_advances_subtask=False, pre_stop_sensor_gate=False,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.80, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.80, 0.0)):
             r = gate(SimpleNamespace(arguments={'target_label': 'chair'}))
         self.assertFalse(r.allowed)
         self.assertEqual(r.reason, 'target_surface_unreachable_behind_obstacle')
@@ -1361,7 +1359,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon, target_category='table', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.65, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.65, 0.0)):
             r_cat = gate(SimpleNamespace(arguments={'target_label': 'table'}))
             r_exp_bad = gate(SimpleNamespace(arguments={'target_label': 'table', 'object_id': bedside_id}))
         self.assertTrue(r_cat.allowed)
@@ -1470,7 +1468,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon, target_category='table', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=attempts.append,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.50, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.50, 0.0)):
             r_exp = gate(SimpleNamespace(arguments={'target_label': 'table', 'object_id': table_id}))
             r_cat = gate(SimpleNamespace(arguments={'target_label': 'table'}))
         self.assertFalse(r_exp.allowed)
@@ -1507,7 +1505,7 @@ class StopGateTests(StopGateTestBase):
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=sensor_attempts.append,
         )
         gate_sensor.set_verified_credential_object_id(oid_a, keyframe_id='kf1')
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.35, 0.0)):
+        with patch.object(gate_sensor, 'surface_measurer', return_value=(0.35, 0.0)):
             r_smuggle_b = gate_sensor(SimpleNamespace(arguments={
                 'target_label': 'chair', '_verified_credential_object_id': oid_b,
             }))
@@ -1568,7 +1566,7 @@ class StopGateTests(StopGateTestBase):
             daemon=daemon, target_category='wall mirror', stop_radius_m=1.0,
             stop_advances_subtask=True, pre_stop_sensor_gate=True,
         )
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.40, 0.0)):
             r_exp = gate(SimpleNamespace(arguments={'target_label': 'wall mirror', 'object_id': wm_id}))
             r_cat = gate(SimpleNamespace(arguments={'target_label': 'wall mirror'}))
         self.assertTrue(r_exp.allowed)
@@ -1582,7 +1580,7 @@ class StopGateTests(StopGateTestBase):
                 candidate_scores={'wall mirror': 0.82, 'window': 0.90}, abstain=False,
             )
         ]
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.40, 0.0)):
+        with patch.object(gate, 'surface_measurer', return_value=(0.40, 0.0)):
             r_win = gate(SimpleNamespace(arguments={'target_label': 'wall mirror', 'object_id': wm_id}))
         self.assertFalse(r_win.allowed)
         self.assertEqual(r_win.reason, 'confusable_class_override')

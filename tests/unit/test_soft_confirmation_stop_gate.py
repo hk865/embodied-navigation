@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image
@@ -49,6 +49,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         modality: str = "image",
         target: str = "chair",
         distance: float = 0.5,
+        surface_measurer=None,
         second_object: bool = False,
         stop_gate_mode: str = "soft_confirm",
     ) -> tuple[verifiers.ObjectNavFinishVerifier, SimpleNamespace, str, str | None]:
@@ -81,6 +82,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         callback = Mock()
         gate = verifiers.ObjectNavFinishVerifier(
             daemon=daemon, target_category=target, stop_radius_m=1.0,
+            surface_measurer=surface_measurer or Mock(return_value=(distance, 0.0)),
             max_surface_distance_m=0.9, stop_advances_subtask=True,
             pre_stop_sensor_gate=True, max_pre_stop_rejects=2,
             stop_gate_mode=stop_gate_mode, on_attempt_cb=callback,
@@ -111,8 +113,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         for modality in ("image", "description"):
             with self.subTest(modality=modality):
                 gate, daemon, oid, _ = self._make_gate(modality=modality)
-                with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-                    first = gate(self._call(oid))
+                first = gate(self._call(oid))
                 self.assertFalse(first.allowed)
                 self.assertEqual(first.reason, "soft_confirmation_required")
                 self.assertIn("modality_visual_check", first.metadata["warning_codes"])
@@ -141,8 +142,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_confirm_without_repeating_object_id(self) -> None:
         """首轮省略 object_id 推断实例后，次轮仅回传 confirm 与 token 仍可放行。"""
         gate, _daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(None))
+        first = gate(self._call(None))
         self.assertFalse(first.allowed)
         self.assertEqual(first.metadata["claim_key"], oid)
         confirmed = gate(self._call(
@@ -153,13 +153,16 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         self.assertTrue(confirmed.metadata["confirmed_after_evidence"])
         self._assert_no_replan_exhaustion(confirmed)
 
-    def test_confirm_without_token_accepts_valid_challenge(self) -> None:
-        """存在有效挑战时，confirm=True 不重复 token 也按任务规格放行。"""
+    def test_confirm_without_token_rejects_and_valid_token_accepts(self) -> None:
+        """存在有效挑战时，confirm=True 缺失令牌必须被拒且零 STOP 回调，传入正确令牌后放行（P1-1 契约）。"""
         gate, _daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         self.assertFalse(first.allowed)
-        confirmed = gate(self._call(None, confirm=True))
+        missing_tok = gate(self._call(None, confirm=True))
+        self.assertFalse(missing_tok.allowed)
+        gate.on_attempt_cb.assert_not_called()
+        token = first.metadata["confirmation_token"]
+        confirmed = gate(self._call(None, confirm=True, confirmation_token=token))
         self.assertTrue(confirmed.allowed)
         self.assertEqual(confirmed.metadata["matched_object_id"], oid)
         self.assertTrue(confirmed.metadata["confirmed_after_evidence"])
@@ -172,8 +175,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         det = daemon.current_detections[0]
         daemon.memory.graph.objects.clear()
         daemon.current_detections = []
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(None))
+        first = gate(self._call(None))
         self.assertFalse(first.allowed)
         self.assertIsNone(first.metadata["observation_bundle"]["memory_evidence"]["object_id"])
         token = first.metadata["confirmation_token"]
@@ -194,8 +196,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_token_survives_map_revision_change_and_small_move(self) -> None:
         """地图修订推进与 0.30m 小位移不使已签发确认令牌失效。"""
         gate, daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         token = first.metadata["confirmation_token"]
         daemon.memory.map_revision += 1
         daemon.agent_pose = lambda: ((0.30, 0.0, 0.0), 0.0, (0.30, 0.0, 0.0))
@@ -208,8 +209,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         """无关对象 B 的真实信念更新推进 map_revision，但目标 A 的令牌仍有效。"""
         gate, daemon, oid, second_id = self._make_gate(second_object=True)
         self.assertIsNotNone(second_id)
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         revision_before = int(daemon.memory.map_revision)
         daemon.memory.update_object_belief(second_id, status="confirmed")
         self.assertGreater(int(daemon.memory.map_revision), revision_before)
@@ -222,8 +222,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_in_place_turn_keeps_token_valid(self) -> None:
         """机器人原地转向只改变 yaw，不改变挑战空间位置。"""
         gate, daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         daemon.agent_pose = lambda: ((0.0, 0.0, 0.0), 1.5707963267948966, (0.0, 0.0, 0.0))
         confirmed = gate(self._call(
             oid, confirm=True, confirmation_token=first.metadata["confirmation_token"],
@@ -234,8 +233,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_token_invalidates_after_large_move(self) -> None:
         """1.2m 位移超过挑战空间边界，旧令牌必须失效并签发新挑战。"""
         gate, daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         old_token = first.metadata["confirmation_token"]
         daemon.agent_pose = lambda: ((1.2, 0.0, 0.0), 0.0, (1.2, 0.0, 0.0))
         retry = gate(self._call(oid, confirm=True, confirmation_token=old_token))
@@ -247,8 +245,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_old_token_rejected_after_large_move_and_return(self) -> None:
         """移离再回原点不能复用旧令牌，重新签发的令牌必须不同且旧令牌被拒。"""
         gate, daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         old_token = first.metadata["confirmation_token"]
         daemon.agent_pose = lambda: ((1.2, 0.0, 0.0), 0.0, (1.2, 0.0, 0.0))
         gate.invalidate_soft_challenge_if_moved()
@@ -268,8 +265,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_refutation_invalidates_token_and_is_hard_rejected(self) -> None:
         """目标在挑战后被反证，携带旧令牌确认仍必须硬拒。"""
         gate, daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         daemon.memory.update_object_belief(oid, status="refuted")
         rejected = gate(self._call(
             oid, confirm=True, confirmation_token=first.metadata["confirmation_token"],
@@ -318,8 +314,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         daemon.memory._object_meta[oid].keyframe_verified_obs["kf1"] = (
             "bedside table", (0.5, 0.0, 0.0), "sam3",
         )
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         self.assertFalse(first.allowed)
         self.assertIn("confusable_or_competing_class", first.metadata["warning_codes"])
         self._assert_no_replan_exhaustion(first)
@@ -331,8 +326,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_far_surface_distance_warns_then_confirms(self) -> None:
         """1.5m 远距不触发硬拒或重规划，携带证据确认后放行。"""
         gate, daemon, oid, _ = self._make_gate(distance=1.5)
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(1.5, 0.0)):
-            first = gate(self._call(oid))
+        first = gate(self._call(oid))
         self.assertFalse(first.allowed)
         self.assertIn("distance_above_stop_radius", first.metadata["warning_codes"])
         warning = next(
@@ -349,10 +343,9 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
 
     def test_strict_mode_keeps_existing_far_surface_rejection(self) -> None:
         """默认严格模式仍保留远距拒停与原有耗尽预算，不受软确认实现影响。"""
-        gate, _daemon, oid, _ = self._make_gate(distance=0.5, stop_gate_mode="strict")
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(1.5, 0.0)):
-            first = gate(self._call(oid))
-            second = gate(self._call(oid))
+        gate, _daemon, oid, _ = self._make_gate(distance=0.5, stop_gate_mode="strict", surface_measurer=Mock(return_value=(1.5, 0.0)))
+        first = gate(self._call(oid))
+        second = gate(self._call(oid))
         self.assertFalse(first.allowed)
         self.assertEqual(first.reason, "target_surface_too_far")
         self.assertEqual(first.metadata["gate_state"], "reject_retry")
@@ -363,8 +356,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_object_modality_without_risks_accepts_first_call(self) -> None:
         """object 模态且无风险警告时首次调用直接放行，不强制二次确认。"""
         gate, _daemon, oid, _ = self._make_gate(modality="object")
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            result = gate(self._call(oid))
+        result = gate(self._call(oid))
         self.assertTrue(result.allowed)
         self.assertFalse(result.metadata["confirmed_after_evidence"])
         self.assertNotIn("warnings", result.metadata)
@@ -373,8 +365,7 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_mismatched_claimed_label_requires_confirmation(self) -> None:
         """显式实例与 target_label 冲突时给出警告，确认后才允许软放行。"""
         gate, _daemon, oid, _ = self._make_gate(modality="object")
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid, target_label="bed"))
+        first = gate(self._call(oid, target_label="bed"))
         self.assertFalse(first.allowed)
         self.assertIn("target_label_mismatch", first.metadata["warning_codes"])
         self._assert_no_replan_exhaustion(first)
@@ -389,12 +380,11 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
     def test_repeated_unconfirmed_challenge_has_two_quiet_retries(self) -> None:
         """同一挑战重复未确认时，前两次额外调用保持原提示，第三次才追加回传提醒。"""
         gate, _daemon, oid, _ = self._make_gate()
-        with patch.object(verifiers, "measure_detection_foreground_surface", return_value=(0.5, 0.0)):
-            first = gate(self._call(oid))
-            token = first.metadata["confirmation_token"]
-            second = gate(self._call(oid, confirmation_token=token))
-            third = gate(self._call(oid, confirmation_token=token))
-            fourth = gate(self._call(oid, confirmation_token=token))
+        first = gate(self._call(oid))
+        token = first.metadata["confirmation_token"]
+        second = gate(self._call(oid, confirmation_token=token))
+        third = gate(self._call(oid, confirmation_token=token))
+        fourth = gate(self._call(oid, confirmation_token=token))
         for result in (second, third):
             self.assertFalse(result.allowed)
             self.assertNotIn("已重复返回同一挑战", result.metadata["guidance"])

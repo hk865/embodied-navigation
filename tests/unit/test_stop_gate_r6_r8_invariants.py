@@ -112,7 +112,7 @@ class StopGateR6R8Tests(StopGateTestBase):
             stop_advances_subtask=True, pre_stop_sensor_gate=True, on_attempt_cb=rev_attempts.append,
         )
         gate_sg.set_verified_credential_object_id(oid_a, map_revision=issued_rev, keyframe_id='kf1')
-        with patch.object(verifiers, 'measure_detection_foreground_surface', return_value=(0.50, 0.0)):
+        with patch.object(gate_sg, 'surface_measurer', return_value=(0.50, 0.0)):
             r_rev_sg = gate_sg(SimpleNamespace(arguments={'target_label': 'chair', 'target_id': oid_a}))
         self.assertFalse(r_rev_sg.allowed)
         self.assertEqual(r_rev_sg.reason, 'credential_evidence_stale')

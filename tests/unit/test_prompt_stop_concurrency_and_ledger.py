@@ -13,6 +13,7 @@ from unittest import mock
 import numpy as np
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
+from embodied_navigation.agent.adapters.habitat_runner import runner as runner_module
 from embodied_navigation.agent.adapters.habitat_runner.runner import (
     HabitatAgentRunner,
     _evaluate_subtask_verification_tool,
@@ -24,7 +25,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
     HabitatSubtaskSpec,
 )
 
-from prompt_stop_test_fixtures import _DummySimForSubtaskSwitch, _make_det
+from prompt_stop_test_fixtures import DummySimForSubtaskSwitch, _make_det
 
 
 class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
@@ -53,7 +54,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         )
         self.assertTrue(_has_competing_confusor_detection([det_ambig], "chair", 0.80))
 
-        sim = _DummySimForSubtaskSwitch(depth_val=0.40)
+        sim = DummySimForSubtaskSwitch(depth_val=0.40)
         goal_chair = HabitatObjectGT("obj_c", "chair", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
         tasks = [HabitatSubtaskSpec("ep_1_g01", "chair", "Find chair.", stop_radius_m=1.8, max_steps=4)]
         orig_ingest = HabitatWorldDaemon.ingest_sensor_frame
@@ -113,7 +114,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
                 mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
+                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_ambig_chair),
                 mock.patch.object(_builder_mod, "handle_query_pixel_3d", _count_qpx),
             ):
@@ -132,7 +133,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         """端到端 R8 P0-3：连续两次投递完全相同的 pillow/cushion 混合回执仍 0 回调；缺本帧检测条目拒签。"""
         from embodied_navigation.agent.tools.embodied_tools import builder as _builder_mod
 
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         goal_pillow = HabitatObjectGT("obj_p", "pillow", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
         tasks = [
             HabitatSubtaskSpec("ep_1_g01", "table", "Find table.", stop_radius_m=1.8, max_steps=4),
@@ -225,7 +226,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
                 mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
+                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_p),
                 mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_mixed_inspect),
             ):
@@ -270,7 +271,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
     def test_r8_disambiguation_binding_never_transfers_to_higher_low_score_b(self) -> None:
         """端到端 R8 P0-2：肯定消歧绑定 (K,A,dA=0.20) 时，同帧更高低分 B(0.22) 绝不窃取低分豁免，仅 A 可过。"""
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         with tempfile.TemporaryDirectory() as td:
             daemon = HabitatWorldDaemon(sim=sim, output_dir=td, memory_backend="tree_graph")
             ing = daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
@@ -361,7 +362,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
     def test_r8_conflicting_claim_interrupts_missing_credential_streak(self) -> None:
         """端到端 R8 P0-1：固定帧 缺凭据 A → 冲突引用 B/C → 缺凭据 A → 缺凭据 A，第 4 次不提前终止。"""
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         goal_chair = HabitatObjectGT("obj_c", "chair", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
         tasks = [
             HabitatSubtaskSpec("ep_1_g01", "table", "Find table.", stop_radius_m=1.8, max_steps=4),
@@ -439,7 +440,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
                 mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
+                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_abc),
             ):
                 rep = runner.run_sequential_episode(
@@ -465,7 +466,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         from PIL import Image
         from embodied_navigation.perception.vision_tools import VisionDetection
 
-        sim_blue = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim_blue = DummySimForSubtaskSwitch(depth_val=0.45)
         orig_obs = sim_blue.get_sensor_observations
 
         def _blue_obs():
@@ -537,7 +538,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
                 mock.patch.object(r_desc, "_create_sim", return_value=sim_blue),
-                mock.patch.object(r_desc, "_geodesic_dist", return_value=0.15),
+                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_metal_natural),
             ):
                 rep_desc = r_desc.run_sequential_episode(
@@ -608,7 +609,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
                 mock.patch.object(r_img, "_create_sim", return_value=sim_blue),
-                mock.patch.object(r_img, "_geodesic_dist", return_value=0.15),
+                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(r_img, "_render_reference_goal_image", _render_two_chair_ref),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_blue_chair),
             ):
@@ -665,7 +666,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         """端到端 R9 P0-2：无绑定、部分绑定与处理器先写状态后返错帧均清空消歧状态，走正式门低分 B 接受回调为 0。"""
         from embodied_navigation.agent.tools import verifiers as _verifiers_mod
 
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         with tempfile.TemporaryDirectory() as td:
             daemon = HabitatWorldDaemon(sim=sim, output_dir=td, memory_backend="tree_graph")
             ing = daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
@@ -684,6 +685,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
             attempts: list[object] = []
             gate = _verifiers_mod.ObjectNavFinishVerifier(
+                surface_measurer=mock.Mock(return_value=(0.45, 0.0)),
                 daemon=daemon,
                 target_category="chair",
                 stop_radius_m=1.0,
@@ -765,8 +767,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 self.assertFalse(daemon.latest_disambiguated_ok)
                 self.assertIsNone(getattr(daemon, "latest_disambiguated_object_id", None))
                 self.assertIsNone(getattr(daemon, "latest_disambiguated_det_id", None))
-                with mock.patch.object(_verifiers_mod, "measure_detection_foreground_surface", return_value=(0.45, 0.0)):
-                    res_b = gate(ToolCall(f"fin_b_{idx}", "finish_task", {"target_label": "chair", "object_id": node_b.object_id}))
+                res_b = gate(ToolCall(f"fin_b_{idx}", "finish_task", {"target_label": "chair", "object_id": node_b.object_id}))
                 self.assertFalse(res_b.allowed)
                 self.assertEqual(len(attempts), 0)
 
@@ -774,7 +775,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         """端到端 R9 P0-3：实测 0.10 配普通 segment 回执虚报 0.90 在跨题旁路门下 0 回调；真实高分与精确绑定低分消歧均通过。"""
         from embodied_navigation.agent.tools.embodied_tools import builder as _builder_mod
 
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         goal_chair = HabitatObjectGT("obj_c", "chair", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
         tasks = [
             HabitatSubtaskSpec("ep_1_g01", "table", "Find table.", stop_radius_m=1.8, max_steps=4),
@@ -855,7 +856,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
                     mock.patch.object(runner, "_create_sim", return_value=sim),
-                    mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
+                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest),
                     mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_iv),
                 ):
@@ -884,7 +885,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         from embodied_navigation.agent.tools.embodied_tools import builder as _builder_mod
         from embodied_navigation.perception.vision_tools import VisionDetection
 
-        sim_blue = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim_blue = DummySimForSubtaskSwitch(depth_val=0.45)
         orig_obs = sim_blue.get_sensor_observations
 
         def _blue_obs():
@@ -997,7 +998,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
                     mock.patch.object(r, "_create_sim", return_value=sim_blue),
-                    mock.patch.object(r, "_geodesic_dist", return_value=0.15),
+                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(r, "_render_reference_goal_image", _render_two_chair_ref),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_b),
                     patch_iv,
@@ -1057,7 +1058,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
     def test_r9_p1_6_candidate_scores_cannot_override_metal_attributes(self) -> None:
         """端到端 R9 P1-6：高分候选标签 'wooden chair' 绝不能覆盖对象自身 attributes=('red','metal')（0 回调），真红木椅通过。"""
-        sim = _DummySimForSubtaskSwitch(depth_val=0.45)
+        sim = DummySimForSubtaskSwitch(depth_val=0.45)
         goal_chair = HabitatObjectGT("obj_c", "chair", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
         orig_ingest = HabitatWorldDaemon.ingest_sensor_frame
 
@@ -1127,7 +1128,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
                     mock.patch.object(r, "_create_sim", return_value=sim),
-                    mock.patch.object(r, "_geodesic_dist", return_value=0.15),
+                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest),
                 ):
                     rep = r.run_sequential_episode(
