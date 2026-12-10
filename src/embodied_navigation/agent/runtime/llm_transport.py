@@ -686,27 +686,35 @@ class _SharedCircuitState:
 class _HttpConnectionPool:
     """按来源保留空闲连接，借出期间由一次请求独占。"""
 
-    def __init__(self) -> None:
-        self.idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
+    def __init__(
+        self, max_idle_s: float = 10.0, clock_fn: Callable[[], float] = time.monotonic
+    ) -> None:
+        self.max_idle_s = max_idle_s
+        self._clock_fn = clock_fn
+        self.idle: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
         self.lock = threading.Lock()
 
     def take(
         self, origin: tuple[str, str, int], timeout: float, *, fresh: bool = False
-    ) -> http.client.HTTPConnection:
+    ) -> tuple[http.client.HTTPConnection, bool]:
         if not fresh:
             with self.lock:
                 bucket = self.idle.get(origin)
-                if bucket:
-                    return bucket.pop()
+                while bucket:
+                    conn, saved_at = bucket.pop()
+                    if self._clock_fn() - saved_at > self.max_idle_s:
+                        conn.close()
+                        continue
+                    return conn, True
         scheme, host, port = origin
         factory = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        return factory(host, port, timeout=timeout)
+        return factory(host, port, timeout=timeout), False
 
     def put(self, origin: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
         with self.lock:
             bucket = self.idle.setdefault(origin, [])
-            if len(bucket) < 8:
-                bucket.append(conn)
+            if self.max_idle_s > 0 and len(bucket) < 8:
+                bucket.append((conn, self._clock_fn()))
                 return
         conn.close()
 
@@ -714,7 +722,7 @@ class _HttpConnectionPool:
         with self.lock:
             idle, self.idle = self.idle, {}
         for bucket in idle.values():
-            for conn in bucket:
+            for conn, _ in bucket:
                 conn.close()
 
     def __del__(self) -> None:
@@ -740,12 +748,14 @@ class OpenCodeToolChatClient:
         sleep_fn: Callable[[float], None] | None = None,
         jitter_fn: Callable[[float, float], float] | None = None,
         clock_fn: Callable[[], float] | None = None,
+        pool_max_idle_s: float = 10.0,
+        pool_clock_fn: Callable[[], float] = time.monotonic,
         _circuit_state: _SharedCircuitState | None = None,
     ) -> None:
         self.config = config
         self.sticky_session_route = sticky_session_route
         self._preferred_route = config
-        self._connections = _HttpConnectionPool()
+        self._connections = _HttpConnectionPool(pool_max_idle_s, pool_clock_fn)
         self.disallow_cross_model_fallback = bool(disallow_cross_model_fallback)
         self.expected_model: str = str(
             expected_model if expected_model is not None else (config.model or "")
@@ -899,6 +909,8 @@ class OpenCodeToolChatClient:
             sleep_fn=self._sleep_fn,
             jitter_fn=self._jitter_fn,
             clock_fn=self._clock_fn,
+            pool_max_idle_s=self._connections.max_idle_s,
+            pool_clock_fn=self._connections._clock_fn,
             _circuit_state=self._circuit,
         )
 
@@ -921,6 +933,8 @@ class OpenCodeToolChatClient:
             sleep_fn=self._sleep_fn,
             jitter_fn=self._jitter_fn,
             clock_fn=self._clock_fn,
+            pool_max_idle_s=self._connections.max_idle_s,
+            pool_clock_fn=self._connections._clock_fn,
             _circuit_state=self._circuit,
         )
 
@@ -1309,7 +1323,7 @@ class OpenCodeToolChatClient:
             float(deadline) if deadline is not None else (self._clock_fn() + cfg.timeout_s)
         )
         init_timeout = max(0.05, eff_deadline - self._clock_fn())
-        conn = self._connections.take(origin, init_timeout)
+        conn, reused_conn = self._connections.take(origin, init_timeout)
         resp = None
         reusable = False
         try:
@@ -1338,13 +1352,19 @@ class OpenCodeToolChatClient:
                         conn.sock.settimeout(rem)
                     resp = conn.getresponse()
                     break
-                except (http.client.RemoteDisconnected, EOFError, BrokenPipeError, ConnectionResetError,
-                        ssl.SSLEOFError):
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine, EOFError,
+                        BrokenPipeError, ConnectionResetError, ssl.SSLError) as exc:
                     if reconnect or (lease is not None and lease.is_half_open_probe):
                         raise
+                    if isinstance(exc, ssl.SSLError):
+                        if isinstance(exc, ssl.SSLCertVerificationError) or _is_cert_error_text(str(exc)):
+                            raise
+                        # 新连接沿用原有的意外 EOF 重连规则；其他 TLS 错误仅在复用时静默恢复。
+                        if not reused_conn and not isinstance(exc, ssl.SSLEOFError):
+                            raise
                     conn.close()
                     # 重连只在尚未收到响应头时发生。新连接仍须重新通过物理发送准入。
-                    conn = self._connections.take(origin, init_timeout, fresh=True)
+                    conn, reused_conn = self._connections.take(origin, init_timeout, fresh=True)
             if self._clock_fn() > eff_deadline:
                 raise TimeoutError("request_deadline_exceeded")
             if resp.status >= 400:

@@ -2,10 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import ssl
 import threading
 import unittest
+from unittest import mock
+from urllib.parse import urlsplit
 
 from embodied_navigation.agent.runtime import OpenCodeToolChatClient
 from embodied_navigation.common.llm_config import LlmClientConfig
@@ -71,6 +75,85 @@ def ask(client, content):
 
 
 class TestConnectionPool(unittest.TestCase):
+    def test_reused_connection_recovers_before_response_headers(self):
+        for stage, error in (
+            ("request", ssl.SSLZeroReturnError("TLS connection closed")),
+            ("getresponse", http.client.BadStatusLine("invalid status")),
+            ("getresponse", ssl.SSLError("TLS read failed")),
+        ):
+            with self.subTest(stage=stage, error=type(error).__name__), serve() as (url, requests, _):
+                endpoint = urlsplit(url)
+                origin = ("https", endpoint.hostname, endpoint.port)
+                client = OpenCodeToolChatClient(
+                    config(endpoint._replace(scheme="https").geturl()),
+                    fallback_configs=[config(url)], circuit_failure_threshold=1, max_same_route_retries=0,
+                )
+                self.addCleanup(client.close)
+                spare = mock.Mock()
+                stale = mock.Mock()
+                getattr(stale, stage).side_effect = error
+                client._connections.put(origin, spare)
+                client._connections.put(origin, stale)
+                # 在回环服务上完成重连后的请求，TLS 异常由池中连接确定性触发。
+                with mock.patch("http.client.HTTPSConnection", side_effect=http.client.HTTPConnection) as connect:
+                    self.assertEqual(ask(client, "ok").content, "ok")
+                connect.assert_called_once()
+                stale.close.assert_called_once_with()
+                spare.request.assert_not_called()
+                self.assertEqual([msg for _, msg in requests], ["ok"])
+                self.assertEqual(client.physical_requests, 2)
+                self.assertEqual(client.same_route_retries, 1)
+                self.assertEqual(client.attempt_failures_by_error, {})
+                self.assertEqual(client.retry_backoff_ms_total, 0)
+                self.assertEqual(client.fallback_switches, 0)
+                self.assertEqual(client._circuit.state, "closed")
+
+    def test_reused_connection_certificate_failure_stops_after_one_send(self):
+        origin = ("https", "primary.invalid", 443)
+        for error in (
+            ssl.SSLCertVerificationError("verification failed"),
+            ssl.SSLError("CERTIFICATE_VERIFY_FAILED"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                client = OpenCodeToolChatClient(config("https://primary.invalid"), sleep_fn=self.fail)
+                self.addCleanup(client.close)
+                conn = mock.Mock()
+                conn.request.side_effect = error
+                client._connections.put(origin, conn)
+                with mock.patch("http.client.HTTPSConnection") as connect:
+                    turn = ask(client, "fail")
+                reason = f"transport_error:{type(error).__name__}:certificate_verify_failed"
+                self.assertTrue(turn.fallback)
+                self.assertEqual(turn.error_reason, reason)
+                self.assertEqual(client.attempt_failures_by_error, {reason: 1})
+                conn.request.assert_called_once()
+                connect.assert_not_called()
+                self.assertEqual(client.physical_requests, 1)
+                self.assertEqual(client.same_route_retries, 0)
+
+    def test_idle_timeout_closes_socket_before_next_send(self):
+        with serve() as (url, requests, _):
+            now = [0.0]
+            client = OpenCodeToolChatClient(config(url), pool_max_idle_s=10.0, pool_clock_fn=lambda: now[0])
+            self.addCleanup(client.close)
+            self.assertEqual(ask(client, "warm").content, "warm")
+            endpoint = urlsplit(url)
+            origin = (endpoint.scheme, endpoint.hostname, endpoint.port)
+            now[0] = 10.0
+            conn, reused = client._connections.take(origin, 1.0)
+            self.assertTrue(reused)
+            sock = conn.sock
+            self.assertIsNotNone(sock)
+            client._connections.put(origin, conn)
+            self.assertEqual(ask(client, "reuse").content, "reuse")
+            now[0] += 10.01
+            self.assertEqual(ask(client, "new").content, "new")
+            self.assertEqual(sock.fileno(), -1)
+            self.assertEqual(requests[0][0], requests[1][0])
+            self.assertNotEqual(requests[1][0], requests[2][0])
+            self.assertEqual(client.physical_requests, 3)
+            self.assertEqual(client.same_route_retries, 0)
+
     def test_json_and_chunked_sse_reuse_then_recover_stale_socket(self):
         for stream in (False, True):
             with self.subTest(stream=stream), serve() as (url, requests, state):
