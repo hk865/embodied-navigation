@@ -1,13 +1,20 @@
 """时空记忆的五类不可变事实，几何量始终保留在采集坐标系。"""
 
+from __future__ import annotations
+
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
+from typing import Union
 
 import numpy as np
 
 from embodied_navigation.common.frozen_payload import freeze
 from ..core import validate_rigid_pose
+
+
+DATACLASS_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 
 
 class RigidTransform(tuple):
@@ -40,7 +47,7 @@ def vector(values):
     return xyz
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class ObservationEvent:
     observation_id: str
     ts_ns: int
@@ -58,7 +65,7 @@ class ObservationEvent:
         object.__setattr__(self, "media_refs", freeze(self.media_refs))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class SubmapPoseEvent:
     submap_id: str
     pose_revision: int
@@ -72,7 +79,7 @@ class SubmapPoseEvent:
         object.__setattr__(self, "T_world_submap", RigidTransform(self.T_world_submap))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class EntityObservationEvent:
     event_id: str
     entity_id: str
@@ -102,7 +109,7 @@ class EntityObservationEvent:
         object.__setattr__(self, "kinematics_hint", freeze(self.kinematics_hint))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class StateTransitionEvent:
     event_id: str
     entity_id: str
@@ -122,7 +129,7 @@ class StateTransitionEvent:
         object.__setattr__(self, "evidence_flags", freeze(self.evidence_flags))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **DATACLASS_SLOTS)
 class TopologyEdgeEvent:
     event_id: str
     src_id: str
@@ -143,7 +150,7 @@ class TopologyEdgeEvent:
         object.__setattr__(self, "payload", freeze(self.payload))
 
 
-MemoryEvent = ObservationEvent | SubmapPoseEvent | EntityObservationEvent | StateTransitionEvent | TopologyEdgeEvent
+MemoryEvent = Union[ObservationEvent, SubmapPoseEvent, EntityObservationEvent, StateTransitionEvent, TopologyEdgeEvent]
 
 
 def available_ns(event: MemoryEvent) -> int:

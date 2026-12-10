@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -46,7 +47,10 @@ def format_agent_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[s
 _format_agent_candidates = format_agent_candidates
 
 
-@dataclass(kw_only=True)
+_CONTEXT_INIT = {"kw_only": True} if sys.version_info >= (3, 10) else {"init": False}
+
+
+@dataclass(**_CONTEXT_INIT)
 class MemoryToolContext:
     """跨执行平台共用的记忆检索、视觉与证据上下文。"""
 
@@ -59,6 +63,22 @@ class MemoryToolContext:
     cam_hfov_deg: float = 90.0
     record_zone_annotation_fn: Callable[[str, str], None] | None = None
     obs_seq: int = 0
+
+    if sys.version_info < (3, 10):
+        def __init__(
+            self, *, daemon, active_target_getter, out_root, frames_dir,
+            map_feed_norm=map_feed_norm, approach_norm=approach_norm, cam_hfov_deg=cam_hfov_deg,
+            record_zone_annotation_fn=record_zone_annotation_fn, obs_seq=obs_seq,
+        ):
+            self.daemon = daemon
+            self.active_target_getter = active_target_getter
+            self.out_root = out_root
+            self.frames_dir = frames_dir
+            self.map_feed_norm = map_feed_norm
+            self.approach_norm = approach_norm
+            self.cam_hfov_deg = cam_hfov_deg
+            self.record_zone_annotation_fn = record_zone_annotation_fn
+            self.obs_seq = obs_seq
 
     def next_seq(self) -> int:
         self.obs_seq += 1
@@ -75,7 +95,7 @@ class MemoryToolContext:
         return resolved if resolved.is_file() else None
 
 
-@dataclass(kw_only=True)
+@dataclass(**_CONTEXT_INIT)
 class ToolContext(MemoryToolContext):
     """在同一记忆上下文上提供运动和动作后图像采集。"""
 
@@ -85,6 +105,20 @@ class ToolContext(MemoryToolContext):
     surround_norm: str
     turn_step_val: float
     frame_store: ObservationFrameStore | None = None
+
+    if sys.version_info < (3, 10):
+        def __init__(
+            self, *, step_goal_fn, step_primitives_fn, step_stairs_fn, surround_norm,
+            turn_step_val, frame_store=frame_store, **memory_fields,
+        ):
+            super().__init__(**memory_fields)
+            self.step_goal_fn = step_goal_fn
+            self.step_primitives_fn = step_primitives_fn
+            self.step_stairs_fn = step_stairs_fn
+            self.surround_norm = surround_norm
+            self.turn_step_val = turn_step_val
+            self.frame_store = frame_store
+            self.__post_init__()
 
     def __post_init__(self) -> None:
         self.actuator: LocomotionActuatorPort = WaypointActuator(self.step_goal_fn)

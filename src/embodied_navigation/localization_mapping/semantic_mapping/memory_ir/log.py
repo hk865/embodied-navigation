@@ -1,5 +1,7 @@
 """原子追加日志与固定提交边界的因果读快照。"""
 
+from __future__ import annotations
+
 from bisect import bisect_left
 from collections import ChainMap
 from collections.abc import Iterable, Iterator, Mapping
@@ -8,7 +10,7 @@ from dataclasses import dataclass, field
 from threading import RLock
 
 from .events import (
-    EntityObservationEvent, MemoryEvent, ObservationEvent, StateTransitionEvent,
+    DATACLASS_SLOTS, EntityObservationEvent, MemoryEvent, ObservationEvent, StateTransitionEvent,
     SubmapPoseEvent, TopologyEdgeEvent, available_ns, nonnegative, required_pose_revision,
 )
 
@@ -23,7 +25,7 @@ def event_key(event):
     raise TypeError(f"unsupported memory event: {type(event).__name__}")
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, eq=False, **DATACLASS_SLOTS)
 class MemorySlice:
     """共享追加表，按创建时的末端位置隔离后续补录的旧帧。"""
 
