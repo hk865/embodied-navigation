@@ -7,9 +7,10 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageDraw
 
 from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
@@ -27,6 +28,7 @@ from embodied_navigation.planning.exploration.habitat import (
     measure_depth_bearing_range,
     mem_to_hab,
 )
+from embodied_navigation.planning.exploration.habitat.floorplan import render_floorplan
 from embodied_navigation.agent.adapters.dynanav_streaming import (
     parse_task_decision,
     resolve_thinking_options,
@@ -34,6 +36,40 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
 
 
 class TestHabitatMemoryRunnerPrimitives(unittest.TestCase):
+    def test_floorplan_renders_labels_without_truetype_drawing_apis(self) -> None:
+        """局部图与全局图在位图绘字接口下仍应输出完整的带标注 PNG。"""
+        zones = [
+            {"zone_id": "a", "center_xyz": (-2, 2, 0), "primary_label": "hall",
+             "connected_regions": [{"to": "b", "via": "open_passage"}]},
+            {"zone_id": "b", "center_xyz": (2, 2, 0), "primary_label": "office"},
+        ]
+        objects = [{"world_xyz": (2, -2, 0), "label": "lamp"}]
+        candidates = [{"xy": (-2, -2), "id": "M1"}]
+        error = ValueError("Only supported for TrueType fonts")
+        original_text = ImageDraw.ImageDraw.text
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(ImageDraw.ImageDraw, "textbbox", side_effect=error), \
+                patch.object(ImageDraw.ImageDraw, "textlength", side_effect=error):
+            for view, extent, expected_size in (("local", 5, (404, 418)), ("global", None, (509, 523))):
+                with self.subTest(view=view), patch.object(
+                    ImageDraw.ImageDraw, "text", autospec=True, side_effect=original_text,
+                ) as draw_text:
+                    out = render_floorplan(
+                        Path(td) / f"{view}.png", {(-1, -1): 0, (0, 0): 1}, 1,
+                        (), (0, 0, 0), 0, candidates, half_extent=extent, zones=zones, objects=objects,
+                    )
+                    self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                    with Image.open(out) as image:
+                        image.load()
+                        self.assertEqual(image.size, expected_size)
+                        if view == "global":
+                            self.assertIn(ImageColor.getrgb("#60a5fa"), image.getdata())
+                    labels = {call.args[2] for call in draw_text.call_args_list}
+                    self.assertIn("M1", labels)
+                    self.assertTrue(all("anchor" not in call.kwargs for call in draw_text.call_args_list))
+                    if view == "global":
+                        self.assertTrue({"a~:hall", "b~:office", "lamp", "X (m)", "Y (m)"} <= labels)
+
     def test_map_parallel_rendering_preserves_dimensions_markers_and_floor(self) -> None:
         grid = DepthOccupancyGrid()
         grid._grids[0] = {(x, y): int(y % 13 == 2) for x in range(100) for y in range(20)}

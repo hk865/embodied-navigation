@@ -44,6 +44,26 @@ def _layout(xmin, xmax, ymin, ymax, plot_width, plot_height, local):
     return xticks, yticks, round(left + pad), canvas_width, canvas_height
 
 
+def _text_bounds(font, text):
+    """返回相对默认绘制原点的文字边界，兼容旧版 Pillow 的位图字体。"""
+    if hasattr(font, "getbbox"):
+        return font.getbbox(text)
+    width, height = font.getsize(text)
+    return 0, 0, width, height
+
+
+def _draw_label(draw, pos, text, font, fill, *, x_align=0, y_align=0, background=None, outline=None):
+    """按文字框的比例定位，0、0.5、1 分别对应起边、中心和末边。"""
+    left, top, right, bottom = _text_bounds(font, text)
+    width, height = right - left, bottom - top
+    x = round(pos[0] - x_align * width)
+    y = round(pos[1] - y_align * height)
+    if background is not None:
+        draw.rectangle((x, y, x + width, y + height), fill=background, outline=outline)
+    # 新版默认字体的字形可能偏离绘制原点，须将字形边界对齐到背景框。
+    draw.text((x - left, y - top), text, font=font, fill=fill)
+
+
 def _draw_semantics(draw, pixel, zones, objects, rz, font, size) -> None:
     same_floor = [
         z for z in zones if isinstance(z.get("center_xyz"), (list, tuple))
@@ -85,9 +105,8 @@ def _draw_semantics(draw, pixel, zones, objects, rz, font, size) -> None:
         label = str(zone.get("primary_label") or zone.get("zone_type") or "open")[:14]
         status = "*" if zone.get("status") == "inspected_closeup" else "~"
         text = f"{key}{status}:{label}"
-        pos = positions[key]
-        draw.rectangle(draw.textbbox(pos, text, anchor="mm", font=font), fill="#0f172a", outline="#334155")
-        draw.text(pos, text, anchor="mm", font=font, fill="#93c5fd")
+        _draw_label(draw, positions[key], text, font, "#93c5fd", x_align=0.5, y_align=0.5,
+                    background="#0f172a", outline="#334155")
 
     for obj in objects[:16]:
         xyz, label = obj.get("world_xyz"), str(obj.get("label") or "").strip()
@@ -186,24 +205,25 @@ def render_floorplan(
         else:
             draw.ellipse((x-6, y-6, x+6, y+6), fill=color, outline="black")
         pos = pixel(float(xy[0]) + 0.14, float(xy[1]) + 0.14)
-        draw.rectangle(draw.textbbox(pos, str(cid), anchor="ls", font=font), fill=color)
-        draw.text(pos, str(cid), anchor="ls", font=font, fill="white")
+        _draw_label(draw, pos, str(cid), font, "white", y_align=1, background=color)
 
     title = f"2D Depth Map (z={rz:.2f}m)" if local else f"Global 2.5D Floorplan (z={rz:.2f}m | 1 div=grid m)"
-    full_width = max(canvas_width, math.ceil(draw.textlength(title, font=font)) + 22)
+    title_left, _, title_right, _ = _text_bounds(font, title)
+    full_width = max(canvas_width, title_right - title_left + 22)
     left += (full_width - canvas_width) // 2
     canvas = Image.new("RGB", (full_width, canvas_height), "#15181e")
     canvas.paste(plot, (left, top))
     labels = ImageDraw.Draw(canvas)
-    labels.text((left + width/2, 14), title, font=font, fill="white", anchor="mm")
+    _draw_label(labels, (left + width/2, 14), title, font, "white", x_align=0.5, y_align=0.5)
     for tick in xticks:
         x, _ = pixel(tick, ry)
-        labels.text((left + x, top + height + 5), f"{tick:g}", anchor="mt", font=font, fill="white")
+        _draw_label(labels, (left + x, top + height + 5), f"{tick:g}", font, "white", x_align=0.5)
     for tick in yticks:
         _, y = pixel(rx, tick)
-        labels.text((left - 5, top + y), f"{tick:g}", anchor="rm", font=font, fill="white")
+        _draw_label(labels, (left - 5, top + y), f"{tick:g}", font, "white", x_align=1, y_align=0.5)
     if not local:
-        labels.text((left + width/2, canvas.height - 10), "X (m)", font=font, fill="#cbd5e1", anchor="mm")
+        _draw_label(labels, (left + width/2, canvas.height - 10), "X (m)", font, "#cbd5e1",
+                    x_align=0.5, y_align=0.5)
         labels.text((3, top + height/2 - 12), "Y (m)", font=font, fill="#cbd5e1")
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
