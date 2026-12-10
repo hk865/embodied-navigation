@@ -27,7 +27,7 @@ from embodied_navigation.agent.tools import (
     build_agent_tools,
     replay_run_directory,
 )
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     handle_observe_landmark,
     handle_query_world,
@@ -78,11 +78,11 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 strict_ingest_parity=True,
             )
             d_bad.set_active_target("chair")
-            req_before = d_bad._vision_request
+            req_before = d_bad.vision_request
             with self.assertRaises(StrictIngestParityError):
                 d_bad.ingest_sensor_frame(force_keyframe=True, active_target="sofa")
-            self.assertEqual(d_bad._active_target, "chair")
-            self.assertEqual(d_bad._vision_request, req_before)
+            self.assertEqual(d_bad.active_target, "chair")
+            self.assertEqual(d_bad.vision_request, req_before)
             self.assertEqual(sum(len(g) for g in d_bad.occ_grid._grids.values()), 0)
 
             # 2) end-to-end: mixed benchmark 拒跑 + StrictIngestParityError -> crashed -> summary -> resume + front 阳性对照
@@ -347,7 +347,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             kf_before_rot = d_nod.current_kf_id
             sim_nod.agents[0].yaw_hab_rad = math.pi / 2.0
             sim_nod.obs["depth_sensor"] = depth_box
-            lm_ctx_rot = _ToolContext(
+            lm_ctx_rot = ToolContext(
                 daemon=d_nod,
                 active_target_getter=lambda: "chair",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -404,7 +404,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
             kf1 = daemon.current_kf_id
             assert kf1 is not None
-            t1 = daemon._last_ledger_ts_ns
+            t1 = daemon.events.ledger_ns
             self.assertEqual(daemon.query_world_memory("chair", pose_revision=0), q_empty_rev0)
 
             # 另一台非空 daemon：rev=0 首查后再追加新观测，完整 query_world_memory 与 causal_prefix_query 结果必须保持完全一致
@@ -432,7 +432,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 ingest_views="front",
             )
             d_pub_first.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
-            t_pf0 = d_pub_first._last_ledger_ts_ns
+            t_pf0 = d_pub_first.events.ledger_ns
             sid_pf = next(iter(d_pub_first._submap_poses_world))
             d_pub_first.reproject_pose_revision({sid_pf: _se3_zup((1.0, 0.0, 0.0), 0.0)}, pose_revision=1)
             q_pf0 = d_pub_first.query_world_memory("chair", pose_revision=0)
@@ -481,7 +481,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
 
             # 非法参数类型（含显式 None、"1"、bool、float）必须被 handle_query_world 拒绝且不触碰实时 agent_pose
             active_tgt_holder = ["chair"]
-            ctx = _ToolContext(
+            ctx = ToolContext(
                 daemon=daemon,
                 active_target_getter=lambda: active_tgt_holder[0],
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -505,7 +505,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     self.assertTrue(res_bad_rev.is_error)
                 res_unpub = handle_query_world(ctx, ToolCall("qunpub", "query_world", {"query": "chair", "pose_revision": 9}))
                 self.assertTrue(res_unpub.is_error)
-                t_latest = int(daemon._last_ledger_ts_ns)
+                t_latest = int(daemon.events.ledger_ns)
                 res_future = handle_query_world(ctx, ToolCall("qfut", "query_world", {"query": "chair", "as_of_ns": t_latest + 999_000_000}))
                 self.assertTrue(res_future.is_error)
 
@@ -605,7 +605,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     verified_instance_id=None,
                 )
             )
-            daemon._last_ledger_ts_ns = max(int(daemon._last_ledger_ts_ns), int(disc_kf3[0].learned_ns) + 50)
+            daemon.events.ledger_ns = max(int(daemon.events.ledger_ns), int(disc_kf3[0].learned_ns) + 50)
             hq_raw_tie = handle_query_world(
                 ctx,
                 ToolCall("q_raw_tie", "query_world", {"query": "toaster", "as_of_ns": int(disc_kf3[0].learned_ns) + 50}),
@@ -1205,21 +1205,21 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             )
             d_cv.ingest_sensor_frame(force_keyframe=True, active_target="chair")
             Path(d_cv.current_depth_path).write_bytes(b"corrupt")  # type: ignore[arg-type]
-            req_b4_str = d_cv._vision_request
+            req_b4_str = d_cv.vision_request
             seq_b4_str = d_cv.memory._next_step_seq
             saved_depth_cv = d_cv.sim.obs["depth_sensor"]
             d_cv.sim.obs["depth_sensor"] = np.full((64, 64), "2.0")
             d_cv.run_contrastive_vision(["table"], active_target="table")
-            self.assertEqual(d_cv._active_target, "chair")
-            self.assertEqual(d_cv._vision_request, req_b4_str)
+            self.assertEqual(d_cv.active_target, "chair")
+            self.assertEqual(d_cv.vision_request, req_b4_str)
             self.assertEqual(d_cv.memory._next_step_seq, seq_b4_str)
             d_cv.sim.obs["depth_sensor"] = saved_depth_cv
             d_cv.sim.obs.pop("color_sensor", None)
-            req_b4 = d_cv._vision_request
+            req_b4 = d_cv.vision_request
             seq_b4 = d_cv.memory._next_step_seq
             d_cv.run_contrastive_vision(["table"], active_target="table")
-            self.assertEqual(d_cv._active_target, "chair")
-            self.assertEqual(d_cv._vision_request, req_b4)
+            self.assertEqual(d_cv.active_target, "chair")
+            self.assertEqual(d_cv.vision_request, req_b4)
             self.assertEqual(d_cv.memory._next_step_seq, seq_b4)
 
             # 跨子图 memory_carryover=False 时 preserve_ingest_telemetry=True 清理占据图与运动索引且保留视角遥测
@@ -1458,7 +1458,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             q_live_after_topo = daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0])
             self.assertGreater(int(q_live_after_topo["as_of_ns"]), t_snap)
             self.assertEqual(daemon.query_world_memory("chair", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_snap), q_hist_t_snap)
-            iso_old, _ = daemon._build_isolated_prefix_retriever(t_snap, 0)
+            iso_old, _ = daemon.memory_views.isolated_prefix_retriever(t_snap, 0)
             self.assertIsNotNone(iso_old.graph._edge_at("topo_skel:stair_stair_iso", t_snap, 0))
             self.assertNotIn("topo_skel:stair_stair_v2", iso_old.graph._edge_history)
             self.assertFalse(
@@ -1467,7 +1467,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     for e in iso_old.graph.outgoing_edges("floor:floor_0", as_of_ns=t_snap, pose_revision=0)
                 )
             )
-            iso_new, _ = daemon._build_isolated_prefix_retriever(int(q_live_after_topo["as_of_ns"]), 0)
+            iso_new, _ = daemon.memory_views.isolated_prefix_retriever(int(q_live_after_topo["as_of_ns"]), 0)
             self.assertIsNotNone(iso_new.graph._edge_at("topo_skel:stair_stair_v2", int(q_live_after_topo["as_of_ns"]), 0))
 
             sid = next(iter(daemon._submap_poses_world))
@@ -1505,7 +1505,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             live_vox = daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid)
             self.assertIsNotNone(live_vox)
             np.testing.assert_allclose(live_vox.p_submap, [5.5, -1.2, 0.3], atol=1e-5)  # type: ignore[union-attr]
-            iso_after_lu, _ = daemon._build_isolated_prefix_retriever(int(q_after_topo_lu["as_of_ns"]), 1)
+            iso_after_lu, _ = daemon.memory_views.isolated_prefix_retriever(int(q_after_topo_lu["as_of_ns"]), 1)
             iso_xyz, _ = iso_after_lu.graph.resolve_node_world_xyz(iso_after_lu.graph._nodes[target_geom_nid])
             np.testing.assert_allclose(iso_xyz, live_xyz, atol=1e-5)  # type: ignore[arg-type]
 
@@ -1538,13 +1538,13 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 daemon.causal_ledger,
                 hybrid_store=daemon.hybrid_store,
                 hybrid_published_ns=daemon.hybrid_store.published_ns,
-                as_of_ns=int(daemon._last_ledger_ts_ns),
+                as_of_ns=int(daemon.events.ledger_ns),
                 pose_revision=1,
             )
             snap_before_err = daemon.tree_retriever.graph._nodes[target_geom_nid].snapshots[-1].p_submap.copy()  # type: ignore[union-attr]
             vox_before_err = daemon.tree_retriever.voxel_index._resolve_entity_state(target_geom_nid).p_submap.copy()  # type: ignore[union-attr]
             # 1) 不重聚（_hybrid_dirty=False）时存在两个候选，匹配数量 len(matches)==2 -> ambiguous ValueError
-            daemon._hybrid_dirty = False
+            daemon.memory_views._hybrid_dirty = False
             with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
                 daemon.reproject_pose_revision(
                     {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
@@ -1561,7 +1561,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 vox_before_err,
             )
             # 2) 重聚（_hybrid_dirty=True）后合并回单个集群时，传入两个相邻键 -> many-to-one collision ValueError
-            daemon._hybrid_dirty = True
+            daemon.memory_views._hybrid_dirty = True
             with self.assertRaisesRegex(ValueError, "many-to-one local anchor collision"):
                 daemon.reproject_pose_revision(
                     {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
@@ -1775,7 +1775,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             )
             d_lm.ingest_sensor_frame(force_keyframe=True, active_target="chair")
             kf_init = d_lm.current_kf_id
-            lm_ctx = _ToolContext(
+            lm_ctx = ToolContext(
                 daemon=d_lm,
                 active_target_getter=lambda: "chair",
                 step_goal_fn=lambda g: {"status": "completed"},

@@ -15,15 +15,13 @@ from pathlib import Path
 
 import numpy as np
 
+from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.navigation.robogauge.route_tracker import clip, wrap
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
 
 
 def atomic_json(path, payload):
-    path = Path(path)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
-    temporary.replace(path)
+    atomic_write_json(path, payload, allow_nan=False)
 
 
 class ContinuousScanFollower:

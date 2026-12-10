@@ -57,59 +57,6 @@ def _validate_pose_source(pose_source: str) -> str:
     return cleaned
 
 
-def _convert_memory_delta_to_arbiter(delta: Any) -> SceneDelta | None:
-    """Translate semantic_mapping ``SceneDelta`` into Mainline 1 ``arbiter.SceneDelta``."""
-    kind = str(getattr(delta, "delta_kind", ""))
-    reason = str(getattr(delta, "reason", ""))
-    obs_id = str(getattr(delta, "observation_id", "")).strip()
-    if not obs_id:
-        return None
-    if reason == "not_visible":
-        return None
-
-    pose_rev = int(getattr(delta, "pose_revision", 0))
-    conf = float(getattr(delta, "confidence", 0.0))
-    entity_id = getattr(delta, "entity_id", None)
-    label = getattr(delta, "label", None)
-    world_xyz = getattr(delta, "world_xyz", None)
-    valid_until_ns = getattr(delta, "valid_until_ns", None)
-    valid_until_s = float(valid_until_ns) * 1e-9 if valid_until_ns is not None else None
-
-    if kind == "target_stale" or reason in ("observed_empty_at_old_pose", "moved_from_old_pose"):
-        arb_kind = "target_stale"
-        ev_status = (
-            "observed_empty_at_old_pose"
-            if reason == "observed_empty_at_old_pose"
-            else "observed"
-        )
-    elif reason == "identity_swapped":
-        arb_kind = "target_candidate"
-        ev_status = "identity_swapped"
-    elif kind in ("target_candidate", "place_discovered"):
-        arb_kind = kind
-        ev_status = "observed"
-    else:
-        return None
-
-    return SceneDelta(
-        kind=arb_kind,
-        observation_id=obs_id,
-        pose_revision=pose_rev,
-        confidence=conf,
-        valid_until_s=valid_until_s,
-        evidence_status=ev_status,
-        target_id=str(entity_id) if entity_id is not None else None,
-        label=str(label) if label is not None else None,
-        goal_xyz_m=(
-            (float(world_xyz[0]), float(world_xyz[1]), float(world_xyz[2]))
-            if world_xyz is not None
-            else None
-        ),
-        causal_valid=True,
-        reason=reason,
-    )
-
-
 @dataclass(frozen=True)
 class FourDLoopStepInput:
     """Single synchronized sensor/4D/loop step input into ``FourDEmbodiedLoop``."""
@@ -541,11 +488,7 @@ class FourDEmbodiedLoop:
             pose_revision=pose_revision,
         )
         self._delta_cursor = max(self._delta_cursor, int(next_cursor))
-        arb_deltas: list[SceneDelta] = []
-        for d in raw_deltas:
-            conv = _convert_memory_delta_to_arbiter(d)
-            if conv is not None:
-                arb_deltas.append(conv)
+        arb_deltas = [event for delta in raw_deltas if (event := delta.as_task_event()) is not None]
 
         # If our active target instance was identity_swapped to a different true instance,
         # emit a high-confidence observed target_candidate delta so arbiter preempts cleanly.

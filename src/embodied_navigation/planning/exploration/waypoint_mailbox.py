@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.common.runtime_io import atomic_write_json, read_json
 from embodied_navigation.common.state_contract import FORBIDDEN_POSE_SOURCES
 from embodied_navigation.navigation.yaw_action import (
     LOCAL_ACTION_BOUNDS,
@@ -52,14 +52,6 @@ GLOBAL_ACTION_STATUS = {"terminal": "terminal", "hold": "held"}
 def mailbox_for(run_dir: str | Path, mailbox: str | Path | None = None) -> Path:
     """Resolve the mailbox directory for one run."""
     return Path(mailbox) if mailbox else Path(run_dir) / DEFAULT_MAILBOX_NAME
-
-
-def read_json(path: str | Path, default: Any = None) -> Any:
-    """Read a JSON file, returning default when it does not exist or is invalid."""
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return default
 
 
 def run_id_for(mailbox: str | Path) -> str:

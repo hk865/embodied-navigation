@@ -273,15 +273,10 @@ class OperatorGridExportTests(unittest.TestCase):
 
     def test_a_oversized_export_or_image_is_refused(self):
         accumulator = self._accumulator()
-        original = client.OPERATOR_GRID_MAX_CELLS
-        client.OPERATOR_GRID_MAX_CELLS = 5
-        try:
-            with tempfile.TemporaryDirectory() as temporary:
-                with self.assertRaises(ValueError):
-                    self._export(accumulator, temporary)
-                self.assertTrue(accumulator.grid_for(0).cells())
-        finally:
-            client.OPERATOR_GRID_MAX_CELLS = original
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ValueError):
+                self._export(accumulator, temporary, max_cells=5)
+            self.assertTrue(accumulator.grid_for(0).cells())
         with tempfile.TemporaryDirectory() as temporary:
             info = self._export(accumulator, temporary)
             with self.assertRaises(RuntimeError):

@@ -14,12 +14,8 @@ from scipy.sparse.csgraph import connected_components
 
 ROOT = Path(__file__).resolve().parents[2]
 LONG_SCRIPTS = {
-    "scripts/dynanav_exploration/review_generation.py": 375,
-    "scripts/explore_waypoint_client.py": 1964,
-    "scripts/reconstruct_dynanav_slam_map.py": 602,
     "scripts/run_dynanav_lio.sh": 684,
     "scripts/run_dynanav_native_exploration.sh": 648,
-    "scripts/summarize_dynanav_experiment.py": 414,
 }
 LOCAL_PATH = re.compile(
     rb"(?:/(?:home|media|Users|Volumes)/[\w-]+(?=/|\b)|/mnt/[a-zA-Z]/|(?<![\w])[a-zA-Z]:[\\/])"
@@ -63,14 +59,17 @@ class ArchitectureGuards(unittest.TestCase):
         self.assertEqual(violations, [])
 
     def test_python_file_sizes(self):
-        legacy_backend = Path("src/embodied_navigation/localization_mapping/backend/backend.py")
-        limits = {legacy_backend: 123_810}
         self.assertEqual([
             str(path) for path in self.files if path.suffix == ".py"
-            and (ROOT / path).stat().st_size > limits.get(path, 105_000)
+            and (ROOT / path).stat().st_size > 105_000
         ], [])
 
+    def test_backend_orchestration_size(self):
+        backend = ROOT / "src/embodied_navigation/localization_mapping/backend/backend.py"
+        self.assertLess(len(backend.read_bytes().splitlines()), 600)
+
     def test_script_lengths(self):
+        self.assertTrue(all(name.endswith(".sh") for name in LONG_SCRIPTS))
         oversize = [
             path.as_posix() for path in self.files if path.parts[0] == "scripts"
             and path.suffix.lower() != ".md"
@@ -83,16 +82,24 @@ class ArchitectureGuards(unittest.TestCase):
         modules = {module_name(p): p for p in paths if p.parts[0] in {"src", "scripts"}}
         indices = {name: index for index, name in enumerate(modules)}
         rows, columns = [], []
-        private_imports = private_patches = 0
+        private_imports = private_patches = protocols = 0
         for path in paths:
             name = module_name(path)
             package = name if path.stem == "__init__" else name.rpartition(".")[0]
             for node in ast.walk(ast.parse((ROOT / path).read_bytes(), filename=str(path))):
+                if isinstance(node, ast.ClassDef) and path.parts[0] == "src":
+                    for base in node.bases:
+                        parent = base.value if isinstance(base, ast.Subscript) else base
+                        if getattr(parent, "id", getattr(parent, "attr", None)) == "Protocol":
+                            protocols += 1
+                            break
                 if isinstance(node, (ast.ImportFrom, ast.Import)):
                     if isinstance(node, ast.ImportFrom):
                         private_imports += sum(alias.name.startswith("_") for alias in node.names)
                     if modules.get(name) == path:
                         for target in dependencies(node, package):
+                            if target.startswith("scripts."):
+                                target = target.removeprefix("scripts.")
                             if target not in modules and isinstance(node, ast.ImportFrom):
                                 target = target.rpartition(".")[0]
                             if target in indices:
@@ -110,13 +117,13 @@ class ArchitectureGuards(unittest.TestCase):
         size = len(indices)
         graph = coo_matrix(([1] * len(rows), (rows, columns)), shape=(size, size)).tocsr()
         _, labels = connected_components(graph, directed=True, connection="strong")
+        self.assertEqual([name for name, i in indices.items() if graph[i, i]], [])
         component_sizes = Counter(labels)
-        cyclic_tool_modules = [
-            name for name, index in indices.items()
-            if name.startswith("embodied_navigation.agent.tools") and component_sizes[labels[index]] > 1
-        ]
-        self.assertEqual(cyclic_tool_modules, [], "具身工具层重新引入循环依赖")
-        cycles = sum(count > 1 for count in component_sizes.values())
-        self.assertLessEqual(cycles, 5, "生产模块之间的强连通分量数量增加")
-        self.assertLessEqual(private_imports, 309, "跨文件私有导入数量增加")
-        self.assertLessEqual(private_patches, 77, "针对私有属性的补丁数量增加")
+        cycles = sorted(
+            [name for name, index in indices.items() if labels[index] == label]
+            for label, count in component_sizes.items() if count > 1
+        )
+        self.assertEqual(cycles, [], "生产模块与脚本之间存在循环依赖")
+        self.assertGreaterEqual(protocols, 12)
+        self.assertLessEqual(private_imports, 160, "跨文件私有导入数量增加")
+        self.assertLessEqual(private_patches, 20, "针对私有属性的补丁数量增加")

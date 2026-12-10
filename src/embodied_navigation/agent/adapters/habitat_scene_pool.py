@@ -30,6 +30,8 @@ from typing import Any, Callable, Sequence, TypeVar
 
 import numpy as np
 
+from .scene_vision_cache import SceneVisionCache, SceneVisionProvider
+from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import ReferenceStateRestoreError
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
@@ -40,10 +42,6 @@ from embodied_navigation.planning.exploration.habitat import (
 T = TypeVar("T")
 
 _SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
-class ReferenceStateRestoreError(RuntimeError):
-    """参考相机采集失败后无法恢复共享仿真状态的异常。"""
 
 
 @dataclass
@@ -204,6 +202,7 @@ class SharedHabitatSceneHost:
         gt_seed: int = 42,
         gt_max_view_dist_m: float = 1.8,
     ) -> None:
+        self.vision_cache = SceneVisionCache()
         self._sim_factory = sim_factory
         self._target_categories = tuple(
             sorted({str(c).strip().lower() for c in target_categories if str(c).strip()})
@@ -240,6 +239,9 @@ class SharedHabitatSceneHost:
         if self._startup_exc is not None:
             self._owner_thread.join(timeout=15.0)
             raise self._startup_exc
+
+    def cached_vision(self, provider: Any, scene_id: str, endpoint: str = "") -> SceneVisionProvider:
+        return SceneVisionProvider(provider, self.vision_cache, scene_id, endpoint)
 
     def _assert_not_owner_thread(self) -> None:
         if threading.get_ident() == self._owner_thread.ident:
@@ -439,6 +441,7 @@ def run_concurrent_scene_sessions(
     gpu_device_id: int = 0,
     gt_num_samples: int = 260,
     gt_seed: int = 42,
+    share_vision_cache: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """在单个已加载的 Habitat 场景上并发运行多个独立的 Agent 会话。
 
@@ -529,6 +532,8 @@ def run_concurrent_scene_sessions(
                 if resolved_vision_endpoint
                 else vision_client
             )
+            if share_vision_cache and worker_vision is not None:
+                worker_vision = host.cached_vision(worker_vision, str(scene_id), resolved_vision_endpoint)
             sess_runner = HabitatAgentRunner(
                 scene_dataset_config=scene_dataset_config,
                 scene_id=scene_id,
@@ -564,6 +569,7 @@ def run_concurrent_scene_sessions(
             return name, rep
 
         workers = max(1, min(int(max_workers), len(validated_specs)))
+        validated_specs.sort(key=lambda spec: sum(st.max_primitive_steps for st in spec[2]), reverse=True)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             fut_to_meta = {
                 pool.submit(_run_one, name, sess_dir, subs, seed): (name, seed)

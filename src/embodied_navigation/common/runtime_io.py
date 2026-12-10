@@ -6,6 +6,7 @@ expires at the unchanged consumer watchdog, rather than becoming fresh on write.
 
 from __future__ import annotations
 import json
+from typing import Any
 import os
 from pathlib import Path
 import queue
@@ -14,10 +15,28 @@ import threading
 import time
 
 
-def atomic_write_json(path, payload):
-    """Write payload as JSON to path through an exclusive same-directory replace."""
+def load_json(path: str | Path) -> Any:
+    """严格读取 JSON 文件，保留文件和解码异常。"""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def read_json(path: str | Path, default: Any = None) -> Any:
+    """读取一次文件快照，读取或解码失败时返回默认值。"""
+    try:
+        return load_json(path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default
+
+
+def atomic_write_json(path, payload, **json_options):
+    """在同目录写入完整 JSON 后原子替换；调用方可指定原有编码格式。"""
+    options = json_options or {"sort_keys": True, "separators": (",", ":")}
+    atomic_write_text(path, json.dumps(payload, **options))
+
+
+def atomic_write_text(path, data):
+    """用独立临时文件发布已经编码好的文本。"""
     path = Path(path)
-    data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     fd, temporary = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
     )
@@ -75,9 +94,7 @@ class EvidenceWriter:
         path = Path(path)
 
         def write():
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(content)
-            tmp.replace(path)
+            atomic_write_text(path, content)
 
         self.enqueue(write)
 

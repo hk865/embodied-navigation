@@ -102,11 +102,11 @@ def icp_point_to_plane(
     T_c = T.copy()
     T_c[:3, 3] -= center
     tree = cKDTree(target_c)
-    normals = _normals(target_c, tree)
+    normals = estimate_normals(target_c, tree)
     last_body_h = np.zeros((6, 6), dtype=np.float64)
     for _ in range(iterations):
         moved = transform_points(T_c, source)
-        points, residual, plane = _correspondences(moved, target_c, normals, tree, max_correspondence_m)
+        points, residual, plane = plane_correspondences(moved, target_c, normals, tree, max_correspondence_m)
         if len(points) < MIN_POINTS:
             T_out = T_c.copy()
             T_out[:3, 3] += center
@@ -181,7 +181,7 @@ def icp_point_to_plane(
     return IcpResult(T_out, res.fitness, res.rmse_m, res.converged, hessian=res.hessian)
 
 
-def _normals(points: np.ndarray, tree: cKDTree) -> np.ndarray:
+def estimate_normals(points: np.ndarray, tree: cKDTree) -> np.ndarray:
     """Unit normals: smallest-eigenvalue direction of each k-neighbourhood."""
     _, neighbors = tree.query(points, k=NORMAL_NEIGHBORS)
     groups = points[neighbors]
@@ -190,7 +190,7 @@ def _normals(points: np.ndarray, tree: cKDTree) -> np.ndarray:
     return vectors[:, :, 0]
 
 
-def _correspondences(moved, target, normals, tree, max_distance):
+def plane_correspondences(moved, target, normals, tree, max_distance):
     """Inlier source points, their signed plane residuals, and target normals."""
     distance, nearest = tree.query(moved, distance_upper_bound=max_distance)
     inlier = np.isfinite(distance)
@@ -212,7 +212,7 @@ def _score(
     return_hessian: bool = False,
     fallback_hessian: np.ndarray | None = None,
 ) -> IcpResult:
-    points, residual, plane = _correspondences(transform_points(T, source), target, normals, tree, max_distance)
+    points, residual, plane = plane_correspondences(transform_points(T, source), target, normals, tree, max_distance)
     fitness = len(points) / len(source)
     rmse = float(np.sqrt(np.mean(residual**2))) if len(points) else float("inf")
     hess = None

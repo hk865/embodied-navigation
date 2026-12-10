@@ -587,6 +587,13 @@ class TestSurroundViewsMapFeedsAndPixelGoal(unittest.TestCase):
                     }
 
             class _FakeDaemon:
+                def read_observation(self):
+                    return self.sim.get_sensor_observations()
+
+                def sensor_poses(self):
+                    from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+                    return capture_sensor_poses(self.sim)
+
                 def __init__(self) -> None:
                     self.sim = _FakeSim()
                     self.output_dir = out_dir

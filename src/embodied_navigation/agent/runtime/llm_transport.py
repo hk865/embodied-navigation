@@ -218,7 +218,7 @@ def _resolve_model_family(model_id: str) -> str:
     return raw
 
 
-def _is_same_model_family(primary_model: str, candidate_model: str) -> bool:
+def is_same_model_family(primary_model: str, candidate_model: str) -> bool:
     """判断备用路由与主路由是否为精确同模型或经核验的同模型双网关别名。"""
     f1 = _resolve_model_family(primary_model)
     f2 = _resolve_model_family(candidate_model)
@@ -753,7 +753,7 @@ class OpenCodeToolChatClient:
         if (
             self.disallow_cross_model_fallback
             and self.expected_model
-            and not _is_same_model_family(self.expected_model, config.model or "")
+            and not is_same_model_family(self.expected_model, config.model or "")
         ):
             raise ValueError(
                 f"Primary model {config.model!r} does not match expected model {self.expected_model!r}"
@@ -762,7 +762,7 @@ class OpenCodeToolChatClient:
         allowed_fallbacks: list[LlmClientConfig] = []
         blocked_fallbacks: list[str] = []
         for fb in fallback_configs:
-            if self.disallow_cross_model_fallback and not _is_same_model_family(
+            if self.disallow_cross_model_fallback and not is_same_model_family(
                 target_model_anchor, fb.model or ""
             ):
                 blocked_fallbacks.append(f"{fb.provider}:{fb.model}")
@@ -945,7 +945,7 @@ class OpenCodeToolChatClient:
                 self.served_model_missing_turns += 1
             return turn
         expected = self.expected_model or (self.config.model or "")
-        if self.disallow_cross_model_fallback and expected and not _is_same_model_family(
+        if self.disallow_cross_model_fallback and expected and not is_same_model_family(
             expected, served
         ):
             err_msg = (
@@ -1430,7 +1430,7 @@ class OpenCodeToolChatClient:
                         if (
                             self.disallow_cross_model_fallback
                             and expected_anchor
-                            and not _is_same_model_family(expected_anchor, chunk_model)
+                            and not is_same_model_family(expected_anchor, chunk_model)
                         ):
                             dt_ms = (time.perf_counter() - t0) * 1000.0
                             return AssistantTurn(
@@ -1900,3 +1900,5 @@ class JsonDecisionTransport:
     ) -> str:
         raw = b"".join(self._response_chunks(conn, resp, deadline, cancel_token)).decode("utf-8")
         return _extract_choice_content(json.loads(raw))
+
+_is_same_model_family = is_same_model_family

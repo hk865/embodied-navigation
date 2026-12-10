@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 
@@ -135,7 +134,7 @@ class BoundedMeasuredSubmapsTests(unittest.TestCase):
         backend.ingest(ok_kf)
         ev_bad = backend.ingest(bad_kf)
         self.assertIn("error", ev_bad)
-        self.assertEqual([f.key for f in backend._source_frames], [(1, 1)])
+        self.assertEqual([f.key for f in backend.source_frames], [(1, 1)])
 
 
 class SoftSurfaceGateTests(unittest.TestCase):
@@ -253,11 +252,11 @@ class SoftSurfaceGateTests(unittest.TestCase):
                 Keyframe((1, idx), idx * 1_000_000_000, T, np.eye(4), transform_points(np.linalg.inv(T), room))
             )
             self.assertNotIn("error", ev)
-        self.assertTrue(backend._last_loop_query_keys)
-        self.assertTrue(backend._last_loop_target_keys)
+        self.assertTrue(backend.last_loop_query_keys)
+        self.assertTrue(backend.last_loop_target_keys)
         self.assertTrue(
-            set(backend._last_loop_query_keys).isdisjoint(backend._last_loop_target_keys),
-            f"overlap: query={backend._last_loop_query_keys}, target={backend._last_loop_target_keys}",
+            set(backend.last_loop_query_keys).isdisjoint(backend.last_loop_target_keys),
+            f"overlap: query={backend.last_loop_query_keys}, target={backend.last_loop_target_keys}",
         )
 
     def test_evaluation_separates_surface_and_degenerate_rejections_from_odom(self) -> None:
@@ -389,40 +388,28 @@ class DegeneracyZuptAndPresetsTests(unittest.TestCase):
         cfg = BackendConfig.from_json(REPO_ROOT / "configs/localization_mapping/slam_v3_surface_submap_fine.json")
         self.assertAlmostEqual(cfg.map_voxel_m, 0.12)
         self.assertAlmostEqual(cfg.fine_icp_voxel_m, 0.10)
-        backend = SlamBackend(cfg)
-
         voxel_sizes_in_zupt: list[float] = []
-        orig_voxel = voxel_downsample
+        icp_voxels: list[float] = []
 
-        def _spy_voxel(points, voxel_m, *args, **kwargs):
+        def spy_voxel(points, voxel_m, *args, **kwargs):
             voxel_sizes_in_zupt.append(float(voxel_m))
-            return orig_voxel(points, voxel_m, *args, **kwargs)
+            return voxel_downsample(points, voxel_m, *args, **kwargs)
 
+        def spy_icp(*args, **kwargs):
+            icp_voxels.append(float(kwargs["voxel_m"]))
+            return icp_point_to_plane(*args, **kwargs)
+
+        backend = SlamBackend(cfg, downsample=spy_voxel, icp=spy_icp)
         backend.ingest(Keyframe((1, 0), 0, _yaw_pose(x=0.0), np.eye(4), room))
-        with patch(
-            "embodied_navigation.localization_mapping.backend.backend.voxel_downsample",
-            side_effect=_spy_voxel,
-        ):
-            ev_zupt = backend.ingest(
-                Keyframe((1, 1), 1_000_000_000, _yaw_pose(x=0.0, yaw_deg=2.0), np.eye(4), transform_points(_yaw_pose(yaw_deg=-2.0), room))
-            )
+        voxel_sizes_in_zupt.clear()
+        ev_zupt = backend.ingest(
+            Keyframe((1, 1), 1_000_000_000, _yaw_pose(x=0.0, yaw_deg=2.0), np.eye(4), transform_points(_yaw_pose(yaw_deg=-2.0), room))
+        )
         self.assertEqual(ev_zupt.get("zupt"), "pivot")
         self.assertTrue(voxel_sizes_in_zupt)
         self.assertTrue(all(v >= 0.2 for v in voxel_sizes_in_zupt), voxel_sizes_in_zupt)
 
-        # Verify _register passes fine_icp_voxel_m=0.10 to fine ICP while coarse stays 2*icp_voxel_m.
-        icp_voxels: list[float] = []
-        orig_icp = icp_point_to_plane
-
-        def _spy_icp(*args, **kwargs):
-            icp_voxels.append(float(kwargs["voxel_m"]))
-            return orig_icp(*args, **kwargs)
-
-        with patch(
-            "embodied_navigation.localization_mapping.backend.backend.icp_point_to_plane",
-            side_effect=_spy_icp,
-        ):
-            res = backend._register(room, room, np.eye(4))
+        res = backend.verifier.register(room, room, np.eye(4))
         self.assertIsNotNone(res)
         self.assertEqual(icp_voxels, [2 * cfg.icp_voxel_m, 0.10])
 

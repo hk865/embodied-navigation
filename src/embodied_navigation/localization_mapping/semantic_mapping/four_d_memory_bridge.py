@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from embodied_navigation.common.geometry import point_to_segment_dist_2d
+
 from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Sequence
@@ -16,23 +18,6 @@ FOUR_D_MEMORY_BRIDGE_SCHEMA = "embodied_navigation.four_d_memory_bridge.v1"
 
 _VALID_ARB_SOURCES = frozenset({"lidar_measured", "vision_updated", "predicted"})
 _VALID_ARB_OCCUPANCIES = frozenset({"unknown", "occupied", "free"})
-
-
-def _point_to_segment_dist_2d(
-    px: float,
-    py: float,
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-) -> float:
-    dx = bx - ax
-    dy = by - ay
-    norm2 = dx * dx + dy * dy
-    if norm2 <= 1e-12:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / norm2))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
 def _is_corridor_blocking(
@@ -58,7 +43,7 @@ def _is_corridor_blocking(
     if goal_xyz_m is None:
         return min_dist, min_dist <= corridor_half_width_m
     gx, gy = float(goal_xyz_m[0]), float(goal_xyz_m[1])
-    seg_dist = _point_to_segment_dist_2d(px, py, rx, ry, gx, gy)
+    seg_dist = point_to_segment_dist_2d(px, py, rx, ry, gx, gy)
     blocking = (seg_dist - half_r) <= corridor_half_width_m and min_dist <= corridor_block_distance_m
     return min_dist, blocking
 

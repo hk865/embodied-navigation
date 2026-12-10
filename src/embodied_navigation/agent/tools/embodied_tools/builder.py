@@ -7,9 +7,10 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from embodied_navigation.agent.contracts.world import MemoryWorldPort
 from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guidance
 from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext, ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     handle_finish_task,
     handle_get_evidence,
@@ -34,9 +35,120 @@ from embodied_navigation.agent.tools.observation_views import (
 )
 
 
+def build_world_memory_tools(ctx: MemoryToolContext):
+    """将检索、证据读取、实例信念与观测分割绑定到同一个世界。"""
+    tools = [
+        (
+            ToolSpec(
+                name="inspect_vision",
+                description=(
+                    "Run local open-vocabulary SAM 3 pixel segmentation + depth grounding on the "
+                    "current front RGB with custom prompts (target + confusable classes + distractors) "
+                    "returning candidate_scores distributions and 3D distances."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "prompts": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Contrastive concepts to test simultaneously (2..10 short phrases).",
+                        },
+                        "mode": {"type": "string", "enum": ["disambiguate", "segment"], "default": "disambiguate"},
+                    },
+                    "required": ["prompts"],
+                },
+            ),
+            partial(handle_inspect_vision, ctx),
+        ),
+        (
+            ToolSpec(
+                name="query_world",
+                description=(
+                    "Query the L0-L3 spatial memory (SigLIP + text + negative zone coverage) for "
+                    "compact Top-K remembered objects (with persistent object_id and verification_state), "
+                    "rooms/L3 frames, and optionally attach the global floorplan or ego-centric 2D local depth map. "
+                    "If truncated=true, retry with specific keywords rather than assuming absence."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                        "include_floorplan": {"type": "boolean", "default": False},
+                        "include_local_map": {"type": "boolean", "default": False},
+                        "as_of_ns": {"type": "integer", "minimum": 0},
+                        "pose_revision": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["query"],
+                },
+            ),
+            partial(handle_query_world, ctx),
+        ),
+        (
+            ToolSpec(
+                name="get_evidence",
+                description=(
+                    "Attach raw historical L3 keyframe RGB(s) by keyframe_id OR by region_id "
+                    "(returns that region's Set-Cover minimal texture keyframes + detailed summary)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "keyframe_id": {"type": "string"},
+                        "region_id": {
+                            "type": "string",
+                            "description": "Region ID like 'R1' to inspect its texture keyframes.",
+                        },
+                    },
+                },
+            ),
+            partial(handle_get_evidence, ctx),
+        ),
+        (
+            ToolSpec(
+                name="update_belief",
+                description=(
+                    "Update agent belief ('tentative', 'candidate', or 'refuted') on a memory object "
+                    "by persistent object_id (preferred; legacy M1/M2 rejected if reassigned) or label "
+                    "the current functional Zone. Explicit status is required; records "
+                    "verification_source='agent_belief' without overwriting sensor verification; "
+                    "unverified candidates cannot be refuted or self-confirmed."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "object_id": {
+                            "type": "string",
+                            "description": "Preferred persistent object_id (e.g. 'obj_0001'); legacy M1/M2 accepted when unchanged.",
+                        },
+                        "target_id": {
+                            "type": "string",
+                            "description": "Optional alias for persistent object_id or legacy candidate rank.",
+                        },
+                        "status": {
+                            "type": "string",
+                            "enum": ["tentative", "candidate", "refuted"],
+                            "description": "Required explicit belief status ('candidate' maps to 'tentative'; 'refuted' requires prior sensor verification).",
+                        },
+                        "new_label": {"type": "string"},
+                        "note": {"type": "string"},
+                        "zone_type": {"type": "string"},
+                    },
+                    "required": ["status"],
+                },
+            ),
+            partial(handle_update_belief, ctx),
+        ),
+    ]
+    for _, handler in tools:
+        setattr(handler, "_rank_snapshot_daemon", ctx.daemon)
+    return tools
+
+
 def build_agent_tools(
     *,
-    daemon: Any,
+    daemon: MemoryWorldPort,
     active_target_getter: Callable[[], str],
     step_goal_fn: Callable[[Sequence[float]], dict[str, Any]],
     step_primitives_fn: Callable[[str, int], dict[str, Any]],
@@ -50,7 +162,7 @@ def build_agent_tools(
     turn_step_deg: float = 30.0,
     frame_store: ObservationFrameStore | None = None,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
-    """围绕 ``HabitatWorldDaemon`` 组装通用具身工具规范与处理函数。"""
+    """根据注入的观测端口与运动执行器组装具身工具。"""
     out_root = daemon.output_dir.resolve()
     frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
     surround_norm = normalize_surround_mode(surround_mode)
@@ -63,7 +175,7 @@ def build_agent_tools(
     if not math.isfinite(turn_step_val) or not 0.0 < turn_step_val <= 120.0:
         raise ValueError(f"turn_step_deg must lie in (0, 120], got {turn_step_deg!r}")
 
-    ctx = _ToolContext(
+    ctx = ToolContext(
         daemon=daemon,
         active_target_getter=active_target_getter,
         step_goal_fn=step_goal_fn,
@@ -178,108 +290,7 @@ def build_agent_tools(
             ),
             partial(handle_maneuver, ctx),
         ),
-        (
-            ToolSpec(
-                name="inspect_vision",
-                description=(
-                    "Run local open-vocabulary SAM 3 pixel segmentation + depth grounding on the "
-                    "current front RGB with custom prompts (target + confusable classes + distractors) "
-                    "returning candidate_scores distributions and 3D distances."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "prompts": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Contrastive concepts to test simultaneously (2..10 short phrases).",
-                        },
-                        "mode": {"type": "string", "enum": ["disambiguate", "segment"], "default": "disambiguate"},
-                    },
-                    "required": ["prompts"],
-                },
-            ),
-            partial(handle_inspect_vision, ctx),
-        ),
-        (
-            ToolSpec(
-                name="query_world",
-                description=(
-                    "Query the L0-L3 spatial memory (SigLIP + text + negative zone coverage) for "
-                    "compact Top-K remembered objects (with persistent object_id and verification_state), "
-                    "rooms/L3 frames, and optionally attach the global floorplan or ego-centric 2D local depth map. "
-                    "If truncated=true, retry with specific keywords rather than assuming absence."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
-                        "include_floorplan": {"type": "boolean", "default": False},
-                        "include_local_map": {"type": "boolean", "default": False},
-                        "as_of_ns": {"type": "integer", "minimum": 0},
-                        "pose_revision": {"type": "integer", "minimum": 0},
-                    },
-                    "required": ["query"],
-                },
-            ),
-            partial(handle_query_world, ctx),
-        ),
-        (
-            ToolSpec(
-                name="get_evidence",
-                description=(
-                    "Attach raw historical L3 keyframe RGB(s) by keyframe_id OR by region_id "
-                    "(returns that region's Set-Cover minimal texture keyframes + detailed summary)."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "keyframe_id": {"type": "string"},
-                        "region_id": {
-                            "type": "string",
-                            "description": "Region ID like 'R1' to inspect its texture keyframes.",
-                        },
-                    },
-                },
-            ),
-            partial(handle_get_evidence, ctx),
-        ),
-        (
-            ToolSpec(
-                name="update_belief",
-                description=(
-                    "Update agent belief ('tentative', 'candidate', or 'refuted') on a memory object "
-                    "by persistent object_id (preferred; legacy M1/M2 rejected if reassigned) or label "
-                    "the current functional Zone. Explicit status is required; records "
-                    "verification_source='agent_belief' without overwriting sensor verification; "
-                    "unverified candidates cannot be refuted or self-confirmed."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "object_id": {
-                            "type": "string",
-                            "description": "Preferred persistent object_id (e.g. 'obj_0001'); legacy M1/M2 accepted when unchanged.",
-                        },
-                        "target_id": {
-                            "type": "string",
-                            "description": "Optional alias for persistent object_id or legacy candidate rank.",
-                        },
-                        "status": {
-                            "type": "string",
-                            "enum": ["tentative", "candidate", "refuted"],
-                            "description": "Required explicit belief status ('candidate' maps to 'tentative'; 'refuted' requires prior sensor verification).",
-                        },
-                        "new_label": {"type": "string"},
-                        "note": {"type": "string"},
-                        "zone_type": {"type": "string"},
-                    },
-                    "required": ["status"],
-                },
-            ),
-            partial(handle_update_belief, ctx),
-        ),
+        *build_world_memory_tools(ctx),
         (
             ToolSpec(
                 name="finish_task",

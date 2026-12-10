@@ -9,7 +9,7 @@ from unittest import mock
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 
-from agent_tool_contracts_fixtures import AgentToolContractsBase, _FakeSim
+from agent_tool_contracts_fixtures import AgentToolContractsBase, FakeSensorSim
 
 
 class TestCausalBeliefTransitions(AgentToolContractsBase):
@@ -65,7 +65,7 @@ class TestCausalBeliefTransitions(AgentToolContractsBase):
 
         # 2) 真实 tree_graph HabitatWorldDaemon 三时点 query_world_memory 读回 belief_status
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="tree_graph")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="tree_graph")
             daemon.ingest_sensor_frame(force_keyframe=True)
             kf_id = daemon.current_kf_id
             assert kf_id is not None
@@ -175,7 +175,7 @@ class TestCausalBeliefTransitions(AgentToolContractsBase):
     def test_belief_transition_atomic_rollback_and_missing_close_link_completion(self) -> None:
         """验证信念事件与反证关闭边原子提交：写关闭边前抛错不留半状态，且已有事件缺关闭边时同 event_id 重试自动补齐并过滤。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="tree_graph")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="tree_graph")
             daemon.ingest_sensor_frame(force_keyframe=True)
             kf_id = daemon.current_kf_id
             assert kf_id is not None
@@ -317,7 +317,7 @@ class TestCausalBeliefTransitions(AgentToolContractsBase):
         )
 
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="tree_graph")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="tree_graph")
             daemon.ingest_sensor_frame(force_keyframe=True)
             kf_id = daemon.current_kf_id
             assert kf_id is not None
@@ -592,7 +592,7 @@ class TestCausalBeliefTransitions(AgentToolContractsBase):
         )
 
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="tree_graph")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="tree_graph")
             daemon.ingest_sensor_frame(force_keyframe=True)
             kf_id = daemon.current_kf_id
             assert kf_id is not None
@@ -675,9 +675,8 @@ class TestCausalBeliefTransitions(AgentToolContractsBase):
                 within_range=True,
             )
             self.assertTrue(daemon.causal_ledger.attach_instance_observation(v2_t3_link))
-            daemon._last_ledger_ts_ns = max(daemon._last_ledger_ts_ns, t3_obs_ns)
-            daemon._ledger_mutation_gen += 1
-            daemon._retriever_dirty = True
+            daemon.events.ledger_ns = max(daemon.events.ledger_ns, t3_obs_ns)
+            daemon.memory_views.mark_mutation()
 
             links_before_attack = len(daemon.causal_ledger._instance_links)
             # 攻击 1：原前缀新后缀 + 引用 T3 观测（版本 2、learned_ns=T3）

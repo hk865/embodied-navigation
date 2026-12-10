@@ -46,6 +46,17 @@ class StopPolicy(Protocol):
     def evaluate(self, gate, call): ...
 
 
+@dataclass(frozen=True)
+class BoundStopPolicy:
+    """绑定每回合独立的凭据状态，可直接注册为运行时停前钩子。"""
+
+    policy: StopPolicy
+    gate: object
+
+    def __call__(self, call):
+        return self.policy.evaluate(self.gate, call)
+
+
 class BypassPolicy:
     def evaluate(self, gate, call):
         # 独立任务的严格成功判定沿用其自身的距离约束；顺序基准的无门臂直通。

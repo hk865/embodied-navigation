@@ -41,6 +41,8 @@ from scipy.spatial.transform import Rotation
 from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 
+from embodied_navigation.common.runtime_io import atomic_write_text
+
 from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
@@ -256,7 +258,7 @@ class BackendNode(Node):
         if n_kf == 0:
             return False
         loops = int(self.backend.loop_count)
-        state = (n_kf, loops, self.backend._graph_version)
+        state = (n_kf, loops, self.backend.graph_version)
         previous = self._last_global_map_state
         pose_update = previous is not None and (
             loops > previous[1] or (n_kf == previous[0] and state[2] != previous[2])
@@ -350,9 +352,7 @@ class BackendNode(Node):
         text = self._status_payload() if payload is None else payload
         path = Path(status_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text + "\n", encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_text(path, text + "\n")
 
     def publish_status(self) -> None:
         payload = self._status_payload()

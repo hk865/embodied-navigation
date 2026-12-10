@@ -16,126 +16,11 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sparse
 from scipy.sparse.linalg import spsolve
-from scipy.spatial.transform import Rotation
 
-
-def hat(v: np.ndarray) -> np.ndarray:
-    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-
-
-def _left_jacobian(phi: np.ndarray) -> np.ndarray:
-    theta = float(np.linalg.norm(phi))
-    K = hat(phi)
-    K2 = K @ K
-    t2 = theta * theta
-    if theta < 1e-3:
-        return np.eye(3) + (0.5 - t2 / 24.0) * K + (1.0 / 6.0 - t2 / 120.0) * K2
-    return (
-        np.eye(3)
-        + (1.0 - np.cos(theta)) / t2 * K
-        + (theta - np.sin(theta)) / (t2 * theta) * K2
-    )
-
-
-def _so3_left_jacobian_inv(phi: np.ndarray) -> np.ndarray:
-    theta = float(np.linalg.norm(phi))
-    K = hat(phi)
-    K2 = K @ K
-    t2 = theta * theta
-    if theta < 1e-3:
-        return np.eye(3) - 0.5 * K + (1.0 / 12.0 + t2 / 720.0) * K2
-    coef = (1.0 / t2) - (1.0 + np.cos(theta)) / (2.0 * theta * np.sin(theta))
-    return np.eye(3) - 0.5 * K + coef * K2
-
-
-def _se3_Q_left(rho: np.ndarray, phi: np.ndarray) -> np.ndarray:
-    theta = float(np.linalg.norm(phi))
-    P = hat(rho)
-    K = hat(phi)
-    K2 = K @ K
-    t2 = theta * theta
-    if theta < 1e-2:
-        t4 = t2 * t2
-        c1 = 1.0 / 6.0 - t2 / 120.0 + t4 / 5040.0
-        c2 = 1.0 / 24.0 - t2 / 720.0 + t4 / 40320.0
-        c3 = 1.0 / 120.0 - t2 / 2520.0 + t4 / 120960.0
-    else:
-        t3 = t2 * theta
-        t4 = t2 * t2
-        t5 = t4 * theta
-        s = np.sin(theta)
-        c = np.cos(theta)
-        c1 = (theta - s) / t3
-        c2 = (t2 + 2.0 * c - 2.0) / (2.0 * t4)
-        c3 = (2.0 * theta - 3.0 * s + theta * c) / (2.0 * t5)
-    return (
-        0.5 * P
-        + c1 * (K @ P + P @ K + K @ P @ K)
-        + c2 * (K2 @ P + P @ K2 - 3.0 * K @ P @ K)
-        + c3 * (K @ P @ K2 + K2 @ P @ K)
-    )
-
-
-def se3_right_jacobian_inv(xi: np.ndarray) -> np.ndarray:
-    """Exact SE(3) inverse right Jacobian ``J_r^{-1}(xi)`` for ``(rho, phi)`` twists."""
-    Jr_phi_inv = _so3_left_jacobian_inv(-xi[3:])
-    Qr = _se3_Q_left(-xi[:3], -xi[3:])
-    J = np.zeros((6, 6), dtype=np.float64)
-    J[:3, :3] = Jr_phi_inv
-    J[3:, 3:] = Jr_phi_inv
-    J[:3, 3:] = -(Jr_phi_inv @ Qr @ Jr_phi_inv)
-    return J
-
-
-def se3_exp(xi: np.ndarray) -> np.ndarray:
-    """Exponential map of a ``(rho, phi)`` twist."""
-    T = np.eye(4)
-    T[:3, :3] = Rotation.from_rotvec(xi[3:]).as_matrix()
-    T[:3, 3] = _left_jacobian(xi[3:]) @ xi[:3]
-    return T
-
-
-def se3_log(T: np.ndarray) -> np.ndarray:
-    """Inverse of ``se3_exp``."""
-    phi = Rotation.from_matrix(T[:3, :3]).as_rotvec()
-    return np.r_[np.linalg.solve(_left_jacobian(phi), T[:3, 3]), phi]
-
-
-def adjoint(T: np.ndarray) -> np.ndarray:
-    """Adjoint for ``(rho, phi)`` twists: ``T exp(x) inv(T) = exp(Ad(T) x)``."""
-    R, t = T[:3, :3], T[:3, 3]
-    A = np.zeros((6, 6))
-    A[:3, :3] = A[3:, 3:] = R
-    A[:3, 3:] = hat(t) @ R
-    return A
-
-
-def invert(T: np.ndarray) -> np.ndarray:
-    inverse = np.eye(4)
-    inverse[:3, :3] = T[:3, :3].T
-    inverse[:3, 3] = -T[:3, :3].T @ T[:3, 3]
-    return inverse
-
-
-def project_so3(R: np.ndarray) -> np.ndarray:
-    """Nearest proper rotation matrix in SO(3) via SVD."""
-    U, _, Vt = np.linalg.svd(R)
-    R_proj = U @ Vt
-    if np.linalg.det(R_proj) < 0.0:
-        U[:, -1] *= -1.0
-        R_proj = U @ Vt
-    return R_proj
-
-
-def rotation_angle(R_a: np.ndarray, R_b: np.ndarray) -> float:
-    """Geodesic angle (rad) between two 3x3 rotation matrices."""
-    return float(np.arccos(np.clip((np.trace(R_a.T @ R_b) - 1.0) * 0.5, -1.0, 1.0)))
-
-
-def pose_difference(A: np.ndarray, B: np.ndarray) -> tuple[float, float]:
-    """(translation m, rotation rad) of ``inv(A) @ B``."""
-    delta = invert(A) @ B
-    return float(np.linalg.norm(delta[:3, 3])), rotation_angle(A[:3, :3], B[:3, :3])
+from embodied_navigation.common.geometry.lie import (
+    adjoint, hat, project_so3, se3_exp, se3_log, se3_right_jacobian_inv,
+)
+from embodied_navigation.common.geometry.rigid import inverse_transform as invert, pose_difference, rotation_angle
 
 
 class PoseGraph:
@@ -147,6 +32,7 @@ class PoseGraph:
         self.edges: list[tuple[int, int, np.ndarray, np.ndarray, bool]] = []
         self.gravity_priors: list[tuple[int, np.ndarray, float, bool]] = []
         self.gravity_world: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        self.plane_clusters: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, float]] = []
         self.z_priors: list[tuple[int, float, float, bool]] = []
 
     def set_gravity_world(self, up_world: np.ndarray) -> None:

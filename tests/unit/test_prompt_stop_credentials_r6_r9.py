@@ -16,8 +16,8 @@ import numpy as np
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 from embodied_navigation.agent.adapters.habitat_runner.runner import (
     HabitatAgentRunner,
-    _evaluate_subtask_verification_tool,
-    _publish_disambiguation_credential,
+    evaluate_subtask_verification_tool,
+    publish_disambiguation_credential,
     invalidate_subtask_confirmed_beliefs,
 )
 from embodied_navigation.agent.runtime import AssistantTurn, ToolCall, ToolResult, TurnUsage
@@ -111,6 +111,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with tempfile.TemporaryDirectory() as td:
                 runner = HabitatAgentRunner(
+                    sim_factory=lambda **_: sim,
+                    geodesic_distance=lambda *_: 0.15,
                     scene_dataset_config="dataset",
                     scene_id="00800",
                     output_dir=td,
@@ -124,8 +126,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 )
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                    mock.patch.object(runner, "_create_sim", return_value=sim),
-                    mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_mat),
                 ):
                     rep = runner.run_sequential_episode(
@@ -184,6 +184,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_bg:
             runner_bg = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_bg,
@@ -197,8 +199,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_bg, "_create_sim", return_value=sim),
-                mock.patch.object(runner_bg, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(runner_bg, "_render_reference_goal_image", _fake_render_10pct_red_90pct_blue_wall),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_blue_only),
             ):
@@ -240,7 +240,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
             # 1) 重叠掩码点击 [30, 28]，但像素三维深度投影属于 B 的世界坐标 -> 必须联合复核签给 B（绝不因 A 在前且有入库边错签 A）
             b_wxyz = list(node_b.world_center_xyz)
-            cred_overlap = _evaluate_subtask_verification_tool(
+            cred_overlap = evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_ov",
@@ -270,7 +270,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
             # 2) observe_landmark 回执给 (A, V_B) 或不存在的 det_id -> 一律拒签
             self.assertIsNone(
-                _evaluate_subtask_verification_tool(
+                evaluate_subtask_verification_tool(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_mis",
@@ -288,7 +288,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 )
             )
             self.assertIsNone(
-                _evaluate_subtask_verification_tool(
+                evaluate_subtask_verification_tool(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_ghost",
@@ -308,7 +308,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             # 3) 无视觉模式下即使存在账本 link_id，绝不用 link_id 冒充 det_id 签发凭据
             daemon.vision_has_seg = False
             self.assertIsNone(
-                _evaluate_subtask_verification_tool(
+                evaluate_subtask_verification_tool(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_ledger_only",
@@ -403,6 +403,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -416,8 +418,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_seed),
                 mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_inspect_contradict),
             ):
@@ -458,7 +458,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 },
             )
             # 省略 mode 参数但回执实际为 segment -> 不得发布消歧凭据
-            pub = _publish_disambiguation_credential(
+            pub = publish_disambiguation_credential(
                 daemon=daemon,
                 tool_res=seg_res,
                 target_category="chair",
@@ -472,8 +472,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             self.assertIsNone(daemon.latest_disambiguated_object_id)
             self.assertIsNone(daemon.latest_disambiguated_det_id)
 
-            # 通过 _evaluate_subtask_verification_tool 调用同样不得写入消歧豁免
-            _evaluate_subtask_verification_tool(
+            # 通过 evaluate_subtask_verification_tool 调用同样不得写入消歧豁免
+            evaluate_subtask_verification_tool(
                 tool_name="inspect_vision",
                 tool_res=seg_res,
                 target_category="chair",
@@ -541,6 +541,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as td_a:
             runner_a = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_a,
@@ -554,8 +556,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_a, "_create_sim", return_value=sim),
-                mock.patch.object(runner_a, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_two),
             ):
                 rep_a = runner_a.run_sequential_episode(
@@ -595,6 +595,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_b:
             runner_b = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_b,
@@ -608,8 +610,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_b, "_create_sim", return_value=sim),
-                mock.patch.object(runner_b, "_geodesic_dist", return_value=0.15),
             ):
                 rep_b = runner_b.run_sequential_episode(
                     [HabitatSubtaskSpec("ep_conf_g01", "chair", "Find chair.", stop_radius_m=1.8, max_steps=12)],
@@ -690,6 +690,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td_sc:
             runner_sc = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_sc,
@@ -703,8 +705,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_sc, "_create_sim", return_value=sim),
-                mock.patch.object(runner_sc, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_metal_next_to_wood),
             ):
                 rep_sc = runner_sc.run_sequential_episode(
@@ -757,6 +757,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_bar:
             runner_bar = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_bar,
@@ -770,8 +772,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_bar, "_create_sim", return_value=sim),
-                mock.patch.object(runner_bar, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(runner_bar, "_render_reference_goal_image", _fake_render_offcenter_red_bar),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_blue),
             ):
@@ -810,7 +810,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             det_chair = _make_det("chair", det_id="V_chair", score=0.90, surface_m=0.95, mask_slice=(slice(16, 40), slice(20, 44)), local_xyz=(0.95, 0.0, 0.55))
 
             # 1) 像素深度落在前方 0.45m 马桶上 -> 虽在椅子 0.75m 容差内且椅子有入库边，仍因更近异类前景遮挡被拒签
-            cred_occ = _evaluate_subtask_verification_tool(
+            cred_occ = evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_occ",
@@ -849,7 +849,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 if bad_wxyz is not None:
                     payload_bad["world_xyz"] = bad_wxyz
                 self.assertIsNone(
-                    _evaluate_subtask_verification_tool(
+                    evaluate_subtask_verification_tool(
                         tool_name="query_pixel_3d",
                         tool_res=ToolResult("q_nan", "query_pixel_3d", payload_bad),
                         target_category="chair",
@@ -943,6 +943,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -956,8 +958,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_pillow),
                 mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_inspect_pillow_cushion),
             ):
@@ -973,12 +973,12 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
             # 同时显式验证 observe_landmark 指向已签对象报 cushion 或 refuted_label_suppressed 必判反证
             from embodied_navigation.agent.adapters.habitat_runner.runner import (
-                _detect_explicit_visual_contradiction_for_object,
+                detect_explicit_visual_contradiction_for_object,
             )
 
             fake_d = types.SimpleNamespace(memory=types.SimpleNamespace(graph=types.SimpleNamespace(objects={})))
             self.assertTrue(
-                _detect_explicit_visual_contradiction_for_object(
+                detect_explicit_visual_contradiction_for_object(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_1",
@@ -994,7 +994,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 )
             )
             self.assertTrue(
-                _detect_explicit_visual_contradiction_for_object(
+                detect_explicit_visual_contradiction_for_object(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_2",
@@ -1010,7 +1010,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 )
             )
             self.assertFalse(
-                _detect_explicit_visual_contradiction_for_object(
+                detect_explicit_visual_contradiction_for_object(
                     tool_name="observe_landmark",
                     tool_res=ToolResult(
                         "ol_3",
@@ -1052,7 +1052,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 "detections": [{"id": "V_low", "label": "chair", "score": 0.20, "object_id": "obj_c1"}],
             },
         )
-        pub = _publish_disambiguation_credential(
+        pub = publish_disambiguation_credential(
             daemon=compat_daemon,
             tool_res=res_no_affirm,
             target_category="chair",
@@ -1075,7 +1075,7 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
                 "detections": [{"id": "V_hi", "label": "chair", "score": 0.80, "object_id": "obj_c1"}],
             },
         )
-        cred_hi = _evaluate_subtask_verification_tool(
+        cred_hi = evaluate_subtask_verification_tool(
             tool_name="inspect_vision",
             tool_res=res_hi,
             target_category="chair",
@@ -1158,6 +1158,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_abb:
             runner_abb = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_abb,
@@ -1171,8 +1173,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_abb, "_create_sim", return_value=sim),
-                mock.patch.object(runner_abb, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_ab),
             ):
                 rep_abb = runner_abb.run_sequential_episode(
@@ -1234,6 +1234,8 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_rev:
             runner_rev = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_rev,
@@ -1247,8 +1249,6 @@ class TestPromptStopCredentialsR6R9(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_rev, "_create_sim", return_value=sim),
-                mock.patch.object(runner_rev, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "__init__", _cap_init),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_ab),
             ):

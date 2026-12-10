@@ -26,7 +26,7 @@ from embodied_navigation.agent.tools import (
     replay_run_directory,
     resolve_ingest_and_surround_modes,
 )
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     _VLM_KEYFRAME_WHITELIST,
     _VLM_OBJECT_WHITELIST,
@@ -142,7 +142,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                 ingest_views="surround4",
             )
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            t_early = daemon._last_ledger_ts_ns
+            t_early = daemon.events.ledger_ns
             early_before = daemon.query_world_memory(
                 "table",
                 robot_xyz=(0.0, 0.0, 0.0),
@@ -156,7 +156,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             sim.agents[0].pos_hab = (0.0, 0.0, -4.0)
             daemon.begin_action()
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            t_late = daemon._last_ledger_ts_ns
+            t_late = daemon.events.ledger_ns
             self.assertGreater(t_late, t_early)
             daemon.memory.record_zone_observation((0.0, 12.0, 0.0), median_depth_m=2.0, step_seq=99)
 
@@ -425,7 +425,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                 for row in man_data["episodes"]
             ]
             actual_selected_keys = [
-                (e.scene_code, e.episode_id, official._episode_sha256(e))
+                (e.scene_code, e.episode_id, official.episode_sha256(e))
                 for e in selected
             ]
             self.assertEqual(actual_selected_keys, expected_manifest_keys)
@@ -775,7 +775,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             study_res = daemon.query_world_memory("study desk", robot_xyz=(0.0, 0.0, 0.0))
             self.assertTrue(any(o["object_id"] == oid for o in study_res["top_objects"]))
 
-            lm_ctx = _ToolContext(
+            lm_ctx = ToolContext(
                 daemon=daemon,
                 active_target_getter=lambda: "bookshelf",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -812,7 +812,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                 ingest_views="front",
             )
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            ts_before = daemon._last_ledger_ts_ns
+            ts_before = daemon.events.ledger_ns
             submaps = list(daemon._submap_poses_world.keys())
             sid = submaps[0]
             obj = next(o for o in daemon.memory.graph.objects.values() if o.label == "table")
@@ -834,7 +834,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daemon.reproject_pose_revision({sid: bad_mat}, pose_revision=1)
             self.assertEqual(daemon.pose_revision, 0)
-            self.assertEqual(daemon._last_ledger_ts_ns, ts_before)
+            self.assertEqual(daemon.events.ledger_ns, ts_before)
             self.assertEqual(len(daemon.causal_ledger._submap_revisions[sid]), 1)
 
             # 合法刚体平移 + 非法局部修正必须整体回滚（不留半提交且允许后续正确重试）
@@ -847,7 +847,7 @@ class TestB1B3B4Integration(unittest.TestCase):
                     non_rigid_local_updates={"inst:does_not_exist": (sid, [1.0, 2.0, 3.0])},
                 )
             self.assertEqual(daemon.pose_revision, 0)
-            self.assertEqual(daemon._last_ledger_ts_ns, ts_before)
+            self.assertEqual(daemon.events.ledger_ns, ts_before)
             self.assertEqual(daemon.memory.map_revision, map_rev_before)
             self.assertEqual(len(daemon.causal_ledger._submap_revisions[sid]), 1)
 

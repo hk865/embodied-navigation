@@ -4,6 +4,19 @@
 
 本包是仓库的**顶层独立 Agent 层**，遵循**单向向下依赖**原则：仅向上对接 CLI 入口，单向向下调用 `common/`、`perception/`、`localization_mapping/`、`planning/` 等能力层；底层 8 个子包严禁反向导入 `embodied_navigation.agent` 或 `agent_runtime`（包括包级别名与相对导入），且 `agent/runtime/` 严禁导入任何规划、感知、建图、可视化或仿真模块（由 `tests/unit/test_agent_runtime.py::test_agent_layer_unidirectional_dependency_guard` 做全仓 AST 机器校验）。
 
+## 主题分支接口（2026-12-11）
+
+Wave 0 的在线索引、Wave 1 的停门策略和 Wave 2 的时空记忆切片，在 Wave 3 通过以下接口接入平台。对应实现位于 `refactor/orthogonal-core-and-perf` 的 `74884cc` 加工作树差异。
+
+| 消费方 | 接口与责任 |
+| --- | --- |
+| 工具 | `SensorPerceptionPort` 读取观测，`LocomotionActuatorPort` 提交航点，`SpatialMemoryPort` 提供记忆，`EpisodeHostPort` 管理宿主生命周期。工具注册时声明 `capabilities`，运行时据此选择停前核验与复查。 |
+| 视觉与记忆 | `VisionProvider` 统一分割、嵌入和表面观测。Habitat 的 `ObservationIngestService` 落观测，`MemoryViewCoordinator` 维护因果视图，两项服务由守护进程组合。DynaNav 可注入独立世界和绑定的停前策略，默认继续使用实测邮箱。 |
+| 基准 | `BenchmarkSpec` 负责题目加载、提示片段、逐集评分与汇总。`ExperimentHarness` 管理场景驻留、最长集优先派单与收据交付。单臂、多臂均使用这条路径。 |
+| 视觉缓存 | 共享宿主在同场景按 0.25 米位置桶、30 度航向桶及提示哈希索引，同时核对真实像素、模型与推理选项。每臂的 `share_vision_cache` 独立配置；深度投影、记忆写入与评分由该臂执行。 |
+
+[协议定义](contracts/) · [世界传输测试](../../../tests/unit/test_world_transport_conformance.py) · [基准评分测试](../../../tests/unit/test_benchmark_scorer_conformance.py)
+
 ## 一、三层解耦并发与超时降级架构图
 
 ```mermaid

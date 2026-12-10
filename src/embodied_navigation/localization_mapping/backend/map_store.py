@@ -28,6 +28,7 @@ from typing import Iterator
 
 import numpy as np
 
+from ...common.runtime_io import load_json
 from .keyframes import Keyframe, VisualObservation, transform_points, voxel_downsample
 
 SCHEMA = "embodied_navigation_map/v1"
@@ -56,7 +57,7 @@ def _validate_existing_manifest(directory: Path, map_json_path: Path) -> set[str
     if not map_json_path.is_file():
         raise ValueError(f"{directory}: existing map.json is not a regular file")
     try:
-        prev_doc = json.loads(map_json_path.read_text(encoding="utf-8"))
+        prev_doc = load_json(map_json_path)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError(f"{directory}: cannot overwrite unreadable/corrupt map.json ({error})") from error
     if not isinstance(prev_doc, dict) or prev_doc.get("schema") != SCHEMA:
@@ -253,7 +254,7 @@ class MapStore:
         """Stream saved keyframes one at a time in numeric ``(epoch, sequence)`` order."""
         directory = Path(directory)
         with _map_lock(directory, exclusive=False):
-            document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
+            document = load_json(directory / "map.json")
             if document.get("schema") != SCHEMA:
                 raise ValueError(f"{directory}: schema is not {SCHEMA}")
             rows = sorted(
@@ -284,7 +285,7 @@ class MapStore:
     def load(cls, directory: Path) -> "MapStore":
         directory = Path(directory)
         with _map_lock(directory, exclusive=False):
-            document = json.loads((directory / "map.json").read_text(encoding="utf-8"))
+            document = load_json(directory / "map.json")
             if document.get("schema") != SCHEMA:
                 raise ValueError(f"{directory}: schema is not {SCHEMA}")
             store = cls(document["voxel_m"])

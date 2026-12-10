@@ -143,6 +143,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         _INT_PTR, _DOUBLE_PTR, _DOUBLE_PTR, _INT_PTR, ctypes.c_int,
         _DOUBLE_PTR,
         _INT_PTR, _DOUBLE_PTR, _DOUBLE_PTR, _INT_PTR, ctypes.c_int,
+        _DOUBLE_PTR, ctypes.c_int, ctypes.c_int,
         ctypes.c_double, ctypes.c_int, ctypes.c_double, ctypes.c_double,
         ctypes.c_double, ctypes.c_double, ctypes.c_int,
         ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
@@ -429,6 +430,7 @@ def cpp_run_oriented_planar_ba(
     gravity_priors: list[tuple[int, np.ndarray, float, bool]],
     z_priors: list[tuple[int, float, float, bool]] = (),
     *,
+    plane_clusters=(),
     n_fixed: int = 1,
     gravity_world: np.ndarray | None = None,
     ba_voxel_m: float = 1.0,
@@ -578,6 +580,20 @@ def cpp_run_oriented_planar_ba(
         else np.zeros((1, 3), dtype=np.float64)
     )
 
+    # 每行保存节点号、机体系点、按标准差归一的法向和有向距离。
+    total_plane_points = sum(len(pts) for _, pts, _, _, _ in plane_clusters)
+    if total_plane_points > _MAX_CPP_COUNT:
+        raise ValueError("固定平面观测数超出原生接口容量")
+    plane_rows = np.empty((total_plane_points, 8), dtype=np.float64)
+    offset = 0
+    for node, points, center, normal, sigma in plane_clusters:
+        rows = plane_rows[offset:offset + len(points)]
+        rows[:, 0] = _validate_node_index(node, n_nodes, "plane_clusters.node")
+        rows[:, 1:4] = points
+        rows[:, 4:7] = normal / sigma
+        rows[:, 7] = center @ (normal / sigma)
+        offset += len(points)
+
     out_conv = ctypes.c_int(0)
     out_clusters = ctypes.c_int(0)
     out_obs = ctypes.c_int(0)
@@ -596,6 +612,7 @@ def cpp_run_oriented_planar_ba(
         gw_vec.ctypes.data_as(_DOUBLE_PTR),
         zn.ctypes.data_as(_INT_PTR), zt.ctypes.data_as(_DOUBLE_PTR),
         zw.ctypes.data_as(_DOUBLE_PTR), zr.ctypes.data_as(_INT_PTR), n_zp,
+        plane_rows.ctypes.data_as(_DOUBLE_PTR), total_plane_points, len(plane_clusters),
         float(ba_voxel_m), int(min_frame_pts), float(plane_ratio_max), float(plane_thickness_max_m),
         float(min_normal_cos), float(max_plane_offset_m), int(max_frames_per_cluster),
         float(plane_sigma_m), float(cauchy_scale), int(outer_rounds), int(inner_iterations),

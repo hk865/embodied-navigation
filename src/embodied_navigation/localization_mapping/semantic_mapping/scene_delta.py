@@ -29,97 +29,10 @@ from embodied_navigation.common.runtime_io import atomic_write_json
 
 from .causal_memory import CausalMemoryLedger
 
-SCENE_DELTA_SCHEMA = "embodied_navigation.scene_delta.v1"
-DELTA_REASONS_BY_KIND = {
-    "place_discovered": frozenset({"new_region", "revisit_confirmed"}),
-    "target_candidate": frozenset({"retrieval_hit", "loop_reprojected", "revisit_confirmed", "identity_swapped"}),
-    "target_stale": frozenset(
-        {"observed_empty_at_old_pose", "moved_from_old_pose", "identity_swapped", "agent_refuted"}
-    ),
-}
-VALID_DELTA_KINDS = frozenset(DELTA_REASONS_BY_KIND)
-VALID_DELTA_REASONS = frozenset.union(*DELTA_REASONS_BY_KIND.values())
-
-
-@dataclass(frozen=True)
-class SceneDelta:
-    """面向主线 1 消费发布的轻量级跨主线记忆事件。"""
-
-    seq: int
-    delta_kind: str  # 类型：place_discovered | target_candidate | target_stale
-    entity_id: str
-    label: str
-    observation_id: str
-    pose_revision: int
-    timestamp_ns: int
-    learned_ns: int
-    confidence: float
-    reason: str
-    world_xyz: tuple[float, float, float] | None = None
-    valid_until_ns: int | None = None
-    action_epoch: int = 0
-    required_revision: int | None = None
-    in_fov: bool | None = None
-    occluded: bool | None = None
-    within_range: bool | None = None
-    appearance_observation_id: str | None = None
-
-    def __post_init__(self) -> None:
-        required = self.pose_revision if self.required_revision is None else int(self.required_revision)
-        object.__setattr__(self, "required_revision", max(self.pose_revision, required))
-        if self.delta_kind not in VALID_DELTA_KINDS:
-            raise ValueError(f"invalid delta_kind: {self.delta_kind!r}")
-        if self.reason not in DELTA_REASONS_BY_KIND[self.delta_kind]:
-            raise ValueError(f"invalid reason {self.reason!r} for {self.delta_kind}")
-        if self.reason == "observed_empty_at_old_pose" and not (
-            self.in_fov is True and self.occluded is False and self.within_range is True
-        ):
-            raise ValueError("confirmed absence requires in_fov, unoccluded, within_range evidence")
-        if int(self.learned_ns) < int(self.timestamp_ns):
-            raise ValueError("learned_ns must be >= timestamp_ns")
-        conf = float(self.confidence)
-        if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
-            raise ValueError("confidence must be finite in [0, 1]")
-
-    @property
-    def visibility_revision(self) -> int:
-        return max(self.pose_revision, self.required_revision)
-
-    def is_valid_at(self, *, as_of_ns: int, pose_revision: int | None = None) -> bool:
-        if self.timestamp_ns > int(as_of_ns) or self.learned_ns > int(as_of_ns):
-            return False
-        if self.valid_until_ns is not None and int(as_of_ns) > int(self.valid_until_ns):
-            return False
-        if pose_revision is not None and self.visibility_revision > int(pose_revision):
-            return False
-        return True
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema": SCENE_DELTA_SCHEMA,
-            "seq": self.seq,
-            "delta_kind": self.delta_kind,
-            "entity_id": self.entity_id,
-            "label": self.label,
-            "observation_id": self.observation_id,
-            "appearance_observation_id": self.appearance_observation_id,
-            "pose_revision": self.pose_revision,
-            "required_revision": self.required_revision,
-            "timestamp_ns": self.timestamp_ns,
-            "learned_ns": self.learned_ns,
-            "confidence": round(float(self.confidence), 4),
-            "reason": self.reason,
-            "world_xyz": (
-                [round(float(v), 4) for v in self.world_xyz]
-                if self.world_xyz is not None
-                else None
-            ),
-            "valid_until_ns": self.valid_until_ns,
-            "action_epoch": self.action_epoch,
-            "in_fov": self.in_fov,
-            "occluded": self.occluded,
-            "within_range": self.within_range,
-        }
+from embodied_navigation.common.spatial_events import (
+    DELTA_REASONS_BY_KIND, SCENE_DELTA_SCHEMA, VALID_DELTA_KINDS, VALID_DELTA_REASONS,
+    PublishedSceneDelta as SceneDelta,
+)
 
 
 class SceneDeltaGapError(RuntimeError):

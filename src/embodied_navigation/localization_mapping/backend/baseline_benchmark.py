@@ -11,6 +11,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from embodied_navigation.common.geometry import quaternion_matrix
+from .trajectory_metrics import align_umeyama_se3, align_umeyama_sim3, position_errors, relative_pose_errors
 
 
 def _normalize_quats_xyzw(quats_xyzw: np.ndarray) -> np.ndarray:
@@ -200,42 +201,6 @@ def associate_trajectories(
     return est_idx, gt_idx
 
 
-def _umeyama_core(est_p: np.ndarray, gt_p: np.ndarray, with_scale: bool) -> tuple[float, np.ndarray, np.ndarray]:
-    """求解最优 Sim(3) / SE(3) 对齐，使 s * R @ est_p + t 最接近 gt_p。"""
-    x = np.asarray(est_p, dtype=np.float64)
-    y = np.asarray(gt_p, dtype=np.float64)
-    if x.shape != y.shape or x.ndim != 2 or x.shape[1] != 3 or len(x) < 3:
-        raise ValueError("Umeyama 对齐至少需要 3 对匹配的 3D 点")
-    mu_x = x.mean(axis=0)
-    mu_y = y.mean(axis=0)
-    x_c = x - mu_x
-    y_c = y - mu_y
-    cov = (y_c.T @ x_c) / float(len(x))
-    u, singular, vt = np.linalg.svd(cov)
-    sign = np.ones(3, dtype=np.float64)
-    if np.linalg.det(u @ vt) < 0.0:
-        sign[2] = -1.0
-    rot = u @ np.diag(sign) @ vt
-    if with_scale:
-        var_x = float(np.mean(np.sum(x_c * x_c, axis=1)))
-        scale = float(np.sum(singular * sign) / max(var_x, 1e-15))
-    else:
-        scale = 1.0
-    trans = mu_y - scale * (rot @ mu_x)
-    return scale, rot, trans
-
-
-def align_umeyama_se3(est_p: np.ndarray, gt_p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """执行刚体 SE(3) Umeyama 对齐（无缩放），返回 (R, t)。"""
-    _, rot, trans = _umeyama_core(est_p, gt_p, with_scale=False)
-    return rot, trans
-
-
-def align_umeyama_sim3(est_p: np.ndarray, gt_p: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
-    """执行相似变换 Sim(3) Umeyama 对齐（含尺度因子 s），返回 (s, R, t)。"""
-    return _umeyama_core(est_p, gt_p, with_scale=True)
-
-
 def align_initial_window_se3(
     stamps_s: np.ndarray,
     est_p: np.ndarray,
@@ -377,10 +342,10 @@ def compute_ate_metrics(
     gt_q: np.ndarray | None = None,
 ) -> dict[str, float]:
     """计算绝对轨迹误差（单位均为毫米 mm，旋转/倾角为度 deg）。"""
-    diff = np.asarray(est_p_aligned, dtype=np.float64) - np.asarray(gt_p, dtype=np.float64)
-    err_3d_mm = np.linalg.norm(diff, axis=1) * 1000.0
-    err_xy_mm = np.linalg.norm(diff[:, :2], axis=1) * 1000.0
-    err_z_mm = np.abs(diff[:, 2]) * 1000.0
+    err_3d, err_xy, signed_z = position_errors(est_p_aligned, gt_p)
+    err_3d_mm = 1000.0 * err_3d
+    err_xy_mm = 1000.0 * err_xy
+    err_z_mm = 1000.0 * np.abs(signed_z)
 
     out: dict[str, float] = {
         "ate_3d_rmse_mm": float(np.sqrt(np.mean(err_3d_mm * err_3d_mm))),
@@ -465,12 +430,7 @@ def compute_rpe_distance_metrics(
             continue
 
         if has_gt_rot and r_est is not None and r_gt is not None:
-            dr_gt = np.einsum("nji,njk->nik", r_gt[idx_i], r_gt[idx_j])
-            dt_gt = np.einsum("nji,nj->ni", r_gt[idx_i], p_gt[idx_j] - p_gt[idx_i])
-            dr_est = np.einsum("nji,njk->nik", r_est[idx_i], r_est[idx_j])
-            dt_est = np.einsum("nji,nj->ni", r_est[idx_i], p_est[idx_j] - p_est[idx_i])
-            e_rot = np.einsum("nji,njk->nik", dr_gt, dr_est)
-            e_trans = np.einsum("nji,nj->ni", dr_gt, dt_est - dt_gt)
+            e_rot, e_trans = relative_pose_errors(r_est, p_est, r_gt, p_gt, idx_i, idx_j)
             cos_ang = np.clip((np.trace(e_rot, axis1=1, axis2=2) - 1.0) * 0.5, -1.0, 1.0)
             rot_err_deg = np.degrees(np.arccos(cos_ang))
             rot_rmse = float(np.sqrt(np.mean(rot_err_deg * rot_err_deg)))

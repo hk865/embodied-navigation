@@ -7,13 +7,14 @@ from pathlib import Path
 import subprocess
 import sys
 
+from embodied_navigation.common.runtime_io import atomic_write_text, load_json
 from embodied_navigation.project import project_root
 
 from .contract import PolicyMixSpec, TerrainMixSpec
 
 
 def read_config(path):
-    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    config = load_json(path)
     for key, spec in (("terrain_mixture", TerrainMixSpec), ("policy_mixture", PolicyMixSpec)):
         config[key] = dict(spec(config[key]).weights)
     return config
@@ -64,6 +65,4 @@ def write_manifest(directory, config, **extra):
                "worktree": git("status", "--porcelain"), "worktree_files_sha256": hashes, "config": config,
                "command": sys.argv, **extra}
     path = Path(directory) / "manifest.json"
-    staging = path.with_suffix(".tmp")
-    staging.write_text(json.dumps(receipt, ensure_ascii=False, indent=2, default=str) + "\n")
-    staging.replace(path)
+    atomic_write_text(path, json.dumps(receipt, ensure_ascii=False, indent=2, default=str) + "\n")

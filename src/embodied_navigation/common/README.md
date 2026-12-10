@@ -2,7 +2,7 @@
 
 `common` 是七层架构中的横切基础设施：提供共享几何/时间工具、有界后台写盘、子进程日志截留、状态来源契约与运行遥测空实现。它不实现业务状态机、控制律或 ROS 节点，也不读 `configs/`。
 
-盘点日期 2026-11-20（分支 `refactor/06-clean-base`，HEAD 5b880b2）。
+2026-12-11 的主题分支将公共坐标变换、旋转插值、时戳配对和针孔投影放在 [geometry](geometry/) 中。[spatial_events.py](spatial_events.py) 管理动态占据与场景变化，以及事件流的发布信封和仲裁端回执投影。下文的历史调用盘点采自 `refactor/06-clean-base @ 5b880b2`。
 
 ## 模块定位与架构层级
 
@@ -10,9 +10,9 @@
 - 输入：上层模块 import 调用；`process_log.read_log_config()` 读取启动脚本冻结在 run 目录的日志预算 JSON。
 - 输出：纯函数/类与写盘原语；`process_log.run_logged()` 托管子进程并写 `stdout.head.log`、`stdout.tail.log`、`errors.head.log`、`errors.tail.log`、`summary.json`。
 - 上游/下游：调用方分布在 `navigation/`、`robot/`、`simulation/dynanav/`、`scripts/` 与 `tests/`（逐文件表给出具体文件）；本目录不调用任何业务模块。
-- 边界：包内只有一条同层依赖 `process_log.py → runtime_telemetry.py`，其余文件只依赖标准库/numpy；没有顶层 ROS import（`runtime_io.latest_sensor_qos()` 在函数内 import rclpy）；不读环境变量、不自己决定输出路径、不提供功能开关。
+- 边界：李群运算可使用 SciPy，运行遥测经 `runtime_io` 发布文件；没有顶层 ROS import（`runtime_io.latest_sensor_qos()` 在函数内 import rclpy）；不读环境变量、不自己决定输出路径、不提供功能开关。
 
-## 当前文件夹结构
+## 模块结构
 
 ```text
 src/embodied_navigation/common/
@@ -20,14 +20,15 @@ src/embodied_navigation/common/
 │   └── __init__.py       # 15 行：float32 传感器时钟量化容差
 ├── README.md             # 本文件
 ├── __init__.py           # 空包标记（0 行）
-├── geometry.py           # 61 行
+├── geometry/             # 刚体、李群运算、相机与位姿缓冲
+├── spatial_events.py     # 共享占据、变化事件与发布信封
 ├── process_log.py        # 227 行
 ├── runtime_io.py         # 253 行
 ├── runtime_telemetry.py  # 100 行
 └── state_contract.py     # 140 行
 ```
 
-8 个跟踪文件（7 个 `.py` + 本 README），共 796 行；`time/` 是包内唯一的子包。
+
 
 ## 逐文件职责
 
@@ -35,10 +36,10 @@ src/embodied_navigation/common/
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、逐文件职责、测试与配置注意。 | — |
 | [__init__.py](__init__.py) | 空包标记，无重导出。 | 无 |
-| [geometry.py](geometry.py) | 共享纯几何：角度归一、四元数→旋转矩阵、位姿校验、AABB–OBB 分离。 | `wrap_angle`、`quaternion_matrix`（已归一化 w,x,y,z）、`pose_transform`（校验有限 XYZ 与单位 WXYZ 四元数，返回 4×4）、`aabb_obb_disjoint`（分离轴测试）；被 8 个 `src/` 文件与 1 个测试导入 |
+| [geometry](geometry/) | 角度归一、旋转和刚体变换、按时戳插值、相机投影、盒分离与点到线段距离 | `SO3`、`SE3`、`SLERP`、`PoseBuffer`、`PinholeCamera`，保留 `wrap_angle`、`quaternion_matrix` 与 `pose_transform` 等函数 |
 | [process_log.py](process_log.py) | 有界截留子进程 stdout/stderr，不改子进程寿命与退出码。 | `read_log_config`（校验 `head_bytes`/`tail_bytes`/`error_head_bytes`/`error_tail_bytes` 为正整数）、`run_logged`（`start_new_session=True` 拥有进程组、转发 SIGINT/SIGTERM、`selectors` 排水、约 1 s 落一次 checkpoint）、`exit_like_child`（负返回码恢复为信号退出）；调用方 `scripts/run_with_bounded_log.py`、`simulation/dynanav/experiment.py` |
-| [runtime_io.py](runtime_io.py) | 有界后台写盘原语与关停辅助；传感器回调不等待磁盘。 | `atomic_write_json`（同目录 `mkstemp` + `os.replace`，当前 HEAD 唯一有仓库内调用方的函数：`scripts/explore_waypoint_client.py` 6 处）、`EvidenceWriter`（4096 有界队列，满则 `RuntimeError`）、`LatestCommandWriter`（一条在途 + 可替换 pending，不排队）、`BackgroundCheck`（周期完整性检查）、`latest_sensor_qos`、`bounded_shutdown_signals` |
-| [runtime_telemetry.py](runtime_telemetry.py) | 默认关闭的诊断记录空实现，只有 `atomic` 真正写 live status。 | `RuntimeTelemetry`（`recording_enabled=False`，`enqueue/append/close` 为 no-op，`atomic` 写 `<path>.tmp` 后 replace）、`RuntimeEvents`（只计数）、`NullHistory`、`NullStream`、`NoRecordingContext`；调用方 `common/process_log.py`、`simulation/dynanav/capture_go2_rgbd.py`、`simulation/dynanav/native_waypoints.py` |
+| [runtime_io.py](runtime_io.py) | 有界后台写盘原语与关停辅助；传感器回调不等待磁盘。 | `atomic_write_json`（同目录独占临时文件和原子替换）、`load_json`（严格读取）、`read_json`（失败时返回调用方默认值）、`EvidenceWriter`（4096 有界队列，满则 `RuntimeError`）、`LatestCommandWriter`（一条在途 + 可替换 pending，不排队）、`BackgroundCheck`（周期完整性检查）、`latest_sensor_qos`、`bounded_shutdown_signals` |
+| [runtime_telemetry.py](runtime_telemetry.py) | 默认关闭的诊断记录空实现，只有 `atomic` 真正写 live status。 | `RuntimeTelemetry`（`recording_enabled=False`，`enqueue/append/close` 为 no-op，`atomic` 委托公共原子写盘）、`RuntimeEvents`（只计数）、`NullHistory`、`NullStream`、`NoRecordingContext`；调用方 `common/process_log.py`、`simulation/dynanav/capture_go2_rgbd.py`、`simulation/dynanav/native_waypoints.py` |
 | [state_contract.py](state_contract.py) | 进程内 typed 来源/时间契约：谁产出的状态可以用于什么用途。 | `StateOrigin`（`simulation_truth`/`slam_estimate`/`real_sensor`）、`StatePurpose`（`simulation_safety`/`evaluation`/`navigation`）、`StateProvenance`、`validate_state_provenance`（拒绝缺身份、跨 run/时钟域、真值用于导航，以及把 `GAZEBO_NATIVE64_SOURCE` 重标为非 `SIMULATION_TRUTH`）、`PhysicalSafetyState`、`FORBIDDEN_POSE_SOURCES`；仓库内实际只用到 `FORBIDDEN_POSE_SOURCES`（`simulation/dynanav/operator_map.py`、`scripts/explore_waypoint_client.py`、测试） |
 | [time/__init__.py](time/__init__.py) | 传感器/仿真时钟的 float32 量化容差。 | `float32_time_half_ulp(time_s)`（半 ULP）、`float32_sensor_time_tolerance(duration_s)`（`max(2e-6, 半 ULP) + 1e-7`，拒绝非正/非有限时长）；调用方 `simulation/dynanav/capture/physics.py`、`simulation/dynanav/experiment.py`、`simulation/dynanav/native_waypoints.py` |
 

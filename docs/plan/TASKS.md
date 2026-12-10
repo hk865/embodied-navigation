@@ -41,7 +41,7 @@
 | `feat/agent-tool-contracts-and-stop-gate` | 主控 + Swarm | `8d76fab`（领先 `main` 1） | `03189e4` | 停门/工具契约/因果账本/严格同模型 | 9 轮 Astra 只读审查签认 `P0-1` + 13 项 P1（`P1-1..P1-13`）+ 6 项 P2；1,438/1,448 单测 + 57/60 回归（3 跳过）；R9 遗留 5 处极窄 `strict` 边界 | 已汇入 `dcbb2c6 → feat/soft-confirmation-stop-gate` |
 | `exp/validate-tool-contracts-32way` | DSH Web | `dcbb2c6`（领先 `main` 7） | `03189e4` | 32 路汇合压测（`43c5b01 + 8d76fab` + `store.py:__setstate__`） | 8 臂 104 集 / 260 子任务（`pool_rc=0`）：OVON `bounded_gate2` 50%/0.2196，GOAT 暴露硬门过杀 | 已包含在 `feat/soft-confirmation-stop-gate` 内，实验结项后可按规则 tag 归档 |
 | `feat/soft-confirmation-stop-gate` | 主控 + DSH Web | `d36b173`（**当前候选，`Astra: BLOCK`**） | `03189e4` | 多观测软门 + 大文件拆分 + 全文档同步 | `8310573` 24 路 6 臂开发集 `TE=0`（GOAT `75.56% / 0.4255`、OVON `65% / 0.3002`）；`0914143` 拆分至 `<= 105 KB` 与 `8310573` 单测 1:1 守恒；**Astra 审查指出 P1-1..P1-5 与 P2 缺陷（另 `d36b173` 复跑出既有 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错）** | **阻塞项**：先修 P1-1..P1-5 + 验证拆分旧入口/`mock.patch` + 重测受影响臂，再过 Astra 复审并由用户合入 `main` |
-| `refactor/orthogonal-core-and-perf` | 主控 | `774eb76`（施工起点） | `03189e4` | 在线记忆、用量统计、点云发布与性能护栏 | Wave 2 基于 `d806538` 的工作树自验：时空记忆 IR 与旧栈迁移。Python 3.12.3、CPU PyTorch 2.7.0、USD 26.11 及数据卷冻结权重下，定向 101/101、单元 1515/1515、回归 60/60，待协调器审计 | 2026-12-11 复盘，验收对照专项单测、全量单测与回归，审计后面向 `main` 集成 |
+| `refactor/orthogonal-core-and-perf` | 主控 | `74884cc` + Wave 3 工作树，施工起点 `774eb76` | `03189e4` | 热路径修正 → 停门策略 → 时空记忆 IR → 跨平台工具、场景池与因子后端 | Wave 2 当时在 CPU PyTorch 2.7.0、USD 26.11 与冻结权重下单元 1515/1515、回归 60/60。Wave 3 的独立环境与结果见[测试说明](../../tests/README.md#主题分支自验) | 2026-12-11 复盘，协调器审计及真实 Habitat 冒烟后面向 `main` 评估集成 |
 | `backup/b1-b3-b4-overaudited-20261205` | 待确认 | `36b83ef`（**未合入**） | `5fc48a7` | 回滚前未决 WIP 快照 | 提前 `main` 17 提交；`#218`、`crashed_inv_gt` 备份 | **禁止直接合并或清理**；7 天 TTL（至 **2026-12-12**）逐项回收或转 tag |
 | `feat/agent-streaming-monitor` / `feat/static-memory-streaming` | 待确认 | `815c81d` / `e46b718`（各领先 `main` 1） | — | 早期 B2 / Phase 5 Base 遗留文档同步提交 | 仅余 1 条纯文档提交未入 `main`，代码内容已被统一底座覆盖 | 核清后按规则退役 |
 | **已完整并入 `main @ 03189e4` 的 24 条分支** | — | `ahead_of_main=0` | 自身 | 含 `feat/unified-main-base`、7 大源分支及历史 Phase 3/4/5 祖先分支 | 内容均已成为 `main @ 03189e4` 祖先 | 经用户按清单核准后统一清理分支指针与对应闲置 worktree |
@@ -65,6 +65,11 @@
 | `[ ]` | 4D 闭环真实动态场景 Isaac 物理闭环 | 主控 | `semantic_mapping/four_d_tracking/` + `agent/runtime/` | 行人穿越、取消/恢复、目标搬移与 `LoopClearanceGate` 停前门；补齐动态重访存在率与 Isaac 物理闭环收据 |
 | `[ ]` | 离线重建资产质量与 Isaac USD 导入验收 | 主控 + DSH | `semantic_mapping/offline_recon_assets/` | 保持离线旁路；固定输入前缀、资产来源、Chamfer/watertight IoU、材质与 Isaac USD 导入验证 |
 | `[~]` | 未决记忆备份回收与已并入 24 分支清理 | 用户 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` + 24 merged refs | **2026-12-12 前**对 `backup` 转 tag/回收；核清后由用户撤除已入 `main @ 03189e4` 的 24 条历史分支指针及对应闲置 worktree |
+
+### 正交内核的后续验收
+
+- [ ] 协调器独立审阅 `74884cc` 至 Wave 3 工作树的接口、差异及旧断言的等价迁移，核对[自验命令与计数](../../tests/README.md#主题分支自验)。
+- [ ] 真实 Habitat/EGL 冒烟。用固定 GOAT、OVON 清单对照同场景缓存开关，核对每个身份的收据、得分、错误、资源释放与并发吞吐，另记实际视觉调用数。当前 CPU 合规测试已覆盖同桶不同像素、逐臂禁用和最长集优先的调度。
 
 ## 历史分支归档与清理台账
 

@@ -11,6 +11,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from embodied_navigation.agent.contracts.world import LandmarkFrame, MissingLandmarkFrame, VisionBackend
 from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
 from embodied_navigation.agent.tools.embodied_tools import (
     format_agent_candidates as _format_agent_candidates,
@@ -56,7 +57,6 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
     original_standoff_projection,
-    # 保留为 mock.patch 锚点：摄入混合类通过惰性转发读取本模块属性
     project_object_xy,
     viewpoint_standoff_m,
 )
@@ -77,13 +77,21 @@ from embodied_navigation.planning.exploration.habitat import (
 
 # 兼容再导出：保持拆分前 habitat_daemon 模块的完整导入面
 from .habitat_daemon_ingest import (
-    HabitatDaemonIngestMixin,
+    ObservationIngestService,
     MotionFrameIndex,
-    _label_strict_match,
 )
-from .habitat_daemon_causal import HabitatDaemonCausalMixin, _UNSET
+from .habitat_daemon_causal import MemoryViewCoordinator, UNSET
 
 _pose_matrix_zup = pose_matrix_zup
+
+
+@dataclass
+class WorldEventClock:
+    """在同一回合内给观测和增量事件排序，并分配跨来源的证据链接序号。"""
+
+    ledger_ns: int = 0
+    delta_ns: int = 0
+    link_sequence: int = 0
 
 
 @dataclass
@@ -96,7 +104,7 @@ _room_cache_lock = threading.Lock()
 _room_cache: dict[tuple[str, str, tuple[tuple[str, str], ...]], _RoomPrototypeEmbeddings] = {}
 
 
-class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
+class HabitatWorldDaemon:
     """自更新 Habitat 感知、占据栅格、表面可见性关键帧及全局区域档案管理器。"""
 
     def __init__(
@@ -105,7 +113,8 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         sim: Any,
         output_dir: Path,
         stop_radius_m: float = 1.8,
-        vision_client: VisionToolClient | None = None,
+        vision_client: VisionBackend | None = None,
+        project_waypoint: Callable = project_object_xy,
         vision_enhance_overlay: bool = True,
         vision_score_threshold: float = 0.25,
         vision_fuse_threshold: float = 0.35,
@@ -119,6 +128,8 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         ]
         | None = None,
     ) -> None:
+        self.observations = ObservationIngestService(self, project_waypoint)
+        self.memory_views = MemoryViewCoordinator(self)
         self.sim = sim
         self.output_dir = Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
@@ -159,21 +170,10 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
         self.causal_ledger = CausalMemoryLedger()
         self.pose_revision: int = 0
-        self._hybrid_store: HybridSceneStore | None = None
         self.tree_retriever: TreeGraphRetriever | None = (
             TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
         )
-        self._hybrid_preview: HybridSceneStore | None = None
-        self._hybrid_dirty: bool = False
-        self._retriever_dirty: bool = False
-        self._ledger_mutation_gen: int = 0
-        self._synced_live_state: tuple[int, int] | None = None
-        self._last_delta_emit_ns: int = 0
-        self._revision_cutoff_ns: dict[int, int] = {}
-        self._deferred_seq: int = 0
-        self._applied_local_updates: list[tuple[int, int, dict[str, Any], dict[str, tuple[Any, ...]]]] = []
-        self._latest_skeleton: tuple[int, int, tuple[Any, ...]] | None = None
-        self._synced_topology_sig: tuple[Any, ...] = ((), ())
+        self.events = WorldEventClock()
         self.observed_ingest_view_names: set[str] = set()
         self.missing_ingest_view_names: set[str] = set()
         self.incomplete_surround_frames: int = 0
@@ -182,9 +182,9 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             str(self.vision_health.get("embed_model", "")).strip()
             or str(self.vision_backend or "none")
         )
-        self._vision_request = 0
+        self.vision_request = 0
         self.action_epoch: int = 0
-        self._active_target = ""
+        self.active_target = ""
         self.latest_disambiguated_target = ""
         self.texture_selector = TextureKeyframeSelector()
         self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
@@ -202,15 +202,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.latest_disambiguated_ok: bool = False
         self.latest_disambiguated_kf: str | None = None
 
-        self._last_motion_xyz: np.ndarray | None = None
-        self._last_motion_yaw: float = 0.0
-        self._last_kf_xyz: np.ndarray | None = None
-        self._last_kf_yaw: float = 0.0
-        self._last_ledger_kf_id: str | None = None
-        self._last_ledger_T: np.ndarray | None = None
-        self._last_ledger_ts_ns: int = 0
         self._subtask_belief_revision_log: list[dict[str, Any]] = []
-        self._recorded_region_prior_sigs: set[tuple[str, str, int]] = set()
         self._last_floorplan_xyz: np.ndarray | None = None
         self._last_floorplan_zone: str | None = None
 
@@ -222,8 +214,6 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.total_tree_queries = 0
         self.total_tree_fallbacks = 0
         self.total_tree_candidate_queries = 0
-        # 目标文本向量只与查询文本有关、与场景无关，按归一化标签缓存以避免每步重复请求嵌入服务
-        self._target_text_emb_cache: dict[str, list[float] | None] = {}
         # 记录已返回给模型的动态槽位 M* 到持久 object_id 与世界坐标映射，按子任务隔离并支持批级冻结/提交
         self._emitted_rank_bindings: dict[str, dict[str, Any]] = {}
         self._emitted_object_coords: dict[str, list[float]] = {}
@@ -232,11 +222,199 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self._pending_rank_bindings: dict[str, dict[str, Any]] | None = None
         self._pending_object_coords: dict[str, list[float]] | None = None
         self._rank_binding_subtask_key: str | None = None
-        self._file_seq = 0
-        self._vis_seq = 0
         self._map_seq = 0
-        self._link_seq = 0
         self._prior_seq = 0
+
+    def sync_object_belief_to_causal_ledger(
+        self,
+        object_id: str,
+        *,
+        status: str,
+        new_label: str | None = None,
+        note: str = "",
+        event_id: str | None = None,
+        source_revision: int | None = None,
+        event_ns: int | None = None,
+    ) -> bool:
+        return self.memory_views.sync_object_belief_to_causal_ledger(
+            object_id,
+            status=status,
+            new_label=new_label,
+            note=note,
+            event_id=event_id,
+            source_revision=source_revision,
+            event_ns=event_ns,
+        )
+
+    def _causal_prefix_bounds(
+        self,
+        *,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
+    ) -> tuple[int, int]:
+        return self.memory_views._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
+
+    def _current_topology_sig(self) -> tuple[Any, ...]:
+        return self.memory_views._current_topology_sig()
+
+    @property
+    def hybrid_store(self) -> HybridSceneStore | None:
+        return self.memory_views.hybrid_store
+
+    def sync_tree_graph_retriever(
+        self,
+        *,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
+        rebuild_hybrid: bool = False,
+    ) -> dict[str, int]:
+        return self.memory_views.sync_tree_graph_retriever(
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
+            rebuild_hybrid=rebuild_hybrid,
+        )
+
+    def reproject_pose_revision(
+        self,
+        submap_poses: Mapping[str, np.ndarray],
+        *,
+        pose_revision: int,
+        published_ns: int | None = None,
+        non_rigid_local_updates: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.memory_views.reproject_pose_revision(
+            submap_poses,
+            pose_revision=pose_revision,
+            published_ns=published_ns,
+            non_rigid_local_updates=non_rigid_local_updates,
+        )
+
+    def query_world_memory(
+        self,
+        query: str,
+        *,
+        robot_xyz: Sequence[float] | None = None,
+        query_embedding: Sequence[float] | None = None,
+        region_hints: Sequence[str] = (),
+        floor_hints: Sequence[str] = (),
+        target_description: str | None = None,
+        top_k_objects: int = 5,
+        top_k_keyframes: int = 3,
+        max_l3_images: int = 2,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
+        object_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.memory_views.query_world_memory(
+            query,
+            robot_xyz=robot_xyz,
+            query_embedding=query_embedding,
+            region_hints=region_hints,
+            floor_hints=floor_hints,
+            target_description=target_description,
+            top_k_objects=top_k_objects,
+            top_k_keyframes=top_k_keyframes,
+            max_l3_images=max_l3_images,
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
+            object_id=object_id,
+        )
+
+    def deferred_scan_keyframes(
+        self,
+        query: str,
+        top_keyframes: Sequence[dict[str, Any]],
+        *,
+        max_kfs: int = 2,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        return self.memory_views.deferred_scan_keyframes(
+            query,
+            top_keyframes,
+            max_kfs=max_kfs,
+            as_of_ns=as_of_ns,
+            pose_revision=pose_revision,
+        )
+
+    def causal_prefix_query(
+        self,
+        *,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        return self.memory_views.causal_prefix_query(as_of_ns=as_of_ns, pose_revision=pose_revision, label=label)
+
+    def _resolve_view_pose_mem(
+        self,
+        view_spec: SurroundViewSpec,
+        robot_mem: Sequence[float],
+        yaw_rad: float,
+        sensor_poses: Mapping[str, Any] | None,
+    ) -> tuple[
+        tuple[float, float, float],
+        float,
+        float,
+        np.ndarray,
+        np.ndarray,
+        bool,
+    ]:
+        return self.observations._resolve_view_pose_mem(view_spec, robot_mem, yaw_rad, sensor_poses)
+
+    def record_landmark_to_causal_ledger(
+        self,
+        object_id: str,
+        *,
+        keyframe_id: str,
+        label: str,
+        local_xyz: Sequence[float],
+        extent_xyz: Sequence[float],
+        confidence: float = 0.8,
+    ) -> None:
+        return self.observations.record_landmark_to_causal_ledger(
+            object_id,
+            keyframe_id=keyframe_id,
+            label=label,
+            local_xyz=local_xyz,
+            extent_xyz=extent_xyz,
+            confidence=confidence,
+        )
+
+    _build_camera_K = staticmethod(ObservationIngestService._build_camera_K)
+
+    def ingest_sensor_frame(
+        self,
+        *,
+        force_keyframe: bool = False,
+        run_baseline_vision: bool = False,
+        active_target: str = "",
+    ) -> dict[str, Any]:
+        return self.observations.ingest_sensor_frame(
+            force_keyframe=force_keyframe,
+            run_baseline_vision=run_baseline_vision,
+            active_target=active_target,
+        )
+
+    def _precise_approach_xy(self):
+        return self.observations._precise_approach_xy()
+
+    def _tree_graph_goal_candidates(
+        self, target_label: str, robot_mem: Sequence[float], target_description: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self.observations._tree_graph_goal_candidates(target_label, robot_mem, target_description)
+
+    def capture_landmark_frame(self) -> LandmarkFrame | MissingLandmarkFrame:
+        return self.observations.capture_landmark_frame()
+
+    def run_contrastive_vision(
+        self,
+        prompts: Sequence[str],
+        *,
+        active_target: str = "",
+        mode: str = "disambiguate",
+    ) -> tuple[list[GroundedDetection], Path | None]:
+        return self.observations.run_contrastive_vision(prompts, active_target=active_target, mode=mode)
 
     def _init_room_prototypes(self) -> None:
         if self.vision_client is None or not self.vision_has_embed:
@@ -290,30 +468,30 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
 
     def memory_snapshot_key(self) -> tuple[int, int]:
         """用日志提交位置标记实时索引，使同一时刻补录的证据也能触发同步。"""
-        return self._ledger_mutation_gen + len(self.causal_ledger.memory_log), self.pose_revision
+        return self.memory_views._ledger_mutation_gen + len(self.causal_ledger.memory_log), self.pose_revision
 
     @property
     def subtask_belief_history(self):
         return self._subtask_belief_revision_log
 
     def record_belief_clock(self, ts_ns: int) -> None:
-        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
-        self._retriever_dirty = True
+        self.events.ledger_ns = max(self.events.ledger_ns, ts_ns)
+        self.memory_views._retriever_dirty = True
 
-    def _event_time_for_frame(self, seq: int) -> int:
+    def event_time_for_frame(self, seq: int) -> int:
         return max(
-            max(self._last_ledger_ts_ns, self.causal_ledger.memory_log.version[0]) + 1,
-            self._last_delta_emit_ns + 1,
+            max(self.events.ledger_ns, self.causal_ledger.memory_log.version[0]) + 1,
+            self.events.delta_ns + 1,
             seq * 1_000_000_000,
         )
 
-    def _next_event_ns(self, seq: int) -> int:
+    def next_event_ns(self, seq: int) -> int:
         """在逻辑仿真步内对采集、增量学习与推理完成事件统一定序。"""
-        self._last_ledger_ts_ns = self._event_time_for_frame(seq)
-        return self._last_ledger_ts_ns
+        self.events.ledger_ns = self.event_time_for_frame(seq)
+        return self.events.ledger_ns
 
-    def _clear_disambiguation(self) -> None:
-        self._vision_request += 1
+    def clear_disambiguation(self) -> None:
+        self.vision_request += 1
         self.latest_disambiguated_ok = False
         self.latest_disambiguated_kf = None
         self.latest_disambiguated_target = ""
@@ -322,7 +500,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
 
     def begin_action(self) -> None:
         self.action_epoch += 1
-        self._clear_disambiguation()
+        self.clear_disambiguation()
 
     active_target_description: str | None = None
 
@@ -364,10 +542,10 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
     def set_active_target(self, target: str, *, target_description: str | None = None) -> None:
         target = target.strip().casefold()
         description = (target_description or '').strip() or None
-        if (target, description) != (self._active_target, self.active_target_description):
-            self._active_target = target
+        if (target, description) != (self.active_target, self.active_target_description):
+            self.active_target = target
             self.active_target_description = description
-            self._clear_disambiguation()
+            self.clear_disambiguation()
             # 切换激活目标/子任务时自动隔离展示槽绑定，避免跨题沿用上一子任务的 M1 快照
             self.reset_candidate_rank_bindings(subtask_key=f"{target}|{description or ''}")
 
@@ -385,21 +563,12 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             )
             self.causal_ledger = CausalMemoryLedger()
             self.pose_revision = 0
-            self._hybrid_store = None
+            self.memory_views.reset()
             self.tree_retriever = (
                 TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
             )
-            self._hybrid_preview = None
-            self._hybrid_dirty = False
-            self._retriever_dirty = False
-            self._ledger_mutation_gen = 0
-            self._synced_live_state = None
-            self._last_delta_emit_ns = 0
-            self._revision_cutoff_ns.clear()
-            self._deferred_seq = 0
-            self._applied_local_updates.clear()
-            self._latest_skeleton = None
-            self._synced_topology_sig = self._current_topology_sig()
+            self.events.delta_ns = 0
+            self.memory_views._synced_topology_sig = self._current_topology_sig()
             if not preserve_ingest_telemetry:
                 self.observed_ingest_view_names.clear()
                 self.missing_ingest_view_names.clear()
@@ -411,15 +580,15 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             self.texture_selector = TextureKeyframeSelector()
             self.region_memory = GlobalRegionMemory(self.memory, self.texture_selector)
             self._init_room_prototypes()
-            self._last_kf_xyz = None
-            self._last_ledger_kf_id = None
-            self._last_ledger_T = None
-            self._last_ledger_ts_ns = 0
+            self.observations._last_kf_xyz = None
+            self.observations._last_ledger_kf_id = None
+            self.observations._last_ledger_T = None
+            self.events.ledger_ns = 0
             self._subtask_belief_revision_log.clear()
-            self._recorded_region_prior_sigs.clear()
+            self.observations._recorded_region_prior_sigs.clear()
             self._last_floorplan_xyz = None
             self._last_floorplan_zone = None
-            self._active_target = ""
+            self.active_target = ""
             self.latest_disambiguated_target = ""
             self.total_vision_dets = 0
             self.total_vision_fused = 0
@@ -436,7 +605,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         if not keep_occupancy:
             self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
             self.motion_index.clear()
-            self._last_motion_xyz = None
+            self.observations._last_motion_xyz = None
         self.current_kf_id = None
         self.current_raw_rgb_path = None
         self.current_depth_path = None
@@ -446,6 +615,12 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.current_detections = []
         self.latest_disambiguated_ok = False
         self.latest_disambiguated_kf = None
+
+    def read_observation(self) -> Mapping[str, Any]:
+        return self.sim.get_sensor_observations()
+
+    def sensor_poses(self) -> dict:
+        return capture_sensor_poses(self.sim)
 
     def agent_pose(self) -> tuple[list[float], float, np.ndarray]:
         st = self.sim.agents[0].get_state()
@@ -471,7 +646,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             and self.causal_ledger.has_observations
         ):
             if (target_description is None and self.active_target_description
-                    and target_label.strip().casefold() == self._active_target):
+                    and target_label.strip().casefold() == self.active_target):
                 target_description = self.active_target_description
             m_cands = self._tree_graph_goal_candidates(
                 target_label, robot_mem, target_description=target_description

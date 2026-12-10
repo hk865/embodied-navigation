@@ -401,11 +401,11 @@ class SoftConfirmationPoolConfigTests(unittest.TestCase):
     @staticmethod
     def _fixture(root: Path):
         """构造最小 episode、场景文件与可捕获 runner 参数的假客户端。"""
-        from tests.unit.test_habitat_multi_arm_pool import (
-            _DummySim,
-            _MockChatClient,
-            _fake_subtask_report,
-            _make_episode,
+        from tests.unit.habitat_benchmark_fixtures import (
+            FakeSceneSim,
+            FakeBenchmarkChat,
+            fake_subtask_report,
+            make_episode,
         )
 
         scene_cfg = root / "cfg.json"
@@ -414,11 +414,11 @@ class SoftConfirmationPoolConfigTests(unittest.TestCase):
         scene_file = scene_root / "00824-test" / "00824.basis.glb"
         scene_file.parent.mkdir(parents=True)
         scene_file.write_bytes(b"glb")
-        episode = _make_episode(
+        episode = make_episode(
             benchmark="goat", scene_id="00824-test/00824.basis.glb",
             scene_code="00824", episode_id="1",
         )
-        return scene_cfg, scene_root, episode, _DummySim, _MockChatClient, _fake_subtask_report
+        return scene_cfg, scene_root, episode, FakeSceneSim, FakeBenchmarkChat, fake_subtask_report
 
     @staticmethod
     def _runner_factory(seen: list[str], fake_subtask_report):

@@ -46,13 +46,11 @@ def _body_occupancy(occupied_ix: range):
     return _fill
 
 
-def _make_daemon(*, profile: str, occupancy=None) -> HabitatWorldDaemon:
+def _make_daemon(output_dir: Path, *, profile: str, occupancy=None) -> HabitatWorldDaemon:
     """不依赖仿真器的精停 daemon 桩：只保留候选投影用到的记忆、栅格与剖面字段。"""
-    daemon = object.__new__(HabitatWorldDaemon)
-    daemon.approach_profile = profile
-    daemon.stop_radius_m = 1.8
-    daemon.memory_backend = "legacy"
-    daemon.tree_retriever = None
+    from world_transport_fixtures import InMemoryFake
+
+    daemon = HabitatWorldDaemon(sim=InMemoryFake().sim, output_dir=output_dir, approach_profile=profile)
     daemon.pose_xyz = [0.05, 0.05, 0.0]
     daemon.agent_pose = types.MethodType(
         lambda self: (list(self.pose_xyz), 0.0, np.zeros(3)), daemon
@@ -65,7 +63,6 @@ def _make_daemon(*, profile: str, occupancy=None) -> HabitatWorldDaemon:
     daemon.total_tree_candidate_queries = 0
     daemon.vision_client = None
     daemon.vision_ok = False
-    daemon._target_text_emb_cache = {}
     return daemon
 
 
@@ -122,10 +119,10 @@ class TestPreciseApproachCandidates(unittest.TestCase):
             ("center_inside_body", 2.00, range(14, 27), 1.40, 1.15),
         )
         for label, center_x, occupied, body_left, expected_x in cases:
-            with self.subTest(case=label):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
                 robot = [0.10, 0.05, 0.0] if label == "near_0_8m" else [0.05, 0.05, 0.0]
                 daemon = _make_daemon(
-                    profile="strict_viewpoint", occupancy=_body_occupancy(occupied)
+                    Path(temp), profile="strict_viewpoint", occupancy=_body_occupancy(occupied)
                 )
                 daemon.memory.add_object(
                     "obj_cabinet", "cabinet", "kf_0001", [center_x, 0.0, 0.4]
@@ -233,7 +230,8 @@ class TestGotoPixelPreciseStandoff(unittest.TestCase):
 class TestTreeGraphPreciseCandidates(unittest.TestCase):
     def test_ranked_mixed_hits_keep_only_compatible_objects(self) -> None:
         """精停树图只保留类别相容的真实物体，kf:* 与关键帧补位不得冒充目标实例。"""
-        daemon = _make_daemon(profile="strict_viewpoint", occupancy=_body_occupancy(range(30, 34)))
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        daemon = _make_daemon(Path(temp), profile="strict_viewpoint", occupancy=_body_occupancy(range(30, 34)))
         daemon.memory.add_object("obj_table", "table", "kf_0001", [1.0, 0.0, 0.4])
         daemon.memory.add_object("obj_sofa", "sofa", "kf_0001", [1.0, 0.5, 0.4])
         rows = [

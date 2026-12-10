@@ -31,7 +31,7 @@ from embodied_navigation.agent.tools import (
     measure_detection_foreground_depth_m,
     replay_run_directory,
 )
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     _VLM_KEYFRAME_WHITELIST,
     _VLM_OBJECT_WHITELIST,
@@ -83,7 +83,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 ingest_views="front",
             )
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            t1 = daemon._last_ledger_ts_ns
+            t1 = daemon.events.ledger_ns
             kf1 = daemon.current_kf_id
             assert kf1 is not None
             snap_before = daemon.query_world_memory("table", robot_xyz=(0.0, 0.0, 0.0), as_of_ns=t1)
@@ -163,7 +163,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             # 新修订重放几何后，同一历史截止点的独立检索仍能恢复原锚点。
             sid = next(iter(daemon._submap_poses_world))
             daemon.reproject_pose_revision({sid: _se3_zup((1., 0., 0.), 0.)}, pose_revision=1)
-            historical, _ = daemon._build_isolated_prefix_retriever(as_of, 0)
+            historical, _ = daemon.memory_views.isolated_prefix_retriever(as_of, 0)
             restored = historical.graph._nodes[geom.node_id].resolve_snapshot(as_of_ns=as_of, pose_revision=0)
             np.testing.assert_allclose(restored.p_submap, before.p_submap)
 
@@ -238,7 +238,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             daemon.sync_object_belief_to_causal_ledger(table_node.object_id, status="refuted")
 
             # 1. observe_landmark 对已被否定的标签必须被抑制，绝不能写入 causal_ledger
-            lm_ctx = _ToolContext(
+            lm_ctx = ToolContext(
                 daemon=daemon,
                 active_target_getter=lambda: "table",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -344,7 +344,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 ingest_views="front",
             )
             daemon.ingest_sensor_frame(force_keyframe=True, active_target="chair")
-            t0 = int(daemon._last_ledger_ts_ns)
+            t0 = int(daemon.events.ledger_ns)
             sid = next(iter(daemon._submap_poses_world))
 
             with self.assertRaises(ValueError):
@@ -360,7 +360,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                     published_ns=max(0, t0 - 1),
                 )
             self.assertEqual(daemon.pose_revision, 0)
-            self.assertEqual(daemon._last_ledger_ts_ns, t0)
+            self.assertEqual(daemon.events.ledger_ns, t0)
 
             with self.assertRaises(ValueError):
                 daemon.sync_tree_graph_retriever(as_of_ns=max(0, t0 - 1))
@@ -468,7 +468,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             daemon.sync_tree_graph_retriever()
             sid = next(iter(daemon._submap_poses_world))
             kf_before = {k: v.copy() for k, v in daemon.memory.graph.keyframe_poses.items()}
-            ts_before = int(daemon._last_ledger_ts_ns)
+            ts_before = int(daemon.events.ledger_ns)
             inst_nids = sorted(n for n in daemon.tree_retriever.voxel_index._entities if n.startswith("inst:"))  # type: ignore[union-attr]
             target_nid = inst_nids[0]
 
@@ -480,7 +480,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                     non_rigid_local_updates={target_nid: (sid, [1.0, 2.0])},
                 )
             self.assertEqual(daemon.pose_revision, 0)
-            self.assertEqual(daemon._last_ledger_ts_ns, ts_before)
+            self.assertEqual(daemon.events.ledger_ns, ts_before)
             self.assertEqual(daemon.causal_ledger.resolve_submap_pose(sid).pose_revision, 0)  # type: ignore[union-attr]
             for kid, pose_mat in kf_before.items():
                 self.assertTrue(np.allclose(daemon.memory.graph.keyframe_poses[kid], pose_mat, atol=1e-9))
@@ -544,17 +544,17 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 vision_client=_TrackingVisionClient(),
             )
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            t0 = int(daemon._last_ledger_ts_ns)
+            t0 = int(daemon.events.ledger_ns)
             res_live = daemon.query_world_memory("table", robot_xyz=[0.0, 0.0, 0.0])
             self.assertGreater(res_live["emitted_deltas_count"], 0)
             last_delta = daemon.tree_retriever.delta_stream._events[-1]  # type: ignore[union-attr]
             self.assertGreater(last_delta.learned_ns, t0)
-            self.assertEqual(daemon._last_delta_emit_ns, last_delta.learned_ns)
+            self.assertEqual(daemon.events.delta_ns, last_delta.learned_ns)
 
             # 即使刚触发增量事件，后续摄入新帧的时间戳仍必须严格高于 _last_delta_emit_ns
             sim.agents[0].pos_hab = (0.8, 0.0, 0.0)
             daemon.ingest_sensor_frame(force_keyframe=True, active_target="chair")
-            self.assertGreater(daemon._last_ledger_ts_ns, daemon._last_delta_emit_ns)
+            self.assertGreater(daemon.events.ledger_ns, daemon.events.delta_ns)
 
             # 俯仰 20 度（绕 +Y 正向低头）相机：验证 run_contrastive_vision 在机体位姿不变但相机高度/外参变化时立即作废旧缓存，
             # 且 DepthOccupancyGrid / ground_mask_with_depth / measure_detection_foreground_depth_m 水平距离完全一致
@@ -641,7 +641,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 )
                 self.assertEqual(set(ret_ing["ingested_views"]), {"front", "right", "back", "left"})
                 self.assertEqual(daemon.observed_ingest_view_names, {"front", "right", "back", "left"})
-                ctx = _ToolContext(
+                ctx = ToolContext(
                     daemon=daemon,
                     active_target_getter=lambda: "chair",
                     step_goal_fn=lambda g: {"status": "completed"},
@@ -758,10 +758,10 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 vision_client=vis,
             )
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
-            t0 = int(daemon._last_ledger_ts_ns)
+            t0 = int(daemon.events.ledger_ns)
             res_live = daemon.query_world_memory("table", robot_xyz=[0.0, 0.0, 0.0])
             self.assertGreater(res_live["emitted_deltas_count"], 0)
-            t_delta = int(daemon._last_delta_emit_ns)
+            t_delta = int(daemon.events.delta_ns)
             self.assertGreater(t_delta, t0)
             sid = next(iter(daemon._submap_poses_world))
 
@@ -896,7 +896,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                         non_rigid_local_updates={inst_nid: (sid, [0.4, 0.5, 0.0])},
                     )
             self.assertEqual(tg_d.pose_revision, 0)
-            self.assertEqual(tg_d._applied_local_updates, [])
+            self.assertEqual(tg_d.memory_views._applied_local_updates, [])
 
             res = tg_d.reproject_pose_revision(
                 {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
@@ -916,7 +916,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 pose_revision=2,
                 non_rigid_local_updates={inst_nid: (sid, [9.0, 9.0, 0.0])},
             )
-            iso_ret, _ = tg_d._build_isolated_prefix_retriever(t1, 1)
+            iso_ret, _ = tg_d.memory_views.isolated_prefix_retriever(t1, 1)
             snap_t1 = iso_ret.graph._nodes[inst_nid].resolve_snapshot(as_of_ns=t1, pose_revision=1)
             self.assertIsNotNone(snap_t1)
             self.assertTrue(np.allclose(snap_t1.world_xyz, (2.4, 0.5, 0.0), atol=1e-5))  # type: ignore[union-attr]
@@ -936,7 +936,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="table")
             table_node = next(o for o in daemon.memory.graph.objects.values() if o.label == "table")
             links_before = len(daemon.causal_ledger._instance_links)
-            lm_ctx = _ToolContext(
+            lm_ctx = ToolContext(
                 daemon=daemon,
                 active_target_getter=lambda: "table",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -1224,7 +1224,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             # 1) 在 rev=1 发出 delta 后（learned_ns > _last_ledger_ts_ns），以 t_last == _last_ledger_ts_ns
             # 调用 deferred_scan_keyframes 必须严格只读账本前缀且永不触发 segment_text
             vis.segment_calls = 0
-            t_last = int(daemon._last_ledger_ts_ns)
+            t_last = int(daemon.events.ledger_ns)
             kfs_payload = [{"keyframe_id": kf1, "pose_xyz": [0.0, 0.0, 0.0]}]
             res_before = daemon.deferred_scan_keyframes("chair", kfs_payload, as_of_ns=t_last)
             self.assertEqual(vis.segment_calls, 0)
@@ -1256,10 +1256,10 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             hist_door = daemon.tree_retriever.graph._edge_at(door_eids_before[0], None, 1)
             self.assertIsNotNone(hist_door)
             node_rev2 = daemon.tree_retriever.graph._nodes[target_nid].resolve_snapshot(
-                as_of_ns=daemon._last_ledger_ts_ns, pose_revision=2
+                as_of_ns=daemon.events.ledger_ns, pose_revision=2
             )
             vox_rev2 = daemon.tree_retriever.voxel_index._resolve_entity_state(
-                target_nid, as_of_ns=daemon._last_ledger_ts_ns, pose_revision=2
+                target_nid, as_of_ns=daemon.events.ledger_ns, pose_revision=2
             )
             self.assertIsNotNone(node_rev2)
             self.assertIsNotNone(vox_rev2)
@@ -1504,7 +1504,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             )
             d_ver.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=True, active_target="chair")
             # 确认 observe_landmark 遵循 0.25 m 前移 + 20 deg 俯仰外参（0.25 + 1.0*cos(20) ≈ 1.19 m）
-            lm_ctx = _ToolContext(
+            lm_ctx = ToolContext(
                 daemon=d_ver,
                 active_target_getter=lambda: "chair",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -1598,7 +1598,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             daemon.ingest_sensor_frame(force_keyframe=True, active_target="microwave")
             kf1 = daemon.current_kf_id
             assert kf1 is not None
-            t_before = int(daemon._last_ledger_ts_ns)
+            t_before = int(daemon.events.ledger_ns)
 
             # 1) 学习前：显式前缀查询 microwave 必须为空且零 segment_text 调用
             vis.segment_calls = 0
@@ -1624,7 +1624,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             self.assertEqual(len(mw_links), 1)
 
             # 3) handle_query_world 透传显式前缀 (as_of_ns=t_before vs as_of_ns=t_learned)
-            ctx = _ToolContext(
+            ctx = ToolContext(
                 daemon=daemon,
                 active_target_getter=lambda: "microwave",
                 step_goal_fn=lambda g: {"status": "completed"},
@@ -1729,7 +1729,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             self.assertTrue(prune_f1_after.fallback_triggered)
 
             # 7) 局部修正之后若有更新的关键帧观测同一 inst，不得用旧局部修正覆写新观测；且跨子图局部修正修订号对齐
-            t_local_upd = int(daemon._last_ledger_ts_ns) + 100
+            t_local_upd = int(daemon.events.ledger_ns) + 100
             daemon.reproject_pose_revision(
                 {sid: _se3_zup((1.0, 0.0, 0.0), 0.0)},
                 pose_revision=3,
@@ -1763,7 +1763,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                     instance_version=1,
                 )
             )
-            daemon._last_ledger_ts_ns = max(daemon._last_ledger_ts_ns, t_local_upd + 50)
+            daemon.events.ledger_ns = max(daemon.events.ledger_ns, t_local_upd + 50)
             daemon.reproject_pose_revision(
                 {sid: _se3_zup((2.0, 0.0, 0.0), 0.0)},
                 pose_revision=4,

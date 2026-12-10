@@ -21,9 +21,11 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
 from embodied_navigation.common.geometry import aabb_obb_disjoint
+from embodied_navigation.common.geometry.rigid import finite_float as _finite_float
+from embodied_navigation.common.spatial_events import (
+    DynamicOccupancy as DynamicOccupancyRecord, VALID_OCCUPANCY_SOURCES, VALID_OCCUPANCY_STATES,
+)
 
-VALID_OCCUPANCY_SOURCES = ("lidar_measured", "vision_updated", "predicted")
-VALID_OCCUPANCY_STATES = ("occupied", "unknown", "clear", "free")
 VALID_HEALTH_STATUSES = (
     "healthy",
     "prior_localization",
@@ -36,113 +38,9 @@ VALID_HEALTH_STATUSES = (
 )
 
 
-def _finite_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
-        raise ValueError(f"{name} must be a finite number")
-    out = float(value)
-    if not math.isfinite(out):
-        raise ValueError(f"{name} must be a finite number")
-    return out
-
-
-def _finite_vec3(values: Sequence[Any] | np.ndarray, name: str) -> tuple[float, float, float]:
-    if len(values) != 3:
-        raise ValueError(f"{name} must have length 3")
-    return (
-        _finite_float(values[0], f"{name}[0]"),
-        _finite_float(values[1], f"{name}[1]"),
-        _finite_float(values[2], f"{name}[2]"),
-    )
-
-
 def _logsumexp(values: np.ndarray) -> float:
     m = float(np.max(values))
     return m + math.log(float(np.sum(np.exp(values - m))))
-
-
-@dataclass(frozen=True)
-class DynamicOccupancyRecord:
-    """Mainline 3 -> SCAN / Mainline 1 dynamic track occupancy contract."""
-
-    track_id: str
-    frame_id: str = "map"
-    state_time_s: float = 0.0
-    last_measured_time_s: float = 0.0
-    position_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    velocity_xyz_mps: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    covariance: tuple[float, ...] = ()
-    valid_until_s: float | None = None
-    source: str = "lidar_measured"
-    occupancy: str = "unknown"
-    min_distance_m: float | None = None
-    blocking_corridor: bool = False
-    confidence: float = 1.0
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.track_id, str) or not self.track_id.strip():
-            raise ValueError("track_id must be a non-empty string")
-        if not isinstance(self.frame_id, str) or not self.frame_id.strip():
-            raise ValueError("frame_id must be a non-empty string")
-        if self.source not in VALID_OCCUPANCY_SOURCES:
-            raise ValueError(f"unsupported occupancy source: {self.source!r}")
-        if self.occupancy not in VALID_OCCUPANCY_STATES:
-            raise ValueError(f"unsupported occupancy state: {self.occupancy!r}")
-        object.__setattr__(self, "state_time_s", _finite_float(self.state_time_s, "state_time_s"))
-        object.__setattr__(
-            self,
-            "last_measured_time_s",
-            _finite_float(self.last_measured_time_s, "last_measured_time_s"),
-        )
-        object.__setattr__(self, "position_xyz_m", _finite_vec3(self.position_xyz_m, "position_xyz_m"))
-        object.__setattr__(self, "velocity_xyz_mps", _finite_vec3(self.velocity_xyz_mps, "velocity_xyz_mps"))
-        cov = tuple(_finite_float(v, "covariance") for v in self.covariance)
-        object.__setattr__(self, "covariance", cov)
-        if self.valid_until_s is not None:
-            object.__setattr__(self, "valid_until_s", _finite_float(self.valid_until_s, "valid_until_s"))
-        if self.min_distance_m is not None:
-            d = _finite_float(self.min_distance_m, "min_distance_m")
-            if d < 0.0:
-                raise ValueError("min_distance_m must be non-negative")
-            object.__setattr__(self, "min_distance_m", d)
-        object.__setattr__(self, "blocking_corridor", bool(self.blocking_corridor))
-        conf = _finite_float(self.confidence, "confidence")
-        if not 0.0 <= conf <= 1.0:
-            raise ValueError("confidence must be in [0, 1]")
-        object.__setattr__(self, "confidence", conf)
-
-    def is_fresh(self, now_s: float, *, max_future_skew_s: float = 0.05) -> bool:
-        now = float(now_s)
-        if not math.isfinite(now):
-            return False
-        if self.state_time_s > now + max_future_skew_s:
-            return False
-        if self.last_measured_time_s > now + max_future_skew_s:
-            return False
-        return self.valid_until_s is None or now <= self.valid_until_s
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "track_id": self.track_id,
-            "frame_id": self.frame_id,
-            "state_time_s": self.state_time_s,
-            "last_measured_time_s": self.last_measured_time_s,
-            "position_xyz_m": list(self.position_xyz_m),
-            "velocity_xyz_mps": list(self.velocity_xyz_mps),
-            "covariance": list(self.covariance),
-            "valid_until_s": self.valid_until_s,
-            "source": self.source,
-            "occupancy": self.occupancy,
-            "min_distance_m": self.min_distance_m,
-            "blocking_corridor": self.blocking_corridor,
-            "confidence": self.confidence,
-        }
-
-    def to_arbiter_dict(self) -> dict[str, Any]:
-        """Serialize with ``'clear'`` mapped to ``'free'`` for Mainline 1 arbiter compatibility."""
-        out = self.to_dict()
-        if out["occupancy"] == "clear":
-            out["occupancy"] = "free"
-        return out
 
 
 def localization_health_from_backend_status(

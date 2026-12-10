@@ -34,20 +34,20 @@ from ._common import (
     REASON_STALE_CLOUD_SIM_AGE,
     REASON_STALE_CLOUD_WALL_AGE,
     REASON_WALL_CLOCK_REGRESSION,
-    _check_source,
-    _finite_float,
-    _frame_name,
-    _free_mode,
-    _optional_finite_float,
-    _round,
+    check_source,
+    finite_float,
+    frame_name,
+    free_mode_name,
+    optional_finite_float,
+    rounded,
     validate_map_cloud_source,
 )
 from .grid import LevelGrid, LevelTracker, points_to_map
-from .poses import PosePairer, _as_extrinsic, _as_transform
-from .snapshot import _OccupancySnapshotMixin
+from .poses import PosePairer, as_extrinsic, as_transform
+from .snapshot_view import OccupancySnapshotView
 
 
-class OccupancyAccumulator(_OccupancySnapshotMixin):
+class OccupancyAccumulator(OccupancySnapshotView):
     """Multi-frame, per-level operator map accumulated from measured frames.
 
     The accumulator owns a PosePairer, a LevelTracker, one sparse LevelGrid
@@ -84,8 +84,8 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         # An absent extrinsic is allowed here only so a caller can obtain a
         # refusal receipt instead of an exception. Every snapshot is then
         # non-actionable with reason extrinsic_missing/extrinsic_invalid.
-        self.extrinsic = None if extrinsic is None else _as_extrinsic(extrinsic)
-        self.resolution_m = _finite_float(resolution_m, "resolution_m")
+        self.extrinsic = None if extrinsic is None else as_extrinsic(extrinsic)
+        self.resolution_m = finite_float(resolution_m, "resolution_m")
         if not 0.02 <= self.resolution_m <= 0.5:
             raise ValueError("resolution_m must be within [0.02, 0.5]")
         if level_tracker is not None and not isinstance(level_tracker, LevelTracker):
@@ -93,25 +93,25 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         self.level_tracker = (
             level_tracker if isinstance(level_tracker, LevelTracker) else LevelTracker()
         )
-        self.max_pair_dt_s = _finite_float(max_pair_dt_s, "max_pair_dt_s")
+        self.max_pair_dt_s = finite_float(max_pair_dt_s, "max_pair_dt_s")
         if self.max_pair_dt_s <= 0.0:
             raise ValueError("max_pair_dt_s must be positive")
         self.min_points = int(min_points)
         if self.min_points < 1:
             raise ValueError("min_points must be at least 1")
-        self.max_range_m = _finite_float(max_range_m, "max_range_m")
+        self.max_range_m = finite_float(max_range_m, "max_range_m")
         if self.max_range_m <= 0.0:
             raise ValueError("max_range_m must be positive")
-        self.max_sensor_range_m = _finite_float(
+        self.max_sensor_range_m = finite_float(
             max_sensor_range_m, "max_sensor_range_m"
         )
-        self.floor_quantile = _finite_float(floor_quantile, "floor_quantile")
+        self.floor_quantile = finite_float(floor_quantile, "floor_quantile")
         if not 0.0 < self.floor_quantile <= 0.5:
             raise ValueError("floor_quantile must be within (0, 0.5]")
-        self.max_height_m = _finite_float(max_height_m, "max_height_m")
+        self.max_height_m = finite_float(max_height_m, "max_height_m")
         if self.max_height_m <= MIN_OBSTACLE_CLEARANCE_M:
             raise ValueError("max_height_m must exceed the 0.15 m obstacle clearance")
-        self.free_mode = _free_mode(free_mode)
+        self.free_mode = free_mode_name(free_mode)
         if not isinstance(map_frame, str) or not map_frame.strip():
             raise ValueError("map_frame must be a non-empty string")
         self.map_frame = map_frame.strip()
@@ -237,13 +237,13 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         backwards.
         """
         if pose_source is not None:
-            _check_source(pose_source, FORBIDDEN_POSE_SOURCES, "pose_source")
-        stamp = _finite_float(stamp_s, "pose stamp")
+            check_source(pose_source, FORBIDDEN_POSE_SOURCES, "pose_source")
+        stamp = finite_float(stamp_s, "pose stamp")
         if arrival_wall_s is None:
             arrival = time.monotonic()
             arrival_invalid = False
         else:
-            arrival = _optional_finite_float(arrival_wall_s, "arrival_wall_s")
+            arrival = optional_finite_float(arrival_wall_s, "arrival_wall_s")
             arrival_invalid = arrival is None
         self._pairer.add(stamp, pose)
         if self._pose_stream_sim_s is None or stamp >= self._pose_stream_sim_s:
@@ -576,19 +576,19 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         The frame is only accumulated when it carries credible ground evidence
         for its level; without it the frame is refused and no cell changes.
         """
-        declared_frame = _frame_name(frame)
+        declared_frame = frame_name(frame)
         self._last_declared_cloud_frame = declared_frame
-        cloud_stamp = _finite_float(cloud_stamp_s, "cloud_stamp_s")
-        pose_source = _check_source(pose_source, FORBIDDEN_POSE_SOURCES, "pose_source")
-        cloud_source = _check_source(
+        cloud_stamp = finite_float(cloud_stamp_s, "cloud_stamp_s")
+        pose_source = check_source(pose_source, FORBIDDEN_POSE_SOURCES, "pose_source")
+        cloud_source = check_source(
             validate_map_cloud_source(cloud_source), FORBIDDEN_CLOUD_SOURCES, "cloud_source"
         )
-        mode = _free_mode(free_mode) if free_mode is not None else self.free_mode
+        mode = free_mode_name(free_mode) if free_mode is not None else self.free_mode
         minimum = self.min_points if min_points is None else int(min_points)
         if minimum < 1:
             raise ValueError("min_points must be at least 1")
-        sim_age = _optional_finite_float(sim_age_s, "sim_age_s")
-        wall_age = _optional_finite_float(wall_age_s, "wall_age_s")
+        sim_age = optional_finite_float(sim_age_s, "sim_age_s")
+        wall_age = optional_finite_float(wall_age_s, "wall_age_s")
         ages = (sim_age, wall_age)
         age_reasons = []
         if sim_age_s is not None and sim_age is None:
@@ -596,7 +596,7 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         if wall_age_s is not None and wall_age is None:
             age_reasons.append(REASON_CLOUD_AGE_INVALID)
         if arrival_wall_s is not None:
-            arrival_wall = _optional_finite_float(
+            arrival_wall = optional_finite_float(
                 arrival_wall_s, "arrival_wall_s"
             )
             if arrival_wall is None:
@@ -614,15 +614,15 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
         pose_arrival_wall = (
             arrival_wall
             if pose_arrival_wall_s is None
-            else _optional_finite_float(pose_arrival_wall_s, "pose_arrival_wall_s")
+            else optional_finite_float(pose_arrival_wall_s, "pose_arrival_wall_s")
         )
         explicit_transform = None
         explicit_stamp = None
         if pose is not None:
-            explicit_transform = _as_transform(pose, "pose")
+            explicit_transform = as_transform(pose, "pose")
             if pose_stamp_s is None:
                 raise ValueError("pose_stamp_s is required when pose is provided")
-            explicit_stamp = _finite_float(pose_stamp_s, "pose_stamp_s")
+            explicit_stamp = finite_float(pose_stamp_s, "pose_stamp_s")
             if pose_pairer is None:
                 self._pairer.add(explicit_stamp, explicit_transform)
         pairer = pose_pairer if pose_pairer is not None else self._pairer
@@ -919,8 +919,8 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
             "accepted": True,
             "reasons": list(gate_reasons),
             "level_index": level_index,
-            "level_z_m": _round(level_z),
-            "floor_offset_m": _round(floor_z - level_z),
+            "level_z_m": rounded(level_z),
+            "floor_offset_m": rounded(floor_z - level_z),
             "stamps": dict(self._last_stamps),
             "point_count": point_count,
             "level_point_count": int(level_points.shape[0]),
@@ -930,26 +930,26 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
             "floor_evidence": self._floor_evidence_receipt(floor_evidence),
             # Read-only diagnostics for offline recomputation of what this
             # frame was paired with and which floor anchor classified it.
-            "pose_stamp_s": _round(pose_stamp_used),
-            "paired_dt_s": _round(None if pairing is None else pairing.dt_s),
+            "pose_stamp_s": rounded(pose_stamp_used),
+            "paired_dt_s": rounded(None if pairing is None else pairing.dt_s),
             "pairing_interpolated": None
             if pairing is None
             else bool(pairing.interpolated),
             "pairing_bracket": None
             if pairing is None or pairing.bracket_stamps is None
-            else [_round(pairing.bracket_stamps[0]), _round(pairing.bracket_stamps[1])],
-            "classification_floor_z_m": _round(floor_z),
-            "level_floor_anchor_m": _round(self._level_floor_z.get(level_index)),
+            else [rounded(pairing.bracket_stamps[0]), rounded(pairing.bracket_stamps[1])],
+            "classification_floor_z_m": rounded(floor_z),
+            "level_floor_anchor_m": rounded(self._level_floor_z.get(level_index)),
             "note": note or "frame accumulated",
         }
         self._frames.append(
             {
-                "cloud_stamp_s": _round(cloud_stamp),
-                "pose_stamp_s": _round(pose_stamp_used),
-                "paired_dt_s": _round(pairing.dt_s),
+                "cloud_stamp_s": rounded(cloud_stamp),
+                "pose_stamp_s": rounded(pose_stamp_used),
+                "paired_dt_s": rounded(pairing.dt_s),
                 "pairing_ok": gates["pairing"],
                 "level_index": level_index,
-                "level_z_m": _round(level_z),
+                "level_z_m": rounded(level_z),
                 "point_count": point_count,
                 "level_point_count": int(level_points.shape[0]),
             }
@@ -1102,7 +1102,7 @@ class OccupancyAccumulator(_OccupancySnapshotMixin):
             summary.append(
                 {
                     "level_index": level_index,
-                    "level_z_m": _round(level_z),
+                    "level_z_m": rounded(level_z),
                     "occupied_cells": int(occupied),
                     "free_cells": int(free),
                 }

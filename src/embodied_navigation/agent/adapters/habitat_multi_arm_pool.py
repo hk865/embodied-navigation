@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait as wait_futures
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,14 +23,15 @@ from typing import Any, Callable, Sequence
 
 from embodied_navigation.agent.adapters.habitat_official_episodes import (
     OfficialEpisodeSpec,
-    _PreparedOfficialArm,
-    _arm_directory_lock,
-    _prepare_official_benchmark_arm_locked,
-    _validate_and_normalize_official_arm_args,
+    arm_directory_lock,
+    prepare_official_arm_locked,
+    validate_official_arm_args,
     normalize_stop_gate_mode,
 )
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
-from embodied_navigation.agent.runtime import StrictIngestParityError
+from embodied_navigation.agent.contracts.benchmark import BenchmarkSpec, ExperimentHarness
+from embodied_navigation.planning.exploration.habitat import HabitatSubtaskSpec
+from .habitat_episode_jobs import OfficialEpisodeJob, PreparedOfficialArm, run_official_scene_groups
 from embodied_navigation.common.runtime_io import atomic_write_json
 
 _SAFE_ARM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -88,6 +88,9 @@ class OfficialBenchmarkArmSpec:
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None
     runner_factory_override: Callable[..., Any] | None = None
 
+    share_vision_cache: bool = True
+    benchmark_spec: BenchmarkSpec[OfficialEpisodeSpec, Sequence[HabitatSubtaskSpec]] | None = None
+
 
 def run_multi_arm_official_benchmark(
     arms: Sequence[OfficialBenchmarkArmSpec],
@@ -130,8 +133,8 @@ def run_multi_arm_official_benchmark(
         seen_arm_ids.add(aid)
 
         # 多臂入口与单臂入口共用同一合法值校验，默认严格门以保持历史行为。
-        stop_gate_mode = normalize_stop_gate_mode(spec.stop_gate_mode)
-        norm = _validate_and_normalize_official_arm_args(
+        normalize_stop_gate_mode(spec.stop_gate_mode)
+        norm = validate_official_arm_args(
             episodes=spec.episodes,
             output_dir=spec.output_dir,
             benchmark=spec.benchmark,
@@ -152,13 +155,13 @@ def run_multi_arm_official_benchmark(
 
     # 按解析后的输出目录字典序获取全部目录排他锁，消除多进程交错加锁死锁风险
     lock_order = sorted(normalized_entries, key=lambda item: str(item[2]))
-    prepared_by_id: dict[str, _PreparedOfficialArm] = {}
+    prepared_by_id: dict[str, PreparedOfficialArm] = {}
     spec_by_id: dict[str, OfficialBenchmarkArmSpec] = {}
     arm_order = [str(spec.arm_id).strip() for spec, _, _ in normalized_entries]
 
     with ExitStack() as stack:
         for _, norm, _ in lock_order:
-            stack.enter_context(_arm_directory_lock(norm[7]))
+            stack.enter_context(arm_directory_lock(norm[7]))
 
         for spec, norm, _ in normalized_entries:
             (
@@ -177,7 +180,7 @@ def run_multi_arm_official_benchmark(
                 if llm_sem is not None and hasattr(spec.chat_client, "with_concurrency_semaphore")
                 else spec.chat_client
             )
-            arm_ctx = _prepare_official_benchmark_arm_locked(
+            arm_ctx = prepare_official_arm_locked(
                 arm_id=aid,
                 episodes=episodes,
                 scene_dataset_config=spec.scene_dataset_config,
@@ -197,7 +200,9 @@ def run_multi_arm_official_benchmark(
                 stop_advances_subtask=spec.stop_advances_subtask,
                 pre_stop_sensor_gate=spec.pre_stop_sensor_gate,
                 max_pre_stop_rejects=spec.max_pre_stop_rejects,
-                stop_gate_mode=stop_gate_mode,
+                stop_gate_mode=spec.stop_gate_mode,
+                share_vision_cache=spec.share_vision_cache,
+                benchmark_spec=spec.benchmark_spec,
                 reset_occupancy_per_subtask=spec.reset_occupancy_per_subtask,
                 parity_profile=parity_profile,
                 max_context_tokens=spec.max_context_tokens,
@@ -236,7 +241,7 @@ def run_multi_arm_official_benchmark(
         SceneHostKey = tuple[str, str, str, float, int, str, int, int, int]
         scene_groups: dict[
             SceneHostKey,
-            list[tuple[_PreparedOfficialArm, str, tuple[Any, ...]]],
+            list[OfficialEpisodeJob],
         ] = {}
         t_pool_start = time.perf_counter()
         for aid in arm_order:
@@ -260,108 +265,11 @@ def run_multi_arm_official_benchmark(
                 )
                 bucket = scene_groups.setdefault(skey, [])
                 for item in items:
-                    bucket.append((arm_ctx, resolved_scene, item))
+                    bucket.append(OfficialEpisodeJob(arm_ctx, resolved_scene, item))
 
-        # 优先调度任务最密集的共享场景，最大化持续并行度并减少长尾
-        ordered_groups = sorted(
-            scene_groups.items(),
-            key=lambda kv: (-len(kv[1]), kv[0][1]),
+        run_official_scene_groups(
+            list(scene_groups.values()), ExperimentHarness(eff_workers, eff_scenes), SharedHabitatSceneHost,
         )
-
-        if ordered_groups:
-            total_tasks = sum(len(tasks) for _, tasks in ordered_groups)
-            active_workers = max(1, min(eff_workers, total_tasks))
-            active_scenes = max(1, min(eff_scenes, len(ordered_groups)))
-
-            with ThreadPoolExecutor(max_workers=active_workers) as worker_pool:
-                def _run_scene_group(
-                    tasks: list[tuple[_PreparedOfficialArm, str, tuple[Any, ...]]],
-                ) -> None:
-                    first_arm, resolved_scene, _ = tasks[0]
-                    try:
-                        sim_factory = first_arm.make_sim_factory(resolved_scene)
-                        host = SharedHabitatSceneHost(
-                            sim_factory=sim_factory,
-                            target_categories=(),
-                            precompute_gt=False,
-                        )
-                    except Exception as exc:
-                        by_arm: dict[str, list[tuple[_PreparedOfficialArm, tuple[Any, ...]]]] = {}
-                        for arm_ctx, _, item in tasks:
-                            by_arm.setdefault(arm_ctx.arm_id, []).append((arm_ctx, item))
-                        for arm_tasks in by_arm.values():
-                            arm_ctx = arm_tasks[0][0]
-                            with arm_ctx.summary_lock:
-                                for _, (key, ep, eff_ep_id, occ, art_path, exp_cfg) in arm_tasks:
-                                    arm_ctx.record_failure(
-                                        ep,
-                                        eff_ep_id,
-                                        occ,
-                                        art_path,
-                                        exp_cfg,
-                                        f"scene_initialization_failed: {exc}",
-                                        resolved_scene,
-                                    )
-                                arm_ctx.flush_summary_locked()
-                        return
-
-                    with host:
-                        fut_to_task: dict[Any, tuple[_PreparedOfficialArm, str, tuple[Any, ...]]] = {}
-                        try:
-                            for arm_ctx, r_scene, item in tasks:
-                                fut = worker_pool.submit(
-                                    arm_ctx.run_episode_on_host,
-                                    host,
-                                    r_scene,
-                                    item[0],
-                                    item[1],
-                                    item[2],
-                                    item[3],
-                                    item[4],
-                                    item[5],
-                                )
-                                fut_to_task[fut] = (arm_ctx, r_scene, item)
-                            for fut in as_completed(fut_to_task):
-                                arm_ctx, r_scene, (key, ep, eff_ep_id, occ, art_path, exp_cfg) = fut_to_task[fut]
-                                try:
-                                    out_key, record, out_art = fut.result()
-                                except Exception as exc:
-                                    ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
-                                    mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
-                                    inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
-                                    with arm_ctx.summary_lock:
-                                        arm_ctx.record_failure(
-                                            ep,
-                                            eff_ep_id,
-                                            occ,
-                                            art_path,
-                                            exp_cfg,
-                                            f"{type(exc).__name__}: {exc}",
-                                            r_scene,
-                                            observed_views=ov,
-                                            missing_views=mv,
-                                            incomplete_frames=inc,
-                                        )
-                                        arm_ctx.flush_summary_locked()
-                                    continue
-                                with arm_ctx.summary_lock:
-                                    out_art.parent.mkdir(parents=True, exist_ok=True)
-                                    atomic_write_json(out_art, record)
-                                    arm_ctx.records_by_key[out_key] = record
-                                    arm_ctx.flush_summary_locked()
-                        finally:
-                            # 异常退出时先取消未开始任务并等待全部在途任务退出，确保绝不在 worker 使用期间关闭 host
-                            for pending_fut in fut_to_task:
-                                pending_fut.cancel()
-                            wait_futures(list(fut_to_task.keys()))
-
-                with ThreadPoolExecutor(max_workers=active_scenes) as scene_pool:
-                    scene_futs = [
-                        scene_pool.submit(_run_scene_group, tasks)
-                        for _, tasks in ordered_groups
-                    ]
-                    for sfut in as_completed(scene_futs):
-                        sfut.result()
 
         summaries: dict[str, dict[str, Any]] = {}
         wall_s = int(round(time.perf_counter() - t_pool_start))

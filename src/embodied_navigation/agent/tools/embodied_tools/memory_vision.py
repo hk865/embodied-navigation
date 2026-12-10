@@ -9,10 +9,10 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from embodied_navigation.agent.contracts.world import LandmarkLedgerPort, MissingLandmarkFrame
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
 from embodied_navigation.agent.runtime.hooks import strip_host_paths_recursive
-from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
 from embodied_navigation.agent.tools.embodied_tools.navigation import (
     ID_CONTRACT_NOTE,
     compute_object_distances,
@@ -24,12 +24,10 @@ from embodied_navigation.agent.tools.embodied_tools.navigation import (
     resolve_target_reference,
 )
 from embodied_navigation.agent.tools.observation_views import (
-    SURROUND_VIEW_SPECS,
     backproject_bearing_depth_to_body_xyz,
     build_compact_map_digest,
     render_map_attachments,
 )
-from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 
 # 记忆查询截断提醒固定文案前缀，防止模型把截断当成“记忆中不存在该物体”
@@ -38,7 +36,7 @@ _QUERY_TRUNCATION_WARNING = (
 )
 
 
-def handle_inspect_vision(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_inspect_vision(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """运行本地对比式 SAM 3 像素分割与深度三维定位。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -337,19 +335,19 @@ def _count_live_non_stale_objects(daemon: Any) -> int:
     memory = getattr(daemon, "memory", None)
     graph = getattr(memory, "graph", None) if memory is not None else None
     objects = getattr(graph, "objects", None) if graph is not None else None
-    meta_map = getattr(memory, "_object_meta", None) if memory is not None else None
+    read_meta = getattr(memory, "object_metadata", None) if memory is not None else None
     if not isinstance(objects, dict):
         return 0
     total = 0
     for oid in objects:
-        meta = meta_map.get(oid) if isinstance(meta_map, dict) else None
+        meta = read_meta(oid) if callable(read_meta) else None
         if meta is not None and bool(getattr(meta, "stale", False)):
             continue
         total += 1
     return total
 
 
-def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """查询 L0-L3 空间记忆，返回精炼 Top-K 结构化对象摘要与防静默截断提示。"""
     daemon = ctx.daemon
     has_as_of = "as_of_ns" in call.arguments
@@ -595,7 +593,7 @@ def handle_query_world(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_get_evidence(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """按 keyframe_id 或 region_id 附加历史 L3 关键帧原始 RGB 图像。"""
     daemon = ctx.daemon
     kf_id = str(call.arguments.get("keyframe_id", "")).strip()
@@ -664,7 +662,7 @@ def handle_get_evidence(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_update_belief(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """更新记忆物体认知信念（显式 status、优先持久 object_id、不覆写传感器验证态），或标注当前功能区。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -832,7 +830,7 @@ def handle_update_belief(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     return ToolResult(call_id=call.call_id, name=call.name, payload=res)
 
 
-def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_observe_landmark(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """沿相机水平相对方位角将可见物体锚定至三维记忆中。"""
     daemon = ctx.daemon
     label = str(call.arguments.get("label") or "").strip()
@@ -847,171 +845,16 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
         bearing = float(call.arguments.get("bearing_deg", 0.0))
     except (TypeError, ValueError):
         bearing = 0.0
-    obs = daemon.sim.get_sensor_observations()
-    raw_depth = obs.get("depth_sensor")
-    depth_arr = (
-        daemon._validate_depth_array(raw_depth)
-        if hasattr(daemon, "_validate_depth_array")
-        else (
-            raw_depth
-            if isinstance(raw_depth, np.ndarray)
-            and raw_depth.shape[0] > 0
-            and raw_depth.shape[1] > 0
-            and (raw_depth.ndim == 2 or (raw_depth.ndim == 3 and raw_depth.shape[2] == 1))
-            else None
-        )
-    )
-    if depth_arr is None:
-        return ToolResult(
-            call_id=call.call_id,
-            name=call.name,
-            payload={"grounded": False, "reason": "no_valid_depth_at_bearing"},
-        )
-    live_K = None
-    live_T_bc = None
-    live_T_wb = None
-    T_anchor_body = None
-    if hasattr(daemon, "_resolve_view_pose_mem") and hasattr(daemon, "_build_camera_K"):
-        robot_mem, yaw_rad, _ = daemon.agent_pose()
-        sensor_poses = capture_sensor_poses(daemon.sim)
-        front_xyz, front_yaw, front_cam_h, live_T_wb, live_T_bc, has_sp = daemon._resolve_view_pose_mem(
-            SURROUND_VIEW_SPECS[0], robot_mem, yaw_rad, sensor_poses
-        )
-        live_K = daemon._build_camera_K(depth_arr, has_sensor_pose=has_sp)
-        # 若当前位姿或标定已相对 current_kf_id 移动/切换，必须以成对有效的实时 RGB-D 新建来源帧，否则直接拒绝落盘
-        kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
-        cur_obs = (
-            daemon.causal_ledger.get_observation(daemon.current_kf_id)
-            if hasattr(daemon, "causal_ledger") and daemon.causal_ledger is not None
-            else None
-        )
-        cur_meta = cur_obs.metadata if cur_obs is not None else {}
-        pose_aligned = bool(
-            kf_pose is not None
-            and np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4)
-            and "K" in cur_meta
-            and "T_body_cam_optical" in cur_meta
-            and "height" in cur_meta
-            and "width" in cur_meta
-            and int(cur_meta["height"]) == int(depth_arr.shape[0])
-            and int(cur_meta["width"]) == int(depth_arr.shape[1])
-            and np.allclose(live_K, np.asarray(cur_meta["K"], dtype=np.float64), rtol=0.0, atol=1e-4)
-            and np.allclose(live_T_bc, np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64), rtol=0.0, atol=1e-4)
-        )
-        rgb_live = (
-            daemon._extract_rgb_uint8(obs.get("color_sensor"))
-            if hasattr(daemon, "_extract_rgb_uint8")
-            else None
-        )
-        live_rgbd_paired = bool(rgb_live is not None and rgb_live.shape[:2] == depth_arr.shape[:2])
-        reuse_frozen_depth: np.ndarray | None = None
-        need_new_frame = not pose_aligned
-        if pose_aligned and cur_obs is not None:
-            frozen_ok = False
-            if cur_obs.depth_16bit_png_ref and Path(cur_obs.depth_16bit_png_ref).is_file():
-                try:
-                    from embodied_navigation.localization_mapping.semantic_mapping import load_depth_16bit_png
-
-                    cand_frozen = load_depth_16bit_png(
-                        Path(cur_obs.depth_16bit_png_ref),
-                        scale_m_per_unit=float(cur_obs.depth_scale_m_per_unit),
-                    )
-                    if cand_frozen.shape[:2] == (int(cur_meta["height"]), int(cur_meta["width"])):
-                        reuse_frozen_depth = cand_frozen
-                        frozen_ok = True
-                except (OSError, ValueError):
-                    frozen_ok = False
-            frozen_rgb: np.ndarray | None = None
-            if cur_obs.rgb_ref and Path(cur_obs.rgb_ref).is_file() and hasattr(daemon, "_extract_rgb_uint8"):
-                try:
-                    from PIL import Image
-
-                    with Image.open(cur_obs.rgb_ref) as im:
-                        cand_rgb = daemon._extract_rgb_uint8(np.asarray(im.convert("RGB"), dtype=np.uint8))
-                    if cand_rgb is not None and cand_rgb.shape[:2] == (
-                        int(cur_meta["height"]),
-                        int(cur_meta["width"]),
-                    ):
-                        frozen_rgb = cand_rgb
-                except (OSError, ValueError):
-                    frozen_rgb = None
-            if live_rgbd_paired:
-                assert rgb_live is not None
-                # 实时 RGB-D 配对且 RGB 或深度相对当前帧变化时必须写入新来源帧，防止新语义覆写旧图像帧
-                depth_same = bool(
-                    frozen_ok
-                    and reuse_frozen_depth is not None
-                    and np.allclose(
-                        np.where(np.isfinite(reuse_frozen_depth), reuse_frozen_depth, 0.0),
-                        np.where(
-                            np.isfinite(depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr),
-                            depth_arr[:, :, 0] if depth_arr.ndim == 3 else depth_arr,
-                            0.0,
-                        ),
-                        rtol=0.0,
-                        atol=5e-3,
-                    )
-                )
-                rgb_same = bool(
-                    frozen_rgb is not None
-                    and frozen_rgb.shape == rgb_live.shape
-                    and np.array_equal(frozen_rgb, rgb_live)
-                )
-                if not depth_same or not rgb_same:
-                    need_new_frame = True
-            elif not frozen_ok:
-                return ToolResult(
-                    call_id=call.call_id,
-                    name=call.name,
-                    payload={"grounded": False, "reason": "stale_keyframe_missing_matching_live_rgbd"},
-                )
-
-        if need_new_frame:
-            if not hasattr(daemon, "_record_observation_and_keyframe") or not live_rgbd_paired:
-                return ToolResult(
-                    call_id=call.call_id,
-                    name=call.name,
-                    payload={"grounded": False, "reason": "stale_keyframe_missing_matching_live_rgbd"},
-                )
-            assert rgb_live is not None
-            seq_obs = daemon.memory.allocate_step_seq()
-            clr_m, sec_clr = daemon.occ_grid.estimate_clearance_profile(
-                robot_mem, num_sectors=16, max_range_m=4.5
-            )
-            daemon._record_observation_and_keyframe(
-                seq=seq_obs,
-                rgb=rgb_live,
-                depth=depth_arr,
-                robot_mem=front_xyz,
-                yaw_rad=front_yaw,
-                T_world_body=live_T_wb,
-                clr_m=clr_m,
-                sec_clr=sec_clr,
-                med_depth=daemon._median_valid_depth(depth_arr),
-                submap_id=str(getattr(daemon, "current_zone_id", None) or "submap_0"),
-                embed_image=False,
-                view_name=SURROUND_VIEW_SPECS[0].name,
-                yaw_offset_deg=SURROUND_VIEW_SPECS[0].yaw_offset_deg,
-                cam_height_m=front_cam_h,
-                T_body_cam_optical=live_T_bc,
-                has_sensor_pose=has_sp,
-            )
-            kf_pose = daemon.memory.graph.keyframe_poses.get(daemon.current_kf_id)
-        elif reuse_frozen_depth is not None:
-            # 复用旧关键帧时严格使用该帧自身冻结深度与内参，绝不把未配对新实时深度写入旧帧 ID
-            depth_arr = reuse_frozen_depth
-            live_K = np.asarray(cur_meta["K"], dtype=np.float64)
-            live_T_bc = np.asarray(cur_meta["T_body_cam_optical"], dtype=np.float64)
-        if kf_pose is not None and not np.allclose(live_T_wb, kf_pose, rtol=0.0, atol=1e-4):
-            T_anchor_body = invert(kf_pose) @ live_T_wb
-
+    frame = daemon.capture_landmark_frame()
+    if isinstance(frame, MissingLandmarkFrame):
+        return ToolResult(call.call_id, call.name, {"grounded": False, "reason": frame.reason})
     bp = backproject_bearing_depth_to_body_xyz(
-        depth_arr,
+        frame.depth_m,
         bearing,
         hfov_deg=ctx.cam_hfov_deg,
-        K=live_K,
-        T_body_cam_optical=live_T_bc,
-        T_anchor_body=T_anchor_body,
+        K=frame.intrinsics,
+        T_body_cam_optical=frame.body_from_camera,
+        T_anchor_body=frame.anchor_from_body,
     )
     if bp is None:
         return ToolResult(
@@ -1026,19 +869,19 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     seq = daemon.memory.allocate_step_seq()
     node, fusion_status = daemon.memory.add_or_fuse_object_with_status(
         label=label,
-        keyframe_id=daemon.current_kf_id,
+        keyframe_id=frame.keyframe_id,
         local_xyz=local_for_kf,
         local_extent_xyz=ext_xyz,
         confidence=0.8,
         producer="vlm_depth_grounded",
-        range_source="habitat_depth_raycast",
+        range_source=frame.range_source,
         attributes=("height_unknown",),
-        evidence_frame="habitat_world",
+        evidence_frame=frame.evidence_frame,
         evidence_stamp_s=float(seq),
     )
-    meta = daemon.memory._object_meta.get(node.object_id)
+    meta = daemon.memory.object_metadata(node.object_id)
     if fusion_status == "suppressed" or (
-        meta is not None and (meta.stale or daemon.memory._is_object_refuted_for_query(node, meta, label))
+        meta is not None and (meta.stale or daemon.memory.is_object_refuted_for_query(node, meta, label))
     ):
         return ToolResult(
             call_id=call.call_id,
@@ -1061,10 +904,10 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
                 "label": node.label,
             },
         )
-    if hasattr(daemon, "record_landmark_to_causal_ledger"):
+    if isinstance(daemon, LandmarkLedgerPort):
         daemon.record_landmark_to_causal_ledger(
             node.object_id,
-            keyframe_id=daemon.current_kf_id,
+            keyframe_id=frame.keyframe_id,
             label=node.label,
             local_xyz=local_for_kf,
             extent_xyz=ext_xyz,
@@ -1091,12 +934,12 @@ def handle_observe_landmark(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             "anchor_distance_m": anchor_d,
             "planar_depth_m": d_meas,
             "height_valid": False,
-            "keyframe_id": daemon.current_kf_id,
+            "keyframe_id": frame.keyframe_id,
         },
     )
 
 
-def handle_finish_task(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_finish_task(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """兜底完成处理函数：统一校验 object_id/target_object_id/target_id，未知、冲突或漂移一律拒绝。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()

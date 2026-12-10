@@ -954,6 +954,7 @@ void cpp_run_oriented_planar_ba(
     const double* grav_world_ptr,
     const int* zp_node, const double* zp_target,
     const double* zp_weight, const int* zp_robust, int n_zp,
+    const double* plane_rows, int n_plane_points, int n_fixed_planes,
     double ba_voxel_m,
     int min_frame_pts,
     double plane_ratio_max,
@@ -1036,6 +1037,13 @@ void cpp_run_oriented_planar_ba(
     }
     for (int z = 0; z < n_zp; ++z) {
         if (zp_node[z] < 0 || zp_node[z] >= n_nodes) return;
+    }
+
+    if (n_plane_points < 0 || n_fixed_planes < 0 ||
+        n_fixed_planes > n_plane_points || (n_plane_points && !plane_rows)) return;
+    for (int k = 0; k < n_plane_points; ++k) {
+        const double node = plane_rows[static_cast<size_t>(k) * 8];
+        if (!std::isfinite(node) || node < 0 || node >= n_nodes || node != std::floor(node)) return;
     }
 
     const double c2 = cauchy_scale * cauchy_scale;
@@ -1172,13 +1180,13 @@ void cpp_run_oriented_planar_ba(
                 clusters.push_back(std::move(ac));
             }
         }
-        if (clusters.empty()) {
+        if (clusters.empty() && !n_fixed_planes) {
             // 保留上一外轮已接受的有效位姿与统计，不被后续空簇轮覆盖
             if (round == 0) overall_converged = true;
             break;
         }
-        best_clusters = static_cast<int>(clusters.size());
-        best_obs = total_obs;
+        best_clusters = static_cast<int>(clusters.size()) + n_fixed_planes;
+        best_obs = total_obs + n_plane_points;
 
         auto compute_total_cost = [&](const std::vector<Mat4>& cur) -> double {
             double total = 0.0;
@@ -1203,6 +1211,13 @@ void cpp_run_oriented_planar_ba(
                 const double ez = cur[static_cast<size_t>(ni)](2, 3) - zp_target[z];
                 const double s = zp_weight[z] * ez * ez;
                 total += zp_robust[z] ? (c2 * std::log1p(s / c2)) : s;
+            }
+            for (int k = 0; k < n_plane_points; ++k) {
+                const double* row = plane_rows + static_cast<size_t>(k) * 8;
+                const Mat4& pose = cur[static_cast<size_t>(row[0])];
+                const Eigen::Map<const Vec3> point(row + 1), normal(row + 4);
+                const double residual = normal.dot(pose.block<3, 3>(0, 0) * point + pose.block<3, 1>(0, 3)) - row[7];
+                total += residual * residual;
             }
             for (const auto& ac : clusters) {
                 int N = 0;
@@ -1322,6 +1337,26 @@ void cpp_run_oriented_planar_ba(
                     for (int c = 0; c < 3; ++c) {
                         const double val = H_t(r, c);
                         if (val != 0.0) triplets.emplace_back(slot + r, slot + c, val);
+                    }
+                }
+            }
+
+            // 固定参考平面的点到平面约束，与 Python 图求解使用同一右扰动。
+            for (int k = 0; k < n_plane_points; ++k) {
+                const double* row = plane_rows + static_cast<size_t>(k) * 8;
+                const int node = static_cast<int>(row[0]);
+                if (node < n_fixed) continue;
+                const Mat4& pose = poses[static_cast<size_t>(node)];
+                const Eigen::Map<const Vec3> point(row + 1), normal(row + 4);
+                const Vec3 direction = pose.block<3, 3>(0, 0).transpose() * normal;
+                const double residual = point.dot(direction) + pose.block<3, 1>(0, 3).dot(normal) - row[7];
+                Vec6 jacobian;
+                jacobian << direction, point.cross(direction);
+                const int slot = 6 * (node - n_fixed);
+                grad.segment<6>(slot) += jacobian * residual;
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 6; ++c) {
+                        triplets.emplace_back(slot + r, slot + c, jacobian[r] * jacobian[c]);
                     }
                 }
             }

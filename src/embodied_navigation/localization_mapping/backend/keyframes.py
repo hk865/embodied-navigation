@@ -22,6 +22,8 @@ import zipfile
 
 import numpy as np
 
+from ...common.runtime_io import load_json
+from ...common.geometry import transform_points
 from .visual import VisualObservation
 
 SCHEMA = "livo_keyframe/v1"
@@ -41,11 +43,6 @@ class Keyframe:
     def points_body(self) -> np.ndarray:
         """Cloud expressed in the body frame."""
         return transform_points(self.T_body_lidar, self.points_lidar)
-
-
-def transform_points(T_a_b: np.ndarray, points_b: np.ndarray) -> np.ndarray:
-    """Map (N,3) points from frame b into frame a."""
-    return points_b @ T_a_b[:3, :3].T + T_a_b[:3, 3]
 
 
 def ready_directories(directory: Path) -> list[Path]:
@@ -75,7 +72,7 @@ def read_keyframe(path: Path, *, load_visual: bool = False) -> Keyframe:
     """
     path = Path(path)
     try:
-        row = json.loads((path / "metadata.json").read_text())
+        row = load_json(path / "metadata.json")
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"{path}: invalid metadata.json ({error})") from error
     if not isinstance(row, dict):
@@ -87,7 +84,7 @@ def read_keyframe(path: Path, *, load_visual: bool = False) -> Keyframe:
         stamp_ns = int(row["stamp_ns"])
         T_odom_body = _matrix(row["T_odom_body"], path)
         T_body_lidar = _matrix(row["T_body_lidar"], path)
-        points_lidar = _read_ascii_pcd(path / "points_lidar.pcd")
+        points_lidar = read_ascii_pcd(path / "points_lidar.pcd")
     except (KeyError, TypeError, ValueError, OSError) as error:
         if isinstance(error, ValueError) and str(error).startswith(f"{path}:"):
             raise
@@ -127,7 +124,7 @@ def _matrix(rows, path: Path) -> np.ndarray:
     return matrix
 
 
-def _read_ascii_pcd(path: Path) -> np.ndarray:
+def read_ascii_pcd(path: Path) -> np.ndarray:
     _, marker, body = path.read_text().partition("DATA ascii\n")
     if not marker:
         raise ValueError(f"{path}: not an ASCII PCD")

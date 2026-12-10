@@ -14,7 +14,8 @@ from embodied_navigation.agent.adapters.habitat_multi_arm_pool import (
     OfficialBenchmarkArmSpec,
     run_multi_arm_official_benchmark,
 )
-from embodied_navigation.agent.adapters.habitat_official_episodes import load_official_episodes, normalize_stop_gate_mode, select_episodes_from_manifest
+from embodied_navigation.agent.adapters.habitat_benchmark_spec import HabitatBenchmarkSpec
+from embodied_navigation.agent.adapters.habitat_official_episodes import normalize_stop_gate_mode, select_episodes_from_manifest
 from embodied_navigation.agent.runtime import (
     OpenCodeToolChatClient,
     build_default_deepseek_fallback,
@@ -23,15 +24,10 @@ from embodied_navigation.agent.runtime import (
 from embodied_navigation.common.llm_config import LlmClientConfig
 
 _CHAT_CONFIG_KEYS = (
-    "provider",
-    "model",
-    "base_url",
-    "thinking_mode",
-    "timeout_s",
-    "fallback_provider",
-    "fallback_model",
-    "circuit_open_s",
-    "sticky_session_route",
+    "provider", "model", "base_url",
+    "thinking_mode", "timeout_s",
+    "fallback_provider", "fallback_model",
+    "circuit_open_s", "sticky_session_route",
 )
 
 _ALLOWED_PLAN_KEYS = frozenset(
@@ -45,6 +41,7 @@ _ALLOWED_PLAN_KEYS = frozenset(
         "output_dir",
         *_CHAT_CONFIG_KEYS,
         "vision_endpoint",
+        "share_vision_cache",
         "vision_enhance_overlay",
         "vision_score_threshold",
         "vision_fuse_threshold",
@@ -190,9 +187,9 @@ def main(argv: list[str] | None = None) -> int:
         max_primitive_steps = int(merged.get("max_primitive_steps", 500))
         goat_pool = _strict_bool(merged, "goat_object_category_pool", False, arm_id)
         episodes_manifest = merged.get("episodes_manifest")
-        episodes = load_official_episodes(
+        benchmark_spec = HabitatBenchmarkSpec(benchmark)
+        episodes = benchmark_spec.load_episodes(
             merged["episodes"],
-            benchmark=benchmark,
             stop_radius_m=stop_radius_m,
             max_primitive_steps=max_primitive_steps,
             goat_object_category_pool=goat_pool,
@@ -208,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=merged["output_dir"],
                 chat_client=client_cache[llm_key],
                 benchmark=benchmark,
+                benchmark_spec=benchmark_spec,
+                share_vision_cache=_strict_bool(merged, "share_vision_cache", True, arm_id),
                 scene_root=merged.get("scene_root"),
                 vision_endpoint=str(merged.get("vision_endpoint", "") or "").strip(),
                 vision_enhance_overlay=_strict_bool(merged, "vision_enhance_overlay", True, arm_id),

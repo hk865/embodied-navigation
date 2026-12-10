@@ -15,8 +15,8 @@ import numpy as np
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 from embodied_navigation.agent.adapters.habitat_runner.runner import (
     HabitatAgentRunner,
-    _evaluate_subtask_verification_tool,
-    _has_competing_confusor_detection,
+    evaluate_subtask_verification_tool,
+    has_competing_confusor_detection,
     invalidate_subtask_confirmed_beliefs,
     query_belief_status_as_of,
     reset_subtask_rank_bindings,
@@ -275,7 +275,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
             daemon._emitted_rank_bindings["M1"] = {"object_id": obj_conf.object_id, "label": "refrigerator"}
 
-            t_before = int(daemon._last_ledger_ts_ns)
+            t_before = int(daemon.events.ledger_ns)
             rev_before = daemon.memory.map_revision
 
             # 1) 真实账本写入之后再抛错，重试必须向账本透传同一 event_id/source_revision/event_ns 且账本零重复条目
@@ -351,7 +351,7 @@ class TestPromptStopContract(unittest.TestCase):
             daemon.memory.update_object_belief(obj_conf.object_id, status="refuted", note="later disproven")
             daemon.sync_object_belief_to_causal_ledger(obj_conf.object_id, status="refuted", note="later disproven")
             rev_after_refute = daemon.memory.map_revision
-            t_refute = int(daemon._last_ledger_ts_ns)
+            t_refute = int(daemon.events.ledger_ns)
             self.assertGreater(t_refute, t_demote)
 
             # 三时点信念状态精确回放：降级前 confirmed -> 降级后 tentative -> 后续 refuted
@@ -397,7 +397,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
             daemon.memory.update_object_belief(obj_late.object_id, status="confirmed", note="sub2 sofa")
             daemon.sync_object_belief_to_causal_ledger(obj_late.object_id, status="confirmed", note="sub2 sofa")
-            t_late_before = int(daemon._last_ledger_ts_ns)
+            t_late_before = int(daemon.events.ledger_ns)
 
             def _fail_before_write(*_args, **_kwargs):
                 raise RuntimeError("pre_write_failure")
@@ -413,7 +413,7 @@ class TestPromptStopContract(unittest.TestCase):
             daemon.sync_object_belief_to_causal_ledger(
                 obj_late.object_id, status="refuted", note="sofa disproven first"
             )
-            t_late_refute = int(daemon._last_ledger_ts_ns)
+            t_late_refute = int(daemon.events.ledger_ns)
             self.assertGreater(t_late_refute, t_late_demote)
 
             # 触发补写历史降级事件：必须按原始 t_late_demote 归档，三时点严格有序
@@ -441,7 +441,7 @@ class TestPromptStopContract(unittest.TestCase):
 
         # 1) 缺失 source_keyframe_id 或旧帧像素绝不签发
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult("q_no_kf", "query_pixel_3d", {"valid": True, "resolved_pixel_xy": [30.0, 28.0]}),
                 target_category="bed",
@@ -454,7 +454,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_old_kf",
@@ -472,7 +472,7 @@ class TestPromptStopContract(unittest.TestCase):
         )
         # 2) 点击目标掩码外的同深度像素（[5, 5] 在 bed 掩码外）绝不签发
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_outside",
@@ -495,7 +495,7 @@ class TestPromptStopContract(unittest.TestCase):
         )
         # 3) 帧内只有无关物体检测（chair 掩码内点击）绝不能为 bed 签发凭据
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_unrel",
@@ -518,7 +518,7 @@ class TestPromptStopContract(unittest.TestCase):
         )
         # 4) P1-8：floor mattress 绝不归类为 flat_floor，点击普通地板像素不可获凭据
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_mattress",
@@ -542,7 +542,7 @@ class TestPromptStopContract(unittest.TestCase):
         )
         # 5) 单纯原地转向（turn_in_place / traveled_m=0）与空 inspect_vision 绝不签发凭据
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="maneuver",
                 tool_res=ToolResult(
                     "m_turn",
@@ -559,7 +559,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="inspect_vision",
                 tool_res=ToolResult("iv_empty", "inspect_vision", {"ok": True, "detections": []}),
                 target_category="bed",
@@ -587,7 +587,7 @@ class TestPromptStopContract(unittest.TestCase):
         )
         fake_daemon = types.SimpleNamespace(memory=fake_mem, vision_has_seg=True)
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_back_view",
@@ -611,7 +611,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="inspect_vision",
                 tool_res=ToolResult("iv_empty_borrow", "inspect_vision", {"ok": True, "detections": []}),
                 target_category="bed",
@@ -625,7 +625,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="navigate_to",
                 tool_res=ToolResult("nav_blind", "navigate_to", {"status": "completed", "traveled_m": 1.0}),
                 target_category="bed",
@@ -642,7 +642,7 @@ class TestPromptStopContract(unittest.TestCase):
         # 5c) 缺掩码整框背景像素不可签发；observe_landmark 缺 det_id 不可签出空检测 ID
         no_mask_bed = _make_det("bed", det_id="V_nomask", mask_slice=None)
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_nomask",
@@ -668,7 +668,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            _evaluate_subtask_verification_tool(
+            evaluate_subtask_verification_tool(
                 tool_name="observe_landmark",
                 tool_res=ToolResult(
                     "ol_nodet",
@@ -686,7 +686,7 @@ class TestPromptStopContract(unittest.TestCase):
             )
         )
         # 6) 点击真实前视 bed 掩码内像素（当前帧 kf_0002）且存在持久对象成功签发绑定凭据
-        cred = _evaluate_subtask_verification_tool(
+        cred = evaluate_subtask_verification_tool(
             tool_name="query_pixel_3d",
             tool_res=ToolResult(
                 "q_ok",
@@ -743,6 +743,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -759,8 +761,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
             ):
                 # 无任何 chair 检测或记忆：真实 ObjectNavFinishVerifier 连续拒停并发出 force_replan_or_abort
                 report = runner.run_sequential_episode(
@@ -858,6 +858,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_off:
             runner_off = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_off,
@@ -874,8 +876,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner_off, "_create_sim", return_value=sim),
-                mock.patch.object(runner_off, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_seed_memory),
             ):
                 rep_off = runner_off.run_sequential_episode(
@@ -938,6 +938,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_stale:
             runner_stale = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_stale,
@@ -954,8 +956,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner_stale, "_create_sim", return_value=sim),
-                mock.patch.object(runner_stale, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "__init__", _cap_daemon),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_seed_memory),
             ):
@@ -1093,6 +1093,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -1109,8 +1111,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_two_beds),
                 mock.patch.object(_builder_mod, "handle_query_pixel_3d", _counting_qpx),
             ):
@@ -1146,8 +1146,8 @@ class TestPromptStopContract(unittest.TestCase):
         # 1) dining table 继承 table 混淆表：遇 nightstand=0.95 必判存在强竞争混淆物，阻止武装 latch
         det_table = _make_det("dining table", det_id="V_t", score=0.80, surface_m=0.40)
         det_ns = _make_det("nightstand", det_id="V_ns", score=0.95, surface_m=0.40)
-        self.assertTrue(_has_competing_confusor_detection([det_table, det_ns], "dining table", 0.80))
-        self.assertFalse(_has_competing_confusor_detection([det_table], "dining table", 0.80))
+        self.assertTrue(has_competing_confusor_detection([det_table, det_ns], "dining table", 0.80))
+        self.assertFalse(has_competing_confusor_detection([det_table], "dining table", 0.80))
 
         # 2) 同帧 A,A,B,B：第 3 次（B 首次普通拒绝）断开连续耗尽，第 4 次不提前终止，第 5 次同 B 重复才终止
         sim = _DummySimForSubtaskSwitch(depth_val=0.50)
@@ -1176,6 +1176,8 @@ class TestPromptStopContract(unittest.TestCase):
         tasks = [HabitatSubtaskSpec("ep_1_g01", "chair", "Find chair.", stop_radius_m=1.8, max_steps=10)]
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -1192,8 +1194,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
             ):
                 rep = runner.run_sequential_episode(
                     tasks,
@@ -1227,6 +1227,8 @@ class TestPromptStopContract(unittest.TestCase):
         tasks_alt = [HabitatSubtaskSpec("ep_1_g01", "chair", "Find chair.", stop_radius_m=1.8, max_steps=12)]
         with tempfile.TemporaryDirectory() as td_alt:
             runner_alt = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_alt,
@@ -1243,8 +1245,6 @@ class TestPromptStopContract(unittest.TestCase):
                     sys.modules,
                     {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)},
                 ),
-                mock.patch.object(runner_alt, "_create_sim", return_value=sim),
-                mock.patch.object(runner_alt, "_geodesic_dist", return_value=0.15),
             ):
                 rep_alt = runner_alt.run_sequential_episode(
                     tasks_alt,
@@ -1340,6 +1340,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_mv:
             runner_mv = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_mv,
@@ -1353,8 +1355,6 @@ class TestPromptStopContract(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_mv, "_create_sim", return_value=sim),
-                mock.patch.object(runner_mv, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "__init__", _cap_init),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_near_a_far_b),
                 mock.patch.object(EpisodeStepper, "step_prims", _fake_step_prims),
@@ -1424,6 +1424,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td_iv:
             runner_iv = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_iv,
@@ -1437,8 +1439,6 @@ class TestPromptStopContract(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner_iv, "_create_sim", return_value=sim),
-                mock.patch.object(runner_iv, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_near_a_far_b),
                 mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_inspect_b),
             ):
@@ -1527,6 +1527,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -1540,8 +1542,6 @@ class TestPromptStopContract(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_seed),
             ):
                 rep = runner.run_sequential_episode(
@@ -1710,6 +1710,8 @@ class TestPromptStopContract(unittest.TestCase):
                 ref_vision_client = _RefFgVisionClient()
             with tempfile.TemporaryDirectory() as td:
                 runner = HabitatAgentRunner(
+                    sim_factory=lambda **_: sim,
+                    geodesic_distance=lambda *_: 0.15,
                     scene_dataset_config="dataset",
                     scene_id="00800",
                     output_dir=td,
@@ -1724,8 +1726,6 @@ class TestPromptStopContract(unittest.TestCase):
                 )
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                    mock.patch.object(runner, "_create_sim", return_value=sim),
-                    mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                     mock.patch.object(runner, "_render_reference_goal_image", _fake_render_red_ref),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _make_ingest_two_chairs(ids_map)),
                 ):
@@ -1859,6 +1859,8 @@ class TestPromptStopContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -1874,8 +1876,6 @@ class TestPromptStopContract(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner, "_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_two_chairs),
                 mock.patch.object(HabitatWorldDaemon, "run_contrastive_vision", _contrastive_bind_a),
             ):

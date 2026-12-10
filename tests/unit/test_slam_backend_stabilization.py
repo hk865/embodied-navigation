@@ -218,8 +218,8 @@ class SlamBackendStabilizationTests(unittest.TestCase):
         with (
             patch.object(backend.index, "query", return_value=[((1, 0), 0.1, 0.0), ((1, 1), 0.1, 0.0)]),
             patch.object(
-                backend,
-                "_register",
+                backend.verifier,
+                "register",
                 side_effect=[
                     IcpResult(_make_pose([0, 0, 0], (5.0, 0.0, 0.0)), 1.0, 0.01, True),
                     IcpResult(np.eye(4), 1.0, 0.02, True),
@@ -590,7 +590,7 @@ class SlamBackendStabilizationTests(unittest.TestCase):
         ev3 = backend.ingest(Keyframe((1, 3), int(6e9), _make_pose([0.15, 0.0, 0.0]), np.eye(4), cloud - np.array([0.15, 0.0, 0.0])))
         self.assertIsNone(ev3.get("zupt"))
         self.assertAlmostEqual(float(backend.graph.pose((1, 3))[0, 3]), 0.15, delta=0.02)
-        self.assertGreater(backend._path_m[(1, 3)], 1.40)
+        self.assertGreater(backend.path_m[(1, 3)], 1.40)
 
     def test_zupt_recovery_stationary_drift_does_not_double_count_path(self) -> None:
         # Codex R12 P2 #1: sparse stationary frame with +0.22 m Z drift then recovery to 0 must NOT count 0.44 m.
@@ -604,7 +604,7 @@ class SlamBackendStabilizationTests(unittest.TestCase):
         backend.ingest(Keyframe((1, 2), int(4e9), _make_pose([0.0, 0.0, 0.22]), np.eye(4), cloud[:40]))
         # Full cloud still stationary at z=0 (odom stays at 0.22, step delta=0)
         backend.ingest(Keyframe((1, 3), int(6e9), _make_pose([0.0, 0.0, 0.22]), np.eye(4), cloud))
-        self.assertLess(backend._path_m[(1, 3)], 0.25)
+        self.assertLess(backend.path_m[(1, 3)], 0.25)
 
     def test_full_stop_exit_preserves_corrected_gravity_prior_under_persistent_roll_bias(self) -> None:
         # Codex R12 P2 #2: persistent 6 deg odom roll bias after full_stop must not pull graph roll back to ~3 deg.
@@ -876,7 +876,7 @@ class SlamBackendStabilizationTests(unittest.TestCase):
         self.assertIsNone(s4["last_loop_age_s"])
 
         # Non-finite path length must sanitize to None so strict JSON serialization never crashes
-        backend._path_m[(1, 4)] = float("inf")
+        backend.path_m[(1, 4)] = float("inf")
         s_inf = backend.observability_stats()
         self.assertIsNone(s_inf["travel_m"])
         self.assertIsNone(s_inf["travel_since_last_loop_m"])

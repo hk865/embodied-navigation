@@ -162,17 +162,18 @@ class RetrievalProperties(unittest.TestCase):
                 self.assertEqual([c.entity_id for c in result.candidates], order)
                 self.assertEqual([c.score for c in result.candidates], [1.0, 1.0])
 
-    def _waypoint_daemon(self):
+    def _waypoint_daemon(self, **options):
         from functools import partial
         from embodied_navigation.agent.adapters import habitat_daemon
 
-        daemon_type, = (cls for cls in vars(habitat_daemon).values()
-                        if isinstance(cls, type) and cls.__module__ == habitat_daemon.__name__
-                        and 'set_active_target' in vars(cls) and 'current_candidates' in vars(cls))
-        daemon = object.__new__(daemon_type)
-        daemon._active_target = ''
-        daemon._clear_disambiguation = Mock()
-        daemon.memory_backend = 'tree_graph'
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from world_transport_fixtures import InMemoryFake
+
+        output_dir = Path(self.enterContext(TemporaryDirectory()))
+        daemon = habitat_daemon.HabitatWorldDaemon(
+            sim=InMemoryFake().sim, output_dir=output_dir, stop_radius_m=1.0,
+            memory_backend='tree_graph', **options)
         daemon.tree_retriever = self.r
         daemon.stop_radius_m = 1.0
         daemon.total_tree_candidate_queries = 0
@@ -181,16 +182,16 @@ class RetrievalProperties(unittest.TestCase):
         daemon.occ_grid = Mock()
         daemon.occ_grid.extract_frontiers.return_value = []
         daemon.occ_grid.extract_stair_portals.return_value = []
-        daemon._precise_approach_xy = Mock(return_value=None)
-        daemon._target_text_embedding = Mock(return_value=None)
+        daemon.observations._precise_approach_xy = Mock(return_value=None)
+        daemon.observations._target_text_embedding = Mock(return_value=None)
         daemon.memory = habitat_daemon.HierarchicalMemoryStore(
             habitat_daemon.KeyframeSceneGraph(), default_stop_radius_m=daemon.stop_radius_m)
         daemon.causal_ledger = habitat_daemon.CausalMemoryLedger()
 
         # 固定查询前缀，使用真实的检索、top_objects 转换和航点投影。
-        daemon._causal_prefix_bounds = Mock(return_value=(1, 0))
-        daemon._build_isolated_prefix_retriever = Mock(return_value=(self.r, daemon.causal_ledger))
-        daemon._prefix_region_hints_and_coverage = Mock(return_value=((), []))
+        daemon.memory_views._causal_prefix_bounds = Mock(return_value=(1, 0))
+        daemon.memory_views.isolated_prefix_retriever = Mock(return_value=(self.r, daemon.causal_ledger))
+        daemon.memory_views._prefix_region_hints_and_coverage = Mock(return_value=((), []))
         daemon.query_world_memory = partial(daemon.query_world_memory, as_of_ns=1, pose_revision=0)
         return daemon
 
@@ -228,11 +229,9 @@ class RetrievalProperties(unittest.TestCase):
         self.assertNotIn('vase', [w['object_id'] for w in waypoints])
 
     def test_precise_waypoint_requires_verified_visual_or_description_evidence(self):
-        from unittest.mock import patch
-        from embodied_navigation.agent.adapters import habitat_daemon
-
-        daemon = self._waypoint_daemon()
-        daemon._precise_approach_xy.return_value = Mock()
+        project = Mock(return_value=((2.0, 0.0), 3.0))
+        daemon = self._waypoint_daemon(project_waypoint=project)
+        daemon.observations._precise_approach_xy.return_value = Mock()
         vase = dict(object_id='vase', label='vase', world_xyz=[4.0, 0.0, 0.0],
                     semantic_matched=False, visual_score=0.01)
         footrest = dict(object_id='footrest', label='footrest', world_xyz=[3.0, 0.0, 0.0],
@@ -241,8 +240,8 @@ class RetrievalProperties(unittest.TestCase):
             with self.subTest(field=field):
                 daemon.query_world_memory = Mock(return_value={'top_objects': [
                     vase, dict(footrest, **{field: 0.05})]})
-                with patch.object(habitat_daemon, 'project_object_xy', return_value=((2.0, 0.0), 3.0)) as project:
-                    rows = daemon._tree_graph_goal_candidates('cushion', (0.0, 0.0, 0.0))
+                project.reset_mock()
+                rows = daemon._tree_graph_goal_candidates('cushion', (0.0, 0.0, 0.0))
                 project.assert_called_once()
                 self.assertEqual([(r['id'], r['object_id']) for r in rows], [('M1', 'footrest')])
 
@@ -260,7 +259,7 @@ class RetrievalProperties(unittest.TestCase):
         self.assertEqual([row['object_id'] for row in candidates], ['ottoman'])
         self.assertEqual(self.r.retrieve.call_args.args, ('cushion',))
         self.assertEqual(self.r.retrieve.call_args.kwargs['description'], 'woven indigo fabric')
-        daemon._target_text_embedding.assert_called_with('woven indigo fabric')
+        daemon.observations._target_text_embedding.assert_called_with('woven indigo fabric')
 
         daemon.set_active_target('cushion')
         self.assertEqual(daemon.current_candidates('cushion'), [])

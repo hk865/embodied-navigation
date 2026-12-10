@@ -298,7 +298,7 @@ def build_academic_protocol(
     }
 
 
-def _is_transport_error_termination(termination_reason: str) -> bool:
+def is_transport_error_termination(termination_reason: str) -> bool:
     """判断子任务终止原因是否属于非策略性传输/网关/请求层错误（在线与离线统一口径）。"""
     term = str(termination_reason or "").strip().lower()
     if not term:
@@ -358,7 +358,7 @@ def _classify_failure_bucket(
             "payload_too_large",
             "transport_error",
         )
-    ) or _is_transport_error_termination(term):
+    ) or is_transport_error_termination(term):
         return "crashed"
     if term == "environment_budget_exhausted":
         return "budget_exhausted"
@@ -454,7 +454,7 @@ def evaluate_subtask_parity(
         and bucket == "crashed"
         and not force_crashed
         and str(scene_status or "ok").strip().lower() not in ("error", "crashed")
-        and _is_transport_error_termination(term)
+        and is_transport_error_termination(term)
     )
     if valid_gt and bucket not in ("crashed",):
         for col_name, criterion, radius_m in DEFAULT_PARITY_COLUMNS:
@@ -1338,3 +1338,5 @@ __all__ = [
     "replay_run_directory",
     "wilson_ci",
 ]
+
+_is_transport_error_termination = is_transport_error_termination

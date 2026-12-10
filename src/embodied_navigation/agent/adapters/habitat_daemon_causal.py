@@ -1,4 +1,4 @@
-"""Habitat 守护进程的因果账本混合类：信念同步、前缀查询与位姿修订重投影。"""
+"""Habitat 因果记忆协调服务，管理信念同步、前缀查询与位姿修订重投影。"""
 
 from __future__ import annotations
 
@@ -27,11 +27,37 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
 )
 
 
-_UNSET: Any = object()
+UNSET: Any = object()
 
 
-class HabitatDaemonCausalMixin:
-    """承载因果账本同步、因果前缀查询、位姿修订重投影与延迟扫描关键帧的混合类。"""
+class MemoryViewCoordinator:
+    """协调因果前缀回放、在线检索和位姿修订。"""
+
+    def __init__(self, world):
+        self.world = world
+        self.reset()
+
+    def reset(self):
+        """清空前缀回放与检索缓存，开始新的地图世代。"""
+        self._hybrid_store: HybridSceneStore | None = None
+        self._hybrid_preview: HybridSceneStore | None = None
+        self._hybrid_dirty: bool = False
+        self._retriever_dirty: bool = False
+        self._ledger_mutation_gen: int = 0
+        self._synced_live_state: tuple[int, int] | None = None
+        self._revision_cutoff_ns: dict[int, int] = {}
+        self._deferred_seq: int = 0
+        self._applied_local_updates: list[tuple[int, int, dict[str, Any], dict[str, tuple[Any, ...]]]] = []
+        self._latest_skeleton: tuple[int, int, tuple[Any, ...]] | None = None
+        self._synced_topology_sig: tuple[Any, ...] = ((), ())
+
+    def mark_mutation(self, *, geometry_changed: bool = False):
+        """记录账本变动，并使依赖本次变动的派生视图失效。"""
+        self._ledger_mutation_gen += 1
+        self._retriever_dirty = True
+        if geometry_changed:
+            self._hybrid_preview = None
+            self._hybrid_dirty = True
 
     def sync_object_belief_to_causal_ledger(
         self,
@@ -45,7 +71,8 @@ class HabitatDaemonCausalMixin:
         event_ns: int | None = None,
     ) -> bool:
         """将 ``update_belief`` 或跨题降级结论与实例关闭/重开边原子同步到因果账本，杜绝半写入撕裂。"""
-        if self.memory_backend != "tree_graph":
+        world = self.world
+        if world.memory_backend != "tree_graph":
             return False
         norm_status = str(status or "").strip().lower()
         explicit_event_ns: int | None = None
@@ -62,21 +89,21 @@ class HabitatDaemonCausalMixin:
         derived_event_ns: int | None = explicit_event_ns
         eff_source_revision: int | None = source_revision
         trans_rec: dict[str, Any] | None = None
-        if explicit_event_ns is None and hasattr(self.memory, "latest_belief_transition"):
-            trans_rec = self.memory.latest_belief_transition(
+        if explicit_event_ns is None and hasattr(world.memory, "latest_belief_transition"):
+            trans_rec = world.memory.latest_belief_transition(
                 object_id,
                 status=store_status_lookup,
                 source_revision=source_revision,
             )
             if isinstance(trans_rec, Mapping) and trans_rec.get("step_seq") is not None:
                 # 复用存储临界区已固定的不可变 step_seq 做确定性时点映射，避免晚投递反超后续转换
-                derived_event_ns = self.event_ns_for_step_seq(int(trans_rec["step_seq"]))
+                derived_event_ns = world.event_ns_for_step_seq(int(trans_rec["step_seq"]))
                 if eff_source_revision is None and trans_rec.get("source_revision") is not None:
                     eff_source_revision = int(trans_rec["source_revision"])
 
-        prealloc_seq = self.memory.allocate_step_seq() if derived_event_ns is None else 0
+        prealloc_seq = world.memory.allocate_step_seq() if derived_event_ns is None else 0
         prealloc_open_seq = (
-            self.memory.allocate_step_seq()
+            world.memory.allocate_step_seq()
             if (
                 norm_status == "refuted"
                 and clean_new
@@ -85,9 +112,9 @@ class HabitatDaemonCausalMixin:
             )
             else 0
         )
-        with self.memory.transaction():
-            meta = self.memory.object_metadata(object_id)
-            obj = self.memory.graph.objects.get(object_id)
+        with world.memory.transaction():
+            meta = world.memory.object_metadata(object_id)
+            obj = world.memory.graph.objects.get(object_id)
             meta_ver_snap = max(1, int(meta.instance_version)) if meta else None
             obj_label_snap = obj.label if obj else None
         if isinstance(trans_rec, Mapping) and trans_rec.get("instance_version") is not None:
@@ -95,7 +122,7 @@ class HabitatDaemonCausalMixin:
 
         # 在账本锁同一事务内完成：解析原始事件 -> 读取前序边 -> 构造对应边 -> 原子提交事件与边
         pending_meta_ver: int | None = None
-        with self.causal_ledger.transaction():
+        with world.causal_ledger.transaction():
             existing_ev = None
             if clean_event_id or eff_source_revision is not None:
                 lookup_event_id = (
@@ -104,7 +131,7 @@ class HabitatDaemonCausalMixin:
                     else f"belief:{object_id}:rev{int(eff_source_revision)}:{norm_status}"  # type: ignore[arg-type]
                 )
                 # 省略 event_ns 时传 None 给解析器，命中已存事件直接复用其原始 event_ns，避免重试误抛 ValueError
-                existing_ev = self.causal_ledger.resolve_existing_belief_event(
+                existing_ev = world.causal_ledger.resolve_existing_belief_event(
                     object_id,
                     status=norm_status,
                     event_id=lookup_event_id,
@@ -119,7 +146,7 @@ class HabitatDaemonCausalMixin:
                 canonical_event_ns = (
                     derived_event_ns
                     if derived_event_ns is not None
-                    else self._next_event_ns(prealloc_seq)
+                    else world.next_event_ns(prealloc_seq)
                 )
                 if clean_event_id:
                     canonical_event_id = clean_event_id
@@ -136,13 +163,13 @@ class HabitatDaemonCausalMixin:
             # 无论首次晚到投递还是重放，前序边快照一律严格排除晚于 canonical_event_ns 的未来边
             prior_links = [
                 lnk
-                for lnk in self.causal_ledger.instance_links(object_id)
+                for lnk in world.causal_ledger.instance_links(object_id)
                 if lnk.link_id not in (close_link_id, open_link_id)
                 and lnk.learned_ns <= canonical_event_ns
             ]
             if prior_links:
                 latest = max(prior_links, key=lambda lnk: (lnk.instance_version, lnk.learned_ns, lnk.link_id))
-                anchor_obs = self.causal_ledger.get_observation(latest.observation_id)
+                anchor_obs = world.causal_ledger.get_observation(latest.observation_id)
                 if anchor_obs is not None:
                     meta_ver = (
                         meta_ver_snap
@@ -156,7 +183,7 @@ class HabitatDaemonCausalMixin:
                             replace(latest,
                                 link_id=close_link_id,
                                 learned_ns=learned_close_ns,
-                                action_epoch=self.action_epoch,
+                                action_epoch=world.action_epoch,
                                 existence_status="identity_swapped",
                                 instance_version=latest.instance_version,
                                 in_fov=True,
@@ -177,7 +204,7 @@ class HabitatDaemonCausalMixin:
                                 )
                                 else max(
                                     learned_close_ns + 1,
-                                    self._next_event_ns(prealloc_open_seq),
+                                    world.next_event_ns(prealloc_open_seq),
                                 )
                             )
                             max_committed_ns = max(max_committed_ns, learned_open_ns)
@@ -186,7 +213,7 @@ class HabitatDaemonCausalMixin:
                                     link_id=open_link_id,
                                     learned_ns=learned_open_ns,
                                     label=clean_new,
-                                    action_epoch=self.action_epoch,
+                                    action_epoch=world.action_epoch,
                                     existence_status="observed",
                                     instance_version=target_ver,
                                     in_fov=True,
@@ -212,7 +239,7 @@ class HabitatDaemonCausalMixin:
                                 link_id=open_link_id,
                                 learned_ns=learned_ns,
                                 label=eff_lbl,
-                                action_epoch=self.action_epoch,
+                                action_epoch=world.action_epoch,
                                 existence_status="observed",
                                 instance_version=target_ver,
                                 in_fov=True,
@@ -221,7 +248,7 @@ class HabitatDaemonCausalMixin:
                             )
                         )
 
-            committed = self.causal_ledger.commit_belief_transition(
+            committed = world.causal_ledger.commit_belief_transition(
                 object_id,
                 status=norm_status,
                 event_ns=canonical_event_ns,
@@ -233,15 +260,15 @@ class HabitatDaemonCausalMixin:
             if not committed:
                 return False
 
-            if max_committed_ns > self._last_ledger_ts_ns:
-                self._last_ledger_ts_ns = max_committed_ns
-            self._link_seq += len(links_to_commit)
+            if max_committed_ns > world.events.ledger_ns:
+                world.events.ledger_ns = max_committed_ns
+            world.events.link_sequence += len(links_to_commit)
             self._ledger_mutation_gen += 1
             self._retriever_dirty = True
 
         if pending_meta_ver is not None:
-            with self.memory.transaction():
-                meta = self.memory.object_metadata(object_id)
+            with world.memory.transaction():
+                meta = world.memory.object_metadata(object_id)
                 if meta and meta.instance_version < pending_meta_ver:
                     meta.instance_version = pending_meta_ver
         return True
@@ -249,7 +276,7 @@ class HabitatDaemonCausalMixin:
     @staticmethod
     def _validate_nonneg_int(val: Any, name: str) -> int | None:
         """在公开前缀入口处严格校验可选非负整数（仅未传参返回 None；显式传入 None/bool/浮点/字符串一律拒止）。"""
-        if val is _UNSET:
+        if val is UNSET:
             return None
         if val is None or isinstance(val, bool) or not isinstance(val, (int, np.integer)):
             raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
@@ -261,15 +288,16 @@ class HabitatDaemonCausalMixin:
     def _causal_prefix_bounds(
         self,
         *,
-        as_of_ns: Any = _UNSET,
-        pose_revision: Any = _UNSET,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
     ) -> tuple[int, int]:
         """解析严格的因果前缀边界（锁定 rev=0 与未来时刻检查，拒绝未发布修订与类型截断）。"""
+        world = self.world
         req_ns = self._validate_nonneg_int(as_of_ns, "as_of_ns")
         req_rev = self._validate_nonneg_int(pose_revision, "pose_revision")
-        log_ns, log_rev = self.causal_ledger.memory_log.version
-        max_seen_ns = max(self._last_ledger_ts_ns, log_ns)
-        revisions = self.causal_ledger.pose_revisions() if req_rev is not None or req_ns is not None else ()
+        log_ns, log_rev = world.causal_ledger.memory_log.version
+        max_seen_ns = max(world.events.ledger_ns, log_ns)
+        revisions = world.causal_ledger.pose_revisions() if req_rev is not None or req_ns is not None else ()
         if req_rev is not None:
             published_revs = {
                 int(rev.pose_revision)
@@ -279,7 +307,7 @@ class HabitatDaemonCausalMixin:
                 req_rev > 0 and req_rev not in self._revision_cutoff_ns and req_rev not in published_revs
             ):
                 raise ValueError(
-                    f"unpublished pose_revision={req_rev} (current={self.pose_revision})"
+                    f"unpublished pose_revision={req_rev} (current={world.pose_revision})"
                 )
 
         if req_ns is not None:
@@ -336,6 +364,7 @@ class HabitatDaemonCausalMixin:
 
     def _current_topology_sig(self) -> tuple[Any, ...]:
         """提取当前记忆图中门洞与楼梯拓扑签名，用于干净缓存下的待发布变更检测。"""
+        world = self.world
         doors = tuple(
             (
                 str(d.room_a),
@@ -344,7 +373,7 @@ class HabitatDaemonCausalMixin:
                 tuple(str(k) for k in (getattr(d, "bottleneck_anchor_ids", None) or ())),
                 float(d.clearance_m),
             )
-            for d in self.memory.graph.doorways
+            for d in world.memory.graph.doorways
         )
         stairs = tuple(
             (
@@ -355,7 +384,7 @@ class HabitatDaemonCausalMixin:
                 tuple(s.end_xyz),
                 tuple(str(k) for k in (getattr(s, "keyframe_ids", None) or ())),
             )
-            for s in self.memory.graph.stairs
+            for s in world.memory.graph.stairs
         )
         return (doors, stairs)
 
@@ -366,7 +395,8 @@ class HabitatDaemonCausalMixin:
         graph: KeyframeSceneGraph | None = None,
     ) -> bool:
         """仅挂载端点与源观测全部落入当前 ``hybrid_store`` 前缀内的门洞与楼梯骨架边。"""
-        src_graph = graph if graph is not None else self.memory.graph
+        world = self.world
+        src_graph = graph if graph is not None else world.memory.graph
         return hybrid_store.sync_scene_skeleton(src_graph)
 
     def _record_skeleton_snapshot(
@@ -377,20 +407,21 @@ class HabitatDaemonCausalMixin:
         pose_revision: int,
     ) -> None:
         """按因果时刻与修订号记录已同步骨架边快照，供隔离历史前缀回放无未来泄漏地恢复门洞与楼梯。"""
+        world = self.world
         edges = tuple(e for e in skeleton if e.relation in ("stair_link", "doorway_pass"))
         previous = self._latest_skeleton[2] if self._latest_skeleton else ()
         if previous == edges:
             return
         active = {edge.edge_id for edge in edges}
         changes = []
-        batch = len(self.causal_ledger.memory_log)
+        batch = len(world.causal_ledger.memory_log)
         for edge in (*edges, *(e for e in previous if e.edge_id not in active)):
             kind = "doorway" if edge.relation == "doorway_pass" else "stair"
             changes.append(TopologyEdgeEvent(
                 f"skeleton:{batch}:{edge.edge_id}", edge.parent_id, edge.child_id, kind, ts_ns,
                 pose_revision, {"edge_id": edge.edge_id, "active": edge.edge_id in active, "skeleton": asdict(edge)},
             ))
-        self.causal_ledger.memory_log.append_batch(changes)
+        world.causal_ledger.memory_log.append_batch(changes)
         self._latest_skeleton = ts_ns, pose_revision, edges
 
     @staticmethod
@@ -466,12 +497,13 @@ class HabitatDaemonCausalMixin:
         max_ns: int | None,
     ) -> int:
         """返回实体的最新观测/证据时间戳，阻止早期局部修正覆写后来同实体新关键帧实测。"""
+        world = self.world
         if nid.startswith("inst:"):
             raw_iid = nid.split(":", 1)[1]
             return max(
                 (
                     int(lk.learned_ns)
-                    for lk in self.causal_ledger.instance_links(raw_iid)
+                    for lk in world.causal_ledger.instance_links(raw_iid)
                     if lk.existence_status == "observed"
                     and (max_ns is None or int(lk.learned_ns) <= int(max_ns))
                 ),
@@ -489,7 +521,7 @@ class HabitatDaemonCausalMixin:
                     if o.object_id == raw_id:
                         src_obs = tuple(o.observation_ids) or (o.anchor_observation_id,)
                         break
-            prefix = self.causal_ledger.memory_log.slice(max_ns, None)
+            prefix = world.causal_ledger.memory_log.slice(max_ns, None)
             return max(
                 (
                     obs.ts_ns
@@ -513,6 +545,7 @@ class HabitatDaemonCausalMixin:
     ) -> None:
         """按稳定实体与观测版本重放局部修正，绝不以旧修覆写更新的关键帧实测。"""
         # 归并到最新未过时修正，避免历史修正覆盖后来同实体新观测
+        world = self.world
         latest_by_nid: dict[str, tuple[int, int, tuple[str, Any]]] = {}
         for upd_ts, upd_rev, upd_map, desc_map in self._applied_local_updates:
             if max_ns is not None and int(upd_ts) > int(max_ns):
@@ -549,17 +582,18 @@ class HabitatDaemonCausalMixin:
                 batch_pose_revision=eff_rev,
             )
 
-    def _build_isolated_prefix_retriever(
+    def isolated_prefix_retriever(
         self, eff_ns: int, eff_rev: int
     ) -> tuple[TreeGraphRetriever, dict[str, Any]]:
         """构造完全隔离的历史因果前缀检索器与快照，含前缀内局部修正但不读写实时状态。"""
-        prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
+        world = self.world
+        prefix = world.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
         max_obs_ts = max(
             (int(o["timestamp_ns"]) for o in prefix.get("observations", ())),
             default=eff_ns,
         )
         temp_hybrid = HybridSceneStore.build_from_causal_ledger(
-            self.causal_ledger,
+            world.causal_ledger,
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
             published_ns=min(int(eff_ns), int(max_obs_ts)),
@@ -568,7 +602,7 @@ class HabitatDaemonCausalMixin:
         )
         # 仅恢复 (ts <= eff_ns, rev <= eff_rev) 时刻已同步过的因果骨架边，不读取未来拓扑边
         visible_obs = set(temp_hybrid.anchor_submaps.keys())
-        memory_prefix = self.causal_ledger.memory_log.slice(eff_ns, eff_rev)
+        memory_prefix = world.causal_ledger.memory_log.slice(eff_ns, eff_rev)
         last_change = max(
             ((e.ts_ns, e.pose_revision) for e in memory_prefix
              if isinstance(e, TopologyEdgeEvent) and "skeleton" in e.payload),
@@ -591,7 +625,7 @@ class HabitatDaemonCausalMixin:
             ] + kept_skel
         temp_ret = TreeGraphRetriever()
         temp_ret.sync_from_sources(
-            self.causal_ledger,
+            world.causal_ledger,
             hybrid_store=temp_hybrid,
             hybrid_published_ns=temp_hybrid.published_ns,
             skeleton_published_ns=skel_pub_ns,
@@ -662,12 +696,13 @@ class HabitatDaemonCausalMixin:
 
     def _build_live_hybrid(self, eff_ns: int, eff_rev: int) -> HybridSceneStore:
         """从已冻结的深度数据生成指定前缀的几何快照。"""
+        world = self.world
         latest = max(
-            (obs.timestamp_ns for obs in self.causal_ledger.observations() if obs.timestamp_ns <= eff_ns),
+            (obs.timestamp_ns for obs in world.causal_ledger.observations() if obs.timestamp_ns <= eff_ns),
             default=eff_ns,
         )
         store = HybridSceneStore.build_from_causal_ledger(
-            self.causal_ledger, as_of_ns=eff_ns, pose_revision=eff_rev,
+            world.causal_ledger, as_of_ns=eff_ns, pose_revision=eff_rev,
             published_ns=latest, stride=16, tolerate_invalid_frames=True,
         )
         self._attach_prefix_safe_skeleton(store)
@@ -676,7 +711,8 @@ class HabitatDaemonCausalMixin:
     @property
     def hybrid_store(self) -> HybridSceneStore | None:
         """显式读取几何快照时按需物化；只读访问保留在线检索器与因果时钟。"""
-        if self.memory_backend != "tree_graph":
+        world = self.world
+        if world.memory_backend != "tree_graph":
             return None
         if not self._hybrid_dirty:
             if self._hybrid_store is None:
@@ -691,38 +727,39 @@ class HabitatDaemonCausalMixin:
     def sync_tree_graph_retriever(
         self,
         *,
-        as_of_ns: Any = _UNSET,
-        pose_revision: Any = _UNSET,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
         rebuild_hybrid: bool = False,
     ) -> dict[str, int]:
         """将因果账本与混合存储同步至实时 ``TreeGraphRetriever``（严格禁止回退到历史前缀）。"""
-        if self.tree_retriever is None:
+        world = self.world
+        if world.tree_retriever is None:
             return {"observations": 0, "appearance_added": 0, "tree_nodes": 0, "graph_nodes": 0, "graph_edges": 0}
         req_ns = self._validate_nonneg_int(as_of_ns, "as_of_ns")
         req_rev = self._validate_nonneg_int(pose_revision, "pose_revision")
-        if req_ns is not None and int(req_ns) < int(self._last_ledger_ts_ns):
+        if req_ns is not None and int(req_ns) < int(world.events.ledger_ns):
             raise ValueError(
-                f"sync_tree_graph_retriever does not allow past as_of_ns={req_ns} < {self._last_ledger_ts_ns}"
+                f"sync_tree_graph_retriever does not allow past as_of_ns={req_ns} < {world.events.ledger_ns}"
             )
-        if req_rev is not None and int(req_rev) < int(self.pose_revision):
+        if req_rev is not None and int(req_rev) < int(world.pose_revision):
             raise ValueError(
-                f"sync_tree_graph_retriever does not allow past pose_revision={req_rev} < {self.pose_revision}"
+                f"sync_tree_graph_retriever does not allow past pose_revision={req_rev} < {world.pose_revision}"
             )
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        rebuilt_hybrid = bool(rebuild_hybrid and self._hybrid_dirty and self.causal_ledger.has_observations)
+        rebuilt_hybrid = bool(rebuild_hybrid and self._hybrid_dirty and world.causal_ledger.has_observations)
         if rebuilt_hybrid:
             self._hybrid_store = self._build_live_hybrid(eff_ns, eff_rev)
             self._hybrid_dirty = False
             self._hybrid_preview = None
 
         # 在线拓扑只依赖账本中可见的源锚点；无需读取深度图或等待几何聚类。
-        scene = self.memory.graph
+        scene = world.memory.graph
         topo_sig_now = self._current_topology_sig()
         source_ids = {oid for door in scene.doorways for oid in door.bottleneck_anchor_ids}
         source_ids.update(oid for stair in scene.stairs for oid in stair.keyframe_ids)
         submaps = {
             oid: obs.submap_id for oid in source_ids
-            if (obs := self.causal_ledger.get_observation(oid)) is not None
+            if (obs := world.causal_ledger.get_observation(oid)) is not None
             and oid in scene.keyframe_poses and obs.timestamp_ns <= eff_ns
         }
         skeleton = scene_graph_skeleton(scene, scene.keyframe_poses, submaps, require_all_sources=True)
@@ -730,9 +767,9 @@ class HabitatDaemonCausalMixin:
             self._attach_prefix_safe_skeleton(self._hybrid_store)
         latest = self._latest_skeleton[2] if self._latest_skeleton else ()
         topo_changed = tuple(skeleton) != latest or topo_sig_now != self._synced_topology_sig
-        if topo_changed and as_of_ns is _UNSET and pose_revision is _UNSET:
-            eff_ns = self._next_event_ns(self.memory.allocate_step_seq())
-        before_topology = self.memory_snapshot_key()
+        if topo_changed and as_of_ns is UNSET and pose_revision is UNSET:
+            eff_ns = world.next_event_ns(world.memory.allocate_step_seq())
+        before_topology = world.memory_snapshot_key()
         self._record_skeleton_snapshot(skeleton, ts_ns=eff_ns, pose_revision=eff_rev)
         skel_pub_ns, skel_pub_rev = (
             self._latest_skeleton[:2] if self._latest_skeleton else (None, None)
@@ -740,18 +777,18 @@ class HabitatDaemonCausalMixin:
 
         if rebuilt_hybrid:
             # 全前缀聚类可能重排 geom_* ID；保留外观向量缓存（零重算）与 delta 流并原子重建图/树索引
-            prev_app = self.tree_retriever.appearance_index
-            prev_stream = self.tree_retriever.delta_stream
+            prev_app = world.tree_retriever.appearance_index
+            prev_stream = world.tree_retriever.delta_stream
             fresh_ret = TreeGraphRetriever(delta_stream=prev_stream)
             fresh_ret.appearance_index = prev_app
-            self.tree_retriever = fresh_ret
+            world.tree_retriever = fresh_ret
         topology_only_update = (
-            topo_changed and as_of_ns is _UNSET and pose_revision is _UNSET
+            topo_changed and as_of_ns is UNSET and pose_revision is UNSET
             and not self._retriever_dirty and self._synced_live_state == before_topology
         )
         publish_geometry = rebuild_hybrid and (rebuilt_hybrid or not topology_only_update)
-        stats = self.tree_retriever.sync_from_sources(
-            self.causal_ledger,
+        stats = world.tree_retriever.sync_from_sources(
+            world.causal_ledger,
             hybrid_store=self._hybrid_store,
             scene_skeleton=skeleton,
             skeleton_published_ns=skel_pub_ns,
@@ -762,13 +799,13 @@ class HabitatDaemonCausalMixin:
         )
         if self._applied_local_updates and (publish_geometry or self._retriever_dirty):
             self._replay_local_updates(
-                self.tree_retriever,
+                world.tree_retriever,
                 hybrid_store=self._hybrid_store,
                 max_ns=eff_ns,
                 max_rev=eff_rev,
             )
         self._retriever_dirty = False
-        self._synced_live_state = self.memory_snapshot_key()
+        self._synced_live_state = world.memory_snapshot_key()
         self._synced_topology_sig = topo_sig_now
         return stats
 
@@ -781,18 +818,20 @@ class HabitatDaemonCausalMixin:
         non_rigid_local_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """在固定的地图及账本边界内预演整批位姿，成功后发布所有视图。"""
-        with self.memory.transaction(), self.causal_ledger.transaction():
+        world = self.world
+        with world.memory.transaction(), world.causal_ledger.transaction():
             return self._reproject_locked(submap_poses, pose_revision, published_ns, non_rigid_local_updates)
 
     def _reproject_locked(self, submap_poses, pose_revision, published_ns, non_rigid_local_updates):
+        world = self.world
         rev_int = int(pose_revision)
-        if rev_int <= self.causal_ledger.memory_log.version[1]:
+        if rev_int <= world.causal_ledger.memory_log.version[1]:
             raise ValueError(
-                f"pose_revision must increase monotonically: {rev_int} <= {self.pose_revision}"
+                f"pose_revision must increase monotonically: {rev_int} <= {world.pose_revision}"
             )
         if not submap_poses:
             raise ValueError("submap_poses must not be empty")
-        if non_rigid_local_updates and (self.memory_backend != "tree_graph" or self.tree_retriever is None):
+        if non_rigid_local_updates and (world.memory_backend != "tree_graph" or world.tree_retriever is None):
             raise ValueError("non_rigid_local_updates requires memory_backend='tree_graph'")
         clean_poses: dict[str, np.ndarray] = {}
         for sid, mat in submap_poses.items():
@@ -800,7 +839,7 @@ class HabitatDaemonCausalMixin:
             if not sid_str:
                 raise ValueError("submap_id must be a non-empty string")
             clean_poses[sid_str] = validate_rigid_pose(mat).copy()
-        min_ts_exclusive = max(self._last_ledger_ts_ns, self._last_delta_emit_ns, self.causal_ledger.memory_log.version[0])
+        min_ts_exclusive = max(world.events.ledger_ns, world.events.delta_ns, world.causal_ledger.memory_log.version[0])
         if published_ns is not None:
             if isinstance(published_ns, bool) or not isinstance(published_ns, int) or published_ns < 0:
                 raise ValueError("published_ns must be a nonnegative integer")
@@ -810,7 +849,7 @@ class HabitatDaemonCausalMixin:
                     f"published_ns must advance strictly beyond ledger/delta clock: {ts_ns} <= {min_ts_exclusive}"
                 )
         else:
-            seq_peek = self.memory.next_step_seq
+            seq_peek = world.memory.next_step_seq
             ts_ns = max(
                 min_ts_exclusive + 1,
                 seq_peek * 1_000_000_000,
@@ -831,7 +870,7 @@ class HabitatDaemonCausalMixin:
                 clean_local_updates[str(nid)] = (str(upd[0]).strip(), pt_arr.tolist())
 
         # 全流程沙箱演练：依次在拷贝上完成账本发布、memory.sync_poses、骨架挂载、混合库重投影与树图局部更新
-        staged_ledger = self.causal_ledger.pose_preview()
+        staged_ledger = world.causal_ledger.pose_preview()
         for sid_str, T_ws in clean_poses.items():
             staged_ledger.publish_submap_pose(
                 sid_str,
@@ -844,9 +883,9 @@ class HabitatDaemonCausalMixin:
         updated_kf_poses: dict[str, np.ndarray] = {}
         for obs_rec in staged_ledger.observations():
             T_ws = clean_poses.get(obs_rec.submap_id)
-            if T_ws is not None and obs_rec.observation_id in self.memory.graph.keyframe_poses:
+            if T_ws is not None and obs_rec.observation_id in world.memory.graph.keyframe_poses:
                 updated_kf_poses[obs_rec.observation_id] = T_ws @ obs_rec.T_submap_obs
-        staged_memory = self.memory.pose_preview(updated_kf_poses)
+        staged_memory = world.memory.pose_preview(updated_kf_poses)
 
         pre_rebuild_desc_meta = self._capture_local_update_meta(self._hybrid_store, clean_local_updates)
         missing_geom = {
@@ -859,9 +898,9 @@ class HabitatDaemonCausalMixin:
             pre_rebuild_desc_meta.update(self._capture_local_update_meta(current_mesh, missing_geom))
         staged_hybrid: HybridSceneStore | None = None
         staged_ret: TreeGraphRetriever | None = None
-        prev_stream = self.tree_retriever.delta_stream if self.tree_retriever is not None else None
-        live_app = self.tree_retriever.appearance_index if self.tree_retriever is not None else None
-        if self.memory_backend == "tree_graph":
+        prev_stream = world.tree_retriever.delta_stream if world.tree_retriever is not None else None
+        live_app = world.tree_retriever.appearance_index if world.tree_retriever is not None else None
+        if world.memory_backend == "tree_graph":
             if self._hybrid_dirty and staged_ledger.has_observations:
                 max_obs_ts = max(
                     (
@@ -890,13 +929,13 @@ class HabitatDaemonCausalMixin:
             else:
                 staged_skel_changed = False
 
-            if self.tree_retriever is not None:
+            if world.tree_retriever is not None:
                 rebuilt_in_stage = bool(self._hybrid_dirty and staged_ledger.has_observations)
                 if rebuilt_in_stage:
                     staged_ret = TreeGraphRetriever(delta_stream=copy.deepcopy(prev_stream))
                     staged_ret.appearance_index = copy.deepcopy(live_app)  # type: ignore[assignment]
                 else:
-                    staged_ret = copy.deepcopy(self.tree_retriever)
+                    staged_ret = copy.deepcopy(world.tree_retriever)
                 if staged_skel_changed:
                     st_skel_ns: int | None = ts_ns
                     st_skel_rev: int | None = rev_int
@@ -956,24 +995,24 @@ class HabitatDaemonCausalMixin:
                     )
 
         # 全部视图预演通过后发布新修订，同时保持外部持有的账本、图与物体引用。
-        self.causal_ledger.publish_pose_batch(clean_poses, rev_int, published_ns=ts_ns)
+        world.causal_ledger.publish_pose_batch(clean_poses, rev_int, published_ns=ts_ns)
         if published_ns is None:
-            self.memory.allocate_step_seq()
-        self.memory.accept_pose_preview(staged_memory)
-        prev_ledger_ts = int(self._last_ledger_ts_ns)
-        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
-        self.pose_revision = rev_int
+            world.memory.allocate_step_seq()
+        world.memory.accept_pose_preview(staged_memory)
+        prev_ledger_ts = int(world.events.ledger_ns)
+        world.events.ledger_ns = max(world.events.ledger_ns, ts_ns)
+        world.pose_revision = rev_int
         if rev_int > 0 and 0 not in self._revision_cutoff_ns:
             self._revision_cutoff_ns[0] = prev_ledger_ts
         self._revision_cutoff_ns[rev_int] = ts_ns
         self._ledger_mutation_gen += 1
 
-        if self.memory_backend == "tree_graph":
+        if world.memory_backend == "tree_graph":
             self._hybrid_preview = None
             self._hybrid_store = staged_hybrid
             if staged_hybrid is not None:
                 self._record_skeleton_snapshot(staged_hybrid.skeleton_edges, ts_ns=ts_ns, pose_revision=rev_int)
-            if staged_hybrid is not None or not self.causal_ledger.has_observations:
+            if staged_hybrid is not None or not world.causal_ledger.has_observations:
                 self._hybrid_dirty = False
             if staged_ret is not None:
                 if live_app is not None:
@@ -981,20 +1020,20 @@ class HabitatDaemonCausalMixin:
                     staged_ret.appearance_index = live_app
                 if prev_stream is not None:
                     staged_ret.delta_stream = prev_stream
-                self.tree_retriever = staged_ret
+                world.tree_retriever = staged_ret
                 self._retriever_dirty = False
-                self._synced_live_state = self.memory_snapshot_key()
+                self._synced_live_state = world.memory_snapshot_key()
                 self._synced_topology_sig = self._current_topology_sig()
         if clean_local_updates and applied_clean_updates:
             desc_meta = self._capture_local_update_meta(staged_hybrid, applied_clean_updates)
             self._applied_local_updates.append((ts_ns, rev_int, copy.deepcopy(applied_clean_updates), desc_meta))
 
         return {
-            "pose_revision": self.pose_revision,
+            "pose_revision": world.pose_revision,
             "as_of_ns": ts_ns,
             "appearance_recompute_count": (
-                self.tree_retriever.appearance_index.recompute_count
-                if self.tree_retriever is not None
+                world.tree_retriever.appearance_index.recompute_count
+                if world.tree_retriever is not None
                 else 0
             ),
         }
@@ -1028,19 +1067,20 @@ class HabitatDaemonCausalMixin:
         top_k_objects: int = 5,
         top_k_keyframes: int = 3,
         max_l3_images: int = 2,
-        as_of_ns: Any = _UNSET,
-        pose_revision: Any = _UNSET,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
         object_id: str | None = None,
     ) -> dict[str, Any]:
         """按 ``memory_backend`` 路由世界记忆检索（``legacy`` 扁平检索 vs B3+B4 因果树图检索）。"""
-        is_historical = as_of_ns is not _UNSET or pose_revision is not _UNSET
+        world = self.world
+        is_historical = as_of_ns is not UNSET or pose_revision is not UNSET
         target_oid = str(object_id or "").strip() or None
-        if self.memory_backend != "tree_graph" or self.tree_retriever is None:
+        if world.memory_backend != "tree_graph" or world.tree_retriever is None:
             if is_historical:
                 raise ValueError(
                     "legacy memory_backend does not support as_of_ns or pose_revision prefix queries"
                 )
-            res = self.memory.coarse_to_fine_search(
+            res = world.memory.coarse_to_fine_search(
                 query,
                 robot_xyz=robot_xyz,
                 query_embedding=query_embedding,
@@ -1051,9 +1091,9 @@ class HabitatDaemonCausalMixin:
             res["memory_backend"] = "legacy"
             if target_oid is not None:
                 filtered_objs = [o for o in res.get("top_objects", ()) if o.get("object_id") == target_oid]
-                if not filtered_objs and target_oid in self.memory.graph.objects:
-                    obj_node = self.memory.graph.objects[target_oid]
-                    meta_live = self.memory.object_metadata(target_oid)
+                if not filtered_objs and target_oid in world.memory.graph.objects:
+                    obj_node = world.memory.graph.objects[target_oid]
+                    meta_live = world.memory.object_metadata(target_oid)
                     ref_arr_leg = (
                         np.asarray(robot_xyz, dtype=np.float64).reshape(3)
                         if robot_xyz is not None
@@ -1079,7 +1119,7 @@ class HabitatDaemonCausalMixin:
                     filtered_objs = [leg_row]
                 else:
                     for obj_row in filtered_objs:
-                        meta_live = self.memory.object_metadata(target_oid)
+                        meta_live = world.memory.object_metadata(target_oid)
                         obj_row["belief_status"] = (
                             str(getattr(meta_live, "epistemic_status", "") or "tentative")
                             if meta_live is not None
@@ -1088,9 +1128,9 @@ class HabitatDaemonCausalMixin:
                 res["top_objects"] = filtered_objs
             live_non_stale = sum(
                 1
-                for oid in self.memory.graph.objects
+                for oid in world.memory.graph.objects
                 if not (
-                    (meta := self.memory.object_metadata(oid)) is not None and meta.stale
+                    (meta := world.memory.object_metadata(oid)) is not None and meta.stale
                 )
             )
             res["total_objects"] = max(len(res.get("top_objects", ())), live_non_stale)
@@ -1099,7 +1139,7 @@ class HabitatDaemonCausalMixin:
         q_str = str(query or "").strip()
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
         if not is_historical:
-            live_sig = self.memory_snapshot_key()
+            live_sig = world.memory_snapshot_key()
             topo_dirty = self._current_topology_sig() != self._synced_topology_sig
             if (
                 self._retriever_dirty
@@ -1109,13 +1149,13 @@ class HabitatDaemonCausalMixin:
                 # 实时查询触发同步时不传旧截止参数，让拓扑变更自动获得单调发布时间戳，并在同步后刷新界限
                 self.sync_tree_graph_retriever()
                 eff_ns, eff_rev = self._causal_prefix_bounds()
-        if not self.causal_ledger.has_observations or eff_ns <= 0:
+        if not world.causal_ledger.has_observations or eff_ns <= 0:
             return {
                 "query": q_str,
                 "memory_backend": "tree_graph",
                 "pose_revision": eff_rev,
                 "as_of_ns": eff_ns,
-                "map_revision": 0 if is_historical else self.memory.map_revision,
+                "map_revision": 0 if is_historical else world.memory.map_revision,
                 "total_objects": 0,
                 "top_objects": [],
                 "top_keyframes": [],
@@ -1123,22 +1163,22 @@ class HabitatDaemonCausalMixin:
                 "confidence_margin": 0.0,
                 "needs_l3_verification": False,
                 "l3_verify_rgb_paths": [],
-                "zone_coverage": [] if is_historical else self.memory.zone_coverage_summary(robot_xyz),
+                "zone_coverage": [] if is_historical else world.memory.zone_coverage_summary(robot_xyz),
                 "tree_fallback_triggered": False,
                 "matched_branch_ids": [],
                 "pruned_leaf_count": 0,
                 "global_leaf_count": 0,
                 "appearance_recompute_count": (
-                    0 if is_historical else self.tree_retriever.appearance_index.recompute_count
+                    0 if is_historical else world.tree_retriever.appearance_index.recompute_count
                 ),
                 "odometry_edge_recompute_count": (
-                    0 if is_historical else self.tree_retriever.graph.odometry_edge_recompute_count
+                    0 if is_historical else world.tree_retriever.graph.odometry_edge_recompute_count
                 ),
                 "emitted_deltas_count": 0,
             }
 
         if is_historical:
-            active_retriever, prefix = self._build_isolated_prefix_retriever(eff_ns, eff_rev)
+            active_retriever, prefix = self.isolated_prefix_retriever(eff_ns, eff_rev)
             prefix_hints, prefix_zone_cov = self._prefix_region_hints_and_coverage(prefix, q_str)
             eff_region_hints = (
                 tuple(str(r).strip() for r in region_hints if str(r or "").strip())
@@ -1146,23 +1186,23 @@ class HabitatDaemonCausalMixin:
                 else prefix_hints
             )
         else:
-            active_retriever = self.tree_retriever
+            active_retriever = world.tree_retriever
             if region_hints:
                 eff_region_hints = tuple(str(r).strip() for r in region_hints if str(r or "").strip())
             else:
-                matched_regs = self.region_memory.search_regions(q_str, top_k=2) if q_str else []
+                matched_regs = world.region_memory.search_regions(q_str, top_k=2) if q_str else []
                 eff_region_hints = tuple(
                     str(r["primary_label"]).strip()
                     for r in matched_regs
                     if str(r.get("primary_label") or "").strip() not in ("", "open_area", "unknown")
                 )
 
-        emit_ts = None if is_historical else max(eff_ns, self._last_delta_emit_ns) + 1
+        emit_ts = None if is_historical else max(eff_ns, world.events.delta_ns) + 1
         ret = active_retriever.retrieve(
             q_str,
             description=target_description,
             query_visual_vec=query_embedding,
-            feature_model_ver=(self.feature_model_ver if query_embedding is not None else None),
+            feature_model_ver=(world.feature_model_ver if query_embedding is not None else None),
             query_world_xyz=robot_xyz,
             region_hints=eff_region_hints,
             floor_hints=tuple(str(f).strip() for f in floor_hints if str(f or "").strip()),
@@ -1171,18 +1211,18 @@ class HabitatDaemonCausalMixin:
             max_hops=2,
             top_k=max(8, int(top_k_objects) + int(top_k_keyframes) + 2),
             emit_deltas=not is_historical,
-            action_epoch=(0 if is_historical else self.action_epoch),
+            action_epoch=(0 if is_historical else world.action_epoch),
             emit_at_ns=emit_ts,
         )
         if not is_historical:
             if ret.emitted_deltas:
-                self._last_delta_emit_ns = max(
-                    self._last_delta_emit_ns,
+                world.events.delta_ns = max(
+                    world.events.delta_ns,
                     *(int(d.learned_ns) for d in ret.emitted_deltas),
                 )
-            self.total_tree_queries += 1
+            world.total_tree_queries += 1
             if ret.fallback_triggered:
-                self.total_tree_fallbacks += 1
+                world.total_tree_fallbacks += 1
 
         ref_arr = (
             np.asarray(robot_xyz, dtype=np.float64).reshape(3)
@@ -1191,7 +1231,7 @@ class HabitatDaemonCausalMixin:
         )
 
         def _visible_obs(oid: str) -> ImmutableObservation | None:
-            obs_rec = self.causal_ledger.get_observation(oid)
+            obs_rec = world.causal_ledger.get_observation(oid)
             if obs_rec is None or int(obs_rec.timestamp_ns) > eff_ns:
                 return None
             return obs_rec
@@ -1213,10 +1253,10 @@ class HabitatDaemonCausalMixin:
                 if target_oid is not None and raw_oid != target_oid:
                     continue
                 if not is_historical and target_oid is None:
-                    meta = self.memory.object_metadata(raw_oid)
-                    obj_node = self.memory.graph.objects.get(raw_oid)
+                    meta = world.memory.object_metadata(raw_oid)
+                    obj_node = world.memory.graph.objects.get(raw_oid)
                     if meta is not None and (
-                        meta.stale or self.memory.is_object_refuted_for_query(obj_node, meta, q_str)
+                        meta.stale or world.memory.is_object_refuted_for_query(obj_node, meta, q_str)
                     ):
                         continue
                 if (cand.semantic_matched or target_oid == raw_oid) and len(top_objects) < max(1, int(top_k_objects)):
@@ -1226,14 +1266,14 @@ class HabitatDaemonCausalMixin:
                         else None
                     )
                     ledger_belief = (
-                        self.causal_ledger.belief_status_as_of(raw_oid, eff_ns)
-                        if hasattr(self.causal_ledger, "belief_status_as_of")
+                        world.causal_ledger.belief_status_as_of(raw_oid, eff_ns)
+                        if hasattr(world.causal_ledger, "belief_status_as_of")
                         else None
                     )
                     if ledger_belief is not None:
                         belief_status = ledger_belief
                     elif not is_historical:
-                        meta_live = self.memory.object_metadata(raw_oid)
+                        meta_live = world.memory.object_metadata(raw_oid)
                         belief_status = (
                             str(getattr(meta_live, "epistemic_status", "") or "tentative")
                             if meta_live is not None
@@ -1296,7 +1336,7 @@ class HabitatDaemonCausalMixin:
             prefix_for_obj = (
                 prefix
                 if (is_historical and isinstance(prefix, Mapping))
-                else self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
+                else world.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
             )
             inst_rows = prefix_for_obj.get("instances", ()) if isinstance(prefix_for_obj, Mapping) else ()
             matched_inst = next(
@@ -1323,7 +1363,7 @@ class HabitatDaemonCausalMixin:
                     l_center = last_obs_lnk.get("local_center_xyz")
                     if l_oid and l_center is not None:
                         try:
-                            T_wo, _ = self.causal_ledger.resolve_observation_world_pose(
+                            T_wo, _ = world.causal_ledger.resolve_observation_world_pose(
                                 l_oid, pose_revision=eff_rev, as_of_ns=eff_ns
                             )
                             if T_wo is not None:
@@ -1342,8 +1382,8 @@ class HabitatDaemonCausalMixin:
                     else None
                 )
                 ledger_belief_obj = (
-                    self.causal_ledger.belief_status_as_of(target_oid, eff_ns)
-                    if hasattr(self.causal_ledger, "belief_status_as_of")
+                    world.causal_ledger.belief_status_as_of(target_oid, eff_ns)
+                    if hasattr(world.causal_ledger, "belief_status_as_of")
                     else None
                 )
                 ex_status = str(
@@ -1354,7 +1394,7 @@ class HabitatDaemonCausalMixin:
                 elif ex_status == "identity_swapped":
                     b_status_obj = "refuted"
                 elif not is_historical:
-                    meta_live_obj = self.memory.object_metadata(target_oid)
+                    meta_live_obj = world.memory.object_metadata(target_oid)
                     b_status_obj = (
                         str(getattr(meta_live_obj, "epistemic_status", "") or "tentative")
                         if meta_live_obj is not None
@@ -1387,7 +1427,7 @@ class HabitatDaemonCausalMixin:
         # 先从可见因果账本按查询召回纯 2D 延迟发现帧，与检索树/图召回候选共同参与关键帧限额
         disc_kf_best: dict[str, tuple[float, int, ImmutableObservation]] = {}
         if q_str:
-            for disc in self.causal_ledger.discoveries():
+            for disc in world.causal_ledger.discoveries():
                 if int(disc.learned_ns) > eff_ns:
                     continue
                 if not self._deferred_query_matches(q_str, disc.label, disc.query):
@@ -1396,7 +1436,7 @@ class HabitatDaemonCausalMixin:
                 if d_obs is None:
                     continue
                 if (
-                    self.causal_ledger.resolve_submap_pose(
+                    world.causal_ledger.resolve_submap_pose(
                         d_obs.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
                     )
                     is None
@@ -1492,9 +1532,9 @@ class HabitatDaemonCausalMixin:
         else:
             live_non_stale = sum(
                 1
-                for oid in self.memory.graph.objects
+                for oid in world.memory.graph.objects
                 if not (
-                    (meta := self.memory.object_metadata(oid)) is not None and meta.stale
+                    (meta := world.memory.object_metadata(oid)) is not None and meta.stale
                 )
             )
             total_objects_count = max(len(top_objects), live_non_stale)
@@ -1504,7 +1544,7 @@ class HabitatDaemonCausalMixin:
             "memory_backend": "tree_graph",
             "pose_revision": eff_rev,
             "as_of_ns": eff_ns,
-            "map_revision": (0 if is_historical else self.memory.map_revision),
+            "map_revision": (0 if is_historical else world.memory.map_revision),
             "total_objects": total_objects_count,
             "top_objects": top_objects,
             "top_keyframes": top_keyframes,
@@ -1513,7 +1553,7 @@ class HabitatDaemonCausalMixin:
             "needs_l3_verification": bool(needs_l3),
             "l3_verify_rgb_paths": l3_paths,
             "zone_coverage": (
-                prefix_zone_cov if is_historical else self.memory.zone_coverage_summary(robot_xyz)
+                prefix_zone_cov if is_historical else world.memory.zone_coverage_summary(robot_xyz)
             ),
             "tree_fallback_triggered": bool(ret.fallback_triggered),
             "matched_branch_ids": list(ret.matched_branch_ids),
@@ -1530,22 +1570,23 @@ class HabitatDaemonCausalMixin:
         top_keyframes: Sequence[dict[str, Any]],
         *,
         max_kfs: int = 2,
-        as_of_ns: Any = _UNSET,
-        pose_revision: Any = _UNSET,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """在零 VLM token 开销下，本地扫描 Top-K 历史清晰 L3 关键帧（历史前缀严禁调用当前分割器）。"""
-        is_explicit_prefix = as_of_ns is not _UNSET or pose_revision is not _UNSET
-        if self.memory_backend != "tree_graph" and is_explicit_prefix:
+        world = self.world
+        is_explicit_prefix = as_of_ns is not UNSET or pose_revision is not UNSET
+        if world.memory_backend != "tree_graph" and is_explicit_prefix:
             raise ValueError(
                 "legacy memory_backend does not support as_of_ns or pose_revision in deferred_scan_keyframes"
             )
-        out_root = self.output_dir.resolve()
+        out_root = world.output_dir.resolve()
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
 
         # 任何显式传入 as_of_ns 或 pose_revision 的因果前缀查询都必须完全确定性且无副作用，
         # 绝不可调用当前实时 vision_client.segment_text 或改写 total_deferred_hits；且账本命中与 RGB 附件解耦
-        if self.memory_backend == "tree_graph" and is_explicit_prefix:
-            prefix = self.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
+        if world.memory_backend == "tree_graph" and is_explicit_prefix:
+            prefix = world.causal_ledger.query_prefix(as_of_ns=eff_ns, pose_revision=eff_rev)
             q_str = str(query or "").strip()
             q_tokens = {tok for tok in q_str.lower().replace("_", " ").split() if len(tok) >= 2}
             hits: list[dict[str, Any]] = []
@@ -1564,11 +1605,11 @@ class HabitatDaemonCausalMixin:
                     d_kf = str(disc.get("observation_id") or "").strip()
                     if not d_kf:
                         continue
-                    d_obs = self.causal_ledger.get_observation(d_kf)
+                    d_obs = world.causal_ledger.get_observation(d_kf)
                     if d_obs is None or int(d_obs.timestamp_ns) > eff_ns:
                         continue
                     if (
-                        self.causal_ledger.resolve_submap_pose(
+                        world.causal_ledger.resolve_submap_pose(
                             d_obs.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
                         )
                         is None
@@ -1597,10 +1638,10 @@ class HabitatDaemonCausalMixin:
             for kf_id in ordered_kf_ids:
                 if scanned >= max(1, int(max_kfs)):
                     break
-                obs_rec = self.causal_ledger.get_observation(kf_id)
+                obs_rec = world.causal_ledger.get_observation(kf_id)
                 if obs_rec is None or int(obs_rec.timestamp_ns) > eff_ns:
                     continue
-                submap_pose = self.causal_ledger.resolve_submap_pose(
+                submap_pose = world.causal_ledger.resolve_submap_pose(
                     obs_rec.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
                 )
                 if submap_pose is None:
@@ -1690,7 +1731,7 @@ class HabitatDaemonCausalMixin:
                         hit_rgbs.append(resolved_rgb)
             return hits, hit_rgbs
 
-        if self.vision_client is None or not self.vision_has_seg:
+        if world.vision_client is None or not world.vision_has_seg:
             return [], []
         hits = []
         hit_rgbs = []
@@ -1701,13 +1742,13 @@ class HabitatDaemonCausalMixin:
             kf_id = str(kf.get("keyframe_id", "")).strip()
             pose_xyz = kf.get("pose_xyz")
             obs_rec: ImmutableObservation | None = None
-            if self.memory_backend == "tree_graph":
+            if world.memory_backend == "tree_graph":
                 if not kf_id:
                     continue
-                obs_rec = self.causal_ledger.get_observation(kf_id)
+                obs_rec = world.causal_ledger.get_observation(kf_id)
                 if obs_rec is None or int(obs_rec.timestamp_ns) > eff_ns:
                     continue
-                submap_pose = self.causal_ledger.resolve_submap_pose(
+                submap_pose = world.causal_ledger.resolve_submap_pose(
                     obs_rec.submap_id, as_of_ns=eff_ns, pose_revision=eff_rev
                 )
                 if submap_pose is None:
@@ -1727,10 +1768,10 @@ class HabitatDaemonCausalMixin:
             if not resolved.is_file():
                 continue
             scanned += 1
-            dets = self.vision_client.segment_text(
+            dets = world.vision_client.segment_text(
                 resolved,
                 [query],
-                score_threshold=self.vision_fuse_threshold,
+                score_threshold=world.vision_fuse_threshold,
                 max_detections=3,
                 include_masks=False,
             )
@@ -1746,12 +1787,12 @@ class HabitatDaemonCausalMixin:
                 "box_px": box_px,
                 "backend": best.backend,
             }
-            if self.memory_backend == "tree_graph" and obs_rec is not None:
-                seq_hit = self.memory.allocate_step_seq()
-                learned_ns = self._next_event_ns(seq_hit)
+            if world.memory_backend == "tree_graph" and obs_rec is not None:
+                seq_hit = world.memory.allocate_step_seq()
+                learned_ns = world.next_event_ns(seq_hit)
                 # 先持久化不可变 2D 延迟扫描收据，绝不因后续可选 3D 解码或校验异常丢失 2D 命中
                 self._deferred_seq += 1
-                self.causal_ledger.record_deferred_discovery(
+                world.causal_ledger.record_deferred_discovery(
                     DeferredScanDiscovery(
                         discovery_id=f"def_{self._deferred_seq:06d}",
                         observation_id=kf_id,
@@ -1779,7 +1820,7 @@ class HabitatDaemonCausalMixin:
                     and "T_body_cam_optical" in obs_meta
                     and "height" in obs_meta
                     and "width" in obs_meta
-                    and kf_id in self.memory.graph.keyframe_poses
+                    and kf_id in world.memory.graph.keyframe_poses
                 ):
                     try:
                         exp_h = int(obs_meta["height"])
@@ -1815,7 +1856,7 @@ class HabitatDaemonCausalMixin:
                         bp3d = None
                     if bp3d is not None:
                         loc_xyz, ext_xyz, _ = bp3d
-                        node, fusion_status = self.memory.add_or_fuse_object_with_status(
+                        node, fusion_status = world.memory.add_or_fuse_object_with_status(
                             label=str(best.label).strip(),
                             keyframe_id=kf_id,
                             local_xyz=list(loc_xyz),
@@ -1827,12 +1868,12 @@ class HabitatDaemonCausalMixin:
                             evidence_stamp_s=float(seq_hit),
                         )
                         if fusion_status in ("created", "fused"):
-                            obj_meta = self.memory.object_metadata(node.object_id)
+                            obj_meta = world.memory.object_metadata(node.object_id)
                             inst_ver = max(1, int(obj_meta.instance_version)) if obj_meta is not None else 1
-                            self._link_seq += 1
-                            self.causal_ledger.attach_instance_observation(
+                            world.events.link_sequence += 1
+                            world.causal_ledger.attach_instance_observation(
                                 InstanceObservationLink(
-                                    link_id=f"link_{self._link_seq:06d}",
+                                    link_id=f"link_{world.events.link_sequence:06d}",
                                     instance_id=node.object_id,
                                     observation_id=kf_id,
                                     frame_id=obs_rec.frame_id,
@@ -1842,9 +1883,9 @@ class HabitatDaemonCausalMixin:
                                     local_extent_xyz=ext_xyz,
                                     label=str(best.label).strip(),
                                     confidence=float(best.score),
-                                    feature_model_ver=self.feature_model_ver,
+                                    feature_model_ver=world.feature_model_ver,
                                     appearance_key=None,
-                                    action_epoch=self.action_epoch,
+                                    action_epoch=world.action_epoch,
                                     instance_version=inst_ver,
                                 )
                             )
@@ -1852,19 +1893,20 @@ class HabitatDaemonCausalMixin:
             hits.append(hit_entry)
             if str(resolved) not in hit_rgbs:
                 hit_rgbs.append(str(resolved))
-        self.total_deferred_hits += len(hits)
+        world.total_deferred_hits += len(hits)
         return hits, hit_rgbs
 
     def causal_prefix_query(
         self,
         *,
-        as_of_ns: Any = _UNSET,
-        pose_revision: Any = _UNSET,
+        as_of_ns: Any = UNSET,
+        pose_revision: Any = UNSET,
         label: str | None = None,
     ) -> dict[str, Any]:
         """对不可变观测与轨迹账本执行只读因果前缀查询，沿用统一前缀定界与未发布修订校验。"""
+        world = self.world
         eff_ns, eff_rev = self._causal_prefix_bounds(as_of_ns=as_of_ns, pose_revision=pose_revision)
-        return self.causal_ledger.query_prefix(
+        return world.causal_ledger.query_prefix(
             as_of_ns=eff_ns,
             pose_revision=eff_rev,
             label=label,

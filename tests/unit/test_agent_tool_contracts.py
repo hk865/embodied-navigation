@@ -20,7 +20,7 @@ from embodied_navigation.agent.runtime import ToolCall, default_after_tool_hook
 from embodied_navigation.agent.tools import build_agent_tools
 from embodied_navigation.planning.exploration.habitat import hab_to_mem
 
-from agent_tool_contracts_fixtures import AgentToolContractsBase, _ContractFakeDaemon, _FakeSim
+from agent_tool_contracts_fixtures import AgentToolContractsBase, InMemoryWorld, FakeSensorSim
 
 
 class TestAgentToolContracts(AgentToolContractsBase):
@@ -29,7 +29,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_persistent_object_id_priority_reassignment_and_coordinate_drift_warning(self) -> None:
         """验证持久 object_id 优先解析、回执回显、M* 重排与坐标跳变告警。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             n1 = daemon.memory.add_object(
                 "obj_fridge_a",
                 "refrigerator",
@@ -153,7 +153,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_strict_viewpoint_rerank_matches_only_by_persistent_object_id(self) -> None:
         """验证精停重排时若有持久 object_id，仅按 object_id 匹配，绝不因槽号碰撞走向另一实例。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             daemon.approach_profile = "strict_viewpoint"
             n_a = daemon.memory.add_object(
                 "obj_a", "chair", "kf_0001", [2.5, 0.0, 0.5], producer="sam3_depth_grounded"
@@ -212,7 +212,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_update_belief_explicit_status_reassigned_abort_and_producer_whitelist(self) -> None:
         """验证 update_belief 显式 status、旧槽重排拒绝误改 B、白名单来源与禁自写 confirmed。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             daemon.memory.graph.add_keyframe("kf_old", np.eye(4, dtype=np.float64), rgb_path=str(Path(td) / "old.png"))
             obs_node = daemon.memory.add_object(
                 "obj_chair_sensor",
@@ -437,7 +437,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_maneuver_rejects_non_positive_steps_and_annotates_turn_in_place(self) -> None:
         """验证 maneuver 拦截 steps<=0，且明确标注 left/right 为 turn_in_place 而非横移。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             prim_calls: list[tuple[str, int]] = []
 
             def _step_prims(act: str, steps: int):
@@ -508,7 +508,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_navigate_to_rejects_2d_xyz_with_clear_error(self) -> None:
         """验证 navigate_to 严格拦截 2D xyz 列表并返回格式提示。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             bundle = self._build_tools(daemon)
             handlers = bundle["handlers"]
 
@@ -531,7 +531,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_scan_surroundings_exposes_requested_and_executed_angle_quantization(self) -> None:
         """验证 scan_surroundings 显式透出 requested_angle_deg、executed_angle_deg 与 yaw_deg。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             daemon.yaw_rad = math.radians(60.0)
             bundle = self._build_tools(daemon, turn_step_deg=30.0)
             handlers = bundle["handlers"]
@@ -707,7 +707,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
 
         # 3) handle_navigate_to 对旧格式 partial_progress 回执亦能兜底拆出 reached_goal=False
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             bundle = self._build_tools(
                 daemon,
                 step_goal_fn=lambda g: {
@@ -730,7 +730,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_query_pixel_3d_and_goto_pixel_surface_warnings(self) -> None:
         """验证 query_pixel_3d/goto_pixel 回显视图解析字段并对地板、天花板与远墙发告警。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td), depth_val=2.0)
+            daemon = InMemoryWorld(Path(td), depth_val=2.0)
             bundle = self._build_tools(daemon)
             handlers = bundle["handlers"]
 
@@ -798,7 +798,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_query_world_compact_topk_anti_silent_truncation_and_distance_fields(self) -> None:
         """验证 query_world 返回精炼 Top-K、防静默截断提醒，且不被 6KB after_tool_hook 盲截断。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = _ContractFakeDaemon(Path(td))
+            daemon = InMemoryWorld(Path(td))
             for idx in range(1, 13):
                 daemon.memory.add_object(
                     f"obj_item_{idx:02d}",
@@ -996,7 +996,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_first_frame_binding_subtask_isolation_and_oriented_surface_distance(self) -> None:
         """验证 current_candidates 无副作用、显式发布登记、跨子任务隔离、缺表面距留 None 及有向包围盒表面距。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="legacy")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="legacy")
             daemon.memory.graph.add_keyframe("kf_0001", np.eye(4, dtype=np.float64), rgb_path=str(Path(td) / "k1.png"))
             # local_extent_xyz 为零（缺表面尺寸）的对象
             n1 = daemon.memory.add_object(
@@ -1052,7 +1052,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
     def test_available_candidates_rejection_tracks_aba_rank_swap_and_blocks_wrong_refute(self) -> None:
         """验证导航拒绝回执中的 available_candidates 被送达边界提取，A->B->A 重排时 update_belief(M1, refuted) 绝不误改 A。"""
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="legacy")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="legacy")
             daemon.memory.graph.add_keyframe("kf_0001", np.eye(4, dtype=np.float64), rgb_path=str(Path(td) / "k1.png"))
             daemon.current_kf_id = "kf_0001"
             obj_a = daemon.memory.add_object(
@@ -1130,7 +1130,7 @@ class TestAgentToolContracts(AgentToolContractsBase):
         from embodied_navigation.agent.tools.embodied_tools.navigation import get_object_verification_state
 
         with tempfile.TemporaryDirectory() as td:
-            daemon = HabitatWorldDaemon(sim=_FakeSim(), output_dir=Path(td), memory_backend="legacy")
+            daemon = HabitatWorldDaemon(sim=FakeSensorSim(), output_dir=Path(td), memory_backend="legacy")
             daemon.memory.graph.add_keyframe("kf_0001", np.eye(4, dtype=np.float64), rgb_path=str(Path(td) / "k1.png"))
             daemon.memory.graph.add_keyframe("kf_0002", np.eye(4, dtype=np.float64), rgb_path=str(Path(td) / "k2.png"))
             daemon.current_kf_id = "kf_0002"

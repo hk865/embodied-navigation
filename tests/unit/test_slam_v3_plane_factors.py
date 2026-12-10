@@ -144,7 +144,7 @@ class SlamBackendPlaneAndXicpTests(unittest.TestCase):
         H = np.diag([0.5, 500.0, 500.0, 200.0, 200.0, 200.0])
         I_base = np.diag([25.0, 25.0, 25.0, 100.0, 100.0, 100.0])
         backend = SlamBackend(BackendConfig(xicp_enabled=True, xicp_min_scale=0.15, xicp_cond_floor=1e-3))
-        I_eff, degenerate = backend._modulate_loop_information(I_base, H, np.eye(3))
+        I_eff, degenerate = backend.verifier.modulate_loop_information(I_base, H, np.eye(3))
         self.assertTrue(degenerate)
         np.testing.assert_allclose(I_eff, I_eff.T, atol=1e-12)
         self.assertGreater(float(np.linalg.eigvalsh(I_eff)[0]), 0.0)

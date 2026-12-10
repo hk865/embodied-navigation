@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ...common.geometry import transform_points
 from .pose_graph import invert
 
 ALLOWED_FEATURE_TYPES = ("patch7x7", "orb", "akaze", "brisk", "sift")
@@ -123,7 +124,6 @@ def _project_lidar_to_image(
     min_depth_m: float = 0.1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """将关键帧（或局部多帧聚合）实测 LiDAR 点投影到图像平面，返回视野内的 (uv, points_body, depth_m)。"""
-    from .keyframes import transform_points
 
     observation = keyframe.visual
     points = keyframe.points_body() if points_body is None else np.asarray(points_body, dtype=np.float64)
@@ -307,7 +307,6 @@ def verify_visual(
 
     缺失观测、时间不同步、弱纹理、共线退化或内点不足时全部拒绝，不输出猜测位姿。
     """
-    from .keyframes import transform_points
 
     if source.visual is None or target.visual is None:
         return VisualResult("missing_observation")

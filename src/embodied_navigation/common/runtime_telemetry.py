@@ -1,6 +1,6 @@
 """Optional diagnostic recording, separate from live control state transport."""
 
-from pathlib import Path
+from .runtime_io import atomic_write_text
 import json
 
 
@@ -22,11 +22,7 @@ class RuntimeTelemetry:
         return None
 
     def atomic(self, path, value):
-        # This is live status transport, not a historical evidence archive.
-        path = Path(path)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(value, allow_nan=False) + "\n")
-        temporary.replace(path)
+        atomic_write_text(path, json.dumps(value, allow_nan=False) + "\n")
 
     def close(self):
         return None

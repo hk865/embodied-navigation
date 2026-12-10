@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from embodied_navigation.agent.contracts.world import MemoryWorldPort, LocomotionActuatorPort, WaypointActuator
 from embodied_navigation.agent.runtime import ImageAttachment
 from embodied_navigation.agent.tools.observation_views import (
     ObservationFrameStore,
@@ -45,34 +46,53 @@ def format_agent_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[s
 _format_agent_candidates = format_agent_candidates
 
 
-@dataclass
-class _ToolContext:
-    """在各工具处理函数间共享的可变单 episode 连接配置与状态上下文。"""
+@dataclass(kw_only=True)
+class MemoryToolContext:
+    """跨执行平台共用的记忆检索、视觉与证据上下文。"""
 
-    daemon: Any
+    daemon: MemoryWorldPort
     active_target_getter: Callable[[], str]
-    step_goal_fn: Callable[[Sequence[float]], dict[str, Any]]
-    step_primitives_fn: Callable[[str, int], dict[str, Any]]
-    step_stairs_fn: Callable[[str, Sequence[float] | None], dict[str, Any]] | None
-    record_zone_annotation_fn: Callable[[str, str], None] | None
     out_root: Path
     frames_dir: Path
-    surround_norm: str
-    map_feed_norm: str
-    approach_norm: str
-    cam_hfov_deg: float
-    turn_step_val: float
-    frame_store: ObservationFrameStore | None = None
+    map_feed_norm: str = "global_only"
+    approach_norm: str = "standard"
+    cam_hfov_deg: float = 90.0
+    record_zone_annotation_fn: Callable[[str, str], None] | None = None
     obs_seq: int = 0
 
     def next_seq(self) -> int:
         self.obs_seq += 1
         return self.obs_seq
 
+    def resolve_contained_path(self, raw_path: Any) -> Path | None:
+        if not raw_path:
+            return None
+        try:
+            resolved = Path(raw_path).resolve()
+            resolved.relative_to(self.out_root)
+        except (OSError, ValueError):
+            return None
+        return resolved if resolved.is_file() else None
+
+
+@dataclass(kw_only=True)
+class ToolContext(MemoryToolContext):
+    """在同一记忆上下文上提供运动和动作后图像采集。"""
+
+    step_goal_fn: Callable[[Sequence[float]], dict[str, Any]]
+    step_primitives_fn: Callable[[str, int], dict[str, Any]]
+    step_stairs_fn: Callable[[str, Sequence[float] | None], dict[str, Any]] | None
+    surround_norm: str
+    turn_step_val: float
+    frame_store: ObservationFrameStore | None = None
+
+    def __post_init__(self) -> None:
+        self.actuator: LocomotionActuatorPort = WaypointActuator(self.step_goal_fn)
+
     def sync_surround_occ(self, obs: Any = None) -> Any:
         if self.surround_norm == "none":
             return obs
-        cur_obs = obs if obs is not None else self.daemon.sim.get_sensor_observations()
+        cur_obs = obs if obs is not None else self.daemon.read_observation()
         if getattr(self.daemon, "ingest_views", "front") != "surround4":
             update_surround_occupancy(self.daemon, cur_obs)
         return cur_obs
@@ -89,11 +109,10 @@ class _ToolContext:
         seq = self.next_seq()
         cur_obs = obs
         if cur_obs is None and (self.frame_store is not None or self.surround_norm != "none"):
-            cur_obs = self.daemon.sim.get_sensor_observations()
+            cur_obs = self.daemon.read_observation()
         sensor_poses = None
         if self.frame_store is not None:
-            from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
-            sensor_poses = capture_sensor_poses(self.daemon.sim)
+            sensor_poses = self.daemon.sensor_poses()
         imgs = render_surround_images(
             obs=cur_obs,
             frames_dir=self.frames_dir,
@@ -121,13 +140,3 @@ class _ToolContext:
             )
         )
         return tuple(imgs)
-
-    def resolve_contained_path(self, raw_path: Any) -> Path | None:
-        if not raw_path:
-            return None
-        try:
-            resolved = Path(raw_path).resolve()
-            resolved.relative_to(self.out_root)
-        except (OSError, ValueError):
-            return None
-        return resolved if resolved.is_file() else None

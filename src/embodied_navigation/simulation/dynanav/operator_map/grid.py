@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from embodied_navigation.common.geometry import PinholeCamera
+
 from ._common import (
     DEFAULT_BAND_WIDTH_M,
     DEFAULT_HYSTERESIS_M,
@@ -15,12 +17,12 @@ from ._common import (
     NEIGHBOURS_8,
     OCCUPIED,
     UNKNOWN,
-    _as_point_array,
-    _finite_float,
-    _frame_name,
-    _round,
+    as_point_array,
+    finite_float,
+    frame_name,
+    rounded,
 )
-from .poses import Extrinsic, _as_transform
+from .poses import Extrinsic, as_transform
 
 
 @dataclass(frozen=True)
@@ -46,8 +48,8 @@ class LevelMatch:
     def as_dict(self):
         return {
             "level_index": self.level_index,
-            "level_z_m": _round(self.level_z_m),
-            "observed_z_m": _round(self.observed_z_m),
+            "level_z_m": rounded(self.level_z_m),
+            "observed_z_m": rounded(self.observed_z_m),
             "ambiguous": self.ambiguous,
             "created": self.created,
             "reasons": list(self.reasons),
@@ -77,8 +79,8 @@ class LevelTracker:
         hysteresis_m=DEFAULT_HYSTERESIS_M,
         max_levels=64,
     ):
-        self.band_width_m = _finite_float(band_width_m, "band_width_m")
-        self.hysteresis_m = _finite_float(hysteresis_m, "hysteresis_m")
+        self.band_width_m = finite_float(band_width_m, "band_width_m")
+        self.hysteresis_m = finite_float(hysteresis_m, "hysteresis_m")
         if self.band_width_m <= 0.0:
             raise ValueError("band_width_m must be positive")
         if self.hysteresis_m < 0.0:
@@ -119,7 +121,7 @@ class LevelTracker:
 
     def observe(self, pose_z_m, *, compatible_levels=None):
         """Assign one measured pose z to a level, creating or refusing as needed."""
-        observed = _finite_float(pose_z_m, "pose z")
+        observed = finite_float(pose_z_m, "pose z")
         if not self._sums:
             self._sums.append(observed)
             self._counts.append(1)
@@ -182,7 +184,7 @@ class LevelTracker:
         return [
             {
                 "level_index": level.index,
-                "z_m": _round(level.z_m),
+                "z_m": rounded(level.z_m),
                 "observations": level.observations,
             }
             for level in self.levels
@@ -198,7 +200,7 @@ class LevelGrid:
     """
 
     def __init__(self, resolution_m=DEFAULT_RESOLUTION_M):
-        self.resolution_m = _finite_float(resolution_m, "resolution_m")
+        self.resolution_m = finite_float(resolution_m, "resolution_m")
         if not 0.02 <= self.resolution_m <= 0.5:
             raise ValueError("resolution_m must be within [0.02, 0.5]")
         self._cells = {}
@@ -209,8 +211,8 @@ class LevelGrid:
     def index_of(self, x, y):
         """Return the integer cell index of a map-frame XY position."""
         return (
-            int(math.floor(_finite_float(x, "x") / self.resolution_m)),
-            int(math.floor(_finite_float(y, "y") / self.resolution_m)),
+            int(math.floor(finite_float(x, "x") / self.resolution_m)),
+            int(math.floor(finite_float(y, "y") / self.resolution_m)),
         )
 
     def center_of(self, ix, iy):
@@ -416,8 +418,8 @@ def points_to_map(
     dropped and counted; points beyond max_range_m from the sensor origin are
     dropped and counted.
     """
-    declared = _frame_name(frame)
-    array = _as_point_array(points)
+    declared = frame_name(frame)
+    array = as_point_array(points)
     finite = np.isfinite(array).all(axis=1)
     dropped_nonfinite = int((~finite).sum())
     array = array[finite]
@@ -445,7 +447,7 @@ def points_to_map(
                 "pose_required: a sensor-frame cloud requires the measured "
                 "base pose"
             )
-        base_pose = _as_transform(pose, "pose")
+        base_pose = as_transform(pose, "pose")
         applied = base_pose @ sensor_to_base.matrix
         origin = base_pose[:3, 3]
     elif declared == "base":
@@ -455,12 +457,12 @@ def points_to_map(
             raise ValueError(
                 "pose_required: a base-frame cloud requires the measured base pose"
             )
-        base_pose = _as_transform(pose, "pose")
+        base_pose = as_transform(pose, "pose")
         applied = base_pose
         origin = base_pose[:3, 3]
     else:
         applied = np.eye(4, dtype=float)
-        base_pose = None if pose is None else _as_transform(pose, "pose")
+        base_pose = None if pose is None else as_transform(pose, "pose")
         origin = None if base_pose is None else base_pose[:3, 3]
 
     if array.shape[0] == 0:
@@ -471,7 +473,7 @@ def points_to_map(
     points_map = (applied @ homogeneous.T).T[:, :3]
     dropped_range = 0
     if max_range_m is not None and origin is not None:
-        limit = _finite_float(max_range_m, "max_range_m")
+        limit = finite_float(max_range_m, "max_range_m")
         distances = np.linalg.norm(points_map - np.asarray(origin, dtype=float), axis=1)
         keep = distances <= limit
         dropped_range = int((~keep).sum())
@@ -507,7 +509,7 @@ def depth_image_to_points(
     if image.ndim != 2:
         raise ValueError("depth must be a 2D array")
     for name, value in (("fx", fx), ("fy", fy), ("cx", cx), ("cy", cy)):
-        _finite_float(value, name)
+        finite_float(value, name)
     step = int(stride)
     if step < 1:
         raise ValueError("stride must be at least 1")
@@ -522,6 +524,4 @@ def depth_image_to_points(
         return np.zeros((0, 3), dtype=float)
     u_valid = uu[valid].astype(float)
     v_valid = vv[valid].astype(float)
-    x = (u_valid - float(cx)) * z_valid / float(fx)
-    y = (v_valid - float(cy)) * z_valid / float(fy)
-    return np.stack([x, y, z_valid], axis=1)
+    return PinholeCamera(fx, fy, cx, cy).backproject(u_valid, v_valid, z_valid)

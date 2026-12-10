@@ -111,7 +111,7 @@ class OfficialProtocolTests(unittest.TestCase):
 
     @staticmethod
     def receipt(out, ep):
-        return json.loads(official._episode_artifact_path(out, ep).read_text())
+        return json.loads(official.episode_artifact_path(out, ep).read_text())
 
     def test_scene_failure_manifest_resume_seed_and_profile(self):
         out = self.root / "out"

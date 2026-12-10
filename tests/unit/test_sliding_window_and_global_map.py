@@ -158,7 +158,8 @@ class SlidingWindowAndGlobalMapTests(unittest.TestCase):
                     "0.2",
                 ]
             )
-            backend = SlamBackend(BackendConfig())
+            global_solver = mock.Mock()
+            backend = SlamBackend(BackendConfig(), global_solver=global_solver)
             node = node_mod.BackendNode(args, backend)
 
             # Empty map publishes nothing
@@ -197,9 +198,8 @@ class SlidingWindowAndGlobalMapTests(unittest.TestCase):
             shifted_again[1, 3] = 3.5
             result = PlanarBaResult([shifted_again], True, 1, 3, 1, 1.0, 0.5, 0.01, True)
             backend_module = sys.modules[SlamBackend.__module__]
-            with mock.patch.object(backend_module.accel, "get_accel_lib", return_value=object()), mock.patch.object(
-                backend_module, "refine_poses_oriented_planar_ba", return_value=result
-            ):
+            global_solver.return_value = result
+            with mock.patch.object(backend_module.accel, "get_accel_lib", return_value=object()):
                 backend.refine_planar_ba()
             self.assertEqual((len(backend.map.keyframes), backend.loop_count), (1, 1))
             self.assertTrue(node.publish_global_map())

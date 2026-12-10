@@ -76,6 +76,13 @@ class _StrictVerifierFakeSim:
 
 
 class _StrictVerifierFakeDaemon:
+    def read_observation(self):
+        return self.sim.get_sensor_observations()
+
+    def sensor_poses(self):
+        from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+        return capture_sensor_poses(self.sim)
+
     def __init__(self, out_dir: Path, depth_val: float) -> None:
         self.sim = _StrictVerifierFakeSim(depth_val)
         self.output_dir = out_dir
@@ -170,6 +177,14 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertTrue(verifier(ToolCall("stop", "finish_task", {})).allowed)
 
     def test_first_valid_stop_freezes_batched_motion_and_serialized_distances(self):
+        self.check_first_stop("finish_task")
+
+    def test_registered_completion_plugin_uses_official_stop_pipeline(self):
+        self.check_first_stop("arrived")
+
+    def check_first_stop(self, tool_name):
+        from embodied_navigation.agent.contracts import RegisteredTool
+        from embodied_navigation.agent.runtime import ToolSpec
         from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
         from embodied_navigation.agent.runtime import AssistantTurn
         from embodied_navigation.agent.tools import evaluate_subtask_parity
@@ -177,7 +192,14 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             HabitatObjectGT, HabitatSubtaskSpec,
         )
 
-        stop = ToolCall("stop", "finish_task", {"target_label": "chair"})
+        plugins = ()
+        if tool_name != "finish_task":
+            plugins = (RegisteredTool(
+                ToolSpec(tool_name, "结束当前导航子任务", {"type": "object"}),
+                mock.Mock(side_effect=AssertionError("completion must use the stop gate")),
+                frozenset({"finish"}),
+            ),)
+        stop = ToolCall("stop", tool_name, {"target_label": "chair"})
         move = ToolCall("next", "maneuver", {"motion": "forward", "steps": 1})
         policy = mock.Mock()
         policy.config.to_safe_dict.return_value = {}
@@ -201,15 +223,15 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
         goal = HabitatObjectGT("obj", "chair", (0, 0, 0), (0, 0, 0), ((0, 0, 0),))
         tasks = [HabitatSubtaskSpec(str(i), "chair", "Find chair.") for i in range(2)]
         with tempfile.TemporaryDirectory() as td:
+            geodesic = mock.Mock(return_value=0.2499996)
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim, geodesic_distance=geodesic, tool_plugins=plugins,
                 scene_dataset_config="dataset", scene_id="00800", output_dir=td,
                 chat_client=policy, enable_vlm_region_summary=False, stop_advances_subtask=True,
             )
             with mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(
                 from_rotation_vector=lambda v: quat,
-            )}), mock.patch.object(runner, "_create_sim", return_value=sim), mock.patch.object(
-                runner, "_geodesic_dist", return_value=0.2499996,
-            ) as geodesic:
+            )}):
                 report = runner.run_sequential_episode(
                     tasks, start_hab=(0, 0, 0), private_gt_override={"chair": [goal]},
                 )
@@ -779,8 +801,8 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
 
     def test_regression_fixes_appledouble_goat_goals_3dmask_and_subtask_mismatch(self) -> None:
         from embodied_navigation.agent.adapters.habitat_official_episodes import (
-            _enrich_episode_record,
-            _episode_artifact_path,
+            enrich_episode_record,
+            episode_artifact_path,
         )
 
         # 1) 3D (H, W, 1) mask in measure_detection_foreground_depth_m must not raise ValueError
@@ -894,7 +916,7 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             self.assertEqual(priv["ep_0_g03"], [])
 
             # 4) Incomplete/mismatched subtask return marks crashed instead of ok
-            bad_rec = _enrich_episode_record(
+            bad_rec = enrich_episode_record(
                 ep0,
                 {"subtasks": [{"subtask_id": "ep_0_g01", "official_parity": {"vp_geo_1_0m": {"sr": 1.0}}}]},
                 resolved_scene="scene.glb",
@@ -907,8 +929,8 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
             ep_slash = mock.Mock(scene_code="00877", scene_id="s", episode_id="a/b")
             ep_under = mock.Mock(scene_code="00877", scene_id="s", episode_id="a_b")
             self.assertNotEqual(
-                _episode_artifact_path(root, ep_slash),
-                _episode_artifact_path(root, ep_under),
+                episode_artifact_path(root, ep_slash),
+                episode_artifact_path(root, ep_under),
             )
 
     def test_image_byte_compaction_http_413_recovery_jpeg_encode_goat_image_goals_and_transport_denom(

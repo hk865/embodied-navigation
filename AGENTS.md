@@ -4,6 +4,12 @@
 
 **开发计划入口**：当前阶段目标、里程碑与分支归属见 [docs/plan/ROADMAP.md](docs/plan/ROADMAP.md)；活体待办、角色分工与验收标准见 [docs/plan/TASKS.md](docs/plan/TASKS.md)；外部顶会论文标杆（`SuperNav` / `SuperMap` / `CGFM-Nav` / `GLIM` 等）与我方 L1–L7 最新实测对照见 [docs/plan/BASELINES.md](docs/plan/BASELINES.md)。新会话先读这三份再动手。
 
+## 主题分支工程门槛（2026-12-11）
+
+在 `refactor/orthogonal-core-and-perf` 上，`95d3f6a`、`d806538` 和 `74884cc` 依次对应在线热路径与统计修正、停门策略和时空记忆日志。Wave 3 工作树将跨平台接口放在 `agent/contracts/`，SLAM 因子与调度放在 `localization_mapping/backend/`，公共位姿、相机与插值放在 `common/geometry/`。平台工具经声明的能力驱动验证和停靠。新增世界或基准适配器须经过世界传输、评分器及原有停门和记忆合规测试。
+
+该主题分支以 `test_architecture_guards` 检查生产与脚本模块零导入环、Python 文件不超过 105,000 字节、后端编排壳少于 600 行。Python CLI 均受既有 290 行默认上限约束，长脚本名单只含两份既有 Shell 启动器。Wave 3 的测试环境、计数和计时见[测试说明](tests/README.md#主题分支自验)。协调器独立审计与真实 Habitat/EGL 冒烟仍为下一阶段门槛。
+
 ## 1. 项目现状与推进顺序（2026-12-10）
 
 - **唯一固定集成基线是 `main`，产品主线是 D 路径**：DynaNav / Isaac Sim。`main` 低频更新，只接收独立验证并审阅通过的成果；当前 `main @ 03189e4` 已完成 Phase 1–5 统一全模块底座合龙（基于原 `feat/unified-main-base`，含干净底座 `refactor/06-clean-base @ f061a7e`、真值闭环 `exp/pct-scan-stairs-truth @ bb2eef2`、`fix/livo-yaw-and-imu-patch @ 5049ec7`、V4 Planar BA + C++ 加速与启动器接线、多算法 SLAM 基准、动态 SLAM、本体联合 EKF、顶层 `agent/` + Habitat + B3/B4 记忆、离线 3D 重建、4D 场景图与事件仲裁，以及全套教程/架构/ADR 文档）。日常研发在主题分支推进，不维护第二条“准主线”。默认入口是 `scripts/run_dynanav_native_exploration.sh`（已切 V4 Planar BA 默认接线、PGID 隔离与 `MapStore` 原子 flock），仿真侧代码在 `src/embodied_navigation/simulation/dynanav/`。

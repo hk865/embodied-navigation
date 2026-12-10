@@ -14,7 +14,7 @@ from embodied_navigation.agent.adapters.habitat_official_episodes import (
     OfficialEpisodeSpec,
     OfficialGoalObject,
     OfficialSubtaskGoal,
-    _enrich_episode_record,
+    enrich_episode_record,
     summarize_official_benchmark_records,
 )
 from embodied_navigation.agent.runtime.context import PrefixStableContextManager
@@ -447,7 +447,7 @@ class TestHabitatScorerAndOfficialMetricsLedger(unittest.TestCase):
             ],
         }
 
-        ep_rec = _enrich_episode_record(
+        ep_rec = enrich_episode_record(
             ep,
             rep,
             resolved_scene="00877.glb",
@@ -520,7 +520,7 @@ class TestHabitatScorerAndOfficialMetricsLedger(unittest.TestCase):
         self.assertEqual(off_col["osr_exact_completed_ok"], headline["osr_exact_completed_ok"])
         self.assertEqual(off_col["osr_exact_including_crashed"], headline["osr_exact_including_crashed"])
 
-        # 验证经 _enrich_episode_record 补零落盘后，缺失字段仍正确标记为 missing 不污染覆盖度
+        # 验证经 enrich_episode_record 补零落盘后，缺失字段仍正确标记为 missing 不污染覆盖度
         self.assertEqual(
             ep_rec["runtime_metrics"]["raw_field_presence"]["client_physical_requests"],
             "missing",

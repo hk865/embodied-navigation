@@ -1024,7 +1024,7 @@ class StopGateTests(StopGateTestBase):
     def test_r4_p0_2_compound_category_inherits_base_confusors_and_strict_disambig_det_id(self):
         """R4 P0-2：复合目标继承基类混淆表与最低分，且消歧凭据缺 det_id 不得豁免、真实签发入口可恢复。"""
         from embodied_navigation.agent.adapters.habitat_runner.runner import (
-            _evaluate_subtask_verification_tool,
+            evaluate_subtask_verification_tool,
         )
 
         # 1) dining table vs nightstand：显式 ID 与类别级 STOP 均必须拦截且正式回调为 0。
@@ -1142,7 +1142,7 @@ class StopGateTests(StopGateTestBase):
                 abstain=False,
             )
         ]
-        issued = _evaluate_subtask_verification_tool(
+        issued = evaluate_subtask_verification_tool(
             tool_name='inspect_vision',
             tool_res=SimpleNamespace(
                 is_error=False,

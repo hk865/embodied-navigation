@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from embodied_navigation.agent.contracts.tools import ToolPlugin, ToolRegistry
 from embodied_navigation.agent.runtime.context import PrefixStableContextManager
 from embodied_navigation.agent.runtime.hooks import (
     AfterToolHook,
@@ -93,16 +94,23 @@ class EmbodiedAgentRuntime:
         self.after_tool_batch_hook = after_tool_batch_hook
         self.abort_tool_batch_hook = abort_tool_batch_hook
         self.finish_tool_name = str(finish_tool_name)
-        self._specs: dict[str, ToolSpec] = {}
-        self._handlers: dict[str, ToolHandler] = {}
+        self.tools = ToolRegistry()
 
     def register_tool(self, spec: ToolSpec, handler: ToolHandler) -> None:
         """注册一个可供 Agent 调用的工具及其 JSON schema 与处理函数。"""
-        self._specs[spec.name] = spec
-        self._handlers[spec.name] = handler
+        self.tools.register_pair(spec, handler)
+
+    def register_plugin(self, plugin: ToolPlugin) -> None:
+        self.tools.register(plugin)
+
+    def _is_finish_call(self, call: ToolCall) -> bool:
+        if call.name == self.finish_tool_name:
+            return True
+        plugin = self.tools.get(call.name)
+        return self.finish_tool_name == "finish_task" and plugin is not None and "finish" in plugin.capabilities
 
     def _tool_specs_list(self) -> list[ToolSpec]:
-        return list(self._specs.values())
+        return [plugin.spec for plugin in self.tools]
 
     def _discover_daemon_batch_hooks(
         self,
@@ -116,7 +124,7 @@ class EmbodiedAgentRuntime:
         """严格按“注册工具完整钩子 > 注册工具部分钩子 > 世界回调完整钩子 > 世界回调部分钩子 > 显式钩子绑定对象”定位真实 daemon。"""
         tool_owners: list[Any] = [
             getattr(handler, "_rank_snapshot_daemon", None)
-            for handler in self._handlers.values()
+            for _, handler in self.tools.pairs()
         ]
         world_owners: list[Any] = [
             getattr(self.world_milestone_fn, "__self__", None),
@@ -282,7 +290,7 @@ class EmbodiedAgentRuntime:
             )
             return self._bind_after_hook(call, res), None
 
-        if call.name == self.finish_tool_name and self.before_finish_hook is not None:
+        if self._is_finish_call(call) and self.before_finish_hook is not None:
             ver = self.before_finish_hook(call)
             if not ver.allowed:
                 rej_payload = {"allowed": False, "reason": ver.reason, **ver.metadata}
@@ -304,7 +312,7 @@ class EmbodiedAgentRuntime:
             )
             return self._bind_after_hook(call, res), ver
 
-        handler = self._handlers.get(call.name)
+        handler = self.tools.get(call.name)
         if handler is None:
             res = ToolResult(
                 call_id=call.call_id,
@@ -312,7 +320,7 @@ class EmbodiedAgentRuntime:
                 payload={
                     "error": "unknown_tool",
                     "tool": call.name,
-                    "available_tools": list(self._specs.keys()),
+                    "available_tools": list(self.tools.names()),
                 },
                 is_error=True,
             )
@@ -601,7 +609,7 @@ class EmbodiedAgentRuntime:
                 self.context.append_nudge(
                     turn,
                     "Please act by calling one of the registered tools "
-                    f"({', '.join(self._specs.keys())}). Do not output plain prose without a tool call.",
+                    f"({', '.join(self.tools.names())}). Do not output plain prose without a tool call.",
                 )
                 continue
             consecutive_non_tool = 0
@@ -630,7 +638,7 @@ class EmbodiedAgentRuntime:
                     tr, fchk = self._run_tool(tc)
                     tool_latency_ms_total += max(0.0, (time.perf_counter() - t_tool0) * 1000.0)
                     results.append(tr)
-                    if tc.name == self.finish_tool_name and fchk is not None:
+                    if fchk is not None:
                         finish_verdict = fchk
                         if fchk.allowed:
                             stop_batch_reason = "task_finished"

@@ -23,10 +23,12 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import numpy as np
+from ...common.runtime_io import load_json
 from scipy.spatial.transform import Rotation, Slerp
 
 from .backend import SlamBackend
-from .keyframes import Keyframe, _read_ascii_pcd
+from .trajectory_metrics import fit_umeyama, position_errors, relative_pose_errors
+from .keyframes import Keyframe, read_ascii_pcd
 from .map_store import MapStore
 from .pose_graph import invert, project_so3
 from .visual import VisualObservation
@@ -116,7 +118,7 @@ def _load_visual_npz(path: Path) -> VisualObservation | None:
 
 def load_imu_in_base_from_preflight(path: Path) -> np.ndarray:
     """Read ``imu_translation_in_base`` (3,) from a run's ``observer/preflight.json``."""
-    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    doc = load_json(path)
     selected = doc.get("camera_calibration", {}).get("selected_fields", {})
     vec = selected.get("imu_translation_in_base")
     if vec is None:
@@ -167,14 +169,14 @@ def load_map_keyframes(map_dir: Path, *, visual_dir: Path | None = None) -> list
 def load_input_json_keyframes(input_json: Path, *, visual_dir: Path | None = None) -> list[Keyframe]:
     """Load keyframes from an offline comparison ``input.json`` manifest."""
     path = Path(input_json)
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = load_json(path)
     frames = document["frames"] if isinstance(document, dict) else document
     keyframes: list[Keyframe] = []
     for row in frames:
         pts_path = Path(row["points"])
         if not pts_path.is_absolute():
             pts_path = path.parent / pts_path
-        points = _read_ascii_pcd(pts_path)
+        points = read_ascii_pcd(pts_path)
         visual = None
         if row.get("visual_file"):
             vpath = Path(row["visual_file"])
@@ -445,20 +447,8 @@ def compute_initial_se3_alignment(
 
 
 def compute_umeyama_se3_alignment(est_poses: np.ndarray, truth_poses: np.ndarray) -> np.ndarray:
-    """Rigid SE(3) Umeyama alignment (scale=1) minimizing position sum of squared errors."""
-    P = est_poses[:, :3, 3]
-    Q = truth_poses[:, :3, 3]
-    mu_p = P.mean(axis=0)
-    mu_q = Q.mean(axis=0)
-    Pc = P - mu_p
-    Qc = Q - mu_q
-    cov = Qc.T @ Pc / len(P)
-    U, _, Vt = np.linalg.svd(cov)
-    S = np.eye(3, dtype=np.float64)
-    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
-        S[2, 2] = -1.0
-    R = U @ S @ Vt
-    t = mu_q - R @ mu_p
+    """使用全程位置点求无尺度的刚体对齐，支持单帧回放。"""
+    _, R, t = fit_umeyama(est_poses[:, :3, 3], truth_poses[:, :3, 3], with_scale=False, min_pairs=1)
     A = np.eye(4, dtype=np.float64)
     A[:3, :3] = R
     A[:3, 3] = t
@@ -529,21 +519,10 @@ def _relative_errors(
             "roe_max_deg": None,
         }
 
-    Ra_e, ta_e = est_poses[idx_a, :3, :3], est_poses[idx_a, :3, 3]
-    Rb_e, tb_e = est_poses[idx_b, :3, :3], est_poses[idx_b, :3, 3]
-    Ra_t, ta_t = truth_poses[idx_a, :3, :3], truth_poses[idx_a, :3, 3]
-    Rb_t, tb_t = truth_poses[idx_b, :3, :3], truth_poses[idx_b, :3, 3]
-
-    # Relative poses: inv(Ta) @ Tb
-    dR_e = np.einsum("nji,njk->nik", Ra_e, Rb_e)
-    dt_e = np.einsum("nji,nj->ni", Ra_e, tb_e - ta_e)
-    dR_t = np.einsum("nji,njk->nik", Ra_t, Rb_t)
-    dt_t = np.einsum("nji,nj->ni", Ra_t, tb_t - ta_t)
-
-    # Error transform: inv(dT_t) @ dT_e
-    err_R = np.einsum("nji,njk->nik", dR_t, dR_e)
-    err_t = np.einsum("nji,nj->ni", dR_t, dt_e - dt_t)
-
+    err_R, err_t = relative_pose_errors(
+        est_poses[:, :3, :3], est_poses[:, :3, 3],
+        truth_poses[:, :3, :3], truth_poses[:, :3, 3], idx_a, idx_b,
+    )
     rte = np.linalg.norm(err_t, axis=1)
     roe = np.degrees(Rotation.from_matrix(err_R).magnitude())
     return {
@@ -580,11 +559,8 @@ def compute_trajectory_metrics(
     time_windows_s: Iterable[float] = (1.0, 5.0, 10.0, 100.0),
 ) -> tuple[dict, dict[str, np.ndarray]]:
     """Compute Layer 1 ATE/AOE/RTE/ROE metrics and per-frame error series."""
-    diff = aligned_poses[:, :3, 3] - truth_poses[:, :3, 3]
-    err_3d = np.linalg.norm(diff, axis=1)
-    err_xy = np.linalg.norm(diff[:, :2], axis=1)
-    err_z = np.abs(diff[:, 2])
-    signed_z = diff[:, 2]
+    err_3d, err_xy, signed_z = position_errors(aligned_poses[:, :3, 3], truth_poses[:, :3, 3])
+    err_z = np.abs(signed_z)
 
     rot_errs = _rotation_errors_deg(aligned_poses[:, :3, :3], truth_poses[:, :3, :3])
 

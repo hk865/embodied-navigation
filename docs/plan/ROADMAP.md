@@ -6,6 +6,17 @@
 
 > 基线口径：七大主线模块已于 `main @ 03189e4` 完成合龙集成；`feat/soft-confirmation-stop-gate` 在其之上推进了 Habitat/Agent 工具契约、二次确认软停门禁与源码/单测模块拆分。**必须严格区分“CPU / 单测 / 3–5 栋开发集 EGL 局部验证”与“未见场景全量扩样 / 去特权控制闭环 / Isaac Sim 在线物理闭环”**：任何开发集高分或单测通过均不等于已完成全榜或实机验收。
 
+## 主题分支里程碑（2026-12-11）
+
+| 阶段 | 工作树或提交 | 交付能力 |
+| --- | --- | --- |
+| Wave 0 | `95d3f6a` | 复用在线混合地图索引，修复 token 与地图发布统计 |
+| Wave 1 | `d806538` | 声明、同一实例证据与停靠策略，限定软确认预算 |
+| Wave 2 | `74884cc` | 时空记忆日志、按时间和位姿修订查询的视图，迁移旧记忆消费者 |
+| Wave 3 | `refactor/orthogonal-core-and-perf`，基于 `74884cc` 的未提交工作树 | 跨平台端口与工具能力、共用基准执行器、逐臂视觉缓存、可组合 SLAM 后端、公共几何及薄 CLI |
+
+下一次真实 Habitat/EGL 冒烟应固定模型、清单、起点和臂配置，在同场景比较缓存开关，逐集核对评分、收据顺序与视觉输出，并记录吞吐、显存、外部调用数和失败。当前证据来自 CPU 测试与假宿主。该分支相对 `main` 的共同祖先为 `03189e4`。[分支台账](TASKS.md) · [工程自验](../../tests/README.md#主题分支自验)
+
 ## 1. 唯一固定基线与架构边界
 
 项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav + Unitree Go2 + RoboGauge MoE-CTS**（并包含 Habitat-Sim HM3D 认知与记忆评测支线），唯一官方集成/发布基线是 `main`。A 路径（Gazebo、`start.py → launch/main.py`、`control/`、私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到原 `archive/pre-review-20261109 @ 7ef3cf6`），不再恢复。旧版动态行人源码仍以 `ref/dynanav-dynamic-pedestrian @ f62c83c` 追证，当前动态 SLAM 与 4D 场景图已通过全新实现集成至本统一底座。

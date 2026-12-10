@@ -144,13 +144,13 @@ from ._common import (
     STAND_PROOF_CONSISTENCY_M,
     UNKNOWN,
     UNKNOWN_ESTIMATE_DEFINITION,
-    _as_point_array,
-    _check_source,
-    _finite_float,
-    _frame_name,
-    _free_mode,
-    _optional_finite_float,
-    _round,
+    as_point_array as _as_point_array,
+    check_source as _check_source,
+    finite_float as _finite_float,
+    frame_name as _frame_name,
+    free_mode_name as _free_mode,
+    optional_finite_float as _optional_finite_float,
+    rounded as _round,
     validate_map_cloud_source,
 )
 from .accumulator import OccupancyAccumulator
@@ -167,16 +167,17 @@ from .poses import (
     Extrinsic,
     PairingResult,
     PosePairer,
-    _as_extrinsic,
-    _as_transform,
-    _interpolate_pose,
-    _validate_rotation,
+    as_extrinsic as _as_extrinsic,
+    as_transform as _as_transform,
+    interpolate_pose as _interpolate_pose,
+    validate_rotation as _validate_rotation,
     quaternion_xyzw_from_matrix,
     quaternion_xyzw_from_yaw,
     slerp_quaternion_xyzw,
     transform_from_position_quaternion,
 )
-from .snapshot import _OccupancySnapshotMixin, build_map_snapshot
+from .snapshot import build_map_snapshot
+from .snapshot_view import OccupancySnapshotView as _OccupancySnapshotMixin
 
 __all__ = [
     "DEFAULT_BAND_WIDTH_M",

@@ -8,6 +8,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from embodied_navigation.agent.contracts.tools import capabilities_for
 from embodied_navigation.agent.tools.embodied_tools.navigation import resolve_target_reference
 from embodied_navigation.agent.tools.stop_pipeline.types import StopClaim, optional_score
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
@@ -16,11 +17,6 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     is_confusable_label,
     label_morphology_match,
     normalize_label_tokens,
-)
-
-
-_MOTION_VERIFICATION_TOOLS: frozenset[str] = frozenset(
-    {"navigate_to", "goto_pixel", "maneuver", "traverse_stairs", "scan_surroundings"}
 )
 
 
@@ -280,7 +276,7 @@ def _det_has_competing_candidate_score(det: Any, target_category: str) -> bool:
     return False
 
 
-def _has_competing_confusor_detection(
+def has_competing_confusor_detection(
     detections: Sequence[Any],
     target_category: str,
     best_target_score: float,
@@ -309,7 +305,7 @@ def _has_competing_confusor_detection(
     return False
 
 
-def _matching_target_detections(
+def matching_target_detections(
     detections: Sequence[Any],
     target_category: str,
     *,
@@ -379,7 +375,7 @@ def _safe_xyz_tuple(raw: Any) -> tuple[float, float, float] | None:
     return (arr[0], arr[1], arr[2])
 
 
-def _is_object_belief_active_for_target(
+def is_object_belief_active_for_target(
     daemon: Any,
     object_id: str | None,
     target_category: str,
@@ -508,12 +504,12 @@ def _resolve_unique_object_by_world_xyz(
     if len(hits) >= 2 and (hits[1][0] - hits[0][0]) <= _OWNERSHIP_AMBIGUITY_MARGIN_M:
         return None
     best_oid = hits[0][1]
-    if not _is_object_belief_active_for_target(daemon, best_oid, target_category):
+    if not is_object_belief_active_for_target(daemon, best_oid, target_category):
         return None
     return best_oid
 
 
-def _resolve_unique_detection_object_id(
+def resolve_unique_detection_object_id(
     daemon: Any,
     target_category: str,
     *,
@@ -546,7 +542,7 @@ def _resolve_unique_detection_object_id(
         )
         cand_explicit = str(raw_det_oid or "").strip()
     if cand_explicit:
-        if not _is_object_belief_active_for_target(daemon, cand_explicit, target_category):
+        if not is_object_belief_active_for_target(daemon, cand_explicit, target_category):
             return None
         if oid_from_arg is not None and cand_explicit != oid_from_arg:
             return None
@@ -578,7 +574,7 @@ def _resolve_unique_detection_object_id(
                         matched_inst_ids.add(inst_id)
             if len(matched_inst_ids) == 1:
                 only_oid = next(iter(matched_inst_ids))
-                if not _is_object_belief_active_for_target(daemon, only_oid, target_category):
+                if not is_object_belief_active_for_target(daemon, only_oid, target_category):
                     return None
                 # 即使存在入库边，若同时给定了像素 3D 坐标且属于另一实例，绝不提前放行错实例
                 if oid_from_arg is not None and only_oid != oid_from_arg:
@@ -625,7 +621,7 @@ def _cosine_sim(vec_a: Sequence[float] | None, vec_b: Sequence[float] | None) ->
     return float(np.dot(a, b) / (na * nb))
 
 
-def _load_rgb_array(img_path: Path | str | None) -> np.ndarray | None:
+def load_rgb_array(img_path: Path | str | None) -> np.ndarray | None:
     """安全加载 RGB 图像为 HxWx3 uint8 数组，文件缺失或解码失败返回 None。"""
     if img_path is None:
         return None
@@ -644,7 +640,7 @@ def _load_rgb_array(img_path: Path | str | None) -> np.ndarray | None:
     return None
 
 
-def _resolve_localized_reference_crop(
+def resolve_localized_reference_crop(
     ref_rgb: np.ndarray,
     *,
     reference_image_mask: Any = None,
@@ -727,7 +723,7 @@ def _extract_reference_foreground_pixels(
     target_category: str = "",
 ) -> np.ndarray | None:
     """提取参考图中唯一精确定位的目标前景像素；归属不明或背景主导时返回 None 暂缓签发。"""
-    loc = _resolve_localized_reference_crop(
+    loc = resolve_localized_reference_crop(
         ref_rgb,
         reference_image_mask=reference_image_mask,
         daemon=daemon,
@@ -736,7 +732,7 @@ def _extract_reference_foreground_pixels(
     return loc[0] if loc is not None else None
 
 
-def _save_localized_reference_crop(
+def save_localized_reference_crop(
     ref_rgb: np.ndarray,
     fg_mask: np.ndarray,
     ref_path: Path | str,
@@ -773,8 +769,8 @@ def _masked_rgb_matches_reference(
     """基于参考图目标前景与当前帧目标掩码前景的颜色色度与亮度对比，判定参考图实例匹配（无法分离前景返回 None）。"""
     if mask is None or ref_path is None or cur_rgb_path is None:
         return None
-    ref_rgb = _load_rgb_array(ref_path)
-    cur_rgb = _load_rgb_array(cur_rgb_path)
+    ref_rgb = load_rgb_array(ref_path)
+    cur_rgb = load_rgb_array(cur_rgb_path)
     if ref_rgb is None or cur_rgb is None:
         return None
     mask_arr = np.asarray(mask, dtype=bool)
@@ -825,7 +821,7 @@ def _masked_rgb_matches_color(
     """按掩码前景像素均值校验基础颜色词（如 red/blue/green/black/white），无法判定返回 None。"""
     if mask is None or cur_rgb_path is None:
         return None
-    cur_rgb = _load_rgb_array(cur_rgb_path)
+    cur_rgb = load_rgb_array(cur_rgb_path)
     if cur_rgb is None:
         return None
     mask_arr = np.asarray(mask, dtype=bool)
@@ -968,9 +964,9 @@ def _verify_instance_modality_match(
 
     if modality_norm == "image":
         # 图像正证据必须来自唯一精确定位的参考目标（显式掩码/唯一分割裁切）或显式实例匹配回执，严禁拿整图或多实例歧义图放行
-        ref_rgb_loaded = _load_rgb_array(reference_image_path) if reference_image_path is not None else None
+        ref_rgb_loaded = load_rgb_array(reference_image_path) if reference_image_path is not None else None
         ref_loc = (
-            _resolve_localized_reference_crop(
+            resolve_localized_reference_crop(
                 ref_rgb_loaded,
                 reference_image_mask=reference_image_mask,
                 daemon=daemon,
@@ -992,7 +988,7 @@ def _verify_instance_modality_match(
                 and getattr(daemon, "vision_client", None) is not None
                 and callable(getattr(daemon.vision_client, "embed_image", None))
             ):
-                crop_p = _save_localized_reference_crop(ref_rgb_loaded, ref_loc[1], reference_image_path)
+                crop_p = save_localized_reference_crop(ref_rgb_loaded, ref_loc[1], reference_image_path)
                 if crop_p is not None:
                     try:
                         ref_emb = daemon.vision_client.embed_image(crop_p)
@@ -1269,7 +1265,7 @@ def _is_executed_disambiguation_receipt(
     return is_disambig
 
 
-def _evaluate_inspect_vision_receipt(
+def evaluate_inspect_vision_receipt(
     *,
     daemon: Any,
     tool_res: Any,
@@ -1380,7 +1376,7 @@ def _evaluate_inspect_vision_receipt(
     candidates.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
 
     for _pref, eff_sc, matched_item, det_obj, det_id, det_disambig_eligible in candidates:
-        verified_oid = _resolve_unique_detection_object_id(
+        verified_oid = resolve_unique_detection_object_id(
             daemon,
             target_category,
             kf_id=cur_kf_id,
@@ -1400,7 +1396,7 @@ def _evaluate_inspect_vision_receipt(
             continue
         eff_min_cand = low_disambig_min if item_disambig_ok else float(min_det_score)
         # 每次签发前都检查本回执是否存在针对拟签对象的明确反证（无论旧凭据是否已空），保证重复投递幂等拦截
-        if _detect_explicit_visual_contradiction_for_object(
+        if detect_explicit_visual_contradiction_for_object(
             tool_name="inspect_vision",
             tool_res=tool_res,
             daemon=daemon,
@@ -1452,7 +1448,7 @@ def _evaluate_inspect_vision_receipt(
     return None
 
 
-def _publish_disambiguation_credential(
+def publish_disambiguation_credential(
     *,
     daemon: Any,
     tool_res: Any,
@@ -1468,8 +1464,8 @@ def _publish_disambiguation_credential(
     target_description_embedding: Sequence[float] | None = None,
     excluded_object_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, str] | None:
-    """兼容包装入口：委托单次统一评估器 _evaluate_inspect_vision_receipt 仅在肯定消歧时返回 (oid, det_id)。"""
-    res = _evaluate_inspect_vision_receipt(
+    """兼容包装入口：委托单次统一评估器 evaluate_inspect_vision_receipt 仅在肯定消歧时返回 (oid, det_id)。"""
+    res = evaluate_inspect_vision_receipt(
         daemon=daemon,
         tool_res=tool_res,
         target_category=target_category,
@@ -1489,9 +1485,10 @@ def _publish_disambiguation_credential(
     return None
 
 
-def _detect_explicit_visual_contradiction_for_object(
+def detect_explicit_visual_contradiction_for_object(
     *,
     tool_name: str,
+    capabilities: frozenset[str] | None = None,
     tool_res: Any,
     daemon: Any,
     target_category: str,
@@ -1507,6 +1504,8 @@ def _detect_explicit_visual_contradiction_for_object(
     min_det_score: float = 0.25,
 ) -> bool:
     """区分普通未命中与针对已签发对象 A 的同帧明确视觉反证（强竞争分/abstain/重叠混淆/模态失配），命中则立即撤销旧凭据。"""
+    if capabilities is None:
+        capabilities = capabilities_for(tool_name)
     if not bound_object_id or daemon is None or bool(getattr(tool_res, "is_error", False)):
         return False
     payload = getattr(tool_res, "payload", None)
@@ -1546,7 +1545,7 @@ def _detect_explicit_visual_contradiction_for_object(
                 )
         return False
 
-    if tool_name == "inspect_vision":
+    if "inspect" in capabilities:
         payload_dets = payload.get("detections")
         if not isinstance(payload_dets, Sequence):
             return False
@@ -1590,7 +1589,7 @@ def _detect_explicit_visual_contradiction_for_object(
                 return True
         return False
 
-    if tool_name == "query_pixel_3d":
+    if "pixel" in capabilities:
         resolved_px = payload.get("resolved_pixel_xy") or payload.get("pixel_xy")
         if not isinstance(resolved_px, (list, tuple)) or len(resolved_px) < 2:
             return False
@@ -1627,7 +1626,7 @@ def _detect_explicit_visual_contradiction_for_object(
                 return True
         return False
 
-    if tool_name == "observe_landmark":
+    if "landmark" in capabilities:
         obs_oid = str(payload.get("object_id") or "").strip()
         obs_det_id = str(payload.get("det_id") or payload.get("detection_id") or "").strip()
         obs_lbl = str(payload.get("label") or "").strip()
@@ -1673,9 +1672,10 @@ def _detect_explicit_visual_contradiction_for_object(
     return False
 
 
-def _evaluate_subtask_verification_tool(
+def evaluate_subtask_verification_tool(
     *,
     tool_name: str,
+    capabilities: frozenset[str] | None = None,
     tool_res: Any,
     target_category: str,
     prev_prims: int,
@@ -1696,6 +1696,8 @@ def _evaluate_subtask_verification_tool(
     excluded_object_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """判定工具回执是否满足当前子任务独立核验凭据签发条件；严格绑定有限三维点、全前景遮挡仲裁与真实模态。"""
+    if capabilities is None:
+        capabilities = capabilities_for(tool_name)
     del vision_enabled
     if bool(getattr(tool_res, "is_error", False)):
         return None
@@ -1712,13 +1714,13 @@ def _evaluate_subtask_verification_tool(
     if not cur_kf_id or str(cur_kf_id) not in subtask_observed_kf_ids:
         return None
 
-    target_dets = _matching_target_detections(
+    target_dets = matching_target_detections(
         current_detections, target_category, min_score=min_det_score
     )
     is_floor_target = classify_target_morphology(target_category) == "flat_floor"
     modality_norm = str(goal_modality or "object").strip().lower()
 
-    if tool_name == "query_pixel_3d":
+    if "pixel" in capabilities:
         if payload.get("valid") is not True:
             return None
         if payload.get("within_observed_map") is False:
@@ -1801,7 +1803,7 @@ def _evaluate_subtask_verification_tool(
             cand_det_id = str(getattr(cand_det, "det_id", "") or "").strip()
             if not cand_det_id:
                 continue
-            cand_oid = _resolve_unique_detection_object_id(
+            cand_oid = resolve_unique_detection_object_id(
                 daemon,
                 target_category,
                 kf_id=cur_kf_id,
@@ -1839,7 +1841,7 @@ def _evaluate_subtask_verification_tool(
                     d_other_px <= 0.05 and d_other_px <= d_target_px + 0.05
                 ):
                     return None
-        if _detect_explicit_visual_contradiction_for_object(
+        if detect_explicit_visual_contradiction_for_object(
             tool_name=tool_name,
             tool_res=tool_res,
             daemon=daemon,
@@ -1880,8 +1882,8 @@ def _evaluate_subtask_verification_tool(
             "modality_matched": True,
         }
 
-    if tool_name == "inspect_vision":
-        return _evaluate_inspect_vision_receipt(
+    if "inspect" in capabilities:
+        return evaluate_inspect_vision_receipt(
             daemon=daemon,
             tool_res=tool_res,
             target_category=target_category,
@@ -1897,7 +1899,7 @@ def _evaluate_subtask_verification_tool(
             excluded_object_ids=excluded_object_ids,
         )
 
-    if tool_name == "observe_landmark":
+    if "landmark" in capabilities:
         if payload.get("grounded") is False:
             return None
         obs_kf = payload.get("keyframe_id")
@@ -1914,7 +1916,7 @@ def _evaluate_subtask_verification_tool(
         if (
             not explicit_oid
             or explicit_oid in excluded_object_ids
-            or not _is_object_belief_active_for_target(daemon, explicit_oid, target_category)
+            or not is_object_belief_active_for_target(daemon, explicit_oid, target_category)
         ):
             return None
         # observe_landmark 必须绑定本帧真实存在且唯一归属 explicit_oid 的检测（绝不接受错配 det_B 或用账本 link_id 冒充 det_id）
@@ -1932,7 +1934,7 @@ def _evaluate_subtask_verification_tool(
                 or _det_has_competing_candidate_score(cand_det, target_category)
             ):
                 return None
-            cand_oid = _resolve_unique_detection_object_id(
+            cand_oid = resolve_unique_detection_object_id(
                 daemon, target_category, kf_id=cur_kf_id, det=cand_det
             )
             if cand_oid != explicit_oid:
@@ -1940,7 +1942,7 @@ def _evaluate_subtask_verification_tool(
             matched_det = cand_det
         else:
             for d in sorted(target_dets, key=lambda x: float(x.score), reverse=True):
-                d_oid = _resolve_unique_detection_object_id(
+                d_oid = resolve_unique_detection_object_id(
                     daemon, target_category, kf_id=cur_kf_id, det=d
                 )
                 d_id = str(getattr(d, "det_id", "") or "").strip()
@@ -1974,14 +1976,14 @@ def _evaluate_subtask_verification_tool(
             "modality_matched": True,
         }
 
-    if tool_name in _MOTION_VERIFICATION_TOOLS:
+    if "motion" in capabilities:
         # 单纯原地转向、无目标正检的纯平移均不可签发凭据；description/image 须经视觉/像素核验
         motion_type = str(payload.get("motion_type") or "").strip().lower()
         traveled_raw = payload.get("traveled_m")
         traveled = float(traveled_raw) if isinstance(traveled_raw, (int, float)) else 0.0
         moved_to_new_frame = bool(
             motion_type != "turn_in_place"
-            and tool_name != "scan_surroundings"
+            and "scan" not in capabilities
             and traveled > 0.0
             and cur_prims > prev_prims
             and cur_kf_id != prev_kf_id
@@ -2002,7 +2004,7 @@ def _evaluate_subtask_verification_tool(
             det_id = str(getattr(cand_det, "det_id", "") or "").strip()
             if not det_id:
                 continue
-            verified_oid = _resolve_unique_detection_object_id(
+            verified_oid = resolve_unique_detection_object_id(
                 daemon,
                 target_category,
                 kf_id=cur_kf_id,

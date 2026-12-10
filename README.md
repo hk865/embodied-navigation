@@ -10,6 +10,12 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav**，唯一固定集成/发布基线是低频更新的 `main`。Gazebo 旧主线（A 路径，`start.py` / `launch/` / `control/` / 私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到 `7ef3cf6`），不要恢复。旧版动态行人参考点为 `ref/dynanav-dynamic-pedestrian @ f62c83c`；当前动态 SLAM 与 4D 场景图能力已通过全新实现集成至本统一底座。
 
+### 主题分支进展（2026-12-11）
+
+`refactor/orthogonal-core-and-perf` 从 `774eb76` 推进了四个阶段。Wave 0（`95d3f6a`）消除了在线混合地图重建并修正用量统计。Wave 1（`d806538`）统一停靠声明、证据与策略。Wave 2（`74884cc`）让检索和停门读取同一时空记忆切片。Wave 3 在该提交之上的工作树中接通传感、执行、空间记忆、回合宿主和工具插件契约。DynaNav 的默认邮箱工具与 Habitat 共享的记忆工具使用同一运行时。[Agent 契约](src/embodied_navigation/agent/contracts/)
+
+官方基准可按臂选择视觉缓存，场景池按子任务动作预算之和优先运行长集。SLAM 后端由点云预处理、回环提议、验证和优化调度组成，因子图可接收相邻关键帧间的本体增量。原有航点、重建与审计命令仍从 `scripts/` 启动。真实 Habitat/EGL 缓存收益与导航成绩待固定场景冒烟验收。[因子图](src/embodied_navigation/localization_mapping/backend/factor_graph.py) · [工作树自验](tests/README.md#主题分支自验)
+
 ### 1.1 统一底座与 2026-12-10 最新演进现状
 
 本地 `refactor/orthogonal-core-and-perf`（2026-12-11）的 Habitat 停门入口沿用 `ObjectNavFinishVerifier`。它通过 [停门管道](src/embodied_navigation/agent/tools/stop_pipeline/) 解析实例、冻结观测并选择策略。启用软确认的风险声明以同一实例和非空令牌兑现，回执分别保留签发与确认时的实测前景距离。同一子任务最多允许 `max_soft_confirm_attempts` 次需重试的声明（默认 5 次），耗尽时退出子任务。顺序基准关闭传感器门后跳过软确认；独立任务的严格成功核验保留既有距离约束。四维净空和因果实例核验可经采集器接入。[停门合规测试](tests/unit/test_pre_stop_gate_conformance.py) 覆盖回调、重试预算和无门实验配置。
@@ -53,7 +59,7 @@ flowchart LR
 
 核心数据流（D 路径）：
 
-1. **仿真层（`simulation/`）**在 Isaac Sim 中渲染 RTX RGB-D、RTX LiDAR 与 IMU；`--truth-pose` 时额外提供仿真真值位姿与 200 Hz 真值去畸变点云；`operator_map.py` 提供只读分层语义栅格。
+1. **仿真层（`simulation/`）**在 Isaac Sim 中渲染 RTX RGB-D、RTX LiDAR 与 IMU；`--truth-pose` 时额外提供仿真真值位姿与 200 Hz 真值去畸变点云；`operator_map/` 提供只读分层语义栅格。
 2. **感知与通信层（`perception/` + `common/`）**完成传感器消息适配、时间同步、去畸变配对、健康门与视觉工具客户端/延迟服务；`common/` 提供几何、LLM 配置、运行时 IO、进程日志与遥测基础设施。
 3. **定位建图层（`localization_mapping/`）**默认用 FAST-LIVO2 前端产出 post-VIO 位姿与实测点云，`backend/` 负责 V1–V4 Planar BA、C++ 加速、回环、原子 `MapStore`、动态半静态逐出与 `static_landmarks.py`；`proprio_observer/` 提供本体联合 EKF；`semantic_mapping/` 承载场景图、`hierarchical_memory/`、`hybrid_store/`、`tree_graph_retrieval/`、`four_d_tracking/` 与离线 `offline_recon_assets/`。
 4. **规划层（`planning/`）**用实测分层支撑做 PCT 全局路线，原生 SCAN 在 3D voxel 占用上生成 B 样条局部轨迹（不含直线兜底），`exploration/` 提供探索候选与深度占用格网。

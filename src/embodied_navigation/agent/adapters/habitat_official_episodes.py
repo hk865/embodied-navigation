@@ -6,29 +6,28 @@ daemon、记忆图或校验工具。"""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, replace
 import fcntl
-import gzip
 import hashlib
 import inspect
 import json
 import math
 import os
 from pathlib import Path
-import random
-import re
 import shutil
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
 from embodied_navigation.agent.adapters.habitat_scene_pool import SharedHabitatSceneHost
+from embodied_navigation.agent.contracts.benchmark import BenchmarkSpec, ExperimentHarness
+from .habitat_benchmark_spec import HabitatBenchmarkSpec
+from .habitat_episode_jobs import OfficialEpisodeJob, PreparedOfficialArm, run_official_scene_groups
 from embodied_navigation.agent.runtime import OpenCodeToolChatClient, StrictIngestParityError
-from embodied_navigation.agent.runtime.llm_transport import _is_same_model_family
+from embodied_navigation.agent.runtime.llm_transport import is_same_model_family
 from embodied_navigation.agent.runtime.types import AssistantTurn, TurnUsage
 from embodied_navigation.agent.tools.observation_views import (
     detect_ingest_parity_violation,
@@ -42,7 +41,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
     DEFAULT_PARITY_COLUMNS,
     DEFAULT_PARITY_PROFILES,
-    _is_transport_error_termination,
+    is_transport_error_termination as _is_transport_error_termination,
     aggregate_dual_gate_metadata,
     build_academic_protocol,
     build_dual_radius_summary,
@@ -62,62 +61,54 @@ from embodied_navigation.planning.exploration.habitat import (
 )
 
 
-# 兼容再导出：保持拆分前 habitat_official_episodes 模块的完整导入面
+from . import habitat_official_episodes_data as _data
+from . import habitat_official_episodes_metrics as _metrics
 from .habitat_official_episodes_data import (
-    OFFICIAL_BENCHMARKS,
-    _DEFAULT_PARITY_PROFILE,
-    _SAFE_TOKEN_RE,
-    _STOP_GATE_MODES,
-    normalize_benchmark_name,
-    normalize_stop_gate_mode,
-    _sanitize_token,
-    _finite_vector,
-    _quat_xyzw_float,
-    OfficialGoalObject,
-    OfficialSubtaskGoal,
-    OfficialEpisodeSpec,
-    _read_json_or_gz,
-    _visible_json_files,
-    _iter_dataset_json_files,
-    _extract_view_points_hab,
-    _normalize_goal_entry,
-    _goal_input_error,
-    _coerce_goal_collection,
-    _lookup_goals_for_category,
-    _build_subtask_instruction,
-    _resolve_episode_id,
-    _parse_single_goal_subtasks,
-    _parse_goat_subtasks,
-    load_official_episodes,
-    resolve_scene_path,
-    _goal_surface_points_mem,
-    official_subtask_to_private_gt,
-    evaluate_official_viewpoints_geodesic,
-    _episode_artifact_path,
-    _episode_sha256,
-    sample_stratified_episodes,
-    export_episodes_manifest,
-    select_episodes_from_manifest,
-    _build_episode_subtask_specs,
+    OFFICIAL_BENCHMARKS, OfficialEpisodeSpec, OfficialGoalObject, OfficialSubtaskGoal,
+    episode_artifact_path, episode_sha256, evaluate_official_viewpoints_geodesic,
+    export_episodes_manifest, goal_input_error, load_official_episodes,
+    normalize_benchmark_name, normalize_stop_gate_mode, official_subtask_to_private_gt,
+    resolve_scene_path, sample_stratified_episodes, select_episodes_from_manifest,
 )
 from .habitat_official_episodes_metrics import (
-    _normalize_goal_type_bucket,
-    _StrictSameModelChatClientProxy,
-    _TRACKED_RUNTIME_COVERAGE_FIELDS,
-    _compute_raw_field_presence,
-    _merge_runtime_metrics_from_episode,
-    _aggregate_runtime_metrics,
-    _extract_parity_rows,
-    _is_transport_error_reason,
-    _format_shared_dual_column,
-    _count_invalid_gt_crashed_receipts,
-    summarize_official_benchmark_records,
-    _enrich_episode_record,
+    StrictSameModelChatClientProxy, enrich_episode_record, summarize_official_benchmark_records,
 )
+
+
+# 拆分前可由旧模块路径显式导入的私有名称，仅在旧调用方按名请求时解析。
+_LEGACY_EXPORTS = {
+    _data: frozenset((
+        '_DEFAULT_PARITY_PROFILE', '_SAFE_TOKEN_RE', '_STOP_GATE_MODES',
+        '_sanitize_token', '_finite_vector', '_quat_xyzw_float',
+        '_read_json_or_gz', '_visible_json_files', '_iter_dataset_json_files',
+        '_extract_view_points_hab', '_normalize_goal_entry', '_goal_input_error',
+        '_coerce_goal_collection', '_lookup_goals_for_category', '_build_subtask_instruction',
+        '_resolve_episode_id', '_parse_single_goal_subtasks', '_parse_goat_subtasks',
+        '_goal_surface_points_mem', '_episode_artifact_path', '_episode_sha256',
+        '_build_episode_subtask_specs',
+    )),
+    _metrics: frozenset((
+        '_normalize_goal_type_bucket', '_StrictSameModelChatClientProxy', '_TRACKED_RUNTIME_COVERAGE_FIELDS',
+        '_compute_raw_field_presence', '_merge_runtime_metrics_from_episode', '_aggregate_runtime_metrics',
+        '_extract_parity_rows', '_is_transport_error_reason', '_format_shared_dual_column',
+        '_count_invalid_gt_crashed_receipts', '_enrich_episode_record',
+    )),
+}
+
+
+def __getattr__(name: str) -> Any:
+    for module, exports in _LEGACY_EXPORTS.items():
+        if name in exports:
+            return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(*_LEGACY_EXPORTS.values()))
 
 
 @contextmanager
-def _arm_directory_lock(out_root: Path):
+def arm_directory_lock(out_root: Path):
     """持有目录级 ``fcntl.flock`` 非阻塞排他锁，阻止同臂或异臂多进程并发写入同一输出目录。"""
     lock_path = out_root / ".arm_run.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -137,7 +128,7 @@ def _arm_directory_lock(out_root: Path):
         os.close(lock_fd)
 
 
-def _expand_goat_object_category_pool(
+def expand_goat_object_category_pool(
     episodes: Sequence[OfficialEpisodeSpec],
     *,
     enabled: bool,
@@ -151,7 +142,7 @@ def _expand_goat_object_category_pool(
         for st in ep.subtasks:
             if st.goal_type == "object" and st.category_goal_pool is not None:
                 pool = st.category_goal_pool
-                st = replace(st, goals=pool, input_error=_goal_input_error(pool), closest_goal_object_id=None)
+                st = replace(st, goals=pool, input_error=goal_input_error(pool), closest_goal_object_id=None)
             elif st.goal_type == "object":
                 st = replace(st, input_error="missing_full_object_category_pool")
             subtasks.append(st)
@@ -223,7 +214,7 @@ def run_official_benchmark(
         eff_max_turns,
         parity_profile,
         out_root,
-    ) = _validate_and_normalize_official_arm_args(
+    ) = validate_official_arm_args(
         episodes=episodes,
         output_dir=output_dir,
         benchmark=benchmark,
@@ -236,7 +227,7 @@ def run_official_benchmark(
         parity_profile=parity_profile,
         episodes_manifest=episodes_manifest,
     )
-    with _arm_directory_lock(out_root):
+    with arm_directory_lock(out_root):
         return _run_official_benchmark_locked(
             episodes=episodes,
             scene_dataset_config=scene_dataset_config,
@@ -289,7 +280,7 @@ def run_official_benchmark(
         )
 
 
-def _validate_and_normalize_official_arm_args(
+def validate_official_arm_args(
     *,
     episodes: Sequence[OfficialEpisodeSpec],
     output_dir: str | Path,
@@ -363,7 +354,7 @@ def _validate_and_normalize_official_arm_args(
                 or row_ep != ep_item.episode_id
                 or (row_scene and row_scene != ep_item.scene_id)
                 or (row_code and row_code != ep_item.scene_code)
-                or row_sha != _episode_sha256(ep_item)
+                or row_sha != episode_sha256(ep_item)
             ):
                 raise ValueError(
                     f"Episode at slot {idx} does not match episodes_manifest fingerprint: "
@@ -371,7 +362,7 @@ def _validate_and_normalize_official_arm_args(
                 )
 
     if goat_object_category_pool and bench == "goat":
-        episodes = _expand_goat_object_category_pool(episodes, enabled=True)
+        episodes = expand_goat_object_category_pool(episodes, enabled=True)
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     return (
@@ -384,31 +375,6 @@ def _validate_and_normalize_official_arm_args(
         parity_profile,
         out_root,
     )
-
-
-@dataclass
-class _PreparedOfficialArm:
-    """已完成目录认领、断点恢复与待跑任务分组的实验臂运行时上下文。"""
-
-    arm_id: str
-    out_root: Path
-    scene_dataset_config: Path
-    resolved_surround_mode: str
-    ing_views: str
-    turn_angle_deg: float
-    gpu_device_id: int
-    summary_lock: threading.Lock
-    records_by_key: dict[tuple[str, str, str, int], dict[str, Any]]
-    grouped_pending: dict[
-        str, list[tuple[tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
-    ]
-    make_sim_factory: Callable[[str], Callable[[], Any]] | None
-    run_episode_on_host: Callable[
-        [SharedHabitatSceneHost, str, tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, Mapping[str, Any]],
-        tuple[tuple[str, str, str, int], dict[str, Any], Path],
-    ] | None
-    record_failure: Callable[..., None] | None
-    flush_summary_locked: Callable[[], dict[str, Any]]
 
 
 def _copy_scratch_traces_and_cleanup(scratch_dir: Path, persist_dir: Path) -> None:
@@ -438,7 +404,7 @@ def _copy_scratch_traces_and_cleanup(scratch_dir: Path, persist_dir: Path) -> No
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def _prepare_official_benchmark_arm_locked(
+def prepare_official_arm_locked(
     *,
     arm_id: str,
     episodes: Sequence[OfficialEpisodeSpec],
@@ -488,12 +454,17 @@ def _prepare_official_benchmark_arm_locked(
     vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
     session_id_prefix: str = "",
+    share_vision_cache: bool = False,
+    benchmark_spec: BenchmarkSpec[OfficialEpisodeSpec, Sequence[HabitatSubtaskSpec]] | None = None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
-) -> _PreparedOfficialArm:
+) -> PreparedOfficialArm:
     """在目录级排他锁保护下完成单臂签名认领、断点恢复与场景待跑分组。"""
     from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
 
+    spec = benchmark_spec if benchmark_spec is not None else HabitatBenchmarkSpec(bench)
+    if isinstance(spec, HabitatBenchmarkSpec) and spec.benchmark != bench:
+        raise ValueError(f"Benchmark spec {spec.benchmark!r} conflicts with arm {bench!r}")
     stop_gate_mode = normalize_stop_gate_mode(stop_gate_mode)
     eff_vision_timeout = float(vision_timeout_s)
     if not math.isfinite(eff_vision_timeout) or eff_vision_timeout <= 0.0:
@@ -507,6 +478,8 @@ def _prepare_official_benchmark_arm_locked(
         "surround_mode": resolved_surround_mode,
         "stop_gate_mode": stop_gate_mode,
     }
+    if spec.receipt_identity != bench:
+        arm_signature["benchmark_spec"] = spec.receipt_identity
     # 先写入临时文件并 fsync 再通过 os.link 原子认领实验臂身份锁，消除空文件竞态读取窗口
     claim_path = out_root / ".arm_claim.json"
     claim_payload = json.dumps({"arm_signature": arm_signature}, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -579,7 +552,7 @@ def _prepare_official_benchmark_arm_locked(
         if created_claim:
             claim_path.unlink(missing_ok=True)
         raise
-    profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
+    profile = BENCHMARK_PROFILES[parity_profile or DEFAULT_PARITY_PROFILES[bench]]
     if not episodes:
         atomic_write_json(
             out_root / "manifest.json",
@@ -590,8 +563,8 @@ def _prepare_official_benchmark_arm_locked(
                 "official_success_distance_m": profile.success_distance_m,
             },
         )
-        empty = summarize_official_benchmark_records(
-            [], benchmark=bench, total_target_episodes=0, parity_profile=profile.name,
+        empty = spec.aggregate(
+            [], total_target_episodes=0, parity_profile=profile.name,
         )
         empty["arm_signature"] = arm_signature
         empty["memory_backend"] = mem_backend
@@ -611,7 +584,7 @@ def _prepare_official_benchmark_arm_locked(
         empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
         # 空臂同样返回统一运行时上下文，单臂与共享池只消费空待跑分组和汇总
-        return _PreparedOfficialArm(
+        return PreparedOfficialArm(
             arm_id=arm_id,
             out_root=out_root,
             scene_dataset_config=Path(scene_dataset_config).resolve(),
@@ -667,7 +640,7 @@ def _prepare_official_benchmark_arm_locked(
             )
         if anchor_model:
             if prim_model:
-                if not _is_same_model_family(anchor_model, prim_model):
+                if not is_same_model_family(anchor_model, prim_model):
                     raise ValueError(
                         f"Refusing official benchmark run ({label}): "
                         f"primary model {prim_model!r} does not match expected model {anchor_model!r}"
@@ -683,14 +656,14 @@ def _prepare_official_benchmark_arm_locked(
             if (
                 client_expected
                 and eff_anchor
-                and not _is_same_model_family(eff_anchor, client_expected)
+                and not is_same_model_family(eff_anchor, client_expected)
             ):
                 raise ValueError(
                     f"Refusing official benchmark run ({label}): "
                     f"expected_model {client_expected!r} does not match pinned model {eff_anchor!r}"
                 )
             if not client_obj.disallow_cross_model_fallback or any(
-                not _is_same_model_family(eff_anchor, str(getattr(fc, "model", "") or ""))
+                not is_same_model_family(eff_anchor, str(getattr(fc, "model", "") or ""))
                 for fc in client_obj.fallback_configs
             ):
                 raise ValueError(
@@ -701,7 +674,7 @@ def _prepare_official_benchmark_arm_locked(
         raw_fbs = tuple(getattr(client_obj, "fallback_configs", ()) or ())
         if raw_fbs:
             has_foreign_fb = any(
-                not _is_same_model_family(eff_anchor, str(getattr(fc, "model", "") or ""))
+                not is_same_model_family(eff_anchor, str(getattr(fc, "model", "") or ""))
                 for fc in raw_fbs
             )
             if has_foreign_fb or not bool(getattr(client_obj, "disallow_cross_model_fallback", False)):
@@ -721,7 +694,7 @@ def _prepare_official_benchmark_arm_locked(
                     "Refusing official benchmark run (parent_client) with disallow_cross_model_fallback=True: "
                     "expected_model is empty"
                 )
-            if parent_declared_model and not _is_same_model_family(
+            if parent_declared_model and not is_same_model_family(
                 pinned_expected_model, parent_declared_model
             ):
                 raise ValueError(
@@ -747,7 +720,7 @@ def _prepare_official_benchmark_arm_locked(
         primary_model_name = str(getattr(client_config, "model", "") or "")
         eff_fallback_configs = [
             fc for fc in eff_fallback_configs
-            if _is_same_model_family(primary_model_name, str(getattr(fc, "model", "") or ""))
+            if is_same_model_family(primary_model_name, str(getattr(fc, "model", "") or ""))
         ]
     configs = ([client_config] if client_config else []) + eff_fallback_configs
     chat_settings = [
@@ -769,6 +742,7 @@ def _prepare_official_benchmark_arm_locked(
         effective_seed = int.from_bytes(hashlib.sha256(seed_material).digest()[:4], "big")
         return {
             "benchmark": bench,
+            **({"benchmark_spec": spec.receipt_identity} if spec.receipt_identity != bench else {}),
             "ablation_protocol_version": 3,
             "executor_mode": EXECUTOR_MODE,
             "evaluator_protocol": "profile_event_ledger",
@@ -835,7 +809,7 @@ def _prepare_official_benchmark_arm_locked(
     seen_art_paths: set[Path] = set()
     ep_slots: list[tuple[OfficialEpisodeSpec, str, Path, int, dict[str, Any]]] = []
     for ep in episodes:
-        base_art = _episode_artifact_path(out_root, ep)
+        base_art = episode_artifact_path(out_root, ep)
         occ = 1
         eff_ep_id = ep.episode_id
         art_path = base_art
@@ -851,7 +825,7 @@ def _prepare_official_benchmark_arm_locked(
         seen_ep_keys.add((ep.scene_id, eff_ep_id))
         seen_scene_code_keys.add((sc_key, eff_ep_id))
         seen_art_paths.add(art_path)
-        ep_sha = _episode_sha256(ep)
+        ep_sha = episode_sha256(ep)
         slot_cfg = _expected_run_config(ep, eff_ep_id, ep_sha)
         cfg_bytes = json.dumps(slot_cfg, sort_keys=True, separators=(",", ":")).encode()
         slot_cfg["fingerprint_sha256"] = hashlib.sha256(cfg_bytes).hexdigest()
@@ -969,7 +943,7 @@ def _prepare_official_benchmark_arm_locked(
                 "scene_id": ep.scene_id,
                 "scene_code": ep.scene_code,
                 "episode_id": eff_ep_id,
-                "valid_gt": not bool(_goal_input_error(st.goals)),
+                "valid_gt": not bool(goal_input_error(st.goals)),
                 "termination_reason": (subtask_errors or {}).get(st.subtask_id, reason),
             }
             for st in ep.subtasks
@@ -1029,9 +1003,8 @@ def _prepare_official_benchmark_arm_locked(
 
     def _flush_summary_locked() -> dict[str, Any]:
         ordered = [records_by_key[k] for k in ordered_keys if k in records_by_key]
-        summary = summarize_official_benchmark_records(
+        summary = spec.aggregate(
             ordered,
-            benchmark=bench,
             total_target_episodes=len(episodes),
             parity_profile=profile.name,
         )
@@ -1189,7 +1162,7 @@ def _prepare_official_benchmark_arm_locked(
                 require_non_empty_anchor=sess_can_complete,
             )
             if disallow_cross_model_fallback and pinned_expected_model:
-                sess_client = _StrictSameModelChatClientProxy(
+                sess_client = StrictSameModelChatClientProxy(
                     sess_client,
                     expected_model=pinned_expected_model,
                 )
@@ -1198,6 +1171,8 @@ def _prepare_official_benchmark_arm_locked(
                 if resolved_vision_endpoint
                 else vision_client
             )
+            if share_vision_cache and worker_vision is not None:
+                worker_vision = host.cached_vision(worker_vision, resolved_scene, resolved_vision_endpoint)
             ep_seed = exp_cfg["episode_seed"]
             runner = _make_runner_for_scene(
                 resolved_scene,
@@ -1206,7 +1181,7 @@ def _prepare_official_benchmark_arm_locked(
                 worker_vision=worker_vision,
                 ep_seed=ep_seed,
             )
-            subtasks = _build_episode_subtask_specs(ep, max_steps=eff_max_turns)
+            subtasks = spec.prompt_fragment(ep, max_steps=eff_max_turns)
             priv_gt = official_subtask_to_private_gt(ep.subtasks)
             private_ref_poses = {
                 st.subtask_id: (
@@ -1233,7 +1208,7 @@ def _prepare_official_benchmark_arm_locked(
                 session_id=host_session_id,
                 eval_mode_label=f"official_{bench}",
             )
-            record = _enrich_episode_record(
+            record = spec.scorer(
                 ep,
                 rep,
                 resolved_scene=resolved_scene,
@@ -1247,7 +1222,7 @@ def _prepare_official_benchmark_arm_locked(
             if use_scratch:
                 _copy_scratch_traces_and_cleanup(sess_dir, persist_sess_dir)
 
-    return _PreparedOfficialArm(
+    return PreparedOfficialArm(
         arm_id=arm_id,
         out_root=out_root,
         scene_dataset_config=Path(scene_dataset_config).resolve(),
@@ -1318,7 +1293,7 @@ def _run_official_benchmark_locked(
 ) -> dict[str, Any]:
     """在目录级排他锁保护下执行单臂签名认领、并发场景评测与汇总写入。"""
     workers_req = max(1, int(max_workers))
-    arm = _prepare_official_benchmark_arm_locked(
+    arm = prepare_official_arm_locked(
         arm_id=out_root.name or "arm",
         episodes=episodes,
         scene_dataset_config=scene_dataset_config,
@@ -1371,67 +1346,19 @@ def _run_official_benchmark_locked(
         runner_factory_override=runner_factory_override,
     )
 
-    for resolved_scene, scene_items in arm.grouped_pending.items():
-        try:
-            sim_factory = arm.make_sim_factory(resolved_scene)
-            host = SharedHabitatSceneHost(
-                sim_factory=sim_factory,
-                target_categories=(),
-                precompute_gt=False,
-            )
-        except Exception as exc:
-            with arm.summary_lock:
-                for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items:
-                    arm.record_failure(
-                        ep, eff_ep_id, occ, art_path, exp_cfg,
-                        f"scene_initialization_failed: {exc}", resolved_scene,
-                    )
-                arm.flush_summary_locked()
-            continue
-
-        with host:
-            workers = max(1, min(workers_req, len(scene_items)))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_to_meta = {
-                    pool.submit(
-                        arm.run_episode_on_host,
-                        host,
-                        resolved_scene,
-                        key,
-                        ep,
-                        eff_ep_id,
-                        occ,
-                        art_path,
-                        exp_cfg,
-                    ): (key, ep, eff_ep_id, occ, art_path, exp_cfg)
-                    for key, ep, eff_ep_id, occ, art_path, exp_cfg in scene_items
-                }
-                for fut in as_completed(fut_to_meta):
-                    key, ep, eff_ep_id, occ, art_path, exp_cfg = fut_to_meta[fut]
-                    try:
-                        out_key, record, out_art = fut.result()
-                    except Exception as exc:
-                        ov = exc.observed_views if isinstance(exc, StrictIngestParityError) else ()
-                        mv = exc.missing_views if isinstance(exc, StrictIngestParityError) else ()
-                        inc = exc.incomplete_frames if isinstance(exc, StrictIngestParityError) else 0
-                        with arm.summary_lock:
-                            arm.record_failure(
-                                ep, eff_ep_id, occ, art_path, exp_cfg,
-                                f"{type(exc).__name__}: {exc}", resolved_scene,
-                                observed_views=ov,
-                                missing_views=mv,
-                                incomplete_frames=inc,
-                            )
-                            arm.flush_summary_locked()
-                        continue
-                    with arm.summary_lock:
-                        out_art.parent.mkdir(parents=True, exist_ok=True)
-                        atomic_write_json(out_art, record)
-                        arm.records_by_key[out_key] = record
-                        arm.flush_summary_locked()
-
+    groups = [
+        [OfficialEpisodeJob(arm, scene, item) for item in items]
+        for scene, items in arm.grouped_pending.items()
+    ]
+    run_official_scene_groups(groups, ExperimentHarness(workers_req), SharedHabitatSceneHost)
     with arm.summary_lock:
         return arm.flush_summary_locked()
+
+
+_arm_directory_lock = arm_directory_lock
+_validate_and_normalize_official_arm_args = validate_official_arm_args
+_prepare_official_benchmark_arm_locked = prepare_official_arm_locked
+_PreparedOfficialArm = PreparedOfficialArm
 
 
 __all__ = [
@@ -1451,3 +1378,7 @@ __all__ = [
     "summarize_official_benchmark_records",
     "normalize_stop_gate_mode",
 ]
+
+_expand_goat_object_category_pool = expand_goat_object_category_pool
+
+_is_same_model_family = is_same_model_family

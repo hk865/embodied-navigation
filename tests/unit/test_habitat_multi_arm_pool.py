@@ -13,9 +13,6 @@ import numpy as np
 
 from embodied_navigation.agent.adapters import (
     OfficialBenchmarkArmSpec,
-    OfficialEpisodeSpec,
-    OfficialGoalObject,
-    OfficialSubtaskGoal,
     run_multi_arm_official_benchmark,
     run_official_benchmark,
 )
@@ -27,152 +24,7 @@ from embodied_navigation.agent.runtime import (
 from embodied_navigation.common.llm_config import LlmClientConfig
 
 
-class _DummyAgentState:
-    def __init__(self, pos=(0.0, 0.0, 0.0), rot=(0.0, 0.0, 0.0, 1.0)) -> None:
-        self.position = np.asarray(pos, dtype=np.float32)
-        self.rotation = np.asarray(rot, dtype=np.float32)
-
-
-class _DummyAgent:
-    def __init__(self) -> None:
-        self._state = _DummyAgentState()
-
-    def get_state(self) -> _DummyAgentState:
-        return _DummyAgentState(self._state.position.copy(), self._state.rotation.copy())
-
-    def set_state(self, state: _DummyAgentState) -> None:
-        self._state = _DummyAgentState(state.position.copy(), state.rotation.copy())
-
-
-class _DummySim:
-    def __init__(self) -> None:
-        self.agents = [_DummyAgent()]
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _MockChatClient:
-    def __init__(self) -> None:
-        self.config = LlmClientConfig(
-            provider="opencode",
-            model="deepseek-v4.1-flash",
-            base_url="http://127.0.0.1:9999/v1",
-            api_key="dummy",
-            timeout_s=10.0,
-        )
-        self.fallback_configs = ()
-        self.model = "deepseek-v4.1-flash"
-        self.circuit_open_s = 120.0
-        self.sem: threading.Semaphore | None = None
-
-    def with_concurrency_semaphore(self, sem: threading.Semaphore | None) -> "_MockChatClient":
-        c = _MockChatClient()
-        c.sem = sem
-        return c
-
-    def clone_for_session(self, *, session_id: str | None = None) -> "_MockChatClient":
-        c = _MockChatClient()
-        c.sem = self.sem
-        return c
-
-
-def _make_episode(
-    *,
-    benchmark: str,
-    scene_id: str,
-    scene_code: str,
-    episode_id: str,
-    stop_radius_m: float = 1.0,
-) -> OfficialEpisodeSpec:
-    goal = OfficialGoalObject(
-        object_id="chair_1",
-        category="chair",
-        position_hab=(1.0, 0.0, 0.0),
-        view_points_hab=((0.2, 0.0, 0.0),),
-    )
-    subtask = OfficialSubtaskGoal(
-        subtask_index=0,
-        subtask_id=f"{scene_code}__{episode_id}__sub0",
-        target_category="chair",
-        goal_type="object",
-        instruction="Find chair",
-        goals=(goal,),
-        stop_radius_m=stop_radius_m,
-        max_primitive_steps=500,
-    )
-    return OfficialEpisodeSpec(
-        benchmark=benchmark,
-        episode_id=episode_id,
-        scene_id=scene_id,
-        scene_code=scene_code,
-        scene_dataset_config="cfg.json",
-        start_position_hab=(0.0, 0.0, 0.0),
-        start_rotation_xyzw=(0.0, 0.0, 0.0, 1.0),
-        subtasks=(subtask,),
-        info={"scene_split": "val_unseen"},
-    )
-
-
-def _fake_subtask_report(st_id: str, target_label: str) -> dict:
-    return {
-        "subtask_id": st_id,
-        "target_label": target_label,
-        "target_category": target_label,
-        "status": "ok",
-        "stop_called": True,
-        "termination_reason": "subtask_stop",
-        "steps_used": 2,
-        "primitives_used": 4,
-        "traveled_m": 1.0,
-        "optimal_geodesic_m": 1.0,
-        "end_gt_euc_m": 0.1,
-        "end_gt_geo_m": 0.1,
-        "min_gt_euc_m": 0.1,
-        "min_gt_geo_m": 0.1,
-        "first_stop_attempted": True,
-        "first_stop_gt_euc_m": 0.1,
-        "first_stop_gt_geo_m": 0.1,
-        "first_stop_traveled_m": 1.0,
-        "first_stop_status": "ok",
-        "false_stops": 0,
-        "end_radius_flags": {
-            "vp_geo_0_1m": True,
-            "vp_geo_0_25m": True,
-            "vp_geo_1_0m": True,
-            "vp_geo_1_8m": True,
-            "dual_gate_1_0m": True,
-            "dual_gate_1_8m": True,
-        },
-        "first_stop_radius_flags": {
-            "vp_geo_0_1m": True,
-            "vp_geo_0_25m": True,
-            "vp_geo_1_0m": True,
-            "vp_geo_1_8m": True,
-            "dual_gate_1_0m": True,
-            "dual_gate_1_8m": True,
-        },
-        "reached_by_radius": {
-            "vp_geo_0_1m": True,
-            "vp_geo_0_25m": True,
-            "vp_geo_1_0m": True,
-            "vp_geo_1_8m": True,
-            "dual_gate_1_0m": True,
-            "dual_gate_1_8m": True,
-        },
-        "first_stop_reached_by_radius": {
-            "vp_geo_0_1m": True,
-            "vp_geo_0_25m": True,
-            "vp_geo_1_0m": True,
-            "vp_geo_1_8m": True,
-            "dual_gate_1_0m": True,
-            "dual_gate_1_8m": True,
-        },
-        "observed_ingest_view_names": ["front", "left", "back", "right"],
-        "missing_ingest_view_names": [],
-        "incomplete_surround_frames": 0,
-    }
+from tests.unit.habitat_benchmark_fixtures import FakeBenchmarkChat, FakeSceneSim, fake_subtask_report, make_episode
 
 
 class TestHabitatMultiArmPool(unittest.TestCase):
@@ -182,7 +34,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
             root = Path(tmp)
             scene_cfg = root / "cfg.json"
             scene_cfg.write_text("{}", encoding="utf-8")
-            client = _MockChatClient()
+            client = FakeBenchmarkChat()
             single = run_official_benchmark(
                 [],
                 scene_dataset_config=scene_cfg,
@@ -213,7 +65,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
             scene_file = scene_root / "00824-test" / "00824.basis.glb"
             scene_file.parent.mkdir(parents=True)
             scene_file.write_bytes(b"glb")
-            ep = _make_episode(
+            ep = make_episode(
                 benchmark="goat",
                 scene_id="00824-test/00824.basis.glb",
                 scene_code="00824",
@@ -263,7 +115,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                         return {
                             "status": "ok",
                             "subtasks": [
-                                _fake_subtask_report(st.subtask_id, st.target_category)
+                                fake_subtask_report(st.subtask_id, st.target_category)
                                 for st in subtasks
                             ],
                             "observed_ingest_view_names": ["front", "left", "back", "right"],
@@ -286,7 +138,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                     memory_backend="tree_graph",
                     ingest_views="surround4",
                     surround_mode="mosaic2x2",
-                    sim_factory_override=lambda _scene: lambda: _DummySim(),
+                    sim_factory_override=lambda _scene: lambda: FakeSceneSim(),
                     runner_factory_override=_runner_factory,
                 )],
                 max_workers=32,
@@ -321,7 +173,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                 def _factory():
                     with sim_lock:
                         sim_creates.append(resolved_scene)
-                    return _DummySim()
+                    return FakeSceneSim()
                 return _factory
 
             def _runner_factory(**kwargs):
@@ -350,7 +202,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                             return {
                                 "status": "ok",
                                 "subtasks": [
-                                    _fake_subtask_report(st.subtask_id, st.target_category)
+                                    fake_subtask_report(st.subtask_id, st.target_category)
                                     for st in subtasks
                                 ],
                                 "observed_ingest_view_names": ["front", "left", "back", "right"],
@@ -364,13 +216,13 @@ class TestHabitatMultiArmPool(unittest.TestCase):
 
                 return _FakeRunner()
 
-            ep_goat = _make_episode(
+            ep_goat = make_episode(
                 benchmark="goat", scene_id=scene_rel, scene_code="00824", episode_id="7", stop_radius_m=1.8
             )
-            ep_ovon = _make_episode(
+            ep_ovon = make_episode(
                 benchmark="hm3d_ovon", scene_id=scene_rel, scene_code="00824", episode_id="7", stop_radius_m=0.9
             )
-            client = _MockChatClient()
+            client = FakeBenchmarkChat()
             arms = [
                 OfficialBenchmarkArmSpec(
                     arm_id="goat_tree",
@@ -458,12 +310,12 @@ class TestHabitatMultiArmPool(unittest.TestCase):
             scene_file.write_bytes(b"glb")
             scene_rel = "00824-test/00824.basis.glb"
 
-            ep1 = _make_episode(benchmark="goat", scene_id=scene_rel, scene_code="00824", episode_id="1", stop_radius_m=1.8)
-            ep2 = _make_episode(benchmark="goat", scene_id=scene_rel, scene_code="00824", episode_id="2", stop_radius_m=1.8)
+            ep1 = make_episode(benchmark="goat", scene_id=scene_rel, scene_code="00824", episode_id="1", stop_radius_m=1.8)
+            ep2 = make_episode(benchmark="goat", scene_id=scene_rel, scene_code="00824", episode_id="2", stop_radius_m=1.8)
             executed: list[str] = []
 
             def _sim_factory(_scene: str):
-                return lambda: _DummySim()
+                return lambda: FakeSceneSim()
 
             def _runner_factory(**kwargs):
                 class _FakeRunner:
@@ -471,7 +323,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                         executed.append(subtasks[0].subtask_id)
                         return {
                             "status": "ok",
-                            "subtasks": [_fake_subtask_report(st.subtask_id, st.target_category) for st in subtasks],
+                            "subtasks": [fake_subtask_report(st.subtask_id, st.target_category) for st in subtasks],
                             "observed_ingest_view_names": ["front", "left", "back", "right"],
                             "missing_ingest_view_names": [],
                             "incomplete_surround_frames": 0,
@@ -479,7 +331,7 @@ class TestHabitatMultiArmPool(unittest.TestCase):
                 return _FakeRunner()
 
             out_dir = root / "arm_resume"
-            client = _MockChatClient()
+            client = FakeBenchmarkChat()
             # 先用单臂入口跑完 ep1
             run_official_benchmark(
                 [ep1],
@@ -578,8 +430,8 @@ class TestHabitatMultiArmPool(unittest.TestCase):
             root = Path(tmp)
             scene_cfg = root / "cfg.json"
             scene_cfg.write_text("{}", encoding="utf-8")
-            ep = _make_episode(benchmark="goat", scene_id="s.glb", scene_code="00824", episode_id="1")
-            client = _MockChatClient()
+            ep = make_episode(benchmark="goat", scene_id="s.glb", scene_code="00824", episode_id="1")
+            client = FakeBenchmarkChat()
             a1 = OfficialBenchmarkArmSpec(
                 arm_id="dup", episodes=[ep], scene_dataset_config=scene_cfg, output_dir=root / "d1",
                 chat_client=client, benchmark="goat", ingest_views="front", surround_mode="none",

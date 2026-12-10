@@ -9,7 +9,12 @@ from typing import Any, Sequence
 
 from embodied_navigation.agent.runtime.sentinel_transport import AsyncDecisionRunner, SentinelVerdict
 
-VALID_OCCUPANCY_SOURCES = ("lidar_measured", "vision_updated", "predicted")
+from embodied_navigation.common.geometry import point_to_segment_dist_2d
+from embodied_navigation.common.spatial_events import (
+    SceneDelta, TaskOccupancy as DynamicOccupancy, VALID_OCCUPANCY_SOURCES,
+    VALID_SCENE_DELTA_KINDS, VALID_EVIDENCE_STATUSES,
+)
+
 VALID_OCCUPANCY_STATES = ("unknown", "occupied", "free")
 VALID_HEALTH_STATUSES = (
     "healthy",
@@ -20,20 +25,6 @@ VALID_HEALTH_STATUSES = (
     "zupt_stationary",
     "loop_revision_jump",
     "unknown",
-)
-VALID_SCENE_DELTA_KINDS = (
-    "place_discovered",
-    "target_candidate",
-    "target_stale",
-    "route_blocked",
-    "junction_approaching",
-)
-VALID_EVIDENCE_STATUSES = (
-    "observed",
-    "not_visible",
-    "observed_empty_at_old_pose",
-    "identity_swapped",
-    "pending",
 )
 VALID_TASK_ACTIONS = (
     "continue",
@@ -76,84 +67,6 @@ def _optional_vec3(values: Sequence[Any] | None, name: str) -> tuple[float, floa
         _finite_float(values[1], f"{name}[1]"),
         _finite_float(z, f"{name}[2]"),
     )
-
-
-@dataclass(frozen=True)
-class DynamicOccupancy:
-    """Mainline 3 -> SCAN / Mainline 1 dynamic track occupancy contract."""
-
-    track_id: str
-    frame_id: str = "map"
-    state_time_s: float = 0.0
-    last_measured_time_s: float = 0.0
-    position_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    velocity_xyz_mps: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    covariance: tuple[float, ...] = ()
-    valid_until_s: float | None = None
-    source: str = "lidar_measured"
-    occupancy: str = "unknown"
-    min_distance_m: float | None = None
-    blocking_corridor: bool = False
-    confidence: float = 1.0
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.track_id, str) or not self.track_id.strip():
-            raise ValueError("track_id must be a non-empty string")
-        if self.source not in VALID_OCCUPANCY_SOURCES:
-            raise ValueError(f"unsupported occupancy source: {self.source!r}")
-        if self.occupancy not in VALID_OCCUPANCY_STATES:
-            raise ValueError(f"unsupported occupancy state: {self.occupancy!r}")
-        object.__setattr__(self, "state_time_s", _finite_float(self.state_time_s, "state_time_s"))
-        object.__setattr__(
-            self,
-            "last_measured_time_s",
-            _finite_float(self.last_measured_time_s, "last_measured_time_s"),
-        )
-        object.__setattr__(
-            self, "position_xyz_m", _finite_vec3(self.position_xyz_m, "position_xyz_m")
-        )
-        object.__setattr__(
-            self, "velocity_xyz_mps", _finite_vec3(self.velocity_xyz_mps, "velocity_xyz_mps")
-        )
-        if self.valid_until_s is not None:
-            object.__setattr__(
-                self, "valid_until_s", _finite_float(self.valid_until_s, "valid_until_s")
-            )
-        if self.min_distance_m is not None:
-            d = _finite_float(self.min_distance_m, "min_distance_m")
-            if d < 0.0:
-                raise ValueError("min_distance_m must be non-negative")
-            object.__setattr__(self, "min_distance_m", d)
-        conf = _finite_float(self.confidence, "confidence")
-        if not 0.0 <= conf <= 1.0:
-            raise ValueError("confidence must be in [0, 1]")
-        object.__setattr__(self, "confidence", conf)
-
-    def is_fresh(self, now_s: float, *, max_future_skew_s: float = 0.05) -> bool:
-        now = float(now_s)
-        if not math.isfinite(now):
-            return False
-        if self.state_time_s > now + max_future_skew_s:
-            return False
-        if self.last_measured_time_s > now + max_future_skew_s:
-            return False
-        return self.valid_until_s is None or now <= self.valid_until_s
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "track_id": self.track_id,
-            "frame_id": self.frame_id,
-            "state_time_s": self.state_time_s,
-            "last_measured_time_s": self.last_measured_time_s,
-            "position_xyz_m": list(self.position_xyz_m),
-            "velocity_xyz_mps": list(self.velocity_xyz_mps),
-            "valid_until_s": self.valid_until_s,
-            "source": self.source,
-            "occupancy": self.occupancy,
-            "min_distance_m": self.min_distance_m,
-            "blocking_corridor": self.blocking_corridor,
-            "confidence": self.confidence,
-        }
 
 
 @dataclass(frozen=True)
@@ -268,69 +181,6 @@ class LocalizationHealth:
 
 
 @dataclass(frozen=True)
-class SceneDelta:
-    """Mainline 2 / 4D -> Mainline 1 incremental semantic memory delta."""
-
-    kind: str
-    observation_id: str
-    pose_revision: int = 0
-    confidence: float = 0.0
-    valid_until_s: float | None = None
-    evidence_status: str = "observed"
-    target_id: str | None = None
-    label: str | None = None
-    region_id: str | None = None
-    goal_xyz_m: tuple[float, float, float] | None = None
-    causal_valid: bool = True
-    reason: str = ""
-
-    def __post_init__(self) -> None:
-        if self.kind not in VALID_SCENE_DELTA_KINDS:
-            raise ValueError(f"unsupported scene delta kind: {self.kind!r}")
-        if not isinstance(self.observation_id, str) or not self.observation_id.strip():
-            raise ValueError("observation_id must be a non-empty string")
-        if self.evidence_status not in VALID_EVIDENCE_STATUSES:
-            raise ValueError(f"unsupported evidence_status: {self.evidence_status!r}")
-        if isinstance(self.pose_revision, bool) or not isinstance(self.pose_revision, int) or self.pose_revision < 0:
-            raise ValueError("pose_revision must be a non-negative integer")
-        conf = _finite_float(self.confidence, "confidence")
-        if not 0.0 <= conf <= 1.0:
-            raise ValueError("confidence must be in [0, 1]")
-        object.__setattr__(self, "confidence", conf)
-        if self.valid_until_s is not None:
-            object.__setattr__(
-                self, "valid_until_s", _finite_float(self.valid_until_s, "valid_until_s")
-            )
-        if self.goal_xyz_m is not None:
-            object.__setattr__(self, "goal_xyz_m", _finite_vec3(self.goal_xyz_m, "goal_xyz_m"))
-
-    def is_valid(self, now_s: float, min_pose_revision: int = 0) -> bool:
-        if not self.causal_valid:
-            return False
-        if self.pose_revision < min_pose_revision:
-            return False
-        if self.valid_until_s is not None and float(now_s) > self.valid_until_s:
-            return False
-        return True
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "observation_id": self.observation_id,
-            "pose_revision": self.pose_revision,
-            "confidence": self.confidence,
-            "valid_until_s": self.valid_until_s,
-            "evidence_status": self.evidence_status,
-            "target_id": self.target_id,
-            "label": self.label,
-            "region_id": self.region_id,
-            "goal_xyz_m": list(self.goal_xyz_m) if self.goal_xyz_m is not None else None,
-            "causal_valid": self.causal_valid,
-            "reason": self.reason,
-        }
-
-
-@dataclass(frozen=True)
 class TaskEvent:
     """Mainline 1 -> Planning / Execution task intervention contract."""
 
@@ -410,23 +260,6 @@ class ArbiterDecision:
 
 
 _BODY_LOCAL_FRAMES = frozenset({"body", "base", "base_link"})
-
-
-def _point_to_segment_dist_2d(
-    px: float,
-    py: float,
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-) -> float:
-    dx = bx - ax
-    dy = by - ay
-    norm2 = dx * dx + dy * dy
-    if norm2 <= 1e-12:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / norm2))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
 class EventDrivenTaskArbiter:
@@ -540,7 +373,7 @@ class EventDrivenTaskArbiter:
                     blocked_path = True
                     break
                 if segment.robot_xyz_m is not None:
-                    corridor_d = _point_to_segment_dist_2d(
+                    corridor_d = point_to_segment_dist_2d(
                         tr.position_xyz_m[0],
                         tr.position_xyz_m[1],
                         segment.robot_xyz_m[0],

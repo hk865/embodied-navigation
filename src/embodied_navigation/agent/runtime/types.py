@@ -31,6 +31,7 @@ class ToolSpec:
     name: str
     description: str
     parameters: dict[str, Any]
+    capabilities: frozenset[str] | None = None
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {

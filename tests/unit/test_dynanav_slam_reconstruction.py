@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 
@@ -133,10 +132,10 @@ class ReconstructionTests(unittest.TestCase):
         return path
 
     def run_reconstruction(self, poses):
-        with patch.object(
-            replay, "read_odometry", return_value=(poses, {"messages": len(poses)})
-        ):
-            return replay.reconstruct(self.args)
+        def read_fixture(*args, **kwargs):
+            return poses, {"messages": len(poses)}
+
+        return replay.reconstruct(self.args, odometry_reader=read_fixture)
 
     def test_poisoned_truth_is_not_read_and_unmatched_early_frame_is_skipped(self):
         self.archive(stamp=50)

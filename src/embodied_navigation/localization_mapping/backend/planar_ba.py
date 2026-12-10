@@ -79,6 +79,7 @@ def refine_poses_oriented_planar_ba(
         graph.edges,
         graph.gravity_priors,
         graph.z_priors,
+        plane_clusters=graph.plane_clusters,
         n_fixed=1,
         gravity_world=graph.gravity_world,
         ba_voxel_m=voxel_m,
@@ -218,6 +219,10 @@ def refine_window_oriented_planar_ba(
         sub_edges,
         sub_grav,
         sub_zp,
+        plane_clusters=[
+            (g2l[node], points, center, normal, sigma)
+            for node, points, center, normal, sigma in graph.plane_clusters if node in free_set
+        ],
         n_fixed=n_fixed,
         gravity_world=graph.gravity_world,
         ba_voxel_m=voxel_m,

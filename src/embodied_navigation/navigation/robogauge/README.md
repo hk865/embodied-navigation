@@ -9,7 +9,7 @@
 - 架构层级：第 5 层 —— 控制跟踪层内的路线跟踪子模块。
 - 输入：`points`（实测 3D 航点，米；z 单独校验，楼层不同不能伪造到达）、`start_xy`（stage 0 的起点 XY）、`speed`、`motion_end`（总时间预算，`None` 表示不限）、`stop_on_stall`、`reverse`、capture 边界；每个 tick 的 `t`（仿真秒）、`p`（路线坐标系下的实测 XYZ）、`yaw`、`speed`（调用方速度标量）、`omega`（实测 yaw rate）与 `ready`。
 - 输出：`[vx, vy, wz]`：前进速度不超过 `self.speed`，侧向速度绝对值 <= 0.05 m/s，yaw rate 绝对值 <= 0.15 rad/s；另外维护 `phase`、`failure`、`arrived` 与 `events`（corner capture / 停车 / 转向完成 / 低进展 stall）。
-- 上游 / 下游：被 [`simulation/dynanav/native_waypoints.py`](../../simulation/dynanav/native_waypoints.py)、[`simulation/dynanav/pct_scan_waypoints.py`](../../simulation/dynanav/pct_scan_waypoints.py)（复用 `clip`/`wrap` 并继承其 adapter）、[`simulation/dynanav/capture/control.py`](../../simulation/dynanav/capture/control.py) 与单测/回归使用；坐标旋转复用 [`common/geometry.py`](../../common/geometry.py) 的 `wrap_angle`。
+- 上游 / 下游：被 [`simulation/dynanav/native_waypoints.py`](../../simulation/dynanav/native_waypoints.py)、[`simulation/dynanav/pct_scan_waypoints.py`](../../simulation/dynanav/pct_scan_waypoints.py)（复用 `clip`/`wrap` 并继承其 adapter）、[`simulation/dynanav/capture/control.py`](../../simulation/dynanav/capture/control.py) 与单测/回归使用；坐标旋转复用 [`common/geometry/`](../../common/geometry/) 的 `wrap_angle`。
 - 边界：`RouteTracker` 不识别位姿来源与坐标系（调用方负责提供一致的路线 frame 契约），不做路径规划、准入、heartbeat/TTL、任务状态机或终态停车；`reverse=True` 时后向 clearance 由调用方保证。它不产生副作用（无 ROS、仿真、模型、文件 I/O）。
 
 ## 当前文件夹结构

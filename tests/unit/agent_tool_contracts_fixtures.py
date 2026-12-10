@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
+from embodied_navigation.agent.contracts import LandmarkFrame
 from embodied_navigation.agent.tools import build_agent_tools
 from embodied_navigation.localization_mapping.semantic_mapping import (
     GlobalRegionMemory,
@@ -19,7 +20,7 @@ from embodied_navigation.perception.vision_tools import GroundedDetection
 from embodied_navigation.planning.exploration.habitat import DepthOccupancyGrid
 
 
-class _FakeSim:
+class FakeSensorSim:
     """最小确定性仿真替身：提供可定制深度/RGB 与位姿状态。"""
 
     def __init__(self, *, depth_val: float = 2.0, img_size: int = 64) -> None:
@@ -54,14 +55,28 @@ class _FakeSim:
         }
 
 
-class _ContractFakeDaemon:
+class InMemoryWorld:
     """轻量工具契约测试 daemon，具备真实 HierarchicalMemoryStore 与 RegionMemory。"""
 
-    def __init__(self, output_dir: Path, *, depth_val: float = 2.0) -> None:
-        self.output_dir = Path(output_dir)
+    def capture_landmark_frame(self):
+        return LandmarkFrame(
+            self.current_kf_id, self.read_observation()["depth_sensor"],
+            "fake_depth_raycast", "fake_world",
+        )
+
+    def read_observation(self):
+        return self.sim.get_sensor_observations()
+
+    def sensor_poses(self):
+        from embodied_navigation.agent.tools.capture_observation import capture_sensor_poses
+        return capture_sensor_poses(self.sim)
+
+    def __init__(self, output_dir: Path | None = None, *, depth_val: float = 2.0) -> None:
+        self.output_dir = Path(output_dir) if output_dir is not None else Path(".")
         self.frames_dir = self.output_dir / "frames"
-        self.frames_dir.mkdir(parents=True, exist_ok=True)
-        self.sim = _FakeSim(depth_val=depth_val)
+        if output_dir is not None:
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.sim = FakeSensorSim(depth_val=depth_val)
         self.stop_radius_m = 1.8
         self.memory_backend = "legacy"
         self.approach_profile = "standard"
@@ -151,7 +166,7 @@ class AgentToolContractsBase(unittest.TestCase):
 
     def _build_tools(
         self,
-        daemon: _ContractFakeDaemon,
+        daemon: InMemoryWorld,
         *,
         target: str = "refrigerator",
         step_goal_fn=None,

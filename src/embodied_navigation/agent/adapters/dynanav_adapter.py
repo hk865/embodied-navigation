@@ -8,6 +8,10 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Sequence
 
+from embodied_navigation.agent.contracts import MemoryWorldPort, SpatialMemoryPort, ToolPlugin, ToolRegistry
+from embodied_navigation.agent.tools.embodied_tools.builder import build_world_memory_tools
+from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
+from embodied_navigation.agent.tools.stop_pipeline.policies import BoundStopPolicy
 from embodied_navigation.agent.runtime import (
     ActiveTaskSegment,
     AgentRunResult,
@@ -65,7 +69,10 @@ class DynaNavAdapter:
         ttl_s: float = 30.0,
         step_timeout_s: float = 20.0,
         poll_interval_s: float = 0.02,
-        memory_store: Any | None = None,
+        memory_store: SpatialMemoryPort | None = None,
+        memory_world: MemoryWorldPort | None = None,
+        stop_policy: BoundStopPolicy | None = None,
+        tool_plugins: Sequence[ToolPlugin] = (),
         backend_status_path: str | Path | None = None,
         candidates_provider: Callable[[dict[str, Any] | None], Sequence[dict[str, Any]]] | None = None,
         dynamic_occupancy_provider: Callable[[dict[str, Any] | None], Sequence[DynamicOccupancy]]
@@ -93,7 +100,10 @@ class DynaNavAdapter:
         self.ttl_s = float(ttl_s)
         self.step_timeout_s = float(step_timeout_s)
         self.poll_interval_s = max(0.002, float(poll_interval_s))
-        self.memory_store = memory_store
+        self.memory_world = memory_world
+        self.memory_store = memory_world.memory if memory_store is None and memory_world is not None else memory_store
+        self.stop_policy = stop_policy
+        self.tool_plugins = tuple(tool_plugins)
         self.backend_status_path = (
             Path(backend_status_path) if backend_status_path is not None else None
         )
@@ -1214,7 +1224,7 @@ class DynaNavAdapter:
                 payload={"allowed": True, "reason": "finish_task", **call.arguments},
             )
 
-        return [
+        tools = [
             (
                 ToolSpec(
                     name="navigate_to",
@@ -1286,6 +1296,20 @@ class DynaNavAdapter:
             ),
         ]
 
+
+        registry = ToolRegistry.from_pairs(tools)
+        if self.memory_world is not None:
+            world = self.memory_world
+            shared = build_world_memory_tools(MemoryToolContext(
+                daemon=world, active_target_getter=target_fn,
+                out_root=world.output_dir.resolve(), frames_dir=world.frames_dir,
+            ))
+            for plugin in ToolRegistry.from_pairs(shared):
+                registry.register(plugin)
+        for plugin in self.tool_plugins:
+            registry.register(plugin)
+        return registry.pairs()
+
     def build_runtime(
         self,
         *,
@@ -1325,7 +1349,7 @@ class DynaNavAdapter:
             context=context,
             before_turn_hook=_before_turn,
             after_tool_hook=default_after_tool_hook(),
-            before_finish_hook=before_finish_hook,
+            before_finish_hook=before_finish_hook if before_finish_hook is not None else self.stop_policy,
             motion_progress_fn=lambda: self._motion_progress,
             max_consecutive_zero_motion_turns=max_consecutive_zero_motion_turns,
         )

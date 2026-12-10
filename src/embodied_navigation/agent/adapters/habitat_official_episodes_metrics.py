@@ -8,13 +8,14 @@ import threading
 from typing import Any, Mapping, Sequence
 
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
-from embodied_navigation.agent.runtime.llm_transport import _is_same_model_family
+from embodied_navigation.agent.runtime.llm_transport import is_same_model_family
 from embodied_navigation.agent.runtime.types import AssistantTurn, TurnUsage
 from embodied_navigation.agent.tools.observation_views import detect_ingest_parity_violation
 from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES,
     DEFAULT_PARITY_COLUMNS,
-    _is_transport_error_termination,
+    DEFAULT_PARITY_PROFILES,
+    is_transport_error_termination,
     aggregate_dual_gate_metadata,
     build_academic_protocol,
     build_dual_radius_summary,
@@ -32,8 +33,7 @@ from .habitat_episode_metrics import (
 )
 from .habitat_official_episodes_data import (
     OfficialEpisodeSpec,
-    _DEFAULT_PARITY_PROFILE,
-    _goal_input_error,
+    goal_input_error,
     normalize_benchmark_name,
 )
 
@@ -48,7 +48,7 @@ def _normalize_goal_type_bucket(raw_goal_type: Any, *, default: str = "object") 
     return norm
 
 
-class _StrictSameModelChatClientProxy:
+class StrictSameModelChatClientProxy:
     """在官方严格同模型评测下为每会话客户端强制执行基于期望模型的逐轮响应身份校验。"""
 
     def __init__(self, inner: Any, *, expected_model: str) -> None:
@@ -88,7 +88,7 @@ class _StrictSameModelChatClientProxy:
         if not served:
             # 缺报模型身份按既定策略允许继续，由运行时与传输层单独记入 served_model_missing_turns
             return turn
-        if self.expected_model and not _is_same_model_family(self.expected_model, served):
+        if self.expected_model and not is_same_model_family(self.expected_model, served):
             err_msg = (
                 f"cross_model_response_mismatch:requested={self.expected_model}:served={served}"
             )
@@ -184,7 +184,7 @@ def _aggregate_runtime_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str
         for k, v in (rm.get("model_counts") or {}).items():
             cnt = int(v or 0)
             model_counts[str(k)] = int(model_counts.get(str(k), 0)) + cnt
-            if req_model and cnt > 0 and not _is_same_model_family(req_model, str(k)):
+            if req_model and cnt > 0 and not is_same_model_family(req_model, str(k)):
                 cross_model_fallback_turns += cnt
         for k, v in (rm.get("failed_attempt_counts") or {}).items():
             failed_attempt_counts[str(k)] = int(failed_attempt_counts.get(str(k), 0)) + int(v or 0)
@@ -340,7 +340,7 @@ def _extract_parity_rows(
 
 def _is_transport_error_reason(reason: str) -> bool:
     """复用 ``habitat_scorer`` 的统一传输/请求层错误谓词，确保在线与离线 1:1 一致。"""
-    return _is_transport_error_termination(reason)
+    return is_transport_error_termination(reason)
 
 
 def _format_shared_dual_column(
@@ -427,7 +427,7 @@ def summarize_official_benchmark_records(
 ) -> dict[str, Any]:
     """汇总官方基准评测记录，与离线 ``habitat_scorer`` 共用逐子任务分类与聚合逻辑实现 1:1 对账。"""
     bench = normalize_benchmark_name(benchmark)
-    profile = BENCHMARK_PROFILES[parity_profile or _DEFAULT_PARITY_PROFILE[bench]]
+    profile = BENCHMARK_PROFILES[parity_profile or DEFAULT_PARITY_PROFILES[bench]]
     parity_rows = _extract_parity_rows(records, default_benchmark=bench)
     run_configs = [r["run_config"] for r in records if isinstance(r.get("run_config"), Mapping)]
     completed_ok = sum(1 for r in records if r.get("status") == "ok")
@@ -633,7 +633,7 @@ def summarize_official_benchmark_records(
     }
 
 
-def _enrich_episode_record(
+def enrich_episode_record(
     ep: OfficialEpisodeSpec,
     rep: Mapping[str, Any],
     *,
@@ -654,7 +654,7 @@ def _enrich_episode_record(
     }
     enriched_subs: list[dict[str, Any]] = []
     episode_parity_records: list[dict[str, Any]] = []
-    profile_key = run_config.get("parity_profile", {}).get("name") or _DEFAULT_PARITY_PROFILE[ep.benchmark]
+    profile_key = run_config.get("parity_profile", {}).get("name") or DEFAULT_PARITY_PROFILES[ep.benchmark]
     headline_column = BENCHMARK_PROFILES[profile_key].column
     sr_025_flags: list[bool] = []
     sr_100_flags: list[bool] = []
@@ -739,7 +739,7 @@ def _enrich_episode_record(
                 "scene_id": ep.scene_id,
                 "scene_code": ep.scene_code,
                 "episode_id": out_ep_id,
-                "valid_gt": not bool(_goal_input_error(st.goals)),
+                "valid_gt": not bool(goal_input_error(st.goals)),
                 "termination_reason": err_msg,
             }
             for st in ep.subtasks
@@ -851,3 +851,8 @@ def _enrich_episode_record(
             scene_id=ep.scene_id,
         )
     return out_rec
+
+
+_enrich_episode_record = enrich_episode_record
+
+_StrictSameModelChatClientProxy = StrictSameModelChatClientProxy

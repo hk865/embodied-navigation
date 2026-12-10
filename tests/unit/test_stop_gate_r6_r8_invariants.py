@@ -530,7 +530,7 @@ class OfficialProtocolTests(unittest.TestCase):
                                                           mapping=mapping, inline=inline)
                                 if not expand:
                                     self.assertEqual(episodes[0].subtasks[0].input_error, '')
-                                    episodes = official._expand_goat_object_category_pool(episodes, enabled=True)
+                                    episodes = official.expand_goat_object_category_pool(episodes, enabled=True)
                                 st = episodes[0].subtasks[0]
                                 if indexed:
                                     self.assertEqual(st.input_error, '')
@@ -544,7 +544,7 @@ class OfficialProtocolTests(unittest.TestCase):
             root = Path(tmp)
             manifest = root / 'episodes.json'
             manifest.write_text(json.dumps({'episodes': [], **fields}), encoding='utf-8')
-            with patch.object(official, '_run_official_benchmark_locked') as execute:
+            with patch.object(official, 'prepare_official_arm_locked', wraps=official.prepare_official_arm_locked) as execute:
                 with self.assertRaisesRegex(ValueError, 'Invalid frozen parity profile'):
                     official.run_official_benchmark([], scene_dataset_config='scene.json',
                         output_dir=root / 'out', chat_client=None, episodes_manifest=manifest,
@@ -579,16 +579,16 @@ class OfficialProtocolTests(unittest.TestCase):
                            {'parity_profile': {'name': frozen}},
                            {'official_profile_name': frozen, 'parity_profile': {'name': frozen}}):
                 for requested in (None, frozen):
-                    with self.subTest(fields=fields, requested=requested), patch.object(official, '_run_official_benchmark_locked') as execute:
+                    with self.subTest(fields=fields, requested=requested), patch.object(official, 'prepare_official_arm_locked', wraps=official.prepare_official_arm_locked) as execute:
                         run(fields, requested)
                         self.assertEqual(execute.call_args.kwargs['parity_profile'], frozen)
-                with patch.object(official, '_run_official_benchmark_locked') as execute:
+                with patch.object(official, 'prepare_official_arm_locked', wraps=official.prepare_official_arm_locked) as execute:
                     with self.assertRaisesRegex(ValueError, 'conflicts with frozen profile'):
                         run(fields, other)
                     execute.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'conflicts with frozen profile'):
                 run({'official_profile_name': frozen, 'parity_profile': {'name': other}}, None)
-            with patch.object(official, '_run_official_benchmark_locked') as execute:
+            with patch.object(official, 'prepare_official_arm_locked', wraps=official.prepare_official_arm_locked) as execute:
                 run({}, None)
                 self.assertIsNone(execute.call_args.kwargs['parity_profile'])
 
@@ -631,7 +631,7 @@ class OfficialProtocolTests(unittest.TestCase):
         legacy_sha = hashlib.sha256(
             json.dumps(legacy_payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
         ).hexdigest()
-        self.assertEqual(official._episode_sha256(ep_plain), legacy_sha)
+        self.assertEqual(official.episode_sha256(ep_plain), legacy_sha)
 
         goal_geom = official.OfficialGoalObject(
             object_id='o1',
@@ -661,7 +661,7 @@ class OfficialProtocolTests(unittest.TestCase):
                 ),
             ),
         )
-        self.assertNotEqual(official._episode_sha256(ep_geom), legacy_sha)
+        self.assertNotEqual(official.episode_sha256(ep_geom), legacy_sha)
 
 if __name__ == "__main__":
     unittest.main()

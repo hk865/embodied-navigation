@@ -16,8 +16,8 @@ from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 from embodied_navigation.agent.adapters.habitat_runner import runner as runner_module
 from embodied_navigation.agent.adapters.habitat_runner.runner import (
     HabitatAgentRunner,
-    _evaluate_subtask_verification_tool,
-    _has_competing_confusor_detection,
+    evaluate_subtask_verification_tool,
+    has_competing_confusor_detection,
 )
 from embodied_navigation.agent.runtime import AssistantTurn, ToolCall, ToolResult, TurnUsage
 from embodied_navigation.planning.exploration.habitat import (
@@ -43,7 +43,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             surface_m=0.40,
             candidate_scores={"wall mirror": 0.85, "mirror": 0.88},
         )
-        self.assertFalse(_has_competing_confusor_detection([det_wm], "wall mirror", 0.85))
+        self.assertFalse(has_competing_confusor_detection([det_wm], "wall mirror", 0.85))
         # 单检测内部 candidate_scores 竞争分 chair=0.80 vs toilet=0.85 必判混淆
         det_ambig = _make_det(
             "chair",
@@ -52,7 +52,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             surface_m=0.40,
             candidate_scores={"chair": 0.80, "toilet": 0.85},
         )
-        self.assertTrue(_has_competing_confusor_detection([det_ambig], "chair", 0.80))
+        self.assertTrue(has_competing_confusor_detection([det_ambig], "chair", 0.80))
 
         sim = DummySimForSubtaskSwitch(depth_val=0.40)
         goal_chair = HabitatObjectGT("obj_c", "chair", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((0.0, 0.0, 0.0),))
@@ -100,6 +100,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -113,8 +115,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_ambig_chair),
                 mock.patch.object(_builder_mod, "handle_query_pixel_3d", _count_qpx),
             ):
@@ -212,6 +212,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -225,8 +227,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_p),
                 mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_mixed_inspect),
             ):
@@ -250,7 +250,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             empty_det_daemon = types.SimpleNamespace(memory=fake_mem, current_detections=[])
             self.assertIsNone(
-                _evaluate_subtask_verification_tool(
+                evaluate_subtask_verification_tool(
                     tool_name="inspect_vision",
                     tool_res=ToolResult(
                         "iv_ghost",
@@ -307,7 +307,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                     ],
                 },
             )
-            cred = _evaluate_subtask_verification_tool(
+            cred = evaluate_subtask_verification_tool(
                 tool_name="inspect_vision",
                 tool_res=receipt,
                 target_category="chair",
@@ -344,7 +344,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 },
             )
             self.assertIsNone(
-                _evaluate_subtask_verification_tool(
+                evaluate_subtask_verification_tool(
                     tool_name="inspect_vision",
                     tool_res=stale_receipt,
                     target_category="chair",
@@ -426,6 +426,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             runner = HabitatAgentRunner(
+                sim_factory=lambda **_: sim,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td,
@@ -439,8 +441,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                mock.patch.object(runner, "_create_sim", return_value=sim),
-                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_abc),
             ):
                 rep = runner.run_sequential_episode(
@@ -524,6 +524,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td_desc:
             r_desc = HabitatAgentRunner(
+                sim_factory=lambda **_: sim_blue,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_desc,
@@ -537,8 +539,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
-                mock.patch.object(r_desc, "_create_sim", return_value=sim_blue),
-                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_metal_natural),
             ):
                 rep_desc = r_desc.run_sequential_episode(
@@ -594,6 +594,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
         img_spec = HabitatSubtaskSpec("ep_r8_img", "chair", "Find target chair.", stop_radius_m=1.8, max_steps=4)
         with tempfile.TemporaryDirectory() as td_img:
             r_img = HabitatAgentRunner(
+                sim_factory=lambda **_: sim_blue,
+                geodesic_distance=lambda *_: 0.15,
                 scene_dataset_config="dataset",
                 scene_id="00800",
                 output_dir=td_img,
@@ -608,8 +610,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with (
                 mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
-                mock.patch.object(r_img, "_create_sim", return_value=sim_blue),
-                mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                 mock.patch.object(r_img, "_render_reference_goal_image", _render_two_chair_ref),
                 mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_blue_chair),
             ):
@@ -636,7 +636,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             det_chair = _make_det("chair", det_id="V_ch", score=0.92, surface_m=0.49, local_xyz=(0.49, 0.0, 0.55))
             det_book = _make_det("book", det_id="V_bk", score=0.90, surface_m=0.45, local_xyz=(0.45, 0.0, 0.55))
-            cred_book = _evaluate_subtask_verification_tool(
+            cred_book = evaluate_subtask_verification_tool(
                 tool_name="query_pixel_3d",
                 tool_res=ToolResult(
                     "q_bk",
@@ -749,7 +749,7 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                     daemon.latest_disambiguated_target = "chair"
                     daemon.latest_disambiguated_object_id = node_b.object_id
                     daemon.latest_disambiguated_det_id = "V_b"
-                cred = _evaluate_subtask_verification_tool(
+                cred = evaluate_subtask_verification_tool(
                     tool_name="inspect_vision",
                     tool_res=ToolResult(f"iv_c{idx}", "inspect_vision", payload),
                     target_category="chair",
@@ -842,6 +842,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as td:
                 runner = HabitatAgentRunner(
+                    sim_factory=lambda **_: sim,
+                    geodesic_distance=lambda *_: 0.15,
                     scene_dataset_config="dataset",
                     scene_id="00800",
                     output_dir=td,
@@ -855,8 +857,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 )
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                    mock.patch.object(runner, "_create_sim", return_value=sim),
-                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest),
                     mock.patch.object(_builder_mod, "handle_inspect_vision", _fake_iv),
                 ):
@@ -978,6 +978,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             spec = HabitatSubtaskSpec("ep_r9_img", "chair", "Find target chair.", stop_radius_m=1.8, max_steps=4)
             with tempfile.TemporaryDirectory() as td:
                 r = HabitatAgentRunner(
+                    sim_factory=lambda **_: sim_blue,
+                    geodesic_distance=lambda *_: 0.15,
                     scene_dataset_config="dataset",
                     scene_id="00800",
                     output_dir=td,
@@ -997,8 +999,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 )
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim_blue.quat)}),
-                    mock.patch.object(r, "_create_sim", return_value=sim_blue),
-                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(r, "_render_reference_goal_image", _render_two_chair_ref),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest_b),
                     patch_iv,
@@ -1114,6 +1114,8 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
             )
             with tempfile.TemporaryDirectory() as td:
                 r = HabitatAgentRunner(
+                    sim_factory=lambda **_: sim,
+                    geodesic_distance=lambda *_: 0.15,
                     scene_dataset_config="dataset",
                     scene_id="00800",
                     output_dir=td,
@@ -1127,8 +1129,6 @@ class TestPromptStopConcurrencyAndLedger(unittest.TestCase):
                 )
                 with (
                     mock.patch.dict(sys.modules, {"quaternion": types.SimpleNamespace(from_rotation_vector=lambda _v: sim.quat)}),
-                    mock.patch.object(r, "_create_sim", return_value=sim),
-                    mock.patch.object(runner_module, "compute_geodesic_dist", return_value=0.15),
                     mock.patch.object(HabitatWorldDaemon, "ingest_sensor_frame", _ingest),
                 ):
                     rep = r.run_sequential_episode(

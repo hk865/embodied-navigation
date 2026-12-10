@@ -11,6 +11,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from embodied_navigation.agent.contracts.world import EpisodeHostPort, VisionBackend, VisionProvider
+from embodied_navigation.agent.contracts.tools import ToolPlugin, ToolRegistry
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 from ..habitat_episode_metrics import daemon_episode_metrics, merge_runtime_metrics_from_episode
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
@@ -91,66 +93,17 @@ from .runner_belief_sync import (
 )
 from .runner_credentials import (
     resolve_finish_claimed_oid,
-    _MOTION_VERIFICATION_TOOLS,
-    _FAILED_TOOL_STATUSES,
-    _OWNERSHIP_AMBIGUITY_MARGIN_M,
-    _MODAL_SIMILARITY_MIN,
-    _BASIC_COLOR_WORDS,
-    _DESC_STOP_WORDS,
-    _ATTR_SYNONYM_MAP,
-    _MUTUALLY_EXCLUSIVE_ATTR_GROUPS,
-    _ALL_DISCRIMINATING_ATTRS,
-    _NEIGHBOR_SPATIAL_CLAUSE_RE,
-    _confusables_for_target_with_base,
-    _is_confusable_label_for_target,
-    _det_has_competing_candidate_score,
-    _has_competing_confusor_detection,
-    _matching_target_detections,
-    _pixel_hits_detection,
-    _safe_xyz_tuple,
-    _is_object_belief_active_for_target,
-    _detection_world_xyz,
-    _object_anchor_world_xyz,
-    _resolve_unique_object_by_world_xyz,
-    _resolve_unique_detection_object_id,
-    _cosine_sim,
-    _load_rgb_array,
-    _resolve_localized_reference_crop,
-    _extract_reference_foreground_pixels,
-    _save_localized_reference_crop,
-    _masked_rgb_matches_reference,
-    _strip_neighbor_spatial_clauses,
-    _canonicalize_attr_tokens,
-    _masked_rgb_matches_color,
-    _get_instance_embedding,
-    _verify_instance_modality_match,
-    _lookup_current_detection_by_id,
-    _clear_daemon_disambiguation,
-    _extract_disambiguation_binding,
-    _is_executed_disambiguation_receipt,
-    _evaluate_inspect_vision_receipt,
-    _publish_disambiguation_credential,
-    _detect_explicit_visual_contradiction_for_object,
-    _evaluate_subtask_verification_tool,
-)
-
-
-_SUBTASK_FRESH_VERIFICATION_TOOLS: frozenset[str] = frozenset(
-    {
-        "inspect_vision",
-        "query_pixel_3d",
-        "scan_surroundings",
-        "observe_landmark",
-        "navigate_to",
-        "goto_pixel",
-        "maneuver",
-        "traverse_stairs",
-    }
-)
-
-
-_FINISH_LATCH_RECHECK_TOOLS: frozenset[str] = frozenset(
-    {"inspect_vision", "query_pixel_3d", "get_evidence", "query_world", "scan_surroundings"}
+    has_competing_confusor_detection,
+    matching_target_detections,
+    is_object_belief_active_for_target,
+    resolve_unique_detection_object_id,
+    load_rgb_array,
+    resolve_localized_reference_crop,
+    save_localized_reference_crop,
+    evaluate_inspect_vision_receipt,
+    publish_disambiguation_credential,
+    detect_explicit_visual_contradiction_for_object,
+    evaluate_subtask_verification_tool,
 )
 
 
@@ -171,7 +124,8 @@ class HabitatAgentRunner:
         stop_gate_mode: str = "strict",
         max_pre_stop_rejects: int = 2,
         reset_occupancy_per_subtask: bool = False,
-        vision_client: VisionToolClient | None = None,
+        vision_client: VisionBackend | None = None,
+        vision_provider: VisionProvider | None = None,
         vision_enhance_overlay: bool = True,
         vision_score_threshold: float = 0.25,
         vision_fuse_threshold: float = 0.35,
@@ -191,6 +145,9 @@ class HabitatAgentRunner:
         enable_pixel_goal: bool = True,
         approach_profile: str = "standard",
         turn_angle_deg: float = 30.0,
+        sim_factory: Callable[..., EpisodeHostPort] = create_habitat_sim,
+        geodesic_distance: Callable[..., float] | None = None,
+        tool_plugins: Sequence[ToolPlugin] = (),
         gpu_device_id: int = 0,
         seed: int = 42,
         evidence_collectors: Sequence[EvidenceCollector] = (),
@@ -201,6 +158,9 @@ class HabitatAgentRunner:
             raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")
         self.scene_dataset_config = str(scene_dataset_config)
         self.scene_id = str(scene_id)
+        self.tool_plugins = tuple(tool_plugins)
+        self.sim_factory = sim_factory
+        self.geodesic_distance = geodesic_distance
         self.chat_client = chat_client
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -214,7 +174,8 @@ class HabitatAgentRunner:
         self.max_soft_confirm_attempts = max_soft_confirm_attempts
         self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
         self.reset_occupancy_per_subtask = bool(reset_occupancy_per_subtask)
-        self.vision_client = vision_client
+        self.vision_provider = vision_provider
+        self.vision_client = vision_provider if vision_provider is not None else vision_client
         self.vision_enhance_overlay = bool(vision_enhance_overlay)
         self.vision_score_threshold = float(vision_score_threshold)
         self.vision_fuse_threshold = float(vision_fuse_threshold)
@@ -244,7 +205,7 @@ class HabitatAgentRunner:
         self.seed = int(seed)
 
     def _create_sim(self) -> Any:
-        return create_habitat_sim(
+        return self.sim_factory(
             scene_dataset_config=self.scene_dataset_config,
             scene_id=self.scene_id,
             surround_mode=self.surround_mode,
@@ -257,9 +218,9 @@ class HabitatAgentRunner:
     def _on_sim(sim_obj: Any, fn: Callable[[Any], Any]) -> Any:
         return run_on_sim(sim_obj, fn)
 
-    @staticmethod
-    def _geodesic_dist(sim: Any, start_hab: Sequence[float], end_hab: Sequence[float]) -> float:
-        return compute_geodesic_dist(sim, start_hab, end_hab)
+    def _geodesic_dist(self, sim: Any, start_hab: Sequence[float], end_hab: Sequence[float]) -> float:
+        distance = self.geodesic_distance or compute_geodesic_dist
+        return distance(sim, start_hab, end_hab)
 
     def _eval_gt_proximity(
         self,
@@ -715,9 +676,9 @@ class HabitatAgentRunner:
                     and callable(getattr(daemon.vision_client, "embed_image", None))
                 ):
                     # 仅在参考目标经唯一精确定位后对裁切前景计算嵌入，严禁直接对含多实例/背景的整张参考图求嵌入
-                    ref_rgb_init = _load_rgb_array(subtask_ref_path)
+                    ref_rgb_init = load_rgb_array(subtask_ref_path)
                     ref_loc_init = (
-                        _resolve_localized_reference_crop(
+                        resolve_localized_reference_crop(
                             ref_rgb_init,
                             daemon=daemon,
                             target_category=subtask.target_category,
@@ -726,7 +687,7 @@ class HabitatAgentRunner:
                         else None
                     )
                     if ref_rgb_init is not None and ref_loc_init is not None:
-                        crop_path_init = _save_localized_reference_crop(
+                        crop_path_init = save_localized_reference_crop(
                             ref_rgb_init, ref_loc_init[1], subtask_ref_path
                         )
                         if crop_path_init is not None:
@@ -864,6 +825,7 @@ class HabitatAgentRunner:
                     max_pre_stop_rejects=self.max_pre_stop_rejects,
                     enable_pixel_goal=self.enable_pixel_goal,
                     on_attempt_cb=_on_stop_attempt,
+                    **({"surface_measurer": self.vision_provider.measure_surface} if self.vision_provider is not None else {}),
                     evidence_collectors=self.evidence_collectors,
                     evidence_predicates=self.evidence_predicates,
                     max_soft_confirm_attempts=self.max_soft_confirm_attempts,
@@ -998,7 +960,7 @@ class HabitatAgentRunner:
                             or rev_expired
                             or not cand_cred_oid
                             or not subtask_credential.get("modality_matched")
-                            or not _is_object_belief_active_for_target(
+                            or not is_object_belief_active_for_target(
                                 daemon, cand_cred_oid, subtask.target_category
                             )
                         ):
@@ -1056,7 +1018,7 @@ class HabitatAgentRunner:
                             _disarm_finish_latch()
                             return
                         all_dets = getattr(daemon, "current_detections", ())
-                        dets = _matching_target_detections(
+                        dets = matching_target_detections(
                             all_dets,
                             subtask.target_category,
                             min_score=self.vision_score_threshold,
@@ -1067,7 +1029,7 @@ class HabitatAgentRunner:
                         )
                     else:
                         all_dets = getattr(daemon, "current_detections", ())
-                        dets = _matching_target_detections(
+                        dets = matching_target_detections(
                             all_dets,
                             subtask.target_category,
                             min_score=self.vision_score_threshold,
@@ -1084,7 +1046,7 @@ class HabitatAgentRunner:
                             d
                             for d in close_dets
                             if (
-                                (oid_d := _resolve_unique_detection_object_id(
+                                (oid_d := resolve_unique_detection_object_id(
                                     daemon, subtask.target_category, kf_id=cur_kf, det=d
                                 ))
                                 is not None
@@ -1097,7 +1059,7 @@ class HabitatAgentRunner:
                         best_target_score = max(
                             float(getattr(d, "score", 0.0) or 0.0) for d in matched_close
                         )
-                        if _has_competing_confusor_detection(
+                        if has_competing_confusor_detection(
                             all_dets, subtask.target_category, best_target_score
                         ):
                             _disarm_finish_latch()
@@ -1299,7 +1261,7 @@ class HabitatAgentRunner:
                         cred_oid = str(subtask_credential.get("verified_object_id") or "").strip()
                         cred_revoked_belief = False
                         if subtask_credential["issued"] and cred_oid:
-                            if not _is_object_belief_active_for_target(
+                            if not is_object_belief_active_for_target(
                                 daemon, cred_oid, subtask.target_category
                             ):
                                 _revoke_subtask_credential("belief_refuted_or_relabeled")
@@ -1451,17 +1413,21 @@ class HabitatAgentRunner:
                     motion_progress_fn=lambda: int(active_state["primitives_used"]),
                     max_consecutive_zero_motion_turns=12,
                 )
-                for spec, handler in tools:
+                registry = ToolRegistry.from_pairs(tools)
+                for plugin in self.tool_plugins:
+                    registry.register(plugin)
+                for spec, handler in registry.pairs():
                     def _wrap_subtask_tool(
                         fn: Callable[[Any], Any],
                         t_name: str = spec.name,
+                        capabilities: frozenset[str] = registry.get(spec.name).capabilities,
                     ) -> Callable[[Any], Any]:
                         def _wrapped(call_arg: Any) -> Any:
                             # 分派前先按最新地图修订与凭据状态刷新 latch，确保异步/批内修订推进时立即解除旧武装并释放复核额度
-                            if finish_latch_state["armed"] and t_name in _FINISH_LATCH_RECHECK_TOOLS:
+                            if finish_latch_state["armed"] and "recheck" in capabilities:
                                 _refresh_finish_latch(advance_turn=False)
                             # finish_latch 武装后，在工具分派层真正兑现“最多 1 次复核工具额度”（允许 update_belief 反证与 finish_task）
-                            if finish_latch_state["armed"] and t_name in _FINISH_LATCH_RECHECK_TOOLS:
+                            if finish_latch_state["armed"] and "recheck" in capabilities:
                                 if int(finish_latch_state["recheck_calls_used"]) >= 1:
                                     finish_latch_state["recheck_calls_blocked"] = (
                                         int(finish_latch_state["recheck_calls_blocked"]) + 1
@@ -1490,7 +1456,7 @@ class HabitatAgentRunner:
                             prev_prims = int(active_state["primitives_used"])
                             prev_kf = daemon.current_kf_id
                             # 在执行 inspect_vision 前清空旧消歧标志，保证仅本次调用新产生的肯定消歧结论才可生效
-                            if t_name == "inspect_vision":
+                            if "inspect" in capabilities:
                                 daemon.latest_disambiguated_ok = False
                                 daemon.latest_disambiguated_kf = None
                                 daemon.latest_disambiguated_target = None
@@ -1522,7 +1488,7 @@ class HabitatAgentRunner:
                                 ):
                                     _revoke_subtask_credential("frame_changed")
                             # 同帧 update_belief 反证或改标立即撤销对应实例的核验与消歧凭据，绝不等换帧
-                            if t_name == "update_belief" and not bool(getattr(tool_res, "is_error", False)):
+                            if "belief" in capabilities and not bool(getattr(tool_res, "is_error", False)):
                                 ub_payload = getattr(tool_res, "payload", None)
                                 if (
                                     isinstance(ub_payload, Mapping)
@@ -1548,7 +1514,7 @@ class HabitatAgentRunner:
                                         if subtask_credential["issued"] and (
                                             not ub_oid
                                             or ub_oid == cred_bound_oid
-                                            or not _is_object_belief_active_for_target(
+                                            or not is_object_belief_active_for_target(
                                                 daemon, cred_bound_oid, subtask.target_category
                                             )
                                         ):
@@ -1557,7 +1523,7 @@ class HabitatAgentRunner:
 
                             # P0-3：先检查本次视觉/地标回执是否包含针对已签发对象/检测的明确反证，命中先撤销再评估是否允许独立重签
                             contradicted_oids: set[str] = set()
-                            if t_name in ("inspect_vision", "query_pixel_3d", "observe_landmark"):
+                            if "contradiction" in capabilities:
                                 check_pairs: list[tuple[str, str | None]] = []
                                 if subtask_credential["issued"]:
                                     c_oid = str(subtask_credential.get("verified_object_id") or "").strip()
@@ -1569,8 +1535,9 @@ class HabitatAgentRunner:
                                 if d_oid and all(p[0] != d_oid for p in check_pairs):
                                     check_pairs.append((d_oid, d_did))
                                 for chk_oid, chk_did in check_pairs:
-                                    if _detect_explicit_visual_contradiction_for_object(
+                                    if detect_explicit_visual_contradiction_for_object(
                                         tool_name=t_name,
+                                        capabilities=capabilities,
                                         tool_res=tool_res,
                                         daemon=daemon,
                                         target_category=subtask.target_category,
@@ -1597,8 +1564,8 @@ class HabitatAgentRunner:
                             # P0-2：单次 inspect_vision 统一只做一次评估（首题与跨题共用同一结果对象，消除双次签发）
                             excl_frozen = frozenset(contradicted_oids)
                             issued_cred: dict[str, Any] | None = None
-                            if t_name == "inspect_vision":
-                                issued_cred = _evaluate_inspect_vision_receipt(
+                            if "inspect" in capabilities:
+                                issued_cred = evaluate_inspect_vision_receipt(
                                     daemon=daemon,
                                     tool_res=tool_res,
                                     target_category=subtask.target_category,
@@ -1615,10 +1582,11 @@ class HabitatAgentRunner:
                                 )
                             elif (
                                 subtask_credential["required"]
-                                and t_name in _SUBTASK_FRESH_VERIFICATION_TOOLS
+                                and "verify" in capabilities
                             ):
-                                issued_cred = _evaluate_subtask_verification_tool(
+                                issued_cred = evaluate_subtask_verification_tool(
                                     tool_name=t_name,
+                                    capabilities=capabilities,
                                     tool_res=tool_res,
                                     target_category=subtask.target_category,
                                     prev_prims=prev_prims,
@@ -1669,7 +1637,7 @@ class HabitatAgentRunner:
                                 bound_oid = str(
                                     subtask_credential.get("verified_object_id") or ""
                                 ).strip()
-                                if not _is_object_belief_active_for_target(
+                                if not is_object_belief_active_for_target(
                                     daemon, bound_oid, subtask.target_category
                                 ):
                                     _revoke_subtask_credential("belief_refuted_or_relabeled")

@@ -16,8 +16,8 @@ from embodied_navigation.agent.adapters.habitat_official_episodes import (
     OfficialEpisodeSpec,
     OfficialGoalObject,
     OfficialSubtaskGoal,
-    _enrich_episode_record,
-    _expand_goat_object_category_pool,
+    enrich_episode_record,
+    expand_goat_object_category_pool,
     evaluate_official_viewpoints_geodesic,
     export_episodes_manifest,
     load_official_episodes,
@@ -92,7 +92,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
                     goat_object_category_pool=expand_at_load,
                 )
                 if not expand_at_load:
-                    episodes = _expand_goat_object_category_pool(episodes, enabled=True)
+                    episodes = expand_goat_object_category_pool(episodes, enabled=True)
                 subtasks = episodes[0].subtasks
                 self.assertEqual(
                     {goal.object_id for goal in subtasks[0].goals},
@@ -268,7 +268,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             scene_dataset_config="", start_position_hab=(0.0, 0.0, 0.0),
             start_rotation_xyzw=(0.0, 0.0, 0.0, 1.0), subtasks=(subtask,),
         )
-        record = _enrich_episode_record(
+        record = enrich_episode_record(
             episode,
             {"subtasks": [{"subtask_id": "g1", "stop_called": True,
                            "end_gt_geo_m": 0.1, "end_gt_euc_m": 0.1}]},
@@ -305,7 +305,7 @@ class TestEvalHabitatAcademicProtocol(unittest.TestCase):
             "parity_profile": {"name": "hm3d_objectnav_v2"},
             "strict_ingest_parity": True, "ingest_views": "front", "surround_mode": "none",
         }
-        online = _enrich_episode_record(
+        online = enrich_episode_record(
             episode, {"subtasks": [old_row]}, resolved_scene="scene.glb", run_config=run_config,
         )
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,6 +5,63 @@
 > [!NOTE]
 > 下表第 2 节前半部分保留 `2026-11-20` 干净底座时期的 `61` 个 DynaNav/SLAM 逐条详单作历史对照；截至 `2026-12-10`，`tests/unit/` 已扩展为 **`141` 个 `test_*.py` + `12` 个 `*_fixtures.py`**，Python 3.12 全量实测基线见文末第 3 节与新增模块表。
 
+## 主题分支自验
+
+2026-12-11 在 `refactor/orthogonal-core-and-perf` 的 `74884cc` 加 Wave 3 未提交改动上实跑。Wave 0–2 的提交与验收背景见[路线图](../docs/plan/ROADMAP.md)。本次使用 Linux、Python 3.12.3、CPU PyTorch 2.15.0+cpu，以及已挂载数据卷中的冻结 RoboGauge 权重。此检出通过显式的 `PROJECT_DATA_ROOT` 定位该卷。单元发现目录共有 149 份 `test_*.py`。
+
+| 验证范围 | 结果 | 耗时 |
+| --- | --- | --- |
+| 编译生产、脚本和测试源码 | 退出码 0 | — |
+| 指定八个模块 | 150 通过 | 6.398 秒 |
+| 全量串行单测 | 1,535 通过，0 跳过 | unittest 117.824 秒，进程墙钟 118.77 秒 |
+| 同一批单测，四进程 | 四组分别通过 448、311、306、470 项，0 跳过 | 整体墙钟 59.803 秒 |
+| 全量回归 | 57 通过，3 环境跳过，0 失败 | 9.953 秒 |
+
+三个跳过项均来自 `test_dynanav_session_collision.FloorSessionRepair`，原因为 `CPU USD bindings unavailable`。具体方法是 `test_all_floors_session_only_idempotent_and_source_unchanged`、`test_failed_authoring_rolls_back_session_and_restores_edit_target` 和 `test_hidden_tilted_degenerate_or_missing_floor_rejected_before_edits`。
+
+| 同一 AST 规则的测量项 | `74884cc` | Wave 3 工作树 | 当前护栏 |
+| --- | ---: | ---: | --- |
+| 生产和脚本模块中的多模块导入环 | 5 | 0 | 0，另检查模块自环 |
+| 生产源码显式声明的 Protocol | 8 | 20 | 至少 12 |
+| 私有名称导入 | 309 | 160 | 至多 160 |
+| 私有属性补丁 | 77 | 20 | 至多 20 |
+| 最长 Python 脚本行数 | 1,964 | 289 | 至多 290，无 Python 豁免 |
+| SLAM 后端编排壳行数 | 2,560 | 301 | 少于 600 |
+
+最大变动 Python 文件为 `habitat_runner/runner.py`，104,295 字节，仓库护栏为 105,000 字节。四个迁移入口的 `--help` 均与迁移前逐字节一致。`test_world_transport_conformance` 使用公共内存桩核验观测、工具能力、地标证据与共享记忆。`test_benchmark_scorer_conformance` 核验基准加载、评分、汇总、收据次序及场景调度。真实 Habitat/EGL 的缓存收益、评分一致性与端到端吞吐列在[后续验收](../docs/plan/TASKS.md)。
+
+在工作树根目录运行以下命令。
+
+```bash
+PYTHONPATH=src python3 -B -m compileall -q src scripts tests
+PYTHONPATH=src:tests/unit python3 -B -m unittest test_architecture_guards test_world_transport_conformance test_benchmark_scorer_conformance test_pre_stop_gate_conformance test_memory_ir_conformance test_dynanav_agent test_explore_waypoint_client test_slam_backend_backend
+PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
+PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
+```
+
+四进程复跑按测试模块名排序并轮流分组。每个子进程复用同一解释器与数据根。
+
+```bash
+PYTHONPATH=src:tests/unit python3 -B - <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from subprocess import run
+from sys import executable
+from time import perf_counter
+
+modules = sorted(path.stem for path in Path("tests/unit").glob("test_*.py"))
+
+def run_group(index):
+    return run([executable, "-B", "-m", "unittest", "-v", *modules[index::4]]).returncode
+
+start = perf_counter()
+with ThreadPoolExecutor(max_workers=4) as pool:
+    codes = list(pool.map(run_group, range(4)))
+print(round(perf_counter() - start, 3), codes)
+raise SystemExit(any(codes))
+PY
+```
+
 ## 模块定位与架构层级
 
 - 架构层级：不属于七层运行栈（仿真 / 感知与通信 / 定位建图 / 规划 / 控制 / 机器人执行 / Agent 接口），而是横跨全仓的**离线验证层**。

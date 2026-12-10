@@ -4,6 +4,10 @@ import math
 
 import numpy as np
 
+from embodied_navigation.common.geometry.pose_buffer import DEFAULT_MAX_PAIR_DT_S
+from embodied_navigation.common.geometry.rigid import (
+    DEFAULT_EXTRINSIC_TOLERANCE, finite_float, rounded,
+)
 from embodied_navigation.common.state_contract import FORBIDDEN_POSE_SOURCES
 
 SCHEMA_VERSION = 1
@@ -15,7 +19,6 @@ OCCUPIED = 1
 UNKNOWN = -1
 
 DEFAULT_RESOLUTION_M = 0.05
-DEFAULT_MAX_PAIR_DT_S = 0.10
 DEFAULT_MAX_POSE_SIM_AGE_S = 0.25
 DEFAULT_MAX_POSE_WALL_AGE_S = 0.50
 DEFAULT_BAND_WIDTH_M = 0.30
@@ -25,7 +28,6 @@ DEFAULT_FLOOR_QUANTILE = 0.05
 DEFAULT_MAX_HEIGHT_M = 2.2
 DEFAULT_MAX_RANGE_M = 12.0
 DEFAULT_MAX_SENSOR_RANGE_M = 20.0
-DEFAULT_EXTRINSIC_TOLERANCE = 1e-3
 MIN_OBSTACLE_CLEARANCE_M = 0.15
 FREE_FLOOR_BELOW_M = 0.20
 # Credible ground evidence. A low percentile is only a floor candidate; it
@@ -93,19 +95,7 @@ UNKNOWN_ESTIMATE_DEFINITION = (
 NEIGHBOURS_8 = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
 
 
-def _finite_float(value, name):
-    """Return value as a finite float or raise ValueError."""
-    if isinstance(value, bool) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise ValueError(f"{name} must be a finite number")
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError(f"{name} must be a finite number")
-    return number
-
-
-def _optional_finite_float(value, name):
+def optional_finite_float(value, name):
     """Return a finite float, or None when absent or non-finite.
 
     Optional clock and age inputs may be absent. A present but non-finite
@@ -124,14 +114,7 @@ def _optional_finite_float(value, name):
     return number if math.isfinite(number) else None
 
 
-def _round(value, digits=6):
-    """Round a float for a JSON receipt, preserving None."""
-    if value is None:
-        return None
-    return round(float(value), digits)
-
-
-def _as_point_array(points, name="points"):
+def as_point_array(points, name="points"):
     """Return a finite (N, 3) float64 copy of a declared point cloud."""
     try:
         array = np.asarray(points, dtype=float)
@@ -142,7 +125,7 @@ def _as_point_array(points, name="points"):
     return np.array(array, dtype=float, copy=True)
 
 
-def _frame_name(frame):
+def frame_name(frame):
     """Normalise and validate a declared point-cloud frame."""
     if frame is None:
         raise ValueError(
@@ -160,7 +143,7 @@ def _frame_name(frame):
     return name
 
 
-def _free_mode(mode):
+def free_mode_name(mode):
     """Normalise and validate an observed-free construction mode."""
     if mode is None:
         return DEFAULT_FREE_MODE
@@ -184,7 +167,7 @@ def validate_map_cloud_source(source):
     return source
 
 
-def _check_source(source, forbidden, name):
+def check_source(source, forbidden, name):
     """Reject a forbidden (ground-truth) source name; return a clean name."""
     if not isinstance(source, str) or not source.strip():
         raise ValueError(f"{name} must be a non-empty string")

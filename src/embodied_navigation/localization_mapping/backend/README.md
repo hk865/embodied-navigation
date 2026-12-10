@@ -18,7 +18,11 @@ D 路径（DynaNav/Isaac，FAST-LIVO2 前端）的点云 SLAM 后端：消费 FA
 - `odom`：前端里程计固定系（`camera_init`）；`body`：前端估计的本体系；`lidar`：关键帧点云所在的传感器系；`world`：地图系。建图模式下 `world` 等于首帧 `odom`，重定位模式下 `world` 是先验地图的系。
 - `T_target_source`（ICP 结果）把 source 点云变换到 target 系；后端输出 `C = T_world_odom`，满足 `T_world_body = C @ T_odom_body`。
 
-## 当前文件夹结构
+## 主题分支的组合后端（2026-12-11）
+
+`refactor/orthogonal-core-and-perf` 的 301 行编排壳把输入交给 `ScanPreprocessor`，回环候选与准入由 `LoopProposer` 和 `LoopVerifierGate` 管理，`OptimizationScheduler` 分别执行图、滑窗和全局优化。四种因子共享关键帧身份，`ProprioPreint` 接受本体观测器的 `ProprioMotionPrior`。配置从字典和 JSON 加载时保留原扁平键和顶层属性，轨迹评估在共用数值计算上保留各自的采样、单位和输出字段。[因子图](factor_graph.py) · [组合配置](config.py) · [评估助手](trajectory_metrics.py)
+
+## 历史文件夹结构
 
 ```text
 src/embodied_navigation/localization_mapping/backend/

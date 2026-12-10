@@ -25,6 +25,7 @@ import uuid
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from embodied_navigation.common.runtime_io import atomic_write_json, read_json as read_runtime_json
 from embodied_navigation.common.geometry import pose_transform
 from embodied_navigation.perception.pose_velocity import update_pose_velocity
 from embodied_navigation.planning.pct.measured_tomogram import DEFAULT_MAX_GRID_CELLS
@@ -47,17 +48,12 @@ ALLOWED_POSE_SOURCES = ('livo_post_vio', BACKEND_POSE_SOURCE, 'simulation_truth'
 
 
 def read_json(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return {}
+    return read_runtime_json(path, {})
 
 
-def atomic_json(path, value):
-    path = Path(path)
-    temporary = path.with_name(path.name + '.worker.tmp')
-    temporary.write_text(json.dumps(value, allow_nan=False))
-    temporary.replace(path)
+
+def atomic_json(path, payload):
+    atomic_write_json(path, payload, allow_nan=False)
 
 
 def read_yaw_query(mailbox, run_id, expected_pose_source='livo_post_vio'):

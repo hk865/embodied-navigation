@@ -252,7 +252,7 @@ def _normalize_goal_entry(raw_goal: Mapping[str, Any], default_category: str) ->
     )
 
 
-def _goal_input_error(goals: Sequence[OfficialGoalObject]) -> str:
+def goal_input_error(goals: Sequence[OfficialGoalObject]) -> str:
     if not goals:
         return "missing_goal_instances"
     if any(goal.position_hab is None for goal in goals):
@@ -389,7 +389,7 @@ def _parse_single_goal_subtasks(
             goal_type="object",
             instruction=instr,
             goals=norm_goals,
-            input_error=_goal_input_error(norm_goals),
+            input_error=goal_input_error(norm_goals),
             stop_radius_m=float(stop_radius_m),
             max_primitive_steps=int(max_primitive_steps),
             official_geodesic_m=(float(geo_opt) if geo_opt is not None else None),
@@ -533,7 +533,7 @@ def _parse_goat_subtasks(
         ig_pos: tuple[float, float, float] | None = None
         ig_rot: tuple[float, float, float, float] | None = None
         ig_hfov: float | None = None
-        input_error = _goal_input_error(norm_goals)
+        input_error = goal_input_error(norm_goals)
         if goat_object_category_pool and goal_type == "object" and category_pool is None:
             input_error = "missing_full_object_category_pool"
         if goal_type == "image":
@@ -829,13 +829,13 @@ def evaluate_official_viewpoints_geodesic(
     }
 
 
-def _episode_artifact_path(output_root: Path, ep: OfficialEpisodeSpec) -> Path:
+def episode_artifact_path(output_root: Path, ep: OfficialEpisodeSpec) -> Path:
     scene_dir = _sanitize_token(ep.scene_code or Path(ep.scene_id).stem, "scene")
     ep_name = _sanitize_token(ep.episode_id, "episode")
     return output_root / "episodes" / scene_dir / f"{ep_name}.json"
 
 
-def _episode_sha256(ep: OfficialEpisodeSpec) -> str:
+def episode_sha256(ep: OfficialEpisodeSpec) -> str:
     """计算单个归一化 ``OfficialEpisodeSpec`` 的确定性 SHA-256 内容指纹。"""
     payload = asdict(ep)
     for st in payload.get("subtasks") or ():
@@ -928,7 +928,7 @@ def export_episodes_manifest(
                 "scene_code": ep.scene_code,
                 "episode_id": ep.episode_id,
                 "occurrence_index": occ,
-                "episode_sha256": _episode_sha256(ep),
+                "episode_sha256": episode_sha256(ep),
                 "subtasks_count": len(ep.subtasks),
                 "goal_types": [st.goal_type for st in ep.subtasks],
             }
@@ -968,7 +968,7 @@ def select_episodes_from_manifest(
     by_id: dict[tuple[str, str, str], list[int]] = {}
     by_code_id: dict[tuple[str, str, str], list[int]] = {}
     for idx, ep in enumerate(pool):
-        sha = _episode_sha256(ep)
+        sha = episode_sha256(ep)
         by_sha.setdefault((ep.benchmark, ep.scene_id, ep.episode_id, sha), []).append(idx)
         by_code_sha.setdefault((ep.benchmark, ep.scene_code, ep.episode_id, sha), []).append(idx)
         by_id.setdefault((ep.benchmark, ep.scene_id, ep.episode_id), []).append(idx)
@@ -1015,7 +1015,7 @@ def select_episodes_from_manifest(
     return selected
 
 
-def _build_episode_subtask_specs(
+def build_episode_subtask_specs(
     ep: OfficialEpisodeSpec, *, max_steps: int | None = 120
 ) -> list[HabitatSubtaskSpec]:
     """将官方 episode 子任务转换为执行器所需的有限步预算任务规格。"""
@@ -1031,3 +1031,12 @@ def _build_episode_subtask_specs(
         )
         for st in ep.subtasks
     ]
+
+
+_build_episode_subtask_specs = build_episode_subtask_specs
+
+_goal_input_error = goal_input_error
+
+_episode_sha256 = episode_sha256
+
+_episode_artifact_path = episode_artifact_path

@@ -9,7 +9,7 @@ from unittest.mock import NonCallableMock
 import numpy as np
 
 from embodied_navigation.agent.runtime import ToolCall, ToolResult
-from embodied_navigation.agent.tools.embodied_tools.context import _ToolContext
+from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.observation_views import (
     VIEW_BY_NAME,
     backproject_pixel_3d,
@@ -123,12 +123,12 @@ def get_object_verification_state(daemon: Any, object_id: str) -> str:
         return "unverified"
     graph = getattr(memory, "graph", None)
     objects = getattr(graph, "objects", None)
-    meta_map = getattr(memory, "_object_meta", None)
+    read_meta = getattr(memory, "object_metadata", None)
     if not isinstance(objects, dict) or oid not in objects:
         return "unverified"
     node = objects[oid]
     node_label = str(getattr(node, "label", "") or "").strip()
-    meta = meta_map.get(oid) if isinstance(meta_map, dict) else None
+    meta = read_meta(oid) if callable(read_meta) else None
     if meta is None:
         return "sensor_verified" if _is_sensor_producer(getattr(node, "producer", ""), daemon=daemon) else "unverified"
     if str(getattr(meta, "epistemic_status", "")).strip().lower() == "refuted":
@@ -581,7 +581,7 @@ def _goal_for_memory_object(
                 )
                 if proj is not None:
                     (gx, gy), _ = proj
-                    support_z_fn = getattr(memory, "_support_z_for_object", None)
+                    support_z_fn = getattr(memory, "support_z_for_object", None)
                     gz = float(support_z_fn(node)) if callable(support_z_fn) else float(node.world_center_xyz[2])
                     goal_mem = [float(gx), float(gy), gz]
         elif node is not None:
@@ -598,7 +598,7 @@ def _goal_for_memory_object(
             )
             if proj is not None:
                 (gx, gy), _ = proj
-                support_z_fn = getattr(memory, "_support_z_for_object", None)
+                support_z_fn = getattr(memory, "support_z_for_object", None)
                 gz = float(support_z_fn(node)) if callable(support_z_fn) else float(node.world_center_xyz[2])
                 goal_mem = [float(gx), float(gy), gz]
 
@@ -614,7 +614,7 @@ def _goal_for_memory_object(
         )
         if proj is not None:
             (gx, gy), _ = proj
-            support_z_fn = getattr(memory, "_support_z_for_object", None)
+            support_z_fn = getattr(memory, "support_z_for_object", None)
             gz = float(support_z_fn(node)) if callable(support_z_fn) else float(node.world_center_xyz[2])
             goal_mem = [float(gx), float(gy), gz]
         else:
@@ -908,7 +908,7 @@ def _annotate_pixel_projection(
     return projected
 
 
-def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """向持久 object_id、候选前沿/记忆物体/楼梯 ID 或三维航点导航。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -1050,7 +1050,7 @@ def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     if selected_stair_dir is not None and ctx.step_stairs_fn is not None:
         exec_info = ctx.step_stairs_fn(selected_stair_dir, selected_stair_xy)
     else:
-        exec_info = ctx.step_goal_fn(goal_mem)
+        exec_info = ctx.actuator.submit_goto(goal_mem)
     norm_exec = _normalize_navigation_outcome(exec_info, requested_goal_xyz=goal_mem)
     daemon.memory.record_attempt(
         "goto",
@@ -1123,7 +1123,7 @@ def handle_navigate_to(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_scan_surroundings(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """原地旋转环视并吸收产生的视觉与空间观测，显式回显请求角度与实际量化角度。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -1194,7 +1194,7 @@ def handle_scan_surroundings(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_maneuver(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """执行有界离散前进或原地转向步进，严格拦截非正 steps 并标注 motion_type。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -1332,7 +1332,7 @@ def handle_maneuver(ctx: _ToolContext, call: ToolCall) -> ToolResult:
     )
 
 
-def handle_traverse_stairs(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_traverse_stairs(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """沿附近楼梯上行或下行至相邻楼层。"""
     if ctx.step_stairs_fn is None:
         return ToolResult(
@@ -1396,7 +1396,7 @@ def handle_traverse_stairs(ctx: _ToolContext, call: ToolCall) -> ToolResult:
 
 
 def resolve_pixel_query(
-    ctx: _ToolContext,
+    ctx: ToolContext,
     call: ToolCall,
 ) -> tuple[dict[str, Any] | None, ToolResult | None, Any]:
     """校验并将二维视图中的像素反投影至公制三维世界坐标，同时附带表面命中告警。"""
@@ -1473,7 +1473,7 @@ def resolve_pixel_query(
             None,
         )
 
-    obs = daemon.sim.get_sensor_observations()
+    obs = daemon.read_observation()
     base_depth = obs.get("depth_sensor") if isinstance(obs, dict) else None
     if base_depth is not None and hasattr(base_depth, "shape") and len(base_depth.shape) >= 2:
         img_h, img_w = int(base_depth.shape[0]), int(base_depth.shape[1])
@@ -1555,7 +1555,7 @@ def resolve_pixel_query(
     return projected, None, obs
 
 
-def handle_query_pixel_3d(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_query_pixel_3d(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """在不执行运动步进的前提下，将像素 [x, y] 反投影至世界三维坐标。"""
     projected, err_res, _obs = resolve_pixel_query(ctx, call)
     if err_res is not None or projected is None:
@@ -1607,7 +1607,7 @@ def _analytic_standoff_xy(
     )
 
 
-def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
+def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """沿可通行 NavMesh 向反投影得到的像素目标位置导航。"""
     daemon = ctx.daemon
     target_label = ctx.active_target_getter()
@@ -1723,7 +1723,7 @@ def handle_goto_pixel(ctx: _ToolContext, call: ToolCall) -> ToolResult:
             is_error=False,
         )
 
-    exec_info = ctx.step_goal_fn(goal_mem)
+    exec_info = ctx.actuator.submit_goto(goal_mem)
     norm_exec = _normalize_navigation_outcome(exec_info, requested_goal_xyz=goal_mem)
     daemon.memory.record_attempt(
         "goto_pixel",

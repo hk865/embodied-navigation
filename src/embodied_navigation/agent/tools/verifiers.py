@@ -46,7 +46,7 @@ from .verifier_surface_checks import (
 )
 from .verifier_surface_checks import ReadOnlySurfaceCheckMixin
 from .stop_pipeline.clearance import clearance_findings
-from .stop_pipeline.policies import BoundedAttemptBudget, Challenge, select_policy
+from .stop_pipeline.policies import BoundStopPolicy, BoundedAttemptBudget, Challenge, select_policy
 from .stop_pipeline.predicates import evaluate_predicates, label_findings
 from .stop_pipeline.resolver import IdentityResolver, Resolution
 from .stop_pipeline.types import EvidenceBundle, EvidenceCollector, Predicate, ResolvedClaim
@@ -631,7 +631,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
     def __call__(self, call: ToolCall) -> FinishCheckResult:
         """按显式模式分派严格门或多观测二次确认软门禁。"""
         policy = select_policy(self.pre_stop_sensor_gate, self.stop_gate_mode)
-        return policy.evaluate(self, call)
+        return BoundStopPolicy(policy, self)(call)
 
     def _strict_call(self, call: ToolCall, *, bypass: bool = False) -> FinishCheckResult:
         default_claim_key = self._normalized_target_key()

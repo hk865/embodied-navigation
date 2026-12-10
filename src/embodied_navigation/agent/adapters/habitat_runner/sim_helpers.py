@@ -25,6 +25,10 @@ EXECUTOR_MODE = "privileged_navmesh_follower"
 EXECUTOR_MODE_NOTE = "Habitat NavMesh simulation proxy for future real LiDAR SLAM + 3D PCT/SCAN execution"
 
 
+class ReferenceStateRestoreError(RuntimeError):
+    """参考相机采集结束后无法恢复共享仿真状态。"""
+
+
 def empty_radius_flags() -> dict[str, bool]:
     """返回初始化后的多半径评估标志字典。"""
     return {name: False for name, _, _ in DEFAULT_PARITY_COLUMNS}
@@ -124,8 +128,6 @@ def record_accepted_viewpoint_stop(
     state: dict[str, Any], geodesic_m: float, stop_radius_m: float, *, is_first: bool,
 ) -> None:
     """按该子任务的合法视点半径登记已执行的 STOP。"""
-    from ..habitat_official_episodes import is_official_viewpoint_reached
-
     if is_official_viewpoint_reached(geodesic_m, stop_radius_m):
         state["stop_verified_gt"] = True
         state["oracle_reached"] = True
@@ -284,8 +286,6 @@ def render_reference_goal_image(
                     else:
                         agent.set_state(st_orig)
             except Exception as exc:
-                from embodied_navigation.agent.adapters.habitat_scene_pool import ReferenceStateRestoreError
-
                 raise ReferenceStateRestoreError("reference sensor or pose restoration failed") from exc
 
     rgb_arr = on_sim_fn(sim, _capture_ref)

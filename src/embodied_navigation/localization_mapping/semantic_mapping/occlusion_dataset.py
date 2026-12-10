@@ -8,8 +8,37 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from embodied_navigation.localization_mapping.backend.keyframes import transform_points
+from embodied_navigation.common.geometry import transform_points
 from .core import validate_rigid_pose
+
+
+@dataclass(frozen=True)
+class CandidateOcclusionInput:
+    """查询 Top-K 检索列表中的单个候选条目。"""
+
+    candidate_id: str
+    instance_id: str
+    target_xyz_w: tuple[float, float, float]
+    patch_score: float
+    gt_visible: bool
+    target_entity_id: str | None = None
+    surface_points_w: tuple[tuple[float, float, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class OcclusionPairSample:
+    """单个冻结因果前缀 ``(query, viewpoint)`` 评测样本对。"""
+
+    sample_id: str
+    query_timestamp_ns: int
+    viewpoint_origin_w: tuple[float, float, float]
+    gt_instance_id: str
+    candidates: tuple[CandidateOcclusionInput, ...]
+    as_of_ns: int | None = None
+    scene_id: str = ""
+    query_id: str = ""
+    viewpoint_id: str = ""
+    snapshot_id: str = ""
 
 
 def _frozen_array(value, dtype=np.float64):
@@ -112,7 +141,6 @@ def load_frozen_scenes(raw: Mapping[str, Any]) -> Mapping[str, FrozenScene]:
 
 
 def resolve_local_sample(sample, scene):
-    from .occlusion_eval import CandidateOcclusionInput, OcclusionPairSample
 
     for key in ("scene_id", "query_id", "viewpoint_observation_id"):
         if not isinstance(sample[key], str) or not sample[key].strip():
