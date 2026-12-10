@@ -55,7 +55,7 @@ from embodied_navigation.agent.tools.habitat_scorer import (
 )
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.perception.vision_tools import VisionToolClient
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
     hab_to_mem,

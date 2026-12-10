@@ -21,7 +21,7 @@ from embodied_navigation.agent.adapters.habitat_runner.runner import (
     invalidate_subtask_confirmed_beliefs,
 )
 from embodied_navigation.agent.runtime import AssistantTurn, ToolCall, ToolResult, TurnUsage
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
 )

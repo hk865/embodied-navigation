@@ -23,21 +23,23 @@ from embodied_navigation.localization_mapping.semantic_mapping.backend_adapter i
     _resolve_rgb_entry_path,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
-    AsyncDecisionRunner,
-    FastSentinelClient,
+from embodied_navigation.common.llm_config import (
     LlmClientConfig,
     MAX_IMAGE_UPLOAD_BYTES,
-    SentinelVerdict,
-    _detect_image_mime,
-    _encode_image_part,
-    _read_key_file,
-    _redact_sensitive,
-    _redact_url,
-    build_visual_first_messages,
+    detect_image_mime as _detect_image_mime,
+    encode_image_part as _encode_image_part,
+    read_key_file as _read_key_file,
+    redact_sensitive as _redact_sensitive,
+    redact_url as _redact_url,
     validate_image_path,
 )
-from embodied_navigation.planning.exploration.sentinel_coordinator import (
+from embodied_navigation.agent.runtime.sentinel_transport import (
+    AsyncDecisionRunner,
+    FastSentinelClient,
+    SentinelVerdict,
+    build_visual_first_messages,
+)
+from embodied_navigation.agent.adapters.sentinel_coordinator import (
     SentinelCoordinator,
 )
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
@@ -518,11 +520,10 @@ class MailboxInterleavingAndCoordinatorThrottleTests(unittest.TestCase):
                     "interactive_mailbox": str(mailbox),
                 }
             )
-            orig_drain = tracker._drain_inbox
+            orig_drain = tracker.drain_inbox
 
             def interleaved_drain(now_wall=None):
-                # Simulate _drain_inbox completing when inbox was empty, then two submits
-                # land BEFORE poll_request reads request.json!
+                # 模拟收件箱刚清空、尚未读取请求时两个新动作同时提交。
                 orig_drain(now_wall)
                 waypoint_mailbox.submit(
                     mailbox,
@@ -537,10 +538,10 @@ class MailboxInterleavingAndCoordinatorThrottleTests(unittest.TestCase):
                     pose_source="lio_estimate",
                 )
 
-            with mock.patch.object(tracker, "_drain_inbox", side_effect=interleaved_drain):
+            with mock.patch.object(tracker, "drain_inbox", side_effect=interleaved_drain):
                 tracker.poll_request(now_wall=10.0)
 
-            # Second poll_request runs normal _drain_inbox and must consume 1 -> 2 cleanly
+            # 下一次轮询须按序消费两个请求。
             tracker.poll_request(now_wall=10.05)
 
             receipts = [

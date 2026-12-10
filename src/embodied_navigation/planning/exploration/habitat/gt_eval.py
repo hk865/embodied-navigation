@@ -1,4 +1,4 @@
-"""Private semantic ground-truth scanner and geodesic evaluation metrics."""
+"""评测器私有的语义真值扫描与测地评分。"""
 
 from __future__ import annotations
 
@@ -10,14 +10,12 @@ import numpy as np
 
 from .geometry import hab_to_mem
 
-# ---------------------------------------------------------------------------
-# Private Semantic Ground-Truth Scanner (Strictly Hidden from Agent!)
-# ---------------------------------------------------------------------------
+# 评分器私有的语义真值扫描。
 
 
 @dataclass(frozen=True)
 class HabitatObjectGT:
-    """Private ground-truth 3D surface points, centroid, and visible viewpoints of one HM3D object."""
+    """保存某个 HM3D 实例的真值表面、中心和可见视点。"""
 
     object_id: str
     category: str
@@ -34,12 +32,7 @@ def is_geodesic_target_reached(
     *,
     viewpoint_tol_m: float | None = None,
 ) -> bool:
-    """True iff agent is both geodesically close to an unoccluded viewpoint AND within stop radius.
-
-    Enforces two simultaneous invariants:
-    1. ``euc_to_obj_m <= stop_radius_m`` — success zone never exceeds the promised stop radius.
-    2. ``geo_to_vp_m <= vp_tol`` — strictly prevents through-wall Euclidean false positives.
-    """
+    """同时满足可见视点测地距离和物体停止半径时判为成功。"""
     r = float(stop_radius_m)
     vp_tol = min(1.0, r * 0.6) if viewpoint_tol_m is None else float(viewpoint_tol_m)
     return (
@@ -51,7 +44,7 @@ def is_geodesic_target_reached(
 
 
 def compute_spl(success: bool, optimal_geo_m: float, traveled_m: float) -> float:
-    """Compute honest Habitat SPL without cross-floor or zero-optimal inflation."""
+    """根据最优测地长度和实际行程计算成功加权路径长度。"""
     if not success or not math.isfinite(optimal_geo_m) or optimal_geo_m < 0.0:
         return 0.0
     tr = max(0.0, float(traveled_m))
@@ -60,7 +53,7 @@ def compute_spl(success: bool, optimal_geo_m: float, traveled_m: float) -> float
     return float(optimal_geo_m / max(optimal_geo_m, tr))
 
 
-def _dedup_viewpoints(
+def dedup_viewpoints(
     vps: Sequence[tuple[float, float, float]],
     *,
     min_spacing_m: float = 0.4,
@@ -88,11 +81,7 @@ def build_private_hm3d_gt(
     min_pixels: int = 180,
     max_view_dist_m: float = 3.5,
 ) -> dict[str, list[HabitatObjectGT]]:
-    """Build private 3D object ground truth by sampling navigable viewpoints on GPU.
-
-    Never exposed to the agent; used exclusively for computing honest NavMesh
-    optimal geodesic length, OSR, SR, and SPL.
-    """
+    """从可通行视点采样构建私有三维真值，仅供评测器计算导航指标。"""
     import quaternion
 
     sem = sim.semantic_scene
@@ -108,7 +97,7 @@ def build_private_hm3d_gt(
         if isinstance(raw_sem_id, int) and not isinstance(raw_sem_id, bool):
             sem_int = raw_sem_id
         else:
-            # Fallback for HM3D object IDs like "chair_149" -> numeric semantic id 149
+            # 从实例标识末尾解析数值语义标签。
             try:
                 sem_int = int(str(obj.id).split("_")[-1])
             except ValueError:
@@ -125,7 +114,7 @@ def build_private_hm3d_gt(
     accum_surf_mem: dict[int, list[tuple[float, float, float]]] = {}
     accum_vps: dict[int, list[tuple[float, float, float]]] = {}
 
-    # Sample navigable points and 4 cardinal yaw orientations per point
+    # 对每个可通行位置采样四个正交朝向。
     for _ in range(num_samples):
         pt = np.asarray(sim.pathfinder.get_random_navigable_point(), dtype=np.float64)
         if not np.all(np.isfinite(pt)):
@@ -141,8 +130,7 @@ def build_private_hm3d_gt(
             depth_img = obs["depth_sensor"]
             h, w = depth_img.shape[:2]
             fx = (0.5 * w) / math.tan(math.radians(hfov_deg) * 0.5)
-            # Agent forward in Habitat at yaw around +Y: (-sin(yaw), 0, -cos(yaw))
-            # Right in Habitat: (cos(yaw), 0, -sin(yaw))
+            # 计算 Habitat 坐标系的水平前向量与右向量。
             fwd = np.array([-math.sin(yaw), 0.0, -math.cos(yaw)], dtype=np.float64)
             right = np.array([math.cos(yaw), 0.0, -math.sin(yaw)], dtype=np.float64)
             up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
@@ -157,7 +145,7 @@ def build_private_hm3d_gt(
                 if int(np.sum(mask)) < min_pixels:
                     continue
                 ys, xs = np.nonzero(mask)
-                # Subsample up to 40 pixels for accurate 3D surface & centroid
+                # 每次观测最多采样约四十个像素，用于估计表面和中心。
                 step_s = max(1, len(ys) // 40)
                 ys = ys[::step_s]
                 xs = xs[::step_s]
@@ -195,7 +183,7 @@ def build_private_hm3d_gt(
     for uid_i, pts_list in accum_pts.items():
         oid, cname = id_to_cat[uid_i]
         center_hab = np.median(np.vstack(pts_list), axis=0)
-        vps = _dedup_viewpoints(accum_vps.get(uid_i, []))
+        vps = dedup_viewpoints(accum_vps.get(uid_i, []))
         if not vps:
             continue
         by_cat.setdefault(cname, []).append(

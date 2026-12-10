@@ -123,7 +123,7 @@ flowchart LR
   end
 
   DAEMON --> VT["perception/vision_tools.py (SAM3 + SigLIP :8114)"]
-  DAEMON --> OCC["habitat_memory_runner/occupancy_grid.py (swept_clearance / observed_support_height)"]
+  DAEMON --> OCC["planning/exploration/habitat/occupancy_grid.py (swept_clearance / observed_support_height)"]
   EPI --> SCR["agent/tools/habitat_scorer.py (evaluate_subtask_parity / replay_run_directory)"]
 ```
 
@@ -219,7 +219,7 @@ flowchart LR
   DYN["agent/adapters/dynanav_adapter.py (DynaNavAdapter / 邮箱驱动运行时)"] <-->|"1.下发/读回执"| WM["waypoint_mailbox.py (inbox/receipts/observation)"]
   WM <--> NW["native_waypoints.py (NativeWaypointTracker: action_epoch + run_continues)"]
   DYN -->|"2.构造 ActiveTaskSegment + fork_capture_time_s"| ARB["agent/runtime/arbiter.py (EventDrivenTaskArbiter / TaskEvent)"]
-  ARB <-->|"3.按需 Fork 与水位线校验"| LAC["planning/exploration/llm_agent_client.py (AsyncDecisionRunner + completed_watermark)"]
+  ARB <-->|"3.按需 Fork 与水位线校验"| LAC["agent/runtime/sentinel_transport.py (AsyncDecisionRunner + completed_watermark)"]
   SC["sentinel_coordinator.py (stop_as_cancel + CANCEL)"] --> LAC
 ```
 
@@ -268,7 +268,7 @@ flowchart LR
 |---|---|---|---|
 | `agent/runtime/arbiter.py` | `EventDrivenTaskArbiter` / 数据结构 | `dynamic_block_distance_m=1.5`, `loop_jump_replan_m=0.75`, `target_preempt_confidence=0.75`, `max_fork_in_flight_s=1.5`, `max_future_skew_s=0.05` | 运行期任何 `STOP` 强制转可恢复 `cancel`；暴露 `ephemeral_cont_count`, `fork_triggers` |
 | `agent/adapters/dynanav_adapter.py` | `DynaNavAdapter` | `max_verdict_age_s=1.2`, `step_timeout_s=20.0`, 禁读 `FORBIDDEN_POSE_SOURCES` | `index.jsonl` 未同步时暂扣 `rgb_live`；被抢占返回 `superseded_by_newer_action` |
-| `planning/exploration/llm_agent_client.py` | `AsyncDecisionRunner` | `stale_policy='completed_watermark'`, `max_verdict_age_s`, `max_future_skew_s=0.05` | 丢弃统计 `expired_verdicts_dropped`, `future_verdicts_dropped`, `stale_completed_dropped` |
+| `agent/runtime/sentinel_transport.py` | `AsyncDecisionRunner` | `stale_policy='completed_watermark'`, `max_verdict_age_s`, `max_future_skew_s=0.05` | 丢弃统计 `expired_verdicts_dropped`, `future_verdicts_dropped`, `stale_completed_dropped` |
 | `simulation/dynanav/native_waypoints.py` | `NativeWaypointTracker` | `run_continues=(action != "stop")` | 区分可恢复中断与终止停车 |
 
 ---

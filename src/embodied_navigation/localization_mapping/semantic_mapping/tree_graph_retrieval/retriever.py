@@ -10,6 +10,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from ..memory_ir import SubmapPoseEvent
+
 from embodied_navigation.common.geometry import wrap_angle
 
 from ..causal_memory import CausalMemoryLedger
@@ -29,7 +31,6 @@ from ._common import (
     _label_match_score,
     _tokenize,
     _transform_point,
-    prepare_submap_poses,
 )
 from .graph import (
     GraphEdge,
@@ -119,6 +120,11 @@ class TreeGraphRetriever:
         self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
         self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
 
+    def segment_parents_for_observation(self, observation_id: str) -> tuple[str, ...]:
+        """返回源观测在树中已登记的轨迹段父节点。"""
+        segment = self._obs_seg_id.get(observation_id)
+        return (segment,) if segment is not None else ()
+
     @staticmethod
     def _region_ids(meta, submap_id, room_label=None):
         floor = str(meta.get("floor_id") or meta.get("floor_label") or "floor_0")
@@ -168,25 +174,20 @@ class TreeGraphRetriever:
         traj_edges_raw: list[dict[str, Any]] = list(prefix.get("trajectory_chain", ()))
         # B3 的 query_prefix 仅选择当前解析到的位姿；此处索引所有源数据已可用的历史先验，
         # 以确保先在较晚位姿同步后再执行历史回溯查询时，与直接同步看到一致的证据。
-        priors_raw = [p.to_dict() for p in ledger._priors.values()]
+        priors_raw = [p.to_dict() for p in ledger.reasoning_priors()]
         instances_raw: list[dict[str, Any]] = list(prefix.get("instances", ()))
 
         # 解析截至 (as_of_ns, pose_revision) 的全部历史子图位姿修订版本，
         # 使先在更高修订版本同步后的历史回溯查询依然保持准确。
-        for sid, rev_list in ledger._submap_revisions.items():
-            for hist_rev in rev_list:
-                r_val = int(hist_rev.pose_revision)
-                p_ns = int(hist_rev.published_ns)
-                if as_of_ns is not None and p_ns > int(as_of_ns):
-                    continue
-                if pose_revision is not None and r_val > int(pose_revision):
-                    continue
-                T_hist = np.asarray(hist_rev.T_world_submap, dtype=np.float64).reshape(4, 4).copy()
+        for hist_rev in ledger.memory_log.slice(as_of_ns, pose_revision):
+            if isinstance(hist_rev, SubmapPoseEvent):
                 self.voxel_index.set_submap_pose(
-                    sid, T_hist, pose_revision=r_val, published_ns=p_ns
+                    hist_rev.submap_id, hist_rev.T_world_submap,
+                    pose_revision=hist_rev.pose_revision, published_ns=hist_rev.published_ns,
                 )
                 self.graph.set_submap_pose(
-                    sid, T_hist, pose_revision=r_val, published_ns=p_ns
+                    hist_rev.submap_id, hist_rev.T_world_submap,
+                    pose_revision=hist_rev.pose_revision, published_ns=hist_rev.published_ns,
                 )
 
         max_rev = self._last_pose_revision
@@ -288,11 +289,11 @@ class TreeGraphRetriever:
             from_oid = str(edge["from_observation_id"])
             to_oid = str(edge["to_observation_id"])
             odom_eid = f"odom:{from_oid}->{to_oid}"
-            if odom_eid in self.graph._edges:
+            if self.graph.has_edge(odom_eid):
                 continue
             src_nid = f"obs:{from_oid}"
             dst_nid = f"obs:{to_oid}"
-            if src_nid in self.graph._nodes and dst_nid in self.graph._nodes:
+            if self.graph.get_node(src_nid) is not None and self.graph.get_node(dst_nid) is not None:
                 step_dist = float(
                     math.sqrt(
                         float(edge["delta_x_m"]) ** 2
@@ -320,7 +321,7 @@ class TreeGraphRetriever:
         self._sync_instances(instances_raw, obs_by_id, as_of_ns)
 
         if hybrid_store is not None or scene_skeleton is not None:
-            store_lock = hybrid_store._lock if hybrid_store is not None else nullcontext()
+            store_lock = hybrid_store.transaction() if hybrid_store is not None else nullcontext()
             with store_lock:
                 self._sync_hybrid_store(
                     hybrid_store,
@@ -375,7 +376,7 @@ class TreeGraphRetriever:
                     description=str(prior.get("rationale", "")),
                 )
             )
-            if obs_nid in self.graph._nodes:
+            if self.graph.get_node(obs_nid) is not None:
                 self.graph.add_edge(
                     GraphEdge(
                         edge_id=edge_id,
@@ -395,7 +396,7 @@ class TreeGraphRetriever:
                 meta = (obs_rec.get("metadata") or {}) if obs_rec is not None else {}
                 floor_label = str(meta.get("floor_label", "")).strip() or "floor_0"
                 floor_id, hint_room_id = self._region_ids(meta, prior["submap_id"], prior_lbl)
-                if floor_id not in self.tree._nodes:
+                if not self.tree.has_node(floor_id):
                     self.tree.add_node(
                         node_id=floor_id,
                         level="floor",
@@ -415,7 +416,7 @@ class TreeGraphRetriever:
                     parent_id=floor_id,
                     created_ns=learned_ns, required_revision=required_rev, source_id=pid,
                 )
-                if seg_id and seg_id in self.tree._nodes:
+                if seg_id and self.tree.has_node(seg_id):
                     self.tree.link_parent(
                         child_id=seg_id,
                         parent_id=hint_room_id, weight=min(1.0, float(prior["score"])),
@@ -532,7 +533,7 @@ class TreeGraphRetriever:
         batch_pose_revision: int | None = None,
     ):
         """向图索引和体素索引发布刚性地图变换及局部 BA 修正。"""
-        submap_poses = prepare_submap_poses(submap_poses, self.graph._submap_pose_history, published_ns)
+        submap_poses = self.graph.prepare_pose_update(submap_poses, published_ns)
         updates = non_rigid_local_updates or {}
         prepared = []
         for nid, update in updates.items():
@@ -547,7 +548,7 @@ class TreeGraphRetriever:
                     pose[2] if pose is not None and len(pose) == 3 else None)
             if ts is None:
                 raise ValueError("local anchor correction requires published_ns")
-            if nid not in self.graph._nodes or nid not in self.voxel_index._entities:
+            if self.graph.get_node(nid) is None or not self.voxel_index.has_entity(nid):
                 raise KeyError(nid)
             current_pose = self.graph.resolve_submap_pose_with_meta(sid, as_of_ns=ts)
             if pose is None and (current_pose is None or int(ts) < int(current_pose[2])):
@@ -558,8 +559,8 @@ class TreeGraphRetriever:
                 if batch_pose_revision is not None
                 else (pose[0] if pose is not None else (current_pose[1] if current_pose else 0))
             )
-            snap = self.graph._nodes[nid].resolve_snapshot(as_of_ns=ts, pose_revision=revision)
-            state = self.voxel_index._resolve_entity_state(nid, as_of_ns=ts, pose_revision=revision)
+            snap = self.graph.get_node(nid).resolve_snapshot(as_of_ns=ts, pose_revision=revision)
+            state = self.voxel_index.resolve_entity_state(nid, as_of_ns=ts, pose_revision=revision)
             if snap is None or snap.submap_id != sid or state is None or state.submap_id != sid:
                 raise ValueError("local anchor correction requires a visible source in its submap")
             point = np.asarray(point, dtype=np.float64).reshape(3)
@@ -587,7 +588,7 @@ class TreeGraphRetriever:
             self.graph.update_local_anchor(nid, point, learned_ns=ts, required_revision=revision)
         # 即使仅发生局部位置修正，也刷新关联边的缓存距离。
         for nid, _sid, _pt, _ts, _rev in prepared:
-            sid = self.graph._nodes[nid].submap_id
+            sid = self.graph.get_node(nid).submap_id
             if sid not in submap_poses:
                 pose = self.graph.resolve_submap_pose_with_meta(sid)
                 if pose is not None:
@@ -634,9 +635,9 @@ class TreeGraphRetriever:
                 dep = revisions.get(oid, record_revision)
                 rev = max(rev, dep)
                 sid = obs_by_id[oid]["submap_id"]
-                history = self.graph._submap_pose_history.get(sid, {})
-                if dep in history:
-                    ns = max(ns, history[dep][0])
+                published = self.graph.pose_publication_ns(sid, dep)
+                if published is not None:
+                    ns = max(ns, published)
                 elif dep or oid in revisions:
                     return None
             if ((as_of_ns is not None and ns > as_of_ns)
@@ -782,9 +783,7 @@ class TreeGraphRetriever:
                         self._inst_skeleton_links.pop(raw_lid, None)
             for geid in old_g_eids:
                 for full_eid in (geid, geid + "::rev"):
-                    if full_eid in self.graph._edge_history:
-                        self.graph._edge_history[full_eid][(revoke_ns, revoke_rev)] = None
-                        self.graph._refresh_latest_edge(full_eid)
+                    self.graph.revoke_edge_revision(full_eid, revoke_ns, revoke_rev)
             self._active_skeleton_attachments.pop(old_eid, None)
             just_revoked_eids.add(old_eid)
 
@@ -818,8 +817,7 @@ class TreeGraphRetriever:
             skel_eid = f"topo_skel:{edge.edge_id}"
             has_prior_history = (
                 edge_key in just_revoked_eids
-                or skel_eid in self.graph._edge_history
-                or skel_eid in self.graph._revocations
+                or self.graph.has_edge_history(skel_eid)
             )
             write_ts = max(ts, revoke_ns) if has_prior_history else ts
             write_rev = max(rev, revoke_rev) if has_prior_history else rev
@@ -870,7 +868,7 @@ class TreeGraphRetriever:
                     for raw_id in (edge.parent_id, edge.child_id):
                         nid = f"inst:{raw_id}"
                         if raw_id not in geometries and nid in self._ledger_instance_nids:
-                            snap = self.graph._nodes.get(nid)
+                            snap = self.graph.get_node(nid)
                             snap = snap.resolve_snapshot(as_of_ns=as_of_ns, pose_revision=pose_revision) if snap else None
                             if snap is not None:
                                 geometries[raw_id] = (nid, snap.ts_ns, snap.pose_revision)
@@ -939,15 +937,13 @@ class TreeGraphRetriever:
         for pair, sim in self._pending_appearance_pairs.items():
             if pair not in removed:
                 pairs_to_sync.setdefault(pair, float(sim))
-        for later, row in self.appearance_index._neighbors.items():
-            for early, sim in row.items():
-                pair = (early, later)
-                if pair not in self._pair_edges and pair not in removed:
-                    pairs_to_sync[pair] = float(sim)
+        for pair, sim in self.appearance_index.neighbor_pairs():
+            if pair not in self._pair_edges and pair not in removed:
+                pairs_to_sync[pair] = float(sim)
         for pair, sim in pairs_to_sync.items():
             previous_ids = self._pair_edges.get(pair, set())
             current_ids = set()
-            ei, ej = (self.appearance_index._entries[key] for key in pair)
+            ei, ej = (self.appearance_index.entry(key) for key in pair)
             obs_src = f"obs:{ei.observation_id}"
             obs_dst = f"obs:{ej.observation_id}"
             w = min(1.0, max(0.0, sim))
@@ -974,7 +970,7 @@ class TreeGraphRetriever:
                 )
                 seg_edge_id = f"app:seg:{t_k}:{ei.appearance_key}<->{ej.appearance_key}"
                 if src_k != dst_k:
-                    if src_k in self.graph._nodes and dst_k in self.graph._nodes:
+                    if self.graph.get_node(src_k) is not None and self.graph.get_node(dst_k) is not None:
                         current_ids.add(seg_edge_id)
                         self.graph.add_edge(GraphEdge(
                             edge_id=seg_edge_id, src_id=src_k, dst_id=dst_k,
@@ -1052,7 +1048,8 @@ class TreeGraphRetriever:
         for nid, observations in active.items():
             for oid in observations:
                 owners.setdefault(oid, []).append(nid)
-        allowed = set(self.graph._nodes)
+        nodes = SpatioTemporalMemoryGraph.node_lookup(self.graph)
+        allowed = set(nodes)
         allowed.difference_update(nid for nid, observations in active.items() if not observations)
         allowed.difference_update(f"obs:{oid}" for oid in tracked - owners.keys())
         pruned_set = set(prune_res.leaf_ids) & allowed
@@ -1091,8 +1088,8 @@ class TreeGraphRetriever:
             if nid in spatial:
                 return spatial[nid][0], True
             distance = self.voxel_index.distance_to_entity(nid, query_world_xyz, **prefix)
-            if distance is None and self.graph._nodes[nid].node_kind == "observation":
-                xyz, _ = self.graph.resolve_node_world_xyz(self.graph._nodes[nid], **prefix)
+            if distance is None and nodes.get(nid).node_kind == "observation":
+                xyz, _ = self.graph.resolve_node_world_xyz(nodes.get(nid), **prefix)
                 if xyz is not None:
                     distance = np.linalg.norm(xyz - query_world_xyz)
             if distance is None:
@@ -1130,8 +1127,8 @@ class TreeGraphRetriever:
         prior_tokens = q_tokens if goal_directed else _tokenize(" ".join(region_hints))
         def usable_edge(edge):
             if edge.edge_kind == EDGE_REASONING_PRIOR:
-                prior_id = edge.src_id if self.graph._nodes[edge.src_id].node_kind == "prior" else edge.dst_id
-                prior = self.graph._nodes[prior_id].resolve_snapshot(**prefix)
+                prior_id = edge.src_id if nodes.get(edge.src_id).node_kind == "prior" else edge.dst_id
+                prior = nodes.get(prior_id).resolve_snapshot(**prefix)
                 return prior is not None and bool(prior_tokens & _tokenize(prior.label))
             for inst, obs in ((edge.src_id, edge.dst_id), (edge.dst_id, edge.src_id)):
                 if inst in active and obs.startswith("obs:") and obs[4:] not in active[inst]:
@@ -1141,7 +1138,7 @@ class TreeGraphRetriever:
 
         seed_scores, seed_times, seed_revs = {}, {}, {}
         for nid in pruned_set:
-            node = self.graph._nodes.get(nid)
+            node = nodes.get(nid)
             if node is None:
                 continue
             snap = node.resolve_snapshot(**prefix)
@@ -1183,7 +1180,7 @@ class TreeGraphRetriever:
         )
         scored_entries = []
         for nid, hit in diffused.items():
-            node = self.graph._nodes[nid]
+            node = nodes.get(nid)
             if node.node_kind not in ("instance", "observation"):
                 continue
             xyz, snap, coord_rev, published = self.graph.resolve_node_world_xyz_with_meta(node, **prefix)
@@ -1202,7 +1199,7 @@ class TreeGraphRetriever:
                 valid, ns, rev = self.graph.edge_evidence(edge, **prefix)
                 if not valid:
                     continue
-                dst = self.graph._nodes[edge.dst_id].resolve_snapshot(**prefix)
+                dst = nodes.get(edge.dst_id).resolve_snapshot(**prefix)
                 if edge.edge_kind == EDGE_REASONING_PRIOR:
                     bonus = 0.7 * edge.weight
                     if (bonus, -ns, -rev) > (prior_score, -prior_ns, -prior_rev):
@@ -1260,7 +1257,7 @@ class TreeGraphRetriever:
                 if group in instance_ids or group in groups:
                     continue
                 xyz, snap, coord_rev, ns = self.graph.resolve_node_world_xyz_with_meta(
-                    self.graph._nodes[group], **prefix)
+                    nodes.get(group), **prefix)
                 stamp = max(cand.learned_ns, active[group][cand.observation_id], snap.ts_ns, ns)
                 cand = replace(cand, entity_id=group, label=snap.label,
                                world_xyz=tuple(map(float, xyz)) if xyz is not None else None,

@@ -22,7 +22,7 @@ from embodied_navigation.agent.tools.observation_views import (
     record_requires_strict_ingest_parity,
     validate_ingest_parity_record,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     compute_spl,
     is_geodesic_target_reached,
 )

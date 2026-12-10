@@ -14,12 +14,12 @@ from scipy.sparse.csgraph import connected_components
 
 ROOT = Path(__file__).resolve().parents[2]
 LONG_SCRIPTS = {
-    "scripts/dynanav_exploration/review_generation.py",
-    "scripts/explore_waypoint_client.py",
-    "scripts/reconstruct_dynanav_slam_map.py",
-    "scripts/run_dynanav_lio.sh",
-    "scripts/run_dynanav_native_exploration.sh",
-    "scripts/summarize_dynanav_experiment.py",
+    "scripts/dynanav_exploration/review_generation.py": 375,
+    "scripts/explore_waypoint_client.py": 1964,
+    "scripts/reconstruct_dynanav_slam_map.py": 602,
+    "scripts/run_dynanav_lio.sh": 684,
+    "scripts/run_dynanav_native_exploration.sh": 648,
+    "scripts/summarize_dynanav_experiment.py": 414,
 }
 LOCAL_PATH = re.compile(
     rb"(?:/(?:home|media|Users|Volumes)/[\w-]+(?=/|\b)|/mnt/[a-zA-Z]/|(?<![\w])[a-zA-Z]:[\\/])"
@@ -63,15 +63,20 @@ class ArchitectureGuards(unittest.TestCase):
         self.assertEqual(violations, [])
 
     def test_python_file_sizes(self):
-        self.assertEqual([str(p) for p in self.files if p.suffix == ".py" and (ROOT / p).stat().st_size > 200_000], [])
+        legacy_backend = Path("src/embodied_navigation/localization_mapping/backend/backend.py")
+        limits = {legacy_backend: 123_810}
+        self.assertEqual([
+            str(path) for path in self.files if path.suffix == ".py"
+            and (ROOT / path).stat().st_size > limits.get(path, 105_000)
+        ], [])
 
     def test_script_lengths(self):
-        oversize = {
+        oversize = [
             path.as_posix() for path in self.files if path.parts[0] == "scripts"
             and path.suffix.lower() != ".md"
-            and len((ROOT / path).read_bytes().splitlines()) > 300
-        }
-        self.assertEqual(oversize - LONG_SCRIPTS, set())
+            and len((ROOT / path).read_bytes().splitlines()) > LONG_SCRIPTS.get(path.as_posix(), 290)
+        ]
+        self.assertEqual(oversize, [])
 
     def test_module_cycles_and_private_dependencies(self):
         paths = [p for p in self.files if p.suffix == ".py" and p.parts[0] != "third_party"]
@@ -113,5 +118,5 @@ class ArchitectureGuards(unittest.TestCase):
         self.assertEqual(cyclic_tool_modules, [], "具身工具层重新引入循环依赖")
         cycles = sum(count > 1 for count in component_sizes.values())
         self.assertLessEqual(cycles, 5, "生产模块之间的强连通分量数量增加")
-        self.assertLessEqual(private_imports, 334, "跨文件私有导入数量增加")
-        self.assertLessEqual(private_patches, 78, "针对私有属性的补丁数量增加")
+        self.assertLessEqual(private_imports, 309, "跨文件私有导入数量增加")
+        self.assertLessEqual(private_patches, 77, "针对私有属性的补丁数量增加")

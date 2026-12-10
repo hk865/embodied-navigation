@@ -12,7 +12,7 @@
 
 1. **三线底座合流**：将 V4 统一目标在线平面 BA（[SLAM 教程 07](../slam-tutorial/07_branch_v4_gravity_and_online_planar_ba.md)）、关键帧锚定 3D 场景图（`scene_graph.py`）和异步可抢占邮箱/哨兵（`llm_agent_client.py` / `sentinel_coordinator.py`）无损合流到同一底座，并消除有序邮箱 `inbox` 与 `request.json` 镜像间的跳序窗口及 PCT 重试节流前的冗余点云拷贝。
 2. **L0–L3 版本化层次空间记忆（`hierarchical_memory.py`）**：落地一段话自然语言记忆总结、整词边界语义排序、全局支撑面安全留距 `M*` 记忆候选、地理/非地理失败分离的 `Attempt & Failure Ledger`（支持 SE(3) 锚点重投影与累计漂移失效）、以及前置独立证据 `verify_stop_claim` 门控。
-3. **六分区上下文解耦与可替换主干 + 并行哨兵（`streaming_task_agent.py`）**：严格隔离 `[SYSTEM]` / `[SKILL]` / `[TASK]` / `[MEMORY_SUMMARY]` / `[INTERMEDIATE_STATE]` / `[TOOL_RESULTS]`；在线主干使用冻结任务目标 + 实测 `height_chart_*.npz` LiDAR 射线独立测距作为 STOP 几何依据，并行哨兵真实携带在线 `front_rgb` 与有界 `memory_l0`，且 `STOP / PREEMPT / SPIN` 全部闭合到邮箱回执。
+3. **六分区上下文解耦与可替换主干 + 并行哨兵（`dynanav_streaming.py`）**：严格隔离 `[SYSTEM]` / `[SKILL]` / `[TASK]` / `[MEMORY_SUMMARY]` / `[INTERMEDIATE_STATE]` / `[TOOL_RESULTS]`；在线主干使用冻结任务目标 + 实测 `height_chart_*.npz` LiDAR 射线独立测距作为 STOP 几何依据，并行哨兵真实携带在线 `front_rgb` 与有界 `memory_l0`，且 `STOP / PREEMPT / SPIN` 全部闭合到邮箱回执。
 4. **修复版 30 题公平评测基准（`static_task_suite.py`）**：在真实 `D-Indoor-2F`（`2,460 KF / 2 层 / 14 房间 / 20 门洞 / 1 楼梯`）拓扑上，使用**私有真值与先验记忆分离**、**真实门洞/楼梯折线可达路径（断图禁瞬移）**和**单变量控制消融**，并将两个无模型确定性图搜索策略纳入正式对照基线。
 
 ---
@@ -50,7 +50,7 @@ flowchart TB
 
 ## 3. 六分区上下文解耦与可替换主干 + 并行哨兵链路
 
-核心源码：[llm_agent_client.py](../../src/embodied_navigation/planning/exploration/llm_agent_client.py)、[streaming_task_agent.py](../../src/embodied_navigation/planning/exploration/streaming_task_agent.py)、[sentinel_coordinator.py](../../src/embodied_navigation/planning/exploration/sentinel_coordinator.py)、薄 CLI [scripts/run_static_streaming_task.py](../../scripts/run_static_streaming_task.py)。
+核心源码：[sentinel_transport.py](../../src/embodied_navigation/agent/runtime/sentinel_transport.py)、[dynanav_streaming.py](../../src/embodied_navigation/agent/adapters/dynanav_streaming.py)、[sentinel_coordinator.py](../../src/embodied_navigation/agent/adapters/sentinel_coordinator.py)、薄 CLI [scripts/run_static_streaming_task.py](../../scripts/run_static_streaming_task.py)。
 
 ### 3.1 六分区上下文布局
 
@@ -92,7 +92,7 @@ flowchart TB
 
 ### 4.2 修复版 30 题公平离线评测（独立私有真值 + 门户路径 + 单变量消融）
 
-- **评测脚本**：[scripts/eval_static_task_suite.py](../../scripts/eval_static_task_suite.py)（基于 `D-Indoor-2F` 真实拓扑，私有真值与先验记忆分离；含 4 题未重访搬移题、3 题未发现探索题、3 题黑名单绕行题与 10 题跨层/双目标题；断图不可达返回 `unreachable` 且路程不增长；解析/API 失败记 `fallback_noop` 不盲走 `M1`）
+- **评测脚本**：历史提交 `d806538:scripts/eval_static_task_suite.py`（基于 `D-Indoor-2F` 真实拓扑，私有真值与先验记忆分离；含 4 题未重访搬移题、3 题未发现探索题、3 题黑名单绕行题与 10 题跨层/双目标题；断图不可达返回 `unreachable` 且路程不增长；解析/API 失败记 `fallback_noop` 不盲走 `M1`）
 - **产物路径**：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261125-static-task-suite-30/qwen38_flash_30tasks_fair_ablation_v2.json`
 
 | 对照组 / 消融模式（每组 30 题） | 总 SR | 无回退 SR | T1 已知 (10) | T2 治理+探索 (10) | T3 跨层 (10) | OSR | 总 SPL | 过时误停 | 回退步数 | 单请求 p50 / p95 |

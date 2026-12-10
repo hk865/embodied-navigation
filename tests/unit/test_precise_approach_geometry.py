@@ -18,7 +18,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
     KeyframeSceneGraph,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
 )
 from test_habitat_official_episodes import _StrictVerifierFakeDaemon

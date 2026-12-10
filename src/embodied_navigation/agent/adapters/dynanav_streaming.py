@@ -1,35 +1,22 @@
-"""Closed-loop static embodied task agent combining L0-L3 memory and OpenCode Go SSE streaming.
-
-Architecture (strictly obeys the 7-layer boundary in AGENTS.md):
-- Reads ONLY live sensor evidence (front RGB, annotated 2D operator maps, F*/W*
-  candidates, post-VIO / backend_corrected pose, and backend_status). Never reads
-  simulator ground truth or writes cmd_vel directly.
-- Maintains a versioned :class:`HierarchicalMemoryStore` (L0-L3 retrieval,
-  Attempt & Failure Ledger geographic blacklist, and pre-STOP geometric gate).
-- Runs a main multimodal/reasoning SSE streaming planner (e.g. OpenCode Go
-  ``qwen3.8-flash`` for vision or ``deepseek-v4.1-flash`` for high-reasoning)
-  together with an optional in-motion async streaming sentinel
-  (:class:`SentinelCoordinator` + :class:`AsyncDecisionRunner`) that can preempt
-  active goals via ``action_epoch``.
-"""
+"""通过 DynaNav 邮箱执行带层级记忆与视觉哨兵的单轮静态任务。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import http.client
 import json
 import math
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import time
 from typing import Any, Callable, Iterable, Sequence
-import urllib.parse
 import uuid
 
 import numpy as np
 
+from embodied_navigation.common.llm_config import LlmClientConfig, encode_image_part, validate_image_path
+from embodied_navigation.agent.runtime.llm_transport import JsonDecisionTransport
+from embodied_navigation.common.geometry import pose_from_xyz_yaw
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
@@ -37,19 +24,14 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     build_scene_graph_from_map_dir,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
-    _label_strict_match,
+    label_strict_match,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
+from embodied_navigation.agent.runtime.sentinel_transport import (
     AsyncDecisionRunner,
     FastSentinelClient,
-    LlmClientConfig,
-    _encode_image_part,
-    _extract_choice_content,
-    _extract_sse_delta_content,
-    validate_image_path,
 )
-from embodied_navigation.planning.exploration.sentinel_coordinator import (
+from embodied_navigation.agent.adapters.sentinel_coordinator import (
     SentinelCoordinator,
 )
 
@@ -103,15 +85,6 @@ _TASK_PLANNER_SYSTEM_PROMPT = (
 )
 
 
-def _pose_from_xyz_yaw(xyz: Sequence[float], yaw_rad: float) -> np.ndarray:
-    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
-    mat = np.eye(4, dtype=np.float64)
-    mat[0, 0], mat[0, 1] = c, -s
-    mat[1, 0], mat[1, 1] = s, c
-    mat[:3, 3] = [float(xyz[0]), float(xyz[1]), float(xyz[2])]
-    return mat
-
-
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(val)))
 
@@ -123,13 +96,7 @@ def resolve_thinking_options(
     base_timeout_s: float = 25.0,
     base_max_tokens: int = 380,
 ) -> tuple[dict[str, Any] | None, float, int]:
-    """Return ``(extra_body, timeout_s, max_tokens)`` for a planner thinking mode.
-
-    Reasoning models count reasoning tokens inside ``max_tokens`` on OpenCode Go,
-    so ``medium`` and ``high`` allocate a 30K completion budget to prevent
-    empty-content JSON truncation. Note: DeepSeek API maps ``medium`` to ``high``
-    server-side, so those two modes differ mainly in timeout budget.
-    """
+    """根据推理模式选择请求体、超时与输出预算。中、高强度推理预留三万令牌。"""
     m = str(model_id or "").lower()
     norm = str(mode or "disabled").strip().lower()
     if norm == "high":
@@ -154,7 +121,7 @@ def resolve_thinking_options(
 
 @dataclass(frozen=True)
 class TaskDecision:
-    """Structured action decision produced by the streaming task planner."""
+    """流式规划器给出的结构化动作。"""
 
     action: str
     target_id: str | None = None
@@ -198,7 +165,7 @@ class TaskDecision:
 
 
 def _extract_outer_json_object(raw_text: str) -> dict[str, Any] | None:
-    """Extract the first complete top-level JSON object (ignoring nested objects)."""
+    """读取首个完整的顶层 JSON 对象。"""
     start = raw_text.find("{")
     if start < 0:
         return None
@@ -237,11 +204,7 @@ def parse_task_decision(
     valid_candidate_ids: Sequence[str] = (),
     latency_ms: float = 0.0,
 ) -> TaskDecision:
-    """Parse one compact top-level JSON task decision with fail-safe validation.
-
-    Truncated outer objects are rejected strictly (never falling back to inner
-    nested objects such as observed_objects entries).
-    """
+    """解析并验证单轮任务决策及候选目标。"""
     obj = _extract_outer_json_object(raw_text)
     if not isinstance(obj, dict):
         return _fallback_decision(
@@ -386,7 +349,7 @@ def _fallback_decision(
     latency_ms: float,
     raw_text: str,
 ) -> TaskDecision:
-    """Fail safe to a non-moving noop on parse/transport error (never blind-goto M1)."""
+    """解析或传输异常时返回原地等待动作。"""
     del valid_candidate_ids
     return TaskDecision(
         action="noop",
@@ -398,7 +361,7 @@ def _fallback_decision(
 
 
 class OpenCodeTaskPlanner:
-    """Multimodal SSE-streaming task planner backed by OpenCode Go / OpenAI-compatible API."""
+    """通过共享的单轮决策传输请求多模态任务规划。"""
 
     def __init__(
         self,
@@ -407,6 +370,7 @@ class OpenCodeTaskPlanner:
         allowed_image_roots: Iterable[str | Path] | None = None,
     ) -> None:
         self.config = config
+        self.transport = JsonDecisionTransport(config)
         self.allowed_image_roots: tuple[Path, ...] | None = (
             tuple(Path(r).resolve() for r in allowed_image_roots)
             if allowed_image_roots is not None
@@ -475,7 +439,7 @@ class OpenCodeTaskPlanner:
         if tool_recall_result is not None:
             tool_block["memory_tool_recall"] = tool_recall_result
         elif memory_l1 or (memory_l2 and (memory_l2.get("objects") or memory_l2.get("failures"))):
-            # Backward-compatible compact fallback if caller passed explicit L1/L2 without recall
+            # 兼容显式传入局部记忆且尚未发起召回的调用方。
             tool_block["active_local_failures"] = (memory_l2 or {}).get("failures", [])[:4]
 
         text_payload = (
@@ -509,7 +473,7 @@ class OpenCodeTaskPlanner:
                     {"path": str(img), "reason": str(reject_reason or "rejected")}
                 )
                 continue
-            part = _encode_image_part(resolved, allowed_roots=self.allowed_image_roots)
+            part = encode_image_part(resolved, allowed_roots=self.allowed_image_roots)
             if part is not None:
                 parts.append(part)
         return [
@@ -517,7 +481,7 @@ class OpenCodeTaskPlanner:
             {"role": "user", "content": parts},
         ]
 
-    def _stream_completion(self, messages: list[dict[str, Any]]) -> str:
+    def stream_completion(self, messages: list[dict[str, Any]]) -> str:
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
@@ -527,84 +491,10 @@ class OpenCodeTaskPlanner:
         }
         if self.config.extra_body:
             payload.update(self.config.extra_body)
-        body = json.dumps(payload, allow_nan=False).encode("utf-8")
-
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json",
-            "User-Agent": self.config.user_agent,
-        }
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        if self.config.session_id:
-            headers["x-opencode-session"] = self.config.session_id
-
-        parsed = urllib.parse.urlparse(self.config.base_url)
-        req_path = f"{parsed.path.rstrip('/')}/chat/completions"
-        conn_cls = (
-            http.client.HTTPSConnection
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection
+        return self.transport.complete(
+            payload, deadline=time.monotonic() + self.config.timeout_s,
+            is_complete=lambda value: _extract_outer_json_object(value) is not None,
         )
-        deadline = time.monotonic() + self.config.timeout_s
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=self.config.timeout_s)
-        try:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                raise TimeoutError("request_deadline_exceeded")
-            conn.timeout = rem
-            conn.request("POST", req_path, body=body, headers=headers)
-            if conn.sock is not None:
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    raise TimeoutError("request_deadline_exceeded")
-                conn.sock.settimeout(rem)
-            resp = conn.getresponse()
-            if resp.status >= 400:
-                # Never copy upstream HTTP error body into exception or persisted reports.
-                raise RuntimeError(f"http_{resp.status}")
-            ctype = (resp.getheader("Content-Type") or "").lower()
-            if not self.config.stream or "text/event-stream" not in ctype:
-                if conn.sock is not None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        raise TimeoutError("request_deadline_exceeded")
-                    conn.sock.settimeout(rem)
-                raw = resp.read().decode("utf-8", errors="replace")
-                return _extract_choice_content(json.loads(raw))
-
-            chunks: list[str] = []
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    raise TimeoutError("request_deadline_exceeded")
-                if conn.sock is not None:
-                    conn.sock.settimeout(rem)
-                try:
-                    raw_line = resp.readline()
-                except (TimeoutError, socket.timeout) as exc:
-                    raise TimeoutError("request_deadline_exceeded") from exc
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk_json = json.loads(data_str)
-                except ValueError:
-                    continue
-                delta = _extract_sse_delta_content(chunk_json)
-                if delta:
-                    chunks.append(delta)
-                    joined = "".join(chunks)
-                    if _extract_outer_json_object(joined) is not None:
-                        break
-            return "".join(chunks)
-        finally:
-            conn.close()
 
     def decide(
         self,
@@ -653,7 +543,7 @@ class OpenCodeTaskPlanner:
         )
         t0 = time.perf_counter()
         try:
-            raw_text = self._stream_completion(messages)
+            raw_text = self.stream_completion(messages)
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self._latencies_ms.append(dt_ms)
@@ -680,7 +570,7 @@ class OpenCodeTaskPlanner:
 def select_active_chart_and_candidates(
     snapshot: dict[str, Any], robot_z: float
 ) -> tuple[str | None, list[dict[str, Any]]]:
-    """Select the height chart closest to robot_z with visual map and candidates."""
+    """选择距机器人高度最近且附有地图与候选的高度层。"""
     charts = snapshot.get("products", {}).get("height_charts", [])
     if not isinstance(charts, list) or not charts:
         return None, []
@@ -728,11 +618,7 @@ def _measure_bearing_range_from_snapshot(
     min_range_m: float = 0.25,
     max_range_m: float = 12.0,
 ) -> dict[str, Any] | None:
-    """Measure independent LiDAR/occupancy ray distance from snapshot height_chart NPZ.
-
-    Returns None when no valid deskewed occupancy chart is present or no
-    occupied return falls along the queried bearing fan.
-    """
+    """沿给定方位从高度层快照测量独立的激光占据射线距离。"""
     if not isinstance(snapshot, dict):
         return None
     chart = _select_active_chart_entry(snapshot, float(robot_xyz[2]))
@@ -796,7 +682,7 @@ def _measure_bearing_range_from_snapshot(
 
 
 def _extract_robot_pose(observation: dict[str, Any] | None) -> tuple[list[float], float] | None:
-    """Return validated live robot pose or None if observation is stale/missing/terminal."""
+    """提取有效的当前位姿，过期、缺失或终止观测返回空值。"""
     if not isinstance(observation, dict):
         return None
     wps = observation.get("waypoints")
@@ -843,7 +729,7 @@ _VISION_OBSERVER_SYSTEM_PROMPT = (
 
 
 class VisionLandmarkObserver:
-    """Dedicated VLM perception observer providing structured visual landmarks for text-only planners."""
+    """为纯文本规划器提供有视觉证据的结构化地标。"""
 
     def __init__(
         self,
@@ -875,7 +761,7 @@ class VisionLandmarkObserver:
     ) -> dict[str, Any]:
         if rgb_path is None or not self.config.supports_vision:
             return {"scene_caption": "", "observed_objects": [], "latency_ms": 0.0, "ok": False}
-        part = _encode_image_part(rgb_path, allowed_roots=self._client.allowed_image_roots)
+        part = encode_image_part(rgb_path, allowed_roots=self._client.allowed_image_roots)
         if part is None:
             return {
                 "scene_caption": "",
@@ -895,7 +781,7 @@ class VisionLandmarkObserver:
         ]
         t0 = time.perf_counter()
         try:
-            raw = self._client._stream_completion(messages)
+            raw = self._client.stream_completion(messages)
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self._latencies_ms.append(dt_ms)
@@ -950,7 +836,7 @@ class VisionLandmarkObserver:
 
 
 class StaticStreamingTaskRunner:
-    """Run a closed-loop static embodied task over a live DynaNav run directory."""
+    """在当前 DynaNav 运行目录内执行静态任务闭环。"""
 
     def __init__(
         self,
@@ -1079,7 +965,7 @@ class StaticStreamingTaskRunner:
         return {}
 
     def _sync_memory_from_backend_map(self) -> dict[str, Any] | None:
-        """Synchronize memory poses when the live SLAM backend publishes a newer map revision."""
+        """后端发布新地图修订时同步记忆中的关键帧位姿。"""
         status = self._read_backend_status()
         backend_rev = status.get("map_revision", status.get("loop_count"))
         if not isinstance(backend_rev, int) or isinstance(backend_rev, bool):
@@ -1128,7 +1014,7 @@ class StaticStreamingTaskRunner:
         del step_index
         seq = self.memory.allocate_step_seq()
         kf_id = f"{self.episode_id}_step_{seq:04d}"
-        pose = _pose_from_xyz_yaw(robot_xyz, yaw_rad)
+        pose = pose_from_xyz_yaw(robot_xyz, yaw_rad)
         validated_rgb: str | None = None
         if rgb_path is not None:
             resolved_rgb, _ = validate_image_path(
@@ -1206,7 +1092,7 @@ class StaticStreamingTaskRunner:
         return epoch
 
     def _read_control_token(self, obs: dict[str, Any] | None = None) -> tuple[str | None, Any, int]:
-        """Snapshot (run_id, active_seq, epoch) to bind planner decisions to current control state."""
+        """取运行标识、动作序号和动作代次，绑定本次决策的控制状态。"""
         data = obs if isinstance(obs, dict) else waypoint_mailbox.read_observation(self.mailbox)
         run_id = waypoint_mailbox.run_id_for(self.mailbox)
         active_seq = None
@@ -1223,7 +1109,7 @@ class StaticStreamingTaskRunner:
         return run_id, active_seq, epoch
 
     def _wait_for_valid_pose(self) -> tuple[dict[str, Any] | None, tuple[list[float], float] | None]:
-        """Wait up to pose_wait_timeout_s for a fresh non-terminal pose (never fake [0,0,0])."""
+        """在规定时间内等待有效的非终止位姿。"""
         deadline = time.monotonic() + max(0.0, self.pose_wait_timeout_s)
         last_obs = None
         while True:
@@ -1249,7 +1135,7 @@ class StaticStreamingTaskRunner:
         timeout_s: float | None = None,
         cursor: waypoint_mailbox.ReceiptCursor | None = None,
     ) -> dict[str, Any]:
-        """Wait for a closing receipt for a stop/cancel control request."""
+        """等待停止或取消请求的终结回执。"""
         active_cursor = cursor if cursor is not None else waypoint_mailbox.ReceiptCursor(self.mailbox)
         wait_limit = self.control_receipt_timeout_s if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + max(0.1, wait_limit)
@@ -1299,15 +1185,7 @@ class StaticStreamingTaskRunner:
         payload: dict[str, Any],
         candidates: Sequence[dict[str, Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Wait for an active mailbox action while polling the async streaming sentinel.
-
-        Guarantees receipt closure:
-        - Poll completed sentinel verdicts BEFORE submitting new observations.
-        - On sentinel STOP: lock main loop immediately and wait for stop_accepted receipt.
-        - On sentinel PREEMPT/SPIN: switch active tracking to the new seq/epoch and wait
-          until that action reaches a real terminal receipt (never mark dispatch as success).
-        - On timeout: submit cancel and wait for cancel/terminal receipt without swallowing errors.
-        """
+        """等待动作回执期间轮询哨兵，持续追踪抢占或旋转后的动作序号。"""
         active_seq = int(payload["seq"])
         run_id = payload.get("run_id")
         cursor = waypoint_mailbox.ReceiptCursor(self.mailbox)
@@ -1316,15 +1194,14 @@ class StaticStreamingTaskRunner:
         sentinel_events: list[dict[str, Any]] = []
 
         while time.monotonic() < deadline:
-            res = waypoint_mailbox._match_action_result(
+            res = waypoint_mailbox.match_action_result(
                 cursor.poll(), seq=active_seq, run_id=run_id
             )
             if res is not None:
                 return res, sentinel_events
 
             if self._sentinel_coord is not None:
-                # Consume any completed verdict BEFORE submitting a new observation so
-                # latest-wins submission cannot overwrite an unconsumed verdict.
+                # 先消费已完成的决策，避免提交新帧时覆盖未消费的结果。
                 try:
                     dispatched = self._sentinel_coord.poll_and_dispatch(
                         expected_active_seq=active_seq
@@ -1371,7 +1248,7 @@ class StaticStreamingTaskRunner:
                             "reason": verdict.reason,
                         }, sentinel_events
                     if verdict.act in ("PREEMPT", "SPIN") and isinstance(disp_seq, int):
-                        # Track the newly dispatched preempt/spin seq until its real receipt!
+                        # 继续追踪抢占或旋转动作的新序号直到收到实际回执。
                         active_seq = int(disp_seq)
                         continue
 
@@ -1394,7 +1271,7 @@ class StaticStreamingTaskRunner:
 
             time.sleep(0.1)
 
-        # Cancel the timed-out active action and wait for its closing receipt.
+        # 取消超时动作并等待终结回执。
         cancel_receipt: dict[str, Any] = {}
         try:
             epoch = self._current_action_epoch()
@@ -1417,7 +1294,7 @@ class StaticStreamingTaskRunner:
         return result, sentinel_events
 
     def run(self, *, max_steps: int = 12) -> dict[str, Any]:
-        """Execute a bounded closed-loop static task and return full diagnostic report."""
+        """按指定步数执行闭环任务并返回运行报告。"""
         t_start = time.monotonic()
         step_logs: list[dict[str, Any]] = []
         last_feedback = "Episode started."
@@ -1441,7 +1318,7 @@ class StaticStreamingTaskRunner:
                     break
                 robot_xyz, yaw_rad = pose_pair
 
-                # Sync backend loop-closure pose updates into hierarchical memory when available.
+                # 将最新闭环位姿同步到层级记忆。
                 self._sync_memory_from_backend_map()
 
                 if prev_xyz is not None:
@@ -1469,8 +1346,7 @@ class StaticStreamingTaskRunner:
                 rgb_path = snap.get("products", {}).get("rgb")
                 local_map_path, raw_cands = select_active_chart_and_candidates(snap, robot_xyz[2])
 
-                # For text-only planners (e.g. DeepSeek high), run dedicated VLM observer
-                # on current RGB and ground landmarks with independent LiDAR range BEFORE planning.
+                # 纯文本规划前，先从当前图像提取地标并以独立激光量距验证。
                 pre_kf_id: str | None = None
                 vision_obs_summary: dict[str, Any] | None = None
                 if (
@@ -1511,7 +1387,7 @@ class StaticStreamingTaskRunner:
                     combined_cands, default_z=robot_xyz[2]
                 )
                 allowed_mem_cands = [c for c in allowed_cands if c.get("kind") == "memory_target"]
-                # Never silently re-enable blacklisted candidates when all are blocked.
+                # 全部候选被阻止时仍执行黑名单约束。
                 cands_for_planner = allowed_cands
                 if not cands_for_planner and blocked_cands:
                     last_feedback = (
@@ -1546,7 +1422,7 @@ class StaticStreamingTaskRunner:
                 pending_recall = None
                 extra_l3_rgb = []
 
-                # Verify full control token (run_id, active_seq, epoch) did not change during inference.
+                # 检查推理期间运行标识、动作序号与代次是否发生变化。
                 token_after = self._read_control_token()
                 if token_after != token_before:
                     exec_info = {
@@ -1589,8 +1465,7 @@ class StaticStreamingTaskRunner:
                     )
                     continue
 
-                # Only vision-capable planners may log directly observed landmarks;
-                # text-only planners rely on the dedicated VisionLandmarkObserver above.
+                # 仅视觉模型可直接记录地标，文本规划器使用独立观察器的结果。
                 if pre_kf_id is not None:
                     kf_id = pre_kf_id
                 else:
@@ -1613,7 +1488,7 @@ class StaticStreamingTaskRunner:
                     q = decision.query or self.target_label or self.task_instruction
                     q_l1 = self.memory.l1_submap_summaries(query=q, near_xyz=robot_xyz, top_k=3)
                     q_l2 = self.memory.l2_submap_entities(label=q)
-                    # Ground L3 imagery on matched target object anchor frame first!
+                    # 优先采用匹配目标的锚定帧作为图像证据。
                     q_l3: list[dict[str, Any]] = []
                     if q_l2["objects"]:
                         top_obj_id = q_l2["objects"][0]["object_id"]
@@ -1645,7 +1520,7 @@ class StaticStreamingTaskRunner:
                                 }
                             )
                         else:
-                            # Never leak rejected raw local filesystem paths into model prompts.
+                            # 剔除被拒绝的本地路径后再组装提示。
                             rejected_l3.append({"keyframe_id": kf_ref, "reason": str(rej_r)})
                     extra_l3_rgb = validated_l3
                     pending_recall = {
@@ -1669,7 +1544,7 @@ class StaticStreamingTaskRunner:
                     )
 
                 elif decision.action == "stop_claim":
-                    # Freeze task target: require frozen target_label and reject overrides!
+                    # 使用冻结的任务标签核验目标。
                     if self.target_label is None:
                         exec_info = {
                             "allowed": False,
@@ -1686,7 +1561,7 @@ class StaticStreamingTaskRunner:
                         last_feedback = "STOP REJECTED (task has no frozen target_label configured)."
                     elif (
                         decision.target_label is not None
-                        and not _label_strict_match(
+                        and not label_strict_match(
                             self.target_label,
                             decision.target_label,
                             self.target_aliases,
@@ -1772,7 +1647,7 @@ class StaticStreamingTaskRunner:
                         exec_info = {"status": "skipped", "reason": "unresolved_goal"}
                         last_feedback = "Could not resolve target coordinates; pick a valid candidate ID."
                     elif self.memory.match_blacklist(goal_xyz):
-                        # Unified final-dispatch blacklist check covering both goto_candidate and goto_xyz!
+                        # 两类导航动作在最终派发前均检查黑名单。
                         exec_info = {
                             "status": "blacklisted_goal",
                             "reason": "goal_in_active_failure_blacklist",
@@ -1971,7 +1846,7 @@ class StaticStreamingTaskRunner:
             "steps": step_logs,
         }
         if self.run_dir.is_dir():
-            # Save versioned memory atomically first, then atomically publish the report referencing it.
+            # 先原子发布带版本的记忆，再发布引用该版本的报告。
             self.memory.save(self.run_dir / "hierarchical_memory.json")
             atomic_write_json(self.run_dir / "static_task_report.json", report)
         return report

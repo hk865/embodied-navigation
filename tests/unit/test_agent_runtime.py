@@ -39,7 +39,7 @@ from embodied_navigation.perception.vision_tools import (
     cluster_multilabel_detections,
     ground_detections_with_depth,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
 )
 
@@ -591,7 +591,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
     def test_depth_occupancy_grid_extracts_descending_and_ascending_stair_portals(self) -> None:
         import math
         import numpy as np
-        from embodied_navigation.planning.exploration.habitat_memory_runner import DepthOccupancyGrid
+        from embodied_navigation.planning.exploration.habitat import DepthOccupancyGrid
 
         # Descending staircase ahead: lower image rows see surface 0.7..1.4m below robot floor
         grid_down = DepthOccupancyGrid()
@@ -1322,7 +1322,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             SharedHabitatSceneHost,
             run_concurrent_scene_sessions,
         )
-        from embodied_navigation.planning.exploration.habitat_memory_runner import (
+        from embodied_navigation.planning.exploration.habitat import (
             DepthOccupancyGrid,
             HabitatSubtaskSpec,
         )

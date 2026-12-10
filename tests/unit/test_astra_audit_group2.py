@@ -23,11 +23,9 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     _label_strict_match,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
-    LlmClientConfig,
-    SentinelVerdict,
-)
-from embodied_navigation.planning.exploration.streaming_task_agent import (
+from embodied_navigation.common.llm_config import LlmClientConfig
+from embodied_navigation.agent.runtime.sentinel_transport import SentinelVerdict
+from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
     StaticStreamingTaskRunner,
     TaskDecision,
@@ -500,7 +498,7 @@ class TestStreamingRunnerAuditFixes(unittest.TestCase):
             server.server_close()
 
     def test_stop_unconfirmed_revokes_task_success_and_text_planner_uses_vision_observer(self) -> None:
-        from embodied_navigation.planning.exploration.sentinel_coordinator import SentinelCoordinator
+        from embodied_navigation.agent.adapters.sentinel_coordinator import SentinelCoordinator
 
         # 1. SentinelCoordinator suppresses brake-safe false STOP and rejects stale active_seq
         with tempfile.TemporaryDirectory() as tmp:

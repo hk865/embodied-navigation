@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import dataclass
 import http.client
 import inspect
+from itertools import chain
 import json
 import random
 import re
@@ -1663,3 +1664,239 @@ class OpenCodeToolChatClient:
             provider_used=provider_used,
             model_used=model_used,
         )
+
+
+def _extract_text_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(
+            str(block.get("text", ""))
+            for block in value
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def _extract_choice_content(response_json: dict[str, Any]) -> str:
+    choices = response_json.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("missing choices in chat completion response")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("missing message in chat completion choice")
+    content = message.get("content")
+    if isinstance(content, (str, list)):
+        return _extract_text_value(content)
+    raise ValueError("unsupported message content type")
+
+
+def _extract_sse_delta_content(chunk_json: dict[str, Any]) -> str:
+    choices = chunk_json.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    delta = first.get("delta")
+    if isinstance(delta, dict):
+        return _extract_text_value(delta.get("content"))
+    message = first.get("message")
+    if isinstance(message, dict):
+        return _extract_text_value(message.get("content"))
+    return ""
+
+
+class RequestCancelToken:
+    """通过关闭连接中的套接字取消当前请求。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = threading.Event()
+        self._conn: http.client.HTTPConnection | None = None
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def attach(self, conn: http.client.HTTPConnection) -> bool:
+        with self._lock:
+            if self._cancelled.is_set():
+                return False
+            self._conn = conn
+            return True
+
+    def detach(self) -> None:
+        with self._lock:
+            self._conn = None
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        with self._lock:
+            conn = self._conn
+            sock = conn.sock if conn is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class DecisionDeadlineError(TimeoutError):
+    """请求超过单调时钟截止时间。"""
+
+
+class DecisionCancelledError(RuntimeError):
+    """请求已取消。"""
+
+
+class DecisionHttpStatusError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"http_{status}")
+
+
+class JsonDecisionTransport:
+    """按截止时间读取一次决策响应，流式正文形成完整决策后即可关闭连接。"""
+
+    def __init__(self, config: LlmClientConfig) -> None:
+        self.config = config
+
+    def complete(
+        self,
+        payload: dict[str, Any],
+        *,
+        is_complete: Callable[[str], bool],
+        deadline: float,
+        cancel_token: RequestCancelToken | None = None,
+    ) -> str:
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "User-Agent": self.config.user_agent,
+        }
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        if self.config.session_id:
+            headers["x-opencode-session"] = self.config.session_id
+
+        parsed_url = urllib.parse.urlparse(self.config.base_url)
+        base_path = parsed_url.path.rstrip("/")
+        req_path = f"{base_path}/chat/completions"
+
+        conn: http.client.HTTPConnection | None = None
+        try:
+            init_timeout = self._remaining_timeout(deadline, cancel_token)
+            if parsed_url.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    parsed_url.hostname or "",
+                    parsed_url.port,
+                    timeout=init_timeout,
+                )
+            else:
+                conn = http.client.HTTPConnection(
+                    parsed_url.hostname or "",
+                    parsed_url.port,
+                    timeout=init_timeout,
+                )
+            if cancel_token is not None and not cancel_token.attach(conn):
+                raise DecisionCancelledError("request_cancelled")
+
+            conn.request("POST", req_path, body=body, headers=headers)
+            self._apply_sock_timeout(conn, deadline, cancel_token)
+            resp = conn.getresponse()
+            if resp.status < 200 or resp.status >= 300:
+                raise DecisionHttpStatusError(resp.status)
+            content_type = (resp.getheader("Content-Type") or "").lower()
+            if "text/event-stream" in content_type:
+                return self._read_sse_text(
+                    conn, resp, deadline=deadline, cancel_token=cancel_token,
+                    is_complete=is_complete,
+                )
+            return self._read_json_text(conn, resp, deadline=deadline, cancel_token=cancel_token)
+        finally:
+            if cancel_token is not None:
+                cancel_token.detach()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _remaining_timeout(
+        self, deadline: float, cancel_token: RequestCancelToken | None
+    ) -> float:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise DecisionCancelledError("request_cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise DecisionDeadlineError("request_deadline_exceeded")
+        return max(0.005, remaining)
+
+    def _apply_sock_timeout(
+        self,
+        conn: http.client.HTTPConnection,
+        deadline: float,
+        cancel_token: RequestCancelToken | None,
+    ) -> None:
+        timeout = self._remaining_timeout(deadline, cancel_token)
+        sock = conn.sock
+        if sock is not None:
+            sock.settimeout(timeout)
+
+    def _response_chunks(self, conn, resp, deadline, cancel_token):
+        """两个决策客户端沿用多轮传输的限时分块读取，并检查异步取消。"""
+        while True:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise DecisionCancelledError("request_cancelled")
+            chunk = _read_chunk_with_deadline(resp, conn, deadline)
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise DecisionCancelledError("request_cancelled")
+            if not chunk:
+                break
+            yield chunk
+
+    def _read_sse_text(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        deadline: float,
+        cancel_token: RequestCancelToken | None,
+        is_complete: Callable[[str], bool],
+    ) -> str:
+        content = ""
+        pending = b""
+        chunks = self._response_chunks(conn, resp, deadline, cancel_token)
+        # 最后的换行也结算以连接关闭而非换行结束的末条 SSE 记录。
+        for chunk in chain(chunks, (b"\n",)):
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                data = line.strip()
+                if not data.startswith(b"data:"):
+                    continue
+                payload = data[5:].strip()
+                if payload == b"[DONE]":
+                    return content
+                try:
+                    chunk_obj = json.loads(payload.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(chunk_obj, dict):
+                    content += _extract_sse_delta_content(chunk_obj)
+                    if is_complete(content):
+                        return content
+        return content
+
+    def _read_json_text(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        deadline: float,
+        cancel_token: RequestCancelToken | None,
+    ) -> str:
+        raw = b"".join(self._response_chunks(conn, resp, deadline, cancel_token)).decode("utf-8")
+        return _extract_choice_content(json.loads(raw))

@@ -1,58 +1,25 @@
-"""Fast stdlib-only async LLM/VLM sentinel client for embodied navigation.
-
-Provides OpenAI-compatible chat-completion transport for text-only reasoning
-(e.g. DeepSeek) and multimodal RGB + visual-map evaluation (e.g. Qwen3.8-Flash
-or local SGLang/vLLM servers), backed by SSE early-stop streaming, monotonic
-deadline enforcement, abortable connections, a single-worker latest-wins mailbox,
-and fail-open parsing so inference hiccups never stall System 0 control.
-"""
+"""具身导航的异步哨兵、单轮决策传输与动作代次管理。"""
 
 from __future__ import annotations
 
-import base64
 from collections import deque
-from dataclasses import dataclass, field
-import http.client
+from dataclasses import dataclass
 import json
 import math
-import os
 from pathlib import Path
 import socket
 import threading
 import time
 from typing import Any, Callable, Iterable
-import urllib.parse
 
-from embodied_navigation.common.llm_config import (
-    LlmClientConfig,
-    MAX_IMAGE_UPLOAD_BYTES,
-    PROVIDER_PRESETS,
-    detect_image_mime,
-    encode_image_part,
-    finite_float,
-    parse_kv_line,
-    read_key_file,
-    read_opencode_auth_key,
-    read_validated_image_bytes,
-    redact_sensitive,
-    redact_url,
-    resolve_preset_api_key,
-    strip_matching_quotes,
-    validate_image_path,
+from embodied_navigation.agent.runtime.llm_transport import (
+    DecisionCancelledError,
+    DecisionHttpStatusError,
+    JsonDecisionTransport,
+    RequestCancelToken,
 )
+from embodied_navigation.common.llm_config import LlmClientConfig, encode_image_part, finite_float
 
-# Preserve backward-compatible private module attributes without cross-package _ imports.
-_detect_image_mime = detect_image_mime
-_encode_image_part = encode_image_part
-_finite_float = finite_float
-_parse_kv_line = parse_kv_line
-_read_key_file = read_key_file
-_read_opencode_auth_key = read_opencode_auth_key
-_read_validated_image_bytes = read_validated_image_bytes
-_redact_sensitive = redact_sensitive
-_redact_url = redact_url
-_resolve_preset_api_key = resolve_preset_api_key
-_strip_matching_quotes = strip_matching_quotes
 
 VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "CANCEL", "STOP", "SPIN")
 
@@ -73,7 +40,7 @@ _SYSTEM_PROMPT = (
 
 @dataclass(frozen=True)
 class SentinelVerdict:
-    """Structured sentinel decision with latency, frame/epoch identity and fail-open flag."""
+    """记录哨兵动作、延迟、帧编号、动作代次和回退标志。"""
 
     act: str
     target_id: str | None = None
@@ -85,7 +52,7 @@ class SentinelVerdict:
 
 
 class ActiveSlamSpinTracker:
-    """Deduplicate active-SLAM spin recommendations across repeated status polls."""
+    """在连续状态轮询中去重主动回环的原地旋转建议。"""
 
     def __init__(
         self,
@@ -94,7 +61,7 @@ class ActiveSlamSpinTracker:
         min_retry_keyframe_delta: int = 5,
         min_cooldown_s: float = 10.0,
     ) -> None:
-        self.min_retry_travel_delta_m = _finite_float(
+        self.min_retry_travel_delta_m = finite_float(
             min_retry_travel_delta_m, "min_retry_travel_delta_m"
         )
         if self.min_retry_travel_delta_m < 0.0:
@@ -104,7 +71,7 @@ class ActiveSlamSpinTracker:
         ) or min_retry_keyframe_delta < 0:
             raise ValueError("min_retry_keyframe_delta must be a non-negative integer")
         self.min_retry_keyframe_delta = min_retry_keyframe_delta
-        self.min_cooldown_s = _finite_float(min_cooldown_s, "min_cooldown_s")
+        self.min_cooldown_s = finite_float(min_cooldown_s, "min_cooldown_s")
         if self.min_cooldown_s < 0.0:
             raise ValueError("min_cooldown_s must be non-negative")
 
@@ -215,9 +182,9 @@ def active_slam_health(
     spin_tracker: ActiveSlamSpinTracker | None = None,
     now_s: float | None = None,
 ) -> dict[str, Any]:
-    """Summarize backend loop freshness and distinguish unknown/prior/healthy/needs_active_loop."""
-    max_travel = _finite_float(max_travel_since_loop_m, "max_travel_since_loop_m")
-    max_age = _finite_float(max_loop_age_s, "max_loop_age_s")
+    """根据后端闭环的行程与时间判断当前健康状态。"""
+    max_travel = finite_float(max_travel_since_loop_m, "max_travel_since_loop_m")
+    max_age = finite_float(max_loop_age_s, "max_loop_age_s")
     if max_travel <= 0.0:
         raise ValueError("max_travel_since_loop_m must be positive")
     if max_age <= 0.0:
@@ -424,7 +391,7 @@ def build_visual_first_messages(
     supports_vision: bool = True,
     allowed_image_roots: Iterable[str | Path] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build an ultra-compact OpenAI-compatible sentinel prompt with optional dual images."""
+    """为哨兵生成紧凑的提示词，按需附上观测图像与局部地图。"""
     obs = observation_summary if isinstance(observation_summary, dict) else {}
     pose = obs.get("pose") if isinstance(obs.get("pose"), dict) else {}
     waypoints = obs.get("waypoints") if isinstance(obs.get("waypoints"), dict) else {}
@@ -465,12 +432,12 @@ def build_visual_first_messages(
     image_labels: list[str] = []
     if supports_vision:
         if rgb_path is not None:
-            rgb_part = _encode_image_part(rgb_path, allowed_roots=allowed_image_roots)
+            rgb_part = encode_image_part(rgb_path, allowed_roots=allowed_image_roots)
             if rgb_part is not None:
                 image_parts.append(rgb_part)
                 image_labels.append("front_rgb")
         if local_map_path is not None:
-            map_part = _encode_image_part(
+            map_part = encode_image_part(
                 local_map_path, allowed_roots=allowed_image_roots
             )
             if map_part is not None:
@@ -538,7 +505,7 @@ def parse_sentinel_verdict(
     frame_seq: int | None = None,
     action_epoch: int | None = None,
 ) -> SentinelVerdict:
-    """Parse JSON verdict from model output, failing open to CONT on malformed or invalid target."""
+    """解析模型决策；无效目标或异常输出回退为继续当前动作。"""
     latency = float(latency_ms) if math.isfinite(float(latency_ms)) else 0.0
     if not isinstance(raw_text, str) or not raw_text.strip():
         return SentinelVerdict(
@@ -628,92 +595,8 @@ def _is_timeout_error(exc: BaseException) -> bool:
     return "timed out" in str(exc).lower()
 
 
-def _extract_text_value(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "".join(
-            str(block.get("text", ""))
-            for block in value
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
-    return ""
-
-
-def _extract_choice_content(response_json: dict[str, Any]) -> str:
-    choices = response_json.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ValueError("missing choices in chat completion response")
-    message = choices[0].get("message")
-    if not isinstance(message, dict):
-        raise ValueError("missing message in chat completion choice")
-    content = message.get("content")
-    if isinstance(content, (str, list)):
-        return _extract_text_value(content)
-    raise ValueError("unsupported message content type")
-
-
-def _extract_sse_delta_content(chunk_json: dict[str, Any]) -> str:
-    choices = chunk_json.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return ""
-    first = choices[0]
-    if not isinstance(first, dict):
-        return ""
-    delta = first.get("delta")
-    if isinstance(delta, dict):
-        return _extract_text_value(delta.get("content"))
-    message = first.get("message")
-    if isinstance(message, dict):
-        return _extract_text_value(message.get("content"))
-    return ""
-
-
-class _RequestCancelToken:
-    """Thread-safe abort handle that shuts down an in-flight HTTP socket immediately."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cancelled = threading.Event()
-        self._conn: http.client.HTTPConnection | None = None
-
-    @property
-    def is_cancelled(self) -> bool:
-        return self._cancelled.is_set()
-
-    def attach(self, conn: http.client.HTTPConnection) -> bool:
-        with self._lock:
-            if self._cancelled.is_set():
-                return False
-            self._conn = conn
-            return True
-
-    def detach(self) -> None:
-        with self._lock:
-            self._conn = None
-
-    def cancel(self) -> None:
-        self._cancelled.set()
-        with self._lock:
-            conn = self._conn
-            sock = conn.sock if conn is not None else None
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-
-class _DeadlineExceededError(TimeoutError):
-    """Raised when the monotonic end-to-end request deadline elapses."""
-
-
-class _RequestCancelledError(RuntimeError):
-    """Raised when an active request is aborted by shutdown or cancellation."""
-
-
 class FastSentinelClient:
-    """OpenAI-compatible HTTP client for low-latency embodied sentinel decisions."""
+    """通过兼容 OpenAI 的接口获取低延迟哨兵决策。"""
 
     def __init__(
         self,
@@ -722,6 +605,7 @@ class FastSentinelClient:
         allowed_image_roots: Iterable[str | Path] | None = None,
     ) -> None:
         self.config = config
+        self.transport = JsonDecisionTransport(config)
         self.allowed_image_roots = (
             tuple(Path(root) for root in allowed_image_roots)
             if allowed_image_roots is not None
@@ -776,7 +660,7 @@ class FastSentinelClient:
         }
 
     def build_request_body(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
-        """Build the OpenAI-compatible /chat/completions JSON request payload."""
+        """构造哨兵单轮补全的请求体。"""
         body: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
@@ -792,117 +676,6 @@ class FastSentinelClient:
             body.update(self.config.extra_body)
         return body
 
-    def _remaining_timeout(
-        self, deadline: float, cancel_token: _RequestCancelToken | None
-    ) -> float:
-        if cancel_token is not None and cancel_token.is_cancelled:
-            raise _RequestCancelledError("request_cancelled")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise _DeadlineExceededError("request_deadline_exceeded")
-        return max(0.005, remaining)
-
-    def _apply_sock_timeout(
-        self,
-        conn: http.client.HTTPConnection,
-        deadline: float,
-        cancel_token: _RequestCancelToken | None,
-    ) -> None:
-        timeout = self._remaining_timeout(deadline, cancel_token)
-        sock = conn.sock
-        if sock is not None:
-            sock.settimeout(timeout)
-
-    def _read_sse_verdict(
-        self,
-        conn: http.client.HTTPConnection,
-        resp: http.client.HTTPResponse,
-        *,
-        deadline: float,
-        cancel_token: _RequestCancelToken | None,
-        t0: float,
-        valid_candidate_ids: Iterable[str] | None,
-        frame_seq: int | None,
-        action_epoch: int | None,
-    ) -> SentinelVerdict:
-        content_chunks: list[str] = []
-        accumulated = ""
-        while True:
-            self._apply_sock_timeout(conn, deadline, cancel_token)
-            raw_line = resp.readline()
-            if not raw_line:
-                break
-            if cancel_token is not None and cancel_token.is_cancelled:
-                raise _RequestCancelledError("request_cancelled")
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or line.startswith(":") or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                chunk_obj = json.loads(data_str)
-            except ValueError:
-                continue
-            if not isinstance(chunk_obj, dict):
-                continue
-            delta_text = _extract_sse_delta_content(chunk_obj)
-            if not delta_text:
-                continue
-            content_chunks.append(delta_text)
-            accumulated = "".join(content_chunks)
-            if _extract_json_object(accumulated) is not None:
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                return parse_sentinel_verdict(
-                    accumulated,
-                    latency_ms=latency_ms,
-                    valid_candidate_ids=valid_candidate_ids,
-                    frame_seq=frame_seq,
-                    action_epoch=action_epoch,
-                )
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        return parse_sentinel_verdict(
-            accumulated,
-            latency_ms=latency_ms,
-            valid_candidate_ids=valid_candidate_ids,
-            frame_seq=frame_seq,
-            action_epoch=action_epoch,
-        )
-
-    def _read_json_verdict(
-        self,
-        conn: http.client.HTTPConnection,
-        resp: http.client.HTTPResponse,
-        *,
-        deadline: float,
-        cancel_token: _RequestCancelToken | None,
-        t0: float,
-        valid_candidate_ids: Iterable[str] | None,
-        frame_seq: int | None,
-        action_epoch: int | None,
-    ) -> SentinelVerdict:
-        chunks: list[bytes] = []
-        while True:
-            self._apply_sock_timeout(conn, deadline, cancel_token)
-            piece = resp.read1(8192)
-            if not piece:
-                break
-            chunks.append(piece)
-        if cancel_token is not None and cancel_token.is_cancelled:
-            raise _RequestCancelledError("request_cancelled")
-        raw = b"".join(chunks).decode("utf-8")
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        parsed = json.loads(raw)
-        content = _extract_choice_content(parsed)
-        return parse_sentinel_verdict(
-            content,
-            latency_ms=latency_ms,
-            valid_candidate_ids=valid_candidate_ids,
-            frame_seq=frame_seq,
-            action_epoch=action_epoch,
-        )
-
     def evaluate_messages(
         self,
         messages: list[dict[str, Any]],
@@ -911,88 +684,22 @@ class FastSentinelClient:
         frame_seq: int | None = None,
         action_epoch: int | None = None,
         deadline_monotonic: float | None = None,
-        cancel_token: _RequestCancelToken | None = None,
+        cancel_token: RequestCancelToken | None = None,
     ) -> SentinelVerdict:
-        """Send pre-built messages to /chat/completions; fails open to CONT on error."""
+        """发送预组装消息，传输失败时继续当前动作。"""
         self._record_modalities_from_messages(messages)
-        body = json.dumps(
-            self.build_request_body(messages), allow_nan=False
-        ).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json",
-            "User-Agent": self.config.user_agent,
-        }
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        if self.config.session_id:
-            headers["x-opencode-session"] = self.config.session_id
-
-        parsed_url = urllib.parse.urlparse(self.config.base_url)
-        base_path = parsed_url.path.rstrip("/")
-        req_path = f"{base_path}/chat/completions"
-
         t0 = time.perf_counter()
-        deadline = (
-            deadline_monotonic
-            if deadline_monotonic is not None
-            else (time.monotonic() + self.config.timeout_s)
-        )
-        conn: http.client.HTTPConnection | None = None
+        deadline = deadline_monotonic if deadline_monotonic is not None else time.monotonic() + self.config.timeout_s
         try:
-            init_timeout = self._remaining_timeout(deadline, cancel_token)
-            if parsed_url.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    parsed_url.hostname or "",
-                    parsed_url.port,
-                    timeout=init_timeout,
-                )
-            else:
-                conn = http.client.HTTPConnection(
-                    parsed_url.hostname or "",
-                    parsed_url.port,
-                    timeout=init_timeout,
-                )
-            if cancel_token is not None and not cancel_token.attach(conn):
-                raise _RequestCancelledError("request_cancelled")
-
-            conn.request("POST", req_path, body=body, headers=headers)
-            self._apply_sock_timeout(conn, deadline, cancel_token)
-            resp = conn.getresponse()
-            if resp.status < 200 or resp.status >= 300:
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                return SentinelVerdict(
-                    act="CONT",
-                    target_id=None,
-                    reason=f"client_error:HTTP_{resp.status}",
-                    latency_ms=latency_ms,
-                    fallback=True,
-                    frame_seq=frame_seq,
-                    action_epoch=action_epoch,
-                )
-            content_type = (resp.getheader("Content-Type") or "").lower()
-            if "text/event-stream" in content_type:
-                return self._read_sse_verdict(
-                    conn,
-                    resp,
-                    deadline=deadline,
-                    cancel_token=cancel_token,
-                    t0=t0,
-                    valid_candidate_ids=valid_candidate_ids,
-                    frame_seq=frame_seq,
-                    action_epoch=action_epoch,
-                )
-            return self._read_json_verdict(
-                conn,
-                resp,
-                deadline=deadline,
-                cancel_token=cancel_token,
-                t0=t0,
-                valid_candidate_ids=valid_candidate_ids,
-                frame_seq=frame_seq,
-                action_epoch=action_epoch,
+            text = self.transport.complete(
+                self.build_request_body(messages), deadline=deadline, cancel_token=cancel_token,
+                is_complete=lambda value: _extract_json_object(value) is not None,
             )
-        except _RequestCancelledError:
+            return parse_sentinel_verdict(
+                text, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                valid_candidate_ids=valid_candidate_ids, frame_seq=frame_seq, action_epoch=action_epoch,
+            )
+        except DecisionCancelledError:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return SentinelVerdict(
                 act="CONT",
@@ -1007,7 +714,9 @@ class FastSentinelClient:
             latency_ms = (time.perf_counter() - t0) * 1000.0
             if cancel_token is not None and cancel_token.is_cancelled:
                 reason = "cancelled"
-            elif _is_timeout_error(exc) or isinstance(exc, _DeadlineExceededError):
+            elif isinstance(exc, DecisionHttpStatusError):
+                reason = f"client_error:HTTP_{exc.status}"
+            elif _is_timeout_error(exc):
                 reason = f"timeout:{type(exc).__name__}"
             else:
                 reason = f"client_error:{type(exc).__name__}"
@@ -1020,14 +729,6 @@ class FastSentinelClient:
                 frame_seq=frame_seq,
                 action_epoch=action_epoch,
             )
-        finally:
-            if cancel_token is not None:
-                cancel_token.detach()
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
     def evaluate(
         self,
@@ -1040,9 +741,9 @@ class FastSentinelClient:
         frame_seq: int | None = None,
         action_epoch: int | None = None,
         deadline_monotonic: float | None = None,
-        cancel_token: _RequestCancelToken | None = None,
+        cancel_token: RequestCancelToken | None = None,
     ) -> SentinelVerdict:
-        """Build a visual-first prompt respecting provider vision support and evaluate."""
+        """根据服务的视觉能力组装观测与候选并执行评估。"""
         candidate_list = list(candidates) if candidates is not None else None
         candidate_ids = (
             _candidate_ids_from(candidate_list) if candidate_list is not None else None
@@ -1090,7 +791,7 @@ class _QueuedDecisionJob:
 
 
 class AsyncDecisionRunner:
-    """Single-worker background thread with a 1-slot latest-wins mailbox."""
+    """单工作线程接收最新帧并丢弃已过期的决策。"""
 
     def __init__(
         self,
@@ -1107,10 +808,10 @@ class AsyncDecisionRunner:
             )
         resolved_max_age: float | None = None
         if max_verdict_age_s is not None:
-            resolved_max_age = _finite_float(max_verdict_age_s, "max_verdict_age_s")
+            resolved_max_age = finite_float(max_verdict_age_s, "max_verdict_age_s")
             if resolved_max_age <= 0.0:
                 raise ValueError("max_verdict_age_s must be positive")
-        resolved_future_skew = _finite_float(max_future_skew_s, "max_future_skew_s")
+        resolved_future_skew = finite_float(max_future_skew_s, "max_future_skew_s")
         if resolved_future_skew < 0.0:
             raise ValueError("max_future_skew_s must be non-negative")
         self._evaluator = evaluator
@@ -1136,7 +837,7 @@ class AsyncDecisionRunner:
         self._latest_submitted_action_epoch: int | None = None
         self._latest_completed_frame_seq = 0
         self._latest_completed_action_epoch: int | None = None
-        self._active_cancel: _RequestCancelToken | None = None
+        self._active_cancel: RequestCancelToken | None = None
         self._thread = threading.Thread(
             target=self._worker_loop,
             name="sentinel-async-runner",
@@ -1145,7 +846,7 @@ class AsyncDecisionRunner:
         self._thread.start()
 
     def _run_one(
-        self, job: _QueuedDecisionJob, cancel_token: _RequestCancelToken
+        self, job: _QueuedDecisionJob, cancel_token: RequestCancelToken
     ) -> SentinelVerdict:
         payload = job.payload
         t0 = time.perf_counter()
@@ -1225,7 +926,7 @@ class AsyncDecisionRunner:
                     return
                 job: _QueuedDecisionJob = self._pending_slot
                 self._pending_slot = _EMPTY
-                cancel_token = _RequestCancelToken()
+                cancel_token = RequestCancelToken()
                 self._active_cancel = cancel_token
 
             verdict = self._run_one(job, cancel_token)
@@ -1291,7 +992,7 @@ class AsyncDecisionRunner:
         candidate_ids: Iterable[str] | None = None,
         capture_time_s: float | None = None,
     ) -> bool:
-        """Overwrite the 1-slot mailbox with the newest frame/epoch payload without blocking."""
+        """将最新观测和动作代次提交至单槽邮箱。"""
         resolved_candidates: tuple[str, ...] | None = None
         if candidate_ids is not None:
             resolved_candidates = tuple(
@@ -1303,7 +1004,7 @@ class AsyncDecisionRunner:
             resolved_candidates = tuple(_candidate_ids_from(payload.get("candidates")))
 
         resolved_capture_time = (
-            _finite_float(capture_time_s, "capture_time_s")
+            finite_float(capture_time_s, "capture_time_s")
             if capture_time_s is not None
             else float(self._clock_fn())
         )
@@ -1348,7 +1049,7 @@ class AsyncDecisionRunner:
                 self._latest_submitted_frame_seq, resolved_seq
             )
             if self._stale_policy == "latest_submitted":
-                # Never expose a stale verdict once a newer frame or epoch is submitted.
+                # 提交新动作代次或新帧后，丢弃尚未消费的过期裁决。
                 self._latest_verdict = None
                 self._latest_verdict_capture_time_s = None
             elif (
@@ -1374,9 +1075,9 @@ class AsyncDecisionRunner:
             return True
 
     def poll_latest(self, *, now_s: float | None = None) -> SentinelVerdict | None:
-        """Consume and return the latest fresh completed verdict without blocking, or None."""
+        """非阻塞取出仍有效的最新决策。"""
         check_now = (
-            _finite_float(now_s, "now_s")
+            finite_float(now_s, "now_s")
             if now_s is not None
             else float(self._clock_fn())
         )
@@ -1424,7 +1125,7 @@ class AsyncDecisionRunner:
             return verdict
 
     def stats(self) -> dict[str, Any]:
-        """Return latency percentiles and call/timeout/drop counters."""
+        """返回延迟分位数及完成、超时和丢弃计数。"""
         with self._lock:
             sorted_lat = sorted(self._latencies_ms)
             result: dict[str, Any] = {
@@ -1479,7 +1180,7 @@ class AsyncDecisionRunner:
         return self.stats()["p95_ms"]
 
     def shutdown(self, timeout_s: float = 2.0) -> bool:
-        """Abort any in-flight request, stop the worker, and report whether it exited."""
+        """停止工作线程并取消正在执行的请求。"""
         with self._cond:
             self._closed = True
             self._pending_slot = _EMPTY

@@ -36,7 +36,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     TextureKeyframeSelector,
 )
 from embodied_navigation.perception.vision_tools import GroundedDetection
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
     mem_to_hab,
 )
@@ -173,7 +173,7 @@ class TestTightApproachAndOfficialBenchmarks(unittest.TestCase):
         from embodied_navigation.agent.adapters.habitat_runner import HabitatAgentRunner
         from embodied_navigation.agent.runtime import AssistantTurn
         from embodied_navigation.agent.tools import evaluate_subtask_parity
-        from embodied_navigation.planning.exploration.habitat_memory_runner import (
+        from embodied_navigation.planning.exploration.habitat import (
             HabitatObjectGT, HabitatSubtaskSpec,
         )
 

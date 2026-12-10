@@ -35,11 +35,8 @@ from embodied_navigation.perception.vision_tools import (
     render_visual_enhancement_overlay,
     suppress_overlapping_detections,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
-    HabitatMemoryRunner,
-)
-from embodied_navigation.planning.exploration.llm_agent_client import LlmClientConfig
-from embodied_navigation.planning.exploration.streaming_task_agent import (
+from embodied_navigation.common.llm_config import LlmClientConfig
+from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
 )
 
@@ -396,20 +393,17 @@ class TestVisionToolClientAndIntegration(unittest.TestCase):
                 Image.fromarray(rgb).save(inside_img)
                 Image.fromarray(rgb).save(outside_img)
 
-                runner = HabitatMemoryRunner(
-                    scene_dataset_config="dummy.json",
-                    scene_id="dummy.glb",
-                    planner=planner,
+                runner = HabitatWorldDaemon(
+                    sim=SimpleNamespace(agents=[SimpleNamespace()]),
                     output_dir=out_dir,
                     vision_client=client,
                 )
-                hits, rgbs = runner._deferred_vision_scan_keyframes(
+                hits, rgbs = runner.deferred_scan_keyframes(
                     "toilet",
                     [
                         {"keyframe_id": "kf_bad", "rgb_path": str(outside_img), "pose_xyz": [9, 9, 0]},
                         {"keyframe_id": "kf_ok", "rgb_path": str(inside_img), "pose_xyz": [1, 2, 0]},
                     ],
-                    has_seg=True,
                     max_kfs=2,
                 )
                 self.assertEqual(len(hits), 1)

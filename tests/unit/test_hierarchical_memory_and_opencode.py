@@ -15,7 +15,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
     KeyframeSceneGraph,
 )
-from embodied_navigation.planning.exploration.llm_agent_client import (
+from embodied_navigation.common.llm_config import (
     LlmClientConfig,
     PROVIDER_PRESETS,
 )
@@ -221,7 +221,7 @@ class TestHierarchicalMemoryStore(unittest.TestCase):
         self.assertEqual(store.diagnostic_metrics()["stale_belief_rejects"], 1)
 
     def test_sentinel_coordinator_uses_memory_blacklist_and_l0(self) -> None:
-        from embodied_navigation.planning.exploration.sentinel_coordinator import (
+        from embodied_navigation.agent.adapters.sentinel_coordinator import (
             SentinelCoordinator,
         )
 

@@ -330,8 +330,8 @@ def latest_sim_frame(run_dir: str | Path) -> dict[str, Any] | None:
     }
 
 
-def _receipt_run_matches(receipt: dict[str, Any], run_id: str) -> bool:
-    """Whether a receipt belongs to this run; an unknown run id is accepted."""
+def receipt_run_matches(receipt: dict[str, Any], run_id: str) -> bool:
+    """匹配回执与运行标识，兼容未记录运行标识的历史回执。"""
     declared = receipt.get("run_id")
     if not isinstance(run_id, str) or not run_id:
         return True
@@ -362,16 +362,16 @@ def _action_result(
     return result
 
 
-def _match_action_result(
+def match_action_result(
     receipts: list[dict[str, Any]], seq: int, run_id: str
 ) -> dict[str, Any] | None:
-    """Return this sequence's verdict from receipts, or None."""
+    """读取目标序号的动作回执，未结算时返回空值。"""
     last_seq_index = -1
     for index, receipt in enumerate(receipts):
-        if _receipt_run_matches(receipt, run_id) and _same_sequence(receipt, seq):
+        if receipt_run_matches(receipt, run_id) and _same_sequence(receipt, seq):
             last_seq_index = index
     for index, receipt in enumerate(receipts):
-        if not _receipt_run_matches(receipt, run_id):
+        if not receipt_run_matches(receipt, run_id):
             continue
         event = receipt.get("event")
         if not isinstance(event, str) or not event:
@@ -490,7 +490,7 @@ def wait_for_action(
     deadline = time.perf_counter() + timeout_s
     while True:
         receipts = cursor.poll()
-        result = _match_action_result(receipts, seq, run_id)
+        result = match_action_result(receipts, seq, run_id)
         if result is not None:
             return result
         if time.perf_counter() >= deadline:

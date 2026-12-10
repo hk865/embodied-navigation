@@ -14,8 +14,8 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     KeyframeSceneGraph,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import LlmClientConfig
-from embodied_navigation.planning.exploration.streaming_task_agent import (
+from embodied_navigation.common.llm_config import LlmClientConfig
+from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
     StaticStreamingTaskRunner,
     TaskDecision,
@@ -67,7 +67,7 @@ class TestStreamingTaskAgent(unittest.TestCase):
         self.assertEqual(trunc_dec.action, "noop")
 
         # Partial stream with complete inner object must NOT early-match the inner object
-        from embodied_navigation.planning.exploration.streaming_task_agent import (
+        from embodied_navigation.agent.adapters.dynanav_streaming import (
             _extract_outer_json_object,
         )
 

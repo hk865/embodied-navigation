@@ -16,7 +16,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     TextureKeyframeSelector,
 )
 from embodied_navigation.perception.vision_tools import GroundedDetection
-from embodied_navigation.planning.exploration.habitat_memory_runner import DepthOccupancyGrid
+from embodied_navigation.planning.exploration.habitat import DepthOccupancyGrid
 
 
 class _FakeSim:

@@ -31,7 +31,7 @@ from embodied_navigation.agent.prompts.embodied_prompts import (
 )
 from embodied_navigation.agent.runtime import AssistantTurn, ToolCall, ToolResult, TurnUsage
 from embodied_navigation.localization_mapping.semantic_mapping import RoomNode
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
 )

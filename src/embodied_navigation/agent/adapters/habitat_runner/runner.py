@@ -75,7 +75,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     normalize_label_tokens,
 )
 from embodied_navigation.perception.vision_tools import VisionToolClient
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
     build_private_hm3d_gt,
@@ -86,10 +86,6 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
 # 兼容再导出：保持拆分前 runner 模块的完整导入面
 from .runner_belief_sync import (
     reset_subtask_rank_bindings,
-    _ensure_belief_revision_log,
-    _ensure_synced_belief_event_ids,
-    _allocate_demotion_causal_ns,
-    _call_sync_belief_to_ledger,
     query_belief_status_as_of,
     invalidate_subtask_confirmed_beliefs,
 )

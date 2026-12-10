@@ -31,7 +31,7 @@ from typing import Any, Callable, Sequence, TypeVar
 import numpy as np
 
 from embodied_navigation.perception.vision_tools import VisionToolClient
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
     build_private_hm3d_gt,

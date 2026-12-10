@@ -189,8 +189,8 @@ class NativeWaypointTracker:
         self.invalidate_measurement()
         return self._finish("terminal", reason, evidence)
 
-    def _drain_inbox(self, now_wall=None):
-        """Consume ordered per-sequence inbox entries before falling back to request.json."""
+    def drain_inbox(self, now_wall=None):
+        """按序消费收件箱，再回读兼容入口 request.json。"""
         if not self._inbox_dir.is_dir():
             return
         try:
@@ -224,7 +224,7 @@ class NativeWaypointTracker:
 
     def poll_request(self, now_wall=None):
         """Consume ordered inbox entries and legacy request.json revisions once."""
-        self._drain_inbox(now_wall)
+        self.drain_inbox(now_wall)
         try:
             raw = self.request_path.read_bytes()
         except FileNotFoundError:

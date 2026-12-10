@@ -7,6 +7,8 @@ import math
 import time
 from typing import Any, Sequence
 
+from embodied_navigation.agent.runtime.sentinel_transport import AsyncDecisionRunner, SentinelVerdict
+
 VALID_OCCUPANCY_SOURCES = ("lidar_measured", "vision_updated", "predicted")
 VALID_OCCUPANCY_STATES = ("unknown", "occupied", "free")
 VALID_HEALTH_STATUSES = (
@@ -440,7 +442,7 @@ class EventDrivenTaskArbiter:
     def __init__(
         self,
         *,
-        fork_runner: Any | None = None,
+        fork_runner: AsyncDecisionRunner | None = None,
         dynamic_block_distance_m: float = 1.5,
         loop_jump_replan_m: float = 0.75,
         target_preempt_confidence: float = 0.75,
@@ -606,7 +608,7 @@ class EventDrivenTaskArbiter:
     ) -> ArbiterDecision | None:
         if self.fork_runner is None:
             return None
-        verdict = self.fork_runner.poll_latest()
+        verdict: SentinelVerdict | None = self.fork_runner.poll_latest()
         if verdict is None:
             if self._fork_in_flight:
                 runner_busy = getattr(self.fork_runner, "has_pending_or_active", None)

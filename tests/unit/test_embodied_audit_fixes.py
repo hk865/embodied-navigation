@@ -28,17 +28,17 @@ from embodied_navigation.navigation.yaw_action import (
     yaw_config,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
+from embodied_navigation.common.llm_config import LlmClientConfig
+from embodied_navigation.agent.runtime.sentinel_transport import (
     ActiveSlamSpinTracker,
     AsyncDecisionRunner,
     FastSentinelClient,
-    LlmClientConfig,
     SentinelVerdict,
     active_slam_health,
     build_visual_first_messages,
     parse_sentinel_verdict,
 )
-from embodied_navigation.planning.exploration.sentinel_coordinator import (
+from embodied_navigation.agent.adapters.sentinel_coordinator import (
     SentinelCoordinator,
 )
 from embodied_navigation.planning.pct.measured_tomogram import MeasuredPctPlanner

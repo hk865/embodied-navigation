@@ -1,17 +1,4 @@
-"""Causal bridge connecting 4D object tracking (Branch 7) to Tree/Graph memory (Branch 4) and Arbiter (Branch 2).
-
-Pure CPU module (NumPy / stdlib only; no ``agent/`` imports) providing:
-1. ``FourDMemoryBridge``: synchronizes ``FourDObjectTracker`` causal state transitions
-   (``observed_empty_at_old_pose``, moved objects, ``identity_swapped``,
-   ``present_measured``, and loop-closure ``pose_revision`` updates) into
-   ``TreeGraphRetriever`` (``SpatioTemporalMemoryGraph`` + ``SubmapLocalVoxelIndex`` +
-   ``HierarchicalMemoryTree``) and emits causally aligned ``SceneDelta`` events into
-   ``SceneDeltaStream``. Never emits false deletion/empty ``SceneDelta`` events while
-   an instance is ``not_visible`` or ``pending_ambiguity``.
-2. ``export_dynamic_occupancy_dicts``: converts Branch 6 ``DynamicOccupancyRecord`` items
-   and Branch 7 active moving / occluded-predicted / articulated blocking instances into
-   Branch 2 ``DynamicOccupancy`` contract dictionaries under strict ``as_of_ns`` causality.
-"""
+"""在同一位姿修订下将四维轨迹状态转换为检索索引、场景变化与动态占据记录。"""
 
 from __future__ import annotations
 
@@ -242,10 +229,9 @@ class _SyncedInstanceRecord:
     world_center_xyz: tuple[float, float, float]
     submap_id: str
     local_center_xyz: tuple[float, float, float]
-    last_entry_id: str
+    existence_changes: tuple[tuple[int, int, bool], ...]
     last_observation_time_ns: int = 0
     last_system_learned_ns: int = 0
-    swapped_with_instance_id: str | None = None
 
 
 class FourDMemoryBridge:
@@ -261,7 +247,6 @@ class FourDMemoryBridge:
         self.move_threshold_m = float(move_threshold_m)
         self._synced: dict[str, _SyncedInstanceRecord] = {}
         self._emitted_keys: set[tuple[str, str, str, int, str]] = set()
-        self._stale_instances: dict[str, tuple[int, int]] = {}
         self._last_pose_revision: int = -1
 
     def is_instance_stale(
@@ -272,15 +257,12 @@ class FourDMemoryBridge:
         pose_revision: int | None = None,
     ) -> bool:
         key = instance_id[5:] if instance_id.startswith("inst:") else instance_id
-        rec = self._stale_instances.get(key)
-        if rec is None:
-            return False
-        stale_ns, stale_rev = rec
-        if as_of_ns is not None and stale_ns > int(as_of_ns):
-            return False
-        if pose_revision is not None and stale_rev > int(pose_revision):
-            return False
-        return True
+        rec = self._synced.get(key)
+        if rec is not None:
+            for learned_ns, revision, stale in reversed(rec.existence_changes):
+                if (as_of_ns is None or learned_ns <= as_of_ns) and (pose_revision is None or revision <= pose_revision):
+                    return stale
+        return False
 
     def _emit_once(
         self,
@@ -305,8 +287,7 @@ class FourDMemoryBridge:
         dedup_key = (instance_id, delta_kind, reason, int(pose_revision), entry_id)
         if dedup_key in self._emitted_keys:
             return None
-        self._emitted_keys.add(dedup_key)
-        return stream.emit(
+        delta = stream.emit(
             delta_kind=delta_kind,
             entity_id=f"inst:{instance_id}",
             label=label,
@@ -322,6 +303,8 @@ class FourDMemoryBridge:
             occluded=occluded,
             within_range=within_range,
         )
+        self._emitted_keys.add(dedup_key)
+        return delta
 
     def _sync_submap_loop_closures(
         self,
@@ -344,21 +327,11 @@ class FourDMemoryBridge:
                     pub_ns = int(as_of_ns) if as_of_ns is not None else 0
                 if rev_i <= pose_revision and (as_of_ns is None or pub_ns <= int(as_of_ns)):
                     updates[str(sid)] = (rev_i, np.asarray(T_ws, dtype=np.float64), pub_ns)
-        elif hasattr(tracker, "ledger"):
-            for sid, rev_list in tracker.ledger._submap_revisions.items():
-                best = None
-                for srev in rev_list:
-                    if int(srev.pose_revision) > pose_revision:
-                        continue
-                    if as_of_ns is not None and int(srev.published_ns) > int(as_of_ns):
-                        continue
-                    if best is None or int(srev.pose_revision) >= int(best.pose_revision):
-                        best = srev
-                if best is not None:
-                    updates[sid] = (
-                        int(best.pose_revision),
-                        np.asarray(best.T_world_submap, dtype=np.float64),
-                        int(best.published_ns),
+        else:
+            for revision in tracker.ledger.pose_revisions():
+                if revision.pose_revision <= pose_revision and (as_of_ns is None or revision.published_ns <= as_of_ns):
+                    updates[revision.submap_id] = (
+                        revision.pose_revision, revision.T_world_submap, revision.published_ns,
                     )
         if not updates:
             return 0
@@ -414,14 +387,12 @@ class FourDMemoryBridge:
             learned_ns=int(learned_ns),
             pose_revision=int(pose_revision),
         )
-        seg_id = retriever._obs_seg_id.get(obs_id, "")
-        parent_ids = (seg_id,) if seg_id and seg_id in retriever.tree._nodes else ()
         retriever.tree.add_node(
             node_id=inst_nid,
             level="leaf",
             label=snap.label,
             created_ns=int(learned_ns),
-            parent_ids=parent_ids,
+            parent_ids=retriever.segment_parents_for_observation(obs_id),
             submap_id=submap_id,
             observation_id=obs_id,
             metadata=meta,
@@ -441,30 +412,31 @@ class FourDMemoryBridge:
         """Synchronize 4D causal instance snapshots into memory graph/tree and ``SceneDeltaStream``."""
         stream = delta_stream or (retriever.delta_stream if retriever is not None else self.delta_stream)
 
-        if retriever is not None and getattr(tracker.ledger, "_observations", None):
-            retriever.sync_from_sources(
-                tracker.ledger,
+        with tracker.ledger.transaction():
+            state = tracker.query_state(
                 as_of_ns=as_of_ns,
                 pose_revision=pose_revision,
+                eval_time_ns=as_of_ns,
             )
+            if retriever is not None and tracker.ledger.has_observations:
+                retriever.sync_from_sources(
+                    tracker.ledger,
+                    as_of_ns=as_of_ns,
+                    pose_revision=pose_revision,
+                )
 
-        state = tracker.query_state(
-            as_of_ns=as_of_ns,
-            pose_revision=pose_revision,
-            eval_time_ns=as_of_ns,
-        )
-        rev = int(state["pose_revision"])
-        snapshots: list[FourDInstanceSnapshot] = list(state["instances"])
+            rev = int(state["pose_revision"])
+            snapshots: list[FourDInstanceSnapshot] = list(state["instances"])
 
-        reprojected = 0
-        if submap_poses is not None or rev > self._last_pose_revision:
-            reprojected = self._sync_submap_loop_closures(
-                tracker,
-                retriever,
-                as_of_ns=as_of_ns,
-                pose_revision=rev,
-                submap_poses=submap_poses,
-            )
+            reprojected = 0
+            if submap_poses is not None or rev > self._last_pose_revision:
+                reprojected = self._sync_submap_loop_closures(
+                    tracker,
+                    retriever,
+                    as_of_ns=as_of_ns,
+                    pose_revision=rev,
+                    submap_poses=submap_poses,
+                )
 
         emitted: list[SceneDelta] = []
         marked_stale = 0
@@ -488,38 +460,42 @@ class FourDMemoryBridge:
             ):
                 continue
 
-            # Never emit deletion/empty deltas when not_visible or pending_ambiguity!
-            if ev in ("not_visible", "pending_ambiguity"):
-                if retriever is not None and inst_nid in retriever.graph._nodes:
-                    retriever.graph._nodes[inst_nid].metadata["existence_evidence"] = ev
-                    retriever.graph._nodes[inst_nid].metadata["motion_evidence"] = snap.current_motion_evidence
-                self._synced[snap.instance_id] = _SyncedInstanceRecord(
-                    existence_evidence=ev,
-                    pose_revision=rev,
-                    world_center_xyz=prev.world_center_xyz if prev is not None else snap.world_center_xyz,
-                    submap_id=prev.submap_id if prev is not None else latest.submap_id,
-                    local_center_xyz=prev.local_center_xyz if prev is not None else latest.local_center_xyz,
-                    last_entry_id=latest.entry_id,
-                    last_observation_time_ns=ts_ns,
-                    last_system_learned_ns=learned_ns,
-                    swapped_with_instance_id=snap.swapped_with_instance_id,
-                )
+            # 遮挡与歧义只更新证据，同时保留上次实测锚点用于位移比较。
+            unresolved = ev in ("not_visible", "pending_ambiguity")
+            keep_anchor = unresolved and prev is not None
+            observation = tracker.ledger.get_observation(latest.observation_id)
+            anchor = observation.T_submap_obs @ latest.T_submap_obj
+            local_center = tuple(anchor[:3, 3])
+            current = _SyncedInstanceRecord(
+                existence_evidence=ev, pose_revision=rev,
+                world_center_xyz=prev.world_center_xyz if keep_anchor else snap.world_center_xyz,
+                submap_id=prev.submap_id if keep_anchor else latest.submap_id,
+                local_center_xyz=prev.local_center_xyz if keep_anchor else local_center,
+                last_observation_time_ns=ts_ns, last_system_learned_ns=learned_ns,
+                existence_changes=tuple(
+                    (e.system_learned_ns, e.pose_revision, e.last_existence_evidence == "observed_empty_at_old_pose")
+                    for e in snap.history if e.last_existence_evidence not in ("not_visible", "pending_ambiguity")
+                ),
+            )
+            if unresolved:
+                if retriever is not None:
+                    node = retriever.graph.get_node(inst_nid)
+                    if node is not None:
+                        node.metadata.update(existence_evidence=ev, motion_evidence=snap.current_motion_evidence)
+                self._synced[snap.instance_id] = current
                 continue
 
+            stale = ev == "observed_empty_at_old_pose"
+            if retriever is not None:
+                self._upsert_retriever_instance(
+                    retriever, snap, submap_id=latest.submap_id,
+                    local_center_xyz=local_center, pose_revision=rev,
+                    learned_ns=learned_ns, stale=stale,
+                )
+                refreshed_nodes += int(not stale)
             if ev == "observed_empty_at_old_pose":
-                self._stale_instances[snap.instance_id] = (learned_ns, rev)
                 if retriever is not None:
-                    self._upsert_retriever_instance(
-                        retriever,
-                        snap,
-                        submap_id=latest.submap_id,
-                        local_center_xyz=latest.local_center_xyz,
-                        pose_revision=rev,
-                        learned_ns=learned_ns,
-                        stale=True,
-                    )
-                    for eid in list(retriever.graph._adj.get(inst_nid, ())):
-                        retriever.graph.mark_edge_stale(eid, stale_since_ns=learned_ns)
+                    retriever.graph.mark_outgoing_edges_stale(inst_nid, stale_since_ns=learned_ns)
                 delta = self._emit_once(
                     stream,
                     instance_id=snap.instance_id,
@@ -541,38 +517,14 @@ class FourDMemoryBridge:
                 if delta is not None:
                     emitted.append(delta)
                     marked_stale += 1
-                self._synced[snap.instance_id] = _SyncedInstanceRecord(
-                    existence_evidence=ev,
-                    pose_revision=rev,
-                    world_center_xyz=snap.world_center_xyz,
-                    submap_id=latest.submap_id,
-                    local_center_xyz=latest.local_center_xyz,
-                    last_entry_id=latest.entry_id,
-                    last_observation_time_ns=ts_ns,
-                    last_system_learned_ns=learned_ns,
-                    swapped_with_instance_id=snap.swapped_with_instance_id,
-                )
+                self._synced[snap.instance_id] = current
                 continue
 
             if ev == "identity_swapped":
-                self._stale_instances.pop(snap.instance_id, None)
-                if retriever is not None:
-                    self._upsert_retriever_instance(
-                        retriever,
-                        snap,
-                        submap_id=latest.submap_id,
-                        local_center_xyz=latest.local_center_xyz,
-                        pose_revision=rev,
-                        learned_ns=learned_ns,
-                        stale=False,
-                    )
-                    refreshed_nodes += 1
-                    if snap.swapped_with_instance_id:
-                        prov_nid = f"inst:{snap.swapped_with_instance_id}"
-                        if prov_nid in retriever.graph._nodes:
-                            retriever.graph._nodes[prov_nid].metadata["swapped_to_instance_id"] = (
-                                snap.instance_id
-                            )
+                if retriever is not None and snap.swapped_with_instance_id:
+                    provisional = retriever.graph.get_node(f"inst:{snap.swapped_with_instance_id}")
+                    if provisional is not None:
+                        provisional.metadata["swapped_to_instance_id"] = snap.instance_id
                 delta = self._emit_once(
                     stream,
                     instance_id=snap.instance_id,
@@ -590,21 +542,10 @@ class FourDMemoryBridge:
                 )
                 if delta is not None:
                     emitted.append(delta)
-                self._synced[snap.instance_id] = _SyncedInstanceRecord(
-                    existence_evidence=ev,
-                    pose_revision=rev,
-                    world_center_xyz=snap.world_center_xyz,
-                    submap_id=latest.submap_id,
-                    local_center_xyz=latest.local_center_xyz,
-                    last_entry_id=latest.entry_id,
-                    last_observation_time_ns=ts_ns,
-                    last_system_learned_ns=learned_ns,
-                    swapped_with_instance_id=snap.swapped_with_instance_id,
-                )
+                self._synced[snap.instance_id] = current
                 continue
 
             # ev == "present_measured"
-            self._stale_instances.pop(snap.instance_id, None)
             moved_from_reproj_world: tuple[float, float, float] | None = None
             if prev is not None and snap.movable_class != "dynamic_agent":
                 # Resolve previous local center into the CURRENT pose_revision world frame
@@ -614,12 +555,12 @@ class FourDMemoryBridge:
                     T_ws_prev = retriever.graph.resolve_submap_pose(
                         prev.submap_id, as_of_ns=as_of_ns, pose_revision=rev
                     )
-                if T_ws_prev is None and hasattr(tracker, "ledger"):
+                if T_ws_prev is None:
                     resolved_ledger = tracker.ledger.resolve_submap_pose(
                         prev.submap_id, pose_revision=rev, as_of_ns=as_of_ns
                     )
                     if resolved_ledger is not None:
-                        T_ws_prev = resolved_ledger[0]
+                        T_ws_prev = resolved_ledger.T_world_submap
 
                 if T_ws_prev is not None:
                     reproj_prev_arr = (
@@ -636,7 +577,7 @@ class FourDMemoryBridge:
                 if prev.submap_id == latest.submap_id:
                     disp_m = float(
                         np.linalg.norm(
-                            np.asarray(latest.local_center_xyz, dtype=np.float64)
+                            np.asarray(local_center, dtype=np.float64)
                             - np.asarray(prev.local_center_xyz, dtype=np.float64)
                         )
                     )
@@ -651,18 +592,6 @@ class FourDMemoryBridge:
                     disp_m = 0.0
                 if disp_m >= self.move_threshold_m:
                     moved_from_reproj_world = reproj_prev_world
-
-            if retriever is not None:
-                self._upsert_retriever_instance(
-                    retriever,
-                    snap,
-                    submap_id=latest.submap_id,
-                    local_center_xyz=latest.local_center_xyz,
-                    pose_revision=rev,
-                    learned_ns=learned_ns,
-                    stale=False,
-                )
-                refreshed_nodes += 1
 
             if moved_from_reproj_world is not None:
                 stale_delta = self._emit_once(
@@ -710,18 +639,7 @@ class FourDMemoryBridge:
                 )
                 if cand_delta is not None:
                     emitted.append(cand_delta)
-
-            self._synced[snap.instance_id] = _SyncedInstanceRecord(
-                existence_evidence=ev,
-                pose_revision=rev,
-                world_center_xyz=snap.world_center_xyz,
-                submap_id=latest.submap_id,
-                local_center_xyz=latest.local_center_xyz,
-                last_entry_id=latest.entry_id,
-                last_observation_time_ns=ts_ns,
-                last_system_learned_ns=learned_ns,
-                swapped_with_instance_id=snap.swapped_with_instance_id,
-            )
+            self._synced[snap.instance_id] = current
 
         self._last_pose_revision = max(self._last_pose_revision, rev)
         return {
@@ -769,11 +687,9 @@ class FourDMemoryBridge:
                 cand.entity_id, as_of_ns=as_of_ns, pose_revision=pose_revision
             ):
                 continue
-            gnode = retriever.graph._nodes.get(cand.entity_id)
+            gnode = retriever.graph.get_node(cand.entity_id)
             if gnode is not None and gnode.metadata.get("stale") is True:
-                if as_of_ns is None or not self._stale_instances.get(
-                    cand.entity_id[5:] if cand.entity_id.startswith("inst:") else cand.entity_id
-                ):
+                if cand.entity_id.removeprefix("inst:") not in self._synced:
                     continue
             active.append(cand)
             if len(active) >= top_k:

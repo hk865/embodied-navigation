@@ -24,12 +24,12 @@ from embodied_navigation.agent import (
     TurnUsage,
 )
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
+from embodied_navigation.agent.runtime.sentinel_transport import (
     AsyncDecisionRunner,
     SentinelVerdict,
     parse_sentinel_verdict,
 )
-from embodied_navigation.planning.exploration.sentinel_coordinator import SentinelCoordinator
+from embodied_navigation.agent.adapters.sentinel_coordinator import SentinelCoordinator
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
 
 

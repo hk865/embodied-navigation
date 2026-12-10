@@ -15,9 +15,9 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
     KeyframeSceneGraph,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
-    _dedup_viewpoints,
+    dedup_viewpoints,
     compute_spl,
     depth_bearing_to_local_xy,
     hab_quat_to_mem_yaw,
@@ -27,7 +27,7 @@ from embodied_navigation.planning.exploration.habitat_memory_runner import (
     measure_depth_bearing_range,
     mem_to_hab,
 )
-from embodied_navigation.planning.exploration.streaming_task_agent import (
+from embodied_navigation.agent.adapters.dynanav_streaming import (
     parse_task_decision,
     resolve_thinking_options,
 )
@@ -163,7 +163,7 @@ class TestHabitatMemoryRunnerPrimitives(unittest.TestCase):
         self.assertEqual(compute_spl(True, 0.0, 3.0), 0.0)
         self.assertEqual(compute_spl(True, 0.0, 0.0), 1.0)
 
-        vps = _dedup_viewpoints(
+        vps = dedup_viewpoints(
             [
                 (0.0, 0.0, 0.0),
                 (0.1, 0.0, 0.1),  # duplicate within 0.4 m

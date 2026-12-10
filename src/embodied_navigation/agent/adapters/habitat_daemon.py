@@ -67,7 +67,7 @@ from embodied_navigation.perception.vision_tools import (
     ground_detections_with_depth,
     render_visual_enhancement_overlay,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
     hab_quat_to_mem_yaw,
     hab_to_mem,
@@ -80,9 +80,10 @@ from .habitat_daemon_ingest import (
     HabitatDaemonIngestMixin,
     MotionFrameIndex,
     _label_strict_match,
-    _pose_matrix_zup,
 )
 from .habitat_daemon_causal import HabitatDaemonCausalMixin, _UNSET
+
+_pose_matrix_zup = pose_matrix_zup
 
 
 @dataclass
@@ -158,7 +159,6 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
         self.causal_ledger = CausalMemoryLedger()
         self.pose_revision: int = 0
-        self._submap_poses_world: dict[str, np.ndarray] = {}
         self._hybrid_store: HybridSceneStore | None = None
         self.tree_retriever: TreeGraphRetriever | None = (
             TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
@@ -172,7 +172,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self._revision_cutoff_ns: dict[int, int] = {}
         self._deferred_seq: int = 0
         self._applied_local_updates: list[tuple[int, int, dict[str, Any], dict[str, tuple[Any, ...]]]] = []
-        self._skeleton_history: list[tuple[int, int, tuple[Any, ...]]] = []
+        self._latest_skeleton: tuple[int, int, tuple[Any, ...]] | None = None
         self._synced_topology_sig: tuple[Any, ...] = ((), ())
         self.observed_ingest_view_names: set[str] = set()
         self.missing_ingest_view_names: set[str] = set()
@@ -209,6 +209,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         self._last_ledger_kf_id: str | None = None
         self._last_ledger_T: np.ndarray | None = None
         self._last_ledger_ts_ns: int = 0
+        self._subtask_belief_revision_log: list[dict[str, Any]] = []
         self._recorded_region_prior_sigs: set[tuple[str, str, int]] = set()
         self._last_floorplan_xyz: np.ndarray | None = None
         self._last_floorplan_zone: str | None = None
@@ -282,13 +283,33 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             raise ValueError(f"step_seq must be positive, got {step_seq!r}")
         return seq_val * 1_000_000_000
 
-    def _next_event_ns(self, seq: int) -> int:
-        """在逻辑仿真步内对采集、增量学习与推理完成事件统一定序。"""
-        self._last_ledger_ts_ns = max(
-            self._last_ledger_ts_ns + 1,
+    @property
+    def _submap_poses_world(self):
+        """兼容旧的只读盘点接口，按当前日志切片派生世界位姿。"""
+        return {pose.submap_id: pose.T_world_submap for pose in self.causal_ledger.pose_revisions()}
+
+    def memory_snapshot_key(self) -> tuple[int, int]:
+        """用日志提交位置标记实时索引，使同一时刻补录的证据也能触发同步。"""
+        return self._ledger_mutation_gen + len(self.causal_ledger.memory_log), self.pose_revision
+
+    @property
+    def subtask_belief_history(self):
+        return self._subtask_belief_revision_log
+
+    def record_belief_clock(self, ts_ns: int) -> None:
+        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+        self._retriever_dirty = True
+
+    def _event_time_for_frame(self, seq: int) -> int:
+        return max(
+            max(self._last_ledger_ts_ns, self.causal_ledger.memory_log.version[0]) + 1,
             self._last_delta_emit_ns + 1,
             seq * 1_000_000_000,
         )
+
+    def _next_event_ns(self, seq: int) -> int:
+        """在逻辑仿真步内对采集、增量学习与推理完成事件统一定序。"""
+        self._last_ledger_ts_ns = self._event_time_for_frame(seq)
         return self._last_ledger_ts_ns
 
     def _clear_disambiguation(self) -> None:
@@ -364,7 +385,6 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             )
             self.causal_ledger = CausalMemoryLedger()
             self.pose_revision = 0
-            self._submap_poses_world.clear()
             self._hybrid_store = None
             self.tree_retriever = (
                 TreeGraphRetriever() if self.memory_backend == "tree_graph" else None
@@ -378,7 +398,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             self._revision_cutoff_ns.clear()
             self._deferred_seq = 0
             self._applied_local_updates.clear()
-            self._skeleton_history.clear()
+            self._latest_skeleton = None
             self._synced_topology_sig = self._current_topology_sig()
             if not preserve_ingest_telemetry:
                 self.observed_ingest_view_names.clear()
@@ -395,6 +415,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             self._last_ledger_kf_id = None
             self._last_ledger_T = None
             self._last_ledger_ts_ns = 0
+            self._subtask_belief_revision_log.clear()
             self._recorded_region_prior_sigs.clear()
             self._last_floorplan_xyz = None
             self._last_floorplan_zone = None
@@ -447,7 +468,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
             self.memory_backend == "tree_graph"
             and target_label
             and self.tree_retriever is not None
-            and self.causal_ledger._observations
+            and self.causal_ledger.has_observations
         ):
             if (target_description is None and self.active_target_description
                     and target_label.strip().casefold() == self._active_target):
@@ -513,7 +534,7 @@ class HabitatWorldDaemon(HabitatDaemonIngestMixin, HabitatDaemonCausalMixin):
         cands = self.current_candidates(active_target)
         refuted = [
             f"{oid}:was={meta.refuted_labels}"
-            for oid, meta in self.memory._object_meta.items()
+            for oid, meta in self.memory.object_metadata_items()
             if meta.epistemic_status == "refuted"
         ]
         tex_m = self.texture_selector.diagnostic_metrics()

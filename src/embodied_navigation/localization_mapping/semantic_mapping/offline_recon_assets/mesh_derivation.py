@@ -19,6 +19,7 @@ from ..camera_calibration import resolve_optical_extrinsic
 from ..causal_memory import CausalMemoryLedger
 from ..core import validate_rigid_pose
 from ..hybrid_store import DetailPointResidual, HybridObjectRecord, HybridSceneStore
+from ..memory_ir import OfflineMeshReconView
 from ..object_mesh_memory import (
     ObjectMeshConfig,
     TriangleMesh,
@@ -914,7 +915,10 @@ def derive_connected_meshes_from_memory(
 ) -> DerivedMeshScene:
     """从因果前缀快照导出经过清理且法线方向一致的连通网格场景。"""
     cfg = config or ObjectMeshConfig()
-    prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
+    with ledger.transaction():
+        prefix = ledger.query_prefix(as_of_ns=as_of_ns, pose_revision=pose_revision)
+        snapshot = ledger.memory_log.slice(as_of_ns, pose_revision)
+    mesh_view = snapshot.materialize(OfflineMeshReconView())
 
     obs_poses: dict[str, np.ndarray] = {}
     obs_cam_poses: dict[str, np.ndarray] = {}
@@ -925,7 +929,7 @@ def derive_connected_meshes_from_memory(
         revision = prefix["submap_poses"].get(row["submap_id"])
         if revision is None:
             continue
-        T_wo = np.asarray(revision["T_world_submap"]) @ row["T_submap_obs"]
+        T_wo = mesh_view.world_pose(oid)
         rev_used = revision["pose_revision"]
         obs_poses[oid] = T_wo
         obs_T_bc = resolve_optical_extrinsic(

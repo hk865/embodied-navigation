@@ -59,7 +59,7 @@ flowchart LR
 | 模块 | 文件位置（分支 `feat/agent-preemptable-active-slam`） | 解决的核心工程难题 |
 |---|---|---|
 | **原子 Epoch 邮箱协议** | `src/embodied_navigation/planning/exploration/waypoint_mailbox.py` | 用 `fcntl.flock` 文件锁 + 单调递增 `action_epoch` 取代裸 JSON 读写。一旦发生抢占或新宏动作下发，`action_epoch` 递增，所有旧 epoch 的在途请求、过时视频帧判定自动作废，杜绝“旧帧慢半拍返回把新动作冲掉”（Stale Frame Preemption）。 |
-| **真 SSE 流式哨兵客户端** | `src/embodied_navigation/planning/exploration/llm_agent_client.py` + `sentinel_coordinator.py` | 接入无思考快速多模态流式接口（如 `deepseek-flash` / `qwen3.8-flash`），以 **2–3 Hz 时间+位移混合节拍**消费实时前视 RGB + 迷你局部顶视图，硬截断输出受控枚举（`CONT` / `STOP_NEW_DOOR` / `STOP_STAIRS` / `STOP_DEAD_END` / `BEAR_LEFT` / `BEAR_RIGHT`）。90%+ 的 `CONT` 帧阅后即焚，**绝不撑爆主干上下文**。 |
+| **真 SSE 流式哨兵客户端** | `src/embodied_navigation/agent/runtime/sentinel_transport.py` + `sentinel_coordinator.py` | 接入无思考快速多模态流式接口（如 `deepseek-flash` / `qwen3.8-flash`），以 **2–3 Hz 时间+位移混合节拍**消费实时前视 RGB + 迷你局部顶视图，硬截断输出受控枚举（`CONT` / `STOP_NEW_DOOR` / `STOP_STAIRS` / `STOP_DEAD_END` / `BEAR_LEFT` / `BEAR_RIGHT`）。90%+ 的 `CONT` 帧阅后即焚，**绝不撑爆主干上下文**。 |
 | **可协作取消的 PCT 规划器** | `src/embodied_navigation/planning/pct/measured_tomogram.py` + `simulation/dynanav/pct_scan_worker.py` | 当哨兵触发抢占时，正在耗时搜索长路径的 `pct_astar` 会立即收到取消信号并在毫秒级退出，避免“已经喊停了规划器还在傻算旧路径”。 |
 | **低抖动 PD+I 航向控制** | `src/embodied_navigation/navigation/yaw_action.py` | 加速原地对准与转向收敛，缩短 `scan` 和转向等待时间，减少高动态抖动对前端 SLAM 的干扰。 |
 

@@ -1,61 +1,33 @@
-"""Coordinate conversions, pose helpers, and pinhole depth raycasting utilities."""
+"""Habitat 坐标转换、位姿与针孔深度射线测量。"""
 
 from __future__ import annotations
 
 import math
-import threading
 from typing import Sequence
 
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# Coordinate Conversion: Habitat (Y-up, -Z forward) <-> Memory (Z-up, +X fwd)
-# ---------------------------------------------------------------------------
-
-
-_MATPLOTLIB_LOCK = threading.Lock()
+from embodied_navigation.common.geometry import pose_from_xyz_yaw as pose_matrix_zup
 
 
 def hab_to_mem(xyz_hab: Sequence[float]) -> tuple[float, float, float]:
-    """Convert Habitat Y-up world coordinates to Z-up robotics coordinates."""
+    """将 Habitat 向上的 Y 轴转换为机器人系向上的 Z 轴。"""
     return (float(xyz_hab[0]), -float(xyz_hab[2]), float(xyz_hab[1]))
 
 
 def mem_to_hab(xyz_mem: Sequence[float]) -> tuple[float, float, float]:
-    """Convert Z-up robotics coordinates back to Habitat Y-up world coordinates."""
+    """将机器人坐标转换为 Habitat 的世界坐标。"""
     return (float(xyz_mem[0]), float(xyz_mem[2]), -float(xyz_mem[1]))
 
 
 def hab_quat_to_mem_yaw(quat_wxyz: Sequence[float]) -> float:
-    """Extract Z-up heading yaw (rad) from a Habitat agent quaternion (w, x, y, z).
-
-    Habitat's forward axis at identity rotation is (0, 0, -1), which maps to
-    (0, +1, 0) in Z-up memory coordinates (yaw = +pi/2).
-    """
+    """从 Habitat 四元数计算记忆坐标系航向角，单位为弧度。"""
     w, x, y, z = (float(quat_wxyz[0]), float(quat_wxyz[1]), float(quat_wxyz[2]), float(quat_wxyz[3]))
-    # Rotate v = (0, 0, -1) by unit quaternion (w, x, y, z)
+    # 用单位四元数旋转相机前向向量。
     fx = -2.0 * (x * z + w * y)
-    fy = -2.0 * (y * z - w * x)
     fz = -(1.0 - 2.0 * (x * x + y * y))
-    # Map forward vector to Z-up memory frame: (fx, -fz, fy)
+    # 将前向量转换为记忆坐标系的航向。
     return math.atan2(-fz, fx)
-
-
-def _pose_matrix_zup(xyz_mem: Sequence[float], yaw_rad: float) -> np.ndarray:
-    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
-    mat = np.eye(4, dtype=np.float64)
-    mat[0, 0], mat[0, 1] = c, -s
-    mat[1, 0], mat[1, 1] = s, c
-    mat[:3, 3] = [float(xyz_mem[0]), float(xyz_mem[1]), float(xyz_mem[2])]
-    return mat
-
-
-pose_matrix_zup = _pose_matrix_zup
-
-
-# ---------------------------------------------------------------------------
-# Pure-Numpy Depth Raycast & 2D Occupancy / Frontier Builder
-# ---------------------------------------------------------------------------
 
 
 def measure_depth_bearing_range(
@@ -67,11 +39,7 @@ def measure_depth_bearing_range(
     max_range_m: float = 10.0,
     band_half_deg: float = 5.0,
 ) -> float | None:
-    """Measure real planar camera depth along a camera-relative horizontal bearing.
-
-    ``bearing_deg`` uses robotics convention: 0 straight ahead, +left, -right.
-    Returns ``None`` if ``bearing_deg`` lies outside the camera's horizontal FOV.
-    """
+    """沿相机水平视角测量平面深度，正方位朝左，超出视场返回空值。"""
     if depth_m is None or depth_m.ndim < 2 or depth_m.size == 0:
         return None
     half_fov = 0.5 * float(hfov_deg)
@@ -83,7 +51,7 @@ def measure_depth_bearing_range(
     fx = (0.5 * w) / math.tan(math.radians(half_fov))
     b_lo = math.radians(max(-half_fov + 0.5, b_deg - band_half_deg))
     b_hi = math.radians(min(half_fov - 0.5, b_deg + band_half_deg))
-    # In image coords: +x_col is RIGHT, so +bearing (left) corresponds to smaller col
+    # 图像列向右递增，正方位向左，对应较小列号。
     col_a = int(round(0.5 * w - fx * math.tan(b_hi)))
     col_b = int(round(0.5 * w - fx * math.tan(b_lo)))
     c0 = max(0, min(w - 1, min(col_a, col_b)))
@@ -98,10 +66,7 @@ def measure_depth_bearing_range(
 
 
 def depth_bearing_to_local_xy(planar_depth_m: float, bearing_deg: float) -> tuple[float, float]:
-    """Convert pinhole planar depth ``d`` and horizontal bearing ``b`` (+left) to robot-local ``(x, y)``.
-
-    Matches ``DepthOccupancyGrid`` backprojection: ``x_cam = d``, ``y_cam = d * tan(b)``.
-    """
+    """将针孔深度与水平视角转换为机器人局部坐标。"""
     d = float(planar_depth_m)
     b_rad = math.radians(float(bearing_deg))
     return (d, d * math.tan(b_rad))
@@ -116,10 +81,7 @@ def measure_depth_bearing_patch(
     max_range_m: float = 10.0,
     band_half_deg: float = 6.0,
 ) -> tuple[float, tuple[float, float, float]] | None:
-    """Measure planar depth and approximate 3D patch extent ``(dx, dy, dz)`` along a bearing.
-
-    Returns ``None`` if ``bearing_deg`` lies outside the horizontal FOV or lacks valid depth.
-    """
+    """估计指定视角的平面深度与局部三维尺寸。"""
     d_med = measure_depth_bearing_range(
         depth_m,
         bearing_deg,

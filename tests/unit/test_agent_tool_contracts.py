@@ -18,7 +18,7 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import empty_
 from embodied_navigation.agent.adapters.habitat_runner.stepping import EpisodeStepper
 from embodied_navigation.agent.runtime import ToolCall, default_after_tool_hook
 from embodied_navigation.agent.tools import build_agent_tools
-from embodied_navigation.planning.exploration.habitat_memory_runner import hab_to_mem
+from embodied_navigation.planning.exploration.habitat import hab_to_mem
 
 from agent_tool_contracts_fixtures import AgentToolContractsBase, _ContractFakeDaemon, _FakeSim
 

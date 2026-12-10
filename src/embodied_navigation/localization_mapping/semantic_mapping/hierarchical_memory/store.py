@@ -123,6 +123,37 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self._belief_transitions = state.get("_belief_transitions") or []
         self._lock = threading.RLock()
 
+    def transaction(self):
+        """在同一锁内读取或修改一组对象的证据。"""
+        return self._lock
+
+    def object_metadata(self, object_id: str) -> ObjectEvidenceMeta | None:
+        return self._object_meta.get(object_id)
+
+    def object_metadata_items(self) -> tuple[tuple[str, ObjectEvidenceMeta], ...]:
+        with self._lock:
+            return tuple(self._object_meta.items())
+
+    @property
+    def next_step_seq(self) -> int:
+        return self._next_step_seq
+
+    def pose_preview(self, updated_poses: dict[str, np.ndarray]) -> HierarchicalMemoryStore:
+        """只复制重投影可能改写的状态，隔离其余视图预演期间的原地图。"""
+        staged = copy.copy(self)
+        staged.graph = self.graph.pose_preview()
+        staged._object_meta = copy.deepcopy(self._object_meta)
+        staged._attempts = copy.deepcopy(self._attempts)
+        staged.sync_poses(updated_poses)
+        return staged
+
+    def accept_pose_preview(self, staged: HierarchicalMemoryStore) -> None:
+        """安装已验证的物体证据与场景几何，保留对外公开的图和对象引用。"""
+        self.graph.accept_pose_preview(staged.graph)
+        self._object_meta = staged._object_meta
+        self._attempts = staged._attempts
+        self.map_revision = staged.map_revision
+
     def allocate_step_seq(self) -> int:
         with self._lock:
             seq = self._next_step_seq
@@ -624,6 +655,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             return True
         # Relabeled refuted object only matches queries specifically targeting its new label
         return not _label_strict_match(q, obj.label)
+
+    is_object_refuted_for_query = _is_object_refuted_for_query
 
     def update_object_belief(
         self,

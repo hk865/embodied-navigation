@@ -48,7 +48,7 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     InstanceObservationLink,
     TreeGraphRetriever,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner.occupancy_grid import (
+from embodied_navigation.planning.exploration.habitat.occupancy_grid import (
     DepthOccupancyGrid,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.scene_graph import (

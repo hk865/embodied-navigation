@@ -19,7 +19,7 @@ from embodied_navigation.agent import (
 from embodied_navigation.agent.tools import APPROACH_PROFILES, MAP_FEED_MODES, SURROUND_MODES
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.perception.vision_tools import VisionToolClient
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatSubtaskSpec,
 )
 

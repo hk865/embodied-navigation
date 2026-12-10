@@ -16,11 +16,13 @@ from embodied_navigation.navigation.yaw_action import (
     yaw_config,
     yaw_request_parameters,
 )
-from embodied_navigation.planning.exploration.llm_agent_client import (
-    AsyncDecisionRunner,
-    FastSentinelClient,
+from embodied_navigation.common.llm_config import (
     LlmClientConfig,
     PROVIDER_PRESETS,
+)
+from embodied_navigation.agent.runtime.sentinel_transport import (
+    AsyncDecisionRunner,
+    FastSentinelClient,
     SentinelVerdict,
     active_slam_health,
     build_visual_first_messages,

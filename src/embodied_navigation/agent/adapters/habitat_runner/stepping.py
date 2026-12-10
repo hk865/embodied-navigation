@@ -11,7 +11,7 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     empty_radius_flags,
     compute_geodesic_dist,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     hab_to_mem,
     mem_to_hab,
 )

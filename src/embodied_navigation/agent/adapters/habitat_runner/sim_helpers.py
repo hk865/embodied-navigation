@@ -14,7 +14,7 @@ from embodied_navigation.agent.tools import (
 )
 from embodied_navigation.agent.tools.habitat_scorer import DEFAULT_PARITY_COLUMNS
 from embodied_navigation.common.geometry import quaternion_matrix
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     hab_to_mem,
     is_geodesic_target_reached,

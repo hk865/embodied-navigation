@@ -188,6 +188,21 @@ class HybridSceneStore(_HybridStoreRaycastIOMixin):
             oid: self.pose_revision for oid in self.anchor_poses_world
         }
 
+    def transaction(self):
+        """在同一版本的几何与骨架投影上完成查询。"""
+        return self._lock
+
+    def sync_scene_skeleton(self, scene_graph) -> bool:
+        """按当前可见锚点替换门洞和楼梯投影并报告拓扑变化。"""
+        with self._lock:
+            edges = scene_graph_skeleton(
+                scene_graph, self.anchor_poses_world, self.anchor_submaps, require_all_sources=True
+            )
+            kinds = ("stair_link", "doorway_pass")
+            previous = [edge for edge in self.skeleton_edges if edge.relation in kinds]
+            self.skeleton_edges = [edge for edge in self.skeleton_edges if edge.relation not in kinds] + edges
+            return previous != edges
+
     def __deepcopy__(self, memo: dict[int, Any]) -> HybridSceneStore:
         """深拷贝混合存储内容并分配独立锁，支持沙箱原子重投影推演。"""
         with self._lock:

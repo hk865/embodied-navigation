@@ -17,7 +17,7 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
 from embodied_navigation.agent.tools.habitat_scorer import (
     BENCHMARK_PROFILES, evaluate_subtask_parity, replay_run_directory,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import HabitatObjectGT
+from embodied_navigation.planning.exploration.habitat import HabitatObjectGT
 
 
 class HabitatScoreEvidenceTests(unittest.TestCase):

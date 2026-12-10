@@ -26,7 +26,6 @@ scripts/
 │   └── review_roi.py                         # 44 行，显式 XY ROI 的 YZ/斜视检查
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
 ├── eval_slam_backend.py                      # 224 行，SLAM 后端关键帧轨迹与消融评估 CLI
-├── eval_static_task_suite.py                 # 238 行，静态语义记忆与导航任务套件评测
 ├── explore_waypoint_client.py                # 1,964 行，算子侧交互航点/观察/占用图客户端
 ├── prepare_dynanav_waypoint_candidates.py    # 61 行，PCT 路线候选建议（只读、不下发动作）
 ├── query_scene_map.py                        # 76 行，查询已落盘地图快照的 CLI
@@ -38,7 +37,6 @@ scripts/
 ├── run_dynanav_native_exploration.sh         # 396 行，D 路径唯一主入口（PCT+SCAN 探索）
 ├── run_dynanav_pct_scan.py                   # 10 行，pct_scan_worker.main 的薄入口（ROS system python）
 ├── run_habitat_agent_eval.py                 # 241 行，顶层 agent/ 多轮 Habitat HM3D 评测 CLI（默认 500 原子步预算可改写、主备降级链与 concurrent_independent 共享场景并发）
-├── run_habitat_memory_eval.py                # 190 行，无状态单轮 Habitat HM3D 评测 CLI（对照组）
 ├── run_static_streaming_task.py              # 184 行，流式静态探索任务 CLI
 ├── run_vision_tool_service.py                # 54 行，本地 GPU 视觉工具服务启动器（SAM 3 / GDINO / YOLOE + SigLIP）
 ├── run_with_bounded_log.py                   # 27 行，带冻结日志预算的子进程包装器

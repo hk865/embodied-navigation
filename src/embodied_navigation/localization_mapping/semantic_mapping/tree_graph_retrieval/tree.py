@@ -72,6 +72,9 @@ class HierarchicalMemoryTree:
     def node_count(self) -> int:
         return len(self._nodes)
 
+    def has_node(self, node_id: str) -> bool:
+        return node_id in self._nodes
+
     def add_node(
         self,
         *,

@@ -12,24 +12,9 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from embodied_navigation.common.geometry import wrap_angle
+from embodied_navigation.common.geometry import pose_from_xyz_yaw, wrap_angle
 
 LOOP_CLEARANCE_GATE_SCHEMA = "embodied_navigation.loop_clearance_gate.v1"
-
-
-def pose_from_xyz_yaw(xyz: Sequence[float], yaw_rad: float = 0.0) -> np.ndarray:
-    """Build a 4x4 SE(3) matrix from 3D position and planar yaw (rad)."""
-    c = math.cos(float(yaw_rad))
-    s = math.sin(float(yaw_rad))
-    T = np.eye(4, dtype=np.float64)
-    T[0, 0] = c
-    T[0, 1] = -s
-    T[1, 0] = s
-    T[1, 1] = c
-    T[0, 3] = float(xyz[0])
-    T[1, 3] = float(xyz[1])
-    T[2, 3] = float(xyz[2])
-    return T
 
 
 def _validate_se3_matrix(mat: Any, name: str) -> np.ndarray:

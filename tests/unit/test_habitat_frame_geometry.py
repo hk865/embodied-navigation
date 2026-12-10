@@ -18,7 +18,7 @@ from embodied_navigation.agent.tools.observation_views import (
     ObservationFrameStore, SURROUND_VIEW_SPECS, backproject_pixel_3d,
     measure_detection_foreground_depth_m, render_surround_images,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import DepthOccupancyGrid
+from embodied_navigation.planning.exploration.habitat import DepthOccupancyGrid
 
 
 class TestFrameGeometry(unittest.TestCase):

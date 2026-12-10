@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import math
 import os
 import tempfile
@@ -218,6 +219,33 @@ class KeyframeSceneGraph(_SceneGraphTopologyMixin):
         room = self.rooms[room_id]
         room.alias = alias
         return room
+
+    def pose_preview(self) -> KeyframeSceneGraph:
+        """复制重投影的写集，图像路径、标定与历史观测继续共享。"""
+        staged = copy.copy(self)
+        staged.keyframe_poses = self.keyframe_poses.copy()
+        staged.keyframe_epochs = self.keyframe_epochs.copy()
+        staged.objects = {oid: copy.copy(obj) for oid, obj in self.objects.items()}
+        staged.rooms = copy.deepcopy(self.rooms)
+        staged.floors = copy.deepcopy(self.floors)
+        staged.stairs = copy.deepcopy(self.stairs)
+        staged.doorways = copy.deepcopy(self.doorways)
+        staged._segmented_keyframe_ids = self._segmented_keyframe_ids.copy()
+        staged._floor_params = self._floor_params.copy()
+        staged._room_params = self._room_params.copy()
+        return staged
+
+    def accept_pose_preview(self, staged: KeyframeSceneGraph) -> None:
+        """发布图的已验证位姿投影并原位更新外部持有的物体节点。"""
+        self.keyframe_poses = staged.keyframe_poses
+        self.keyframe_epochs = staged.keyframe_epochs
+        self.rooms, self.floors = staged.rooms, staged.floors
+        self.stairs, self.doorways = staged.stairs, staged.doorways
+        self._segmented_keyframe_ids = staged._segmented_keyframe_ids
+        self._floor_params, self._room_params = staged._floor_params, staged._room_params
+        for oid, updated in staged.objects.items():
+            self.objects[oid].world_center_xyz = updated.world_center_xyz
+            self.objects[oid].room_id = updated.room_id
 
     def reproject_from_poses(
         self,

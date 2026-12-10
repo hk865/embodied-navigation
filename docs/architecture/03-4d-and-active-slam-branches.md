@@ -146,7 +146,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-  LLM["planning/exploration/llm_agent_client.py (FastSentinelClient + AsyncDecisionRunner + ActiveSlamSpinTracker)"] --> SC["sentinel_coordinator.py (SentinelCoordinator)"]
+  LLM["agent/runtime/sentinel_transport.py (FastSentinelClient + AsyncDecisionRunner + ActiveSlamSpinTracker)"] --> SC["sentinel_coordinator.py (SentinelCoordinator)"]
   SC -->|"submit(action, preempt, action_epoch)"| MB["waypoint_mailbox.py (flock + inbox + epoch)"]
   MB <-->|"observation / request.json"| NWT["simulation/dynanav/native_waypoints.py (NativeWaypointTracker)"]
   NWT --> YAW["navigation/yaw_action.py (yaw_action_step + gyro_z PD+I)"]
@@ -166,7 +166,7 @@ sequenceDiagram
   participant P as "PctPlanCoordinator + PCT"
 
   S->>R: "submit(obs, candidates, health, frame_seq, action_epoch)"
-  Note over R: "新帧立刻强断在途 HTTP socket (_RequestCancelToken) 并清 _latest_verdict"
+  Note over R: "新帧立刻强断在途 HTTP socket (RequestCancelToken) 并清 _latest_verdict"
   R->>F: "stream=True SSE 逐块读 JSON"
   alt "完整顶层 JSON 解析成功"
     F-->>R: "提前关闭连接返回 SentinelVerdict (CONT/STOP/PREEMPT/SPIN)"
@@ -190,8 +190,8 @@ sequenceDiagram
 
 | 边界条件 / 故障现象 | 触发门控 / 阈值 | 真实代码位置与类/函数名 | 契约字段与处理 / 回退 |
 |---|---|---|---|
-| SSE 哨兵吐出过时帧决策回跳 | 1-slot 覆盖 + `_RequestCancelToken` 断连 + `action_epoch` 校验 | `planning/exploration/llm_agent_client.py`, `sentinel_coordinator.py` | 丢弃并记 `stale_action_epoch` |
-| Active-SLAM 连续重复原地 SPIN | `min_retry_travel_delta_m=5.0`, `min_retry_keyframe_delta=5`, `min_cooldown_s=10.0` | `llm_agent_client.py` (`ActiveSlamSpinTracker.assess`) | 冷却或里程未达标时抑制并上报 `suppressed_reason` |
+| SSE 哨兵吐出过时帧决策回跳 | 1-slot 覆盖 + `RequestCancelToken` 断连 + `action_epoch` 校验 | `agent/runtime/sentinel_transport.py`, `sentinel_coordinator.py` | 丢弃并记 `stale_action_epoch` |
+| Active-SLAM 连续重复原地 SPIN | `min_retry_travel_delta_m=5.0`, `min_retry_keyframe_delta=5`, `min_cooldown_s=10.0` | `agent/runtime/sentinel_transport.py` (`ActiveSlamSpinTracker.assess`) | 冷却或里程未达标时抑制并上报 `suppressed_reason` |
 | 并发写邮箱读半截 JSON | `fcntl.flock(LOCK_EX)` + `atomic_write_json` | `planning/exploration/waypoint_mailbox.py` | 串行生成 `seq` 防踩踏 |
 | 抢占后旧 PCT 进程继续占 CPU | `cancel_event.set()` + `20ms` 轮询 `terminate()`/`kill()` | `pct_scan_worker.py` (`PctPlanCoordinator`), `measured_tomogram.py` | 返回 `status="cancelled"` 后启动 `pending_job` |
 | 转向过冲 / IMU 滞后 | `_read_fresh_measured_gyro_z`, 积分限幅 `0.08/ki`, `v_brake = sqrt(2*max_accel*brake_dist)` | `navigation/yaw_action.py` (`yaw_action_step`) | 抑制超调震荡 |

@@ -84,8 +84,8 @@ from embodied_navigation.planning.exploration.waypoint_mailbox import (
     wait_for_action,
     write_heartbeat,
     _action_result,
-    _match_action_result,
-    _receipt_run_matches,
+    match_action_result as _match_action_result,
+    receipt_run_matches as _receipt_run_matches,
     _same_sequence,
 )
 

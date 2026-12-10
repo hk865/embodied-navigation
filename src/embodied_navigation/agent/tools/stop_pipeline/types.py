@@ -11,30 +11,15 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 
+from embodied_navigation.common.frozen_payload import as_payload, freeze
+
+
 UNBOUND = None
 
 
 def optional_score(raw: Any) -> float | None:
     """保留缺测与真实零分的区别。"""
     return None if raw is None else float(raw)
-
-
-def freeze(value: Any) -> Any:
-    """递归复制并冻结观测，隔离传感器缓冲区与调用方回执。"""
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: freeze(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(freeze(item) for item in value)
-    return value
-
-
-def as_payload(value: Any) -> Any:
-    """为工具回执生成独立的可序列化副本。"""
-    if isinstance(value, Mapping):
-        return {key: as_payload(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return [as_payload(item) for item in value]
-    return value
 
 
 def digest(value: Any) -> str:

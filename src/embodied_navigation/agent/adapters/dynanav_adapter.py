@@ -28,11 +28,8 @@ from embodied_navigation.agent.runtime import (
 )
 from embodied_navigation.common.state_contract import FORBIDDEN_POSE_SOURCES
 from embodied_navigation.planning.exploration import waypoint_mailbox
-from embodied_navigation.planning.exploration.llm_agent_client import (
-    AsyncDecisionRunner,
-    FastSentinelClient,
-    SentinelVerdict,
-)
+from embodied_navigation.agent.runtime.arbiter import AsyncDecisionRunner, SentinelVerdict
+from embodied_navigation.agent.runtime.sentinel_transport import FastSentinelClient
 
 _FORBIDDEN_POSE_SOURCES_LOWER = frozenset(
     str(src).strip().lower() for src in FORBIDDEN_POSE_SOURCES
@@ -399,7 +396,7 @@ class DynaNavAdapter:
             for row in rows[since_index:]:
                 if not isinstance(row, dict):
                     continue
-                if not waypoint_mailbox._receipt_run_matches(row, self.run_id):
+                if not waypoint_mailbox.receipt_run_matches(row, self.run_id):
                     continue
                 ev = row.get("event")
                 if row.get("seq") == seq:
@@ -655,7 +652,7 @@ class DynaNavAdapter:
                 self.tick_hook()
             rows = cursor.poll()
             if relocalize_yaw_seq is not None:
-                yaw_res = waypoint_mailbox._match_action_result(
+                yaw_res = waypoint_mailbox.match_action_result(
                     rows, seq=relocalize_yaw_seq, run_id=run_id
                 )
                 if yaw_res is not None:
@@ -736,7 +733,7 @@ class DynaNavAdapter:
                         "arbiter_events": arbiter_events,
                     }
             else:
-                res = waypoint_mailbox._match_action_result(
+                res = waypoint_mailbox.match_action_result(
                     rows, seq=active_seq, run_id=run_id
                 )
                 if res is not None:

@@ -1,8 +1,8 @@
 # planning/exploration（探索候选、多轮通信契约与 Habitat 闭环认知评测）
 
-> 盘点日期：2026-11-27 · 分支 `feat/static-memory-streaming`
+> 盘点日期：2026-12-11 · 分支 `refactor/orthogonal-core-and-perf`
 
-本目录承载两类职责：(1) 为 D 路径（DynaNav / Isaac Sim）提供只读探索候选与离线/哨兵邮箱协同；(2) 提供底层 2.5D 栅格/楼梯门户提取（`DepthOccupancyGrid`）及历史无状态基线脚本（`habitat_memory_runner.py` / `streaming_task_agent.py`）。新的顶层多轮 Agent 运行时、工具与 Habitat 适配器已整体迁出至 [`agent/`](../../agent/README.md)，共享的 `LlmClientConfig` 已下沉至 `common/llm_config.py`，本目录不再包含顶层 Agent 编排代码。
+本目录为 DynaNav 提供基于实测地图的探索候选、地图叠加及动作邮箱，并向 Habitat 提供深度栅格与几何工具。DynaNav 的静态流式任务和哨兵协调位于 [Agent 适配器](../../agent/adapters/)，共享传输位于 [Agent 运行时](../../agent/runtime/)。
 
 ## 模块定位与架构层级
 
@@ -26,17 +26,14 @@ src/embodied_navigation/planning/exploration/
 ├── route_information.py      # 246 行：DynaNav 实测端点快照、弧长采样与建模可见性打分
 ├── waypoint_candidates.py    # 256 行：DynaNav 只读探索候选准备入口（读 run mailbox → 规划 → 打分 → JSON）
 ├── waypoint_mailbox.py       # 583 行：文件 mailbox 协议读写与心跳/序号管理
-├── sentinel_coordinator.py   # 371 行：哨兵异步安全门协调
-├── visual_map_overlay.py     # 546 行：操作员占用图与语义叠加渲染
-├── llm_agent_client.py       # 旧哨兵/单轮 HTTP 客户端（LlmClientConfig 与安全图编码已统一复用 common/llm_config.py）
-├── streaming_task_agent.py   # 早期流式单轮决策 Agent（保留作兼容与离线任务套件）
-├── static_task_suite.py      # 静态离线导航与场景图问答基准套件
-└── habitat_memory_runner/    # 无状态单轮 Habitat 评测基线 + DepthOccupancyGrid 子包（共 2,201 行，5 个 .py）
-    ├── __init__.py           # 53 行：门面重导出全部 16 个公开及外部引用符号
-    ├── geometry.py           # 150 行：Habitat/Z-up 坐标转换与深度射线测距 helper
-    ├── occupancy_grid.py     # 720 行：DepthOccupancyGrid 2.5D 栅格、前沿、楼梯门户与渲染
-    ├── gt_eval.py            # 211 行：HM3D GT 构建与 SPL/测地距评测
-    └── runner.py             # 1,067 行：HabitatMemoryRunner 离线回放评测流程
+├── visual_map_overlay.py     # 为 DynaNav 探索技能渲染实测地图与候选标注
+└── habitat/
+    ├── __init__.py           # 提供主线适配器和评测工具共用的导入入口
+    ├── tasks.py              # 连续评测的子任务参数
+    ├── geometry.py           # 坐标转换与深度射线测距
+    ├── occupancy_grid.py     # 深度栅格、前沿和楼梯门户
+    ├── floorplan.py          # 实测楼层地图绘制
+    └── gt_eval.py            # 评测器专用的真值构建与测地评分
 ```
 
 顶层多轮 Agent 运行时、工具与 Habitat 适配器已迁入 [`agent/`](../../agent/README.md)，CLI 入口见 `scripts/run_habitat_agent_eval.py`。

@@ -1,4 +1,4 @@
-"""Operator-side closed-loop coordinator tying async LLM/VLM sentinel to mailbox actions."""
+"""将异步视觉哨兵的裁决接入 DynaNav 动作邮箱。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Any, Iterable
 
-from embodied_navigation.planning.exploration.llm_agent_client import (
+from embodied_navigation.agent.runtime.sentinel_transport import (
     ActiveSlamSpinTracker,
     AsyncDecisionRunner,
     SentinelVerdict,
@@ -15,7 +15,7 @@ from embodied_navigation.planning.exploration import waypoint_mailbox
 
 
 class SentinelCoordinator:
-    """Bridge observations, active-SLAM health, async sentinel verdicts, and mailbox actions."""
+    """根据观测、主动回环健康状态和异步裁决生成邮箱动作。"""
 
     def __init__(
         self,
@@ -112,7 +112,7 @@ class SentinelCoordinator:
         now_s: float | None = None,
         capture_time_s: float | None = None,
     ) -> dict[str, Any]:
-        """Build/submit one observation frame to the async sentinel runner."""
+        """将一帧观测提交给异步哨兵。"""
         obs = (
             observation
             if observation is not None
@@ -225,7 +225,7 @@ class SentinelCoordinator:
         wait_timeout_s: float | None = None,
         expected_active_seq: int | None = None,
     ) -> dict[str, Any] | None:
-        """Consume latest fresh sentinel verdict and submit any preemptive mailbox action."""
+        """消费最新有效裁决并提交相应的抢占动作。"""
         verdict: SentinelVerdict | None = self.runner.poll_latest()
         if verdict is None:
             return None

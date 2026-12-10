@@ -1,7 +1,11 @@
-"""Causal 4D object tracker bridging ``CausalMemoryLedger`` and ``DynamicOccupancyRecord``."""
+"""在统一因果日志中跟踪物体实例及其运动学状态。"""
 
 from __future__ import annotations
 
+from collections import ChainMap
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import wraps
 import math
 from typing import Any, Mapping, Sequence
 
@@ -12,6 +16,8 @@ from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 from ..causal_memory import CausalMemoryLedger, ImmutableObservation, InstanceObservationLink
 from ..core import validate_rigid_pose
+from ..memory_ir import EntityObservationEvent, FourDTrackView
+from .history import track_entries, track_hint, track_transition
 from .kinematics import (
     estimate_background_shift,
     evaluate_free_ray_visibility,
@@ -38,9 +44,45 @@ from .types import (
     _require_nonneg_int,
 )
 
-# ---------------------------------------------------------------------------
-# 4D Object Tracker (Bridging CausalMemoryLedger & DynamicOccupancyRecord)
-# ---------------------------------------------------------------------------
+def atomic_tracking(method):
+    """关联、延迟消歧和外观写入共用本帧的提交或回滚边界。"""
+    @wraps(method)
+    def apply(tracker, *args, **kwargs):
+        with tracker.tracking_batch() as draft:
+            return method(draft, *args, **kwargs)
+    return apply
+
+
+@dataclass
+class TrackingAssociations:
+    """跟踪器的关联索引及尚未到达学习时刻的测量。"""
+
+    static_anchors: dict = field(default_factory=dict)
+    track_to_instance: dict = field(default_factory=dict)
+    obs_to_instance: dict = field(default_factory=dict)
+    obs_to_instances: dict = field(default_factory=dict)
+    deferred_observations: list = field(default_factory=list)
+    next_entry_idx: int = 1
+    next_instance_idx: int = 1
+
+    @contextmanager
+    def staging(self):
+        draft = TrackingAssociations(
+            static_anchors=ChainMap({}, self.static_anchors),
+            track_to_instance=ChainMap({}, self.track_to_instance),
+            obs_to_instance=ChainMap({}, self.obs_to_instance),
+            obs_to_instances=ChainMap({}, self.obs_to_instances),
+            deferred_observations=list(self.deferred_observations),
+            next_entry_idx=self.next_entry_idx, next_instance_idx=self.next_instance_idx,
+        )
+        yield draft
+        self.static_anchors.update(draft.static_anchors.maps[0])
+        self.track_to_instance.update(draft.track_to_instance.maps[0])
+        self.obs_to_instance.update(draft.obs_to_instance.maps[0])
+        self.obs_to_instances.update(draft.obs_to_instances.maps[0])
+        self.deferred_observations = draft.deferred_observations
+        self.next_entry_idx = draft.next_entry_idx
+        self.next_instance_idx = draft.next_instance_idx
 
 
 class FourDObjectTracker:
@@ -55,33 +97,44 @@ class FourDObjectTracker:
         self._owns_default_ledger = ledger is None
         self.ledger = ledger if ledger is not None else CausalMemoryLedger()
         self.config = config or FourDTrackingConfig()
-        self._entries: list[FourDStateEntry] = []
-        self._instance_order: list[str] = []
-        self._static_anchors: dict[str, StaticAnchorObservation] = {}
-        self._appearances: dict[str, tuple[float, ...]] = {}
-        self._next_instance_idx = 1
-        self._next_entry_idx = 1
-        self._track_to_instance: dict[str, str] = {}
-        self._obs_to_instance: dict[str, str] = {}
-        self._obs_to_instances: dict[str, list[str]] = {}
-        self._deferred_observations: list[tuple[FourDObservationInput, int | None]] = []
-        self._latest_pose_revision = 0
+        self._associations = TrackingAssociations()
+        if ledger is not None:
+            history = self._causal_entries_by_instance(as_of_ns=None, pose_revision=None)
+            entries = sorted((e for bucket in history.values() for e in bucket),
+                             key=lambda e: int(e.entry_id.rsplit("_", 1)[1]))
+            for entry in entries:
+                self._associations.next_entry_idx = int(entry.entry_id.rsplit("_", 1)[1]) + 1
+                self._associations.next_instance_idx = max(self._associations.next_instance_idx, int(entry.instance_id.split("_")[1]) + 1)
+                if entry.event_kind in ("observation", "identity_swapped"):
+                    self._record_obs_instance(entry.observation_id, entry.instance_id)
+                    if entry.track_id is not None:
+                        self._associations.track_to_instance[entry.track_id] = entry.instance_id
+            for link in ledger.instance_links():
+                suffix = link.link_id.removeprefix("lk_upd:lk_")
+                if suffix != link.link_id and suffix.isdecimal():
+                    self._associations.next_entry_idx = max(self._associations.next_entry_idx, int(suffix) + 1)
+
+    @contextmanager
+    def tracking_batch(self):
+        """使查询与多实体写入共享同一隔离边界，嵌套关联操作沿用外层试算。"""
+        with self.ledger.transaction(), self._associations.staging() as associations:
+            with self.ledger.tracking_batch() as ledger:
+                yield TrackingFrame(ledger, associations, self.config, self._owns_default_ledger)
 
     def _record_obs_instance(self, obs_id: str, iid: str) -> None:
-        self._obs_to_instance[obs_id] = iid
-        bucket = self._obs_to_instances.setdefault(obs_id, [])
+        self._associations.obs_to_instance[obs_id] = iid
+        bucket = self._associations.obs_to_instances.get(obs_id, ())
         if iid not in bucket:
-            bucket.append(iid)
+            self._associations.obs_to_instances[obs_id] = (*bucket, iid)
 
     def _new_instance_id(self) -> str:
-        iid = f"inst_{self._next_instance_idx:04d}"
-        self._next_instance_idx += 1
-        self._instance_order.append(iid)
+        iid = f"inst_{self._associations.next_instance_idx:04d}"
+        self._associations.next_instance_idx += 1
         return iid
 
     def _new_entry_id(self, prefix: str = "4d") -> str:
-        eid = f"{prefix}_{self._next_entry_idx:06d}"
-        self._next_entry_idx += 1
+        eid = f"{prefix}_{self._associations.next_entry_idx:06d}"
+        self._associations.next_entry_idx += 1
         return eid
 
     def _resolve_active_pose_revision(
@@ -92,12 +145,11 @@ class FourDObjectTracker:
     ) -> int:
         if pose_revision is not None:
             return _require_nonneg_int(pose_revision, "pose_revision")
-        max_rev = 0
-        for sm_id in self.ledger._submap_revisions.keys():
-            rev = self.ledger.resolve_submap_pose(sm_id, pose_revision=None, as_of_ns=as_of_ns)
-            if rev is not None and rev.pose_revision > max_rev:
-                max_rev = rev.pose_revision
-        return max(max_rev, 0)
+        return max(
+            (r.pose_revision for r in self.ledger.pose_revisions()
+             if as_of_ns is None or r.published_ns <= as_of_ns),
+            default=0,
+        )
 
     def _ensure_observation_registered(
         self,
@@ -106,7 +158,7 @@ class FourDObjectTracker:
         frame_id: str,
         submap_id: str,
     ) -> None:
-        if self._owns_default_ledger and submap_id not in self.ledger._submap_revisions:
+        if self._owns_default_ledger and self.ledger.resolve_submap_pose(submap_id) is None:
             self.ledger.publish_submap_pose(
                 submap_id,
                 0,
@@ -114,7 +166,10 @@ class FourDObjectTracker:
                 published_ns=0,
                 source="standalone_default",
             )
-        if obs_id in self.ledger._observations:
+        existing = self.ledger.get_observation(obs_id)
+        if existing is not None:
+            if (existing.timestamp_ns, existing.frame_id, existing.submap_id) != (timestamp_ns, frame_id, submap_id):
+                raise ValueError(f"conflicting observation binding: {obs_id!r}")
             return
         self.ledger.record_observation(
             ImmutableObservation(
@@ -126,6 +181,7 @@ class FourDObjectTracker:
             )
         )
 
+    @atomic_tracking
     def register_static_anchor(
         self,
         anchor: StaticAnchorObservation,
@@ -136,9 +192,10 @@ class FourDObjectTracker:
         self._ensure_observation_registered(
             anchor.observation_id, anchor.observation_time_ns, frame_id, anchor.submap_id
         )
-        if anchor.anchor_id not in self._static_anchors:
-            self._static_anchors[anchor.anchor_id] = anchor
+        if anchor.anchor_id not in self._associations.static_anchors:
+            self._associations.static_anchors[anchor.anchor_id] = anchor
 
+    @atomic_tracking
     def estimate_background_shift(
         self,
         curr_anchors: Sequence[StaticAnchorObservation],
@@ -156,7 +213,7 @@ class FourDObjectTracker:
             self._ensure_observation_registered(
                 ca.observation_id, ca.observation_time_ns, "map", ca.submap_id
             )
-            pa = self._static_anchors.get(ca.anchor_id)
+            pa = self._associations.static_anchors.get(ca.anchor_id)
             if pa is None:
                 continue
             if as_of_ns is not None and (
@@ -191,15 +248,15 @@ class FourDObjectTracker:
         self,
         *,
         as_of_ns: int | None,
+        pose_revision: int | None,
     ) -> dict[str, list[FourDStateEntry]]:
-        grouped: dict[str, list[FourDStateEntry]] = {}
-        cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
-        for ent in self._entries:
-            if cutoff is not None and (ent.observation_time_ns > cutoff or ent.system_learned_ns > cutoff):
-                continue
-            grouped.setdefault(ent.instance_id, []).append(ent)
-        for entries in grouped.values():
-            entries.sort(key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
+        prefix = self.ledger.memory_log.slice(as_of_ns, pose_revision)
+        view = prefix.materialize(FourDTrackView())
+        grouped = {}
+        for iid in view.entity_ids():
+            entries = track_entries(view, iid, pose_revision)
+            if entries:
+                grouped[iid] = entries
         return grouped
 
     def _entry_world_pose(
@@ -224,10 +281,6 @@ class FourDObjectTracker:
         eval_time_ns: int | None = None,
     ) -> FourDInstanceSnapshot:
         latest = entries[-1]
-        obs_entries = [e for e in entries if e.event_kind in ("observation", "identity_swapped")]
-        if not obs_entries:
-            obs_entries = entries
-
         obs_ids = tuple(dict.fromkeys(e.observation_id for e in entries))
         track_ids = tuple(dict.fromkeys(e.track_id for e in entries if e.track_id is not None))
         app_keys = tuple(dict.fromkeys(e.appearance_key for e in entries if e.appearance_key is not None))
@@ -374,7 +427,7 @@ class FourDObjectTracker:
 
         app_a = None
         if snap.appearance_keys:
-            app_a = self._appearances.get(snap.appearance_keys[-1])
+            app_a = self.ledger.get_appearance_vector(snap.appearance_keys[-1])
         cos_sim = _cosine_similarity(app_a, obs.appearance_vector)
         if cos_sim is not None:
             app_sim = 0.5 * (cos_sim + 1.0)
@@ -393,18 +446,18 @@ class FourDObjectTracker:
         return 1.0 - affinity, float(np.clip(affinity, 0.0, 1.0))
 
     def _flush_deferred_observations(self, up_to_ns: int | None) -> None:
-        if not self._deferred_observations:
+        if not self._associations.deferred_observations:
             return
         ready: list[tuple[FourDObservationInput, int | None]] = []
         remaining: list[tuple[FourDObservationInput, int | None]] = []
-        for obs, rev_hint in self._deferred_observations:
+        for obs, rev_hint in self._associations.deferred_observations:
             if up_to_ns is None or obs.system_learned_ns <= up_to_ns:
                 ready.append((obs, rev_hint))
             else:
                 remaining.append((obs, rev_hint))
         if not ready:
             return
-        self._deferred_observations = remaining
+        self._associations.deferred_observations = remaining
         ready.sort(key=lambda item: (item[0].system_learned_ns, item[0].observation_time_ns, item[0].observation_id))
         grouped_batches: list[tuple[int, int, int | None, list[FourDObservationInput]]] = []
         for obs, rev_hint in ready:
@@ -425,6 +478,7 @@ class FourDObjectTracker:
                 mark_unmatched=False,
             )
 
+    @atomic_tracking
     def step_observations(
         self,
         observations: Sequence[FourDObservationInput],
@@ -459,7 +513,7 @@ class FourDObjectTracker:
         deferred_count = 0
         for obs in observations:
             if obs.system_learned_ns > t_step:
-                self._deferred_observations.append((obs, pose_revision))
+                self._associations.deferred_observations.append((obs, pose_revision))
                 deferred_count += 1
             else:
                 learnable_now.append(obs)
@@ -489,7 +543,6 @@ class FourDObjectTracker:
         mark_unmatched: bool = True,
     ) -> dict[str, Any]:
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=t_step)
-        self._latest_pose_revision = max(self._latest_pose_revision, rev)
 
         # Register observations & appearances on the causal ledger
         obs_world_poses: list[np.ndarray] = []
@@ -507,11 +560,6 @@ class FourDObjectTracker:
                     crop_id=obs.track_id or f"{obs.label}_{len(obs_app_keys)}",
                     source_label=obs.label,
                 )
-                self._appearances[app_key] = obs.appearance_vector
-            elif app_key is not None:
-                vec = self.ledger.get_appearance_vector(app_key)
-                if vec is not None:
-                    self._appearances[app_key] = vec
             obs_app_keys.append(app_key)
             T_wo, _ = self.ledger.resolve_observation_world_pose(
                 obs.observation_id, pose_revision=rev, as_of_ns=t_step
@@ -524,11 +572,10 @@ class FourDObjectTracker:
             self.register_static_anchor(sa)
 
         # Current causal snapshots before applying this batch
-        grouped = self._causal_entries_by_instance(as_of_ns=t_step)
+        grouped = self._causal_entries_by_instance(as_of_ns=t_step, pose_revision=rev)
         active_snaps: list[FourDInstanceSnapshot] = [
             self._build_snapshot(iid, grouped[iid], pose_revision=rev, as_of_ns=t_step, eval_time_ns=t_step)
-            for iid in self._instance_order
-            if iid in grouped
+            for iid in grouped
         ]
 
         n_inst = len(active_snaps)
@@ -642,11 +689,10 @@ class FourDObjectTracker:
                     event_kind="observation",
                     points_local=obs.points_local,
                 )
-                self._entries.append(ent)
+                self._publish_entry(ent, link_status="observed")
                 self._record_obs_instance(obs.observation_id, iid)
                 if obs.track_id is not None:
-                    self._track_to_instance[obs.track_id] = iid
-                self._sync_ledger_instance_link(ent, obs, status="observed")
+                    self._associations.track_to_instance[obs.track_id] = iid
 
         # Mark secondary crossing instances as pending_ambiguity if not matched directly
         for ii in sorted(ambiguous_inst_indices):
@@ -659,7 +705,7 @@ class FourDObjectTracker:
                 if active_snaps[k].label.lower() == snap.label.lower()
             )
             last_ent = snap.history[-1]
-            self._entries.append(
+            self._publish_entry(
                 FourDStateEntry(
                     entry_id=self._new_entry_id("amb"),
                     instance_id=snap.instance_id,
@@ -684,7 +730,8 @@ class FourDObjectTracker:
                     ambiguity_candidate_ids=cand_ids,
                     background_shift_xyz=bg_est.translation_xyz,
                     event_kind="ambiguity_entered",
-                )
+                ),
+                previous=last_ent,
             )
 
         # Unmatched active instances: run oriented 3D Slab free-ray test if rays supplied; else keep not_visible
@@ -721,7 +768,7 @@ class FourDObjectTracker:
 
                 if outcome == "observed_empty_at_old_pose":
                     new_conf = max(0.02, snap.confidence * self.config.empty_confidence_decay)
-                    self._entries.append(
+                    self._publish_entry(
                         FourDStateEntry(
                             entry_id=self._new_entry_id("empty"),
                             instance_id=snap.instance_id,
@@ -743,11 +790,11 @@ class FourDObjectTracker:
                             appearance_key=last_ent.appearance_key,
                             background_shift_xyz=bg_est.translation_xyz,
                             event_kind="empty_ray_check",
-                        )
+                        ),
+                        previous=last_ent, link_status="observed_empty_at_old_pose",
                     )
-                    self._sync_ledger_status_update(last_ent, obs_time_ns=t_step, status="observed_empty_at_old_pose", conf=new_conf)
                 elif outcome == "present_measured":
-                    self._entries.append(
+                    self._publish_entry(
                         FourDStateEntry(
                             entry_id=self._new_entry_id("rayhit"),
                             instance_id=snap.instance_id,
@@ -769,7 +816,8 @@ class FourDObjectTracker:
                             appearance_key=last_ent.appearance_key,
                             background_shift_xyz=bg_est.translation_xyz,
                             event_kind="ray_hit_confirm",
-                        )
+                        ),
+                        previous=last_ent,
                     )
                 elif outcome == "not_visible":
                     dt_gap_s = float(t_step - snap.last_measured_time_ns) * 1e-9
@@ -786,7 +834,7 @@ class FourDObjectTracker:
                             else last_ent.current_motion_evidence
                         )
                     )
-                    self._entries.append(
+                    self._publish_entry(
                         FourDStateEntry(
                             entry_id=self._new_entry_id("occ"),
                             instance_id=snap.instance_id,
@@ -808,7 +856,8 @@ class FourDObjectTracker:
                             appearance_key=last_ent.appearance_key,
                             background_shift_xyz=bg_est.translation_xyz,
                             event_kind="occluded_predicted",
-                        )
+                        ),
+                        previous=last_ent,
                     )
 
         # Spawn new instances for unmatched observations
@@ -845,11 +894,10 @@ class FourDObjectTracker:
                 event_kind="observation",
                 points_local=obs.points_local,
             )
-            self._entries.append(ent)
+            self._publish_entry(ent, link_status="observed")
             self._record_obs_instance(obs.observation_id, iid)
             if obs.track_id is not None:
-                self._track_to_instance[obs.track_id] = iid
-            self._sync_ledger_instance_link(ent, obs, status="observed")
+                self._associations.track_to_instance[obs.track_id] = iid
 
         return {
             "step_time_ns": t_step,
@@ -872,60 +920,38 @@ class FourDObjectTracker:
             ],
         }
 
-    def _sync_ledger_instance_link(
-        self,
-        ent: FourDStateEntry,
-        obs: FourDObservationInput,
-        *,
-        status: str,
+    def _publish_entry(
+        self, entry: FourDStateEntry, *, previous: FourDStateEntry | None = None,
+        link_status: str | None = None,
     ) -> None:
-        self.ledger.attach_instance_observation(
-            InstanceObservationLink(
-                link_id=f"lk:{ent.entry_id}",
-                instance_id=ent.instance_id,
-                observation_id=obs.observation_id,
-                frame_id=obs.frame_id,
-                timestamp_ns=obs.observation_time_ns,
-                learned_ns=obs.system_learned_ns,
-                local_center_xyz=obs.local_center_xyz,
-                local_extent_xyz=obs.extent_xyz,
-                label=obs.label,
-                confidence=obs.confidence,
-                feature_model_ver="siglip-4d",
-                appearance_key=ent.appearance_key,
-                existence_status=status,
-                instance_version=1,
+        """一次提交关联测量和对应状态，遮挡或射线检查只引用先前的局部测量。"""
+        transition = track_transition(entry, previous)
+        hint = track_hint(entry) if previous is None else {"pose_revision": entry.pose_revision}
+        if link_status is not None:
+            obs = self.ledger.get_observation(entry.observation_id)
+            link_id = (f"lk:{entry.entry_id}" if link_status == "observed"
+                       else f"lk_upd:{self._new_entry_id('lk')}")
+            link = InstanceObservationLink(
+                link_id=link_id, instance_id=entry.instance_id,
+                observation_id=entry.observation_id, frame_id=obs.frame_id,
+                timestamp_ns=obs.timestamp_ns, learned_ns=entry.system_learned_ns,
+                local_center_xyz=entry.local_center_xyz, local_extent_xyz=entry.extent_xyz,
+                label=entry.label, confidence=entry.confidence,
+                feature_model_ver="siglip-4d", appearance_key=entry.appearance_key,
+                existence_status=link_status, instance_version=1 if link_status == "observed" else 2,
             )
-        )
-
-    def _sync_ledger_status_update(
-        self,
-        last_ent: FourDStateEntry,
-        *,
-        obs_time_ns: int,
-        status: str,
-        conf: float,
-    ) -> None:
-        obs_rec = self.ledger._observations[last_ent.observation_id]
-        self.ledger.attach_instance_observation(
-            InstanceObservationLink(
-                link_id=f"lk_upd:{self._new_entry_id('lk')}",
-                instance_id=last_ent.instance_id,
-                observation_id=last_ent.observation_id,
-                frame_id=obs_rec.frame_id,
-                timestamp_ns=obs_rec.timestamp_ns,
-                learned_ns=max(obs_rec.timestamp_ns, obs_time_ns),
-                local_center_xyz=last_ent.local_center_xyz,
-                local_extent_xyz=last_ent.extent_xyz,
-                label=last_ent.label,
-                confidence=conf,
-                feature_model_ver="siglip-4d",
-                appearance_key=last_ent.appearance_key,
-                existence_status=status,
-                instance_version=2,
+            self.ledger.attach_instance_observation(link, kinematics_hint=hint, transitions=(transition,))
+        elif previous is None:
+            measurement = EntityObservationEvent(
+                entry.entry_id, entry.instance_id, entry.observation_id,
+                entry.observation_time_ns, entry.system_learned_ns, entry.local_center_xyz,
+                entry.extent_xyz, entry.label, entry.confidence, entry.appearance_key, {**hint, "tracking_only": True},
             )
-        )
+            self.ledger.memory_log.append_batch((measurement, transition))
+        else:
+            self.ledger.memory_log.append_batch((transition,))
 
+    @atomic_tracking
     def submit_delayed_disambiguation(
         self,
         *,
@@ -952,33 +978,25 @@ class FourDObjectTracker:
             raise ValueError("system_learned_ns must be >= observation_time_ns")
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=sys_t)
 
-        prov_entries = [
-            e
-            for e in self._entries
-            if e.instance_id == provisional_instance_id
-            and e.event_kind != "identity_swapped"
-            and e.observation_time_ns <= obs_t
-            and e.system_learned_ns <= sys_t
-        ]
-        true_entries = [
-            e
-            for e in self._entries
-            if e.instance_id == true_instance_id
-            and e.event_kind != "identity_swapped"
-            and e.observation_time_ns <= obs_t
-            and e.system_learned_ns <= sys_t
-        ]
+        history = self._causal_entries_by_instance(as_of_ns=sys_t, pose_revision=rev)
+
+        def resolved_entries(iid):
+            return [e for e in history.get(iid, ())
+                    if e.event_kind != "identity_swapped" and e.observation_time_ns <= obs_t]
+
+        prov_entries = resolved_entries(provisional_instance_id)
+        true_entries = resolved_entries(true_instance_id)
         if not prov_entries or not true_entries:
             raise ValueError("both provisional_instance_id and true_instance_id must exist")
-        prov_entries.sort(key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
-        true_entries.sort(key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
         prov_last = prov_entries[-1]
         true_last = true_entries[-1]
 
         def _latest_app(entries_seq: Sequence[FourDStateEntry]) -> tuple[float, ...] | None:
             for e in reversed(entries_seq):
-                if e.appearance_key and e.appearance_key in self._appearances:
-                    return self._appearances[e.appearance_key]
+                if e.appearance_key:
+                    vector = self.ledger.get_appearance_vector(e.appearance_key, as_of_ns=sys_t)
+                    if vector is not None:
+                        return vector
             return None
 
         swapped = provisional_instance_id != true_instance_id
@@ -1012,7 +1030,6 @@ class FourDObjectTracker:
                 crop_id=true_instance_id,
                 source_label=true_last.label,
             )
-            self._appearances[app_key] = tuple(self.ledger.get_appearance_vector(app_key) or ())
 
         exist_ev = "identity_swapped" if swapped else "present_measured"
         center = local_center_xyz if local_center_xyz is not None else prov_last.local_center_xyz
@@ -1041,19 +1058,12 @@ class FourDObjectTracker:
             swapped_with_instance_id=provisional_instance_id if swapped else None,
             event_kind="identity_swapped" if swapped else "observation",
         )
-        self._entries.append(ent_true)
+        self._publish_entry(ent_true, link_status="identity_swapped" if swapped else None)
         created.append(ent_true)
         self._record_obs_instance(observation_id, true_instance_id)
         if prov_last.track_id is not None:
-            self._track_to_instance[prov_last.track_id] = true_instance_id
+            self._associations.track_to_instance[prov_last.track_id] = true_instance_id
 
-        if swapped:
-            self._sync_ledger_status_update(
-                ent_true,
-                obs_time_ns=sys_t,
-                status="identity_swapped",
-                conf=float(confidence),
-            )
         return created
 
     def ingest_dynamic_occupancy_records(
@@ -1105,14 +1115,18 @@ class FourDObjectTracker:
         )
 
     def resolve_instance_id_for_track(self, track_id: str) -> str | None:
-        return self._track_to_instance.get(track_id)
+        with self.ledger.transaction():
+            return self._associations.track_to_instance.get(track_id)
 
     def resolve_instance_id_for_observation(self, observation_id: str) -> str | None:
-        return self._obs_to_instance.get(observation_id)
+        with self.ledger.transaction():
+            return self._associations.obs_to_instance.get(observation_id)
 
     def resolve_instances_for_observation(self, observation_id: str) -> tuple[str, ...]:
-        return tuple(self._obs_to_instances.get(observation_id, ()))
+        with self.ledger.transaction():
+            return self._associations.obs_to_instances.get(observation_id, ())
 
+    @atomic_tracking
     def query_state(
         self,
         *,
@@ -1126,13 +1140,10 @@ class FourDObjectTracker:
         cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
         self._flush_deferred_observations(cutoff)
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=cutoff)
-        grouped = self._causal_entries_by_instance(as_of_ns=cutoff)
+        grouped = self._causal_entries_by_instance(as_of_ns=cutoff, pose_revision=rev)
 
         instances: list[FourDInstanceSnapshot] = []
-        for iid in self._instance_order:
-            entries = grouped.get(iid)
-            if not entries:
-                continue
+        for iid, entries in grouped.items():
             snap = self._build_snapshot(
                 iid,
                 entries,
@@ -1221,3 +1232,16 @@ class FourDObjectTracker:
             )
         return deltas
 
+
+class TrackingFrame(FourDObjectTracker):
+    """帧内的跟踪计算复用外层临时账本与关联，不再递归创建试算。"""
+
+    def __init__(self, ledger, associations, config, owns_default_ledger):
+        self.ledger = ledger
+        self._associations = associations
+        self.config = config
+        self._owns_default_ledger = owns_default_ledger
+
+    @contextmanager
+    def tracking_batch(self):
+        yield self

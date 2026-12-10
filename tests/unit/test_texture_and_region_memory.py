@@ -17,9 +17,9 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     extract_pointcloud_surface_voxels,
     extract_rgbd_surface_voxels,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     DepthOccupancyGrid,
-    _pose_matrix_zup,
+    pose_matrix_zup,
 )
 
 
@@ -35,7 +35,7 @@ class TestTextureKeyframeSelector(unittest.TestCase):
         )
         # Frame 1: looking along +X at a wall 3.5 m away
         d_far = np.full((64, 64), 3.5, dtype=np.float32)
-        T0 = _pose_matrix_zup([0.0, 0.0, 0.0], 0.0)
+        T0 = pose_matrix_zup([0.0, 0.0, 0.0], 0.0)
         v1 = extract_rgbd_surface_voxels(d_far, T0, voxel_m=0.20, stride=4)
         self.assertGreater(len(v1), 20)
         dec1 = sel.evaluate_voxels(v1)
@@ -44,7 +44,7 @@ class TestTextureKeyframeSelector(unittest.TestCase):
         sel.commit_candidate("kf_1", v1, pose_xyz=[0.0, 0.0, 0.0], region_hint="R1")
 
         # Frame 2: almost identical pose (slight 0.05m shift) -> redundant, rejected!
-        T_same = _pose_matrix_zup([0.05, 0.0, 0.0], 0.02)
+        T_same = pose_matrix_zup([0.05, 0.0, 0.0], 0.02)
         v2 = extract_rgbd_surface_voxels(d_far, T_same, voxel_m=0.20, stride=4)
         dec2 = sel.evaluate_voxels(v2)
         self.assertFalse(dec2.admit_texture)
@@ -52,7 +52,7 @@ class TestTextureKeyframeSelector(unittest.TestCase):
 
         # Frame 3: approach the SAME wall from 3.5m -> 1.2m (huge quality upgrade!) -> admitted
         d_close = np.full((64, 64), 1.2, dtype=np.float32)
-        T_close = _pose_matrix_zup([2.3, 0.0, 0.0], 0.0)
+        T_close = pose_matrix_zup([2.3, 0.0, 0.0], 0.0)
         v3 = extract_rgbd_surface_voxels(d_close, T_close, voxel_m=0.20, stride=4)
         dec3 = sel.evaluate_voxels(v3)
         self.assertTrue(dec3.admit_texture)
@@ -60,7 +60,7 @@ class TestTextureKeyframeSelector(unittest.TestCase):
         sel.commit_candidate("kf_3", v3, pose_xyz=[2.3, 0.0, 0.0], region_hint="R1")
 
         # Frame 4: turn 90 deg left to look at a brand-new wall along +Y -> admitted
-        T_left = _pose_matrix_zup([0.0, 0.0, 0.0], math.pi * 0.5)
+        T_left = pose_matrix_zup([0.0, 0.0, 0.0], math.pi * 0.5)
         v4 = extract_rgbd_surface_voxels(np.full((64, 64), 2.0, dtype=np.float32), T_left, voxel_m=0.20, stride=4)
         dec4 = sel.evaluate_voxels(v4)
         self.assertTrue(dec4.admit_texture)
@@ -144,7 +144,7 @@ class TestOccupancyClearanceAndGlobalRegionMemory(unittest.TestCase):
                 c_m, s_c = occ.estimate_clearance_profile(xyz, num_sectors=16)
                 mem.graph.add_keyframe(
                     kid,
-                    _pose_matrix_zup(xyz, 0.0),
+                    pose_matrix_zup(xyz, 0.0),
                     clearance_m=c_m,
                     rgb_path=str(rgb_p),
                     sector_clearances=s_c,
@@ -202,7 +202,7 @@ class TestOccupancyClearanceAndGlobalRegionMemory(unittest.TestCase):
             ("kf_6", [6.5, 0.0, 0.0]),
         ]
         for idx, (kid, xyz) in enumerate(pts):
-            mem.graph.add_keyframe(kid, _pose_matrix_zup(xyz, 0.0), clearance_m=2.0)
+            mem.graph.add_keyframe(kid, pose_matrix_zup(xyz, 0.0), clearance_m=2.0)
             tex.commit_candidate(kid, {(idx * 4 + j, 0, 0): 1.0 for j in range(6)}, pose_xyz=xyz)
 
         # Living room cluster on left (x ~ 0..2), kitchen cluster on right (x ~ 5..6.5)

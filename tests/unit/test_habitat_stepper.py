@@ -15,7 +15,7 @@ from embodied_navigation.agent.adapters.habitat_scene_pool import (
     ReferenceStateRestoreError,
     SharedHabitatSceneHost,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import hab_to_mem
+from embodied_navigation.planning.exploration.habitat import hab_to_mem
 
 
 class TestEpisodeStepper(unittest.TestCase):

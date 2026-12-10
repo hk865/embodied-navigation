@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 import math
 import numpy as np
 
@@ -59,3 +60,18 @@ def aabb_obb_disjoint(lo, hi, box, eps):
         if abs(axis @ delta) > radius + eps:
             return True
     return False
+
+
+def pose_from_xyz_yaw(xyz: Sequence[float], yaw_rad: float = 0.0) -> np.ndarray:
+    """用三维位置与绕 Z 轴的航向角构造刚体位姿矩阵。"""
+    c = math.cos(float(yaw_rad))
+    s = math.sin(float(yaw_rad))
+    T = np.eye(4, dtype=np.float64)
+    T[0, 0] = c
+    T[0, 1] = -s
+    T[1, 0] = s
+    T[1, 1] = c
+    T[0, 3] = float(xyz[0])
+    T[1, 3] = float(xyz[1])
+    T[2, 3] = float(xyz[2])
+    return T

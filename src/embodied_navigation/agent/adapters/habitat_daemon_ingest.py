@@ -40,7 +40,7 @@ from embodied_navigation.perception.vision_tools import (
     ground_detections_with_depth,
     render_visual_enhancement_overlay,
 )
-from embodied_navigation.planning.exploration.habitat_memory_runner import (
+from embodied_navigation.planning.exploration.habitat import (
     hab_quat_to_mem_yaw,
     hab_to_mem,
     pose_matrix_zup,
@@ -225,10 +225,10 @@ class HabitatDaemonIngestMixin:
                     evidence_stamp_s=float(kf_seq),
                     embedding=gd.embedding,
                 )
-                meta = self.memory._object_meta.get(node.object_id)
+                meta = self.memory.object_metadata(node.object_id)
                 if fusion_status in ("suppressed", "blocked_low_trust") or (
                     meta is not None
-                    and (meta.stale or self.memory._is_object_refuted_for_query(node, meta, gd.label))
+                    and (meta.stale or self.memory.is_object_refuted_for_query(node, meta, gd.label))
                 ):
                     # 已被显式否定或淘汰的标签不再向因果账本追加正观测，也不计入新融合命中
                     continue
@@ -291,7 +291,7 @@ class HabitatDaemonIngestMixin:
         obs_rec = self.causal_ledger.get_observation(keyframe_id)
         if obs_rec is None:
             return
-        meta = self.memory._object_meta.get(object_id)
+        meta = self.memory.object_metadata(object_id)
         inst_ver = max(1, int(meta.instance_version)) if meta is not None else 1
         self._link_seq += 1
         learned_ns = self._next_event_ns(self.memory.allocate_step_seq())
@@ -369,38 +369,6 @@ class HabitatDaemonIngestMixin:
         depth_meta = save_depth_16bit_png(
             depth_path, depth, scale_m_per_unit=self.depth_scale_m_per_unit
         )
-        self.memory.graph.add_keyframe(
-            kf_id,
-            T_world_body,
-            clearance_m=clr_m,
-            rgb_path=str(raw_path),
-            sector_clearances=sec_clr,
-        )
-        self.region_memory.record_keyframe_depth(kf_id, med_depth)
-        if vox_q is not None and (
-            admit_texture or (not self.texture_selector.records and len(vox_q) >= 8)
-        ):
-            self.texture_selector.commit_candidate(
-                kf_id,
-                vox_q,
-                pose_xyz=robot_mem,
-                region_hint=region_hint,
-            )
-
-        ts_ns = self._next_event_ns(seq)
-        T_ws = self._submap_poses_world.get(submap_id)
-        if T_ws is None:
-            T_ws = np.eye(4, dtype=np.float64)
-            self._submap_poses_world[submap_id] = T_ws
-            if self.causal_ledger.resolve_submap_pose(submap_id) is None:
-                self.causal_ledger.publish_submap_pose(
-                    submap_id,
-                    self.pose_revision,
-                    T_ws,
-                    published_ns=ts_ns,
-                    source="habitat_world",
-                )
-        T_submap_obs = np.linalg.inv(T_ws) @ T_world_body
         eff_cam_h = float(cam_height_m if cam_height_m is not None else self.occ_grid.camera_height_m)
         w_px = int(depth_meta["width"])
         h_px = int(depth_meta["height"])
@@ -439,43 +407,74 @@ class HabitatDaemonIngestMixin:
                 obs_metadata["room_label"] = str(reg_meta.primary_label)
             if getattr(reg_meta, "floor_id", ""):
                 obs_metadata["floor_label"] = str(reg_meta.floor_id)
-        obs_rec = ImmutableObservation(
-            observation_id=kf_id,
-            timestamp_ns=ts_ns,
-            frame_id=f"habitat_rgbd:{kf_id}",
-            submap_id=submap_id,
-            rgb_ref=str(raw_path),
-            depth_16bit_png_ref=str(depth_path),
-            depth_scale_m_per_unit=self.depth_scale_m_per_unit,
-            extrinsic_ver="habitat_zup_v1",
-            feature_model_ver=self.feature_model_ver,
-            lighting_anchor="habitat_static",
-            T_submap_obs=T_submap_obs,
-            action_epoch=self.action_epoch,
-            metadata=obs_metadata,
-        )
-        self.causal_ledger.record_observation(obs_rec)
-        if update_current_front:
-            if self._last_ledger_kf_id is not None and self._last_ledger_T is not None:
-                self.causal_ledger.record_trajectory_step_from_poses(
-                    from_observation_id=self._last_ledger_kf_id,
+        with self.causal_ledger.frame_batch() as batch:
+            ts_ns = self._event_time_for_frame(seq)
+            submap_pose = batch.memory_log.slice().pose(submap_id)
+            if submap_pose is None:
+                T_ws = np.eye(4, dtype=np.float64)
+                batch.publish_submap_pose(
+                    submap_id, self.pose_revision, T_ws, published_ns=ts_ns, source="habitat_world",
+                )
+            else:
+                T_ws = submap_pose.T_world_submap
+            T_submap_obs = np.linalg.inv(T_ws) @ T_world_body
+            obs_rec = ImmutableObservation(
+                observation_id=kf_id,
+                timestamp_ns=ts_ns,
+                frame_id=f"habitat_rgbd:{kf_id}",
+                submap_id=submap_id,
+                rgb_ref=str(raw_path),
+                depth_16bit_png_ref=str(depth_path),
+                depth_scale_m_per_unit=self.depth_scale_m_per_unit,
+                extrinsic_ver="habitat_zup_v1",
+                feature_model_ver=self.feature_model_ver,
+                lighting_anchor="habitat_static",
+                T_submap_obs=T_submap_obs,
+                action_epoch=self.action_epoch,
+                metadata=obs_metadata,
+            )
+            batch.record_observation(obs_rec)
+            if update_current_front:
+                if self._last_ledger_kf_id is not None and self._last_ledger_T is not None:
+                    batch.record_trajectory_step_from_poses(
+                        from_observation_id=self._last_ledger_kf_id,
+                        to_observation_id=kf_id,
+                        T_world_from=self._last_ledger_T,
+                        T_world_to=T_world_body,
+                        submap_id=submap_id,
+                        segment_id="default",
+                    )
+            elif parent_obs_id_for_chain is not None and parent_T_world_body is not None:
+                batch.record_trajectory_step_from_poses(
+                    from_observation_id=parent_obs_id_for_chain,
                     to_observation_id=kf_id,
-                    T_world_from=self._last_ledger_T,
+                    T_world_from=parent_T_world_body,
                     T_world_to=T_world_body,
                     submap_id=submap_id,
-                    segment_id="default",
+                    segment_id=chain_segment_id,
                 )
+        self._last_ledger_ts_ns = max(self._last_ledger_ts_ns, ts_ns)
+        if update_current_front:
             self._last_ledger_kf_id = kf_id
             self._last_ledger_T = T_world_body.copy()
-        elif parent_obs_id_for_chain is not None and parent_T_world_body is not None:
-            self.causal_ledger.record_trajectory_step_from_poses(
-                from_observation_id=parent_obs_id_for_chain,
-                to_observation_id=kf_id,
-                T_world_from=parent_T_world_body,
-                T_world_to=T_world_body,
-                submap_id=submap_id,
-                segment_id=chain_segment_id,
+        self.memory.graph.add_keyframe(
+            kf_id,
+            T_world_body,
+            clearance_m=clr_m,
+            rgb_path=str(raw_path),
+            sector_clearances=sec_clr,
+        )
+        self.region_memory.record_keyframe_depth(kf_id, med_depth)
+        if vox_q is not None and (
+            admit_texture or (not self.texture_selector.records and len(vox_q) >= 8)
+        ):
+            self.texture_selector.commit_candidate(
+                kf_id,
+                vox_q,
+                pose_xyz=robot_mem,
+                region_hint=region_hint,
             )
+
         if embed_image and self.vision_client is not None and self.vision_has_embed:
             emb = self.vision_client.embed_image(rgb)
             if emb is not None:
@@ -955,10 +954,10 @@ class HabitatDaemonIngestMixin:
             if not oid or oid.startswith("kf:"):
                 continue
             node = self.memory.graph.objects.get(oid)
-            meta = self.memory._object_meta.get(oid)
+            meta = self.memory.object_metadata(oid)
             if meta is not None and (
                 meta.stale
-                or (node is not None and self.memory._is_object_refuted_for_query(node, meta, target_label))
+                or (node is not None and self.memory.is_object_refuted_for_query(node, meta, target_label))
             ):
                 continue
             world_xyz = row.get("world_xyz")
@@ -988,7 +987,7 @@ class HabitatDaemonIngestMixin:
                 continue
             (goal_x, goal_y), dist_to_obj = projection
             obj_xyz = np.asarray(world_xyz[:3], dtype=np.float64)
-            goal_z = (self.memory._support_z_for_object(node) if node is not None
+            goal_z = (self.memory.support_z_for_object(node) if node is not None
                       else float(obj_xyz[2]))
             out.append(
                 {
@@ -1270,10 +1269,10 @@ class HabitatDaemonIngestMixin:
                             for oid_k, obj_k in self.memory.graph.objects.items():
                                 if not _label_strict_match(active_target, obj_k.label):
                                     continue
-                                meta_k = self.memory._object_meta.get(oid_k)
+                                meta_k = self.memory.object_metadata(oid_k)
                                 if meta_k is not None and (
                                     meta_k.stale
-                                    or self.memory._is_object_refuted_for_query(obj_k, meta_k, active_target)
+                                    or self.memory.is_object_refuted_for_query(obj_k, meta_k, active_target)
                                 ):
                                     continue
                                 dist_k = float(np.linalg.norm(np.asarray(obj_k.world_center_xyz, dtype=np.float64) - w_pt))

@@ -156,6 +156,26 @@ class AppearanceMatrixIndex:
         clone.last_rebound_count = int(self.last_rebound_count)
         return clone
 
+    def accept_preview(self, staged: AppearanceMatrixIndex) -> None:
+        """发布预演分片与统计量，保持索引对象和只读向量的引用。"""
+        self._entries = staged._entries
+        self._obs_to_keys = staged._obs_to_keys
+        self._entity_to_keys = staged._entity_to_keys
+        self._shards = staged._shards
+        self._zero_keys = staged._zero_keys
+        self._positions = staged._positions
+        self._pending_keys = staged._pending_keys
+        self._rebound_keys = staged._rebound_keys
+        self._neighbors = staged._neighbors
+        self._incoming = staged._incoming
+        self._neighbor_params = staged._neighbor_params
+        self.recompute_count = staged.recompute_count
+        self.matrix_row_count = staged.matrix_row_count
+        self.matrix_build_count = staged.matrix_build_count
+        self.similarity_product_count = staged.similarity_product_count
+        self.query_product_count = staged.query_product_count
+        self.last_rebound_count = staged.last_rebound_count
+
     @property
     def size(self) -> int:
         return len(self._entries)
@@ -281,7 +301,7 @@ class AppearanceMatrixIndex:
             return tuple(states)
 
         for app_key in prefix.get("appearance_keys", ()):
-            rec = ledger._appearance_index.get(app_key)
+            rec = ledger.appearance(app_key)
             if rec is None:
                 continue
             if as_of_ns is not None and int(rec.produced_ns) > int(as_of_ns):
@@ -336,6 +356,15 @@ class AppearanceMatrixIndex:
                 added += 1
         self.last_rebound_count = rebound
         return added
+
+    def neighbor_pairs(self):
+        """枚举已有近邻证据，供重建图时复用原有相似度。"""
+        for later, row in self._neighbors.items():
+            for early, score in row.items():
+                yield (early, later), score
+
+    def entry(self, key: str) -> AppearanceEntry:
+        return self._entries[key]
 
     def update_neighbors(self, *, min_similarity: float, max_neighbors: int):
         """为每一行维护时间更早的 K 个最优跨帧近邻。
@@ -548,6 +577,9 @@ class SubmapLocalVoxelIndex:
         self.rigid_loop_update_count: int = 0
         self.dirty_reprojected_count: int = 0
 
+    def has_entity(self, entity_id: str) -> bool:
+        return entity_id in self._entities
+
     def _quantize(self, p_submap: np.ndarray, level: int = 0) -> tuple[int, int, int]:
         inv = 1.0 / math.ldexp(self.voxel_size_m, level)
         return (
@@ -715,6 +747,8 @@ class SubmapLocalVoxelIndex:
             ):
                 chosen = st
         return chosen
+
+    resolve_entity_state = _resolve_entity_state
 
     def on_loop_closure(
         self,

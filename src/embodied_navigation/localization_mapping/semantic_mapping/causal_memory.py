@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field, replace
+from collections import ChainMap
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields, replace
 from functools import wraps
 import json
 import math
@@ -29,10 +31,17 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from embodied_navigation.common.frozen_payload import as_payload
 from embodied_navigation.common.geometry import wrap_angle
 from embodied_navigation.common.runtime_io import atomic_write_json
 
 from .core import validate_rigid_pose
+from .memory_ir.log import event_key
+from .memory_ir.log import LocalHistory
+from .memory_ir import (
+    EntityObservationEvent, ObservationEvent, SpatioTemporalMemoryLog,
+    StateTransitionEvent, StopVerificationView, SubmapPoseEvent, TopologyEdgeEvent,
+)
 
 CAUSAL_LEDGER_SCHEMA = "embodied_navigation.causal_memory_ledger.v2"
 _LEGACY_LEDGER_SCHEMA = "embodied_navigation.causal_memory_ledger.v1"
@@ -571,6 +580,10 @@ class ReasoningPrior:
         object.__setattr__(self, "map_revision", _require_nonneg_int(self.map_revision, "map_revision"))
         object.__setattr__(self, "action_epoch", _require_nonneg_int(self.action_epoch, "action_epoch"))
 
+    @property
+    def needs_pose_binding(self) -> bool:
+        return self.pose_revision is None and self.map_revision == 0 and not self._legacy_rounded
+
     def matches_payload(self, other: "ReasoningPrior") -> bool:
         score = round(other.score, 6) if self._legacy_rounded else other.score
         return (
@@ -981,37 +994,164 @@ def _serialized(method):
     return guarded
 
 
+@dataclass
+class FrameEvidenceIndices:
+    """帧级兼容索引，暂存层只分配本批触达的键。"""
+
+    observations: dict[str, ImmutableObservation] = field(default_factory=dict)
+    submap_revisions: dict[str, list[SubmapPoseRevision]] = field(default_factory=dict)
+    trajectory_chain: dict[str, EpisodicTrajectoryEdge] = field(default_factory=dict)
+    segment_tails: dict[str, EpisodicTrajectoryEdge] = field(default_factory=dict)
+    step_by_source: dict[tuple[str, str], EpisodicTrajectoryEdge] = field(default_factory=dict)
+    appearance_index: dict[str, AppearanceRecord] = field(default_factory=dict)
+    instance_links: dict[str, InstanceObservationLink] = field(default_factory=dict)
+
+    def overlay(self):
+        delta = {f.name: ChainMap({}, getattr(self, f.name)) for f in fields(self)}
+        delta["submap_revisions"] = LocalHistory({}, self.submap_revisions)
+        return type(self)(**delta)
+
+    def accept(self, staged):
+        for f in fields(self):
+            getattr(self, f.name).update(getattr(staged, f.name).maps[0])
+
+
 class CausalMemoryLedger:
     """支持子图版本化且保证零未来证据泄漏的权威因果记忆账本。"""
 
     def __init__(self) -> None:
         self._lock = RLock()
-        self._observations: dict[str, ImmutableObservation] = {}
-        self._submap_revisions: dict[str, list[SubmapPoseRevision]] = {}
-        self._trajectory_chain: dict[str, EpisodicTrajectoryEdge] = {}
-        self._segment_tails: dict[str, EpisodicTrajectoryEdge] = {}
-        self._step_by_source: dict[tuple[str, str], EpisodicTrajectoryEdge] = {}
+        self.memory_log = SpatioTemporalMemoryLog(lock=self._lock)
+        self._pending_events = None
+        self.frame_indices = FrameEvidenceIndices()
         self._priors: dict[str, ReasoningPrior] = {}
-        self._appearance_index: dict[str, AppearanceRecord] = {}
-        self._instance_links: dict[str, InstanceObservationLink] = {}
         self._deferred_discoveries: dict[str, DeferredScanDiscovery] = {}
         self._belief_events: dict[str, BeliefStateEvent] = {}
         self._belief_events_by_object: dict[str, list[BeliefStateEvent]] = {}
         self._belief_dedup_keys: dict[tuple[str, int, str], str] = {}
         self._belief_event_seq: int = 0
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> CausalMemoryLedger:
-        """深拷贝因果账本数据并为其分配独立可重入锁，支持沙箱原子演练。"""
+    @property
+    def _observations(self):
+        return self.frame_indices.observations
+
+    @property
+    def _submap_revisions(self):
+        return self.frame_indices.submap_revisions
+
+    @property
+    def _trajectory_chain(self):
+        return self.frame_indices.trajectory_chain
+
+    @property
+    def _segment_tails(self):
+        return self.frame_indices.segment_tails
+
+    @property
+    def _step_by_source(self):
+        return self.frame_indices.step_by_source
+
+    @property
+    def _appearance_index(self):
+        return self.frame_indices.appearance_index
+
+    @property
+    def _instance_links(self):
+        return self.frame_indices.instance_links
+
+    def __deepcopy__(self, memo):
+        """兼容旧调用方的独立副本请求，按账本序列化协议恢复全部证据。"""
+        clone = type(self).from_dict(self.to_dict())
+        memo[id(self)] = clone
+        return clone
+
+    def transaction(self):
+        """在同一提交边界内读取前序状态并提交派生证据。"""
+        return self._lock
+
+    @contextmanager
+    def frame_batch(self):
+        """暂存帧内的锚点位姿、观测、里程计、外观与实例，统一发布。"""
         with self._lock:
-            cls = self.__class__
-            clone = cls.__new__(cls)
-            memo[id(self)] = clone
-            clone._lock = RLock()
-            for key, val in self.__dict__.items():
-                if key == "_lock":
-                    continue
-                setattr(clone, key, copy.deepcopy(val, memo))
-            return clone
+            with self.memory_log.staging() as draft_log:
+                draft = copy.copy(self)
+                draft.memory_log = draft_log
+                draft.frame_indices = self.frame_indices.overlay()
+                yield draft
+            self.frame_indices.accept(draft.frame_indices)
+
+    tracking_batch = frame_batch
+
+    @_serialized
+    def pose_preview(self) -> CausalMemoryLedger:
+        """建立仅用于预演位姿发布的隔离账本，复用全部已有观测。"""
+        staged = copy.copy(self)
+        staged.memory_log = self.memory_log.fork(lock=self._lock)
+        staged.frame_indices = replace(self.frame_indices, submap_revisions=LocalHistory({}, self._submap_revisions))
+        return staged
+
+    def _observation_record(self, event: ObservationEvent) -> ImmutableObservation:
+        legacy = self._observations.get(event.observation_id)
+        if legacy is not None:
+            return legacy
+        refs = event.media_refs if isinstance(event.media_refs, Mapping) else {}
+        return ImmutableObservation(
+            observation_id=event.observation_id, timestamp_ns=event.ts_ns,
+            frame_id=refs.get("frame_id", event.observation_id), submap_id=event.submap_id,
+            rgb_ref=refs.get("rgb"), depth_16bit_png_ref=refs.get("depth"), lidar_ref=refs.get("lidar"),
+            depth_scale_m_per_unit=refs.get("depth_scale_m_per_unit", 0.001),
+            extrinsic_ver=event.calib_ref, feature_model_ver=refs.get("feature_model_ver", "unknown"),
+            lighting_anchor=refs.get("lighting_anchor", "default"), metadata=as_payload(refs.get("metadata", {})),
+            T_submap_obs=event.T_submap_obs, action_epoch=event.action_epoch,
+        )
+
+    def _lookup_observation(self, observation_id: str) -> ImmutableObservation | None:
+        event = self.memory_log.slice().observation(observation_id)
+        return self._observation_record(event) if event is not None else None
+
+    @_serialized
+    def observations(self) -> tuple[ImmutableObservation, ...]:
+        """返回观测记录的稳定枚举。"""
+        return tuple(replace(self._observation_record(e)) for e in self.memory_log.slice()
+                     if isinstance(e, ObservationEvent))
+
+    @property
+    def has_observations(self) -> bool:
+        return bool(self._observations) or any(isinstance(e, ObservationEvent) for e in self.memory_log.slice())
+
+    @_serialized
+    def instance_links(self, object_id: str | None = None) -> tuple[InstanceObservationLink, ...]:
+        """取得指定实体或全部实体的已提交关联边。"""
+        return tuple(link for link in self._instance_links.values()
+                     if object_id is None or link.instance_id == object_id)
+
+    @_serialized
+    def pose_revisions(self) -> tuple[SubmapPoseRevision, ...]:
+        """列出所有子图的发布历史。"""
+        return tuple(self._pose_record(e) for e in self.memory_log.slice() if isinstance(e, SubmapPoseEvent))
+
+    def _pose_record(self, event: SubmapPoseEvent) -> SubmapPoseRevision:
+        history = self._submap_revisions.get(event.submap_id, ())
+        source = next((r.source for r in reversed(history) if r.pose_revision == event.pose_revision), "memory_log")
+        return SubmapPoseRevision(event.submap_id, event.pose_revision, event.T_world_submap, event.published_ns, source)
+
+    @_serialized
+    def discoveries(self) -> tuple[DeferredScanDiscovery, ...]:
+        return tuple(self._deferred_discoveries.values())
+
+    @_serialized
+    def reasoning_priors(self) -> tuple[ReasoningPrior, ...]:
+        return tuple(self._priors.values())
+
+    @_serialized
+    def appearance(self, key: str) -> AppearanceRecord | None:
+        return self._appearance_index.get(key)
+
+    def _publish(self, *events):
+        if self._pending_events is None:
+            self.memory_log.append_batch(events)
+        else:
+            self._pending_events.extend(events)
 
     # -- 写入 / 摄入接口（对完全相同的重放具备幂等性） --
 
@@ -1025,14 +1165,22 @@ class CausalMemoryLedger:
             raise ValueError(
                 f"conflicting payload for immutable observation_id {obs.observation_id!r}"
             )
-        self._observations[obs.observation_id] = replace(obs)
+        sealed = replace(obs)
+        self._publish(ObservationEvent(
+            obs.observation_id, obs.timestamp_ns, obs.submap_id, obs.T_submap_obs, obs.extrinsic_ver,
+            {"rgb": obs.rgb_ref, "depth": obs.depth_16bit_png_ref, "lidar": obs.lidar_ref,
+             "frame_id": obs.frame_id, "depth_scale_m_per_unit": obs.depth_scale_m_per_unit,
+             "metadata": obs.metadata, "feature_model_ver": obs.feature_model_ver, "lighting_anchor": obs.lighting_anchor},
+            obs.action_epoch,
+        ))
+        self._observations[obs.observation_id] = sealed
         return True
 
     @_serialized
     def get_observation(self, observation_id: str) -> ImmutableObservation | None:
         """为绑定派生证据的下游消费者返回一份独立的源观测记录副本。"""
-        obs = self._observations.get(observation_id)
-        return replace(obs) if obs is not None else None
+        record = self._lookup_observation(observation_id)
+        return replace(record) if record is not None else None
 
     @_serialized
     def publish_submap_pose(
@@ -1052,37 +1200,48 @@ class CausalMemoryLedger:
             published_ns=published_ns,
             source=source,
         )
-        history = self._submap_revisions.setdefault(rev.submap_id, [])
-        for prior in history:
-            if prior.pose_revision == rev.pose_revision:
-                if prior.matches_payload(rev):
-                    return False
-                raise ValueError(
-                    f"conflicting pose at revision {rev.pose_revision} for submap {rev.submap_id!r}"
-                )
-        if history and rev.pose_revision < history[-1].pose_revision:
-            raise ValueError(
-                f"non-monotonic pose_revision {rev.pose_revision} < {history[-1].pose_revision} for {rev.submap_id!r}"
-            )
-        if history and rev.published_ns < history[-1].published_ns:
-            raise ValueError("pose publication time cannot precede the previous revision")
-        history.append(rev)
-        return True
+        return self._publish_poses((rev,))
+
+    @_serialized
+    def publish_pose_batch(
+        self, poses: Mapping[str, np.ndarray], pose_revision: int, *, published_ns: int
+    ) -> bool:
+        """将同一次回环的多个子图变换作为单个事件批次发布。"""
+        return self._publish_poses(tuple(
+            SubmapPoseRevision(sid, pose_revision, pose, published_ns, "pose_revision_update")
+            for sid, pose in poses.items()
+        ))
+
+    def _publish_poses(self, revisions: Sequence[SubmapPoseRevision]) -> bool:
+        fresh = []
+        for rev in revisions:
+            history = self._submap_revisions.get(rev.submap_id, ())
+            existing = next((old for old in history if old.pose_revision == rev.pose_revision), None)
+            if existing:
+                if not existing.matches_payload(rev):
+                    raise ValueError(f"conflicting pose at revision {rev.pose_revision} for {rev.submap_id}")
+            else:
+                fresh.append(rev)
+        self._publish(*(SubmapPoseEvent(r.submap_id, r.pose_revision, r.published_ns, r.T_world_submap)
+                        for r in fresh))
+        for rev in fresh:
+            self._submap_revisions.setdefault(rev.submap_id, []).append(rev)
+        return bool(fresh)
 
     @_serialized
     def append_trajectory_step(self, edge: EpisodicTrajectoryEdge) -> bool:
         """追加一条 SE(3) 不变的里程计过程边；重复写入时保持幂等。"""
-        if edge.from_observation_id not in self._observations:
+        source = self._lookup_observation(edge.from_observation_id)
+        if source is None:
             raise ValueError(f"unknown from_observation_id: {edge.from_observation_id!r}")
-        if edge.to_observation_id not in self._observations:
+        target = self._lookup_observation(edge.to_observation_id)
+        if target is None:
             raise ValueError(f"unknown to_observation_id: {edge.to_observation_id!r}")
         existing = self._trajectory_chain.get(edge.edge_id)
         if existing is not None:
             if existing.matches_payload(edge):
                 return False
             raise ValueError(f"conflicting payload for trajectory edge {edge.edge_id!r}")
-        source = self._observations[edge.from_observation_id]
-        target = self._observations[edge.to_observation_id]
         if (source.timestamp_ns > target.timestamp_ns or edge.timestamp_ns != target.timestamp_ns
                 or edge.dt_ns != target.timestamp_ns - source.timestamp_ns
                 or edge.submap_id != target.submap_id):
@@ -1104,6 +1263,8 @@ class CausalMemoryLedger:
         if tail and (tail.to_observation_id != edge.from_observation_id or edge.visit_order != tail.visit_order + 1):
             raise ValueError("trajectory edge must extend the segment tail in visit order")
         sealed = replace(edge)
+        self._publish(TopologyEdgeEvent(f"odometry:{edge.edge_id}", edge.from_observation_id, edge.to_observation_id,
+                                        "odometry", edge.timestamp_ns, 0, edge.to_dict(derived=False)))
         self._trajectory_chain[edge.edge_id] = sealed
         self._segment_tails[edge.segment_id] = sealed
         self._step_by_source[source_key] = sealed
@@ -1123,8 +1284,8 @@ class CausalMemoryLedger:
         segment_id: str = "default",
     ) -> tuple[EpisodicTrajectoryEdge, bool]:
         """根据两条观测的位姿计算 SE(3) 不变相对增量 ``delta_T`` 并追加边。"""
-        obs_from = self._observations.get(from_observation_id)
-        obs_to = self._observations.get(to_observation_id)
+        obs_from = self._lookup_observation(from_observation_id)
+        obs_to = self._lookup_observation(to_observation_id)
         if obs_from is None or obs_to is None:
             raise ValueError("both from_observation_id and to_observation_id must exist")
         resolved_edge_id = edge_id or f"edge:{from_observation_id}->{to_observation_id}"
@@ -1152,13 +1313,13 @@ class CausalMemoryLedger:
     @_serialized
     def record_reasoning_prior(self, prior: ReasoningPrior) -> bool:
         """记录一条锚定到既有观测的探索推理先验。"""
-        if prior.observation_id not in self._observations:
+        obs = self._lookup_observation(prior.observation_id)
+        if obs is None:
             raise ValueError(f"unknown observation_id for prior: {prior.observation_id!r}")
-        obs = self._observations[prior.observation_id]
         if prior.submap_id != obs.submap_id or prior.timestamp_ns < obs.timestamp_ns:
             raise ValueError("prior source submap and time must match its observation")
         existing = self._priors.get(prior.prior_id)
-        if prior.pose_revision is None and prior.map_revision == 0 and not prior._legacy_rounded:
+        if prior.needs_pose_binding:
             if existing is not None:
                 prior = replace(prior, pose_revision=existing.pose_revision)
             else:
@@ -1175,6 +1336,8 @@ class CausalMemoryLedger:
             if existing.matches_payload(prior):
                 return False
             raise ValueError(f"conflicting payload for prior {prior.prior_id!r}")
+        self._publish(TopologyEdgeEvent(f"prior:{prior.prior_id}", prior.observation_id, prior.submap_id, "prior",
+                                        prior.learned_ns, prior.pose_revision or 0, prior.to_dict()))
         self._priors[prior.prior_id] = prior
         return True
 
@@ -1194,7 +1357,7 @@ class CausalMemoryLedger:
 
         外观向量绝不包含世界坐标，且在 ``pose_revision`` 升级时永不修改。
         """
-        obs = self._observations.get(observation_id)
+        obs = self._lookup_observation(observation_id)
         if obs is None:
             raise ValueError(f"unknown observation_id for appearance: {observation_id!r}")
         if obs.frame_id != frame_id:
@@ -1224,9 +1387,12 @@ class CausalMemoryLedger:
         return key, True
 
     @_serialized
-    def attach_instance_observation(self, link: InstanceObservationLink) -> bool:
+    def attach_instance_observation(
+        self, link: InstanceObservationLink, *, kinematics_hint: Mapping[str, Any] | None = None,
+        transitions: Sequence[StateTransitionEvent] = (),
+    ) -> bool:
         """将异步/延迟到达的检测结果严格绑定到其源 ``observation_id`` 与 ``frame_id``。"""
-        obs = self._observations.get(link.observation_id)
+        obs = self._lookup_observation(link.observation_id)
         if obs is None:
             raise ValueError(f"unknown observation_id for instance link: {link.observation_id!r}")
         if obs.frame_id != link.frame_id:
@@ -1259,13 +1425,28 @@ class CausalMemoryLedger:
             if existing.matches_payload(link):
                 return False
             raise ValueError(f"conflicting instance link for {link.link_id!r}")
+        hint = {"instance_version": link.instance_version, "existence_status": link.existence_status,
+                **(kinematics_hint or {})}
+        entity = EntityObservationEvent(
+            link.link_id, link.instance_id, link.observation_id, link.timestamp_ns, link.learned_ns,
+            link.local_center_xyz, link.local_extent_xyz, link.label, link.confidence, link.appearance_key, hint,
+        )
+        kind = {"identity_swapped": "identity_swap", "observed_empty_at_old_pose": "ray_clear"}.get(
+            link.existence_status, "existence"
+        )
+        state = StateTransitionEvent(
+            f"state:{link.link_id}", link.instance_id, link.learned_ns, kind, link.existence_status,
+            {"in_fov": link.in_fov, "occluded": link.occluded, "within_range": link.within_range,
+             "pose_revision": hint.get("pose_revision", 0)}, "",
+        )
+        self._publish(entity, state, *transitions)
         self._instance_links[link.link_id] = link
         return True
 
     @_serialized
     def record_deferred_discovery(self, rec: DeferredScanDiscovery) -> bool:
         """将延迟局部视觉扫描发现记录写入不可变因果账本（绑定源帧、查询、框、分数与发现时刻）。"""
-        obs = self._observations.get(rec.observation_id)
+        obs = self._lookup_observation(rec.observation_id)
         if obs is None:
             raise ValueError(f"unknown observation_id for deferred discovery: {rec.observation_id!r}")
         if obs.frame_id != rec.frame_id:
@@ -1325,23 +1506,16 @@ class CausalMemoryLedger:
             if dedup_key in self._belief_dedup_keys:
                 return False
 
-        self._belief_event_seq += 1
         ev = BeliefStateEvent(
             event_id=ev_id,
             object_id=oid,
             status=norm_status,
             event_ns=ts_ns,
-            seq=self._belief_event_seq,
+            seq=self._belief_event_seq + 1,
             source_revision=src_rev,
             note=clean_note,
         )
-        self._belief_events[ev_id] = ev
-        bucket = self._belief_events_by_object.setdefault(oid, [])
-        bucket.append(ev)
-        # 始终按原始事件时间戳与序号排序，允许晚到的历史事件归入正确因果位置且不覆写后续状态
-        bucket.sort(key=lambda item: (item.event_ns, item.seq, item.event_id))
-        if src_rev is not None:
-            self._belief_dedup_keys[(oid, src_rev, norm_status)] = ev_id
+        self.restore_belief_event(ev)
         return True
 
     @_serialized
@@ -1439,7 +1613,7 @@ class CausalMemoryLedger:
                     continue
                 if link.link_id in self._instance_links:
                     continue
-                obs_rec = self._observations.get(link.observation_id)
+                obs_rec = self._lookup_observation(link.observation_id)
                 if obs_rec is None or int(obs_rec.timestamp_ns) > existing_ev.event_ns:
                     continue
                 hist_links = [
@@ -1499,7 +1673,7 @@ class CausalMemoryLedger:
             eff_links.append(link)
 
         # 2) 保存边表、信念事件表、对象桶、去重索引与序号的事务前快照，确保写边与写事件统一原子回滚
-        existing_link_ids_before = set(self._instance_links.keys())
+        new_link_ids = [link.link_id for link in eff_links if link.link_id not in self._instance_links]
         prev_belief_seq = self._belief_event_seq
         prev_event_present = ev_id in self._belief_events
         prev_bucket = list(self._belief_events_by_object.get(oid, ()))
@@ -1509,6 +1683,7 @@ class CausalMemoryLedger:
 
         any_link_added = False
         recorded_event = False
+        self._pending_events = []
         try:
             for link in eff_links:
                 if self.attach_instance_observation(link):
@@ -1522,11 +1697,11 @@ class CausalMemoryLedger:
                     source_revision=src_rev,
                     note=clean_note,
                 )
+            self.memory_log.append_batch(self._pending_events)
         except Exception:
             # 边写入或事件写入任一步抛错时，统一回滚本次新增的全部边与全部事件索引状态（零孤立边/零孤立事件）
-            for lid in list(self._instance_links.keys()):
-                if lid not in existing_link_ids_before:
-                    self._instance_links.pop(lid, None)
+            for lid in new_link_ids:
+                self._instance_links.pop(lid, None)
             if not prev_event_present:
                 self._belief_events.pop(ev_id, None)
             if prev_bucket:
@@ -1540,14 +1715,18 @@ class CausalMemoryLedger:
                     self._belief_dedup_keys.pop(dedup_key, None)
             self._belief_event_seq = prev_belief_seq
             raise
+        finally:
+            self._pending_events = None
 
         return bool(recorded_event or any_link_added)
 
     @_serialized
-    def _restore_belief_event(self, ev: BeliefStateEvent) -> None:
+    def restore_belief_event(self, ev: BeliefStateEvent) -> None:
         """反序列化恢复单条信念事件并保留原始序号，确保往返序列化完全等价。"""
         if ev.event_id in self._belief_events:
             return
+        self._publish(StateTransitionEvent(f"belief:{ev.event_id}", ev.object_id, ev.event_ns, "belief", ev.status,
+                                           {"source_revision": ev.source_revision, "seq": ev.seq}, ev.note))
         self._belief_events[ev.event_id] = ev
         bucket = self._belief_events_by_object.setdefault(ev.object_id, [])
         bucket.append(ev)
@@ -1562,20 +1741,9 @@ class CausalMemoryLedger:
         """按因果时间上限回放对象信念状态（按 (event_ns, seq) 严格排序，零未来状态泄漏）。"""
         oid = _require_nonempty_str(object_id, "object_id")
         cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
-        candidates: list[tuple[int, int, int, str]] = []
-        for ev in self._belief_events_by_object.get(oid, ()):
-            if cutoff is None or ev.event_ns <= cutoff:
-                candidates.append((ev.event_ns, 1, ev.seq, ev.status))
-        for lnk in self._instance_links.values():
-            if lnk.instance_id != oid:
-                continue
-            if lnk.existence_status == "identity_swapped" and (
-                cutoff is None or lnk.learned_ns <= cutoff
-            ):
-                candidates.append((lnk.learned_ns, 0, 0, "refuted"))
-        if not candidates:
-            return None
-        return max(candidates, key=lambda item: (item[0], item[1], item[2]))[3]
+        view = StopVerificationView()
+        view.apply(self.memory_log.slice(cutoff, None).entity_history(oid))
+        return view.status(oid)
 
     @_serialized
     def belief_events_for_object(
@@ -1613,19 +1781,8 @@ class CausalMemoryLedger:
         as_of_ns: int | None = None,
     ) -> SubmapPoseRevision | None:
         """在单一修订号与时间上限约束下解析一致的子图位姿。"""
-        history = self._submap_revisions.get(submap_id)
-        if not history:
-            return None
-        candidates = history
-        if as_of_ns is not None:
-            cutoff = _require_nonneg_int(as_of_ns, "as_of_ns")
-            candidates = [r for r in candidates if r.published_ns <= cutoff]
-        if pose_revision is not None:
-            cap = _require_nonneg_int(pose_revision, "pose_revision")
-            candidates = [r for r in candidates if r.pose_revision <= cap]
-        if not candidates:
-            return None
-        return replace(candidates[-1])
+        event = self.memory_log.slice(as_of_ns, pose_revision).pose(submap_id)
+        return self._pose_record(event) if event is not None else None
 
     @_serialized
     def resolve_observation_world_pose(
@@ -1636,17 +1793,14 @@ class CausalMemoryLedger:
         as_of_ns: int | None = None,
     ) -> tuple[np.ndarray | None, int | None]:
         """在单一修订号下计算 ``T_world_obs = T_world_submap(rev) @ T_submap_obs``。"""
-        obs = self._observations.get(observation_id)
+        prefix = self.memory_log.slice(as_of_ns, pose_revision)
+        obs = prefix.observation(observation_id)
         if obs is None:
-            raise ValueError(f"unknown observation_id: {observation_id!r}")
-        if as_of_ns is not None and obs.timestamp_ns > int(as_of_ns):
-            raise ValueError(f"observation {observation_id!r} is in the future relative to as_of_ns={as_of_ns}")
-        sub_rev = self.resolve_submap_pose(
-            obs.submap_id, pose_revision=pose_revision, as_of_ns=as_of_ns
-        )
+            raise ValueError(f"unknown or future observation_id: {observation_id!r} at {as_of_ns}")
+        sub_rev = prefix.pose(obs.submap_id)
         if sub_rev is None:
             return None, None
-        return (sub_rev.T_world_submap @ obs.T_submap_obs), sub_rev.pose_revision
+        return prefix.world_pose(observation_id), sub_rev.pose_revision
 
     def get_appearance_vector(
         self, appearance_key: str, *, as_of_ns: int | None = None, feature_model_ver: str | None = None
@@ -1675,15 +1829,16 @@ class CausalMemoryLedger:
         if action_epoch is not None:
             _require_nonneg_int(action_epoch, "action_epoch")
 
+        prefix = self.memory_log.slice(cutoff, pose_revision)
         obs_list = [
-            obs
-            for obs in self._observations.values()
-            if (cutoff is None or obs.timestamp_ns <= cutoff)
-            and (submap_id is None or obs.submap_id == submap_id)
-            and (action_epoch is None or obs.action_epoch == action_epoch)
+            self._observation_record(event)
+            for event in prefix if isinstance(event, ObservationEvent)
+            and (submap_id is None or event.submap_id == submap_id)
+            and (action_epoch is None or event.action_epoch == action_epoch)
         ]
         obs_list.sort(key=lambda o: (o.timestamp_ns, o.observation_id))
-        visible_obs_ids = {o.observation_id for o in obs_list}
+        obs_by_id = {obs.observation_id: obs for obs in obs_list}
+        visible_obs_ids = obs_by_id.keys()
 
         edges = [
             e
@@ -1695,8 +1850,10 @@ class CausalMemoryLedger:
         edges.sort(key=lambda e: (e.visit_order, e.timestamp_ns, e.edge_id))
 
         selected_poses = {
-            sm_id: self.resolve_submap_pose(sm_id, pose_revision=pose_revision, as_of_ns=cutoff)
-            for sm_id in self._submap_revisions if submap_id is None or sm_id == submap_id
+            sid: self._pose_record(pose) for sid in {
+                e.submap_id for e in prefix if isinstance(e, SubmapPoseEvent)
+                and (submap_id is None or submap_id == e.submap_id)
+            } if (pose := prefix.pose(sid)) is not None
         }
         priors = [
             p
@@ -1717,13 +1874,24 @@ class CausalMemoryLedger:
             and (cutoff is None or rec.produced_ns <= cutoff)
         }
 
-        links = [
-            lk
-            for lk in self._instance_links.values()
-            if lk.observation_id in visible_obs_ids
-            and (cutoff is None or (lk.timestamp_ns <= cutoff and lk.learned_ns <= cutoff))
-            and (action_epoch is None or lk.action_epoch == action_epoch)
-        ]
+        links = []
+        for event in prefix:
+            if not isinstance(event, EntityObservationEvent) or event.observation_id not in visible_obs_ids:
+                continue
+            link = self._instance_links.get(event.event_id)
+            if link is None:
+                hint = event.kinematics_hint or {}
+                if hint.get("tracking_only"):
+                    continue
+                obs = obs_by_id[event.observation_id]
+                link = InstanceObservationLink(
+                    event.event_id, event.entity_id, event.observation_id, obs.frame_id, event.ts_ns,
+                    event.learned_ns, event.local_center_xyz, event.local_extent_xyz, event.label, event.score,
+                    obs.feature_model_ver, event.appearance_ref, obs.action_epoch,
+                    hint.get("existence_status", "observed"), hint.get("instance_version", 1),
+                )
+            if action_epoch is None or link.action_epoch == action_epoch:
+                links.append(link)
         links.sort(key=lambda lk: (lk.timestamp_ns, lk.learned_ns, lk.instance_version, lk.link_id))
 
         # 将实例关联边按位姿同步聚合为实例级摘要
@@ -1756,11 +1924,11 @@ class CausalMemoryLedger:
             for idx, lk in enumerate(current):
                 if lk.existence_status != "observed" or latest_link.existence_status in closed:
                     continue
-                obs = self._observations[lk.observation_id]
+                obs = obs_by_id[lk.observation_id]
                 revision = selected_poses.get(obs.submap_id)
                 if revision is None:
                     continue
-                T_wo = revision.T_world_submap @ obs.T_submap_obs
+                T_wo = prefix.world_pose(obs.observation_id)
                 center = T_wo[:3, :3] @ np.asarray(lk.local_center_xyz) + T_wo[:3, 3]
                 # 不相交的包围球证明这些观测不可能对应同一静止物体，
                 # 即使跟踪器复用了相同的 instance_version。
@@ -1823,10 +1991,54 @@ class CausalMemoryLedger:
 
     # -- 序列化 --
 
+    def _extension_payload(self) -> dict[str, Any]:
+        """仅序列化兼容格式尚未承载的运动学、反证与建筑拓扑。"""
+        hints = {}
+        order = []
+        extra = {}
+        for event in self.memory_log.slice():
+            order.append(list(event_key(event)))
+            if isinstance(event, ObservationEvent):
+                if event.observation_id in self._observations:
+                    continue
+                key = "observations"
+            elif isinstance(event, SubmapPoseEvent):
+                if any(r.pose_revision == event.pose_revision for r in self._submap_revisions.get(event.submap_id, ())):
+                    continue
+                key = "poses"
+            elif isinstance(event, EntityObservationEvent) and event.event_id not in self._instance_links:
+                key = "entities"
+            elif isinstance(event, EntityObservationEvent):
+                values = {k: as_payload(v) for k, v in (event.kinematics_hint or {}).items()
+                         if k not in {"instance_version", "existence_status"}}
+                if values:
+                    hints[event.event_id] = values
+                continue
+            elif isinstance(event, StateTransitionEvent):
+                if event.event_id.startswith("belief:") and event.event_id[7:] in self._belief_events:
+                    continue
+                if event.event_id.startswith("state:") and event.event_id[6:] in self._instance_links:
+                    continue
+                key = "states"
+            elif isinstance(event, TopologyEdgeEvent):
+                if ((event.kind == "odometry" and event.event_id.startswith("odometry:")
+                     and event.event_id.removeprefix("odometry:") in self._trajectory_chain)
+                        or (event.kind == "prior" and event.event_id.startswith("prior:")
+                            and event.event_id[6:] in self._priors)):
+                    continue
+                key = "topology"
+            extra.setdefault(key, []).append({f.name: as_payload(getattr(event, f.name)) for f in fields(event)})
+        if hints:
+            extra["hints"] = hints
+        if order:
+            extra["order"] = order
+        return {"memory_events": extra} if extra else {}
+
     @_serialized
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": CAUSAL_LEDGER_SCHEMA,
+            **self._extension_payload(),
             "observations": [
                 self._observations[k].to_dict()
                 for k in sorted(
@@ -1884,16 +2096,19 @@ class CausalMemoryLedger:
         if data.get("schema") not in (CAUSAL_LEDGER_SCHEMA, _LEGACY_LEDGER_SCHEMA):
             raise ValueError(f"unsupported causal ledger schema: {data.get('schema')!r}")
         ledger = cls()
+        extra = data.get("memory_events", {})
+        ledger.memory_log.append_batch(ObservationEvent(**row) for row in extra.get("observations", ()))
         for row in data.get("observations", []):
             ledger.record_observation(ImmutableObservation.from_dict(row))
-        for sm_id, revs in (data.get("submap_revisions") or {}).items():
-            for row in revs:
-                rev = SubmapPoseRevision.from_dict(row)
+        poses = [(SubmapPoseRevision.from_dict(row), False) for history in (data.get("submap_revisions") or {}).values()
+                 for row in history]
+        poses.extend((SubmapPoseEvent(**row), True) for row in extra.get("poses", ()))
+        for rev, native in sorted(poses, key=lambda item: (item[0].submap_id, item[0].pose_revision)):
+            if native:
+                ledger.memory_log.append_batch((rev,))
+            else:
                 ledger.publish_submap_pose(
-                    sm_id,
-                    rev.pose_revision,
-                    rev.T_world_submap,
-                    published_ns=rev.published_ns,
+                    rev.submap_id, rev.pose_revision, rev.T_world_submap, published_ns=rev.published_ns,
                     source=rev.source,
                 )
         for row in data.get("trajectory_chain", []):
@@ -1916,14 +2131,21 @@ class CausalMemoryLedger:
             if data.get("schema") == _LEGACY_LEDGER_SCHEMA and link.appearance_key:
                 # 旧版写入器曾接受早于其所依赖输入存在时刻的关联边。
                 # 可辩护的最早可用时间应取两者中的较晚者。
-                appearance = ledger._appearance_index.get(link.appearance_key)
+                appearance = ledger.appearance(link.appearance_key)
                 if appearance is not None and link.learned_ns < appearance.produced_ns:
                     link = replace(link, learned_ns=appearance.produced_ns)
-            ledger.attach_instance_observation(link)
+            ledger.attach_instance_observation(link, kinematics_hint=extra.get("hints", {}).get(link.link_id))
         for row in data.get("deferred_discoveries", []):
             ledger.record_deferred_discovery(DeferredScanDiscovery.from_dict(row))
         for row in data.get("belief_events", []):
-            ledger._restore_belief_event(BeliefStateEvent.from_dict(row))
+            ledger.restore_belief_event(BeliefStateEvent.from_dict(row))
+        ledger.memory_log.append_batch([
+            *(EntityObservationEvent(**row) for row in extra.get("entities", ())),
+            *(StateTransitionEvent(**row) for row in extra.get("states", ())),
+            *(TopologyEdgeEvent(**row) for row in extra.get("topology", ())),
+        ])
+        if "order" in extra:
+            ledger.memory_log = ledger.memory_log.replay_order(extra["order"])
         return ledger
 
     def save(self, path: str | Path) -> Path:

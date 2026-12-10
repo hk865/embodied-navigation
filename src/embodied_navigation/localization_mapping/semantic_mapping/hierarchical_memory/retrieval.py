@@ -1241,6 +1241,8 @@ class _HierarchicalRetrievalMixin:
             return float(self.graph.rooms[obj.room_id].centroid_xyz[2])
         return float(obj.world_center_xyz[2])
 
+    support_z_for_object = _support_z_for_object
+
     def _floor_for_robot(self, robot_xyz: Sequence[float]) -> str | None:
         pos = np.asarray(_finite_xyz(robot_xyz, "robot_xyz"), dtype=np.float64)
         if self.graph.rooms:

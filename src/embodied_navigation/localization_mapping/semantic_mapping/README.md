@@ -22,6 +22,7 @@
 
 ```text
 src/embodied_navigation/localization_mapping/semantic_mapping/
+├── memory_ir/           # 不可变事件日志、因果切片与按需物化视图
 ├── README.md            # 本文件
 ├── __init__.py          # 唯一门面：重导出核心、因果底账、混合存储、场景图与评测接口
 ├── core.py              # 点层、对象关联、修订/重投影、SE(3) 校验、快照与原子保存

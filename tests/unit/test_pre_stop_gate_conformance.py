@@ -265,7 +265,7 @@ class PreStopGateConformanceTests(StopGateTestBase):
         from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
         from embodied_navigation.agent.adapters.habitat_runner.runner import HabitatAgentRunner
         from embodied_navigation.agent.runtime import AssistantTurn, TurnUsage
-        from embodied_navigation.planning.exploration.habitat_memory_runner import HabitatObjectGT
+        from embodied_navigation.planning.exploration.habitat import HabitatObjectGT
         from prompt_stop_test_fixtures import DummySimForSubtaskSwitch
 
         sim = DummySimForSubtaskSwitch()

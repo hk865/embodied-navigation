@@ -14,6 +14,10 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 本地 `refactor/orthogonal-core-and-perf`（2026-12-11）的 Habitat 停门入口沿用 `ObjectNavFinishVerifier`。它通过 [停门管道](src/embodied_navigation/agent/tools/stop_pipeline/) 解析实例、冻结观测并选择策略。启用软确认的风险声明以同一实例和非空令牌兑现，回执分别保留签发与确认时的实测前景距离。同一子任务最多允许 `max_soft_confirm_attempts` 次需重试的声明（默认 5 次），耗尽时退出子任务。顺序基准关闭传感器门后跳过软确认；独立任务的严格成功核验保留既有距离约束。四维净空和因果实例核验可经采集器接入。[停门合规测试](tests/unit/test_pre_stop_gate_conformance.py) 覆盖回调、重试预算和无门实验配置。
 
+Habitat 因果账本和四维跟踪共用[时空记忆日志](src/embodied_navigation/localization_mapping/semantic_mapping/memory_ir/)。`append_batch` 原子发布一批事实。`slice(as_of_ns, pose_revision)` 固定提交边界和两项查询上限，随后补录的旧帧只出现在新切片中。子图位姿更新后，读者用新的子图变换投影原有局部测量。检索、停门、拓扑、占用、轨迹和离线重建可以从同一切片读取。[内存契约测试](tests/unit/test_memory_ir_conformance.py) 覆盖并发失败、历史回放与重投影代价。
+
+本分支的 Habitat 评测统一使用 [多轮 Agent 入口](scripts/run_habitat_agent_eval.py)。占据栅格、深度几何和评分接口集中于 [Habitat 工具包](src/embodied_navigation/planning/exploration/habitat/)。DynaNav 静态任务 CLI 继续提供单轮规划、独立视觉观察和哨兵控制，二者通过 [运行时决策传输](src/embodied_navigation/agent/runtime/llm_transport.py) 共用截止时间和流式决策读取。旧的 30 题离线套件可由 `d806538` 复现。
+
 截至 `2026-12-10`，`main @ 03189e4` 已正式集成 Phase 1–5 全部 7 大主线模块与全套教程/架构/ADR 文档；其后在 `feat/soft-confirmation-stop-gate` 上完成了共享场景高并发、工具契约与传输加固、多观测软确认停门以及超大文件模块化拆分。必须严格区分**“源码与抽样实测已闭环”**与**“尚待独立复审 / 未见扩样 / Isaac 物理闭环”**：
 
 | 模块域 | 已验证能力与实测基线 | 尚待闭环 / 后续门槛 |

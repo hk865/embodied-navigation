@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Callable
 
 import numpy as np
@@ -347,6 +348,38 @@ class SpatioTemporalMemoryGraph:
     def is_edge_valid_at(self, edge: GraphEdge, **prefix) -> bool:
         return self.edge_evidence(edge, **prefix)[0]
 
+    def node_lookup(self):
+        """为一次检索提供不可增删的节点映射。"""
+        return MappingProxyType(self._nodes)
+
+    def has_edge(self, edge_id: str) -> bool:
+        return edge_id in self._edges
+
+    def has_edge_history(self, edge_id: str) -> bool:
+        return edge_id in self._edge_history or edge_id in self._revocations
+
+    def revoke_edge_revision(self, edge_id: str, ts_ns: int, revision: int) -> None:
+        """在指定前缀撤销边，同时保留早期可见性。"""
+        if edge_id in self._edge_history:
+            self._edge_history[edge_id][(ts_ns, revision)] = None
+            self._refresh_latest_edge(edge_id)
+
+    def prepare_pose_update(self, poses, published_ns):
+        return prepare_submap_poses(poses, self._submap_pose_history, published_ns)
+
+    def pose_publication_ns(self, submap_id: str, revision: int) -> int | None:
+        record = self._submap_pose_history.get(submap_id, {}).get(revision)
+        return record[0] if record is not None else None
+
+    def get_node(self, node_id: str) -> GraphNode | None:
+        """按节点标识解析当前图节点。"""
+        return self._nodes.get(node_id)
+
+    def mark_outgoing_edges_stale(self, node_id: str, *, stale_since_ns: int) -> None:
+        """按一次自由射线证据撤销该节点的邻接关系。"""
+        for edge_id in self._adj.get(node_id, ()):
+            self.mark_edge_stale(edge_id, stale_since_ns=stale_since_ns)
+
     def upsert_node(self, node: GraphNode) -> None:
         existing = self._nodes.get(node.node_id)
         if existing is None:
@@ -491,7 +524,7 @@ class SpatioTemporalMemoryGraph:
         保证 ``appearance_cross_view`` 与 ``odometry_temporal`` 边的重算次数
         均为 0，同时完整保留历史位姿修订版本与各子图自身的 ``published_ns``。
         """
-        prepared = prepare_submap_poses(submap_poses, self._submap_pose_history, published_ns)
+        prepared = self.prepare_pose_update(submap_poses, published_ns)
         for sid, (revision, transform, stamp) in prepared.items():
             self._submap_pose_history.setdefault(sid, {})[revision] = (stamp, transform)
 

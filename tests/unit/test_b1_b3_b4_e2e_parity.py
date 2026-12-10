@@ -1007,7 +1007,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     )
 
             real_dir = root / "real_runner_bench"
-            from embodied_navigation.planning.exploration.habitat_memory_runner import HabitatSubtaskSpec
+            from embodied_navigation.planning.exploration.habitat import HabitatSubtaskSpec
 
             class _RunnerHost:
                 gt_precomputed = True
