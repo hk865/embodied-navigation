@@ -10,7 +10,9 @@ from unittest.mock import Mock
 import numpy as np
 from PIL import Image
 
-from embodied_navigation.agent.runtime import ToolCall
+from embodied_navigation.agent.runtime import (
+    EmbodiedAgentRuntime, PrefixStableContextManager, ToolCall, default_after_tool_hook,
+)
 from embodied_navigation.agent.tools import verifiers
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     HierarchicalMemoryStore,
@@ -107,6 +109,53 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         self.assertFalse(result.metadata["force_replan_or_abort"])
         self.assertFalse(result.metadata["reject_exhausted"])
         self.assertFalse(result.metadata["budget_exhausted"])
+
+    def test_rich_challenge_reaches_tool_context_with_token_and_both_snapshots(self) -> None:
+        """五个检测框共享竞争类别时，验收真实运行时交付的图像、双快照与令牌。"""
+        gate, daemon, oid, _ = self._make_gate(target="refrigerator", modality="object")
+        det = daemon.current_detections[0]
+        for index, score in enumerate((0.88, 0.84, 0.8, 0.76), start=2):
+            candidate = dict(vars(det), det_id=f"V{index}", label="kitchen cabinet", object_id=None,
+                             score=score, candidate_scores={"kitchen cabinet": score},
+                             local_xyz=(2.0 + index, 0.0, 0.0))
+            daemon.current_detections.append(SimpleNamespace(**candidate))
+        runtime = EmbodiedAgentRuntime(
+            chat_client=Mock(), before_finish_hook=gate,
+            context=PrefixStableContextManager(system_prompt="SYS", initial_task_prompt="GOAL",
+                                              allowed_image_roots=[self.root]),
+            after_tool_hook=default_after_tool_hook(max_payload_chars=6000),
+        )
+        call = self._call(oid)
+        _, issued = runtime._run_tool(call)
+        daemon.pose_revision = 1
+        result, _ = runtime._run_tool(call)
+        payload = result.payload
+        self.assertNotIn("truncated", payload)
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        self.assertLess(len(encoded), 4500)
+        self.assertEqual(payload["reason"], "soft_confirmation_required")
+        self.assertEqual(payload["confirmation_token"], issued.metadata["confirmation_token"])
+        self.assertLess(encoded.index('"confirmation_token"'), encoded.index('"observation_bundle"'))
+        self.assertEqual(list(payload)[:21], [
+            "allowed", "reason", "confirmation_token", "needs_confirmation", "soft_confirm_exhausted",
+            "soft_confirm_attempts", "max_soft_confirm_attempts", "next_action", "guidance", "hint",
+            "reason_code", "gate_state", "stop_decision", "claim_key", "distances", "warnings",
+            "warning_codes", "reject_exhausted", "force_replan_or_abort", "budget_exhausted", "attempt_index",
+        ])
+        self.assertEqual(payload["issued_evidence"], issued.metadata["current_evidence"])
+        self.assertEqual(payload["current_evidence"]["pose_revision"], 1)
+        self.assertEqual(payload["requested_references"], {"object_id": oid})
+        self.assertEqual(payload["resolved_object_id"], oid)
+        self.assertEqual(payload["resolved_object_xyz"], [0.5, 0.0, 0.0])
+        self.assertEqual(payload["distances"]["base_to_surface_m"], 0.5)
+        competitors = payload["observation_bundle"]["detection_evidence"]["competitors"]
+        self.assertEqual(competitors, [["kitchen cabinet", 0.88]])
+        self.assertEqual(payload["warning_codes"], ["confusable_or_competing_class"])
+        self.assertEqual(payload["warnings"][0]["competing_score"], 0.88)
+        self.assertEqual(len(result.images), 3)
+        confirm = self._call(oid, confirm=True, confirmation_token=payload["confirmation_token"])
+        accepted, _ = runtime._run_tool(confirm)
+        self.assertTrue(accepted.payload["allowed"])
 
     def test_image_and_description_require_evidence_then_confirmed_stop(self) -> None:
         """图像/描述模态首次返回证据包，二次确认才正式 STOP 且不耗拒停预算。"""

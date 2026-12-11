@@ -269,6 +269,35 @@ class TestMultiLabelVisionAndWorldUpgrades(unittest.TestCase):
 
 
 class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
+    def test_truncated_finish_payload_preserves_scalar_gate_fields(self) -> None:
+        """超长证据排在令牌之前时，截断结果仍直接提供可兑现的控制字段。"""
+        call = ToolCall("stop", "finish_task", {})
+        hook = default_after_tool_hook(max_payload_chars=512)
+        controls = {
+            "allowed": False, "reason": "soft_confirmation_required",
+            "reason_code": "soft_confirmation_required", "confirmation_token": "issued-token",
+            "needs_confirmation": True, "soft_confirm_exhausted": False,
+            "soft_confirm_attempts": 1, "max_soft_confirm_attempts": 5,
+            "next_action": "REVIEW_EVIDENCE_THEN_CONFIRM", "claim_key": "obj_0004",
+            "resolved_object_id": None,
+        }
+        source = {"observation_bundle": {"description": "图像证据" * 400}, **controls}
+        payload = hook(call, ToolResult(call.call_id, call.name, source)).payload
+        self.assertTrue(payload["truncated"])
+        encoded = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(payload["original_chars"], len(encoded))
+        self.assertEqual(payload["keys"], list(source)[:10])
+        self.assertTrue(encoded.startswith(payload["preview"]))
+        self.assertNotIn(controls["confirmation_token"], payload["preview"])
+        self.assertEqual({key: payload[key] for key in controls}, controls)
+
+        for value in (["obj_0004"], {"id": "obj_0004"}, "读取失败 " + str(Path.cwd() / ("a" * 200))):
+            with self.subTest(value=value):
+                source["claim_key"] = value
+                bounded = hook(call, ToolResult(call.call_id, call.name, source)).payload
+                self.assertNotIn("claim_key", bounded)
+                self.assertEqual(bounded["confirmation_token"], controls["confirmation_token"])
+
     def test_runtime_end_to_end_refute_batch_skip_and_report_verifier(self) -> None:
         class _ScriptedChatClient:
             def __init__(self, turns: list[AssistantTurn]) -> None:

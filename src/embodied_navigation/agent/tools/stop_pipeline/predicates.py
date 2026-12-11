@@ -4,6 +4,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     confusable_sets_for_target, is_confusable_label, label_morphology_match,
 )
 
+from .collectors import strongest_per_label
 from .types import Finding, Severity
 
 HARD_REFERENCE_ERRORS = frozenset({
@@ -63,7 +64,7 @@ def detection_findings(claim, bundle):
         yield risk("not_detected_in_current_frame", "当前帧没有通过实例绑定与质量门的目标检测。")
     elif score is None or score < data["min_required"]:
         yield risk("low_confidence_detection", "缺少达到门槛的目标分数。", score=score, min_required=data["min_required"])
-    for label, competitor in data["competitors"]:
+    for label, competitor in strongest_per_label(data["competitors"]).items():
         yield risk("confusable_or_competing_class", f"当前检测存在竞争标签 {label!r}。",
                    target_score=score, competing_label=label, competing_score=competitor)
 

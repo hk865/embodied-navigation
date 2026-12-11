@@ -7,7 +7,9 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from .stop_pipeline.collectors import Frame, collect_frame
+from .stop_pipeline.collectors import (
+    Frame, collect_frame, leading_scores, representative_detections, strongest_per_label,
+)
 from .stop_pipeline.predicates import RISK_PREDICATES, evaluate_predicates, reference_findings
 from .stop_pipeline.resolver import IdentityResolver
 from .stop_pipeline.types import Evidence, EvidenceBundle, Finding, Severity, as_payload
@@ -30,9 +32,6 @@ class SoftConfirmationMixin:
         self.total_finish_attempts += 1
         exhausted = self.soft_confirm_budget.consume()
         meta = {
-            "finding": Finding(reason, Severity.HARD_PROTOCOL, {"message": hint}).receipt(),
-            **(receipt or {}),
-            "hint": hint,
             "stop_decision": "reject",
             "gate_state": "protocol_reject",
             "reason_code": reason,
@@ -44,6 +43,9 @@ class SoftConfirmationMixin:
             "force_replan_or_abort": exhausted,
             "budget_exhausted": exhausted,
             "next_action": "REPLAN_OR_ABORT" if exhausted else "REACQUIRE_TARGET",
+            "hint": hint,
+            "finding": Finding(reason, Severity.HARD_PROTOCOL, {"message": hint}).receipt(),
+            **(receipt or {}),
         }
         res = FinishCheckResult(allowed=False, reason=reason, metadata=meta)
         self._record_attempt_accounting(res)
@@ -119,8 +121,10 @@ class SoftConfirmationMixin:
             "force_replan_or_abort": False,
             "budget_exhausted": False,
             "next_action": "NONE",
+            "soft_confirm_exhausted": False,
+            **snapshots,
+            "observation_bundle": bundle,
         }
-        meta.update(snapshots, observation_bundle=bundle, soft_confirm_exhausted=False)
         res = FinishCheckResult(
             allowed=True, reason="subtask_stop" if self.stop_advances_subtask else "soft_confirmed_stop", metadata=meta
         )
@@ -230,19 +234,31 @@ class SoftConfirmationMixin:
                 return self._soft_reject_protocol(call, finding.code, finding.metrics.get("message", finding.code), receipt)
 
         warnings = [finding.receipt() for finding in findings]
+        competing = [w for w in warnings if w["code"] == "confusable_or_competing_class"]
         visual = bundle.get("visual_evidence")
+        detection = bundle.get("detection_evidence")
+        distances = as_payload(bundle.get("geometry_evidence")["distances"])
         memory = bundle.get("memory_evidence")
         delivery = bundle.with_details({
             "visual_evidence": {"target_crop_path": self._soft_target_crop(frame.crop_det, visual["front_rgb_path"])},
-            "detection_evidence": {"confusable_warnings": [
-                w for w in warnings if w["code"] == "confusable_or_competing_class"
-            ]},
-            "geometry_evidence": {key: memory[key] for key in ("room_id", "room_label", "floor_id")},
+            "detection_evidence": {
+                "detections": representative_detections(
+                    detection["detections"], getattr(frame.crop_det, "det_id", None),
+                ),
+                "candidate_scores": leading_scores(detection["candidate_scores"]),
+                "competitors": list(strongest_per_label(detection["competitors"]).items()),
+                "confusable_warnings": competing,
+            },
+            "geometry_evidence": {
+                **{key: memory[key] for key in ("room_id", "room_label", "floor_id")},
+                "robot_xyz": [round(value, 3) for value in xyz],
+                # 完整测距回执在顶层，观测包只复述各口径的测量值。
+                "distances": {key: value for key, value in distances.items() if key.startswith("base_to_")},
+            },
         })
         snapshot = delivery.snapshot()
         action = policy.decide(self, claim, snapshot, xyz, has_risk=bool(warnings))
         observation = delivery.receipt()
-        distances = observation["geometry_evidence"]["distances"]
         challenge = self._soft_challenge
         snapshots = {"current_evidence": snapshot, "issued_evidence": as_payload(challenge.issued_evidence) if challenge else None}
         if action in ("confirmed", "accept"):
@@ -253,21 +269,33 @@ class SoftConfirmationMixin:
         exhausted = action == "exhausted"
         reason = "soft_confirm_exhausted" if exhausted else "soft_confirmation_required"
         guidance = ("确认预算已耗尽，请重新规划或退出。" if exhausted else
-                    "请核对当前观测与距离；确认已到达后，携带 confirm=True 和原样的 confirmation_token 再次调用 finish_task。")
+                    "核对观测与距离，确认到达后携 confirm=True 和原 confirmation_token 再次调用 finish_task。")
         if self._soft_repeat_prompts > 2 and not exhausted:
             guidance += " 已重复返回同一挑战，请原样回传令牌。"
         meta = {
-            **receipt, **snapshots, "needs_confirmation": not exhausted, "soft_confirm_exhausted": exhausted,
-            "soft_confirm_attempts": self.soft_confirm_budget.attempts, "max_soft_confirm_attempts": self.soft_confirm_budget.limit,
-            "warnings": warnings, "warning_codes": [w["code"] for w in warnings], "observation_bundle": observation,
-            "guidance": guidance, "hint": guidance, "stop_decision": "reject",
-            "gate_state": reason if exhausted else "needs_confirmation", "reason_code": reason,
-            "attempt_index": self.total_finish_attempts, "claim_key": claim.object_id, "distances": distances,
-            "reject_exhausted": exhausted, "force_replan_or_abort": exhausted, "budget_exhausted": exhausted,
+            **({"confirmation_token": challenge.token} if not exhausted else {}),
+            "needs_confirmation": not exhausted,
+            "soft_confirm_exhausted": exhausted,
+            "soft_confirm_attempts": self.soft_confirm_budget.attempts,
+            "max_soft_confirm_attempts": self.soft_confirm_budget.limit,
             "next_action": "REPLAN_OR_ABORT" if exhausted else "REVIEW_EVIDENCE_THEN_CONFIRM",
+            "guidance": guidance,
+            "hint": "请重新规划或退出。" if exhausted else "请核对证据后回传原令牌。",
+            "reason_code": reason,
+            "gate_state": reason if exhausted else "needs_confirmation",
+            "stop_decision": "reject",
+            "claim_key": claim.object_id,
+            "distances": distances,
+            "warnings": warnings,
+            "warning_codes": list(dict.fromkeys(w["code"] for w in warnings)),
+            "reject_exhausted": exhausted,
+            "force_replan_or_abort": exhausted,
+            "budget_exhausted": exhausted,
+            "attempt_index": self.total_finish_attempts,
+            **receipt,
+            **snapshots,
+            "observation_bundle": observation,
         }
-        if not exhausted:
-            meta["confirmation_token"] = challenge.token
         res = FinishCheckResult(allowed=False, reason=reason, metadata=meta)
         self._record_attempt_accounting(res)
         return res

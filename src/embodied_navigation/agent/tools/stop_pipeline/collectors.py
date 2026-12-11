@@ -30,6 +30,37 @@ def score_order(det):
     return score if score is not None else float("-inf")
 
 
+def strongest_per_label(scores):
+    """同类竞争只展示最高实测分，整类缺分时保留缺测状态。"""
+    strongest = {}
+    for label, score in scores:
+        previous = strongest.get(label)
+        if previous is None or (score is not None and score > previous):
+            strongest[label] = score
+    return leading_scores(strongest)
+
+
+def leading_scores(scores):
+    """展示得分最高的三个候选，保留实测零分与缺测的区别。"""
+    def rank(item):
+        return item[1] if item[1] is not None else float("-inf")
+
+    return dict(sorted(scores.items(), key=rank, reverse=True)[:3])
+
+
+def representative_detections(detections, crop_id):
+    """从冻结观测中优先展示裁切目标，再选不同类别的高分检测。"""
+    by_label = {}
+    ranked = sorted(detections, key=lambda det: crop_id is not None and det.get("detection_id") == crop_id,
+                    reverse=True)
+    for det in ranked:
+        by_label.setdefault(det["label"], det)
+    return [
+        {**det, "candidate_scores": leading_scores(det["candidate_scores"])}
+        for det in list(by_label.values())[:3]
+    ]
+
+
 @dataclass
 class Frame:
     gate: Any

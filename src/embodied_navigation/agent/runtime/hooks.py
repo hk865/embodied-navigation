@@ -8,6 +8,7 @@ Perception/SLAM/memory updates remain asynchronous inside the world daemon.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Iterable, Protocol
 
 from embodied_navigation.agent.runtime.types import (
@@ -53,10 +54,18 @@ def strip_host_paths_recursive(
     return value
 
 
+_CONTROL_FIELDS = (
+    "allowed", "reason", "reason_code", "confirmation_token", "needs_confirmation",
+    "soft_confirm_exhausted", "soft_confirm_attempts", "max_soft_confirm_attempts",
+    "next_action", "claim_key", "resolved_object_id",
+)
+_HOST_PATH = re.compile(r"file://|(?<![\w/])/(?![/\s])|[A-Za-z]:[/\\]|\\\\[^\\\s]")
+
+
 def default_after_tool_hook(
     max_payload_chars: int = 6000,
 ) -> Callable[[ToolCall, ToolResult], ToolResult]:
-    """Return an ``AfterToolHook`` that strips host paths and caps serialized payload size."""
+    """清理工具载荷；超长时保留可直接读取的标量控制字段与诊断预览。"""
     cap = max(512, int(max_payload_chars))
 
     def _hook(call: ToolCall, result: ToolResult) -> ToolResult:
@@ -64,15 +73,22 @@ def default_after_tool_hook(
         cleaned = strip_host_paths_recursive(result.payload)
         encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
         if len(encoded) > cap:
-            summary_keys = (
-                list(cleaned.keys())[:10] if isinstance(cleaned, dict) else []
-            )
-            cleaned = {
+            summary = {
                 "truncated": True,
                 "original_chars": len(encoded),
-                "keys": summary_keys,
-                "preview": encoded[: max(256, cap - 160)],
+                "keys": list(cleaned)[:10] if isinstance(cleaned, dict) else [],
             }
+            if isinstance(cleaned, dict):
+                for key in _CONTROL_FIELDS:
+                    if key not in cleaned:
+                        continue
+                    value = cleaned[key]
+                    if isinstance(value, str) and _HOST_PATH.search(value):
+                        continue
+                    if value is None or isinstance(value, (str, int, float, bool)):
+                        summary[key] = value
+            summary["preview"] = encoded[: max(256, cap - 160)]
+            cleaned = summary
         return ToolResult(
             call_id=result.call_id,
             name=result.name,
