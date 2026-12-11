@@ -1,5 +1,7 @@
 # 03 · 4D 语义感知与主动 SLAM 分支架构图谱（4 条分支与串联边界）
 
+> 2026-12-11 代码定位。Habitat 导航结束由 `agent/tools/verifiers.py` 的 `AdvisoryFinishHook` 放行，`ReportFinishVerifier` 仍校验报告摘要，前置提醒来自 `agent/tools/embodied_tools/advisories.py`；4D 具身闭环仍独立保留 `agent/runtime/loop_clearance_gate.py`（`LoopClearanceGate` 与 `validate_stop_with_4d_memory`）。历史图中由 `SlamBackend.ingest` 统一承接的后端实现已拆薄为 301 行 `backend/backend.py` + 6 个核心运行模块（`scan_preprocessor.py`、`loop_proposer.py`、`verifier.py`、`factor_graph.py`、`optimizer.py`、`session.py`）与 2 个辅助模块（`config.py`、`trajectory_metrics.py`），公共几何拆为 `common/geometry/`，4D 与因果账本共用 `semantic_mapping/memory_ir/` 时空记忆日志；详见[架构总索引](README.md)与[后端模块说明](../../src/embodied_navigation/localization_mapping/backend/README.md)。以下保留 12-03 历史分支的符号、阈值与排障图。
+
 > 覆盖分支：`feat/4d-object-seg-tracking`（`01e45f5`）、`feat/4d-memory-and-embodied-loop`（`7941d3c`）、`feat/agent-preemptable-active-slam`（`8aebc95`）、`feat/semantic-keyframe-graph`（`46e0b48`）。
 
 ---

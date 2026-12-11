@@ -1,6 +1,6 @@
 # 工程文档索引
 
-本目录是工程文档与证据的入口：活体开发计划、当前功能说明、模块教程、历史实验记录、审查与验证回执、依赖与部署专题。文档不参与运行时，也没有代码读取本目录。盘点日期 `2026-12-10`，主基线为 `main @ 03189e4`（已合入 V4 Planar BA 启动器、多算法 SLAM 基准、动态 SLAM、本体 EKF、Agent/Habitat + B3/B4、离线 3D 重建与 4D 记忆闭环），候选分支 `feat/soft-confirmation-stop-gate` 在其之上完成了 R1–R9 / `soft_confirm` 二次确认软门禁与 `agent/`/`tests/unit/` 超大文件拆分。
+2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 四阶段重构与纯提醒实现见[架构索引](architecture/README.md)，两轮 EGL 成绩、真包与物理闭环缺口见[实测基线](plan/BASELINES.md)。下列研究方案与审查记录沿用各自日期。
 
 ## 开发计划入口（新会话先读）
 
@@ -35,13 +35,17 @@
 
 ```text
 docs/
-├── plan/                    # 活体开发计划与 ADR：ROADMAP.md、TASKS.md、BASELINES.md、TEST_PLANS.md、adr/（ADR-0001–0005）
+├── agent-tutorial/          # Agent 技能/工具/视频流与记忆教程（4 文件）
+├── architecture/            # 全分支架构图谱与跨层排障索引（5 文件）
+├── plan/                    # 活体开发计划、ADR 与专题调研：ROADMAP.md、TASKS.md、BASELINES.md、TEST_PLANS.md、adr/（ADR-0001–0006）
 ├── dependencies/            # 依赖闭包、构建、许可与来源核验（9 文件），见 dependencies/README.md
+├── design/                  # 专项模块设计指南（2 文件）
 ├── experiments/             # 按日期保存的实验记录与机器可读回执（45 文件）
 ├── refactor/                # 能力盘点、SLAM 后端审计、不必要校验清查（3 文件）
 ├── research/                # 研究目标与用户原话边界（1 文件）
 ├── review/                  # 可读性/结构重构/流程审查报告与回执（22 文件，含 full-readability/ 11 文件）
 ├── robogauge/               # RoboGauge 部署与历史证据（7 文件），见 robogauge/README.md
+├── slam-tutorial/           # SLAM 零基础至 V4 后端教程（8 文件）
 ├── verification/            # 独立复核与启动/容器/原生构建回执（7 文件）
 ├── README.md                # 本文件：文档分类索引、时效分层与链接
 ├── architecture.md          # 旧版系统模块与开发入口（2026-11-09，已过时，见下）
@@ -64,7 +68,7 @@ docs/
 | [`plan/ROADMAP.md`](plan/ROADMAP.md) | 唯一主线、七层边界、Phase 1–5 里程碑、分支归属、数据卷约定 | 活体 |
 | [`plan/TASKS.md`](plan/TASKS.md) | 活体任务板：已完成 / 进行中 / 待办，带角色与验收标准 | 活体 |
 | [`plan/BASELINES.md`](plan/BASELINES.md) | 外部顶会论文标杆与我方 L1–L7 最新实测水位、本机算力红线与禁混比红线 | 活体 |
-| [`plan/adr/`](plan/adr/) | 架构决策记录 ADR-0001–ADR-0005（yaw 延迟边界、具身 Agent 异步与语义地图、流式 Fork + 关键帧语义图与事件驱动瘦身、增量 Mesh/3DGS 与三层后端评测口径、因果关键帧记忆/Mesh+骨架底座/树图检索与 3 主线 + 4D 8 分支规划） | 活体 |
+| [`plan/adr/`](plan/adr/) | 架构决策记录 ADR-0001–ADR-0006（yaw 延迟边界、具身 Agent 异步与语义地图、流式 Fork + 关键帧语义图与事件驱动瘦身、增量 Mesh/3DGS 与三层后端评测口径、因果关键帧记忆/Mesh+骨架底座/树图检索、非因果持久静态对象与 SLAM 反馈） | 活体 |
 | [`dynanav-pct-scan.md`](dynanav-pct-scan.md) | 默认 `NAVIGATION_BACKEND=pct_scan`：实测支撑格网、原生 PCT A*、worker 归属的 SCAN 子进程、样条跟随、planner 收据与原生限制 | 当前（英文） |
 | [`dynanav-exploration.md`](dynanav-exploration.md) | 2026-11-11 native 探索：功能分层、ROS 话题/QoS、线程与缓存、时钟规则；页首声明 `native_route` 只是历史基线，默认链已切 PCT+SCAN | 历史基线说明 |
 | [`dynanav-waypoint-utility.md`](dynanav-waypoint-utility.md) | `scripts/dynanav_exploration.py candidates` 只读建议：收益代理量定义、`--prepare-next`、冻结数据重放边界 | 当前 |

@@ -1,11 +1,30 @@
 # 测试入口、边界与逐文件职责
 
-项目自有的自动化验证都在本目录：两条 `unittest` 发现根（`tests/unit`、`tests/regression`）加一组需要 ROS 2/CMake 的原生 fixture（`tests/native/`）；vendored 包自带测试在 `third_party/` 内，不在此处。盘点日期 `2026-12-10`，主基线 `main @ 03189e4`，候选增量 `feat/soft-confirmation-stop-gate @ 0914143`（含 `agent/` 与 `tests/unit/` 超大文件拆分）。
-
-> [!NOTE]
-> 下表第 2 节前半部分保留 `2026-11-20` 干净底座时期的 `61` 个 DynaNav/SLAM 逐条详单作历史对照；截至 `2026-12-10`，`tests/unit/` 已扩展为 **`141` 个 `test_*.py` + `12` 个 `*_fixtures.py`**，Python 3.12 全量实测基线见文末第 3 节与新增模块表。
+2026-12-11 盘点。固定基线 `main @ 03189e4`，候选 `refactor/orthogonal-core-and-perf @ 2e44f0b`，由用户审阅是否快进。 当前 `tests/unit/` 共 158 个 Python 文件，含 143 个 `test_*.py` 和 15 个辅助模块。回归目录共 5 个 Python 文件。下方保留 11-20 的基础测试明细与 12-10 的旧基线。
 
 ## 主题分支自验
+
+| 环境 | 验证范围 | `2e44f0b` 实测 |
+| --- | --- | --- |
+| Habitat Python 3.9.19 | `compileall -q src scripts`；45 个运行时单测模块 | 编译退出 0；540/540 通过，零失败、错误或跳过 |
+| 系统 Python 3.12 | `compileall -q src scripts tests`；架构守护 | 编译退出 0；守护 5/5 通过 |
+| 系统 Python 3.12 | 全量单元 / 回归 | 单元 1,447 条，1,437 通过、7 项环境跳过、3 项因 `test_proprio_joint_ekf.py` 缺 `torch` 报错，零断言失败；回归 60 条，57 通过、3 项 `FloorSessionRepair` 缺 CPU USD 绑定跳过，零失败 |
+| `envs/vision-tools`，PyTorch 2.7 | 5 个 `test_proprio_*` 套件 | 29 条，28 通过，`test_frozen_policy_parity` 跳过，零失败 |
+
+| 候选专项测试 | 覆盖范围 |
+| --- | --- |
+| [test_architecture_guards](unit/test_architecture_guards.py) | 路径、文件规模、导入环与依赖边界 |
+| [test_world_transport_conformance](unit/test_world_transport_conformance.py) | 世界传输与工具契约 |
+| [test_benchmark_scorer_conformance](unit/test_benchmark_scorer_conformance.py) | 基准评分与调度 |
+| [test_memory_ir_conformance](unit/test_memory_ir_conformance.py) | 时空记忆日志与视图 |
+| [test_slam_factor_graph](unit/test_slam_factor_graph.py) | SLAM 因子图 |
+| [test_advisory_finish_and_reminders](unit/test_advisory_finish_and_reminders.py) | 导航结束恒放行与前置提醒 |
+| [test_shared_geometry](unit/test_shared_geometry.py) | 公共几何四元数顺序、插值窗口、刚体逆与光学坐标约定 |
+| [test_llm_connection_pool](unit/test_llm_connection_pool.py) | 本机套接字连接复用、静默断连、并发独占与会话路由 |
+
+Wave 2 退役了旧静态任务套件与旧记忆运行器测试（删除 `test_static_task_suite.py`）。末次去门禁提交 `2e44f0b` 删除 8 个纯门禁测试文件，其中 7 个是 `test_*.py` 发现模块（`test_pre_stop_gate_conformance.py`、`test_prompt_stop_concurrency_and_ledger.py`、`test_prompt_stop_contract.py`、`test_prompt_stop_credentials_r6_r9.py`、`test_soft_confirmation_stop_gate.py`、`test_stop_gate_and_eval_invariants.py`、`test_stop_gate_r6_r8_invariants.py`），另 1 个是共享桩 `stop_gate_test_fixtures.py`。
+
+### Wave 3 提交前的历史自验
 
 2026-12-11 在 `refactor/orthogonal-core-and-perf` 的 `74884cc` 加 Wave 3 未提交改动上实跑。Wave 0–2 的提交与验收背景见[路线图](../docs/plan/ROADMAP.md)。本次使用 Linux、Python 3.12.3、CPU PyTorch 2.15.0+cpu，以及已挂载数据卷中的冻结 RoboGauge 权重。此检出通过显式的 `PROJECT_DATA_ROOT` 定位该卷。单元发现目录共有 149 份 `test_*.py`。
 
@@ -19,7 +38,7 @@
 
 三个跳过项均来自 `test_dynanav_session_collision.FloorSessionRepair`，原因为 `CPU USD bindings unavailable`。具体方法是 `test_all_floors_session_only_idempotent_and_source_unchanged`、`test_failed_authoring_rolls_back_session_and_restores_edit_target` 和 `test_hidden_tilted_degenerate_or_missing_floor_rejected_before_edits`。
 
-| 同一 AST 规则的测量项 | `74884cc` | Wave 3 工作树 | 当前护栏 |
+| 同一 AST 规则的测量项 | `74884cc` | Wave 3 工作树 | 当时护栏 |
 | --- | ---: | ---: | --- |
 | 生产和脚本模块中的多模块导入环 | 5 | 0 | 0，另检查模块自环 |
 | 生产源码显式声明的 Protocol | 8 | 20 | 至少 12 |
@@ -28,13 +47,13 @@
 | 最长 Python 脚本行数 | 1,964 | 289 | 至多 290，无 Python 豁免 |
 | SLAM 后端编排壳行数 | 2,560 | 301 | 少于 600 |
 
-最大变动 Python 文件为 `habitat_runner/runner.py`，104,295 字节，仓库护栏为 105,000 字节。四个迁移入口的 `--help` 均与迁移前逐字节一致。`test_world_transport_conformance` 使用公共内存桩核验观测、工具能力、地标证据与共享记忆。`test_benchmark_scorer_conformance` 核验基准加载、评分、汇总、收据次序及场景调度。真实 Habitat/EGL 的缓存收益、评分一致性与端到端吞吐列在[后续验收](../docs/plan/TASKS.md)。
+最大变动 Python 文件为 `habitat_runner/runner.py`，104,295 字节，仓库护栏为 105,000 字节。四个迁移入口的 `--help` 均与迁移前逐字节一致。`test_world_transport_conformance` 使用公共内存桩核验观测、工具能力、地标证据与共享记忆。`test_benchmark_scorer_conformance` 核验基准加载、评分、汇总、收据次序及场景调度。两轮真实 EGL 的结果见[实测基线](../docs/plan/BASELINES.md)，缓存开关的独立收益列在[后续验收](../docs/plan/TASKS.md)。
 
-在工作树根目录运行以下命令。
+在历史提交 `94f8a63` 上复现上述 Wave 3 定向 `150` 项自验命令（注意：`test_pre_stop_gate_conformance` 已于 `2e44f0b` 随停前门禁一并删除，当前候选上对应的纯提醒专项测试为 `test_advisory_finish_and_reminders`）：
 
 ```bash
 PYTHONPATH=src python3 -B -m compileall -q src scripts tests
-PYTHONPATH=src:tests/unit python3 -B -m unittest test_architecture_guards test_world_transport_conformance test_benchmark_scorer_conformance test_advisory_finish_and_reminders test_memory_ir_conformance test_dynanav_agent test_explore_waypoint_client test_slam_backend_backend
+PYTHONPATH=src:tests/unit python3 -B -m unittest test_architecture_guards test_world_transport_conformance test_benchmark_scorer_conformance test_pre_stop_gate_conformance test_memory_ir_conformance test_dynanav_agent test_explore_waypoint_client test_slam_backend_backend
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 ```
@@ -75,7 +94,7 @@ PY
 ```text
 tests/
 ├── README.md            # 本文件：命令、环境/skip 语义、逐文件职责
-├── unit/                # 141 个 test_*.py + 12 个 *_fixtures.py（共享 helper，非发现根）
+├── unit/                # 143 个 test_*.py + 15 个辅助模块
 ├── regression/          # 5 个 test_*.py，跨模块契约与入口闭包
 └── native/              # C++/ROS 原生 fixture，独立 CMake/CTest 或单独脚本，不在两条 unittest 命令内
     ├── dynanav_lio/           # CMakeLists.txt + README.md + 10 个 .cpp（9 个 CTest + 1 个回放工具）
@@ -85,11 +104,11 @@ tests/
     └── yaw_rotation/          # CMakeLists.txt + rotation_acceptance.cpp
 ```
 
-第 2 节先保留 `2026-11-20` 干净底座 `61` 个基础文件的逐条明细，再补列 Phase 4 / Phase 5 及 `0914143` 拆分新增的 Agent/记忆/SLAM/本体测试与新增共享 fixtures。
+第 2 节先保留 `2026-11-20` 干净底座 `61` 个基础文件的逐条明细，再补列 Phase 4 / Phase 5、`0914143` 拆分及 4-Wave / `2e44f0b` 新增的 Agent/记忆/SLAM/本体/架构测试与全部 `15` 个辅助/fixture 模块。
 
 ## 逐文件职责
 
-### `tests/unit/` —— 61 个 `test_*.py`，646 条用例（本次实测 0 失败 0 跳过）
+### `tests/unit/` —— 11-20 历史清单，61 个 `test_*.py`，646 条用例（当时实测 0 失败 0 跳过）
 
 发现根是 `tests/unit`；`discover` 只收集 `test_*.py`，因此 `*_fixtures.py` 只被 import、不被当作用例文件。61 个文件中 60 个被 `unittest` 收集（`test_livo_yaw_sampler_policy.py` 例外，见文末“已知缺口”），用例数来自 2026-11-20 本机加载结果。
 
@@ -157,7 +176,7 @@ tests/
 | [`test_yaw_shared_control.py`](unit/test_yaw_shared_control.py) | 声明的 `yaw_action` API：旧控制/死区/来源滞留语义 | 6 | `SharedYawControlAcceptance` |
 | [`test_yaw_worker_bridge.py`](unit/test_yaw_worker_bridge.py) | 真实 `pct_scan_worker` 回调必须保留 owned-child 与采样顺序 | 2 | `YawWorkerBridgeAcceptance` |
 
-### `tests/unit/` 共享 fixture（7 个，不以 `test_` 开头，不被发现为用例）
+### `tests/unit/` 共享 fixture 与辅助模块（15 个，不以 `test_` 开头，不被发现为用例）
 
 | 文件 | 核心职责 | 关键接口/入口 |
 | --- | --- | --- |
@@ -170,12 +189,16 @@ tests/
 | [`yaw_acceptance_fixtures.py`](unit/yaw_acceptance_fixtures.py) | 驱动真实 measured-pose 适配器与临时 mailbox 的 yaw 装置 | `YawRig` |
 | [`agent_tool_contracts_fixtures.py`](unit/agent_tool_contracts_fixtures.py) | `0914143` 拆分出的 Agent 工具契约与因果信念转换共享桩 | `agent_tool_contracts` fixture |
 | [`b1_b3_b4_test_fixtures.py`](unit/b1_b3_b4_test_fixtures.py) | `0914143` 拆分出的 B1+B3+B4 集成与等价性测试共享桩 | `b1_b3_b4` fixture |
+| [`habitat_benchmark_fixtures.py`](unit/habitat_benchmark_fixtures.py) | 无渲染基准场景、对话客户端与官方回执夹具 | `habitat_benchmark` fixture |
 | [`llm_transport_test_fixtures.py`](unit/llm_transport_test_fixtures.py) | `0914143` 拆分出的 LLM 传输、指标与记分卡测试共享桩 | `llm_transport` fixture |
 | [`prompt_stop_test_fixtures.py`](unit/prompt_stop_test_fixtures.py) | 自主结束和跨子任务记忆测试共用的 RGB-D 仿真替身 | `prompt_stop` fixture |
+| [`proprio_model_checks.py`](unit/proprio_model_checks.py) | 供观测器测试入口调用的轻量训练回归检查 | `proprio_model_checks` 辅助函数 |
+| [`proprio_policy_checks.py`](unit/proprio_policy_checks.py) | 冻结策略真实权重的单行原件对照、多环境复位及混合策略检查 | `proprio_policy_checks` 辅助函数 |
+| [`world_transport_fixtures.py`](unit/world_transport_fixtures.py) | 只用内存的世界、视觉与空间记忆端口替身 | `world_transport` fixture |
 
-### `tests/unit/` Phase 4/5 与 `0914143` 拆分增量总览（共 80 个新增/拆分 `test_*.py`，截至 2026-12-10）
+### `tests/unit/` Phase 4/5 与 4-Wave 增量总览（共 82 个新增/拆分 `test_*.py`，截至 2026-12-11 `2e44f0b`）
 
-- **Agent / Habitat / B1–B4 / 软确认拆分模块**：`test_agent_runtime.py`（1420 行）、`test_streaming_task_agent.py`（433 行）、`test_soft_confirmation_stop_gate.py`（588 行）、`test_agent_tool_contracts.py`（1161 行）+ `test_causal_belief_transitions.py`（862 行）、`test_prompt_stop_contract.py`（1901 行）+ `test_prompt_stop_credentials_r6_r9.py`（1427 行）+ `test_prompt_stop_concurrency_and_ledger.py`（1155 行）、`test_stop_gate_and_eval_invariants.py`（1684 行）+ `test_stop_gate_r6_r8_invariants.py`（667 行）、`test_llm_transport_and_metrics.py`（1161 行）+ `test_official_metrics_and_scorecard.py`（2291 行）、`test_b1_b3_b4_integration.py`（988 行）+ `test_b1_b3_b4_causal_parity.py`（1720 行）+ `test_b1_b3_b4_e2e_parity.py`（1845 行）、`test_habitat_official_episodes.py`（1702 行）、`test_habitat_multi_arm_pool.py`（652 行）、`test_habitat_benchmarks_and_views.py`（832 行）、`test_habitat_memory_runner.py`（384 行）、`test_habitat_frame_geometry.py`（186 行）、`test_habitat_official_protocol.py`（283 行）、`test_habitat_score_evidence.py`（175 行）、`test_habitat_stepper.py`（126 行）、`test_eval_habitat_scorer_protocol.py`（199 行）、`test_eval_habitat_academic_protocol.py`（454 行）；
+- **4-Wave 与 `2e44f0b` 专项守护 / 契约套件**：`test_architecture_guards.py`、`test_advisory_finish_and_reminders.py`、`test_memory_ir_conformance.py`、`test_world_transport_conformance.py`、`test_benchmark_scorer_conformance.py`、`test_slam_factor_graph.py`、`test_shared_geometry.py`、`test_llm_connection_pool.py`；Agent 与 Habitat 的其余运行时、工具、评分、传输和因果记忆测试按模块发现（已移除 8 个门禁文件与 `test_static_task_suite.py`）。
 - **V4 SLAM / 动态 SLAM / 本体 EKF / 4D 记忆 / 离线重建增量模块**：涵盖 `test_slam_backend_*`、`test_v4_*`、`test_slam_dynamic_*`、`test_proprio_*`（其中 `test_proprio_joint_ekf.py` 依赖 PyTorch，纯 NumPy Python 3.12 环境会报 3 条缺 `torch` 错误）、`test_four_d_*`、`test_tree_graph_*`、`test_hybrid_store_*` 与 `test_offline_recon_assets_*` 等测试文件。
 
 ### `tests/regression/` —— 5 个文件，60 条用例（本次实测 0 失败，3 条按环境跳过）
@@ -219,11 +242,11 @@ tests/
 
 ```sh
 PYTHONPATH=src python3 -B -m compileall -q src scripts tests
-PYTHONPATH=src python3 -B -m unittest discover -s tests/unit        # 0914143: 1,476 tests -> 1,466 pass, 7 skip, 3 torch-missing errors
-PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 60 tests -> 57 pass, 3 skip, 0 fail
+PYTHONPATH=src python3 -B -m unittest discover -s tests/unit        # 2e44f0b 实测：1,447 条 -> 1,437 通过、7 跳过、3 项缺 torch 报错
+PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 2e44f0b 实测：60 条 -> 57 通过、3 跳过、0 失败
 ```
 
-- `-B`：不写 `__pycache__`，避免污染工作树（本仓库要求运行产物不进 Git）。
+- `-B`：抑制模块导入时自动写入 `__pycache__` 字节码，避免污染工作树（本仓库要求运行产物不进 Git）；上方显式执行的 `compileall` 仍可生成 `.pyc` 校验编译语法。
 - **不要加 `-t .`**：`tests/` 与各子目录都没有 `__init__.py`，`discover -t .` 会直接抛 `ImportError: Start directory is not importable`；用上面的 `-s` 写法即可。
 - 单个文件/用例（模块不在包内，需把 `tests/unit` 加入 `PYTHONPATH`）：
 
@@ -233,9 +256,10 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 60 tests -
   ```
 
 - 基线对照（Python 3.12 本机无 PyTorch 环境实测）：
+  - `refactor/orthogonal-core-and-perf @ 2e44f0b`（当前候选）：unit `1,447` 条（`1,437` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误、`0` 断言失败）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）；架构守护 `5/5` 通过；另 Habitat Python 3.9.19 45 模块 `540/540` 通过，PyTorch 2.7 `test_proprio_*` 5 套件 `29` 条（`28` 通过、`1` 跳过）。
   - `main @ 03189e4`（沿用合龙基线 `52289fd`）：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - `feat/soft-confirmation-stop-gate @ 0914143`（拆分后）：unit **`1,476` 条**（`1,466` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 前置错误，`0` 业务失败；与 `8310573` 逐 test ID 1:1 完全守恒）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
-  - `d36b173`（仅增改文档后本机最新复跑）：unit `1,476` 条（`1,465` 通过、`7` 跳过、`3` 缺 `torch`，另有未改动 `test_planar_ba_launcher_wiring.py::test_launcher_handles_post_wait_term_and_external_sigkill_without_lock_leak` 在 `grace_window` 报 `BlockingIOError` 锁释放竞态，单跑复现）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
+  - `d36b173`（仅增改文档后当时复跑）：unit `1,476` 条（`1,465` 通过、`7` 跳过、`3` 缺 `torch`，另有未改动 `test_planar_ba_launcher_wiring.py::test_launcher_handles_post_wait_term_and_external_sigkill_without_lock_leak` 在 `grace_window` 报 `BlockingIOError` 锁释放竞态，单跑复现）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - 历史上 `refactor/06-clean-base @ 5b880b2` 起步基线为 unit `646` 条、regression `60` 条（`3` 跳过）。
 - 环境相关：skip 既不是通过也不是失败；`rclpy`、USD 绑定、`g++`、外部构建 prefix 缺失时对应用例会如实 skip 或无法构建。换机器后 `Ran`/`skipped` 数字变化属于环境差异，不要直接判定回归。
 - 原生目录：`tests/native/dynanav_lio` 需已安装的 `fast_livo2_core` 与 ROS 2 Jazzy 依赖，构建命令见其 README；构建产物与 CTest 日志写到 `$PROJECT_DATA_ROOT/embodied-navigation/build_cache/` 这类外部目录，不入 Git。

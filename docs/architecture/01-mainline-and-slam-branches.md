@@ -1,5 +1,7 @@
 # 01 · 主线与 SLAM / 控制训练分支架构图谱（6 条分支）
 
+> 2026-12-11 代码定位。在 `2e44f0b`，`localization_mapping/backend/backend.py` 已拆薄为 301 行编排入口（拆分前 2,560 行），`SlamBackend` 继承 `session.py` 中的 `MappingSession`，沿调用方向依次委托点云预处理 `scan_preprocessor.py`、回环提议 `loop_proposer.py`、验证 `verifier.py`；因子定义与优化分别在 `factor_graph.py`、`optimizer.py`，配置加载与轨迹评测辅助分别在 `config.py`（`BackendConfig`）与 `trajectory_metrics.py`。公共几何包 `common/geometry/` 包含 `camera.py`、`lie.py`、`pose_buffer.py`、`rigid.py`，原图中的 `wrap_angle` 与 `quaternion_matrix` 位于 `rigid.py`。以下保留 12-03 历史分支的符号、阈值与排障图。
+
 > 覆盖分支：`main`（`2144e5f`）、`exp/live-v4-ba-sliding-window`（`aada1f1`）、`exp/slam-v4-oriented-planar-ba`（`6da00f3`）、`exp/slam-v4-gravity-calibration`（`e459e67`）、`exp/slam-dynamic-and-generalize`（`82f28b2`）、`exp/proprio-motion-observer-train`（`79530d0`）。
 > 说明：在 `main` 仓库目录下，“控制逻辑”位于 `simulation/dynanav/capture/control.py` + `navigation/`，“启动编排”位于 `scripts/run_dynanav_native_exploration.sh` 等脚本中，不存在独立的 `src/embodied_navigation/control/` 或 `launch/` 目录。
 

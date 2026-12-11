@@ -1,21 +1,24 @@
 # 开发路线图（ROADMAP）
 
-> 盘点日期：`2026-12-10` · 固定主基线 `main @ 03189e4`（已合入 Phase 4 / Phase 5 七大主线模块及教程/架构文档）；当前待审候选分支 `feat/soft-confirmation-stop-gate`（含 R1–R9 契约、`soft_confirm` 二次确认软门禁 `8310573` 与 `0914143` 超大文件拆分） · 活体文档，随阶段推进更新。
+> 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
 本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → [全分支架构图谱](../architecture/README.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
-> 基线口径：七大主线模块已于 `main @ 03189e4` 完成合龙集成；`feat/soft-confirmation-stop-gate` 在其之上推进了 Habitat/Agent 工具契约、二次确认软停门禁与源码/单测模块拆分。**必须严格区分“CPU / 单测 / 3–5 栋开发集 EGL 局部验证”与“未见场景全量扩样 / 去特权控制闭环 / Isaac Sim 在线物理闭环”**：任何开发集高分或单测通过均不等于已完成全榜或实机验收。
+> 下文 Phase 1–5 的成绩和分支登记保留当时的提交口径。
 
 ## 主题分支里程碑（2026-12-11）
 
 | 阶段 | 工作树或提交 | 交付能力 |
 | --- | --- | --- |
-| Wave 0 | `95d3f6a` | 复用在线混合地图索引，修复 token 与地图发布统计 |
-| Wave 1 | `d806538` | 声明、同一实例证据与停靠策略，限定软确认预算 |
-| Wave 2 | `74884cc` | 时空记忆日志、按时间和位姿修订查询的视图，迁移旧记忆消费者 |
-| Wave 3 | `refactor/orthogonal-core-and-perf`，基于 `74884cc` 的未提交工作树 | 跨平台端口与工具能力、共用基准执行器、逐臂视觉缓存、可组合 SLAM 后端、公共几何及薄 CLI |
+| Wave 0 | `95d3f6a` | 消除在线 `HybridSceneStore` $O(N^2)$ 重建与 `TreeGraphRetriever` 销毁重建；修复 `no_carryover` 多子任务 token 累加与 `publish_global_map` 缓存键；HTTP Keep-Alive 连接池、SAM3/SigLIP 拆锁、纯 PIL `floorplan.py`、向量化动态 LiDAR 滤波、虚拟时钟单测与架构守护 `test_architecture_guards.py` |
+| Wave 1 → 纠偏 → 去门禁 | `d806538` → `5a2426f`/`721dde9` → `2e44f0b` | 由 `soft_confirm` / 令牌截断修正（6,000 字符截断丢 token 23 次）与拒停纠偏演进至按用户裁决彻底退役停前门禁：删 `runner_credentials.py`（2,025L）、`soft_confirmation.py`（302L）、`verifier_surface_checks.py`（1,180L）、`stop_pipeline/`（7 文件 699L）及 8 个门禁单测；`verifiers.py`（243L）仅对 Habitat 导航结束钩子（`AdvisoryFinishHook`/`ObjectNavFinishVerifier`）恒返回 `allowed=True`（零 GT 读取），同文件 `ReportFinishVerifier` 与 4D `loop_clearance_gate.py`（597L）保留；前置提醒抽至 `advisories.py`（117L）；`normalize_stop_gate_mode` 默认 `"advisory"` |
+| Wave 2 | `74884cc` | 统一时空记忆日志 `memory_ir/`（`events.py`、`log.py`、`views.py` — `SpatioTemporalMemoryLog` + 6 个 `MemoryView`）；退役旧静态任务套件与记忆运行器（删 `eval_static_task_suite.py`、`run_habitat_memory_eval.py`、`habitat_memory_runner/`、`static_task_suite.py`、`test_static_task_suite.py`） |
+| Wave 3 | `94f8a63` | 新增 `agent/contracts/`（`world.py`、`tools.py`、`benchmark.py`）、`common/geometry/`（4 模块）、`agent/adapters/scene_vision_cache.py`；将 `backend/backend.py`（2,560L）拆薄为 301L 门面，拆出 `factor_graph.py` 等 6 个核心运行模块并新增 `config.py` / `trajectory_metrics.py` 辅助模块（同包共新增 8 个 `.py`）；全仓导入环 `6 → 0`，实测最长 Python CLI `289` 行（`scripts/run_shared_scene_ablation_pool.py`，守护上限 `290` 行） |
+| 兼容与传输 | `ff1af04`、`2213d7f`、`ac44fa0`、`536b12d` | 恢复 Habitat Python 3.9.19 全兼容、Pillow 8.4 位图字体、`hashlib`/Keep-Alive 复用及 `max_idle_s=10.0` + 陈旧 TLS socket 自动重连 |
 
-下一次真实 Habitat/EGL 冒烟应固定模型、清单、起点和臂配置，在同场景比较缓存开关，逐集核对评分、收据顺序与视觉输出，并记录吞吐、显存、外部调用数和失败。当前证据来自 CPU 测试与假宿主。该分支相对 `main` 的共同祖先为 `03189e4`。[分支台账](TASKS.md) · [工程自验](../../tests/README.md#主题分支自验)
+两轮均配置 `workers=32 / scenes=4 / --max-llm-concurrency 24`，跑在真实 Habitat EGL 开发子集（GOAT 每臂 3 栋、6 集、45 个子任务；OVON 每臂 5 栋、20 集；四相机 360° 环视配合特权 NavMesh 跟随，`comparable_to_unprivileged_leaderboard=false`）：Round 1 `runs/20261211-post-4wave-soft32/`（`536b12d`，6 臂，18,966s，`rc=0`，`CRASH=0`）各对应臂相对 12-10（`24 workers / 3 scenes`）观测到 GOAT `tool_s/t` 下降 **44.4%–70.0%**（重构独立净贡献待同配置对照），并暴露 23 次令牌截断、硬拒过杀及 210 个超时空轮；Round 2 `runs/20261211-advisory-no-gate-4arm/`（`2e44f0b`，4 臂，16,506s，`rc=0`，`CRASH=0`，`TE=0`，`pre_stop_gate_rejects=0`）完成 `129/129` 放行，**486 份工具回执共送达 `559` 条提醒**，观测 18 个空轮（两轮同时改变代码、结束策略、实验臂组成及外部负载条件）。GOAT 两臂 `vp@0.25m` 从 12-10 软门的 `68.89% / 75.56%` 降至纯提醒的 `60.00% / 46.67%`（1.0m 成功但 0.25m 失败各有 `10 / 14` 条，其中曾进入 0.25m 的有 `10 / 12` 条，最终停在 `0.267–0.466m`）；纯提醒下，`r09` 在双半径成功率（`60.00%/82.22%` vs `46.67%/77.78%`）、`0.25m SPL`（`0.2879` vs `0.2241`）、轮次（`464` vs `590`）与提示 token（`69.33M` vs `86.80M`）上占优，`1.0m SPL` 则是 `r18` 较高（`0.4012` vs `0.3517`）。
+
+**战略转向**：后续研发从 Habitat bench 局部贴脸拟合切回 **真实 SLAM 基准回归 + 通用 2.5D/布局与房间拓扑空间理解升级**。优先用 12-04/05 真实 bag 基准回归拆分后的 `FactorGraph`（分别比较同输入的 Online 与 Final 轨迹），目前拆分后尚未复跑真包；V4 新启动器壳的 Isaac GUI 端到端冒烟、`Dynamic01` 独立外参标定与 Isaac 动态闭环、本体 EKF 在线接线、4D 行人及物体搬移物理闭环、非特权执行器及跨未见建筑扩样（按去重建筑数/集数/子任务数分别验收）均仍待实测。[两轮实测](BASELINES.md) · [验收台账](TASKS.md)
 
 ## 1. 唯一固定基线与架构边界
 
@@ -26,12 +29,12 @@
 | # | 层 | 主要目录 / 入口 | 职责边界 |
 | --- | --- | --- | --- |
 | 1 | 仿真 | `src/embodied_navigation/simulation/` | Isaac Sim / DynaNav 场景、Go2 RGB-D / RTX LiDAR / IMU 采集、`--truth-pose` 真值模式、`operator_map`、仿真暂停与回执 |
-| 2 | 感知与通信 | `src/embodied_navigation/perception/` + `common/` | 传感器消息适配、去畸变配对、健康门、视觉工具客户端（SAM3/SigLIP）与延迟服务；`common/` 提供几何、LLM 配置、运行时 IO、进程日志与遥测 |
-| 3 | 定位建图（前端 + 后端 + 本体 + 语义/4D/重建） | `localization_mapping/` + `third_party/fast_livo2/` | FAST-LIVO2 前端；`backend/`（V1–V4 Planar BA、`_cpp/slam_backend_accel.cpp`、原子 `MapStore`、动态逐出、`static_landmarks.py`、多算法基准）；`proprio_observer/`（6D/9D/12D-OU 联合 EKF）；`semantic_mapping/`（场景图、`hierarchical_memory/`、`hybrid_store/`、`tree_graph_retrieval/`、`four_d_tracking/`、4D 桥接、`offline_recon_assets/`） |
+| 2 | 感知与通信 | `src/embodied_navigation/perception/` + `common/` | 传感器消息适配、去畸变配对、健康门、视觉工具客户端（SAM3/SigLIP）与延迟服务；`common/geometry/`（4 模块）、LLM 配置、运行时 IO、进程日志与遥测 |
+| 3 | 定位建图（前端 + 后端 + 本体 + 语义/4D/重建） | `localization_mapping/` + `third_party/fast_livo2/` | FAST-LIVO2 前端；`backend/`（`backend.py` 301L 门面 + 6 个核心运行模块及 2 个辅助模块、V1–V4 Planar BA、`_cpp/slam_backend_accel.cpp`、原子 `MapStore`、动态逐出、`static_landmarks.py`、多算法基准）；`proprio_observer/`（6D/9D/12D-OU 联合 EKF）；`semantic_mapping/`（场景图、`memory_ir/` 时空日志与 6 视图、`hierarchical_memory/`、`hybrid_store/`、`tree_graph_retrieval/`、`four_d_tracking/`、4D 桥接、`offline_recon_assets/`） |
 | 4 | 规划 PCT + SCAN | `planning/` + `third_party/pct/` + `third_party/scan/` | PCT 实测分层支撑全局路线、原生 SCAN 局部轨迹、扫描交接、深度占用格网与探索航点候选 |
 | 5 | 控制跟踪 | `navigation/` | `RouteTracker` / `ContinuousScanFollower` 跟踪、`yaw_action.py` 转向动作、RoboGauge 路线跟踪接口；输出到身体速度命令为止 |
 | 6 | 机器人执行 | `robot/` | Go2 观测契约、RoboGauge MoE-CTS 策略运行时、策略原生观察与执行桥 |
-| 7 | Agent 运行与介入层 | `agent/` + `scripts/explore_waypoint_client.py` + `.agents/skills/dynanav-explore/` | 顶层具身 Agent 运行时（`EventDrivenTaskArbiter`、`LoopClearanceGate`、`FourDEmbodiedLoop`、提示词、工具、Habitat 适配器）与 DynaNav 航点客户端；不写速度命令、不读仿真真值 |
+| 7 | Agent 运行与介入层 | `agent/` + `scripts/explore_waypoint_client.py` + `.agents/skills/dynanav-explore/` | 顶层具身 Agent 运行时（`contracts/`、`adapters/scene_vision_cache.py`、`EventDrivenTaskArbiter`、`LoopClearanceGate`、`FourDEmbodiedLoop`、纯提醒 `advisories.py`、Habitat 恒放行 `AdvisoryFinishHook`、提示词与 Habitat 适配器）与 DynaNav 航点客户端；不写速度命令、不读仿真真值 |
 | 8 | 可视化 | `visualization/` | Spring-Arm 防穿墙多机位相机与 RViz2 录制编排 |
 
 默认端到端入口见 [根 README 的快速启动](../../README.md)；PCT/SCAN 时序与证据边界见 [PCT/SCAN 说明](../dynanav-pct-scan.md)。教程与架构图谱见 [docs/slam-tutorial/](../slam-tutorial/README.md)、[docs/agent-tutorial/](../agent-tutorial/README.md) 与 [docs/architecture/](../architecture/README.md)。
@@ -69,15 +72,17 @@
 | V4 Planar BA + C++ 加速 + 启动器接线 | `feat/v4-planar-ba-launcher-wiring @ 46b52a9` 已合入 `a8472a1`（含 `49b0f5b` `MapStore` 原子 flock 修复）：`run_dynanav_native_exploration.sh` 默认 V4 接线 + PGID 隔离；Isaac `343.72 m / 2,460 KF` 长轨实测 `2.68 cm` online / `2.02 cm` final + R3LIVE/M3DGR + D1–D4，Astra `AUDIT_GO` | **仅余新启动器壳 1 次完整端到端 Isaac GUI 冒烟** |
 | 多算法 SLAM 统一基准 | `exp/slam-baselines-benchmark @ 2b3718f` 已合入 `fd290fb`：`baseline_benchmark.py` + `eval_slam_baselines.py`，修复分阶段口径、无姿态真值防护与跨序列表述 | 后续新序列复测需同步遵守 Online/Final 分表与独立外参红线 |
 
-### Phase 5 — 全模块合龙底座收口、物理闭环门槛与 Arena 择优摘取
+### Phase 5（历史底座合龙与 12-10 软门快照；2026-12-11 现行纯提醒方案见页首）
 
-截至 `2026-12-10`，七大主线模块与 Phase 5 B1–B5 首轮主线修复已完成对 `main @ 03189e4` 的合入；当前候选分支 `feat/soft-confirmation-stop-gate`（基于 `exp/validate-tool-contracts-32way @ dcbb2c6`）进一步推进了 **R1–R9 工具契约 / P0 OVON `0.9 m` 基线 + `soft_confirm` 二次确认软门禁（`8310573`） + 超大源码/单测拆分（`0914143`）**。下表严格区分**“已在 CPU/单测/3–5 栋开发集 EGL 验证”**与**“尚待独立审查 / 去特权扩样 / Isaac Sim 在线物理闭环”**：
+> 历史边界说明：本节原表记录 `2026-12-10` 对 `feat/soft-confirmation-stop-gate @ 8310573 / 0914143` 的阶段验收快照；该软门禁及相关门禁模块已于 `2026-12-11` 在 `refactor/orthogonal-core-and-perf @ 2e44f0b` 彻底移除（不再执行 P1-1..P1-5 修复），现行状态见页首「主题分支里程碑（2026-12-11）」与第 3 节。
+
+截至 `2026-12-10`，七大主线模块与 Phase 5 B1–B5 首轮主线修复已完成对 `main @ 03189e4` 的合入；历史分支 `feat/soft-confirmation-stop-gate`（基于 `exp/validate-tool-contracts-32way @ dcbb2c6`）曾推进 **R1–R9 工具契约 / P0 OVON `0.9 m` 基线 + `soft_confirm` 二次确认软门禁（`8310573`） + 超大源码/单测拆分（`0914143`）**。下表严格区分**“已在 CPU/单测/3–5 栋开发集 EGL 验证”**与**“尚待真包回归 / 去特权扩样 / Isaac Sim 在线物理闭环”**：
 
 | 工作线 | 当前真实状态（2026-12-10） | 下一道门槛（审查 / 扩样 / 在线闭环） |
 | --- | --- | --- |
 | 动态 SLAM | 原 `exp/slam-dynamic-and-generalize @ 5555d55` 已合入 `main`：3 层半静态驱逐、回溯剪枝与 `static_landmarks.py`；`M3DGR_Dynamic01` 因果动态滤除臂 Final `174.1 mm`（vs `glim_global 160.2 mm`） | 独立标定段冻结外参并复跑、同序列静态/动态消融与 Isaac 在线动态闭环（外部 `arena/slam-dynamic-reactivation @ 4759890` 经 Astra P1 手术后待摘取） |
 | 本体联合 EKF | 原 `exp/proprio-joint-ekf-tight-coupling @ b494469` 已合入 `main`：`localization_mapping/proprio_observer/` 6D/9D/12D-OU 联合 EKF 与 Astra A1–A5/B1–B7 修复（PyTorch 缺失环境下 `test_proprio_joint_ekf.py` 存在 3 条前置环境报错） | 与 FAST-LIVO2 / Isaac 在线联机接线，冻结松耦合对照、盲区与协方差口径后验收 |
-| 顶层 Agent + B1 Habitat + B3/B4 记忆与工具门禁 | `main @ 03189e4` 已含 B1–B4 主线与 `a1f888e + 3a14185 + ed5196c + 49b0f5b` 首轮修复（**不含外部 `eb46c0e`**）；`feat/soft-confirmation-stop-gate`（`43c5b01` 与 `8d76fab` 汇合于 `dcbb2c6` → `8310573` → `0914143`）推进 32 路 R1–R9/OVON `0.9 m`、24 路 `soft_confirm`（GOAT 3 栋 6 ep / 45 子任务 `75.56% / SPL 0.4255`；OVON 5 栋 20 ep `r=0.9m` `65.00% / SPL 0.3002`）及 `<= 105 KB` 拆分 | **`gpt-6.2-astra` 只读审查已判 `BLOCK`**：须先修复 `soft_confirm` **P1-1..P1-5**（无令牌绕过、`object_id=None` 不可兑现、软门无界重试、隐式声明重解析分叉、`r18_nogate` 实走 `modality_visual_check` 42 次），补齐拆分逐符号/旧调用方验证并收口 R9 5 项窄 `strict` 边缘；此后扩样至未见建筑与非特权控制（当前均为 `comparable_to_unprivileged_leaderboard=false`） |
+| 顶层 Agent + B1 Habitat + B3/B4 记忆（12-10 软门历史节点，12-11 已改为 `2e44f0b` 纯提醒） | `main @ 03189e4` 已含 B1–B4 主线与 `a1f888e + 3a14185 + ed5196c + 49b0f5b` 首轮修复（**不含外部 `eb46c0e`**）；12-10 `feat/soft-confirmation-stop-gate`（`8310573 → 0914143`）曾测得 GOAT `75.56% / SPL 0.4255`、OVON `65.00% / SPL 0.3002` 并完成 `<= 105 KB` 拆分，因 Astra 判 `BLOCK` 与 12-11 `536b12d` 实测截断/过杀问题已于 `2e44f0b` 彻底移除停前门禁，改用纯提醒 `AdvisoryFinishHook` + `advisories.py` | 12-11 现行纯提醒基线（`2e44f0b`）尚待独立审阅 `main..2e44f0b` 差异、补跑同输入视觉缓存开关对照、以及按去重未见建筑数、集数（目标 `OVON 120+ 集`）与子任务数分别扩样和非特权复测（当前均为 `comparable_to_unprivileged_leaderboard=false`） |
 | 离线 3D 重建与资产导出 | 原 `exp/recon-3d-mesh-assets @ 4febc3d` 已合入 `main`：`semantic_mapping/offline_recon_assets/`（Hunyuan3D 补全 + 7-DoF 对齐 + Chamfer/IoU + COLMAP/PBR 导出），**保持离线旁路** | 固定输入前缀与资产来源，完成材质指标和 Isaac USD 导入验证（外部 `arena/mesh-anchor-reprojection @ e9617ac` 经 Astra P1 手术后待摘取） |
 | 4D 活体场景图 + 具身闭环 + B2 仲裁 | 原 `feat/4d-memory-and-embodied-loop @ d334324` 已合入 `main`：`FourDMemoryBridge`、`FourDObjectTracker`、`LoopClearanceGate`、`EventDrivenTaskArbiter`、`FourDEmbodiedLoop` | 真实动态行人/目标搬移的 Isaac 联机物理闭环与动态重访存在率验收 |
 | 教程、架构图谱与工程治理 | `docs/slam-tutorial/`、`docs/agent-tutorial/`、`docs/architecture/`、`docs/plan/adr/0001–0006`、`docs/plan/research/` 已入 `main`；`0914143` 完成 `agent/` 与 `tests/unit/` 超大文件拆分（变动文件上限 `<= 105 KB`） | 持续随后续在线闭环与 `backup/b1-b3-b4-overaudited-20261205` TTL（`2026-12-12`）清理同步维护 |
@@ -99,18 +104,19 @@
 - 完成独立审阅与逐行 diff 复核；学术结果满足上述红线，性能结果有同输入基准与数值等价。
 - 更新 [README.md](../../README.md)、本文件与 [TASKS.md](TASKS.md)，把已合入能力与仍在研能力分开；由用户执行合并、tag 发布、删除和推送。
 
-## 3. 分支归属与状态（2026-12-10）
+## 3. 分支归属与状态（2026-12-11）
 
-2026-12-10 在现场 worktree 核对：`main @ 03189e4` 已吸收原 7 大主线模块与首批 Agent 记忆修复（含 `a1f888e + 3a14185 + ed5196c`，早期 `SharedHabitatSceneHost` 已在 `main`），共 24 条已合入历史分支指针待用户归档退役；新增多臂调度链由 `feat/shared-scene-high-concurrency @ 43c5b01` 与 `feat/agent-tool-contracts-and-stop-gate @ 8d76fab` 并入 `exp/validate-tool-contracts-32way @ dcbb2c6`，再推进至当前候选分支 `feat/soft-confirmation-stop-gate`（`8310573 → 0914143` + 本轮文档同步，当前 **Astra 只读结论为 `BLOCK`**）。
+2026-12-11 在工作树核对：本地 `main @ 03189e4`（本地远端跟踪引用 `origin/main @ 16864a6`）已吸收原 7 大主线模块与首批 Agent 记忆修复（含 `a1f888e + 3a14185 + ed5196c`，早期 `SharedHabitatSceneHost` 已在 `main`），`git branch --merged main`（排除 `main`）共 25 条已合入本地指针待用户归档退役；当前唯一快进候选为 `refactor/orthogonal-core-and-perf @ 2e44f0b`（基于 `feat/soft-confirmation-stop-gate @ 774eb76` 推进 Wave 0–3 正交重构、Py3.9 兼容修复与彻底退役停前门禁，领先 `main` 22 提交）。
 
 | 分支 | SHA / 状态 | 职责 / 后续处置 |
 | --- | --- | --- |
 | `main` | `03189e4` | 唯一固定集成/发布基线（已吸收七大主线及前序 Agent 基线） |
-| `feat/soft-confirmation-stop-gate` | `d36b173`（**Astra 审阅：`BLOCK`**） | `soft_confirm` 二次确认软门禁（`8310573`） + R1–R9/OVON `0.9 m` 基线（`dcbb2c6`） + 拆分（`0914143`）；须先修复 **P1-1..P1-5** 并重测，通过 Astra 复审后再合入 `main` |
-| `exp/validate-tool-contracts-32way` | `dcbb2c6`（汇合 `43c5b01 + 8d76fab`） | 32 路 8 臂 R1–R9 工具契约与 OVON `--stop-radius-m 0.9` 对照基线 |
-| `feat/agent-tool-contracts-and-stop-gate` | `8d76fab`（已汇入 `dcbb2c6`） | P0 OVON `0.9 m`、凭证门与提示词 R1–R9 对齐修复 |
-| `feat/shared-scene-high-concurrency` | `43c5b01`（已汇入 `dcbb2c6`） | 新增 `habitat_multi_arm_pool.py` 多臂共享场景调度器（复用 `main` 既有 `SharedHabitatSceneHost`） |
-| 已合入 `main @ 03189e4` 的 24 个历史指针 | 如 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring`、`exp/slam-baselines-benchmark` 等 | 代码已全量进入 `main`（`ahead=0`），清单见 [TASKS.md](TASKS.md)，待用户批量打 tag 归档或清理本地指针 |
+| `refactor/orthogonal-core-and-perf` | `2e44f0b`（领先 `main` 22，**当前待审快进候选**） | Wave 0–3 正交重构（`agent/contracts/`、`memory_ir/`、`backend.py` 拆薄与 `FactorGraph`、逐臂视觉缓存、导入环 `6 → 0`）、Py3.9/TLS 兼容与纯提醒无门禁；已完成 3 环境测试与两轮 32 路真实 EGL，待用户独立审阅是否快进合入 `main` |
+| `feat/soft-confirmation-stop-gate` | `774eb76`（历史软门祖先，`8310573` 曾判 `BLOCK`） | 保存 12-10 软门开发集与 `<= 105 KB` 大文件拆分节点；软门模块已于 `2e44f0b` 彻底移除，已收拢为候选分支历史祖先 |
+| `exp/validate-tool-contracts-32way` | `dcbb2c6`（汇合 `43c5b01 + 8d76fab`） | 32 路 8 臂 R1–R9 工具契约与 OVON `--stop-radius-m 0.9` 历史对照节点（已包含在候选分支） |
+| `feat/agent-tool-contracts-and-stop-gate` | `8d76fab`（已汇入 `dcbb2c6`） | P0 OVON `0.9 m`、因果账本与严格同模型传输加固（已包含在候选分支） |
+| `feat/shared-scene-high-concurrency` | `43c5b01`（已汇入 `dcbb2c6`） | 新增 `habitat_multi_arm_pool.py` 多臂共享场景调度器（已包含在候选分支） |
+| `git branch --merged main`（排除 `main`）共 25 条已合入本地指针 | 如 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring`、`exp/slam-baselines-benchmark` 与 `docs/sync-20261207-status-and-baselines @ d9e1e64` 等 | 代码已全量进入本地 `main @ 03189e4`（`ahead=0`；`origin/main` 仍为 `16864a6`），清单见 [TASKS.md](TASKS.md)，待用户批量打 tag 归档或清理本地指针 |
 | `feat/agent-streaming-monitor` / `feat/static-memory-streaming` | `815c81d` / `e46b718`（未合入） | 历史分叉遗留，待对照核实无独有增量后按规范归档 |
 | `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合入或清理 |
 | 外部 Arena 候选（`arena/*`） | `eb46c0e`、`e9617ac`、`4759890`、`830aac1`、`6bd2dc7`、`4ca4aae` | **均未并入 `main`**；经 Astra P1 审查/手术后按需摘取（`4ca4aae` 保持 `EXPERIMENTAL-HOLD`） |

@@ -1,6 +1,8 @@
 # 02 · Phase 5 Base 与 B1–B5 Agent / 记忆分支架构图谱（6 条分支）
 
-> 覆盖分支：`feat/static-memory-streaming`（Phase 5 Base，`e46b718`）、**B1** `feat/agent-habitat-benchmarks`（当前工作区含最新修复）、**B2** `feat/agent-streaming-monitor`（`815c81d`）、**B3** `feat/memory-hybrid-store-build`（`4a0ca70`）、**B4** `feat/memory-tree-graph-retrieval`（`3c19618`）、**B5** `exp/recon-3d-mesh-assets`（`4febc3d`）。
+> 2026-12-11 代码定位。Habitat 导航结束在 `2e44f0b` 已取消阻塞式停前门禁，由 `agent/tools/verifiers.py` 的 `AdvisoryFinishHook`（保留 `ObjectNavFinishVerifier` 兼容别名，`allowed=True` 恒放行、零 GT `semantic_sensor` 读取）记录只读诊断，同文件 `ReportFinishVerifier` 仍校验报告摘要；前置提醒来自 `agent/tools/embodied_tools/advisories.py`；4D 动态防碰撞使用独立的 `agent/runtime/loop_clearance_gate.py`。下文 12-03 图谱中的 `_finalize_gate_result`、`target_surface_too_far` 阻塞门禁逻辑及后续曾引入的 `soft_confirmation.py`、`stop_pipeline/`、`runner_credentials.py`、`verifier_surface_checks.py` 均已于 `2e44f0b` 彻底删除。在现行 `habitat_official_episodes.py` 中，模式参数 `--stop-gate-mode` 经 `normalize_stop_gate_mode` 统一归一为 `"advisory"`。相邻布尔参数 `--pre-stop-sensor-gate` 则固定置为 `pre_stop_sensor_gate = False`。此外，Wave 2/3 新增跨平台契约 `agent/contracts/`（`world.py`、`tools.py`、`benchmark.py`）、共享视觉缓存 `agent/adapters/scene_vision_cache.py` 与统一时空记忆日志 `localization_mapping/semantic_mapping/memory_ir/`（`events.py`、`log.py`、`views.py`）；历史图中的哨兵与异步客户端已迁至 `agent/runtime/sentinel_transport.py`；旧 `planning/exploration/habitat_memory_runner/` 已退役，现行评测入口为 `scripts/run_habitat_agent_eval.py`、`scripts/run_habitat_official_benchmark.py` 与 `scripts/run_shared_scene_ablation_pool.py`。以下保留 12-03 历史分支的符号、阈值与排障图。
+
+> 覆盖分支：`feat/static-memory-streaming`（Phase 5 Base，`e46b718`）、**B1** `feat/agent-habitat-benchmarks`（12-03 工作区状态）、**B2** `feat/agent-streaming-monitor`（`815c81d`）、**B3** `feat/memory-hybrid-store-build`（`4a0ca70`）、**B4** `feat/memory-tree-graph-retrieval`（`3c19618`）、**B5** `exp/recon-3d-mesh-assets`（`4febc3d`）。
 > 派生关系：`Base -> B1`、`Base -> B2`、`Base -> B3 -> B4`、`Base -> B3 -> B5`。
 
 ---
@@ -85,12 +87,12 @@ flowchart TD
 | `localization_mapping/semantic_mapping/hierarchical_memory/store.py` | `HierarchicalMemoryStore` | `failure_invalidation_shift_m=0.25`, `default_blacklist_radius_m=0.65`, `same_floor_dz_m=1.0`, `fusion_radius_m=0.75` | 位姿未变不增 `map_revision`；`diagnostic_metrics()` 含 `repeat_failure_rate` |
 | `localization_mapping/semantic_mapping/hierarchical_memory/retrieval.py` | `coarse_to_fine_search` / `verify_stop_claim` | `confidence_margin_threshold=0.22`, `confidence_min_score=65.0`, `top1_conf<0.65`, `spatial_nms_m=0.8` | 触发 `needs_l3_verification=True` 与 `l3_verify_rgb_paths`；计数 `premature_stop_rejects` |
 | `perception/vision_tools.py` | `VisionToolClient` / `ground_mask_with_depth` | 默认限 loopback，响应上限 `16MB`，前景 25 分位深度锚定，`min_valid_pixels=16` | 非 loopback 未设 `allow_remote` 抛 `ValueError`；超时 fail-open 记 `last_error` |
-| `planning/exploration/waypoint_mailbox.py` | `submit` / `ReceiptCursor` | `flock` 互斥写，`ttl_s in [1,120]`，`maneuver` 限 `|lat|<=0.05`, `|yaw|<=0.15` | 半行 JSON 进 `remainder` |
+| `planning/exploration/waypoint_mailbox.py` | `submit` / `ReceiptCursor` | `flock` 互斥写，`ttl_s in [1,120]`，`maneuver` 限 `\|lat\|<=0.05`, `\|yaw\|<=0.15` | 半行 JSON 进 `remainder` |
 
 ---
 
 <a id="b1-featagent-habitat-benchmarks"></a>
-## 二、B1 (`feat/agent-habitat-benchmarks`, 当前最新实现)
+## 二、B1 (`feat/agent-habitat-benchmarks`, 12-03 实现)
 
 ### 2.1 模块图
 

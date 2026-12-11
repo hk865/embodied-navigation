@@ -1,14 +1,25 @@
 # 活跃分支测试与验收计划（TEST_PLANS）
 
-> 盘点日期：2026-12-10 · 注：本文件第 1–2 节以下为 `2026-11-22` Phase 4 历史验收对照记录（所涉分支均已合入或归档）；当前 `main @ 03189e4` 与候选分支 `feat/soft-confirmation-stop-gate @ 0914143` 的最新实测基线与测试入口，以 [AGENTS.md](../../AGENTS.md)、[BASELINES.md](BASELINES.md)、[TASKS.md](TASKS.md) 及 [tests/README.md](../../tests/README.md) 为准。
+> 2026-12-11 盘点。固定基线 `main @ 03189e4`，候选 `refactor/orthogonal-core-and-perf @ 2e44f0b`，由用户审阅是否快进。 第 1–6 节保留 11 月至 12 月初的专项计划。
+
+## 12-11 候选验收范围
+
+| 环境 | 验证范围 | `2e44f0b` 实测 |
+| --- | --- | --- |
+| Habitat Python 3.9.19 | `compileall -q src scripts`；45 个运行时单测模块 | 编译退出 0；540/540 通过，零失败、错误或跳过 |
+| 系统 Python 3.12 | `compileall -q src scripts tests`；架构守护 | 编译退出 0；守护 5/5 通过 |
+| 系统 Python 3.12 | 全量单元 / 回归 | 单元 1,447 条，1,437 通过、7 项环境跳过、3 项因 `test_proprio_joint_ekf.py` 缺 `torch` 报错，零断言失败；回归 60 条，57 通过、3 项 `FloorSessionRepair` 缺 CPU USD 绑定跳过，零失败 |
+| `envs/vision-tools`，PyTorch 2.7 | 5 个 `test_proprio_*` 套件 | 29 条，28 通过，`test_frozen_policy_parity` 跳过，零失败 |
+
+两轮 EGL 已完成，[成绩与收据](BASELINES.md)按半径、终止原因及并发条件分别记录。按仓库删包规则，`2e44f0b` 已在提交信息点名移除 8 个纯门禁测试文件（7 个 `test_*.py` + `stop_gate_test_fixtures.py`），Wave 2 移除 `test_static_task_suite.py`；现行 `tests/unit/` 共 158 个 `.py`（143 个 `test_*.py` + 15 个辅助/fixture 模块），`tests/regression/` 共 5 个 `.py`。后端 `FactorGraph` 拆分后仍需 12-04/05 真实 bag 回归，V4 启动壳、动态场景与本体在线接线仍需 Isaac 验证，非特权执行器与跨未见建筑扩样（分别按去重建筑数、集数与子任务数验收）亦待实测。[复跑入口](../../tests/README.md) · [待验清单](TASKS.md)
 
 本文件原定回答两件事：Phase 3/4 分支合入 `main` 前的离线/实机门槛，以及 Phase 4 SLAM 后端各分支横向对照规则。
 
 ---
 
-## 0. 所有分支通用的合入底线（强制门禁，2026-12-10 口径）
+## 0. 所有分支通用的合入底线（强制门禁，2026-12-11 口径）
 
-任何分支向 `main` 发起审阅/合并前，必须在仓库根通过：
+任何分支向 `main` 发起审阅/合并前，必须在仓库根执行以下全量检查命令并逐项核对相对起点的失败名单（无新增失败或异常）：
 
 ```bash
 git diff --check
@@ -17,7 +28,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 ```
 
-- **单测/回归失败名单相对起点不得新增**（`main @ 03189e4` 沿用 `52289fd` 基线：`tests/unit` 1,340 条中 1,330 通过 / 7 跳过 / 3 条缺 `torch` 前置错误，`tests/regression` `60 条中 57 通过、3 跳过、0 失败`；`feat/soft-confirmation-stop-gate @ 0914143` 拆分：`tests/unit` **1,476 条**中 1,466 通过 / 7 跳过 / 3 条缺 `torch` 错误，`tests/regression` `60 条中 57 通过、3 跳过、0 失败`；`d36b173` 最新复跑另见未改动 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错 1 条）。
+- **单测/回归失败名单相对起点不得新增**（当前候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 三环境基线：Py3.9.19 `540/540`；Py3.12 `guards 5/5`、`tests/unit` `1,447` 条中 `1,437` pass / `7` 环境 skip / `3` 缺 `torch` 错 / `0` 断言失败、`tests/regression` `60` 条中 `57` pass / `3` skip / `0` fail；PyTorch 2.7 `29` 条中 `28` pass / `1` skip / `0` fail。历史基线：`main @ 03189e4` 沿用 `52289fd` `unit 1,330/1,340`、`reg 57/60`；`0914143` 拆分 `1,466/1,476`、`reg 57/60`；`d36b173` 当时复跑另见未改动 `test_planar_ba_launcher_wiring` `grace_window` 锁释放报错 1 条）。
 - 严禁通过删除/放松旧断言、加 skip 或调大超时来换取通过。
 - CPU 测试通过、进程退出码 0 **不等于**仿真或实机物理到达验收。
 

@@ -1,6 +1,17 @@
 # 全分支新增特性与动态/记忆专项实验设计（2026-12-03）
 
-> 本文档与 [活跃分支测试计划 TEST_PLANS](TEST_PLANS.md)（聚焦 Phase 4 `D1/D2/D3` SLAM 后端稳健化基线）**互补**：专门针对当前 16 条活跃分支的新增特性设计受控验证与消融实验，重点突出**动态环境感知-记忆-流式仲裁闭环（E-DYN-1 至 E-DYN-5）**、**跨代记忆与 3D/4D 表征消融（E-MEM-1 至 E-MEM-4）**、**Habitat B1 分层评测矩阵（E-B1）**与 **V4 SLAM 滑窗联合 BA 验证（E-SLAM-V4）**。
+## 2026-12-11 已执行的两轮对照
+
+收据根为 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`。读取每轮的 `pipeline_*_done.json` 核对提交和退出码，再查 `ablation_scorecard.md` 与 `arms/*/summary.json`。
+
+| 批次目录 | 提交与条件 | 实测与解释 |
+| --- | --- | --- |
+| `20261211-post-4wave-soft32/` | `536b12d`，6 臂、`workers=32 / scenes=4 / --max-llm-concurrency 24`、软门；`surround4` + `privileged_navmesh_follower`，`comparable_to_unprivileged_leaderboard=false` | 相对 12-10（`24 workers / 3 scenes`），各对应臂观测到 GOAT 每轮工具耗时下降 **44.4%–70.0%**，出现 23 次确认令牌丢失与 210 个超时空轮。 |
+| `20261211-advisory-no-gate-4arm/` | `2e44f0b`，4 臂、`workers=32 / scenes=4 / --max-llm-concurrency 24`、纯提醒无门禁；`surround4` + `privileged_navmesh_follower`，`comparable_to_unprivileged_leaderboard=false` | `129/129` 次结束放行，**486 份工具回执送达 559 条提醒**，观测 18 个空轮，传输终止与崩溃均为零。两轮同时改变代码、结束策略、实验臂组成及外部负载条件，重构独立净贡献待同配置对照。 |
+
+分半径成绩、同臂成本与开发子集限制见[实测台账](BASELINES.md)。以下保留 12-03 的实验设计与排期；**2026-12-11 口径注**：Wave 2（`74884cc`）已将记忆入口统一为 `memory_ir/` 并退役 `eval_static_task_suite.py` / `run_habitat_memory_eval.py`，`2e44f0b` 已彻底移除 `soft_confirmation.py` / `stop_pipeline/` / `verifier_surface_checks.py` / `runner_credentials.py`。在现行 `habitat_official_episodes.py` 中，布尔参数 `--pre-stop-sensor-gate` 固定置为 `pre_stop_sensor_gate = False`。模式参数 `--stop-gate-mode` 则由 `normalize_stop_gate_mode` 统一归一为 `"advisory"`，`ObjectNavFinishVerifier` 即 `AdvisoryFinishHook` 兼容别名，恒返回 `allowed=True`。当前后续实验优先切回 Wave 3 拆分 `FactorGraph` 后的 12-04/05 真实 bag 同输入 SLAM 回归与通用 2.5D/房间拓扑空间理解。
+
+> 本文档与 [活跃分支测试计划 TEST_PLANS](TEST_PLANS.md)（聚焦 Phase 4 `D1/D2/D3` SLAM 后端稳健化基线）**互补**：专门针对当时 16 条活跃分支的新增特性设计受控验证与消融实验，重点突出**动态环境感知-记忆-流式仲裁闭环（E-DYN-1 至 E-DYN-5）**、**跨代记忆与 3D/4D 表征消融（E-MEM-1 至 E-MEM-4）**、**Habitat B1 分层评测矩阵（E-B1）**与 **V4 SLAM 滑窗联合 BA 验证（E-SLAM-V4）**。
 >
 > 合规红线：严禁使用环境变量做功能开关；严禁在正式探索或闭环停前门控中使用仿真真值；所有运行产物落盘至 `$PROJECT_DATA_ROOT/embodied-navigation/runs/<批次>/<run-id>/` 并附 `manifest.json`。
 

@@ -1,12 +1,18 @@
-# 全分支架构图谱与数据流排障索引（2026-12-10 说明）
+# 全分支架构图谱与数据流排障索引（2026-12-11 说明）
 
-> **时效同步说明（2026-12-10）**：本目录第 01–04 篇详文撰写于 `2026-12-03` 集成合龙前，保留各分支当时源码深度剖析与数据流排障图。截至 `2026-12-10`，图中 `V4-PlanarBA`、`B6`、`Proprio`、`B1–B8` 主干源码均已合入 `main @ 03189e4`，且候选分支 `feat/soft-confirmation-stop-gate` 已完成 `agent/` 目录与 `tests/unit/` 的模块拆分（最新目录树与文件行数见 [src/embodied_navigation/agent/README.md](../../src/embodied_navigation/agent/README.md) 与 [docs/plan/TASKS.md](../plan/TASKS.md)）。
+2026-12-11 盘点。固定基线 `main @ 03189e4`，候选 `refactor/orthogonal-core-and-perf @ 2e44f0b`，由用户审阅是否快进。01–04 篇为 12-03 分支图谱，下列现行架构与文件定位适用于候选代码头：
+
+- **4-Wave 正交重构全貌（`95d3f6a` → `d806538` → `74884cc` → `94f8a63` → `2e44f0b`）**：
+  - **后端可组合拆分与共享几何**：`localization_mapping/backend/backend.py` 由 2,560 行拆薄为 301 行编排入口，沿调用方向依次拆分出点云预处理 `scan_preprocessor.py`、回环提议 `loop_proposer.py`、验证 `verifier.py`、因子图 `factor_graph.py`、优化器 `optimizer.py`、会话状态 `session.py`、严格配置 `config.py` 与指标助手 `trajectory_metrics.py`；原 `common/geometry.py` 拆为 `common/geometry/`（`camera.py`、`lie.py`、`pose_buffer.py`、`rigid.py`，其中 `wrap_angle` 与 `quaternion_matrix` 位于 `rigid.py`）。[后端源码](../../src/embodied_navigation/localization_mapping/backend/)
+  - **统一时空记忆日志与旧运行器退役**：新增 `localization_mapping/semantic_mapping/memory_ir/`（`events.py`、`log.py`、`views.py` —— `SpatioTemporalMemoryLog` + 6 个 `MemoryView`），同步退役旧 `planning/exploration/habitat_memory_runner/` 与 `static_task_suite.py`。
+  - **跨平台契约、逐臂视觉缓存与去门禁纯提醒（`2e44f0b`）**：新增跨平台协议包 `agent/contracts/`（`world.py`、`tools.py`、`benchmark.py`）与跨会话共享视觉缓存 `agent/adapters/scene_vision_cache.py`；彻底删除停前门禁模块（`stop_pipeline/`、`soft_confirmation.py`、`runner_credentials.py`、`verifier_surface_checks.py`），改由 `agent/tools/verifiers.py` 的 `AdvisoryFinishHook`（保留 `ObjectNavFinishVerifier` 兼容别名，`allowed=True` 恒放行、零 GT `semantic_sensor` 读取；同文件 `ReportFinishVerifier` 仍校验报告摘要）配合 `agent/tools/embodied_tools/advisories.py` 前置 `reminders` 提示；4D 动态防碰撞仍独立使用 `agent/runtime/loop_clearance_gate.py`。 [现行 Agent 目录](../../src/embodied_navigation/agent/README.md)
+  - **结构守护指标（由 `tests/unit/test_architecture_guards.py` 校验）**：生产与脚本模块多模块导入环 **`6 → 0`**（`cycles=0`）；实测最长 Python CLI 为 **289 行**（`scripts/run_shared_scene_ablation_pool.py`，守护普通脚本上限 **290 行**、仓库红线 300 行）；恢复 Habitat Python 3.9 兼容。
 
 > 本目录系统梳理本仓库（D 路径 Isaac/DynaNav 主线、V4 SLAM 后端演进、本体运动观测器训练、Phase 5 Base 与 B1–B5 Agent/记忆支线、以及 4D 语义感知与主动 SLAM 分支）的**真实模块结构、端到端数据流、关键门控与边界回退路径**。所有符号、文件路径与阈值均核对自对应分支真实源码，便于故障定位与合入对齐。
 
 ---
 
-## 1. 全仓库活跃分支谱系总览
+## 1. 12-03 历史活跃分支谱系总览
 
 ```mermaid
 flowchart LR
@@ -84,7 +90,7 @@ flowchart TB
 | **真值物理隔离门** | 禁止在正式探索与闭环控制中输入 `ground_truth`、`truth_*`、`simulation_truth`、`lidar_rtx` 原始真值点云；停前校验器严禁读取 `semantic_sensor` | 直接抛出 `ValueError` 或测试 `AssertionError` | [01](01-mainline-and-slam-branches.md)、[02](02-agent-and-memory-branches-b1-b5.md) |
 | **因果时间戳单调性** | 历史点云/特征 `learned_ns >= timestamp_ns`；查询 `observation_time_ns <= step_time_ns`；回环 `pose_revision` 单调非减 | `ValueError` 或压入 `_deferred_observations` / 标为 `stale` | [02](02-agent-and-memory-branches-b1-b5.md)、[03](03-4d-and-active-slam-branches.md) |
 | **反手抢占与 `action_epoch` 一致性** | 所有 `preempt=True` 请求携带严格递增 `action_epoch`；邮箱旧 `epoch` 一律拒收并触发 `action_preempted` 与 PCT 子进程 `terminate()` | `request_rejected(stale_action_epoch)` 或 `superseded_by_newer_action` | [03](03-4d-and-active-slam-branches.md) |
-| **运行期不发终止 `STOP` 原则** | 异步探索（B2 / 4D Loop）运行期即使哨兵建议 `STOP`，在仲裁侧也强制降级为可恢复 `cancel(recoverable=True)`；B1 正式评测由 `ObjectNavFinishVerifier` 控制 | `suppressed_stop_safe_brake_phase` 或 `target_surface_too_far` | [02](02-agent-and-memory-branches-b1-b5.md)、[03](03-4d-and-active-slam-branches.md) |
+| **运行期不发终止 `STOP` 原则** | 异步探索（B2 / 4D Loop）运行期即使哨兵建议 `STOP`，在仲裁侧也强制降级为可恢复 `cancel(recoverable=True)`；B1 正式评测在 12-03 历史版由 `ObjectNavFinishVerifier` 门控（`2e44f0b` 起已改为 `AdvisoryFinishHook` 恒放行、零 GT 读取并由 `advisories.py` 前置提醒） | `suppressed_stop_safe_brake_phase`（12-03 历史门禁另含 `target_surface_too_far`） | [02](02-agent-and-memory-branches-b1-b5.md)、[03](03-4d-and-active-slam-branches.md) |
 | **评测分母与配置防篡改** | B1 使用 `manifest.json`（含 `episode_sha256`）与 `__dupN` 去重路径对账；`run_official_benchmark` 严格比对 `run_config` 后才允许断点续跑 | `replay_run_directory` 输出 `stale` / `duplicate` / `corrupt` / `missing` | [02](02-agent-and-memory-branches-b1-b5.md#b1-featagent-habitat-benchmarks) |
 
 > 学术评测边界：当前 Habitat 评测使用 `privileged_navmesh_follower` 特权执行器与抽样 episode，定位为“官方数据抽样上的特权执行器高层决策研究”，不可直接与无特权官方榜单横向对比；`dual_gate_1_8m` 为内部诊断指标，ObjectNav 默认 profile 为 `hm3d_objectnav_v2`（`0.25 m`）。
