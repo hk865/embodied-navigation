@@ -95,7 +95,7 @@ class TestStreamingTaskAgent(unittest.TestCase):
         self.assertEqual(img, "/tmp/f1_local.png")
         self.assertEqual(len(cands), 1)
 
-    def test_closed_loop_runner_rejects_premature_stop_then_succeeds(self) -> None:
+    def test_closed_loop_runner_queries_moves_then_stops_with_measured_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             mailbox = run_dir / "capture" / "interactive"
@@ -162,12 +162,8 @@ class TestStreamingTaskAgent(unittest.TestCase):
             try:
                 planner = _ScriptedPlanner(
                     [
-                        # Step 1: premature STOP before reaching target -> rejected by gate
-                        TaskDecision(
-                            action="stop_claim",
-                            target_label="whiteboard",
-                            reason="premature guess",
-                        ),
+                        # 先查记忆，再移动和结束，核对测距与模拟器停机回执。
+                        TaskDecision(action="query_memory", query="whiteboard"),
                         # Step 2: move to candidate F1 and spot whiteboard 1.0 m ahead
                         TaskDecision(
                             action="goto_candidate",
@@ -258,8 +254,9 @@ class TestStreamingTaskAgent(unittest.TestCase):
                     report["steps"][-1]["execution"]["range_source"],
                     "height_chart_lidar_raycast",
                 )
-                # Premature STOP on step 1 was caught and rejected!
-                self.assertEqual(report["memory_diagnostics"]["premature_stop_rejects"], 1)
+                self.assertTrue(report["stop_called"])
+                self.assertTrue(report["stop_confirmed"])
+                self.assertEqual(report["memory_diagnostics"]["premature_stop_rejects"], 0)
                 self.assertTrue((run_dir / "static_task_report.json").is_file())
                 self.assertTrue((run_dir / "hierarchical_memory.json").is_file())
             finally:

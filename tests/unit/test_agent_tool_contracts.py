@@ -107,23 +107,23 @@ class TestAgentToolContracts(AgentToolContractsBase):
             self.assertIsNone(nav_far.payload["candidate_rank"])
             self.assertAlmostEqual(captured_goals[-1][0], 7.1, delta=0.05)
 
-            # 5) 同一对象坐标漂移 > 1.0m 时，兜底 finish_task 必须拒绝 (allowed=False) 并回显漂移告警
+            # 5) 同一对象坐标漂移 > 1.0m 时，兜底 finish_task 应接受声明并回显漂移告警
             daemon.memory.graph.objects[n3.object_id].world_center_xyz = (3.5, 0.0, 0.8)
             fin_drift = handlers["finish_task"](
                 ToolCall("f_drift", "finish_task", {"object_id": n3.object_id, "target_label": "refrigerator"})
             )
-            self.assertFalse(fin_drift.payload["allowed"])
-            self.assertEqual(fin_drift.payload["reason"], "target_id_reassigned_or_drifted")
+            self.assertTrue(fin_drift.payload["allowed"])
+            self.assertIn("target_id_reassigned_or_drifted", fin_drift.payload["advisories"])
             self.assertEqual(fin_drift.payload["resolved_object_id"], n3.object_id)
             self.assertTrue(fin_drift.payload["id_reassigned_warning"])
             self.assertGreater(float(fin_drift.payload["coordinate_drift_m"]), 1.0)
 
-            # 6) 未知 ID、前沿 F1（无持久 object_id）与冲突 ID（object_id vs target_id）均必须在兜底 finish_task 被拒绝
+            # 6) 未知 ID、前沿 F1（无持久 object_id）与冲突 ID（object_id vs target_id）均在结束回执中保留诊断
             fin_unknown = handlers["finish_task"](
                 ToolCall("f_unk", "finish_task", {"object_id": "obj_missing_999"})
             )
-            self.assertFalse(fin_unknown.payload["allowed"])
-            self.assertEqual(fin_unknown.payload["reason"], "unresolved_target_identifier")
+            self.assertTrue(fin_unknown.payload["allowed"])
+            self.assertIn("unresolved_target_identifier", fin_unknown.payload["advisories"])
 
             orig_cands = daemon.current_candidates
             daemon.current_candidates = lambda target: [
@@ -134,14 +134,14 @@ class TestAgentToolContracts(AgentToolContractsBase):
                 ToolCall("f_front", "finish_task", {"target_id": "F1"})
             )
             daemon.current_candidates = orig_cands
-            self.assertFalse(fin_frontier.payload["allowed"])
-            self.assertEqual(fin_frontier.payload["reason"], "unresolved_target_identifier")
+            self.assertTrue(fin_frontier.payload["allowed"])
+            self.assertIn("unresolved_target_identifier", fin_frontier.payload["advisories"])
 
             fin_conflict = handlers["finish_task"](
                 ToolCall("f_conf", "finish_task", {"object_id": n1.object_id, "target_id": n2.object_id})
             )
-            self.assertFalse(fin_conflict.payload["allowed"])
-            self.assertEqual(fin_conflict.payload["reason"], "conflicting_target_identifiers")
+            self.assertTrue(fin_conflict.payload["allowed"])
+            self.assertIn("conflicting_target_identifiers", fin_conflict.payload["advisories"])
 
             # 7) 有效且未漂移的持久 object_id 可正常通过兜底 finish_task
             fin_ok = handlers["finish_task"](

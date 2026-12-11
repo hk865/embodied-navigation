@@ -67,10 +67,12 @@ from embodied_navigation.agent.runtime import (
     validate_stop_with_4d_memory,
 )
 from embodied_navigation.agent.tools import (
+    AdvisoryFinishHook,
     ObjectNavFinishVerifier,
     ReportFinishVerifier,
     build_agent_tools,
     format_agent_candidates,
+    measure_detection_foreground_surface,
 )
 
 __all__ = [
@@ -101,6 +103,7 @@ __all__ = [
     "LoopClearanceGate",
     "MotionFrameIndex",
     "OFFICIAL_BENCHMARKS",
+    "AdvisoryFinishHook",
     "ObjectNavFinishVerifier",
     "OfficialEpisodeSpec",
     "OfficialGoalObject",
@@ -125,6 +128,7 @@ __all__ = [
     "export_episodes_manifest",
     "format_agent_candidates",
     "load_official_episodes",
+    "measure_detection_foreground_surface",
     "pose_from_xyz_yaw",
     "resolve_agent_thinking",
     "run_concurrent_scene_sessions",

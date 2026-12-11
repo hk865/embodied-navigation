@@ -11,7 +11,6 @@ from typing import Any, Callable, Sequence
 from embodied_navigation.agent.contracts import MemoryWorldPort, SpatialMemoryPort, ToolPlugin, ToolRegistry
 from embodied_navigation.agent.tools.embodied_tools.builder import build_world_memory_tools
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
-from embodied_navigation.agent.tools.stop_pipeline.policies import BoundStopPolicy
 from embodied_navigation.agent.runtime import (
     ActiveTaskSegment,
     AgentRunResult,
@@ -19,7 +18,7 @@ from embodied_navigation.agent.runtime import (
     DynamicOccupancy,
     EmbodiedAgentRuntime,
     EventDrivenTaskArbiter,
-    FinishCheckResult,
+    BeforeFinishHook,
     ImageAttachment,
     LocalizationHealth,
     PrefixStableContextManager,
@@ -48,7 +47,7 @@ DYNANAV_AGENT_SYSTEM_PROMPT = (
     "2. If `navigate_to` returns `status='interrupted_for_replan'` with `recoverable=true`, "
     "the previous waypoint was cleanly cancelled without ending the run: inspect the updated "
     "pose/candidates/arbiter context and choose a new waypoint or maneuver.\n"
-    "3. Call `finish_task` ONLY when the task goal is satisfied."
+    "3. Use your own judgment about goal identity and position. Calling `finish_task` immediately ends the task."
 )
 
 
@@ -71,7 +70,7 @@ class DynaNavAdapter:
         poll_interval_s: float = 0.02,
         memory_store: SpatialMemoryPort | None = None,
         memory_world: MemoryWorldPort | None = None,
-        stop_policy: BoundStopPolicy | None = None,
+        stop_policy: BeforeFinishHook | None = None,
         tool_plugins: Sequence[ToolPlugin] = (),
         backend_status_path: str | Path | None = None,
         candidates_provider: Callable[[dict[str, Any] | None], Sequence[dict[str, Any]]] | None = None,
@@ -1221,7 +1220,7 @@ class DynaNavAdapter:
             return ToolResult(
                 call_id=call.call_id,
                 name=call.name,
-                payload={"allowed": True, "reason": "finish_task", **call.arguments},
+                payload={**call.arguments, "allowed": True, "reason": "finish_task"},
             )
 
         tools = [
@@ -1283,7 +1282,7 @@ class DynaNavAdapter:
             (
                 ToolSpec(
                     name="finish_task",
-                    description="Declare task completion when goal criteria are met.",
+                    description="Immediately end the current task.",
                     parameters={
                         "type": "object",
                         "properties": {
@@ -1317,7 +1316,7 @@ class DynaNavAdapter:
         initial_task_prompt: str,
         system_prompt: str = DYNANAV_AGENT_SYSTEM_PROMPT,
         active_target_getter: Callable[[], str] | None = None,
-        before_finish_hook: Callable[[ToolCall], FinishCheckResult] | None = None,
+        before_finish_hook: BeforeFinishHook | None = None,
         max_context_tokens: int = 200_000,
         soft_compaction_tokens: int = 155_000,
         allowed_image_roots: Sequence[str | Path] | None = None,
@@ -1368,7 +1367,7 @@ class DynaNavAdapter:
         initial_task_prompt: str | None = None,
         initial_observation_text: str = "",
         system_prompt: str = DYNANAV_AGENT_SYSTEM_PROMPT,
-        before_finish_hook: Callable[[ToolCall], FinishCheckResult] | None = None,
+        before_finish_hook: BeforeFinishHook | None = None,
         max_turns: int | None = None,
         terminate_on_complete: bool = False,
     ) -> AgentRunResult:

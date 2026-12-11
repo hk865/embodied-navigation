@@ -34,7 +34,7 @@
 
 ```bash
 PYTHONPATH=src python3 -B -m compileall -q src scripts tests
-PYTHONPATH=src:tests/unit python3 -B -m unittest test_architecture_guards test_world_transport_conformance test_benchmark_scorer_conformance test_pre_stop_gate_conformance test_memory_ir_conformance test_dynanav_agent test_explore_waypoint_client test_slam_backend_backend
+PYTHONPATH=src:tests/unit python3 -B -m unittest test_architecture_guards test_world_transport_conformance test_benchmark_scorer_conformance test_advisory_finish_and_reminders test_memory_ir_conformance test_dynanav_agent test_explore_waypoint_client test_slam_backend_backend
 PYTHONPATH=src python3 -B -m unittest discover -s tests/unit
 PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 ```
@@ -171,8 +171,7 @@ tests/
 | [`agent_tool_contracts_fixtures.py`](unit/agent_tool_contracts_fixtures.py) | `0914143` 拆分出的 Agent 工具契约与因果信念转换共享桩 | `agent_tool_contracts` fixture |
 | [`b1_b3_b4_test_fixtures.py`](unit/b1_b3_b4_test_fixtures.py) | `0914143` 拆分出的 B1+B3+B4 集成与等价性测试共享桩 | `b1_b3_b4` fixture |
 | [`llm_transport_test_fixtures.py`](unit/llm_transport_test_fixtures.py) | `0914143` 拆分出的 LLM 传输、指标与记分卡测试共享桩 | `llm_transport` fixture |
-| [`prompt_stop_test_fixtures.py`](unit/prompt_stop_test_fixtures.py) | `0914143` 拆分出的 R1–R9 停止契约与并发/账本测试共享桩 | `prompt_stop` fixture |
-| [`stop_gate_test_fixtures.py`](unit/stop_gate_test_fixtures.py) | `0914143` 拆分出的停前门控与评测不变量测试共享桩 | `stop_gate` fixture |
+| [`prompt_stop_test_fixtures.py`](unit/prompt_stop_test_fixtures.py) | 自主结束和跨子任务记忆测试共用的 RGB-D 仿真替身 | `prompt_stop` fixture |
 
 ### `tests/unit/` Phase 4/5 与 `0914143` 拆分增量总览（共 80 个新增/拆分 `test_*.py`，截至 2026-12-10）
 

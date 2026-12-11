@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
+import json
 import math
 from pathlib import Path
 import re
@@ -14,6 +14,7 @@ import numpy as np
 from embodied_navigation.agent.contracts.world import EpisodeHostPort, VisionBackend, VisionProvider
 from embodied_navigation.agent.contracts.tools import ToolPlugin, ToolRegistry
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
+from ..habitat_official_episodes_data import normalize_stop_gate_mode
 from ..habitat_episode_metrics import daemon_episode_metrics, merge_runtime_metrics_from_episode
 from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     EXECUTOR_MODE,
@@ -22,6 +23,10 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     create_habitat_sim,
     eval_gt_proximity,
     empty_radius_flags,
+    load_rgb_array,
+    record_accepted_viewpoint_stop,
+    resolve_localized_reference_crop,
+    save_localized_reference_crop,
     render_reference_goal_image,
     run_on_sim,
 )
@@ -41,19 +46,16 @@ from embodied_navigation.agent.runtime import (
     ImageAttachment,
     OpenCodeToolChatClient,
     PrefixStableContextManager,
-    ToolResult,
 )
 from embodied_navigation.agent.tools import (
-    ObjectNavFinishVerifier,
+    AdvisoryFinishHook,
     build_agent_tools,
     build_compact_map_digest,
     build_dual_radius_summary,
     evaluate_subtask_parity,
     normalize_approach_profile,
-    normalize_ingest_views,
     normalize_map_feed_mode,
     normalize_memory_backend,
-    normalize_surround_mode,
     render_map_attachments,
     render_surround_images,
     resolve_ingest_and_surround_modes,
@@ -64,19 +66,7 @@ from embodied_navigation.agent.tools.embodied_tools.navigation import (
     enrich_candidates_for_tool,
 )
 from embodied_navigation.agent.tools.observation_views import ObservationFrameStore
-from embodied_navigation.agent.tools.stop_pipeline.policies import (
-    BoundedAttemptBudget, BypassPolicy, SoftConfirmPolicy, select_policy,
-)
-from embodied_navigation.agent.tools.stop_pipeline.types import EvidenceCollector, Predicate
 from embodied_navigation.common.runtime_io import atomic_write_json
-from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
-    classify_target_morphology,
-    confusable_sets_for_target,
-    is_confusable_label,
-    label_morphology_match,
-    normalize_label_tokens,
-)
-from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     HabitatSubtaskSpec,
@@ -84,26 +74,9 @@ from embodied_navigation.planning.exploration.habitat import (
     compute_spl,
 )
 
-
-# 兼容再导出：保持拆分前 runner 模块的完整导入面
 from .runner_belief_sync import (
     reset_subtask_rank_bindings,
-    query_belief_status_as_of,
     invalidate_subtask_confirmed_beliefs,
-)
-from .runner_credentials import (
-    resolve_finish_claimed_oid,
-    has_competing_confusor_detection,
-    matching_target_detections,
-    is_object_belief_active_for_target,
-    resolve_unique_detection_object_id,
-    load_rgb_array,
-    resolve_localized_reference_crop,
-    save_localized_reference_crop,
-    evaluate_inspect_vision_receipt,
-    publish_disambiguation_credential,
-    detect_explicit_visual_contradiction_for_object,
-    evaluate_subtask_verification_tool,
 )
 
 
@@ -121,8 +94,8 @@ class HabitatAgentRunner:
         memory_carryover: bool = True,
         stop_advances_subtask: bool = False,
         pre_stop_sensor_gate: bool = False,
-        stop_gate_mode: str = "strict",
-        max_pre_stop_rejects: int = 2,
+        stop_gate_mode: str = "advisory",
+        max_pre_stop_rejects: int = 0,
         reset_occupancy_per_subtask: bool = False,
         vision_client: VisionBackend | None = None,
         vision_provider: VisionProvider | None = None,
@@ -150,12 +123,11 @@ class HabitatAgentRunner:
         tool_plugins: Sequence[ToolPlugin] = (),
         gpu_device_id: int = 0,
         seed: int = 42,
-        evidence_collectors: Sequence[EvidenceCollector] = (),
-        evidence_predicates: Sequence[Predicate] = (),
-        max_soft_confirm_attempts: int = 8,
+        evidence_collectors: Sequence[Any] = (),
+        evidence_predicates: Sequence[Any] = (),
+        max_soft_confirm_attempts: int = 0,
     ) -> None:
-        if stop_gate_mode not in ("strict", "soft_confirm"):
-            raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")
+        self.stop_gate_mode = normalize_stop_gate_mode(stop_gate_mode)
         self.scene_dataset_config = str(scene_dataset_config)
         self.scene_id = str(scene_id)
         self.tool_plugins = tuple(tool_plugins)
@@ -167,12 +139,8 @@ class HabitatAgentRunner:
         self.stop_radius_m = float(stop_radius_m)
         self.memory_carryover = bool(memory_carryover)
         self.stop_advances_subtask = bool(stop_advances_subtask)
-        self.pre_stop_sensor_gate = bool(pre_stop_sensor_gate)
-        self.stop_gate_mode = str(stop_gate_mode)
-        self.evidence_collectors = tuple(evidence_collectors)
-        self.evidence_predicates = tuple(evidence_predicates)
-        self.max_soft_confirm_attempts = max_soft_confirm_attempts
-        self.max_pre_stop_rejects = max(0, int(max_pre_stop_rejects))
+        self.pre_stop_sensor_gate = False
+        self.max_pre_stop_rejects = 0
         self.reset_occupancy_per_subtask = bool(reset_occupancy_per_subtask)
         self.vision_provider = vision_provider
         self.vision_client = vision_provider if vision_provider is not None else vision_client
@@ -278,15 +246,9 @@ class HabitatAgentRunner:
     ) -> dict[str, Any]:
         import quaternion
 
-        episode_stop_gate_mode = self.stop_gate_mode if stop_gate_mode is None else str(stop_gate_mode)
-        if episode_stop_gate_mode not in ("strict", "soft_confirm"):
-            raise ValueError(
-                f"stop_gate_mode must be strict or soft_confirm, got {episode_stop_gate_mode!r}"
-            )
-
-        episode_policy = select_policy(self.pre_stop_sensor_gate, episode_stop_gate_mode)
-        soft_confirmation_enabled = isinstance(episode_policy, SoftConfirmPolicy)
-        direct_bypass = isinstance(episode_policy, BypassPolicy) and episode_stop_gate_mode == "soft_confirm"
+        episode_stop_gate_mode = normalize_stop_gate_mode(
+            self.stop_gate_mode if stop_gate_mode is None else stop_gate_mode
+        )
         t_ep = time.perf_counter()
         owns_sim = shared_scene_host is None
         sid = str(session_id or f"sess_{self.seed}_{int(time.time() * 1000) % 100000}").strip()
@@ -420,7 +382,9 @@ class HabitatAgentRunner:
             runtime: EmbodiedAgentRuntime | None = None
 
             frame_store = ObservationFrameStore()
+            prior_object_ids: set[str] = set()
             tools = build_agent_tools(
+                prior_object_ids=prior_object_ids,
                 frame_store=frame_store,
                 daemon=daemon,
                 active_target_getter=lambda: str(active_state["target"]),
@@ -504,6 +468,9 @@ class HabitatAgentRunner:
                         )
                         reset_subtask_rank_bindings(daemon, subtask_key=subtask.subtask_id)
 
+                prior_object_ids.clear()
+                if sub_idx > 1 and eff_memory_carryover:
+                    prior_object_ids.update(daemon.memory.graph.objects)
                 category = subtask.target_category.strip()
                 description = (getattr(subtask, 'description', None) or '').strip()
                 instruction = (getattr(subtask, 'instruction', None) or '').strip()
@@ -529,6 +496,10 @@ class HabitatAgentRunner:
                         "target_category": subtask.target_category,
                         "valid_gt": bool(gt_list),
                         "skipped_reason": "unreachable_from_start" if gt_list else "missing_gt",
+                        "pre_stop_gate_rejects": 0,
+                        "front_evidence_gate_rejects": 0,
+                        "stop_gate_replan_exhausted": False,
+                        "advisories": [],
                         "first_stop_attempted": False,
                         "first_stop_status": "not_attempted",
                         "first_stop_reached_by_radius": None,
@@ -567,10 +538,7 @@ class HabitatAgentRunner:
                         "first_stop_reached_by_radius": None,
                         "false_stops": 0,
                         "stop_verified_gt": False,
-                        "subtask_confirmed_beliefs_reset": int(confirmed_demoted),
-                        "subtask_fresh_verification_rejects": 0,
-                        "stop_gate_exhausted_events": 0,
-                        "stop_gate_replan_exhausted": False,
+                        "advisories": [],
                     }
                 )
 
@@ -592,18 +560,15 @@ class HabitatAgentRunner:
                 init_obs_seq[0] += 1
                 init_imgs: list[ImageAttachment] = []
                 ref_imgs: list[ImageAttachment] = []
-                subtask_ref_path: Path | None = None
                 if (
                     private_ref_poses_by_subtask_id is not None
                     and subtask.subtask_id in private_ref_poses_by_subtask_id
                 ):
-                    import re as _re
-
                     ref_spec = private_ref_poses_by_subtask_id[subtask.subtask_id]
                     ref_pos = ref_spec[0]
                     ref_rot = ref_spec[1]
                     ref_hfov = float(ref_spec[2]) if len(ref_spec) >= 3 and ref_spec[2] is not None else None
-                    safe_sid = _re.sub(r"[^A-Za-z0-9._-]+", "_", subtask.subtask_id).strip("._-") or "ref"
+                    safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", subtask.subtask_id).strip("._-") or "ref"
                     ref_path = self._render_reference_goal_image(
                         sim,
                         cam_pos_hab=ref_pos,
@@ -613,13 +578,20 @@ class HabitatAgentRunner:
                     )
                     if ref_path is None:
                         raise RuntimeError(f"reference_image_render_failed: {subtask.subtask_id}")
-                    subtask_ref_path = ref_path
-                    att_ref = ImageAttachment(
-                        ref_path,
-                        "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
-                    )
-                    ref_imgs.append(att_ref)
-                    init_imgs.append(att_ref)
+                    ref_imgs.append(ImageAttachment(
+                        ref_path, "TARGET_REFERENCE_IMAGE (find this exact target object instance)",
+                    ))
+                    if daemon.vision_client is not None:
+                        ref_rgb = load_rgb_array(ref_path)
+                        if ref_rgb is not None:
+                            localized = resolve_localized_reference_crop(
+                                ref_rgb, daemon=daemon, target_category=category,
+                            )
+                            if localized is not None:
+                                crop = save_localized_reference_crop(ref_rgb, localized[1], ref_path)
+                                if crop is not None:
+                                    ref_imgs.append(ImageAttachment(crop, "TARGET_REFERENCE_FOREGROUND"))
+                    init_imgs.extend(ref_imgs)
                 init_imgs.extend(
                     render_surround_images(
                         obs=init_obs_raw,
@@ -667,62 +639,6 @@ class HabitatAgentRunner:
                         else "object"
                     )
                 )
-                subtask_ref_embedding: Sequence[float] | None = None
-                if (
-                    not direct_bypass
-                    and subtask_goal_modality == "image"
-                    and subtask_ref_path is not None
-                    and getattr(daemon, "vision_client", None) is not None
-                    and callable(getattr(daemon.vision_client, "embed_image", None))
-                ):
-                    # 仅在参考目标经唯一精确定位后对裁切前景计算嵌入，严禁直接对含多实例/背景的整张参考图求嵌入
-                    ref_rgb_init = load_rgb_array(subtask_ref_path)
-                    ref_loc_init = (
-                        resolve_localized_reference_crop(
-                            ref_rgb_init,
-                            daemon=daemon,
-                            target_category=subtask.target_category,
-                        )
-                        if ref_rgb_init is not None
-                        else None
-                    )
-                    if ref_rgb_init is not None and ref_loc_init is not None:
-                        crop_path_init = save_localized_reference_crop(
-                            ref_rgb_init, ref_loc_init[1], subtask_ref_path
-                        )
-                        if crop_path_init is not None:
-                            try:
-                                subtask_ref_embedding = daemon.vision_client.embed_image(crop_path_init)
-                            except Exception:
-                                subtask_ref_embedding = None
-                subtask_desc_embedding: Sequence[float] | None = None
-                if (
-                    not direct_bypass
-                    and subtask_goal_modality == "description"
-                    and target_description
-                    and getattr(daemon, "vision_client", None) is not None
-                    and callable(getattr(daemon.vision_client, "embed_text", None))
-                ):
-                    try:
-                        subtask_desc_embedding = daemon.vision_client.embed_text(target_description)
-                    except Exception:
-                        subtask_desc_embedding = None
-                # 跨子任务核验凭据与表面门及拒停预算彻底解耦；图像/描述模态同样强制实例级模态核验
-                has_carried_memory_state = bool(
-                    confirmed_demoted > 0 or len(daemon.memory.graph.objects) > 0
-                )
-                fresh_verification_required = not direct_bypass and bool(
-                    subtask_goal_modality in ("image", "description")
-                    or (
-                        sub_idx > 1
-                        and eff_memory_carryover
-                        and (
-                            self.pre_stop_sensor_gate
-                            or (not self.stop_advances_subtask)
-                            or has_carried_memory_state
-                        )
-                    )
-                )
                 init_obs = {
                     "subtask": subtask.subtask_id,
                     "target_category": subtask.target_category,
@@ -734,7 +650,6 @@ class HabitatAgentRunner:
                     "map_revision": daemon.memory.map_revision,
                     "stop_contract": stop_contract.to_prompt_dict(),
                     "confirmed_beliefs_reset": int(confirmed_demoted),
-                    "requires_fresh_verification": fresh_verification_required,
                     "map_digest": build_compact_map_digest(daemon, subtask.target_category),
                     "candidates": cands0,
                     "detections": [g.to_prompt_dict() for g in daemon.current_detections[:8]],
@@ -762,7 +677,7 @@ class HabitatAgentRunner:
                             approach_profile=self.approach_profile,
                             eval_mode_label=eval_mode_label,
                             stop_radius_m=float(subtask.stop_radius_m),
-                            stop_gate_mode="bypass" if direct_bypass else episode_stop_gate_mode,
+                            stop_gate_mode=episode_stop_gate_mode,
                         ),
                         initial_task_prompt=build_subtask_prompt(
                             subtask_index=sub_idx,
@@ -776,7 +691,6 @@ class HabitatAgentRunner:
                             enable_pixel_goal=self.enable_pixel_goal,
                             is_transition=False,
                             goal_modality=subtask_goal_modality,
-                            requires_fresh_verification=fresh_verification_required,
                         ),
                         allowed_image_roots=[self.output_dir.resolve()],
                         max_context_tokens=self.max_context_tokens,
@@ -789,9 +703,8 @@ class HabitatAgentRunner:
                         image_jpeg_quality=self.image_jpeg_quality,
                     )
 
-                from .sim_helpers import record_accepted_viewpoint_stop
-
                 def _on_stop_attempt(ver: FinishCheckResult) -> None:
+                    active_state["advisories"] = list(ver.metadata.get("advisories", ()))
                     is_first = not active_state["first_stop_attempted"]
                     active_state["first_stop_attempted"] = True
                     _, _, r_hab = daemon.agent_pose()
@@ -807,608 +720,40 @@ class HabitatAgentRunner:
                             k: bool(active_state["reached_by_radius"].get(k, False) or fs_flags.get(k, False))
                             for k in fs_flags
                         }
-                    if ver.allowed:
-                        record_accepted_viewpoint_stop(
-                            active_state, geo_now, subtask.stop_radius_m, is_first=is_first,
-                        )
+                    record_accepted_viewpoint_stop(
+                        active_state, geo_now, subtask.stop_radius_m, is_first=is_first,
+                    )
 
-                _min_clearance_by_profile = {"stretch_viewpoint": 0.25}
-                verifier = ObjectNavFinishVerifier(
+                finish_hook = AdvisoryFinishHook(
                     daemon=daemon,
-                    target_category=subtask.target_category,
+                    target_category=category,
                     stop_radius_m=stop_contract.verifier_stop_radius_m,
                     max_surface_distance_m=stop_contract.online_surface_proxy_m,
-                    min_forward_clearance_m=_min_clearance_by_profile.get(self.approach_profile, 0.40),
                     stop_advances_subtask=self.stop_advances_subtask,
-                    pre_stop_sensor_gate=self.pre_stop_sensor_gate,
-                    stop_gate_mode=episode_stop_gate_mode,
-                    max_pre_stop_rejects=self.max_pre_stop_rejects,
-                    enable_pixel_goal=self.enable_pixel_goal,
                     on_attempt_cb=_on_stop_attempt,
-                    **({"surface_measurer": self.vision_provider.measure_surface} if self.vision_provider is not None else {}),
-                    evidence_collectors=self.evidence_collectors,
-                    evidence_predicates=self.evidence_predicates,
-                    max_soft_confirm_attempts=self.max_soft_confirm_attempts,
+                    vision_provider=self.vision_provider,
                 )
-                if soft_confirmation_enabled:
-                    verifier.set_soft_context(
-                        subtask_id=subtask.subtask_id,
-                        goal_modality=subtask_goal_modality,
-                        subtask_index=sub_idx,
-                        reference_image_path=subtask_ref_path,
-                    )
-
-                # 按子任务维护独立核验凭据、finish_latch 与停门耗尽重规划状态机
-                subtask_observed_kf_ids: set[str] = (
-                    {str(ing0["keyframe_id"])} if ing0.get("keyframe_id") else set()
-                )
-                subtask_credential: dict[str, Any] = {
-                    "required": fresh_verification_required,
-                    "issued": False,
-                    "ever_issued": False,
-                    "source_tool": None,
-                    "view": None,
-                    "keyframe_id": None,
-                    "issued_map_revision": None,
-                    "verified_object_id": None,
-                    "verified_detection_id": None,
-                    "subtask_id": subtask.subtask_id,
-                    "target_category": subtask.target_category,
-                    "goal_modality": subtask_goal_modality,
-                    "modality_matched": False,
-                    "revoked_reason": "",
-                    "active_fresh_claim_key": None,
-                    "consecutive_fresh_rejects": 0,
-                }
-                raw_subtask_cap = int(getattr(verifier, "max_subtask_pre_stop_rejects", 0) or 0)
-                subtask_reject_budget = BoundedAttemptBudget(
-                    raw_subtask_cap
-                    if raw_subtask_cap > 0
-                    else max(6, int(self.max_pre_stop_rejects) * 3)
-                )
-                stop_gate_state: dict[str, Any] = {
-                    "consecutive_claim_exhausted": 0,
-                    "subtask_budget_exhausted": False,
-                    "last_exhausted_sig": None,
-                    "last_claim_key": None,
-                    "force_replan_notice": "",
-                }
-                finish_latch_state: dict[str, Any] = {
-                    "armed": False,
-                    "turns_since_armed": 0,
-                    "armed_turns_total": 0,
-                    "recheck_calls_used": 0,
-                    "recheck_calls_blocked": 0,
-                    "surface_m": None,
-                    "keyframe_id": None,
-                }
-
-                def _revoke_subtask_credential(reason: str = "") -> None:
-                    """在换帧、反证或改标时立即撤销当前已签发凭据，防止失效凭据在同帧继续放行正式 STOP。"""
-                    subtask_credential["issued"] = False
-                    subtask_credential["verified_object_id"] = None
-                    subtask_credential["verified_detection_id"] = None
-                    subtask_credential["issued_map_revision"] = None
-                    subtask_credential["modality_matched"] = False
-                    if reason:
-                        subtask_credential["revoked_reason"] = reason
-
-                def _clear_disambiguation_if_matches(oid: str | None) -> None:
-                    """若同帧反证/改标命中已消歧实例，立即清除 daemon 上的消歧凭据。"""
-                    cur_d_oid = getattr(daemon, "latest_disambiguated_object_id", None)
-                    if not oid or (cur_d_oid is not None and str(cur_d_oid) == str(oid)):
-                        daemon.latest_disambiguated_ok = False
-                        daemon.latest_disambiguated_object_id = None
-                        daemon.latest_disambiguated_det_id = None
-
-                def _disarm_finish_latch() -> None:
-                    """出现反证、竞争类、无有效记忆或条件失效时立即解除 finish_latch 并清零复核计数。"""
-                    finish_latch_state["armed"] = False
-                    finish_latch_state["turns_since_armed"] = 0
-                    finish_latch_state["recheck_calls_used"] = 0
-                    finish_latch_state["surface_m"] = None
-                    finish_latch_state["keyframe_id"] = None
-
-                def _sync_verifier_credential(
-                    cred_oid: str | None,
-                    *,
-                    map_revision: int | None = None,
-                    keyframe_id: str | None = None,
-                    detection_id: str | None = None,
-                    modality_matched: bool | None = None,
-                ) -> None:
-                    """仅经可信属性/方法向 verifier 同步完整凭据（对象、修订、帧、检测 ID、模态结论）。"""
-                    set_cred_fn = getattr(verifier, "set_verified_credential_object_id", None)
-                    if callable(set_cred_fn):
-                        try:
-                            sig = inspect.signature(set_cred_fn)
-                            params = sig.parameters
-                            has_varkw = any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                            )
-                            cred_kw: dict[str, Any] = {}
-                            if has_varkw or "map_revision" in params:
-                                cred_kw["map_revision"] = map_revision
-                            if has_varkw or "keyframe_id" in params:
-                                cred_kw["keyframe_id"] = keyframe_id
-                            if has_varkw or "detection_id" in params:
-                                cred_kw["detection_id"] = detection_id
-                            if has_varkw or "modality_matched" in params:
-                                cred_kw["modality_matched"] = modality_matched
-                            set_cred_fn(cred_oid, **cred_kw)
-                        except (TypeError, ValueError):
-                            set_cred_fn(cred_oid)
-                    else:
-                        setattr(verifier, "verified_credential_object_id", cred_oid)
-
-                def _refresh_finish_latch(*, advance_turn: bool = False) -> None:
-                    """向只读 verifier 同步完整凭据（含签发修订）并判定 finish_latch；凭据过期立即解除武装释放复核额度。"""
-                    if soft_confirmation_enabled or direct_bypass:
-                        return
-                    cur_kf = daemon.current_kf_id
-                    cur_map_rev = int(getattr(daemon.memory, "map_revision", 0) or 0)
-                    cred_oid_now: str | None = None
-                    if subtask_credential["required"]:
-                        cand_cred_oid = str(subtask_credential.get("verified_object_id") or "").strip()
-                        raw_issued_rev = subtask_credential.get("issued_map_revision")
-                        rev_expired = bool(
-                            raw_issued_rev is not None and int(raw_issued_rev) != cur_map_rev
-                        )
-                        if (
-                            not subtask_credential["issued"]
-                            or subtask_credential["keyframe_id"] != cur_kf
-                            or rev_expired
-                            or not cand_cred_oid
-                            or not subtask_credential.get("modality_matched")
-                            or not is_object_belief_active_for_target(
-                                daemon, cand_cred_oid, subtask.target_category
-                            )
-                        ):
-                            if rev_expired and subtask_credential["issued"]:
-                                _revoke_subtask_credential("credential_map_revision_stale")
-                            _sync_verifier_credential(None)
-                            _disarm_finish_latch()
-                            return
-                        cred_oid_now = cand_cred_oid
-                        _sync_verifier_credential(
-                            cred_oid_now,
-                            map_revision=(int(raw_issued_rev) if raw_issued_rev is not None else None),
-                            keyframe_id=(
-                                str(subtask_credential["keyframe_id"])
-                                if subtask_credential.get("keyframe_id") is not None
-                                else None
-                            ),
-                            detection_id=(
-                                str(subtask_credential["verified_detection_id"]).strip() or None
-                                if subtask_credential.get("verified_detection_id") is not None
-                                else None
-                            ),
-                            modality_matched=bool(subtask_credential.get("modality_matched", False)),
-                        )
-                    else:
-                        _sync_verifier_credential(None)
-
-                    hard_limit = (
-                        stop_contract.online_surface_proxy_m
-                        if stop_contract.online_surface_proxy_m is not None
-                        else stop_contract.verifier_stop_radius_m
-                    )
-                    best_surf: float | None = None
-                    eval_latch_fn = getattr(verifier, "evaluate_finish_latch_readiness", None)
-                    can_arm_fn = getattr(verifier, "can_arm_finish_latch", None)
-                    if callable(eval_latch_fn):
-                        latch_info = eval_latch_fn(
-                            verified_object_id=cred_oid_now,
-                            min_det_score=self.vision_score_threshold,
-                            hard_limit_m=float(hard_limit),
-                        )
-                        if not bool(latch_info.get("can_arm", False)):
-                            _disarm_finish_latch()
-                            return
-                        raw_s = latch_info.get("surface_m")
-                        best_surf = float(raw_s) if isinstance(raw_s, (int, float)) else 0.0
-                    elif callable(can_arm_fn):
-                        if not bool(
-                            can_arm_fn(
-                                verified_object_id=cred_oid_now,
-                                min_det_score=self.vision_score_threshold,
-                                hard_limit_m=float(hard_limit),
-                            )
-                        ):
-                            _disarm_finish_latch()
-                            return
-                        all_dets = getattr(daemon, "current_detections", ())
-                        dets = matching_target_detections(
-                            all_dets,
-                            subtask.target_category,
-                            min_score=self.vision_score_threshold,
-                        )
-                        best_surf = min(
-                            (float(getattr(d, "surface_distance_m", float("inf"))) for d in dets),
-                            default=0.0,
-                        )
-                    else:
-                        all_dets = getattr(daemon, "current_detections", ())
-                        dets = matching_target_detections(
-                            all_dets,
-                            subtask.target_category,
-                            min_score=self.vision_score_threshold,
-                        )
-                        close_dets = [
-                            d
-                            for d in dets
-                            if float(getattr(d, "surface_distance_m", float("inf"))) <= float(hard_limit)
-                        ]
-                        if not close_dets:
-                            _disarm_finish_latch()
-                            return
-                        matched_close = [
-                            d
-                            for d in close_dets
-                            if (
-                                (oid_d := resolve_unique_detection_object_id(
-                                    daemon, subtask.target_category, kf_id=cur_kf, det=d
-                                ))
-                                is not None
-                                and (cred_oid_now is None or oid_d == cred_oid_now)
-                            )
-                        ]
-                        if not matched_close:
-                            _disarm_finish_latch()
-                            return
-                        best_target_score = max(
-                            float(getattr(d, "score", 0.0) or 0.0) for d in matched_close
-                        )
-                        if has_competing_confusor_detection(
-                            all_dets, subtask.target_category, best_target_score
-                        ):
-                            _disarm_finish_latch()
-                            return
-                        best_surf = min(
-                            float(getattr(d, "surface_distance_m", float("inf"))) for d in matched_close
-                        )
-
-                    if finish_latch_state["armed"]:
-                        if advance_turn:
-                            finish_latch_state["turns_since_armed"] = (
-                                int(finish_latch_state["turns_since_armed"]) + 1
-                            )
-                    else:
-                        finish_latch_state["armed"] = True
-                        finish_latch_state["turns_since_armed"] = 0
-                        finish_latch_state["recheck_calls_used"] = 0
-                    if advance_turn:
-                        finish_latch_state["armed_turns_total"] = (
-                            int(finish_latch_state["armed_turns_total"]) + 1
-                        )
-                    finish_latch_state["surface_m"] = best_surf
-                    finish_latch_state["keyframe_id"] = cur_kf
 
                 def _tail_status_hook(_t_idx: int) -> str:
-                    _refresh_finish_latch(advance_turn=True)
                     rid = daemon.region_memory.current_region_id or daemon.current_zone_id or "R?"
                     reg_obj = daemon.region_memory.regions.get(str(rid))
                     rlbl = reg_obj.primary_label if reg_obj is not None else "open_area"
                     tex_m = daemon.texture_selector.diagnostic_metrics()
-                    parts = [
+                    return (
                         f"[map_rev={daemon.memory.map_revision} | region={rid}({rlbl}) | "
                         f"regions={len(daemon.region_memory.regions)} | "
                         f"tex_kfs={tex_m['retained_texture_keyframes']}/{tex_m['total_candidates_admitted']} | "
                         f"atomic={active_state['primitives_used']}/{active_state['max_prim_budget']}]"
-                    ]
-                    notice = str(stop_gate_state.get("force_replan_notice") or "").strip()
-                    if notice:
-                        parts.append(notice)
-                    elif finish_latch_state["armed"]:
-                        surf_v = float(finish_latch_state["surface_m"] or 0.0)
-                        if (
-                            int(finish_latch_state["turns_since_armed"]) <= 0
-                            and int(finish_latch_state["recheck_calls_used"]) < 1
-                        ):
-                            parts.append(
-                                f"[FINISH_LATCH_ARMED: target identity & distance satisfied "
-                                f"(surface={surf_v:.2f}m); perform at most 1 quick contrastive "
-                                "check or call finish_task immediately — do NOT back off for framing.]"
-                            )
-                        else:
-                            parts.append(
-                                "[FINISH_LATCH_FINAL: verification budget reached; call "
-                                "finish_task now unless target was refuted.]"
-                            )
-                    return "\n".join(parts)
-
-                def _consume_stop_gate_exhaustion(res_chk: FinishCheckResult) -> None:
-                    """全入口统一记一次整题拒停计数，并独立消费单声明连续耗尽与整题总上限（绝不因换声明绕过整题上限）。"""
-                    cur_sig = (daemon.current_kf_id, int(active_state["primitives_used"]))
-                    if (
-                        stop_gate_state["last_exhausted_sig"] is not None
-                        and stop_gate_state["last_exhausted_sig"] != cur_sig
-                    ):
-                        stop_gate_state["consecutive_claim_exhausted"] = 0
-                        stop_gate_state["last_claim_key"] = None
-                        if not stop_gate_state["subtask_budget_exhausted"]:
-                            stop_gate_state["force_replan_notice"] = ""
-                    if res_chk.allowed:
-                        stop_gate_state["consecutive_claim_exhausted"] = 0
-                        stop_gate_state["last_claim_key"] = None
-                        stop_gate_state["force_replan_notice"] = ""
-                        return
-
-                    # 所有实际处理的 finish_task 拒绝（含缺凭据前置拦截、冲突引用与 verifier 拒绝）共用整题总计数
-                    exhausted = subtask_reject_budget.consume()
-                    meta = res_chk.metadata if isinstance(res_chk.metadata, Mapping) else {}
-                    claim_key = str(
-                        meta.get("claim_key")
-                        or meta.get("resolved_object_id")
-                        or res_chk.reason
-                        or ""
-                    ).strip()
-                    subtask_exhausted = exhausted or bool(meta.get("subtask_budget_exhausted"))
-                    if isinstance(res_chk.metadata, dict):
-                        res_chk.metadata["subtask_total_reject_count"] = subtask_reject_budget.attempts
-                        res_chk.metadata["max_subtask_pre_stop_rejects"] = subtask_reject_budget.limit
-                        if subtask_exhausted:
-                            res_chk.metadata["subtask_budget_exhausted"] = True
-                            res_chk.metadata["budget_exhausted"] = True
-                            res_chk.metadata["reject_exhausted"] = True
-                            res_chk.metadata["gate_state"] = "reject_exhausted"
-                            res_chk.metadata["force_replan_or_abort"] = True
-
-                    is_exhausted = bool(
-                        subtask_exhausted
-                        or meta.get("force_replan_or_abort")
-                        or meta.get("reject_exhausted")
-                        or str(meta.get("gate_state") or "").strip() == "reject_exhausted"
-                        or str(meta.get("stop_decision") or "").strip() == "reject_exhausted"
                     )
-                    if not is_exhausted:
-                        # 遇到普通拒绝（reject_retry）断开上一次连续声明耗尽序列，避免 A,A,B,B 在第 4 次提前误杀
-                        stop_gate_state["consecutive_claim_exhausted"] = 0
-                        stop_gate_state["last_claim_key"] = claim_key
-                        if not stop_gate_state["subtask_budget_exhausted"]:
-                            stop_gate_state["force_replan_notice"] = ""
-                        return
-
-                    active_state["stop_gate_exhausted_events"] = (
-                        int(active_state["stop_gate_exhausted_events"]) + 1
-                    )
-                    stop_gate_state["last_exhausted_sig"] = cur_sig
-                    # 整题总预算耗尽独立消费：达到整题上限后即使交替切换声明 A/B 或冲突引用也立即锁止退出
-                    if subtask_exhausted:
-                        stop_gate_state["subtask_budget_exhausted"] = True
-                        stop_gate_state["last_claim_key"] = claim_key
-                        stop_gate_state["force_replan_notice"] = (
-                            "[FORCE_ABORT_SUBTASK_STOP_BUDGET: subtask total stop-gate reject budget "
-                            "exhausted; further finish_task attempts are blocked.]"
-                        )
-                        active_state["stop_gate_replan_exhausted"] = True
-                        return
-
-                    if (
-                        stop_gate_state["last_claim_key"] is not None
-                        and claim_key
-                        and stop_gate_state["last_claim_key"] != claim_key
-                    ):
-                        stop_gate_state["consecutive_claim_exhausted"] = 0
-                    stop_gate_state["last_claim_key"] = claim_key
-                    stop_gate_state["consecutive_claim_exhausted"] = (
-                        int(stop_gate_state["consecutive_claim_exhausted"]) + 1
-                    )
-                    stop_gate_state["force_replan_notice"] = (
-                        "[FORCE_REPLAN_REQUIRED: stop gate rejected on exhausted evidence; "
-                        "do NOT repeat finish_task without moving or acquiring fresh visual evidence, "
-                        "or this subtask will abort.]"
-                    )
-                    if int(stop_gate_state["consecutive_claim_exhausted"]) >= 2:
-                        active_state["stop_gate_replan_exhausted"] = True
-
-                def _finish_with_credentials(call: Any) -> FinishCheckResult:
-                    # 若整题停门预算已耗尽，立即短路拦截，避免同轮批调用或交替切换声明继续消耗 STOP 尝试
-                    if bool(active_state["stop_gate_replan_exhausted"]) or bool(
-                        stop_gate_state["subtask_budget_exhausted"]
-                    ):
-                        return FinishCheckResult(
-                            allowed=False,
-                            reason="subtask_stop_budget_exhausted",
-                            metadata={
-                                "stop_decision": "reject",
-                                "gate_state": "reject_exhausted",
-                                "reject_exhausted": True,
-                                "subtask_budget_exhausted": True,
-                                "budget_exhausted": True,
-                                "force_replan_or_abort": True,
-                                "reason_code": "subtask_stop_budget_exhausted",
-                                "next_action": "REACQUIRE_TARGET",
-                                "hint": "Subtask stop-gate reject budget already exhausted.",
-                            },
-                        )
-
-                    args_map = call.arguments if isinstance(getattr(call, "arguments", None), Mapping) else {}
-                    claimed_oid, claim_err = resolve_finish_claimed_oid(daemon, subtask.target_category, args_map)
-                    if claim_err is not None:
-                        # 冲突引用是一次独立的实际处理声明，必须打断前一个缺凭据声明的连续序列，同时照常计入整题总上限
-                        subtask_credential["active_fresh_claim_key"] = None
-                        subtask_credential["consecutive_fresh_rejects"] = 0
-                        res_conf = FinishCheckResult(
-                            allowed=False,
-                            reason=claim_err,
-                            metadata={
-                                "stop_decision": "reject",
-                                "reason_code": claim_err,
-                                "next_action": "REACQUIRE_TARGET",
-                                "hint": "Conflicting object_id / target_object_id / target_id passed to finish_task.",
-                            },
-                        )
-                        if not self.stop_advances_subtask:
-                            _on_stop_attempt(res_conf)
-                        _consume_stop_gate_exhaustion(res_conf)
-                        return res_conf
-
-                    cred_oid_for_verifier: str | None = None
-                    cred_rev_for_verifier: int | None = None
-                    cred_kf_for_verifier: str | None = None
-                    cred_det_for_verifier: str | None = None
-                    cred_mod_for_verifier: bool | None = None
-                    if subtask_credential["required"]:
-                        cur_kf = daemon.current_kf_id
-                        cred_stale = bool(
-                            subtask_credential["issued"]
-                            and subtask_credential["keyframe_id"] != cur_kf
-                        )
-                        if cred_stale:
-                            _revoke_subtask_credential("frame_changed")
-
-                        cred_oid = str(subtask_credential.get("verified_object_id") or "").strip()
-                        cred_revoked_belief = False
-                        if subtask_credential["issued"] and cred_oid:
-                            if not is_object_belief_active_for_target(
-                                daemon, cred_oid, subtask.target_category
-                            ):
-                                _revoke_subtask_credential("belief_refuted_or_relabeled")
-                                _clear_disambiguation_if_matches(cred_oid)
-                                cred_oid = ""
-                                cred_revoked_belief = True
-
-                        cur_map_rev = int(getattr(daemon.memory, "map_revision", 0) or 0)
-                        raw_issued_rev = subtask_credential.get("issued_map_revision")
-                        cred_rev_stale = bool(
-                            subtask_credential["issued"]
-                            and raw_issued_rev is not None
-                            and int(raw_issued_rev) != cur_map_rev
-                        )
-                        if cred_rev_stale:
-                            _revoke_subtask_credential("credential_map_revision_stale")
-                            cred_stale = True
-
-                        oid_mismatch = bool(
-                            subtask_credential["issued"]
-                            and claimed_oid
-                            and cred_oid
-                            and claimed_oid != cred_oid
-                        )
-                        cred_invalid = bool(
-                            not subtask_credential["issued"]
-                            or not cred_oid
-                            or not subtask_credential.get("modality_matched")
-                            or oid_mismatch
-                        )
-
-                        if cred_invalid:
-                            fresh_claim_key = (
-                                f"fresh:{subtask.subtask_id}:"
-                                f"{claimed_oid or cred_oid or subtask.target_category}"
-                            )
-                            # 缺凭据分支按当前 claim_key 隔离单声明连续数（换声明从 1 起算），整题总计数继续单调递增
-                            if fresh_claim_key == subtask_credential.get("active_fresh_claim_key"):
-                                subtask_credential["consecutive_fresh_rejects"] = (
-                                    int(subtask_credential["consecutive_fresh_rejects"]) + 1
-                                )
-                            else:
-                                subtask_credential["active_fresh_claim_key"] = fresh_claim_key
-                                subtask_credential["consecutive_fresh_rejects"] = 1
-                            active_state["subtask_fresh_verification_rejects"] = (
-                                int(active_state["subtask_fresh_verification_rejects"]) + 1
-                            )
-                            fresh_limit = max(2, int(self.max_pre_stop_rejects))
-                            exhausted_fresh = (
-                                int(subtask_credential["consecutive_fresh_rejects"]) >= fresh_limit
-                            )
-                            if oid_mismatch:
-                                guard_reason = "subtask_verification_object_mismatch"
-                            elif (
-                                cred_revoked_belief
-                                or subtask_credential.get("revoked_reason") == "belief_refuted_or_relabeled"
-                            ):
-                                guard_reason = "subtask_verification_revoked_belief"
-                            elif cred_stale or subtask_credential["ever_issued"]:
-                                guard_reason = "subtask_verification_stale_frame"
-                            else:
-                                guard_reason = "subtask_requires_fresh_verification"
-                            meta_guard: dict[str, Any] = {
-                                "stop_decision": "reject",
-                                "gate_state": "reject_exhausted" if exhausted_fresh else "active",
-                                "reject_exhausted": exhausted_fresh,
-                                "reason_code": guard_reason,
-                                "claim_key": fresh_claim_key,
-                                "next_action": "REACQUIRE_TARGET",
-                                "confirmed_beliefs_reset": int(confirmed_demoted),
-                                "fresh_verification_reject_count": int(
-                                    subtask_credential["consecutive_fresh_rejects"]
-                                ),
-                                "verified_keyframe_id": subtask_credential.get("keyframe_id"),
-                                "current_keyframe_id": cur_kf,
-                                "verified_object_id": cred_oid or None,
-                                "claimed_object_id": claimed_oid,
-                                "budget_exhausted": exhausted_fresh,
-                                "force_replan_or_abort": exhausted_fresh,
-                                "hint": (
-                                    "STOP rejected: fresh current-frame target verification "
-                                    "credential is missing, revoked after belief refutation, stale "
-                                    "after frame change, or mismatched with the claimed instance. "
-                                    "Verify the target on the current frame before calling finish_task."
-                                ),
-                            }
-                            if exhausted_fresh:
-                                meta_guard["terminal_guidance"] = "abort_or_replan"
-                            res_guard = FinishCheckResult(
-                                allowed=False,
-                                reason=guard_reason,
-                                metadata=meta_guard,
-                            )
-                            if not self.stop_advances_subtask:
-                                _on_stop_attempt(res_guard)
-                            _consume_stop_gate_exhaustion(res_guard)
-                            return res_guard
-                        cred_oid_for_verifier = cred_oid
-                        subtask_credential["active_fresh_claim_key"] = None
-                        subtask_credential["consecutive_fresh_rejects"] = 0
-                        raw_cred_rev = subtask_credential.get("issued_map_revision")
-                        cred_rev_for_verifier = int(raw_cred_rev) if raw_cred_rev is not None else None
-                        cred_kf_for_verifier = (
-                            str(subtask_credential["keyframe_id"])
-                            if subtask_credential.get("keyframe_id") is not None
-                            else None
-                        )
-                        cred_det_for_verifier = (
-                            str(subtask_credential["verified_detection_id"]).strip() or None
-                            if subtask_credential.get("verified_detection_id") is not None
-                            else None
-                        )
-                        cred_mod_for_verifier = bool(subtask_credential.get("modality_matched", False))
-
-                    _sync_verifier_credential(
-                        cred_oid_for_verifier,
-                        map_revision=cred_rev_for_verifier,
-                        keyframe_id=cred_kf_for_verifier,
-                        detection_id=cred_det_for_verifier,
-                        modality_matched=cred_mod_for_verifier,
-                    )
-
-                    res_ver = verifier(call)
-                    _consume_stop_gate_exhaustion(res_ver)
-                    return res_ver
-
-                def _subtask_before_finish_hook(call: Any) -> FinishCheckResult:
-                    if not self.pre_stop_sensor_gate:
-                        # 严格模式沿用已签发的跨题凭据协议，软确认关闭后直接进入旁路。
-                        return verifier(call) if direct_bypass else _finish_with_credentials(call)
-                    if soft_confirmation_enabled:
-                        result = verifier(call)
-                        if result.metadata.get("soft_confirm_exhausted") and not active_state["stop_gate_replan_exhausted"]:
-                            active_state["stop_gate_exhausted_events"] += 1
-                            active_state["stop_gate_replan_exhausted"] = True
-                        return result
-                    return _finish_with_credentials(call)
 
                 runtime = EmbodiedAgentRuntime(
                     chat_client=self.chat_client,
                     context=shared_context,
                     before_turn_hook=_tail_status_hook,
-                    before_finish_hook=_subtask_before_finish_hook,
+                    before_finish_hook=finish_hook,
                     world_milestone_fn=daemon.milestone_summary,
                     budget_exhausted_fn=lambda: (
                         int(active_state["primitives_used"]) >= int(active_state["max_prim_budget"])
-                        or bool(active_state["stop_gate_replan_exhausted"])
                     ),
                     motion_progress_fn=lambda: int(active_state["primitives_used"]),
                     max_consecutive_zero_motion_turns=12,
@@ -1417,249 +762,12 @@ class HabitatAgentRunner:
                 for plugin in self.tool_plugins:
                     registry.register(plugin)
                 for spec, handler in registry.pairs():
-                    def _wrap_subtask_tool(
-                        fn: Callable[[Any], Any],
-                        t_name: str = spec.name,
-                        capabilities: frozenset[str] = registry.get(spec.name).capabilities,
-                    ) -> Callable[[Any], Any]:
-                        def _wrapped(call_arg: Any) -> Any:
-                            # 分派前先按最新地图修订与凭据状态刷新 latch，确保异步/批内修订推进时立即解除旧武装并释放复核额度
-                            if finish_latch_state["armed"] and "recheck" in capabilities:
-                                _refresh_finish_latch(advance_turn=False)
-                            # finish_latch 武装后，在工具分派层真正兑现“最多 1 次复核工具额度”（允许 update_belief 反证与 finish_task）
-                            if finish_latch_state["armed"] and "recheck" in capabilities:
-                                if int(finish_latch_state["recheck_calls_used"]) >= 1:
-                                    finish_latch_state["recheck_calls_blocked"] = (
-                                        int(finish_latch_state["recheck_calls_blocked"]) + 1
-                                    )
-                                    return ToolResult(
-                                        call_id=getattr(call_arg, "call_id", "latch_block"),
-                                        name=t_name,
-                                        payload={
-                                            "ok": False,
-                                            "blocked_by_finish_latch": True,
-                                            "reason": "finish_latch_recheck_quota_exhausted",
-                                            "recheck_calls_used": int(finish_latch_state["recheck_calls_used"]),
-                                            "next_action": "CALL_FINISH_TASK_OR_REFUTE",
-                                            "hint": (
-                                                "finish_latch is armed and the 1 allowed contrastive "
-                                                "re-check has been consumed. Call finish_task immediately "
-                                                "(or update_belief(status='refuted') if disproven)."
-                                            ),
-                                        },
-                                        is_error=False,
-                                    )
-                                finish_latch_state["recheck_calls_used"] = (
-                                    int(finish_latch_state["recheck_calls_used"]) + 1
-                                )
-
-                            prev_prims = int(active_state["primitives_used"])
-                            prev_kf = daemon.current_kf_id
-                            # 在执行 inspect_vision 前清空旧消歧标志，保证仅本次调用新产生的肯定消歧结论才可生效
-                            if "inspect" in capabilities:
-                                daemon.latest_disambiguated_ok = False
-                                daemon.latest_disambiguated_kf = None
-                                daemon.latest_disambiguated_target = None
-                                daemon.latest_disambiguated_object_id = None
-                                daemon.latest_disambiguated_det_id = None
-                            tool_res = fn(call_arg)
-                            if direct_bypass:
-                                return tool_res
-                            if soft_confirmation_enabled:
-                                verifier.invalidate_soft_challenge_if_moved()
-                            cur_prims = int(active_state["primitives_used"])
-                            cur_kf = daemon.current_kf_id
-                            call_args_map = (
-                                call_arg.arguments
-                                if isinstance(getattr(call_arg, "arguments", None), Mapping)
-                                else None
-                            )
-                            if cur_kf:
-                                subtask_observed_kf_ids.add(str(cur_kf))
-                            # 一旦真实移动或新关键帧入库，清除上一位姿的单声明耗尽状态（整题总上限不清除）并使旧帧凭据失效
-                            if cur_prims > prev_prims or (cur_kf and cur_kf != prev_kf):
-                                stop_gate_state["consecutive_claim_exhausted"] = 0
-                                stop_gate_state["last_claim_key"] = None
-                                if not stop_gate_state["subtask_budget_exhausted"]:
-                                    stop_gate_state["force_replan_notice"] = ""
-                                if (
-                                    subtask_credential["issued"]
-                                    and cur_kf != subtask_credential["keyframe_id"]
-                                ):
-                                    _revoke_subtask_credential("frame_changed")
-                            # 同帧 update_belief 反证或改标立即撤销对应实例的核验与消歧凭据，绝不等换帧
-                            if "belief" in capabilities and not bool(getattr(tool_res, "is_error", False)):
-                                ub_payload = getattr(tool_res, "payload", None)
-                                if (
-                                    isinstance(ub_payload, Mapping)
-                                    and ub_payload.get("ok") is True
-                                    and ub_payload.get("updated") is True
-                                ):
-                                    ub_oid = str(
-                                        ub_payload.get("resolved_object_id")
-                                        or ub_payload.get("object_id")
-                                        or ""
-                                    ).strip()
-                                    ub_status = str(
-                                        ub_payload.get("requested_status")
-                                        or (call_args_map or {}).get("status")
-                                        or ""
-                                    ).strip().lower()
-                                    ub_new_lbl = str((call_args_map or {}).get("new_label") or "").strip()
-                                    if ub_status == "refuted" or bool(ub_new_lbl):
-                                        _clear_disambiguation_if_matches(ub_oid or None)
-                                        cred_bound_oid = str(
-                                            subtask_credential.get("verified_object_id") or ""
-                                        ).strip()
-                                        if subtask_credential["issued"] and (
-                                            not ub_oid
-                                            or ub_oid == cred_bound_oid
-                                            or not is_object_belief_active_for_target(
-                                                daemon, cred_bound_oid, subtask.target_category
-                                            )
-                                        ):
-                                            _revoke_subtask_credential("belief_refuted_or_relabeled")
-                                            _sync_verifier_credential(None)
-
-                            # P0-3：先检查本次视觉/地标回执是否包含针对已签发对象/检测的明确反证，命中先撤销再评估是否允许独立重签
-                            contradicted_oids: set[str] = set()
-                            if "contradiction" in capabilities:
-                                check_pairs: list[tuple[str, str | None]] = []
-                                if subtask_credential["issued"]:
-                                    c_oid = str(subtask_credential.get("verified_object_id") or "").strip()
-                                    c_did = str(subtask_credential.get("verified_detection_id") or "").strip() or None
-                                    if c_oid:
-                                        check_pairs.append((c_oid, c_did))
-                                d_oid = str(getattr(daemon, "latest_disambiguated_object_id", "") or "").strip()
-                                d_did = str(getattr(daemon, "latest_disambiguated_det_id", "") or "").strip() or None
-                                if d_oid and all(p[0] != d_oid for p in check_pairs):
-                                    check_pairs.append((d_oid, d_did))
-                                for chk_oid, chk_did in check_pairs:
-                                    if detect_explicit_visual_contradiction_for_object(
-                                        tool_name=t_name,
-                                        capabilities=capabilities,
-                                        tool_res=tool_res,
-                                        daemon=daemon,
-                                        target_category=subtask.target_category,
-                                        bound_object_id=chk_oid,
-                                        bound_det_id=chk_did,
-                                        cur_kf_id=cur_kf,
-                                        current_detections=getattr(daemon, "current_detections", ()),
-                                        goal_modality=subtask_goal_modality,
-                                        target_description=target_description,
-                                        reference_image_path=subtask_ref_path,
-                                        reference_image_embedding=subtask_ref_embedding,
-                                        target_description_embedding=subtask_desc_embedding,
-                                        min_det_score=self.vision_score_threshold,
-                                    ):
-                                        contradicted_oids.add(chk_oid)
-                                        if (
-                                            subtask_credential["issued"]
-                                            and str(subtask_credential.get("verified_object_id") or "").strip() == chk_oid
-                                        ):
-                                            _revoke_subtask_credential("belief_refuted_or_relabeled")
-                                            _sync_verifier_credential(None)
-                                        _clear_disambiguation_if_matches(chk_oid)
-
-                            # P0-2：单次 inspect_vision 统一只做一次评估（首题与跨题共用同一结果对象，消除双次签发）
-                            excl_frozen = frozenset(contradicted_oids)
-                            issued_cred: dict[str, Any] | None = None
-                            if "inspect" in capabilities:
-                                issued_cred = evaluate_inspect_vision_receipt(
-                                    daemon=daemon,
-                                    tool_res=tool_res,
-                                    target_category=subtask.target_category,
-                                    cur_kf_id=cur_kf,
-                                    current_detections=getattr(daemon, "current_detections", ()),
-                                    min_det_score=self.vision_score_threshold,
-                                    call_arguments=call_args_map,
-                                    goal_modality=subtask_goal_modality,
-                                    target_description=target_description,
-                                    reference_image_path=subtask_ref_path,
-                                    reference_image_embedding=subtask_ref_embedding,
-                                    target_description_embedding=subtask_desc_embedding,
-                                    excluded_object_ids=excl_frozen,
-                                )
-                            elif (
-                                subtask_credential["required"]
-                                and "verify" in capabilities
-                            ):
-                                issued_cred = evaluate_subtask_verification_tool(
-                                    tool_name=t_name,
-                                    capabilities=capabilities,
-                                    tool_res=tool_res,
-                                    target_category=subtask.target_category,
-                                    prev_prims=prev_prims,
-                                    cur_prims=cur_prims,
-                                    prev_kf_id=prev_kf,
-                                    cur_kf_id=cur_kf,
-                                    subtask_observed_kf_ids=subtask_observed_kf_ids,
-                                    current_detections=getattr(daemon, "current_detections", ()),
-                                    min_det_score=self.vision_score_threshold,
-                                    vision_enabled=bool(self.vision_client is not None),
-                                    daemon=daemon,
-                                    goal_modality=subtask_goal_modality,
-                                    call_arguments=call_args_map,
-                                    target_description=target_description,
-                                    reference_image_path=subtask_ref_path,
-                                    reference_image_embedding=subtask_ref_embedding,
-                                    target_description_embedding=subtask_desc_embedding,
-                                    excluded_object_ids=excl_frozen,
-                                )
-
-                            if subtask_credential["required"] and issued_cred is not None:
-                                subtask_credential["issued"] = True
-                                subtask_credential["ever_issued"] = True
-                                subtask_credential["source_tool"] = issued_cred["source_tool"]
-                                subtask_credential["view"] = issued_cred.get("view")
-                                subtask_credential["keyframe_id"] = issued_cred["keyframe_id"]
-                                subtask_credential["issued_map_revision"] = int(
-                                    getattr(daemon.memory, "map_revision", 0) or 0
-                                )
-                                subtask_credential["verified_object_id"] = issued_cred.get(
-                                    "verified_object_id"
-                                )
-                                subtask_credential["verified_detection_id"] = issued_cred.get(
-                                    "verified_detection_id"
-                                )
-                                subtask_credential["modality_matched"] = bool(
-                                    issued_cred.get("modality_matched", False)
-                                )
-                                subtask_credential["revoked_reason"] = ""
-                                subtask_credential["active_fresh_claim_key"] = None
-                                subtask_credential["consecutive_fresh_rejects"] = 0
-                                stop_gate_state["consecutive_claim_exhausted"] = 0
-                                stop_gate_state["last_claim_key"] = None
-                                if not stop_gate_state["subtask_budget_exhausted"]:
-                                    stop_gate_state["force_replan_notice"] = ""
-                            # 任意工具调用后若已签发凭据对象已失效（如被外部反证/淘汰），立即撤销
-                            if subtask_credential["issued"]:
-                                bound_oid = str(
-                                    subtask_credential.get("verified_object_id") or ""
-                                ).strip()
-                                if not is_object_belief_active_for_target(
-                                    daemon, bound_oid, subtask.target_category
-                                ):
-                                    _revoke_subtask_credential("belief_refuted_or_relabeled")
-                                    _clear_disambiguation_if_matches(bound_oid or None)
-                                    _sync_verifier_credential(None)
-                            # 每次工具调用后及时同步刷新 latch 状态（遇反证、竞争分、修订过期或 refuted 立即解除）
-                            _refresh_finish_latch(advance_turn=False)
-                            return tool_res
-
-                        rank_daemon = getattr(fn, "_rank_snapshot_daemon", None)
-                        if rank_daemon is not None:
-                            setattr(_wrapped, "_rank_snapshot_daemon", rank_daemon)
-                        return _wrapped
-
-                    runtime.register_tool(spec, _wrap_subtask_tool(handler))
-
-                import json as _json
+                    runtime.register_tool(spec, handler)
 
                 shared_context.set_active_reference_images(tuple(ref_imgs))
                 res: AgentRunResult = runtime.run_task(
                     task_label=subtask.target_category,
-                    initial_observation_text=_json.dumps(init_obs, ensure_ascii=False, separators=(",", ":")),
+                    initial_observation_text=json.dumps(init_obs, ensure_ascii=False, separators=(",", ":")),
                     initial_images=tuple(init_imgs),
                     max_turns=subtask.max_steps,
                     append_transition=is_transition,
@@ -1676,14 +784,13 @@ class HabitatAgentRunner:
                         is_transition=True,
                         confirmed_beliefs_reset=confirmed_demoted,
                         goal_modality=subtask_goal_modality,
-                        requires_fresh_verification=fresh_verification_required,
                     ),
                 )
 
                 with cot_log_path.open("a", encoding="utf-8") as cf:
                     for tr in res.traces:
                         cf.write(
-                            _json.dumps(
+                            json.dumps(
                                 {
                                     "subtask_id": subtask.subtask_id,
                                     "target": subtask.target_category,
@@ -1731,15 +838,6 @@ class HabitatAgentRunner:
                     else "mixed" if surface_sources == {True, False}
                     else "no_evidence"
                 )
-                eff_term_reason = (
-                    "stop_gate_replan_exhausted"
-                    if (
-                        bool(active_state["stop_gate_replan_exhausted"])
-                        and not res.completed
-                        and res.termination_reason == "environment_budget_exhausted"
-                    )
-                    else res.termination_reason
-                )
                 raw_parity_row: dict[str, Any] = {
                     "subtask_id": subtask.subtask_id,
                     "target_category": subtask.target_category,
@@ -1775,7 +873,7 @@ class HabitatAgentRunner:
                     ),
                     "first_stop_radius_flags": active_state["first_stop_radius_flags"],
                     "first_stop_reached_by_radius": fs_reached_map,
-                    "termination_reason": eff_term_reason,
+                    "termination_reason": res.termination_reason,
                 }
                 parity_res = evaluate_subtask_parity(
                     raw_parity_row, scene_id=self.scene_id, subtask_index=sub_idx
@@ -1786,16 +884,17 @@ class HabitatAgentRunner:
                     "steps_used": res.turns_used,
                     "primitives_used": int(active_state["primitives_used"]),
                     "max_primitive_steps": int(active_state["max_prim_budget"]),
-                    "pre_stop_gate_rejects": int(verifier.pre_stop_rejects),
-                    "pre_stop_gate_reasons": list(verifier.pre_stop_reject_reasons),
-                    "front_evidence_gate_rejects": int(verifier.front_evidence_rejects),
-                    "front_evidence_gate_reasons": list(verifier.front_evidence_reject_reasons),
-                    "subtask_confirmed_beliefs_reset": int(active_state["subtask_confirmed_beliefs_reset"]),
-                    "subtask_fresh_verification_rejects": int(active_state["subtask_fresh_verification_rejects"]),
-                    "stop_gate_exhausted_events": int(active_state["stop_gate_exhausted_events"]),
-                    "stop_gate_replan_exhausted": bool(active_state["stop_gate_replan_exhausted"]),
-                    "finish_latch_armed_turns": int(finish_latch_state["armed_turns_total"]),
-                    "finish_latch_rechecks_blocked": int(finish_latch_state["recheck_calls_blocked"]),
+                    "advisories": active_state["advisories"],
+                    "pre_stop_gate_rejects": 0,
+                    "pre_stop_gate_reasons": [],
+                    "front_evidence_gate_rejects": 0,
+                    "front_evidence_gate_reasons": [],
+                    "subtask_confirmed_beliefs_reset": int(confirmed_demoted),
+                    "subtask_fresh_verification_rejects": 0,
+                    "stop_gate_exhausted_events": 0,
+                    "stop_gate_replan_exhausted": False,
+                    "finish_latch_armed_turns": 0,
+                    "finish_latch_rechecks_blocked": 0,
                     "context_metrics": res.context_metrics,
                     "runtime_metrics": res.runtime_metrics,
                     "memory_diagnostics": daemon.memory.diagnostic_metrics(),

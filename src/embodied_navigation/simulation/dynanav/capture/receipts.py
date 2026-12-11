@@ -6,6 +6,8 @@
 不会加载 Isaac、ROS、torch 或项目运行时模块。
 """
 
+from __future__ import annotations
+
 import json
 import time
 import traceback

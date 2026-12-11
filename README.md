@@ -18,7 +18,7 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 ### 1.1 统一底座与 2026-12-10 最新演进现状
 
-本地 `refactor/orthogonal-core-and-perf`（2026-12-11）的 Habitat 停门入口沿用 `ObjectNavFinishVerifier`。它通过 [停门管道](src/embodied_navigation/agent/tools/stop_pipeline/) 解析实例、冻结观测并选择策略。启用软确认的风险声明以同一实例和非空令牌兑现，回执分别保留签发与确认时的实测前景距离。同一子任务最多允许 `max_soft_confirm_attempts` 次需重试的声明（默认 5 次），耗尽时退出子任务。顺序基准关闭传感器门后跳过软确认；独立任务的严格成功核验保留既有距离约束。四维净空和因果实例核验可经采集器接入。[停门合规测试](tests/unit/test_pre_stop_gate_conformance.py) 覆盖回调、重试预算和无门实验配置。
+本地 `refactor/orthogonal-core-and-perf`（2026-12-11）的 Habitat Agent 自主决定何时调用 `finish_task`。导航与视觉工具返回的 `reminders` 提示候选身份、停靠距离及历史记忆来源。调用即结束子任务，`AdvisoryFinishHook` 将只读观测与首次停靠回调交给评分器。旧配置中的 `strict` 和 `soft_confirm` 按 `advisory` 运行。DynaNav 流式规划器调用 `stop_claim` 时也直接结束规划，并分别报告主动结束、记忆证据和执行器停机回执。[完成钩子](src/embodied_navigation/agent/tools/verifiers.py) · [提醒专项测试](tests/unit/test_advisory_finish_and_reminders.py)
 
 Habitat 因果账本和四维跟踪共用[时空记忆日志](src/embodied_navigation/localization_mapping/semantic_mapping/memory_ir/)。`append_batch` 原子发布一批事实。`slice(as_of_ns, pose_revision)` 固定提交边界和两项查询上限，随后补录的旧帧只出现在新切片中。子图位姿更新后，读者用新的子图变换投影原有局部测量。检索、停门、拓扑、占用、轨迹和离线重建可以从同一切片读取。[内存契约测试](tests/unit/test_memory_ir_conformance.py) 覆盖并发失败、历史回放与重投影代价。
 

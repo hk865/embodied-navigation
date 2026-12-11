@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 import math
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 from embodied_navigation.agent.contracts.world import MemoryWorldPort
 from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guidance
@@ -161,6 +161,7 @@ def build_agent_tools(
     approach_profile: str = "standard",
     turn_step_deg: float = 30.0,
     frame_store: ObservationFrameStore | None = None,
+    prior_object_ids: Collection[str] = (),
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """根据注入的观测端口与运动执行器组装具身工具。"""
     out_root = daemon.output_dir.resolve()
@@ -190,11 +191,13 @@ def build_agent_tools(
         cam_hfov_deg=cam_hfov_deg,
         turn_step_val=turn_step_val,
         frame_store=frame_store,
+        prior_object_ids=prior_object_ids,
+        enable_pixel_goal=enable_pixel_goal,
     )
 
     finish_description = (
-        "Declare task completion (for ObjectNav, call ONLY when directly visible within "
-        "stop_radius_m on the same floor; for map_report/eqa, provide summary & evidence_ids)."
+        "Immediately end the current subtask. For ObjectNav, consider visibility and "
+        "stop_radius_m on the same floor. For map_report/eqa, provide summary and evidence_ids."
     )
     if approach_norm != "standard":
         finish_description = f"{finish_description} {precise_stop_guidance()}"
@@ -321,16 +324,6 @@ def build_agent_tools(
                         "target_label": {"type": "string"},
                         "summary": {"type": "string"},
                         "evidence_ids": {"type": "array", "items": {"type": "string"}},
-                        "confirm": {
-                            "type": "boolean",
-                            "default": False,
-                            "description": "完成前是否已核对运行时附送的当前 RGB、目标裁切和参考图。",
-                        },
-                        "confirmation_token": {
-                            "type": "string",
-                            "default": "",
-                            "description": "完成确认凭据；默认空字符串，按运行时门控要求原样回传。",
-                        },
                     },
                 },
             ),

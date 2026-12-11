@@ -201,44 +201,45 @@ class TestStreamingRunnerAuditFixes(unittest.TestCase):
         )
         return mb
 
-    def test_unverified_vlm_guess_and_target_override_rejected_on_stop(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
-            self._setup_mailbox(run_dir)
-            graph = KeyframeSceneGraph()
-            graph.add_keyframe("kf_prior", _pose(0.0, 0.0, 0.0), clearance_m=1.5)
-            store = HierarchicalMemoryStore(graph)
-            # A chair is right next to the robot in prior memory, but the task is for a red double door!
-            store.add_object("obj_chair", "chair", "kf_prior", [0.3, 0.0, 0.0], producer="prior_map")
-
-            planner = _ScriptedPlanner(
-                [
-                    # Step 1: Model tries to hijack STOP by claiming "chair" instead of "red double door"
-                    TaskDecision(action="stop_claim", target_label="chair", reason="found chair"),
-                    # Step 2: Model hallucinates seeing "red double door" at 0.5 m with NO LiDAR height chart
-                    TaskDecision(
-                        action="stop_claim",
-                        target_label="red double door",
-                        observed_objects=[
-                            {"label": "red double door", "dist_m": 0.5, "bearing_deg": 0.0, "confidence": 0.99}
-                        ],
-                        reason="hallucinated door",
-                    ),
-                ]
-            )
-            runner = StaticStreamingTaskRunner(
-                run_dir,
-                task_instruction="Find the red double door.",
-                target_label="red double door",
-                planner=planner,
-                memory_store=store,
-                snapshot_fn=lambda tag: {"tag": tag, "products": {"rgb": None, "height_charts": []}},
-                stop_simulator_on_exit=False,
-            )
-            report = runner.run(max_steps=2)
-            self.assertFalse(report["task_succeeded"])
-            self.assertEqual(report["steps"][0]["execution"]["reason"], "target_label_mismatch")
-            self.assertEqual(report["steps"][1]["execution"]["reason"], "unverified_self_reported_evidence")
+    def test_agent_stop_ends_first_turn_and_reports_available_evidence(self) -> None:
+        observations = [{"label": "red double door", "dist_m": 0.5, "bearing_deg": 0.0, "confidence": 0.99}]
+        cases = [
+            ("chair", [], "target_label_mismatch"),
+            ("red double door", observations, "unverified_self_reported_evidence"),
+            ("red double door", [], "no_matching_target_in_memory"),
+        ]
+        for claimed, seen, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp)
+                self._setup_mailbox(run_dir)
+                graph = KeyframeSceneGraph()
+                graph.add_keyframe("kf_prior", _pose(0.0, 0.0, 0.0), clearance_m=1.5)
+                store = HierarchicalMemoryStore(graph)
+                store.add_object("obj_chair", "chair", "kf_prior", [0.3, 0.0, 0.0], producer="prior_map")
+                planner = _ScriptedPlanner([TaskDecision(
+                    action="stop_claim", target_label=claimed, observed_objects=seen,
+                )])
+                runner = StaticStreamingTaskRunner(
+                    run_dir,
+                    task_instruction="Find the red double door.",
+                    target_label="red double door",
+                    planner=planner,
+                    memory_store=store,
+                    snapshot_fn=lambda tag: {"tag": tag, "products": {"rgb": None, "height_charts": []}},
+                    stop_simulator_on_exit=False,
+                )
+                report = runner.run(max_steps=2)
+                self.assertTrue(report["stop_called"])
+                self.assertFalse(report["stop_verified"])
+                self.assertFalse(report["task_succeeded"])
+                self.assertEqual(report["terminal_status"], "agent_stop")
+                self.assertEqual(len(planner.calls), 1)
+                self.assertEqual(report["steps_executed"], 1)
+                receipt = report["steps"][0]["execution"]
+                self.assertTrue(receipt["allowed"])
+                self.assertEqual(receipt["reason"], reason)
+                self.assertEqual(receipt["advisories"], [reason])
+                self.assertEqual(report["memory_diagnostics"]["premature_stop_rejects"], 0)
 
     def test_sentinel_stop_locks_main_loop_and_waits_for_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

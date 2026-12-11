@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 from embodied_navigation.agent.contracts.world import MemoryWorldPort, LocomotionActuatorPort, WaypointActuator
 from embodied_navigation.agent.runtime import ImageAttachment
@@ -104,12 +104,15 @@ class ToolContext(MemoryToolContext):
     step_stairs_fn: Callable[[str, Sequence[float] | None], dict[str, Any]] | None
     surround_norm: str
     turn_step_val: float
+    prior_object_ids: Collection[str] = ()
+    enable_pixel_goal: bool = True
     frame_store: ObservationFrameStore | None = None
 
     if sys.version_info < (3, 10):
         def __init__(
             self, *, step_goal_fn, step_primitives_fn, step_stairs_fn, surround_norm,
-            turn_step_val, frame_store=frame_store, **memory_fields,
+            turn_step_val, frame_store=frame_store, prior_object_ids=prior_object_ids,
+            enable_pixel_goal=enable_pixel_goal, **memory_fields,
         ):
             super().__init__(**memory_fields)
             self.step_goal_fn = step_goal_fn
@@ -117,6 +120,8 @@ class ToolContext(MemoryToolContext):
             self.step_stairs_fn = step_stairs_fn
             self.surround_norm = surround_norm
             self.turn_step_val = turn_step_val
+            self.prior_object_ids = prior_object_ids
+            self.enable_pixel_goal = enable_pixel_goal
             self.frame_store = frame_store
             self.__post_init__()
 

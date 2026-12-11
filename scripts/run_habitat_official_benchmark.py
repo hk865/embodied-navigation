@@ -18,6 +18,7 @@ from embodied_navigation.agent import (
     sample_stratified_episodes,
     select_episodes_from_manifest,
 )
+from embodied_navigation.agent.adapters.habitat_official_episodes import normalize_stop_gate_mode
 from embodied_navigation.agent.tools import (
     APPROACH_PROFILES,
     INGEST_VIEW_MODES,
@@ -48,9 +49,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stop-advances-subtask", action="store_true",
                         help="Advance the sequential task at its first STOP.")
     parser.add_argument("--pre-stop-sensor-gate", action="store_true",
-                        help="Run pure-sensor pre-STOP gate before committing subtask STOP.")
-    parser.add_argument("--max-pre-stop-rejects", type=int, default=2,
-                        help="Maximum internal sensor pre-STOP rejections per subtask before allowing STOP (target_label_mismatch stays hard-rejected).")
+                        help="兼容旧命令；停止决策由 Agent 自主完成。")
+    parser.add_argument("--max-pre-stop-rejects", type=int, default=0,
+                        help="兼容旧命令；停止调用直接结束当前子任务。")
+    parser.add_argument("--stop-gate-mode", type=normalize_stop_gate_mode, default="advisory",
+                        help="纯提醒模式，兼容 strict 和 soft_confirm 旧参数。")
     parser.add_argument("--reset-occupancy-per-subtask", action="store_true",
                         help="Start each subtask with a fresh occupancy map.")
     parser.add_argument("--episodes", required=True, help="Path to .json.gz file or dataset directory.")
@@ -204,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         goat_object_category_pool=args.goat_object_category_pool,
         stop_advances_subtask=args.stop_advances_subtask,
         pre_stop_sensor_gate=args.pre_stop_sensor_gate,
+        stop_gate_mode=args.stop_gate_mode,
         max_pre_stop_rejects=int(args.max_pre_stop_rejects),
         reset_occupancy_per_subtask=args.reset_occupancy_per_subtask,
         chat_client=chat_client,

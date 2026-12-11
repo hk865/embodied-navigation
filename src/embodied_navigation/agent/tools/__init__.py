@@ -47,6 +47,7 @@ from embodied_navigation.agent.tools.observation_views import (
     validate_ingest_parity_record,
 )
 from embodied_navigation.agent.tools.verifiers import (
+    AdvisoryFinishHook,
     ObjectNavFinishVerifier,
     ReportFinishVerifier,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "INGEST_VIEW_MODES",
     "MAP_FEED_MODES",
     "MEMORY_BACKENDS",
+    "AdvisoryFinishHook",
     "ObjectNavFinishVerifier",
     "ReportFinishVerifier",
     "SURROUND_MODES",

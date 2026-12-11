@@ -269,17 +269,13 @@ class TestMultiLabelVisionAndWorldUpgrades(unittest.TestCase):
 
 
 class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
-    def test_truncated_finish_payload_preserves_scalar_gate_fields(self) -> None:
-        """超长证据排在令牌之前时，截断结果仍直接提供可兑现的控制字段。"""
+    def test_truncated_finish_payload_preserves_scalar_fields(self) -> None:
+        """超长观测截断后，仍直接提供结束回执的标量字段。"""
         call = ToolCall("stop", "finish_task", {})
         hook = default_after_tool_hook(max_payload_chars=512)
         controls = {
-            "allowed": False, "reason": "soft_confirmation_required",
-            "reason_code": "soft_confirmation_required", "confirmation_token": "issued-token",
-            "needs_confirmation": True, "soft_confirm_exhausted": False,
-            "soft_confirm_attempts": 1, "max_soft_confirm_attempts": 5,
-            "next_action": "REVIEW_EVIDENCE_THEN_CONFIRM", "claim_key": "obj_0004",
-            "resolved_object_id": None,
+            "allowed": True, "reason": "arrived", "stop_decision": "accept",
+            "advisory_only": True, "resolved_object_id": "obj_0004",
         }
         source = {"observation_bundle": {"description": "图像证据" * 400}, **controls}
         payload = hook(call, ToolResult(call.call_id, call.name, source)).payload
@@ -288,15 +284,15 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         self.assertEqual(payload["original_chars"], len(encoded))
         self.assertEqual(payload["keys"], list(source)[:10])
         self.assertTrue(encoded.startswith(payload["preview"]))
-        self.assertNotIn(controls["confirmation_token"], payload["preview"])
+        self.assertNotIn(controls["resolved_object_id"], payload["preview"])
         self.assertEqual({key: payload[key] for key in controls}, controls)
 
         for value in (["obj_0004"], {"id": "obj_0004"}, "读取失败 " + str(Path.cwd() / ("a" * 200))):
             with self.subTest(value=value):
-                source["claim_key"] = value
+                source["resolved_object_id"] = value
                 bounded = hook(call, ToolResult(call.call_id, call.name, source)).payload
-                self.assertNotIn("claim_key", bounded)
-                self.assertEqual(bounded["confirmation_token"], controls["confirmation_token"])
+                self.assertNotIn("resolved_object_id", bounded)
+                self.assertTrue(bounded["allowed"])
 
     def test_runtime_end_to_end_refute_batch_skip_and_report_verifier(self) -> None:
         class _ScriptedChatClient:
@@ -649,7 +645,7 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         portals_up = grid_up.extract_stair_portals([0.0, 0.0, 0.0], min_samples=3)
         self.assertTrue(any(p["kind"] == "stair_up" and p["id"].startswith("S") for p in portals_up))
 
-    def test_objectnav_finish_verifier_rejects_nightstand_and_low_score_table(self) -> None:
+    def test_finish_advises_on_ambiguous_or_low_score_detections(self) -> None:
         import numpy as np
         from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
             HierarchicalMemoryStore,
@@ -687,7 +683,6 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
             def agent_pose(self) -> tuple[list[float], float, np.ndarray]:
                 return [0.0, 0.0, 0.0], 0.0, np.zeros(3)
 
-        # 1) Reject when nightstand outscores table in contrastive candidate_scores
         det_nightstand = GroundedDetection(
             det_id="V1",
             label="table",
@@ -704,10 +699,9 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         )
         ver1 = ObjectNavFinishVerifier(daemon=_FakeDaemon([det_nightstand]), target_category="table", stop_radius_m=1.8)  # type: ignore[arg-type]
         chk1 = ver1(ToolCall("f1", "finish_task", {"result_type": "arrived", "target_label": "table"}))
-        self.assertFalse(chk1.allowed)
-        self.assertEqual(chk1.reason, "confusable_class_override")
+        self.assertTrue(chk1.allowed)
+        self.assertTrue(chk1.metadata["advisory_only"])
 
-        # 2) Reject low-score 0.38 table flicker without disambiguation
         det_low = GroundedDetection(
             det_id="V1",
             label="table",
@@ -724,10 +718,9 @@ class TestEmbodiedAgentRuntimeLoopAndTransport(unittest.TestCase):
         )
         ver2 = ObjectNavFinishVerifier(daemon=_FakeDaemon([det_low]), target_category="table", stop_radius_m=1.8)  # type: ignore[arg-type]
         chk2 = ver2(ToolCall("f2", "finish_task", {"result_type": "arrived", "target_label": "table"}))
-        self.assertFalse(chk2.allowed)
-        self.assertEqual(chk2.reason, "low_confidence_target_detection")
+        self.assertTrue(chk2.allowed)
+        self.assertTrue(chk2.metadata["advisory_only"])
 
-        # 3) Allow genuine high-confidence table
         det_ok = GroundedDetection(
             det_id="V1",
             label="table",

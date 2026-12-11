@@ -263,7 +263,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             self.assertEqual(len(daemon.causal_ledger._instance_links), links_before)
 
             # 2. 新物体先在前视由 vlm_depth_grounded 锚定，再在侧视同一物理世界坐标由 sam3_depth_grounded 融合；
-            #    当前帧为前视时，STOP 门控不得借用侧视 SAM3 producer 放行前视未验证地标
+            #    当前帧为前视时，结束回执仅记录前视检测，侧视融合记忆仍可用于定位。
             front_kf = daemon.current_kf_id
             assert front_kf is not None
             lm_chair = handle_observe_landmark(
@@ -294,7 +294,8 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 pre_stop_sensor_gate=False,
             )
             ver_res = verifier(ToolCall("f_prov", "finish_task", {"target": "armchair"}))
-            self.assertFalse(ver_res.allowed)
+            self.assertTrue(ver_res.allowed)
+            self.assertIsNone(ver_res.metadata["measured_surface_m"])
 
             # 同帧保护：在已有 sam3_depth_grounded 验证三元组的关键帧上再调 observe_landmark，不得覆盖传感器来源
             daemon.memory.graph.add_keyframe("kf_same_lock", _se3_zup((0.0, 0.0, 0.88), 0.0))
@@ -984,7 +985,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
             daemon.run_contrastive_vision(["table"], active_target="table")
             self.assertNotEqual(daemon.current_kf_id, old_kf)
 
-            # 相机前移 +0.25m 且低头 20 度时，_resolve_view_pose_mem 保留基座偏置，且 ObjectNavFinishVerifier 按基座距拒止过远 STOP
+            # 相机前移 +0.25m 且低头 20 度时，_resolve_view_pose_mem 保留基座偏置，结束诊断记录相机偏置后的基座距
             pitch_rad = math.radians(20.0)
             q_pitch_hab = (
                 math.cos(0.5 * (-pitch_rad)),
@@ -1027,8 +1028,8 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 pre_stop_sensor_gate=False,
             )
             ver_tilt = verifier(ToolCall("f_tilt", "finish_task", {"target": "table"}))
-            self.assertFalse(ver_tilt.allowed)
-            self.assertEqual(ver_tilt.reason, "target_surface_too_far")
+            self.assertTrue(ver_tilt.allowed)
+            self.assertGreater(ver_tilt.metadata["measured_surface_m"], 2.0)
 
     def test_flock_concurrency_strict_surround4_and_timeout_crash_parity(self) -> None:
         """验证同臂 fcntl.flock 互斥、surround4 严校验上报、以及 TimeoutError 整集崩溃在线离线 1:1 对账。"""
@@ -1450,7 +1451,7 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 self.assertEqual(sum2["incomplete_surround_frames"], 0)
 
             # 3) 机器人移走后 cur_obs 仍指向旧关键帧冻结深度时，Verifier 必须按当前机器人基座测量世界距离；
-            #    若冻结深度文件丢失则必须拒停并报 stale_current_keyframe_for_surface_gate；
+            #    若冻结深度文件丢失，诊断应报告缺测。
             #    且 handle_observe_landmark 必须遵循机位前偏置 + 俯仰外参
             sim_v = _SurroundDummySim()
             sim_v.obs["depth_sensor"] = np.full((64, 64), 1.0, dtype=np.float32)
@@ -1540,17 +1541,16 @@ class TestB1B3B4CausalParity(unittest.TestCase):
                 pre_stop_sensor_gate=False,
             )
             v_moved = verifier(ToolCall("f_m", "finish_task", {"target": "chair"}))
-            self.assertFalse(v_moved.allowed)
-            self.assertEqual(v_moved.reason, "target_surface_too_far")
+            self.assertTrue(v_moved.allowed)
             self.assertGreater(v_moved.metadata["measured_surface_m"], 4.0)
 
-            # 删除 cur_obs 冻结深度图后再次 STOP：错位状态下绝不把旧框套到当前深度图，直接拒绝
+            # 移除冻结深度后，错位帧的旧检测保持缺测。
             cur_obs = d_ver.causal_ledger.get_observation(d_ver.current_kf_id or "")
             assert cur_obs is not None
             Path(cur_obs.depth_16bit_png_ref).unlink()
             v_stale = verifier(ToolCall("f_s", "finish_task", {"target": "chair"}))
-            self.assertFalse(v_stale.allowed)
-            self.assertEqual(v_stale.reason, "stale_current_keyframe_for_surface_gate")
+            self.assertTrue(v_stale.allowed)
+            self.assertIsNone(v_stale.metadata["measured_surface_m"])
 
     def test_deferred_scan_causal_replay_stair_swap_and_cross_submap_parity(self) -> None:
         """验证延迟扫描入账三组回放、断网/删图解耦、楼梯换端点图树撤销、同修订防漂移与跨子图局部修正对齐。"""

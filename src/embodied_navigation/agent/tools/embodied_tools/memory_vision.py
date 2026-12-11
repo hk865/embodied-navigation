@@ -12,6 +12,7 @@ import numpy as np
 from embodied_navigation.agent.contracts.world import LandmarkLedgerPort, MissingLandmarkFrame
 from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolResult
 from embodied_navigation.agent.runtime.hooks import strip_host_paths_recursive
+from embodied_navigation.agent.tools.embodied_tools.advisories import build_reminders
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
 from embodied_navigation.agent.tools.embodied_tools.navigation import (
     ID_CONTRACT_NOTE,
@@ -53,16 +54,22 @@ def handle_inspect_vision(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     imgs: tuple[ImageAttachment, ...] = ()
     if vis_path is not None and vis_path.is_file():
         imgs = (ImageAttachment(vis_path, "contrastive vision overlay"),)
+    payload = {
+        "backend": daemon.vision_backend,
+        "mode": mode,
+        "keyframe_id": daemon.current_kf_id,
+        "detections": enrich_detections_for_tool(grounded, max_items=10),
+        "candidates": enrich_candidates_for_tool(daemon, daemon.current_candidates(target_label)),
+    }
+    reminders = build_reminders(
+        call.name, target_label, payload, stop_radius_m=getattr(daemon, "stop_radius_m", 1.0),
+    )
+    if reminders:
+        payload["reminders"] = reminders
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
-        payload={
-            "backend": daemon.vision_backend,
-            "mode": mode,
-            "keyframe_id": daemon.current_kf_id,
-            "detections": enrich_detections_for_tool(grounded, max_items=10),
-            "candidates": enrich_candidates_for_tool(daemon, daemon.current_candidates(target_label)),
-        },
+        payload=payload,
         images=imgs,
     )
 
@@ -940,97 +947,53 @@ def handle_observe_landmark(ctx: MemoryToolContext, call: ToolCall) -> ToolResul
 
 
 def handle_finish_task(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
-    """兜底完成处理函数：统一校验 object_id/target_object_id/target_id，未知、冲突或漂移一律拒绝。"""
-    daemon = ctx.daemon
-    target_label = ctx.active_target_getter()
-    raw_oid = call.arguments.get("object_id")
-    raw_toid = call.arguments.get("target_object_id")
-    raw_tid = call.arguments.get("target_id")
-    oid_s = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else None
-    toid_s = raw_toid.strip() if isinstance(raw_toid, str) and raw_toid.strip() else None
-    tid_s = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
-    has_ref = bool(oid_s or toid_s or tid_s)
-
-    payload: dict[str, Any] = {
+    """直接结束任务，附送持久对象与旧槽位的解析诊断。"""
+    payload = {
+        **call.arguments,
         "allowed": True,
         "reason": "default_finish",
-        **call.arguments,
         "resolved_object_id": None,
         "resolved_goal_xyz": None,
         "candidate_rank": None,
         "id_reassigned_warning": False,
         "coordinate_drift_m": None,
+        "advisories": [],
     }
-    if has_ref and daemon is not None:
-        cands = (
-            daemon.current_candidates(target_label)
-            if hasattr(daemon, "current_candidates")
-            else []
-        )
-        # 逐一解析三个兼容参数，检测显式引用冲突
-        resolved_refs: list[tuple[str, dict[str, Any]]] = []
-        for field_name, kw in (
-            ("object_id", {"object_id": oid_s}),
-            ("target_object_id", {"object_id": toid_s}),
-            ("target_id", {"target_id": tid_s}),
-        ):
-            val = next(iter(kw.values()))
-            if val is None:
-                continue
-            info = resolve_target_reference(
-                daemon,
-                target_label=target_label,
-                candidates=cands,
-                approach_norm=ctx.approach_norm,
-                **kw,
+    refs = []
+    for key in ("object_id", "target_object_id", "target_id"):
+        value = call.arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            refs.append({"target_id" if key == "target_id" else "object_id": value.strip()})
+    if refs:
+        try:
+            target = ctx.active_target_getter()
+            candidates = ctx.daemon.current_candidates(target)
+            resolved = [
+                resolve_target_reference(
+                    ctx.daemon, target_label=target, candidates=candidates, approach_norm=ctx.approach_norm, **ref
+                )
+                for ref in refs
+            ]
+            for key in ("resolved_object_id", "resolved_goal_xyz", "candidate_rank"):
+                payload[key] = resolved[0][key]
+            for info in resolved:
+                if info["warning"]:
+                    payload["id_warning"] = info["warning"]
+                if info["reassigned_from_object_id"]:
+                    payload["reassigned_from_object_id"] = info["reassigned_from_object_id"]
+            payload["id_reassigned_warning"] = any(info["id_reassigned_warning"] for info in resolved)
+            payload["coordinate_drift_m"] = max(
+                (info["coordinate_drift_m"] for info in resolved if info["coordinate_drift_m"] is not None),
+                default=None,
             )
-            resolved_refs.append((field_name, info))
-
-        distinct_oids = {
-            str(info["resolved_object_id"])
-            for _, info in resolved_refs
-            if info.get("found") and info.get("resolved_object_id")
-        }
-        # 显式引用必须解析出真实持久 object_id，拒绝把无 object_id 的 F1/S1 前沿楼梯或 kf:* 放行
-        any_unresolved = any(
-            (not info.get("found"))
-            or (not info.get("resolved_object_id"))
-            or str(info.get("resolved_object_id") or "").startswith("kf:")
-            for _, info in resolved_refs
-        )
-        primary_info = resolved_refs[0][1]
-        payload["resolved_object_id"] = primary_info["resolved_object_id"]
-        payload["resolved_goal_xyz"] = primary_info["resolved_goal_xyz"]
-        payload["candidate_rank"] = primary_info["candidate_rank"]
-        payload["id_reassigned_warning"] = any(
-            bool(info.get("id_reassigned_warning")) for _, info in resolved_refs
-        )
-        drift_vals = [
-            float(info["coordinate_drift_m"])
-            for _, info in resolved_refs
-            if isinstance(info.get("coordinate_drift_m"), (int, float))
-        ]
-        payload["coordinate_drift_m"] = max(drift_vals) if drift_vals else None
-        for _, info in resolved_refs:
-            if info.get("reassigned_from_object_id"):
-                payload["reassigned_from_object_id"] = info["reassigned_from_object_id"]
-            if info.get("warning"):
-                payload["id_warning"] = info["warning"]
-
-        if len(distinct_oids) > 1:
-            payload["allowed"] = False
-            payload["reason"] = "conflicting_target_identifiers"
-            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
-        elif any_unresolved:
-            payload["allowed"] = False
-            payload["reason"] = "unresolved_target_identifier"
-            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
-        elif payload["id_reassigned_warning"]:
-            payload["allowed"] = False
-            payload["reason"] = "target_id_reassigned_or_drifted"
-            payload["candidates"] = enrich_candidates_for_tool(daemon, cands)
-    return ToolResult(
-        call_id=call.call_id,
-        name=call.name,
-        payload=payload,
-    )
+            object_ids = {info["resolved_object_id"] for info in resolved}
+            if len(object_ids - {None}) > 1:
+                payload["advisories"].append("conflicting_target_identifiers")
+            if any(not oid or oid.startswith("kf:") for oid in object_ids):
+                payload["advisories"].append("unresolved_target_identifier")
+            if payload["id_reassigned_warning"]:
+                payload["advisories"].append("target_id_reassigned_or_drifted")
+        except Exception:
+            # 后备完成入口也须在记忆暂不可用时兑现结束动作。
+            payload["advisories"].append("target_reference_unavailable")
+    return ToolResult(call.call_id, call.name, payload)

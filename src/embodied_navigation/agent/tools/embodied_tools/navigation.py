@@ -9,6 +9,7 @@ from unittest.mock import NonCallableMock
 import numpy as np
 
 from embodied_navigation.agent.runtime import ToolCall, ToolResult
+from embodied_navigation.agent.tools.embodied_tools.advisories import build_reminders
 from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.observation_views import (
     VIEW_BY_NAME,
@@ -22,7 +23,7 @@ from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memo
     viewpoint_standoff_m,
 )
 
-# 持久对象主键契约提示、与 verifiers.py 对齐的严格传感器白名单与安全阈值常量
+# 记忆对象引用、观测来源及导航几何的阈值。
 ID_CONTRACT_NOTE = (
     "Prefer persistent object_id (stable primary key) over volatile candidate_rank "
     "M1/M2/M3 which re-sorts every turn."
@@ -60,7 +61,7 @@ def _is_mock_obj(obj: Any) -> bool:
 
 
 def _is_sensor_producer(producer: Any, *, daemon: Any = None) -> bool:
-    """按与 verifiers.py 对齐的严格白名单判断单帧观测来源；SAM3 模式下排除 vlm_depth_grounded 且不做宽松后缀放行。"""
+    """按已知传感器名单判断单帧观测来源。"""
     if not isinstance(producer, str):
         return False
     norm = producer.strip().lower()
@@ -69,7 +70,7 @@ def _is_sensor_producer(producer: Any, *, daemon: Any = None) -> bool:
     if norm in _STRICT_SENSOR_PRODUCERS:
         return True
     if norm == "vlm_depth_grounded":
-        # 与 verifiers.py:979 严格对齐：启用 SAM3 分割后端时排除 vlm_depth_grounded
+        # 启用分割后端时，视觉语言模型的定位只计入猜测。
         if daemon is None or _is_mock_obj(daemon):
             return False
         is_sam3 = bool(
@@ -908,6 +909,17 @@ def _annotate_pixel_projection(
     return projected
 
 
+def _add_navigation_reminders(
+    ctx: ToolContext, tool: str, target: str, payload: dict[str, Any], *, evidence: dict[str, Any] | None = None,
+) -> None:
+    reminders = build_reminders(
+        tool, target, payload if evidence is None else evidence,
+        prior_object_ids=ctx.prior_object_ids, enable_pixel_goal=ctx.enable_pixel_goal,
+    )
+    if reminders:
+        payload["reminders"] = reminders
+
+
 def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """向持久 object_id、候选前沿/记忆物体/楼梯 ID 或三维航点导航。"""
     daemon = ctx.daemon
@@ -1033,19 +1045,15 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
         )
 
     if daemon.memory.match_blacklist(goal_mem):
-        enriched_avail = enrich_candidates_for_tool(daemon, cands, robot_xyz=robot_mem)
-        return ToolResult(
-            call_id=call.call_id,
-            name=call.name,
-            payload={
-                "status": "blocked_by_blacklist",
-                "resolved_object_id": ref_info["resolved_object_id"],
-                "resolved_goal_xyz": [round(float(v), 3) for v in goal_mem],
-                "candidate_rank": ref_info["candidate_rank"],
-                "available_candidates": enriched_avail,
-            },
-            is_error=False,
-        )
+        payload = {
+            "status": "blocked_by_blacklist",
+            "resolved_object_id": ref_info["resolved_object_id"],
+            "resolved_goal_xyz": [round(float(v), 3) for v in goal_mem],
+            "candidate_rank": ref_info["candidate_rank"],
+            "available_candidates": enrich_candidates_for_tool(daemon, cands, robot_xyz=robot_mem),
+        }
+        _add_navigation_reminders(ctx, call.name, target_label, payload)
+        return ToolResult(call.call_id, call.name, payload)
 
     if selected_stair_dir is not None and ctx.step_stairs_fn is not None:
         exec_info = ctx.step_stairs_fn(selected_stair_dir, selected_stair_xy)
@@ -1101,6 +1109,10 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "candidates": new_cands,
         "detections": enrich_detections_for_tool(daemon.current_detections, max_items=8),
     }
+    if resolved_oid:
+        payload["resolved_target_label"] = (
+            getattr(ref_info.get("node"), "label", None) or (ref_info.get("candidate") or {}).get("label")
+        )
     if ref_info.get("reassigned_from_object_id"):
         payload["reassigned_from_object_id"] = ref_info["reassigned_from_object_id"]
     if ref_info.get("warning"):
@@ -1115,6 +1127,7 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
             "Already at goal (0 steps). Do NOT repeat this navigate_to; inspect/finish_task "
             "if visible or choose another frontier F*."
         )
+    _add_navigation_reminders(ctx, call.name, target_label, payload)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -1324,6 +1337,7 @@ def handle_maneuver(ctx: ToolContext, call: ToolCall) -> ToolResult:
         payload["motion_note"] = (
             "left/right rotates IN PLACE (turn_in_place); it does NOT laterally strafe."
         )
+    _add_navigation_reminders(ctx, call.name, target_label, payload)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,
@@ -1655,6 +1669,13 @@ def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
             }
             if projected.get("surface_warning"):
                 near_payload["surface_warning"] = projected["surface_warning"]
+            evidence = {
+                "detections": enrich_detections_for_tool(daemon.current_detections),
+                "candidates": enrich_candidates_for_tool(
+                    daemon, daemon.current_candidates(target_label), robot_xyz=robot_mem, record_bindings=False,
+                ),
+            }
+            _add_navigation_reminders(ctx, call.name, target_label, near_payload, evidence=evidence)
             return ToolResult(call.call_id, call.name, near_payload, is_error=False)
         wx, wy = xy
     else:
@@ -1781,6 +1802,7 @@ def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
         payload["surface_warning"] = projected["surface_warning"]
     if ing.get("zone_changed"):
         payload["global_regions_digest"] = daemon.region_memory.format_global_digest()
+    _add_navigation_reminders(ctx, call.name, target_label, payload)
     return ToolResult(
         call_id=call.call_id,
         name=call.name,

@@ -14,6 +14,10 @@ from embodied_navigation.agent.tools import (
 )
 from embodied_navigation.agent.tools.habitat_scorer import DEFAULT_PARITY_COLUMNS
 from embodied_navigation.common.geometry import quaternion_matrix
+from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
+    is_confusable_label,
+    label_morphology_match,
+)
 from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
     hab_to_mem,
@@ -301,3 +305,139 @@ def render_reference_goal_image(
         optimize=True,
     )
     return out_path
+
+
+def load_rgb_array(img_path: Path | str | None) -> np.ndarray | None:
+    """安全加载 RGB 图像为 HxWx3 uint8 数组，文件缺失或解码失败返回 None。"""
+    if img_path is None:
+        return None
+    try:
+        p = Path(img_path)
+        if not p.is_file():
+            return None
+        from PIL import Image
+
+        with Image.open(p) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        if arr.ndim == 3 and arr.shape[2] == 3 and arr.shape[0] > 0 and arr.shape[1] > 0:
+            return arr
+    except Exception:
+        return None
+    return None
+
+
+def resolve_localized_reference_crop(
+    ref_rgb: np.ndarray,
+    *,
+    reference_image_mask: Any = None,
+    daemon: Any = None,
+    target_category: str = "",
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """严格唯一定位参考图中的目标前景区域；多实例同类歧义或无明确前景来源时一律保守返回 None。"""
+    rh, rw = int(ref_rgb.shape[0]), int(ref_rgb.shape[1])
+    if rh <= 0 or rw <= 0:
+        return None
+    # 1) 优先使用显式参考目标前景掩码
+    if reference_image_mask is not None:
+        rm = np.asarray(reference_image_mask, dtype=bool)
+        if rm.ndim > 2:
+            rm = np.any(rm, axis=-1)
+        if rm.shape[:2] == (rh, rw) and bool(np.any(rm)):
+            return ref_rgb[rm].astype(np.float64), rm
+        return None
+
+    # 2) 无显式掩码时，仅当视觉分割在参考图中唯一命中 1 个目标类别前景掩码时才采信（多实例同类歧义一律返回 None）
+    vclient = getattr(daemon, "vision_client", None) if daemon is not None else None
+    if (
+        vclient is not None
+        and target_category
+        and callable(getattr(vclient, "segment_text", None))
+    ):
+        try:
+            ref_dets = vclient.segment_text(
+                ref_rgb,
+                [target_category],
+                score_threshold=0.25,
+                max_detections=8,
+                include_masks=True,
+            )
+            plausible_count = 0
+            valid_masks: list[np.ndarray] = []
+            for rd in ref_dets or ():
+                rlbl = str(getattr(rd, "label", "") or "").strip()
+                if not rlbl or not label_morphology_match(target_category, rlbl):
+                    continue
+                if is_confusable_label(target_category, rlbl):
+                    continue
+                if bool(getattr(rd, "abstain", False)):
+                    continue
+                rsc = getattr(rd, "score", None)
+                rbox = getattr(rd, "box_xyxy", None)
+                has_valid_box = (
+                    isinstance(rbox, (list, tuple))
+                    and len(rbox) >= 4
+                    and float(rbox[2]) > float(rbox[0])
+                    and float(rbox[3]) > float(rbox[1])
+                )
+                rmask = getattr(rd, "mask", None)
+                has_valid_mask = False
+                rm_arr: np.ndarray | None = None
+                if rmask is not None:
+                    rm_arr = np.asarray(rmask, dtype=bool)
+                    if rm_arr.ndim > 2:
+                        rm_arr = np.any(rm_arr, axis=-1)
+                    has_valid_mask = bool(rm_arr.shape[:2] == (rh, rw) and bool(np.any(rm_arr)))
+                # 先统计全部有依据的同类候选实例（含仅有有效框而缺掩码的候选），避免因另一实例缺掩码而丢失歧义
+                if has_valid_mask or has_valid_box or (rsc is not None and float(rsc) >= 0.25):
+                    plausible_count += 1
+                if has_valid_mask and rm_arr is not None:
+                    valid_masks.append(rm_arr)
+            if plausible_count == 1 and len(valid_masks) == 1:
+                return ref_rgb[valid_masks[0]].astype(np.float64), valid_masks[0]
+        except Exception:
+            pass
+
+    # 无显式参考前景掩码且无法唯一分割定位参考目标时，严禁拿整图或最高分干扰实例冒充目标前景，保守返回 None
+    return None
+
+
+def _extract_reference_foreground_pixels(
+    ref_rgb: np.ndarray,
+    *,
+    reference_image_mask: Any = None,
+    daemon: Any = None,
+    target_category: str = "",
+) -> np.ndarray | None:
+    """提取参考图中唯一精确定位的目标前景像素；归属不明或背景主导时返回 None。"""
+    loc = resolve_localized_reference_crop(
+        ref_rgb,
+        reference_image_mask=reference_image_mask,
+        daemon=daemon,
+        target_category=target_category,
+    )
+    return loc[0] if loc is not None else None
+
+
+def save_localized_reference_crop(
+    ref_rgb: np.ndarray,
+    fg_mask: np.ndarray,
+    ref_path: Path | str,
+) -> Path | None:
+    """按唯一前景掩码裁切并屏蔽背景后落盘，供 Agent 对照目标外观。"""
+    ys, xs = np.where(fg_mask)
+    if ys.size == 0 or xs.size == 0:
+        return None
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop = ref_rgb[y0:y1, x0:x1].copy()
+    sub_mask = fg_mask[y0:y1, x0:x1]
+    crop[~sub_mask] = 0
+    src_p = Path(ref_path)
+    crop_p = src_p.with_name(f"{src_p.stem}_localized_crop.png")
+    try:
+        from PIL import Image
+
+        Image.fromarray(crop.astype(np.uint8), mode="RGB").save(crop_p)
+        return crop_p
+    except Exception:
+        return None

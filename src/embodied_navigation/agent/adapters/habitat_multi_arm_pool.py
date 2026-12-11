@@ -58,8 +58,8 @@ class OfficialBenchmarkArmSpec:
     goat_object_category_pool: bool = False
     stop_advances_subtask: bool = False
     pre_stop_sensor_gate: bool = False
-    max_pre_stop_rejects: int = 2
-    stop_gate_mode: str = "strict"
+    max_pre_stop_rejects: int = 0
+    stop_gate_mode: str = "advisory"
     reset_occupancy_per_subtask: bool = False
     parity_profile: str | None = None
     max_context_tokens: int = 1_000_000
@@ -132,7 +132,7 @@ def run_multi_arm_official_benchmark(
             raise ValueError(f"Duplicate arm_id in multi-arm pool: {aid!r}")
         seen_arm_ids.add(aid)
 
-        # 多臂入口与单臂入口共用同一合法值校验，默认严格门以保持历史行为。
+        # 在获取实验臂目录锁前检查历史模式名。
         normalize_stop_gate_mode(spec.stop_gate_mode)
         norm = validate_official_arm_args(
             episodes=spec.episodes,

@@ -34,7 +34,7 @@ _DEFAULT_PARITY_PROFILE = DEFAULT_PARITY_PROFILES
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-_STOP_GATE_MODES = ("strict", "soft_confirm")
+_STOP_GATE_MODES = ("advisory", "strict", "soft_confirm")
 
 
 def normalize_benchmark_name(benchmark: str | None) -> str:
@@ -52,11 +52,11 @@ def normalize_benchmark_name(benchmark: str | None) -> str:
     return norm
 
 
-def normalize_stop_gate_mode(mode: str) -> str:
-    """校验停止门模式；缺省严格门用于兼容既有评测与实验臂。"""
+def normalize_stop_gate_mode(mode: str = "advisory") -> str:
+    """兼容历史计划中的停止模式，统一采用纯提醒策略。"""
     if not isinstance(mode, str) or mode not in _STOP_GATE_MODES:
         raise ValueError(f"Unsupported stop_gate_mode {mode!r}; expected one of {_STOP_GATE_MODES}")
-    return mode
+    return "advisory"
 
 
 def _sanitize_token(value: str, fallback: str = "item") -> str:

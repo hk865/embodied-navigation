@@ -703,7 +703,7 @@ class TestB1B3B4Integration(unittest.TestCase):
             )
             self.assertEqual(table_node.anchor_keyframe_id, right_kf)
 
-            # 此时当前机器人的前视帧仍是 front_kf，ObjectNavFinishVerifier 必须放行 STOP（因为 front_kf 实测过该物体）
+            # 前视观测仍可用于结束时的只读诊断。
             verifier = ObjectNavFinishVerifier(
                 daemon=daemon,
                 target_category="table",
@@ -713,11 +713,11 @@ class TestB1B3B4Integration(unittest.TestCase):
             ok = verifier(ToolCall("f1", "finish_task", {"target": "table"}))
             self.assertTrue(ok.allowed, f"Front-anchored STOP unexpectedly rejected: {ok.reason}")
 
-            # 若 current_kf_id 缺失（None），前向门控必须立即拒绝而非跳过校验
+            # 缺少前视帧时，Agent 的结束决定仍然生效。
             daemon.current_kf_id = None
-            denied = verifier(ToolCall("f2", "finish_task", {"target": "table"}))
-            self.assertFalse(denied.allowed)
-            self.assertEqual(denied.reason, "missing_current_keyframe")
+            without_frame = verifier(ToolCall("f2", "finish_task", {"target": "table"}))
+            self.assertTrue(without_frame.allowed)
+            self.assertEqual(without_frame.reason, "arrived")
 
     def test_belief_relabel_suppressed_redetection_and_observe_landmark_sync(self) -> None:
         """验证 refuted+new_label / confirmed+new_label / 抑制重复检测与 observe_landmark 跨库同步。"""

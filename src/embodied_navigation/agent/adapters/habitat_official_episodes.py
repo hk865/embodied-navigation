@@ -169,8 +169,8 @@ def run_official_benchmark(
     goat_object_category_pool: bool = False,
     stop_advances_subtask: bool = False,
     pre_stop_sensor_gate: bool = False,
-    max_pre_stop_rejects: int = 2,
-    stop_gate_mode: str = "strict",
+    max_pre_stop_rejects: int = 0,
+    stop_gate_mode: str = "advisory",
     reset_occupancy_per_subtask: bool = False,
     parity_profile: str | None = None,
     max_context_tokens: int = 1_000_000,
@@ -466,6 +466,8 @@ def prepare_official_arm_locked(
     if isinstance(spec, HabitatBenchmarkSpec) and spec.benchmark != bench:
         raise ValueError(f"Benchmark spec {spec.benchmark!r} conflicts with arm {bench!r}")
     stop_gate_mode = normalize_stop_gate_mode(stop_gate_mode)
+    pre_stop_sensor_gate = False
+    max_pre_stop_rejects = 0
     eff_vision_timeout = float(vision_timeout_s)
     if not math.isfinite(eff_vision_timeout) or eff_vision_timeout <= 0.0:
         raise ValueError(f"vision_timeout_s must be finite and positive, got {vision_timeout_s!r}")
@@ -503,7 +505,7 @@ def prepare_official_arm_locked(
             if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
                 raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
             existing_signature = dict(existing_claim["arm_signature"])
-            # 旧实验臂签名没有该字段时按严格门解释，避免默认配置无法续跑。
+            # 缺少模式字段的是旧严格门实验，保留其身份以免混合新旧成绩。
             existing_signature.setdefault("stop_gate_mode", "strict")
             if existing_signature != arm_signature:
                 raise ValueError(
@@ -880,21 +882,6 @@ def prepare_official_arm_locked(
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
             return False
-        rc = dict(rc)
-        if "stop_gate_mode" not in rc:
-            # 旧 strict 收据通过迁移字段并重算指纹参与比对，不改变历史文件。
-            legacy_fingerprint = rc.get("fingerprint_sha256")
-            rc.pop("fingerprint_sha256", None)
-            legacy_recomputed = hashlib.sha256(
-                json.dumps(rc, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            if legacy_fingerprint != legacy_recomputed:
-                return False
-            rc["stop_gate_mode"] = "strict"
-            migrated_fingerprint = hashlib.sha256(
-                json.dumps(rc, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-            rc["fingerprint_sha256"] = migrated_fingerprint
         # 用规范 JSON 序列化对比，防止 Python 中 True == 1 放过配置类型篡改
         if json.dumps(dict(rc), sort_keys=True, separators=(",", ":")) != json.dumps(
             dict(exp_cfg), sort_keys=True, separators=(",", ":")

@@ -6,12 +6,12 @@
 
 ## 主题分支接口（2026-12-11）
 
-Wave 0 的在线索引、Wave 1 的停门策略和 Wave 2 的时空记忆切片，在 Wave 3 通过以下接口接入平台。对应实现位于 `refactor/orthogonal-core-and-perf` 的 `74884cc` 加工作树差异。
+本地主题分支 `refactor/orthogonal-core-and-perf` 在 `721dde9` 基础上将导航停靠交给 Agent 自主决定。导航和视觉工具通过 `reminders` 提示身份和距离，`finish_task` 直接结束当前子任务。
 
 | 消费方 | 接口与责任 |
 | --- | --- |
-| 工具 | `SensorPerceptionPort` 读取观测，`LocomotionActuatorPort` 提交航点，`SpatialMemoryPort` 提供记忆，`EpisodeHostPort` 管理宿主生命周期。工具注册时声明 `capabilities`，运行时据此选择停前核验与复查。 |
-| 视觉与记忆 | `VisionProvider` 统一分割、嵌入和表面观测。Habitat 的 `ObservationIngestService` 落观测，`MemoryViewCoordinator` 维护因果视图，两项服务由守护进程组合。DynaNav 可注入独立世界和绑定的停前策略，默认继续使用实测邮箱。 |
+| 工具 | `SensorPerceptionPort` 读取观测，`LocomotionActuatorPort` 提交航点，`SpatialMemoryPort` 提供记忆，`EpisodeHostPort` 管理宿主生命周期。工具注册时声明 `capabilities`，运行时据此识别完成与动作工具。 |
+| 视觉与记忆 | `VisionProvider` 统一分割、嵌入和表面观测。Habitat 的 `ObservationIngestService` 落观测，`MemoryViewCoordinator` 维护因果视图，两项服务由守护进程组合。DynaNav 可注入独立世界和通用完成钩子，默认继续使用实测邮箱。 |
 | 基准 | `BenchmarkSpec` 负责题目加载、提示片段、逐集评分与汇总。`ExperimentHarness` 管理场景驻留、最长集优先派单与收据交付。单臂、多臂均使用这条路径。 |
 | 视觉缓存 | 共享宿主在同场景按 0.25 米位置桶、30 度航向桶及提示哈希索引，同时核对真实像素、模型与推理选项。每臂的 `share_vision_cache` 独立配置；深度投影、记忆写入与评分由该臂执行。 |
 
@@ -73,7 +73,7 @@ sequenceDiagram
   participant V as 可选 Shared Vision Server (--vision-endpoint)
   participant H as SharedHabitatSceneHost (Single EGL Thread)
 
-  loop 直到 finish_task 通过 / 原子步耗尽(默认500) / 连续12轮无新增原子步 / 轮数上限或连续错误退出
+  loop 直到 Agent 调用 finish_task / 原子步耗尽(默认500) / 连续12轮无新增原子步 / 轮数上限或连续错误退出
     RT->>RT: needs_compaction() ? (估算 >= 155K 且组数 > 1 -> 注入世界里程碑并裁剪)
     RT->>TX: complete_turn(messages, tools)
     alt 主通道正常 (或 half_open 唯一探测者成功)
@@ -93,8 +93,8 @@ sequenceDiagram
       S-->>V: 可选 HTTP 视觉检测与 SigLIP 嵌入 (无状态共享服务)
       S->>S: 更新 DepthOccupancyGrid / TextureKeyframeSelector / GlobalRegionMemory
     else 工具调用为 finish_task
-      RT->>S: ObjectNavFinishVerifier / SoftConfirmationVerifier
-      Note right of S: strict 模式强制阻断；soft_confirm 首次拦停并返回多视角与表面探测证据，待次轮显式确认后放行
+      RT->>S: AdvisoryFinishHook
+      Note right of S: 记录只读距离与提醒，接受本次结束声明并触发评分回调
     end
   end
 ```
@@ -114,20 +114,18 @@ src/embodied_navigation/agent/
 │   ├── arbiter.py                         # 1045 行：ADR-0005 事件驱动仲裁器（DynamicOccupancy/LocalizationHealth/SceneDelta/TaskEvent）
 │   ├── loop_clearance_gate.py             # 612 行：回环净空门 + 4D 前置 STOP 几何校验器（validate_stop_with_4d_memory）
 │   ├── four_d_embodied_loop.py            # 973 行：全栈 4D 具身闭环编排器
-│   └── runtime.py                         # 742 行：EmbodiedAgentRuntime（原子步预算、工具契约门禁与软确认停靠联动）
+│   └── runtime.py                         # 742 行：EmbodiedAgentRuntime（原子步预算、工具契约与通用任务钩子）
 ├── prompts/                               # 系统提示词与事件驱动 VLM 区域摘要器
 │   ├── __init__.py                        # 15 行
 │   └── embodied_prompts.py                # 629 行：AGENT_RUNTIME_SYSTEM_PROMPT、R1–R9 约束与区域摘要器
-├── tools/                                 # 通用具身工具集与可插拔终止验证门
+├── tools/                                 # 通用具身工具集与完成钩子
 │   ├── __init__.py                        # 97 行
 │   ├── capture_observation.py             # 23 行：观测捕获契约辅助
 │   ├── observation_frames.py              # 129 行：帧数据结构与编码边界
-│   ├── observation_views.py               # 1002 行：四向环视 / mosaic2x2 / 视角渲染与图像封装
+│   ├── observation_views.py               # 四向环视、图像封装与前景表面测距 measure_detection_foreground_surface
 │   ├── habitat_scorer.py                  # 1340 行：Habitat ObjectNav/OVON/GOAT 口径评分工具
-│   ├── soft_confirmation.py               # 565 行：R1–R9 二次确认软门禁（首停退回观测证据、次轮显式确认放行）
-│   ├── verifier_surface_checks.py         # 1188 行：从 verifiers.py 拆出的局部表面几何、距离与可视化验证辅助
-│   ├── verifiers.py                       # 1516 行：ObjectNavFinishVerifier、Strict/Soft 停止门控、ReportFinishVerifier
-│   └── embodied_tools/                    # 工具契约与处理器子包（__init__ / context / builder / memory_vision / navigation）
+│   ├── verifiers.py                       # AdvisoryFinishHook、兼容别名 ObjectNavFinishVerifier 与报告校验钩子
+│   └── embodied_tools/                    # 工具契约与处理器子包（context / builder / memory_vision / navigation / advisories）
 └── adapters/                              # 环境适配器（将底层仿真/机器人栈接入统一 WorldDaemon / Mailbox 接口）
     ├── __init__.py                        # 69 行：导出 Habitat 与 DynaNav 适配器
     ├── dynanav_adapter.py                 # 1367 行：DynaNavAdapter 接通 DynaNav action_epoch 邮箱（不写 cmd_vel、不读仿真真值）
@@ -145,10 +143,11 @@ src/embodied_navigation/agent/
         ├── __init__.py                    # 7 行
         ├── sim_helpers.py                 # 303 行
         ├── stepping.py                    # 553 行
-        ├── runner.py                      # 1970 行：单/多集 Agent 主运行器（从 198 KB 拆薄至 105 KB）
-        ├── runner_belief_sync.py          # 350 行：run/step 信仰态与局部记忆同步
-        └── runner_credentials.py          # 1998 行：R1–R9 停止凭证校验、停前门控交互与状态记录
+        ├── runner.py                      # 顺序子任务切换、首停记录与逐集评测
+        └── runner_belief_sync.py          # 350 行：run/step 信仰态与局部记忆同步
 ```
+
+`embodied_navigation.agent` 和 `embodied_navigation.agent.tools` 均导出 `AdvisoryFinishHook`、`ObjectNavFinishVerifier` 和 `measure_detection_foreground_surface`。
 
 ## 四、关键工程边界与验证范围
 

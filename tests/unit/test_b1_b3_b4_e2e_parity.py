@@ -280,7 +280,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             self.assertAlmostEqual(bp_rot90[1][0], bp_unrot[1][1], places=2)
             self.assertAlmostEqual(bp_rot90[1][1], bp_unrot[1][0], places=2)
 
-            # 无实时 depth_sensor 且仅保留冻结深度 + 转向后方位重算：Verifier 按当前朝向算方位且全 NaN 深度拒停
+            # 用冻结深度测量转身后目标的相对距离与方位。
             sim_nod = _SurroundDummySim()
             d_nod = HabitatWorldDaemon(
                 sim=sim_nod,
@@ -303,7 +303,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     valid_pixels=int(m_nod.sum()), backend="sam3", mask=m_nod,
                 )
             ]
-            # 机器人后退并分别左转 +90° 与右转 -90°，同时清空实时 depth_sensor：依然通过冻结深度测出 >3.5m 与有符号世界航向并拒停
+            # 机器人后退并分别左转 +90° 与右转 -90°，同时清空实时深度，验证冻结深度的水平距离和有符号方位。
             sim_nod.agents[0].pos_hab = (0.0, 0.0, 3.0)
             sim_nod.agents[0].yaw_hab_rad = math.pi / 2.0
             sim_nod.obs.pop("depth_sensor", None)
@@ -311,37 +311,27 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 daemon=d_nod, target_category="chair", stop_radius_m=8.0,
                 max_surface_distance_m=1.5, min_forward_clearance_m=0.0, pre_stop_sensor_gate=False,
             )
-            nod_headings: list[float] = []
-            orig_nod_swept = d_nod.occ_grid.swept_clearance
-
-            def _cap_nod_swept(pos, hdg_rad, *a, **kw):
-                nod_headings.append(float(hdg_rad))
-                return orig_nod_swept(pos, hdg_rad, *a, **kw)
-
-            with patch.object(d_nod.occ_grid, "swept_clearance", side_effect=_cap_nod_swept):
-                res_nod = ver_nod(ToolCall("f_n", "finish_task", {"target": "chair"}))
-                sim_nod.agents[0].yaw_hab_rad = -math.pi / 2.0
-                res_nod_neg = ver_nod(ToolCall("f_n_neg", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_nod.allowed)
-            self.assertEqual(res_nod.reason, "target_surface_too_far")
-            self.assertFalse(res_nod_neg.allowed)
-            self.assertEqual(res_nod_neg.reason, "target_surface_too_far")
-            # 冻结分支转向 +90° / -90° 后方位角符号相反且不再沿用旧 bearing_deg=0.0
+            res_nod = ver_nod(ToolCall("f_n", "finish_task", {"target": "chair"}))
+            yaw_pos = d_nod.agent_pose()[1]
+            sim_nod.agents[0].yaw_hab_rad = -math.pi / 2.0
+            res_nod_neg = ver_nod(ToolCall("f_n_neg", "finish_task", {"target": "chair"}))
+            yaw_neg = d_nod.agent_pose()[1]
+            for result in (res_nod, res_nod_neg):
+                self.assertTrue(result.allowed)
+                self.assertGreater(result.metadata["measured_surface_m"], 3.5)
+            # 反向转身后相对方位异号，叠加本体偏航仍指向世界 +Y。
             self.assertLess(float(res_nod.metadata["bearing_deg"]), -45.0)
             self.assertGreater(float(res_nod_neg.metadata["bearing_deg"]), 45.0)
-            self.assertEqual(len(nod_headings), 2)
-            # 两次旋转相反方向后目标世界视线仍指向 -Z_hab（即 Memory +Y，90°）；符号变换若出错会偏到 ±180°/0°
-            self.assertAlmostEqual(math.degrees(nod_headings[0]), 90.0, delta=15.0)
-            self.assertAlmostEqual(math.degrees(nod_headings[1]), 90.0, delta=15.0)
-            sim_nod.agents[0].yaw_hab_rad = math.pi / 2.0
+            self.assertAlmostEqual((math.degrees(yaw_pos) + res_nod.metadata["bearing_deg"]) % 360, 90.0, delta=15)
+            self.assertAlmostEqual((math.degrees(yaw_neg) + res_nod_neg.metadata["bearing_deg"]) % 360, 90.0, delta=15)
 
-            # 全 NaN 实时深度且当前帧与实时一致时必须拒停（unmeasurable_surface_distance_for_gate），不得跳过门控放行
+            # 实时深度变为无效值也不会替换检测所属关键帧的冻结测量。
             sim_nod.agents[0].pos_hab = (0.0, 0.0, 0.0)
             sim_nod.agents[0].yaw_hab_rad = 0.0
             sim_nod.obs["depth_sensor"] = np.full((64, 64), np.nan, dtype=np.float32)
             res_nan = ver_nod(ToolCall("f_nan", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_nan.allowed)
-            self.assertEqual(res_nan.reason, "unmeasurable_surface_distance_for_gate")
+            self.assertTrue(res_nan.allowed)
+            self.assertLess(res_nan.metadata["measured_surface_m"], res_nod.metadata["measured_surface_m"])
 
             # 旋转 90° 后再调 handle_observe_landmark：必须记录真实当前源帧而非沿用旧姿态帧
             kf_before_rot = d_nod.current_kf_id
@@ -1000,9 +990,13 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                     n = len(self.usages) + 1
                     usage = TurnUsage(prompt_tokens=101 * n, completion_tokens=7 * n, reasoning_tokens=n, cached_tokens=23 * n)
                     self.usages.append(usage)
+                    call = (
+                        ToolCall(f"look_{n}", "query_world", {})
+                        if n % 2 else ToolCall(f"fin_{n}", "finish_task", {})
+                    )
                     return AssistantTurn(
                         content="done",
-                        tool_calls=(ToolCall("fin", "finish_task", {"target": "chair"}),),
+                        tool_calls=(call,),
                         usage=usage,
                     )
 
@@ -1581,8 +1575,8 @@ class TestB1B3B4E2EParity(unittest.TestCase):
                 vox_before_err,
             )
 
-    def test_stop_gate_camera_yaw_offset_fov_bounds_none_producer_and_observe_landmark_rgbd(self) -> None:
-        """验证严格 STOP 门控全边界、相机偏航外参对 swept_clearance 对齐、45° 视场角精确边界及 None producer 序列化。"""
+    def test_advisory_camera_yaw_offset_fov_bounds_none_producer_and_observe_landmark_rgbd(self) -> None:
+        """验证停靠诊断的相机偏航外参、45° 视场边界和缺失来源的序列化。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             # 1) 公开写入口 add_or_fuse_object_with_status/add_object(producer=None/"None") 归一化为 "unknown" 且完整 to_dict 往返一致
@@ -1657,7 +1651,7 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             self.assertAlmostEqual(math.degrees(math.atan2(bp_in[0][1], bp_in[0][0])), 44.0, delta=2.5)  # type: ignore[index]
             self.assertAlmostEqual(math.degrees(math.atan2(bp_edge_neg[0][1], bp_edge_neg[0][0])), -45.0, delta=2.5)  # type: ignore[index]
 
-            # 3) 相机相对机身存在 +30° 水平偏航时，aligned_live 分支传给 swept_clearance 的世界航向必须等于机身+世界视角方向
+            # 3) 相机相对机身水平偏航 +30° 时，目标世界方向应等于本体偏航加观测方位。
             sim = _SurroundDummySim(use_sensor_states=True)
             # 覆盖前视传感器为相对机身向左偏航 +30°（Habitat +Y）
             sim.agents[0].get_state = lambda: _AgentStateObj(  # type: ignore[method-assign]
@@ -1686,28 +1680,18 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             daemon.memory.add_or_fuse_object_with_status(
                 label="chair", keyframe_id=daemon.current_kf_id or "", local_xyz=[1.7, 1.0, 0.0], producer="sam3"
             )
-            recorded_headings: list[float] = []
-            orig_swept = daemon.occ_grid.swept_clearance
-
-            def _capture_swept(pos, hdg_rad, *a, **kw):
-                recorded_headings.append(float(hdg_rad))
-                return orig_swept(pos, hdg_rad, *a, **kw)
-
             verifier = ObjectNavFinishVerifier(
                 daemon=daemon, target_category="chair", stop_radius_m=5.0,
                 max_surface_distance_m=1.2, min_forward_clearance_m=0.0, pre_stop_sensor_gate=False,
             )
-            with patch.object(daemon.occ_grid, "swept_clearance", side_effect=_capture_swept):
-                res_yaw = verifier(ToolCall("s_yaw", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_yaw.allowed)
-            self.assertEqual(res_yaw.reason, "target_surface_too_far")
+            res_yaw = verifier(ToolCall("s_yaw", "finish_task", {"target": "chair"}))
+            self.assertTrue(res_yaw.allowed)
             self.assertAlmostEqual(float(res_yaw.metadata["bearing_deg"]), 30.0, delta=3.0)
-            self.assertEqual(len(recorded_headings), 1)
-            # yaw_hab=0 对应 Z-up 机身航向 +90°，相机左偏 +30° 对应世界方向 +120°
-            self.assertAlmostEqual(math.degrees(recorded_headings[0]), 120.0, delta=3.0)
+            # 机身偏航 +90°，相机再向左偏 +30°，目标的世界方向为 +120°。
+            world_heading = math.degrees(daemon.agent_pose()[1]) + res_yaw.metadata["bearing_deg"]
+            self.assertAlmostEqual(world_heading, 120.0, delta=3.0)
 
-            # 4) 无当前检测、尺寸不符 mask/PNG、损坏冻结 PNG、以及 limit bypass 对缺帧/缺检测的不放行验证
-            # 尺寸不符分割 mask (32x32 vs 64x64 深度) 必须拒绝测量，绝不回退 box_xyxy
+            # 错位掩码、不可解码或缺失的关键帧只影响诊断距离。
             bad_mask_det = GroundedDetection(
                 det_id="bm", label="chair", score=0.95, box_xyxy=(28.0, 28.0, 36.0, 36.0),
                 local_xyz=(1.7, 1.0, 0.0), extent_xyz_m=(0.4, 0.4, 0.4),
@@ -1716,56 +1700,34 @@ class TestB1B3B4E2EParity(unittest.TestCase):
             )
             daemon.current_detections = [bad_mask_det]
             res_bad_mask = verifier(ToolCall("s_bm", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_bad_mask.allowed)
-            self.assertEqual(res_bad_mask.reason, "unmeasurable_surface_distance_for_gate")
+            self.assertTrue(res_bad_mask.allowed)
+            self.assertIsNone(res_bad_mask.metadata["measured_surface_m"])
 
             daemon.current_detections = []
             res_nodet = verifier(ToolCall("s_nd", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_nodet.allowed)
-            self.assertEqual(res_nodet.reason, "missing_current_detection_for_surface_gate")
+            self.assertTrue(res_nodet.allowed)
+            self.assertIsNone(res_nodet.metadata["measured_surface_m"])
 
-            # 官方 standard 配置（max_surface_distance_m=None, pre_stop_sensor_gate=True）：
-            # 清空 current_detections 或错位 mask 仍必须拒停，补回有效检测后才允许 STOP
-            ver_standard = ObjectNavFinishVerifier(
-                daemon=daemon, target_category="chair", stop_radius_m=5.0,
-                max_surface_distance_m=None, min_forward_clearance_m=0.0, pre_stop_sensor_gate=True,
-            )
-            self.assertEqual(ver_standard(ToolCall("s_std_nd", "finish_task", {"target": "chair"})).reason, "missing_current_detection_for_surface_gate")
-            daemon.current_detections = [bad_mask_det]
-            self.assertEqual(ver_standard(ToolCall("s_std_bm", "finish_task", {"target": "chair"})).reason, "unmeasurable_surface_distance_for_gate")
-            daemon.current_detections = [det_c]
-            self.assertTrue(ver_standard(ToolCall("s_std_ok", "finish_task", {"target": "chair"})).allowed)
-            daemon.current_detections = []
-
-            # stop_advances_subtask=True, pre_stop_sensor_gate=True, max_pre_stop_rejects=0 下仍不得放行缺检测或无帧 STOP
-            ver_strict_cap = ObjectNavFinishVerifier(
-                daemon=daemon, target_category="chair", stop_radius_m=5.0,
-                max_surface_distance_m=1.2, min_forward_clearance_m=0.0,
-                stop_advances_subtask=True, pre_stop_sensor_gate=True, max_pre_stop_rejects=0,
-            )
-            self.assertFalse(ver_strict_cap(ToolCall("s_cap_nd", "finish_task", {"target": "chair"})).allowed)
-
-            # 尺寸不符可解码 16-bit PNG (32x32 vs obs_meta 64x64) 必须拒绝
+            # 冻结文件的图像尺寸应当与标定一致。
             from embodied_navigation.localization_mapping.semantic_mapping import save_depth_16bit_png
 
             daemon.current_detections = [det_c]
             sim.obs.pop("depth_sensor", None)
             save_depth_16bit_png(Path(daemon.current_depth_path), np.full((32, 32), 2.0, dtype=np.float32), scale_m_per_unit=0.001)  # type: ignore[arg-type]
             res_wrong_dim_png = verifier(ToolCall("s_wd", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_wrong_dim_png.allowed)
-            self.assertEqual(res_wrong_dim_png.reason, "corrupt_frozen_depth_for_surface_gate")
+            self.assertTrue(res_wrong_dim_png.allowed)
+            self.assertIsNone(res_wrong_dim_png.metadata["measured_surface_m"])
 
             Path(daemon.current_depth_path).write_bytes(b"bad_png")  # type: ignore[arg-type]
             res_bad_png = verifier(ToolCall("s_bp", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_bad_png.allowed)
-            self.assertEqual(res_bad_png.reason, "corrupt_frozen_depth_for_surface_gate")
+            self.assertTrue(res_bad_png.allowed)
+            self.assertIsNone(res_bad_png.metadata["measured_surface_m"])
 
             daemon.current_kf_id = None
             daemon.vision_has_seg = False
-            self.assertFalse(ver_strict_cap(ToolCall("s_cap_nk", "finish_task", {"target": "chair"})).allowed)
             res_nokf = verifier(ToolCall("s_nk", "finish_task", {"target": "chair"}))
-            self.assertFalse(res_nokf.allowed)
-            self.assertEqual(res_nokf.reason, "missing_current_keyframe")
+            self.assertTrue(res_nokf.allowed)
+            self.assertIsNone(res_nokf.metadata["measured_surface_m"])
 
             # 5) handle_observe_landmark：pose_aligned=True 时移除实时 RGB 并换掉深度仍用该帧冻结深度；切帧时清理旧检测并写新账本帧
             sim2 = _SurroundDummySim(use_sensor_states=True)

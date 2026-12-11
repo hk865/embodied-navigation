@@ -27,7 +27,7 @@ _STOP_CLAUSE_WITHIN_RE = re.compile(
 
 @dataclass(frozen=True)
 class StopContract:
-    """按基准与逼近档位解析后的单一事实源停止契约参数（供 Prompt、Runner 与 Verifier 共用）。"""
+    """按基准与逼近档位解析停靠建议和评分半径。"""
 
     benchmark: str
     official_success_radius_m: float
@@ -60,7 +60,7 @@ def resolve_stop_contract(
     approach_profile: str = "standard",
     stop_radius_m: float = 1.8,
 ) -> StopContract:
-    """根据显式基准与逼近档位拆分官方成功线、在线代理表面距与门控半径（显式基准优先于档位）。"""
+    """根据基准与逼近档位区分官方成功线、在线表面距与工具提醒半径。"""
     mode = str(eval_mode_label or "").strip().lower()
     ap = str(approach_profile or "standard").strip().lower()
     raw_radius = float(stop_radius_m)
@@ -176,6 +176,13 @@ def sanitize_subtask_instruction(
     return text
 
 
+_FINISH_GUIDANCE = (
+    "Calling `finish_task` immediately ends the current subtask. There is no runtime stop gate. "
+    "Use your own judgment. Review any `reminders` in navigation and vision results, check the "
+    "target's appearance against the requested instance, and assess your standing position before finishing."
+)
+
+
 def build_subtask_prompt(
     *,
     subtask_index: int,
@@ -192,7 +199,7 @@ def build_subtask_prompt(
     goal_modality: str = "object",
     requires_fresh_verification: bool = False,
 ) -> str:
-    """构建首任务与跨子任务切换提示词，显式对齐基准停止契约、可用工具与重新核验纪律。"""
+    """依据基准、可用工具及记忆延续情况提示自主停靠。"""
     contract = resolve_stop_contract(
         eval_mode_label=eval_mode_label,
         approach_profile=approach_profile,
@@ -208,27 +215,27 @@ def build_subtask_prompt(
         if is_transition
         else f"## [TASK {subtask_index}]"
     )
-    lines = [header, sanitized_instr]
+    lines = [header, sanitized_instr, _FINISH_GUIDANCE]
 
     if contract.benchmark == "goat":
         lines.append(
             f"Target: '{target_category}', official_success_radius_m=0.25 "
             f"(guided_stop<=0.20-0.25 m walkable viewpoint; "
             f"online_surface_proxy_m={contract.online_surface_proxy_m:.2f}, "
-            f"verifier_stop_radius_m={contract.verifier_stop_radius_m:.2f}), "
+            f"tool distance reminder at {contract.verifier_stop_radius_m:.2f} m), "
             f"approach_radius_m={contract.approach_radius_m:.2f} "
-            f"(coarse approach bound ONLY — NOT safe to finish!), "
+            f"(for coarse navigation), "
             f"atomic_budget={int(max_primitive_steps)}."
         )
         if enable_pixel_goal:
             lines.append(
-                "Terminal precision rule: once within 1.0 m of the confirmed target, you MUST use "
+                "Suggested final approach: once within 1.0 m of the confirmed target, use "
                 "`query_pixel_3d` / `goto_pixel` to close in to <=0.20-0.25 m walkable viewpoint "
                 "before calling `finish_task`."
             )
         else:
             lines.append(
-                "Terminal precision rule: pixel tools are disabled in this run; once within 1.0 m "
+                "Suggested final approach: pixel tools are disabled in this run; once within 1.0 m "
                 "of the confirmed target, use `navigate_to(object_id=...)` and short "
                 "`maneuver(motion='forward'|'turn_left'|'turn_right', steps=...)` + "
                 "`inspect_vision` steps to close in to <=0.20-0.25 m walkable viewpoint before "
@@ -239,8 +246,8 @@ def build_subtask_prompt(
             f"Target: '{target_category}', "
             f"official_success_radius_m={contract.official_success_radius_m:.2f}, "
             f"guided_surface_stop_m={contract.guided_stop_radius_m:.2f}, "
-            f"verifier_stop_radius_m={contract.verifier_stop_radius_m:.2f} "
-            f"(2D horizontal surface/footprint distance on the same floor; never judge elevated "
+            f"tool distance reminder at {contract.verifier_stop_radius_m:.2f} m "
+            f"(check target appearance and 2D horizontal surface/footprint distance on the same floor; never judge elevated "
             f"wall items like mirror/picture/microwave or flat carpet/rug by 3D centroid distance), "
             f"atomic_budget={int(max_primitive_steps)}."
         )
@@ -261,18 +268,10 @@ def build_subtask_prompt(
                 else f"Verify the exact '{target_category}' instance"
             )
         )
-        gate_note = (
-            " The runtime fresh-verification gate is ACTIVE and will reject `finish_task` until "
-            "you complete at least one valid current-frame verification or motion action in this subtask."
-            if requires_fresh_verification
-            else ""
-        )
         lines.append(
-            f"Subtask switch rule: prior subtask 'confirmed' belief states have been invalidated "
-            f"(reset={int(confirmed_beliefs_reset)}, demoted to 'tentative'). Topology and memory "
-            f"candidates remain available for approach via `query_world('{target_category}')` and "
-            f"persistent `object_id`, but you MUST perform fresh current-frame visual/spatial "
-            f"verification ({modality_note}) before calling `finish_task`.{gate_note}"
+            f"Previous confirmed beliefs are now tentative (reset={int(confirmed_beliefs_reset)}). "
+            f"Recall candidates with `query_world('{target_category}')` and their persistent object_id. "
+            f"Before finishing, consider the current view: {modality_note}."
         )
 
     return "\n".join(lines)
@@ -339,55 +338,20 @@ AGENT_RUNTIME_SYSTEM_PROMPT = (
     "   - Never mix distance fields: distinguish `candidate_surface_distance_m`, "
     "`base_to_surface_m`, `base_to_footprint_2d_m`, `base_to_horizontal_2d_m`, "
     "`base_to_anchor_3d_m` / `anchor_distance_m`, and `waypoint_residual_m`. Never treat a tiny "
-    "`waypoint_residual_m` or a disabled-gate `allowed=true` as distance confirmation.\n"
-    "   - If `finish_task` is rejected by a stop gate, follow its structured `next_action` "
-    "(`TURN_TO_TARGET`, `STEP_BACK_TO_VISIBILITY`, `MOVE_TO_STANDOFF`, `REACQUIRE_TARGET`, "
-    "`DISAMBIGUATE_TARGET`, `CHANGE_FLOOR_OR_REACQUIRE`), `terminal_guidance`, and `distances` "
-    "instead of repeating identical `finish_task` calls; if `gate_state='reject_exhausted'` "
-    "or `force_replan_or_abort=true`, you MUST move/replan/re-observe before any further stop "
-    "attempt or the subtask will terminate.\n"
-    "8. Hard vs soft stop thresholds & finish_latch: hard stop criteria are (a) current-frame "
-    "identity verified, (b) distance within the active task's official/guided stop radius, and "
-    "(c) same floor & visible. Frontal centering or full-object framing is ONLY a soft "
-    "preference. Once hard stop criteria are met, activate `finish_latch`: perform at most 1 "
-    "quick contrastive verification turn and call `finish_task` immediately — do NOT waste "
-    "4-10 turns micro-adjusting framing. Once within <=0.25 m of a confirmed target, do NOT back "
-    "off just for a panoramic shot (turn in place; if forced to step back for negative-evidence "
-    "re-check, return to the nearest valid stand point before stopping).\n"
+    "`waypoint_residual_m` as evidence of reaching the target itself.\n"
+    f"8. {_FINISH_GUIDANCE} Once satisfied with identity and position, finish promptly.\n"
     "9. Zero-step guard: if `navigate_to` reports `already_at_goal=true` (0 steps), do NOT repeat "
     "the same `navigate_to`; inspect/refute/finish_task or choose a different F*/S*.\n"
     "10. Always invoke registered tools to act or answer; never hallucinate coordinates."
 )
 
 
-SOFT_CONFIRMATION_SYSTEM_PROMPT = (
-    "## [SOFT CONFIRMATION STOP GATE]\n"
-    "When `finish_task` returns `needs_confirmation=true` with "
-    "`next_action=REVIEW_EVIDENCE_THEN_CONFIRM`, "
-    "carefully inspect `observation_bundle`: current front RGB, enlarged target crop, reference "
-    "image (for image goals), real detection scores and competing classes, measured foreground "
-    "depth, geometry, and memory belief. If the object is wrong (for example a bedside table "
-    "instead of a table, or color/material mismatch) or too far, move closer or continue "
-    "exploring to correct the mistake. If the multi-source evidence confirms the exact target "
-    "and arrival, immediately call `finish_task(confirm=true, confirmation_token=<returned_token>)` "
-    "to dock; do not loop without confirming. Turning in place, moving at most 0.75 m, or "
-    "unrelated map updates preserve the token; switching subtasks, moving farther, or refuting "
-    "the target invalidates it.\n"
-)
-
-
 def precise_stop_guidance() -> str:
-    """精停 profile 下系统提示与 finish_task 工具描述共用的同一段停靠口径。"""
+    """精停时提示可通行站位与观察方式。"""
     return (
-        "Hard stop criteria: verified target identity + within required stop radius + same floor "
-        "& visible (centered framing is soft/optional). After the target instance is confirmed, "
-        "keep closing in toward its visible near edge while an observed walkable stand point ahead "
-        "is closer. Once within <=0.25 m or at the nearest walkable stand point, Never back off or "
-        "side-step just to frame the whole object, get a frontal photo, or reproduce a "
-        "reference-view composition; turn in place to re-check (if forced to back off for "
-        "negative-evidence re-check, return to the nearest walkable stand point before stopping). "
-        "Finish latch: once hard stop criteria are met, do at most 1 contrastive verification turn "
-        "and call `finish_task` immediately — do NOT spend extra turns micro-adjusting framing."
+        "Approach the visible near edge while there is a closer walkable stand point. "
+        "Aim for <=0.25 m or the nearest walkable stand point. Never back off just for "
+        "a frontal photo. Turn in place to check appearance if needed."
     )
 
 
@@ -399,12 +363,10 @@ def build_agent_system_prompt(
     approach_profile: str = "standard",
     eval_mode_label: str | None = None,
     stop_radius_m: float | None = None,
-    stop_gate_mode: str = "strict",
+    stop_gate_mode: str = "advisory",
 ) -> str:
     """根据当前启用的相机/地图/PixelGoal 与基准停止契约动态构建系统提示词。"""
     extras: list[str] = []
-    if stop_gate_mode == "soft_confirm":
-        extras.append(SOFT_CONFIRMATION_SYSTEM_PROMPT)
     sm = str(surround_mode or "none").strip().lower()
     if sm == "separate4":
         extras.append(
@@ -443,7 +405,7 @@ def build_agent_system_prompt(
     if contract.benchmark == "goat":
         if enable_pixel_goal:
             goat_approach = (
-                "Once within 1.0 m of the confirmed target, you MUST use `query_pixel_3d` / "
+                "Once within 1.0 m of the confirmed target, use `query_pixel_3d` / "
                 "`goto_pixel` to close in to a <=0.20-0.25 m walkable viewpoint before calling `finish_task`."
             )
         else:
@@ -455,17 +417,18 @@ def build_agent_system_prompt(
         extras.append(
             f"- GOAT Stop Contract (`official_success_radius_m=0.25 m`, "
             f"`online_surface_proxy_m={contract.online_surface_proxy_m:.2f} m`, "
-            f"`verifier_stop_radius_m={contract.verifier_stop_radius_m:.2f} m`): NEVER treat a "
-            f"coarse `approach_radius` (such as 1.80 m) as safe to finish! {goat_approach}"
+            f"tool distance reminder at {contract.verifier_stop_radius_m:.2f} m). "
+            f"The coarse `approach_radius` guides navigation. {goat_approach}"
         )
     elif contract.benchmark == "ovon":
         extras.append(
             f"- OVON Stop Contract (`official_success_radius_m=1.00 m`, "
             f"`guided_surface_stop_m={contract.guided_stop_radius_m:.2f} m`, "
-            f"`verifier_stop_radius_m={contract.verifier_stop_radius_m:.2f} m`): judge proximity by "
+            f"tool distance reminder at {contract.verifier_stop_radius_m:.2f} m): judge proximity by "
             "2D horizontal surface/footprint distance (`base_to_surface_m` / "
             "`base_to_footprint_2d_m` / `base_to_horizontal_2d_m` / `candidate_surface_distance_m`) "
-            "on the same floor. For elevated wall items (`mirror`, `picture`, `painting`, `window`, "
+            "on the same floor and check target appearance against competing labels. "
+            "For elevated wall items (`mirror`, `picture`, `painting`, `window`, "
             "`microwave`, `tv`, `shelf`) and flat floor items (`carpet`, `rug`, `mat`), NEVER use "
             "3D centroid distance."
         )
@@ -484,8 +447,8 @@ def build_agent_system_prompt(
             else 0.60
         )
         extras.append(
-            f"- Stretch Viewpoint Approach: do NOT call `finish_task` from > {stretch_cap_m:.2f} m "
-            f"away when floor space ahead is walkable. Close in right up to the target front contour "
+            f"- Stretch Viewpoint Approach: when over {stretch_cap_m:.2f} m away with walkable floor "
+            f"space ahead, consider approaching the target front contour "
             f"({stretch_method}) so visible foreground surface depth is <= {stretch_cap_m:.2f} m before stopping. "
             + precise_stop_guidance()
         )
@@ -502,10 +465,10 @@ def build_agent_system_prompt(
             else 0.90
         )
         extras.append(
-            f"- Strict Viewpoint Approach: do NOT call `finish_task` from > {strict_cap_m:.2f} m "
-            "2D horizontal surface/footprint distance when floor space ahead is walkable (for "
-            "elevated wall items and flat floor rugs/carpets, use 2D horizontal surface/footprint "
-            "distance rather than 3D centroid distance). Walk right up to the object's front edge "
+            f"- Strict Viewpoint Approach: when the 2D horizontal surface/footprint distance exceeds "
+            f"{strict_cap_m:.2f} m and floor space ahead is walkable, consider approaching the front edge "
+            "of the object. For elevated wall items and flat rugs, check horizontal footprint distance. "
+            "Approach "
             f"({strict_method}) before stopping. "
             + precise_stop_guidance()
         )

@@ -95,7 +95,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--approach-profile",
         choices=APPROACH_PROFILES,
         default="standard",
-        help="Terminal approach & sensor-only surface stop gate profile (standard | strict_viewpoint).",
+        help="选择末端逼近策略及表面距离提醒。",
     )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)

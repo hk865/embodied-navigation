@@ -3,17 +3,664 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
+import threading
 import tempfile
 import unittest
 from unittest import mock
 
 from embodied_navigation.agent.adapters.habitat_daemon import HabitatWorldDaemon
 
+from embodied_navigation.agent.adapters.habitat_runner.runner_belief_sync import (
+    invalidate_subtask_confirmed_beliefs, query_belief_status_as_of, reset_subtask_rank_bindings,
+)
+from embodied_navigation.localization_mapping.semantic_mapping import RoomNode
+from prompt_stop_test_fixtures import DummySimForSubtaskSwitch
+
 from agent_tool_contracts_fixtures import AgentToolContractsBase, FakeSensorSim
 
 
 class TestCausalBeliefTransitions(AgentToolContractsBase):
     """因果信念转移单元测试：事件去重、原子回滚、T3 逻辑重复与时序保持。"""
+
+    def test_invalidate_subtask_confirmed_beliefs_cas_idempotent_and_prefix_history(self) -> None:
+        """作废 confirmed 必须持锁条件更新、不覆写并发 refuted、支持幂等重试，并可按前缀读出降级前后状态。"""
+        sim = DummySimForSubtaskSwitch()
+        with tempfile.TemporaryDirectory() as td:
+            daemon = HabitatWorldDaemon(
+                sim=sim,
+                output_dir=td,
+                memory_backend="tree_graph",
+            )
+            # 保留生产原生记忆锁路径（不人工替换为 RLock），确保原生锁下条件降级无死锁
+            ing = daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            kf_id = str(ing["keyframe_id"])
+            daemon.memory.graph.rooms["room_1"] = RoomNode(
+                room_id="room_1",
+                floor_id="floor_0",
+                alias="kitchen",
+                anchor_keyframe_ids=[kf_id],
+                representative_rgb_paths=[],
+                centroid_xyz=[1.0, 2.0, 0.0],
+                bounds_min_xyz=[0.0, 0.0, 0.0],
+                bounds_max_xyz=[2.0, 4.0, 2.5],
+                clearance_m=1.2,
+            )
+
+            obj_conf, _ = daemon.memory.add_or_fuse_object(
+                label="refrigerator",
+                keyframe_id=kf_id,
+                local_xyz=[1.2, 0.0, 0.8],
+                confidence=0.92,
+                producer="sam3",
+            )
+            daemon.record_landmark_to_causal_ledger(
+                object_id=obj_conf.object_id,
+                keyframe_id=kf_id,
+                local_xyz=[1.2, 0.0, 0.8],
+                extent_xyz=[0.6, 0.6, 1.5],
+                label="refrigerator",
+                confidence=0.92,
+            )
+            obj_ref, _ = daemon.memory.add_or_fuse_object(
+                label="chair",
+                keyframe_id=kf_id,
+                local_xyz=[2.5, 0.0, 0.4],
+                confidence=0.80,
+                producer="sam3",
+            )
+            daemon.memory.update_object_belief(obj_conf.object_id, status="confirmed", note="sub1 target")
+            daemon.sync_object_belief_to_causal_ledger(
+                obj_conf.object_id, status="confirmed", note="sub1 target"
+            )
+            daemon.memory.update_object_belief(
+                obj_ref.object_id, status="refuted", new_label="table", note="actually table"
+            )
+            daemon._emitted_rank_bindings["M1"] = {"object_id": obj_conf.object_id, "label": "refrigerator"}
+
+            t_before = int(daemon.events.ledger_ns)
+            rev_before = daemon.memory.map_revision
+
+            # 1) 真实账本写入之后再抛错，重试必须向账本透传同一 event_id/source_revision/event_ns 且账本零重复条目
+            sync_calls: list[dict] = []
+            orig_sync = daemon.sync_object_belief_to_causal_ledger
+
+            def _post_write_flaky_sync(
+                oid: str,
+                *,
+                status: str,
+                new_label: str | None = None,
+                note: str = "",
+                event_id: str | None = None,
+                source_revision: int | None = None,
+                event_ns: int | None = None,
+            ) -> bool:
+                sync_calls.append(
+                    {
+                        "oid": oid,
+                        "status": status,
+                        "new_label": new_label,
+                        "note": note,
+                        "event_id": event_id,
+                        "source_revision": source_revision,
+                        "event_ns": event_ns,
+                    }
+                )
+                wrote = orig_sync(
+                    oid,
+                    status=status,
+                    new_label=new_label,
+                    note=note,
+                    event_id=event_id,
+                    source_revision=source_revision,
+                    event_ns=event_ns,
+                )
+                if len(sync_calls) == 1:
+                    raise RuntimeError("transient_post_write_error")
+                return wrote
+
+            with mock.patch.object(
+                daemon, "sync_object_belief_to_causal_ledger", side_effect=_post_write_flaky_sync
+            ):
+                with self.assertRaises(RuntimeError):
+                    invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_1_g02")
+                rev_after_first = daemon.memory.map_revision
+                # 重试必须幂等补完账本同步、零重复条目且不再递增 map_revision
+                demoted_retry = invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_1_g02")
+
+            reset_subtask_rank_bindings(daemon, subtask_key="ep_1_g02")
+            self.assertEqual(demoted_retry, 0)
+            self.assertGreater(rev_after_first, rev_before)
+            self.assertEqual(daemon.memory.map_revision, rev_after_first)
+            self.assertEqual(len(sync_calls), 2)
+            # 纯降级绝不传 new_label，且两次调用透传同一确定性 event_id / source_revision / event_ns
+            self.assertIsNone(sync_calls[0]["new_label"])
+            self.assertIsNone(sync_calls[1]["new_label"])
+            self.assertIsNotNone(sync_calls[0]["event_id"])
+            self.assertEqual(sync_calls[0]["event_id"], sync_calls[1]["event_id"])
+            self.assertEqual(sync_calls[0]["source_revision"], sync_calls[1]["source_revision"])
+            self.assertEqual(sync_calls[0]["event_ns"], sync_calls[1]["event_ns"])
+            tent_events = [
+                ev
+                for ev in daemon.causal_ledger.belief_events_for_object(obj_conf.object_id)
+                if (ev.get("status") if isinstance(ev, dict) else getattr(ev, "status", None)) == "tentative"
+            ]
+            self.assertEqual(len(tent_events), 1)
+            t_demote = int(daemon._subtask_belief_revision_log[-1]["as_of_ns"])
+            self.assertGreater(t_demote, t_before)
+            self.assertTrue(str(daemon._subtask_belief_revision_log[-1]["event_id"]).startswith("subtask_demote:"))
+
+            # 降级之后再执行一次真实 refuted 写入并同步因果账本，检验三时点（confirmed -> tentative -> refuted）
+            daemon.memory.update_object_belief(obj_conf.object_id, status="refuted", note="later disproven")
+            daemon.sync_object_belief_to_causal_ledger(obj_conf.object_id, status="refuted", note="later disproven")
+            rev_after_refute = daemon.memory.map_revision
+            t_refute = int(daemon.events.ledger_ns)
+            self.assertGreater(t_refute, t_demote)
+
+            # 三时点信念状态精确回放：降级前 confirmed -> 降级后 tentative -> 后续 refuted
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, as_of_ns=t_before), "confirmed")
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, as_of_ns=t_demote), "tentative")
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, as_of_ns=t_refute), "refuted")
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, map_revision=rev_before), "confirmed")
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, map_revision=rev_after_first), "tentative")
+            self.assertEqual(query_belief_status_as_of(daemon, obj_conf.object_id, map_revision=rev_after_refute), "refuted")
+
+            # 从真实 daemon.query_world_memory 直接读出三时点 belief_status：confirmed -> tentative -> refuted/过滤
+            pref_before = daemon.query_world_memory(
+                "refrigerator", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_before
+            )
+            pref_demote = daemon.query_world_memory(
+                "refrigerator", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_demote
+            )
+            pref_refute = daemon.query_world_memory(
+                "refrigerator", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_refute
+            )
+            row_before = next(o for o in pref_before["top_objects"] if o["object_id"] == obj_conf.object_id)
+            row_demote = next(o for o in pref_demote["top_objects"] if o["object_id"] == obj_conf.object_id)
+            self.assertEqual(row_before.get("belief_status"), "confirmed")
+            self.assertEqual(row_demote.get("belief_status"), "tentative")
+            self.assertFalse(any(o["object_id"] == obj_conf.object_id for o in pref_refute["top_objects"]))
+            self.assertEqual(daemon.causal_ledger.belief_status_as_of(obj_conf.object_id, t_refute), "refuted")
+
+            # 2) refuted 先入账后补写历史降级事件：补写仍按原始 event_ns 有序归档，绝不静默跳过也不覆写后续 refuted
+            obj_late, _ = daemon.memory.add_or_fuse_object(
+                label="sofa",
+                keyframe_id=kf_id,
+                local_xyz=[1.8, 0.5, 0.5],
+                confidence=0.90,
+                producer="sam3",
+            )
+            daemon.record_landmark_to_causal_ledger(
+                object_id=obj_late.object_id,
+                keyframe_id=kf_id,
+                local_xyz=[1.8, 0.5, 0.5],
+                extent_xyz=[1.2, 0.8, 0.8],
+                label="sofa",
+                confidence=0.90,
+            )
+            daemon.memory.update_object_belief(obj_late.object_id, status="confirmed", note="sub2 sofa")
+            daemon.sync_object_belief_to_causal_ledger(obj_late.object_id, status="confirmed", note="sub2 sofa")
+            t_late_before = int(daemon.events.ledger_ns)
+
+            def _fail_before_write(*_args, **_kwargs):
+                raise RuntimeError("pre_write_failure")
+
+            with mock.patch.object(daemon, "sync_object_belief_to_causal_ledger", side_effect=_fail_before_write):
+                with self.assertRaises(RuntimeError):
+                    invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_1_g03")
+            t_late_demote = int(daemon._subtask_belief_revision_log[-1]["as_of_ns"])
+            self.assertGreater(t_late_demote, t_late_before)
+
+            # 在补写之前先把 refuted 落账到 t_late_refute > t_late_demote
+            daemon.memory.update_object_belief(obj_late.object_id, status="refuted", note="sofa disproven first")
+            daemon.sync_object_belief_to_causal_ledger(
+                obj_late.object_id, status="refuted", note="sofa disproven first"
+            )
+            t_late_refute = int(daemon.events.ledger_ns)
+            self.assertGreater(t_late_refute, t_late_demote)
+
+            # 触发补写历史降级事件：必须按原始 t_late_demote 归档，三时点严格有序
+            invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_1_g03")
+            late_q_before = daemon.query_world_memory("sofa", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_late_before)
+            late_q_demote = daemon.query_world_memory("sofa", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_late_demote)
+            late_q_refute = daemon.query_world_memory("sofa", robot_xyz=[0.0, 0.0, 0.0], as_of_ns=t_late_refute)
+            late_row_before = next(o for o in late_q_before["top_objects"] if o["object_id"] == obj_late.object_id)
+            late_row_demote = next(o for o in late_q_demote["top_objects"] if o["object_id"] == obj_late.object_id)
+            self.assertEqual(late_row_before.get("belief_status"), "confirmed")
+            self.assertEqual(late_row_demote.get("belief_status"), "tentative")
+            self.assertFalse(any(o["object_id"] == obj_late.object_id for o in late_q_refute["top_objects"]))
+            self.assertEqual(daemon.causal_ledger.belief_status_as_of(obj_late.object_id, t_late_refute), "refuted")
+
+            # 拓扑房间、refuted 记录与槽位隔离均正确
+            self.assertEqual(daemon.memory._object_meta[obj_ref.object_id].epistemic_status, "refuted")
+            self.assertIn("room_1", daemon.memory.graph.rooms)
+            self.assertEqual(daemon._emitted_rank_bindings, {})
+
+    def test_r7_native_store_concurrent_demote_and_refute_no_deadlock_and_nonzero_ts(self) -> None:
+        """R7/R8 P1-7/P2-1：未经替换的生产原生 store._lock 上用 Barrier 强制并发降级与反证无死锁且顺序不反转。"""
+        sim = DummySimForSubtaskSwitch()
+        with tempfile.TemporaryDirectory() as td:
+            daemon = HabitatWorldDaemon(sim=sim, output_dir=td, memory_backend="tree_graph")
+            # 显式验证生产原生 HierarchicalMemoryStore 持有原生可重入锁 _lock
+            native_lock = getattr(daemon.memory, "_lock", None)
+            self.assertIsNotNone(native_lock)
+            ing = daemon.ingest_sensor_frame(force_keyframe=True, run_baseline_vision=False)
+            kf_id = str(ing["keyframe_id"])
+            oids: list[str] = []
+            for idx in range(4):
+                node, _ = daemon.memory.add_or_fuse_object(
+                    label="chair",
+                    keyframe_id=kf_id,
+                    local_xyz=[0.5 + idx * 1.2, 0.0, 0.55],
+                    confidence=0.92,
+                    producer="sam3",
+                )
+                daemon.record_landmark_to_causal_ledger(
+                    object_id=node.object_id,
+                    keyframe_id=kf_id,
+                    local_xyz=[0.5 + idx * 1.2, 0.0, 0.55],
+                    extent_xyz=[0.5, 0.5, 0.6],
+                    label="chair",
+                    confidence=0.92,
+                )
+                daemon.memory.update_object_belief(node.object_id, status="confirmed", note="init")
+                daemon.sync_object_belief_to_causal_ledger(node.object_id, status="confirmed", note="init")
+                oids.append(node.object_id)
+
+            # (1) 正向交错：线程 1 持生产锁完成降级并定序（暂停在同步账本前），线程 2 随后反证并落账，再放行线程 1 补同步
+            demote_lock_done = threading.Event()
+            refute_done = threading.Event()
+            wait_results_fwd: dict[str, bool] = {}
+            orig_sync = daemon.sync_object_belief_to_causal_ledger
+
+            def _interleaved_sync(oid, *args, **kwargs):
+                if (
+                    str(oid) == oids[-1]
+                    and str(kwargs.get("status") or "") == "tentative"
+                    and "subtask_switch_reset" in str(kwargs.get("note") or "")
+                ):
+                    demote_lock_done.set()
+                    wait_results_fwd["refute_done"] = refute_done.wait(timeout=3.0)
+                return orig_sync(oid, *args, **kwargs)
+
+            start_barrier = threading.Barrier(2)
+            errors: list[Exception] = []
+
+            def _do_demote() -> None:
+                try:
+                    start_barrier.wait(timeout=3.0)
+                    invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_conc_g02")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def _do_refute() -> None:
+                try:
+                    start_barrier.wait(timeout=3.0)
+                    wait_results_fwd["demote_lock_done"] = demote_lock_done.wait(timeout=3.0)
+                    daemon.memory.update_object_belief(oids[-1], status="refuted", note="conc_refute")
+                    orig_sync(oids[-1], status="refuted", note="conc_refute")
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    refute_done.set()
+
+            with mock.patch.object(daemon, "sync_object_belief_to_causal_ledger", side_effect=_interleaved_sync):
+                t1 = threading.Thread(target=_do_demote)
+                t2 = threading.Thread(target=_do_refute)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(wait_results_fwd.get("demote_lock_done"))
+            self.assertTrue(wait_results_fwd.get("refute_done"))
+            for ev in getattr(daemon, "_subtask_belief_revision_log", []):
+                self.assertGreater(int(ev.get("as_of_ns", 0)), 0)
+            # 显式核对同一对象两条事件的实际时点：降级时点严格早于反证时点，活体与账本直读均保持 refuted
+            evs_fwd = daemon.causal_ledger.belief_events_for_object(oids[-1])
+            demote_evs = [e for e in evs_fwd if e.get("status") == "tentative"]
+            refute_evs = [e for e in evs_fwd if e.get("status") == "refuted"]
+            self.assertTrue(demote_evs)
+            self.assertTrue(refute_evs)
+            self.assertLess(int(demote_evs[-1]["event_ns"]), int(refute_evs[-1]["event_ns"]))
+            self.assertEqual(daemon.memory._object_meta[oids[-1]].epistemic_status, "refuted")
+            self.assertEqual(daemon.causal_ledger.belief_status_as_of(oids[-1]), "refuted")
+
+            # (2) 反向交错（R9 P1-7）：线程 1 调普通 update_object_belief(confirmed) 返回后暂停 → 线程 2 完成跨题降级 tentative 并同步账本
+            # → 线程 1 恢复后以省略 event_ns 的旧接口同步 confirmed -> 必须满足 t_confirmed < t_tentative 且活体与账本均为 tentative
+            target_rev_oid = oids[0]
+            confirm_written = threading.Event()
+            demote_synced = threading.Event()
+            wait_results_rev: dict[str, bool] = {}
+            rev_errors: list[Exception] = []
+            rev_barrier = threading.Barrier(2)
+
+            def _do_confirm_then_pause() -> None:
+                try:
+                    rev_barrier.wait(timeout=3.0)
+                    daemon.memory.update_object_belief(target_rev_oid, status="confirmed", note="r9_late_confirm")
+                    confirm_written.set()
+                    wait_results_rev["demote_synced"] = demote_synced.wait(timeout=3.0)
+                    # 省略 event_ns 延迟同步：必须读取存储临界区已固定的早先 step_seq 映射，而非拿当前未来时点
+                    daemon.sync_object_belief_to_causal_ledger(
+                        target_rev_oid, status="confirmed", note="r9_late_confirm"
+                    )
+                except Exception as exc:
+                    rev_errors.append(exc)
+
+            def _do_demote_after_confirm() -> None:
+                try:
+                    rev_barrier.wait(timeout=3.0)
+                    wait_results_rev["confirm_written"] = confirm_written.wait(timeout=3.0)
+                    invalidate_subtask_confirmed_beliefs(daemon, subtask_id="ep_conc_g03")
+                except Exception as exc:
+                    rev_errors.append(exc)
+                finally:
+                    demote_synced.set()
+
+            rt1 = threading.Thread(target=_do_confirm_then_pause)
+            rt2 = threading.Thread(target=_do_demote_after_confirm)
+            rt1.start()
+            rt2.start()
+            rt1.join(timeout=5.0)
+            rt2.join(timeout=5.0)
+            self.assertFalse(rt1.is_alive())
+            self.assertFalse(rt2.is_alive())
+            self.assertEqual(rev_errors, [])
+            self.assertTrue(wait_results_rev.get("confirm_written"))
+            self.assertTrue(wait_results_rev.get("demote_synced"))
+            evs_rev = daemon.causal_ledger.belief_events_for_object(target_rev_oid)
+            conf_late = [
+                e for e in evs_rev if e.get("status") == "confirmed" and "r9_late_confirm" in str(e.get("note") or "")
+            ]
+            demote_g03 = [
+                e for e in evs_rev if e.get("status") == "tentative" and "ep_conc_g03" in str(e.get("note") or "")
+            ]
+            self.assertTrue(conf_late)
+            self.assertTrue(demote_g03)
+            self.assertLess(int(conf_late[-1]["event_ns"]), int(demote_g03[-1]["event_ns"]))
+            self.assertEqual(daemon.memory._object_meta[target_rev_oid].epistemic_status, "tentative")
+            self.assertEqual(daemon.causal_ledger.belief_status_as_of(target_rev_oid), "tentative")
+
+    @staticmethod
+    def _memory_store_with_keyframes(*kf_entries, same_floor_dz_m: float = 1.0):
+        """构造带关键帧位姿（支持自定义偏航角）的真实层级记忆，用于分形态停前测距端到端单测。"""
+        import numpy as np
+        from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
+            HierarchicalMemoryStore,
+        )
+        from embodied_navigation.localization_mapping.semantic_mapping.scene_graph import (
+            KeyframeSceneGraph,
+        )
+
+        graph = KeyframeSceneGraph()
+        for entry in kf_entries:
+            if len(entry) == 3:
+                kf_id, xyz, yaw_rad = entry
+            else:
+                kf_id, xyz = entry
+                yaw_rad = 0.0
+            pose = np.eye(4, dtype=np.float64)
+            c_y, s_y = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+            pose[0, 0], pose[0, 1] = c_y, -s_y
+            pose[1, 0], pose[1, 1] = s_y, c_y
+            pose[:3, 3] = [float(v) for v in xyz]
+            graph.add_keyframe(kf_id, pose, rgb_path=f'{kf_id}.png')
+        return HierarchicalMemoryStore(
+            graph, default_stop_radius_m=0.9, same_floor_dz_m=same_floor_dz_m
+        )
+
+    def test_r7_p1_4_verify_stop_claim_by_object_id_omitting_target_label_rejects_rug(self):
+        """R7 P1-4：按 target_object_id 省略 target_label 调用 verify_stop_claim 时以对象自身标签校验，rug 判为 contradicted。"""
+        from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
+            compute_memory_stop_distances,
+        )
+
+        store = self._memory_store_with_keyframes(('kf0', (0.0, 0.0, 0.0)), ('kf1', (0.0, 0.0, 0.0)))
+        carpet_id = store.add_object(
+            'carpet_id_only', 'carpet', 'kf0', [2.0, 0.0, 0.0], local_extent_xyz=(0.5, 0.5, 0.05), producer='sam3',
+        ).object_id
+        store._object_meta[carpet_id].keyframe_verified_obs['kf0'] = ('carpet', (2.0, 0.0, 0.0), 'sam3')
+        # 本帧 kf1 可信记录报告 rug 且给极近假坐标 0.10m
+        store._object_meta[carpet_id].keyframe_verified_obs['kf1'] = ('rug', (0.10, 0.0, 0.0), 'sam3')
+
+        ver, snap = store.verify_stop_claim_with_snapshot(
+            [0.0, 0.0, 0.0],
+            target_object_id=carpet_id,
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf1',
+        )
+        self.assertFalse(ver.allowed)
+        self.assertEqual(ver.reason, 'requires_current_frame_visual_confirmation')
+        self.assertEqual(snap.get('current_keyframe_obs_state'), 'contradicted')
+        self.assertFalse(snap.get('floor_overlap_ok'))
+        # 绝不采用被反证 rug 帧记录的 0.10m 坐标
+        self.assertGreater(float(snap['distances']['base_to_horizontal_2d_m']), 1.5)
+
+        ver_plain = store.verify_stop_claim(
+            [0.0, 0.0, 0.0],
+            target_object_id=carpet_id,
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf1',
+        )
+        self.assertFalse(ver_plain.allowed)
+        md = compute_memory_stop_distances(
+            store, [0.0, 0.0, 0.0], object_id=carpet_id, keyframe_id='kf1', target_label=None
+        )
+        self.assertGreater(float(md['base_to_horizontal_2d_m']), 1.5)
+
+    def test_r8_p1_7_p2_1_native_store_rlock_reentrant_and_concurrent_belief_safe(self):
+        """R8 P1-7/P2-1：生产原生 HierarchicalMemoryStore._lock 为可重入 RLock，重入与并发信念更新/快照读均无死锁。"""
+        import threading
+
+        store = self._memory_store_with_keyframes(('kf1', (0.0, 0.0, 0.0)))
+        oid = store.add_object('chair_1', 'chair', 'kf1', [0.50, 0.0, 0.0], producer='sam3').object_id
+        store._object_meta[oid].keyframe_verified_obs['kf1'] = ('chair', (0.50, 0.0, 0.0), 'sam3')
+
+        self.assertTrue(hasattr(store, '_lock'))
+        # 1) 可重入性验证：持 store._lock 时嵌套调用 allocate_step_seq / update_object_belief / verify_stop_claim_with_snapshot 无死锁。
+        with store._lock:
+            seq1 = store.allocate_step_seq()
+            upd = store.update_object_belief(oid, status='confirmed')
+            ver, snap = store.verify_stop_claim_with_snapshot(
+                [0.0, 0.0, 0.0], target_label='chair', stop_radius_m=1.0, require_current_keyframe_id='kf1',
+            )
+        self.assertGreaterEqual(seq1, 1)
+        self.assertEqual(upd['epistemic_status'], 'confirmed')
+        self.assertTrue(ver.allowed)
+        self.assertEqual(snap['map_revision'], store.map_revision)
+
+        # 2) 多线程并发读写交错验证（Barrier 同步启动）：无死锁、无撕裂、序号严格唯一。
+        barrier = threading.Barrier(2)
+        errors = []
+        seqs = []
+
+        def _worker_update():
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(15):
+                    seqs.append(store.allocate_step_seq())
+                    store.update_object_belief(oid, status='tentative')
+            except Exception as exc:  # pragma: no cover - 仅失败诊断
+                errors.append(exc)
+
+        def _worker_read():
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(15):
+                    seqs.append(store.allocate_step_seq())
+                    _, s_out = store.verify_stop_claim_with_snapshot(
+                        [0.0, 0.0, 0.0], target_label='chair', stop_radius_m=1.0,
+                        require_current_keyframe_id='kf1', readonly=True,
+                    )
+                    self.assertIsNotNone(s_out.get('map_revision'))
+            except Exception as exc:  # pragma: no cover - 仅失败诊断
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker_update)
+        t2 = threading.Thread(target=_worker_read)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(seqs), len(set(seqs)))
+
+    def test_r5_p2_1_verify_stop_claim_with_snapshot_retries_on_mid_read_revision_mutation(self):
+        """R5 P2-1：快照读取中途遭遇修订推进时自动重取，绝不产生旧修订+新距离的撕裂快照；持续冲突安全拒停。"""
+        store = self._memory_store_with_keyframes(('kf1', (0.0, 0.0, 0.0)))
+        oid = store.add_object('chair_m', 'chair', 'kf1', [2.0, 0.0, 0.0], producer='sam3').object_id
+        store._object_meta[oid].keyframe_verified_obs['kf1'] = ('chair', (2.0, 0.0, 0.0), 'sam3')
+        orig_once = store._verify_stop_claim_snapshot_once
+        calls = {'n': 0}
+
+        def _mutate_on_first_read(*args, **kwargs):
+            calls['n'] += 1
+            res = orig_once(*args, **kwargs)
+            if calls['n'] == 1:
+                # 模拟第 1 次读取期间并发更新坐标为 0.40m 并推进 map_revision
+                store.graph.objects[oid].world_center_xyz = (0.40, 0.0, 0.0)
+                store._object_meta[oid].keyframe_verified_obs['kf1'] = ('chair', (0.40, 0.0, 0.0), 'sam3')
+                store.map_revision += 1
+            return res
+
+        with mock.patch.object(store, '_verify_stop_claim_snapshot_once', side_effect=_mutate_on_first_read):
+            ver, snap = store.verify_stop_claim_with_snapshot(
+                [0.0, 0.0, 0.0], target_label='chair', stop_radius_m=1.0, require_current_keyframe_id='kf1',
+            )
+        self.assertEqual(calls['n'], 2)
+        self.assertTrue(ver.allowed)
+        self.assertEqual(snap['map_revision'], store.map_revision)
+        self.assertAlmostEqual(float(snap['distances']['base_to_anchor_3d_m']), 0.40, places=3)
+        self.assertEqual(store._premature_stop_rejects, 0)
+
+        # 持续每次读取均被改写时安全返回 snapshot_revision_conflict，绝不返回撕裂距离。
+        def _always_mutate(*args, **kwargs):
+            res = orig_once(*args, **kwargs)
+            store.map_revision += 1
+            return res
+
+        with mock.patch.object(store, '_verify_stop_claim_snapshot_once', side_effect=_always_mutate):
+            ver_c, snap_c = store.verify_stop_claim_with_snapshot(
+                [0.0, 0.0, 0.0], target_label='chair', stop_radius_m=1.0, require_current_keyframe_id='kf1',
+            )
+        self.assertFalse(ver_c.allowed)
+        self.assertEqual(ver_c.reason, 'snapshot_revision_conflict')
+        self.assertIsNone(snap_c['distances'])
+
+    def test_elevated_memory_range(self):
+        store_loose_dz = self._memory_store_with_keyframes(
+            ('kf_hi', (0.0, 0.0, 0.0)), same_floor_dz_m=3.5
+        )
+        store_loose_dz.add_or_fuse_object(
+            label='mirror',
+            keyframe_id='kf_hi',
+            local_xyz=[0.17, 0.0, 2.3],
+            confidence=0.9,
+            producer='sam3',
+        )
+        ver_hi = store_loose_dz.verify_stop_claim(
+            [0.0, 0.0, 0.0],
+            target_label='mirror',
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf_hi',
+        )
+        self.assertFalse(ver_hi.allowed)
+        self.assertEqual(ver_hi.reason, 'different_floor_z_mismatch')
+
+        # 负例 2（P2-6 未舍入阈值比较）：0.9004m > 0.900m 绝不可因四舍五入绕过 0.900m 门控。
+        store_eps = self._memory_store_with_keyframes(('kf_eps', (0.0, 0.0, 0.0)))
+        store_eps.add_or_fuse_object(
+            label='mirror',
+            keyframe_id='kf_eps',
+            local_xyz=[0.9004, 0.0, 1.2],
+            confidence=0.9,
+            producer='sam3',
+        )
+        ver_eps = store_eps.verify_stop_claim(
+            [0.0, 0.0, 0.0],
+            target_label='mirror',
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf_eps',
+        )
+        self.assertFalse(ver_eps.allowed)
+        self.assertEqual(ver_eps.reason, 'target_beyond_stop_radius')
+
+    def test_rotated_carpet_memory_range(self):
+        # 用例 4（P1-2 旋转 90° 狭长地毯）：局部尺寸 (3.0, 0.6, 0.05) 在 +90° 朝向下世界 X 跨度 0.6m、Y 跨度 3.0m。
+        store_rot = self._memory_store_with_keyframes(
+            ('kf_rot', (0.0, 0.0, 0.0), math.pi / 2.0),
+            ('kf_short_out', (1.0, 0.0, 0.0), 0.0),
+            ('kf_long_in', (0.0, 1.4, 0.0), 0.0),
+        )
+        store_rot.add_or_fuse_object(
+            label='carpet',
+            keyframe_id='kf_rot',
+            local_xyz=[0.0, 0.0, 0.02],
+            local_extent_xyz=(3.0, 0.6, 0.05),
+            confidence=0.9,
+            producer='sam3',
+        )
+        # 在世界 X=1.0（短轴外 0.7m）处必须拒绝，不得因轴向颠倒误判 0m！
+        ver_short_out = store_rot.verify_stop_claim(
+            [1.0, 0.0, 0.0],
+            target_label='carpet',
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf_short_out',
+        )
+        self.assertFalse(ver_short_out.allowed)
+        self.assertEqual(ver_short_out.reason, 'requires_current_frame_visual_confirmation')
+        self.assertAlmostEqual(float(ver_short_out.distance_m), 0.7, places=2)
+        # 在世界 Y=1.4（长轴内部 0m）处允许足印相交通过！
+        ver_long_in = store_rot.verify_stop_claim(
+            [0.0, 1.4, 0.0],
+            target_label='carpet',
+            stop_radius_m=0.9,
+            require_current_keyframe_id='kf_long_in',
+        )
+        self.assertTrue(ver_long_in.allowed)
+        self.assertEqual(ver_long_in.range_source, 'floor_footprint_overlap')
+
+    def test_r4_p2_1_single_snapshot_distances_and_revision_exclude_unverified_kf_obs(self):
+        """R4 P2-1：verify_stop_claim_with_snapshot 在同一快照返回距离与修订，绝不采信未校验或错类当前帧坐标。"""
+        store = self._memory_store_with_keyframes(('kf0', (0.0, 0.0, 0.0)), ('kf1', (0.0, 0.0, 0.0)))
+        oid = store.add_or_fuse_object(
+            label='chair', keyframe_id='kf0', local_xyz=[2.0, 0.0, 0.0], confidence=0.90, producer='sam3',
+        )[0].object_id
+        # 1) 在 kf1 写入未校验来源 opencode_vlm 的极近假坐标（0.30m）-> 被拒且绝不返回 0.30m。
+        store._object_meta[oid].keyframe_verified_obs['kf1'] = (
+            'chair', (0.30, 0.0, 0.0), 'opencode_vlm',
+        )
+        ver_unv, snap_unv = store.verify_stop_claim_with_snapshot(
+            [0.0, 0.0, 0.0],
+            target_label='chair',
+            stop_radius_m=1.0,
+            require_current_keyframe_id='kf1',
+            excluded_producers=('opencode_vlm', 'opencode_vlm_unverified', 'agent_relabeled', 'unknown'),
+        )
+        self.assertFalse(ver_unv.allowed)
+        self.assertEqual(ver_unv.reason, 'unverified_self_reported_evidence')
+        self.assertIsNone(snap_unv['distances'])
+
+        # 2) 在 kf1 写入可信来源但标签不匹配的假坐标（table @ 0.30m）-> 回退至已验节点坐标 2.0m 而非 0.30m。
+        store._object_meta[oid].keyframe_verified_obs['kf1'] = (
+            'table', (0.30, 0.0, 0.0), 'sam3',
+        )
+        ver, snap = store.verify_stop_claim_with_snapshot(
+            [0.0, 0.0, 0.0],
+            target_label='chair',
+            stop_radius_m=1.0,
+            require_current_keyframe_id='kf1',
+            excluded_producers=('opencode_vlm', 'opencode_vlm_unverified', 'agent_relabeled', 'unknown'),
+        )
+        self.assertFalse(ver.allowed)
+        self.assertEqual(ver.reason, 'requires_current_frame_visual_confirmation')
+        self.assertEqual(snap['map_revision'], store.map_revision)
+        self.assertAlmostEqual(float(snap['distances']['base_to_anchor_3d_m']), 2.0, places=3)
 
     def test_causal_ledger_belief_event_dedup_late_demotion_and_world_memory_three_timestamps(self) -> None:
         """验证 CausalMemoryLedger 原子去重信念事件、晚到历史降级不覆写后续 refuted，及真实 query_world_memory 三时点读回。"""

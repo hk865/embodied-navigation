@@ -159,7 +159,8 @@ class BenchmarkScorerConformance(unittest.TestCase):
             def runner_factory(**kwargs):
                 class Runner:
                     def run_sequential_episode(self, tasks, **options):
-                        order.append((kwargs["stop_gate_mode"], tasks[0].max_primitive_steps))
+                        arm = next(p for p in Path(kwargs["output_dir"]).parts if p in {"cached", "other", "off"})
+                        order.append((arm, tasks[0].max_primitive_steps, kwargs["stop_gate_mode"]))
                         client = vision_at_pose(kwargs["vision_client"], (0, 0, 0), 0)
                         feature = client.embed_image(np.zeros((4, 4, 3), dtype=np.uint8))
                         received_features.append(feature)
@@ -180,7 +181,8 @@ class BenchmarkScorerConformance(unittest.TestCase):
             other = replace(base, arm_id="other", output_dir=root / "other", stop_gate_mode="soft_confirm")
             off = replace(base, arm_id="off", output_dir=root / "off", share_vision_cache=False)
             result = run_multi_arm_official_benchmark([base, other, off], max_workers=1)
-            self.assertEqual(order, [(mode, budget) for budget in (900, 500) for mode in ("strict", "soft_confirm", "strict")])
+            self.assertEqual(order, [(arm, budget, "advisory") for budget in (900, 500)
+                                     for arm in ("cached", "other", "off")])
             self.assertEqual(received_features, [(1.0, 0.0)] * 6)
             self.assertEqual(raw.calls["embed_image"], 3)
             self.assertEqual([record["episodes_completed_ok"] for record in result.values()], [2, 2, 2])

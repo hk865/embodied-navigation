@@ -55,9 +55,7 @@ def strip_host_paths_recursive(
 
 
 _CONTROL_FIELDS = (
-    "allowed", "reason", "reason_code", "confirmation_token", "needs_confirmation",
-    "soft_confirm_exhausted", "soft_confirm_attempts", "max_soft_confirm_attempts",
-    "next_action", "claim_key", "resolved_object_id",
+    "allowed", "reason", "reason_code", "resolved_object_id", "stop_decision", "advisory_only",
 )
 _HOST_PATH = re.compile(r"file://|(?<![\w/])/(?![/\s])|[A-Za-z]:[/\\]|\\\\[^\\\s]")
 
@@ -83,11 +81,36 @@ def default_after_tool_hook(
                     if key not in cleaned:
                         continue
                     value = cleaned[key]
-                    if isinstance(value, str) and _HOST_PATH.search(value):
+                    if isinstance(value, str) and (len(value) > 128 or _HOST_PATH.search(value)):
                         continue
                     if value is None or isinstance(value, (str, int, float, bool)):
                         summary[key] = value
-            summary["preview"] = encoded[: max(256, cap - 160)]
+                reminders = cleaned.get("reminders")
+                if isinstance(reminders, list):
+                    notes = [s for s in reminders[:3] if isinstance(s, str) and len(s) <= 160
+                             and not _HOST_PATH.search(s)]
+                    if notes:
+                        summary["reminders"] = notes
+            # 预览中的引号和反斜杠再次编码时会增长，按实际序列化长度截取。
+            def size() -> int:
+                return len(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
+
+            summary["preview"] = ""
+            if size() > cap:
+                summary.pop("keys")
+            if size() > cap:
+                summary.pop("reminders", None)
+            while size() > cap:
+                del summary[next(key for key in reversed(summary) if key in _CONTROL_FIELDS)]
+            lo, hi = 0, cap - size()
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                summary["preview"] = encoded[:mid]
+                if size() <= cap:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            summary["preview"] = encoded[:lo]
             cleaned = summary
         return ToolResult(
             call_id=result.call_id,

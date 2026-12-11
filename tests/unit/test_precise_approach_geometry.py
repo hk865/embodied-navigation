@@ -230,7 +230,9 @@ class TestGotoPixelPreciseStandoff(unittest.TestCase):
 class TestTreeGraphPreciseCandidates(unittest.TestCase):
     def test_ranked_mixed_hits_keep_only_compatible_objects(self) -> None:
         """精停树图只保留类别相容的真实物体，kf:* 与关键帧补位不得冒充目标实例。"""
-        temp = self.enterContext(tempfile.TemporaryDirectory())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        temp = directory.name
         daemon = _make_daemon(Path(temp), profile="strict_viewpoint", occupancy=_body_occupancy(range(30, 34)))
         daemon.memory.add_object("obj_table", "table", "kf_0001", [1.0, 0.0, 0.4])
         daemon.memory.add_object("obj_sofa", "sofa", "kf_0001", [1.0, 0.5, 0.4])
