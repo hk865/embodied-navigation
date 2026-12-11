@@ -12,7 +12,7 @@ from .stop_pipeline.collectors import (
 )
 from .stop_pipeline.predicates import RISK_PREDICATES, evaluate_predicates, reference_findings
 from .stop_pipeline.resolver import IdentityResolver
-from .stop_pipeline.types import Evidence, EvidenceBundle, Finding, Severity, as_payload
+from .stop_pipeline.types import EvidenceBundle, Finding, Severity, as_payload
 
 
 from embodied_navigation.agent.runtime import FinishCheckResult, ToolCall
@@ -75,8 +75,9 @@ class SoftConfirmationMixin:
         if challenge is None:
             return
         xyz, _, _ = self.daemon.agent_pose()
-        if (not challenge.valid(self.subtask_id, challenge.object_id, self._safe_xyz(xyz))
-                or challenge.object_id not in self._memory_objects() or self._soft_object_refuted(challenge.object_id)):
+        oid = challenge.bound_object_id
+        if (not challenge.valid(self.subtask_id, oid or challenge.claim_key, self._safe_xyz(xyz))
+                or (oid is not None and (oid not in self._memory_objects() or self._soft_object_refuted(oid)))):
             self._soft_challenge = None
             self._soft_repeat_prompts = 0
 
@@ -216,17 +217,17 @@ class SoftConfirmationMixin:
         if reference and reference[0].severity == Severity.HARD_PROTOCOL:
             self._soft_challenge = None
             return self._soft_reject_protocol(call, reference[0].code, claim.hint, receipt)
-        if claim.object_id is None:
-            self._soft_challenge = None
-            empty = Evidence.capture("memory_evidence", kf_id, revision, {"object_id": None})
-            receipt.update(confirmation_token=None, observation_bundle=EvidenceBundle((empty,)).receipt())
-            return self._soft_reject_protocol(call, "unbound_target_instance", "请重新观测目标并获取实例编号。", receipt)
+        claim_key = claim.object_id or f"unbound:{self.subtask_id}:{self._normalized_target_key()}"
 
         extra = self._extra_evidence(claim, kf_id, revision)
         frame = Frame.read(self, resolution, kf_id, xyz, yaw)
         bundle = collect_frame(frame, claim, kf_id=kf_id, pose_revision=revision,
                                measured=frame.measure(kf_id), additional=extra.items)
         findings = [*reference, *evaluate_predicates(claim, bundle, (*self.evidence_predicates, *RISK_PREDICATES))]
+        if claim.object_id is None:
+            findings.append(Finding("unbound_target_instance", Severity.SOFT_RISK, {
+                "message": "当前未绑定记忆实例编号，请结合当前前视与参考图核对后确认。",
+            }))
         for finding in findings:
             if finding.severity == Severity.HARD_PROTOCOL:
                 self._soft_challenge = None
@@ -257,21 +258,21 @@ class SoftConfirmationMixin:
             },
         })
         snapshot = delivery.snapshot()
-        action = policy.decide(self, claim, snapshot, xyz, has_risk=bool(warnings))
+        action = policy.decide(self, claim, snapshot, xyz, claim_key=claim_key, has_risk=bool(warnings))
         observation = delivery.receipt()
         challenge = self._soft_challenge
         snapshots = {"current_evidence": snapshot, "issued_evidence": as_payload(challenge.issued_evidence) if challenge else None}
         if action in ("confirmed", "accept"):
-            return self._soft_accept(call, claim_key=claim.object_id, object_id=claim.object_id, distances=distances,
+            return self._soft_accept(call, claim_key=claim_key, object_id=claim.object_id, distances=distances,
                                      confirmed_after_evidence=action == "confirmed", bundle=observation, snapshots=snapshots)
 
         self.total_finish_attempts += 1
         exhausted = action == "exhausted"
         reason = "soft_confirm_exhausted" if exhausted else "soft_confirmation_required"
         guidance = ("确认预算已耗尽，请重新规划或退出。" if exhausted else
-                    "核对观测与距离，确认到达后携 confirm=True 和原 confirmation_token 再次调用 finish_task。")
+                    "核对观测与距离，确认到达后以 confirm=True 再次调用 finish_task。可附原 confirmation_token。")
         if self._soft_repeat_prompts > 2 and not exhausted:
-            guidance += " 已重复返回同一挑战，请原样回传令牌。"
+            guidance += " 已重复返回同一挑战，请核对证据并明确确认。"
         meta = {
             **({"confirmation_token": challenge.token} if not exhausted else {}),
             "needs_confirmation": not exhausted,
@@ -280,11 +281,11 @@ class SoftConfirmationMixin:
             "max_soft_confirm_attempts": self.soft_confirm_budget.limit,
             "next_action": "REPLAN_OR_ABORT" if exhausted else "REVIEW_EVIDENCE_THEN_CONFIRM",
             "guidance": guidance,
-            "hint": "请重新规划或退出。" if exhausted else "请核对证据后回传原令牌。",
+            "hint": "请重新规划或退出。" if exhausted else "请核对证据后确认。",
             "reason_code": reason,
             "gate_state": reason if exhausted else "needs_confirmation",
             "stop_decision": "reject",
-            "claim_key": claim.object_id,
+            "claim_key": claim_key,
             "distances": distances,
             "warnings": warnings,
             "warning_codes": list(dict.fromkeys(w["code"] for w in warnings)),

@@ -26,12 +26,12 @@ def memory_findings(claim, bundle):
     memory = bundle.get("memory_evidence")
     if memory.get("refuted"):
         yield Finding("target_object_refuted", Severity.HARD_PROTOCOL, {"message": "声明的目标实例已被反证。"})
-    if not memory["present"]:
+    if claim.object_id and not memory["present"]:
         yield Finding("unknown_target_object_id", Severity.HARD_PROTOCOL, {"message": "绑定实例已从记忆中移除。"})
     if memory["verification_error"]:
         yield risk("target_not_verified_in_current_frame", memory["hint"] or "当前帧记忆核验未通过。",
                    reason=memory["verification_error"])
-    if memory["from_prior_subtask"] or (memory["subtask_index"] > 1 and claim.object_id):
+    if memory["from_prior_subtask"]:
         yield risk("cross_subtask_carryover", "请重新核对共享记忆中的实例。",
                    from_prior_subtask=memory["from_prior_subtask"], source_subtask_id=memory["source_subtask_id"])
 
@@ -77,7 +77,8 @@ def geometry_findings(claim, bundle):
     if geo["measurement_error"]:
         yield risk("unmeasurable_surface_distance", "当前目标前景深度不可测。", reason=geo["measurement_error"])
     clearance = geo["forward_clearance_m"]
-    if clearance is not None and clearance < geo["min_clearance_m"]:
+    if (clearance is not None and clearance < geo["min_clearance_m"]
+            and (geo["surface_distance_m"] is None or geo["surface_distance_m"] > clearance + 0.25)):
         yield risk("obstacle_ahead", "前方净空不足。", obstacle_distance_m=clearance, min_clearance_m=geo["min_clearance_m"])
     if geo["memory_distance_m"] is None:
         yield risk("distance_unverified", "缺少可核验的记忆距离。")

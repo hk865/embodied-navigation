@@ -47,7 +47,7 @@ from .verifier_surface_checks import (
 from .verifier_surface_checks import ReadOnlySurfaceCheckMixin
 from .stop_pipeline.clearance import clearance_findings
 from .stop_pipeline.policies import BoundStopPolicy, BoundedAttemptBudget, Challenge, select_policy
-from .stop_pipeline.predicates import evaluate_predicates, label_findings
+from .stop_pipeline.predicates import HARD_REFERENCE_ERRORS, evaluate_predicates, label_findings
 from .stop_pipeline.resolver import IdentityResolver, Resolution
 from .stop_pipeline.types import EvidenceBundle, EvidenceCollector, Predicate, ResolvedClaim
 
@@ -105,7 +105,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         surface_measurer: Callable[..., tuple[float | None, float | None]] = measure_detection_foreground_surface,
         vision_provider: Any | None = None,
         evidence_collectors: tuple[EvidenceCollector, ...] = (),
-        max_soft_confirm_attempts: int = 5,
+        max_soft_confirm_attempts: int = 8,
         evidence_predicates: tuple[Predicate, ...] = (),
         on_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
         on_gate_attempt_cb: Callable[[FinishCheckResult], None] | None = None,
@@ -642,10 +642,13 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         snap_rev = self._map_revision()
         ev_ver = (str(kf_id or ""), snap_rev)
 
-        resolution = IdentityResolver().resolve(self, call, robot_xyz=robot_mem, kf_id=kf_id, infer_instance=False)
+        reference_only = bypass and self.stop_gate_mode != "strict"
+        resolution = IdentityResolver().resolve(
+            self, call, robot_xyz=robot_mem, kf_id=kf_id, infer_instance=False, reference_only=reference_only,
+        )
         claimed = resolution.resolved.claim.target_label
         # 1) 目标标签合法性检查（纳入统一拒停计数与有界耗尽收口，杜绝永久 reject_retry 空转）。
-        if tuple(label_findings(resolution.resolved, EvidenceBundle(()))):
+        if not reference_only and tuple(label_findings(resolution.resolved, EvidenceBundle(()))):
             res = FinishCheckResult(
                 allowed=False,
                 reason="target_label_mismatch",
@@ -666,16 +669,24 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                 distances=self._build_distances_payload(kf_id=kf_id, map_revision=snap_rev),
             )
 
-        # 2) 统一解析显式实例引用（置于传感器门控旁路之前，防止旁路放过未知/冲突/漂移/错类 ID）。
+        # 旁路只拦硬引用错误，包含被标签差异遮住的反证和凭据冲突。
         ref_check = resolution.reference
         ref_receipt = dict(ref_check.get("receipt") or {})
-        if not ref_check["ok"]:
+        if reference_only:
+            ref_reason = resolution.resolved.reference_error
+            reject_reference = ref_reason in HARD_REFERENCE_ERRORS
+            ref_hint = resolution.resolved.hint
+        else:
+            reject_reference = not ref_check["ok"]
+            ref_reason = ref_check.get("reason")
+            ref_hint = ref_check.get("hint")
+        if reject_reference:
             res = FinishCheckResult(
                 allowed=False,
-                reason=str(ref_check["reason"]),
+                reason=str(ref_reason),
                 metadata={
                     **ref_receipt,
-                    "hint": str(ref_check["hint"]),
+                    "hint": str(ref_hint),
                 },
             )
             ref_claim_key = str(
@@ -707,7 +718,7 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
         cred_det = self.verified_credential_detection_id if read_detection else None
         cred_mod = self.verified_credential_modality_matched if read_detection else None
 
-        if (
+        if not reference_only and (
             cred_oid is not None
             or cred_kf is not None
             or cred_rev is not None
@@ -744,10 +755,10 @@ class ObjectNavFinishVerifier(ReadOnlySurfaceCheckMixin, SoftConfirmationMixin):
                     ),
                 )
 
-        # 3) 停前传感器门控显式关闭时按原契约旁路放行（触发回调前必经完整对象与凭据终检）。
+        # 严格模式沿用完整凭据终检，软模式无门臂只使用已经核对的引用。
         if bypass:
-            final_bypass_oid = explicit_obj_id or cred_oid
-            if final_bypass_oid is not None:
+            final_bypass_oid = resolution.resolved.object_id if reference_only else explicit_obj_id or cred_oid
+            if not reference_only and final_bypass_oid is not None:
                 bp_ok, bp_reason, bp_hint, bp_meta = self._check_verified_credential_for_stop(
                     final_obj_id=final_bypass_oid,
                     kf_id=kf_id,

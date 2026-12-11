@@ -51,9 +51,9 @@ class PreStopGateConformanceTests(StopGateTestBase):
         gate.set_soft_context(subtask_id="test-goal", goal_modality=modality, subtask_index=1)
         return gate, daemon, official_stop
 
-    def test_token_must_match_exactly_for_one_formal_stop(self):
+    def test_in_place_confirmation_accepts_omitted_or_normalized_token_once(self):
         for advances in (True, False):
-            for variant in ("missing", "empty", "wrong", "padded", "expired", "exact"):
+            for variant in ("missing", "empty", "whitespace", "wrong", "padded", "expired", "exact"):
                 with self.subTest(variant=variant, stop_advances_subtask=advances):
                     gate, daemon, stop = self.make_gate(advances=advances)
                     issued = gate(self.finish())
@@ -64,18 +64,19 @@ class PreStopGateConformanceTests(StopGateTestBase):
                     arguments = {"confirm": True}
                     if variant != "missing":
                         arguments["confirmation_token"] = {
-                            "empty": "", "wrong": "other", "padded": " " + token,
+                            "empty": "", "whitespace": "  ", "wrong": "other", "padded": " " + token + " ",
                         }.get(variant, token)
                     if variant == "expired":
                         away = (1.2, 0.0, 0.0)
                         daemon.agent_pose = lambda: (away, 0.0, away)
                     result = gate(self.finish(**arguments))
-                    if variant == "exact":
+                    if variant not in ("wrong", "expired"):
                         self.assertTrue(result.allowed)
                         self.assertTrue(result.metadata["confirmed_after_evidence"])
                         stop.assert_called_once_with(result)
                     else:
                         self.assertFalse(result.allowed)
+                        self.assertEqual(result.metadata["soft_confirm_attempts"], 2)
                         stop.assert_not_called()
 
     def test_confirmation_with_no_challenge_cannot_take_clean_stop_path(self):
@@ -84,20 +85,48 @@ class PreStopGateConformanceTests(StopGateTestBase):
         self.assertFalse(rejected.allowed)
         stop.assert_not_called()
 
-    def test_unbound_claim_requires_reobservation_without_token(self):
-        gate, _, stop = self.make_gate(bound=False, max_soft_confirm_attempts=2)
-        receipt = gate(self.finish(target_label="chair"))
-        self.assertFalse(receipt.allowed)
-        self.assertEqual(receipt.reason, "unbound_target_instance")
-        self.assertEqual(receipt.metadata["next_action"], "REACQUIRE_TARGET")
-        self.assertFalse(receipt.metadata.get("needs_confirmation"))
-        self.assertFalse(receipt.metadata.get("confirmation_token"))
-        repeated = gate(self.finish(target_label="chair"))
-        self.assertFalse(repeated.allowed)
-        self.assertTrue(repeated.metadata["soft_confirm_exhausted"])
-        self.assertTrue(repeated.metadata["force_replan_or_abort"])
-        self.assertFalse(repeated.metadata.get("confirmation_token"))
-        stop.assert_not_called()
+    def test_risky_first_confirmation_issues_evidence_even_with_token(self):
+        for args in ({}, {"confirmation_token": "other"}):
+            with self.subTest(args=args):
+                gate, _, stop = self.make_gate()
+                issued = gate(self.finish(confirm=True, **args))
+                self.assertFalse(issued.allowed)
+                self.assertTrue(issued.metadata["needs_confirmation"])
+                self.assertTrue(issued.metadata["confirmation_token"])
+                self.assertIn("visual_evidence", issued.metadata["observation_bundle"])
+                stop.assert_not_called()
+
+    def test_unbound_challenge_survives_boundary_but_not_excursion(self):
+        for distance in (0.75, 0.751):
+            with self.subTest(distance=distance):
+                gate, daemon, stop = self.make_gate(bound=False)
+                issued = gate(self.finish())
+                token = issued.metadata["confirmation_token"]
+                self.assertTrue(token)
+                self.assertEqual(issued.metadata["claim_key"], "unbound:test-goal:chair")
+                away = (distance, 0.0, 0.0)
+                daemon.agent_pose = lambda: (away, 0.0, away)
+                gate.invalidate_soft_challenge_if_moved()
+                origin = (0.0, 0.0, 0.0)
+                daemon.agent_pose = lambda: (origin, 0.0, origin)
+                result = gate(self.finish(confirm=True, confirmation_token=token))
+                if distance <= 0.75:
+                    self.assertTrue(result.allowed)
+                    self.assertIsNone(result.metadata["matched_object_id"])
+                    stop.assert_called_once_with(result)
+                else:
+                    self.assertFalse(result.allowed)
+                    self.assertNotEqual(result.metadata["confirmation_token"], token)
+                    stop.assert_not_called()
+
+    def test_valid_challenge_confirmation_precedes_budget_check(self):
+        gate, _, stop = self.make_gate(max_soft_confirm_attempts=2)
+        issued = gate(self.finish())
+        self.assertTrue(issued.metadata["needs_confirmation"])
+        self.assertTrue(gate.soft_confirm_budget.consume())
+        result = gate(self.finish(confirm=True))
+        self.assertTrue(result.allowed)
+        stop.assert_called_once_with(result)
 
     def test_repeat_budget_forces_exit_and_blocks_late_confirmation(self):
         gate, _, stop = self.make_gate(max_soft_confirm_attempts=3)
@@ -108,7 +137,7 @@ class PreStopGateConformanceTests(StopGateTestBase):
         self.assertEqual(second.metadata["soft_confirm_attempts"], 2)
         self.assertEqual(second.metadata["confirmation_token"], token)
         self.assertFalse(second.metadata["soft_confirm_exhausted"])
-        exhausted = gate(self.finish())
+        exhausted = gate(self.finish(confirm=True, confirmation_token="wrong"))
         self.assertFalse(exhausted.allowed)
         self.assertEqual(exhausted.metadata["soft_confirm_attempts"], 3)
         self.assertTrue(exhausted.metadata["soft_confirm_exhausted"])
@@ -201,6 +230,46 @@ class PreStopGateConformanceTests(StopGateTestBase):
                 self.assertEqual(receipt.metadata.get("warning_codes", []).count("modality_visual_check"), 0)
                 measure.assert_not_called()
                 stop.assert_called_once_with(receipt)
+
+    def test_bypass_accepts_label_and_detector_disagreement(self):
+        for mode in ("soft_confirm", "strict"):
+            for claimed in ("chair", "table"):
+                with self.subTest(mode=mode, claimed=claimed):
+                    gate, daemon, stop = self.make_gate(enabled=False, mode=mode)
+                    oid = daemon.current_detections[0].object_id
+                    daemon.memory.graph.objects[oid].label = "bed"
+                    gate.set_verified_credential_object_id(oid, detection_id="missing", modality_matched=False)
+                    result = gate(self.finish(object_id=oid, target_label=claimed))
+                    if mode == "soft_confirm":
+                        self.assertTrue(result.allowed)
+                        self.assertEqual(result.metadata["gate_state"], "bypassed")
+                        self.assertEqual(result.metadata["matched_object_id"], oid)
+                        stop.assert_called_once_with(result)
+                    else:
+                        self.assertFalse(result.allowed)
+                        reason = "target_object_label_mismatch" if claimed == "chair" else "target_label_mismatch"
+                        self.assertEqual(result.reason, reason)
+                        stop.assert_not_called()
+
+    def test_bypass_enforces_four_hard_reference_errors_despite_label_disagreement(self):
+        for reason, arguments in (
+            ("unknown_target_object_id", {"object_id": "missing"}),
+            ("conflicting_target_references", {"object_id": "object-a", "target_id": "object-b"}),
+            ("target_reference_drifted_or_reassigned", {"target_id": "M1"}),
+            ("target_object_refuted", {"object_id": "object-a"}),
+        ):
+            with self.subTest(reason=reason):
+                gate, daemon, stop = self.make_gate(enabled=False)
+                daemon.memory.add_object("object-b", "chair", "front", (2.0, 0.0, 0.0), producer="sam3")
+                daemon.current_candidates = lambda _: [{"id": "M1", "object_id": "object-a"}]
+                daemon._emitted_rank_bindings = {"M1": {"object_id": "object-b"}}
+                daemon.memory.graph.objects["object-a"].label = "bed"
+                if reason == "target_object_refuted":
+                    daemon.memory.update_object_belief("object-a", status="refuted")
+                result = gate(self.finish(target_label="table", **arguments))
+                self.assertFalse(result.allowed)
+                self.assertEqual(result.reason, reason)
+                stop.assert_not_called()
 
     def test_hard_evidence_overrides_even_a_previously_valid_token(self):
         for code in (
@@ -333,6 +402,7 @@ class PreStopGateConformanceTests(StopGateTestBase):
         self.assertTrue(subtask["stop_gate_replan_exhausted"])
         self.assertEqual(subtask["stop_gate_exhausted_events"], 1)
         self.assertIn("soft_confirm_exhausted", trace)
+        self.assertEqual(turns, 8)
         self.assertLess(turns, 12)
 
     def test_observed_scores_distinguish_missing_from_measured_zero(self):

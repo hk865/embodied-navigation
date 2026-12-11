@@ -16,7 +16,7 @@ class Resolution:
 
 
 class IdentityResolver:
-    def resolve(self, gate, call, *, robot_xyz, kf_id, infer_instance=True) -> Resolution:
+    def resolve(self, gate, call, *, robot_xyz, kf_id, infer_instance=True, reference_only=False) -> Resolution:
         raw = StopClaim.from_arguments(call.arguments)
         ref = gate._resolve_explicit_instance_reference(raw)
         receipt = ref.get("receipt", {})
@@ -28,9 +28,10 @@ class IdentityResolver:
             error, hint = "conflicting_target_references", "声明实例与已核验的实例凭据冲突。"
         oid = oid or credential
         ver, snapshot = None, {}
-        if infer_instance and error not in HARD_REFERENCE_ERRORS:
-            ver, snapshot = gate._soft_memory_claim(object_id=oid, robot_mem=robot_xyz, kf_id=kf_id)
-            oid = oid or getattr(ver, "matched_object_id", None) or gate._soft_target_object_id(None)
+        if (infer_instance or reference_only) and error not in HARD_REFERENCE_ERRORS:
+            if infer_instance:
+                ver, snapshot = gate._soft_memory_claim(object_id=oid, robot_mem=robot_xyz, kf_id=kf_id)
+                oid = oid or getattr(ver, "matched_object_id", None) or gate._soft_target_object_id(None)
             if oid and gate._soft_object_refuted(oid):
                 error, hint = "target_object_refuted", "声明实例已被反证，请重新观测。"
             elif oid and oid not in gate._memory_objects():

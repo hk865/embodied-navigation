@@ -152,7 +152,7 @@ class HabitatAgentRunner:
         seed: int = 42,
         evidence_collectors: Sequence[EvidenceCollector] = (),
         evidence_predicates: Sequence[Predicate] = (),
-        max_soft_confirm_attempts: int = 5,
+        max_soft_confirm_attempts: int = 8,
     ) -> None:
         if stop_gate_mode not in ("strict", "soft_confirm"):
             raise ValueError(f"stop_gate_mode must be strict or soft_confirm, got {stop_gate_mode!r}")

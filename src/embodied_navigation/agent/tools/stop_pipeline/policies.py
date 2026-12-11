@@ -28,17 +28,25 @@ class BoundedAttemptBudget:
 @dataclass(frozen=True)
 class Challenge:
     subtask_id: str
-    object_id: str
+    claim_key: str
     origin: tuple
     token: str
     issued_evidence: Mapping
+    bound_object_id: str | None = None
+
+    @property
+    def object_id(self):
+        return self.bound_object_id
 
     @classmethod
-    def issue(cls, subtask_id, claim, origin, snapshot):
-        return cls(subtask_id, claim.object_id, tuple(origin), secrets.token_urlsafe(24), freeze(snapshot))
+    def issue(cls, subtask_id, claim, origin, snapshot, *, claim_key=None):
+        key = claim.object_id or claim_key
+        if not key:
+            raise ValueError("未绑定实例的挑战需要声明键")
+        return cls(subtask_id, key, tuple(origin), secrets.token_urlsafe(24), freeze(snapshot), claim.object_id)
 
-    def valid(self, subtask_id, object_id, xyz):
-        return (self.subtask_id == subtask_id and self.object_id == object_id and xyz is not None
+    def valid(self, subtask_id, key_or_oid, xyz):
+        return (self.subtask_id == subtask_id and self.claim_key == key_or_oid and xyz is not None
                 and math.dist(self.origin, xyz) <= 0.75)
 
 
@@ -73,23 +81,23 @@ class SoftConfirmPolicy:
     def evaluate(self, gate, call):
         return gate._soft_handler(call, self)
 
-    def decide(self, gate, claim, snapshot, xyz, *, has_risk):
+    def decide(self, gate, claim, snapshot, xyz, *, claim_key, has_risk):
         """先验证旧挑战与本次规范实例，再决定放行、发证或强制退出。"""
         challenge = gate._soft_challenge
-        if challenge and not challenge.valid(gate.subtask_id, claim.object_id, xyz):
+        if challenge and not challenge.valid(gate.subtask_id, claim_key, xyz):
             challenge = gate._soft_challenge = None
+        token_norm = (claim.claim.confirmation_token or "").strip()
+        if claim.claim.confirm and challenge is not None and token_norm in ("", challenge.token):
+            return "confirmed"
         if gate.soft_confirm_budget.exhausted:
             return "exhausted"
-        token = claim.claim.confirmation_token
-        if claim.claim.confirm and challenge and bool(token) and token == challenge.token:
-            return "confirmed"
-        if not claim.claim.confirm and not has_risk and challenge is None:
+        if not has_risk and challenge is None and not token_norm:
             return "accept"
         if gate.soft_confirm_budget.consume():
             gate._soft_challenge = None
             return "exhausted"
         if challenge is None:
-            gate._soft_challenge = Challenge.issue(gate.subtask_id, claim, xyz, snapshot)
+            gate._soft_challenge = Challenge.issue(gate.subtask_id, claim, xyz, snapshot, claim_key=claim_key)
             gate._soft_repeat_prompts = 0
         else:
             gate._soft_repeat_prompts += 1

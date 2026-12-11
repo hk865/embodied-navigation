@@ -202,45 +202,61 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
         self.assertTrue(confirmed.metadata["confirmed_after_evidence"])
         self._assert_no_replan_exhaustion(confirmed)
 
-    def test_confirm_without_token_rejects_and_valid_token_accepts(self) -> None:
-        """存在有效挑战时，confirm=True 缺失令牌必须被拒且零 STOP 回调，传入正确令牌后放行（P1-1 契约）。"""
+    def test_wrong_token_rejects_then_confirmation_without_token_accepts(self) -> None:
+        """原地错令牌消耗预算，随后省略令牌明确确认只触发一次正式停止。"""
         gate, _daemon, oid, _ = self._make_gate()
         first = gate(self._call(oid))
         self.assertFalse(first.allowed)
-        missing_tok = gate(self._call(None, confirm=True))
-        self.assertFalse(missing_tok.allowed)
+        wrong = gate(self._call(None, confirm=True, confirmation_token="wrong"))
+        self.assertFalse(wrong.allowed)
+        self.assertEqual(wrong.metadata["confirmation_token"], first.metadata["confirmation_token"])
+        self.assertEqual(wrong.metadata["soft_confirm_attempts"], 2)
         gate.on_attempt_cb.assert_not_called()
-        token = first.metadata["confirmation_token"]
-        confirmed = gate(self._call(None, confirm=True, confirmation_token=token))
+        confirmed = gate(self._call(None, confirm=True))
         self.assertTrue(confirmed.allowed)
         self.assertEqual(confirmed.metadata["matched_object_id"], oid)
         self.assertTrue(confirmed.metadata["confirmed_after_evidence"])
         self._assert_no_replan_exhaustion(confirmed)
+        gate.on_attempt_cb.assert_called_once_with(confirmed)
 
-    def test_objectless_challenge_cannot_confirm_and_later_refuted_is_hard(self) -> None:
-        """无实例挑战不能确认；随后恢复已反证实例时必须硬拒而非复用旧挑战。"""
-        gate, daemon, oid, _ = self._make_gate()
+    def test_unbound_boiler_delivers_full_evidence_and_later_refutation_is_hard(self) -> None:
+        """贴近未绑定的锅炉时交付完整证据，后续实例反证优先于确认。"""
+        gate, daemon, oid, _ = self._make_gate(target="boiler", distance=0.10)
         node = daemon.memory.graph.objects[oid]
         det = daemon.current_detections[0]
         daemon.memory.graph.objects.clear()
-        daemon.current_detections = []
+        det.object_id = None
         first = gate(self._call(None))
         self.assertFalse(first.allowed)
-        self.assertIsNone(first.metadata["observation_bundle"]["memory_evidence"]["object_id"])
+        bundle = first.metadata["observation_bundle"]
+        self.assertIsNone(bundle["memory_evidence"]["object_id"])
+        self.assertEqual(bundle["visual_evidence"]["front_rgb_path"], str(self.rgb_path))
+        self.assertEqual(bundle["visual_evidence"]["reference_image_path"], str(self.reference_path))
+        self.assertTrue(Path(bundle["visual_evidence"]["target_crop_path"]).is_file())
+        self.assertTrue(bundle["detection_evidence"]["target_detected"])
+        self.assertAlmostEqual(bundle["geometry_evidence"]["surface_distance_m"], 0.10)
+        self.assertEqual(first.metadata["claim_key"], "unbound:subtask-1:boiler")
+        warning = next(w for w in first.metadata["warnings"] if w["code"] == "unbound_target_instance")
+        self.assertEqual(warning["severity"], "SOFT_RISK")
+        self.assertEqual(first.metadata["max_soft_confirm_attempts"], 8)
         token = first.metadata["confirmation_token"]
         objectless_confirm = gate(self._call(None, confirm=True, confirmation_token=token))
-        self.assertFalse(objectless_confirm.allowed)
+        self.assertTrue(objectless_confirm.allowed)
+        self.assertEqual(objectless_confirm.metadata["claim_key"], first.metadata["claim_key"])
+        self.assertIsNone(objectless_confirm.metadata["matched_object_id"])
+        self.assertTrue(objectless_confirm.metadata["confirmed_after_evidence"])
         self._assert_no_replan_exhaustion(objectless_confirm)
 
+        renewed = gate(self._call(None))
         daemon.memory.graph.objects[oid] = node
-        daemon.current_detections = [det]
+        det.object_id = oid
         daemon.memory.update_object_belief(oid, status="refuted")
-        rejected = gate(self._call(None, confirm=True, confirmation_token=token))
+        rejected = gate(self._call(None, confirm=True, confirmation_token=renewed.metadata["confirmation_token"]))
         self.assertFalse(rejected.allowed)
         self.assertEqual(rejected.reason, "target_object_refuted")
         self.assertEqual(rejected.metadata["gate_state"], "protocol_reject")
         self._assert_no_replan_exhaustion(rejected)
-        gate.on_attempt_cb.assert_not_called()
+        gate.on_attempt_cb.assert_called_once_with(objectless_confirm)
 
     def test_token_survives_map_revision_change_and_small_move(self) -> None:
         """地图修订推进与 0.30m 小位移不使已签发确认令牌失效。"""
@@ -404,12 +420,36 @@ class SoftConfirmationStopGateTests(unittest.TestCase):
 
     def test_object_modality_without_risks_accepts_first_call(self) -> None:
         """object 模态且无风险警告时首次调用直接放行，不强制二次确认。"""
-        gate, _daemon, oid, _ = self._make_gate(modality="object")
-        result = gate(self._call(oid))
-        self.assertTrue(result.allowed)
-        self.assertFalse(result.metadata["confirmed_after_evidence"])
-        self.assertNotIn("warnings", result.metadata)
-        gate.on_attempt_cb.assert_called_once_with(result)
+        for args in ({}, {"confirm": True}, {"confirm": True, "confirmation_token": " "}):
+            with self.subTest(args=args):
+                gate, _daemon, oid, _ = self._make_gate(modality="object")
+                result = gate(self._call(oid, **args))
+                self.assertTrue(result.allowed)
+                self.assertFalse(result.metadata["confirmed_after_evidence"])
+                self.assertNotIn("warnings", result.metadata)
+                gate.on_attempt_cb.assert_called_once_with(result)
+
+    def test_obstacle_warning_requires_target_beyond_clearance_margin(self) -> None:
+        for surface, obstacle_expected in ((0.10, False), (0.35, False), (0.351, True)):
+            with self.subTest(surface=surface):
+                gate, daemon, oid, _ = self._make_gate(distance=surface)
+                daemon.occ_grid = SimpleNamespace(swept_clearance=lambda *_: {
+                    "obstacle_m": 0.10, "verified_free_m": 0.10,
+                })
+                receipt = gate(self._call(oid))
+                geometry = receipt.metadata["observation_bundle"]["geometry_evidence"]
+                self.assertEqual(geometry["forward_clearance_m"], 0.10)
+                self.assertEqual(geometry["surface_distance_m"], surface)
+                self.assertEqual("obstacle_ahead" in receipt.metadata["warning_codes"], obstacle_expected)
+
+    def test_carryover_warning_requires_known_prior_subtask(self) -> None:
+        for source in (None, "current", "prior"):
+            with self.subTest(source=source):
+                gate, daemon, oid, _ = self._make_gate()
+                gate.set_soft_context(subtask_id="current", goal_modality="image", subtask_index=2)
+                daemon.memory.graph.objects[oid].subtask_id = source
+                receipt = gate(self._call(oid))
+                self.assertEqual("cross_subtask_carryover" in receipt.metadata["warning_codes"], source == "prior")
 
     def test_mismatched_claimed_label_requires_confirmation(self) -> None:
         """显式实例与 target_label 冲突时给出警告，确认后才允许软放行。"""
