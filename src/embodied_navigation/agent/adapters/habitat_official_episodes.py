@@ -48,11 +48,15 @@ from embodied_navigation.agent.tools.habitat_scorer import (
     dual_gate_metadata,
     classify_scene_split,
     evaluate_subtask_parity,
+    executor_identity,
     extract_scene_code,
+    legacy_arm_identity,
+    run_config_fingerprint,
     is_official_viewpoint_reached,
     wilson_ci,
 )
 from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.localization_mapping.rgbd_odometry import DepthCalibration
 from embodied_navigation.perception.vision_tools import VisionToolClient
 from embodied_navigation.planning.exploration.habitat import (
     HabitatObjectGT,
@@ -150,6 +154,13 @@ def expand_goat_object_category_pool(
     return expanded
 
 
+def arm_calibration(value):
+    """将实验配置的可序列化参数冻结为每臂的传感器标定。"""
+    if isinstance(value, DepthCalibration):
+        return value
+    return DepthCalibration(**({} if value is None else value))
+
+
 def run_official_benchmark(
     episodes: Sequence[OfficialEpisodeSpec],
     *,
@@ -199,6 +210,8 @@ def run_official_benchmark(
     episodes_manifest: str | Path | None = None,
     vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
+    executor_kind: str = EXECUTOR_MODE,
+    sensor_calibration=None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -275,6 +288,8 @@ def run_official_benchmark(
             episodes_manifest=episodes_manifest,
             vision_timeout_s=vision_timeout_s,
             session_scratch_root=session_scratch_root,
+            executor_kind=executor_kind,
+            sensor_calibration=sensor_calibration,
             sim_factory_override=sim_factory_override,
             runner_factory_override=runner_factory_override,
         )
@@ -456,6 +471,8 @@ def prepare_official_arm_locked(
     session_id_prefix: str = "",
     share_vision_cache: bool = False,
     benchmark_spec: BenchmarkSpec[OfficialEpisodeSpec, Sequence[HabitatSubtaskSpec]] | None = None,
+    executor_kind: str = EXECUTOR_MODE,
+    sensor_calibration=None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> PreparedOfficialArm:
@@ -473,7 +490,14 @@ def prepare_official_arm_locked(
         raise ValueError(f"vision_timeout_s must be finite and positive, got {vision_timeout_s!r}")
     scratch_root_path = Path(session_scratch_root) if session_scratch_root is not None and str(session_scratch_root).strip() else None
 
+    calibration = arm_calibration(sensor_calibration)
+    if calibration != DepthCalibration() and executor_kind != "sensor_rgbd_discrete":
+        raise ValueError("custom sensor calibration requires sensor_rgbd_discrete")
+    calibration_record = json.loads(json.dumps(asdict(calibration)))
+    identity = executor_identity(executor_kind)
     arm_signature = {
+        **identity,
+        "sensor_calibration": calibration_record,
         "benchmark": bench,
         "memory_backend": mem_backend,
         "ingest_views": ing_views,
@@ -504,7 +528,7 @@ def prepare_official_arm_locked(
                 raise ValueError(f"Corrupted arm claim in {out_root}: {claim_path}") from exc
             if not isinstance(existing_claim, Mapping) or not isinstance(existing_claim.get("arm_signature"), Mapping):
                 raise ValueError(f"Malformed arm claim in {out_root}: {claim_path}")
-            existing_signature = dict(existing_claim["arm_signature"])
+            existing_signature = legacy_arm_identity(existing_claim["arm_signature"])
             # 缺少模式字段的是旧严格门实验，保留其身份以免混合新旧成绩。
             existing_signature.setdefault("stop_gate_mode", "strict")
             if existing_signature != arm_signature:
@@ -528,7 +552,7 @@ def prepare_official_arm_locked(
                 raise ValueError(f"Invalid {check_name} structure in {out_root}; refusing overwrite")
             existing_arm = existing_doc.get("arm_signature")
             if isinstance(existing_arm, Mapping):
-                existing_signature = dict(existing_arm)
+                existing_signature = legacy_arm_identity(existing_arm)
                 existing_signature.setdefault("stop_gate_mode", "strict")
                 if any(
                     existing_signature.get(k) is not None and existing_signature.get(k) != v
@@ -541,9 +565,11 @@ def prepare_official_arm_locked(
             elif check_name == "summary.json":
                 prev_fields = {
                     k: existing_doc.get(k)
-                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode", "stop_gate_mode")
+                    for k in ("benchmark", "memory_backend", "ingest_views", "surround_mode", "stop_gate_mode",
+                              "sensor_calibration", "executor_kind", "executor_mode", "pose_source")
                     if existing_doc.get(k) is not None
                 }
+                prev_fields = legacy_arm_identity(prev_fields)
                 prev_fields.setdefault("stop_gate_mode", "strict")
                 if any(prev_fields.get(k) != arm_signature[k] for k in prev_fields):
                     raise ValueError(
@@ -568,6 +594,7 @@ def prepare_official_arm_locked(
         empty = spec.aggregate(
             [], total_target_episodes=0, parity_profile=profile.name,
         )
+        empty.update(identity, sensor_calibration=calibration_record)
         empty["arm_signature"] = arm_signature
         empty["memory_backend"] = mem_backend
         empty["ingest_views"] = ing_views
@@ -581,7 +608,7 @@ def prepare_official_arm_locked(
                 "surround_mode": resolved_surround_mode,
                 "stop_gate_mode": stop_gate_mode,
             }],
-            executor_mode=EXECUTOR_MODE,
+            executor_mode=executor_kind,
         )
         empty["max_subtask_turns"] = eff_max_turns
         atomic_write_json(out_root / "summary.json", empty)
@@ -739,6 +766,10 @@ def prepare_official_arm_locked(
         "dual_gate_euclidean_reference": "object_center",
     }
 
+    if executor_kind == "sensor_rgbd_discrete":
+        privileges.update(localization=identity["pose_source"], step_goal="sensor_action_rollout",
+                          traverse_stairs="observed_support_only")
+
     def _expected_run_config(ep: OfficialEpisodeSpec, eff_ep_id: str, ep_sha: str) -> dict[str, Any]:
         seed_material = json.dumps([int(seed), bench, ep.scene_id, eff_ep_id]).encode()
         effective_seed = int.from_bytes(hashlib.sha256(seed_material).digest()[:4], "big")
@@ -746,7 +777,8 @@ def prepare_official_arm_locked(
             "benchmark": bench,
             **({"benchmark_spec": spec.receipt_identity} if spec.receipt_identity != bench else {}),
             "ablation_protocol_version": 3,
-            "executor_mode": EXECUTOR_MODE,
+            "sensor_calibration": calibration_record,
+            **identity,
             "evaluator_protocol": "profile_event_ledger",
             "parity_profile": {**asdict(profile), "column": profile.column, "comparator": profile.comparator},
             "episode_sha256": ep_sha,
@@ -829,8 +861,7 @@ def prepare_official_arm_locked(
         seen_art_paths.add(art_path)
         ep_sha = episode_sha256(ep)
         slot_cfg = _expected_run_config(ep, eff_ep_id, ep_sha)
-        cfg_bytes = json.dumps(slot_cfg, sort_keys=True, separators=(",", ":")).encode()
-        slot_cfg["fingerprint_sha256"] = hashlib.sha256(cfg_bytes).hexdigest()
+        slot_cfg["fingerprint_sha256"] = run_config_fingerprint(slot_cfg)
         ep_slots.append((ep, eff_ep_id, art_path, occ, slot_cfg))
 
     manifest = [
@@ -851,16 +882,6 @@ def prepare_official_arm_locked(
         for slot_idx, (ep, eff_ep_id, art_path, occ, slot_cfg) in enumerate(ep_slots)
         for st in ep.subtasks
     ]
-    atomic_write_json(
-        out_root / "manifest.json",
-        {
-            "arm_signature": arm_signature,
-            "planned_subtasks": manifest,
-            "official_profile_name": profile.name,
-            "official_success_distance_m": profile.success_distance_m,
-        },
-    )
-
     records_by_key: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     grouped_pending: dict[
         str, list[tuple[tuple[str, str, str, int], OfficialEpisodeSpec, str, int, Path, dict[str, Any]]]
@@ -882,10 +903,10 @@ def prepare_official_arm_locked(
         rc = existing.get("run_config")
         if not isinstance(rc, Mapping):
             return False
-        # 用规范 JSON 序列化对比，防止 Python 中 True == 1 放过配置类型篡改
-        if json.dumps(dict(rc), sort_keys=True, separators=(",", ":")) != json.dumps(
-            dict(exp_cfg), sort_keys=True, separators=(",", ":")
-        ):
+        # 先按原字段验证旧指纹，再核对补齐身份后的规范配置。
+        if rc.get("fingerprint_sha256") != run_config_fingerprint(rc):
+            return False
+        if run_config_fingerprint(legacy_arm_identity(rc)) != exp_cfg["fingerprint_sha256"]:
             return False
         # 严格校验回执实际 subtasks 数量、唯一性与 ID 集合，防止缺失或重复子任务缩减分母后被续跑复用
         existing_subtasks = existing.get("subtasks")
@@ -936,7 +957,7 @@ def prepare_official_arm_locked(
             for st in ep.subtasks
         ]
         record = {
-            "status": "crashed", "executor_mode": EXECUTOR_MODE, "error": reason, "benchmark": ep.benchmark,
+            "status": "crashed", **identity, "error": reason, "benchmark": ep.benchmark,
             "official_profile_name": run_config["parity_profile"]["name"],
             "official_success_distance_m": run_config["parity_profile"]["success_distance_m"],
             "academic_protocol": build_academic_protocol(
@@ -946,7 +967,7 @@ def prepare_official_arm_locked(
                     "scene_id": ep.scene_id, "scene_code": ep.scene_code,
                     "episode_id": eff_ep_id, "subtasks": failure_subtasks, "run_config": run_config,
                 }],
-                executor_mode=EXECUTOR_MODE,
+                executor_mode=executor_kind,
             ),
             "episode_id": eff_ep_id, **dup_meta, "scene_id": ep.scene_id, "scene_code": ep.scene_code,
             "scene_split": classify_scene_split(ep.scene_id), "resolved_scene_path": resolved_scene,
@@ -988,6 +1009,22 @@ def prepare_official_arm_locked(
             continue
         grouped_pending.setdefault(resolved_scene, []).append((key, ep, eff_ep_id, occ, art_path, exp_cfg))
 
+    # 续用旧收据时保留原配置摘要，使离线回放仍能逐条验真。
+    for row in manifest:
+        idx = row["slot_index"]
+        existing = records_by_key.get(ordered_keys[idx])
+        if existing is not None:
+            row["run_config_sha256"] = existing["run_config"]["fingerprint_sha256"]
+    atomic_write_json(
+        out_root / "manifest.json",
+        {
+            "arm_signature": arm_signature,
+            "planned_subtasks": manifest,
+            "official_profile_name": profile.name,
+            "official_success_distance_m": profile.success_distance_m,
+        },
+    )
+
     def _flush_summary_locked() -> dict[str, Any]:
         ordered = [records_by_key[k] for k in ordered_keys if k in records_by_key]
         summary = spec.aggregate(
@@ -995,6 +1032,9 @@ def prepare_official_arm_locked(
             total_target_episodes=len(episodes),
             parity_profile=profile.name,
         )
+        summary.update(identity, sensor_calibration=calibration_record)
+        if "academic_protocol" in summary:
+            summary["academic_protocol"].update(identity)
         summary["subtasks_planned"] = len(manifest)
         summary["executor_privileges"] = privileges
         summary["stop_advances_subtask"] = stop_advances_subtask
@@ -1061,6 +1101,8 @@ def prepare_official_arm_locked(
             "turn_angle_deg": float(turn_angle_deg),
             "gpu_device_id": int(gpu_device_id),
             "seed": int(ep_seed),
+            "executor_kind": executor_kind,
+            "sensor_calibration": calibration,
         }
         if runner_factory_override is not None:
             return runner_factory_override(**kwargs)
@@ -1275,6 +1317,8 @@ def _run_official_benchmark_locked(
     episodes_manifest: str | Path | None,
     vision_timeout_s: float = 30.0,
     session_scratch_root: str | Path | None = None,
+    executor_kind: str = EXECUTOR_MODE,
+    sensor_calibration=None,
     sim_factory_override: Callable[[str], Callable[[], Any]] | None = None,
     runner_factory_override: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -1329,6 +1373,8 @@ def _run_official_benchmark_locked(
         vision_timeout_s=vision_timeout_s,
         session_scratch_root=session_scratch_root,
         session_id_prefix="",
+        executor_kind=executor_kind,
+        sensor_calibration=sensor_calibration,
         sim_factory_override=sim_factory_override,
         runner_factory_override=runner_factory_override,
     )

@@ -9,6 +9,9 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from embodied_navigation.common.geometry import PinholeCamera, transform_points
+from embodied_navigation.planning.dynamic_clearance import DynamicClearance, braking_distance
+from embodied_navigation.planning.reachability import PlanningTarget, assess_targets
 from .floorplan import render_floorplan
 
 
@@ -26,6 +29,8 @@ class DepthOccupancyGrid:
         obstacle_max_h_m: float = 1.60,
         body_width_m: float = 0.40,
     ) -> None:
+        self.planner_slice = None
+        self._dynamic = None
         self.resolution_m = float(resolution_m)
         self.hfov_deg = float(hfov_deg)
         self.camera_height_m = float(camera_height_m)
@@ -39,6 +44,70 @@ class DepthOccupancyGrid:
         self._visited_trail: list[tuple[float, float, float]] = []
         # 按楼层保存的 0.5 m 粗粒度楼梯入口证据：(floor_key, sx, sy) -> 统计字典
         self._stair_cells: dict[tuple[int, int, int], dict[str, Any]] = {}
+
+    def bind_planner_slice(self, view, floor_z):
+        """按当前支撑层投影只读规划切片供旧渲染与候选接口使用。"""
+        self.planner_slice = view
+        self._dynamic = None if view is None else DynamicClearance.from_slice(view)
+        self._grids.clear()
+        self._support_heights.clear()
+        self._stair_cells.clear()
+        if view is None:
+            return
+        self.resolution_m = view.resolution_m
+        fk = self._floor_key(floor_z)
+        grid = self._grid_for(floor_z)
+        for column in view.columns.values():
+            node = min(column, key=lambda item: abs(item.xyz[2] - floor_z))
+            if abs(node.xyz[2] - floor_z) > view.profile.max_step_up_m:
+                continue
+            cell = self._to_cell(*node.xyz[:2])
+            if node.traversable:
+                grid[cell] = 0
+                self._support_heights[(fk, *cell)] = node.xyz[2]
+            elif node.reason in ("static_obstacle", "dynamic_obstacle"):
+                if node.clearance_m <= 0:
+                    grid[cell] = 1
+
+    def check_planner_step(self, start, end, observed_ns=None, clock_id=None):
+        """沿整段读取已扣足迹的支撑节点；每次跨格必须存在对应的有向边。"""
+        view = self.planner_slice
+        if view.profile.radius_m + 1e-9 < self.body_width_m / 2:
+            return "unknown"
+        a, b = start[:3, 3], end[:3, 3]
+        if self._dynamic.predictions:
+            if observed_ns is None or clock_id != view.clock_id or observed_ns < view.key.as_of_ns:
+                return "unknown"
+            duration = max(0.05, math.dist(a, b) / view.profile.speed_m_s)
+            clearance = self._dynamic.sweep(a, b, observed_ns, observed_ns+round(duration*1e9),
+                                            radius_m=view.profile.radius_m, height_m=view.profile.height_m,
+                                            stop_distance_m=braking_distance(view.profile.speed_m_s, .05, 1.))
+            if clearance.status != "reachable":
+                return "occupied" if clearance.status == "blocked" else "unknown"
+        count = max(1, math.ceil(np.linalg.norm(b - a) / (view.resolution_m * 0.4)))
+        previous = None
+        previous_xyz = None
+        current_z = a[2]
+        for xyz in np.linspace(a, b, count + 1):
+            column = view.columns.get(view.cell_xy(*xyz[:2]), ())
+            if not column:
+                return "unknown"
+            node = min(column, key=lambda item: abs(item.xyz[2] - current_z))
+            if not -view.profile.max_step_down_m <= node.xyz[2] - current_z <= view.profile.max_step_up_m:
+                return "unknown"
+            current_z = node.xyz[2]
+            identity = (*view.cell_xy(*xyz[:2]), node.surface_id)
+            if not node.traversable:
+                return "occupied" if node.clearance_m <= 0 else "unknown"
+            if previous is not None and previous != identity and identity not in view.neighbors(previous):
+                return "occupied"
+            xyz = (xyz[0], xyz[1], node.xyz[2])
+            prior = node if previous is None else view.nodes[previous]
+            reason = view.sweep_reason(previous_xyz or xyz, xyz, prior, node)
+            if reason:
+                return "occupied" if reason == "static_obstacle" else "unknown"
+            previous, previous_xyz = identity, xyz
+        return "free"
 
     def _floor_key(self, z_mem: float) -> int:
         return int(round(float(z_mem) / 1.8))
@@ -67,6 +136,8 @@ class DepthOccupancyGrid:
         """将深度图像反投影到机器人当前楼层的自由/占据 2D 栅格中（支持内参 K 与 6-DoF 光学外参）。"""
         rx, ry, rz = float(robot_xyz_mem[0]), float(robot_xyz_mem[1]), float(robot_xyz_mem[2])
         self._visited_trail.append((rx, ry, rz))
+        if self.planner_slice is not None:
+            return
         grid = self._grid_for(rz)
         # 将机器人足印范围标记为自由空间
         rcx, rcy = self._to_cell(rx, ry)
@@ -98,17 +169,11 @@ class DepthOccupancyGrid:
 
         # 相机坐标系（Z-up 机器人约定）：前向 = +x_cam，左向 = +y_cam，上向 = +z_cam
         eff_cam_h = float(self.camera_height_m if camera_height_m is None else camera_height_m)
+        points = PinholeCamera(fx, fy, cx, cy).backproject(u, v, d)
         if T_body_cam_optical is not None:
-            T_bc = np.asarray(T_body_cam_optical, dtype=np.float64).reshape(4, 4)
-            pts_opt = np.column_stack([(u - cx) * d / fx, (v - cy) * d / fy, d])
-            pts_body = pts_opt @ T_bc[:3, :3].T + T_bc[:3, 3]
-            x_cam = pts_body[:, 0]
-            y_cam = pts_body[:, 1]
-            z_cam = pts_body[:, 2]
+            x_cam, y_cam, z_cam = transform_points(np.asarray(T_body_cam_optical), points).T
         else:
-            x_cam = d
-            y_cam = -(u - cx) * d / fx
-            z_cam = -(v - cy) * d / fy + eff_cam_h
+            x_cam, y_cam, z_cam = points[:, 2], -points[:, 0], eff_cam_h - points[:, 1]
 
         c_y, s_y = math.cos(yaw_rad), math.sin(yaw_rad)
         wx = rx + c_y * x_cam - s_y * y_cam
@@ -472,6 +537,18 @@ class DepthOccupancyGrid:
         else:
             raw_cands = []
         out: list[dict[str, Any]] = []
+        if self.planner_slice is not None:
+            view = self.planner_slice
+            targets = [PlanningTarget(str(i), "Frontier", ((*cand["xy"], cand["z"]),)) for i, (_, cand)
+                       in enumerate(raw_cands)]
+            quotes = assess_targets(view, robot_xyz_mem, targets, view.profile, view.key.as_of_ns)
+            feasible = []
+            for (score, cand), quote in zip(raw_cands, quotes):
+                if quote.status == "reachable":
+                    cand.update(dist_m=round(quote.path_length_m, 3), clearance_m=quote.min_clearance_m,
+                                route_status=quote.status, support_id=quote.support_id)
+                    feasible.append((score, cand))
+            raw_cands = feasible
         for idx, (_score, cand) in enumerate(raw_cands[: max(1, int(max_candidates))], start=1):
             cand["id"] = f"F{idx}"
             out.append(cand)

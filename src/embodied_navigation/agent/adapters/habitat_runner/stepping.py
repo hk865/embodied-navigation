@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -11,6 +11,10 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     empty_radius_flags,
     compute_geodesic_dist,
 )
+from embodied_navigation.agent.tools.observation_views import SURROUND_VIEW_SPECS
+from embodied_navigation.navigation.habitat_discrete import DiscreteFollower
+from embodied_navigation.planning.local_trajectory import ActionProfile, DepthSweep
+from embodied_navigation.planning.reachability import PlanningTarget, plan_to_region
 from embodied_navigation.planning.exploration.habitat import (
     hab_to_mem,
     mem_to_hab,
@@ -551,3 +555,147 @@ class EpisodeStepper:
                 detailed_description=note,
                 source="agent_annotated",
             )
+
+
+class SensorMapSource(Protocol):
+    """与规划视图对齐的只读接口；观测生产端可另外实现逐采集摄入。"""
+
+    def latest(self): ...
+
+
+class SensorEpisodeStepper:
+    """面向工具的无特权步进器，预算只含原语数，不持有宿主、私有轨迹或评分状态。"""
+
+    def __init__(self, daemon, budget, turn_angle_deg, approach_profile, slice_provider=None):
+        self.daemon = daemon
+        self.episode = daemon.episode
+        self.budget = budget
+        radius = self.episode.radius_m
+        profile = ActionProfile(turn_rad=math.radians(turn_angle_deg), radius_m=radius,
+                                goal_radius_m=_FOLLOWER_GOAL_RADIUS_BY_PROFILE[approach_profile])
+        self.follower = DiscreteFollower(profile)
+        self.slice_provider = slice_provider
+        self._frame = None
+        self._sweep = None
+
+    def refresh(self, *, revalidate_map=False):
+        episode = self.episode
+        image_id = (id(episode.observation), episode.sequence)
+        new_frame = image_id != self._frame
+        xyz = episode.odometry.T_episode_body[:3, 3]
+        if self.slice_provider is not None and (new_frame or revalidate_map):
+            submit = getattr(self.slice_provider, "observe_capture", None)
+            if new_frame and submit is not None:
+                submit(episode.sequence, episode.observation,
+                       episode.odometry.T_episode_body.copy(), episode.odometry.calibration)
+            view = self.slice_provider.latest()
+            if view is not self.daemon.occ_grid.planner_slice:
+                self.daemon.occ_grid.bind_planner_slice(view, xyz[2])
+        if not new_frame:
+            return
+        specs = SURROUND_VIEW_SPECS if self.daemon.ingest_views == "surround4" else SURROUND_VIEW_SPECS[:1]
+        views = []
+        for view in specs:
+            depth = episode.observation.get(view.depth_uuid)
+            if depth is not None:
+                camera = episode.odometry.calibration.camera(depth.shape)
+                views.append((depth, camera, episode.optical_pose(view)))
+        self._sweep = DepthSweep(views, xyz, self.episode.radius_m, self.daemon.occ_grid.obstacle_max_h_m)
+        self._frame = image_id
+
+    def sweep(self, start, end, action):
+        self.refresh()
+        live = self._sweep(start, end, action)
+        if live == "occupied" or self.slice_provider is None:
+            return live
+        if self.daemon.occ_grid.planner_slice is None:
+            return "unknown"
+        capture = self.episode.observation
+        return self.daemon.occ_grid.check_planner_step(start, end, capture.observed_ns, capture.clock_id)
+
+    def revalidate(self, start, end, action):
+        self.refresh(revalidate_map=True)
+        self.daemon.ingest_sensor_frame(force_keyframe=False)
+        return self.sweep(start, end, action)
+
+    def _after_step(self):
+        self.budget["primitives_used"] += 1
+        if self.episode.odometry.tracking:
+            self.refresh()
+
+    def guide(self, pose, goal):
+        self.refresh(revalidate_map=True)
+        view = self.daemon.occ_grid.planner_slice
+        if view is None:
+            return None, "unknown_map"
+        begin = tuple(pose[:3, 3])
+        target = PlanningTarget("waypoint", candidates_xyz=(tuple(goal),))
+        route = plan_to_region(view, begin, target, view.profile, view.key.as_of_ns)
+        if route.status != "reachable":
+            return None, route.reason
+        lookahead = max(self.follower.profile.forward_m, self.follower.profile.goal_radius_m + .01)
+        waypoint = next((p for p in route.waypoints_xyz if math.dist(begin, p) >= lookahead), goal)
+        return waypoint, "clear"
+
+    def _run(self, *, count, primitive=None, goal=None):
+        self.daemon.begin_action()
+        available = self.budget["max_prim_budget"] - self.budget["primitives_used"]
+        result = self.follower.follow(self.episode, self.sweep, min(count, available),
+                                      goal=goal, primitive=primitive, after_step=self._after_step,
+                                      revalidate=self.revalidate, guide=self.guide if self.slice_provider else None)
+        self.budget["estimated_traveled_m"] = self.budget.get("estimated_traveled_m", 0.) + result["traveled_m"]
+        if available <= 0:
+            result.update(status="failed", reason="primitive_budget_exhausted", reached_goal=False)
+        result.update(atomic_steps_used=self.budget["primitives_used"],
+                      atomic_steps_budget=self.budget["max_prim_budget"])
+        return result
+
+    def step_goal(self, goal_mem):
+        return self._run(count=24, goal=goal_mem)
+
+    def step_prims(self, act_name, count):
+        result = self._run(count=max(1, int(count)), primitive=act_name)
+        if result["primitives"] < count and result["status"] == "completed":
+            result.update(status="partial_progress", reason="primitive_budget_exhausted", reached_goal=False)
+        result.update(action=act_name, requested_primitives=count,
+                      motion_type="translate_forward" if act_name == "move_forward" else "turn_in_place")
+        return result
+
+    def step_stairs(self, direction, anchor_xy=None):
+        grid = self.daemon.occ_grid
+        start, _, _ = self.daemon.agent_pose()
+        self.refresh(revalidate_map=True)
+        view = grid.planner_slice
+        ref = start[:2] if anchor_xy is None else anchor_xy
+        sign = 1. if direction == "up" else -1.
+        if view is None:
+            portals = [p for p in grid.extract_stair_portals(start) if p["direction"] == direction]
+            portal = min(portals, key=lambda p: math.dist(ref, p["xy"]), default=None)
+            goal = (*portal["xy"], portal["z"]) if portal else None
+        else:
+            landings = sorted((n for n in view.nodes.values() if n.role == "floor" and n.traversable
+                               and sign * (n.xyz[2]-start[2]) >= 1.2),
+                              key=lambda n: math.dist(ref, n.xyz[:2]))
+            target = PlanningTarget("landing", "Stair", tuple(n.xyz for n in landings[:64]))
+            route = plan_to_region(view, start, target, view.profile, view.key.as_of_ns)
+            treads = {n.surface_id for n in view.nodes.values() if n.role == "stair_tread"}
+            goal = route.goal_pose if route.status == "reachable" and treads.intersection(route.support_ids) else None
+        if goal is None:
+            return dict(status="unknown", reason="unobserved_stair", reached_goal=False,
+                        remaining_geodesic_m=None, primitives=0, traveled_m=0.)
+        result = self.step_goal(goal)
+        end, _, _ = self.daemon.agent_pose()
+        dz = end[2] - start[2]
+        directed = dz if direction == "up" else -dz
+        # 深度梯度只提供踏步候选；到达需有规划切片中的独立平台支撑。
+        view = grid.planner_slice
+        landing = view is not None and any(n.role == "floor" and n.traversable and abs(n.xyz[2]-end[2]) <= 0.10
+                                           for n in view.columns.get(view.cell_xy(*end[:2]), ()))
+        reached = bool(result["reached_goal"] and directed >= 1.2 and landing)
+        if result["reached_goal"] and not reached:
+            result.update(status="partial_progress", reason="unverified_landing", outcome="partial_progress",
+                          navigation_outcome="partial_progress")
+        result.update(reached_goal=reached, dz_m=dz, floor_transition_progressed=directed >= 1.2)
+        return result
+
+    record_zone_note = EpisodeStepper.record_zone_note

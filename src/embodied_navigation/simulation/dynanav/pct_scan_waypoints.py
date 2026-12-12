@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json
-from embodied_navigation.navigation.robogauge.route_tracker import clip, wrap
+from embodied_navigation.navigation.continuous_follower import ContinuousFollower
+from embodied_navigation.planning.scan_handoff import MapSliceCursor
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
 
 
@@ -24,7 +24,7 @@ def atomic_json(path, payload):
     atomic_write_json(path, payload, allow_nan=False)
 
 
-class ContinuousScanFollower:
+class ContinuousScanFollower(ContinuousFollower):
     """Follow sampled native SCAN curves without treating samples as goals.
 
     The body command retains the native bounded heading/cross-track feedback
@@ -53,14 +53,18 @@ class ContinuousScanFollower:
         self.since = self.stall = None
         self._raw = None
         self.reference = None
-        self._last_reason = None
+        self.cursor = MapSliceCursor(mailbox)
+        self.snapshot_key = None
+        self.body_support_offset_m = None
         atomic_json(self.mailbox / "planner_request.json", dict(version=1, **self.identity,
             goal_xyz_m=self.goal.tolist()))
 
-    def invalidate_measurement(self):
-        self.since = self.stall = None
 
     def _read_path(self):
+        if self.points is not None and not self.cursor.matches(self.snapshot_key):
+            self.points = self.arc = self.reference = None
+            self.phase = "planning"
+            self.invalidate_measurement()
         try:
             raw = (self.mailbox / "planner_path.json").read_bytes()
             if raw == self._raw:
@@ -75,6 +79,8 @@ class ContinuousScanFollower:
             return
         revision = payload.get("revision")
         if type(revision) is not int or revision <= self.revision:
+            return
+        if not self.cursor.matches(payload.get("snapshot_key")):
             return
         if payload.get("status") == "hold":
             self.revision = revision
@@ -105,6 +111,8 @@ class ContinuousScanFollower:
                 return
         except (KeyError, TypeError, ValueError):
             return
+        self.snapshot_key = payload.get("snapshot_key")
+        self.body_support_offset_m = payload.get("body_support_offset_m")
         self.points = points
         self.arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points[:, :2], axis=0), axis=1))]
         self.revision = revision
@@ -125,95 +133,9 @@ class ContinuousScanFollower:
                 sha256=hashlib.sha256(line).hexdigest()))
         self.events.append(dict(event="native_scan_reference", **self.reference))
 
-    def _project(self, p):
-        delta = np.diff(self.points, axis=0)
-        fraction = np.clip(np.sum((p - self.points[:-1]) * delta, axis=1) /
-            np.sum(delta * delta, axis=1), 0., 1.)
-        projected = self.points[:-1] + fraction[:, None] * delta
-        at = self.arc[:-1] + fraction * np.diff(self.arc)
-        eligible = at >= max(0., self.progress - .05)
-        distances = np.linalg.norm(projected - p, axis=1)
-        distances[~eligible] = np.inf
-        index = int(np.argmin(distances))
-        if not math.isfinite(float(distances[index])):
-            index = len(delta) - 1
-        self.progress = max(self.progress, float(at[index]))
-        target_s = min(float(self.arc[-1]), self.progress + self.lookahead_m)
-        j = min(len(delta) - 1, max(0, int(np.searchsorted(self.arc, target_s, side="right")) - 1))
-        u = (target_s - self.arc[j]) / (self.arc[j + 1] - self.arc[j])
-        target = self.points[j] + u * delta[j]
-        tangent = delta[index, :2] / np.linalg.norm(delta[index, :2])
-        return projected[index], target, tangent
-
     def tick(self, t, p, yaw, speed, omega, ready=True):
-        zero = [0., 0., 0.]
-        if self.failure or self.arrived:
-            return zero
-        if self.motion_end is not None and t >= self.motion_end:
-            self.failure = "route_motion_budget"
-            return zero
-        if not ready or t < 7:
-            return zero
         self._read_path()
-        if self.failure:
-            return zero
-        p = np.asarray(p, dtype=float)
-        final_xy = float(np.linalg.norm(p[:2] - self.goal[:2]))
-        final_z = abs(float(p[2] - self.goal[2]))
-        if final_xy <= self.capture_distance_m and final_z <= .18:
-            self.phase = "brake"
-            self.stall = None
-            if speed < .04:
-                if self.since is None:
-                    self.since = t
-                if t - self.since >= .5:
-                    self.arrived = True
-                    self.phase = "arrived"
-                    self.events.append(dict(event="final_goal_stopped", time=t,
-                        position=p.tolist(), distance=final_xy, z_error=final_z))
-            else:
-                self.since = None
-            return zero
-        self.since = None
-        if self.points is None:
-            self.phase = "planning"
-            return zero
-        projected, target, tangent = self._project(p)
-        local_remaining = float(self.arc[-1] - self.progress)
-        if local_remaining < .03:
-            # SCAN horizon exhaustion is not final-goal arrival and must never
-            # extrapolate a straight segment beyond collision-checked output.
-            self.phase = "planning"
-            self.stall = None
-            return zero
-        self.phase = "cruise"
-        direction = target[:2] - p[:2]
-        if np.linalg.norm(direction) < 1e-8:
-            direction = tangent
-        error = wrap(math.atan2(direction[1], direction[0]) - yaw)
-        normal = np.array([-tangent[1], tangent[0]])
-        cross = float((p[:2] - projected[:2]) @ normal)
-        if abs(cross) > .6:
-            self.failure = "route_cross_track_bound"
-            return zero
-        forward = min(self.speed, max(.04, .5 * final_xy), max(.04, 2 * local_remaining)) if abs(error) < .25 else 0.
-        world = -.5 * cross * normal
-        command = [forward, clip(-math.sin(yaw) * world[0] + math.cos(yaw) * world[1], .05), clip(.8 * error, .15)]
-        if forward > 0:
-            if self.stall is None:
-                self.stall = (t, p.copy())
-            elif t - self.stall[0] >= 8.:
-                progress = float(np.linalg.norm(p - self.stall[1]))
-                if progress < .02:
-                    self.events.append(dict(event="observed_low_progress_stall", time=t,
-                        measured_displacement_m=progress, stop_on_stall=self.stop_on_stall))
-                    if self.stop_on_stall:
-                        self.failure = "route_low_progress_stall"
-                        return zero
-                self.stall = (t, p.copy())
-        else:
-            self.stall = None
-        return command
+        return self.track(t, p, yaw, speed, omega, ready)
 
 
 class PctScanWaypointTracker(NativeWaypointTracker):
@@ -245,6 +167,9 @@ class PctScanWaypointTracker(NativeWaypointTracker):
             if self.tracker.points is None or self.tracker.failure:
                 command = [0., 0., 0.]
         if self.tracker is not None:
+            if not self.tracker.cursor.matches(self.tracker.snapshot_key):
+                command = [0., 0., 0.]
+                reason = "map_slice_revoked"
             evidence = dict(evidence, planner_reference=self.tracker.reference,
                 local_path_progress_m=self.tracker.progress)
             if reason == "native_route":

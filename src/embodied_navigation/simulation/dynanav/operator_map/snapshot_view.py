@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import math
 import time
@@ -47,11 +48,41 @@ from ._common import (
     optional_finite_float,
     rounded,
 )
+from embodied_navigation.planning.reachability import PlanningTarget, assess_targets
+
 from .poses import as_extrinsic, as_transform
 
 
 class OccupancySnapshotView:
     """按层生成占据快照，并重算地面证据和数据新鲜度。"""
+
+    @staticmethod
+    def planner_level_receipt(view, grid, heights, start, departure_ns, pose_source, cloud_source,
+                              floor_only, frontier_limit):
+        """展示已观测自由区，各前沿站位的里程与净空由同一支撑图报价。"""
+        cells = grid.frontier(start[:2])
+        selected = cells if frontier_limit is None else cells[:max(0, int(frontier_limit))]
+        targets = []
+        for ix, iy in selected:
+            xy = (ix, iy)
+            stance = (*grid.center_of(ix, iy), heights[xy]) if xy in heights else None
+            targets.append(PlanningTarget(f"frontier_{ix}_{iy}", "Frontier",
+                                          candidates_xyz=(stance,) if stance else ()))
+        quotes = assess_targets(view, start, targets, view.profile, departure_ns) if targets else ()
+        occupied, free = grid.counts()
+        return {
+            "map_frame": view.frame_id, "clock_id": view.clock_id, "snapshot_key": asdict(view.key),
+            "stamps": {"map_as_of_ns": view.key.as_of_ns, "pose_ns": departure_ns},
+            "sources": {"pose_source": pose_source, "cloud_source": cloud_source},
+            "free_space_policy": "floor_endpoints" if floor_only else "measured_voxels_and_support",
+            "resolution_m": grid.resolution_m, "grid_origin_xy": grid.origin_xy,
+            "occupied_cells": occupied, "free_cells": free, "observed_support_cells": len(heights),
+            "ground_truth_used": False,
+            "frontier": {"cells": [grid.center_of(*cell) for cell in selected],
+                         "cell_indices": selected, "count": len(cells), "returned_cells": len(selected),
+                         "actionable": any(q.status == "reachable" for q in quotes),
+                         "assessments": [asdict(q) for q in quotes]},
+        }
 
     # 地面证据判定。
 

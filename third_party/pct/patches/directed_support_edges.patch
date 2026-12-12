@@ -1,0 +1,166 @@
+--- a/third_party/pct/native/a_star/a_star_search.h
++++ b/third_party/pct/native/a_star/a_star_search.h
+@@ -59,6 +59,10 @@
+               const double step_cost_weight, const Eigen::MatrixXd &cost_map,
+               const Eigen::MatrixXd &height_map, const Eigen::MatrixXd &ele_map);
+
++    void SetDirectedEdges(std::vector<std::vector<int>> edges) {
++        directed_edges_ = std::move(edges);
++    }
++
+     void Reset();
+
+     void Debug() { debug_ = true; }
+@@ -75,6 +79,8 @@
+
+   private:
+     double CalculateStepCost(const Node *node1, const Node *node2) const;
++
++    bool SearchDirected(const Eigen::Vector3i& start, const Eigen::Vector3i& goal);
+
+     int DecideLayer(const Node *cur_node) const;
+
+@@ -107,6 +113,7 @@
+     int xy_size_ = 0;
+     double resolution_ = 0;
+     MultiLayerGridMap grid_map_;
++    std::vector<std::vector<int>> directed_edges_;
+     double cost_threshold_ = 35;
+     double step_cost_weight_ = 1.0;
+
+--- a/third_party/pct/native/a_star/a_star_search.cc
++++ b/third_party/pct/native/a_star/a_star_search.cc
+@@ -29,6 +29,7 @@
+   cost_threshold_ = cost_threshold;
+   step_cost_weight_  = step_cost_weight;
+
++  resolution_ = resolution;
+   max_x_ = cost_map.cols();
+   max_y_ = cost_map.rows() / num_layers;
+   max_layers_ = num_layers;
+@@ -43,8 +44,7 @@
+       grid_map_[i][j].resize(max_x_);
+       for (size_t k = 0; k < max_x_; ++k) {
+         double height = height_map(j + row_offset, k);
+-        double z = static_cast<int>(height / resolution);
+-        grid_map_[i][j][k] = Node(Eigen::Vector3i(z, j, k), nullptr);
++        grid_map_[i][j][k] = Node(Eigen::Vector3i(i, j, k), nullptr);
+         grid_map_[i][j][k].cost = cost_map(j + row_offset, k);
+         grid_map_[i][j][k].height = height;
+         grid_map_[i][j][k].ele = ele_map(j + row_offset, k);
+@@ -79,7 +79,7 @@
+ }
+
+ int Astar::GetHash(const Eigen::Vector3i& idx) const {
+-  return idx[0] * 10000000 + idx[1] * max_x_ + idx[2];
++  return idx[0] * xy_size_ + idx[1] * max_x_ + idx[2];
+ }
+
+
+@@ -107,6 +107,7 @@
+
+
+ bool Astar::Search(const Eigen::Vector3i& start, const Eigen::Vector3i& goal) {
++  if (!directed_edges_.empty()) return SearchDirected(start, goal);
+   auto t0 = std::chrono::high_resolution_clock::now();
+
+   if (!search_result_.empty()) {
+@@ -411,3 +412,47 @@
+   }
+   return ele_layer;
+ }
++
++bool Astar::SearchDirected(const Eigen::Vector3i& start, const Eigen::Vector3i& goal) {
++  Reset();
++  search_result_.clear();
++  if (!IsValidNodeCoord(start[0], start[2], start[1]) ||
++      !IsValidNodeCoord(goal[0], goal[2], goal[1])) return false;
++  auto *first = &grid_map_[start[0]][start[2]][start[1]];
++  auto *last = &grid_map_[goal[0]][goal[2]][goal[1]];
++  if (first->cost > cost_threshold_ || last->cost > cost_threshold_) return false;
++  using Entry = std::pair<double, int>;
++  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
++  auto node_at = [&](int slot) {
++    return &grid_map_[slot / xy_size_][slot % xy_size_ / max_x_][slot % max_x_];
++  };
++  auto distance = [&](Node *a, Node *b) {
++    const double dz = (a->height - b->height) / resolution_;
++    return std::hypot((a->idx.tail<2>() - b->idx.tail<2>()).norm(), dz);
++  };
++  first->g = 0;
++  first->f = distance(first, last);
++  open.emplace(first->f, GetHash(first->idx));
++  while (!open.empty()) {
++    const auto entry = open.top();
++    open.pop();
++    Node *cur = node_at(entry.second);
++    if (entry.first != cur->f) continue;
++    if (cur == last) {
++      for (; cur->parent; cur = cur->parent) search_result_.emplace_back(cur);
++      std::reverse(search_result_.begin(), search_result_.end());
++      return true;
++    }
++    auto relax = [&](Node *next) {
++      if (next->cost < 0 || next->cost > cost_threshold_) return;
++      double g = cur->g + distance(cur, next) + step_cost_weight_ * next->cost;
++      if (g >= next->g) return;
++      next->parent = cur;
++      next->g = g;
++      next->f = g + distance(next, last);
++      open.emplace(next->f, GetHash(next->idx));
++    };
++    for (int slot : directed_edges_[entry.second]) relax(node_at(slot));
++  }
++  return false;
++}
+--- a/third_party/pct/pct_cli.cpp
++++ b/third_party/pct/pct_cli.cpp
+@@ -1,11 +1,14 @@
+ #include "a_star/a_star_search.h"
+ #include <fstream>
+ #include <iomanip>
++#include <cstring>
++#include <cstdint>
++#include <limits>
+ // Binary map fixture argv[1]: int32 dims[3] = {L, H, W}, double resolution,
+ // then three L*H x W double planes (cost, height, gateway) in that order.
+ // argv[2] is a text start/goal file (layer row col x2), argv[3] receives JSON.
+ int main(int argc, char **argv) {
+-    if (argc != 4)
++    if (argc != 4 && (argc != 5 || std::string(argv[4]) != "directed_support"))
+         return 2;
+     std::ifstream f(argv[1], std::ios::binary);
+     int32_t dims[3];
+@@ -13,6 +16,8 @@
+     int L = dims[0], H = dims[1], W = dims[2];
+     double res;
+     f.read((char *)&res, sizeof(res));
++    if (!f || L <= 0 || H <= 0 || W <= 0 || !(res > 0) ||
++        L > std::numeric_limits<int>::max() / H / W) return 3;
+     Eigen::MatrixXd cost(L * H, W), height(L * H, W), gateway(L * H, W);
+     for (auto m : {&cost, &height, &gateway})
+         for (int i = 0; i < L * H; i++)
+@@ -28,6 +33,23 @@
+     in >> start[0] >> start[1] >> start[2] >> goal[0] >> goal[1] >> goal[2];
+     Astar astar;
+     astar.Init(20, L, res, 1, cost, height, gateway);
++    if (argc == 5 && f.peek() == std::ifstream::traits_type::eof()) return 3;
++    if (f.peek() != std::ifstream::traits_type::eof()) {
++        char magic[4];
++        uint32_t count, source, dest;
++        if (!f.read(magic, 4) || std::memcmp(magic, "EDGE", 4) ||
++            !f.read(reinterpret_cast<char*>(&count), sizeof(count))) return 3;
++        const uint32_t nodes = L * H * W;
++        std::vector<std::vector<int>> edges(nodes);
++        for (uint32_t i = 0; i < count; ++i) {
++            if (!f.read(reinterpret_cast<char*>(&source), sizeof(source)) ||
++                !f.read(reinterpret_cast<char*>(&dest), sizeof(dest)) ||
++                source >= nodes || dest >= nodes) return 3;
++            edges[source].push_back(dest);
++        }
++        if (f.peek() != std::ifstream::traits_type::eof()) return 3;
++        astar.SetDirectedEdges(std::move(edges));
++    }
+     bool found = astar.Search(start, goal);
+     auto path = astar.GetResultMatrix();
+     std::ofstream out(argv[3]);

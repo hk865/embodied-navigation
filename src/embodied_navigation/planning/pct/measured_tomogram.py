@@ -19,6 +19,8 @@ import time
 
 import numpy as np
 
+from embodied_navigation.planning.scan_source import stage_pct_source
+
 DEFAULT_MAX_GRID_CELLS = 2_000_000
 
 
@@ -47,15 +49,18 @@ def native_pct_binary():
         with (build / '.build.lock').open('w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not binary.is_file():
-                for command in (["cmake", "-S", str(source), "-B", str(build),
+                attempt = Path(tempfile.mkdtemp(dir=build))
+                staged = stage_pct_source(source, attempt / "stage")
+                for command in (["cmake", "-S", str(staged), "-B", str(attempt / "build"),
                                  "-DCMAKE_BUILD_TYPE=Release"],
-                                ["cmake", "--build", str(build), "--parallel", "2"]):
+                                ["cmake", "--build", str(attempt / "build"), "--parallel", "2"]):
                     try:
                         done = subprocess.run(command, capture_output=True, text=True, timeout=120)
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         raise MeasuredPctError('native PCT build unavailable: ' + str(exc)) from exc
                     if done.returncode:
                         raise MeasuredPctError('native PCT build failed: ' + done.stdout[-2000:] + done.stderr[-2000:])
+                (attempt / "build/pct_astar").replace(binary)
     return binary
 
 
@@ -82,6 +87,7 @@ class MeasuredPctPlanner:
                  source_metadata=None, endpoint_height_tolerance_m=0.22,
                  support_cluster_m=0.06, clearance_m=0.95,
                  max_grid_cells=DEFAULT_MAX_GRID_CELLS, timeout_s=10.0, start_blind_radius_m=0.0):
+        self.directed_edges = None
         self.points = _xyz(points_world, 'points_world')
         self.trajectory = _xyz([] if trajectory_body_xyz is None else trajectory_body_xyz,
                                'trajectory_body_xyz')
@@ -148,12 +154,6 @@ class MeasuredPctPlanner:
         if not retained:
             return
         self.z_origin = min(z for zs in retained.values() for z in zs)
-        # Native node identity uses int(z/res), so deduplicate that identity.
-        for cell, zs in retained.items():
-            unique = {}
-            for z in zs:
-                unique.setdefault(int((z-self.z_origin)/self.resolution), z)
-            retained[cell] = list(unique.values())
         layers = max(map(len, retained.values()))
         if layers * width * height > max_grid_cells:
             raise MeasuredPctError('measured multilayer map exceeds configured allocation budget')
@@ -163,11 +163,50 @@ class MeasuredPctPlanner:
             for layer, z in enumerate(zs):
                 self.cost[layer, row, col] = 0.0
                 self.height[layer, row, col] = z - self.z_origin
-        if np.max(self.height) / self.resolution >= 210:
-            raise MeasuredPctError('native PCT integer height hash range exceeded')
         self.provenance.update(grid_shape=list(self.cost.shape), origin_xy=self.origin.tolist(),
                                native_height_origin_m=self.z_origin,
                                measured_support_cells=int(np.sum(self.cost == 0)))
+
+    @classmethod
+    def from_slice(cls, snapshot, *, body_support_offset_m=0.32, native_binary=None,
+                   max_grid_cells=DEFAULT_MAX_GRID_CELLS, **kwargs):
+        """按列转码实测支撑身份；保存上游已经核验的有向边。"""
+        from dataclasses import asdict
+
+        planner = cls([], body_support_offset_m=body_support_offset_m,
+                      resolution_m=snapshot.resolution_m, native_binary=native_binary, **kwargs)
+        planner.directed_edges = []
+        planner.view = snapshot
+        planner.slot_nodes = {}
+        planner.tolerance = min(planner.tolerance, max(.03, snapshot.resolution_m * .5))
+        planner.provenance.update(map_source='planner_map_view', snapshot_key=asdict(snapshot.key),
+                                  footprint_model='profile_checked_directed_support_graph')
+        if not snapshot.columns:
+            return planner
+        low = np.min(list(snapshot.columns), axis=0)
+        high = np.max(list(snapshot.columns), axis=0)
+        width, height = map(int, high - low + 1)
+        layers = max(map(len, snapshot.columns.values()))
+        if layers * width * height > max_grid_cells:
+            raise MeasuredPctError('measured multilayer map exceeds configured allocation budget')
+        planner.origin = np.asarray(snapshot.grid_origin_W[:2]) + low * planner.resolution
+        planner.z_origin = 0.0
+        planner.cost = np.full((layers, height, width), 1e6)
+        planner.height = np.zeros_like(planner.cost)
+        index = {}
+        for (x, y), column in snapshot.columns.items():
+            row, col = int(y - low[1]), int(x - low[0])
+            for layer, node in enumerate(column):
+                if node.traversable:
+                    slot = layer, row, col
+                    index[(x, y, node.surface_id)] = int(np.ravel_multi_index(slot, planner.cost.shape))
+                    planner.slot_nodes[slot] = node
+                    planner.cost[slot] = 0.0
+                    planner.height[slot] = node.xyz[2]
+        planner.directed_edges = [(source, index[neighbor]) for key, source in index.items()
+                                  for neighbor in snapshot.neighbors(key) if neighbor in index]
+        planner.provenance.update(grid_shape=list(planner.cost.shape), measured_support_cells=len(index))
+        return planner
 
     def _start_surface_model(self, start):
         """Optional local inference, separate from untouched raw measured grid.
@@ -363,25 +402,34 @@ class MeasuredPctPlanner:
             return result
         cost, heights = self.cost, self.height
         first = self._node(start, cost, heights)
-        if first is not None and not self._has_traversable_neighbor(first[0], first[2], first[1]):
+        if self.directed_edges is None and first is not None and not self._has_traversable_neighbor(first[0], first[2], first[1]):
             first = None
         footprint_snap = dict(applied=False, max_radius_m=0.30)
-        if first is None:
+        if self.directed_edges is None and first is None:
             first, footprint_snap = self._footprint_start_node(start)
         result['provenance']['start_footprint_snap'] = footprint_snap
         if cancel_event is not None and cancel_event.is_set():
             result['reason'] = 'cancelled'
             return result
-        if first is None and self.blind_radius > 0:
+        use_start_model = self.directed_edges is None and self.blind_radius > 0
+        if first is None and use_start_model:
             cost, heights, model = self._start_surface_model(start)
             result['provenance']['start_surface_model'] = model
             first = self._node(start, cost, heights)
         else:
-            result['provenance']['start_surface_model'] = dict(enabled=self.blind_radius > 0, applied=False)
+            result['provenance']['start_surface_model'] = dict(enabled=use_start_model, applied=False)
         last = self._node(goal, cost, heights)
         if first is None or last is None:
             result['reason'] = 'start_support_unobserved' if first is None else 'goal_support_unobserved'
             return result
+        if self.directed_edges is not None:
+            for point, (layer, col, row) in ((start, first), (goal, last)):
+                node = self.slot_nodes[(layer, row, col)]
+                at_support = (point[0], point[1], point[2] - self.offset)
+                reason = self.view.sweep_reason(at_support, node.xyz, node, node)
+                if reason:
+                    result['reason'] = reason
+                    return result
         binary = self.binary or native_pct_binary()
         with tempfile.TemporaryDirectory(prefix='measured-pct-') as directory:
             work = Path(directory)
@@ -389,10 +437,17 @@ class MeasuredPctPlanner:
                 stream.write(struct.pack('<iiid', *cost.shape, self.resolution))
                 for values in (cost, heights, np.zeros_like(cost)):
                     stream.write(np.asarray(values, dtype='<f8').tobytes(order='C'))
+                if self.directed_edges is not None:
+                    stream.write(b'EDGE')
+                    stream.write(struct.pack('<I', len(self.directed_edges)))
+                    stream.write(np.asarray(self.directed_edges, dtype='<u4').tobytes())
             (work/'query.txt').write_text(' '.join(map(str, first+last)))
             try:
+                command = [str(binary), str(work/'map.bin'), str(work/'query.txt'), str(work/'path.json')]
+                if self.directed_edges is not None:
+                    command.append('directed_support')
                 proc = subprocess.Popen(
-                    [str(binary), str(work/'map.bin'), str(work/'query.txt'), str(work/'path.json')],
+                    command,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -440,8 +495,12 @@ class MeasuredPctPlanner:
             route.append([self.origin[0]+(col+.5)*self.resolution,
                           self.origin[1]+(row+.5)*self.resolution,
                           heights[layer,row,col]+self.z_origin+self.offset])
-        # Preserve user endpoints in the estimator child-origin convention.
-        if len(route) == 1:
+        # 派生图保留端点到格心的已核验短段，避免裁去格心后斜切孔边。
+        if self.directed_edges is not None:
+            route = [start.tolist(), *route, goal.tolist()]
+            route = [a for i, a in enumerate(route)
+                     if i == 0 or not np.allclose(a, route[i-1], atol=1e-9, rtol=0)]
+        elif len(route) == 1:
             route = [start.tolist(), goal.tolist()]
         else:
             route[0], route[-1] = start.tolist(), goal.tolist()

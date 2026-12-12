@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -22,6 +22,7 @@ from embodied_navigation.agent.tools.observation_views import (
     record_requires_strict_ingest_parity,
     validate_ingest_parity_record,
 )
+from embodied_navigation.localization_mapping.rgbd_odometry import DepthCalibration
 from embodied_navigation.planning.exploration.habitat import (
     compute_spl,
     is_geodesic_target_reached,
@@ -232,6 +233,60 @@ def _source_episode_key(row: Mapping[str, Any]) -> tuple[str, str, str] | None:
     )
 
 
+def executor_identity(executor_kind: str) -> dict[str, Any]:
+    """冻结运动与定位来源；当前开发抽样缺少官方全协议验收。"""
+    pose_sources = {
+        "privileged_navmesh_follower": "simulator_truth",
+        "sensor_rgbd_discrete": "episode_local_rgbd_odometry",
+    }
+    if executor_kind not in pose_sources:
+        raise ValueError(f"unknown executor_kind: {executor_kind}")
+    return {
+        "executor_kind": executor_kind,
+        "executor_mode": executor_kind,
+        "pose_source": pose_sources[executor_kind],
+        "comparable_to_unprivileged_leaderboard": False,
+    }
+
+
+def legacy_arm_identity(record):
+    """旧记录按当时唯一的特权执行器和标准前置相机补齐，用于续跑核对。"""
+    normalized = dict(record)
+    mode = normalized.get("executor_kind", normalized.get("executor_mode", "privileged_navmesh_follower"))
+    for field, value in executor_identity(mode).items():
+        normalized.setdefault(field, value)
+    normalized.setdefault("sensor_calibration", json.loads(json.dumps(asdict(DepthCalibration()))))
+    return normalized
+
+
+def run_config_fingerprint(config: Mapping[str, Any]) -> str:
+    """按原始 JSON 类型和排序后的键计算实验配置摘要。"""
+    fields = {key: value for key, value in config.items() if key != "fingerprint_sha256"}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def record_executor(record: Mapping[str, Any]) -> str:
+    """按收据与冻结配置核对执行器身份；历史缺省记录来自特权跟随器。"""
+    config = record.get("run_config") or {}
+    kinds = {value for row in (record, config) for field in ("executor_kind", "executor_mode")
+             if (value := row.get(field))}
+    if len(kinds) > 1:
+        raise ValueError("conflicting executor identities")
+    kind = next(iter(kinds), "privileged_navmesh_follower")
+    source = executor_identity(kind)["pose_source"]
+    if any(row["pose_source"] != source for row in (record, config) if row.get("pose_source")):
+        raise ValueError("conflicting pose source in executor receipt")
+    return kind
+
+
+def arm_executor(records: Sequence[Mapping[str, Any]]) -> str:
+    """单臂成绩只接受相同权限的记录。"""
+    kinds = {record_executor(record) for record in records}
+    if len(kinds) > 1:
+        raise ValueError("mixed executor kinds in one arm")
+    return next(iter(kinds), "privileged_navmesh_follower")
+
+
 def build_academic_protocol(
     parity_rows: Sequence[Mapping[str, Any]],
     *,
@@ -285,8 +340,7 @@ def build_academic_protocol(
     else:
         coupling = "mixed"
     return {
-        "executor_mode": str(executor_mode),
-        "comparable_to_unprivileged_leaderboard": False,
+        **executor_identity(executor_mode),
         "sample_scope": {
             "num_episodes": len(episodes),
             "num_runs": len(runs),
@@ -968,7 +1022,6 @@ def replay_run_directory(
     report_profile_sources: list[Mapping[str, Any]] = []
     episode_runs: list[dict[str, Any]] = []
     observed_benchmarks: set[str] = set()
-    observed_executor_modes: set[str] = set()
     if manifest_path.is_file():
         try:
             manifest_info = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1021,15 +1074,13 @@ def replay_run_directory(
             arm_sig = manifest_info.get("arm_signature") if isinstance(manifest_info, Mapping) else None
             if isinstance(run_cfg, Mapping) and "fingerprint_sha256" in run_cfg:
                 recorded_fp = str(run_cfg.get("fingerprint_sha256") or "")
-                cfg_no_fp = {k: v for k, v in run_cfg.items() if k != "fingerprint_sha256"}
-                recomputed_fp = hashlib.sha256(
-                    json.dumps(cfg_no_fp, sort_keys=True, separators=(",", ":")).encode()
-                ).hexdigest()
+                recomputed_fp = run_config_fingerprint(run_cfg)
                 if recorded_fp != recomputed_fp:
                     raise ValueError(f"run_config fingerprint_sha256 mismatch: {recorded_fp} != {recomputed_fp}")
             if isinstance(arm_sig, Mapping) and isinstance(run_cfg, Mapping):
+                normalized_cfg = legacy_arm_identity(run_cfg)
                 if any(
-                    v is not None and json.dumps(run_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
+                    v is not None and json.dumps(normalized_cfg.get(k), sort_keys=True) != json.dumps(v, sort_keys=True)
                     for k, v in arm_sig.items()
                 ):
                     report_arm_mismatch_by_path.add(relative)
@@ -1082,8 +1133,6 @@ def replay_run_directory(
         })
         if rep.get("benchmark"):
             observed_benchmarks.add(str(rep["benchmark"]))
-        if rep.get("executor_mode"):
-            observed_executor_modes.add(str(rep["executor_mode"]))
 
         seen_scene_codes.add(scene_code)
         for rec in scene_recs:
@@ -1169,10 +1218,11 @@ def replay_run_directory(
     profile_name, profile_distance = _resolve_replay_profile(
         manifest_info, summary_info, report_profile_sources, observed_benchmarks,
     )
-    executor_mode = (
-        summary_info.get("executor_mode")
-        or (next(iter(observed_executor_modes)) if len(observed_executor_modes) == 1 else "privileged_navmesh_follower")
-    )
+    identity_rows = list(episode_runs)
+    for row in (summary_info, manifest_info.get("arm_signature") or {}):
+        if row.get("executor_kind") or row.get("executor_mode"):
+            identity_rows.append(row)
+    executor_mode = arm_executor(identity_rows)
     coverage_doc = manifest_info.get("coverage_verification") or summary_info.get("coverage_verification")
     coverage_verified = (
         manifest_info.get("official_split_coverage_verified") is True

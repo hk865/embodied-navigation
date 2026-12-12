@@ -25,6 +25,8 @@ if str(ROOT / "src") not in sys.path:
 from embodied_navigation.localization_mapping.fast_livo2_source import (
     FAST_LIVO2_BUILD_PATCHES,
 )
+from embodied_navigation.planning.scan_source import stage_pct_source, stage_scan_source
+
 EXPECTED = {
     "dynanav_sensor_msgs",
     "fast_livo2_core",
@@ -98,7 +100,7 @@ def main():
         raise ValueError("Missing CMake source references: " + repr(missing))
     # 4) Parse CMake files as function bodies (no build) and dry-run the VIO patch.
     with tempfile.TemporaryDirectory(
-        prefix=".verification_tmp_", dir=ROOT / "docs/dependencies"
+        prefix="planner-source-verification-"
     ) as temporary:
         work = Path(temporary)
         # A function body is parsed, not executed. No find_package or builds here.
@@ -158,12 +160,15 @@ def main():
         )
         if report["symlinks"]:
             raise ValueError("Symlinks found in vendored sources")
+        staged_pct = stage_pct_source(ROOT / "third_party/pct", work / "pct_stage")
+        stage_scan_source(ROOT / "third_party/scan", work / "scan_stage")
+        report["planner_patch_staging"] = "passed"
         if args.compile_pct:
             command(
                 [
                     "cmake",
                     "-S",
-                    ROOT / "third_party/pct",
+                    staged_pct,
                     "-B",
                     work / "pct",
                     "-DCMAKE_BUILD_TYPE=Release",

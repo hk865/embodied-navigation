@@ -1,0 +1,348 @@
+--- a/third_party/scan/plan_env/include/plan_env/grid_map.h
++++ b/third_party/scan/plan_env/include/plan_env/grid_map.h
+@@ -30,6 +30,7 @@
+ #include <message_filters/time_synchronizer.h>
+
+ #include <plan_env/raycast.h>
++#include <plan_env/planner_voxel_block.h>
+ #include <plan_env/voxel_trace.h>
+ #include <std_msgs/msg/string.hpp>
+ #include <array>
+@@ -195,6 +196,7 @@
+                                double target_yaw) noexcept;
+
+     void initMap(rclcpp::Node *node);
++    const std::string &consumedMapToken() const { return planner_block_.token; }
+
+     void publishMap();
+     void publishMapInflate(bool all_info = false);
+@@ -228,6 +230,8 @@
+     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr rotation_query_sub_;
+     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr rotation_result_pub_;
+
++    PlannerVoxelBlock planner_block_;
++    bool planner_slice_required_ = false;
+     MappingParameters mp_;
+     MappingData md_;
+     std::shared_ptr<VoxelTrace> voxel_trace_;
+@@ -352,6 +356,7 @@
+ }
+
+ inline bool GridMap::isUnknown(const Eigen::Vector3i &id) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return getOccupancy(id) < 0;
+     Eigen::Vector3i id1 = id;
+     boundIndex(id1);
+     return md_.occupancy_buffer_[toAddress(id1)] < mp_.clamp_min_log_ - 1e-3;
+@@ -364,6 +369,7 @@
+ }
+
+ inline bool GridMap::isKnownFree(const Eigen::Vector3i &id) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return getOccupancy(id) == 0;
+     Eigen::Vector3i id1 = id;
+     boundIndex(id1);
+     int adr = toAddress(id1);
+@@ -375,6 +381,7 @@
+ }
+
+ inline bool GridMap::isKnownOccupied(const Eigen::Vector3i &id) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return getOccupancy(id) > 0;
+     Eigen::Vector3i id1 = id;
+     boundIndex(id1);
+     int adr = toAddress(id1);
+@@ -408,6 +415,7 @@
+ }
+
+ inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return planner_block_.query(pos, false);
+     if (!isInMap(pos))
+         return -1;
+
+@@ -446,6 +454,7 @@
+
+ inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos,
+                                                   const std::vector<char> &buffer) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return planner_block_.query(pos, true);
+     if (!isInMap(pos))
+         return -1;
+
+@@ -456,6 +465,11 @@
+ }
+
+ inline int GridMap::getOccupancy(Eigen::Vector3i id) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) {
++        Eigen::Vector3d pos;
++        indexToPos(id, pos);
++        return planner_block_.query(pos, false);
++    }
+     if (!isInMap(id))
+         return -1;
+
+--- a/third_party/scan/plan_env/src/grid_map.cpp
++++ b/third_party/scan/plan_env/src/grid_map.cpp
+@@ -40,6 +40,10 @@
+
+ void GridMap::initMap(rclcpp::Node *node) {
+     node_ = node;
++    std::string block_path;
++    load_parameter(node_, "grid_map.planner_voxel_block", block_path, std::string());
++    load_parameter(node_, "grid_map.planner_slice_required", planner_slice_required_, false);
++    if (!block_path.empty()) planner_block_.load(block_path);
+     std::string trace_path;
+     int trace_events, trace_bytes;
+     double trace_period;
+@@ -887,6 +891,7 @@
+ }
+
+ void GridMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &img) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return;
+     if (mp_.sensor_type_ != "lidar")
+         return;
+
+@@ -1344,6 +1349,34 @@
+             throw std::invalid_argument("scope_mismatch");
+         // Keep the accepted snapshot fixed until its actual inputs are consumed.
+         if (rotation_pending_request_ && rotation_pending_request_ != message) return;
++        if (planner_slice_required_ && planner_block_.token.empty()) throw std::invalid_argument("planner_slice_unavailable");
++        if (!planner_block_.token.empty()) {
++            const auto &body = input_body_pose_;
++            const int64_t stamp = rclcpp::Time(body.header.stamp).nanoseconds();
++            if (!input_has_body_ || stamp < request.at("body_stamp_ns").get<int64_t>()) {
++                rotation_pending_request_ = message;
++                return;
++            }
++            rotation_pending_request_.reset();
++            if (body.header.frame_id != request.at("frame_id").get<std::string>() ||
++                body.child_frame_id != request.at("child_frame_id").get<std::string>() ||
++                body.header.frame_id != mp_.frame_id_ ||
++                request.at("map_token").get<std::string>() != planner_block_.token)
++                throw std::invalid_argument("consumed_slice_mismatch");
++            const auto &p = body.pose.pose.position;
++            const auto &q = body.pose.pose.orientation;
++            const double yaw = std::atan2(2.0*(q.w*q.z+q.x*q.y),1.0-2.0*(q.y*q.y+q.z*q.z));
++            const auto swept = queryRotationSpace({p.x,p.y,p.z}, yaw, target);
++            response.update({{"status",swept.occupancy == 0 ? "clear" : "blocked"},
++                {"reason",swept.occupancy < 0 ? "unknown" : (swept.occupancy ? "occupied" : "clear")},
++                {"body_stamp_ns",stamp},{"occupancy",swept.occupancy},{"consumed_map_token",planner_block_.token},
++                {"source",{{"body_stamp_ns",stamp},{"body_frame_id",body.header.frame_id},
++                           {"body_child_frame_id",body.child_frame_id}}}});
++            std_msgs::msg::String reply;
++            reply.data = response.dump();
++            rotation_result_pub_->publish(reply);
++            return;
++        }
+         const auto &body = input_body_pose_;
+         const int64_t body_stamp = rclcpp::Time(body.header.stamp).nanoseconds();
+         const int64_t cloud_stamp = rclcpp::Time(input_fusion_cloud_header_.stamp).nanoseconds();
+--- a/third_party/scan/plan_manage/src/scan_replan_fsm.cpp
++++ b/third_party/scan/plan_manage/src/scan_replan_fsm.cpp
+@@ -725,6 +725,7 @@
+     std::ostringstream out;
+     out << "{\"schema\":\"r85_scan_child_odometry_consumed/v1\",\"run_id\":\"" << reference_run_id_
+         << "\",\"planner_epoch\":" << reference_epoch_
++        << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
+         << ",\"localization_generation\":" << localization_generation_
+         << ",\"planner_pid\":" << child_odometry_ack_identity_.pid
+         << ",\"planner_ppid\":" << child_odometry_ack_identity_.ppid
+@@ -1383,7 +1384,8 @@
+     std::ostringstream s;
+     s << "{\"run_id\":" << r74_observation::quoted(reference_run_id_)
+       << ",\"reference_epoch\":" << reference_epoch_
+-      << ",\"localization_generation\":" << localization_generation_
++      << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
++        << ",\"localization_generation\":" << localization_generation_
+       << ",\"planner_process_id\":" << getpid()
+       << ",\"planner_start_ticks\":" << child_odometry_ack_identity_.start_ticks
+       << ",\"committed_reference_revision\":" << reference_revision_ << ",\"reference_stamp\":["
+@@ -1517,6 +1519,8 @@
+         << r74_observation::quoted(event) << ",\"reason\":" << r74_observation::quoted(reason)
+         << ",\"run_id\":" << r74_observation::quoted(reference_run_id_)
+         << ",\"reference_epoch\":" << reference_epoch_
++        << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
++        << ",\"localization_generation\":" << localization_generation_
+         << ",\"planner_process_id\":" << getpid()
+         << ",\"frame_id\":" << r74_observation::quoted(self_inflation_frame_id_)
+         << ",\"input_frame_id\":" << r74_observation::quoted(input_frame)
+@@ -1545,6 +1549,7 @@
+     std::ostringstream out;
+     out << std::setprecision(17) << "{\"schema\":\"scan_route_definition/v1\",\"run_id\":"
+         << r74_observation::quoted(reference_run_id_) << ",\"reference_epoch\":" << reference_epoch_
++        << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
+         << ",\"localization_generation\":" << localization_generation_
+         << ",\"planner_process_id\":" << getpid()
+         << ",\"reference_revision_scope\":\"planner_process_lifetime_requires_outer_epoch\","
+@@ -1571,6 +1576,7 @@
+         << "{\"schema\":3,\"event\":\"attempt_result\",\"publication_role\":\"candidate_only\","
+         << "\"actual_active\":false,\"outer_admission_ack_received\":false,"
+         << "\"run_id\":\"" << reference_run_id_ << "\",\"reference_epoch\":" << reference_epoch_
++        << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
+         << ",\"localization_generation\":" << localization_generation_
+         << ",\"planner_process_id\":" << getpid() << ','
+         << "\"reference_revision_scope\":\"planner_process_lifetime_requires_outer_epoch\","
+@@ -1629,6 +1635,7 @@
+     };
+     out << "{\"schema\":3,\"run_id\":\"" << reference_run_id_
+         << "\",\"reference_epoch\":" << reference_epoch_
++        << ",\"consumed_map_token\":\"" << planner_manager_->grid_map_->consumedMapToken() << "\""
+         << ",\"localization_generation\":" << localization_generation_
+         << ",\"planner_process_id\":" << getpid()
+         << ",\"reference_revision_scope\":\"planner_process_lifetime_requires_outer_epoch\","
+--- /dev/null
++++ b/third_party/scan/plan_env/include/plan_env/planner_voxel_block.h
+@@ -0,0 +1,66 @@
++#pragma once
++#include <Eigen/Core>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++// 每个请求独占一个不可变局部块，缺失和块外都返回未知。
++class PlannerVoxelBlock {
++  public:
++    std::string token;
++
++    const Eigen::Vector3d &origin() const { return origin_; }
++    double resolution() const { return resolution_; }
++    Eigen::Vector3d extent() const {
++        return resolution_ * Eigen::Vector3d(size_[0], size_[1], size_[2]);
++    }
++
++    void load(const std::string &path) {
++        std::ifstream in(path, std::ios::binary);
++        std::array<char, 4> magic;
++        std::array<char, 64> identity;
++        in.read(magic.data(), magic.size());
++        in.read(identity.data(), identity.size());
++        in.read(reinterpret_cast<char*>(origin_.data()), 3 * sizeof(double));
++        in.read(reinterpret_cast<char*>(&resolution_), sizeof(double));
++        in.read(reinterpret_cast<char*>(size_.data()), 3 * sizeof(uint32_t));
++        if (!in || std::string(magic.data(), 4) != "PLVX" ||
++            !std::all_of(identity.begin(), identity.end(), [](char c) {
++                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }) ||
++            !origin_.allFinite() || !std::isfinite(resolution_) || resolution_ <= 0)
++            throw std::runtime_error("invalid planner voxel header");
++        size_t cells = 1;
++        for (auto dim : size_) {
++            if (!dim || dim > 16000000 / cells) throw std::runtime_error("invalid voxel extent");
++            cells *= dim;
++        }
++        labels_.resize(2 * cells);
++        in.read(reinterpret_cast<char*>(labels_.data()), labels_.size());
++        if (!in || in.peek() != std::ifstream::traits_type::eof() ||
++            !std::all_of(labels_.begin(), labels_.end(), [](int8_t v) { return v >= -1 && v <= 1; }))
++            throw std::runtime_error("invalid planner voxel payload");
++        token.assign(identity.data(), identity.size());
++    }
++
++    int query(const Eigen::Vector3d &p, bool inflated) const {
++        if (token.empty()) return -1;
++        const Eigen::Array3d index = ((p - origin_) / resolution_).array().floor();
++        for (unsigned int i = 0; i < 3; ++i)
++            if (!(index[i] >= 0 && index[i] < size_[i])) return -1;
++        size_t address = (static_cast<size_t>(index.x()) * size_[1] +
++                          static_cast<size_t>(index.y())) * size_[2] + static_cast<size_t>(index.z());
++        if (inflated) address += labels_.size() / 2;
++        return labels_[address];
++    }
++
++  private:
++    Eigen::Vector3d origin_;
++    double resolution_;
++    std::array<uint32_t, 3> size_;
++    std::vector<int8_t> labels_;
++};
+--- a/third_party/scan/bspline_opt/src/bspline_optimizer.cpp
++++ b/third_party/scan/bspline_opt/src/bspline_optimizer.cpp
+@@ -222,6 +222,7 @@
+         for (int j = segment_ids[i].first + 1; j < segment_ids[i].second; ++j) {
+             Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)),
+                 intersection_point;
++            bool intersects_path = false;
+             int Astar_id = a_star_paths[i].size() / 2,
+                 last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
+             double val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law),
+@@ -256,13 +257,12 @@
+
+                     //cout << "i=" << i << " j=" << j << " Astar_id=" << Astar_id << " last_Astar_id=" << last_Astar_id << " intersection_point = " << intersection_point.transpose() << endl;
+
+-                    got_intersection_id = j;
++                    intersects_path = true;
+                     break;
+                 }
+             }
+
+-            if (got_intersection_id >= 0) {
+-                cps_.flag_temp[j] = true;
++            if (intersects_path) {
+                 double length = (intersection_point - cps_.points.col(j)).norm();
+                 if (length > 1e-5) {
+                     for (double a = length; a >= 0.0; a -= grid_map_->getResolution()) {
+@@ -278,6 +278,8 @@
+                                                          (1 - a / length) * cps_.points.col(j));
+                             cps_.direction[j].push_back(
+                                 (intersection_point - cps_.points.col(j)).normalized());
++                            cps_.flag_temp[j] = true;
++                            got_intersection_id = j;
+                             break;
+                         }
+                     }
+@@ -779,6 +781,7 @@
+             for (int j = segment_ids[i].first + 1; j < segment_ids[i].second; ++j) {
+                 Eigen::Vector3d ctrl_pts_law(cps_.points.col(j + 1) - cps_.points.col(j - 1)),
+                     intersection_point;
++                bool intersects_path = false;
+                 int Astar_id = a_star_paths[i].size() / 2,
+                     last_Astar_id; // Let "Astar_id = id_of_the_most_far_away_Astar_point" will be better, but it needs more computation
+                 double val = (a_star_paths[i][Astar_id] - cps_.points.col(j)).dot(ctrl_pts_law),
+@@ -813,13 +816,12 @@
+                               denom) // = t
+                             );
+
+-                        got_intersection_id = j;
++                        intersects_path = true;
+                         break;
+                     }
+                 }
+
+-                if (got_intersection_id >= 0) {
+-                    cps_.flag_temp[j] = true;
++                if (intersects_path) {
+                     double length = (intersection_point - cps_.points.col(j)).norm();
+                     if (length > 1e-5) {
+                         for (double a = length; a >= 0.0; a -= grid_map_->getResolution()) {
+@@ -835,11 +837,11 @@
+                                                              (1 - a / length) * cps_.points.col(j));
+                                 cps_.direction[j].push_back(
+                                     (intersection_point - cps_.points.col(j)).normalized());
++                                cps_.flag_temp[j] = true;
++                                got_intersection_id = j;
+                                 break;
+                             }
+                         }
+-                    } else {
+-                        got_intersection_id = -1;
+                     }
+                 }
+             }
+--- a/third_party/scan/plan_env/src/rotation_space_query.cpp
++++ b/third_party/scan/plan_env/src/rotation_space_query.cpp
+@@ -55,8 +55,13 @@
+                                                          double start_yaw, double target_yaw) {
+     RotationSpaceResult result;
+     result.delta_yaw = std::atan2(std::sin(target_yaw-start_yaw),std::cos(target_yaw-start_yaw));
+-    const auto angles = rotationQueryAngles(position,mp_.double_cylinder_offset_,mp_.resolution_inv_,
+-                                            mp_.map_min_boundary_,mp_.map_max_boundary_,start_yaw,target_yaw);
++    const bool sliced = !planner_block_.token.empty();
++    const auto angles = sliced
++        ? rotationQueryAngles(position - planner_block_.origin(), mp_.double_cylinder_offset_,
++                              1.0 / planner_block_.resolution(), Eigen::Vector3d::Zero(),
++                              planner_block_.extent(), start_yaw, target_yaw)
++        : rotationQueryAngles(position, mp_.double_cylinder_offset_, mp_.resolution_inv_,
++                              mp_.map_min_boundary_, mp_.map_max_boundary_, start_yaw, target_yaw);
+     for (const double yaw : angles) {
+         VoxelQuery detail;
+         const int occupied = getInflateOccupancy(position,yaw,&detail);

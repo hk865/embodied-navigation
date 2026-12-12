@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
+from embodied_navigation.agent.adapters.habitat_unprivileged import SensorEpisode, sensor_action_port, habitat_camera_mount
+from embodied_navigation.localization_mapping.rgbd_odometry import DepthCalibration
 from embodied_navigation.agent.tools import (
     SURROUND_VIEW_SPECS,
     is_official_viewpoint_reached,
 )
-from embodied_navigation.agent.tools.habitat_scorer import DEFAULT_PARITY_COLUMNS
+from embodied_navigation.agent.tools.habitat_scorer import DEFAULT_PARITY_COLUMNS, executor_identity
 from embodied_navigation.common.geometry import quaternion_matrix
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
     is_confusable_label,
@@ -56,6 +59,8 @@ def create_habitat_sim(
     turn_angle_deg: float,
     gpu_device_id: int,
     ingest_views: str = "front",
+    executor_kind: str = EXECUTOR_MODE,
+    sensor_calibration: DepthCalibration = DepthCalibration(),
 ) -> Any:
     """创建配置好 RGB-D（及可选语义与环视传感器）的 Habitat-Sim 仿真器。"""
     import habitat_sim
@@ -67,31 +72,28 @@ def create_habitat_sim(
     sim_cfg.gpu_device_id = gpu_device_id
 
     specs = []
-    for uuid_name, stype in (
-        ("color_sensor", habitat_sim.SensorType.COLOR),
-        ("depth_sensor", habitat_sim.SensorType.DEPTH),
-        ("semantic_sensor", habitat_sim.SensorType.SEMANTIC),
-    ):
-        sp = habitat_sim.CameraSensorSpec()
-        sp.uuid = uuid_name
-        sp.sensor_type = stype
-        sp.resolution = [512, 512]
-        sp.position = [0.0, 0.88, 0.0]
-        specs.append(sp)
-
-    if surround_mode != "none" or ingest_views == "surround4":
-        for vspec in SURROUND_VIEW_SPECS[1:]:
-            for uuid_name, stype in (
-                (vspec.color_uuid, habitat_sim.SensorType.COLOR),
-                (vspec.depth_uuid, habitat_sim.SensorType.DEPTH),
-            ):
-                sp = habitat_sim.CameraSensorSpec()
-                sp.uuid = uuid_name
-                sp.sensor_type = stype
-                sp.resolution = [512, 512]
-                sp.position = [0.0, 0.88, 0.0]
-                sp.orientation = [0.0, math.radians(vspec.yaw_offset_deg), 0.0]
-                specs.append(sp)
+    surround = surround_mode != "none" or ingest_views == "surround4"
+    views = SURROUND_VIEW_SPECS if surround else SURROUND_VIEW_SPECS[:1]
+    for view in views:
+        position, rotation = habitat_camera_mount(sensor_calibration, view.yaw_offset_deg)
+        # Habitat-Sim 的传感器安装欧拉角为固定轴 xyz 外旋。
+        if sensor_calibration == DepthCalibration():
+            angles = [0., math.radians(view.yaw_offset_deg), 0.]
+        else:
+            angles = Rotation.from_matrix(rotation).as_euler("xyz").tolist()
+        channels = [(view.color_uuid, habitat_sim.SensorType.COLOR),
+                    (view.depth_uuid, habitat_sim.SensorType.DEPTH)]
+        if view.name == "front" and executor_kind == EXECUTOR_MODE:
+            channels.append(("semantic_sensor", habitat_sim.SensorType.SEMANTIC))
+        for uuid_name, stype in channels:
+            sp = habitat_sim.CameraSensorSpec()
+            sp.uuid = uuid_name
+            sp.sensor_type = stype
+            sp.resolution = [512, 512]
+            sp.position = position.tolist()
+            sp.orientation = angles
+            sp.hfov = float(sensor_calibration.hfov_deg)
+            specs.append(sp)
 
     agent_cfg = habitat_sim.agent.AgentConfiguration()
     agent_cfg.sensor_specifications = specs
@@ -114,6 +116,30 @@ def run_on_sim(sim_obj: Any, fn: Callable[[Any], Any]) -> Any:
     if hasattr(sim_obj, "run_atomic"):
         return sim_obj.run_atomic(fn)
     return fn(sim_obj)
+
+
+def make_sensor_episode(sim, calibration, ingest_views, surround_mode, private_positions, sensor_port=None):
+    """在宿主锁内筛选并复制图像，私有评分轨迹只追加到计分端。"""
+    surround = ingest_views == "surround4" or surround_mode != "none"
+    options = dict(surround=surround, surround_depth=ingest_views == "surround4")
+    if sensor_port is not None:
+        port = sensor_action_port(sensor_port.observe, sensor_port.perform, **options)
+        return SensorEpisode(port, calibration=calibration)
+
+    def advance(raw, action):
+        obs = raw.step(action)
+        private_positions.append(np.array(raw.agents[0].get_state().position, copy=True))
+        return obs
+
+    radius = run_on_sim(sim, lambda raw: float(getattr(
+        getattr(raw.agents[0], "agent_config", None), "radius", 0.2)))
+    def stamp(raw):
+        world_time = getattr(raw, "get_world_time", None)
+        return (round(world_time() * 1e9), "habitat_sim") if world_time is not None else (None, None)
+
+    port = sensor_action_port(lambda raw: raw.get_sensor_observations(), advance, stamp=stamp,
+                              atomic=lambda read: run_on_sim(sim, read), **options)
+    return SensorEpisode(port, calibration=calibration, radius_m=radius)
 
 
 def compute_geodesic_dist(sim: Any, start_hab: Sequence[float], end_hab: Sequence[float]) -> float:
@@ -210,6 +236,7 @@ def render_reference_goal_image(
     hfov_deg: float | None = None,
     out_path: Path,
     image_jpeg_quality: int = 85,
+    sensor_calibration: DepthCalibration = DepthCalibration(),
     on_sim_fn: Callable[[Any, Callable[[Any], Any]], Any] = run_on_sim,
 ) -> Path | None:
     """渲染私有 GOAT 参考图像位姿，且不改变机器人状态或地图。"""
@@ -223,7 +250,12 @@ def render_reference_goal_image(
         return None
     rx, ry, rz, rw = quat / quat_norm
     rot_mat = quaternion_matrix(rw, rx, ry, rz)[:3, :3]
-    sensor_offset_world = rot_mat @ np.array([0.0, 0.88, 0.0], dtype=np.float64)
+    mount_pos, mount_rot = habitat_camera_mount(sensor_calibration)
+    base_rotation = rot_mat @ mount_rot.T
+    rx, ry, rz, rw = Rotation.from_matrix(base_rotation).as_quat()
+    sensor_offset_world = base_rotation @ mount_pos
+    if hfov_deg is None and sensor_calibration.hfov_deg != 90.:
+        hfov_deg = 90.
     base_pos = np.asarray(cam_pos_hab[:3], dtype=np.float64) - sensor_offset_world
 
     def _capture_ref(raw_sim: Any) -> np.ndarray | None:

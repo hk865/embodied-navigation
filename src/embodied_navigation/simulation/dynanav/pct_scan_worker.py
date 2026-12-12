@@ -29,7 +29,9 @@ from embodied_navigation.common.runtime_io import atomic_write_json, read_json a
 from embodied_navigation.common.geometry import pose_transform
 from embodied_navigation.perception.pose_velocity import update_pose_velocity
 from embodied_navigation.planning.pct.measured_tomogram import DEFAULT_MAX_GRID_CELLS
-from embodied_navigation.planning.scan_handoff import ReferenceHandoff, reference_waypoints
+from dataclasses import asdict
+
+from embodied_navigation.planning.scan_handoff import ReferenceHandoff, map_token, reference_waypoints
 from embodied_navigation.simulation.dynanav.truth_deskew import (
     TRUTH_DESKEWED_CLOUD_TOPIC,
     TRUTH_FRAME_ID,
@@ -315,7 +317,9 @@ class OwnedScan:
         params.update({
             'use_sim_time': True, 'fsm.navi_mode': 3, 'fsm.external_reference_protocol': True,
             'fsm.reference_run_id': request['run_id'], 'fsm.reference_epoch': request['seq'],
-            'fsm.localization_generation': 0, 'fsm.measured_max_speed': speed,
+            'grid_map.planner_voxel_block': request.get('voxel_block_path', ''),
+            'grid_map.planner_slice_required': True,
+            'fsm.localization_generation': request.get('snapshot_key', {}).get('pose_revision', 0), 'fsm.measured_max_speed': speed,
             'fsm.child_odometry_consumption_ack': True,
             'fsm.child_odometry_ack_nonce': self.ack_nonce,
             'fsm.planning_horizon': 2.5, 'manager.planning_horizon': 2.5,
@@ -456,8 +460,12 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         verify_deskew_marker, verify_same_stage_pair, DESKEWED_STAGE)
     from embodied_navigation.planning.pct.measured_tomogram import MeasuredPctPlanner
 
+    from .planner_map_bridge import PlannerMapBridge, write_voxel_block, check_trajectory
+    from .operator_map.accumulator import OccupancyAccumulator
+
     mailbox = Path(args.run_dir).resolve() / args.mailbox
     mailbox.mkdir(parents=True, exist_ok=True)
+    bridge = PlannerMapBridge(mailbox)
     run_id = Path(args.run_dir).resolve().name
     binary = Path(args.scan_prefix).resolve() / 'lib/scan_planner/scan_planner_node'
     receipt = read_json(Path(args.scan_prefix).resolve().parent / 'source_receipt.json')
@@ -509,13 +517,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         pct_max_grid_cells=pct_max_grid_cells)
     atomic_json(mailbox / 'planner_worker_parameters.json', parameters)
     velocity_history = deque()
-    # All accumulations are process-local and begin empty for this run.
-    measured_voxels = {}
-    measured_stamps = {}
-    lio_sources = {}
-    trajectory = []
     map_frames = None
-    source_interval = [None, None]
+    latest_stamp = None
     backend_state = dict(
         correction=np.eye(4, dtype=float),
         applied_correction=np.eye(4, dtype=float),
@@ -525,38 +528,29 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         raw_vio_msgs=OrderedDict(),
     )
 
-    def plan_snapshot(points, track, start, goal, source, recent_points=None, *, cancel_event=None):
+    def plan_snapshot(snapshot, points, start, goal, *, cancel_event=None):
         if cancel_event is not None and cancel_event.is_set():
             return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance={})
-        planner = MeasuredPctPlanner(points, trajectory_body_xyz=track,
-            body_support_offset_m=args.body_support_offset, start_blind_radius_m=args.pct_start_blind_radius, native_binary=args.pct_binary,
-            max_grid_cells=parameters['pct_max_grid_cells'],
-            generation=run_id, source_metadata=source)
+        if snapshot is not None:
+            planner = MeasuredPctPlanner.from_slice(snapshot, body_support_offset_m=args.body_support_offset,
+                native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells)
+        else:
+            # 旧二进制可对最新单帧提供调试报价，原生子进程在首切片前保持全部未知。
+            planner = MeasuredPctPlanner(points, body_support_offset_m=args.body_support_offset,
+                native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
+                generation=run_id, source_metadata=dict(pairing='exact_integer_nanoseconds'))
         plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
         result = planner.plan(start, goal, **plan_kwargs)
         if cancel_event is not None and cancel_event.is_set():
             return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=result.get('provenance', {}))
-        if (not result['found'] and result.get('reason') == 'start_support_unobserved'
-                and recent_points is not None and len(recent_points) > 0 and len(recent_points) < len(points)):
-            local_source = dict(source, local_recovery_window_s=local_recovery_window_s,
-                                local_recovery_point_count=int(len(recent_points)))
-            local_planner = MeasuredPctPlanner(recent_points, trajectory_body_xyz=track,
-                body_support_offset_m=args.body_support_offset, start_blind_radius_m=args.pct_start_blind_radius,
-                native_binary=args.pct_binary, max_grid_cells=parameters['pct_max_grid_cells'],
-                generation=run_id, source_metadata=local_source)
-            local_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(local_planner.plan).parameters else {}
-            local_result = local_planner.plan(start, goal, **local_kwargs)
-            if cancel_event is not None and cancel_event.is_set():
-                return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=local_result.get('provenance', {}))
-            if local_result['found']:
-                result = local_result
         return dict(status=('ready' if result['found'] else
                     'pending' if result.get('reason') == 'no_measured_support' else 'failed'),
                     points_xyz_m=result['body_path_xyz'], reason=result.get('reason'),
                     provenance=result['provenance'])
     plan_coordinator = PctPlanCoordinator(plan_snapshot, max_workers=1, retry_interval_s=1.0)
     snapshot_pool = ThreadPoolExecutor(max_workers=1)
-    state = dict(request=None, child=None, revision=0, vio=None, pair=None, reference_stamp=None,
+    state = dict(request=None, child=None, revision=0, map_key=None, operator_export=None,
+                 vio=None, pair=None, measured_frame=(), reference_stamp=None,
                  route_sent=False, future=None, snapshot_future=None, route=None, last_attempt=0.0,
                  handoff=None, last_snapshot=0.0, terminal_failed=False, body_pose=None,
                  yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
@@ -572,7 +566,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
     def current():
         request = active_request(mailbox, run_id, expected_pose_source=pose_source)
-        return request is not None and state['request'] is not None and request == state['request']
+        return (request is not None and request == state['request']
+                and bridge.cursor.matches(state['map_key']))
 
     def yaw_output(status, reason=None, **extra):
         request = state['request']
@@ -583,6 +578,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     child_frame_id=request['child_frame_id'], status=status, reason=reason,
                     sample_id=state['yaw_last_response_id'], received_wall_s=time.monotonic())
         data.update(extra)
+        data['snapshot_key'] = state['map_key']
         data['received_wall_s'] = time.monotonic()
         atomic_json(mailbox / 'planner_yaw_space.json', data)
         if status in ('failed', 'blocked'):
@@ -604,6 +600,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     child_frame_id=request['child_frame_id'], pose_source=pose_source, status=status,
                     revision=state['revision'], source_stamp_s=(message_stamp_ns(state['vio']) / 1e9
                     if state['vio'] is not None else None), points_xyz_m=[], **extra)
+        data['snapshot_key'] = state['map_key']
         if reason:
             data['reason'] = reason
         atomic_json(mailbox / 'planner_path.json', data)
@@ -650,6 +647,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             frame_id=request['frame_id'], child_frame_id=request['child_frame_id'],
             target_yaw_rad=request['target_yaw_rad'], body_stamp_ns=body_ns,
             minimum_cloud_stamp_ns=min_cloud_ns)
+        if state['map_key'] is not None:
+            query['map_token'] = map_token(state['map_key'])
         rotation_pub.publish(String(data=json.dumps(query, allow_nan=False)))
 
     def update_backend_correction():
@@ -665,18 +664,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             if not np.isfinite(C_new).all():
                 continue
             backend_state['frame_id'] = b_msg.header.frame_id
-            backend_state['correction'] = C_new
-            if not backend_state['ready']:
-                backend_state['applied_correction'] = C_new
-                backend_state['ready'] = True
-            else:
-                delta = C_new @ np.linalg.inv(backend_state['applied_correction'])
-                if correction_delta_exceeds(delta):
-                    transform_measured_voxels(measured_voxels, measured_stamps, delta)
-                    if trajectory:
-                        moved_track = apply_rigid_transform_points(np.asarray(trajectory, dtype=float), delta)
-                        trajectory[:] = moved_track.tolist()
-                    backend_state['applied_correction'] = C_new
+            backend_state['applied_correction'] = C_new
+            backend_state['ready'] = True
         for cache in (b_msgs, r_msgs):
             while len(cache) > 128:
                 cache.popitem(last=False)
@@ -706,7 +695,6 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             backend_state['backend_msgs'][stamp] = message
             update_backend_correction()
         state['vio'] = message
-        trajectory.append(position.tolist())
         velocity = update_pose_velocity(velocity_history, stamp / 1e9, position,
                                         velocity_policy['window_s'])
         state['body_pose'] = None
@@ -745,7 +733,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         return point_cloud2.create_cloud(header, fields, packed)
 
     def pair():
-        nonlocal map_frames
+        nonlocal map_frames, latest_stamp
         if is_backend_pose and not backend_state['ready']:
             return
         for stamp in sorted(set(clouds).intersection(poses)):
@@ -771,10 +759,9 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 if map_frames is not None and frames != map_frames:
                     raise ValueError('measured_cloud_generation_frame_change')
                 map_frames = frames
-                if source_interval[1] is not None and stamp <= source_interval[1]:
+                if latest_stamp is not None and stamp <= latest_stamp:
                     continue
-                source_interval[0] = stamp if source_interval[0] is None else source_interval[0]
-                source_interval[1] = stamp
+                latest_stamp = stamp
                 state['pair'] = (cloud, pose)
                 if state['child'] is not None:
                     # Native GridMap is latest-pose based, not message-filter synchronized.
@@ -784,17 +771,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     else:
                         sensor_pub.publish(pose)
                         cloud_pub.publish(cloud)
-                # Retain actual measured representatives, evict stale Z-drift ghosts,
-                # and enforce optional local sliding window / radius pruning.
-                position, orientation = pose.pose.pose.position, pose.pose.pose.orientation
-                update_measured_voxels(
-                    measured_voxels, measured_stamps, xyz, stamp,
-                    local_window_s=local_map_window_s,
-                    local_radius_m=local_map_radius_m,
-                    center_xy=(position.x, position.y),
-                )
-                lio_sources[stamp] = [position.x, position.y, position.z,
-                                      orientation.x, orientation.y, orientation.z, orientation.w]
+                if args.pct_binary is not None and state['map_key'] is None:
+                    state['measured_frame'] = xyz
             except ValueError as error:
                 node.get_logger().warning(str(error))
         for cache in (clouds, poses):
@@ -824,12 +802,21 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             return
         if info.get('candidate_kind') != 'motion':
             return
+        if state['map_key'] is None and args.pct_binary is not None:
+            output('hold', 'waiting_for_planner_map_slice')
+            return
         try:
             samples, times = sample_bspline(spline.order, spline.knots,
                 [[p.x, p.y, p.z] for p in spline.pos_pts])
         except ValueError as error:
             output('failed', str(error))
             return
+        if bridge.current is not None:
+            reason = check_trajectory(bridge.current, samples, times, message_stamp_ns(state['vio']),
+                                      args.body_support_offset, args.speed, pose_health=bridge.pose_health)
+            if reason:
+                output('hold', reason)
+                return
         state['revision'] += 1
         # Build the entire publication once to avoid duplicate keyword fields.
         provenance = dict(planner='native_PCT_plus_native_SCAN', scan_source_sha256=receipt['source_sha256'],
@@ -843,13 +830,15 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             reference_commit=handoff.commit,
             local_planner='native_SCAN', global_planner='native_PCT_Astar',
             occupancy='native_3d_inflated_voxels', z_policy='native_global_reference_z_profile_zero_z_gradient',
+            snapshot_key=state['map_key'], consumed_map_token=info.get('consumed_map_token'),
             source_stamp_semantics='latest_post_vio_received_by_adapter_at_spline_delivery',
             sensor_pairing='adapter_exact_stamp_native_latest_pose', pct=state['route'].get('provenance', {}))
         request = state['request']
         atomic_json(mailbox / 'planner_path.json', dict(version=1, run_id=run_id, seq=request['seq'],
             frame_id=request['frame_id'], child_frame_id=request['child_frame_id'], pose_source=pose_source,
-            status='tracking', revision=state['revision'], source_stamp_s=message_stamp_ns(state['vio']) / 1e9,
-            points_xyz_m=samples, sample_times_s=times, provenance=provenance))
+            status='tracking', snapshot_key=state['map_key'], revision=state['revision'], source_stamp_s=message_stamp_ns(state['vio']) / 1e9,
+            points_xyz_m=samples, sample_times_s=times, body_support_offset_m=args.body_support_offset,
+            provenance=provenance))
 
     def spline_callback(message):
         key = (message.traj_id, message.start_time.sec, message.start_time.nanosec)
@@ -906,6 +895,9 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         if not rotation_response_matches(reply, request, child.process.pid, child.ack_nonce,
                                          state['yaw_last_response_id']):
             return
+        if (state['map_key'] is not None and
+                reply.get('consumed_map_token') != map_token(state['map_key'])):
+            return
         state['yaw_last_response_id'] = reply['sample_id']
         state['yaw_last_response_wall'] = time.monotonic()
         if reply.get('status') == 'clear':
@@ -913,10 +905,18 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         yaw_output(reply['status'], reply.get('reason'), **{key: value for key, value in reply.items()
             if key not in ('status', 'reason')})
 
+    def child_request(request):
+        if state['map_key'] is None:
+            return request
+        block_path = mailbox / 'scan_planner_voxels.bin'
+        body = state['vio'].pose.pose.position
+        write_voxel_block(block_path, bridge.current, (body.x, body.y, body.z))
+        return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path))
+
     def poll_yaw():
         request, paired = state['request'], state['pair']
         if state['child'] is None:
-            state['child'] = OwnedScan(binary, mailbox, request, namespace, args.speed)
+            state['child'] = OwnedScan(binary, mailbox, child_request(request), namespace, args.speed)
             state['yaw_started_wall'] = time.monotonic()
         child = state['child']
         if child.process.poll() is not None:
@@ -932,45 +932,38 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         send_yaw_query()
 
     def poll():
-        if measured_voxels and time.monotonic() - state['last_snapshot'] >= 5.0:
-            snap_future = state['snapshot_future']
-            if snap_future is None or snap_future.done():
-                if snap_future is not None:
-                    snap_exc = snap_future.exception()
-                    if snap_exc is not None:
-                        node.get_logger().warning(f'measured map snapshot failed: {snap_exc}')
-                state['last_snapshot'] = time.monotonic()
-                pts = np.asarray(list(measured_voxels.values()))
-                stamps = np.asarray(list(measured_stamps.values()), dtype=np.int64)
-                traj = np.asarray(trajectory)
-                lio_stamps = np.asarray(list(lio_sources), dtype=np.int64)
-                lio_poses = np.asarray(list(lio_sources.values()))
-                prov = json.dumps(dict(run_id=run_id, pose_source=pose_source,
-                    map_frame=map_frames[0], child_frame=map_frames[1],
-                    cloud_topic=cloud_topic, pose_topic=lio_topic,
-                    source_interval_ns=list(source_interval), voxel_m=.08,
-                    local_map_window_s=local_map_window_s,
-                    local_map_radius_m=local_map_radius_m,
-                    sampling='latest_actual_measured_point_per_voxel',
-                    pairing='exact_integer_nanoseconds',
-                    transform=('backend_rigid_correction' if is_backend_pose else 'none_already_world')))
-                def write_snapshot(pts=pts, stamps=stamps, traj=traj,
-                                   lio_stamps=lio_stamps, lio_poses=lio_poses, prov=prov):
-                    tmp = mailbox / 'planner_measured_map.tmp.npz'
-                    np.savez_compressed(tmp, points_xyz_m=pts,
-                        point_source_stamp_ns=stamps,
-                        trajectory_body_xyz_m=traj,
-                        lio_pose_stamp_ns=lio_stamps,
-                        lio_pose_xyz_xyzw=lio_poses,
-                        provenance_json=prov)
-                    tmp.replace(mailbox / 'planner_measured_map.npz')
-                state['snapshot_future'] = snapshot_pool.submit(write_snapshot)
         request = active_request(mailbox, run_id, expected_pose_source=pose_source)
-        if request != state['request']:
+        key = bridge.cursor.key()
+        try:
+            snapshot = bridge.refresh()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            node.get_logger().warning('planner_map_slice_unavailable: ' + str(exc))
+            snapshot, key = None, False
+        if snapshot is not None:
+            key = asdict(snapshot.key)
+            state['measured_frame'] = ()
+            previous_export = state['snapshot_future']
+            if state['vio'] is not None and (previous_export is None or previous_export.done()):
+                pose = state['vio'].pose.pose.position
+                pos = pose.x, pose.y, pose.z
+                export_id = (snapshot.key, snapshot.voxels.cell(pos))
+                if state['operator_export'] != export_id:
+                    stamp_ns = message_stamp_ns(state['vio'])
+                    def export(view=snapshot, position=pos, stamp=stamp_ns):
+                        payload = OccupancyAccumulator.planner_snapshot(view, start_xyz=position,
+                            departure_ns=stamp, pose_source=pose_source, cloud_source='lio_deskewed_map',
+                            body_support_offset_m=args.body_support_offset)
+                        if bridge.cursor.matches(asdict(view.key)):
+                            atomic_json(mailbox / 'planner_operator_map.json', payload)
+                    state['operator_export'] = export_id
+                    state['snapshot_future'] = snapshot_pool.submit(export)
+        if request != state['request'] or key != state['map_key']:
+            resume_revision = state['revision'] if request == state['request'] else 0
+            state['map_key'] = key
             if state['child']:
                 state['child'].close()
-            plan_coordinator.on_request_changed(request['seq'] if request is not None else None)
-            state.update(request=request, child=None, revision=0, reference_stamp=None,
+            plan_coordinator.on_request_changed(None)
+            state.update(request=request, child=None, revision=resume_revision, reference_stamp=None,
                          route_sent=False, future=None, route=None, last_attempt=0.0, handoff=None,
                          last_snapshot=0.0, terminal_failed=False,
                          yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
@@ -979,8 +972,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             splines.clear()
             metadata.clear()
             if request is not None:
-                output('pending', 'waiting_for_current_measured_map')
-        if request is None or state['terminal_failed']:
+                output('hold' if resume_revision else 'pending', 'waiting_for_current_measured_map')
+        if key is False or request is None or state['terminal_failed']:
             plan_coordinator.poll(None)
             return
         vio, paired = state['vio'], state['pair']
@@ -989,38 +982,23 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         if (vio.header.frame_id, vio.child_frame_id) != (request['frame_id'], request['child_frame_id']) or map_frames != (request['frame_id'], request['child_frame_id']):
             output('failed', 'post_vio_frame_mismatch')
             return
+        if snapshot is not None and message_stamp_ns(vio) < snapshot.key.as_of_ns:
+            output('hold', 'waiting_for_slice_odometry')
+            return
+        if snapshot is not None and snapshot.frame_id != request['frame_id']:
+            output('hold', 'planner_map_frame_mismatch')
+            return
         if request.get('action') == 'yaw':
             plan_coordinator.poll(None)
             poll_yaw()
             return
         if state['route'] is None:
-            done_future = plan_coordinator.poll(request['seq'])
-            if done_future is None and measured_voxels:
-                if plan_coordinator.can_accept_or_preempt(request['seq']):
-                    position = vio.pose.pose.position
-                    recent_points = (
-                        select_recent_voxels(
-                            measured_voxels, measured_stamps,
-                            latest_stamp_ns=source_interval[1],
-                            window_s=local_recovery_window_s,
-                        )
-                        if local_recovery_window_s > 0 else None
-                    )
-                    plan_coordinator.submit(
-                        request['seq'],
-                        np.asarray(list(measured_voxels.values())),
-                        np.asarray(trajectory),
-                        [position.x, position.y, position.z],
-                        request['goal_xyz_m'],
-                        dict(cloud_topic=cloud_topic, lio_pose_topic=lio_topic, navigation_topic=vio_topic,
-                             map_frame=map_frames[0], child_frame=map_frames[1],
-                             source_interval_ns=list(source_interval), cloud_voxel_m=.08,
-                             local_map_window_s=local_map_window_s, local_map_radius_m=local_map_radius_m,
-                             transform=('backend_rigid_correction' if is_backend_pose else 'none_already_world'),
-                             pairing='exact_integer_nanoseconds',
-                             support_offset_kind='configured_mount_assumption_not_measured_floor'),
-                        recent_points,
-                    )
+            job = (request['seq'], snapshot.key if snapshot is not None else None)
+            done_future = plan_coordinator.poll(job)
+            if done_future is None and plan_coordinator.can_accept_or_preempt(job):
+                position = vio.pose.pose.position
+                plan_coordinator.submit(job, snapshot, state['measured_frame'],
+                    [position.x, position.y, position.z], request['goal_xyz_m'])
             elif done_future is not None:
                 try:
                     result = done_future.result()
@@ -1039,14 +1017,14 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 atomic_json(mailbox / 'planner_global_route.json', dict(
                     version=1, run_id=run_id, seq=request['seq'],
                     frame_id=request['frame_id'], child_frame_id=request['child_frame_id'],
-                    canonical_run_dir=canonical_run_dir,
+                    canonical_run_dir=canonical_run_dir, snapshot_key=state['map_key'],
                     canonical_run_path_sha256=hashlib.sha256(canonical_run_dir.encode()).hexdigest(),
                     goal_xyz_m=request['goal_xyz_m'], body_path_xyz_m=result['points_xyz_m'],
                     source_stamp_s=message_stamp_ns(vio) / 1e9,
                     written_wall_unix_s=time.time(), provenance=result.get('provenance', {}),
                     advisory_only=True, artifact_role='active_global_route_diagnostic'))
-                state['child'] = OwnedScan(binary, mailbox, request, namespace, args.speed)
-                state['handoff'] = ReferenceHandoff(request, state['child'].process.pid,
+                state['child'] = OwnedScan(binary, mailbox, child_request(request), namespace, args.speed)
+                state['handoff'] = ReferenceHandoff(dict(request, snapshot_key=state['map_key']), state['child'].process.pid,
                     state['child'].ack_nonce, time.monotonic(), args.reference_response_timeout_s)
             return
         child = state['child']
