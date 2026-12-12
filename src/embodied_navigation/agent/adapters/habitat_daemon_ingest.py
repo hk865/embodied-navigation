@@ -6,6 +6,9 @@ from .scene_vision_cache import vision_at_pose
 
 from dataclasses import dataclass
 import math
+from hashlib import blake2b
+from time import monotonic_ns
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -56,6 +59,19 @@ _pose_matrix_zup = pose_matrix_zup
 
 
 @dataclass(frozen=True)
+class CapturedRGBDView:
+    """属于同一捕获的光学深度、相机内参与变换。"""
+
+    sensor_id: str
+    rgb: np.ndarray
+    depth_m: np.ndarray
+    K: np.ndarray
+    T_world_camera: np.ndarray
+    calibrated_pose: bool
+    T_body_camera: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
 class MotionFrameIndex:
     """用于保存关键帧之间高频位姿帧的轻量级轨迹索引。"""
 
@@ -73,6 +89,7 @@ class ObservationIngestService:
     def __init__(self, world, project_waypoint):
         self.world = world
         self.project_waypoint = project_waypoint
+        self.capture_session = uuid4().hex
         self._file_seq = 0
         self._vis_seq = 0
         self._last_ledger_T: np.ndarray | None = None
@@ -83,6 +100,25 @@ class ObservationIngestService:
         self._last_kf_yaw: float = 0.0
         self._last_motion_yaw: float = 0.0
         self._target_text_emb_cache: dict[str, list[float] | None] = {}
+
+    def reset_capture_session(self):
+        self.capture_session = uuid4().hex
+
+    def _sensor_capture_id(self, obs, episode, robot_mem, yaw):
+        token = obs.get("capture_id")
+        if token is not None:
+            return str(token)
+        seq = getattr(episode, "sequence", None)
+        if seq is not None:
+            return f"{self.capture_session}:{seq}"
+        # 缺采集序号的旧传输重复读取同一渲染时，以传感器字节与位姿消除重复投票。
+        identity = blake2b(digest_size=16)
+        identity.update(np.asarray((*robot_mem, yaw), dtype="<f8").tobytes())
+        for key in sorted(obs):
+            if ("depth" in key or "color" in key) and isinstance(obs[key], np.ndarray):
+                identity.update(key.encode())
+                identity.update(np.ascontiguousarray(obs[key]).data)
+        return self.capture_session + ":" + identity.hexdigest()
 
     @staticmethod
     def _extract_rgb_uint8(raw_rgb: Any) -> np.ndarray | None:
@@ -203,8 +239,10 @@ class ObservationIngestService:
         kf_seq: int,
         *,
         min_score: float,
+        depth=None,
     ) -> int:
         world = self.world
+        object_hits = []
         fused = 0
         for gd in detections:
             if gd.abstain:
@@ -275,8 +313,14 @@ class ObservationIngestService:
                         )
                     )
                     world.memory_views.mark_mutation()
+                object_hits.append((node.object_id, gd))
                 fused += 1
                 world.total_vision_fused += 1
+        capture = getattr(world, "rgbd_capture", None)
+        if capture is not None and depth is not None and object_hits and obs_rec is not None:
+            metadata = obs_rec.metadata
+            capture.record_objects(metadata.get("capture_id"), metadata.get("view_name"), depth, object_hits,
+                                   policy_projection=getattr(world, "episode", None) is not None)
         return fused
 
     def record_landmark_to_causal_ledger(
@@ -337,6 +381,7 @@ class ObservationIngestService:
         self,
         *,
         seq: int,
+        capture_id: str,
         rgb: np.ndarray,
         depth: np.ndarray,
         robot_mem: Sequence[float],
@@ -391,6 +436,7 @@ class ObservationIngestService:
             )
         )
         obs_metadata: dict[str, Any] = {
+            "capture_id": capture_id,
             "depth_encoding": depth_meta["encoding"],
             "width": w_px,
             "height": h_px,
@@ -516,17 +562,44 @@ class ObservationIngestService:
             dtype=np.float64,
         )
 
+    def _capture_view(self, spec, rgb, depth, fallback_k, world_cam, calibrated, body_pose, episode):
+        calibration = getattr(getattr(episode, 'odometry', None), 'calibration', None)
+        matrix = fallback_k
+        if calibration is not None:
+            raw = episode.observation
+            rgb = self._extract_rgb_uint8(raw.get(spec.color_uuid))
+            depth = self._validate_depth_array(raw.get(spec.depth_uuid))
+            if rgb is None or depth is None or rgb.shape[:2] != depth.shape[:2]:
+                raise ValueError("invalid_calibrated_rgbd_pair")
+            world_cam = episode.optical_pose(spec)
+            body_pose = episode.odometry.T_episode_body
+            calibrated = True
+            cam = calibration.camera(depth.shape)
+            matrix = np.array(((cam.fx, 0., cam.cx), (0., cam.fy, cam.cy), (0., 0., 1.)))
+        elif spec.depth_uuid in self.world.depth_hfov:
+            h, w = depth.shape[:2]
+            f = 0.5 * w / math.tan(math.radians(self.world.depth_hfov[spec.depth_uuid]) / 2)
+            matrix = np.array(((f, 0., (w-1)/2), (0., f, (h-1)/2), (0., 0., 1.)))
+        else:
+            calibrated = False
+        return CapturedRGBDView(spec.name, rgb, depth, matrix, world_cam, calibrated,
+                                invert(body_pose) @ world_cam)
+
     def ingest_sensor_frame(
         self,
         *,
         force_keyframe: bool = False,
         run_baseline_vision: bool = False,
         active_target: str = "",
+        capture_id: str | None = None,
     ) -> dict[str, Any]:
         """同步更新占据栅格、表面可见性关键帧、真实净空拓扑与区域摘要。"""
         world = self.world
         robot_mem, yaw_rad, _ = world.agent_pose()
         obs = world.read_observation()
+        acquired_ns = monotonic_ns()
+        episode = getattr(world, "episode", None)
+        capture_id = capture_id or self._sensor_capture_id(obs, episode, robot_mem, yaw_rad)
         # 无论 front 还是 surround4 均采集传感器外参，保证占据栅格、体素、账本与像素工具口径一致
         sensor_poses = world.sensor_poses()
         front_spec = SURROUND_VIEW_SPECS[0]
@@ -627,6 +700,34 @@ class ObservationIngestService:
         fallback_zone_id = world.memory.record_zone_observation(
             robot_mem, median_depth_m=med_depth, step_seq=seq
         )
+        world.ensure_capture_clock()
+        if world.capture_consumer is not None or world.rgbd_capture is not None:
+            raw = getattr(episode, "observation", None)
+            raw_ns = getattr(raw, "observed_ns", None)
+            capture_ns = int(raw_ns if raw_ns is not None else obs.get("observed_ns", acquired_ns))
+            clock = getattr(raw, "clock_id", None)
+            learned_ns = capture_ns if clock and clock != "monotonic" else int(obs.get("learned_ns", monotonic_ns()))
+            rig_pose = _pose_matrix_zup(robot_mem, yaw_rad)
+            views = [self._capture_view(front_spec, rgb, depth, front_K, T_world_body @ front_T_bc,
+                                        front_has_sp, rig_pose, episode)]
+            views.extend(self._capture_view(spec, rgb_v, depth_v, K, T_wv @ T_bc, has_pose, rig_pose, episode)
+                         for spec, rgb_v, depth_v, _, _, _, T_wv, K, T_bc, has_pose in aux_views)
+            pose_source = ("rgbd_odometry" if getattr(episode, "odometry", None) is not None
+                           else "habitat_sim_agent_state")
+            if world.capture_consumer is not None:
+                world.capture_consumer(
+                    capture_id=capture_id, views=tuple(views), pose_revision=world.pose_revision,
+                    observed_ns=capture_ns, learned_ns=learned_ns, pose_source=pose_source,
+                )
+            if world.rgbd_capture is not None:
+                submap_id = str(prev_zone or fallback_zone_id or "submap_0")
+                record = world.causal_ledger.memory_log.slice().pose(submap_id)
+                anchor_pose = np.asarray(record.T_world_submap) if record is not None else np.eye(4)
+                world.rgbd_capture.capture(
+                    capture_id=capture_id, views=views, anchor_id=submap_id, anchor_pose=anchor_pose,
+                    body_xyz=robot_mem, observed_ns=capture_ns, learned_ns=learned_ns, action_epoch=world.action_epoch,
+                    pose_source=pose_source,
+                )
 
         # 基于表面可见性与纹理覆盖率的关键帧准入（共用同一帧内参 K 与 6-DoF 外参）
         vox_q = extract_rgbd_surface_voxels(
@@ -656,6 +757,7 @@ class ObservationIngestService:
             submap_id = str(prev_zone or fallback_zone_id or "submap_0")
             kf_id, depth_path = self._record_observation_and_keyframe(
                 seq=seq,
+                capture_id=capture_id,
                 rgb=rgb,
                 depth=depth,
                 robot_mem=front_xyz,
@@ -694,6 +796,7 @@ class ObservationIngestService:
                 v_kf_id = f"{kf_id}__{vspec.name}"
                 self._record_observation_and_keyframe(
                     seq=seq,
+                    capture_id=capture_id,
                     rgb=v_rgb,
                     depth=v_depth,
                     robot_mem=v_xyz,
@@ -781,7 +884,7 @@ class ObservationIngestService:
                     grounded_vdets,
                     recorded_obs_id,
                     seq,
-                    min_score=world.vision_fuse_threshold,
+                    min_score=world.vision_fuse_threshold, depth=depth,
                 )
                 if world.vision_enhance_overlay and grounded_vdets:
                     self._vis_seq += 1
@@ -814,7 +917,7 @@ class ObservationIngestService:
                         v_grounded,
                         v_kf_id,
                         seq,
-                        min_score=world.vision_fuse_threshold,
+                        min_score=world.vision_fuse_threshold, depth=v_depth,
                     )
             world.current_detections = grounded_vdets
             world.current_vis_rgb_path = vis_path
@@ -885,6 +988,7 @@ class ObservationIngestService:
             "observation_id": recorded_obs_id,
             "depth_path": (str(recorded_depth_path) if recorded_depth_path is not None else None),
             "depth_scale_m_per_unit": world.depth_scale_m_per_unit,
+            "capture_id": capture_id,
             "ingested_views": ingested_names,
             "missing_views": missing_views,
         }
@@ -1158,6 +1262,7 @@ class ObservationIngestService:
             )
             self._record_observation_and_keyframe(
                 seq=seq_obs,
+                capture_id=obs.get("capture_id") or uuid4().hex,
                 rgb=rgb_live,
                 depth=depth_arr,
                 robot_mem=front_xyz,
@@ -1314,6 +1419,7 @@ class ObservationIngestService:
             front_K = expected_K
             self._record_observation_and_keyframe(
                 seq=seq,
+                capture_id=self._sensor_capture_id(obs, getattr(world, "episode", None), robot_mem, yaw_rad),
                 rgb=rgb,
                 depth=depth,
                 robot_mem=front_xyz,
@@ -1358,7 +1464,7 @@ class ObservationIngestService:
             grounded,
             source_id,
             seq,
-            min_score=world.vision_score_threshold,
+            min_score=world.vision_score_threshold, depth=depth,
         )
         vis_path = world.current_raw_rgb_path
         if world.vision_enhance_overlay and grounded:

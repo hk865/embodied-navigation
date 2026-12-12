@@ -115,3 +115,15 @@ def build_reminders(
     if associated.get("from_prior_subtask") or (object_id or associated.get("object_id")) in prior_object_ids:
         reminders.append("该候选来自上一子任务历史记忆，请在当前视角核对确认后再结束。")
     return reminders
+
+
+def layout_reminders(payload: Mapping[str, Any]) -> list[str]:
+    """将门后未知和边界接触的不确定性附在已返回的几何证据上。"""
+    notes = []
+    if payload.get("reason") == "far_side_unknown" or any(
+        door.get("to_room") is None for door in payload.get("doors", ())
+    ):
+        notes.append("门后仍缺观测。可到近侧观察点补测远侧支撑。")
+    if any(row.get("certainty") != "confirmed" for row in payload.get("relations", ())):
+        notes.append("部分空间关系接近测量边界，可结合新视角复核。")
+    return notes

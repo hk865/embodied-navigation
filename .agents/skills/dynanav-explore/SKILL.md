@@ -91,3 +91,12 @@ Maintain a concise current-generation journal: observation/view references and s
 Static-native body speed, attitude and position envelope thresholds are diagnostics. Preserve motor, clock, finite-state and native measurement checks. Do not silently restore a speed/tilt/height admission gate; do not treat disabled envelope assertions or `body_contact_report_only` as evidence of physical success. Explicitly report actual falls, body contact/support failure, stalls and interrupted runs. Native physical state belongs in labelled after-run diagnostics, not online target selection.
 
 Finish with an acknowledged stop, native parking and confirmed capture exit/cleanup. Report requested ceiling versus measured speed, accepted versus reached goals, estimated displacement and newly observed area separately. A trajectory, point footprint, height-chart count or path length is not full-building/room coverage. State remaining gaps and partial collection limits; do not claim live success from CPU checks or a fresh run as checkpoint continuation.
+
+## 在本代邮箱上使用布局工具
+
+从工程根目录运行 `python3 scripts/dynanav_exploration.py agent --run-dir <capture> --pose-source <active_pose_source> --task "<任务>"`。
+若 `<capture>/verified_map/manifest.json` 存在，默认按核心地图冻结设置恢复每次发布的事务，核对 `session_id` 与邮箱本代身份。
+`--bindings MODULE:FACTORY` 可接入本代测量生产者与路线执行器。工厂以关键字接收 `run_dir`、`mailbox`、`pose_source`，返回 `map_source` 或 `layout_port` 以及 `layout_planner`、`layout_executor`、`layout_footprint`。各端口须绑定这代 run 和同一坐标、时钟。内建邮箱执行器接收实测支撑路线，使用 `--body-support-offset-m` 指定本代冻结的估计机体原点与支撑高程差，逐段等待同代、同序号、同动作代际的原生到达回执。
+先用 `query_world(mode="layout")` 读取房门、切片与未知区域，再用 `query_world(mode="relations")` 按物体、参照物和关系核对候选。
+`navigate_to(doorway_id="D3")` 默认请求近侧观察点。补测远侧后可显式指定 `intent="cross"`，进入指定房间可用 `navigate_to(room_id="R5")`。
+检查规划状态、原生动作回执与门侧证据。遇到 `unknown`、`stale` 或 `approach_only` 时重读观测，重新选择目标。任务结束后按上文核对停驻与进程回执。

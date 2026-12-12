@@ -995,6 +995,9 @@ class MemoryViewCoordinator:
                     )
 
         # 全部视图预演通过后发布新修订，同时保持外部持有的账本、图与物体引用。
+        if world.rgbd_capture is not None:
+            raw = getattr(getattr(world, "episode", None), "observation", None)
+            world.rgbd_capture.publish_loop_poses(clean_poses, published_ns=getattr(raw, "observed_ns", None))
         world.causal_ledger.publish_pose_batch(clean_poses, rev_int, published_ns=ts_ns)
         if published_ns is None:
             world.memory.allocate_step_seq()
@@ -1028,6 +1031,7 @@ class MemoryViewCoordinator:
             desc_meta = self._capture_local_update_meta(staged_hybrid, applied_clean_updates)
             self._applied_local_updates.append((ts_ns, rev_int, copy.deepcopy(applied_clean_updates), desc_meta))
 
+        world.invalidate_layout_image()
         return {
             "pose_revision": world.pose_revision,
             "as_of_ns": ts_ns,
@@ -1070,11 +1074,14 @@ class MemoryViewCoordinator:
         as_of_ns: Any = UNSET,
         pose_revision: Any = UNSET,
         object_id: str | None = None,
+        relation_subject_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         """按 ``memory_backend`` 路由世界记忆检索（``legacy`` 扁平检索 vs B3+B4 因果树图检索）。"""
         world = self.world
         is_historical = as_of_ns is not UNSET or pose_revision is not UNSET
         target_oid = str(object_id or "").strip() or None
+        raw_subjects = tuple(v.split(":", 1)[1] if v.startswith(("inst:", "geom:")) else v
+                             for v in relation_subject_ids)
         if world.memory_backend != "tree_graph" or world.tree_retriever is None:
             if is_historical:
                 raise ValueError(
@@ -1087,6 +1094,7 @@ class MemoryViewCoordinator:
                 top_k_objects=top_k_objects,
                 top_k_keyframes=top_k_keyframes,
                 max_l3_images=max_l3_images,
+                **({"relation_subject_ids": raw_subjects} if raw_subjects else {}),
             )
             res["memory_backend"] = "legacy"
             if target_oid is not None:
@@ -1213,6 +1221,8 @@ class MemoryViewCoordinator:
             emit_deltas=not is_historical,
             action_epoch=(0 if is_historical else world.action_epoch),
             emit_at_ns=emit_ts,
+            **({"relation_subject_ids": tuple(prefix + oid for oid in raw_subjects
+                                             for prefix in ("inst:", "geom:"))} if raw_subjects else {}),
         )
         if not is_historical:
             if ret.emitted_deltas:

@@ -14,6 +14,7 @@ from embodied_navigation.agent.runtime import ImageAttachment, ToolCall, ToolRes
 from embodied_navigation.agent.runtime.hooks import strip_host_paths_recursive
 from embodied_navigation.agent.tools.embodied_tools.advisories import build_reminders
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
+from embodied_navigation.agent.tools.embodied_tools.layout import parse_prefix_int, query_layout
 from embodied_navigation.agent.tools.embodied_tools.navigation import (
     ID_CONTRACT_NOTE,
     compute_object_distances,
@@ -27,6 +28,7 @@ from embodied_navigation.agent.tools.embodied_tools.navigation import (
 from embodied_navigation.agent.tools.observation_views import (
     backproject_bearing_depth_to_body_xyz,
     build_compact_map_digest,
+    capture_map_observation,
     render_map_attachments,
 )
 
@@ -97,18 +99,7 @@ _VLM_KEYFRAME_WHITELIST = frozenset(
 )
 
 
-# 协议非负整数字段（as_of_ns / pose_revision）最大 64 位有符号整数上限，防极端超长整型撑爆序列化预算
 _MAX_PROTOCOL_INT64 = (1 << 63) - 1
-
-
-def _parse_nonneg_int_arg(raw: Any) -> int:
-    """严格校验显式非负 64 位整数参数，拒绝 bool、None、浮点、字符串及超 64 位超大整型。"""
-    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
-        raise ValueError("must be an integer")
-    val = int(raw)
-    if val < 0 or val > _MAX_PROTOCOL_INT64:
-        raise ValueError("must be a non-negative 64-bit integer")
-    return val
 
 
 def _build_prefix_map_digest(c2f: Mapping[str, Any]) -> str:
@@ -259,10 +250,9 @@ def _trim_query_world_payload_to_budget(
     if not _within_budget():
         md_val = payload.get("map_digest")
         if isinstance(md_val, dict):
-            payload["map_digest"] = {
-                "map_rev": int(md_val.get("map_rev", payload.get("map_revision", 0)) or 0),
-                "truncated": True,
-            }
+            identity = ({"slice": md_val["slice"]} if "slice" in md_val else
+                        {"map_rev": int(md_val.get("map_rev", payload.get("map_revision", 0)) or 0)})
+            payload["map_digest"] = dict(identity, truncated=True)
             _sync_truncation()
         elif isinstance(md_val, str) and len(md_val) > 120:
             payload["map_digest"] = md_val[:120] + "..."
@@ -281,7 +271,8 @@ def _trim_query_world_payload_to_budget(
     # 阶段 6：可证大小后置保证——若极端载荷（含直接注入的超大协议字段）仍超预算，收缩为固定大小最小结构化回执
     if not _within_budget():
         payload["query"] = str(payload.get("query") or "")[:32]
-        payload["map_digest"] = f"map_rev={int(payload.get('map_revision', 0) or 0) if abs(int(payload.get('map_revision', 0) or 0)) <= _MAX_PROTOCOL_INT64 else 'overflow'}|truncated"
+        if not (isinstance(md, dict) and "slice" in md):
+            payload["map_digest"] = f"map_rev={int(payload.get('map_revision', 0) or 0) if abs(int(payload.get('map_revision', 0) or 0)) <= _MAX_PROTOCOL_INT64 else 'overflow'}|truncated"
         payload["id_contract_note"] = "Use persistent object_id."
         payload["objects_summary"] = []
         payload["top_objects"] = []
@@ -357,18 +348,22 @@ def _count_live_non_stale_objects(daemon: Any) -> int:
 def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     """查询 L0-L3 空间记忆，返回精炼 Top-K 结构化对象摘要与防静默截断提示。"""
     daemon = ctx.daemon
+    if call.arguments.get("mode") in ("layout", "relations"):
+        return query_layout(daemon, call)
+    if call.arguments.get("mode", "memory") != "memory" or "end_offset" in call.arguments:
+        return ToolResult(call.call_id, call.name, {"error": "invalid_memory_mode_or_prefix"}, is_error=True)
     has_as_of = "as_of_ns" in call.arguments
     has_rev = "pose_revision" in call.arguments
     as_of_ns: int | None = None
     pose_revision: int | None = None
     if has_as_of:
         try:
-            as_of_ns = _parse_nonneg_int_arg(call.arguments["as_of_ns"])
+            as_of_ns = parse_prefix_int(call.arguments["as_of_ns"])
         except ValueError:
             return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_as_of_ns"}, is_error=True)
     if has_rev:
         try:
-            pose_revision = _parse_nonneg_int_arg(call.arguments["pose_revision"])
+            pose_revision = parse_prefix_int(call.arguments["pose_revision"])
         except ValueError:
             return ToolResult(call_id=call.call_id, name=call.name, payload={"error": "invalid_pose_revision"}, is_error=True)
     is_explicit_prefix = has_as_of or has_rev
@@ -386,19 +381,28 @@ def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
     except (TypeError, ValueError):
         top_k_obj = 5
     # 显式因果前缀回放严禁读取当前实时机器人位姿、文本编码器与实时地图渲染/摘要，防止未来姿态或文本权重泄漏
-    robot_mem = None if is_explicit_prefix else daemon.agent_pose()[0]
+    robot_pose = None if is_explicit_prefix else daemon.agent_pose()[:2]
+    observation = None if is_explicit_prefix else capture_map_observation(daemon, robot_pose)
+    robot_mem = robot_pose[0] if robot_pose is not None else None
     q_emb = (
         daemon.vision_client.embed_text(f"a photo of a {q}")
         if (not is_explicit_prefix and daemon.vision_client is not None and daemon.vision_has_embed and q)
         else None
     )
-    prefix_kwargs: dict[str, int] = {}
+    prefix_kwargs: dict[str, Any] = {}
     if has_as_of:
         assert as_of_ns is not None
         prefix_kwargs["as_of_ns"] = as_of_ns
     if has_rev:
         assert pose_revision is not None
         prefix_kwargs["pose_revision"] = pose_revision
+    if call.arguments.get("predicate"):
+        if is_explicit_prefix:
+            return ToolResult(call.call_id, call.name, {"error": "use_relations_mode_for_prefix"}, is_error=True)
+        if observation.layout is not None:
+            prefix_kwargs["relation_subject_ids"] = observation.layout.relation_subject_ids(
+                call.arguments["predicate"], call.arguments.get("object_id"),
+            )
     if hasattr(daemon, "query_world_memory"):
         try:
             c2f = daemon.query_world_memory(
@@ -427,6 +431,7 @@ def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
             top_k_objects=top_k_obj,
             top_k_keyframes=3,
             max_l3_images=2,
+            **prefix_kwargs,
         )
     # 若调用方显式指定历史前缀则严格透传实际参数至 deferred_scan_keyframes；否则运行实时延迟扫描
     if is_explicit_prefix:
@@ -469,6 +474,7 @@ def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
                 include_local_map=include_local,
                 force_floorplan=include_fp,
                 prefix="tool",
+                observation=observation,
             )
         )
     if c2f["needs_l3_verification"] or def_rgbs:
@@ -559,7 +565,7 @@ def handle_query_world(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
         "map_digest": (
             _build_prefix_map_digest(c2f)
             if is_explicit_prefix
-            else build_compact_map_digest(daemon, target_label)
+            else build_compact_map_digest(daemon, target_label, observation=observation)
         ),
         "id_contract_note": ID_CONTRACT_NOTE,
         "top1_prob": c2f["top1_prob"],
@@ -625,11 +631,23 @@ def handle_get_evidence(ctx: MemoryToolContext, call: ToolCall) -> ToolResult:
             if resolved_k is not None:
                 imgs.append(ImageAttachment(resolved_k, f"{reg.region_id}({reg.primary_label}) texture KF {kid}"))
                 attached_kfs.append(kid)
+        room_links = {}
+        port = getattr(daemon, "layout_port", None)
+        if port is not None:
+            try:
+                fixed = port.latest()
+                ledger = getattr(daemon, "causal_ledger", None)
+                links = daemon.region_memory.room_ids_for_region(
+                    reg_id, fixed, observation_lookup=ledger.get_observation if ledger is not None else None,
+                )
+                room_links = {"room_ids": list(links), "layout_end_offset": fixed.snapshot_key.end_offset}
+            except LookupError:
+                pass
         return ToolResult(
             call_id=call.call_id,
             name=call.name,
             payload={
-                **reg.to_dict(),
+                **reg.to_dict(), **room_links,
                 "attached_texture_keyframe_ids": attached_kfs,
             },
             images=tuple(imgs),

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from embodied_navigation.common.geometry.rigid import transform_points
 from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 HYBRID_STORE_SCHEMA = "embodied_navigation.hybrid_scene_store.v1"
@@ -21,7 +22,7 @@ def _to_anchor_local(points_world: np.ndarray, T_world_anchor: np.ndarray) -> np
 
 
 def _to_world(points_anchor: np.ndarray, T_world_anchor: np.ndarray) -> np.ndarray:
-    return points_anchor @ T_world_anchor[:3, :3].T + T_world_anchor[:3, 3]
+    return transform_points(T_world_anchor, points_anchor)
 
 
 @dataclass
@@ -88,7 +89,6 @@ class HybridObjectRecord:
     semantic_label: str | None = None
     observation_ids: tuple[str, ...] = ()
     bottom_polygon_anchor: tuple[tuple[float, float, float], ...] = ()
-
 
 @dataclass
 class SupportSurfaceMeta:

@@ -10,11 +10,13 @@ import numpy as np
 
 from embodied_navigation.agent.runtime import ToolCall, ToolResult
 from embodied_navigation.agent.tools.embodied_tools.advisories import build_reminders
+from embodied_navigation.agent.tools.embodied_tools.layout import navigate_layout, selector_error
 from embodied_navigation.agent.tools.embodied_tools.context import ToolContext
 from embodied_navigation.agent.tools.observation_views import (
     VIEW_BY_NAME,
     backproject_pixel_3d,
     build_compact_map_digest,
+    capture_map_observation,
     resolve_pixel_in_view,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory.retrieval import (
@@ -923,6 +925,11 @@ def _add_navigation_reminders(
 def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
     """向持久 object_id、候选前沿/记忆物体/楼梯 ID 或三维航点导航。"""
     daemon = ctx.daemon
+    error = selector_error(call)
+    if error:
+        return error
+    if "doorway_id" in call.arguments or "room_id" in call.arguments:
+        return navigate_layout(daemon, call, daemon.agent_pose()[0])
     target_label = ctx.active_target_getter()
     robot_mem, _yaw_rad, _ = daemon.agent_pose()
     oid_arg = call.arguments.get("object_id")
@@ -1089,6 +1096,7 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
         if resolved_oid
         else {"anchor_distance_m": None, "candidate_surface_distance_m": None}
     )
+    observation = capture_map_observation(daemon, (ing["robot_mem"], math.radians(ing["yaw_deg"])))
     payload: dict[str, Any] = {
         **norm_exec,
         "resolved_object_id": resolved_oid,
@@ -1104,7 +1112,7 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "region_label": ing.get("region_label", "open_area"),
         "keyframe_id": ing["keyframe_id"],
         "map_revision": daemon.memory.map_revision,
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": build_compact_map_digest(daemon, target_label, observation=observation),
         "id_contract_note": ID_CONTRACT_NOTE,
         "candidates": new_cands,
         "detections": enrich_detections_for_tool(daemon.current_detections, max_items=8),
@@ -1132,7 +1140,7 @@ def handle_navigate_to(ctx: ToolContext, call: ToolCall) -> ToolResult:
         call_id=call.call_id,
         name=call.name,
         payload=payload,
-        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs, map_observation=observation),
     )
 
 
@@ -1167,6 +1175,7 @@ def handle_scan_surroundings(ctx: ToolContext, call: ToolCall) -> ToolResult:
         executed_steps = None
         executed_angle_deg = None
         quantized = False
+    observation = capture_map_observation(daemon, (ing["robot_mem"], math.radians(ing["yaw_deg"])))
     payload: dict[str, Any] = {
         **exec_info,
         "direction": norm_dir,
@@ -1181,7 +1190,7 @@ def handle_scan_surroundings(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "yaw_deg": ing["yaw_deg"],
         "zone_id": ing["zone_id"],
         "keyframe_id": ing["keyframe_id"],
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": build_compact_map_digest(daemon, target_label, observation=observation),
         "candidates": enrich_candidates_for_tool(
             daemon,
             daemon.current_candidates(target_label),
@@ -1203,6 +1212,7 @@ def handle_scan_surroundings(ctx: ToolContext, call: ToolCall) -> ToolResult:
             include_floorplan=bool(ing["zone_changed"]),
             target_label=target_label,
             obs=cur_obs,
+            map_observation=observation,
         ),
     )
 
@@ -1312,6 +1322,7 @@ def handle_maneuver(ctx: ToolContext, call: ToolCall) -> ToolResult:
         exec_ok = bool(exec_info["ok"])
     else:
         exec_ok = raw_exec_status not in ("failed", "blocked", "error", "stuck")
+    observation = capture_map_observation(daemon, (ing["robot_mem"], math.radians(ing["yaw_deg"])))
     payload: dict[str, Any] = {
         **exec_info,
         "ok": exec_ok,
@@ -1325,7 +1336,7 @@ def handle_maneuver(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "yaw_deg": ing["yaw_deg"],
         "zone_id": ing["zone_id"],
         "keyframe_id": ing["keyframe_id"],
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": build_compact_map_digest(daemon, target_label, observation=observation),
         "candidates": enrich_candidates_for_tool(
             daemon,
             daemon.current_candidates(target_label),
@@ -1342,7 +1353,7 @@ def handle_maneuver(ctx: ToolContext, call: ToolCall) -> ToolResult:
         call_id=call.call_id,
         name=call.name,
         payload=payload,
-        images=ctx.obs_images(include_floorplan=False, target_label=target_label, obs=cur_obs),
+        images=ctx.obs_images(include_floorplan=False, target_label=target_label, obs=cur_obs, map_observation=observation),
     )
 
 
@@ -1387,6 +1398,7 @@ def handle_traverse_stairs(ctx: ToolContext, call: ToolCall) -> ToolResult:
         daemon.current_candidates(target_label),
         robot_xyz=ing["robot_mem"],
     )
+    observation = capture_map_observation(daemon, (ing["robot_mem"], math.radians(ing["yaw_deg"])))
     payload: dict[str, Any] = {
         **norm_exec,
         "robot_xyz": ing["robot_mem"],
@@ -1395,7 +1407,7 @@ def handle_traverse_stairs(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "region_label": ing.get("region_label", "open_area"),
         "keyframe_id": ing["keyframe_id"],
         "map_revision": daemon.memory.map_revision,
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": build_compact_map_digest(daemon, target_label, observation=observation),
         "candidates": new_cands,
         "detections": enrich_detections_for_tool(daemon.current_detections, max_items=8),
     }
@@ -1405,7 +1417,7 @@ def handle_traverse_stairs(ctx: ToolContext, call: ToolCall) -> ToolResult:
         call_id=call.call_id,
         name=call.name,
         payload=payload,
-        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs, map_observation=observation),
     )
 
 
@@ -1772,6 +1784,7 @@ def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
         ),
         2,
     )
+    observation = capture_map_observation(daemon, (ing["robot_mem"], math.radians(ing["yaw_deg"])))
     payload: dict[str, Any] = {
         **norm_exec,
         "requested_view": projected.get("requested_view"),
@@ -1790,7 +1803,7 @@ def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
         "region_label": ing.get("region_label", "open_area"),
         "keyframe_id": ing["keyframe_id"],
         "map_revision": daemon.memory.map_revision,
-        "map_digest": build_compact_map_digest(daemon, target_label),
+        "map_digest": build_compact_map_digest(daemon, target_label, observation=observation),
         "candidates": enrich_candidates_for_tool(
             daemon,
             daemon.current_candidates(target_label),
@@ -1807,5 +1820,5 @@ def handle_goto_pixel(ctx: ToolContext, call: ToolCall) -> ToolResult:
         call_id=call.call_id,
         name=call.name,
         payload=payload,
-        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs),
+        images=ctx.obs_images(include_floorplan=True, target_label=target_label, obs=cur_obs, map_observation=observation),
     )

@@ -22,6 +22,17 @@ from .models import (
 class _SceneGraphTopologyMixin:
     """Floor, room, and doorway topology partitioning, migration, and merge mixin."""
 
+    def layout_door_edges(self, layout, *, floor_id=None, room_id=None):
+        """仅投影两端均已观测的结构门，保持同房间对的多条门边。"""
+        heights = {floor.floor_id: floor.z_m for floor in layout.floors}
+        return tuple(
+            DoorwayEdge(door.from_room, door.to_room, [*door.center_xy, heights[door.floor_id]],
+                        door.width_m / 2, list(door.jamb_ids), door.doorway_id)
+            for door in layout.doors if door.from_room and door.to_room
+            and (floor_id is None or door.floor_id == floor_id)
+            and (room_id is None or room_id in (door.from_room, door.to_room))
+        )
+
     def _continuous_segments(
         self, kf_ids: Sequence[str], max_trajectory_gap_s: float
     ) -> list[list[int]]:

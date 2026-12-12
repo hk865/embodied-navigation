@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from itertools import product
 import math
 from typing import Mapping, Sequence
 
@@ -12,6 +13,28 @@ from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 from ..object_mesh_memory import ObjectMeshConfig
 from .types import DetailPointResidual, PlanarMeshPatch, _to_anchor_local
+
+
+def plane_box_boundary(center, normal, bounds):
+    """求平面与实测包围盒的有限截面，只供缺少实测轮廓时标注范围。"""
+    lower, upper = np.asarray(bounds, dtype=float)
+    corners = np.array(list(product(*zip(lower, upper))))
+    signed = (corners - center) @ normal
+    points = list(corners[np.abs(signed) <= 1e-9])
+    for i, s in enumerate(signed):
+        for bit in (1, 2, 4):
+            j = i ^ bit
+            if i < j and s * signed[j] < 0:
+                points.append(corners[i] + s / (s - signed[j]) * (corners[j] - corners[i]))
+    if len(points) < 3:
+        return ()
+    points = np.unique(np.round(points, 12), axis=0)
+    axis = np.eye(3)[np.argmin(np.abs(normal))]
+    u = np.cross(normal, axis)
+    v = np.cross(normal, u)
+    rel = points - points.mean(axis=0)
+    order = np.argsort(np.arctan2(rel @ v, rel @ u))
+    return tuple(map(tuple, points[order]))
 
 
 def _fit_planar_quads_world(
