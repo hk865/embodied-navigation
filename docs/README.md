@@ -9,7 +9,7 @@
 - [外部与内部基线总表 BASELINES](plan/BASELINES.md)：外部顶会论文标杆（`SuperNav` / `SuperMap` / `CGFM-Nav` / `GLIM` 等）与我方 L1–L7 最新实测对照、本机算力红线与禁混比规则。
 - [活跃分支测试计划 TEST_PLANS](plan/TEST_PLANS.md) 与 [专项实验设计 BRANCH_EXPERIMENTS](plan/BRANCH_EXPERIMENTS.md)：历史阶段验收清单与专项实验排期。
 - 专题调研与决策蓝图 `plan/research/`：[2026-11 学术创新查重与论文方向总评](plan/research/2026-11-novelty-audit-and-directions.md)、[VLN 评测真相与演进总纲](plan/research/2026-11-vln-perception-memory-strategy-synthesis.md)、[3D/4D 空间表征与算力 Trade-Off](plan/research/2026-11-3d-representation-memory-reconstruction-tradeoffs.md)、[ADR 深度调研蓝图](plan/research/adr-0002-0003-0004-survey.md)、[四大方向入门精讲与总施工图](plan/research/four-directions-roadmap-and-blueprint.md)。
-- [全分支模块与数据流排障图谱](architecture/README.md) 与模块教程：[Agent 技能/工具/视频流与记忆教程](agent-tutorial/README.md) · [SLAM 前端至 V4 后端教程](slam-tutorial/README.md)。
+- [全分支模块与数据流排障图谱](architecture/README.md)（含 [四分支统一可信地图技术栈与冻结契约](architecture/05-verified-map-unified-stack.md)）与模块教程：[Agent 技能/工具/视频流与记忆教程](agent-tutorial/README.md) · [SLAM 前端至 V4 后端教程](slam-tutorial/README.md)。
 - 架构决策记录 `plan/adr/`（6 篇）：[ADR-0001](plan/adr/0001-livo-yaw-pipeline-overlap.md) · [ADR-0002](plan/adr/0002-embodied-agent-async-and-map-outlook.md) · [ADR-0003](plan/adr/0003-streaming-fork-control-and-semantic-scene-graph.md) · [ADR-0004](plan/adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md) · [ADR-0005](plan/adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md) · [ADR-0006](plan/adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)。
 - 协作、分支与提交规则以 [AGENTS.md](../AGENTS.md) 为准；项目整体入口见根 [README.md](../README.md)。
 
@@ -36,7 +36,7 @@
 ```text
 docs/
 ├── agent-tutorial/          # Agent 技能/工具/视频流与记忆教程（4 文件）
-├── architecture/            # 全分支架构图谱与跨层排障索引（5 文件）
+├── architecture/            # 全分支架构图谱与跨层排障索引（6 文件）
 ├── plan/                    # 活体开发计划、ADR 与专题调研：ROADMAP.md、TASKS.md、BASELINES.md、TEST_PLANS.md、adr/（ADR-0001–0006）
 ├── dependencies/            # 依赖闭包、构建、许可与来源核验（9 文件），见 dependencies/README.md
 ├── design/                  # 专项模块设计指南（2 文件）
@@ -69,6 +69,7 @@ docs/
 | [`plan/TASKS.md`](plan/TASKS.md) | 活体任务板：已完成 / 进行中 / 待办，带角色与验收标准 | 活体 |
 | [`plan/BASELINES.md`](plan/BASELINES.md) | 外部顶会论文标杆与我方 L1–L7 最新实测水位、本机算力红线与禁混比红线 | 活体 |
 | [`plan/adr/`](plan/adr/) | 架构决策记录 ADR-0001–ADR-0006（yaw 延迟边界、具身 Agent 异步与语义地图、流式 Fork + 关键帧语义图与事件驱动瘦身、增量 Mesh/3DGS 与三层后端评测口径、因果关键帧记忆/Mesh+骨架底座/树图检索、非因果持久静态对象与 SLAM 反馈） | 活体 |
+| [`architecture/05-verified-map-unified-stack.md`](architecture/05-verified-map-unified-stack.md) | 基于 `main @ 20019d7` 的四分支统一可信地图技术栈总览、冻结契约、diff 统计与未联调边界 | 并行特性分支汇总 |
 | [`dynanav-pct-scan.md`](dynanav-pct-scan.md) | 默认 `NAVIGATION_BACKEND=pct_scan`：实测支撑格网、原生 PCT A*、worker 归属的 SCAN 子进程、样条跟随、planner 收据与原生限制 | 当前（英文） |
 | [`dynanav-exploration.md`](dynanav-exploration.md) | 2026-11-11 native 探索：功能分层、ROS 话题/QoS、线程与缓存、时钟规则；页首声明 `native_route` 只是历史基线，默认链已切 PCT+SCAN | 历史基线说明 |
 | [`dynanav-waypoint-utility.md`](dynanav-waypoint-utility.md) | `scripts/dynanav_exploration.py candidates` 只读建议：收益代理量定义、`--prepare-next`、冻结数据重放边界 | 当前 |

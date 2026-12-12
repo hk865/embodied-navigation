@@ -1,12 +1,33 @@
 # 开发路线图（ROADMAP）
 
-> 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
+> 2026-12-13。固定集成基线为 `main @ 20019d7`（已快进合并原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）。当前在 `main @ 20019d7` 之上并行推进 **VerifiedMapCore 四分支联合底座施工**：`feat/verified-map-core @ 2893b73`（31 文件，`+4,005 / -132`）、`feat/degeneracy-adaptive-slam @ 9a4b8e3`（含 `24b62c8..9a4b8e3`，50 文件，`+5,438 / -332`）、`feat/map-derived-planning @ 1624f95`（41 文件，`+5,714 / -423`）与 `feat/layout-topology-agent-tools @ 2a54997`（50 文件，`+5,944 / -119`）。四分支共同祖先均为 `20019d7`，跨分支文件重叠为 `0`（总计 172 文件，`+21,101 / -1,006`），当前尚各自停留在独立特性分支，待联合审阅与顺序合并。
 
 本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → [全分支架构图谱](../architecture/README.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
 > 下文 Phase 1–5 的成绩和分支登记保留当时的提交口径。
 
-## 主题分支里程碑（2026-12-11）
+## VerifiedMapCore 四分支联合底座施工（2026-12-13，基于 `main @ 20019d7`）
+
+围绕“可追溯多锚地图底座 → 退化感知自适应 SLAM → 地图派生安全规划与去特权执行 → 2.5D 房门拓扑与双世界工具”四端冻结契约，四条特性分支以严格互不重叠的文件所有权并行落盘提交：
+
+| 分支 | SHA / 规模 | 核心交付边界与接口 |
+| --- | --- | --- |
+| `feat/verified-map-core` | `2893b73`（31 文件，`+4,005 / -132`） | `localization_mapping/verified_map/`（四态生命周期 `candidate` / `verified` / `tentative` / `evicted`、`static_gate_weight`、`planning_effect`、截断对数几率 `[-3.5, +3.5]` 与单 `capture_id` 一票制、10 元二阶矩 `AnchorContribution` 零重算重投影、`SnapshotKey` 事务边界）、`memory_ir/` 扩展、`causal_memory.py` 薄委托、`backend_adapter.py` 与 `four_d_tracking` 适配 |
+| `feat/degeneracy-adaptive-slam` | `9a4b8e3`（`24b62c8..9a4b8e3`，50 文件，`+5,438 / -332`） | 共享面 Schur 消元、6-DoF 白化退化谱（`PoseHealth`）、前端选点与单次后验、弱向模态调度（`modality_scheduler.py`）、原始射线建档（`raw_scan_spool.py`）、位姿修订与 `ANEES` 一致性评分、`_cpp/plane_information.{cpp,hpp}` 与 FAST-LIVO2 补丁 `0013-adaptive-scan-evidence.patch` |
+| `feat/map-derived-planning` | `1624f95`（41 文件，`+5,714 / -423`） | 统一规划切片 `PlannerMapView`（多层支撑、三态体素、增量 ESDF、动态净空）、五态路线报价 `RouteResult`（`reachable` / `approach_only` / `blocked` / `unknown` / `stale`）、DynaNav 控制撤销、`pct`/`scan` 补丁，以及无特权纯传感器执行器 `habitat_unprivileged.py` |
+| `feat/layout-topology-agent-tools` | `2a54997`（50 文件，`+5,944 / -119`） | `semantic_mapping/layout/` 15 模块（`Layout25DView`、房门与空间关系、ID 迁移、房间指纹与 `anchor_constellation`、5,600 B `compact_digest`）、`visualization/layout_floorplan.py` 渲染、Habitat / DynaNav 布局拓扑工具与世界适配器接入（保持工具数不变及 `AdvisoryFinishHook` 恒放行契约） |
+
+**已由各分支独立自验与跨分支契约联调项**：
+- **四分支双 Python 与本体复核**：Python 3.12.3 与 Habitat Python 3.9.19 双环境 `compileall` 退出 0、架构守卫均 `5/5` 通过、`git diff --check` 通过且新增本机绝对路径为 `0`；PyTorch 本体套件复核均无新增失败，各分支全量单测与回归相对 `main @ 20019d7` 均保持零新增失败（具体数字见[测试入口](../../tests/README.md)与 [BRANCH_ACHIEVEMENTS.md](BRANCH_ACHIEVEMENTS.md)）。
+- **C++ 实编与原生重放**：分支 2 后端加速库从空缓存编译加载，FAST-LIVO2 三项补丁应用后在 ROS Jazzy 容器由 `g++ 13.3` 完成链接（`libfast_livo2_core.so` SHA256 `4bcd0e2b7433576a817059f539d74837365ee98bf96064acebbde5b5a3dba237`）；分支 3 完成 1,000 次修订（含 250 次门框横移 30 cm 跨瓦片）增量 ESDF 零误差重放、10,000 次控制调用注入 2,500 次迟到样条零非零命令撤销、及真实 ROS 2 `candidate` 障碍候选撤销活动样条重放。
+- **跨分支契约联调与无越权冒烟**：分支 2 在分支 1（`2893b73`）上跑通 8 次采集 254 条射线、修订 6→7 升级与先验读隔离；分支 3 消费相邻分支真实地图快照、`PoseHealth` 与布局门洞目标返回同版 `0.6 m` 路线，并在 HM3D `00770` 完成无越权（0 次访问 `pathfinder`/真位姿/语义传感器）四臂私有评分冒烟；分支 4 在 CPU 联测中跑通走廊侧发现未知门 → 穿门先返回 `approach_only` → 补测远侧支撑后返回 `reachable` 与换版步停控制。
+
+**待收口与物理实测项**：
+- **四分支联合审阅与顺序合入**：按契约边界与依赖顺序完成代码审阅、`main` 合并集成与全量联调复跑，并清理分支 2 中 `evaluate_tum_against_gt` 尚留存的 1 处 `legacy_unversioned` 兼容兜底（当前由冻结所有权外的 `test_constant_sensor_extrinsic_rotation_decoupled_rpe` 依赖）。
+- **真实 bag SLAM 基准回归**：在合并底座上以 12-04/05 真实 bag 同输入重跑 Wave 3 + 退化调度架构，分表核对 Online 与 Final 轨迹精度及耗时；完成 `Dynamic01` 独立标定段冻结外参复跑。
+- **Isaac 物理闭环与去特权扩样**：补跑 V4 新启动器壳 1 次完整端到端 Isaac GUI 冒烟、本体 EKF 在线接线、4D 动态行人/搬移及规划/布局全链路 Isaac 物理闭环（含整机 20 Hz）；向旧 CLI 开放 `executor_kind` 参数并完成 GOAT/OVON 未见建筑 2×2 去特权消融扩样（当前 `00770` 冒烟仍记 `comparable_to_unprivileged_leaderboard=false`）。
+
+## 主题分支里程碑（2026-12-11，已快进并入 `main @ 20019d7`）
 
 | 阶段 | 工作树或提交 | 交付能力 |
 | --- | --- | --- |
@@ -106,19 +127,19 @@
 
 ## 3. 分支归属与状态（2026-12-11）
 
-2026-12-11 在工作树核对：本地 `main @ 03189e4`（本地远端跟踪引用 `origin/main @ 16864a6`）已吸收原 7 大主线模块与首批 Agent 记忆修复（含 `a1f888e + 3a14185 + ed5196c`，早期 `SharedHabitatSceneHost` 已在 `main`），`git branch --merged main`（排除 `main`）共 25 条已合入本地指针待用户归档退役；当前唯一快进候选为 `refactor/orthogonal-core-and-perf @ 2e44f0b`（基于 `feat/soft-confirmation-stop-gate @ 774eb76` 推进 Wave 0–3 正交重构、Py3.9 兼容修复与彻底退役停前门禁，领先 `main` 22 提交）。
+2026-12-13 在工作树核对：本地 `main @ 20019d7`（本地远端跟踪引用 `origin/main @ 16864a6`）已快进并入原 `refactor/orthogonal-core-and-perf @ 20019d7`（含 Wave 0–3 正交重构、Py3.9/TLS 兼容修复及彻底退役停前门禁）以及原 7 大主线模块与首批 Agent 记忆修复；`git branch --merged main`（排除 `main`）共 31 条已合入本地指针待用户归档退役。当前在 `main @ 20019d7` 之上并行推进的 4 条 VerifiedMapCore 联合特性分支均保持 `merge-base = 20019d7` 且跨分支零文件重叠，另含正在同步中的文档分支 `docs/verified-map-architecture`。
 
 | 分支 | SHA / 状态 | 职责 / 后续处置 |
 | --- | --- | --- |
-| `main` | `03189e4` | 唯一固定集成/发布基线（已吸收七大主线及前序 Agent 基线） |
-| `refactor/orthogonal-core-and-perf` | `2e44f0b`（领先 `main` 22，**当前待审快进候选**） | Wave 0–3 正交重构（`agent/contracts/`、`memory_ir/`、`backend.py` 拆薄与 `FactorGraph`、逐臂视觉缓存、导入环 `6 → 0`）、Py3.9/TLS 兼容与纯提醒无门禁；已完成 3 环境测试与两轮 32 路真实 EGL，待用户独立审阅是否快进合入 `main` |
-| `feat/soft-confirmation-stop-gate` | `774eb76`（历史软门祖先，`8310573` 曾判 `BLOCK`） | 保存 12-10 软门开发集与 `<= 105 KB` 大文件拆分节点；软门模块已于 `2e44f0b` 彻底移除，已收拢为候选分支历史祖先 |
-| `exp/validate-tool-contracts-32way` | `dcbb2c6`（汇合 `43c5b01 + 8d76fab`） | 32 路 8 臂 R1–R9 工具契约与 OVON `--stop-radius-m 0.9` 历史对照节点（已包含在候选分支） |
-| `feat/agent-tool-contracts-and-stop-gate` | `8d76fab`（已汇入 `dcbb2c6`） | P0 OVON `0.9 m`、因果账本与严格同模型传输加固（已包含在候选分支） |
-| `feat/shared-scene-high-concurrency` | `43c5b01`（已汇入 `dcbb2c6`） | 新增 `habitat_multi_arm_pool.py` 多臂共享场景调度器（已包含在候选分支） |
-| `git branch --merged main`（排除 `main`）共 25 条已合入本地指针 | 如 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring`、`exp/slam-baselines-benchmark` 与 `docs/sync-20261207-status-and-baselines @ d9e1e64` 等 | 代码已全量进入本地 `main @ 03189e4`（`ahead=0`；`origin/main` 仍为 `16864a6`），清单见 [TASKS.md](TASKS.md)，待用户批量打 tag 归档或清理本地指针 |
+| `main` | `20019d7` | 唯一固定集成/发布基线（已吸收七大主线、Wave 0–3 正交重构与纯提醒无门禁方案） |
+| `feat/verified-map-core` | `2893b73`（领先 `main` 1，**待审合入**） | 四态可追溯多锚地图核心、`memory_ir/` 扩展、`SnapshotKey` 事务边界与 10 元二阶矩重投影（31 文件，`+4,005 / -132`） |
+| `feat/degeneracy-adaptive-slam` | `9a4b8e3`（`24b62c8..9a4b8e3`，领先 `main` 2，**待审合入**） | 共享面 Schur 消元、6-DoF `PoseHealth`、弱向模态调度、原始射线建档与 FAST-LIVO2 补丁 0013（50 文件，`+5,438 / -332`；尚余 `legacy_unversioned` 兼容兜底待合入后收敛） |
+| `feat/map-derived-planning` | `1624f95`（领先 `main` 1，**待审合入**） | 统一规划切片 `PlannerMapView`、五态 `RouteResult`、控制撤销、无特权纯传感器执行器与 `pct`/`scan` 补丁（41 文件，`+5,714 / -423`） |
+| `feat/layout-topology-agent-tools` | `2a54997`（领先 `main` 1，**待审合入**） | `Layout25DView` 15 模块、房门拓扑与 ID 迁移、`layout_floorplan.py` 与双世界工具/适配器接入（50 文件，`+5,944 / -119`） |
+| `docs/verified-map-architecture` | `20019d7` 起步（工作树修改中） | 同步四分支联合施工基线、成果与三环境测试矩阵至 `ROADMAP.md`、`TASKS.md`、`BRANCH_ACHIEVEMENTS.md` 与 `tests/README.md` |
+| `git branch --merged main`（排除 `main`）共 31 条已合入本地指针 | 含 `refactor/orthogonal-core-and-perf @ 20019d7`、`feat/soft-confirmation-stop-gate @ 774eb76`、`exp/validate-tool-contracts-32way @ dcbb2c6`、`feat/agent-tool-contracts-and-stop-gate @ 8d76fab`、`feat/shared-scene-high-concurrency @ 43c5b01`、`feat/unified-main-base @ 03189e4` 及 `docs/sync-20261207-status-and-baselines @ d9e1e64` 等 | 代码已全量进入本地 `main @ 20019d7`（`ahead=0`；`origin/main` 仍为 `16864a6`），清单见 [TASKS.md](TASKS.md)，待用户批量打 tag 归档或清理本地指针 |
 | `feat/agent-streaming-monitor` / `feat/static-memory-streaming` | `815c81d` / `e46b718`（未合入） | 历史分叉遗留，待对照核实无独有增量后按规范归档 |
-| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合入或清理 |
+| `backup/b1-b3-b4-overaudited-20261205` | `36b83ef`（未合入） | 未决本地备份，7 天 TTL 至 `2026-12-12`（已到期，禁止直接合入，待用户按 TTL 规则转 tag 或回收） |
 | 外部 Arena 候选（`arena/*`） | `eb46c0e`、`e9617ac`、`4759890`、`830aac1`、`6bd2dc7`、`4ca4aae` | **均未并入 `main`**；经 Astra P1 审查/手术后按需摘取（`4ca4aae` 保持 `EXPERIMENTAL-HOLD`） |
 
 历史分支与清理条件统一见 [TASKS.md](TASKS.md)，不再在本文件复制全量名册。
