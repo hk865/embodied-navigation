@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
+from copy import copy
 from pathlib import Path
+from dataclasses import replace
 import numpy as np
 
 from . import accel
@@ -22,6 +25,31 @@ from .optimizer import OptimizationScheduler
 from .scan_preprocessor import ScanPreprocessor
 from .verifier import LoopVerifierGate
 from .session import MappingSession
+from .map_core_bridge import capture_anchor
+from .adaptive_scan import scan_health, update_scan
+from .modality_scheduler import windows_overlap
+
+
+class _FrameCheckpoint:
+    """保存本地可变索引与游标，保留关键帧云和只读证据负载的共享引用。"""
+
+    def __init__(self, session):
+        owners = [session, session.graph, session.map, session.index, session.admission,
+                  session.visual_index, session.color_index, session.dynamic_filter,
+                  session.static_landmarks, session.subspace_hysteresis, session.optimizer,
+                  session.scan_preprocessor, session.loop_proposer]
+        if session.static_landmarks is not None:
+            # 地标融合替换点云数组，原地修改的是属性和已观测关键帧集合。
+            owners.extend(session.static_landmarks._landmarks.values())
+        self.saved = [
+            (owner, {key: copy(value) if isinstance(value, (dict, set, list, deque)) else value
+                     for key, value in vars(owner).items()})
+            for owner in owners if owner is not None
+        ]
+
+    def restore(self):
+        for owner, attributes in self.saved:
+            owner.__dict__ = attributes
 
 
 class SlamBackend(MappingSession):
@@ -30,11 +58,14 @@ class SlamBackend(MappingSession):
         config: BackendConfig,
         *,
         prior_map: MapStore | None = None,
+        map_bridge=None,
+        frame_id="map",
         downsample=voxel_downsample,
         icp=icp_point_to_plane,
         global_solver=refine_poses_oriented_planar_ba,
     ):
-        super().__init__(config, prior_map)
+        super().__init__(config, prior_map, map_bridge=map_bridge, frame_id=frame_id)
+        self.pending_publication = None
         self.scan_preprocessor = ScanPreprocessor(self, downsample=downsample)
         self.optimizer = OptimizationScheduler(self, global_solver=global_solver)
         self.verifier = LoopVerifierGate(self, icp=icp)
@@ -42,6 +73,8 @@ class SlamBackend(MappingSession):
 
     @property
     def T_world_odom(self) -> np.ndarray | None:
+        if self.pending_publication is not None:
+            return self.pending_publication[3]
         return self._correction
 
     def observability_stats(self) -> dict:
@@ -113,7 +146,13 @@ class SlamBackend(MappingSession):
 
     def localization_health(self) -> dict:
         """返回定位健康摘要。"""
-        return localization_health_from_backend_status(self.observability_stats())
+        health = localization_health_from_backend_status(self.observability_stats())
+        if self.pose_health is not None:
+            payload = self.pose_health.as_dict()
+            if self.pose_health.source_snapshot_key is None and self.pose_health.tracking_status_after_aid != "lost":
+                payload.update({k: health[k] for k in health.keys() & payload.keys()})
+            health.update(payload)
+        return health
 
     def ingest(
         self,
@@ -122,26 +161,55 @@ class SlamBackend(MappingSession):
         point_times_s: np.ndarray | None = None,
         trajectory: Se3Trajectory | None = None,
         proprio_preint: ProprioPreint | None = None,
+        available_ns: int | None = None,
+        aid_candidates=(),
+        consumed_pixel_ids=(),
+        consumed_imu_windows=(),
     ) -> dict:
         """处理一个关键帧，将失败原因写入事件。"""
         event = {"key": keyframe.key, "stamp_ns": keyframe.stamp_ns}
+        if self.pending_publication is not None:
+            pending_frame = self.pending_publication[0]
+            if pending_frame.key != keyframe.key:
+                return dict(event, error="previous pose publication pending", retryable=True)
+            return self._finish_publication()
+        previous_correction = self._correction
+        checkpoint = (_FrameCheckpoint(self) if self.map_bridge is not None and self.prior is None else None)
         try:
+            self.available_ns = keyframe.stamp_ns if available_ns is None else available_ns
+            if self.available_ns < keyframe.stamp_ns:
+                raise ValueError("scan publication predates observation")
+            if self.pose_health is not None and self.pose_health.epoch != keyframe.key[0]:
+                self.subspace_hysteresis.reset()
+            self.scan_snapshot = self.map_bridge.freeze(self.available_ns) if self.map_bridge is not None else None
+            self.scan_matrices = None
             if proprio_preint is not None:
                 if (
                     self.prior is not None or self.previous_frame is None
                     or proprio_preint.source != self.previous_frame.key or proprio_preint.target != keyframe.key
                     or proprio_preint.prior.timestamp_ns != keyframe.stamp_ns or not proprio_preint.prior.valid
+                    or proprio_preint.prior.window_start_ns not in (None, self.previous_frame.stamp_ns)
                 ):
                     raise ValueError("本体增量必须有效并对应本次建图相邻关键帧和窗尾时间")
             active_kf = self.scan_preprocessor.prepare(keyframe, event, point_times_s, trajectory)
             if active_kf is None:
+                self.pose_health = scan_health(self, keyframe)
+                event["pose_health"] = self.pose_health.as_dict()
                 event["T_world_odom"] = None if self._correction is None else self._correction.tolist()
                 return event
+            self.used_observations.update(keyframe.selected_observation_ids)
+            self.used_pixels.update(consumed_pixel_ids)
+            self.used_windows = list(dict.fromkeys((*self.used_windows, *consumed_imu_windows)))
+            active_kf = update_scan(self, active_kf, aid_candidates, consumed_pixel_ids, consumed_imu_windows)
+            if active_kf.measurement_information:
+                event["measurement_information"] = dict(active_kf.measurement_information,
+                                                       tangent_order="scaled_rot_B_trans_odom", scale_l0_m=2.)
             desc = descriptor(active_kf.points_body(), self.config.scan_context)
             if self.prior is None:
                 event.update(self._map_step(active_kf, desc, proprio_preint))
             else:
                 event.update(self._relocalize_step(active_kf, desc))
+            health = scan_health(self, active_kf, lost=event.get("lost", False))
             if self.config.use_measured_submaps and self.config.measured_submap.use_query_submap:
                 sub_cfg = self.config.measured_submap
                 keep_history = max(sub_cfg.max_frames - 1, sub_cfg.submap_window or 0)
@@ -149,7 +217,19 @@ class SlamBackend(MappingSession):
                     self.source_frames.append(active_kf)
                     if len(self.source_frames) > keep_history:
                         self.source_frames = self.source_frames[-keep_history:]
+            if self.map_bridge is not None and self.prior is None:
+                self.pending_publication = (active_kf, dict(event), health, previous_correction, checkpoint)
+                return self._finish_publication()
+            self.pose_health = health
+            event["pose_health"] = health.as_dict()
+        except OSError as error:
+            if checkpoint is not None:
+                checkpoint.restore()
+            self.last_error = str(error)
+            event.update(error=self.last_error, retryable=True)
         except Exception as error:  # 单帧异常记录在回执中，后续帧仍可进入后端。
+            if checkpoint is not None:
+                checkpoint.restore()
             self.last_error = f"{type(error).__name__}: {error}"
             event["error"] = self.last_error
         finally:
@@ -157,11 +237,41 @@ class SlamBackend(MappingSession):
         event["T_world_odom"] = None if self._correction is None else self._correction.tolist()
         return event
 
+    def _finish_publication(self):
+        """回执丢失时重送原事务，收到回执后才交付同一次解的健康度。"""
+        frame, before, health, _, checkpoint = self.pending_publication
+        event = dict(before)
+        try:
+            revision = self.publish_map_poses("causal_online", frame)
+        except (OSError, ValueError, RuntimeError) as error:
+            if isinstance(error, ValueError) and str(error) in (
+                    "stale base pose revision", "pose publication time precedes earlier revision"):
+                # 核心先核对幂等回执，再检查父版本；明确拒绝证明本事务从未提交。
+                checkpoint.restore()
+                rejected = {key: before[key] for key in ("key", "stamp_ns", "coverage_receipt") if key in before}
+                return dict(rejected, skipped=True, skipped_reason="stale_pose_revision",
+                            T_world_odom=None if self._correction is None else self._correction.tolist())
+            self.last_error = f"{type(error).__name__}: {error}"
+            return dict(event, error=self.last_error, retryable=True)
+        self.pose_health = replace(health, pose_revision=revision)
+        self.pending_publication = None
+        self.last_error = None
+        event.update(pose_revision=revision, pose_health=self.pose_health.as_dict(),
+                     T_world_odom=None if self._correction is None else self._correction.tolist())
+        return event
+
     def _map_step(self, keyframe: Keyframe, desc: np.ndarray, proprio_preint: ProprioPreint | None) -> dict:
         prev_kf = self.previous_frame
         zupt_mode, delta_use, odom_repaired = self.scan_preprocessor.add_node(keyframe)
         if proprio_preint is not None:
-            self.graph.add_factor(proprio_preint)
+            prior = proprio_preint.prior
+            # 旧的整窗本体增量同时吸收了惯导传播与足端信息，不能再叠加其中任一来源。
+            window = (prev_kf.stamp_ns, prior.timestamp_ns)
+            sources = ((prior.imu_source_id, *window), ("contact:" + prior.imu_source_id, *window))
+            if self.used_observations.isdisjoint(prior.observation_ids) and not windows_overlap(self.used_windows, sources):
+                self.graph.add_factor(proprio_preint)
+                self.used_observations.update(prior.observation_ids)
+                self.used_windows.extend(sources)
         self.graph_version += 1
         self.current_visual_pair = self.visual_index.extract(keyframe) if self.visual_index is not None else None
         self.current_color_desc = self.color_index.compute(keyframe) if self.color_index is not None else None
@@ -235,6 +345,9 @@ class SlamBackend(MappingSession):
         return event
 
     def _relocalize_step(self, keyframe: Keyframe, desc: np.ndarray) -> dict:
+        if self.static_landmarks is not None:
+            self.current_static_obs = extract_keyframe_static_landmarks(
+                keyframe.points_body(), keyframe.T_odom_body, self.static_landmarks.config)
         search = None
         T_world_body = None
         if not self._tracking:
@@ -270,7 +383,8 @@ class SlamBackend(MappingSession):
         return None if result is None else result.T_target_source
 
     def _prior_submap(self, key, *, exclude_keys: set | None = None) -> np.ndarray:
-        return self.prior.submap(self.prior.poses[key][:3, 3], self.config.submap_radius_m)
+        return self.prior.submap(self.prior.poses[key][:3, 3], self.config.submap_radius_m,
+                                 exclude_keys=exclude_keys or ())
 
     def _count_failure(self, failed: bool) -> None:
         """连续重定位失败后重启全局搜索，保留最后发布的校正。"""
@@ -297,5 +411,26 @@ class SlamBackend(MappingSession):
     ) -> PlanarBaResult:
         return self.optimizer.refine_window_planar_ba(window_size, outer_rounds=outer_rounds, inner_iterations=inner_iterations)
 
+    def publish_map_poses(self, stage, keyframe=None):
+        """将本次已提交的全部变形锚一次提交，普通图计数不充当对外修订。"""
+        poses = {capture_anchor(k): pose for k, pose in self.optimizer.pending_poses.items()}
+        if keyframe is not None:
+            poses[capture_anchor(keyframe.key)] = self.map.poses[keyframe.key]
+        poses.update(self.scan_preprocessor.bootstrap_poses(poses, keyframe))
+        parent = self.scan_snapshot if stage == "causal_online" else self.map_bridge.view.latest()
+        if poses:
+            receipt = self.map_bridge.publish(poses, self.available_ns, stage, parent=parent)
+            self.optimizer.pending_poses.clear()
+            if receipt is not None:
+                return receipt.pose_revision
+        return parent.key.pose_revision
+
     def finalize(self) -> dict:
-        return self.optimizer.finalize()
+        if self.pending_publication is not None:
+            event = self._finish_publication()
+            if "error" in event:
+                raise RuntimeError(event["error"])
+        result = self.optimizer.finalize()
+        if self.map_bridge is not None and self.prior is None and self.optimizer.pending_poses:
+            result["pose_revision"] = self.publish_map_poses("global_final")
+        return result

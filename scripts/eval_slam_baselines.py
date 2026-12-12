@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -17,8 +18,12 @@ from embodied_navigation.localization_mapping.backend.baseline_benchmark import 
     evaluate_tum_against_gt,
     load_tum_trajectory,
     trajectory_type_for_algo,
+    quats_xyzw_to_matrices,
     write_flat_csv,
 )
+from embodied_navigation.localization_mapping.backend.consistency_metrics import MountCalibration
+
+
 def _signed_z_error(z_est_aligned: np.ndarray, z_gt: np.ndarray) -> np.ndarray:
     """带符号高程误差 e_z = z_est - z_gt；不得用绝对高度冒充漂移。"""
     return np.asarray(z_est_aligned, dtype=float) - np.asarray(z_gt, dtype=float)
@@ -59,7 +64,8 @@ def _clipping_label(
 
 def _save_dataset_plot(
     dataset: str, gt_path: Path, algo_tums: dict[str, Path], out_dir: Path,
-    max_diff_s: float = 0.05, algo_statuses: dict[str, str] | None = None,
+    max_diff_s: float = 0.05, algo_statuses: dict[str, str] | None = None, calibration_path: Path | None = None,
+    scoring_as_of_ns: int | None = None,
 ) -> str | None:
     """为同一数据集绘制多算法 XY 与带符号 Z 误差叠加图。"""
     try:
@@ -74,6 +80,9 @@ def _save_dataset_plot(
     if len(gt_t) < 2:
         return None
 
+    calibration = (MountCalibration.read(calibration_path, dataset, truth_path=gt_path,
+                                         test_interval_ns=(round(float(gt_t[0]) * 1e9), round(float(gt_t[-1]) * 1e9)),
+                                         scoring_as_of_ns=scoring_as_of_ns) if calibration_path else None)
     fig, (ax_xy, ax_z) = plt.subplots(1, 2, figsize=(13, 5.5))
     ax_xy.plot(gt_p[:, 0], gt_p[:, 1], "k--", linewidth=1.6, label="GT", zorder=10)
     ax_z.plot(gt_t - gt_t[0], np.zeros(len(gt_t)), "k--", linewidth=1.5, label="GT e_z=0", zorder=10)
@@ -89,6 +98,9 @@ def _save_dataset_plot(
     )
     for algo, tum_path in sorted(algo_tums.items()):
         est_t, est_p, est_q = load_tum_trajectory(tum_path)
+        if calibration:
+            est_t = est_t + calibration.time_offset_s
+            est_p = est_p + quats_xyzw_to_matrices(est_q) @ calibration.T_sensor_body[:3, 3]
         p_aligned, gt_matched, elapsed_s = _align_plot_trajectory(
             est_t, est_p, est_q, gt_t, gt_p, max_diff_s=max_diff_s,
         )
@@ -126,6 +138,7 @@ def _save_dataset_plot(
 
 
 def _run_single(args: argparse.Namespace) -> int:
+    meta = json.loads(args.meta_json.read_text(encoding="utf-8")) if args.meta_json else {}
     rec = evaluate_tum_against_gt(
         args.est_tum,
         args.gt_tum,
@@ -135,13 +148,13 @@ def _run_single(args: argparse.Namespace) -> int:
         init_window_s=args.init_window_s,
         eval_sim3=args.eval_sim3,
         ate_rmse_diverged_m=args.ate_rmse_diverged_m,
-        trajectory_type=trajectory_type_for_algo(args.algo),
+        trajectory_type=args.trajectory_type or meta.get("trajectory_type") or trajectory_type_for_algo(args.algo),
+        scoring_protocol=args.scoring_protocol, calibration_path=args.calibration, covariance_path=args.covariance,
+        scoring_as_of_ns=args.scoring_as_of_ns,
     )
-    if args.meta_json and args.meta_json.is_file():
-        meta = json.loads(args.meta_json.read_text(encoding="utf-8"))
-        for key in ("runtime_wall_s", "failure_reason", "note", "mode"):
-            if key in meta:
-                rec[key] = meta[key]
+    for key in ("runtime_wall_s", "failure_reason", "note", "mode"):
+        if key in meta:
+            rec[key] = meta[key]
     if args.output_json:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -155,6 +168,7 @@ def _run_batch(args: argparse.Namespace) -> int:
     summary_dir = batch_dir / "summary"
     summary_dir.mkdir(parents=True, exist_ok=True)
 
+    as_of_ns = time.time_ns() if args.scoring_as_of_ns is None else args.scoring_as_of_ns
     records: list[dict] = []
     for ds_dir in sorted(p for p in batch_dir.iterdir() if p.is_dir() and p.name != "summary"):
         dataset = ds_dir.name
@@ -166,12 +180,15 @@ def _run_batch(args: argparse.Namespace) -> int:
         if not gt_path.is_file():
             continue
 
+        calibration = ds_dir / "calibration.json"
+        calibration_path = calibration if calibration.is_file() and args.scoring_protocol == "strict" else None
         algo_tums: dict[str, Path] = {}
         algo_statuses: dict[str, str] = {}
         for algo_dir in sorted(p for p in ds_dir.iterdir() if p.is_dir()):
             algo = algo_dir.name
             meta_path = algo_dir / "run_meta.json"
             meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+            stage = meta.get("trajectory_type") or trajectory_type_for_algo(algo)
             tum_path = algo_dir / "traj.tum"
             eval_sim3 = bool(meta.get("eval_sim3", False) or "openvins" in algo or "mono" in algo)
             if tum_path.is_file() and tum_path.stat().st_size > 0:
@@ -184,14 +201,17 @@ def _run_batch(args: argparse.Namespace) -> int:
                     init_window_s=args.init_window_s,
                     eval_sim3=eval_sim3,
                     ate_rmse_diverged_m=args.ate_rmse_diverged_m,
-                    trajectory_type=trajectory_type_for_algo(algo),
+                    trajectory_type=stage, scoring_protocol=args.scoring_protocol,
+                    calibration_path=calibration_path, scoring_as_of_ns=as_of_ns,
+                    covariance_path=algo_dir / meta["covariance_file"] if meta.get("covariance_file") else None,
                 )
-                algo_tums[algo] = tum_path
+                if rec["status"] in ("ok", "diverged"):
+                    algo_tums[algo] = tum_path
             else:
                 rec = {
                     "dataset": dataset,
                     "algo": algo,
-                    "trajectory_type": trajectory_type_for_algo(algo),
+                    "trajectory_type": stage,
                     "rpe_frame": "unknown",
                     "orientation_metrics": {"aoe_rmse_deg": None, "tilt_rmse_deg": None, "yaw_rmse_deg": None, "rpe_rot_deg": None},
                     "status": meta.get("status", "missing_trajectory"),
@@ -206,7 +226,8 @@ def _run_batch(args: argparse.Namespace) -> int:
 
         _save_dataset_plot(
             dataset, gt_path, algo_tums, summary_dir,
-            max_diff_s=args.max_diff_s, algo_statuses=algo_statuses,
+            max_diff_s=args.max_diff_s, algo_statuses=algo_statuses, calibration_path=calibration_path,
+            scoring_as_of_ns=as_of_ns,
         )
 
     table_md, flat_rows = aggregate_benchmark_table(records)
@@ -243,6 +264,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--max-diff-s", type=float, default=0.05)
     p_batch.add_argument("--ate-rmse-diverged-m", type=float, default=10.0, help="超过此 ATE RMSE (m) 标记精度发散，默认 10 m")
     p_batch.add_argument("--init-window-s", type=float, default=5.0)
+    for command in (p_single, p_batch):
+        command.add_argument("--scoring-as-of-ns", type=int, help="评分可知时刻（发布时钟），默认本次启动时刻")
+        command.add_argument("--scoring-protocol", choices=("strict", "historical_fit"), default="strict")
+    p_single.add_argument("--trajectory-type", choices=("causal_online", "global_final"))
+    p_single.add_argument("--calibration", type=Path, help="含独立录制身份、时偏与右乘安装变换的标定文件")
+    p_single.add_argument("--covariance", type=Path, help="含参考系变换及轨迹阶段的逐帧协方差包")
     return parser
 
 

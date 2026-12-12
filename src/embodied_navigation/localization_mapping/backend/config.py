@@ -65,8 +65,27 @@ class _GroupedOption:
         setattr(getattr(instance, self.group), self.name, value)
 
 
+@dataclass(frozen=True)
+class AdaptiveGeometryConfig:
+    """扫描选点预算、测距误差与同一米制坐标的最低方向信息。"""
+
+    scale_l0_m: float = 2.0
+    epsilon_d: float = 100.0
+    residual_budget: int = 64
+    range_sigma_m: float = 0.03
+    max_association_m: float = 0.15
+    health_lifetime_ns: int = 500_000_000
+    auxiliary_cost_s: float = 0.003
+
+    def __post_init__(self):
+        if self.scale_l0_m != 2. or min(self.epsilon_d, self.range_sigma_m, self.max_association_m,
+                                        self.health_lifetime_ns, self.auxiliary_cost_s) <= 0 or self.residual_budget <= 0:
+            raise ValueError("invalid adaptive geometry configuration")
+
+
 @dataclass
 class BackendConfig:
+    adaptive_geometry: AdaptiveGeometryConfig = field(default_factory=AdaptiveGeometryConfig)
     scan_context: ScanContextConfig = field(default_factory=ScanContextConfig)
     map_voxel_m: float = 0.2  # 关键帧点云和子图的存储体素尺寸
     icp_voxel_m: float = 0.25
@@ -263,6 +282,9 @@ class BackendConfig:
         if unknown:
             raise ValueError(f"unknown BackendConfig keys: {unknown}")
         values = dict(data)
+        if "adaptive_geometry" in values:
+            values["adaptive_geometry"] = _nested_config_from_dict(
+                "adaptive_geometry", AdaptiveGeometryConfig, values["adaptive_geometry"])
         if "scan_context" in values:
             values["scan_context"] = _scan_context_from_dict(values["scan_context"])
         if "measured_submap" in values:

@@ -29,7 +29,7 @@ from typing import Iterator
 import numpy as np
 
 from ...common.runtime_io import load_json
-from .keyframes import Keyframe, VisualObservation, transform_points, voxel_downsample
+from .keyframes import decode_estimate, Keyframe, VisualObservation, transform_points, voxel_downsample
 
 SCHEMA = "embodied_navigation_map/v1"
 
@@ -120,7 +120,7 @@ class MapStore:
 
     def add(self, keyframe: Keyframe, T_world_body: np.ndarray, descriptor: np.ndarray) -> None:
         points = voxel_downsample(keyframe.points_lidar, self.voxel_m)
-        self.keyframes[keyframe.key] = replace(keyframe, points_lidar=points)
+        self.keyframes[keyframe.key] = replace(keyframe, points_lidar=points, sample_indices=(), prediction_covariance=None)
         self.poses[keyframe.key] = np.array(T_world_body, dtype=np.float64)
         self.descriptors[keyframe.key] = descriptor
 
@@ -197,6 +197,7 @@ class MapStore:
                         "T_world_body": self.poses[key].tolist(),
                         "T_body_lidar": keyframe.T_body_lidar.tolist(),
                         "file": name,
+                        **keyframe.metadata(),
                     }
                     if keyframe.visual is not None:
                         vname = f"kf_{key[0]}_{key[1]}.{tag}_visual.npz"
@@ -277,6 +278,7 @@ class MapStore:
                     np.array(row["T_odom_body"], dtype=np.float64),
                     np.array(row["T_body_lidar"], dtype=np.float64),
                     points,
+                    **decode_estimate(row),
                 )
                 pose = np.array(row["T_world_body"], dtype=np.float64)
                 yield keyframe, pose, descriptor
@@ -315,6 +317,7 @@ class MapStore:
                     np.array(row["T_body_lidar"], dtype=np.float64),
                     points,
                     visual=visual,
+                    **decode_estimate(row),
                 )
                 store.keyframes[key] = keyframe
                 store.poses[key] = np.array(row["T_world_body"], dtype=np.float64)

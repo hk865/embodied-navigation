@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from copy import copy
+
 import numpy as np
 
 from . import accel
-from .planar_ba import PlanarBaResult, refine_poses_oriented_planar_ba, refine_window_oriented_planar_ba
+from .planar_ba import PlanarBaResult, free_plane_points, refine_poses_oriented_planar_ba, refine_window_oriented_planar_ba
 from .pose_graph import invert, pose_difference
 from .session import MappingSession
 
@@ -14,6 +16,7 @@ class OptimizationScheduler:
     def __init__(self, state: MappingSession, *, global_solver=refine_poses_oriented_planar_ba):
         self.state = state
         self.global_solver = global_solver
+        self.pending_poses = {}
         self._last_window_ba_nodes: int = 0
         self._last_global_ba_nodes: int = 0
         self._last_gravity_opt_count: int = 0
@@ -22,18 +25,55 @@ class OptimizationScheduler:
     def _sync_map_poses(self, poses: dict) -> None:
         """同步更新地图缓存与静态持久地标的世界系位姿（零重算锚点重投影）。"""
         self.state.map.update_poses(poses)
+        if self.state.map_bridge is not None:
+            self.pending_poses.update(poses)
         if self.state.static_landmarks is not None:
             self.state.static_landmarks.update_poses(poses)
 
     def _node_points_body(self, node_idx: int) -> np.ndarray:
         """按图节点下标懒加载单帧 body 系点云（供滑窗 BA 避免全图拷贝）。"""
         key = self.state.graph.keys[node_idx]
-        if key in self.state.map.keyframes:
-            return self.state.map.keyframes[key].points_body()
+        frame = self.state.map.keyframes.get(key)
+        if frame is not None and not frame.selected_observation_ids:
+            return frame.points_body()
         return np.empty((0, 3), dtype=np.float64)
 
     def _graph_points_body_list(self) -> list[np.ndarray]:
-        return [self._node_points_body(i) for i in range(len(self.state.graph.keys))]
+        return free_plane_points(self.state.graph, range(len(self.state.graph.keys)), self._node_points_body)
+
+    def _trial_graph(self, poses):
+        """原目标与试算共用只读因子，求解器仅持有隔离的位姿。"""
+        trial = copy(self.state.graph)
+        trial.poses = [pose.copy() for pose in poses]
+        return trial
+
+    def _pgo_trial(self):
+        """返回严格降低原图目标的粗解，异常与退化试算均不会发布中间位姿。"""
+        original = self.state.graph.poses
+        trial = self._trial_graph(original)
+        summary = trial.optimize(self.state.config.optimize_iterations)
+        before, after = summary["error_before"], summary["error_after"]
+        if not (np.isfinite(before) and np.isfinite(after) and after < before):
+            return None
+        from ...perception.dynamic_lidar_filter import _validate_se3
+
+        if len(trial.poses) != len(original) or not np.array_equal(trial.poses[0], original[0]):
+            return None
+        try:
+            return [_validate_se3(pose) for pose in trial.poses]
+        except ValueError:
+            return None
+
+    def _commit_poses(self, poses):
+        self.state.graph.poses = [pose.copy() for pose in poses]
+        self._sync_map_poses(dict(zip(self.state.graph.keys, self.state.graph.poses)))
+        self.state.graph_version += 1
+
+    def _commit_pgo(self, poses):
+        if poses is None:
+            return False
+        self._commit_poses(poses)
+        return True
 
     def _record_planar_ba_stats(
         self,
@@ -61,6 +101,7 @@ class OptimizationScheduler:
         outer_rounds: int | None = None,
         inner_iterations: int | None = None,
         update_correction: bool = False,
+        seed_poses=None,
     ) -> PlanarBaResult:
         """对全图执行法向定向 3D 平面 BA，并仅在实际降低代价时提交图与地图位姿。"""
         if accel.get_accel_lib() is None:
@@ -83,8 +124,9 @@ class OptimizationScheduler:
             )
             return result
         c = self.state.config
+        initial = self.state.graph.poses if seed_poses is None else seed_poses
         result = self.global_solver(
-            self.state.graph,
+            self._trial_graph(initial),
             self._graph_points_body_list(),
             voxel_m=c.planar.voxel_m,
             min_frame_pts=c.planar.min_frame_pts,
@@ -98,12 +140,8 @@ class OptimizationScheduler:
             outer_rounds=c.planar.outer_rounds if outer_rounds is None else int(outer_rounds),
             inner_iterations=c.planar.iterations if inner_iterations is None else int(inner_iterations),
         )
-        committed = (
-            result.used_cpp
-            and result.clusters_used > 0
-            and result.accepted_steps > 0
-            and len(result.poses) == len(self.state.graph.poses)
-        )
+        result = result.validated(initial, 1 if len(initial) > 1 else 0)
+        committed = result.accepted_steps > 0
         self._record_planar_ba_stats(
             result,
             is_window=False,
@@ -111,9 +149,7 @@ class OptimizationScheduler:
             eligible=len(self.state.graph.poses) > 1,
         )
         if committed:
-            self.state.graph.poses = [p.copy() for p in result.poses]
-            self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
-            self.state.graph_version += 1
+            self._commit_poses(result.poses)
             if update_correction and self.state.previous_frame is not None and self.state.previous_frame.key in self.state.graph.index:
                 # 统一经由 CorrectionAdmission 发布，保持 admission.current 与 _correction 严格一致。
                 C_new = self.state.graph.pose(self.state.previous_frame.key) @ invert(self.state.previous_frame.T_odom_body)
@@ -183,6 +219,7 @@ class OptimizationScheduler:
             "error_before": result.error_before,
             "error_after": result.error_after,
             "wall_s": result.wall_s,
+            "rejection_reason": result.rejection_reason,
         }
 
     def after_keyframe(self, loop_key, zupt_mode):
@@ -223,8 +260,7 @@ class OptimizationScheduler:
                         self.state.graph.poses[b_idx],
                     )
                     need_coarse_pgo = loop_dt > 0.35 * c.planar.voxel_m or loop_dr > 0.10
-                if need_coarse_pgo:
-                    self.state.graph.optimize(c.optimize_iterations)
+                coarse = self._pgo_trial() if need_coarse_pgo else None
                 need_global_for_loop = (
                     need_coarse_pgo
                     or not online_window_ba
@@ -234,24 +270,18 @@ class OptimizationScheduler:
                     ba_res = self.refine_planar_ba(
                         outer_rounds=1,
                         inner_iterations=c.planar.online_iterations,
-                        update_correction=False,
+                        update_correction=False, seed_poses=coarse,
                     )
                     self._last_global_ba_nodes = n_nodes
                     self._last_gravity_opt_count = self.state.counters["floor_gravity_priors_added"]
                     if ba_res.used_cpp and ba_res.clusters_used > 0:
                         self._last_window_ba_nodes = n_nodes
-                        if ba_res.accepted_steps > 0:
-                            optimized = True
-                        elif need_coarse_pgo:
-                            self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
-                            self.state.graph_version += 1
-                            optimized = True
-                    else:
-                        if not need_coarse_pgo:
-                            self.state.graph.optimize(c.optimize_iterations)
-                        self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
-                        self.state.graph_version += 1
+                    if ba_res.accepted_steps > 0:
                         optimized = True
+                    elif ba_res.rejection_reason is None:
+                        if not need_coarse_pgo and ba_res.clusters_used == 0:
+                            coarse = self._pgo_trial()
+                        optimized = self._commit_pgo(coarse)
                 else:
                     # 近期已执行过全局 BA 且新回环残差较小：用滑窗联合 BA（锚定跨窗回环端）低抖动吸收。
                     ba_res = self.refine_window_planar_ba(
@@ -265,27 +295,18 @@ class OptimizationScheduler:
                         if ba_res.accepted_steps > 0:
                             optimized = True
                     else:
-                        self.state.graph.optimize(c.optimize_iterations)
-                        self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
-                        self.state.graph_version += 1
-                        optimized = True
+                        optimized = self._commit_pgo(self._pgo_trial())
             else:
-                self.state.graph.optimize(c.optimize_iterations)
-                self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
+                optimized = self._commit_pgo(self._pgo_trial())
                 self._last_gravity_opt_count = self.state.counters["floor_gravity_priors_added"]
-                self.state.graph_version += 1
-                optimized = True
         elif (
             not online_ba_configured
             and c.gravity_optimize_every > 0
             and (self.state.counters["floor_gravity_priors_added"] - self._last_gravity_opt_count)
             >= c.gravity_optimize_every
         ):
-            self.state.graph.optimize(c.optimize_iterations)
-            self._sync_map_poses({key: self.state.graph.pose(key) for key in self.state.graph.keys})
+            optimized = self._commit_pgo(self._pgo_trial())
             self._last_gravity_opt_count = self.state.counters["floor_gravity_priors_added"]
-            self.state.graph_version += 1
-            optimized = True
         elif online_ba_active:
             run_global_ba = online_global_ba and (
                 (n_nodes - self._last_global_ba_nodes) >= c.planar.global_every

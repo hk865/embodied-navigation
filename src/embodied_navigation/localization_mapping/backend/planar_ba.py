@@ -9,12 +9,14 @@ Levenberg-Marquardt 系统中联合求解。每帧体素平面面片的法向在
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 
 import numpy as np
 
-from .accel import cpp_run_oriented_planar_ba
+from ...perception.dynamic_lidar_filter import _validate_se3
+from .accel import cpp_plane_measurement_information, cpp_run_oriented_planar_ba
+from .observability import schur_plane
 from .pose_graph import PoseGraph
 
 
@@ -31,6 +33,39 @@ class PlanarBaResult:
     error_after: float
     wall_s: float
     used_cpp: bool
+
+    rejection_reason: str | None = None
+
+    def validated(self, original_poses, n_fixed):
+        """拒绝外部求解器的无效试算，始终以原图返回可安全读取的姿态。"""
+        reason = self.rejection_reason
+        if len(self.poses) != len(original_poses):
+            reason = "pose_count"
+        else:
+            try:
+                for pose in self.poses:
+                    _validate_se3(pose)
+            except (TypeError, ValueError):
+                reason = "invalid_transform"
+        if reason is None and any(not np.allclose(self.poses[i], original_poses[i], atol=1e-10, rtol=0)
+                                  for i in range(n_fixed)):
+            reason = "moved_anchor"
+        if reason is None and (not np.isfinite(self.error_after) or not np.isfinite(self.error_before)):
+            reason = "nonfinite_objective"
+        if reason is None and self.accepted_steps > 0:
+            if not self.used_cpp or self.clusters_used <= 0 or self.error_after >= self.error_before:
+                reason = "no_objective_decrease"
+        if reason is not None or self.accepted_steps <= 0:
+            return replace(self, poses=[p.copy() for p in original_poses], accepted_steps=0,
+                           converged=self.converged and reason is None, rejection_reason=reason)
+        return self
+
+
+def free_plane_points(graph, indices, points_source):
+    """旧固定面缺少逐束身份时，同帧在自由面目标中整帧排除。"""
+    owned = {node for node, *_ in graph.plane_clusters}
+    fetch = points_source if callable(points_source) else points_source.__getitem__
+    return [np.empty((0, 3)) if i in owned else fetch(i) for i in indices]
 
 
 def refine_poses_oriented_planar_ba(
@@ -75,7 +110,7 @@ def refine_poses_oriented_planar_ba(
 
     result = cpp_run_oriented_planar_ba(
         graph.poses,
-        points_body_list,
+        free_plane_points(graph, range(n_nodes), points_body_list),
         graph.edges,
         graph.gravity_priors,
         graph.z_priors,
@@ -118,7 +153,7 @@ def refine_poses_oriented_planar_ba(
         error_after=float(info["error_after"]),
         wall_s=wall_s,
         used_cpp=True,
-    )
+    ).validated(graph.poses, 1)
 
 
 def refine_window_oriented_planar_ba(
@@ -193,10 +228,7 @@ def refine_window_oriented_planar_ba(
     n_fixed = len(fixed_global)
 
     sub_poses = [graph.poses[g] for g in ordered_global]
-    if callable(points_body_source):
-        sub_pts = [points_body_source(g) for g in ordered_global]
-    else:
-        sub_pts = [points_body_source[g] for g in ordered_global]
+    sub_pts = free_plane_points(graph, ordered_global, points_body_source)
     sub_edges = [
         (g2l[a], g2l[b], Z_inv, info, rob)
         for a, b, Z_inv, info, rob in graph.edges
@@ -251,8 +283,7 @@ def refine_window_oriented_planar_ba(
             used_cpp=False,
         )
     updated_local, info = result
-    updated_map = {g: updated_local[g2l[g]] for g in free_global}
-    return updated_map, PlanarBaResult(
+    checked = PlanarBaResult(
         poses=updated_local,
         converged=bool(info["converged"]),
         clusters_used=int(info["clusters_used"]),
@@ -262,4 +293,16 @@ def refine_window_oriented_planar_ba(
         error_after=float(info["error_after"]),
         wall_s=wall_s,
         used_cpp=True,
-    )
+    ).validated(sub_poses, n_fixed)
+    updates = {g: checked.poses[g2l[g]] for g in free_global} if checked.accepted_steps else {}
+    return updates, checked
+
+
+def plane_measurement_information(J, A, weights, residuals, plane_precision, *, use_cpp=True):
+    """在同一线性化点导出无阻尼测量块及梯度，秩亏面块按其可测子空间消元。"""
+    if use_cpp:
+        native = cpp_plane_measurement_information(J, A, weights, residuals, plane_precision)
+        if native is not None:
+            return native
+    effective, gradient, independent = schur_plane(J, A, weights, plane_precision, residuals)
+    return independent, effective, gradient

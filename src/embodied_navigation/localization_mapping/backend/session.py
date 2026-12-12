@@ -14,11 +14,22 @@ from .static_landmarks import StaticLandmarkMap, StaticLandmarkObs
 from .visual_retrieval import VisualIndex
 from .config import BackendConfig
 from .factor_graph import FactorGraph
+from .observability import SubspaceHysteresis
 
 
 class MappingSession:
     """保存一轮建图或重定位共享的图、索引、里程及校正状态。"""
-    def __init__(self, config: BackendConfig, prior_map: MapStore | None = None):
+    def __init__(self, config: BackendConfig, prior_map: MapStore | None = None, *, map_bridge=None, frame_id="map"):
+        self.frame_id = frame_id
+        self.map_bridge = map_bridge
+        self.scan_snapshot = None
+        self.pose_health = None
+        self.scan_matrices = None
+        self.subspace_hysteresis = SubspaceHysteresis()
+        self.used_observations = set()
+        self.used_pixels = set()
+        self.used_windows = []
+        self.available_ns = 0
         self.config = config
         self.prior = prior_map
         store_voxel_m = (
@@ -139,6 +150,8 @@ class MappingSession:
             for key, desc in prior_map.descriptors.items():
                 self.index.add(key, desc)
                 prior_kf = prior_map.keyframes[key]
+                if self.static_landmarks is not None:
+                    self.static_landmarks.add_keyframe(key, prior_kf.points_body(), prior_map.poses[key])
                 if self.visual_index is not None:
                     self.visual_index.add(prior_kf)
                 if self.color_index is not None:

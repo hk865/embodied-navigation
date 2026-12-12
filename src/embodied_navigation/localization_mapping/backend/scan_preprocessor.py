@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
+
 import numpy as np
 from scipy.spatial import cKDTree
-from ...perception.dynamic_lidar_filter import Se3Trajectory
+from ...perception.dynamic_lidar_filter import (
+    DynamicLidarFilterConfig, Se3Trajectory, ray_protection, scan_ray_geometry,
+)
+from .map_core_bridge import BeamEvidence, build_frame_batch, capture_anchor
 from .floor_plane import FloorPlaneMeasurement, detect_floor_plane, project_coplanar_odom_delta
 from .keyframes import Keyframe, transform_points, voxel_downsample
 from .pose_graph import invert, project_so3, rotation_angle
@@ -23,6 +29,10 @@ class ScanPreprocessor:
         self.zupt_anchor_kf: Keyframe | None = None
         self._zupt_recovery_anchor: Keyframe | None = None
         self._floor_measurements: dict[object, FloorPlaneMeasurement] = {}
+        self._latest_capture_host = {}
+        self._bootstrap_hosts = {}
+        self._unlocated_epochs = set()
+        self._input_odom_pose = None
 
     def _retroactively_prune_history(
         self,
@@ -490,7 +500,72 @@ class ScanPreprocessor:
         self.state.up_body[keyframe.key] = up_body
         return zupt_mode, delta_use, odom_repaired
 
+    def bootstrap_poses(self, poses, keyframe):
+        """首个定位成功的关键帧使启动射线可见，后续解只随该宿主整体修订。"""
+        snapshot = self.state.scan_snapshot
+        if keyframe is not None:
+            epoch = keyframe.key[0]
+            host = (keyframe.key, self._input_odom_pose)
+            self._latest_capture_host[epoch] = host
+            if (epoch in self._unlocated_epochs or
+                    "unlocated_anchor" in snapshot.coverage.missing_reasons):
+                self._bootstrap_hosts.setdefault(epoch, host)
+        return {f"odom:{epoch}": np.asarray(poses[capture_anchor(key)]) @ invert(odom)
+                for epoch, (key, odom) in self._bootstrap_hosts.items() if capture_anchor(key) in poses}
+
+    def _capture_anchor(self, frame):
+        snapshot = self.state.scan_snapshot
+        epoch = frame.key[0]
+        host = self._latest_capture_host.get(epoch)
+        if host is not None and capture_anchor(host[0]) in snapshot.anchors:
+            anchor = capture_anchor(host[0])
+            return anchor, np.asarray(snapshot.anchors[anchor]), invert(host[1]) @ frame.T_odom_body
+        # 启动原点有稳定身份，原始观测先落日志，首个可靠宿主在新事务里给它定位。
+        self._unlocated_epochs.add(epoch)
+        anchor = f"odom:{epoch}"
+        initial = np.eye(4) if self.state._correction is None else self.state._correction
+        return anchor, np.asarray(snapshot.anchors.get(anchor, initial)), frame.T_odom_body
+
+    def archive_scan(self, frame, event, point_times_s, trajectory):
+        """在筛选与定位前提交每一束，包括无法定位或只有稀疏返回的扫描。"""
+        if self.state.map_bridge is None or frame.evidence_spooled:
+            return
+        n = len(frame.points_lidar)
+        ref = frame.stamp_ns * 1e-9
+        origins = times = unobstructed = None
+        points = frame.points_body()
+        limits = np.zeros(n)
+        cfg = self.state.config
+        if n and point_times_s is not None and trajectory is not None:
+            beam_times = np.asarray(point_times_s, dtype=float)
+            start, end, pose_ref = scan_ray_geometry(frame.points_lidar, beam_times, trajectory, frame.T_body_lidar, ref)
+            to_ref = invert(pose_ref)
+            origins, points = transform_points(to_ref, start), transform_points(to_ref, end)
+            guard = self.state.dynamic_filter.config if self.state.dynamic_filter is not None else DynamicLidarFilterConfig(
+                voxel_m=cfg.dynamic_voxel_m, surface_tolerance_m=cfg.dynamic_surface_tolerance_m,
+                vertical_beam_gait_margin_deg=cfg.dynamic_vertical_beam_gait_margin_deg,
+                azimuth_guard_deg=cfg.dynamic_azimuth_guard_deg)
+            limits, unobstructed = ray_protection(end, start, guard)
+            times = np.rint((beam_times - ref) * 1e9).astype(np.int64)
+        anchor, world, T_anchor_capture = self._capture_anchor(frame)
+        points = transform_points(T_anchor_capture, points)
+        if origins is not None:
+            origins = transform_points(T_anchor_capture, origins)
+        samples = frame.sample_indices or range(n)
+        beams = BeamEvidence(points, origins, times, limits, np.asarray(samples),
+                             cfg.adaptive_geometry.range_sigma_m, unobstructed)
+        calib = hashlib.sha256(np.asarray(frame.T_body_lidar, dtype="<f8").tobytes()).hexdigest()
+        batch = build_frame_batch(self.state.scan_snapshot.key, frame.capture_id, anchor,
+                                  frame.stamp_ns, self.state.available_ns, calib, beams, world, cfg.surface, T_anchor_capture=T_anchor_capture,
+                                  source_kind="lidar" if origins is not None else "lio_deskewed_map",
+                                  lifecycle=self.state.map_bridge.lifecycle)
+        receipt = self.state.map_bridge.submit(batch)
+        event["coverage_receipt"] = dict(batch_id=receipt.batch_id, end_offset=receipt.end_offset,
+                                         pose_revision=receipt.pose_revision, rays=n, status=receipt.status)
+
     def prepare(self, keyframe, event, point_times_s, trajectory):
+        self._input_odom_pose = keyframe.T_odom_body
+        self.archive_scan(keyframe, event, point_times_s, trajectory)
         if len(keyframe.points_lidar) == 0:
             raise ValueError(f"keyframe {keyframe.key} has no points")
         active_kf = keyframe
@@ -525,14 +600,8 @@ class ScanPreprocessor:
                 return None
             T_bl_inv = invert(keyframe.T_body_lidar)
             static_lidar = transform_points(T_bl_inv, filt.static_points_ref)
-            active_kf = Keyframe(
-                key=keyframe.key,
-                stamp_ns=keyframe.stamp_ns,
-                T_odom_body=keyframe.T_odom_body,
-                T_body_lidar=keyframe.T_body_lidar,
-                points_lidar=static_lidar,
-                visual=keyframe.visual,
-            )
+            active_kf = replace(keyframe, points_lidar=static_lidar,
+                                sample_indices=tuple(map(int, np.flatnonzero(static_mask))))
             self.state.counters["semi_static_voxels_evicted"] += len(filt.evicted_static_voxel_keys)
             if self.state.static_landmarks is not None:
                 self.state.current_static_persistence = self.state.dynamic_filter.query_voxel_persistence(

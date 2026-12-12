@@ -47,6 +47,9 @@ from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
+from .map_core_bridge import MapCoreBridge
+from .raw_scan_spool import RawScanSpool
+from .odometry_output import corrected_odometry
 
 
 def _load_pointcloud_types():
@@ -104,6 +107,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--prior-map", type=Path)
     parser.add_argument("--save-map", type=Path)
+    parser.add_argument("--verified-map-dir", type=Path, help="共享地图的持久事务目录")
+    parser.add_argument("--map-id", help="冻结地图身份")
+    parser.add_argument("--session-id", help="本次地图会话身份")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--status-file", type=Path, default=None)
     parser.add_argument("--world-frame", default="map")
@@ -122,6 +128,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Voxel deduplication size (m) for <namespace>/global_map.",
     )
     args = parser.parse_args(argv)
+    if args.verified_map_dir is not None and not (args.map_id and args.session_id):
+        parser.error("--verified-map-dir 需要 --map-id 与 --session-id")
     if not math.isfinite(args.global_map_hz) or args.global_map_hz < 0.0:
         parser.error("--global-map-hz must be finite and >= 0")
     if not math.isfinite(args.global_map_voxel_m) or args.global_map_voxel_m <= 0.0:
@@ -149,6 +157,11 @@ class BackendNode(Node):
         self.args = args
         self.backend = backend
         self.spool = args.spool.resolve()
+        bridge = getattr(backend, "map_bridge", None)
+        self.raw_scans = RawScanSpool(self.spool, bridge, backend.config) if bridge is not None else None
+        self._frontend_export_state = None
+        self._frontend_epoch = None
+        self._raw_error = None
         self._last_odom_header = None  # (frame_id, stamp) from incoming odometry
         namespace = args.namespace.rstrip("/")
         self.odometry_pub = self.create_publisher(Odometry, f"{namespace}/corrected_odometry", 10)
@@ -230,8 +243,18 @@ class BackendNode(Node):
         try:
             in_frame = message.header.frame_id or self.args.odom_frame
             self._last_odom_header = (in_frame, message.header.stamp)
-            C = self.backend.T_world_odom
-            write_pose(message.pose.pose, (np.eye(4) if C is None else C) @ pose_matrix(message.pose.pose))
+            raw_pose = pose_matrix(message.pose.pose)
+            stamp = message.header.stamp
+            stamp_ns = stamp if isinstance(stamp, int) else stamp.sec * 1_000_000_000 + stamp.nanosec
+            if self.raw_scans is not None and in_frame == self.args.odom_frame:
+                self.raw_scans.add_odometry(stamp_ns, raw_pose)
+            world_pose, covariance = corrected_odometry(
+                raw_pose, getattr(message.pose, "covariance", None), self.backend.T_world_odom,
+                stamp_ns=stamp_ns,
+                frame_id=self.args.world_frame, health=self.backend.pose_health)
+            if covariance is not None:
+                message.pose.covariance = covariance.ravel().tolist()
+            write_pose(message.pose.pose, world_pose)
             message.header.frame_id = self.args.world_frame
             self.odometry_pub.publish(message)
         finally:
@@ -243,12 +266,39 @@ class BackendNode(Node):
         try:
             if self.spool.is_dir():
                 for directory in ready_directories(self.spool):
-                    self.ingest(directory)
+                    if not self.ingest(directory) and directory.exists():
+                        break
+                self.drain_raw_scans()
             self.publish_tf()
             self.publish_global_map()
             self.publish_status()
         finally:
             self._exit_callback()
+
+    def drain_raw_scans(self, through_ns=None):
+        """只从该会话已发布的关键帧建立锚，前端整次扫描读取同一平面视图。"""
+        if self.raw_scans is None:
+            return
+        try:
+            self.raw_scans.drain(self.backend.map, through_ns=through_ns)
+            self._raw_error = None
+        except (OSError, ValueError, RuntimeError) as error:
+            self._raw_error = f"{type(error).__name__}: {error}"
+            self.get_logger().warning(f"原始采集提交待重试：{self._raw_error}")
+        self.export_frontend()
+
+    def export_frontend(self):
+        if self.raw_scans is None:
+            return
+        bridge = self.raw_scans.bridge
+        snapshot = bridge.view.latest()
+        correction = self.backend.T_world_odom
+        transform = np.eye(4) if correction is None else correction
+        state = (snapshot.key, self._frontend_epoch, transform.tobytes())
+        if state != self._frontend_export_state:
+            bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
+                                   range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m)
+            self._frontend_export_state = state
 
     def publish_global_map(self, *, force: bool = False) -> bool:
         """按设定频率发布世界系点云，回环或现有位姿图精化后立即刷新。"""
@@ -305,11 +355,17 @@ class BackendNode(Node):
             self.backend.last_error = str(error)
             self._quarantine(directory)
             return False
+        self.drain_raw_scans(through_ns=keyframe.stamp_ns - 1)
         event = self.backend.ingest(keyframe)
         if "error" in event:
             self.get_logger().warning(event["error"])
-            self._quarantine(directory)
+            if not event.get("retryable"):
+                self._quarantine(directory)
             return False
+        if self.raw_scans is not None:
+            self._frontend_epoch = keyframe.key[0]
+            if keyframe.key in self.backend.map.keyframes:
+                self.raw_scans.register_keyframe(keyframe)
         shutil.rmtree(directory)
         return True
 
@@ -340,6 +396,10 @@ class BackendNode(Node):
             "odom_frame": self._last_odom_header[0] if self._last_odom_header is not None else self.args.odom_frame,
             "T_world_odom": None if C is None else C.tolist(),
             "stats": self.backend.observability_stats(),
+            "pose_health": self.backend.pose_health.as_dict() if getattr(self.backend, "pose_health", None) else None,
+            "raw_scans": ({"pending": self.raw_scans.pending, "committed": self.raw_scans.committed,
+                           "last_error": self._raw_error}
+                          if self.raw_scans is not None else None),
             "finalize": self._finalize_summary,
         }
         return json.dumps(status, allow_nan=False)
@@ -370,7 +430,19 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     prior = None if args.prior_map is None else MapStore.load(args.prior_map)
     config = BackendConfig() if args.config is None else BackendConfig.from_json(args.config)
-    backend = SlamBackend(config, prior_map=prior)
+    bridge = None
+    if args.verified_map_dir is not None:
+        try:
+            from ..verified_map import VerifiedMapCore
+        except ModuleNotFoundError as error:
+            if error.name != "embodied_navigation.localization_mapping.verified_map":
+                raise
+            print("共享地图实现尚未安装，原始扫描将保留在队列中。", file=sys.stderr)
+        else:
+            core = VerifiedMapCore(args.map_id, args.session_id, frame_id=args.world_frame,
+                                   clock_id="sensor", storage_dir=args.verified_map_dir)
+            bridge = MapCoreBridge(core, core)
+    backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = BackendNode(args, backend)
     executor = MultiThreadedExecutor(num_threads=2)
@@ -442,6 +514,18 @@ def main(argv=None) -> int:
                 exit_code = 1
 
         try:
+            if node.spool.is_dir():
+                node.drain_raw_scans()
+            if node.raw_scans is not None:
+                node.raw_scans.close()
+                if node._raw_error:
+                    exit_code = 1
+        except Exception as error:
+            backend.last_error = f"{type(error).__name__}: {error}"
+            print(f"原始扫描排空失败，已保留待重试批次：{error}", file=sys.stderr)
+            exit_code = 1
+
+        try:
             node.destroy_node()
         except Exception as error:
             err = f"{type(error).__name__}: {error}"
@@ -460,6 +544,7 @@ def main(argv=None) -> int:
         if args.save_map is not None:
             try:
                 node._finalize_summary = backend.finalize()
+                node.export_frontend()
             except Exception as error:
                 err = f"{type(error).__name__}: {error}"
                 backend.last_error = err

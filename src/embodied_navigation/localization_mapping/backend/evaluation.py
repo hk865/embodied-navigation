@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -27,8 +27,11 @@ from ...common.runtime_io import load_json
 from scipy.spatial.transform import Rotation, Slerp
 
 from .backend import SlamBackend
+from .consistency_metrics import (
+    MountCalibration, requires_calibration, score_covariance_stream, trajectory_anees,
+)
 from .trajectory_metrics import fit_umeyama, position_errors, relative_pose_errors
-from .keyframes import Keyframe, read_ascii_pcd
+from .keyframes import Keyframe, decode_estimate, read_ascii_pcd
 from .map_store import MapStore
 from .pose_graph import invert, project_so3
 from .visual import VisualObservation
@@ -41,6 +44,7 @@ class TruthTrajectory:
     stamps_s: np.ndarray  # (M,) strictly increasing float64
     positions: np.ndarray  # (M, 3) float64
     rotations: Rotation  # length M
+    source_path: Path | None = None
 
     def interpolate(self, query_stamps_s: np.ndarray) -> np.ndarray:
         """Interpolate world->body 4x4 SE(3) poses at ``query_stamps_s``."""
@@ -96,6 +100,7 @@ def load_truth_stream(path: Path) -> TruthTrajectory:
         stamps_s=np.asarray(stamps, dtype=np.float64),
         positions=np.asarray(positions, dtype=np.float64),
         rotations=Rotation.from_quat(np.asarray(quats_xyzw, dtype=np.float64)),
+        source_path=Path(path),
     )
 
 
@@ -153,14 +158,7 @@ def load_map_keyframes(map_dir: Path, *, visual_dir: Path | None = None) -> list
     if visual_dir is not None:
         vdir = Path(visual_dir)
         kfs = [
-            Keyframe(
-                key=kf.key,
-                stamp_ns=kf.stamp_ns,
-                T_odom_body=kf.T_odom_body,
-                T_body_lidar=kf.T_body_lidar,
-                points_lidar=kf.points_lidar,
-                visual=_load_visual_npz(vdir / f"{kf.stamp_ns}.npz"),
-            )
+            replace(kf, visual=_load_visual_npz(vdir / f"{kf.stamp_ns}.npz"))
             for kf in kfs
         ]
     return kfs
@@ -193,6 +191,7 @@ def load_input_json_keyframes(input_json: Path, *, visual_dir: Path | None = Non
                 T_body_lidar=np.asarray(row["T_body_lidar"], dtype=np.float64),
                 points_lidar=points,
                 visual=visual,
+                **decode_estimate(row),
             )
         )
     return keyframes
@@ -220,6 +219,8 @@ class ReplayRecord:
     extra_stats: dict = field(default_factory=dict)
     snapshot_pre_pos: np.ndarray | None = None  # (S, N, 3) float32 pre-loop poses for same-prefix delta
     snapshot_pre_quat_xyzw: np.ndarray | None = None  # (S, N, 4) float32 pre-loop quats for same-prefix delta
+    online_covariance_6x6: np.ndarray | None = None
+    online_covariance_valid: np.ndarray | None = None
 
 
 def _poses_to_pos_quat(poses: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -255,6 +256,8 @@ def replay_backend(
     online_adopted = np.zeros((n, 4, 4), dtype=np.float64)
     online_graph = np.zeros((n, 4, 4), dtype=np.float64)
     step_wall = np.zeros(n, dtype=np.float64)
+    online_covariance = np.full((n, 6, 6), np.nan)
+    online_covariance_valid = np.zeros(n, dtype=bool)
 
     snap_indices: list[int] = []
     snap_is_loop: list[bool] = []
@@ -309,6 +312,16 @@ def replay_backend(
 
         C = backend.T_world_odom
         online_adopted[idx] = kf.T_odom_body if C is None else (C @ kf.T_odom_body)
+        health = event.get("pose_health")
+        matched_health = (step_ok and health is not None and health["stamp_ns"] == kf.stamp_ns
+                          and health["frame_id"] == backend.frame_id and health["epoch"] == kf.key[0])
+        if matched_health:
+            online_adopted[idx] = health["T_world_body"]
+        if (matched_health and health["covariance_valid"]
+                and health["tangent_order"] == "rot_B_trans_W" and health["perturbation_side"] == "right"
+                and np.array_equal(health["reference_point_B"], [0, 0, 0])):
+            online_covariance[idx] = np.asarray(health["covariance_6x6"]).reshape(6, 6)
+            online_covariance_valid[idx] = True
         if step_ok and kf.key not in seen_keys and kf.key in backend.graph.index:
             accepted_row[idx] = True
             seen_keys.add(kf.key)
@@ -394,6 +407,8 @@ def replay_backend(
         missing_graph_nodes=missing_nodes,
         total_wall_s=float(total_wall),
         extra_stats=extra,
+        online_covariance_6x6=online_covariance,
+        online_covariance_valid=online_covariance_valid,
         snapshot_pre_pos=np.stack(snap_pre_pos_list, axis=0) if snap_pre_pos_list else empty_pos,
         snapshot_pre_quat_xyzw=np.stack(snap_pre_quat_list, axis=0) if snap_pre_quat_list else empty_quat,
     )
@@ -635,12 +650,15 @@ def compute_evolution_and_revisions(
     *,
     bucket_s: float = 1.0,
     imu_in_base_xyz: Iterable[float] | None = None,
+    T_sensor_body: np.ndarray | None = None,
 ) -> tuple[dict, dict[str, np.ndarray]]:
-    """Compute Layer 2 per-snapshot evolution curves and Layer 3 per-second revision distributions."""
+    """按冻结安装外参计算快照演进曲线与历史位姿修订分布。"""
     if bucket_s <= 0.0 or not np.isfinite(bucket_s):
         raise ValueError(f"bucket_s must be finite and positive, got {bucket_s!r}")
     T_imu_base, _ = _build_imu_to_base_transform(imu_in_base_xyz)
-    t_offset = T_imu_base[:3, 3]  # -imu_in_base_xyz
+    if T_sensor_body is not None:
+        T_imu_base = T_sensor_body
+    t_offset = T_imu_base[:3, 3]
     has_offset = bool(np.any(t_offset != 0.0))
 
     s_count, n = record.snapshot_pos.shape[:2]
@@ -675,7 +693,7 @@ def compute_evolution_and_revisions(
             pos_raw = pos_raw + np.einsum("nij,j->ni", R_raw, t_offset)
 
         pos_aligned = pos_raw @ R_A.T + t_A
-        R_aligned = np.einsum("ij,njk->nik", R_A, R_raw)
+        R_aligned = R_A @ R_raw @ T_imu_base[:3, :3]
 
         diff = pos_aligned - truth_pos[:k]
         e3d = np.linalg.norm(diff, axis=1)
@@ -879,11 +897,31 @@ def evaluate_replay(
     init_window_s: float = 5.0,
     bucket_s: float = 1.0,
     imu_in_base_xyz: Iterable[float] | None = None,
+    dataset: str = "",
+    calibration_path: Path | None = None,
+    covariance_paths: dict[str, Path] | None = None,
+    scoring_as_of_ns: int | None = None,
+    position_only: bool = False,
+    T_reference_world: np.ndarray | None = None,
 ) -> tuple[dict, dict[str, np.ndarray]]:
-    """Run full ADR-0004 3-layer evaluation on a ``ReplayRecord``."""
-    truth_poses = truth.interpolate(record.stamps_s)
+    """对因果发布轨迹和终轨分别评分，保留原始位姿与参考变换。"""
+    if requires_calibration(dataset) and calibration_path is None:
+        raise ValueError("该序列严格评分须有独立安装标定")
+    if calibration_path is not None and imu_in_base_xyz is not None:
+        raise ValueError("安装变换只能由一个来源提供")
+    if calibration_path and truth.source_path is None:
+        raise ValueError("严格外参评分须绑定原始真值文件")
+    calibration = (MountCalibration.read(calibration_path, dataset, truth_path=truth.source_path,
+                                         test_interval_ns=(round(float(truth.stamps_s[0])*1e9), round(float(truth.stamps_s[-1])*1e9)),
+                                         scoring_as_of_ns=scoring_as_of_ns)
+                   if calibration_path else None)
+    truth_poses = truth.interpolate(record.stamps_s + (calibration.time_offset_s if calibration else 0.0))
     T_imu_base, imu_vec = _build_imu_to_base_transform(imu_in_base_xyz)
-    has_offset = bool(np.any(imu_vec != 0.0))
+    if calibration:
+        T_imu_base = calibration.T_sensor_body
+    has_offset = not np.array_equal(T_imu_base, np.eye(4))
+    stages = {"frontend": "causal_online", "online_adopted": "causal_online",
+              "online_graph": "causal_online", "final": "global_final"}
 
     raw_trajectories = {
         "frontend": record.frontend_poses,
@@ -912,7 +950,13 @@ def evaluate_replay(
         "imu_in_base_xyz": imu_vec,
     }
 
+    consistency = {}
     for name, raw_poses in trajectories.items():
+        arrays[f"{name}_raw_poses"] = raw_trajectories[name]
+        cov_path = (covariance_paths or {}).get(name)
+        consistency[name] = score_covariance_stream(
+            cov_path, stages[name], record.stamps_s, raw_trajectories[name], truth_poses,
+            T_sensor_body=T_imu_base, position_only=position_only) if cov_path is not None else None
         aligned_init = apply_left_transform(A_init, raw_poses)
         m_init, s_init = compute_trajectory_metrics(aligned_init, truth_poses, record.stamps_s)
         layer1_init[name] = m_init
@@ -925,8 +969,17 @@ def evaluate_replay(
         m_um, _ = compute_trajectory_metrics(aligned_um, truth_poses, record.stamps_s)
         layer1_umeyama[name] = m_um
 
+    if record.online_covariance_6x6 is not None:
+        arrays["online_adopted_covariance_6x6"] = record.online_covariance_6x6
+        arrays["online_adopted_covariance_valid"] = record.online_covariance_valid
+        if T_reference_world is not None and consistency["online_adopted"] is None:
+            consistency["online_adopted"] = trajectory_anees(
+                record.online_adopted_poses, truth_poses, record.online_covariance_6x6,
+                record.online_covariance_valid, T_reference_world=T_reference_world,
+                T_sensor_body=T_imu_base, position_only=position_only)
+
     l23_summary, l23_arrays = compute_evolution_and_revisions(
-        record, truth_poses, A_init, bucket_s=bucket_s, imu_in_base_xyz=imu_vec
+        record, truth_poses, A_init, bucket_s=bucket_s, T_sensor_body=T_imu_base
     )
     arrays.update(l23_arrays)
 
@@ -963,10 +1016,16 @@ def evaluate_replay(
         },
         "alignment": {
             "init_window_s": float(init_window_s),
-            "eval_origin": "base_via_imu_in_base" if has_offset else "estimated_origin",
+            "eval_origin": "calibrated_body" if calibration else ("base_via_imu_in_base" if has_offset else "estimated_origin"),
             "imu_in_base_xyz": imu_vec.tolist(),
             "A_init": A_init.tolist(),
         },
+        "trajectory_type": stages,
+        "consistency": consistency,
+        "calibration_digest": calibration.digest if calibration else None,
+        "scoring_as_of_ns": calibration.scoring_as_of_ns if calibration else scoring_as_of_ns,
+        "T_sensor_body": T_imu_base.tolist(),
+        "T_reference_world": None if T_reference_world is None else np.asarray(T_reference_world).tolist(),
         "layer1_init_se3": layer1_init,
         "layer1_umeyama_se3": layer1_umeyama,
         **l23_summary,
@@ -1011,6 +1070,9 @@ def save_evaluation_bundle(
         stamps = arrays["stamps_s"]
         write_tum_trajectory(tum_dir / "truth.tum", stamps, arrays["truth_poses"])
         for name in ("frontend", "online_adopted", "online_graph", "final"):
+            raw_key = f"{name}_raw_poses"
+            if raw_key in arrays:
+                write_tum_trajectory(tum_dir / f"{name}_raw.tum", stamps, arrays[raw_key])
             key = f"{name}_aligned_init_poses"
             if key in arrays:
                 write_tum_trajectory(tum_dir / f"{name}.tum", stamps, arrays[key])
