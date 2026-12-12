@@ -16,8 +16,8 @@ from embodied_navigation.localization_mapping.backend.pose_graph import invert
 
 from ..causal_memory import CausalMemoryLedger, ImmutableObservation, InstanceObservationLink
 from ..core import validate_rigid_pose
-from ..memory_ir import EntityObservationEvent, FourDTrackView
-from .history import track_entries, track_hint, track_transition
+from ..memory_ir import EntityObservationEvent, FourDTrackView, MapEvidenceView
+from .history import handoff_entry, track_entries, track_hint, track_transition
 from .kinematics import (
     estimate_background_shift,
     evaluate_free_ray_visibility,
@@ -66,7 +66,7 @@ class TrackingAssociations:
     next_instance_idx: int = 1
 
     @contextmanager
-    def staging(self):
+    def staging(self, *, commit=True):
         draft = TrackingAssociations(
             static_anchors=ChainMap({}, self.static_anchors),
             track_to_instance=ChainMap({}, self.track_to_instance),
@@ -76,6 +76,8 @@ class TrackingAssociations:
             next_entry_idx=self.next_entry_idx, next_instance_idx=self.next_instance_idx,
         )
         yield draft
+        if not commit:
+            return
         self.static_anchors.update(draft.static_anchors.maps[0])
         self.track_to_instance.update(draft.track_to_instance.maps[0])
         self.obs_to_instance.update(draft.obs_to_instance.maps[0])
@@ -115,10 +117,10 @@ class FourDObjectTracker:
                     self._associations.next_entry_idx = max(self._associations.next_entry_idx, int(suffix) + 1)
 
     @contextmanager
-    def tracking_batch(self):
+    def tracking_batch(self, *, commit=True):
         """使查询与多实体写入共享同一隔离边界，嵌套关联操作沿用外层试算。"""
-        with self.ledger.transaction(), self._associations.staging() as associations:
-            with self.ledger.tracking_batch() as ledger:
+        with self.ledger.transaction(), self._associations.staging(commit=commit) as associations:
+            with self.ledger.tracking_batch(commit=commit) as ledger:
                 yield TrackingFrame(ledger, associations, self.config, self._owns_default_ledger)
 
     def _record_obs_instance(self, obs_id: str, iid: str) -> None:
@@ -266,6 +268,9 @@ class FourDObjectTracker:
         pose_revision: int,
         as_of_ns: int | None,
     ) -> np.ndarray:
+        if ent.event_kind == "map_handoff":
+            pose = self.ledger.resolve_submap_pose(ent.submap_id, pose_revision=pose_revision, as_of_ns=as_of_ns)
+            return pose.T_world_submap @ ent.T_submap_obj
         T_wo, _ = self.ledger.resolve_observation_world_pose(
             ent.observation_id, pose_revision=pose_revision, as_of_ns=as_of_ns
         )
@@ -1126,22 +1131,33 @@ class FourDObjectTracker:
         with self.ledger.transaction():
             return self._associations.obs_to_instances.get(observation_id, ())
 
-    @atomic_tracking
     def query_state(
-        self,
-        *,
-        as_of_ns: int | None = None,
-        pose_revision: int | None = None,
-        movable_class: str | None = None,
-        include_stale: bool = True,
-        eval_time_ns: int | None = None,
+        self, *, as_of_ns: int | None = None, pose_revision: int | None = None, movable_class: str | None = None,
+        include_stale: bool = True, eval_time_ns: int | None = None,
     ) -> dict[str, Any]:
-        """Strictly causal query under single ``pose_revision`` with zero future leakage."""
+        """固定当前事务读取历史；可见的延迟观测仅在独立的临时帧内预演。"""
         cutoff = None if as_of_ns is None else _require_nonneg_int(as_of_ns, "as_of_ns")
-        self._flush_deferred_observations(cutoff)
+        args = (cutoff, pose_revision, movable_class, include_stale, eval_time_ns)
+        with self.ledger.transaction():
+            if any(cutoff is None or obs.system_learned_ns <= cutoff
+                   for obs, _ in self._associations.deferred_observations):
+                with FourDObjectTracker.tracking_batch(self, commit=False) as draft:
+                    return draft.preview_deferred_state(*args)
+            return self._materialize_state(*args)
+
+    def _materialize_state(self, cutoff, pose_revision, movable_class, include_stale, eval_time_ns):
         rev = self._resolve_active_pose_revision(pose_revision=pose_revision, as_of_ns=cutoff)
         grouped = self._causal_entries_by_instance(as_of_ns=cutoff, pose_revision=rev)
 
+        map_view = self.ledger.memory_log.slice(cutoff, rev).materialize(MapEvidenceView())
+        handoffs = map_view.object_handoffs()
+        for event in handoffs:
+            entry = handoff_entry(event, map_view.measurements)
+            entries = grouped.get(entry.instance_id, ())
+            if not entries or entries[-1].system_learned_ns <= entry.system_learned_ns:
+                grouped[entry.instance_id] = [entry]
+
+        centers = {}
         instances: list[FourDInstanceSnapshot] = []
         for iid, entries in grouped.items():
             snap = self._build_snapshot(
@@ -1155,6 +1171,12 @@ class FourDObjectTracker:
                 continue
             if not include_stale and snap.last_existence_evidence == "observed_empty_at_old_pose":
                 continue
+            latest = entries[-1]
+            local_pose = latest.T_submap_obj
+            if latest.event_kind != "map_handoff":
+                obs = self.ledger.get_observation(latest.observation_id)
+                local_pose = obs.T_submap_obs @ local_pose
+            centers[iid] = tuple(local_pose[:3, 3])
             instances.append(snap)
 
         return {
@@ -1162,6 +1184,9 @@ class FourDObjectTracker:
             "as_of_ns": cutoff,
             "pose_revision": rev,
             "instances": instances,
+            "map_handoffs": handoffs,
+            "withdrawn_handoffs": tuple(map_view.withdrawn_handoffs),
+            "anchor_local_centers": centers,
         }
 
     def query_instance(
@@ -1241,6 +1266,11 @@ class TrackingFrame(FourDObjectTracker):
         self._associations = associations
         self.config = config
         self._owns_default_ledger = owns_default_ledger
+
+    def preview_deferred_state(self, cutoff, *args):
+        """只在隔离帧内关联已到可知时刻的观测，供旧查询接口预演。"""
+        self._flush_deferred_observations(cutoff)
+        return self._materialize_state(cutoff, *args)
 
     @contextmanager
     def tracking_batch(self):

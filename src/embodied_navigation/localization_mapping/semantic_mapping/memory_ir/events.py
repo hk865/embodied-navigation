@@ -1,50 +1,15 @@
-"""时空记忆的五类不可变事实，几何量始终保留在采集坐标系。"""
+"""时空记忆的不可变事实，几何量始终保留在采集坐标系。"""
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
 from typing import Union
 
-import numpy as np
-
 from embodied_navigation.common.frozen_payload import freeze
-from ..core import validate_rigid_pose
-
-
-DATACLASS_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
-
-
-class RigidTransform(tuple):
-    """按值比较的刚体矩阵，可直接参与矩阵乘法。"""
-
-    __slots__ = ()
-
-    def __new__(cls, matrix):
-        return super().__new__(cls, map(tuple, validate_rigid_pose(matrix).tolist()))
-
-    def __matmul__(self, other):
-        return np.asarray(self) @ other
-
-
-def nonnegative(value):
-    if type(value) is not int or value < 0:
-        raise ValueError("expected nonnegative integer")
-    return value
-
-
-def require_names(*values):
-    if not all(isinstance(value, str) and value.strip() for value in values):
-        raise ValueError("expected nonempty identifier")
-
-
-def vector(values):
-    xyz = tuple(float(x) for x in values)
-    if len(xyz) != 3 or not all(map(isfinite, xyz)):
-        raise ValueError("expected finite xyz")
-    return xyz
+from .map_events import LocalObjectMeasurementEvent, LocalRayBlockEvent, LocalSurfaceSupportEvent, MapDerivedEvent
+from .values import DATACLASS_SLOTS, RigidTransform, nonnegative, require_names, vector
 
 
 @dataclass(frozen=True, **DATACLASS_SLOTS)
@@ -56,10 +21,13 @@ class ObservationEvent:
     calib_ref: str
     media_refs: Mapping | tuple
     action_epoch: int
+    learned_ns: int | None = None
 
     def __post_init__(self):
         require_names(self.observation_id, self.submap_id, self.calib_ref)
         nonnegative(self.ts_ns)
+        if self.learned_ns is not None and nonnegative(self.learned_ns) < self.ts_ns:
+            raise ValueError("observation learned before capture")
         nonnegative(self.action_epoch)
         object.__setattr__(self, "T_submap_obs", RigidTransform(self.T_submap_obs))
         object.__setattr__(self, "media_refs", freeze(self.media_refs))
@@ -150,19 +118,26 @@ class TopologyEdgeEvent:
         object.__setattr__(self, "payload", freeze(self.payload))
 
 
-MemoryEvent = Union[ObservationEvent, SubmapPoseEvent, EntityObservationEvent, StateTransitionEvent, TopologyEdgeEvent]
+MemoryEvent = Union[ObservationEvent, SubmapPoseEvent, EntityObservationEvent, StateTransitionEvent, TopologyEdgeEvent,
+                    LocalSurfaceSupportEvent, LocalRayBlockEvent, LocalObjectMeasurementEvent, MapDerivedEvent]
 
 
 def available_ns(event: MemoryEvent) -> int:
+    if isinstance(event, ObservationEvent) and event.learned_ns is not None:
+        return event.learned_ns
     if isinstance(event, SubmapPoseEvent):
         return event.published_ns
-    if isinstance(event, EntityObservationEvent):
+    if isinstance(event, (LocalSurfaceSupportEvent, LocalRayBlockEvent, LocalObjectMeasurementEvent)):
+        return event.evidence.learned_ns
+    if isinstance(event, (EntityObservationEvent, MapDerivedEvent)):
         return event.learned_ns
     return event.ts_ns
 
 
 def required_pose_revision(event: MemoryEvent) -> int:
     """局部测量不绑定世界版本；依赖特定位姿推断的状态显式携带其修订下界。"""
+    if isinstance(event, MapDerivedEvent):
+        return event.basis_pose_revision
     if isinstance(event, (TopologyEdgeEvent, SubmapPoseEvent)):
         return event.pose_revision
     if isinstance(event, EntityObservationEvent):

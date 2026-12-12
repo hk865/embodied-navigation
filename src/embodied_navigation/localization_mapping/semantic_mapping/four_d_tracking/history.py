@@ -66,7 +66,7 @@ def track_entries(view: FourDTrackView, entity_id: str, pose_revision: int | Non
                 continue
             payload = dict(hint)
             for key in ("T_submap_obj", "points_local"):
-                if payload[key] is not None:
+                if payload.get(key) is not None:
                     payload[key] = np.asarray(payload[key], dtype=np.float64)
             entry = FourDStateEntry(
                 instance_id=event.entity_id, observation_id=event.observation_id,
@@ -94,3 +94,22 @@ def track_entries(view: FourDTrackView, entity_id: str, pose_revision: int | Non
             )
         entries[entry.entry_id] = entry
     return sorted(entries.values(), key=lambda e: (e.observation_time_ns, e.system_learned_ns, e.entry_id))
+
+
+def handoff_entry(event, measurements):
+    """沿用地图实例与存在段，逐出只证实旧位已空，速度仍待跟踪测量。"""
+    obj = event.payload
+    poses = [measurements[key] for key in event.source_event_ids if key in measurements]
+    positive = max(poses, key=lambda m: (m.evidence.observed_ns, m.evidence.event_id))
+    semantics = tuple(obj["semantic_p"])
+    label, score = max(semantics, key=lambda item: item[1], default=("unknown", 0.0))
+    pose = np.asarray(obj["T_K_object"], dtype=np.float64)
+    return FourDStateEntry(
+        entry_id=event.event_id, instance_id=event.target_id, observation_id=positive.evidence.observation_id,
+        observation_time_ns=obj["last_positive_ns"], system_learned_ns=event.learned_ns,
+        pose_revision=event.basis_pose_revision, submap_id=obj["anchor_id"], track_id=obj.get("track_ref"),
+        label=label, movable_class="unknown", current_motion_evidence="unknown",
+        last_existence_evidence="observed_empty_at_old_pose", local_center_xyz=tuple(pose[:3, 3]),
+        extent_xyz=tuple(2 * a for a in obj["half_axes_m"]), T_submap_obj=pose,
+        velocity_xyz_mps=(0.0, 0.0, 0.0), confidence=score, event_kind="map_handoff",
+    )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from embodied_navigation.common.geometry import point_to_segment_dist_2d
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any, Mapping, Sequence
 
@@ -217,6 +217,7 @@ class _SyncedInstanceRecord:
     existence_changes: tuple[tuple[int, int, bool], ...]
     last_observation_time_ns: int = 0
     last_system_learned_ns: int = 0
+    handoff_id: str | None = None
 
 
 class FourDMemoryBridge:
@@ -268,8 +269,9 @@ class FourDMemoryBridge:
         in_fov: bool | None = None,
         occluded: bool | None = None,
         within_range: bool | None = None,
+        basis_revision: int | None = None,
     ) -> SceneDelta | None:
-        dedup_key = (instance_id, delta_kind, reason, int(pose_revision), entry_id)
+        dedup_key = (instance_id, delta_kind, reason, pose_revision if basis_revision is None else basis_revision, entry_id)
         if dedup_key in self._emitted_keys:
             return None
         delta = stream.emit(
@@ -423,6 +425,21 @@ class FourDMemoryBridge:
                     submap_poses=submap_poses,
                 )
 
+        for old, withdrawal in state["withdrawn_handoffs"]:
+            prev = self._synced.get(old.target_id)
+            if prev is None or prev.handoff_id != old.event_id:
+                continue
+            # 保留旧版本的过期记录，回环撤回只改变从本次发布时间起的结论。
+            self._synced[old.target_id] = replace(
+                prev, handoff_id=None, existence_evidence="not_visible", pose_revision=withdrawal.basis_pose_revision,
+                last_system_learned_ns=withdrawal.learned_ns,
+                existence_changes=(*prev.existence_changes, (withdrawal.learned_ns, withdrawal.basis_pose_revision, False)),
+            )
+            if retriever is not None:
+                node = retriever.graph.get_node(f"inst:{old.target_id}")
+                if node is not None:
+                    node.metadata.update(stale=False, existence_evidence="not_visible")
+
         emitted: list[SceneDelta] = []
         marked_stale = 0
         refreshed_nodes = 0
@@ -448,15 +465,14 @@ class FourDMemoryBridge:
             # 遮挡与歧义只更新证据，同时保留上次实测锚点用于位移比较。
             unresolved = ev in ("not_visible", "pending_ambiguity")
             keep_anchor = unresolved and prev is not None
-            observation = tracker.ledger.get_observation(latest.observation_id)
-            anchor = observation.T_submap_obs @ latest.T_submap_obj
-            local_center = tuple(anchor[:3, 3])
+            local_center = state["anchor_local_centers"][snap.instance_id]
             current = _SyncedInstanceRecord(
                 existence_evidence=ev, pose_revision=rev,
                 world_center_xyz=prev.world_center_xyz if keep_anchor else snap.world_center_xyz,
                 submap_id=prev.submap_id if keep_anchor else latest.submap_id,
                 local_center_xyz=prev.local_center_xyz if keep_anchor else local_center,
                 last_observation_time_ns=ts_ns, last_system_learned_ns=learned_ns,
+                handoff_id=latest.entry_id if latest.event_kind == "map_handoff" else None,
                 existence_changes=tuple(
                     (e.system_learned_ns, e.pose_revision, e.last_existence_evidence == "observed_empty_at_old_pose")
                     for e in snap.history if e.last_existence_evidence not in ("not_visible", "pending_ambiguity")
@@ -492,6 +508,7 @@ class FourDMemoryBridge:
                     learned_ns=learned_ns,
                     confidence=max(0.85, 1.0 - float(snap.confidence)),
                     reason="observed_empty_at_old_pose",
+                    basis_revision=latest.pose_revision if latest.event_kind == "map_handoff" else None,
                     world_xyz=snap.world_center_xyz,
                     entry_id=latest.entry_id,
                     action_epoch=action_epoch,

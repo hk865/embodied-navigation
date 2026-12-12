@@ -36,7 +36,7 @@ from embodied_navigation.common.geometry import wrap_angle
 from embodied_navigation.common.runtime_io import atomic_write_json
 
 from .core import validate_rigid_pose
-from .memory_ir.log import event_key
+from .memory_ir.codec import extension_payload, restore_extensions
 from .memory_ir.log import LocalHistory
 from .memory_ir import (
     EntityObservationEvent, ObservationEvent, SpatioTemporalMemoryLog,
@@ -1070,15 +1070,16 @@ class CausalMemoryLedger:
         return self._lock
 
     @contextmanager
-    def frame_batch(self):
+    def frame_batch(self, *, commit=True):
         """暂存帧内的锚点位姿、观测、里程计、外观与实例，统一发布。"""
         with self._lock:
-            with self.memory_log.staging() as draft_log:
+            with self.memory_log.staging(commit=commit) as draft_log:
                 draft = copy.copy(self)
                 draft.memory_log = draft_log
                 draft.frame_indices = self.frame_indices.overlay()
                 yield draft
-            self.frame_indices.accept(draft.frame_indices)
+            if commit:
+                self.frame_indices.accept(draft.frame_indices)
 
     tracking_batch = frame_batch
 
@@ -1992,47 +1993,8 @@ class CausalMemoryLedger:
     # -- 序列化 --
 
     def _extension_payload(self) -> dict[str, Any]:
-        """仅序列化兼容格式尚未承载的运动学、反证与建筑拓扑。"""
-        hints = {}
-        order = []
-        extra = {}
-        for event in self.memory_log.slice():
-            order.append(list(event_key(event)))
-            if isinstance(event, ObservationEvent):
-                if event.observation_id in self._observations:
-                    continue
-                key = "observations"
-            elif isinstance(event, SubmapPoseEvent):
-                if any(r.pose_revision == event.pose_revision for r in self._submap_revisions.get(event.submap_id, ())):
-                    continue
-                key = "poses"
-            elif isinstance(event, EntityObservationEvent) and event.event_id not in self._instance_links:
-                key = "entities"
-            elif isinstance(event, EntityObservationEvent):
-                values = {k: as_payload(v) for k, v in (event.kinematics_hint or {}).items()
-                         if k not in {"instance_version", "existence_status"}}
-                if values:
-                    hints[event.event_id] = values
-                continue
-            elif isinstance(event, StateTransitionEvent):
-                if event.event_id.startswith("belief:") and event.event_id[7:] in self._belief_events:
-                    continue
-                if event.event_id.startswith("state:") and event.event_id[6:] in self._instance_links:
-                    continue
-                key = "states"
-            elif isinstance(event, TopologyEdgeEvent):
-                if ((event.kind == "odometry" and event.event_id.startswith("odometry:")
-                     and event.event_id.removeprefix("odometry:") in self._trajectory_chain)
-                        or (event.kind == "prior" and event.event_id.startswith("prior:")
-                            and event.event_id[6:] in self._priors)):
-                    continue
-                key = "topology"
-            extra.setdefault(key, []).append({f.name: as_payload(getattr(event, f.name)) for f in fields(event)})
-        if hints:
-            extra["hints"] = hints
-        if order:
-            extra["order"] = order
-        return {"memory_events": extra} if extra else {}
+        return extension_payload(self.memory_log, self._observations, self._submap_revisions, self._instance_links,
+                                 self._belief_events, self._trajectory_chain, self._priors)
 
     @_serialized
     def to_dict(self) -> dict[str, Any]:
@@ -2139,13 +2101,7 @@ class CausalMemoryLedger:
             ledger.record_deferred_discovery(DeferredScanDiscovery.from_dict(row))
         for row in data.get("belief_events", []):
             ledger.restore_belief_event(BeliefStateEvent.from_dict(row))
-        ledger.memory_log.append_batch([
-            *(EntityObservationEvent(**row) for row in extra.get("entities", ())),
-            *(StateTransitionEvent(**row) for row in extra.get("states", ())),
-            *(TopologyEdgeEvent(**row) for row in extra.get("topology", ())),
-        ])
-        if "order" in extra:
-            ledger.memory_log = ledger.memory_log.replay_order(extra["order"])
+        ledger.memory_log = restore_extensions(ledger.memory_log, extra)
         return ledger
 
     def save(self, path: str | Path) -> Path:

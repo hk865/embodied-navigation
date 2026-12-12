@@ -13,9 +13,14 @@ from .events import (
     DATACLASS_SLOTS, EntityObservationEvent, MemoryEvent, ObservationEvent, StateTransitionEvent,
     SubmapPoseEvent, TopologyEdgeEvent, available_ns, nonnegative, required_pose_revision,
 )
+from .map_events import LOCAL_MAP_EVENTS, LocalObjectMeasurementEvent, MapDerivedEvent
 
 
 def event_key(event):
+    if isinstance(event, LOCAL_MAP_EVENTS):
+        return "map", event.evidence.event_id
+    if isinstance(event, MapDerivedEvent):
+        return "map", event.event_id
     if isinstance(event, ObservationEvent):
         return "observation", event.observation_id
     if isinstance(event, SubmapPoseEvent):
@@ -145,6 +150,7 @@ class SpatioTemporalMemoryLog:
         self._positions = {}
         self._poses = {}
         self._entities = {}
+        self._boundaries = {0: (0, 0)}
         self._version = (0, 0)
         self.append_batch(events)
 
@@ -190,14 +196,52 @@ class SpatioTemporalMemoryLog:
                 index = self._positions.get(key)
                 return None if index is None else self._events[index]
 
+            def map_source(event_id):
+                key = "map", event_id
+                if key in pending:
+                    return pending[key]
+                index = self._positions.get(key)
+                return None if index is None else self._events[index]
+
+            checked_conclusions = set()
             for event in pending.values():
-                if isinstance(event, EntityObservationEvent):
+                if isinstance(event, LOCAL_MAP_EVENTS):
+                    ref = event.evidence
+                    source = observation(ref.observation_id)
+                    if (source is None or (source.ts_ns, source.submap_id, source.calib_ref) != (
+                            ref.observed_ns, ref.anchor_id, ref.calib_ref) or available_ns(source) > ref.learned_ns):
+                        raise ValueError(f"missing or mismatched map source: {ref.observation_id}")
+                elif isinstance(event, MapDerivedEvent):
+                    positive = []
+                    for source_id in event.source_event_ids:
+                        source = map_source(source_id)
+                        if not isinstance(source, LOCAL_MAP_EVENTS) or available_ns(source) > event.learned_ns:
+                            raise ValueError(f"missing or future derived source: {source_id}")
+                        if event.evidence_kind == "object_handoff" and isinstance(source, LocalObjectMeasurementEvent):
+                            if source.entity_id != event.target_id:
+                                raise ValueError("object handoff cites another entity")
+                            positive.append(source.evidence)
+                    if event.evidence_kind == "object_handoff" and (
+                        not any(ref.anchor_id == event.payload["anchor_id"] for ref in positive)
+                        or max(ref.observed_ns for ref in positive) != event.payload["last_positive_ns"]
+                    ):
+                        raise ValueError("object handoff must cite its entity's anchored positive measurements")
+                    for replaced_id in event.supersedes:
+                        replaced = map_source(replaced_id)
+                        if (not isinstance(replaced, MapDerivedEvent) or replaced_id == event.event_id
+                                or replaced.target_id != event.target_id or replaced.generation != event.generation
+                                or replaced.learned_ns > event.learned_ns
+                                or (("map", replaced_id) not in self._positions and replaced_id not in checked_conclusions)):
+                            raise ValueError(f"invalid superseded conclusion: {replaced_id}")
+                    checked_conclusions.add(event.event_id)
+                elif isinstance(event, EntityObservationEvent):
                     source = observation(event.observation_id)
-                    if source is None or source.ts_ns != event.ts_ns:
+                    if source is None or source.ts_ns != event.ts_ns or available_ns(source) > event.learned_ns:
                         raise ValueError(f"missing or mismatched source observation: {event.observation_id}")
                 elif isinstance(event, TopologyEdgeEvent) and event.kind == "odometry":
                     source, target = observation(event.src_id), observation(event.dst_id)
-                    if source is None or target is None or source.ts_ns > target.ts_ns or target.ts_ns > event.ts_ns:
+                    if source is None or target is None or source.ts_ns > target.ts_ns or max(
+                            available_ns(source), available_ns(target)) > event.ts_ns:
                         raise ValueError("odometry endpoints must be available at edge timestamp")
 
             inserted = tuple(pending.values())
@@ -210,41 +254,64 @@ class SpatioTemporalMemoryLog:
                     self._entities.setdefault(event.entity_id, []).append(index)
                 self._events.append(event)
             self._version = ts, revision
+            if inserted:
+                self._boundaries[len(self._events)] = self._version
             return inserted
 
-    def slice(self, as_of_ns: int | None = None, pose_revision: int | None = None) -> MemorySlice:
+    @property
+    def commit_boundaries(self):
+        """返回可签发快照的全部事务末端。"""
         with self._lock:
+            return tuple(sorted(self._boundaries))
+
+    def slice(self, as_of_ns: int | None = None, pose_revision: int | None = None, *,
+              end_offset: int | None = None) -> MemorySlice:
+        with self._lock:
+            end = len(self._events) if end_offset is None else nonnegative(end_offset)
+            if end not in self._boundaries or end > len(self._events):
+                raise ValueError("end_offset is not a committed transaction boundary")
             return MemorySlice(
                 None if as_of_ns is None else nonnegative(as_of_ns),
                 None if pose_revision is None else nonnegative(pose_revision),
-                len(self._events), self._events, self._positions, self._poses, self._entities, self._version,
+                end, self._events, self._positions, self._poses, self._entities, self._boundaries[end],
             )
 
     @contextmanager
-    def staging(self):
-        """在锁内试算整帧；新增事件仅在正常退出时一次追加到父日志。"""
+    def staging(self, *, commit=True):
+        """锁内试算整帧，正式写入只在正常退出时追加，查询预演直接丢弃。"""
         with self._lock:
             start = len(self._events)
             buffer = AppendBuffer(self._events)
             positions = ChainMap({}, self._positions)
             poses = LocalHistory({}, self._poses)
             entities = LocalHistory({}, self._entities)
-            draft = IndexedMemoryLog(buffer, positions, poses, entities, self._version, self._lock)
+            draft = IndexedMemoryLog(buffer, positions, poses, entities, self._version, self._lock,
+                                     ChainMap({}, self._boundaries))
             try:
                 yield draft
-                self.append_batch(buffer.additions)
+                if commit:
+                    self.append_batch(buffer.additions)
             finally:
                 # 返回给调用方的切片可以比试算活得更久；绑定父索引的末端以隔离后续正式写入。
                 for index in (positions, poses, entities):
                     index.maps[1] = PrefixIndex(index.maps[1], start)
 
-    def replay_order(self, keys):
+    def replay_order(self, keys, boundaries=None):
         """按持久化的事件顺序构造独立日志，保留同一时间戳下的写入先后。"""
         with self._lock:
             order = [tuple(key) for key in keys]
             if len(order) != len(self._positions) or set(order) != self._positions.keys():
                 raise ValueError("recorded event order does not match log contents")
-            return SpatioTemporalMemoryLog((self._events[self._positions[key]] for key in order), lock=self._lock)
+            ordered = tuple(self._events[self._positions[key]] for key in order)
+            if boundaries is None:
+                return SpatioTemporalMemoryLog(ordered, lock=self._lock)
+            ends = tuple(nonnegative(end) for end in boundaries)
+            if not ends or ends[0] != 0 or ends[-1] != len(order) or tuple(sorted(set(ends))) != ends:
+                raise ValueError("invalid recorded transaction boundaries")
+            restored = SpatioTemporalMemoryLog(lock=self._lock)
+            for start, end in zip(ends, ends[1:]):
+                restored.append_batch(ordered[start:end])
+            return restored
 
     def follow(self, view):
         return MemoryProjection(self, view)
@@ -256,7 +323,7 @@ class SpatioTemporalMemoryLog:
                 list(self._events), dict(self._positions),
                 {key: list(values) for key, values in self._poses.items()},
                 {key: list(values) for key, values in self._entities.items()},
-                self._version, RLock() if lock is None else lock,
+                self._version, RLock() if lock is None else lock, dict(self._boundaries),
             )
 
 
@@ -318,10 +385,11 @@ class LocalHistory(ChainMap):
 class IndexedMemoryLog(SpatioTemporalMemoryLog):
     """复用已校验的事实和索引创建分支，跳过重放与特征重建。"""
 
-    def __init__(self, buffer, positions, poses, entities, version, lock):
+    def __init__(self, buffer, positions, poses, entities, version, lock, boundaries):
         self._lock = lock
         self._events = buffer
         self._positions = positions
         self._poses = poses
         self._entities = entities
         self._version = version
+        self._boundaries = boundaries

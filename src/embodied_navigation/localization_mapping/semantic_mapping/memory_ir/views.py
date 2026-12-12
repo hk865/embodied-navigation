@@ -12,6 +12,8 @@ from .events import (
     SubmapPoseEvent, TopologyEdgeEvent, available_ns,
 )
 
+from .map_events import LocalObjectMeasurementEvent, MapDerivedEvent
+
 
 class MemoryView(Protocol):
     def apply(self, events: Iterable[MemoryEvent]) -> None: ...
@@ -26,6 +28,30 @@ class EventView:
 
     def on_pose_revision(self, rev, poses):
         self.pose_revision = rev
+
+
+class MapEvidenceView(EventView):
+    """在固定前缀内保留物体来源及当前有效的派生结论。"""
+
+    def __init__(self):
+        self.measurements = {}
+        self.conclusions = {}
+        self.withdrawn_handoffs = []
+
+    def apply(self, events):
+        for event in events:
+            if isinstance(event, LocalObjectMeasurementEvent):
+                self.measurements[event.evidence.event_id] = event
+            elif isinstance(event, MapDerivedEvent):
+                for key in event.supersedes:
+                    old = self.conclusions.pop(key, None)
+                    if old is not None and old.evidence_kind == "object_handoff":
+                        self.withdrawn_handoffs.append((old, event))
+                if event.evidence_kind != "retracted":
+                    self.conclusions[event.event_id] = event
+
+    def object_handoffs(self):
+        return tuple(event for event in self.conclusions.values() if event.evidence_kind == "object_handoff")
 
 
 class FourDTrackView(EventView):

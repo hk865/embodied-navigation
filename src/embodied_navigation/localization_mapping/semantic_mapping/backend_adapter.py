@@ -7,11 +7,15 @@ import math
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Protocol
 
 import numpy as np
 
 from ..backend.map_store import MapStore
+from ..verified_map.contracts import MapEvidenceSink
+from ..verified_map.types import EvidenceRef, FrameEvidenceBatch, PoseRevisionBatch, SnapshotKey, VerifiedMapSnapshot
+from .memory_ir.events import ObservationEvent
+from .memory_ir.map_events import LocalRayBlockEvent, RaySample
 from .core import validate_rigid_pose
 from .scene_graph import KeyframeSceneGraph
 
@@ -360,6 +364,51 @@ def build_scene_graph_from_map_dir(
     )
 
 
+class ArchiveMapSink(MapEvidenceSink, Protocol):
+    """导入旧图时同时核对写入会话的身份，防止把第一笔位姿发到另一个地图。"""
+
+    def latest(self) -> VerifiedMapSnapshot: ...
+
+
+def import_map_store_centroids(
+    store: MapStore, sink: ArchiveMapSink, *, base: SnapshotKey, pose_revision: int,
+    published_ns: int, batch_id: str,
+):
+    """按档案的可知时间导入一个历元的已存质心，每个关键帧保留独立捕获与宿主。
+
+    以同一初始快照键和批号可重试整次导入。档案中的世界位姿属于所载地图版本，
+    局部降采样点只代表已有命中；逐束原点、原始点数与未保存的自由空间均不可恢复。
+    """
+    target = sink.latest().key
+    if (target.map_id, target.session_id, target.epoch, target.config_digest) != (
+            base.map_id, base.session_id, base.epoch, base.config_digest):
+        raise ValueError("archive base belongs to a different map session")
+    keys = sorted(key for key in store.keyframes if key[0] == base.epoch)
+    if not keys:
+        return ()
+    if published_ns < max(store.keyframes[key].stamp_ns for key in keys):
+        raise ValueError("archive publication precedes its observations")
+    poses = {_key_to_id(key): store.poses[key] for key in keys}
+    receipts = [sink.publish_poses(PoseRevisionBatch(
+        batch_id + "/poses", base.pose_revision, pose_revision, published_ns, poses, "map_store_archive",
+    ))]
+    for key in keys:
+        frame = store.keyframes[key]
+        anchor = _key_to_id(key)
+        # 已保存质心的采集身份只依赖原始关键帧，读取同一档案不会制造新的独立捕获。
+        capture = f"map-store/{anchor}"
+        calibration = f"{capture}/T_body_lidar"
+        observation = ObservationEvent(capture, frame.stamp_ns, anchor, frame.T_body_lidar, calibration, {},
+                                       0, learned_ns=published_ns)
+        ref = EvidenceRef(f"{capture}/centroids", capture, capture, anchor, frame.stamp_ns, published_ns,
+                          "map_store_centroid", calibration)
+        samples = tuple(RaySample(str(i), None, tuple(point)) for i, point in enumerate(frame.points_body()))
+        batch = FrameEvidenceBatch(base.map_id, base.session_id, f"{batch_id}/{anchor}", capture, (observation,),
+                                   ray_blocks=(LocalRayBlockEvent(ref, samples),))
+        receipts.append(sink.submit_frame(batch))
+    return tuple(receipts)
+
+
 def sync_backend_loop_update(
     scene_graph: KeyframeSceneGraph,
     poses_by_key: dict,
@@ -368,12 +417,23 @@ def sync_backend_loop_update(
     revision: int | None = None,
     anchor_to_keyframe_map: dict[str, Any] | None = None,
     T_keyframe_sensor: Any = None,
+    map_sink: MapEvidenceSink | None = None,
+    pose_batch: PoseRevisionBatch | None = None,
 ) -> dict[str, Any]:
-    """Atomically validate and apply backend loop-closure poses to KeyframeSceneGraph and LayeredMap."""
+    """校验同一份回环位姿，先发布权威修订，再更新场景图与可选分层图。"""
     updated_poses = {
         _key_to_id(key): np.array(validate_rigid_pose(pose), dtype=np.float64, copy=True)
         for key, pose in poses_by_key.items()
     }
+    if (map_sink is None) != (pose_batch is None):
+        raise ValueError("map sink and pose publication metadata must be supplied together")
+    if pose_batch is not None:
+        if revision is not None and revision != pose_batch.pose_revision:
+            raise ValueError("inconsistent map and scene revisions")
+        if (updated_poses.keys() != pose_batch.anchor_poses.keys()
+                or any(not np.array_equal(value, pose_batch.anchor_poses[key]) for key, value in updated_poses.items())):
+            raise ValueError("scene and map must publish the same keyframe transforms")
+        revision = pose_batch.pose_revision
     normalized_map, default_ext, per_anchor_ext = _normalize_anchor_inputs(
         anchor_to_keyframe_map, T_keyframe_sensor
     )
@@ -419,7 +479,8 @@ def sync_backend_loop_update(
                 )
             anchor_updates.append((anchor_id, T_map_sensor))
 
-    # Commit phase: all validations succeeded, so both graphs mutate together.
+    # 地图拒收修订时保留场景图和分层图的原版本。
+    receipt = map_sink.publish_poses(pose_batch) if map_sink is not None else None
     if normalized_map:
         scene_graph.anchor_to_keyframe_map.update(normalized_map)
     if default_ext is not None:
@@ -435,5 +496,7 @@ def sync_backend_loop_update(
         for anchor_id, T_map_sensor in anchor_updates:
             layered_map.update_anchor(anchor_id, T_map_sensor, revision=target_revision)
         summary["revision"] = target_revision
+    if receipt is not None:
+        summary.update(revision=receipt.pose_revision, end_offset=receipt.end_offset)
     summary["synced_anchors"] = len(anchor_updates)
     return summary

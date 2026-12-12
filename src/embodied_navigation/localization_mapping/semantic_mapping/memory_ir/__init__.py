@@ -4,15 +4,19 @@ from .events import (
     EntityObservationEvent, MemoryEvent, ObservationEvent, StateTransitionEvent,
     SubmapPoseEvent, TopologyEdgeEvent,
 )
+from .map_events import (
+    LocalObjectMeasurementEvent, LocalRayBlockEvent, LocalSurfaceSupportEvent, MapDerivedEvent, RaySample,
+)
 from .log import MemorySlice, SpatioTemporalMemoryLog
 from .views import (
-    FourDTrackView, MemoryView, OccupancyGridView, OfflineMeshReconView,
+    FourDTrackView, MapEvidenceView, MemoryView, OccupancyGridView, OfflineMeshReconView,
     RetrievalIndexView, StopVerificationView, TopologyRegionView,
 )
 
 __all__ = [
     "EntityObservationEvent", "FourDTrackView", "MemoryEvent", "MemorySlice",
-    "MemoryView", "ObservationEvent", "OccupancyGridView", "OfflineMeshReconView",
+    "LocalObjectMeasurementEvent", "LocalRayBlockEvent", "LocalSurfaceSupportEvent", "MapDerivedEvent", "RaySample",
+    "MapEvidenceView", "MemoryView", "ObservationEvent", "OccupancyGridView", "OfflineMeshReconView",
     "RetrievalIndexView", "SpatioTemporalMemoryLog", "StateTransitionEvent",
     "StopVerificationView", "SubmapPoseEvent", "TopologyEdgeEvent", "TopologyRegionView",
 ]
