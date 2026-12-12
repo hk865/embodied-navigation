@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 import hashlib
 import json
 from typing import Any, Mapping, Optional, Protocol
+from uuid import uuid4
 
 import numpy as np
 
 from ...common.geometry import transform_points
-from ...common.runtime_io import atomic_write_text
+from ...common.runtime_io import atomic_write_json, atomic_write_text, load_json
+from .map_store import _map_lock
 from .surfaces import historical_plane_covariance, model_surfaces
 
 
@@ -199,24 +202,62 @@ def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beam
 class MapCoreBridge:
     """读者只持有整帧固定的切片，写者依赖核心收据完成跨版本交接。"""
 
-    def __init__(self, view: UnifiedMapView, sink: MapEvidenceSink, *, layout_for_snapshot=None):
+    def __init__(self, view: UnifiedMapView, sink: MapEvidenceSink, *, layout_for_snapshot=None,
+                 evidence_view=None, reference_snapshot=None):
         self.view = view
+        self.evidence_view = view if evidence_view is None else evidence_view
+        self.reference_snapshot = reference_snapshot
+        self._trajectory_prefix = ""
         self.sink = sink
         self.layout_for_snapshot = layout_for_snapshot
-        self.lifecycle = getattr(getattr(view, "settings", None), "lifecycle", None)
+        self.lifecycle = getattr(getattr(self.evidence_view, "settings", None), "lifecycle", None)
+
+    @classmethod
+    def with_available_layout(cls, view, sink, **kwargs):
+        """组装运行时可用的房间星座供给；独立部署仍可直接使用地图几何。"""
+        try:
+            from ..semantic_mapping.layout import layout
+        except ModuleNotFoundError as error:
+            if error.name != "embodied_navigation.localization_mapping.semantic_mapping.layout":
+                raise
+            layout = None
+        return cls(view, sink, layout_for_snapshot=layout, **kwargs)
+
+    def for_prior_session(self):
+        """保留先验的完整只读前缀；共享写核时给新轨迹分配独立锚及采集身份。"""
+        branch = copy(self)
+        if branch.reference_snapshot is None:
+            branch.reference_snapshot = self.view.latest()
+        if self.evidence_view is self.view and not branch._trajectory_prefix:
+            branch._trajectory_prefix = f"trajectory:{uuid4().hex}:"
+        return branch
+
+    def local_id(self, identity):
+        return self._trajectory_prefix + identity
+
+    def reference(self):
+        return self.view.latest() if self.reference_snapshot is None else self.reference_snapshot
 
     def freeze(self, available_ns):
-        current = self.view.latest()
+        if self.reference_snapshot is None:
+            return self.freeze_evidence(available_ns)
+        key = self.reference_snapshot.key
+        if key.as_of_ns <= available_ns:
+            return self.reference_snapshot
+        return self.view.slice(available_ns, key.pose_revision, end_offset=key.end_offset)
+
+    def freeze_evidence(self, available_ns):
+        current = self.evidence_view.latest()
         if current.key.as_of_ns <= available_ns:
             return current
-        return self.view.slice(available_ns, current.key.pose_revision, end_offset=current.key.end_offset)
+        return self.evidence_view.slice(available_ns, current.key.pose_revision, end_offset=current.key.end_offset)
 
     def submit(self, batch):
         return self.sink.submit_frame(batch)
 
     def publish(self, poses, stamp_ns, stage, *, parent=None):
         """只修订发生变化的锚；核心负责过期父版本检查与持久化。"""
-        current = self.view.latest() if parent is None else parent
+        current = self.evidence_view.latest() if parent is None else parent
         matrices = {key: as_matrix(pose) for key, pose in poses.items()
                     if key not in current.anchors or not np.array_equal(current.anchors[key], pose)}
         if not matrices:
@@ -236,7 +277,7 @@ class MapCoreBridge:
 
     def export_frontend(self, directory, T_world_odom, *, source_epoch=None, range_sigma_m=0.03):
         """一次替换整份前端快照，包含空快照以立即撤回已失效支撑。"""
-        snapshot = self.view.latest()
+        snapshot = self.reference()
         surfaces = []
         for surface in snapshot.surfaces:
             if surface.state != "verified":
@@ -262,3 +303,28 @@ def sufficient_snapshot_coverage(snapshot):
     """覆盖不足或核心截断时，不把尚未搜索的结构计作物理退化。"""
     incomplete = {"unlocated_anchor", "missing_split_members", "truncated"}
     return not incomplete.intersection(snapshot.coverage.missing_reasons)
+
+def open_runtime_map_bridge(args, core_type):
+    """重定位在持久只读先验上查询；原始证据写进与当前采集目录绑定的独立地图会话。"""
+    settings = dict(frame_id=args.world_frame, clock_id="sensor")
+    source = core_type(args.map_id, args.session_id, storage_dir=args.verified_map_dir, **settings)
+    if args.prior_map is None:
+        return MapCoreBridge.with_available_layout(source, source)
+    directory = args.spool / "verified_trajectory"
+    if directory.resolve() == args.verified_map_dir.resolve():
+        raise ValueError("当前轨迹与先验地图的持久目录重合")
+    directory.mkdir(parents=True, exist_ok=True)
+    with _map_lock(directory, exclusive=True):
+        binding = directory / "reference.json"
+        reference = source.latest()
+        if binding.is_file():
+            record = load_json(binding)
+            key = record["reference"]
+            reference = source.slice(key["as_of_ns"], key["pose_revision"], end_offset=key["end_offset"])
+            if key_fields(reference.key) != key:
+                raise ValueError("已冻结的先验地图前缀无法恢复")
+        else:
+            record = dict(reference=key_fields(reference.key), session_id=f"trajectory:{uuid4().hex}")
+            atomic_write_json(binding, record)
+    current = core_type(args.map_id, record["session_id"], storage_dir=directory, **settings)
+    return MapCoreBridge.with_available_layout(source, current, evidence_view=current, reference_snapshot=reference)

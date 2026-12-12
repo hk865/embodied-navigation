@@ -58,11 +58,11 @@ class RawScanSpool:
         self.pending = 0
         self.committed = 0
         self._seen_keys = set()
-        identity = bridge.view.latest().key
+        identity = bridge.evidence_view.latest().key
         with self._odometry:
             self._odometry.execute("CREATE TABLE IF NOT EXISTS session (map_id TEXT, session_id TEXT)")
             known = self._odometry.execute("SELECT map_id, session_id FROM session").fetchone()
-            value = (identity.map_id, identity.session_id)
+            value = (identity.map_id, bridge.local_id(identity.session_id))
             if known is None:
                 self._odometry.execute("INSERT INTO session VALUES (?,?)", value)
             elif known != value:
@@ -148,7 +148,7 @@ class RawScanSpool:
         limits[rays["clear"] == 0] = 0.0
         beams = BeamEvidence(endpoints, origins, times - ref_ns, limits, rays["index"],
                              self.config.adaptive_geometry.range_sigma_m, unobstructed)
-        anchor = capture_anchor(frame.key)
+        anchor = self.bridge.local_id(capture_anchor(frame.key))
         capture = metadata["capture_id"]
         if capture != f"lidar:{epoch}:{stamp}":
             raise ValueError("扫描身份与原始采集戳不匹配")
@@ -156,7 +156,7 @@ class RawScanSpool:
         calibration = json.dumps([metadata["frame_id"], metadata["T_body_lidar"]], separators=(",", ":"))
         T_anchor_capture = T_anchor_odom @ motion.pose_at((ref_ns - base_ns) * 1e-9)
         return build_frame_batch(
-            snapshot.key, capture, anchor, ref_ns, learned, calibration, beams, np.asarray(snapshot.anchors[anchor]),
+            snapshot.key, self.bridge.local_id(capture), anchor, ref_ns, learned, calibration, beams, np.asarray(snapshot.anchors[anchor]),
             self.config.surface, source_kind="raw_lidar", T_anchor_capture=T_anchor_capture, lifecycle=self.bridge.lifecycle)
 
     def drain(self, store, *, through_ns=None):
@@ -199,8 +199,8 @@ class RawScanSpool:
             if frame is None:
                 self.pending += 1
                 return
-            snapshot = self.bridge.view.latest()
-            if capture_anchor(frame.key) not in snapshot.anchors:
+            snapshot = self.bridge.evidence_view.latest()
+            if self.bridge.local_id(capture_anchor(frame.key)) not in snapshot.anchors:
                 self.pending += 1
                 return
             batch = self._prepare(directory, frame, snapshot)

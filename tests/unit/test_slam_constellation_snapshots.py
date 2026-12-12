@@ -2,13 +2,15 @@
 
 import unittest
 from types import SimpleNamespace as Record
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from types import ModuleType
 
 import numpy as np
 
 from embodied_navigation.localization_mapping.backend.config import BackendConfig
 from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
 from embodied_navigation.localization_mapping.backend.loop_proposer import LoopProposer
+from embodied_navigation.localization_mapping.backend.map_core_bridge import MapCoreBridge
 from embodied_navigation.localization_mapping.backend.map_store import MapStore
 from embodied_navigation.localization_mapping.backend.registration import IcpResult
 from embodied_navigation.localization_mapping.backend.scan_context import descriptor
@@ -37,6 +39,17 @@ def scene():
 
 
 class SnapshotConstellationTests(unittest.TestCase):
+    def test_runtime_uses_installed_layout_provider(self):
+        snapshot, room, _, _ = scene()
+        name = "embodied_navigation.localization_mapping.semantic_mapping.layout"
+        provider = ModuleType(name)
+        provider.layout = Mock(return_value=Record(snapshot_key=snapshot.key, rooms=[room],
+                                                  anchor_constellation=lambda room_id: room))
+        with patch.dict("sys.modules", {name: provider}):
+            bridge = MapCoreBridge.with_available_layout(Mock(), Mock())
+            self.assertEqual(bridge.constellations(snapshot), (room,))
+            provider.layout.assert_called_once_with(snapshot)
+
     def test_excludes_own_stale_unverified_and_movable_anchors(self):
         snap, room, obs, translation = scene()
         landmarks = StaticLandmarkMap()

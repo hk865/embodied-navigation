@@ -23,6 +23,7 @@ class MappingSession:
         self.frame_id = frame_id
         self.map_bridge = map_bridge
         self.scan_snapshot = None
+        self.evidence_snapshot = None
         self.pose_health = None
         self.scan_matrices = None
         self.subspace_hysteresis = SubspaceHysteresis()

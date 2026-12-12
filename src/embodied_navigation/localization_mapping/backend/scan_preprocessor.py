@@ -502,27 +502,30 @@ class ScanPreprocessor:
 
     def bootstrap_poses(self, poses, keyframe):
         """首个定位成功的关键帧使启动射线可见，后续解只随该宿主整体修订。"""
-        snapshot = self.state.scan_snapshot
+        snapshot = self.state.evidence_snapshot
+        local_id = self.state.map_bridge.local_id
         if keyframe is not None:
             epoch = keyframe.key[0]
             host = (keyframe.key, self._input_odom_pose)
             self._latest_capture_host[epoch] = host
-            if (epoch in self._unlocated_epochs or
-                    "unlocated_anchor" in snapshot.coverage.missing_reasons):
+            if (local_id(f"odom:{epoch}") not in snapshot.anchors and
+                    (epoch in self._unlocated_epochs or "unlocated_anchor" in snapshot.coverage.missing_reasons)):
                 self._bootstrap_hosts.setdefault(epoch, host)
-        return {f"odom:{epoch}": np.asarray(poses[capture_anchor(key)]) @ invert(odom)
-                for epoch, (key, odom) in self._bootstrap_hosts.items() if capture_anchor(key) in poses}
+        return {local_id(f"odom:{epoch}"): np.asarray(poses[local_id(capture_anchor(key))]) @ invert(odom)
+                for epoch, (key, odom) in self._bootstrap_hosts.items() if local_id(capture_anchor(key)) in poses}
 
     def _capture_anchor(self, frame):
-        snapshot = self.state.scan_snapshot
+        snapshot = self.state.evidence_snapshot
+        local_id = self.state.map_bridge.local_id
         epoch = frame.key[0]
         host = self._latest_capture_host.get(epoch)
-        if host is not None and capture_anchor(host[0]) in snapshot.anchors:
-            anchor = capture_anchor(host[0])
+        if host is not None and local_id(capture_anchor(host[0])) in snapshot.anchors:
+            anchor = local_id(capture_anchor(host[0]))
             return anchor, np.asarray(snapshot.anchors[anchor]), invert(host[1]) @ frame.T_odom_body
         # 启动原点有稳定身份，原始观测先落日志，首个可靠宿主在新事务里给它定位。
-        self._unlocated_epochs.add(epoch)
-        anchor = f"odom:{epoch}"
+        anchor = local_id(f"odom:{epoch}")
+        if anchor not in snapshot.anchors:
+            self._unlocated_epochs.add(epoch)
         initial = np.eye(4) if self.state._correction is None else self.state._correction
         return anchor, np.asarray(snapshot.anchors.get(anchor, initial)), frame.T_odom_body
 
@@ -555,7 +558,7 @@ class ScanPreprocessor:
         beams = BeamEvidence(points, origins, times, limits, np.asarray(samples),
                              cfg.adaptive_geometry.range_sigma_m, unobstructed)
         calib = hashlib.sha256(np.asarray(frame.T_body_lidar, dtype="<f8").tobytes()).hexdigest()
-        batch = build_frame_batch(self.state.scan_snapshot.key, frame.capture_id, anchor,
+        batch = build_frame_batch(self.state.evidence_snapshot.key, self.state.map_bridge.local_id(frame.capture_id), anchor,
                                   frame.stamp_ns, self.state.available_ns, calib, beams, world, cfg.surface, T_anchor_capture=T_anchor_capture,
                                   source_kind="lidar" if origins is not None else "lio_deskewed_map",
                                   lifecycle=self.state.map_bridge.lifecycle)
@@ -600,8 +603,9 @@ class ScanPreprocessor:
                 return None
             T_bl_inv = invert(keyframe.T_body_lidar)
             static_lidar = transform_points(T_bl_inv, filt.static_points_ref)
+            indices = np.asarray(keyframe.sample_indices or range(len(static_mask)))
             active_kf = replace(keyframe, points_lidar=static_lidar,
-                                sample_indices=tuple(map(int, np.flatnonzero(static_mask))))
+                                sample_indices=tuple(map(int, indices[static_mask])))
             self.state.counters["semi_static_voxels_evicted"] += len(filt.evicted_static_voxel_keys)
             if self.state.static_landmarks is not None:
                 self.state.current_static_persistence = self.state.dynamic_filter.query_voxel_persistence(

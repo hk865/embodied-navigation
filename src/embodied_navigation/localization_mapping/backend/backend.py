@@ -64,6 +64,8 @@ class SlamBackend(MappingSession):
         icp=icp_point_to_plane,
         global_solver=refine_poses_oriented_planar_ba,
     ):
+        if prior_map is not None and map_bridge is not None:
+            map_bridge = map_bridge.for_prior_session()
         super().__init__(config, prior_map, map_bridge=map_bridge, frame_id=frame_id)
         self.pending_publication = None
         self.scan_preprocessor = ScanPreprocessor(self, downsample=downsample)
@@ -174,7 +176,7 @@ class SlamBackend(MappingSession):
                 return dict(event, error="previous pose publication pending", retryable=True)
             return self._finish_publication()
         previous_correction = self._correction
-        checkpoint = (_FrameCheckpoint(self) if self.map_bridge is not None and self.prior is None else None)
+        checkpoint = _FrameCheckpoint(self) if self.map_bridge is not None else None
         try:
             self.available_ns = keyframe.stamp_ns if available_ns is None else available_ns
             if self.available_ns < keyframe.stamp_ns:
@@ -182,6 +184,8 @@ class SlamBackend(MappingSession):
             if self.pose_health is not None and self.pose_health.epoch != keyframe.key[0]:
                 self.subspace_hysteresis.reset()
             self.scan_snapshot = self.map_bridge.freeze(self.available_ns) if self.map_bridge is not None else None
+            self.evidence_snapshot = (self.map_bridge.freeze_evidence(self.available_ns)
+                                      if self.map_bridge is not None and self.prior is not None else self.scan_snapshot)
             self.scan_matrices = None
             if proprio_preint is not None:
                 if (
@@ -217,7 +221,7 @@ class SlamBackend(MappingSession):
                     self.source_frames.append(active_kf)
                     if len(self.source_frames) > keep_history:
                         self.source_frames = self.source_frames[-keep_history:]
-            if self.map_bridge is not None and self.prior is None:
+            if self.map_bridge is not None and (self.prior is None or self._tracking):
                 self.pending_publication = (active_kf, dict(event), health, previous_correction, checkpoint)
                 return self._finish_publication()
             self.pose_health = health
@@ -367,7 +371,7 @@ class SlamBackend(MappingSession):
             self._count_failure(status in (None, "rejected"))
         if status == "adopted":
             self._tracking, self._failures, self._since_check = True, 0, 0
-        if self._correction is not None:
+        if self._tracking and self._correction is not None:
             self.map.add(keyframe, self._correction @ keyframe.T_odom_body, desc)
         return {
             "search": search,
@@ -413,11 +417,12 @@ class SlamBackend(MappingSession):
 
     def publish_map_poses(self, stage, keyframe=None):
         """将本次已提交的全部变形锚一次提交，普通图计数不充当对外修订。"""
-        poses = {capture_anchor(k): pose for k, pose in self.optimizer.pending_poses.items()}
+        local_id = self.map_bridge.local_id
+        poses = {local_id(capture_anchor(k)): pose for k, pose in self.optimizer.pending_poses.items()}
         if keyframe is not None:
-            poses[capture_anchor(keyframe.key)] = self.map.poses[keyframe.key]
+            poses[local_id(capture_anchor(keyframe.key))] = self.map.poses[keyframe.key]
         poses.update(self.scan_preprocessor.bootstrap_poses(poses, keyframe))
-        parent = self.scan_snapshot if stage == "causal_online" else self.map_bridge.view.latest()
+        parent = self.evidence_snapshot if stage == "causal_online" else self.map_bridge.evidence_view.latest()
         if poses:
             receipt = self.map_bridge.publish(poses, self.available_ns, stage, parent=parent)
             self.optimizer.pending_poses.clear()

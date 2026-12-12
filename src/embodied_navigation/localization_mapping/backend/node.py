@@ -47,7 +47,7 @@ from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
-from .map_core_bridge import MapCoreBridge
+from .map_core_bridge import open_runtime_map_bridge
 from .raw_scan_spool import RawScanSpool
 from .odometry_output import corrected_odometry
 
@@ -107,9 +107,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--prior-map", type=Path)
     parser.add_argument("--save-map", type=Path)
-    parser.add_argument("--verified-map-dir", type=Path, help="共享地图的持久事务目录")
+    parser.add_argument("--verified-map-dir", type=Path, help="共享地图的持久事务目录；重定位时作只读先验，当前轨迹写入采集目录的 verified_trajectory")
     parser.add_argument("--map-id", help="冻结地图身份")
-    parser.add_argument("--session-id", help="本次地图会话身份")
+    parser.add_argument("--session-id", help="共享地图目录的会话身份")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--status-file", type=Path, default=None)
     parser.add_argument("--world-frame", default="map")
@@ -291,7 +291,7 @@ class BackendNode(Node):
         if self.raw_scans is None:
             return
         bridge = self.raw_scans.bridge
-        snapshot = bridge.view.latest()
+        snapshot = bridge.reference()
         correction = self.backend.T_world_odom
         transform = np.eye(4) if correction is None else correction
         state = (snapshot.key, self._frontend_epoch, transform.tobytes())
@@ -439,9 +439,7 @@ def main(argv=None) -> int:
                 raise
             print("共享地图实现尚未安装，原始扫描将保留在队列中。", file=sys.stderr)
         else:
-            core = VerifiedMapCore(args.map_id, args.session_id, frame_id=args.world_frame,
-                                   clock_id="sensor", storage_dir=args.verified_map_dir)
-            bridge = MapCoreBridge(core, core)
+            bridge = open_runtime_map_bridge(args, VerifiedMapCore)
     backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = BackendNode(args, backend)
