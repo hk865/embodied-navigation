@@ -25,8 +25,10 @@ def measured_snapshot(end_offset=1, far=False):
     key = SnapshotKey("building", "walk", 1, end_offset, 100, 2, "measured")
     def face(name, role, ring, normal):
         xyz = np.asarray(ring)
+        center = xyz.mean(axis=0)
         return SimpleNamespace(surface_id=name, anchor_id="capture", physical_group_id=name,
-                               normal_W=normal, center_W=xyz.mean(axis=0),
+                               normal_W=normal, center_W=center,
+                               offset_W=float(-np.dot(normal, center)),
                                support_bounds_W=(xyz.min(axis=0), xyz.max(axis=0)), local_polygon=ring,
                                holes=(), role=role, map_role="permanent", state="verified", first_ns=1,
                                plane_cov=None, evidence_ids=(name,))
