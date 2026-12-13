@@ -125,10 +125,11 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     pcl_wait_save.reset(new PointCloudXYZRGB());
     pcl_wait_save_intensity.reset(new PointCloudXYZI());
     voxelmap_manager.reset(new VoxelMapManager(voxel_config, voxel_map));
-    // 将 readParameters 阶段读取的统一地图门控参数注入已构造的 VoxelMapManager。
+    // 将 readParameters 阶段读取的统一地图门控与动静分流参数注入已构造的 VoxelMapManager。
     voxelmap_manager->unified_selection_enabled_ = unified_selection_enabled_;
     voxelmap_manager->unified_selection_cfg_.max_selected = unified_max_selected_;
     voxelmap_manager->unified_selection_cfg_.chi2_gate = unified_chi2_gate_;
+    voxelmap_manager->unified_dynamic_split_enabled_ = unified_dynamic_split_enabled_;
     vio_manager.reset(new VIOManager());
     root_dir = ROOT_DIR;
     initializeFiles();
@@ -146,16 +147,22 @@ LIVMapper::~LIVMapper() {
     }
     if (this->node && voxelmap_manager && voxelmap_manager->unified_frames_ > 0) {
         const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
+        const auto rev_sum = voxelmap_manager->unified_reversible_map_.lifecycle_summary();
         RCLCPP_INFO(
             this->node->get_logger(),
             "[UNIFIED_MAP_CORE] summary frames=%zu well_cond=%zu cov_deficit=%zu true_deg=%zu "
-            "avg_cand=%.1f avg_gated_out=%.1f avg_sel=%.1f zupt_fired=%zu zupt_cv_blocked=%zu",
+            "avg_cand=%.1f avg_gated_out=%.1f avg_sel=%.1f zupt_fired=%zu zupt_cv_blocked=%zu "
+            "dyn_box=%zu dyn_ray=%zu dyn_nis=%zu static_kept=%zu ghost_evicted=%zu "
+            "rev_kfs=%zu rev_verified=%zu rev_active=%zu rev_disputed=%zu rev_archived=%zu",
             voxelmap_manager->unified_frames_, voxelmap_manager->unified_well_cond_,
             voxelmap_manager->unified_cov_deficit_, voxelmap_manager->unified_true_deg_,
             voxelmap_manager->unified_total_cand_ / nf,
             voxelmap_manager->unified_total_gated_out_ / nf,
             voxelmap_manager->unified_total_sel_ / nf, unified_zupt_fired_,
-            unified_zupt_cv_blocked_);
+            unified_zupt_cv_blocked_, voxelmap_manager->dyn_box_pts_, voxelmap_manager->dyn_ray_pts_,
+            voxelmap_manager->dyn_nis_pts_, voxelmap_manager->static_kept_pts_,
+            voxelmap_manager->ghost_planes_evicted_, rev_sum.keyframes, rev_sum.verified,
+            rev_sum.active, rev_sum.disputed, rev_sum.archived);
     }
     try {
         stop_ingress(false);
@@ -278,6 +285,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<int>("unified_map.max_selected", 320);
     this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
     this->node->declare_parameter<bool>("unified_map.zupt_enabled", false);
+    this->node->declare_parameter<bool>("unified_map.dynamic_split_enabled", true);
 
     // get parameter
     this->node->get_parameter("common.lid_topic", lid_topic);
@@ -367,6 +375,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->get_parameter("unified_map.max_selected", unified_max_sel);
     this->node->get_parameter("unified_map.chi2_gate", unified_chi2);
     this->node->get_parameter("unified_map.zupt_enabled", unified_zupt_enabled_);
+    this->node->get_parameter("unified_map.dynamic_split_enabled", unified_dynamic_split_enabled_);
     unified_selection_enabled_ = unified_sel_en;
     unified_max_selected_ = static_cast<size_t>(std::max(32, unified_max_sel));
     unified_chi2_gate_ = std::max(4.0, unified_chi2);
@@ -581,6 +590,8 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
 
     pubNavigationCloud =
         this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_full", 10);
+    pubDynamicCloud =
+        this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/dynanav/slam/dynamic_cloud", 10);
     pubLaserCloudFullRes =
         this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 100);
     pubNormal = this->node->create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -1116,8 +1127,92 @@ void LIVMapper::handleLIO() {
         }
         fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
     }
-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
-    _pv_list = voxelmap_manager->pv_list_;
+    const V3D sensor_origin_W = _state.rot_end * extT + _state.pos_end;
+    voxelmap_manager->SeparateDynamicAndStaticPoints(sensor_origin_W);
+    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->static_pv_list_);
+    _pv_list = voxelmap_manager->static_pv_list_;
+
+    if (pubDynamicCloud && !voxelmap_manager->dynamic_points_world_.empty()) {
+        PointCloudXYZI dyn_cloud(voxelmap_manager->dynamic_points_world_.size(), 1);
+        for (size_t di = 0; di < voxelmap_manager->dynamic_points_world_.size(); ++di) {
+            const auto &dp = voxelmap_manager->dynamic_points_world_[di];
+            dyn_cloud.points[di].x = static_cast<float>(dp.x());
+            dyn_cloud.points[di].y = static_cast<float>(dp.y());
+            dyn_cloud.points[di].z = static_cast<float>(dp.z());
+            dyn_cloud.points[di].intensity = 1.0f;
+        }
+        sensor_msgs::msg::PointCloud2 dyn_msg;
+        pcl::toROSMsg(dyn_cloud, dyn_msg);
+        dyn_msg.header.frame_id = odom_frame;
+        dyn_msg.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
+        pubDynamicCloud->publish(dyn_msg);
+    }
+
+    // 按关键帧位移(>=0.5m)或旋转(>=0.2rad)将静态保留点簇写入 UnifiedReversibleMap 维持四态生命周期与 4D 区间。
+    const double kf_trans_m = (_state.pos_end - last_rev_kf_pos_).norm();
+    const double rot_trace =
+        std::clamp(0.5 * ((last_rev_kf_rot_.transpose() * _state.rot_end).trace() - 1.0), -1.0, 1.0);
+    const double kf_rot_rad = std::acos(rot_trace);
+    if (!has_last_rev_kf_ || kf_trans_m >= 0.5 || kf_rot_rad >= 0.2) {
+        embodied_navigation::unified_map::KeyframeObservationBatch rev_batch;
+        rev_batch.keyframe_id = next_rev_kf_id_++;
+        rev_batch.stamp_ns = std::llround(LidarMeasures.last_lio_update_time * 1e9);
+        rev_batch.T_W_I = Eigen::Isometry3d::Identity();
+        rev_batch.T_W_I.linear() = _state.rot_end;
+        rev_batch.T_W_I.translation() = _state.pos_end;
+        rev_batch.pose_valid = _state.pos_end.allFinite() && _state.rot_end.allFinite();
+        rev_batch.extrinsic_valid = true;
+        rev_batch.calibration_revision =
+            voxelmap_manager->unified_reversible_map_.current_metadata().calibration_revision;
+
+        const Eigen::Isometry3d T_I_W = rev_batch.T_W_I.inverse();
+        constexpr double inv_rev_vs = 2.0; // 0.50 m 共享表面网格
+        std::unordered_map<uint64_t, std::vector<Eigen::Vector3d>> grouped_pts_I;
+        grouped_pts_I.reserve(voxelmap_manager->static_pv_list_.size() / 4 + 16);
+        for (const auto &pv : voxelmap_manager->static_pv_list_) {
+            const int64_t vx = static_cast<int64_t>(std::floor(pv.point_w.x() * inv_rev_vs));
+            const int64_t vy = static_cast<int64_t>(std::floor(pv.point_w.y() * inv_rev_vs));
+            const int64_t vz = static_cast<int64_t>(std::floor(pv.point_w.z() * inv_rev_vs));
+            uint64_t sid = (static_cast<uint64_t>(vx) * 73856093ULL) ^
+                           (static_cast<uint64_t>(vy) * 19349663ULL) ^
+                           (static_cast<uint64_t>(vz) * 83492791ULL);
+            sid |= 1ULL;
+            grouped_pts_I[sid].push_back(T_I_W * pv.point_w);
+        }
+        rev_batch.lidar_clusters.reserve(grouped_pts_I.size());
+        const size_t ray_stride =
+            std::max<size_t>(1, grouped_pts_I.size() / static_cast<size_t>(512));
+        size_t cluster_idx = 0;
+        for (auto &kv : grouped_pts_I) {
+            if (kv.second.empty()) {
+                continue;
+            }
+            embodied_navigation::unified_map::KeyframeObservationBatch::SurfacePointsI sp;
+            sp.surface_id = kv.first;
+            sp.static_prior = 0.5;
+            if ((cluster_idx % ray_stride) == 0 && rev_batch.rays.size() < 512) {
+                embodied_navigation::unified_map::RawRayEvidence ray;
+                ray.keyframe_id = rev_batch.keyframe_id;
+                ray.surface_id = kv.first;
+                ray.stamp_ns = rev_batch.stamp_ns;
+                ray.origin_I = extT;
+                ray.hit_point_I = kv.second.front();
+                ray.is_hit = true;
+                ray.pose_valid = rev_batch.pose_valid;
+                ray.extrinsic_valid = true;
+                ray.in_fov = true;
+                ray.calibration_revision = rev_batch.calibration_revision;
+                rev_batch.rays.push_back(ray);
+            }
+            sp.points_I = std::move(kv.second);
+            rev_batch.lidar_clusters.push_back(std::move(sp));
+            ++cluster_idx;
+        }
+        voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
+        last_rev_kf_pos_ = _state.pos_end;
+        last_rev_kf_rot_ = _state.rot_end;
+        has_last_rev_kf_ = true;
+    }
 
     double t4 = omp_get_wtime();
 

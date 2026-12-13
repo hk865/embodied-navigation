@@ -6,7 +6,9 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -263,6 +265,17 @@ class UnifiedReversibleMap {
     get_raw_cluster(uint64_t surface_id, uint64_t keyframe_id) const;
     [[nodiscard]] std::vector<PresenceEpisode> get_presence_episodes(uint64_t surface_id) const;
 
+    // 统计四态生命周期各类别数量（用于在线遥测与单元检验）。
+    struct LifecycleSummary {
+        size_t keyframes = 0;
+        size_t candidate = 0;
+        size_t active = 0;
+        size_t verified = 0;
+        size_t disputed = 0;
+        size_t archived = 0;
+    };
+    [[nodiscard]] LifecycleSummary lifecycle_summary() const;
+
   private:
     struct InternalSurface {
         uint64_t surface_id = 0;
@@ -306,6 +319,69 @@ class UnifiedReversibleMap {
     std::map<uint64_t, Eigen::Isometry3d> keyframe_poses_;
     std::unordered_map<uint64_t, InternalSurface> surfaces_;
     std::vector<RawRayEvidence> ray_history_;
+};
+
+// 实时 10 Hz 前端体素动静分流与轻量射线穿空清理配置。
+struct RealtimeDynamicFilterConfig {
+    double voxel_size_m = 0.25;
+    size_t warmup_scans = 5;
+    uint32_t min_free_passes = 3;
+    uint32_t verify_static_hits = 4;
+    double ray_min_range_m = 0.8;
+    double ray_max_range_m = 22.0;
+    double ray_surface_margin_m = 0.45;
+    size_t max_sampled_rays = 768;
+    size_t min_cluster_points = 3;
+    size_t max_voxels = 250000;
+};
+
+// 单帧动静点分流结果与需要从前端八叉树逐出的幽灵平面中心。
+struct ScanSplitResult {
+    std::vector<uint8_t> is_dynamic;
+    size_t box_excluded_count = 0;
+    size_t nis_outlier_count = 0;
+    size_t free_space_dynamic_count = 0;
+    size_t static_kept_count = 0;
+    std::vector<Eigen::Vector3d> newly_evicted_centers_W;
+};
+
+// 前端实时 10 Hz 射线穿空 + 三态邻域保护动静分流器。
+class RealtimeDynamicFilter {
+  public:
+    explicit RealtimeDynamicFilter(RealtimeDynamicFilterConfig config = {});
+
+    // 因果查询点是否处于已知动态/已穿空域，同时受 1-ring Verified 静态邻域保护。
+    [[nodiscard]] bool is_known_dynamic_voxel(const Eigen::Vector3d &p_W) const noexcept;
+
+    // 基于上帧状态分类当前点云（防泄漏），随后用静态点更新命中并沿实测射线穿空更新状态。
+    ScanSplitResult classify_and_update(const Eigen::Vector3d &origin_W,
+                                        const std::vector<Eigen::Vector3d> &points_W,
+                                        const std::vector<uint8_t> &box_excluded,
+                                        const std::vector<uint8_t> &nis_outlier);
+
+    [[nodiscard]] size_t scan_count() const noexcept { return scan_count_; }
+    [[nodiscard]] size_t voxel_count() const noexcept { return voxels_.size(); }
+
+  private:
+    struct VoxelCell {
+        Eigen::Vector3d center_W = Eigen::Vector3d::Zero();
+        LifecycleState state = LifecycleState::Candidate;
+        uint32_t static_hits = 0;
+        uint32_t free_passes = 0;
+        uint32_t consecutive_free = 0;
+        uint32_t recovery_static_hits = 0;
+        size_t last_seen_scan = 0;
+    };
+
+    [[nodiscard]] VoxelKey voxel_of(const Eigen::Vector3d &p_W) const noexcept;
+    [[nodiscard]] Eigen::Vector3d voxel_center(const VoxelKey &key) const noexcept;
+    [[nodiscard]] bool has_verified_neighbor(const VoxelKey &key) const noexcept;
+    [[nodiscard]] bool voxel_is_verified(const VoxelKey &key) const noexcept;
+    void prune_far_voxels(const Eigen::Vector3d &origin_W);
+
+    RealtimeDynamicFilterConfig config_;
+    size_t scan_count_ = 0;
+    std::unordered_map<VoxelKey, VoxelCell, VoxelKeyHash> voxels_;
 };
 
 } // namespace embodied_navigation::unified_map

@@ -121,6 +121,9 @@ class MappingSession:
             "static_landmarks_evicted": 0,
             "static_landmark_candidates_proposed": 0,
             "static_landmark_loops_accepted": 0,
+            "dynamic_points_filtered": 0,
+            "static_points_kept": 0,
+            "dynamic_clusters_detected": 0,
         }
         self._correction: np.ndarray | None = None
         self._tracking = False
@@ -147,6 +150,8 @@ class MappingSession:
         self.current_static_obs: list[StaticLandmarkObs] = []
         self.current_static_persistence: np.ndarray | None = None
         self.last_match_constellation: bool = False
+        # 最近一帧预处理器检出的动态簇（关键帧机体系 (2, 3) AABB 列表，供 LVFT 发布使用）。
+        self.latest_dynamic_clusters_body: tuple[np.ndarray, ...] = ()
         if prior_map is not None:
             for key, desc in prior_map.descriptors.items():
                 self.index.add(key, desc)

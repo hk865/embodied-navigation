@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import replace
 import hashlib
 
@@ -566,7 +567,59 @@ class ScanPreprocessor:
         event["coverage_receipt"] = dict(batch_id=receipt.batch_id, end_offset=receipt.end_offset,
                                          pose_revision=receipt.pose_revision, rays=n, status=receipt.status)
 
+    @staticmethod
+    def _extract_dynamic_boxes_body(
+        dynamic_points_body: np.ndarray,
+        *,
+        voxel_m: float = 0.50,
+        min_points: int = 4,
+        max_clusters: int = 16,
+    ) -> tuple[np.ndarray, ...]:
+        """将机体系动态点按 0.50m 六连通体素聚簇并生成机体系 (2, 3) 包围盒。"""
+        pts = np.asarray(dynamic_points_body, dtype=np.float64).reshape(-1, 3)
+        if len(pts) < min_points:
+            return ()
+        finite_mask = np.all(np.isfinite(pts), axis=1)
+        pts = pts[finite_mask]
+        if len(pts) < min_points:
+            return ()
+        vkeys = np.floor(pts / voxel_m).astype(np.int64)
+        by_voxel: dict[tuple[int, int, int], list[int]] = {}
+        for idx, k in enumerate(vkeys.tolist()):
+            key = (k[0], k[1], k[2])
+            by_voxel.setdefault(key, []).append(idx)
+        visited: set[tuple[int, int, int]] = set()
+        clusters: list[tuple[int, np.ndarray]] = []
+        neighbors = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))
+        for start in by_voxel:
+            if start in visited:
+                continue
+            q = deque([start])
+            visited.add(start)
+            pt_indices: list[int] = []
+            while q:
+                cur = q.popleft()
+                pt_indices.extend(by_voxel[cur])
+                cx, cy, cz = cur
+                for dx, dy, dz in neighbors:
+                    nb = (cx + dx, cy + dy, cz + dz)
+                    if nb in by_voxel and nb not in visited:
+                        visited.add(nb)
+                        q.append(nb)
+            if len(pt_indices) < min_points:
+                continue
+            sub = pts[np.asarray(pt_indices, dtype=np.int64)]
+            lo = np.min(sub, axis=0)
+            hi = np.max(sub, axis=0)
+            extent = hi - lo
+            if float(np.max(extent)) < 0.10 or bool(np.any(extent > 4.5)):
+                continue
+            clusters.append((len(pt_indices), np.stack([lo, hi], axis=0)))
+        clusters.sort(key=lambda item: item[0], reverse=True)
+        return tuple(box for _, box in clusters[:max_clusters])
+
     def prepare(self, keyframe, event, point_times_s, trajectory):
+        self.state.latest_dynamic_clusters_body = ()
         self._input_odom_pose = keyframe.T_odom_body
         self.archive_scan(keyframe, event, point_times_s, trajectory)
         if len(keyframe.points_lidar) == 0:
@@ -595,8 +648,14 @@ class ScanPreprocessor:
             )
             static_mask = ~filt.dynamic_mask
             static_count = int(np.count_nonzero(static_mask))
-            event["dynamic_points_filtered"] = int(np.count_nonzero(filt.dynamic_mask))
+            dyn_count = int(np.count_nonzero(filt.dynamic_mask))
+            event["dynamic_points_filtered"] = dyn_count
             event["static_points_kept"] = static_count
+            self.state.counters["dynamic_points_filtered"] += dyn_count
+            self.state.counters["static_points_kept"] += static_count
+            clusters_body = self._extract_dynamic_boxes_body(filt.dynamic_points_ref)
+            self.state.latest_dynamic_clusters_body = clusters_body
+            self.state.counters["dynamic_clusters_detected"] += len(clusters_body)
             if static_count < 8:
                 event["skipped"] = True
                 event["skipped_reason"] = "insufficient_static_points"

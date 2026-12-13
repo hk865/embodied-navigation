@@ -428,6 +428,7 @@ class MapCoreBridge:
         writer=None,
         snapshot=None,
         as_of_ns_override=None,
+        extra_dynamic_boxes=(),
     ):
         """按世界系窗口与物理组分配面片预算，动态剔除盒独立扩容。"""
         from ..verified_map.live_shm import HEALTH_TRANSFORM_INVALID, LiveFrontendFeaturesShm
@@ -493,6 +494,17 @@ class MapCoreBridge:
                 lo, hi = track_box(knots, track.velocity_W, now)
             dynamic_boxes.append(dict(bounds_min=lo, bounds_max=hi, vel_xyz=track.velocity_W,
                                       valid_until_ns=-1 if until is None else int(until)))
+        if located and extra_dynamic_boxes:
+            for item in extra_dynamic_boxes:
+                lo = np.asarray(item["bounds_min"], dtype=np.float64)
+                hi = np.asarray(item["bounds_max"], dtype=np.float64)
+                if lo.shape != (3,) or hi.shape != (3,) or not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+                    continue
+                if np.any(lo > hi):
+                    continue
+                vel = np.asarray(item.get("vel_xyz", (0.0, 0.0, 0.0)), dtype=np.float64)
+                until_val = int(item.get("valid_until_ns", -1))
+                dynamic_boxes.append(dict(bounds_min=lo, bounds_max=hi, vel_xyz=vel, valid_until_ns=until_val))
         if len(dynamic_boxes) > writer.max_dynamic_boxes:
             writer.close()
             writer = LiveFrontendFeaturesShm(shm_path, max_surfaces=writer.max_surfaces,

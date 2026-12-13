@@ -606,12 +606,14 @@ class BackendNode(Node):
                 self._quarantine(directory)
             return False
         if self.async_map_worker is not None:
+            ingested_kf = self.backend.map.keyframes.get(keyframe.key, keyframe)
             self.async_map_worker.enqueue_keyframe(
-                keyframe,
+                ingested_kf,
                 self.backend.map.poses,
                 self.backend.T_world_odom,
                 self.backend.pose_health,
                 keyframe.stamp_ns,
+                dynamic_clusters_body=self.backend.latest_dynamic_clusters_body,
             )
         if self.raw_scans is not None:
             self._frontend_epoch = keyframe.key[0]

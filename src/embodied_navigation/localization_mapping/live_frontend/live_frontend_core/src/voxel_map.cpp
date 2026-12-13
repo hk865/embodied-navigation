@@ -721,6 +721,29 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             // VD(DIM_STATE) K_sum  = K.rowwise().sum();
             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
             EKF_stop_flg = true;
+            // 在收敛步记录超卡方门限的高马氏残差外点索引，供后续 10 Hz 动静分流排除入图。
+            pv_nis_outlier_.assign(pv_list_.size(), 0);
+            if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
+                const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
+                const double chi2_gate = unified_selection_cfg_.chi2_gate;
+                for (int i = 0; i < effct_feat_num_; ++i) {
+                    if (ptpl_list_[i].diag_origin_ == 3) {
+                        continue;
+                    }
+                    const size_t src_idx = ptpl_list_[i].diag_source_index_;
+                    if (src_idx >= pv_nis_outlier_.size()) {
+                        continue;
+                    }
+                    const Eigen::Matrix<double, 1, 6> j_row = Hsub.row(i);
+                    const double R_i = (R_inv(i) > 1e-12) ? (1.0 / R_inv(i)) : 1e6;
+                    const double S_i = (j_row * P_pose * j_row.transpose())(0, 0) + R_i;
+                    const double r_i = ptpl_list_[i].dis_to_plane_;
+                    const double nis_i = (S_i > 1e-12) ? ((r_i * r_i) / S_i) : 1e12;
+                    if (nis_i > chi2_gate) {
+                        pv_nis_outlier_[src_idx] = 1;
+                    }
+                }
+            }
             // 在收敛步执行单次 O(1) 6x6 尺度归一化信息矩阵特征值分解，生成弱方向基 U_w 供视觉分支使用。
             if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
                 Eigen::Matrix<double, 6, 6> D = Eigen::Matrix<double, 6, 6>::Identity();
@@ -999,6 +1022,94 @@ V3F VoxelMapManager::RGBFromVoxel(const V3D &input_point) {
     return RGB;
 }
 
+namespace {
+// 递归查找包含指定世界坐标的八叉树叶节点，并退役瞬态低支撑幽灵平面（points_size_ < 40）。
+size_t evict_transient_plane_at(VoxelOctoTree *node, const Eigen::Vector3d &p_W) noexcept {
+    if (!node) {
+        return 0;
+    }
+    const double half_extent = 2.0 * static_cast<double>(node->quater_length_);
+    if (std::abs(p_W.x() - node->voxel_center_[0]) > half_extent ||
+        std::abs(p_W.y() - node->voxel_center_[1]) > half_extent ||
+        std::abs(p_W.z() - node->voxel_center_[2]) > half_extent) {
+        return 0;
+    }
+    size_t evicted = 0;
+    if (node->plane_ptr_ && node->plane_ptr_->is_plane_ && node->plane_ptr_->points_size_ < 40) {
+        node->plane_ptr_->is_plane_ = false;
+        ++evicted;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (node->leaves_[i] != nullptr) {
+            evicted += evict_transient_plane_at(node->leaves_[i], p_W);
+        }
+    }
+    return evicted;
+}
+} // namespace
+
+void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W) {
+    static_pv_list_.clear();
+    dynamic_points_world_.clear();
+    if (!unified_dynamic_split_enabled_ || pv_list_.size() < 24) {
+        static_pv_list_ = pv_list_;
+        static_kept_pts_ += static_pv_list_.size();
+        return;
+    }
+    const size_t n = pv_list_.size();
+    std::vector<Eigen::Vector3d> points_W;
+    points_W.reserve(n);
+    std::vector<uint8_t> box_excluded(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const auto &pw = pv_list_[i].point_w;
+        points_W.push_back(pw);
+        if (live_frame_.excluded(pw)) {
+            box_excluded[i] = 1;
+        }
+    }
+    const auto split =
+        dynamic_filter_.classify_and_update(sensor_origin_W, points_W, box_excluded, pv_nis_outlier_);
+
+    static_pv_list_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (split.is_dynamic[i] != 0) {
+            dynamic_points_world_.push_back(pv_list_[i].point_w);
+        } else {
+            static_pv_list_.push_back(pv_list_[i]);
+        }
+    }
+    // 保护兜底：若整帧过滤后静态点不足 20，则全量保留以防八叉树地图失真。
+    if (static_pv_list_.size() < 20) {
+        static_pv_list_ = pv_list_;
+        dynamic_points_world_.clear();
+        static_kept_pts_ += static_pv_list_.size();
+        return;
+    }
+
+    dyn_box_pts_ += split.box_excluded_count;
+    dyn_ray_pts_ += split.free_space_dynamic_count;
+    dyn_nis_pts_ += split.nis_outlier_count;
+    static_kept_pts_ += static_pv_list_.size();
+
+    // 针对刚被可信射线穿空确认归档的空域体素，同步清理前端八叉树中的瞬态幽灵平面。
+    const float voxel_size = config_setting_.max_voxel_size_;
+    for (const auto &center_W : split.newly_evicted_centers_W) {
+        float loc_xyz[3];
+        for (int j = 0; j < 3; ++j) {
+            loc_xyz[j] = static_cast<float>(center_W[j]) / voxel_size;
+            if (loc_xyz[j] < 0) {
+                loc_xyz[j] -= 1.0f;
+            }
+        }
+        VOXEL_LOCATION pos(static_cast<int64_t>(loc_xyz[0]), static_cast<int64_t>(loc_xyz[1]),
+                           static_cast<int64_t>(loc_xyz[2]));
+        auto it = voxel_map_.find(pos);
+        if (it != voxel_map_.end()) {
+            ghost_planes_evicted_ += evict_transient_plane_at(it->second, center_W);
+        }
+    }
+}
+
 void VoxelMapManager::UpdateVoxelMap(const std::vector<pointWithVar> &input_points) {
     // BOUNDARY_TIMING_BEGIN map_update
     fastlivo_timing::Scope timing_map_update(5);
@@ -1072,6 +1183,9 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
         pointWithVar &pv = pv_list[i];
         // 迭代位姿会改变点的里程计坐标，不能沿用预测位姿生成的掩码。
         if (live_frame_.excluded(pv.point_w)) continue;
+        // 已知被多次可信射线穿空的动态空域体素跳过静态残差匹配。
+        if (unified_dynamic_split_enabled_ && dynamic_filter_.is_known_dynamic_voxel(pv.point_w))
+            continue;
         double *diag = diag_enabled ? diagnostic_query_rows_[i].data() : nullptr;
         if (diag) {
             diag[0] = i;
@@ -1188,6 +1302,7 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
                 }
             }
             if (is_sucess) {
+                single_ptpl.diag_source_index_ = i;
                 useful_ptpl[i] = true;
                 all_ptpl_list[i] = single_ptpl;
             } else {

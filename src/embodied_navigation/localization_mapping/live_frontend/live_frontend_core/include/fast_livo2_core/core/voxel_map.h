@@ -15,6 +15,7 @@ which is included as part of this source code package.
 
 #include "common_lib.h"
 #include "live_surface_frame.hpp"
+#include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <Eigen/Dense>
 #include <fstream>
@@ -220,6 +221,18 @@ class VoxelMapManager {
     size_t last_gated_in_count_ = 0;
     // 本轮迭代是否启用马氏创新门控（iterCount == 0 仅粗对齐，iterCount >= 1 开启）。
     bool apply_unified_gate_this_iter_ = false;
+    // 实时 10 Hz 动静分流、可逆四态地图核心与遥测累计计数。
+    bool unified_dynamic_split_enabled_ = true;
+    embodied_navigation::unified_map::RealtimeDynamicFilter dynamic_filter_;
+    embodied_navigation::unified_map::UnifiedReversibleMap unified_reversible_map_;
+    std::vector<uint8_t> pv_nis_outlier_;
+    std::vector<pointWithVar> static_pv_list_;
+    std::vector<Eigen::Vector3d> dynamic_points_world_;
+    size_t dyn_box_pts_ = 0;
+    size_t dyn_ray_pts_ = 0;
+    size_t dyn_nis_pts_ = 0;
+    size_t static_kept_pts_ = 0;
+    size_t ghost_planes_evicted_ = 0;
     int current_frame_id_ = 0;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
     std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;
@@ -272,6 +285,8 @@ class VoxelMapManager {
 
     void BuildVoxelMap();
     V3F RGBFromVoxel(const V3D &input_point);
+
+    void SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W);
 
     void UpdateVoxelMap(const std::vector<pointWithVar> &input_points);
 

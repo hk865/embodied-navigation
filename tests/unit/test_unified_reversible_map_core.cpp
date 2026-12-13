@@ -383,6 +383,75 @@ void test_case4_to_6_cold_start_atomic_commit_and_4d_occlusion() {
     std::cout << "[PASS] Cases 4-6: Cold-Start, Atomic Snapshot, Occlusion & 4D Episodes" << std::endl;
 }
 
+// 风险 8：10 Hz 动静分流（走廊行人穿透空域分离 + 遮挡后墙保护 + 新房间冷启动零误杀 + 摘要统计）
+void test_case8_realtime_dynamic_filter_and_lifecycle_summary() {
+    RealtimeDynamicFilterConfig fcfg;
+    fcfg.voxel_size_m = 0.25;
+    fcfg.warmup_scans = 5;
+    fcfg.min_free_passes = 3;
+    fcfg.verify_static_hits = 4;
+    fcfg.min_cluster_points = 3;
+    RealtimeDynamicFilter filter(fcfg);
+
+    const Eigen::Vector3d origin_W(0.0, 0.0, 0.5);
+    std::vector<Eigen::Vector3d> static_walls;
+    for (double y = -2.0; y <= 2.0; y += 0.25) {
+        for (double z = 0.0; z <= 3.25; z += 0.25) {
+            static_walls.emplace_back(10.0, y, z); // x=10m 正前方 3.25m 高静态墙体
+        }
+    }
+
+    // 前 6 帧只有静态后墙：射线连续穿过 x=3m 空域，建立自由空域证据与 Verified 后墙。
+    for (int f = 0; f < 6; ++f) {
+        std::vector<uint8_t> zeros(static_walls.size(), 0);
+        const auto res = filter.classify_and_update(origin_W, static_walls, zeros, zeros);
+        assert(res.free_space_dynamic_count == 0);
+        assert(res.static_kept_count == static_walls.size());
+    }
+
+    // 第 7 帧行人在 x=3.1m, y∈[-0.15,0.15], z∈[0.4,1.2] 穿过已穿空走廊（含 15 个在射线锥内的密集点）并遮挡局部后墙。
+    std::vector<Eigen::Vector3d> pts_with_ped = static_walls;
+    const size_t wall_n = static_walls.size();
+    for (double dy = -0.15; dy <= 0.151; dy += 0.15) {
+        for (double dz = 0.4; dz <= 1.21; dz += 0.2) {
+            pts_with_ped.emplace_back(3.1, dy, dz);
+        }
+    }
+    std::vector<uint8_t> zeros(pts_with_ped.size(), 0);
+    const auto split = filter.classify_and_update(origin_W, pts_with_ped, zeros, zeros);
+    assert(split.free_space_dynamic_count >= 8);
+    // 静态墙体点绝不能因为前有行人而被误判动态或清除。
+    for (size_t i = 0; i < wall_n; ++i) {
+        assert(split.is_dynamic[i] == 0);
+    }
+
+    // 新区域冷启动：首次转向未见侧廊（x=-8m 墙体），即使连续出现也不得被误删。
+    std::vector<Eigen::Vector3d> unseen_wall;
+    for (double y = -1.0; y <= 1.0; y += 0.25) {
+        for (double z = 0.25; z <= 1.25; z += 0.25) {
+            unseen_wall.emplace_back(-8.0, y, z);
+        }
+    }
+    std::vector<uint8_t> z_unseen(unseen_wall.size(), 0);
+    const auto unseen_split = filter.classify_and_update(origin_W, unseen_wall, z_unseen, z_unseen);
+    assert(unseen_split.free_space_dynamic_count == 0);
+    assert(unseen_split.static_kept_count == unseen_wall.size());
+
+    // 校验 UnifiedReversibleMap::lifecycle_summary() 统计完整性。
+    UnifiedReversibleMap umap;
+    for (uint64_t kf = 1; kf <= 3; ++kf) {
+        KeyframeObservationBatch b;
+        b.keyframe_id = kf;
+        b.stamp_ns = static_cast<int64_t>(kf) * 400'000'000;
+        b.lidar_clusters.push_back({101, make_plane_points(Eigen::Vector3d(5.0, 0.0, 1.0), Eigen::Vector3d(-1.0, 0.0, 0.0)), 0.8});
+        umap.ingest_keyframe(b);
+    }
+    const auto sum = umap.lifecycle_summary();
+    assert(sum.keyframes == 3);
+    assert(sum.verified == 1);
+    std::cout << "[PASS] Case 8: RealtimeDynamicFilter Separation, Occlusion & LifecycleSummary" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -390,5 +459,6 @@ int main() {
     test_case2_visual_jacobian_and_multiview_normal_refinement();
     test_case3_candidate_vs_selected_degeneracy_and_cov_isolation();
     test_case4_to_6_cold_start_atomic_commit_and_4d_occlusion();
+    test_case8_realtime_dynamic_filter_and_lifecycle_summary();
     return 0;
 }

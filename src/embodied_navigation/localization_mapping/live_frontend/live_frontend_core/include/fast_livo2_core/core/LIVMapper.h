@@ -306,6 +306,12 @@ class LIVMapper {
     bool unified_selection_enabled_ = true;
     size_t unified_max_selected_ = 320;
     double unified_chi2_gate_ = 16.0;
+    // 是否启用前端 10 Hz 动静点分流（默认开启）。
+    bool unified_dynamic_split_enabled_ = true;
+    V3D last_rev_kf_pos_ = V3D::Zero();
+    Eigen::Matrix3d last_rev_kf_rot_ = Eigen::Matrix3d::Identity();
+    bool has_last_rev_kf_ = false;
+    uint64_t next_rev_kf_id_ = 1;
     size_t unified_zupt_fired_ = 0;
     size_t unified_zupt_cv_blocked_ = 0;
     void publishControlHealth(double scan_s, const live_control::Verdict &verdict);
@@ -317,6 +323,7 @@ class LIVMapper {
     void cmd_vel_cbk(const geometry_msgs::msg::Twist::ConstSharedPtr &msg_in);
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubNavigationCloud;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubDynamicCloud;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pubNormal;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubSubVisualMap;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudEffect;

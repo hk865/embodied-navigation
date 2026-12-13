@@ -3,8 +3,17 @@
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
+import numpy as np
+
+from embodied_navigation.localization_mapping.backend.backend import BackendConfig, SlamBackend
+from embodied_navigation.localization_mapping.backend.async_map_worker import AsyncVerifiedMapWorker
+from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
+from embodied_navigation.localization_mapping.backend.map_core_bridge import MapCoreBridge
+from embodied_navigation.localization_mapping.verified_map import VerifiedMapCore
+from embodied_navigation.localization_mapping.verified_map.lifecycle import LifecycleConfig
 from embodied_navigation.localization_mapping.verified_map.live_shm import (
     HEALTH_COVARIANCE_VALID,
     LiveFrontendFeaturesShm,
@@ -44,3 +53,84 @@ class LiveSurfaceFusionTests(unittest.TestCase):
                 subprocess.run([exe, shm], check=True)
             finally:
                 writer.close()
+
+    def test_extra_dynamic_boxes_world_projection_via_async_worker(self):
+        """校验后端机体系动态簇通过 AsyncVerifiedMapWorker 精确变换到世界系并写入 LVFT SHM。"""
+        cfg = BackendConfig(planar_ba_enabled=False, dynamic_filter_enabled=True)
+        rng = np.random.default_rng(7)
+        xs = rng.uniform(-3.0, 3.0, size=120)
+        ys = rng.uniform(-3.0, 3.0, size=120)
+        pts = np.column_stack([xs, ys, np.zeros_like(xs)])
+
+        T_world_odom = np.array(
+            [
+                [0.0, -1.0, 0.0, 10.0],
+                [1.0, 0.0, 0.0, 20.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        T_odom_body = np.eye(4, dtype=np.float64)
+        T_odom_body[:3, 3] = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+        # 机体系包围盒 x in [1,2], y in [-0.5,0.5], z in [0,1] -> odom x in [3,4], y in [-0.5,0.5]
+        # 经 T_world_odom (逆时针 90° + (10,20,1)) 后应在 world x in [9.5,10.5], y in [23,24], z in [1,2]（外扩 0.20m）。
+        body_box = np.array([[1.0, -0.5, 0.0], [2.0, 0.5, 1.0]], dtype=np.float64)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shm_path = root / "lvft_dyn.shm"
+            core = VerifiedMapCore(
+                "test_dyn",
+                "sess_dyn",
+                storage_dir=root / "vm",
+                frame_id="map",
+                clock_id="sensor",
+                storage_mode="async_pack",
+                config=LifecycleConfig(verify_hits=2, verify_span_ns=200_000_000, verify_odds=1.5),
+            )
+            bridge = MapCoreBridge.with_available_layout(core, core)
+            backend = SlamBackend(cfg, map_bridge=None, frame_id="map")
+            worker = AsyncVerifiedMapWorker(
+                bridge,
+                config=cfg,
+                frontend_features_shm=shm_path,
+                ray_voxel_m=0.20,
+                max_rays=256,
+            )
+            try:
+                kf = Keyframe(
+                    key=(0, 1),
+                    stamp_ns=5_000_000_000,
+                    T_odom_body=T_odom_body,
+                    T_body_lidar=np.eye(4, dtype=np.float64),
+                    points_lidar=pts,
+                )
+                world_poses = {(0, 1): T_world_odom @ T_odom_body}
+                worker.enqueue_keyframe(
+                    kf,
+                    world_poses,
+                    T_world_odom,
+                    backend.pose_health,
+                    kf.stamp_ns,
+                    dynamic_clusters_body=(body_box,),
+                )
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if worker.status()["processed"] >= 1:
+                        break
+                    time.sleep(0.02)
+                st = worker.status()
+                self.assertEqual(st["last_dynamic_boxes"], 1)
+                self.assertGreaterEqual(st["dynamic_boxes_published"], 1)
+
+                reader = LiveFrontendFeaturesShm(shm_path, readonly=True)
+                self.addCleanup(reader.close)
+                snap = reader.read_latest()
+                self.assertIsNotNone(snap)
+                self.assertEqual(len(snap["dynamic_boxes"]), 1)
+                dbox = snap["dynamic_boxes"][0]
+                np.testing.assert_allclose(dbox["bounds_min"], [9.3, 22.8, 0.8], atol=1e-6)
+                np.testing.assert_allclose(dbox["bounds_max"], [10.7, 24.2, 2.2], atol=1e-6)
+            finally:
+                worker.close(timeout_s=5.0)

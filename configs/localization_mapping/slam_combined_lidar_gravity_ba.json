@@ -68,5 +68,9 @@
   "planar_ba_window_size": 30,
   "planar_ba_every": 10,
   "planar_ba_global_every": 50,
-  "planar_ba_online_iterations": 6
+  "planar_ba_online_iterations": 6,
+  "dynamic_filter_enabled": true,
+  "dynamic_voxel_m": 0.2,
+  "dynamic_semi_static_evict_clears": 3,
+  "dynamic_retroactive_prune_enabled": true
 }

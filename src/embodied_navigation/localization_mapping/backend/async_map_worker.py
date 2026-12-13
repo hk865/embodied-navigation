@@ -81,6 +81,7 @@ class _QueuedKeyframe:
     world_poses: dict[tuple, np.ndarray]
     T_world_odom: np.ndarray | None
     pose_health: Any
+    dynamic_clusters_body: tuple[np.ndarray, ...] = ()
 
 
 class AsyncVerifiedMapWorker:
@@ -135,6 +136,10 @@ class AsyncVerifiedMapWorker:
         self._last_lvft_as_of_ns: int = -1
         self._last_lvft_generation: int = 0
         self._last_surfaces: int = 0
+        self._last_dynamic_boxes: int = 0
+        self._dynamic_boxes_published: int = 0
+        # 保留最近 8 个含动态目标的关键帧簇，在 1.5s TTL 内投影至世界系写入 LVFT。
+        self._recent_dynamic_clusters: deque[tuple[tuple, int, np.ndarray, tuple[np.ndarray, ...]]] = deque(maxlen=8)
 
         self._planner_bridge = None
         self._last_planner_publish_s: float = -math.inf
@@ -160,10 +165,12 @@ class AsyncVerifiedMapWorker:
         T_world_odom: np.ndarray | None,
         pose_health: Any,
         available_ns: int | None = None,
+        dynamic_clusters_body: tuple[np.ndarray, ...] = (),
     ) -> None:
         """非阻塞提交关键帧证据，队满时丢弃最老未处理关键帧并保留最新世界位姿。"""
         poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
         T_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+        clusters_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
         item = _QueuedKeyframe(
             key=keyframe.key,
             stamp_ns=int(keyframe.stamp_ns),
@@ -175,6 +182,7 @@ class AsyncVerifiedMapWorker:
             world_poses=poses_copy,
             T_world_odom=T_copy,
             pose_health=pose_health,
+            dynamic_clusters_body=clusters_copy,
         )
         with self._cond:
             if self._stop or self._closed:
@@ -184,6 +192,10 @@ class AsyncVerifiedMapWorker:
                 self._dropped_backlog += 1
             self._queue.append(item)
             self._latest_world_poses = poses_copy
+            if clusters_copy:
+                self._recent_dynamic_clusters.append(
+                    (keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_copy)
+                )
             if T_copy is not None:
                 self._latest_T_world_odom = T_copy
             if pose_health is not None:
@@ -235,6 +247,8 @@ class AsyncVerifiedMapWorker:
                 "last_error": self._last_error,
                 "last_lvft_generation": self._last_lvft_generation,
                 "last_surfaces": self._last_surfaces,
+                "last_dynamic_boxes": self._last_dynamic_boxes,
+                "dynamic_boxes_published": self._dynamic_boxes_published,
                 "planner_published": self._planner_published,
                 "planner_last_error": self._planner_last_error,
             }
@@ -452,6 +466,40 @@ class AsyncVerifiedMapWorker:
                 center = np.asarray(pose_health.T_world_body)[:3, 3]
         center_xyz = tuple(map(float, center))
 
+        extra_dynamic_boxes = []
+        if located:
+            with self._cond:
+                recent_clusters = list(self._recent_dynamic_clusters)
+                world_poses_copy = dict(self._latest_world_poses)
+            ttl_ns = 1_500_000_000
+            for kf_key, kf_stamp_ns, t_odom_body, boxes_body in recent_clusters:
+                if effective_ns > kf_stamp_ns + ttl_ns or kf_stamp_ns > effective_ns + 500_000_000:
+                    continue
+                t_world_body = world_poses_copy.get(kf_key, transform @ t_odom_body)
+                until_ns = kf_stamp_ns + ttl_ns
+                for box in boxes_body:
+                    arr = np.asarray(box, dtype=np.float64)
+                    if arr.shape != (2, 3) or not np.all(np.isfinite(arr)):
+                        continue
+                    lo, hi = arr[0], arr[1]
+                    # 构造关键帧机体系 AABB 的 8 个角点，精确投影到世界系后再取外包并外扩 0.20m，确保动点排除无偏。
+                    corners_body = np.array(
+                        [
+                            [lo[0] if (m & 1) == 0 else hi[0],
+                             lo[1] if (m & 2) == 0 else hi[1],
+                             lo[2] if (m & 4) == 0 else hi[2]]
+                            for m in range(8)
+                        ],
+                        dtype=np.float64,
+                    )
+                    corners_world = transform_points(t_world_body, corners_body)
+                    extra_dynamic_boxes.append({
+                        "bounds_min": np.min(corners_world, axis=0) - 0.20,
+                        "bounds_max": np.max(corners_world, axis=0) + 0.20,
+                        "vel_xyz": (0.0, 0.0, 0.0),
+                        "valid_until_ns": until_ns,
+                    })
+
         sigma = self._config.adaptive_geometry.range_sigma_m
         self._lvft_writer = self._bridge.export_frontend_shm(
             self._lvft_path,
@@ -462,6 +510,7 @@ class AsyncVerifiedMapWorker:
             writer=self._lvft_writer,
             snapshot=snapshot,
             as_of_ns_override=effective_ns,
+            extra_dynamic_boxes=extra_dynamic_boxes,
         )
         latest_snap = self._lvft_writer.read_latest()
         with self._cond:
@@ -469,6 +518,9 @@ class AsyncVerifiedMapWorker:
             if latest_snap is not None:
                 self._last_lvft_generation = int(latest_snap["generation"])
                 self._last_surfaces = len(latest_snap["surfaces"])
+                self._last_dynamic_boxes = len(latest_snap["dynamic_boxes"])
+                if self._last_dynamic_boxes > 0:
+                    self._dynamic_boxes_published += 1
 
     def _publish_planner_slice(self, snapshot, *, T_world_odom: np.ndarray | None, pose_health: Any) -> None:
         if self._planner_mailbox is None:
@@ -611,6 +663,8 @@ def _process_worker_main(
             "last_error": f"{type(exc).__name__}: {exc}",
             "last_lvft_generation": 0,
             "last_surfaces": 0,
+            "last_dynamic_boxes": 0,
+            "dynamic_boxes_published": 0,
             "planner_published": 0,
             "planner_last_error": None,
         })
@@ -654,6 +708,8 @@ class ProcessVerifiedMapWorker:
             "last_error": None,
             "last_lvft_generation": 0,
             "last_surfaces": 0,
+            "last_dynamic_boxes": 0,
+            "dynamic_boxes_published": 0,
             "planner_published": 0,
             "planner_last_error": None,
         }
@@ -705,6 +761,7 @@ class ProcessVerifiedMapWorker:
         T_world_odom: np.ndarray | None,
         pose_health: Any,
         available_ns: int | None = None,
+        dynamic_clusters_body: tuple[np.ndarray, ...] = (),
     ) -> None:
         """非阻塞转发关键帧载荷至子进程。"""
         with self._lock:
@@ -720,12 +777,14 @@ class ProcessVerifiedMapWorker:
             )
             poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
             t_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+            clusters_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
             self._send("kf", {
                 "keyframe": kf_copy,
                 "world_poses": poses_copy,
                 "T_world_odom": t_copy,
                 "pose_health": _PlainPoseHealth.from_pose_health(pose_health),
                 "available_ns": available_ns,
+                "dynamic_clusters_body": clusters_copy,
             })
 
     def update_runtime_state(
