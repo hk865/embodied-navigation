@@ -216,6 +216,8 @@ class VoxelMapManager {
     size_t unified_total_cand_ = 0;
     size_t unified_total_gated_out_ = 0;
     size_t unified_total_sel_ = 0;
+    // 本次 LIO Jacobian 构造通过创新卡方门控的内点数量（OpenMP 归约后写入）。
+    size_t last_gated_in_count_ = 0;
     int current_frame_id_ = 0;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
     std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;

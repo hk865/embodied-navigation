@@ -470,11 +470,15 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
                                         std::vector<M3D> &diagnostic_solver_body_world) {
     // LIO_JACOBIAN_PARALLEL_BEGIN independent_rows
     const int jacobian_threads = lio_jacobian_threads();
+    const bool apply_gate = unified_selection_enabled_ && effct_feat_num_ >= 24;
+    const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
+    const double chi2_gate = unified_selection_cfg_.chi2_gate;
+    size_t gated_out_count = 0;
 // State/map/ptpl inputs are fixed for this iteration. Each i owns its
 // Hsub row, Hsub_T_R_inv column and scalar/diagnostic slots. The implicit
 // barrier precedes the unchanged original Eigen products and update.
 #ifdef MP_EN
-#pragma omp parallel for schedule(static)                                                          \
+#pragma omp parallel for schedule(static) reduction(+ : gated_out_count)                           \
     num_threads(jacobian_threads) if (jacobian_threads > 1 &&                                      \
                                           effct_feat_num_ >= lio_jacobian_parallel_min_rows)
 #endif
@@ -526,10 +530,37 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
         V3D A(point_crossmat * state_.rot_end.transpose() * ptpl_list_[i].normal_);
         Hsub.row(i) << VEC_FROM_ARRAY(A), ptpl_list_[i].normal_[0], ptpl_list_[i].normal_[1],
             ptpl_list_[i].normal_[2];
-        Hsub_T_R_inv.col(i) << A[0] * R_inv(i), A[1] * R_inv(i), A[2] * R_inv(i),
-            ptpl_list_[i].normal_[0] * R_inv(i), ptpl_list_[i].normal_[1] * R_inv(i),
-            ptpl_list_[i].normal_[2] * R_inv(i);
+        double w_eff = 1.0;
+        if (apply_gate) {
+            Eigen::Matrix<double, 6, 1> j_col;
+            j_col << A[0], A[1], A[2], ptpl_list_[i].normal_[0], ptpl_list_[i].normal_[1],
+                ptpl_list_[i].normal_[2];
+            const double R_i = (R_inv(i) > 1e-12) ? (1.0 / R_inv(i)) : 1e6;
+            const double S_i = j_col.dot(P_pose * j_col) + R_i;
+            const double r_i = ptpl_list_[i].dis_to_plane_;
+            const double nis_i = (S_i > 1e-12) ? ((r_i * r_i) / S_i) : 1e12;
+            if (nis_i > chi2_gate) {
+                w_eff = 0.0;
+                ++gated_out_count;
+            } else if (nis_i > 9.0) {
+                // 基于创新方差 S_i 的温和 Huber 降权（仅对 >3*sqrt(S_i) 残差生效），避免 iter-0 误降权拖慢收敛。
+                w_eff = 3.0 / std::sqrt(nis_i);
+            }
+        }
+        const double r_inv_eff = R_inv(i) * w_eff;
+        Hsub_T_R_inv.col(i) << A[0] * r_inv_eff, A[1] * r_inv_eff, A[2] * r_inv_eff,
+            ptpl_list_[i].normal_[0] * r_inv_eff, ptpl_list_[i].normal_[1] * r_inv_eff,
+            ptpl_list_[i].normal_[2] * r_inv_eff;
         meas_vec(i) = -ptpl_list_[i].dis_to_plane_;
+    }
+    if (apply_gate && static_cast<size_t>(effct_feat_num_) - gated_out_count < 20) {
+        // 极端跳变保护：门控后内点不足 20 时恢复未门控权重，防止滤波失锁。
+        for (int i = 0; i < effct_feat_num_; ++i) {
+            Hsub_T_R_inv.col(i) = Hsub.row(i).transpose() * R_inv(i);
+        }
+        last_gated_in_count_ = static_cast<size_t>(effct_feat_num_);
+    } else {
+        last_gated_in_count_ = static_cast<size_t>(effct_feat_num_) - gated_out_count;
     }
 }
 // LIO_JACOBIAN_PARALLEL_END production_rows_method
@@ -643,49 +674,8 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
         flg_EKF_converged = false;
         /*** Iterative Kalman Filter Update ***/
         MatrixXd K(DIM_STATE, effct_feat_num_);
-        VectorXd HTz;
-        bool used_unified_sel = false;
-        size_t last_gated_in_count = static_cast<size_t>(effct_feat_num_);
-        // 执行全量内点 O(N) 马氏创新卡方门控（r_i^2 / S_i <= chi2_gate）与 Huber IRLS 鲁棒加权，避免低预算子采样丢失几何支撑。
-        if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
-            const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
-            VectorXd HTz_gated = VectorXd::Zero(6);
-            Eigen::Matrix<double, 6, 6> H_T_H_gated = Eigen::Matrix<double, 6, 6>::Zero();
-            size_t gated_in_count = 0;
-            for (int i = 0; i < effct_feat_num_; ++i) {
-                const double r_inv_i =
-                    (R_inv(i) > 1e-12 && std::isfinite(R_inv(i))) ? R_inv(i) : 0.0;
-                if (r_inv_i <= 0.0) {
-                    continue;
-                }
-                const double R_i = 1.0 / r_inv_i;
-                const Eigen::Matrix<double, 1, 6> j_i = Hsub.row(i);
-                const double S_i = (j_i * P_pose * j_i.transpose())(0, 0) + R_i;
-                const double r_i = -meas_vec(i);
-                const double nis_i = (S_i > 1e-12) ? ((r_i * r_i) / S_i) : 1e12;
-                if (nis_i > unified_selection_cfg_.chi2_gate) {
-                    continue;
-                }
-                const double huber_delta = 3.0 * std::sqrt(R_i);
-                const double abs_r = std::abs(r_i);
-                const double w_rob =
-                    (abs_r > huber_delta && abs_r > 1e-12) ? (huber_delta / abs_r) : 1.0;
-                const Eigen::Matrix<double, 6, 1> weighted_col = Hsub_T_R_inv.col(i) * w_rob;
-                HTz_gated.noalias() += weighted_col * meas_vec(i);
-                H_T_H_gated.noalias() += weighted_col * j_i;
-                ++gated_in_count;
-            }
-            if (gated_in_count >= 20) {
-                HTz = HTz_gated;
-                H_T_H.block<6, 6>(0, 0) = H_T_H_gated;
-                last_gated_in_count = gated_in_count;
-                used_unified_sel = true;
-            }
-        }
-        if (!used_unified_sel) {
-            HTz = Hsub_T_R_inv * meas_vec;
-            H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
-        }
+        auto &&HTz = Hsub_T_R_inv * meas_vec;
+        H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
         // EigenSolver<Matrix<double, 6, 6>> es(H_T_H.block<6,6>(0,0));
         MD(DIM_STATE, DIM_STATE) &&K_1 = (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
                                           state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse())
@@ -744,7 +734,7 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
                 last_lidar_diag_.H_selected = H_bar;
                 last_lidar_diag_.evals_candidate = es.eigenvalues();
                 last_lidar_diag_.evals_selected = es.eigenvalues();
-                last_lidar_diag_.gated_in_count = last_gated_in_count;
+                last_lidar_diag_.gated_in_count = last_gated_in_count_;
                 std::vector<int> weak_cols;
                 for (int k = 0; k < 6; ++k) {
                     if (es.eigenvalues()(k) < unified_selection_cfg_.info_threshold) {
@@ -770,8 +760,8 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
                 ++unified_frames_;
                 unified_total_cand_ += static_cast<size_t>(effct_feat_num_);
                 unified_total_gated_out_ +=
-                    static_cast<size_t>(effct_feat_num_) - last_gated_in_count;
-                unified_total_sel_ += last_gated_in_count;
+                    static_cast<size_t>(effct_feat_num_) - last_gated_in_count_;
+                unified_total_sel_ += last_gated_in_count_;
             }
         }
         if (diagnostic_enabled) {
