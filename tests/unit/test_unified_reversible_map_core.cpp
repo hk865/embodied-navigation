@@ -437,36 +437,50 @@ void test_case8_realtime_dynamic_filter_and_lifecycle_summary() {
     assert(unseen_split.free_space_dynamic_count == 0);
     assert(unseen_split.static_kept_count == unseen_wall.size());
 
-    // 校验 UnifiedReversibleMap::lifecycle_summary() 统计完整性，以及超 8 帧折叠与负观测射线贯通闭环。
+    // 校验无碰撞网格表面 ID：正负对称网格坐标 (1,1,0) 与 (-1,-1,0) 不得碰撞。
+    assert(UnifiedReversibleMap::pack_grid_surface_id(Eigen::Vector3d(0.6, 0.6, 0.1), 0.5) !=
+           UnifiedReversibleMap::pack_grid_surface_id(Eigen::Vector3d(-0.4, -0.4, 0.1), 0.5));
+
+    // 纯空域（static_hits == 0）连续穿空不得误归档或产出负射线。
+    assert(split.newly_evicted_rays.empty());
+
+    // 校验 UnifiedReversibleMap 超 8 帧旋转位姿折叠统计等价性与负观测完整生命周期（Verified->Disputed->Archived->Reactivated）。
     UnifiedMapConfig ucfg;
     ucfg.store_raw_points = false;
     ucfg.max_surfaces = 6000;
     ucfg.retain_radius_m = 30.0;
     UnifiedReversibleMap umap(ucfg);
     const Eigen::Vector3d box_W(3.0, 0.0, 0.8);
+    const uint64_t box_sid = UnifiedReversibleMap::pack_grid_surface_id(box_W, 0.5);
     const auto box_pts = make_plane_points(box_W, Eigen::Vector3d(-1.0, 0.0, 0.0));
+    Cluster10d expected_world_agg;
     for (uint64_t kf = 1; kf <= 10; ++kf) {
         KeyframeObservationBatch b;
         b.keyframe_id = kf;
         b.stamp_ns = static_cast<int64_t>(kf) * 400'000'000;
-        b.T_W_I.translation() = Eigen::Vector3d(0.05 * static_cast<double>(kf), 0.0, 0.5);
+        b.T_W_I.linear() =
+            Eigen::AngleAxisd(0.15 * static_cast<double>(kf), Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        b.T_W_I.translation() = Eigen::Vector3d(0.05 * static_cast<double>(kf), 0.02 * kf, 0.5);
         std::vector<Eigen::Vector3d> pts_I;
         pts_I.reserve(box_pts.size());
         const Eigen::Isometry3d T_I_W = b.T_W_I.inverse();
-        for (const auto &p : box_pts) {
-            pts_I.push_back(T_I_W * p);
+        for (size_t pi = 0; pi < box_pts.size(); ++pi) {
+            const Eigen::Vector3d p_shifted = box_pts[pi] + Eigen::Vector3d(0.0, 0.002 * kf, 0.0);
+            expected_world_agg.add_point(p_shifted, 1.0);
+            pts_I.push_back(T_I_W * p_shifted);
         }
-        b.lidar_clusters.push_back({101, std::move(pts_I), 0.8});
+        b.lidar_clusters.push_back({box_sid, std::move(pts_I), 0.8});
         umap.ingest_keyframe(b);
     }
     const auto sum = umap.lifecycle_summary();
     assert(sum.keyframes == 10);
     assert(sum.verified == 1);
-    const auto s101 = umap.get_surface(101);
-    assert(s101.has_value());
-    assert((s101->center_W - box_W).norm() < 1e-6);
+    const auto s_box = umap.get_surface(box_sid);
+    assert(s_box.has_value());
+    const Eigen::Vector3d expected_mu = expected_world_agg.first_moment / expected_world_agg.weight_sum;
+    assert((s_box->center_W - expected_mu).norm() < 1e-6);
 
-    // 模拟物体移走：连续两帧远墙穿透经过 box_W，验证 RealtimeDynamicFilter -> ClearedRayEvidence -> Disputed/Archived。
+    // 模拟物体移走：连续穿空 box_W，验证 RealtimeDynamicFilter -> ClearedRayEvidence -> Disputed -> Archived -> Reactivated。
     RealtimeDynamicFilter box_clear_f;
     std::vector<Eigen::Vector3d> obs_wall_only;
     for (double y = -0.3; y <= 0.31; y += 0.1) {
@@ -482,34 +496,54 @@ void test_case8_realtime_dynamic_filter_and_lifecycle_summary() {
     }
     for (int i = 0; i < 6; ++i) {
         std::vector<uint8_t> zvec(obs_with_box.size(), 0);
-        box_clear_f.classify_and_update(origin_W, obs_with_box, zvec, zvec);
+        box_clear_f.classify_and_update(origin_W, obs_with_box, zvec, zvec, (i + 1) * 100'000'000LL);
     }
     uint64_t next_kf = 11;
+    bool saw_disputed = false, saw_archived = false;
     for (int pass = 0; pass < 3; ++pass) {
         std::vector<uint8_t> zvec(obs_wall_only.size(), 0);
-        const auto sp = box_clear_f.classify_and_update(origin_W, obs_wall_only, zvec, zvec);
+        const int64_t scan_ts = (10 + pass) * 100'000'000LL;
+        const auto sp = box_clear_f.classify_and_update(origin_W, obs_wall_only, zvec, zvec, scan_ts);
         if (!sp.newly_evicted_rays.empty()) {
             KeyframeObservationBatch b;
             b.keyframe_id = next_kf++;
-            b.stamp_ns = static_cast<int64_t>(next_kf) * 500'000'000;
+            b.stamp_ns = scan_ts;
             for (const auto &cr : sp.newly_evicted_rays) {
+                const uint64_t sid = UnifiedReversibleMap::pack_grid_surface_id(cr.voxel_center_W, 0.5);
+                if (sid != box_sid) continue;
                 RawRayEvidence ray;
                 ray.keyframe_id = b.keyframe_id;
-                ray.surface_id = 101;
-                ray.stamp_ns = b.stamp_ns;
+                ray.surface_id = sid;
+                ray.stamp_ns = cr.stamp_ns;
                 ray.origin_I = cr.origin_W;
                 ray.hit_point_I = cr.ray_hit_W;
                 ray.is_hit = false;
-                ray.pose_valid = true;
-                ray.extrinsic_valid = true;
+                ray.pose_valid = cr.pose_valid;
+                ray.extrinsic_valid = cr.extrinsic_valid;
                 ray.in_fov = true;
+                ray.calibration_revision = cr.calibration_revision;
                 b.rays.push_back(ray);
             }
             umap.ingest_keyframe(b);
+            const auto st = umap.lifecycle_summary();
+            if (st.disputed >= 1) saw_disputed = true;
+            if (st.archived >= 1) saw_archived = true;
         }
     }
-    const auto sum_after = umap.lifecycle_summary();
-    assert(sum_after.disputed + sum_after.archived >= 1);
+    assert(saw_disputed && saw_archived);
+
+    // 验证重现自锁解除：新静止物体在已归档位置停留 15+ 帧后可重新进入地图（不再永久锁定动态）。
+    bool reactivated = false;
+    for (int f = 0; f < 18; ++f) {
+        std::vector<uint8_t> zvec(obs_with_box.size(), 0);
+        const auto sp_back = box_clear_f.classify_and_update(
+            origin_W, obs_with_box, zvec, zvec, (20 + f) * 100'000'000LL);
+        if (sp_back.free_space_dynamic_count == 0 && f >= 14) {
+            reactivated = true;
+            break;
+        }
+    }
+    assert(reactivated);
     std::cout << "[PASS] Case 8: RealtimeDynamicFilter Separation, Occlusion & LifecycleSummary" << std::endl;
 }
 

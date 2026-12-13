@@ -139,9 +139,9 @@ class AsyncVerifiedMapWorker:
         self._last_surfaces: int = 0
         self._last_dynamic_boxes: int = 0
         self._dynamic_boxes_published: int = 0
-        # 保留最近 8 个含动态目标的关键帧簇：(frame_kind, kf_key, kf_stamp_ns, T_odom_body, boxes)。
+        # 保留最近 8 个含动态目标的关键帧簇：(frame_kind, kf_key, kf_stamp_ns, available_ns, T_odom_body, boxes)。
         self._recent_dynamic_clusters: deque[
-            tuple[str, tuple, int, np.ndarray, tuple[np.ndarray, ...]]
+            tuple[str, tuple, int, int, np.ndarray, tuple[np.ndarray, ...]]
         ] = deque(maxlen=8)
 
         self._planner_bridge = None
@@ -200,11 +200,11 @@ class AsyncVerifiedMapWorker:
             self._latest_world_poses = poses_copy
             if clusters_odom_copy:
                 self._recent_dynamic_clusters.append(
-                    ("odom", keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_odom_copy)
+                    ("odom", keyframe.key, int(keyframe.stamp_ns), item.available_ns, np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_odom_copy)
                 )
             elif clusters_body_copy:
                 self._recent_dynamic_clusters.append(
-                    ("body", keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_body_copy)
+                    ("body", keyframe.key, int(keyframe.stamp_ns), item.available_ns, np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_body_copy)
                 )
             if T_copy is not None:
                 self._latest_T_world_odom = T_copy
@@ -482,8 +482,9 @@ class AsyncVerifiedMapWorker:
                 recent_clusters = list(self._recent_dynamic_clusters)
                 world_poses_copy = dict(self._latest_world_poses)
             ttl_ns = 1_500_000_000
-            for frame_kind, kf_key, kf_stamp_ns, t_odom_body, boxes in recent_clusters:
-                if effective_ns > kf_stamp_ns + ttl_ns or kf_stamp_ns > effective_ns + 500_000_000:
+            for frame_kind, kf_key, kf_stamp_ns, avail_ns, t_odom_body, boxes in recent_clusters:
+                # 严格因果边界：未来时刻动态框（kf_stamp_ns > effective_ns 或 avail_ns > effective_ns）绝不泄漏到早期快照。
+                if kf_stamp_ns > effective_ns or avail_ns > effective_ns or effective_ns > kf_stamp_ns + ttl_ns:
                     continue
                 t_box_to_world = (
                     transform

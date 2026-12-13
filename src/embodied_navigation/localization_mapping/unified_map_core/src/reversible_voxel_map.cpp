@@ -272,15 +272,15 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
             auto &pts = surf.kf_points_I[batch.keyframe_id];
             pts.insert(pts.end(), sc.points_I.begin(), sc.points_I.end());
         } else if (surf.kf_clusters_I.size() > 8) {
-            // 实时前端无需无限保留逐关键帧支持点供重分桶，折叠最老局部簇以维持 O(1) 几何重算。
+            // 实时前端无需无限保留逐关键帧支持点供重分桶；仅当旧锚位姿存在时精确折叠至新锚，避免静默丢弃统计。
             auto oldest_it = surf.kf_clusters_I.begin();
             if (oldest_it->first != batch.keyframe_id) {
                 auto it_pose = keyframe_poses_.find(oldest_it->first);
                 if (it_pose != keyframe_poses_.end()) {
                     const Eigen::Isometry3d T_rel = batch.T_W_I.inverse() * it_pose->second;
                     cl.merge(oldest_it->second.transformed(T_rel));
+                    surf.kf_clusters_I.erase(oldest_it);
                 }
-                surf.kf_clusters_I.erase(oldest_it);
             }
         }
         if (sc.points_I.empty()) {
@@ -347,49 +347,67 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
     ++meta_.snapshot_id;
     meta_.correction_reference_keyframe_id = batch.keyframe_id;
 
-    // 实时前端启用局部滑窗时，按局部半径与容量上限回收远端及过期表面，保证耗时与内存有严格上界。
-    if (config_.max_surfaces > 0 && surfaces_.size() > config_.max_surfaces) {
-        const size_t target_surfaces = std::max<size_t>(1, (config_.max_surfaces * 3) / 4);
-        if (config_.retain_radius_m > 0.0) {
-            const double r2 = config_.retain_radius_m * config_.retain_radius_m;
-            const Eigen::Vector3d origin_W = batch.T_W_I.translation();
-            for (auto it = surfaces_.begin(); it != surfaces_.end();) {
-                if ((it->second.center_W - origin_W).squaredNorm() > r2) {
-                    it = surfaces_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        if (surfaces_.size() > config_.max_surfaces) {
-            for (auto it = surfaces_.begin(); it != surfaces_.end();) {
-                if (it->second.state == LifecycleState::Candidate &&
-                    batch.keyframe_id > it->second.anchor_keyframe_id + 4) {
-                    it = surfaces_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        if (surfaces_.size() > config_.max_surfaces) {
-            std::vector<std::pair<int64_t, uint64_t>> candidates;
-            candidates.reserve(surfaces_.size());
-            for (const auto &kv : surfaces_) {
-                const int64_t bonus = (kv.second.state == LifecycleState::Verified) ? 5'000'000'000LL : 0LL;
-                candidates.emplace_back(kv.second.last_hit_ns + bonus, kv.first);
-            }
-            const size_t to_drop = surfaces_.size() - target_surfaces;
-            if (to_drop > 0 && to_drop < candidates.size()) {
-                std::nth_element(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(to_drop),
-                                 candidates.end());
-                for (size_t di = 0; di < to_drop; ++di) {
-                    surfaces_.erase(candidates[di].second);
-                }
-            }
-        }
+    // 实时前端启用局部滑窗时，独立裁剪射线历史与过期关键帧位姿，防止重复回环场景无界增长；同时按半径/容量回收表面。
+    if (config_.max_surfaces > 0) {
         if (ray_history_.size() > 8192) {
             ray_history_.erase(ray_history_.begin(),
                                ray_history_.begin() + static_cast<ptrdiff_t>(ray_history_.size() - 8192));
+        }
+        if (surfaces_.size() > config_.max_surfaces) {
+            const size_t target_surfaces = std::max<size_t>(1, (config_.max_surfaces * 3) / 4);
+            if (config_.retain_radius_m > 0.0) {
+                const double r2 = config_.retain_radius_m * config_.retain_radius_m;
+                const Eigen::Vector3d origin_W = batch.T_W_I.translation();
+                for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+                    if ((it->second.center_W - origin_W).squaredNorm() > r2) {
+                        it = surfaces_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (surfaces_.size() > config_.max_surfaces) {
+                for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+                    if (it->second.state == LifecycleState::Candidate &&
+                        batch.keyframe_id > it->second.anchor_keyframe_id + 4) {
+                        it = surfaces_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (surfaces_.size() > config_.max_surfaces) {
+                std::vector<std::pair<int64_t, uint64_t>> candidates;
+                candidates.reserve(surfaces_.size());
+                for (const auto &kv : surfaces_) {
+                    const int64_t bonus = (kv.second.state == LifecycleState::Verified) ? 5'000'000'000LL : 0LL;
+                    candidates.emplace_back(kv.second.last_hit_ns + bonus, kv.first);
+                }
+                const size_t to_drop = surfaces_.size() - target_surfaces;
+                if (to_drop > 0 && to_drop < candidates.size()) {
+                    std::nth_element(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(to_drop),
+                                     candidates.end());
+                    for (size_t di = 0; di < to_drop; ++di) {
+                        surfaces_.erase(candidates[di].second);
+                    }
+                }
+            }
+        }
+        if (!config_.store_raw_points && keyframe_poses_.size() > 256) {
+            std::unordered_set<uint64_t> referenced_kfs;
+            for (const auto &kv : surfaces_) {
+                for (const auto &kf_entry : kv.second.kf_clusters_I) {
+                    referenced_kfs.insert(kf_entry.first);
+                }
+            }
+            for (auto it = keyframe_poses_.begin();
+                 it != keyframe_poses_.end() && keyframe_poses_.size() > 256;) {
+                if (it->first + 128 < batch.keyframe_id && referenced_kfs.count(it->first) == 0) {
+                    it = keyframe_poses_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
     }
 }
@@ -949,7 +967,8 @@ void RealtimeDynamicFilter::prune_far_voxels(const Eigen::Vector3d &origin_W) {
 
 ScanSplitResult RealtimeDynamicFilter::classify_and_update(
     const Eigen::Vector3d &origin_W, const std::vector<Eigen::Vector3d> &points_W,
-    const std::vector<uint8_t> &box_excluded, const std::vector<uint8_t> &nis_outlier) {
+    const std::vector<uint8_t> &box_excluded, const std::vector<uint8_t> &nis_outlier,
+    int64_t stamp_ns, bool pose_valid, bool extrinsic_valid, uint64_t calibration_revision) {
     ScanSplitResult out;
     const size_t n = points_W.size();
     out.is_dynamic.assign(n, 0);
@@ -1041,12 +1060,15 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         if (cell.state == LifecycleState::Archived) {
             cell.state = LifecycleState::Candidate;
             cell.static_hits = 1;
+            cell.free_passes = 0;
             cell.consecutive_free = 0;
             cell.recovery_static_hits = 0;
+            cell.reoccupy_static_scans = 0;
             continue;
         }
         ++cell.static_hits;
         cell.consecutive_free = 0;
+        cell.reoccupy_static_scans = 0;
         if (cell.state == LifecycleState::Disputed) {
             ++cell.recovery_static_hits;
             if (cell.recovery_static_hits >= 2) {
@@ -1061,13 +1083,14 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         }
     }
 
-    // 3. 有限条实测射线穿空：仅推进严格位于命中点前方的体素，遇到 27 邻域实测命中即跳过。
+    // 3. 有限条实测射线穿空：精确抽样不超过 max_sampled_rays 条，且仅曾存在静态几何的体素可触发退役与负射线证据。
     const double step_m = std::max(0.05, config_.voxel_size_m);
-    const size_t stride = std::max<size_t>(1, n / std::max<size_t>(1, config_.max_sampled_rays));
+    const size_t ray_cap = std::min(n, std::max<size_t>(1, config_.max_sampled_rays));
     std::unordered_set<VoxelKey, VoxelKeyHash> free_visited_this_scan;
-    free_visited_this_scan.reserve(config_.max_sampled_rays * 8);
+    free_visited_this_scan.reserve(ray_cap * 8);
 
-    for (size_t i = 0; i < n; i += stride) {
+    for (size_t r_idx = 0; r_idx < ray_cap; ++r_idx) {
+        const size_t i = (r_idx * n) / ray_cap;
         if (!points_W[i].allFinite()) {
             continue;
         }
@@ -1105,37 +1128,75 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
             ++cell.free_passes;
             ++cell.consecutive_free;
             cell.recovery_static_hits = 0;
+            cell.reoccupy_static_scans = 0;
+
+            // 纯空域（static_hits == 0）只累计 free_passes 供空闲种子使用，绝不误判归档或抢占负射线预算。
+            if (cell.static_hits == 0) {
+                continue;
+            }
 
             if ((cell.state == LifecycleState::Candidate || cell.state == LifecycleState::Active) &&
-                cell.free_passes >= 2) {
+                cell.consecutive_free >= 2) {
                 cell.state = LifecycleState::Archived;
                 out.newly_evicted_centers_W.push_back(cell.center_W);
                 if (out.newly_evicted_rays.size() < 128) {
-                    out.newly_evicted_rays.push_back(
-                        ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                    out.newly_evicted_rays.push_back(ClearedRayEvidence{
+                        static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid, extrinsic_valid,
+                        calibration_revision, origin_W, cell.center_W, points_W[i]});
                 }
             } else if (cell.state == LifecycleState::Verified) {
                 if (cell.consecutive_free >= 3) {
                     cell.state = LifecycleState::Archived;
                     out.newly_evicted_centers_W.push_back(cell.center_W);
                     if (out.newly_evicted_rays.size() < 128) {
-                        out.newly_evicted_rays.push_back(
-                            ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                        out.newly_evicted_rays.push_back(ClearedRayEvidence{
+                            static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid,
+                            extrinsic_valid, calibration_revision, origin_W, cell.center_W,
+                            points_W[i]});
                     }
                 } else if (cell.consecutive_free >= 2) {
                     cell.state = LifecycleState::Disputed;
                     if (out.newly_evicted_rays.size() < 128) {
-                        out.newly_evicted_rays.push_back(
-                            ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                        out.newly_evicted_rays.push_back(ClearedRayEvidence{
+                            static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid,
+                            extrinsic_valid, calibration_revision, origin_W, cell.center_W,
+                            points_W[i]});
                     }
                 }
             } else if (cell.state == LifecycleState::Disputed && cell.consecutive_free >= 3) {
                 cell.state = LifecycleState::Archived;
                 out.newly_evicted_centers_W.push_back(cell.center_W);
                 if (out.newly_evicted_rays.size() < 128) {
-                    out.newly_evicted_rays.push_back(
-                        ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                    out.newly_evicted_rays.push_back(ClearedRayEvidence{
+                        static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid, extrinsic_valid,
+                        calibration_revision, origin_W, cell.center_W, points_W[i]});
                 }
+            }
+        }
+    }
+
+    // 打破重现自锁：先前已清空或自由空域体素若连续 15 帧被静止物体占据且未被穿透，重置为 Candidate 恢复建图。
+    for (const auto &vk : cur_occ) {
+        if (free_visited_this_scan.count(vk) > 0) {
+            continue;
+        }
+        auto it = voxels_.find(vk);
+        if (it == voxels_.end()) {
+            continue;
+        }
+        auto &cell = it->second;
+        const bool locked_empty =
+            (cell.state == LifecycleState::Archived || cell.state == LifecycleState::Disputed ||
+             (cell.free_passes >= config_.min_free_passes && cell.static_hits == 0));
+        if (locked_empty) {
+            ++cell.reoccupy_static_scans;
+            if (cell.reoccupy_static_scans >= 15) {
+                cell.state = LifecycleState::Candidate;
+                cell.static_hits = 1;
+                cell.free_passes = 0;
+                cell.consecutive_free = 0;
+                cell.recovery_static_hits = 0;
+                cell.reoccupy_static_scans = 0;
             }
         }
     }

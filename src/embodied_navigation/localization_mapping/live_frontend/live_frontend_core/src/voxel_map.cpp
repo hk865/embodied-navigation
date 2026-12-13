@@ -1054,7 +1054,11 @@ size_t evict_transient_plane_at(VoxelOctoTree *node, const Eigen::Vector3d &p_W)
 }
 } // namespace
 
-void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W) {
+void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
+                                                     int64_t stamp_ns,
+                                                     bool pose_valid,
+                                                     bool extrinsic_valid,
+                                                     uint64_t calibration_revision) {
     static_pv_list_.clear();
     dynamic_points_world_.clear();
     if (!unified_dynamic_split_enabled_ || pv_list_.size() < 24) {
@@ -1073,8 +1077,9 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W)
             box_excluded[i] = 1;
         }
     }
-    const auto split =
-        dynamic_filter_.classify_and_update(sensor_origin_W, points_W, box_excluded, pv_nis_outlier_);
+    const auto split = dynamic_filter_.classify_and_update(
+        sensor_origin_W, points_W, box_excluded, pv_nis_outlier_,
+        stamp_ns, pose_valid, extrinsic_valid, calibration_revision);
 
     static_pv_list_.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -1084,21 +1089,14 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W)
             static_pv_list_.push_back(pv_list_[i]);
         }
     }
-    // 保护兜底：若整帧过滤后静态点不足 20，则全量保留以防八叉树地图失真。
-    if (static_pv_list_.size() < 20) {
-        static_pv_list_ = pv_list_;
-        dynamic_points_world_.clear();
-        static_kept_pts_ += static_pv_list_.size();
-        return;
-    }
-
+    // 严格隔离动态点：绝不因静态点数偏少而把动态点塞回 static_pv_list_，仍保留动态发布、射线证据与残影驱逐。
     dyn_box_pts_ += split.box_excluded_count;
     dyn_ray_pts_ += split.free_space_dynamic_count;
     dyn_nis_pts_ += split.nis_outlier_count;
     static_kept_pts_ += static_pv_list_.size();
     for (const auto &cr : split.newly_evicted_rays) {
         if (pending_cleared_rays_.size() >= 256) {
-            break;
+            pending_cleared_rays_.erase(pending_cleared_rays_.begin());
         }
         pending_cleared_rays_.push_back(cr);
     }

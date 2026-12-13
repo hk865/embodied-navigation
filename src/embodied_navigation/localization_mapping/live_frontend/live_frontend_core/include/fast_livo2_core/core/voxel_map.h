@@ -288,7 +288,11 @@ class VoxelMapManager {
     void BuildVoxelMap();
     V3F RGBFromVoxel(const V3D &input_point);
 
-    void SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W);
+    void SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
+                                        int64_t stamp_ns = 0,
+                                        bool pose_valid = true,
+                                        bool extrinsic_valid = true,
+                                        uint64_t calibration_revision = 1);
 
     void UpdateVoxelMap(const std::vector<pointWithVar> &input_points);
 

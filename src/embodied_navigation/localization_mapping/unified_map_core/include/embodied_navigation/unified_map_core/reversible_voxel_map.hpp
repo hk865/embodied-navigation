@@ -239,6 +239,21 @@ class UnifiedReversibleMap {
         config_ = config;
     }
 
+    // 无碰撞 21-bit 坐标打包：在 +/-524 km 范围内将网格坐标双射映射到唯一非零 uint64 surface_id。
+    [[nodiscard]] static uint64_t pack_grid_surface_id(const Eigen::Vector3d &p_W,
+                                                         double voxel_size_m = 0.5) noexcept {
+        const double inv_vs = 1.0 / std::max(1e-3, voxel_size_m);
+        constexpr int64_t bias = (1LL << 20);
+        constexpr int64_t mask = (1LL << 21) - 1LL;
+        const int64_t vx = static_cast<int64_t>(std::floor(p_W.x() * inv_vs)) + bias;
+        const int64_t vy = static_cast<int64_t>(std::floor(p_W.y() * inv_vs)) + bias;
+        const int64_t vz = static_cast<int64_t>(std::floor(p_W.z() * inv_vs)) + bias;
+        return (1ULL << 63) |
+               (static_cast<uint64_t>(vx & mask) << 42) |
+               (static_cast<uint64_t>(vy & mask) << 21) |
+               static_cast<uint64_t>(vz & mask);
+    }
+
     // 写入关键帧 LiDAR 点簇、原始射线与视觉证据，驱动四态机与 4D 存在阶段转移。
     void ingest_keyframe(const KeyframeObservationBatch &batch);
 
@@ -348,8 +363,13 @@ struct RealtimeDynamicFilterConfig {
     size_t stale_scans = 60;
 };
 
-// 单条刚触发争议或归档的实测穿透射线证据（用于驱动 UnifiedReversibleMap 负观测生命周期）。
+// 单条刚触发争议或归档的实测穿透射线证据（保留原始扫描时刻、外参及质量标识以驱动可逆地图生命周期）。
 struct ClearedRayEvidence {
+    uint64_t scan_id = 0;
+    int64_t stamp_ns = 0;
+    bool pose_valid = true;
+    bool extrinsic_valid = true;
+    uint64_t calibration_revision = 1;
     Eigen::Vector3d origin_W = Eigen::Vector3d::Zero();
     Eigen::Vector3d voxel_center_W = Eigen::Vector3d::Zero();
     Eigen::Vector3d ray_hit_W = Eigen::Vector3d::Zero();
@@ -378,7 +398,11 @@ class RealtimeDynamicFilter {
     ScanSplitResult classify_and_update(const Eigen::Vector3d &origin_W,
                                         const std::vector<Eigen::Vector3d> &points_W,
                                         const std::vector<uint8_t> &box_excluded,
-                                        const std::vector<uint8_t> &nis_outlier);
+                                        const std::vector<uint8_t> &nis_outlier,
+                                        int64_t stamp_ns = 0,
+                                        bool pose_valid = true,
+                                        bool extrinsic_valid = true,
+                                        uint64_t calibration_revision = 1);
 
     [[nodiscard]] size_t scan_count() const noexcept { return scan_count_; }
     [[nodiscard]] size_t voxel_count() const noexcept { return voxels_.size(); }
@@ -391,6 +415,7 @@ class RealtimeDynamicFilter {
         uint32_t free_passes = 0;
         uint32_t consecutive_free = 0;
         uint32_t recovery_static_hits = 0;
+        uint32_t reoccupy_static_scans = 0;
         size_t last_seen_scan = 0;
     };
 

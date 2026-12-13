@@ -568,15 +568,15 @@ class ScanPreprocessor:
                                          pose_revision=receipt.pose_revision, rays=n, status=receipt.status)
 
     @staticmethod
-    def _extract_dynamic_boxes_body(
-        dynamic_points_body: np.ndarray,
+    def _extract_dynamic_boxes(
+        dynamic_points: np.ndarray,
         *,
         voxel_m: float = 0.50,
         min_points: int = 8,
         max_clusters: int = 16,
     ) -> tuple[np.ndarray, ...]:
-        """将机体系动态点按 0.50m 六连通体素聚簇，过滤扁平掠射贴地碎片后生成 (2, 3) 包围盒。"""
-        pts = np.asarray(dynamic_points_body, dtype=np.float64).reshape(-1, 3)
+        """将已去畸变点云（通常为重力对齐 odom 系）按 0.50m 六连通体素聚簇，过滤扁平贴地碎片后生成 (2, 3) 包围盒。"""
+        pts = np.asarray(dynamic_points, dtype=np.float64).reshape(-1, 3)
         if len(pts) < min_points:
             return ()
         finite_mask = np.all(np.isfinite(pts), axis=1)
@@ -655,7 +655,7 @@ class ScanPreprocessor:
             event["static_points_kept"] = static_count
             self.state.counters["dynamic_points_filtered"] += dyn_count
             self.state.counters["static_points_kept"] += static_count
-            clusters_odom = self._extract_dynamic_boxes_body(filt.dynamic_points_world)
+            clusters_odom = self._extract_dynamic_boxes(filt.dynamic_points_world)
             self.state.latest_dynamic_clusters_odom = clusters_odom
             self.state.counters["dynamic_clusters_detected"] += len(clusters_odom)
             if static_count < 8:
