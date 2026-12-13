@@ -1,0 +1,394 @@
+#include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
+#include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <iostream>
+
+using namespace embodied_navigation::unified_map;
+
+namespace {
+
+// 渲染垂直于视角且带清晰二维正弦纹理的合成平面（真值平面满足 n_true^T (X - anchor) = 0）。
+VisualPatchEvidence make_planar_view(const Eigen::Isometry3d &T_C_W,
+                                     const Eigen::Vector3d &anchor_W,
+                                     const Eigen::Vector3d &n_true,
+                                     uint64_t kf_id,
+                                     bool extract_samples,
+                                     double intensity_sigma = 1.5,
+                                     double pose_cov_scale = 1e-5) {
+    VisualPatchEvidence ev;
+    ev.keyframe_id = kf_id;
+    ev.stamp_ns = static_cast<int64_t>(kf_id) * 200'000'000;
+    ev.T_C_W = T_C_W;
+    ev.pose_cov = Eigen::Matrix<double, 6, 6>::Identity() * pose_cov_scale;
+    ev.fx = 320.0;
+    ev.fy = 320.0;
+    ev.cx = 160.0;
+    ev.cy = 120.0;
+    ev.intensity_sigma = intensity_sigma;
+    ev.image.width = 320;
+    ev.image.height = 240;
+    ev.image.intensities.resize(320 * 240, 0.0f);
+
+    const Eigen::Matrix3d R_cw = T_C_W.linear();
+    const Eigen::Vector3d C_W = -R_cw.transpose() * T_C_W.translation();
+
+    auto tex_fn = [](const Eigen::Vector3d &Xw) -> float {
+        return static_cast<float>(128.0 + 45.0 * std::sin(5.0 * Xw.x() + 2.0 * Xw.y()) *
+                                              std::cos(4.5 * Xw.y() - 1.5 * Xw.x()));
+    };
+
+    for (int py = 0; py < ev.image.height; ++py) {
+        for (int px = 0; px < ev.image.width; ++px) {
+            const Eigen::Vector3d v_c((px - ev.cx) / ev.fx, (py - ev.cy) / ev.fy, 1.0);
+            const Eigen::Vector3d r_W = R_cw.transpose() * v_c;
+            const double denom = n_true.dot(r_W);
+            if (std::abs(denom) < 1e-5) {
+                continue;
+            }
+            const double lam = n_true.dot(anchor_W - C_W) / denom;
+            if (lam <= 0.1) {
+                continue;
+            }
+            const Eigen::Vector3d Xw = C_W + lam * r_W;
+            ev.image.intensities[static_cast<size_t>(py) * ev.image.width + px] = tex_fn(Xw);
+        }
+    }
+
+    if (extract_samples) {
+        for (int py = 96; py <= 144; py += 4) {
+            for (int px = 136; px <= 184; px += 4) {
+                ev.sample_uv.emplace_back(static_cast<double>(px), static_cast<double>(py));
+                ev.sample_intensities.push_back(
+                    static_cast<double>(ev.image.intensities[static_cast<size_t>(py) * ev.image.width + px]));
+            }
+        }
+    }
+    return ev;
+}
+
+// 用固定扰动点填充关键帧局部点簇（故意给 LiDAR 初始拟合留 6° 倾角偏移，检验视觉精化效果）。
+std::vector<Eigen::Vector3d> make_plane_points(const Eigen::Vector3d &anchor,
+                                               const Eigen::Vector3d &n_init) {
+    Eigen::Vector3d t1 = n_init.cross(Eigen::Vector3d::UnitX());
+    if (t1.norm() < 1e-3) {
+        t1 = n_init.cross(Eigen::Vector3d::UnitY());
+    }
+    t1.normalize();
+    const Eigen::Vector3d t2 = n_init.cross(t1).normalized();
+    std::vector<Eigen::Vector3d> pts;
+    for (int i = -3; i <= 3; ++i) {
+        for (int j = -3; j <= 3; ++j) {
+            for (int k = -1; k <= 1; k += 2) {
+                pts.push_back(anchor + 0.12 * i * t1 + 0.12 * j * t2 + 0.008 * k * n_init);
+            }
+        }
+    }
+    return pts;
+}
+
+void test_case1_zupt_vs_constant_velocity() {
+    StationaryHypothesisDetector det;
+    StationaryObservation obs;
+    obs.gyro_debiased_rads = Eigen::Vector3d(0.002, -0.001, 0.001);
+    obs.specific_force_debiased_mps2 = Eigen::Vector3d(0.01, -0.02, 9.81); // 静止时比力接近 g 而非 0
+    obs.has_cmd_vel = true;
+    obs.cmd_vel_mps = Eigen::Vector3d::Zero();
+    obs.lv_observable = true;
+    obs.lv_rel_shift_m = 0.002;
+    obs.visual_parallax_px = 0.05;
+
+    for (int i = 0; i < 2; ++i) {
+        auto d = det.update(obs);
+        assert(!d.is_stationary); // 进入滞回未满 3 帧
+    }
+    auto d3 = det.update(obs);
+    assert(d3.is_stationary);
+
+    // 关键风险 1a：与静止一模一样的 IMU 读数，以 0.5 m/s 匀速直线巡航（仅 L/V 检出位移）必须立刻退出。
+    auto const_vel = obs;
+    const_vel.lv_rel_shift_m = 0.05;
+    const_vel.visual_parallax_px = 3.2;
+    auto d_cv = det.update(const_vel);
+    assert(!d_cv.is_stationary);
+
+    // 关键风险 1b：空白长廊匀速直行时 L/V 纵向不可观，严禁因 IMU 零角速度+恒重比力误锁零速！
+    StationaryHypothesisDetector det2;
+    auto unobs = obs;
+    unobs.lv_observable = false;
+    unobs.lv_rel_shift_m = 0.0;
+    unobs.visual_parallax_px = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        auto d = det2.update(unobs);
+        assert(!d.is_stationary);
+        assert(d.velocity_uncertain);
+    }
+    std::cout << "[PASS] Case 1: Stationary vs Constant-Velocity ZUPT" << std::endl;
+}
+
+void test_case2_visual_jacobian_and_multiview_normal_refinement() {
+    // 子测试 2A：完整 6-DoF 视觉雅可比选点 + 无纹理/单向条纹墙拒绝虚假置信
+    LidarDiagnosisResult deg;
+    deg.status = ObservabilityStatus::TrueGeometricDegeneracy;
+    deg.weak_basis_U_w = Eigen::MatrixXd::Zero(6, 1);
+    deg.weak_basis_U_w(3, 0) = 1.0; // X 向平移弱方向
+
+    Eigen::Isometry3d T_W_B = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d T_C_B = Eigen::Isometry3d::Identity(); // 相机 Z 朝前看墙（X_C = X_B）
+
+    VisualPatchCandidate helpful;
+    helpful.patch_id = 1;
+    helpful.surface_id = 10;
+    helpful.point_world = Eigen::Vector3d(0.0, 0.0, 3.0);
+    helpful.pixel_uv = Eigen::Vector2d(320.0, 240.0);
+    helpful.image_grad = Eigen::Vector2d(35.0, 2.0); // 沿 u_c 方向强梯度 -> 对 X 平移极敏感
+
+    VisualPatchCandidate orthogonal_stripe = helpful;
+    orthogonal_stripe.patch_id = 2;
+    orthogonal_stripe.pixel_uv = Eigen::Vector2d(100.0, 100.0);
+    orthogonal_stripe.image_grad = Eigen::Vector2d(0.0, 40.0); // 垂直条纹 -> 对 X 平移零约束（孔径问题）
+
+    VisualPatchCandidate blank_wall = helpful;
+    blank_wall.patch_id = 3;
+    blank_wall.pixel_uv = Eigen::Vector2d(450.0, 240.0);
+    blank_wall.image_grad = Eigen::Vector2d(0.1, 0.1); // 纯白无纹理墙
+
+    auto picked = score_and_select_visual_patches({helpful, orthogonal_stripe, blank_wall}, T_W_B,
+                                                  T_C_B, deg);
+    assert(picked.size() == 1);
+    assert(picked[0].candidate_index == 0);
+    assert(picked[0].weak_subspace_score > 1.0);
+
+    // 子测试 2B：纯旋转 t_cr=0 不产生平面法向约束；有平移视差时多视角 V+I 精化共享法向且不修改 LiDAR 原始点簇
+    UnifiedReversibleMap umap;
+    const Eigen::Vector3d anchor(0.0, 0.0, 4.0);
+    const Eigen::Vector3d n_true(0.12, -0.08, -0.9895);
+    Eigen::Vector3d n_true_unit = n_true.normalized();
+    // 给 LiDAR 初始拟合留 6° 倾角误差
+    const Eigen::AngleAxisd tilt(0.105, Eigen::Vector3d(1.0, 0.5, 0.0).normalized());
+    const Eigen::Vector3d n_init = (tilt * n_true_unit).normalized();
+
+    KeyframeObservationBatch kf1;
+    kf1.keyframe_id = 1;
+    kf1.stamp_ns = 1'000'000'000;
+    kf1.T_W_I = Eigen::Isometry3d::Identity();
+    kf1.lidar_clusters.push_back({101, make_plane_points(anchor, n_init), 0.8});
+
+    // 构造纯旋转两帧（光心均在原点 -> t_cr == 0）
+    Eigen::Isometry3d T_cw_rot0 = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d T_cw_rot1 = Eigen::Isometry3d::Identity();
+    T_cw_rot1.linear() = Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitY()).toRotationMatrix();
+
+    kf1.visual_patches.emplace_back(101, make_planar_view(T_cw_rot0, anchor, n_true_unit, 1, true));
+    kf1.visual_patches.emplace_back(101, make_planar_view(T_cw_rot1, anchor, n_true_unit, 2, false));
+    umap.ingest_keyframe(kf1);
+
+    auto pure_rot_res = umap.refine_surface_normal_multiview(101);
+    assert(!pure_rot_res.updated);
+    assert(pure_rot_res.reason == "insufficient_parallax");
+
+    // 加入存在明显平移视差的视角（C_c = (0.8, 0.25, 0.0)），验证精化收敛且不篡改 Cluster10d
+    auto raw_before = umap.get_raw_cluster(101, 1);
+    auto surf_before = umap.get_surface(101);
+    assert(raw_before.has_value() && surf_before.has_value());
+
+    Eigen::Isometry3d T_cw_trans = Eigen::Isometry3d::Identity();
+    const Eigen::Vector3d C_trans(0.8, 0.25, 0.0);
+    T_cw_trans.translation() = -T_cw_trans.linear() * C_trans;
+
+    KeyframeObservationBatch kf2;
+    kf2.keyframe_id = 2;
+    kf2.stamp_ns = 1'400'000'000;
+    kf2.visual_patches.emplace_back(101, make_planar_view(T_cw_trans, anchor, n_true_unit, 2, false));
+    umap.ingest_keyframe(kf2);
+
+    auto ref_res = umap.refine_surface_normal_multiview(101);
+    assert(ref_res.updated);
+    assert(ref_res.residual_after < ref_res.residual_before * 0.2);
+
+    const double err_before = std::acos(std::min(1.0, std::abs(surf_before->normal_W.dot(n_true_unit))));
+    const double err_after = std::acos(std::min(1.0, std::abs(ref_res.refined_normal_W.dot(n_true_unit))));
+    assert(err_after < err_before * 0.35);
+
+    auto surf_after = umap.get_surface(101);
+    auto raw_after = umap.get_raw_cluster(101, 1);
+    assert(surf_after->version == surf_before->version + 1);
+    assert(raw_after->first_moment.isApprox(raw_before->first_moment, 1e-12));
+    assert(raw_after->second_moment.isApprox(raw_before->second_moment, 1e-12));
+    std::cout << "[PASS] Case 2: 6D Visual Jacobian Selection & Multi-View Normal Refinement" << std::endl;
+}
+
+void test_case3_candidate_vs_selected_degeneracy_and_cov_isolation() {
+    // 构造在 6 个方向均满秩的候选集：3 个互相正交的平面方向各配离轴点形成力臂。
+    std::vector<LidarCandidate> room_cands;
+    auto add_obs = [&](const Eigen::Vector3d &p, const Eigen::Vector3d &n) {
+        LidarCandidate c;
+        c.surface_id = 1;
+        c.jacobian.block<1, 3>(0, 0) = p.cross(n).transpose();
+        c.jacobian.block<1, 3>(0, 3) = n.transpose();
+        c.residual_m = 0.005;
+        c.point_var_m2 = 0.0004;
+        room_cands.push_back(c);
+    };
+    for (int a = -1; a <= 1; a += 2) {
+        for (int b = -1; b <= 1; b += 2) {
+            add_obs(Eigen::Vector3d(a * 1.5, b * 1.5, 0.0), Eigen::Vector3d::UnitZ());
+            add_obs(Eigen::Vector3d(2.0, a * 1.5, b * 1.5 + 1.0), Eigen::Vector3d::UnitX());
+            add_obs(Eigen::Vector3d(a * 1.5, -2.0, b * 1.5 + 1.0), Eigen::Vector3d::UnitY());
+        }
+    }
+
+    const Eigen::Matrix<double, 6, 6> P_minus = Eigen::Matrix<double, 6, 6>::Identity() * 0.05;
+    const Eigen::Matrix<double, 6, 6> P_copy = P_minus;
+
+    // 风险 3a：人为把选点预算压到仅 3 个，Candidate 满秩但 Selected 覆盖不足 -> SelectionCoverageDeficit
+    LidarSelectionConfig tiny_budget;
+    tiny_budget.max_selected = 3;
+    tiny_budget.info_threshold = 50.0;
+    auto tiny_res = select_lidar_and_diagnose(room_cands, P_minus, tiny_budget);
+    assert(tiny_res.status == ObservabilityStatus::SelectionCoverageDeficit);
+    assert(P_minus.isApprox(P_copy, 1e-12)); // 工作协方差绝不回写污染 P_minus
+
+    // 风险 3b：去掉法向 X 的横墙，真无纵向约束 -> TrueGeometricDegeneracy
+    std::vector<LidarCandidate> corridor_cands;
+    for (const auto &c : room_cands) {
+        if (std::abs(c.jacobian(0, 3)) < 0.5) {
+            corridor_cands.push_back(c);
+        }
+    }
+    LidarSelectionConfig normal_budget;
+    normal_budget.max_selected = 32;
+    normal_budget.info_threshold = 50.0;
+    auto corr_res = select_lidar_and_diagnose(corridor_cands, P_minus, normal_budget);
+    assert(corr_res.status == ObservabilityStatus::TrueGeometricDegeneracy);
+    std::cout << "[PASS] Case 3: Candidate vs Selected Degeneracy & P_minus Isolation" << std::endl;
+}
+
+void test_case4_to_6_cold_start_atomic_commit_and_4d_occlusion() {
+    UnifiedMapConfig cfg;
+    cfg.active_min_hits = 2;
+    cfg.verify_min_hits = 3;
+    cfg.verify_span_ns = 1'000'000'000; // 1.0s
+    cfg.log_odds_hit = 4.0;
+    cfg.log_odds_free = 4.0;
+    cfg.log_odds_max = 5.0; // 测试饱和截断 log-odds (clip(4+4)=5) 不可靠减法逆向撤销
+    UnifiedReversibleMap umap(cfg);
+
+    const Eigen::Vector3d wall_center(5.0, 0.0, 1.0);
+    const auto wall_pts = make_plane_points(wall_center, Eigen::Vector3d(-1.0, 0.0, 0.0));
+
+    // 第 1 帧：进入空房间，状态应先为 Candidate（不立即拉偏跟踪）
+    KeyframeObservationBatch b1;
+    b1.keyframe_id = 1;
+    b1.stamp_ns = 1'000'000'000;
+    b1.lidar_clusters.push_back({1, wall_pts, 0.9});
+    umap.ingest_keyframe(b1);
+    assert(umap.query_tracking_surfaces(umap.current_metadata()).empty());
+
+    // 第 2 帧（未到 verify_span_ns）：升级为 Active，冷启动跟踪查询立刻可用且带保守膨胀方差
+    KeyframeObservationBatch b2 = b1;
+    b2.keyframe_id = 2;
+    b2.stamp_ns = 1'200'000'000;
+    umap.ingest_keyframe(b2);
+    auto active_list = umap.query_tracking_surfaces(umap.current_metadata());
+    assert(active_list.size() == 1);
+    assert(active_list[0].state == LifecycleState::Active);
+    assert(active_list[0].tracking_variance_scale == cfg.active_cov_inflation);
+
+    // 第 3 帧（跨越 1.0s）：晋升为 Verified，方差缩放恢复 1.0，此时 occupancy_log_odds 饱和在 5.0
+    KeyframeObservationBatch b3 = b1;
+    b3.keyframe_id = 3;
+    b3.stamp_ns = 2'200'000'000;
+    umap.ingest_keyframe(b3);
+    auto snap1 = umap.current_metadata();
+    auto verified_list = umap.query_tracking_surfaces(snap1);
+    assert(verified_list.size() == 1);
+    assert(verified_list[0].state == LifecycleState::Verified);
+    assert(verified_list[0].tracking_variance_scale == 1.0);
+    assert(std::abs(verified_list[0].occupancy_log_odds - 5.0) < 1e-9);
+
+    // 风险 6a：前方 2.0m 处走过行人遮挡 5.0m 的 Verified 墙面 -> 绝不能误清或降级墙面！
+    KeyframeObservationBatch occ;
+    occ.keyframe_id = 4;
+    occ.stamp_ns = 2'600'000'000;
+    occ.rays.push_back(RawRayEvidence{4, 1, occ.stamp_ns, Eigen::Vector3d::Zero(),
+                                      Eigen::Vector3d(2.0, 0.0, 1.0), false, true, true, true, 1});
+    umap.ingest_keyframe(occ);
+    assert(umap.get_surface(1)->state == LifecycleState::Verified);
+
+    // 风险 5：在后台依据 snap1 优化期间，前端又并发新入一帧关键帧 5（建表面 2）
+    KeyframeObservationBatch b5;
+    b5.keyframe_id = 5;
+    b5.stamp_ns = 3'000'000'000;
+    b5.lidar_clusters.push_back({2, make_plane_points(Eigen::Vector3d(0.0, 3.0, 1.0), Eigen::Vector3d(0.0, -1.0, 0.0)), 0.8});
+    umap.ingest_keyframe(b5);
+
+    BackendDeltaProposal delta;
+    delta.base_snapshot_id = snap1.snapshot_id;
+    delta.reset_generation = snap1.reset_generation;
+    delta.base_observation_watermark = snap1.observation_watermark;
+    delta.correction_reference_keyframe_id = 3;
+    Eigen::Isometry3d shifted_kf = Eigen::Isometry3d::Identity();
+    shifted_kf.translation() = Eigen::Vector3d(0.7, 0.0, 0.0); // 跨体素 0.5m 边界平移以验证重分桶
+    delta.updated_keyframe_poses[1] = shifted_kf;
+    delta.updated_keyframe_poses[2] = shifted_kf;
+    delta.updated_keyframe_poses[3] = shifted_kf;
+    auto c_res = umap.commit_backend_delta(delta);
+    assert(c_res.committed);
+    assert(c_res.rebucketed_surfaces >= 1);
+    assert(umap.get_surface(2).has_value()); // 并发写入的新表面 2 绝不能被旧 delta 抹掉
+
+    // 风险 6b：真实物品搬走后两条无遮挡穿空射线（击中后方 7.5m 处）依次推进 Verified -> Disputed -> Archived
+    // 并封闭 4D PresenceEpisode，随后再次出现开启第二段 PresenceEpisode
+    KeyframeObservationBatch clear1;
+    clear1.keyframe_id = 6;
+    clear1.stamp_ns = 3'400'000'000;
+    clear1.rays.push_back(RawRayEvidence{6, 1, clear1.stamp_ns, Eigen::Vector3d::Zero(),
+                                         Eigen::Vector3d(7.5, 0.0, 1.0), false, true, true, true, 1});
+    umap.ingest_keyframe(clear1);
+    assert(umap.get_surface(1)->state == LifecycleState::Disputed);
+
+    KeyframeObservationBatch clear2 = clear1;
+    clear2.keyframe_id = 7;
+    clear2.stamp_ns = 3'800'000'000;
+    clear2.rays[0].keyframe_id = 7;
+    clear2.rays[0].stamp_ns = clear2.stamp_ns;
+    umap.ingest_keyframe(clear2);
+    assert(umap.get_surface(1)->state == LifecycleState::Archived);
+    auto eps1 = umap.get_presence_episodes(1);
+    assert(eps1.size() == 1);
+    assert(!eps1[0].is_open);
+    assert(eps1[0].t_last_confirmed_present_ns == 2'200'000'000);
+    assert(eps1[0].t_first_confirmed_cleared_ns.value() == 3'800'000'000);
+
+    // 物体再次出现，开启第 2 段存在区间
+    KeyframeObservationBatch reappear = b1;
+    reappear.keyframe_id = 8;
+    reappear.stamp_ns = 5'000'000'000;
+    umap.ingest_keyframe(reappear);
+    auto eps2 = umap.get_presence_episodes(1);
+    assert(eps2.size() == 2);
+    assert(eps2[1].is_open && eps2[1].t_first_seen_ns == 5'000'000'000);
+
+    // Reset 防护：递增 reset_generation 后，旧会话 delta 必须被拒绝
+    auto pre_reset_snap = umap.current_metadata();
+    umap.trigger_reset();
+    BackendDeltaProposal stale_delta;
+    stale_delta.base_snapshot_id = 1;
+    stale_delta.reset_generation = pre_reset_snap.reset_generation;
+    auto stale_res = umap.commit_backend_delta(stale_delta);
+    assert(!stale_res.committed);
+    assert(stale_res.rejection_reason == "stale_reset_generation");
+    std::cout << "[PASS] Cases 4-6: Cold-Start, Atomic Snapshot, Occlusion & 4D Episodes" << std::endl;
+}
+
+} // namespace
+
+int main() {
+    test_case1_zupt_vs_constant_velocity();
+    test_case2_visual_jacobian_and_multiview_normal_refinement();
+    test_case3_candidate_vs_selected_degeneracy_and_cov_isolation();
+    test_case4_to_6_cold_start_atomic_commit_and_4d_occlusion();
+    return 0;
+}

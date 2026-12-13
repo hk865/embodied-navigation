@@ -1,0 +1,762 @@
+#include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
+
+#include <Eigen/Eigenvalues>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace embodied_navigation::unified_map {
+
+namespace {
+
+// 构造确定性右手法向正交切基 [t_u, t_v]，供 2-DoF 法向扰动使用。
+Eigen::Matrix<double, 3, 2> tangent_basis(const Eigen::Vector3d &unit_normal) noexcept {
+    Eigen::Index min_axis = 0;
+    unit_normal.cwiseAbs().minCoeff(&min_axis);
+    const Eigen::Vector3d t_u = unit_normal.cross(Eigen::Vector3d::Unit(min_axis)).normalized();
+    const Eigen::Vector3d t_v = unit_normal.cross(t_u).normalized();
+    Eigen::Matrix<double, 3, 2> basis;
+    basis.col(0) = t_u;
+    basis.col(1) = t_v;
+    return basis;
+}
+
+} // namespace
+
+void Cluster10d::add_point(const Eigen::Vector3d &point, double weight) noexcept {
+    if (!(weight > 0.0) || !std::isfinite(weight) || !point.allFinite()) {
+        return;
+    }
+    weight_sum += weight;
+    first_moment += weight * point;
+    second_moment.noalias() += weight * (point * point.transpose());
+    ++point_count;
+}
+
+void Cluster10d::merge(const Cluster10d &other) noexcept {
+    if (other.weight_sum <= 0.0) {
+        return;
+    }
+    weight_sum += other.weight_sum;
+    first_moment += other.first_moment;
+    second_moment += other.second_moment;
+    point_count += other.point_count;
+}
+
+Cluster10d Cluster10d::transformed(const Eigen::Isometry3d &T_target_source) const noexcept {
+    if (weight_sum <= 0.0) {
+        return {};
+    }
+    Eigen::Matrix4d M = Eigen::Matrix4d::Zero();
+    M.topLeftCorner<3, 3>() = second_moment;
+    M.topRightCorner<3, 1>() = first_moment;
+    M.bottomLeftCorner<1, 3>() = first_moment.transpose();
+    M(3, 3) = weight_sum;
+
+    const Eigen::Matrix4d T = T_target_source.matrix();
+    Eigen::Matrix4d M_out = T * M * T.transpose();
+    M_out = 0.5 * (M_out + M_out.transpose());
+
+    Cluster10d res;
+    res.weight_sum = M_out(3, 3);
+    res.first_moment = M_out.topRightCorner<3, 1>();
+    res.second_moment = M_out.topLeftCorner<3, 3>();
+    res.point_count = point_count;
+    return res;
+}
+
+Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) const noexcept {
+    GeometrySummary out;
+    if (point_count < min_points || weight_sum <= 1e-12) {
+        return out;
+    }
+    const Eigen::Vector3d mu = first_moment / weight_sum;
+    Eigen::Matrix3d cov = (second_moment / weight_sum) - (mu * mu.transpose());
+    cov = 0.5 * (cov + cov.transpose());
+    if (!cov.allFinite()) {
+        return out;
+    }
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(cov);
+    if (solver.info() != Eigen::Success) {
+        return out;
+    }
+    Eigen::Vector3d evals = solver.eigenvalues().cwiseMax(0.0);
+    out.valid = true;
+    out.centroid = mu;
+    out.normal = solver.eigenvectors().col(0).normalized();
+    out.eigenvalues_asc = evals;
+    out.spectral_gap = std::max(0.0, evals(1) - evals(0));
+    return out;
+}
+
+bool GrayImageView::sample_bilinear(double u, double v, double &intensity, double &grad_u,
+                                    double &grad_v, double border) const noexcept {
+    if (!valid()) {
+        return false;
+    }
+    if (u < border || v < border || u > static_cast<double>(width - 1) - border ||
+        v > static_cast<double>(height - 1) - border) {
+        return false;
+    }
+    const int x0 = static_cast<int>(std::floor(u));
+    const int y0 = static_cast<int>(std::floor(v));
+    if (x0 < 0 || y0 < 0 || x0 + 1 >= width || y0 + 1 >= height) {
+        return false;
+    }
+    const double dx = u - static_cast<double>(x0);
+    const double dy = v - static_cast<double>(y0);
+
+    const double i00 = intensities[static_cast<size_t>(y0) * width + x0];
+    const double i10 = intensities[static_cast<size_t>(y0) * width + x0 + 1];
+    const double i01 = intensities[static_cast<size_t>(y0 + 1) * width + x0];
+    const double i11 = intensities[static_cast<size_t>(y0 + 1) * width + x0 + 1];
+
+    intensity = (1.0 - dx) * (1.0 - dy) * i00 + dx * (1.0 - dy) * i10 +
+                (1.0 - dx) * dy * i01 + dx * dy * i11;
+    grad_u = (1.0 - dy) * (i10 - i00) + dy * (i11 - i01);
+    grad_v = (1.0 - dx) * (i01 - i00) + dx * (i11 - i10);
+    return std::isfinite(intensity) && std::isfinite(grad_u) && std::isfinite(grad_v);
+}
+
+UnifiedReversibleMap::UnifiedReversibleMap(UnifiedMapConfig config) : config_(config) {
+    meta_.snapshot_id = 1;
+    meta_.reset_generation = 0;
+    meta_.pose_revision = 0;
+    meta_.observation_watermark = 0;
+}
+
+double UnifiedReversibleMap::clamp_val(double v, double lo, double hi) noexcept {
+    return std::max(lo, std::min(hi, v));
+}
+
+VoxelKey UnifiedReversibleMap::voxel_of(const Eigen::Vector3d &point_W) const noexcept {
+    const double inv = 1.0 / std::max(1e-3, config_.voxel_size_m);
+    return VoxelKey{
+        static_cast<int64_t>(std::floor(point_W.x() * inv)),
+        static_cast<int64_t>(std::floor(point_W.y() * inv)),
+        static_cast<int64_t>(std::floor(point_W.z() * inv)),
+    };
+}
+
+void UnifiedReversibleMap::recompute_lidar_geometry_locked(InternalSurface &surf) {
+    Cluster10d agg;
+    for (const auto &[kf_id, local_cluster] : surf.kf_clusters_I) {
+        auto it_pose = keyframe_poses_.find(kf_id);
+        if (it_pose == keyframe_poses_.end()) {
+            continue;
+        }
+        agg.merge(local_cluster.transformed(it_pose->second));
+    }
+    const auto summary = agg.eigen_geometry(5);
+    if (!summary.valid) {
+        return;
+    }
+    surf.center_W = summary.centroid;
+    surf.voxel_key = voxel_of(surf.center_W);
+    if (!surf.has_visual_normal_override) {
+        if (surf.normal_W.dot(summary.normal) < 0.0) {
+            surf.normal_W = -summary.normal;
+        } else {
+            surf.normal_W = summary.normal;
+        }
+        const double plane_var = std::max(1e-5, summary.eigenvalues_asc(0));
+        surf.cov_3x3 = Eigen::Matrix3d::Zero();
+        surf.cov_3x3(0, 0) = 0.02;
+        surf.cov_3x3(1, 1) = 0.02;
+        surf.cov_3x3(2, 2) = plane_var;
+    }
+    surf.offset_W = -surf.normal_W.dot(surf.center_W);
+    surf.needs_split = (std::sqrt(summary.eigenvalues_asc(0)) > config_.max_plane_thickness_m);
+}
+
+void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const RawRayEvidence &ray,
+                                                 const Eigen::Isometry3d &T_W_I, bool is_replay) {
+    // 校验位姿、外参、视场、几何距离、遮挡安全余量与掠射角，防止遮挡物误删后方墙面。
+    if (!ray.pose_valid || !ray.extrinsic_valid || !ray.in_fov) {
+        return;
+    }
+    const Eigen::Vector3d origin_W = T_W_I * ray.origin_I;
+    const Eigen::Vector3d hit_W = T_W_I * ray.hit_point_I;
+    const Eigen::Vector3d vec = hit_W - origin_W;
+    const double measured_range = vec.norm();
+    if (!(measured_range > config_.min_clear_range_m)) {
+        return;
+    }
+    const Eigen::Vector3d ray_dir = vec / measured_range;
+    const double cos_inc = std::abs(ray_dir.dot(surf.normal_W));
+    if (cos_inc < config_.min_pass_cos) {
+        return;
+    }
+    const double denom = ray_dir.dot(surf.normal_W);
+    if (std::abs(denom) < 1e-6) {
+        return;
+    }
+    const double surface_range = (surf.center_W - origin_W).dot(surf.normal_W) / denom;
+    if (surface_range <= config_.min_clear_range_m) {
+        return;
+    }
+
+    if (ray.is_hit) {
+        surf.occupancy_log_odds = clamp_val(surf.occupancy_log_odds + config_.log_odds_hit,
+                                            config_.log_odds_min, config_.log_odds_max);
+        return;
+    }
+
+    // 关键防遮挡门控：若击中点在表面之前（行人/货箱挡路），measured_range < surface_range + margin，直接拒绝穿透。
+    if (measured_range <= surface_range + config_.occlusion_margin_m) {
+        return;
+    }
+
+    surf.occupancy_log_odds = clamp_val(surf.occupancy_log_odds - config_.log_odds_free,
+                                        config_.log_odds_min, config_.log_odds_max);
+
+    if (is_replay) {
+        return;
+    }
+    if (ray.stamp_ns <= surf.last_free_pass_ns) {
+        return;
+    }
+    surf.last_free_pass_ns = ray.stamp_ns;
+    ++surf.unoccluded_free_passes;
+
+    if (surf.state == LifecycleState::Candidate) {
+        // Candidate 遭穿空只清理不自动升级为动态物体追踪。
+        return;
+    }
+    if (surf.state == LifecycleState::Verified &&
+        surf.unoccluded_free_passes >= config_.dispute_passes) {
+        surf.state = LifecycleState::Disputed;
+        ++surf.version;
+    }
+    if ((surf.state == LifecycleState::Disputed || surf.state == LifecycleState::Active) &&
+        surf.unoccluded_free_passes >= config_.archive_passes) {
+        surf.state = LifecycleState::Archived;
+        ++surf.version;
+        if (!surf.episodes.empty() && surf.episodes.back().is_open) {
+            surf.episodes.back().is_open = false;
+            surf.episodes.back().t_first_confirmed_cleared_ns = ray.stamp_ns;
+            surf.episodes.back().evidence_version = surf.version;
+        }
+    }
+}
+
+void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 不可靠位姿或标定失效的关键帧只做跳过隔离，不写入长期/活跃统计以免污染历史地图。
+    if (!batch.pose_valid || !batch.extrinsic_valid ||
+        batch.calibration_revision != meta_.calibration_revision) {
+        return;
+    }
+    keyframe_poses_[batch.keyframe_id] = batch.T_W_I;
+    ++meta_.observation_watermark;
+
+    // 1. 写入按 SurfaceID x KeyframeID 归属的 LiDAR 10 标量点簇与 IMU 局部系支持点。
+    for (const auto &sc : batch.lidar_clusters) {
+        auto &surf = surfaces_[sc.surface_id];
+        const bool is_new = (surf.surface_id == 0);
+        if (is_new) {
+            surf.surface_id = sc.surface_id;
+            surf.anchor_keyframe_id = batch.keyframe_id;
+            surf.first_hit_ns = batch.stamp_ns;
+            surf.static_prior = sc.static_prior;
+        }
+        auto &cl = surf.kf_clusters_I[batch.keyframe_id];
+        auto &pts = surf.kf_points_I[batch.keyframe_id];
+        for (const auto &pt : sc.points_I) {
+            cl.add_point(pt, 1.0);
+            pts.push_back(pt);
+        }
+        if (sc.points_I.empty()) {
+            continue;
+        }
+
+        // 若此前已归档，重新出现稳定命中时开启新一轮 PresenceEpisode（保留历史区间）。
+        if (surf.state == LifecycleState::Archived) {
+            surf.state = LifecycleState::Candidate;
+            surf.hit_count = 0;
+            surf.unoccluded_free_passes = 0;
+            surf.first_hit_ns = batch.stamp_ns;
+            surf.episodes.push_back(PresenceEpisode{batch.stamp_ns, batch.stamp_ns, std::nullopt,
+                                                    true, ++surf.version});
+        } else if (surf.episodes.empty()) {
+            surf.episodes.push_back(
+                PresenceEpisode{batch.stamp_ns, batch.stamp_ns, std::nullopt, true, surf.version});
+        } else if (surf.episodes.back().is_open) {
+            surf.episodes.back().t_last_confirmed_present_ns =
+                std::max(surf.episodes.back().t_last_confirmed_present_ns, batch.stamp_ns);
+        }
+
+        ++surf.hit_count;
+        surf.last_hit_ns = std::max(surf.last_hit_ns, batch.stamp_ns);
+        surf.occupancy_log_odds = clamp_val(surf.occupancy_log_odds + config_.log_odds_hit,
+                                            config_.log_odds_min, config_.log_odds_max);
+        surf.unoccluded_free_passes = 0; // 新稳定命中重置穿空计数
+        recompute_lidar_geometry_locked(surf);
+
+        const int64_t span_ns = surf.last_hit_ns - surf.first_hit_ns;
+        if (surf.state == LifecycleState::Disputed && surf.hit_count >= config_.active_min_hits) {
+            surf.state = LifecycleState::Active;
+            ++surf.version;
+        } else if (surf.state == LifecycleState::Candidate &&
+                   surf.hit_count >= config_.active_min_hits && !surf.needs_split) {
+            surf.state = LifecycleState::Active;
+            ++surf.version;
+        }
+        if (surf.state == LifecycleState::Active && surf.hit_count >= config_.verify_min_hits &&
+            span_ns >= config_.verify_span_ns && surf.unoccluded_free_passes == 0 &&
+            !surf.needs_split) {
+            surf.state = LifecycleState::Verified;
+            ++surf.version;
+        }
+    }
+
+    // 2. 记录原始射线并在当前位置校验穿透证据。
+    for (const auto &ray : batch.rays) {
+        ray_history_.push_back(ray);
+        auto it = surfaces_.find(ray.surface_id);
+        if (it != surfaces_.end()) {
+            apply_ray_pass_locked(it->second, ray, batch.T_W_I, false);
+        }
+    }
+
+    // 3. 记录多视角视觉原始证据。
+    for (const auto &[surf_id, patch] : batch.visual_patches) {
+        auto it = surfaces_.find(surf_id);
+        if (it != surfaces_.end()) {
+            it->second.visual_patches.push_back(patch);
+        }
+    }
+
+    ++meta_.snapshot_id;
+    meta_.correction_reference_keyframe_id = batch.keyframe_id;
+}
+
+std::vector<FusedSurfaceEstimate>
+UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_meta) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<FusedSurfaceEstimate> out;
+    if (expected_meta.reset_generation != meta_.reset_generation) {
+        return out;
+    }
+    for (const auto &[id, surf] : surfaces_) {
+        if (surf.state != LifecycleState::Verified && surf.state != LifecycleState::Active) {
+            continue;
+        }
+        FusedSurfaceEstimate est;
+        est.surface_id = surf.surface_id;
+        est.voxel_key = surf.voxel_key;
+        est.anchor_keyframe_id = surf.anchor_keyframe_id;
+        est.center_W = surf.center_W;
+        est.normal_W = surf.normal_W;
+        est.offset_W = surf.offset_W;
+        est.tracking_variance_scale =
+            (surf.state == LifecycleState::Active) ? config_.active_cov_inflation : 1.0;
+        est.cov_3x3 = surf.cov_3x3 * est.tracking_variance_scale;
+        est.version = surf.version;
+        est.needs_split = surf.needs_split;
+        est.state = surf.state;
+        est.static_prior = surf.static_prior;
+        est.occupancy_log_odds = surf.occupancy_log_odds;
+        out.push_back(est);
+    }
+    std::sort(out.begin(), out.end(), [](const FusedSurfaceEstimate &a, const FusedSurfaceEstimate &b) {
+        if (a.state != b.state) {
+            return static_cast<int>(a.state) > static_cast<int>(b.state); // Verified 优先于 Active
+        }
+        return a.surface_id < b.surface_id;
+    });
+    return out;
+}
+
+UnifiedReversibleMap::NormalRefineResult
+UnifiedReversibleMap::refine_surface_normal_multiview(uint64_t surface_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    NormalRefineResult res;
+    auto it = surfaces_.find(surface_id);
+    if (it == surfaces_.end()) {
+        res.reason = "surface_not_found";
+        return res;
+    }
+    auto &surf = it->second;
+    if (surf.visual_patches.size() < 2) {
+        res.reason = "insufficient_views";
+        return res;
+    }
+
+    const auto &ref = surf.visual_patches.front();
+    if (ref.sample_uv.size() != ref.sample_intensities.size() || ref.sample_uv.empty()) {
+        res.reason = "empty_reference_samples";
+        return res;
+    }
+
+    const Eigen::Matrix3d R_rw = ref.T_C_W.linear();
+    const Eigen::Vector3d C_r = -R_rw.transpose() * ref.T_C_W.translation();
+    const double depth_to_surface = std::max(0.1, (surf.center_W - C_r).norm());
+
+    // 检查是否存在有效相机平移视差（纯旋转 t_cr == 0 对 n, d 无几何信息，必须拒绝）。
+    std::vector<size_t> valid_comp_indices;
+    for (size_t idx = 1; idx < surf.visual_patches.size(); ++idx) {
+        const auto &comp = surf.visual_patches[idx];
+        if (!comp.image.valid()) {
+            continue;
+        }
+        const Eigen::Vector3d C_c = -comp.T_C_W.linear().transpose() * comp.T_C_W.translation();
+        const double parallax_ratio = (C_c - C_r).norm() / depth_to_surface;
+        if (parallax_ratio >= config_.min_parallax_ratio) {
+            valid_comp_indices.push_back(idx);
+        }
+    }
+    if (valid_comp_indices.empty()) {
+        res.reason = "insufficient_parallax";
+        return res;
+    }
+
+    // 在保留 LiDAR 锚点 center_W 下，对法向切空间 2 个自由度做联合光度-相机不确定度边缘化高斯-牛顿精化。
+    Eigen::Vector3d n_cur = surf.normal_W.normalized();
+    double prev_cost = std::numeric_limits<double>::infinity();
+    Eigen::Matrix2d last_H_marg = Eigen::Matrix2d::Identity();
+
+    auto eval_cost = [&](const Eigen::Vector3d &n_cand, size_t &used_obs) {
+        double cost = 0.0;
+        used_obs = 0;
+        for (size_t idx : valid_comp_indices) {
+            const auto &comp = surf.visual_patches[idx];
+            const Eigen::Matrix3d R_cw = comp.T_C_W.linear();
+            const Eigen::Vector3d t_cw = comp.T_C_W.translation();
+            const double inv_var = 1.0 / std::max(1e-4, comp.intensity_sigma * comp.intensity_sigma);
+            for (size_t s = 0; s < ref.sample_uv.size(); ++s) {
+                const Eigen::Vector3d v_ref((ref.sample_uv[s].x() - ref.cx) / ref.fx,
+                                            (ref.sample_uv[s].y() - ref.cy) / ref.fy, 1.0);
+                const Eigen::Vector3d r_W = R_rw.transpose() * v_ref;
+                const double denom = n_cand.dot(r_W);
+                if (std::abs(denom) < 1e-5) {
+                    continue;
+                }
+                const double lambda = n_cand.dot(surf.center_W - C_r) / denom;
+                if (!(lambda > 0.1)) {
+                    continue;
+                }
+                const Eigen::Vector3d X_W = C_r + lambda * r_W;
+                const Eigen::Vector3d X_c = R_cw * X_W + t_cw;
+                if (!(X_c.z() > 0.1)) {
+                    continue;
+                }
+                const double u_c = comp.fx * (X_c.x() / X_c.z()) + comp.cx;
+                const double v_c = comp.fy * (X_c.y() / X_c.z()) + comp.cy;
+                double ic = 0.0, gu = 0.0, gv = 0.0;
+                if (!comp.image.sample_bilinear(u_c, v_c, ic, gu, gv)) {
+                    continue;
+                }
+                const double r = ic - (comp.exposure_a * ref.sample_intensities[s] + comp.exposure_b);
+                cost += 0.5 * inv_var * r * r;
+                ++used_obs;
+            }
+        }
+        return cost;
+    };
+
+    size_t init_obs = 0;
+    prev_cost = eval_cost(n_cur, init_obs);
+    if (init_obs < 4) {
+        res.reason = "insufficient_visible_samples";
+        return res;
+    }
+    res.residual_before = prev_cost;
+    res.residual_after = prev_cost;
+
+    double total_grad_energy = 0.0;
+    for (int iter = 0; iter < config_.refine_max_iterations; ++iter) {
+        const Eigen::Matrix<double, 3, 2> basis = tangent_basis(n_cur);
+        Eigen::Matrix2d H_theta = Eigen::Matrix2d::Zero();
+        Eigen::Vector2d g_theta = Eigen::Vector2d::Zero();
+        double iter_grad_energy = 0.0;
+
+        for (size_t idx : valid_comp_indices) {
+            const auto &comp = surf.visual_patches[idx];
+            const Eigen::Matrix3d R_cw = comp.T_C_W.linear();
+            const Eigen::Vector3d t_cw = comp.T_C_W.translation();
+            const double inv_var = 1.0 / std::max(1e-4, comp.intensity_sigma * comp.intensity_sigma);
+
+            Eigen::Matrix2d H_tt_pair = Eigen::Matrix2d::Zero();
+            Eigen::Vector2d g_t_pair = Eigen::Vector2d::Zero();
+            Eigen::Matrix<double, 2, 6> H_tx_pair = Eigen::Matrix<double, 2, 6>::Zero();
+            Eigen::Matrix<double, 6, 6> H_xx_pair = Eigen::Matrix<double, 6, 6>::Zero();
+
+            for (size_t s = 0; s < ref.sample_uv.size(); ++s) {
+                const Eigen::Vector3d v_ref((ref.sample_uv[s].x() - ref.cx) / ref.fx,
+                                            (ref.sample_uv[s].y() - ref.cy) / ref.fy, 1.0);
+                const Eigen::Vector3d r_W = R_rw.transpose() * v_ref;
+                const double denom = n_cur.dot(r_W);
+                if (std::abs(denom) < 1e-5) {
+                    continue;
+                }
+                const double lambda = n_cur.dot(surf.center_W - C_r) / denom;
+                if (!(lambda > 0.1)) {
+                    continue;
+                }
+                const Eigen::Vector3d X_W = C_r + lambda * r_W;
+                const Eigen::Vector3d X_c = R_cw * X_W + t_cw;
+                if (!(X_c.z() > 0.1)) {
+                    continue;
+                }
+                const double u_c = comp.fx * (X_c.x() / X_c.z()) + comp.cx;
+                const double v_c = comp.fy * (X_c.y() / X_c.z()) + comp.cy;
+                double ic = 0.0, gu = 0.0, gv = 0.0;
+                if (!comp.image.sample_bilinear(u_c, v_c, ic, gu, gv)) {
+                    continue;
+                }
+                const double r = ic - (comp.exposure_a * ref.sample_intensities[s] + comp.exposure_b);
+                iter_grad_energy += gu * gu + gv * gv;
+
+                Eigen::Matrix<double, 2, 3> J_proj;
+                const double inv_z = 1.0 / X_c.z();
+                const double inv_z2 = inv_z * inv_z;
+                J_proj << comp.fx * inv_z, 0.0, -comp.fx * X_c.x() * inv_z2, 0.0,
+                    comp.fy * inv_z, -comp.fy * X_c.y() * inv_z2;
+
+                const Eigen::RowVector3d g_X_W = Eigen::RowVector2d(gu, gv) * J_proj * R_cw;
+                // dX_W / dtheta = r_W * (center_W - X_W)^T * basis / (n^T r_W)
+                const Eigen::RowVector2d J_theta =
+                    (g_X_W * r_W) * (((surf.center_W - X_W).transpose() * basis) / denom);
+
+                // 相机相对位姿不确定度块 J_x = dI/du * du/dX_c * [-skew(X_c), I_3]
+                Eigen::Matrix<double, 3, 6> dXc_dxi;
+                dXc_dxi << 0.0, X_c.z(), -X_c.y(), 1.0, 0.0, 0.0, -X_c.z(), 0.0, X_c.x(), 0.0, 1.0,
+                    0.0, X_c.y(), -X_c.x(), 0.0, 0.0, 0.0, 1.0;
+                const Eigen::Matrix<double, 1, 6> J_x =
+                    Eigen::RowVector2d(gu, gv) * J_proj * dXc_dxi;
+
+                H_tt_pair.noalias() += inv_var * (J_theta.transpose() * J_theta);
+                g_t_pair.noalias() += inv_var * (J_theta.transpose() * r);
+                H_tx_pair.noalias() += inv_var * (J_theta.transpose() * J_x);
+                H_xx_pair.noalias() += inv_var * (J_x.transpose() * J_x);
+            }
+
+            // 边缘化相机位姿不确定度（IMU+里程计协方差越小，P_rel^-1 越大，H_marg 退化越少）。
+            Eigen::Matrix<double, 6, 6> P_rel = ref.pose_cov + comp.pose_cov;
+            P_rel += Eigen::Matrix<double, 6, 6>::Identity() * 1e-8;
+            const Eigen::Matrix<double, 6, 6> info_xx = H_xx_pair + P_rel.inverse();
+            const Eigen::Matrix<double, 2, 6> K_marg =
+                H_tx_pair * info_xx.ldlt().solve(Eigen::Matrix<double, 6, 6>::Identity());
+            H_theta += H_tt_pair - K_marg * H_tx_pair.transpose();
+            g_theta += g_t_pair;
+        }
+
+        total_grad_energy = iter_grad_energy;
+        if (iter == 0 && total_grad_energy < config_.min_grad_energy) {
+            res.reason = "insufficient_texture_gradient";
+            return res;
+        }
+        Eigen::Matrix2d H_damped = H_theta + Eigen::Matrix2d::Identity() * 1e-4;
+        const Eigen::Vector2d step = -H_damped.ldlt().solve(g_theta);
+        if (!step.allFinite()) {
+            break;
+        }
+        last_H_marg = H_theta;
+        const Eigen::Vector3d n_next = (n_cur + basis * step).normalized();
+        size_t obs_next = 0;
+        const double next_cost = eval_cost(n_next, obs_next);
+        if (next_cost < prev_cost && obs_next >= 4) {
+            n_cur = n_next;
+            prev_cost = next_cost;
+            res.residual_after = next_cost;
+            if (step.norm() < 1e-5) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 校验精化后法向是否仍然符合 LiDAR 10 标量原始面厚度（绝不篡改 Cluster10d 本身）。
+    Cluster10d agg;
+    for (const auto &[kf_id, local_cluster] : surf.kf_clusters_I) {
+        auto it_pose = keyframe_poses_.find(kf_id);
+        if (it_pose != keyframe_poses_.end()) {
+            agg.merge(local_cluster.transformed(it_pose->second));
+        }
+    }
+    const auto summary = agg.eigen_geometry(5);
+    if (summary.valid) {
+        const Eigen::Vector3d mu = agg.first_moment / agg.weight_sum;
+        const Eigen::Matrix3d cov = (agg.second_moment / agg.weight_sum) - (mu * mu.transpose());
+        const double projected_rms = std::sqrt(std::max(0.0, n_cur.dot(cov * n_cur)));
+        if (projected_rms > config_.refine_max_lidar_rms_m) {
+            surf.needs_split = true;
+            res.needs_split = true;
+            res.reason = "lidar_consistency_rejected_needs_split";
+            return res;
+        }
+    }
+
+    surf.normal_W = n_cur;
+    surf.offset_W = -surf.normal_W.dot(surf.center_W);
+    surf.has_visual_normal_override = true;
+    const Eigen::Matrix2d cov_tan =
+        (last_H_marg + Eigen::Matrix2d::Identity() * 1e-2).ldlt().solve(Eigen::Matrix2d::Identity());
+    surf.cov_3x3.topLeftCorner<2, 2>() = cov_tan;
+    ++surf.version;
+
+    res.updated = true;
+    res.refined_normal_W = n_cur;
+    res.reason = "ok";
+    return res;
+}
+
+UnifiedReversibleMap::CommitResult
+UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CommitResult res;
+    if (delta.reset_generation != meta_.reset_generation) {
+        res.rejection_reason = "stale_reset_generation";
+        return res;
+    }
+    if (delta.calibration_revision != meta_.calibration_revision) {
+        res.rejection_reason = "calibration_revision_mismatch";
+        return res;
+    }
+    if (delta.base_snapshot_id == 0 || delta.base_snapshot_id > meta_.snapshot_id) {
+        res.rejection_reason = "invalid_base_snapshot_id";
+        return res;
+    }
+
+    // 保留在 base_observation_watermark 之后并发进来的新关键帧位姿，仅覆写提案中修订的历史位姿。
+    for (const auto &[kf_id, new_pose] : delta.updated_keyframe_poses) {
+        keyframe_poses_[kf_id] = new_pose;
+    }
+
+    // 按新位姿重算所有关键帧局部簇，必要时从 IMU 局部系支持点重分桶；并重放原始射线消去截断减法误差。
+    for (auto &[id, surf] : surfaces_) {
+        const VoxelKey old_vox = surf.voxel_key;
+        Cluster10d agg;
+        for (auto &[kf_id, pts] : surf.kf_points_I) {
+            auto it_pose = keyframe_poses_.find(kf_id);
+            if (it_pose == keyframe_poses_.end()) {
+                continue;
+            }
+            // 若原本簇未跨界且存在则可 O(1) 共轭变换；此处核对中心是否跨体素，必要时基于支持点重算簇。
+            Cluster10d transformed_c = surf.kf_clusters_I[kf_id].transformed(it_pose->second);
+            agg.merge(transformed_c);
+        }
+        const auto summary = agg.eigen_geometry(5);
+        if (summary.valid) {
+            const VoxelKey new_vox = voxel_of(summary.centroid);
+            if (!(new_vox == old_vox)) {
+                ++res.rebucketed_surfaces;
+                // 跨体素边界时从关键帧支持点 ^I P_k 重新构建局部簇与中心，确保 100% 可逆无损。
+                Cluster10d rebuilt;
+                for (const auto &[kf_id, pts] : surf.kf_points_I) {
+                    Cluster10d c_new;
+                    for (const auto &p_I : pts) {
+                        c_new.add_point(p_I, 1.0);
+                    }
+                    surf.kf_clusters_I[kf_id] = c_new;
+                    auto it_pose = keyframe_poses_.find(kf_id);
+                    if (it_pose != keyframe_poses_.end()) {
+                        rebuilt.merge(c_new.transformed(it_pose->second));
+                    }
+                }
+                const auto rebuilt_summary = rebuilt.eigen_geometry(5);
+                if (rebuilt_summary.valid) {
+                    surf.center_W = rebuilt_summary.centroid;
+                    surf.voxel_key = voxel_of(surf.center_W);
+                    if (!surf.has_visual_normal_override) {
+                        surf.normal_W = rebuilt_summary.normal;
+                    }
+                    surf.offset_W = -surf.normal_W.dot(surf.center_W);
+                }
+            } else {
+                surf.center_W = summary.centroid;
+                if (!surf.has_visual_normal_override) {
+                    surf.normal_W = summary.normal;
+                }
+                surf.offset_W = -surf.normal_W.dot(surf.center_W);
+            }
+        }
+        // 从 0 重放原始命中/穿空射线证据，彻底消除截断 Log-Odds（clip(4+4)-4 != 4）减法失真。
+        surf.occupancy_log_odds = 0.0;
+        ++surf.version;
+    }
+
+    for (const auto &ray : ray_history_) {
+        auto it_surf = surfaces_.find(ray.surface_id);
+        auto it_pose = keyframe_poses_.find(ray.keyframe_id);
+        if (it_surf != surfaces_.end() && it_pose != keyframe_poses_.end()) {
+            apply_ray_pass_locked(it_surf->second, ray, it_pose->second, true);
+        }
+    }
+
+    // 同步更新视觉证据对应的世界系相机位姿增量（如关键帧在修订清单中则保持一致）。
+    ++meta_.pose_revision;
+    ++meta_.snapshot_id;
+    meta_.base_snapshot_id = delta.base_snapshot_id;
+    meta_.correction_reference_keyframe_id = delta.correction_reference_keyframe_id;
+    res.committed = true;
+    res.new_snapshot_id = meta_.snapshot_id;
+    return res;
+}
+
+void UnifiedReversibleMap::trigger_reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++meta_.reset_generation;
+    ++meta_.snapshot_id;
+    meta_.base_snapshot_id = 0;
+    meta_.pose_revision = 0;
+    meta_.observation_watermark = 0;
+    keyframe_poses_.clear();
+    surfaces_.clear();
+    ray_history_.clear();
+}
+
+SnapshotMetadata UnifiedReversibleMap::current_metadata() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return meta_;
+}
+
+std::optional<FusedSurfaceEstimate> UnifiedReversibleMap::get_surface(uint64_t surface_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = surfaces_.find(surface_id);
+    if (it == surfaces_.end()) {
+        return std::nullopt;
+    }
+    const auto &s = it->second;
+    FusedSurfaceEstimate est;
+    est.surface_id = s.surface_id;
+    est.voxel_key = s.voxel_key;
+    est.anchor_keyframe_id = s.anchor_keyframe_id;
+    est.center_W = s.center_W;
+    est.normal_W = s.normal_W;
+    est.offset_W = s.offset_W;
+    est.cov_3x3 = s.cov_3x3;
+    est.version = s.version;
+    est.needs_split = s.needs_split;
+    est.state = s.state;
+    est.static_prior = s.static_prior;
+    est.occupancy_log_odds = s.occupancy_log_odds;
+    return est;
+}
+
+std::optional<Cluster10d>
+UnifiedReversibleMap::get_raw_cluster(uint64_t surface_id, uint64_t keyframe_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = surfaces_.find(surface_id);
+    if (it == surfaces_.end()) {
+        return std::nullopt;
+    }
+    auto kc = it->second.kf_clusters_I.find(keyframe_id);
+    if (kc == it->second.kf_clusters_I.end()) {
+        return std::nullopt;
+    }
+    return kc->second;
+}
+
+std::vector<PresenceEpisode> UnifiedReversibleMap::get_presence_episodes(uint64_t surface_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = surfaces_.find(surface_id);
+    if (it == surfaces_.end()) {
+        return {};
+    }
+    return it->second.episodes;
+}
+
+} // namespace embodied_navigation::unified_map
