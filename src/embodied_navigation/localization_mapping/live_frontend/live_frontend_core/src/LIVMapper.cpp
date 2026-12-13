@@ -130,6 +130,13 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     voxelmap_manager->unified_selection_cfg_.max_selected = unified_max_selected_;
     voxelmap_manager->unified_selection_cfg_.chi2_gate = unified_chi2_gate_;
     voxelmap_manager->unified_dynamic_split_enabled_ = unified_dynamic_split_enabled_;
+    {
+        embodied_navigation::unified_map::UnifiedMapConfig rev_cfg;
+        rev_cfg.max_surfaces = 6000;
+        rev_cfg.retain_radius_m = 30.0;
+        rev_cfg.store_raw_points = false;
+        voxelmap_manager->unified_reversible_map_.set_config(rev_cfg);
+    }
     vio_manager.reset(new VIOManager());
     root_dir = ROOT_DIR;
     initializeFiles();
@@ -152,14 +159,15 @@ LIVMapper::~LIVMapper() {
             this->node->get_logger(),
             "[UNIFIED_MAP_CORE] summary frames=%zu well_cond=%zu cov_deficit=%zu true_deg=%zu "
             "avg_cand=%.1f avg_gated_out=%.1f avg_sel=%.1f zupt_fired=%zu zupt_cv_blocked=%zu "
-            "dyn_box=%zu dyn_ray=%zu dyn_nis=%zu static_kept=%zu ghost_evicted=%zu "
+            "pre_dyn_box=%zu dyn_box=%zu dyn_ray=%zu dyn_nis=%zu static_kept=%zu ghost_evicted=%zu "
             "rev_kfs=%zu rev_verified=%zu rev_active=%zu rev_disputed=%zu rev_archived=%zu",
             voxelmap_manager->unified_frames_, voxelmap_manager->unified_well_cond_,
             voxelmap_manager->unified_cov_deficit_, voxelmap_manager->unified_true_deg_,
             voxelmap_manager->unified_total_cand_ / nf,
             voxelmap_manager->unified_total_gated_out_ / nf,
             voxelmap_manager->unified_total_sel_ / nf, unified_zupt_fired_,
-            unified_zupt_cv_blocked_, voxelmap_manager->dyn_box_pts_, voxelmap_manager->dyn_ray_pts_,
+            unified_zupt_cv_blocked_, voxelmap_manager->pre_dyn_box_pts_,
+            voxelmap_manager->dyn_box_pts_, voxelmap_manager->dyn_ray_pts_,
             voxelmap_manager->dyn_nis_pts_, voxelmap_manager->static_kept_pts_,
             voxelmap_manager->ghost_planes_evicted_, rev_sum.keyframes, rev_sum.verified,
             rev_sum.active, rev_sum.disputed, rev_sum.archived);
@@ -983,6 +991,9 @@ void LIVMapper::handleLIO() {
             registration = live_control::registration_cloud<PointCloudXYZI>(
                 feats_undistort, lvft_snap_, scan_ns,
                 _state.rot_end * extR, _state.rot_end * extT + _state.pos_end);
+            if (registration->size() < feats_undistort->size()) {
+                voxelmap_manager->pre_dyn_box_pts_ += (feats_undistort->size() - registration->size());
+            }
         }
     } else {
         frame.prepare(nullptr, 0);
@@ -1002,7 +1013,11 @@ void LIVMapper::handleLIO() {
         downSizeFilterSurf.filter(*feats_down_body);
     }
     if (frame.hasBoxes()) {
+        const size_t before_mask_n = feats_down_body->points.size();
         removeMasked(*feats_down_body);
+        if (feats_down_body->points.size() < before_mask_n) {
+            voxelmap_manager->pre_dyn_box_pts_ += (before_mask_n - feats_down_body->points.size());
+        }
     }
 
     double t_down = omp_get_wtime();

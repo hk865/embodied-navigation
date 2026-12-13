@@ -721,10 +721,10 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             // VD(DIM_STATE) K_sum  = K.rowwise().sum();
             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
             EKF_stop_flg = true;
-            // 在收敛步记录超卡方门限的高马氏残差外点索引，供后续 10 Hz 动静分流排除入图。
+            // 在收敛步使用先验位姿协方差与更新后残差+物理距离下限评估马氏外点，防止后验协方差过小或树冠/路沿粗糙度误判。
             pv_nis_outlier_.assign(pv_list_.size(), 0);
             if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
-                const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
+                const Eigen::Matrix<double, 6, 6> P_prior = state_propagat.cov.block<6, 6>(0, 0);
                 const double chi2_gate = unified_selection_cfg_.chi2_gate;
                 for (int i = 0; i < effct_feat_num_; ++i) {
                     if (ptpl_list_[i].diag_origin_ == 3) {
@@ -736,10 +736,12 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
                     }
                     const Eigen::Matrix<double, 1, 6> j_row = Hsub.row(i);
                     const double R_i = (R_inv(i) > 1e-12) ? (1.0 / R_inv(i)) : 1e6;
-                    const double S_i = (j_row * P_pose * j_row.transpose())(0, 0) + R_i;
-                    const double r_i = ptpl_list_[i].dis_to_plane_;
-                    const double nis_i = (S_i > 1e-12) ? ((r_i * r_i) / S_i) : 1e12;
-                    if (nis_i > chi2_gate) {
+                    const double S_i = (j_row * P_prior * j_row.transpose())(0, 0) + R_i;
+                    const V3D p_imu = extR_ * ptpl_list_[i].point_b_ + extT_;
+                    const V3D p_w_post = state_.rot_end * p_imu + state_.pos_end;
+                    const double r_post = ptpl_list_[i].normal_.dot(p_w_post) + ptpl_list_[i].d_;
+                    const double nis_i = (S_i > 1e-12) ? ((r_post * r_post) / S_i) : 1e12;
+                    if (std::abs(r_post) > 0.12 && nis_i > chi2_gate) {
                         pv_nis_outlier_[src_idx] = 1;
                     }
                 }
@@ -1023,7 +1025,7 @@ V3F VoxelMapManager::RGBFromVoxel(const V3D &input_point) {
 }
 
 namespace {
-// 递归查找包含指定世界坐标的八叉树叶节点，并退役瞬态低支撑幽灵平面（points_size_ < 40）。
+// 递归查找包含指定世界坐标的八叉树叶节点，仅对叶节点且质心落入穿空域的瞬态低支撑幽灵平面（points_size_ < 25）执行退役。
 size_t evict_transient_plane_at(VoxelOctoTree *node, const Eigen::Vector3d &p_W) noexcept {
     if (!node) {
         return 0;
@@ -1034,15 +1036,19 @@ size_t evict_transient_plane_at(VoxelOctoTree *node, const Eigen::Vector3d &p_W)
         std::abs(p_W.z() - node->voxel_center_[2]) > half_extent) {
         return 0;
     }
+    bool has_children = false;
     size_t evicted = 0;
-    if (node->plane_ptr_ && node->plane_ptr_->is_plane_ && node->plane_ptr_->points_size_ < 40) {
-        node->plane_ptr_->is_plane_ = false;
-        ++evicted;
-    }
     for (int i = 0; i < 8; ++i) {
         if (node->leaves_[i] != nullptr) {
+            has_children = true;
             evicted += evict_transient_plane_at(node->leaves_[i], p_W);
         }
+    }
+    if (!has_children && node->plane_ptr_ && node->plane_ptr_->is_plane_ &&
+        node->plane_ptr_->points_size_ < 25 &&
+        (node->plane_ptr_->center_ - p_W).lpNorm<Eigen::Infinity>() <= 0.18) {
+        node->plane_ptr_->is_plane_ = false;
+        ++evicted;
     }
     return evicted;
 }

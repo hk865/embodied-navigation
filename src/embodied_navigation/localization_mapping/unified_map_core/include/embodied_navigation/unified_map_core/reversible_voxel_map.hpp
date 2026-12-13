@@ -221,12 +221,23 @@ struct UnifiedMapConfig {
     double min_grad_energy = 20.0;
     double refine_max_lidar_rms_m = 0.06;
     int refine_max_iterations = 8;
+
+    // 实时前端滑窗与内存上界：<=0 或 true 时保持全量保留（兼容单测与离线后端）。
+    size_t max_surfaces = 0;
+    double retain_radius_m = 0.0;
+    bool store_raw_points = true;
 };
 
 // 统一可逆四态体素-纹素地图核心（同一枢纽服务前端实时查询、多视角精化与后端重投影）。
 class UnifiedReversibleMap {
   public:
     explicit UnifiedReversibleMap(UnifiedMapConfig config = {});
+
+    // 在保留已入库统计与状态前提下更新配置（供实时前端启用局部滑窗上界）。
+    void set_config(UnifiedMapConfig config) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_ = config;
+    }
 
     // 写入关键帧 LiDAR 点簇、原始射线与视觉证据，驱动四态机与 4D 存在阶段转移。
     void ingest_keyframe(const KeyframeObservationBatch &batch);
@@ -328,11 +339,13 @@ struct RealtimeDynamicFilterConfig {
     uint32_t min_free_passes = 3;
     uint32_t verify_static_hits = 4;
     double ray_min_range_m = 0.8;
-    double ray_max_range_m = 22.0;
+    double ray_max_range_m = 16.0;
     double ray_surface_margin_m = 0.45;
-    size_t max_sampled_rays = 768;
+    double prune_radius_m = 22.0;
+    size_t max_sampled_rays = 256;
     size_t min_cluster_points = 3;
-    size_t max_voxels = 250000;
+    size_t max_voxels = 140000;
+    size_t stale_scans = 60;
 };
 
 // 单帧动静点分流结果与需要从前端八叉树逐出的幽灵平面中心。
@@ -381,6 +394,7 @@ class RealtimeDynamicFilter {
 
     RealtimeDynamicFilterConfig config_;
     size_t scan_count_ = 0;
+    size_t next_prune_scan_ = 0;
     std::unordered_map<VoxelKey, VoxelCell, VoxelKeyHash> voxels_;
 };
 

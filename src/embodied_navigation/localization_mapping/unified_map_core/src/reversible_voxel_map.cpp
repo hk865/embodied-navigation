@@ -147,6 +147,10 @@ void UnifiedReversibleMap::recompute_lidar_geometry_locked(InternalSurface &surf
         }
         agg.merge(local_cluster.transformed(it_pose->second));
     }
+    if (agg.weight_sum > 0.0) {
+        surf.center_W = agg.first_moment / agg.weight_sum;
+        surf.voxel_key = voxel_of(surf.center_W);
+    }
     const auto summary = agg.eigen_geometry(5);
     if (!summary.valid) {
         return;
@@ -261,10 +265,23 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
             surf.static_prior = sc.static_prior;
         }
         auto &cl = surf.kf_clusters_I[batch.keyframe_id];
-        auto &pts = surf.kf_points_I[batch.keyframe_id];
         for (const auto &pt : sc.points_I) {
             cl.add_point(pt, 1.0);
-            pts.push_back(pt);
+        }
+        if (config_.store_raw_points) {
+            auto &pts = surf.kf_points_I[batch.keyframe_id];
+            pts.insert(pts.end(), sc.points_I.begin(), sc.points_I.end());
+        } else if (surf.kf_clusters_I.size() > 8) {
+            // 实时前端无需无限保留逐关键帧支持点供重分桶，折叠最老局部簇以维持 O(1) 几何重算。
+            auto oldest_it = surf.kf_clusters_I.begin();
+            if (oldest_it->first != batch.keyframe_id) {
+                auto it_pose = keyframe_poses_.find(oldest_it->first);
+                if (it_pose != keyframe_poses_.end()) {
+                    const Eigen::Isometry3d T_rel = batch.T_W_I.inverse() * it_pose->second;
+                    cl.merge(oldest_it->second.transformed(T_rel));
+                }
+                surf.kf_clusters_I.erase(oldest_it);
+            }
         }
         if (sc.points_I.empty()) {
             continue;
@@ -329,6 +346,52 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
 
     ++meta_.snapshot_id;
     meta_.correction_reference_keyframe_id = batch.keyframe_id;
+
+    // 实时前端启用局部滑窗时，按局部半径与容量上限回收远端及过期表面，保证耗时与内存有严格上界。
+    if (config_.max_surfaces > 0 && surfaces_.size() > config_.max_surfaces) {
+        const size_t target_surfaces = std::max<size_t>(1, (config_.max_surfaces * 3) / 4);
+        if (config_.retain_radius_m > 0.0) {
+            const double r2 = config_.retain_radius_m * config_.retain_radius_m;
+            const Eigen::Vector3d origin_W = batch.T_W_I.translation();
+            for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+                if ((it->second.center_W - origin_W).squaredNorm() > r2) {
+                    it = surfaces_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (surfaces_.size() > config_.max_surfaces) {
+            for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+                if (it->second.state == LifecycleState::Candidate &&
+                    batch.keyframe_id > it->second.anchor_keyframe_id + 4) {
+                    it = surfaces_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (surfaces_.size() > config_.max_surfaces) {
+            std::vector<std::pair<int64_t, uint64_t>> candidates;
+            candidates.reserve(surfaces_.size());
+            for (const auto &kv : surfaces_) {
+                const int64_t bonus = (kv.second.state == LifecycleState::Verified) ? 5'000'000'000LL : 0LL;
+                candidates.emplace_back(kv.second.last_hit_ns + bonus, kv.first);
+            }
+            const size_t to_drop = surfaces_.size() - target_surfaces;
+            if (to_drop > 0 && to_drop < candidates.size()) {
+                std::nth_element(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(to_drop),
+                                 candidates.end());
+                for (size_t di = 0; di < to_drop; ++di) {
+                    surfaces_.erase(candidates[di].second);
+                }
+            }
+        }
+        if (ray_history_.size() > 8192) {
+            ray_history_.erase(ray_history_.begin(),
+                               ray_history_.begin() + static_cast<ptrdiff_t>(ray_history_.size() - 8192));
+        }
+    }
 }
 
 std::vector<FusedSurfaceEstimate>
@@ -785,7 +848,11 @@ UnifiedReversibleMap::LifecycleSummary UnifiedReversibleMap::lifecycle_summary()
     return out;
 }
 
-RealtimeDynamicFilter::RealtimeDynamicFilter(RealtimeDynamicFilterConfig config) : config_(config) {}
+RealtimeDynamicFilter::RealtimeDynamicFilter(RealtimeDynamicFilterConfig config) : config_(config) {
+    if (config_.max_voxels > 0) {
+        voxels_.reserve(std::min<size_t>(config_.max_voxels, 150000));
+    }
+}
 
 VoxelKey RealtimeDynamicFilter::voxel_of(const Eigen::Vector3d &p_W) const noexcept {
     const double inv = 1.0 / std::max(0.05, config_.voxel_size_m);
@@ -850,16 +917,33 @@ bool RealtimeDynamicFilter::is_known_dynamic_voxel(const Eigen::Vector3d &p_W) c
 }
 
 void RealtimeDynamicFilter::prune_far_voxels(const Eigen::Vector3d &origin_W) {
-    if (voxels_.size() <= config_.max_voxels) {
+    if (voxels_.size() <= config_.max_voxels || scan_count_ < next_prune_scan_) {
         return;
     }
-    const double max_dist2 = 60.0 * 60.0;
+    const double r = std::max(10.0, config_.prune_radius_m);
+    const double max_dist2 = r * r;
     for (auto it = voxels_.begin(); it != voxels_.end();) {
         if ((it->second.center_W - origin_W).squaredNorm() > max_dist2) {
             it = voxels_.erase(it);
         } else {
             ++it;
         }
+    }
+    // 将清理目标压回 70% 容量，且若仍超限则设置 20 帧冷却，防止邻近点连续逐帧扫描整表。
+    const size_t target_voxels = (config_.max_voxels * 7) / 10;
+    if (voxels_.size() > target_voxels) {
+        const size_t cut = std::max<size_t>(10, config_.stale_scans / 2);
+        for (auto it = voxels_.begin(); it != voxels_.end();) {
+            const size_t age = scan_count_ - it->second.last_seen_scan;
+            if (it->second.state != LifecycleState::Verified && age > cut) {
+                it = voxels_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (voxels_.size() > config_.max_voxels) {
+        next_prune_scan_ = scan_count_ + 20;
     }
 }
 
