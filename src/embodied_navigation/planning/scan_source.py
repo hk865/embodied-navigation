@@ -10,6 +10,8 @@ import subprocess
 
 from embodied_navigation.project import project_root
 
+LIVE_MAP_HEADER = Path("src/embodied_navigation/localization_mapping/live_map_shm/live_map_shm.hpp")
+
 
 def _file_hashes(root):
     return {
@@ -64,6 +66,12 @@ def _stage_source(package, vendor_root, build_root):
             manifest["status"] = "applying" if applied.returncode == 0 else "failed"
             receipt.write_text(json.dumps(manifest, indent=2) + "\n")
             applied.check_returncode()
+    # 原生块由补丁引入，ABI 头只从当前检出暂存一份，纳入构建收据。
+    include_dir = staged / "plan_env/include"
+    if package == "scan" and (include_dir / "plan_env/planner_voxel_block.h").is_file():
+        header = project_root() / LIVE_MAP_HEADER
+        shutil.copyfile(header, include_dir / header.name)
+        manifest["live_map_header"] = LIVE_MAP_HEADER.as_posix()
     manifest.update(status="complete", staged_files_sha256=_file_hashes(staged))
     receipt.write_text(json.dumps(manifest, indent=2) + "\n")
     return staged

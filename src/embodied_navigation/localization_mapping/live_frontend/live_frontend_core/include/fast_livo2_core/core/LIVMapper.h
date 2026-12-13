@@ -300,6 +300,8 @@ class LIVMapper {
     void updateLiveControl();
     embodied_navigation::live_map_shm::LiveFrontendFeaturesReader lvft_reader_;
     embodied_navigation::live_map_shm::LiveFrontendFeaturesSnapshot lvft_snap_;
+    size_t lvft_fused_frames_ = 0;
+    size_t lvft_fused_priors_ = 0;
     void cmd_vel_cbk(const geometry_msgs::msg::Twist::ConstSharedPtr &msg_in);
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFullRes;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubNavigationCloud;

@@ -36,8 +36,9 @@ typename Cloud::Ptr registration_cloud(
     // 下采样前剔除动态点，避免它们污染同体素的质心。仅 AABB 查询转到世界系。
     const Eigen::Matrix3d R = T->topLeftCorner<3, 3>() * R_odom_lidar;
     const Eigen::Vector3d t = T->topLeftCorner<3, 3>() * t_odom_lidar + T->topRightCorner<3, 1>();
-    // 发布端已外推到 as_of_ns，仅读取剩余时间差，每盒计算一次。
+    // 发布端已外推到 as_of_ns，仅读取剩余时间差，每盒计算一次；mask 已对齐到 scan_ns，避免重复外推。
     embodied_navigation::live_map_shm::LiveFrontendFeaturesSnapshot mask;
+    mask.as_of_ns = scan_ns;
     const double dt = static_cast<double>(scan_ns - snapshot.as_of_ns) * 1.e-9;
     for (auto box : snapshot.dynamic_boxes) {
         if (box.valid_until_ns != -1 && scan_ns > box.valid_until_ns) continue;

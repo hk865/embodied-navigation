@@ -1,5 +1,5 @@
 """Per-request SCAN reference handoff, scoped to the owned child and sent odometry."""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import hashlib
 import json
 import os
@@ -143,8 +143,17 @@ class ReferenceHandoff:
         self.reference_stamp = None
         self.reference_odometry_ack = None
         self.commit = None
+        self._pending_maps = deque(maxlen=256)
         self.failure = None
         self.failure_event = None
+
+    def advance_map(self, key):
+        """保留同一子进程已发送的参考，旧代只允许结清在途的参考回执。"""
+        if self.reference_stamp is not None:
+            self._pending_maps.append((map_token(self.snapshot_key), self.pose_revision))
+        self.snapshot_key = key
+        self.pose_revision = key["pose_revision"]
+        self.consumed = self.consumed_position = None
 
     def sent_body_pose(self, stamp_ns, position):
         self.sent_odometry[stamp_ns] = tuple(position)
@@ -176,11 +185,17 @@ class ReferenceHandoff:
         self.reference_odometry_ack = dict(self.consumed)
         self.deadline = now + self.timeout_s
 
-    def matches_reference(self, info):
-        return (not self.failure and (self.snapshot_key is None or isinstance(info, dict) and
-                info.get("consumed_map_token") == map_token(self.snapshot_key) and
-                info.get("localization_generation") == self.pose_revision) and self.reference_stamp is not None and isinstance(info, dict)
-                and info.get('run_id') == self.request['run_id']
+    def matches_reference(self, info, *, pending=False):
+        if self.failure or self.reference_stamp is None or not isinstance(info, dict):
+            return False
+        if self.snapshot_key is not None:
+            token, revision = info.get("consumed_map_token"), info.get("localization_generation")
+            if not isinstance(token, str) or type(revision) is not int:
+                return False
+            if ((token, revision) != (map_token(self.snapshot_key), self.pose_revision)
+                    and not (pending and (token, revision) in self._pending_maps)):
+                return False
+        return (info.get('run_id') == self.request['run_id']
                 and type(info.get('reference_epoch')) is int
                 and info['reference_epoch'] == self.request['seq']
                 and type(info.get('planner_process_id')) is int
@@ -190,7 +205,7 @@ class ReferenceHandoff:
                 and info['reference_stamp'] == self.reference_stamp)
 
     def accept_commit(self, info):
-        if (self.commit is not None or not self.matches_reference(info) or
+        if (self.commit is not None or not self.matches_reference(info, pending=True) or
                 info.get('schema') != 'scan_route_definition/v1'
                 or not isinstance(info.get('reference_content'), dict)
                 or info['reference_content'].get('frame_id') != self.request['frame_id']
@@ -201,14 +216,13 @@ class ReferenceHandoff:
         return True
 
     def receive_status(self, info):
-        if (not self.matches_reference(info) or info.get('schema') != 'scan_reference_status/v1'
+        if (not self.matches_reference(info, pending=True) or info.get('schema') != 'scan_reference_status/v1'
                 or info.get('frame_id') != self.request['frame_id']):
             return False
         event, reason = info.get('event'), info.get('reason')
         if event not in ('reference_rejected', 'target_abandoned') or not isinstance(reason, str):
             return False
-        # Abandonment is emitted only after SCAN clears its committed target.
-        # It may arrive before the definition on the other ROS topic.
+        # SCAN 清除目标后才发布放弃回执，跨话题传输时可能先于定义到达，也可能跨代晚到。
         self.fail('native_scan_' + event + ':' + reason, info)
         return True
 

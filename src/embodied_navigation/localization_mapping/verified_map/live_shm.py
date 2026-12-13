@@ -480,7 +480,7 @@ class LivePlannerShm(_Mapping):
             if fc is None:
                 fc = ()
             for step in range(5):
-                pt = fc[step] if step < len(fc) else pos
+                pt = fc[step] if step < len(fc) else (fc[-1] if fc else pos)
                 for k in range(3):
                     rec.forecast_xyz[step * 3 + k] = float(pt[k])
 

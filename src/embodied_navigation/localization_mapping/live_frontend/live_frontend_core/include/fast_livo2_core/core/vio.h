@@ -109,6 +109,7 @@ class VIOManager {
     double img_point_cov, outlier_threshold, ncc_thre;
 
     SubSparseMap *visual_submap;
+    const embodied_navigation::live_frontend::LiveSurfaceFrame *live_frame_ = nullptr;
     std::vector<std::vector<V3D>> rays_with_sample_points;
 
     double compute_jacobian_time, update_ekf_time;

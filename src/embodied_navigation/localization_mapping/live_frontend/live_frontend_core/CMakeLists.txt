@@ -92,6 +92,7 @@ add_library(live_frontend_core SHARED
   src/vio.cpp
   src/visual_point.cpp
   src/voxel_map.cpp
+  src/live_surface_frame.cpp
   src/utils.cpp
 )
 

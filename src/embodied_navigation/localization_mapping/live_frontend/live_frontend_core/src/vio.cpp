@@ -687,6 +687,9 @@ void VIOManager::retrieveFromVisualSparseMap(
             // double t_1 = omp_get_wtime();
 
             VisualPoint *pt = retrieve_voxel_points[i];
+            if (pt == nullptr) continue;
+            // 若旧视觉点落入后端 LVFT 动态剔除盒，禁止其进入本帧视觉子图参与 VIO 更新。
+            if (live_frame_ && live_frame_->excluded(pt->pos_)) continue;
             // visual_sub_map_cur.push_back(pt); // before
 
             V2D pc(new_frame_->w2c(pt->pos_));

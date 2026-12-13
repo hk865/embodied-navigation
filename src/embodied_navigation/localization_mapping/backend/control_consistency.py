@@ -59,7 +59,7 @@ class ControlConsistencyGuard:
         stamp_s: float,
         pos_xyz_m: Sequence[float],
         vel_xyz_mps: Sequence[float] | None = None,
-        cmd_vel_mps: Sequence[float] | None = None,
+        cmd_vel_mps: Sequence[float] | None = (0.0, 0.0, 0.0),
         imu_gyro_norm_rps: float | None = None,
         imu_acc_norm_mps2: float | None = None,
     ) -> ControlConsistencyVerdict:

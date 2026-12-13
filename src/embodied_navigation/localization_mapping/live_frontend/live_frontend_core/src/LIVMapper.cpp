@@ -16,6 +16,7 @@ which is included as part of this source code package.
 #include "visual_iteration.h"
 #include "visual_snapshot.h"
 #include "multicamera_native.h"
+#include <algorithm>
 #include <unordered_set>
 #include <cstdio>
 #include <exception>
@@ -134,6 +135,11 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
 }
 
 LIVMapper::~LIVMapper() {
+    if (this->node && (lvft_fused_frames_ > 0 || !frontend_features_shm_path.empty())) {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[LVFT_FUSION] summary fused_frames=%zu total_priors=%zu",
+                    lvft_fused_frames_, lvft_fused_priors_);
+    }
     try {
         stop_ingress(false);
     } catch (...) {
@@ -804,10 +810,12 @@ void LIVMapper::handleVIO() {
     {
         fastlivo_timing::Scope timing_vio_process(6);
         // BOUNDARY_TIMING_END vio_process_open
-        if (!fastlivo_multicamera::process_archive_frame(*this))
+        if (!fastlivo_multicamera::process_archive_frame(*this)) {
+            vio_manager->live_frame_ = &voxelmap_manager->live_frame_;
             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
                                       voxelmap_manager->voxel_map_,
                                       LidarMeasures.last_lio_update_time - _first_lidar_time);
+        }
         // BOUNDARY_TIMING_BEGIN vio_process_close
     }
     // BOUNDARY_TIMING_END vio_process_close
@@ -882,20 +890,37 @@ void LIVMapper::handleLIO() {
 
     double t0 = omp_get_wtime();
 
+    auto &frame = voxelmap_manager->live_frame_;
     PointCloudXYZI::Ptr registration = feats_undistort;
     if (!frontend_features_shm_path.empty()) {
         if (!lvft_reader_.is_open()) lvft_reader_.open(frontend_features_shm_path);
-        if (lvft_reader_.is_open() && lvft_reader_.read_latest(lvft_snap_)) {
+        const bool current = lvft_reader_.is_open() && lvft_reader_.read_latest(lvft_snap_);
+        const int64_t scan_ns = std::llround(LidarMeasures.last_lio_update_time * 1e9);
+        frame.prepare(current ? &lvft_snap_ : nullptr, scan_ns);
+        if (current) {
             registration = live_control::registration_cloud<PointCloudXYZI>(
-                feats_undistort, lvft_snap_, std::llround(LidarMeasures.last_lio_update_time * 1e9),
+                feats_undistort, lvft_snap_, scan_ns,
                 _state.rot_end * extR, _state.rot_end * extT + _state.pos_end);
         }
+    } else {
+        frame.prepare(nullptr, 0);
     }
+    const auto masked = [&](const PointType &point) {
+        PointType odom;
+        pointBodyToWorld(point, odom);
+        return frame.excluded(V3D(odom.x, odom.y, odom.z));
+    };
+    const auto removeMasked = [&](PointCloudXYZI &cloud) {
+        cloud.erase(std::remove_if(cloud.begin(), cloud.end(), masked), cloud.end());
+    };
     if (registration->empty()) {
         feats_down_body->clear();
     } else {
         downSizeFilterSurf.setInputCloud(registration);
         downSizeFilterSurf.filter(*feats_down_body);
+    }
+    if (frame.hasBoxes()) {
+        removeMasked(*feats_down_body);
     }
 
     double t_down = omp_get_wtime();
@@ -915,7 +940,8 @@ void LIVMapper::handleLIO() {
     voxelmap_manager->feats_down_world_ = feats_down_world;
     voxelmap_manager->feats_down_size_ = feats_down_size;
 
-    if (!lidar_map_inited) {
+    // 有动态盒的首帧延后到校正位姿确定后，由 UpdateVoxelMap 直接初始化静态体素。
+    if (!lidar_map_inited && !frame.hasBoxes()) {
         lidar_map_inited = true;
         voxelmap_manager->BuildVoxelMap();
     }
@@ -926,6 +952,35 @@ void LIVMapper::handleLIO() {
     _state = voxelmap_manager->state_;
     updateLiveControl();
     diag_stage(13, 1, _state);
+    if (const size_t n_priors = frame.lastScanPriorCount(); n_priors > 0) {
+        ++lvft_fused_frames_;
+        lvft_fused_priors_ += n_priors;
+        RCLCPP_INFO_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
+                             "[LVFT_FUSION] fused_frames=%zu total_priors=%zu last_priors=%zu",
+                             lvft_fused_frames_, lvft_fused_priors_, n_priors);
+    }
+    if (frame.hasBoxes()) {
+        // 最终位姿可能把点移入盒内。同步压紧同一索引下的束和协方差，后端与静态图共用。
+        auto &manager = *voxelmap_manager;
+        size_t kept = 0;
+        for (size_t i = 0; i < feats_down_body->size(); ++i) {
+            if (masked(feats_down_body->points[i])) continue;
+            if (kept != i) {
+                feats_down_body->points[kept] = feats_down_body->points[i];
+                manager.pv_list_[kept] = manager.pv_list_[i];
+                manager.cross_mat_list_[kept] = manager.cross_mat_list_[i];
+                manager.body_cov_list_[kept] = manager.body_cov_list_[i];
+            }
+            ++kept;
+        }
+        feats_down_body->resize(kept);
+        manager.pv_list_.resize(kept);
+        manager.cross_mat_list_.resize(kept);
+        manager.body_cov_list_.resize(kept);
+        manager.feats_down_size_ = feats_down_size = kept;
+        if (dense_map_en) removeMasked(*feats_undistort);
+        if (kept) lidar_map_inited = true;
+    }
     _pv_list = voxelmap_manager->pv_list_;
     backendLioSnapshot();
 

@@ -38,7 +38,8 @@ from dataclasses import asdict
 from embodied_navigation.planning.scan_handoff import (
     MapSliceCursor, ReferenceHandoff, compatible_slice_keys, map_token, reference_waypoints,
 )
-from .planner_map_bridge import planner_generation
+from embodied_navigation.planning.scan_source import LIVE_MAP_HEADER
+from .planner_map_bridge import live_planner_capacity, planner_generation
 from embodied_navigation.simulation.dynanav.truth_deskew import (
     TRUTH_DESKEWED_CLOUD_TOPIC,
     TRUTH_FRAME_ID,
@@ -79,17 +80,19 @@ def commit_planner_files(state, mailbox, snapshot, pose_xyz, write_voxel_fn, wri
     with tempfile.NamedTemporaryFile(dir=block.parent, prefix='.scan-voxels-', delete=False) as stream:
         pending = Path(stream.name)
     try:
-        arrays = write_voxel_fn(pending, snapshot, pose_xyz)
+        arrays = write_voxel_fn(pending, snapshot, pose_xyz) if write_voxel_fn is not None else None
         with cursor.path.with_suffix('.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not current():
                 return False
-            os.replace(pending, block)
+            if write_voxel_fn is not None:
+                os.replace(pending, block)
             state['live_shm_writer'] = write_live_shm_fn(
                 live, snapshot, pose_xyz, reproject_required=False,
-                writer=state.get('live_shm_writer'), voxel_arrays=arrays,
+                writer=state.get('live_shm_writer'),
+                **({'voxel_arrays': arrays} if arrays is not None else {}),
             )
-            generation = planner_generation(mailbox, key, require_block=True)
+            generation = planner_generation(mailbox, key, require_block=write_voxel_fn is not None)
             if generation is None or not current():
                 return False
             state['live_generation'] = generation
@@ -111,9 +114,9 @@ def try_hot_update_worker_slice(
     body_support_offset_m,
     speed_mps,
     pose_health=None,
-    check_trajectory_fn,
+    check_trajectory_fn=None,
     write_live_shm_fn,
-    write_voxel_fn,
+    write_voxel_fn=None,
     bridge=None,
 ):
     """同会话、同源位姿与当前执行轨迹均通过检查后，才允许保留原生子进程。"""
@@ -121,7 +124,7 @@ def try_hot_update_worker_slice(
             or state.get('terminal_failed') or state.get('reproject_after_ns') is not None):
         return False
     proc = getattr(state.get('child'), 'process', None)
-    if proc is None or proc.poll() is not None:
+    if state.get('child') is None or (proc is not None and proc.poll() is not None):
         return False
     old_key = state.get('map_key')
     if (snapshot is None or pose_xyz is None or not isinstance(odom_stamp_ns, (int, np.integer))
@@ -130,26 +133,36 @@ def try_hot_update_worker_slice(
             or request.get('frame_id', snapshot.frame_id) != snapshot.frame_id
             or state.get('clock_id', snapshot.clock_id) != snapshot.clock_id):
         return False
+    writer = state.get('live_shm_writer')
+    if writer is not None and writer.max_cells < live_planner_capacity(snapshot):
+        return False
     last_samples, last_times = state.get('last_samples'), state.get('last_times')
     prev_T = state.get('prev_T_world_odom')
-    if last_samples is None or last_times is None or prev_T is None or curr_T_world_odom is None:
+    if curr_T_world_odom is None:
+        return False
+    if check_trajectory_fn is not None and (last_samples is None or last_times is None or prev_T is None):
         return False
     try:
-        if compute_pose_jump_requires_reproject(prev_T, curr_T_world_odom):
+        if prev_T is not None and compute_pose_jump_requires_reproject(prev_T, curr_T_world_odom):
             return False
         generation = state.get('live_generation')
         if generation is not None or (Path(mailbox) / 'live_planner_local.shm').exists():
-            if generation is None or planner_generation(
-                    mailbox, old_key, previous=generation, require_block=True) != generation:
+            if generation is None and write_voxel_fn is not None:
                 return False
-        if check_trajectory_fn(snapshot, last_samples, last_times, odom_stamp_ns,
-                               body_support_offset_m, speed_mps, pose_health=pose_health):
+            if generation is not None and planner_generation(
+                    mailbox, old_key, previous=generation, require_block=write_voxel_fn is not None) != generation:
+                return False
+        if (check_trajectory_fn is not None and last_samples is not None and last_times is not None
+                and check_trajectory_fn(snapshot, last_samples, last_times, odom_stamp_ns,
+                                        body_support_offset_m, speed_mps, pose_health=pose_health)):
             return False
         if not commit_planner_files(state, mailbox, snapshot, pose_xyz, write_voxel_fn,
                                      write_live_shm_fn, bridge=bridge):
             return False
     except (OSError, ValueError, KeyError, TypeError, OverflowError, IndexError, AttributeError, RuntimeError):
         return False
+    if state.get('handoff') is not None:
+        state['handoff'].advance_map(new_key)
     state['map_key'] = dict(new_key)
     state['prev_T_world_odom'] = np.array(curr_T_world_odom, dtype=float, copy=True)
     return True
@@ -371,7 +384,11 @@ def transform_measured_voxels(measured_voxels, measured_stamps, delta, *, voxel_
 
 def scan_source_digest(root=ROOT):
     digest = hashlib.sha256()
-    for path in sorted((Path(root) / 'third_party/scan').rglob('*')):
+    paths = sorted((Path(root) / 'third_party/scan').rglob('*'))
+    header = Path(root) / LIVE_MAP_HEADER
+    if header.is_file():
+        paths.append(header)
+    for path in paths:
         if path.is_file():
             digest.update(str(path.relative_to(root)).encode())
             digest.update(path.read_bytes())
@@ -415,7 +432,10 @@ class OwnedScan:
             'use_sim_time': True, 'fsm.navi_mode': 3, 'fsm.external_reference_protocol': True,
             'fsm.reference_run_id': request['run_id'], 'fsm.reference_epoch': request['seq'],
             'grid_map.planner_voxel_block': request.get('voxel_block_path', ''),
-            'grid_map.planner_slice_required': bool(request.get('voxel_block_path')),
+            'grid_map.live_planner_shm': request.get('live_planner_shm', ''),
+            'grid_map.planner_slice_required': bool(
+                request.get('live_planner_shm') or request.get('voxel_block_path')
+            ),
             'fsm.localization_generation': request.get('snapshot_key', {}).get('pose_revision', 0), 'fsm.measured_max_speed': speed,
             'fsm.child_odometry_consumption_ack': True,
             'fsm.child_odometry_ack_nonce': self.ack_nonce,
@@ -1052,7 +1072,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
     def route_definition_callback(message):
         handoff = state['handoff']
-        if (current() and handoff is not None and not state['terminal_failed'] and
+        # 参考只发一次。即使新切片已到邮箱而 poll 尚未运行，也须结清同一进程的在途回执。
+        if (handoff is not None and not state['terminal_failed'] and
                 handoff.accept_commit(feedback_json(message))):
             output('pending', 'native_scan_reference_committed')
             for key in list(splines):
@@ -1100,7 +1121,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             return None
         state['clock_id'] = bridge.current.clock_id
         state['prev_T_world_odom'] = np.array(backend_state['applied_correction'], dtype=float, copy=True)
-        return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path))
+        return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path),
+                    live_planner_shm=str(mailbox / 'live_planner_local.shm'))
 
     def poll_yaw():
         request, paired = state['request'], state['pair']

@@ -46,6 +46,7 @@ from embodied_navigation.common.runtime_io import atomic_write_text
 
 from ...perception.dynamic_lidar_filter import Se3Trajectory
 from . import accel
+from .async_map_worker import AsyncVerifiedMapWorker
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
@@ -173,10 +174,17 @@ def write_pose(pose, T: np.ndarray) -> None:
 
 
 class BackendNode(Node):
-    def __init__(self, args: argparse.Namespace, backend: SlamBackend):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        backend: SlamBackend,
+        *,
+        async_map_worker: AsyncVerifiedMapWorker | None = None,
+    ):
         super().__init__("slam_backend")
         self.args = args
         self.backend = backend
+        self.async_map_worker = async_map_worker
         self.spool = args.spool.resolve()
         bridge = getattr(backend, "map_bridge", None)
         self.raw_scans = RawScanSpool(self.spool, bridge, backend.config) if bridge is not None else None
@@ -280,8 +288,9 @@ class BackendNode(Node):
             raw_pose = pose_matrix(message.pose.pose)
             stamp = message.header.stamp
             stamp_ns = stamp if isinstance(stamp, int) else stamp.sec * 1_000_000_000 + stamp.nanosec
-            if self.raw_scans is not None and in_frame == self.args.odom_frame:
-                self.raw_scans.add_odometry(stamp_ns, raw_pose)
+            if (self.raw_scans is not None or self.async_map_worker is not None) and in_frame == self.args.odom_frame:
+                if self.raw_scans is not None:
+                    self.raw_scans.add_odometry(stamp_ns, raw_pose)
                 self._last_raw_pose = (stamp_ns, raw_pose)
             world_pose, covariance = corrected_odometry(
                 raw_pose, getattr(message.pose, "covariance", None), self.backend.T_world_odom,
@@ -304,6 +313,15 @@ class BackendNode(Node):
                     if not self.ingest(directory) and directory.exists():
                         break
                 self.drain_raw_scans()
+            if self.async_map_worker is not None:
+                raw_stamp = None if self._last_raw_pose is None else self._last_raw_pose[0]
+                raw_pose = None if self._last_raw_pose is None else self._last_raw_pose[1]
+                self.async_map_worker.update_runtime_state(
+                    T_world_odom=self.backend.T_world_odom,
+                    pose_health=self.backend.pose_health,
+                    odom_stamp_ns=raw_stamp,
+                    odom_pose_raw=raw_pose,
+                )
             self.publish_planner_slice()
             self.publish_tf()
             self.publish_global_map()
@@ -581,6 +599,14 @@ class BackendNode(Node):
             if not event.get("retryable"):
                 self._quarantine(directory)
             return False
+        if self.async_map_worker is not None:
+            self.async_map_worker.enqueue_keyframe(
+                keyframe,
+                self.backend.map.poses,
+                self.backend.T_world_odom,
+                self.backend.pose_health,
+                keyframe.stamp_ns,
+            )
         if self.raw_scans is not None:
             self._frontend_epoch = keyframe.key[0]
             if keyframe.key in self.backend.map.keyframes:
@@ -625,6 +651,9 @@ class BackendNode(Node):
                 if getattr(self.args, "planner_mailbox", None) is not None
                 else None
             ),
+            "async_map_worker": (
+                None if self.async_map_worker is None else self.async_map_worker.status()
+            ),
             "finalize": self._finalize_summary,
         }
         return json.dumps(status, allow_nan=False)
@@ -656,6 +685,7 @@ def main(argv=None) -> int:
     prior = None if args.prior_map is None else MapStore.load(args.prior_map)
     config = BackendConfig() if args.config is None else BackendConfig.from_json(args.config)
     bridge = None
+    async_worker = None
     if args.verified_map_dir is not None:
         try:
             from ..verified_map import VerifiedMapCore
@@ -665,9 +695,20 @@ def main(argv=None) -> int:
             print("共享地图实现尚未安装，原始扫描将保留在队列中。", file=sys.stderr)
         else:
             bridge = open_runtime_map_bridge(args, VerifiedMapCore)
-    backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
+    if bridge is not None and args.prior_map is None:
+        async_worker = AsyncVerifiedMapWorker(
+            bridge,
+            config=config,
+            world_frame=args.world_frame,
+            frontend_features_shm=args.frontend_features_shm,
+            planner_mailbox=args.planner_mailbox,
+            planner_slice_interval_s=args.planner_slice_interval_s,
+        )
+        backend = SlamBackend(config, prior_map=prior, map_bridge=None, frame_id=args.world_frame)
+    else:
+        backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = BackendNode(args, backend)
+    node = BackendNode(args, backend, async_map_worker=async_worker)
     executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     exit_code = 0
@@ -794,7 +835,16 @@ def main(argv=None) -> int:
         node.close_frontend()
         if node._frontend_errors or node._planner_publish_error:
             exit_code = 1
-        if bridge is not None:
+        if async_worker is not None:
+            try:
+                async_worker.flush_final_poses(backend.map.poses, backend.T_world_odom, backend.pose_health)
+                async_worker.close(timeout_s=10.0)
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(f"AsyncVerifiedMapWorker close failed: {err}", file=sys.stderr)
+                exit_code = 1
+        elif bridge is not None:
             try:
                 bridge.close()
             except Exception as error:

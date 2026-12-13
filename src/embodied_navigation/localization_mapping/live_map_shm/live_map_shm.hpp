@@ -301,7 +301,7 @@ class ShmMapping {
     }
 
     template <class Header, class Snapshot, class Read>
-    bool read_latest(Snapshot &out, Read copy) {
+    bool read_latest(Snapshot &out, Read copy, uint64_t after_generation = 0U) {
         if (!is_open()) return false;
         if (!current()) {
             const auto path = path_;
@@ -311,6 +311,7 @@ class ShmMapping {
         for (int attempt = 0; attempt < 8; ++attempt) {
             Header h;
             if (!read_header(h)) continue;
+            if (after_generation > 0U && h.generation <= after_generation) return false;
             const auto slot = h.active_slot;
             if (!h.generation || h.as_of_ns < 0 || h.slot_generation[slot] != h.generation ||
                 h.slot_pose_revision[slot] != h.pose_revision || h.slot_as_of_ns[slot] != h.as_of_ns)
@@ -402,6 +403,25 @@ struct LivePlannerSnapshot {
     std::vector<int8_t> inflated;
     std::vector<float> esdf;
     std::vector<DynamicTrackShmRecord> tracks;
+
+    std::string map_token_hex() const {
+        bool any = false;
+        for (uint8_t b : map_token) {
+            if (b != 0U) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return {};
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string out;
+        out.reserve(64U);
+        for (uint8_t b : map_token) {
+            out.push_back(hex[b >> 4U]);
+            out.push_back(hex[b & 15U]);
+        }
+        return out;
+    }
 
     int query_voxel(double x, double y, double z, bool use_inflated = true) const noexcept {
         if (!(voxel_m > 0.0)) return -1;
@@ -509,7 +529,7 @@ class SnapshotReader {
 
 class LivePlannerShmReader : public SnapshotReader<LivePlannerShmHeader> {
   public:
-    bool read_latest(LivePlannerSnapshot &out) const {
+    bool read_latest(LivePlannerSnapshot &out, uint64_t after_generation = 0U) const {
         return map_.read_latest<LivePlannerShmHeader>(out, [](
             auto &value, const auto &h, const uint8_t *slot) {
             const auto i = h.active_slot;
@@ -538,7 +558,7 @@ class LivePlannerShmReader : public SnapshotReader<LivePlannerShmHeader> {
             load_shared(value.tracks.data(), slot + planner_tracks_offset(h.max_cells),
                         tracks * sizeof(DynamicTrackShmRecord));
             return true;
-        });
+        }, after_generation);
     }
 };
 
@@ -555,11 +575,17 @@ struct LiveFrontendFeaturesSnapshot {
     std::vector<DynamicExclusionBoxShmRecord> dynamic_boxes;
 
     bool point_in_dynamic_exclusion(double x, double y, double z, int64_t stamp_ns) const noexcept {
+        // 世界盒绑定发布时刻，按扫描时刻外推；同时避免有符号时间戳相减溢出。
+        const double dt = stamp_ns > as_of_ns
+            ? static_cast<double>(static_cast<uint64_t>(stamp_ns) - as_of_ns) * 1e-9 : 0.0;
         for (const auto &box : dynamic_boxes) {
             if (box.valid_until_ns != -1 && stamp_ns > box.valid_until_ns) continue;
-            if (x >= box.bounds_min[0] && x <= box.bounds_max[0] &&
-                y >= box.bounds_min[1] && y <= box.bounds_max[1] &&
-                z >= box.bounds_min[2] && z <= box.bounds_max[2]) {
+            const double px = x - box.vel_xyz[0] * dt;
+            const double py = y - box.vel_xyz[1] * dt;
+            const double pz = z - box.vel_xyz[2] * dt;
+            if (px >= box.bounds_min[0] && px <= box.bounds_max[0] &&
+                py >= box.bounds_min[1] && py <= box.bounds_max[1] &&
+                pz >= box.bounds_min[2] && pz <= box.bounds_max[2]) {
                 return true;
             }
         }
@@ -654,7 +680,7 @@ class LiveFrontendFeaturesWriter {
 
 class LiveFrontendFeaturesReader : public SnapshotReader<LiveFrontendFeaturesHeader> {
   public:
-    bool read_latest(LiveFrontendFeaturesSnapshot &out) const {
+    bool read_latest(LiveFrontendFeaturesSnapshot &out, uint64_t after_generation = 0U) const {
         return map_.read_latest<LiveFrontendFeaturesHeader>(out, [](
             auto &value, const auto &h, const uint8_t *slot) {
             const auto i = h.active_slot;
@@ -680,7 +706,7 @@ class LiveFrontendFeaturesReader : public SnapshotReader<LiveFrontendFeaturesHea
             slot += size_t(h.max_anchors) * sizeof(RefinedTextureAnchorShmRecord);
             load_shared(value.dynamic_boxes.data(), slot, boxes * sizeof(DynamicExclusionBoxShmRecord));
             return true;
-        });
+        }, after_generation);
     }
 };
 

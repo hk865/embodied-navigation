@@ -1,0 +1,460 @@
+"""将慢速 VerifiedMapCore 入库与共享内存发布从 SLAM 位姿图关键路径异步解耦。"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import math
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from ...common.geometry.rigid import as_transform, inverse_transform, transform_points, validate_rotation
+from ...perception.dynamic_lidar_filter import (
+    DynamicLidarFilterConfig,
+    Se3Trajectory,
+    ray_protection,
+    scan_ray_geometry,
+)
+from .keyframes import Keyframe
+from .map_core_bridge import BeamEvidence, build_frame_batch, capture_anchor
+
+
+@dataclass(frozen=True)
+class _QueuedKeyframe:
+    """关键帧异步提交载荷，携带快照副本以隔离开销与线程竞争。"""
+
+    key: tuple
+    stamp_ns: int
+    available_ns: int
+    capture_id: str
+    points_lidar: np.ndarray
+    T_odom_body: np.ndarray
+    T_body_lidar: np.ndarray
+    world_poses: dict[tuple, np.ndarray]
+    T_world_odom: np.ndarray | None
+    pose_health: Any
+
+
+class AsyncVerifiedMapWorker:
+    """后台工作线程：异步摄入精简射线证据到 VerifiedMapCore 并维护 LVFT/LVPL 共享内存。"""
+
+    def __init__(
+        self,
+        bridge,
+        *,
+        config,
+        world_frame: str = "map",
+        frontend_features_shm: Path | None = None,
+        planner_mailbox: Path | None = None,
+        planner_slice_interval_s: float = 15.0,
+        max_queue: int = 64,
+        ray_voxel_m: float = 0.20,
+        max_rays: int = 1024,
+        heartbeat_period_ns: int = 200_000_000,
+    ) -> None:
+        self._bridge = bridge
+        self._config = config
+        self._world_frame = world_frame
+        self._lvft_path = None if frontend_features_shm is None else Path(frontend_features_shm)
+        self._planner_mailbox = None if planner_mailbox is None else Path(planner_mailbox)
+        self._planner_slice_interval_s = float(planner_slice_interval_s)
+        self._ray_voxel_m = float(ray_voxel_m)
+        self._max_rays = int(max_rays)
+        self._heartbeat_period_ns = int(heartbeat_period_ns)
+        self._clear_config = DynamicLidarFilterConfig(
+            voxel_m=config.dynamic_voxel_m,
+            surface_tolerance_m=config.dynamic_surface_tolerance_m,
+            vertical_beam_gait_margin_deg=config.dynamic_vertical_beam_gait_margin_deg,
+            azimuth_guard_deg=config.dynamic_azimuth_guard_deg,
+        )
+
+        self._cond = threading.Condition()
+        self._queue: deque[_QueuedKeyframe] = deque()
+        self._max_queue = max(1, int(max_queue))
+        self._stop = False
+        self._stop_deadline: float | None = None
+        self._closed = False
+
+        # 运行期最新位姿状态，供后台关键帧后及高频心跳刷新共用。
+        self._latest_T_world_odom: np.ndarray | None = None
+        self._latest_pose_health = None
+        self._latest_odom_stamp_ns: int | None = None
+        self._latest_odom_pose_raw: np.ndarray | None = None
+        self._latest_world_poses: dict[tuple, np.ndarray] = {}
+        self._pending_heartbeat = False
+
+        self._lvft_writer = None
+        self._last_lvft_as_of_ns: int = -1
+        self._last_lvft_generation: int = 0
+        self._last_surfaces: int = 0
+
+        self._planner_bridge = None
+        self._last_planner_publish_s: float = -math.inf
+        self._planner_published: int = 0
+        self._planner_last_error: str | None = None
+
+        self._enqueued: int = 0
+        self._processed: int = 0
+        self._dropped_backlog: int = 0
+        self._last_error: str | None = None
+
+        self._thread = threading.Thread(
+            target=self._run,
+            name="async_verified_map_worker",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def enqueue_keyframe(
+        self,
+        keyframe: Keyframe,
+        world_poses: dict[tuple, np.ndarray],
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+        available_ns: int | None = None,
+    ) -> None:
+        """非阻塞提交关键帧证据，队满时丢弃最老未处理关键帧并保留最新世界位姿。"""
+        poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
+        T_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+        item = _QueuedKeyframe(
+            key=keyframe.key,
+            stamp_ns=int(keyframe.stamp_ns),
+            available_ns=int(keyframe.stamp_ns if available_ns is None else available_ns),
+            capture_id=str(keyframe.capture_id),
+            points_lidar=np.array(keyframe.points_lidar, dtype=np.float64, copy=True),
+            T_odom_body=np.array(keyframe.T_odom_body, dtype=np.float64, copy=True),
+            T_body_lidar=np.array(keyframe.T_body_lidar, dtype=np.float64, copy=True),
+            world_poses=poses_copy,
+            T_world_odom=T_copy,
+            pose_health=pose_health,
+        )
+        with self._cond:
+            if self._stop or self._closed:
+                return
+            if len(self._queue) >= self._max_queue:
+                self._queue.popleft()
+                self._dropped_backlog += 1
+            self._queue.append(item)
+            self._latest_world_poses = poses_copy
+            if T_copy is not None:
+                self._latest_T_world_odom = T_copy
+            if pose_health is not None:
+                self._latest_pose_health = pose_health
+            self._enqueued += 1
+            self._cond.notify()
+
+    def update_runtime_state(
+        self,
+        *,
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+        odom_stamp_ns: int | None,
+        odom_pose_raw: np.ndarray | None,
+    ) -> None:
+        """同步最新里程计戳与校正矩阵，若距上次 LVFT 写入超 0.2s 则唤醒心跳刷新。"""
+        with self._cond:
+            if self._stop or self._closed:
+                return
+            if T_world_odom is not None:
+                self._latest_T_world_odom = np.array(T_world_odom, dtype=np.float64, copy=True)
+            if pose_health is not None:
+                self._latest_pose_health = pose_health
+            if odom_stamp_ns is not None:
+                self._latest_odom_stamp_ns = int(odom_stamp_ns)
+            if odom_pose_raw is not None:
+                self._latest_odom_pose_raw = np.array(odom_pose_raw, dtype=np.float64, copy=True)
+            if (
+                self._lvft_path is not None
+                and self._latest_odom_stamp_ns is not None
+                and self._last_lvft_as_of_ns >= 0
+                and (self._latest_odom_stamp_ns - self._last_lvft_as_of_ns) >= self._heartbeat_period_ns
+                and self._latest_pose_health is not None
+                and (
+                    self._latest_pose_health.valid_until_ns is None
+                    or self._latest_odom_stamp_ns <= self._latest_pose_health.valid_until_ns
+                )
+            ):
+                self._pending_heartbeat = True
+                self._cond.notify()
+
+    def status(self) -> dict[str, Any]:
+        """返回异步工作线程队列与发布状态摘要。"""
+        with self._cond:
+            return {
+                "enqueued": self._enqueued,
+                "processed": self._processed,
+                "pending": len(self._queue),
+                "dropped_backlog": self._dropped_backlog,
+                "last_error": self._last_error,
+                "last_lvft_generation": self._last_lvft_generation,
+                "last_surfaces": self._last_surfaces,
+                "planner_published": self._planner_published,
+                "planner_last_error": self._planner_last_error,
+            }
+
+    def flush_final_poses(
+        self,
+        world_poses: dict[tuple, np.ndarray],
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+    ) -> None:
+        """在退出前记录全局 finalize 后的最新位姿供最终异步发布使用。"""
+        poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
+        T_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+        with self._cond:
+            if self._closed:
+                return
+            self._latest_world_poses = poses_copy
+            if T_copy is not None:
+                self._latest_T_world_odom = T_copy
+            if pose_health is not None:
+                self._latest_pose_health = pose_health
+
+    def close(self, *, timeout_s: float = 10.0) -> None:
+        """有界排空待处理项后停止线程并关闭共享内存与 VerifiedMapCore。"""
+        total = max(0.2, float(timeout_s))
+        drain_budget = max(0.1, total - 2.0) if total > 2.5 else total * 0.7
+        deadline = time.monotonic() + drain_budget
+        with self._cond:
+            if self._closed:
+                return
+            self._stop = True
+            self._stop_deadline = deadline
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=total)
+        with self._cond:
+            self._closed = True
+        if self._lvft_writer is not None:
+            try:
+                self._lvft_writer.close()
+            finally:
+                self._lvft_writer = None
+        if self._bridge is not None:
+            self._bridge.close()
+
+    def _run(self) -> None:
+        while True:
+            item = None
+            do_heartbeat = False
+            with self._cond:
+                while not self._queue and not self._pending_heartbeat and not self._stop:
+                    self._cond.wait(timeout=0.5)
+                if self._stop and self._stop_deadline is not None and time.monotonic() >= self._stop_deadline:
+                    return
+                if self._queue:
+                    item = self._queue.popleft()
+                elif self._pending_heartbeat and not self._stop:
+                    do_heartbeat = True
+                    self._pending_heartbeat = False
+                elif self._stop:
+                    return
+            if item is not None:
+                try:
+                    self._process_keyframe(item)
+                except Exception as exc:
+                    with self._cond:
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+            elif do_heartbeat:
+                try:
+                    self._publish_lvft_heartbeat()
+                except Exception as exc:
+                    with self._cond:
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+
+    def _process_keyframe(self, item: _QueuedKeyframe) -> None:
+        pts_lidar = np.asarray(item.points_lidar, dtype=np.float64).reshape(-1, 3)
+        if len(pts_lidar) == 0:
+            with self._cond:
+                self._processed += 1
+            return
+
+        current = self._bridge.evidence_view.latest()
+        local_id = self._bridge.local_id
+        anchor = local_id(capture_anchor(item.key))
+        anchor_pose = item.world_poses.get(item.key, item.T_odom_body)
+
+        t_s = float(item.stamp_ns) * 1e-9
+        beam_times = np.full(len(pts_lidar), t_s, dtype=np.float64)
+        traj = Se3Trajectory([(t_s - 0.005, item.T_odom_body), (t_s, item.T_odom_body)])
+        start, end, pose_ref = scan_ray_geometry(pts_lidar, beam_times, traj, item.T_body_lidar, t_s)
+        to_ref = inverse_transform(pose_ref)
+        origins = transform_points(to_ref, start)
+        points = transform_points(to_ref, end)
+        limits, unobstructed = ray_protection(end, start, self._clear_config)
+        times = np.zeros(len(pts_lidar), dtype=np.int64)
+        samples = np.arange(len(pts_lidar), dtype=np.int64)
+
+        range_sigma = self._config.adaptive_geometry.range_sigma_m
+        beams = BeamEvidence(points, origins, times, limits, samples, range_sigma, unobstructed)
+        calib = hashlib.sha256(np.asarray(item.T_body_lidar, dtype="<f8").tobytes()).hexdigest()
+        batch = build_frame_batch(
+            current.key,
+            local_id(item.capture_id),
+            anchor,
+            item.stamp_ns,
+            max(item.available_ns, current.key.as_of_ns),
+            calib,
+            beams,
+            anchor_pose,
+            self._config.surface,
+            T_anchor_capture=np.eye(4),
+            source_kind="lidar",
+            lifecycle=self._bridge.lifecycle,
+            max_ray_samples=self._max_rays if self._max_rays > 0 else None,
+        )
+        self._bridge.submit(batch)
+
+        # 合批提交全部关键帧锚位姿，避免同一帧多次触发 projection 重建。
+        latest = self._bridge.evidence_view.latest()
+        with self._cond:
+            poses_snapshot = self._latest_world_poses or item.world_poses
+            T_world_odom = self._latest_T_world_odom if self._latest_T_world_odom is not None else item.T_world_odom
+            pose_health = self._latest_pose_health if self._latest_pose_health is not None else item.pose_health
+            odom_stamp_ns = self._latest_odom_stamp_ns
+            odom_pose_raw = self._latest_odom_pose_raw
+        mapped_poses = {local_id(capture_anchor(k)): pose for k, pose in poses_snapshot.items()}
+        mapped_poses.setdefault(anchor, anchor_pose)
+        pub_stamp = max(item.available_ns, latest.key.as_of_ns)
+        self._bridge.publish(mapped_poses, pub_stamp, "causal_online", parent=latest)
+
+        snapshot = self._bridge.reference()
+        self._publish_lvft(
+            snapshot,
+            T_world_odom=T_world_odom,
+            pose_health=pose_health,
+            odom_stamp_ns=odom_stamp_ns,
+            odom_pose_raw=odom_pose_raw,
+        )
+        self._publish_planner_slice(snapshot, T_world_odom=T_world_odom, pose_health=pose_health)
+        with self._cond:
+            self._processed += 1
+            self._last_error = None
+
+    def _publish_lvft_heartbeat(self) -> None:
+        if self._lvft_path is None:
+            return
+        with self._cond:
+            T_world_odom = self._latest_T_world_odom
+            pose_health = self._latest_pose_health
+            odom_stamp_ns = self._latest_odom_stamp_ns
+            odom_pose_raw = self._latest_odom_pose_raw
+        snapshot = self._bridge.reference()
+        self._publish_lvft(
+            snapshot,
+            T_world_odom=T_world_odom,
+            pose_health=pose_health,
+            odom_stamp_ns=odom_stamp_ns,
+            odom_pose_raw=odom_pose_raw,
+        )
+
+    def _publish_lvft(
+        self,
+        snapshot,
+        *,
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+        odom_stamp_ns: int | None,
+        odom_pose_raw: np.ndarray | None,
+    ) -> None:
+        if self._lvft_path is None or (not self._lvft_path.parent.is_dir()):
+            return
+        from ..verified_map.live_shm import (
+            HEALTH_COVARIANCE_VALID,
+            HEALTH_DEGRADED_LIDAR,
+            HEALTH_DEGRADED_VIO,
+            HEALTH_TRANSFORM_INVALID,
+        )
+
+        correction = None
+        if T_world_odom is not None:
+            try:
+                correction = as_transform(T_world_odom)
+                validate_rotation(correction[:3, :3], "T_world_odom", tolerance=1e-6)
+            except ValueError:
+                correction = None
+        lost = pose_health is not None and bool(getattr(pose_health, "needs_active_loop", False))
+        located = correction is not None and not lost
+        transform = np.eye(4) if correction is None else correction
+
+        # 当当前里程计时间戳仍在 pose_health 有效期内，同步刷新 SHM 时戳使前端 1.0s 时效门保持开启。
+        effective_ns = snapshot.key.as_of_ns
+        if odom_stamp_ns is not None and odom_stamp_ns > effective_ns:
+            if pose_health is None or pose_health.valid_until_ns is None or odom_stamp_ns <= pose_health.valid_until_ns:
+                effective_ns = int(odom_stamp_ns)
+
+        flags = 0 if located else HEALTH_TRANSFORM_INVALID
+        if lost:
+            flags |= HEALTH_DEGRADED_VIO
+        center = transform[:3, 3]
+        if odom_pose_raw is not None:
+            center = (transform @ odom_pose_raw)[:3, 3]
+        if pose_health is not None:
+            within_valid = (
+                pose_health.valid_until_ns is None or effective_ns <= pose_health.valid_until_ns
+            )
+            if located and pose_health.covariance_valid and within_valid:
+                flags |= HEALTH_COVARIANCE_VALID
+            if getattr(pose_health, "degradation_type", None) == "degraded_lidar":
+                flags |= HEALTH_DEGRADED_LIDAR
+            if getattr(pose_health, "tracking_status_after_aid", None) in ("degraded", "lost"):
+                flags |= HEALTH_DEGRADED_VIO
+            if odom_pose_raw is None:
+                center = np.asarray(pose_health.T_world_body)[:3, 3]
+        center_xyz = tuple(map(float, center))
+
+        sigma = self._config.adaptive_geometry.range_sigma_m
+        self._lvft_writer = self._bridge.export_frontend_shm(
+            self._lvft_path,
+            transform,
+            center_xyz=center_xyz,
+            health_flags=flags,
+            range_sigma_m=sigma,
+            writer=self._lvft_writer,
+            snapshot=snapshot,
+            as_of_ns_override=effective_ns,
+        )
+        latest_snap = self._lvft_writer.read_latest()
+        with self._cond:
+            self._last_lvft_as_of_ns = effective_ns
+            if latest_snap is not None:
+                self._last_lvft_generation = int(latest_snap["generation"])
+                self._last_surfaces = len(latest_snap["surfaces"])
+
+    def _publish_planner_slice(self, snapshot, *, T_world_odom: np.ndarray | None, pose_health: Any) -> None:
+        if self._planner_mailbox is None:
+            return
+        if not (self._planner_mailbox / "observation.json").is_file():
+            return
+        has_verified = any(s.state == "verified" for s in snapshot.surfaces)
+        has_voxels = any(
+            getattr(v, "occupancy", None) == "occupied" and getattr(v, "state", None) != "evicted"
+            for v in getattr(snapshot, "voxels", ())
+        )
+        if not (has_verified or has_voxels):
+            return
+        now = time.monotonic()
+        if (now - self._last_planner_publish_s) < self._planner_slice_interval_s:
+            return
+        try:
+            if self._planner_bridge is None:
+                from ...simulation.dynanav.planner_map_bridge import PlannerMapBridge
+
+                self._planner_bridge = PlannerMapBridge(self._planner_mailbox)
+            health_payload = None
+            if pose_health is not None and (pose_health.covariance_valid or pose_health.needs_active_loop):
+                health_payload = pose_health.as_dict()
+            deadline = snapshot.key.as_of_ns + round(max(1.0, 2.0 * self._planner_slice_interval_s) * 1e9)
+            self._planner_bridge.publish(snapshot, pose_health=health_payload, valid_until_ns=deadline)
+            self._last_planner_publish_s = now
+            with self._cond:
+                self._planner_published += 1
+                self._planner_last_error = None
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            with self._cond:
+                self._planner_last_error = f"{type(exc).__name__}: {exc}"

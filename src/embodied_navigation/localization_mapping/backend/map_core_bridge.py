@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol
 from uuid import uuid4
@@ -18,6 +19,26 @@ from ...common.geometry import transform_points
 from ...common.runtime_io import atomic_write_json, atomic_write_text, load_json
 from .map_store import _map_lock
 from .surfaces import historical_plane_covariance, model_surfaces
+from ..verified_map.track_geometry import live_tracks, track_box
+
+
+def frontend_health_flags(health, key, frontend_epoch):
+    """只允许同代、同一传感器时窗内有效的后端协方差激活静态先验。"""
+    from ..verified_map.live_shm import HEALTH_COVARIANCE_VALID, HEALTH_DEGRADED_LIDAR, HEALTH_DEGRADED_VIO
+
+    if health is None:
+        return 0
+    flags = 0
+    # 关键帧 epoch 来自前端启动时间，独立于地图会话的 epoch。
+    if (health.covariance_valid and health.epoch == frontend_epoch and health.pose_revision == key.pose_revision
+            and health.available_ns <= key.as_of_ns
+            and (health.valid_until_ns is None or key.as_of_ns <= health.valid_until_ns)):
+        flags |= HEALTH_COVARIANCE_VALID
+    if health.degradation_type == "degraded_lidar":
+        flags |= HEALTH_DEGRADED_LIDAR
+    if health.tracking_status_after_aid in ("degraded", "lost"):
+        flags |= HEALTH_DEGRADED_VIO
+    return flags
 
 
 class SnapshotKey(Protocol):
@@ -159,7 +180,8 @@ def _floor_local_polygon(xyz, center, normal):
 
 
 def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beams,
-                      T_world_anchor, surface_config, *, source_kind="lidar", T_anchor_capture=None, lifecycle=None):
+                      T_world_anchor, surface_config, *, source_kind="lidar", T_anchor_capture=None, lifecycle=None,
+                      max_ray_samples=None):
     prefix = f"{key.session_id}:{capture_id}"
     points = beams.points_B
     ids = tuple(f"{capture_id}:{int(i)}" for i in beams.sample_indices)
@@ -171,33 +193,48 @@ def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beam
     # 老版去畸变关键帧只有端点，保持原点缺失。受邻束遮挡的长射线只贡献命中。
     origins = beams.origins_B
     ranges = np.zeros(len(points)) if origins is None else np.linalg.norm(points - origins, axis=1)
+    if max_ray_samples is not None and max_ray_samples > 0 and len(points) > int(max_ray_samples):
+        ray_indices = np.linspace(0, len(points) - 1, int(max_ray_samples), dtype=int)
+    else:
+        ray_indices = range(len(points))
     rays = []
-    for index, (sample, endpoint) in enumerate(zip(ids, points)):
-        limit = float(beams.clear_limits_m[index])
+    for index in ray_indices:
+        idx_i = int(index)
+        sample = ids[idx_i]
+        endpoint = points[idx_i]
+        limit = float(beams.clear_limits_m[idx_i])
         origin = None
         sigma = beams.range_sigma_m
         if (origins is not None and limit > 0. and beams.unobstructed is not None
-                and beams.unobstructed[index] and lifecycle is not None):
+                and beams.unobstructed[idx_i] and lifecycle is not None):
             # 核心以固定余量加倍数标准差限制穿空，单束不确定度包络也覆盖姿态与体素误差。
-            margin = ranges[index] - limit
+            margin = ranges[idx_i] - limit
             if lifecycle.range_guard_m >= margin:
-                origin = tuple(origins[index])
+                origin = tuple(origins[idx_i])
             elif lifecycle.range_sigma_factor > 0.:
                 sigma = max(sigma, (margin - lifecycle.range_guard_m) / lifecycle.range_sigma_factor)
-                origin = tuple(origins[index])
+                origin = tuple(origins[idx_i])
         rays.append(dict(sample_id=sample, origin_K=origin, endpoint_K=tuple(endpoint), return_kind="hit",
-                         time_offset_ns=0 if beams.time_offsets_ns is None else int(beams.time_offsets_ns[index]),
+                         time_offset_ns=0 if beams.time_offsets_ns is None else int(beams.time_offsets_ns[idx_i]),
                          range_sigma_m=sigma))
     capture_origins = origins
     if origins is not None and T_anchor_capture is not None:
         # 对外区分扫描参考机体系与持久关键帧局部系，原始覆盖保持可追溯。
         capture_origins = (origins - T_anchor_capture[:3, 3]) @ T_anchor_capture[:3, :3]
+    idx_list = list(ray_indices) if not isinstance(ray_indices, range) else None
+    media_unobstructed = (None if beams.unobstructed is None else
+                          (beams.unobstructed[idx_list].tolist() if idx_list is not None else beams.unobstructed.tolist()))
+    media_origins_B = (None if capture_origins is None else
+                       (capture_origins[idx_list].tolist() if idx_list is not None else capture_origins.tolist()))
+    media_origins_K = (None if origins is None else
+                       (origins[idx_list].tolist() if idx_list is not None else origins.tolist()))
+    media_limits = (beams.clear_limits_m[idx_list].tolist() if idx_list is not None else beams.clear_limits_m.tolist())
     media = dict(point_timing_known=beams.time_offsets_ns is not None,
                  sensor_range_sigma_m=beams.range_sigma_m,
-                 unobstructed=None if beams.unobstructed is None else beams.unobstructed.tolist(),
-                 origins_B=None if capture_origins is None else capture_origins.tolist(),
-                 origins_K=None if origins is None else origins.tolist(),
-                 protected_clear_until_m=beams.clear_limits_m.tolist(), source_kind=source_kind)
+                 unobstructed=media_unobstructed,
+                 origins_B=media_origins_B,
+                 origins_K=media_origins_K,
+                 protected_clear_until_m=media_limits, source_kind=source_kind)
     observations = (dict(observation_id=capture_id, ts_ns=stamp_ns, submap_id=anchor,
                          T_submap_obs=as_matrix(np.eye(4) if T_anchor_capture is None else T_anchor_capture), calib_ref=calib,
                          media_refs=media, action_epoch=key.epoch),)
@@ -390,6 +427,7 @@ class MapCoreBridge:
         range_sigma_m=0.03,
         writer=None,
         snapshot=None,
+        as_of_ns_override=None,
     ):
         """按世界系窗口与物理组分配面片预算，动态剔除盒独立扩容。"""
         from ..verified_map.live_shm import HEALTH_TRANSFORM_INVALID, LiveFrontendFeaturesShm
@@ -409,12 +447,12 @@ class MapCoreBridge:
             distance = float(np.linalg.norm(center - surface.center_W))
             if distance <= radius_m:
                 groups[surface.physical_group_id].append((distance, surface))
-        # 同一物理大平面不得在有限容量下挤掉其他方向的全部约束。
-        ranked = [(rank, distance, surface)
+        # 同一物理大平面不得在有限容量下挤掉其他方向的全部约束，并优先保留高静态先验面片。
+        ranked = [(surface.static_prior <= 0.5, rank, distance, surface)
                   for group in groups.values()
                   for rank, (distance, surface) in enumerate(sorted(group, key=lambda item: item[0]))]
         surfaces = []
-        for _, _, surface in sorted(ranked, key=lambda item: item[:2]):
+        for _, _, _, surface in sorted(ranked, key=lambda item: item[:3]):
             if len(surfaces) >= writer.max_surfaces:
                 break
             cov = surface.plane_cov
@@ -435,13 +473,13 @@ class MapCoreBridge:
                 "capture_watermark": len({part.evidence.capture_id for part in surface.contributions}),
             })
         dynamic_boxes = []
-        now = snapshot.key.as_of_ns
+        now = snapshot.key.as_of_ns if as_of_ns_override is None else int(as_of_ns_override)
         for track in (snapshot.dynamic_tracks if located else ()):
             until = track.valid_until_ns
             if (max(track.available_ns, track.measured_ns) > now or track.state == "evicted"
-                    or (until is not None and until < now)):
+                    or (until is not None and 0 <= until < now)):
                 continue
-            anchor = snapshot.anchors.get(track.anchor_id)
+            anchor = snapshot.anchors.get(track.anchor_id) if snapshot.anchors else np.eye(4)
             if anchor is None:
                 # 缺少宿主时保留原始槽作追溯，同时立即失效，禁止拿局部坐标参与配准。
                 if not now:
@@ -449,11 +487,12 @@ class MapCoreBridge:
                 lo, hi = track.local_box
                 until = now - 1
             else:
-                lo, hi = transform_bounds(track.local_box, anchor)
-                offset = np.asarray(track.velocity_W) * ((now - track.measured_ns) * 1.e-9)
-                lo, hi = np.asarray(lo) + offset, np.asarray(hi) + offset
+                from ..verified_map.track_geometry import track_knots
+
+                knots = track_knots(track, anchor)
+                lo, hi = track_box(knots, track.velocity_W, now)
             dynamic_boxes.append(dict(bounds_min=lo, bounds_max=hi, vel_xyz=track.velocity_W,
-                                      valid_until_ns=-1 if until is None else until))
+                                      valid_until_ns=-1 if until is None else int(until)))
         if len(dynamic_boxes) > writer.max_dynamic_boxes:
             writer.close()
             writer = LiveFrontendFeaturesShm(shm_path, max_surfaces=writer.max_surfaces,

@@ -320,6 +320,12 @@ def planner_layer_distances(inflated, step):
     return esdf
 
 
+def live_planner_capacity(snapshot):
+    """窗口跨过网格边界时每轴最多多占一格，同一分辨率始终复用映射。"""
+    step = snapshot.voxels.voxel_m
+    return max(600_000, math.prod(math.ceil(2 * extent / step) + 1 for extent in (5., 5., 2.5)))
+
+
 def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required: bool = False, writer=None,
                            voxel_arrays=None):
     """向双缓冲共享内存写入实时三态体素、逐层 2.5D ESDF 与动态轨迹，并返回可复用的写入器。"""
