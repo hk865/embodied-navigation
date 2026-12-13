@@ -113,6 +113,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--session-id", help="共享地图目录的会话身份")
     parser.add_argument("--planner-mailbox", type=Path, default=None, help="实时发布规划地图切片的交互邮箱目录")
     parser.add_argument(
+        "--frontend-features-shm",
+        type=Path,
+        default=None,
+        help="前端实时特征与动态剔除盒双缓冲共享内存路径",
+    )
+    parser.add_argument(
         "--planner-slice-interval-s",
         type=float,
         default=15.0,
@@ -173,6 +179,7 @@ class BackendNode(Node):
         self.raw_scans = RawScanSpool(self.spool, bridge, backend.config) if bridge is not None else None
         self._frontend_export_state = None
         self._frontend_epoch = None
+        self._lvft_writer = None
         self._raw_error = None
         self._last_odom_header = None  # (frame_id, stamp) from incoming odometry
         namespace = args.namespace.rstrip("/")
@@ -308,16 +315,46 @@ class BackendNode(Node):
         self.export_frontend()
 
     def export_frontend(self):
-        if self.raw_scans is None:
+        """将前端已验证平面与动态剔除盒同步至磁盘快照与双缓冲共享内存。"""
+        bridge = self.raw_scans.bridge if self.raw_scans is not None else getattr(self.backend, "map_bridge", None)
+        if bridge is None:
             return
-        bridge = self.raw_scans.bridge
         snapshot = bridge.reference()
         correction = self.backend.T_world_odom
         transform = np.eye(4) if correction is None else correction
         state = (snapshot.key, self._frontend_epoch, transform.tobytes())
         if state != self._frontend_export_state:
-            bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
-                                   range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m)
+            if self.raw_scans is not None:
+                bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
+                                       range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m)
+            lvft_path = getattr(self.args, "frontend_features_shm", None)
+            if lvft_path is None and getattr(self.args, "planner_mailbox", None) is not None:
+                lvft_path = Path(self.args.planner_mailbox) / "live_frontend_features.shm"
+            if lvft_path is not None:
+                pose_health = getattr(self.backend, "pose_health", None)
+                health_flags = 0
+                center_xyz = (0.0, 0.0, 0.0)
+                if pose_health is not None:
+                    if getattr(pose_health, "covariance_valid", False):
+                        health_flags |= 1
+                    if getattr(pose_health, "degradation_type", "none") == "degraded_lidar":
+                        health_flags |= 2
+                    if getattr(pose_health, "needs_active_loop", False):
+                        health_flags |= 4
+                    t_wb = getattr(pose_health, "T_world_body", None)
+                    if t_wb is not None:
+                        center_xyz = (float(t_wb[0][3]), float(t_wb[1][3]), float(t_wb[2][3]))
+                try:
+                    self._lvft_writer = bridge.export_frontend_shm(
+                        lvft_path,
+                        transform,
+                        center_xyz=center_xyz,
+                        health_flags=health_flags,
+                        range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m,
+                        writer=self._lvft_writer,
+                    )
+                except OSError as error:
+                    self.get_logger().warning(f"前端特征共享内存发布失败：{type(error).__name__}: {error}")
             self._frontend_export_state = state
 
     def publish_planner_slice(self, *, force: bool = False) -> bool:

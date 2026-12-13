@@ -27,6 +27,7 @@ from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import atomic_write_json, read_json as read_runtime_json
 from embodied_navigation.common.geometry import pose_transform
+from embodied_navigation.localization_mapping.verified_map.live_shm import compute_pose_jump_requires_reproject
 from embodied_navigation.perception.pose_velocity import update_pose_velocity
 from embodied_navigation.planning.pct.incremental_cloud import IncrementalVoxelPointCloud
 from embodied_navigation.planning.pct.measured_tomogram import DEFAULT_MAX_GRID_CELLS
@@ -57,6 +58,76 @@ def read_json(path):
 
 def atomic_json(path, payload):
     atomic_write_json(path, payload, allow_nan=False)
+
+
+def try_hot_update_worker_slice(
+    state,
+    *,
+    request,
+    new_key,
+    snapshot,
+    pose_xyz,
+    odom_stamp_ns,
+    curr_T_world_odom,
+    mailbox,
+    body_support_offset_m,
+    speed_mps,
+    pose_health=None,
+    check_trajectory_fn,
+    write_live_shm_fn,
+    write_voxel_fn,
+):
+    """在同会话单调切片更新且无显著位姿跳变或路径阻断时，就地热更新共享内存体素而不杀死 SCAN 子进程。"""
+    if request is None or request != state.get('request') or request.get('action') == 'yaw':
+        return False
+    child = state.get('child')
+    if child is None:
+        return False
+    proc = getattr(child, 'process', None)
+    if proc is not None and proc.poll() is not None:
+        return False
+    old_key = state.get('map_key')
+    if snapshot is None or pose_xyz is None or odom_stamp_ns is None:
+        return False
+    if not isinstance(old_key, dict) or not isinstance(new_key, dict):
+        return False
+    if any(new_key.get(k) != old_key.get(k) for k in ('map_id', 'session_id', 'config_digest', 'epoch')):
+        return False
+    if any(new_key.get(k, -1) < old_key.get(k, 0) for k in ('pose_revision', 'end_offset', 'as_of_ns')):
+        return False
+    prev_T = state.get('prev_T_world_odom')
+    if prev_T is not None and curr_T_world_odom is not None:
+        if compute_pose_jump_requires_reproject(prev_T, curr_T_world_odom, pos_thresh_m=0.15, yaw_thresh_deg=3.0):
+            return False
+    last_samples = state.get('last_samples')
+    last_times = state.get('last_times')
+    if last_samples is not None and last_times is not None:
+        if check_trajectory_fn(
+            snapshot,
+            last_samples,
+            last_times,
+            odom_stamp_ns,
+            body_support_offset_m,
+            speed_mps,
+            pose_health=pose_health,
+        ):
+            return False
+    shm_path = Path(mailbox) / 'live_planner_local.shm'
+    state['live_shm_writer'] = write_live_shm_fn(
+        shm_path,
+        snapshot,
+        pose_xyz,
+        reproject_required=False,
+        writer=state.get('live_shm_writer'),
+    )
+    block_tmp = Path(mailbox) / '.scan_planner_voxels.bin.tmp'
+    write_voxel_fn(block_tmp, snapshot, pose_xyz)
+    os.replace(block_tmp, Path(mailbox) / 'scan_planner_voxels.bin')
+    state['map_key'] = new_key
+    state['prev_T_world_odom'] = (
+        np.array(curr_T_world_odom, dtype=float, copy=True) if curr_T_world_odom is not None else None
+    )
+    return True
 
 
 def read_yaw_query(mailbox, run_id, expected_pose_source='livo_post_vio'):
@@ -461,7 +532,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         verify_deskew_marker, verify_same_stage_pair, DESKEWED_STAGE)
     from embodied_navigation.planning.pct.measured_tomogram import MeasuredPctPlanner
 
-    from .planner_map_bridge import PlannerMapBridge, write_voxel_block, check_trajectory
+    from .planner_map_bridge import PlannerMapBridge, write_live_planner_shm, write_voxel_block, check_trajectory
     from .operator_map.accumulator import OccupancyAccumulator
 
     mailbox = Path(args.run_dir).resolve() / args.mailbox
@@ -538,28 +609,35 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             has_traversable = bool(snapshot.columns) and any(
                 node.traversable for col in snapshot.columns.values() for node in col
             )
+            result = None
             if has_traversable:
                 planner = MeasuredPctPlanner.from_slice(snapshot, body_support_offset_m=args.body_support_offset,
                     native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells)
-            else:
-                used_voxels = True
+                plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
+                result = planner.plan(start, goal, **plan_kwargs)
+            if (result is None or not result['found']) and not (cancel_event is not None and cancel_event.is_set()):
+                # 仅存在少量零星表面列导致有向图不连通时，回退至统一地图实测体素支撑建图规划。
                 voxel_pts = snapshot.voxels.occupied_points(start, radius_m=24.0)
-                planner = MeasuredPctPlanner(voxel_pts, body_support_offset_m=args.body_support_offset,
-                    start_blind_radius_m=args.pct_start_blind_radius,
-                    native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
-                    generation=run_id, source_metadata=dict(
-                        pairing='exact_integer_nanoseconds',
-                        map_source='verified_map_voxels',
-                        snapshot_key=asdict(snapshot.key),
-                    ))
+                if len(voxel_pts) > 0 or result is None:
+                    used_voxels = True
+                    planner = MeasuredPctPlanner(voxel_pts, body_support_offset_m=args.body_support_offset,
+                        start_blind_radius_m=args.pct_start_blind_radius,
+                        native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
+                        generation=run_id, source_metadata=dict(
+                            pairing='exact_integer_nanoseconds',
+                            map_source='verified_map_voxels',
+                            snapshot_key=asdict(snapshot.key),
+                        ))
+                    plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
+                    result = planner.plan(start, goal, **plan_kwargs)
         else:
             # 旧二进制可对最新单帧提供调试报价，原生子进程在首切片前保持全部未知。
             planner = MeasuredPctPlanner(points, body_support_offset_m=args.body_support_offset,
                 start_blind_radius_m=args.pct_start_blind_radius,
                 native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
                 generation=run_id, source_metadata=dict(pairing='exact_integer_nanoseconds'))
-        plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
-        result = planner.plan(start, goal, **plan_kwargs)
+            plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
+            result = planner.plan(start, goal, **plan_kwargs)
         provenance = dict(result.get('provenance') or {})
         if used_voxels:
             provenance['map_source'] = 'verified_map_voxels'
@@ -582,6 +660,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                  vio=None, pair=None, reference_stamp=None,
                  route_sent=False, future=None, snapshot_future=None, route=None, last_attempt=0.0,
                  handoff=None, last_snapshot=0.0, terminal_failed=False, body_pose=None,
+                 last_samples=None, last_times=None, live_shm_writer=None,
+                 prev_T_world_odom=None,
                  yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
                  yaw_started_wall=None, yaw_last_cloud_sent=None,
                  yaw_initial_cloud_ns=None, yaw_has_clear=False)
@@ -854,6 +934,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 output('hold', reason)
                 return
         state['revision'] += 1
+        state['last_samples'] = samples
+        state['last_times'] = times
         # Build the entire publication once to avoid duplicate keyword fields.
         provenance = dict(planner='native_PCT_plus_native_SCAN', scan_source_sha256=receipt['source_sha256'],
             scan_binary=str(binary), scan_process_id=info.get('planner_process_id'),
@@ -946,7 +1028,16 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             return request
         block_path = mailbox / 'scan_planner_voxels.bin'
         body = state['vio'].pose.pose.position
-        write_voxel_block(block_path, bridge.current, (body.x, body.y, body.z))
+        xyz = (body.x, body.y, body.z)
+        write_voxel_block(block_path, bridge.current, xyz)
+        state['live_shm_writer'] = write_live_planner_shm(
+            mailbox / 'live_planner_local.shm',
+            bridge.current,
+            xyz,
+            reproject_required=False,
+            writer=state.get('live_shm_writer'),
+        )
+        state['prev_T_world_odom'] = np.array(backend_state['applied_correction'], dtype=float, copy=True)
         return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path))
 
     def poll_yaw():
@@ -1000,21 +1091,59 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     state['operator_export'] = export_id
                     state['snapshot_future'] = snapshot_pool.submit(export)
         if request != state['request'] or key != state['map_key']:
-            resume_revision = state['revision'] if request == state['request'] else 0
-            state['map_key'] = key
-            if state['child']:
-                state['child'].close()
-            plan_coordinator.on_request_changed(None)
-            state.update(request=request, child=None, revision=resume_revision, reference_stamp=None,
-                         route_sent=False, future=None, route=None, last_attempt=0.0, handoff=None,
-                         last_snapshot=0.0, terminal_failed=False,
-                         yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
-                         yaw_started_wall=None, yaw_last_cloud_sent=None,
-                         yaw_initial_cloud_ns=None, yaw_has_clear=False)
-            splines.clear()
-            metadata.clear()
-            if request is not None:
-                output('hold' if resume_revision else 'pending', 'waiting_for_current_measured_map')
+            vio_msg = state['vio']
+            pose_xyz = (
+                (vio_msg.pose.pose.position.x, vio_msg.pose.pose.position.y, vio_msg.pose.pose.position.z)
+                if vio_msg is not None else None
+            )
+            odom_stamp_ns = message_stamp_ns(vio_msg) if vio_msg is not None else None
+            curr_T = backend_state['applied_correction'] if is_backend_pose else np.eye(4, dtype=float)
+            hot_ok = (
+                request == state['request']
+                and key != state['map_key']
+                and try_hot_update_worker_slice(
+                    state,
+                    request=request,
+                    new_key=key,
+                    snapshot=snapshot,
+                    pose_xyz=pose_xyz,
+                    odom_stamp_ns=odom_stamp_ns,
+                    curr_T_world_odom=curr_T,
+                    mailbox=mailbox,
+                    body_support_offset_m=args.body_support_offset,
+                    speed_mps=args.speed,
+                    pose_health=bridge.pose_health,
+                    check_trajectory_fn=check_trajectory,
+                    write_live_shm_fn=write_live_planner_shm,
+                    write_voxel_fn=write_voxel_block,
+                )
+            )
+            if not hot_ok:
+                if snapshot is not None and pose_xyz is not None and state.get('child') is not None:
+                    state['live_shm_writer'] = write_live_planner_shm(
+                        mailbox / 'live_planner_local.shm',
+                        snapshot,
+                        pose_xyz,
+                        reproject_required=True,
+                        writer=state.get('live_shm_writer'),
+                    )
+                resume_revision = state['revision'] if request == state['request'] else 0
+                state['map_key'] = key
+                state['prev_T_world_odom'] = np.array(curr_T, dtype=float, copy=True)
+                if state['child']:
+                    state['child'].close()
+                plan_coordinator.on_request_changed(None)
+                state.update(request=request, child=None, revision=resume_revision, reference_stamp=None,
+                             route_sent=False, future=None, route=None, last_attempt=0.0, handoff=None,
+                             last_snapshot=0.0, terminal_failed=False,
+                             last_samples=None, last_times=None,
+                             yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
+                             yaw_started_wall=None, yaw_last_cloud_sent=None,
+                             yaw_initial_cloud_ns=None, yaw_has_clear=False)
+                splines.clear()
+                metadata.clear()
+                if request is not None:
+                    output('hold' if resume_revision else 'pending', 'waiting_for_current_measured_map')
         if key is False or request is None or state['terminal_failed']:
             plan_coordinator.poll(None)
             return

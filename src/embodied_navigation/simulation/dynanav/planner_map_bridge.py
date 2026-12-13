@@ -11,7 +11,7 @@ import struct
 from typing import Optional, Union
 
 import numpy as np
-from scipy.ndimage import maximum_filter
+from scipy.ndimage import distance_transform_edt, maximum_filter
 
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.planning.map_view import PlannerMapView, SnapshotKey, UnifiedMapView, snapshot_from_dict
@@ -174,8 +174,8 @@ class PlannerMapBridge:
         return self.current
 
 
-def write_voxel_block(path, snapshot, center_xyz):
-    """冻结 10×10×5 米原生查询窗；未知格外扩至完整机体查询范围。"""
+def _compute_voxel_arrays(snapshot, center_xyz):
+    """计算局部 10×10×5 米原始三态体素与三维机身膨胀占据体素。"""
     step = snapshot.voxels.voxel_m
     origin = np.asarray(snapshot.grid_origin_W)
     extent = np.asarray((5., 5., 2.5))
@@ -193,48 +193,114 @@ def write_voxel_block(path, snapshot, center_xyz):
     footprint = np.hypot(np.maximum(abs(dx) - 1, 0), np.maximum(abs(dy) - 1, 0)) <= radius / step
     up, down = int(math.ceil(.15 / step)), int(math.ceil(.10 / step))
     volume = np.broadcast_to(footprint[:, :, None], (*footprint.shape, up + down + 1))
-    if snapshot.columns:
-        ranks = np.where(raw < 0, 1, np.where(raw > 0, 2, 0)).astype(np.uint8)
-        worst = maximum_filter(ranks, footprint=volume, origin=(0, 0, down - (up + down + 1) // 2),
-                               mode="constant", cval=1)
-        inflated = np.asarray([0, -1, 1], dtype=np.int8)[worst]
-    else:
-        # 无已验证表面列时（稀疏激光体素切片）：仅对已观测到地面支撑或机身净空射线的 XY 列
-        # 填充机身带内 UNKNOWN 射束间隙为 FREE，并只对 OCCUPIED 进行膨胀，避免空旷走廊被 UNKNOWN 吞没。
-        z0 = float(origin[2] + low[2] * step)
-        floor_lo = max(0, int(math.floor((float(center[2]) - 0.55 - z0) / step)))
-        floor_hi = min(shape[2], int(math.ceil((float(center[2]) - 0.15 - z0) / step)))
-        body_lo = max(0, int(math.floor((float(center[2]) - 0.15 - z0) / step)))
-        body_hi = min(shape[2], int(math.ceil((float(center[2]) + 0.45 - z0) / step)))
-        has_floor = (
-            (raw[:, :, floor_lo:floor_hi] == 1).any(axis=2)
-            if floor_lo < floor_hi
-            else np.zeros(shape[:2], dtype=bool)
-        )
-        has_body_free = (
-            (raw[:, :, body_lo:body_hi] == 0).any(axis=2)
-            if body_lo < body_hi
-            else np.zeros(shape[:2], dtype=bool)
-        )
-        observed_xy = has_floor | has_body_free
-        effective = raw.copy()
-        if body_lo < body_hi:
-            body_slice = effective[:, :, body_lo:body_hi]
-            body_slice[observed_xy[:, :, None] & (body_slice == -1)] = 0
-        occ_inf = maximum_filter(
-            (effective > 0).astype(np.uint8),
-            footprint=volume,
-            origin=(0, 0, down - (up + down + 1) // 2),
-            mode="constant",
-            cval=0,
-        )
-        inflated = np.where(occ_inf > 0, 1, np.where(effective == 0, 0, -1)).astype(np.int8)
+    # 无论当前切片是否已有零星推广表面列，均按三维列识别地面/台阶踏面，
+    # 在踏面上方机身净空带内填充射束间隙 UNKNOWN 为 FREE，遇真实障碍立即截断；
+    # 平地、斜坡、上下楼梯及多层楼板统一适用，未观测域仍保留 UNKNOWN，避免局部列推广塌缩体素块。
+    sz = raw.shape[2]
+    is_occ = raw == 1
+    tread = np.zeros_like(is_occ, dtype=bool)
+    if sz >= 3:
+        tread[:, :, :-2] = is_occ[:, :, :-2] & (~is_occ[:, :, 1:-1]) & (~is_occ[:, :, 2:])
+        tread[:, :, -2] = is_occ[:, :, -2] & (~is_occ[:, :, -1])
+    elif sz == 2:
+        tread[:, :, 0] = is_occ[:, :, 0] & (~is_occ[:, :, 1])
+    body_cells = max(4, int(math.ceil(0.65 / step)))
+    clear_fill = np.zeros_like(is_occ, dtype=bool)
+    open_mask = tread.copy()
+    for dz in range(1, body_cells + 1):
+        if dz >= sz:
+            break
+        survived = open_mask[:, :, :-dz] & (~is_occ[:, :, dz:])
+        clear_fill[:, :, dz:] |= survived
+        open_mask[:, :, :-dz] = survived
+    effective = raw.copy()
+    effective[clear_fill & (effective == -1)] = 0
+    occ_inf = maximum_filter(
+        (effective > 0).astype(np.uint8),
+        footprint=volume,
+        origin=(0, 0, down - (up + down + 1) // 2),
+        mode="constant",
+        cval=0,
+    )
+    inflated = np.where(occ_inf > 0, 1, np.where(effective == 0, 0, -1)).astype(np.int8)
+    return raw, inflated, origin, low, float(step), shape
+
+
+def write_voxel_block(path, snapshot, center_xyz):
+    """冻结 10×10×5 米原生查询窗；未知格外扩至完整机体查询范围。"""
+    raw, inflated, origin, low, step, shape = _compute_voxel_arrays(snapshot, center_xyz)
     header = struct.pack('<4s64s4d3I', b'PLVX', map_token(asdict(snapshot.key)).encode(),
                          *(origin + low * step), step, *shape)
     with Path(path).open('wb') as stream:
         stream.write(header)
         stream.write(raw.tobytes(order='C'))
         stream.write(inflated.tobytes(order='C'))
+
+
+def _serialize_dynamic_tracks(snapshot):
+    """将快照中的动态轨迹转为共享内存字典列表。"""
+    tracks = []
+    for idx, track in enumerate(getattr(snapshot, "dynamic_tracks", ()) or ()):
+        if hasattr(track, "local_box"):
+            bmin, bmax = track.local_box
+            pos_xyz = ((bmin[0] + bmax[0]) * 0.5, (bmin[1] + bmax[1]) * 0.5, (bmin[2] + bmax[2]) * 0.5)
+            half_axes = (
+                max(0.05, (bmax[0] - bmin[0]) * 0.5),
+                max(0.05, (bmax[1] - bmin[1]) * 0.5),
+                max(0.05, (bmax[2] - bmin[2]) * 0.5),
+            )
+            forecast_xyz = tuple(item[1] for item in (getattr(track, "forecast", ()) or ()) if len(item) >= 2)
+            tracks.append({
+                "instance_id": getattr(track, "instance_id", str(idx)),
+                "valid_until_ns": getattr(track, "valid_until_ns", -1),
+                "pos_xyz": pos_xyz,
+                "vel_xyz": getattr(track, "velocity_W", (0.0, 0.0, 0.0)),
+                "half_axes": half_axes,
+                "forecast_xyz": forecast_xyz,
+            })
+        elif isinstance(track, Mapping):
+            tracks.append(dict(track))
+    return tracks
+
+
+def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required: bool = False, writer=None):
+    """向双缓冲共享内存写入实时三态体素、逐层 2.5D ESDF 与动态轨迹，并返回可复用的写入器。"""
+    from embodied_navigation.localization_mapping.verified_map.live_shm import LivePlannerShm
+
+    raw, inflated, origin, low, step, shape = _compute_voxel_arrays(snapshot, center_xyz)
+    esdf = np.empty(shape, dtype=np.float32)
+    clear_default = np.float32(max(shape[0], shape[1]) * step)
+    for z in range(shape[2]):
+        layer = inflated[:, :, z]
+        if np.any(layer == 1):
+            esdf[:, :, z] = distance_transform_edt(layer != 1).astype(np.float32) * np.float32(step)
+        else:
+            esdf[:, :, z] = clear_default
+    n_cells = int(raw.size)
+    if writer is None or int(writer.max_cells) < n_cells:
+        if writer is not None and getattr(writer, "_mmap", None) is not None:
+            writer._mmap.close()
+            os_close_fd = getattr(writer, "_fd", None)
+            if os_close_fd is not None:
+                import os
+                os.close(os_close_fd)
+            writer._mmap = None
+            writer._fd = None
+        writer = LivePlannerShm(shm_path, max_cells=max(600_000, n_cells + 65_536))
+    key = getattr(snapshot, "key", None)
+    origin_world = origin + low * step
+    writer.write_slot(
+        pose_revision=int(getattr(key, "pose_revision", 0)),
+        as_of_ns=int(getattr(key, "as_of_ns", 0)),
+        origin_xyz=(float(origin_world[0]), float(origin_world[1]), float(origin_world[2])),
+        voxel_m=float(step),
+        raw=raw,
+        inflated=inflated,
+        esdf=esdf,
+        tracks=_serialize_dynamic_tracks(snapshot),
+        reproject_required=bool(reproject_required),
+    )
+    return writer
 
 
 def _static_segment(snapshot, p, q, covariances, extra_radius):
@@ -307,8 +373,14 @@ def check_trajectory(snapshot, body_points, times_s, departure_ns, body_offset, 
                                   covariance_W=covariance)
             if swept.status != 'reachable':
                 return swept.reason
-        if snapshot.columns:
-            return _static_segment(snapshot, p, q, covariances, extra_radius)
+        if (
+            snapshot.columns
+            and snapshot.cell_xy(*p[:2]) in snapshot.columns
+            and snapshot.cell_xy(*q[:2]) in snapshot.columns
+        ):
+            reason = _static_segment(snapshot, p, q, covariances, extra_radius)
+            if reason != "unobserved_support" or not getattr(snapshot.voxels, "labels", None):
+                return reason
         return _voxel_segment(snapshot.voxels, p, q, pitch=snapshot.voxels.voxel_m)
 
     for p, q, t0, t1 in zip(points, points[1:], times, times[1:]):

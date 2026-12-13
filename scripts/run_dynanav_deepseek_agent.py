@@ -24,6 +24,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--model", default="deepseek-flash", help="模型名称")
     parser.add_argument("--thinking", default="disabled", help="推理模式: disabled/enabled")
     parser.add_argument("--max-turns", type=int, default=24, help="最大多轮工具交互步数")
+    parser.add_argument("--preempt-lead-m", type=float, default=2.8, help="靠近子目标前触发不停顿滚动抢占的距离阈值（米）")
     parser.add_argument("--pose-source", default="backend_corrected", help="观测位姿来源")
     parser.add_argument(
         "--body-support-offset",
@@ -45,6 +46,7 @@ def main(argv=None) -> int:
         model=args.model,
         thinking_mode=args.thinking,
         max_turns=args.max_turns,
+        preempt_lead_m=args.preempt_lead_m,
         pose_source=args.pose_source,
         body_support_offset_m=args.body_support_offset,
         ready_timeout_s=args.ready_timeout_s,

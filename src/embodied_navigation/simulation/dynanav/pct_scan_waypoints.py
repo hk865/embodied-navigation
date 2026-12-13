@@ -16,9 +16,14 @@ from pathlib import Path
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.localization_mapping.verified_map.live_shm import (
+    FLAG_REPROJECT_REQUIRED,
+    LivePlannerShm,
+)
 from embodied_navigation.navigation.continuous_follower import ContinuousFollower
 from embodied_navigation.planning.scan_handoff import MapSliceCursor
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
+from embodied_navigation.simulation.dynanav.planner_map_bridge import PlannerMapBridge, check_trajectory
 
 
 def atomic_json(path, payload):
@@ -67,11 +72,64 @@ class ContinuousScanFollower(ContinuousFollower):
             goal_xyz_m=self.goal.tolist()))
 
 
+    def _try_hot_adopt_slice(self, *, bridge=None, body_support_offset_m=None, now_ns=None, speed_mps=None):
+        """同源单调增量更新时若未触发重投影且当前路径仍净空，则热采纳新切片密钥而非零速停机。"""
+        if self.points is None or not isinstance(self.snapshot_key, dict):
+            return False
+        new_key, _payload = self.cursor.read()
+        if not isinstance(new_key, dict):
+            return False
+        if any(new_key.get(k) != self.snapshot_key.get(k) for k in ("map_id", "session_id", "config_digest", "epoch")):
+            return False
+        if any(new_key.get(k, -1) < self.snapshot_key.get(k, 0) for k in ("pose_revision", "end_offset", "as_of_ns")):
+            return False
+        shm_path = self.mailbox / "live_planner_local.shm"
+        if shm_path.is_file():
+            reader = getattr(self, "_live_shm_reader", None)
+            if reader is None:
+                reader = LivePlannerShm(shm_path, readonly=True)
+                self._live_shm_reader = reader
+            shm_state = reader.read_latest()
+            if shm_state is not None and (int(shm_state.get("flags", 0)) & FLAG_REPROJECT_REQUIRED):
+                return False
+        active_bridge = bridge if bridge is not None else getattr(self, "_hot_bridge", None)
+        if active_bridge is None:
+            active_bridge = PlannerMapBridge(self.mailbox)
+            self._hot_bridge = active_bridge
+        try:
+            snapshot = active_bridge.refresh()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        if snapshot is None:
+            return False
+        support_off = self.body_support_offset_m if body_support_offset_m is None else body_support_offset_m
+        if support_off is None:
+            support_off = float(getattr(snapshot.profile, "body_support_offset_m", 0.32))
+        check_speed = float(self.speed if speed_mps is None else speed_mps)
+        stamp_ns = int(snapshot.key.as_of_ns if now_ns is None else now_ns)
+        times = np.zeros(len(self.points), dtype=float)
+        if len(self.points) > 1 and check_speed > 1e-6:
+            dists = np.linalg.norm(np.diff(self.points[:, :2], axis=0), axis=1)
+            times[1:] = np.cumsum(dists) / check_speed
+        if check_trajectory(
+            snapshot,
+            self.points,
+            times,
+            stamp_ns,
+            float(support_off),
+            check_speed,
+            pose_health=active_bridge.pose_health,
+        ):
+            return False
+        self.snapshot_key = new_key
+        return True
+
     def _read_path(self):
         if self.points is not None and not self.cursor.matches(self.snapshot_key):
-            self.points = self.arc = self.reference = None
-            self.phase = "planning"
-            self.invalidate_measurement()
+            if not self._try_hot_adopt_slice():
+                self.points = self.arc = self.reference = None
+                self.phase = "planning"
+                self.invalidate_measurement()
         try:
             raw = (self.mailbox / "planner_path.json").read_bytes()
             if raw == self._raw:
@@ -208,8 +266,9 @@ class PctScanWaypointTracker(NativeWaypointTracker):
                 command = [0., 0., 0.]
         if self.tracker is not None:
             if not self.tracker.cursor.matches(self.tracker.snapshot_key):
-                command = [0., 0., 0.]
-                reason = "map_slice_revoked"
+                if not self.tracker._try_hot_adopt_slice(bridge=self.map_bridge):
+                    command = [0., 0., 0.]
+                    reason = "map_slice_revoked"
             evidence = dict(evidence, planner_reference=self.tracker.reference,
                 local_path_progress_m=self.tracker.progress)
             if reason == "native_route":

@@ -6,15 +6,8 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--verified-map-bridge] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
-
-Defaults:
-  --shutdown-grace-s SECONDS
-                   覆盖停靠、辅助进程退出和后端保存的宽限秒数，默认分别是 20、10、90。
-  --backend-config configs/localization_mapping/slam_combined_lidar_gravity_ba.json
-                   (indoor gravity calibration + online sliding-window/global planar BA;
-                    for outdoor slopes use configs/localization_mapping/slam_combined_lidar_ba_outdoor.json;
-                    relative paths resolve against the caller's PWD, so pass an absolute path outside repo root)
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--verified-map-bridge] [--frontend fast_livo2|live_frontend] [--frontend-prefix DIR] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
+Defaults: --shutdown-grace-s 20,10,90; --backend-config slam_combined_lidar_gravity_ba.json (outdoor slopes: slam_combined_lidar_ba_outdoor.json; relative paths resolve vs caller PWD)
 EOF
         exit 0
     fi
@@ -37,6 +30,7 @@ UNTIL_STOPPED=false; TRUTH_POSE=false; BACKEND_POSE=false; WITH_SLAM_OBSERVER=fa
 ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
 EXPERIMENT_CONFIG=""
+FRONTEND="fast_livo2"; FRONTEND_PREFIX=""
 LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
 BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
 EXTRA_CAPTURE_ARGS=()
@@ -53,24 +47,22 @@ while (($#)); do
         --backend-pose) BACKEND_POSE=true; shift ;;
         --with-slam-observer) WITH_SLAM_OBSERVER=true; shift ;;
         --verified-map-bridge) VERIFIED_MAP_BRIDGE=true; shift ;;
+        --frontend)
+            (($# >= 2)) || { echo "Missing value for --frontend"; exit 2; }
+            [[ "$2" == fast_livo2 || "$2" == live_frontend ]] || { echo "Unsupported --frontend: $2"; exit 2; }
+            FRONTEND=$2; shift 2 ;;
+        --frontend-prefix)
+            (($# >= 2)) || { echo "Missing value for --frontend-prefix"; exit 2; }
+            FRONTEND_PREFIX=$2; shift 2 ;;
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
             SCAN_PREFIX=$2; shift 2 ;;
         --isaac-root)
             (($# >= 2)) || { echo "Missing value for --isaac-root"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                ISAAC_ROOT=$2
-            else
-                ISAAC_ROOT="$CALLER_PWD/$2"
-            fi
-            shift 2 ;;
+            [[ "$2" = /* ]] && ISAAC_ROOT=$2 || ISAAC_ROOT="$CALLER_PWD/$2"; shift 2 ;;
         --experiment-config)
             (($# >= 2)) || { echo "Missing value for --experiment-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                EXPERIMENT_CONFIG=$2
-            else
-                EXPERIMENT_CONFIG="$CALLER_PWD/$2"
-            fi
+            [[ "$2" = /* ]] && EXPERIMENT_CONFIG=$2 || EXPERIMENT_CONFIG="$CALLER_PWD/$2"
             [[ -f "$EXPERIMENT_CONFIG" ]] || { echo "Experiment config not found: $EXPERIMENT_CONFIG"; exit 2; }
             EXTRA_CAPTURE_ARGS+=(--experiment "$EXPERIMENT_CONFIG"); shift 2 ;;
         --livo-config)
@@ -503,11 +495,15 @@ else
     )
 fi
 if $RUN_SLAM; then
-    # The same override file also enables the bounded native keyframe export that
-    # the SLAM backend node consumes (and deletes) below.
+    LVFT_SHM="/dev/shm/dynanav_$(basename "$RUN")_lvft.shm"
     printf '/**:\n  ros__parameters:\n    common:\n      same_pair_vio_handoff: true\n      complete_scan_watermark: true\n    backend.snapshot_directory: "%s"\n' \
         "$RUN/observer/native_keyframes" > "$RUN/handoff_parameters.yaml"
-    bash scripts/run_dynanav_lio.sh --binary-prefix "$BUILD" --mode livo \
+    if [[ "$FRONTEND" == live_frontend ]]; then
+        printf '    live_map.frontend_features_shm: "%s"\n    control.soft_zupt_enabled: true\n' "$LVFT_SHM" >> "$RUN/handoff_parameters.yaml"
+    fi
+    LIO_EXTRA_ARGS=(--frontend "$FRONTEND")
+    [[ -n "$FRONTEND_PREFIX" ]] && LIO_EXTRA_ARGS+=(--frontend-prefix "$FRONTEND_PREFIX")
+    bash scripts/run_dynanav_lio.sh --binary-prefix "$BUILD" --mode livo "${LIO_EXTRA_ARGS[@]}" \
         --config-dir "$RUN/configuration" \
         --capture-result "$CAL" --observer-namespace /dynanav/rtx_livo \
         --output-dir "$RUN/observer" --lidar-topic /dynanav/lidar_rtx \
@@ -527,7 +523,8 @@ if $RUN_SLAM; then
         --status-file "$RUN/backend_status.json")
     if $VERIFIED_MAP_BRIDGE; then
         BACKEND_ARGS+=(--verified-map-dir "$RUN/verified_map" --map-id "$(basename "$RUN")"
-            --session-id "session_0" --planner-mailbox "$RUN/capture/interactive")
+            --session-id "session_0" --planner-mailbox "$RUN/capture/interactive"
+            --frontend-features-shm "$LVFT_SHM")
     fi
     if [[ -n "${PRIOR_MAP:-}" ]]; then BACKEND_ARGS+=(--prior-map "$PRIOR_MAP"); fi
     # 独立进程组启动轻量监督子进程持有 PGID 并拉起后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端，

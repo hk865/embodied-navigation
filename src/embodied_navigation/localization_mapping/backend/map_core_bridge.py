@@ -356,6 +356,63 @@ class MapCoreBridge:
                     coverage_complete=sufficient_snapshot_coverage(snapshot))
         atomic_write_text(directory / "verified_surfaces.json", json.dumps(data, allow_nan=False))
 
+    def export_frontend_shm(
+        self,
+        shm_path,
+        T_world_odom,
+        *,
+        center_xyz=(0.0, 0.0, 0.0),
+        radius_m=25.0,
+        health_flags=0,
+        range_sigma_m=0.03,
+        writer=None,
+    ):
+        """将当前已验证表面与动态剔除盒零拷贝写入前端共享内存（LVFT），并返回可复用的写入器。"""
+        from ..verified_map.live_shm import LiveFrontendFeaturesShm
+
+        snapshot = self.reference()
+        surfaces = []
+        for surface in snapshot.surfaces:
+            if surface.state != "verified":
+                continue
+            cov = surface.plane_cov
+            if cov is None:
+                cov = historical_plane_covariance(surface, snapshot, range_sigma_m)
+            plane_cov = [float(x) for x in np.asarray(cov, dtype=float).ravel()] if cov is not None else [0.0] * 9
+            surfaces.append({
+                "physical_group_id": surface.physical_group_id,
+                "anchor_id": surface.anchor_id,
+                "center_W": surface.center_W,
+                "normal_W": surface.normal_W,
+                "support_bounds_W": surface.support_bounds_W,
+                "offset_W": float(surface.offset_W),
+                "static_prior": float(surface.static_prior),
+                "plane_cov": plane_cov,
+                "capture_watermark": len({part.evidence.capture_id for part in surface.contributions}),
+            })
+        dynamic_boxes = []
+        for track in getattr(snapshot, "dynamic_tracks", ()) or ():
+            dynamic_boxes.append({
+                "bounds_min": track.local_box[0],
+                "bounds_max": track.local_box[1],
+                "vel_xyz": track.velocity_W,
+                "valid_until_ns": (-1 if track.valid_until_ns is None else int(track.valid_until_ns)),
+            })
+        if writer is None:
+            writer = LiveFrontendFeaturesShm(shm_path)
+        writer.write_slot(
+            pose_revision=snapshot.key.pose_revision,
+            as_of_ns=snapshot.key.as_of_ns,
+            T_world_odom=T_world_odom,
+            center_xyz=center_xyz,
+            radius_m=radius_m,
+            health_flags=health_flags,
+            surfaces=surfaces,
+            anchors=(),
+            dynamic_boxes=dynamic_boxes,
+        )
+        return writer
+
 def sufficient_snapshot_coverage(snapshot):
     """覆盖不足或核心截断时，不把尚未搜索的结构计作物理退化。"""
     incomplete = {"unlocated_anchor", "missing_split_members", "truncated"}

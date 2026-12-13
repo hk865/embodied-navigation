@@ -1,6 +1,6 @@
 # 全分支架构图谱与数据流排障索引（2026-12-12 更新）
 
-2026-12-12 盘点。固定基线 `main @ 20019d7`（已完成 4-Wave 正交重构与停前门禁退役的合入）。01–04 篇为 12-03 分支图谱；**新增第 05 篇 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) 系统梳理 `main @ 20019d7` 之上并行开发的四分支统一可信地图技术栈**（目前尚未合入 `main`）：
+2026-12-13 更新。固定基线 `main @ 20019d7`（已完成 4-Wave 正交重构与停前门禁退役的合入）。01–04 篇为 12-03 分支图谱；第 05 篇 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) 梳理 `main @ 20019d7` 之上并行开发的四分支统一可信地图技术栈；**新增第 06 篇 [06-unified-live-map-slam.md](06-unified-live-map-slam.md) 确立基于“唯一活地图 + 共享内存 ABI + 可插拔 C++17 前端 + Phase A–D 演进”的 Unified Live-Map SLAM 正式总蓝图**：
 
 - **四分支统一可信地图技术栈总览（基于 `main @ 20019d7`，2026-12-12 冻结并行施工，详述见 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md)）**：
   - **单向无环底座（`feat/verified-map-core @ 2893b73`）**：`VerifiedMapCore` 作为唯一权威写入者，以追加日志 `SpatioTemporalMemoryLog` / `map_events.py` 与 `SnapshotKey` 不可变切片固定地图事实；10 标量 `float64` 点矩实现同桶 $O(1)$ 合同变换与跨体素边界精确重分桶；截断对数几率 `[-3.5, +3.5]` 驱动 `candidate`/`verified`/`tentative`/`evicted` 四态门控、`planning_effect` 映射及 9-DoF / Khronos 对象存在段。
@@ -66,6 +66,7 @@ flowchart LR
 | [03-4d-and-active-slam-branches.md](03-4d-and-active-slam-branches.md) | `feat/4d-object-seg-tracking`、`feat/4d-memory-and-embodied-loop`、`feat/agent-preemptable-active-slam`、 `feat/semantic-keyframe-graph` | 4D 延迟消歧与自由射线清除、`SceneDelta` 三条件契约、`LoopClearanceGate`、1-slot SSE 哨兵与 `action_epoch` 抢占、PCT 进程取消、`KeyframeSceneGraph` 隔墙防合并与两阶段原子同步 |
 | [04-memory-perspective-overview.md](04-memory-perspective-overview.md) | Phase 5 Base、B1–B5、SKG、B7、B8（**第一视角贯穿全栈记忆**） | 四代记忆演进模块图、双出口数据流（被动查询 `query_world`/`retrieve`/`verify_stop_claim` vs 主动触发 `SceneDeltaStream`）、B1/B2 断点矩阵与跨分支记忆排障 |
 | [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) | `feat/verified-map-core`、`feat/degeneracy-adaptive-slam`、`feat/map-derived-planning`、`feat/layout-topology-agent-tools`（基于 `main @ 20019d7`） | **四分支统一可信地图技术栈**：单向无环依赖图、`SnapshotKey` / 10 标量点矩 / 四态生命周期、`PoseHealth` 6-DoF 白化与 Schur 消元、`PlannerMapView` 五态 `RouteResult`、`Layout25DView` 与 `D*`/`R*` 工具、精准 diff 统计与未联调边界 |
+| [06-unified-live-map-slam.md](06-unified-live-map-slam.md) | `exp/verified-map-integration`（Phase A–D 正式蓝图） | **Unified Live-Map SLAM 与连续低停顿导航架构**：唯一活地图与事件校正、`live_planner_local.shm` / `live_frontend_features.shm` 共享内存 ABI、可插拔 C++17 前端（`FAST-LIVO2` 克隆演进）、$u_t$ 软 ZUPT 防飞点、动态预测、两级纹理细化体素与视觉-稀疏 LIO 平面先验 |
 
 > 各分支对应的**动态/记忆专项实验设计与三波次验证计划**见 [../plan/BRANCH_EXPERIMENTS.md](../plan/BRANCH_EXPERIMENTS.md)。
 

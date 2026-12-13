@@ -719,3 +719,365 @@ class UnifiedPlannerLiveWiringTests(unittest.TestCase):
             self.assertGreater(fake_client.seen_images, 0)
             self.assertTrue((run_root / "deepseek_agent_trace.jsonl").is_file())
             self.assertTrue((run_root / "deepseek_agent_summary.json").is_file())
+
+    def test_write_voxel_block_sparse_lidar_clears_elevated_stair_treads(self):
+        """验证稀疏激光体素三维踏面填充可同时解锁低层与抬升楼梯上方净空，并阻断竖墙。"""
+        import struct
+        from embodied_navigation.localization_mapping.verified_map.types import (
+            SnapshotKey,
+            VerifiedMapSnapshot,
+            VerifiedVoxelState,
+        )
+        from embodied_navigation.simulation.dynanav.planner_map_bridge import write_voxel_block
+
+        with tempfile.TemporaryDirectory() as td:
+            box = Path(td) / "mailbox"
+            box.mkdir()
+            pitch = 0.15
+            origin = (-5.0, -5.0, -2.0)
+            voxels = []
+            # 沿 +x 构造符合实测办公楼斜率的台阶踏面（坡度 0.42）：从 z=-0.34 抬升至 z=+1.16。
+            for ix in range(30, 62):
+                wx = origin[0] + (ix + 0.5) * pitch
+                step_z = -0.34 if wx < 0.8 else min(1.16, -0.34 + 0.42 * (wx - 0.8))
+                iz = int(np.floor((step_z - origin[2]) / pitch))
+                for iy in range(29, 38):
+                    voxels.append(
+                        VerifiedVoxelState((ix, iy, iz), None, "candidate", "occupied", 1.2, 1, 0, 1, 1, 0, 1, ())
+                    )
+            # 在 (1.5, 0.9, z) 竖墙列放入连续占据体素，确认竖墙不被误判为水平踏面。
+            w_ix = int(np.floor((1.5 - origin[0]) / pitch))
+            w_iy = int(np.floor((0.9 - origin[1]) / pitch))
+            for wz in np.arange(-0.2, 1.5, pitch):
+                w_iz = int(np.floor((wz - origin[2]) / pitch))
+                voxels.append(
+                    VerifiedVoxelState((w_ix, w_iy, w_iz), None, "candidate", "occupied", 2.0, 2, 0, 1, 1, 0, 1, ())
+                )
+            snapshot = VerifiedMapSnapshot(
+                key=SnapshotKey("stairs", "session_0", 0, 1, 1_000_000_000, 1, "cfg"),
+                frame_id="map",
+                clock_id="sim",
+                grid_origin_W=origin,
+                voxel_m=pitch,
+                anchors={},
+                surfaces=(),
+                objects=(),
+                voxels=tuple(voxels),
+                rays=(),
+                dynamic_tracks=(),
+                changed_bounds_W=(),
+                coverage={},
+            )
+            snap_view = PlannerMapBridge(box).publish(snapshot)
+            out_bin = Path(td) / "stairs_voxels.bin"
+            write_voxel_block(out_bin, snap_view, (0.0, 0.0, 0.0))
+
+            data = out_bin.read_bytes()
+            hdr_sz = struct.calcsize("<4s64s4d3I")
+            _, _, ox, oy, oz, step, sx, sy, sz = struct.unpack_from("<4s64s4d3I", data, 0)
+            n = sx * sy * sz
+            inflated = np.frombuffer(data, dtype=np.int8, count=n, offset=hdr_sz + n).reshape(sx, sy, sz)
+
+            def _ijk(pt):
+                return tuple(int(np.floor((pt[d] - [ox, oy, oz][d]) / step)) for d in range(3))
+
+            # 低层踏面 (+0.35m)、高层抬升踏面 (+0.38m) 上方均通畅，竖墙仍占据，未观测外围为 -1。
+            self.assertEqual(int(inflated[_ijk((0.2, 0.0, -0.34 + 0.35))]), 0)
+            self.assertEqual(int(inflated[_ijk((2.6, 0.0, 0.416 + 0.38))]), 0)
+            self.assertEqual(int(inflated[_ijk((3.9, 0.0, 0.962 + 0.38))]), 0)
+            self.assertEqual(int(inflated[_ijk((1.5, 0.9, 0.60))]), 1)
+            self.assertEqual(int(inflated[_ijk((-3.5, 3.5, 0.0))]), -1)
+
+    def test_dynanav_adapter_preempt_lead_returns_early_without_cancelling_cruise(self):
+        """验证 DynaNavAdapter 在 cruise 且距目标 <= preempt_lead_m 时无停顿返回 preempt_ready。"""
+        from embodied_navigation.agent.adapters import DynaNavAdapter
+        from embodied_navigation.common.runtime_io import atomic_write_json
+
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td) / "capture"
+            box = cap_dir / "interactive"
+            box.mkdir(parents=True)
+
+            def _set_obs(*, pos, status="tracking", phase="cruise"):
+                atomic_write_json(
+                    box / "observation.json",
+                    {
+                        "run_id": "capture",
+                        "frame_id": "map",
+                        "child_frame_id": "go2_imu",
+                        "pose_source": "backend_corrected",
+                        "status": status,
+                        "phase": phase,
+                        "aligned_position_xyz_m": pos,
+                        "aligned_yaw_rad": 0.0,
+                        "pose": {"source": "backend_corrected", "position_xyz_m": pos, "yaw_rad": 0.0},
+                        "action_epoch": 1,
+                    },
+                )
+
+            _set_obs(pos=[0.0, 0.0, 0.0])
+            adapter = DynaNavAdapter(
+                cap_dir, pose_source="backend_corrected", preempt_lead_m=2.8, step_timeout_s=0.35, poll_interval_s=0.005
+            )
+            try:
+                payload = adapter.submit_goto([5.0, 0.0, 0.0])
+                # 先行至距目标 2.4 m（已推进 2.6 m >= 0.8 m）的巡航状态，应立刻放行切下一段且不发 cancel。
+                _set_obs(pos=[2.6, 0.0, 0.0], status="tracking", phase="cruise")
+                res = adapter.wait_for_action_with_arbiter(payload)
+                self.assertEqual(res["status"], "approaching_goal_preempt_ready")
+                self.assertTrue(res["preempt_ready"])
+                self.assertFalse((box / "waypoint-inbox" / "000002.json").exists())
+
+                # 若处于 hold 状态或 preempt_lead_m=0.0，则不得提前抢占返回。
+                _set_obs(pos=[2.6, 0.0, 0.0], status="hold", phase="cruise")
+                adapter_no_lead = DynaNavAdapter(
+                    cap_dir, pose_source="backend_corrected", preempt_lead_m=0.0, step_timeout_s=0.08, poll_interval_s=0.005
+                )
+                try:
+                    p2 = adapter_no_lead.submit_goto([5.0, 0.0, 0.0])
+                    res2 = adapter_no_lead.wait_for_action_with_arbiter(p2)
+                    self.assertNotEqual(res2.get("status"), "approaching_goal_preempt_ready")
+                finally:
+                    adapter_no_lead.close()
+
+                # 短程登楼目标（init_xy <= 2.8）在零前进位移（moved_xy == 0.0）时绝不能自抢占返回。
+                _set_obs(pos=[0.0, 0.0, 0.0], status="tracking", phase="cruise")
+                adapter_short_stair = DynaNavAdapter(
+                    cap_dir, pose_source="backend_corrected", preempt_lead_m=2.0, step_timeout_s=0.08, poll_interval_s=0.005
+                )
+                try:
+                    p3 = adapter_short_stair.submit_goto([2.3, 0.0, 0.5])
+                    res3 = adapter_short_stair.wait_for_action_with_arbiter(p3)
+                    self.assertNotEqual(res3.get("status"), "approaching_goal_preempt_ready")
+                finally:
+                    adapter_short_stair.close()
+            finally:
+                adapter.close()
+
+    def test_unified_candidate_provider_ignores_disconnected_ceiling_and_finds_stairs(self):
+        """验证三维连通候选提取可过滤断连高层天花板伪支撑，稳定输出楼梯 terrain=stairs_up 可达候选。"""
+        from embodied_navigation.agent.adapters.dynanav_live_agent import UnifiedMapCandidateProvider
+        from embodied_navigation.localization_mapping.verified_map.types import (
+            SnapshotKey,
+            VerifiedMapSnapshot,
+            VerifiedVoxelState,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            box = Path(td) / "capture" / "interactive"
+            box.mkdir(parents=True)
+            pitch = 0.15
+            origin = (-2.0, -2.0, -2.0)
+            voxels = []
+            # 沿 +x 构造连续支撑：x in [-0.5, 0.8] 为平地 z=-0.34；x in [0.8, 5.2] 爬升至 +1.16。
+            for ix in range(10, 50):
+                wx = origin[0] + (ix + 0.5) * pitch
+                z_sup = -0.34 if wx <= 0.8 else min(1.16, -0.34 + 0.35 * (wx - 0.8))
+                iz = int(np.floor((z_sup - origin[2]) / pitch))
+                for iy in range(6, 20):
+                    voxels.append(
+                        VerifiedVoxelState((ix, iy, iz), None, "candidate", "occupied", 1.2, 1, 0, 1, 1, 0, 1, ())
+                    )
+            # 在上方 z=+3.60 m 叠加一层稠密断连二楼楼板/吊顶体素，确认其不会挤占 shortlist 导致候选归零。
+            ceil_iz = int(np.floor((3.60 - origin[2]) / pitch))
+            for ix in range(10, 50):
+                for iy in range(6, 20):
+                    voxels.append(
+                        VerifiedVoxelState((ix, iy, ceil_iz), None, "candidate", "occupied", 1.5, 2, 0, 1, 1, 0, 1, ())
+                    )
+            snapshot = VerifiedMapSnapshot(
+                key=SnapshotKey("stairs", "session_0", 0, 1, 1_000_000_000, 1, "cfg"),
+                frame_id="map",
+                clock_id="sim",
+                grid_origin_W=origin,
+                voxel_m=pitch,
+                anchors={},
+                surfaces=(),
+                objects=(),
+                voxels=tuple(voxels),
+                rays=(),
+                dynamic_tracks=(),
+                changed_bounds_W=(),
+                coverage={},
+            )
+            PlannerMapBridge(box).publish(snapshot)
+            prov = UnifiedMapCandidateProvider(box, body_support_offset_m=0.34, min_step_m=2.2)
+            cands = prov({
+                "aligned_position_xyz_m": [0.0, 0.0, 0.0],
+                "aligned_yaw_rad": 0.0,
+            })
+            self.assertTrue(any(c.get("terrain") == "stairs_up" and c.get("dz_m", 0.0) > 0.30 for c in cands))
+            self.assertTrue(all(c["goal_xyz_m"][2] < 2.2 for c in cands))
+            self.assertTrue(all(c.get("map_source") == "verified_map_core" for c in cands))
+
+            # 近距楼梯口视野受限时（楼梯仅可见至 x=1.8 m < min_step_m=2.2），仍应暴露近距 stairs_up 候选。
+            near_voxels = [v for v in voxels if v.cell[0] <= int(np.floor((1.8 - origin[0]) / pitch)) and v.cell[2] != ceil_iz]
+            near_snap = VerifiedMapSnapshot(
+                key=SnapshotKey("stairs", "session_0", 0, 2, 1_100_000_000, 2, "cfg"),
+                frame_id="map",
+                clock_id="sim",
+                grid_origin_W=origin,
+                voxel_m=pitch,
+                anchors={},
+                surfaces=(),
+                objects=(),
+                voxels=tuple(near_voxels),
+                rays=(),
+                dynamic_tracks=(),
+                changed_bounds_W=(),
+                coverage={},
+            )
+            PlannerMapBridge(box).publish(near_snap)
+            near_cands = UnifiedMapCandidateProvider(box, body_support_offset_m=0.34, min_step_m=2.2)({
+                "aligned_position_xyz_m": [0.0, 0.0, 0.0],
+                "aligned_yaw_rad": 0.0,
+            })
+            self.assertTrue(any(c.get("terrain") == "stairs_up" and c.get("dist_m", 9.9) < 2.2 for c in near_cands))
+
+    def test_partial_columns_do_not_collapse_voxel_block_or_trajectory_check(self):
+        """验证存在少量局部已验证表面列时，write_voxel_block 与 check_trajectory 仍保持周围稀疏激光通行域。"""
+        import struct
+        from embodied_navigation.localization_mapping.verified_map.types import (
+            SnapshotKey,
+            VerifiedVoxelState,
+        )
+        from embodied_navigation.simulation.dynanav.planner_map_bridge import check_trajectory, write_voxel_block
+
+        with tempfile.TemporaryDirectory() as td:
+            box = Path(td) / "capture" / "interactive"
+            box.mkdir(parents=True)
+            pitch = 0.15
+            origin = (-1.0, -1.0, -1.0)
+            voxels = []
+            # 沿 +x 构造走廊/楼梯连续支撑体素，仅在 x in [0.0, 0.3] 存在一块局部已验证小面（约 4 个列）。
+            for ix in range(4, 34):
+                wx = origin[0] + (ix + 0.5) * pitch
+                z_sup = -0.34 if wx <= 1.2 else min(0.80, -0.34 + 0.42 * (wx - 1.2))
+                iz = int(np.floor((z_sup - origin[2]) / pitch))
+                for iy in range(4, 12):
+                    voxels.append(
+                        VerifiedVoxelState((ix, iy, iz), None, "candidate", "occupied", 1.2, 1, 0, 1, 1, 0, 1, ())
+                    )
+            # 在走廊外侧放置真实竖墙障碍体素（wx=2.0, wy=0.35）。
+            obs_ix = int(np.floor((2.0 - origin[0]) / pitch))
+            obs_iy = int(np.floor((0.35 - origin[1]) / pitch))
+            for wz in (0.10, 0.25, 0.40, 0.55):
+                obs_iz = int(np.floor((wz - origin[2]) / pitch))
+                voxels.append(
+                    VerifiedVoxelState((obs_ix, obs_iy, obs_iz), None, "candidate", "occupied", 1.5, 2, 0, 1, 1, 0, 1, ())
+                )
+            tiny_ring = ((0.0, 0.0, -0.34), (0.30, 0.0, -0.34), (0.30, 0.30, -0.34), (0.0, 0.30, -0.34))
+            partial_surface = dict(
+                surface_id="tiny_floor",
+                anchor_id="wall",
+                role="floor",
+                state="verified",
+                local_polygon=tiny_ring,
+                holes=(),
+                normal_W=(0.0, 0.0, 1.0),
+                offset_W=0.34,
+                support_bounds_W=(tiny_ring[0], tiny_ring[2]),
+            )
+            snapshot = dict(
+                key=SnapshotKey("partial", "session_0", 0, 1, 10_000_000_000, 1, "cfg"),
+                frame_id="map",
+                clock_id="sim",
+                grid_origin_W=origin,
+                voxel_m=pitch,
+                anchors={"wall": np.eye(4).tolist()},
+                surfaces=(partial_surface,),
+                objects=(),
+                voxels=tuple(voxels),
+                rays=(),
+                dynamic_tracks=(),
+                changed_bounds_W=(),
+                coverage={},
+            )
+            snap_view = PlannerMapBridge(box).publish(snapshot)
+            self.assertGreater(len(snap_view.columns), 0)
+            self.assertLessEqual(len(snap_view.columns), 6)
+
+            out_bin = Path(td) / "partial_voxels.bin"
+            write_voxel_block(out_bin, snap_view, (1.5, 0.0, 0.0))
+            data = out_bin.read_bytes()
+            hdr_sz = struct.calcsize("<4s64s4d3I")
+            _, _, ox, oy, oz, step, sx, sy, sz = struct.unpack_from("<4s64s4d3I", data, 0)
+            n = sx * sy * sz
+            inflated = np.frombuffer(data, dtype=np.int8, count=n, offset=hdr_sz + n).reshape(sx, sy, sz)
+
+            def _ijk(pt):
+                return tuple(int(np.floor((pt[d] - [ox, oy, oz][d]) / step)) for d in range(3))
+
+            # 局部表面列外围的走廊与楼梯踏面上方净空必须仍为 FREE（0），而不是塌缩成 UNKNOWN（-1）。
+            self.assertEqual(int(inflated[_ijk((0.9, 0.0, -0.34 + 0.35))]), 0)
+            self.assertEqual(int(inflated[_ijk((2.6, 0.0, 0.248 + 0.50))]), 0)
+            self.assertEqual(int(inflated[_ijk((2.0, 0.35, 0.35))]), 1)
+
+            # 列覆盖区外的畅通轨迹应放行，命中障碍体素轨迹应返回 static_obstacle。
+            stamp = snap_view.key.as_of_ns
+            self.assertIsNone(
+                check_trajectory(snap_view, [(0.8, 0.0, 0.0), (1.1, 0.0, 0.0)], [0.0, 0.5], stamp, 0.34, 0.4)
+            )
+            self.assertEqual(
+                check_trajectory(snap_view, [(1.6, 0.35, 0.0), (2.2, 0.35, 0.0)], [0.0, 0.5], stamp, 0.34, 0.4),
+                "static_obstacle",
+            )
+
+    def test_dynanav_adapter_detects_vio_runaway_and_zero_motion_stall(self):
+        """验证定位发散飞点检测为 degraded_vio，以及零前进停滞触发快速失败取消。"""
+        from embodied_navigation.agent.adapters import DynaNavAdapter
+        from embodied_navigation.common.runtime_io import atomic_write_json
+
+        with tempfile.TemporaryDirectory() as td:
+            cap_dir = Path(td) / "capture"
+            box = cap_dir / "interactive"
+            box.mkdir(parents=True)
+
+            def _set_obs(pos):
+                atomic_write_json(
+                    box / "observation.json",
+                    {
+                        "run_id": "capture",
+                        "frame_id": "map",
+                        "child_frame_id": "go2_imu",
+                        "pose_source": "backend_corrected",
+                        "status": "tracking",
+                        "phase": "planning",
+                        "aligned_position_xyz_m": pos,
+                        "aligned_yaw_rad": 0.0,
+                        "pose": {"source": "backend_corrected", "position_xyz_m": pos, "yaw_rad": 0.0},
+                        "action_epoch": 1,
+                    },
+                )
+
+            _set_obs([0.0, 0.0, 0.0])
+            clock = {"t": 100.0}
+            def _tick():
+                clock["t"] += 0.4
+                return clock["t"]
+
+            adapter = DynaNavAdapter(
+                cap_dir,
+                pose_source="backend_corrected",
+                stall_timeout_s=1.0,
+                step_timeout_s=10.0,
+                poll_interval_s=0.0,
+                clock_fn=_tick,
+                sleep_fn=lambda _: None,
+            )
+            try:
+                health_ok = adapter._current_localization_health(adapter.read_observation())
+                self.assertIsNone(health_ok)
+                _set_obs([-5000.0, -1000.0, -400.0])
+                health_bad = adapter._current_localization_health(adapter.read_observation())
+                self.assertIsNotNone(health_bad)
+                self.assertEqual(health_bad.status, "degraded_vio")
+
+                _set_obs([0.0, 0.0, 0.0])
+                adapter._last_valid_health_pose = None
+                payload = adapter.submit_goto([4.0, 0.0, 0.0])
+                res = adapter.wait_for_action_with_arbiter(payload)
+                self.assertEqual(res["status"], "stalled_no_progress")
+                self.assertTrue(res["recoverable"])
+            finally:
+                adapter.close()

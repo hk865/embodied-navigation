@@ -141,6 +141,8 @@ class DynaNavAdapter:
         body_support_offset_m: float | None = None,
         stop_policy: BeforeFinishHook | None = None,
         tool_plugins: Sequence[ToolPlugin] = (),
+        preempt_lead_m: float = 0.0,
+        stall_timeout_s: float | None = None,
         backend_status_path: str | Path | None = None,
         candidates_provider: Callable[[dict[str, Any] | None], Sequence[dict[str, Any]]] | None = None,
         dynamic_occupancy_provider: Callable[[dict[str, Any] | None], Sequence[DynamicOccupancy]]
@@ -188,6 +190,12 @@ class DynaNavAdapter:
         self.memory_store = memory_world.memory if memory_store is None and memory_world is not None else memory_store
         self.stop_policy = stop_policy if stop_policy is not None else self._finish_task_verdict
         self.tool_plugins = tuple(tool_plugins)
+        self.preempt_lead_m = max(0.0, float(preempt_lead_m))
+        self.stall_timeout_s = (
+            None if stall_timeout_s is None else max(1.0, float(stall_timeout_s))
+        )
+        self._dispatch_start_xyz_m: dict[int, tuple[float, float, float]] = {}
+        self._last_valid_health_pose: tuple[float, float, float] | None = None
         self.backend_status_path = (
             Path(backend_status_path) if backend_status_path is not None else None
         )
@@ -313,6 +321,23 @@ class DynaNavAdapter:
         return [dict(c) for c in cands if isinstance(c, dict)]
 
     def _current_localization_health(self, obs: dict[str, Any] | None) -> LocalizationHealth | None:
+        pos_cur, _ = self._extract_pose(obs)
+        if pos_cur is not None:
+            norm = math.sqrt(pos_cur[0] ** 2 + pos_cur[1] ** 2 + pos_cur[2] ** 2)
+            jump = (
+                math.dist(pos_cur, self._last_valid_health_pose)
+                if self._last_valid_health_pose is not None
+                else 0.0
+            )
+            # 拦截物理上不可能出现的 VIO 发散飞点或单轮瞬移跳变，避免健康指标误报 healthy。
+            if not math.isfinite(norm) or norm > 200.0 or jump > 10.0:
+                return LocalizationHealth(
+                    status="degraded_vio",
+                    degradation_type="vio",
+                    recommended_action="stop",
+                    evidence_reason="vio_pose_runaway" if norm > 200.0 else "vio_pose_jump",
+                )
+            self._last_valid_health_pose = (float(pos_cur[0]), float(pos_cur[1]), float(pos_cur[2]))
         if self.localization_health_provider is not None:
             raw = self.localization_health_provider(obs)
             if isinstance(raw, LocalizationHealth):
@@ -356,7 +381,7 @@ class DynaNavAdapter:
             extra["preempt"] = True
         if reverse:
             extra["reverse"] = True
-        return waypoint_mailbox.submit(
+        payload = waypoint_mailbox.submit(
             self.mailbox,
             action="goto",
             goal=list(goal_xyz),
@@ -365,6 +390,15 @@ class DynaNavAdapter:
             run_id=self.run_id,
             extra=extra,
         )
+        # 在派发瞬间缓存起点位姿，确保后续抢占前进判据不受派发后位姿刷新漂移。
+        dispatch_pos, _ = self._extract_pose(cur_obs)
+        if dispatch_pos is not None:
+            self._dispatch_start_xyz_m[int(payload["seq"])] = (
+                float(dispatch_pos[0]),
+                float(dispatch_pos[1]),
+                float(dispatch_pos[2]),
+            )
+        return payload
 
     def submit_yaw(
         self,
@@ -767,6 +801,11 @@ class DynaNavAdapter:
         deadline = self._poll_clock() + (
             self.step_timeout_s if timeout_s is None else float(timeout_s)
         )
+        start_pos = self._dispatch_start_xyz_m.pop(active_seq, None)
+        if start_pos is None:
+            start_pos, _ = self._extract_pose(self.read_observation())
+        last_progress_clock = self._poll_clock()
+        last_progress_pos = start_pos
         arbiter_events: list[dict[str, Any]] = []
 
         def _superseded_result(obs_snap: dict[str, Any] | None, reason: str) -> dict[str, Any]:
@@ -936,6 +975,76 @@ class DynaNavAdapter:
                 if reason or ev.action in ("preempt", "yaw"):
                     ev = replace(ev, action="cancel", reason=reason or ev.reason)
             if ev.action == "continue":
+                pos_cur, yaw_cur = self._extract_pose(obs)
+                if pos_cur is not None:
+                    if last_progress_pos is None or math.dist(pos_cur, last_progress_pos) >= 0.15:
+                        last_progress_pos = (float(pos_cur[0]), float(pos_cur[1]), float(pos_cur[2]))
+                        last_progress_clock = self._poll_clock()
+                if (
+                    self.preempt_lead_m > 0.0
+                    and active_kind == "goto"
+                    and active_goal is not None
+                    and relocalize_yaw_seq is None
+                    and isinstance(obs, dict)
+                    and obs.get("phase") == "cruise"
+                    and obs.get("status") not in ("hold", "failed", "terminal")
+                    and (health is None or health.status not in ("degraded_vio", "degraded_lidar", "needs_active_loop"))
+                    and not any(d.blocking_corridor for d in dyn_occ)
+                ):
+                    if pos_cur is not None:
+                        rem_xy = math.hypot(pos_cur[0] - active_goal[0], pos_cur[1] - active_goal[1])
+                        rem_z = abs(pos_cur[2] - active_goal[2])
+                        moved_xy = (
+                            math.hypot(pos_cur[0] - start_pos[0], pos_cur[1] - start_pos[1])
+                            if start_pos is not None
+                            else rem_xy
+                        )
+                        init_xy = (
+                            math.hypot(active_goal[0] - start_pos[0], active_goal[1] - start_pos[1])
+                            if start_pos is not None
+                            else rem_xy + 1.0
+                        )
+                        min_progress_xy = min(1.0, max(0.55, 0.45 * init_xy))
+                        lead_cap_xy = min(self.preempt_lead_m, 0.65 * init_xy)
+                        if (
+                            moved_xy >= min_progress_xy
+                            and rem_xy <= lead_cap_xy
+                            and rem_z <= 0.45
+                        ):
+                            self._motion_progress += 1
+                            return {
+                                "status": "approaching_goal_preempt_ready",
+                                "event": "approaching_goal_preempt_ready",
+                                "success": True,
+                                "recoverable": True,
+                                "preempt_ready": True,
+                                "remaining_xy_m": round(rem_xy, 2),
+                                "remaining_z_m": round(rem_z, 2),
+                                "action_epoch": self._action_epoch,
+                                "robot_xyz": pos_cur,
+                                "yaw_rad": yaw_cur,
+                                "arbiter_events": arbiter_events,
+                            }
+                if (
+                    self.stall_timeout_s is not None
+                    and active_kind == "goto"
+                    and relocalize_yaw_seq is None
+                    and not any(d.blocking_corridor for d in dyn_occ)
+                    and (self._poll_clock() - last_progress_clock) >= self.stall_timeout_s
+                ):
+                    self.submit_cancel(action_epoch=expected_epoch)
+                    return {
+                        "status": "stalled_no_progress",
+                        "event": "stalled_no_progress",
+                        "success": False,
+                        "recoverable": True,
+                        "wake_main_agent": True,
+                        "goal_xyz_m": active_goal,
+                        "action_epoch": self._action_epoch,
+                        "robot_xyz": pos_cur,
+                        "yaw_rad": yaw_cur,
+                        "arbiter_events": arbiter_events,
+                    }
                 self._poll_sleep(self.poll_interval_s)
                 continue
 
