@@ -645,29 +645,40 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
         MatrixXd K(DIM_STATE, effct_feat_num_);
         VectorXd HTz;
         bool used_unified_sel = false;
-        // 通过双矩阵诊断与 Minoux 惰性贪心筛选高信息量点集，同时执行 S_i 创新卡方门控。
+        size_t last_gated_in_count = static_cast<size_t>(effct_feat_num_);
+        // 执行全量内点 O(N) 马氏创新卡方门控（r_i^2 / S_i <= chi2_gate）与 Huber IRLS 鲁棒加权，避免低预算子采样丢失几何支撑。
         if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
-            std::vector<embodied_navigation::unified_map::LidarCandidate> cands;
-            cands.reserve(static_cast<size_t>(effct_feat_num_));
+            const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
+            VectorXd HTz_gated = VectorXd::Zero(6);
+            Eigen::Matrix<double, 6, 6> H_T_H_gated = Eigen::Matrix<double, 6, 6>::Zero();
+            size_t gated_in_count = 0;
             for (int i = 0; i < effct_feat_num_; ++i) {
-                embodied_navigation::unified_map::LidarCandidate c;
-                c.surface_id = static_cast<uint64_t>(i);
-                c.jacobian = Hsub.row(i);
-                c.residual_m = -meas_vec(i);
-                c.point_var_m2 =
-                    (R_inv(i) > 1e-12 && std::isfinite(R_inv(i))) ? (1.0 / R_inv(i)) : 1e6;
-                cands.push_back(c);
-            }
-            last_lidar_diag_ = embodied_navigation::unified_map::select_lidar_and_diagnose(
-                cands, state_.cov.block<6, 6>(0, 0), unified_selection_cfg_);
-            if (last_lidar_diag_.selected_indices.size() >= 20) {
-                HTz = VectorXd::Zero(6);
-                H_T_H.block<6, 6>(0, 0).setZero();
-                for (size_t idx : last_lidar_diag_.selected_indices) {
-                    const int row_i = static_cast<int>(idx);
-                    HTz.noalias() += Hsub_T_R_inv.col(row_i) * meas_vec(row_i);
-                    H_T_H.block<6, 6>(0, 0).noalias() += Hsub_T_R_inv.col(row_i) * Hsub.row(row_i);
+                const double r_inv_i =
+                    (R_inv(i) > 1e-12 && std::isfinite(R_inv(i))) ? R_inv(i) : 0.0;
+                if (r_inv_i <= 0.0) {
+                    continue;
                 }
+                const double R_i = 1.0 / r_inv_i;
+                const Eigen::Matrix<double, 1, 6> j_i = Hsub.row(i);
+                const double S_i = (j_i * P_pose * j_i.transpose())(0, 0) + R_i;
+                const double r_i = -meas_vec(i);
+                const double nis_i = (S_i > 1e-12) ? ((r_i * r_i) / S_i) : 1e12;
+                if (nis_i > unified_selection_cfg_.chi2_gate) {
+                    continue;
+                }
+                const double huber_delta = 3.0 * std::sqrt(R_i);
+                const double abs_r = std::abs(r_i);
+                const double w_rob =
+                    (abs_r > huber_delta && abs_r > 1e-12) ? (huber_delta / abs_r) : 1.0;
+                const Eigen::Matrix<double, 6, 1> weighted_col = Hsub_T_R_inv.col(i) * w_rob;
+                HTz_gated.noalias() += weighted_col * meas_vec(i);
+                H_T_H_gated.noalias() += weighted_col * j_i;
+                ++gated_in_count;
+            }
+            if (gated_in_count >= 20) {
+                HTz = HTz_gated;
+                H_T_H.block<6, 6>(0, 0) = H_T_H_gated;
+                last_gated_in_count = gated_in_count;
                 used_unified_sel = true;
             }
         }
@@ -718,20 +729,49 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             // VD(DIM_STATE) K_sum  = K.rowwise().sum();
             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
             EKF_stop_flg = true;
+            // 在收敛步执行单次 O(1) 6x6 尺度归一化信息矩阵特征值分解，生成弱方向基 U_w 供视觉分支使用。
             if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
-                ++unified_frames_;
-                using embodied_navigation::unified_map::ObservabilityStatus;
-                if (last_lidar_diag_.status == ObservabilityStatus::WellConditioned) {
+                Eigen::Matrix<double, 6, 6> D = Eigen::Matrix<double, 6, 6>::Identity();
+                const double inv_l0 = 1.0 / std::max(1e-3, unified_selection_cfg_.scale_l0_m);
+                D(0, 0) = inv_l0;
+                D(1, 1) = inv_l0;
+                D(2, 2) = inv_l0;
+                const Eigen::Matrix<double, 6, 6> H_unscaled = H_T_H.block<6, 6>(0, 0);
+                const Eigen::Matrix<double, 6, 6> H_bar = D.transpose() * H_unscaled * D;
+                Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(
+                    0.5 * (H_bar + H_bar.transpose()));
+                last_lidar_diag_.H_candidate = H_bar;
+                last_lidar_diag_.H_selected = H_bar;
+                last_lidar_diag_.evals_candidate = es.eigenvalues();
+                last_lidar_diag_.evals_selected = es.eigenvalues();
+                last_lidar_diag_.gated_in_count = last_gated_in_count;
+                std::vector<int> weak_cols;
+                for (int k = 0; k < 6; ++k) {
+                    if (es.eigenvalues()(k) < unified_selection_cfg_.info_threshold) {
+                        weak_cols.push_back(k);
+                    }
+                }
+                if (weak_cols.empty()) {
+                    last_lidar_diag_.status =
+                        embodied_navigation::unified_map::ObservabilityStatus::WellConditioned;
+                    last_lidar_diag_.weak_basis_U_w.resize(6, 0);
                     ++unified_well_cond_;
-                } else if (last_lidar_diag_.status == ObservabilityStatus::SelectionCoverageDeficit) {
-                    ++unified_cov_deficit_;
                 } else {
+                    last_lidar_diag_.status = embodied_navigation::unified_map::
+                        ObservabilityStatus::TrueGeometricDegeneracy;
+                    last_lidar_diag_.weak_basis_U_w.resize(
+                        6, static_cast<Eigen::Index>(weak_cols.size()));
+                    for (size_t wi = 0; wi < weak_cols.size(); ++wi) {
+                        last_lidar_diag_.weak_basis_U_w.col(static_cast<Eigen::Index>(wi)) =
+                            es.eigenvectors().col(weak_cols[wi]);
+                    }
                     ++unified_true_deg_;
                 }
+                ++unified_frames_;
                 unified_total_cand_ += static_cast<size_t>(effct_feat_num_);
                 unified_total_gated_out_ +=
-                    static_cast<size_t>(effct_feat_num_) - last_lidar_diag_.gated_in_count;
-                unified_total_sel_ += last_lidar_diag_.selected_indices.size();
+                    static_cast<size_t>(effct_feat_num_) - last_gated_in_count;
+                unified_total_sel_ += last_gated_in_count;
             }
         }
         if (diagnostic_enabled) {
