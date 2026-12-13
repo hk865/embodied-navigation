@@ -48,7 +48,7 @@ from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
-from .map_core_bridge import open_runtime_map_bridge
+from .map_core_bridge import frontend_health_flags, open_runtime_map_bridge
 from .raw_scan_spool import RawScanSpool
 from .odometry_output import corrected_odometry
 
@@ -322,7 +322,9 @@ class BackendNode(Node):
         snapshot = bridge.reference()
         correction = self.backend.T_world_odom
         transform = np.eye(4) if correction is None else correction
-        state = (snapshot.key, self._frontend_epoch, transform.tobytes())
+        pose_health = getattr(self.backend, "pose_health", None)
+        health_flags = frontend_health_flags(pose_health, snapshot.key, self._frontend_epoch)
+        state = (snapshot.key, self._frontend_epoch, transform.tobytes(), health_flags)
         if state != self._frontend_export_state:
             if self.raw_scans is not None:
                 bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
@@ -331,19 +333,9 @@ class BackendNode(Node):
             if lvft_path is None and getattr(self.args, "planner_mailbox", None) is not None:
                 lvft_path = Path(self.args.planner_mailbox) / "live_frontend_features.shm"
             if lvft_path is not None:
-                pose_health = getattr(self.backend, "pose_health", None)
-                health_flags = 0
                 center_xyz = (0.0, 0.0, 0.0)
                 if pose_health is not None:
-                    if getattr(pose_health, "covariance_valid", False):
-                        health_flags |= 1
-                    if getattr(pose_health, "degradation_type", "none") == "degraded_lidar":
-                        health_flags |= 2
-                    if getattr(pose_health, "needs_active_loop", False):
-                        health_flags |= 4
-                    t_wb = getattr(pose_health, "T_world_body", None)
-                    if t_wb is not None:
-                        center_xyz = (float(t_wb[0][3]), float(t_wb[1][3]), float(t_wb[2][3]))
+                    center_xyz = tuple(row[3] for row in pose_health.T_world_body[:3])
                 try:
                     self._lvft_writer = bridge.export_frontend_shm(
                         lvft_path,
@@ -355,6 +347,7 @@ class BackendNode(Node):
                     )
                 except OSError as error:
                     self.get_logger().warning(f"前端特征共享内存发布失败：{type(error).__name__}: {error}")
+                    return
             self._frontend_export_state = state
 
     def publish_planner_slice(self, *, force: bool = False) -> bool:

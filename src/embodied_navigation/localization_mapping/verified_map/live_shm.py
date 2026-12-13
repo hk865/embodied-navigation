@@ -1,4 +1,4 @@
-"""与 C++17 live_map_shm.hpp 严格对齐的双缓冲零拷贝 /dev/shm 共享内存读写封装。"""
+"""与 C++17 live_map_shm.hpp 对齐的共享内存单写多读双缓冲。"""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ class LivePlannerShmHeader(ctypes.LittleEndianStructure):
         ("slot_flags", ctypes.c_uint32 * 2),
         ("slot_pose_revision", ctypes.c_uint64 * 2),
         ("slot_as_of_ns", ctypes.c_int64 * 2),
-        ("reserved", ctypes.c_uint64 * 7),
+        ("reserved", ctypes.c_uint64 * 7),  # 前 32 字节存放切片 SHA256，旧发布端为全零。
     ]
 
 
@@ -164,6 +164,45 @@ assert ctypes.sizeof(DynamicExclusionBoxShmRecord) == 80
 assert ctypes.sizeof(LiveFrontendFeaturesHeader) == 656
 
 
+# Linux 下直接复用编译器的原子原语。普通 ctypes 字段读写无法提供跨进程内存序。
+_RELAXED, _ACQUIRE, _RELEASE = 0, 2, 3
+_atomic = ctypes.CDLL("libatomic.so.1")
+_load = _atomic.__atomic_load_8
+_load.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_load.restype = ctypes.c_uint64
+_store = _atomic.__atomic_store_8
+_store.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
+_store.restype = None
+_fence = _atomic.atomic_thread_fence
+_fence.argtypes = [ctypes.c_int]
+_fence.restype = None
+
+
+def _sequence_address(mm, header):
+    """取 mmap 对齐序列号的原地址，兼容只读映射。"""
+    return np.frombuffer(mm, dtype=np.uint64, count=1, offset=header.seq_lock.offset).ctypes.data
+
+
+def _publish_header(mm, hdr):
+    """备用槽和本地头均完整后才提交，输入转换异常不会留下奇数序号。"""
+    header = type(hdr)
+    seq = _sequence_address(mm, header)
+    odd = hdr.seq_lock | 1
+    data = bytes(hdr)
+    _store(seq, odd, _RELAXED)
+    _fence(_RELEASE)
+    # 切勿通过结构体整体拷贝覆盖原子序号。
+    mm[header.pose_revision.offset : len(data)] = data[header.pose_revision.offset :]
+    mm[header.generation.offset : header.seq_lock.offset] = data[header.generation.offset : header.seq_lock.offset]
+    _store(seq, odd + 1, _RELEASE)
+
+
+def _unchanged(seq, before):
+    """禁止序号复核被重排到载荷拷贝之前。"""
+    _fence(_ACQUIRE)
+    return _load(seq, _RELAXED) == before
+
+
 def compute_pose_jump_requires_reproject(
     prev_T: Any,
     curr_T: Any,
@@ -218,11 +257,17 @@ class LivePlannerShm:
     def _slot_bytes(self, max_cells: int, max_tracks: int) -> int:
         return planner_tracks_offset(max_cells) + max_tracks * ctypes.sizeof(DynamicTrackShmRecord)
 
+    def _valid_layout(self, hdr, size: int) -> bool:
+        slot = self._slot_bytes(hdr.max_cells, hdr.max_tracks)
+        return hdr.slot_bytes == slot and self._hdr_size + 2 * slot <= size
+
     def _open_rw(self) -> mmap.mmap:
         if self._mmap is not None:
             return self._mmap
         self.path.parent.mkdir(parents=True, exist_ok=True)
         slot_bytes = self._slot_bytes(self.max_cells, self.max_tracks)
+        if not 0 <= slot_bytes <= 0xFFFFFFFF:
+            raise ValueError("slot size exceeds ABI range")
         total = self._hdr_size + 2 * slot_bytes
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
         st = os.fstat(fd)
@@ -230,7 +275,8 @@ class LivePlannerShm:
             os.ftruncate(fd, total)
         mm = mmap.mmap(fd, total, access=mmap.ACCESS_WRITE)
         hdr = LivePlannerShmHeader.from_buffer(mm)
-        if hdr.magic != b"LVPL" or hdr.version != ABI_VERSION or hdr.max_cells != self.max_cells:
+        if (hdr.magic != b"LVPL" or hdr.version != ABI_VERSION or hdr.max_cells != self.max_cells
+                or hdr.max_tracks != self.max_tracks or hdr.slot_bytes != slot_bytes):
             mm[:] = b"\x00" * total
             hdr.magic = b"LVPL"
             hdr.version = ABI_VERSION
@@ -253,12 +299,7 @@ class LivePlannerShm:
             return None
         mm = mmap.mmap(fd, st.st_size, access=mmap.ACCESS_READ)
         hdr = LivePlannerShmHeader.from_buffer_copy(mm[: self._hdr_size])
-        if hdr.magic != b"LVPL" or hdr.version != ABI_VERSION:
-            mm.close()
-            os.close(fd)
-            return None
-        expected = self._hdr_size + 2 * int(hdr.slot_bytes)
-        if st.st_size < expected:
+        if hdr.magic != b"LVPL" or hdr.version != ABI_VERSION or not self._valid_layout(hdr, st.st_size):
             mm.close()
             os.close(fd)
             return None
@@ -278,10 +319,14 @@ class LivePlannerShm:
         esdf: np.ndarray,
         tracks: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
         reproject_required: bool = False,
+        map_token: str = "",
     ) -> int:
-        """向备用槽位零拷贝写入局部三态体素、2.5D ESDF 与预测轨迹并原子翻转世代号。"""
+        """发布局部三态体素、逐层 ESDF、预测轨迹和可选切片摘要。"""
+        token = bytes.fromhex(map_token) if map_token else bytes(32)
+        if map_token and (len(token) != 32 or token.hex() != map_token):
+            raise ValueError("map_token must be a lowercase SHA256 hex digest")
         mm = self._open_rw()
-        hdr = LivePlannerShmHeader.from_buffer(mm)
+        hdr = LivePlannerShmHeader.from_buffer_copy(mm)
         raw_arr = np.ascontiguousarray(raw, dtype=np.int8)
         inf_arr = np.ascontiguousarray(inflated, dtype=np.int8)
         esdf_arr = np.ascontiguousarray(esdf, dtype=np.float32)
@@ -289,6 +334,8 @@ class LivePlannerShm:
             raise ValueError("raw/inflated/esdf must have matching 3D shapes")
         sx, sy, sz = map(int, raw_arr.shape)
         n_cells = sx * sy * sz
+        if not n_cells:
+            raise ValueError("planner grid is empty")
         if n_cells > hdr.max_cells:
             raise ValueError(f"planner shm cell count {n_cells} exceeds max_cells {hdr.max_cells}")
         n_tracks = min(len(tracks), hdr.max_tracks)
@@ -297,11 +344,11 @@ class LivePlannerShm:
 
         # 先把数组字节与轨迹记录写进备用槽位，全程不阻塞读端读取 active_slot。
         mv = memoryview(mm)
-        mv[slot_off : slot_off + n_cells] = raw_arr.tobytes(order="C")
+        mv[slot_off : slot_off + n_cells] = memoryview(raw_arr).cast("B")
         inf_off = slot_off + hdr.max_cells
-        mv[inf_off : inf_off + n_cells] = inf_arr.tobytes(order="C")
+        mv[inf_off : inf_off + n_cells] = memoryview(inf_arr).cast("B")
         esdf_off = slot_off + planner_esdf_offset(hdr.max_cells)
-        mv[esdf_off : esdf_off + n_cells * 4] = esdf_arr.tobytes(order="C")
+        mv[esdf_off : esdf_off + n_cells * 4] = memoryview(esdf_arr).cast("B")
 
         if n_tracks > 0:
             tr_off = slot_off + planner_tracks_offset(hdr.max_cells)
@@ -319,15 +366,15 @@ class LivePlannerShm:
                     rec.pos_xyz[k] = float(pos[k])
                     rec.vel_xyz[k] = float(vel[k])
                     rec.half_axes[k] = float(half[k])
-                fc = item.get("forecast_xyz") or ()
+                fc = item.get("forecast_xyz")
                 for step in range(5):
-                    pt = fc[step] if step < len(fc) else pos
+                    pt = fc[min(step, len(fc) - 1)] if fc is not None and len(fc) else pos
                     for k in range(3):
                         rec.forecast_xyz[step * 3 + k] = float(pt[k])
 
         flags = FLAG_REPROJECT_REQUIRED if reproject_required else 0
         next_gen = int(hdr.generation) + 1
-        hdr.seq_lock += 1
+        ctypes.memmove(ctypes.addressof(hdr.reserved), token, len(token))
         hdr.slot_track_count[next_slot] = n_tracks
         hdr.slot_generation[next_slot] = next_gen
         hdr.slot_shape[next_slot][0] = sx
@@ -348,7 +395,7 @@ class LivePlannerShm:
         hdr.as_of_ns = int(as_of_ns)
         hdr.active_slot = next_slot
         hdr.generation = next_gen
-        hdr.seq_lock += 1
+        _publish_header(mm, hdr)
         return next_gen
 
     def read_latest(self) -> dict[str, Any] | None:
@@ -356,9 +403,13 @@ class LivePlannerShm:
         mm = self._open_ro() if self.readonly else self._open_rw()
         if mm is None:
             return None
+        seq = _sequence_address(mm, LivePlannerShmHeader)
         for _ in range(8):
-            hdr = LivePlannerShmHeader.from_buffer_copy(mm[: self._hdr_size])
-            if (hdr.seq_lock & 1) != 0:
+            before = _load(seq, _ACQUIRE)
+            if before & 1:
+                continue
+            hdr = LivePlannerShmHeader.from_buffer_copy(mm)
+            if hdr.seq_lock != before:
                 continue
             slot_idx = int(hdr.active_slot)
             if slot_idx not in (0, 1):
@@ -366,11 +417,17 @@ class LivePlannerShm:
             gen = int(hdr.slot_generation[slot_idx])
             if gen == 0:
                 return None
+            if gen != hdr.generation or not self._valid_layout(hdr, len(mm)):
+                continue
             sx = int(hdr.slot_shape[slot_idx][0])
             sy = int(hdr.slot_shape[slot_idx][1])
             sz = int(hdr.slot_shape[slot_idx][2])
             n_cells = sx * sy * sz
             n_tracks = int(hdr.slot_track_count[slot_idx])
+            if (not 0 < n_cells <= hdr.max_cells or n_cells != hdr.slot_shape[slot_idx][3]
+                    or n_tracks > hdr.max_tracks or not math.isfinite(hdr.slot_voxel_m[slot_idx])
+                    or hdr.slot_voxel_m[slot_idx] <= 0 or not all(map(math.isfinite, hdr.slot_origin_xyz[slot_idx]))):
+                continue
             slot_off = self._hdr_size + slot_idx * int(hdr.slot_bytes)
             raw = np.frombuffer(mm, dtype=np.int8, count=n_cells, offset=slot_off).reshape((sx, sy, sz)).copy()
             inflated = (
@@ -397,10 +454,11 @@ class LivePlannerShm:
                         ],
                     }
                 )
-            hdr2 = LivePlannerShmHeader.from_buffer_copy(mm[: self._hdr_size])
-            if hdr2.seq_lock == hdr.seq_lock and int(hdr2.slot_generation[slot_idx]) == gen:
+            if _unchanged(seq, before):
+                token = bytes(hdr.reserved)[:32]
                 return {
                     "generation": gen,
+                    "map_token": token.hex() if any(token) else "",
                     "pose_revision": int(hdr.slot_pose_revision[slot_idx]),
                     "as_of_ns": int(hdr.slot_as_of_ns[slot_idx]),
                     "origin_xyz": tuple(float(hdr.slot_origin_xyz[slot_idx][k]) for k in range(3)),
@@ -452,11 +510,17 @@ class LiveFrontendFeaturesShm:
             + max_dynamic_boxes * ctypes.sizeof(DynamicExclusionBoxShmRecord)
         )
 
+    def _valid_layout(self, hdr, size: int) -> bool:
+        slot = self._slot_bytes(hdr.max_surfaces, hdr.max_anchors, hdr.max_dynamic_boxes)
+        return hdr.slot_bytes == slot and self._hdr_size + 2 * slot <= size
+
     def _open_rw(self) -> mmap.mmap:
         if self._mmap is not None:
             return self._mmap
         self.path.parent.mkdir(parents=True, exist_ok=True)
         slot_bytes = self._slot_bytes(self.max_surfaces, self.max_anchors, self.max_dynamic_boxes)
+        if not 0 <= slot_bytes <= 0xFFFFFFFF:
+            raise ValueError("slot size exceeds ABI range")
         total = self._hdr_size + 2 * slot_bytes
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
         st = os.fstat(fd)
@@ -464,7 +528,9 @@ class LiveFrontendFeaturesShm:
             os.ftruncate(fd, total)
         mm = mmap.mmap(fd, total, access=mmap.ACCESS_WRITE)
         hdr = LiveFrontendFeaturesHeader.from_buffer(mm)
-        if hdr.magic != b"LVFT" or hdr.version != ABI_VERSION or hdr.max_surfaces != self.max_surfaces:
+        if (hdr.magic != b"LVFT" or hdr.version != ABI_VERSION or hdr.max_surfaces != self.max_surfaces
+                or hdr.max_anchors != self.max_anchors or hdr.max_dynamic_boxes != self.max_dynamic_boxes
+                or hdr.slot_bytes != slot_bytes):
             mm[:] = b"\x00" * total
             hdr.magic = b"LVFT"
             hdr.version = ABI_VERSION
@@ -488,7 +554,7 @@ class LiveFrontendFeaturesShm:
             return None
         mm = mmap.mmap(fd, st.st_size, access=mmap.ACCESS_READ)
         hdr = LiveFrontendFeaturesHeader.from_buffer_copy(mm[: self._hdr_size])
-        if hdr.magic != b"LVFT" or hdr.version != ABI_VERSION:
+        if hdr.magic != b"LVFT" or hdr.version != ABI_VERSION or not self._valid_layout(hdr, st.st_size):
             mm.close()
             os.close(fd)
             return None
@@ -511,7 +577,7 @@ class LiveFrontendFeaturesShm:
     ) -> int:
         """写入备用槽位验证平面、纹理锚点与动态剔除盒，并原子翻转 active_slot。"""
         mm = self._open_rw()
-        hdr = LiveFrontendFeaturesHeader.from_buffer(mm)
+        hdr = LiveFrontendFeaturesHeader.from_buffer_copy(mm)
         next_slot = 1 if hdr.active_slot == 0 else 0
         slot_off = self._hdr_size + next_slot * int(hdr.slot_bytes)
         surf_sz = ctypes.sizeof(VerifiedSurfaceShmRecord)
@@ -571,9 +637,8 @@ class LiveFrontendFeaturesShm:
                 rec.vel_xyz[k] = float(vel[k])
             rec.valid_until_ns = int(row.get("valid_until_ns", -1))
 
-        mat = np.asarray(T_world_odom, dtype=np.float64).reshape(-1)
+        mat = np.asarray(T_world_odom, dtype=np.float64).reshape(16)
         next_gen = int(hdr.generation) + 1
-        hdr.seq_lock += 1
         hdr.slot_surface_count[next_slot] = n_surf
         hdr.slot_anchor_count[next_slot] = n_anch
         hdr.slot_dynamic_box_count[next_slot] = n_dyn
@@ -594,7 +659,7 @@ class LiveFrontendFeaturesShm:
         hdr.health_flags = int(health_flags)
         hdr.active_slot = next_slot
         hdr.generation = next_gen
-        hdr.seq_lock += 1
+        _publish_header(mm, hdr)
         return next_gen
 
     def read_latest(self) -> dict[str, Any] | None:
@@ -602,9 +667,13 @@ class LiveFrontendFeaturesShm:
         mm = self._open_ro() if self.readonly else self._open_rw()
         if mm is None:
             return None
+        seq = _sequence_address(mm, LiveFrontendFeaturesHeader)
         for _ in range(8):
-            hdr = LiveFrontendFeaturesHeader.from_buffer_copy(mm[: self._hdr_size])
-            if (hdr.seq_lock & 1) != 0:
+            before = _load(seq, _ACQUIRE)
+            if before & 1:
+                continue
+            hdr = LiveFrontendFeaturesHeader.from_buffer_copy(mm)
+            if hdr.seq_lock != before:
                 continue
             slot_idx = int(hdr.active_slot)
             if slot_idx not in (0, 1):
@@ -612,6 +681,12 @@ class LiveFrontendFeaturesShm:
             gen = int(hdr.slot_generation[slot_idx])
             if gen == 0:
                 return None
+            if gen != hdr.generation or not self._valid_layout(hdr, len(mm)):
+                continue
+            if (hdr.slot_surface_count[slot_idx] > hdr.max_surfaces
+                    or hdr.slot_anchor_count[slot_idx] > hdr.max_anchors
+                    or hdr.slot_dynamic_box_count[slot_idx] > hdr.max_dynamic_boxes):
+                continue
             slot_off = self._hdr_size + slot_idx * int(hdr.slot_bytes)
             surf_sz = ctypes.sizeof(VerifiedSurfaceShmRecord)
             anch_sz = ctypes.sizeof(RefinedTextureAnchorShmRecord)
@@ -667,8 +742,7 @@ class LiveFrontendFeaturesShm:
                         "valid_until_ns": int(rec.valid_until_ns),
                     }
                 )
-            hdr2 = LiveFrontendFeaturesHeader.from_buffer_copy(mm[: self._hdr_size])
-            if hdr2.seq_lock == hdr.seq_lock and int(hdr2.slot_generation[slot_idx]) == gen:
+            if _unchanged(seq, before):
                 return {
                     "generation": gen,
                     "pose_revision": int(hdr.slot_pose_revision[slot_idx]),

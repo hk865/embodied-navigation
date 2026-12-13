@@ -995,6 +995,8 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
 #endif
     for (int i = 0; i < index.size(); i++) {
         pointWithVar &pv = pv_list[i];
+        // 迭代位姿会改变点的里程计坐标，不能沿用预测位姿生成的掩码。
+        if (live_frame_.excluded(pv.point_w)) continue;
         double *diag = diag_enabled ? diagnostic_query_rows_[i].data() : nullptr;
         if (diag) {
             diag[0] = i;
@@ -1123,6 +1125,23 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
             ptpl_list.push_back(all_ptpl_list[i]);
         }
     }
+    live_frame_.addPriors(pv_list, useful_ptpl, [&](size_t i, const auto &prior) {
+        const auto &pv = pv_list[i];
+        PointToPlane row{};
+        row.point_b_ = pv.point_b;
+        row.point_w_ = pv.point_w;
+        row.body_cov_ = pv.body_var;
+        row.normal_ = prior.normal;
+        row.center_ = prior.center;
+        row.d_ = prior.offset;
+        row.dis_to_plane_ = prior.residual;
+        // 将面先验方差放进中心块，原雅可比按单位法向投影一次，并保留当前束的测距噪声。
+        row.plane_var_.setZero();
+        row.plane_var_.bottomRightCorner<3, 3>() = M3D::Identity() * prior.variance;
+        row.diag_source_index_ = i;
+        row.diag_origin_ = 3;
+        ptpl_list.push_back(row);
+    });
 }
 
 void VoxelMapManager::build_single_residual(pointWithVar &pv, const VoxelOctoTree *current_octo,

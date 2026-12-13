@@ -71,6 +71,11 @@ class ControlConsistencyGuard:
         cmd_norm = math.sqrt(cmd_x * cmd_x + cmd_y * cmd_y + cmd_yaw * cmd_yaw)
 
         dt = (t - self._last_stamp_s) if self._last_stamp_s is not None else 0.1
+        if dt <= 0 or round(dt * 1e9) > 300_000_000:
+            self._div_start_s = None
+            self._last_pos = None
+            self._expected_vel = [0.0, 0.0, 0.0]
+            self._acc_window.clear()
         dt = max(1e-3, min(1.0, dt))
 
         # 使用一阶滞后滤波近似底盘执行器预期速度响应（不区分朝向假设，取幅值包络与世界系速度差）。
@@ -91,9 +96,8 @@ class ControlConsistencyGuard:
             est_vel = (0.0, 0.0, 0.0)
 
         # 判断 IMU 是否平稳：无外力冲击/打滑时才允许在 u_t=0 下启用软 ZUPT。
-        imu_calm = True
-        if imu_gyro_norm_rps is not None and math.isfinite(imu_gyro_norm_rps):
-            imu_calm = imu_calm and (abs(float(imu_gyro_norm_rps)) <= self.imu_gyro_calm_rps)
+        imu_calm = (imu_gyro_norm_rps is not None and abs(imu_gyro_norm_rps) <= self.imu_gyro_calm_rps
+                    and imu_acc_norm_mps2 is not None and abs(imu_acc_norm_mps2 - 9.81) <= 1.2)
         if imu_acc_norm_mps2 is not None and math.isfinite(imu_acc_norm_mps2):
             self._acc_window.append(float(imu_acc_norm_mps2))
             if len(self._acc_window) > 10:
@@ -102,11 +106,11 @@ class ControlConsistencyGuard:
                 mean_a = sum(self._acc_window) / len(self._acc_window)
                 var_a = sum((a - mean_a) ** 2 for a in self._acc_window) / len(self._acc_window)
                 imu_calm = imu_calm and (var_a <= self.imu_acc_var_calm)
-        soft_zupt_active = (cmd_norm < self.cmd_zero_eps) and imu_calm
 
         # 控制-估计一致性残差：对机体系线速度指令取总速率范数差，同时保留竖向 Z 异常惩罚。
         expected_speed = math.hypot(self._expected_vel[0], self._expected_vel[1])
         est_speed = math.sqrt(est_vel[0] ** 2 + est_vel[1] ** 2 + est_vel[2] ** 2)
+        soft_zupt_active = cmd_norm == 0.0 and imu_calm and est_speed < .25 and expected_speed < .1
         if cmd_norm < self.cmd_zero_eps:
             residual = est_speed
         else:
@@ -124,16 +128,21 @@ class ControlConsistencyGuard:
         elif not math.isfinite(step_jump) or step_jump > self.max_step_jump_m:
             degraded = True
             reason = "pose_step_jump"
+        elif not math.isfinite(est_speed):
+            degraded = True
+            reason = "nonfinite_velocity"
         elif residual > self.residual_thresh_mps:
             if self._div_start_s is None:
                 self._div_start_s = t
             div_dur = t - self._div_start_s
-            if div_dur >= self.divergence_window_s:
+            if round(div_dur * 1e9) >= round(self.divergence_window_s * 1e9):
                 degraded = True
                 reason = "control_velocity_divergence"
         else:
             self._div_start_s = None
 
+        if not degraded:
+            self._latched_reason = ""
         if degraded and not self._latched_reason:
             self._latched_reason = reason
         if self._latched_reason and degraded:

@@ -7,7 +7,7 @@ for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
 Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--verified-map-bridge] [--frontend fast_livo2|live_frontend] [--frontend-prefix DIR] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
-Defaults: --shutdown-grace-s 20,10,90; --backend-config slam_combined_lidar_gravity_ba.json (outdoor slopes: slam_combined_lidar_ba_outdoor.json; relative paths resolve vs caller PWD)
+Defaults: --shutdown-grace-s 20,10,90; --backend-config slam_combined_lidar_gravity_ba.json (outdoor slopes: slam_combined_lidar_ba_outdoor.json; relative paths resolve vs caller's PWD)
 EOF
         exit 0
     fi

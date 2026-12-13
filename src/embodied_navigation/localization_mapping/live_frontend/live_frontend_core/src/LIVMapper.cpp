@@ -14,6 +14,7 @@ which is included as part of this source code package.
 #include "LIVMapper.h"
 #include "visual_snapshot.h"
 #include "multicamera_native.h"
+#include <algorithm>
 #include <unordered_set>
 #include <cstdio>
 #include <exception>
@@ -518,7 +519,7 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
     }
     if (!cmd_vel_topic.empty()) {
         sub_cmd_vel = this->node->create_subscription<geometry_msgs::msg::Twist>(
-            cmd_vel_topic, 16,
+            cmd_vel_topic, rclcpp::SensorDataQoS().keep_last(1),
             std::bind(&LIVMapper::cmd_vel_cbk, this, std::placeholders::_1));
         RCLCPP_INFO(this->node->get_logger(),
                     "[LIVE_FRONTEND] cmd_vel=%s soft_zupt=%d div_mps=%.2f lvft_shm=%s",
@@ -569,14 +570,49 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
 }
 
 void LIVMapper::cmd_vel_cbk(const geometry_msgs::msg::Twist::ConstSharedPtr &msg_in) {
-    if (!msg_in) return;
-    const double now_s = std::chrono::duration<double>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(mtx_cmd_vel);
-    cmd_vx_ = msg_in->linear.x;
-    cmd_vy_ = msg_in->linear.y;
-    cmd_wz_ = msg_in->angular.z;
-    cmd_vel_recv_wall_s_ = now_s;
+    command_history_.push({node->now().nanoseconds(),
+                           {msg_in->linear.x, msg_in->linear.y, msg_in->angular.z}});
+}
+
+void LIVMapper::applyControlPrior() {
+    if (!control_soft_zupt_enabled || !imu_en || p_imu->imu_need_init) return;
+    const double stamp = LidarMeasures.last_lio_update_time;
+    const int64_t stamp_ns = std::llround(stamp * 1e9);
+    V3D twist;
+    {
+        std::lock_guard<std::mutex> lock(mtx_cmd_vel);
+        if (!command_history_.at(stamp_ns, twist)) {
+            control_guard_ = {};
+            return;
+        }
+    }
+    const bool stationary = control_guard_.observe(
+        stamp_ns, twist, _state.rot_end, _state.pos_end, _state.vel_end,
+        control_residual_divergence_mps, std::llround(control_divergence_window_s * 1e9));
+    if (control_guard_.degraded) {
+        RCLCPP_ERROR_THROTTLE(node->get_logger(), *node->get_clock(), 1000,
+                              "[CONTROL_DIVERGENCE] residual_mps=%.3f pos_norm=%.2f stamp=%.6f",
+                              control_guard_.residual, _state.pos_end.norm(), stamp);
+    }
+    if (!stationary || LidarMeasures.measures.empty() || !(_state.gravity.norm() > 5.) ||
+        !(p_imu->IMU_mean_acc_norm > 0.)) return;
+
+    // 复用初始化的逐样本冲击与时序门。任一异常即撤销整帧零速观测。
+    StationaryImuInitialization imu;
+    imu.limits.min_span = .005;
+    imu.limits.gyro_norm = .08;
+    for (const auto &sample : LidarMeasures.measures.back().imu) {
+        const auto &a = sample->linear_acceleration;
+        const auto &w = sample->angular_velocity;
+        if (!imu.add(stamp2Sec(sample->header.stamp),
+                     V3D(a.x, a.y, a.z) * (G_m_s2 / p_imu->IMU_mean_acc_norm) - _state.bias_a,
+                     V3D(w.x, w.y, w.z) - _state.bias_g) || imu.reset_count) return;
+    }
+    if (!imu.ready(3) || stamp < imu.last_stamp || stamp - imu.last_stamp > imu.limits.max_sample_gap ||
+        imu.acceleration_std().maxCoeff() > imu.limits.acceleration_axis_std) return;
+    live_frontend::applyStationaryPrior(_state, imu, ba_bg_est_en);
+    voxelmap_manager->state_ = _state;
 }
 
 void LIVMapper::handleFirstFrame() {
@@ -810,8 +846,40 @@ void LIVMapper::handleLIO() {
 
     double t0 = omp_get_wtime();
 
-    downSizeFilterSurf.setInputCloud(feats_undistort);
-    downSizeFilterSurf.filter(*feats_down_body);
+    auto &frame = voxelmap_manager->live_frame_;
+    if (!frontend_features_shm_path.empty()) {
+        if (!lvft_reader_.is_open()) lvft_reader_.open(frontend_features_shm_path);
+        const bool current = lvft_reader_.is_open() && lvft_reader_.read_latest(lvft_snap_);
+        frame.prepare(current ? &lvft_snap_ : nullptr,
+                      std::llround(LidarMeasures.last_lio_update_time * 1e9));
+    }
+    const auto masked = [&](const PointType &point) {
+        PointType odom;
+        pointBodyToWorld(point, odom);
+        return frame.excluded(V3D(odom.x, odom.y, odom.z));
+    };
+    const auto removeMasked = [&](PointCloudXYZI &cloud) {
+        cloud.erase(std::remove_if(cloud.begin(), cloud.end(), masked), cloud.end());
+    };
+    // 先剔除原始回波，避免动态点参与体素均值。重心仍可能落入盒内，建图前再筛一次。
+    if (frame.hasBoxes()) removeMasked(*feats_undistort);
+    if (feats_undistort->empty()) {
+        // 整帧被剔除时，避免 PCL 对空点集的极值计算体素索引。
+        feats_down_body->clear();
+    } else {
+        downSizeFilterSurf.setInputCloud(feats_undistort);
+        downSizeFilterSurf.filter(*feats_down_body);
+    }
+    if (frame.hasBoxes()) {
+        removeMasked(*feats_down_body);
+        if (feats_down_body->empty()) {
+            _pv_list.clear();
+            pcl_w_wait_pub->clear();
+            if (slam_mode_ == LIVO) pending_pair.skip(PendingLivoPair::EmptyCloud);
+            fastlivo_sync::stage(*this, "lio_skipped_dynamic_cloud", false, false);
+            return;
+        }
+    }
 
     double t_down = omp_get_wtime();
 
@@ -823,43 +891,11 @@ void LIVMapper::handleLIO() {
     }
     voxelmap_manager->feats_down_body_ = feats_down_body;
     transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
-    if (!frontend_features_shm_path.empty()) {
-        if (!lvft_reader_.is_open()) {
-            lvft_reader_.open(frontend_features_shm_path);
-        }
-        if (lvft_reader_.is_open() && lvft_reader_.read_latest(lvft_snap_) &&
-            !lvft_snap_.dynamic_boxes.empty()) {
-            const int64_t scan_ns =
-                static_cast<int64_t>(std::llround(LidarMeasures.last_lio_update_time * 1e9));
-            PointCloudXYZI::Ptr filtered_body(new PointCloudXYZI());
-            PointCloudXYZI::Ptr filtered_world(new PointCloudXYZI());
-            filtered_body->points.reserve(feats_down_body->points.size());
-            filtered_world->points.reserve(feats_down_world->points.size());
-            for (size_t idx = 0; idx < feats_down_world->points.size(); ++idx) {
-                const auto &pw = feats_down_world->points[idx];
-                if (!lvft_snap_.point_in_dynamic_exclusion(pw.x, pw.y, pw.z, scan_ns)) {
-                    filtered_body->points.push_back(feats_down_body->points[idx]);
-                    filtered_world->points.push_back(pw);
-                }
-            }
-            if (!filtered_world->points.empty()) {
-                filtered_body->width = filtered_body->points.size();
-                filtered_body->height = 1;
-                filtered_body->is_dense = feats_down_body->is_dense;
-                filtered_world->width = filtered_world->points.size();
-                filtered_world->height = 1;
-                filtered_world->is_dense = feats_down_world->is_dense;
-                feats_down_body = filtered_body;
-                feats_down_world = filtered_world;
-                voxelmap_manager->feats_down_body_ = feats_down_body;
-                feats_down_size = feats_down_body->points.size();
-            }
-        }
-    }
     voxelmap_manager->feats_down_world_ = feats_down_world;
     voxelmap_manager->feats_down_size_ = feats_down_size;
 
-    if (!lidar_map_inited) {
+    // 有动态盒的首帧延后到校正位姿确定后，由 UpdateVoxelMap 直接初始化静态体素。
+    if (!lidar_map_inited && !frame.hasBoxes()) {
         lidar_map_inited = true;
         voxelmap_manager->BuildVoxelMap();
     }
@@ -868,90 +904,30 @@ void LIVMapper::handleLIO() {
 
     voxelmap_manager->StateEstimation(state_propagat);
     _state = voxelmap_manager->state_;
-    if (control_soft_zupt_enabled && !p_imu->imu_need_init) {
-        const double now_wall_s = std::chrono::duration<double>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        double cvx = 0.0, cvy = 0.0, cwz = 0.0, cv_wall = -1.0;
-        {
-            std::lock_guard<std::mutex> lock(mtx_cmd_vel);
-            cvx = cmd_vx_;
-            cvy = cmd_vy_;
-            cwz = cmd_wz_;
-            cv_wall = cmd_vel_recv_wall_s_;
-        }
-        const bool fresh_cmd = (cv_wall > 0.0) && ((now_wall_s - cv_wall) <= 1.0);
-        const double cmd_norm = std::sqrt(cvx * cvx + cvy * cvy + cwz * cwz);
-        if (fresh_cmd && cmd_norm < 1e-3) {
-            double max_gyro = 0.0;
-            V3D acc_sum = V3D::Zero();
-            std::vector<double> acc_norms;
-            if (!LidarMeasures.measures.empty()) {
-                const auto &imus = LidarMeasures.measures.back().imu;
-                acc_norms.reserve(imus.size());
-                for (const auto &im : imus) {
-                    const double gn = V3D(im->angular_velocity.x, im->angular_velocity.y,
-                                          im->angular_velocity.z).norm();
-                    if (gn > max_gyro) max_gyro = gn;
-                    const V3D av(im->linear_acceleration.x, im->linear_acceleration.y,
-                                 im->linear_acceleration.z);
-                    acc_sum += av;
-                    acc_norms.push_back(av.norm());
-                }
-            }
-            double acc_var = 0.0;
-            if (acc_norms.size() >= 3U) {
-                double mean_n = 0.0;
-                for (double v : acc_norms) mean_n += v;
-                mean_n /= static_cast<double>(acc_norms.size());
-                for (double v : acc_norms) acc_var += (v - mean_n) * (v - mean_n);
-                acc_var /= static_cast<double>(acc_norms.size());
-            }
-            if (max_gyro <= 0.08 && acc_var <= 0.25) {
-                // 三源软 ZUPT 生效：平滑阻尼速度并按实测重力方向轻拉 roll/pitch 防止静止偏斜甩飞。
-                _state.vel_end *= 0.25;
-                if (!acc_norms.empty()) {
-                    const V3D acc_mean = acc_sum / static_cast<double>(acc_norms.size());
-                    const double a_norm = acc_mean.norm();
-                    const double g_norm = _state.gravity.norm();
-                    if (a_norm > 0.5 && g_norm > 5.0 &&
-                        std::abs(a_norm - g_norm) < 2.0) {
-                        const V3D meas_up_W = (_state.rot_end * (acc_mean / a_norm)).normalized();
-                        const V3D world_up = (-_state.gravity / g_norm).normalized();
-                        const Eigen::Quaterniond q_full =
-                            Eigen::Quaterniond::FromTwoVectors(meas_up_W, world_up);
-                        const Eigen::Quaterniond q_blend =
-                            Eigen::Quaterniond::Identity().slerp(0.08, q_full);
-                        _state.rot_end = (q_blend.toRotationMatrix() * _state.rot_end).eval();
-                    }
-                }
-                voxelmap_manager->state_ = _state;
-            }
-            const double est_speed = _state.vel_end.norm();
-            const double pos_norm = _state.pos_end.norm();
-            if (est_speed > control_residual_divergence_mps || pos_norm > 200.0) {
-                if (control_div_start_s_ < 0.0) {
-                    control_div_start_s_ = LidarMeasures.last_lio_update_time;
-                }
-                if ((LidarMeasures.last_lio_update_time - control_div_start_s_) >=
-                    control_divergence_window_s) {
-                    RCLCPP_ERROR(this->node->get_logger(),
-                                 "[CONTROL_DIVERGENCE] cmd=0 est_speed=%.3f pos_norm=%.2f",
-                                 est_speed, pos_norm);
-                    if (pubPostVioOdometryStatus) {
-                        std_msgs::msg::String st;
-                        st.data = "degraded_vio";
-                        pubPostVioOdometryStatus->publish(st);
-                    }
-                }
-            } else {
-                control_div_start_s_ = -1.0;
-            }
-        } else {
-            control_div_start_s_ = -1.0;
-        }
-    }
+    applyControlPrior();
     diag_stage(13, 1, _state);
-    _pv_list = voxelmap_manager->pv_list_;
+    if (frame.hasBoxes()) {
+        // 最终位姿可能把点移入盒内。同步压紧同一索引下的束和协方差，后端与静态图共用。
+        auto &manager = *voxelmap_manager;
+        size_t kept = 0;
+        for (size_t i = 0; i < feats_down_body->size(); ++i) {
+            if (masked(feats_down_body->points[i])) continue;
+            if (kept != i) {
+                feats_down_body->points[kept] = feats_down_body->points[i];
+                manager.pv_list_[kept] = manager.pv_list_[i];
+                manager.cross_mat_list_[kept] = manager.cross_mat_list_[i];
+                manager.body_cov_list_[kept] = manager.body_cov_list_[i];
+            }
+            ++kept;
+        }
+        feats_down_body->resize(kept);
+        manager.pv_list_.resize(kept);
+        manager.cross_mat_list_.resize(kept);
+        manager.body_cov_list_.resize(kept);
+        manager.feats_down_size_ = feats_down_size = kept;
+        if (dense_map_en) removeMasked(*feats_undistort);
+        if (kept) lidar_map_inited = true;
+    }
     backendLioSnapshot();
 
     double t2 = omp_get_wtime();
@@ -2560,6 +2536,7 @@ void LIVMapper::publish_post_vio_odometry(bool visual_update_applied) {
         {"image_stamp_ns", source_ns},
         {"pose_source", "livo_post_vio"},
         {"state_stage", "post_vio"},
+        {"degraded_vio", control_guard_.degraded},
         {"visual_update_applied", visual_update_applied},
         {"pose_covariance_available", false},
         {"twist_available", false},

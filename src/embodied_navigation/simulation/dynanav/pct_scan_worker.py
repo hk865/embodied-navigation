@@ -34,6 +34,7 @@ from embodied_navigation.planning.pct.measured_tomogram import DEFAULT_MAX_GRID_
 from dataclasses import asdict
 
 from embodied_navigation.planning.scan_handoff import ReferenceHandoff, map_token, reference_waypoints
+from embodied_navigation.simulation.dynanav.planner_map_bridge import live_planner_capacity
 from embodied_navigation.simulation.dynanav.truth_deskew import (
     TRUTH_DESKEWED_CLOUD_TOPIC,
     TRUTH_FRAME_ID,
@@ -75,10 +76,10 @@ def try_hot_update_worker_slice(
     pose_health=None,
     check_trajectory_fn,
     write_live_shm_fn,
-    write_voxel_fn,
+    write_voxel_fn=None,
 ):
     """在同会话单调切片更新且无显著位姿跳变或路径阻断时，就地热更新共享内存体素而不杀死 SCAN 子进程。"""
-    if request is None or request != state.get('request') or request.get('action') == 'yaw':
+    if request is None or request != state.get('request'):
         return False
     child = state.get('child')
     if child is None:
@@ -90,6 +91,12 @@ def try_hot_update_worker_slice(
     if snapshot is None or pose_xyz is None or odom_stamp_ns is None:
         return False
     if not isinstance(old_key, dict) or not isinstance(new_key, dict):
+        return False
+    if (asdict(snapshot.key) != new_key or odom_stamp_ns < snapshot.key.as_of_ns
+            or snapshot.frame_id != request.get('frame_id', snapshot.frame_id)):
+        return False
+    writer = state.get('live_shm_writer')
+    if writer is not None and writer.max_cells < live_planner_capacity(snapshot):
         return False
     if any(new_key.get(k) != old_key.get(k) for k in ('map_id', 'session_id', 'config_digest', 'epoch')):
         return False
@@ -120,9 +127,13 @@ def try_hot_update_worker_slice(
         reproject_required=False,
         writer=state.get('live_shm_writer'),
     )
-    block_tmp = Path(mailbox) / '.scan_planner_voxels.bin.tmp'
-    write_voxel_fn(block_tmp, snapshot, pose_xyz)
-    os.replace(block_tmp, Path(mailbox) / 'scan_planner_voxels.bin')
+    # 历史文件消费者可显式要求同步副本。原生热路径只发布共享内存。
+    if write_voxel_fn is not None:
+        block_tmp = Path(mailbox) / '.scan_planner_voxels.bin.tmp'
+        write_voxel_fn(block_tmp, snapshot, pose_xyz)
+        os.replace(block_tmp, Path(mailbox) / 'scan_planner_voxels.bin')
+    if state.get('handoff') is not None:
+        state['handoff'].advance_map(new_key)
     state['map_key'] = new_key
     state['prev_T_world_odom'] = (
         np.array(curr_T_world_odom, dtype=float, copy=True) if curr_T_world_odom is not None else None
@@ -345,8 +356,11 @@ def transform_measured_voxels(measured_voxels, measured_stamps, delta, *, voxel_
 
 
 def scan_source_digest(root=ROOT):
+    from embodied_navigation.planning.scan_source import LIVE_MAP_HEADER
+
+    root = Path(root)
     digest = hashlib.sha256()
-    for path in sorted((Path(root) / 'third_party/scan').rglob('*')):
+    for path in [*sorted((root / 'third_party/scan').rglob('*')), root / LIVE_MAP_HEADER]:
         if path.is_file():
             digest.update(str(path.relative_to(root)).encode())
             digest.update(path.read_bytes())
@@ -390,7 +404,8 @@ class OwnedScan:
             'use_sim_time': True, 'fsm.navi_mode': 3, 'fsm.external_reference_protocol': True,
             'fsm.reference_run_id': request['run_id'], 'fsm.reference_epoch': request['seq'],
             'grid_map.planner_voxel_block': request.get('voxel_block_path', ''),
-            'grid_map.planner_slice_required': bool(request.get('voxel_block_path')),
+            'grid_map.live_planner_shm': request.get('live_planner_shm', ''),
+            'grid_map.planner_slice_required': bool(request.get('live_planner_shm') or request.get('voxel_block_path')),
             'fsm.localization_generation': request.get('snapshot_key', {}).get('pose_revision', 0), 'fsm.measured_max_speed': speed,
             'fsm.child_odometry_consumption_ack': True,
             'fsm.child_odometry_ack_nonce': self.ack_nonce,
@@ -992,7 +1007,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
     def route_definition_callback(message):
         handoff = state['handoff']
-        if (current() and handoff is not None and not state['terminal_failed'] and
+        # 参考只发一次。即使新切片已到邮箱而 poll 尚未运行，也须结清同一进程的在途回执。
+        if (handoff is not None and not state['terminal_failed'] and
                 handoff.accept_commit(feedback_json(message))):
             output('pending', 'native_scan_reference_committed')
             for key in list(splines):
@@ -1000,7 +1016,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
     def reference_status_callback(message):
         handoff = state['handoff']
-        if (current() and handoff is not None and not state['terminal_failed'] and
+        if (handoff is not None and not state['terminal_failed'] and
                 handoff.receive_status(feedback_json(message))):
             output('failed', handoff.failure, native_feedback=handoff.failure_event)
 
@@ -1038,7 +1054,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             writer=state.get('live_shm_writer'),
         )
         state['prev_T_world_odom'] = np.array(backend_state['applied_correction'], dtype=float, copy=True)
-        return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path))
+        return dict(request, snapshot_key=state['map_key'], voxel_block_path=str(block_path),
+                    live_planner_shm=str(mailbox / 'live_planner_local.shm'))
 
     def poll_yaw():
         request, paired = state['request'], state['pair']
@@ -1098,8 +1115,15 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             )
             odom_stamp_ns = message_stamp_ns(vio_msg) if vio_msg is not None else None
             curr_T = backend_state['applied_correction'] if is_backend_pose else np.eye(4, dtype=float)
+            if (request is not None and request == state['request'] and snapshot is not None
+                    and vio_msg is not None and odom_stamp_ns < snapshot.key.as_of_ns):
+                # 里程计追上切片后再决定是否热切换，等待时旧键无法通过 current()。
+                return
             hot_ok = (
-                request == state['request']
+                request is not None and vio_msg is not None
+                and (vio_msg.header.frame_id, vio_msg.child_frame_id) == map_frames
+                and map_frames == (request['frame_id'], request['child_frame_id'])
+                and request == state['request']
                 and key != state['map_key']
                 and try_hot_update_worker_slice(
                     state,
@@ -1115,11 +1139,13 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     pose_health=bridge.pose_health,
                     check_trajectory_fn=check_trajectory,
                     write_live_shm_fn=write_live_planner_shm,
-                    write_voxel_fn=write_voxel_block,
                 )
             )
             if not hot_ok:
-                if snapshot is not None and pose_xyz is not None and state.get('child') is not None:
+                if state['child']:
+                    state['child'].close()
+                if (snapshot is not None and pose_xyz is not None and state.get('child') is not None
+                        and odom_stamp_ns >= snapshot.key.as_of_ns and snapshot.frame_id == vio_msg.header.frame_id):
                     state['live_shm_writer'] = write_live_planner_shm(
                         mailbox / 'live_planner_local.shm',
                         snapshot,
@@ -1130,8 +1156,6 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 resume_revision = state['revision'] if request == state['request'] else 0
                 state['map_key'] = key
                 state['prev_T_world_odom'] = np.array(curr_T, dtype=float, copy=True)
-                if state['child']:
-                    state['child'].close()
                 plan_coordinator.on_request_changed(None)
                 state.update(request=request, child=None, revision=resume_revision, reference_stamp=None,
                              route_sent=False, future=None, route=None, last_attempt=0.0, handoff=None,
@@ -1267,6 +1291,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
     finally:
         if state['child']:
             state['child'].close()
+        if state['live_shm_writer'] is not None:
+            state['live_shm_writer'].close()
         plan_coordinator.shutdown(wait=True)
         snapshot_pool.shutdown(wait=True, cancel_futures=True)
         node.destroy_node()

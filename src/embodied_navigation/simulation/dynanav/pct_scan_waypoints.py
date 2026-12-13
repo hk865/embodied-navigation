@@ -21,7 +21,7 @@ from embodied_navigation.localization_mapping.verified_map.live_shm import (
     LivePlannerShm,
 )
 from embodied_navigation.navigation.continuous_follower import ContinuousFollower
-from embodied_navigation.planning.scan_handoff import MapSliceCursor
+from embodied_navigation.planning.scan_handoff import MapSliceCursor, map_token
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
 from embodied_navigation.simulation.dynanav.planner_map_bridge import PlannerMapBridge, check_trajectory
 
@@ -85,12 +85,16 @@ class ContinuousScanFollower(ContinuousFollower):
             return False
         shm_path = self.mailbox / "live_planner_local.shm"
         if shm_path.is_file():
-            reader = getattr(self, "_live_shm_reader", None)
-            if reader is None:
-                reader = LivePlannerShm(shm_path, readonly=True)
-                self._live_shm_reader = reader
-            shm_state = reader.read_latest()
-            if shm_state is not None and (int(shm_state.get("flags", 0)) & FLAG_REPROJECT_REQUIRED):
+            # 跨分辨率发布可替换映射。每次切片变更只读取当前文件，拒绝旧代回执。
+            reader = LivePlannerShm(shm_path, readonly=True)
+            try:
+                shm_state = reader.read_latest()
+            except OSError:
+                return False
+            finally:
+                reader.close()
+            if (shm_state is None or shm_state["flags"] & FLAG_REPROJECT_REQUIRED
+                    or shm_state["map_token"] != map_token(new_key)):
                 return False
         active_bridge = bridge if bridge is not None else getattr(self, "_hot_bridge", None)
         if active_bridge is None:

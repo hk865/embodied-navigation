@@ -17,6 +17,7 @@ which is included as part of this source code package.
 #include "vio.h"
 #include "preprocess.h"
 #include "ordered_ingress.h"
+#include "control_consistency.h"
 #include "pending_pair.h"
 #include "complete_scan.h"
 #include "fast_livo2_core/backend/snapshot_bridge.hpp"
@@ -290,9 +291,9 @@ class LIVMapper {
     double control_residual_divergence_mps = 1.2;
     double control_divergence_window_s = 0.30;
     std::mutex mtx_cmd_vel;
-    double cmd_vx_ = 0.0, cmd_vy_ = 0.0, cmd_wz_ = 0.0;
-    double cmd_vel_recv_wall_s_ = -1.0;
-    double control_div_start_s_ = -1.0;
+    live_frontend::CommandHistory command_history_;
+    live_frontend::ControlConsistency control_guard_;
+    void applyControlPrior();
     embodied_navigation::live_map_shm::LiveFrontendFeaturesReader lvft_reader_;
     embodied_navigation::live_map_shm::LiveFrontendFeaturesSnapshot lvft_snap_;
     void cmd_vel_cbk(const geometry_msgs::msg::Twist::ConstSharedPtr &msg_in);

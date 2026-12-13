@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
 import math
 from typing import Literal, Mapping, Optional, Protocol, Tuple
 
 import numpy as np
 
 from embodied_navigation.common.geometry.lie import hat
+from embodied_navigation.localization_mapping.verified_map.track_geometry import track_box, track_knots
 
 
 Vec3 = Tuple[float, float, float]
@@ -205,14 +205,7 @@ class _Forecast:
     half_life_s: float
 
     def box(self, stamp):
-        last, lower, upper = self.knots[0]
-        for tick, lo, hi in self.knots[1:]:
-            if stamp <= tick:
-                ratio = (stamp - last) / (tick - last)
-                return lower + ratio * (lo - lower), upper + ratio * (hi - upper)
-            last, lower, upper = tick, lo, hi
-        offset = np.asarray(self.track.velocity_W) * ((stamp - last) * 1e-9)
-        return lower + offset, upper + offset
+        return track_box(self.knots, self.track.velocity_W, stamp)
 
 
 def _intersects(p0, p1, lo0, hi0, lo1, hi1):
@@ -250,21 +243,14 @@ class DynamicClearance:
         for track in tracks:
             if track.available_ns > as_of_ns or track.measured_ns > as_of_ns or track.state == "evicted":
                 continue
-            corners = np.array(list(product(*zip(*track.local_box))))
-            anchor = anchors[track.anchor_id]
-            pose = np.asarray(getattr(anchor, "T_W_K", anchor), dtype=float)
-            corners = corners @ pose[:3, :3].T + pose[:3, 3]
-            knots = [(track.measured_ns, corners.min(axis=0), corners.max(axis=0))]
-            for tick, lower, upper in track.forecast:
-                if tick > knots[-1][0]:
-                    knots.append((tick, np.asarray(lower), np.asarray(upper)))
+            knots = track_knots(track, anchors[track.anchor_id])
             pad = np.zeros(3)
             if track.covariance is not None:
                 dim = math.isqrt(len(track.covariance))
                 cov = _covariance(track.covariance, dim)
                 pad = k * np.sqrt(np.maximum(0., np.diag(cov)[:3]))
             initial, half = policies.get(track.instance_id, (1., half_life_s))
-            predictions.append(_Forecast(track, tuple(knots), pad, initial, half))
+            predictions.append(_Forecast(track, knots, pad, initial, half))
         self.predictions = tuple(predictions)
 
     def sweep(self, start, end, start_ns, end_ns, *, radius_m, height_m,

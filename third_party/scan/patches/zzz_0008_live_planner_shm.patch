@@ -1,0 +1,284 @@
+--- a/third_party/scan/plan_env/include/plan_env/planner_voxel_block.h
++++ b/third_party/scan/plan_env/include/plan_env/planner_voxel_block.h
+@@ -1,4 +1,6 @@
+ #pragma once
+ #include <Eigen/Core>
++#include "live_map_shm.hpp"
++#include <utility>
+ #include <algorithm>
+ #include <array>
+@@ -10,5 +12,5 @@
+ #include <vector>
+
+-// 每个请求独占一个不可变局部块，缺失和块外都返回未知。
++// 只在回调边界更换快照。一次搜索、优化和回执始终使用同一代局部块。
+ class PlannerVoxelBlock {
+   public:
+@@ -19,4 +21,37 @@
+     Eigen::Vector3d extent() const {
+         return resolution_ * Eigen::Vector3d(size_[0], size_[1], size_[2]);
++    }
++
++    void configureLive(const std::string &path, double radius, double up, double down) {
++        path_ = path;
++        radius_ = std::max(0., radius);
++        up_ = std::max(0., up);
++        down_ = std::max(0., down);
++    }
++
++    uint64_t generation() const { return live_.generation; }
++    uint64_t poseRevision() const { return live_.pose_revision; }
++
++    bool refresh(int64_t odometry_ns) {
++        if (path_.empty()) return false;
++        odometry_ns_ = odometry_ns;
++        if (!reader_.is_open() && !reader_.open(path_)) return false;
++        embodied_navigation::live_map_shm::LivePlannerSnapshot next;
++        if (!reader_.read_latest(next, seen_)) return false;
++        seen_ = next.generation;
++        if (next.flags & embodied_navigation::live_map_shm::kFlagReprojectRequired)
++            return false;
++        if (next.raw.size() > 16000000 || next.as_of_ns < 0) return false;
++        for (const auto &track : next.tracks) {
++            for (double x : track.pos_xyz) if (!std::isfinite(x)) return false;
++            for (double x : track.forecast_xyz) if (!std::isfinite(x)) return false;
++            for (double x : track.half_axes) if (!std::isfinite(x) || x < 0.) return false;
++        }
++        origin_ = Eigen::Map<const Eigen::Vector3d>(next.origin_xyz.data());
++        resolution_ = next.voxel_m;
++        size_ = next.shape;
++        token = next.map_token;
++        live_ = std::move(next);
++        return true;
+     }
+
+@@ -48,6 +83,6 @@
+     }
+
+-    int query(const Eigen::Vector3d &p, bool inflated) const {
+-        if (token.empty()) return -1;
++    int query(const Eigen::Vector3d &p, bool inflated, double ahead_s = 0.) const {
++        if (!generation() && token.empty()) return -1;
+         const Eigen::Array3d index = ((p - origin_) / resolution_).array().floor();
+         for (unsigned int i = 0; i < 3; ++i)
+@@ -55,9 +90,69 @@
+         size_t address = (static_cast<size_t>(index.x()) * size_[1] +
+                           static_cast<size_t>(index.y())) * size_[2] + static_cast<size_t>(index.z());
++        if (generation()) {
++            const int label = inflated ? live_.inflated[address] : live_.raw[address];
++            if (label != 0 || !inflated) return label;
++            return intersectsTrack(p, ahead_s) ? 1 : 0;
++        }
+         if (inflated) address += labels_.size() / 2;
+         return labels_[address];
+     }
+
++    // 距离场已由单圆柱膨胀。按同层体素中心做双线性插值，未知区仍由三态碰撞检查裁决。
++    void addEsdfCost(const Eigen::Vector3d &p, double clearance, double &cost,
++                     Eigen::Ref<Eigen::Vector3d> gradient) const {
++        if (!generation()) return;
++        const Eigen::Array3d u = (p - origin_).array() / resolution_ - Eigen::Array3d(.5, .5, 0.);
++        if (!(u.x() >= 0 && u.x() + 1 < size_[0] && u.y() >= 0 && u.y() + 1 < size_[1] &&
++              u.z() >= 0 && u.z() < size_[2])) return;
++        const size_t dx = size_[1] * size_[2], dy = size_[2];
++        const size_t i = size_t(u.x()) * dx + size_t(u.y()) * dy + size_t(u.z());
++        for (size_t j : {i, i + dx, i + dy, i + dx + dy})
++            if (live_.inflated[j] < 0 || !std::isfinite(live_.esdf[j]) || live_.esdf[j] < 0)
++                return;
++        const double a = live_.esdf[i], b = live_.esdf[i + dx];
++        const double c = live_.esdf[i + dy], d = live_.esdf[i + dx + dy];
++        const double x = u.x() - std::floor(u.x()), y = u.y() - std::floor(u.y());
++        const double cross = a - b - c + d;
++        const double gap = clearance - (a + (b - a) * x + (c - a) * y + cross * x * y);
++        if (gap <= 0) return;
++        cost += gap * gap * gap;
++        gradient.head<2>() -= (3 * gap * gap / resolution_) *
++            Eigen::Vector2d(b - a + y * cross, c - a + x * cross);
++    }
++
+   private:
++    // 当前时刻来自源里程计。候选曲线和执行中轨迹额外叠加各自的到达时间。
++    bool intersectsTrack(const Eigen::Vector3d &p, double ahead_s) const {
++        if (live_.tracks.empty()) return false;
++        constexpr double times[] = {0., .5, 1., 1.5, 2., 3.};
++        const int64_t now = std::max(odometry_ns_, live_.as_of_ns);
++        const double age = (now - live_.as_of_ns) * 1e-9 + ahead_s;
++        const double t = std::clamp(age, 0., times[5]);
++        size_t k = 0;
++        while (t > times[k + 1]) ++k;
++        const double alpha = (t - times[k]) / (times[k + 1] - times[k]);
++        for (const auto &track : live_.tracks) {
++            if (track.valid_until_ns >= 0 &&
++                (now > track.valid_until_ns || ahead_s > (track.valid_until_ns - now) * 1e-9))
++                continue;
++            const Eigen::Map<const Eigen::Vector3d> lo(
++                k == 0 ? track.pos_xyz : track.forecast_xyz + 3 * (k - 1));
++            const Eigen::Map<const Eigen::Vector3d> hi(track.forecast_xyz + 3 * k);
++            const Eigen::Map<const Eigen::Vector3d> half(track.half_axes);
++            const Eigen::Vector3d delta = p - (lo + alpha * (hi - lo));
++            if (delta.z() > half.z() + up_ || delta.z() < -half.z() - down_) continue;
++            if ((delta.head<2>().cwiseAbs() - half.head<2>()).cwiseMax(0.).squaredNorm()
++                <= radius_ * radius_) return true;
++        }
++        return false;
++    }
++
++    embodied_navigation::live_map_shm::LivePlannerShmReader reader_;
++    embodied_navigation::live_map_shm::LivePlannerSnapshot live_;
++    std::string path_;
++    uint64_t seen_ = 0;
++    int64_t odometry_ns_ = 0;
++    double radius_ = 0., up_ = 0., down_ = 0.;
+     Eigen::Vector3d origin_;
+     double resolution_;
+--- a/third_party/scan/plan_env/include/plan_env/grid_map.h
++++ b/third_party/scan/plan_env/include/plan_env/grid_map.h
+@@ -175,5 +175,6 @@
+     inline int getOccupancy(Eigen::Vector3d pos);
+     inline int getOccupancy(Eigen::Vector3i id);
+-    inline int getInflateOccupancy(Eigen::Vector3d pos, double yaw, VoxelQuery *detail = nullptr);
++    inline int getInflateOccupancy(Eigen::Vector3d pos, double yaw, VoxelQuery *detail = nullptr,
++                                    double ahead_s = 0.);
+     void traceRejectedOccupancy(const VoxelQuery &query, const char *stage, double candidate_t,
+                                 double interval, const Eigen::MatrixXd &control_points,
+@@ -198,4 +199,12 @@
+     void initMap(rclcpp::Node *node);
+     const std::string &consumedMapToken() const { return planner_block_.token; }
++    void refreshPlannerMap(int64_t stamp_ns, uint64_t &revision) {
++        planner_block_.refresh(stamp_ns);
++        if (planner_block_.generation()) revision = planner_block_.poseRevision();
++    }
++    void addEsdfCost(const Eigen::Vector3d &p, double clearance, double &cost,
++                     Eigen::Ref<Eigen::Vector3d> gradient) const {
++        planner_block_.addEsdfCost(p, clearance, cost, gradient);
++    }
+
+     void publishMap();
+@@ -267,5 +276,6 @@
+     inline void inflatePoint(const Eigen::Vector3i &pt, int inf_step_xy, int inf_step_z_up,
+                              int inf_step_z_down, vector<Eigen::Vector3i> &pts);
+-    inline int getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char> &buffer);
++    inline int getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char> &buffer,
++                                             double ahead_s);
+     inline int getLocalIndex(int id, int dim) const;
+     inline int toAddressLocal(const Eigen::Vector3i &id_l) const;
+@@ -426,5 +436,6 @@
+ }
+
+-inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw, VoxelQuery *detail) {
++inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw, VoxelQuery *detail,
++                                        double ahead_s) {
+     // yaw is the body heading in radians (world frame); the footprint is modelled
+     // as two inflated circles ("double cylinder") offset by double_cylinder_offset_.
+@@ -433,5 +444,5 @@
+     Eigen::Vector3d rear = pos - mp_.double_cylinder_offset_ * heading;
+
+-    int front_occ = getInflateOccupancyFromBuffer(front, md_.occupancy_buffer_inflate_);
++    int front_occ = getInflateOccupancyFromBuffer(front, md_.occupancy_buffer_inflate_, ahead_s);
+     if (detail) {
+         detail->position = pos;
+@@ -445,5 +456,5 @@
+         return front_occ;
+
+-    int rear_occ = getInflateOccupancyFromBuffer(rear, md_.occupancy_buffer_inflate_);
++    int rear_occ = getInflateOccupancyFromBuffer(rear, md_.occupancy_buffer_inflate_, ahead_s);
+     if (detail) {
+         detail->rear_result = rear_occ;
+@@ -454,6 +465,6 @@
+
+ inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos,
+-                                                  const std::vector<char> &buffer) {
+-    if (planner_slice_required_ || !planner_block_.token.empty()) return planner_block_.query(pos, true);
++                                                  const std::vector<char> &buffer, double ahead_s) {
++    if (planner_slice_required_ || !planner_block_.token.empty()) return planner_block_.query(pos, true, ahead_s);
+     if (!isInMap(pos))
+         return -1;
+--- a/third_party/scan/plan_env/src/grid_map.cpp
++++ b/third_party/scan/plan_env/src/grid_map.cpp
+@@ -44,5 +44,7 @@
+     load_parameter(node_, "grid_map.planner_voxel_block", block_path, std::string());
+     load_parameter(node_, "grid_map.planner_slice_required", planner_slice_required_, false);
+-    if (!block_path.empty()) planner_block_.load(block_path);
++    std::string live_path;
++    load_parameter(node_, "grid_map.live_planner_shm", live_path, std::string());
++    if (live_path.empty() && !block_path.empty()) planner_block_.load(block_path);
+     std::string trace_path;
+     int trace_events, trace_bytes;
+@@ -80,4 +82,9 @@
+     load_parameter(node_, "grid_map.double_cylinder_radius", mp_.double_cylinder_radius_, -1.0);
+     load_parameter(node_, "grid_map.double_cylinder_offset", mp_.double_cylinder_offset_, 0.0);
++    if (!live_path.empty()) {
++        planner_slice_required_ = true;
++        planner_block_.configureLive(live_path, mp_.double_cylinder_radius_,
++                                     mp_.obstacles_inflation_z_up, mp_.obstacles_inflation_z_down);
++    }
+     load_parameter(node_, "grid_map.map_sliding_en", mp_.map_sliding_en_, true);
+     load_parameter(node_, "grid_map.map_sliding_thresh", mp_.map_sliding_thresh_, mp_.resolution_);
+@@ -1350,4 +1357,6 @@
+         // Keep the accepted snapshot fixed until its actual inputs are consumed.
+         if (rotation_pending_request_ && rotation_pending_request_ != message) return;
++        // 独立旋转查询可能先于同帧的状态机里程计回调到达。
++        if (input_has_body_) planner_block_.refresh(rclcpp::Time(input_body_pose_.header.stamp).nanoseconds());
+         if (planner_slice_required_ && planner_block_.token.empty()) throw std::invalid_argument("planner_slice_unavailable");
+         if (!planner_block_.token.empty()) {
+--- a/third_party/scan/plan_manage/src/scan_replan_fsm.cpp
++++ b/third_party/scan/plan_manage/src/scan_replan_fsm.cpp
+@@ -248,4 +248,5 @@
+     planner_manager_.reset(new SCANPlannerManager);
+     planner_manager_->initPlanModules(node_, visualization_);
++    planner_manager_->grid_map_->refreshPlannerMap(last_odom_stamp_ns_, localization_generation_);
+
+     /* callback */
+@@ -550,4 +551,5 @@
+
+ void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg) {
++    planner_manager_->grid_map_->refreshPlannerMap(last_odom_stamp_ns_, localization_generation_);
+     if (navi_mode_ != NAVI_MODE::REFERENCE_PATH)
+         return;
+@@ -683,4 +685,5 @@
+ void SCANReplanFSM::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg) {
+     last_odom_stamp_ns_ = rclcpp::Time(msg->header.stamp).nanoseconds();
++    planner_manager_->grid_map_->refreshPlannerMap(last_odom_stamp_ns_, localization_generation_);
+     last_odom_frame_id_ = msg->header.frame_id;
+     last_odom_receive_time_ = std::chrono::steady_clock::now();
+@@ -865,4 +868,5 @@
+
+ void SCANReplanFSM::execFSMCallback() {
++    planner_manager_->grid_map_->refreshPlannerMap(last_odom_stamp_ns_, localization_generation_);
+     updateLocalTrajTimeFreeze();
+     if (!mode3ReferenceUsable() && exec_state_ != EMERGENCY_STOP && exec_state_ != INIT) {
+@@ -1108,4 +1112,5 @@
+
+ void SCANReplanFSM::checkCollisionCallback() {
++    planner_manager_->grid_map_->refreshPlannerMap(last_odom_stamp_ns_, localization_generation_);
+     updateLocalTrajTimeFreeze();
+
+@@ -1129,5 +1134,5 @@
+         Eigen::Vector3d pos_next =
+             info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
+-        if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next))) {
++        if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next), nullptr, t - t_cur)) {
+             if (planFromCurrentTraj()) // Make a chance
+             {
+--- a/third_party/scan/bspline_opt/src/bspline_optimizer.cpp
++++ b/third_party/scan/bspline_opt/src/bspline_optimizer.cpp
+@@ -413,4 +413,5 @@
+     /*** calculate distance cost and gradient ***/
+     for (auto i = order_; i < end_idx; ++i) {
++        grid_map_->addEsdfCost(q.col(i), cps_.clearance, cost, gradient.col(i));
+         for (size_t j = 0; j < cps_.direction[i].size(); ++j) {
+             double dist = (cps_.points.col(i) - cps_.base_point[i][j]).dot(cps_.direction[i][j]);
+@@ -954,5 +955,5 @@
+                 Eigen::Vector3d pos_next = traj.evaluateDeBoorT(std::min(t + t_step, tmp));
+                 VoxelQuery query;
+-                flag_occ = grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next), &query);
++                flag_occ = grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next), &query, t - tm);
+                 if (flag_occ) {
+                     //cout << "hit_obs, t=" << t << " P=" << traj.evaluateDeBoorT(t).transpose() << endl;
+@@ -1050,5 +1051,5 @@
+             Eigen::Vector3d pos_next = traj.evaluateDeBoorT(std::min(t + t_step, tmp));
+             VoxelQuery query;
+-            if (grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next), &query)) {
++            if (grid_map_->getInflateOccupancy(pos, estimateSegmentYaw(pos, pos_next), &query, t - tm)) {
+                 grid_map_->traceRejectedOccupancy(query, "refine", t,
+                                                  bspline_interval_, cps_.points, pos_next);

@@ -8,12 +8,14 @@ import json
 import math
 from pathlib import Path
 import struct
+import tempfile
 from typing import Optional, Union
 
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
 from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.localization_mapping.verified_map.track_geometry import live_tracks, track_box
 from embodied_navigation.planning.map_view import PlannerMapView, SnapshotKey, UnifiedMapView, snapshot_from_dict
 from embodied_navigation.planning.scan_handoff import MapSliceCursor, map_token
 
@@ -174,11 +176,14 @@ class PlannerMapBridge:
         return self.current
 
 
+LOCAL_EXTENT_M = (5., 5., 2.5)
+
+
 def _compute_voxel_arrays(snapshot, center_xyz):
     """计算局部 10×10×5 米原始三态体素与三维机身膨胀占据体素。"""
     step = snapshot.voxels.voxel_m
     origin = np.asarray(snapshot.grid_origin_W)
-    extent = np.asarray((5., 5., 2.5))
+    extent = np.asarray(LOCAL_EXTENT_M)
     center = np.asarray(center_xyz)
     low = np.floor((center - extent - origin) / step).astype(int)
     high = np.ceil((center + extent - origin) / step).astype(int)
@@ -240,27 +245,24 @@ def write_voxel_block(path, snapshot, center_xyz):
 def _serialize_dynamic_tracks(snapshot):
     """将快照中的动态轨迹转为共享内存字典列表。"""
     tracks = []
-    for idx, track in enumerate(getattr(snapshot, "dynamic_tracks", ()) or ()):
-        if hasattr(track, "local_box"):
-            bmin, bmax = track.local_box
-            pos_xyz = ((bmin[0] + bmax[0]) * 0.5, (bmin[1] + bmax[1]) * 0.5, (bmin[2] + bmax[2]) * 0.5)
-            half_axes = (
-                max(0.05, (bmax[0] - bmin[0]) * 0.5),
-                max(0.05, (bmax[1] - bmin[1]) * 0.5),
-                max(0.05, (bmax[2] - bmin[2]) * 0.5),
-            )
-            forecast_xyz = tuple(item[1] for item in (getattr(track, "forecast", ()) or ()) if len(item) >= 2)
-            tracks.append({
-                "instance_id": getattr(track, "instance_id", str(idx)),
-                "valid_until_ns": getattr(track, "valid_until_ns", -1),
-                "pos_xyz": pos_xyz,
-                "vel_xyz": getattr(track, "velocity_W", (0.0, 0.0, 0.0)),
-                "half_axes": half_axes,
-                "forecast_xyz": forecast_xyz,
-            })
-        elif isinstance(track, Mapping):
-            tracks.append(dict(track))
+    for track, knots in live_tracks(snapshot):
+        centers = []
+        half_axes = np.full(3, .05)
+        for dt_ms in (0, 500, 1000, 1500, 2000, 3000):
+            tick = snapshot.key.as_of_ns + dt_ms * 1_000_000
+            lower, upper = track_box(knots, track.velocity_W, tick)
+            centers.append((lower + upper) * .5)
+            half_axes = np.maximum(half_axes, (upper - lower) * .5)
+        tracks.append(dict(instance_id=track.instance_id, valid_until_ns=track.valid_until_ns,
+                           pos_xyz=centers[0], vel_xyz=track.velocity_W,
+                           half_axes=half_axes, forecast_xyz=centers[1:]))
     return tracks
+
+
+def live_planner_capacity(snapshot):
+    """窗口跨过网格边界时每轴最多多占一格，同一分辨率始终复用映射。"""
+    step = snapshot.voxels.voxel_m
+    return max(600_000, math.prod(math.ceil(2 * extent / step) + 1 for extent in LOCAL_EXTENT_M))
 
 
 def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required: bool = False, writer=None):
@@ -276,22 +278,12 @@ def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required
             esdf[:, :, z] = distance_transform_edt(layer != 1).astype(np.float32) * np.float32(step)
         else:
             esdf[:, :, z] = clear_default
-    n_cells = int(raw.size)
-    if writer is None or int(writer.max_cells) < n_cells:
-        if writer is not None and getattr(writer, "_mmap", None) is not None:
-            writer._mmap.close()
-            os_close_fd = getattr(writer, "_fd", None)
-            if os_close_fd is not None:
-                import os
-                os.close(os_close_fd)
-            writer._mmap = None
-            writer._fd = None
-        writer = LivePlannerShm(shm_path, max_cells=max(600_000, n_cells + 65_536))
-    key = getattr(snapshot, "key", None)
+    key = snapshot.key
     origin_world = origin + low * step
-    writer.write_slot(
-        pose_revision=int(getattr(key, "pose_revision", 0)),
-        as_of_ns=int(getattr(key, "as_of_ns", 0)),
+    slot = dict(
+        map_token=map_token(asdict(key)),
+        pose_revision=key.pose_revision,
+        as_of_ns=key.as_of_ns,
         origin_xyz=(float(origin_world[0]), float(origin_world[1]), float(origin_world[2])),
         voxel_m=float(step),
         raw=raw,
@@ -300,7 +292,25 @@ def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required
         tracks=_serialize_dynamic_tracks(snapshot),
         reproject_required=bool(reproject_required),
     )
-    return writer
+    capacity = live_planner_capacity(snapshot)
+    if writer is not None and writer.max_cells >= capacity:
+        writer.write_slot(**slot)
+        return writer
+    # 首次发布或跨分辨率扩容时，先填满新文件再原子替换。旧读者持有的映射不会被截短。
+    path = Path(shm_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        replacement = LivePlannerShm(Path(tmp) / path.name, max_cells=capacity)
+        try:
+            replacement.write_slot(**slot)
+            replacement.path.replace(path)
+            replacement.path = path
+        except Exception:
+            replacement.close()
+            raise
+    if writer is not None:
+        writer.close()
+    return replacement
 
 
 def _static_segment(snapshot, p, q, covariances, extra_radius):

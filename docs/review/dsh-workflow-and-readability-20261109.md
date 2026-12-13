@@ -701,7 +701,7 @@ docstring 说"反投影到 Go2 IMU 帧"，返回的点其实是相机射线旋�
 | D21 | `localization_mapping/backend/README.md` | 承认 `backend/run.py:3` 里 `-m localization.backend.run` 是旧路径，但没改代码（一行的事，留着继续误导） | `backend/run.py:3` |
 | D22 | `scripts/run_dynanav_lio.sh` usage 文本：`--observer-namespace /dynanav/lio_comparison` | 默认值已是 `/dynanav/lio_observer` | `run_dynanav_lio.sh:36` vs usage 行 |
 
-**核对为准确、无需改的文档**（可作为正面例子）：`launch/README.md`、`launch/launch/README.md`、`simulation/launch/README.md`（屏障 30 s 语义）、`simulation/world/README.md`、`planning/launch/README.md`、`planning/pct/README.md`（import 即执行）、`control/launch/README.md`、`robot/unitree/policy/README.md:8`（247D 仅诊断）、`evaluation/README.md:17`、`control/safety/README.md` 的阈值、`docs/verification/*` 的数字（54/62、exit 2、15 组件 exit 0、1330/798/797/57580 等逐项一致）；`perception/README.md:16` 的重复几何参数（3/0.5 s/300 s/200k/8）、`mapping/README.md` 的 0.08 m/8M、`semantic_mapping/README.md` 的容量界、`sensors/README.md` 的 24 slot/16 frame/32 MiB、`person_mask_propagation` 的"5 项注入 flow 测试"均与代码一致。链接层面：367 条相对链接**无真实断链**，159 条 `/media/...` 绝对链接在本机全部可解析（但不可移植）。
+**核对为准确、无需改的文档**（可作为正面例子）：`launch/README.md`、`launch/launch/README.md`、`simulation/launch/README.md`（屏障 30 s 语义）、`simulation/world/README.md`、`planning/launch/README.md`、`planning/pct/README.md`（import 即执行）、`control/launch/README.md`、`robot/unitree/policy/README.md:8`（247D 仅诊断）、`evaluation/README.md:17`、`control/safety/README.md` 的阈值、`docs/verification/*` 的数字（54/62、exit 2、15 组件 exit 0、1330/798/797/57580 等逐项一致）；`perception/README.md:16` 的重复几何参数（3/0.5 s/300 s/200k/8）、`mapping/README.md` 的 0.08 m/8M、`semantic_mapping/README.md` 的容量界、`sensors/README.md` 的 24 slot/16 frame/32 MiB、`person_mask_propagation` 的"5 项注入 flow 测试"均与代码一致。链接层面：367 条相对链接**无真实断链**，159 条 外接卷绝对链接在本机全部可解析（但不可移植）。
 
 ---
 

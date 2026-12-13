@@ -1,22 +1,24 @@
-"""The raw-cloud sampling policy in the artifact sampler is bounded and covers the run."""
+"""验证原始点云采样策略的数量上限和运行时段覆盖率。"""
 
 import ast
 import math
+import subprocess
 from pathlib import Path
-
-SAMPLER = Path(
-    "/home/hyh001/projects/1.Project/embodied-navigation/.dsh-subagents/"
-    "dsh-full-building-exploration-20261110/livo_yaw_sampler.py"
-)
 
 
 def load_policy():
-    tree = ast.parse(SAMPLER.read_text(encoding="utf-8"))
+    # 历史采样器由各工作树共享，位于主检出的本地运行目录。
+    git_dir = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=Path(__file__).parent, text=True,
+    ).strip()
+    sampler = Path(git_dir).parent / ".dsh-subagents/dsh-full-building-exploration-20261110/livo_yaw_sampler.py"
+    tree = ast.parse(sampler.read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "should_save_raw":
             module = ast.Module(body=[node], type_ignores=[])
             namespace = {"math": math}
-            exec(compile(module, str(SAMPLER), "exec"), namespace)
+            exec(compile(module, str(sampler), "exec"), namespace)
             return namespace["should_save_raw"]
     raise AssertionError("should_save_raw not found in the sampler artifact")
 

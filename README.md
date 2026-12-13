@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-13 本地实验分支 `exp/live-map-astra-cpp-fusion` 在 `f136d54` 上接入 LVFT 与 LVPL。见[构建与验证报告](experiments/live-map-astra-cpp-fusion/REPORT.md)。`--frontend live_frontend` 选择实验前端，`--frontend fast_livo2` 保留回退入口。以下历史基线与本实验分开记录。
+
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 
 Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat-Sim HM3D** cognitive/memory benchmarks): simulated sensors → FAST-LIVO2 frontend + V1–V4 Planar BA / dynamic SLAM backend + proprioceptive joint EKF → PCT global + native SCAN local planning → RouteTracker → RoboGauge MoE-CTS locomotion, topped by a unified Embodied Agent runtime (`agent/`), 3D/4D hierarchical hybrid memory (`semantic_mapping/`), offline 3D mesh reconstruction (`offline_recon_assets/`), and multi-camera visualization (`visualization/`).

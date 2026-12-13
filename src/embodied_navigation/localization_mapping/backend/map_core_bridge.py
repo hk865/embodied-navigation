@@ -18,6 +18,25 @@ from .map_store import _map_lock
 from .surfaces import historical_plane_covariance, model_surfaces
 
 
+def frontend_health_flags(health, key, frontend_epoch):
+    """只允许同代、同一传感器时窗内有效的后端协方差激活静态先验。"""
+    from ..verified_map.live_shm import HEALTH_COVARIANCE_VALID, HEALTH_DEGRADED_LIDAR, HEALTH_DEGRADED_VIO
+
+    if health is None:
+        return 0
+    flags = 0
+    # 关键帧 epoch 来自前端启动时间，独立于地图会话的 epoch。
+    if (health.covariance_valid and health.epoch == frontend_epoch and health.pose_revision == key.pose_revision
+            and health.available_ns <= key.as_of_ns
+            and (health.valid_until_ns is None or key.as_of_ns <= health.valid_until_ns)):
+        flags |= HEALTH_COVARIANCE_VALID
+    if health.degradation_type == "degraded_lidar":
+        flags |= HEALTH_DEGRADED_LIDAR
+    if health.tracking_status_after_aid in ("degraded", "lost"):
+        flags |= HEALTH_DEGRADED_VIO
+    return flags
+
+
 class SnapshotKey(Protocol):
     map_id: str
     session_id: str
@@ -367,14 +386,25 @@ class MapCoreBridge:
         range_sigma_m=0.03,
         writer=None,
     ):
-        """将当前已验证表面与动态剔除盒零拷贝写入前端共享内存（LVFT），并返回可复用的写入器。"""
+        """将当前已验证表面与世界系动态剔除盒写入前端共享内存，返回可复用的写入器。"""
         from ..verified_map.live_shm import LiveFrontendFeaturesShm
+        from ..verified_map.track_geometry import live_tracks, track_box
 
         snapshot = self.reference()
-        surfaces = []
+        if writer is None:
+            writer = LiveFrontendFeaturesShm(shm_path)
+        # 容量受限时优先保留附近可用的静态面，避免按全图格序截断后只剩远处或未知面。
+        nearby = []
         for surface in snapshot.surfaces:
             if surface.state != "verified":
                 continue
+            low, high = surface.support_bounds_W
+            distance_sq = sum(max(a - v, v - b, 0.) ** 2 for a, v, b in zip(low, center_xyz, high))
+            if distance_sq <= radius_m ** 2:
+                nearby.append((surface.static_prior <= .5, distance_sq, surface))
+        nearby.sort(key=lambda item: item[:2])
+        surfaces = []
+        for _, _, surface in nearby[:writer.max_surfaces]:
             cov = surface.plane_cov
             if cov is None:
                 cov = historical_plane_covariance(surface, snapshot, range_sigma_m)
@@ -391,15 +421,14 @@ class MapCoreBridge:
                 "capture_watermark": len({part.evidence.capture_id for part in surface.contributions}),
             })
         dynamic_boxes = []
-        for track in getattr(snapshot, "dynamic_tracks", ()) or ():
+        for track, knots in live_tracks(snapshot):
+            lower, upper = track_box(knots, track.velocity_W, snapshot.key.as_of_ns)
             dynamic_boxes.append({
-                "bounds_min": track.local_box[0],
-                "bounds_max": track.local_box[1],
+                "bounds_min": lower,
+                "bounds_max": upper,
                 "vel_xyz": track.velocity_W,
                 "valid_until_ns": (-1 if track.valid_until_ns is None else int(track.valid_until_ns)),
             })
-        if writer is None:
-            writer = LiveFrontendFeaturesShm(shm_path)
         writer.write_slot(
             pose_revision=snapshot.key.pose_revision,
             as_of_ns=snapshot.key.as_of_ns,

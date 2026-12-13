@@ -14,6 +14,7 @@ which is included as part of this source code package.
 #define VOXEL_MAP_H_
 
 #include "common_lib.h"
+#include "live_surface_frame.hpp"
 #include <Eigen/Dense>
 #include <fstream>
 #include <math.h>
@@ -203,6 +204,7 @@ class VoxelMapManager {
   public:
     VoxelMapManager() = default;
     VoxelMapConfig config_setting_;
+    embodied_navigation::live_frontend::LiveSurfaceFrame live_frame_;
     int current_frame_id_ = 0;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
     std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;

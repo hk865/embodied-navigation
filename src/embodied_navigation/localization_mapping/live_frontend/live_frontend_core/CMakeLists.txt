@@ -91,6 +91,7 @@ add_library(live_frontend_core SHARED
   src/vio.cpp
   src/visual_point.cpp
   src/voxel_map.cpp
+  src/live_surface_frame.cpp
   src/utils.cpp
 )
 
@@ -160,6 +161,10 @@ install(TARGETS live_frontend_core
 )
 install(DIRECTORY include/
   DESTINATION include
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../live_map_shm/live_map_shm.hpp
+  DESTINATION include/fast_livo2_core
 )
 
 ament_export_targets(live_frontend_core HAS_LIBRARY_TARGET)
