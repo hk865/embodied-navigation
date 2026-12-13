@@ -1,6 +1,12 @@
-# 全分支架构图谱与数据流排障索引（2026-12-11 说明）
+# 全分支架构图谱与数据流排障索引（2026-12-12 更新）
 
-2026-12-11 盘点。固定基线 `main @ 03189e4`，候选 `refactor/orthogonal-core-and-perf @ 2e44f0b`，由用户审阅是否快进。01–04 篇为 12-03 分支图谱，下列现行架构与文件定位适用于候选代码头：
+2026-12-12 盘点。固定基线 `main @ 20019d7`（已完成 4-Wave 正交重构与停前门禁退役的合入）。01–04 篇为 12-03 分支图谱；**新增第 05 篇 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) 系统梳理 `main @ 20019d7` 之上并行开发的四分支统一可信地图技术栈**（目前尚未合入 `main`）：
+
+- **四分支统一可信地图技术栈总览（基于 `main @ 20019d7`，2026-12-12 冻结并行施工，详述见 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md)）**：
+  - **单向无环底座（`feat/verified-map-core @ 2893b73`）**：`VerifiedMapCore` 作为唯一权威写入者，以追加日志 `SpatioTemporalMemoryLog` / `map_events.py` 与 `SnapshotKey` 不可变切片固定地图事实；10 标量 `float64` 点矩实现同桶 $O(1)$ 合同变换与跨体素边界精确重分桶；截断对数几率 `[-3.5, +3.5]` 驱动 `candidate`/`verified`/`tentative`/`evicted` 四态门控、`planning_effect` 映射及 9-DoF / Khronos 对象存在段。
+  - **退化自适应 SLAM（`feat/degeneracy-adaptive-slam @ 9a4b8e3`）**：在 `localization_mapping/backend/` 落地 6-DoF 白化尺度 $D = \operatorname{diag}(\ell_0^{-1} I_3, I_3)$（$\ell_0=2.0\text{ m}$）、共享面 3×3 Schur 消元 $\widetilde{H}_{\text{geom,eff}}$ 与三矩阵分离、`PoseHealth` 契约、单次证据选点、弱向模态调度、原始射线建档及 FAST-LIVO2 原生自适应证据补丁（`0013-adaptive-scan-evidence.patch`）。
+  - **地图派生规划与去特权执行（`feat/map-derived-planning @ 1624f95`）**：`PlannerMapView` 按锚点局部撤换瓦片化增量 2.5D ESDF 与多层可通行支撑，结合 `PoseHealth` 法向边缘协方差签发五态 `RouteResult`（`reachable`/`approach_only`/`blocked`/`unknown`/`stale`），联动 `DiscreteFollower` / `ContinuousFollower` / DynaNav 控制撤销链与 `habitat_unprivileged.py` 纯传感器执行器，及 PCT/SCAN 原生补丁。
+  - **2.5D 布局拓扑与双世界导航工具（`feat/layout-topology-agent-tools @ 2a54997`）**：`Layout25DView` 在同一 `SnapshotKey` 下输出房间划分、孔洞、门洞 `Doorway`、空间关系与房间星座指纹；接通 `D*`/`R*` 目标解析与 `query_layout`/`navigate_layout`（最多 25 次同代重报与有向穿门校验），并维持 `AdvisoryFinishHook` 恒 `allowed=True` 纯提醒契约。
 
 - **4-Wave 正交重构全貌（`95d3f6a` → `d806538` → `74884cc` → `94f8a63` → `2e44f0b`）**：
   - **后端可组合拆分与共享几何**：`localization_mapping/backend/backend.py` 由 2,560 行拆薄为 301 行编排入口，沿调用方向依次拆分出点云预处理 `scan_preprocessor.py`、回环提议 `loop_proposer.py`、验证 `verifier.py`、因子图 `factor_graph.py`、优化器 `optimizer.py`、会话状态 `session.py`、严格配置 `config.py` 与指标助手 `trajectory_metrics.py`；原 `common/geometry.py` 拆为 `common/geometry/`（`camera.py`、`lie.py`、`pose_buffer.py`、`rigid.py`，其中 `wrap_angle` 与 `quaternion_matrix` 位于 `rigid.py`）。[后端源码](../../src/embodied_navigation/localization_mapping/backend/)
@@ -51,7 +57,7 @@ flowchart LR
 
 ---
 
-## 2. 分篇文档导航（按领域划分 16 条分支）
+## 2. 分篇文档导航（按领域与演进阶段划分）
 
 | 文档 | 覆盖分支 | 核心看点与主要排查域 |
 |---|---|---|
@@ -59,6 +65,7 @@ flowchart LR
 | [02-agent-and-memory-branches-b1-b5.md](02-agent-and-memory-branches-b1-b5.md) | `feat/static-memory-streaming` (Base)、**B1** `feat/agent-habitat-benchmarks`、**B2** `feat/agent-streaming-monitor`、**B3** `feat/memory-hybrid-store-build`、**B4** `feat/memory-tree-graph-retrieval`、**B5** `exp/recon-3d-mesh-assets` | `operator_map` 双路线地面证据、`pre_stop_sensor_gate`、`stretch_viewpoint` & `strict` 贴近、`manifest` 指纹与 `__dupN` 去重、B1 记忆延迟回扫、B2 记忆事件流消费、流式仲裁看门狗、混合 Mesh 遮挡门控、7 维无坐标重排、离线 PBR/2DGS 导出 |
 | [03-4d-and-active-slam-branches.md](03-4d-and-active-slam-branches.md) | `feat/4d-object-seg-tracking`、`feat/4d-memory-and-embodied-loop`、`feat/agent-preemptable-active-slam`、 `feat/semantic-keyframe-graph` | 4D 延迟消歧与自由射线清除、`SceneDelta` 三条件契约、`LoopClearanceGate`、1-slot SSE 哨兵与 `action_epoch` 抢占、PCT 进程取消、`KeyframeSceneGraph` 隔墙防合并与两阶段原子同步 |
 | [04-memory-perspective-overview.md](04-memory-perspective-overview.md) | Phase 5 Base、B1–B5、SKG、B7、B8（**第一视角贯穿全栈记忆**） | 四代记忆演进模块图、双出口数据流（被动查询 `query_world`/`retrieve`/`verify_stop_claim` vs 主动触发 `SceneDeltaStream`）、B1/B2 断点矩阵与跨分支记忆排障 |
+| [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) | `feat/verified-map-core`、`feat/degeneracy-adaptive-slam`、`feat/map-derived-planning`、`feat/layout-topology-agent-tools`（基于 `main @ 20019d7`） | **四分支统一可信地图技术栈**：单向无环依赖图、`SnapshotKey` / 10 标量点矩 / 四态生命周期、`PoseHealth` 6-DoF 白化与 Schur 消元、`PlannerMapView` 五态 `RouteResult`、`Layout25DView` 与 `D*`/`R*` 工具、精准 diff 统计与未联调边界 |
 
 > 各分支对应的**动态/记忆专项实验设计与三波次验证计划**见 [../plan/BRANCH_EXPERIMENTS.md](../plan/BRANCH_EXPERIMENTS.md)。
 

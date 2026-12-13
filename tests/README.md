@@ -1,10 +1,36 @@
 # 测试入口、边界与逐文件职责
 
-2026-12-11 盘点。固定基线 `main @ 03189e4`，候选 `refactor/orthogonal-core-and-perf @ 2e44f0b`，由用户审阅是否快进。 当前 `tests/unit/` 共 158 个 Python 文件，含 143 个 `test_*.py` 和 15 个辅助模块。回归目录共 5 个 Python 文件。下方保留 11-20 的基础测试明细与 12-10 的旧基线。
+2026-12-13 盘点。固定基线为 `main @ 20019d7`（已快进并入原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）；当前 `main @ 20019d7` 下 `tests/unit/` 共 158 个 Python 文件，含 143 个 `test_*.py` 和 15 个辅助模块，回归目录共 5 个 Python 文件。在此基础上并行推进的 VerifiedMapCore 四条特性分支（`feat/verified-map-core`、`feat/degeneracy-adaptive-slam`、`feat/map-derived-planning`、`feat/layout-topology-agent-tools`）尚在各自独立分支，尚未合并入 `main`。下方先登记四分支各自独立 SHA 下的三环境自验矩阵及分支新增测试文件，随后保留 `main @ 20019d7` 基线、11-20 基础测试明细与 12-10 历史基线。
 
-## 主题分支自验
+## 四分支联合底座独立自验（2026-12-13，尚未并入 `main`）
 
-| 环境 | 验证范围 | `2e44f0b` 实测 |
+以下四条特性分支均从 `main @ 20019d7` 分出，跨分支零文件重叠；各分支均在独立工作树按各自目标 SHA 完成自验，相关新增测试文件目前**仅存在于各自特性分支（以反引号标出，未并入 `main`）**：
+
+| 分支 @ SHA | Py3.12.3 编译与守护 | Py3.12.3 全量单元 / 回归 | Habitat Py3.9.19 自验 | PyTorch 环境本体套件与原生构建/联调 | 收据（`$PROJECT_DATA_ROOT/embodied-navigation/runs/`） |
+| --- | --- | --- | --- | --- | --- |
+| `feat/verified-map-core @ 2893b73`（31 文件，`+4,005/-132`） | `compileall` 退出 0；架构守卫 `5/5` 通过；`git diff --check` 通过 | 单元 `1,478` 通过、`7` 跳过、`0` 失败、`3` 缺 `torch` 错（`test_proprio_joint_ekf.py`）；回归 `61` 通过、`3` 跳过、`0` 失败 | `compileall` 退出 0；新增单测与回归 `45/45` 通过（0 跳过/0 失败/0 错误） | 本体套件复核 `28` 通过、`1` 跳过、`0` 失败；`0.30 m` 双锚墙重影、`128` 次单帧行人/遮挡穿空干扰零误入与完整窗口 `128/128` 恢复通过 | `verified-map-core/stage2-MVZt5Lbo/RECEIPT.md` |
+| `feat/degeneracy-adaptive-slam @ 9a4b8e3`（`24b62c8..9a4b8e3`，50 文件，`+5,438/-332`） | `compileall` 退出 0；架构守卫 `5/5` 通过；`git diff --check` 通过 | 单元 `1,502` 项（`1,492` 通过、`7` 跳过、`3` 缺 `torch` 错，与 `20019d7` 一致）；回归 `65` 项（`62` 通过、`3` 跳过、`0` 失败）；新增 `60/60` | `compileall` 退出 0；新增单测与回归 `60/60` 通过 | PyTorch 2.8.0 本体 `29` 项（`28` 通过、`1` 跳过、`0` 失败）；C++ 后端加速库空缓存实编加载，FAST-LIVO2 三补丁于 ROS Jazzy `g++ 13.3` 链接 `libfast_livo2_core.so`（SHA256 `4bcd0e2b7433576a817059f539d74837365ee98bf96064acebbde5b5a3dba237`）；与分支 1 `2893b73` 联调 8 帧 254 射线及修订 6→7 隔离通过（`evaluate_tum_against_gt` 尚留 1 处 `legacy_unversioned` 兼容兜底） | `degeneracy-adaptive-slam/20261212T202259Z-9a4b8e3/manifest.json` |
+| `feat/map-derived-planning @ 1624f95`（41 文件，`+5,714/-423`） | `compileall` 通过；架构守卫 `5/5` 通过；`git diff --check` 通过 | 单元 `1,485` 项（`3` 项既有缺 `torch` 错、`7` 跳过、`0` 失败）；回归 `65` 项（`62` 通过、`3` 跳过、`0` 失败）；新增 `43/43`、相关 `174/174` | `compileall` 通过；新增 `43/43`、相关 `174/174`（临时提供 PyYAML）；全量单测 `1,342` / 回归 `33` 零新增失败 | 对应 EKF 文件在 PyTorch 环境 `7/7` 通过；1,000 次修订增量 ESDF 误差 `0 m`、10,000 次控制调用注入 2,500 次迟到样条撤销后非零命令 `0`、真实 ROS 2 候选障碍撤销重放、HM3D `00770` 私有四臂冒烟零越权（`comparable_to_unprivileged_leaderboard=false`） | `map-derived-planning/20261212T193124Z/manifest.json` 及 `20261212T194925Z-native/manifest.json` |
+| `feat/layout-topology-agent-tools @ 2a54997`（50 文件，`+5,944/-119`） | `compileall` 通过；架构守卫 `5/5` 通过；`git diff --check` 通过 | 单元 `1,472` 通过、`7` 跳过、`3` 缺 `torch` 错（`0` 失败）；回归 `77` 通过、`3` 跳过；新增 `55/55` | `compileall` 通过；架构守卫 `5/5`；新增 `55/55`；全量单测 `1,290` 通过/`8` 跳过/`1` 失败/`40` 错，回归 `44` 通过/`3` 跳过/`1` 错（零新增失败） | PyTorch 本体套件 `28` 通过、`1` 跳过；CPU 联测跑通走廊侧发现未知门 → 穿门 `approach_only → reachable` 及换版步停控制 | `layout-topology-stage-two/20261212T193135Z/RECEIPT.md` 及 `manifest.json` |
+
+### 四分支各自新增测试清单（均位于对应特性分支，尚未并入 `main`）
+
+- **`feat/verified-map-core @ 2893b73`**（新增 8 个文件，7 单元 + 1 回归）：
+  - 单元：`tests/unit/test_verified_map_handoff.py`、`tests/unit/test_verified_map_ir.py`、`tests/unit/test_verified_map_lifecycle.py`、`tests/unit/test_verified_map_moments.py`、`tests/unit/test_verified_map_objects.py`、`tests/unit/test_verified_map_reprojection.py`、`tests/unit/test_verified_map_snapshots.py`
+  - 回归：`tests/regression/test_verified_map_consumers.py`
+- **`feat/degeneracy-adaptive-slam @ 9a4b8e3`**（新增 12 个文件，10 单元 + 2 回归）：
+  - 单元：`tests/unit/test_slam_consistency.py`、`tests/unit/test_slam_constellation_snapshots.py`、`tests/unit/test_slam_information_selection.py`、`tests/unit/test_slam_map_core_bridge.py`、`tests/unit/test_slam_modality_scheduler.py`、`tests/unit/test_slam_native_measurements.py`、`tests/unit/test_slam_observability.py`、`tests/unit/test_slam_optimizer_ownership.py`、`tests/unit/test_slam_proprio_window.py`、`tests/unit/test_slam_raw_spool.py`
+  - 回归：`tests/regression/test_slam_degeneracy_scoring.py`、`tests/regression/test_slam_degeneracy_tracking.py`
+- **`feat/map-derived-planning @ 1624f95`**（新增 7 个文件，6 单元 + 1 回归）：
+  - 单元：`tests/unit/test_habitat_unprivileged_executor.py`、`tests/unit/test_planner_dynamic_clearance.py`、`tests/unit/test_planner_map_view.py`、`tests/unit/test_planner_native_handoff.py`、`tests/unit/test_planner_reachability.py`、`tests/unit/test_planner_support_layers.py`
+  - 回归：`tests/regression/test_map_derived_planning.py`
+- **`feat/layout-topology-agent-tools @ 2a54997`**（新增 8 个文件，6 单元 + 2 回归）：
+  - 单元：`tests/unit/test_layout_geometry.py`、`tests/unit/test_layout_map_receipts.py`、`tests/unit/test_layout_memory.py`、`tests/unit/test_layout_objects.py`、`tests/unit/test_layout_partition.py`、`tests/unit/test_layout_rgbd.py`
+  - 回归：`tests/regression/test_layout_topology_tools.py`、`tests/regression/test_layout_topology_worlds.py`
+
+## 主题分支自验（对应已快进并入 `main @ 20019d7` 的基线实测）
+
+| 环境 | 验证范围 | `main @ 20019d7`（原 `2e44f0b` 实测） |
 | --- | --- | --- |
 | Habitat Python 3.9.19 | `compileall -q src scripts`；45 个运行时单测模块 | 编译退出 0；540/540 通过，零失败、错误或跳过 |
 | 系统 Python 3.12 | `compileall -q src scripts tests`；架构守护 | 编译退出 0；守护 5/5 通过 |
@@ -256,8 +282,8 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression  # 2e44f0b �
   ```
 
 - 基线对照（Python 3.12 本机无 PyTorch 环境实测）：
-  - `refactor/orthogonal-core-and-perf @ 2e44f0b`（当前候选）：unit `1,447` 条（`1,437` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误、`0` 断言失败）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）；架构守护 `5/5` 通过；另 Habitat Python 3.9.19 45 模块 `540/540` 通过，PyTorch 2.7 `test_proprio_*` 5 套件 `29` 条（`28` 通过、`1` 跳过）。
-  - `main @ 03189e4`（沿用合龙基线 `52289fd`）：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
+  - `main @ 20019d7`（当前固定集成基线，沿用原 `2e44f0b` 实测）：unit `1,447` 条（`1,437` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误、`0` 断言失败）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）；架构守护 `5/5` 通过；另 Habitat Python 3.9.19 45 模块 `540/540` 通过，PyTorch 2.7 `test_proprio_*` 5 套件 `29` 条（`28` 通过、`1` 跳过）。四条未合并特性分支（`2893b73`、`9a4b8e3`、`1624f95`、`2a54997`）各自的增量实测见文首「四分支联合底座独立自验」。
+  - `main @ 03189e4`（早期合龙基线，沿用 `52289fd`）：unit `1,340` 条（`1,330` 通过、`7` 跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 错误）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - `feat/soft-confirmation-stop-gate @ 0914143`（拆分后）：unit **`1,476` 条**（`1,466` 通过、`7` 环境跳过、`3` 条 `test_proprio_joint_ekf.py` 缺失 `torch` 前置错误，`0` 业务失败；与 `8310573` 逐 test ID 1:1 完全守恒）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - `d36b173`（仅增改文档后当时复跑）：unit `1,476` 条（`1,465` 通过、`7` 跳过、`3` 缺 `torch`，另有未改动 `test_planar_ba_launcher_wiring.py::test_launcher_handles_post_wait_term_and_external_sigkill_without_lock_leak` 在 `grace_window` 报 `BlockingIOError` 锁释放竞态，单跑复现）；regression `60` 条（`57` 通过、`3` 跳过、`0` 失败）。
   - 历史上 `refactor/06-clean-base @ 5b880b2` 起步基线为 unit `646` 条、regression `60` 条（`3` 跳过）。
