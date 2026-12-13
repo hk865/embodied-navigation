@@ -145,12 +145,16 @@ flowchart TD
 
 ---
 
-## 4. 诚实边界与未完成事项
+## 4. 已验证进展与诚实边界（含 `exp/verified-map-integration @ 4fe5ae7`）
 
-严格区分“CPU 单模块/局部跨分支联调已验”与“全仓合一及真实在线系统未验”，以下事项在合入及后续阶段**不得宣称为已完成**：
+以下为当前联合集成工作树 `exp/verified-map-integration @ 4fe5ae7`（已合入 4 特性分支 + 文档分支，并纳入 `ffbb044` 与 `4fe5ae7` 联调修复；尚未并入 `main`）的真实状态：
 
-1. **`evaluate_tum_against_gt` 的 `legacy_unversioned` 历史兼容兜底**：在 `localization_mapping/backend/baseline_benchmark.py` 中，当调用方未指定 `scoring_protocol` 与 `trajectory_type`、算法未识别为已知阶段、数据集不触发独立标定（如非 `Dynamic01`）且未传入 `calibration_path` / `covariance_path` 时，仍会落入标记为 `legacy_unversioned=True` 的 `"historical_fit"` 模式。该行为是因为位于冻结所有权之外的既有基线测试 `test_constant_sensor_extrinsic_rotation_decoupled_rpe` 明确依赖此缺省路径；两个 CLI 脚本、`Dynamic01` 与已识别轨迹阶段均已默认严格协议，待合入收口阶段统一决定是否迁移该基线测试。
-2. **四分支尚未合入 `main` 做全仓联调**：尽管已分别进行局部跨分支互联验证（如 Branch 2 对接 `2893b73`、Branch 3 对接 Branch 1/2/4 真实切片），四条分支尚未全部归并到单一工作树执行跨层全链路端到端集成测试，也未在合入后重跑全仓基准与重构对比。
-3. **真实 bag Online/Final 轨迹与整扫描性能尚待实测**：Branch 1 的 `VerifiedMapCore` 真实 bag 整扫描吞吐与 Branch 2 自适应选点/弱向模态调度在 12-04/05 真实 bag 上的 Online 与 Final 双轨迹精度/耗时收益，目前均未在真实录制流上重跑量化。
-4. **Isaac 在线物理闭环与 20 Hz 整机实时性尚待实测**：V4 后端、`PoseHealth` 退化调度、三维支撑与体素撤销控制链尚未在 Isaac Sim 物理仿真中完成连续在线闭环与整机 20 Hz 实时节拍验证。
-5. **Habitat GOAT / OVON 未见大样本扩样尚待实测**：当前 Habitat 侧验证仍为受控起点冒烟（记为 `comparable_to_unprivileged_leaderboard=false`），未在去特权纯传感器执行器下跑完 GOAT 与 OVON 跨未见建筑的大样本扩样评测。
+1. **已打通的跨分支联调修复（`4fe5ae7`）**：
+   - **增量投影与延迟 BVH**：`SpatialIndex` 延迟构建 BVH、`Projection.build` 与 `derived_updates` 改为基于脏锚点/脏栅格/脏实体/脏声明的写时复制增量更新，`M3DGR_Dynamic03` 第 59 帧单次提交耗时从 `3.296 s` 降至 `0.108 s`（30.5×）。
+   - **Habitat 离散步进引导桥与原生 ROS 2 冒烟**：`SensorEpisodeStepper` 默认挂载 `VerifiedMapSliceProvider`，`make_sensor_episode` 新增 `step_duration_s=0.25` 离散时钟，`DepthCalibration.floor_visible_unprivileged()` 使 HM3D `00801` 解锁实移 `1.146 m`（`verified=9`）；`tests/native/dynanav_pct_scan/ros_smoke.py` 接入 `PlannerMapBridge` 快照，普通跟踪与紧急障碍制动均通过。
+   - **真实数据量化验证**：1,916-KF V4 `18.4 / 14.2 mm`、`M3DGR Dynamic02 → Dynamic01` 独立交叉标定严口径 `b6_dynamic_3layer` `301.62 mm / Z 3.98 mm`、外参对齐后 `M3DGR Dynamic01/02` 静态保留 `93.7%–94.4%`、HM3D `00801` 导出 133 个连通 3D 实体与 4,000 点 COLMAP 均已完成（详见 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md`）。
+2. **仍需继续攻克的诚实差距**：
+   - **`evaluate_tum_against_gt` 的 `legacy_unversioned` 历史兼容兜底**：仅当所有协议/轨迹类型参数全缺省且被基线测试调用时触发，待合入收口阶段统一迁移。
+   - **Habitat 广角 `hfov=160°` 里程计漂移**：在 `floor_visible_unprivileged()` 下 `RGBDOdometry` 第 10 步触发 `localization_lost`（`1.741 m`），且已转正面暂归为 `support_surface` 而非 `floor/wall`（`rooms=0`），后续须解耦窄视场里程计与广角地面检测。
+   - **上游 `projection.py`/`map_view.py` 未转正地面光栅化**：`VerifiedMapSliceProvider` 暂通过归一化规避自阻塞，后续应在上游区分地面支持切片；`rgbd_evidence.py` 的 `12×12` 广角射线稀疏问题同理。
+   - **Isaac Sim 动态行人全链路物理闭环与 GOAT/OVON 去特权大样本扩样**：即将开展本机 Isaac Sim 动态行人实时闭环，GOAT/OVON 未见建筑去特权扩样仍待补跑。

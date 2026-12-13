@@ -1,8 +1,22 @@
 # 全分支成果全景总览（BRANCH ACHIEVEMENTS）
 
-> 2026-12-13 盘点。固定基线为本地 `main @ 20019d7`（已快进合入原 `refactor/orthogonal-core-and-perf @ 20019d7`；本地远端跟踪引用 `origin/main` 仍为 `16864a6`）。基于 `main @ 20019d7`，VerifiedMapCore 四分支联合底座以跨分支零文件重叠完成各自提交（总计 172 文件，`+21,101 / -1,006`），待联合审阅与顺序合入 `main`。
->
-> 合规口径：仓库内不写任何本机绝对路径，大体积评测与训练产物均存于 `$PROJECT_DATA_ROOT/embodied-navigation/runs/`；实时任务队列与 `git branch --merged main`（排除 `main`）共 31 条已合入本地 `main @ 20019d7` 的指针（含 `refactor/orthogonal-core-and-perf @ 20019d7`、`docs/sync-20261207-status-and-baselines @ d9e1e64` 等）台账请看 [TASKS.md](TASKS.md)，精确消融水位与禁混比红线请看 [BASELINES.md](BASELINES.md)。
+> 2026-12-13 盘点。固定基线为本地 `main @ 20019d7`（已快进合入原 `refactor/orthogonal-core-and-perf @ 20019d7`；本地远端跟踪引用 `origin/main` 仍为 `16864a6`）。四分支联合底座与文档分支现已在独立集成工作树 `exp/verified-map-integration @ 4fe5ae7` 完成 0 文本冲突合并、跨分支全链路实测与 3 项联调修复（尚未合入 `main`）。
+
+## 2026-12-13 四分支联合集成与实测修补（`exp/verified-map-integration @ 4fe5ae7`，未入 `main`）
+
+在 `exp/verified-map-integration` 上按 `2893b73` + `9a4b8e3` + `1624f95` + `2a54997` + `0fb6ba0` 合入 0 文本冲突后，完成全量回归与真实数据集（M3DGR `Dynamic01/02/03`、`Corridor02`、1,916-KF V4、HM3D `00801–00805`、ROS 2 C++ SCAN）验收，并提交 `ffbb044`（`offset_W` 夹具）与 `4fe5ae7`（3 项并行修复）：
+
+| 验证项 | 修复前（`ffbb044`） | 修复后（`4fe5ae7`） |
+|---|---|---|
+| 编译 / 守卫 / 回归 / 单元（Py3.12） | `guards 5/5`，`reg 91/94`，`unit 1,606/1,616` | `compileall` Py3.12 & Py3.9 PASS；**`guards 5/5`**；**`reg 91/94`（0 fail）**；**`unit 1,613/1,623`（7 skip, 3 既有 `torch` 缺包错, 0 fail）** |
+| 1,916-KF 双层建筑 V4 重放（`eval_slam_backend.py`） | `198.63s`（`p95=226.6ms`），Init `18.4 mm`，Umeyama `14.2 mm / Z 8.59 mm` | 同上通过（Accepted 52 / Degenerate rejected 32） |
+| M3DGR `Dynamic02 → Dynamic01` 独立交叉标定严口径 | `b6_dynamic_3layer` `301.62 mm / Z 3.98 mm` vs `v4_planar_ba` `967.85 mm` | 同上通过（`glim_global 148.79 mm`、`ig_lio 139.16 mm`） |
+| 5 条真实 ROS bag 全链路（含新下载 `Dynamic02`/`Corridor02`） | 总计 `4m 32s`；`M3DGR_Dynamic03` `frame_59` **`3.296 s`**；未对齐致 Dynamic01/02 保留 `20.4%–21.8%` | 总计 **`1m 07s`**；`Dynamic03` `frame_59` **`0.108 s`（30.5×）**、`Corridor02` **`0.030 s`（38.0×）**；对齐后 Dynamic01/02 静态保留 **`93.7%–94.4%`** |
+| 原生 ROS 2 SCAN 冒烟（`ros_smoke.py`） | `STATUS pending REASON no_measured_support` | 普通跟踪 `STATUS tracking [4,5,6] EXIT 0` + 紧急障碍 **`NATIVE_OBSTACLE_HOLD_OK 7 EXIT 0`** |
+| 3D 重建与 4D 烟雾 | 离线 Chamfer `0.1948→0.1489 m`；HM3D `00801` `133` 实体 + COLMAP 4,000 点；4D 3 脚本均 exit 0 | 同上通过 |
+| HM3D `00801-HaxA7YrQdEC` 真无特权运行 | `move_forward` 全拒（`0.0 m`），`verified=0`，`rooms=0/doors=0` | `seed=105` 解锁 `move_forward` 实移 **`1.146 m`** / `verified=9`；诚实局限：`hfov=160°` 致第 10 步 `RGBDOdometry` `localization_lost`（`1.741 m`），暂未生成 `floor/wall` 拓扑（`rooms=0`） |
+
+收据：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md`。
 
 ## 2026-12-13 VerifiedMapCore 四分支联合底座交付（基于 `main @ 20019d7`，未合入）
 

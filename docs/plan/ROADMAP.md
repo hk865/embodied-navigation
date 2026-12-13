@@ -1,6 +1,6 @@
 # 开发路线图（ROADMAP）
 
-> 2026-12-13。固定集成基线为 `main @ 20019d7`（已快进合并原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）。当前在 `main @ 20019d7` 之上并行推进 **VerifiedMapCore 四分支联合底座施工**：`feat/verified-map-core @ 2893b73`（31 文件，`+4,005 / -132`）、`feat/degeneracy-adaptive-slam @ 9a4b8e3`（含 `24b62c8..9a4b8e3`，50 文件，`+5,438 / -332`）、`feat/map-derived-planning @ 1624f95`（41 文件，`+5,714 / -423`）与 `feat/layout-topology-agent-tools @ 2a54997`（50 文件，`+5,944 / -119`）。四分支共同祖先均为 `20019d7`，跨分支文件重叠为 `0`（总计 172 文件，`+21,101 / -1,006`），当前尚各自停留在独立特性分支，待联合审阅与顺序合并。
+> 2026-12-13。固定集成基线为 `main @ 20019d7`（已快进合并原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）。四分支联合底座（`feat/verified-map-core @ 2893b73`、`feat/degeneracy-adaptive-slam @ 9a4b8e3`、`feat/map-derived-planning @ 1624f95`、`feat/layout-topology-agent-tools @ 2a54997`，跨文件重叠为 `0`）与 `docs/verified-map-architecture @ 0fb6ba0` 现已在集成试验分支 **`exp/verified-map-integration @ 4fe5ae7`** 完成 0 文本冲突合并、真实数据验证与三路修复，尚未合并入 `main`。
 
 本文件是项目唯一固定基线的开发计划入口。阅读顺序：根 [README.md](../../README.md) → 本文件 → [TASKS.md](TASKS.md) → [BASELINES.md](BASELINES.md) → [全分支架构图谱](../architecture/README.md) → 架构决策记录（[ADR-0001](adr/0001-livo-yaw-pipeline-overlap.md)、[ADR-0002](adr/0002-embodied-agent-async-and-map-outlook.md)、[ADR-0003](adr/0003-streaming-fork-control-and-semantic-scene-graph.md)、[ADR-0004](adr/0004-incremental-mesh-3dgs-and-layered-backend-eval.md)、[ADR-0005](adr/0005-causal-keyframe-memory-hybrid-retrieval-and-4d-evolution.md)、[ADR-0006](adr/0006-noncausal-static-object-persistence-and-slam-feedback.md)）→ 各模块 `README.md`。协作、分支命名与生命周期以 [AGENTS.md](../../AGENTS.md) 为准。
 
@@ -24,8 +24,9 @@
 
 **待收口与物理实测项**：
 - **四分支联合审阅与顺序合入**：按契约边界与依赖顺序完成代码审阅、`main` 合并集成与全量联调复跑，并清理分支 2 中 `evaluate_tum_against_gt` 尚留存的 1 处 `legacy_unversioned` 兼容兜底（当前由冻结所有权外的 `test_constant_sensor_extrinsic_rotation_decoupled_rpe` 依赖）。
-- **真实 bag SLAM 基准回归**：在合并底座上以 12-04/05 真实 bag 同输入重跑 Wave 3 + 退化调度架构，分表核对 Online 与 Final 轨迹精度及耗时；完成 `Dynamic01` 独立标定段冻结外参复跑。
-- **Isaac 物理闭环与去特权扩样**：补跑 V4 新启动器壳 1 次完整端到端 Isaac GUI 冒烟、本体 EKF 在线接线、4D 动态行人/搬移及规划/布局全链路 Isaac 物理闭环（含整机 20 Hz）；向旧 CLI 开放 `executor_kind` 参数并完成 GOAT/OVON 未见建筑 2×2 去特权消融扩样（当前 `00770` 冒烟仍记 `comparable_to_unprivileged_leaderboard=false`）。
+- **联合集成分支 `exp/verified-map-integration @ 4fe5ae7`（尚未并入 `main`）已验与尚存差距**：
+  - **已验**：4 条特性分支 + 文档分支 0 文本冲突合并 + 夹具补齐 `ffbb044` + 3 项联调修复 `4fe5ae7`（增量 dirty-cell/lazy-BVH 投影使 `M3DGR_Dynamic03` `frame_59` 提交耗时 **`3.296 s → 0.108 s`**；`M3DGR Dynamic02 → Dynamic01` 独立外参严口径评分 `b6_dynamic_3layer` `301.62 mm / Z 3.98 mm`；原生 ROS 2 `ros_smoke.py` 普通跟踪与紧急避障均 PASS；HM3D `00801` 解锁前移至 `1.146 m` / `verified = 9`；Py3.12 单元 `1,613/1,623`、回归 `91/94`、守卫 `5/5` 全绿；1,916-KF V4 `18.4 / 14.2 mm` 与 3D 重建 `133` 实体均通过）。
+  - **尚存差距**：HM3D `hfov=160°` 广角 `floor_visible_unprivileged()` 下 `RGBDOdometry` 第 10 步触发 `localization_lost`（`1.741 m` vs `90°` `0.032–0.073 m`），暂未提取出闭合 `rooms/doors > 0`；**Isaac Sim 动态行人实景物理闭环**即将于本集成工作树展开实跑；GOAT/OVON 未见建筑去特权大样本扩样仍待补跑。
 
 ## 主题分支里程碑（2026-12-11，已快进并入 `main @ 20019d7`）
 

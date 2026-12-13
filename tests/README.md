@@ -2,6 +2,18 @@
 
 2026-12-13 盘点。固定基线为 `main @ 20019d7`（已快进并入原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）；当前 `main @ 20019d7` 下 `tests/unit/` 共 158 个 Python 文件，含 143 个 `test_*.py` 和 15 个辅助模块，回归目录共 5 个 Python 文件。在此基础上并行推进的 VerifiedMapCore 四条特性分支（`feat/verified-map-core`、`feat/degeneracy-adaptive-slam`、`feat/map-derived-planning`、`feat/layout-topology-agent-tools`）尚在各自独立分支，尚未合并入 `main`。下方先登记四分支各自独立 SHA 下的三环境自验矩阵及分支新增测试文件，随后保留 `main @ 20019d7` 基线、11-20 基础测试明细与 12-10 历史基线。
 
+## 联合集成候选 `exp/verified-map-integration @ 4fe5ae7` 全量复测矩阵（2026-12-13，尚未并入 `main`）
+
+在将上述四条特性分支与文档分支零文本冲突并入 `exp/verified-map-integration` 后，补入 `ffbb044`（`test_layout_topology_worlds.py` `offset_W` 夹具）及 `4fe5ae7`（增量投影 / Habitat 引导桥 / ROS 2 SCAN 冒烟修复，新增 `tests/unit/test_verified_map_incremental_perf.py`、`tests/unit/test_habitat_bootstrap_bridge.py`）并实测：
+
+| 环境与命令 | 结果 | 耗时 / 备注 |
+| --- | --- | --- |
+| Py3.12.3 & Habitat Py3.9.19 `compileall -q src scripts` | exit 0 | 双环境字节码编译全过 |
+| `tests/unit/test_architecture_guards.py` | **5 / 5 OK** | `1.324 s` |
+| `tests/regression`（Py3.12） | **94 项：91 通过 / 3 环境 skip / 0 失败** | `11.030 s`（3 skip 为缺 CPU USD 绑定） |
+| `tests/unit`（Py3.12） | **1,623 项：1,613 通过 / 7 环境 skip / 3 缺 `torch` 错 / 0 失败** | `204.823 s`（3 错均在既有 `test_proprio_joint_ekf.py`） |
+| ROS 2 Jazzy 原生 SCAN 冒烟 `tests/native/dynanav_pct_scan/ros_smoke.py` | 普通跟踪 + 紧急避障 **均退出 0** | `REVISIONS [4,5,6]` 与 `NATIVE_OBSTACLE_HOLD_OK 7` |
+
 ## 四分支联合底座独立自验（2026-12-13，尚未并入 `main`）
 
 以下四条特性分支均从 `main @ 20019d7` 分出，跨分支零文件重叠；各分支均在独立工作树按各自目标 SHA 完成自验，相关新增测试文件目前**仅存在于各自特性分支（以反引号标出，未并入 `main`）**：
