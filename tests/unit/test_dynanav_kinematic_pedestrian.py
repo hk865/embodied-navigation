@@ -378,4 +378,3 @@ class VerifiedMapSeamIntegrationTests(unittest.TestCase):
             ]
             self.assertGreater(len(free_voxels), 0)
             self.assertGreater(len(verified_floors), 0)
-
