@@ -572,10 +572,10 @@ class ScanPreprocessor:
         dynamic_points_body: np.ndarray,
         *,
         voxel_m: float = 0.50,
-        min_points: int = 4,
+        min_points: int = 8,
         max_clusters: int = 16,
     ) -> tuple[np.ndarray, ...]:
-        """将机体系动态点按 0.50m 六连通体素聚簇并生成机体系 (2, 3) 包围盒。"""
+        """将机体系动态点按 0.50m 六连通体素聚簇，过滤扁平掠射贴地碎片后生成 (2, 3) 包围盒。"""
         pts = np.asarray(dynamic_points_body, dtype=np.float64).reshape(-1, 3)
         if len(pts) < min_points:
             return ()
@@ -612,7 +612,8 @@ class ScanPreprocessor:
             lo = np.min(sub, axis=0)
             hi = np.max(sub, axis=0)
             extent = hi - lo
-            if float(np.max(extent)) < 0.10 or bool(np.any(extent > 4.5)):
+            # 要求至少具备 0.25m 垂向高度以过滤贴地掠射条带，并限制水平/垂向尺度符合真实动态障碍。
+            if float(extent[2]) < 0.25 or max(float(extent[0]), float(extent[1])) > 3.5 or float(extent[2]) > 3.0:
                 continue
             clusters.append((len(pt_indices), np.stack([lo, hi], axis=0)))
         clusters.sort(key=lambda item: item[0], reverse=True)

@@ -493,9 +493,12 @@ class AsyncVerifiedMapWorker:
                         dtype=np.float64,
                     )
                     corners_world = transform_points(t_world_body, corners_body)
+                    # 非对称贴地外扩：水平各外扩 0.12m、顶部外扩 0.12m，底部仅 0.02m 以免挖空行人脚下地面/路沿。
+                    pad_lo = np.array([0.12, 0.12, 0.02], dtype=np.float64)
+                    pad_hi = np.array([0.12, 0.12, 0.12], dtype=np.float64)
                     extra_dynamic_boxes.append({
-                        "bounds_min": np.min(corners_world, axis=0) - 0.20,
-                        "bounds_max": np.max(corners_world, axis=0) + 0.20,
+                        "bounds_min": np.min(corners_world, axis=0) - pad_lo,
+                        "bounds_max": np.max(corners_world, axis=0) + pad_hi,
                         "vel_xyz": (0.0, 0.0, 0.0),
                         "valid_until_ns": until_ns,
                     })

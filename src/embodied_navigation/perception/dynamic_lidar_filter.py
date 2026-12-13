@@ -265,6 +265,10 @@ class DynamicLidarFilterConfig:
     shield_hit_one_ring: bool = True
     # 当已确认静态体素被自由射线连续击穿达到此次数时触发半静态驱逐（0 表示保持永久锁定）
     semi_static_evict_clears: int = 0
+    # 仅允许距自由空域种子不超过该距离的未见体素加入动态簇，防止户外未见地面连续泛滥扩展
+    max_unseen_expansion_m: float = 0.85
+    # 单个动态连通簇的最大轴向尺度，超限退化回仅标记核心种子点
+    max_cluster_extent_m: float = 4.5
 
     def __post_init__(self) -> None:
         for name in (
@@ -276,6 +280,8 @@ class DynamicLidarFilterConfig:
             "azimuth_guard_deg",
             "core_half_ratio",
             "cluster_radius_m",
+            "max_unseen_expansion_m",
+            "max_cluster_extent_m",
         ):
             val = getattr(self, name)
             if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
@@ -572,12 +578,18 @@ class PerPointDynamicLidarFilter:
         if not np.any(seed_mask):
             return dynamic_mask
 
-        # Candidate points: seeds + previously unseen voxels (never previously hit static voxels).
+        # 仅当未见体素（static_hit_counts == 0）位于自由空域种子 max_unseen_expansion_m 邻域内才允许扩展，杜绝整片地面/墙体级联误标。
+        seed_pts = points_world[seed_mask]
+        seed_tree = cKDTree(seed_pts)
+        nearest_seed_dist, _ = seed_tree.query(points_world, distance_upper_bound=c.max_unseen_expansion_m)
+        within_seed_reach = np.isfinite(nearest_seed_dist)
+
         expandable = np.fromiter(
             (
                 seed_mask[i]
                 or (
-                    (voxel_tuples[i] not in self.static_confirmed_voxels)
+                    within_seed_reach[i]
+                    and (voxel_tuples[i] not in self.static_confirmed_voxels)
                     and (self.static_hit_counts.get(voxel_tuples[i], 0) == 0)
                 )
                 for i in range(n)
@@ -615,7 +627,18 @@ class PerPointDynamicLidarFilter:
                         visited[nb] = True
                         queue.append(nb)
             if seed_count >= c.min_seed_points and len(component) >= c.min_dynamic_cluster_points:
-                dynamic_mask[cand_indices[component]] = True
+                comp_arr = np.asarray(component, dtype=np.int64)
+                span = np.ptp(cand_pts[comp_arr], axis=0)
+                if float(np.max(span)) <= c.max_cluster_extent_m:
+                    dynamic_mask[cand_indices[comp_arr]] = True
+                else:
+                    # 连通分量跨度超限代表已沾染建筑连续表面，仅在核心种子自身满足尺度上限时退回保留种子点。
+                    seed_only = [idx for idx in component if cand_is_seed[idx]]
+                    if len(seed_only) >= c.min_dynamic_cluster_points:
+                        seed_arr = np.asarray(seed_only, dtype=np.int64)
+                        seed_span = np.ptp(cand_pts[seed_arr], axis=0)
+                        if float(np.max(seed_span)) <= c.max_cluster_extent_m:
+                            dynamic_mask[cand_indices[seed_arr]] = True
         return dynamic_mask
 
     def _update_ever_free_rays(

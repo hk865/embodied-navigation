@@ -74,7 +74,7 @@ class LiveSurfaceFusionTests(unittest.TestCase):
         T_odom_body = np.eye(4, dtype=np.float64)
         T_odom_body[:3, 3] = np.array([2.0, 0.0, 0.0], dtype=np.float64)
         # 机体系包围盒 x in [1,2], y in [-0.5,0.5], z in [0,1] -> odom x in [3,4], y in [-0.5,0.5]
-        # 经 T_world_odom (逆时针 90° + (10,20,1)) 后应在 world x in [9.5,10.5], y in [23,24], z in [1,2]（外扩 0.20m）。
+        # 经 T_world_odom (逆时针 90° + (10,20,1)) 后应在 world x in [9.5,10.5], y in [23,24], z in [1,2]（水平与顶部外扩 0.12m、底部贴地 0.02m）。
         body_box = np.array([[1.0, -0.5, 0.0], [2.0, 0.5, 1.0]], dtype=np.float64)
 
         with tempfile.TemporaryDirectory() as td:
@@ -130,7 +130,7 @@ class LiveSurfaceFusionTests(unittest.TestCase):
                 self.assertIsNotNone(snap)
                 self.assertEqual(len(snap["dynamic_boxes"]), 1)
                 dbox = snap["dynamic_boxes"][0]
-                np.testing.assert_allclose(dbox["bounds_min"], [9.3, 22.8, 0.8], atol=1e-6)
-                np.testing.assert_allclose(dbox["bounds_max"], [10.7, 24.2, 2.2], atol=1e-6)
+                np.testing.assert_allclose(dbox["bounds_min"], [9.38, 22.88, 0.98], atol=1e-6)
+                np.testing.assert_allclose(dbox["bounds_max"], [10.62, 24.12, 2.12], atol=1e-6)
             finally:
                 worker.close(timeout_s=5.0)
