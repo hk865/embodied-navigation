@@ -300,7 +300,12 @@ class LIVMapper {
     embodied_navigation::unified_map::StationaryHypothesisDetector stationary_detector_;
     V3D prev_lio_pos_ = V3D::Zero();
     double prev_lio_stamp_s_ = -1.0;
-    bool unified_zupt_enabled_ = true;
+    // 按 6.3-Astra §XI 要求，ZUPT 默认关闭（显式启用），静止检测器仍运行影子遥测。
+    bool unified_zupt_enabled_ = false;
+    // 统一地图选点/门控 ROS 参数缓存（在 voxelmap_manager 构造完成后注入）。
+    bool unified_selection_enabled_ = true;
+    size_t unified_max_selected_ = 320;
+    double unified_chi2_gate_ = 16.0;
     size_t unified_zupt_fired_ = 0;
     size_t unified_zupt_cv_blocked_ = 0;
     void publishControlHealth(double scan_s, const live_control::Verdict &verdict);

@@ -125,6 +125,10 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     pcl_wait_save.reset(new PointCloudXYZRGB());
     pcl_wait_save_intensity.reset(new PointCloudXYZI());
     voxelmap_manager.reset(new VoxelMapManager(voxel_config, voxel_map));
+    // 将 readParameters 阶段读取的统一地图门控参数注入已构造的 VoxelMapManager。
+    voxelmap_manager->unified_selection_enabled_ = unified_selection_enabled_;
+    voxelmap_manager->unified_selection_cfg_.max_selected = unified_max_selected_;
+    voxelmap_manager->unified_selection_cfg_.chi2_gate = unified_chi2_gate_;
     vio_manager.reset(new VIOManager());
     root_dir = ROOT_DIR;
     initializeFiles();
@@ -273,7 +277,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<bool>("unified_map.selection_enabled", true);
     this->node->declare_parameter<int>("unified_map.max_selected", 320);
     this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
-    this->node->declare_parameter<bool>("unified_map.zupt_enabled", true);
+    this->node->declare_parameter<bool>("unified_map.zupt_enabled", false);
 
     // get parameter
     this->node->get_parameter("common.lid_topic", lid_topic);
@@ -363,12 +367,9 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->get_parameter("unified_map.max_selected", unified_max_sel);
     this->node->get_parameter("unified_map.chi2_gate", unified_chi2);
     this->node->get_parameter("unified_map.zupt_enabled", unified_zupt_enabled_);
-    if (voxelmap_manager) {
-        voxelmap_manager->unified_selection_enabled_ = unified_sel_en;
-        voxelmap_manager->unified_selection_cfg_.max_selected =
-            static_cast<size_t>(std::max(32, unified_max_sel));
-        voxelmap_manager->unified_selection_cfg_.chi2_gate = std::max(4.0, unified_chi2);
-    }
+    unified_selection_enabled_ = unified_sel_en;
+    unified_max_selected_ = static_cast<size_t>(std::max(32, unified_max_sel));
+    unified_chi2_gate_ = std::max(4.0, unified_chi2);
     if (!(std::isfinite(control_divergence_window_s) && control_divergence_window_s > 0. &&
           std::isfinite(control_residual_divergence_mps) && control_residual_divergence_mps > 0.))
         throw std::invalid_argument("invalid control divergence threshold or window");
