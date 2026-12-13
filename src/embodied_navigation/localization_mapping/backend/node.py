@@ -614,6 +614,7 @@ class BackendNode(Node):
                 self.backend.pose_health,
                 keyframe.stamp_ns,
                 dynamic_clusters_body=self.backend.latest_dynamic_clusters_body,
+                dynamic_clusters_odom=self.backend.latest_dynamic_clusters_odom,
             )
         if self.raw_scans is not None:
             self._frontend_epoch = keyframe.key[0]

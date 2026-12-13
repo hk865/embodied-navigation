@@ -348,6 +348,13 @@ struct RealtimeDynamicFilterConfig {
     size_t stale_scans = 60;
 };
 
+// 单条刚触发争议或归档的实测穿透射线证据（用于驱动 UnifiedReversibleMap 负观测生命周期）。
+struct ClearedRayEvidence {
+    Eigen::Vector3d origin_W = Eigen::Vector3d::Zero();
+    Eigen::Vector3d voxel_center_W = Eigen::Vector3d::Zero();
+    Eigen::Vector3d ray_hit_W = Eigen::Vector3d::Zero();
+};
+
 // 单帧动静点分流结果与需要从前端八叉树逐出的幽灵平面中心。
 struct ScanSplitResult {
     std::vector<uint8_t> is_dynamic;
@@ -356,6 +363,7 @@ struct ScanSplitResult {
     size_t free_space_dynamic_count = 0;
     size_t static_kept_count = 0;
     std::vector<Eigen::Vector3d> newly_evicted_centers_W;
+    std::vector<ClearedRayEvidence> newly_evicted_rays;
 };
 
 // 前端实时 10 Hz 射线穿空 + 三态邻域保护动静分流器。

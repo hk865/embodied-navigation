@@ -134,3 +134,60 @@ class LiveSurfaceFusionTests(unittest.TestCase):
                 np.testing.assert_allclose(dbox["bounds_max"], [10.62, 24.12, 2.12], atol=1e-6)
             finally:
                 worker.close(timeout_s=5.0)
+
+    def test_odom_clusters_avoid_pitched_body_downward_bloat(self):
+        theta = np.radians(28.8)
+        c, s = float(np.cos(theta)), float(np.sin(theta))
+        T_world_odom = np.eye(4, dtype=np.float64)
+        # 模拟 M3DGR 28.8° 俯仰机身外参，验证使用 odom 系动态簇时无 0.25m 垂向角点外扩挖洞。
+        T_odom_body = np.array(
+            [
+                [c, 0.0, s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-s, 0.0, c, 0.5],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        odom_box = np.array([[2.0, -0.3, 0.05], [2.6, 0.3, 1.75]], dtype=np.float64)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shm_path = root / "lvft_odom.shm"
+            core = VerifiedMapCore(
+                "test_odom",
+                "sess_odom",
+                storage_dir=root / "vm",
+                frame_id="map",
+                clock_id="sensor",
+                storage_mode="async_pack",
+                config=LifecycleConfig(),
+            )
+            bridge = MapCoreBridge.with_available_layout(core, core)
+            cfg = BackendConfig()
+            backend = SlamBackend(cfg, map_bridge=None, frame_id="map")
+            worker = AsyncVerifiedMapWorker(
+                bridge, config=cfg, frontend_features_shm=shm_path, ray_voxel_m=0.20, max_rays=128
+            )
+            try:
+                kf = Keyframe(
+                    key=(0, 1), stamp_ns=2_000_000_000, T_odom_body=T_odom_body,
+                    T_body_lidar=np.eye(4, dtype=np.float64),
+                    points_lidar=np.array([[2.0, 0.0, 0.5], [2.1, 0.5, 0.5]], dtype=np.float64),
+                )
+                worker.enqueue_keyframe(
+                    kf, {(0, 1): T_odom_body}, T_world_odom, backend.pose_health, kf.stamp_ns,
+                    dynamic_clusters_odom=(odom_box,),
+                )
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and worker.status()["processed"] < 1:
+                    time.sleep(0.02)
+                reader = LiveFrontendFeaturesShm(shm_path, readonly=True)
+                self.addCleanup(reader.close)
+                snap = reader.read_latest()
+                self.assertIsNotNone(snap)
+                self.assertEqual(len(snap["dynamic_boxes"]), 1)
+                dbox = snap["dynamic_boxes"][0]
+                np.testing.assert_allclose(dbox["bounds_min"], [1.88, -0.42, 0.03], atol=1e-6)
+                np.testing.assert_allclose(dbox["bounds_max"], [2.72, 0.42, 1.87], atol=1e-6)
+            finally:
+                worker.close(timeout_s=5.0)

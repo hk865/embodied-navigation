@@ -1110,12 +1110,31 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
                 cell.free_passes >= 2) {
                 cell.state = LifecycleState::Archived;
                 out.newly_evicted_centers_W.push_back(cell.center_W);
+                if (out.newly_evicted_rays.size() < 128) {
+                    out.newly_evicted_rays.push_back(
+                        ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                }
             } else if (cell.state == LifecycleState::Verified) {
                 if (cell.consecutive_free >= 3) {
                     cell.state = LifecycleState::Archived;
                     out.newly_evicted_centers_W.push_back(cell.center_W);
+                    if (out.newly_evicted_rays.size() < 128) {
+                        out.newly_evicted_rays.push_back(
+                            ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                    }
                 } else if (cell.consecutive_free >= 2) {
                     cell.state = LifecycleState::Disputed;
+                    if (out.newly_evicted_rays.size() < 128) {
+                        out.newly_evicted_rays.push_back(
+                            ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
+                    }
+                }
+            } else if (cell.state == LifecycleState::Disputed && cell.consecutive_free >= 3) {
+                cell.state = LifecycleState::Archived;
+                out.newly_evicted_centers_W.push_back(cell.center_W);
+                if (out.newly_evicted_rays.size() < 128) {
+                    out.newly_evicted_rays.push_back(
+                        ClearedRayEvidence{origin_W, cell.center_W, points_W[i]});
                 }
             }
         }

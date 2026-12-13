@@ -82,6 +82,7 @@ class _QueuedKeyframe:
     T_world_odom: np.ndarray | None
     pose_health: Any
     dynamic_clusters_body: tuple[np.ndarray, ...] = ()
+    dynamic_clusters_odom: tuple[np.ndarray, ...] = ()
 
 
 class AsyncVerifiedMapWorker:
@@ -138,8 +139,10 @@ class AsyncVerifiedMapWorker:
         self._last_surfaces: int = 0
         self._last_dynamic_boxes: int = 0
         self._dynamic_boxes_published: int = 0
-        # 保留最近 8 个含动态目标的关键帧簇，在 1.5s TTL 内投影至世界系写入 LVFT。
-        self._recent_dynamic_clusters: deque[tuple[tuple, int, np.ndarray, tuple[np.ndarray, ...]]] = deque(maxlen=8)
+        # 保留最近 8 个含动态目标的关键帧簇：(frame_kind, kf_key, kf_stamp_ns, T_odom_body, boxes)。
+        self._recent_dynamic_clusters: deque[
+            tuple[str, tuple, int, np.ndarray, tuple[np.ndarray, ...]]
+        ] = deque(maxlen=8)
 
         self._planner_bridge = None
         self._last_planner_publish_s: float = -math.inf
@@ -166,11 +169,13 @@ class AsyncVerifiedMapWorker:
         pose_health: Any,
         available_ns: int | None = None,
         dynamic_clusters_body: tuple[np.ndarray, ...] = (),
+        dynamic_clusters_odom: tuple[np.ndarray, ...] = (),
     ) -> None:
         """非阻塞提交关键帧证据，队满时丢弃最老未处理关键帧并保留最新世界位姿。"""
         poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
         T_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
-        clusters_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
+        clusters_body_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
+        clusters_odom_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_odom)
         item = _QueuedKeyframe(
             key=keyframe.key,
             stamp_ns=int(keyframe.stamp_ns),
@@ -182,7 +187,8 @@ class AsyncVerifiedMapWorker:
             world_poses=poses_copy,
             T_world_odom=T_copy,
             pose_health=pose_health,
-            dynamic_clusters_body=clusters_copy,
+            dynamic_clusters_body=clusters_body_copy,
+            dynamic_clusters_odom=clusters_odom_copy,
         )
         with self._cond:
             if self._stop or self._closed:
@@ -192,9 +198,13 @@ class AsyncVerifiedMapWorker:
                 self._dropped_backlog += 1
             self._queue.append(item)
             self._latest_world_poses = poses_copy
-            if clusters_copy:
+            if clusters_odom_copy:
                 self._recent_dynamic_clusters.append(
-                    (keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_copy)
+                    ("odom", keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_odom_copy)
+                )
+            elif clusters_body_copy:
+                self._recent_dynamic_clusters.append(
+                    ("body", keyframe.key, int(keyframe.stamp_ns), np.array(keyframe.T_odom_body, dtype=np.float64, copy=True), clusters_body_copy)
                 )
             if T_copy is not None:
                 self._latest_T_world_odom = T_copy
@@ -472,18 +482,22 @@ class AsyncVerifiedMapWorker:
                 recent_clusters = list(self._recent_dynamic_clusters)
                 world_poses_copy = dict(self._latest_world_poses)
             ttl_ns = 1_500_000_000
-            for kf_key, kf_stamp_ns, t_odom_body, boxes_body in recent_clusters:
+            for frame_kind, kf_key, kf_stamp_ns, t_odom_body, boxes in recent_clusters:
                 if effective_ns > kf_stamp_ns + ttl_ns or kf_stamp_ns > effective_ns + 500_000_000:
                     continue
-                t_world_body = world_poses_copy.get(kf_key, transform @ t_odom_body)
+                t_box_to_world = (
+                    transform
+                    if frame_kind == "odom"
+                    else world_poses_copy.get(kf_key, transform @ t_odom_body)
+                )
                 until_ns = kf_stamp_ns + ttl_ns
-                for box in boxes_body:
+                for box in boxes:
                     arr = np.asarray(box, dtype=np.float64)
                     if arr.shape != (2, 3) or not np.all(np.isfinite(arr)):
                         continue
                     lo, hi = arr[0], arr[1]
-                    # 构造关键帧机体系 AABB 的 8 个角点，精确投影到世界系后再取外包并外扩 0.20m，确保动点排除无偏。
-                    corners_body = np.array(
+                    # 将重力对齐 odom 框（或兼容机体系框）的 8 个角点投影到世界系后再取外包，消除机身安装俯角导致的垂向挖洞偏置。
+                    corners_src = np.array(
                         [
                             [lo[0] if (m & 1) == 0 else hi[0],
                              lo[1] if (m & 2) == 0 else hi[1],
@@ -492,7 +506,7 @@ class AsyncVerifiedMapWorker:
                         ],
                         dtype=np.float64,
                     )
-                    corners_world = transform_points(t_world_body, corners_body)
+                    corners_world = transform_points(t_box_to_world, corners_src)
                     # 非对称贴地外扩：水平各外扩 0.12m、顶部外扩 0.12m，底部仅 0.02m 以免挖空行人脚下地面/路沿。
                     pad_lo = np.array([0.12, 0.12, 0.02], dtype=np.float64)
                     pad_hi = np.array([0.12, 0.12, 0.12], dtype=np.float64)
@@ -765,6 +779,7 @@ class ProcessVerifiedMapWorker:
         pose_health: Any,
         available_ns: int | None = None,
         dynamic_clusters_body: tuple[np.ndarray, ...] = (),
+        dynamic_clusters_odom: tuple[np.ndarray, ...] = (),
     ) -> None:
         """非阻塞转发关键帧载荷至子进程。"""
         with self._lock:
@@ -780,14 +795,16 @@ class ProcessVerifiedMapWorker:
             )
             poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
             t_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
-            clusters_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
+            clusters_body_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_body)
+            clusters_odom_copy = tuple(np.array(box, dtype=np.float64, copy=True) for box in dynamic_clusters_odom)
             self._send("kf", {
                 "keyframe": kf_copy,
                 "world_poses": poses_copy,
                 "T_world_odom": t_copy,
                 "pose_health": _PlainPoseHealth.from_pose_health(pose_health),
                 "available_ns": available_ns,
-                "dynamic_clusters_body": clusters_copy,
+                "dynamic_clusters_body": clusters_body_copy,
+                "dynamic_clusters_odom": clusters_odom_copy,
             })
 
     def update_runtime_state(

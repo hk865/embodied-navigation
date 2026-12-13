@@ -621,6 +621,7 @@ class ScanPreprocessor:
 
     def prepare(self, keyframe, event, point_times_s, trajectory):
         self.state.latest_dynamic_clusters_body = ()
+        self.state.latest_dynamic_clusters_odom = ()
         self._input_odom_pose = keyframe.T_odom_body
         self.archive_scan(keyframe, event, point_times_s, trajectory)
         if len(keyframe.points_lidar) == 0:
@@ -654,9 +655,9 @@ class ScanPreprocessor:
             event["static_points_kept"] = static_count
             self.state.counters["dynamic_points_filtered"] += dyn_count
             self.state.counters["static_points_kept"] += static_count
-            clusters_body = self._extract_dynamic_boxes_body(filt.dynamic_points_ref)
-            self.state.latest_dynamic_clusters_body = clusters_body
-            self.state.counters["dynamic_clusters_detected"] += len(clusters_body)
+            clusters_odom = self._extract_dynamic_boxes_body(filt.dynamic_points_world)
+            self.state.latest_dynamic_clusters_odom = clusters_odom
+            self.state.counters["dynamic_clusters_detected"] += len(clusters_odom)
             if static_count < 8:
                 event["skipped"] = True
                 event["skipped_reason"] = "insufficient_static_points"

@@ -437,18 +437,79 @@ void test_case8_realtime_dynamic_filter_and_lifecycle_summary() {
     assert(unseen_split.free_space_dynamic_count == 0);
     assert(unseen_split.static_kept_count == unseen_wall.size());
 
-    // 校验 UnifiedReversibleMap::lifecycle_summary() 统计完整性。
-    UnifiedReversibleMap umap;
-    for (uint64_t kf = 1; kf <= 3; ++kf) {
+    // 校验 UnifiedReversibleMap::lifecycle_summary() 统计完整性，以及超 8 帧折叠与负观测射线贯通闭环。
+    UnifiedMapConfig ucfg;
+    ucfg.store_raw_points = false;
+    ucfg.max_surfaces = 6000;
+    ucfg.retain_radius_m = 30.0;
+    UnifiedReversibleMap umap(ucfg);
+    const Eigen::Vector3d box_W(3.0, 0.0, 0.8);
+    const auto box_pts = make_plane_points(box_W, Eigen::Vector3d(-1.0, 0.0, 0.0));
+    for (uint64_t kf = 1; kf <= 10; ++kf) {
         KeyframeObservationBatch b;
         b.keyframe_id = kf;
         b.stamp_ns = static_cast<int64_t>(kf) * 400'000'000;
-        b.lidar_clusters.push_back({101, make_plane_points(Eigen::Vector3d(5.0, 0.0, 1.0), Eigen::Vector3d(-1.0, 0.0, 0.0)), 0.8});
+        b.T_W_I.translation() = Eigen::Vector3d(0.05 * static_cast<double>(kf), 0.0, 0.5);
+        std::vector<Eigen::Vector3d> pts_I;
+        pts_I.reserve(box_pts.size());
+        const Eigen::Isometry3d T_I_W = b.T_W_I.inverse();
+        for (const auto &p : box_pts) {
+            pts_I.push_back(T_I_W * p);
+        }
+        b.lidar_clusters.push_back({101, std::move(pts_I), 0.8});
         umap.ingest_keyframe(b);
     }
     const auto sum = umap.lifecycle_summary();
-    assert(sum.keyframes == 3);
+    assert(sum.keyframes == 10);
     assert(sum.verified == 1);
+    const auto s101 = umap.get_surface(101);
+    assert(s101.has_value());
+    assert((s101->center_W - box_W).norm() < 1e-6);
+
+    // 模拟物体移走：连续两帧远墙穿透经过 box_W，验证 RealtimeDynamicFilter -> ClearedRayEvidence -> Disputed/Archived。
+    RealtimeDynamicFilter box_clear_f;
+    std::vector<Eigen::Vector3d> obs_wall_only;
+    for (double y = -0.3; y <= 0.31; y += 0.1) {
+        for (double z = 0.5; z <= 1.1; z += 0.15) {
+            obs_wall_only.emplace_back(10.0, y, z);
+        }
+    }
+    std::vector<Eigen::Vector3d> obs_with_box = obs_wall_only;
+    for (double y = -0.3; y <= 0.31; y += 0.1) {
+        for (double z = 0.5; z <= 1.1; z += 0.15) {
+            obs_with_box.emplace_back(3.12, y, z);
+        }
+    }
+    for (int i = 0; i < 6; ++i) {
+        std::vector<uint8_t> zvec(obs_with_box.size(), 0);
+        box_clear_f.classify_and_update(origin_W, obs_with_box, zvec, zvec);
+    }
+    uint64_t next_kf = 11;
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<uint8_t> zvec(obs_wall_only.size(), 0);
+        const auto sp = box_clear_f.classify_and_update(origin_W, obs_wall_only, zvec, zvec);
+        if (!sp.newly_evicted_rays.empty()) {
+            KeyframeObservationBatch b;
+            b.keyframe_id = next_kf++;
+            b.stamp_ns = static_cast<int64_t>(next_kf) * 500'000'000;
+            for (const auto &cr : sp.newly_evicted_rays) {
+                RawRayEvidence ray;
+                ray.keyframe_id = b.keyframe_id;
+                ray.surface_id = 101;
+                ray.stamp_ns = b.stamp_ns;
+                ray.origin_I = cr.origin_W;
+                ray.hit_point_I = cr.ray_hit_W;
+                ray.is_hit = false;
+                ray.pose_valid = true;
+                ray.extrinsic_valid = true;
+                ray.in_fov = true;
+                b.rays.push_back(ray);
+            }
+            umap.ingest_keyframe(b);
+        }
+    }
+    const auto sum_after = umap.lifecycle_summary();
+    assert(sum_after.disputed + sum_after.archived >= 1);
     std::cout << "[PASS] Case 8: RealtimeDynamicFilter Separation, Occlusion & LifecycleSummary" << std::endl;
 }
 

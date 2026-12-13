@@ -1223,6 +1223,29 @@ void LIVMapper::handleLIO() {
             rev_batch.lidar_clusters.push_back(std::move(sp));
             ++cluster_idx;
         }
+        // 将 10 Hz 射线穿空产出的真实负观测射线（is_hit=false）补入统一可逆地图，以打通 Disputed/Archived 闭环。
+        for (const auto &cr : voxelmap_manager->pending_cleared_rays_) {
+            const int64_t vx = static_cast<int64_t>(std::floor(cr.voxel_center_W.x() * inv_rev_vs));
+            const int64_t vy = static_cast<int64_t>(std::floor(cr.voxel_center_W.y() * inv_rev_vs));
+            const int64_t vz = static_cast<int64_t>(std::floor(cr.voxel_center_W.z() * inv_rev_vs));
+            uint64_t sid = (static_cast<uint64_t>(vx) * 73856093ULL) ^
+                           (static_cast<uint64_t>(vy) * 19349663ULL) ^
+                           (static_cast<uint64_t>(vz) * 83492791ULL);
+            sid |= 1ULL;
+            embodied_navigation::unified_map::RawRayEvidence free_ray;
+            free_ray.keyframe_id = rev_batch.keyframe_id;
+            free_ray.surface_id = sid;
+            free_ray.stamp_ns = rev_batch.stamp_ns;
+            free_ray.origin_I = T_I_W * cr.origin_W;
+            free_ray.hit_point_I = T_I_W * cr.ray_hit_W;
+            free_ray.is_hit = false;
+            free_ray.pose_valid = rev_batch.pose_valid;
+            free_ray.extrinsic_valid = true;
+            free_ray.in_fov = true;
+            free_ray.calibration_revision = rev_batch.calibration_revision;
+            rev_batch.rays.push_back(free_ray);
+        }
+        voxelmap_manager->pending_cleared_rays_.clear();
         voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
         last_rev_kf_pos_ = _state.pos_end;
         last_rev_kf_rot_ = _state.rot_end;

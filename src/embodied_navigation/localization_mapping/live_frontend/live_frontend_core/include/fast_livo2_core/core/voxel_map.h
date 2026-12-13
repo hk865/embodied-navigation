@@ -228,6 +228,7 @@ class VoxelMapManager {
     std::vector<uint8_t> pv_nis_outlier_;
     std::vector<pointWithVar> static_pv_list_;
     std::vector<Eigen::Vector3d> dynamic_points_world_;
+    std::vector<embodied_navigation::unified_map::ClearedRayEvidence> pending_cleared_rays_;
     size_t pre_dyn_box_pts_ = 0;
     size_t dyn_box_pts_ = 0;
     size_t dyn_ray_pts_ = 0;

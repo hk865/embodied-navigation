@@ -1096,6 +1096,12 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W)
     dyn_ray_pts_ += split.free_space_dynamic_count;
     dyn_nis_pts_ += split.nis_outlier_count;
     static_kept_pts_ += static_pv_list_.size();
+    for (const auto &cr : split.newly_evicted_rays) {
+        if (pending_cleared_rays_.size() >= 256) {
+            break;
+        }
+        pending_cleared_rays_.push_back(cr);
+    }
 
     // 针对刚被可信射线穿空确认归档的空域体素，同步清理前端八叉树中的瞬态幽灵平面。
     const float voxel_size = config_setting_.max_voxel_size_;
