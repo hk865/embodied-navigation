@@ -470,7 +470,7 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
                                         std::vector<M3D> &diagnostic_solver_body_world) {
     // LIO_JACOBIAN_PARALLEL_BEGIN independent_rows
     const int jacobian_threads = lio_jacobian_threads();
-    const bool apply_gate = unified_selection_enabled_ && effct_feat_num_ >= 24;
+    const bool apply_gate = apply_unified_gate_this_iter_ && effct_feat_num_ >= 24;
     const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
     const double chi2_gate = unified_selection_cfg_.chi2_gate;
     size_t gated_out_count = 0;
@@ -666,6 +666,8 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             diagnostic_solver_sigma.resize(effct_feat_num_);
             diagnostic_solver_body_world.resize(effct_feat_num_);
         }
+        // 两阶段门控：iterCount == 0 执行全量内点粗对齐以吸收断帧后的 IMU 漂移，iterCount >= 1 再启用创新卡方门控剔除动态外点。
+        apply_unified_gate_this_iter_ = unified_selection_enabled_ && (iterCount >= 1);
         // LIO_JACOBIAN_PARALLEL_BEGIN production_rows_call
         BuildJacobianRows(state_propagat, Hsub, Hsub_T_R_inv, R_inv, meas_vec, diagnostic_detail,
                           diagnostic_solver_sigma, diagnostic_solver_body_world);
