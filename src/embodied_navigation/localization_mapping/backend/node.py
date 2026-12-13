@@ -219,6 +219,7 @@ class BackendNode(Node):
         self._planner_publish_count = 0
         self._planner_publish_error: str | None = None
         self._cb_cond = threading.Condition()
+        self._poll_lock = threading.Lock()
         self._active_callbacks = 0
         self._stopping = False
         self._finalize_summary: dict | None = None
@@ -307,7 +308,10 @@ class BackendNode(Node):
     def poll(self) -> None:
         if not self._enter_callback():
             return
+        acquired = self._poll_lock.acquire(blocking=False)
         try:
+            if not acquired:
+                return
             if self.spool.is_dir():
                 for directory in ready_directories(self.spool):
                     if not self.ingest(directory) and directory.exists():
@@ -327,6 +331,8 @@ class BackendNode(Node):
             self.publish_global_map()
             self.publish_status()
         finally:
+            if acquired:
+                self._poll_lock.release()
             self._exit_callback()
 
     def drain_raw_scans(self, through_ns=None):
@@ -563,7 +569,7 @@ class BackendNode(Node):
 
     def _quarantine(self, directory: Path) -> None:
         target = directory.with_name("rejected_" + directory.name)
-        if not target.exists():
+        if directory.exists() and not target.exists():
             directory.rename(target)
 
     def ingest(self, directory: Path) -> bool:

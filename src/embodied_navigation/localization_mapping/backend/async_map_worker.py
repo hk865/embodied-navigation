@@ -402,8 +402,6 @@ class AsyncVerifiedMapWorker:
                 flags |= HEALTH_COVARIANCE_VALID
             if getattr(pose_health, "degradation_type", None) == "degraded_lidar":
                 flags |= HEALTH_DEGRADED_LIDAR
-            if getattr(pose_health, "tracking_status_after_aid", None) in ("degraded", "lost"):
-                flags |= HEALTH_DEGRADED_VIO
             if odom_pose_raw is None:
                 center = np.asarray(pose_health.T_world_body)[:3, 3]
         center_xyz = tuple(map(float, center))
