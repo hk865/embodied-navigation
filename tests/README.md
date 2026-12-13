@@ -15,6 +15,8 @@
 | ROS 2 Jazzy 原生 SCAN 冒烟 `tests/native/dynanav_pct_scan/ros_smoke.py` | 普通跟踪 + 紧急避障 **均退出 0** | `REVISIONS [4,5,6]` 与 `NATIVE_OBSTACLE_HOLD_OK 7` |
 | Isaac Sim 运动行人单元测试 `tests/unit/test_dynanav_kinematic_pedestrian.py` | 4 / 4 PASS + `tests/regression` 94 项（91 pass / 3 skip / 0 fail） | 覆盖 `PedestrianPath`、`capture_go2_rgbd.parse_config`、`BackendNode.publish_planner_slice` 与 `VerifiedMap` 定时射线晋升接缝 |
 | Isaac Sim 动态行人物理闭环（`live_run_v5`, `DURATION_SIM_S=90`） | `capture/backend` **0/0 退出**；`scan_connected=True` | `18,000` 步 / `899` 扫描，Go2 零真值行进 `net_xy=3.0503 m / path_xy=5.7723 m`，行人最近 `0.3827 m` 零接触；收据 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-dynamic-pedestrian-closed-loop/REPORT.md` |
+| 统一稀疏体素 & DeepSeek 导航单测与回归（22 套核心单测 + `tests/regression`） | **单测 `155/155` PASS；回归 `94`（91 pass / 3 skip / 0 fail）** | 覆盖新增 `tests/unit/test_verified_map_pack_and_unified_nav.py`（`async_pack`、`write_voxel_block` 稀疏间隙、`BackendNode` 切片节流与 `DynaNavLiveAgent` 闭环）与 `tests/unit/test_long_range_realtime_navigation.py` |
+| Isaac Sim 实时 `DeepSeek` + 统一地图闭环（`run_12_deepseek`, `DURATION_SIM_S=360`） | `capture/backend/deepseek` **0/0/0 退出** | `72,000` 步 / `3,598` RTX 扫描，`blocks/` `0` 散文件（`blocks.pack` `162.39 MB`），`planner_bridge.published=13`、`107 KF / 9 loops / 18 BA`（ATE `0.2016 m`）；DeepSeek `24/24` 轮（`0` 重试）实跑 `30.487 m` 零碰撞；收据 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-100m-realtime-nav/REPORT.md` |
 
 ## 四分支联合底座独立自验（2026-12-13，尚未并入 `main`）
 

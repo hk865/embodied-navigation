@@ -107,6 +107,8 @@ class _Node:
 class SpatialIndex(Generic[T], Sequence[T]):
     """按包围盒中心中分建树；BVH 与代次索引均在首次查询时惰性构建。"""
 
+    _is_frozen_value = True
+
     _entries: Tuple[Tuple[T, Bounds], ...] = field(repr=False)
     _order: Optional[Tuple[int, ...]] = field(repr=False, compare=False)
     _root: Optional[_Node] = field(repr=False, compare=False)
@@ -219,6 +221,54 @@ class SpatialIndex(Generic[T], Sequence[T]):
             return history
         return tuple(value for value in history if value.tau_first_ns <= at_ns
                      and (value.tau_last_ns is None or at_ns <= value.tau_last_ns))
+
+
+class LazySpatialIndex(Generic[T], Sequence[T]):
+    """按需物化的只读空间索引包装器，避免热路径预构未消费索引。"""
+
+    _is_frozen_value = True
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._lock = Lock()
+        self._built: Optional[SpatialIndex[T]] = None
+
+    def _build(self) -> SpatialIndex[T]:
+        """线程安全地按首次消费物化内部空间索引。"""
+        built = self._built
+        if built is not None:
+            return built
+        with self._lock:
+            if self._built is None:
+                self._built = self._factory()
+            return self._built
+
+    def entries(self):
+        return self._build().entries()
+
+    def __len__(self) -> int:
+        return len(self._build())
+
+    def __iter__(self):
+        return iter(self._build())
+
+    def __getitem__(self, key):
+        return self._build()[key]
+
+    def within(self, bounds_W: Bounds) -> Tuple[T, ...]:
+        return self._build().within(bounds_W)
+
+    def history(self, entity_id: str, at_ns: Optional[int] = None) -> Tuple[T, ...]:
+        return self._build().history(entity_id, at_ns)
+
+    def __eq__(self, other) -> bool:
+        if self is other:
+            return True
+        if isinstance(other, LazySpatialIndex):
+            return self._build() == other._build()
+        if isinstance(other, SpatialIndex):
+            return self._build() == other
+        return NotImplemented
 
 
 def _reverse_pairs(pairs):

@@ -17,7 +17,10 @@
 | HM3D `00801-HaxA7YrQdEC` 真无特权运行 | `move_forward` 全拒（`0.0 m`），`verified=0`，`rooms=0/doors=0` | `seed=105` 解锁 `move_forward` 实移 **`1.146 m`** / `verified=9`；诚实局限：`hfov=160°` 致第 10 步 `RGBDOdometry` `localization_lost`（`1.741 m`），暂未生成 `floor/wall` 拓扑（`rooms=0`） |
 | **Isaac Sim 真实动态行人物理闭环**（`live_run_v5`） | `capture/pedestrian.py` 新增 SessionLayer `RigidPrim` 行人（免 200Hz USD 改写）+ 分类 `"floor"` 与 `node.py`/`pct_scan_worker.py` 接缝修补 | **零真值实跑 `0/0` 退出**：`18,000` 步 / `899` RTX 扫描 / `500` RGB，`scan_connected=True`，`68/68` SCAN `rebo replan` 成功；Go2 行进 **`net_xy=3.0503 m / path_xy=5.7723 m`**（峰值 `1.0136 m/s`），`pedestrian_0` 行程 `31.29 m`、最近 `0.3827 m` 且**零碰撞**；动态 SLAM 剪枝 `27` 点 / 逐出 `4` 体素；诚实边界：`lio_deskewed_map` 契约禁雕自由空间，`verified_map` `492` 表面维持 `candidate` |
 
-收据：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md` 与 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-dynamic-pedestrian-closed-loop/REPORT.md`。
+| **`VerifiedMapCore` 三支柱实时稀疏体素统一** | `loose` 数万碎文件阻塞停机、`rays`/索引重算、稀疏帧 `columns=0` 时规划与前沿无法消费 `VerifiedMapCore` | `async_pack` 单包持久化（ext4 15-KF **`465.8 → 132.3 ms/kf`**、`640 → 3` 文件，**`3.52×`**）+ 标量 DDA/惰性 `SpatialIndex` + `VoxelField.occupied_points` & `_voxel_segment` 直供 `PCT`/`SCAN`/`LongRangeNavigator`；定位 `run_11` 后修复 `write_voxel_block` 空域膨胀（`inf_free: 548 → 31,725`）与 `BackendNode.publish_planner_slice` 节流防抖 |
+| **Isaac Sim 实时 `DeepSeek` + 统一地图闭环**（`run_12_deepseek`） | 新建 `dynanav_live_agent.py` + `run_dynanav_deepseek_agent.py`（57 行）接通 `deepseek_official:deepseek-flash` 视觉与 `F*` 前沿选点 | **`360.015s` 全链路 `0/0/0` 退出**：`72,000` 步/`3,598` RTX 扫描，`ground_truth_navigation=False`，`blocks/` **`0`** 散文件（`blocks.pack` `162.39 MB`），`planner_bridge.published=13`（`107 KF / 9 loops / 18 BA`，final ATE RMSE **`0.2016 m`**）；DeepSeek 完成 **`24/24` 轮**（`0` 重试/`93.06%` KV-cache/延迟 `p50=1.09s`/`13` 帧 RGB/`25` 工具调用），真值 **`path_xy=30.487 m`** 且**零墙面/家具碰撞**（因 `--max-turns 24` 与 11 次 `query_world(mode='memory')` 未拉满百米；纯规则修复后百米重跑与 ESDF/轨迹预测待后续收口） |
+
+收据：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md`、`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-dynamic-pedestrian-closed-loop/REPORT.md` 与 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-100m-realtime-nav/REPORT.md`。
 
 ## 2026-12-13 VerifiedMapCore 四分支联合底座交付（基于 `main @ 20019d7`，未合入）
 

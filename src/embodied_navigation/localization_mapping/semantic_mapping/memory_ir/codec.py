@@ -17,10 +17,25 @@ EVENT_TYPES = {kind.__name__: kind for kind in (
 )}
 
 
+_PRIMITIVE_TYPES = (int, float, str, bool, bytes, type(None))
+_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+
+
 def payload(value):
     """以普通字典与数组保存嵌套值，避开只读代理的深拷贝限制。"""
+    t = type(value)
+    if t in _PRIMITIVE_TYPES:
+        return value
+    if t is tuple or t is list:
+        return [payload(item) for item in value]
+    if t is dict:
+        return {key: payload(item) for key, item in value.items()}
     if is_dataclass(value):
-        return {f.name: payload(getattr(value, f.name)) for f in fields(value)}
+        names = _FIELDS_CACHE.get(t)
+        if names is None:
+            names = tuple(f.name for f in fields(t))
+            _FIELDS_CACHE[t] = names
+        return {name: payload(getattr(value, name)) for name in names}
     if isinstance(value, Mapping):
         return {key: payload(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

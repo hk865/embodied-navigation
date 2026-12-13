@@ -9,6 +9,12 @@ from embodied_navigation.navigation.robogauge.route_tracker import clip, wrap
 class ContinuousFollower:
     """导航层负责跟踪几何、速度约束及驻停计时；适配器提供曲线。"""
 
+    # 保持历史默认跟踪参数；启用大范围平滑转向时由调用方显式覆写。
+    yaw_rate_limit_rps = 0.15
+    turn_stop_threshold_rad = 0.25
+    yaw_gain = 0.8
+    cross_track_bound_m = 0.6
+
     def invalidate_measurement(self):
         self.since = self.stall = None
 
@@ -77,12 +83,20 @@ class ContinuousFollower:
         error = wrap(math.atan2(direction[1], direction[0]) - yaw)
         normal = np.array([-tangent[1], tangent[0]])
         cross = float((p[:2] - projected[:2]) @ normal)
-        if abs(cross) > .6:
+        if abs(cross) > self.cross_track_bound_m:
             self.failure = "route_cross_track_bound"
             return zero
-        forward = min(self.speed, max(.04, .5 * final_xy), max(.04, 2 * local_remaining)) if abs(error) < .25 else 0.
+        if abs(error) < self.turn_stop_threshold_rad:
+            base_forward = min(self.speed, max(.04, .5 * final_xy), max(.04, 2 * local_remaining))
+            # 默认阈值保持历史零缩放公式；显式开启大角度平滑过弯时按 cos(error) 减速不停顿。
+            if self.turn_stop_threshold_rad > .25:
+                forward = base_forward * max(.25, math.cos(error))
+            else:
+                forward = base_forward
+        else:
+            forward = 0.
         world = -.5 * cross * normal
-        command = [forward, clip(-math.sin(yaw) * world[0] + math.cos(yaw) * world[1], .05), clip(.8 * error, .15)]
+        command = [forward, clip(-math.sin(yaw) * world[0] + math.cos(yaw) * world[1], .05), clip(self.yaw_gain * error, self.yaw_rate_limit_rps)]
         if forward > 0:
             if self.stall is None:
                 self.stall = (t, p.copy())

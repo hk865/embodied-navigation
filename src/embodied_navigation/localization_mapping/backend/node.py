@@ -43,6 +43,7 @@ from tf2_ros import TransformBroadcaster
 
 from embodied_navigation.common.runtime_io import atomic_write_text
 
+from ...perception.dynamic_lidar_filter import Se3Trajectory
 from . import accel
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
@@ -114,8 +115,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--planner-slice-interval-s",
         type=float,
-        default=5.0,
-        help="常规关键帧提交时向规划邮箱发布切片的最小时间间隔（秒），位姿修订变更时立即发布",
+        default=15.0,
+        help="常规关键帧提交时向规划邮箱发布切片的最小时间间隔（秒），回环或 Planar BA 提交后立即发布",
     )
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--status-file", type=Path, default=None)
@@ -191,6 +192,7 @@ class BackendNode(Node):
         self._planner_slice_state = None
         self._last_planner_publish_s = -math.inf
         self._last_planner_pose_revision: int | None = None
+        self._last_planner_graph_state: tuple[int, int, int] | None = None
         self._planner_publish_count = 0
         self._planner_publish_error: str | None = None
         self._cb_cond = threading.Condition()
@@ -329,7 +331,13 @@ class BackendNode(Node):
         if not (mailbox_path / "observation.json").is_file():
             return False
         snapshot = bridge.reference()
-        if not any(surface.state == "verified" for surface in snapshot.surfaces):
+        has_verified_surface = any(surface.state == "verified" for surface in snapshot.surfaces)
+        has_occupied_voxels = any(
+            getattr(voxel, "occupancy", None) == "occupied"
+            and getattr(voxel, "state", None) != "evicted"
+            for voxel in getattr(snapshot, "voxels", ())
+        )
+        if not (has_verified_surface or has_occupied_voxels):
             return False
         pose_health = getattr(self.backend, "pose_health", None)
         health_payload = None
@@ -348,10 +356,24 @@ class BackendNode(Node):
         if state == self._planner_slice_state:
             return False
         now = time.monotonic()
-        interval_s = float(getattr(self.args, "planner_slice_interval_s", 5.0))
+        interval_s = float(getattr(self.args, "planner_slice_interval_s", 15.0))
+        backend_map = getattr(self.backend, "map", None)
+        n_kf = len(backend_map.keyframes) if backend_map is not None else 0
+        loops = int(getattr(self.backend, "loop_count", 0))
+        stats = getattr(self.backend, "stats", None)
+        ba_committed = int(stats.get("planar_ba_committed", 0)) if isinstance(stats, dict) else 0
+        prev_graph = getattr(self, "_last_planner_graph_state", None)
         pose_changed = (
             self._last_planner_pose_revision is None
-            or snapshot.key.pose_revision != self._last_planner_pose_revision
+            or (
+                snapshot.key.pose_revision != self._last_planner_pose_revision
+                and (
+                    prev_graph is None
+                    or loops > prev_graph[1]
+                    or ba_committed > prev_graph[2]
+                    or n_kf == prev_graph[0]
+                )
+            )
         )
         if not force and not pose_changed and (now - self._last_planner_publish_s) < interval_s:
             return False
@@ -368,6 +390,7 @@ class BackendNode(Node):
         self._planner_slice_state = state
         self._last_planner_publish_s = now
         self._last_planner_pose_revision = snapshot.key.pose_revision
+        self._last_planner_graph_state = (n_kf, loops, ba_committed)
         self._planner_publish_count += 1
         self._planner_publish_error = None
         return True
@@ -428,7 +451,21 @@ class BackendNode(Node):
             self._quarantine(directory)
             return False
         self.drain_raw_scans(through_ns=keyframe.stamp_ns - 1)
-        event = self.backend.ingest(keyframe)
+        if self.backend.map_bridge is not None and len(keyframe.points_lidar) > 0:
+            # 绑定静止瞬时局部轨迹与时间戳，让关键帧具备实测射线原点以晋升 verified 地面并穿空去动态。
+            t_s = float(keyframe.stamp_ns) * 1e-9
+            point_times_s = np.full(len(keyframe.points_lidar), t_s, dtype=np.float64)
+            trajectory = Se3Trajectory(
+                [(t_s - 0.005, keyframe.T_odom_body), (t_s, keyframe.T_odom_body)]
+            )
+            event = self.backend.ingest(
+                keyframe,
+                available_ns=keyframe.stamp_ns,
+                point_times_s=point_times_s,
+                trajectory=trajectory,
+            )
+        else:
+            event = self.backend.ingest(keyframe)
         if "error" in event:
             self.get_logger().warning(event["error"])
             if not event.get("retryable"):
@@ -641,6 +678,15 @@ def main(argv=None) -> int:
                 err = f"{type(error).__name__}: {error}"
                 backend.last_error = err
                 print(f"SLAM backend save_map() failed: {err}", file=sys.stderr)
+                exit_code = 1
+
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception as error:
+                err = f"{type(error).__name__}: {error}"
+                backend.last_error = err
+                print(f"VerifiedMapCore flush/close failed: {err}", file=sys.stderr)
                 exit_code = 1
 
         try:

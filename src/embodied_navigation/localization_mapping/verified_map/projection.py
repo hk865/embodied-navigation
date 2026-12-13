@@ -19,7 +19,7 @@ from .lifecycle import Vote, replay_votes
 from .moments import fit_oriented_plane, transform_moments
 from .objects import project_objects, semantic_posterior, static_prior
 from .spatial_index import (
-    SpatialIndex, bounds_of_points, cell_bounds, cell_of, project_contribution, transform_bounds,
+    LazySpatialIndex, SpatialIndex, bounds_of_points, cell_bounds, cell_of, project_contribution, transform_bounds,
 )
 from .storage import digest
 from .types import (
@@ -520,7 +520,7 @@ class Projection:
         self.cell_voxels = {}
         self.cell_bounds_box = {}
         self.cell_claims = {}
-        self.ray_entries_by_event = {}
+        self.ray_specs_by_event = {}
         self.ray_geom_by_event = {}
         self.ray_sample_idx_by_event = {}
         self.ray_event_bounds_box = {}
@@ -596,7 +596,7 @@ class Projection:
         self.cell_voxels = dict(previous.cell_voxels)
         self.cell_bounds_box = dict(previous.cell_bounds_box)
         self.cell_claims = dict(previous.cell_claims)
-        self.ray_entries_by_event = dict(previous.ray_entries_by_event)
+        self.ray_specs_by_event = dict(previous.ray_specs_by_event)
         self.ray_geom_by_event = dict(previous.ray_geom_by_event)
         self.ray_sample_idx_by_event = dict(previous.ray_sample_idx_by_event)
         self.ray_event_bounds_box = dict(previous.ray_event_bounds_box)
@@ -791,19 +791,15 @@ class Projection:
                     reprojected_ray_events.add(eid)
                     for _, rb in self.ray_geom_by_event[eid]:
                         changed_ray_bounds.append(rb)
-                ev_ray_entries = []
+                ev_ray_specs = []
                 ev_ray_geoms = []
                 by_cell = defaultdict(list)
                 capable = False
                 for sample, (ray, footprint) in zip(event.rays, data):
                     points = (ray.endpoint_W,) if ray.origin_W is None else (ray.origin_W, ray.endpoint_W)
                     bounds = bounds_of_points(points)
-                    projected = ProjectedRay(
-                        **vars(ref), sample_id=ray.sample_id, origin_W=ray.origin_W,
-                        endpoint_W=ray.endpoint_W, return_kind=ray.return_kind,
-                        range_sigma_m=ray.range_sigma_m, time_offset_ns=sample.time_offset_ns,
-                    )
-                    ev_ray_entries.append((projected, bounds))
+                    # 射线快照包装在下游消费时才惰性物化，避免热路径为数千条射线逐一深拷贝校验。
+                    ev_ray_specs.append((ray, bounds, sample.time_offset_ns))
                     ev_ray_geoms.append((ray, bounds))
                     changed_ray_bounds.append(bounds)
                     changed_new_ray_geoms.append((ray, bounds))
@@ -811,11 +807,11 @@ class Projection:
                         capable = True
                     for cell, kind in footprint:
                         by_cell[cell].append((ray, kind))
-                self.ray_entries_by_event[eid] = tuple(ev_ray_entries)
+                self.ray_specs_by_event[eid] = tuple(ev_ray_specs)
                 self.ray_geom_by_event[eid] = tuple(ev_ray_geoms)
                 if eid not in self.ray_sample_idx_by_event:
                     self.ray_sample_idx_by_event[eid] = {sample.sample_id: i for i, sample in enumerate(event.rays)}
-                rbox = _merge_bounds(b for _, b in ev_ray_entries)
+                rbox = _merge_bounds(b for _, b, _ in ev_ray_specs)
                 if rbox is not None:
                     self.ray_event_bounds_box[eid] = rbox
                 else:
@@ -1030,11 +1026,27 @@ class Projection:
 
         if incremental and not dirty_ray_events:
             rays_index = previous.snapshot.rays
+        elif not self.ray_event_order:
+            rays_index = SpatialIndex((), _pre_frozen=True)
         else:
-            ray_entries = []
-            for eid in self.ray_event_order:
-                ray_entries.extend(self.ray_entries_by_event[eid])
-            rays_index = SpatialIndex(ray_entries, _pre_frozen=True)
+            specs_snap = tuple(self.ray_specs_by_event[eid] for eid in self.ray_event_order)
+
+            def _build_rays(rows=specs_snap):
+                entries = []
+                for specs in rows:
+                    for ray, bounds, time_offset_ns in specs:
+                        r = ray.evidence
+                        projected = ProjectedRay(
+                            r.event_id, r.observation_id, r.capture_id, r.anchor_id,
+                            r.observed_ns, r.learned_ns, r.source_kind, r.calib_ref, r.block_digest,
+                            sample_id=ray.sample_id, origin_W=ray.origin_W,
+                            endpoint_W=ray.endpoint_W, return_kind=ray.return_kind,
+                            range_sigma_m=ray.range_sigma_m, time_offset_ns=time_offset_ns,
+                        )
+                        entries.append((projected, bounds))
+                return SpatialIndex(entries, _pre_frozen=True)
+
+            rays_index = LazySpatialIndex(_build_rays)
 
         if incremental and previous.global_bounds is not None:
             old_g = previous.global_bounds
@@ -1111,9 +1123,17 @@ class Projection:
                 _diff_table_bounds(previous.entity_tracks.get(entity, ()), self.entity_tracks.get(entity, ()),
                                    lambda x: x.instance_id, changed_bounds)
             for eid in dirty_ray_events:
-                _diff_table_bounds(previous.ray_entries_by_event.get(eid, ()),
-                                   self.ray_entries_by_event.get(eid, ()),
-                                   lambda x: (x.event_id, x.sample_id), changed_bounds)
+                old_specs = previous.ray_specs_by_event.get(eid, ())
+                new_specs = self.ray_specs_by_event.get(eid, ())
+                old_map = {(r.evidence.event_id, r.sample_id): (r, b, t) for r, b, t in old_specs}
+                new_map = {(r.evidence.event_id, r.sample_id): (r, b, t) for r, b, t in new_specs}
+                for k in old_map.keys() | new_map.keys():
+                    old_item, new_item = old_map.get(k), new_map.get(k)
+                    if old_item != new_item:
+                        if old_item is not None:
+                            changed_bounds.add(old_item[1])
+                        if new_item is not None:
+                            changed_bounds.add(new_item[1])
             changed_bounds_W = tuple(sorted(changed_bounds))
         elif previous is None:
             changed_bounds_W = tuple(sorted({

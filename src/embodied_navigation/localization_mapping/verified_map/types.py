@@ -33,9 +33,21 @@ def static_gate_weight(state: LifecycleState) -> float:
     return float(state == "verified")
 
 
+_PRIMITIVE_TYPES = (int, float, str, bool, bytes, type(None))
+_FIELD_NAMES_CACHE: dict[type, tuple[str, ...]] = {}
+
+
 def immutable(value):
     """复制调用方可变的嵌套缓冲；已冻结的值对象可由多个快照共享。"""
-    if isinstance(value, Mapping):
+    t = type(value)
+    if t in _PRIMITIVE_TYPES or t is MappingProxyType or getattr(t, "_is_frozen_value", False):
+        return value
+    if t is tuple:
+        res = tuple(immutable(item) for item in value)
+        return value if all(a is b for a, b in zip(res, value)) else res
+    if t is list:
+        return tuple(immutable(item) for item in value)
+    if t is dict or isinstance(value, Mapping):
         return MappingProxyType({key: immutable(item) for key, item in value.items()})
     if isinstance(value, (tuple, list)):
         return tuple(immutable(item) for item in value)
@@ -47,10 +59,19 @@ def immutable(value):
 class FrozenFields:
     """在构造入口断开与调用方列表、矩阵和可变索引的别名。"""
 
+    _is_frozen_value = True
+
     def __post_init__(self):
-        for field in fields(self):
-            value = getattr(self, field.name)
-            object.__setattr__(self, field.name, immutable(value))
+        cls = type(self)
+        names = _FIELD_NAMES_CACHE.get(cls)
+        if names is None:
+            names = tuple(f.name for f in fields(cls))
+            _FIELD_NAMES_CACHE[cls] = names
+        for name in names:
+            value = getattr(self, name)
+            frozen = immutable(value)
+            if frozen is not value:
+                object.__setattr__(self, name, frozen)
 
 
 @dataclass(frozen=True)
@@ -66,6 +87,8 @@ class SnapshotKey:
 
 @dataclass(frozen=True)
 class EvidenceRef:
+    _is_frozen_value = True
+
     event_id: str
     observation_id: str
     capture_id: str

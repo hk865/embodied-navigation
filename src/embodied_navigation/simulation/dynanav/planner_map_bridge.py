@@ -28,6 +28,47 @@ def _json_record(value):
     return value
 
 
+def _compact_voxels(voxels):
+    """仅对已验证且绑定连通分量的体素保留证据链，其余候选体素清空 evidence 以压缩切片体积。"""
+    compacted = []
+    for voxel in voxels:
+        if isinstance(voxel, Mapping):
+            keep = voxel.get("state") == "verified" and voxel.get("component_id") is not None
+            record = {
+                key: ([] if (not keep and key == "evidence") else _json_record(val))
+                for key, val in voxel.items()
+            }
+            if not keep and "evidence" not in record:
+                record["evidence"] = []
+        elif is_dataclass(voxel):
+            keep = getattr(voxel, "state", None) == "verified" and getattr(voxel, "component_id", None) is not None
+            record = {
+                f.name: ([] if (not keep and f.name == "evidence") else _json_record(getattr(voxel, f.name)))
+                for f in fields(voxel)
+            }
+        else:
+            record = _json_record(voxel)
+            if isinstance(record, dict) and not (
+                record.get("state") == "verified" and record.get("component_id") is not None
+            ):
+                record["evidence"] = []
+        compacted.append(record)
+    return compacted
+
+
+def _voxel_segment(voxels, p, q, *, pitch):
+    """当切片尚未形成表面列时，沿着支持高度上方体素采样检查静态占据碰撞。"""
+    step = max(float(pitch) * 0.5, 0.05)
+    dist = float(np.linalg.norm(q - p))
+    n_steps = max(1, int(np.ceil(dist / step)))
+    for t in np.linspace(0.0, 1.0, n_steps + 1):
+        pt = p + t * (q - p)
+        for dz in (0.20, 0.45):
+            if voxels.label(voxels.cell((float(pt[0]), float(pt[1]), float(pt[2]) + dz))) == "occupied":
+                return "static_obstacle"
+    return None
+
+
 class PlannerMapBridge:
     """通过原子替换消费完整快照，断档后可以直接从下一份完整切片恢复。"""
 
@@ -71,7 +112,35 @@ class PlannerMapBridge:
         self._source_file = identity
 
     def publish(self, snapshot, *, pose_health=None):
-        payload = _json_record(snapshot)
+        # 规划器从不消费逐射线列表，发布前显式置空 rays 并压缩非验证体素 evidence 以免切片膨胀。
+        if is_dataclass(snapshot):
+            payload = {
+                f.name: (
+                    []
+                    if f.name == "rays"
+                    else _compact_voxels(getattr(snapshot, f.name))
+                    if f.name == "voxels"
+                    else _json_record(getattr(snapshot, f.name))
+                )
+                for f in fields(snapshot)
+            }
+        elif isinstance(snapshot, Mapping):
+            payload = {
+                key: (
+                    []
+                    if key == "rays"
+                    else _compact_voxels(item)
+                    if key == "voxels"
+                    else _json_record(item)
+                )
+                for key, item in snapshot.items()
+            }
+        else:
+            payload = _json_record(snapshot)
+            if isinstance(payload, dict):
+                payload["rays"] = []
+                if "voxels" in payload:
+                    payload["voxels"] = _compact_voxels(payload["voxels"])
         run_id = self.cursor.path.parent.parent.name
         if payload.get("run_id", run_id) != run_id:
             raise ValueError("planner_source_run_mismatch")
@@ -124,10 +193,42 @@ def write_voxel_block(path, snapshot, center_xyz):
     footprint = np.hypot(np.maximum(abs(dx) - 1, 0), np.maximum(abs(dy) - 1, 0)) <= radius / step
     up, down = int(math.ceil(.15 / step)), int(math.ceil(.10 / step))
     volume = np.broadcast_to(footprint[:, :, None], (*footprint.shape, up + down + 1))
-    ranks = np.where(raw < 0, 1, np.where(raw > 0, 2, 0)).astype(np.uint8)
-    worst = maximum_filter(ranks, footprint=volume, origin=(0, 0, down - (up + down + 1) // 2),
-                           mode="constant", cval=1)
-    inflated = np.asarray([0, -1, 1], dtype=np.int8)[worst]
+    if snapshot.columns:
+        ranks = np.where(raw < 0, 1, np.where(raw > 0, 2, 0)).astype(np.uint8)
+        worst = maximum_filter(ranks, footprint=volume, origin=(0, 0, down - (up + down + 1) // 2),
+                               mode="constant", cval=1)
+        inflated = np.asarray([0, -1, 1], dtype=np.int8)[worst]
+    else:
+        # 无已验证表面列时（稀疏激光体素切片）：仅对已观测到地面支撑或机身净空射线的 XY 列
+        # 填充机身带内 UNKNOWN 射束间隙为 FREE，并只对 OCCUPIED 进行膨胀，避免空旷走廊被 UNKNOWN 吞没。
+        z0 = float(origin[2] + low[2] * step)
+        floor_lo = max(0, int(math.floor((float(center[2]) - 0.55 - z0) / step)))
+        floor_hi = min(shape[2], int(math.ceil((float(center[2]) - 0.15 - z0) / step)))
+        body_lo = max(0, int(math.floor((float(center[2]) - 0.15 - z0) / step)))
+        body_hi = min(shape[2], int(math.ceil((float(center[2]) + 0.45 - z0) / step)))
+        has_floor = (
+            (raw[:, :, floor_lo:floor_hi] == 1).any(axis=2)
+            if floor_lo < floor_hi
+            else np.zeros(shape[:2], dtype=bool)
+        )
+        has_body_free = (
+            (raw[:, :, body_lo:body_hi] == 0).any(axis=2)
+            if body_lo < body_hi
+            else np.zeros(shape[:2], dtype=bool)
+        )
+        observed_xy = has_floor | has_body_free
+        effective = raw.copy()
+        if body_lo < body_hi:
+            body_slice = effective[:, :, body_lo:body_hi]
+            body_slice[observed_xy[:, :, None] & (body_slice == -1)] = 0
+        occ_inf = maximum_filter(
+            (effective > 0).astype(np.uint8),
+            footprint=volume,
+            origin=(0, 0, down - (up + down + 1) // 2),
+            mode="constant",
+            cval=0,
+        )
+        inflated = np.where(occ_inf > 0, 1, np.where(effective == 0, 0, -1)).astype(np.int8)
     header = struct.pack('<4s64s4d3I', b'PLVX', map_token(asdict(snapshot.key)).encode(),
                          *(origin + low * step), step, *shape)
     with Path(path).open('wb') as stream:
@@ -206,7 +307,9 @@ def check_trajectory(snapshot, body_points, times_s, departure_ns, body_offset, 
                                   covariance_W=covariance)
             if swept.status != 'reachable':
                 return swept.reason
-        return _static_segment(snapshot, p, q, covariances, extra_radius)
+        if snapshot.columns:
+            return _static_segment(snapshot, p, q, covariances, extra_radius)
+        return _voxel_segment(snapshot.voxels, p, q, pitch=snapshot.voxels.voxel_m)
 
     for p, q, t0, t1 in zip(points, points[1:], times, times[1:]):
         reason = check_segment(p, q, t0, t1)

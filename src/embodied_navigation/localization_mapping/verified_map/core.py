@@ -173,7 +173,7 @@ class VerifiedMapCore:
 
     def __init__(self, map_id, session_id, *, epoch=0, frame_id="map", clock_id="monotonic",
                  grid_origin_W=(0., 0., 0.), voxel_m=0.15, recent_obstacle_ns=1_000_000_000,
-                 config=LifecycleConfig(), memory_log=None, storage_dir=None):
+                 config=LifecycleConfig(), memory_log=None, storage_dir=None, storage_mode="loose"):
         origin = tuple(map(float, grid_origin_W))
         if (not all((map_id, session_id, frame_id, clock_id)) or epoch < 0 or len(origin) != 3
                 or not all(map(isfinite, origin)) or not isfinite(voxel_m) or voxel_m <= 0
@@ -195,7 +195,7 @@ class VerifiedMapCore:
         if storage_dir is not None:
             identity = dict(map_id=map_id, session_id=session_id, epoch=epoch,
                             config_digest=self.config_digest, settings=payload(self.settings))
-            self.storage = MapStorage(storage_dir, identity)
+            self.storage = MapStorage(storage_dir, identity, storage_mode=storage_mode)
             self._recover()
         prefix = self.memory_log.slice()
         self._projection = self._historical(prefix)
@@ -409,3 +409,13 @@ class VerifiedMapCore:
                 receipt = CommitReceipt(batch_id, end, key.pose_revision, "committed")
                 self._receipts[batch_id] = fingerprint, receipt
                 return receipt
+
+    def flush(self) -> None:
+        """等待持久层完成在途写盘。"""
+        if self.storage is not None:
+            self.storage.flush()
+
+    def close(self) -> None:
+        """刷盘并关闭持久层资源。"""
+        if self.storage is not None:
+            self.storage.close()

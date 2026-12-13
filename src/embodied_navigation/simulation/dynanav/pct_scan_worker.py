@@ -28,6 +28,7 @@ from scipy.spatial.transform import Rotation
 from embodied_navigation.common.runtime_io import atomic_write_json, read_json as read_runtime_json
 from embodied_navigation.common.geometry import pose_transform
 from embodied_navigation.perception.pose_velocity import update_pose_velocity
+from embodied_navigation.planning.pct.incremental_cloud import IncrementalVoxelPointCloud
 from embodied_navigation.planning.pct.measured_tomogram import DEFAULT_MAX_GRID_CELLS
 from dataclasses import asdict
 
@@ -522,6 +523,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
     backend_state = dict(
         correction=np.eye(4, dtype=float),
         applied_correction=np.eye(4, dtype=float),
+        cloud_correction=np.eye(4, dtype=float),
         frame_id=None,
         ready=not is_backend_pose,
         backend_msgs=OrderedDict(),
@@ -531,9 +533,25 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
     def plan_snapshot(snapshot, points, start, goal, *, cancel_event=None):
         if cancel_event is not None and cancel_event.is_set():
             return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance={})
+        used_voxels = False
         if snapshot is not None:
-            planner = MeasuredPctPlanner.from_slice(snapshot, body_support_offset_m=args.body_support_offset,
-                native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells)
+            has_traversable = bool(snapshot.columns) and any(
+                node.traversable for col in snapshot.columns.values() for node in col
+            )
+            if has_traversable:
+                planner = MeasuredPctPlanner.from_slice(snapshot, body_support_offset_m=args.body_support_offset,
+                    native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells)
+            else:
+                used_voxels = True
+                voxel_pts = snapshot.voxels.occupied_points(start, radius_m=24.0)
+                planner = MeasuredPctPlanner(voxel_pts, body_support_offset_m=args.body_support_offset,
+                    start_blind_radius_m=args.pct_start_blind_radius,
+                    native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
+                    generation=run_id, source_metadata=dict(
+                        pairing='exact_integer_nanoseconds',
+                        map_source='verified_map_voxels',
+                        snapshot_key=asdict(snapshot.key),
+                    ))
         else:
             # 旧二进制可对最新单帧提供调试报价，原生子进程在首切片前保持全部未知。
             planner = MeasuredPctPlanner(points, body_support_offset_m=args.body_support_offset,
@@ -542,17 +560,26 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 generation=run_id, source_metadata=dict(pairing='exact_integer_nanoseconds'))
         plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
         result = planner.plan(start, goal, **plan_kwargs)
+        provenance = dict(result.get('provenance') or {})
+        if used_voxels:
+            provenance['map_source'] = 'verified_map_voxels'
+            provenance['snapshot_key'] = asdict(snapshot.key)
         if cancel_event is not None and cancel_event.is_set():
-            return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=result.get('provenance', {}))
+            return dict(status='cancelled', points_xyz_m=[], reason='cancelled', provenance=provenance)
         return dict(status=('ready' if result['found'] else
                     'pending' if result.get('reason') == 'no_measured_support' else 'failed'),
                     points_xyz_m=result['body_path_xyz'], reason=result.get('reason'),
-                    provenance=result['provenance'])
+                    provenance=provenance)
     plan_coordinator = PctPlanCoordinator(plan_snapshot, max_workers=1, retry_interval_s=1.0)
     snapshot_pool = ThreadPoolExecutor(max_workers=1)
-    measured_frames = deque(maxlen=40)
+    # 增量体素缓存实测三维点，避免百米导航中按帧全量拼接退化为 O(N^2)。
+    incremental_cloud = IncrementalVoxelPointCloud(
+        voxel_m=0.15,
+        local_radius_m=local_map_radius_m,
+        local_window_s=local_map_window_s,
+    )
     state = dict(request=None, child=None, revision=0, map_key=None, operator_export=None,
-                 vio=None, pair=None, measured_frame=(), reference_stamp=None,
+                 vio=None, pair=None, reference_stamp=None,
                  route_sent=False, future=None, snapshot_future=None, route=None, last_attempt=0.0,
                  handoff=None, last_snapshot=0.0, terminal_failed=False, body_pose=None,
                  yaw_sample_id=0, yaw_last_response_id=0, yaw_last_response_wall=None,
@@ -668,6 +695,13 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             backend_state['frame_id'] = b_msg.header.frame_id
             backend_state['applied_correction'] = C_new
             backend_state['ready'] = True
+            C_old = backend_state['cloud_correction']
+            delta = C_new @ np.linalg.inv(C_old)
+            trans_err = float(np.linalg.norm(delta[:3, 3]))
+            rot_err = float(Rotation.from_matrix(delta[:3, :3]).magnitude())
+            if trans_err > 0.05 or rot_err > 0.03:
+                incremental_cloud.apply_delta_transform(delta)
+                backend_state['cloud_correction'] = C_new.copy()
         for cache in (b_msgs, r_msgs):
             while len(cache) > 128:
                 cache.popitem(last=False)
@@ -773,12 +807,11 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     else:
                         sensor_pub.publish(pose)
                         cloud_pub.publish(cloud)
-                if state['map_key'] is None:
-                    if len(xyz):
-                        measured_frames.append(xyz)
-                        state['measured_frame'] = np.vstack(measured_frames)
-                    else:
-                        state['measured_frame'] = xyz
+                if state['map_key'] is None and len(xyz):
+                    p_pos = pose.pose.pose.position
+                    incremental_cloud.insert(
+                        xyz, stamp_s=stamp / 1e9, robot_xyz=(p_pos.x, p_pos.y, p_pos.z)
+                    )
             except ValueError as error:
                 node.get_logger().warning(str(error))
         for cache in (clouds, poses):
@@ -944,14 +977,19 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             snapshot, key = None, False
         if snapshot is not None:
             key = asdict(snapshot.key)
-            measured_frames.clear()
-            state['measured_frame'] = ()
+            incremental_cloud.clear()
             previous_export = state['snapshot_future']
             if state['vio'] is not None and (previous_export is None or previous_export.done()):
                 pose = state['vio'].pose.pose.position
                 pos = pose.x, pose.y, pose.z
                 export_id = (snapshot.key, snapshot.voxels.cell(pos))
-                if state['operator_export'] != export_id:
+                previous_export = state.get('snapshot_future')
+                if (
+                    state['operator_export'] != export_id
+                    and state['vio'] is not None
+                    and snapshot.columns
+                    and (previous_export is None or previous_export.done())
+                ):
                     stamp_ns = message_stamp_ns(state['vio'])
                     def export(view=snapshot, position=pos, stamp=stamp_ns):
                         payload = OccupancyAccumulator.planner_snapshot(view, start_xyz=position,
@@ -1001,8 +1039,14 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             done_future = plan_coordinator.poll(job)
             if done_future is None and plan_coordinator.can_accept_or_preempt(job):
                 position = vio.pose.pose.position
-                plan_coordinator.submit(job, snapshot, state['measured_frame'],
-                    [position.x, position.y, position.z], request['goal_xyz_m'])
+                start_xyz = [position.x, position.y, position.z]
+                roi_points = (
+                    incremental_cloud.query_roi(
+                        start_xyz, request['goal_xyz_m'], pad_m=6.0, max_points=150_000
+                    )
+                    if snapshot is None else ()
+                )
+                plan_coordinator.submit(job, snapshot, roi_points, start_xyz, request['goal_xyz_m'])
             elif done_future is not None:
                 try:
                     result = done_future.result()

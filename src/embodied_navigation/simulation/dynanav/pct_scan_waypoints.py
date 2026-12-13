@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,9 @@ class ContinuousScanFollower(ContinuousFollower):
     """
 
     def __init__(self, mailbox, identity, goal, *, speed, motion_end, stop_on_stall=True,
-                 lookahead_m=.35, capture_distance_m=.30):
+                 lookahead_m=.35, capture_distance_m=.30,
+                 yaw_rate_limit_rps=.15, turn_stop_threshold_rad=.25,
+                 yaw_gain=.8, cross_track_bound_m=.6):
         self.mailbox = Path(mailbox)
         self.identity = dict(identity)
         self.goal = np.asarray(goal, dtype=float)
@@ -43,6 +46,10 @@ class ContinuousScanFollower(ContinuousFollower):
         self.stop_on_stall = stop_on_stall
         self.lookahead_m = float(lookahead_m)
         self.capture_distance_m = float(capture_distance_m)
+        self.yaw_rate_limit_rps = float(yaw_rate_limit_rps)
+        self.turn_stop_threshold_rad = float(turn_stop_threshold_rad)
+        self.yaw_gain = float(yaw_gain)
+        self.cross_track_bound_m = float(cross_track_bound_m)
         self.phase = "planning"
         self.failure = None
         self.arrived = False
@@ -147,9 +154,37 @@ class PctScanWaypointTracker(NativeWaypointTracker):
         if experiment.get("slam_pose_source") not in ("livo_post_vio", "backend_corrected", "simulation_truth"):
             raise ValueError("PCT/SCAN exploration uses post-VIO, backend-corrected, or explicit simulation_truth navigation poses")
         super().__init__(experiment, **kwargs)
+
+        def _bounded(key, default, lo, hi, *, closed_lo=True):
+            raw = experiment.get(key)
+            if raw is None:
+                return float(default)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+                raise ValueError(f"{key} must be a finite number")
+            val = float(raw)
+            ok_lo = (val >= lo) if closed_lo else (val > lo)
+            if not (ok_lo and val <= hi):
+                raise ValueError(f"{key} out of allowed range ({lo}, {hi}]")
+            return val
+
+        # 可选平滑跟踪覆盖参数；缺省时严格保留既有默认行为。
+        self._route_yaw_rate_rps = _bounded("route_yaw_rate_rps", .15, 0.0, .80, closed_lo=False)
+        self._route_turn_stop_threshold_rad = _bounded("route_turn_stop_threshold_rad", .25, 0.0, 1.40, closed_lo=False)
+        self._route_lookahead_m = _bounded("route_lookahead_m", .35, .20, 1.50, closed_lo=True)
+        self._route_yaw_gain = _bounded("route_yaw_gain", .80, 0.0, 2.50, closed_lo=False)
+        self._route_cross_track_bound_m = _bounded("route_cross_track_bound_m", .60, .40, 2.50, closed_lo=True)
+
+        self.parameters["command_bounds"]["route_yaw_rate_rps"] = self._route_yaw_rate_rps
         self.parameters.update(controller=self.controller_name, global_planner="native_PCT_Astar",
             local_planner="native_SCAN", continuous_path_following=True,
-            intermediate_sample_stops=False)
+            intermediate_sample_stops=False,
+            route_tracking=dict(
+                yaw_rate_limit_rps=self._route_yaw_rate_rps,
+                turn_stop_threshold_rad=self._route_turn_stop_threshold_rad,
+                lookahead_m=self._route_lookahead_m,
+                yaw_gain=self._route_yaw_gain,
+                cross_track_bound_m=self._route_cross_track_bound_m,
+            ))
 
     def _create_tracker(self, candidate, position, evidence):
         identity = dict(run_id=self.run_id, seq=candidate["seq"], frame_id=evidence["frame_id"],
@@ -157,7 +192,12 @@ class PctScanWaypointTracker(NativeWaypointTracker):
         return ContinuousScanFollower(self.mailbox, identity, candidate["goal_xyz_m"],
             speed=self.speed, motion_end=self.motion_end,
             stop_on_stall=self._route_kwargs["stop_on_stall"],
-            capture_distance_m=self._route_kwargs["capture_distance_m"])
+            lookahead_m=self._route_lookahead_m,
+            capture_distance_m=self._route_kwargs["capture_distance_m"],
+            yaw_rate_limit_rps=self._route_yaw_rate_rps,
+            turn_stop_threshold_rad=self._route_turn_stop_threshold_rad,
+            yaw_gain=self._route_yaw_gain,
+            cross_track_bound_m=self._route_cross_track_bound_m)
 
     def _finish(self, status, reason, evidence, command=None):
         # Native stop/collision output must also revoke a cached command on a

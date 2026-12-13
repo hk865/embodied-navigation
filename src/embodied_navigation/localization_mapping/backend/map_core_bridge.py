@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 from typing import Any, Mapping, Optional, Protocol
 from uuid import uuid4
@@ -293,6 +294,24 @@ class MapCoreBridge:
     def submit(self, batch):
         return self.sink.submit_frame(batch)
 
+    def flush(self):
+        """等待下游地图核心完成异步落盘。"""
+        flush_fn = getattr(self.sink, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+        view_flush = getattr(self.view, "flush", None)
+        if self.view is not self.sink and callable(view_flush):
+            view_flush()
+
+    def close(self):
+        """刷盘并关闭下游地图核心。"""
+        close_fn = getattr(self.sink, "close", None)
+        if callable(close_fn):
+            close_fn()
+        view_close = getattr(self.view, "close", None)
+        if self.view is not self.sink and callable(view_close):
+            view_close()
+
     def publish(self, poses, stamp_ns, stage, *, parent=None):
         """只修订发生变化的锚；核心负责过期父版本检查与持久化。"""
         current = self.evidence_view.latest() if parent is None else parent
@@ -345,7 +364,19 @@ def sufficient_snapshot_coverage(snapshot):
 def open_runtime_map_bridge(args, core_type):
     """重定位在持久只读先验上查询；原始证据写进与当前采集目录绑定的独立地图会话。"""
     settings = dict(frame_id=args.world_frame, clock_id="sensor")
-    source = core_type(args.map_id, args.session_id, storage_dir=args.verified_map_dir, **settings)
+    extra = {}
+    try:
+        params = inspect.signature(core_type).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "storage_mode" in params:
+        extra["storage_mode"] = "async_pack"
+    if "config" in params and "storage_mode" in params:
+        from ..verified_map.lifecycle import LifecycleConfig
+
+        # 运行期关键帧节拍约 0.75 Hz，放宽为 2 次几何一致命中即可晋升 verified 供规划切片消费。
+        extra["config"] = LifecycleConfig(verify_hits=2, verify_span_ns=300_000_000, verify_odds=1.6)
+    source = core_type(args.map_id, args.session_id, storage_dir=args.verified_map_dir, **settings, **extra)
     if args.prior_map is None:
         return MapCoreBridge.with_available_layout(source, source)
     directory = args.spool / "verified_trajectory"
@@ -364,5 +395,5 @@ def open_runtime_map_bridge(args, core_type):
         else:
             record = dict(reference=key_fields(reference.key), session_id=f"trajectory:{uuid4().hex}")
             atomic_write_json(binding, record)
-    current = core_type(args.map_id, record["session_id"], storage_dir=directory, **settings)
+    current = core_type(args.map_id, record["session_id"], storage_dir=directory, **settings, **extra)
     return MapCoreBridge.with_available_layout(source, current, evidence_view=current, reference_snapshot=reference)

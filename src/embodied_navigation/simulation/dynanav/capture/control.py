@@ -88,7 +88,7 @@ def annotate_policy_receipt(
         "physical_speed_guard_mps": physical_speed_guard,
         "tilt_guard_rad": 0.5,
         "yaw_command_limit_radps": yaw_limit,
-        "route_yaw_command_limit_radps": 0.15,
+        "route_yaw_command_limit_radps": float(experiment.get("route_yaw_rate_rps") or 0.15),
         "maneuver_yaw_command_limit_radps": 0.15,
         "stair_specific_speed_limit": None,
         "native_COM_velocity_PID": not robogauge,
@@ -388,6 +388,14 @@ class ControlLoop:
                     source_terminal_reason = (
                         "route_arrived" if tracker.arrived else tracker.failure
                     )
+            # 对话式路线追踪按冻结的 command_bounds['route_yaw_rate_rps'] 约束角速度（默认仍为 0.15）。
+            tracker_params = getattr(tracker, "parameters", None) if interactive_control else None
+            route_yaw_limit = (
+                float(((tracker_params or {}).get("command_bounds") or {}).get("route_yaw_rate_rps", 0.15))
+                if (interactive_control and tracker is not None)
+                else 0.15
+            )
+            route_yaw_limit = min(0.80, max(0.05, route_yaw_limit))
             active_yaw_limit = (
                 self.yaw_limit_rps
                 if (
@@ -395,7 +403,7 @@ class ControlLoop:
                     and tracker is not None
                     and getattr(tracker, "phase", None) == "yaw"
                 )
-                else 0.15
+                else route_yaw_limit
             )
             assert np.isfinite(request).all() and np.all(
                 np.abs(request) <= [target_speed + 1e-6, 0.050001, active_yaw_limit + 1e-6]

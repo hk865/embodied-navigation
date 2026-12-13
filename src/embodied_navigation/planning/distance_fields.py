@@ -95,6 +95,36 @@ class VoxelField:
                         result[x-x0, y-y0, z-z0] = OCCUPIED if label == "occupied" else FREE
         return result
 
+    def occupied_points(self, center_xyz=None, radius_m=None):
+        """提取已观测占据体素的中心坐标，可选按水平半径窗口裁剪。"""
+        ox, oy, oz = self.grid_origin_W
+        pitch = float(self.voxel_m)
+        if center_xyz is not None and radius_m is not None:
+            cx, cy = float(center_xyz[0]), float(center_xyz[1])
+            r = max(0.0, float(radius_m))
+            tx0 = grid_index(cx - r, ox, pitch) // TILE
+            tx1 = grid_index(cx + r, ox, pitch) // TILE
+            ty0 = grid_index(cy - r, oy, pitch) // TILE
+            ty1 = grid_index(cy + r, oy, pitch) // TILE
+            coords = [
+                (ox + (x + 0.5) * pitch, oy + (y + 0.5) * pitch, oz + (z + 0.5) * pitch)
+                for tx in range(tx0, tx1 + 1)
+                for ty in range(ty0, ty1 + 1)
+                for (x, y, z), label in self.tiles.get((tx, ty), {}).items()
+                if label == "occupied"
+                and abs(ox + (x + 0.5) * pitch - cx) <= r
+                and abs(oy + (y + 0.5) * pitch - cy) <= r
+            ]
+        else:
+            coords = [
+                (ox + (x + 0.5) * pitch, oy + (y + 0.5) * pitch, oz + (z + 0.5) * pitch)
+                for (x, y, z), label in self.labels.items()
+                if label == "occupied"
+            ]
+        if not coords:
+            return np.empty((0, 3), dtype=np.float64)
+        return np.asarray(coords, dtype=np.float64)
+
 
 def combine_voxels(materials):
     """同格允许多源并存。任一有效命中优先于自由，撤销后可恢复其余来源。"""

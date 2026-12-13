@@ -59,39 +59,93 @@ def _interior_interval(start, direction, half_axes, shape_kind):
     return (enter, leave) if enter < leave else None
 
 
+from math import floor, inf, sqrt
+
+
+def _obb_interior_hit(ox: float, oy: float, oz: float,
+                      dx: float, dy: float, dz: float,
+                      hx: float, hy: float, hz: float) -> bool:
+    """标量判定直线是否严格穿过中心在原点、半轴为 (hx, hy, hz) 的包围盒内部。"""
+    px, py, pz = ox / hx, oy / hy, oz / hz
+    vx, vy, vz = dx / hx, dy / hy, dz / hz
+    enter = -inf
+    leave = inf
+    for p_val, v_val in ((px, vx), (py, vy), (pz, vz)):
+        if -1e-14 <= v_val <= 1e-14:
+            if p_val <= -1.0 or p_val >= 1.0:
+                return False
+        else:
+            t0 = (-1.0 - p_val) / v_val
+            t1 = (1.0 - p_val) / v_val
+            if t0 > t1:
+                t0, t1 = t1, t0
+            if t0 > enter:
+                enter = t0
+            if t1 < leave:
+                leave = t1
+            if enter >= leave:
+                return False
+    return enter < leave
+
+
 def ray_cells(ray: WorldRay, grid_origin_W, voxel_m, config=LifecycleConfig()):
     """沿半开体素精确步进，首个实测终点命中；内芯穿越且有远界余量时投穿空。"""
     if ray.return_kind != "hit":
         return
-    grid = np.asarray(grid_origin_W, dtype=float)
-    end = np.asarray(ray.endpoint_W, dtype=float)
-    end_cell = np.floor((end - grid) / voxel_m).astype(np.int64)
-    segment = ray.segment()
-    if segment is not None:
-        start, direction, length = segment
-        cell = np.floor((start - grid) / voxel_m).astype(np.int64)
-        steps = np.sign(direction).astype(np.int64)
-        moving = steps != 0
-        next_face = grid + (cell + (steps > 0)) * voxel_m
-        cross = np.full(3, np.inf)
-        period = np.full(3, np.inf)
-        cross[moving] = (next_face[moving] - start[moving]) / direction[moving]
-        period[moving] = voxel_m / np.abs(direction[moving])
-        half_core = np.full(3, 0.5 * voxel_m * config.voxel_core_fraction)
-        free_limit = length - ray_margin(ray, config)
-        entered = 0.0
-        while not np.array_equal(cell, end_cell):
-            leave = float(cross.min())
-            if leave >= free_limit:
-                break
-            center = grid + (cell + 0.5) * voxel_m
-            if entered > 0 and _interior_interval(start - center, direction, half_core, "obb"):
-                yield tuple(map(int, cell)), "clear"
-            axes = cross <= leave + 1e-13 * max(1.0, abs(leave))
-            cell[axes] += steps[axes]
-            cross[axes] += period[axes]
-            entered = leave
-    yield tuple(map(int, end_cell)), "hit"
+    gx, gy, gz = float(grid_origin_W[0]), float(grid_origin_W[1]), float(grid_origin_W[2])
+    vm = float(voxel_m)
+    inv_vm = 1.0 / vm
+    ex, ey, ez = float(ray.endpoint_W[0]), float(ray.endpoint_W[1]), float(ray.endpoint_W[2])
+    end_cx = floor((ex - gx) * inv_vm)
+    end_cy = floor((ey - gy) * inv_vm)
+    end_cz = floor((ez - gz) * inv_vm)
+    origin_W = ray.origin_W
+    if origin_W is not None and ray.evidence.source_kind != "lio_deskewed_map":
+        sx, sy, sz = float(origin_W[0]), float(origin_W[1]), float(origin_W[2])
+        ddx, ddy, ddz = ex - sx, ey - sy, ez - sz
+        length = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+        if length > 0.0:
+            inv_len = 1.0 / length
+            dx, dy, dz = ddx * inv_len, ddy * inv_len, ddz * inv_len
+            cx = floor((sx - gx) * inv_vm)
+            cy = floor((sy - gy) * inv_vm)
+            cz = floor((sz - gz) * inv_vm)
+            step_x = 1 if dx > 0.0 else (-1 if dx < 0.0 else 0)
+            step_y = 1 if dy > 0.0 else (-1 if dy < 0.0 else 0)
+            step_z = 1 if dz > 0.0 else (-1 if dz < 0.0 else 0)
+            tx = (gx + (cx + (1 if step_x > 0 else 0)) * vm - sx) / dx if step_x else inf
+            ty = (gy + (cy + (1 if step_y > 0 else 0)) * vm - sy) / dy if step_y else inf
+            tz = (gz + (cz + (1 if step_z > 0 else 0)) * vm - sz) / dz if step_z else inf
+            px = vm / abs(dx) if step_x else inf
+            py = vm / abs(dy) if step_y else inf
+            pz = vm / abs(dz) if step_z else inf
+            half_core = 0.5 * vm * float(config.voxel_core_fraction)
+            free_limit = length - ray_margin(ray, config)
+            entered = 0.0
+            while not (cx == end_cx and cy == end_cy and cz == end_cz):
+                leave = tx if tx <= ty else ty
+                if tz < leave:
+                    leave = tz
+                if leave >= free_limit:
+                    break
+                if entered > 0.0:
+                    ccx = gx + (cx + 0.5) * vm
+                    ccy = gy + (cy + 0.5) * vm
+                    ccz = gz + (cz + 0.5) * vm
+                    if _obb_interior_hit(sx - ccx, sy - ccy, sz - ccz, dx, dy, dz, half_core, half_core, half_core):
+                        yield (cx, cy, cz), "clear"
+                tol = leave + 1e-13 * (1.0 if abs(leave) <= 1.0 else abs(leave))
+                if tx <= tol:
+                    cx += step_x
+                    tx += px
+                if ty <= tol:
+                    cy += step_y
+                    ty += py
+                if tz <= tol:
+                    cz += step_z
+                    tz += pz
+                entered = leave
+    yield (end_cx, end_cy, end_cz), "hit"
 
 
 def object_ray_vote(rays, pose, half_axes_m, shape_kind, config=LifecycleConfig()):

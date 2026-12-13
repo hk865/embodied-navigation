@@ -16,8 +16,11 @@ CONFIG_PATH = project_root() / "configs/simulation/dynanav_basement_collision.js
 
 
 def load_config(path=None):
-    """Read the tracked geometry selection without importing historical files."""
-    config = json.loads(Path(CONFIG_PATH if path is None else path).read_text())
+    """读取受控碰撞几何配置，支持相对仓库根目录的配置路径。"""
+    resolved = CONFIG_PATH if path is None else Path(path)
+    if not resolved.is_absolute():
+        resolved = project_root() / resolved
+    config = json.loads(resolved.read_text())
     if config.get("schema") != "dynanav_basement_collision/v1":
         raise ValueError("Unsupported basement collision configuration")
     floors, stairs = config["floor_paths"], config["stair_paths"]
