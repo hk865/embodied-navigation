@@ -72,6 +72,16 @@ class ProprioMotionPrior:
     valid: bool
     timestamp_ns: int
 
+    window_start_ns: int | None = None
+    cov_delta_full: np.ndarray | None = None
+    observation_ids: tuple[str, ...] = ()
+    imu_source_id: str = "imu"
+
+    @property
+    def delta_covariance(self):
+        """返回窗首机体系的完整位姿增量协方差，兼容旧对角记录。"""
+        return np.diag(self.cov_delta_diag) if self.cov_delta_full is None else self.cov_delta_full
+
     @classmethod
     def from_prediction(cls, prediction, timestamp_ns, regime, valid=True):
         """将单窗的未批量化数组从对数方差和旋转向量解码为可消费的先验。"""
@@ -91,6 +101,16 @@ class ProprioMotionPrior:
             if name.startswith("cov_") and np.any(a <= 0):
                 raise ValueError(f"{name} 方差须严格为正")
             object.__setattr__(self, name, a)
+        if self.window_start_ns is not None and not 0 <= self.window_start_ns < self.timestamp_ns:
+            raise ValueError("窗口起点必须早于窗尾")
+        if not isinstance(self.imu_source_id, str) or not self.imu_source_id.strip():
+            raise ValueError("本体窗口需要 IMU 来源身份")
+        if self.cov_delta_full is not None:
+            cov = finite_array(self.cov_delta_full, (6, 6), "cov_delta_full")
+            if not np.allclose(cov, cov.T) or not np.allclose(np.diag(cov), self.cov_delta_diag):
+                raise ValueError("窗口完整协方差须对称且与对角记录一致")
+            np.linalg.cholesky(cov)
+            object.__setattr__(self, "cov_delta_full", cov)
         if not isinstance(self.slip_prob, Real) or not 0 <= self.slip_prob <= 1:
             raise ValueError("打滑概率越界")
         if not isinstance(self.regime, str) or not self.regime.strip():
@@ -99,6 +119,30 @@ class ProprioMotionPrior:
             raise ValueError("有效标志须为布尔值")
         if isinstance(self.timestamp_ns, bool) or not isinstance(self.timestamp_ns, Integral) or self.timestamp_ns < 0:
             raise ValueError("时间戳须为非负整数纳秒")
+
+
+@dataclass(frozen=True)
+class ContactInnovation:
+    """当前共享预测下的接触条件创新，速度行沿世界轴。"""
+
+    window_start_ns: int
+    window_end_ns: int
+    observation_ids: tuple[str, ...]
+    residual_W: np.ndarray
+    innovation_covariance: np.ndarray
+    measurement_jacobian: np.ndarray
+
+
+@dataclass(frozen=True)
+class ProprioWindow:
+    """因果端点差的世界系三维约束及它与上一段位移的交叉协方差。"""
+
+    window_start_ns: int
+    window_end_ns: int
+    delta_position_W: np.ndarray
+    covariance_W: np.ndarray
+    cross_previous_W: np.ndarray | None
+    endpoint_cross: np.ndarray
 
 
 @dataclass(frozen=True)

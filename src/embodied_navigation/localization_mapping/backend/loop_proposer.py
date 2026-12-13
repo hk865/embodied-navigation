@@ -153,6 +153,8 @@ class LoopProposer:
         """返回误差最小的合规候选或最后拒绝的原因与类型。"""
         candidates = self.state.index.query(desc, exclude=exclude, candidates=self.state.config.scan_context_prefilter)
         source_body = None
+        source_capture_ids = set()
+        tried_initial_poses = {}
         query_source_keys: set = {keyframe.key}
         self.state.last_loop_query_keys = (keyframe.key,)
         self.state.last_loop_target_keys = ()
@@ -177,6 +179,13 @@ class LoopProposer:
                     source_body = keyframe.points_body()
                     query_source_keys = {keyframe.key}
                     self.state.last_loop_query_keys = (keyframe.key,)
+                source_frames = [frame for frame in self.state.source_frames if frame.key in query_source_keys]
+                for frame in (*source_frames, keyframe):
+                    source_capture_ids.update(frame.capture_ids or (frame.capture_id,))
+                # 先验地图和当前采集可复用局部帧号；按采集身份核对两个集合。
+                if store is not self.state.map or self.state.config.static_landmark_loop_enabled:
+                    query_source_keys = {key for key, frame in store.keyframes.items()
+                                         if not source_capture_ids.isdisjoint(frame.capture_ids or (frame.capture_id,))}
             return source_body
 
         def _get_target(key) -> np.ndarray:
@@ -184,6 +193,11 @@ class LoopProposer:
             if key not in target_cache:
                 target_cache[key] = submap(key, exclude_keys=query_source_keys)
             return target_cache[key]
+
+        def _register(key, cloud, target, initial):
+            tried_initial_poses.setdefault(key, []).append(initial)
+            return self.verifier.register(cloud, target, initial, source_up_body=up_body,
+                                          return_hessian=return_hessian)
 
         best = None
         best_visual = False
@@ -245,14 +259,13 @@ class LoopProposer:
 
         best_constellation = False
 
-        def _try_constellation_candidates(tried_keys: set) -> None:
-            """Layer 1: 尝试静态物体星座候选，且每个候选必须通过同等 ICP 与完整四门控检验。"""
+        def _try_constellation_candidates(visual_veto=(), *, hybrid=False) -> None:
+            """对不同的星座初猜执行相同的精配准与适用的验收门。"""
             nonlocal best, best_visual, best_from_sc, best_hybrid_mode, best_constellation
             if (
                 self.state.static_landmarks is None
                 or not self.state.config.static_landmark_loop_enabled
                 or not self.state.current_static_obs
-                or store is not self.state.map
             ):
                 return
             # 1) 若 ScanContext/视觉已拿到高精度已验回环，直接跳过补充星座搜索
@@ -269,7 +282,7 @@ class LoopProposer:
                 return float(c_cfg.loop_budget_translation_m + c_cfg.loop_budget_translation_per_m * d_m)
 
             def _constellation_exclude(cand_key: object) -> bool:
-                if (exclude is not None and exclude(cand_key)) or (cand_key in query_source_keys) or (cand_key in tried_keys):
+                if (exclude is not None and exclude(cand_key)) or cand_key in query_source_keys or cand_key in visual_veto:
                     return True
                 if use_odom_bound and cand_key in store.poses:
                     # 2a) O(1) 远距粗界剪枝（保留 10 m 跨视点观测半径 + 里程计误差预算，数学上不误剪有效回环）
@@ -277,18 +290,27 @@ class LoopProposer:
                         return True
                 return False
 
-            const_cands = self.state.static_landmarks.query_constellation_candidates(
-                self.state.current_static_obs,
-                exclude=_constellation_exclude,
-                max_candidates=self.state.config.static_landmark_max_candidates,
-            )
-            if not const_cands:
-                return
             src_cloud = _get_source()
+            bridge = self.state.map_bridge
+            if bridge is None:
+                const_cands = self.state.static_landmarks.query_constellation_candidates(
+                    self.state.current_static_obs, exclude=_constellation_exclude,
+                    max_candidates=c_cfg.static_landmark_max_candidates)
+            else:
+                snapshot = self.state.scan_snapshot
+                if snapshot is None:
+                    return
+                const_cands = self.state.static_landmarks.query_snapshot_constellations(
+                    self.state.current_static_obs, bridge.constellations(snapshot), snapshot, store.poses,
+                    excluded_capture_ids=source_capture_ids, stamp_ns=keyframe.stamp_ns,
+                    exclude=_constellation_exclude, max_candidates=c_cfg.static_landmark_max_candidates)
             for cand in const_cands:
                 if cand.key not in store.poses:
                     continue
                 T_init = store.poses[cand.key] @ cand.T_target_query
+                if any(np.allclose(T_init, prev, atol=1e-6, rtol=0.)
+                       for prev in tried_initial_poses.get(cand.key, ())):
+                    continue
                 if use_odom_bound:
                     # 2b) 调用 ICP/子图前再以初猜位置核对里程计预算（+3 m 宽松容差），避免注定拒止的冗余 ICP
                     if float(np.linalg.norm(T_init[:3, 3] - curr_pos)) > (_odom_budget_m(cand.key) + 3.0):
@@ -297,15 +319,14 @@ class LoopProposer:
                 target = _get_target(cand.key)
                 checked = _check_gates(
                     cand.key,
-                    self.verifier.register(
-                        src_cloud,
-                        target,
-                        T_init,
-                        source_up_body=up_body,
-                        return_hessian=return_hessian,
-                    ),
+                    _register(cand.key, src_cloud, target, T_init),
                     target,
                 )
+                if checked is not None and hybrid:
+                    reverse = (cand.key in reverse_sc_keys or
+                               _final_heading_deg(cand.key, checked.T_target_source) >= hybrid_gate)
+                    if reverse and _reverse_rejected(checked):
+                        continue
                 if checked is not None and (best is None or checked.rmse_m < best[1].rmse_m):
                     best = (cand.key, checked)
                     best_visual = False
@@ -319,11 +340,9 @@ class LoopProposer:
             and not self.state.config.use_visual_verification
             and self.state.color_index is None
         ):
-            tried_fast: set = set()
             for key, dist, yaw in candidates[: self.state.config.icp_candidates]:
                 if dist > self.state.config.max_scan_context_distance:
                     break
-                tried_fast.add(key)
                 src_cloud = _get_source()
                 if key in query_source_keys:
                     continue
@@ -331,18 +350,12 @@ class LoopProposer:
                 target = _get_target(key)
                 result = _check_gates(
                     key,
-                    self.verifier.register(
-                        src_cloud,
-                        target,
-                        T_init,
-                        source_up_body=up_body,
-                        return_hessian=return_hessian,
-                    ),
+                    _register(key, src_cloud, target, T_init),
                     target,
                 )
                 if result is not None and (best is None or result.rmse_m < best[1].rmse_m):
                     best = (key, result)
-            _try_constellation_candidates(tried_fast)
+            _try_constellation_candidates()
             self.state.last_match_visual = False
             self.state.last_match_visual_only = False
             self.state.last_match_constellation = bool(best is not None and best_constellation)
@@ -454,13 +467,7 @@ class LoopProposer:
             self.state.visual_verified_count += 1
             T_init = store.poses[target_key] @ visual.T_target_source
             target = _get_target(target_key)
-            result = self.verifier.register(
-                src_cloud,
-                target,
-                T_init,
-                source_up_body=up_body,
-                return_hessian=return_hessian,
-            )
+            result = _register(target_key, src_cloud, target, T_init)
             if result is None:
                 return target_key, None
             translation, rotation = pose_difference(T_init, result.T_target_source)
@@ -472,6 +479,11 @@ class LoopProposer:
                 return target_key, None
             return target_key, _check_gates(target_key, result, target)
 
+        def _reverse_rejected(result):
+            cfg = self.state.config
+            return ((cfg.reverse_icp_fitness_min is not None and result.fitness < cfg.reverse_icp_fitness_min)
+                    or (cfg.reverse_icp_rmse_max is not None and result.rmse_m > cfg.reverse_icp_rmse_max))
+
         def _try_lidar_candidate(
             key, yaw: float, *, is_reverse_hybrid: bool = False
         ) -> tuple[IcpResult | None, bool]:
@@ -480,28 +492,13 @@ class LoopProposer:
                 return None, False
             T_init = store.poses[key] @ yaw_pose(yaw)
             target = _get_target(key)
-            result = self.verifier.register(
-                src_cloud,
-                target,
-                T_init,
-                source_up_body=up_body,
-                return_hessian=return_hessian,
-            )
+            result = _register(key, src_cloud, target, T_init)
             if result is None:
                 return None, False
             final_deg = _final_heading_deg(key, result.T_target_source) if hybrid_active else 0.0
             is_rev_final = bool(is_reverse_hybrid or (hybrid_active and final_deg >= hybrid_gate))
-            if is_rev_final:
-                if (
-                    self.state.config.reverse_icp_fitness_min is not None
-                    and result.fitness < self.state.config.reverse_icp_fitness_min
-                ):
-                    return None, True
-                if (
-                    self.state.config.reverse_icp_rmse_max is not None
-                    and result.rmse_m > self.state.config.reverse_icp_rmse_max
-                ):
-                    return None, True
+            if is_rev_final and _reverse_rejected(result):
+                return None, True
             checked = _check_gates(key, result, target)
             return checked, bool(hybrid_active and final_deg >= hybrid_gate)
 
@@ -595,7 +592,7 @@ class LoopProposer:
                     if hybrid_active:
                         best_hybrid_mode = "same_heading_visual"
 
-        _try_constellation_candidates(sc_pool_keys | tried_visual_keys)
+        _try_constellation_candidates(tried_visual_keys, hybrid=hybrid_active)
 
         self.state.last_match_visual = best is not None and best_visual
         self.state.last_match_visual_only = self.state.last_match_visual and not best_from_sc

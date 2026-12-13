@@ -49,7 +49,7 @@ class ProprioPreint:
     def attach(self, graph: "FactorGraph") -> None:
         if not self.prior.valid:
             raise ValueError("无效的本体增量不能加入位姿图")
-        information = np.diag(1.0 / self.prior.cov_delta_diag)
+        information = np.linalg.solve(self.prior.delta_covariance, np.eye(6))
         graph.add_edge(self.source, self.target, self.prior.delta_t_body, information, robust=self.robust)
 
 

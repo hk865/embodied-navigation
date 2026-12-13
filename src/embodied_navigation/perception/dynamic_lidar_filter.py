@@ -329,6 +329,68 @@ def _tuples_from_keys(keys: np.ndarray) -> list[tuple[int, int, int]]:
     return list(map(tuple, keys.tolist()))
 
 
+def spherical_guard_ranges(ray_dirs, ranges, config):
+    """计算相邻束保护锥内的最短命中距离。"""
+    d_az = math.radians(config.azimuth_guard_deg)
+    d_el = math.radians(config.vertical_beam_gait_margin_deg)
+    n_az = max(4, int(math.ceil(2.0 * math.pi / d_az)))
+    n_el = max(4, int(math.ceil(math.pi / d_el)))
+
+    az = np.arctan2(ray_dirs[:, 1], ray_dirs[:, 0])
+    el = np.arcsin(np.clip(ray_dirs[:, 2], -1.0, 1.0))
+
+    az_bin = np.floor((az + math.pi) / (2.0 * math.pi) * n_az).astype(np.int64) % n_az
+    el_bin = np.clip(np.floor((el + 0.5 * math.pi) / math.pi * n_el).astype(np.int64), 0, n_el - 1)
+
+    grid = np.full((n_az, n_el), np.inf, dtype=np.float64)
+    np.minimum.at(grid, (az_bin, el_bin), ranges)
+
+    guard_grid = grid.copy()
+    for daz in (-1, 0, 1):
+        shifted_az = np.roll(grid, shift=daz, axis=0)
+        for del_ in (-1, 0, 1):
+            if del_ == 0:
+                cand = shifted_az
+            elif del_ == -1:
+                cand = np.empty_like(shifted_az)
+                cand[:, 0] = np.inf
+                cand[:, 1:] = shifted_az[:, :-1]
+            else:
+                cand = np.empty_like(shifted_az)
+                cand[:, -1] = np.inf
+                cand[:, :-1] = shifted_az[:, 1:]
+            guard_grid = np.minimum(guard_grid, cand)
+
+    return guard_grid[az_bin, el_bin]
+
+
+def ray_protection(points, origins, config):
+    """返回各束最大可穿空距离及邻束未遮挡标志，保留体素和姿态余量。"""
+    delta = np.asarray(points) - origins
+    ranges = np.linalg.norm(delta, axis=1)
+    valid = (ranges >= config.min_ray_range_m) & (ranges <= config.max_ray_range_m)
+    limits = np.zeros(len(points))
+    unobstructed = np.zeros(len(points), dtype=bool)
+    if valid.any():
+        near = spherical_guard_ranges(delta[valid] / ranges[valid, None], ranges[valid], config)
+        unobstructed[valid] = near >= ranges[valid] - 1e-9
+        margin = config.surface_tolerance_m + math.sqrt(3.) * config.voxel_m
+        limits[valid] = np.maximum(0., near * (1. - math.sin(math.radians(config.vertical_beam_gait_margin_deg))) - margin)
+    return limits, unobstructed
+
+
+def scan_ray_geometry(points, times, trajectory, transform, scan_time):
+    """以真实束时刻与安装杆臂构造原点、终点和扫描参考姿态。"""
+    if len(times) and np.max(times) > scan_time + 1e-9:
+        raise ValueError("point_times_s exceeds causal ref_time_s")
+    poses = trajectory.causal_view(scan_time)
+    per_ray = poses.poses_at(times)
+    body = np.asarray(points) @ transform[:3, :3].T + transform[:3, 3]
+    origins = np.einsum("nij,j->ni", per_ray[:, :3, :3], transform[:3, 3]) + per_ray[:, :3, 3]
+    endpoints = np.einsum("nij,nj->ni", per_ray[:, :3, :3], body) + per_ray[:, :3, 3]
+    return origins, endpoints, poses.pose_at(scan_time)
+
+
 class PerPointDynamicLidarFilter:
     """Causal 10 Hz LiDAR dynamic/static separator with per-point SE(3) deskewing.
 
@@ -446,14 +508,7 @@ class PerPointDynamicLidarFilter:
             raise ValueError(
                 f"point_times_s max ({float(np.max(times)):.6f}s) exceeds causal ref_time_s ({scan_t:.6f}s)"
             )
-        causal_traj = trajectory.causal_view(scan_t)
-
-        T_wb_all = causal_traj.poses_at(times)
-        pts_body = pts @ T_bl[:3, :3].T + T_bl[:3, 3]
-        points_world = np.einsum("nij,nj->ni", T_wb_all[:, :3, :3], pts_body) + T_wb_all[:, :3, 3]
-        origins_world = np.einsum("nij,j->ni", T_wb_all[:, :3, :3], T_bl[:3, 3]) + T_wb_all[:, :3, 3]
-
-        T_wb_ref = causal_traj.pose_at(scan_t)
+        origins_world, points_world, T_wb_ref = scan_ray_geometry(pts, times, trajectory, T_bl, scan_t)
         T_ref_world = np.linalg.inv(T_wb_ref)
         points_ref = points_world @ T_ref_world[:3, :3].T + T_ref_world[:3, 3]
 
@@ -563,45 +618,6 @@ class PerPointDynamicLidarFilter:
                 dynamic_mask[cand_indices[component]] = True
         return dynamic_mask
 
-    def _spherical_guard_ranges(self, ray_dirs: np.ndarray, ranges: np.ndarray) -> np.ndarray:
-        """Compute minimum hit range within a (azimuth, elevation) guard cone around each ray.
-
-        Protects 32-beam vertical gaps, thin pillar edges, and grazing ramps from
-        being falsely cleared by adjacent beams passing slightly farther behind.
-        """
-        c = self.config
-        d_az = math.radians(c.azimuth_guard_deg)
-        d_el = math.radians(c.vertical_beam_gait_margin_deg)
-        n_az = max(4, int(math.ceil(2.0 * math.pi / d_az)))
-        n_el = max(4, int(math.ceil(math.pi / d_el)))
-
-        az = np.arctan2(ray_dirs[:, 1], ray_dirs[:, 0])
-        el = np.arcsin(np.clip(ray_dirs[:, 2], -1.0, 1.0))
-
-        az_bin = np.floor((az + math.pi) / (2.0 * math.pi) * n_az).astype(np.int64) % n_az
-        el_bin = np.clip(np.floor((el + 0.5 * math.pi) / math.pi * n_el).astype(np.int64), 0, n_el - 1)
-
-        grid = np.full((n_az, n_el), np.inf, dtype=np.float64)
-        np.minimum.at(grid, (az_bin, el_bin), ranges)
-
-        guard_grid = grid.copy()
-        for daz in (-1, 0, 1):
-            shifted_az = np.roll(grid, shift=daz, axis=0)
-            for del_ in (-1, 0, 1):
-                if del_ == 0:
-                    cand = shifted_az
-                elif del_ == -1:
-                    cand = np.empty_like(shifted_az)
-                    cand[:, 0] = np.inf
-                    cand[:, 1:] = shifted_az[:, :-1]
-                else:
-                    cand = np.empty_like(shifted_az)
-                    cand[:, -1] = np.inf
-                    cand[:, :-1] = shifted_az[:, 1:]
-                guard_grid = np.minimum(guard_grid, cand)
-
-        return guard_grid[az_bin, el_bin]
-
     def _update_ever_free_rays(
         self,
         points_world: np.ndarray,
@@ -630,13 +646,8 @@ class PerPointDynamicLidarFilter:
         elif len(unique_hits) > 0:
             hit_shielded.update(_tuples_from_keys(unique_hits))
 
-        # Guard cone range across adjacent beams & gait pitch uncertainty.
-        r_guard = self._spherical_guard_ranges(u_val, r_val)
-        r_limit = np.minimum(r_val, r_guard)
-        gait_sin = math.sin(math.radians(c.vertical_beam_gait_margin_deg))
-        voxel_diag = math.sqrt(3.0) * c.voxel_m
-        margins = c.surface_tolerance_m + voxel_diag + r_limit * gait_sin
-        t_end = r_limit - margins
+        limits, _ = ray_protection(points_world, origins_world, c)
+        t_end = limits[valid]
 
         active = t_end > c.min_ray_range_m
         if not np.any(active):

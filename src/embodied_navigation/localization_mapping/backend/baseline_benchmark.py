@@ -11,6 +11,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 from embodied_navigation.common.geometry import quaternion_matrix
+from .consistency_metrics import MountCalibration, requires_calibration, score_covariance_stream
 from .trajectory_metrics import align_umeyama_se3, align_umeyama_sim3, position_errors, relative_pose_errors
 
 
@@ -242,8 +243,11 @@ def apply_transform(
     return pos_out, q_out
 
 
-def estimate_constant_sensor_rotation(est_q_aligned: np.ndarray, gt_q: np.ndarray) -> np.ndarray:
+def estimate_constant_sensor_rotation(est_q_aligned: np.ndarray, gt_q: np.ndarray, *,
+                                      scoring_protocol: str = "strict") -> np.ndarray:
     """求解传感器系相对真值刚体系的全局常数安装旋转 R_B（极分解投影到 SO(3)）。"""
+    if scoring_protocol != "historical_fit":
+        raise ValueError("严格评分禁止从测试段拟合安装旋转")
     r_est = quats_xyzw_to_matrices(est_q_aligned)
     r_gt = quats_xyzw_to_matrices(gt_q)
     cross = np.mean(np.einsum("nji,njk->nik", r_est, r_gt), axis=0)
@@ -512,21 +516,49 @@ def evaluate_tum_against_gt(
     rpe_distances_m: Sequence[float] = (1.0, 5.0, 10.0),
     ate_rmse_diverged_m: float = 10.0,
     trajectory_type: str | None = None,
+    scoring_protocol: str | None = None,
+    calibration_path: Path | None = None,
+    covariance_path: Path | None = None,
+    scoring_as_of_ns: int | None = None,
 ) -> dict:
     """对单条估计轨迹执行完整的同口径基准评测，返回 JSON 可序列化摘要。"""
     est_t, est_p, est_q = load_tum_trajectory(est_tum_path)
     gt_t, gt_p, gt_q = load_tum_trajectory(gt_tum_path)
 
+    stage = trajectory_type or trajectory_type_for_algo(algo)
+    if stage not in ("causal_online", "global_final", "unknown"):
+        raise ValueError("轨迹阶段无效")
+    unversioned = (scoring_protocol is None and trajectory_type is None and stage == "unknown"
+                   and not requires_calibration(dataset) and calibration_path is None and covariance_path is None)
+    if scoring_protocol is None:
+        scoring_protocol = "historical_fit" if unversioned else "strict"
+    if scoring_protocol not in ("strict", "historical_fit"):
+        raise ValueError("未知评分协议")
+    legacy = scoring_protocol == "historical_fit"
+    if legacy and (calibration_path is not None or covariance_path is not None):
+        raise ValueError("独立外参与一致性评分须使用严格协议")
+    calibration = (MountCalibration.read(calibration_path, dataset, truth_path=gt_tum_path,
+                                         test_interval_ns=(round(float(gt_t[0]) * 1e9), round(float(gt_t[-1]) * 1e9)),
+                                         scoring_as_of_ns=scoring_as_of_ns) if calibration_path and len(gt_t) else None)
+    metadata = {"trajectory_type": stage, "scoring_protocol": scoring_protocol,
+                "legacy_unversioned": unversioned and legacy,
+                "calibration_digest": calibration.digest if calibration else None,
+                "scoring_as_of_ns": calibration.scoring_as_of_ns if calibration else scoring_as_of_ns,
+                "calibration_recording": calibration.calibration_recording if calibration else None}
+    if len(gt_t) and not legacy and requires_calibration(dataset) and calibration is None:
+        return {**metadata, "dataset": dataset, "algo": algo, "status": "missing_independent_calibration"}
+    mount = calibration.T_sensor_body if calibration else np.eye(4)
+    physical_t = est_t + (calibration.time_offset_s if calibration else 0.0)
     gt_duration_s = float(gt_t[-1] - gt_t[0]) if len(gt_t) >= 2 else 0.0
     gt_path_m = compute_path_length_m(gt_p)
 
-    est_idx, gt_idx = associate_trajectories(est_t, gt_t, max_diff_s=max_diff_s)
+    est_idx, gt_idx = associate_trajectories(physical_t, gt_t, max_diff_s=max_diff_s)
     has_gt_rot = gt_has_valid_orientation(gt_q)
     if len(est_idx) < 3:
         return {
             "dataset": dataset,
             "algo": algo,
-            "trajectory_type": trajectory_type or trajectory_type_for_algo(algo),
+            **metadata,
             "rpe_frame": "se3_body" if has_gt_rot else "world_pos_increment",
             "orientation_metrics": {"aoe_rmse_deg": None, "tilt_rmse_deg": None, "yaw_rmse_deg": None, "rpe_rot_deg": None} if not has_gt_rot else {},
             "status": "insufficient_matches",
@@ -539,12 +571,23 @@ def evaluate_tum_against_gt(
             "path_coverage_pct": 0.0,
         }
 
-    m_t = est_t[est_idx]
+    m_t = physical_t[est_idx]
     m_est_p = est_p[est_idx]
     m_est_q = est_q[est_idx]
     m_gt_p = gt_p[gt_idx]
     m_gt_q = gt_q[gt_idx]
 
+    consistency = None
+    if covariance_path is not None:
+        poses = np.tile(np.eye(4), (len(m_t), 1, 1))
+        truth_poses = poses.copy()
+        poses[:, :3, :3], poses[:, :3, 3] = quats_xyzw_to_matrices(m_est_q), m_est_p
+        truth_poses[:, :3, :3], truth_poses[:, :3, 3] = quats_xyzw_to_matrices(m_gt_q), m_gt_p
+        consistency = score_covariance_stream(covariance_path, stage, est_t[est_idx], poses, truth_poses,
+                                             T_sensor_body=mount, position_only=not has_gt_rot)
+    if calibration:
+        m_est_p = m_est_p + quats_xyzw_to_matrices(m_est_q) @ mount[:3, 3]
+        m_est_q = apply_right_rotation(m_est_q, mount[:3, :3])
     matched_duration_s = float(m_t[-1] - m_t[0])
     matched_gt_path_m = compute_path_length_m(m_gt_p)
     time_cov_pct = (matched_duration_s / gt_duration_s * 100.0) if gt_duration_s > 1e-6 else 0.0
@@ -556,10 +599,11 @@ def evaluate_tum_against_gt(
     est_p_ume, est_q_ume = apply_transform(m_est_p, m_est_q, 1.0, r_ume, t_ume)
     if has_gt_rot:
         # 消除传感器与真值刚体之间的固定安装旋转 R_B，避免把安装角误算为 AOE / RPE 漂移
-        r_body_ume = estimate_constant_sensor_rotation(est_q_ume, m_gt_q)
+        r_body_ume = (estimate_constant_sensor_rotation(est_q_ume, m_gt_q, scoring_protocol=scoring_protocol)
+                      if legacy else np.eye(3))
         est_q_ume_corr = apply_right_rotation(est_q_ume, r_body_ume)
         const_rot_deg: float | None = float(
-            math.degrees(math.acos(min(1.0, max(-1.0, (float(np.trace(r_body_ume)) - 1.0) * 0.5))))
+            math.degrees(math.acos(min(1.0, max(-1.0, (float(np.trace(r_body_ume if legacy else mount[:3, :3])) - 1.0) * 0.5))))
         )
         ate_ume = compute_ate_metrics(est_p_ume, m_gt_p, est_q_ume_corr, m_gt_q)
         r_init, t_init = align_initial_window_se3(m_t, m_est_p, m_est_q, m_gt_p, m_gt_q, window_s=init_window_s)
@@ -592,7 +636,7 @@ def evaluate_tum_against_gt(
     out = {
         "dataset": dataset,
         "algo": algo,
-        "trajectory_type": trajectory_type or trajectory_type_for_algo(algo),
+        **metadata,
         "status": "ok",
         "has_gt_rot": has_gt_rot,
         "rpe_frame": rpe_frame,
@@ -614,6 +658,7 @@ def evaluate_tum_against_gt(
         "path_coverage_pct": float(path_cov_pct),
         "sensor_to_gt_const_rot_deg": const_rot_deg,
         "closure_err_mm": closure_err_mm,
+        "consistency": consistency,
         "umeyama_se3": ate_ume,
         "init_se3": ate_init,
         "rpe_se3": rpe_se3,
@@ -624,7 +669,8 @@ def evaluate_tum_against_gt(
         s_sim3, r_sim3, t_sim3 = align_umeyama_sim3(m_est_p, m_gt_p)
         est_p_sim3, est_q_sim3 = apply_transform(m_est_p, m_est_q, s_sim3, r_sim3, t_sim3)
         if has_gt_rot:
-            r_body_sim3 = estimate_constant_sensor_rotation(est_q_sim3, m_gt_q)
+            r_body_sim3 = (estimate_constant_sensor_rotation(est_q_sim3, m_gt_q, scoring_protocol=scoring_protocol)
+                           if legacy else np.eye(3))
             est_q_sim3_corr = apply_right_rotation(est_q_sim3, r_body_sim3)
             est_q_sim3_rpe = apply_right_rotation(m_est_q, r_body_sim3)
             out["sim3"] = {

@@ -15,6 +15,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .keyframes import transform_points, voxel_downsample
+from .observability import geometry_spectrum, icp_from_native, tangent_scale
 from .pose_graph import hat, se3_exp
 
 MIN_POINTS = 50
@@ -28,6 +29,33 @@ class IcpResult:
     rmse_m: float  # point-to-plane RMS over inliers
     converged: bool
     hessian: np.ndarray | None = None
+
+    @property
+    def normalized_information(self):
+        """将两套 ICP 实现的纯几何块映射到统一机体原点及米制谱坐标。"""
+        if self.hessian is None:
+            return None
+        jac = icp_from_native(self.T_target_source[:3, :3]) @ tangent_scale()
+        return jac.T @ self.hessian @ jac
+
+    def geometry_spectrum(self, *, relative_floor=1e-9):
+        """按指定相对分辨率给出数值有效秩和全部弱向，与重力先验分开。"""
+        info = self.normalized_information
+        if info is None:
+            return None
+        maximum = np.linalg.eigvalsh(info)[-1]
+        return geometry_spectrum(info, epsilon_d=max(np.finfo(float).tiny, maximum * relative_floor),
+                                 coverage_complete=self.fitness > 0.)
+
+    @property
+    def effective_rank(self):
+        spectrum = self.geometry_spectrum()
+        return spectrum.effective_rank if spectrum is not None else None
+
+    @property
+    def weak_directions(self):
+        spectrum = self.geometry_spectrum()
+        return spectrum.weak_directions if spectrum is not None else None
 
 
 def icp_point_to_plane(

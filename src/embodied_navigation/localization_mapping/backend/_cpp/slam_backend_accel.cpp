@@ -5,6 +5,7 @@
 //
 // Pure C ABI for zero-dependency ctypes loading; mathematically identical to the Python reference.
 
+#include "plane_information.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
@@ -1053,6 +1054,7 @@ void cpp_run_oriented_planar_ba(
     const int n_free = n_nodes - n_fixed;
     const int size = 6 * n_free;
     bool overall_converged = false;
+    const std::vector<Mat4> initial_poses = poses;
     double first_cost = 0.0;
     double last_cost = 0.0;
     int best_clusters = 0;
@@ -1250,7 +1252,8 @@ void cpp_run_oriented_planar_ba(
         };
 
         double cost = compute_total_cost(poses);
-        if (round == 0) first_cost = cost;
+        // 本轮重分簇会改变目标，起止成本必须使用同一组冻结面片。
+        first_cost = round == 0 ? cost : compute_total_cost(initial_poses);
         double damping = 1e-3;
         bool round_conv = false;
 
@@ -1579,3 +1582,10 @@ void cpp_run_oriented_planar_ba(
 }
 
 }  // extern "C"
+
+
+extern "C" int cpp_plane_measurement_information(const double* J, const double* A,
+    const double* w, const double* r, int count, const double* prior, double* independent,
+    double* effective, double* gradient) {
+    return plane_measurement_information(J, A, w, r, count, prior, independent, effective, gradient);
+}

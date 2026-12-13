@@ -160,6 +160,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="observer/preflight.json containing camera_calibration.selected_fields.imu_translation_in_base",
     )
+    origin.add_argument("--calibration", type=Path, help="独立标定的报告传感器至跟踪刚体变换")
+    parser.add_argument("--dataset", default="", help="标定收据匹配的测试序列名称")
+    parser.add_argument("--scoring-as-of-ns", type=int, help="独立标定产物的评测可知时刻")
+    parser.add_argument("--reference-transform", type=Path, help="含独立 T_reference_world 的规范变换文件")
+    parser.add_argument("--online-covariance", type=Path, help="因果发布位姿的逐帧边缘协方差")
+    parser.add_argument("--final-covariance", type=Path, help="终局平滑位姿的逐帧边缘协方差")
+    parser.add_argument("--position-only", action="store_true", help="一致性统计仅用位置真值")
     parser.add_argument("--allow-errors", action="store_true", help="Exit 0 even if replay had ingest errors")
     parser.add_argument("--no-tum", action="store_true", help="Skip TUM trajectory export")
     parser.add_argument("--plot", action="store_true", help="Save PNG diagnostic plots if matplotlib is installed")
@@ -186,7 +193,11 @@ def main(argv: list[str] | None = None) -> int:
         truth,
         init_window_s=args.init_window_s,
         bucket_s=args.bucket_s,
-        imu_in_base_xyz=imu_in_base_xyz,
+        imu_in_base_xyz=imu_in_base_xyz, dataset=args.dataset, calibration_path=args.calibration,
+        covariance_paths={"online_adopted": args.online_covariance, "final": args.final_covariance},
+        position_only=args.position_only, scoring_as_of_ns=args.scoring_as_of_ns,
+        T_reference_world=(json.loads(args.reference_transform.read_text())["T_reference_world"]
+                           if args.reference_transform else None),
     )
 
     save_evaluation_bundle(

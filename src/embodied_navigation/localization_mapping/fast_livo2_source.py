@@ -1,4 +1,4 @@
-"""Stage vendored FAST-LIVO2 with build-time patches in a new build directory."""
+"""在独立构建目录按冻结顺序准备 FAST-LIVO2 源码。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import subprocess
 
 from embodied_navigation.project import project_root
 
-# Patches 0001..0010 are already recorded in docs/dependencies/vendored-source-manifest.json
-# on the vendored tree. Subsequent logic patches stay in patches/ and apply at build time.
+# 原树已包含依赖清单登记的前十个补丁，后续改动仅在独立构建目录应用。
 FAST_LIVO2_BUILD_PATCHES = (
     "0011-imu-bias-covariance-params.patch",
     "0012-lidar-merge-capacity.patch",
+    "0013-adaptive-scan-evidence.patch",
 )
 
 
@@ -33,7 +33,7 @@ def stage_fast_livo2_source(
     patches: tuple[str, ...] = FAST_LIVO2_BUILD_PATCHES,
     allow_inside_repo: bool = False,
 ) -> Path:
-    """Return a copied, patched FAST-LIVO2 tree; never modifies the vendored tree."""
+    """复制源树并施加补丁，以逐文件摘要记录构建输入和产物。"""
     vendor_root = Path(vendor_root).resolve()
     build_root = Path(build_root).resolve()
     if build_root.is_relative_to(vendor_root):
@@ -62,8 +62,7 @@ def stage_fast_livo2_source(
     with (build_root / "patches.log").open("x", encoding="utf-8") as log:
         for patch in patch_paths:
             relative = patch.relative_to(workspace).as_posix()
-            # Use GNU patch anchored at workspace so staging inside a git
-            # checkout cannot be redirected to the outer repository root.
+            # 使用独立目标根，避免在嵌套工作树中意外修改外层源码。
             command = ["patch", "--forward", "--batch", "-p1", "-d", str(workspace), "-i", str(patch)]
             applied = subprocess.run(command, cwd=workspace, stdout=log, stderr=log)
             manifest["patches"].append({

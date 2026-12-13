@@ -16,6 +16,8 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from .contract import ContactInnovation, ProprioWindow
+
 GRAVITY_MPS2 = 9.81
 _EYE3 = np.eye(3, dtype=np.float64)
 _EYE6 = np.eye(6, dtype=np.float64)
@@ -96,7 +98,7 @@ def _joseph_update_linear(
     z: np.ndarray,
     h_mat: np.ndarray,
     r_mat: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """对任意线性观测 z = H x + v 执行数值稳健的 Joseph 形式卡尔曼更新。"""
     ph_t = p @ h_mat.T
     s_mat = h_mat @ ph_t + r_mat
@@ -109,7 +111,7 @@ def _joseph_update_linear(
     i_kh = np.eye(n, dtype=np.float64) - k_mat @ h_mat
     p_new = i_kh @ p @ i_kh.T + k_mat @ r_mat @ k_mat.T
     p_new = 0.5 * (p_new + p_new.T)
-    return x_new, p_new
+    return x_new, p_new, i_kh
 
 
 class JointPvEkf6D:
@@ -488,14 +490,54 @@ class ColoredSlipEkf12D:
         if ba0 is not None:
             self.x[6:9] = np.asarray(ba0, dtype=np.float64)
 
+        self._window = None
+        self._previous_delta_cross = None
+        self._last_window_end_ns = None
+        self._last_contact_end_ns = None
+        self._used_contact_ids = set()
         self.P.fill(0.0)
         self.P[:3, :3] = self.init_pos_var * _EYE3
         self.P[3:6, 3:6] = self.init_vel_var * _EYE3
         self.P[6:9, 6:9] = self.init_ba_var * _EYE3
         self.P[9:12, 9:12] = self.slip_var_inf * _EYE3
 
+    def begin_window(self, start_ns: int) -> None:
+        """冻结窗首滤波态，随后逐步传播真实端点误差交叉块。"""
+        if self._window is not None or start_ns < 0 or (
+                self._last_window_end_ns is not None and start_ns < self._last_window_end_ns):
+            raise ValueError("窗口起点重叠或倒退")
+        previous = self._previous_delta_cross
+        self._window = (start_ns, self.x[:3].copy(), self.P.copy(),
+                        None if previous is None else previous[:3].copy())
+        self._endpoint_cross = self.P.copy()
+
+    def _propagate_cross(self, transition):
+        if self._window is not None:
+            self._endpoint_cross = transition @ self._endpoint_cross
+        if self._previous_delta_cross is not None:
+            self._previous_delta_cross = transition @ self._previous_delta_cross
+
+    def finish_window(self, end_ns: int) -> ProprioWindow:
+        """保留两端相关性，并输出与上一段位移的交叉块供联合建模。"""
+        if self._window is None or end_ns <= self._window[0]:
+            raise ValueError("缺少有效窗口起止")
+        start_ns, start_position, start_cov, previous_start = self._window
+        cross = self._endpoint_cross[:3, :3]
+        covariance = self.P[:3, :3] + start_cov[:3, :3] - cross - cross.T
+        previous = None if previous_start is None else self._previous_delta_cross[:3] - previous_start
+        result = ProprioWindow(start_ns, end_ns, self.x[:3] - start_position,
+                               (covariance + covariance.T) * 0.5, previous, self._endpoint_cross.copy())
+        self._previous_delta_cross = self.P[:, :3] - self._endpoint_cross[:, :3]
+        self._last_window_end_ns = end_ns
+        self._window = None
+        return result
+
     def reset_window_position(self, anchor_p: np.ndarray | None = None) -> None:
         """清零短窗位置及位置交叉协方差，保留热启动速度、b_a 与慢变滑移态 s_b。"""
+        if self._window is not None:
+            raise ValueError("窗内位置重置会破坏相对位移约束")
+        if self._previous_delta_cross is not None:
+            self._previous_delta_cross[:3] = 0.0
         self.x[:3] = 0.0 if anchor_p is None else np.asarray(anchor_p, dtype=np.float64)
         self.P[:3, :3] = self.init_pos_var * _EYE3
         self.P[:3, 3:] = 0.0
@@ -543,15 +585,39 @@ class ColoredSlipEkf12D:
         _accumulate_continuous_bias_q(q_mat, rot, self.ba_rw_var_rate, dt)
         q_mat[9:12, 9:12] = self.q_s_step * _EYE3
 
+        self._propagate_cross(f_mat)
         self.P = f_mat @ self.P @ f_mat.T + q_mat
         self.P = 0.5 * (self.P + self.P.T)
 
-    def update_velocity_world(self, z_v_w: np.ndarray, r_v_w: np.ndarray, rot_wb: np.ndarray) -> None:
-        """按观测模型 z_w = v_w + R_wb * s_b + v_white 更新全部 12 维状态与协方差。"""
+    def update_contact(self, z_v_w, r_v_w, rot_wb, *, window_start_ns, window_end_ns,
+                       observation_ids, contact) -> ContactInnovation | None:
+        """从共享预测构造腿端创新，同一或重叠的采集窗最多更新一次。"""
+        if not 0 <= window_start_ns < window_end_ns or not observation_ids:
+            raise ValueError("接触观测缺少窗口或来源")
+        if (not contact or self._used_contact_ids.intersection(observation_ids)
+                or (self._last_contact_end_ns is not None and window_start_ns < self._last_contact_end_ns)):
+            return None
+        h_mat = self._velocity_jacobian(rot_wb)
+        residual = np.asarray(z_v_w) - h_mat @ self.x
+        innovation = ContactInnovation(window_start_ns, window_end_ns, tuple(observation_ids),
+                                       residual, h_mat @ self.P @ h_mat.T + r_v_w, h_mat)
+        self.update_velocity_world(z_v_w, r_v_w, rot_wb)
+        self._last_contact_end_ns = window_end_ns
+        self._used_contact_ids.update(observation_ids)
+        return innovation
+
+    @staticmethod
+    def _velocity_jacobian(rot_wb):
         h_mat = np.zeros((3, 12), dtype=np.float64)
         h_mat[:, 3:6] = _EYE3
         h_mat[:, 9:12] = np.asarray(rot_wb, dtype=np.float64)
-        self.x, self.P = _joseph_update_linear(self.x, self.P, z_v_w, h_mat, r_v_w)
+        return h_mat
+
+    def update_velocity_world(self, z_v_w: np.ndarray, r_v_w: np.ndarray, rot_wb: np.ndarray) -> None:
+        """按观测模型 z_w = v_w + R_wb * s_b + v_white 更新全部 12 维状态与协方差。"""
+        self.x, self.P, transition = _joseph_update_linear(
+            self.x, self.P, z_v_w, self._velocity_jacobian(rot_wb), r_v_w)
+        self._propagate_cross(transition)
 
     def update_position(
         self,
@@ -568,7 +634,8 @@ class ColoredSlipEkf12D:
         d2 = float(innov @ np.linalg.solve(s_mat, innov))
         if chi2_gate is not None and d2 > float(chi2_gate):
             return False, d2
-        self.x, self.P = _joseph_update_linear(self.x, self.P, p_meas_w, h_mat, r_pos)
+        self.x, self.P, transition = _joseph_update_linear(self.x, self.P, p_meas_w, h_mat, r_pos)
+        self._propagate_cross(transition)
         return True, d2
 
     def step(

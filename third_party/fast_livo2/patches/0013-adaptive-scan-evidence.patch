@@ -1,0 +1,835 @@
+diff --git a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+index 31540f2..ac44582 100644
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -84,0 +85 @@ add_library(fast_livo2_core SHARED
++  src/backend/adaptive_scan.cpp
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/adaptive_scan.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/adaptive_scan.hpp
+new file mode 100644
+index 0000000..624671e
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/adaptive_scan.hpp
+@@ -0,0 +1,47 @@
++#pragma once
++#include <Eigen/Dense>
++#include <filesystem>
++#include <memory>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace adaptive_scan {
++using V3 = Eigen::Vector3d;
++using V6 = Eigen::Matrix<double, 6, 1>;
++using M6 = Eigen::Matrix<double, 6, 6>;
++
++struct Return {
++    V3 body;
++    Eigen::Matrix3d noise_body;
++    std::string observation;
++};
++struct Associations;
++struct Result {
++    M6 information = M6::Zero(), independent = M6::Zero();
++    V6 gradient = V6::Zero();
++    std::vector<size_t> selected;
++    std::string health;
++};
++class Scan {
++  public:
++    // 固定一次扫描可知的地图前缀，各轮迭代待读取同一份面参数。
++    void open(const std::filesystem::path& spool, uint64_t cutoff_ns, uint64_t source_epoch=0,
++              const std::set<std::string>& captures={}, uint64_t aid_lifetime_ns=500000000);
++    bool has_permanent() const;
++    Result linearize(const std::vector<Return>& points, const Eigen::Matrix3d& rot,
++                     const V3& translation, const M6& prediction, int budget, int probes,
++                     double threshold, const std::vector<size_t>* retained = nullptr);
++  private:
++    std::shared_ptr<Associations> map_;
++    std::map<size_t, std::string> selected_groups_;
++    std::string lineage_;
++    uint64_t stamp_=0, previous_=0;
++    bool active_=false, coverage_at_selection_=false;
++    int probes_at_selection_=0;
++    double setup_seconds_=0.003, row_seconds_=0.00001;
++    int low_=0, high_=0;
++    M6 projector_=M6::Zero();
++};
++}
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/beam_identity.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/beam_identity.hpp
+new file mode 100644
+index 0000000..d69e00f
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/beam_identity.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cstdint>
++#include <cstring>
++#include <string>
++namespace beam_identity {
++// PCL 点型的三个未注册填充槽随点复制，不覆盖法向、反射率和毫秒偏移。
++template<class Point>
++void set(Point& p, uint64_t stamp, uint32_t index) {
++    std::memcpy(p.data_c+2, &stamp, sizeof(stamp));
++    std::memcpy(p.data_n+3, &index, sizeof(index));
++}
++template<class Point>
++uint64_t stamp(const Point& p) {
++    uint64_t s; std::memcpy(&s,p.data_c+2,sizeof(s)); return s;
++}
++inline std::string capture(uint64_t epoch,uint64_t stamp) {
++    return "lidar:"+std::to_string(epoch)+":"+std::to_string(stamp);
++}
++template<class Point>
++std::string observation(const Point& p,uint64_t epoch) {
++    uint32_t index; std::memcpy(&index,p.data_n+3,sizeof(index));
++    return capture(epoch,stamp(p))+":"+std::to_string(index);
++}
++}
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+index 0754635..a1721d2 100644
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+@@ -11,0 +12 @@
++#include <string>
+@@ -32,0 +34,3 @@ struct Snapshot {
++    std::string measurement_metadata;
++    std::array<double,36> covariance{};
++    bool covariance_valid=false;
+@@ -74 +78,2 @@ class SnapshotBridge {
+-                bool expect_vio, size_t source_point_count, PointReader &&reader) {
++                bool expect_vio, size_t source_point_count, PointReader &&reader,
++                const std::string& metadata = "{}", const std::array<double,36>* covariance = nullptr) {
+@@ -98,0 +104,3 @@ class SnapshotBridge {
++        snapshot.measurement_metadata = metadata;
++        snapshot.covariance_valid = covariance != nullptr;
++        if (covariance) snapshot.covariance=*covariance;
+@@ -134 +142,2 @@ class SnapshotBridge {
+-    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body);
++    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body,
++                const std::array<double,36>* covariance=nullptr);
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+index 18aad29..f532acd 100644
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+@@ -108,0 +109,5 @@ class LIVMapper {
++    void archiveRawScan(const sensor_msgs::msg::PointCloud2& cloud, int64_t latest_input_ns);
++    std::filesystem::path evidence_spool;
++    bool archive_raw = false;
++    sensor_msgs::msg::PointCloud2::ConstSharedPtr previous_capture;
++    bool hasBeamIdentity() const;
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+index a5c7af9..73849c0 100644
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -16,0 +17 @@ which is included as part of this source code package.
++#include "fast_livo2_core/backend/adaptive_scan.hpp"
+@@ -71,0 +73 @@ typedef struct PointToPlane {
++    size_t source_index_ = 0;
+@@ -232,0 +235,5 @@ class VoxelMapManager {
++    adaptive_scan::Scan frozen_scan;
++    uint64_t evidence_epoch = 0;
++    int selection_budget = 256, association_budget = 1024;
++    double information_threshold = 100.;
++    std::string scan_health;
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+index 2de2933..db7c824 100755
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -20,0 +21,3 @@ which is included as part of this source code package.
++#include "fast_livo2_core/backend/beam_identity.hpp"
++#include <map>
++#include <set>
+@@ -788,2 +791,32 @@ void LIVMapper::handleLIO() {
+-    downSizeFilterSurf.setInputCloud(feats_undistort);
+-    downSizeFilterSurf.filter(*feats_down_body);
++    uint64_t first_capture = std::numeric_limits<uint64_t>::max();
++    std::set<std::string> current_captures;
++    if (hasBeamIdentity() && !evidence_spool.empty()) for (const auto& point : *feats_undistort) {
++        const auto stamp=beam_identity::stamp(point);
++        first_capture = std::min(first_capture, stamp);
++        current_captures.insert(beam_identity::capture(voxelmap_manager->evidence_epoch,stamp));
++    }
++    voxelmap_manager->frozen_scan.open(hasBeamIdentity()?evidence_spool:std::filesystem::path{},
++                                      first_capture, voxelmap_manager->evidence_epoch, current_captures);
++    if (voxelmap_manager->frozen_scan.has_permanent() || (archive_raw && hasBeamIdentity())) {
++        // 取体素内距格心最近的实际射线，质心没有可追溯的物理观测身份。
++        const auto leaf = downSizeFilterSurf.getLeafSize();
++        std::map<std::array<int64_t,3>, std::pair<double,size_t>> cells;
++        for (size_t i=0; i<feats_undistort->size(); ++i) {
++            const auto& p=(*feats_undistort)[i];
++            std::array<int64_t,3> cell{};
++            double distance=0.;
++            for (int k=0;k<3;++k) {
++                const double scaled=p.data[k]/leaf[k];
++                cell[k]=static_cast<int64_t>(std::floor(scaled));
++                distance+=std::pow(scaled-cell[k]-0.5,2);
++            }
++            auto result=cells.emplace(cell,std::make_pair(distance,i));
++            if (!result.second && distance<result.first->second.first) result.first->second={distance,i};
++        }
++        feats_down_body->clear();
++        feats_down_body->reserve(cells.size());
++        for (const auto& item:cells) feats_down_body->push_back((*feats_undistort)[item.second.second]);
++    } else {
++        downSizeFilterSurf.setInputCloud(feats_undistort);
++        downSizeFilterSurf.filter(*feats_down_body);
++    }
+@@ -804 +837,2 @@ void LIVMapper::handleLIO() {
+-    if (!lidar_map_inited) {
++    const bool bootstrap = !lidar_map_inited;
++    if (bootstrap) {
+@@ -811 +845,9 @@ void LIVMapper::handleLIO() {
+-    voxelmap_manager->StateEstimation(state_propagat);
++    voxelmap_manager->scan_health.clear();
++    if (!bootstrap || voxelmap_manager->frozen_scan.has_permanent())
++        voxelmap_manager->StateEstimation(state_propagat);
++    else {
++        // 首帧只能建立临时里程计地图，不能用自己的点再收紧同一先验。
++        voxelmap_manager->pv_list_.clear();
++        voxelmap_manager->cross_mat_list_.clear();
++        voxelmap_manager->body_cov_list_.clear();
++    }
+@@ -858 +900 @@ void LIVMapper::handleLIO() {
+-    for (size_t i = 0; i < world_lidar->points.size(); i++) {
++    for (size_t i = 0; i < voxelmap_manager->pv_list_.size(); i++) {
+@@ -863,3 +905,4 @@ void LIVMapper::handleLIO() {
+-        var = (_state.rot_end * extR) * var * (_state.rot_end * extR).transpose() +
+-              (-point_crossmat) * _state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() +
+-              _state.cov.block<3, 3>(3, 3);
++        Eigen::Matrix<double,3,6> motion;
++        motion << -_state.rot_end*point_crossmat, M3D::Identity();
++        var = (_state.rot_end*extR)*var*(_state.rot_end*extR).transpose() +
++              motion*_state.cov.topLeftCorner<6,6>()*motion.transpose();
+@@ -1312,0 +1356,5 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
++    if (previous_capture && previous_capture->header.stamp == msg->header.stamp) {
++        if (*previous_capture != *msg)
++            throw std::runtime_error("one capture stamp has different raw payloads");
++        return;
++    }
+@@ -1331,0 +1380,2 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
++    // 有效字段经原解码器校验后，独立读取原始消息的全部射线。
++    if (archive_raw) archiveRawScan(*msg, std::llround(last_timestamp_imu*1e9));
+@@ -1347,0 +1398 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
++    previous_capture = msg;
+@@ -2413,4 +2464,3 @@ void LIVMapper::publish_post_vio_odometry(bool visual_update_applied) {
+-    for (size_t axis = 0; axis < 6; ++axis) {
+-        message.pose.covariance[axis * 7] = 1e12;
+-        message.twist.covariance[axis * 7] = 1e12;
+-    }
++    // ROS 位姿和速度占位不冒充真实观测；状态字段显式标记不可用。
++    message.pose.covariance.fill(std::numeric_limits<double>::quiet_NaN());
++    message.twist.covariance.fill(std::numeric_limits<double>::quiet_NaN());
+@@ -2426 +2476 @@ void LIVMapper::publish_post_vio_odometry(bool visual_update_applied) {
+-        {"unavailable_covariance_diagonal", 1e12},
++        {"covariance_valid", false},
+@@ -2971,0 +3022,8 @@ void LIVMapper::initializeBackendSnapshots() {
++    archive_raw = node->declare_parameter<bool>("backend.archive_raw_evidence", false);
++    voxelmap_manager->selection_budget = node->declare_parameter<int>("backend.selection_budget", 256);
++    voxelmap_manager->association_budget = node->declare_parameter<int>("backend.association_budget", 1024);
++    voxelmap_manager->information_threshold = node->declare_parameter<double>("backend.minimum_information", 100.);
++    if (voxelmap_manager->selection_budget<=0 ||
++        voxelmap_manager->association_budget<voxelmap_manager->selection_budget ||
++        !(voxelmap_manager->information_threshold>0.))
++        throw std::invalid_argument("invalid scan measurement budget or information threshold");
+@@ -2979,0 +3038 @@ void LIVMapper::initializeBackendSnapshots() {
++    if (archive_raw && directory.empty()) throw std::invalid_argument("raw evidence requires snapshot_directory");
+@@ -3005,0 +3065,2 @@ void LIVMapper::initializeBackendSnapshots() {
++        evidence_spool = options.spool_directory;
++        voxelmap_manager->evidence_epoch = options.epoch;
+@@ -3009,0 +3071 @@ void LIVMapper::initializeBackendSnapshots() {
++        if (archive_raw) throw;
+@@ -3023,0 +3086,5 @@ fastlivo_backend::Transform backend_transform(const M3D &rotation, const V3D &tr
++static std::array<double,36> pose_covariance(const StatesGroup& state) {
++    std::array<double,36> cov;
++    for(int i=0;i<6;++i) for(int j=0;j<6;++j) cov[6*i+j]=0.5*(state.cov(i,j)+state.cov(j,i));
++    return cov;
++}
+@@ -3031,0 +3099,15 @@ void LIVMapper::backendLioSnapshot() {
++    const auto cov=pose_covariance(_state);
++    auto extra=voxelmap_manager->scan_health.empty() ? nlohmann::json::object() :
++        nlohmann::json::parse(voxelmap_manager->scan_health);
++    std::set<std::string> captures;
++    if (archive_raw && hasBeamIdentity()) for (const auto& p:*feats_undistort)
++        captures.insert(beam_identity::capture(voxelmap_manager->evidence_epoch,beam_identity::stamp(p)));
++    extra["capture_ids"]=captures;
++    if (captures.size()==1) extra["capture_id"]=*captures.begin();
++    extra["evidence_spooled"]=archive_raw;
++    if (archive_raw && hasBeamIdentity() && !extra.contains("selected_observation_ids")) {
++        auto ids=nlohmann::json::array();
++        for (const auto& row:voxelmap_manager->ptpl_list_)
++            ids.push_back(beam_identity::observation((*feats_down_body)[row.source_index_],voxelmap_manager->evidence_epoch));
++        extra["selected_observation_ids"]=std::move(ids);
++    }
+@@ -3037 +3119 @@ void LIVMapper::backendLioSnapshot() {
+-                              });
++                              }, extra.dump(), &cov);
+@@ -3042,0 +3125 @@ void LIVMapper::backendVioSnapshot(bool updated) {
++    const auto cov=pose_covariance(_state);
+@@ -3044 +3127,69 @@ void LIVMapper::backendVioSnapshot(bool updated) {
+-                              updated && finite, backend_transform(_state.rot_end, _state.pos_end));
++                              updated && finite, backend_transform(_state.rot_end, _state.pos_end),
++                              _state.cov.allFinite()?&cov:nullptr);
++}
++
++bool LIVMapper::hasBeamIdentity() const {
++    // 只有通用瞬时云和 Ouster 处理器会一路携带原始消息戳与束序号。
++    return p_pre->lidar_type==0 || p_pre->lidar_type==OUST64;
++}
++
++void LIVMapper::archiveRawScan(const sensor_msgs::msg::PointCloud2& msg, int64_t latest_input_ns) {
++    using Json = nlohmann::json;
++    const int64_t stamp=rclcpp::Time(msg.header.stamp).nanoseconds();
++    const int64_t first=stamp+std::llround(lidar_time_offset*1e9);
++    const uint64_t epoch=voxelmap_manager->evidence_epoch;
++    const auto name="scan_"+std::to_string(epoch)+"_"+std::to_string(stamp);
++    const auto ready=evidence_spool/name, pending=evidence_spool/("pending_"+name);
++    if (!std::filesystem::create_directory(pending)) throw std::runtime_error("raw scan staging conflict");
++    try {
++        std::ofstream rays(pending/"rays.tsv");
++        rays.exceptions(std::ios::failbit|std::ios::badbit);
++        rays<<std::setprecision(9);
++        size_t count=0;
++        int64_t last=first;
++        auto emit=[&](size_t index,const auto& p,int64_t beam_ns) {
++            const double r=double(p.x)*p.x+double(p.y)*p.y+double(p.z)*p.z;
++            if (!std::isfinite(r) || r<=0. || r<p_pre->blind_sqr) return;
++            ++count;
++            last=std::max(last,beam_ns);
++            rays<<index<<'\t'<<beam_ns<<"\t0\t0\t0\t"<<p.x<<'\t'<<p.y<<'\t'<<p.z<<'\t'<<(hasBeamIdentity()?1:0)<<'\n';
++        };
++        const bool timed=p_pre->lidar_type==OUST64;
++        if (timed) {
++            pcl::PointCloud<ouster_ros::TimedPoint> raw;
++            pcl::fromROSMsg(msg,raw);
++            for(size_t i=0;i<raw.size();++i) {
++                const auto& p=raw[i];
++                if (p.ring<p_pre->N_SCANS && std::isfinite(p.intensity)) emit(i,p,first+p.t);
++            }
++        } else {
++            pcl::PointCloud<pcl::PointXYZI> raw;
++            pcl::fromROSMsg(msg,raw);
++            for(size_t i=0;i<raw.size();++i) emit(i,raw[i],first);
++        }
++        rays.close();
++        Json T=Json::array();
++        for (int i=0;i<3;++i) T.push_back({extR(i,0),extR(i,1),extR(i,2),extT[i]});
++        T.push_back({0.,0.,0.,1.});
++        Json metadata={{"epoch",epoch},{"stamp_ns",stamp},{"learned_ns",std::max(latest_input_ns,last)},
++            {"capture_id",beam_identity::capture(epoch,stamp)},{"frame_id",msg.header.frame_id},{"T_body_lidar",T},
++            {"point_count",count},{"time_model",timed?"per_beam":p_pre->lidar_type==0?"instantaneous":"unknown"}};
++        std::ofstream output(pending/"metadata.json");
++        output.exceptions(std::ios::failbit|std::ios::badbit);
++        output<<metadata.dump(); output.close();
++        // 同一采集重交须与首次载荷逐字节一致；保留首次可知时间。
++        const auto archived=evidence_spool/"archived_scans"/name;
++        auto prior=std::filesystem::is_directory(archived)?archived:ready;
++        if (std::filesystem::is_directory(prior)) {
++            Json old; std::ifstream(prior/"metadata.json")>>old;
++            old.erase("learned_ns"); metadata.erase("learned_ns");
++            std::ifstream a(pending/"rays.tsv",std::ios::binary), b(prior/"rays.tsv",std::ios::binary);
++            if (old!=metadata || !a || !b ||
++                !std::equal(std::istreambuf_iterator<char>(a),{},std::istreambuf_iterator<char>(b),{}))
++                throw std::runtime_error("conflicting raw capture identity");
++            std::filesystem::remove_all(pending);
++        } else std::filesystem::rename(pending,ready);
++    } catch (...) {
++        std::filesystem::remove_all(pending);
++        throw;
++    }
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/backend/adaptive_scan.cpp b/third_party/fast_livo2/fast_livo2_core/src/backend/adaptive_scan.cpp
+new file mode 100644
+index 0000000..6c1fc39
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/adaptive_scan.cpp
+@@ -0,0 +1,377 @@
++#include "fast_livo2_core/backend/adaptive_scan.hpp"
++#include <nlohmann/json.hpp>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <fstream>
++#include <numeric>
++#include <map>
++#include <set>
++
++namespace adaptive_scan {
++using Json = nlohmann::json;
++using M3 = Eigen::Matrix3d;
++using M63 = Eigen::Matrix<double, 6, 3>;
++struct Surface {
++    std::string group;
++    bool auxiliary=false;
++    double weight=1.;
++    V3 center, normal, low, high;
++    Eigen::Matrix<double, 3, 2> tangent;
++    M3 noise_root;
++    std::vector<std::vector<V3>> rings;
++};
++struct Associations {
++    std::vector<Surface> planes;
++    Eigen::Matrix4d world_odom = Eigen::Matrix4d::Identity();
++    Json key;
++    bool coverage=false;
++    double association_m=0.15;
++};
++static V3 xyz(const Json& value) {
++    const auto a = value.get<std::array<double, 3>>();
++    return Eigen::Map<const V3>(a.data());
++}
++static Eigen::Matrix4d transform(const Json& value) {
++    Eigen::Matrix4d m;
++    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) m(i,j) = value.at(i).at(j);
++    return m;
++}
++void Scan::open(const std::filesystem::path& spool, uint64_t cutoff_ns, uint64_t source_epoch,
++                const std::set<std::string>& captures, uint64_t aid_lifetime_ns) {
++    selected_groups_.clear();
++    stamp_=cutoff_ns;
++    map_.reset();
++    if (spool.empty()) return;
++    std::ifstream file(spool / "verified_surfaces.json");
++    if (!file) return;
++    Json view;
++    file >> view;
++    auto map = std::make_shared<Associations>();
++    map->key = view.at("key");
++    if (map->key.at("as_of_ns").get<uint64_t>() >= cutoff_ns) return;
++    if (source_epoch && view.value("source_epoch",uint64_t(0))!=source_epoch) return;
++    map->coverage=view.value("coverage_complete",false);
++    setup_seconds_=view.value("auxiliary_setup_s",0.003);
++    row_seconds_=view.value("auxiliary_row_s",0.00001);
++    map->association_m=view.value("max_association_m",0.15);
++    if (!(setup_seconds_>0.) || !(row_seconds_>0.)) throw std::invalid_argument("invalid aid cost");
++    const auto lineage=Json::array({map->key.at("map_id"),map->key.at("session_id"),map->key.at("epoch"),
++                                     map->key.at("pose_revision"),map->key.at("config_digest")}).dump();
++    if (lineage!=lineage_ || stamp_<previous_ || stamp_-previous_>500000000ULL) {
++        low_=high_=0; active_=false; projector_.setZero(); lineage_=lineage;
++    }
++    map->world_odom = transform(view.at("T_world_odom"));
++    for (const auto& s : view.at("surfaces")) {
++        const auto last=s.at("last_hit_ns").get<uint64_t>();
++        if (s.at("state") != "verified" || last >= cutoff_ns || s.at("plane_cov").is_null()) continue;
++        Surface p;
++        p.auxiliary=s.at("map_role")=="semi_static_aux";
++        if (!p.auxiliary && s.at("map_role")!="permanent") continue;
++        const auto history=s.value("capture_ids",std::set<std::string>{});
++        if (std::any_of(history.begin(),history.end(),[&](const auto& id){return captures.count(id);})) continue;
++        if (p.auxiliary) {
++            p.weight=s.value("static_prior",0.);
++            if (history.size()<2 || cutoff_ns-last>aid_lifetime_ns || !(p.weight>0. && p.weight<=1.)) continue;
++        }
++        p.group = s.at("physical_group_id");
++        p.normal = xyz(s.at("normal_W"));
++        p.center = xyz(s.at("center_W"));
++        p.low = xyz(s.at("support_bounds_W").at(0));
++        p.high = xyz(s.at("support_bounds_W").at(1));
++        if (!p.normal.allFinite() || std::abs(p.normal.norm()-1.) > 1e-5 ||
++            !p.center.allFinite() || !p.low.allFinite() || !p.high.allFinite()) continue;
++        Eigen::Index axis;
++        p.normal.cwiseAbs().minCoeff(&axis);
++        p.tangent.col(0) = p.normal.cross(V3::Unit(axis)).normalized();
++        p.tangent.col(1) = p.normal.cross(p.tangent.col(0));
++        const auto cov = s.at("plane_cov").get<std::array<double,9>>();
++        Eigen::SelfAdjointEigenSolver<M3> eig(Eigen::Map<const M3>(cov.data()));
++        if (eig.info()!=Eigen::Success || eig.eigenvalues().minCoeff() < -1e-12) continue;
++        p.noise_root = eig.eigenvectors() * eig.eigenvalues().cwiseMax(0.).cwiseSqrt().asDiagonal();
++        if (s.contains("local_polygon") && !s.at("local_polygon").empty()) {
++            if (!s.contains("T_world_anchor") || s.at("T_world_anchor").is_null()) continue;
++            const auto anchor = transform(s.at("T_world_anchor"));
++            auto append_ring = [&](const Json& ring) {
++                p.rings.emplace_back();
++                for (const auto& v : ring)
++                    p.rings.back().push_back(anchor.topLeftCorner<3,3>() * xyz(v) + anchor.topRightCorner<3,1>());
++            };
++            append_ring(s.at("local_polygon"));
++            if (s.contains("holes")) for (const auto& ring : s.at("holes")) append_ring(ring);
++        }
++        map->planes.push_back(std::move(p));
++    }
++    map_ = std::move(map);
++}
++bool Scan::has_permanent() const {
++    return map_ && std::any_of(map_->planes.begin(),map_->planes.end(),[](const auto& p){return !p.auxiliary;});
++}
++
++static bool inside(const Surface& p, const V3& x) {
++    V3 projected = x - p.normal * p.normal.dot(x-p.center);
++    if ((projected.array() < p.low.array()-1e-6).any() || (projected.array() > p.high.array()+1e-6).any()) return false;
++    for (size_t k=0; k<p.rings.size(); ++k) {
++        const auto& ring = p.rings[k];
++        if (ring.size()<3) return false;
++        bool crossing=false;
++        for (size_t i=0,j=ring.size()-1; i<ring.size(); j=i++) {
++            const Eigen::Vector2d a=p.tangent.transpose()*(ring[i]-projected), b=p.tangent.transpose()*(ring[j]-projected);
++            if ((a.y()>0)!=(b.y()>0) && (a.x() - a.y()*(b.x()-a.x())/(b.y()-a.y()) > 0)) crossing=!crossing;
++        }
++        if (crossing != (k==0)) return false;
++    }
++    return true;
++}
++struct Row {
++    size_t index; std::string group; V6 j; V3 u; double noise, target;
++    std::array<V6,3> normal_error;
++};
++struct Block {
++    M3 C = M3::Identity();
++    M63 B = M63::Zero();
++    V3 h = V3::Zero();
++    std::array<M63,3> noise_cross{M63::Zero(),M63::Zero(),M63::Zero()};
++};
++static Eigen::MatrixXd weak_axes(const Eigen::SelfAdjointEigenSolver<M6>& eig,const M6& noise,double threshold) {
++    int weak=0;
++    while (weak<6 && eig.eigenvalues()[weak]<threshold) ++weak;
++    Eigen::MatrixXd axes=eig.eigenvectors().leftCols(weak);
++    if (weak==6) return axes;
++    const Eigen::MatrixXd strong=eig.eigenvectors().rightCols(6-weak);
++    const Eigen::MatrixXd nominal=eig.eigenvalues().tail(6-weak).asDiagonal();
++    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> test(nominal-4.*strong.transpose()*noise*strong);
++    int extra=0;
++    while (extra<6-weak && test.eigenvalues()[extra]<=1e-12*std::max(1.,eig.eigenvalues()[5])) ++extra;
++    axes.conservativeResize(6,weak+extra);
++    if (extra) axes.rightCols(extra)=strong*test.eigenvectors().leftCols(extra);
++    return axes;
++}
++
++Result Scan::linearize(const std::vector<Return>& points, const M3& rot, const V3& translation,
++                       const M6& prediction, int budget, int probes, double threshold,
++                       const std::vector<size_t>* retained) {
++    Result out;
++    auto& map=*map_;
++    const M3 rotation_map = map.world_odom.topLeftCorner<3,3>();
++    const M3 body_map = rotation_map * rot;
++    const V3 t = rotation_map * translation + map.world_odom.topRightCorner<3,1>();
++    M6 D = M6::Identity(); D.topLeftCorner<3,3>() *= 0.5;
++    M6 P = D.inverse() * prediction * D.inverse();
++    std::map<std::string,Block> blocks;
++    std::map<std::string,const Surface*> representative;
++    for (const auto& p:map.planes) representative.emplace(p.group,&p);
++    std::set<std::string> used;
++    const int n = static_cast<int>(points.size());
++    const int count = retained ? static_cast<int>(retained->size()) : std::min(probes,n);
++    std::set<std::string> supporting;
++    std::vector<Row> rows;
++    std::map<std::string,std::vector<Row>> aux;
++    // 包围盒预筛无需拟面或求解，先识别扫描范围内可能稀缺的物理组。
++    V3 low=V3::Constant(std::numeric_limits<double>::infinity()), high=-low;
++    for (const auto& hit:points) {
++        const V3 x=body_map*hit.body+t;
++        low=low.cwiseMin(x); high=high.cwiseMax(x);
++    }
++    std::set<std::string> expected;
++    for (const auto& p:map.planes)
++        if (!p.auxiliary && (p.high.array()>=low.array()-map.association_m).all() &&
++            (p.low.array()<=high.array()+map.association_m).all()) expected.insert(p.group);
++    int stride=std::max(1,static_cast<int>(n*0.61803398875));
++    while (n && std::gcd(stride,n)!=1) ++stride;
++    // 从扫描身份指定的相位出发，互素步长在全扫描内穿插探测且不重复。
++    auto probe=[&](int k) {
++        const size_t i = retained ? (*retained)[k] : (stamp_%n+static_cast<uint64_t>(k)*stride)%n;
++        const auto& hit=points[i];
++        const V3 x=body_map*hit.body+t;
++        const Surface* best=nullptr;
++        double best_cost=9.;
++        Row candidate;
++        for (const auto& p:map.planes) {
++            if (!inside(p,x)) continue;
++            const auto& anchor=*representative.at(p.group);
++            if (p.auxiliary!=anchor.auxiliary || p.normal.dot(anchor.normal)<0.999) continue;
++            if (retained && selected_groups_.at(i)!=p.group) continue;
++            const V3 n_odom=rotation_map.transpose()*anchor.normal, n_body=rot.transpose()*n_odom;
++            const double residual=anchor.normal.dot(x-anchor.center);
++            if (std::abs(residual)>map.association_m) continue;
++            V6 j; j << hit.body.cross(n_body), n_odom;
++            const double noise=(0.001+n_body.dot(hit.noise_body*n_body))/p.weight;
++            V3 a; a << anchor.tangent.transpose()*(x-anchor.center), -1.;
++            V3 u=anchor.noise_root.transpose()*a;
++            const double cost=residual*residual/(noise+u.squaredNorm()+j.dot(prediction*j));
++            if (cost<9. && (!best || (best->auxiliary && !p.auxiliary) ||
++                (best->auxiliary==p.auxiliary && cost<best_cost))) {
++                best=&p; best_cost=cost;
++                candidate=Row{i,p.group,D*j,u,noise,-residual,{}};
++                for (int a=0;a<3;++a) {
++                    const V3 dn=rotation_map.transpose()*anchor.tangent*anchor.noise_root.col(a).head<2>();
++                    V6 err; err<<hit.body.cross(rot.transpose()*dn),dn;
++                    candidate.normal_error[a]=D*err;
++                }
++            }
++        }
++        if (best && used.insert(hit.observation).second) {
++            if (best->auxiliary) aux[best->group].push_back(candidate);
++            else { rows.push_back(candidate); supporting.insert(best->group); }
++        }
++    };
++    std::vector<bool> picked;
++    int probed=0;
++    std::set<std::string> represented;
++    std::array<int,6> quotas{};
++    M6 H=M6::Zero(), independent=M6::Zero(), normal_noise=M6::Zero();
++    V6 gradient=V6::Zero();
++    auto all_expected=[&](){
++        return !expected.empty() && std::includes(represented.begin(),represented.end(),expected.begin(),expected.end());
++    };
++    while (retained || out.selected.size()<static_cast<size_t>(budget)) {
++        Eigen::SelfAdjointEigenSolver<M6> spectrum(H);
++        const auto weak=weak_axes(spectrum,normal_noise,threshold);
++        if (!retained && map.coverage && all_expected() && !weak.cols()) break;
++        if (probed<count && (retained || rows.size()-out.selected.size()<6 || !all_expected())) {
++            const int end=retained ? count : std::min(probed+24,count);
++            while (probed<end) probe(probed++);
++            picked.resize(rows.size(),false);
++        }
++        if (out.selected.size()==rows.size()) {
++            if (probed<count) continue;
++            break;
++        }
++        int best=-1, best_quota=0, best_bucket=0;
++        bool best_new=false;
++        double best_gain=-1., best_det=-1., best_s=0., best_target=0.;
++        V6 best_j, best_a;
++        for (size_t k=0; k<rows.size(); ++k) {
++            if (picked[k]) continue;
++            const auto& row=rows[k];
++            auto& block=blocks[row.group];
++            const V3 c=block.C.ldlt().solve(row.u);
++            const V6 j=row.j-block.B*c, a=P*j;
++            const double s=row.noise+row.u.dot(c), d=s+j.dot(a);
++            const double gain=(weak.transpose()*a).squaredNorm()/d;
++            const double det=std::log1p(j.dot(a)/s);
++            Eigen::Index bucket;
++            (spectrum.eigenvectors().transpose()*j).cwiseAbs().maxCoeff(&bucket);
++            const bool is_new=!represented.count(row.group);
++            if (best<0 || std::make_tuple(is_new,-quotas[bucket],gain,det)>
++                          std::make_tuple(best_new,-best_quota,best_gain,best_det)) {
++                best=k; best_bucket=bucket; best_quota=quotas[bucket]; best_new=is_new;
++                best_gain=gain; best_det=det; best_j=j; best_s=s; best_a=a;
++                best_target=row.target-block.h.dot(c);
++            }
++            if (retained) break;
++        }
++        const auto& row=rows[best];
++        picked[best]=true; ++quotas[best_bucket]; represented.insert(row.group);
++        auto& block=blocks[row.group];
++        const V3 c=block.C.ldlt().solve(row.u);
++        for (int a=0;a<3;++a) {
++            V6 j=row.normal_error[a]-block.noise_cross[a]*c;
++            normal_noise.noalias()+=j*j.transpose()/best_s;
++            block.noise_cross[a].noalias()+=row.normal_error[a]*row.u.transpose()/row.noise;
++        }
++        block.C.noalias()+=row.u*row.u.transpose()/row.noise;
++        block.B.noalias()+=row.j*row.u.transpose()/row.noise;
++        block.h.noalias()+=row.u*row.target/row.noise;
++        H.noalias()+=best_j*best_j.transpose()/best_s;
++        gradient.noalias()+=best_j*best_target/best_s;
++        independent.noalias()+=row.j*row.j.transpose()/row.noise;
++        P-=best_a*best_a.transpose()/(best_s+best_j.dot(best_a));
++        out.selected.push_back(row.index);
++    }
++    const M6 permanent_information=H;
++    Eigen::SelfAdjointEigenSolver<M6> eig(H);
++    const Eigen::MatrixXd weak_basis=weak_axes(eig,normal_noise,threshold);
++    const M6 projector=weak_basis*weak_basis.transpose();
++    const bool covered=map.coverage && !supporting.empty() && represented.size()==supporting.size() &&
++                       (retained ? coverage_at_selection_ : (probed==n || all_expected()));
++    if (!retained) {
++        probes_at_selection_=probed;
++        coverage_at_selection_=covered;
++    }
++    if (!retained && stamp_!=previous_) {
++        previous_=stamp_;
++        if (!covered) {low_=high_=0; active_=false; projector_.setZero();}
++        else if (weak_basis.cols()) {
++            Eigen::SelfAdjointEigenSolver<M6> distance(projector-projector_);
++            low_=distance.eigenvalues().cwiseAbs().maxCoeff()<=.5 ? low_+1 : 1;
++            projector_=projector; high_=0;
++            active_=active_ || low_>=3;
++        } else {
++            low_=0; high_=eig.eigenvalues()[0]>=1.5*threshold ? high_+1:0;
++            if (high_>=5) {active_=false; projector_.setZero();}
++        }
++    }
++    Json weak=Json::array(), ids=Json::array(), values=Json::array();
++    for (int k=0;k<6;++k) values.push_back(std::max(0.,eig.eigenvalues()[k]));
++    for (int k=0;k<weak_basis.cols();++k) {
++        const V6 v=weak_basis.col(k);
++        weak.push_back(std::vector<double>(v.data(),v.data()+6));
++    }
++    double aid_gain=0.;
++    if (covered && weak_basis.cols() && active_) {
++        struct Action {
++            M6 H=M6::Zero();
++            V6 g=V6::Zero();
++            std::vector<size_t> indices;
++            double cost;
++        };
++        std::vector<Action> actions;
++        for (const auto& group:aux) {
++            Block shared;
++            Action action;
++            for (const auto& row:group.second) {
++                const V3 c=shared.C.ldlt().solve(row.u);
++                const V6 j=row.j-shared.B*c;
++                const double s=row.noise+row.u.dot(c);
++                action.H.noalias()+=j*j.transpose()/s;
++                action.g+=j*((row.target-shared.h.dot(c))/s);
++                action.indices.push_back(row.index);
++                shared.B.noalias()+=row.j*row.u.transpose()/row.noise;
++                shared.C.noalias()+=row.u*row.u.transpose()/row.noise;
++                shared.h+=row.u*(row.target/row.noise);
++            }
++            // 按冻结的搜索、搬运与逐行重线性化耗时估算综合成本（秒）。
++            action.cost=setup_seconds_+row_seconds_*action.indices.size();
++            actions.push_back(std::move(action));
++        }
++        while (!actions.empty()) {
++            int best=-1; double score=0., reduction=0.; M6 next;
++            for (int i=0;i<static_cast<int>(actions.size());++i) {
++                const M6 after=(P.ldlt().solve(M6::Identity())+actions[i].H).ldlt().solve(M6::Identity());
++                const double gain=(projector*(P-after)).trace();
++                if (gain>1e-13*P.trace() && gain/actions[i].cost>score) {
++                    best=i; score=gain/actions[i].cost; reduction=gain; next=after;
++                }
++            }
++            if (best<0) break;
++            const auto& a=actions[best];
++            H+=a.H; gradient+=a.g; P=next; aid_gain+=reduction;
++            out.selected.insert(out.selected.end(),a.indices.begin(),a.indices.end());
++            actions.erase(actions.begin()+best);
++        }
++    }
++    if (!retained) {
++        for (const auto& row:rows) selected_groups_[row.index]=row.group;
++        for (const auto& group:aux) for (const auto& row:group.second) selected_groups_[row.index]=row.group;
++    }
++    for (size_t i:out.selected) ids.push_back(points[i].observation);
++    const auto matrix_json=[](const M6& m) {
++        Json a=Json::array();
++        for (int i=0;i<6;++i) for (int j=0;j<6;++j) a.push_back(m(i,j));
++        return a;
++    };
++    const M6 scale_inverse=D.inverse();
++    const M6 prior_y=(scale_inverse*prediction*scale_inverse).ldlt().solve(M6::Identity());
++    out.health=Json{{"geometry_information",matrix_json(permanent_information)},
++        {"independent_information",matrix_json(independent)},{"total_information",matrix_json(H+prior_y)},
++        {"association_probe_count",probes_at_selection_},{"source_snapshot_key",map.key},{"weak_translation_frame","odom"},{"normalized_eigenvalues",values},{"weak_directions",weak},
++        {"permanent_geometry_status",!covered?"insufficient_coverage":weak.empty()?"well_conditioned":"degenerate"},
++        {"tracking_status_after_aid",aid_gain>0.?"aided":covered&&weak.empty()?"well_conditioned":"degraded"},
++        {"aid_gains",{{"texture",0.},{"proprio",0.},{"semi_static_aux",aid_gain}}},{"selected_observation_ids",ids}}.dump();
++    out.information=D.inverse()*H*D.inverse(); out.gradient=D.inverse()*gradient;
++    out.independent=D.inverse()*independent*D.inverse();
++    return out;
++}
++}
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+index d56d6ef..db01783 100644
+--- a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+@@ -6,0 +7 @@
++#include <nlohmann/json.hpp>
+@@ -87 +88,2 @@ void SnapshotBridge::finish_pending(FinalStage stage) noexcept {
+-bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose) {
++bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose,
++                            const std::array<double,36>* covariance) {
+@@ -95,0 +98,2 @@ bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &po
++        pending_->snapshot.covariance_valid=covariance!=nullptr;
++        if (covariance) pending_->snapshot.covariance=*covariance;
+@@ -197,0 +202,8 @@ bool SnapshotBridge::write_snapshot(const Snapshot &snapshot) {
++        auto extra=nlohmann::json::parse(snapshot.measurement_metadata);
++        extra["covariance_valid"]=snapshot.covariance_valid;
++        extra["covariance_6x6"]=nullptr;
++        if (snapshot.covariance_valid) extra["covariance_6x6"]=snapshot.covariance;
++        extra["tangent_order"]="rot_B_trans_W";
++        extra["native_vio_consumed"]=snapshot.final_stage==FinalStage::Livo;
++        for (auto it=extra.begin();it!=extra.end();++it)
++            metadata << ',' << nlohmann::json(it.key()).dump() << ':' << it.value().dump();
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp b/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp
+index fea3c24..c427d16 100755
+--- a/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp
+@@ -13,0 +14 @@ which is included as part of this source code package.
++#include "fast_livo2_core/backend/beam_identity.hpp"
+@@ -116,0 +118 @@ void Preprocess::process(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &ms
++                        beam_identity::set(added_pt, rclcpp::Time(msg->header.stamp).nanoseconds(), i);
+@@ -327,0 +330 @@ void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::ConstShared
++            beam_identity::set(added_pt, rclcpp::Time(msg->header.stamp).nanoseconds(), i);
+@@ -382,0 +386 @@ void Preprocess::oust64_handler(const sensor_msgs::msg::PointCloud2::ConstShared
++            beam_identity::set(added_pt, rclcpp::Time(msg->header.stamp).nanoseconds(), i);
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+index a595bb8..1e60b38 100644
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,0 +14,2 @@ which is included as part of this source code package.
++#include "fast_livo2_core/backend/beam_identity.hpp"
++#include <nlohmann/json.hpp>
+@@ -576,0 +579,14 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
++    const auto predicted_cov = state_propagat.cov;
++    const auto prior_precision = predicted_cov.ldlt().solve(decltype(state_.cov)::Identity()).eval();
++    const bool verified = frozen_scan.has_permanent();
++    std::vector<adaptive_scan::Return> candidates;
++    std::vector<size_t> retained;
++    std::string first_status;
++    if (verified) {
++        candidates.reserve(feats_down_size_);
++        for (size_t i=0;i<feats_down_body_->size();++i) {
++            const auto& p=(*feats_down_body_)[i];
++            candidates.push_back({extR_*V3D(p.x,p.y,p.z)+extT_, extR_*body_cov_list_[i]*extR_.transpose(),
++                                  beam_identity::observation(p,evidence_epoch)});
++        }
++    }
+@@ -595,2 +611 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-        M3D rot_var = state_.cov.block<3, 3>(0, 0);
+-        M3D t_var = state_.cov.block<3, 3>(3, 3);
++        const M3D sensor_rotation = state_.rot_end*extR_;
+@@ -606,2 +621,4 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-            cov = state_.rot_end * cov * state_.rot_end.transpose() +
+-                  (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
++            Eigen::Matrix<double,3,6> motion;
++            motion << -state_.rot_end*point_crossmat, M3D::Identity();
++            cov = sensor_rotation*cov*sensor_rotation.transpose() +
++                  motion*predicted_cov.topLeftCorner<6,6>()*motion.transpose();
+@@ -615 +632 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-        BuildResidualListOMP(pv_list_, ptpl_list_);
++        if (!verified) BuildResidualListOMP(pv_list_, ptpl_list_);
+@@ -647 +664 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-        auto &&HTz = Hsub_T_R_inv * meas_vec;
++        Eigen::VectorXd HTz = Hsub_T_R_inv * meas_vec;
+@@ -649,0 +667,16 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
++        if (verified) {
++            auto block = frozen_scan.linearize(candidates,state_.rot_end,state_.pos_end,
++                predicted_cov.topLeftCorner<6,6>(),selection_budget,association_budget,
++                information_threshold,iterCount ? &retained : nullptr);
++            auto health=nlohmann::json::parse(block.health);
++            if (iterCount==0) {
++                retained=block.selected;
++                first_status=health.at("permanent_geometry_status").get<std::string>();
++            } else if (first_status=="insufficient_coverage") {
++                health["permanent_geometry_status"]=first_status;
++                health["tracking_status_after_aid"]="degraded";
++            }
++            scan_health=health.dump();
++            H_T_H.topLeftCorner<6,6>()=block.information;
++            HTz=block.gradient;
++        }
+@@ -651,3 +684 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-        MD(DIM_STATE, DIM_STATE) &&K_1 = (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
+-                                          state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse())
+-                                             .inverse();
++        const auto K_1 = (H_T_H + prior_precision).ldlt().solve(I_STATE).eval();
+@@ -682,3 +713 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
+-            state_.cov.block<DIM_STATE, DIM_STATE>(0, 0) =
+-                (I_STATE.block<DIM_STATE, DIM_STATE>(0, 0) - G.block<DIM_STATE, DIM_STATE>(0, 0)) *
+-                state_.cov.block<DIM_STATE, DIM_STATE>(0, 0);
++            state_.cov = (0.5 * (K_1 + K_1.transpose())).eval();
+@@ -866,0 +896 @@ void VoxelMapManager::BuildVoxelMap() {
++        point_this = extR_*point_this+extT_;
+@@ -868,3 +898,4 @@ void VoxelMapManager::BuildVoxelMap() {
+-        var = (state_.rot_end * extR_) * var * (state_.rot_end * extR_).transpose() +
+-              (-point_crossmat) * state_.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() +
+-              state_.cov.block<3, 3>(3, 3);
++        Eigen::Matrix<double,3,6> motion;
++        motion << -state_.rot_end*point_crossmat, M3D::Identity();
++        var = (state_.rot_end*extR_)*var*(state_.rot_end*extR_).transpose() +
++              motion*state_.cov.topLeftCorner<6,6>()*motion.transpose();
+@@ -1114,0 +1146 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
++                single_ptpl.source_index_ = i;

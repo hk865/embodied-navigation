@@ -511,51 +511,94 @@ class StaticLandmarkMap:
         max_candidates: int = 3,
     ) -> list[ConstellationCandidate]:
         """Layer 1：基于旋转/平移不变静态物体星座图匹配历史关键帧并产出 SE(3) 初始假设。"""
+        histograms = {key: self._key_histograms[key] for key, recs in self._key_records.items()
+                      if len(recs) >= self.config.min_constellation_landmarks and key in self._poses
+                      and (exclude is None or not exclude(key))}
+
+        def geometry(key):
+            records = self._active_key_observations(key)
+            return (np.asarray([obs.centroid_body for _, obs in records]),
+                    np.asarray([obs.extent_xyz for _, obs in records]),
+                    np.asarray([max(.1, self._landmarks[lm_id].persistence) for lm_id, _ in records]))
+
+        return self._rank_constellations(query_obs, histograms, geometry, max_candidates)
+
+    def query_snapshot_constellations(self, query_obs, rooms, snapshot, poses, *,
+                                      excluded_capture_ids, stamp_ns, exclude, max_candidates):
+        """只以同一固定快照内的永久几何生成初猜，保留来自不同房间的竞争解。"""
+        from .map_core_bridge import key_fields
+
+        if not rooms:
+            return []
+        sources = {}
+        for surface in snapshot.surfaces:
+            if surface.state == "verified" and surface.map_role == "permanent":
+                for contribution in surface.contributions:
+                    ref = contribution.evidence
+                    sources[ref.event_id] = ref
+        for obj in snapshot.objects:
+            if obj.state == "verified" and obj.map_role == "permanent":
+                sources.update((ref.event_id, ref) for ref in obj.evidence)
+        reference, histograms = {}, {}
+        for room in rooms:
+            if key_fields(room.snapshot_key) != key_fields(snapshot.key):
+                raise ValueError("constellation snapshot mismatch")
+            stable = {}
+            for anchor in room.anchors:
+                refs = [sources.get(identifier) for identifier in anchor.evidence_refs]
+                if (anchor.source_kind not in ("permanent", "wall") or anchor.valid_from_ns > stamp_ns
+                        or (anchor.valid_until_ns is not None and stamp_ns >= anchor.valid_until_ns)
+                        or not refs or any(ref is None or ref.capture_id in excluded_capture_ids
+                                          or ref.learned_ns > snapshot.key.as_of_ns for ref in refs)):
+                    continue
+                stable[anchor.anchor_id] = anchor
+            if len(stable) < self.config.min_constellation_landmarks:
+                continue
+            pts = np.asarray([a.center_W for a in stable.values()])
+            extent = np.asarray([(*sorted(a.dimensions_m[:2]), a.dimensions_m[2]) for a in stable.values()])
+            reference[room.room_id] = (pts, extent, np.ones(len(pts)))
+            histograms[room.room_id] = _pairwise_distance_histogram(pts)
+        candidates = self._rank_constellations(query_obs, histograms, reference.__getitem__, max_candidates)
+        available = [key for key in poses if not exclude(key)]
+        results = []
+        for candidate in candidates:
+            if not available:
+                break
+            guess = candidate.T_target_query
+            key = min(available, key=lambda k: np.linalg.norm(poses[k][:3, 3] - guess[:3, 3]))
+            relative = invert(poses[key]) @ guess
+            results.append(ConstellationCandidate(key, candidate.score, candidate.inliers,
+                                                  float(np.arctan2(relative[1, 0], relative[0, 0])), relative))
+        return results
+
+    def _rank_constellations(self, query_obs, histograms, geometry, max_candidates):
+        """在目标坐标中核对两两距离、相对高度与不共线的唯一对应。"""
         cfg = self.config
         if len(query_obs) < cfg.min_constellation_landmarks or max_candidates < 1:
             return []
-        q_obs = list(query_obs)
-        q_pts = np.asarray([o.centroid_body for o in q_obs], dtype=np.float64)
-        q_ext = np.asarray([o.extent_xyz for o in q_obs], dtype=np.float64)
-        q_w = np.asarray([max(0.1, o.persistence) for o in q_obs], dtype=np.float64)
+        q_pts = np.asarray([o.centroid_body for o in query_obs], dtype=np.float64)
+        q_ext = np.asarray([o.extent_xyz for o in query_obs], dtype=np.float64)
+        q_w = np.asarray([max(0.1, o.persistence) for o in query_obs], dtype=np.float64)
         q_hist = _pairwise_distance_histogram(q_pts)
-
-        # 初筛历史关键帧：排除禁用窗口并用两两距离直方图 L1 距离排序
-        pool: list[tuple[float, object]] = []
-        for h_key, recs in self._key_records.items():
-            if exclude is not None and exclude(h_key):
-                continue
-            if len(recs) < cfg.min_constellation_landmarks or h_key not in self._poses:
-                continue
-            h_hist = self._key_histograms.get(h_key)
-            hist_dist = float(np.sum(np.abs(q_hist - h_hist))) if h_hist is not None else 2.0
-            pool.append((hist_dist, h_key))
-        if not pool:
-            return []
-        pool.sort(key=lambda item: item[0])
-
+        pool = sorted(histograms, key=lambda key: float(np.sum(np.abs(q_hist - histograms[key]))))
         q_diff = q_pts[:, None, :] - q_pts[None, :, :]
         q_xy = np.linalg.norm(q_diff[:, :, :2], axis=-1)
         q_dz = q_diff[:, :, 2]
 
         scored: list[ConstellationCandidate] = []
-        for _, h_key in pool[: cfg.prefilter_keyframes]:
-            active_h = self._active_key_observations(h_key)
-            if len(active_h) < cfg.min_constellation_landmarks:
+        for h_key in pool[:cfg.prefilter_keyframes]:
+            h_pts, h_ext, h_w = geometry(h_key)
+            if len(h_pts) < cfg.min_constellation_landmarks:
                 continue
-            h_obs = [obs for _, obs in active_h]
-            h_pts = np.asarray([o.centroid_body for o in h_obs], dtype=np.float64)
-            h_ext = np.asarray([o.extent_xyz for o in h_obs], dtype=np.float64)
-            h_w = np.asarray([max(0.1, self._landmarks[lm_id].persistence) for lm_id, _ in active_h], dtype=np.float64)
 
             h_diff = h_pts[:, None, :] - h_pts[None, :, :]
             h_xy = np.linalg.norm(h_diff[:, :, :2], axis=-1)
             h_dz = h_diff[:, :, 2]
 
-            n_q = len(q_obs)
-            n_h = len(h_obs)
+            n_q = len(q_pts)
             best_for_kf: tuple[float, int, list[tuple[int, int]]] | None = None
-            tested_yaws: list[float] = []
+            tested_poses = []
+            compatible = np.max(np.abs(q_ext[:, None, :] - h_ext[None, :, :]), axis=2) <= cfg.pair_extent_tol_m
             max_hyps = int(cfg.max_hypotheses_per_kf)
             stop_kf = False
 
@@ -569,14 +612,16 @@ class StaticLandmarkMap:
                         continue
                     q_ang = math.atan2(float(q_diff[qi, qj, 1]), float(q_diff[qi, qj, 0]))
                     # 只保留与 (qi, qj) 尺寸兼容的 (ha, hb) 对
-                    ha_cand = np.flatnonzero(np.max(np.abs(h_ext - q_ext[qi]), axis=1) <= cfg.pair_extent_tol_m)
-                    hb_cand = np.flatnonzero(np.max(np.abs(h_ext - q_ext[qj]), axis=1) <= cfg.pair_extent_tol_m)
+                    ha_cand = np.flatnonzero(compatible[qi])
+                    hb_cand = np.flatnonzero(compatible[qj])
                     if len(ha_cand) == 0 or len(hb_cand) == 0:
                         continue
                     for ha in ha_cand:
                         if stop_kf:
                             break
                         for hb in hb_cand:
+                            if stop_kf:
+                                break
                             if ha == hb:
                                 continue
                             if abs(float(h_xy[ha, hb] - q_xy[qi, qj])) > cfg.pair_dist_tol_m:
@@ -585,21 +630,21 @@ class StaticLandmarkMap:
                                 continue
                             h_ang = math.atan2(float(h_diff[ha, hb, 1]), float(h_diff[ha, hb, 0]))
                             yaw = wrap_angle(h_ang - q_ang)
-                            if any(abs(wrap_angle(yaw - prev_y)) < 0.05 for prev_y in tested_yaws):
-                                continue
-                            tested_yaws.append(yaw)
-                            if len(tested_yaws) >= max_hyps:
-                                stop_kf = True
-
                             c, s = math.cos(yaw), math.sin(yaw)
                             R2 = np.array([[c, -s], [s, c]], dtype=np.float64)
                             t_xy = h_pts[ha, :2] - R2 @ q_pts[qi, :2]
                             t_z = float(h_pts[ha, 2] - q_pts[qi, 2])
+                            t = np.r_[t_xy, t_z]
+                            if any(abs(wrap_angle(yaw - angle)) < .05 and np.linalg.norm(t - origin) < .1
+                                   for angle, origin in tested_poses):
+                                continue
+                            tested_poses.append((yaw, t))
+                            stop_kf = len(tested_poses) >= max_hyps
                             q_rot_xy = q_pts[:, :2] @ R2.T + t_xy
                             q_rot_z = q_pts[:, 2] + t_z
                             d_xy = np.linalg.norm(q_rot_xy[:, None, :] - h_pts[None, :, :2], axis=-1)
                             d_z = np.abs(q_rot_z[:, None] - h_pts[None, :, 2])
-                            valid_mat = (d_xy <= cfg.inlier_radius_m) & (d_z <= cfg.pair_dz_tol_m)
+                            valid_mat = compatible & (d_xy <= cfg.inlier_radius_m) & (d_z <= cfg.pair_dz_tol_m)
 
                             # 1-to-1 贪心内点统计
                             pairs: list[tuple[int, int]] = []
@@ -628,6 +673,8 @@ class StaticLandmarkMap:
             score, inlier_n, pairs = best_for_kf
             src_xy = np.asarray([q_pts[qk, :2] for qk, _ in pairs], dtype=np.float64)
             dst_xy = np.asarray([h_pts[hk, :2] for _, hk in pairs], dtype=np.float64)
+            if np.linalg.matrix_rank(src_xy - src_xy.mean(axis=0)) < 2:
+                continue
             yaw_ref, t_xy_ref = _solve_se2_kabsch(src_xy, dst_xy)
             dz_ref = float(np.median([h_pts[hk, 2] - q_pts[qk, 2] for qk, hk in pairs]))
             c, s = math.cos(yaw_ref), math.sin(yaw_ref)

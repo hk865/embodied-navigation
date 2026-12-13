@@ -1,11 +1,4 @@
-"""Optional C++17 / Eigen3 hot-path accelerator for the SLAM backend.
-
-Compiles ``_cpp/slam_backend_accel.cpp`` once on demand into the user cache
-directory keyed by the source SHA-256 (never writes binaries inside the git
-repository) and loads it via ``ctypes``. If ``g++`` or Eigen3 headers are not
-installed, every helper returns ``None`` and callers fall back seamlessly to
-the pure-Python reference implementation.
-"""
+"""按源码、私有头文件、编译选项及平台 ABI 缓存后端 C++ 加速库。"""
 
 from __future__ import annotations
 
@@ -24,6 +17,22 @@ import threading
 import numpy as np
 
 _CPP_SOURCE = Path(__file__).resolve().parent / "_cpp" / "slam_backend_accel.cpp"
+_COMPILE_FLAGS = ("-O3", "-std=c++17", "-shared", "-fPIC", "-DNDEBUG")
+
+
+def accelerator_cache_digest(source: Path, flags: tuple[str, ...], abi: str) -> str:
+    """将原生编译单元及本地头文件的名称和内容绑定到同一缓存键。"""
+    parts = [abi.encode(), *(flag.encode() for flag in flags)]
+    for path in sorted(source.parent.rglob("*")):
+        if path.suffix in {".cpp", ".h", ".hpp", ".inl"}:
+            parts.extend((path.relative_to(source.parent).as_posix().encode(), path.read_bytes()))
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(len(part).to_bytes(8, "big"))
+        digest.update(part)
+    return digest.hexdigest()[:24]
+
+
 _LOCK = threading.Lock()
 _LOADED = False
 _LIB: ctypes.CDLL | None = None
@@ -51,7 +60,8 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
     try:
         if not _CPP_SOURCE.is_file():
             return None, f"missing C++ accelerator source: {_CPP_SOURCE}"
-        digest = hashlib.sha256(_CPP_SOURCE.read_bytes()).hexdigest()[:16]
+        abi = f"{platform.machine()}:{platform.libc_ver()}:{ctypes.sizeof(ctypes.c_void_p)}:{ctypes.sizeof(ctypes.c_double)}"
+        digest = accelerator_cache_digest(_CPP_SOURCE, _COMPILE_FLAGS, abi)
         arch = re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")
         out_dir = _cache_dir()
         so_path = out_dir / f"libslam_backend_accel_{arch}_{digest}.so"
@@ -80,13 +90,9 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
                 tmp_path = Path(fh.name)
             cmd = [
                 cxx,
-                "-O3",
-                "-std=c++17",
-                "-shared",
-                "-fPIC",
-                "-DNDEBUG",
+                *_COMPILE_FLAGS,
                 f"-I{eigen_inc}",
-                str(_CPP_SOURCE),
+                *(str(path) for path in sorted(_CPP_SOURCE.parent.glob("*.cpp"))),
                 "-o",
                 str(tmp_path),
             ]
@@ -113,6 +119,12 @@ def _compile_and_load() -> tuple[ctypes.CDLL | None, str | None]:
 
 
 def _bind_signatures(lib: ctypes.CDLL) -> None:
+    lib.cpp_plane_measurement_information.argtypes = [
+        _DOUBLE_PTR, _DOUBLE_PTR, _DOUBLE_PTR, _DOUBLE_PTR, ctypes.c_int,
+        _DOUBLE_PTR, _DOUBLE_PTR, _DOUBLE_PTR, _DOUBLE_PTR,
+    ]
+    lib.cpp_plane_measurement_information.restype = ctypes.c_int
+
     lib.cpp_voxel_downsample.argtypes = [_DOUBLE_PTR, ctypes.c_int, ctypes.c_double, _DOUBLE_PTR]
     lib.cpp_voxel_downsample.restype = ctypes.c_int
 
@@ -628,3 +640,22 @@ def cpp_run_oriented_planar_ba(
         "error_before": float(out_before.value),
         "error_after": float(out_after.value),
     }
+
+def cpp_plane_measurement_information(J, A, weights, residuals, plane_precision):
+    """计算单个物理面独立信息、三维共享面消元信息及梯度。"""
+    lib = get_accel_lib()
+    if lib is None:
+        return None
+    n = len(J)
+    if n > _MAX_CPP_COUNT:
+        raise ValueError("面观测数量超过原生接口范围")
+    shapes = [(n, 6), (n, 3), (n,), (n,), (3, 3)]
+    arrays = [_validate_matrix_array(x, shape, name) for x, shape, name in
+              zip((J, A, weights, residuals, plane_precision), shapes, ("J", "A", "w", "r", "prior"))]
+    if np.any(arrays[2] < 0):
+        raise ValueError("观测权重必须非负")
+    outputs = (np.empty((6, 6)), np.empty((6, 6)), np.empty(6))
+    ptrs = [value.ctypes.data_as(_DOUBLE_PTR) for value in (*arrays, *outputs)]
+    if not lib.cpp_plane_measurement_information(*ptrs[:4], n, *ptrs[4:]):
+        raise ValueError("共享面信息块非半正定或分解失败")
+    return outputs

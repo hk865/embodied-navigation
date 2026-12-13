@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import zipfile
 
@@ -39,6 +39,26 @@ class Keyframe:
     T_body_lidar: np.ndarray  # 4x4
     points_lidar: np.ndarray  # (N,3) float64, lidar frame
     visual: VisualObservation | None = None
+
+    capture_ids: tuple[str, ...] = ()
+    evidence_spooled: bool = False
+    covariance_6x6: np.ndarray | None = None
+    prediction_covariance: np.ndarray | None = None
+    frontend_health: dict = field(default_factory=dict)
+    measurement_information: dict = field(default_factory=dict)
+    selected_observation_ids: tuple[str, ...] = ()
+    sample_indices: tuple[int, ...] = ()
+
+    @property
+    def capture_id(self):
+        return self.capture_ids[0] if self.capture_ids else f"kf:{self.key[0]}:{self.key[1]}"
+
+    def metadata(self):
+        """地图只保存已提交的估计；重放压缩点云时不能再次消费扫描预测。"""
+        return dict(self.frontend_health, **self.measurement_information, capture_ids=self.capture_ids, evidence_spooled=self.evidence_spooled,
+                    covariance_valid=self.covariance_6x6 is not None,
+                    covariance_6x6=None if self.covariance_6x6 is None else self.covariance_6x6.reshape(-1).tolist(),
+                    tangent_order="rot_B_trans_W", selected_observation_ids=self.selected_observation_ids)
 
     def points_body(self) -> np.ndarray:
         """Cloud expressed in the body frame."""
@@ -114,7 +134,27 @@ def read_keyframe(path: Path, *, load_visual: bool = False) -> Keyframe:
         T_body_lidar=T_body_lidar,
         points_lidar=points_lidar,
         visual=visual,
+        **decode_estimate(row),
     )
+
+
+def decode_estimate(row):
+    """从旧 XYZ 桥或当前前端的元数据中恢复来源和真实位姿边缘。"""
+    cov = None
+    if row.get("covariance_valid"):
+        if row.get("tangent_order") != "rot_B_trans_W":
+            raise ValueError("unsupported covariance tangent order")
+        cov = np.asarray(row["covariance_6x6"], dtype=float).reshape(6, 6)
+        if not np.isfinite(cov).all() or not np.allclose(cov, cov.T) or np.linalg.eigvalsh(cov)[0] < 0:
+            raise ValueError("invalid frontend covariance")
+    names = ("normalized_eigenvalues", "weak_directions", "permanent_geometry_status",
+             "tracking_status_after_aid", "source_snapshot_key", "aid_gains")
+    capture = row.get("capture_ids", (row["capture_id"],) if row.get("capture_id") else ())
+    matrices = {k: np.asarray(row[k], dtype=float).reshape(6, 6).ravel().tolist()
+                for k in ("geometry_information", "independent_information", "total_information") if k in row}
+    return dict(measurement_information=matrices, capture_ids=tuple(capture), evidence_spooled=bool(row.get("evidence_spooled")),
+                covariance_6x6=cov, frontend_health={k: row[k] for k in names if k in row},
+                selected_observation_ids=tuple(row.get("selected_observation_ids", ())))
 
 
 def _matrix(rows, path: Path) -> np.ndarray:

@@ -235,3 +235,75 @@ def compare_surfaces(query: SurfaceModel, target: SurfaceModel, config: SurfaceC
     rmse = float(np.sqrt(np.mean(np.square(errors)))) if errors else float("inf")
     ok = matched >= c.min_patches and all(v >= c.min_coverage for v in coverage.values())
     return SurfaceComparison(ok, "consistent" if ok else "surface_mismatch", int(matched), len(query.patches), rmse, coverage)
+
+
+def within_face(points_W, surface, anchors):
+    """在锚点局部平面测试外环与孔，缺环时沿用已测包围盒。"""
+    if not surface.local_polygon:
+        return np.ones(len(points_W), dtype=bool)
+    anchor = np.asarray(anchors[surface.anchor_id])
+    local = (points_W - anchor[:3, 3]) @ anchor[:3, :3]
+    axes = np.arange(3) != np.argmax(np.abs(anchor[:3, :3].T @ surface.normal_W))
+    xy = local[:, axes]
+
+    def inside(ring):
+        vertices = np.asarray(ring)[:, axes]
+        mask = np.zeros(len(xy), dtype=bool)
+        for a, b in zip(vertices, np.roll(vertices, 1, axis=0)):
+            if a[1] == b[1]:
+                continue
+            crosses = (xy[:, 1] < a[1]) != (xy[:, 1] < b[1])
+            mask ^= crosses & (xy[:, 0] < a[0] + (xy[:, 1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+        return mask
+
+    mask = inside(surface.local_polygon)
+    for hole in surface.holes:
+        mask &= ~inside(hole)
+    return mask
+
+
+def historical_plane_covariance(surface, snapshot, range_sigma_m):
+    """在固定的已发布锚位姿下估计共享面协方差，并保留跨锚拟合分歧。
+
+    每个来源锚最多贡献一票；测距方差给出单捕获下限。缺少独立锚
+    或组内横向展布时返回未知，不能把散布特征值当作面参数协方差。
+    """
+    if surface.plane_cov is not None:
+        return np.asarray(surface.plane_cov, dtype=float).reshape(3, 3)
+    from .observability import moment_matrix, plane_tangent
+
+    normal = np.asarray(surface.normal_W)
+    tangent = plane_tangent(normal)
+    center = np.asarray(surface.center_W)
+    anchors = {}
+    seen = set()
+    capture_hosts = {}
+    for part in surface.contributions:
+        capture = part.evidence.capture_id
+        if capture_hosts.setdefault(capture, part.anchor_id) != part.anchor_id:
+            continue
+        if part.contribution_id in seen:
+            continue
+        seen.add(part.contribution_id)
+        transform = np.array(snapshot.anchors[part.anchor_id], dtype=float, copy=True)
+        transform[:3, 3] -= center
+        local = anchors.setdefault(part.anchor_id, np.zeros((4, 4)))
+        local += transform @ moment_matrix(part.moment10) @ transform.T
+    basis = np.zeros((4, 3))
+    basis[:3, :2] = tangent
+    basis[3, 2] = -1.
+    estimates, precisions = [], []
+    for moment in anchors.values():
+        avg = moment / moment[3, 3]
+        scatter = avg[:3, :3] - np.outer(avg[:3, 3], avg[:3, 3])
+        eig, vec = np.linalg.eigh(scatter)
+        if eig[1] <= np.finfo(float).eps or eig[1] <= 4. * eig[0]:
+            continue
+        n = vec[:, 0]
+        n = n if n @ normal >= 0. else -n
+        estimates.append(np.r_[tangent.T @ n, n @ avg[:3, 3]])
+        precisions.append(basis.T @ avg @ basis / (range_sigma_m**2 + max(0., eig[0])))
+    if len(estimates) < 2:
+        return None
+    measurement = np.linalg.solve(sum(precisions), np.eye(3))
+    return measurement + np.cov(np.asarray(estimates).T)
