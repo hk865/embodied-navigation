@@ -115,6 +115,13 @@ class RouteTracker:
                 "final capture bounds require 0 < remaining <= distance <= 0.40 m"
             )
 
+    def revoke(self, reason):
+        """撤销活动路线，随后所有发令（包括重复测量）都须停车。"""
+        if self.failure is None:
+            self.failure = reason
+            self.events.append(dict(event="route_revoked", reason=reason))
+        self.invalidate_measurement()
+
     def invalidate_measurement(self):
         """Drop the current dwell/stall window without changing phase or failure.
 

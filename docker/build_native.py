@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import tarfile
 import urllib.request
 
@@ -24,6 +25,8 @@ from embodied_navigation.localization_mapping.fast_livo2_source import (
     FAST_LIVO2_BUILD_PATCHES,
     stage_fast_livo2_source,
 )
+
+from embodied_navigation.planning.scan_source import stage_pct_source, stage_scan_source
 
 PACKAGES = [
     "livox_ros_driver2",
@@ -125,6 +128,8 @@ def main():
         source_roots=list(map(str, BASES)),
         packages=PACKAGES,
         source_pins=pins,
+        planner_patches=[str(path.relative_to(ROOT)) for name in ("pct", "scan")
+                         for path in sorted((ROOT / "third_party" / name / "patches").glob("*.patch"))],
         build_root=str(work),
         install_root=str(install),
         jobs=args.jobs,
@@ -189,8 +194,13 @@ def main():
         work / "sources/fast_livo2_stage",
         allow_inside_repo=True,
     )
+    stage = Path(tempfile.mkdtemp(prefix="native-planner-sources-"))
+    staged_pct = stage_pct_source(ROOT / "third_party/pct", stage / "pct")
+    staged_scan = stage_scan_source(ROOT / "third_party/scan", stage / "scan")
+    plan["planner_source_stage"] = str(stage)
+    patched = {"fast_livo2": staged_fast_livo2, "scan": staged_scan}
     base_paths = [
-        staged_fast_livo2 if path.name == "fast_livo2" else path
+        patched.get(path.name, path)
         for path in BASES
     ]
     run(
@@ -220,7 +230,7 @@ def main():
         env=env,
         cwd=ROOT,
     )
-    cmake(ROOT / "third_party/pct", work / "pct", install / "pct", args.jobs)
+    cmake(staged_pct, work / "pct", install / "pct", args.jobs)
     (install / "native-build-sources.json").write_text(json.dumps(plan, indent=2) + "\n")
     packages = subprocess.check_output(
         ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"], text=True

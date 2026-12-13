@@ -7,6 +7,7 @@ or failed single goal returns to zero-command idle; stop requests normal
 terminal parking and the run's finite motion budget remains terminal.
 """
 from collections import deque
+from dataclasses import asdict, replace
 import json
 import math
 from numbers import Real
@@ -26,6 +27,7 @@ from embodied_navigation.navigation.yaw_action import (
     yaw_request_parameters,
 )
 from embodied_navigation.perception.pose_velocity import update_pose_velocity
+from .planner_map_bridge import PlannerMapBridge, check_trajectory
 
 PROTOCOL_VERSION = 1
 
@@ -48,7 +50,7 @@ class NativeWaypointTracker:
 
     controller_name = "native_route"
 
-    def __init__(self, experiment, *, speed_mps=None, mailbox=None):
+    def __init__(self, experiment, *, speed_mps=None, mailbox=None, map_source=None):
         self.pose_source = experiment.get("slam_pose_source")
         if self.pose_source not in ("lio_estimate", "livo_post_vio", "backend_corrected", "simulation_truth") or experiment.get("ground_truth_navigation"):
             raise ValueError("Native waypoints require measured SLAM or explicit simulation_truth, never ground truth")
@@ -56,6 +58,9 @@ class NativeWaypointTracker:
         if not self.mailbox.is_absolute():
             raise ValueError("mailbox must be absolute")
         self.mailbox.mkdir(parents=True, exist_ok=True)
+        source = map_source if map_source is not None else experiment.get("map_slice_path")
+        self.map_bridge = PlannerMapBridge(self.mailbox, source=source)
+        self._body_support_offset = float(experiment.get("body_support_offset_m", .32))
         self.run_id = self.mailbox.parent.name
         self.request_path = self.mailbox / "request.json"
         self.observation_path = self.mailbox / "observation.json"
@@ -366,6 +371,7 @@ class NativeWaypointTracker:
                 self._action = dict(kind="yaw", seq=seq, parameters=parameters,
                                     target_yaw_rad=None, expires_wall_s=created + ttl,
                                     query_id=self._yaw_query_id, action_epoch=item_epoch)
+                self._bind_scope(self._action)
                 self._receipt("yaw_accepted", seq=seq, action="yaw", parameters=parameters,
                               completion=self._yaw_config, ttl_s=ttl, pose_source=self.pose_source,
                               action_epoch=item_epoch)
@@ -383,6 +389,7 @@ class NativeWaypointTracker:
             if preempt:
                 self._preempt_active(preempted_by_seq=seq, action_name=action)
             candidate = dict(seq=seq, goal_xyz_m=goal, action_epoch=item_epoch)
+            self._bind_scope(candidate)
             if reverse:
                 candidate["reverse"] = True
             self._pending.append(candidate)
@@ -583,6 +590,8 @@ class NativeWaypointTracker:
                 or reply["version"] != 1
                 or any(reply.get(key) != query[key] for key in ("run_id", "seq", "query_id", "target_yaw_rad"))):
             return dict(pending, reason="rotation_space_identity_mismatch")
+        if not self.map_bridge.cursor.matches(reply.get("snapshot_key")):
+            return dict(pending, reason="map_slice_revoked")
         status = reply.get("status")
         if status in ("pending", "failed", "blocked"):
             return reply
@@ -637,7 +646,85 @@ class NativeWaypointTracker:
             return self._finish("idle", "yaw_complete", evidence)
         return self._finish("tracking", "yaw_adjustment", evidence, command)
 
+    def _bind_scope(self, action):
+        key = self.map_bridge.cursor.key()
+        if isinstance(key, dict):
+            action.setdefault("map_scope", (key["map_id"], key["session_id"], key["epoch"]))
+
+    def _command_sweep(self, snapshot, evidence, command):
+        """每次实际发令前，按当前位置、朝向、速度与源时钟检查停车距离。"""
+        from embodied_navigation.planning.dynamic_clearance import braking_distance
+
+        p = np.asarray(evidence["aligned_position_xyz_m"])
+        yaw = evidence["aligned_yaw_rad"]
+        vx, vy, _ = command
+        command_velocity = (vx * math.cos(yaw) - vy * math.sin(yaw),
+                            vx * math.sin(yaw) + vy * math.cos(yaw))
+        measured = evidence.get("pose_window_velocity_xy_mps")
+        offset = getattr(self.tracker, "body_support_offset_m", None)
+        stamp = round(evidence["current_sim_s"] * 1e9)
+        if (snapshot.frame_id != evidence["frame_id"] or
+                snapshot.key.as_of_ns > round(evidence["odom_stamp_s"] * 1e9)):
+            return "planner_map_pose_mismatch"
+        support_offset = self._body_support_offset if offset is None else offset
+        forward = np.array((math.cos(yaw), math.sin(yaw), 0.))
+        checks = [(command_velocity, command[2])]
+        measured_omega = evidence.get("measured_yaw_rate_rps", 0.)
+        if measured is not None or measured_omega:
+            checks.append((measured if measured is not None else (0., 0.), measured_omega))
+        for velocity, omega in checks:
+            speed = math.hypot(*velocity)
+            duration = .05 + speed / 2.
+            distance = braking_distance(speed, .05, 2.)
+            displacement = np.asarray((*velocity, 0.)) * (distance / speed if speed else 0.)
+            # 旋转时按整周外包圆覆盖两圆柱；平移时保留实测航向下的狭门净空。
+            if omega:
+                view = replace(snapshot, profile=replace(snapshot.profile, radius_m=snapshot.profile.radius_m + .14))
+                arms = tuple((x, y) for x in (-.14, .14) for y in (-.14, .14))
+                centers = [(arms, p)]
+            else:
+                view = snapshot
+                centers = [(((arm, 0.),), p + arm * forward) for arm in (-.14, .14)]
+            for arms, center in centers:
+                reason = check_trajectory(view, (center, center + displacement), (0., duration), stamp,
+                                          support_offset, 0., pose_health=self.map_bridge.pose_health,
+                                          lever_xy=arms, extra_radius=view.profile.radius_m - snapshot.profile.radius_m)
+                if reason:
+                    return reason
+        return None
+
     def _finish(self, status, reason, evidence, command=None):
+        if command is not None and any(command):
+            if self._action is not None and self._action["kind"] == "yaw":
+                motion_key = self._action.get("space", {}).get("snapshot_key")
+            elif self.tracker is not None:
+                motion_key = getattr(self.tracker, "snapshot_key", None)
+            else:
+                motion_key = None
+            recovery = self._action is not None and self._action["kind"] == "maneuver"
+            if not recovery:
+                try:
+                    self.map_bridge.pull()
+                except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                    return self._finish("hold", "planner_map_source_unavailable", evidence)
+                action = self._action if self._action is not None else self.active_waypoint
+                if action is not None:
+                    self._bind_scope(action)
+                    scope = action.get("map_scope")
+                    if scope and (not motion_key or
+                            tuple(motion_key.get(k) for k in ("map_id", "session_id", "epoch")) != scope):
+                        return self._finish("hold", "planner_goal_map_scope_mismatch", evidence)
+                if not self.map_bridge.cursor.matches(motion_key):
+                    status, reason, command = "hold", "map_slice_revoked", None
+                elif motion_key is not None:
+                    try:
+                        snapshot = self.map_bridge.refresh()
+                        refused = self._command_sweep(snapshot, evidence, command)
+                    except (KeyError, OSError, TypeError, ValueError, AttributeError):
+                        refused = "planner_map_slice_unavailable"
+                    if refused or not self.map_bridge.cursor.matches(motion_key):
+                        status, reason, command = "hold", refused or "map_slice_revoked", None
+        evidence = dict(evidence, snapshot_key=self.map_bridge.cursor.key())
         self._command = list(command) if command is not None else [0., 0., 0.]
         result = dict(evidence, status=status, reason=reason, command=self._command,
             phase=self.phase, stage=self.stage, failure=self.failure,
@@ -699,12 +786,19 @@ class NativeWaypointTracker:
              *, frame_id=None, child_frame_id=None, pose_source=None,
              imu_source_stamp_s=None, imu_arrival_wall_s=None, imu_frame=None, imu_valid=None, **kwargs):
         """Use source time for native dwell; duplicate poses cannot advance it."""
+        source_error = False
+        try:
+            self.map_bridge.pull()
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            source_error = True
         self.poll_request(now_wall)
         evidence = dict(current_sim_s=None, odom_stamp_s=None, now_wall_s=None,
             frame_id=frame_id, child_frame_id=child_frame_id, distinct_measurement=False)
         def hold(reason):
             self.invalidate_measurement()
             return self._finish("hold", reason, evidence)
+        if source_error and not (self._action is not None and self._action["kind"] == "maneuver"):
+            return hold("planner_map_source_unavailable")
         try:
             sim = _number(current_sim_s, "current_sim_s", nonnegative=True)
             now = _number(now_wall, "now_wall", nonnegative=True)
@@ -772,7 +866,9 @@ class NativeWaypointTracker:
         velocity = update_pose_velocity(self._history, stamp, p,
                                         self.parameters["pose_speed_window_s"], distinct=distinct)
         speed = None if velocity is None else float(np.linalg.norm(velocity))
+        evidence["measured_yaw_rate_rps"] = omega
         evidence["pose_window_speed_mps"] = speed
+        evidence["pose_window_velocity_xy_mps"] = velocity[:2].tolist() if velocity is not None else None
         self._last_pose_evidence = dict(evidence)
         if self._action is not None:
             if self._action["kind"] == "maneuver":
@@ -801,6 +897,22 @@ class NativeWaypointTracker:
         if self.tracker is None:
             self._last_consumed = stamp
             return self._finish("idle", "awaiting_waypoint", evidence)
+        if isinstance(self.tracker, RouteTracker):
+            try:
+                snapshot = self.map_bridge.refresh()
+                if snapshot is not None:
+                    goal = self.active_waypoint["goal_xyz_m"]
+                    duration = np.linalg.norm(p - goal) / self.speed
+                    refused = check_trajectory(snapshot, (p, goal), (0., duration),
+                                               round(stamp * 1e9), self._body_support_offset, self.speed,
+                                               pose_health=self.map_bridge.pose_health)
+                    if refused or snapshot.frame_id != evidence["frame_id"]:
+                        self.tracker.revoke(refused or "planner_map_frame_mismatch")
+                    self.tracker.snapshot_key = asdict(snapshot.key)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                self.tracker.revoke("planner_map_slice_unavailable")
+            if self.tracker.failure:
+                return self._fail_waypoint(self.tracker.failure, evidence)
         if not distinct:
             return self._finish("tracking", "fresh_duplicate_odometry", evidence, self._command)
         command = self.tracker.tick(stamp, p.tolist(), yaw, .04 if speed is None else speed, omega, ready=True)

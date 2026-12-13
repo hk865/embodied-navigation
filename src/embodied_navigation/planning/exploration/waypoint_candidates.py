@@ -5,15 +5,20 @@ of safety, support, coverage, or visual localization quality.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import time
 
 import numpy as np
 
 from embodied_navigation.planning.pct.measured_tomogram import MeasuredPctPlanner
+from embodied_navigation.planning.map_view import PlannerMapView, snapshot_from_dict
+from embodied_navigation.planning.reachability import PlanningTarget, routes_to_targets
+from embodied_navigation.planning.scan_handoff import MapSliceCursor
 from .route_information import MeasuredSnapshot, RouteInformationScorer, sample_route
 
 
@@ -34,15 +39,20 @@ def run_binding(run_dir):
         canonical_run_path_sha256=hashlib.sha256(canonical.encode()).hexdigest())
 
 
-def frontier_candidates(snapshot, z=None):
+def frontier_candidates(snapshot, z=None, *, body_support_offset_m=None):
     """Cluster supplied frontier cells; never use chart height as waypoint Z."""
     frontier = snapshot.get('frontier') or {}
     resolution = float(snapshot['resolution_m'])
     if not np.isfinite(resolution) or resolution <= 0:
         raise ValueError('invalid frontier resolution')
+    origin = np.asarray(snapshot.get("grid_origin_xy", (0., 0.)))
     cells = frontier.get('cell_indices')
     if cells is None:
-        cells = np.floor(np.asarray(frontier.get('cells', []), dtype=float).reshape(-1, 2) / resolution).astype(int).tolist()
+        cells = np.floor((np.asarray(frontier.get('cells', []), dtype=float).reshape(-1, 2) - origin) / resolution).astype(int).tolist()
+    quotes = {}
+    if snapshot.get("snapshot_key") is not None and body_support_offset_m is not None:
+        quotes = {q["target_id"]: q["approach_pose"] for q in frontier.get("assessments", ())
+                  if q.get("status") == "reachable" and q.get("approach_pose") is not None}
     remaining = {tuple(map(int, xy)) for xy in cells}
     suggestions = []
     while remaining:
@@ -56,13 +66,18 @@ def frontier_candidates(snapshot, z=None):
                 if other in remaining:
                     remaining.remove(other); stack.append(other); cluster.append(other)
         centre = np.mean(cluster, axis=0)
-        representative = min(cluster, key=lambda p: (float(np.sum((np.asarray(p)-centre)**2)), p))
-        xy = [(v+.5)*resolution for v in representative]
+        observed = [p for p in cluster if f"frontier_{p[0]}_{p[1]}" in quotes]
+        representative = min(observed or cluster, key=lambda p: (float(np.sum((np.asarray(p)-centre)**2)), p))
+        xy = [origin[d] + (v+.5)*resolution for d, v in enumerate(representative)]
         item = dict(id='frontier_%04d' % len(suggestions), xy_m=xy,
                     cluster_cell_count=len(cluster), role='auxiliary',
                     reason='representative of supplied measured free/unknown boundary cluster')
         if z is not None:
             item['goal_xyz_m'] = _xyz(xy + [z], 'frontier goal')
+        elif observed:
+            stance = quotes[f"frontier_{representative[0]}_{representative[1]}"]
+            item["goal_xyz_m"] = _xyz([stance[0], stance[1], stance[2]+body_support_offset_m], "frontier stance")
+            item["height_source"] = "verified_support"
         suggestions.append(item)
     return dict(suggestions=suggestions, explicit_waypoint_z_m=z,
         candidate_source='supplied_operator_frontier',
@@ -109,25 +124,50 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
     source_root = capture.parent if capture.name == 'capture' else capture
     if not offline and (snapshot_path is not None or observation_path is not None):
         raise ValueError('snapshot/observation overrides require explicit offline replay')
-    map_path = Path(snapshot_path) if snapshot_path else mailbox / 'planner_measured_map.npz'
+    live_slice_path = mailbox / 'planner_map_slice.json'
+    map_path = Path(snapshot_path) if snapshot_path else live_slice_path
+    if snapshot_path is None and not map_path.exists():
+        map_path = mailbox / 'planner_measured_map.npz'
     if not map_path.resolve().is_relative_to(source_root):
         raise ValueError('measured_snapshot_outside_current_run')
-    raw = map_path.read_bytes()  # One immutable snapshot, including its provenance.
+    with map_path.open("rb") as stream:
+        raw = stream.read()
+        map_mtime = os.fstat(stream.fileno()).st_mtime
     observation_path = Path(observation_path) if observation_path else mailbox / 'observation.json'
     if not observation_path.resolve().is_relative_to(source_root):
         raise ValueError('observation_outside_current_run')
+    candidate_list = list(candidates)
+    requested_frontier = frontier_z is not None or not candidate_list
+    if (not offline and map_path.suffix == ".json" and requested_frontier
+            and frontier_path is None and frontier_snapshot is None):
+        frontier_path = mailbox / "planner_operator_map.json"
     if frontier_path is not None:
         frontier_path = Path(frontier_path).resolve()
         if not frontier_path.is_relative_to(source_root):
             raise ValueError('frontier_outside_current_run')
-        frontier_snapshot = json.loads(frontier_path.read_text())
+        frontier_bytes = frontier_path.read_bytes()
+        frontier_snapshot = json.loads(frontier_bytes)
     observation = json.loads(observation_path.read_text())
-    with np.load(io.BytesIO(raw), allow_pickle=False) as saved:
-        provenance = json.loads(str(saved['provenance_json'].item()))
-        points = np.asarray(saved['points_xyz_m'], dtype=float).copy()
-        history = np.asarray(saved['trajectory_body_xyz_m'],dtype=float).reshape(-1,3).copy()
-        lio_poses = np.asarray(saved['lio_pose_xyz_xyzw'],dtype=float).copy() if 'lio_pose_xyz_xyzw' in saved else None
     pose = observation.get('pose') or {}
+    view = None
+    if map_path.suffix == '.json':
+        view = PlannerMapView().update(snapshot_from_dict(json.loads(raw)))
+        bound_key = observation.get('snapshot_key')
+        if (not offline or bound_key is not None) and bound_key != asdict(view.key):
+            raise ValueError('snapshot_observation_key_mismatch')
+        provenance = dict(run_id=capture.name, map_frame=view.frame_id, child_frame=pose.get('sensor_frame'),
+                          snapshot_key=asdict(view.key), geometry_source='verified_map_snapshot')
+        occupied = np.array([cell for cell, label in view.voxels.labels.items()
+                             if label == 'occupied'], dtype=float).reshape(-1, 3)
+        points = np.asarray(view.grid_origin_W) + (occupied + .5) * view.resolution_m
+        history = np.empty((0, 3))
+        lio_poses = None
+    else:
+        with np.load(io.BytesIO(raw), allow_pickle=False) as saved:
+            provenance = json.loads(str(saved['provenance_json'].item()))
+            points = np.asarray(saved['points_xyz_m'], dtype=float).copy()
+            history = np.asarray(saved['trajectory_body_xyz_m'], dtype=float).reshape(-1, 3).copy()
+            lio_poses = np.asarray(saved['lio_pose_xyz_xyzw'], dtype=float).copy() if 'lio_pose_xyz_xyzw' in saved else None
     if provenance.get('run_id') != observation.get('run_id') or provenance.get('run_id') != capture.name:
         raise ValueError('snapshot_observation_run_mismatch')
     if provenance.get('map_frame') != pose.get('map_frame') or provenance.get('child_frame') != pose.get('sensor_frame'):
@@ -136,8 +176,8 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
         raise ValueError('candidate_start_requires_post_vio')
     current = _xyz(pose.get('position_xyz_m'), 'current pose')
     source = dict(provenance, **binding, map_sha256=hashlib.sha256(raw).hexdigest(),
-                  source_path=str(map_path), measured_free_space_available=False)
-    snapshot = MeasuredSnapshot(points, generation=binding['canonical_run_path_sha256'],
+                  source_path=str(map_path), measured_free_space_available=(view is not None and 'free' in view.voxels.labels.values()))
+    snapshot = MeasuredSnapshot(points, generation=(source['map_sha256'] if view else binding['canonical_run_path_sha256']),
                                 map_frame=provenance['map_frame'], source_metadata=source)
     start, active_seq = current, None
     if lio_poses is not None and lio_poses.ndim == 2 and lio_poses.shape[1] == 7 and len(lio_poses):
@@ -169,6 +209,8 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
     extra_baseline_routes = []
     if prepare_next:
         artifact = json.loads((mailbox / 'planner_global_route.json').read_text())
+        if view is not None and artifact.get('snapshot_key') != asdict(view.key):
+            raise ValueError('stale_active_global_route')
         start, remaining, active_seq = remaining_active_route(observation, artifact, binding, current)
         options = dict(scorer_options or {})
         spacing = float(options.get('route_spacing_m',1.0))
@@ -184,10 +226,7 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
     options['baseline_yaws_rad'] = baseline_yaws
     options['extra_baseline_routes'] = extra_baseline_routes
     scorer = scorer_factory(snapshot, **options)
-    planner = planner_factory(points, trajectory_body_xyz=history,
-        generation=binding['canonical_run_path_sha256'], source_metadata=source,
-        **dict(planner_options or {}))
-    candidate_list = list(candidates)
+    body_offset = (planner_options or {}).get("body_support_offset_m", .32)
     frontier_report = None
     if frontier_snapshot is not None:
         if frontier_snapshot.get('ground_truth_used') is True:
@@ -195,11 +234,16 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
         frontier_frame = (frontier_snapshot.get('frames') or {}).get('map',frontier_snapshot.get('map_frame'))
         if frontier_frame is not None and frontier_frame != provenance['map_frame']:
             raise ValueError('frontier_map_frame_mismatch')
-        frontier_report = frontier_candidates(frontier_snapshot,frontier_z)
+        if view is not None and frontier_snapshot.get('snapshot_key') != asdict(view.key):
+            raise ValueError('frontier_snapshot_key_mismatch')
+        frontier_report = frontier_candidates(frontier_snapshot, frontier_z,
+                                              body_support_offset_m=body_offset if view is not None else None)
         frontier_report['generation_binding'] = ('same canonical run source path; legacy snapshot has no unique generation ID' if frontier_path else 'caller_supplied; no unique generation identity in legacy frontier snapshot')
+        if view is not None:
+            frontier_report['generation_binding'] = asdict(view.key)
         if frontier_path:
             frontier_report['source_path'] = str(frontier_path)
-            frontier_report['source_sha256'] = hashlib.sha256(frontier_path.read_bytes()).hexdigest()
+            frontier_report['source_sha256'] = hashlib.sha256(frontier_bytes).hexdigest()
         candidate_list.extend({k:v for k,v in row.items() if k in ('id','goal_xyz_m','role','reason')}
                               for row in frontier_report['suggestions'] if 'goal_xyz_m' in row)
     rows, ids = [], set()
@@ -211,26 +255,69 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
         if candidate.get('role') not in ('long_goal','auxiliary'):
             raise ValueError('candidate role must be long_goal or auxiliary')
         goal = _xyz(candidate.get('goal_xyz_m'),'candidate goal')
-        row = dict(id=identifier, goal_xyz_m=goal, role=candidate['role'],
-                   reason=candidate.get('reason',''), score=None)
-        try:
-            result = planner.plan(start,goal)
-            row.update(route_found=bool(result['found']), route_reason=result.get('reason'),
-                       body_path_xyz_m=result.get('body_path_xyz',[]),
-                       route_provenance=result.get('provenance',{}))
-            if result['found']:
-                row['score'] = scorer.score_route(result['body_path_xyz'])
-        except Exception as error:
-            row.update(route_found=False, route_reason='candidate_evaluation_error:'+str(error), body_path_xyz_m=[])
-        rows.append(row)
+        rows.append(dict(id=identifier, goal_xyz_m=goal, role=candidate['role'],
+                         reason=candidate.get('reason',''), score=None))
+    if view is not None:
+        offset = np.array((0., 0., body_offset))
+        targets = [PlanningTarget(row['id'], candidates_xyz=(tuple(row['goal_xyz_m'] - offset),))
+                   for row in rows]
+        departure = pose.get("stamp_ns", view.key.as_of_ns if offline else None)
+        if type(departure) is not int:
+            raise ValueError("candidate_pose_stamp_missing")
+        if prepare_next and departure >= view.key.as_of_ns:
+            speed = min(view.profile.speed_m_s, float((observation.get("speed") or {}).get(
+                "command_ceiling_mps", view.profile.speed_m_s)))
+            if not np.isfinite(speed) or speed <= 0:
+                raise ValueError("invalid_active_route_speed")
+            preparation["remaining_route_eta_s"] = remaining_sampling["route_length_m"] / speed
+            preparation["remaining_route_speed_m_s"] = speed
+            departure += round(preparation["remaining_route_eta_s"] * 1e9)
+        preparation["departure_ns"] = departure
+        routes = routes_to_targets(view, start - offset, targets, view.profile, departure)
+        for row, route in zip(rows, routes):
+            path = [(offset + point).tolist() for point in route.waypoints_xyz]
+            row.update(route_found=route.status == 'reachable', route_status=route.status,
+                       route_reason=route.reason, geodesic_m=route.geodesic_m, min_clearance_m=route.min_clearance_m,
+                       body_path_xyz_m=path, route_provenance=dict(snapshot_key=asdict(view.key), route_id=route.route_id))
+            if row['route_found']:
+                row['score'] = scorer.score_route(path)
+    else:
+        planner = planner_factory(points, trajectory_body_xyz=history,
+                                  generation=binding['canonical_run_path_sha256'], source_metadata=source,
+                                  **dict(planner_options or {}))
+        for row in rows:
+            try:
+                result = planner.plan(start, row['goal_xyz_m'])
+                row.update(route_found=bool(result['found']), route_reason=result.get('reason'),
+                           body_path_xyz_m=result.get('body_path_xyz', []),
+                           route_provenance=result.get('provenance', {}))
+                if result['found']:
+                    row['score'] = scorer.score_route(result['body_path_xyz'])
+            except Exception as error:
+                row.update(route_found=False, route_reason='candidate_evaluation_error:'+str(error), body_path_xyz_m=[])
+
     # A plan can finish after the active sequence changes. Report this race;
     # advice never installs a cached route or blocks the native action interface.
-    latest_observation = json.loads(observation_path.read_text())
+    try:
+        latest_observation = json.loads(observation_path.read_text())
+        observation_mtime = observation_path.stat().st_mtime
+    except (OSError, ValueError):
+        if offline or view is None:
+            raise
+        latest_observation, observation_mtime = {}, None
     latest_seq = (latest_observation.get('waypoints') or {}).get('active_seq')
     preparation['active_seq_at_completion'] = latest_seq
     preparation['binding_unchanged_at_completion'] = (
         latest_observation.get('run_id') == observation.get('run_id') and
         (not prepare_next or latest_seq == active_seq))
+    if view is not None and not offline:
+        live_key = MapSliceCursor(mailbox).key()
+        if live_key != asdict(view.key) or latest_observation.get("snapshot_key") != live_key:
+            preparation["binding_unchanged_at_completion"] = False
+        if not preparation["binding_unchanged_at_completion"]:
+            for row in rows:
+                row.update(route_found=False, route_status='stale', route_reason='snapshot_changed',
+                           geodesic_m=None, min_clearance_m=None, score=None, body_path_xyz_m=[])
     ranked = sorted((row for row in rows if row['score'] is not None),
                     key=lambda row: (-row['score']['utility_voxels_per_m'],row['id']))
     return dict(schema='dynanav_waypoint_candidates/v1', advisory_only=True,
@@ -244,8 +331,8 @@ def prepare_candidates(run_dir, candidates, *, prepare_next=False, scorer_option
         candidate_limit=None, candidate_count=len(rows), frontier=frontier_report,
         visual_localization=dict(status='unavailable',score=None,
             reason='No reliable feature-track or localization-quality evidence supplied.'),
-        diagnostics=dict(map_file_wall_age_s=max(0,time.time()-map_path.stat().st_mtime),
-            observation_file_wall_age_s=max(0,time.time()-observation_path.stat().st_mtime),
+        diagnostics=dict(map_file_wall_age_s=max(0,time.time()-map_mtime),
+            observation_file_wall_age_s=max(0,time.time()-observation_mtime) if observation_mtime else None,
             observation_pose_fresh=pose.get('fresh'), pose_sim_age_s=pose.get('sim_age_s'),
             source_interval_ns=provenance.get('source_interval_ns'), partial_collection=True,
             collection_limitation='Retained current-worker measured cloud; not full-run coverage.',

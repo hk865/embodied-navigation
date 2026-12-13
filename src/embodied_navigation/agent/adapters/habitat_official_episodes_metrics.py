@@ -7,7 +7,7 @@ import math
 import threading
 from typing import Any, Mapping, Sequence
 
-from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import EXECUTOR_MODE
+from embodied_navigation.agent.tools.habitat_scorer import arm_executor, executor_identity, record_executor
 from embodied_navigation.agent.runtime.llm_transport import is_same_model_family
 from embodied_navigation.agent.runtime.types import AssistantTurn, TurnUsage
 from embodied_navigation.agent.tools.observation_views import detect_ingest_parity_violation
@@ -426,6 +426,7 @@ def summarize_official_benchmark_records(
     parity_profile: str | None = None,
 ) -> dict[str, Any]:
     """汇总官方基准评测记录，与离线 ``habitat_scorer`` 共用逐子任务分类与聚合逻辑实现 1:1 对账。"""
+    executor_kind = arm_executor(records)
     bench = normalize_benchmark_name(benchmark)
     profile = BENCHMARK_PROFILES[parity_profile or DEFAULT_PARITY_PROFILES[bench]]
     parity_rows = _extract_parity_rows(records, default_benchmark=bench)
@@ -583,13 +584,13 @@ def summarize_official_benchmark_records(
 
     return {
         "benchmark": bench,
-        "executor_mode": EXECUTOR_MODE,
+        **executor_identity(executor_kind),
         "parity_profile": profile.name,
         "official_profile_name": profile.name,
         "official_success_distance_m": profile.success_distance_m,
         "profile_definition": {**asdict(profile), "comparator": profile.comparator},
         "academic_protocol": build_academic_protocol(
-            parity_rows, run_configs=run_configs, episode_runs=records, executor_mode=EXECUTOR_MODE,
+            parity_rows, run_configs=run_configs, episode_runs=records, executor_mode=executor_kind,
         ),
         "runtime_metrics": runtime_metrics_agg,
         "vlm_region_summary_metrics": reg_summary_agg,
@@ -642,6 +643,7 @@ def enrich_episode_record(
     effective_episode_id: str | None = None,
     occurrence_index: int = 1,
 ) -> dict[str, Any]:
+    executor_kind = record_executor({**rep, "run_config": run_config})
     out_ep_id = effective_episode_id or ep.episode_id
     dup_meta: dict[str, Any] = (
         {"source_episode_id": ep.episode_id, "occurrence_index": int(occurrence_index)}
@@ -692,7 +694,7 @@ def enrich_episode_record(
     }
     episode_protocol = build_academic_protocol(
         episode_parity_records,
-        run_configs=[run_config], episode_runs=[episode_run], executor_mode=EXECUTOR_MODE,
+        run_configs=[run_config], episode_runs=[episode_run], executor_mode=executor_kind,
     )
 
     # 严格先行使用原始未清洗字段做整集一致性校验（共用 detect_ingest_parity_violation，与续跑/离线口径 1:1）
@@ -746,7 +748,7 @@ def enrich_episode_record(
         ]
         return {
             "status": "crashed",
-            "executor_mode": EXECUTOR_MODE,
+            **executor_identity(executor_kind),
             "benchmark": ep.benchmark,
             "official_profile_name": profile_key,
             "official_success_distance_m": BENCHMARK_PROFILES[profile_key].success_distance_m,
@@ -757,7 +759,7 @@ def enrich_episode_record(
                     "scene_id": ep.scene_id, "scene_code": ep.scene_code,
                     "episode_id": out_ep_id, "subtasks": fallback_subs, "run_config": run_config,
                 }],
-                executor_mode=EXECUTOR_MODE,
+                executor_mode=executor_kind,
             ),
             "episode_id": out_ep_id,
             **dup_meta,
@@ -786,7 +788,7 @@ def enrich_episode_record(
     dual_summary["metric_metadata"] = dual_metadata
     out_rec = {
         "status": "ok",
-        "executor_mode": EXECUTOR_MODE,
+        **executor_identity(executor_kind),
         "benchmark": ep.benchmark,
         "official_profile_name": profile_key,
         "official_success_distance_m": BENCHMARK_PROFILES[profile_key].success_distance_m,

@@ -199,11 +199,41 @@ class LevelGrid:
     direction: a cell that was observed occupied is never downgraded to free.
     """
 
-    def __init__(self, resolution_m=DEFAULT_RESOLUTION_M):
+    def __init__(self, resolution_m=DEFAULT_RESOLUTION_M, *, origin_xy=(0., 0.)):
+        self.origin_xy = tuple(map(float, origin_xy))
         self.resolution_m = finite_float(resolution_m, "resolution_m")
         if not 0.02 <= self.resolution_m <= 0.5:
             raise ValueError("resolution_m must be within [0.02, 0.5]")
         self._cells = {}
+
+    @classmethod
+    def from_planner_slice(cls, view, floor_z, *, floor_only):
+        """从同一三态块及实测支撑重建本层，撤销的占据不残留。"""
+        grid = cls(view.resolution_m, origin_xy=view.grid_origin_W[:2])
+        heights = {}
+        for xy, column in view.columns.items():
+            floors = (n for n in column if n.role in {"floor", "stair_tread"})
+            floor = min(floors, key=lambda n: abs(n.xyz[2] - floor_z), default=None)
+            if floor is None or abs(floor.xyz[2] - floor_z) > view.profile.max_step_up_m:
+                continue
+            heights[xy] = floor.xyz[2]
+            if floor.signed_distance_m < 0:
+                grid._cells[xy] = OCCUPIED
+            elif floor.observed_support:
+                grid._cells[xy] = FREE
+        for (ix, iy, iz), label in view.voxels.labels.items():
+            xy = (ix, iy)
+            if xy in heights:
+                continue
+            # 未观察到支撑的柱仍可有近地障碍；只取与当前机体高度带相交的格。
+            bottom = view.grid_origin_W[2] + iz * view.resolution_m
+            if bottom + view.resolution_m <= floor_z or bottom >= floor_z + view.profile.height_m:
+                continue
+            if label == "occupied" and view.voxels.body_obstacle((ix, iy, iz), floor_z, view.profile):
+                grid._cells[xy] = OCCUPIED
+            elif label == "free" and not floor_only:
+                grid._cells.setdefault(xy, FREE)
+        return grid, heights
 
     def __len__(self):
         return len(self._cells)
@@ -211,15 +241,15 @@ class LevelGrid:
     def index_of(self, x, y):
         """Return the integer cell index of a map-frame XY position."""
         return (
-            int(math.floor(finite_float(x, "x") / self.resolution_m)),
-            int(math.floor(finite_float(y, "y") / self.resolution_m)),
+            int(math.floor((finite_float(x, "x") - self.origin_xy[0]) / self.resolution_m)),
+            int(math.floor((finite_float(y, "y") - self.origin_xy[1]) / self.resolution_m)),
         )
 
     def center_of(self, ix, iy):
         """Return the world XY center of a cell index."""
         return (
-            (int(ix) + 0.5) * self.resolution_m,
-            (int(iy) + 0.5) * self.resolution_m,
+            self.origin_xy[0] + (int(ix) + 0.5) * self.resolution_m,
+            self.origin_xy[1] + (int(iy) + 0.5) * self.resolution_m,
         )
 
     def code_at(self, ix, iy):
@@ -250,7 +280,7 @@ class LevelGrid:
         array = array[finite]
         if array.size == 0:
             return 0
-        indices = np.floor(array / self.resolution_m).astype(np.int64)
+        indices = np.floor((array - self.origin_xy) / self.resolution_m).astype(np.int64)
         unique = np.unique(indices, axis=0)
         cells = self._cells
         for ix, iy in unique:
@@ -304,7 +334,7 @@ class LevelGrid:
                 fraction = traveled / distance
                 x = ox + dx * fraction
                 y = oy + dy * fraction
-                key = (int(math.floor(x / resolution)), int(math.floor(y / resolution)))
+                key = self.index_of(x, y)
                 if key == target_key:
                     continue
                 cells.setdefault(key, FREE)
@@ -326,8 +356,8 @@ class LevelGrid:
         resolution = self.resolution_m
         frontier.sort(
             key=lambda cell: (
-                ((cell[0] + 0.5) * resolution - px) ** 2
-                + ((cell[1] + 0.5) * resolution - py) ** 2,
+                (self.origin_xy[0] + (cell[0] + 0.5) * resolution - px) ** 2
+                + (self.origin_xy[1] + (cell[1] + 0.5) * resolution - py) ** 2,
                 cell,
             )
         )
@@ -354,7 +384,7 @@ class LevelGrid:
 
     def copy(self):
         """Return an independent copy of this grid."""
-        clone = LevelGrid(self.resolution_m)
+        clone = LevelGrid(self.resolution_m, origin_xy=self.origin_xy)
         clone._cells = dict(self._cells)
         return clone
 
@@ -362,7 +392,7 @@ class LevelGrid:
         """Merge another grid of the same resolution; occupied wins."""
         if not isinstance(other, LevelGrid):
             raise TypeError("merge expects a LevelGrid")
-        if abs(other.resolution_m - self.resolution_m) > 1e-12:
+        if abs(other.resolution_m - self.resolution_m) > 1e-12 or self.origin_xy != other.origin_xy:
             raise ValueError("cannot merge grids with different resolutions")
         cells = self._cells
         for key, code in other._cells.items():

@@ -1,5 +1,9 @@
 """Per-request SCAN reference handoff, scoped to the owned child and sent odometry."""
 from collections import OrderedDict
+import hashlib
+import json
+from pathlib import Path
+from threading import RLock
 
 import numpy as np
 
@@ -23,6 +27,83 @@ def reference_waypoints(route, consumed_position):
     return result
 
 
+def map_token(key):
+    """散列全部七个冻结字段，供原生进程回执关联实际读取的块。"""
+    return hashlib.sha256(json.dumps(key, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+class MapSliceCursor:
+    """在最终发令点核对原子发布的切片，文件消失或损坏时撤销已经绑定的命令。"""
+
+    def __init__(self, mailbox):
+        self.path = Path(mailbox) / 'planner_map_slice.json'
+        self._identity = None
+        self._key = None
+        self._bound = False
+        self._retired = set()
+        self._lock = RLock()
+        self._payload = None
+
+    def accepts(self, key):
+        """拒绝同会话乱序及已退出的会话，允许新会话从首个日志前缀开始。"""
+        for field in ('map_id', 'session_id', 'config_digest'):
+            if not isinstance(key[field], str):
+                raise ValueError('invalid_snapshot_key')
+        for field in ('epoch', 'as_of_ns', 'pose_revision', 'end_offset'):
+            if type(key[field]) is not int:
+                raise ValueError('invalid_snapshot_key')
+        scope = (key["map_id"], key["session_id"])
+        old = self._key
+        if scope in self._retired:
+            return False
+        if not old or scope != (old["map_id"], old["session_id"]):
+            return True
+        return key["epoch"] > old["epoch"] or (key["epoch"] == old["epoch"] and
+            all(key[k] >= old[k] for k in ("pose_revision", "end_offset", "as_of_ns")))
+
+    def retired_for(self, key):
+        retired = self._retired.copy()
+        if self._key:
+            previous = self._key['map_id'], self._key['session_id']
+            if previous != (key['map_id'], key['session_id']):
+                retired.add(previous)
+        return sorted(retired)
+
+    def read(self):
+        """一次读取固定文件内容；键和几何取自同一原子替换。"""
+        with self._lock:
+            try:
+                stat = self.path.stat()
+                identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                if self._identity != identity:
+                    self._bound = True
+                    payload = json.loads(self.path.read_bytes())
+                    if payload.get("run_id", self.path.parent.parent.name) != self.path.parent.parent.name:
+                        return False, None
+                    key = payload['key']
+                    if not self.accepts(key):
+                        return False, None
+                    retired = set(self.retired_for(key))
+                    retired.update(tuple(scope) for scope in payload.get("retired_sessions", ()))
+                    if (key['map_id'], key['session_id']) in retired:
+                        return False, None
+                    self._retired = retired
+                    self._identity, self._key, self._payload = identity, key, payload
+                return self._key, self._payload
+            except FileNotFoundError:
+                return (False if self._bound else None), None
+            except (OSError, KeyError, ValueError, TypeError, AttributeError):
+                return False, None
+
+    def key(self):
+        return self.read()[0]
+
+    def matches(self, key):
+        current = self.key()
+        return current is not False and current == key
+
+
 class ReferenceHandoff:
     """A failed handoff cannot revive; only a new request creates a new instance.
 
@@ -32,6 +113,8 @@ class ReferenceHandoff:
     """
     def __init__(self, request, pid, nonce, now, timeout_s):
         self.request = request
+        self.snapshot_key = request.get("snapshot_key")
+        self.pose_revision = self.snapshot_key["pose_revision"] if self.snapshot_key else 0
         self.pid = pid
         self.nonce = nonce
         self.timeout_s = timeout_s
@@ -53,8 +136,10 @@ class ReferenceHandoff:
     def consume_ack(self, info):
         expected = dict(schema=ODOMETRY_ACK_SCHEMA, run_id=self.request['run_id'],
                         planner_epoch=self.request['seq'], planner_pid=self.pid,
-                        localization_generation=0, startup_nonce=self.nonce,
+                        localization_generation=self.pose_revision, startup_nonce=self.nonce,
                         source_frame_id=self.request['frame_id'], have_odom=True)
+        if self.snapshot_key is not None:
+            expected["consumed_map_token"] = map_token(self.snapshot_key)
         if self.failure or not isinstance(info, dict):
             return False
         if any(type(info.get(k)) is not type(v) or info[k] != v for k, v in expected.items()):
@@ -74,7 +159,9 @@ class ReferenceHandoff:
         self.deadline = now + self.timeout_s
 
     def matches_reference(self, info):
-        return (not self.failure and self.reference_stamp is not None and isinstance(info, dict)
+        return (not self.failure and (self.snapshot_key is None or isinstance(info, dict) and
+                info.get("consumed_map_token") == map_token(self.snapshot_key) and
+                info.get("localization_generation") == self.pose_revision) and self.reference_stamp is not None and isinstance(info, dict)
                 and info.get('run_id') == self.request['run_id']
                 and type(info.get('reference_epoch')) is int
                 and info['reference_epoch'] == self.request['seq']

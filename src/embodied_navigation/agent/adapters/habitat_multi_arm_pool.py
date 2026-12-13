@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 from embodied_navigation.agent.adapters.habitat_official_episodes import (
     OfficialEpisodeSpec,
+    arm_calibration,
     arm_directory_lock,
     prepare_official_arm_locked,
     validate_official_arm_args,
@@ -90,6 +91,8 @@ class OfficialBenchmarkArmSpec:
 
     share_vision_cache: bool = True
     benchmark_spec: BenchmarkSpec[OfficialEpisodeSpec, Sequence[HabitatSubtaskSpec]] | None = None
+    executor_kind: str = "privileged_navmesh_follower"
+    sensor_calibration: Any = None
 
 
 def run_multi_arm_official_benchmark(
@@ -182,6 +185,8 @@ def run_multi_arm_official_benchmark(
             )
             arm_ctx = prepare_official_arm_locked(
                 arm_id=aid,
+                executor_kind=spec.executor_kind,
+                sensor_calibration=spec.sensor_calibration,
                 episodes=episodes,
                 scene_dataset_config=spec.scene_dataset_config,
                 out_root=out_root,
@@ -238,11 +243,7 @@ def run_multi_arm_official_benchmark(
             spec_by_id[aid] = spec
 
         # 按完全兼容的底层仿真器参数键聚类所有跨臂待跑任务，实现单场景显存最大化复用
-        SceneHostKey = tuple[str, str, str, float, int, str, int, int, int]
-        scene_groups: dict[
-            SceneHostKey,
-            list[OfficialEpisodeJob],
-        ] = {}
+        scene_groups: dict[tuple, list[OfficialEpisodeJob]] = {}
         t_pool_start = time.perf_counter()
         for aid in arm_order:
             arm_ctx = prepared_by_id[aid]
@@ -252,13 +253,15 @@ def run_multi_arm_official_benchmark(
             # 当使用自定义 runner 工厂建场时，将 seed 一并纳入分组键，防止首臂参数覆盖次臂自定义建场逻辑
             seed_group_tag = int(spec.seed) if runner_override_tag != 0 else 0
             for resolved_scene, items in arm_ctx.grouped_pending.items():
-                skey: SceneHostKey = (
+                skey = (
                     str(arm_ctx.scene_dataset_config),
                     resolved_scene,
                     arm_ctx.resolved_surround_mode,
                     round(float(arm_ctx.turn_angle_deg), 6),
                     int(arm_ctx.gpu_device_id),
                     arm_ctx.ing_views,
+                    spec.executor_kind,
+                    arm_calibration(spec.sensor_calibration),
                     sim_override_tag,
                     runner_override_tag,
                     seed_group_tag,

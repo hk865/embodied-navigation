@@ -179,6 +179,18 @@ class OccupancyAccumulator(OccupancySnapshotView):
         self._last_snapshot_sim_now_s = None
         self._last_snapshot_wall_now_s = None
 
+    @classmethod
+    def planner_snapshot(cls, view, *, start_xyz, departure_ns, pose_source, cloud_source,
+                         body_support_offset_m, frontier_limit=32):
+        """在给定的测量时钟与当前层上导出规划图，保留去畸变云的自由空间政策。"""
+        pose_source = check_source(pose_source, FORBIDDEN_POSE_SOURCES, "pose_source")
+        cloud_source = check_source(cloud_source, FORBIDDEN_CLOUD_SOURCES, "cloud_source")
+        start = (start_xyz[0], start_xyz[1], start_xyz[2] - body_support_offset_m)
+        floor_only = cloud_source == "lio_deskewed_map"
+        grid, heights = LevelGrid.from_planner_slice(view, start[2], floor_only=floor_only)
+        return cls.planner_level_receipt(view, grid, heights, start, departure_ns, pose_source,
+                                         cloud_source, floor_only, frontier_limit)
+
     # -- read-only state -------------------------------------------------
 
     @property

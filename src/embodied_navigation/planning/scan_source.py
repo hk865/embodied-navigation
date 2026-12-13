@@ -1,4 +1,4 @@
-"""Stage vendored SCAN and its patches in a new external build directory."""
+"""在独立构建目录暂存原生规划器源码并按顺序应用补丁。"""
 
 from __future__ import annotations
 
@@ -20,24 +20,23 @@ def _file_hashes(root):
 
 
 def stage_scan_source(vendor_root, build_root):
-    """Return the copied, patched SCAN tree; never reuse an existing build root.
+    """暂存 SCAN，原始检出与已有构建均保持只读。"""
+    return _stage_source("scan", vendor_root, build_root)
 
-    Patches in ``vendor_root/patches/*.patch`` apply in filename order and use
-    repository-relative paths (``a/third_party/scan/...``). Their original bytes
-    remain in the copied tree. Git's context-whitespace handling accepts both LF
-    and CRLF checkouts without rewriting unchanged vendored lines.
 
-    ``source_stage.json`` records input/output file hashes, ordered patch hashes,
-    and application commands. A failed apply leaves its new directory and log
-    available for diagnosis; it never updates the vendor tree or an old build.
-    """
+def stage_pct_source(vendor_root, build_root):
+    """以同一补丁与哈希清单协议暂存 PCT。"""
+    return _stage_source("pct", vendor_root, build_root)
+
+
+def _stage_source(package, vendor_root, build_root):
     vendor_root = Path(vendor_root).resolve()
     build_root = Path(build_root).resolve()
     if build_root.is_relative_to(project_root()) or build_root.is_relative_to(vendor_root):
-        raise ValueError("SCAN staging directory must be outside the checkout and vendor tree")
+        raise ValueError("staging directory must be outside the checkout and vendor tree")
     build_root.mkdir(parents=True)
     workspace = build_root / "source"
-    staged = workspace / "third_party" / "scan"
+    staged = workspace / "third_party" / package
     shutil.copytree(vendor_root, staged)
     source_files = _file_hashes(staged)
     patches = sorted((staged / "patches").glob("*.patch"))
