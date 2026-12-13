@@ -36,6 +36,7 @@ struct LidarSelectionConfig {
 // 双矩阵诊断与隔离选点输出（输入 P_minus 只读不被覆盖）。
 struct LidarDiagnosisResult {
     ObservabilityStatus status = ObservabilityStatus::WellConditioned;
+    size_t gated_in_count = 0;
     std::vector<size_t> selected_indices;
     Eigen::Matrix<double, 6, 6> H_candidate = Eigen::Matrix<double, 6, 6>::Zero();
     Eigen::Matrix<double, 6, 6> H_selected = Eigen::Matrix<double, 6, 6>::Zero();

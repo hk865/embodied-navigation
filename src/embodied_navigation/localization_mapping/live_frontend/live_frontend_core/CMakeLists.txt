@@ -94,6 +94,8 @@ add_library(live_frontend_core SHARED
   src/voxel_map.cpp
   src/live_surface_frame.cpp
   src/utils.cpp
+  ../../unified_map_core/src/reversible_voxel_map.cpp
+  ../../unified_map_core/src/selection_and_zupt.cpp
 )
 
 target_include_directories(live_frontend_core
@@ -102,6 +104,7 @@ target_include_directories(live_frontend_core
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/fast_livo2_core>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/fast_livo2_core/core>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../live_map_shm>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../unified_map_core/include>
     $<INSTALL_INTERFACE:include/fast_livo2_core>
 )
 

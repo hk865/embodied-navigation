@@ -32,6 +32,7 @@ which is included as part of this source code package.
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include "live_control.h"
+#include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <nav_msgs/msg/path.hpp>
 #include "live_map_shm.hpp"
 #include <chrono>
@@ -296,6 +297,12 @@ class LIVMapper {
     std::mutex mtx_cmd_vel;
     live_control::CommandHistory commands_;
     live_control::ControlMonitor control_monitor_;
+    embodied_navigation::unified_map::StationaryHypothesisDetector stationary_detector_;
+    V3D prev_lio_pos_ = V3D::Zero();
+    double prev_lio_stamp_s_ = -1.0;
+    bool unified_zupt_enabled_ = true;
+    size_t unified_zupt_fired_ = 0;
+    size_t unified_zupt_cv_blocked_ = 0;
     void publishControlHealth(double scan_s, const live_control::Verdict &verdict);
     void updateLiveControl();
     embodied_navigation::live_map_shm::LiveFrontendFeaturesReader lvft_reader_;

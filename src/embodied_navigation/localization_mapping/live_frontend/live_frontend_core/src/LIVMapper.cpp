@@ -140,6 +140,19 @@ LIVMapper::~LIVMapper() {
                     "[LVFT_FUSION] summary fused_frames=%zu total_priors=%zu",
                     lvft_fused_frames_, lvft_fused_priors_);
     }
+    if (this->node && voxelmap_manager && voxelmap_manager->unified_frames_ > 0) {
+        const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
+        RCLCPP_INFO(
+            this->node->get_logger(),
+            "[UNIFIED_MAP_CORE] summary frames=%zu well_cond=%zu cov_deficit=%zu true_deg=%zu "
+            "avg_cand=%.1f avg_gated_out=%.1f avg_sel=%.1f zupt_fired=%zu zupt_cv_blocked=%zu",
+            voxelmap_manager->unified_frames_, voxelmap_manager->unified_well_cond_,
+            voxelmap_manager->unified_cov_deficit_, voxelmap_manager->unified_true_deg_,
+            voxelmap_manager->unified_total_cand_ / nf,
+            voxelmap_manager->unified_total_gated_out_ / nf,
+            voxelmap_manager->unified_total_sel_ / nf, unified_zupt_fired_,
+            unified_zupt_cv_blocked_);
+    }
     try {
         stop_ingress(false);
     } catch (...) {
@@ -257,6 +270,10 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<double>("control.residual_divergence_mps", 1.2);
     this->node->declare_parameter<double>("control.divergence_window_s", 0.30);
     this->node->declare_parameter<std::string>("live_map.frontend_features_shm", "");
+    this->node->declare_parameter<bool>("unified_map.selection_enabled", true);
+    this->node->declare_parameter<int>("unified_map.max_selected", 320);
+    this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
+    this->node->declare_parameter<bool>("unified_map.zupt_enabled", true);
 
     // get parameter
     this->node->get_parameter("common.lid_topic", lid_topic);
@@ -339,6 +356,19 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->get_parameter("control.residual_divergence_mps", control_residual_divergence_mps);
     this->node->get_parameter("control.divergence_window_s", control_divergence_window_s);
     this->node->get_parameter("live_map.frontend_features_shm", frontend_features_shm_path);
+    bool unified_sel_en = true;
+    int unified_max_sel = 320;
+    double unified_chi2 = 16.0;
+    this->node->get_parameter("unified_map.selection_enabled", unified_sel_en);
+    this->node->get_parameter("unified_map.max_selected", unified_max_sel);
+    this->node->get_parameter("unified_map.chi2_gate", unified_chi2);
+    this->node->get_parameter("unified_map.zupt_enabled", unified_zupt_enabled_);
+    if (voxelmap_manager) {
+        voxelmap_manager->unified_selection_enabled_ = unified_sel_en;
+        voxelmap_manager->unified_selection_cfg_.max_selected =
+            static_cast<size_t>(std::max(32, unified_max_sel));
+        voxelmap_manager->unified_selection_cfg_.chi2_gate = std::max(4.0, unified_chi2);
+    }
     if (!(std::isfinite(control_divergence_window_s) && control_divergence_window_s > 0. &&
           std::isfinite(control_residual_divergence_mps) && control_residual_divergence_mps > 0.))
         throw std::invalid_argument("invalid control divergence threshold or window");
@@ -628,11 +658,49 @@ void LIVMapper::updateLiveControl() {
         scan_s, _state.pos_end, _state.rot_end.transpose() * _state.vel_end, command,
         control_residual_divergence_mps, control_divergence_window_s, slam_mode_ == LIVO);
     if (slam_mode_ != LIVO || verdict.degraded) publishControlHealth(scan_s, verdict);
-    if (!control_soft_zupt_enabled || !verdict.allow_stationary) return;
+
+    // 仅当去偏陀螺+比力一致、底盘无命令且 L/V 在可观方向测得零相对位移时才允许静止更新，防匀速误触发。
+    embodied_navigation::unified_map::StationaryObservation zupt_obs;
+    const auto &imu_vec = LidarMeasures.measures.back().imu;
+    const double scale = G_m_s2 / p_imu->IMU_mean_acc_norm;
+    if (!imu_vec.empty()) {
+        V3D mean_acc = V3D::Zero();
+        V3D mean_gyr = V3D::Zero();
+        for (const auto &sample : imu_vec) {
+            const auto &a = sample->linear_acceleration;
+            const auto &w = sample->angular_velocity;
+            mean_acc += V3D(a.x, a.y, a.z) * scale - _state.bias_a;
+            mean_gyr += V3D(w.x, w.y, w.z) - _state.bias_g;
+        }
+        const double inv_n = 1.0 / static_cast<double>(imu_vec.size());
+        zupt_obs.specific_force_debiased_mps2 = mean_acc * inv_n;
+        zupt_obs.gyro_debiased_rads = mean_gyr * inv_n;
+    }
+    if (command) {
+        zupt_obs.has_cmd_vel = true;
+        zupt_obs.cmd_vel_mps = command->body;
+    }
+    const double dt_lio = scan_s - prev_lio_stamp_s_;
+    zupt_obs.lv_observable =
+        (prev_lio_stamp_s_ >= 0.0 && dt_lio > 0.01 && dt_lio <= 0.5 && voxelmap_manager &&
+         voxelmap_manager->effct_feat_num_ >= 50 &&
+         voxelmap_manager->last_lidar_diag_.status ==
+             embodied_navigation::unified_map::ObservabilityStatus::WellConditioned);
+    zupt_obs.lv_rel_shift_m = zupt_obs.lv_observable ? (_state.pos_end - prev_lio_pos_).norm() : 0.0;
+    prev_lio_pos_ = _state.pos_end;
+    prev_lio_stamp_s_ = scan_s;
+
+    const auto zupt_dec = stationary_detector_.update(zupt_obs);
+    if (zupt_dec.velocity_uncertain) {
+        ++unified_zupt_cv_blocked_;
+    }
+
+    const bool allow_zupt_now =
+        verdict.allow_stationary || (unified_zupt_enabled_ && zupt_dec.is_stationary);
+    if (!control_soft_zupt_enabled || !allow_zupt_now) return;
 
     live_control::StationaryWindow window;
-    const double scale = G_m_s2 / p_imu->IMU_mean_acc_norm;
-    for (const auto &sample : LidarMeasures.measures.back().imu) {
+    for (const auto &sample : imu_vec) {
         const auto &a = sample->linear_acceleration;
         const auto &w = sample->angular_velocity;
         window.add(stamp2Sec(sample->header.stamp), V3D(a.x, a.y, a.z) * scale - _state.bias_a,
@@ -643,6 +711,7 @@ void LIVMapper::updateLiveControl() {
         window.statistics(), _state.vel_end, _state.rot_end, _state.gravity, _state.cov,
         ba_bg_est_en, gravity_est_en);
     if (correction) {
+        ++unified_zupt_fired_;
         // 原三标量 Exp 截断 1e-5 以下的角增量。静止微调也须与协方差重置完全一致。
         auto increment = correction->delta;
         _state.rot_end *= Sophus::SO3<double>::exp(increment.head<3>()).matrix();
@@ -812,6 +881,7 @@ void LIVMapper::handleVIO() {
         // BOUNDARY_TIMING_END vio_process_open
         if (!fastlivo_multicamera::process_archive_frame(*this)) {
             vio_manager->live_frame_ = &voxelmap_manager->live_frame_;
+            vio_manager->lidar_diag_ = &voxelmap_manager->last_lidar_diag_;
             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
                                       voxelmap_manager->voxel_map_,
                                       LidarMeasures.last_lio_update_time - _first_lidar_time);

@@ -15,6 +15,7 @@ which is included as part of this source code package.
 
 #include "voxel_map.h"
 #include "feature.h"
+#include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <opencv2/imgproc/imgproc_c.h>
 #include <pcl/filters/voxel_grid.h>
 #include <set>
@@ -110,6 +111,7 @@ class VIOManager {
 
     SubSparseMap *visual_submap;
     const embodied_navigation::live_frontend::LiveSurfaceFrame *live_frame_ = nullptr;
+    const embodied_navigation::unified_map::LidarDiagnosisResult *lidar_diag_ = nullptr;
     std::vector<std::vector<V3D>> rays_with_sample_points;
 
     double compute_jacobian_time, update_ekf_time;

@@ -919,6 +919,79 @@ void VIOManager::retrieveFromVisualSparseMap(
             // t_5 += omp_get_wtime() - t_1;
         }
     }
+    // 当 LIO 诊断可用时，使用完整 6-DoF 视觉雅可比 J_V D U_w 精选稀疏子图块并过滤弱纹理。
+    if (lidar_diag_ != nullptr && visual_submap->voxel_points.size() > 8 && state != nullptr) {
+        std::vector<embodied_navigation::unified_map::VisualPatchCandidate> vcands;
+        vcands.reserve(visual_submap->voxel_points.size());
+        for (size_t k = 0; k < visual_submap->voxel_points.size(); ++k) {
+            VisualPoint *vp = visual_submap->voxel_points[k];
+            if (vp == nullptr) {
+                continue;
+            }
+            const V2D pc_v(new_frame_->w2c(vp->pos_));
+            const int px = static_cast<int>(std::lround(pc_v.x()));
+            const int py = static_cast<int>(std::lround(pc_v.y()));
+            if (px < 1 || px + 1 >= img.cols || py < 1 || py + 1 >= img.rows) {
+                continue;
+            }
+            const double gx = 0.5 * (static_cast<double>(img.at<uchar>(py, px + 1)) -
+                                     static_cast<double>(img.at<uchar>(py, px - 1)));
+            const double gy = 0.5 * (static_cast<double>(img.at<uchar>(py + 1, px)) -
+                                     static_cast<double>(img.at<uchar>(py - 1, px)));
+            embodied_navigation::unified_map::VisualPatchCandidate c;
+            c.patch_id = k;
+            c.surface_id = static_cast<uint64_t>(k);
+            c.point_world = vp->pos_;
+            c.pixel_uv = pc_v;
+            c.image_grad = Eigen::Vector2d(gx, gy);
+            c.fx = fx;
+            c.fy = fy;
+            c.intensity_sigma = std::max(1.0, std::sqrt(std::max(1.0, img_point_cov)));
+            c.quality_ok = true;
+            vcands.push_back(c);
+        }
+        Eigen::Isometry3d T_W_B = Eigen::Isometry3d::Identity();
+        T_W_B.linear() = state->rot_end;
+        T_W_B.translation() = state->pos_end;
+        Eigen::Isometry3d T_C_B = Eigen::Isometry3d::Identity();
+        T_C_B.linear() = Rci;
+        T_C_B.translation() = Pci;
+        embodied_navigation::unified_map::VisualSelectionConfig vcfg;
+        vcfg.base_budget = 64;
+        vcfg.degeneracy_extra_budget = 64;
+        vcfg.grid_cell_px = std::max(8, grid_size / 2);
+        vcfg.max_per_surface = 4;
+        const auto picked = embodied_navigation::unified_map::score_and_select_visual_patches(
+            vcands, T_W_B, T_C_B, *lidar_diag_, vcfg);
+        if (picked.size() >= 8 && picked.size() < visual_submap->voxel_points.size()) {
+            std::vector<float> next_propa_err, next_err;
+            std::vector<int> next_lvl;
+            std::vector<vector<float>> next_warp;
+            std::vector<VisualPoint *> next_pts;
+            std::vector<double> next_expo;
+            next_propa_err.reserve(picked.size());
+            next_err.reserve(picked.size());
+            next_lvl.reserve(picked.size());
+            next_warp.reserve(picked.size());
+            next_pts.reserve(picked.size());
+            next_expo.reserve(picked.size());
+            for (const auto &p : picked) {
+                const size_t idx = static_cast<size_t>(vcands[p.candidate_index].patch_id);
+                next_propa_err.push_back(visual_submap->propa_errors[idx]);
+                next_err.push_back(visual_submap->errors[idx]);
+                next_lvl.push_back(visual_submap->search_levels[idx]);
+                next_warp.push_back(std::move(visual_submap->warp_patch[idx]));
+                next_pts.push_back(visual_submap->voxel_points[idx]);
+                next_expo.push_back(visual_submap->inv_expo_list[idx]);
+            }
+            visual_submap->propa_errors = std::move(next_propa_err);
+            visual_submap->errors = std::move(next_err);
+            visual_submap->search_levels = std::move(next_lvl);
+            visual_submap->warp_patch = std::move(next_warp);
+            visual_submap->voxel_points = std::move(next_pts);
+            visual_submap->inv_expo_list = std::move(next_expo);
+        }
+    }
     total_points = visual_submap->voxel_points.size();
     // FASTLIVO_DIAG_BEGIN retrieval_summary
     if (diag_enabled) {

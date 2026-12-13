@@ -15,6 +15,7 @@ which is included as part of this source code package.
 
 #include "common_lib.h"
 #include "live_surface_frame.hpp"
+#include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <Eigen/Dense>
 #include <fstream>
 #include <math.h>
@@ -205,6 +206,16 @@ class VoxelMapManager {
     VoxelMapManager() = default;
     VoxelMapConfig config_setting_;
     embodied_navigation::live_frontend::LiveSurfaceFrame live_frame_;
+    bool unified_selection_enabled_ = true;
+    embodied_navigation::unified_map::LidarSelectionConfig unified_selection_cfg_{2.0, 16.0, 20.0, 1e-5, 320};
+    embodied_navigation::unified_map::LidarDiagnosisResult last_lidar_diag_{};
+    size_t unified_frames_ = 0;
+    size_t unified_well_cond_ = 0;
+    size_t unified_cov_deficit_ = 0;
+    size_t unified_true_deg_ = 0;
+    size_t unified_total_cand_ = 0;
+    size_t unified_total_gated_out_ = 0;
+    size_t unified_total_sel_ = 0;
     int current_frame_id_ = 0;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
     std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;

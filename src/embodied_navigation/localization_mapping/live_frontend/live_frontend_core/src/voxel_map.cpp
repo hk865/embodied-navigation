@@ -643,10 +643,38 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
         flg_EKF_converged = false;
         /*** Iterative Kalman Filter Update ***/
         MatrixXd K(DIM_STATE, effct_feat_num_);
-        // auto &&Hsub_T = Hsub.transpose();
-        auto &&HTz = Hsub_T_R_inv * meas_vec;
-        // fout_dbg<<"HTz: "<<HTz<<endl;
-        H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
+        VectorXd HTz;
+        bool used_unified_sel = false;
+        // 通过双矩阵诊断与 Minoux 惰性贪心筛选高信息量点集，同时执行 S_i 创新卡方门控。
+        if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
+            std::vector<embodied_navigation::unified_map::LidarCandidate> cands;
+            cands.reserve(static_cast<size_t>(effct_feat_num_));
+            for (int i = 0; i < effct_feat_num_; ++i) {
+                embodied_navigation::unified_map::LidarCandidate c;
+                c.surface_id = static_cast<uint64_t>(i);
+                c.jacobian = Hsub.row(i);
+                c.residual_m = -meas_vec(i);
+                c.point_var_m2 =
+                    (R_inv(i) > 1e-12 && std::isfinite(R_inv(i))) ? (1.0 / R_inv(i)) : 1e6;
+                cands.push_back(c);
+            }
+            last_lidar_diag_ = embodied_navigation::unified_map::select_lidar_and_diagnose(
+                cands, state_.cov.block<6, 6>(0, 0), unified_selection_cfg_);
+            if (last_lidar_diag_.selected_indices.size() >= 20) {
+                HTz = VectorXd::Zero(6);
+                H_T_H.block<6, 6>(0, 0).setZero();
+                for (size_t idx : last_lidar_diag_.selected_indices) {
+                    const int row_i = static_cast<int>(idx);
+                    HTz.noalias() += Hsub_T_R_inv.col(row_i) * meas_vec(row_i);
+                    H_T_H.block<6, 6>(0, 0).noalias() += Hsub_T_R_inv.col(row_i) * Hsub.row(row_i);
+                }
+                used_unified_sel = true;
+            }
+        }
+        if (!used_unified_sel) {
+            HTz = Hsub_T_R_inv * meas_vec;
+            H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
+        }
         // EigenSolver<Matrix<double, 6, 6>> es(H_T_H.block<6,6>(0,0));
         MD(DIM_STATE, DIM_STATE) &&K_1 = (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
                                           state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse())
@@ -690,6 +718,21 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             // VD(DIM_STATE) K_sum  = K.rowwise().sum();
             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
             EKF_stop_flg = true;
+            if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
+                ++unified_frames_;
+                using embodied_navigation::unified_map::ObservabilityStatus;
+                if (last_lidar_diag_.status == ObservabilityStatus::WellConditioned) {
+                    ++unified_well_cond_;
+                } else if (last_lidar_diag_.status == ObservabilityStatus::SelectionCoverageDeficit) {
+                    ++unified_cov_deficit_;
+                } else {
+                    ++unified_true_deg_;
+                }
+                unified_total_cand_ += static_cast<size_t>(effct_feat_num_);
+                unified_total_gated_out_ +=
+                    static_cast<size_t>(effct_feat_num_) - last_lidar_diag_.gated_in_count;
+                unified_total_sel_ += last_lidar_diag_.selected_indices.size();
+            }
         }
         if (diagnostic_enabled) {
             std::array<double, 60> sums{};

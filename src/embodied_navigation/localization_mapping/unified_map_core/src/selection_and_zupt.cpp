@@ -3,7 +3,9 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
+#include <queue>
 #include <unordered_map>
+#include <utility>
 
 namespace embodied_navigation::unified_map {
 
@@ -52,24 +54,36 @@ LidarDiagnosisResult select_lidar_and_diagnose(const std::vector<LidarCandidate>
         gated.push_back(ValidCand{i, R_i, c.jacobian});
     }
 
-    // 2. 使用隔离工作协方差 P_S 进行秩一 log-det 贪心选点，绝不写回或污染调用方的 P_minus。
+    // 2. 使用隔离工作协方差 P_S 进行 Minoux 惰性贪心 (Lazy Greedy) 秩一 log-det 选点，绝不污染 P_minus。
+    out.gated_in_count = gated.size();
     Eigen::Matrix<double, 6, 6> P_work = P_minus;
     std::vector<unsigned char> used(gated.size(), 0);
     const size_t budget = std::min(cfg.max_selected, gated.size());
 
+    std::priority_queue<std::pair<double, size_t>> pq;
+    for (size_t pos = 0; pos < gated.size(); ++pos) {
+        const double quad = (gated[pos].J * P_work * gated[pos].J.transpose())(0, 0);
+        const double gain = 0.5 * std::log1p(std::max(0.0, quad / gated[pos].R_i));
+        pq.emplace(gain, pos);
+    }
+
     for (size_t step = 0; step < budget; ++step) {
         size_t best_pos = gated.size();
         double best_gain = -1.0;
-        for (size_t pos = 0; pos < gated.size(); ++pos) {
+        while (!pq.empty()) {
+            const auto [ub, pos] = pq.top();
+            pq.pop();
             if (used[pos]) {
                 continue;
             }
             const double quad = (gated[pos].J * P_work * gated[pos].J.transpose())(0, 0);
-            const double gain = 0.5 * std::log1p(std::max(0.0, quad / gated[pos].R_i));
-            if (gain > best_gain) {
-                best_gain = gain;
+            const double true_gain = 0.5 * std::log1p(std::max(0.0, quad / gated[pos].R_i));
+            if (pq.empty() || true_gain >= pq.top().first - 1e-12) {
                 best_pos = pos;
+                best_gain = true_gain;
+                break;
             }
+            pq.emplace(true_gain, pos);
         }
         out.max_marginal_gain_left = std::max(0.0, best_gain);
         if (best_pos >= gated.size() || best_gain < cfg.min_marginal_gain) {
