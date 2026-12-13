@@ -136,7 +136,15 @@ class CompleteScanCertificate:
             valid = valid and start == self.last[0] + COMPLETE_SCAN_PERIOD_NS and frame > self.last[1]
         if not valid:
             self.failed = True
-            raise ValueError("Complete-scan native interval, identity or offsets contradict contract")
+            off_min = int(offsets.min()) if offsets.size else None
+            off_max = int(offsets.max()) if offsets.size else None
+            raise ValueError(
+                "Complete-scan native interval, identity or offsets contradict contract: "
+                f"start={start} end={end} frame_start={int(gmo.frameStart.timestampNs)} "
+                f"frame_end={int(gmo.frameEnd.timestampNs)} frame={frame} "
+                f"n={int(gmo.numElements)} scan_complete={int(gmo.scanComplete)} "
+                f"off_min={off_min} off_max={off_max} last={self.last}"
+            )
         self.last = (start, frame)
         self.sequence += 1
         return dict(contract_version=1, session_id=self.session_id, sequence=self.sequence,

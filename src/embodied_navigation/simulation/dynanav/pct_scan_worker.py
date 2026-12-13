@@ -318,7 +318,7 @@ class OwnedScan:
             'use_sim_time': True, 'fsm.navi_mode': 3, 'fsm.external_reference_protocol': True,
             'fsm.reference_run_id': request['run_id'], 'fsm.reference_epoch': request['seq'],
             'grid_map.planner_voxel_block': request.get('voxel_block_path', ''),
-            'grid_map.planner_slice_required': True,
+            'grid_map.planner_slice_required': bool(request.get('voxel_block_path')),
             'fsm.localization_generation': request.get('snapshot_key', {}).get('pose_revision', 0), 'fsm.measured_max_speed': speed,
             'fsm.child_odometry_consumption_ack': True,
             'fsm.child_odometry_ack_nonce': self.ack_nonce,
@@ -537,6 +537,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         else:
             # 旧二进制可对最新单帧提供调试报价，原生子进程在首切片前保持全部未知。
             planner = MeasuredPctPlanner(points, body_support_offset_m=args.body_support_offset,
+                start_blind_radius_m=args.pct_start_blind_radius,
                 native_binary=args.pct_binary, max_grid_cells=pct_max_grid_cells,
                 generation=run_id, source_metadata=dict(pairing='exact_integer_nanoseconds'))
         plan_kwargs = {'cancel_event': cancel_event} if 'cancel_event' in inspect.signature(planner.plan).parameters else {}
@@ -549,6 +550,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     provenance=result['provenance'])
     plan_coordinator = PctPlanCoordinator(plan_snapshot, max_workers=1, retry_interval_s=1.0)
     snapshot_pool = ThreadPoolExecutor(max_workers=1)
+    measured_frames = deque(maxlen=40)
     state = dict(request=None, child=None, revision=0, map_key=None, operator_export=None,
                  vio=None, pair=None, measured_frame=(), reference_stamp=None,
                  route_sent=False, future=None, snapshot_future=None, route=None, last_attempt=0.0,
@@ -771,8 +773,12 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     else:
                         sensor_pub.publish(pose)
                         cloud_pub.publish(cloud)
-                if args.pct_binary is not None and state['map_key'] is None:
-                    state['measured_frame'] = xyz
+                if state['map_key'] is None:
+                    if len(xyz):
+                        measured_frames.append(xyz)
+                        state['measured_frame'] = np.vstack(measured_frames)
+                    else:
+                        state['measured_frame'] = xyz
             except ValueError as error:
                 node.get_logger().warning(str(error))
         for cache in (clouds, poses):
@@ -801,9 +807,6 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             output('hold', 'native_scan_emergency_stop')
             return
         if info.get('candidate_kind') != 'motion':
-            return
-        if state['map_key'] is None and args.pct_binary is not None:
-            output('hold', 'waiting_for_planner_map_slice')
             return
         try:
             samples, times = sample_bspline(spline.order, spline.knots,
@@ -941,6 +944,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             snapshot, key = None, False
         if snapshot is not None:
             key = asdict(snapshot.key)
+            measured_frames.clear()
             state['measured_frame'] = ()
             previous_export = state['snapshot_future']
             if state['vio'] is not None and (previous_export is None or previous_export.done()):

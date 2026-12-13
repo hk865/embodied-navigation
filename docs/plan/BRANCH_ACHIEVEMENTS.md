@@ -15,8 +15,9 @@
 | 原生 ROS 2 SCAN 冒烟（`ros_smoke.py`） | `STATUS pending REASON no_measured_support` | 普通跟踪 `STATUS tracking [4,5,6] EXIT 0` + 紧急障碍 **`NATIVE_OBSTACLE_HOLD_OK 7 EXIT 0`** |
 | 3D 重建与 4D 烟雾 | 离线 Chamfer `0.1948→0.1489 m`；HM3D `00801` `133` 实体 + COLMAP 4,000 点；4D 3 脚本均 exit 0 | 同上通过 |
 | HM3D `00801-HaxA7YrQdEC` 真无特权运行 | `move_forward` 全拒（`0.0 m`），`verified=0`，`rooms=0/doors=0` | `seed=105` 解锁 `move_forward` 实移 **`1.146 m`** / `verified=9`；诚实局限：`hfov=160°` 致第 10 步 `RGBDOdometry` `localization_lost`（`1.741 m`），暂未生成 `floor/wall` 拓扑（`rooms=0`） |
+| **Isaac Sim 真实动态行人物理闭环**（`live_run_v5`） | `capture/pedestrian.py` 新增 SessionLayer `RigidPrim` 行人（免 200Hz USD 改写）+ 分类 `"floor"` 与 `node.py`/`pct_scan_worker.py` 接缝修补 | **零真值实跑 `0/0` 退出**：`18,000` 步 / `899` RTX 扫描 / `500` RGB，`scan_connected=True`，`68/68` SCAN `rebo replan` 成功；Go2 行进 **`net_xy=3.0503 m / path_xy=5.7723 m`**（峰值 `1.0136 m/s`），`pedestrian_0` 行程 `31.29 m`、最近 `0.3827 m` 且**零碰撞**；动态 SLAM 剪枝 `27` 点 / 逐出 `4` 体素；诚实边界：`lio_deskewed_map` 契约禁雕自由空间，`verified_map` `492` 表面维持 `candidate` |
 
-收据：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md`。
+收据：`$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md` 与 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-dynamic-pedestrian-closed-loop/REPORT.md`。
 
 ## 2026-12-13 VerifiedMapCore 四分支联合底座交付（基于 `main @ 20019d7`，未合入）
 

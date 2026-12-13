@@ -44,6 +44,10 @@ from embodied_navigation.simulation.dynanav.capture.imu_noise import (
     ImuNoiseConfig,
     ImuNoiseInjector,
 )
+from embodied_navigation.simulation.dynanav.capture.pedestrian import (
+    parse_pedestrians,
+    spawn_kinematic_pedestrians,
+)
 from embodied_navigation.simulation.dynanav.capture.physics import PhysicsStepper
 from embodied_navigation.simulation.dynanav.capture.policy import (
     compute_torque,
@@ -144,6 +148,7 @@ def parse_config(argv=None):
     # 提前校验热身门禁与 IMU 噪声配置，确保错误在 configuration 阶段显式失败
     StartupWarmupConfig.from_dict(experiment.get("startup_warmup"))
     ImuNoiseConfig.from_dict(experiment.get("imu_noise"))
+    parse_pedestrians(experiment.get("dynamic_pedestrians"))
     return CaptureConfig(
         output=out,
         scene=argv[2],
@@ -270,6 +275,10 @@ def run_capture(config):
             config.scene, config.experiment, receipts.result, receipts.save
         )
         cancellation.check()
+        pedestrian_specs = parse_pedestrians(config.experiment.get("dynamic_pedestrians"))
+        pedestrians = spawn_kinematic_pedestrians(stage, pedestrian_specs)
+        if pedestrian_specs:
+            receipts.result["dynamic_pedestrians"] = pedestrians.summary()
         roots = spawn_articulation_asset(
             stage, spawn, config.experiment, receipts.result, receipts.save
         )
@@ -331,6 +340,9 @@ def run_capture(config):
         art = setup_physics(
             roots, config.use_fabric, app, receipts.result, receipts.save, **physics_options
         )
+        if pedestrian_specs:
+            pedestrians.attach_physics()
+            receipts.result["dynamic_pedestrians"] = pedestrians.summary()
         # The failure receipt records the actuator state from the same handle the
         # control loop uses; without this binding a first-tick error would raise
         # AttributeError while handling the real error.
@@ -560,6 +572,8 @@ def run_capture(config):
                 )
             cancellation.check()
             contact_monitor.begin_step()
+            if pedestrian_specs:
+                pedestrians.update(float(SimulationManager.get_simulation_time()))
             tau = compute_torque(
                 art=art,
                 target=target,
@@ -578,6 +592,11 @@ def run_capture(config):
                 contact_state=contact_monitor.contact_state,
                 sensor_rows=sensor_rows,
             )
+            if pedestrian_specs:
+                ped_rows = pedestrians.observe_robot(measurement.actual_time, measurement.pos)
+                if (i + 1) % 20 == 0:
+                    for ped_row in ped_rows:
+                        receipts.journal("dynamic_pedestrians_stream.jsonl", ped_row)
             if truth_pose_buffer is not None:
                 actual_ns = round(measurement.actual_time * 1e9)
                 truth_pos_wi, truth_quat_wi_wxyz = truth_pose_buffer.record(
@@ -774,6 +793,8 @@ def run_capture(config):
         video.close(timeout=15)
         context.video = None
         receipts.result["executed_physics_steps"] = executed_steps
+        if pedestrian_specs:
+            receipts.result["dynamic_pedestrians"] = pedestrians.summary()
         receipts.result["video"] = {
             "path": str(config.output / "multiwaypoint05_overview_and_rgb.mp4"),
             "frames": stream.video_frames,

@@ -514,6 +514,7 @@ def main(argv=None):
         "src/embodied_navigation/simulation/dynanav/capture/imu_noise.py",
         "src/embodied_navigation/simulation/dynanav/capture/lidar.py",
         "src/embodied_navigation/simulation/dynanav/capture/pause.py",
+        "src/embodied_navigation/simulation/dynanav/capture/pedestrian.py",
         "src/embodied_navigation/simulation/dynanav/capture/physics.py",
         "src/embodied_navigation/simulation/dynanav/capture/policy.py",
         "src/embodied_navigation/simulation/dynanav/capture/receipts.py",

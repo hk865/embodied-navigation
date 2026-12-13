@@ -16,7 +16,7 @@ from ..semantic_mapping.memory_ir.map_events import (
 )
 from .evidence import WorldRay, ray_cells, ray_margin
 from .lifecycle import Vote, replay_votes
-from .moments import fit_oriented_plane
+from .moments import fit_oriented_plane, transform_moments
 from .objects import project_objects, semantic_posterior, static_prior
 from .spatial_index import (
     SpatialIndex, bounds_of_points, cell_bounds, cell_of, project_contribution, transform_bounds,
@@ -343,6 +343,13 @@ def project_cell(cell, pieces, beams, anchors, config, ttl, *, _segment_cache=No
         votes = []
         for views in captures.values():
             local_fit = fit_oriented_plane(np.sum([p.bucket.moment10 for p in views], axis=0), first.normal or None)
+            if local_fit is None:
+                # 跨体素边界切分后单次落入本格的点数可能过少，回退到同捕获完整局部面片校验法向一致性。
+                local_fit = fit_oriented_plane(
+                    np.sum([transform_moments(p.contribution.moment10, anchors[p.contribution.anchor_id])
+                            for p in views], axis=0),
+                    first.normal or None,
+                )
             consistent = (fit is not None and local_fit is not None
                           and np.dot(fit.normal, local_fit.normal) > .8)
             votes.extend(Vote("hit", p.source.evidence, consistent) for p in views)

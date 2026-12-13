@@ -126,6 +126,35 @@ class BeamEvidence:
     unobstructed: Optional[np.ndarray] = None
 
 
+def _floor_local_polygon(xyz, center, normal):
+    """在平面局部正交基上构造保守外接四边形边界（锚点局部坐标）。"""
+    if len(xyz) < 3:
+        return ()
+    n = np.asarray(normal, dtype=float)
+    n_norm = float(np.linalg.norm(n))
+    if n_norm <= 1e-9:
+        return ()
+    n = n / n_norm
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(n, ref)
+    u = u / float(np.linalg.norm(u))
+    v = np.cross(n, u)
+    rel = xyz - center
+    cu = rel @ u
+    cv = rel @ v
+    min_u, max_u = float(cu.min()), float(cu.max())
+    min_v, max_v = float(cv.min()), float(cv.max())
+    if (max_u - min_u) < 0.05 or (max_v - min_v) < 0.05:
+        return ()
+    corners = (
+        center + min_u * u + min_v * v,
+        center + max_u * u + min_v * v,
+        center + max_u * u + max_v * v,
+        center + min_u * u + max_v * v,
+    )
+    return tuple(tuple(float(val) for val in pt) for pt in corners)
+
+
 def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beams,
                       T_world_anchor, surface_config, *, source_kind="lidar", T_anchor_capture=None, lifecycle=None):
     prefix = f"{key.session_id}:{capture_id}"
@@ -182,10 +211,18 @@ def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beam
             normal *= -1
         world_normal = T_world_anchor[:3, :3] @ normal
         world_center = transform_points(T_world_anchor, patch.centroid[None])[0]
+        world_observer = transform_points(T_world_anchor, np.asarray(observer, dtype=float)[None])[0]
+        if world_normal[2] >= 0.85 and (world_center[2] - world_observer[2]) <= -0.10:
+            role = "floor"
+        elif abs(world_normal[2]) <= 0.35:
+            role = "wall"
+        else:
+            role = "other"
+        xyz = patch.points
+        local_polygon = _floor_local_polygon(xyz, patch.centroid, normal) if role == "floor" else ()
         components = np.rint(np.r_[world_normal / 0.1, world_normal @ world_center / 0.25]).astype(int)
         group = "plane:" + ",".join(map(str, components))
         ref = evidence(f"patch:{index}")
-        xyz = patch.points
         second = xyz.T @ xyz
         moment = (*second[np.triu_indices(3)], *xyz.sum(axis=0), float(len(xyz)))
         members = tuple((ids[i], tuple(points[i]), 1.) for i in patch.source_keys)
@@ -194,7 +231,8 @@ def build_frame_batch(key, capture_id, anchor, stamp_ns, learned_ns, calib, beam
                    component_id="lidar_plane", moment10=moment, point_count=len(xyz), normal_K=tuple(normal),
                    bounds_K=(tuple(xyz.min(axis=0)), tuple(xyz.max(axis=0))),
                    member_block=ref["event_id"] + ":members", evidence=ref)
-        supports.append(dict(evidence=ref, contribution=ctr, members=members, physical_group_id=group))
+        supports.append(dict(evidence=ref, contribution=ctr, members=members,
+                             physical_group_id=group, role=role, local_polygon=local_polygon))
     return FrameEvidenceBatch(key.map_id, key.session_id, prefix, capture_id, observations, tuple(supports),
                               (dict(evidence=evidence("rays"), rays=tuple(rays)),))
 

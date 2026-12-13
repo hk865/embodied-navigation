@@ -6,7 +6,7 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--verified-map-bridge] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
 
 Defaults:
   --shutdown-grace-s SECONDS
@@ -33,10 +33,7 @@ export RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTDDS_BUILTIN_TRANSPORTS=UDPv4
 export PYTHONDONTWRITEBYTECODE=1 DYNANAV_RTX_COMPLETE_SCAN=1
 BUILD="${BUILD_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_complete_scan_20261110T231145Z}"
 RUN=""
-UNTIL_STOPPED=false
-TRUTH_POSE=false
-BACKEND_POSE=false
-WITH_SLAM_OBSERVER=false
+UNTIL_STOPPED=false; TRUTH_POSE=false; BACKEND_POSE=false; WITH_SLAM_OBSERVER=false; VERIFIED_MAP_BRIDGE=false
 ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
 EXPERIMENT_CONFIG=""
@@ -55,6 +52,7 @@ while (($#)); do
         --truth-pose) TRUTH_POSE=true; shift ;;
         --backend-pose) BACKEND_POSE=true; shift ;;
         --with-slam-observer) WITH_SLAM_OBSERVER=true; shift ;;
+        --verified-map-bridge) VERIFIED_MAP_BRIDGE=true; shift ;;
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
             SCAN_PREFIX=$2; shift 2 ;;
@@ -527,9 +525,11 @@ if $RUN_SLAM; then
         --odometry-topic /dynanav/rtx_livo/post_vio_odometry --odom-frame dynanav_lio_map
         --save-map "$RUN/map" --config "$RUN/configuration/slam_backend_config.json"
         --status-file "$RUN/backend_status.json")
-    if [[ -n "${PRIOR_MAP:-}" ]]; then
-        BACKEND_ARGS+=(--prior-map "$PRIOR_MAP")
+    if $VERIFIED_MAP_BRIDGE; then
+        BACKEND_ARGS+=(--verified-map-dir "$RUN/verified_map" --map-id "$(basename "$RUN")"
+            --session-id "session_0" --planner-mailbox "$RUN/capture/interactive")
     fi
+    if [[ -n "${PRIOR_MAP:-}" ]]; then BACKEND_ARGS+=(--prior-map "$PRIOR_MAP"); fi
     # 独立进程组启动轻量监督子进程持有 PGID 并拉起后端，避免同组 SIGINT/SIGTERM 抢在观察者刷出末帧前打断后端，
     # 且由监督子进程在 node.py 退出后立即清扫本 PGID 残余子孙进程，消除按数字 PGID 误杀新进程组的复用窗口。
     SIGNAL_RECEIVED=""

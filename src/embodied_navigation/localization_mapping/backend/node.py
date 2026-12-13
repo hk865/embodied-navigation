@@ -110,6 +110,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--verified-map-dir", type=Path, help="共享地图的持久事务目录；重定位时作只读先验，当前轨迹写入采集目录的 verified_trajectory")
     parser.add_argument("--map-id", help="冻结地图身份")
     parser.add_argument("--session-id", help="共享地图目录的会话身份")
+    parser.add_argument("--planner-mailbox", type=Path, default=None, help="实时发布规划地图切片的交互邮箱目录")
+    parser.add_argument(
+        "--planner-slice-interval-s",
+        type=float,
+        default=5.0,
+        help="常规关键帧提交时向规划邮箱发布切片的最小时间间隔（秒），位姿修订变更时立即发布",
+    )
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--status-file", type=Path, default=None)
     parser.add_argument("--world-frame", default="map")
@@ -130,6 +137,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.verified_map_dir is not None and not (args.map_id and args.session_id):
         parser.error("--verified-map-dir 需要 --map-id 与 --session-id")
+    if args.planner_mailbox is not None and args.verified_map_dir is None:
+        parser.error("--planner-mailbox 需要同时指定 --verified-map-dir")
+    if not math.isfinite(args.planner_slice_interval_s) or args.planner_slice_interval_s < 0.0:
+        parser.error("--planner-slice-interval-s must be finite and >= 0")
     if not math.isfinite(args.global_map_hz) or args.global_map_hz < 0.0:
         parser.error("--global-map-hz must be finite and >= 0")
     if not math.isfinite(args.global_map_voxel_m) or args.global_map_voxel_m <= 0.0:
@@ -176,6 +187,12 @@ class BackendNode(Node):
         self._last_global_map_publish_s = -math.inf
         self._last_global_map_state: tuple[int, int, int] | None = None
         self._cached_global_map_pts: np.ndarray | None = None
+        self._planner_bridge = None
+        self._planner_slice_state = None
+        self._last_planner_publish_s = -math.inf
+        self._last_planner_pose_revision: int | None = None
+        self._planner_publish_count = 0
+        self._planner_publish_error: str | None = None
         self._cb_cond = threading.Condition()
         self._active_callbacks = 0
         self._stopping = False
@@ -269,6 +286,7 @@ class BackendNode(Node):
                     if not self.ingest(directory) and directory.exists():
                         break
                 self.drain_raw_scans()
+            self.publish_planner_slice()
             self.publish_tf()
             self.publish_global_map()
             self.publish_status()
@@ -299,6 +317,60 @@ class BackendNode(Node):
             bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
                                    range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m)
             self._frontend_export_state = state
+
+    def publish_planner_slice(self, *, force: bool = False) -> bool:
+        """在交互邮箱就绪后发布最新 ``VerifiedMapCore`` 切片，避免空地图或频繁重启规划子进程。"""
+        mailbox = getattr(self.args, "planner_mailbox", None)
+        bridge = getattr(self.backend, "map_bridge", None)
+        if mailbox is None or bridge is None:
+            return False
+        mailbox_path = Path(mailbox)
+        # 严格等待采集端创建 observation.json 后再写入切片，不提前创建 interactive 目录。
+        if not (mailbox_path / "observation.json").is_file():
+            return False
+        snapshot = bridge.reference()
+        if not any(surface.state == "verified" for surface in snapshot.surfaces):
+            return False
+        pose_health = getattr(self.backend, "pose_health", None)
+        health_payload = None
+        if (
+            pose_health is not None
+            and getattr(pose_health, "covariance_valid", False)
+            and getattr(pose_health, "covariance_6x6", None) is not None
+            and getattr(pose_health, "epoch", None) == snapshot.key.epoch
+            and getattr(pose_health, "pose_revision", None) == snapshot.key.pose_revision
+        ):
+            health_payload = pose_health.as_dict() if hasattr(pose_health, "as_dict") else pose_health
+        state = (
+            snapshot.key,
+            None if health_payload is None else json.dumps(health_payload, sort_keys=True),
+        )
+        if state == self._planner_slice_state:
+            return False
+        now = time.monotonic()
+        interval_s = float(getattr(self.args, "planner_slice_interval_s", 5.0))
+        pose_changed = (
+            self._last_planner_pose_revision is None
+            or snapshot.key.pose_revision != self._last_planner_pose_revision
+        )
+        if not force and not pose_changed and (now - self._last_planner_publish_s) < interval_s:
+            return False
+        try:
+            if self._planner_bridge is None:
+                from ...simulation.dynanav.planner_map_bridge import PlannerMapBridge
+
+                self._planner_bridge = PlannerMapBridge(mailbox_path)
+            self._planner_bridge.publish(snapshot, pose_health=health_payload)
+        except (OSError, ValueError, RuntimeError, TypeError) as error:
+            self._planner_publish_error = f"{type(error).__name__}: {error}"
+            self.get_logger().warning(f"规划地图切片发布失败：{self._planner_publish_error}")
+            return False
+        self._planner_slice_state = state
+        self._last_planner_publish_s = now
+        self._last_planner_pose_revision = snapshot.key.pose_revision
+        self._planner_publish_count += 1
+        self._planner_publish_error = None
+        return True
 
     def publish_global_map(self, *, force: bool = False) -> bool:
         """按设定频率发布世界系点云，回环或现有位姿图精化后立即刷新。"""
@@ -400,6 +472,11 @@ class BackendNode(Node):
             "raw_scans": ({"pending": self.raw_scans.pending, "committed": self.raw_scans.committed,
                            "last_error": self._raw_error}
                           if self.raw_scans is not None else None),
+            "planner_bridge": (
+                {"published": self._planner_publish_count, "last_error": self._planner_publish_error}
+                if getattr(self.args, "planner_mailbox", None) is not None
+                else None
+            ),
             "finalize": self._finalize_summary,
         }
         return json.dumps(status, allow_nan=False)
@@ -543,6 +620,7 @@ def main(argv=None) -> int:
             try:
                 node._finalize_summary = backend.finalize()
                 node.export_frontend()
+                node.publish_planner_slice(force=True)
             except Exception as error:
                 err = f"{type(error).__name__}: {error}"
                 backend.last_error = err

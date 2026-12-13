@@ -13,6 +13,8 @@
 | `tests/regression`（Py3.12） | **94 项：91 通过 / 3 环境 skip / 0 失败** | `11.030 s`（3 skip 为缺 CPU USD 绑定） |
 | `tests/unit`（Py3.12） | **1,623 项：1,613 通过 / 7 环境 skip / 3 缺 `torch` 错 / 0 失败** | `204.823 s`（3 错均在既有 `test_proprio_joint_ekf.py`） |
 | ROS 2 Jazzy 原生 SCAN 冒烟 `tests/native/dynanav_pct_scan/ros_smoke.py` | 普通跟踪 + 紧急避障 **均退出 0** | `REVISIONS [4,5,6]` 与 `NATIVE_OBSTACLE_HOLD_OK 7` |
+| Isaac Sim 运动行人单元测试 `tests/unit/test_dynanav_kinematic_pedestrian.py` | 4 / 4 PASS + `tests/regression` 94 项（91 pass / 3 skip / 0 fail） | 覆盖 `PedestrianPath`、`capture_go2_rgbd.parse_config`、`BackendNode.publish_planner_slice` 与 `VerifiedMap` 定时射线晋升接缝 |
+| Isaac Sim 动态行人物理闭环（`live_run_v5`, `DURATION_SIM_S=90`） | `capture/backend` **0/0 退出**；`scan_connected=True` | `18,000` 步 / `899` 扫描，Go2 零真值行进 `net_xy=3.0503 m / path_xy=5.7723 m`，行人最近 `0.3827 m` 零接触；收据 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-isaac-dynamic-pedestrian-closed-loop/REPORT.md` |
 
 ## 四分支联合底座独立自验（2026-12-13，尚未并入 `main`）
 
