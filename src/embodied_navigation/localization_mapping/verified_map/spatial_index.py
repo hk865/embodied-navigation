@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import product
 from math import floor
+from threading import Lock
 from types import MappingProxyType
 from typing import Generic, Mapping, Optional, Sequence, Tuple, TypeVar
 
@@ -104,47 +105,78 @@ class _Node:
 
 @dataclass(frozen=True, init=False)
 class SpatialIndex(Generic[T], Sequence[T]):
-    """按包围盒中心中分建树。查询先剪枝，完整包含的子树可直接成段取出。"""
+    """按包围盒中心中分建树；BVH 与代次索引均在首次查询时惰性构建。"""
 
     _entries: Tuple[Tuple[T, Bounds], ...] = field(repr=False)
-    _order: Tuple[int, ...] = field(repr=False, compare=False)
+    _order: Optional[Tuple[int, ...]] = field(repr=False, compare=False)
     _root: Optional[_Node] = field(repr=False, compare=False)
-    _history: Mapping = field(repr=False, compare=False)
+    _history: Optional[Mapping] = field(repr=False, compare=False)
+    _lock: Lock = field(repr=False, compare=False)
 
-    def __init__(self, entries=()):
-        rows = tuple((value, _frozen_bounds(box)) for value, box in entries)
-        order = []
-        root = None
-        histories = {}
-        if rows:
-            boxes = np.asarray([box for _, box in rows], dtype=np.float64)
+    def __init__(self, entries=(), *, _pre_frozen: bool = False):
+        if _pre_frozen:
+            rows = entries if isinstance(entries, tuple) else tuple(entries)
+        else:
+            rows = tuple((value, _frozen_bounds(box)) for value, box in entries)
+        object.__setattr__(self, "_entries", rows)
+        object.__setattr__(self, "_order", None)
+        object.__setattr__(self, "_root", None)
+        object.__setattr__(self, "_history", None)
+        object.__setattr__(self, "_lock", Lock())
+
+    def _ensure_bvh(self):
+        """线程安全地按需构建包围盒层次树。"""
+        order = self._order
+        if order is not None:
+            return self._root, order
+        if not self._entries:
+            return None, ()
+        with self._lock:
+            if self._order is not None:
+                return self._root, self._order
+            built_order = []
+            boxes = np.asarray([box for _, box in self._entries], dtype=np.float64)
             centers = boxes.mean(axis=1)
 
             def build(indices):
                 lo = boxes[indices, 0].min(axis=0)
                 hi = boxes[indices, 1].max(axis=0)
-                start = len(order)
+                start = len(built_order)
                 if len(indices) <= 16:
-                    order.extend(map(int, indices))
+                    built_order.extend(map(int, indices))
                     children = ()
                 else:
                     axis = int(np.argmax(np.ptp(centers[indices], axis=0)))
                     halves = np.argpartition(centers[indices, axis], len(indices) // 2)
                     left, right = np.split(indices[halves], [len(indices) // 2])
                     children = (build(left), build(right))
-                return _Node((tuple(map(float, lo)), tuple(map(float, hi))), start, len(order), children)
+                return _Node((tuple(map(float, lo)), tuple(map(float, hi))), start, len(built_order), children)
 
-            root = build(np.arange(len(rows)))
-            for value, _ in rows:
+            root = build(np.arange(len(self._entries)))
+            order_tuple = tuple(built_order)
+            object.__setattr__(self, "_root", root)
+            object.__setattr__(self, "_order", order_tuple)
+            return root, order_tuple
+
+    def _ensure_history(self):
+        """线程安全地按需构建实体代次历史表。"""
+        history = self._history
+        if history is not None:
+            return history
+        if not self._entries:
+            return MappingProxyType({})
+        with self._lock:
+            if self._history is not None:
+                return self._history
+            histories = {}
+            for value, _ in self._entries:
                 if hasattr(value, "tau_first_ns"):
                     histories.setdefault(value.entity_id, []).append(value)
-
-        object.__setattr__(self, "_entries", rows)
-        object.__setattr__(self, "_order", tuple(order))
-        object.__setattr__(self, "_root", root)
-        object.__setattr__(self, "_history", MappingProxyType(
-            {key: tuple(sorted(items, key=lambda item: item.tau_first_ns)) for key, items in histories.items()}
-        ))
+            frozen = MappingProxyType(
+                {key: tuple(sorted(items, key=lambda item: item.tau_first_ns)) for key, items in histories.items()}
+            )
+            object.__setattr__(self, "_history", frozen)
+            return frozen
 
     def entries(self):
         return self._entries
@@ -162,26 +194,27 @@ class SpatialIndex(Generic[T], Sequence[T]):
 
     def within(self, bounds_W: Bounds) -> Tuple[T, ...]:
         """返回与闭查询盒相交的所有分量，顺序与快照一致。"""
-        if self._root is None:
+        root, order = self._ensure_bvh()
+        if root is None:
             return ()
         found = []
-        pending = [self._root]
+        pending = [root]
         while pending:
             node = pending.pop()
             if not _intersects(node.bounds, bounds_W):
                 continue
             if _contains(bounds_W, node.bounds):
-                found.extend(self._order[node.start:node.stop])
+                found.extend(order[node.start:node.stop])
             elif node.children:
                 pending.extend(node.children)
             else:
-                found.extend(i for i in self._order[node.start:node.stop]
+                found.extend(i for i in order[node.start:node.stop]
                              if _intersects(self._entries[i][1], bounds_W))
         return tuple(self._entries[i][0] for i in sorted(found))
 
     def history(self, entity_id: str, at_ns: Optional[int] = None) -> Tuple[T, ...]:
         """返回该身份各代次，给定时刻时只取覆盖该时刻的存在段。"""
-        history = self._history.get(entity_id, ())
+        history = self._ensure_history().get(entity_id, ())
         if at_ns is None:
             return history
         return tuple(value for value in history if value.tau_first_ns <= at_ns

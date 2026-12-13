@@ -118,7 +118,16 @@ def run_on_sim(sim_obj: Any, fn: Callable[[Any], Any]) -> Any:
     return fn(sim_obj)
 
 
-def make_sensor_episode(sim, calibration, ingest_views, surround_mode, private_positions, sensor_port=None):
+def make_sensor_episode(
+    sim,
+    calibration,
+    ingest_views,
+    surround_mode,
+    private_positions,
+    sensor_port=None,
+    *,
+    step_duration_s: float = 0.25,
+):
     """在宿主锁内筛选并复制图像，私有评分轨迹只追加到计分端。"""
     surround = ingest_views == "surround4" or surround_mode != "none"
     options = dict(surround=surround, surround_depth=ingest_views == "surround4")
@@ -126,18 +135,51 @@ def make_sensor_episode(sim, calibration, ingest_views, surround_mode, private_p
         port = sensor_action_port(sensor_port.observe, sensor_port.perform, **options)
         return SensorEpisode(port, calibration=calibration)
 
+    step_s = float(step_duration_s)
+    if not math.isfinite(step_s) or step_s < 0.0:
+        raise ValueError(f"step_duration_s must be finite and >= 0, got {step_duration_s!r}")
+    step_ns = round(step_s * 1e9)
+    # 同一会话内保持时钟标识恒定，避免触发宿主时钟变更校验失败。
+    clock_state: dict[str, Any] = {
+        "last_ns": None,
+        "clock_id": "habitat_discrete_step" if step_ns > 0 else None,
+    }
+
+    def _raw_world_ns(raw: Any) -> int | None:
+        world_time = getattr(raw, "get_world_time", None)
+        return round(float(world_time()) * 1e9) if world_time is not None else None
+
+    def observe_raw(raw: Any) -> Any:
+        raw_ns = _raw_world_ns(raw)
+        if step_ns > 0:
+            base_ns = 0 if raw_ns is None else raw_ns
+            prev_ns = clock_state["last_ns"]
+            clock_state["last_ns"] = base_ns if prev_ns is None else max(int(prev_ns), base_ns)
+        elif raw_ns is not None:
+            clock_state["last_ns"] = raw_ns
+            clock_state["clock_id"] = "habitat_sim"
+        return raw.get_sensor_observations()
+
     def advance(raw, action):
         obs = raw.step(action)
         private_positions.append(np.array(raw.agents[0].get_state().position, copy=True))
+        raw_ns = _raw_world_ns(raw)
+        if step_ns > 0:
+            prev_ns = 0 if clock_state["last_ns"] is None else int(clock_state["last_ns"])
+            candidate_ns = prev_ns + step_ns
+            clock_state["last_ns"] = candidate_ns if raw_ns is None else max(raw_ns, candidate_ns)
+        elif raw_ns is not None:
+            clock_state["last_ns"] = raw_ns
+            clock_state["clock_id"] = "habitat_sim"
         return obs
 
     radius = run_on_sim(sim, lambda raw: float(getattr(
         getattr(raw.agents[0], "agent_config", None), "radius", 0.2)))
-    def stamp(raw):
-        world_time = getattr(raw, "get_world_time", None)
-        return (round(world_time() * 1e9), "habitat_sim") if world_time is not None else (None, None)
 
-    port = sensor_action_port(lambda raw: raw.get_sensor_observations(), advance, stamp=stamp,
+    def stamp(_raw):
+        return clock_state["last_ns"], clock_state["clock_id"]
+
+    port = sensor_action_port(observe_raw, advance, stamp=stamp,
                               atomic=lambda read: run_on_sim(sim, read), **options)
     return SensorEpisode(port, calibration=calibration, radius_m=radius)
 

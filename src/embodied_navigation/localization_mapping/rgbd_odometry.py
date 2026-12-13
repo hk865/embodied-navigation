@@ -29,6 +29,14 @@ class DepthCalibration:
             raise ValueError("invalid camera field of view")
         object.__setattr__(self, "T_body_camera", tuple(tuple(row) for row in matrix))
 
+    @classmethod
+    def floor_visible_unprivileged(cls) -> "DepthCalibration":
+        """返回无特权离散执行用的下地面可见相机标定，保证全向偏航下足印与前向一步地面均在视域内。"""
+        base = cls()
+        matrix = [list(row) for row in base.T_body_camera]
+        matrix[0][3] = -0.25
+        return cls(T_body_camera=tuple(tuple(row) for row in matrix), hfov_deg=160.0)
+
     def camera(self, shape):
         height, width = shape[:2]
         focal = 0.5 * width / math.tan(math.radians(self.hfov_deg) * 0.5)
@@ -96,7 +104,9 @@ class RGBDOdometry:
         rgb = np.asarray(rgb)
         if rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.shape[:2] != depth.shape[:2]:
             raise ValueError("RGB-D dimensions disagree")
-        stride = max(1, math.ceil(max(depth.shape[:2]) / 72))
+        # 广角标定按更高采样密度保持边缘几何与法向稳定；常规视场保持原 72 格采样。
+        target_grid = 72 if self.calibration.hfov_deg <= 100.0 else 144
+        stride = max(1, math.ceil(max(depth.shape[:2]) / target_grid))
         points = self.calibration.point_image(depth, stride=stride)
         valid = np.isfinite(points).all(axis=2)
         cloud = points[valid]

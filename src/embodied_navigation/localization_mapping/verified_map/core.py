@@ -58,11 +58,64 @@ def conclusions(projection):
     return claims
 
 
-def derived_updates(projection, prefix, batch_id, published_end):
-    previous = {}
-    refs, poses, pose_basis = {}, {}, {}
+def _apply_derived_updates(projection, prefix, batch_id, published_end,
+                           previous_claims=None, previous_end=None, synced=False):
+    """增量或全量推导地图结论事件，并返回更新后的结论缓存。"""
     new_facts = tuple(e for e in prefix.events_from(published_end)
                       if isinstance(e, SubmapPoseEvent) or hasattr(e, "evidence"))
+    if (previous_claims is not None and previous_end is not None and synced
+            and projection.dirty_claim_keys is not None):
+        external_events = {}
+        for event in prefix.events_from(previous_end):
+            if isinstance(event, MapDerivedEvent) and event.event_id.startswith("map-conclusion-"):
+                external_events[event.payload["claim_key"]] = event
+        candidate_keys = projection.dirty_claim_keys | external_events.keys()
+        if not candidate_keys:
+            return [], previous_claims
+        next_claims = dict(previous_claims)
+        next_claims.update(external_events)
+        pose_basis = projection.pose_basis
+        refs = projection.evidence_refs
+        claims_map = projection.claims
+        changes = []
+        for claim_key in sorted(k for k in candidate_keys if k in claims_map):
+            slot, stamp, sources, values = claims_map[claim_key]
+            target, generation, kind, _ = slot
+            before = next_claims.get(claim_key)
+            if (before and before.evidence_kind == kind and before.source_event_ids == sources
+                    and payload(before.payload) == payload(values)):
+                continue
+            replaced = (before.event_id,) if before else ()
+            event_id = identifier("map-conclusion", batch_id, slot, sources, replaced)
+            basis = [pose_basis[refs[s].anchor_id] for s in sources]
+            learned = max([stamp, *(refs[s].learned_ns for s in sources), *(ts for ts, _ in basis)])
+            revision = max((r for _, r in basis), default=0)
+            if before:
+                learned = max(learned, before.learned_ns)
+                revision = max(revision, before.basis_pose_revision)
+            derived = MapDerivedEvent(event_id, sources, target, generation, kind, stamp,
+                                      learned, revision, replaced, dict(values))
+            changes.append(derived)
+            next_claims[claim_key] = derived
+        for claim_key in sorted(k for k in candidate_keys if k not in claims_map):
+            before = next_claims.get(claim_key)
+            if before is None or before.evidence_kind == "retracted":
+                continue
+            learned = max([before.learned_ns, *(available_ns(e) for e in new_facts)])
+            revision = max([before.basis_pose_revision, *(e.pose_revision for e in new_facts
+                                                            if isinstance(e, SubmapPoseEvent))])
+            causes = tuple(e.evidence.event_id for e in new_facts if hasattr(e, "evidence"))
+            retracted = MapDerivedEvent(
+                identifier("map-conclusion", batch_id, before.event_id), causes, before.target_id,
+                before.generation, "retracted", before.effective_ns, learned, revision,
+                (before.event_id,), {"claim_key": claim_key},
+            )
+            changes.append(retracted)
+            next_claims[claim_key] = retracted
+        return changes, next_claims
+
+    previous = {}
+    refs, poses, pose_basis = {}, {}, {}
     for event in prefix:
         if isinstance(event, SubmapPoseEvent) and poses.get(event.submap_id) != event.T_world_submap:
             poses[event.submap_id] = event.T_world_submap
@@ -71,6 +124,7 @@ def derived_updates(projection, prefix, batch_id, published_end):
             refs[event.evidence.event_id] = event.evidence
         if isinstance(event, MapDerivedEvent) and event.event_id.startswith("map-conclusion-"):
             previous[event.payload["claim_key"]] = event
+    next_claims = dict(previous)
     changes = []
     for slot, (stamp, sources, values) in conclusions(projection).items():
         target, generation, kind, _ = slot
@@ -88,8 +142,10 @@ def derived_updates(projection, prefix, batch_id, published_end):
         if before:
             learned = max(learned, before.learned_ns)
             revision = max(revision, before.basis_pose_revision)
-        changes.append(MapDerivedEvent(event_id, sources, target, generation, kind, stamp,
-                                       learned, revision, replaced, values))
+        derived = MapDerivedEvent(event_id, sources, target, generation, kind, stamp,
+                                  learned, revision, replaced, values)
+        changes.append(derived)
+        next_claims[claim_key] = derived
     for claim_key, before in previous.items():
         if before.evidence_kind == "retracted":
             continue
@@ -97,11 +153,18 @@ def derived_updates(projection, prefix, batch_id, published_end):
         revision = max([before.basis_pose_revision, *(e.pose_revision for e in new_facts
                                                         if isinstance(e, SubmapPoseEvent))])
         causes = tuple(e.evidence.event_id for e in new_facts if hasattr(e, "evidence"))
-        changes.append(MapDerivedEvent(
+        retracted = MapDerivedEvent(
             identifier("map-conclusion", batch_id, before.event_id), causes, before.target_id,
             before.generation, "retracted", before.effective_ns, learned, revision,
             (before.event_id,), {"claim_key": claim_key},
-        ))
+        )
+        changes.append(retracted)
+        next_claims[claim_key] = retracted
+    return changes, next_claims
+
+
+def derived_updates(projection, prefix, batch_id, published_end):
+    changes, _ = _apply_derived_updates(projection, prefix, batch_id, published_end)
     return changes
 
 
@@ -125,6 +188,9 @@ class VerifiedMapCore:
         self._blocks = {}
         self._saved_offset = 0
         self._parents = {}
+        self._derived_claims = {}
+        self._derived_end = 0
+        self._derived_synced = False
         self.storage = None
         if storage_dir is not None:
             identity = dict(map_id=map_id, session_id=session_id, epoch=epoch,
@@ -134,6 +200,12 @@ class VerifiedMapCore:
         prefix = self.memory_log.slice()
         self._projection = self._historical(prefix)
         self._blocks.update(self._projection.blocks)
+        for event in prefix:
+            if isinstance(event, MapDerivedEvent) and event.event_id.startswith("map-conclusion-"):
+                self._derived_claims[event.payload["claim_key"]] = event
+        self._derived_end = prefix.end_offset
+        active_derived = {k for k, ev in self._derived_claims.items() if ev.evidence_kind != "retracted"}
+        self._derived_synced = active_derived == set(self._projection.claims.keys())
 
     def _recover(self):
         for entry, events in self.storage.recover():
@@ -161,9 +233,37 @@ class VerifiedMapCore:
             receipt = CommitReceipt(entry["batch_id"], cursor, entry["pose_revision"], "committed")
             self._receipts[receipt.batch_id] = entry["fingerprint"], receipt
 
-    def _key(self, prefix):
+    def _pose_watermarks(self, prefix, previous=None):
+        """增量计算前缀内子图位姿的最大修订号与最大发布时间。"""
+        if previous is not None and previous.can_extend(prefix):
+            revision = previous.pose_revision
+            max_pub = previous.max_pose_published_ns
+            for event in prefix.events_from(previous.source_end_offset):
+                if isinstance(event, SubmapPoseEvent):
+                    if event.pose_revision > revision:
+                        revision = event.pose_revision
+                    if event.published_ns > max_pub:
+                        max_pub = event.published_ns
+            return revision, max_pub
+        revision = 0
+        max_pub = -1
+        for event in prefix:
+            if isinstance(event, SubmapPoseEvent):
+                if event.pose_revision > revision:
+                    revision = event.pose_revision
+                if event.published_ns > max_pub:
+                    max_pub = event.published_ns
+        return revision, max_pub
+
+    def _key(self, prefix, previous=None):
         visible_ns, _ = prefix.version
-        revision = max((p.pose_revision for p in prefix if isinstance(p, SubmapPoseEvent)), default=0)
+        if previous is not None and previous.can_extend(prefix):
+            revision = previous.pose_revision
+            for event in prefix.events_from(previous.source_end_offset):
+                if isinstance(event, SubmapPoseEvent) and event.pose_revision > revision:
+                    revision = event.pose_revision
+        else:
+            revision = max((p.pose_revision for p in prefix if isinstance(p, SubmapPoseEvent)), default=0)
         return SnapshotKey(self.map_id, self.session_id, self.epoch, prefix.end_offset,
                            visible_ns if prefix.as_of_ns is None else prefix.as_of_ns, revision,
                            self.config_digest)
@@ -177,7 +277,7 @@ class VerifiedMapCore:
                 last = max(b for b in self.memory_log.commit_boundaries if b < end)
             prior = self.memory_log.slice(prefix.as_of_ns, prefix.pose_revision, end_offset=last)
             parent = Projection().build(prior, self._key(prior), self.settings)
-        return Projection().build(prefix, self._key(prefix), self.settings, parent)
+        return Projection().build(prefix, self._key(prefix, parent), self.settings, parent)
 
     def latest(self) -> VerifiedMapSnapshot:
         with self._publish:
@@ -259,16 +359,21 @@ class VerifiedMapCore:
                 draft = self.memory_log.fork()
                 start = len(draft)
                 base = draft.slice()
+                old = self._projection
                 if base_revision is not None:
-                    if base_revision != self._key(base).pose_revision:
+                    base_rev, max_pub = self._pose_watermarks(base, old)
+                    if base_revision != base_rev:
                         raise ValueError("stale base pose revision")
-                    if any(e.published_ns > events[0].published_ns for e in base if isinstance(e, SubmapPoseEvent)):
+                    if max_pub > events[0].published_ns:
                         raise ValueError("pose publication time precedes earlier revision")
                 inserted = draft.append_batch(events)
                 prefix = draft.slice()
-                old = self._projection
-                projection = Projection().build(prefix, self._key(prefix), self.settings, old)
-                updates = derived_updates(projection, prefix, batch_id, old.snapshot.key.end_offset)
+                projection = Projection().build(prefix, self._key(prefix, old), self.settings, old)
+                updates, next_derived_claims = _apply_derived_updates(
+                    projection, prefix, batch_id, old.snapshot.key.end_offset,
+                    previous_claims=self._derived_claims, previous_end=self._derived_end,
+                    synced=self._derived_synced,
+                )
                 batch = (*inserted, *draft.append_batch(updates))
                 with self.memory_log.staging() as staged:
                     if len(staged) != start:
@@ -279,16 +384,15 @@ class VerifiedMapCore:
                     coverage = replace(projection.snapshot.coverage, evidence_watermark=end)
                     projection.snapshot = (old.snapshot if old.snapshot.key == key
                                            else replace(projection.snapshot, key=key, coverage=coverage))
-                    for block, members in projection.blocks.items():
+                    for block, members in projection.added_blocks.items():
                         existing = self._blocks.get(block)
                         if existing is not None and members != existing:
                             raise ValueError(f"conflicting member block: {block}")
                     if self.storage is not None:
                         prefix = staged.slice()
-                        for _, _, _, fragments in projection.raw.values():
-                            for block, members in fragments.items():
-                                if block not in self._blocks:
-                                    self.storage.put_block(members)
+                        for block, members in projection.added_fragments.items():
+                            if block not in self._blocks:
+                                self.storage.put_block(members)
                         self.storage.commit(batch_id, fingerprint, end, key.pose_revision,
                                             prefix.events_from(self._saved_offset),
                                             [b for b in staged.commit_boundaries if b > self._saved_offset],
@@ -296,8 +400,11 @@ class VerifiedMapCore:
                 with self._publish:
                     if end != old.snapshot.key.end_offset:
                         self._parents[end] = old.snapshot.key.end_offset
-                    self._blocks.update(projection.blocks)
+                    self._blocks.update(projection.added_blocks)
                     self._projection = projection
+                self._derived_claims = next_derived_claims
+                self._derived_end = end
+                self._derived_synced = True
                 self._saved_offset = end
                 receipt = CommitReceipt(batch_id, end, key.pose_revision, "committed")
                 self._receipts[batch_id] = fingerprint, receipt

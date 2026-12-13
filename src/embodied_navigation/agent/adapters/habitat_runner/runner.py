@@ -35,7 +35,12 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
     render_reference_goal_image,
     run_on_sim,
 )
-from embodied_navigation.agent.adapters.habitat_runner.stepping import EpisodeStepper, SensorEpisodeStepper, SensorMapSource
+from embodied_navigation.agent.adapters.habitat_runner.stepping import (
+    EpisodeStepper,
+    SensorEpisodeStepper,
+    SensorMapSource,
+    VerifiedMapSliceProvider,
+)
 from embodied_navigation.agent.prompts import (
     build_agent_system_prompt,
     build_vlm_region_summarizer as _build_vlm_region_summarizer,
@@ -417,7 +422,11 @@ class HabitatAgentRunner:
             if sensor_mode:
                 sensor_episode.reset()
                 motion = {"primitives_used": 0, "max_prim_budget": 0}
-                provider = self.planner_slice_factory() if self.planner_slice_factory else None
+                provider = (
+                    self.planner_slice_factory()
+                    if self.planner_slice_factory
+                    else VerifiedMapSliceProvider(daemon)
+                )
                 stepper = SensorEpisodeStepper(daemon, motion, self.turn_angle_deg, self.approach_profile, provider)
             else:
                 motion = active_state
@@ -517,7 +526,11 @@ class HabitatAgentRunner:
                     self._on_sim(sim, _respawn)
                     if sensor_mode:
                         sensor_episode.reset()
-                        stepper.slice_provider = self.planner_slice_factory() if self.planner_slice_factory else None
+                        stepper.slice_provider = (
+                            self.planner_slice_factory()
+                            if self.planner_slice_factory
+                            else VerifiedMapSliceProvider(daemon)
+                        )
                 elif sub_idx > 1:
                     if not eff_memory_carryover:
                         # 冷启动消融臂在跨子任务时同步清空占据图与运动索引，但保留整集级视角入库遥测

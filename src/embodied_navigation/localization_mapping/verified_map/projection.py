@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial import ConvexHull
 
 from embodied_navigation.common.geometry.rigid import transform_points
+from ..semantic_mapping.memory_ir.codec import payload
 from ..semantic_mapping.memory_ir.events import ObservationEvent, SubmapPoseEvent
 from ..semantic_mapping.memory_ir.map_events import (
     LocalObjectMeasurementEvent, LocalRayBlockEvent, LocalSurfaceSupportEvent,
@@ -258,9 +259,12 @@ def supported(point, pieces, outer, holes, normal, *, hit):
     if outer:
         return (polygon_contains(point, outer, normal, include_boundary=hit)
                 and not any(polygon_contains(point, hole, normal, include_boundary=True) for hole in holes))
+    px, py, pz = float(point[0]), float(point[1]), float(point[2])
     for piece in pieces:
-        lo, hi = np.asarray(piece.bucket.bounds_W)
-        if np.all(point >= lo - 1e-8) and np.all(point <= hi + 1e-8):
+        lo, hi = piece.bucket.bounds_W
+        if (lo[0] - 1e-8 <= px <= hi[0] + 1e-8
+                and lo[1] - 1e-8 <= py <= hi[1] + 1e-8
+                and lo[2] - 1e-8 <= pz <= hi[2] + 1e-8):
             return True
     return False
 
@@ -275,20 +279,25 @@ def local_ring(ring, pose, fit):
     return tuple(tuple(map(float, p)) for p in local)
 
 
-def surface_vote(ray, kind, fit, pieces, outer, holes, config):
+_UNSET = object()
+
+
+def surface_vote(ray, kind, fit, pieces, outer, holes, config, *, _normal=None, _segment=_UNSET):
     if fit is None:
         return None
-    normal = np.asarray(fit.normal)
+    normal = np.asarray(fit.normal) if _normal is None else _normal
     if kind == "hit":
         end = np.asarray(ray.endpoint_W)
         distance = normal @ end + fit.offset
         if abs(distance) > ray_margin(ray, config):
             return None
         point = end - distance * normal
-        if ray.segment() is not None and (np.asarray(ray.origin_W) - point) @ normal <= 0.:
+        seg = ray.segment() if _segment is _UNSET else _segment
+        if seg is not None and (seg[0] - point) @ normal <= 0.:
             return None
     else:
-        start, direction, length = ray.segment()
+        seg = ray.segment() if _segment is _UNSET else _segment
+        start, direction, length = seg
         incidence = normal @ direction
         if abs(incidence) < 1e-6:
             return None
@@ -309,8 +318,18 @@ def voxel_record(cell, component, history, ttl):
                               until, history.evidence)
 
 
-def project_cell(cell, pieces, beams, anchors, config, ttl):
+def project_cell(cell, pieces, beams, anchors, config, ttl, *, _segment_cache=None):
     surfaces, voxels, transitions = [], [], []
+    beam_segments = None
+    if beams and _segment_cache is not None:
+        beam_segments = []
+        for ray, kind in beams:
+            rid = id(ray)
+            seg = _segment_cache.get(rid)
+            if seg is None and rid not in _segment_cache:
+                seg = ray.segment()
+                _segment_cache[rid] = seg
+            beam_segments.append((ray, kind, seg))
     for group, component, side, parts, outer, holes in oriented_groups(pieces, config):
         first = parts[0]
         moments = np.sum([p.bucket.moment10 for p in parts], axis=0)
@@ -327,8 +346,16 @@ def project_cell(cell, pieces, beams, anchors, config, ttl):
             consistent = (fit is not None and local_fit is not None
                           and np.dot(fit.normal, local_fit.normal) > .8)
             votes.extend(Vote("hit", p.source.evidence, consistent) for p in views)
-        votes.extend(v for ray, kind in beams
-                     if (v := surface_vote(ray, kind, fit, parts, outer, holes, config)) is not None)
+        if fit is not None and beams:
+            fit_normal = np.asarray(fit.normal)
+            if beam_segments is not None:
+                votes.extend(v for ray, kind, seg in beam_segments
+                             if (v := surface_vote(ray, kind, fit, parts, outer, holes, config,
+                                                   _normal=fit_normal, _segment=seg)) is not None)
+            else:
+                votes.extend(v for ray, kind in beams
+                             if (v := surface_vote(ray, kind, fit, parts, outer, holes, config,
+                                                   _normal=fit_normal)) is not None)
         hist = replay_votes(votes, config)
         sid = identifier("surface", cell, group, component, side)
         transitions.extend((sid, 0, t, hist.evidence) for t in hist.transitions)
@@ -368,6 +395,85 @@ def shape_bounds(pose, half_axes):
     return transform_bounds((tuple(-x for x in half_axes), half_axes), pose)
 
 
+def _boxes_intersect(a, b):
+    return all(a[0][i] <= b[1][i] and b[0][i] <= a[1][i] for i in range(3))
+
+
+def _box_contains(a, b):
+    return all(a[0][i] <= b[0][i] and b[1][i] <= a[1][i] for i in range(3))
+
+
+def _merge_bounds(boxes):
+    """合并多个三维包围盒为单一最小外包盒；空序列返回 None。"""
+    iterator = iter(boxes)
+    first = next(iterator, None)
+    if first is None:
+        return None
+    lx, ly, lz = first[0]
+    hx, hy, hz = first[1]
+    for lo, hi in iterator:
+        if lo[0] < lx:
+            lx = lo[0]
+        if lo[1] < ly:
+            ly = lo[1]
+        if lo[2] < lz:
+            lz = lo[2]
+        if hi[0] > hx:
+            hx = hi[0]
+        if hi[1] > hy:
+            hy = hi[1]
+        if hi[2] > hz:
+            hz = hi[2]
+    return ((float(lx), float(ly), float(lz)), (float(hx), float(hy), float(hz)))
+
+
+def _touches_boundary(box, global_box):
+    return any(box[0][i] <= global_box[0][i] or box[1][i] >= global_box[1][i] for i in range(3))
+
+
+def _transition_claims(transitions):
+    """把局部状态迁移记录编码为增量声明映射。"""
+    claims = {}
+    for target, generation, transition, evidence in transitions:
+        ref = transition.evidence
+        ids = tuple(dict.fromkeys(item.event_id for item in evidence[:transition.evidence_count]))
+        slot = (target, generation, "state_transition", ref.event_id)
+        claim_key = identifier("claim", *slot)
+        claims[claim_key] = (
+            slot, ref.observed_ns, ids,
+            {"before": transition.before, "after": transition.after, "claim_key": claim_key},
+        )
+    return claims
+
+
+def _entity_claims_map(transitions, objects):
+    """为单个实体生成状态迁移与逐出交接的全部声明。"""
+    claims = _transition_claims(transitions)
+    for obj in objects:
+        if obj.state == "evicted":
+            values = payload(obj)
+            values.pop("evidence")
+            ids = tuple(dict.fromkeys(item.event_id for item in obj.evidence))
+            slot = (obj.entity_id, obj.generation, "object_handoff", "")
+            claim_key = identifier("claim", *slot)
+            values["claim_key"] = claim_key
+            claims[claim_key] = (slot, obj.tau_last_ns, ids, values)
+    return claims
+
+
+def _diff_table_bounds(old_entries, new_entries, key_fn, changed_bounds):
+    """只比较脏域内条目，收集新增、删除或变更条目的包围盒。"""
+    before = {key_fn(value): (value, bounds) for value, bounds in old_entries}
+    after = {key_fn(value): (value, bounds) for value, bounds in new_entries}
+    for key in before.keys() | after.keys():
+        old_row, new_row = before.get(key), after.get(key)
+        if old_row != new_row:
+            if old_row is not None:
+                changed_bounds.add(old_row[1])
+            if new_row is not None:
+                changed_bounds.add(new_row[1])
+
+
 class Projection:
     """写者私有的派生块缓存；每次构建独立根，历史切片可脱离写者重放。"""
 
@@ -376,140 +482,650 @@ class Projection:
         self.cells = {}
         self.entities = {}
         self.blocks = {}
-        self.transitions = []
+        self.added_blocks = {}
+        self.added_fragments = {}
         self.snapshot = None
+        self.settings = None
+        self.source_end_offset = 0
+        self.as_of_ns = None
+        self.pose_revision_filter = None
+        self.pose_revision = 0
+        self.max_pose_published_ns = -1
+        self.has_observations = False
+        self.has_facts = False
+        self.next_event_seq = 0
+        self.source_kinds = set()
+        self.anchors = {}
+        self.pose_times = {}
+        self.pose_basis = {}
+        self.evidence_refs = {}
+        self.events_by_id = {}
+        self.event_log_index = {}
+        self.anchor_events = {}
+        self.unlocated_event_ids = set()
+        self.block_waiters = {}
+        self.empty_split_events = set()
+        self.event_piece_cells = {}
+        self.event_beam_cells = {}
+        self.cell_piece_sources = {}
+        self.cell_beam_sources = {}
+        self.cell_surfaces = {}
+        self.cell_voxels = {}
+        self.cell_bounds_box = {}
+        self.cell_claims = {}
+        self.ray_entries_by_event = {}
+        self.ray_geom_by_event = {}
+        self.ray_sample_idx_by_event = {}
+        self.ray_event_bounds_box = {}
+        self.ray_event_order = []
+        self.ray_capable_events = set()
+        self.measurements_by_entity = {}
+        self.entity_bounds = {}
+        self.entity_objects = {}
+        self.entity_tracks = {}
+        self.entity_bounds_box = {}
+        self.entity_claims = {}
+        self.claims = {}
+        self.dirty_claim_keys = None
+        self.global_bounds = None
+
+    @property
+    def transitions(self):
+        """按单元格与实体的规范顺序物化全部状态迁移记录。"""
+        items = []
+        for cell in sorted(self.cells):
+            items.extend(self.cells[cell][2][2])
+        for entity in sorted(self.entities):
+            items.extend(self.entities[entity][2])
+        return items
+
+    def can_extend(self, prefix, settings=None) -> bool:
+        """判断当前投影是否为给定日志前缀的直接祖先。"""
+        if self.snapshot is None:
+            return False
+        if settings is not None and self.settings != settings:
+            return False
+        return (
+            prefix.as_of_ns == self.as_of_ns
+            and prefix.pose_revision == self.pose_revision_filter
+            and self.source_end_offset <= prefix.end_offset
+        )
+
+    def _init_state(self, prefix, settings, previous, incremental):
+        """初始化写时复制状态，确保父投影完全不可变。"""
+        self.settings = settings
+        self.source_end_offset = prefix.end_offset
+        self.as_of_ns = prefix.as_of_ns
+        self.pose_revision_filter = prefix.pose_revision
+        self.added_blocks = {}
+        self.added_fragments = {}
+        if not incremental:
+            self.dirty_claim_keys = None
+            return 0
+        self.pose_revision = previous.pose_revision
+        self.max_pose_published_ns = previous.max_pose_published_ns
+        self.has_observations = previous.has_observations
+        self.has_facts = previous.has_facts
+        self.next_event_seq = previous.next_event_seq
+        self.source_kinds = set(previous.source_kinds)
+        self.anchors = dict(previous.anchors)
+        self.pose_times = dict(previous.pose_times)
+        self.pose_basis = dict(previous.pose_basis)
+        self.evidence_refs = dict(previous.evidence_refs)
+        self.blocks = dict(previous.blocks)
+        self.events_by_id = dict(previous.events_by_id)
+        self.event_log_index = dict(previous.event_log_index)
+        self.raw = dict(previous.raw)
+        self.anchor_events = dict(previous.anchor_events)
+        self.unlocated_event_ids = set(previous.unlocated_event_ids)
+        self.block_waiters = dict(previous.block_waiters)
+        self.empty_split_events = set(previous.empty_split_events)
+        self.event_piece_cells = dict(previous.event_piece_cells)
+        self.event_beam_cells = dict(previous.event_beam_cells)
+        self.cell_piece_sources = dict(previous.cell_piece_sources)
+        self.cell_beam_sources = dict(previous.cell_beam_sources)
+        self.cells = dict(previous.cells)
+        self.cell_surfaces = dict(previous.cell_surfaces)
+        self.cell_voxels = dict(previous.cell_voxels)
+        self.cell_bounds_box = dict(previous.cell_bounds_box)
+        self.cell_claims = dict(previous.cell_claims)
+        self.ray_entries_by_event = dict(previous.ray_entries_by_event)
+        self.ray_geom_by_event = dict(previous.ray_geom_by_event)
+        self.ray_sample_idx_by_event = dict(previous.ray_sample_idx_by_event)
+        self.ray_event_bounds_box = dict(previous.ray_event_bounds_box)
+        self.ray_event_order = list(previous.ray_event_order)
+        self.ray_capable_events = set(previous.ray_capable_events)
+        self.measurements_by_entity = dict(previous.measurements_by_entity)
+        self.entities = dict(previous.entities)
+        self.entity_bounds = dict(previous.entity_bounds)
+        self.entity_objects = dict(previous.entity_objects)
+        self.entity_tracks = dict(previous.entity_tracks)
+        self.entity_bounds_box = dict(previous.entity_bounds_box)
+        self.entity_claims = dict(previous.entity_claims)
+        self.claims = dict(previous.claims)
+        self.dirty_claim_keys = set()
+        return previous.source_end_offset
 
     def build(self, prefix, key, settings, previous=None):
-        anchors, pose_times, facts = {}, {}, []
-        has_observations = False
-        for event in prefix:
-            if isinstance(event, SubmapPoseEvent):
-                if anchors.get(event.submap_id) != event.T_world_submap:
-                    pose_times[event.submap_id] = event.published_ns
-                anchors[event.submap_id] = event.T_world_submap
-            elif isinstance(event, (LocalSurfaceSupportEvent, LocalRayBlockEvent, LocalObjectMeasurementEvent)):
-                facts.append(event)
-            elif isinstance(event, ObservationEvent):
-                has_observations = True
+        incremental = previous is not None and previous.can_extend(prefix, settings)
+        start_offset = self._init_state(prefix, settings, previous, incremental)
         origin, size, config = settings.grid_origin_W, settings.voxel_m, settings.lifecycle
-        piece_cells, beam_cells = defaultdict(list), defaultdict(list)
-        ray_entries, ray_geometry = [], []
-        measurements = defaultdict(list)
-        reasons, source_kinds = set(), set()
-        # 先登记完整前缀中的不可变块，补录的同一块可解开早期只带引用的局部簇。
-        for event in facts:
+
+        pose_changed_anchors = set()
+        new_facts = []
+        copied_anchors = set()
+        for event in prefix.events_from(start_offset):
+            if isinstance(event, SubmapPoseEvent):
+                if event.pose_revision > self.pose_revision:
+                    self.pose_revision = event.pose_revision
+                if event.published_ns > self.max_pose_published_ns:
+                    self.max_pose_published_ns = event.published_ns
+                if self.anchors.get(event.submap_id) != event.T_world_submap:
+                    self.pose_times[event.submap_id] = event.published_ns
+                    self.pose_basis[event.submap_id] = (event.published_ns, event.pose_revision)
+                    self.anchors[event.submap_id] = event.T_world_submap
+                    pose_changed_anchors.add(event.submap_id)
+            elif isinstance(event, (LocalSurfaceSupportEvent, LocalRayBlockEvent, LocalObjectMeasurementEvent)):
+                self.has_facts = True
+                new_facts.append(event)
+                ref = event.evidence
+                self.source_kinds.add(ref.source_kind)
+                self.evidence_refs[ref.event_id] = ref
+                self.events_by_id[ref.event_id] = event
+                self.event_log_index[ref.event_id] = self.next_event_seq
+                self.next_event_seq += 1
+                aid = ref.anchor_id
+                if aid not in copied_anchors:
+                    self.anchor_events[aid] = list(self.anchor_events.get(aid, ()))
+                    copied_anchors.add(aid)
+                self.anchor_events[aid].append(ref.event_id)
+            elif isinstance(event, ObservationEvent):
+                self.has_observations = True
+
+        # 先登记新增局部支持块，解锁此前因缺少成员块而挂起的事件。
+        unlocked_event_ids = set()
+        for event in new_facts:
             if isinstance(event, LocalSurfaceSupportEvent) and event.members:
                 block = event.contribution.member_block
-                if self.blocks.setdefault(block, event.members) != event.members:
-                    raise ValueError(f"conflicting member block: {block}")
-        for event in facts:
-            ref = event.evidence
-            source_kinds.add(ref.source_kind)
-            members = ()
+                existing = self.blocks.get(block)
+                if existing is not None:
+                    if existing != event.members:
+                        raise ValueError(f"conflicting member block: {block}")
+                else:
+                    self.blocks[block] = event.members
+                    self.added_blocks[block] = event.members
+                    if block in self.block_waiters:
+                        unlocked_event_ids.update(self.block_waiters.pop(block))
+
+        events_to_project = []
+        seen_project = set()
+        dirty_entities = set()
+        measurements_changed_entities = set()
+        copied_entities_meas = set()
+        copied_waiters = set()
+
+        def schedule_event(eid):
+            if eid not in seen_project:
+                seen_project.add(eid)
+                events_to_project.append(eid)
+
+        def append_entity_measurement(event):
+            entity = event.entity_id
+            if entity not in copied_entities_meas:
+                self.measurements_by_entity[entity] = list(self.measurements_by_entity.get(entity, ()))
+                copied_entities_meas.add(entity)
+            self.measurements_by_entity[entity].append(event)
+            dirty_entities.add(entity)
+            measurements_changed_entities.add(entity)
+
+        for aid in pose_changed_anchors:
+            for eid in self.anchor_events.get(aid, ()):
+                ev = self.events_by_id[eid]
+                if isinstance(ev, LocalObjectMeasurementEvent):
+                    if eid in self.unlocated_event_ids:
+                        self.unlocated_event_ids.discard(eid)
+                        append_entity_measurement(ev)
+                    else:
+                        dirty_entities.add(ev.entity_id)
+                        measurements_changed_entities.add(ev.entity_id)
+                else:
+                    schedule_event(eid)
+
+        for event in new_facts:
+            eid = event.evidence.event_id
             if isinstance(event, LocalSurfaceSupportEvent):
-                members = self.blocks.get(event.contribution.member_block, ())
-                if not members:
-                    reasons.add("unavailable_member_block")
-            pose = anchors.get(ref.anchor_id)
-            if pose is None:
-                reasons.add("unlocated_anchor")
+                block = event.contribution.member_block
+                if not self.blocks.get(block):
+                    if block not in copied_waiters:
+                        self.block_waiters[block] = set(self.block_waiters.get(block, ()))
+                        copied_waiters.add(block)
+                    self.block_waiters[block].add(eid)
+            if self.anchors.get(event.evidence.anchor_id) is None:
+                self.unlocated_event_ids.add(eid)
                 continue
             if isinstance(event, LocalObjectMeasurementEvent):
-                measurements[event.entity_id].append(event)
-                continue
-            old = previous.raw.get(ref.event_id) if previous else None
+                append_entity_measurement(event)
+            else:
+                schedule_event(eid)
+
+        for eid in unlocked_event_ids:
+            ev = self.events_by_id[eid]
+            if self.anchors.get(ev.evidence.anchor_id) is not None:
+                schedule_event(eid)
+
+        dirty_cells = set()
+        dirty_ray_events = set()
+        reprojected_ray_events = set()
+        newly_located_ray_events = []
+        changed_ray_bounds = []
+        changed_new_ray_geoms = []
+        copied_piece_cells = set()
+        copied_beam_cells = set()
+
+        def cow_cell_pieces(cell):
+            if cell not in copied_piece_cells:
+                self.cell_piece_sources[cell] = dict(self.cell_piece_sources.get(cell, ()))
+                copied_piece_cells.add(cell)
+            elif cell not in self.cell_piece_sources:
+                self.cell_piece_sources[cell] = {}
+
+        def cow_cell_beams(cell):
+            if cell not in copied_beam_cells:
+                self.cell_beam_sources[cell] = dict(self.cell_beam_sources.get(cell, ()))
+                copied_beam_cells.add(cell)
+            elif cell not in self.cell_beam_sources:
+                self.cell_beam_sources[cell] = {}
+
+        for eid in events_to_project:
+            event = self.events_by_id[eid]
+            ref = event.evidence
+            pose = self.anchors[ref.anchor_id]
+            self.unlocated_event_ids.discard(eid)
+            members = self.blocks.get(event.contribution.member_block, ()) if isinstance(event, LocalSurfaceSupportEvent) else ()
             members_known = bool(members)
-            if old is not None and old[:2] == (pose, members_known):
-                data, blocks = old[2:]
-            elif isinstance(event, LocalSurfaceSupportEvent):
+            old_raw = previous.raw.get(eid) if incremental else None
+            if old_raw is not None and old_raw[:2] == (pose, members_known):
+                continue
+
+            if isinstance(event, LocalSurfaceSupportEvent):
                 blocks = {}
                 data = surface_pieces(event, pose, origin, size, blocks, members)
+                self.raw[eid] = (pose, members_known, data, blocks)
+                for block_id, block_members in blocks.items():
+                    if block_id not in self.blocks:
+                        self.blocks[block_id] = block_members
+                        self.added_blocks[block_id] = block_members
+                        self.added_fragments[block_id] = block_members
+                if not data:
+                    self.empty_split_events.add(eid)
+                else:
+                    self.empty_split_events.discard(eid)
+                for cell in self.event_piece_cells.get(eid, ()):
+                    cow_cell_pieces(cell)
+                    self.cell_piece_sources[cell].pop(eid, None)
+                    if not self.cell_piece_sources[cell]:
+                        del self.cell_piece_sources[cell]
+                    dirty_cells.add(cell)
+                by_cell = defaultdict(list)
+                for piece in data:
+                    by_cell[piece.bucket.cell].append(piece)
+                for cell, plist in by_cell.items():
+                    cow_cell_pieces(cell)
+                    self.cell_piece_sources[cell][eid] = tuple(plist)
+                    dirty_cells.add(cell)
+                self.event_piece_cells[eid] = tuple(by_cell.keys())
             else:
                 blocks = {}
                 data = project_rays(event, pose, origin, size, config)
-            self.raw[ref.event_id] = (pose, members_known, data, blocks)
-            self.blocks.update(blocks)
-            if isinstance(event, LocalSurfaceSupportEvent):
-                if not data:
-                    reasons.add("missing_split_members")
-                for piece in data:
-                    piece_cells[piece.bucket.cell].append(piece)
-            else:
+                self.raw[eid] = (pose, members_known, data, blocks)
+                dirty_ray_events.add(eid)
+                was_located = eid in self.ray_geom_by_event
+                if was_located:
+                    reprojected_ray_events.add(eid)
+                    for _, rb in self.ray_geom_by_event[eid]:
+                        changed_ray_bounds.append(rb)
+                ev_ray_entries = []
+                ev_ray_geoms = []
+                by_cell = defaultdict(list)
+                capable = False
                 for sample, (ray, footprint) in zip(event.rays, data):
                     points = (ray.endpoint_W,) if ray.origin_W is None else (ray.origin_W, ray.endpoint_W)
                     bounds = bounds_of_points(points)
-                    projected = ProjectedRay(**vars(ref), sample_id=ray.sample_id, origin_W=ray.origin_W,
-                                             endpoint_W=ray.endpoint_W, return_kind=ray.return_kind,
-                                             range_sigma_m=ray.range_sigma_m, time_offset_ns=sample.time_offset_ns)
-                    ray_entries.append((projected, bounds))
-                    ray_geometry.append((ray, bounds))
+                    projected = ProjectedRay(
+                        **vars(ref), sample_id=ray.sample_id, origin_W=ray.origin_W,
+                        endpoint_W=ray.endpoint_W, return_kind=ray.return_kind,
+                        range_sigma_m=ray.range_sigma_m, time_offset_ns=sample.time_offset_ns,
+                    )
+                    ev_ray_entries.append((projected, bounds))
+                    ev_ray_geoms.append((ray, bounds))
+                    changed_ray_bounds.append(bounds)
+                    changed_new_ray_geoms.append((ray, bounds))
+                    if not capable and ray.segment() is not None:
+                        capable = True
                     for cell, kind in footprint:
-                        beam_cells[cell].append((ray, kind))
+                        by_cell[cell].append((ray, kind))
+                self.ray_entries_by_event[eid] = tuple(ev_ray_entries)
+                self.ray_geom_by_event[eid] = tuple(ev_ray_geoms)
+                if eid not in self.ray_sample_idx_by_event:
+                    self.ray_sample_idx_by_event[eid] = {sample.sample_id: i for i, sample in enumerate(event.rays)}
+                rbox = _merge_bounds(b for _, b in ev_ray_entries)
+                if rbox is not None:
+                    self.ray_event_bounds_box[eid] = rbox
+                else:
+                    self.ray_event_bounds_box.pop(eid, None)
+                if capable:
+                    self.ray_capable_events.add(eid)
+                else:
+                    self.ray_capable_events.discard(eid)
+                if not was_located:
+                    newly_located_ray_events.append(eid)
+                for cell in self.event_beam_cells.get(eid, ()):
+                    cow_cell_beams(cell)
+                    self.cell_beam_sources[cell].pop(eid, None)
+                    if not self.cell_beam_sources[cell]:
+                        del self.cell_beam_sources[cell]
+                    dirty_cells.add(cell)
+                for cell, blist in by_cell.items():
+                    cow_cell_beams(cell)
+                    self.cell_beam_sources[cell][eid] = tuple(blist)
+                    dirty_cells.add(cell)
+                self.event_beam_cells[eid] = tuple(by_cell.keys())
 
-        surface_entries, voxel_entries = [], []
-        for cell in sorted(piece_cells.keys() | beam_cells.keys()):
-            # 投影块的身份同时包含宿主贡献与所有经过该桶的射线，包括未动宿主的旧束。
-            pieces = tuple(piece_cells[cell])
-            beams = tuple(beam_cells[cell])
-            old = previous.cells.get(cell) if previous else None
-            if old is not None and old[:2] == (pieces, beams):
-                result = old[2]
+        if newly_located_ray_events:
+            if (not self.ray_event_order
+                    or min(self.event_log_index[e] for e in newly_located_ray_events)
+                    > self.event_log_index[self.ray_event_order[-1]]):
+                newly_located_ray_events.sort(key=self.event_log_index.__getitem__)
+                self.ray_event_order.extend(newly_located_ray_events)
             else:
-                result = project_cell(cell, pieces, beams, anchors, config, settings.recent_obstacle_ns)
+                self.ray_event_order.extend(newly_located_ray_events)
+                self.ray_event_order.sort(key=self.event_log_index.__getitem__)
+
+        segment_cache = {}
+        for cell in dirty_cells:
+            piece_map = self.cell_piece_sources.get(cell)
+            beam_map = self.cell_beam_sources.get(cell)
+            if not piece_map and not beam_map:
+                self.cells.pop(cell, None)
+                self.cell_surfaces.pop(cell, None)
+                self.cell_voxels.pop(cell, None)
+                self.cell_bounds_box.pop(cell, None)
+                old_c_claims = self.cell_claims.pop(cell, None)
+                if old_c_claims:
+                    for ck in old_c_claims:
+                        self.claims.pop(ck, None)
+                        if self.dirty_claim_keys is not None:
+                            self.dirty_claim_keys.add(ck)
+                continue
+            if not piece_map:
+                pieces = ()
+            elif len(piece_map) == 1:
+                pieces = next(iter(piece_map.values()))
+            else:
+                pieces = tuple(p for eid in sorted(piece_map, key=self.event_log_index.__getitem__)
+                               for p in piece_map[eid])
+            if not beam_map:
+                beams = ()
+            elif len(beam_map) == 1:
+                beams = next(iter(beam_map.values()))
+            else:
+                beams = tuple(b for eid in sorted(beam_map, key=self.event_log_index.__getitem__)
+                              for b in beam_map[eid])
+            old_cell = previous.cells.get(cell) if incremental else None
+            if (old_cell is not None and old_cell[:2] == (pieces, beams)
+                    and not any(p.contribution.anchor_id in pose_changed_anchors for p in pieces)):
+                result = old_cell[2]
+            else:
+                result = project_cell(cell, pieces, beams, self.anchors, config, settings.recent_obstacle_ns,
+                                      _segment_cache=segment_cache)
             self.cells[cell] = pieces, beams, result
             surfaces, voxels, transitions = result
-            self.transitions.extend(transitions)
-            surface_entries.extend((s, s.support_bounds_W) for s in surfaces)
-            voxel_entries.extend((v, cell_bounds(cell, origin, size)) for v in voxels)
-
-        beam_index = SpatialIndex(ray_geometry)
-        obj_entries = []
-        for entity, items in sorted(measurements.items()):
-            poses = tuple(anchors[m.evidence.anchor_id] for m in items)
-            # 对所有可能的融合朝向及中心取保守包络，收集包括未移动宿主在内的相交射线。
-            radius = max(np.linalg.norm(m.half_axes_m) for m in items)
-            centers = [np.asarray(p) @ np.asarray(m.T_K_object)[:, 3] for m, p in zip(items, poses)]
-            lo, hi = np.min(centers, axis=0)[:3], np.max(centers, axis=0)[:3]
-            beams = beam_index.within((lo - radius, hi + radius))
-            relevant_anchors = {m.evidence.anchor_id for m in items} | {r.evidence.anchor_id for r in beams}
-            inputs = (tuple(items), poses, beams, tuple(sorted((a, pose_times[a]) for a in relevant_anchors)))
-            old_entity = previous.entities.get(entity) if previous else None
-            if old_entity is not None and old_entity[0] == inputs:
-                objects, transitions = old_entity[1:]
+            s_entries = tuple((s, s.support_bounds_W) for s in surfaces)
+            cb = cell_bounds(cell, origin, size)
+            v_entries = tuple((v, cb) for v in voxels)
+            self.cell_surfaces[cell] = s_entries
+            self.cell_voxels[cell] = v_entries
+            cbox = _merge_bounds(b for _, b in (*s_entries, *v_entries))
+            if cbox is not None:
+                self.cell_bounds_box[cell] = cbox
             else:
-                transitions = []
-                objects = project_objects(items, anchors, beams, config=config, transition_sink=transitions)
-                objects = tuple(replace(obj, closed_learned_ns=max(
-                    obj.closed_learned_ns, *(pose_times[r.anchor_id] for r in obj.evidence)
-                )) if obj.state == "evicted" else obj for obj in objects)
-            self.entities[entity] = inputs, objects, transitions
-            self.transitions.extend(transitions)
-            obj_entries.extend((obj, shape_bounds(obj.T_W_object, obj.half_axes_m)) for obj in objects)
-        tracks = []
-        for obj, bounds in obj_entries:
-            if obj.track_ref is None or obj.state != "evicted":
-                continue
-            clear_ids = tuple(r.event_id for r in obj.evidence if r.observed_ns > obj.last_positive_ns)
-            tracks.append((DynamicTrackSnapshot(
-                obj.track_ref, obj.anchor_id, obj.state, obj.last_positive_ns, obj.closed_learned_ns,
-                obj.last_positive_ns, shape_bounds(obj.T_K_object, obj.half_axes_m),
-                (0., 0., 0.), None, (), clear_ids,
-            ), bounds))
-        bounds = [b for _, b in surface_entries + voxel_entries + obj_entries + ray_entries]
-        ray_capable = any(r.segment() is not None for r, _ in ray_geometry)
+                self.cell_bounds_box.pop(cell, None)
+            old_c_claims = self.cell_claims.get(cell, {})
+            new_c_claims = _transition_claims(transitions)
+            self.cell_claims[cell] = new_c_claims
+            if self.dirty_claim_keys is not None:
+                for ck in old_c_claims.keys() | new_c_claims.keys():
+                    if old_c_claims.get(ck) != new_c_claims.get(ck):
+                        self.dirty_claim_keys.add(ck)
+            for ck in old_c_claims:
+                if ck not in new_c_claims:
+                    self.claims.pop(ck, None)
+            self.claims.update(new_c_claims)
+
+        if self.measurements_by_entity:
+            if incremental and pose_changed_anchors:
+                for entity, old_ent in previous.entities.items():
+                    if entity not in dirty_entities and any(
+                        r.evidence.anchor_id in pose_changed_anchors for r in old_ent[0][2]
+                    ):
+                        dirty_entities.add(entity)
+            if incremental and changed_ray_bounds:
+                union_rb = _merge_bounds(changed_ray_bounds)
+                for entity, ebox in self.entity_bounds.items():
+                    if (entity not in dirty_entities and _boxes_intersect(ebox, union_rb)
+                            and any(_boxes_intersect(ebox, rb) for rb in changed_ray_bounds)):
+                        dirty_entities.add(entity)
+
+            beam_index = None
+
+            def get_beam_index():
+                nonlocal beam_index
+                if beam_index is None:
+                    all_ray_geom = []
+                    for eid in self.ray_event_order:
+                        all_ray_geom.extend(self.ray_geom_by_event[eid])
+                    beam_index = SpatialIndex(all_ray_geom, _pre_frozen=True)
+                return beam_index
+
+            for entity in sorted(dirty_entities):
+                items = self.measurements_by_entity[entity]
+                if entity in measurements_changed_entities or not incremental or entity not in previous.entities:
+                    if len(items) > 1:
+                        items.sort(key=lambda m: self.event_log_index[m.evidence.event_id])
+                    poses = tuple(self.anchors[m.evidence.anchor_id] for m in items)
+                    # 对所有可能的融合朝向及中心取保守包络，收集包括未移动宿主在内的相交射线。
+                    radius = max(np.linalg.norm(m.half_axes_m) for m in items)
+                    centers = [np.asarray(p) @ np.asarray(m.T_K_object)[:, 3] for m, p in zip(items, poses)]
+                    lo, hi = np.min(centers, axis=0)[:3], np.max(centers, axis=0)[:3]
+                    ebox = (tuple(map(float, lo - radius)), tuple(map(float, hi + radius)))
+                    self.entity_bounds[entity] = ebox
+                    beams = get_beam_index().within(ebox)
+                else:
+                    old_inputs = previous.entities[entity][0]
+                    poses = old_inputs[1]
+                    ebox = self.entity_bounds[entity]
+                    kept = [r for r in old_inputs[2] if r.evidence.event_id not in reprojected_ray_events]
+                    added = [r for r, rb in changed_new_ray_geoms if _boxes_intersect(ebox, rb)]
+                    if not added:
+                        beams = tuple(kept)
+                    else:
+                        combined = kept + added
+                        combined.sort(key=lambda r: (
+                            self.event_log_index[r.evidence.event_id],
+                            self.ray_sample_idx_by_event[r.evidence.event_id][r.sample_id],
+                        ))
+                        beams = tuple(combined)
+                relevant_anchors = {m.evidence.anchor_id for m in items} | {r.evidence.anchor_id for r in beams}
+                inputs = (tuple(items), poses, beams, tuple(sorted((a, self.pose_times[a]) for a in relevant_anchors)))
+                old_entity = previous.entities.get(entity) if incremental else None
+                if old_entity is not None and old_entity[0] == inputs:
+                    objects, transitions = old_entity[1:]
+                else:
+                    transitions = []
+                    objects = project_objects(items, self.anchors, beams, config=config, transition_sink=transitions)
+                    objects = tuple(replace(obj, closed_learned_ns=max(
+                        obj.closed_learned_ns, *(self.pose_times[r.anchor_id] for r in obj.evidence)
+                    )) if obj.state == "evicted" else obj for obj in objects)
+                self.entities[entity] = inputs, objects, transitions
+                o_entries = tuple((obj, shape_bounds(obj.T_W_object, obj.half_axes_m)) for obj in objects)
+                t_entries = tuple(
+                    (DynamicTrackSnapshot(
+                        obj.track_ref, obj.anchor_id, obj.state, obj.last_positive_ns, obj.closed_learned_ns,
+                        obj.last_positive_ns, shape_bounds(obj.T_K_object, obj.half_axes_m),
+                        (0., 0., 0.), None, (),
+                        tuple(r.event_id for r in obj.evidence if r.observed_ns > obj.last_positive_ns),
+                    ), bounds)
+                    for obj, bounds in o_entries if obj.track_ref is not None and obj.state == "evicted"
+                )
+                self.entity_objects[entity] = o_entries
+                self.entity_tracks[entity] = t_entries
+                e_bbox = _merge_bounds(b for _, b in o_entries)
+                if e_bbox is not None:
+                    self.entity_bounds_box[entity] = e_bbox
+                else:
+                    self.entity_bounds_box.pop(entity, None)
+                old_e_claims = self.entity_claims.get(entity, {})
+                new_e_claims = _entity_claims_map(transitions, objects)
+                self.entity_claims[entity] = new_e_claims
+                if self.dirty_claim_keys is not None:
+                    for ck in old_e_claims.keys() | new_e_claims.keys():
+                        if old_e_claims.get(ck) != new_e_claims.get(ck):
+                            self.dirty_claim_keys.add(ck)
+                for ck in old_e_claims:
+                    if ck not in new_e_claims:
+                        self.claims.pop(ck, None)
+                self.claims.update(new_e_claims)
+
+        if incremental and not dirty_cells:
+            surfaces_index = previous.snapshot.surfaces
+            voxels_index = previous.snapshot.voxels
+        else:
+            surface_entries, voxel_entries = [], []
+            for cell in sorted(self.cells):
+                surface_entries.extend(self.cell_surfaces[cell])
+                voxel_entries.extend(self.cell_voxels[cell])
+            surfaces_index = SpatialIndex(surface_entries, _pre_frozen=True)
+            voxels_index = SpatialIndex(voxel_entries, _pre_frozen=True)
+
+        if not self.measurements_by_entity:
+            objects_index = SpatialIndex((), _pre_frozen=True)
+            tracks_index = SpatialIndex((), _pre_frozen=True)
+        elif incremental and not dirty_entities:
+            objects_index = previous.snapshot.objects
+            tracks_index = previous.snapshot.dynamic_tracks
+        else:
+            obj_entries, tracks = [], []
+            for entity in sorted(self.entities):
+                obj_entries.extend(self.entity_objects[entity])
+                tracks.extend(self.entity_tracks[entity])
+            objects_index = SpatialIndex(obj_entries, _pre_frozen=True)
+            tracks_index = SpatialIndex(tracks, _pre_frozen=True)
+
+        if incremental and not dirty_ray_events:
+            rays_index = previous.snapshot.rays
+        else:
+            ray_entries = []
+            for eid in self.ray_event_order:
+                ray_entries.extend(self.ray_entries_by_event[eid])
+            rays_index = SpatialIndex(ray_entries, _pre_frozen=True)
+
+        if incremental and previous.global_bounds is not None:
+            old_g = previous.global_bounds
+            might_shrink = (
+                any(
+                    (old_b := previous.cell_bounds_box.get(c)) is not None
+                    and _touches_boundary(old_b, old_g)
+                    and ((new_b := self.cell_bounds_box.get(c)) is None or not _box_contains(new_b, old_b))
+                    for c in dirty_cells
+                )
+                or any(
+                    (old_b := previous.ray_event_bounds_box.get(eid)) is not None
+                    and _touches_boundary(old_b, old_g)
+                    and ((new_b := self.ray_event_bounds_box.get(eid)) is None or not _box_contains(new_b, old_b))
+                    for eid in reprojected_ray_events
+                )
+                or any(
+                    (old_b := previous.entity_bounds_box.get(e)) is not None
+                    and _touches_boundary(old_b, old_g)
+                    and ((new_b := self.entity_bounds_box.get(e)) is None or not _box_contains(new_b, old_b))
+                    for e in dirty_entities
+                )
+            )
+            if not might_shrink:
+                new_boxes = [old_g]
+                for c in dirty_cells:
+                    if c in self.cell_bounds_box:
+                        new_boxes.append(self.cell_bounds_box[c])
+                for eid in dirty_ray_events:
+                    if eid in self.ray_event_bounds_box:
+                        new_boxes.append(self.ray_event_bounds_box[eid])
+                for e in dirty_entities:
+                    if e in self.entity_bounds_box:
+                        new_boxes.append(self.entity_bounds_box[e])
+                self.global_bounds = _merge_bounds(new_boxes)
+            else:
+                self.global_bounds = _merge_bounds(
+                    (*self.cell_bounds_box.values(), *self.ray_event_bounds_box.values(),
+                     *self.entity_bounds_box.values())
+                )
+        else:
+            self.global_bounds = _merge_bounds(
+                (*self.cell_bounds_box.values(), *self.ray_event_bounds_box.values(),
+                 *self.entity_bounds_box.values())
+            )
+
+        reasons = []
+        if self.unlocated_event_ids:
+            reasons.append("unlocated_anchor")
+        if self.block_waiters:
+            reasons.append("unavailable_member_block")
+        if self.empty_split_events:
+            reasons.append("missing_split_members")
+        ray_capable = bool(self.ray_capable_events)
         if not ray_capable:
-            reasons.add("no_trusted_rays")
-        if has_observations and not facts:
-            reasons.add("legacy_observations_without_local_geometry")
-        coverage = Coverage((bounds_of_points([p for b in bounds for p in b]),) if bounds else (),
-                            tuple(sorted(source_kinds)), key.end_offset, ray_capable, tuple(sorted(reasons)))
-        self.snapshot = VerifiedMapSnapshot(
-            key, settings.frame_id, settings.clock_id, origin, size, anchors, SpatialIndex(surface_entries),
-            SpatialIndex(obj_entries), SpatialIndex(voxel_entries), SpatialIndex(ray_entries),
-            SpatialIndex(tracks), (), coverage,
+            reasons.append("no_trusted_rays")
+        if self.has_observations and not self.has_facts:
+            reasons.append("legacy_observations_without_local_geometry")
+        coverage = Coverage(
+            (self.global_bounds,) if self.global_bounds is not None else (),
+            tuple(sorted(self.source_kinds)), key.end_offset, ray_capable, tuple(sorted(reasons)),
         )
-        delta = snapshot_changes(previous.snapshot if previous else None, self.snapshot)
-        self.snapshot = replace(self.snapshot, changed_bounds_W=delta.changed_bounds_W)
+
+        if incremental:
+            changed_bounds = set()
+            for cell in dirty_cells:
+                _diff_table_bounds(previous.cell_surfaces.get(cell, ()), self.cell_surfaces.get(cell, ()),
+                                   lambda x: x.surface_id, changed_bounds)
+                _diff_table_bounds(previous.cell_voxels.get(cell, ()), self.cell_voxels.get(cell, ()),
+                                   lambda x: (x.cell, x.component_id), changed_bounds)
+            for entity in dirty_entities:
+                _diff_table_bounds(previous.entity_objects.get(entity, ()), self.entity_objects.get(entity, ()),
+                                   lambda x: (x.entity_id, x.generation), changed_bounds)
+                _diff_table_bounds(previous.entity_tracks.get(entity, ()), self.entity_tracks.get(entity, ()),
+                                   lambda x: x.instance_id, changed_bounds)
+            for eid in dirty_ray_events:
+                _diff_table_bounds(previous.ray_entries_by_event.get(eid, ()),
+                                   self.ray_entries_by_event.get(eid, ()),
+                                   lambda x: (x.event_id, x.sample_id), changed_bounds)
+            changed_bounds_W = tuple(sorted(changed_bounds))
+        elif previous is None:
+            changed_bounds_W = tuple(sorted({
+                b for _, b in (
+                    *surfaces_index.entries(), *voxels_index.entries(),
+                    *objects_index.entries(), *rays_index.entries(), *tracks_index.entries(),
+                )
+            }))
+        else:
+            changed_bounds_W = ()
+
+        self.snapshot = VerifiedMapSnapshot(
+            key, settings.frame_id, settings.clock_id, origin, size, self.anchors,
+            surfaces_index, objects_index, voxels_index, rays_index, tracks_index,
+            changed_bounds_W, coverage,
+        )
+        if not incremental and previous is not None:
+            delta = snapshot_changes(previous.snapshot, self.snapshot)
+            self.snapshot = replace(self.snapshot, changed_bounds_W=delta.changed_bounds_W)
         return self
 
 

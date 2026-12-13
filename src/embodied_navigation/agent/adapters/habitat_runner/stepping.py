@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import Any, Callable, Protocol, Sequence
 
@@ -14,7 +15,9 @@ from embodied_navigation.agent.adapters.habitat_runner.sim_helpers import (
 from embodied_navigation.agent.tools.observation_views import SURROUND_VIEW_SPECS
 from embodied_navigation.navigation.habitat_discrete import DiscreteFollower
 from embodied_navigation.planning.local_trajectory import ActionProfile, DepthSweep
+from embodied_navigation.planning.map_view import PlannerMapView
 from embodied_navigation.planning.reachability import PlanningTarget, plan_to_region
+from embodied_navigation.planning.support_layers import RobotProfile
 from embodied_navigation.planning.exploration.habitat import (
     hab_to_mem,
     mem_to_hab,
@@ -563,6 +566,132 @@ class SensorMapSource(Protocol):
     def latest(self): ...
 
 
+def _normalize_floor_snapshot(snapshot: Any) -> Any:
+    """剔除未升格地面片段与同格纯地面汇总体素，避免已验证地面自阻断。"""
+    cand_floor_sids = {
+        s.surface_id
+        for s in getattr(snapshot, "surfaces", ())
+        if getattr(s, "role", None) in ("floor", "stair_tread")
+        and getattr(s, "state", None) == "candidate"
+    }
+    non_floor_sids = {
+        s.surface_id
+        for s in getattr(snapshot, "surfaces", ())
+        if getattr(s, "role", None) not in ("floor", "stair_tread")
+    }
+    non_floor_cells = {
+        tuple(s.cell)
+        for s in getattr(snapshot, "surfaces", ())
+        if getattr(s, "role", None) not in ("floor", "stair_tread")
+    }
+    surfaces = tuple(
+        s for s in getattr(snapshot, "surfaces", ()) if s.surface_id not in cand_floor_sids
+    )
+    floor_z_ks = {
+        tuple(s.cell)[2]
+        for s in surfaces
+        if getattr(s, "role", None) in ("floor", "stair_tread")
+        and getattr(s, "state", None) == "verified"
+    }
+    filtered_voxels = []
+    for voxel in getattr(snapshot, "voxels", ()):
+        if voxel.component_id in cand_floor_sids:
+            continue
+        cell = tuple(voxel.cell)
+        if (
+            voxel.occupancy == "occupied"
+            and voxel.state == "candidate"
+            and cell[2] in floor_z_ks
+            and cell not in non_floor_cells
+            and voxel.component_id not in non_floor_sids
+        ):
+            continue
+        filtered_voxels.append(voxel)
+    return replace(snapshot, surfaces=surfaces, voxels=tuple(filtered_voxels))
+
+
+class VerifiedMapSliceProvider:
+    """将宿主 ``RGBDMapCapture`` 的已验证快照按需转换为只读 ``PlannerSlice``。"""
+
+    allow_cold_start_depth_sweep = True
+
+    def __init__(
+        self,
+        daemon: Any,
+        *,
+        radius_m: float | None = None,
+        height_m: float | None = None,
+    ) -> None:
+        self._daemon = daemon
+        episode = getattr(daemon, "episode", None)
+        profile_radius = (
+            float(radius_m)
+            if radius_m is not None
+            else float(getattr(episode, "radius_m", 0.2))
+        )
+        profile_height = (
+            float(height_m)
+            if height_m is not None
+            else float(getattr(daemon.occ_grid, "obstacle_max_h_m", 1.6))
+        )
+        self._profile = RobotProfile(radius_m=profile_radius, height_m=profile_height)
+        self._view = PlannerMapView(self._profile)
+        self._last_capture: Any = None
+        self._last_key: Any = None
+        self._cached_slice: Any = None
+        self._has_published: bool = False
+
+    def latest(self):
+        capture = getattr(self._daemon, "rgbd_capture", None)
+        if capture is None:
+            return None
+        if capture is not self._last_capture:
+            # 宿主重置世界时会重建 rgbd_capture，需同步重置增量规划视图。
+            self._view = PlannerMapView(self._profile)
+            self._last_capture = capture
+            self._last_key = None
+            self._cached_slice = None
+            self._has_published = False
+        snapshot = capture.latest()
+        if snapshot is None:
+            return None
+        if snapshot.key == self._last_key:
+            return self._cached_slice
+        has_verified_floor = any(
+            getattr(surface, "state", None) == "verified"
+            and getattr(surface, "role", None) == "floor"
+            for surface in getattr(snapshot, "surfaces", ())
+        )
+        # 冷启动尚未升格出覆盖当前立足点的已验证地面前返回 None，允许局部深度扫掠安全起步。
+        if not self._has_published and not has_verified_floor:
+            self._last_key = snapshot.key
+            self._cached_slice = None
+            return None
+        candidate_slice = self._view.update(_normalize_floor_snapshot(snapshot))
+        if not self._has_published:
+            odom = getattr(getattr(self._daemon, "episode", None), "odometry", None)
+            pose = getattr(odom, "T_episode_body", None)
+            if pose is not None:
+                pos = pose[:3, 3]
+                col = candidate_slice.columns.get(candidate_slice.cell_xy(*pos[:2]), ())
+                has_start_support = any(
+                    node.role in ("floor", "stair_tread")
+                    and abs(node.xyz[2] - float(pos[2])) <= candidate_slice.profile.max_step_up_m
+                    and node.reason in ("clear", "unknown_free_space", "unknown_overhead")
+                    for node in col
+                )
+            else:
+                has_start_support = bool(candidate_slice.columns)
+            if not has_start_support:
+                self._last_key = snapshot.key
+                self._cached_slice = None
+                return None
+        self._has_published = True
+        self._last_key = snapshot.key
+        self._cached_slice = candidate_slice
+        return self._cached_slice
+
+
 class SensorEpisodeStepper:
     """面向工具的无特权步进器，预算只含原语数，不持有宿主、私有轨迹或评分状态。"""
 
@@ -574,6 +703,11 @@ class SensorEpisodeStepper:
         profile = ActionProfile(turn_rad=math.radians(turn_angle_deg), radius_m=radius,
                                 goal_radius_m=_FOLLOWER_GOAL_RADIUS_BY_PROFILE[approach_profile])
         self.follower = DiscreteFollower(profile)
+        if slice_provider is None and (
+            getattr(daemon, "rgbd_capture", None) is not None
+            or getattr(daemon, "_owns_layout_source", False)
+        ):
+            slice_provider = VerifiedMapSliceProvider(daemon)
         self.slice_provider = slice_provider
         self._frame = None
         self._sweep = None
@@ -603,19 +737,53 @@ class SensorEpisodeStepper:
         self._sweep = DepthSweep(views, xyz, self.episode.radius_m, self.daemon.occ_grid.obstacle_max_h_m)
         self._frame = image_id
 
+    def _verified_floor_only_missing_air(self, start, end, action) -> bool:
+        """在已验证地面且无障碍前提下，允许由实时 DepthSweep 补足稀疏射线未扫过的自由空腔。"""
+        view = self.daemon.occ_grid.planner_slice
+        dyn = getattr(self.daemon.occ_grid, "_dynamic", None)
+        if view is None or (dyn is not None and dyn.predictions):
+            return False
+        a, b = start[:3, 3], end[:3, 3]
+        if action.startswith("turn_") and np.allclose(a, b, atol=1e-9):
+            col = view.columns.get(view.cell_xy(*a[:2]), ())
+            return not any(n.reason in ("static_obstacle", "dynamic_obstacle") for n in col)
+        count = max(1, math.ceil(np.linalg.norm(b - a) / (view.resolution_m * 0.4)))
+        current_z = float(a[2])
+        for xyz in np.linspace(a, b, count + 1):
+            col = view.columns.get(view.cell_xy(*xyz[:2]), ())
+            if not col:
+                return False
+            node = min(col, key=lambda item: abs(item.xyz[2] - current_z))
+            if not -view.profile.max_step_down_m <= node.xyz[2] - current_z <= view.profile.max_step_up_m:
+                return False
+            if node.reason not in ("clear", "unknown_free_space", "unknown_overhead"):
+                return False
+            current_z = float(node.xyz[2])
+        return True
+
     def sweep(self, start, end, action):
         self.refresh()
         live = self._sweep(start, end, action)
         if live == "occupied" or self.slice_provider is None:
             return live
         if self.daemon.occ_grid.planner_slice is None:
+            if getattr(self.slice_provider, "allow_cold_start_depth_sweep", False):
+                return live
             return "unknown"
         capture = self.episode.observation
-        return self.daemon.occ_grid.check_planner_step(start, end, capture.observed_ns, capture.clock_id)
+        verdict = self.daemon.occ_grid.check_planner_step(start, end, capture.observed_ns, capture.clock_id)
+        if (
+            verdict == "unknown"
+            and live == "free"
+            and getattr(self.slice_provider, "allow_cold_start_depth_sweep", False)
+            and self._verified_floor_only_missing_air(start, end, action)
+        ):
+            return "free"
+        return verdict
 
     def revalidate(self, start, end, action):
-        self.refresh(revalidate_map=True)
         self.daemon.ingest_sensor_frame(force_keyframe=False)
+        self.refresh(revalidate_map=True)
         return self.sweep(start, end, action)
 
     def _after_step(self):
@@ -627,11 +795,18 @@ class SensorEpisodeStepper:
         self.refresh(revalidate_map=True)
         view = self.daemon.occ_grid.planner_slice
         if view is None:
+            if getattr(self.slice_provider, "allow_cold_start_depth_sweep", False):
+                return tuple(float(v) for v in goal), "cold_start_depth_sweep"
             return None, "unknown_map"
         begin = tuple(pose[:3, 3])
         target = PlanningTarget("waypoint", candidates_xyz=(tuple(goal),))
         route = plan_to_region(view, begin, target, view.profile, view.key.as_of_ns)
         if route.status != "reachable":
+            if (
+                getattr(self.slice_provider, "allow_cold_start_depth_sweep", False)
+                and route.reason in ("unknown_start_support", "unknown_free_space", "unknown_overhead")
+            ):
+                return tuple(float(v) for v in goal), route.reason
             return None, route.reason
         lookahead = max(self.follower.profile.forward_m, self.follower.profile.goal_radius_m + .01)
         waypoint = next((p for p in route.waypoints_xyz if math.dist(begin, p) >= lookahead), goal)
