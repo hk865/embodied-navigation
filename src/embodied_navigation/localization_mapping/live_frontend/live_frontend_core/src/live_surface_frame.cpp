@@ -37,7 +37,8 @@ void LiveSurfaceFrame::prepare(const Snapshot *snapshot, int64_t scan_ns) {
         const Eigen::Map<const Vec> low(surface.bounds_min), high(surface.bounds_max);
         const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> cov(surface.plane_cov);
         const double length = normal.norm();
-        if (!(surface.static_prior > 0.5 && surface.static_prior <= 1.0) ||
+        // 0.5 为无语义标注纯几何验证面的中性先验，仅过滤 < 0.5 的可动/动态先验面片。
+        if (!(surface.static_prior >= 0.5 && surface.static_prior <= 1.0) ||
             !std::isfinite(length) || length < 1e-6 || !std::isfinite(surface.offset_W) ||
             !center.allFinite() || !low.allFinite() || !high.allFinite() ||
             (low.array() > high.array()).any() || (low.array() < high.array()).count() < 2 ||

@@ -69,6 +69,12 @@ int main(int argc, char **argv) {
     invalid = snapshot;
     invalid.surfaces[0].static_prior = .5;
     frame.prepare(&invalid, scan_ns);
+    const auto neutral = priors({{candidate}}, {0});
+    assert(neutral.size() == 1);
+    assert(std::abs(neutral.front().variance - (.06 * .06 + .002) / .5) < 1e-10);
+    invalid = snapshot;
+    invalid.surfaces[0].static_prior = .4;
+    frame.prepare(&invalid, scan_ns);
     assert(empty());
     invalid = snapshot;
     invalid.surfaces[0].normal_xyz[0] = 0;

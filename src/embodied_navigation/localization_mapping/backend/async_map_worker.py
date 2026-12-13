@@ -6,9 +6,12 @@ from collections import deque
 from dataclasses import dataclass
 import hashlib
 import math
+import multiprocessing as mp
 from pathlib import Path
+import queue
 import threading
 import time
+import types
 from typing import Any
 
 import numpy as np
@@ -22,6 +25,46 @@ from ...perception.dynamic_lidar_filter import (
 )
 from .keyframes import Keyframe
 from .map_core_bridge import BeamEvidence, build_frame_batch, capture_anchor
+
+
+@dataclass(frozen=True)
+class _PlainPoseHealth:
+    """跨进程边界的可序列化位姿健康快照，避免 MappingProxyType 无法 pickle。"""
+
+    needs_active_loop: bool
+    valid_until_ns: int | None
+    covariance_valid: bool
+    degradation_type: str | None
+    tracking_status_after_aid: str | None
+    T_world_body: tuple[tuple[float, ...], ...]
+    payload_dict: dict[str, Any]
+
+    @classmethod
+    def from_pose_health(cls, pose_health: Any) -> _PlainPoseHealth | None:
+        """从 PoseHealth 实例构造纯 Python 可序列化副本。"""
+        if pose_health is None:
+            return None
+        if isinstance(pose_health, cls):
+            return pose_health
+        payload = pose_health.as_dict() if hasattr(pose_health, "as_dict") else {}
+        t_wb = np.asarray(getattr(pose_health, "T_world_body", np.eye(4)), dtype=np.float64)
+        return cls(
+            needs_active_loop=bool(getattr(pose_health, "needs_active_loop", False)),
+            valid_until_ns=(
+                None
+                if getattr(pose_health, "valid_until_ns", None) is None
+                else int(pose_health.valid_until_ns)
+            ),
+            covariance_valid=bool(getattr(pose_health, "covariance_valid", False)),
+            degradation_type=getattr(pose_health, "degradation_type", None),
+            tracking_status_after_aid=getattr(pose_health, "tracking_status_after_aid", None),
+            T_world_body=tuple(tuple(float(v) for v in row) for row in t_wb),
+            payload_dict=dict(payload),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """返回与 PoseHealth.as_dict() 一致的普通字典。"""
+        return dict(self.payload_dict)
 
 
 @dataclass(frozen=True)
@@ -52,7 +95,7 @@ class AsyncVerifiedMapWorker:
         frontend_features_shm: Path | None = None,
         planner_mailbox: Path | None = None,
         planner_slice_interval_s: float = 15.0,
-        max_queue: int = 64,
+        max_queue: int = 6,
         ray_voxel_m: float = 0.20,
         max_rays: int = 1024,
         heartbeat_period_ns: int = 200_000_000,
@@ -172,15 +215,14 @@ class AsyncVerifiedMapWorker:
                 self._lvft_path is not None
                 and self._latest_odom_stamp_ns is not None
                 and self._last_lvft_as_of_ns >= 0
-                and (self._latest_odom_stamp_ns - self._last_lvft_as_of_ns) >= self._heartbeat_period_ns
                 and self._latest_pose_health is not None
-                and (
-                    self._latest_pose_health.valid_until_ns is None
-                    or self._latest_odom_stamp_ns <= self._latest_pose_health.valid_until_ns
-                )
             ):
-                self._pending_heartbeat = True
-                self._cond.notify()
+                target_ns = self._latest_odom_stamp_ns
+                if self._latest_pose_health.valid_until_ns is not None:
+                    target_ns = min(target_ns, int(self._latest_pose_health.valid_until_ns))
+                if (target_ns - self._last_lvft_as_of_ns) >= self._heartbeat_period_ns:
+                    self._pending_heartbeat = True
+                    self._cond.notify()
 
     def status(self) -> dict[str, Any]:
         """返回异步工作线程队列与发布状态摘要。"""
@@ -247,11 +289,12 @@ class AsyncVerifiedMapWorker:
                     self._cond.wait(timeout=0.5)
                 if self._stop and self._stop_deadline is not None and time.monotonic() >= self._stop_deadline:
                     return
-                if self._queue:
-                    item = self._queue.popleft()
-                elif self._pending_heartbeat and not self._stop:
+                # 优先执行 <1ms 的 LVFT 心跳保鲜，避免队列积压饿死前端时效门。
+                if self._pending_heartbeat and not self._stop:
                     do_heartbeat = True
                     self._pending_heartbeat = False
+                elif self._queue:
+                    item = self._queue.popleft()
                 elif self._stop:
                     return
             if item is not None:
@@ -382,11 +425,14 @@ class AsyncVerifiedMapWorker:
         located = correction is not None and not lost
         transform = np.eye(4) if correction is None else correction
 
-        # 当当前里程计时间戳仍在 pose_health 有效期内，同步刷新 SHM 时戳使前端 1.0s 时效门保持开启。
+        # 当里程计时间戳推进时，在 pose_health.valid_until_ns 上界内同步刷新 LVFT 时戳。
         effective_ns = snapshot.key.as_of_ns
-        if odom_stamp_ns is not None and odom_stamp_ns > effective_ns:
-            if pose_health is None or pose_health.valid_until_ns is None or odom_stamp_ns <= pose_health.valid_until_ns:
-                effective_ns = int(odom_stamp_ns)
+        if odom_stamp_ns is not None:
+            target_ns = int(odom_stamp_ns)
+            if pose_health is not None and pose_health.valid_until_ns is not None:
+                target_ns = min(target_ns, int(pose_health.valid_until_ns))
+            if target_ns > effective_ns:
+                effective_ns = target_ns
 
         flags = 0 if located else HEALTH_TRANSFORM_INVALID
         if lost:
@@ -456,3 +502,297 @@ class AsyncVerifiedMapWorker:
         except (OSError, ValueError, RuntimeError, TypeError) as exc:
             with self._cond:
                 self._planner_last_error = f"{type(exc).__name__}: {exc}"
+
+
+def _process_worker_main(
+    verified_map_dir: str,
+    map_id: str,
+    session_id: str,
+    world_frame: str,
+    config_path: str | None,
+    config_obj: Any,
+    frontend_features_shm: str | None,
+    planner_mailbox: str | None,
+    planner_slice_interval_s: float,
+    max_queue: int,
+    ray_voxel_m: float,
+    max_rays: int,
+    heartbeat_period_ns: int,
+    cmd_queue: Any,
+    status_queue: Any,
+) -> None:
+    """独立子进程入口：隔离 VerifiedMapCore 纯 Python 计算，消除主进程 GIL 争用。"""
+    from .backend import BackendConfig
+    from .map_core_bridge import open_runtime_map_bridge
+    from ..verified_map import VerifiedMapCore
+
+    def _emit_status(payload: dict[str, Any]) -> None:
+        while True:
+            try:
+                status_queue.put_nowait(payload)
+                return
+            except queue.Full:
+                try:
+                    status_queue.get_nowait()
+                except queue.Empty:
+                    return
+
+    cfg = (
+        config_obj
+        if config_obj is not None
+        else (BackendConfig() if config_path is None else BackendConfig.from_json(Path(config_path)))
+    )
+    args = types.SimpleNamespace(
+        verified_map_dir=Path(verified_map_dir),
+        map_id=map_id,
+        session_id=session_id,
+        world_frame=world_frame,
+        prior_map=None,
+    )
+    bridge = None
+    worker = None
+    try:
+        bridge = open_runtime_map_bridge(args, VerifiedMapCore)
+        worker = AsyncVerifiedMapWorker(
+            bridge,
+            config=cfg,
+            world_frame=world_frame,
+            frontend_features_shm=None if frontend_features_shm is None else Path(frontend_features_shm),
+            planner_mailbox=None if planner_mailbox is None else Path(planner_mailbox),
+            planner_slice_interval_s=planner_slice_interval_s,
+            max_queue=max_queue,
+            ray_voxel_m=ray_voxel_m,
+            max_rays=max_rays,
+            heartbeat_period_ns=heartbeat_period_ns,
+        )
+        _emit_status(worker.status())
+        last_push_s = time.monotonic()
+        close_timeout = 3.0
+        running = True
+        while running:
+            batch = []
+            try:
+                batch.append(cmd_queue.get(timeout=0.1))
+                while len(batch) < 64:
+                    batch.append(cmd_queue.get_nowait())
+            except queue.Empty:
+                pass
+
+            latest_state = None
+            for kind, payload in batch:
+                if kind == "state":
+                    latest_state = payload
+                elif kind == "kf":
+                    if latest_state is not None:
+                        worker.update_runtime_state(**latest_state)
+                        latest_state = None
+                    worker.enqueue_keyframe(**payload)
+                elif kind == "flush":
+                    worker.flush_final_poses(**payload)
+                elif kind == "close":
+                    close_timeout = float(payload)
+                    running = False
+            if latest_state is not None:
+                worker.update_runtime_state(**latest_state)
+
+            now = time.monotonic()
+            if (now - last_push_s) >= 0.1 or not running:
+                _emit_status(worker.status())
+                last_push_s = now
+
+        worker.close(timeout_s=max(0.5, close_timeout - 0.5))
+        _emit_status(worker.status())
+    except Exception as exc:
+        _emit_status({
+            "enqueued": 0,
+            "processed": 0,
+            "pending": 0,
+            "dropped_backlog": 0,
+            "last_error": f"{type(exc).__name__}: {exc}",
+            "last_lvft_generation": 0,
+            "last_surfaces": 0,
+            "planner_published": 0,
+            "planner_last_error": None,
+        })
+        if worker is not None:
+            worker.close(timeout_s=1.0)
+        elif bridge is not None:
+            bridge.close()
+
+
+class ProcessVerifiedMapWorker:
+    """多进程封装：与 AsyncVerifiedMapWorker 同接口，将慢速地图校验迁出 BackendNode GIL。"""
+
+    def __init__(
+        self,
+        *,
+        verified_map_dir: Path,
+        map_id: str,
+        session_id: str,
+        world_frame: str = "map",
+        config_path: Path | None = None,
+        config: Any = None,
+        frontend_features_shm: Path | None = None,
+        planner_mailbox: Path | None = None,
+        planner_slice_interval_s: float = 15.0,
+        max_queue: int = 6,
+        ray_voxel_m: float = 0.20,
+        max_rays: int = 1024,
+        heartbeat_period_ns: int = 200_000_000,
+    ) -> None:
+        ctx = mp.get_context("spawn")
+        self._cmd_queue = ctx.Queue(maxsize=256)
+        self._status_queue = ctx.Queue(maxsize=4)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._dropped_ipc = 0
+        self._cached_status: dict[str, Any] = {
+            "enqueued": 0,
+            "processed": 0,
+            "pending": 0,
+            "dropped_backlog": 0,
+            "last_error": None,
+            "last_lvft_generation": 0,
+            "last_surfaces": 0,
+            "planner_published": 0,
+            "planner_last_error": None,
+        }
+        self._proc = ctx.Process(
+            target=_process_worker_main,
+            args=(
+                str(verified_map_dir),
+                str(map_id),
+                str(session_id),
+                str(world_frame),
+                None if config_path is None else str(config_path),
+                config if config_path is None else None,
+                None if frontend_features_shm is None else str(frontend_features_shm),
+                None if planner_mailbox is None else str(planner_mailbox),
+                float(planner_slice_interval_s),
+                int(max_queue),
+                float(ray_voxel_m),
+                int(max_rays),
+                int(heartbeat_period_ns),
+                self._cmd_queue,
+                self._status_queue,
+            ),
+            name="verified_map_worker_proc",
+            daemon=True,
+        )
+        self._proc.start()
+
+    def _send(self, kind: str, payload: Any) -> bool:
+        try:
+            self._cmd_queue.put_nowait((kind, payload))
+            return True
+        except (queue.Full, ValueError, OSError):
+            self._dropped_ipc += 1
+            return False
+
+    def _drain_status(self) -> None:
+        while True:
+            try:
+                latest = self._status_queue.get_nowait()
+                if isinstance(latest, dict):
+                    self._cached_status = latest
+            except (queue.Empty, EOFError, ValueError, OSError):
+                return
+
+    def enqueue_keyframe(
+        self,
+        keyframe: Keyframe,
+        world_poses: dict[tuple, np.ndarray],
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+        available_ns: int | None = None,
+    ) -> None:
+        """非阻塞转发关键帧载荷至子进程。"""
+        with self._lock:
+            if self._closed:
+                return
+            kf_copy = Keyframe(
+                key=keyframe.key,
+                stamp_ns=int(keyframe.stamp_ns),
+                T_odom_body=np.array(keyframe.T_odom_body, dtype=np.float64, copy=True),
+                T_body_lidar=np.array(keyframe.T_body_lidar, dtype=np.float64, copy=True),
+                points_lidar=np.array(keyframe.points_lidar, dtype=np.float64, copy=True),
+                covariance_6x6=None,
+            )
+            poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
+            t_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+            self._send("kf", {
+                "keyframe": kf_copy,
+                "world_poses": poses_copy,
+                "T_world_odom": t_copy,
+                "pose_health": _PlainPoseHealth.from_pose_health(pose_health),
+                "available_ns": available_ns,
+            })
+
+    def update_runtime_state(
+        self,
+        *,
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+        odom_stamp_ns: int | None,
+        odom_pose_raw: np.ndarray | None,
+    ) -> None:
+        """非阻塞同步最新里程计戳与校正矩阵至子进程。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._send("state", {
+                "T_world_odom": None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True),
+                "pose_health": _PlainPoseHealth.from_pose_health(pose_health),
+                "odom_stamp_ns": None if odom_stamp_ns is None else int(odom_stamp_ns),
+                "odom_pose_raw": None if odom_pose_raw is None else np.array(odom_pose_raw, dtype=np.float64, copy=True),
+            })
+
+    def status(self) -> dict[str, Any]:
+        """读取子进程最近上报的工作状态摘要。"""
+        with self._lock:
+            self._drain_status()
+            out = dict(self._cached_status)
+            if self._dropped_ipc > 0:
+                out["dropped_ipc"] = self._dropped_ipc
+            return out
+
+    def flush_final_poses(
+        self,
+        world_poses: dict[tuple, np.ndarray],
+        T_world_odom: np.ndarray | None,
+        pose_health: Any,
+    ) -> None:
+        """通知子进程更新全局 finalize 后的最终位姿。"""
+        with self._lock:
+            if self._closed:
+                return
+            poses_copy = {k: np.array(v, dtype=np.float64, copy=True) for k, v in world_poses.items()}
+            t_copy = None if T_world_odom is None else np.array(T_world_odom, dtype=np.float64, copy=True)
+            self._send("flush", {
+                "world_poses": poses_copy,
+                "T_world_odom": t_copy,
+                "pose_health": _PlainPoseHealth.from_pose_health(pose_health),
+            })
+
+    def close(self, *, timeout_s: float = 5.0) -> None:
+        """有界等待子进程排空退出；超时后强制终止以防阻塞主节点收尾。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        total = max(0.5, float(timeout_s))
+        try:
+            self._cmd_queue.put(("close", total), timeout=0.5)
+        except (queue.Full, ValueError, OSError):
+            pass
+        self._proc.join(timeout=total)
+        if self._proc.is_alive():
+            self._proc.terminate()
+            self._proc.join(timeout=1.0)
+        self._drain_status()
+        for q in (self._cmd_queue, self._status_queue):
+            try:
+                q.close()
+                q.join_thread()
+            except (ValueError, OSError):
+                pass

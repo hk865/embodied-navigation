@@ -9,7 +9,10 @@ import unittest
 
 import numpy as np
 
-from embodied_navigation.localization_mapping.backend.async_map_worker import AsyncVerifiedMapWorker
+from embodied_navigation.localization_mapping.backend.async_map_worker import (
+    AsyncVerifiedMapWorker,
+    ProcessVerifiedMapWorker,
+)
 from embodied_navigation.localization_mapping.backend.backend import BackendConfig, SlamBackend
 from embodied_navigation.localization_mapping.backend.keyframes import Keyframe
 from embodied_navigation.localization_mapping.backend.map_core_bridge import MapCoreBridge
@@ -205,3 +208,142 @@ class AsyncMapWorkerTests(unittest.TestCase):
                 self.assertTrue(bool(snap["health_flags"] & HEALTH_DEGRADED_VIO))
             finally:
                 worker.close(timeout_s=5.0)
+
+    def test_heartbeat_clamps_effective_ns_to_pose_health_valid_until_ns(self):
+        """里程计时间戳超过 valid_until_ns 时，LVFT 心跳应诚实钳位到 valid_until_ns 且保持健康位。"""
+        cfg = BackendConfig(planar_ba_enabled=False)
+        pts = _planar_room_points(200)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vm_dir = root / "verified_map"
+            shm_path = root / "live_frontend_features.shm"
+            core = VerifiedMapCore(
+                "test_map",
+                "sess_clamp",
+                storage_dir=vm_dir,
+                frame_id="map",
+                clock_id="sensor",
+                storage_mode="async_pack",
+                config=LifecycleConfig(verify_hits=2, verify_span_ns=200_000_000, verify_odds=1.5),
+            )
+            bridge = MapCoreBridge.with_available_layout(core, core)
+            backend = SlamBackend(cfg, map_bridge=None, frame_id="map")
+            worker = AsyncVerifiedMapWorker(
+                bridge,
+                config=cfg,
+                frontend_features_shm=shm_path,
+                ray_voxel_m=0.20,
+                max_rays=512,
+                heartbeat_period_ns=150_000_000,
+            )
+            try:
+                base_ns = 40_000_000_000
+                kf = _make_keyframe(1, base_ns, pts, with_cov=True)
+                ev = backend.ingest(kf)
+                self.assertNotIn("error", ev)
+                valid_until = base_ns + 500_000_000
+                bounded_health = PoseHealth(
+                    stamp_ns=base_ns,
+                    available_ns=base_ns,
+                    valid_until_ns=valid_until,
+                    epoch=1,
+                    pose_revision=1,
+                    frame_id="map",
+                    T_world_body=tuple(tuple(float(v) for v in row) for row in np.eye(4)),
+                    covariance_6x6=tuple((np.eye(6) * 1e-4).reshape(-1).tolist()),
+                    covariance_valid=True,
+                )
+                worker.enqueue_keyframe(
+                    kf,
+                    backend.map.poses,
+                    backend.T_world_odom,
+                    bounded_health,
+                    kf.stamp_ns,
+                )
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if worker.status()["processed"] >= 1:
+                        break
+                    time.sleep(0.02)
+                reader = LiveFrontendFeaturesShm(shm_path, readonly=True)
+                self.addCleanup(reader.close)
+                snap1 = reader.read_latest()
+                self.assertIsNotNone(snap1)
+
+                # 推送超出 valid_until_ns 的新里程计时间戳，验证写入被钳位至 valid_until。
+                worker.update_runtime_state(
+                    T_world_odom=backend.T_world_odom,
+                    pose_health=bounded_health,
+                    odom_stamp_ns=valid_until + 400_000_000,
+                    odom_pose_raw=np.eye(4),
+                )
+                deadline_hb = time.monotonic() + 3.0
+                snap2 = None
+                while time.monotonic() < deadline_hb:
+                    cand = reader.read_latest()
+                    if cand is not None and cand["generation"] > snap1["generation"]:
+                        snap2 = cand
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(snap2)
+                self.assertEqual(snap2["as_of_ns"], valid_until)
+                self.assertEqual(snap2["health_flags"], HEALTH_COVARIANCE_VALID)
+            finally:
+                worker.close(timeout_s=5.0)
+
+    def test_process_verified_map_worker_publishes_lvft_and_closes_fast(self):
+        """子进程工作器应在独立 GIL 中完成关键帧入库、发布健康 LVFT 并在 5 秒内平滑退出。"""
+        cfg = BackendConfig(planar_ba_enabled=False)
+        pts = _planar_room_points(200)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vm_dir = root / "verified_map"
+            shm_path = root / "live_frontend_features.shm"
+            backend = SlamBackend(cfg, map_bridge=None, frame_id="map")
+            worker = ProcessVerifiedMapWorker(
+                verified_map_dir=vm_dir,
+                map_id="test_proc_map",
+                session_id="sess_proc",
+                world_frame="map",
+                config=cfg,
+                frontend_features_shm=shm_path,
+                ray_voxel_m=0.20,
+                max_rays=512,
+                heartbeat_period_ns=150_000_000,
+            )
+            try:
+                base_ns = 50_000_000_000
+                for seq in range(1, 4):
+                    kf = _make_keyframe(seq, base_ns + seq * 350_000_000, pts, with_cov=True)
+                    ev = backend.ingest(kf)
+                    self.assertNotIn("error", ev)
+                    worker.enqueue_keyframe(
+                        kf,
+                        backend.map.poses,
+                        backend.T_world_odom,
+                        backend.pose_health,
+                        kf.stamp_ns,
+                    )
+
+                deadline = time.monotonic() + 15.0
+                st = worker.status()
+                while time.monotonic() < deadline:
+                    st = worker.status()
+                    if st["processed"] >= 3:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(st["processed"], 3)
+                self.assertIsNone(st["last_error"])
+
+                reader = LiveFrontendFeaturesShm(shm_path, readonly=True)
+                self.addCleanup(reader.close)
+                snap = reader.read_latest()
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap["health_flags"], HEALTH_COVARIANCE_VALID)
+                self.assertGreater(len(snap["surfaces"]), 0)
+
+                worker.flush_final_poses(backend.map.poses, backend.T_world_odom, backend.pose_health)
+            finally:
+                t_close = time.perf_counter()
+                worker.close(timeout_s=5.0)
+                self.assertLess(time.perf_counter() - t_close, 5.0)

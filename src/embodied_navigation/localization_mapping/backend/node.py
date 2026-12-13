@@ -46,7 +46,7 @@ from embodied_navigation.common.runtime_io import atomic_write_text
 
 from ...perception.dynamic_lidar_filter import Se3Trajectory
 from . import accel
-from .async_map_worker import AsyncVerifiedMapWorker
+from .async_map_worker import ProcessVerifiedMapWorker
 from .backend import BackendConfig, SlamBackend
 from .keyframes import read_keyframe, ready_directories
 from .map_store import MapStore
@@ -700,19 +700,21 @@ def main(argv=None) -> int:
                 raise
             print("共享地图实现尚未安装，原始扫描将保留在队列中。", file=sys.stderr)
         else:
-            bridge = open_runtime_map_bridge(args, VerifiedMapCore)
-    if bridge is not None and args.prior_map is None:
-        async_worker = AsyncVerifiedMapWorker(
-            bridge,
-            config=config,
-            world_frame=args.world_frame,
-            frontend_features_shm=args.frontend_features_shm,
-            planner_mailbox=args.planner_mailbox,
-            planner_slice_interval_s=args.planner_slice_interval_s,
-        )
-        backend = SlamBackend(config, prior_map=prior, map_bridge=None, frame_id=args.world_frame)
-    else:
-        backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
+            if args.prior_map is None:
+                async_worker = ProcessVerifiedMapWorker(
+                    verified_map_dir=args.verified_map_dir,
+                    map_id=args.map_id,
+                    session_id=args.session_id,
+                    world_frame=args.world_frame,
+                    config_path=args.config,
+                    config=config,
+                    frontend_features_shm=args.frontend_features_shm,
+                    planner_mailbox=args.planner_mailbox,
+                    planner_slice_interval_s=args.planner_slice_interval_s,
+                )
+            else:
+                bridge = open_runtime_map_bridge(args, VerifiedMapCore)
+    backend = SlamBackend(config, prior_map=prior, map_bridge=bridge, frame_id=args.world_frame)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = BackendNode(args, backend, async_map_worker=async_worker)
     executor = MultiThreadedExecutor(num_threads=2)
@@ -844,7 +846,7 @@ def main(argv=None) -> int:
         if async_worker is not None:
             try:
                 async_worker.flush_final_poses(backend.map.poses, backend.T_world_odom, backend.pose_health)
-                async_worker.close(timeout_s=10.0)
+                async_worker.close(timeout_s=5.0)
             except Exception as error:
                 err = f"{type(error).__name__}: {error}"
                 backend.last_error = err
