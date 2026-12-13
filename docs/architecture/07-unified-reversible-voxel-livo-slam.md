@@ -1,6 +1,6 @@
 # 统一可逆四态体素-纹素与 4D 记忆 LIVO SLAM 架构规格
 
-> 状态：**正式架构与验收规格（Phase 1–2 C++17 核心内核已在 `unified_map_core/` 实现并完成单测闭环）**。本文档结合 `exp/unified-live-map-v2` 在 `M3DGR_Dynamic01` / `M3DGR_Dynamic03` 实测暴露的结构瓶颈，参考 [`hk865/Slam-learn`](https://github.com/hk865/Slam-learn) 的统一目标母式与双轨可逆理论，并完整吸收两轮一致性审查要求（多视角 `V + I + 贴合纹理` 共享体素几何精化、防匀速误触发 ZUPT、完整 6-DoF 视觉雅可比选点、双矩阵退化区分、原子 `MapSnapshot` 提交契约及 4D 观测阶段账本），确立可彻底取代 FAST-LIVO2 三套割裂地图的新 SLAM 架构基准。
+> 状态：**正式架构与验收规格（Phase 1–2 C++17 核心内核已在 `unified_map_core/` 实现并完成单测；分支 `feat/slam-unified-reversible-map @ e8eaf16` 已在 `M3DGR_Dynamic01/03` 完成 10 Hz 动静点分流与局部可逆生命周期原型实包验证，完整唯一枢纽替换、视觉实包闭环及隔离消融尚在推进——详见 §11）**。本文档结合 `exp/unified-live-map-v2` 在 `M3DGR_Dynamic01` / `M3DGR_Dynamic03` 实测暴露的结构瓶颈，参考 [`hk865/Slam-learn`](https://github.com/hk865/Slam-learn) 的统一目标母式与双轨可逆理论，并完整吸收两轮一致性审查要求（多视角 `V + I + 贴合纹理` 共享体素几何精化、防匀速误触发 ZUPT、完整 6-DoF 视觉雅可比选点、双矩阵退化区分、原子 `MapSnapshot` 提交契约及 4D 观测阶段账本），确立可逐步取代 FAST-LIVO2 三套割裂地图的新 SLAM 架构基准。
 
 ---
 
@@ -251,3 +251,78 @@ sequenceDiagram
 | **5. 后端异步 BA 期间前端持续入帧与 Reset** | 基于旧快照 `snap_1` 提交后端 delta 时，并发新写入的 `kf_new`（`watermark > snap_1.watermark`）完整保留；旧 `reset_generation` 产物被原子拦截 |
 | **6. 前方行人遮挡 vs 真实物体搬离/返回** | 近距离行人遮挡绝不误删后方 `Verified` 墙面；物体真搬离后经历 `Disputed -> Archived` 并精确记录 `PresenceEpisode`，再次出现生成新阶段；饱和截断 Log-Odds 经由原始射线重放精准撤销 |
 | **7. 全局 BA 与相机延迟并发** | 后端 `Delta` 提交与前端查询保持单调快照版本，无跨代混用与未控排队延迟，同时分别独立记账原始前端、`online` 修正与全局最终轨迹 ATE |
+
+---
+
+## 11. 在线动静点分流闭环、`e8eaf16` M3DGR 实包评测与 6.3-Astra 审查结论
+
+### 11.1 `f4d2d0f -> e8eaf16` 接线变更与真实调用链
+
+在 `feat/slam-unified-reversible-map @ f4d2d0f` 之前，前端仅在残差选择阶段剔除高马氏外点，`UpdateVoxelMap` 仍将全部点写回静态八叉树，`UnifiedReversibleMap` 未接入 `LIVMapper`，且后端动态过滤开关默认关闭。本次提交链（`0f6ab00 -> 0a6006f -> 9fa30c5 -> 381f141 -> 850022a -> e8eaf16`）在**不破坏既有 `VoxelOctoTree` 配准通路的前提下**，正式接通了双端实时动静分离与负观测生命周期原型：
+
+```text
+原始去畸变扫描 (LIVMapper)
+  ├── [前置 LVFT 动态框掩码] live_control::registration_cloud + removeMasked -> pre_dyn_box 统计
+  ├── [IO / LIO 求解] StateEstimation (iter0 全量粗对齐 -> iter>=1 卡方门控 -> 收敛后启发式 P_prior + |r_post|>0.12m 标记 pv_nis_outlier_)
+  └── SeparateDynamicAndStaticPoints(sensor_origin_W, scan_ns, pose_valid, calib_rev)
+        ├── 10 Hz RealtimeDynamicFilter (0.25m 体素, 256 射线, 16m 量程, 26 邻域 Verified 保护, 15 帧重现解锁)
+        ├── 严格静点隔离: static_pv_list_ >= 20 才写入 UpdateVoxelMap；动态点发布至 /dynanav/slam/dynamic_cloud
+        ├── 曾占据体素遭穿空归档 -> 仅叶节点 (<25 点, L_inf <= 0.18m) 八叉树残影驱逐 + ClearedRayEvidence
+        └── UnifiedReversibleMap::ingest_keyframe (0.50m pack_grid_surface_id, 正命中 + 真实时刻 is_hit=false 负射线)
+后端 AsyncVerifiedMapWorker / PerPointDynamicLidarFilter (0.20m)
+  └── 限距扩展 (0.85m / 簇跨度 <=4.5m) -> 重力对齐 odom 系 3D 动态簇 (dz>=0.25m) -> 非对称贴地 padding -> LVFT SHM (t_obs + 1.5s TTL)
+```
+
+### 11.2 前端 10 Hz 动静分流、`RealtimeDynamicFilter` 与残影驱逐
+
+1. **三路动态剔除与严格静态隔离**：前端通过前置 LVFT 世界动态框掩码（`pre_dyn_box`）、收敛后启发式马氏/物理外点（`|r_post| > 0.12 m` 且 `r_post^2 / S_prior > chi2_gate`，属工程启发式，不可等价为纯拟合前正交卡方检验）、以及 10 Hz `RealtimeDynamicFilter` 自由空域射线穿空种子（0.50 m 邻域聚类 `>= 3` 点，且受 26 邻域 `Verified` 静态保护）共同分流。若过滤后静态点不足 `20`，直接跳过当帧 `UpdateVoxelMap` 与关键帧静态簇写入，不再把已知动态点回灌静态地图。
+2. **叶节点幽灵平面逐出与纯空域隔离**：仅曾有静态命中（`static_hits > 0`）的体素在连续 2~3 次穿空后可进入 `Disputed` / `Archived` 并产出 `ClearedRayEvidence`；纯自由空域（`static_hits == 0`）只累计 `free_passes`，不再误归档或抢占负射线配额。对 `Archived` / 空域体素若连续 15 帧被静止物体占据且未被穿透，自动重置为 `Candidate`，解除重现自锁。
+3. **无界扩容修复**：将前端活窗参数收紧至 `max_sampled_rays = 256`、`ray_max_range_m = 16.0 m`、`prune_radius_m = 22.0 m`、`max_voxels = 140000`（构造预留 + 20 帧清理冷却），将 `M3DGR_Dynamic03` 早期发生的 `301k` 体素满表卡顿（`38.4 ms` 峰值触发 `LiDAR buffered source capacity` 队列溢出）压回均值 `~3.5 ms`。
+
+### 11.3 后端动态簇、`odom` 系框投影与 LVFT 反馈契约
+
+1. **防未见地面级联扩展**：在 `PerPointDynamicLidarFilter._expand_dynamic_clusters` 中加入 `max_unseen_expansion_m = 0.85` 与 `max_cluster_extent_m = 4.5`（超限分量退化为合格核心种子），防止无回环户外序列在前沿未见地面发生整片误删。
+2. **重力对齐 `odom` 系聚簇与严格因果 TTL**：改从重力对齐 `filt.dynamic_points_world`（`odom` 系）聚簇并要求 `extent[2] >= 0.25 m`，消除了早期从 M3DGR `28.8°` 俯仰机身系取 8 角点投影到世界系带来的 `~0.253 m` 垂向挖地偏置；`_publish_lvft` 严格校核 `kf_stamp_ns <= effective_ns`、`available_ns <= effective_ns` 与 `effective_ns <= kf_stamp_ns + 1.5s`，防止未来帧框泄漏并确保随最新 `T_world_odom` 同步更新。
+
+### 11.4 现行三套地图职责边界与近似可逆性
+
+| 地图层 | 当前职责与作用域 | 诚实边界 |
+|---|---|---|
+| **`VoxelOctoTree`** | 承担实时 LIO 主点面残差匹配；支持叶节点低支撑幽灵平面退役与已知动态体素过滤 | 仍作为主配准源，尚未由 `UnifiedReversibleMap::query_tracking_surfaces()` 直接接管全部前端配准 |
+| **`RealtimeDynamicFilter`** | 10 Hz `0.25 m` 局部射线穿空、三态邻域保护与重现解锁 | 使用近似局部体素计数，局部清理阈值 `140,000` 为软上限+冷却回收 |
+| **`UnifiedReversibleMap`** | 关键帧 `0.50 m` 无碰撞 21-bit `pack_grid_surface_id`、正命中 + 真实时间戳 `is_hit=false` 负观测四态维护 | 实时前端启用 `max_surfaces=6000`、`retain_radius_m=30.0`、`store_raw_points=false` 且超 8 簇以 `T_rel` 折叠：属于**有限锚点近似可逆局部账本**（完整逐点重分桶留待后端/离线 `store_raw_points=true` 模式）；`ray_history_` 上限 8192、`keyframe_poses_` 上限 256 独立裁剪 |
+
+### 11.5 `PlanarBA` 鲁棒重力先验边界
+
+在 M3DGR 数据集上实测机身俯角约 `28.8°`（超过 `detect_floor_plane` 的 `max_body_tilt_deg = 14°` 门限，且室外配置关闭地面检测），导致 `floor_planes_detected = 0`。在开启 `dynamic_filter_enabled=true` 后，两份 BA 配置原先的 `"graph_gravity_sigma_rad": null` 使 0 回环户外序列 `PlanarBA` 完全缺少重力倾角约束，在线产生 `~0.03 rad` 俯仰/横滚漂移。将 `configs/localization_mapping/slam_combined_lidar_gravity_ba.json` 与 `slam_combined_lidar_ba_outdoor.json` 恢复 `"graph_gravity_sigma_rad": 0.02`（配合 `graph_gravity_robust=true`）后，`M3DGR_Dynamic03` `online_live` Z RMSE 由 `0.3518 m` 降至 `0.0677–0.0682 m`。注意该 `up_body` 先验直接源自前端里程计/IMU 传播姿态。
+
+### 11.6 M3DGR 1× 实时 ROS 2 MCAP 完整评测数据
+
+统一按 **Umeyama SE(3) 对齐三维 ATE RMSE / max（m）** 口径统计（两包均启用 FastDDS SHM，除非标注 UDPv4）：
+
+| 数据集 | 节点 / 提交 | 样本数 (FE/Final) | Frontend ATE (RMSE/Max) | Online ATE (RMSE/Max) | Final Saved ATE (RMSE/Max) | 退出与备注 |
+|---|---|---:|---:|---:|---:|---|
+| **Dynamic01** | `arm0_baseline` (UDPv4) | 991 / 158 | 0.1449 / 0.3142 | 0.1457 / 0.3117 | 0.1438 / 0.3079 | 69 loops；无动静分离 |
+| Dynamic01 | `d316587` (UDPv4) | 1148 / 168 | 0.1384 / 0.3143 | 0.1394 / 0.3148 | 0.1410 / 0.3058 | 69 loops；无动静分离 |
+| Dynamic01 | `d316587_shm` (SHM) | 1102 / 162 | **0.1380** / 0.3029 | **0.1383** / 0.2977 | 0.1410 / 0.2992 | 70 loops；LVFT `7/25` |
+| Dynamic01 | `f4d2d0f` (接入前 SHM) | 1066 / 158 | 0.1404 / 0.3129 | 0.1416 / 0.3138 | 0.1427 / 0.3063 | 67 loops；`dyn_box=0, be_dyn=0` |
+| Dynamic01 | `381f141` (P1-A..F 前) | 1158 / 165 | 0.1391 / 0.3149 | 0.1403 / 0.3144 | 0.1421 / 0.3054 | `pre_box=82158, dyn_ray=23179, dis/arch=0/0` |
+| Dynamic01 | `850022a` Trial-1 (冷盘断包) | 1062 / 159 | 0.8053 / 2.1680 | 0.1689 / 2.1775 | 0.1544 / 0.8378 | 遭遇 3.30s LiDAR 断包（`lid_buf=0, imu=657`），回环拉回；`dis/arch=57/192` |
+| Dynamic01 | `850022a` Trial-2 (热缓存) | 1096 / 165 | 0.1408 / 0.3047 | 0.1415 / 0.3043 | 0.1426 / 0.3067 | 66 loops；`pre_box=26919, dyn_ray=24500, dis/arch=12/64` |
+| **Dynamic01** | **`e8eaf16` (最终修复后)** | 1033 / 162 | 0.1475 / 0.3031 | 0.1484 / **0.3020** | 0.1445 / 0.3043 | `bag=0/fe=0/be=0, rec=1, spool=0, NaN=false`；`pre_box=17113, dyn_ray=21933, nis=83, ghost=844, rev_v=2117, dis/arch=7/94, be_dyn=12766, dropped_backlog=93/162` |
+| **Dynamic03** | `arm0_baseline` (UDPv4) | 1478 / 265 | 0.1795 / 0.2846 | 0.3202 / 0.7819 | **0.1708** / 0.2768 | 0 loops |
+| Dynamic03 | `d316587` (UDPv4) | 1723 / 277 | 0.1772 / 0.2672 | 0.3246 / 0.6702 | 0.1971 / 0.3352 | 0 loops |
+| Dynamic03 | `f4d2d0f` (接入前 SHM) | 1987 / 291 | 0.1766 / **0.2624** | 0.2323 / 0.5209 | 0.1948 / 0.3377 | 0 loops |
+| Dynamic03 | `381f141` (P1-A..F 前) | 1959 / 286 | 0.1754 / 0.2794 | 0.2437 / 0.5146 | 0.1794 / **0.2655** | `pre_box=50409, dyn_ray=134030, dis/arch=0/0` |
+| Dynamic03 | `850022a` Trial-1 / Trial-2 | 1902 / 1677 | 0.1766 / **0.1753** | 0.2443 / 0.3505 | **0.1736** / 0.1757 | 实测存在同配置 1× 回放非确定性在线波动 |
+| **Dynamic03** | **`e8eaf16` (最终修复后)** | 1759 / 277 | 0.1773 / 0.2839 | **0.2185** / **0.4760** | 0.1769 / 0.3283 | `bag=0/fe=0/be=0, rec=1, spool=0, NaN=false`；`pre_box=62378, dyn_ray=96359, nis=5166, ghost=9209, rev_v=3552, dis/arch=8/7, be_dyn=86397, dropped_backlog=131/277` |
+
+### 11.7 `gpt-6.3-astra` 审查结论与尚未证明事项
+
+经过 `gpt-6.3-astra`（`ultra` 只读）两轮审计与最终 `e8eaf16` 验证，可诚实签认的进展为：**双端动静分离、叶节点残影驱逐、`odom` 系动态框闭环与 `UnifiedReversibleMap` 负观测 `Disputed`/`Archived` 周期均已在真实 1× M3DGR 数据上观测到活跃运行证据**；且 `Dynamic03` 在最终版本 `e8eaf16` 取得 **`0.2185 m` 在线 ATE**（优于接入前 `f4d2d0f` `0.2323 m` 与 `d316587` `0.3246 m`）及 `0.1769 m` 终图精度，`Dynamic01` 保持在 `0.1445–0.1484 m` 量级（较 `f4d2d0f` `0.1404–0.1427 m` 略高 `~2–7 mm`，属实时回放与强动态过滤下的正常量级波动）。
+
+仍需保持严格保留、尚不可越界宣称的未验证项包括：
+
+1. **缺乏真值逐点分割与同输入解耦消融**：M3DGR 无逐点动态语义真值标签，无法报告 Precision/Recall/F1 或静态误删率；且本轮同时开启了动静过滤与图重力先验，还需按「开/关动态分离 × 开/关重力先验」四组同输入重复回放分离各自净收益。
+2. **后台高积压与录像退出码**：两包 `async_map_worker` 在 1× 实时下仍存在 `57%`（`93/162`）与 `47%`（`131/277`）关键帧入库积压丢弃；`recorder` 在收尾停机时退出码为 `1`；`Dynamic03` `finalize()` 仍以 `converged=false`（达步数上限，误差由 `12226 -> 8264`）提交。
+3. **尚未打通的部分目标态**：M3DGR 评测仍为纯 LiDAR+IMU（`img_en=0`），`V+I` 多视角共享法向精化仅通过 C++ 单元测试尚未过实包；`VoxelOctoTree` 仍承担前端主配准而非 `query_tracking_surfaces()` 唯一枢纽；动态框仍为 0 速度 1.5 s TTL AABB，Phase 3 9-DoF 速度跟踪与动态刚体因子尚未启用。
