@@ -52,6 +52,7 @@ class DoorwayEdge:
     gateway_xyz: list[float]
     clearance_m: float
     bottleneck_anchor_ids: list[str] = field(default_factory=list)
+    doorway_id: str | None = None
 
 
 @dataclass

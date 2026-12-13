@@ -418,6 +418,7 @@ class KeyframeSceneGraph(_SceneGraphTopologyMixin):
         label: str | None = None,
         near_xyz: Sequence[float] | None = None,
         radius_m: float | None = None,
+        layout=None,
     ) -> dict[str, Any]:
         if (near_xyz is None) != (radius_m is None):
             raise ValueError("near_xyz and radius_m must be supplied together")
@@ -499,7 +500,7 @@ class KeyframeSceneGraph(_SceneGraphTopologyMixin):
                 continue
             doorways.append(asdict(d))
 
-        return {
+        result = {
             "schema": "keyframe_scene_graph_query/v1",
             "filters": {
                 "floor_id": floor_id,
@@ -514,6 +515,14 @@ class KeyframeSceneGraph(_SceneGraphTopologyMixin):
             "doorways": doorways,
             "objects": objects,
         }
+
+        if layout is not None:
+            result["layout_slice"] = asdict(layout.snapshot_key)
+            result["layout_doorways"] = [
+                asdict(edge) for edge in self.layout_door_edges(layout, floor_id=floor_id, room_id=room_id)
+                if near_vec is None or math.dist(edge.gateway_xyz, near_vec) <= radius_m
+            ]
+        return result
 
     def compact_agent_summary(self) -> dict[str, Any]:
         room_objects: dict[str, list[str]] = {}

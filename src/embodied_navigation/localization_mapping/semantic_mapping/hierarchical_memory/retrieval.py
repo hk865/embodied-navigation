@@ -953,6 +953,7 @@ class _HierarchicalRetrievalMixin:
         confidence_margin_threshold: float = 0.22,
         confidence_min_score: float = 65.0,
         include_stale: bool = False,
+        relation_subject_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Scene-Q style confidence-aware coarse-to-fine retrieval across L1/L2/L3.
 
@@ -1062,6 +1063,9 @@ class _HierarchicalRetrievalMixin:
             raw_obj_hits.append((total_score, row))
 
         raw_obj_hits.sort(key=lambda item: (-item[0], float(item[1].get("distance_m", 0.0))))
+        if relation_subject_ids:
+            subjects = set(relation_subject_ids)
+            raw_obj_hits.sort(key=lambda item: item[1]["object_id"] not in subjects)
         # Spatial NMS over all distinct 3D hypotheses BEFORE top-K display truncation
         nms_objects: list[dict[str, Any]] = []
         for _score, cand in raw_obj_hits:

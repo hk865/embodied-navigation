@@ -797,6 +797,31 @@ class GlobalRegionMemory:
             f"texture_kfs=[{kfs_txt}] ({cov_pct}% surface cov)."
         )
 
+    def room_ids_for_region(self, legacy_region_id, layout, *, observation_lookup=None):
+        """以观察锚交集连接旧功能区和固定布局切片，多房时保留全部地址。"""
+        region = self.regions.get(legacy_region_id)
+        if region is None:
+            return ()
+        anchors = set(region.keyframe_ids)
+        rooms = {r.room_id for r in layout.rooms if anchors.intersection(r.anchor_ids)}
+        # 旧区域只有关键帧而新布局由地面锚构建时，用同一切片内保存的姿态定位。
+        source = layout.source_snapshot
+        if source is not None:
+            captures = {r.capture_id for r in source.rays} if observation_lookup else set()
+            for aid in anchors:
+                pose = source.anchors.get(aid)
+                if pose is None and observation_lookup is not None:
+                    obs = observation_lookup(aid)
+                    if obs is not None and obs.metadata.get("capture_id") in captures:
+                        host = source.anchors.get(obs.submap_id)
+                        if host is not None:
+                            pose = np.asarray(host) @ obs.T_submap_obs
+                if pose is not None:
+                    room = layout.room_at(tuple(row[3] for row in pose[:3]))
+                    if room:
+                        rooms.add(room.room_id)
+        return tuple(sorted(rooms))
+
     def region_summaries(self, robot_xyz: Sequence[float] | None = None) -> list[dict[str, Any]]:
         ref = None if robot_xyz is None else np.asarray(robot_xyz, dtype=np.float64)
         rows: list[dict[str, Any]] = []

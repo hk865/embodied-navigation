@@ -201,3 +201,157 @@ class WaypointActuator:
 
     def submit_goto(self, goal_xyz: Sequence[float]) -> dict[str, Any]:
         return self.step_goal(goal_xyz)
+
+
+class LayoutSnapshotKey(Protocol):
+    """一次发布完整固定的地图代际、时钟边界及配置。"""
+
+    @property
+    def map_id(self) -> str: ...
+
+    @property
+    def session_id(self) -> str: ...
+
+    @property
+    def epoch(self) -> int: ...
+
+    @property
+    def end_offset(self) -> int: ...
+
+    @property
+    def as_of_ns(self) -> int: ...
+
+    @property
+    def pose_revision(self) -> int: ...
+
+    @property
+    def config_digest(self) -> str: ...
+
+
+class LayoutTarget(Protocol):
+    @property
+    def target_id(self) -> str: ...
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def near_anchor(self) -> tuple[float, float, float] | None: ...
+
+    @property
+    def far_anchor(self) -> tuple[float, float, float] | None: ...
+
+    @property
+    def candidates_xyz(self) -> tuple[tuple[float, float, float], ...]: ...
+
+    @property
+    def evidence_refs(self) -> tuple[str, ...]: ...
+
+    @property
+    def aliases(self) -> tuple[str, ...]: ...
+
+    @property
+    def snapshot_key(self) -> LayoutSnapshotKey | None: ...
+
+
+class LayoutReadView(Protocol):
+    @property
+    def snapshot_key(self) -> LayoutSnapshotKey: ...
+
+    @property
+    def source_snapshot(self) -> Any: ...
+
+    def relation_subject_ids(self, predicate: str, object_id: str | None = None) -> tuple[str, ...]: ...
+
+    def compact_digest(self, max_bytes: int = 5600, **filters: Any) -> dict: ...
+
+    def resolve_target(self, ref: Mapping, snapshot: Any) -> LayoutTarget: ...
+
+    def doorway_crossed(self, target: LayoutTarget, start: Sequence[float], end: Sequence[float]) -> bool: ...
+
+
+class LayoutReadPort(Protocol):
+    def latest(self) -> LayoutReadView: ...
+
+    def slice(self, as_of_ns: int, pose_revision: int, *,
+              end_offset: int | None = None) -> LayoutReadView: ...
+
+
+class LayoutRoute(Protocol):
+    """规划器冻结的报价，执行器再次核验起点、有效期与动态依赖。"""
+
+    @property
+    def request_id(self) -> str: ...
+
+    @property
+    def route_id(self) -> str: ...
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def start_pose(self) -> Sequence[float]: ...
+
+    @property
+    def goal_pose(self) -> Sequence[float] | None: ...
+
+    @property
+    def doorway_ids(self) -> Sequence[str]: ...
+
+    @property
+    def waypoints_xyz(self) -> Sequence[Sequence[float]]: ...
+
+    @property
+    def geodesic_m(self) -> float | None: ...
+
+    @property
+    def risk_cost(self) -> float | None: ...
+
+    @property
+    def min_clearance_m(self) -> float | None: ...
+
+    @property
+    def support_ids(self) -> Sequence[str]: ...
+
+    @property
+    def inferred_segments(self) -> Sequence[Any]: ...
+
+    @property
+    def valid_interval_ns(self) -> Sequence[int | None]: ...
+
+    @property
+    def dependencies(self) -> Sequence[Any]: ...
+
+    @property
+    def snapshot_key(self) -> LayoutSnapshotKey: ...
+
+
+class LayoutPlanningPort(Protocol):
+    def plan_to_region(self, target: LayoutTarget, start: Sequence[float],
+                       footprint: Any, snapshot: Any) -> LayoutRoute: ...
+
+
+class LayoutExecutionPort(Protocol):
+    def execute_route(self, route: LayoutRoute) -> Mapping[str, Any]: ...
+
+
+class LayoutWorldPort(Protocol):
+    """两种世界将布局查询、同版报价和路线执行分别绑定到本代来源。"""
+
+    @property
+    def layout_port(self) -> LayoutReadPort: ...
+
+    @property
+    def layout_planner(self) -> LayoutPlanningPort | None: ...
+
+    @property
+    def layout_executor(self) -> LayoutExecutionPort | None: ...
+
+    @property
+    def layout_footprint(self) -> Any: ...

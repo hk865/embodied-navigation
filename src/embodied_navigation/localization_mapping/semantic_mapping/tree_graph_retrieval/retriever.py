@@ -995,6 +995,7 @@ class TreeGraphRetriever:
         query_text: str | None,
         *,
         description: str | None = None,
+        relation_subject_ids: Sequence[str] = (),
         query_visual_vec: Sequence[float] | np.ndarray | None = None,
         feature_model_ver: str | None = None,
         diffusion_mode: str = "max_product",
@@ -1267,7 +1268,11 @@ class TreeGraphRetriever:
                                required_revision=max(cand.required_revision, coord_rev, snap.pose_revision))
                 item = (cand.score, item[1], group, cand, stamp, coord_rev)
             groups.setdefault(group, item)
-        top_entries = list(groups.values())[:top_k]
+        entries = list(groups.values())
+        if relation_subject_ids:
+            subjects = set(relation_subject_ids)
+            entries.sort(key=lambda row: row[2] not in subjects)
+        top_entries = entries[:top_k]
         candidates = [item[3] for item in top_entries]
         emitted: list[SceneDelta] = []
 

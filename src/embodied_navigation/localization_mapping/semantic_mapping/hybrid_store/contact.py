@@ -69,31 +69,19 @@ def polygon_rows(points):
     return tuple(tuple(float(x) for x in point) for point in points)
 
 
-def _signed_area(points):
+def signed_area(points):
     return 0.5 * (points[:, 0] @ np.roll(points[:, 1], -1)
                   - points[:, 1] @ np.roll(points[:, 0], -1))
 
 
-def contact_supported(surface, bottom, normal):
-    """检查底面投影到支撑平面后的带符号间距与重叠覆盖度。"""
-    if len(surface) < 3 or len(bottom) < 3:
-        return False
-    offsets = bottom - surface[0]
-    gaps = offsets @ normal
-    # 粗粒度几何支撑关联的带符号间隙容差。
-    if np.min(gaps) < -0.08 or np.max(gaps) > 0.18:
-        return False
-    u = surface[1] - surface[0]
-    u /= np.linalg.norm(u)
-    basis = np.column_stack((u, np.cross(normal, u)))
-    clip = (surface - surface[0]) @ basis
-    polygon = offsets @ basis
-    area = abs(_signed_area(polygon))
-    if area < 1e-10:
-        return False
-    if _signed_area(clip) < 0:
+def convex_clip(subject, clip):
+    """按凸框裁切有序多边形，保留面积积分所需的有向边。"""
+    polygon = np.asarray(subject, dtype=float)
+    clip = np.asarray(clip, dtype=float)
+    if len(polygon) < 3 or len(clip) < 3:
+        return ()
+    if signed_area(clip) < 0:
         clip = clip[::-1]
-    # 使用 Sutherland-Hodgman 算法裁剪凸接触多边形。
     for a, b in zip(clip, np.roll(clip, -1, axis=0)):
         edge = b - a
         side = (polygon - a) @ np.array([-edge[1], edge[0]])
@@ -106,9 +94,49 @@ def contact_supported(surface, bottom, normal):
             if side[i] >= 0:
                 clipped.append(point)
         if len(clipped) < 3:
-            return False
+            return ()
         polygon = np.asarray(clipped)
-    return abs(_signed_area(polygon)) >= 0.5 * area
+    return polygon
+
+
+def convex_clip_area(subject, clip):
+    polygon = convex_clip(subject, clip)
+    return abs(signed_area(polygon)) if len(polygon) >= 3 else 0.0
+
+
+def contact_measurement(surface, bottom, normal, holes=()):
+    """计算底面各点的有符号间距区间及有限支撑面扣除内孔后的覆盖率。"""
+    if len(surface) < 3 or len(bottom) < 3:
+        return None
+    surface = np.asarray(surface, dtype=float)
+    normal = np.asarray(normal, dtype=float)
+    offsets = np.asarray(bottom, dtype=float) - surface[0]
+    edges = np.roll(surface, -1, axis=0) - surface
+    u = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+    length = np.linalg.norm(u)
+    if length < 1e-10:
+        return None
+    u = u / length
+    basis = np.column_stack((u, np.cross(normal, u)))
+    clip = offsets @ basis
+    area = abs(signed_area(clip))
+    if area < 1e-10:
+        return None
+    outer = (surface - surface[0]) @ basis
+    overlap = convex_clip_area(outer, clip)
+    for hole in holes:
+        overlap -= convex_clip_area((np.asarray(hole) - surface[0]) @ basis, clip)
+    gaps = offsets @ normal
+    return float(gaps.min()), float(gaps.max()), float(np.clip(overlap / area, 0, 1))
+
+
+def contact_supported(surface, bottom, normal):
+    """按旧存储的接触容差校验实测底面，保留历史支撑边语义。"""
+    measurement = contact_measurement(surface, bottom, normal)
+    if measurement is None:
+        return False
+    lower, upper, ratio = measurement
+    return lower >= -0.08 and upper <= 0.18 and ratio >= 0.5
 
 
 def uncovered_samples(points, meshes, residual_clouds, tolerance):

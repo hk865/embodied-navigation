@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from itertools import islice
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
@@ -20,7 +21,10 @@ from embodied_navigation.agent.tools.observation_views import (
 def format_agent_candidates(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """将空间记忆与前沿候选点格式化为紧凑的工具返回字典。"""
     compact: list[dict[str, Any]] = []
-    for c in list(candidates)[:12]:
+    # 房门由独立的布局摘要交付，绝不占用原有 F/S/M 展示槽。
+    ranked = (c for c in candidates if isinstance(c, dict)
+              and not str(c.get("id", "")).startswith(("D", "R")))
+    for c in islice(ranked, 12):
         if not isinstance(c, dict) or not c.get("id"):
             continue
         row: dict[str, Any] = {
@@ -144,6 +148,7 @@ class ToolContext(MemoryToolContext):
         include_local_map: bool = False,
         force_floorplan: bool = False,
         obs: Any = None,
+        map_observation=None,
     ) -> tuple[ImageAttachment, ...]:
         seq = self.next_seq()
         cur_obs = obs
@@ -161,7 +166,8 @@ class ToolContext(MemoryToolContext):
             front_raw_path=self.daemon.current_raw_rgb_path,
             prefix="tool",
             frame_store=self.frame_store,
-            robot_pose=self.daemon.agent_pose()[:2],
+            robot_pose=(map_observation.robot_pose if map_observation and map_observation.robot_pose
+                        else self.daemon.agent_pose()[:2]),
             keyframe_id=self.daemon.current_kf_id,
             sensor_poses=sensor_poses,
         )
@@ -176,6 +182,7 @@ class ToolContext(MemoryToolContext):
                 include_local_map=include_local_map,
                 force_floorplan=force_floorplan,
                 prefix="tool",
+                observation=map_observation,
             )
         )
         return tuple(imgs)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from importlib import import_module
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -16,6 +18,7 @@ from embodied_navigation.agent.tools.capture_observation import capture_sensor_p
 from embodied_navigation.agent.tools.embodied_tools import (
     format_agent_candidates as _format_agent_candidates,
 )
+from embodied_navigation.agent.tools.embodied_tools.layout import bind_layout_planner
 from embodied_navigation.agent.tools.embodied_tools.navigation import (
     abort_candidate_rank_snapshot as _abort_candidate_rank_snapshot,
     commit_candidate_rank_snapshot as _commit_candidate_rank_snapshot,
@@ -26,6 +29,7 @@ from embodied_navigation.agent.tools.observation_views import (
     SURROUND_VIEW_SPECS,
     StrictIngestParityError,
     SurroundViewSpec,
+    current_layout, layout_attachments, render_layout_map,
     measure_box_foreground_body_xyz,
     normalize_approach_profile,
     normalize_ingest_views,
@@ -50,6 +54,9 @@ from embodied_navigation.localization_mapping.semantic_mapping import (
     load_depth_16bit_png,
     save_depth_16bit_png,
 )
+from embodied_navigation.localization_mapping.semantic_mapping.layout.models import SnapshotKey
+from embodied_navigation.localization_mapping.semantic_mapping.layout.rgbd_evidence import make_rgbd_capture
+from embodied_navigation.localization_mapping.semantic_mapping.layout.view import LayoutHistory
 from embodied_navigation.localization_mapping.semantic_mapping.core import validate_rigid_pose
 from embodied_navigation.localization_mapping.semantic_mapping.hierarchical_memory import (
     label_match_score,
@@ -104,6 +111,107 @@ _room_cache_lock = threading.Lock()
 _room_cache: dict[tuple[str, str, tuple[tuple[str, str], ...]], _RoomPrototypeEmbeddings] = {}
 
 
+class HabitatLayoutExecutor:
+    """将完整路线绑定到非特权离散步进器，每个原语前复核当前几何。"""
+
+    def __init__(self, world, stepper):
+        self.world = world
+        self.stepper = stepper
+
+    def execute_route(self, route):
+        next_action = import_module("embodied_navigation.planning.local_trajectory").next_action
+        key = SnapshotKey.from_key(route.snapshot_key)
+        stepper = self.stepper
+        episode = stepper.episode
+        observed_path = [tuple(map(float, episode.odometry.T_episode_body[:3, 3]))]
+        receipt = dict(route_id=route.route_id, primitives=0, traveled_m=0., status="failed")
+        bounds = route.valid_interval_ns
+        points = route.waypoints_xyz
+        if (route.status not in ("reachable", "approach_only") or not points
+                or tuple(points[0]) != tuple(route.start_pose) or tuple(points[-1]) != tuple(route.goal_pose)):
+            return dict(receipt, reason="invalid_route")
+        def check_quote():
+            view = current_layout(self.world)
+            if view is None or view.snapshot_key != key:
+                return "stale", "route_snapshot_changed"
+            if not episode.odometry.tracking:
+                return "unknown", "localization_lost"
+            clock = view.source_snapshot.clock_id
+            capture = getattr(episode, "observation", None)
+            if clock == "monotonic":
+                now = time.monotonic_ns()
+            elif clock == getattr(capture, "clock_id", None):
+                now = getattr(capture, "observed_ns", None)
+            elif bounds[1] is None:
+                now = key.as_of_ns
+            else:
+                now = None
+            if now is None:
+                return "unknown", "route_clock_unavailable"
+            if now < bounds[0] or (bounds[1] is not None and now > bounds[1]):
+                return "stale", "route_interval_expired"
+            return None
+
+        def finish(status, reason):
+            xyz = episode.odometry.T_episode_body[:3, 3]
+            result = dict(receipt, status=status, reason=reason, robot_xyz=list(map(float, xyz)))
+            if reason == "route_snapshot_changed":
+                result["observed_path_xyz"] = observed_path
+            return result
+
+        invalid = check_quote()
+        if invalid:
+            return finish(*invalid)
+        view = current_layout(self.world)
+        pose = episode.odometry.T_episode_body
+        if math.dist(pose[:3, 3], route.start_pose) > view.source_snapshot.voxel_m / 2:
+            return finish("stale", "route_pose_changed")
+        budget = stepper.budget
+        allowance = max(0, int(budget["max_prim_budget"]) - int(budget["primitives_used"]))
+        profile = stepper.follower.profile
+        # 半步精度可区分门的近远侧站位，并允许相邻路线格共享一个可达位置。
+        profile = replace(profile, goal_radius_m=min(profile.goal_radius_m, profile.forward_m / 2))
+        for goal in points[1:]:
+            while True:
+                invalid = check_quote()
+                if invalid:
+                    return finish(*invalid)
+                pose = episode.odometry.T_episode_body.copy()
+                choice = next_action(pose, goal, profile, stepper.sweep)
+                if choice.action == "wait":
+                    if choice.reason != "waypoint_reached":
+                        return finish("unknown" if choice.reason == "unknown" else "blocked", choice.reason)
+                    break
+                if receipt["primitives"] >= allowance:
+                    return finish("partial" if receipt["primitives"] else "failed", "primitive_budget_exhausted")
+
+                def revalidate(start, end, action):
+                    nonlocal invalid
+                    verdict = stepper.revalidate(start, end, action)
+                    invalid = check_quote()
+                    return invalid[1] if invalid else verdict
+
+                self.world.begin_action()
+                outcome = stepper.follower.follow(
+                    episode, stepper.sweep, 1, primitive=choice.action, revalidate=revalidate,
+                )
+                steps = int(outcome["primitives"])
+                traveled = float(outcome["traveled_m"])
+                budget["primitives_used"] += steps
+                budget["estimated_traveled_m"] = budget.get("estimated_traveled_m", 0.) + traveled
+                receipt["primitives"] += steps
+                receipt["traveled_m"] += traveled
+                if steps and episode.odometry.tracking:
+                    observed_path.append(tuple(map(float, episode.odometry.T_episode_body[:3, 3])))
+                if invalid:
+                    return finish(*invalid)
+                if outcome["status"] != "completed" or steps != 1:
+                    return finish("partial" if receipt["primitives"] else outcome["status"], outcome["reason"])
+                if np.allclose(episode.odometry.T_episode_body, pose, rtol=0, atol=1e-8):
+                    return finish("failed", "no_odometry_progress")
+        return finish("reached", "waypoint_reached")
+
+
 class HabitatWorldDaemon:
     """自更新 Habitat 感知、占据栅格、表面可见性关键帧及全局区域档案管理器。"""
 
@@ -123,6 +231,12 @@ class HabitatWorldDaemon:
         ingest_views: str = "front",
         approach_profile: str = "standard",
         strict_ingest_parity: bool = False,
+        map_source=None,
+        layout_port=None,
+        layout_planner=None,
+        layout_executor=None,
+        layout_footprint=None,
+        capture_consumer=None,
         region_summarizer_fn: Callable[
             [RegionArchiveEntry, Sequence[str]], tuple[str | None, str | None] | None
         ]
@@ -131,6 +245,23 @@ class HabitatWorldDaemon:
         self.observations = ObservationIngestService(self, project_waypoint)
         self.memory_views = MemoryViewCoordinator(self)
         self.sim = sim
+        self._owns_layout_source = map_source is None and layout_port is None
+        self._configured_layout_planner = layout_planner
+        self._capture_clock = None
+        self.rgbd_capture = None
+        episode = getattr(self, "episode", None)
+        raw = getattr(episode, "observation", None)
+        if self._owns_layout_source and (episode is None or raw):
+            self._capture_clock = getattr(raw, "clock_id", None) or "monotonic"
+            self.rgbd_capture = make_rgbd_capture(self.observations.capture_session, self._capture_clock)
+        if self.rgbd_capture is not None:
+            map_source = self.rgbd_capture
+        self.layout_port = layout_port if layout_port is not None else LayoutHistory(map_source)
+        self.layout_planner = bind_layout_planner(map_source, layout_footprint, layout_planner)
+        self.layout_executor = layout_executor
+        self.layout_footprint = layout_footprint
+        self.capture_consumer = capture_consumer
+        self._last_floorplan_key = None
         self.output_dir = Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
         self.frames_dir.mkdir(parents=True, exist_ok=True)
@@ -161,12 +292,19 @@ class HabitatWorldDaemon:
         self.memory = HierarchicalMemoryStore(
             KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
         )
-        def read_width(raw_sim: Any) -> float:
+        def read_rig(raw_sim: Any):
             agent_cfg = getattr(raw_sim.agents[0], "agent_config", None)
             radius = getattr(agent_cfg, "radius", None)
-            return 2.0 * float(radius) if radius is not None else 0.40
+            width = 2.0 * float(radius) if radius is not None else 0.40
+            specs = getattr(agent_cfg, "sensor_specifications", ())
+            try:
+                specs = iter(specs)
+            except TypeError:
+                specs = ()
+            hfov = {sp.uuid: float(sp.hfov) for sp in specs if "depth" in sp.uuid and hasattr(sp, "hfov")}
+            return width, hfov
 
-        self.body_width_m = sim.run_atomic(read_width) if hasattr(sim, "run_atomic") else read_width(sim)
+        self.body_width_m, self.depth_hfov = sim.run_atomic(read_rig) if hasattr(sim, "run_atomic") else read_rig(sim)
         self.occ_grid = DepthOccupancyGrid(body_width_m=self.body_width_m)
         self.causal_ledger = CausalMemoryLedger()
         self.pose_revision: int = 0
@@ -304,6 +442,7 @@ class HabitatWorldDaemon:
         as_of_ns: Any = UNSET,
         pose_revision: Any = UNSET,
         object_id: str | None = None,
+        relation_subject_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
         return self.memory_views.query_world_memory(
             query,
@@ -311,6 +450,7 @@ class HabitatWorldDaemon:
             query_embedding=query_embedding,
             region_hints=region_hints,
             floor_hints=floor_hints,
+            relation_subject_ids=relation_subject_ids,
             target_description=target_description,
             top_k_objects=top_k_objects,
             top_k_keyframes=top_k_keyframes,
@@ -389,8 +529,10 @@ class HabitatWorldDaemon:
         force_keyframe: bool = False,
         run_baseline_vision: bool = False,
         active_target: str = "",
+        capture_id: str | None = None,
     ) -> dict[str, Any]:
         return self.observations.ingest_sensor_frame(
+            capture_id=capture_id,
             force_keyframe=force_keyframe,
             run_baseline_vision=run_baseline_vision,
             active_target=active_target,
@@ -557,7 +699,15 @@ class HabitatWorldDaemon:
         preserve_ingest_telemetry: bool = False,
     ) -> None:
         self.begin_action()
+        self.observations.reset_capture_session()
+        if self.rgbd_capture is not None:
+            self.rgbd_capture.break_trajectory()
         if not keep_memory:
+            if self._owns_layout_source:
+                self._capture_clock = None
+                self.rgbd_capture = None
+                self.layout_port = LayoutHistory()
+                self.ensure_capture_clock()
             self.memory = HierarchicalMemoryStore(
                 KeyframeSceneGraph(), default_stop_radius_m=self.stop_radius_m
             )
@@ -670,9 +820,10 @@ class HabitatWorldDaemon:
         return _format_agent_candidates(allowed)
 
     def render_floorplan_if_needed(
-        self, target_label: str, *, force: bool = False
+        self, target_label: str, *, force: bool = False, layout=UNSET, robot_pose=None
     ) -> Path | None:
-        robot_mem, yaw_rad, _ = self.agent_pose()
+        layout = current_layout(self) if layout is UNSET else layout
+        robot_mem, yaw_rad = self.agent_pose()[:2] if robot_pose is None else robot_pose
         pos_arr = np.asarray(robot_mem, dtype=np.float64)
         moved = (
             float("inf")
@@ -680,9 +831,61 @@ class HabitatWorldDaemon:
             else float(np.linalg.norm(pos_arr - self._last_floorplan_xyz))
         )
         zone_changed = self._last_floorplan_zone != self.current_zone_id
-        if not force and not zone_changed and moved < 0.8:
+        key = layout.snapshot_key if layout is not None else self.pose_revision
+        if not force and not zone_changed and key == self._last_floorplan_key and moved < 0.8:
             return None
         self._map_seq += 1
+        if layout is not None:
+            path = self.frames_dir / f"floorplan_{self._map_seq:04d}.png"
+            out_path = render_layout_map(path, layout, robot_mem, yaw_rad)
+        else:
+            out_path = self._render_memory_floorplan(target_label, robot_mem, yaw_rad)
+        self._last_floorplan_xyz = pos_arr.copy()
+        self._last_floorplan_zone = self.current_zone_id
+        self._last_floorplan_key = key
+        self.current_floorplan_path = out_path
+        return out_path
+
+    def ensure_capture_clock(self):
+        """传感器宿主可先构造后复位，首次抓帧再绑定实测时钟。"""
+        if not self._owns_layout_source:
+            return
+        episode = getattr(self, "episode", None)
+        raw = getattr(episode, "observation", None)
+        if episode is not None and not raw:
+            return
+        clock = getattr(raw, "clock_id", None) or "monotonic"
+        if self._capture_clock == clock:
+            return
+        if self._capture_clock is not None:
+            raise ValueError("capture_clock_changed_within_session")
+        self._capture_clock = clock
+        self.rgbd_capture = make_rgbd_capture(self.observations.capture_session, clock)
+        self.layout_port = LayoutHistory(self.rgbd_capture)
+        self.layout_planner = bind_layout_planner(self.rgbd_capture, self.layout_footprint,
+                                                  self._configured_layout_planner)
+
+    def bind_layout_stepper(self, step_goal_fn):
+        """仅绑定同一世界实际装配的 RGB-D 里程计与离散原语执行器。"""
+        if self.layout_executor is not None or not hasattr(self, "episode"):
+            return
+        stepper = getattr(step_goal_fn, "__self__", None)
+        module = import_module("embodied_navigation.agent.adapters.habitat_runner.stepping")
+        sensor_stepper = getattr(module, "SensorEpisodeStepper", None)
+        if sensor_stepper is not None and isinstance(stepper, sensor_stepper) and stepper.daemon is self:
+            self.layout_executor = HabitatLayoutExecutor(self, stepper)
+
+    def invalidate_layout_image(self):
+        """位姿批次提交后，使静止机器人的地图也能按新版本发布。"""
+        self._last_floorplan_key = None
+
+    def layout_images(self, view, robot_xyz, **options):
+        pos, yaw, _ = self.agent_pose()
+        if tuple(pos) != tuple(robot_xyz):
+            return ()
+        return layout_attachments(view, self.frames_dir, pos, yaw, **options)
+
+    def _render_memory_floorplan(self, target_label, robot_mem, yaw_rad):
         cands = self.current_candidates(target_label)
         zones = (
             self.region_memory.region_summaries(robot_mem)
@@ -690,7 +893,7 @@ class HabitatWorldDaemon:
             else self.memory.zone_coverage_summary(robot_mem)
         )
         objs = self.memory.l2_submap_entities(include_stale=False)["objects"]
-        out_path = self.occ_grid.render_global_floorplan(
+        return self.occ_grid.render_global_floorplan(
             self.frames_dir / f"floorplan_{self._map_seq:04d}.png",
             robot_mem,
             yaw_rad,
@@ -698,10 +901,6 @@ class HabitatWorldDaemon:
             zones=zones,
             objects=objs,
         )
-        self._last_floorplan_xyz = pos_arr.copy()
-        self._last_floorplan_zone = self.current_zone_id
-        self.current_floorplan_path = out_path
-        return out_path
 
     def milestone_summary(self, active_target: str) -> str:
         """构建用于惰性上下文压缩的紧凑全局语义区域里程碑。"""

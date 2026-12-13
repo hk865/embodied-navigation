@@ -10,6 +10,10 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from embodied_navigation.visualization.layout_floorplan import (
+    draw_layout, layout_bounds, snapshot_suffix, visible_floor,
+)
+
 
 def _ticks(low: float, high: float, divisions: int) -> np.ndarray:
     """选取以米为单位、适合画布长度的等距坐标刻度。"""
@@ -121,11 +125,12 @@ def render_floorplan(
     out_path: str | Path, grid: Mapping[tuple[int, int], int], resolution: float,
     trail: Sequence[tuple[float, float, float]], robot_xyz: Sequence[float], yaw: float,
     candidates: Sequence[dict[str, Any]], *, half_extent: float | None = None,
-    zones: Sequence[dict[str, Any]] = (), objects: Sequence[dict[str, Any]] = (),
+    zones: Sequence[dict[str, Any]] = (), objects: Sequence[dict[str, Any]] = (), layout=None,
 ) -> Path:
     """沿相同世界坐标比例绘制自由格、占据格、轨迹、朝向和任务标记。"""
     rx, ry, rz = map(float, robot_xyz[:3])
     local = half_extent is not None
+    floor_id = visible_floor(layout, (rx, ry, rz)) if layout is not None else None
     # 同一栅格的键和值取自同一快照，允许写线程在绘图期间继续摄入。
     grid = dict(grid)
     points = (np.array(list(grid), dtype=np.float64).reshape(-1, 2) + 0.5) * resolution
@@ -138,6 +143,10 @@ def render_floorplan(
         # 包含机器人位置，四周预留 1.5 米，空图的视野至少为十米。
         low = np.minimum(points.min(axis=0, initial=np.inf), (rx, ry)) - 1.5
         high = np.maximum(points.max(axis=0, initial=-np.inf), (rx, ry)) + 1.5
+        if layout is not None:
+            bounds = np.asarray(list(layout_bounds(layout, floor_id))).reshape(-1, 2)
+            low = np.minimum(low, bounds.min(axis=0, initial=np.inf) - 1.5)
+            high = np.maximum(high, bounds.max(axis=0, initial=-np.inf) + 1.5)
         span = np.maximum(high - low, 10)
         xmin, ymin = (low + high - span) / 2
         xmax, ymax = (low + high + span) / 2
@@ -180,10 +189,12 @@ def render_floorplan(
             _, y = pixel(rx, tick)
             draw.point([(x, y) for x in range(0, width, 4)], fill="#334155")
 
+    if layout is not None:
+        draw_layout(plot, pixel, layout, floor_id, font)
     path = [pixel(x, y) for x, y, z in tuple(trail) if abs(z - rz) <= (1 if local else 1.2)]
     if len(path) >= 2:
         draw.line(path, fill="#3b82f6", width=2)
-    if not local:
+    if not local and layout is None:
         _draw_semantics(draw, pixel, zones, objects, rz, font, plot.size)
     x, y = pixel(rx, ry)
     draw.ellipse((x-6, y-6, x+6, y+6), fill="#22c55e", outline="white")
@@ -226,12 +237,20 @@ def render_floorplan(
                     x_align=0.5, y_align=0.5)
         labels.text((3, top + height/2 - 12), "Y (m)", font=font, fill="#cbd5e1")
     out = Path(out_path)
+    if layout is not None:
+        out = out.with_name(f"{out.stem}-{snapshot_suffix(layout, canvas)}{out.suffix}")
+    return publish_png(canvas, out)
+
+
+def publish_png(image, out_path):
+    """原子发布整张图，防止读取并发写入的半张 PNG。"""
+    out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     # 同一路径的并发请求只发布完整 PNG，失败时撤去本次临时文件。
     with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as stream:
         tmp = Path(stream.name)
         try:
-            canvas.save(stream, format="PNG", compress_level=1)
+            image.save(stream, format="PNG", compress_level=1)
             stream.flush()
             tmp.replace(out)
         finally:

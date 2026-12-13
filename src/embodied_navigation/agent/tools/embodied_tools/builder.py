@@ -10,6 +10,7 @@ from typing import Any, Callable, Collection, Sequence
 from embodied_navigation.agent.contracts.world import MemoryWorldPort
 from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guidance
 from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
+from embodied_navigation.agent.tools.embodied_tools.layout import LAYOUT_NAV_PROPERTIES, LAYOUT_QUERY_PROPERTIES
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext, ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     handle_finish_task,
@@ -73,6 +74,7 @@ def build_world_memory_tools(ctx: MemoryToolContext):
                 parameters={
                     "type": "object",
                     "properties": {
+                        **LAYOUT_QUERY_PROPERTIES,
                         "query": {"type": "string"},
                         "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
                         "include_floorplan": {"type": "boolean", "default": False},
@@ -80,7 +82,6 @@ def build_world_memory_tools(ctx: MemoryToolContext):
                         "as_of_ns": {"type": "integer", "minimum": 0},
                         "pose_revision": {"type": "integer", "minimum": 0},
                     },
-                    "required": ["query"],
                 },
             ),
             partial(handle_query_world, ctx),
@@ -164,6 +165,9 @@ def build_agent_tools(
     prior_object_ids: Collection[str] = (),
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """根据注入的观测端口与运动执行器组装具身工具。"""
+    bind_stepper = getattr(daemon, "bind_layout_stepper", None)
+    if bind_stepper is not None:
+        bind_stepper(step_goal_fn)
     out_root = daemon.output_dir.resolve()
     frames_dir = Path(getattr(daemon, "frames_dir", out_root / "frames"))
     surround_norm = normalize_surround_mode(surround_mode)
@@ -214,6 +218,7 @@ def build_agent_tools(
                 parameters={
                     "type": "object",
                     "properties": {
+                        **LAYOUT_NAV_PROPERTIES,
                         "object_id": {
                             "type": "string",
                             "description": (

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+from dataclasses import replace
+from importlib import import_module
 import math
 from pathlib import Path
 import time
+from threading import Lock
 from typing import Any, Callable, Sequence
 
 from embodied_navigation.agent.contracts import MemoryWorldPort, SpatialMemoryPort, ToolPlugin, ToolRegistry
 from embodied_navigation.agent.tools.embodied_tools.builder import build_world_memory_tools
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext
+from embodied_navigation.agent.tools.embodied_tools.layout import (
+    LAYOUT_NAV_PROPERTIES, LAYOUT_QUERY_PROPERTIES, bind_layout_planner, navigate_layout, query_layout, selector_error,
+)
+from embodied_navigation.localization_mapping.semantic_mapping.layout.view import LayoutHistory
 from embodied_navigation.agent.runtime import (
     ActiveTaskSegment,
     AgentRunResult,
@@ -19,6 +27,7 @@ from embodied_navigation.agent.runtime import (
     EmbodiedAgentRuntime,
     EventDrivenTaskArbiter,
     BeforeFinishHook,
+    FinishCheckResult,
     ImageAttachment,
     LocalizationHealth,
     PrefixStableContextManager,
@@ -29,6 +38,9 @@ from embodied_navigation.agent.runtime import (
     ToolSpec,
     default_after_tool_hook,
 )
+from embodied_navigation.agent.tools.observation_views import layout_attachments
+from embodied_navigation.localization_mapping.semantic_mapping.layout.models import SnapshotKey
+from embodied_navigation.common.runtime_io import atomic_write_json, read_json
 from embodied_navigation.common.state_contract import FORBIDDEN_POSE_SOURCES
 from embodied_navigation.planning.exploration import waypoint_mailbox
 from embodied_navigation.agent.runtime.arbiter import AsyncDecisionRunner, SentinelVerdict
@@ -47,8 +59,59 @@ DYNANAV_AGENT_SYSTEM_PROMPT = (
     "2. If `navigate_to` returns `status='interrupted_for_replan'` with `recoverable=true`, "
     "the previous waypoint was cleanly cancelled without ending the run: inspect the updated "
     "pose/candidates/arbiter context and choose a new waypoint or maneuver.\n"
-    "3. Use your own judgment about goal identity and position. Calling `finish_task` immediately ends the task."
+    "3. Query layout or relations to identify rooms and doorways from measured evidence. "
+    "Approach a doorway first. Request intent=cross only after inspecting its far side. "
+    "Check the execution receipt before reporting entry.\n"
+    "4. Use your own judgment about goal identity and position. Calling `finish_task` immediately ends the task."
 )
+
+
+class PublishedRunMap:
+    """读取本代核心地图清单及内容寻址数据块，清单原子替换后刷新。"""
+
+    def __init__(self, run_dir, run_id):
+        self.directory = Path(run_dir) / "verified_map"
+        self.run_id = run_id
+        self._signature = None
+        self._source = None
+        self._lock = Lock()
+
+    def _open(self):
+        path = self.directory / "manifest.json"
+        with self._lock:
+            try:
+                stamp = path.stat()
+            except FileNotFoundError:
+                raise LookupError("verified_map_unpublished") from None
+            signature = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size)
+            if signature == self._signature:
+                return self._source
+            identity = json.loads(path.read_text(encoding="utf-8"))["identity"]
+            if identity["session_id"] != self.run_id:
+                raise ValueError("verified_map_session_mismatch")
+            module = "embodied_navigation.localization_mapping.verified_map"
+            try:
+                core = import_module(module).VerifiedMapCore
+            except ModuleNotFoundError as exc:
+                if exc.name != module:
+                    raise
+                raise LookupError("verified_map_reader_unavailable") from None
+            settings = dict(identity["settings"])
+            lifecycle = import_module(module + ".lifecycle").LifecycleConfig
+            settings["config"] = lifecycle(**settings.pop("lifecycle"))
+            source = core(identity["map_id"], identity["session_id"], epoch=identity["epoch"],
+                          storage_dir=self.directory, **settings)
+            self._signature, self._source = signature, source
+            return source
+
+    def latest(self):
+        return self._open().latest()
+
+    def slice(self, as_of_ns, pose_revision, *, end_offset=None):
+        return self._open().slice(as_of_ns, pose_revision, end_offset=end_offset)
+
+    def changes(self, since, until):
+        return self._open().changes(since, until)
 
 
 class DynaNavAdapter:
@@ -70,6 +133,12 @@ class DynaNavAdapter:
         poll_interval_s: float = 0.02,
         memory_store: SpatialMemoryPort | None = None,
         memory_world: MemoryWorldPort | None = None,
+        map_source=None,
+        layout_port=None,
+        layout_planner=None,
+        layout_executor=None,
+        layout_footprint=None,
+        body_support_offset_m: float | None = None,
         stop_policy: BeforeFinishHook | None = None,
         tool_plugins: Sequence[ToolPlugin] = (),
         backend_status_path: str | Path | None = None,
@@ -99,9 +168,25 @@ class DynaNavAdapter:
         self.ttl_s = float(ttl_s)
         self.step_timeout_s = float(step_timeout_s)
         self.poll_interval_s = max(0.002, float(poll_interval_s))
+        if map_source is None and layout_port is None:
+            layout_port = getattr(memory_world, "layout_port", None)
+            if layout_port is None:
+                map_source = PublishedRunMap(self.run_dir, self.run_id)
+            elif layout_planner is None:
+                layout_planner = getattr(memory_world, "layout_planner", None)
+                if layout_footprint is None:
+                    layout_footprint = getattr(memory_world, "layout_footprint", None)
+        self.layout_port = layout_port if layout_port is not None else LayoutHistory(map_source)
+        self.layout_planner = bind_layout_planner(map_source, layout_footprint, layout_planner)
+        self.layout_executor = self if layout_executor is None else layout_executor
+        self.layout_route_dispatch = self.submit_goto
+        self.body_support_offset_m = body_support_offset_m
+        if body_support_offset_m is not None and not math.isfinite(body_support_offset_m):
+            raise ValueError("invalid body_support_offset_m")
+        self.layout_footprint = layout_footprint
         self.memory_world = memory_world
         self.memory_store = memory_world.memory if memory_store is None and memory_world is not None else memory_store
-        self.stop_policy = stop_policy
+        self.stop_policy = stop_policy if stop_policy is not None else self._finish_task_verdict
         self.tool_plugins = tuple(tool_plugins)
         self.backend_status_path = (
             Path(backend_status_path) if backend_status_path is not None else None
@@ -138,6 +223,12 @@ class DynaNavAdapter:
     @property
     def action_epoch(self) -> int:
         return self._action_epoch
+
+    @staticmethod
+    def _finish_task_verdict(call: ToolCall) -> FinishCheckResult:
+        """把 Agent 的结束声明交给运行时，保留本代任务摘要。"""
+        metadata = {name: call.arguments[name] for name in ("target_label", "summary") if name in call.arguments}
+        return FinishCheckResult(True, "finish_task", metadata)
 
     def close(self) -> None:
         if self._owns_fork_runner and self.fork_runner is not None:
@@ -362,6 +453,37 @@ class DynaNavAdapter:
             extra={"action_epoch": epoch},
         )
 
+    def _cancel_owned_route(self, seq, epoch):
+        """在生产者共用锁内确认路线独占活动位和收件箱尾序，再提交有序取消。"""
+        inbox = waypoint_mailbox.inbox_dir_for(self.mailbox)
+        state_path = waypoint_mailbox.state_path_for(self.mailbox)
+        with waypoint_mailbox.lock_path_for(self.mailbox).open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            obs = self.read_observation() or {}
+            wps = obs.get("waypoints") or {}
+            if (obs.get("run_id") != self.run_id or wps.get("active_seq") != seq
+                    or wps.get("active_action_epoch") != epoch or wps.get("current_epoch") != epoch
+                    or wps.get("queued") != 0 or self.action_epoch != epoch):
+                return None
+            state = read_json(state_path, {}) or {}
+            if state.get("last_sequence") != seq or any(
+                int(path.stem) > seq for path in inbox.glob("*.json") if path.stem.isdigit()
+            ):
+                return None
+            latest = read_json(self.mailbox / "request.json", {}) or {}
+            if (latest.get("run_id"), latest.get("seq"), latest.get("action_epoch")) != (self.run_id, seq, epoch):
+                return None
+            payload = waypoint_mailbox.build_request(
+                seq=seq + 1, action="cancel", pose_source=self.pose_source, run_id=self.run_id,
+                created_wall_s=time.perf_counter(), extra={"action_epoch": epoch},
+            )
+            payload["delivery"] = "inbox"
+            atomic_write_json(inbox / f"{seq + 1:06d}.json", payload)
+            atomic_write_json(self.mailbox / "request.json", payload)
+            atomic_write_json(state_path, dict(last_sequence=seq + 1, last_action="cancel",
+                                               submitted_wall_s=payload["created_wall_s"]))
+            return payload
+
     def submit_stop(
         self,
         *,
@@ -390,6 +512,7 @@ class DynaNavAdapter:
         *,
         since_index: int = 0,
         timeout_s: float = 2.0,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any] | None:
         deadline = self._poll_clock() + max(0.05, float(timeout_s))
         rejection_events = {
@@ -408,6 +531,11 @@ class DynaNavAdapter:
                 if not waypoint_mailbox.receipt_run_matches(row, self.run_id):
                     continue
                 ev = row.get("event")
+                if expected_epoch is not None and (
+                    row.get("run_id") != self.run_id or
+                    (ev not in waypoint_mailbox.GLOBAL_ACTION_STATUS and row.get("action_epoch") != expected_epoch)
+                ):
+                    continue
                 if row.get("seq") == seq:
                     if ev in expected_events or ev in rejection_events or ev in waypoint_mailbox.ACTION_FAILURE_STATUS:
                         return row
@@ -617,6 +745,7 @@ class DynaNavAdapter:
         semantic_ambiguity: bool = False,
         junction_key: str | None = None,
         timeout_s: float | None = None,
+        route_guard=None,
     ) -> dict[str, Any]:
         """Monitor active waypoint/action with event-driven arbitration until terminal or replan."""
         active_seq = int(payload["seq"])
@@ -660,6 +789,10 @@ class DynaNavAdapter:
             if self.tick_hook is not None:
                 self.tick_hook()
             rows = cursor.poll()
+            if route_guard is not None:
+                rows = [row for row in rows if row.get("run_id") == run_id and (
+                    row.get("action_epoch") == expected_epoch or row.get("event") in ("terminal", "hold")
+                )]
             if relocalize_yaw_seq is not None:
                 yaw_res = waypoint_mailbox.match_action_result(
                     rows, seq=relocalize_yaw_seq, run_id=run_id
@@ -798,6 +931,10 @@ class DynaNavAdapter:
                 fork_capture_time_s=fork_capture_time_s,
             )
             ev: TaskEvent = decision.task_event
+            if route_guard is not None:
+                reason = route_guard(obs)
+                if reason or ev.action in ("preempt", "yaw"):
+                    ev = replace(ev, action="cancel", reason=reason or ev.reason)
             if ev.action == "continue":
                 self._poll_sleep(self.poll_interval_s)
                 continue
@@ -808,9 +945,9 @@ class DynaNavAdapter:
                 continue
 
             obs_dispatch = self.read_observation()
-            if self._is_concurrently_superseded(
+            if (route_guard is None and self._is_concurrently_superseded(
                 obs_dispatch, expected_seq=monitored_seq, event=ev
-            ) or self._is_concurrently_taken_over(
+            )) or self._is_concurrently_taken_over(
                 obs_dispatch, expected_seq=monitored_seq, expected_epoch=expected_epoch
             ):
                 return _superseded_result(obs_dispatch, ev.reason)
@@ -964,9 +1101,14 @@ class DynaNavAdapter:
             if ev.action in ("cancel", "wake_main_agent"):
                 since_idx = len(cursor.receipts)
                 try:
-                    cancel_payload = self.submit_cancel(
-                        reason=ev.reason, action_epoch=expected_epoch, obs=obs_dispatch
-                    )
+                    if route_guard is None:
+                        cancel_payload = self.submit_cancel(
+                            reason=ev.reason, action_epoch=expected_epoch, obs=obs_dispatch
+                        )
+                    else:
+                        cancel_payload = self._cancel_owned_route(monitored_seq, expected_epoch)
+                        if cancel_payload is None:
+                            return _superseded_result(obs_dispatch, "route_cancel_ownership_unconfirmed")
                 except ValueError as exc:
                     if "stale_action_epoch" in str(exc):
                         return _superseded_result(obs_dispatch, ev.reason)
@@ -976,6 +1118,7 @@ class DynaNavAdapter:
                     int(cancel_payload["seq"]),
                     {"cancel_accepted"},
                     since_index=since_idx,
+                    expected_epoch=expected_epoch if route_guard is not None else None,
                 )
                 if cancel_receipt is not None and cancel_receipt.get("reason") == "stale_action_epoch":
                     return _superseded_result(self.read_observation(), ev.reason)
@@ -1028,9 +1171,14 @@ class DynaNavAdapter:
 
         since_idx = len(cursor.receipts)
         try:
-            cancel_payload = self.submit_cancel(
-                reason="step_timeout", action_epoch=expected_epoch, obs=obs_timeout
-            )
+            if route_guard is None:
+                cancel_payload = self.submit_cancel(
+                    reason="step_timeout", action_epoch=expected_epoch, obs=obs_timeout
+                )
+            else:
+                cancel_payload = self._cancel_owned_route(monitored_seq_timeout, expected_epoch)
+                if cancel_payload is None:
+                    return _superseded_result(obs_timeout, "route_cancel_ownership_unconfirmed")
         except ValueError as exc:
             if "stale_action_epoch" in str(exc):
                 return _superseded_result(obs_timeout, "concurrent_takeover_at_timeout")
@@ -1040,6 +1188,7 @@ class DynaNavAdapter:
             int(cancel_payload["seq"]),
             {"cancel_accepted"},
             since_index=since_idx,
+            expected_epoch=expected_epoch if route_guard is not None else None,
         )
         if cancel_receipt is not None and cancel_receipt.get("reason") == "stale_action_epoch":
             return _superseded_result(self.read_observation(), "concurrent_takeover_at_timeout")
@@ -1079,6 +1228,97 @@ class DynaNavAdapter:
                 continue
         return ()
 
+    def execute_route(self, route):
+        """逐段提交同一报价内的航点，等待本代带序号回执并检查实测位置。"""
+        receipt = dict(run_id=self.run_id, route_id=route.route_id, status="failed",
+                       completed_segments=0, first_seq=None, last_seq=None, action_epoch=None,
+                       receipts_file="receipts.jsonl")
+        offset = self.body_support_offset_m
+        if offset is None:
+            return dict(receipt, reason="body_support_offset_unknown")
+        key = SnapshotKey.from_key(route.snapshot_key)
+        points = route.waypoints_xyz
+        if (route.status not in ("reachable", "approach_only") or not points
+                or tuple(points[0]) != tuple(route.start_pose) or tuple(points[-1]) != tuple(route.goal_pose)):
+            return dict(receipt, reason="invalid_route")
+
+        def validity(obs):
+            if not obs or obs.get("run_id") != self.run_id:
+                return "mailbox_generation_changed"
+            try:
+                view = self.layout_port.latest()
+            except (LookupError, ValueError):
+                return "layout_unavailable"
+            if view.snapshot_key != key:
+                return "route_snapshot_changed"
+            pose = obs.get("pose") or {}
+            if (pose.get("source") != self.pose_source or not pose.get("fresh")
+                    or pose.get("map_frame") != view.frame_id):
+                return "pose_or_frame_changed"
+            clock = view.source_snapshot.clock_id
+            if clock == "monotonic":
+                now = time.monotonic_ns()
+            elif clock == pose.get("clock_id") or (
+                not pose.get("clock_id") and clock in ("ros", "sim", "simulation", "sensor")
+            ):
+                now = pose.get("stamp_ns")
+            else:
+                return "unknown_route_clock"
+            start_ns, end_ns = route.valid_interval_ns
+            if now is None or now < start_ns or (end_ns is not None and now > end_ns):
+                return "route_interval_expired"
+            return ""
+
+        expected_epoch = self.action_epoch
+        for index, start in enumerate(points):
+            obs = self.read_observation()
+            reason = validity(obs)
+            if reason:
+                return dict(receipt, status="stale", reason=reason)
+            pose, _ = self._extract_pose(obs)
+            body_xyz = (start[0], start[1], start[2] + offset)
+            tolerance = self.layout_port.latest().source_snapshot.voxel_m / 2
+            if pose is None or math.dist(pose, body_xyz) > tolerance:
+                return dict(receipt, status="partial" if index else "stale", reason="route_pose_changed")
+            if index == len(points) - 1:
+                return dict(receipt, status="reached", robot_xyz=pose)
+            wps = obs.get("waypoints") or {}
+            if self.action_epoch != expected_epoch or wps.get("active_seq") is not None or wps.get("queued"):
+                return dict(receipt, status="stale", reason="concurrent_action")
+            x, y, z = points[index + 1]
+            request = self.layout_route_dispatch((x, y, z + offset), obs=obs)
+            if receipt["first_seq"] is None:
+                receipt["first_seq"] = request["seq"]
+            expected_epoch = request["action_epoch"]
+            result = self.wait_for_action_with_arbiter(
+                request, target_label=self._active_target, route_guard=validity,
+            )
+            receipt.update(last_seq=request["seq"], action_epoch=expected_epoch,
+                           event=result.get("event"), reason=result.get("reason"))
+            if result.get("cancel_receipt"):
+                receipt["cancel_seq"] = result["cancel_receipt"].get("seq")
+            if (not result.get("success") or result.get("event") != "waypoint_reached"
+                    or result.get("seq") != request["seq"] or result.get("run_id") != self.run_id
+                    or result.get("action_epoch") != expected_epoch):
+                return dict(receipt, status="partial" if index else "failed")
+            receipt["completed_segments"] += 1
+
+    def layout_images(self, view, robot_xyz, **options):
+        obs = self.read_observation()
+        pos, yaw = self._extract_pose(obs)
+        if (not obs or obs.get("run_id") != self.run_id or pos is None or yaw is None
+                or tuple(pos) != tuple(robot_xyz)):
+            return ()
+        return layout_attachments(view, self.run_dir / "frames", pos, yaw, **options)
+
+    def _query_layout(self, call):
+        pos = None
+        if "as_of_ns" not in call.arguments:
+            obs = self.read_observation()
+            if obs and obs.get("run_id") == self.run_id:
+                pos, _ = self._extract_pose(obs)
+        return query_layout(self, call, robot_xyz=pos)
+
     def build_tools(
         self,
         *,
@@ -1094,7 +1334,23 @@ class DynaNavAdapter:
         )
 
         def _handle_navigate_to(call: ToolCall) -> ToolResult:
+            invalid = selector_error(call)
+            if invalid is not None:
+                return invalid
             obs = self.read_observation()
+            if "doorway_id" in call.arguments or "room_id" in call.arguments:
+                pos, _ = self._extract_pose(obs)
+                if not obs or obs.get("run_id") != self.run_id or pos is None:
+                    return ToolResult(call.call_id, call.name, {
+                        "status": "unknown", "reason": "missing_current_run_pose", "geodesic_m": None,
+                    })
+                if self.layout_executor is self and self.body_support_offset_m is None:
+                    return ToolResult(call.call_id, call.name, {
+                        "status": "unknown", "reason": "body_support_offset_unknown", "geodesic_m": None,
+                    })
+                if self.body_support_offset_m is not None:
+                    pos = [pos[0], pos[1], pos[2] - self.body_support_offset_m]
+                return navigate_layout(self, call, pos)
             cands = self._current_candidates(obs)
             tid = call.arguments.get("target_id")
             raw_xyz = call.arguments.get("xyz")
@@ -1198,6 +1454,8 @@ class DynaNavAdapter:
             )
 
         def _handle_query_world(call: ToolCall) -> ToolResult:
+            if call.arguments.get("mode") in ("layout", "relations"):
+                return self._query_layout(call)
             obs = self.read_observation()
             pos, yaw_rad = self._extract_pose(obs)
             health = self._current_localization_health(obs)
@@ -1231,6 +1489,7 @@ class DynaNavAdapter:
                     parameters={
                         "type": "object",
                         "properties": {
+                            **LAYOUT_NAV_PROPERTIES,
                             "target_id": {"type": "string"},
                             "xyz": {"type": "array", "items": {"type": "number"}},
                             "preempt": {"type": "boolean", "default": False},
@@ -1275,7 +1534,14 @@ class DynaNavAdapter:
                 ToolSpec(
                     name="query_world",
                     description="Read current estimator observation, candidates, localization health, and memory L0.",
-                    parameters={"type": "object", "properties": {}},
+                    parameters={"type": "object", "properties": {
+                        **LAYOUT_QUERY_PROPERTIES,
+                        "as_of_ns": {"type": "integer", "minimum": 0},
+                        "pose_revision": {"type": "integer", "minimum": 0},
+                        "query": {"type": "string"},
+                        "include_floorplan": {"type": "boolean"},
+                        "include_local_map": {"type": "boolean"},
+                    }},
                 ),
                 _handle_query_world,
             ),
@@ -1303,8 +1569,15 @@ class DynaNavAdapter:
                 daemon=world, active_target_getter=target_fn,
                 out_root=world.output_dir.resolve(), frames_dir=world.frames_dir,
             ))
-            for plugin in ToolRegistry.from_pairs(shared):
-                registry.register(plugin)
+            for spec, handler in shared:
+                if spec.name == "query_world":
+                    def with_layout(call, memory_query=handler):
+                        if call.arguments.get("mode") in ("layout", "relations"):
+                            return self._query_layout(call)
+                        return memory_query(call)
+                    registry.register_pair(spec, with_layout)
+                else:
+                    registry.register_pair(spec, handler)
         for plugin in self.tool_plugins:
             registry.register(plugin)
         return registry.pairs()

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 import math
 import time
@@ -274,9 +275,74 @@ def compute_bearing_clearance_m(
     return round(float(sectors[idx]), 3)
 
 
-def build_compact_map_digest(daemon: Any, target_label: str) -> dict[str, Any]:
+def current_layout(world):
+    """固定当前已发布布局；空日志仍可沿用原有地图。"""
+    port = getattr(world, "layout_port", None)
+    if port is None:
+        return None
+    try:
+        return port.latest()
+    except LookupError:
+        return None
+
+
+def render_layout_map(path, layout, robot_xyz, yaw, *, local=False):
+    """从固定布局绘图，房门与墙均来自相同事务边界。"""
+    from embodied_navigation.planning.exploration.habitat.floorplan import render_floorplan
+
+    return render_floorplan(path, {}, 0.1, (), robot_xyz, yaw, (),
+                            half_extent=6.5 if local else None, layout=layout)
+
+
+def layout_attachments(view, frames_dir, robot_xyz, yaw_rad, *, include_floorplan, include_local_map):
+    """全球与局部附件共用固定的机器人位姿和几何切片。"""
+    images = []
+    for enabled, local, name in ((include_floorplan, False, "floorplan"),
+                                 (include_local_map, True, "local_map")):
+        if enabled:
+            path = render_layout_map(Path(frames_dir) / f"{name}.png", view, robot_xyz, yaw_rad, local=local)
+            images.append(ImageAttachment(path, name))
+    return tuple(images)
+
+
+@dataclass(frozen=True)
+class MapObservation:
+    """一次回执固定的布局版本和机器人观测位姿。"""
+
+    layout: Any
+    robot_pose: Any
+
+
+def capture_map_observation(world, robot_pose=None):
+    layout = current_layout(world)
+    if layout is not None and robot_pose is None:
+        robot_pose = world.agent_pose()[:2]
+    if layout is None:
+        return MapObservation(None, None)
+    return MapObservation(layout, (tuple(robot_pose[0]), float(robot_pose[1])))
+
+
+# 旧运行器分别索取初始附件和图摘；按调用上下文只传递一次小摘要。
+_initial_map_digest = ContextVar("initial_map_digest", default=None)
+
+
+def _observation_identity(world, label):
+    return (id(world), label, getattr(world, "action_epoch", None), getattr(world, "current_kf_id", None))
+
+
+def build_compact_map_digest(daemon: Any, target_label: str, *, observation=None) -> dict[str, Any]:
     """为 Agent 构建紧凑、省 token 的全局+局部空间摘要。"""
-    robot_mem, yaw_rad, _ = daemon.agent_pose()
+    if observation is None:
+        pending = _initial_map_digest.get()
+        if pending is not None:
+            _initial_map_digest.set(None)
+            if pending[0] == _observation_identity(daemon, target_label):
+                return pending[1]
+        observation = capture_map_observation(daemon)
+    layout = observation.layout
+    robot_mem, yaw_rad = observation.robot_pose or daemon.agent_pose()[:2]
+    if layout is not None:
+        return layout.compact_digest(max_bytes=1500, robot_xyz=robot_mem)
     cands = daemon.current_candidates(target_label)
     f_cnt = sum(1 for c in cands if str(c.get("id", "")).startswith("F"))
     m_cnt = sum(1 for c in cands if str(c.get("id", "")).startswith("M"))
@@ -324,6 +390,7 @@ def render_map_attachments(
     include_local_map: bool = False,
     force_floorplan: bool = False,
     prefix: str = "",
+    observation=None,
 ) -> list[ImageAttachment]:
     """渲染全局 2.5D 平面图和/或以机器人为中心的 2D 局部深度图附件。"""
     from PIL import Image
@@ -333,21 +400,34 @@ def render_map_attachments(
     want_global = bool(include_floorplan or force_floorplan or mode in ("local_and_global", "compact_panel"))
     want_local = bool(include_local_map or (include_floorplan and mode in ("local_and_global", "compact_panel")))
 
+    initial = observation is None and prefix == "init"
+    if initial:
+        _initial_map_digest.set(None)
+    if observation is None and (want_global or want_local):
+        observation = capture_map_observation(daemon)
+    layout = observation.layout if observation is not None else None
     fp_path: Path | None = None
     if want_global and (include_floorplan or force_floorplan):
-        fp_path = daemon.render_floorplan_if_needed(target_label, force=force_floorplan)
+        if getattr(daemon, "layout_port", None) is None:
+            fp_path = daemon.render_floorplan_if_needed(target_label, force=force_floorplan)
+        else:
+            fp_path = daemon.render_floorplan_if_needed(target_label, force=force_floorplan, layout=layout,
+                                                       robot_pose=observation.robot_pose)
 
     local_path: Path | None = None
     if want_local:
-        robot_mem, yaw_rad, _ = daemon.agent_pose()
-        cands = daemon.current_candidates(target_label)
+        robot_mem, yaw_rad = observation.robot_pose or daemon.agent_pose()[:2]
         frames_dir.mkdir(parents=True, exist_ok=True)
-        local_path = daemon.occ_grid.render_local_map(
-            frames_dir / f"{file_prefix}local_map_{seq:05d}.png",
-            robot_mem,
-            yaw_rad,
-            cands,
-        )
+        output = frames_dir / f"{file_prefix}local_map_{seq:05d}.png"
+        if layout is None:
+            cands = daemon.current_candidates(target_label)
+            local_path = daemon.occ_grid.render_local_map(output, robot_mem, yaw_rad, cands)
+        else:
+            local_path = render_layout_map(output, layout, robot_mem, yaw_rad, local=True)
+
+    if initial and observation is not None and getattr(daemon, "layout_port", None) is not None:
+        digest = build_compact_map_digest(daemon, target_label, observation=observation)
+        _initial_map_digest.set((_observation_identity(daemon, target_label), digest))
 
     if mode == "compact_panel" and local_path is not None and fp_path is not None:
         with Image.open(local_path) as im_l, Image.open(fp_path) as im_g:
@@ -361,8 +441,11 @@ def render_map_attachments(
             panel = Image.new("RGB", (il.width + ig.width + 6, th), (21, 24, 30))
             panel.paste(il, (0, 0))
             panel.paste(ig, (il.width + 6, 0))
-            panel_path = frames_dir / f"{file_prefix}map_panel_{seq:05d}.png"
-            panel.save(panel_path)
+            from embodied_navigation.visualization.layout_floorplan import snapshot_suffix
+            suffix = f"-{snapshot_suffix(layout, panel)}" if layout is not None else ""
+            panel_path = frames_dir / f"{file_prefix}map_panel_{seq:05d}{suffix}.png"
+            from embodied_navigation.planning.exploration.habitat.floorplan import publish_png
+            publish_png(panel, panel_path)
             return [ImageAttachment(panel_path, "local 2D map (left) + global 2.5D floorplan (right)")]
 
     atts: list[ImageAttachment] = []

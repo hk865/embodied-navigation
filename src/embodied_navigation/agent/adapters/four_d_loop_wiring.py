@@ -30,6 +30,12 @@ def build_default_four_d_components(
     *,
     run_dir: str | Path,
     mailbox: str | Path | None = None,
+    map_source=None,
+    layout_port=None,
+    layout_planner=None,
+    layout_executor=None,
+    layout_footprint=None,
+    body_support_offset_m=None,
     pose_source: str = "livo_post_vio",
     run_id: str | None = None,
     arbiter: EventDrivenTaskArbiter | None = None,
@@ -50,6 +56,12 @@ def build_default_four_d_components(
     adapter = DynaNavAdapter(
         run_dir,
         mailbox=mailbox,
+        map_source=map_source,
+        layout_port=layout_port,
+        layout_planner=layout_planner,
+        layout_executor=layout_executor,
+        layout_footprint=layout_footprint,
+        body_support_offset_m=body_support_offset_m,
         pose_source=pose_source,
         run_id=run_id,
         arbiter=arbiter,
@@ -72,6 +84,12 @@ def build_four_d_embodied_loop(
     run_dir: str | Path,
     *,
     mailbox: str | Path | None = None,
+    map_source=None,
+    layout_port=None,
+    layout_planner=None,
+    layout_executor=None,
+    layout_footprint=None,
+    body_support_offset_m=None,
     pose_source: str = "livo_post_vio",
     run_id: str | None = None,
     clearance_gate: LoopClearanceGate | None = None,
@@ -88,6 +106,12 @@ def build_four_d_embodied_loop(
     comps = build_default_four_d_components(
         run_dir=run_dir,
         mailbox=mailbox,
+        map_source=map_source,
+        layout_port=layout_port,
+        layout_planner=layout_planner,
+        layout_executor=layout_executor,
+        layout_footprint=layout_footprint,
+        body_support_offset_m=body_support_offset_m,
         pose_source=pose_source,
         run_id=run_id,
         arbiter=arb,
@@ -98,7 +122,7 @@ def build_four_d_embodied_loop(
         imm_config=imm_config,
         four_d_config=four_d_config,
     )
-    return FourDEmbodiedLoop(
+    loop = FourDEmbodiedLoop(
         run_dir=run_dir,
         mailbox=mailbox,
         pose_source=pose_source,
@@ -110,6 +134,8 @@ def build_four_d_embodied_loop(
         tick_hook=tick_hook,
         **comps,
     )
+    loop.adapter.layout_route_dispatch = loop.dispatch_goal
+    return loop
 
 
 FourDEmbodiedLoop.set_default_components_builder(build_default_four_d_components)
