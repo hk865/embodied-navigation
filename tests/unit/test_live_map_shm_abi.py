@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
+from embodied_navigation.localization_mapping.verified_map import live_shm
 from embodied_navigation.localization_mapping.verified_map.live_shm import (
     FLAG_REPROJECT_REQUIRED,
     HEALTH_COVARIANCE_VALID,
@@ -222,3 +226,270 @@ int main(int argc, char** argv) {
         rad = math.radians(4.5)
         big_yaw[:2, :2] = [[math.cos(rad), -math.sin(rad)], [math.sin(rad), math.cos(rad)]]
         self.assertTrue(compute_pose_jump_requires_reproject(eye, big_yaw))
+
+
+class LiveMapShmFaultTests(unittest.TestCase):
+    """在实际映射上交叉验证结构偏移、容量、并发发布与文件换代。"""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.exe = Path(temp.name) / "probe"
+        assertions = []
+        for record in (
+            live_shm.LivePlannerShmHeader, live_shm.LiveFrontendFeaturesHeader,
+            live_shm.DynamicTrackShmRecord, live_shm.VerifiedSurfaceShmRecord,
+            live_shm.RefinedTextureAnchorShmRecord, live_shm.DynamicExclusionBoxShmRecord,
+        ):
+            name = record.__name__
+            assertions.append(f"static_assert(alignof({name}) == {ctypes.alignment(record)});")
+            assertions.append(f"static_assert(sizeof({name}) == {ctypes.sizeof(record)});")
+            for field, _ in record._fields_:
+                offset = getattr(record, field).offset
+                assertions.append(f"static_assert(offsetof({name}, {field}) == {offset});")
+        cpp = """
+#include "live_map_shm.hpp"
+#include <cassert>
+#include <iostream>
+using namespace embodied_navigation::live_map_shm;
+""" + "\n".join(assertions) + """
+int main(int argc, char **argv) {
+    const std::string mode = argv[1];
+    const char *path = argv[2];
+    LivePlannerShmReader pr;
+    LiveFrontendFeaturesReader fr;
+    LivePlannerSnapshot p;
+    LiveFrontendFeaturesSnapshot f;
+    p.generation = f.generation = 123;
+    if (mode == "LVPL") {
+        assert(!pr.open(path) || !pr.read_latest(p));
+        assert(p.generation == 123);
+    } else if (mode == "LVFT") {
+        assert(!fr.open(path) || !fr.read_latest(f));
+        assert(f.generation == 123);
+    } else if (mode == "limits") {
+        int8_t cell = 1;
+        float dist = 0;
+        LivePlannerShmWriter w;
+        assert(!w.open(path, UINT32_MAX, 0));
+        assert(!w.open(path, 1, UINT32_MAX));
+        assert(w.open(path, 1, 1));
+        assert(!w.write(1, 1, {}, .1, {1U<<31, 1U<<31, 4}, 0, &cell, &cell, &dist, nullptr, 0));
+        assert(!w.write(1, 1, {}, .1, {1,1,1}, 0, &cell, &cell, &dist, nullptr, 1));
+        assert(!w.write(1, 1, {}, .1, {1,1,1}, 0, nullptr, &cell, &dist, nullptr, 0));
+        assert(!w.write(1, -1, {}, .1, {1,1,1}, 1, &cell, &cell, &dist, nullptr, 0));
+        assert(w.write(1, 1, {}, .1, {1,1,1}, 1, &cell, &cell, &dist, nullptr, 0));
+        assert(pr.open(path) && pr.read_latest(p));
+        assert(p.query_voxel(NAN, 0, 0) == -1 && p.query_voxel(1e300, 0, 0) == -1);
+        assert(w.open(path, 3, 2));
+        assert(w.write(2, 2, {}, .1, {1,1,1}, 0, &cell, &cell, &dist, nullptr, 0));
+        assert(pr.read_latest(p) && p.generation == 2 && p.last_reproject_generation == 1);
+        assert(::truncate(path, 0) == 0);
+        assert(!pr.read_latest(p));
+        assert(!w.write(3, 3, {}, .1, {1,1,1}, 0, &cell, &cell, &dist, nullptr, 0));
+        w.close();
+        LiveFrontendFeaturesWriter fw;
+        assert(!fw.open(path, UINT32_MAX, 0, 0));
+        assert(fw.open(path, 1, 1, 1));
+        assert(!fw.write(1, 1, {}, {}, NAN, 0, nullptr, 0, nullptr, 0, nullptr, 0));
+        assert(!fw.write(1, 1, {}, {}, 1, 0, nullptr, 1, nullptr, 0, nullptr, 0));
+        assert(!fw.write(1, 1, {}, {}, 1, 0, nullptr, 0, nullptr, 1, nullptr, 0));
+        assert(!fw.write(1, 1, {}, {}, 1, 0, nullptr, 0, nullptr, 0, nullptr, 1));
+        DynamicExclusionBoxShmRecord box{};
+        assert(fw.write(1, 1, {}, {}, 1, 0, nullptr, 0, nullptr, 0, &box, 1));
+        assert(fr.open(path) && fr.read_latest(f) && !f.point_in_dynamic_exclusion(0, 0, 0, 1));
+        fw.close();
+    } else {
+        assert(pr.open(path));
+        std::cout << "ready" << std::endl;
+        while (true) {
+            if (!pr.read_latest(p)) continue;
+            const auto n = p.generation;
+            assert(p.pose_revision == n && p.as_of_ns == int64_t(n));
+            assert(p.map_token[0] == n % 256 && p.tracks.size() == 1 && p.tracks[0].pos_xyz[0] == n);
+            for (auto v : p.raw) assert(v == n % 2);
+            for (auto v : p.inflated) assert(v == (n + 1) % 2);
+            for (auto v : p.esdf) assert(v == n);
+            if (n == 256) break;
+        }
+    }
+}
+"""
+        include = project_root() / "src/embodied_navigation/localization_mapping/live_map_shm"
+        subprocess.run(["c++", "-std=c++17", "-O2", "-fstrict-aliasing", "-I", str(include),
+                        "-x", "c++", "-", "-o", str(cls.exe)], input=cpp, text=True, check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "live.shm"
+        self.planner = LivePlannerShm(self.path, max_cells=33, max_tracks=1)
+        self.features = LiveFrontendFeaturesShm(self.path, max_surfaces=1, max_anchors=1, max_dynamic_boxes=1)
+        self.addCleanup(self.planner.close)
+        self.addCleanup(self.features.close)
+
+    @staticmethod
+    def _grid(n=1):
+        raw = np.full((2, 2, 8), n % 2, dtype=np.int8)
+        return dict(pose_revision=n, as_of_ns=n, origin_xyz=(0., 0., 0.), voxel_m=.1,
+                    raw=raw, inflated=1 - raw, esdf=raw * 0. + n, tracks=[dict(pos_xyz=(n, 0., 0.))],
+                    map_token=(bytes([n % 256]) + bytes(range(1, 32))).hex())
+
+    @staticmethod
+    def _features():
+        return dict(pose_revision=1, as_of_ns=1, T_world_odom=np.eye(4), center_xyz=(0., 0., 0.),
+                    radius_m=1., surfaces=[dict(plane_cov=np.eye(3))],
+                    anchors=[dict(patch_7x7=np.ones((7, 7)))], dynamic_boxes=[{}])
+
+    def test_torn_payload_retried_and_never_returned(self):
+        self.planner.write_slot(**self._grid())
+        reader = LivePlannerShm(self.path, readonly=True)
+        self.addCleanup(reader.close)
+        original = reader._copy_slot
+
+        def raced(*args):
+            value = original(*args)
+            self.planner.write_slot(**self._grid(value["generation"] + 1))
+            return value
+
+        with patch.object(reader, "_copy_slot", side_effect=raced) as copy:
+            self.assertIsNone(reader.read_latest())
+            self.assertEqual(copy.call_count, 8)
+        self.assertEqual(reader.read_latest()["generation"], 9)
+
+    def test_file_truncated_after_copy_before_final_sequence_check(self):
+        self.planner.write_slot(**self._grid())
+        reader = LivePlannerShm(self.path, readonly=True)
+        self.addCleanup(reader.close)
+        original = reader._copy_slot
+
+        def truncated(*args):
+            value = original(*args)
+            os.truncate(self.path, 0)
+            return value
+
+        with patch.object(reader, "_copy_slot", side_effect=truncated):
+            self.assertIsNone(reader.read_latest())
+
+    def test_cpp_reader_concurrent_python_writer_and_resize(self):
+        self.planner.write_slot(**self._grid())
+        with subprocess.Popen([self.exe, "monitor", self.path], stdout=subprocess.PIPE, text=True) as probe:
+            try:
+                self.assertEqual(probe.stdout.readline().strip(), "ready")
+                for n in range(2, 257):
+                    if n == 128:
+                        self.planner.close()
+                        self.planner.max_tracks = 2
+                    self.assertEqual(self.planner.write_slot(**self._grid(n)), n)
+                self.assertEqual(probe.wait(timeout=10), 0)
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+
+    def test_corrupt_headers_truncated_files_and_slot_bounds(self):
+        common = dict(generation=10, seq_lock=3, as_of_ns=-1, slot_bytes=0xffffffff, active_slot=2, version=0,
+                      slot_generation=0, slot_pose_revision=9, slot_as_of_ns=-1)
+        for writer, data, fields in (
+            (self.planner, self._grid(), dict(max_cells=0, max_tracks=0, slot_track_count=2, slot_shape=0,
+                                              slot_flags=1, shape=0, voxel_m=-1.)),
+            (self.features, self._features(), dict(max_surfaces=0, max_anchors=0, max_dynamic_boxes=0,
+                                                  slot_anchor_count=2, slot_dynamic_box_count=2,
+                                                  slot_surface_count=2, slot_health_flags=4, radius_m=math.inf)),
+        ):
+            writer.write_slot(**data)
+            original = self.path.read_bytes()
+            reader = type(writer)(self.path, readonly=True)
+            self.addCleanup(reader.close)
+            self.assertIsNotNone(reader.read_latest())
+            for field, value in dict(common, **fields).items():
+                with self.subTest(field=field, magic=writer._magic):
+                    h = writer._header.from_buffer_copy(original)
+                    if field == "slot_shape":
+                        h.slot_shape[h.active_slot][:] = (2**31, 2**31, 4, 0)
+                        h.shape[:] = (2**31, 2**31, 4)
+                    elif field in ("radius_m", "as_of_ns"):
+                        setattr(h, field, value)
+                        getattr(h, "slot_" + field)[h.active_slot] = value
+                    elif field.startswith("slot_") and field != "slot_bytes":
+                        getattr(h, field)[h.active_slot] = value
+                    elif field == "shape":
+                        h.shape[0] = value
+                    else:
+                        setattr(h, field, value)
+                    with self.path.open("r+b") as stream:
+                        stream.write(bytes(h))
+                    self.assertIsNone(reader.read_latest())
+                    subprocess.run([self.exe, writer._magic.decode(), self.path], check=True)
+            for length in (len(original) - 1, writer._hdr_size, 0):
+                self.path.write_bytes(original[:length])
+                self.assertIsNone(reader.read_latest())
+                subprocess.run([self.exe, writer._magic.decode(), self.path], check=True)
+
+    def test_capacity_limits_and_invalid_input_leave_active_slot_intact(self):
+        subprocess.run([self.exe, "limits", self.path], check=True)
+        self.planner.write_slot(**self._grid())
+        for bad in (dict(tracks=[{}, {}]), dict(origin_xyz=(0.,)), dict(voxel_m=float("nan")),
+                    dict(pose_revision=2**64), dict(as_of_ns=2**63)):
+            with self.assertRaises(ValueError):
+                self.planner.write_slot(**dict(self._grid(), **bad))
+        self.assertEqual(self.planner.read_latest()["generation"], 1)
+        self.features.write_slot(**self._features())
+        for name in ("surfaces", "anchors", "dynamic_boxes"):
+            with self.assertRaises(ValueError):
+                self.features.write_slot(**dict(self._features(), **{name: [{}, {}]}))
+        with self.assertRaises(ValueError):
+            self.features.write_slot(**dict(self._features(), T_world_odom=[1., 2.]))
+        self.assertEqual(self.features.read_latest()["generation"], 1)
+        with self.assertRaises(ValueError):
+            LivePlannerShm(self.path, max_cells=2**32).write_slot(**self._grid())
+        with self.assertRaises(PermissionError):
+            LivePlannerShm(self.path, readonly=True).write_slot(**self._grid())
+
+    def test_resize_keeps_generation_and_reproject_watermark(self):
+        self.planner.write_slot(**self._grid(), reproject_required=True)
+        reader = LivePlannerShm(self.path, readonly=True)
+        self.addCleanup(reader.close)
+        self.assertTrue(reader.read_latest()["flags"])
+        writer = LivePlannerShm(self.path, max_cells=33, max_tracks=2)
+        self.addCleanup(writer.close)
+        payload = dict(self._grid(2), tracks=[{}, {}])
+        writer.write_slot(**payload)
+        meta = reader.read_latest(metadata_only=True)
+        self.assertEqual((meta["generation"], meta["last_reproject_generation"]), (2, 1))
+        self.assertNotIn("raw", meta)
+        self.assertEqual(meta["map_token"], payload["map_token"])
+        self.assertEqual(len(reader.read_latest()["tracks"]), 2)
+        self.features.write_slot(**self._features())
+        feature_reader = LiveFrontendFeaturesShm(self.path, readonly=True)
+        self.addCleanup(feature_reader.close)
+        self.assertIsNotNone(feature_reader.read_latest())
+        writer = LiveFrontendFeaturesShm(self.path, max_surfaces=1, max_anchors=2, max_dynamic_boxes=3)
+        self.addCleanup(writer.close)
+        writer.write_slot(**dict(self._features(), anchors=[{}] * 2, dynamic_boxes=[{}] * 3))
+        data = feature_reader.read_latest()
+        self.assertEqual((data["generation"], len(data["anchors"]), len(data["dynamic_boxes"])), (2, 2, 3))
+
+    def test_file_descriptors_closed_when_reopening_and_after_open_failure(self):
+        def open_fds():
+            return sum(str(self.path.parent) in os.path.realpath(fd) for fd in Path("/proc/self/fd").iterdir())
+
+        with patch.object(os, "posix_fallocate", side_effect=OSError("out of space")):
+            with self.assertRaises(OSError):
+                self.planner.write_slot(**self._grid())
+        self.assertFalse(list(self.path.parent.iterdir()))
+        self.planner.write_slot(**self._grid())
+        for _ in range(20):
+            self.assertIsNotNone(LivePlannerShm(self.path, readonly=True).read_latest())
+        self.planner.close()
+        self.planner.close()
+        self.assertEqual(open_fds(), 0)
+
+    def test_reproject_includes_roll_and_invalid_transforms(self):
+        for angle, expected in ((3., False), (3.01, True)):
+            rotated = np.eye(4)
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            rotated[1:3, 1:3] = ((c, -s), (s, c))
+            self.assertEqual(compute_pose_jump_requires_reproject(np.eye(4), rotated), expected)
+        for invalid in (np.full((4, 4), np.nan), np.diag([1., 1., -1., 1.]), np.zeros((4, 4)), None):
+            self.assertTrue(compute_pose_jump_requires_reproject(np.eye(4), invalid))

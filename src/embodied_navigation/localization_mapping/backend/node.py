@@ -20,6 +20,7 @@ and exit 0.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import math
 import shutil
@@ -144,6 +145,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.verified_map_dir is not None and not (args.map_id and args.session_id):
         parser.error("--verified-map-dir 需要 --map-id 与 --session-id")
+    if args.frontend_features_shm is not None and args.verified_map_dir is None:
+        parser.error("--frontend-features-shm 需要同时指定 --verified-map-dir")
     if args.planner_mailbox is not None and args.verified_map_dir is None:
         parser.error("--planner-mailbox 需要同时指定 --verified-map-dir")
     if not math.isfinite(args.planner_slice_interval_s) or args.planner_slice_interval_s < 0.0:
@@ -180,6 +183,9 @@ class BackendNode(Node):
         self._frontend_export_state = None
         self._frontend_epoch = None
         self._lvft_writer = None
+        self._lvft_state = None
+        self._frontend_errors = {}
+        self._last_raw_pose = None
         self._raw_error = None
         self._last_odom_header = None  # (frame_id, stamp) from incoming odometry
         namespace = args.namespace.rstrip("/")
@@ -198,6 +204,8 @@ class BackendNode(Node):
         self._planner_bridge = None
         self._planner_slice_state = None
         self._last_planner_publish_s = -math.inf
+        self._last_planner_transform = None
+        self._last_planner_tracks = ()
         self._last_planner_pose_revision: int | None = None
         self._last_planner_graph_state: tuple[int, int, int] | None = None
         self._planner_publish_count = 0
@@ -274,6 +282,7 @@ class BackendNode(Node):
             stamp_ns = stamp if isinstance(stamp, int) else stamp.sec * 1_000_000_000 + stamp.nanosec
             if self.raw_scans is not None and in_frame == self.args.odom_frame:
                 self.raw_scans.add_odometry(stamp_ns, raw_pose)
+                self._last_raw_pose = (stamp_ns, raw_pose)
             world_pose, covariance = corrected_odometry(
                 raw_pose, getattr(message.pose, "covariance", None), self.backend.T_world_odom,
                 stamp_ns=stamp_ns,
@@ -314,48 +323,103 @@ class BackendNode(Node):
             self.get_logger().warning(f"原始采集提交待重试：{self._raw_error}")
         self.export_frontend()
 
+    def _matching_health(self, snapshot):
+        """前端进程的采集纪元与持久地图的纪元分别校验。"""
+        health = self.backend.pose_health
+        epoch = self._frontend_epoch if self._frontend_epoch is not None else snapshot.key.epoch
+        if (health is None or health.epoch != epoch or health.frame_id != snapshot.frame_id
+                or health.pose_revision != snapshot.key.pose_revision
+                or health.available_ns > snapshot.key.as_of_ns
+                or (health.valid_until_ns is not None and health.valid_until_ns < snapshot.key.as_of_ns)):
+            return None
+        origin = health.source_snapshot_key
+        if origin is not None:
+            fields = ("map_id", "session_id", "epoch", "config_digest")
+            get = origin.get if isinstance(origin, Mapping) else lambda field: getattr(origin, field)
+            if (any(getattr(snapshot.key, f) != get(f) for f in fields)
+                    or get("end_offset") is None or get("end_offset") > snapshot.key.end_offset
+                    or get("as_of_ns") is None or get("as_of_ns") > snapshot.key.as_of_ns
+                    or get("pose_revision") is None or get("pose_revision") > snapshot.key.pose_revision):
+                return None
+        return health
+
     def export_frontend(self):
-        """将前端已验证平面与动态剔除盒同步至磁盘快照与双缓冲共享内存。"""
-        bridge = self.raw_scans.bridge if self.raw_scans is not None else getattr(self.backend, "map_bridge", None)
+        """独立提交磁盘与共享内存回执，失败的通道下轮按原快照重试。"""
+        from ...common.geometry.rigid import as_transform, validate_rotation
+        from ..verified_map.live_shm import (
+            HEALTH_COVARIANCE_VALID, HEALTH_DEGRADED_LIDAR, HEALTH_DEGRADED_VIO, HEALTH_TRANSFORM_INVALID,
+        )
+        bridge = self.raw_scans.bridge if self.raw_scans is not None else self.backend.map_bridge
         if bridge is None:
             return
         snapshot = bridge.reference()
         correction = self.backend.T_world_odom
+        if correction is not None:
+            try:
+                correction = as_transform(correction)
+                validate_rotation(correction[:3, :3], "T_world_odom", tolerance=1e-6)
+            except ValueError:
+                # 退化数值不能沿用上一帧动态盒，也不能把单位阵占位标为已定位。
+                correction = None
+        health = self._matching_health(snapshot)
+        lost = self.backend.pose_health is not None and self.backend.pose_health.needs_active_loop
+        located = correction is not None and not lost and (self.backend.pose_health is None or health is not None)
         transform = np.eye(4) if correction is None else correction
-        state = (snapshot.key, self._frontend_epoch, transform.tobytes())
-        if state != self._frontend_export_state:
-            if self.raw_scans is not None:
+        sigma = self.backend.config.adaptive_geometry.range_sigma_m
+        state = (snapshot.key, self._frontend_epoch, transform.tobytes(), located)
+        if self.raw_scans is not None and state != self._frontend_export_state:
+            try:
                 bridge.export_frontend(self.spool, transform, source_epoch=self._frontend_epoch,
-                                       range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m)
-            lvft_path = getattr(self.args, "frontend_features_shm", None)
-            if lvft_path is None and getattr(self.args, "planner_mailbox", None) is not None:
-                lvft_path = Path(self.args.planner_mailbox) / "live_frontend_features.shm"
-            if lvft_path is not None:
-                pose_health = getattr(self.backend, "pose_health", None)
-                health_flags = 0
-                center_xyz = (0.0, 0.0, 0.0)
-                if pose_health is not None:
-                    if getattr(pose_health, "covariance_valid", False):
-                        health_flags |= 1
-                    if getattr(pose_health, "degradation_type", "none") == "degraded_lidar":
-                        health_flags |= 2
-                    if getattr(pose_health, "needs_active_loop", False):
-                        health_flags |= 4
-                    t_wb = getattr(pose_health, "T_world_body", None)
-                    if t_wb is not None:
-                        center_xyz = (float(t_wb[0][3]), float(t_wb[1][3]), float(t_wb[2][3]))
-                try:
-                    self._lvft_writer = bridge.export_frontend_shm(
-                        lvft_path,
-                        transform,
-                        center_xyz=center_xyz,
-                        health_flags=health_flags,
-                        range_sigma_m=self.backend.config.adaptive_geometry.range_sigma_m,
-                        writer=self._lvft_writer,
-                    )
-                except OSError as error:
-                    self.get_logger().warning(f"前端特征共享内存发布失败：{type(error).__name__}: {error}")
-            self._frontend_export_state = state
+                                       range_sigma_m=sigma, snapshot=snapshot, located=located)
+            except (OSError, ValueError, RuntimeError, TypeError, np.linalg.LinAlgError) as error:
+                self._frontend_errors["disk"] = str(error)
+                self.get_logger().warning(f"前端磁盘快照发布失败：{error}")
+            else:
+                self._frontend_export_state = state
+                self._frontend_errors.pop("disk", None)
+        path = getattr(self.args, "frontend_features_shm", None)
+        if path is None and getattr(self.args, "planner_mailbox", None) is not None:
+            path = Path(self.args.planner_mailbox) / "live_frontend_features.shm"
+            if not path.parent.is_dir():
+                return
+        if path is None:
+            return
+        flags = 0 if located else HEALTH_TRANSFORM_INVALID
+        if lost:
+            flags |= HEALTH_DEGRADED_VIO
+        center = transform[:3, 3]
+        raw = self._last_raw_pose
+        if raw is not None and raw[0] <= snapshot.key.as_of_ns:
+            center = (transform @ raw[1])[:3, 3]
+        if health is not None:
+            if located and health.covariance_valid:
+                flags |= HEALTH_COVARIANCE_VALID
+            if health.degradation_type == "degraded_lidar":
+                flags |= HEALTH_DEGRADED_LIDAR
+            center = np.asarray(health.T_world_body)[:3, 3]
+        center = tuple(map(float, center))
+        shm_state = (state, path, flags, center)
+        if self._lvft_state == shm_state and self._lvft_writer.publication_current():
+            return
+        try:
+            self._lvft_writer = bridge.export_frontend_shm(
+                path, transform, center_xyz=center, health_flags=flags, range_sigma_m=sigma,
+                writer=self._lvft_writer, snapshot=snapshot,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError, OverflowError, np.linalg.LinAlgError) as error:
+            self._frontend_errors["lvft"] = str(error)
+            self.get_logger().warning(f"前端特征共享内存发布失败：{type(error).__name__}: {error}")
+            self.close_frontend()
+        else:
+            self._lvft_state = shm_state
+            self._frontend_errors.pop("lvft", None)
+
+    def close_frontend(self):
+        """释放最后一次发布的映射，保留文件供只读消费者收尾。"""
+        if self._lvft_writer is not None:
+            self._lvft_writer.close()
+            self._lvft_writer = None
+        self._lvft_state = None
 
     def publish_planner_slice(self, *, force: bool = False) -> bool:
         """在交互邮箱就绪后发布最新 ``VerifiedMapCore`` 切片，避免空地图或频繁重启规划子进程。"""
@@ -374,22 +438,22 @@ class BackendNode(Node):
             and getattr(voxel, "state", None) != "evicted"
             for voxel in getattr(snapshot, "voxels", ())
         )
-        if not (has_verified_surface or has_occupied_voxels):
+        empty = not (has_verified_surface or has_occupied_voxels)
+        if empty and self._planner_slice_state is None and not (mailbox_path / "planner_map_slice.json").exists():
             return False
-        pose_health = getattr(self.backend, "pose_health", None)
+        pose_health = self._matching_health(snapshot)
         health_payload = None
-        if (
-            pose_health is not None
-            and getattr(pose_health, "covariance_valid", False)
-            and getattr(pose_health, "covariance_6x6", None) is not None
-            and getattr(pose_health, "epoch", None) == snapshot.key.epoch
-            and getattr(pose_health, "pose_revision", None) == snapshot.key.pose_revision
-        ):
-            health_payload = pose_health.as_dict() if hasattr(pose_health, "as_dict") else pose_health
-        state = (
-            snapshot.key,
-            None if health_payload is None else json.dumps(health_payload, sort_keys=True),
-        )
+        # 采集进程纪元不是持久地图纪元，不能换标签把旧来源伪装成当前规划位姿。
+        lost = self.backend.pose_health is not None and self.backend.pose_health.needs_active_loop
+        if lost:
+            # 失锁是撤销信号，即使没有协方差也必须转发，保留原纪元令规划端拒绝。
+            health_payload = self.backend.pose_health.as_dict()
+        elif (pose_health is not None and pose_health.covariance_valid
+                and pose_health.epoch == snapshot.key.epoch):
+            health_payload = pose_health.as_dict()
+        transform = self.backend.T_world_odom
+        state = (snapshot.key, None if health_payload is None else json.dumps(health_payload, sort_keys=True),
+                 None if transform is None else transform.tobytes(), self._frontend_epoch)
         if state == self._planner_slice_state:
             return False
         now = time.monotonic()
@@ -397,7 +461,7 @@ class BackendNode(Node):
         backend_map = getattr(self.backend, "map", None)
         n_kf = len(backend_map.keyframes) if backend_map is not None else 0
         loops = int(getattr(self.backend, "loop_count", 0))
-        stats = getattr(self.backend, "stats", None)
+        stats = getattr(self.backend, "counters", getattr(self.backend, "stats", None))
         ba_committed = int(stats.get("planar_ba_committed", 0)) if isinstance(stats, dict) else 0
         prev_graph = getattr(self, "_last_planner_graph_state", None)
         pose_changed = (
@@ -412,20 +476,29 @@ class BackendNode(Node):
                 )
             )
         )
-        if not force and not pose_changed and (now - self._last_planner_publish_s) < interval_s:
+        from ..verified_map.live_shm import compute_pose_jump_requires_reproject
+
+        tracks = tuple(snapshot.dynamic_tracks)
+        urgent = (lost or empty or tracks != self._last_planner_tracks
+                  or compute_pose_jump_requires_reproject(self._last_planner_transform, transform)
+                  or (self._planner_slice_state is not None and self._planner_slice_state[3] != self._frontend_epoch))
+        if not force and not urgent and not pose_changed and (now - self._last_planner_publish_s) < interval_s:
             return False
         try:
             if self._planner_bridge is None:
                 from ...simulation.dynanav.planner_map_bridge import PlannerMapBridge
 
                 self._planner_bridge = PlannerMapBridge(mailbox_path)
-            self._planner_bridge.publish(snapshot, pose_health=health_payload)
+            deadline = snapshot.key.as_of_ns + round(max(1., 2 * interval_s) * 1e9)
+            self._planner_bridge.publish(snapshot, pose_health=health_payload, valid_until_ns=deadline)
         except (OSError, ValueError, RuntimeError, TypeError) as error:
             self._planner_publish_error = f"{type(error).__name__}: {error}"
             self.get_logger().warning(f"规划地图切片发布失败：{self._planner_publish_error}")
             return False
         self._planner_slice_state = state
         self._last_planner_publish_s = now
+        self._last_planner_transform = None if transform is None else transform.copy()
+        self._last_planner_tracks = tracks
         self._last_planner_pose_revision = snapshot.key.pose_revision
         self._last_planner_graph_state = (n_kf, loops, ba_committed)
         self._planner_publish_count += 1
@@ -546,6 +619,7 @@ class BackendNode(Node):
             "raw_scans": ({"pending": self.raw_scans.pending, "committed": self.raw_scans.committed,
                            "last_error": self._raw_error}
                           if self.raw_scans is not None else None),
+            "frontend_errors": self._frontend_errors,
             "planner_bridge": (
                 {"published": self._planner_publish_count, "last_error": self._planner_publish_error}
                 if getattr(self.args, "planner_mailbox", None) is not None
@@ -717,6 +791,9 @@ def main(argv=None) -> int:
                 print(f"SLAM backend save_map() failed: {err}", file=sys.stderr)
                 exit_code = 1
 
+        node.close_frontend()
+        if node._frontend_errors or node._planner_publish_error:
+            exit_code = 1
         if bridge is not None:
             try:
                 bridge.close()

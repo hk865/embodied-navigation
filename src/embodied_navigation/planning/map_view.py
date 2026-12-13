@@ -372,6 +372,7 @@ class PlannerSlice:
     dynamic_tracks: tuple
     objects: tuple
     changed_tiles: frozenset
+    valid_until_ns: Optional[int] = None
 
     @property
     def snapshot_key(self):
@@ -499,8 +500,13 @@ class PlannerMapView:
     def _update(self, snapshot):
         key = SnapshotKey.from_key(snapshot.key)
         previous = self._published
+        deadline = getattr(snapshot, "valid_until_ns", None)
+        if deadline is not None and (type(deadline) is not int or deadline < key.as_of_ns):
+            raise ValueError("invalid_slice_deadline")
         if previous and previous.key == key:
-            return previous
+            if previous.valid_until_ns != deadline:
+                self._published = replace(previous, valid_until_ns=deadline)
+            return self._published
         origin, pitch = tuple(snapshot.grid_origin_W), float(snapshot.voxel_m)
         if not math.isfinite(pitch) or pitch <= 0 or not all(map(math.isfinite, origin)):
             raise ValueError("invalid metric map grid")
@@ -617,6 +623,6 @@ class PlannerMapView:
                 columns[xy] = tuple(derived[(*xy, n.surface_id)] for n in ordered)
         result = PlannerSlice(key, snapshot.frame_id, snapshot.clock_id, origin, pitch, self.profile,
                               immutable_map(anchors), immutable_map(nodes), immutable_map(columns), field,
-                              tuple(_values(snapshot.dynamic_tracks)), objects, frozenset(affected))
+                              tuple(_values(snapshot.dynamic_tracks)), objects, frozenset(affected), deadline)
         self._groups, self._tiles, self._published = groups, tiles, result
         return result

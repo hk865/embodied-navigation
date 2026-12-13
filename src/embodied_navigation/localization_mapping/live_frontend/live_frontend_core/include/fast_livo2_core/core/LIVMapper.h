@@ -30,6 +30,8 @@ which is included as part of this source code package.
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include "live_control.h"
 #include <nav_msgs/msg/path.hpp>
 #include "live_map_shm.hpp"
 #include <chrono>
@@ -284,15 +286,18 @@ class LIVMapper {
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_img;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel;
+    rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr sub_executed_cmd;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pubControlHealth;
     std::string cmd_vel_topic = "/cmd_vel";
     std::string frontend_features_shm_path;
     bool control_soft_zupt_enabled = true;
     double control_residual_divergence_mps = 1.2;
     double control_divergence_window_s = 0.30;
     std::mutex mtx_cmd_vel;
-    double cmd_vx_ = 0.0, cmd_vy_ = 0.0, cmd_wz_ = 0.0;
-    double cmd_vel_recv_wall_s_ = -1.0;
-    double control_div_start_s_ = -1.0;
+    live_control::CommandHistory commands_;
+    live_control::ControlMonitor control_monitor_;
+    void publishControlHealth(double scan_s, const live_control::Verdict &verdict);
+    void updateLiveControl();
     embodied_navigation::live_map_shm::LiveFrontendFeaturesReader lvft_reader_;
     embodied_navigation::live_map_shm::LiveFrontendFeaturesSnapshot lvft_snap_;
     void cmd_vel_cbk(const geometry_msgs::msg::Twist::ConstSharedPtr &msg_in);

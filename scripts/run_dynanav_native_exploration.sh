@@ -7,7 +7,7 @@ for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
 Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--verified-map-bridge] [--frontend fast_livo2|live_frontend] [--frontend-prefix DIR] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
-Defaults: --shutdown-grace-s 20,10,90; --backend-config slam_combined_lidar_gravity_ba.json (outdoor slopes: slam_combined_lidar_ba_outdoor.json; relative paths resolve vs caller PWD)
+Defaults: --shutdown-grace-s 20,10,90; --backend-config slam_combined_lidar_gravity_ba.json (outdoor slopes: slam_combined_lidar_ba_outdoor.json; relative paths resolve vs caller's PWD)
 EOF
         exit 0
     fi
@@ -30,7 +30,7 @@ UNTIL_STOPPED=false; TRUTH_POSE=false; BACKEND_POSE=false; WITH_SLAM_OBSERVER=fa
 ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
 EXPERIMENT_CONFIG=""
-FRONTEND="fast_livo2"; FRONTEND_PREFIX=""
+FRONTEND="fast_livo2"; FRONTEND_PREFIX=""; LVFT_SHM=""
 LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
 BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
 EXTRA_CAPTURE_ARGS=()
@@ -53,7 +53,7 @@ while (($#)); do
             FRONTEND=$2; shift 2 ;;
         --frontend-prefix)
             (($# >= 2)) || { echo "Missing value for --frontend-prefix"; exit 2; }
-            FRONTEND_PREFIX=$2; shift 2 ;;
+            [[ "$2" = /* ]] && FRONTEND_PREFIX=$2 || FRONTEND_PREFIX="$CALLER_PWD/$2"; shift 2 ;;
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
             SCAN_PREFIX=$2; shift 2 ;;
@@ -434,6 +434,7 @@ cleanup() {
             status=8
         fi
     fi
+    [[ -z "${LVFT_SHM:-}" ]] || unlink -- "$LVFT_SHM" 2>/dev/null || true
     printf 'cleanup %s status=%s\n' "$(date -u +%FT%T.%NZ)" "$status" >> "$RUN/lifecycle.log" 2>/dev/null || true
     exit "$status"
 }
@@ -495,7 +496,7 @@ else
     )
 fi
 if $RUN_SLAM; then
-    LVFT_SHM="/dev/shm/dynanav_$(basename "$RUN")_lvft.shm"
+    LVFT_SHM="/dev/shm/dynanav_${BASHPID}_$(date +%s%N)_lvft.shm"
     printf '/**:\n  ros__parameters:\n    common:\n      same_pair_vio_handoff: true\n      complete_scan_watermark: true\n    backend.snapshot_directory: "%s"\n' \
         "$RUN/observer/native_keyframes" > "$RUN/handoff_parameters.yaml"
     if [[ "$FRONTEND" == live_frontend ]]; then
@@ -591,7 +592,7 @@ fi
     scripts/run_dynanav_experiment.py --output "$RUN/capture" --scene "$SCENE" \
     --capture-log-config "$RUN/configuration/capture_log.json" \
     --point-cloud-source rtx_lidar --semantic-provider none --interactive \
-    --interactive-pose-source "$CAPTURE_POSE_SOURCE" --interactive-controller "$NAVIGATION_BACKEND" \
+    --interactive-pose-source "$CAPTURE_POSE_SOURCE" --interactive-controller "$NAVIGATION_BACKEND" --frontend "$FRONTEND" \
     --odometry-topic "$CAPTURE_ODOM_TOPIC" --render-backend fabric \
     --spawn-yaw "${SPAWN_YAW_RAD:-0}" --speed "$SPEED" "${EXTRA_CAPTURE_ARGS[@]}" \
     > "$RUN/capture.log" 2>&1 9>&- &

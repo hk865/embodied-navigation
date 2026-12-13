@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 import numpy as np
 from scipy.spatial import ConvexHull
@@ -12,7 +13,7 @@ from embodied_navigation.common.geometry.rigid import transform_points
 from ..semantic_mapping.memory_ir.codec import payload
 from ..semantic_mapping.memory_ir.events import ObservationEvent, SubmapPoseEvent
 from ..semantic_mapping.memory_ir.map_events import (
-    LocalObjectMeasurementEvent, LocalRayBlockEvent, LocalSurfaceSupportEvent,
+    LocalObjectMeasurementEvent, LocalRayBlockEvent, LocalSurfaceSupportEvent, MapDerivedEvent,
 )
 from .evidence import WorldRay, ray_cells, ray_margin
 from .lifecycle import Vote, replay_votes
@@ -346,7 +347,7 @@ def project_cell(cell, pieces, beams, anchors, config, ttl, *, _segment_cache=No
             if local_fit is None:
                 # 跨体素边界切分后单次落入本格的点数可能过少，回退到同捕获完整局部面片校验法向一致性。
                 local_fit = fit_oriented_plane(
-                    np.sum([transform_moments(p.contribution.moment10, anchors[p.contribution.anchor_id])
+                    np.sum([transform_moments(p.source.contribution.moment10, anchors[p.source.contribution.anchor_id])
                             for p in views], axis=0),
                     first.normal or None,
                 )
@@ -558,8 +559,23 @@ class Projection:
             and self.source_end_offset <= prefix.end_offset
         )
 
-    def _init_state(self, prefix, settings, previous, incremental):
+    def _only_unreferenced_poses(self, prefix):
+        """新增锚若已有悬空观测，仍须唤醒全部相关射线、面片与物体。"""
+        for event in prefix.events_from(self.source_end_offset):
+            if isinstance(event, MapDerivedEvent):
+                continue
+            if not isinstance(event, SubmapPoseEvent):
+                return False
+            if (event.submap_id in self.anchor_events
+                    and self.anchors.get(event.submap_id) != event.T_world_submap):
+                return False
+        return True
+
+    def _init_state(self, prefix, settings, previous, incremental, poses_only):
         """初始化写时复制状态，确保父投影完全不可变。"""
+        # 纯位姿提交只复制锚表。后续几何提交仍按写时复制分离所有可变根。
+        if poses_only:
+            self.__dict__.update(vars(previous))
         self.settings = settings
         self.source_end_offset = prefix.end_offset
         self.as_of_ns = prefix.as_of_ns
@@ -578,6 +594,9 @@ class Projection:
         self.anchors = dict(previous.anchors)
         self.pose_times = dict(previous.pose_times)
         self.pose_basis = dict(previous.pose_basis)
+        self.dirty_claim_keys = set()
+        if poses_only:
+            return previous.source_end_offset
         self.evidence_refs = dict(previous.evidence_refs)
         self.blocks = dict(previous.blocks)
         self.events_by_id = dict(previous.events_by_id)
@@ -610,12 +629,12 @@ class Projection:
         self.entity_bounds_box = dict(previous.entity_bounds_box)
         self.entity_claims = dict(previous.entity_claims)
         self.claims = dict(previous.claims)
-        self.dirty_claim_keys = set()
         return previous.source_end_offset
 
     def build(self, prefix, key, settings, previous=None):
         incremental = previous is not None and previous.can_extend(prefix, settings)
-        start_offset = self._init_state(prefix, settings, previous, incremental)
+        poses_only = incremental and previous._only_unreferenced_poses(prefix)
+        start_offset = self._init_state(prefix, settings, previous, incremental, poses_only)
         origin, size, config = settings.grid_origin_W, settings.voxel_m, settings.lifecycle
 
         pose_changed_anchors = set()
@@ -648,6 +667,13 @@ class Projection:
                 self.anchor_events[aid].append(ref.event_id)
             elif isinstance(event, ObservationEvent):
                 self.has_observations = True
+
+        if poses_only:
+            self.snapshot = replace(
+                previous.snapshot, key=key, anchors=MappingProxyType(self.anchors), changed_bounds_W=(),
+                coverage=replace(previous.snapshot.coverage, evidence_watermark=key.end_offset),
+            )
+            return self
 
         # 先登记新增局部支持块，解锁此前因缺少成员块而挂起的事件。
         unlocked_event_ids = set()
@@ -1146,7 +1172,7 @@ class Projection:
             changed_bounds_W = ()
 
         self.snapshot = VerifiedMapSnapshot(
-            key, settings.frame_id, settings.clock_id, origin, size, self.anchors,
+            key, settings.frame_id, settings.clock_id, origin, size, MappingProxyType(self.anchors),
             surfaces_index, objects_index, voxels_index, rays_index, tracks_index,
             changed_bounds_W, coverage,
         )

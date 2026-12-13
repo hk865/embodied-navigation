@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import hashlib
 import json
+import os
 from pathlib import Path
 from threading import RLock
 
@@ -33,6 +34,22 @@ def map_token(key):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def _valid_key(key):
+    return (isinstance(key, dict) and len(key) == 7
+            and all(isinstance(key.get(k), str) and key[k] for k in ("map_id", "session_id", "config_digest"))
+            and all(type(key.get(k)) is int and key[k] >= 0
+                    for k in ("pose_revision", "end_offset", "as_of_ns", "epoch")))
+
+
+def compatible_slice_keys(old, new):
+    """执行中不能跨地图、会话、配置或历元，也不能回退任何时间水印。"""
+    scope = ("map_id", "session_id", "config_digest", "epoch")
+    marks = ("pose_revision", "end_offset", "as_of_ns")
+    return (_valid_key(old) and _valid_key(new)
+            and all(old[field] == new[field] for field in scope)
+            and all(old[field] <= new[field] for field in marks))
+
+
 class MapSliceCursor:
     """在最终发令点核对原子发布的切片，文件消失或损坏时撤销已经绑定的命令。"""
 
@@ -47,12 +64,8 @@ class MapSliceCursor:
 
     def accepts(self, key):
         """拒绝同会话乱序及已退出的会话，允许新会话从首个日志前缀开始。"""
-        for field in ('map_id', 'session_id', 'config_digest'):
-            if not isinstance(key[field], str):
-                raise ValueError('invalid_snapshot_key')
-        for field in ('epoch', 'as_of_ns', 'pose_revision', 'end_offset'):
-            if type(key[field]) is not int:
-                raise ValueError('invalid_snapshot_key')
+        if not _valid_key(key):
+            raise ValueError('invalid_snapshot_key')
         scope = (key["map_id"], key["session_id"])
         old = self._key
         if scope in self._retired:
@@ -78,7 +91,12 @@ class MapSliceCursor:
                 identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
                 if self._identity != identity:
                     self._bound = True
-                    payload = json.loads(self.path.read_bytes())
+                    # 只缓存实际打开的文件。并发原子替换时不能把新内容挂在旧文件标识上。
+                    with self.path.open("rb") as stream:
+                        opened = os.fstat(stream.fileno())
+                        payload = json.load(stream)
+                    if not os.path.samestat(opened, stat) or not os.path.samestat(opened, self.path.stat()):
+                        return False, None
                     if payload.get("run_id", self.path.parent.parent.name) != self.path.parent.parent.name:
                         return False, None
                     key = payload['key']

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import fields, is_dataclass, asdict
+from dataclasses import fields, is_dataclass, asdict, replace
 import fcntl
 import json
 import math
+import os
 from pathlib import Path
 import struct
 from typing import Optional, Union
@@ -14,8 +15,48 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
 from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.planning.distance_fields import swept_volume_reason
+from embodied_navigation.planning.dynamic_clearance import DynamicClearance
 from embodied_navigation.planning.map_view import PlannerMapView, SnapshotKey, UnifiedMapView, snapshot_from_dict
 from embodied_navigation.planning.scan_handoff import MapSliceCursor, map_token
+
+
+_BLOCK_HEADER = struct.Struct("<4s64s4d3I")
+
+
+def planner_generation(mailbox, key, *, previous=None, require_live=True, require_block=False):
+    """按同一完整切片键检查共享内存与原生块，拒绝跳过的撤回世代及被替换的文件。"""
+    from embodied_navigation.localization_mapping.verified_map.live_shm import LivePlannerShm
+
+    path = Path(mailbox) / "live_planner_local.shm"
+    block = path.with_name("scan_planner_voxels.bin")
+    if not require_live and not previous and not path.exists() and not block.exists():
+        return 0
+    token = map_token(key)
+    reader = LivePlannerShm(path, readonly=True)
+    try:
+        meta = reader.read_latest(metadata_only=True)
+        if (not meta or meta["flags"] or meta["map_token"] != token
+                or meta["pose_revision"] != key["pose_revision"] or meta["as_of_ns"] != key["as_of_ns"]):
+            return None
+        if previous is not None and not meta["last_reproject_generation"] <= previous <= meta["generation"]:
+            return None
+        if require_block or block.exists():
+            with block.open("rb") as stream:
+                header = stream.read(_BLOCK_HEADER.size)
+                stat = os.fstat(stream.fileno())
+            expected = _BLOCK_HEADER.pack(b"PLVX", token.encode(), *meta["origin_xyz"],
+                                          meta["voxel_m"], *meta["shape"])
+            if (header != expected or stat.st_size != _BLOCK_HEADER.size + 2 * math.prod(meta["shape"])
+                    or not os.path.samestat(stat, block.stat())):
+                return None
+            if reader.read_latest(metadata_only=True) != meta:
+                return None
+        return meta["generation"]
+    except (OSError, ValueError, OverflowError):
+        return None
+    finally:
+        reader.close()
 
 
 def _json_record(value):
@@ -56,17 +97,11 @@ def _compact_voxels(voxels):
     return compacted
 
 
-def _voxel_segment(voxels, p, q, *, pitch):
-    """当切片尚未形成表面列时，沿着支持高度上方体素采样检查静态占据碰撞。"""
-    step = max(float(pitch) * 0.5, 0.05)
-    dist = float(np.linalg.norm(q - p))
-    n_steps = max(1, int(np.ceil(dist / step)))
-    for t in np.linspace(0.0, 1.0, n_steps + 1):
-        pt = p + t * (q - p)
-        for dz in (0.20, 0.45):
-            if voxels.label(voxels.cell((float(pt[0]), float(pt[1]), float(pt[2]) + dz))) == "occupied":
-                return "static_obstacle"
-    return None
+def _verify_frozen_geometry(previous, payload):
+    """同一切片键只允许刷新定位状态、时限及会话退役记录。"""
+    fixed = (previous.keys() | payload.keys()) - {"pose_health", "valid_until_ns", "retired_sessions"}
+    if any(payload.get(k) != previous.get(k) for k in fixed):
+        raise ValueError("planner_geometry_key_reused")
 
 
 class PlannerMapBridge:
@@ -81,6 +116,11 @@ class PlannerMapBridge:
         self.pose_health = None
         self._payload = None
 
+    def is_current(self, snapshot):
+        """同键也可更换定位健康度，因此发令与发布前同时复查几何与回执来源。"""
+        key, payload = self.cursor.read()
+        return self.current is snapshot and key == asdict(snapshot.key) and payload is self._payload
+
     def pull(self):
         """从运行配置的文件或只读核心取最新快照，键不变时复用邮箱文件。"""
         if self.source is None:
@@ -94,6 +134,9 @@ class PlannerMapBridge:
             if identity == self._source_file and self.current and self.cursor.matches(asdict(self.current.key)):
                 return
             packet = json.loads(self.source.read_bytes())
+            after = self.source.stat()
+            if identity != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size):
+                raise ValueError("planner_map_source_changed")
             if packet.get("run_id", self.cursor.path.parent.parent.name) != self.cursor.path.parent.parent.name:
                 raise ValueError("planner_source_run_mismatch")
         else:
@@ -101,17 +144,13 @@ class PlannerMapBridge:
             identity = None
         key = asdict(SnapshotKey.from_key(packet["key"] if isinstance(packet, Mapping) else packet.key))
         health = packet.get("pose_health") if isinstance(packet, Mapping) else getattr(packet, "pose_health", None)
-        current_key, current_payload = self.cursor.read()
+        current_key = self.cursor.key()
         if current_key and not self.cursor.accepts(key):
-            self.refresh()
-            return
-        if current_key != key or current_payload.get("pose_health") != _json_record(health):
-            self.publish(packet, pose_health=health)
-        else:
-            self.refresh()
+            raise ValueError("stale_planner_map_source")
+        self.publish(packet, pose_health=health)
         self._source_file = identity
 
-    def publish(self, snapshot, *, pose_health=None):
+    def publish(self, snapshot, *, pose_health=None, valid_until_ns=None):
         # 规划器从不消费逐射线列表，发布前显式置空 rays 并压缩非验证体素 evidence 以免切片膨胀。
         if is_dataclass(snapshot):
             payload = {
@@ -147,13 +186,18 @@ class PlannerMapBridge:
         payload["run_id"] = run_id
         if pose_health is not None:
             payload["pose_health"] = _json_record(pose_health)
+        if valid_until_ns is not None:
+            payload["valid_until_ns"] = valid_until_ns
         with self.cursor.path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             current_key, current_payload = self.cursor.read()
             if current_key == payload["key"]:
-                if current_payload.get("pose_health") == payload.get("pose_health"):
+                _verify_frozen_geometry(current_payload, payload)
+                payload.setdefault("valid_until_ns", current_payload.get("valid_until_ns"))
+                if all(current_payload.get(k) == payload.get(k) for k in ("pose_health", "valid_until_ns")):
                     return self.refresh()
-                payload = dict(current_payload, pose_health=payload.get("pose_health"))
+                payload = dict(current_payload, pose_health=payload.get("pose_health"),
+                               valid_until_ns=payload.get("valid_until_ns"))
             if not self.cursor.accepts(payload["key"]):
                 raise ValueError("stale_planner_map_publication")
             payload["retired_sessions"] = self.cursor.retired_for(payload["key"])
@@ -167,6 +211,8 @@ class PlannerMapBridge:
         if key is False:
             raise ValueError("planner_map_slice_unavailable")
         if self.current is None or key != asdict(self.current.key) or payload is not self._payload:
+            if self.current is not None and key == asdict(self.current.key):
+                _verify_frozen_geometry(self._payload, payload)
             snapshot = snapshot_from_dict(payload)
             self.current = self.view.update(snapshot)
             self.pose_health = getattr(snapshot, "pose_health", None)
@@ -179,15 +225,17 @@ def _compute_voxel_arrays(snapshot, center_xyz):
     step = snapshot.voxels.voxel_m
     origin = np.asarray(snapshot.grid_origin_W)
     extent = np.asarray((5., 5., 2.5))
-    center = np.asarray(center_xyz)
+    center = np.asarray(center_xyz, dtype=float)
+    if center.shape != (3,) or not np.isfinite(center).all():
+        raise ValueError("invalid_planner_center")
     low = np.floor((center - extent - origin) / step).astype(int)
     high = np.ceil((center + extent - origin) / step).astype(int)
     shape = tuple(map(int, high - low))
-    if math.prod(shape) > 16_000_000:
+    if min(shape) < 1 or math.prod(shape) > 16_000_000:
         raise ValueError("planner_voxel_block_exceeds_budget")
     raw = np.asarray(snapshot.voxels.block(tuple(low), tuple(high)), dtype=np.int8)
     # 两个圆柱分别在原生端按航向偏置取样；单圆柱保守覆盖边界相交的所有体素。
-    radius = .19
+    radius = snapshot.profile.radius_m
     reach = int(math.ceil(radius / step))
     dx, dy = np.ogrid[-reach:reach + 1, -reach:reach + 1]
     footprint = np.hypot(np.maximum(abs(dx) - 1, 0), np.maximum(abs(dy) - 1, 0)) <= radius / step
@@ -229,77 +277,83 @@ def _compute_voxel_arrays(snapshot, center_xyz):
 def write_voxel_block(path, snapshot, center_xyz):
     """冻结 10×10×5 米原生查询窗；未知格外扩至完整机体查询范围。"""
     raw, inflated, origin, low, step, shape = _compute_voxel_arrays(snapshot, center_xyz)
-    header = struct.pack('<4s64s4d3I', b'PLVX', map_token(asdict(snapshot.key)).encode(),
-                         *(origin + low * step), step, *shape)
+    header = _BLOCK_HEADER.pack(b'PLVX', map_token(asdict(snapshot.key)).encode(),
+                                *(origin + low * step), step, *shape)
     with Path(path).open('wb') as stream:
         stream.write(header)
         stream.write(raw.tobytes(order='C'))
         stream.write(inflated.tobytes(order='C'))
+    return raw, inflated, origin, low, step, shape
 
 
 def _serialize_dynamic_tracks(snapshot):
-    """将快照中的动态轨迹转为共享内存字典列表。"""
+    """以切片源时刻为基准，将世界系预测盒重采样到共享内存的五个固定时间点。"""
+    now = snapshot.key.as_of_ns
     tracks = []
-    for idx, track in enumerate(getattr(snapshot, "dynamic_tracks", ()) or ()):
-        if hasattr(track, "local_box"):
-            bmin, bmax = track.local_box
-            pos_xyz = ((bmin[0] + bmax[0]) * 0.5, (bmin[1] + bmax[1]) * 0.5, (bmin[2] + bmax[2]) * 0.5)
-            half_axes = (
-                max(0.05, (bmax[0] - bmin[0]) * 0.5),
-                max(0.05, (bmax[1] - bmin[1]) * 0.5),
-                max(0.05, (bmax[2] - bmin[2]) * 0.5),
-            )
-            forecast_xyz = tuple(item[1] for item in (getattr(track, "forecast", ()) or ()) if len(item) >= 2)
-            tracks.append({
-                "instance_id": getattr(track, "instance_id", str(idx)),
-                "valid_until_ns": getattr(track, "valid_until_ns", -1),
-                "pos_xyz": pos_xyz,
-                "vel_xyz": getattr(track, "velocity_W", (0.0, 0.0, 0.0)),
-                "half_axes": half_axes,
-                "forecast_xyz": forecast_xyz,
-            })
-        elif isinstance(track, Mapping):
-            tracks.append(dict(track))
+    for prediction in DynamicClearance.from_slice(snapshot).predictions:
+        track = prediction.track
+        expiry = track.valid_until_ns
+        if expiry is not None and expiry < now:
+            continue
+        boxes = [prediction.box(now + dt) for dt in (
+            0, 500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000, 3_000_000_000,
+        )]
+        centers = [tuple((lo + hi) * .5) for lo, hi in boxes]
+        # 槽内只有一组三轴半径，采用所有时刻的最大半径，并纳入定位不确定度。
+        half_axes = np.maximum.reduce([(hi - lo) * .5 for lo, hi in boxes]) + prediction.pad
+        tracks.append(dict(instance_id=track.instance_id, valid_until_ns=expiry,
+                           pos_xyz=centers[0], vel_xyz=track.velocity_W,
+                           half_axes=tuple(half_axes), forecast_xyz=centers[1:]))
     return tracks
 
 
-def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required: bool = False, writer=None):
+def planner_layer_distances(inflated, step):
+    """按高度独立计算有符号米制距离，未知格及窗口外均不给正净空。"""
+    esdf = np.zeros_like(inflated, dtype=np.float32)
+    for z in range(inflated.shape[2]):
+        layer = inflated[:, :, z]
+        for sign, mask in ((1, layer == 0), (-1, layer == 1)):
+            if mask.any():
+                # 四周补一圈边界，避免全空或全占层的距离由隐式单边虚拟原点决定。
+                dist = distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
+                esdf[:, :, z] += sign * dist * step
+    return esdf
+
+
+def write_live_planner_shm(shm_path, snapshot, center_xyz, *, reproject_required: bool = False, writer=None,
+                           voxel_arrays=None):
     """向双缓冲共享内存写入实时三态体素、逐层 2.5D ESDF 与动态轨迹，并返回可复用的写入器。"""
     from embodied_navigation.localization_mapping.verified_map.live_shm import LivePlannerShm
 
-    raw, inflated, origin, low, step, shape = _compute_voxel_arrays(snapshot, center_xyz)
-    esdf = np.empty(shape, dtype=np.float32)
-    clear_default = np.float32(max(shape[0], shape[1]) * step)
-    for z in range(shape[2]):
-        layer = inflated[:, :, z]
-        if np.any(layer == 1):
-            esdf[:, :, z] = distance_transform_edt(layer != 1).astype(np.float32) * np.float32(step)
-        else:
-            esdf[:, :, z] = clear_default
+    raw, inflated, origin, low, step, _ = (voxel_arrays if voxel_arrays is not None
+                                         else _compute_voxel_arrays(snapshot, center_xyz))
+    tracks = _serialize_dynamic_tracks(snapshot)
     n_cells = int(raw.size)
-    if writer is None or int(writer.max_cells) < n_cells:
-        if writer is not None and getattr(writer, "_mmap", None) is not None:
-            writer._mmap.close()
-            os_close_fd = getattr(writer, "_fd", None)
-            if os_close_fd is not None:
-                import os
-                os.close(os_close_fd)
-            writer._mmap = None
-            writer._fd = None
-        writer = LivePlannerShm(shm_path, max_cells=max(600_000, n_cells + 65_536))
-    key = getattr(snapshot, "key", None)
-    origin_world = origin + low * step
-    writer.write_slot(
-        pose_revision=int(getattr(key, "pose_revision", 0)),
-        as_of_ns=int(getattr(key, "as_of_ns", 0)),
-        origin_xyz=(float(origin_world[0]), float(origin_world[1]), float(origin_world[2])),
-        voxel_m=float(step),
-        raw=raw,
-        inflated=inflated,
-        esdf=esdf,
-        tracks=_serialize_dynamic_tracks(snapshot),
-        reproject_required=bool(reproject_required),
-    )
+    if (writer is None or writer.path != Path(shm_path) or writer.max_cells < n_cells
+            or writer.max_tracks < len(tracks)):
+        cells, capacity = max(600_000, n_cells + 65_536), max(64, len(tracks))
+        if writer is not None:
+            if writer.path == Path(shm_path):
+                cells = max(cells, writer.max_cells)
+                capacity = max(capacity, writer.max_tracks)
+            writer.close()
+        writer = LivePlannerShm(shm_path, max_cells=cells, max_tracks=capacity)
+    try:
+        writer.write_slot(
+            pose_revision=snapshot.key.pose_revision,
+            as_of_ns=snapshot.key.as_of_ns,
+            map_token=map_token(asdict(snapshot.key)),
+            origin_xyz=tuple(origin + low * step),
+            voxel_m=step,
+            raw=raw,
+            inflated=inflated,
+            esdf=planner_layer_distances(inflated, step),
+            tracks=tracks,
+            reproject_required=bool(reproject_required),
+        )
+    except Exception:
+        writer.close()
+        raise
     return writer
 
 
@@ -336,16 +390,19 @@ def check_trajectory(snapshot, body_points, times_s, departure_ns, body_offset, 
                      pose_health=None, lever_xy=((0., 0.),), extra_radius=0.):
     """将控制轨迹及各段末端的停车包络投回实测支撑，按源时钟检查预测障碍。"""
     from embodied_navigation.planning.dynamic_clearance import (
-        DynamicClearance, braking_distance, pose_health_reason, relative_point_covariance,
+        braking_distance, pose_health_reason, relative_point_covariance,
     )
 
     if departure_ns < snapshot.key.as_of_ns:
         return "planner_map_pose_mismatch"
+    if snapshot.valid_until_ns is not None and departure_ns > snapshot.valid_until_ns:
+        return "stale_planner_slice"
     points = np.asarray(body_points, dtype=float) - (0., 0., body_offset)
     times = np.asarray(times_s, dtype=float)
-    if (points.ndim != 2 or points.shape != (len(times), 3) or len(times) == 0
+    if (times.ndim != 1 or points.ndim != 2 or points.shape != (len(times), 3) or len(times) == 0
             or not np.isfinite(points).all() or not np.isfinite(times).all()
-            or (np.diff(times) < 0).any()):
+            or times[0] < 0 or (np.diff(times) < 0).any()
+            or not math.isfinite(speed) or speed < 0):
         return "invalid_trajectory"
     if len(points) == 1:
         points = np.repeat(points, 2, axis=0)
@@ -381,7 +438,11 @@ def check_trajectory(snapshot, body_points, times_s, departure_ns, body_offset, 
             reason = _static_segment(snapshot, p, q, covariances, extra_radius)
             if reason != "unobserved_support" or not getattr(snapshot.voxels, "labels", None):
                 return reason
-        return _voxel_segment(snapshot.voxels, p, q, pitch=snapshot.voxels.voxel_m)
+        sparse_profile = profile
+        if covariances:
+            margin = 3. * math.sqrt(max(np.linalg.eigvalsh(c[:2, :2])[-1] for c in covariances))
+            sparse_profile = replace(profile, radius_m=profile.radius_m + margin)
+        return swept_volume_reason(snapshot.voxels, sparse_profile, p, q, sparse_treads=True)
 
     for p, q, t0, t1 in zip(points, points[1:], times, times[1:]):
         reason = check_segment(p, q, t0, t1)

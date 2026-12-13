@@ -84,7 +84,8 @@ void SnapshotBridge::finish_pending(FinalStage stage) noexcept {
     }
     pending_ = nullptr;
 }
-bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose) {
+bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose,
+                            const PoseCovariance &covariance) {
     if (stopped_.load(std::memory_order_relaxed))
         return false;
     if (!pending_ || pending_->snapshot.stamp_ns != stamp_ns) {
@@ -93,6 +94,7 @@ bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &po
     }
     if (updated) {
         pending_->snapshot.T_odom_body = pose;
+        pending_->snapshot.covariance = covariance;
         last_selected_pose_ = pose;
     }
     finish_pending(updated ? FinalStage::Livo : FinalStage::LioVioSkipped);
@@ -117,9 +119,11 @@ void SnapshotBridge::work() {
             write_status();
             next_status = now + std::chrono::seconds(1);
         }
+        // close 先提交最后一个待配对槽再置停，观察到停机后才可按空队列退出。
+        const bool stopping = stopped_.load(std::memory_order_acquire);
         const size_t tail = tail_.load(std::memory_order_relaxed);
         if (tail == head_.load(std::memory_order_acquire)) {
-            if (stopped_.load(std::memory_order_acquire))
+            if (stopping)
                 break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
@@ -195,6 +199,12 @@ bool SnapshotBridge::write_snapshot(const Snapshot &snapshot) {
         matrix(metadata, snapshot.T_odom_body);
         metadata << ",\"T_body_lidar\":";
         matrix(metadata, snapshot.T_body_lidar);
+        if (snapshot.covariance) {
+            metadata << ",\"tangent_order\":\"rot_B_trans_W\",\"covariance_valid\":true,\"covariance_6x6\":[";
+            for (size_t i = 0; i < snapshot.covariance->size(); ++i)
+                metadata << (i ? "," : "") << (*snapshot.covariance)[i];
+            metadata << "]";
+        }
         metadata << ",\"final_stage\":\"" << stage_name(snapshot.final_stage)
                  << "\",\"point_count\":" << snapshot.point_count
                  << ",\"source_point_count\":" << snapshot.source_point_count

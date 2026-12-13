@@ -148,12 +148,13 @@ def _blocking(tags, k, floor_k, contact_top):
     return True
 
 
-def swept_volume_reason(field, profile, p, q):
+def swept_volume_reason(field, profile, p, q, *, sparse_treads=False):
     """逐格求连续动作覆盖的高度带；只将胶囊扫过的已知自由体积计为净空。"""
     radius, pitch = profile.radius_m, field.voxel_m
     ox, oy, oz = field.grid_origin_W
     min_x, max_x = sorted((p[0],q[0]))
     min_y, max_y = sorted((p[1],q[1]))
+    unsupported = False
     for ix in range(grid_index(min_x-radius, ox, pitch), grid_index(max_x+radius, ox, pitch)+1):
         for iy in range(grid_index(min_y-radius, oy, pitch), grid_index(max_y+radius, oy, pitch)+1):
             x, y = ox+ix*pitch, oy+iy*pitch
@@ -176,13 +177,22 @@ def swept_volume_reason(field, profile, p, q):
             contact, ceiling = field.contact_band((ix,iy), lo, floor_k, climb_k)
             if ceiling < hi + profile.height_m:
                 return "static_obstacle"
+            if sparse_treads:
+                # 稀疏雷达只可在有实测踏面的列上补足射束间隙，不能将整片未知区解释为可通行。
+                floor_tags = field.materials.get((ix, iy, floor_k), ())
+                if not (set(floor_tags) & {"ground", "stair", "measured", "immediate"}):
+                    unsupported = True
+                if any(isinstance(tag, tuple) or tag == "obstacle" for tag in floor_tags):
+                    return "static_obstacle"
             for iz in range(floor_k, top_k+1):
                 tags = field.materials.get((ix,iy,iz))
+                if sparse_treads and (iz == floor_k or not tags):
+                    continue
                 if _blocking(tags, iz, floor_k, contact):
                     return "static_obstacle"
                 if iz > floor_k and not tags:
                     return "unknown_overhead" if iz == top_k else "unknown_free_space"
-    return None
+    return "unobserved_support" if unsupported else None
 
 
 def _height_projection(field, xy0, size, floor_k, top_k, climb_k, base_z, body_height):

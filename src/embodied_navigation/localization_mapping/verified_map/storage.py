@@ -81,8 +81,6 @@ class MapStorage:
             self._load_pack_index()
         if storage_mode == "async_pack":
             self._write_queue = queue.Queue()
-            self._worker = threading.Thread(target=self._async_writer_loop, daemon=True)
-            self._worker.start()
 
     def _load_pack_index(self):
         """扫描已有 blocks.pack，构建摘要到文件偏移的只读索引。"""
@@ -226,10 +224,10 @@ class MapStorage:
                 self._write_queue.task_done()
                 break
             done_count = 1
+            stop_after = False
             try:
                 staged_all = list(item[0])
                 latest_commits, latest_manifest = item[1], item[2]
-                stop_after = False
                 # 合并当前排队中的连续小提交，减少不必要的 fsync 与清单重写。
                 while True:
                     try:
@@ -242,14 +240,17 @@ class MapStorage:
                         break
                     staged_all.extend(nxt[0])
                     latest_commits, latest_manifest = nxt[1], nxt[2]
-                self._flush_pack_batch(staged_all, latest_commits, latest_manifest)
-                if stop_after:
-                    break
+                # 一旦某个前缀写入失败，后续清单也会引用缺块，必须只排空而不发布。
+                if self._async_error is None:
+                    self._flush_pack_batch(staged_all, latest_commits, latest_manifest)
             except BaseException as exc:  # noqa: BLE001 - 将异步落盘错误传回主线程
                 self._async_error = exc
             finally:
                 for _ in range(done_count):
                     self._write_queue.task_done()
+            # 关闭标记可能和失败的写入在同一批次，不能再次等待队列。
+            if stop_after:
+                break
 
     def commit(self, batch_id, fingerprint, end_offset, revision, events, boundaries, publication_parent):
         """提交一批地图事件并持久化/异步排队更新清单。"""
@@ -282,13 +283,22 @@ class MapStorage:
                 self._flush_pack_batch(staged, commits, manifest_bytes)
                 self.commits = commits
             except BaseException:
-                self.pending_publication = None
+                # 重试仍需相同内容块，内存索引命中不能证明它们已经落盘。
+                with self._index_lock:
+                    self._staged_blocks[:0] = staged
+                    self._staged_keys.update(key for key, _ in staged)
                 raise
             return
-        if self._closed:
-            raise RuntimeError("cannot commit to closed async_pack storage")
-        self.commits = commits
-        self._write_queue.put((staged, commits, manifest_bytes))
+        with self._index_lock:
+            if self._closed:
+                raise RuntimeError("cannot commit to closed async_pack storage")
+            # 只读先验以及恢复中途失败的会话都不应持有等待队列的常驻线程。
+            if self._worker is None:
+                worker = threading.Thread(target=self._async_writer_loop, daemon=True)
+                worker.start()
+                self._worker = worker
+            self.commits = commits
+            self._write_queue.put((staged, commits, manifest_bytes))
 
     def flush(self):
         """等待异步打包队列落盘完成并检查是否有后台写入异常。"""
@@ -299,11 +309,13 @@ class MapStorage:
 
     def close(self):
         """刷盘并优雅停止后台归档线程。"""
-        if self._closed:
-            return
-        self._closed = True
-        if self._write_queue is not None and self._worker is not None:
-            self._write_queue.put(None)
+        with self._index_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._worker is not None:
+                self._write_queue.put(None)
+        if self._worker is not None:
             self._worker.join()
         if self._async_error is not None:
             raise self._async_error

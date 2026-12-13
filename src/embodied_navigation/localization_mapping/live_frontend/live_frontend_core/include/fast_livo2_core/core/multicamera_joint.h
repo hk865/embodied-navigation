@@ -50,8 +50,7 @@ inline JointResult solve(const StatesGroup&prior,const std::array<Factor,4>&f,do
  Eigen::SelfAdjointEigenSolver<Physical> gain(p-result.physical_covariance);
  if(gain.info()!=Eigen::Success||gain.eigenvalues().minCoeff() < -1e-8*std::max(1.,p.norm()))throw std::runtime_error("joint covariance expands relative to shared prior");
  const Physical prior_chart_covariance=result.physical_covariance;
- const V3D w=result.physical_increment.head<3>();const double theta=w.norm();M3D hat;hat<<0.,-w.z(),w.y(),w.z(),0.,-w.x(),-w.y(),w.x(),0.;
- const M3D jr=theta<1e-7 ? (M3D::Identity()-.5*hat+hat*hat/6.).eval() : (M3D::Identity()-(1-std::cos(theta))/(theta*theta)*hat+(theta-std::sin(theta))/(theta*theta*theta)*hat*hat).eval();
+ const M3D jr=so3_right_jacobian(result.physical_increment.head<3>());
  Physical transport=Physical::Identity();transport.topLeftCorner<3,3>()=jr;
  result.physical_covariance=transport*prior_chart_covariance*transport.transpose();
  for(int c=0;c<4;++c){

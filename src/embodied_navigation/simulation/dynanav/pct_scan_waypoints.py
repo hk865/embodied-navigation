@@ -9,6 +9,7 @@ single physical stop at the final operator goal, not at spline sample points.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -16,14 +17,12 @@ from pathlib import Path
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json
-from embodied_navigation.localization_mapping.verified_map.live_shm import (
-    FLAG_REPROJECT_REQUIRED,
-    LivePlannerShm,
-)
 from embodied_navigation.navigation.continuous_follower import ContinuousFollower
-from embodied_navigation.planning.scan_handoff import MapSliceCursor
+from embodied_navigation.planning.scan_handoff import compatible_slice_keys, map_token
 from embodied_navigation.simulation.dynanav.native_waypoints import NativeWaypointTracker
-from embodied_navigation.simulation.dynanav.planner_map_bridge import PlannerMapBridge, check_trajectory
+from embodied_navigation.simulation.dynanav.planner_map_bridge import (
+    PlannerMapBridge, check_trajectory, planner_generation,
+)
 
 
 def atomic_json(path, payload):
@@ -42,7 +41,7 @@ class ContinuousScanFollower(ContinuousFollower):
     def __init__(self, mailbox, identity, goal, *, speed, motion_end, stop_on_stall=True,
                  lookahead_m=.35, capture_distance_m=.30,
                  yaw_rate_limit_rps=.15, turn_stop_threshold_rad=.25,
-                 yaw_gain=.8, cross_track_bound_m=.6):
+                 yaw_gain=.8, cross_track_bound_m=.6, map_bridge=None):
         self.mailbox = Path(mailbox)
         self.identity = dict(identity)
         self.goal = np.asarray(goal, dtype=float)
@@ -65,87 +64,127 @@ class ContinuousScanFollower(ContinuousFollower):
         self.since = self.stall = None
         self._raw = None
         self.reference = None
-        self.cursor = MapSliceCursor(mailbox)
+        self._hot_bridge = map_bridge or PlannerMapBridge(mailbox)
+        self.cursor = self._hot_bridge.cursor
         self.snapshot_key = None
+        self._checked_payload = None
+        self._live_generation = None
+        self._require_block = False
+        self._revoked = False
+        self._clock_id = None
         self.body_support_offset_m = None
         atomic_json(self.mailbox / "planner_request.json", dict(version=1, **self.identity,
             goal_xyz_m=self.goal.tolist()))
 
 
+    def _revoke(self):
+        self.points = self.arc = self.reference = None
+        self.phase = "planning"
+        self.invalidate_measurement()
+        self._revoked = True
+
     def _try_hot_adopt_slice(self, *, bridge=None, body_support_offset_m=None, now_ns=None, speed_mps=None):
-        """同源单调增量更新时若未触发重投影且当前路径仍净空，则热采纳新切片密钥而非零速停机。"""
-        if self.points is None or not isinstance(self.snapshot_key, dict):
+        """同会话执行中按真实控制时刻复查剩余轨迹，跨越撤回世代的曲线永不恢复。"""
+        if self.points is None or not isinstance(self.snapshot_key, dict) or now_ns is None:
             return False
-        new_key, _payload = self.cursor.read()
-        if not isinstance(new_key, dict):
+        active = bridge or self._hot_bridge
+        key, payload = self.cursor.read()
+        if not compatible_slice_keys(self.snapshot_key, key):
             return False
-        if any(new_key.get(k) != self.snapshot_key.get(k) for k in ("map_id", "session_id", "config_digest", "epoch")):
+        if self._clock_id is not None and payload.get("clock_id") != self._clock_id:
             return False
-        if any(new_key.get(k, -1) < self.snapshot_key.get(k, 0) for k in ("pose_revision", "end_offset", "as_of_ns")):
+        if payload.get("frame_id") != self.identity.get("frame_id", payload.get("frame_id")):
             return False
-        shm_path = self.mailbox / "live_planner_local.shm"
-        if shm_path.is_file():
-            reader = getattr(self, "_live_shm_reader", None)
-            if reader is None:
-                reader = LivePlannerShm(shm_path, readonly=True)
-                self._live_shm_reader = reader
-            shm_state = reader.read_latest()
-            if shm_state is not None and (int(shm_state.get("flags", 0)) & FLAG_REPROJECT_REQUIRED):
-                return False
-        active_bridge = bridge if bridge is not None else getattr(self, "_hot_bridge", None)
-        if active_bridge is None:
-            active_bridge = PlannerMapBridge(self.mailbox)
-            self._hot_bridge = active_bridge
+        hot = self.snapshot_key != key
+        generation = planner_generation(
+            self.mailbox, key, previous=self._live_generation,
+            require_live=hot or self._require_block, require_block=self._require_block,
+        )
+        if generation is None or (hot and generation == self._live_generation):
+            return False
+        if (self._require_block and not hot and self._live_generation != generation):
+            return False
         try:
-            snapshot = active_bridge.refresh()
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            snapshot = active.refresh()
+            if (snapshot is None or not active.is_current(snapshot) or asdict(snapshot.key) != key
+                    or self.cursor.read()[1] is not payload):
+                return False
+            if (now_ns < snapshot.key.as_of_ns
+                    or snapshot.valid_until_ns is not None and now_ns > snapshot.valid_until_ns):
+                return False
+            if (payload is self._checked_payload and generation == self._live_generation
+                    and not snapshot.dynamic_tracks and active.pose_health is None):
+                return True
+            support_off = self.body_support_offset_m if body_support_offset_m is None else body_support_offset_m
+            speed = float(self.speed if speed_mps is None else speed_mps)
+            if not math.isfinite(speed) or speed <= 0:
+                return False
+            # 不把已经走过的里程计作将来的预测时间，否则会漏掉轨迹前方的过街行人。
+            i = min(len(self.arc) - 2, max(0, np.searchsorted(self.arc, self.progress, side="right") - 1))
+            points = self.points[i:].copy()
+            fraction = (self.progress - self.arc[i]) / (self.arc[i+1] - self.arc[i])
+            points[0] += fraction * (points[1] - points[0])
+            times = (self.arc[i:] - self.progress) / speed
+            times[0] = 0.
+            if check_trajectory(snapshot, points, times, now_ns, .32 if support_off is None else float(support_off),
+                                speed, pose_health=active.pose_health):
+                return False
+            if (not active.is_current(snapshot) or self.cursor.read()[1] is not payload
+                    or generation != planner_generation(self.mailbox, key, previous=generation,
+                        require_live=hot or self._require_block, require_block=self._require_block)):
+                return False
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
             return False
-        if snapshot is None:
-            return False
-        support_off = self.body_support_offset_m if body_support_offset_m is None else body_support_offset_m
-        if support_off is None:
-            support_off = float(getattr(snapshot.profile, "body_support_offset_m", 0.32))
-        check_speed = float(self.speed if speed_mps is None else speed_mps)
-        stamp_ns = int(snapshot.key.as_of_ns if now_ns is None else now_ns)
-        times = np.zeros(len(self.points), dtype=float)
-        if len(self.points) > 1 and check_speed > 1e-6:
-            dists = np.linalg.norm(np.diff(self.points[:, :2], axis=0), axis=1)
-            times[1:] = np.cumsum(dists) / check_speed
-        if check_trajectory(
-            snapshot,
-            self.points,
-            times,
-            stamp_ns,
-            float(support_off),
-            check_speed,
-            pose_health=active_bridge.pose_health,
-        ):
-            return False
-        self.snapshot_key = new_key
+        self.snapshot_key = key
+        self._clock_id = snapshot.clock_id
+        self._checked_payload = payload
+        self._live_generation = generation
+        self._revoked = False
         return True
 
-    def _read_path(self):
-        if self.points is not None and not self.cursor.matches(self.snapshot_key):
-            if not self._try_hot_adopt_slice():
-                self.points = self.arc = self.reference = None
-                self.phase = "planning"
-                self.invalidate_measurement()
+    def _read_path(self, now_ns=None):
+        self._receive_path(now_ns)
+        if self.points is None:
+            return
+        if self.snapshot_key is None:
+            if not self.cursor.matches(None):
+                self._revoke()
+            return
+        if now_ns is not None and not self._try_hot_adopt_slice(now_ns=now_ns):
+            key = self.cursor.key()
+            if (self._require_block and key != self.snapshot_key
+                    and compatible_slice_keys(self.snapshot_key, key)
+                    and planner_generation(self.mailbox, self.snapshot_key, require_block=True)
+                    == self._live_generation):
+                # JSON 已替换而规划器尚未提交新世代。暂存旧曲线但禁止发令，提交后须整条重验。
+                self._revoked = True
+                return
+            self._revoke()
+
+    def _receive_path(self, now_ns):
         try:
             raw = (self.mailbox / "planner_path.json").read_bytes()
             if raw == self._raw:
                 return
             payload = json.loads(raw)
         except (OSError, ValueError, UnicodeError):
+            if self.points is not None:
+                self._revoke()
             return
         self._raw = raw
-        # These fields associate a native planner result to the currently
-        # active request. They are not scene, floor or waypoint admission gates.
+        if not isinstance(payload, dict):
+            self._revoke()
+            return
+        # 只消费本轮原生进程对应的控制请求。
         if payload.get("version") != 1 or any(payload.get(key) != value for key, value in self.identity.items()):
             return
         revision = payload.get("revision")
         if type(revision) is not int or revision <= self.revision:
             return
-        if not self.cursor.matches(payload.get("snapshot_key")):
+        incoming = payload.get("snapshot_key")
+        if not self.cursor.matches(incoming):
+            if self.snapshot_key == incoming or payload.get("status") == "tracking":
+                self._revoke()
             return
         if payload.get("status") == "hold":
             self.revision = revision
@@ -161,22 +200,56 @@ class ContinuousScanFollower(ContinuousFollower):
             self.events.append(dict(event="planner_failed", reason=self.failure, revision=revision))
             return
         if payload.get("status") != "tracking":
+            if self.points is not None:
+                self._revoke()
             return
         provenance = payload.get("provenance", {})
-        if provenance.get("local_planner") != "native_SCAN":
+        if not isinstance(provenance, dict) or provenance.get("local_planner") != "native_SCAN":
+            self._revoke()
             return
+        if self.snapshot_key is not None and not compatible_slice_keys(self.snapshot_key, incoming):
+            self._revoke()
+            return
+        generation = payload.get("live_generation")
+        require_block = self._require_block or incoming is not None and (
+            "consumed_map_token" in provenance or generation is not None
+        )
+        source = payload.get("source_stamp_s")
+        if incoming is not None and source is not None:
+            if (type(source) not in (float, int) or not 0 <= source < 2**63 / 1e9
+                    or source < incoming["as_of_ns"] / 1e9):
+                self._revoke()
+                return
+            if now_ns is not None and source > now_ns / 1e9 + .0025:
+                self._raw = None
+                self._revoke()
+                return
+        if require_block:
+            consumed = provenance.get("consumed_snapshot_key", incoming)
+            if (type(generation) is not int or generation <= 0
+                    or not compatible_slice_keys(consumed, incoming)
+                    or provenance.get("consumed_map_token") != map_token(consumed)):
+                self._revoke()
+                return
         try:
             points = np.asarray(payload["points_xyz_m"], dtype=float)
             if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2 or not np.isfinite(points).all():
+                self._revoke()
                 return
-            # A repeated spline sample carries no horizontal arc direction.
+            # 水平位置重复的样本不能确定跟踪方向。
             lengths = np.linalg.norm(np.diff(points[:, :2], axis=0), axis=1)
             points = points[np.r_[True, lengths > 1e-8]]
             if len(points) < 2:
+                self._revoke()
                 return
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._revoke()
             return
-        self.snapshot_key = payload.get("snapshot_key")
+        self.snapshot_key = incoming
+        self._checked_payload = None
+        self._live_generation = generation
+        self._require_block = require_block
+        self._revoked = False
         self.body_support_offset_m = payload.get("body_support_offset_m")
         self.points = points
         self.arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points[:, :2], axis=0), axis=1))]
@@ -199,8 +272,8 @@ class ContinuousScanFollower(ContinuousFollower):
         self.events.append(dict(event="native_scan_reference", **self.reference))
 
     def tick(self, t, p, yaw, speed, omega, ready=True):
-        self._read_path()
-        return self.track(t, p, yaw, speed, omega, ready)
+        self._read_path(round(t * 1e9))
+        return self.track(t, p, yaw, speed, omega, ready and not self._revoked)
 
 
 class PctScanWaypointTracker(NativeWaypointTracker):
@@ -255,20 +328,41 @@ class PctScanWaypointTracker(NativeWaypointTracker):
             yaw_rate_limit_rps=self._route_yaw_rate_rps,
             turn_stop_threshold_rad=self._route_turn_stop_threshold_rad,
             yaw_gain=self._route_yaw_gain,
-            cross_track_bound_m=self._route_cross_track_bound_m)
+            cross_track_bound_m=self._route_cross_track_bound_m, map_bridge=self.map_bridge)
+
+    def _command_sweep(self, snapshot, evidence, command):
+        refusal = super()._command_sweep(snapshot, evidence, command)
+        if self._action is not None and self._action["kind"] == "yaw":
+            space = self._action["space"]
+            generation = space.get("live_generation")
+            if (type(generation) is not int or not self.map_bridge.is_current(snapshot)
+                    or planner_generation(self.mailbox, space["snapshot_key"], require_block=True)
+                    != generation):
+                return "map_slice_revoked"
+            return refusal
+        follower = self.tracker
+        if refusal or follower is None or follower.snapshot_key is None:
+            return refusal
+        if ((self.mailbox / "planner_path.json").read_bytes() != follower._raw
+                or not self.map_bridge.is_current(snapshot)
+                or follower.cursor.read()[1] is not follower._checked_payload
+                or planner_generation(self.mailbox, follower.snapshot_key, previous=follower._live_generation,
+                    require_live=follower._require_block, require_block=follower._require_block)
+                    != follower._live_generation):
+            follower._revoke()
+            return "map_slice_revoked"
+        return None
 
     def _finish(self, status, reason, evidence, command=None):
-        # Native stop/collision output must also revoke a cached command on a
-        # duplicate pose tick; duplicate poses still never advance progress/dwell.
+        # 重复里程计不得沿用已被撤回或被新曲线替换的速度。
         if self.tracker is not None and reason == "fresh_duplicate_odometry":
-            self.tracker._read_path()
-            if self.tracker.points is None or self.tracker.failure:
+            revision = self.tracker.revision
+            self.tracker._read_path(round(evidence["current_sim_s"] * 1e9))
+            if self.tracker.points is None or self.tracker.failure or revision != self.tracker.revision:
                 command = [0., 0., 0.]
         if self.tracker is not None:
-            if not self.tracker.cursor.matches(self.tracker.snapshot_key):
-                if not self.tracker._try_hot_adopt_slice(bridge=self.map_bridge):
-                    command = [0., 0., 0.]
-                    reason = "map_slice_revoked"
+            if self.tracker._revoked and reason in ("native_route", "fresh_duplicate_odometry"):
+                status, reason, command = "hold", "map_slice_revoked", None
             evidence = dict(evidence, planner_reference=self.tracker.reference,
                 local_path_progress_m=self.tracker.progress)
             if reason == "native_route":

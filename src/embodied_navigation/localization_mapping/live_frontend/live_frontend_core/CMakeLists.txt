@@ -85,6 +85,7 @@ add_library(live_frontend_core SHARED
   src/visual_snapshot.cpp
   src/multicamera_native.cpp
   src/LIVMapper.cpp
+  src/live_control.cpp
   src/IMU_Processing.cpp
   src/frame.cpp
   src/preprocess.cpp
@@ -160,6 +161,10 @@ install(TARGETS live_frontend_core
 )
 install(DIRECTORY include/
   DESTINATION include
+)
+
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../live_map_shm/live_map_shm.hpp
+  DESTINATION include/fast_livo2_core
 )
 
 ament_export_targets(live_frontend_core HAS_LIBRARY_TARGET)

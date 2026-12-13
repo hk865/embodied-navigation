@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
 import math
 from typing import Literal, Mapping, Optional, Protocol, Tuple
 
 import numpy as np
 
 from embodied_navigation.common.geometry.lie import hat
+from embodied_navigation.localization_mapping.verified_map.spatial_index import transform_bounds
 
 
 Vec3 = Tuple[float, float, float]
@@ -250,19 +250,29 @@ class DynamicClearance:
         for track in tracks:
             if track.available_ns > as_of_ns or track.measured_ns > as_of_ns or track.state == "evicted":
                 continue
-            corners = np.array(list(product(*zip(*track.local_box))))
             anchor = anchors[track.anchor_id]
             pose = np.asarray(getattr(anchor, "T_W_K", anchor), dtype=float)
-            corners = corners @ pose[:3, :3].T + pose[:3, 3]
-            knots = [(track.measured_ns, corners.min(axis=0), corners.max(axis=0))]
+            # 仅实测盒在锚点局部系。预测上下界与速度已在世界系。
+            bounds = np.asarray(track.local_box, dtype=float)
+            velocity = np.asarray(track.velocity_W, dtype=float)
+            if (bounds.shape != (2, 3) or velocity.shape != (3,) or pose.shape != (4, 4)
+                    or not np.isfinite(bounds).all() or not np.isfinite(velocity).all()
+                    or not np.isfinite(pose).all() or np.any(bounds[0] > bounds[1])):
+                raise ValueError("invalid_track_box")
+            knots = [(track.measured_ns, *np.asarray(transform_bounds(bounds, pose)))]
             for tick, lower, upper in track.forecast:
-                if tick > knots[-1][0]:
-                    knots.append((tick, np.asarray(lower), np.asarray(upper)))
+                bounds = np.asarray((lower, upper), dtype=float)
+                if (bounds.shape != (2, 3) or not np.isfinite(bounds).all()
+                        or np.any(bounds[0] > bounds[1]) or tick <= knots[-1][0]):
+                    raise ValueError("invalid_track_forecast")
+                knots.append((tick, *bounds))
             pad = np.zeros(3)
             if track.covariance is not None:
                 dim = math.isqrt(len(track.covariance))
                 cov = _covariance(track.covariance, dim)
-                pad = k * np.sqrt(np.maximum(0., np.diag(cov)[:3]))
+                if dim < 2:
+                    raise ValueError("invalid_track_covariance")
+                pad[:min(dim, 3)] = k * np.sqrt(np.maximum(0., np.diag(cov)[:3]))
             initial, half = policies.get(track.instance_id, (1., half_life_s))
             predictions.append(_Forecast(track, tuple(knots), pad, initial, half))
         self.predictions = tuple(predictions)

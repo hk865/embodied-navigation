@@ -50,6 +50,7 @@ class ControlConsistencyGuard:
         self._expected_vel: list[float] = [0.0, 0.0, 0.0]
         self._div_start_s: float | None = None
         self._latched_reason: str = ""
+        self._recover_start_s: float | None = None
         self._acc_window: list[float] = []
 
     def update(
@@ -58,89 +59,83 @@ class ControlConsistencyGuard:
         stamp_s: float,
         pos_xyz_m: Sequence[float],
         vel_xyz_mps: Sequence[float] | None = None,
-        cmd_vel_mps: Sequence[float] = (0.0, 0.0, 0.0),
+        cmd_vel_mps: Sequence[float] | None = None,
         imu_gyro_norm_rps: float | None = None,
         imu_acc_norm_mps2: float | None = None,
     ) -> ControlConsistencyVerdict:
         """推进一帧估计位姿/速度与底盘控制向量 u_t，返回软 ZUPT 许可及失锁状态。"""
         t = float(stamp_s)
         pos = (float(pos_xyz_m[0]), float(pos_xyz_m[1]), float(pos_xyz_m[2]))
-        cmd_x = float(cmd_vel_mps[0]) if len(cmd_vel_mps) > 0 else 0.0
-        cmd_y = float(cmd_vel_mps[1]) if len(cmd_vel_mps) > 1 else 0.0
-        cmd_yaw = float(cmd_vel_mps[2]) if len(cmd_vel_mps) > 2 else 0.0
-        cmd_norm = math.sqrt(cmd_x * cmd_x + cmd_y * cmd_y + cmd_yaw * cmd_yaw)
-
-        dt = (t - self._last_stamp_s) if self._last_stamp_s is not None else 0.1
-        dt = max(1e-3, min(1.0, dt))
-
-        # 使用一阶滞后滤波近似底盘执行器预期速度响应（不区分朝向假设，取幅值包络与世界系速度差）。
-        alpha = math.exp(-dt / self.tau_s)
-        self._expected_vel[0] = alpha * self._expected_vel[0] + (1.0 - alpha) * cmd_x
-        self._expected_vel[1] = alpha * self._expected_vel[1] + (1.0 - alpha) * cmd_y
-        self._expected_vel[2] = alpha * self._expected_vel[2] + (1.0 - alpha) * 0.0
+        if not math.isfinite(t) or t < 0:
+            raise ValueError("invalid sensor time")
+        dt = 0.0 if self._last_stamp_s is None else t - self._last_stamp_s
+        continuous = 0.0 < dt <= self.divergence_window_s + 1e-9
+        if not continuous:
+            self._last_pos = None
+            self._div_start_s = self._recover_start_s = None
+            self._acc_window.clear()
+        cmd = tuple(map(float, cmd_vel_mps)) if cmd_vel_mps is not None else ()
+        valid = len(cmd) == 3 and all(map(math.isfinite, cmd))
+        if not valid:
+            self._div_start_s = self._recover_start_s = None
+        alpha = math.exp(-dt / self.tau_s) if continuous and valid else 0.0
+        for i in range(2):
+            self._expected_vel[i] = alpha * self._expected_vel[i] + (1.0 - alpha) * (cmd[i] if valid else 0.)
 
         if vel_xyz_mps is not None:
-            est_vel = (float(vel_xyz_mps[0]), float(vel_xyz_mps[1]), float(vel_xyz_mps[2]))
+            est_vel = tuple(float(vel_xyz_mps[i]) for i in range(3))
         elif self._last_pos is not None:
-            est_vel = (
-                (pos[0] - self._last_pos[0]) / dt,
-                (pos[1] - self._last_pos[1]) / dt,
-                (pos[2] - self._last_pos[2]) / dt,
-            )
+            est_vel = tuple((x - y) / dt for x, y in zip(pos, self._last_pos))
         else:
-            est_vel = (0.0, 0.0, 0.0)
+            est_vel = (0., 0., 0.)
 
-        # 判断 IMU 是否平稳：无外力冲击/打滑时才允许在 u_t=0 下启用软 ZUPT。
-        imu_calm = True
-        if imu_gyro_norm_rps is not None and math.isfinite(imu_gyro_norm_rps):
-            imu_calm = imu_calm and (abs(float(imu_gyro_norm_rps)) <= self.imu_gyro_calm_rps)
-        if imu_acc_norm_mps2 is not None and math.isfinite(imu_acc_norm_mps2):
+        # 旧录包只提供世界系速度，未知航向时比较水平速率并单独保留垂直残差。
+        residual = math.hypot(math.hypot(*est_vel[:2]) - math.hypot(*self._expected_vel[:2]), est_vel[2])
+        imu_calm = (imu_gyro_norm_rps is not None and imu_acc_norm_mps2 is not None
+                    and abs(imu_gyro_norm_rps) <= self.imu_gyro_calm_rps
+                    and abs(imu_acc_norm_mps2 - 9.81) <= 1.0)
+        if imu_calm:
             self._acc_window.append(float(imu_acc_norm_mps2))
-            if len(self._acc_window) > 10:
-                self._acc_window.pop(0)
-            if len(self._acc_window) >= 3:
-                mean_a = sum(self._acc_window) / len(self._acc_window)
-                var_a = sum((a - mean_a) ** 2 for a in self._acc_window) / len(self._acc_window)
-                imu_calm = imu_calm and (var_a <= self.imu_acc_var_calm)
-        soft_zupt_active = (cmd_norm < self.cmd_zero_eps) and imu_calm
-
-        # 控制-估计一致性残差：对机体系线速度指令取总速率范数差，同时保留竖向 Z 异常惩罚。
-        expected_speed = math.hypot(self._expected_vel[0], self._expected_vel[1])
-        est_speed = math.sqrt(est_vel[0] ** 2 + est_vel[1] ** 2 + est_vel[2] ** 2)
-        if cmd_norm < self.cmd_zero_eps:
-            residual = est_speed
+            self._acc_window = self._acc_window[-10:]
+            mean = sum(self._acc_window) / len(self._acc_window)
+            imu_calm = sum((a - mean)**2 for a in self._acc_window) <= self.imu_acc_var_calm * len(self._acc_window)
         else:
-            residual = max(0.0, est_speed - expected_speed - 0.35) + max(0.0, abs(est_vel[2]) - 0.8)
+            self._acc_window.clear()
 
-        pose_norm = math.sqrt(pos[0] ** 2 + pos[1] ** 2 + pos[2] ** 2)
-        step_jump = math.dist(pos, self._last_pos) if self._last_pos is not None else 0.0
-
-        degraded = False
-        reason = "ok"
-        div_dur = 0.0
-        if not math.isfinite(pose_norm) or pose_norm > self.max_pose_norm_m:
-            degraded = True
+        reason = ""
+        div_dur = 0.
+        if not all(map(math.isfinite, pos)) or math.hypot(*pos) > self.max_pose_norm_m:
             reason = "pose_norm_runaway"
-        elif not math.isfinite(step_jump) or step_jump > self.max_step_jump_m:
-            degraded = True
+        elif self._last_pos is not None and math.dist(pos, self._last_pos) > self.max_step_jump_m:
             reason = "pose_step_jump"
-        elif residual > self.residual_thresh_mps:
+        elif not math.isfinite(residual):
+            reason = "invalid_velocity"
+        elif valid and residual > self.residual_thresh_mps:
             if self._div_start_s is None:
                 self._div_start_s = t
             div_dur = t - self._div_start_s
-            if div_dur >= self.divergence_window_s:
-                degraded = True
+            if div_dur + 1e-9 >= self.divergence_window_s:
                 reason = "control_velocity_divergence"
         else:
             self._div_start_s = None
 
-        if degraded and not self._latched_reason:
+        if reason:
             self._latched_reason = reason
-        if self._latched_reason and degraded:
-            reason = self._latched_reason
-
+            self._recover_start_s = None
+            if reason != "control_velocity_divergence":
+                self._div_start_s = None
+        elif self._latched_reason and valid and residual < .8 * self.residual_thresh_mps:
+            if self._recover_start_s is None:
+                self._recover_start_s = t
+            if t - self._recover_start_s + 1e-9 >= self.divergence_window_s:
+                self._latched_reason = ""
+                self._recover_start_s = None
+        else:
+            self._recover_start_s = None
         self._last_stamp_s = t
-        self._last_pos = pos
+        self._last_pos = pos if all(map(math.isfinite, pos)) else None
+        degraded = bool(self._latched_reason)
+        soft_zupt_active = valid and math.hypot(*cmd) < self.cmd_zero_eps and imu_calm and self._div_start_s is None
         return ControlConsistencyVerdict(
             stamp_s=t,
             soft_zupt_active=soft_zupt_active and not degraded,
@@ -149,5 +144,5 @@ class ControlConsistencyGuard:
             residual_mps=residual,
             divergence_duration_s=div_dur,
             degraded_vio=degraded,
-            reason=reason,
+            reason=self._latched_reason or "ok",
         )

@@ -649,7 +649,7 @@ class NativeWaypointTracker:
     def _bind_scope(self, action):
         key = self.map_bridge.cursor.key()
         if isinstance(key, dict):
-            action.setdefault("map_scope", (key["map_id"], key["session_id"], key["epoch"]))
+            action.setdefault("map_scope", (key["map_id"], key["session_id"], key["epoch"], key["config_digest"]))
 
     def _command_sweep(self, snapshot, evidence, command):
         """每次实际发令前，按当前位置、朝向、速度与源时钟检查停车距离。"""
@@ -675,6 +675,9 @@ class NativeWaypointTracker:
         for velocity, omega in checks:
             speed = math.hypot(*velocity)
             duration = .05 + speed / 2.
+            # 一次速度许可至少应覆盖本次指令延迟与实测速度下的制动时段。
+            if snapshot.valid_until_ns is not None and stamp + round(duration * 1e9) > snapshot.valid_until_ns:
+                return "stale_planner_slice"
             distance = braking_distance(speed, .05, 2.)
             displacement = np.asarray((*velocity, 0.)) * (distance / speed if speed else 0.)
             # 旋转时按整周外包圆覆盖两圆柱；平移时保留实测航向下的狭门净空。
@@ -712,7 +715,7 @@ class NativeWaypointTracker:
                     self._bind_scope(action)
                     scope = action.get("map_scope")
                     if scope and (not motion_key or
-                            tuple(motion_key.get(k) for k in ("map_id", "session_id", "epoch")) != scope):
+                            tuple(motion_key.get(k) for k in ("map_id", "session_id", "epoch", "config_digest")) != scope):
                         return self._finish("hold", "planner_goal_map_scope_mismatch", evidence)
                 if not self.map_bridge.cursor.matches(motion_key):
                     status, reason, command = "hold", "map_slice_revoked", None

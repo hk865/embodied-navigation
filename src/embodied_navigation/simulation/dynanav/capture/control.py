@@ -314,9 +314,12 @@ class ControlLoop:
                 and time.perf_counter() - latest_nav[0]["arrival_wall"] < 0.25
             ):
                 request = np.array(latest_nav[0]["request"])
+            live_control = getattr(ros, "live_control", None)
             if tracker is not None:
                 if interactive_control:
                     odom = latest_odom[0] or {}
+                    if live_control is not None and not live_control.permitted(state[0], latest_odom[0]):
+                        odom = {}
                     gyro = locals().get("reading", {}).get("angular_velocity")
                     tracker.observe_native_guards(
                         tilt_rad=float(np.arccos(np.clip(R[2, 2], -1.0, 1.0))),
@@ -474,11 +477,14 @@ class ControlLoop:
                 source_terminal_reason = (
                     source_terminal_reason or "external_stop_request"
                 )
-            if source_terminal_reason is not None:
+            if (source_terminal_reason is not None or
+                    (live_control is not None and tracker_ready and not live_control.permitted(state[0], latest_odom[0]))):
                 request[:] = 0.0
             ac, obs, hidden_norm, qc = policy.step(i, state, request)
             target[indices] = qc
             cmd = policy.cmd
+            if live_control is not None:
+                live_control.publish(state[0], cmd)
             policy_frames.append(
                 {
                     "measured_time": state[0],

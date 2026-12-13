@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "vio.h"
+#include "visual_iteration.h"
 // FASTLIVO_DIAG_BEGIN include
 #include "diagnostics.h"
 #include <limits>
@@ -75,13 +76,18 @@ void VIOManager::initializeVIO() {
     tmp << SKEW_SYM_MATRX(Pic);
     Jdp_dR = -Rci * tmp;
 
+    // 金字塔搜索还会多用两级，必须保证移位、索引及图块本身有界。
+    if (patch_size < 1 || patch_size > std::min(width, height) || patch_pyrimid_level < 1 ||
+        patch_pyrimid_level > 28 || (patch_size / 2 + 1LL) * (1LL << patch_pyrimid_level) > std::numeric_limits<int>::max() ||
+        (grid_size <= 10 && (grid_n_height < 1 || grid_n_height > height)))
+        throw std::invalid_argument("invalid VIO patch or grid configuration");
     if (grid_size > 10) {
-        grid_n_width = ceil(static_cast<double>(width / grid_size));
-        grid_n_height = ceil(static_cast<double>(height / grid_size));
+        grid_n_width = ceil(static_cast<double>(width) / grid_size);
+        grid_n_height = ceil(static_cast<double>(height) / grid_size);
     } else {
         grid_size = static_cast<int>(height / grid_n_height);
-        grid_n_height = ceil(static_cast<double>(height / grid_size));
-        grid_n_width = ceil(static_cast<double>(width / grid_size));
+        grid_n_height = ceil(static_cast<double>(height) / grid_size);
+        grid_n_width = ceil(static_cast<double>(width) / grid_size);
     }
     length = grid_n_width * grid_n_height;
 
@@ -209,17 +215,12 @@ void VIOManager::getImagePatch(cv::Mat img, V2D pc, float *patch_tmp, int level)
     const float u_ref = pc[0];
     const float v_ref = pc[1];
     const int scale = (1 << level);
-    const int u_ref_i = floorf(pc[0] / scale) * scale;
-    const int v_ref_i = floorf(pc[1] / scale) * scale;
-
-    // Boundary check: prevent SIGSEGV when keypoint projects outside image (e.g. Gazebo low-texture scenes)
-    if (u_ref_i - patch_size_half < 0 || u_ref_i + patch_size_half >= img.cols ||
-        v_ref_i - patch_size_half < 0 || v_ref_i + patch_size_half >= img.rows) {
-        for (int i = 0; i < patch_size * patch_size; i++)
-            patch_tmp[i] = 0.0f;
+    if (!live_visual::patch_fits(pc.x(), pc.y(), scale, patch_size, img.cols, img.rows, false)) {
+        std::fill_n(patch_tmp + level * patch_size_total, patch_size_total, 0.f);
         return;
     }
-
+    const int u_ref_i = floorf(pc[0] / scale) * scale;
+    const int v_ref_i = floorf(pc[1] / scale) * scale;
     const float subpix_u_ref = (u_ref - u_ref_i) / scale;
     const float subpix_v_ref = (v_ref - v_ref_i) / scale;
     const float w_ref_tl = (1.0 - subpix_u_ref) * (1.0 - subpix_v_ref);
@@ -325,7 +326,7 @@ void VIOManager::warpAffine(const Matrix2d &A_cur_ref, const cv::Mat &img_ref,
             px_patch *= (1 << search_level);
             px_patch *= (1 << pyramid_level);
             const Vector2f px(A_ref_cur * px_patch + px_ref.cast<float>());
-            if (px[0] < 0 || px[1] < 0 || px[0] >= img_ref.cols - 1 || px[1] >= img_ref.rows - 1)
+            if (!px.allFinite() || px[0] < 0 || px[1] < 0 || px[0] >= img_ref.cols - 1 || px[1] >= img_ref.rows - 1)
                 patch_ptr[patch_size_total * pyramid_level + y * patch_size + x] = 0;
             else
                 patch_ptr[patch_size_total * pyramid_level + y * patch_size + x] =
@@ -458,7 +459,8 @@ void VIOManager::retrieveFromVisualSparseMap(
             // px[1] = fy * pt_c[1]/pt_c[2]+ cy;
             px = new_frame_->cam_->world2cam(pt_c);
 
-            if (new_frame_->cam_->isInFrame(px.cast<int>(), border)) {
+            if (live_visual::inside_image(px.x(), px.y(), width, height) &&
+                new_frame_->cam_->isInFrame(px.cast<int>(), border)) {
                 // cv::circle(img_cp, cv::Point2f(px[0], px[1]), 3, cv::Scalar(0, 0, 255), -1, 8);
                 float depth = pt_c[2];
                 int col = int(px[0]);
@@ -521,7 +523,7 @@ void VIOManager::retrieveFromVisualSparseMap(
                 // if (dir.dot(norm_vec) <= 0.17) continue; // 0.34 70 degree  0.17 80 degree 0.08 85 degree
 
                 V2D pc(new_frame_->w2c(pt->pos_));
-                if (new_frame_->cam_->isInFrame(pc.cast<int>(), border)) {
+                if (live_visual::inside_image(pc.x(), pc.y(), width, height) && new_frame_->cam_->isInFrame(pc.cast<int>(), border)) {
                     // FASTLIVO_DIAG_BEGIN candidate_fov
                     if (diag_enabled)
                         diag_counts[11]++;
@@ -621,7 +623,7 @@ void VIOManager::retrieveFromVisualSparseMap(
 
                         V2D pc(new_frame_->w2c(pt->pos_));
 
-                        if (new_frame_->cam_->isInFrame(pc.cast<int>(), border)) {
+                        if (live_visual::inside_image(pc.x(), pc.y(), width, height) && new_frame_->cam_->isInFrame(pc.cast<int>(), border)) {
                             // FASTLIVO_DIAG_BEGIN candidate_fov_ray
                             if (diag_enabled)
                                 diag_counts[11]++;
@@ -727,7 +729,7 @@ void VIOManager::retrieveFromVisualSparseMap(
             // t_2 += omp_get_wtime() - t_1;
 
             // t_1 = omp_get_wtime();
-            Feature *ref_ftr;
+            Feature *ref_ftr = nullptr;
             // FASTLIVO_DIAG_BEGIN track_local
             double diag_ncc = std::numeric_limits<double>::quiet_NaN();
             // FASTLIVO_DIAG_END track_local
@@ -769,12 +771,14 @@ void VIOManager::retrieveFromVisualSparseMap(
                             }
                             count++;
                         }
+                        if (!count) continue;
                         phtometric_errors = phtometric_errors / count;
                         if (phtometric_errors < phtometric_errors_min) {
                             phtometric_errors_min = phtometric_errors;
                             ref_ftr = ref_patch_temp;
                         }
                     }
+                    if (!ref_ftr) continue;
                     pt->ref_patch = ref_ftr;
                     pt->has_ref_patch_ = true;
                 } else {
@@ -783,6 +787,7 @@ void VIOManager::retrieveFromVisualSparseMap(
             } else {
                 if (!pt->getCloseViewObs(new_frame_->pos(), ref_ftr, pc))
                     continue;
+                if (inverse_composition_en) pt->ref_patch = ref_ftr;
             }
 
             // FASTLIVO_DIAG_BEGIN reference_selected
@@ -957,6 +962,8 @@ void VIOManager::computeJacobianAndUpdateEKF(cv::Mat img) {
         return;
 
     compute_jacobian_time = update_ekf_time = 0.0;
+    G.setZero();
+    last_frame_ekf_updated = false;
 
     for (int level = patch_pyrimid_level - 1; level >= 0; level--) {
         if (inverse_composition_en) {
@@ -965,7 +972,7 @@ void VIOManager::computeJacobianAndUpdateEKF(cv::Mat img) {
         } else
             updateState(img, level);
     }
-    if (!measurement_only) state->cov -= G * state->cov;
+    if (!measurement_only && last_frame_ekf_updated) state->cov -= G * state->cov;
     // FASTLIVO_DIAG_BEGIN frame_cov_after
     if (diag_log.detail()) {
         fastlivo_diag::append(diag_frame_cov, state->cov);
@@ -998,8 +1005,8 @@ void VIOManager::generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg) 
         V3D pt = pg[i].point_w;
         V2D pc(new_frame_->w2c(pt));
 
-        if (new_frame_->cam_->isInFrame(pc.cast<int>(),
-                                        border)) // 20px is the patch size in the matcher
+        if (live_visual::inside_image(pc.x(), pc.y(), width, height) &&
+            new_frame_->cam_->isInFrame(pc.cast<int>(), border))
         {
             int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
                         static_cast<int>(pc[0] / grid_size);
@@ -1022,8 +1029,8 @@ void VIOManager::generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg) 
         V3D pt = visual_submap->add_from_voxel_map[j].point_w;
         V2D pc(new_frame_->w2c(pt));
 
-        if (new_frame_->cam_->isInFrame(pc.cast<int>(),
-                                        border)) // 20px is the patch size in the matcher
+        if (live_visual::inside_image(pc.x(), pc.y(), width, height) &&
+            new_frame_->cam_->isInFrame(pc.cast<int>(), border))
         {
             int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
                         static_cast<int>(pc[0] / grid_size);
@@ -1124,8 +1131,7 @@ void VIOManager::updateVisualMapPoints(cv::Mat img) {
         V2D pc(new_frame_->w2c(pt->pos_));
         bool add_flag = false;
 
-        float *patch_temp = new float[patch_size_total];
-        getImagePatch(img, pc, patch_temp, 0);
+        if (!live_visual::patch_fits(pc.x(), pc.y(), 1, patch_size, img.cols, img.rows, false)) continue;
         // TODO: condition: distance and view_angle
         // Step 1: time
         Feature *last_feature = pt->obs_.back();
@@ -1161,6 +1167,9 @@ void VIOManager::updateVisualMapPoints(cv::Mat img) {
             update_num += 1;
             update_flag[i] = 1;
             Vector3d f = cam->cam2world(pc);
+            // 仅在确实创建观测时分配纹理，避免静止期间逐点逐帧泄漏。
+            float *patch_temp = new float[patch_size_total];
+            getImagePatch(img, pc, patch_temp, 0);
             Feature *ftr_new = new Feature(pt, patch_temp, pc, f, new_frame_->T_f_w_,
                                            visual_submap->search_levels[i]);
             ftr_new->img_ = img;
@@ -1566,21 +1575,24 @@ void VIOManager::precomputeReferencePatches(int level) {
 
     H_sub_inv.resize(H_DIM, 6);
     H_sub_inv.setZero();
+    reference_valid.assign(total_points, false);
     M3D p_w_hat;
 
     for (int i = 0; i < total_points; i++) {
         const int scale = (1 << level);
 
         VisualPoint *pt = visual_submap->voxel_points[i];
+        if (!pt || !pt->ref_patch) continue;
         cv::Mat img = pt->ref_patch->img_;
-
-        if (pt == nullptr)
-            continue;
 
         double depth((pt->pos_ - pt->ref_patch->pos()).norm());
         V3D pf = pt->ref_patch->f_ * depth;
         V2D pc = pt->ref_patch->px_;
         M3D R_ref_w = pt->ref_patch->T_f_w_.rotationMatrix();
+        if (!pf.allFinite() || pf.z() <= 0. ||
+            !live_visual::patch_fits(pc.x(), pc.y(), scale, patch_size, img.cols, img.rows, true))
+            continue;
+        reference_valid[i] = true;
 
         computeProjectionJacobian(pf, Jdpi);
         p_w_hat << SKEW_SYM_MATRX(pt->pos_);
@@ -1638,8 +1650,7 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
 
     if (total_points == 0)
         return;
-    StatesGroup old_state = (*state);
-    bool retained_level_update = false, old_state_had_update = false;
+    live_visual::Iteration checkpoint(*state, G);
     MD(1, 2) Jimg;
     MD(2, 3) Jdpi;
     VectorXd z;
@@ -1652,13 +1663,13 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
     const int H_DIM = total_points * patch_size_total;
 
     z.resize(H_DIM);
-    z.setZero();
 
     H_sub.resize(H_DIM, 6);
-    H_sub.setZero();
 
     for (int iteration = 0; iteration < max_iterations; iteration++) {
         double t1 = omp_get_wtime();
+        H_sub.setZero();
+        z.setZero();
         double count_outlier = 0;
         if (has_ref_patch_cache == false)
             precomputeReferencePatches(level);
@@ -1693,7 +1704,10 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
             V2D pc;
             MD(1, 3) JdR, Jdt;
             V3D pf = Rcw * pt->pos_ + Pcw;
+            if (!reference_valid[i] || !pf.allFinite() || pf.z() <= 0.) continue;
             pc = cam->world2cam(pf);
+            if (!live_visual::patch_fits(pc.x(), pc.y(), scale, patch_size, img.cols, img.rows, false))
+                continue;
 
             const float u_ref = pc[0];
             const float v_ref = pc[1];
@@ -1741,7 +1755,7 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
             n_meas += patch_measurements[i];
         }
 
-        error = error / n_meas;
+        error = n_meas ? error / n_meas : std::numeric_limits<float>::infinity();
 
         compute_jacobian_time += omp_get_wtime() - t1;
 
@@ -1769,23 +1783,20 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
 
         // FASTLIVO_DIAG_END iteration_before_updateStateInverse
         if (error <= last_error) {
-            old_state = (*state);
-            old_state_had_update = retained_level_update;
             last_error = error;
 
             auto &&H_sub_T = H_sub.transpose();
             H_T_H.setZero();
-            G.setZero();
+            decltype(G) candidate = decltype(G)::Zero();
             H_T_H.block<6, 6>(0, 0) = H_sub_T * H_sub;
             MD(DIM_STATE, DIM_STATE) &&K_1 =
                 (H_T_H + (state->cov / img_point_cov).inverse()).inverse();
             auto &&HTz = H_sub_T * z;
             auto vec = (*state_propagat) - (*state);
-            G.block<DIM_STATE, 6>(0, 0) = K_1.block<DIM_STATE, 6>(0, 0) * H_T_H.block<6, 6>(0, 0);
-            auto solution = -K_1.block<DIM_STATE, 6>(0, 0) * HTz + vec -
-                            G.block<DIM_STATE, 6>(0, 0) * vec.block<6, 1>(0, 0);
-            (*state) += solution;
-            retained_level_update = n_meas > 0 && std::isfinite(error) && solution.allFinite();
+            candidate.block<DIM_STATE, 6>(0, 0) = K_1.block<DIM_STATE, 6>(0, 0) * H_T_H.block<6, 6>(0, 0);
+            const MD(DIM_STATE, 1) solution = -K_1.block<DIM_STATE, 6>(0, 0) * HTz + vec -
+                            candidate.block<DIM_STATE, 6>(0, 0) * vec.block<6, 1>(0, 0);
+            if (!checkpoint.advance(solution, candidate)) break;
             // FASTLIVO_DIAG_BEGIN iteration_accepted_updateStateInverse
             if (diag_enabled) {
                 diag_record[9] = 1.0;
@@ -1802,8 +1813,7 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
                 EKF_end = true;
             }
         } else {
-            (*state) = old_state;
-            retained_level_update = old_state_had_update;
+            checkpoint.rollback();
             // FASTLIVO_DIAG_BEGIN iteration_rollback_updateStateInverse
             if (diag_enabled) {
                 diag_record[9] = 0.0;
@@ -1844,7 +1854,7 @@ void VIOManager::updateStateInverse(cv::Mat img, int level) {
         if (iteration == max_iterations || EKF_end)
             break;
     }
-    last_frame_ekf_updated = last_frame_ekf_updated || retained_level_update;
+    last_frame_ekf_updated = last_frame_ekf_updated || checkpoint.retained;
 }
 
 void VIOManager::updateState(cv::Mat img, int level) {
@@ -1857,8 +1867,7 @@ void VIOManager::updateState(cv::Mat img, int level) {
 
     if (total_points == 0)
         return;
-    StatesGroup old_state = (*state);
-    bool retained_level_update = false, old_state_had_update = false;
+    live_visual::Iteration checkpoint(*state, G);
 
     VectorXd z;
     MatrixXd H_sub;
@@ -1867,12 +1876,12 @@ void VIOManager::updateState(cv::Mat img, int level) {
 
     const int H_DIM = total_points * patch_size_total;
     z.resize(H_DIM);
-    z.setZero();
     H_sub.resize(H_DIM, 7);
-    H_sub.setZero();
 
     for (int iteration = 0; iteration < max_iterations; iteration++) {
         double t1 = omp_get_wtime();
+        H_sub.setZero();
+        z.setZero();
 
         M3D Rwi(state->rot_end);
         V3D Pwi(state->pos_end);
@@ -1908,7 +1917,10 @@ void VIOManager::updateState(cv::Mat img, int level) {
                 continue;
 
             V3D pf = Rcw * pt->pos_ + Pcw;
+            if (!pf.allFinite() || pf.z() <= 0.) continue;
             V2D pc = cam->world2cam(pf);
+            if (!live_visual::patch_fits(pc.x(), pc.y(), scale, patch_size, img.cols, img.rows, true))
+                continue;
 
             computeProjectionJacobian(pf, Jdpi);
             M3D p_hat;
@@ -1988,7 +2000,7 @@ void VIOManager::updateState(cv::Mat img, int level) {
             n_meas += patch_measurements[i];
         }
 
-        error = error / n_meas;
+        error = n_meas ? error / n_meas : std::numeric_limits<float>::infinity();
 
         compute_jacobian_time += omp_get_wtime() - t1;
 
@@ -2034,8 +2046,6 @@ void VIOManager::updateState(cv::Mat img, int level) {
 
         // FASTLIVO_DIAG_END iteration_before_updateState
         if (error <= last_error) {
-            old_state = (*state);
-            old_state_had_update = retained_level_update;
             last_error = error;
 
             // K = (H.transpose() / img_point_cov * H + state->cov.inverse()).inverse() * H.transpose() / img_point_cov; auto
@@ -2044,20 +2054,19 @@ void VIOManager::updateState(cv::Mat img, int level) {
 
             auto &&H_sub_T = H_sub.transpose();
             H_T_H.setZero();
-            G.setZero();
+            decltype(G) candidate = decltype(G)::Zero();
             H_T_H.block<7, 7>(0, 0) = H_sub_T * H_sub;
             MD(DIM_STATE, DIM_STATE) &&K_1 =
                 (H_T_H + (state->cov / img_point_cov).inverse()).inverse();
             auto &&HTz = H_sub_T * z;
             // K = K_1.block<DIM_STATE,6>(0,0) * H_sub_T;
             auto vec = (*state_propagat) - (*state);
-            G.block<DIM_STATE, 7>(0, 0) = K_1.block<DIM_STATE, 7>(0, 0) * H_T_H.block<7, 7>(0, 0);
+            candidate.block<DIM_STATE, 7>(0, 0) = K_1.block<DIM_STATE, 7>(0, 0) * H_T_H.block<7, 7>(0, 0);
             MD(DIM_STATE, 1)
             solution = -K_1.block<DIM_STATE, 7>(0, 0) * HTz + vec -
-                       G.block<DIM_STATE, 7>(0, 0) * vec.block<7, 1>(0, 0);
+                       candidate.block<DIM_STATE, 7>(0, 0) * vec.block<7, 1>(0, 0);
 
-            (*state) += solution;
-            retained_level_update = n_meas > 0 && std::isfinite(error) && solution.allFinite();
+            if (!checkpoint.advance(solution, candidate)) break;
             // FASTLIVO_DIAG_BEGIN iteration_accepted_updateState
             if (diag_enabled) {
                 diag_record[9] = 1.0;
@@ -2075,8 +2084,7 @@ void VIOManager::updateState(cv::Mat img, int level) {
             if ((rot_add.norm() * 57.3f < 0.001f) && (t_add.norm() * 100.0f < 0.001f))
                 EKF_end = true;
         } else {
-            (*state) = old_state;
-            retained_level_update = old_state_had_update;
+            checkpoint.rollback();
             // FASTLIVO_DIAG_BEGIN iteration_rollback_updateState
             if (diag_enabled) {
                 diag_record[9] = 0.0;
@@ -2118,7 +2126,7 @@ void VIOManager::updateState(cv::Mat img, int level) {
             break;
     }
     // if (state->inv_expo_time < 0.0)  {ROS_ERROR("reset expo time!!!!!!!!!!\n"); state->inv_expo_time = 0.0;}
-    last_frame_ekf_updated = last_frame_ekf_updated || retained_level_update;
+    last_frame_ekf_updated = last_frame_ekf_updated || checkpoint.retained;
 }
 
 void VIOManager::updateFrameState(StatesGroup state) {
@@ -2233,6 +2241,8 @@ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
                    cv::Size(img.cols * image_resize_factor, img.rows * image_resize_factor), 0, 0,
                    CV_INTER_LINEAR);
     }
+    if (img.cols != width || img.rows != height || img.type() != CV_8UC3)
+        throw std::invalid_argument("VIO image does not match calibrated BGR8 geometry");
     img_rgb = img.clone();
     img_cp = img.clone();
     // img_test = img.clone();

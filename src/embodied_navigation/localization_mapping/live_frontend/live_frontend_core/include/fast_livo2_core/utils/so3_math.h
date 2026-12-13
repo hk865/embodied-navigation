@@ -6,6 +6,16 @@
 
 #define SKEW_SYM_MATRX(v) 0.0, -v[2], v[1], v[2], 0.0, -v[0], -v[1], v[0], 0.0
 
+// 将原切空间的后验协方差搬到右乘增量更新后的新切空间。
+inline Eigen::Matrix3d so3_right_jacobian(const Eigen::Vector3d &w) {
+    const double theta = w.norm();
+    Eigen::Matrix3d hat;
+    hat << SKEW_SYM_MATRX(w);
+    if (theta < 1e-7) return Eigen::Matrix3d::Identity() - .5 * hat + hat * hat / 6.;
+    return Eigen::Matrix3d::Identity() - (1 - std::cos(theta)) / (theta * theta) * hat +
+           (theta - std::sin(theta)) / (theta * theta * theta) * hat * hat;
+}
+
 template <typename T> Eigen::Matrix<T, 3, 3> Exp(const Eigen::Matrix<T, 3, 1> &&ang) {
     T ang_norm = ang.norm();
     Eigen::Matrix<T, 3, 3> Eye3 = Eigen::Matrix<T, 3, 3>::Identity();

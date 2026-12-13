@@ -96,6 +96,7 @@ class VIOManager {
     vector<float> map_dist;
     vector<float> scan_value;
     vector<float> patch_buffer;
+    std::vector<bool> reference_valid;
     bool normal_en, inverse_composition_en, exposure_estimate_en, raycast_en, has_ref_patch_cache;
     bool ncc_en = false, colmap_output_en = false;
 

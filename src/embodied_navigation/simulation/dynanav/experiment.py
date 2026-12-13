@@ -199,6 +199,7 @@ def main(argv=None):
             "waypoints arrive through a local mailbox directory"
         ),
     )
+    parser.add_argument("--frontend", choices=("fast_livo2", "live_frontend"), default="fast_livo2")
     parser.add_argument(
         "--interactive-controller", choices=("native_route", "pct_scan"),
         default="native_route", help="Route backend; pct_scan uses measured PCT and native SCAN",
@@ -384,6 +385,7 @@ def main(argv=None):
             route="interactive_waypoint_exploration",
             waypoints_xyz=[],
             slam_pose_source=args.interactive_pose_source,
+            frontend=args.frontend,
             navigation_pose_source=(
                 "simulation_truth_imu"
                 if is_truth

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict, defaultdict
 from copy import copy
 from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol
 from uuid import uuid4
 
@@ -250,6 +252,7 @@ class MapCoreBridge:
         self.sink = sink
         self.layout_for_snapshot = layout_for_snapshot
         self.lifecycle = getattr(getattr(self.evidence_view, "settings", None), "lifecycle", None)
+        self._plane_cache = OrderedDict()
 
     @classmethod
     def with_available_layout(cls, view, sink, **kwargs):
@@ -306,11 +309,13 @@ class MapCoreBridge:
     def close(self):
         """刷盘并关闭下游地图核心。"""
         close_fn = getattr(self.sink, "close", None)
-        if callable(close_fn):
-            close_fn()
-        view_close = getattr(self.view, "close", None)
-        if self.view is not self.sink and callable(view_close):
-            view_close()
+        try:
+            if callable(close_fn):
+                close_fn()
+        finally:
+            view_close = getattr(self.view, "close", None)
+            if self.view is not self.sink and callable(view_close):
+                view_close()
 
     def publish(self, poses, stamp_ns, stage, *, parent=None):
         """只修订发生变化的锚；核心负责过期父版本检查与持久化。"""
@@ -332,18 +337,36 @@ class MapCoreBridge:
             raise ValueError("constellation snapshot mismatch")
         return tuple(layout.anchor_constellation(room.room_id) for room in layout.rooms)
 
-    def export_frontend(self, directory, T_world_odom, *, source_epoch=None, range_sigma_m=0.03):
+    def _plane_covariance(self, surface, snapshot, sigma):
+        """磁盘和共享内存共用有界缓存，只有原面片及全部来源锚均未改变才可复用。"""
+        sources = {part.anchor_id for part in surface.contributions}
+        if len(sources) < 2:
+            return None
+        poses = {key: tuple(map(tuple, snapshot.anchors[key])) for key in sources}
+        cached = self._plane_cache.get(surface.surface_id)
+        if cached and cached[0] is surface and cached[1] == poses and cached[2] == sigma:
+            self._plane_cache.move_to_end(surface.surface_id)
+            return cached[3]
+        cov = historical_plane_covariance(surface, snapshot, sigma)
+        self._plane_cache[surface.surface_id] = (surface, poses, sigma, cov)
+        self._plane_cache.move_to_end(surface.surface_id)
+        if len(self._plane_cache) > 4096:
+            self._plane_cache.popitem(last=False)
+        return cov
+
+    def export_frontend(self, directory, T_world_odom, *, source_epoch=None, range_sigma_m=0.03,
+                        snapshot=None, located=True):
         """一次替换整份前端快照，包含空快照以立即撤回已失效支撑。"""
-        snapshot = self.reference()
+        snapshot = self.reference() if snapshot is None else snapshot
         surfaces = []
-        for surface in snapshot.surfaces:
+        for surface in (snapshot.surfaces if located else ()):
             if surface.state != "verified":
                 continue
             row = {key: getattr(surface, key) for key in (
                 "surface_id", "physical_group_id", "anchor_id", "center_W", "normal_W", "offset_W",
                 "plane_cov", "support_bounds_W", "state", "map_role", "last_hit_ns", "local_polygon", "holes")}
             if row["plane_cov"] is None:
-                cov = historical_plane_covariance(surface, snapshot, range_sigma_m)
+                cov = self._plane_covariance(surface, snapshot, range_sigma_m)
                 if cov is not None:
                     row["plane_cov"] = cov.ravel().tolist()
                     row["plane_cov_source"] = "conditional_on_snapshot_anchors"
@@ -353,7 +376,7 @@ class MapCoreBridge:
             surfaces.append(row)
         data = dict(key=key_fields(snapshot.key), T_world_odom=as_matrix(T_world_odom), surfaces=surfaces,
                     source_epoch=snapshot.key.epoch if source_epoch is None else source_epoch,
-                    coverage_complete=sufficient_snapshot_coverage(snapshot))
+                    coverage_complete=located and sufficient_snapshot_coverage(snapshot))
         atomic_write_text(directory / "verified_surfaces.json", json.dumps(data, allow_nan=False))
 
     def export_frontend_shm(
@@ -366,19 +389,40 @@ class MapCoreBridge:
         health_flags=0,
         range_sigma_m=0.03,
         writer=None,
+        snapshot=None,
     ):
-        """将当前已验证表面与动态剔除盒零拷贝写入前端共享内存（LVFT），并返回可复用的写入器。"""
-        from ..verified_map.live_shm import LiveFrontendFeaturesShm
+        """按世界系窗口与物理组分配面片预算，动态剔除盒独立扩容。"""
+        from ..verified_map.live_shm import HEALTH_TRANSFORM_INVALID, LiveFrontendFeaturesShm
+        from ..verified_map.spatial_index import transform_bounds
 
-        snapshot = self.reference()
-        surfaces = []
-        for surface in snapshot.surfaces:
+        snapshot = self.reference() if snapshot is None else snapshot
+        if writer is not None and Path(shm_path) != writer.path:
+            raise ValueError("frontend writer path mismatch")
+        if writer is None:
+            writer = LiveFrontendFeaturesShm(shm_path)
+        located = not health_flags & HEALTH_TRANSFORM_INVALID
+        center = np.asarray(center_xyz, dtype=float)
+        groups = defaultdict(list)
+        for surface in (snapshot.surfaces if located else ()):
             if surface.state != "verified":
                 continue
+            distance = float(np.linalg.norm(center - surface.center_W))
+            if distance <= radius_m:
+                groups[surface.physical_group_id].append((distance, surface))
+        # 同一物理大平面不得在有限容量下挤掉其他方向的全部约束。
+        ranked = [(rank, distance, surface)
+                  for group in groups.values()
+                  for rank, (distance, surface) in enumerate(sorted(group, key=lambda item: item[0]))]
+        surfaces = []
+        for _, _, surface in sorted(ranked, key=lambda item: item[:2]):
+            if len(surfaces) >= writer.max_surfaces:
+                break
             cov = surface.plane_cov
             if cov is None:
-                cov = historical_plane_covariance(surface, snapshot, range_sigma_m)
-            plane_cov = [float(x) for x in np.asarray(cov, dtype=float).ravel()] if cov is not None else [0.0] * 9
+                cov = self._plane_covariance(surface, snapshot, range_sigma_m)
+            # ABI 没有“协方差未知”标志，不能用全零矩阵伪造无限精度的面。
+            if cov is None:
+                continue
             surfaces.append({
                 "physical_group_id": surface.physical_group_id,
                 "anchor_id": surface.anchor_id,
@@ -387,31 +431,44 @@ class MapCoreBridge:
                 "support_bounds_W": surface.support_bounds_W,
                 "offset_W": float(surface.offset_W),
                 "static_prior": float(surface.static_prior),
-                "plane_cov": plane_cov,
+                "plane_cov": cov,
                 "capture_watermark": len({part.evidence.capture_id for part in surface.contributions}),
             })
         dynamic_boxes = []
-        for track in getattr(snapshot, "dynamic_tracks", ()) or ():
-            dynamic_boxes.append({
-                "bounds_min": track.local_box[0],
-                "bounds_max": track.local_box[1],
-                "vel_xyz": track.velocity_W,
-                "valid_until_ns": (-1 if track.valid_until_ns is None else int(track.valid_until_ns)),
-            })
-        if writer is None:
-            writer = LiveFrontendFeaturesShm(shm_path)
-        writer.write_slot(
-            pose_revision=snapshot.key.pose_revision,
-            as_of_ns=snapshot.key.as_of_ns,
-            T_world_odom=T_world_odom,
-            center_xyz=center_xyz,
-            radius_m=radius_m,
-            health_flags=health_flags,
-            surfaces=surfaces,
-            anchors=(),
-            dynamic_boxes=dynamic_boxes,
-        )
+        now = snapshot.key.as_of_ns
+        for track in (snapshot.dynamic_tracks if located else ()):
+            until = track.valid_until_ns
+            if (max(track.available_ns, track.measured_ns) > now or track.state == "evicted"
+                    or (until is not None and until < now)):
+                continue
+            anchor = snapshot.anchors.get(track.anchor_id)
+            if anchor is None:
+                # 缺少宿主时保留原始槽作追溯，同时立即失效，禁止拿局部坐标参与配准。
+                if not now:
+                    continue
+                lo, hi = track.local_box
+                until = now - 1
+            else:
+                lo, hi = transform_bounds(track.local_box, anchor)
+                offset = np.asarray(track.velocity_W) * ((now - track.measured_ns) * 1.e-9)
+                lo, hi = np.asarray(lo) + offset, np.asarray(hi) + offset
+            dynamic_boxes.append(dict(bounds_min=lo, bounds_max=hi, vel_xyz=track.velocity_W,
+                                      valid_until_ns=-1 if until is None else until))
+        if len(dynamic_boxes) > writer.max_dynamic_boxes:
+            writer.close()
+            writer = LiveFrontendFeaturesShm(shm_path, max_surfaces=writer.max_surfaces,
+                                             max_anchors=writer.max_anchors, max_dynamic_boxes=len(dynamic_boxes))
+        try:
+            writer.write_slot(
+                pose_revision=snapshot.key.pose_revision, as_of_ns=now, T_world_odom=T_world_odom,
+                center_xyz=center_xyz, radius_m=radius_m, health_flags=health_flags,
+                surfaces=surfaces, dynamic_boxes=dynamic_boxes,
+            )
+        except Exception:
+            writer.close()
+            raise
         return writer
+
 
 def sufficient_snapshot_coverage(snapshot):
     """覆盖不足或核心截断时，不把尚未搜索的结构计作物理退化。"""
@@ -428,14 +485,29 @@ def open_runtime_map_bridge(args, core_type):
         params = {}
     if "storage_mode" in params:
         extra["storage_mode"] = "async_pack"
-    if "config" in params and "storage_mode" in params:
+    if "config" in params:
         from ..verified_map.lifecycle import LifecycleConfig
 
         # 运行期关键帧节拍约 0.75 Hz，放宽为 2 次几何一致命中即可晋升 verified 供规划切片消费。
         extra["config"] = LifecycleConfig(verify_hits=2, verify_span_ns=300_000_000, verify_odds=1.6)
+        # 旧会话按原冻结阈值恢复，不以当前晋升配置重写历史证据。
+        manifest = args.verified_map_dir / "manifest.json"
+        if manifest.is_file():
+            frozen = load_json(manifest)["identity"]["settings"]["lifecycle"]
+            extra["config"] = LifecycleConfig(**frozen)
     source = core_type(args.map_id, args.session_id, storage_dir=args.verified_map_dir, **settings, **extra)
     if args.prior_map is None:
         return MapCoreBridge.with_available_layout(source, source)
+    try:
+        return _open_trajectory(args, core_type, source, settings, extra)
+    except Exception:
+        if hasattr(source, "close"):
+            source.close()
+        raise
+
+
+def _open_trajectory(args, core_type, source, settings, extra):
+    """先验和新轨迹使用各自的会话标识。"""
     directory = args.spool / "verified_trajectory"
     if directory.resolve() == args.verified_map_dir.resolve():
         raise ValueError("当前轨迹与先验地图的持久目录重合")

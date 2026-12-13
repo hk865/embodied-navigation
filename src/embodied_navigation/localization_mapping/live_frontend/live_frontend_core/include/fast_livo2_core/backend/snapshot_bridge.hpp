@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -19,6 +20,8 @@ static_assert(std::atomic<size_t>::is_always_lock_free &&
 
 // Row-major T_AB maps coordinates in B into A. Body is the estimator's IMU.
 using Transform = std::array<double, 16>;
+// 右扰动的机体系旋转与里程计系平移，按行保存同一时刻的六维后验。
+using PoseCovariance = std::optional<std::array<double, 36>>;
 inline Transform identity_transform() { return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; }
 struct PointXYZ {
     float x = 0, y = 0, z = 0;
@@ -29,6 +32,7 @@ const char *stage_name(FinalStage stage) noexcept;
 struct Snapshot {
     uint64_t epoch = 0, sequence = 0, stamp_ns = 0;
     Transform T_odom_body = identity_transform(), T_body_lidar = identity_transform();
+    PoseCovariance covariance;
     FinalStage final_stage = FinalStage::Lio;
     size_t point_count = 0, source_point_count = 0;
     uint64_t copy_ns = 0;
@@ -71,7 +75,8 @@ class SnapshotBridge {
     // point_count). This does not inspect or guarantee spatial coverage.
     template <class PointReader>
     bool on_lio(uint64_t stamp_ns, const Transform &T_odom_body, const Transform &T_body_lidar,
-                bool expect_vio, size_t source_point_count, PointReader &&reader) {
+                bool expect_vio, size_t source_point_count, PointReader &&reader,
+                const PoseCovariance &covariance = std::nullopt) {
         if (stopped_.load(std::memory_order_relaxed))
             return false;
         if (!stamp_ns || stamp_ns <= last_seen_ns_) {
@@ -101,6 +106,7 @@ class SnapshotBridge {
         snapshot.stamp_ns = stamp_ns;
         snapshot.T_odom_body = T_odom_body;
         snapshot.T_body_lidar = T_body_lidar;
+        snapshot.covariance = covariance;
         snapshot.final_stage = FinalStage::Lio;
         snapshot.source_point_count = source_point_count;
         snapshot.point_count =
@@ -131,7 +137,8 @@ class SnapshotBridge {
 
     // updated must mean an actually retained, numerically valid EKF update,
     // not merely that processFrame returned. False keeps the successful LIO pose.
-    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body);
+    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body,
+                const PoseCovariance &covariance = std::nullopt);
     // Called after the owner loop stops, not on the real-time processing path.
     void close();
     BridgeStats stats() const noexcept;

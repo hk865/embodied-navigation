@@ -7,8 +7,10 @@
 不会创建任何 ROS 实体。
 """
 
+import json
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -40,6 +42,50 @@ class RosInterface:
     publish_truth_vio: Callable | None = None
     publish_truth_deskewed_and_lio: Callable | None = None
     last_clock_ns: list | None = None
+    live_control: Any = None
+
+
+class LiveControlLink:
+    """传感器时间域的实发指令与前端失锁回执，只供测量位姿控制使用。"""
+
+    def __init__(self, node, header):
+        from geometry_msgs.msg import TwistStamped
+        from std_msgs.msg import String
+
+        self._message = TwistStamped
+        self._header = header
+        self._commands = node.create_publisher(TwistStamped, "/dynanav/control/command", 10)
+        self._stamp_ns = -1
+        self._valid = deque(maxlen=16)
+        self._health = node.create_subscription(String, "/dynanav/control/health", self.receive, 10)
+
+    def receive(self, message):
+        try:
+            row = json.loads(message.data)
+            stamp, lost = row["stamp_ns"], row["degraded_vio"]
+            if type(stamp) is not int or stamp < 0 or type(lost) is not bool:
+                raise ValueError("invalid control health")
+        except (ValueError, TypeError, KeyError):
+            self._valid.clear()
+            return
+        if stamp < self._stamp_ns:
+            return
+        if lost:
+            self._valid.clear()
+        elif stamp > self._stamp_ns:
+            self._valid.append(stamp)
+        self._stamp_ns = stamp
+
+    def permitted(self, now_s, odom):
+        """同戳配对，允许两个话题异步抵达，失锁时一并撤回未消费的旧位姿。"""
+        stamp = odom.get("source_ns") if odom else None
+        return stamp in self._valid and 0 <= round(now_s * 1e9) - stamp <= 300_000_000
+
+    def publish(self, now_s, command):
+        msg = self._message()
+        self._header(msg, now_s, "base_link")
+        msg.twist.linear.x, msg.twist.linear.y, msg.twist.angular.z = map(float, command)
+        self._commands.publish(msg)
 
 
 
@@ -556,4 +602,6 @@ def create_ros_interface(
         publish_truth_vio=publish_truth_vio,
         publish_truth_deskewed_and_lio=publish_truth_deskewed_and_lio,
         last_clock_ns=last_clock_ns,
+        live_control=(LiveControlLink(node, header)
+                      if experiment.get("frontend") == "live_frontend" and not truth_mode else None),
     )
