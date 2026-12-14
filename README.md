@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-14 本地实验 `exp/adaptive-voxel-surfaces` 在统一图内按激光几何和跨帧纹理区分同格表面。Dynamic01 留出观测的点面平均绝对误差下降，地图纹理覆盖减少，前端轨迹未变。未合入 `main`，见[自适应分面报告](experiments/adaptive-voxel-surfaces/REPORT.md)。
+
 > 2026-12-14 本地实验 `exp/temporal-visibility` 从统一图父提交 `5e841c5` 分出。在同一体素表面验证前后三帧几何与纹理，已做合成对照和 Dynamic01 双回放，未合入 `main`。见[实验报告](experiments/temporal-visibility/REPORT.md)、[架构与冷启动](docs/architecture/08-temporal-visibility.md)及[回放显示配置](experiments/temporal-visibility/verified.rviz)。
 
 > 2026-12-14 三条独立前端实验已完成本地回放。[同输入总表](experiments/temporal-visibility/REPORT.md#三个前端分支的同输入对照)对比历史统一图反馈、双遍过滤及短窗口撤销，包含各分支提交和复现入口。
