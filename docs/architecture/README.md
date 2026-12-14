@@ -1,5 +1,7 @@
 # 全分支架构图谱与数据流排障索引（2026-12-14 更新）
 
+2026-12-14 更新。第 09 篇[可撤销的七帧定位窗口](09-retractable-lag.md)说明复用 IMU 预积分、按行撤销、整帧消曝光与缓存消元的条件。见[定位与退化实验](../../experiments/retractable-lag-smoothing/REPORT.md)。
+
 2026-12-14 更新。第 08 篇[统一图的多帧可见性与纹理验证](08-temporal-visibility.md)说明同一表面如何接收延迟证据、静止与运动起步的前提、可视化与退化边界。仅在实验分支 `exp/temporal-visibility` 验证，见[同输入对照](../../experiments/temporal-visibility/REPORT.md)。
 
 2026-12-13 更新。固定基线 `main @ 20019d7`（已完成 4-Wave 正交重构与停前门禁退役的合入）。01–04 篇为 12-03 分支图谱；第 05 篇 [05-verified-map-unified-stack.md](05-verified-map-unified-stack.md) 梳理 `main @ 20019d7` 之上并行开发的四分支统一可信地图技术栈；第 06 篇 [06-unified-live-map-slam.md](06-unified-live-map-slam.md) 确立“唯一活地图 + 共享内存 ABI”总体蓝图；**新增第 07 篇 [07-unified-reversible-voxel-livo-slam.md](07-unified-reversible-voxel-livo-slam.md) 收拢前后端数学统一、10 标量可逆体素与证据分离、多视角 `V+I+纹理` 共享面精化、防匀速 ZUPT、完整 6-DoF 视觉雅可比选点及原子 `MapSnapshot` 提交契约（C++17 核心已在 `unified_map_core/` 实现）**：
