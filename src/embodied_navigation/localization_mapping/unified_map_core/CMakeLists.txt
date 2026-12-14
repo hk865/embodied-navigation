@@ -22,6 +22,7 @@ add_library(unified_map_core STATIC
     src/retractable_lag.cpp
     src/surface_observation.cpp
     src/prediction_evaluator.cpp
+    src/multiview_surface_refiner.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -39,6 +40,11 @@ set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
 target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
+# 多视角重访优化四组对照与重访分桶评测命令行入口。
+add_executable(eval_multiview_refinement tools/eval_multiview_refinement_main.cpp)
+target_include_directories(eval_multiview_refinement PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(eval_multiview_refinement PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
@@ -55,4 +61,11 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    add_executable(test_multiview_surface_refinement tests/test_multiview_surface_refinement.cpp)
+    target_link_libraries(test_multiview_surface_refinement PRIVATE unified_map_core)
+    add_test(NAME multiview_surface_refinement COMMAND test_multiview_surface_refinement)
+    add_executable(test_multiview_linearization tests/test_multiview_linearization.cpp)
+    target_link_libraries(test_multiview_linearization PRIVATE unified_map_core)
+    add_test(NAME multiview_linearization COMMAND test_multiview_linearization)
 endif()

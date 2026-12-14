@@ -38,7 +38,7 @@ Cluster10d Cluster10d::transformed(const Eigen::Isometry3d &T_target_source) con
 
     const Eigen::Matrix4d T = T_target_source.matrix();
     Eigen::Matrix4d M_out = T * M * T.transpose();
-    M_out = 0.5 * (M_out + M_out.transpose());
+    M_out = (0.5 * (M_out + M_out.transpose())).eval();
 
     Cluster10d res;
     res.weight_sum = M_out(3, 3);
@@ -55,7 +55,7 @@ Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) cons
     }
     const Eigen::Vector3d mu = first_moment / weight_sum;
     Eigen::Matrix3d cov = (second_moment / weight_sum) - (mu * mu.transpose());
-    cov = 0.5 * (cov + cov.transpose());
+    cov = (0.5 * (cov + cov.transpose())).eval();
     if (!cov.allFinite()) {
         return out;
     }

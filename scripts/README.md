@@ -1,6 +1,6 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-2026-12-14 核对跟踪文件、行数与 `eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+2026-12-15 核对跟踪文件、行数与 `eval_unified_surface_observations.py`、`eval_multiview_surface_refinement.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
 
 ## 模块定位与架构层级
 
@@ -25,6 +25,7 @@ scripts/
 │   ├── review_generation.py                  # 19 行，只读同代覆盖审计与多视角渲染
 │   └── review_roi.py                         # 44 行，显式 XY ROI 的 YZ/斜视检查
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
+├── eval_multiview_surface_refinement.py      # 47 行，多视角表面优化评测 CLI（重访桶与四路联合优化对照）
 ├── eval_slam_backend.py                      # 235 行，SLAM 后端关键帧轨迹与消融评估 CLI
 ├── eval_unified_surface_observations.py      # 77 行，统一表面观测离线评测 CLI（轨迹与四路因果留出预测）
 ├── explore_waypoint_client.py                # 19 行，薄 CLI 包装入口（委托 simulation.dynanav.waypoint_client）
@@ -44,7 +45,7 @@ scripts/
 └── summarize_dynanav_experiment.py           # 19 行，汇总 run 目录收据与 journal
 ```
 
-`git ls-files scripts` 共列出 45 个文件，其中 Python 脚本 41 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 77 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
+`git ls-files scripts` 共列出 46 个文件，其中 Python 脚本 42 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 `eval_unified_surface_observations.py` 77 行、`eval_multiview_surface_refinement.py` 47 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
 
 ## 逐文件职责
 
@@ -70,10 +71,15 @@ scripts/
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
 | `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 | `eval_unified_surface_observations.py` | 统一表面观测离线评测 CLI（77 行）：解析参数后委托 `localization_mapping.verified_map.observation_eval.evaluate_surface_observation_run`，默认强制同跑 `run_manifest.json` 校验与流/摘要/轨迹对齐，调用 `eval_surface_prediction` 计算四路因果留出预测指标。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--vio-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-missing-post-vio`、`--allow-legacy-v1`、`--allow-missing-manifest` |
+| `eval_multiview_surface_refinement.py` | 多视角表面优化离线评测 CLI（47 行）：解析参数后委托 `localization_mapping.verified_map.multiview_refinement_eval.run_multiview_refinement_eval`，调用 `eval_multiview_refinement` 对照 A/B/C/D 四组模式，校验 schema、四模式五桶、帧数守恒、同目录摘要写入帧数与数值边界后原子写出带 provenance 的指标 JSON。 | `--stream FILE`、`--out FILE`、`--umc-build-dir DIR`（均必填）；`--ref-tum FILE`（提供时传 `--pose-source both` 并评 `ref_pose`，否则传 `online`）、`--warmup N`（默认 5）、`--stride N`（默认 1） |
 
 ### 统一表面观测评分
 
 在仓库根目录设置 `PYTHONPATH=src`，按[实验报告](../experiments/unified-surface-observation/REPORT.md)复算。正式入口用 `run_manifest.json` 绑定流、摘要、LIO 和 VIO 轨迹的 SHA-256。`--allow-missing-manifest` 仅允许清单缺失，有清单时仍校验内容。显式使用该选项或 `--allow-legacy-v1` 后，输出 `official_scorable=false`、`diagnostic_mode=true`。缺少有效 GT 姿态时只评在线臂。限容对照的 `--max-surfaces` 和 `--retain-radius-m` 由 C++ 程序 `eval_surface_prediction` 解析。
+
+[多视角表面优化评分](../experiments/multiview-surface-refinement/REPORT.md)用 `eval_multiview_refinement` 对照 A（激光几何）、B（激光几何与纹理平均）、C（固定位姿联合优化）、D（加入表面局部位姿修正）。默认使用帧内位姿，提供 `--ref-tum` 时同步评测参考位姿。每帧先评测，再按归档准入写入激光，四组均逐次刷新受影响的表面。`--stride` 只对帧内激光探针按点索引抽样。聚合与 `1/2/3/5/10+` 桶均包含匹配数与总数、激光点面误差、块光度误差、ZNCC、完整度、法向角和联合预测损失。全体像素的灰度 RMSE、优化次数、接受的联合更新数及耗时只在聚合结果中提供。
+
+模块校验 schema、预期位姿源与四模式、五个重访桶、`frames_evaluated + warmup == frames_ingested`、同目录 `<stream>.summary.json` 的 `stream_frames_written`、有限数值、`coverage 0..100`、`zncc -1..1`、未匹配计数不超过总数及 `optimization_calls > 0`。失败时不落盘。校验通过后补入 `provenance`（`stream`、`ref_tum`、`binary` 的路径与 SHA-256 及实际 `command` 数组）并原子写出 `--out`。`summarize_refinement_rows` 把结果展开为统一列的扁平行，每位姿源每模式先给 `bucket="all"` 聚合行，再按五个重访桶给出逐桶行。
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -151,6 +157,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 | `summarize_dynanav_experiment.py` | `tests/unit/test_dynanav_experiment_summary.py` |
 | `dynanav_observer_transport.py` | `tests/unit/test_dynanav_observer_transport.py` |
 | `eval_unified_surface_observations.py` | `tests/unit/test_unified_surface_observation.py`（`test_script_cli_delegates_to_evaluate_run` 覆盖 CLI 参数透传与 stdout JSON） |
+| `eval_multiview_surface_refinement.py` | `tests/unit/test_multiview_surface_refinement.py`（fake executable 夹具覆盖成功写盘与 provenance、summary rows、缺失/越界/桶缺失/帧数不符/别名拒绝、CLI 参数透传与 stdout JSON） |
 | `configure_data.py`、`run_dynanav_experiment.py`、`run_with_bounded_log.py`、`dynanav_exploration/review_roi.py` | 无独立测试文件；`run_with_bounded_log.py` 经启动器集成用例间接覆盖 |
 
 这些测试不启动 Isaac、GPU 或真实 ROS 图；真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。

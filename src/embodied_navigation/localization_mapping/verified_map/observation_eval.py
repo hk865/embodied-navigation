@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ...common.geometry.rigid import rotation_angle
-from ...common.runtime_io import sha256_file
+from ...common.runtime_io import sha256_file, validate_output_targets
 from ..backend.baseline_benchmark import (
     align_umeyama_se3,
     apply_right_rotation,
@@ -158,48 +158,6 @@ def _read_calibration(path: Path, gt_tum_path: Path, *, dataset: str | None = No
         test_interval_ns=(round(float(gt_t[0]) * 1e9), round(float(gt_t[-1]) * 1e9)),
         scoring_as_of_ns=scoring_as_of_ns,
     )
-
-
-def _file_identity(path: Path) -> tuple[int, int] | None:
-    """返回既有文件的 (st_dev, st_ino)，用于识别硬链接或同 inode 别名。"""
-    try:
-        info = os.stat(path)
-    except FileNotFoundError:
-        return None
-    return (info.st_dev, info.st_ino)
-
-
-def _validate_output_targets(input_paths: list[Path], outputs: dict[str, Path]) -> None:
-    """写入前拒绝输出与输入重合、输出互为别名以及输出目录类型冲突。"""
-    input_real: dict[str, Path] = {}
-    input_inode: dict[tuple[int, int], Path] = {}
-    for raw in input_paths:
-        path = Path(raw)
-        input_real[os.path.realpath(path)] = path
-        inode = _file_identity(path)
-        if inode is not None:
-            input_inode[inode] = path
-    seen_outputs: dict[str, tuple[str, tuple[int, int] | None]] = {}
-    for name, raw in outputs.items():
-        target = Path(raw)
-        # 逐级检查输出目录：任一层已存在普通文件即视为目录冲突。
-        for ancestor in (target.parent, *target.parent.parents):
-            if ancestor.exists():
-                if not ancestor.is_dir():
-                    raise ValueError(f"输出 {name} 的目录路径与已存在普通文件冲突: {ancestor}")
-                break
-        if target.exists() and not target.is_file():
-            raise ValueError(f"输出 {name} 不是普通文件路径: {target}")
-        real = os.path.realpath(target)
-        if real in input_real:
-            raise ValueError(f"输出 {name} 与输入路径重合: {target}")
-        inode = _file_identity(target)
-        if inode is not None and inode in input_inode:
-            raise ValueError(f"输出 {name} 与输入文件同 inode: {target}")
-        for other_name, (other_real, other_inode) in seen_outputs.items():
-            if real == other_real or (inode is not None and inode == other_inode):
-                raise ValueError(f"输出 {name} 与输出 {other_name} 互为别名")
-        seen_outputs[name] = (real, inode)
 
 
 def _atomic_publish(path: Path, write_body) -> None:
@@ -754,7 +712,7 @@ def align_gt_tum_to_slam_world(
     est_t, est_p, est_q = load_tum_trajectory(est_path)
     if len(est_t) == 0:
         raise ValueError("估计轨迹为空，无法对齐参考轨迹")
-    _validate_output_targets([est_path, gt_path, calib_path], {"out_ref_tum": out_path})
+    validate_output_targets([est_path, gt_path, calib_path], {"out_ref_tum": out_path})
     if not gt_has_valid_orientation(gt_q):
         raise ValueError("GT 缺少有效姿态变化，禁用参考位姿臂")
     calibration = _read_calibration(calib_path, gt_path, dataset=dataset,
@@ -1021,7 +979,7 @@ def evaluate_surface_observation_run(
         inputs.append(vio_path)
     if manifest_path is not None:
         inputs.append(manifest_path)
-    _validate_output_targets(inputs, {"out_metrics": out_path, "out_ref_tum": ref_path})
+    validate_output_targets(inputs, {"out_metrics": out_path, "out_ref_tum": ref_path})
     if int(warmup) < 0 or int(stride) < 1:
         raise ValueError("warmup 必须非负且 stride 必须为正")
 

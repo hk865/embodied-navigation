@@ -1,3 +1,4 @@
+#include "surface_geometry_math.hpp"
 #include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
 
 #include <Eigen/Eigenvalues>
@@ -5,21 +6,7 @@
 #include <cmath>
 
 namespace embodied_navigation::unified_map {
-namespace {
 
-// 构造确定性右手法向正交切基 [t_u, t_v]，供 2-DoF 法向扰动使用。
-Eigen::Matrix<double, 3, 2> tangent_basis(const Eigen::Vector3d &unit_normal) noexcept {
-    Eigen::Index min_axis = 0;
-    unit_normal.cwiseAbs().minCoeff(&min_axis);
-    const Eigen::Vector3d t_u = unit_normal.cross(Eigen::Vector3d::Unit(min_axis)).normalized();
-    const Eigen::Vector3d t_v = unit_normal.cross(t_u).normalized();
-    Eigen::Matrix<double, 3, 2> basis;
-    basis.col(0) = t_u;
-    basis.col(1) = t_v;
-    return basis;
-}
-
-} // 匿名命名空间
 
 UnifiedReversibleMap::NormalRefineResult
 UnifiedReversibleMap::refine_surface_normal_multiview(uint64_t surface_id) {

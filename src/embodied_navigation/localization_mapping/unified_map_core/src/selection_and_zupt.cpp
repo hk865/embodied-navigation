@@ -1,3 +1,4 @@
+#include "surface_geometry_math.hpp"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 
 #include <Eigen/Eigenvalues>
@@ -18,12 +19,6 @@ Eigen::Matrix<double, 6, 6> scale_matrix(double l0) noexcept {
     D(1, 1) = inv_l0;
     D(2, 2) = inv_l0;
     return D;
-}
-
-Eigen::Matrix3d skew(const Eigen::Vector3d &v) noexcept {
-    Eigen::Matrix3d S;
-    S << 0.0, -v.z(), v.y(), v.z(), 0.0, -v.x(), -v.y(), v.x(), 0.0;
-    return S;
 }
 
 } // namespace

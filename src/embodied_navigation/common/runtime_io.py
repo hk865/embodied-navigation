@@ -38,6 +38,48 @@ def read_json(path: str | Path, default: Any = None) -> Any:
         return default
 
 
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """返回既有文件的 (st_dev, st_ino)，用于识别硬链接或同 inode 别名。"""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def validate_output_targets(input_paths: list[Path], outputs: dict[str, Path]) -> None:
+    """写入前拒绝输出与输入重合、输出互为别名以及输出目录类型冲突。"""
+    input_real: dict[str, Path] = {}
+    input_inode: dict[tuple[int, int], Path] = {}
+    for raw in input_paths:
+        path = Path(raw)
+        input_real[os.path.realpath(path)] = path
+        inode = _file_identity(path)
+        if inode is not None:
+            input_inode[inode] = path
+    seen_outputs: dict[str, tuple[str, tuple[int, int] | None]] = {}
+    for name, raw in outputs.items():
+        target = Path(raw)
+        # 逐级检查输出目录：任一层已存在普通文件即视为目录冲突。
+        for ancestor in (target.parent, *target.parent.parents):
+            if ancestor.exists():
+                if not ancestor.is_dir():
+                    raise ValueError(f"输出 {name} 的目录路径与已存在普通文件冲突: {ancestor}")
+                break
+        if target.exists() and not target.is_file():
+            raise ValueError(f"输出 {name} 不是普通文件路径: {target}")
+        real = os.path.realpath(target)
+        if real in input_real:
+            raise ValueError(f"输出 {name} 与输入路径重合: {target}")
+        inode = _file_identity(target)
+        if inode is not None and inode in input_inode:
+            raise ValueError(f"输出 {name} 与输入文件同 inode: {target}")
+        for other_name, (other_real, other_inode) in seen_outputs.items():
+            if real == other_real or (inode is not None and inode == other_inode):
+                raise ValueError(f"输出 {name} 与输出 {other_name} 互为别名")
+        seen_outputs[name] = (real, inode)
+
+
 def atomic_write_json(path, payload, **json_options):
     """在同目录写入完整 JSON 后原子替换；调用方可指定原有编码格式。"""
     options = json_options or {"sort_keys": True, "separators": (",", ":")}

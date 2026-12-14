@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -90,15 +91,42 @@ struct ObservationFrameRecord {
     GrayImageView heldout_gray_image; // 下采样评估灰度图（例如 1/2 分辨率，fx/fy/cx/cy 已同步缩放）
 };
 
+// 每次因果回放独立检查流顺序，避免把同一扫描或未来帧的证据用于留出预测。
+class ObservationFrameOrder {
+  public:
+    void validate_and_advance(const ObservationFrameRecord &frame) {
+        // 未触发关键帧的扫描允许编号为零，不改变上一个真实关键帧编号。
+        if (frame.keyframe_id != 0 && frame.keyframe_id <= last_keyframe_id_) {
+            throw std::invalid_argument("观测流非零关键帧编号必须严格递增（禁止重复或倒序）");
+        }
+        if (has_previous_ && frame.stamp_ns <= last_stamp_ns_) {
+            throw std::invalid_argument("观测流时间戳必须严格递增（禁止重复或倒序）");
+        }
+        if (has_previous_ && frame.scan_seq <= last_scan_seq_) {
+            throw std::invalid_argument("观测流 scan_seq 必须严格递增（禁止重复、倒退或归零）");
+        }
+        if (frame.keyframe_id != 0) last_keyframe_id_ = frame.keyframe_id;
+        last_stamp_ns_ = frame.stamp_ns;
+        last_scan_seq_ = frame.scan_seq;
+        has_previous_ = true;
+    }
+
+  private:
+    uint64_t last_keyframe_id_ = 0;
+    int64_t last_stamp_ns_ = 0;
+    uint64_t last_scan_seq_ = 0;
+    bool has_previous_ = false;
+};
+
 namespace detail {
 
-// 视觉块灰度 ROI 边长与半宽：以投影像素为中心裁剪有界 48x48 区域供多视角光度采样。
+// 默认以投影像素为中心裁剪 48x48 区域供多视角光度采样。
 inline constexpr int kVisualPatchRoiExtent = 48;
-inline constexpr int kVisualPatchRoiHalfExtent = kVisualPatchRoiExtent / 2;
 
 // 围绕视觉块投影中心从整幅灰度图裁剪有界 ROI；图像无效或中心越界时返回空视图并把原点归零。
 inline GrayImageView crop_visual_patch_roi(const GrayImageView &image,
-                                          const Eigen::Vector2d &uv_px, int &x0, int &y0) {
+                                          const Eigen::Vector2d &uv_px, int &x0, int &y0,
+                                          int extent = kVisualPatchRoiExtent) {
     x0 = 0;
     y0 = 0;
     GrayImageView roi;
@@ -109,12 +137,12 @@ inline GrayImageView crop_visual_patch_roi(const GrayImageView &image,
         v > static_cast<double>(image.height - 1)) {
         return roi;
     }
-    const int max_x0 = std::max(0, image.width - kVisualPatchRoiExtent);
-    const int max_y0 = std::max(0, image.height - kVisualPatchRoiExtent);
-    x0 = std::clamp(static_cast<int>(std::floor(u)) - kVisualPatchRoiHalfExtent, 0, max_x0);
-    y0 = std::clamp(static_cast<int>(std::floor(v)) - kVisualPatchRoiHalfExtent, 0, max_y0);
-    const int x1 = std::min(image.width, x0 + kVisualPatchRoiExtent);
-    const int y1 = std::min(image.height, y0 + kVisualPatchRoiExtent);
+    const int max_x0 = std::max(0, image.width - extent);
+    const int max_y0 = std::max(0, image.height - extent);
+    x0 = std::clamp(static_cast<int>(std::floor(u)) - extent / 2, 0, max_x0);
+    y0 = std::clamp(static_cast<int>(std::floor(v)) - extent / 2, 0, max_y0);
+    const int x1 = std::min(image.width, x0 + extent);
+    const int y1 = std::min(image.height, y0 + extent);
     roi.width = x1 - x0;
     roi.height = y1 - y0;
     roi.intensities.reserve(static_cast<size_t>(roi.width) * static_cast<size_t>(roi.height));

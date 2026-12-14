@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-15 本地盘点。多视角表面优化实验 `exp/multiview-surface-refinement` 基于已提交的 `exp/unified-surface-observation @ 7e4bc58`。用[离线入口](scripts/eval_multiview_surface_refinement.py)读取只读观测流，对照四组优化与两种位姿源。按建图准入重新评分后，纯激光组的联合损失最低。详见[第一轮验收报告](experiments/multiview-surface-refinement/REPORT.md)。本轮未提交或合入，下面保留历史盘点。
+
 > 2026-12-14 本地盘点。固定集成基线为 `main @ 20019d7`。`exp/unified-surface-observation` 基于 `refactor/slam-frontend-and-surface-core @ 3f4555a`，Stage 1 仍为未提交的工作树改动。[第 4 轮审查报告](experiments/unified-surface-observation/REPORT.md)记录了 `M3DGR_Dynamic01` 两组轨迹、3,062 条自由射线与四臂留出评分的复核结果。本轮工作树签认 `APPROVE`，P0、P1 均为 0。用[离线评测入口](scripts/eval_unified_surface_observations.py)复算时，正式评分默认要求同一次运行的清单。历史实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文历史状态按各节日期保留。[中文简版入口](README_zh.md)
 
 使用 `scripts/run_dynanav_native_exploration.sh --frontend live_frontend --frontend-prefix <安装目录> --verified-map-bridge` 选择实验前端和地图桥。相对安装路径从调用目录解析。启动器按运行隔离 LVFT，采集端以传感器时钟发送带时间戳的实际控制向量，控制前匹配同戳定位健康回执。默认前端仍为 `fast_livo2`。当前证据限于单测、离线回放和真实 LIO 录包片段。
