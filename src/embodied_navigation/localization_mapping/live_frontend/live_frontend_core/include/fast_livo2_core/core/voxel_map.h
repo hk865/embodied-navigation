@@ -235,6 +235,9 @@ class VoxelMapManager {
     size_t dyn_nis_pts_ = 0;
     size_t static_kept_pts_ = 0;
     size_t ghost_planes_evicted_ = 0;
+    // 仅用于回放核对末轮非零信息行及同源分流，不参与状态更新。
+    std::vector<size_t> matched_sources_;
+    size_t matched_dynamic_ = 0, retired_cells_ = 0;
     int current_frame_id_ = 0;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
     std::unordered_map<VOXEL_LOCATION, VoxelOctoTree *> voxel_map_;

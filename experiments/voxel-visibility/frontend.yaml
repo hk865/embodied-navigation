@@ -1,0 +1,141 @@
+/**:
+  ros__parameters:
+    common:
+      img_en: 1
+      allow_lio_only: false
+      allow_ouster_lidar: true
+      require_complete_imu: true
+      complete_scan_watermark: false
+      lidar_en: 1
+      lid_topic: /livox/mid360/points
+      imu_topic: /livox/mid360/imu_mps2
+      img_topic: /camera/color/image_raw
+      ros_driver_bug_fix: false
+      use_gps: false
+    extrin_calib:
+      extrinsic_T:
+      - -0.011
+      - -0.02329
+      - 0.04412
+      extrinsic_R:
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 1.0
+      Rcl:
+      - 0.0722207
+      - -0.9973866
+      - -0.0020542
+      - 0.5210047
+      - 0.0394820
+      - -0.8526402
+      - 0.8504930
+      - 0.0605080
+      - 0.5224945
+      Pcl:
+      - -0.0442358
+      - -0.4117118
+      - 0.1685679
+    time_offset:
+      imu_time_offset: 0.0
+      img_time_offset: 0.0
+      exposure_time_init: 0.0
+    preprocess:
+      point_filter_num: 1
+      filter_size_surf: 0.1
+      lidar_type: 3
+      feature_extract_enabled: false
+      scan_line: 4
+      blind: 0.5
+      hilti_en: false
+    imu:
+      imu_en: true
+      imu_int_frame: 30
+      acc_cov: 0.5
+      gyr_cov: 0.3
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      ba_bg_est_en: true
+      gravity_est_en: true
+      stationary_initialization_en: false
+    lio:
+      max_iterations: 5
+      dept_err: 0.02
+      beam_err: 0.05
+      min_eigen_value: 0.0025
+      voxel_size: 0.5
+      max_layer: 2
+      max_points_num: 50
+      layer_init_num:
+      - 5
+      - 5
+      - 5
+      - 5
+      - 5
+    vio:
+      max_iterations: 5
+      img_point_cov: 100
+      outlier_threshold: 100
+      patch_size: 8
+      patch_pyrimid_level: 4
+      normal_en: true
+      raycast_en: false
+      inverse_composition_en: false
+      exposure_estimate_en: true
+      inv_expo_cov: 0.1
+      grid_size: 5
+      grid_n_height: 17
+    local_map:
+      map_sliding_en: true
+      half_map_size: 100
+      sliding_thresh: 8.0
+    uav:
+      imu_rate_odom: false
+      gravity_align_en: true
+    publish:
+      dense_map_en: true
+      pub_effect_point_en: true
+      pub_plane_en: false
+      pub_scan_num: 1
+      blind_rgb_points: 0.0
+      publish_base_tf: true
+      post_vio_odometry_en: true
+      odom_frame: camera_init
+      base_frame: livox_frame
+      child_frame: livox_frame
+    evo:
+      pose_output_en: false
+      seq_name: m3dgr_livo_preview
+    pcd_save:
+      pcd_save_en: false
+      type: 0
+      filter_size_pcd: 0.15
+      interval: -1
+    image_save:
+      img_save_en: false
+      interval: 1
+    backend:
+      snapshot_directory: ""
+      queue_capacity: 64
+      max_points: 8192
+      max_ready_directories: 256
+      min_interval_s: 0.5
+      max_interval_s: 1.0
+      min_translation_m: 0.8
+      min_rotation_rad: 0.2
+    use_sim_time: false
+    live_map:
+      frontend_features_shm: ""
+    control:
+      soft_zupt_enabled: true
+    unified_map:
+      selection_enabled: true
+      max_selected: 320
+      chi2_gate: 16.0
+      zupt_enabled: false
+      dynamic_split_enabled: true

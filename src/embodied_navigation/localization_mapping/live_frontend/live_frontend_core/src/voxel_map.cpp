@@ -722,6 +722,11 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
             EKF_stop_flg = true;
             // 在收敛步使用先验位姿协方差与更新后残差+物理距离下限评估马氏外点，防止后验协方差过小或树冠/路沿粗糙度误判。
+            matched_sources_.clear();
+            for (int i = 0; i < effct_feat_num_; ++i) {
+                if (Hsub_T_R_inv.col(i).squaredNorm() > 0.)
+                    matched_sources_.push_back(ptpl_list_[i].diag_source_index_);
+            }
             pv_nis_outlier_.assign(pv_list_.size(), 0);
             if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
                 const Eigen::Matrix<double, 6, 6> P_prior = state_propagat.cov.block<6, 6>(0, 0);
@@ -1061,6 +1066,7 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
                                                      uint64_t calibration_revision) {
     static_pv_list_.clear();
     dynamic_points_world_.clear();
+    matched_dynamic_ = retired_cells_ = 0;
     if (!unified_dynamic_split_enabled_ || pv_list_.size() < 24) {
         static_pv_list_ = pv_list_;
         static_kept_pts_ += static_pv_list_.size();
@@ -1081,6 +1087,11 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
         sensor_origin_W, points_W, box_excluded, pv_nis_outlier_,
         stamp_ns, pose_valid, extrinsic_valid, calibration_revision);
 
+    retired_cells_ = split.newly_evicted_centers_W.size();
+    // 有框时求解后会压紧点表，旧下标失效。本对照不启用外部框。
+    if (!live_frame_.hasBoxes()) {
+        for (const auto i : matched_sources_) matched_dynamic_ += split.is_dynamic[i] != 0;
+    }
     static_pv_list_.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         if (split.is_dynamic[i] != 0) {

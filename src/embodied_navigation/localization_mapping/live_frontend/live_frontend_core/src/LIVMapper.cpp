@@ -1147,14 +1147,17 @@ void LIVMapper::handleLIO() {
     const bool rev_pose_valid = _state.pos_end.allFinite() && _state.rot_end.allFinite();
     const uint64_t rev_calib_rev =
         voxelmap_manager->unified_reversible_map_.current_metadata().calibration_revision;
+    const double split_start = omp_get_wtime();
+    const auto evicted_before = voxelmap_manager->ghost_planes_evicted_;
     voxelmap_manager->SeparateDynamicAndStaticPoints(
         sensor_origin_W, rev_scan_ns, rev_pose_valid, true, rev_calib_rev);
+    const double split_ms = (omp_get_wtime() - split_start) * 1000.;
     if (voxelmap_manager->static_pv_list_.size() >= 20) {
         voxelmap_manager->UpdateVoxelMap(voxelmap_manager->static_pv_list_);
     }
     _pv_list = voxelmap_manager->static_pv_list_;
 
-    if (pubDynamicCloud && !voxelmap_manager->dynamic_points_world_.empty()) {
+    if (pubDynamicCloud) {
         PointCloudXYZI dyn_cloud(voxelmap_manager->dynamic_points_world_.size(), 1);
         for (size_t di = 0; di < voxelmap_manager->dynamic_points_world_.size(); ++di) {
             const auto &dp = voxelmap_manager->dynamic_points_world_[di];
@@ -1255,6 +1258,16 @@ void LIVMapper::handleLIO() {
     }
 
     double t4 = omp_get_wtime();
+    if (pub_effect_point_en && !frame.hasBoxes()) {
+        const auto &vm = *voxelmap_manager;
+        RCLCPP_INFO(node->get_logger(),
+                    "[VOXEL_VIS] stamp_ns=%ld rows=%zu used=%zu conflict=%zu dynamic=%zu "
+                    "retired=%zu evicted=%zu split_ms=%.4f lio_ms=%.4f",
+                    static_cast<long>(sec2Stamp(LidarMeasures.last_lio_update_time).nanoseconds()),
+                    vm.ptpl_list_.size(), vm.matched_sources_.size(), vm.matched_dynamic_,
+                    vm.dynamic_points_world_.size(), vm.retired_cells_,
+                    vm.ghost_planes_evicted_ - evicted_before, split_ms, (t4 - t0) * 1000.);
+    }
 
     if (voxelmap_manager->config_setting_.map_sliding_en) {
         voxelmap_manager->mapSliding();
@@ -2731,7 +2744,7 @@ void LIVMapper::publish_effect_world(
     }
     sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
     pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
-    laserCloudFullRes3.header.stamp = this->node->get_clock()->now();
+    laserCloudFullRes3.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     laserCloudFullRes3.header.frame_id = odom_frame;
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
