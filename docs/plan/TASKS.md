@@ -44,6 +44,7 @@
 | 分支 | owner | 现场 SHA / 状态 | merge-base | 职责 | 当前状态 | 后续处置 / 前置条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `main` | 用户 | `20019d7` | 自身 | 唯一固定集成/发布基线 | 已含 Phase 1–5 统一底座、Wave 0–3 正交重构与纯提醒无门禁方案 | 仅接收独立验证、审阅通过的成果；合并/推送由用户执行 |
+| `exp/adaptive-voxel-surfaces` | Codex | 父提交 `exp/temporal-visibility @ c527e65` | 与 main 为 `20019d7` | 验证激光几何和纹理支持的体素内多面分离能否减少混面与误拆 | `experiments/adaptive-voxel-surfaces/REPORT.md`，复盘日 2026-12-14 | 供统一地图和 LIVO 前端评估，独立验收后决定是否转功能分支供 main 审阅 |
 | `exp/static-map-feedback` | Codex | 父提交 `exp/temporal-visibility @ 72d2a73` | 与 main 为 `20019d7` | 统一图已验证表面能否改善后续实时配准 | `experiments/static-map-feedback/REPORT.md` @ `28f11fd`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，见[前端对照](../../experiments/temporal-visibility/REPORT.md#三个前端分支的同输入对照)，建议核准后归档，暂不转功能分支或合入 main |
 | `exp/filtered-livo-replay` | Codex | 父提交 `exp/temporal-visibility @ 72d2a73` | 与 main 为 `20019d7` | 用首遍延迟标签重放原始传感器，测量动静过滤对定位的收益 | `experiments/filtered-livo-replay/REPORT.md` @ `388e88e`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，见[前端对照](../../experiments/temporal-visibility/REPORT.md#三个前端分支的同输入对照)，建议核准后归档，暂不转功能分支或合入 main |
 | `exp/retractable-lag-smoothing` | Codex | 父提交 `exp/temporal-visibility @ 72d2a73` | 与 main 为 `20019d7` | 固定滞后窗口内撤销匹配项并重解状态，检验精度、代价及退化边界 | `experiments/retractable-lag-smoothing/REPORT.md` @ `abb3d13`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，见[前端对照](../../experiments/temporal-visibility/REPORT.md#三个前端分支的同输入对照)，建议核准后归档，暂不转功能分支或合入 main |
