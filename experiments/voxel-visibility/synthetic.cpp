@@ -1,29 +1,7 @@
-#include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
+#include "ray_scene.hpp"
 
-#include <algorithm>
-#include <array>
-#include <string>
-#include <cmath>
-#include <iostream>
-#include <random>
-#include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
-
-using namespace embodied_navigation::unified_map;
 namespace {
-using Vec = Eigen::Vector3d;
-using Cloud = std::vector<Vec>;
-using Cells = std::unordered_set<VoxelKey, VoxelKeyHash>;
-constexpr double side = 0.25, panel_x = 2.125;
-const Vec sensor(0.125, 0.125, 0.125);
-
-// 评分另按公开的 25 厘米世界格约定计算索引，不读取过滤器内部状态。
-VoxelKey key(const Vec &p) {
-    auto k = [](double x) { return static_cast<int64_t>(std::floor(x / side)); };
-    return {k(p.x()), k(p.y()), k(p.z())};
-}
-
+using namespace ray_scene;
 struct Replay {
     RealtimeDynamicFilter filter;
     int step = 0;
@@ -61,13 +39,6 @@ void minimal() {
     }
 }
 
-struct Scene {
-    const char *name;
-    double speed;
-    double wall_x = 6.125;
-    bool cold = false, pose_error = false, post = false;
-};
-
 struct Stats {
     int foreground = 0, admitted = 0, background = 0, rejected = 0;
     int vacated = 0, initially_left = 0, left5 = 0, left20 = 0;
@@ -92,53 +63,15 @@ struct Exposure {
     bool left = false;
 };
 
-struct Sample {
-    std::array<int,3> seeds;
-    double half_width, phase;
-};
-
 void simulate(const Scene &scene, const Sample &sample, int seed, Stats &stats) {
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<double> jitter(-0.012, 0.012), error(-0.009, 0.009);
     Replay replay;
     std::unordered_map<VoxelKey,Exposure,VoxelKeyHash> seen;
     Cells live, ever, retired;
     std::unordered_map<VoxelKey,int,VoxelKeyHash> stationary;
-    const double initial = (scene.cold ? 0.0 : -2.25) + sample.phase;
-    const int pre = scene.cold ? 0 : 8;
-    const int steps = pre + int(std::ceil((2.25-initial)*10/scene.speed)) + 22;
-    for (int k=0; k<steps; ++k) {
-        const double y = initial + scene.speed * std::max(0,k-pre) * 0.1;
-        const Vec offset = scene.pose_error ? Vec(0.035*std::sin(k*0.9),0.012*std::cos(k),0)
-                                            : Vec::Zero();
-        Cloud points;
-        // 真值 0 为平板，1 为背墙，2 为地面，4 为立柱。多种背景在同格时保留全部类别。
-        std::vector<int> truth;
-        Cells visible;
-        // 每格四束，按投影到前景深度的截面发射。取地面、墙面和移动平板中最近的交点。
-        for (int i=-14; i<14; ++i) for (int j=-11; j<9; ++j) {
-            const Vec q(panel_x, (i+0.5)*side/2+jitter(rng), (j+0.5)*side/2+jitter(rng));
-            const Vec d = q-sensor;
-            const double floor_t = d.z()<0 ? (-1.125-sensor.z())/d.z() : 1000.;
-            double t = std::min(floor_t, (scene.wall_x-sensor.x())/d.x());
-            int source = floor_t == t ? 2 : 1;
-            if (scene.post) {
-                const double scale = (3.125-sensor.x())/d.x();
-                const Vec hit = sensor + d*scale;
-                if (hit.y()>=0.216 && hit.y()<0.296 && hit.z()<0.75 && scale<t) {
-                    t = scale;
-                    source = 4;
-                }
-            }
-            const bool front = t>1 && std::abs(q.y()-y)<sample.half_width && q.z()>=-1. && q.z()<0.75;
-            Vec p = sensor + d*(front ? 1.0 : t) + error(rng)*d.normalized() + offset;
-            points.push_back(p);
-            truth.push_back(front ? 0 : source);
-            if (front) {
-                if (!(key(p)==key(q))) throw std::logic_error("foreground crossed reference cell");
-                seen.try_emplace(key(q));
-            } else if (t>1) visible.insert(key(q));
-        }
+    generate(scene, sample, seed, [&](int k, double y, const Vec &origin, const Cloud &points,
+                                      const std::vector<int> &truth, const Cells &visible) {
+        for (size_t i=0; i<points.size(); ++i)
+            if (truth[i]==0) seen.try_emplace(key(points[i]));
         // 旧格已完全离开真值平板且至少一束光穿过该格原深度时启动计时。
         for (auto &[cell,e] : seen) {
             if (e.start<0 && y-sample.half_width >= (cell.y+1)*side && visible.count(cell)) {
@@ -148,7 +81,7 @@ void simulate(const Scene &scene, const Sample &sample, int seed, Stats &stats) 
                 stats.initially_left += e.left;
             }
         }
-        auto split = replay.scan(points, sensor + offset);
+        auto split = replay.scan(points, origin);
         for (size_t i=0; i<points.size(); ++i) {
             const auto cell = key(points[i]);
             if (truth[i]==0) {
@@ -179,9 +112,9 @@ void simulate(const Scene &scene, const Sample &sample, int seed, Stats &stats) 
             if (age==5) stats.left5 += e.left;
             if (age==20) stats.left20 += e.left;
         }
-    }
+    });
     for (auto &[cell,e] : seen) {
-        if (e.start<0 || steps-e.start<=20 || stationary.count(cell))
+        if (e.start<0 || replay.step-e.start<=20 || stationary.count(cell))
             throw std::logic_error("incomplete or mixed target cell");
     }
     stats.ever += ever.size();
@@ -199,20 +132,17 @@ void simulate(const Scene &scene, const Sample &sample, int seed, Stats &stats) 
 } // 匿名命名空间
 
 int main(int argc, char **argv) {
+    using namespace ray_scene;
     if (argc>2 || (argc==2 && std::string(argv[1])!="holdout")) {
         std::cerr << "usage: synthetic [holdout]\n";
         return 2;
     }
-    const Sample sample = argc==2 ? Sample{{23,68,101}, 0.23, 0.042}
-                                  : Sample{{17,42,87}, 0.27, 0.0};
+    const Sample sample = argc==2 ? holdout : Sample{{17,42,87}, 0.27, 0.0};
     if (argc==1) minimal();
     std::cout << "scene,front,kept,static,rejected,vacated,initial,left5,left20,cleared20,"
                  "median_frames,p95_frames,static_cells,static_evictions,ever,"
                  "wall_evictions,floor_evictions,post_evictions,mixed_evictions\n";
-    for (const auto &scene : std::vector<Scene>{
-             {"fast",1.6}, {"slow",0.5}, {"creep",0.1}, {"cold",0.5,6.125,true},
-             {"near",0.5,2.425}, {"drift",0.5,2.5,false,true},
-             {"post",0.5,6.125,false,false,true}}) {
+    for (const auto &scene : scenes) {
         Stats stats;
         for (int seed : sample.seeds) simulate(scene,sample,seed,stats);
         if (stats.initially_left != stats.left20 + int(stats.latency.size()))
