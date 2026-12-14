@@ -318,6 +318,7 @@ class LIVMapper {
     size_t window_count_ = 0, window_keyframes_ = 0, window_cameras_ = 0;
     size_t window_confirmed_ = 0, window_dynamic_ = 0, window_unknown_ = 0;
     size_t window_patches_ = 0, window_trials_ = 0;
+    size_t geometry_splits_ = 0, texture_splits_ = 0, deferred_points_ = 0;
     double window_ms_ = 0.0;
     size_t unified_zupt_fired_ = 0;
     size_t unified_zupt_cv_blocked_ = 0;

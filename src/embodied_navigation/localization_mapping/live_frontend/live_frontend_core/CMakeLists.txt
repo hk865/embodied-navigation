@@ -89,6 +89,7 @@ add_library(live_frontend_core SHARED
   ../../unified_map_core/src/temporal_visibility.cpp
   ../../unified_map_core/src/temporal_texture.cpp
   ../../unified_map_core/src/visibility_commit.cpp
+  ../../unified_map_core/src/adaptive_surface.cpp
   src/live_control.cpp
   src/IMU_Processing.cpp
   src/frame.cpp

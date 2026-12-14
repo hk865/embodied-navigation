@@ -159,6 +159,9 @@ LIVMapper::~LIVMapper() {
                     window_count_, window_keyframes_, window_cameras_, window_confirmed_,
                     window_dynamic_, window_unknown_, window_trials_, window_patches_, window_ms_);
         const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
+        RCLCPP_INFO(node->get_logger(),
+                    "[SURFACES] geometry_splits=%zu texture_splits=%zu deferred_points=%zu",
+                    geometry_splits_,texture_splits_,deferred_points_);
         const auto rev_sum = voxelmap_manager->unified_reversible_map_.lifecycle_summary();
         RCLCPP_INFO(
             this->node->get_logger(),

@@ -1,6 +1,6 @@
 // 在仓库根目录以 Bash 复现，RUN_DIR 为已核对挂载的独立数据卷运行目录。
 // core=src/embodied_navigation/localization_mapping/unified_map_core
-// TMPDIR="$RUN_DIR" g++ -pipe -std=c++17 -O2 -DNDEBUG -I/usr/include/eigen3 -I"$core/include" tests/unit/test_visibility_commit.cpp "$core"/src/{reversible_voxel_map,temporal_visibility,temporal_texture,visibility_commit}.cpp -o "$RUN_DIR/check_commit"
+// TMPDIR="$RUN_DIR" g++ -pipe -std=c++17 -O2 -DNDEBUG -I/usr/include/eigen3 -I"$core/include" tests/unit/test_visibility_commit.cpp "$core"/src/{reversible_voxel_map,temporal_visibility,temporal_texture,visibility_commit,adaptive_surface}.cpp -o "$RUN_DIR/check_commit"
 // "$RUN_DIR/check_commit"
 
 #include "embodied_navigation/unified_map_core/visibility_commit.hpp"

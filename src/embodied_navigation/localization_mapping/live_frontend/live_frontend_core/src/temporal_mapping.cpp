@@ -63,6 +63,9 @@ void LIVMapper::commitVisibility() {
     window_confirmed_ += delayed->confirmed_W.size();
     window_dynamic_ += delayed->dynamic_W.size();
     window_unknown_ += delayed->unknown;
+    geometry_splits_ += delayed->geometry_splits;
+    texture_splits_ += delayed->texture_splits;
+    deferred_points_ += delayed->deferred_points;
     window_trials_ += delayed->patch_trials;
     window_patches_ += delayed->patches;
 

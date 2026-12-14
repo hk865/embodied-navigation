@@ -1,11 +1,112 @@
 #include "embodied_navigation/unified_map_core/visibility_commit.hpp"
-#include "embodied_navigation/unified_map_core/temporal_texture.hpp"
+#include "embodied_navigation/unified_map_core/adaptive_surface.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <limits>
 
 namespace embodied_navigation::unified_map {
+
+
+namespace {
+
+using Vec = Eigen::Vector3d;
+using Plane = UnifiedReversibleMap::AssociationPlane;
+using Planes = std::vector<Plane>;
+
+// 每个提交只读一次现存面，按修订后的中心重建临时索引。格号是查找键，编号跟随面。
+struct FrameIndex {
+    std::unordered_map<uint64_t,Planes> bins;
+    std::unordered_set<uint64_t> occupied;
+
+    explicit FrameIndex(const UnifiedReversibleMap &map) {
+        const auto prior = map.association_planes();
+        bins.reserve(prior.size());
+        occupied.reserve(prior.size());
+        for (const auto &p : prior) {
+            bins[UnifiedReversibleMap::pack_grid_surface_id(p.center)].push_back(p);
+            occupied.insert(p.id);
+        }
+    }
+
+    // 旧格号使用最高位。新子面仅从低半区单调分配，避让其他来源显式写入的编号。
+    uint64_t allocate(uint64_t grid, uint64_t &next) {
+        if (occupied.insert(grid).second) return grid;
+        while (!occupied.insert(next).second) ++next;
+        return next++;
+    }
+};
+
+double cost(const SurfacePart &part, const Plane &plane, const std::vector<Vec> &points) {
+    const auto &g = part.geometry;
+    const Vec center = g.valid ? g.centroid : points[part.indices.front()];
+    if (!plane.reliable) return (center-plane.center).norm();
+    double total = 0.;
+    for (size_t i : part.indices) total += std::abs(plane.normal.dot(points[i]-plane.center));
+    const double angle = g.valid && g.spectral_gap >= 1e-4 ?
+        1.-std::abs(g.normal.dot(plane.normal)) : 0.;
+    return total / part.indices.size() + 0.10*angle;
+}
+
+// 对两组与两个历史面比较两种一一指派的总代价，禁止一帧给同一个面两次命中。
+std::vector<uint64_t> assign(const std::vector<SurfacePart> &parts, const std::vector<Vec> &points,
+                             uint64_t grid, FrameIndex &index, uint64_t &next) {
+    std::vector<uint64_t> ids(parts.size(),0);
+    auto &old = index.bins[grid];
+    if (old.empty()) {
+        for (auto &id : ids) id = index.allocate(grid,next);
+    } else if (old.size()==1) {
+        size_t best = 0;
+        if (parts.size()==2) {
+            if (cost(parts[1],old[0],points) < cost(parts[0],old[0],points)) best = 1;
+            ids[1-best] = index.allocate(grid,next);
+        }
+        ids[best] = old[0].id;
+    } else {
+        // 后端修订可把多个原格的面移进同一个格。只有两面均能区分时才更新。
+        double best = std::numeric_limits<double>::infinity(), second = best;
+        for (const auto &a : old) {
+            const double left = cost(parts[0],a,points);
+            for (const auto &b : old) {
+                if (parts.size()==1 ? a.id!=b.id : a.id==b.id) continue;
+                const double sum = left + (parts.size()==2 ? cost(parts[1],b,points) : 0.);
+                if (sum<best) {
+                    second = best;
+                    best = sum;
+                    ids[0] = a.id;
+                    if (parts.size()==2) ids[1] = b.id;
+                } else second = std::min(second,sum);
+            }
+        }
+        if (second-best < 0.01 || best > 0.04 * parts.size())
+            std::fill(ids.begin(),ids.end(),0);
+    }
+    return ids;
+}
+
+// 清退事件来自较小的动态体素。多面时只接受该体素内唯一受支撑的光束交点。
+// 更远测距和遮挡余量仍由统一图逐面检查，模棱两可的射线不扣任何面。
+uint64_t clear_target(const ClearedRayEvidence &ray, const Planes &old) {
+    if (old.size()==1) return old[0].id;
+    uint64_t result = 0;
+    const Vec segment = ray.ray_hit_W-ray.origin_W;
+    for (const auto &p : old) {
+        if (!p.reliable) continue;
+        const double den = p.normal.dot(segment);
+        if (std::abs(den)<1e-6) continue;
+        const double t = p.normal.dot(p.center-ray.origin_W) / den;
+        if (t<=0. || t>=1.) continue;
+        const Vec hit = ray.origin_W + t*segment;
+        if ((hit-ray.voxel_center_W).cwiseAbs().maxCoeff() > 0.125 ||
+            (hit-p.center).norm() > p.radius) continue;
+        if (result) return 0;
+        result = p.id;
+    }
+    return result;
+}
+
+} // namespace
 
 bool PendingScan::attach_camera(VisualPatchEvidence image) {
     if (image.stamp_ns != scan.stamp_ns) return false;
@@ -62,6 +163,8 @@ std::optional<CommittedScan> VisibilityCommitQueue::push(PendingScan frame, Unif
     batch.keyframe_id = next_id_++;
     batch.stamp_ns = output.stamp_ns;
     batch.T_W_I = pose;
+    batch.association_snapshot = meta.snapshot_id;
+    FrameIndex index(map);
     batch.calibration_revision = center.calibration_revision;
     const Eigen::Isometry3d inverse = pose.inverse();
     if (output.keyframe) {
@@ -73,18 +176,22 @@ std::optional<CommittedScan> VisibilityCommitQueue::push(PendingScan frame, Unif
         }
         std::map<uint64_t, std::vector<size_t>> groups;
         for (size_t i : kept) groups[UnifiedReversibleMap::pack_grid_surface_id(points[i])].push_back(i);
-        const size_t stride = std::max<size_t>(1, (groups.size() + 511) / 512);
-        size_t group_index = 0;
-        for (const auto &[id, indices] : groups) {
-            auto &surface = batch.lidar_clusters.emplace_back();
-            surface.surface_id = id;
-            Cluster10d stats;
-            for (size_t i : indices) {
-                surface.points_I.emplace_back(inverse * points[i]);
-                stats.add_point(points[i]);
-            }
-            // 沿用有界正射线历史，保留位姿修订的原始重放依据。
-            if (group_index++ % stride == 0) {
+
+        PartitionCounts counts;
+        for (const auto &[grid, indices] : groups) {
+            auto parts = partition_surfaces(points,indices,views,decision->hit_masks,&counts);
+            const auto ids = assign(parts,points,grid,index,next_surface_id_);
+            for (size_t j=0;j<parts.size();++j) {
+                auto &part = parts[j];
+                const uint64_t id = ids[j];
+                if (!id) {
+                    output.deferred_points += part.indices.size();
+                    continue;
+                }
+                auto &surface = batch.lidar_clusters.emplace_back();
+                surface.surface_id = id;
+                for (size_t i : part.indices) surface.points_I.emplace_back(inverse * points[i]);
+                // 每个已提交子面保留独立命中，入库时与同帧点簇合并计票。
                 auto &hit = batch.rays.emplace_back();
                 hit.keyframe_id = batch.keyframe_id;
                 hit.stamp_ns = batch.stamp_ns;
@@ -92,29 +199,25 @@ std::optional<CommittedScan> VisibilityCommitQueue::push(PendingScan frame, Unif
                 hit.origin_I = inverse * center.scan.origin_W;
                 hit.hit_point_I = surface.points_I.front();
                 hit.calibration_revision = batch.calibration_revision;
-            }
-            // 纹理只作同面证据，不重复增加占据权重。
-            if (!views[3] || indices.size() < 5) continue;
-            const auto plane = stats.eigen_geometry();
-            if (!plane.valid || plane.spectral_gap < 1e-4 || plane.eigenvalues_asc[0] > 0.08 * 0.08)
-                continue;
-            const auto dist = [&](size_t i) { return (points[i] - plane.centroid).squaredNorm(); };
-            const auto best = *std::min_element(indices.begin(), indices.end(),
-                [&](size_t a, size_t b) { return dist(a) < dist(b); });
-            ++output.patch_trials;
-            auto checked = verify_texture(views, decision->hit_masks[best], points[best], plane.normal);
-            if (checked) {
-                checked->keyframe_id = batch.keyframe_id;
-                batch.visual_patches.emplace_back(id, std::move(*checked));
-                ++output.patches;
+                if (part.patch) {
+                    part.patch->keyframe_id = batch.keyframe_id;
+                    batch.visual_patches.emplace_back(id,std::move(*part.patch));
+                    ++output.patches;
+                }
             }
         }
+        output.geometry_splits = counts.geometry_splits;
+        output.texture_splits = counts.texture_splits;
+        output.patch_trials = counts.trials;
     }
 
     for (const auto &cr : center.cleared) {
+        const auto grid = UnifiedReversibleMap::pack_grid_surface_id(cr.voxel_center_W);
+        const uint64_t id = clear_target(cr,index.bins[grid]);
+        if (!id) continue;
         auto &ray = batch.rays.emplace_back();
         ray.keyframe_id = batch.keyframe_id;
-        ray.surface_id = UnifiedReversibleMap::pack_grid_surface_id(cr.voxel_center_W);
+        ray.surface_id = id;
         ray.stamp_ns = cr.stamp_ns;
         ray.origin_I = inverse * cr.origin_W;
         ray.hit_point_I = inverse * cr.ray_hit_W;

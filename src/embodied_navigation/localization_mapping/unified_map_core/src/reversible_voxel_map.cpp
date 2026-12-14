@@ -152,6 +152,9 @@ void UnifiedReversibleMap::recompute_lidar_geometry_locked(InternalSurface &surf
         surf.voxel_key = voxel_of(surf.center_W);
     }
     const auto summary = agg.eigen_geometry(5);
+    surf.plane_supported = summary.valid && summary.spectral_gap >= config_.min_spectral_gap;
+    // 用面内二阶矩估计可见支撑半径，避免无限延长平面吸收邻面穿空射线。
+    surf.support_radius = 2.5 * std::sqrt(summary.eigenvalues_asc.tail<2>().sum());
     if (!summary.valid) {
         return;
     }
@@ -244,9 +247,20 @@ void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const Ra
     }
 }
 
+std::vector<UnifiedReversibleMap::AssociationPlane> UnifiedReversibleMap::association_planes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<AssociationPlane> out;
+    out.reserve(surfaces_.size());
+    for (const auto &[id,s] : surfaces_) {
+        out.push_back({id,s.center_W,s.normal_W,s.support_radius,s.plane_supported && !s.needs_split});
+    }
+    return out;
+}
+
 void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch) {
     std::lock_guard<std::mutex> lock(mutex_);
     // 不可靠位姿或标定失效的关键帧只做跳过隔离，不写入长期/活跃统计以免污染历史地图。
+    if (batch.association_snapshot && *batch.association_snapshot != meta_.snapshot_id) return;
     if (!batch.pose_valid || !batch.extrinsic_valid ||
         batch.calibration_revision != meta_.calibration_revision) {
         return;
@@ -399,6 +413,10 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
                     }
                 }
             }
+            // 空间格号可被后续新表面使用，旧射线不可跨越容量清退重放。
+            ray_history_.erase(std::remove_if(ray_history_.begin(),ray_history_.end(),
+                [&](const RawRayEvidence &ray) { return !surfaces_.count(ray.surface_id); }),
+                ray_history_.end());
         }
         if (!config_.store_raw_points && keyframe_poses_.size() > 256) {
             std::unordered_set<uint64_t> referenced_kfs;

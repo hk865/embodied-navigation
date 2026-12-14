@@ -23,7 +23,7 @@ class TemporalMappingTests(unittest.TestCase):
         core = project_root() / "src/embodied_navigation/localization_mapping/unified_map_core"
         flags = subprocess.check_output(["pkg-config", "--cflags", "eigen3"], text=True).split()
         compiler = ["c++", "-std=c++17", "-O1", *flags, "-I", str(core / "include")]
-        cases = ("temporal_visibility", "temporal_texture", "visibility_commit")
+        cases = ("temporal_visibility", "temporal_texture", "visibility_commit", "adaptive_surface")
         with tempfile.TemporaryDirectory() as build:
             objects = []
             for name in (*cases, "reversible_voxel_map"):

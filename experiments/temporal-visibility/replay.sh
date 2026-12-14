@@ -33,7 +33,7 @@ sleep 2
 frontend=$!
 sleep 3
 kill -0 "$frontend" "$record" "$blackboard"
-ros2 bag play "$input" --rate "$rate" > play.log 2>&1 &
+ros2 bag play "$input" --delay 2 --rate "$rate" > play.log 2>&1 &
 player=$!
 wait "$player"
 player=

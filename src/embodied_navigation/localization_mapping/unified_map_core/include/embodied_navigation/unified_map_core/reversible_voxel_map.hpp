@@ -182,6 +182,8 @@ struct KeyframeObservationBatch {
     std::vector<SurfacePointsI> lidar_clusters;
     std::vector<RawRayEvidence> rays;
     std::vector<std::pair<uint64_t, VisualPatchEvidence>> visual_patches;
+    // 分面依赖查询时的几何。后端修订或重置后不允许把旧关联写入新快照。
+    std::optional<uint64_t> association_snapshot;
 };
 
 // 后端优化产出的位姿增量提案，需通过依赖与 reset_generation 校验才可原子提交。
@@ -258,6 +260,15 @@ class UnifiedReversibleMap {
     // 写入关键帧 LiDAR 点簇、原始射线与视觉证据，驱动四态机与 4D 存在阶段转移。
     void ingest_keyframe(const KeyframeObservationBatch &batch);
 
+    // 写入归属也要能找到候选、存疑和归档面，不能用跟踪视图代替。
+    struct AssociationPlane {
+        uint64_t id;
+        Eigen::Vector3d center, normal;
+        double radius;
+        bool reliable;
+    };
+    [[nodiscard]] std::vector<AssociationPlane> association_planes() const;
+
     // 供前端跟踪查询兼容表面：Verified 优先 + 近期可信 Active（带保守方差），排除 Candidate/Disputed/Archived。
     [[nodiscard]] std::vector<FusedSurfaceEstimate>
     query_tracking_surfaces(const SnapshotMetadata &expected_meta) const;
@@ -319,6 +330,8 @@ class UnifiedReversibleMap {
         uint64_t version = 1;
         bool needs_split = false;
         bool has_visual_normal_override = false;
+        double support_radius = 0.;
+        bool plane_supported = false;
 
         Eigen::Vector3d center_W = Eigen::Vector3d::Zero();
         Eigen::Vector3d normal_W = Eigen::Vector3d::UnitZ();

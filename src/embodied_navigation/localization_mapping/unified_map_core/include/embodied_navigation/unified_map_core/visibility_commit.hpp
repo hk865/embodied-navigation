@@ -23,6 +23,7 @@ struct CommittedScan {
     size_t unknown = 0;
     size_t patches = 0;
     size_t patch_trials = 0;
+    size_t geometry_splits = 0, texture_splits = 0, deferred_points = 0;
     bool keyframe = false;
 };
 
@@ -36,6 +37,7 @@ class VisibilityCommitQueue {
     std::deque<PendingScan> frames_;
     std::optional<Eigen::Isometry3d> last_pose_;
     uint64_t next_id_ = 1;
+    uint64_t next_surface_id_ = 1;
     int64_t last_commit_ns_ = 0;
 };
 
