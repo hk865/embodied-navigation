@@ -1242,6 +1242,7 @@ void LIVMapper::handleLIO() {
             free_ray.origin_I = T_I_W * cr.origin_W;
             free_ray.hit_point_I = T_I_W * cr.ray_hit_W;
             free_ray.is_hit = false;
+            free_ray.cleared_interval = cr.interval;
             free_ray.pose_valid = cr.pose_valid;
             free_ray.extrinsic_valid = cr.extrinsic_valid;
             free_ray.in_fov = true;

@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "voxel_map.h"
+#include "plane_retirement.hpp"
 #include "diagnostics.h"
 #include "surface_support_diagnostics.h"
 // BOUNDARY_TIMING_BEGIN include
@@ -1029,36 +1030,6 @@ V3F VoxelMapManager::RGBFromVoxel(const V3D &input_point) {
     return RGB;
 }
 
-namespace {
-// 递归查找包含指定世界坐标的八叉树叶节点，仅对叶节点且质心落入穿空域的瞬态低支撑幽灵平面（points_size_ < 25）执行退役。
-size_t evict_transient_plane_at(VoxelOctoTree *node, const Eigen::Vector3d &p_W) noexcept {
-    if (!node) {
-        return 0;
-    }
-    const double half_extent = 2.0 * static_cast<double>(node->quater_length_);
-    if (std::abs(p_W.x() - node->voxel_center_[0]) > half_extent ||
-        std::abs(p_W.y() - node->voxel_center_[1]) > half_extent ||
-        std::abs(p_W.z() - node->voxel_center_[2]) > half_extent) {
-        return 0;
-    }
-    bool has_children = false;
-    size_t evicted = 0;
-    for (int i = 0; i < 8; ++i) {
-        if (node->leaves_[i] != nullptr) {
-            has_children = true;
-            evicted += evict_transient_plane_at(node->leaves_[i], p_W);
-        }
-    }
-    if (!has_children && node->plane_ptr_ && node->plane_ptr_->is_plane_ &&
-        node->plane_ptr_->points_size_ < 25 &&
-        (node->plane_ptr_->center_ - p_W).lpNorm<Eigen::Infinity>() <= 0.18) {
-        node->plane_ptr_->is_plane_ = false;
-        ++evicted;
-    }
-    return evicted;
-}
-} // namespace
-
 void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
                                                      int64_t stamp_ns,
                                                      bool pose_valid,
@@ -1114,23 +1085,9 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
         pending_cleared_rays_.push_back(cr);
     }
 
-    // 针对刚被可信射线穿空确认归档的空域体素，同步清理前端八叉树中的瞬态幽灵平面。
-    const float voxel_size = config_setting_.max_voxel_size_;
-    for (const auto &center_W : split.newly_evicted_centers_W) {
-        float loc_xyz[3];
-        for (int j = 0; j < 3; ++j) {
-            loc_xyz[j] = static_cast<float>(center_W[j]) / voxel_size;
-            if (loc_xyz[j] < 0) {
-                loc_xyz[j] -= 1.0f;
-            }
-        }
-        VOXEL_LOCATION pos(static_cast<int64_t>(loc_xyz[0]), static_cast<int64_t>(loc_xyz[1]),
-                           static_cast<int64_t>(loc_xyz[2]));
-        auto it = voxel_map_.find(pos);
-        if (it != voxel_map_.end()) {
-            ghost_planes_evicted_ += evict_transient_plane_at(it->second, center_W);
-        }
-    }
+    // 仅对连续穿空并确认归档的表面执行退役，争议状态只向统一图传递负观测。
+    ghost_planes_evicted_ += embodied_navigation::live_frontend::plane_retirement::retire(
+        *this, split.retired_surfaces, points_W);
 }
 
 void VoxelMapManager::UpdateVoxelMap(const std::vector<pointWithVar> &input_points) {

@@ -152,6 +152,8 @@ void UnifiedReversibleMap::recompute_lidar_geometry_locked(InternalSurface &surf
         surf.voxel_key = voxel_of(surf.center_W);
     }
     const auto summary = agg.eigen_geometry(5);
+    surf.support_radius = summary.valid && summary.spectral_gap >= config_.min_spectral_gap
+                              ? 2.5 * std::sqrt(summary.eigenvalues_asc.tail<2>().sum()) : 0.;
     if (!summary.valid) {
         return;
     }
@@ -209,6 +211,15 @@ void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const Ra
     // 关键防遮挡门控：若击中点在表面之前（行人/货箱挡路），measured_range < surface_range + margin，直接拒绝穿透。
     if (measured_range <= surface_range + config_.occlusion_margin_m) {
         return;
+    }
+
+    if (ray.cleared_interval) {
+        // 一个粗格内可穿过多个小格。只给穿过该小格内实际支撑面的射线记负证据。
+        const auto &segment = *ray.cleared_interval;
+        if (surf.needs_split || surf.support_radius <= 0. ||
+            surface_range < segment.entry_m || surface_range >= segment.exit_m ||
+            (origin_W + surface_range * ray_dir - surf.center_W).norm() > surf.support_radius)
+            return;
     }
 
     surf.occupancy_log_odds = clamp_val(surf.occupancy_log_odds - config_.log_odds_free,
@@ -709,49 +720,17 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
     // 按新位姿重算所有关键帧局部簇，必要时从 IMU 局部系支持点重分桶；并重放原始射线消去截断减法误差。
     for (auto &[id, surf] : surfaces_) {
         const VoxelKey old_vox = surf.voxel_key;
-        Cluster10d agg;
-        for (auto &[kf_id, pts] : surf.kf_points_I) {
-            auto it_pose = keyframe_poses_.find(kf_id);
-            if (it_pose == keyframe_poses_.end()) {
-                continue;
-            }
-            // 若原本簇未跨界且存在则可 O(1) 共轭变换；此处核对中心是否跨体素，必要时基于支持点重算簇。
-            Cluster10d transformed_c = surf.kf_clusters_I[kf_id].transformed(it_pose->second);
-            agg.merge(transformed_c);
-        }
-        const auto summary = agg.eigen_geometry(5);
-        if (summary.valid) {
-            const VoxelKey new_vox = voxel_of(summary.centroid);
-            if (!(new_vox == old_vox)) {
-                ++res.rebucketed_surfaces;
-                // 跨体素边界时从关键帧支持点 ^I P_k 重新构建局部簇与中心，确保 100% 可逆无损。
-                Cluster10d rebuilt;
+        // 两种存储模式共享几何重算，支撑范围和可信标记必须跟随修订后的质心。
+        recompute_lidar_geometry_locked(surf);
+        if (!(surf.voxel_key == old_vox)) {
+            ++res.rebucketed_surfaces;
+            if (config_.store_raw_points) {
                 for (const auto &[kf_id, pts] : surf.kf_points_I) {
-                    Cluster10d c_new;
-                    for (const auto &p_I : pts) {
-                        c_new.add_point(p_I, 1.0);
-                    }
-                    surf.kf_clusters_I[kf_id] = c_new;
-                    auto it_pose = keyframe_poses_.find(kf_id);
-                    if (it_pose != keyframe_poses_.end()) {
-                        rebuilt.merge(c_new.transformed(it_pose->second));
-                    }
+                    Cluster10d rebuilt;
+                    for (const auto &pt : pts) rebuilt.add_point(pt);
+                    surf.kf_clusters_I[kf_id] = rebuilt;
                 }
-                const auto rebuilt_summary = rebuilt.eigen_geometry(5);
-                if (rebuilt_summary.valid) {
-                    surf.center_W = rebuilt_summary.centroid;
-                    surf.voxel_key = voxel_of(surf.center_W);
-                    if (!surf.has_visual_normal_override) {
-                        surf.normal_W = rebuilt_summary.normal;
-                    }
-                    surf.offset_W = -surf.normal_W.dot(surf.center_W);
-                }
-            } else {
-                surf.center_W = summary.centroid;
-                if (!surf.has_visual_normal_override) {
-                    surf.normal_W = summary.normal;
-                }
-                surf.offset_W = -surf.normal_W.dot(surf.center_W);
+                recompute_lidar_geometry_locked(surf);
             }
         }
         // 从 0 重放原始命中/穿空射线证据，彻底消除截断 Log-Odds（clip(4+4)-4 != 4）减法失真。
@@ -1081,7 +1060,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
     // 有历史表面时则以实测支撑点到光束的垂距判定，每帧每格至多一票。
     const double width = std::max(0.05, config_.voxel_size_m);
     const auto pass = [&](const VoxelKey &key, const Eigen::Vector3d &dir,
-                          double range, const Eigen::Vector3d &endpoint) {
+                          double range, const Eigen::Vector3d &endpoint, RayCellInterval interval) {
         if (cur_occ.count(key)) return;
         auto it = voxels_.find(key);
         if (it != voxels_.end() && it->second.last_pass_scan == scan_count_ + 1) return;
@@ -1106,7 +1085,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         if (!occupied) return;
 
         const ClearedRayEvidence ray{scan_count_, stamp_ns, pose_valid, extrinsic_valid,
-                                     calibration_revision, origin_W, cell.center_W, endpoint};
+                                     calibration_revision, origin_W, cell.center_W, endpoint, interval};
         if (++cell.consecutive_free == 1) {
             cell.first_pass = ray;
             return;
@@ -1144,7 +1123,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         }
         for (double t = start; t < stop;) {
             const double exit = std::min({next[0], next[1], next[2]});
-            if (exit > t) pass(key, dir, range, point);
+            if (exit > t) pass(key, dir, range, point, {t, std::min(exit, stop)});
             if (exit >= stop) break;
             // 棱、角处同时前进一步，避免给仅接触单点的格投票。
             for (int k = 0; k < 3; ++k) {

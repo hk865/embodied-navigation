@@ -131,6 +131,11 @@ struct PresenceEpisode {
     uint64_t evidence_version = 1;
 };
 
+// 测距轴上的入格和出格距离，随关键帧刚体修订保持不变。
+struct RayCellInterval {
+    double entry_m, exit_m;
+};
+
 // 单条原始射线观测证据（用于无截断减法误差的跨位姿修订重放）。
 struct RawRayEvidence {
     uint64_t keyframe_id = 0;
@@ -143,6 +148,7 @@ struct RawRayEvidence {
     bool extrinsic_valid = true;
     bool in_fov = true;
     uint64_t calibration_revision = 1;
+    std::optional<RayCellInterval> cleared_interval;
 };
 
 // 不可变快照元数据：防止跨代、旧会话与 Reset 前陈旧后端结果污染活地图。
@@ -318,6 +324,7 @@ class UnifiedReversibleMap {
         uint64_t version = 1;
         bool needs_split = false;
         bool has_visual_normal_override = false;
+        double support_radius = 0.;
 
         Eigen::Vector3d center_W = Eigen::Vector3d::Zero();
         Eigen::Vector3d normal_W = Eigen::Vector3d::UnitZ();
@@ -372,6 +379,7 @@ struct ClearedRayEvidence {
     Eigen::Vector3d origin_W = Eigen::Vector3d::Zero();
     Eigen::Vector3d voxel_center_W = Eigen::Vector3d::Zero();
     Eigen::Vector3d ray_hit_W = Eigen::Vector3d::Zero();
+    RayCellInterval interval{};
 };
 
 // 同一轮连续有效穿空的首尾实测射线，供叶平面复查。
