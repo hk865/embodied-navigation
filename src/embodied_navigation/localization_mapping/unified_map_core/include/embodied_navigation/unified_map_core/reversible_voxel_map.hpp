@@ -78,6 +78,7 @@ struct Cluster10d {
         Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
         Eigen::Vector3d eigenvalues_asc = Eigen::Vector3d::Zero();
         double spectral_gap = 0.0;
+        Eigen::Vector3d major_axis = Eigen::Vector3d::UnitX(); // 最大特征值对应的切向主轴
     };
 
     [[nodiscard]] GeometrySummary eigen_geometry(uint32_t min_points = 5) const noexcept;
@@ -309,6 +310,8 @@ class UnifiedReversibleMap {
     // 获取只读原子快照供前端当帧或规划器消费。
     [[nodiscard]] SnapshotMetadata current_metadata() const;
     [[nodiscard]] std::optional<FusedSurfaceEstimate> get_surface(uint64_t surface_id) const;
+    // 枚举当前全部存活表面的融合估计（含各生命周期状态），供离线重建与诊断只读遍历。
+    [[nodiscard]] std::vector<FusedSurfaceEstimate> list_surfaces() const;
     [[nodiscard]] std::optional<Cluster10d>
     get_raw_cluster(uint64_t surface_id, uint64_t keyframe_id) const;
     [[nodiscard]] std::vector<PresenceEpisode> get_presence_episodes(uint64_t surface_id) const;
@@ -356,6 +359,7 @@ class UnifiedReversibleMap {
         std::vector<PresenceEpisode> episodes;
     };
 
+    [[nodiscard]] static FusedSurfaceEstimate make_surface_estimate(const InternalSurface &s);
     VoxelKey voxel_of(const Eigen::Vector3d &point_W) const noexcept;
     void recompute_lidar_geometry_locked(InternalSurface &surf);
     void apply_ray_pass_locked(InternalSurface &surf, const RawRayEvidence &ray,

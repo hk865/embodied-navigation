@@ -1,6 +1,6 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-2026-12-14 核对跟踪文件、行数与 `eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+2026-12-15 核对跟踪文件、行数与 `eval_gaussian_surface_reconstruction.py`；`eval_unified_surface_observations.py` 沿用 2026-12-14 核对。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
 
 ## 模块定位与架构层级
 
@@ -25,6 +25,7 @@ scripts/
 │   ├── review_generation.py                  # 19 行，只读同代覆盖审计与多视角渲染
 │   └── review_roi.py                         # 44 行，显式 XY ROI 的 YZ/斜视检查
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
+├── eval_gaussian_surface_reconstruction.py   # 58 行，高斯表面重建六档对照、语义复算与 COLMAP/2DGS dry-run 评测 CLI
 ├── eval_slam_backend.py                      # 235 行，SLAM 后端关键帧轨迹与消融评估 CLI
 ├── eval_unified_surface_observations.py      # 77 行，统一表面观测离线评测 CLI（轨迹与四路因果留出预测）
 ├── explore_waypoint_client.py                # 19 行，薄 CLI 包装入口（委托 simulation.dynanav.waypoint_client）
@@ -44,7 +45,7 @@ scripts/
 └── summarize_dynanav_experiment.py           # 19 行，汇总 run 目录收据与 journal
 ```
 
-`git ls-files scripts` 共列出 45 个文件，其中 Python 脚本 41 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 77 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
+`git ls-files scripts` 共列出 46 个文件，其中 Python 脚本 42 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 `eval_unified_surface_observations.py` 77 行、`eval_gaussian_surface_reconstruction.py` 58 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
 
 ## 逐文件职责
 
@@ -70,10 +71,19 @@ scripts/
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
 | `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 | `eval_unified_surface_observations.py` | 统一表面观测离线评测 CLI（77 行）：解析参数后委托 `localization_mapping.verified_map.observation_eval.evaluate_surface_observation_run`，默认强制同跑 `run_manifest.json` 校验与流/摘要/轨迹对齐，调用 `eval_surface_prediction` 计算四路因果留出预测指标。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--vio-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-missing-post-vio`、`--allow-legacy-v1`、`--allow-missing-manifest` |
+| `eval_gaussian_surface_reconstruction.py` | 高斯表面重建六档对照离线评测 CLI（58 行）：解析参数后委托 `localization_mapping.verified_map.gaussian_recon_eval.evaluate_gaussian_surface_reconstruction`，真实模式严格校验 `run_manifest.json` 后调用 `eval_gaussian_reconstruction`，用 `semantic_posterior` 复算合成语义并与 `semantic_cpp` 对照，生成轻量 COLMAP 数据束与 2DGS `planned_dry_run` 收据，原子写出 `metrics.json` 与 `colmap_dry_run.json`。 | `--build-dir DIR` 或 `--binary FILE`、`--run-dir DIR`、`--stream FILE`、`--ref-tum FILE`、`--pose-mode online\|ref\|both`、`--start-frame N`、`--max-frames N`、`--base-frames N`、`--heldout-views N`、`--revisit-frames N`、`--out-dir DIR`、`--synthetic-only` |
 
 ### 统一表面观测评分
 
 在仓库根目录设置 `PYTHONPATH=src`，按[实验报告](../experiments/unified-surface-observation/REPORT.md)复算。正式入口用 `run_manifest.json` 绑定流、摘要、LIO 和 VIO 轨迹的 SHA-256。`--allow-missing-manifest` 仅允许清单缺失，有清单时仍校验内容。显式使用该选项或 `--allow-legacy-v1` 后，输出 `official_scorable=false`、`diagnostic_mode=true`。缺少有效 GT 姿态时只评在线臂。限容对照的 `--max-surfaces` 和 `--retain-radius-m` 由 C++ 程序 `eval_surface_prediction` 解析。
+
+### 高斯表面重建评测
+
+在仓库根目录设置 `PYTHONPATH=src`，按[本轮报告](../experiments/gaussian-surface-reconstruction/REPORT.md)复算。`scripts/eval_gaussian_surface_reconstruction.py` 解析参数后调用 `verified_map.gaussian_recon_eval`，将完整指标输出至标准输出。真实模式要求 `--run-dir`，逐项核对同跑清单的字节数与 SHA-256，向 `eval_gaussian_reconstruction` 同时传入 `--stream` 和 `--synthetic`。`--synthetic-only` 只传 `--synthetic`，显式记录跳过真实清单。
+
+六档共用先建图、再重访、最后留出的切分。脚本核对帧序号与时间戳，使用 `verified_map.objects.semantic_posterior` 逐表面、逐类复算合成语义，并核验表面 Top-1 与交叉熵。真实 `M3DGR_Dynamic01` 观测流没有语义更新。请用独立的 `--out-dir` 保存 `metrics.json`、`reconstruction.json`、`colmap_dry_run.json`、`colmap/` 与空的 `two_dgs_run/`。
+
+本机评测环境未安装外部 CUDA 2DGS 仓库。`TwoDGSComparisonRunner(backend="2dgs", iterations=7000).run(..., dry_run=True)` 只执行 `planned_dry_run`。独立合成 COLMAP 数据束含 4 相机、4 视图和 48 点，无图像副本。脚本核验双向索引和重投影。外部训练未执行，同输入 120 步 `OfflineGlobal2DGS` 是仓库内的离线批优化基线。
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -151,9 +161,11 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 | `summarize_dynanav_experiment.py` | `tests/unit/test_dynanav_experiment_summary.py` |
 | `dynanav_observer_transport.py` | `tests/unit/test_dynanav_observer_transport.py` |
 | `eval_unified_surface_observations.py` | `tests/unit/test_unified_surface_observation.py`（`test_script_cli_delegates_to_evaluate_run` 覆盖 CLI 参数透传与 stdout JSON） |
+| `eval_gaussian_surface_reconstruction.py` | `tests/unit/test_gaussian_surface_reconstruction.py`（清单校验、语义复算、COLMAP 轻量束、2DGS 协议、假二进制端到端与失败清理、CLI 参数透传） |
 | `configure_data.py`、`run_dynanav_experiment.py`、`run_with_bounded_log.py`、`dynanav_exploration/review_roi.py` | 无独立测试文件；`run_with_bounded_log.py` 经启动器集成用例间接覆盖 |
 
 这些测试不启动 Isaac、GPU 或真实 ROS 图；真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。
+高斯表面重建评测单测使用假二进制与临时夹具，不依赖已构建 C++ 二进制或数据卷。
 
 ## 相关入口
 

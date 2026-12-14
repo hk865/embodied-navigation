@@ -22,6 +22,10 @@ add_library(unified_map_core STATIC
     src/retractable_lag.cpp
     src/surface_observation.cpp
     src/prediction_evaluator.cpp
+    src/gaussian_surface_map.cpp
+    src/gaussian_surface_optimizer.cpp
+    src/gaussian_surface_synthetic.cpp
+    src/gaussian_surface_benchmark.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -39,6 +43,10 @@ set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
 target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
+# 少迭代各向异性高斯表面重建六档对照评测命令行入口。
+add_executable(eval_gaussian_reconstruction tools/eval_gaussian_reconstruction_main.cpp)
+target_link_libraries(eval_gaussian_reconstruction PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
@@ -55,4 +63,11 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    add_executable(test_gaussian_surface_reconstruction
+        tests/test_gaussian_surface_reconstruction.cpp
+        tests/gaussian_gradient_checks.cpp
+    )
+    target_link_libraries(test_gaussian_surface_reconstruction PRIVATE unified_map_core)
+    add_test(NAME gaussian_surface_reconstruction COMMAND test_gaussian_surface_reconstruction)
 endif()

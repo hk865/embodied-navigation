@@ -361,6 +361,26 @@ bool UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
     return true;
 }
 
+// 三种查询先复制同一份原始表面估计，仅跟踪查询对活跃表面额外放大协方差。
+FusedSurfaceEstimate UnifiedReversibleMap::make_surface_estimate(const InternalSurface &s) {
+    FusedSurfaceEstimate est;
+    est.surface_id = s.surface_id;
+    est.voxel_key = s.voxel_key;
+    est.anchor_keyframe_id = s.anchor_keyframe_id;
+    est.center_W = s.center_W;
+    est.normal_W = s.normal_W;
+    est.offset_W = s.offset_W;
+    est.cov_3x3 = s.cov_3x3;
+    est.version = s.version;
+    est.needs_split = s.needs_split;
+    est.plane_valid = s.plane_valid;
+    est.state = s.state;
+    est.static_prior = s.static_prior;
+    est.occupancy_log_odds = s.occupancy_log_odds;
+    est.unoccluded_free_passes = s.unoccluded_free_passes;
+    return est;
+}
+
 std::vector<FusedSurfaceEstimate>
 UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_meta) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -372,23 +392,11 @@ UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_m
         if (surf.state != LifecycleState::Verified && surf.state != LifecycleState::Active) {
             continue;
         }
-        FusedSurfaceEstimate est;
-        est.surface_id = surf.surface_id;
-        est.voxel_key = surf.voxel_key;
-        est.anchor_keyframe_id = surf.anchor_keyframe_id;
-        est.center_W = surf.center_W;
-        est.normal_W = surf.normal_W;
-        est.offset_W = surf.offset_W;
-        est.tracking_variance_scale =
-            (surf.state == LifecycleState::Active) ? config_.active_cov_inflation : 1.0;
-        est.cov_3x3 = surf.cov_3x3 * est.tracking_variance_scale;
-        est.version = surf.version;
-        est.needs_split = surf.needs_split;
-        est.plane_valid = surf.plane_valid;
-        est.state = surf.state;
-        est.static_prior = surf.static_prior;
-        est.occupancy_log_odds = surf.occupancy_log_odds;
-        est.unoccluded_free_passes = surf.unoccluded_free_passes;
+        auto est = make_surface_estimate(surf);
+        if (surf.state == LifecycleState::Active) {
+            est.tracking_variance_scale = config_.active_cov_inflation;
+            est.cov_3x3 *= est.tracking_variance_scale;
+        }
         out.push_back(est);
     }
     std::sort(out.begin(), out.end(), [](const FusedSurfaceEstimate &a, const FusedSurfaceEstimate &b) {
@@ -517,23 +525,17 @@ std::optional<FusedSurfaceEstimate> UnifiedReversibleMap::get_surface(uint64_t s
     if (it == surfaces_.end()) {
         return std::nullopt;
     }
-    const auto &s = it->second;
-    FusedSurfaceEstimate est;
-    est.surface_id = s.surface_id;
-    est.voxel_key = s.voxel_key;
-    est.anchor_keyframe_id = s.anchor_keyframe_id;
-    est.center_W = s.center_W;
-    est.normal_W = s.normal_W;
-    est.offset_W = s.offset_W;
-    est.cov_3x3 = s.cov_3x3;
-    est.version = s.version;
-    est.needs_split = s.needs_split;
-    est.plane_valid = s.plane_valid;
-    est.state = s.state;
-    est.static_prior = s.static_prior;
-    est.occupancy_log_odds = s.occupancy_log_odds;
-    est.unoccluded_free_passes = s.unoccluded_free_passes;
-    return est;
+    return make_surface_estimate(it->second);
+}
+
+std::vector<FusedSurfaceEstimate> UnifiedReversibleMap::list_surfaces() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<FusedSurfaceEstimate> out;
+    out.reserve(surfaces_.size());
+    for (const auto &entry : surfaces_) {
+        out.push_back(make_surface_estimate(entry.second));
+    }
+    return out;
 }
 
 std::optional<Cluster10d>

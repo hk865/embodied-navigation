@@ -55,7 +55,7 @@ Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) cons
     }
     const Eigen::Vector3d mu = first_moment / weight_sum;
     Eigen::Matrix3d cov = (second_moment / weight_sum) - (mu * mu.transpose());
-    cov = 0.5 * (cov + cov.transpose());
+    cov = (0.5 * (cov + cov.transpose())).eval();
     if (!cov.allFinite()) {
         return out;
     }
@@ -73,6 +73,7 @@ Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) cons
     out.valid = true;
     out.centroid = mu;
     out.normal = solver.eigenvectors().col(0).normalized();
+    out.major_axis = solver.eigenvectors().col(2).normalized();
     out.eigenvalues_asc = evals;
     out.spectral_gap = std::max(0.0, evals(1) - evals(0));
     return out;
