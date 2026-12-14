@@ -19,7 +19,7 @@ cd "$repo"
 path=src/embodied_navigation/localization_mapping/unified_map_core
 dest=experiments/temporal-visibility
 mkdir "$run/source"
-cp --parents "$dest"/benchmark.{cpp,sh} \
+cp --parents "$dest"/benchmark.{cpp,hpp,sh} \
   "$path/src"/{temporal_visibility,reversible_voxel_map,selection_and_zupt}.cpp \
   "$path/include/embodied_navigation/unified_map_core"/{temporal_visibility,reversible_voxel_map,selection_and_zupt}.hpp "$run/source"
 git status --short --untracked-files=all > "$run/status.txt"
@@ -53,7 +53,7 @@ def digest(path):
 source_tree = Path('source')
 core = source_tree / 'src/embodied_navigation/localization_mapping/unified_map_core'
 exp = source_tree / 'experiments/temporal-visibility'
-files = [exp / 'benchmark.cpp', exp / 'benchmark.sh', *core.rglob('*.cpp'), *core.rglob('*.hpp')]
+files = [exp / 'benchmark.cpp', exp / 'benchmark.hpp', exp / 'benchmark.sh', *core.rglob('*.cpp'), *core.rglob('*.hpp')]
 frozen = {str(f.relative_to(source_tree)): digest(f) for f in files}
 source = Path(sys.argv[3]) if len(sys.argv) > 3 else None
 if source is not None:

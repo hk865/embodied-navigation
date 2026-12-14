@@ -1,0 +1,106 @@
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+- Class: rviz_common/Views
+  Name: Views
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Class: rviz_default_plugins/Grid
+    Name: Metric grid
+    Enabled: true
+    Alpha: 0.18
+    Cell Size: 1
+    Color: 115; 125; 140
+    Plane: XY
+    Plane Cell Count: 60
+    Reference Frame: <Fixed Frame>
+  - Class: rviz_default_plugins/PointCloud2
+    Name: 统一表面 · 按留存纹理数着色
+    Enabled: true
+    Topic:
+      Value: /dynanav/slam/verified_surfaces
+      Depth: 1
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Durability Policy: Volatile
+    Position Transformer: XYZ
+    Color Transformer: Intensity
+    Use Fixed Frame: true
+    Style: Flat Squares
+    Size (m): 0.15
+    Size (Pixels): 3
+    Alpha: 1
+    Decay Time: 0
+    Selectable: true
+    Queue Size: 1
+    Channel Name: intensity
+    Autocompute Intensity Bounds: false
+    Min Intensity: 0
+    Max Intensity: 4
+    Use rainbow: false
+    Min Color: 158; 184; 207
+    Max Color: 28; 227; 162
+  - Class: rviz_default_plugins/PointCloud2
+    Name: 中心帧 · 允许入图
+    Enabled: false
+    Topic:
+      Value: /dynanav/slam/confirmed_cloud
+      Depth: 1
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Durability Policy: Volatile
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 91; 170; 245
+    Style: Flat Squares
+    Size (m): 0.05
+    Decay Time: 0
+    Queue Size: 1
+  - Class: rviz_default_plugins/PointCloud2
+    Name: 中心帧 · 疑似动态
+    Enabled: false
+    Topic:
+      Value: /dynanav/slam/window_dynamic
+      Depth: 1
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Durability Policy: Volatile
+    Position Transformer: XYZ
+    Color Transformer: FlatColor
+    Color: 255; 127; 67
+    Style: Flat Squares
+    Size (m): 0.05
+    Decay Time: 0
+    Queue Size: 1
+  Enabled: true
+  Global Options:
+    Background Color: 24; 28; 36
+    Fixed Frame: camera_init
+    Frame Rate: 30
+  Name: root
+  Tools:
+  - Class: rviz_default_plugins/Interact
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  - Class: rviz_default_plugins/FocusCamera
+  - Class: rviz_default_plugins/Measure
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Name: Current View
+      Target Frame: <Fixed Frame>
+      Distance: 16
+      Pitch: 0.75
+      Yaw: 0.8
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0.5
+      Near Clip Distance: 0.01
+      Field of View: 0.7853981633974483
+      Invert Z Axis: false
+    Saved: null
+Window Geometry:
+  Width: 1440
+  Height: 960
