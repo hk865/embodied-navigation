@@ -20,7 +20,8 @@ int main() {
                 if (tail.size()>20) tail.pop_front();
             });
             if (tail.size()!=20) throw std::logic_error("missing clear tail");
-            test(scene,seed,stats,[&](const VoxelOctoTree &node) {
+            test(scene,seed,stats,[&](const VoxelOctoTree &node, bool ghost) {
+                if (!ghost) return;
                 const auto &p = *node.plane_ptr_;
                 const auto k = key(p.center_);
                 ClearedRayEvidence ray;

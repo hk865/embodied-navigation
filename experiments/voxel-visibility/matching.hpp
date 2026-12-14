@@ -17,12 +17,11 @@ void inspect(const VoxelOctoTree &node, Counts &stats, Visit &visit) {
     if (plane.is_plane_) {
         // 平板扫过的空间远离地面、立柱和背墙，包含注入的 3.5 厘米位姿偏差。
         const Vec &p = plane.center_;
-        if (std::abs(p.x()-panel_x) < 0.05 && p.z() > -1. && p.z() < 0.75 &&
-            std::abs(plane.normal_.x()) > 0.9) {
-            ++stats.ghosts;
-            visit(node);
-        }
+        const bool ghost = std::abs(p.x() - panel_x) < 0.05 &&
+                           p.z() > -1. && p.z() < 0.75 && std::abs(plane.normal_.x()) > 0.9;
+        if (ghost) ++stats.ghosts;
         else ++stats.other_planes;
+        visit(node, ghost);
         return;
     }
     for (auto *child : node.leaves_) if (child) inspect(*child, stats, visit);
