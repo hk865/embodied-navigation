@@ -22,6 +22,8 @@ add_library(unified_map_core STATIC
     src/retractable_lag.cpp
     src/surface_observation.cpp
     src/prediction_evaluator.cpp
+    src/multisensor_reprojector.cpp
+    src/multisensor_reprojection_eval.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -39,6 +41,10 @@ set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
 target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
+# 多传感器联合预测观测评测命令行入口。
+add_executable(eval_multisensor_reprojection tools/eval_multisensor_reprojection_main.cpp)
+target_link_libraries(eval_multisensor_reprojection PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
@@ -55,4 +61,8 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    add_executable(test_multisensor_reprojection tests/test_multisensor_reprojection.cpp)
+    target_link_libraries(test_multisensor_reprojection PRIVATE unified_map_core)
+    add_test(NAME multisensor_reprojection COMMAND test_multisensor_reprojection)
 endif()

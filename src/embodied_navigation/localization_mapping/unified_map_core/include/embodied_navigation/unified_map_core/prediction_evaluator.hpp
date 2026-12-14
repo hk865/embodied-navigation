@@ -29,6 +29,14 @@ struct PredictionEvalConfig {
     double min_patch_zncc = 0.3; // 预留配置，当前仅统计相关性，低相关块也计入光度误差
     size_t max_visual_probes_per_frame = 256;
     bool allow_legacy_v1 = false; // 默认拒绝无几何准入/标定字段的 v1 观测流，显式开启后才兼容读取
+    // 可选严格因果帧探针回调：仅在非预热帧、当前帧入账前以 M_{t-1} 与评测位姿调用，供多传感器预测器复用同一入账与参考位姿链路。
+    using FrameProbeCallback = std::function<void(const UnifiedSurfaceLedger &,
+                                                  const ObservationFrameRecord &,
+                                                  const Eigen::Isometry3d &T_W_I_eval,
+                                                  const Eigen::Isometry3d &T_C_W_eval)>;
+    FrameProbeCallback frame_probe_callback = nullptr;
+    // 默认保留 Stage1 内置激光/视觉探针评分；启用外部回调后可关闭以避免重复计算。
+    bool run_builtin_probes = true;
 };
 
 // 多传感器预测误差汇总指标。

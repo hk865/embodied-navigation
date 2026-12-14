@@ -159,6 +159,32 @@ struct ClearedSurfaceHit {
     double t_plane = 0.0;
 };
 
+// 锚定体素采用同一浮点边界容差，几何校验与净空决策分开。
+[[nodiscard]] inline bool point_in_voxel(const Eigen::Vector3d &p_hit, const VoxelKey &voxel_key,
+                                         double voxel_size_m) {
+    const auto axis_inside = [&](int64_t key, double coordinate) {
+        const double low = static_cast<double>(key) * voxel_size_m - kRayVoxelBoundaryTolerance;
+        const double high =
+            static_cast<double>(key + 1) * voxel_size_m + kRayVoxelBoundaryTolerance;
+        return coordinate >= low && coordinate <= high;
+    };
+    return axis_inside(voxel_key.x, p_hit.x()) && axis_inside(voxel_key.y, p_hit.y()) &&
+           axis_inside(voxel_key.z, p_hit.z());
+}
+
+// 法向已单位化。仅判断有限体素内的平面交点，不对遮挡或穿空作决定。
+[[nodiscard]] inline bool intersect_ray_voxel_surface(
+    const FusedSurfaceEstimate &surface, const Eigen::Vector3d &normal_W,
+    const VoxelKey &voxel_key, const Eigen::Vector3d &origin_W, const Eigen::Vector3d &ray_dir,
+    double seg_enter, double seg_exit, double voxel_size_m, double min_cos, double &t_plane) {
+    const double denominator = ray_dir.dot(normal_W);
+    if (!std::isfinite(denominator) || std::abs(denominator) < min_cos) return false;
+    t_plane = (surface.center_W - origin_W).dot(normal_W) / denominator;
+    if (!std::isfinite(t_plane) || t_plane < seg_enter - kRayVoxelBoundaryTolerance ||
+        t_plane > seg_exit + kRayVoxelBoundaryTolerance) return false;
+    return point_in_voxel(origin_W + t_plane * ray_dir, voxel_key, voxel_size_m);
+}
+
 // 校验候选平面是否在射线穿过指定体素段时被真实穿空：平面交距须落在体素段与有效量程内，交点须实际落格，并满足掠射角与遮挡安全余量。
 [[nodiscard]] inline bool test_ray_voxel_surface_clearance(
     const FusedSurfaceEstimate &surface, const VoxelKey &voxel_key,
@@ -187,36 +213,13 @@ struct ClearedSurfaceHit {
         return false;
     }
     const Eigen::Vector3d normal_W = surface.normal_W / normal_norm;
-    const double denominator = ray_dir.dot(normal_W);
-    if (!std::isfinite(denominator) || std::abs(denominator) < min_pass_cos) {
-        return false;
-    }
-    const double t_plane = (surface.center_W - origin_W).dot(normal_W) / denominator;
-    if (!std::isfinite(t_plane)) {
-        return false;
-    }
-    const double allowed_enter =
-        std::max(min_clear_range_m, seg_enter) - kRayVoxelBoundaryTolerance;
-    const double allowed_exit = std::min(max_clear_range_m, seg_exit) + kRayVoxelBoundaryTolerance;
-    if (t_plane < allowed_enter || t_plane > allowed_exit) {
-        return false;
-    }
+    double t_plane = 0.0;
+    if (!intersect_ray_voxel_surface(surface, normal_W, voxel_key, origin_W, ray_dir,
+                                     std::max(min_clear_range_m, seg_enter),
+                                     std::min(max_clear_range_m, seg_exit), voxel_size_m,
+                                     min_pass_cos, t_plane)) return false;
     if (!(t_plane > min_clear_range_m) ||
         !(measured_range > t_plane + occlusion_margin_m)) {
-        return false;
-    }
-    const Eigen::Vector3d p_hit = origin_W + t_plane * ray_dir;
-    if (!p_hit.allFinite()) {
-        return false;
-    }
-    const auto axis_inside = [&](int64_t key, double coordinate) {
-        const double low = static_cast<double>(key) * voxel_size_m - kRayVoxelBoundaryTolerance;
-        const double high =
-            static_cast<double>(key + 1) * voxel_size_m + kRayVoxelBoundaryTolerance;
-        return coordinate >= low && coordinate <= high;
-    };
-    if (!axis_inside(voxel_key.x, p_hit.x()) || !axis_inside(voxel_key.y, p_hit.y()) ||
-        !axis_inside(voxel_key.z, p_hit.z())) {
         return false;
     }
     if (out_t_plane != nullptr) {

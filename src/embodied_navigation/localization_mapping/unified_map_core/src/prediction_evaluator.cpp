@@ -1,6 +1,6 @@
 #include "embodied_navigation/unified_map_core/prediction_evaluator.hpp"
 #include "embodied_navigation/unified_map_core/ray_traversal.hpp"
-#include "embodied_navigation/unified_map_core/surface_id.hpp"
+#include "prediction_geometry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,58 +15,7 @@ namespace {
 constexpr double kUnmatchedPenalty = 25.0;
 constexpr char kFrameRejected[] = "观测帧被统一表面台账拒收（标定版本或准入不匹配）";
 
-bool surface_state_allowed(LifecycleState state, SurfaceFilterMode mode) noexcept {
-    if (mode == SurfaceFilterMode::VerifiedOnly) {
-        return state == LifecycleState::Verified;
-    }
-    return state == LifecycleState::Verified || state == LifecycleState::Active;
-}
-
-bool patch_reference_usable(const VisualPatchObservation &ref, const ObservationFrameRecord &frame) {
-    const bool causal = (ref.keyframe_id != frame.keyframe_id) || (ref.stamp_ns < frame.stamp_ns);
-    if (!causal || ref.patch_side == 0 || ref.patch_side > 64 ||
-        ref.ref_patch.size() != static_cast<size_t>(ref.patch_side) * ref.patch_side) {
-        return false;
-    }
-    if (!ref.point_W.allFinite() || !ref.normal_W.allFinite() || !ref.T_C_W.matrix().allFinite() ||
-        !ref.uv_px.allFinite() || !std::isfinite(ref.fx) || !std::isfinite(ref.fy) ||
-        !std::isfinite(ref.cx) || !std::isfinite(ref.cy) || !(ref.fx > 0.0) || !(ref.fy > 0.0) ||
-        !std::isfinite(ref.intensity_sigma) || !std::isfinite(ref.exposure_a) ||
-        !std::isfinite(ref.exposure_b)) {
-        return false;
-    }
-    for (float value : ref.ref_patch) {
-        if (!std::isfinite(value)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// 从原表面编号解码槽位（0..7）；编号为 0 或非法时回退槽位 0。
-uint8_t surface_slot_or_default(uint64_t surface_id) {
-    if (surface_id == 0) {
-        return 0;
-    }
-    VoxelKey key{};
-    uint8_t slot = 0;
-    if (!decode_surface_id(surface_id, key, slot)) {
-        return 0;
-    }
-    return slot;
-}
-
-// 按指定槽位把世界系点重编码为表面编号；坐标越界或输入非法时返回 0。
-uint64_t encode_surface_id_or_zero(const Eigen::Vector3d &point_W, double voxel_size_m,
-                                   uint8_t slot) {
-    try {
-        return encode_surface_id_from_point(point_W, voxel_size_m, slot);
-    } catch (const std::out_of_range &) {
-        return 0;
-    } catch (const std::invalid_argument &) {
-        return 0;
-    }
-}
+using namespace prediction_geometry;
 
 // 体素键对应的几何中心世界坐标。
 Eigen::Vector3d voxel_center_W(const VoxelKey &key, double voxel_size_m) {
@@ -105,13 +54,6 @@ uint64_t transform_surface_id_to_reference(
     const Eigen::Vector3d reference_W = T_delta * source_W;
     return encode_surface_id_or_zero(reference_W, voxel_size_m, slot);
 }
-
-struct VisualProbeCandidate {
-    FusedSurfaceEstimate surface;
-    VisualPatchObservation ref;
-    uint64_t surface_id = 0;
-    uint64_t visual_point_id = 0;
-};
 
 struct StreamEvaluationSession {
     explicit StreamEvaluationSession(const PredictionEvalConfig &config_in)
@@ -249,202 +191,34 @@ struct StreamEvaluationSession {
         }
     }
 
-    std::vector<VisualProbeCandidate> select_visual_probes(const ObservationFrameRecord &frame,
-                                                          const Eigen::Isometry3d &T_C_W_eval) {
-        std::vector<VisualProbeCandidate> candidates;
-        const SnapshotMetadata meta = ledger.map().current_metadata();
-        const auto listed_surfaces = ledger.map().query_tracking_surfaces(meta);
-        for (const auto &listed : listed_surfaces) {
-            FusedSurfaceEstimate surface;
-            if (!ledger.lookup_surface(listed.surface_id, surface)) {
-                continue;
-            }
-            if (!surface_state_allowed(surface.state, config.filter_mode) || !surface.plane_valid ||
-                surface.needs_split || !surface.center_W.allFinite() || !surface.normal_W.allFinite() ||
-                !(surface.normal_W.norm() > 1e-9)) {
-                continue;
-            }
-            const auto references = ledger.visual_observations_for_surface(listed.surface_id);
-            std::unordered_map<uint64_t, const VisualPatchObservation *> latest_by_point;
-            for (const auto &reference : references) {
-                if (patch_reference_usable(reference, frame)) {
-                    latest_by_point[reference.visual_point_id] = &reference;
-                }
-            }
-            for (const auto &[visual_point_id, reference] : latest_by_point) {
-                const Eigen::Vector3d point_C = T_C_W_eval * reference->point_W;
-                if (!point_C.allFinite() || !(point_C.z() > 0.1)) {
-                    continue;
-                }
-                const double u = frame.fx * point_C.x() / point_C.z() + frame.cx;
-                const double v = frame.fy * point_C.y() / point_C.z() + frame.cy;
-                const double width = static_cast<double>(frame.heldout_gray_image.width);
-                const double height = static_cast<double>(frame.heldout_gray_image.height);
-                if (!(u >= 0.0 && u <= width - 1.0 && v >= 0.0 && v <= height - 1.0)) {
-                    continue;
-                }
-                VisualProbeCandidate candidate;
-                candidate.surface = surface;
-                candidate.ref = *reference;
-                candidate.surface_id = listed.surface_id;
-                candidate.visual_point_id = visual_point_id;
-                candidates.push_back(std::move(candidate));
-            }
-        }
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const VisualProbeCandidate &left, const VisualProbeCandidate &right) {
-                      if (left.surface_id != right.surface_id) {
-                          return left.surface_id < right.surface_id;
-                      }
-                      return left.visual_point_id < right.visual_point_id;
-                  });
-        if (candidates.size() > config.max_visual_probes_per_frame) {
-            candidates.resize(config.max_visual_probes_per_frame);
-        }
-        return candidates;
-    }
-
     void evaluate_visual(const ObservationFrameRecord &frame, const Eigen::Isometry3d &T_C_W_eval) {
-        const bool camera_usable = frame.has_camera && frame.heldout_gray_image.valid() &&
-                                  config.max_visual_probes_per_frame > 0 &&
-                                  std::isfinite(frame.fx) && std::isfinite(frame.fy) &&
-                                  std::isfinite(frame.cx) && std::isfinite(frame.cy) &&
-                                  frame.fx > 0.0 && frame.fy > 0.0 &&
-                                  std::isfinite(frame.exposure_a) &&
-                                  std::isfinite(frame.exposure_b) &&
-                                  T_C_W_eval.matrix().allFinite();
-        if (!camera_usable) {
-            return;
-        }
-        const double voxel_size_m = config.ledger_config.map_config.voxel_size_m;
-        const auto candidates = select_visual_probes(frame, T_C_W_eval);
+        if (!camera_usable_for_frame(frame, config.max_visual_probes_per_frame, T_C_W_eval)) return;
+        const auto surfaces = allowed_surfaces(ledger, config.filter_mode);
+        const auto candidates = select_visual_candidates(
+            ledger, frame, T_C_W_eval, surfaces, config.max_visual_probes_per_frame);
         for (const auto &candidate : candidates) {
-            const VisualPatchObservation &ref = candidate.ref;
-            const FusedSurfaceEstimate &surface = candidate.surface;
+            const auto &surface = surfaces[candidate.surface_index];
+            const auto &ref = candidate.reference;
             ++metrics.visual_total_probes;
             ++metrics.visual_tracks_evaluated;
-            const Eigen::Vector3d normal_W = surface.normal_W / surface.normal_W.norm();
-            const Eigen::Isometry3d T_W_C_ref = ref.T_C_W.inverse();
-            if (!T_W_C_ref.matrix().allFinite()) {
-                continue;
+            // 跨格重关联仅作诊断，不影响参考块的采样与计分。
+            Eigen::Vector3d center;
+            if (reference_surface_intersection(ref, surface, center)) {
+                const uint64_t center_id = encode_surface_id_or_zero(
+                    center, config.ledger_config.map_config.voxel_size_m,
+                    surface_slot_or_default(ref.surface_id));
+                if (center_id != 0 && center_id != ref.surface_id) ++metrics.visual_tracks_cross_voxel;
             }
-            const Eigen::Vector3d origin_W = T_W_C_ref.translation();
-            const Eigen::Matrix3d R_W_C_ref = T_W_C_ref.linear();
-            // 参考图像块中心射线与表面平面求交，用于跨格重关联诊断统计。
-            const Eigen::Vector3d center_ray_C((ref.uv_px.x() - ref.cx) / ref.fx,
-                                               (ref.uv_px.y() - ref.cy) / ref.fy, 1.0);
-            const Eigen::Vector3d center_ray_W = R_W_C_ref * center_ray_C;
-            const double center_denom = normal_W.dot(center_ray_W);
-            if (std::abs(center_denom) > 1e-9) {
-                const double center_distance =
-                    normal_W.dot(surface.center_W - origin_W) / center_denom;
-                if (center_distance > 1e-6 && std::isfinite(center_distance)) {
-                    const Eigen::Vector3d center_point_W = origin_W + center_distance * center_ray_W;
-                    const uint64_t center_surface_id = encode_surface_id_or_zero(
-                        center_point_W, voxel_size_m,
-                        surface_slot_or_default(candidate.surface_id));
-                    if (center_surface_id != 0 && center_surface_id != candidate.surface_id) {
-                        ++metrics.visual_tracks_cross_voxel;
-                    }
-                }
-            }
-            const int side = ref.patch_side;
-            const size_t pixel_count = static_cast<size_t>(side) * side;
-            std::vector<double> target_patch;
-            target_patch.reserve(pixel_count);
-            bool sampling_valid = true;
-            for (int py = 0; py < side && sampling_valid; ++py) {
-                for (int px = 0; px < side; ++px) {
-                    const double offset_x = px - 0.5 * static_cast<double>(side - 1);
-                    const double offset_y = py - 0.5 * static_cast<double>(side - 1);
-                    const double u_ref = ref.uv_px.x() + offset_x;
-                    const double v_ref = ref.uv_px.y() + offset_y;
-                    const Eigen::Vector3d ray_C((u_ref - ref.cx) / ref.fx,
-                                                (v_ref - ref.cy) / ref.fy, 1.0);
-                    const Eigen::Vector3d ray_W = R_W_C_ref * ray_C;
-                    const double denom = normal_W.dot(ray_W);
-                    if (!std::isfinite(denom) || std::abs(denom) < 1e-9) {
-                        sampling_valid = false;
-                        break;
-                    }
-                    const double distance = normal_W.dot(surface.center_W - origin_W) / denom;
-                    if (!(distance > 1e-6) || !std::isfinite(distance)) {
-                        sampling_valid = false;
-                        break;
-                    }
-                    const Eigen::Vector3d point_W = origin_W + distance * ray_W;
-                    const Eigen::Vector3d point_C = T_C_W_eval * point_W;
-                    if (!(point_C.z() > 1e-6) || !point_C.allFinite()) {
-                        sampling_valid = false;
-                        break;
-                    }
-                    const double u_target = frame.fx * point_C.x() / point_C.z() + frame.cx;
-                    const double v_target = frame.fy * point_C.y() / point_C.z() + frame.cy;
-                    double intensity = 0.0;
-                    double grad_u = 0.0;
-                    double grad_v = 0.0;
-                    if (!frame.heldout_gray_image.sample_bilinear(
-                            u_target, v_target, intensity, grad_u, grad_v)) {
-                        sampling_valid = false;
-                        break;
-                    }
-                    target_patch.push_back(intensity);
-                }
-            }
-            if (!sampling_valid || target_patch.size() != pixel_count) {
-                continue;
-            }
-            const double ratio = frame.exposure_a / std::max(1e-6, ref.exposure_a);
-            if (!std::isfinite(ratio)) {
-                continue;
-            }
-            double observed_mean = 0.0;
-            double predicted_mean = 0.0;
-            for (size_t k = 0; k < pixel_count; ++k) {
-                const double predicted =
-                    ratio * (static_cast<double>(ref.ref_patch[k]) - ref.exposure_b) +
-                    frame.exposure_b;
-                observed_mean += target_patch[k];
-                predicted_mean += predicted;
-            }
-            observed_mean /= static_cast<double>(pixel_count);
-            predicted_mean /= static_cast<double>(pixel_count);
-            double residual_sq_sum = 0.0;
-            double observed_var = 0.0;
-            double predicted_var = 0.0;
-            double covariance = 0.0;
-            for (size_t k = 0; k < pixel_count; ++k) {
-                const double predicted =
-                    ratio * (static_cast<double>(ref.ref_patch[k]) - ref.exposure_b) +
-                    frame.exposure_b;
-                const double residual = target_patch[k] - predicted;
-                const double observed_centered = target_patch[k] - observed_mean;
-                const double predicted_centered = predicted - predicted_mean;
-                residual_sq_sum += residual * residual;
-                observed_var += observed_centered * observed_centered;
-                predicted_var += predicted_centered * predicted_centered;
-                covariance += observed_centered * predicted_centered;
-            }
-            const double patch_rmse = std::sqrt(residual_sq_sum / static_cast<double>(pixel_count));
-            double zncc = 0.0;
-            if (observed_var > 1e-9 && predicted_var > 1e-9) {
-                zncc = covariance / std::sqrt(observed_var * predicted_var);
-                zncc = std::max(-1.0, std::min(1.0, zncc));
-            }
-            const double sigma2 =
-                std::max(1e-6, config.visual_sigma_floor * config.visual_sigma_floor) +
-                std::max(0.0, ref.intensity_sigma * ref.intensity_sigma);
-            const double nis = (patch_rmse * patch_rmse) / sigma2;
-            if (!std::isfinite(zncc) || !std::isfinite(patch_rmse) || !std::isfinite(nis)) {
-                continue;
-            }
+            const auto sample = sample_visual_patch(frame, surface, ref, T_C_W_eval,
+                                                    config.visual_sigma_floor);
+            if (!sample.valid) continue;
             ++metrics.visual_matched_probes;
-            visual_rmse_sum += patch_rmse;
-            visual_zncc_sum += zncc;
-            visual_nis_sum += nis;
-            visual_capped_nis_sum += std::min(nis, kUnmatchedPenalty);
-            visual_pixel_sq_sum += residual_sq_sum;
-            visual_pixel_count += pixel_count;
+            visual_rmse_sum += sample.photometric_rmse;
+            visual_zncc_sum += sample.zncc;
+            visual_nis_sum += sample.nis;
+            visual_capped_nis_sum += std::min(sample.nis, kUnmatchedPenalty);
+            visual_pixel_sq_sum += sample.pixel_residual_sq_sum;
+            visual_pixel_count += sample.pixel_count;
         }
     }
 
@@ -543,8 +317,14 @@ struct StreamEvaluationSession {
 
         if (frame_index >= config.warmup_frames) {
             ++metrics.frames_evaluated;
-            evaluate_lidar(frame, T_W_I_eval);
-            evaluate_visual(frame, T_C_W_eval);
+            // 严格因果：外部探针先于当前帧入账，且仅在非预热帧触发。
+            if (config.frame_probe_callback) {
+                config.frame_probe_callback(ledger, frame, T_W_I_eval, T_C_W_eval);
+            }
+            if (config.run_builtin_probes) {
+                evaluate_lidar(frame, T_W_I_eval);
+                evaluate_visual(frame, T_C_W_eval);
+            }
         }
         ingest_frame(frame, use_ref_pose, T_W_I_eval, T_C_W_eval, T_delta);
         ++frame_index;

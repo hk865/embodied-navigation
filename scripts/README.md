@@ -1,6 +1,6 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-2026-12-14 核对跟踪文件、行数与 `eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+2026-12-15 核对跟踪文件、行数与 `eval_unified_surface_observations.py`、`eval_multisensor_reprojection.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
 
 ## 模块定位与架构层级
 
@@ -27,6 +27,7 @@ scripts/
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
 ├── eval_slam_backend.py                      # 235 行，SLAM 后端关键帧轨迹与消融评估 CLI
 ├── eval_unified_surface_observations.py      # 77 行，统一表面观测离线评测 CLI（轨迹与四路因果留出预测）
+├── eval_multisensor_reprojection.py          # 60 行，多传感器重投影离线评测 CLI（两模式×两过滤×双位姿）
 ├── explore_waypoint_client.py                # 19 行，薄 CLI 包装入口（委托 simulation.dynanav.waypoint_client）
 ├── prepare_dynanav_waypoint_candidates.py    # 61 行，PCT 路线候选建议（只读、不下发动作）
 ├── query_scene_map.py                        # 76 行，查询已落盘地图快照的 CLI
@@ -44,7 +45,7 @@ scripts/
 └── summarize_dynanav_experiment.py           # 19 行，汇总 run 目录收据与 journal
 ```
 
-`git ls-files scripts` 共列出 45 个文件，其中 Python 脚本 41 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 77 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
+`git ls-files scripts` 共列出 46 个文件，其中 Python 脚本 42 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。统一表面观测入口 77 行，多传感器重投影入口 60 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
 
 ## 逐文件职责
 
@@ -70,10 +71,27 @@ scripts/
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
 | `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 | `eval_unified_surface_observations.py` | 统一表面观测离线评测 CLI（77 行）：解析参数后委托 `localization_mapping.verified_map.observation_eval.evaluate_surface_observation_run`，默认强制同跑 `run_manifest.json` 校验与流/摘要/轨迹对齐，调用 `eval_surface_prediction` 计算四路因果留出预测指标。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--vio-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-missing-post-vio`、`--allow-legacy-v1`、`--allow-missing-manifest` |
+| `eval_multisensor_reprojection.py` | 多传感器重投影离线评测 CLI（60 行）：解析参数后委托 `localization_mapping.verified_map.reprojection_eval.evaluate_multisensor_reprojection_run`，默认强制同跑 `run_manifest.json` 校验、健康摘要判定、GT 对齐参考轨迹与原子指标输出，调用 `eval_multisensor_reprojection` 对比 `same_voxel_nearest` 与 `predictive_occlusion_dda` 两模式。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-legacy-v1`、`--allow-missing-manifest`、`--modes LIST`、`--filters LIST`、`--poses LIST`、`--max-surfaces N`（0）、`--retain-radius-m F`（0.0） |
 
 ### 统一表面观测评分
 
 在仓库根目录设置 `PYTHONPATH=src`，按[实验报告](../experiments/unified-surface-observation/REPORT.md)复算。正式入口用 `run_manifest.json` 绑定流、摘要、LIO 和 VIO 轨迹的 SHA-256。`--allow-missing-manifest` 仅允许清单缺失，有清单时仍校验内容。显式使用该选项或 `--allow-legacy-v1` 后，输出 `official_scorable=false`、`diagnostic_mode=true`。缺少有效 GT 姿态时只评在线臂。限容对照的 `--max-surfaces` 和 `--retain-radius-m` 由 C++ 程序 `eval_surface_prediction` 解析。
+
+### 多传感器重投影评分
+
+在仓库根目录指定 `PROJECT_DATA_ROOT` 和 `UMC_BUILD_DIR`。独立复算使用新目录，保留原归档。激光首命中遮挡按截断测距 NIS 计分，视觉仅对合成真值确认的正确拦截免罚。`joint.diagnostic_zero_cost_joint` 只用于核对旧的全免口径。详见[审查报告](../experiments/multisensor-reprojection/REPORT.md)。
+
+```bash
+data="$PROJECT_DATA_ROOT/embodied-navigation"
+out=$(mktemp -d) || exit 1
+PYTHONPATH=src python3 -B scripts/eval_multisensor_reprojection.py \
+  --run-dir "$data/runs/unified-surface-observation/m3dgr_d01" \
+  --gt-tum "$data/cache/slam_baselines/M3DGR_Dynamic01/gt.tum" \
+  --calib-json "$data/runs/20261213-verified-map-e2e-validation/m3dgr_cross_calib/dynamic02_vrpn_calib.json" \
+  --dataset M3DGR_Dynamic01 --umc-build-dir "$UMC_BUILD_DIR" --out "$out/metrics.json"
+```
+
+正式入口同样用 `run_manifest.json` 绑定观测流、摘要、LIO 与 VIO 轨迹的 SHA-256；`--dataset` 覆盖标定收据绑定的评测序列名称；`--allow-missing-manifest` 仅允许清单缺失，已有清单仍严格校验。摘要按 `summary_ok && flush_ok && !worker_failed && worker_error=='' && !in_progress && frames_rejected_or_failed==0` 判定流健康；正式可评分要求清单已校验、非 `--allow-legacy-v1`、流健康且未启用 `--allow-missing-manifest`。GT 有有效姿态变化时调用公开 `align_gt_tum_to_slam_world` 生成参考 IMU 轨迹，缺少有效 GT 姿态时仅评 `online_pose` 并记录 `ref_pose_disabled_reason=missing_gt_orientation`。指标 JSON 与参考轨迹均先在目标同目录写隐藏临时文件，全部通过后再 `os.replace` 原子发布；失败会清理临时文件并回滚新生成的参考轨迹。`--modes`、`--filters`、`--poses` 支持 `all` 或逗号分隔，`same_voxel`/`predictive` 简写会规整为全称。
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -151,6 +169,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 | `summarize_dynanav_experiment.py` | `tests/unit/test_dynanav_experiment_summary.py` |
 | `dynanav_observer_transport.py` | `tests/unit/test_dynanav_observer_transport.py` |
 | `eval_unified_surface_observations.py` | `tests/unit/test_unified_surface_observation.py`（`test_script_cli_delegates_to_evaluate_run` 覆盖 CLI 参数透传与 stdout JSON） |
+| `eval_multisensor_reprojection.py` | `tests/unit/test_multisensor_reprojection.py`（覆盖 CLI 参数透传与 stdout JSON，以及封装层清单校验、摘要健康、对齐、原子输出与真实二进制 JSON 契约） |
 | `configure_data.py`、`run_dynanav_experiment.py`、`run_with_bounded_log.py`、`dynanav_exploration/review_roi.py` | 无独立测试文件；`run_with_bounded_log.py` 经启动器集成用例间接覆盖 |
 
 这些测试不启动 Isaac、GPU 或真实 ROS 图；真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。
