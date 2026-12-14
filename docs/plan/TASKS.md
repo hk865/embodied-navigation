@@ -44,7 +44,7 @@
 | 分支 | owner | 现场 SHA / 状态 | merge-base | 职责 | 当前状态 | 后续处置 / 前置条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `main` | 用户 | `20019d7` | 自身 | 唯一固定集成/发布基线 | 已含 Phase 1–5 统一底座、Wave 0–3 正交重构与纯提醒无门禁方案 | 仅接收独立验证、审阅通过的成果；合并/推送由用户执行 |
-| `exp/static-map-feedback` | Codex | 基于 `exp/temporal-visibility @ 82c4bd5`，共同登记后独立开发 | 与 main 为 `20019d7` | 统一图已验证表面能否改善后续实时配准 | `experiments/static-map-feedback/REPORT.md`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，独立验证后决定是否转功能分支供 main 审阅 |
+| `exp/static-map-feedback` | Codex | 基于 `exp/temporal-visibility @ 82c4bd5`，共同登记后独立开发 | 与 main 为 `20019d7` | 统一图已验证表面能否改善后续实时配准 | [Dynamic01 单独几何及联合反馈对照](../../experiments/static-map-feedback/REPORT.md)，运行时代码 `da1f9f7`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，定位收益不稳定，建议审阅后归档 |
 | `exp/filtered-livo-replay` | Codex | 基于 `exp/temporal-visibility @ 82c4bd5`，共同登记后独立开发 | 与 main 为 `20019d7` | 用首遍延迟标签重放原始传感器，测量动静过滤对定位的收益 | `experiments/filtered-livo-replay/REPORT.md`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，独立验证后决定是否转功能分支供 main 审阅 |
 | `exp/retractable-lag-smoothing` | Codex | 基于 `exp/temporal-visibility @ 82c4bd5`，共同登记后独立开发 | 与 main 为 `20019d7` | 固定滞后窗口内撤销匹配项并重解状态，检验精度、代价及退化边界 | `experiments/retractable-lag-smoothing/REPORT.md`，复盘日 2026-12-14 | 统一地图与 LIVO 前端，独立验证后决定是否转功能分支供 main 审阅 |
 | `exp/temporal-visibility` | Codex | 父提交 `feat/slam-unified-reversible-map @ 5e841c5` | 与 main 为 `20019d7` | 验证无历史地图的前后帧动静分流和体素纹理一致性 | [合成、跨度及 Dynamic01 对照](../../experiments/temporal-visibility/REPORT.md)，代码 `d81e033`、实验 `a648987`，复盘日 2026-12-14 | 供统一地图和 LIVO 前端使用，慢移仍掩盖退化，建议核准后归档，暂不转功能分支或合入 main |
