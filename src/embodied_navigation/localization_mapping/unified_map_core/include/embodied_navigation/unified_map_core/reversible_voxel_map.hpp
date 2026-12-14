@@ -120,6 +120,7 @@ struct FusedSurfaceEstimate {
     double static_prior = 0.5;
     double occupancy_log_odds = 0.0;
     double tracking_variance_scale = 1.0;
+    size_t texture_views = 0;
 };
 
 // 4D 半静态时间存在阶段：严格区分“最后确认在场”与“首次可靠穿空确认离开”。

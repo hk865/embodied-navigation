@@ -32,6 +32,7 @@ which is included as part of this source code package.
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include "live_control.h"
+#include "embodied_navigation/unified_map_core/visibility_commit.hpp"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <nav_msgs/msg/path.hpp>
 #include "live_map_shm.hpp"
@@ -308,10 +309,16 @@ class LIVMapper {
     double unified_chi2_gate_ = 16.0;
     // 是否启用前端 10 Hz 动静点分流（默认开启）。
     bool unified_dynamic_split_enabled_ = true;
-    V3D last_rev_kf_pos_ = V3D::Zero();
-    Eigen::Matrix3d last_rev_kf_rot_ = Eigen::Matrix3d::Identity();
-    bool has_last_rev_kf_ = false;
-    uint64_t next_rev_kf_id_ = 1;
+    embodied_navigation::unified_map::VisibilityCommitQueue visibility_queue_;
+    std::optional<embodied_navigation::unified_map::PendingScan> pending_scan_;
+    void attachTexture();
+    void commitVisibility();
+    void advanceVisibility(int64_t stamp_ns, uint64_t revision);
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubConfirmed, pubWindowDynamic, pubVerified;
+    size_t window_count_ = 0, window_keyframes_ = 0, window_cameras_ = 0;
+    size_t window_confirmed_ = 0, window_dynamic_ = 0, window_unknown_ = 0;
+    size_t window_patches_ = 0, window_trials_ = 0;
+    double window_ms_ = 0.0;
     size_t unified_zupt_fired_ = 0;
     size_t unified_zupt_cv_blocked_ = 0;
     void publishControlHealth(double scan_s, const live_control::Verdict &verdict);

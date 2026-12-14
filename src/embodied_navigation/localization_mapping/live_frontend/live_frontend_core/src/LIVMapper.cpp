@@ -153,6 +153,11 @@ LIVMapper::~LIVMapper() {
                     lvft_fused_frames_, lvft_fused_priors_);
     }
     if (this->node && voxelmap_manager && voxelmap_manager->unified_frames_ > 0) {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[VISIBILITY] frames=%zu keyframes=%zu cameras=%zu confirmed=%zu dynamic=%zu "
+                    "unknown=%zu texture_trials=%zu patches=%zu total_ms=%.3f",
+                    window_count_, window_keyframes_, window_cameras_, window_confirmed_,
+                    window_dynamic_, window_unknown_, window_trials_, window_patches_, window_ms_);
         const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
         const auto rev_sum = voxelmap_manager->unified_reversible_map_.lifecycle_summary();
         RCLCPP_INFO(
@@ -598,6 +603,9 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
 
     pubNavigationCloud =
         this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_full", 10);
+    pubConfirmed = node->create_publisher<sensor_msgs::msg::PointCloud2>("/dynanav/slam/confirmed_cloud", 2);
+    pubWindowDynamic = node->create_publisher<sensor_msgs::msg::PointCloud2>("/dynanav/slam/window_dynamic", 2);
+    pubVerified = node->create_publisher<sensor_msgs::msg::PointCloud2>("/dynanav/slam/verified_surfaces", 2);
     pubDynamicCloud =
         this->node->create_publisher<sensor_msgs::msg::PointCloud2>("/dynanav/slam/dynamic_cloud", 10);
     pubLaserCloudFullRes =
@@ -905,6 +913,7 @@ void LIVMapper::handleVIO() {
             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
                                       voxelmap_manager->voxel_map_,
                                       LidarMeasures.last_lio_update_time - _first_lidar_time);
+            attachTexture();
         }
         // BOUNDARY_TIMING_BEGIN vio_process_close
     }
@@ -918,6 +927,7 @@ void LIVMapper::handleVIO() {
     backendVioSnapshot(vio_manager->last_frame_ekf_updated);
     diag_stage(12, 1, _state);
     publish_post_vio_odometry(vio_manager->last_frame_ekf_updated);
+    commitVisibility();
     if (imu_prop_enable) {
         ekf_finish_once = true;
         latest_ekf_state = _state;
@@ -1065,6 +1075,7 @@ void LIVMapper::handleLIO() {
             if (kept != i) {
                 feats_down_body->points[kept] = feats_down_body->points[i];
                 manager.pv_list_[kept] = manager.pv_list_[i];
+                manager.pv_nis_outlier_[kept] = manager.pv_nis_outlier_[i];
                 manager.cross_mat_list_[kept] = manager.cross_mat_list_[i];
                 manager.body_cov_list_[kept] = manager.body_cov_list_[i];
             }
@@ -1072,6 +1083,7 @@ void LIVMapper::handleLIO() {
         }
         feats_down_body->resize(kept);
         manager.pv_list_.resize(kept);
+        manager.pv_nis_outlier_.resize(kept);
         manager.cross_mat_list_.resize(kept);
         manager.body_cov_list_.resize(kept);
         manager.feats_down_size_ = feats_down_size = kept;
@@ -1170,89 +1182,8 @@ void LIVMapper::handleLIO() {
         pubDynamicCloud->publish(dyn_msg);
     }
 
-    // 按关键帧位移(>=0.5m)、旋转(>=0.2rad)或存在待提交负射线证据，更新 UnifiedReversibleMap 四态与 4D 区间。
-    const double kf_trans_m = (_state.pos_end - last_rev_kf_pos_).norm();
-    const double rot_trace =
-        std::clamp(0.5 * ((last_rev_kf_rot_.transpose() * _state.rot_end).trace() - 1.0), -1.0, 1.0);
-    const double kf_rot_rad = std::acos(rot_trace);
-    const bool need_rev_kf = !has_last_rev_kf_ || kf_trans_m >= 0.5 || kf_rot_rad >= 0.2;
-    if (need_rev_kf || !voxelmap_manager->pending_cleared_rays_.empty()) {
-        embodied_navigation::unified_map::KeyframeObservationBatch rev_batch;
-        rev_batch.keyframe_id = next_rev_kf_id_++;
-        rev_batch.stamp_ns = rev_scan_ns;
-        rev_batch.T_W_I = Eigen::Isometry3d::Identity();
-        rev_batch.T_W_I.linear() = _state.rot_end;
-        rev_batch.T_W_I.translation() = _state.pos_end;
-        rev_batch.pose_valid = rev_pose_valid;
-        rev_batch.extrinsic_valid = true;
-        rev_batch.calibration_revision = rev_calib_rev;
-
-        const Eigen::Isometry3d T_I_W = rev_batch.T_W_I.inverse();
-        std::unordered_map<uint64_t, std::vector<Eigen::Vector3d>> grouped_pts_I;
-        if (need_rev_kf && voxelmap_manager->static_pv_list_.size() >= 20) {
-            grouped_pts_I.reserve(voxelmap_manager->static_pv_list_.size() / 4 + 16);
-            for (const auto &pv : voxelmap_manager->static_pv_list_) {
-                const uint64_t sid =
-                    embodied_navigation::unified_map::UnifiedReversibleMap::pack_grid_surface_id(
-                        pv.point_w, 0.5);
-                grouped_pts_I[sid].push_back(T_I_W * pv.point_w);
-            }
-            rev_batch.lidar_clusters.reserve(grouped_pts_I.size());
-            const size_t ray_stride =
-                std::max<size_t>(1, grouped_pts_I.size() / static_cast<size_t>(512));
-            size_t cluster_idx = 0;
-            for (auto &kv : grouped_pts_I) {
-                if (kv.second.empty()) {
-                    continue;
-                }
-                embodied_navigation::unified_map::KeyframeObservationBatch::SurfacePointsI sp;
-                sp.surface_id = kv.first;
-                sp.static_prior = 0.5;
-                if ((cluster_idx % ray_stride) == 0 && rev_batch.rays.size() < 512) {
-                    embodied_navigation::unified_map::RawRayEvidence ray;
-                    ray.keyframe_id = rev_batch.keyframe_id;
-                    ray.surface_id = kv.first;
-                    ray.stamp_ns = rev_batch.stamp_ns;
-                    ray.origin_I = extT;
-                    ray.hit_point_I = kv.second.front();
-                    ray.is_hit = true;
-                    ray.pose_valid = rev_batch.pose_valid;
-                    ray.extrinsic_valid = true;
-                    ray.in_fov = true;
-                    ray.calibration_revision = rev_batch.calibration_revision;
-                    rev_batch.rays.push_back(ray);
-                }
-                sp.points_I = std::move(kv.second);
-                rev_batch.lidar_clusters.push_back(std::move(sp));
-                ++cluster_idx;
-            }
-        }
-        // 将 10 Hz 射线穿空产出的真实负观测射线（is_hit=false，保留原始采集时刻与校验标志）补入统一可逆地图。
-        for (const auto &cr : voxelmap_manager->pending_cleared_rays_) {
-            const uint64_t sid =
-                embodied_navigation::unified_map::UnifiedReversibleMap::pack_grid_surface_id(
-                    cr.voxel_center_W, 0.5);
-            embodied_navigation::unified_map::RawRayEvidence free_ray;
-            free_ray.keyframe_id = rev_batch.keyframe_id;
-            free_ray.surface_id = sid;
-            free_ray.stamp_ns = cr.stamp_ns;
-            free_ray.origin_I = T_I_W * cr.origin_W;
-            free_ray.hit_point_I = T_I_W * cr.ray_hit_W;
-            free_ray.is_hit = false;
-            free_ray.pose_valid = cr.pose_valid;
-            free_ray.extrinsic_valid = cr.extrinsic_valid;
-            free_ray.in_fov = true;
-            free_ray.calibration_revision = cr.calibration_revision;
-            rev_batch.rays.push_back(free_ray);
-        }
-        voxelmap_manager->pending_cleared_rays_.clear();
-        voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
-        if (need_rev_kf) {
-            last_rev_kf_pos_ = _state.pos_end;
-            last_rev_kf_rot_ = _state.rot_end;
-            has_last_rev_kf_ = true;
-        }
-    }
+    // 当前里程计继续使用局部配准缓存，统一表面按中心帧延迟提交。
+    if (rev_pose_valid) advanceVisibility(rev_scan_ns, rev_calib_rev);
 
     double t4 = omp_get_wtime();
 

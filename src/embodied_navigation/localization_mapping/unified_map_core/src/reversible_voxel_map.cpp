@@ -290,6 +290,8 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
         // 若此前已归档，重新出现稳定命中时开启新一轮 PresenceEpisode（保留历史区间）。
         if (surf.state == LifecycleState::Archived) {
             surf.state = LifecycleState::Candidate;
+            // 重占据后的物体可能已经换过，旧纹理不作为新一段的观测。
+            if (!config_.store_raw_points) surf.visual_patches.clear();
             surf.hit_count = 0;
             surf.unoccluded_free_passes = 0;
             surf.first_hit_ns = batch.stamp_ns;
@@ -332,6 +334,8 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
         ray_history_.push_back(ray);
         auto it = surfaces_.find(ray.surface_id);
         if (it != surfaces_.end()) {
+            // 本帧的同面簇已经投过一次命中票，保留其射线仅用于后端修订重放。
+            if (ray.is_hit && it->second.kf_clusters_I.count(batch.keyframe_id)) continue;
             apply_ray_pass_locked(it->second, ray, batch.T_W_I, false);
         }
     }
@@ -340,7 +344,10 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
     for (const auto &[surf_id, patch] : batch.visual_patches) {
         auto it = surfaces_.find(surf_id);
         if (it != surfaces_.end()) {
-            it->second.visual_patches.push_back(patch);
+            auto &views = it->second.visual_patches;
+            // 在线模式只保留同面最近四幅裁剪，离线全量模式保留所有证据。
+            if (!config_.store_raw_points && views.size() >= 4) views.erase(views.begin());
+            views.push_back(patch);
         }
     }
 
@@ -425,6 +432,7 @@ UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_m
         }
         FusedSurfaceEstimate est;
         est.surface_id = surf.surface_id;
+        est.texture_views = surf.visual_patches.size();
         est.voxel_key = surf.voxel_key;
         est.anchor_keyframe_id = surf.anchor_keyframe_id;
         est.center_W = surf.center_W;
@@ -701,6 +709,16 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
         return res;
     }
 
+    // 同一关键帧内相机与 IMU 的相对关系不随位姿图修订改变。
+    for (auto &[id, surf] : surfaces_) {
+        for (auto &view : surf.visual_patches) {
+            auto before = keyframe_poses_.find(view.keyframe_id);
+            auto after = delta.updated_keyframe_poses.find(view.keyframe_id);
+            if (before != keyframe_poses_.end() && after != delta.updated_keyframe_poses.end()) {
+                view.T_C_W = view.T_C_W * before->second * after->second.inverse();
+            }
+        }
+    }
     // 保留在 base_observation_watermark 之后并发进来的新关键帧位姿，仅覆写提案中修订的历史位姿。
     for (const auto &[kf_id, new_pose] : delta.updated_keyframe_poses) {
         keyframe_poses_[kf_id] = new_pose;
@@ -708,6 +726,8 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
 
     // 按新位姿重算所有关键帧局部簇，必要时从 IMU 局部系支持点重分桶；并重放原始射线消去截断减法误差。
     for (auto &[id, surf] : surfaces_) {
+        // 在线模式只有压缩点簇，仍可用二阶矩更新同锚几何。
+        if (!config_.store_raw_points) recompute_lidar_geometry_locked(surf);
         const VoxelKey old_vox = surf.voxel_key;
         Cluster10d agg;
         for (auto &[kf_id, pts] : surf.kf_points_I) {
@@ -767,7 +787,6 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
         }
     }
 
-    // 同步更新视觉证据对应的世界系相机位姿增量（如关键帧在修订清单中则保持一致）。
     ++meta_.pose_revision;
     ++meta_.snapshot_id;
     meta_.base_snapshot_id = delta.base_snapshot_id;
@@ -803,6 +822,7 @@ std::optional<FusedSurfaceEstimate> UnifiedReversibleMap::get_surface(uint64_t s
     const auto &s = it->second;
     FusedSurfaceEstimate est;
     est.surface_id = s.surface_id;
+    est.texture_views = s.visual_patches.size();
     est.voxel_key = s.voxel_key;
     est.anchor_keyframe_id = s.anchor_keyframe_id;
     est.center_W = s.center_W;

@@ -1059,6 +1059,7 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
                                                      bool pose_valid,
                                                      bool extrinsic_valid,
                                                      uint64_t calibration_revision) {
+    rejected_for_mapping_.assign(pv_list_.size(), 0);
     static_pv_list_.clear();
     dynamic_points_world_.clear();
     if (!unified_dynamic_split_enabled_ || pv_list_.size() < 24) {
@@ -1081,6 +1082,7 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
         sensor_origin_W, points_W, box_excluded, pv_nis_outlier_,
         stamp_ns, pose_valid, extrinsic_valid, calibration_revision);
 
+    rejected_for_mapping_ = split.is_dynamic;
     static_pv_list_.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         if (split.is_dynamic[i] != 0) {

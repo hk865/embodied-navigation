@@ -85,6 +85,10 @@ add_library(live_frontend_core SHARED
   src/visual_snapshot.cpp
   src/multicamera_native.cpp
   src/LIVMapper.cpp
+  src/temporal_mapping.cpp
+  ../../unified_map_core/src/temporal_visibility.cpp
+  ../../unified_map_core/src/temporal_texture.cpp
+  ../../unified_map_core/src/visibility_commit.cpp
   src/live_control.cpp
   src/IMU_Processing.cpp
   src/frame.cpp

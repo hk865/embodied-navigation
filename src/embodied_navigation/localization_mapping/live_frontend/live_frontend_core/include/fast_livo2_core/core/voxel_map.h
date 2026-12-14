@@ -226,6 +226,7 @@ class VoxelMapManager {
     embodied_navigation::unified_map::RealtimeDynamicFilter dynamic_filter_;
     embodied_navigation::unified_map::UnifiedReversibleMap unified_reversible_map_;
     std::vector<uint8_t> pv_nis_outlier_;
+    std::vector<uint8_t> rejected_for_mapping_;
     std::vector<pointWithVar> static_pv_list_;
     std::vector<Eigen::Vector3d> dynamic_points_world_;
     std::vector<embodied_navigation::unified_map::ClearedRayEvidence> pending_cleared_rays_;
