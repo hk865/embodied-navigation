@@ -52,9 +52,11 @@ PYTHONPATH=src python3 -B -m unittest -v tests.unit.test_causal_hybrid_memory_st
 
 前三轮完整测试使用 `da1f9f7`，第四轮使用 `1848fbc`（仅新增实验比较器和单行补丁）。前两轮分别在既有 `test_occlusion_comparison_dda_causal_prefix_and_hole_unknown` 出现 65.09 和 69.44 毫秒耗时，超出 50 毫秒断言。第三轮仅限资源，用 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 taskset -c 0-5` 运行同一级别全量测试，该项通过。`test_dedup_roi_delta_and_speed` 用时 55.30 毫秒超过 50 毫秒，`test_8_stale_rgb_capture_time_and_future_occupancy_rejected` 的过期事件计数为 0。未更改原测试、断言、跳过条件及超时。
 
-第四轮使用默认资源，1,740 项单测中 1,729 通过、7 跳过、3 项既有环境错误、1 项新增耗时失败（网格首交 P95 为 63.53 毫秒）。四轮回归均为 94 项，91 通过、3 项缺 CPU USD 绑定跳过。父提交 `72d2a73` 同机并发诊断使用 `-f`，上述网格耗时项通过，1,207 项时首次遇到缺少 `torch` 退出。此诊断未跑完全量，不能判定新增耗时失败的原因。并发负载下的全量验收尚未通过。
+第四轮使用默认资源，1,740 项单测中 1,729 通过、7 跳过、3 项既有环境错误、1 项新增耗时失败（网格首交 P95 为 63.53 毫秒）。四轮回归均为 94 项，91 通过、3 项缺 CPU USD 绑定跳过。父提交 `72d2a73` 同机并发诊断使用 `-f`，上述网格耗时项通过，1,207 项时首次遇到缺少 `torch` 退出。此诊断未跑完全量，不能判定新增耗时失败的原因。
 
 上述三项所在模块在 `72d2a73` 和 `1848fbc` 各自单独合跑 51/51 通过，独立结果不替代全量结论。系统环境原有 `test_proprio_joint_ekf` 三项缺 `torch` 导入错误。另用 Python 3.11.17、PyTorch 2.8.0+cu128 执行 `OMP_NUM_THREADS=1 PYTHONPATH=src python -B -m unittest discover -v -s tests/unit -p 'test_proprio_*.py'`，28 通过，1 项冻结策略对照缺权重跳过。
+
+在 `1848fbc` 原 LF 克隆确认工作树干净后，追加一次限制数值库并发的全量复验。上面三条编译、单测及回归命令的 `python3` 前均加 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3,5,9`。编译通过，1,740 项单测中 1,730 通过、7 跳过、3 项缺 `torch` 导入错误，回归仍为 91 通过、3 跳过。对照 A 的 `d81e033` 记录，此轮失败和跳过名单逐项一致。该结果不能消除前四轮负载下的性能与时序风险。原收据保留为 `manifest-bc1f964.json`，本轮配置、退出码与日志见数据卷 `affinity-status.log`、`affinity-unit.log` 和 `affinity-regression.log`。
 
 ## 复现
 
