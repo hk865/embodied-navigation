@@ -32,6 +32,7 @@ which is included as part of this source code package.
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include "live_control.h"
+#include "replay_mask.hpp"
 #include "embodied_navigation/unified_map_core/visibility_commit.hpp"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <nav_msgs/msg/path.hpp>
@@ -292,6 +293,7 @@ class LIVMapper {
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pubControlHealth;
     std::string cmd_vel_topic = "/cmd_vel";
     std::string frontend_features_shm_path;
+    fastlivo_replay::ReplayMask replay_mask_;
     bool control_soft_zupt_enabled = true;
     double control_residual_divergence_mps = 1.2;
     double control_divergence_window_s = 0.30;

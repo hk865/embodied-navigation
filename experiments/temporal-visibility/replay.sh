@@ -10,6 +10,11 @@ rate=${5:-0.8}
 config=$(cd "$(dirname "$0")" && pwd)
 mkdir "$output"
 cp "$config"/{frontend,camera}.yaml "$output"
+# 二次离线回放显式传入激光局部候选，冻结在本次采集目录中。
+if [[ -n "${6:-}" ]]; then
+  cp -- "$6" "$output/labels.txt"
+  printf '\n    replay:\n      dynamic_lidar_labels: labels.txt\n' >> "$output/frontend.yaml"
+fi
 cd "$output"
 export ROS_LOG_DIR="$output/ros_logs" TMPDIR="$output" FASTLIVO_REPLAY_RELIABLE=1
 source "$install/setup.bash"

@@ -147,6 +147,15 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
 }
 
 LIVMapper::~LIVMapper() {
+    if (this->node && replay_mask_.frames()) {
+        const auto &m = replay_mask_;
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[REPLAY_MASK] frames=%zu used=%zu affected=%zu labels=%zu removed=%zu "
+                    "misses=%zu ambiguous=%zu rms_mm=%.6f",
+                    m.frames(), m.used(), m.affected, m.total, m.removed, m.misses,
+                    m.total - m.removed - m.misses,
+                    m.removed ? 1000. * std::sqrt(m.squared_distance / m.removed) : 0.);
+    }
     if (this->node && (lvft_fused_frames_ > 0 || !frontend_features_shm_path.empty())) {
         RCLCPP_INFO(this->node->get_logger(),
                     "[LVFT_FUSION] summary fused_frames=%zu total_priors=%zu",
@@ -294,6 +303,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<double>("control.residual_divergence_mps", 1.2);
     this->node->declare_parameter<double>("control.divergence_window_s", 0.30);
     this->node->declare_parameter<std::string>("live_map.frontend_features_shm", "");
+    const auto labels = this->node->declare_parameter<std::string>("replay.dynamic_lidar_labels", "");
+    if (!labels.empty()) replay_mask_.load(labels);
     this->node->declare_parameter<bool>("unified_map.selection_enabled", true);
     this->node->declare_parameter<int>("unified_map.max_selected", 320);
     this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
@@ -1030,6 +1041,9 @@ void LIVMapper::handleLIO() {
         }
     }
 
+    // 仅在离线二次回放中按局部几何剔除取样点，原始去畸变点云继续用于导航。
+    replay_mask_.filter(sec2Stamp(LidarMeasures.last_lio_update_time).nanoseconds(), *feats_down_body);
+
     double t_down = omp_get_wtime();
 
     feats_down_size = feats_down_body->points.size();
@@ -1191,7 +1205,7 @@ void LIVMapper::handleLIO() {
         voxelmap_manager->mapSliding();
     }
 
-    PointCloudXYZI::Ptr laserCloudFullRes(dense_map_en ? feats_undistort : feats_down_body);
+    PointCloudXYZI::Ptr laserCloudFullRes((dense_map_en || replay_mask_.frames()) ? feats_undistort : feats_down_body);
     int size = laserCloudFullRes->points.size();
     PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
 

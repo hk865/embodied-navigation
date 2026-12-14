@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import struct
 
 import numpy as np
@@ -45,6 +46,20 @@ def window_centers(stamps):
     return centers
 
 
+def replay_mask_summary(log: str):
+    """防止截断录包或未加载掩码的前端被当成有效二次回放。"""
+    lines = [line for line in log.splitlines() if "[REPLAY_MASK]" in line]
+    if len(lines) != 1:
+        raise ValueError("需要唯一的二次回放掩码收据")
+    fields = dict(re.findall(r"(\w+)=([0-9.]+)", lines[0].split("[REPLAY_MASK]")[1]))
+    totals = {k: int(fields[k]) for k in ("frames", "used", "affected", "labels", "removed",
+                                         "misses", "ambiguous")}
+    if (totals["frames"] != totals["used"] or totals["removed"] == 0
+            or totals["labels"] != totals["removed"] + totals["misses"] + totals["ambiguous"]):
+        raise ValueError("二次回放未完整消费掩码或无有效剔除")
+    return dict(**totals, rms_mm=float(fields["rms_mm"]))
+
+
 def evaluate_replay(capture: Path, output: Path, truth: Path, calibration: Path,
                     export_scans: bool, require_window: bool = False):
     """使用 LIO 同戳姿态求激光原点，VIO 后验独立送交轨迹评测。"""
@@ -73,9 +88,16 @@ def evaluate_replay(capture: Path, output: Path, truth: Path, calibration: Path,
     stamps = sorted(poses)
     traj = np.array([poses[t] for t in stamps])
     tum = save_tum_trajectory(output / "frontend.tum", np.array(stamps) * 1e-9, traj[:, :3], traj[:, 3:])
-    scores = evaluate_tum_against_gt(tum, truth, dataset="M3DGR_Dynamic01", algo="live_frontend",
-                                     trajectory_type="causal_online", scoring_protocol="strict",
+    # 首遍的双向窗口使用未来三帧，评测不可将第二遍标为因果在线或全局后端。
+    second_pass = bool(params.get("replay", {}).get("dynamic_lidar_labels"))
+    scores = evaluate_tum_against_gt(tum, truth, dataset="M3DGR_Dynamic01",
+                                     algo="filtered_livo_replay" if second_pass else "live_frontend",
+                                     trajectory_type="unknown" if second_pass else "causal_online",
+                                     scoring_protocol="strict",
                                      calibration_path=calibration)
+    if second_pass:
+        scores["observation_protocol"] = "offline_two_pass"
+        scores["replay_mask"] = replay_mask_summary((capture / "frontend.log").read_text())
     if export_scans:
         count = dropped = n_points = 0
         with (output / "scans.bin").open("wb") as stream:
