@@ -140,7 +140,17 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     vio_manager.reset(new VIOManager());
     root_dir = ROOT_DIR;
     initializeFiles();
-    initializeComponents(this->node); // initialize components errors
+    initializeComponents(this->node);
+    const auto file = node->declare_parameter<std::string>("diagnostics.lag_observations", "");
+    if (!file.empty()) {
+        if (slam_mode_ != LIVO || !frontend_features_shm_path.empty() ||
+            vio_manager->inverse_composition_en)
+            throw std::runtime_error("lag recording requires standalone forward LIVO");
+        lag_stream_.exceptions(std::ios::failbit | std::ios::badbit);
+        lag_stream_.open(file, std::ios::binary);
+        lag_stream_.write("LAGOBS01", 8);
+        vio_manager->record_lag = true;
+    }
     initializeBackendSnapshots();
     path.header.stamp = this->node->now();
     path.header.frame_id = odom_frame;

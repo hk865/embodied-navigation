@@ -71,6 +71,7 @@ typedef struct PointToPlane {
     double eigen_value_;
     bool is_valid_;
     float dis_to_plane_;
+    double lag_precision_ = 0.;
     // Read-only diagnostic sidecar, never used by association or estimation.
     size_t diag_source_index_ = 0;
     int diag_origin_ = 0, diag_plane_id_ = -1, diag_plane_points_ = 0;

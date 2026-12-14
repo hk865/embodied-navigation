@@ -2144,6 +2144,20 @@ void VIOManager::updateState(cv::Mat img, int level) {
 
             if (!checkpoint.advance(solution, candidate)) break;
             // FASTLIVO_DIAG_BEGIN iteration_accepted_updateState
+            if (record_lag && level == 0) {
+                lag_patches.clear();
+                lag_rotation = Rwi;
+                lag_position = Pwi;
+                Eigen::Matrix<double, Eigen::Dynamic, 8> block(patch_size_total, 8);
+                for (int i = 0; i < total_points; ++i) {
+                    const auto *point = visual_submap->voxel_points[i];
+                    if (!point || !patch_measurements[i]) continue;
+                    const int off = i * patch_size_total;
+                    block.leftCols<7>() = H_sub.middleRows(off, patch_size_total);
+                    block.col(7) = z.segment(off, patch_size_total);
+                    lag_patches.emplace_back(point->pos_, block.transpose() * block / img_point_cov);
+                }
+            }
             if (diag_enabled) {
                 diag_record[9] = 1.0;
                 fastlivo_diag::append(diag_record, H_T_H.block<7, 7>(0, 0) / img_point_cov);

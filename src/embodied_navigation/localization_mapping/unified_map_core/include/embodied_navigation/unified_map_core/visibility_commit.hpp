@@ -20,6 +20,7 @@ struct CommittedScan {
     int64_t stamp_ns = 0;
     std::vector<Eigen::Vector3d> confirmed_W;
     std::vector<Eigen::Vector3d> dynamic_W;
+    std::vector<uint32_t> dynamic_indices;
     size_t unknown = 0;
     size_t patches = 0;
     size_t patch_trials = 0;

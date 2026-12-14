@@ -52,9 +52,22 @@ void LIVMapper::commitVisibility() {
     const auto start = std::chrono::steady_clock::now();
     auto &map = voxelmap_manager->unified_reversible_map_;
     const auto stamp_ns = pending_scan_->scan.stamp_ns;
+    recordLagObservations(stamp_ns);
     const auto before = map.current_metadata().snapshot_id;
     const auto delayed = visibility_queue_.push(std::move(*pending_scan_), map);
     pending_scan_.reset();
+    if (lag_stream_.is_open()) {
+        const int64_t center_ns = delayed ? delayed->stamp_ns : 0;
+        lag_stream_.write(reinterpret_cast<const char *>(&center_ns), sizeof(center_ns));
+        if (delayed) {
+            const uint32_t count = delayed->dynamic_indices.size();
+            lag_stream_.write(reinterpret_cast<const char *>(&count), sizeof(count));
+            for (size_t i = 0; i < count; ++i) {
+                lag_stream_.write(reinterpret_cast<const char *>(&delayed->dynamic_indices[i]), 4);
+                lag_stream_.write(reinterpret_cast<const char *>(delayed->dynamic_W[i].data()), 24);
+            }
+        }
+    }
     window_ms_ += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     if (!delayed) return;

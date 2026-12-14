@@ -313,6 +313,8 @@ class LIVMapper {
     std::optional<embodied_navigation::unified_map::PendingScan> pending_scan_;
     void attachTexture();
     void commitVisibility();
+    std::ofstream lag_stream_;
+    void recordLagObservations(int64_t stamp_ns);
     void advanceVisibility(int64_t stamp_ns, uint64_t revision);
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubConfirmed, pubWindowDynamic, pubVerified;
     size_t window_count_ = 0, window_keyframes_ = 0, window_cameras_ = 0;

@@ -110,6 +110,11 @@ class VIOManager {
     double img_point_cov, outlier_threshold, ncc_thre;
 
     SubSparseMap *visual_submap;
+    // 保存最细层一次线性化的逐块增广正规矩阵，避免重复利用金字塔像素。
+    bool record_lag = false;
+    M3D lag_rotation;
+    V3D lag_position;
+    std::vector<std::pair<V3D, Eigen::Matrix<double, 8, 8>>> lag_patches;
     const embodied_navigation::live_frontend::LiveSurfaceFrame *live_frame_ = nullptr;
     const embodied_navigation::unified_map::LidarDiagnosisResult *lidar_diag_ = nullptr;
     std::vector<std::vector<V3D>> rays_with_sample_points;

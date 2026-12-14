@@ -42,6 +42,7 @@ std::optional<CommittedScan> VisibilityCommitQueue::push(PendingScan frame, Unif
     for (size_t i = 0; i < points.size(); ++i) {
         if (center.rejected[i] || decision->labels[i] == VisibilityLabel::Dynamic) {
             output.dynamic_W.push_back(points[i]);
+            output.dynamic_indices.push_back(static_cast<uint32_t>(i));
         } else if (decision->labels[i] == VisibilityLabel::Static) {
             output.confirmed_W.push_back(points[i]);
             kept.push_back(i);

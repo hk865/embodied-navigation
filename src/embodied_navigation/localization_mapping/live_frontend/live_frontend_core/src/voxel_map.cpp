@@ -723,6 +723,12 @@ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
             EKF_stop_flg = true;
             // 在收敛步使用先验位姿协方差与更新后残差+物理距离下限评估马氏外点，防止后验协方差过小或树冠/路沿粗糙度误判。
             pv_nis_outlier_.assign(pv_list_.size(), 0);
+            // 从最终加权的平移列恢复每个有效关联的精度，包括创新门和降权。
+            for (int i = 0; i < effct_feat_num_; ++i) {
+                auto &row = ptpl_list_[i];
+                row.lag_precision_ = Hsub_T_R_inv.col(i).tail<3>().dot(row.normal_) /
+                                     row.normal_.squaredNorm();
+            }
             if (unified_selection_enabled_ && effct_feat_num_ >= 24) {
                 const Eigen::Matrix<double, 6, 6> P_prior = state_propagat.cov.block<6, 6>(0, 0);
                 const double chi2_gate = unified_selection_cfg_.chi2_gate;
