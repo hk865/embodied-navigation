@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-14 本地实验 `exp/filtered-livo-replay` 对 Dynamic01 做第二遍独立 LIVO 回放，在激光更新前按首遍双向标签剔除局部匹配点。含未来信息，限离线消融。见[实测、精度与复现](experiments/filtered-livo-replay/REPORT.md)。
+
 > 2026-12-14 本地实验 `exp/temporal-visibility` 从统一图父提交 `5e841c5` 分出。在同一体素表面验证前后三帧几何与纹理，已做合成对照和 Dynamic01 双回放，未合入 `main`。见[实验报告](experiments/temporal-visibility/REPORT.md)、[架构与冷启动](docs/architecture/08-temporal-visibility.md)及[回放显示配置](experiments/temporal-visibility/verified.rviz)。
 
 > 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当时的实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)

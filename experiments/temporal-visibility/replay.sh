@@ -38,7 +38,8 @@ sleep 2
 frontend=$!
 sleep 3
 kill -0 "$frontend" "$record" "$blackboard"
-ros2 bag play "$input" --rate "$rate" > play.log 2>&1 &
+# 先让回放端的发布器完成发现，避免输出轨迹漏掉起始几帧。
+ros2 bag play "$input" --delay 2 --rate "$rate" > play.log 2>&1 &
 player=$!
 wait "$player"
 player=
