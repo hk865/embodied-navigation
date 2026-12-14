@@ -547,6 +547,67 @@ void test_case8_realtime_dynamic_filter_and_lifecycle_summary() {
     std::cout << "[PASS] Case 8: RealtimeDynamicFilter Separation, Occlusion & LifecycleSummary" << std::endl;
 }
 
+// 正负坐标、贴邻回波、同格前景及重复时间均直接通过生产接口检验。
+void test_independent_visibility() {
+    using Vec = Eigen::Vector3d;
+    for (const double sign : {-1., 1.}) {
+        const Vec origin(sign * 0.125, 0.125, 0.125);
+        const Vec old(sign * 2.125, 0.125, 0.125);
+        const Vec back(sign * 2.425, 0.125, 0.125);
+        const Vec adjacent(sign * 2.125, 0.375, 0.125);
+        RealtimeDynamicFilter filter;
+        const auto scan = [&](int t, std::vector<Vec> points, bool valid = true) {
+            return filter.classify_and_update(origin, points, {}, {}, t * 100'000'000LL, valid);
+        };
+        for (int t = 1; t <= 6; ++t) scan(t, {old});
+        for (int t = 7; t <= 10; ++t) {
+            assert(scan(t, {back, old}).newly_evicted_rays.empty());
+        }
+        assert(!scan(11, {back}, false).integrated);
+        assert(scan(11, {back, adjacent}).newly_evicted_rays.empty());
+        assert(!scan(11, {back, adjacent}).integrated);
+        const auto disputed = scan(12, {back, adjacent});
+        assert(disputed.newly_evicted_rays.size() == 1 && disputed.retired_surfaces.empty());
+        const auto result = scan(13, {back, adjacent});
+        assert(result.retired_surfaces.size() == 1);
+        const auto &event = result.retired_surfaces.front();
+        assert(event.first.stamp_ns == 1100000000 && event.last.stamp_ns == 1300000000);
+        assert(event.last.interval.entry_m < 2. && event.last.interval.exit_m > 2.);
+        assert((event.last.voxel_center_W - old).norm() < 1e-8);
+        assert(filter.is_known_dynamic_voxel(old));
+        assert(!filter.is_known_dynamic_voxel(adjacent));
+        assert(scan(14, {old, old, old}).free_space_dynamic_count == 3);
+        assert(scan(1, {old}).static_kept_count == 1);
+    }
+}
+
+// 同一个大格中，远处无限平面的交点不能给近处子格的穿空背书。
+void test_bounded_clear_ray() {
+    const Eigen::Vector3d center(2.375, 0., 0.);
+    UnifiedReversibleMap map;
+    KeyframeObservationBatch b;
+    b.lidar_clusters.push_back({7, make_plane_points(center, Eigen::Vector3d::UnitX()), 0.8});
+    for (int i = 1; i <= 3; ++i) {
+        b.keyframe_id = i;
+        b.stamp_ns = i * 500'000'000LL;
+        map.ingest_keyframe(b);
+    }
+    b.lidar_clusters.clear();
+    auto &r = b.rays.emplace_back();
+    r.surface_id = 7;
+    r.is_hit = false;
+    r.hit_point_I = Eigen::Vector3d(5., 0., 0.);
+    for (int i = 4; i <= 7; ++i) {
+        r.keyframe_id = b.keyframe_id = i;
+        r.stamp_ns = b.stamp_ns = i * 500'000'000LL;
+        r.cleared_interval = i < 6 ? RayCellInterval{2., 2.25} : RayCellInterval{2.25, 2.5};
+        map.ingest_keyframe(b);
+        const auto expected = i < 6 ? LifecycleState::Verified :
+                              i == 6 ? LifecycleState::Disputed : LifecycleState::Archived;
+        assert(map.get_surface(7)->state == expected);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -555,5 +616,7 @@ int main() {
     test_case3_candidate_vs_selected_degeneracy_and_cov_isolation();
     test_case4_to_6_cold_start_atomic_commit_and_4d_occlusion();
     test_case8_realtime_dynamic_filter_and_lifecycle_summary();
+    test_independent_visibility();
+    test_bounded_clear_ray();
     return 0;
 }
