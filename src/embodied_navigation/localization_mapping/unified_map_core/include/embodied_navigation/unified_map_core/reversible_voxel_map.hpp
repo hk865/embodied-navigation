@@ -386,12 +386,12 @@ struct ScanSplitResult {
     std::vector<ClearedRayEvidence> newly_evicted_rays;
 };
 
-// 前端实时 10 Hz 射线穿空 + 三态邻域保护动静分流器。
+// 前端实时 10 Hz 射线穿空 + 独立体素动静分流器。
 class RealtimeDynamicFilter {
   public:
     explicit RealtimeDynamicFilter(RealtimeDynamicFilterConfig config = {});
 
-    // 因果查询点是否处于已知动态/已穿空域，同时受 1-ring Verified 静态邻域保护。
+    // 因果查询点是否处于已知动态/已穿空域。
     [[nodiscard]] bool is_known_dynamic_voxel(const Eigen::Vector3d &p_W) const noexcept;
 
     // 基于上帧状态分类当前点云（防泄漏），随后用静态点更新命中并沿实测射线穿空更新状态。
@@ -421,7 +421,6 @@ class RealtimeDynamicFilter {
 
     [[nodiscard]] VoxelKey voxel_of(const Eigen::Vector3d &p_W) const noexcept;
     [[nodiscard]] Eigen::Vector3d voxel_center(const VoxelKey &key) const noexcept;
-    [[nodiscard]] bool has_verified_neighbor(const VoxelKey &key) const noexcept;
     [[nodiscard]] bool voxel_is_verified(const VoxelKey &key) const noexcept;
     void prune_far_voxels(const Eigen::Vector3d &origin_W);
 

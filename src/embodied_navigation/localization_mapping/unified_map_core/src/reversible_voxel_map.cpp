@@ -893,24 +893,6 @@ bool RealtimeDynamicFilter::voxel_is_verified(const VoxelKey &key) const noexcep
     return it != voxels_.end() && it->second.state == LifecycleState::Verified;
 }
 
-bool RealtimeDynamicFilter::has_verified_neighbor(const VoxelKey &key) const noexcept {
-    // 1-ring 26 邻域静态保护：防止光束掠射或位姿轻微抖动误把墙/地面边沿打成动态。
-    for (int64_t dx = -1; dx <= 1; ++dx) {
-        for (int64_t dy = -1; dy <= 1; ++dy) {
-            for (int64_t dz = -1; dz <= 1; ++dz) {
-                if (dx == 0 && dy == 0 && dz == 0) {
-                    continue;
-                }
-                const VoxelKey nb{key.x + dx, key.y + dy, key.z + dz};
-                if (voxel_is_verified(nb)) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
 bool RealtimeDynamicFilter::is_known_dynamic_voxel(const Eigen::Vector3d &p_W) const noexcept {
     if (scan_count_ < config_.warmup_scans || !p_W.allFinite()) {
         return false;
@@ -925,13 +907,7 @@ bool RealtimeDynamicFilter::is_known_dynamic_voxel(const Eigen::Vector3d &p_W) c
         (cell.free_passes >= config_.min_free_passes && cell.static_hits == 0);
     const bool cleared_state =
         (cell.state == LifecycleState::Disputed || cell.state == LifecycleState::Archived);
-    if (!free_space_seed && !cleared_state) {
-        return false;
-    }
-    if (has_verified_neighbor(key)) {
-        return false;
-    }
-    return true;
+    return free_space_seed || cleared_state;
 }
 
 void RealtimeDynamicFilter::prune_far_voxels(const Eigen::Vector3d &origin_W) {
@@ -976,7 +952,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         return out;
     }
 
-    // 记录当前帧占据体素，用于射线步进时跳过近邻实测命中，避免掠射自清与遮挡误清后墙。
+    // 记录当前帧占据体素，用于射线步进时跳过本格实测命中，避免同帧自清。
     std::unordered_set<VoxelKey, VoxelKeyHash> cur_occ;
     cur_occ.reserve(n);
     for (const auto &p : points_W) {
@@ -1106,20 +1082,8 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
             if (!free_visited_this_scan.insert(vk).second) {
                 continue;
             }
-            bool near_cur_occ = false;
-            for (int64_t dx = -1; dx <= 1 && !near_cur_occ; ++dx) {
-                for (int64_t dy = -1; dy <= 1 && !near_cur_occ; ++dy) {
-                    for (int64_t dz = -1; dz <= 1; ++dz) {
-                        if (cur_occ.count(VoxelKey{vk.x + dx, vk.y + dy, vk.z + dz}) > 0) {
-                            near_cur_occ = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (near_cur_occ) {
-                continue;
-            }
+            // 本格命中否决穿空，相邻格的独立回波不覆盖该束的观测。
+            if (cur_occ.count(vk)) continue;
             auto &cell = voxels_[vk];
             if (cell.static_hits == 0 && cell.free_passes == 0) {
                 cell.center_W = voxel_center(vk);
