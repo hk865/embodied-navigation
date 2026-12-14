@@ -44,10 +44,8 @@ namespace embodied_navigation::unified_map {
            static_cast<uint64_t>(voxel.z + kBias);
 }
 
-// 将世界系点按体素步长量化后编码；非有限点或非法体素步长抛出 invalid_argument。
-[[nodiscard]] inline uint64_t encode_surface_id_from_point(const Eigen::Vector3d &p_W,
-                                                           double voxel_size_m = 0.5,
-                                                           uint8_t slot = 0) {
+// 世界系点到体素键的统一量化，查图与编码须使用相同的边界归属。
+[[nodiscard]] inline VoxelKey voxel_key_from_point(const Eigen::Vector3d &p_W, double voxel_size_m) {
     if (!p_W.allFinite() || !(voxel_size_m > 0.0) || !std::isfinite(voxel_size_m)) {
         throw std::invalid_argument("编码表面编号的输入点或体素步长非法");
     }
@@ -57,9 +55,15 @@ namespace embodied_navigation::unified_map {
         const double bounded = std::max(-9.0e18, std::min(9.0e18, std::floor(value)));
         return static_cast<int64_t>(bounded);
     };
-    const VoxelKey key{safe_floor(p_W.x() * inv_vs), safe_floor(p_W.y() * inv_vs),
-                       safe_floor(p_W.z() * inv_vs)};
-    return encode_surface_id(key, slot);
+    return VoxelKey{safe_floor(p_W.x() * inv_vs), safe_floor(p_W.y() * inv_vs),
+                    safe_floor(p_W.z() * inv_vs)};
+}
+
+// 将世界系点按体素步长量化后编码；非有限点或非法体素步长抛出 invalid_argument。
+[[nodiscard]] inline uint64_t encode_surface_id_from_point(const Eigen::Vector3d &p_W,
+                                                           double voxel_size_m = 0.5,
+                                                           uint8_t slot = 0) {
+    return encode_surface_id(voxel_key_from_point(p_W, voxel_size_m), slot);
 }
 
 // 解码表面编号；非法编号返回 false，否则输出去偏置体素键与槽位。

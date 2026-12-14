@@ -22,6 +22,7 @@ add_library(unified_map_core STATIC
     src/retractable_lag.cpp
     src/surface_observation.cpp
     src/prediction_evaluator.cpp
+    src/range_adaptive_map.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -39,6 +40,10 @@ set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
 target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
+# 距离自适应多表面三模式消融评测命令行入口。
+add_executable(eval_range_adaptive_surfaces tools/eval_range_adaptive_surfaces_main.cpp)
+target_link_libraries(eval_range_adaptive_surfaces PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
@@ -55,4 +60,8 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    add_executable(test_range_adaptive_surfaces tests/test_range_adaptive_surfaces.cpp)
+    target_link_libraries(test_range_adaptive_surfaces PRIVATE unified_map_core)
+    add_test(NAME range_adaptive_surfaces COMMAND test_range_adaptive_surfaces)
 endif()

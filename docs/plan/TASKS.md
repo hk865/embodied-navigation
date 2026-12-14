@@ -40,7 +40,7 @@
 
 ## 分支与合龙状态登记表（2026-12-14）
 
-口径：本地 `main @ 20019d7` 已快进合入原 `refactor/orthogonal-core-and-perf @ 20019d7` 与前序统一底座（本地远端跟踪引用 `origin/main` 仍为 `16864a6`）；以下区分**当前固定基线、四条并行特性分支（`merge-base = 20019d7`）与文档同步分支**、**3 条历史未合入旧分支**、`git branch --merged main`（排除 `main`）现场 **30** 条已并入本地 `main` 指针，以及**外部 Arena 候选队列**。本轮同时登记统一表面观测 Stage 0/1（`refactor/slam-frontend-and-surface-core @ 3f4555a` 与其下游 `exp/unified-surface-observation`）以及已解锁、待建支的第二阶段 4 条并行实验分支（尚未创建）。
+口径：本地 `main @ 20019d7` 已快进合入原 `refactor/orthogonal-core-and-perf @ 20019d7` 与前序统一底座（本地远端跟踪引用 `origin/main` 仍为 `16864a6`）；以下区分**当前固定基线、四条并行特性分支（`merge-base = 20019d7`）与文档同步分支**、**3 条历史未合入旧分支**、`git branch --merged main`（排除 `main`）现场 **30** 条已并入本地 `main` 指针，以及**外部 Arena 候选队列**。本轮同时登记统一表面观测 Stage 0/1（`refactor/slam-frontend-and-surface-core @ 3f4555a` 与其下游 `exp/unified-surface-observation`）以及第二阶段 4 条并行实验分支的规划。距离自适应分支进展见下节。
 
 | 分支 | owner | 现场 SHA / 状态 | merge-base | 职责 | 当前状态 | 后续处置 / 前置条件 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -61,14 +61,14 @@
 
 **备份 TTL 登记**：`backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` 与记忆集成在 `5fc48a7` 分叉（backup 独有 17、integration 独有 3），owner 待确认，恢复用途为 `#218` 未提交修复回滚点，登记日 2026-12-05，到期日 **2026-12-12**。到期仍有唯一材料时，须先转附注 tag 或登记延期原因与新日期，再由用户决定清理；本单不删除该分支。
 
-### 第二阶段并行分支解锁入口（2026-12-14 登记；Stage 1 已签认巡检并提交解锁，4 条并行分支待创建）
+### 第二阶段并行分支解锁入口（2026-12-15）
 
-设计文档第 3 轮（[unified-surface-dialogue.md](../design/unified-surface-dialogue.md)）建议在完成公共基础后，同时开预测投影、距离自适应、多视角重访、高斯重建四个工作树。`exp/unified-surface-observation` 已通过 `gpt-6.3-astra` 第 4 轮 `VERDICT: APPROVE`（`P0=0, P1=0`）、`deepseek-flash` 注释/防臃肿巡检及全仓门禁并在本分支基于 `3f4555a` 干净提交，可直接从本分支 `HEAD` 分叉以下 4 条并行实验分支（当前现场 `git branch -a --list` 均为空，**尚未创建、尚未验收**）。建支时按「新分支登记模板」登记实际 SHA、owner、验收产物与复盘日，实验产物输出 `experiments/<topic>/REPORT.md`（≤300 行）。设计文档同时规划了后续的 `exp/multimodal-surface-motion` 与 `exp/joint-surface-estimation`（同样尚未创建）。
+[设计文档第 3 轮](../design/unified-surface-dialogue.md)列出预测投影、距离自适应、多视角重访和高斯重建四个方向。Stage 1 已在 `exp/unified-surface-observation @ 7e4bc58` 提交。本轮仅核对从该提交分叉的 `exp/range-adaptive-surfaces`，其余方向沿用 12 月 14 日的计划记录。后续再评估 `exp/multimodal-surface-motion` 和 `exp/joint-surface-estimation`。
 
 | 计划分支 | 分叉点 / 依赖 | 研究问题 | 验收指标（设计文档第 3 轮） |
 | --- | --- | --- | --- |
 | `exp/multisensor-reprojection` | `exp/unified-surface-observation` `HEAD`（基于 `3f4555a` 的 Stage 1 干净提交） | 地图能否直接预测下一帧多传感器观测（激光测距、深度图、纹理 Patch、法向、可见性与遮挡、预测不确定性），并比较传统点面近邻匹配与地图预测匹配 | 深度预测误差；图像重投影误差及 ZNCC；遮挡判断准确率；预测覆盖率 / 有效表面关联率；单帧预测计算时间 |
-| `exp/range-adaptive-surfaces` | `exp/unified-surface-observation` `HEAD`（基于 `3f4555a` 的 Stage 1 干净提交） | 不同距离与入射角下地图应具有怎样的空间分辨率（近距高分辨率、远距低密度大支撑、同体素多表面分解、按几何不确定性合并/细分、纹理辅助边界判断） | 自适应空间分辨率与几何精度脱离固定体素尺寸；点面距离（此前 `exp/adaptive-voxel-surfaces` 将 Dynamic01 后续观测平均绝对点面距离由 `17.61 mm` 降至 `14.35 mm`）；多表面/自由空间证据稳定性与空间索引耗时 |
+| `exp/range-adaptive-surfaces` | DSH + 主控，Codex 复核。分叉点与 Stage 1 共同祖先 `7e4bc58`，与 `main` 共同祖先 `20019d7`，复盘日 `2026-12-15` | 传感器距离、入射角、光束足迹和纹理如何影响多表面几何与状态稳定性 | [首轮三模式消融与审查](../../experiments/range-adaptive-surfaces/REPORT.md)覆盖两种给定位姿、四个距离桶、共同探针误差与单帧代价。数据见 `$PROJECT_DATA_ROOT/embodied-navigation/runs/range-adaptive-surfaces/m3dgr_d01/metrics.json`。供统一表面地图与后续多视角实验复核，保留在实验分支。 |
 | `exp/multiview-surface-refinement` | `exp/unified-surface-observation` `HEAD`（基于 `3f4555a` 的 Stage 1 干净提交） | 每次重访已有表面能否重新优化其几何与外观（联合 LiDAR 几何与视觉光度残差；A/B/C/D 四组对照，第一阶段固定位姿，后续开放局部位姿优化） | 重访 `1 / 2 / 3 / 5 / 10` 次后的表面质量（点面精度、完整度、光度/重投影误差）；联合优化对照收益与耗时 |
 | `exp/gaussian-surface-reconstruction` | `exp/unified-surface-observation` `HEAD`（基于 `3f4555a` 的 Stage 1 干净提交） | 现有地图能否通过很少的附加优化接近高斯重建：由局部几何分布初始化各向异性高斯表面、视觉 Patch 提供外观，对比 `0/1/5/20` 次局部优化与外部 2DGS | 几何精度与完整度；留出视角 PSNR、SSIM；重访后渲染质量；每次增量更新时间；内存与显存占用；语义分割投影一致性 |
 
@@ -84,9 +84,9 @@
 | `[ ]` | **四分支联合审阅、顺序合入 `main` 与兼容兜底收敛** | 用户 + Codex | 四条联合特性分支 → `main` | 按 `verified-map-core → degeneracy-adaptive-slam → map-derived-planning → layout-topology-agent-tools`（含 `4fe5ae7` 修复）完成只读审阅与合并集成，并收敛分支 2 `evaluate_tum_against_gt` 1 处 `legacy_unversioned` 兜底 |
 | `[x]` | **Wave 3 + 退化调度 / `VerifiedMapCore` 真实 bag 基准复测（1,916-KF V4 + 5 真实 bag）** | 主控 | `localization_mapping/{backend,verified_map}/` | 已用 `eval_slam_backend.py` 与 5 条真实 bag（含新下载 `Dynamic02` 与退化 `Corridor02`）实测，Online/Final 精度与增量提交延迟详见 `$PROJECT_DATA_ROOT/embodied-navigation/runs/20261213-verified-map-e2e-validation/REPORT.md` |
 | `[x]` | **Stage 1：统一表面观测挂钩、`SurfaceId` 账本与四路留出预测评测收口（复盘日 `2026-12-14`，第 4 轮终审 `APPROVE` 与巡检通过）** | DSH + 主控 | `exp/unified-surface-observation`（基于 `3f4555a` 已干净提交） | Wave 3 代码整改与 `M3DGR_Dynamic01` 复跑已完成；`gpt-6.3-astra` 第 4 轮签认 `APPROVE`（`P0=0, P1=0`），`deepseek-flash` 注释/防臃肿巡检 `PASS`（`VIOLATIONS=0`），`unified_map_core` CTest `2/2`、`live_frontend_core` CTest `1/1`（13 场景）、Python `38/38 OK` 与全仓门禁通过，报告见 [REPORT.md](../../experiments/unified-surface-observation/REPORT.md) |
-| `[ ]` | **第二阶段 4 条并行分支建支与实现（Stage 1 已解锁，尚未创建）** | 待指派 / 用户 + DSH + Lead | `exp/multisensor-reprojection`、`exp/range-adaptive-surfaces`、`exp/multiview-surface-refinement`、`exp/gaussian-surface-reconstruction`（可直接从 `exp/unified-surface-observation` `HEAD` 分叉） | 逐条执行下方 4 条分支子项；建支时按「新分支登记模板」登记实际 SHA、owner、验收产物与复盘日；当前现场 4 条分支均不存在，未创建、未验收（研究问题与验收指标见上节解锁入口表） |
+| `[~]` | **第二阶段 4 条并行分支建支与实现** | DSH + 主控 | `exp/multisensor-reprojection`、`exp/range-adaptive-surfaces`、`exp/multiview-surface-refinement`、`exp/gaussian-surface-reconstruction` | 距离自适应分支完成首轮三模式消融。其余方向本轮未核验。 |
 | `[ ]` | **第二阶段分支 1：`exp/multisensor-reprojection` 多传感器联合预测观测（尚未创建）** | 待指派 / DSH + Lead | 可直接从 `exp/unified-surface-observation` `HEAD` 分叉（尚未创建） | 研究地图能否直接预测下一帧激光测距、深度图、纹理 Patch、法向、可见性与遮挡及预测不确定性，并对比传统点面近邻匹配与地图预测匹配；验收：深度预测误差、图像重投影误差及 ZNCC、遮挡判断准确率、预测覆盖率 / 有效表面关联率、单帧预测计算时间 |
-| `[ ]` | **第二阶段分支 2：`exp/range-adaptive-surfaces` 距离自适应表面几何表示（尚未创建）** | 待指派 / DSH + Lead | 可直接从 `exp/unified-surface-observation` `HEAD` 分叉（尚未创建） | 研究不同距离/入射角下的自适应空间分辨率、同体素多表面分解、基于实际射线覆盖的空闲证据与按几何不确定性合并/细分；验收：自适应分辨率与点面距离/几何精度（参考既有 `17.61 mm → 14.35 mm`）、多表面/自由空间证据稳定性与空间索引耗时 |
+| `[x]` | **第二阶段分支 2：`exp/range-adaptive-surfaces` 距离自适应表面几何表示（复盘日 `2026-12-15`）** | DSH + Lead | `exp/range-adaptive-surfaces`（工作树基于 `7e4bc58`） | 已完成三模式算子、`eval_range_adaptive_surfaces`、Python 评测模块与 C++/Python 单测；online/ref 两路消融、完整性校验、产物字节数与 SHA-256 见 [REPORT.md](../../experiments/range-adaptive-surfaces/REPORT.md)；剩余边界：单序列验证、在线闭环接入与增量分裂/合并耗时优化 |
 | `[ ]` | **第二阶段分支 3：`exp/multiview-surface-refinement` 多视角重访与联合地图优化（尚未创建）** | 待指派 / DSH + Lead | 可直接从 `exp/unified-surface-observation` `HEAD` 分叉（尚未创建） | 研究重访能否持续提高表面几何/外观质量与联合优化收益（A/B/C/D 对照，固定位姿先行，后续开放局部位姿优化）；验收：重访 `1 / 2 / 3 / 5 / 10` 次后的表面质量（点面精度、完整度、光度/重投影误差）与耗时 |
 | `[ ]` | **第二阶段分支 4：`exp/gaussian-surface-reconstruction` 高斯表面重建与语义融合（尚未创建）** | 待指派 / DSH + Lead | 可直接从 `exp/unified-surface-observation` `HEAD` 分叉（尚未创建） | 研究由现有几何初始化各向异性高斯表面并在 `0/1/5/20` 次局部优化后对比外部 2DGS；验收：几何精度与完整度、留出视角 PSNR/SSIM、重访后渲染质量、每次增量更新时间、内存与显存占用、语义分割投影一致性 |
 | `[ ]` | 隔离逐臂视觉缓存开关与 HM3D 宽视场/双相机解耦里程计对照 | 主控 / DSH | `agent/adapters/scene_vision_cache.py` + `rgbd_odometry.py` | 固定 GOAT/OVON 清单对比缓存开/关；解耦 `90°` 窄视场里程计与近距地面 `DepthSweep`，实现 HM3D 多房间跨门闭环 |

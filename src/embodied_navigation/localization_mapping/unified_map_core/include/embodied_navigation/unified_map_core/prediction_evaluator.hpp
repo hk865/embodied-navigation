@@ -6,10 +6,50 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace embodied_navigation::unified_map {
+
+inline constexpr char kFrameRejected[] = "观测帧被统一表面台账拒收（标定版本或准入不匹配）";
+
+// 两套留出评测共用同一份标定与帧序约束。
+class ObservationFrameOrder {
+  public:
+    void check(const ObservationFrameRecord &frame, const SnapshotMetadata &metadata) {
+        // 参考臂重关联会丢弃未命中历史表面的自由射线，须在计分和重关联前检查原始帧。
+        if (!metadata.matches_calibration(frame.calibration_revision, frame.rays)) {
+            throw std::invalid_argument(kFrameRejected);
+        }
+        // 非零关键帧编号必须严格递增：允许未触发关键帧的 0 值帧，拒绝重复与倒序。
+        if (frame.keyframe_id != 0) {
+            if (!(frame.keyframe_id > prev_nonzero_keyframe_id)) {
+                throw std::invalid_argument("观测流非零关键帧编号必须严格递增（禁止重复或倒序）");
+            }
+            prev_nonzero_keyframe_id = frame.keyframe_id;
+        }
+        // 时间戳必须严格递增：重复与倒退均拒绝。
+        if (has_prev_stamp && !(frame.stamp_ns > prev_stamp_ns)) {
+            throw std::invalid_argument("观测流时间戳必须严格递增（禁止重复或倒序）");
+        }
+        prev_stamp_ns = frame.stamp_ns;
+        has_prev_stamp = true;
+        // scan_seq 严格单调递增：仅首帧允许任意无符号值，后续帧必须严格大于前帧，禁止重复前导零与倒退。
+        if (has_prev_scan_seq && !(frame.scan_seq > prev_scan_seq)) {
+            throw std::invalid_argument("观测流 scan_seq 必须严格递增（禁止重复、倒退或归零）");
+        }
+        has_prev_scan_seq = true;
+        prev_scan_seq = frame.scan_seq;
+    }
+
+  private:
+    uint64_t prev_nonzero_keyframe_id = 0;
+    bool has_prev_stamp = false;
+    int64_t prev_stamp_ns = 0;
+    bool has_prev_scan_seq = false;
+    uint64_t prev_scan_seq = 0;
+};
 
 // 评测查询允许的生命周期状态过滤模式。
 enum class SurfaceFilterMode : uint8_t {
