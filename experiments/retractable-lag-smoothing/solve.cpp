@@ -46,6 +46,9 @@ void run(std::istream &input, const Readings &imu) {
     stats << "available_ns,center_ns,matches,flagged,removed,patches,removed_patches,match_us,"
              "incremental_us,rebuild_us,changed_only_us,blocks,max_state_diff,gram_relative,"
              "center_shift_mm,current_shift_mm,imu_us\n" << std::setprecision(12);
+    std::ofstream translation("translation.csv");
+    translation.exceptions(std::ios::badbit|std::ios::failbit);
+    translation << std::setprecision(17);
     size_t count = 0;
     while (input.peek()!=std::char_traits<char>::eof()) {
         if (frames.size()==7) frames.pop_front();
@@ -73,6 +76,7 @@ void run(std::istream &input, const Readings &imu) {
         auto &mid = frames[3];
         if (now.center != mid.t) throw std::runtime_error("missing or late mask");
         const auto visual_before = eliminate_exposure(mid.visual);
+        const Mat before = mid.scan.gram().block<3,3>(3,3);
         const auto t_match = Clock::now();
         const size_t n_patch = mid.drop_patches(now.rejected);
         const double association_us = elapsed(t_match);
@@ -99,6 +103,12 @@ void run(std::istream &input, const Readings &imu) {
         }
         const auto check = rebuild.graph.solve();
         const double full = elapsed(t_full);
+        // 在计时区间外保存同一组匹配撤销前后的平移信息，固定转角进行弱向诊断。
+        const Mat after = mid.scan.gram().block<3,3>(3,3);
+        translation << mid.t;
+        for (const auto *m : {&before,&after})
+            for (int i=0;i<9;++i) translation << ',' << m->data()[i];
+        translation << '\n';
         joint.emit(frames,dx);
         rebuild.emit(frames,check);
         const double relative = (fresh-revised).norm()/std::max(1.,fresh.norm());

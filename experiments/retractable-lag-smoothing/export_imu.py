@@ -9,7 +9,7 @@ from embodied_navigation.localization_mapping.backend.visibility_replay import r
 
 
 def export_imu(source, target):
-    """记录时间、三轴角速度及三轴比力，首尾插值由预积分入口负责。"""
+    """记录时间、三轴角速度及三轴比力，首尾零阶保持由预积分入口负责。"""
     count = 0
     with target.open("xb") as stream:
         for _, stamp, msg in read_messages(source, {"/livox/mid360/imu_mps2": Imu}):

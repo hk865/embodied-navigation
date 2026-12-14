@@ -42,6 +42,32 @@ def digest(p):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def translation_information():
+    """计算固定姿态下激光平移信息的变化。弱向取撤销前最小特征值对应的方向。"""
+    rows = np.loadtxt("translation.csv", dtype=str, delimiter=",")
+    centers = np.loadtxt("timing.csv", dtype=str, delimiter=",", skiprows=1, usecols=1)
+    np.testing.assert_array_equal(rows[:, 0], centers)
+    before, after = (rows[:, i:i+9].astype(float).reshape(-1, 3, 3) for i in (1, 10))
+    spectrum, basis = np.linalg.eigh(before)
+    delta = before - after
+    weak = basis[:, :, 0]
+    lost = np.einsum("ni,nij,nj->n", weak, delta, weak)
+    # 在有正信息的子空间中白化，避免给完全不可观的方向虚构比例。
+    valid = spectrum > 1e-12 * spectrum[:, -1:]
+    inv = np.zeros_like(spectrum)
+    inv[valid] = 1. / np.sqrt(spectrum[valid])
+    U = basis * inv[:, None, :]
+    largest = np.linalg.eigvalsh(U.transpose(0, 2, 1) @ delta @ U)[:, -1]
+    valid_weak = valid[:, 0]
+    ratios = lost[valid_weak] / spectrum[valid_weak, 0]
+    def table(values):
+        return dict(zip(("p50", "p95", "max"), np.percentile(100.*values, [50, 95, 100]).tolist()))
+    return dict(full_rank=int(valid_weak.sum()),
+                trace_percent=100.*np.trace(delta.sum(0))/np.trace(before.sum(0)),
+                weakest_percent=table(ratios) if len(ratios) else None,
+                worst_direction_percent=table(largest))
+
+
 def summarize(trace, imu, truth, calibration):
     x = np.genfromtxt('timing.csv', names=True, delimiter=',')
     scores = json.loads(Path('scores.json').read_text())
@@ -64,7 +90,8 @@ def summarize(trace, imu, truth, calibration):
                   counts={k:int(x[k].sum()) for k in x.dtype.names[2:7]},
                   quantiles={k:dict(zip(('p50','p95','max'), np.percentile(x[k],[50,95,100]).tolist()))
                              for k in x.dtype.names[7:]},
-                  coverage=scores['coverage'],results=['scores.json','timing.csv','corridor.csv'],
+                  translation=translation_information(), coverage=scores['coverage'],
+                  results=['scores.json','timing.csv','corridor.csv','translation.csv'],
                   report='experiments/retractable-lag-smoothing/REPORT.md',
                   reproduce='bash experiments/retractable-lag-smoothing/benchmark.sh TRACE IMU GT CALIB',
                   backup='冻结源在 source，原始传感器、配置和残差输入保留在数据卷',status='completed')
