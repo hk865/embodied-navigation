@@ -355,9 +355,8 @@ struct RealtimeDynamicFilterConfig {
     uint32_t verify_static_hits = 4;
     double ray_min_range_m = 0.8;
     double ray_max_range_m = 16.0;
-    double ray_surface_margin_m = 0.45;
+    double ray_surface_margin_m = 0.14;
     double prune_radius_m = 22.0;
-    size_t max_sampled_rays = 256;
     size_t min_cluster_points = 3;
     size_t max_voxels = 140000;
     size_t stale_scans = 60;
@@ -375,6 +374,12 @@ struct ClearedRayEvidence {
     Eigen::Vector3d ray_hit_W = Eigen::Vector3d::Zero();
 };
 
+// 同一轮连续有效穿空的首尾实测射线，供叶平面复查。
+struct RetiredSurfaceEvidence {
+    ClearedRayEvidence first, last;
+    double voxel_size_m;
+};
+
 // 单帧动静点分流结果与需要从前端八叉树逐出的幽灵平面中心。
 struct ScanSplitResult {
     std::vector<uint8_t> is_dynamic;
@@ -384,6 +389,8 @@ struct ScanSplitResult {
     size_t static_kept_count = 0;
     std::vector<Eigen::Vector3d> newly_evicted_centers_W;
     std::vector<ClearedRayEvidence> newly_evicted_rays;
+    std::vector<RetiredSurfaceEvidence> retired_surfaces;
+    bool integrated = false;
 };
 
 // 前端实时 10 Hz 射线穿空 + 独立体素动静分流器。
@@ -417,6 +424,9 @@ class RealtimeDynamicFilter {
         uint32_t recovery_static_hits = 0;
         uint32_t reoccupy_static_scans = 0;
         size_t last_seen_scan = 0;
+        size_t last_pass_scan = 0;
+        Eigen::Vector3d support_W = Eigen::Vector3d::Zero();
+        ClearedRayEvidence first_pass;
     };
 
     [[nodiscard]] VoxelKey voxel_of(const Eigen::Vector3d &p_W) const noexcept;
@@ -426,6 +436,8 @@ class RealtimeDynamicFilter {
 
     RealtimeDynamicFilterConfig config_;
     size_t scan_count_ = 0;
+    uint64_t calibration_revision_ = 0;
+    int64_t last_stamp_ns_ = 0;
     size_t next_prune_scan_ = 0;
     std::unordered_map<VoxelKey, VoxelCell, VoxelKeyHash> voxels_;
 };

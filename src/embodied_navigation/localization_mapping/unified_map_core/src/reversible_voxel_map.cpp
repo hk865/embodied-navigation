@@ -948,9 +948,20 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
     ScanSplitResult out;
     const size_t n = points_W.size();
     out.is_dynamic.assign(n, 0);
-    if (n == 0 || !origin_W.allFinite()) {
+    if (n == 0 || !origin_W.allFinite() || !pose_valid || !extrinsic_valid) {
         return out;
     }
+    // 时间回退或外参切换后不能把两套世界系证据连在一起；无时间戳调用按帧计。
+    if (calibration_revision_ != calibration_revision ||
+        (stamp_ns > 0 && stamp_ns < last_stamp_ns_)) {
+        voxels_.clear();
+        scan_count_ = next_prune_scan_ = 0;
+        last_stamp_ns_ = 0;
+    }
+    calibration_revision_ = calibration_revision;
+    if (stamp_ns > 0 && stamp_ns == last_stamp_ns_) return out;
+    last_stamp_ns_ = stamp_ns;
+    out.integrated = true;
 
     // 记录当前帧占据体素，用于射线步进时跳过本格实测命中，避免同帧自清。
     std::unordered_set<VoxelKey, VoxelKeyHash> cur_occ;
@@ -1018,17 +1029,24 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
     }
 
     // 2. 仅使用静态保留点更新静态命中计数与生命周期（动态点严禁写入）。
-    std::unordered_set<VoxelKey, VoxelKeyHash> static_unique;
+    std::unordered_map<VoxelKey, size_t, VoxelKeyHash> static_unique;
     static_unique.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         if (out.is_dynamic[i] != 0 || !points_W[i].allFinite()) {
             continue;
         }
         ++out.static_kept_count;
-        static_unique.insert(voxel_of(points_W[i]));
+        const auto key = voxel_of(points_W[i]);
+        auto [it, added] = static_unique.emplace(key, i);
+        if (!added) {
+            const auto mid = voxel_center(key);
+            if ((points_W[i] - mid).squaredNorm() < (points_W[it->second] - mid).squaredNorm())
+                it->second = i;
+        }
     }
-    for (const auto &vk : static_unique) {
+    for (const auto &[vk, index] : static_unique) {
         auto &cell = voxels_[vk];
+        cell.support_W = points_W[index];
         if (cell.static_hits == 0 && cell.free_passes == 0) {
             cell.center_W = voxel_center(vk);
         }
@@ -1059,91 +1077,88 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         }
     }
 
-    // 3. 有限条实测射线穿空：精确抽样不超过 max_sampled_rays 条，且仅曾存在静态几何的体素可触发退役与负射线证据。
-    const double step_m = std::max(0.05, config_.voxel_size_m);
-    const size_t ray_cap = std::min(n, std::max<size_t>(1, config_.max_sampled_rays));
-    std::unordered_set<VoxelKey, VoxelKeyHash> free_visited_this_scan;
-    free_visited_this_scan.reserve(ray_cap * 8);
+    // 逐束精确跨过网格边界。沿面掠过空格角落不代表看穿了整个格，
+    // 有历史表面时则以实测支撑点到光束的垂距判定，每帧每格至多一票。
+    const double width = std::max(0.05, config_.voxel_size_m);
+    const auto pass = [&](const VoxelKey &key, const Eigen::Vector3d &dir,
+                          double range, const Eigen::Vector3d &endpoint) {
+        if (cur_occ.count(key)) return;
+        auto it = voxels_.find(key);
+        if (it != voxels_.end() && it->second.last_pass_scan == scan_count_ + 1) return;
+        const bool occupied = it != voxels_.end() && it->second.static_hits != 0 &&
+                              it->second.state != LifecycleState::Archived;
+        const Eigen::Vector3d target = occupied ? it->second.support_W : voxel_center(key);
+        const Eigen::Vector3d v = target - origin_W;
+        const double depth = v.dot(dir);
+        const double lateral = (v - depth * dir).norm();
+        // 斜墙或地面的相邻回波可比旧命中更远。横向偏差越大，穿空需要越深。
+        const double radius = occupied ? std::min(0.05, width * 0.2) : 0.5 * width;
+        const double margin = config_.ray_surface_margin_m + (occupied ? 4. * lateral : 0.);
+        if (depth < 0.5 || lateral > radius || range - depth <= margin) return;
 
-    for (size_t r_idx = 0; r_idx < ray_cap; ++r_idx) {
-        const size_t i = (r_idx * n) / ray_cap;
-        if (!points_W[i].allFinite()) {
-            continue;
+        auto &cell = it == voxels_.end() ? voxels_[key] : it->second;
+        if (!cell.last_pass_scan && !cell.static_hits) cell.center_W = target;
+        cell.last_seen_scan = scan_count_;
+        cell.last_pass_scan = scan_count_ + 1;
+        cell.recovery_static_hits = 0;
+        cell.reoccupy_static_scans = 0;
+        ++cell.free_passes;
+        if (!occupied) return;
+
+        const ClearedRayEvidence ray{scan_count_, stamp_ns, pose_valid, extrinsic_valid,
+                                     calibration_revision, origin_W, cell.center_W, endpoint};
+        if (++cell.consecutive_free == 1) {
+            cell.first_pass = ray;
+            return;
         }
-        const Eigen::Vector3d vec = points_W[i] - origin_W;
-        const double range_m = vec.norm();
-        if (range_m < config_.ray_min_range_m || range_m > config_.ray_max_range_m) {
-            continue;
+        if (cell.state == LifecycleState::Verified) {
+            cell.state = LifecycleState::Disputed;
+        } else {
+            cell.state = LifecycleState::Archived;
+            out.newly_evicted_centers_W.push_back(cell.center_W);
+            out.retired_surfaces.push_back({cell.first_pass, ray, width});
         }
-        const Eigen::Vector3d dir = vec / range_m;
-        const double end_dist = range_m - config_.ray_surface_margin_m;
-        for (double t = 0.50; t <= end_dist; t += step_m) {
-            const VoxelKey vk = voxel_of(origin_W + t * dir);
-            if (!free_visited_this_scan.insert(vk).second) {
-                continue;
-            }
-            // 本格命中否决穿空，相邻格的独立回波不覆盖该束的观测。
-            if (cur_occ.count(vk)) continue;
-            auto &cell = voxels_[vk];
-            if (cell.static_hits == 0 && cell.free_passes == 0) {
-                cell.center_W = voxel_center(vk);
-            }
-            cell.last_seen_scan = scan_count_;
-            ++cell.free_passes;
-            ++cell.consecutive_free;
-            cell.recovery_static_hits = 0;
-            cell.reoccupy_static_scans = 0;
+        out.newly_evicted_rays.push_back(ray);
+    };
 
-            // 纯空域（static_hits == 0）只累计 free_passes 供空闲种子使用，绝不误判归档或抢占负射线预算。
-            if (cell.static_hits == 0) {
-                continue;
+    for (const auto &point : points_W) {
+        const Eigen::Vector3d delta = point - origin_W;
+        const double range = delta.norm();
+        if (!(range >= config_.ray_min_range_m && range <= config_.ray_max_range_m)) continue;
+        const Eigen::Vector3d dir = delta / range;
+        constexpr double start = 0.5;
+        const double stop = range - config_.ray_surface_margin_m;
+        VoxelKey key = voxel_of(origin_W + start * dir);
+        int64_t *coord[] = {&key.x, &key.y, &key.z};
+        double next[3], stride[3];
+        int step[3];
+        for (int k = 0; k < 3; ++k) {
+            step[k] = dir[k] > 0. ? 1 : -1;
+            const double face = width * (*coord[k] + (step[k] > 0));
+            if (dir[k] == 0.) {
+                next[k] = stride[k] = std::numeric_limits<double>::infinity();
+            } else {
+                next[k] = (face - origin_W[k]) / dir[k];
+                stride[k] = width / std::abs(dir[k]);
             }
-
-            if ((cell.state == LifecycleState::Candidate || cell.state == LifecycleState::Active) &&
-                cell.consecutive_free >= 2) {
-                cell.state = LifecycleState::Archived;
-                out.newly_evicted_centers_W.push_back(cell.center_W);
-                if (out.newly_evicted_rays.size() < 128) {
-                    out.newly_evicted_rays.push_back(ClearedRayEvidence{
-                        static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid, extrinsic_valid,
-                        calibration_revision, origin_W, cell.center_W, points_W[i]});
-                }
-            } else if (cell.state == LifecycleState::Verified) {
-                if (cell.consecutive_free >= 3) {
-                    cell.state = LifecycleState::Archived;
-                    out.newly_evicted_centers_W.push_back(cell.center_W);
-                    if (out.newly_evicted_rays.size() < 128) {
-                        out.newly_evicted_rays.push_back(ClearedRayEvidence{
-                            static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid,
-                            extrinsic_valid, calibration_revision, origin_W, cell.center_W,
-                            points_W[i]});
-                    }
-                } else if (cell.consecutive_free >= 2) {
-                    cell.state = LifecycleState::Disputed;
-                    if (out.newly_evicted_rays.size() < 128) {
-                        out.newly_evicted_rays.push_back(ClearedRayEvidence{
-                            static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid,
-                            extrinsic_valid, calibration_revision, origin_W, cell.center_W,
-                            points_W[i]});
-                    }
-                }
-            } else if (cell.state == LifecycleState::Disputed && cell.consecutive_free >= 3) {
-                cell.state = LifecycleState::Archived;
-                out.newly_evicted_centers_W.push_back(cell.center_W);
-                if (out.newly_evicted_rays.size() < 128) {
-                    out.newly_evicted_rays.push_back(ClearedRayEvidence{
-                        static_cast<uint64_t>(scan_count_), stamp_ns, pose_valid, extrinsic_valid,
-                        calibration_revision, origin_W, cell.center_W, points_W[i]});
+        }
+        for (double t = start; t < stop;) {
+            const double exit = std::min({next[0], next[1], next[2]});
+            if (exit > t) pass(key, dir, range, point);
+            if (exit >= stop) break;
+            // 棱、角处同时前进一步，避免给仅接触单点的格投票。
+            for (int k = 0; k < 3; ++k) {
+                if (next[k] <= exit) {
+                    *coord[k] += step[k];
+                    next[k] += stride[k];
                 }
             }
+            t = exit;
         }
     }
 
     // 打破重现自锁：先前已清空或自由空域体素若连续 15 帧被静止物体占据且未被穿透，重置为 Candidate 恢复建图。
     for (const auto &vk : cur_occ) {
-        if (free_visited_this_scan.count(vk) > 0) {
-            continue;
-        }
         auto it = voxels_.find(vk);
         if (it == voxels_.end()) {
             continue;
@@ -1156,7 +1171,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
             ++cell.reoccupy_static_scans;
             if (cell.reoccupy_static_scans >= 15) {
                 cell.state = LifecycleState::Candidate;
-                cell.static_hits = 1;
+                cell.static_hits = 0;
                 cell.free_passes = 0;
                 cell.consecutive_free = 0;
                 cell.recovery_static_hits = 0;

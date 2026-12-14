@@ -1087,6 +1087,8 @@ void VoxelMapManager::SeparateDynamicAndStaticPoints(const V3D &sensor_origin_W,
         sensor_origin_W, points_W, box_excluded, pv_nis_outlier_,
         stamp_ns, pose_valid, extrinsic_valid, calibration_revision);
 
+    // 失效或重复的观测不能被解释为整帧静态。
+    if (!split.integrated) return;
     retired_cells_ = split.newly_evicted_centers_W.size();
     // 有框时求解后会压紧点表，旧下标失效。本对照不启用外部框。
     if (!live_frame_.hasBoxes()) {
