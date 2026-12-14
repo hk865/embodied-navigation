@@ -44,7 +44,7 @@
 | 分支 | owner | 现场 SHA / 状态 | merge-base | 职责 | 当前状态 | 后续处置 / 前置条件 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `main` | 用户 | `20019d7` | 自身 | 唯一固定集成/发布基线 | 已含 Phase 1–5 统一底座、Wave 0–3 正交重构与纯提醒无门禁方案 | 仅接收独立验证、审阅通过的成果；合并/推送由用户执行 |
-| `exp/voxel-visibility` | Codex | 父提交 `feat/slam-unified-reversible-map @ 5e841c5` | 与 main 为 `20019d7` | 四组同输入验证独立体素穿空证据、静态误删与前端清退 | [实验报告](../../experiments/voxel-visibility/REPORT.md)，复盘日 2026-12-14 | 供统一地图及 LIVO 前端评估，独立验收后决定是否转功能分支供 main 审阅 |
+| `exp/voxel-visibility` | Codex | 父提交 `feat/slam-unified-reversible-map @ 5e841c5` | 与 main 为 `20019d7` | 四组及追加 E 组同输入验证独立体素穿空证据、静态误删与前端清退 | [实验报告](../../experiments/voxel-visibility/REPORT.md)，复盘日 2026-12-14 | 供统一地图及 LIVO 前端评估，合成末帧残留面 328 → 0，Dynamic01 未见定位收益，建议核准后归档 |
 | `exp/live-map-astra-hardening` | Codex | 父提交 `f136d54`，本地实验 | `20019d7` | 验证无关联新锚复用几何，修复共享内存、前端与规划撤销 | [审计、回放和复现命令](../../experiments/live-map-astra-hardening/REPORT.md)，复盘日 2026-12-13 | 供 DynaNav 前端、后端与规划器使用，待 LIVO 真包与 Isaac 闭环后转入功能分支审阅，最终由用户合入 `main` |
 | `feat/verified-map-core` | 并行施工 | `2893b73`（领先 `main` 1） | `20019d7` | 四态多锚地图核心、`memory_ir/` 与 10 元二阶矩重投影 | 31 文件 `+4,005/-132`；双环境/PyTorch/架构守护全通过，128 次抗干扰测试全通过 | 待四分支联合审阅与顺序合入 `main` |
 | `feat/degeneracy-adaptive-slam` | 并行施工 | `9a4b8e3`（领先 `main` 2） | `20019d7` | 共享面 Schur 消元、6-DoF `PoseHealth`、模态调度与 FAST-LIVO2 补丁 0013 | 50 文件 `+5,438/-332`；C++ `libfast_livo2_core.so` 实编、双环境及与分支 1 联调通过 | 待联合合入后收敛 `evaluate_tum_against_gt` `legacy_unversioned` 兜底并重跑真实 bag 基准 |

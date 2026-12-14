@@ -1,6 +1,6 @@
 # Dynamic01 在线定位与分流对照
 
-在运行 ROS 2 Jazzy 的本分支工作树根目录执行。每一臂包含 `capture/frontend.yaml`、`capture/camera.yaml`、`capture/frontend.log` 和 `capture/output` 下的完整 MCAP。调用者选取要对照的运行目录，末级名称用作臂名，顺序中第一臂提供时戳及配置基准。
+在运行 ROS 2 Jazzy 的本分支工作树根目录执行。每一臂包含 `capture/frontend.yaml`、`capture/camera.yaml`、`capture/frontend.log` 和 `capture/output` 下的完整 MCAP。调用者选取要对照的运行目录，末级名称用作臂名，顺序中第一臂提供时戳及配置基准。E 使用完整的 `clean/E`，排除首次未完成的 `E`。
 
 ```bash
 source .env.local
@@ -14,7 +14,7 @@ export TMPDIR="$out" ROS_LOG_DIR="$out/roslog"
 PYTHONPATH="$PWD/src:$PYTHONPATH" python3 -B experiments/voxel-visibility/score.py \
   --truth "$root/cache/slam_baselines/M3DGR_Dynamic01/gt.tum" \
   --calibration "$root/runs/20261213-verified-map-e2e-validation/m3dgr_cross_calib/dynamic02_vrpn_calib.json" \
-  --output "$out/summary.json" --runs "$run"/{A,B,C,D}
+  --output "$out/summary.json" --runs "$run"/{A,B,C,D} "$run/clean/E"
 ```
 
 ## 配对与评分
