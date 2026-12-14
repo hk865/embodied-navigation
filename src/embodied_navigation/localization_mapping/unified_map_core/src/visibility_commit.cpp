@@ -3,11 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 #include <limits>
+#include <stdexcept>
 
 namespace embodied_navigation::unified_map {
-
 
 namespace {
 
@@ -57,12 +56,22 @@ std::vector<uint64_t> assign(const std::vector<SurfacePart> &parts, const std::v
     if (old.empty()) {
         for (auto &id : ids) id = index.allocate(grid,next);
     } else if (old.size()==1) {
-        size_t best = 0;
+        const double a = cost(parts[0],old[0],points);
         if (parts.size()==2) {
-            if (cost(parts[1],old[0],points) < cost(parts[0],old[0],points)) best = 1;
+            const double b = cost(parts[1],old[0],points);
+            if (std::abs(a-b)<0.01 || (old[0].reliable && std::min(a,b)>0.04)) return ids;
+            const size_t best = a<=b ? 0 : 1;
+            ids[best] = old[0].id;
             ids[1-best] = index.allocate(grid,next);
+        } else if (!old[0].reliable || a<=0.04) {
+            ids[0] = old[0].id;
+        } else {
+            // 前景和背墙可能从不同时出现。只有可靠、明显偏离历史的面才能另建身份。
+            const auto &g = parts[0].geometry;
+            if (g.valid && g.spectral_gap >= 0.025*0.025 && g.eigenvalues_asc[0] <= 0.020*0.020 &&
+                std::abs(old[0].normal.dot(g.centroid-old[0].center)) >= 0.08)
+                ids[0] = index.allocate(grid,next);
         }
-        ids[best] = old[0].id;
     } else {
         // 后端修订可把多个原格的面移进同一个格。只有两面均能区分时才更新。
         double best = std::numeric_limits<double>::infinity(), second = best;
@@ -70,7 +79,9 @@ std::vector<uint64_t> assign(const std::vector<SurfacePart> &parts, const std::v
             const double left = cost(parts[0],a,points);
             for (const auto &b : old) {
                 if (parts.size()==1 ? a.id!=b.id : a.id==b.id) continue;
-                const double sum = left + (parts.size()==2 ? cost(parts[1],b,points) : 0.);
+                const double right = parts.size()==2 ? cost(parts[1],b,points) : 0.;
+                if (left>0.04 || right>0.04) continue;
+                const double sum = left + right;
                 if (sum<best) {
                     second = best;
                     best = sum;
@@ -79,16 +90,15 @@ std::vector<uint64_t> assign(const std::vector<SurfacePart> &parts, const std::v
                 } else second = std::min(second,sum);
             }
         }
-        if (second-best < 0.01 || best > 0.04 * parts.size())
+        if (second-best < 0.01)
             std::fill(ids.begin(),ids.end(),0);
     }
     return ids;
 }
 
-// 清退事件来自较小的动态体素。多面时只接受该体素内唯一受支撑的光束交点。
+// 清退事件来自较小的动态体素。只接受该体素内唯一受支撑的光束交点。
 // 更远测距和遮挡余量仍由统一图逐面检查，模棱两可的射线不扣任何面。
 uint64_t clear_target(const ClearedRayEvidence &ray, const Planes &old) {
-    if (old.size()==1) return old[0].id;
     uint64_t result = 0;
     const Vec segment = ray.ray_hit_W-ray.origin_W;
     for (const auto &p : old) {

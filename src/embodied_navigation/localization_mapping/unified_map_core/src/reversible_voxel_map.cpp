@@ -744,52 +744,18 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
 
     // 按新位姿重算所有关键帧局部簇，必要时从 IMU 局部系支持点重分桶；并重放原始射线消去截断减法误差。
     for (auto &[id, surf] : surfaces_) {
-        // 在线模式只有压缩点簇，仍可用二阶矩更新同锚几何。
-        if (!config_.store_raw_points) recompute_lidar_geometry_locked(surf);
         const VoxelKey old_vox = surf.voxel_key;
-        Cluster10d agg;
-        for (auto &[kf_id, pts] : surf.kf_points_I) {
-            auto it_pose = keyframe_poses_.find(kf_id);
-            if (it_pose == keyframe_poses_.end()) {
-                continue;
-            }
-            // 若原本簇未跨界且存在则可 O(1) 共轭变换；此处核对中心是否跨体素，必要时基于支持点重算簇。
-            Cluster10d transformed_c = surf.kf_clusters_I[kf_id].transformed(it_pose->second);
-            agg.merge(transformed_c);
-        }
-        const auto summary = agg.eigen_geometry(5);
-        if (summary.valid) {
-            const VoxelKey new_vox = voxel_of(summary.centroid);
-            if (!(new_vox == old_vox)) {
-                ++res.rebucketed_surfaces;
-                // 跨体素边界时从关键帧支持点 ^I P_k 重新构建局部簇与中心，确保 100% 可逆无损。
-                Cluster10d rebuilt;
+        // 两种存储模式共享几何重算，支撑范围和可信标记必须跟随修订后的质心。
+        recompute_lidar_geometry_locked(surf);
+        if (!(surf.voxel_key == old_vox)) {
+            ++res.rebucketed_surfaces;
+            if (config_.store_raw_points) {
                 for (const auto &[kf_id, pts] : surf.kf_points_I) {
-                    Cluster10d c_new;
-                    for (const auto &p_I : pts) {
-                        c_new.add_point(p_I, 1.0);
-                    }
-                    surf.kf_clusters_I[kf_id] = c_new;
-                    auto it_pose = keyframe_poses_.find(kf_id);
-                    if (it_pose != keyframe_poses_.end()) {
-                        rebuilt.merge(c_new.transformed(it_pose->second));
-                    }
+                    Cluster10d rebuilt;
+                    for (const auto &pt : pts) rebuilt.add_point(pt);
+                    surf.kf_clusters_I[kf_id] = rebuilt;
                 }
-                const auto rebuilt_summary = rebuilt.eigen_geometry(5);
-                if (rebuilt_summary.valid) {
-                    surf.center_W = rebuilt_summary.centroid;
-                    surf.voxel_key = voxel_of(surf.center_W);
-                    if (!surf.has_visual_normal_override) {
-                        surf.normal_W = rebuilt_summary.normal;
-                    }
-                    surf.offset_W = -surf.normal_W.dot(surf.center_W);
-                }
-            } else {
-                surf.center_W = summary.centroid;
-                if (!surf.has_visual_normal_override) {
-                    surf.normal_W = summary.normal;
-                }
-                surf.offset_W = -surf.normal_W.dot(surf.center_W);
+                recompute_lidar_geometry_locked(surf);
             }
         }
         // 从 0 重放原始命中/穿空射线证据，彻底消除截断 Log-Odds（clip(4+4)-4 != 4）减法失真。

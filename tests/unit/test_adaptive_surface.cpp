@@ -162,12 +162,53 @@ void scenario(int target, bool raw) {
           "重置后单面未恢复原始格号或沿用了旧证据");
 }
 
+void sequential_panels(bool raw) {
+    UnifiedMapConfig config;
+    config.store_raw_points = raw;
+    UnifiedReversibleMap map(config);
+    VisibilityCommitQueue queue;
+    // 三次关键帧只见左近板，之后三次只见右远板。没有任何一帧可用同帧分面恢复身份。
+    for (int j = 0; j <= 16; ++j) queue.push(panels(j, 1), map);
+    const auto old = map.get_surface(UnifiedReversibleMap::pack_grid_surface_id(centers[0]));
+    check(old && old->state == LifecycleState::Verified, "先出现的近板没有独立建立");
+    for (int j = 17; j <= 31; ++j) queue.push(panels(j, 0), map);
+    const auto both = read_pair(map);
+    check(both[0].surface_id == old->surface_id && both[0].texture_views == 3 &&
+          both[1].texture_views == 3, "先后出现的两块板共用了身份或纹理");
+    for (const auto &face : both) {
+        check(std::abs(face.occupancy_log_odds - 3 * config.log_odds_hit) < 1e-8,
+              "先后出现的两块板没有各自累计三次命中");
+    }
+}
+
+void empty_neighbor_ray(bool raw) {
+    UnifiedMapConfig config;
+    config.store_raw_points = raw;
+    UnifiedReversibleMap map(config);
+    VisibilityCommitQueue queue;
+    // 只有左近板存在。右半格的光束穿过左板平面的延长线，两个穿空中心帧均非几何关键帧。
+    for (int j = 0; j <= 21; ++j) queue.push(panels(j, 1, j == 19 || j == 20), map);
+    const auto id = UnifiedReversibleMap::pack_grid_surface_id(centers[0]);
+    const auto before = map.get_surface(id);
+    check(before && before->state == LifecycleState::Verified, "穿空前缺少已验证的单面");
+    for (int j : {22, 23}) {
+        const auto out = queue.push(panels(j, 1), map);
+        const auto after = map.get_surface(id);
+        check(out && !out->keyframe && out->stamp_ns == (j - 2) * dt_ns, "穿空中心帧错位");
+        check(after && after->state == LifecycleState::Verified &&
+              std::abs(after->occupancy_log_odds - before->occupancy_log_odds) < 1e-8,
+              "空半格的射线误删或削弱了唯一的邻面");
+    }
+}
+
 } // 匿名命名空间
 
 int main() {
     for (bool raw : {false, true}) {
         scenario(0, raw);
         scenario(1, raw);
+        sequential_panels(raw);
+        empty_neighbor_ray(raw);
     }
     std::cout << "体素内双面身份、纹理、穿空、修订与复位检查通过\n";
 }
