@@ -1,6 +1,8 @@
 # Embodied Navigation · 具身导航
 
-> 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当前实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)
+> 2026-12-14 本地实验 `exp/temporal-visibility` 从统一图父提交 `5e841c5` 分出。在同一体素表面验证前后三帧几何与纹理，已做合成对照和 Dynamic01 双回放，未合入 `main`。见[实验报告](experiments/temporal-visibility/REPORT.md)、[架构与冷启动](docs/architecture/08-temporal-visibility.md)及[回放显示配置](experiments/temporal-visibility/verified.rviz)。
+
+> 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当时的实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)
 
 使用 `scripts/run_dynanav_native_exploration.sh --frontend live_frontend --frontend-prefix <安装目录> --verified-map-bridge` 选择实验前端和地图桥。相对安装路径从调用目录解析。启动器按运行隔离 LVFT，采集端以传感器时钟发送带时间戳的实际控制向量，控制前匹配同戳定位健康回执。默认前端仍为 `fast_livo2`。当前证据限于单测、离线回放和真实 LIO 录包片段。
 

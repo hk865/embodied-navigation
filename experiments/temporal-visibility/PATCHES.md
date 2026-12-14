@@ -61,3 +61,5 @@ PYTHONPATH="src:$PYTHONPATH" python3 -B scripts/eval_temporal_patches.py \
 ```
 
 数据卷 `runs/temporal-visibility/patches-20261214T034516Z/` 保存 `manifest.json`、`patches.json`、`observations.csv`。CSV 中的 `stamp_ns` 是查询帧时刻，`available_ns` 是最后一帧证据的传感器时间。跨帧关联可使用 `vx,vy,vz` 和三维位置，重复占用同一体素的点不保证属于同一物体。
+
+`d81e033` 补入读包时戳顺序检查后，独立复跑 `patches-d81e033`。逐观测表和统计 JSON 与前次输出逐字节相同。

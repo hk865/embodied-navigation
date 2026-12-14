@@ -75,3 +75,5 @@ bash experiments/temporal-visibility/benchmark.sh "$runs/livo-paired/baseline/sc
 时间表取自 `geometry-20261214T034436Z-muMPf9`。输入 `scans.bin` 的 SHA-256 为 `aca78a29bc26b48e6f34036fff9239a653213bf44f3f9823d268a7609c779eca`。生成新输入时对 [基线回放](replay.sh) 加载相同标定并运行 `eval_visibility_replay.py --export-scans`。新回放的帧数和时序可受实时调度影响。
 
 在纹理存储实现更新、预录文件长度检查调整后，用当前工作树复跑 `geometry-20261214T034633Z-jmL5Yv`。两轮 48 条几何数据行的非耗时字段完全相同，`spectrum.csv` 逐字节一致，复跑收据中 8 个源码文件的哈希与当时工作树一致。复跑交集耗时 P50/P95 为 15.20/16.62 毫秒，首轮和复跑均有其他构建或回放负载，计时仅供预算估计。
+
+抽取[共享场景定义与判定](benchmark.hpp)后，`a648987` 的 `geometry-20261214T035829Z-CYBP3M` 与首跑 48 行非计时字段、132 条谱诊断一致。独立复跑交集耗时 P50/P95 为 14.83/16.35 毫秒。多任务并发下 `geometry-20261214T035408Z-6p5jt4` 曾测到 15.64/36.29 毫秒，按单次运行估计实时余量需留意调度抖动。
