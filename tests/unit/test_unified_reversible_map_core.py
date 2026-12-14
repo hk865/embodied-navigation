@@ -14,6 +14,9 @@ class UnifiedReversibleMapCoreTests(unittest.TestCase):
     def test_cpp17_unified_map_core_scenarios(self):
         core_dir = project_root() / "src/embodied_navigation/localization_mapping/unified_map_core"
         eigen_flags = subprocess.check_output(["pkg-config", "--cflags", "eigen3"], text=True).split()
+        # 统一地图核心已按职责拆成多个翻译单元，直接纳入 src 下全部实现，
+        # 避免后续新增 .cpp 时漏编导致 undefined reference。
+        core_sources = sorted((core_dir / "src").glob("*.cpp"))
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "test_unified_reversible_map_core"
             subprocess.run(
@@ -24,8 +27,7 @@ class UnifiedReversibleMapCoreTests(unittest.TestCase):
                     *eigen_flags,
                     "-I",
                     str(core_dir / "include"),
-                    str(core_dir / "src/reversible_voxel_map.cpp"),
-                    str(core_dir / "src/selection_and_zupt.cpp"),
+                    *(str(path) for path in core_sources),
                     str(Path(__file__).with_suffix(".cpp")),
                     "-o",
                     str(exe),

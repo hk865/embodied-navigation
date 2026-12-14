@@ -7,15 +7,45 @@ FAST-LIVO2的滤波和局部建图库。默认构造链使用 Generic LiDAR+IMU+
 | 文件/符号 | 职责 |
 | --- | --- |
 | `src/runner.cpp::run_mapping` | 节点/mapper生命周期入口 |
-| `src/LIVMapper.cpp::run/sync_packages` | 回调入队、时刻切分及状态owner |
+| `src/LIVMapper.cpp::run` / `src/liv_ingress_sync.cpp::sync_packages` | 主流程生命周期、回调入队、时刻切分及状态owner |
 | `include/fast_livo2_core/core/common_lib.h::StatesGroup` | R,p,逆曝光,v,bg,ba,g，共19维误差；R右乘Exp增量 |
 | `LidarMeasureGroup/MeasureGroup/PairedCloud` | 当前/下一切分点云与IMU/图像及源关联 |
 | `src/IMU_Processing.cpp::IMU_init/UndistortPcl/Process2` | 静止初始化、积分传播、按点时刻补偿 |
-| `src/voxel_map.cpp::StateEstimation/BuildJacobianRows` | 不确定性加权点到平面ESIKF |
-| `src/voxel_map.cpp::UpdateVoxelMap` | voxel hash/八叉树与平面统计增量更新 |
-| `src/vio.cpp::processFrame/updateState` | LiDAR几何支持的patch直接光度更新 |
+| `src/lio_iekf.cpp::StateEstimation/BuildJacobianRows` | 不确定性加权点到平面ESIKF |
+| `src/voxel_octree.cpp::UpdateVoxelMap` | voxel hash/八叉树与平面统计增量更新 |
+| `src/vio_iekf.cpp::processFrame/updateState` | LiDAR几何支持的patch直接光度更新 |
 
 主线为IMU传播→LIO→VIO，共享同一StatesGroup及协方差。导航odom/dense在post-LIO同源提交；彩云可在post-VIO生成。不能把同名world frame下的两种云当成完全相同阶段。
+
+## 拆分后的翻译单元边界（2026-12-14）
+
+`LIVMapper.cpp`、`vio.cpp`、`voxel_map.cpp` 三个神文件已按职责拆薄，`src/` 与 `include/` 下每个 Stage 0 拆分件均 `<= 900` 行且 `<= 90,000 B`，由 `tests/unit/test_architecture_guards.py::test_cpp_file_sizes` 显式守护。拆分不改变算术：LIO 逐点残差并行宏只下发给 `src/lio_iekf.cpp`，V16 patch 宏只下发给 `src/vio_iekf.cpp`。
+
+| 子系统 | 翻译单元 | 职责 |
+| --- | --- | --- |
+| LIVMapper | `src/LIVMapper.cpp` | `run()` 主流程、`handleFirstFrame`/`gravityAlignment`/`stateEstimationAndMapping`/`handleLIO`/`handleVIO` 阶段编排与状态owner |
+| | `src/liv_config_init.cpp` | 构造/析构、`readParameters`、组件与文件初始化、订阅发布注册、live control 与 PCD 存档 |
+| | `src/liv_ingress_sync.cpp` | 回调入口、`sync_packages` 时刻切分、pending pair 交接与完整扫描证书消费 |
+| | `src/liv_publishers.cpp` | 传感器回调解码、`transformLidar`/`pointBodyToWorld` 与 odom/点云/彩云发布器 |
+| | `src/liv_backend_bridge.cpp` | 后端快照桥接：`initializeBackendSnapshots`、`backendLioSnapshot`、`backendVioSnapshot` |
+| | `src/liv_mapper_internal.hpp` | 拆分件之间共享的无状态诊断/管道辅助声明，不持有可变全局状态 |
+| VIO | `src/vio_map_points.cpp` | 视觉子图初始化与回收、`generateVisualMapPoints`/`updateVisualMapPoints`/`updateReferencePatch` |
+| | `src/vio_warp_retrieve.cpp` | patch 仿射 warp：`getWarpMatrixAffine*`、`warpAffine`、`getBestSearchLevel`、`projectPatchFromRefToCur` |
+| | `src/vio_retrieve.cpp` | `retrieveFromVisualSparseMap`：视觉哈希检索与参考 patch 选取 |
+| | `src/vio_iekf.cpp` | `processFrame`、`updateState`/`updateStateInverse`、`computeJacobianAndUpdateEKF` 与 `finishMeasurementFrame` |
+| VoxelMap | `src/voxel_octree.cpp` | 体素 hash/八叉树与平面统计增量更新（`UpdateVoxelMap`/`BuildVoxelMap`/`mapSliding`/`SeparateDynamicAndStaticPoints`） |
+| | `src/lio_iekf.cpp` | 不确定性加权点到平面 ESIKF（`BuildJacobianRows`/`StateEstimation`/`BuildResidualListOMP`） |
+| | `src/voxel_map_viz.cpp` | `pubVoxelMap`/`pubSinglePlane` 与法向、jet 配色等 marker 输出 |
+| | `src/voxel_map_internal.hpp` | 各体素翻译单元共享的诊断通道声明，符号只在 `src/voxel_octree.cpp` 定义一次 |
+
+Stage 0 另新增两个只声明契约的头文件，默认都没有挂载具体实现，运行路径仍与 `5e841c5` 等价：
+
+- `include/fast_livo2_core/core/surface_pipeline_hook.hpp`：`embodied_navigation::live_frontend::SurfacePipelineHook`，规定 `on_post_lio_surfaces(scan_seq, rev_kf_id, ...)` 之后必须恰好收到一次 `on_keyframe_committed` 或 `on_keyframe_aborted`（三者 `scan_seq` 相同），并提供 `on_pre_vio_retrieve` 观测点；钩子只观察，不参与估计。实现只能经 `LIVMapper::setSurfacePipelineHook` 在 `run()` 之前注入，**默认 `surface_hook_` 为空**：此时 `acquireSurfacePipelineHook()` 取到空指针，两处调用点与扫描序号推进整体跳过，零钩子路径只多一次空判断。
+- `include/fast_livo2_core/core/plane_retirement.hpp`：`embodied_navigation::live_frontend::plane_retirement`，用“先被可信射线穿空、随后再次被观测确认”的双时刻证据交叉校验后退役叶节点平面；当前 `src/` 下没有任何翻译单元 include 它，属 Stage 1 才启用的 opt-in 备用件。
+
+## 安装边界（2026-12-14）
+
+`voxel_map.h` / `vio.h` / `LIVMapper.h` 以 `embodied_navigation/unified_map_core/*.hpp` 全路径 include 非 ROS 包 `unified_map_core`，因此本包的 `CMakeLists.txt` 会一并安装 `unified_map_core/include/` 并导出 `$<INSTALL_INTERFACE:include>`：只用安装前缀（`install/live_frontend_core/include`）即可同时解析 `embodied_navigation/unified_map_core/...` 与 `fast_livo2_core/...`。
 
 ## 实际启用的算法
 

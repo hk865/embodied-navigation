@@ -15,12 +15,17 @@ which is included as part of this source code package.
 
 #include "IMU_Processing.h"
 #include "vio.h"
+#include "surface_pipeline_hook.hpp"
 #include "preprocess.h"
 #include "ordered_ingress.h"
 #include "pending_pair.h"
 #include "complete_scan.h"
 #include "fast_livo2_core/backend/snapshot_bridge.hpp"
 #include <thread>
+#include <cmath>
+#include <memory>
+#include <mutex>
+#include <utility>
 #if __has_include(<cv_bridge/cv_bridge.hpp>)
 #include <cv_bridge/cv_bridge.hpp>
 #else
@@ -281,6 +286,75 @@ class LIVMapper {
     VoxelMapManagerPtr voxelmap_manager;
     VIOManagerPtr vio_manager;
 
+    // 取当前表面管线挂钩的快照：返回局部 shared_ptr，调用期间即使别的线程卸载也不会悬空。
+    std::shared_ptr<embodied_navigation::live_frontend::SurfacePipelineHook>
+    acquireSurfacePipelineHook() const {
+        std::lock_guard<std::mutex> guard(surface_hook_mutex_);
+        return surface_hook_;
+    }
+
+    // 挂载/卸载表面管线挂钩。注入应在 run() 之前完成；中途换钩子只影响后续扫描，
+    // 已经发出 on_post_lio_surfaces 的扫描仍由它自己的实例收尾（见 pending_surface_scan_hook_），
+    // 不会把终止回调错投给新实例。传 nullptr 即恢复零钩子路径。
+    void setSurfacePipelineHook(
+        std::shared_ptr<embodied_navigation::live_frontend::SurfacePipelineHook> hook) {
+        std::lock_guard<std::mutex> guard(surface_hook_mutex_);
+        surface_hook_ = std::move(hook);
+    }
+
+  private:
+    // 挂钩本体与保护它的互斥量：只在挂载/卸载时加锁，热路径一律持快照调用，避免并发卸载 UAF。
+    std::shared_ptr<embodied_navigation::live_frontend::SurfacePipelineHook> surface_hook_;
+    mutable std::mutex surface_hook_mutex_;
+    // 待配对的表面扫描状态（只在估计线程读写）。每次 on_post_lio_surfaces 之后必须恰好
+    // 收到一次 on_keyframe_committed 或一次 on_keyframe_aborted，且 scan_seq 一致。
+    bool pending_surface_scan_active_ = false;
+    uint64_t pending_surface_scan_seq_ = 0, pending_surface_scan_rev_kf_id_ = 0;
+    int64_t pending_surface_scan_stamp_ns_ = 0;
+    // 固定本次扫描发出 on_post_lio_surfaces 时使用的钩子实例：中途换钩子或卸载只影响未来扫描，
+    // 配对中的扫描仍由它自己的实例收到唯一一次终止回调。
+    std::shared_ptr<embodied_navigation::live_frontend::SurfacePipelineHook>
+        pending_surface_scan_hook_;
+    // 单调递增的 LIO 扫描序号：只在挂载钩子时推进，空钩子路径不产生任何副作用。
+    uint64_t surface_scan_seq_ = 0;
+
+    // 统一的位姿有效性判据：位置、姿态、速度、零偏、重力、协方差与逆曝光都必须有限。
+    static bool isFullStatesGroupFinite(const StatesGroup &s) {
+        return s.pos_end.allFinite() && s.rot_end.allFinite() && s.vel_end.allFinite() &&
+            s.bias_g.allFinite() && s.bias_a.allFinite() && s.gravity.allFinite() &&
+            s.cov.allFinite() && std::isfinite(s.inv_expo_time);
+    }
+
+    // 结束当前待配对扫描并清理状态：commit=true 走正常提交（vio 为空表示本帧无视觉处理），
+    // 否则按 reason 走中止回调。没有待配对扫描时直接返回，默认路径只有一次布尔判断。
+    void closePendingSurfaceScan(bool commit, const VIOManager *vio, bool vio_updated,
+                                 const char *reason) {
+        if (!pending_surface_scan_active_)
+            return;
+        // 先摘走本扫描固定的钩子实例并清空状态，保证中途换钩子/卸载也不会影响本次收尾。
+        auto hook = std::move(pending_surface_scan_hook_);
+        const uint64_t scan_seq = pending_surface_scan_seq_;
+        const uint64_t rev_kf_id = pending_surface_scan_rev_kf_id_;
+        const int64_t stamp_ns = pending_surface_scan_stamp_ns_;
+        pending_surface_scan_active_ = false;
+        pending_surface_scan_seq_ = 0;
+        pending_surface_scan_rev_kf_id_ = 0;
+        pending_surface_scan_stamp_ns_ = 0;
+        if (!hook)
+            return;
+        if (commit && !voxelmap_manager) {
+            // 地图已销毁时不能假装提交成功，仍要交回一个中止，绝不静默丢掉终止回调。
+            hook->on_keyframe_aborted(scan_seq, rev_kf_id, stamp_ns, "missing_voxelmap_manager");
+            return;
+        }
+        if (commit)
+            hook->on_keyframe_committed(scan_seq, rev_kf_id, stamp_ns, vio_updated, _state,
+                                        *voxelmap_manager, vio);
+        else
+            hook->on_keyframe_aborted(scan_seq, rev_kf_id, stamp_ns, reason ? reason : "aborted");
+    }
+
+  public:
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr plane_pub;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_pub;
     std::shared_ptr<rclcpp::SubscriptionBase> sub_pcl;
@@ -346,4 +420,33 @@ class LIVMapper {
     double aver_time_map_inre = 0;
     bool colmap_output_en = false;
 };
+
+// 模板定义必须对所有翻译单元可见：任何独立 TU 调用 pointBodyToWorld<double> 或
+// set_posestamp 时都能直接实例化，避免拆分后跨 TU 缺符号。
+template <typename T>
+void LIVMapper::pointBodyToWorld(const Matrix<T, 3, 1> &pi, Matrix<T, 3, 1> &po) {
+    V3D p_body(pi[0], pi[1], pi[2]);
+    V3D p_global(_state.rot_end * (extR * p_body + extT) + _state.pos_end);
+    po[0] = p_global(0);
+    po[1] = p_global(1);
+    po[2] = p_global(2);
+}
+
+template <typename T> Matrix<T, 3, 1> LIVMapper::pointBodyToWorld(const Matrix<T, 3, 1> &pi) {
+    V3D p(pi[0], pi[1], pi[2]);
+    p = (_state.rot_end * (extR * p + extT) + _state.pos_end);
+    Eigen::Matrix<T, 3, 1> po(p[0], p[1], p[2]);
+    return po;
+}
+
+template <typename T> void LIVMapper::set_posestamp(T &out) {
+    out.position.x = _state.pos_end(0);
+    out.position.y = _state.pos_end(1);
+    out.position.z = _state.pos_end(2);
+    out.orientation.x = geoQuat.x;
+    out.orientation.y = geoQuat.y;
+    out.orientation.z = geoQuat.z;
+    out.orientation.w = geoQuat.w;
+}
+
 #endif

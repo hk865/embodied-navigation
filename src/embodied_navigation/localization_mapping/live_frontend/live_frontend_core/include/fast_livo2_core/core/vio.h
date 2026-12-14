@@ -171,6 +171,15 @@ class VIOManager {
     void computeJacobianAndUpdateEKF(cv::Mat img);
     void resetGrid();
     void updateVisualMapPoints(cv::Mat img);
+    // 清空只持有非拥有指针的视觉子图缓存：子图本身、逐像素检索表与追加表，
+    // 并把 total_points 归零。任何可能删掉最后一个体素桶/键的路径都必须调用它，
+    // 否则这些表里残留的 VisualPoint* 会悬垂。清空后仍保持 length 个空槽，
+    // 与 resetGrid() 的槽位约定一致，避免同帧后续按像素格索引时越界。
+    void clearVisualSubmapCaches();
+    // 退役本帧没有任何可视点落入视野的视觉体素键；删空最后一个键后立刻
+    // 调用 clearVisualSubmapCaches()，保证检索表不再解引用已失效的点。
+    // 本轮射线投射收集的平面中心按值保存、不含指针，会原样保留以免改变新建点行为。
+    void retireVisualVoxelKeys(const std::vector<VOXEL_LOCATION> &keys);
     void getWarpMatrixAffine(const vk::AbstractCamera &cam, const Vector2d &px_ref,
                              const Vector3d &f_ref, const double depth_ref,
                              const SE3<double> &T_cur_ref, const int level_ref,

@@ -36,7 +36,9 @@ which is included as part of this source code package.
 #define VOXELMAP_HASH_P 116101
 #define VOXELMAP_MAX_N 10000000000
 
-static int voxel_plane_id = 0;
+// 体素平面自增 ID：必须跨翻译单元共享唯一一份计数与存储，
+// 因此这里只做外部声明，唯一定义位于 src/voxel_octree.cpp。
+extern int voxel_plane_id;
 
 // Map configuration. Units: max_voxel_size_/sliding_thresh in metres,
 // dept_err_ in metres and beam_err_ in degrees (DEG2RAD is applied when the
