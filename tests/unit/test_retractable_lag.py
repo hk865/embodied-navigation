@@ -16,6 +16,7 @@ class LagChecks(unittest.TestCase):
             output = Path(folder) / name
             source = Path(__file__).with_name(f"test_{name}.cpp")
             subprocess.run(["c++", "-std=c++17", "-O1", *flags, "-I", core / "include",
+                            "-I", core.parent / "live_frontend/live_frontend_core/include",
                             source, core / "src" / f"{name}.cpp", "-o", output], check=True)
             subprocess.run([output], check=True)
 

@@ -1944,6 +1944,10 @@ void VIOManager::updateState(cv::Mat img, int level) {
     if (total_points == 0)
         return;
     live_visual::Iteration checkpoint(*state, G);
+    // 细层回滚时，窗口也必须使用与所保留增益配套的图块和位姿。
+    decltype(lag_patches) previous_patches;
+    M3D previous_rotation = M3D::Identity();
+    V3D previous_position = V3D::Zero();
 
     VectorXd z;
     MatrixXd H_sub;
@@ -2145,6 +2149,11 @@ void VIOManager::updateState(cv::Mat img, int level) {
             if (!checkpoint.advance(solution, candidate)) break;
             // FASTLIVO_DIAG_BEGIN iteration_accepted_updateState
             if (record_lag && level == 0) {
+                previous_patches.swap(lag_patches);
+                if (!previous_patches.empty()) {
+                    previous_rotation = lag_rotation;
+                    previous_position = lag_position;
+                }
                 lag_patches.clear();
                 lag_rotation = Rwi;
                 lag_position = Pwi;
@@ -2175,6 +2184,11 @@ void VIOManager::updateState(cv::Mat img, int level) {
                 EKF_end = true;
         } else {
             checkpoint.rollback();
+            if (record_lag && level == 0) {
+                lag_patches.swap(previous_patches);
+                lag_rotation = previous_rotation;
+                lag_position = previous_position;
+            }
             // FASTLIVO_DIAG_BEGIN iteration_rollback_updateState
             if (diag_enabled) {
                 diag_record[9] = 0.0;
@@ -2315,6 +2329,8 @@ void VIOManager::dumpDataForColmap() {
 void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
                               double img_time) {
+    // 上一帧未配对或本帧无有效像素时，不可沿用旧图块。
+    if (record_lag) lag_patches.clear();
     last_frame_ekf_updated = false;
     measurement_information.setZero(); measurement_gradient.setZero();
     measurement_pixels = 0; measurement_mse = 0.;

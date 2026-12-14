@@ -25,7 +25,6 @@ struct SampleBuffer {
         if (begin == samples.begin() || b <= a || b > samples.back().stamp_ns)
             throw std::runtime_error("IMU does not cover scan");
         std::vector<ImuReading> seq{*std::prev(begin)};
-        seq.back().stamp_ns = a;
         for (auto it=begin; it!=samples.end() && it->stamp_ns <= b; ++it) seq.push_back(*it);
         if (seq.back().stamp_ns != b) {
             seq.push_back(seq.back());
@@ -36,6 +35,8 @@ struct SampleBuffer {
                 throw std::runtime_error("IMU gap");
             seq[k].accel *= scale;
         }
+        // 先检查跨越左端点的原始采样间隔，避免截短时间掩盖掉包。
+        seq.front().stamp_ns = a;
         return seq;
     }
 };

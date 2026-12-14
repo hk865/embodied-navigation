@@ -1,5 +1,5 @@
 // 用从未边缘化的批量稠密解检查滑窗、迟到观测、消元和回代。
-#include "embodied_navigation/unified_map_core/retractable_lag.hpp"
+#include "fast_livo2_core/core/lag_measurements.h"
 #include <Eigen/Cholesky>
 #include <iostream>
 #include <stdexcept>
@@ -11,6 +11,16 @@ static void check(bool ok, const char *message) {
 }
 
 int main() {
+    lag_fusion::SampleBuffer buffer;
+    for (auto t : {0, 5, 10, 60}) buffer.samples.push_back({t*1000000LL, Eigen::Vector3d::Zero(),
+                                                           t*Eigen::Vector3d::Ones()});
+    const auto span = buffer.interval(2000000,8000000,2.);
+    check(span.size()==3 && span.front().stamp_ns==2000000 && span.back().stamp_ns==8000000 &&
+          span.back().accel.x()==10., "首尾时间或因果保持不正确");
+    bool rejected = false;
+    try { buffer.interval(55000000,60000000,1.); }
+    catch (const std::runtime_error &) { rejected = true; }
+    check(rejected, "截短左端点不应掩盖原始 IMU 间隙");
     ScanInformation scan(120);
     for (int i = 0; i < 99; ++i) scan.add(i, PoseRow::Random());
     for (int i = 0; i < 50; ++i) {
