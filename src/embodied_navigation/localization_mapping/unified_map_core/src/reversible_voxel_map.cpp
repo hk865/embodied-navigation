@@ -1082,7 +1082,8 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
         cell.recovery_static_hits = 0;
         cell.reoccupy_static_scans = 0;
         ++cell.free_passes;
-        if (!occupied) return;
+        const bool revisit = cell.state == LifecycleState::Archived;
+        if (!occupied && !revisit) return;
 
         const ClearedRayEvidence ray{scan_count_, stamp_ns, pose_valid, extrinsic_valid,
                                      calibration_revision, origin_W, cell.center_W, endpoint, interval};
@@ -1090,10 +1091,18 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
             cell.first_pass = ray;
             return;
         }
+        // 首次清退时，叶面可能仍有部分观测。后续用两帧新的实际穿空重新复核。
+        // 只请求八叉树复核，不重复发送统一图负证据，也不增加体素退役计数。
+        if (revisit) {
+            out.retired_surfaces.push_back({cell.first_pass, ray, width});
+            cell.consecutive_free = 0;
+            return;
+        }
         if (cell.state == LifecycleState::Verified) {
             cell.state = LifecycleState::Disputed;
         } else {
             cell.state = LifecycleState::Archived;
+            cell.consecutive_free = 0;
             out.newly_evicted_centers_W.push_back(cell.center_W);
             out.retired_surfaces.push_back({cell.first_pass, ray, width});
         }
@@ -1147,6 +1156,7 @@ ScanSplitResult RealtimeDynamicFilter::classify_and_update(
             (cell.state == LifecycleState::Archived || cell.state == LifecycleState::Disputed ||
              (cell.free_passes >= config_.min_free_passes && cell.static_hits == 0));
         if (locked_empty) {
+            if (cell.state == LifecycleState::Archived) cell.consecutive_free = 0;
             ++cell.reoccupy_static_scans;
             if (cell.reoccupy_static_scans >= 15) {
                 cell.state = LifecycleState::Candidate;

@@ -577,6 +577,13 @@ void test_independent_visibility() {
         assert(filter.is_known_dynamic_voxel(old));
         assert(!filter.is_known_dynamic_voxel(adjacent));
         assert(scan(14, {old, old, old}).free_space_dynamic_count == 3);
+        assert(scan(15, {back}).retired_surfaces.empty());
+        assert(scan(16, {old, old, old}).free_space_dynamic_count == 3);
+        assert(scan(17, {back}).retired_surfaces.empty());
+        const auto retry = scan(18, {back});
+        assert(retry.retired_surfaces.size() == 1);
+        assert(retry.retired_surfaces.front().first.stamp_ns == 1700000000);
+        assert(retry.newly_evicted_rays.empty() && retry.newly_evicted_centers_W.empty());
         assert(scan(1, {old}).static_kept_count == 1);
     }
 }
