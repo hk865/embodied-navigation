@@ -81,11 +81,14 @@ void LIVMapper::commitVisibility() {
     send(pubConfirmed, delayed->confirmed_W);
     send(pubWindowDynamic, delayed->dynamic_W);
     const auto meta = map.current_metadata();
-    if (before == meta.snapshot_id || !pubVerified->get_subscription_count()) return;
+    if (before == meta.snapshot_id) return;
+    const auto surfaces = map.query_tracking_surfaces(meta);
+    voxelmap_manager->static_feedback_.publish(meta, stamp_ns, surfaces);
+    if (!pubVerified->get_subscription_count()) return;
 
     // 由当前版统一表面直接派生完整视图，强度表示该表面留存的纹理观测数。
     pcl::PointCloud<pcl::PointXYZI> verified;
-    for (const auto &s : map.query_tracking_surfaces(meta)) {
+    for (const auto &s : surfaces) {
         if (s.state != um::LifecycleState::Verified || s.needs_split) continue;
         const auto &p = s.center_W;
         verified.emplace_back(p.x(), p.y(), p.z(), static_cast<float>(s.texture_views));

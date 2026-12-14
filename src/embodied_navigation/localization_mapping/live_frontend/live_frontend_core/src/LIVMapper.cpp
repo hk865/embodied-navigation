@@ -158,6 +158,8 @@ LIVMapper::~LIVMapper() {
                     "unknown=%zu texture_trials=%zu patches=%zu total_ms=%.3f",
                     window_count_, window_keyframes_, window_cameras_, window_confirmed_,
                     window_dynamic_, window_unknown_, window_trials_, window_patches_, window_ms_);
+        RCLCPP_INFO(node->get_logger(), "[STATIC_FEEDBACK] softened_rows=%zu grouped_candidates=%zu",
+                    voxelmap_manager->feedback_rows_, vio_manager->grouped_candidates_);
         const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
         const auto rev_sum = voxelmap_manager->unified_reversible_map_.lifecycle_summary();
         RCLCPP_INFO(
@@ -910,6 +912,7 @@ void LIVMapper::handleVIO() {
         if (!fastlivo_multicamera::process_archive_frame(*this)) {
             vio_manager->live_frame_ = &voxelmap_manager->live_frame_;
             vio_manager->lidar_diag_ = &voxelmap_manager->last_lidar_diag_;
+            vio_manager->static_feedback_ = &voxelmap_manager->static_feedback_;
             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
                                       voxelmap_manager->voxel_map_,
                                       LidarMeasures.last_lio_update_time - _first_lidar_time);
@@ -1055,7 +1058,14 @@ void LIVMapper::handleLIO() {
 
     double t1 = omp_get_wtime();
 
+    const auto previous_rows = voxelmap_manager->feedback_rows_;
+    voxelmap_manager->static_feedback_.begin_scan(
+        voxelmap_manager->unified_reversible_map_.current_metadata(),
+        sec2Stamp(LidarMeasures.last_lio_update_time).nanoseconds());
     voxelmap_manager->StateEstimation(state_propagat);
+    if (!previous_rows && voxelmap_manager->feedback_rows_)
+        RCLCPP_INFO(node->get_logger(), "[STATIC_FEEDBACK] first_lidar_ns=%ld",
+                    static_cast<long>(sec2Stamp(LidarMeasures.last_lio_update_time).nanoseconds()));
     _state = voxelmap_manager->state_;
     updateLiveControl();
     diag_stage(13, 1, _state);

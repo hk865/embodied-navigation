@@ -112,6 +112,8 @@ class VIOManager {
     SubSparseMap *visual_submap;
     const embodied_navigation::live_frontend::LiveSurfaceFrame *live_frame_ = nullptr;
     const embodied_navigation::unified_map::LidarDiagnosisResult *lidar_diag_ = nullptr;
+    const embodied_navigation::unified_map::StaticFeedback *static_feedback_ = nullptr;
+    size_t grouped_candidates_ = 0;
     std::vector<std::vector<V3D>> rays_with_sample_points;
 
     double compute_jacobian_time, update_ekf_time;

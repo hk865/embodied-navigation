@@ -940,7 +940,9 @@ void VIOManager::retrieveFromVisualSparseMap(
                                      static_cast<double>(img.at<uchar>(py - 1, px)));
             embodied_navigation::unified_map::VisualPatchCandidate c;
             c.patch_id = k;
-            c.surface_id = static_cast<uint64_t>(k);
+            c.surface_id = static_feedback_ && vp->is_normal_initialized_
+                ? static_feedback_->visual_group(vp->pos_, vp->normal_, k) : k;
+            grouped_candidates_ += c.surface_id != k;
             c.point_world = vp->pos_;
             c.pixel_uv = pc_v;
             c.image_grad = Eigen::Vector2d(gx, gy);

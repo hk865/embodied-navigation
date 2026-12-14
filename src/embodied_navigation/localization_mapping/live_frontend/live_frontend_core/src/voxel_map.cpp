@@ -473,12 +473,12 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
     const bool apply_gate = apply_unified_gate_this_iter_ && effct_feat_num_ >= 24;
     const Eigen::Matrix<double, 6, 6> P_pose = state_.cov.block<6, 6>(0, 0);
     const double chi2_gate = unified_selection_cfg_.chi2_gate;
-    size_t gated_out_count = 0;
+    size_t gated_out_count = 0, feedback_rows = 0;
 // State/map/ptpl inputs are fixed for this iteration. Each i owns its
 // Hsub row, Hsub_T_R_inv column and scalar/diagnostic slots. The implicit
 // barrier precedes the unchanged original Eigen products and update.
 #ifdef MP_EN
-#pragma omp parallel for schedule(static) reduction(+ : gated_out_count)                           \
+#pragma omp parallel for schedule(static) reduction(+ : gated_out_count, feedback_rows)            \
     num_threads(jacobian_threads) if (jacobian_threads > 1 &&                                      \
                                           effct_feat_num_ >= lio_jacobian_parallel_min_rows)
 #endif
@@ -547,6 +547,10 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
                 w_eff = 3.0 / std::sqrt(nis_i);
             }
         }
+        if (apply_gate && w_eff > 0. && ptpl.feedback_weight_ < 1.) {
+            w_eff *= ptpl.feedback_weight_;
+            ++feedback_rows;
+        }
         const double r_inv_eff = R_inv(i) * w_eff;
         Hsub_T_R_inv.col(i) << A[0] * r_inv_eff, A[1] * r_inv_eff, A[2] * r_inv_eff,
             ptpl_list_[i].normal_[0] * r_inv_eff, ptpl_list_[i].normal_[1] * r_inv_eff,
@@ -560,6 +564,7 @@ void VoxelMapManager::BuildJacobianRows(StatesGroup &state_propagat, MatrixXd &H
         }
         last_gated_in_count_ = static_cast<size_t>(effct_feat_num_);
     } else {
+        feedback_rows_ += feedback_rows;
         last_gated_in_count_ = static_cast<size_t>(effct_feat_num_) - gated_out_count;
     }
 }
@@ -1315,6 +1320,8 @@ void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
             }
             if (is_sucess) {
                 single_ptpl.diag_source_index_ = i;
+                if (unified_selection_enabled_)
+                    single_ptpl.feedback_weight_ = static_feedback_.lidar_weight(pv.point_w, single_ptpl.normal_);
                 useful_ptpl[i] = true;
                 all_ptpl_list[i] = single_ptpl;
             } else {

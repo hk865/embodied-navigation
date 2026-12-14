@@ -15,7 +15,7 @@ which is included as part of this source code package.
 
 #include "common_lib.h"
 #include "live_surface_frame.hpp"
-#include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
+#include "embodied_navigation/unified_map_core/static_feedback.hpp"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
 #include <Eigen/Dense>
 #include <fstream>
@@ -71,6 +71,7 @@ typedef struct PointToPlane {
     double eigen_value_;
     bool is_valid_;
     float dis_to_plane_;
+    double feedback_weight_ = 1.;
     // Read-only diagnostic sidecar, never used by association or estimation.
     size_t diag_source_index_ = 0;
     int diag_origin_ = 0, diag_plane_id_ = -1, diag_plane_points_ = 0;
@@ -225,6 +226,8 @@ class VoxelMapManager {
     bool unified_dynamic_split_enabled_ = true;
     embodied_navigation::unified_map::RealtimeDynamicFilter dynamic_filter_;
     embodied_navigation::unified_map::UnifiedReversibleMap unified_reversible_map_;
+    embodied_navigation::unified_map::StaticFeedback static_feedback_;
+    size_t feedback_rows_ = 0;
     std::vector<uint8_t> pv_nis_outlier_;
     std::vector<uint8_t> rejected_for_mapping_;
     std::vector<pointWithVar> static_pv_list_;
