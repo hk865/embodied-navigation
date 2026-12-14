@@ -603,6 +603,14 @@ void VIOManager::retrieveFromVisualSparseMap(
                                      static_cast<double>(img.at<uchar>(py - 1, px)));
             embodied_navigation::unified_map::VisualPatchCandidate c;
             c.patch_id = k;
+            // 持久 SurfaceId 回填：尚未绑定的点按当前世界坐标计算一次并写入全局索引，
+            // 后续帧沿用同一 SurfaceId，而不是候选序号，保证跨帧表面标识稳定。
+            if (vp->surface_id_ == 0) {
+                vp->surface_id_ = embodied_navigation::unified_map::encode_surface_id_from_point(vp->pos_, 0.5, 0);
+                surface_to_visual_points_[vp->surface_id_].insert(vp);
+            }
+            // 持久 SurfaceId 仅用于观测身份与 O(1) 退役索引；求解器配额分组键必须保持
+            // Stage 0 的候选序号 k，避免改变 max_per_surface = 4 的分组行为而影响定位数值。
             c.surface_id = static_cast<uint64_t>(k);
             c.point_world = vp->pos_;
             c.pixel_uv = pc_v;

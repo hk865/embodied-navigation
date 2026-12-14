@@ -27,6 +27,9 @@ VIOManager::VIOManager() : visual_submap(nullptr) {
 
 VIOManager::~VIOManager() {
     delete visual_submap;
+    // surface_to_visual_points_ 只保存非拥有裸指针；必须在删除 feat_map 桶
+    //（其析构会 delete 桶内 VisualPoint）之前清空，避免索引表残留悬垂指针。
+    surface_to_visual_points_.clear();
     for (auto &pair : warp_map)
         delete pair.second;
     warp_map.clear();
@@ -210,6 +213,107 @@ void VIOManager::retireVisualVoxelKeys(const std::vector<VOXEL_LOCATION> &keys) 
     }
 }
 
+size_t VIOManager::retireVisualPointsBySurfaceIds(const std::vector<uint64_t> &retired_ids) {
+    // 先收集全部唯一待退役指针与 id；SurfaceId 为 0 的点从未登记，直接跳过。
+    std::unordered_set<uint64_t> unique_ids;
+    std::unordered_set<VisualPoint *> retired_points;
+    for (uint64_t id : retired_ids) {
+        if (id == 0 || !unique_ids.insert(id).second) {
+            continue;
+        }
+        auto map_it = surface_to_visual_points_.find(id);
+        if (map_it == surface_to_visual_points_.end()) {
+            continue;
+        }
+        for (VisualPoint *vp : map_it->second) {
+            if (vp != nullptr) {
+                retired_points.insert(vp);
+            }
+        }
+    }
+    if (retired_points.empty()) {
+        for (uint64_t id : unique_ids) {
+            surface_to_visual_points_.erase(id);
+        }
+        return 0;
+    }
+
+    // 从指定体素桶中精确擦除 vp，返回实际擦除次数；桶清空时安全释放桶对象。
+    const auto erase_from_bucket =
+        [&](std::unordered_map<VOXEL_LOCATION, VOXEL_POINTS *>::iterator iter, VisualPoint *vp) {
+            std::vector<VisualPoint *> &points = iter->second->voxel_points;
+            size_t removed = 0;
+            for (auto it_pt = points.begin(); it_pt != points.end();) {
+                if (*it_pt == vp) {
+                    it_pt = points.erase(it_pt);
+                    ++removed;
+                } else {
+                    ++it_pt;
+                }
+            }
+            if (removed > 0 && iter->second->count > 0) {
+                const int next_count = iter->second->count - static_cast<int>(removed);
+                iter->second->count = next_count > 0 ? next_count : 0;
+            }
+            if (points.empty()) {
+                delete iter->second;
+                feat_map.erase(iter);
+            }
+            return removed;
+        };
+
+    // 先按插入时使用的 floor(pos/0.5) 定位体素桶；若桶未命中或其中没有该指针，
+    // 再遍历全部桶兜底。只有确实从 feat_map 摘除过至少一次的指针才允许 delete，
+    // 确保从未由 feat_map 拥有的指针不会被误释放，且图内绝不残留已释放裸指针。
+    size_t deleted_count = 0;
+    for (VisualPoint *vp : retired_points) {
+        float loc_xyz[3];
+        for (int j = 0; j < 3; j++) {
+            loc_xyz[j] = floor(vp->pos_[j] / 0.5);
+        }
+        const VOXEL_LOCATION position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1],
+                                      (int64_t)loc_xyz[2]);
+        size_t removed = 0;
+        auto iter = feat_map.find(position);
+        if (iter != feat_map.end()) {
+            removed = erase_from_bucket(iter, vp);
+        }
+        if (removed == 0) {
+            for (auto it_bucket = feat_map.begin(); it_bucket != feat_map.end();) {
+                // 先取后继再擦除，避免 erase 使当前迭代器失效。
+                auto current = it_bucket++;
+                removed += erase_from_bucket(current, vp);
+            }
+        }
+        if (removed == 0) {
+            continue;
+        }
+        // 删除前同步清理诊断点编号表，防止后续新点复用同一地址造成编号串号。
+        diagnostic_point_ids_.erase(vp);
+        delete vp;
+        ++retired_visual_points_total_;
+        ++deleted_count;
+    }
+
+    // 删点后子图、逐像素检索表与 sub_feat_map 都可能仍持有这些裸指针；
+    // 一律清空以杜绝悬垂引用，并按 retireVisualVoxelKeys 的做法保留按值保存的
+    // 平面中心，避免影响同帧后续新建视觉点的行为。
+    std::vector<pointWithVar> pending_plane_centers;
+    if (visual_submap != nullptr) {
+        pending_plane_centers.swap(visual_submap->add_from_voxel_map);
+    }
+    clearVisualSubmapCaches();
+    if (visual_submap != nullptr) {
+        visual_submap->add_from_voxel_map.swap(pending_plane_centers);
+    }
+    sub_feat_map.clear();
+
+    for (uint64_t id : unique_ids) {
+        surface_to_visual_points_.erase(id);
+    }
+    return deleted_count;
+}
+
 void VIOManager::resetGrid() {
     fill(grid_num.begin(), grid_num.end(), TYPE_UNKNOWN);
     fill(map_index.begin(), map_index.end(), 0);
@@ -256,6 +360,11 @@ void VIOManager::insertPointIntoVoxelMap(VisualPoint *pt_new) {
         VOXEL_POINTS *ot = new VOXEL_POINTS(0);
         ot->voxel_points.push_back(pt_new);
         feat_map[position] = ot;
+    }
+    // 在函数末尾统一登记索引，覆盖已有桶与新建桶两条分支；每个插入点只登记一次，
+    // 集合本身对同一指针天然去重。
+    if (pt_new != nullptr && pt_new->surface_id_ != 0) {
+        surface_to_visual_points_[pt_new->surface_id_].insert(pt_new);
     }
 }
 
@@ -359,6 +468,11 @@ void VIOManager::generateVisualMapPoints(cv::Mat img, vector<pointWithVar> &pg) 
             }
 
             pt_new->previous_normal_ = pt_new->normal_;
+
+            // 写入体素图前先绑定持久的 SurfaceId 并累计绑定计数。
+            pt_new->surface_id_ = embodied_navigation::unified_map::encode_surface_id_from_point(
+                pt_new->pos_, 0.5, 0);
+            ++bound_visual_points_total_;
 
             insertPointIntoVoxelMap(pt_new);
             add += 1;

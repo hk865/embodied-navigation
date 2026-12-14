@@ -11,6 +11,8 @@ which is included as part of this source code package.
 */
 
 #include "liv_mapper_internal.hpp"
+// 统一自由射线几何预检：与 unified_map_core 共用有限体素精确平面求交判据。
+#include "unified_free_ray_validation.hpp"
 
 void LIVMapper::handleFirstFrame() {
     if (!is_first_frame) {
@@ -478,6 +480,9 @@ void LIVMapper::handleLIO() {
     const double kf_rot_rad = std::acos(rot_trace);
     const bool need_rev_kf = !has_last_rev_kf_ || kf_trans_m >= 0.5 || kf_rot_rad >= 0.2;
     uint64_t rev_kf_id_for_scan = 0;
+    // 每扫描先失效上一扫描的射线副本；只有本扫描真正写入可逆关键帧时才重新填充。
+    voxelmap_manager->last_rev_kf_rays_.clear();
+    voxelmap_manager->last_rev_kf_lidar_admitted_ = false;
     if (rev_pose_valid && (need_rev_kf || !voxelmap_manager->pending_cleared_rays_.empty())) {
         embodied_navigation::unified_map::KeyframeObservationBatch rev_batch;
         rev_batch.keyframe_id = next_rev_kf_id_++;
@@ -493,6 +498,8 @@ void LIVMapper::handleLIO() {
         const Eigen::Isometry3d T_I_W = rev_batch.T_W_I.inverse();
         std::unordered_map<uint64_t, std::vector<Eigen::Vector3d>> grouped_pts_I;
         if (need_rev_kf && voxelmap_manager->static_pv_list_.size() >= 20) {
+            // 进入正几何点簇入图分支才标记本关键帧允许正几何准入。
+            voxelmap_manager->last_rev_kf_lidar_admitted_ = true;
             grouped_pts_I.reserve(voxelmap_manager->static_pv_list_.size() / 4 + 16);
             for (const auto &pv : voxelmap_manager->static_pv_list_) {
                 const uint64_t sid =
@@ -531,10 +538,18 @@ void LIVMapper::handleLIO() {
             }
         }
         // 将 10 Hz 射线穿空产出的真实负观测射线（is_hit=false，保留原始采集时刻与校验标志）补入统一可逆地图。
+        // 入账前先做世界系自由射线几何预检：丢弃错格/未命中/无效表面的负射线，避免污染主图状态与录制流；
+        // 预检与 UMC apply_ray_pass_locked 共享同一套有限体素精确平面求交判据（DDA + test_ray_voxel_surface_clearance）。
+        const embodied_navigation::unified_map::UnifiedMapConfig free_ray_config{};
         for (const auto &cr : voxelmap_manager->pending_cleared_rays_) {
             const uint64_t sid =
                 embodied_navigation::unified_map::UnifiedReversibleMap::pack_grid_surface_id(
-                    cr.voxel_center_W, 0.5);
+                    cr.voxel_center_W, free_ray_config.voxel_size_m);
+            if (!embodied_navigation::live_frontend::validate_online_free_ray(
+                    sid, cr.origin_W, cr.ray_hit_W,
+                    voxelmap_manager->unified_reversible_map_, free_ray_config)) {
+                continue;
+            }
             embodied_navigation::unified_map::RawRayEvidence free_ray;
             free_ray.keyframe_id = rev_batch.keyframe_id;
             free_ray.surface_id = sid;
@@ -548,9 +563,18 @@ void LIVMapper::handleLIO() {
             free_ray.calibration_revision = cr.calibration_revision;
             rev_batch.rays.push_back(free_ray);
         }
+        // 在清空待提交负射线之前整体留一份副本，供 on_post_lio_surfaces 写入统一观测流。
+        voxelmap_manager->last_rev_kf_rays_ = rev_batch.rays;
         voxelmap_manager->pending_cleared_rays_.clear();
-        voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
-        if (need_rev_kf) {
+        const bool rev_admitted =
+            voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
+        if (!rev_admitted) {
+            // 底层拒收该关键帧时，撤销本扫描的全部准入标记与射线副本，避免下游误用。
+            voxelmap_manager->last_rev_kf_rays_.clear();
+            voxelmap_manager->last_rev_kf_lidar_admitted_ = false;
+        }
+        // 只有真正被采纳的关键帧才推进上一次关键帧位姿，否则下一扫描仍会重试建帧。
+        if (rev_admitted && need_rev_kf) {
             last_rev_kf_pos_ = _state.pos_end;
             last_rev_kf_rot_ = _state.rot_end;
             has_last_rev_kf_ = true;
@@ -757,6 +781,15 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node) {
     pending_pair.retire(PendingLivoPair::Aborted);
     fastlivo_sync::flush(*this);
     savePCD();
+    // 正常退出路径显式收尾统一表面观测流（幂等）：校验观测流尾收据/刷新/关闭与最终摘要原子发布。
+    // 位于主循环 try/catch 之外，失败抛异常经 run_mapping 传到 live_frontend_ros main 返回码 2；
+    // 未挂载挂钩时 acquireSurfacePipelineHook() 为空，零钩子路径行为不变。
+    if (auto surface_hook = acquireSurfacePipelineHook()) {
+        std::string finalize_err;
+        if (!surface_hook->finalize(&finalize_err)) {
+            throw std::runtime_error("统一表面观测流收尾失败: " + finalize_err);
+        }
+    }
 }
 
 void LIVMapper::prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr,

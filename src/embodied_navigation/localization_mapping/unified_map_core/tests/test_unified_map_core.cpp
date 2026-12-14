@@ -3,7 +3,6 @@
 #include "embodied_navigation/unified_map_core/retractable_lag.hpp"
 #include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
 #include "embodied_navigation/unified_map_core/temporal_visibility.hpp"
-
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
@@ -18,9 +17,7 @@
 #include <vector>
 
 using namespace embodied_navigation::unified_map;
-
 namespace {
-
 using Vec = Eigen::Vector3d;
 
 void require(bool passed, const std::string &message) {
@@ -149,16 +146,16 @@ void check_lifecycle_and_atomic_rejection() {
     UnifiedReversibleMap map;
     const uint64_t surface_id = UnifiedReversibleMap::pack_grid_surface_id(Vec(0.1, 0.1, 0.0));
     auto first = make_batch(1, 0);
-    map.ingest_keyframe(first);
+    require(map.ingest_keyframe(first), "首个关键帧未被底图采纳");
     require(map.get_surface(surface_id)->state == LifecycleState::Candidate, "首帧未保持 Candidate");
     require(map.lifecycle_summary().candidate == 1, "Candidate 生命周期统计错误");
 
     auto second = make_batch(2, 100'000'000);
-    map.ingest_keyframe(second);
+    require(map.ingest_keyframe(second), "第二个关键帧未被底图采纳");
     require(map.get_surface(surface_id)->state == LifecycleState::Active, "第二帧未晋升 Active");
 
     auto third = make_batch(3, 1'000'000'000);
-    map.ingest_keyframe(third);
+    require(map.ingest_keyframe(third), "第三个关键帧未被底图采纳");
     require(map.get_surface(surface_id)->state == LifecycleState::Verified, "满足跨度后未晋升 Verified");
     const auto surfaces = map.query_tracking_surfaces(map.current_metadata());
     require(surfaces.size() == 1 && surfaces.front().tracking_variance_scale == 1.0,
@@ -169,12 +166,12 @@ void check_lifecycle_and_atomic_rejection() {
     stale.rays.push_back(make_clear_ray(4, surface_id, stale.stamp_ns));
     // 穿空批次不再携带命中点，避免入库先重置穿空计数。
     stale.lidar_clusters.clear();
-    map.ingest_keyframe(stale);
+    require(map.ingest_keyframe(stale), "首次穿空批次未被底图采纳");
     require(map.get_surface(surface_id)->state == LifecycleState::Disputed, "单次穿空未进入 Disputed");
     auto cleared = make_batch(5, 1'200'000'000);
     cleared.rays.push_back(make_clear_ray(5, surface_id, cleared.stamp_ns));
     cleared.lidar_clusters.clear();
-    map.ingest_keyframe(cleared);
+    require(map.ingest_keyframe(cleared), "第二次穿空批次未被底图采纳");
     require(map.get_surface(surface_id)->state == LifecycleState::Archived, "第二次穿空未进入 Archived");
     require(map.query_tracking_surfaces(map.current_metadata()).empty(), "Archived 面仍参与跟踪");
     const auto episodes = map.get_presence_episodes(surface_id);

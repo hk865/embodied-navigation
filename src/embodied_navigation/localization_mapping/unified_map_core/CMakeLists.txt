@@ -20,6 +20,8 @@ add_library(unified_map_core STATIC
     src/adaptive_surface.cpp
     src/inertial_interval.cpp
     src/retractable_lag.cpp
+    src/surface_observation.cpp
+    src/prediction_evaluator.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -33,9 +35,24 @@ target_include_directories(unified_map_core
 target_link_libraries(unified_map_core PUBLIC Eigen3::Eigen)
 set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# 离线因果预测误差评测命令行入口。
+add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
+target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
     target_link_libraries(test_unified_map_core PRIVATE unified_map_core)
     add_test(NAME unified_map_core_operators COMMAND test_unified_map_core)
+
+    add_executable(test_unified_surface_observation
+        tests/test_unified_surface_observation.cpp
+        tests/test_unified_surface_observation_extra.cpp
+        tests/test_unified_surface_observation_core.cpp
+        tests/test_unified_surface_observation_ledger.cpp
+        tests/test_unified_surface_observation_eval.cpp
+        tests/test_unified_surface_observation_guards.cpp
+    )
+    target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
+    add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
 endif()

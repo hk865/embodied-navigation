@@ -382,6 +382,9 @@ class LIVMapper {
     double unified_chi2_gate_ = 16.0;
     // 是否启用前端 10 Hz 动静点分流（默认开启）。
     bool unified_dynamic_split_enabled_ = true;
+    // 统一表面观测管线开关与二进制观测流输出路径（默认关闭，关闭时不挂载挂钩、不改变既有行为）。
+    bool unified_surface_observation_enabled_ = false;
+    std::string unified_observation_stream_path_;
     V3D last_rev_kf_pos_ = V3D::Zero();
     Eigen::Matrix3d last_rev_kf_rot_ = Eigen::Matrix3d::Identity();
     bool has_last_rev_kf_ = false;

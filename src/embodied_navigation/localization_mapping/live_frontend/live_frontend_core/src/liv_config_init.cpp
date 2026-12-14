@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "liv_mapper_internal.hpp"
+#include "unified_observation_hook.hpp"
 
 LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     : node(node ? node : std::make_shared<rclcpp::Node>(node_name)), extT(0, 0, 0),
@@ -84,6 +85,13 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     root_dir = ROOT_DIR;
     initializeFiles();
     initializeComponents(this->node); // initialize components errors
+    // 显式启用后才挂载观测导出与主动撤点逻辑。持久编号绑定和主图射线校验始终执行。
+    if (unified_surface_observation_enabled_) {
+        auto hook = std::make_shared<embodied_navigation::live_frontend::UnifiedObservationPipelineHook>(
+            unified_observation_stream_path_,
+            voxelmap_manager->unified_reversible_map_.current_metadata().calibration_revision);
+        setSurfacePipelineHook(std::move(hook));
+    }
     initializeBackendSnapshots();
     path.header.stamp = this->node->now();
     path.header.frame_id = odom_frame;
@@ -239,6 +247,8 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
     this->node->declare_parameter<bool>("unified_map.zupt_enabled", false);
     this->node->declare_parameter<bool>("unified_map.dynamic_split_enabled", true);
+    this->node->declare_parameter<bool>("unified_map.surface_observation_enabled", false);
+    this->node->declare_parameter<std::string>("unified_map.observation_stream_path", "");
 
     // get parameter
     this->node->get_parameter("common.lid_topic", lid_topic);
@@ -329,6 +339,10 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->get_parameter("unified_map.chi2_gate", unified_chi2);
     this->node->get_parameter("unified_map.zupt_enabled", unified_zupt_enabled_);
     this->node->get_parameter("unified_map.dynamic_split_enabled", unified_dynamic_split_enabled_);
+    this->node->get_parameter("unified_map.surface_observation_enabled",
+                              unified_surface_observation_enabled_);
+    this->node->get_parameter("unified_map.observation_stream_path",
+                              unified_observation_stream_path_);
     unified_selection_enabled_ = unified_sel_en;
     unified_max_selected_ = static_cast<size_t>(std::max(32, unified_max_sel));
     unified_chi2_gate_ = std::max(4.0, unified_chi2);

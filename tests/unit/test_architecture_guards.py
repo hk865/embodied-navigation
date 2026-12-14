@@ -50,7 +50,7 @@ class ArchitectureGuards(unittest.TestCase):
     def test_machine_paths(self):
         violations = []
         for path in self.files:
-            if path.parts[0] not in {"src", "scripts", "configs", "docs"}:
+            if path.parts[0] not in {"src", "scripts", "configs", "docs", ".agents", "experiments", "README.md"}:
                 continue
             content = (ROOT / path).read_bytes()
             if b"\0" not in content and (match := LOCAL_PATH.search(content)):
@@ -75,12 +75,16 @@ class ArchitectureGuards(unittest.TestCase):
         # 模块化拆分件的明确范围：unified_map_core 的全部头文件与实现，
         # 加 live_frontend_core 由原巨型文件拆出的 LIVMapper / vio / voxel / lio 翻译单元，
         # 连同这些模块对外暴露的头文件（LIVMapper.h / vio.h / voxel_map.h）与
-        # 只声明契约的 surface_pipeline_hook.hpp、plane_retirement.hpp。
+        # 只声明契约的 surface_pipeline_hook.hpp、plane_retirement.hpp，
+        # 以及统一表面观测挂钩与持久可视化点文件。
         core_root = "src/embodied_navigation/localization_mapping/live_frontend/live_frontend_core/"
         split_unit_pattern = re.compile(
             r"^(?:LIVMapper\.(?:h|cpp)|vio\.h|voxel_map\.h|"
             r"(?:liv|vio|voxel)_.*\.(?:h|hpp|cpp)|"
-            r"lio_iekf\.cpp|surface_pipeline_hook\.hpp|plane_retirement\.hpp)$"
+            r"lio_iekf\.cpp|surface_pipeline_hook\.hpp|plane_retirement\.hpp|"
+            r"unified_free_ray_validation\.hpp|unified_observation_hook_finalize\.cpp|"
+            r"test_unified_observation_hook(?:_support)?\.(?:hpp|cpp)|"
+            r"unified_observation_hook\.(?:h|hpp|cpp)|visual_point\.(?:h|cpp))$"
         )
         global_oversize, split_oversize, split_unit_oversize = [], [], []
         for path in self.files:

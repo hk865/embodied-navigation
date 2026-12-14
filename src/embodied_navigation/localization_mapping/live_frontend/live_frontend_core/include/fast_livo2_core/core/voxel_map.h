@@ -231,6 +231,11 @@ class VoxelMapManager {
     std::vector<pointWithVar> static_pv_list_;
     std::vector<Eigen::Vector3d> dynamic_points_world_;
     std::vector<embodied_navigation::unified_map::ClearedRayEvidence> pending_cleared_rays_;
+    // 本扫描实际写入 UnifiedReversibleMap 的命中/穿空射线副本，供表面观测挂钩在
+    // on_post_lio_surfaces 中读取；仅在挂钩启用时才有下游消费者，默认路径只做轻量拷贝。
+    std::vector<embodied_navigation::unified_map::RawRayEvidence> last_rev_kf_rays_;
+    // 本扫描是否真正把静态正几何点簇写入可逆地图（纯穿空关键帧或位姿非法时为 false）。
+    bool last_rev_kf_lidar_admitted_ = false;
     size_t pre_dyn_box_pts_ = 0;
     size_t dyn_box_pts_ = 0;
     size_t dyn_ray_pts_ = 0;

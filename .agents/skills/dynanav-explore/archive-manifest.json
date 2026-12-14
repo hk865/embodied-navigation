@@ -1,6 +1,6 @@
 {
   "archived_on": "2026-11-11",
-  "source": "/home/hyh001/.codex/skills/dynanav-explore",
+  "source": "${HOME}/.codex/skills/dynanav-explore",
   "purpose": "Project-local reusable snapshot. Runtime outputs remain on PROJECT_DATA_ROOT. Installed personal skill was not changed.",
   "files": {
     "SKILL.md": "1da86369d17413861eff5cfe83568739b50dda49457b93967c30de73779e5ff6",

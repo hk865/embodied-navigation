@@ -38,10 +38,11 @@ FAST-LIVO2的滤波和局部建图库。默认构造链使用 Generic LiDAR+IMU+
 | | `src/voxel_map_viz.cpp` | `pubVoxelMap`/`pubSinglePlane` 与法向、jet 配色等 marker 输出 |
 | | `src/voxel_map_internal.hpp` | 各体素翻译单元共享的诊断通道声明，符号只在 `src/voxel_octree.cpp` 定义一次 |
 
-Stage 0 另新增两个只声明契约的头文件，默认都没有挂载具体实现，运行路径仍与 `5e841c5` 等价：
+Stage 0 预留了两个头文件。Stage 1 在 `LIVMapper` 构造时读取 `unified_map.surface_observation_enabled`（默认 `false`），启用时还须指定 `unified_map.observation_stream_path`。
 
-- `include/fast_livo2_core/core/surface_pipeline_hook.hpp`：`embodied_navigation::live_frontend::SurfacePipelineHook`，规定 `on_post_lio_surfaces(scan_seq, rev_kf_id, ...)` 之后必须恰好收到一次 `on_keyframe_committed` 或 `on_keyframe_aborted`（三者 `scan_seq` 相同），并提供 `on_pre_vio_retrieve` 观测点；钩子只观察，不参与估计。实现只能经 `LIVMapper::setSurfacePipelineHook` 在 `run()` 之前注入，**默认 `surface_hook_` 为空**：此时 `acquireSurfacePipelineHook()` 取到空指针，两处调用点与扫描序号推进整体跳过，零钩子路径只多一次空判断。
-- `include/fast_livo2_core/core/plane_retirement.hpp`：`embodied_navigation::live_frontend::plane_retirement`，用“先被可信射线穿空、随后再次被观测确认”的双时刻证据交叉校验后退役叶节点平面；当前 `src/` 下没有任何翻译单元 include 它，属 Stage 1 才启用的 opt-in 备用件。
+- `include/fast_livo2_core/core/surface_pipeline_hook.hpp` 约定每次 `on_post_lio_surfaces` 后恰好有一次同扫描的 `on_keyframe_committed` 或 `on_keyframe_aborted`。挂载的 `UnifiedObservationPipelineHook` 在 `on_pre_vio_retrieve` 主动撤除在线主图中处于 `Disputed` 或 `Archived` 状态的表面所绑定的视觉点。关闭挂钩时仍会绑定持久编号、校验主图自由射线。后台统计不参与退役裁定。
+- 退出前 `LIVMapper::run` 调用幂等的 `finalize()`。流关闭或最终摘要发布失败时，ROS 入口以退出码 `2` 报错。正式评分须同时校验完成摘要、观测流尾收据和同跑清单。
+- `include/fast_livo2_core/core/plane_retirement.hpp` 保留独立的双时刻平面退役判据。当前挂钩采用在线可逆地图的生命周期，默认一次有效穿空可使 `Verified` 进入 `Disputed`。
 
 ## 安装边界（2026-12-14）
 

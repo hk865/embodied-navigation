@@ -144,27 +144,36 @@ PoseGram eliminate_exposure(const PatchGram &A) {
         output_eigen.eigenvalues().minCoeff() < -kPatchPsdTolerance * input_scale) {
         throw std::runtime_error("non-positive semi-definite exposure elimination result");
     }
-    constexpr double kSchurNoiseEigenFloor = 1e-13;
-    const double rounding_floor = kSchurNoiseEigenFloor * input_scale;
-    const auto &evals = output_eigen.eigenvalues();
-    if (evals.minCoeff() < rounding_floor) {
-        // 清理消元相减在输入尺度容差内产生的微小正负舍入特征值，防止伪信息污染后续滑窗求解。
-        Eigen::Matrix<double, 7, 1> cleaned = evals;
-        bool all_zero = true;
-        for (int k = 0; k < 7; ++k) {
-            if (cleaned(k) <= rounding_floor) {
-                cleaned(k) = 0.0;
+    if (!empty_exposure) {
+        // 仅在实际执行曝光舒尔补时清理相减舍入噪声；零曝光直通必须保留先验中的极小正特征值。
+        constexpr double kSchurNoiseEigenFloor = 1e-13;
+        const double rounding_floor = kSchurNoiseEigenFloor * input_scale;
+        const auto &evals = output_eigen.eigenvalues();
+        if (evals.minCoeff() < rounding_floor) {
+            // 清理消元相减在输入尺度容差内产生的微小正负舍入特征值，防止伪信息污染后续滑窗求解。
+            Eigen::Matrix<double, 7, 1> cleaned = evals;
+            bool all_zero = true;
+            for (int k = 0; k < 7; ++k) {
+                if (cleaned(k) <= rounding_floor) {
+                    cleaned(k) = 0.0;
+                } else {
+                    all_zero = false;
+                }
+            }
+            if (all_zero) {
+                out.setZero();
             } else {
-                all_zero = false;
+                out = output_eigen.eigenvectors() * cleaned.asDiagonal() *
+                    output_eigen.eigenvectors().transpose();
+                out = (0.5 * (out + out.transpose())).eval();
             }
         }
-        if (all_zero) {
-            out.setZero();
-        } else {
-            out = output_eigen.eigenvectors() * cleaned.asDiagonal() *
-                output_eigen.eigenvectors().transpose();
-            out = (0.5 * (out + out.transpose())).eval();
-        }
+    } else if (output_eigen.eigenvalues().minCoeff() < 0.0) {
+        // 零曝光直通只夹除容差内负特征值并原样保留极小正特征值，防止负分量穿过半正定检查。
+        const Eigen::Matrix<double, 7, 1> clamped = output_eigen.eigenvalues().cwiseMax(0.0);
+        out = output_eigen.eigenvectors() * clamped.asDiagonal() *
+              output_eigen.eigenvectors().transpose();
+        out = (0.5 * (out + out.transpose())).eval();
     }
     return out;
 }

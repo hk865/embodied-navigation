@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当前实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)
+> 2026-12-14 本地盘点。固定集成基线为 `main @ 20019d7`。`exp/unified-surface-observation` 基于 `refactor/slam-frontend-and-surface-core @ 3f4555a`，Stage 1 仍为未提交的工作树改动。[第 4 轮审查报告](experiments/unified-surface-observation/REPORT.md)记录了 `M3DGR_Dynamic01` 两组轨迹、3,062 条自由射线与四臂留出评分的复核结果。本轮工作树签认 `APPROVE`，P0、P1 均为 0。用[离线评测入口](scripts/eval_unified_surface_observations.py)复算时，正式评分默认要求同一次运行的清单。历史实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文历史状态按各节日期保留。[中文简版入口](README_zh.md)
 
 使用 `scripts/run_dynanav_native_exploration.sh --frontend live_frontend --frontend-prefix <安装目录> --verified-map-bridge` 选择实验前端和地图桥。相对安装路径从调用目录解析。启动器按运行隔离 LVFT，采集端以传感器时钟发送带时间戳的实际控制向量，控制前匹配同戳定位健康回执。默认前端仍为 `fast_livo2`。当前证据限于单测、离线回放和真实 LIO 录包片段。
 
@@ -209,15 +209,16 @@ python3 docker/build_native.py --execute
 | [AGENTS.md](AGENTS.md) | 硬规则、SHA 绑定测试基线、分支命名与生命周期、数据卷规则、README 维护要求 |
 | [docs/README.md](docs/README.md) | 文档分类索引（权威说明 / 计划 / 教程 / 架构图谱 / 实验历史 / 审查 / 验证 / 依赖） |
 
-### 5.2 分支管理（2026-12-11）
+### 5.2 分支管理（2026-12-11；2026-12-14 补记当前分支）
 
 | 分支 | 状态 / 用途 |
 | --- | --- |
-| 本地 `main` / `origin/main` | 本地 `main @ 03189e4`（已合入原 `feat/unified-main-base` 全栈底座）；本地远端跟踪引用 `origin/main` 为 `16864a6` |
-| `feat/soft-confirmation-stop-gate @ 774eb76` | 历史软门分支，`8310573` 的审查结论为 `BLOCK` |
-| `refactor/orthogonal-core-and-perf @ 2e44f0b` | 用户待审的快进候选，结束钩子已改用纯提醒 |
+| `exp/unified-surface-observation`（基于 `3f4555a` 已通过终审并提交） | 当前推进分支：基于 `refactor/slam-frontend-and-surface-core @ 3f4555a` 的统一表面观测 Stage 1，已通过 `gpt-6.3-astra` 第 4 轮签认 `APPROVE`（`P0=0, P1=0`）与 `deepseek-flash` 注释/防臃肿巡检（`PATROL_VERDICT: PASS`），报告见 [REPORT.md](experiments/unified-surface-observation/REPORT.md)，离线评测入口 [eval_unified_surface_observations.py](scripts/eval_unified_surface_observations.py)。Wave 3 归档与第 4 轮复算的四臂指标一致，可直接从本分支分叉第二阶段并行分支 |
+| `main`（`2026-12-11` 快照；已由 `20019d7` 接续，现况见 `TASKS.md`） | 该日 `main @ 03189e4`、`origin/main @ 16864a6`；现工作树共同祖先为本地 `main @ 20019d7` |
+| `feat/soft-confirmation-stop-gate @ 774eb76`（`2026-12-11` 历史快照） | 历史软门分支，`8310573` 审查 `BLOCK`（停前门禁已随 `2e44f0b` 退役移除） |
+| `refactor/orthogonal-core-and-perf @ 2e44f0b`（`2026-12-11` 历史快照） | 原快进候选（结束钩子改纯提醒），后已并入本地 `main @ 20019d7` |
 | `feat/shared-scene-high-concurrency @ 43c5b01` · `feat/agent-tool-contracts-and-stop-gate @ 8d76fab` · `exp/validate-tool-contracts-32way @ dcbb2c6` | 上述演进链的中间里程碑分支，现已完整收拢为 `feat/soft-confirmation-stop-gate` 的历史祖先 |
-| `git branch --merged main`（排除 `main`）共 25 条本地指针 | `ahead_of_main=0`：含 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring @ 46b52a9`、`exp/slam-baselines-benchmark @ 2b3718f`、`exp/slam-dynamic-and-generalize @ 5555d55`、`exp/proprio-joint-ekf-tight-coupling @ b494469`、`fix/memory-retrieval-and-stop-gate @ 3a14185`、`exp/step5-habitat-nav @ ed5196c`、`exp/recon-3d-mesh-assets @ 4febc3d`、`feat/4d-memory-and-embodied-loop @ d334324` 与 `docs/sync-20261207-status-and-baselines @ d9e1e64` 等（待用户集中退役） |
+| `git branch --merged main`（排除 `main`）在 2026-12-11 有 25 条本地指针，2026-12-14 有 30 条 | `ahead_of_main=0`：含 `feat/unified-main-base`、`feat/v4-planar-ba-launcher-wiring @ 46b52a9`、`exp/slam-baselines-benchmark @ 2b3718f`、`exp/slam-dynamic-and-generalize @ 5555d55`、`exp/proprio-joint-ekf-tight-coupling @ b494469`、`fix/memory-retrieval-and-stop-gate @ 3a14185`、`exp/step5-habitat-nav @ ed5196c`、`exp/recon-3d-mesh-assets @ 4febc3d`、`feat/4d-memory-and-embodied-loop @ d334324` 与 `docs/sync-20261207-status-and-baselines @ d9e1e64` 等（待用户集中退役） |
 | `backup/b1-b3-b4-overaudited-20261205 @ 36b83ef` | 未决 WIP 本地备份，7 天 TTL 至 `2026-12-12`，禁止直接合并或清理 |
 | 外部 Arena 待摘取候选 | `arena/memory-retrieval-openvocab @ eb46c0e`、`arena/mesh-anchor-reprojection @ e9617ac`、`arena/slam-dynamic-reactivation @ 4759890`、`arena/agent-reachability-feedback @ 830aac1`、`arena/tool-result-budget @ 6bd2dc7`、`arena/dynamic-history-consistency @ 4ca4aae`（均待 Astra P1 审查/手术后按需摘取） |
 

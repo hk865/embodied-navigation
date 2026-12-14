@@ -63,7 +63,13 @@ Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) cons
     if (solver.info() != Eigen::Success) {
         return out;
     }
-    Eigen::Vector3d evals = solver.eigenvalues().cwiseMax(0.0);
+    // 退化拒绝必须读取原始特征值：第二特征值过小说明点簇重合或严格共线，无法确定唯一平面法向。
+    const Eigen::Vector3d raw_evals = solver.eigenvalues();
+    if (!(raw_evals(1) > 1e-6)) {
+        return out;
+    }
+    // 通过非退化门控后再将数值负特征值夹零，填充质心、法向、升序谱与谱间隙。
+    const Eigen::Vector3d evals = raw_evals.cwiseMax(0.0);
     out.valid = true;
     out.centroid = mu;
     out.normal = solver.eigenvectors().col(0).normalized();

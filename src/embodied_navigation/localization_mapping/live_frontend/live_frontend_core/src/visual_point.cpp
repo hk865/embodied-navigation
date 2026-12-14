@@ -15,9 +15,12 @@ which is included as part of this source code package.
 #include <stdexcept>
 #include <vikit/math_utils.h>
 
+// 持久表面编号 SurfaceId：默认 0 表示尚未绑定，由 VIO 在首次写入体素图或
+// 参与检索时按世界坐标编码后回填，此后跨帧复用同一个标识。
 VisualPoint::VisualPoint(const Vector3d &pos)
     : pos_(pos), previous_normal_(Vector3d::Zero()), normal_(Vector3d::Zero()),
-      is_converged_(false), is_normal_initialized_(false), has_ref_patch_(false) {}
+      is_converged_(false), is_normal_initialized_(false), has_ref_patch_(false),
+      surface_id_(0) {}
 
 VisualPoint::~VisualPoint() {
     for (auto it = obs_.begin(), ite = obs_.end(); it != ite; ++it) {

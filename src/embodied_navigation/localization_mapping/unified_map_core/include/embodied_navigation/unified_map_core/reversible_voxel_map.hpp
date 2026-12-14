@@ -2,6 +2,8 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -42,6 +44,16 @@ struct VoxelKeyHash {
         return static_cast<size_t>(h);
     }
 };
+
+// 槽位 0 表面编号的共享位布局常量：bit63 置位，三轴各占 21 bit，坐标偏置 2^20。
+inline constexpr int64_t kSlot0Bias = (1LL << 20);
+inline constexpr uint64_t kSlot0Mask = (1ULL << 21) - 1ULL;
+
+// 槽位 0 表面编号的唯一位打包核心：bit63 + (ux << 42 | uy << 21 | uz)；入参为已加偏置的网格坐标。
+[[nodiscard]] inline uint64_t pack_slot0_bits(uint64_t ux, uint64_t uy, uint64_t uz) noexcept {
+    return (1ULL << 63) | ((ux & kSlot0Mask) << 42) | ((uy & kSlot0Mask) << 21) |
+           (uz & kSlot0Mask);
+}
 
 // 十标量齐次二阶充分统计点簇，支持 O(1) 加点、合并与 SE(3) 共轭重算。
 struct Cluster10d {
@@ -116,9 +128,11 @@ struct FusedSurfaceEstimate {
     Eigen::Matrix3d cov_3x3 = Eigen::Matrix3d::Identity() * 0.01;
     uint64_t version = 1;
     bool needs_split = false;
+    bool plane_valid = false; // 仅有足够非退化 LiDAR 点云支撑的平面几何才可用于预测与评测
     LifecycleState state = LifecycleState::Candidate;
     double static_prior = 0.5;
     double occupancy_log_odds = 0.0;
+    uint32_t unoccluded_free_passes = 0; // 底层已实际采纳的未遮挡穿空次数，供台账核对负证据是否真正入账
     double tracking_variance_scale = 1.0;
 };
 
@@ -155,6 +169,15 @@ struct SnapshotMetadata {
     uint64_t geometry_dependencies_hash = 0;
     uint64_t correction_reference_keyframe_id = 0;
     uint64_t calibration_revision = 1;
+
+    // 观测整帧与原始射线须共用同一份有效标定，重关联后未命中的射线也不能例外。
+    [[nodiscard]] bool matches_calibration(uint64_t revision,
+                                           const std::vector<RawRayEvidence> &rays) const noexcept {
+        return revision != 0 && revision == calibration_revision &&
+               std::all_of(rays.begin(), rays.end(), [revision](const RawRayEvidence &ray) {
+                   return ray.calibration_revision == revision;
+               });
+    }
 };
 
 // 只读地图快照：前端单帧求解与规划器消费同一不可变视图。
@@ -226,6 +249,7 @@ struct UnifiedMapConfig {
     size_t max_surfaces = 0;
     double retain_radius_m = 0.0;
     bool store_raw_points = true;
+    size_t max_visual_patches_per_surface = 32;
 };
 
 // 统一可逆四态体素-纹素地图核心（同一枢纽服务前端实时查询、多视角精化与后端重投影）。
@@ -243,19 +267,17 @@ class UnifiedReversibleMap {
     [[nodiscard]] static uint64_t pack_grid_surface_id(const Eigen::Vector3d &p_W,
                                                          double voxel_size_m = 0.5) noexcept {
         const double inv_vs = 1.0 / std::max(1e-3, voxel_size_m);
-        constexpr int64_t bias = (1LL << 20);
-        constexpr int64_t mask = (1LL << 21) - 1LL;
-        const int64_t vx = static_cast<int64_t>(std::floor(p_W.x() * inv_vs)) + bias;
-        const int64_t vy = static_cast<int64_t>(std::floor(p_W.y() * inv_vs)) + bias;
-        const int64_t vz = static_cast<int64_t>(std::floor(p_W.z() * inv_vs)) + bias;
-        return (1ULL << 63) |
-               (static_cast<uint64_t>(vx & mask) << 42) |
-               (static_cast<uint64_t>(vy & mask) << 21) |
-               static_cast<uint64_t>(vz & mask);
+        const int64_t vx = static_cast<int64_t>(std::floor(p_W.x() * inv_vs));
+        const int64_t vy = static_cast<int64_t>(std::floor(p_W.y() * inv_vs));
+        const int64_t vz = static_cast<int64_t>(std::floor(p_W.z() * inv_vs));
+        return pack_slot0_bits(static_cast<uint64_t>(vx + kSlot0Bias),
+                               static_cast<uint64_t>(vy + kSlot0Bias),
+                               static_cast<uint64_t>(vz + kSlot0Bias));
     }
 
-    // 写入关键帧 LiDAR 点簇、原始射线与视觉证据，驱动四态机与 4D 存在阶段转移。
-    void ingest_keyframe(const KeyframeObservationBatch &batch);
+    // 写入关键帧 LiDAR 点簇、原始射线与视觉证据并返回是否实际采纳；位姿/外参无效、标定版本缺失/不匹配
+    // 或任一射线标定版本缺失/不匹配时整批返回 false，外层不得据此更新任何派生态。
+    [[nodiscard]] bool ingest_keyframe(const KeyframeObservationBatch &batch);
 
     // 供前端跟踪查询兼容表面：Verified 优先 + 近期可信 Active（带保守方差），排除 Candidate/Disputed/Archived。
     [[nodiscard]] std::vector<FusedSurfaceEstimate>
@@ -318,6 +340,7 @@ class UnifiedReversibleMap {
         uint64_t version = 1;
         bool needs_split = false;
         bool has_visual_normal_override = false;
+        bool plane_valid = false;
 
         Eigen::Vector3d center_W = Eigen::Vector3d::Zero();
         Eigen::Vector3d normal_W = Eigen::Vector3d::UnitZ();

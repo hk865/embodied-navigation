@@ -16,9 +16,12 @@ which is included as part of this source code package.
 #include "voxel_map.h"
 #include "feature.h"
 #include "embodied_navigation/unified_map_core/selection_and_zupt.hpp"
+#include "embodied_navigation/unified_map_core/surface_id.hpp"
 #include <opencv2/imgproc/imgproc_c.h>
 #include <pcl/filters/voxel_grid.h>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 // FASTLIVO_DIAG_BEGIN metadata_include
 #include <cstdint>
 // FASTLIVO_DIAG_END metadata_include
@@ -134,6 +137,12 @@ class VIOManager {
     ofstream fout_camera, fout_colmap;
     unordered_map<VOXEL_LOCATION, VOXEL_POINTS *> feat_map;
     unordered_map<VOXEL_LOCATION, int> sub_feat_map;
+    // 持久 SurfaceId 到视觉点裸指针的索引；点退役时必须在 delete 前同步摘除，
+    // 保证不会留下悬垂指针。
+    std::unordered_map<uint64_t, std::unordered_set<VisualPoint *>> surface_to_visual_points_;
+    // 累计退役删除的视觉点总数与首次绑定 SurfaceId 的视觉点总数，用于生命周期观测。
+    size_t retired_visual_points_total_ = 0;
+    size_t bound_visual_points_total_ = 0;
     unordered_map<int, Warp *> warp_map;
     vector<VisualPoint *> retrieve_voxel_points;
     vector<pointWithVar> append_voxel_points;
@@ -180,6 +189,9 @@ class VIOManager {
     // 调用 clearVisualSubmapCaches()，保证检索表不再解引用已失效的点。
     // 本轮射线投射收集的平面中心按值保存、不含指针，会原样保留以免改变新建点行为。
     void retireVisualVoxelKeys(const std::vector<VOXEL_LOCATION> &keys);
+    // 按持久 SurfaceId 退役视觉点：先从体素图与索引中摘除，再释放每个唯一指针并
+    // 清空可能持有裸指针的子图缓存，返回实际删除的点数。
+    size_t retireVisualPointsBySurfaceIds(const std::vector<uint64_t> &retired_ids);
     void getWarpMatrixAffine(const vk::AbstractCamera &cam, const Vector2d &px_ref,
                              const Vector3d &f_ref, const double depth_ref,
                              const SE3<double> &T_cur_ref, const int level_ref,

@@ -14,6 +14,7 @@ which is included as part of this source code package.
 #define LIVO_POINT_H_
 
 #include <boost/noncopyable.hpp>
+#include <cstdint>
 #include "common_lib.h"
 #include "frame.h"
 
@@ -40,6 +41,8 @@ class VisualPoint : boost::noncopyable {
     bool is_normal_initialized_;  //!< True if the normal is initialized.
     bool has_ref_patch_;          //!< True if the point has a reference patch.
     Feature *ref_patch = nullptr; // 引用由观测列表持有。
+    // 持久的 SurfaceId：首次登记后跨帧保持不变，用于按表面检索与退役视觉点。
+    uint64_t surface_id_ = 0;
 
     VisualPoint(const Vector3d &pos);
     ~VisualPoint();

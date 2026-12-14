@@ -111,10 +111,12 @@ set(UNIFIED_MAP_CORE_SOURCES
   ../../unified_map_core/src/cluster_and_gray.cpp
   ../../unified_map_core/src/inertial_interval.cpp
   ../../unified_map_core/src/multiview_normal_refine.cpp
+  ../../unified_map_core/src/prediction_evaluator.cpp
   ../../unified_map_core/src/realtime_dynamic_filter.cpp
   ../../unified_map_core/src/retractable_lag.cpp
   ../../unified_map_core/src/reversible_voxel_map.cpp
   ../../unified_map_core/src/selection_and_zupt.cpp
+  ../../unified_map_core/src/surface_observation.cpp
   ../../unified_map_core/src/temporal_texture.cpp
   ../../unified_map_core/src/temporal_visibility.cpp
 )
@@ -130,6 +132,8 @@ add_library(live_frontend_core SHARED
   src/preprocess.cpp
   src/visual_point.cpp
   src/live_surface_frame.cpp
+  src/unified_observation_hook.cpp
+  src/unified_observation_hook_finalize.cpp
   src/utils.cpp
   ${LIV_MAPPER_SOURCES}
   ${VIO_SOURCES}
@@ -243,4 +247,16 @@ ament_export_targets(live_frontend_core HAS_LIBRARY_TARGET)
 # 这里补齐 nlohmann_json、Sophus 与 Boost（Boost::headers 仅头文件，无需 COMPONENTS）。
 # PRIVATE 的 Boost::thread / vikit_ros / fmt / OpenMP 已不在链接接口里，故不再导出。
 ament_export_dependencies(${deps} nlohmann_json Sophus Boost)
+
+# 统一表面观测 Hook 真实故障注入单测：仅在 BUILD_TESTING 开启时构建，不进入 install/export。
+if(BUILD_TESTING)
+  include(CTest)
+  add_executable(test_unified_observation_hook tests/test_unified_observation_hook.cpp)
+  target_include_directories(test_unified_observation_hook PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  target_link_libraries(test_unified_observation_hook live_frontend_core)
+  add_test(NAME test_unified_observation_hook COMMAND test_unified_observation_hook)
+endif()
+
 ament_package()

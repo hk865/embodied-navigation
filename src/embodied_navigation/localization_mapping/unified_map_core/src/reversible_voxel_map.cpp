@@ -1,4 +1,6 @@
 #include "embodied_navigation/unified_map_core/reversible_voxel_map.hpp"
+#include "embodied_navigation/unified_map_core/ray_traversal.hpp"
+#include "embodied_navigation/unified_map_core/surface_id.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <algorithm>
@@ -40,29 +42,39 @@ void UnifiedReversibleMap::recompute_lidar_geometry_locked(InternalSurface &surf
         surf.voxel_key = voxel_of(surf.center_W);
     }
     const auto summary = agg.eigen_geometry(5);
+    // 除要求点簇非退化外，还要求第二特征值与谱间隙均达到配置门限，避免近似退化点簇冒充有效平面。
+    surf.plane_valid = summary.valid &&
+                       summary.eigenvalues_asc(1) >= config_.min_spectral_gap &&
+                       summary.spectral_gap >= config_.min_spectral_gap;
     if (!summary.valid) {
+        // 退化点簇无法确定唯一法向，清除旧厚度判定并保留平面无效状态。
+        surf.needs_split = false;
         return;
     }
     surf.center_W = summary.centroid;
     surf.voxel_key = voxel_of(surf.center_W);
+    // 视觉法向覆盖只固定法向方向；协方差、有效性与厚度判定始终按最新 LiDAR 几何重建。
     if (!surf.has_visual_normal_override) {
         if (surf.normal_W.dot(summary.normal) < 0.0) {
             surf.normal_W = -summary.normal;
         } else {
             surf.normal_W = summary.normal;
         }
-        const double plane_var = std::max(1e-5, summary.eigenvalues_asc(0));
-        surf.cov_3x3 = Eigen::Matrix3d::Zero();
-        surf.cov_3x3(0, 0) = 0.02;
-        surf.cov_3x3(1, 1) = 0.02;
-        surf.cov_3x3(2, 2) = plane_var;
     }
+    const double plane_var = std::max(1e-5, summary.eigenvalues_asc(0));
+    // 世界系平面协方差：沿法向为平面厚度方差，切平面两向为固定保守方差。
+    const Eigen::Matrix3d nn = surf.normal_W * surf.normal_W.transpose();
+    surf.cov_3x3 = 0.02 * (Eigen::Matrix3d::Identity() - nn) + plane_var * nn;
     surf.offset_W = -surf.normal_W.dot(surf.center_W);
     surf.needs_split = (std::sqrt(summary.eigenvalues_asc(0)) > config_.max_plane_thickness_m);
 }
 
 void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const RawRayEvidence &ray,
                                                  const Eigen::Isometry3d &T_W_I, bool is_replay) {
+    // 射线级标定版本须与当前地图一致，防止错版负证据进入重放或在线扣权路径。
+    if (ray.calibration_revision == 0 || ray.calibration_revision != meta_.calibration_revision) {
+        return;
+    }
     // 校验位姿、外参、视场、几何距离、遮挡安全余量与掠射角，防止遮挡物误删后方墙面。
     if (!ray.pose_valid || !ray.extrinsic_valid || !ray.in_fov) {
         return;
@@ -91,6 +103,43 @@ void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const Ra
     if (ray.is_hit) {
         surf.occupancy_log_odds = clamp_val(surf.occupancy_log_odds + config_.log_odds_hit,
                                             config_.log_odds_min, config_.log_odds_max);
+        return;
+    }
+
+    // 负证据在实际扣权前必须通过有效平面与有限体素精确求交校验，拦截无限平面格外交点误删表面。
+    if (!surf.plane_valid || surf.needs_split) {
+        return;
+    }
+    VoxelKey voxel_key{};
+    uint8_t slot = 0;
+    if (!decode_surface_id(surf.surface_id, voxel_key, slot)) {
+        // 直接写入底图的原始点簇可用跨格稳定编号。位姿修订后只认交点格内的真实支持点，
+        // 不能以质心格代替整片墙，也不能把无限平面的任意交点当作已观测体素。
+        const Eigen::Vector3d crossing = origin_W + surface_range * ray_dir;
+        if (surf.surface_id == 0 || !crossing.allFinite()) return;
+        voxel_key = voxel_of(crossing);
+        const auto supports_crossing = [&](const auto &entry) {
+            const auto pose = keyframe_poses_.find(entry.first);
+            if (pose == keyframe_poses_.end()) return false;
+            return std::any_of(entry.second.begin(), entry.second.end(), [&](const auto &point_I) {
+                return voxel_of(pose->second * point_I) == voxel_key;
+            });
+        };
+        if (!std::any_of(surf.kf_points_I.begin(), surf.kf_points_I.end(), supports_crossing)) {
+            return;
+        }
+    }
+    double seg_enter = 0.0;
+    double seg_exit = 0.0;
+    if (!intersect_ray_voxel_aabb(origin_W, ray_dir, voxel_key, config_.voxel_size_m, seg_enter,
+                                  seg_exit)) {
+        return;
+    }
+    if (!test_ray_voxel_surface_clearance(
+             origin_W, hit_W, voxel_key, surf.center_W, surf.normal_W, true,
+             config_.voxel_size_m, config_.min_clear_range_m, config_.min_pass_cos,
+             config_.occlusion_margin_m, seg_enter, seg_exit)
+             .cleared) {
         return;
     }
 
@@ -132,12 +181,12 @@ void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const Ra
     }
 }
 
-void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch) {
+bool UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch) {
     std::lock_guard<std::mutex> lock(mutex_);
-    // 不可靠位姿或标定失效的关键帧只做跳过隔离，不写入长期/活跃统计以免污染历史地图。
+    // 不可靠位姿、外参失效或标定版本缺失/不匹配的关键帧整批拒收，不修改任何地图状态。
     if (!batch.pose_valid || !batch.extrinsic_valid ||
-        batch.calibration_revision != meta_.calibration_revision) {
-        return;
+        !meta_.matches_calibration(batch.calibration_revision, batch.rays)) {
+        return false;
     }
     keyframe_poses_[batch.keyframe_id] = batch.T_W_I;
     ++meta_.observation_watermark;
@@ -199,17 +248,20 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
         recompute_lidar_geometry_locked(surf);
 
         const int64_t span_ns = surf.last_hit_ns - surf.first_hit_ns;
-        if (surf.state == LifecycleState::Disputed && surf.hit_count >= config_.active_min_hits) {
+        // 退化或超厚点簇不得晋升为 Active/Verified，避免法向不可信的平面参与跟踪与预测。
+        if (surf.state == LifecycleState::Disputed && surf.hit_count >= config_.active_min_hits &&
+            surf.plane_valid) {
             surf.state = LifecycleState::Active;
             ++surf.version;
         } else if (surf.state == LifecycleState::Candidate &&
-                   surf.hit_count >= config_.active_min_hits && !surf.needs_split) {
+                   surf.hit_count >= config_.active_min_hits && !surf.needs_split &&
+                   surf.plane_valid) {
             surf.state = LifecycleState::Active;
             ++surf.version;
         }
         if (surf.state == LifecycleState::Active && surf.hit_count >= config_.verify_min_hits &&
             span_ns >= config_.verify_span_ns && surf.unoccluded_free_passes == 0 &&
-            !surf.needs_split) {
+            !surf.needs_split && surf.plane_valid) {
             surf.state = LifecycleState::Verified;
             ++surf.version;
         }
@@ -228,7 +280,15 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
     for (const auto &[surf_id, patch] : batch.visual_patches) {
         auto it = surfaces_.find(surf_id);
         if (it != surfaces_.end()) {
-            it->second.visual_patches.push_back(patch);
+            if (config_.max_visual_patches_per_surface == 0) {
+                continue;
+            }
+            auto &patches = it->second.visual_patches;
+            patches.push_back(patch);
+            if (patches.size() > config_.max_visual_patches_per_surface) {
+                const size_t excess = patches.size() - config_.max_visual_patches_per_surface;
+                patches.erase(patches.begin(), patches.begin() + static_cast<ptrdiff_t>(excess));
+            }
         }
     }
 
@@ -298,6 +358,7 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
             }
         }
     }
+    return true;
 }
 
 std::vector<FusedSurfaceEstimate>
@@ -323,9 +384,11 @@ UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_m
         est.cov_3x3 = surf.cov_3x3 * est.tracking_variance_scale;
         est.version = surf.version;
         est.needs_split = surf.needs_split;
+        est.plane_valid = surf.plane_valid;
         est.state = surf.state;
         est.static_prior = surf.static_prior;
         est.occupancy_log_odds = surf.occupancy_log_odds;
+        est.unoccluded_free_passes = surf.unoccluded_free_passes;
         out.push_back(est);
     }
     std::sort(out.begin(), out.end(), [](const FusedSurfaceEstimate &a, const FusedSurfaceEstimate &b) {
@@ -406,6 +469,8 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
                 surf.offset_W = -surf.normal_W.dot(surf.center_W);
             }
         }
+        // 复用共享几何重算同步刷新协方差、平面有效性、厚度判定与平面偏移；视觉法向覆盖保持不变。
+        recompute_lidar_geometry_locked(surf);
         // 从 0 重放原始命中/穿空射线证据，彻底消除截断 Log-Odds（clip(4+4)-4 != 4）减法失真。
         surf.occupancy_log_odds = 0.0;
         ++surf.version;
@@ -463,9 +528,11 @@ std::optional<FusedSurfaceEstimate> UnifiedReversibleMap::get_surface(uint64_t s
     est.cov_3x3 = s.cov_3x3;
     est.version = s.version;
     est.needs_split = s.needs_split;
+    est.plane_valid = s.plane_valid;
     est.state = s.state;
     est.static_prior = s.static_prior;
     est.occupancy_log_odds = s.occupancy_log_odds;
+    est.unoccluded_free_passes = s.unoccluded_free_passes;
     return est;
 }
 
