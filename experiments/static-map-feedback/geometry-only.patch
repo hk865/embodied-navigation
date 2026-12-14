@@ -1,0 +1,10 @@
+--- a/src/embodied_navigation/localization_mapping/live_frontend/live_frontend_core/src/LIVMapper.cpp
++++ b/src/embodied_navigation/localization_mapping/live_frontend/live_frontend_core/src/LIVMapper.cpp
+@@ -912,7 +912,6 @@
+         if (!fastlivo_multicamera::process_archive_frame(*this)) {
+             vio_manager->live_frame_ = &voxelmap_manager->live_frame_;
+             vio_manager->lidar_diag_ = &voxelmap_manager->last_lidar_diag_;
+-            vio_manager->static_feedback_ = &voxelmap_manager->static_feedback_;
+             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
+                                       voxelmap_manager->voxel_map_,
+                                       LidarMeasures.last_lio_update_time - _first_lidar_time);
