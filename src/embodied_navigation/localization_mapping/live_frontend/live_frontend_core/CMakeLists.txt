@@ -87,6 +87,8 @@ add_library(live_frontend_core SHARED
   src/LIVMapper.cpp
   src/temporal_mapping.cpp
   src/lag_observations.cpp
+  ../../unified_map_core/src/inertial_interval.cpp
+  ../../unified_map_core/src/retractable_lag.cpp
   ../../unified_map_core/src/temporal_visibility.cpp
   ../../unified_map_core/src/temporal_texture.cpp
   ../../unified_map_core/src/visibility_commit.cpp

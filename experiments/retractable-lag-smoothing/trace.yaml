@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    diagnostics:
+      lag_observations: lag.bin
