@@ -1,6 +1,6 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-2026-12-14 核对跟踪文件、行数与 `eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+2026-12-15 核对跟踪文件、行数与 `eval_unified_surface_observations.py`、`eval_multimodal_surface_motion.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
 
 ## 模块定位与架构层级
 
@@ -25,6 +25,7 @@ scripts/
 │   ├── review_generation.py                  # 19 行，只读同代覆盖审计与多视角渲染
 │   └── review_roi.py                         # 44 行，显式 XY ROI 的 YZ/斜视检查
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
+├── eval_multimodal_surface_motion.py        # 53 行，多模态表面运动三臂消融与 Dynamic01/Dynamic03 离线回放 CLI
 ├── eval_slam_backend.py                      # 235 行，SLAM 后端关键帧轨迹与消融评估 CLI
 ├── eval_unified_surface_observations.py      # 77 行，统一表面观测离线评测 CLI（轨迹与四路因果留出预测）
 ├── explore_waypoint_client.py                # 19 行，薄 CLI 包装入口（委托 simulation.dynanav.waypoint_client）
@@ -44,7 +45,7 @@ scripts/
 └── summarize_dynanav_experiment.py           # 19 行，汇总 run 目录收据与 journal
 ```
 
-`git ls-files scripts` 共列出 45 个文件，其中 Python 脚本 41 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 77 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
+`git ls-files scripts` 共列出 46 个文件，其中 Python 脚本 42 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 `eval_unified_surface_observations.py` 77 行、`eval_multimodal_surface_motion.py` 53 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
 
 ## 逐文件职责
 
@@ -70,10 +71,30 @@ scripts/
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
 | `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 | `eval_unified_surface_observations.py` | 统一表面观测离线评测 CLI（77 行）：解析参数后委托 `localization_mapping.verified_map.observation_eval.evaluate_surface_observation_run`，默认强制同跑 `run_manifest.json` 校验与流/摘要/轨迹对齐，调用 `eval_surface_prediction` 计算四路因果留出预测指标。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--vio-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-missing-post-vio`、`--allow-legacy-v1`、`--allow-missing-manifest` |
+| `eval_multimodal_surface_motion.py` | 多模态表面运动三臂消融与 Dynamic01/Dynamic03 离线回放 CLI（53 行）：解析参数后委托 `localization_mapping.verified_map.multimodal_motion_eval.evaluate_multimodal_surface_motion_run`；校验标定、参考 TUM 与构建目录二进制，按需在输出目录的临时子目录中把 `M3DGR_Dynamic03.npz` 转换为 `UMCSCN01` 扫描流并在退出后清理，调用 `eval_multimodal_surface_motion`，原子写出合并指标 JSON（schema `embodied_navigation.multimodal_surface_motion_eval.v1`）。 | `--stream FILE`、`--ref-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--npz-dir DIR\|FILE`（省略时跳过 Dynamic03；目录时查找 `M3DGR_Dynamic03.npz`）、`--warmup N`（5）、`--visual-probes N`（256）、`--scenes all\|none`（all） |
 
 ### 统一表面观测评分
 
 在仓库根目录设置 `PYTHONPATH=src`，按[实验报告](../experiments/unified-surface-observation/REPORT.md)复算。正式入口用 `run_manifest.json` 绑定流、摘要、LIO 和 VIO 轨迹的 SHA-256。`--allow-missing-manifest` 仅允许清单缺失，有清单时仍校验内容。显式使用该选项或 `--allow-legacy-v1` 后，输出 `official_scorable=false`、`diagnostic_mode=true`。缺少有效 GT 姿态时只评在线臂。限容对照的 `--max-surfaces` 和 `--retain-radius-m` 由 C++ 程序 `eval_surface_prediction` 解析。
+
+### 多模态表面运动消融评测
+
+`eval_multimodal_surface_motion.py` 调用构建目录中的同名二进制，在 `UMCOBS01 v2` 观测流上比较激光可见性、亚体素几何和完整多模态三臂。参考 TUM 至少 8 列，数值有限，四元数非退化，时间严格递增。每帧只取不晚于当前时刻的最近参考样本。参考轨迹已离线对齐，结果单列。`--visual-probes` 只控制评分数量，运动判定有独立的每帧 256 块预算。`--scenes none` 时受控基准输出 `null`。
+
+安装收据使用 `embodied_navigation.mount_calibration.v1` 和刚体外参。省略 `--npz-dir` 时 `dynamic03=null`。传入目录或文件时，封装在 `--out` 的同目录临时子目录中将 NPZ 转为 `UMCSCN01`，使用 `T_W_I = T_W_B @ inv(T_sensor_body)`，退出后清理。Dynamic03 缺少静态标签与图像，只报告双激光臂的全体点覆盖及诊断，`E=null`。详见[实验报告](../experiments/multimodal-surface-motion/REPORT.md)。
+
+封装核对双位姿三臂、四场景六态混淆矩阵与汇总计数，以及请求的无标签序列。校验通过后才原子发布输入、二进制指纹、参数和指标。输出与输入重合、二进制失败或收据校验失败时保留原文件。下列命令中 `RUN_DIR` 仅作输入，`OUT_DIR` 应指向本轮独立结果目录。
+
+```bash
+PYTHONPATH=src OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python3 -B scripts/eval_multimodal_surface_motion.py \
+  --stream "$RUN_DIR/observations.umcobs" \
+  --ref-tum "$RUN_DIR/reference_imu_in_slam_world.tum" \
+  --calib-json "$CALIB_JSON" \
+  --npz-dir "$DYNAMIC03_DIR" \
+  --umc-build-dir "$UMC_BUILD_DIR" \
+  --out "$OUT_DIR/metrics.json" \
+  --warmup 5 --visual-probes 256 --scenes all
+```
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -151,9 +172,10 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 | `summarize_dynanav_experiment.py` | `tests/unit/test_dynanav_experiment_summary.py` |
 | `dynanav_observer_transport.py` | `tests/unit/test_dynanav_observer_transport.py` |
 | `eval_unified_surface_observations.py` | `tests/unit/test_unified_surface_observation.py`（`test_script_cli_delegates_to_evaluate_run` 覆盖 CLI 参数透传与 stdout JSON） |
+| `eval_multimodal_surface_motion.py` | `tests/unit/test_multimodal_surface_motion.py`（标定/TUM 校验、NPZ 转换逐字节布局、mock C++ 正常与错误路径、CLI 参数透传） |
 | `configure_data.py`、`run_dynanav_experiment.py`、`run_with_bounded_log.py`、`dynanav_exploration/review_roi.py` | 无独立测试文件；`run_with_bounded_log.py` 经启动器集成用例间接覆盖 |
 
-这些测试不启动 Isaac、GPU 或真实 ROS 图；真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。
+这些测试不启动 Isaac、GPU 或真实 ROS 图；多模态表面运动评测单测以 mock 与假可执行文件替代 C++ 二进制，不依赖真实数据或编译产物。真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。
 
 ## 相关入口
 

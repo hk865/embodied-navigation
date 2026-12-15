@@ -22,6 +22,10 @@ add_library(unified_map_core STATIC
     src/retractable_lag.cpp
     src/surface_observation.cpp
     src/prediction_evaluator.cpp
+    src/multimodal_motion_features.cpp
+    src/multimodal_motion_visual.cpp
+    src/multimodal_motion_state.cpp
+    src/multimodal_surface_motion.cpp
 )
 
 target_compile_features(unified_map_core PUBLIC cxx_std_17)
@@ -39,6 +43,10 @@ set_target_properties(unified_map_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(eval_surface_prediction tools/eval_surface_prediction_main.cpp)
 target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
+# 多模态表面运动分割与三臂消融评测命令行入口。
+add_executable(eval_multimodal_surface_motion tools/eval_multimodal_surface_motion_main.cpp)
+target_link_libraries(eval_multimodal_surface_motion PRIVATE unified_map_core)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
@@ -55,4 +63,9 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    add_executable(test_multimodal_surface_motion tests/test_multimodal_surface_motion.cpp)
+    target_link_libraries(test_multimodal_surface_motion PRIVATE unified_map_core)
+    target_include_directories(test_multimodal_surface_motion PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    add_test(NAME multimodal_surface_motion COMMAND test_multimodal_surface_motion)
 endif()
