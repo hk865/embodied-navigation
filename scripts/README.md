@@ -1,6 +1,6 @@
 # scripts（DynaNav 入口脚本与离线工具）
 
-2026-12-14 核对跟踪文件、行数与 `eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
+2026-12-15 核对跟踪文件、行数与新增评测入口 `eval_joint_surface_estimation.py`、`eval_unified_surface_observations.py`。其余入口说明沿用 2026-11-27 的盘点。本目录是 D 路径（DynaNav / Isaac Sim）的薄 CLI 入口、视觉工具服务启动器与离线/Habitat 评测工具集：解析参数、编排进程、调用 `src/` 里的包；业务逻辑一律在 `src/`，脚本互相之间不 `import`，也不是 Python 包或 `pyproject.toml` 的 console script。
 
 ## 模块定位与架构层级
 
@@ -25,6 +25,7 @@ scripts/
 │   ├── review_generation.py                  # 19 行，只读同代覆盖审计与多视角渲染
 │   └── review_roi.py                         # 44 行，显式 XY ROI 的 YZ/斜视检查
 ├── dynanav_observer_transport.py             # 60 行，observer UDP 接收配置选择（纯函数）
+├── eval_joint_surface_estimation.py          # 67 行，联合表面估计离线评测 CLI（npz 转存、C++ 基准与轨迹指标）
 ├── eval_slam_backend.py                      # 235 行，SLAM 后端关键帧轨迹与消融评估 CLI
 ├── eval_unified_surface_observations.py      # 77 行，统一表面观测离线评测 CLI（轨迹与四路因果留出预测）
 ├── explore_waypoint_client.py                # 19 行，薄 CLI 包装入口（委托 simulation.dynanav.waypoint_client）
@@ -44,7 +45,7 @@ scripts/
 └── summarize_dynanav_experiment.py           # 19 行，汇总 run 目录收据与 journal
 ```
 
-`git ls-files scripts` 共列出 45 个文件，其中 Python 脚本 41 个、Shell 启动器 2 个、README 2 个。上图和下表仅列出部分入口。新增评测入口 77 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
+截至 2026-12-15 现场，`scripts/` 共 46 个文件：Python 脚本 42 个、Shell 启动器 2 个、README 2 个；其中 `eval_joint_surface_estimation.py` 为本分支新增。上图和下表仅列出部分入口。新增评测入口 `eval_joint_surface_estimation.py` 为 67 行（既有 `eval_unified_surface_observations.py` 为 77 行），本分支新增脚本均不超过 90 行。最长 Python 脚本 `run_shared_scene_ablation_pool.py` 为 289 行，符合 290 行上限。两个既有 Shell 启动器沿用架构守护单独规定的上限。
 
 ## 逐文件职责
 
@@ -70,10 +71,19 @@ scripts/
 | `build_dynanav_fast_livo2.py` | 调用 `localization_mapping.fast_livo2_source.stage_fast_livo2_source` 在外部目录暂存并编译带 `0011` 等构建期补丁的 `dynanav_sensor_msgs` / `fast_livo2_core` / `fast_livo2_ros`，生成 `capture_message_env.sh` 并支持 `--with-tests` 跑核心 CTest。 | `--build-root DIR --dependency-prefix DIR [--jobs N] [--with-tests]` |
 | `dynanav_observer_transport.py` | 只读选择 observer 的有界 UDP 接收配置：仅在显式 LIVO/RTX + `rmw_fastrtps_cpp` + `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` 且无既有 DDS 配置时启用 4 MiB 接收 profile，否则保留继承环境；不修改调用方环境。 | `select_transport(mode, policy, environment, repo, cwd, *, lidar_topic=None)`；由 `run_dynanav_lio.sh` 的 preflight 内联导入；profile `configs/simulation/dynanav/observer_udp_rx4m.xml` |
 | `eval_unified_surface_observations.py` | 统一表面观测离线评测 CLI（77 行）：解析参数后委托 `localization_mapping.verified_map.observation_eval.evaluate_surface_observation_run`，默认强制同跑 `run_manifest.json` 校验与流/摘要/轨迹对齐，调用 `eval_surface_prediction` 计算四路因果留出预测指标。 | `--run-dir DIR`、`--gt-tum FILE`、`--calib-json FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--out-ref-tum FILE`、`--stream FILE`、`--aft-tum FILE`、`--vio-tum FILE`、`--dataset NAME`、`--warmup N`（默认 5）、`--stride N`（1）、`--max-diff-s S`（0.05）、`--scoring-as-of-ns N`、`--allow-constant-ref`、`--allow-missing-post-vio`、`--allow-legacy-v1`、`--allow-missing-manifest` |
+| `eval_joint_surface_estimation.py` | 联合表面估计离线评测 CLI（67 行）：委托 `localization_mapping.verified_map.joint_estimation_eval.evaluate_joint_surface_estimation_run`，把压缩 npz 转存为 ZIP_STORED 副本并写出走廊参考 TUM，调用 C++ `eval_joint_surface_estimation` 基准，对 corridor/dynamic_stream/ablation 轨迹计算 Umeyama 对齐 ATE/AOE/RPE 与同世界系未对齐前向/横向误差，写出 `joint-surface-estimation-metrics/v1` JSON。 | `--run-dir DIR`（含 `observations.umcobs` 与 `reference_imu_in_slam_world.tum`）、`--corridor-npz FILE`、`--umc-build-dir DIR`、`--out FILE`（均必填）；`--stream FILE`、`--ref-tum FILE`、`--traj-dir DIR`（默认 out 同目录 `trajectories`）、`--work-dir DIR`（默认 out 同目录 `work`）、`--max-stream-frames N`、`--ablation-frames N`、`--mask-threshold X`、`--forward-bias-mps2 X`、`--corridor-velocity-offset X`、`--skip-dynamic`、`--skip-corridor`、`--jacobian-only`、`--timeout-s S` |
 
 ### 统一表面观测评分
 
 在仓库根目录设置 `PYTHONPATH=src`，按[实验报告](../experiments/unified-surface-observation/REPORT.md)复算。正式入口用 `run_manifest.json` 绑定流、摘要、LIO 和 VIO 轨迹的 SHA-256。`--allow-missing-manifest` 仅允许清单缺失，有清单时仍校验内容。显式使用该选项或 `--allow-legacy-v1` 后，输出 `official_scorable=false`、`diagnostic_mode=true`。缺少有效 GT 姿态时只评在线臂。限容对照的 `--max-surfaces` 和 `--retain-radius-m` 由 C++ 程序 `eval_surface_prediction` 解析。
+
+### 联合表面估计评分
+
+在仓库根目录设置 `PYTHONPATH=src`，按[联合表面估计实验报告](../experiments/joint-surface-estimation/REPORT.md)复算。输入为 `M3DGR_Corridor02` 原始压缩 npz、`observations.umcobs` 与 `reference_imu_in_slam_world.tum`。封装把 npz 无损转存为 ZIP_STORED 副本，写出 `corridor_reference.tum`（时间戳为 `stamps_ns*1e-9`），再运行 `<umc-build-dir>/eval_joint_surface_estimation`。指标 JSON 原子写出，内嵌 C++ 报告与复现参数。`inputs` 记录三个输入和评测二进制的 SHA-256 与字节数，`artifacts` 记录转存副本、走廊参考 TUM、落盘的 C++ 报告和估计轨迹的 SHA-256 与字节数。同跑清单与观测摘要需另行核对。
+
+- `corridor` 轨迹对走廊参考 TUM 评分，`dynamic_stream` 与 `ablation` 轨迹对 `--ref-tum` 评分。每组输出 Umeyama 对齐后的 ATE/AOE/RPE（1/5/10 m）及同世界系未对齐的 `raw_ate_3d_rmse_mm`、`forward_error_rms_mm`、`forward_error_bias_mm`、`lateral_error_rms_mm` 与参考前向有效帧数 `forward_valid_frames`。
+- 完整评测共 15 条轨迹。缺少期望的轨迹组或视觉臂会直接报错。在线轨迹和视觉臂的 TUM 有效帧数须与所在节的 `frames` 一致，延迟轨迹须与 `lag.lag_frames_processed` 一致。
+- 仅当完整评测的雅可比自检明确通过且所有期望轨迹均成功评分时，`official_scorable=true`。关联不足 3 帧、雅可比自检未通过、正数帧数上限（`--max-stream-frames` 或 `--ablation-frames`）、`--jacobian-only` 或跳过序列都会标记 `diagnostic_mode=true` 并写入 `diagnostic_reasons`。`--skip-dynamic` 跳过动态流与走廊消融，`--skip-corridor` 跳过走廊序列与消融。
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
@@ -151,6 +161,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests/regression
 | `summarize_dynanav_experiment.py` | `tests/unit/test_dynanav_experiment_summary.py` |
 | `dynanav_observer_transport.py` | `tests/unit/test_dynanav_observer_transport.py` |
 | `eval_unified_surface_observations.py` | `tests/unit/test_unified_surface_observation.py`（`test_script_cli_delegates_to_evaluate_run` 覆盖 CLI 参数透传与 stdout JSON） |
+| `eval_joint_surface_estimation.py` | `tests/unit/test_joint_surface_estimation.py`（stub C++ 二进制覆盖 npz 转存、参考 TUM、指标数值、错误路径、诊断降级与 CLI 参数委托） |
 | `configure_data.py`、`run_dynanav_experiment.py`、`run_with_bounded_log.py`、`dynanav_exploration/review_roi.py` | 无独立测试文件；`run_with_bounded_log.py` 经启动器集成用例间接覆盖 |
 
 这些测试不启动 Isaac、GPU 或真实 ROS 图；真实仿真、原生 SCAN build 与 ROS 话题时序仍需在 Linux 主机执行主入口验证。
