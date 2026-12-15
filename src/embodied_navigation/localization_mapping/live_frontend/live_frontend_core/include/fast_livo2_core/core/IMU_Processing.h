@@ -64,6 +64,8 @@ class ImuProcess {
     double propagation_end_time() const { return last_prop_end_time; }
     sensor_msgs::msg::Imu::ConstSharedPtr last_imu_sample() const { return last_imu; }
 
+    // 随本次去畸变输出交接真实束起点和终点，下采样后的质心不能代替射线。
+    std::vector<DeskewedReturn> measured_returns;
     ofstream fout_imu;
     double IMU_mean_acc_norm;
     V3D unbiased_gyr;

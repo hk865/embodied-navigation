@@ -465,9 +465,12 @@ class ObserverOverride(unittest.TestCase):
         self.assertIsNone(report["post_vio_status_topic"])
         self.assertIsNone(report["post_vio_output_contract"])
 
-    def assert_livo_output_contract(self, report, namespace):
+    def assert_livo_output_contract(self, report, namespace, expect_cov=False):
         self.assertIs(report["post_vio_odometry_enabled"], True)
         self.assertIs(report["post_vio_output_capability_present"], True)
+        self.assertIs(report["post_vio_odometry_marker_present"], True)
+        if expect_cov:
+            self.assertIs(report["post_vio_pose_covariance_marker_present"], True)
         self.assertEqual(
             report["navigation_pose_topic"], namespace + "/post_vio_odometry"
         )
@@ -479,7 +482,11 @@ class ObserverOverride(unittest.TestCase):
         self.assertEqual(contract["pose_source"], "livo_post_vio")
         self.assertEqual(contract["state_stage"], "post_vio")
         self.assertIs(contract["twist_available"], False)
-        self.assertIs(contract["pose_covariance_available"], False)
+        self.assertIs(contract["pose_covariance_available"], expect_cov)
+        if expect_cov:
+            self.assertEqual(contract["pose_covariance_convention"], "trans_W_rot_W_left")
+            self.assertEqual(contract["pose_covariance_frame"], "header.frame_id")
+        self.assertEqual(contract["unavailable_covariance_diagonal"], 1e12)
         self.assertIs(contract["visual_update_on_every_image"], False)
 
     def test_transport_check_selects_profile_without_creating_run_or_starting_nodes(self):
@@ -601,8 +608,53 @@ class ObserverOverride(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertFalse(report["ready"])
         self.assertIs(report["post_vio_output_capability_present"], False)
+        self.assertIs(report["post_vio_odometry_marker_present"], False)
         self.assertFalse(output.exists())
         self.assertTrue(all(not marker.exists() for marker in markers))
+
+    def test_live_frontend_livo_requires_both_odometry_and_covariance_markers(self):
+        capture, _, blackboard, markers = self.livo_fixture()
+        lib = self.prefix / "install/ros/lib"
+        (lib / "live_frontend_ros").mkdir(parents=True)
+        fe_runner = lib / "live_frontend_ros/live_frontend_mapping"
+        fe_runner.write_text("#!/usr/bin/python3\nimport sys\n")
+        fe_runner.chmod(0o755)
+        fe_core = lib / "liblive_frontend_core.so"
+        cases = (
+            ("missing_covariance", b"test-only common.allow_lio_only publish.post_vio_odometry_en",
+             True, False),
+            ("missing_odometry_output", b"test-only common.allow_lio_only pose_covariance_convention",
+             False, True),
+        )
+        for name, payload, odometry_marker, covariance_marker in cases:
+            with self.subTest(name=name):
+                fe_core.write_bytes(payload)
+                result = self.invoke(
+                    "--check", "--mode", "livo", "--frontend", "live_frontend",
+                    "--frontend-prefix", str(self.prefix),
+                    "--capture-result", str(capture), "--camera-blackboard", str(blackboard),
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["ready"])
+                self.assertEqual(report["frontend"], "live_frontend")
+                self.assertIs(report["post_vio_output_capability_present"], False)
+                self.assertIs(report["post_vio_odometry_marker_present"], odometry_marker)
+                self.assertIs(report["post_vio_pose_covariance_marker_present"], covariance_marker)
+                self.assertEqual(len(report["capability_errors"]), 1)
+                self.assertIn("pose_covariance_convention", report["capability_errors"][0])
+                self.assertTrue(all(not marker.exists() for marker in markers))
+        fe_core.write_bytes(b"test-only common.allow_lio_only publish.post_vio_odometry_en pose_covariance_convention")
+        ok_res = self.invoke(
+            "--check", "--mode", "livo", "--frontend", "live_frontend",
+            "--frontend-prefix", str(self.prefix),
+            "--capture-result", str(capture), "--camera-blackboard", str(blackboard),
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        ok_report = json.loads(ok_res.stdout)
+        self.assertTrue(ok_report["ready"])
+        self.assertEqual(ok_report["frontend"], "live_frontend")
+        self.assert_livo_output_contract(ok_report, "/dynanav/lio_observer", expect_cov=True)
 
     def test_livo_launch_remaps_final_outputs_and_records_availability_contract(self):
         capture, _, blackboard, _ = self.livo_fixture()

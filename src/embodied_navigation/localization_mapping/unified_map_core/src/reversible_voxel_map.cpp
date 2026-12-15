@@ -11,6 +11,38 @@ UnifiedReversibleMap::UnifiedReversibleMap(UnifiedMapConfig config) : config_(co
     meta_.reset_generation = 0;
     meta_.pose_revision = 0;
     meta_.observation_watermark = 0;
+    meta_.base_snapshot_id = 0;
+    meta_.correction_reference_keyframe_id = 0;
+    push_snapshot_history_locked();
+}
+
+void UnifiedReversibleMap::push_snapshot_history_locked(uint64_t frontend_surfaces) {
+    GeometryDigest digest;
+    digest.mix(meta_.reset_generation);
+    digest.mix(meta_.calibration_revision);
+    for (const auto &[id, pose] : keyframe_poses_) {
+        digest.mix(id);
+        for (int i = 0; i < 12; ++i) digest.scalar(pose.matrix()(i / 4, i % 4));
+    }
+    digest.mix(GeometryDigest::surfaces(surfaces_));
+    digest.mix(frontend_surfaces);
+    meta_.geometry_dependencies_hash = digest.value ? digest.value : 1;
+    snapshot_history_.push_back(meta_);
+    while (snapshot_history_.size() > kMaxSnapshotHistory) {
+        snapshot_history_.pop_front();
+    }
+}
+
+const SnapshotMetadata *UnifiedReversibleMap::find_snapshot_metadata_locked(uint64_t snapshot_id) const noexcept {
+    if (snapshot_id == 0) {
+        return nullptr;
+    }
+    for (auto it = snapshot_history_.rbegin(); it != snapshot_history_.rend(); ++it) {
+        if (it->snapshot_id == snapshot_id) {
+            return &(*it);
+        }
+    }
+    return nullptr;
 }
 
 double UnifiedReversibleMap::clamp_val(double v, double lo, double hi) noexcept {
@@ -132,7 +164,7 @@ void UnifiedReversibleMap::apply_ray_pass_locked(InternalSurface &surf, const Ra
     }
 }
 
-void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch) {
+void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch, uint64_t frontend_surfaces) {
     std::lock_guard<std::mutex> lock(mutex_);
     // 不可靠位姿或标定失效的关键帧只做跳过隔离，不写入长期/活跃统计以免污染历史地图。
     if (!batch.pose_valid || !batch.extrinsic_valid ||
@@ -288,9 +320,17 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
                     referenced_kfs.insert(kf_entry.first);
                 }
             }
-            for (auto it = keyframe_poses_.begin();
-                 it != keyframe_poses_.end() && keyframe_poses_.size() > 256;) {
-                if (it->first + 128 < batch.keyframe_id && referenced_kfs.count(it->first) == 0) {
+            // 保留最近 256 个关键帧位姿与仍被表面簇引用的旧关键帧，与运行时滑窗口径对齐，
+            // 保证回放窗内可修订的关键帧不会因核心镜像提前裁剪而被误拒。
+            std::unordered_set<uint64_t> recent_kfs;
+            recent_kfs.reserve(kMaxRecentKeyframePoses * 2);
+            size_t kept = 0;
+            for (auto it = keyframe_poses_.rbegin();
+                 it != keyframe_poses_.rend() && kept < kMaxRecentKeyframePoses; ++it, ++kept) {
+                recent_kfs.insert(it->first);
+            }
+            for (auto it = keyframe_poses_.begin(); it != keyframe_poses_.end();) {
+                if (recent_kfs.count(it->first) == 0 && referenced_kfs.count(it->first) == 0) {
                     it = keyframe_poses_.erase(it);
                 } else {
                     ++it;
@@ -298,6 +338,7 @@ void UnifiedReversibleMap::ingest_keyframe(const KeyframeObservationBatch &batch
             }
         }
     }
+    push_snapshot_history_locked(frontend_surfaces);
 }
 
 std::vector<FusedSurfaceEstimate>
@@ -337,9 +378,10 @@ UnifiedReversibleMap::query_tracking_surfaces(const SnapshotMetadata &expected_m
     return out;
 }
 UnifiedReversibleMap::CommitResult
-UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
+UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta, uint64_t frontend_surfaces) {
     std::lock_guard<std::mutex> lock(mutex_);
     CommitResult res;
+    // 先完成全部原子校验，任何一项失败都不改变位姿、表面、射线与元数据。
     if (delta.reset_generation != meta_.reset_generation) {
         res.rejection_reason = "stale_reset_generation";
         return res;
@@ -348,9 +390,45 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
         res.rejection_reason = "calibration_revision_mismatch";
         return res;
     }
-    if (delta.base_snapshot_id == 0 || delta.base_snapshot_id > meta_.snapshot_id) {
+    if (delta.base_snapshot_id == 0) {
         res.rejection_reason = "invalid_base_snapshot_id";
         return res;
+    }
+    const SnapshotMetadata *base_meta = find_snapshot_metadata_locked(delta.base_snapshot_id);
+    if (base_meta == nullptr || delta.base_snapshot_id > meta_.snapshot_id) {
+        res.rejection_reason = "base_snapshot_not_found";
+        return res;
+    }
+    // 独立核心允许仅追加观测的并发基版，已发生位姿修订的旧提案一律拒绝。
+    if (base_meta->pose_revision != meta_.pose_revision ||
+        (delta.geometry_dependencies_hash && *delta.geometry_dependencies_hash != base_meta->geometry_dependencies_hash)) {
+        res.rejection_reason = "geometry_dependencies_mismatch";
+        return res;
+    }
+    if (delta.base_observation_watermark != base_meta->observation_watermark) {
+        res.rejection_reason = "base_observation_watermark_mismatch";
+        return res;
+    }
+    if (delta.correction_reference_keyframe_id == 0 ||
+        keyframe_poses_.find(delta.correction_reference_keyframe_id) == keyframe_poses_.end()) {
+        res.rejection_reason = "unknown_correction_reference_keyframe";
+        return res;
+    }
+    for (const auto &[kf_id, new_pose] : delta.updated_keyframe_poses) {
+        if (keyframe_poses_.find(kf_id) == keyframe_poses_.end()) {
+            res.rejection_reason = "unknown_keyframe_id";
+            return res;
+        }
+        if (!new_pose.matrix().allFinite()) {
+            res.rejection_reason = "non_finite_pose";
+            return res;
+        }
+        const Eigen::Matrix3d R = new_pose.linear();
+        const double ortho_err = (R.transpose() * R - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff();
+        if (!(ortho_err <= 1e-4) || !(R.determinant() > 0.5)) {
+            res.rejection_reason = "invalid_rotation";
+            return res;
+        }
     }
 
     // 保留在 base_observation_watermark 之后并发进来的新关键帧位姿，仅覆写提案中修订的历史位姿。
@@ -424,6 +502,7 @@ UnifiedReversibleMap::commit_backend_delta(const BackendDeltaProposal &delta) {
     ++meta_.snapshot_id;
     meta_.base_snapshot_id = delta.base_snapshot_id;
     meta_.correction_reference_keyframe_id = delta.correction_reference_keyframe_id;
+    push_snapshot_history_locked(frontend_surfaces);
     res.committed = true;
     res.new_snapshot_id = meta_.snapshot_id;
     return res;
@@ -436,9 +515,12 @@ void UnifiedReversibleMap::trigger_reset() {
     meta_.base_snapshot_id = 0;
     meta_.pose_revision = 0;
     meta_.observation_watermark = 0;
+    meta_.correction_reference_keyframe_id = 0;
     keyframe_poses_.clear();
     surfaces_.clear();
     ray_history_.clear();
+    snapshot_history_.clear();
+    push_snapshot_history_locked();
 }
 
 SnapshotMetadata UnifiedReversibleMap::current_metadata() const {

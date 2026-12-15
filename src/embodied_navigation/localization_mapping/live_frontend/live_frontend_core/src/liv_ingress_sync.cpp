@@ -33,8 +33,8 @@ bool LIVMapper::pendingImageMatches() const {
 }
 
 void LIVMapper::retirePendingPair(PendingLivoPair::Outcome outcome, bool consume_image) {
-    // 配对被回收时任何仍待配对的表面扫描都必须中止，保证每次表面观测只有一个终止回调。
-    closePendingSurfaceScan(false, nullptr, false, "pair_retired");
+    // 清理本对尚未消费的缓存，确保不向后一帧泄露半途点云或先验。
+    pending_frame_.reset();
     if (consume_image && pendingImageMatches()) {
         if (!img_source_stamp_buffer.empty()) img_source_stamp_buffer.pop_front();
         img_buffer.pop_front();
@@ -44,8 +44,7 @@ void LIVMapper::retirePendingPair(PendingLivoPair::Outcome outcome, bool consume
     LidarMeasures.measures.clear();
     LidarMeasures.lio_vio_flg = WAIT;
     lidar_pushed = false;
-    // Current LIO publication and point/variance lists must never resurrect a
-    // skipped pair. The next scan slice remains owned by pcl_proc_next.
+    // 回收本对输出，下一切片仍由 pcl_proc_next 持有。
     if (pcl_w_wait_pub) pcl_w_wait_pub->clear();
 }
 
@@ -53,14 +52,7 @@ bool LIVMapper::completeScanCovers(const LidarMeasureGroup &meas, double target)
     if (!complete_scan_watermark || slam_mode_ != LIVO ||
         (meas.lio_vio_flg != WAIT && meas.lio_vio_flg != VIO) ||
         !scan_watermark.covers(meas.last_lio_update_time, target)) return false;
-    // Legacy pending storage is copied verbatim to current. This shortcut is
-    // valid only if every such point belongs before the new target. Do not
-    // silently release pending points at/on the other side of an image boundary.
-    if (meas.pcl_proc_next) {
-        const float limit_ms = (target - meas.last_lio_update_time) * 1000.0f;
-        for (const auto &p : meas.pcl_proc_next->points)
-            if (!std::isfinite(p.curvature) || !(p.curvature < limit_ms)) return false;
-    }
+    // 只认证时间覆盖。剩余点在每个图像边界重新分段，不再要求整批早于目标。
     return true;
 }
 
@@ -72,9 +64,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
     // BOUNDARY_TIMING_BEGIN sync_packages
     fastlivo_timing::Scope timing_sync_packages(13);
     // BOUNDARY_TIMING_END sync_packages
-    // fprintf(stderr, "[ sync ] enter, lid=%d img=%d imu=%d mode=%d\n",
-    //  (int)!lid_raw_data_buffer.empty(), (int)!img_buffer.empty(), (int)!imu_buffer.empty(), (int)slam_mode_); fflush(stderr);
-    if (same_pair_vio_handoff && slam_mode_ == LIVO && pending_pair.active()) {
+    if (slam_mode_ == LIVO && pending_pair.active()) {
         if (meas.lio_vio_flg == LIO) {
             if (!pendingImageMatches()) {
                 retirePendingPair(PendingLivoPair::IdentityChanged, false);
@@ -86,40 +76,34 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
             }
             if (pending_pair.phase != PendingLivoPair::LioReady)
                 return sync_observation.result(fastlivo_sync::PairLioUnfinished, false);
-            if (meas.last_lio_update_time != pending_pair.target_time || p_imu->imu_need_init) {
+            if (!pending_frame_ || meas.last_lio_update_time != pending_pair.target_time || p_imu->imu_need_init) {
                 retirePendingPair(PendingLivoPair::InvalidOutput, true);
                 return sync_observation.result(fastlivo_sync::PairSkipped, false);
             }
-            // Existing LIO->VIO branch below consumes only this image. All point
-            // and IMU coverage was already checked before selecting this LIO.
         } else {
-            // Do not select another LIO while VIO still owns state/map pointers.
+            // 图像阶段仍持有本对先验。
             return sync_observation.result(fastlivo_sync::PairVioUnfinished, false);
         }
-    } else if (same_pair_vio_handoff && slam_mode_ == LIVO && meas.lio_vio_flg == LIO) {
-        // A stage flag alone must never revive an absent/retired pair.
+    } else if (slam_mode_ == LIVO && meas.lio_vio_flg == LIO) {
+        // 已退役的配对不能只靠阶段标记复活。
         return sync_observation.result(fastlivo_sync::PairLioUnfinished, false);
     }
-    const bool ready_pair = same_pair_vio_handoff && slam_mode_ == LIVO &&
+    const bool ready_pair = slam_mode_ == LIVO &&
         pending_pair.phase == PendingLivoPair::LioReady;
     const bool certified_pending = !img_time_buffer.empty() && meas.pcl_proc_next &&
         !meas.pcl_proc_next->empty() && completeScanCovers(meas, img_time_buffer.front() + exposure_time_init);
     if (!ready_pair && !certified_pending && lid_raw_data_buffer.empty() && lidar_en)
         return sync_observation.result(fastlivo_sync::RawEmpty, false);
-    if (img_buffer.empty() &&
-        img_en) { /* fprintf(stderr, "[ sync ] no img, return false\n"); fflush(stderr); */
+    if (img_buffer.empty() && img_en) {
         return sync_observation.result(fastlivo_sync::ImageEmpty, false);
     }
-    if (!ready_pair && imu_buffer.empty() &&
-        imu_en) { /* fprintf(stderr, "[ sync ] no imu, return false\n"); fflush(stderr); */
+    if (!ready_pair && imu_buffer.empty() && imu_en) {
         return sync_observation.result(fastlivo_sync::ImuEmpty, false);
     }
 
     switch (slam_mode_) {
     case ONLY_LIO: {
-        // An oracle/static mask may legitimately remove every return. Consume
-        // sparse frames explicitly; leaving one at the head blocks all later
-        // sensor evidence. No points or IMU measurements are synthesized.
+        // 空扫描需显式消费，否则后续帧将被队首阻塞。
         while (!lidar_pushed) {
             size_t points;
             double stamp;
@@ -143,20 +127,17 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
         if (meas.last_lio_update_time < 0.0)
             meas.last_lio_update_time = lid_header_time_buffer.front();
         if (!lidar_pushed) {
-            // If not push the lidar into measurement data buffer
-            meas.lidar = lid_raw_data_buffer.front().cloud; // push the first lidar topic
-
+            const auto &source = lid_raw_data_buffer.front();
+            meas.lidar = source.cloud;
+            meas.current_scan_stamps_ns.assign(meas.lidar->size(), source.source_stamp_ns);
             meas.lidar_frame_beg_time =
-                lid_header_time_buffer.front(); // generate lidar_frame_beg_time
-            // Per-point curvature holds the offset from the frame header in
-            // milliseconds; dividing by 1000 converts it to seconds.
+                lid_header_time_buffer.front();
+            // 点内时间偏移以毫秒计。
             meas.lidar_frame_end_time =
                 meas.lidar_frame_beg_time +
-                meas.lidar->points.back().curvature / double(1000); // calc lidar scan end time
+                meas.lidar->points.back().curvature / double(1000);
             if (p_pre->lidar_type == 0 || p_pre->lidar_type == OUST64) {
-                // UndistortPcl offsets reference the previous propagation end,
-                // not this scan's header. Rebase a working copy, preserving raw
-                // Ouster relative timing (including gaps between scans).
+                // 去畸变以此前传播终点为基准，保留跨扫描间隔。
                 meas.pcl_proc_cur.reset(new PointCloudXYZI(*meas.lidar));
                 const float header_offset_ms =
                     (meas.lidar_frame_beg_time - meas.last_lio_update_time) * 1000.0f;
@@ -165,20 +146,14 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
             } else {
                 meas.pcl_proc_cur = meas.lidar;
             }
-            lidar_pushed = true; // flag
+            lidar_pushed = true;
         }
 
-        if (imu_en &&
-            last_timestamp_imu < meas.lidar_frame_end_time) { // waiting imu message needs to be
-            // larger than _lidar_frame_end_time,
-            // make sure complete propagate.
-            // ROS_ERROR("out sync");
+        if (imu_en && last_timestamp_imu < meas.lidar_frame_end_time) {
             return sync_observation.result(fastlivo_sync::WaitScanImu, false);
         }
 
-        struct MeasureGroup m{}; // unused VIO fields are deterministic in LIO diagnostics.
-
-        m.imu.clear();
+        MeasureGroup m{};
         m.lio_time = meas.lidar_frame_end_time;
         mtx_buffer.lock();
         while (!imu_buffer.empty()) {
@@ -191,53 +166,35 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
         lid_header_time_buffer.pop_front();
         mtx_buffer.unlock();
         sig_buffer.notify_all();
-
-        meas.lio_vio_flg = LIO; // process lidar topic, so timestamp should be lidar scan end.
+        meas.lio_vio_flg = LIO;
+        meas.measures.clear();
+        if (m.imu.empty()) {
+            lidar_pushed = false;
+            return sync_observation.result(fastlivo_sync::SparseDrainEmpty, false);
+        }
         meas.measures.push_back(m);
-        // ROS_INFO("ONlY HAS LiDAR and IMU, NO IMAGE!");
         lidar_pushed = false; // sync one whole lidar scan.
         return sync_observation.result(fastlivo_sync::OnlyLioSelected, true);
-
-        break;
     }
 
     case LIVO: {
-        /*** For LIVO mode, the time of LIO update is set to be the same as VIO, LIO
-     * first than VIO imediatly ***/
-        EKF_STATE last_lio_vio_flg = meas.lio_vio_flg;
-        // fprintf(stderr, "[ sync ] LIVO, last_flg=%d\n", (int)last_lio_vio_flg); fflush(stderr);
-        // double t0 = omp_get_wtime();
-        switch (last_lio_vio_flg) {
-        // double img_capture_time = meas.lidar_frame_beg_time + exposure_time_init;
+        switch (meas.lio_vio_flg) {
         case WAIT:
         case VIO: {
-            if (same_pair_vio_handoff &&
-                (img_source_stamp_buffer.size() != img_time_buffer.size() ||
-                 img_buffer.size() != img_time_buffer.size()))
+            if (img_source_stamp_buffer.size() != img_time_buffer.size() ||
+                img_buffer.size() != img_time_buffer.size())
                 throw std::runtime_error("LIVO source image stamp queue identity mismatch");
             const bool instantaneous_lidar = p_pre->lidar_type == 0;
-            // Conversion through double seconds can round an exact ROS stamp by
-            // two nanoseconds. This tolerance applies only to instantaneous frames.
+            // 浮点秒的舍入容差只适用于瞬时点云。
             const double instantaneous_time_tolerance = instantaneous_lidar ? 5e-9 : 0.0;
-            // fprintf(stderr, "[ sync ] WAIT/VIO, img_t_buf=%zu\n", img_time_buffer.size()); fflush(stderr);
             double img_capture_time = img_time_buffer.front() + exposure_time_init;
-            // fprintf(stderr, "[ sync ] img_cap_time=%.6f last_lio=%.6f\n", img_capture_time, meas.last_lio_update_time); fflush(stderr);
-            /*** has img topic, but img topic timestamp larger than lidar end time,
-       * process lidar topic. After LIO update, the meas.lidar_frame_end_time
-       * will be refresh. ***/
             if (meas.last_lio_update_time < 0.0) {
                 meas.last_lio_update_time = lid_header_time_buffer.front();
-                // In simulation, camera may start before LiDAR, causing buffered image
-                // timestamps to be older than the first LiDAR time. Use the earlier of
-                // the two as the reference to avoid discarding valid images.
-                // Certified cold startup starts at the first actual interval,
-                // never before it. Older camera frames still use OldImageDropped.
-                // Do not reseed an already nonnegative previous estimator time.
+                // 仅未认证的首次初始化允许用更早的图像时刻起步。
                 if (!complete_scan_watermark && !img_time_buffer.empty() && img_time_buffer.front() < meas.last_lio_update_time)
                     meas.last_lio_update_time = img_time_buffer.front();
             }
 
-            // Safety: check for empty point cloud (Gazebo may emit empty scans)
             const bool certified_coverage = completeScanCovers(meas, img_capture_time);
             auto last_pcl = lid_raw_data_buffer.empty() ? PointCloudXYZI::Ptr() : lid_raw_data_buffer.back().cloud;
             if (!certified_coverage && (!last_pcl || last_pcl->points.empty())) {
@@ -250,50 +207,33 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
             double lid_newest_time = certified_coverage ? fastlivo_scan::seconds(scan_watermark.end_ns) :
                 lid_header_time_buffer.back() + last_pcl->points.back().curvature / double(1000);
             double imu_newest_time = stamp2Sec(imu_buffer.back()->header.stamp);
-            // fprintf(stderr, "[ sync ] lid_newest=%.6f imu_newest=%.6f\n", lid_newest_time, imu_newest_time); fflush(stderr);
 
             if (img_capture_time < meas.last_lio_update_time + 0.00001) {
                 img_buffer.pop_front();
                 img_time_buffer.pop_front();
-                if (!img_source_stamp_buffer.empty()) img_source_stamp_buffer.pop_front();
+                img_source_stamp_buffer.pop_front();
                 RCLCPP_ERROR(this->node->get_logger(), "[ Data Cut ] Throw one image frame! \n");
                 return sync_observation.result(fastlivo_sync::OldImageDropped, false);
             }
 
-            // Explicit certified mode never falls back to a later tail point
-            // across missing/earlier coverage. Default-off remains legacy.
             if (complete_scan_watermark && !certified_coverage)
                 return sync_observation.result(fastlivo_sync::WaitPointCoverage, false);
             if (img_capture_time > lid_newest_time + instantaneous_time_tolerance) {
-                // fprintf(stderr, "[ sync ] img too new (LiDAR), return false\n"); fflush(stderr);
                 return sync_observation.result(fastlivo_sync::WaitPointCoverage, false);
             }
-            // Relaxed IMU check for simulation: IMU may lag behind LiDAR/Camera
-            // in Gazebo due to physics vs rendering clock differences.
-            // IMU data will be accumulated as available in processImu.
-            if (imu_newest_time <
-                (require_complete_imu ? img_capture_time : meas.last_lio_update_time + 0.01)) {
+            // 新样本只在激光阶段消费。没有覆盖目标的样本时等待，不把短传播冒充整段。
+            if (imu_newest_time < img_capture_time)
                 return sync_observation.result(fastlivo_sync::WaitImageImu, false);
-            }
 
-            // fprintf(stderr, "[ sync ] creating MeasureGroup...\n"); fflush(stderr);
             struct MeasureGroup m;
-
-            // printf("[ Data Cut ] LIO \n");
-            // printf("[ Data Cut ] img_capture_time: %lf \n", img_capture_time);
-            m.imu.clear();
             m.lio_time = img_capture_time;
             mtx_buffer.lock();
             while (!imu_buffer.empty()) {
                 if (stamp2Sec(imu_buffer.front()->header.stamp) > m.lio_time)
                     break;
-
                 if (stamp2Sec(imu_buffer.front()->header.stamp) > meas.last_lio_update_time)
                     m.imu.push_back(imu_buffer.front());
-
                 imu_buffer.pop_front();
-                // printf("[ Data Cut ] imu time: %lf \n",
-                // stamp2Sec(imu_buffer.front()->header.stamp));
             }
             mtx_buffer.unlock();
             sig_buffer.notify_all();
@@ -305,14 +245,37 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
                             m.imu.size(), static_cast<int>(imu_newest_time >= img_capture_time));
             }
 
-            *(meas.pcl_proc_cur) = *(meas.pcl_proc_next);
-            PointCloudXYZI().swap(*meas.pcl_proc_next);
+            if (m.imu.empty()) {
+                // 已看到目标之后的样本，该区间没有可传播数据，保留点云等下个目标。
+                img_buffer.pop_front();
+                img_time_buffer.pop_front();
+                img_source_stamp_buffer.pop_front();
+                return sync_observation.result(fastlivo_sync::OldImageDropped, false);
+            }
+            // 图像比扫描快时，上一切片可能还含本目标之后的点。重新切分且只重基一次。
+            meas.pcl_proc_cur->clear();
+            const float limit_ms = (m.lio_time - meas.last_lio_update_time) * 1000.0f;
+            PointCloudXYZI carry;
+            carry.swap(*meas.pcl_proc_next);
+            std::vector<uint64_t> carry_stamps;
+            carry_stamps.swap(meas.next_scan_stamps_ns);
+            meas.current_scan_stamps_ns.clear();
+            for (size_t i = 0; i < carry.size(); ++i) {
+                auto point = carry.points[i];
+                if (point.curvature < limit_ms) {
+                    meas.pcl_proc_cur->push_back(point);
+                    meas.current_scan_stamps_ns.push_back(carry_stamps[i]);
+                } else {
+                    point.curvature -= limit_ms;
+                    meas.pcl_proc_next->push_back(point);
+                    meas.next_scan_stamps_ns.push_back(carry_stamps[i]);
+                }
+            }
 
             int lid_frame_num = lid_raw_data_buffer.size();
             int max_size = meas.pcl_proc_cur->size() + 24000 * lid_frame_num;
             meas.pcl_proc_cur->reserve(max_size);
             meas.pcl_proc_next->reserve(max_size);
-            // deque<PointCloudXYZI::Ptr> lidar_buffer_tmp;
 
             while (!lid_raw_data_buffer.empty()) {
                 if (lid_header_time_buffer.front() >
@@ -323,7 +286,7 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
                     meas.pcl_proc_cur->size() + meas.pcl_proc_next->size() + paired.cloud->size() >
                         131072)
                     throw std::runtime_error("LiDAR merge capacity");
-                auto pcl(paired.cloud->points);
+                const auto &pcl = paired.cloud->points;
                 double frame_header_time(lid_header_time_buffer.front());
                 float max_offs_time_ms = (m.lio_time - frame_header_time) * 1000.0f;
 
@@ -343,11 +306,13 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
                         if (meas.pcl_proc_cur->size() >= 65536)
                             throw std::runtime_error("LiDAR current point capacity");
                         meas.pcl_proc_cur->points.push_back(pt);
+                        meas.current_scan_stamps_ns.push_back(paired.source_stamp_ns);
                     } else {
                         pt.curvature += (frame_header_time - m.lio_time) * 1000.0f;
                         if (meas.pcl_proc_next->size() >= 65536)
                             throw std::runtime_error("LiDAR next point capacity");
                         meas.pcl_proc_next->points.push_back(pt);
+                        meas.next_scan_stamps_ns.push_back(paired.source_stamp_ns);
                     }
                 }
                 lid_raw_data_buffer.pop_front();
@@ -370,35 +335,39 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
             pending_pair.begin(img_time_buffer.front(), img_capture_time, img_buffer.front().data,
                 img_source_stamp_buffer.empty() ? 0 : img_source_stamp_buffer.front(),
                 img_source_stamp_buffer.size() == img_time_buffer.size());
-            if (same_pair_vio_handoff) meas.measures.clear();
+            meas.measures.clear();
             meas.measures.push_back(m);
             meas.lio_vio_flg = LIO;
-            if (p_pre->lidar_type == OUST64)
-                std::stable_sort(meas.pcl_proc_cur->begin(), meas.pcl_proc_cur->end(),
-                                 [](const PointType &a, const PointType &b) {
-                                     return a.curvature < b.curvature;
-                                 });
-            // meas.last_lio_update_time = m.lio_time;
-            // printf("!!! meas.lio_vio_flg: %d \n", meas.lio_vio_flg);
-            // printf("[ Data Cut ] pcl_proc_cur number: %d \n", meas.pcl_proc_cur
-            // ->points.size()); printf("[ Data Cut ] LIO process time: %lf \n",
-            // omp_get_wtime() - t0);
+            // 跨扫描乱序时连同原始扫描头一起稳定重排。正常有序输入不复制。
+            auto &points = meas.pcl_proc_cur->points;
+            if (p_pre->lidar_type == OUST64 && !std::is_sorted(points.begin(), points.end(),
+                    [](const PointType &a, const PointType &b) { return a.curvature < b.curvature; })) {
+                std::vector<std::pair<PointType, uint64_t>> timed;
+                timed.reserve(points.size());
+                for (size_t i = 0; i < points.size(); ++i)
+                    timed.emplace_back(points[i], meas.current_scan_stamps_ns[i]);
+                std::stable_sort(timed.begin(), timed.end(), [](const auto &a, const auto &b) {
+                    return a.first.curvature < b.first.curvature;
+                });
+                for (size_t i = 0; i < points.size(); ++i) {
+                    points[i] = timed[i].first;
+                    meas.current_scan_stamps_ns[i] = timed[i].second;
+                }
+            }
             return sync_observation.result(fastlivo_sync::LivoLioSelected, true);
         }
 
         case LIO: {
-            // No new raw cloud or IMU is read here. Preserve the original
-            // zero-duration VIO Process2 and posterior-to-prior handoff.
+            // 只交接已核对身份的图像。此包不含 IMU，不再调用传播或清空本对的点云。
             struct MeasureGroup m;
-            m.vio_time = same_pair_vio_handoff ? pending_pair.target_time
-                                               : img_time_buffer.front() + exposure_time_init;
+            m.vio_time = pending_pair.target_time;
             m.lio_time = meas.last_lio_update_time;
             m.img = img_buffer.front();
             {
                 std::lock_guard<std::mutex> lock(mtx_buffer);
                 img_buffer.pop_front();
                 img_time_buffer.pop_front();
-                if (!img_source_stamp_buffer.empty()) img_source_stamp_buffer.pop_front();
+                img_source_stamp_buffer.pop_front();
             }
             meas.measures.clear();
             meas.measures.push_back(m);
@@ -410,20 +379,16 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
         }
 
         default: {
-            // printf("!! WRONG EKF STATE !!");
             return sync_observation.result(fastlivo_sync::InvalidStage, false);
         }
-            // return false;
         }
-        break;
     }
 
     case ONLY_LO: {
         if (!lidar_pushed) {
-            // If not in lidar scan, need to generate new meas
             if (lid_raw_data_buffer.empty())
                 return sync_observation.result(fastlivo_sync::OnlyLoEmpty, false);
-            meas.lidar = lid_raw_data_buffer.front().cloud; // push the first lidar topic
+            meas.lidar = lid_raw_data_buffer.front().cloud;
             meas.lidar_frame_beg_time = lid_header_time_buffer.front(); // generate lidar_beg_time
             meas.lidar_frame_end_time =
                 meas.lidar_frame_beg_time +
@@ -441,7 +406,6 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
         meas.lio_vio_flg = LO; // process lidar topic, so timestamp should be lidar scan end.
         meas.measures.push_back(m);
         return sync_observation.result(fastlivo_sync::OnlyLoSelected, true);
-        break;
     }
 
     default: {
@@ -449,13 +413,9 @@ bool LIVMapper::sync_packages(LidarMeasureGroup &meas) {
         return sync_observation.result(fastlivo_sync::InvalidMode, false);
     }
     }
-    RCLCPP_ERROR(this->node->get_logger(), "out sync");
 }
 
-// Ingress packet kinds: 0 = propagation tick, 1 = IMU, 2 = LiDAR cloud,
-// 3 = image. admit() assigns a global sequence and commit_ingress() replays
-// that admitted order on the owner thread. The sequence reflects actual
-// admission timing; it is not independent of receiver-thread scheduling.
+// 传播、IMU、点云和图像依次编号 0 到 3，所有者按实际接收准入顺序提交。
 void LIVMapper::admit_ingress(const std::shared_ptr<IngressPacket> &p) {
     p->raw_enqueue_wall_ns = pipeline_wall();
     if (p->kind < 2)
@@ -769,8 +729,7 @@ void LIVMapper::commit_ingress() {
 }
 void LIVMapper::stop_ingress(bool normal) {
     pending_pair.retire(PendingLivoPair::Aborted);
-    // 入口停机的同一刻终止仍待配对的表面扫描，避免拖到下一次扫描或析构才收尾。
-    closePendingSurfaceScan(false, nullptr, false, "stop_ingress");
+    pending_frame_.reset();
     if (!ingress_started || ingress_stopped)
         return;
     ingress_stopped = true;

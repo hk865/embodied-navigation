@@ -10,7 +10,8 @@ void LiveSurfaceFrame::prepare(const Snapshot *snapshot, int64_t scan_ns) {
     // 发布暂停、时间轴回退或未完成初始化时，不让旧坐标修正污染当前扫描。
     constexpr int64_t max_age_ns = 1'000'000'000;
     if (!snapshot || !snapshot->generation || snapshot->as_of_ns < 0 ||
-        scan_ns < snapshot->as_of_ns || scan_ns - snapshot->as_of_ns > max_age_ns)
+        scan_ns < snapshot->as_of_ns || scan_ns - snapshot->as_of_ns > max_age_ns ||
+        (snapshot->health_flags & live_map_shm::kHealthTransformInvalid))
         return;
     const Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>> transform(
         snapshot->T_world_odom.data());
@@ -21,7 +22,9 @@ void LiveSurfaceFrame::prepare(const Snapshot *snapshot, int64_t scan_ns) {
         return;
     scan_ns_ = scan_ns;
     for (const auto &box : snapshot->dynamic_boxes) {
-        if (box.valid_until_ns < 0 || scan_ns <= box.valid_until_ns) {
+        // 动态框与降采样前的过滤共用 500 毫秒有效期，历史静态平面仍沿用原时限。
+        if (scan_ns - snapshot->as_of_ns <= 500'000'000 &&
+            (box.valid_until_ns == -1 || scan_ns <= box.valid_until_ns)) {
             boxes_ = snapshot;
             break;
         }
@@ -58,7 +61,7 @@ void LiveSurfaceFrame::prepare(const Snapshot *snapshot, int64_t scan_ns) {
 }
 
 std::optional<LiveSurfaceFrame::Factor>
-LiveSurfaceFrame::match(const Vec &point_odom, std::unordered_set<uint64_t> &groups) const {
+LiveSurfaceFrame::match(const Vec &point_odom) const {
     if (excluded(point_odom)) return std::nullopt;
     // 与后端面片一致性门相同的 6 cm 残差上限。投影到原始世界系边界，
     // 避免旋转 AABB 后再取轴对齐包围盒导致角部误命中，也允许零厚度面片。
@@ -75,15 +78,14 @@ LiveSurfaceFrame::match(const Vec &point_odom, std::unordered_set<uint64_t> &gro
         selected = &plane;
         best = residual;
     }
-    if (!selected || groups.count(selected->group)) return std::nullopt;
+    if (!selected) return std::nullopt;
     const Vec delta = point_odom - selected->center;
     const Vec jacobian(delta.dot(selected->tangent_u), delta.dot(selected->tangent_v), -1);
     const double variance = jacobian.dot(selected->covariance * jacobian);
     if (!std::isfinite(variance) || variance < 0.0) return std::nullopt;
-    groups.insert(selected->group);
     // 即使上游未知协方差编码为零，也保留 6 cm 标准差下限，防止历史面压过当前测量。
     return Factor{selected->normal, selected->center, selected->offset, best,
-                  (variance + max_residual_m * max_residual_m) / selected->confidence};
+                  (variance + max_residual_m * max_residual_m) / selected->confidence, selected->group};
 }
 
 }

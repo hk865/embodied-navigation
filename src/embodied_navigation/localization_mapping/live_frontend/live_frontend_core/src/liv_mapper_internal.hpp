@@ -18,8 +18,6 @@ which is included as part of this source code package.
 #include "LIVMapper.h"
 #include "dynamic_exclusion.h"
 #include "visual_iteration.h"
-#include "visual_snapshot.h"
-#include "multicamera_native.h"
 #include <algorithm>
 #include <unordered_set>
 #include <cstdio>

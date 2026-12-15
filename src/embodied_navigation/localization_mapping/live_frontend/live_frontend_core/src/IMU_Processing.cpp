@@ -275,7 +275,6 @@ void ImuProcess::Forward_without_imu(LidarMeasureGroup &meas, StatesGroup &state
 
         V3D P_compensate =  R_jk * P_j + p_jk;
 
-        /// save Undistorted points and their rotation
         it_pcl->x = P_compensate(0);
         it_pcl->y = P_compensate(1);
         it_pcl->z = P_compensate(2);
@@ -328,6 +327,9 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
   // printf("[ IMU ] last propagation end time: %lf \n", lidar_meas.last_lio_update_time);
   if (lidar_meas.lio_vio_flg == LIO)
   {
+    // 上一段若没有激光点会提前返回，不能保留旧区间的反向补偿轨迹。
+    IMUpose.clear();
+    measured_returns.assign(lidar_meas.pcl_proc_cur->size(), DeskewedReturn{});
     pcl_wait_proc.resize(lidar_meas.pcl_proc_cur->points.size());
     pcl_wait_proc = *(lidar_meas.pcl_proc_cur);
     lidar_meas.lidar_scan_index_now = 0;
@@ -409,8 +411,10 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
       if (stamp2Sec(head->header.stamp) < prop_beg_time)
       {
         // printf("00 \n");
-        dt = stamp2Sec(tail->header.stamp) - last_prop_end_time;
-        offs_t = stamp2Sec(tail->header.stamp) - prop_beg_time;
+        // 仅一个新样本时同一段同时覆盖首尾，末端仍须落在本帧目标时刻。
+        const double end = i == v_imu.size() - 2 ? prop_end_time : stamp2Sec(tail->header.stamp);
+        dt = end - prop_beg_time;
+        offs_t = dt;
       }
       else if (i != v_imu.size() - 2)
       {
@@ -610,7 +614,13 @@ void ImuProcess::UndistortPcl(LidarMeasureGroup &lidar_meas, StatesGroup &state_
         // Lid_offset_to_IMU) + T_ei) - Lid_offset_to_IMU);
         V3D P_compensate = (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
 
-        /// save Undistorted points and their rotation
+        // 复用本次反向补偿的同一位姿与外参，保留束在目标 IMU 系的起止点。
+        auto &ray = measured_returns[it_pcl - pcl_wait_proc.points.begin()];
+        ray.stamp_ns = std::llround((prop_beg_time + it_pcl->curvature / 1000.) * 1e9);
+        ray.origin_I = state_inout.rot_end.transpose() * (R_i * Lid_offset_to_IMU + T_ei);
+        ray.hit_I = Lid_rot_to_IMU * P_compensate + Lid_offset_to_IMU;
+        ray.valid = ray.origin_I.allFinite() && ray.hit_I.allFinite();
+
         it_pcl->x = P_compensate(0);
         it_pcl->y = P_compensate(1);
         it_pcl->z = P_compensate(2);

@@ -67,6 +67,8 @@ Cluster10d::GeometrySummary Cluster10d::eigen_geometry(uint32_t min_points) cons
     out.valid = true;
     out.centroid = mu;
     out.normal = solver.eigenvectors().col(0).normalized();
+    out.tangent_v1 = solver.eigenvectors().col(1).normalized();
+    out.tangent_v2 = solver.eigenvectors().col(2).normalized();
     out.eigenvalues_asc = evals;
     out.spectral_gap = std::max(0.0, evals(1) - evals(0));
     return out;

@@ -11,6 +11,7 @@ which is included as part of this source code package.
 */
 
 #include "liv_mapper_internal.hpp"
+#include <utility>
 
 LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     : node(node ? node : std::make_shared<rclcpp::Node>(node_name)), extT(0, 0, 0),
@@ -56,10 +57,12 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
                                     !require_complete_imu || p_pre->N_SCANS != 32 ||
                                     lidar_time_offset != 0.0))
         throw std::runtime_error("Complete scan requires OS1 32-line LIVO, same-pair, complete IMU and original LiDAR time");
-    VoxelMapConfig voxel_config;
-    loadVoxelConfig(this->node, voxel_config);
+    if (img_en && !require_complete_imu) {
+        RCLCPP_WARN(node->get_logger(), "Unified LIVO waits for IMU coverage at image time");
+        require_complete_imu = true;
+    }
+    loadVoxelConfig(this->node, voxel_config_);
 
-    visual_sub_map.reset(new PointCloudXYZI());
     feats_undistort.reset(new PointCloudXYZI());
     feats_down_body.reset(new PointCloudXYZI());
     feats_down_world.reset(new PointCloudXYZI());
@@ -67,60 +70,127 @@ LIVMapper::LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name)
     pcl_wait_pub.reset(new PointCloudXYZI());
     pcl_wait_save.reset(new PointCloudXYZRGB());
     pcl_wait_save_intensity.reset(new PointCloudXYZI());
-    voxelmap_manager.reset(new VoxelMapManager(voxel_config, voxel_map));
-    // 将 readParameters 阶段读取的统一地图门控与动静分流参数注入已构造的 VoxelMapManager。
-    voxelmap_manager->unified_selection_enabled_ = unified_selection_enabled_;
-    voxelmap_manager->unified_selection_cfg_.max_selected = unified_max_selected_;
-    voxelmap_manager->unified_selection_cfg_.chi2_gate = unified_chi2_gate_;
-    voxelmap_manager->unified_dynamic_split_enabled_ = unified_dynamic_split_enabled_;
-    {
-        embodied_navigation::unified_map::UnifiedMapConfig rev_cfg;
-        rev_cfg.max_surfaces = 6000;
-        rev_cfg.retain_radius_m = 30.0;
-        rev_cfg.store_raw_points = false;
-        voxelmap_manager->unified_reversible_map_.set_config(rev_cfg);
+
+    initializeComponents(this->node);
+
+    // 构造唯一统一前端可逆地图与单一先验估计器。所有参数在这里完成有限性、
+    // 相互约束与安全下限校验，避免非法外部配置静默污染在线估计。
+    using namespace embodied_navigation::live_frontend;
+    const auto finite_nonnegative = [&](const char *name) {
+        const double value = this->node->get_parameter(name).as_double();
+        if (!std::isfinite(value) || value < 0.0)
+            throw std::invalid_argument(std::string(name) + " must be finite and nonnegative");
+        return value;
+    };
+    const auto positive = [&](const char *name) {
+        const double value = finite_nonnegative(name);
+        if (value <= 0.0) throw std::invalid_argument(std::string(name) + " must be positive");
+        return value;
+    };
+    const auto int_at_least = [&](const char *name, int64_t minimum) {
+        const int64_t value = this->node->get_parameter(name).as_int();
+        if (value < minimum)
+            throw std::invalid_argument(std::string(name) + " must be >= " + std::to_string(minimum));
+        return value;
+    };
+
+    UnifiedFrontendMapConfig map_cfg;
+    map_cfg.voxel_size_m = positive("lio.voxel_size");
+    if (map_cfg.voxel_size_m < 0.05) throw std::invalid_argument("lio.voxel_size must be >= 0.05");
+    map_cfg.ray_max_range_m = finite_nonnegative("lio.ray_max_range_m");
+    map_cfg.ray_angular_resolution_rad = finite_nonnegative("lio.ray_angular_resolution_rad");
+    const bool free_ray_enabled =
+        map_cfg.ray_max_range_m > 0.0 && map_cfg.ray_angular_resolution_rad > 0.0;
+    if (!free_ray_enabled) {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[UNIFIED_FRONTEND] free-ray eviction disabled: lio.ray_max_range_m=%.3f "
+                    "lio.ray_angular_resolution_rad=%.6f (both must be positive)",
+                    map_cfg.ray_max_range_m, map_cfg.ray_angular_resolution_rad);
+        // 量程或角间隔任一未知即整体关闭，禁止只凭单边参数退役历史面。
+        map_cfg.ray_max_range_m = 0.0;
+        map_cfg.ray_angular_resolution_rad = 0.0;
     }
-    vio_manager.reset(new VIOManager());
-    root_dir = ROOT_DIR;
+    map_cfg.max_slots_per_voxel =
+        static_cast<uint32_t>(int_at_least("unified_map.max_slots_per_voxel", 1));
+    map_cfg.max_active_surfaces =
+        static_cast<size_t>(int_at_least("unified_map.max_active_surfaces", 1));
+    map_cfg.local_window_radius_m = finite_nonnegative("unified_map.local_window_radius_m");
+    map_cfg.min_plane_points = static_cast<uint32_t>(int_at_least("unified_map.min_plane_points", 3));
+    map_cfg.max_plane_thickness_m = positive("unified_map.max_plane_thickness_m");
+    map_cfg.min_second_span_m = finite_nonnegative("unified_map.min_second_span_m");
+    map_cfg.min_spectral_gap = finite_nonnegative("unified_map.min_spectral_gap");
+    map_cfg.curvature_eps_m = finite_nonnegative("unified_map.curvature_eps_m");
+    map_cfg.freeze_min_points = static_cast<uint32_t>(int_at_least("unified_map.freeze_min_points", 1));
+    map_cfg.support_margin_m = finite_nonnegative("unified_map.support_margin_m");
+    map_cfg.active_min_hits = static_cast<uint32_t>(int_at_least("unified_map.active_min_hits", 1));
+    map_cfg.verify_min_hits = static_cast<uint32_t>(int_at_least("unified_map.verify_min_hits", 1));
+    if (map_cfg.verify_min_hits < map_cfg.active_min_hits)
+        throw std::invalid_argument("unified_map.verify_min_hits must be >= active_min_hits");
+    map_cfg.verify_span_ns = int_at_least("unified_map.verify_span_ns", 0);
+    map_cfg.active_cov_inflation = positive("unified_map.active_cov_inflation");
+    if (map_cfg.active_cov_inflation < 1.0)
+        throw std::invalid_argument("unified_map.active_cov_inflation must be >= 1.0");
+    map_cfg.occlusion_margin_m = finite_nonnegative("unified_map.occlusion_margin_m");
+    map_cfg.min_pass_cos = finite_nonnegative("unified_map.min_pass_cos");
+    if (map_cfg.min_pass_cos > 1.0)
+        throw std::invalid_argument("unified_map.min_pass_cos must be <= 1.0");
+    map_cfg.min_clear_range_m = finite_nonnegative("unified_map.min_clear_range_m");
+    if (free_ray_enabled && map_cfg.min_clear_range_m >= map_cfg.ray_max_range_m)
+        throw std::invalid_argument("unified_map.min_clear_range_m must be < lio.ray_max_range_m");
+    map_cfg.dispute_passes = static_cast<uint32_t>(int_at_least("unified_map.dispute_passes", 1));
+    map_cfg.archive_passes = static_cast<uint32_t>(int_at_least("unified_map.archive_passes", 1));
+    if (map_cfg.archive_passes < map_cfg.dispute_passes)
+        throw std::invalid_argument("unified_map.archive_passes must be >= dispute_passes");
+    map_cfg.max_texel_footprint_px = finite_nonnegative("unified_map.max_texel_footprint_px");
+    map_cfg.min_texel_grid = static_cast<int>(int_at_least("unified_map.min_texel_grid", 1));
+    map_cfg.max_texel_grid = static_cast<int>(int_at_least("unified_map.max_texel_grid", 1));
+    if (map_cfg.min_texel_grid > map_cfg.max_texel_grid)
+        throw std::invalid_argument("unified_map.min_texel_grid must be <= max_texel_grid");
+    unified_map_ = std::make_unique<UnifiedFrontendMap>(map_cfg);
+
+    UnifiedFrontendEstimatorConfig est_cfg;
+    est_cfg.max_iterations = static_cast<int>(int_at_least("unified_map.max_iterations", 1));
+    est_cfg.rot_converge_deg = finite_nonnegative("unified_map.rot_converge_deg");
+    est_cfg.trans_converge_cm = finite_nonnegative("unified_map.trans_converge_cm");
+    est_cfg.scale_l0_m = positive("unified_map.scale_l0_m");
+    est_cfg.chi2_gate = unified_chi2_gate_;
+    est_cfg.info_threshold = finite_nonnegative("unified_map.info_threshold");
+    est_cfg.min_marginal_gain = finite_nonnegative("unified_map.min_marginal_gain");
+    est_cfg.max_selected_surfaces =
+        static_cast<size_t>(int_at_least("unified_map.max_selected_surfaces", 1));
+    est_cfg.max_selected_lidar_pts = unified_max_selected_;
+    est_cfg.huber_delta_lidar_sigma = positive("unified_map.huber_delta_lidar_sigma");
+    est_cfg.huber_delta_visual_sigma = positive("unified_map.huber_delta_visual_sigma");
+    est_cfg.exposure_estimate_en = exposure_estimate_en;
+    est_cfg.zupt_enabled = unified_zupt_enabled_ && control_soft_zupt_enabled;
+    est_cfg.selection_enabled = unified_selection_enabled_;
+    est_cfg.dynamic_split_enabled = unified_dynamic_split_enabled_;
+    est_cfg.visual = visual_cfg_;
+    est_cfg.default_model_sigma_m = finite_nonnegative("unified_map.default_model_sigma_m");
+    est_cfg.visual_selection.scale_l0_m = est_cfg.scale_l0_m;
+    est_cfg.visual_selection.min_grad_norm = finite_nonnegative("unified_map.visual_min_grad_norm");
+    est_cfg.visual_selection.min_weak_score = finite_nonnegative("unified_map.visual_min_weak_score");
+    est_cfg.visual_selection.base_budget =
+        static_cast<size_t>(int_at_least("unified_map.visual_base_budget", 0));
+    est_cfg.visual_selection.degeneracy_extra_budget =
+        static_cast<size_t>(int_at_least("unified_map.visual_degeneracy_extra_budget", 0));
+    est_cfg.visual_selection.grid_cell_px =
+        static_cast<int>(int_at_least("unified_map.visual_grid_cell_px", 1));
+    est_cfg.visual_selection.max_per_surface =
+        static_cast<size_t>(int_at_least("unified_map.visual_max_per_surface", 1));
+    unified_estimator_ = std::make_unique<UnifiedFrontendEstimator>(est_cfg);
+    RCLCPP_INFO(this->node->get_logger(),
+                "[UNIFIED_FRONTEND] voxel=%.3f slots=%u window=%.1fm free_ray=%d selection=%d "
+                "selected=%zu chi2=%.2f max_iter=%d visual_budget=%zu+%zu",
+                map_cfg.voxel_size_m, map_cfg.max_slots_per_voxel, map_cfg.local_window_radius_m,
+                int(free_ray_enabled), int(est_cfg.selection_enabled), est_cfg.max_selected_lidar_pts,
+                est_cfg.chi2_gate, est_cfg.max_iterations, est_cfg.visual_selection.base_budget,
+                est_cfg.visual_selection.degeneracy_extra_budget);
+
     initializeFiles();
-    initializeComponents(this->node); // initialize components errors
     initializeBackendSnapshots();
     path.header.stamp = this->node->now();
     path.header.frame_id = odom_frame;
-}
-
-LIVMapper::~LIVMapper() {
-    // 关停前终止仍待配对的扫描，避免钩子实现留下悬挂状态。
-    closePendingSurfaceScan(false, nullptr, false, "shutdown");
-    if (this->node && (lvft_fused_frames_ > 0 || !frontend_features_shm_path.empty())) {
-        RCLCPP_INFO(this->node->get_logger(),
-                    "[LVFT_FUSION] summary fused_frames=%zu total_priors=%zu",
-                    lvft_fused_frames_, lvft_fused_priors_);
-    }
-    if (this->node && voxelmap_manager && voxelmap_manager->unified_frames_ > 0) {
-        const double nf = static_cast<double>(voxelmap_manager->unified_frames_);
-        const auto rev_sum = voxelmap_manager->unified_reversible_map_.lifecycle_summary();
-        RCLCPP_INFO(
-            this->node->get_logger(),
-            "[UNIFIED_MAP_CORE] summary frames=%zu well_cond=%zu cov_deficit=%zu true_deg=%zu "
-            "avg_cand=%.1f avg_gated_out=%.1f avg_sel=%.1f zupt_fired=%zu zupt_cv_blocked=%zu "
-            "pre_dyn_box=%zu dyn_box=%zu dyn_ray=%zu dyn_nis=%zu static_kept=%zu ghost_evicted=%zu "
-            "rev_kfs=%zu rev_verified=%zu rev_active=%zu rev_disputed=%zu rev_archived=%zu",
-            voxelmap_manager->unified_frames_, voxelmap_manager->unified_well_cond_,
-            voxelmap_manager->unified_cov_deficit_, voxelmap_manager->unified_true_deg_,
-            voxelmap_manager->unified_total_cand_ / nf,
-            voxelmap_manager->unified_total_gated_out_ / nf,
-            voxelmap_manager->unified_total_sel_ / nf, unified_zupt_fired_,
-            unified_zupt_cv_blocked_, voxelmap_manager->pre_dyn_box_pts_,
-            voxelmap_manager->dyn_box_pts_, voxelmap_manager->dyn_ray_pts_,
-            voxelmap_manager->dyn_nis_pts_, voxelmap_manager->static_kept_pts_,
-            voxelmap_manager->ghost_planes_evicted_, rev_sum.keyframes, rev_sum.verified,
-            rev_sum.active, rev_sum.disputed, rev_sum.archived);
-    }
-    try {
-        stop_ingress(false);
-    } catch (...) {
-    }
 }
 
 void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
@@ -134,7 +204,9 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<bool>("common.allow_lio_only", false);
     this->node->declare_parameter<bool>("common.allow_ouster_lidar", false);
     complete_scan_watermark = this->node->declare_parameter<bool>("common.complete_scan_watermark", false);
-    same_pair_vio_handoff = this->node->declare_parameter<bool>("common.same_pair_vio_handoff", false);
+    // 旧配置仍可加载。联合估计没有允许跨帧交接的路径。
+    if (!this->node->declare_parameter<bool>("common.same_pair_vio_handoff", true))
+        RCLCPP_WARN(node->get_logger(), "Unified LIVO always requires same-pair handoff");
     // Explicit source-cache hard limits. Zero preserves existing configurations;
     // the RTX configuration opts in. Never evict unconsumed sensor evidence.
     for (const auto *name : {"common.max_buffered_images", "common.max_buffered_imu",
@@ -224,7 +296,7 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<std::string>("publish.odom_frame", "camera_init");
     this->node->declare_parameter<std::string>("publish.child_frame", "aft_mapped");
 
-    // ---- GPS / Ground Truth Fusion ----
+    // 仅识别旧参数，禁止从真值订阅或更新。
     this->node->declare_parameter<bool>("common.use_gps", false);
     this->node->declare_parameter<double>("common.gps_cov", 0.01);
 
@@ -239,6 +311,56 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->declare_parameter<double>("unified_map.chi2_gate", 16.0);
     this->node->declare_parameter<bool>("unified_map.zupt_enabled", false);
     this->node->declare_parameter<bool>("unified_map.dynamic_split_enabled", true);
+    // 统一前端地图与联合估计器参数。旧 YAML 无需新增键；未配置时使用与
+    // UnifiedFrontendMapConfig / UnifiedFrontendEstimatorConfig 一致的默认值。
+    const std::pair<const char *, int64_t> unified_int_defaults[] = {
+        {"unified_map.max_slots_per_voxel", 8},
+        {"unified_map.max_active_surfaces", 8000},
+        {"unified_map.min_plane_points", 5},
+        {"unified_map.freeze_min_points", 50},
+        {"unified_map.active_min_hits", 2},
+        {"unified_map.verify_min_hits", 3},
+        {"unified_map.verify_span_ns", 500000000},
+        {"unified_map.dispute_passes", 1},
+        {"unified_map.archive_passes", 2},
+        {"unified_map.min_texel_grid", 8},
+        {"unified_map.max_texel_grid", 64},
+        {"unified_map.max_iterations", 8},
+        {"unified_map.max_selected_surfaces", 64},
+        {"unified_map.visual_base_budget", 8},
+        {"unified_map.visual_degeneracy_extra_budget", 24},
+        {"unified_map.visual_grid_cell_px", 64},
+        {"unified_map.visual_max_per_surface", 4},
+    };
+    for (const auto &[name, value] : unified_int_defaults)
+        this->node->declare_parameter<int64_t>(name, value);
+    const std::pair<const char *, double> unified_double_defaults[] = {
+        {"lio.ray_max_range_m", 0.0},
+        {"lio.ray_angular_resolution_rad", 0.0},
+        {"unified_map.local_window_radius_m", 45.0},
+        {"unified_map.max_plane_thickness_m", 0.08},
+        {"unified_map.min_second_span_m", 0.05},
+        {"unified_map.min_spectral_gap", 1e-4},
+        {"unified_map.curvature_eps_m", 0.01},
+        {"unified_map.support_margin_m", 0.05},
+        {"unified_map.active_cov_inflation", 4.0},
+        {"unified_map.occlusion_margin_m", 0.25},
+        {"unified_map.min_pass_cos", 0.20},
+        {"unified_map.min_clear_range_m", 0.30},
+        {"unified_map.max_texel_footprint_px", 4.0},
+        {"unified_map.rot_converge_deg", 0.01},
+        {"unified_map.trans_converge_cm", 0.015},
+        {"unified_map.scale_l0_m", 2.0},
+        {"unified_map.info_threshold", 20.0},
+        {"unified_map.min_marginal_gain", 1e-4},
+        {"unified_map.huber_delta_lidar_sigma", 3.0},
+        {"unified_map.huber_delta_visual_sigma", 3.0},
+        {"unified_map.default_model_sigma_m", 0.01},
+        {"unified_map.visual_min_grad_norm", 2.0},
+        {"unified_map.visual_min_weak_score", 1e-2},
+    };
+    for (const auto &[name, value] : unified_double_defaults)
+        this->node->declare_parameter<double>(name, value);
 
     // get parameter
     this->node->get_parameter("common.lid_topic", lid_topic);
@@ -314,7 +436,6 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
 
     // GPS / ground truth fusion
     this->node->get_parameter("common.use_gps", use_gps);
-    this->node->get_parameter("common.gps_cov", gps_cov);
 
     this->node->get_parameter("control.cmd_vel_topic", cmd_vel_topic);
     this->node->get_parameter("control.soft_zupt_enabled", control_soft_zupt_enabled);
@@ -330,8 +451,10 @@ void LIVMapper::readParameters(rclcpp::Node::SharedPtr &node) {
     this->node->get_parameter("unified_map.zupt_enabled", unified_zupt_enabled_);
     this->node->get_parameter("unified_map.dynamic_split_enabled", unified_dynamic_split_enabled_);
     unified_selection_enabled_ = unified_sel_en;
-    unified_max_selected_ = static_cast<size_t>(std::max(32, unified_max_sel));
-    unified_chi2_gate_ = std::max(4.0, unified_chi2);
+    if (unified_max_sel < 1 || !std::isfinite(unified_chi2) || unified_chi2 <= 0.0)
+        throw std::invalid_argument("invalid unified_map.max_selected or unified_map.chi2_gate");
+    unified_max_selected_ = static_cast<size_t>(unified_max_sel);
+    unified_chi2_gate_ = unified_chi2;
     if (!(std::isfinite(control_divergence_window_s) && control_divergence_window_s > 0. &&
           std::isfinite(control_residual_divergence_mps) && control_residual_divergence_mps > 0.))
         throw std::invalid_argument("invalid control divergence threshold or window");
@@ -341,39 +464,64 @@ void LIVMapper::initializeComponents(rclcpp::Node::SharedPtr &node) {
     downSizeFilterSurf.setLeafSize(filter_size_surf_min, filter_size_surf_min,
                                    filter_size_surf_min);
 
-    // extrinT.assign({0.04165, 0.02326, -0.0284});
-    // extrinR.assign({1, 0, 0, 0, 1, 0, 0, 0, 1});
-    // cameraextrinT.assign({0.0194384, 0.104689,-0.0251952});
-    // cameraextrinR.assign({0.00610193,-0.999863,-0.0154172,-0.00615449,0.0153796,-0.999863,0.999962,0.00619598,-0.0060598});
-
+    // 缺省参数是空数组。拒绝越界读取及相机标定缺失时静默退回单位外参。
+    if (extrinT.size() != 3 || extrinR.size() != 9 ||
+        (img_en && (cameraextrinT.size() != 3 || cameraextrinR.size() != 9)))
+        throw std::invalid_argument("invalid LiDAR/IMU or camera extrinsics");
     extT << VEC_FROM_ARRAY(extrinT);
     extR << MAT_FROM_ARRAY(extrinR);
 
-    voxelmap_manager->extT_ << VEC_FROM_ARRAY(extrinT);
-    voxelmap_manager->extR_ << MAT_FROM_ARRAY(extrinR);
-
+    // 无效标定会污染首帧候选，必须在进入去畸变前拒绝。
+    if (!extT.allFinite() || !extR.isUnitary(1e-3) || !(extR.determinant() > 0.))
+        throw std::invalid_argument("invalid LiDAR to IMU transform");
+    // 消除配置浮点舍入造成的微小正交偏差，避免下游 SO(3) 断言中止。
+    extR = Eigen::Quaterniond(extR).normalized().toRotationMatrix();
     if (img_en) {
-        if (!vk::camera_loader::loadFromRosNs(this->node, "parameter_blackboard", vio_manager->cam))
+        // 加载器只查询已声明的本地畸变系数，且未知型号会回退到示例针孔标定。
+        const auto &overrides = node->get_node_parameters_interface()->get_parameter_overrides();
+        for (const auto &[name, value] : overrides) {
+            if ((name.rfind("cam_", 0) == 0 || name == "scale" ||
+                 name.rfind("parameter_blackboard.", 0) == 0) && !node->has_parameter(name))
+                node->declare_parameter(name, value);
+        }
+        const auto model = vk::getRemoteParam<std::string>(node, "parameter_blackboard", "cam_model", "");
+        if (model != "Pinhole" && model != "Ocam" && model != "EquidistantCamera" &&
+            model != "PolynomialCamera" && model != "ATAN")
+            throw std::invalid_argument("missing or unknown camera model");
+        vk::AbstractCamera *camera = nullptr;
+        if (!vk::camera_loader::loadFromRosNs(node, "parameter_blackboard", camera))
             throw std::runtime_error("Camera model not correctly specified.");
+        visual_cam_.reset(camera);
 
-        vio_manager->grid_size = grid_size;
-        vio_manager->patch_size = patch_size;
-        vio_manager->outlier_threshold = outlier_threshold;
-        vio_manager->setImuToLidarExtrinsic(extT, extR);
-        vio_manager->setLidarToCameraExtrinsic(cameraextrinR, cameraextrinT);
-        vio_manager->state = &_state;
-        vio_manager->state_propagat = &state_propagat;
-        vio_manager->max_iterations = max_iterations;
-        vio_manager->img_point_cov = IMG_POINT_COV;
-        vio_manager->normal_en = normal_en;
-        vio_manager->inverse_composition_en = inverse_composition_en;
-        vio_manager->raycast_en = raycast_en;
-        vio_manager->grid_n_width = grid_n_width;
-        vio_manager->grid_n_height = grid_n_height;
-        vio_manager->patch_pyrimid_level = patch_pyrimid_level;
-        vio_manager->exposure_estimate_en = exposure_estimate_en;
-        vio_manager->colmap_output_en = colmap_output_en;
-        vio_manager->initializeVIO();
+        cam_fx_ = visual_cam_->fx();
+        cam_fy_ = visual_cam_->fy();
+        cam_cx_ = visual_cam_->cx();
+        cam_cy_ = visual_cam_->cy();
+        const M3D R_L_I = extR.transpose();
+        const V3D t_L_I = -extR.transpose() * extT;
+        M3D R_C_L;
+        V3D t_C_L;
+        R_C_L << MAT_FROM_ARRAY(cameraextrinR);
+        t_C_L << VEC_FROM_ARRAY(cameraextrinT);
+        if (!t_C_L.allFinite() || !R_C_L.isUnitary(1e-3) || !(R_C_L.determinant() > 0.) ||
+            !(cam_fx_ > 0. && cam_fy_ > 0.) || !std::isfinite(cam_fx_) || !std::isfinite(cam_fy_) ||
+            !std::isfinite(cam_cx_) || !std::isfinite(cam_cy_))
+            throw std::invalid_argument("invalid camera calibration");
+        R_C_I_ = Eigen::Quaterniond(R_C_L * R_L_I).normalized().toRotationMatrix();
+        t_C_I_ = R_C_L * t_L_I + t_C_L;
+
+        visual_cfg_.grid_size = grid_size;
+        visual_cfg_.grid_n_height = grid_n_height;
+        visual_cfg_.patch_pyramid_level = patch_pyrimid_level;
+        visual_cfg_.patch_size = patch_size;
+        visual_cfg_.max_iterations = max_iterations;
+        visual_cfg_.img_point_cov = IMG_POINT_COV;
+        visual_cfg_.outlier_threshold = outlier_threshold;
+        visual_cfg_.normal_en = normal_en;
+        visual_cfg_.inverse_composition_en = inverse_composition_en;
+        visual_cfg_.exposure_estimate_en = exposure_estimate_en;
+        visual_cfg_.raycast_en = raycast_en;
+        visual_cfg_.colmap_output_en = colmap_output_en;
     }
 
     p_imu->set_extrinsic(extT, extR);
@@ -422,10 +570,6 @@ void LIVMapper::initializeFiles() {
         return;
     }
 
-    if (std::getenv("FASTLIVO_DISABLE_STATE_LOG") &&
-        std::string(std::getenv("FASTLIVO_DISABLE_STATE_LOG")) == "1")
-        return;
-
     auto ensure_output_directory = [this](const std::filesystem::path &directory,
                                           const char *output_name) {
         std::error_code error;
@@ -446,29 +590,15 @@ void LIVMapper::initializeFiles() {
     if (pose_output_en)
         ensure_output_directory(log_dir / "result", "pose");
 
-    if (pcd_save_en && colmap_output_en) {
-        const std::string folderPath = std::string(ROOT_DIR) + "/scripts/colmap_output.sh";
-
-        std::string chmodCommand = "chmod +x " + folderPath;
-
-        int chmodRet = system(chmodCommand.c_str());
-        if (chmodRet != 0) {
-            std::cerr << "Failed to set execute permissions for the script." << std::endl;
-            return;
-        }
-
-        int executionRet = system(folderPath.c_str());
-        if (executionRet != 0) {
-            std::cerr << "Failed to execute the script." << std::endl;
-            return;
-        }
-    }
-    if (colmap_output_en)
-        fout_points.open(std::string(ROOT_DIR) + "Log/Colmap/sparse/0/points3D.txt", std::ios::out);
+    if (colmap_output_en && ensure_output_directory(log_dir / "Colmap/sparse/0", "COLMAP"))
+        fout_points.open(log_dir / "Colmap/sparse/0/points3D.txt", std::ios::out);
     if (pcd_save_en)
-        fout_lidar_pos.open(std::string(ROOT_DIR) + "Log/pcd/lidar_poses.txt", std::ios::out);
+        fout_lidar_pos.open(log_dir / "pcd/lidar_poses.txt", std::ios::out);
     if (img_save_en)
-        fout_visual_pos.open(std::string(ROOT_DIR) + "Log/image/image_poses.txt", std::ios::out);
+        fout_visual_pos.open(log_dir / "image/image_poses.txt", std::ios::out);
+    if (std::getenv("FASTLIVO_DISABLE_STATE_LOG") &&
+        std::string(std::getenv("FASTLIVO_DISABLE_STATE_LOG")) == "1")
+        return;
     fout_pre.open((log_dir / "mat_pre.txt").string(), std::ios::out);
     fout_out.open((log_dir / "mat_out.txt").string(), std::ios::out);
     RCLCPP_INFO(node->get_logger(), "[DEMO_LOG] directory=%s", log_dir.c_str());
@@ -513,12 +643,6 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
         sub_img = this->node->create_subscription<sensor_msgs::msg::Image>(
             img_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(4),
             std::bind(&LIVMapper::receive_image, this, std::placeholders::_1));
-    }
-    if (use_gps) {
-        sub_gps = this->node->create_subscription<nav_msgs::msg::Odometry>(
-            "/ground_truth/odometry", 10,
-            std::bind(&LIVMapper::gps_cbk, this, std::placeholders::_1));
-        RCLCPP_INFO(this->node->get_logger(), "[ GPS ] GPS/ground-truth fusion ENABLED");
     }
     pubControlHealth = this->node->create_publisher<std_msgs::msg::String>("/dynanav/control/health", 10);
     sub_executed_cmd = this->node->create_subscription<geometry_msgs::msg::TwistStamped>(
@@ -581,7 +705,7 @@ void LIVMapper::initializeSubscribersAndPublishers(rclcpp::Node::SharedPtr &node
         this->node->create_publisher<nav_msgs::msg::Odometry>("/LIVO2/imu_propagate", 10000);
     imu_prop_timer =
         this->node->create_wall_timer(0.004s, std::bind(&LIVMapper::receive_tick, this));
-    voxelmap_manager->voxel_map_pub_ =
+    voxel_map_pub_ =
         this->node->create_publisher<visualization_msgs::msg::MarkerArray>("/planes", 10000);
 }
 
@@ -610,80 +734,28 @@ void LIVMapper::publishControlHealth(double scan_s, const live_control::Verdict 
     pubControlHealth->publish(health);
 }
 
-void LIVMapper::updateLiveControl() {
-    if (p_imu->imu_need_init) return;
+void LIVMapper::prepareLiveControl(LidarFrameInput &frame) {
     const double scan_s = LidarMeasures.last_lio_update_time;
-    std::optional<live_control::Command> command;
     {
         std::lock_guard<std::mutex> lock(mtx_cmd_vel);
-        command = commands_.at(scan_s, diag_receipt());
+        frame.command = commands_.at(scan_s, diag_receipt());
     }
-    // 必须检查零速量测注入前的残差，避免修正量本身掩盖失锁。
+    // 留下同戳的修正前检查，终态再由 on_vio 复核。该监视器不写滤波状态。
+    const auto &prior = frame.prior;
     const auto verdict = control_monitor_.on_lio(
-        scan_s, _state.pos_end, _state.rot_end.transpose() * _state.vel_end, command,
-        control_residual_divergence_mps, control_divergence_window_s, slam_mode_ == LIVO);
-    if (slam_mode_ != LIVO || verdict.degraded) publishControlHealth(scan_s, verdict);
+        scan_s, prior.pos_end, prior.rot_end.transpose() * prior.vel_end, frame.command,
+        control_residual_divergence_mps, control_divergence_window_s, true);
+    frame.control_allows_stationary = verdict.allow_stationary;
+    if (verdict.degraded) publishControlHealth(scan_s, verdict);
 
-    // 仅当去偏陀螺+比力一致、底盘无命令且 L/V 在可观方向测得零相对位移时才允许静止更新，防匀速误触发。
-    embodied_navigation::unified_map::StationaryObservation zupt_obs;
-    const auto &imu_vec = LidarMeasures.measures.back().imu;
+    // 在切换到无 IMU 的图像包前，按本次传播用过的真实样本构造静止窗口。
     const double scale = G_m_s2 / p_imu->IMU_mean_acc_norm;
-    if (!imu_vec.empty()) {
-        V3D mean_acc = V3D::Zero();
-        V3D mean_gyr = V3D::Zero();
-        for (const auto &sample : imu_vec) {
-            const auto &a = sample->linear_acceleration;
-            const auto &w = sample->angular_velocity;
-            mean_acc += V3D(a.x, a.y, a.z) * scale - _state.bias_a;
-            mean_gyr += V3D(w.x, w.y, w.z) - _state.bias_g;
-        }
-        const double inv_n = 1.0 / static_cast<double>(imu_vec.size());
-        zupt_obs.specific_force_debiased_mps2 = mean_acc * inv_n;
-        zupt_obs.gyro_debiased_rads = mean_gyr * inv_n;
-    }
-    if (command) {
-        zupt_obs.has_cmd_vel = true;
-        zupt_obs.cmd_vel_mps = command->body;
-    }
-    const double dt_lio = scan_s - prev_lio_stamp_s_;
-    zupt_obs.lv_observable =
-        (prev_lio_stamp_s_ >= 0.0 && dt_lio > 0.01 && dt_lio <= 0.5 && voxelmap_manager &&
-         voxelmap_manager->effct_feat_num_ >= 50 &&
-         voxelmap_manager->last_lidar_diag_.status ==
-             embodied_navigation::unified_map::ObservabilityStatus::WellConditioned);
-    zupt_obs.lv_rel_shift_m = zupt_obs.lv_observable ? (_state.pos_end - prev_lio_pos_).norm() : 0.0;
-    prev_lio_pos_ = _state.pos_end;
-    prev_lio_stamp_s_ = scan_s;
-
-    const auto zupt_dec = stationary_detector_.update(zupt_obs);
-    if (zupt_dec.velocity_uncertain) {
-        ++unified_zupt_cv_blocked_;
-    }
-
-    const bool allow_zupt_now =
-        verdict.allow_stationary || (unified_zupt_enabled_ && zupt_dec.is_stationary);
-    if (!control_soft_zupt_enabled || !allow_zupt_now) return;
-
-    live_control::StationaryWindow window;
-    for (const auto &sample : imu_vec) {
+    for (const auto &sample : LidarMeasures.measures.back().imu) {
         const auto &a = sample->linear_acceleration;
         const auto &w = sample->angular_velocity;
-        window.add(stamp2Sec(sample->header.stamp), V3D(a.x, a.y, a.z) * scale - _state.bias_a,
-                   V3D(w.x, w.y, w.z) - _state.bias_g);
-    }
-    if (!window.ready(scan_s)) return;
-    const auto correction = live_control::stationary_correction(
-        window.statistics(), _state.vel_end, _state.rot_end, _state.gravity, _state.cov,
-        ba_bg_est_en, gravity_est_en);
-    if (correction) {
-        ++unified_zupt_fired_;
-        // 原三标量 Exp 截断 1e-5 以下的角增量。静止微调也须与协方差重置完全一致。
-        auto increment = correction->delta;
-        _state.rot_end *= Sophus::SO3<double>::exp(increment.head<3>()).matrix();
-        increment.head<3>().setZero();
-        _state += increment;
-        _state.cov = correction->covariance;
-        voxelmap_manager->state_ = _state;
+        frame.imu_window.add(stamp2Sec(sample->header.stamp),
+                             V3D(a.x, a.y, a.z) * scale - prior.bias_a,
+                             V3D(w.x, w.y, w.z) - prior.bias_g);
     }
 }
 
@@ -691,9 +763,9 @@ void LIVMapper::savePCD() {
     if (pcd_save_en &&
         (pcl_wait_save->points.size() > 0 || pcl_wait_save_intensity->points.size() > 0) &&
         pcd_save_interval < 0) {
-        std::string raw_points_dir = std::string(ROOT_DIR) + "Log/pcd/all_raw_points.pcd";
+        std::string raw_points_dir = (log_directory / "pcd/all_raw_points.pcd").string();
         std::string downsampled_points_dir =
-            std::string(ROOT_DIR) + "Log/pcd/all_downsampled_points.pcd";
+            (log_directory / "pcd/all_downsampled_points.pcd").string();
         pcl::PCDWriter pcd_writer;
 
         if (img_en) {

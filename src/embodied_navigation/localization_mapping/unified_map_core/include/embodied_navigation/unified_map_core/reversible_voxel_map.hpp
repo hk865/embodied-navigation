@@ -3,6 +3,8 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -66,6 +68,10 @@ struct Cluster10d {
         Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
         Eigen::Vector3d eigenvalues_asc = Eigen::Vector3d::Zero();
         double spectral_gap = 0.0;
+        // PCA 切向主轴：分别对应中间特征值 lambda_1 与最大特征值 lambda_2 的单位特征向量。
+        // 用于把切向角度方差从 PCA 主轴系旋转到稳定切基 E，避免直接按特征值顺序错配方向。
+        Eigen::Vector3d tangent_v1 = Eigen::Vector3d::UnitX();
+        Eigen::Vector3d tangent_v2 = Eigen::Vector3d::UnitY();
     };
 
     [[nodiscard]] GeometrySummary eigen_geometry(uint32_t min_points = 5) const noexcept;
@@ -145,6 +151,38 @@ struct RawRayEvidence {
     uint64_t calibration_revision = 1;
 };
 
+// 逐项混合数值位模式，避免对象填充、指针地址及哈希表遍历顺序影响几何摘要。
+struct GeometryDigest {
+    uint64_t value = 14695981039346656037ULL;
+    void mix(uint64_t word) noexcept {
+        value = (value ^ word) * 1099511628211ULL;
+        value ^= value >> 32;
+    }
+    void scalar(double x) noexcept {
+        uint64_t bits;
+        std::memcpy(&bits, &x, sizeof(bits));
+        mix(bits);
+    }
+    template <class Surfaces>
+    static uint64_t surfaces(const Surfaces &items) {
+        uint64_t sum = 0;
+        for (const auto &[id, s] : items) {
+            GeometryDigest d;
+            d.mix(id);
+            d.mix(s.version);
+            d.mix(static_cast<uint64_t>(s.state));
+            d.scalar(s.occupancy_log_odds);
+            d.scalar(s.static_prior);
+            for (int i = 0; i < 3; ++i) {
+                d.scalar(s.center_W[i]);
+                d.scalar(s.normal_W[i]);
+            }
+            sum += d.value;
+        }
+        return sum;
+    }
+};
+
 // 不可变快照元数据：防止跨代、旧会话与 Reset 前陈旧后端结果污染活地图。
 struct SnapshotMetadata {
     uint64_t snapshot_id = 1;
@@ -191,6 +229,8 @@ struct BackendDeltaProposal {
     uint64_t correction_reference_keyframe_id = 0;
     uint64_t calibration_revision = 1;
     std::map<uint64_t, Eigen::Isometry3d> updated_keyframe_poses;
+    // 旧提案通过快照号回查摘要，显式携带时须与基版一致。
+    std::optional<uint64_t> geometry_dependencies_hash;
 };
 
 // 统一地图核心配置参数。
@@ -255,7 +295,7 @@ class UnifiedReversibleMap {
     }
 
     // 写入关键帧 LiDAR 点簇、原始射线与视觉证据，驱动四态机与 4D 存在阶段转移。
-    void ingest_keyframe(const KeyframeObservationBatch &batch);
+    void ingest_keyframe(const KeyframeObservationBatch &batch, uint64_t frontend_surfaces = 0);
 
     // 供前端跟踪查询兼容表面：Verified 优先 + 近期可信 Active（带保守方差），排除 Candidate/Disputed/Archived。
     [[nodiscard]] std::vector<FusedSurfaceEstimate>
@@ -279,7 +319,7 @@ class UnifiedReversibleMap {
         uint32_t rebucketed_surfaces = 0;
         std::string rejection_reason;
     };
-    CommitResult commit_backend_delta(const BackendDeltaProposal &delta);
+    CommitResult commit_backend_delta(const BackendDeltaProposal &delta, uint64_t frontend_surfaces = 0);
 
     // 触发系统重置：递增 reset_generation 并清空活跃状态，阻断旧异步后台结果回灌。
     void trigger_reset();
@@ -303,6 +343,10 @@ class UnifiedReversibleMap {
     [[nodiscard]] LifecycleSummary lifecycle_summary() const;
 
   private:
+    // 有界快照元数据史：保留最近 1024 个快照，供后端修订核验基版水位与依赖。
+    static constexpr size_t kMaxSnapshotHistory = 1024;
+    static constexpr size_t kMaxRecentKeyframePoses = 256;
+
     struct InternalSurface {
         uint64_t surface_id = 0;
         VoxelKey voxel_key{};
@@ -337,6 +381,8 @@ class UnifiedReversibleMap {
     void recompute_lidar_geometry_locked(InternalSurface &surf);
     void apply_ray_pass_locked(InternalSurface &surf, const RawRayEvidence &ray,
                                const Eigen::Isometry3d &T_W_I, bool is_replay);
+    void push_snapshot_history_locked(uint64_t frontend_surfaces = 0);
+    [[nodiscard]] const SnapshotMetadata *find_snapshot_metadata_locked(uint64_t snapshot_id) const noexcept;
     static double clamp_val(double v, double lo, double hi) noexcept;
 
     UnifiedMapConfig config_;
@@ -345,6 +391,7 @@ class UnifiedReversibleMap {
     std::map<uint64_t, Eigen::Isometry3d> keyframe_poses_;
     std::unordered_map<uint64_t, InternalSurface> surfaces_;
     std::vector<RawRayEvidence> ray_history_;
+    std::deque<SnapshotMetadata> snapshot_history_;
 };
 
 // 实时 10 Hz 前端体素动静分流与轻量射线穿空清理配置。

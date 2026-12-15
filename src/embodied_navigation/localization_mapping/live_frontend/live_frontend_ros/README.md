@@ -1,17 +1,9 @@
-# fast_livo2_ros
+# live_frontend_ros
 
-本包提供`fastlivo_mapping`可执行入口与上游launch/config/rviz资源。滤波、同步和建图实现在兄弟[fast_livo2_core](../fast_livo2_core/README.md)。
+2026-12-15 本地分支 `refactor/unified-map-live-frontend` 的 ROS 2 入口为 `live_frontend_mapping`。`src/main.cpp` 调用 `fast_livo2_core::run_mapping`。节点生命周期、传感器同步和前端接口见 [live_frontend_core](../live_frontend_core/README.md)。
 
-## 入口与接口
+前端已实装统一地图与单先验 19 维 L+V+IMU 联合估计器，不再默认拒绝估计与提交：`UnifiedFrontendMap` 以 `Candidate -> Active -> Verified <-> Disputed <-> Archived` 五态管理物理表面（独立扫描命中晋升、自由穿空经不同视角确认争议与归档、重新命中可恢复），`UnifiedFrontendEstimator` 在唯一传播先验上完成关联门控、矩压缩/Woodbury 消元、弱子空间视觉选点与 L+V+ZUPT 单次 Schur 求解；`LIVMapper::runUnifiedEstimationAndCommit` 是唯一求解与终态原子写图入口，收敛失败、步长超阈值或写图被拒的帧不发布为已收敛后验。位姿协方差与 `/post_vio_odometry` 输出契约见 [live_frontend_core](../live_frontend_core/README.md#位姿协方差与-post-vio-输出契约)。
 
-`src/main.cpp`进入`fast_livo2_core::run_mapping()`，main负责ROS初始化，runner负责mapper生命周期和主循环。普通工程入口直接调用项目安装内的可执行文件，传入本次生成的两个参数文件；不是Include上游bag演示launch。
+验证范围（截至 2026-12-15 审计后返修）：CTest 的 `unified_frontend_*` 套件覆盖地图多槽/切基/五态生命周期/穿空与 reset、矩压缩与联合求解对拍、退化长廊，以及 `unified_frontend_remediation_test` 的 P0/P1 反例；`live_frontend_mapping` 曾在 `M3DGR_Dynamic01` 与 `M3DGR_Dynamic03` 上完成 4 臂在线回放（见 [实验报告](../../../../../experiments/unified-map-live-frontend/REPORT.md)），但该报告记录的是返修前版本且存在审计已指出的统计与评分口径待更正项。**返修后版本尚未重新执行真实包回放、独立外参标定评分、实时性/内存采样与 Isaac 在线验证**，导航或定位基线使用前必须完成上述复测。配置需与真实雷达、IMU 和相机标定一致；样例 `config/` 和 `launch/` 不代表项目启动器的冻结配置。
 
-输入为当前Generic LiDAR PointCloud2、relay IMU与RGB；主要原始输出为`/aft_mapped_to_init`和remap后的`/demo/slam/raw_registered_full`。body/LiDAR外参适配和全局C纠偏均在Python层，详细topics见[系统数据流](../../../../docs/source_architecture.zh-CN.md)。
-
-## 配置和使用
-
-根`config/slam/fastlivo.yaml`和`camera.yaml`是base，`runtime_inputs.prepare()`依据传感器安装生成外参并覆盖实际参数。`common`指定topics，`imu`控制初始化/估计噪声，`lio`控制平面地图，`vio`控制patch，`extrin_calib`绑定传感器。不要只修改上游`config/avia.yaml`后预期日常运行生效。
-
-从仓库根使用`python3 -B start.py`。上游`launch/mapping_aviz.launch.py`可作为bag接口参考，传感器、frame和依赖与当前链不同，未经本工程等价验证。编译/安装顺序见[恢复说明](../../../../docs/restoration.md)。
-
-调试需同时检查实际选中的可执行、生成参数和topic remap。ROS context关停期间native非零退出仍有已知边界；外层entry退出0不能代替每个子进程退出码。原理和当前开关见[SLAM模块](../../README.md)。
+输入、终态话题、冷启动和后续实包验收条件见[统一前端设计规范](../../../../../docs/architecture/07-unified-frontend-teardown-and-design.md)。

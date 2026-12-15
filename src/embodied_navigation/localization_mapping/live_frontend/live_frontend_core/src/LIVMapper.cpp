@@ -11,6 +11,35 @@ which is included as part of this source code package.
 */
 
 #include "liv_mapper_internal.hpp"
+#include <opencv2/imgproc.hpp>
+#include <vikit/pinhole_camera.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+// 读取 Linux 运行时伪文件 /proc/self/status 的峰值常驻内存 VmHWM（kB）并换算为 MB。
+// 该路径由内核提供、用于进程自省，不属于工程路径；读取失败或无该字段时返回 0。
+double read_peak_rss_mb() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmHWM:", 0) != 0) continue;
+        const char *p = line.c_str() + 6;
+        while (*p == ' ' || *p == '\t') ++p;
+        char *end = nullptr;
+        const double kb = std::strtod(p, &end);
+        if (end == p || !std::isfinite(kb) || kb < 0.0) return 0.0;
+        return kb / 1024.0;
+    }
+    return 0.0;
+}
+
+} // namespace
 
 void LIVMapper::handleFirstFrame() {
     if (!is_first_frame) {
@@ -70,14 +99,25 @@ void LIVMapper::processImu() {
         fastlivo_diag::append(values, _state.cov);
         diag.emit(10, -1, -1, std::move(values));
     }
-    const bool pair_lio = same_pair_vio_handoff && slam_mode_ == LIVO && LidarMeasures.lio_vio_flg == LIO;
-    const bool pair_vio = same_pair_vio_handoff && slam_mode_ == LIVO && LidarMeasures.lio_vio_flg == VIO;
+    const bool pair_lio = slam_mode_ == LIVO && LidarMeasures.lio_vio_flg == LIO;
+    const bool pair_vio = slam_mode_ == LIVO && LidarMeasures.lio_vio_flg == VIO;
     if ((pair_lio && pending_pair.phase != PendingLivoPair::LioSelected) ||
         (pair_vio && pending_pair.phase != PendingLivoPair::VioSelected))
         throw std::logic_error("LIVO pair IMU phase already consumed or not selected");
+    if (pair_vio) {
+        // 图像只消费同一传播终点。新到的 IMU 仍在队列中，重跑 Process2 会清空本对点云。
+        const auto &m = LidarMeasures.measures.back();
+        if (!m.imu.empty() || m.vio_time != pending_pair.target_time ||
+            m.lio_time != m.vio_time || !pending_frame_ ||
+            pending_frame_->stamp_ns != std::llround(m.vio_time * 1e9))
+            throw std::logic_error("inconsistent LIVO handoff");
+        pending_pair.phase = PendingLivoPair::VioImuProcessed;
+        fastlivo_sync::stage(*this, "vio_prior_handoff", true, false);
+        return;
+    }
+    last_effective_residual_count_ = 0;
     const bool initializing_before = p_imu->imu_need_init;
-    if (pair_lio && initializing_before)
-        feats_undistort->clear(); // Initialization returns without replacing this output.
+    if (initializing_before) feats_undistort->clear();
     const bool sync_observe_initializing = fastlivo_sync::enabled() && initializing_before;
     p_imu->Process2(LidarMeasures, _state, feats_undistort);
     fastlivo_sync::stage(*this, "imu_processed", true, false, sync_observe_initializing);
@@ -102,18 +142,8 @@ void LIVMapper::processImu() {
             pending_pair.skip(PendingLivoPair::InvalidOutput);
         else
             pending_pair.phase = PendingLivoPair::ImuProcessed;
-    } else if (pair_vio) {
-        pending_pair.phase = PendingLivoPair::VioImuProcessed;
     }
     state_propagat = _state;
-    voxelmap_manager->state_ = _state;
-    voxelmap_manager->feats_undistort_ = feats_undistort;
-
-    // double t_prop = omp_get_wtime();
-
-    // std::cout << "[ Mapping ] feats_undistort: " << feats_undistort->size() << std::endl;
-    // std::cout << "[ Mapping ] predict cov: " << _state.cov.diagonal().transpose() << std::endl;
-    // std::cout << "[ Mapping ] predict sta: " << state_propagat.pos_end.transpose() << state_propagat.vel_end.transpose() << std::endl;
 }
 
 void LIVMapper::stateEstimationAndMapping() {
@@ -126,22 +156,227 @@ void LIVMapper::stateEstimationAndMapping() {
         handleLIO();
         break;
     }
-    // GPS / ground-truth fusion: correct ESIKF state with absolute position
-    if (use_gps && gps_received) {
-        gpsUpdate();
+}
+
+// 所有入口共用一次估计。提交被拒或只有初始化证据时，绝不发布为已收敛后验。
+std::optional<bool> LIVMapper::runUnifiedEstimationAndCommit(LidarFrameInput &frame,
+                                                              const cv::Mat &raw_img) {
+    using namespace embodied_navigation::live_frontend;
+    ++uf_calls_total_;
+    std::optional<CurrentImage> image;
+    if (!raw_img.empty()) {
+        last_raw_rgb_img_ = raw_img;
+        if (raw_img.cols != visual_cam_->width() || raw_img.rows != visual_cam_->height()) {
+            const double scale = visual_cam_->scale();
+            if (int(raw_img.cols * scale) != visual_cam_->width() ||
+                int(raw_img.rows * scale) != visual_cam_->height())
+                throw std::invalid_argument("image size does not match camera calibration");
+            cv::resize(raw_img, last_raw_rgb_img_, {visual_cam_->width(), visual_cam_->height()});
+        }
+        last_rgb_img_ = last_raw_rgb_img_;
+        cv::Mat gray;
+        cv::cvtColor(last_raw_rgb_img_, gray, cv::COLOR_BGR2GRAY);
+        visual_frame_ = std::make_unique<Frame>(visual_cam_.get(), gray);
+        const M3D R_C_W =
+            Eigen::Quaterniond(R_C_I_ * frame.prior.rot_end.transpose()).normalized().toRotationMatrix();
+        visual_frame_->T_f_w_prior_ = Sophus::SE3<double>(R_C_W, t_C_I_ - R_C_W * frame.prior.pos_end);
+        // 显示投影沿用原相机模型。只有校正后的针孔图像可交给光度行。
+        if (auto *camera = dynamic_cast<vk::PinholeCamera *>(visual_cam_.get())) {
+            image.emplace();
+            image->source_stamp_ns = pending_pair.source_stamp_ns;
+            image->stamp_ns = frame.stamp_ns;
+            image->T_C_I.linear() = R_C_I_;
+            image->T_C_I.translation() = t_C_I_;
+            image->fx = cam_fx_;
+            image->fy = cam_fy_;
+            image->cx = cam_cx_;
+            image->cy = cam_cy_;
+            // 加载器以首项判断畸变。仅高阶或切向项非零时仍须按实际标定校正。
+            if (std::abs(camera->d0()) <= 1e-7 &&
+                (camera->d1() || camera->d2() || camera->d3() || camera->d4())) {
+                const cv::Mat K = (cv::Mat_<double>(3, 3) <<
+                    cam_fx_, 0., cam_cx_, 0., cam_fy_, cam_cy_, 0., 0., 1.);
+                const cv::Vec<double, 5> distortion(camera->d0(), camera->d1(), camera->d2(),
+                                                    camera->d3(), camera->d4());
+                cv::undistort(gray, image->rectified_gray, K, distortion);
+            } else {
+                camera->undistortImage(gray, image->rectified_gray);
+            }
+        } else {
+            RCLCPP_WARN_ONCE(node->get_logger(), "Non-pinhole image excluded from photometric update");
+        }
     }
+
+    const auto view = unified_map_->acquire_read_view();
+    if (frame.reset_generation != view.meta.reset_generation ||
+        frame.calibration_revision != view.meta.calibration_revision) {
+        ++uf_rejected_frames_;
+        return std::nullopt;
+    }
+    auto est = unified_estimator_->estimate_frame(view, frame, image ? &*image : nullptr, live_frame_);
+    uf_solve_ms_.push_back(
+        std::isfinite(est.solve_time_ms) && est.solve_time_ms >= 0.0 ? est.solve_time_ms : 0.0);
+    auto &batch = est.commit_batch;
+    const bool bootstrap = batch.mode == CommitMode::Bootstrap;
+    if (batch.mode == CommitMode::Reject || !est.state_valid || !batch.pose_valid ||
+        !batch.extrinsic_valid || !isFullStatesGroupFinite(est.final_state) ||
+        (bootstrap ? !view.bootstrap_allowed : !est.converged)) {
+        ++uf_rejected_frames_;
+        return std::nullopt;
+    }
+
+    // 同一终态生成写图姿态和输出姿态。初始化只允许沿用原始先验。
+    const auto &state = bootstrap ? frame.prior : est.final_state;
+    batch.T_W_I.linear() = state.rot_end;
+    batch.T_W_I.translation() = state.pos_end;
+    batch.pose_cov = state.cov.topLeftCorner<6, 6>();
+    batch.measured_returns = std::move(frame.measured_returns);
+    if (!unified_map_->commit_frame_observations(batch)) {
+        ++uf_commit_failed_frames_;
+        ++uf_rejected_frames_;
+        return std::nullopt;
+    }
+    if (bootstrap) {
+        // 冷启动帧只写初始化证据，不发布为已收敛跟踪输出；仅计 bootstrap，不计 tracking。
+        ++uf_bootstrap_frames_;
+        return std::nullopt;
+    }
+    ++uf_tracking_frames_;
+
+    _state = state;
+    last_lidar_diag_ = est.lidar_diag;
+    last_effect_ptpl_ = std::move(est.effect_ptpl_for_viz);
+    last_effective_residual_count_ = est.selected_lidar_points;
+    unified_zupt_fired_ += est.used_zupt;
+    unified_zupt_cv_blocked_ += est.velocity_uncertain;
+    if (visual_frame_) {
+        // 对外参乘积作四元数归一化正交投影，满足 Sophus::SO3 严苛正交检查。
+        const M3D R_C_W =
+            Eigen::Quaterniond(R_C_I_ * _state.rot_end.transpose()).normalized().toRotationMatrix();
+        visual_frame_->T_f_w_ = Sophus::SE3<double>(R_C_W, t_C_I_ - R_C_W * _state.pos_end);
+    }
+    const double stamp_s = LidarMeasures.last_lio_update_time;
+    if (const auto final = control_monitor_.on_vio(
+            stamp_s, _state.pos_end, _state.rot_end.transpose() * _state.vel_end))
+        publishControlHealth(stamp_s, *final);
+    if (const size_t n_priors = live_frame_.lastScanPriorCount(); n_priors > 0) {
+        ++lvft_fused_frames_;
+        lvft_fused_priors_ += n_priors;
+    }
+    publishDynamicCloud(est.dynamic_points_W, stamp_s);
+    if (!batch.static_lidar_points.empty()) {
+        backendLioSnapshot(batch);
+        if (slam_mode_ == LIVO) backendVioSnapshot(est.used_visual);
+    }
+    return est.used_visual;
+}
+
+void LIVMapper::publishDynamicCloud(const std::vector<V3D> &points_W, double stamp_s) {
+    if (!pubDynamicCloud || points_W.empty()) return;
+    PointCloudXYZI cloud(points_W.size(), 1);
+    for (size_t i = 0; i < points_W.size(); ++i) {
+        cloud[i].x = static_cast<float>(points_W[i].x());
+        cloud[i].y = static_cast<float>(points_W[i].y());
+        cloud[i].z = static_cast<float>(points_W[i].z());
+        cloud[i].intensity = 1.0f;
+    }
+    sensor_msgs::msg::PointCloud2 message;
+    pcl::toROSMsg(cloud, message);
+    message.header.frame_id = odom_frame;
+    message.header.stamp = sec2Stamp(stamp_s);
+    pubDynamicCloud->publish(message);
+}
+
+void LIVMapper::publishConvergedScanOutputs(bool is_livo_pair,
+                                            bool visual_applied,
+                                            double update_time_s,
+                                            double t_start) {
+    if (imu_prop_enable) {
+        ekf_finish_once = true;
+        latest_ekf_state = _state;
+        latest_ekf_time = update_time_s;
+        state_update_flg = true;
+    }
+
+    if (pose_output_en) {
+        static bool pos_opend = false;
+        std::ofstream evoFile;
+        const std::string pose_path = (log_directory / "result" / (std::filesystem::path(seq_name).filename().string() + ".txt")).string();
+        if (!pos_opend) {
+            evoFile.open(pose_path, std::ios::out);
+            pos_opend = true;
+        } else {
+            evoFile.open(pose_path, std::ios::app);
+        }
+        if (evoFile.is_open()) {
+            const Eigen::Quaterniond q(_state.rot_end);
+            evoFile << std::fixed << update_time_s << " " << _state.pos_end[0] << " "
+                    << _state.pos_end[1] << " " << _state.pos_end[2] << " " << q.x() << " "
+                    << q.y() << " " << q.z() << " " << q.w() << std::endl;
+        }
+    }
+
+    euler_cur = RotMtoEuler(_state.rot_end);
+    geoQuat = tf::createQuaternionMsgFromRollPitchYaw(euler_cur(0), euler_cur(1), euler_cur(2));
+    fastlivo_timing::frame_mark(5);
+    publish_odometry(pubOdomAftMapped);
+    fastlivo_timing::frame_mark(6);
+
+    PointCloudXYZI::Ptr laserCloudFullRes(dense_map_en ? feats_undistort : feats_down_body);
+    const int size = static_cast<int>(laserCloudFullRes->points.size());
+    PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
+    for (int i = 0; i < size; i++) {
+        RGBpointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudWorld->points[i]);
+    }
+    *pcl_w_wait_pub = *laserCloudWorld;
+
+    // BOUNDARY_TIMING_BEGIN navigation_cloud_open
+    {
+        fastlivo_timing::Scope timing_navigation_cloud(7);
+        // BOUNDARY_TIMING_END navigation_cloud_open
+        fastlivo_timing::frame_mark(7);
+        sensor_msgs::msg::PointCloud2 navigation_cloud;
+        pcl::toROSMsg(*laserCloudWorld, navigation_cloud);
+        navigation_cloud.header.frame_id = odom_frame;
+        navigation_cloud.header.stamp = sec2Stamp(update_time_s);
+        fastlivo_timing::frame_mark(8);
+        pubNavigationCloud->publish(navigation_cloud);
+        fastlivo_timing::frame_mark(9);
+        // BOUNDARY_TIMING_BEGIN navigation_cloud_close
+    }
+    // BOUNDARY_TIMING_END navigation_cloud_close
+
+    publish_frame_world(pubLaserCloudFullRes);
+    if (is_livo_pair) {
+        publish_post_vio_odometry(visual_applied);
+        publish_img_rgb(pubImage);
+    }
+    if (pub_effect_point_en)
+        publish_effect_world(pubLaserCloudEffect, last_effect_ptpl_);
+    publish_path(pubPath);
+    publish_mavros(mavros_pose_publisher);
+
+    const double t_end = omp_get_wtime();
+    frame_num++;
+    aver_time_consu = aver_time_consu * (frame_num - 1) / frame_num + (t_end - t_start) / frame_num;
+
+    euler_cur = RotMtoEuler(_state.rot_end);
+    fout_out << std::setw(20) << update_time_s - _first_lidar_time << " "
+             << euler_cur.transpose() * 57.3 << " " << _state.pos_end.transpose() << " "
+             << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
+             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose()
+             << " " << feats_undistort->points.size() << std::endl;
 }
 
 void LIVMapper::handleVIO() {
     PendingPairExceptionGuard pair_exception_guard{pending_pair, same_pair_vio_handoff};
-    if (same_pair_vio_handoff && slam_mode_ == LIVO &&
+    if (slam_mode_ == LIVO &&
         pending_pair.phase != PendingLivoPair::VioImuProcessed)
         throw std::logic_error("LIVO pair VIO handler without current IMU handoff");
     // BOUNDARY_TIMING_BEGIN handle_vio_all
     fastlivo_timing::Scope timing_handle_vio_all(15);
     // BOUNDARY_TIMING_END handle_vio_all
-    // fprintf(stderr, "[ VIO ] handleVIO entered, img empty=%d\n", LidarMeasures.measures.empty() ? -1 : LidarMeasures.measures.back().img.empty());
-    // fflush(stderr);
+    const double t0 = omp_get_wtime();
     euler_cur = RotMtoEuler(_state.rot_end);
     fout_pre << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " "
              << euler_cur.transpose() * 57.3 << " " << _state.pos_end.transpose() << " "
@@ -149,112 +384,27 @@ void LIVMapper::handleVIO() {
              << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose()
              << std::endl;
 
-    // 空点云、非有限位姿、或 handoff 已判无效的 LIO 输出，都不能进入视觉更新。
-    const bool empty_cloud = !pcl_w_wait_pub || pcl_w_wait_pub->empty();
-    const bool invalid_lio = !isFullStatesGroupFinite(_state) ||
-        (slam_mode_ == LIVO && pending_pair.outcome == PendingLivoPair::InvalidOutput);
-    if (empty_cloud || invalid_lio) {
-        fastlivo_sync::stage(*this,
-                             empty_cloud ? "vio_skipped_empty_cloud" : "vio_skipped_invalid_lio",
-                             false, false);
-        diag_stage(12, 0, _state);
-        backendVioSnapshot(false);
-        // 无效输入按中止终止配对：绝不让下游收到基于无效 LIO 的视觉提交。
-        closePendingSurfaceScan(false, nullptr, false, "vio_skipped_invalid_lio");
-        pending_pair.retire(empty_cloud ? PendingLivoPair::VioSkipped
-                                        : PendingLivoPair::InvalidOutput);
+    auto frame = std::move(*pending_frame_);
+    pending_frame_.reset();
+    const auto &measurement = LidarMeasures.measures.back();
+    const auto visual_applied = runUnifiedEstimationAndCommit(frame, measurement.img);
+    if (!visual_applied.has_value()) {
+        pending_pair.retire(PendingLivoPair::VioSkipped);
         fastlivo_sync::stage(*this, "pair_retired", false, false);
         return;
     }
 
-    // 本扫描是否真的带有效图像：空图像既不能做视觉检索，也不能把旧图像当成新关键帧。
-    const bool has_valid_image =
-        !LidarMeasures.measures.empty() && !LidarMeasures.measures.back().img.empty();
-
-    if (fabs((LidarMeasures.last_lio_update_time - _first_lidar_time) - plot_time) <
-        (frame_cnt / 2 * 0.1)) {
-        vio_manager->plot_flag = true;
-    } else {
-        vio_manager->plot_flag = false;
-    }
-
-    // 只有本扫描带有效图像、且该扫描在 LIO 阶段确实发过表面观测时才触发检索前回调：
-    // 没发过 on_post_lio_surfaces 的扫描绝不向之后新挂载的实例发出孤立 pre。
-    auto surface_hook = pending_surface_scan_active_ ? pending_surface_scan_hook_ : nullptr;
-    if (has_valid_image && surface_hook) {
-        surface_hook->on_pre_vio_retrieve(std::llround(LidarMeasures.last_lio_update_time * 1e9),
-                                          *vio_manager);
-    }
-    // BOUNDARY_TIMING_BEGIN vio_process_open
-    {
-        fastlivo_timing::Scope timing_vio_process(6);
-        // BOUNDARY_TIMING_END vio_process_open
-        if (!fastlivo_multicamera::process_archive_frame(*this)) {
-            vio_manager->live_frame_ = &voxelmap_manager->live_frame_;
-            vio_manager->lidar_diag_ = &voxelmap_manager->last_lidar_diag_;
-            vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
-                                      voxelmap_manager->voxel_map_,
-                                      LidarMeasures.last_lio_update_time - _first_lidar_time);
-        }
-        // BOUNDARY_TIMING_BEGIN vio_process_close
-    }
-    // BOUNDARY_TIMING_END vio_process_close
-    // 本关键帧的 VIO 结果已确定：位姿非有限按中止；缺少有效图像时传 nullptr，
-    // 绝不把 vio_manager 里滞留在上一帧的图像当成新关键帧提交给下游。
-    if (!isFullStatesGroupFinite(_state)) {
-        closePendingSurfaceScan(false, nullptr, false, "nonfinite_post_vio_state");
-    } else if (!has_valid_image) {
-        closePendingSurfaceScan(true, nullptr, false, nullptr);
-    } else {
-        closePendingSurfaceScan(true, vio_manager.get(), vio_manager->last_frame_ekf_updated,
-                                nullptr);
-    }
-
-    fastlivo_sync::stage(*this, "vio_processed", true, vio_manager->last_frame_ekf_updated);
-    const double stamp_s = LidarMeasures.measures.back().vio_time;
-    if (const auto final = control_monitor_.on_vio(
-            stamp_s, _state.pos_end, _state.rot_end.transpose() * _state.vel_end))
-        publishControlHealth(stamp_s, *final);
-    backendVioSnapshot(vio_manager->last_frame_ekf_updated);
-    diag_stage(12, 1, _state);
-    publish_post_vio_odometry(vio_manager->last_frame_ekf_updated);
-    if (imu_prop_enable) {
-        ekf_finish_once = true;
-        latest_ekf_state = _state;
-        latest_ekf_time = LidarMeasures.last_lio_update_time;
-        state_update_flg = true;
-    }
-
-    // int size_sub_map = vio_manager->visual_sub_map_cur.size();
-    // visual_sub_map->reserve(size_sub_map);
-    // for (int i = 0; i < size_sub_map; i++)
-    // {
-    //   PointType temp_map;
-    //   temp_map.x = vio_manager->visual_sub_map_cur[i]->pos_[0];
-    //   temp_map.y = vio_manager->visual_sub_map_cur[i]->pos_[1];
-    //   temp_map.z = vio_manager->visual_sub_map_cur[i]->pos_[2];
-    //   temp_map.intensity = 0.;
-    //   visual_sub_map->push_back(temp_map);
-    // }
-
-    publish_frame_world(pubLaserCloudFullRes, vio_manager);
-    publish_img_rgb(pubImage, vio_manager);
-
-    euler_cur = RotMtoEuler(_state.rot_end);
-    fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " "
-             << euler_cur.transpose() * 57.3 << " " << _state.pos_end.transpose() << " "
-             << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
-             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose()
-             << " " << feats_undistort->points.size() << std::endl;
+    transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
+    fastlivo_sync::stage(*this, "vio_processed", true, *visual_applied);
+    diag_stage(12, *visual_applied, _state);
+    publishConvergedScanOutputs(true, *visual_applied, measurement.vio_time, t0);
     pending_pair.retire(PendingLivoPair::VioCompleted);
-    fastlivo_sync::stage(*this, "pair_retired", true, vio_manager->last_frame_ekf_updated);
+    fastlivo_sync::stage(*this, "pair_retired", true, *visual_applied);
 }
 
 void LIVMapper::handleLIO() {
-    // 新扫描开始前，上一扫描若仍未配对（例如 VIO 从未运行），按“被新扫描覆盖”中止。
-    closePendingSurfaceScan(false, nullptr, false, "superseded_by_new_scan");
     PendingPairExceptionGuard pair_exception_guard{pending_pair, same_pair_vio_handoff};
-    if (same_pair_vio_handoff && slam_mode_ == LIVO) {
+    if (slam_mode_ == LIVO) {
         if (pending_pair.phase == PendingLivoPair::Skip) {
             fastlivo_sync::stage(*this, "lio_pair_skipped", false, false);
             return;
@@ -274,6 +424,7 @@ void LIVMapper::handleLIO() {
              << endl;
 
     if (!feats_undistort || feats_undistort->empty()) {
+        pending_frame_.reset();
         fastlivo_sync::stage(*this, p_imu->imu_need_init ? "lio_skipped_initializing" : "lio_skipped_empty_cloud", false, false);
         diag_stage(13, 0, _state);
         if (slam_mode_ == LIVO) pending_pair.skip(PendingLivoPair::EmptyCloud);
@@ -282,28 +433,27 @@ void LIVMapper::handleLIO() {
 
     double t0 = omp_get_wtime();
 
-    auto &frame = voxelmap_manager->live_frame_;
     PointCloudXYZI::Ptr registration = feats_undistort;
     if (!frontend_features_shm_path.empty()) {
         if (!lvft_reader_.is_open()) lvft_reader_.open(frontend_features_shm_path);
         const bool current = lvft_reader_.is_open() && lvft_reader_.read_latest(lvft_snap_);
         const int64_t scan_ns = std::llround(LidarMeasures.last_lio_update_time * 1e9);
-        frame.prepare(current ? &lvft_snap_ : nullptr, scan_ns);
+        live_frame_.prepare(current ? &lvft_snap_ : nullptr, scan_ns);
         if (current) {
             registration = live_control::registration_cloud<PointCloudXYZI>(
                 feats_undistort, lvft_snap_, scan_ns,
                 _state.rot_end * extR, _state.rot_end * extT + _state.pos_end);
             if (registration->size() < feats_undistort->size()) {
-                voxelmap_manager->pre_dyn_box_pts_ += (feats_undistort->size() - registration->size());
+                pre_dyn_box_pts_ += (feats_undistort->size() - registration->size());
             }
         }
     } else {
-        frame.prepare(nullptr, 0);
+        live_frame_.prepare(nullptr, 0);
     }
     const auto masked = [&](const PointType &point) {
         PointType odom;
         pointBodyToWorld(point, odom);
-        return frame.excluded(V3D(odom.x, odom.y, odom.z));
+        return live_frame_.excluded(V3D(odom.x, odom.y, odom.z));
     };
     const auto removeMasked = [&](PointCloudXYZI &cloud) {
         cloud.erase(std::remove_if(cloud.begin(), cloud.end(), masked), cloud.end());
@@ -314,351 +464,63 @@ void LIVMapper::handleLIO() {
         downSizeFilterSurf.setInputCloud(registration);
         downSizeFilterSurf.filter(*feats_down_body);
     }
-    if (frame.hasBoxes()) {
+    if (live_frame_.hasBoxes()) {
         const size_t before_mask_n = feats_down_body->points.size();
         removeMasked(*feats_down_body);
         if (feats_down_body->points.size() < before_mask_n) {
-            voxelmap_manager->pre_dyn_box_pts_ += (before_mask_n - feats_down_body->points.size());
+            pre_dyn_box_pts_ += (before_mask_n - feats_down_body->points.size());
         }
     }
-
-    double t_down = omp_get_wtime();
 
     feats_down_size = feats_down_body->points.size();
     if (feats_down_size == 0) {
-        // 全帧命中动态盒时，不得把原点云重新送入建图，也不能复用上一帧的视觉配对。
+        pending_frame_.reset();
         pcl_w_wait_pub->clear();
-        _pv_list.clear();
-        if (same_pair_vio_handoff && slam_mode_ == LIVO) pending_pair.skip(PendingLivoPair::EmptyCloud);
-        updateLiveControl();
+        if (slam_mode_ == LIVO) pending_pair.skip(PendingLivoPair::EmptyCloud);
         fastlivo_sync::stage(*this, "lio_pair_skipped", false, false);
         return;
     }
-    voxelmap_manager->feats_down_body_ = feats_down_body;
-    transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
-    voxelmap_manager->feats_down_world_ = feats_down_world;
-    voxelmap_manager->feats_down_size_ = feats_down_size;
 
-    // 有动态盒的首帧延后到校正位姿确定后，由 UpdateVoxelMap 直接初始化静态体素。
-    if (!lidar_map_inited && !frame.hasBoxes()) {
-        lidar_map_inited = true;
-        voxelmap_manager->BuildVoxelMap();
+    LidarFrameInput frame;
+    frame.prior = state_propagat;
+    if (!isFullStatesGroupFinite(frame.prior)) {
+        if (slam_mode_ == LIVO) pending_pair.skip(PendingLivoPair::InvalidOutput);
+        return;
+    }
+    const auto meta = unified_map_->current_metadata();
+    frame.reset_generation = meta.reset_generation;
+    frame.calibration_revision = meta.calibration_revision;
+    frame.keyframe_id = next_rev_kf_id_++;
+    frame.stamp_ns = std::llround(LidarMeasures.last_lio_update_time * 1e9);
+    frame.measured_returns = std::move(p_imu->measured_returns);
+    for (size_t i = 0; i < frame.measured_returns.size(); ++i)
+        frame.measured_returns[i].scan_stamp_ns = LidarMeasures.current_scan_stamps_ns[i];
+    prepareLiveControl(frame);
+    frame.points_body.resize(feats_down_body->size());
+    for (size_t i = 0; i < frame.points_body.size(); ++i) {
+        auto &pv = frame.points_body[i];
+        const auto &p = feats_down_body->points[i];
+        pv.point_b = V3D(p.x, p.y, p.z);
+        V3D beam = pv.point_b;
+        calcBodyCov(beam, voxel_config_.dept_err_, voxel_config_.beam_err_, pv.body_var);
+        pv.point_i = extR * pv.point_b + extT;
+        pv.cov_I = extR * pv.body_var * extR.transpose();
     }
 
-    double t1 = omp_get_wtime();
-
-    voxelmap_manager->StateEstimation(state_propagat);
-    _state = voxelmap_manager->state_;
-    updateLiveControl();
-    diag_stage(13, 1, _state);
-    if (const size_t n_priors = frame.lastScanPriorCount(); n_priors > 0) {
-        ++lvft_fused_frames_;
-        lvft_fused_priors_ += n_priors;
-        RCLCPP_INFO_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
-                             "[LVFT_FUSION] fused_frames=%zu total_priors=%zu last_priors=%zu",
-                             lvft_fused_frames_, lvft_fused_priors_, n_priors);
-    }
-    if (frame.hasBoxes()) {
-        // 最终位姿可能把点移入盒内。同步压紧同一索引下的束和协方差，后端与静态图共用。
-        auto &manager = *voxelmap_manager;
-        size_t kept = 0;
-        for (size_t i = 0; i < feats_down_body->size(); ++i) {
-            if (masked(feats_down_body->points[i])) continue;
-            if (kept != i) {
-                feats_down_body->points[kept] = feats_down_body->points[i];
-                manager.pv_list_[kept] = manager.pv_list_[i];
-                manager.cross_mat_list_[kept] = manager.cross_mat_list_[i];
-                manager.body_cov_list_[kept] = manager.body_cov_list_[i];
-            }
-            ++kept;
-        }
-        feats_down_body->resize(kept);
-        manager.pv_list_.resize(kept);
-        manager.cross_mat_list_.resize(kept);
-        manager.body_cov_list_.resize(kept);
-        manager.feats_down_size_ = feats_down_size = kept;
-        if (dense_map_en) removeMasked(*feats_undistort);
-        if (kept) lidar_map_inited = true;
-    }
-    _pv_list = voxelmap_manager->pv_list_;
-    backendLioSnapshot();
-
-    double t2 = omp_get_wtime();
-
-    if (imu_prop_enable) {
-        ekf_finish_once = true;
-        latest_ekf_state = _state;
-        latest_ekf_time = LidarMeasures.last_lio_update_time;
-        state_update_flg = true;
-    }
-
-    if (pose_output_en) {
-        static bool pos_opend = false;
-        static int ocount = 0;
-        std::ofstream outFile, evoFile;
-        if (!pos_opend) {
-            evoFile.open(std::string(ROOT_DIR) + "Log/result/" + seq_name + ".txt", std::ios::out);
-            pos_opend = true;
-            if (!evoFile.is_open())
-                RCLCPP_ERROR(this->node->get_logger(), "open fail\n");
-        } else {
-            evoFile.open(std::string(ROOT_DIR) + "Log/result/" + seq_name + ".txt", std::ios::app);
-            if (!evoFile.is_open())
-                RCLCPP_ERROR(this->node->get_logger(), "open fail\n");
-        }
-        Eigen::Matrix4d outT;
-        Eigen::Quaterniond q(_state.rot_end);
-        evoFile << std::fixed;
-        evoFile << LidarMeasures.last_lio_update_time << " " << _state.pos_end[0] << " "
-                << _state.pos_end[1] << " " << _state.pos_end[2] << " " << q.x() << " " << q.y()
-                << " " << q.z() << " " << q.w() << std::endl;
-    }
-
-    euler_cur = RotMtoEuler(_state.rot_end);
-    geoQuat = tf::createQuaternionMsgFromRollPitchYaw(euler_cur(0), euler_cur(1), euler_cur(2));
-    fastlivo_timing::frame_mark(5);
-    publish_odometry(pubOdomAftMapped);
-    fastlivo_timing::frame_mark(6);
-
-    double t3 = omp_get_wtime();
-
-    PointCloudXYZI::Ptr world_lidar(new PointCloudXYZI());
-    transformLidar(_state.rot_end, _state.pos_end, feats_down_body, world_lidar);
-    for (size_t i = 0; i < world_lidar->points.size(); i++) {
-        voxelmap_manager->pv_list_[i].point_w << world_lidar->points[i].x, world_lidar->points[i].y,
-            world_lidar->points[i].z;
-        M3D point_crossmat = voxelmap_manager->cross_mat_list_[i];
-        M3D var = voxelmap_manager->body_cov_list_[i];
-        var = (_state.rot_end * extR) * var * (_state.rot_end * extR).transpose() +
-              (-point_crossmat) * _state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() +
-              _state.cov.block<3, 3>(3, 3);
-        voxelmap_manager->pv_list_[i].var = var;
-    }
-    if (fastlivo_diag::Logger::instance().detail()) {
-        std::vector<double> values{double(voxelmap_manager->pv_list_.size()), 15};
-        fastlivo_diag::state(values, _state);
-        for (const auto &pv : voxelmap_manager->pv_list_) {
-            fastlivo_diag::append(values, pv.point_b);
-            fastlivo_diag::append(values, pv.point_w);
-            fastlivo_diag::append(values, pv.var);
-        }
-        fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
-    }
-    const V3D sensor_origin_W = _state.rot_end * extT + _state.pos_end;
-    const int64_t rev_scan_ns = std::llround(LidarMeasures.last_lio_update_time * 1e9);
-    const bool rev_pose_valid = isFullStatesGroupFinite(_state);
-    const uint64_t rev_calib_rev =
-        voxelmap_manager->unified_reversible_map_.current_metadata().calibration_revision;
-    voxelmap_manager->SeparateDynamicAndStaticPoints(
-        sensor_origin_W, rev_scan_ns, rev_pose_valid, true, rev_calib_rev);
-    if (voxelmap_manager->static_pv_list_.size() >= 20) {
-        voxelmap_manager->UpdateVoxelMap(voxelmap_manager->static_pv_list_);
-    }
-    _pv_list = voxelmap_manager->static_pv_list_;
-    if (pubDynamicCloud && !voxelmap_manager->dynamic_points_world_.empty()) {
-        PointCloudXYZI dyn_cloud(voxelmap_manager->dynamic_points_world_.size(), 1);
-        for (size_t di = 0; di < voxelmap_manager->dynamic_points_world_.size(); ++di) {
-            const auto &dp = voxelmap_manager->dynamic_points_world_[di];
-            dyn_cloud.points[di].x = static_cast<float>(dp.x());
-            dyn_cloud.points[di].y = static_cast<float>(dp.y());
-            dyn_cloud.points[di].z = static_cast<float>(dp.z());
-            dyn_cloud.points[di].intensity = 1.0f;
-        }
-        sensor_msgs::msg::PointCloud2 dyn_msg;
-        pcl::toROSMsg(dyn_cloud, dyn_msg);
-        dyn_msg.header.frame_id = odom_frame;
-        dyn_msg.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
-        pubDynamicCloud->publish(dyn_msg);
-    }
-
-    // 按关键帧位移(>=0.5m)、旋转(>=0.2rad)或存在待提交负射线证据，更新 UnifiedReversibleMap 四态与 4D 区间。
-    const double kf_trans_m = (_state.pos_end - last_rev_kf_pos_).norm();
-    const double rot_trace =
-        std::clamp(0.5 * ((last_rev_kf_rot_.transpose() * _state.rot_end).trace() - 1.0), -1.0, 1.0);
-    const double kf_rot_rad = std::acos(rot_trace);
-    const bool need_rev_kf = !has_last_rev_kf_ || kf_trans_m >= 0.5 || kf_rot_rad >= 0.2;
-    uint64_t rev_kf_id_for_scan = 0;
-    if (rev_pose_valid && (need_rev_kf || !voxelmap_manager->pending_cleared_rays_.empty())) {
-        embodied_navigation::unified_map::KeyframeObservationBatch rev_batch;
-        rev_batch.keyframe_id = next_rev_kf_id_++;
-        rev_kf_id_for_scan = rev_batch.keyframe_id;
-        rev_batch.stamp_ns = rev_scan_ns;
-        rev_batch.T_W_I = Eigen::Isometry3d::Identity();
-        rev_batch.T_W_I.linear() = _state.rot_end;
-        rev_batch.T_W_I.translation() = _state.pos_end;
-        rev_batch.pose_valid = rev_pose_valid;
-        rev_batch.extrinsic_valid = true;
-        rev_batch.calibration_revision = rev_calib_rev;
-
-        const Eigen::Isometry3d T_I_W = rev_batch.T_W_I.inverse();
-        std::unordered_map<uint64_t, std::vector<Eigen::Vector3d>> grouped_pts_I;
-        if (need_rev_kf && voxelmap_manager->static_pv_list_.size() >= 20) {
-            grouped_pts_I.reserve(voxelmap_manager->static_pv_list_.size() / 4 + 16);
-            for (const auto &pv : voxelmap_manager->static_pv_list_) {
-                const uint64_t sid =
-                    embodied_navigation::unified_map::UnifiedReversibleMap::pack_grid_surface_id(
-                        pv.point_w, 0.5);
-                grouped_pts_I[sid].push_back(T_I_W * pv.point_w);
-            }
-            rev_batch.lidar_clusters.reserve(grouped_pts_I.size());
-            const size_t ray_stride =
-                std::max<size_t>(1, grouped_pts_I.size() / static_cast<size_t>(512));
-            size_t cluster_idx = 0;
-            for (auto &kv : grouped_pts_I) {
-                if (kv.second.empty()) {
-                    continue;
-                }
-                embodied_navigation::unified_map::KeyframeObservationBatch::SurfacePointsI sp;
-                sp.surface_id = kv.first;
-                sp.static_prior = 0.5;
-                if ((cluster_idx % ray_stride) == 0 && rev_batch.rays.size() < 512) {
-                    embodied_navigation::unified_map::RawRayEvidence ray;
-                    ray.keyframe_id = rev_batch.keyframe_id;
-                    ray.surface_id = kv.first;
-                    ray.stamp_ns = rev_batch.stamp_ns;
-                    ray.origin_I = extT;
-                    ray.hit_point_I = kv.second.front();
-                    ray.is_hit = true;
-                    ray.pose_valid = rev_batch.pose_valid;
-                    ray.extrinsic_valid = true;
-                    ray.in_fov = true;
-                    ray.calibration_revision = rev_batch.calibration_revision;
-                    rev_batch.rays.push_back(ray);
-                }
-                sp.points_I = std::move(kv.second);
-                rev_batch.lidar_clusters.push_back(std::move(sp));
-                ++cluster_idx;
-            }
-        }
-        // 将 10 Hz 射线穿空产出的真实负观测射线（is_hit=false，保留原始采集时刻与校验标志）补入统一可逆地图。
-        for (const auto &cr : voxelmap_manager->pending_cleared_rays_) {
-            const uint64_t sid =
-                embodied_navigation::unified_map::UnifiedReversibleMap::pack_grid_surface_id(
-                    cr.voxel_center_W, 0.5);
-            embodied_navigation::unified_map::RawRayEvidence free_ray;
-            free_ray.keyframe_id = rev_batch.keyframe_id;
-            free_ray.surface_id = sid;
-            free_ray.stamp_ns = cr.stamp_ns;
-            free_ray.origin_I = T_I_W * cr.origin_W;
-            free_ray.hit_point_I = T_I_W * cr.ray_hit_W;
-            free_ray.is_hit = false;
-            free_ray.pose_valid = cr.pose_valid;
-            free_ray.extrinsic_valid = cr.extrinsic_valid;
-            free_ray.in_fov = true;
-            free_ray.calibration_revision = cr.calibration_revision;
-            rev_batch.rays.push_back(free_ray);
-        }
-        voxelmap_manager->pending_cleared_rays_.clear();
-        voxelmap_manager->unified_reversible_map_.ingest_keyframe(rev_batch);
-        if (need_rev_kf) {
-            last_rev_kf_pos_ = _state.pos_end;
-            last_rev_kf_rot_ = _state.rot_end;
-            has_last_rev_kf_ = true;
-        }
-    } else {
-        // 位姿非有限时不写入任何可逆关键帧，但仍清掉待提交负射线，避免污染后续扫描。
-        voxelmap_manager->pending_cleared_rays_.clear();
-    }
-
-    double t4 = omp_get_wtime();
-
-    if (voxelmap_manager->config_setting_.map_sliding_en) {
-        voxelmap_manager->mapSliding();
-    }
-
-    PointCloudXYZI::Ptr laserCloudFullRes(dense_map_en ? feats_undistort : feats_down_body);
-    int size = laserCloudFullRes->points.size();
-    PointCloudXYZI::Ptr laserCloudWorld(new PointCloudXYZI(size, 1));
-
-    for (int i = 0; i < size; i++) {
-        RGBpointBodyToWorld(&laserCloudFullRes->points[i], &laserCloudWorld->points[i]);
-    }
-    *pcl_w_wait_pub = *laserCloudWorld;
-
-    // Occupancy mapping needs the complete deskewed scan, including points
-    // outside the camera field of view. Keep the coloured topic unchanged.
-    // BOUNDARY_TIMING_BEGIN navigation_cloud_open
-    {
-        fastlivo_timing::Scope timing_navigation_cloud(7);
-        // BOUNDARY_TIMING_END navigation_cloud_open
-        fastlivo_timing::frame_mark(7);
-        sensor_msgs::msg::PointCloud2 navigation_cloud;
-        pcl::toROSMsg(*laserCloudWorld, navigation_cloud);
-        navigation_cloud.header.frame_id = odom_frame;
-        navigation_cloud.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
-        fastlivo_timing::frame_mark(8);
-        pubNavigationCloud->publish(navigation_cloud);
-        fastlivo_timing::frame_mark(9);
-        // BOUNDARY_TIMING_BEGIN navigation_cloud_close
-    }
-    // BOUNDARY_TIMING_END navigation_cloud_close
-
-    publish_frame_world(pubLaserCloudFullRes, vio_manager);
-    if (pub_effect_point_en)
-        publish_effect_world(pubLaserCloudEffect, voxelmap_manager->ptpl_list_);
-    if (voxelmap_manager->config_setting_.is_pub_plane_map_)
-        voxelmap_manager->pubVoxelMap();
-    publish_path(pubPath);
-    publish_mavros(mavros_pose_publisher);
-
-    frame_num++;
-    aver_time_consu = aver_time_consu * (frame_num - 1) / frame_num + (t4 - t0) / frame_num;
-
-    // aver_time_icp = aver_time_icp * (frame_num - 1) / frame_num + (t2 - t1) / frame_num;
-    // aver_time_map_inre = aver_time_map_inre * (frame_num - 1) / frame_num + (t4 - t3) / frame_num;
-    // aver_time_solve = aver_time_solve * (frame_num - 1) / frame_num + (solve_time) / frame_num;
-    // aver_time_const_H_time = aver_time_const_H_time * (frame_num - 1) / frame_num + solve_const_H_time / frame_num;
-    // printf("[ mapping time ]: per scan: propagation %0.6f downsample: %0.6f match: %0.6f solve: %0.6f  ICP: %0.6f  map incre: %0.6f total: %0.6f \n"
-    //         "[ mapping time ]: average: icp: %0.6f construct H: %0.6f, total: %0.6f \n",
-    //         t_prop - t0, t1 - t_prop, match_time, solve_time, t3 - t1, t5 - t3, t5 - t0, aver_time_icp, aver_time_const_H_time, aver_time_consu);
-
-    // printf("\033[1;36m[ LIO mapping time ]: current scan: icp: %0.6f secs, map incre: %0.6f secs, total: %0.6f secs.\033[0m\n"
-    //         "\033[1;36m[ LIO mapping time ]: average: icp: %0.6f secs, map incre: %0.6f secs, total: %0.6f secs.\033[0m\n",
-    //         t2 - t1, t4 - t3, t4 - t0, aver_time_icp, aver_time_map_inre, aver_time_consu);
-    euler_cur = RotMtoEuler(_state.rot_end);
-    fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " "
-             << euler_cur.transpose() * 57.3 << " " << _state.pos_end.transpose() << " "
-             << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
-             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose()
-             << " " << feats_undistort->points.size() << std::endl;
     if (slam_mode_ == LIVO) {
-        // No residual threshold: normal bootstrap/map-building is a valid LIO
-        // completion too. Never authorize VIO from an old cloud or nonfinite state.
-        if (isFullStatesGroupFinite(_state) && pcl_w_wait_pub && !pcl_w_wait_pub->empty() &&
-            LidarMeasures.last_lio_update_time == pending_pair.target_time)
-            pending_pair.phase = PendingLivoPair::LioReady;
-        else
-            pending_pair.skip(PendingLivoPair::InvalidOutput);
+        // 激光阶段只交接，不写图、不发布、不再传播。
+        pending_frame_.emplace(std::move(frame));
+        pending_pair.phase = PendingLivoPair::LioReady;
+        fastlivo_sync::stage(*this, "lio_completed", true, false);
+        return;
     }
-    // 只有位姿有限、点云已就绪、且 LIVO 配对已授权的扫描才对外发出表面观测；
-    // 无效扫描（含 handoff 下被跳过的配对）根本不发 on_post_lio_surfaces，因此不存在悬挂观测。
-    const bool can_emit_surface_scan = isFullStatesGroupFinite(_state) && pcl_w_wait_pub &&
-        !pcl_w_wait_pub->empty() &&
-        (slam_mode_ != LIVO || img_en == 0 || pending_pair.phase == PendingLivoPair::LioReady);
-    if (can_emit_surface_scan) {
-        // 发出观测的同时把本扫描固定到这个钩子实例上，后续收尾不再读取当前挂载的实例。
-        if (auto surface_hook = acquireSurfacePipelineHook()) {
-            ++surface_scan_seq_;
-            pending_surface_scan_active_ = true;
-            pending_surface_scan_seq_ = surface_scan_seq_;
-            pending_surface_scan_rev_kf_id_ = rev_kf_id_for_scan;
-            pending_surface_scan_stamp_ns_ = rev_scan_ns;
-            pending_surface_scan_hook_ = surface_hook;
-            surface_hook->on_post_lio_surfaces(surface_scan_seq_, rev_kf_id_for_scan, rev_scan_ns,
-                                               _state, *voxelmap_manager, feats_down_body);
-        }
-        // 没有视觉后继（ONLY_LIO / ONLY_LO / 关闭视觉）时立即按“无视觉更新”提交。
-        if (slam_mode_ != LIVO || img_en == 0)
-            closePendingSurfaceScan(true, nullptr, false, nullptr);
-    }
-    fastlivo_sync::stage(*this, "lio_completed", true, false);
-    // Optional diagnostic copy only, after the current LIO/map update and before
-    // the paired VIO. The default-disabled exporter never changes native state.
-    fastlivo_visual_snapshot::export_if_requested(_state, _pv_list,
-        voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time,
-        pending_pair.source_stamp_valid ? pending_pair.source_stamp_ns : 0,
-        odom_frame, raw_body_frame, voxelmap_manager->config_setting_.max_voxel_size_);
 
+    const auto result = runUnifiedEstimationAndCommit(frame, {});
+    fastlivo_sync::stage(*this, "lio_completed", result.has_value(), false);
+    if (!result.has_value()) return;
+    transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
+    diag_stage(13, 1, _state);
+    publishConvergedScanOutputs(false, false, LidarMeasures.last_lio_update_time, t0);
 }
 
 void LIVMapper::run(rclcpp::Node::SharedPtr &node) {
@@ -846,4 +708,53 @@ void LIVMapper::imu_prop_callback() {
         pubImuPropOdom->publish(imu_prop_odom);
     }
     mtx_buffer_imu_prop.unlock();
+}
+
+LIVMapper::~LIVMapper() {
+    pending_frame_.reset();
+    if (this->node && (lvft_fused_frames_ > 0 || !frontend_features_shm_path.empty())) {
+        RCLCPP_INFO(this->node->get_logger(),
+                    "[LVFT_FUSION] summary fused_frames=%zu total_priors=%zu",
+                    lvft_fused_frames_, lvft_fused_priors_);
+    }
+    if (this->node && unified_map_) {
+        const auto rev_sum = unified_map_->lifecycle_summary();
+        RCLCPP_INFO(
+            this->node->get_logger(),
+            "[UNIFIED_FRONTEND] summary pre_dyn_box=%zu zupt_fired=%zu zupt_cv_blocked=%zu "
+            "rev_kfs=%zu rev_verified=%zu rev_active=%zu rev_disputed=%zu rev_archived=%zu",
+            pre_dyn_box_pts_, unified_zupt_fired_, unified_zupt_cv_blocked_,
+            rev_sum.keyframes, rev_sum.verified, rev_sum.active, rev_sum.disputed,
+            rev_sum.archived);
+    }
+    // 统一前端帧账本与求解耗时遥测：calls 为入口总次数，rejected 与 bootstrap/tracking
+    // 互斥，commit_fail 是 rejected 中写图失败的子集；p95 取排序后最近秩，无样本输出 0。
+    {
+        std::vector<double> samples = uf_solve_ms_;
+        double solve_mean_ms = 0.0, solve_p95_ms = 0.0, solve_max_ms = 0.0;
+        if (!samples.empty()) {
+            std::sort(samples.begin(), samples.end());
+            double sum = 0.0;
+            for (double v : samples) sum += v;
+            solve_mean_ms = sum / static_cast<double>(samples.size());
+            const size_t rank =
+                static_cast<size_t>(std::ceil(0.95 * static_cast<double>(samples.size())));
+            solve_p95_ms = samples[std::min(samples.size(), std::max<size_t>(1, rank)) - 1];
+            solve_max_ms = samples.back();
+        }
+        const double rss_hwm_mb = read_peak_rss_mb();
+        if (this->node) {
+            RCLCPP_INFO(this->node->get_logger(),
+                        "[UNIFIED_FRONTEND] perf calls=%zu bootstrap=%zu tracking=%zu rejected=%zu "
+                        "commit_fail=%zu solve_mean_ms=%.3f solve_p95_ms=%.3f solve_max_ms=%.3f "
+                        "rss_hwm_mb=%.1f",
+                        uf_calls_total_, uf_bootstrap_frames_, uf_tracking_frames_,
+                        uf_rejected_frames_, uf_commit_failed_frames_, solve_mean_ms,
+                        solve_p95_ms, solve_max_ms, rss_hwm_mb);
+        }
+    }
+    try {
+        stop_ingress(false);
+    } catch (...) {
+    }
 }

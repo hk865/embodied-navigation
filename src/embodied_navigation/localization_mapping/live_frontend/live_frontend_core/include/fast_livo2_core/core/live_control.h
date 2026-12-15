@@ -7,6 +7,8 @@
 
 namespace live_control {
 
+inline constexpr double command_lifetime_s = .25;
+
 // 传感器时钟决定因果顺序，单调时钟只检查消息是否滞留。
 struct Command {
     double stamp_s;

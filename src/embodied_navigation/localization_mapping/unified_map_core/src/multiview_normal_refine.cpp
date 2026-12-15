@@ -249,6 +249,8 @@ UnifiedReversibleMap::refine_surface_normal_multiview(uint64_t surface_id) {
         (last_H_marg + Eigen::Matrix2d::Identity() * 1e-2).ldlt().solve(Eigen::Matrix2d::Identity());
     surf.cov_3x3.topLeftCorner<2, 2>() = cov_tan;
     ++surf.version;
+    ++meta_.snapshot_id;
+    push_snapshot_history_locked();
 
     res.updated = true;
     res.refined_normal_W = n_cur;

@@ -131,7 +131,7 @@ export AMENT_PREFIX_PATH="$fe_ament:$install_prefix:$dependency_prefix${AMENT_PR
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-91}
 
 preflight_status=0
-preflight_json=$(python3 -B - "$runner" "$core" "$parameters" "$camera" "$dependency_prefix" "$parameter_override" "$mode" "$capture_result" "$camera_blackboard" "$observer_namespace" "$lidar_topic" "$script_dir" "$observer_transport" "$observer_transport_source" "$sensor_parameters" <<'PY'
+preflight_json=$(python3 -B - "$runner" "$core" "$parameters" "$camera" "$dependency_prefix" "$parameter_override" "$mode" "$capture_result" "$camera_blackboard" "$observer_namespace" "$lidar_topic" "$script_dir" "$observer_transport" "$observer_transport_source" "$sensor_parameters" "$frontend" <<'PY'
 import hashlib
 import json
 import os
@@ -152,6 +152,7 @@ sys.path.insert(0, sys.argv[12])
 from dynanav_observer_transport import select_transport
 transport = select_transport(mode, sys.argv[13], os.environ, Path(sys.argv[12]).parent, Path.cwd(), lidar_topic=lidar_input_topic)
 transport["policy_source"] = sys.argv[14]
+frontend_name = sys.argv[16]
 sensor_parameters = Path(sys.argv[15]) if sys.argv[15] else None
 sensor_values = (
     yaml.safe_load(sensor_parameters.read_text())["/**"]["ros__parameters"]
@@ -262,7 +263,9 @@ for path in (runner, core):
             unresolved[str(path)] = failures
 core_bytes = core.read_bytes() if core.is_file() else b""
 capability_marker = b"common.allow_lio_only" in core_bytes
-post_vio_capability = b"publish.post_vio_odometry_en" in core_bytes
+odometry_marker = b"publish.post_vio_odometry_en" in core_bytes
+covariance_marker = b"pose_covariance_convention" in core_bytes
+post_vio_capability = (odometry_marker and covariance_marker) if frontend_name == "live_frontend" else odometry_marker
 ouster_capability = b"common.allow_ouster_lidar" in core_bytes
 capability_errors = []
 if sensor_parameters is not None and not ouster_capability:
@@ -292,12 +295,13 @@ if sensor_parameters is not None and ouster_capability and missing_rtx_features:
         + ". Pass --binary-prefix BUILD_ROOT for the matching updated build; "
           "a YAML setting alone does not enable missing native code."
     )
-post_vio_contract = ({"pose_source": "livo_post_vio", "state_stage": "post_vio",
-                      "twist_available": False, "pose_covariance_available": False,
-                      "unavailable_covariance_diagonal": 1e12,
-                      "visual_update_on_every_image": False,
-                      "publication_scope": "one final pose after an actually processed image; per-image status records whether a visual update was retained"}
-                     if post_vio_enabled else None)
+if frontend_name == "live_frontend" and post_vio_enabled and not post_vio_capability:
+    capability_errors.append("Selected native core lacks post-VIO world-frame pose covariance output; requires publish.post_vio_odometry_en and pose_covariance_convention.")
+post_vio_contract = (
+    ({"pose_source": "livo_post_vio", "state_stage": "post_vio", "twist_available": False, "pose_covariance_available": True, "pose_covariance_convention": "trans_W_rot_W_left", "pose_covariance_frame": "header.frame_id", "unavailable_covariance_diagonal": 1e12, "visual_update_on_every_image": False, "publication_scope": "one final pose after an actually processed image; per-image status records whether a visual update was retained"}
+     if frontend_name == "live_frontend" else
+     {"pose_source": "livo_post_vio", "state_stage": "post_vio", "twist_available": False, "pose_covariance_available": False, "unavailable_covariance_diagonal": 1e12, "visual_update_on_every_image": False, "publication_scope": "one final pose after an actually processed image; per-image status records whether a visual update was retained"})
+    if post_vio_enabled else None)
 # The scope text must describe the topic that is actually subscribed: the raw
 # depth-derived static-scene cloud is not the learned-person filtered candidate
 # cloud, and neither is the oracle-static cloud. Naming them the same would make
@@ -316,23 +320,18 @@ receipt = {
     "lidar_input_topic": lidar_input_topic,
     "lidar_input_scope": lidar_input_scope,
     "measurement_source": "RTX LiDAR range sensor; not RGB-D" if sensor_parameters else "RGB-D cloud; not an independent LiDAR sensor",
-    "lidar_sensor_parameters": ({"path": str(sensor_parameters),
-                                 "sha256": hashlib.sha256(sensor_parameters.read_bytes()).hexdigest(),
-                                 "parameters": sensor_values}
-                                if sensor_parameters is not None else None),
-    "lidar_point_contract": ({"model": "OS1_REV6_32ch10hz1024res", "lidar_type": 3,
-                              "frame_id": "go2_imu", "scan_line": 32, "scan_hz": 10.0,
-                              "t": "uint32 nanoseconds relative to scan-start header", "ring": "uint8",
-                              "sort": "native non-feature preprocessor sorts by t before scan-end calculation",
-                              "ground_truth_deskew": False,
-                              "capture_render_backend_required": "fabric",
-                              "capture_physics_fabric_required": True,
-                              "mount_updates_verified": False,
-                              "runtime_data_verified": False}
+    "lidar_sensor_parameters": ({"path": str(sensor_parameters), "sha256": hashlib.sha256(sensor_parameters.read_bytes()).hexdigest(), "parameters": sensor_values} if sensor_parameters is not None else None),
+    "lidar_point_contract": ({"model": "OS1_REV6_32ch10hz1024res", "lidar_type": 3, "frame_id": "go2_imu", "scan_line": 32, "scan_hz": 10.0,
+                              "t": "uint32 nanoseconds relative to scan-start header", "ring": "uint8", "sort": "native non-feature preprocessor sorts by t before scan-end calculation",
+                              "ground_truth_deskew": False, "capture_render_backend_required": "fabric", "capture_physics_fabric_required": True,
+                              "mount_updates_verified": False, "runtime_data_verified": False}
                              if sensor_parameters is not None else None),
     "tf_output_topic": "/tf" if observer_namespace == "/dynanav/lio_observer" else observer_namespace + "/tf",
+    "frontend": frontend_name,
     "post_vio_odometry_enabled": post_vio_enabled,
     "post_vio_output_capability_present": post_vio_capability,
+    "post_vio_odometry_marker_present": odometry_marker,
+    "post_vio_pose_covariance_marker_present": covariance_marker,
     "navigation_pose_topic": observer_namespace + ("/post_vio_odometry" if post_vio_enabled else "/aft_mapped_to_init"),
     "navigation_pose_source": "livo_post_vio" if post_vio_enabled else "lio_estimate",
     "post_vio_status_topic": observer_namespace + "/post_vio_odometry_status" if post_vio_enabled else None,
@@ -485,6 +484,8 @@ receipt = {
     "tf_output_topic": preflight["tf_output_topic"],
     "post_vio_odometry_enabled": preflight["post_vio_odometry_enabled"],
     "post_vio_output_capability_present": preflight["post_vio_output_capability_present"],
+    "post_vio_odometry_marker_present": preflight["post_vio_odometry_marker_present"],
+    "post_vio_pose_covariance_marker_present": preflight["post_vio_pose_covariance_marker_present"],
     "navigation_pose_topic": preflight["navigation_pose_topic"],
     "navigation_pose_source": preflight["navigation_pose_source"],
     "post_vio_status_topic": preflight["post_vio_status_topic"],

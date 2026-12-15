@@ -107,7 +107,6 @@ struct StationaryConfig {
     double max_gyro_std_rads = 0.02;
     double max_force_gravity_diff_mps2 = 0.35;
     double max_force_std_mps2 = 0.25;
-    double max_cmd_vel_mps = 0.03;
     double max_lv_shift_m = 0.015;
     double max_visual_parallax_px = 0.5;
     int enter_hysteresis_frames = 3; // 连续达标多帧才进入 ZUPT
@@ -125,6 +124,7 @@ class StationaryHypothesisDetector {
         std::string reason;
     };
 
+    void reset() noexcept;
     Decision update(const StationaryObservation &obs);
 
   private:

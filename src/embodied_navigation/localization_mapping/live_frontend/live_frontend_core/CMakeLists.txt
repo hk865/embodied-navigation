@@ -16,35 +16,10 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -funroll-loops")
 
 add_definitions(-DX86_ARCH)
-add_definitions(-DROOT_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/\")
 
-# OpenMP
-find_package(OpenMP QUIET)
-if(OpenMP_CXX_FOUND)
-  add_compile_options(${OpenMP_CXX_FLAGS})
-endif()
-
-# Enable the existing independent per-point LIO residual loop only.
-# Keep VIO and every other translation unit serial; no arithmetic changes.
-if(NOT OpenMP_CXX_FOUND)
-  message(FATAL_ERROR "LIO four-thread candidate requires OpenMP")
-endif()
-# MP_EN 只下发到从 voxel_map.cpp 拆出的 lio_iekf.cpp：该文件是唯一持有逐点残差并行循环的翻译单元，
-# 其余 VoxelMap 拆分件（voxel_octree.cpp / voxel_map_viz.cpp）保持串行，算术与 5e841c5 完全等价。
-set_source_files_properties(src/lio_iekf.cpp PROPERTIES
-  COMPILE_DEFINITIONS "MP_EN;MP_PROC_NUM=4"
-)
-
-# V16 enables only the two audited VIO patch loops; no global MP_EN reduction.
-set(V16_VIO_PATCH_THREADS "4" CACHE STRING "V16 VIO patch team size: 1 or 4")
-set(V16_VIO_PATCH_MIN_POINTS "64" CACHE STRING "V16 minimum patch count for OpenMP")
-if(NOT V16_VIO_PATCH_THREADS MATCHES "^(1|4)$" OR NOT V16_VIO_PATCH_MIN_POINTS MATCHES "^[0-9]+$")
-  message(FATAL_ERROR "Invalid frozen V16 VIO patch configuration")
-endif()
-# VIO 拆成 4 个翻译单元后，仅 vio_iekf.cpp 仍持有这两处 V16 patch 循环，故只向它下发宏定义。
-set_source_files_properties(src/vio_iekf.cpp PROPERTIES
-  COMPILE_DEFINITIONS "V16_VIO_PATCH_THREADS=${V16_VIO_PATCH_THREADS};V16_VIO_PATCH_MIN_POINTS=${V16_VIO_PATCH_MIN_POINTS}"
-)
+# 传播、预处理和主循环仍使用 OpenMP 计时。估计器骨架不指定残差并行策略。
+find_package(OpenMP REQUIRED)
+add_compile_options(${OpenMP_CXX_FLAGS})
 
 # Dependencies
 find_package(ament_cmake REQUIRED)
@@ -91,18 +66,18 @@ set(LIV_MAPPER_SOURCES
   src/liv_publishers.cpp
   src/liv_backend_bridge.cpp
 )
-# VIO：稀疏点、patch 重投影、检索、EKF 更新。
-set(VIO_SOURCES
-  src/vio_map_points.cpp
-  src/vio_warp_retrieve.cpp
-  src/vio_retrieve.cpp
-  src/vio_iekf.cpp
-)
-# VoxelMap：八叉树建图、LIO 迭代滤波、可视化输出。
-set(VOXEL_MAP_SOURCES
-  src/voxel_octree.cpp
-  src/lio_iekf.cpp
-  src/voxel_map_viz.cpp
+# 统一前端可逆地图与单先验联合估计器（替代旧版双图与串联滤波器）。
+set(UNIFIED_FRONTEND_SOURCES
+  src/unified_frontend_map.cpp
+  src/unified_frontend_map_query.cpp
+  src/unified_frontend_map_texel_query.cpp
+  src/unified_frontend_map_commit.cpp
+  src/unified_frontend_map_delta.cpp
+  src/unified_frontend_estimator.cpp
+  src/unified_frontend_estimator_lidar.cpp
+  src/unified_frontend_estimator_association.cpp
+  src/unified_frontend_estimator_visual.cpp
+  src/unified_frontend_estimator_joint.cpp
 )
 # unified_map_core 采用显式源清单而非 add_subdirectory：该目录不是 ROS 包，
 # 显式清单可避免 install/export 规则渗入，并让 ament_export_targets 保持零摩擦。
@@ -122,18 +97,14 @@ set(UNIFIED_MAP_CORE_SOURCES
 add_library(live_frontend_core SHARED
   src/runner.cpp
   src/backend/snapshot_bridge.cpp
-  src/visual_snapshot.cpp
-  src/multicamera_native.cpp
   src/live_control.cpp
   src/IMU_Processing.cpp
   src/frame.cpp
   src/preprocess.cpp
-  src/visual_point.cpp
   src/live_surface_frame.cpp
   src/utils.cpp
   ${LIV_MAPPER_SOURCES}
-  ${VIO_SOURCES}
-  ${VOXEL_MAP_SOURCES}
+  ${UNIFIED_FRONTEND_SOURCES}
   ${UNIFIED_MAP_CORE_SOURCES}
 )
 
@@ -226,7 +197,7 @@ install(DIRECTORY include/
   DESTINATION include
 )
 
-# unified_map_core 不是 ROS 包，但 voxel_map.h / vio.h / LIVMapper.h 会以
+# unified_map_core 不是 ROS 包，但 unified_frontend_map.hpp / unified_frontend_estimator.hpp 会以
 # embodied_navigation/unified_map_core/*.hpp 全路径 include 它，因此必须随本包一起安装；
 # 否则只有安装前缀的下游（live_frontend_ros）会在编译期缺头文件。
 # 源目录末尾的斜杠保留 include/ 下的 embodied_navigation/ 顶层，与 $<INSTALL_INTERFACE:include> 对齐。
@@ -243,4 +214,59 @@ ament_export_targets(live_frontend_core HAS_LIBRARY_TARGET)
 # 这里补齐 nlohmann_json、Sophus 与 Boost（Boost::headers 仅头文件，无需 COMPONENTS）。
 # PRIVATE 的 Boost::thread / vikit_ros / fmt / OpenMP 已不在链接接口里，故不再导出。
 ament_export_dependencies(${deps} nlohmann_json Sophus Boost)
+
+# 统一前端 CTest：每个测试文件独立可执行，失败返回非零并输出 PASS JSON。
+# 测试目标直接链接 live_frontend_core，并补齐与核心库相同的公共头与链接依赖，
+# 使测试既能引用 src/ 下的内部头，也能独立解析 ROS/PCL/OpenCV/Sophus/vikit 头。
+include(CTest)
+if(BUILD_TESTING)
+  enable_testing()
+  set(UNIFIED_FRONTEND_TEST_NAMES
+    unified_frontend_map_structure_test
+    unified_frontend_map_ray_reset_test
+    unified_frontend_estimator_math_test
+    unified_frontend_estimator_joint_test
+    unified_frontend_corridor_test
+    unified_frontend_remediation_test
+  )
+  foreach(test_name IN LISTS UNIFIED_FRONTEND_TEST_NAMES)
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_include_directories(${test_name} PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${vikit_ros_INCLUDE_DIRS}
+    )
+    ament_target_dependencies(${test_name} ${deps})
+    target_link_libraries(${test_name}
+      live_frontend_core
+      nlohmann_json::nlohmann_json
+      ${PCL_LIBRARIES}
+      ${OpenCV_LIBRARIES}
+      ${Sophus_LIBRARIES}
+      vikit_common::vikit_common
+      Boost::headers
+    )
+    set_property(TARGET ${test_name} APPEND PROPERTY LINK_LIBRARIES
+      ${Boost_LIBRARIES}
+      vikit_ros::vikit_ros
+      fmt::fmt
+    )
+    if(OpenMP_CXX_FOUND)
+      set_property(TARGET ${test_name} APPEND PROPERTY LINK_LIBRARIES OpenMP::OpenMP_CXX)
+    endif()
+    add_test(NAME ${test_name} COMMAND ${test_name})
+    # 测试进程的间接/动态依赖需要 ROS 资源与共享库搜索路径；把配置期环境注入
+    # CTest，使 ctest 在未预先 source ROS/依赖前缀的新 shell 中也能直接运行。
+    set(_test_env)
+    if(NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+      list(APPEND _test_env "LD_LIBRARY_PATH=$ENV{LD_LIBRARY_PATH}")
+    endif()
+    if(NOT "$ENV{AMENT_PREFIX_PATH}" STREQUAL "")
+      list(APPEND _test_env "AMENT_PREFIX_PATH=$ENV{AMENT_PREFIX_PATH}")
+    endif()
+    if(_test_env)
+      set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "${_test_env}")
+    endif()
+  endforeach()
+endif()
+
 ament_package()

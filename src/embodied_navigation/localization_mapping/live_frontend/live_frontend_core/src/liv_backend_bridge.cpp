@@ -82,8 +82,9 @@ fastlivo_backend::Transform backend_transform(const M3D &rotation, const V3D &tr
     return result;
 }
 }
-void LIVMapper::backendLioSnapshot() {
-    if (!backend_snapshots)
+void LIVMapper::backendLioSnapshot(const embodied_navigation::live_frontend::FrameMapCommitBatch &batch) {
+    const auto &points = batch.static_lidar_points;
+    if (!backend_snapshots || points.empty())
         return;
     // Constant-size state health, never a full-cloud integrity pass.
     if (p_imu->imu_need_init || !_state.rot_end.allFinite() || !_state.pos_end.allFinite() ||
@@ -92,8 +93,8 @@ void LIVMapper::backendLioSnapshot() {
     const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
     backend_snapshots->on_lio(stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
                               backend_transform(extR, extT), slam_mode_ == LIVO,
-                              feats_down_body->size(), [this](size_t i) noexcept {
-                                  const auto &p = feats_down_body->points[i];
+                              points.size(), [this, &points](size_t i) noexcept {
+                                  const auto &p = feats_down_body->points[points[i].point_index];
                                   return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
                               }, backend_covariance(_state));
 }

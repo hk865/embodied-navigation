@@ -231,32 +231,28 @@ score_and_select_visual_patches(const std::vector<VisualPatchCandidate> &candida
 
 StationaryHypothesisDetector::StationaryHypothesisDetector(StationaryConfig cfg) : cfg_(cfg) {}
 
+void StationaryHypothesisDetector::reset() noexcept {
+    window_.clear();
+    active_ = false;
+    enter_streak_ = exit_streak_ = 0;
+}
+
 StationaryHypothesisDetector::Decision
 StationaryHypothesisDetector::update(const StationaryObservation &obs) {
     Decision dec;
+    // 证据断流或运动未排除时，同时丢弃旧窗口与进入、退出计数。
+    if (!obs.has_cmd_vel || !obs.cmd_vel_mps.isZero(0.) || !obs.lv_observable) {
+        reset();
+        dec.velocity_uncertain = !obs.lv_observable || !obs.has_cmd_vel;
+        dec.reason = !obs.lv_observable ? "lv_unobservable_reject_constant_velocity_trap" :
+                     (!obs.has_cmd_vel ? "missing_cmd_vel" : "nonzero_cmd_vel");
+        return dec;
+    }
     window_.push_back(obs);
     if (window_.size() > std::max<size_t>(1, cfg_.window_size)) {
         window_.erase(window_.begin());
     }
 
-    // 1. 若底盘明确存在运动指令或当前帧陀螺/比力方差异常，立即否决静止。
-    if (obs.has_cmd_vel && obs.cmd_vel_mps.norm() > cfg_.max_cmd_vel_mps) {
-        active_ = false;
-        enter_streak_ = 0;
-        dec.is_stationary = false;
-        dec.reason = "nonzero_cmd_vel";
-        return dec;
-    }
-
-    // 2. 检查可信静态区域 L/V 相对运动：L/V 退化时（如空白长廊匀速直行），绝不依据 IMU 零角速度+恒重比力误锁零速。
-    if (!obs.lv_observable) {
-        active_ = false;
-        enter_streak_ = 0;
-        dec.is_stationary = false;
-        dec.velocity_uncertain = true;
-        dec.reason = "lv_unobservable_reject_constant_velocity_trap";
-        return dec;
-    }
     if (obs.lv_rel_shift_m > cfg_.max_lv_shift_m ||
         obs.visual_parallax_px > cfg_.max_visual_parallax_px) {
         ++exit_streak_;

@@ -11,6 +11,49 @@ which is included as part of this source code package.
 */
 
 #include "liv_mapper_internal.hpp"
+#include <algorithm>
+#include <array>
+
+namespace {
+// 将 StatesGroup 前 6 维后验协方差 C6 = [C_φφ C_φt; C_tφ C_tt]（右乘机体系旋转误差
+// 在前、里程计世界系平移误差在后）换基并重排为 ROS nav_msgs/Odometry 的标准顺序
+// [平移(x,y,z); 世界固定轴旋转(rx,ry,rz)]，按行优先写入 6x6：
+//   C_ros = [[C_tt, C_tφ R^T], [R C_φt, R C_φφ R^T]]，R = state.rot_end。
+// 若协方差非有限、非对称、非正定或姿态非正交，则回退 1e12 对角占位并返回 false，
+// 禁止把坏值或全零矩阵伪装成确定位姿。
+bool writeOdomPoseCovariance(const StatesGroup &state, std::array<double, 36> &out) {
+    out.fill(0.0);
+    const auto body = state.cov.topLeftCorner<6, 6>();
+    const M3D &R = state.rot_end;
+    const bool pose_valid = body.allFinite() && R.allFinite() &&
+        (R.transpose() * R).isApprox(M3D::Identity(), 1e-6) &&
+        std::abs(R.determinant() - 1.0) <= 1e-6 && body.isApprox(body.transpose(), 1e-6);
+    bool symmetric_positive = false;
+    Eigen::Matrix<double, 6, 6> symmetric = Eigen::Matrix<double, 6, 6>::Zero();
+    if (pose_valid) {
+        symmetric = 0.5 * (body + body.transpose());
+        Eigen::LLT<Eigen::Matrix<double, 6, 6>> llt(symmetric);
+        symmetric_positive = llt.info() == Eigen::Success;
+    }
+    Eigen::Matrix<double, 6, 6> world = Eigen::Matrix<double, 6, 6>::Zero();
+    if (symmetric_positive) {
+        world.topLeftCorner<3, 3>() = symmetric.bottomRightCorner<3, 3>();
+        world.topRightCorner<3, 3>() = symmetric.bottomLeftCorner<3, 3>() * R.transpose();
+        world.bottomLeftCorner<3, 3>() = R * symmetric.topRightCorner<3, 3>();
+        world.bottomRightCorner<3, 3>() = R * symmetric.topLeftCorner<3, 3>() * R.transpose();
+        world = 0.5 * (world + world.transpose());
+    }
+    if (!symmetric_positive || !world.allFinite()) {
+        for (size_t axis = 0; axis < 6; ++axis)
+            out[axis * 7] = 1e12;
+        return false;
+    }
+    for (int row = 0; row < 6; ++row)
+        for (int col = 0; col < 6; ++col)
+            out[row * 6 + col] = world(row, col);
+    return true;
+}
+} // namespace
 
 void LIVMapper::transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t,
                                const PointCloudXYZI::Ptr &input_cloud,
@@ -123,7 +166,7 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
         scan_watermark.commit(*committing_ingress->complete_scan, msg.get());
     else if (complete_scan_watermark)
         throw std::runtime_error("complete scan metadata missing after certified stream started");
-    lid_raw_data_buffer.push_back(PairedCloud{ptr});
+    lid_raw_data_buffer.push_back(PairedCloud{ptr, diag_stamp(msg->header.stamp)});
     lid_header_time_buffer.push_back(cur_head_time);
     last_timestamp_lidar = cur_head_time;
 
@@ -177,7 +220,7 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
         return;
     }
 
-    lid_raw_data_buffer.push_back(PairedCloud{ptr});
+    lid_raw_data_buffer.push_back(PairedCloud{ptr, diag_stamp(msg->header.stamp)});
     lid_header_time_buffer.push_back(cur_head_time);
     last_timestamp_lidar = cur_head_time;
 
@@ -361,6 +404,8 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in) {
     if (committing_ingress && committing_ingress->decode_error)
         std::rethrow_exception(committing_ingress->decode_error);
     cv::Mat img_cur = committing_ingress ? committing_ingress->image : getImageFromMsg(msg);
+    // 空消息无法绑定有效图像身份，不能留到激光传播后再发现。
+    if (img_cur.empty()) return;
     img_buffer.push_back(img_cur);
     img_time_buffer.push_back(img_time_correct);
     img_source_stamp_buffer.push_back(diag_stamp(msg_in->header.stamp));
@@ -375,115 +420,26 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in) {
     sig_buffer.notify_all();
 }
 
-// ===== GPS / Ground Truth Fusion =====
-void LIVMapper::gps_cbk(const nav_msgs::msg::Odometry::ConstSharedPtr &msg) {
-    bool first_time = !gps_received;
-    gps_position << msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z;
-    // Extract Euler angles from quaternion
-    tf2::Quaternion q(msg->pose.pose.orientation.x, msg->pose.pose.orientation.y,
-                      msg->pose.pose.orientation.z, msg->pose.pose.orientation.w);
-    tf2::Matrix3x3 m(q);
-    m.getRPY(gps_orientation(0), gps_orientation(1), gps_orientation(2));
-    gps_received = true;
-    if (first_time) {
-        RCLCPP_INFO(this->node->get_logger(), "[ GPS ] First GPS received: pos=(%.2f, %.2f, %.2f)",
-                    gps_position.x(), gps_position.y(), gps_position.z());
-    }
-}
-
-void LIVMapper::gpsUpdate() {
-    if (!ekf_finish_once)
-        return;
-
-    // ---- Position observation ----
-    V3D pos_residual = gps_position - _state.pos_end;
-
-    // Build H matrix: 3 rows x 19 cols, only position columns (3-5) = identity
-    Eigen::Matrix<double, 3, 19> H_pos = Eigen::Matrix<double, 3, 19>::Zero();
-    H_pos.block<3, 3>(0, 3) = Eigen::Matrix3d::Identity();
-
-    // Measurement covariance R (3x3)
-    Eigen::Matrix3d R_pos = Eigen::Matrix3d::Identity() * gps_cov;
-    Eigen::Matrix3d R_pos_inv = R_pos.inverse();
-
-    // ---- ESIKF update for position (direct measurement, zero prior) ----
-    // Note: GPS update happens AFTER LIO already corrected _state.
-    // Using state_propagat - _state as prior would fight the LIO result.
-    // Instead, use zero prior → pure measurement correction.
-    Eigen::Matrix<double, 19, 19> H_T_H = H_pos.transpose() * R_pos_inv * H_pos;
-    Eigen::Matrix<double, 19, 19> I_STATE = Eigen::Matrix<double, 19, 19>::Identity();
-    Eigen::Matrix<double, 19, 19> K_1 = (H_T_H + _state.cov.inverse()).inverse();
-    Eigen::Matrix<double, 19, 19> G = K_1 * H_T_H;
-    Eigen::Matrix<double, 19, 1> HTz = H_pos.transpose() * R_pos_inv * pos_residual;
-
-    // Zero prior: solution = K_1 * HTz (no prior correction term)
-    Eigen::Matrix<double, 19, 1> solution = K_1 * HTz;
-
-    V3D pos_correction = solution.block<3, 1>(3, 0);
-    RCLCPP_INFO_ONCE(
-        this->node->get_logger(),
-        "[ GPS ] Correction applied: pos_delta=(%.3f, %.3f, %.3f), residual=(%.3f, %.3f, %.3f)",
-        pos_correction.x(), pos_correction.y(), pos_correction.z(), pos_residual.x(),
-        pos_residual.y(), pos_residual.z());
-
-    _state += solution;
-    _state.cov = (I_STATE - G) * _state.cov;
-
-    // ---- Orientation observation (optional) ----
-    if (gps_fuse_orientation) {
-        // Use current state orientation and GPS orientation
-        V3D euler_state = _state.rot_end.eulerAngles(2, 1, 0);
-        V3D ori_residual = gps_orientation - euler_state;
-
-        // Wrap yaw to [-pi, pi]
-        ori_residual(2) = fmod(ori_residual(2) + M_PI, 2 * M_PI) - M_PI;
-
-        // H_ori: only rotation columns (0-2) = identity
-        Eigen::Matrix<double, 3, 19> H_ori = Eigen::Matrix<double, 3, 19>::Zero();
-        H_ori.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity();
-
-        Eigen::Matrix3d R_ori =
-            Eigen::Matrix3d::Identity() * (gps_cov * 10.0); // orientation less trusted
-        Eigen::Matrix3d R_ori_inv = R_ori.inverse();
-
-        Eigen::Matrix<double, 19, 19> H_T_H_ori = H_ori.transpose() * R_ori_inv * H_ori;
-        Eigen::Matrix<double, 19, 19> K_1_ori = (H_T_H_ori + _state.cov.inverse()).inverse();
-        Eigen::Matrix<double, 19, 19> G_ori = K_1_ori * H_T_H_ori;
-        Eigen::Matrix<double, 19, 1> HTz_ori = H_ori.transpose() * R_ori_inv * ori_residual;
-
-        // Zero prior: same reason as position update
-        Eigen::Matrix<double, 19, 1> solution_ori = K_1_ori * HTz_ori;
-
-        _state += solution_ori;
-        _state.cov = (I_STATE - G_ori) * _state.cov;
-    }
-}
-
 void LIVMapper::publish_img_rgb(
-    const rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr &pubImage,
-    VIOManagerPtr vio_manager) {
+    const rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr &pubImage) {
     // BOUNDARY_TIMING_BEGIN pub_publish_img_rgb
     fastlivo_timing::Scope timing_pub_publish_img_rgb(7);
     // BOUNDARY_TIMING_END pub_publish_img_rgb
-    cv::Mat img_rgb = vio_manager->img_cp;
-    if (img_rgb.empty()) {
-        RCLCPP_WARN(this->node->get_logger(), "[ RGB ] img_cp is empty, skipping publish");
+    if (last_rgb_img_.empty()) {
         return;
     }
     cv_bridge::CvImage out_msg;
-    out_msg.header.stamp = this->node->get_clock()->now();
-    // out_msg.header.frame_id = odom_frame;
+    out_msg.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     out_msg.encoding = sensor_msgs::image_encodings::BGR8;
-    out_msg.image = img_rgb;
+    out_msg.image = last_rgb_img_;
     sensor_msgs::msg::Image ros_img;
     out_msg.toImageMsg(ros_img);
     pubImage->publish(ros_img);
 }
 
-// Provide output format for LiDAR-visual BA
+// 为下游提供世界系彩色点云（LIVO）或强度点云（LIO/LO）
 void LIVMapper::publish_frame_world(
-    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes,
-    VIOManagerPtr vio_manager) {
+    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudFullRes) {
     // BOUNDARY_TIMING_BEGIN pub_publish_frame_world
     fastlivo_timing::Scope timing_pub_publish_frame_world(7);
     // BOUNDARY_TIMING_END pub_publish_frame_world
@@ -500,39 +456,36 @@ void LIVMapper::publish_frame_world(
         *pcl_wait_pub += *pcl_w_wait_pub;
         ++pending_scan_num;
         const int scans_per_publish = std::max(1, pub_scan_num);
-        const bool camera_ready = vio_manager->new_frame_ && !vio_manager->img_rgb.empty();
+        const bool camera_ready = visual_frame_ && !last_raw_rgb_img_.empty();
         if (pending_scan_num >= scans_per_publish && camera_ready) {
             pending_scan_num = 0;
             projection_attempted = true;
-            size_t size = pcl_wait_pub->points.size();
+            const size_t size = pcl_wait_pub->points.size();
             laserCloudWorldRGB->reserve(size);
-            // double inv_expo = _state.inv_expo_time;
-            cv::Mat img_rgb = vio_manager->img_rgb;
+            const cv::Mat img_rgb = last_raw_rgb_img_;
             for (size_t i = 0; i < size; i++) {
                 PointTypeRGB pointRGB;
                 pointRGB.x = pcl_wait_pub->points[i].x;
                 pointRGB.y = pcl_wait_pub->points[i].y;
                 pointRGB.z = pcl_wait_pub->points[i].z;
 
-                V3D p_w(pcl_wait_pub->points[i].x, pcl_wait_pub->points[i].y,
-                        pcl_wait_pub->points[i].z);
-                V3D pf(vio_manager->new_frame_->w2f(p_w));
+                const V3D p_w(pcl_wait_pub->points[i].x, pcl_wait_pub->points[i].y,
+                              pcl_wait_pub->points[i].z);
+                const V3D pf(visual_frame_->w2f(p_w));
                 if (!pf.allFinite() || pf[2] <= 0)
                     continue;
-                V2D pc(vio_manager->new_frame_->w2c(p_w));
+                const V2D pc(visual_frame_->w2c(p_w));
 
                 if (live_visual::inside_image(pc.x(), pc.y(), img_rgb.cols, img_rgb.rows) &&
-                    vio_manager->new_frame_->cam_->isInFrame(pc.cast<int>(), 3)) {
-                    V3F pixel = vio_manager->getInterpolatedPixel(img_rgb, pc);
-                    if (!pixel.allFinite())
+                    visual_frame_->cam_->isInFrame(pc.cast<int>(), 3)) {
+                    const int px = static_cast<int>(std::floor(pc.x()));
+                    const int py = static_cast<int>(std::floor(pc.y()));
+                    if (px < 0 || py < 0 || px >= img_rgb.cols || py >= img_rgb.rows)
                         continue;
-                    pointRGB.r = pixel[2];
-                    pointRGB.g = pixel[1];
-                    pointRGB.b = pixel[0];
-                    // pointRGB.r = pixel[2] * inv_expo; pointRGB.g = pixel[1] * inv_expo; pointRGB.b = pixel[0] * inv_expo;
-                    // if (pointRGB.r > 255) pointRGB.r = 255; else if (pointRGB.r < 0) pointRGB.r = 0;
-                    // if (pointRGB.g > 255) pointRGB.g = 255; else if (pointRGB.g < 0) pointRGB.g = 0;
-                    // if (pointRGB.b > 255) pointRGB.b = 255; else if (pointRGB.b < 0) pointRGB.b = 0;
+                    const cv::Vec3b bgr = img_rgb.at<cv::Vec3b>(py, px);
+                    pointRGB.r = bgr[2];
+                    pointRGB.g = bgr[1];
+                    pointRGB.b = bgr[0];
                     if (pf.norm() > blind_rgb_points)
                         laserCloudWorldRGB->push_back(pointRGB);
                 }
@@ -578,25 +531,23 @@ void LIVMapper::publish_frame_world(
             } else {
                 *pcl_wait_save_intensity += *pcl_w_wait_pub;
             }
-            if (LidarMeasures.lio_vio_flg == LIO || LidarMeasures.lio_vio_flg == LO)
-                scan_wait_num++;
+            // 两种模式均只在终态到达此处，图像阶段也须推进落盘计数。
+            ++scan_wait_num;
             break;
 
-        case 1: /** body frame **/
-            if (LidarMeasures.lio_vio_flg == LIO || LidarMeasures.lio_vio_flg == LO) {
-                int size = feats_undistort->points.size();
-                PointCloudXYZI::Ptr laserCloudBody(new PointCloudXYZI(size, 1));
-                for (int i = 0; i < size; i++) {
-                    RGBpointBodyLidarToIMU(&feats_undistort->points[i], &laserCloudBody->points[i]);
-                }
-                *pcl_wait_save_intensity += *laserCloudBody;
-                scan_wait_num++;
-                cout << "save body frame points: " << pcl_wait_save_intensity->points.size()
-                     << endl;
+        case 1: {
+            int size = feats_undistort->points.size();
+            PointCloudXYZI::Ptr laserCloudBody(new PointCloudXYZI(size, 1));
+            for (int i = 0; i < size; i++) {
+                RGBpointBodyLidarToIMU(&feats_undistort->points[i], &laserCloudBody->points[i]);
             }
+            *pcl_wait_save_intensity += *laserCloudBody;
+            scan_wait_num++;
+            cout << "save body frame points: " << pcl_wait_save_intensity->points.size()
+                 << endl;
             pcd_save_interval = 1;
-
             break;
+        }
 
         default:
             pcd_save_interval = 1;
@@ -605,8 +556,7 @@ void LIVMapper::publish_frame_world(
         }
         if ((pcl_wait_save->size() > 0 || pcl_wait_save_intensity->size() > 0) &&
             pcd_save_interval > 0 && scan_wait_num >= pcd_save_interval) {
-            string all_points_dir(string(string(ROOT_DIR) + "Log/pcd/") + ss_time.str() +
-                                  string(".pcd"));
+            const auto all_points_dir = (log_directory / "pcd" / (ss_time.str() + ".pcd")).string();
 
             pcl::PCDWriter pcd_writer;
 
@@ -631,7 +581,7 @@ void LIVMapper::publish_frame_world(
             scan_wait_num = 0;
         }
 
-        if (LidarMeasures.lio_vio_flg == LIO || LidarMeasures.lio_vio_flg == LO) {
+        {
             Eigen::Quaterniond q(_state.rot_end);
             fout_lidar_pos << std::fixed << std::setprecision(6);
             fout_lidar_pos << LidarMeasures.measures.back().lio_time << " " << _state.pos_end[0]
@@ -643,9 +593,9 @@ void LIVMapper::publish_frame_world(
         static int img_wait_num = 0;
         img_wait_num++;
 
-        if (img_save_interval > 0 && img_wait_num >= img_save_interval) {
-            imwrite(string(string(ROOT_DIR) + "Log/image/") + ss_time.str() + string(".png"),
-                    vio_manager->img_rgb);
+        if (img_save_interval > 0 && img_wait_num >= img_save_interval && !last_raw_rgb_img_.empty()) {
+            imwrite((log_directory / "image" / (ss_time.str() + ".png")).string(),
+                    last_raw_rgb_img_);
 
             Eigen::Quaterniond q(_state.rot_end);
             fout_visual_pos << std::fixed << std::setprecision(6);
@@ -664,23 +614,6 @@ void LIVMapper::publish_frame_world(
         PointCloudXYZI().swap(*pcl_w_wait_pub);
 }
 
-void LIVMapper::publish_visual_sub_map(
-    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubSubVisualMap) {
-    PointCloudXYZI::Ptr laserCloudFullRes(visual_sub_map);
-    int size = laserCloudFullRes->points.size();
-    if (size == 0)
-        return;
-    PointCloudXYZI::Ptr sub_pcl_visual_map_pub(new PointCloudXYZI());
-    *sub_pcl_visual_map_pub = *laserCloudFullRes;
-    if (1) {
-        sensor_msgs::msg::PointCloud2 laserCloudmsg;
-        pcl::toROSMsg(*sub_pcl_visual_map_pub, laserCloudmsg);
-        laserCloudmsg.header.stamp = this->node->get_clock()->now();
-        laserCloudmsg.header.frame_id = odom_frame;
-        pubSubVisualMap->publish(laserCloudmsg);
-    }
-}
-
 void LIVMapper::publish_effect_world(
     const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubLaserCloudEffect,
     const std::vector<PointToPlane> &ptpl_list) {
@@ -696,7 +629,7 @@ void LIVMapper::publish_effect_world(
     }
     sensor_msgs::msg::PointCloud2 laserCloudFullRes3;
     pcl::toROSMsg(*laserCloudWorld, laserCloudFullRes3);
-    laserCloudFullRes3.header.stamp = this->node->get_clock()->now();
+    laserCloudFullRes3.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     laserCloudFullRes3.header.frame_id = odom_frame;
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
@@ -739,15 +672,15 @@ void LIVMapper::publish_post_vio_odometry(bool visual_update_applied) {
     message.pose.pose.orientation.x = quaternion.x();
     message.pose.pose.orientation.y = quaternion.y();
     message.pose.pose.orientation.z = quaternion.z();
-    // Pose-only contract: do not silently treat the 19-D right-tangent state
-    // covariance as ROS fixed-axis pose covariance. The VIO MeasureGroup also
-    // has no synchronized gyro sample. Twist's default zeros are unavailable
-    // placeholders, never measured rest. Status makes both omissions explicit;
-    // consumers must use measured pose windows and a measured IMU yaw rate.
-    for (size_t axis = 0; axis < 6; ++axis) {
-        message.pose.covariance[axis * 7] = 1e12;
+    // 位姿协方差按 ROS 标准 [平移; 世界固定轴旋转] 顺序发布，可直接用于 NEES；
+    // 原始右乘机体系旋转误差约定与换算关系写入状态 JSON。VIO MeasureGroup 没有
+    // 同步陀螺样本，twist 保持 1e12 不可用占位，禁止把零角速当作静止。
+    std::array<double, 36> pose_covariance{};
+    const bool pose_covariance_available = writeOdomPoseCovariance(_state, pose_covariance);
+    std::copy(pose_covariance.begin(), pose_covariance.end(),
+              message.pose.covariance.begin());
+    for (size_t axis = 0; axis < 6; ++axis)
         message.twist.covariance[axis * 7] = 1e12;
-    }
     std_msgs::msg::String status;
     status.data = nlohmann::json{
         {"schema", "fastlivo_post_vio_pose/v1"},
@@ -755,7 +688,9 @@ void LIVMapper::publish_post_vio_odometry(bool visual_update_applied) {
         {"pose_source", "livo_post_vio"},
         {"state_stage", "post_vio"},
         {"visual_update_applied", visual_update_applied},
-        {"pose_covariance_available", false},
+        {"pose_covariance_available", pose_covariance_available},
+        {"pose_covariance_convention", "trans_W_rot_W_left"},
+        {"pose_covariance_frame", odom_frame},
         {"twist_available", false},
         {"unavailable_covariance_diagonal", 1e12},
     }.dump();
@@ -776,17 +711,25 @@ void LIVMapper::publish_odometry(
                                      ? sec2Stamp(LidarMeasures.last_lio_update_time)
                                      : this->node->get_clock()->now();
     set_posestamp(odomAftMapped.pose.pose);
+    // 与 post_vio 共用同一世界系换算；协方差不可用时诚实回退 1e12 占位。
+    std::array<double, 36> pose_covariance{};
+    writeOdomPoseCovariance(_state, pose_covariance);
+    std::copy(pose_covariance.begin(), pose_covariance.end(),
+              odomAftMapped.pose.covariance.begin());
+    // 速度估计可用，但未携带可信运动学方差，禁止保留零协方差。
+    std::fill(odomAftMapped.twist.covariance.begin(), odomAftMapped.twist.covariance.end(),
+              0.0);
+    for (size_t axis = 0; axis < 6; ++axis)
+        odomAftMapped.twist.covariance[axis * 7] = 1e12;
     // Rotate linear velocity from world into child/body axes. The angular
     // fields below use gyro minus bias without this additional rotation.
     const V3D body_velocity = _state.rot_end.transpose() * _state.vel_end;
     odomAftMapped.twist.twist.linear.x = body_velocity.x();
     odomAftMapped.twist.twist.linear.y = body_velocity.y();
     odomAftMapped.twist.twist.linear.z = body_velocity.z();
-    V3D body_omega = V3D::Zero();
-    if (!LidarMeasures.measures.empty() && !LidarMeasures.measures.back().imu.empty()) {
-        const auto &gyro = LidarMeasures.measures.back().imu.back()->angular_velocity;
-        body_omega = V3D(gyro.x, gyro.y, gyro.z) - _state.bias_g;
-    }
+    // 图像交接包没有 IMU，读取本次实际传播末样本，避免把空队列发布为零角速。
+    const auto &gyro = p_imu->last_imu_sample()->angular_velocity;
+    const V3D body_omega = V3D(gyro.x, gyro.y, gyro.z) - _state.bias_g;
     odomAftMapped.twist.twist.angular.x = body_omega.x();
     odomAftMapped.twist.twist.angular.y = body_omega.y();
     odomAftMapped.twist.twist.angular.z = body_omega.z();
@@ -821,7 +764,7 @@ void LIVMapper::publish_mavros(
     // BOUNDARY_TIMING_BEGIN pub_publish_mavros
     fastlivo_timing::Scope timing_pub_publish_mavros(7);
     // BOUNDARY_TIMING_END pub_publish_mavros
-    msg_body_pose.header.stamp = this->node->get_clock()->now();
+    msg_body_pose.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     msg_body_pose.header.frame_id = odom_frame;
     set_posestamp(msg_body_pose.pose);
     mavros_pose_publisher->publish(msg_body_pose);
@@ -832,7 +775,7 @@ void LIVMapper::publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::Share
     fastlivo_timing::Scope timing_pub_publish_path(7);
     // BOUNDARY_TIMING_END pub_publish_path
     set_posestamp(msg_body_pose.pose);
-    msg_body_pose.header.stamp = this->node->get_clock()->now();
+    msg_body_pose.header.stamp = sec2Stamp(LidarMeasures.last_lio_update_time);
     msg_body_pose.header.frame_id = odom_frame;
     path.poses.push_back(msg_body_pose);
     pubPath->publish(path);

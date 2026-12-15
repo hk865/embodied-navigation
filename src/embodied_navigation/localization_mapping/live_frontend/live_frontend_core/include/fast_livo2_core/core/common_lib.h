@@ -15,6 +15,7 @@ which is included as part of this source code package.
 #include <cstdint>
 
 #include <utils/so3_math.h>
+#include <vector>
 #include <utils/types.h>
 #include <utils/color.h>
 #include <utils/utils.h>
@@ -37,7 +38,6 @@ using namespace Sophus;
 #define SIZE_SMALL (100)
 #define VEC_FROM_ARRAY(v) v[0], v[1], v[2]
 #define MAT_FROM_ARRAY(v) v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]
-#define DEBUG_FILE_DIR(name) (string(string(ROOT_DIR) + "Log/" + name))
 
 enum LID_TYPE
 {
@@ -85,6 +85,9 @@ struct LidarMeasureGroup
   PointCloudXYZI::Ptr lidar;
   PointCloudXYZI::Ptr pcl_proc_cur;
   PointCloudXYZI::Ptr pcl_proc_next;
+  // 与两段点云一一对应，保留跨图像切片和重排前的雷达源时间。
+  std::vector<uint64_t> current_scan_stamps_ns;
+  std::vector<uint64_t> next_scan_stamps_ns;
   deque<struct MeasureGroup> measures;
   EKF_STATE lio_vio_flg;
   int lidar_scan_index_now;
@@ -104,33 +107,27 @@ struct LidarMeasureGroup
   };
 };
 
-typedef struct pointWithVar
-{
-  // V32 observation-only source identity of the point's insertion into the map.
-  // Never read by association, uncertainty propagation or state estimation.
-  uint64_t surface_diag_sequence = 0, surface_diag_stamp_ns = 0;
-  Eigen::Vector3d point_b;     // point in the lidar body frame
-  Eigen::Vector3d point_i;     // point in the imu body frame
-  Eigen::Vector3d point_w;     // point in the world frame
-  Eigen::Matrix3d var_nostate; // the var removed the state covarience
-  Eigen::Matrix3d body_var;
-  Eigen::Matrix3d var;
-  Eigen::Matrix3d point_crossmat;
-  Eigen::Vector3d normal;
-  pointWithVar()
-  {
-    var_nostate = Eigen::Matrix3d::Zero();
-    var = Eigen::Matrix3d::Zero();
-    body_var = Eigen::Matrix3d::Zero();
-    point_crossmat = Eigen::Matrix3d::Zero();
-    point_b = Eigen::Vector3d::Zero();
-    point_i = Eigen::Vector3d::Zero();
-    point_w = Eigen::Vector3d::Zero();
-    normal = Eigen::Vector3d::Zero();
-  };
-} pointWithVar;
+// 与去畸变输出同序的实测回波，在目标时刻的 IMU 系表达。缺少逐点起点时禁止穿空。
+struct DeskewedReturn {
+  uint64_t scan_stamp_ns = 0; // 原始扫描头，用于跨切片去重
+  int64_t stamp_ns = 0;       // 校准后的逐点采样时刻
+  Eigen::Vector3d origin_I = Eigen::Vector3d::Zero();
+  Eigen::Vector3d hit_I = Eigen::Vector3d::Zero();
+  bool valid = false;
+  // 单束测距标准差（米）；<=0 或非有限时由消费者按默认 0.02 m 处理。
+  double range_sigma_m = 0.0;
+};
 
+// 降采样候选只用于匹配。点与独立噪声已变到 IMU 系，不能再施加一次外参。
+struct pointWithVar {
+  Eigen::Vector3d point_b = Eigen::Vector3d::Zero();  // 激光系
+  Eigen::Vector3d point_i = Eigen::Vector3d::Zero();  // 目标时刻的 IMU 系
+  Eigen::Vector3d point_w = Eigen::Vector3d::Zero();  // 预测里程计系，仅供初筛
+  Eigen::Matrix3d body_var = Eigen::Matrix3d::Zero(); // 激光系测量协方差
+  Eigen::Matrix3d cov_I = Eigen::Matrix3d::Zero();    // 不含位姿与共享面误差
+};
 
+// 右乘旋转，其余分量加性。列起点依次为 0、3、6、7、10、13、16。
 struct StatesGroup
 {
   StatesGroup()
@@ -172,24 +169,17 @@ struct StatesGroup
     return *this;
   };
 
-  StatesGroup operator+(const Matrix<double, DIM_STATE, 1> &state_add)
+  StatesGroup operator+(const Matrix<double, DIM_STATE, 1> &state_add) const
   {
-    StatesGroup a;
-    a.rot_end = this->rot_end * Exp(state_add(0, 0), state_add(1, 0), state_add(2, 0));
-    a.pos_end = this->pos_end + state_add.block<3, 1>(3, 0);
-    a.inv_expo_time = this->inv_expo_time + state_add(6, 0);
-    a.vel_end = this->vel_end + state_add.block<3, 1>(7, 0);
-    a.bias_g = this->bias_g + state_add.block<3, 1>(10, 0);
-    a.bias_a = this->bias_a + state_add.block<3, 1>(13, 0);
-    a.gravity = this->gravity + state_add.block<3, 1>(16, 0);
-
-    a.cov = this->cov;
+    StatesGroup a(*this);
+    a += state_add;
     return a;
-  };
+  }
 
   StatesGroup &operator+=(const Matrix<double, DIM_STATE, 1> &state_add)
   {
-    this->rot_end = this->rot_end * Exp(state_add(0, 0), state_add(1, 0), state_add(2, 0));
+    // 旧三标量 Exp 会截断小于 1e-5 的转角，导致微小更新和差分检验失效。
+    this->rot_end *= Sophus::SO3<double>::exp(state_add.head<3>()).matrix();
     this->pos_end += state_add.block<3, 1>(3, 0);
     this->inv_expo_time += state_add(6, 0);
     this->vel_end += state_add.block<3, 1>(7, 0);
@@ -199,11 +189,11 @@ struct StatesGroup
     return *this;
   };
 
-  Matrix<double, DIM_STATE, 1> operator-(const StatesGroup &b)
+  Matrix<double, DIM_STATE, 1> operator-(const StatesGroup &b) const
   {
     Matrix<double, DIM_STATE, 1> a;
     M3D rotd(b.rot_end.transpose() * this->rot_end);
-    a.block<3, 1>(0, 0) = Log(rotd);
+    a.block<3, 1>(0, 0) = Sophus::SO3<double>(rotd).log();
     a.block<3, 1>(3, 0) = this->pos_end - b.pos_end;
     a(6, 0) = this->inv_expo_time - b.inv_expo_time;
     a.block<3, 1>(7, 0) = this->vel_end - b.vel_end;

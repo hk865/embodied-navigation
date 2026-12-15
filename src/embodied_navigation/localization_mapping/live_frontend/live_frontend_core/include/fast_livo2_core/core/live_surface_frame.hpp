@@ -15,9 +15,11 @@ class LiveSurfaceFrame {
     struct Factor {
         Vec normal, center;
         double offset, residual, variance;
+        uint64_t physical_group_hash; // 跨来源去重使用，与本地图编号分开
     };
 
     void prepare(const Snapshot *snapshot, int64_t scan_ns);
+    bool hasPriors() const { return !planes_.empty(); }
     bool hasBoxes() const { return boxes_ != nullptr; }
     size_t lastScanPriorCount() const { return scan_prior_count_; }
     bool excluded(const Vec &point_odom) const {
@@ -29,15 +31,24 @@ class LiveSurfaceFrame {
     // 每轮只给未匹配点补约束，限制查询次数、总行数和单个物理面的贡献。
     template <class Points, class Emit>
     void addPriors(const Points &points, const std::vector<unsigned char> &matched, Emit emit) const {
-        if (planes_.empty()) return;
+        // 兼容已提供里程计系点的独立调用者。
+        addPriors(points, matched, [](const auto &p) { return p.point_w; },
+                  [&](size_t i, const Factor &f) { emit(i, f); return true; });
+    }
+
+    template <class Points, class Project, class Emit>
+    void addPriors(const Points &points, const std::vector<unsigned char> &matched,
+                   Project project, Emit emit) const {
+        if (!hasPriors()) return;
         constexpr size_t max_queries = 256, max_rows = 32;
         const size_t stride = (points.size() + max_queries - 1) / max_queries;
         std::unordered_set<uint64_t> groups;
         for (size_t i = 0; i < points.size() && groups.size() < max_rows; i += stride) {
             if (matched[i]) continue;
-            if (auto factor = match(points[i].point_w, groups)) {
+            const auto factor = match(project(points[i]));
+            if (factor && !groups.count(factor->physical_group_hash) && emit(i, *factor)) {
+                groups.insert(factor->physical_group_hash);
                 ++scan_prior_count_;
-                emit(i, *factor);
             }
         }
     }
@@ -49,7 +60,7 @@ class LiveSurfaceFrame {
         double offset, confidence;
         Eigen::Matrix3d covariance;
     };
-    std::optional<Factor> match(const Vec &point_odom, std::unordered_set<uint64_t> &groups) const;
+    std::optional<Factor> match(const Vec &point_odom) const;
 
     const Snapshot *boxes_ = nullptr;
     int64_t scan_ns_ = 0;

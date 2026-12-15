@@ -79,7 +79,7 @@ class ArchitectureGuards(unittest.TestCase):
         core_root = "src/embodied_navigation/localization_mapping/live_frontend/live_frontend_core/"
         split_unit_pattern = re.compile(
             r"^(?:LIVMapper\.(?:h|cpp)|vio\.h|voxel_map\.h|"
-            r"(?:liv|vio|voxel)_.*\.(?:h|hpp|cpp)|"
+            r"(?:liv|vio|voxel|unified_frontend)_.*\.(?:h|hpp|cpp)|"
             r"lio_iekf\.cpp|surface_pipeline_hook\.hpp|plane_retirement\.hpp)$"
         )
         global_oversize, split_oversize, split_unit_oversize = [], [], []

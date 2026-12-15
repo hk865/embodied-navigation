@@ -6,7 +6,6 @@ namespace live_control {
 using Eigen::Matrix3d;
 using Eigen::MatrixXd;
 using Eigen::Vector3d;
-constexpr double command_lifetime_s = .25;
 
 void CommandHistory::push(Command command, bool stamped) {
     // 实际执行的带戳控制一经接入，就不允许普通 Twist 覆盖它或在断流时顶替。

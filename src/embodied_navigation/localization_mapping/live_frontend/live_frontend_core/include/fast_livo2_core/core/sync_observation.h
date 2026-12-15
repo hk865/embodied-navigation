@@ -190,13 +190,14 @@ inline void stage(const LIVMapper &mapper, const char *event, bool completed,
         // Effective means the normal LIO handler completed with measured residuals,
         // initialized IMU and finite pose. It is not navigation readiness or accuracy.
         const bool lio = std::strcmp(event, "lio_completed") == 0;
-        const size_t residuals = lio ? mapper.voxelmap_manager->ptpl_list_.size() : 0;
+        const bool joint = std::strcmp(event, "vio_processed") == 0;
+        const size_t residuals = (lio || joint) ? mapper.last_effective_residual_count_ : 0;
         const bool finite_pose = mapper._state.pos_end.allFinite() && mapper._state.rot_end.allFinite();
         const bool finite_state = finite_pose && mapper._state.vel_end.allFinite() &&
             mapper._state.bias_g.allFinite() && mapper._state.bias_a.allFinite() &&
             mapper._state.gravity.allFinite() && mapper._state.cov.allFinite() &&
             std::isfinite(mapper._state.inv_expo_time);
-        if (lio && match) {
+        if ((lio || joint) && match) {
             l.lio_completed = completed;
             l.lio_effective = completed && !view.imu_initializing && residuals > 0 && finite_pose;
         }

@@ -93,7 +93,6 @@ void check_cluster_and_gray() {
     require((expected_cov - actual_cov).norm() < 1e-11, "SE(3) 二阶矩合同变换错误");
     require(std::abs(moved_geometry.normal.dot(T.linear() * original.normal)) > 1.0 - 1e-10,
             "SE(3) 主法向变换错误");
-
     GrayImageView image;
     image.width = 8;
     image.height = 8;
@@ -152,11 +151,9 @@ void check_lifecycle_and_atomic_rejection() {
     map.ingest_keyframe(first);
     require(map.get_surface(surface_id)->state == LifecycleState::Candidate, "首帧未保持 Candidate");
     require(map.lifecycle_summary().candidate == 1, "Candidate 生命周期统计错误");
-
     auto second = make_batch(2, 100'000'000);
     map.ingest_keyframe(second);
     require(map.get_surface(surface_id)->state == LifecycleState::Active, "第二帧未晋升 Active");
-
     auto third = make_batch(3, 1'000'000'000);
     map.ingest_keyframe(third);
     require(map.get_surface(surface_id)->state == LifecycleState::Verified, "满足跨度后未晋升 Verified");
@@ -164,7 +161,6 @@ void check_lifecycle_and_atomic_rejection() {
     require(surfaces.size() == 1 && surfaces.front().tracking_variance_scale == 1.0,
             "Verified 面未进入无膨胀跟踪查询");
     require(map.get_presence_episodes(surface_id).size() == 1, "存在阶段账本未建立");
-
     auto stale = make_batch(4, 1'100'000'000);
     stale.rays.push_back(make_clear_ray(4, surface_id, stale.stamp_ns));
     // 穿空批次不再携带命中点，避免入库先重置穿空计数。
@@ -181,7 +177,6 @@ void check_lifecycle_and_atomic_rejection() {
     require(episodes.size() == 1 && !episodes.front().is_open &&
             episodes.front().t_first_confirmed_cleared_ns == cleared.stamp_ns,
             "归档未封闭存在阶段");
-
     const auto before_meta = map.current_metadata();
     const auto before_surface = map.get_surface(surface_id);
     const auto before_cluster = map.get_raw_cluster(surface_id, 1);
@@ -190,6 +185,8 @@ void check_lifecycle_and_atomic_rejection() {
     delta.reset_generation = before_meta.reset_generation + 1;
     delta.base_observation_watermark = before_meta.observation_watermark;
     delta.calibration_revision = before_meta.calibration_revision;
+    // P0-3 收紧后修订必须给出已存在参考关键帧，避免恒等修订因缺少参考帧被拒。
+    delta.correction_reference_keyframe_id = 1;
     delta.updated_keyframe_poses[1] = Eigen::Isometry3d::Identity();
     const auto rejected = map.commit_backend_delta(delta);
     require(!rejected.committed && rejected.rejection_reason == "stale_reset_generation",
@@ -205,7 +202,6 @@ void check_lifecycle_and_atomic_rejection() {
     const auto after_cluster = map.get_raw_cluster(surface_id, 1);
     require(after_cluster && (after_cluster->first_moment - before_cluster->first_moment).norm() < 1e-12,
             "拒绝提交仍修改原始点簇");
-
     delta.reset_generation = before_meta.reset_generation;
     delta.calibration_revision = before_meta.calibration_revision + 1;
     require(map.commit_backend_delta(delta).rejection_reason == "calibration_revision_mismatch",
@@ -270,7 +266,6 @@ void check_partition_surfaces() {
     require(single.size() == 1 && single.front().indices.size() == wall.size(),
             "单平面墙被错误拆分或丢失点");
     require(counts.geometry_splits == 0 && counts.texture_splits == 0, "单平面墙触发了拆分计数");
-
     auto points = wall;
     const auto second = plane_points(0.16);
     points.insert(points.end(), second.begin(), second.end());
@@ -295,7 +290,6 @@ void check_partition_surfaces() {
     }
     require(parts[0].geometry.centroid.z() != parts[1].geometry.centroid.z(),
             "双平面拆分产生两个同一平面");
-
     static_assert(!AdaptiveSurfaceOptions{}.allow_texture_split, "纹理触发分裂必须默认关闭");
     static_assert(RealtimeDynamicFilterConfig{}.ray_surface_margin_m == 0.45,
                   "实时射线表面余量默认值发生改变");
@@ -380,7 +374,6 @@ void check_texture_masks_and_verification() {
     require_throws<std::invalid_argument>([&]() {
         partition_surfaces(wall, {wall.size()}, views, full_masks);
     }, "越界点索引未显式拒绝");
-
     auto points = wall;
     const auto second = vertical_plane_points(0.06, 0.35);
     points.insert(points.end(), second.begin(), second.end());
@@ -463,7 +456,6 @@ void check_inertial_validation_and_jacobian() {
     require_throws<std::invalid_argument>([&]() {
         InertialInterval invalid_interval(non_finite, start);
     }, "非有限加速度未显式拒绝");
-
     const Vec gravity(0.0, 0.0, -9.81);
     const InertialInterval interval(samples, start);
     const auto predicted = interval.predict(start, gravity);
@@ -510,7 +502,6 @@ void check_lag_rejections_and_sliding_equivalence() {
     require_throws<std::runtime_error>([&]() {
         RetractableLag invalid_lag(asymmetric_prior);
     }, "非对称先验未在构造期拒绝");
-
     // 两条几乎共线的扫描平面构成精确多尺度复现，平衡缩放后仍保留微小方向信息。
     for (double d : {0.01, 0.0, 1e-10}) {
         LagPrior unconstrained;
@@ -575,7 +566,6 @@ void check_lag_rejections_and_sliding_equivalence() {
     require_throws<std::runtime_error>([&]() {
         eliminate_exposure(non_finite_patch);
     }, "非有限曝光信息矩阵未显式拒绝");
-
     constexpr size_t frames = 18;
     LagPrior prior;
     prior.H = LagMatrix::Identity();
@@ -608,7 +598,6 @@ void check_lag_rejections_and_sliding_equivalence() {
         lag.append(edge, observation);
         full.block<6, 6>(15 * frame, 15 * frame) += observation.topLeftCorner<6, 6>();
         g.segment<6>(15 * frame) += observation.topRightCorner<6, 1>();
-
         const auto solution = lag.solve();
         const size_t begin = frame + 1 - solution.size();
         require(solution.size() == std::min<size_t>(frame + 1, 7), "滑窗容量不是七节点");
@@ -663,7 +652,6 @@ void check_inertial_and_retractable_lag() {
     const InertialInterval quiet_interval(samples, start, quiet);
     require(quiet_interval.linearize(start, predicted, gravity).J.norm() > rows.J.norm(),
             "传感器 PSD 覆盖未改变噪声权重");
-
     ScanInformation scan(6);
     std::array<PoseRow, 6> original;
     for (size_t i = 0; i < original.size(); ++i) {
@@ -684,7 +672,6 @@ void check_inertial_and_retractable_lag() {
         (exposure.transpose() * projected_rows) / exposure.squaredNorm();
     require((projected.transpose() * projected - eliminate_exposure(pixels.transpose() * pixels)).norm() < 1e-10,
             "曝光消元不等于观测投影");
-
     LagPrior prior;
     prior.H = LagMatrix::Identity();
     RetractableLag lag(prior);
@@ -724,7 +711,6 @@ void check_inertial_and_retractable_lag() {
     require(lag.last_eliminations() == frames, "首次求解未执行全部消元");
     lag.solve();
     require(lag.last_eliminations() == 0, "无改动求解仍重复消元");
-
     const size_t replaced = 3;
     lag.replace(replaced, PoseGram::Zero());
     full.block<6, 6>(15 * replaced, 15 * replaced) -= observations[replaced].topLeftCorner<6, 6>();

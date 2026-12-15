@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-15 本地分支 `refactor/unified-map-live-frontend` 已完成[统一前端设计规范](docs/architecture/07-unified-frontend-teardown-and-design.md)中的统一五态物理表面-可逆纹素地图（`Candidate / Active / Verified / Disputed / Archived`）与单先验 19 维 L+V+IMU 联合估计器 `live_frontend`，正在执行 M3DGR 在线真包四尺子复测与复审。下文 12-11/12-13 运行记录属于此前分支。
+
 > 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当前实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)
 
 使用 `scripts/run_dynanav_native_exploration.sh --frontend live_frontend --frontend-prefix <安装目录> --verified-map-bridge` 选择实验前端和地图桥。相对安装路径从调用目录解析。启动器按运行隔离 LVFT，采集端以传感器时钟发送带时间戳的实际控制向量，控制前匹配同戳定位健康回执。默认前端仍为 `fast_livo2`。当前证据限于单测、离线回放和真实 LIO 录包片段。
