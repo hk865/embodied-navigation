@@ -38,6 +38,7 @@
 
 | 分支 | owner | 现场 SHA / 状态 | merge-base | 职责 | 当前状态 | 后续处置 / 前置条件 |
 | --- | --- | --- | --- | --- | --- | --- |
+| `exp/livo-map-belief` | 主控 | 建支点 `20019d7` | `20019d7`（与本地 main） | 概率地图、来源和版本一致性 | 2026-12-17 独立实验 | 供 SLAM 第一阶段研究，验收见 [报告](../../experiments/livo-map-belief/REPORT.md)，2026-12-18 复盘，暂缓集成 |
 | `main` | 用户 | `03189e4` | 自身 | 唯一固定集成/发布基线 | 已含 Phase 1–5 统一全模块底座（7 大主线模块 + 教程/架构） | 仅接收独立验证、审阅通过的成果；合并/推送由用户执行 |
 | `feat/shared-scene-high-concurrency` | 主控 | `43c5b01`（领先 `main` 5） | `03189e4` | 共享 EGL 场景高并发多臂池（新增 `habitat_multi_arm_pool.py`） | 复用 `main` 既有 `SharedHabitatSceneHost`，新增多臂并发调度 + `/dev/shm` scratch + 默认 `deepseek-flash` | 已汇入 `dcbb2c6 → feat/soft-confirmation-stop-gate`，随候选合入 `main` 后退役 |
 | `feat/agent-tool-contracts-and-stop-gate` | 主控 + Swarm | `8d76fab`（领先 `main` 1） | `03189e4` | 停门/工具契约/因果账本/严格同模型 | 9 轮 Astra 只读审查签认 `P0-1` + 13 项 P1（`P1-1..P1-13`）+ 6 项 P2；1,438/1,448 单测 + 57/60 回归（3 跳过）；R9 遗留 5 处极窄 `strict` 边界 | 已汇入 `dcbb2c6 → feat/soft-confirmation-stop-gate` |
