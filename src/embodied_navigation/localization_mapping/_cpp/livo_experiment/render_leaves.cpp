@@ -33,11 +33,12 @@ double intersection(const float* plane, const double* origin, const double* ray,
 }
 } // namespace
 
-extern "C" int render_leaves(const float* planes, int n, double h,
+extern "C" int render_leaf_ids(const float* planes, int n, double h,
                             const double* origins, const double* rays, int count,
-                            double near, double far, float* out) {
+                            double near, double far, float* out, int* ids) {
     const double inf = std::numeric_limits<double>::infinity();
     std::fill(out, out+count, std::numeric_limits<float>::quiet_NaN());
+    if (ids) std::fill(ids, ids+count, -1);
     if (!n) return 0;
     Cell lo = cell(planes+6,h), hi = lo;
     for (int i=1; i<n; ++i) {
@@ -72,8 +73,11 @@ extern "C" int render_leaves(const float* planes, int n, double h,
         for (;;) {
             if (c[0]>=lo[0] && c[0]<=hi[0] && c[1]>=lo[1] && c[1]<=hi[1]
                 && c[2]>=lo[2] && c[2]<=hi[2]) {
-                for (int p=head[key(c)]; p>=0; p=next[p])
-                    best = intersection(planes+12*p,o,d,near,best);
+                for (int p=head[key(c)]; p>=0; p=next[p]) {
+                    const double t = intersection(planes+12*p,o,d,near,best);
+                    if (ids && t < best) ids[i] = p;
+                    best = t;
+                }
             }
             int j = edge[1]<edge[0] ? 1 : 0;
             if (edge[2]<edge[j]) j=2;
@@ -84,4 +88,11 @@ extern "C" int render_leaves(const float* planes, int n, double h,
         if (best<=far) out[i] = float(best);
     }
     return 0;
+}
+
+// 保持既有距离接口，面编号只用于本份快照内的后验统计。
+extern "C" int render_leaves(const float* planes, int n, double h,
+                            const double* origins, const double* rays, int count,
+                            double near, double far, float* out) {
+    return render_leaf_ids(planes,n,h,origins,rays,count,near,far,out,nullptr);
 }

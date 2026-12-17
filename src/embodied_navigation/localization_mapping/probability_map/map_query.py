@@ -19,14 +19,17 @@ def snapshots(path):
             yield stamp, points
 
 
-def renderer(lib):
+def renderer(lib, with_ids=False):
     """输入原点与射线向量，输出光轴深度或激光距离，未覆盖为缺测。"""
-    fn = ct.CDLL(str(lib)).render_leaves
+    native = ct.CDLL(str(lib))
+    fn = native.render_leaf_ids if with_ids else native.render_leaves
     contiguous = np.ctypeslib.ndpointer
     f32 = contiguous(np.float32, flags="C_CONTIGUOUS")
     f64 = contiguous(np.float64, flags="C_CONTIGUOUS")
     fn.argtypes = [f32, ct.c_int, ct.c_double, f64, f64, ct.c_int,
                    ct.c_double, ct.c_double, f32]
+    if with_ids:
+        fn.argtypes += [contiguous(np.int32, flags="C_CONTIGUOUS")]
     fn.restype = ct.c_int
 
     def render(planes, h, origins, rays):
@@ -37,9 +40,10 @@ def renderer(lib):
                 np.isfinite(origins).all() and np.isfinite(rays).all()):
             raise ValueError("invalid ray or plane")
         out = np.empty(len(rays), dtype="f4")
-        if fn(planes, len(planes), h, origins, rays, len(rays), .4, 6., out):
+        ids = [np.empty(len(rays), dtype=np.int32)] if with_ids else []
+        if fn(planes, len(planes), h, origins, rays, len(rays), .4, 6., out, *ids):
             raise ValueError("bad root grid")
-        return out
+        return (out, ids[0]) if ids else out
     return render
 
 
