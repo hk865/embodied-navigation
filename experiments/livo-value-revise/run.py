@@ -57,6 +57,7 @@ def check(scans, start):
             fresh = SpatialWindow(new)
             full = packed(new, sorted(new.supports))[1]
             assert set(ref.links) == set(fresh.links) and ref.cells == fresh.cells
+            assert all(ref.links[k][:2] == fresh.links[k][:2] for k in ref.links)
             for field in ("center","normal","half"):
                 np.testing.assert_allclose(getattr(full, field), getattr(packed_ref, field), atol=1.e-9, rtol=0)
             for o, d in rays:

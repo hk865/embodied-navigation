@@ -17,12 +17,16 @@ def isolate(edit, key, rebuild):
         _, basis = np.linalg.eigh(z.T @ z)
         outlier = rows[int(np.argmax(abs(z @ basis[:, 0])))]
         try:
-            refit(surface, [r for r in rows if r != outlier], edit.data["frames"], view.observations)
+            rest = [r for r in rows if r != outlier]
+            fitted = refit(surface, rest, edit.data["frames"], view.observations)
         except ValueError as exc:
             if "平面不再成立" not in str(exc):
                 raise
         else:
             del edit.data["contributions"][outlier.source, key]
+            # 唯一来自修订帧的贡献若被隔离，普通发布不会再由帧依赖触发拟合。
+            if not any(r.source.frame in edit.revised for r in rest):
+                edit.replace_support(view.read(key), fitted)
             return (surface, (outlier,))
     edit.retire(view.read(key))
     return (surface, tuple(rows))

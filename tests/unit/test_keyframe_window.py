@@ -124,3 +124,29 @@ class RevisionTest(unittest.TestCase):
         window.advance(before,change)
         self.assertEqual(len(change.changed),1)
         self.assertEqual(before.observations,change.view.observations)
+
+
+class IsolatedSourceTest(unittest.TestCase):
+    def test_last_changed_contribution(self):
+        from embodied_navigation.localization_mapping.probability_map.local_revision import prepare
+        pts = np.array([[1.22,.2,.2]]+[[1.2,y,z] for y in (.06,.2,.34) for z in (.06,.2,.34)])
+        s = Scans("test",np.arange(2),np.tile(np.eye(4),(2,1,1)),np.array([0,1,10]),
+                  np.arange(2),np.zeros(2),np.zeros_like(pts),pts,np.arange(10),np.arange(10))
+        store = ProbabilityMap()
+        e = store.edit()
+        materialize(e,s,0,2,fit_planes(pts))
+        old = store.publish(e).view
+        index = SpatialWindow(old)
+        e = store.edit()
+        m = np.eye(4)
+        m[0,3] = .16
+        e.revise(s.keyframe(0).key,m)
+        held = prepare(e)
+        key, = held
+        self.assertEqual(len(held[key][1]),1)
+        change = store.publish(e)
+        index.advance(old, change)
+        self.assertEqual(index.links,SpatialWindow(change.view).links)
+        self.assertEqual(change.view.supports[key].revision, old.supports[key].revision+1)
+        self.assertAlmostEqual(change.view.supports[key].geometry.center[0],1.2)
+        self.assertNotIn(s.keyframe(0).key,change.view.by_frame)

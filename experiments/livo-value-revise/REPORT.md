@@ -42,3 +42,5 @@ taskset -c 14-15 python3 -B experiments/livo-value-revise/run.py "$r/livo-map-be
 taskset -c 14 python3 -B experiments/livo-value-revise/lag.py "$p" "$out/lag.json"
 bash experiments/livo-value-evidence/qa.sh "$out/qa" HEAD
 ```
+
+补充边界核查发现，若被隔离者恰是唯一来自已修订帧的贡献，发布时会失去帧依赖。现对该路径显式发布新支撑，并用单独构造的十点算例校验旧来源从索引消失、中心和修订号更新。九段复核另比对首代网格及来源。全量强制刷新会使未受影响面也升版本，故两条路径不要求所有版本号相同。初次耗时保留，修正后复核见 checked。
