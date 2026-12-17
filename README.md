@@ -242,3 +242,5 @@ python3 docker/build_native.py --execute
 - Fast DDS UDP 端口映射要求 `ROS_DOMAIN_ID` 在 `0..232`；启动器会拒绝越界值。
 - 规划/SCAN 的原生输出、CPU 测试通过、CLI 退出 0 都不等于物理到达或完整探索覆盖；结论必须绑定 run 目录、时间轴与回执。
 - 许可证与来源边界见 [docs/dependencies](docs/dependencies/README.md)，公开发布前需逐项核对。
+
+**2026-12-17 独立验证**　exp/livo-value-evidence · [公共来源与等价性](experiments/livo-value-evidence/REPORT.md)，数据卷 runs/livo-value-evidence/，不改变默认入口。

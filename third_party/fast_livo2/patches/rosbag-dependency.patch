@@ -1,0 +1,10 @@
+--- a/third_party/fast_livo2/fast_livo2_core/package.xml
++++ b/third_party/fast_livo2/fast_livo2_core/package.xml
+@@ -10,6 +10,7 @@
+   <buildtool_depend>ament_cmake</buildtool_depend>
+
+   <depend>rclcpp</depend>
++  <depend>rosbag2_cpp</depend>
+   <depend>std_msgs</depend>
+   <depend>openssl</depend>
+   <depend>nlohmann_json</depend>

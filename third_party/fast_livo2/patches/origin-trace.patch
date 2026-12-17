@@ -1,0 +1,57 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/preprocess.cpp
+@@ -11,6 +11,7 @@
+ */
+
+ #include "preprocess.h"
++#include "origin_trace.hpp"
+ #include <pcl/common/point_tests.h>
+ #include <stdexcept>
+
+@@ -384,6 +385,7 @@
+
+             // cout<<added_pt.curvature<<endl;
+
++            livo_origin::trace().tag(added_pt, i, pl_orig.points[i].t);
+             pl_surf.points.push_back(added_pt);
+         }
+         std::sort(pl_surf.points.begin(), pl_surf.points.end(),
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -32,6 +32,8 @@
+ #include <iomanip>
+ #include <fast_livo2_core/runner.hpp>
+ #include <limits>
++#include "origin_trace.hpp"
++#include "value_trace.hpp"
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ #include <vikit/camera_loader.h>
+@@ -781,8 +783,13 @@
+
+     double t0 = omp_get_wtime();
+
++    if (livo_value::detail())
++        livo_origin::trace().restore(*feats_undistort);
+     downSizeFilterSurf.setInputCloud(feats_undistort);
+     downSizeFilterSurf.filter(*feats_down_body);
++    if (livo_value::detail())
++        livo_origin::trace().record(std::llround(LidarMeasures.last_lio_update_time * 1.e9),
++                                    downSizeFilterSurf, *feats_undistort, *feats_down_body);
+
+     double t_down = omp_get_wtime();
+
+@@ -1321,8 +1328,12 @@
+         // BOUNDARY_TIMING_END standard_preprocess_open
+         if (committing_ingress && committing_ingress->decode_error)
+             std::rethrow_exception(committing_ingress->decode_error);
+-        if (!committing_ingress)
++        if (!committing_ingress) {
++            if (livo_value::detail() && p_pre->lidar_type == OUST64)
++                livo_origin::trace().begin(diag_stamp(msg->header.stamp),
++                                           std::size_t(msg->width) * msg->height);
+             p_pre->process(msg, ptr);
++        }
+         // BOUNDARY_TIMING_BEGIN standard_preprocess_close
+     }
+     // BOUNDARY_TIMING_END standard_preprocess_close

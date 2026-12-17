@@ -1,0 +1,58 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -956,6 +956,9 @@
+     if (total_points == 0)
+         return;
+
++    // 整帧无安全测量时，协方差不能复用上一帧的增益。
++    if (!measurement_only && !inverse_composition_en)
++        G.setZero();
+     compute_jacobian_time = update_ekf_time = 0.0;
+
+     for (int level = patch_pyrimid_level - 1; level >= 0; level--) {
+@@ -1908,7 +1911,14 @@
+                 continue;
+
+             V3D pf = Rcw * pt->pos_ + Pcw;
++            if (!(pf.z() > 0.0))
++                continue;
+             V2D pc = cam->world2cam(pf);
++            // 最粗层叠加搜索尺度时，固定边界不足以保护中心差分的两侧邻居。
++            const int margin = (patch_size_half + 1) * scale;
++            if (!pc.allFinite() || pc.x() < margin || pc.y() < margin ||
++                pc.x() >= img.cols || pc.y() >= img.rows)
++                continue;
+
+             computeProjectionJacobian(pf, Jdpi);
+             M3D p_hat;
+@@ -1918,6 +1928,9 @@
+             float v_ref = pc[1];
+             int u_ref_i = floorf(pc[0] / scale) * scale;
+             int v_ref_i = floorf(pc[1] / scale) * scale;
++            if (u_ref_i < margin || v_ref_i < margin ||
++                u_ref_i + margin >= img.cols || v_ref_i + margin >= img.rows)
++                continue;
+             float subpix_u_ref = (u_ref - u_ref_i) / scale;
+             float subpix_v_ref = (v_ref - v_ref_i) / scale;
+             float w_ref_tl = (1.0 - subpix_u_ref) * (1.0 - subpix_v_ref);
+@@ -1981,13 +1994,18 @@
+         }
+
+         for (int i = 0; i < total_points; i++) {
+-            // Keep the original nullptr continue and original float addition order.
+-            if (visual_submap->voxel_points[i] == nullptr)
++            if (patch_measurements[i] == 0) {
++                // 重投影越界后清空该块的旧残差与雅可比。
++                H_sub.middleRows(i * patch_size_total, patch_size_total).setZero();
++                z.segment(i * patch_size_total, patch_size_total).setZero();
+                 continue;
++            }
+             error += patch_errors[i];
+             n_meas += patch_measurements[i];
+         }
+
++        if (n_meas == 0)
++            break;
+         error = error / n_meas;
+
+         compute_jacobian_time += omp_get_wtime() - t1;

@@ -1,0 +1,53 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -22,4 +22,5 @@
+ #include <set>
+ #include "diagnostics.h"
++#include "value_trace.hpp"
+ // BOUNDARY_TIMING_BEGIN include
+ #include "boundary_timing.h"
+@@ -82,4 +83,5 @@
+     if (this->node->declare_parameter<bool>("experiment.record", false))
+         recorder.open();
++    livo_value::detailed = this->node->declare_parameter<bool>("experiment.evidence", false);
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+     pipeline_mode = option ? option : "serial";
+@@ -798,4 +800,5 @@
+     voxelmap_manager->feats_down_size_ = feats_down_size;
+
++    livo_value::begin(LidarMeasures.last_lio_update_time, !lidar_map_inited);
+     if (!lidar_map_inited) {
+         lidar_map_inited = true;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,4 +13,5 @@
+ #include "voxel_map.h"
+ #include "diagnostics.h"
++#include "value_trace.hpp"
+ #include "surface_support_diagnostics.h"
+ // BOUNDARY_TIMING_BEGIN include
+@@ -692,4 +693,6 @@
+             EKF_stop_flg = true;
+         }
++        livo_value::trace().update(iterCount, EKF_stop_flg, state_propagat, state_,
++                                   ptpl_list_, Hsub, R_inv, meas_vec);
+         if (diagnostic_enabled) {
+             std::array<double, 60> sums{};
+@@ -926,4 +929,5 @@
+
+ void VoxelMapManager::UpdateVoxelMap(const std::vector<pointWithVar> &input_points) {
++    livo_value::trace().write_map(input_points);
+     // BOUNDARY_TIMING_BEGIN map_update
+     fastlivo_timing::Scope timing_map_update(5);
+@@ -1113,4 +1117,5 @@
+             if (is_sucess) {
+                 useful_ptpl[i] = true;
++                single_ptpl.diag_source_index_ = i;
+                 all_ptpl_list[i] = single_ptpl;
+             } else {
+@@ -1184,4 +1189,5 @@
+                     single_ptpl.center_ = plane.center_;
+                     single_ptpl.d_ = plane.d_;
++                    single_ptpl.diag_plane_id_ = plane.id_;
+                     single_ptpl.layer_ = current_layer;
+                     single_ptpl.dis_to_plane_ = plane.normal_(0) * p_w(0) +

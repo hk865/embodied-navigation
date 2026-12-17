@@ -188,3 +188,5 @@
 3. 按 [TEST_PLANS.md 第 0 节](TEST_PLANS.md)与目标 SHA 执行 `compileall`、`tests/unit` 与 `tests/regression`，记录实际总数、失败、skip 与环境错，并**按测试标识逐项核对相对起点的失败名单无新增失败**。
 4. 按「活跃分支登记表」与「当前收口任务」逐项确认状态，更新勾选后再新增任务。
 5. 需要仿真验证时确认 Isaac / ROS 环境与数据卷挂载；无环境时只做 CPU 与文档工作，并在汇报中说明未验证项。
+
+| exp/livo-value-evidence | Codex · 公共来源与等价性 | merge-base 20019d7 · 固定父提交 20019d7 | 用观测来源把原始束、降采样、点面行、视觉参考和地图写入关联。记录器不改变状态或资格。 | experiments/livo-value-evidence/REPORT.md | FAST-LIVO2 研究，独立审阅后由用户决定是否转入 main | 2026-12-19 |
