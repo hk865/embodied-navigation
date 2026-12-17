@@ -61,6 +61,9 @@ def inspect(folder, mode):
         history[key(record)].append((float(record["dt"]), int(record["plane"])))
     eligible = immediate = current = rebuilt = relapse = last_ok = censored = 0
     layers = [0, 0, 0]
+    too_few = same_scan = cleared = 0
+    # 以实际新面号和清退帧关联首次再失效。仅凭位置邻近无法确认是同一面。
+    reset = {(int(r["frame"]), int(r["id"])) for r in retired}
     for event, old in zip(events, retired):
         age = float(event["stamp"]) - float(event["latest"])
         n, count = int(event["frames"]), int(event["candidates"])
@@ -76,6 +79,7 @@ def inspect(folder, mode):
         eligible += 1
         layers[int(old["layer"])] += 1
         immediate += has_fit
+        too_few += count < 6
         i = int(event["frame"]) - 1
         end = np.searchsorted(stamps, stamps[i]+1., side="right")
         probes = history.pop(key(event))
@@ -85,7 +89,13 @@ def inspect(folder, mode):
         states = [has_fit] + [p[1] >= 0 for p in probes]
         current += states[1]
         rebuilt += any(states)
-        relapse += any(a and not b for a, b in zip(states, states[1:]))
+        planes = [int(event["plane"])] + [p[1] for p in probes]
+        for j, (a, b) in enumerate(zip(planes, planes[1:])):
+            if a >= 0 and b < 0:
+                relapse += 1
+                same_scan += j == 0
+                cleared += j > 0 and (i + 1 + j, a) in reset
+                break
         last_ok += states[-1]
         censored += int(stamps[-1]-stamps[i] < 1.)
     if (history or eligible != totals(log, "eligible") or immediate != totals(log, "formed")
@@ -97,7 +107,8 @@ def inspect(folder, mode):
         any_candidate=sum(int(e["frames"]) > 0 for e in events), eligible=eligible,
         root=layers[0], child=layers[1], leaf=layers[2], replayed=totals(log, "replayed"),
         immediate=immediate, after_current=current, ever=rebuilt, relapse=relapse,
-        last_ok=last_ok, censored=censored,
+        last_ok=last_ok, censored=censored, under_six=too_few,
+        lost_same_scan=same_scan, lost_to_retirement=cleared,
         p95_maintenance_ms=float(np.percentile([float(e["ms"]) for e in log], 95)),
         p95_lio_ms=timing["timing_ms"]["2"][1], peak_mib=timing["peak_child_kib"]/1024,
         elapsed_s=timing["elapsed_s"])
