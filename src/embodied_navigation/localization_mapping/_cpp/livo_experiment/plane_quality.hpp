@@ -66,6 +66,7 @@ class Model {
     }
 
 public:
+    const History& history(int id) const { return histories_[id]; }
     template<class Node>
     void init(Node& node) {
         mode_ = node.template declare_parameter<int>("experiment.quality_mode", 0);
