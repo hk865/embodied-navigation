@@ -75,3 +75,7 @@ python3 -B "$h/preview.py" "$run"
 - 数据卷的 `manifest.json` 收录输入与输出摘要。`walk.mp4` 为四机位 7.4 s 共同片段，回波数对应当时最近完成的一圈。`view/tour.mp4` 为四段观察视角。`office/office_routes.png` 和 `walker/stride.png` 核验路线及步态。地图主表在 `map/summary.csv`，分母、逐时统计与复核入口见 `map/REPORT.md`。
 - 对本轮目录可用 `PYTHONPATH="$h" python3 -B "$run/evidence.py"` 重画 `evidence.png`。附加只读复核脚本 `changes.py`、`holes/recheck.py` 分别对应 `changes.json` 和 `holes/results.json`。复读时使用新输出目录，保持原扫描及原构建只读。包含试采和验证检出总占用约 340 MiB，预算 1 GiB。
 - 独立 LF 检出 `2dd4651`，Python 3.12.3，`bash experiments/livo-value-evidence/qa.sh "$out" 2dd4651`。编译通过，系统单测 1,468 项，1,458 通过、7 跳过、3 项缺 torch 导入失败。与历史清退验证检出 `5295e92` 比较，失败和跳过名单一致。回归 60 项，57 通过、3 跳过。另在 vision-tools 跑 `test_proprio_*.py` 29/29 通过。步态 3 项、实际树与评分 4 项定向检查全部通过。完整命令和跳过名单见收据与 `qa/`。
+
+## 移动自车补充验证
+
+[移动数据集与自由估计的 ATE 对照](motion/REPORT.md)在四区各采行人和无人短段，另以同输入对照历史清退。行人段视觉后 ATE 两升两降。原固定机位试验仅评估地图。

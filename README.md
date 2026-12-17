@@ -253,4 +253,4 @@ python3 docker/build_native.py --execute
 
 2026-12-17 本地独立实验 exp/livo-surface-retirement 的[历史面穿空清退设计及报告](experiments/livo-surface-retirement/REPORT.md)，未合入。
 
-2026-12-17 · [多区域动态行人与历史地图复核](experiments/livo-isaac-walk/REPORT.md) 是 exp/livo-isaac-walk 独立试验，未合入。
+2026-12-17 · [多区域动态行人与历史地图复核](experiments/livo-isaac-walk/REPORT.md) 是 exp/livo-isaac-walk 独立试验，未合入。 [移动自车数据与 ATE 对照](experiments/livo-isaac-walk/motion/REPORT.md)提供四组行人与无人配对输入和 ROS 2 导出入口。
