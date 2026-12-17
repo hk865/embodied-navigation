@@ -59,9 +59,15 @@ def lidar_sensor(source, xyz):
                     self.last = stamp
                     paths = parse_stable_id_map_data(field("StableIdMap"))
                     ids = parse_object_ids(scan.objId)
-                    kinds = {k: int(str(v).startswith("/World/Walker")) for k,v in paths.items()}
+                    kinds = {k: int("/World/Walker0/" in str(v)) for k,v in paths.items()}
                     labels = np.fromiter((kinds.get(q,-1) for q in ids), dtype=np.int8)
                     points = np.column_stack([scan.x,scan.y,scan.z]).astype("f4")
+                    if len(self.queue) in (30,105,109,110,111,112,113,120):
+                        from collections import Counter
+                        win = (abs(points[:,0]+2.8)<.25)&(abs(points[:,1])<.55)
+                        print("核查",len(self.queue),[(k,v) for k,v in paths.items() if "Walker" in v][:12],
+                              Counter(paths.get(q,str(q)) for q,keep in zip(ids,win) if keep).most_common(12),
+                              Counter(labels), flush=True)
                     self.queue.append(dict(stamp=stamp, xyz=points, label=labels,
                                            offset=np.array(scan.timeOffsetNs).copy(),
                                            channel=np.array(scan.channelId).copy(),
