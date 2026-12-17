@@ -246,3 +246,5 @@ python3 docker/build_native.py --execute
 **2026-12-17 独立验证**　exp/livo-value-evidence · [公共来源与等价性](experiments/livo-value-evidence/REPORT.md)，数据卷 runs/livo-value-evidence/，不改变默认入口。
 
 **2026-12-17 独立实验**　exp/livo-revisit-weight · [激光重访与点面加权](experiments/livo-revisit-weight/REPORT.md)，数据卷 runs/livo-revisit-weight/，不改变默认入口。
+
+**2026-12-17 平面质量复核**　exp/livo-revisit-weight · [实际匹配平面消融](experiments/livo-plane-quality/REPORT.md)，独立于格子占据试验。
