@@ -37,8 +37,10 @@ bash "$m/returns.sh" "$u"
 bash "$e/build.sh" "$u/combined" 4
 bash "$m/build_joint.sh" "$u/combined"
 bash "$m/joint.sh" "$u" "$old"
+python3 -B "$m/labels.py" "$u" --approach
+bash "$m/returns.sh" "$u" --approach
 for seq in Dynamic01 Dynamic03; do
-    for group in R S J; do
+    for group in R S J N; do
         PYTHONPATH=src python3 -B "$m/evaluate.py" "$data" "$u" "$seq" "$group"
     done
 done

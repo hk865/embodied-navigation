@@ -9,7 +9,7 @@ from embodied_navigation.localization_mapping.probability_map import map_query, 
 
 HERE = Path(__file__).parent
 SHARED = HERE.parent/"livo-revisit-weight/evaluate.py"
-DYNAMIC = {k: (k+"2", *(k+str(i) for i in range(3,8))) for k in ("R","S")}
+DYNAMIC = {k: (k+"2", *(k+str(i) for i in range(3,8))) for k in ("R","S","N")}
 JOINT = tuple(f"J{i:03b}" for i in range(8))
 GROUPS = dict(**DYNAMIC, J=JOINT)
 FILES = ("windows.csv","image_updates.csv","aft_mapped_to_init.tum","post_vio_odometry.tum","planes.bin")
@@ -74,7 +74,7 @@ def evaluate(data, root, seq, group):
     for sensor in ("avia","depth"):
         mapping[sensor]["O"]=mapping[sensor].pop("A")
     truth=ts._load(sensors/"gt.tum")
-    base="S2" if group=="S" else "O"
+    base=group+"2" if group in ("S","N") else "O"
     effects={}
     for stage in ts.STAGES:
         traces={a:ts._load(f/(stage+".tum")) for a,f in folders.items()}

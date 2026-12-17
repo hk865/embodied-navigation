@@ -1,6 +1,5 @@
 """核对输入、标签、消融开关及逐帧数据，禁止用点数推断真实运动。"""
 import argparse
-import json
 from pathlib import Path
 import struct
 import subprocess
@@ -26,7 +25,9 @@ def verify_input(root, seq, masks):
     """按点序核验标签、替换比例、最近帧时间和回波方向。"""
     path=root/"matrix"/seq/"capture"/"xyz.bin"
     result={"xyz":sha256_file(path)}
-    for label,field in (("R","people"),("S","panel")):
+    for label,field in (("R","people"),("S","panel"),("N","panel")):
+        if label=="N":
+            masks=numeric(root/"masks"/(seq+"-N.csv"))
         frozen=root/"masks"/(seq+"-"+label+".bin")
         with path.open("rb") as xyz,frozen.open("rb") as marks:
             for row in masks:
@@ -39,7 +40,7 @@ def verify_input(root, seq, masks):
                 items=np.fromfile(marks,[("i","<u4"),("p","<f4",(3,))],m)
                 ids=items["i"].astype(int)
                 check(len(items)==m and np.all(np.diff(ids)>0) and (ids<n).all(),frozen)
-                if m and label=="S":
+                if m and label!="R":
                     new=items["p"]
                     original=points[ids]
                     check((np.linalg.norm(new,axis=1)<=np.linalg.norm(original,axis=1)+1e-6).all()
@@ -124,8 +125,9 @@ def collect(root,seq,libraries,external):
             mode=1 if arm=="capture" else int(arm[1])
             expected.update(return_mode=mode)
             if mode>1:
-                expected.update(inject_panel=arm[0]=="S",labels=str(root/"masks"/(seq+"-"+arm[0]+".bin")))
-            stats=check_returns(path,masks,mode,arm)
+                expected.update(inject_panel=arm[0]!="R",labels=str(root/"masks"/(seq+"-"+arm[0]+".bin")))
+            selection=numeric(root/"masks"/(seq+"-N.csv")) if arm.startswith("N") else masks
+            stats=check_returns(path,selection,mode,arm)
         check(expected==z["config"] and z["library"]==libraries[kind],path)
         files=(*FILES,"receipt.json","returns.csv","influence.csv","scales.csv","correlation.csv")
         entries[arm]=dict(stats=stats,sha256={f:sha256_file(path/f) for f in files if (path/f).is_file()},
