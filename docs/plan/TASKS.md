@@ -193,3 +193,6 @@
 | exp/livo-revisit-weight | Codex · 重访加权 | merge-base 20019d7 · 固定父提交 044b61a | 已完成历史占据对照及独立的实际匹配面点数、PCA 谱与创新稳定性加权。完成独立分路与三因子回放，未见跨段联合收益，建议归档 | experiments/livo-revisit-weight/REPORT.md 与 experiments/livo-plane-quality/REPORT.md 与 experiments/livo-plane-joint/REPORT.md | FAST-LIVO2 定位与地图研究，独立审阅后决定是否转入 main | 2026-12-19 |
 | exp/livo-plane-influence | Codex · 单面撤销位姿影响与连续轨迹 | merge-base main 20019d7 · 父提交 f3b1f48 | 已完成八次回放，精确解差验证通过，整组硬撤销未改善 ATE，建议归档 | experiments/livo-plane-influence/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
 | exp/livo-plane-correlation | Codex · 同面共享误差协方差 | merge-base main 20019d7 · 父提交 f3b1f48 | 同面低秩求解和等迹对照均已实测，定位与建图未同时改善，建议归档 | experiments/livo-plane-correlation/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
+| exp/livo-delayed-write | Codex/delay | merge-base main 20019d7，父 6d511c2 | 固定等候和跨帧确认 | experiments/livo-delayed-write/REPORT.md | 历史地图独立总评 | 2026-12-20 |
+| exp/livo-surface-retirement | Codex/retire | merge-base main 20019d7，父 6d511c2 | 历史面穿空和背景见证 | experiments/livo-surface-retirement/REPORT.md | 历史地图独立总评 | 2026-12-20 |
+| exp/livo-background-recovery | Codex/recover | merge-base main 20019d7，父 6d511c2 | 清退后同叶真实后方点重建 | experiments/livo-background-recovery/REPORT.md | 历史地图独立总评 | 2026-12-20 |
