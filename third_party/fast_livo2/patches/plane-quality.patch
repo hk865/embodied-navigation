@@ -1,0 +1,78 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -69,4 +69,6 @@
+     bool is_valid_;
+     float dis_to_plane_;
++    int fit_id_ = -1, fit_version_ = 0, fit_count_ = 0, fit_shape_ = 0;
++    bool fit_frozen_ = false;
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+@@ -97,4 +99,5 @@
+     bool is_init_ = false;
+     int id_ = 0;
++    int fit_version_ = 0;
+     bool is_update_ = false;
+     uint64_t diag_birth_sequence_ = 0, diag_update_sequence_ = 0, diag_update_count_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -12,4 +12,5 @@
+
+ #include "voxel_map.h"
++#include "plane_quality.hpp"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -237,4 +238,5 @@
+               plane->normal_(2) * plane->center_(2));
+         plane->is_plane_ = true;
++        ++plane->fit_version_;
+         plane->is_update_ = true;
+         if (!plane->is_init_) {
+@@ -640,4 +642,6 @@
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        plane_quality::model().apply(iterCount, ptpl_list_, state_propagat, Hsub,
++                                     Hsub_T_R_inv, R_inv, meas_vec);
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
+@@ -1177,4 +1181,10 @@
+                     prob = this_prob;
+                     pv.normal = plane.normal_;
++                    single_ptpl.fit_id_ = plane.id_;
++                    single_ptpl.fit_version_ = plane.fit_version_;
++                    single_ptpl.fit_count_ = plane.points_size_;
++                    single_ptpl.fit_shape_ = plane_quality::shape(
++                        plane.min_eigen_value_, plane.mid_eigen_value_, plane.max_eigen_value_);
++                    single_ptpl.fit_frozen_ = !current_octo->update_enable_;
+                     single_ptpl.body_cov_ = pv.body_var;
+                     single_ptpl.point_b_ = pv.point_b;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -13,4 +13,5 @@
+
+ #include "LIVMapper.h"
++#include "plane_quality.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+@@ -805,5 +806,8 @@
+     double t1 = omp_get_wtime();
+
++    static const bool quality_ready = (plane_quality::model().init(*node), true);
++    (void)quality_ready;
+     voxelmap_manager->StateEstimation(state_propagat);
++    plane_quality::model().publish();
+     _state = voxelmap_manager->state_;
+     diag_stage(13, 1, _state);
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
+@@ -1,4 +1,5 @@
+ #include "LIVMapper.h"
+ #include "joint_replay.hpp"
++#include "plane_quality.hpp"
+ #include <rclcpp/serialization.hpp>
+ #include <rosbag2_cpp/reader.hpp>
+@@ -158,4 +159,5 @@
+     }
+     mapper.stop_ingress(rclcpp::ok());
++    plane_quality::model().save();
+     std::ofstream receipt("input.csv");
+     receipt.exceptions(std::ios::badbit | std::ios::failbit);
