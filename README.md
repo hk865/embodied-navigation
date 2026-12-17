@@ -252,3 +252,5 @@ python3 docker/build_native.py --execute
 **2026-12-17 联合验证**　exp/livo-revisit-weight 汇总 exp/livo-plane-correlation 和 exp/livo-plane-influence 的[动态回波与三因子消融](experiments/livo-plane-joint/REPORT.md)。实验独立，不改变默认前端。
 
 2026-12-17 本地独立实验 exp/livo-surface-retirement 的[历史面穿空清退设计及报告](experiments/livo-surface-retirement/REPORT.md)，未合入。
+
+2026-12-17 · [多区域动态行人与历史地图复核](experiments/livo-isaac-walk/REPORT.md) 是 exp/livo-isaac-walk 独立试验，未合入。
