@@ -8,7 +8,7 @@ f=third_party/fast_livo2/fast_livo2_core
 x=src/embodied_navigation/localization_mapping/_cpp/livo_experiment
 test -f "$b/frozen/control/libfast_livo2_core.so"
 cmp "$x/joint_replay.cpp" "$b/sources/$f/src/joint_replay.cpp"
-cp "$x"/plane_{bins,quality}.hpp "$b/sources/$f/include/fast_livo2_core/core/"
+cp "$x"/plane_{bins,balance,quality}.hpp "$b/sources/$f/include/fast_livo2_core/core/"
 patch_file="$PWD/third_party/fast_livo2/patches/plane-quality.patch"
 (cd "$b/sources" && git apply "$patch_file")
 cmake --build "$b/build/fast_livo2_core" --target fast_livo2_core -j6

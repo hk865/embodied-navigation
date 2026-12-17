@@ -1,7 +1,7 @@
 #pragma once
 
 #include "voxel_map.h"
-#include "plane_bins.hpp"
+#include "plane_balance.hpp"
 #include <fstream>
 #include <iomanip>
 
@@ -43,6 +43,8 @@ class Model {
     std::vector<History> histories_;
     std::vector<int> touched_;
     Scale final_;
+    Balance balance_;
+    Shift shift_;
     std::ofstream log_;
 
     void read(const std::string& path) {
@@ -69,10 +71,14 @@ public:
         mode_ = node.template declare_parameter<int>("experiment.quality_mode", 0);
         const auto path = node.template declare_parameter<std::string>("experiment.quality_model", "");
         if (mode_ < 0 || mode_ > 6) throw std::invalid_argument("experiment.quality_mode");
+        const int redistribution = node.template declare_parameter<int>("experiment.balance_mode", 0);
+        if (redistribution < 0 || redistribution > 4 || (mode_ && redistribution))
+            throw std::invalid_argument("experiment.balance_mode");
+        if (redistribution) balance_.read(redistribution, path);
         if (mode_) read(path);
         log_.exceptions(std::ios::badbit | std::ios::failbit);
         log_.open("scales.csv");
-        log_ << "frame,mode,rows,changed,frozen,known,weight_sum,variance_sum,visits\n"
+        log_ << "frame,mode,rows,changed,frozen,known,weight_sum,variance_sum,visits,balance,up,down,gain,loss,low,high,max_relative_error\n"
              << std::setprecision(17);
     }
 
@@ -82,6 +88,8 @@ public:
                Matrix& jt, Vector& inv, const Vector& innovation) {
         const Eigen::Matrix<double,6,6> cov = prior.cov.template block<6,6>(0,0);
         final_ = {};
+        const bool redistribute = balance_.mode() && frame_;
+        if (redistribute) balance_.begin(iter);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto& r = rows[i];
             const int id = r.fit_id_;
@@ -96,7 +104,7 @@ public:
             if (frame_ && iter == 0) {
                 if (!h.pending) touched_.push_back(id);
                 const bool first = h.add(b.s, innovation(i) / std::sqrt(S));
-                if (!mode_) {
+                if (!mode_ && !balance_.mode()) {
                     bins_[b.index()].add(innovation(i), S, first);
                     if (first)
                         for (int m = 1; m <= 6; ++m) ++groups_[m][b.project(m).index()];
@@ -109,6 +117,12 @@ public:
                 jt.col(i) *= w;
             }
             final_.add(w, a, h);
+            if (redistribute) balance_.add(b, inv(i));
+        }
+        if (redistribute) {
+            shift_ = balance_.apply(jt, inv);
+            final_.changed = shift_.higher + shift_.lower;
+            final_.sum += shift_.gain - shift_.loss;
         }
     }
 
@@ -117,12 +131,14 @@ public:
         const auto& a = final_;
         log_ << ++frame_ << ',' << mode_ << ',' << a.rows << ',' << a.changed << ','
              << a.fixed << ',' << a.known << ',' << a.sum << ',' << a.extra << ','
-             << touched_.size() << '\n';
+             << touched_.size() << ',' << balance_.mode() << ',' << shift_.higher << ','
+             << shift_.lower << ',' << shift_.gain << ',' << shift_.loss << ',' << shift_.low
+             << ',' << shift_.high << ',' << balance_.worst() << '\n';
         touched_.clear();
     }
 
     void save() const {
-        if (mode_) return;
+        if (mode_ || balance_.mode()) return;
         std::ofstream stats, groups, history;
         for (auto* f : {&stats,&groups,&history})
             f->exceptions(std::ios::badbit | std::ios::failbit);
