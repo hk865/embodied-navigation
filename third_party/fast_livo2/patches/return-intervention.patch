@@ -1,0 +1,66 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -69,4 +69,5 @@
+     bool is_valid_;
+     float dis_to_plane_;
++    size_t return_index_ = 0;
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -12,4 +12,5 @@
+
+ #include "voxel_map.h"
++#include "return_intervention.hpp"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -640,4 +641,6 @@
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        return_intervention::run().apply(iterCount, ptpl_list_, state_propagat, Hsub,
++                                         Hsub_T_R_inv, R_inv, meas_vec);
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
+@@ -857,4 +860,5 @@
+
+     for (size_t i = 0; i < feats_down_world_->size(); i++) {
++        if (return_intervention::run().skip(i)) continue;
+         pointWithVar pv;
+         pv.point_w << feats_down_world_->points[i].x, feats_down_world_->points[i].y,
+@@ -940,4 +944,5 @@
+     uint plsize = input_points.size();
+     for (uint i = 0; i < plsize; i++) {
++        if (return_intervention::run().skip(i)) continue;
+         pointWithVar p_v = input_points[i];
+         const auto source_context = fastlivo_diag::Logger::instance().context();
+@@ -1112,4 +1117,5 @@
+             }
+             if (is_sucess) {
++                single_ptpl.return_index_ = i;
+                 useful_ptpl[i] = true;
+                 all_ptpl_list[i] = single_ptpl;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -13,4 +13,5 @@
+
+ #include "LIVMapper.h"
++#include "return_intervention.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+@@ -782,6 +783,10 @@
+     double t0 = omp_get_wtime();
+
++    static const bool returns_ready = (return_intervention::run().init(*node, filter_size_surf_min), true);
++    (void)returns_ready;
++    return_intervention::run().prepare(LidarMeasures.last_lio_update_time, *feats_undistort);
+     downSizeFilterSurf.setInputCloud(feats_undistort);
+     downSizeFilterSurf.filter(*feats_down_body);
++    return_intervention::run().bind(*feats_down_body);
+
+     double t_down = omp_get_wtime();
+@@ -806,4 +811,5 @@
+
+     voxelmap_manager->StateEstimation(state_propagat);
++    return_intervention::run().publish();
+     _state = voxelmap_manager->state_;
+     diag_stage(13, 1, _state);
