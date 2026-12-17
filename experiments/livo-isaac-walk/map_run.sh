@@ -23,11 +23,13 @@ done
 export LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH"
 # 原快照提取器在匿名空间，取同一份代码，避免写第二套叶面格式。
 sed -n '/^using Plane = /,/^}/p' "$src/joint_replay.cpp" > "$out/map_collect.inc"
+entry="$here/map_tree.cpp"
+if [[ "${1:-}" == --build && -n "${2:-}" ]]; then entry="$2"; fi
 make -s --no-print-directory -f - flags="$base/build/fast_livo2_core/CMakeFiles/fast_livo2_core.dir/flags.make" \
-    lib="$lib" out="$out" src="$src" here="$here" <<'MAKE'
+    lib="$lib" out="$out" src="$src" entry="$entry" <<'MAKE'
 include $(flags)
 all:
-	$(CXX) $(CXX_INCLUDES) $(CXX_DEFINES) $(CXX_FLAGS) -I$(out) $(here)/map_tree.cpp \
+	$(CXX) $(CXX_INCLUDES) $(CXX_DEFINES) $(CXX_FLAGS) -I$(out) -I$(src) $(entry) \
 	    $(src)/render_leaves.cpp -L$(lib) -lfast_livo2_core -o $(out)/map_tree
 MAKE
 if [[ "${1:-}" == --build ]]; then exit 0; fi
