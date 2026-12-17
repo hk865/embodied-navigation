@@ -197,3 +197,9 @@
 - 2026-12-17 · exp/livo-surface-retirement · owner Codex/retire · 与 main 共同祖先 20019d7，直接父提交 6d511c2。历史面穿空清退，交付 [报告](../../experiments/livo-surface-retirement/REPORT.md)与数据卷收据。供历史地图维护总评，2026-12-20 复盘，独立实验不合入。
 
 - 2026-12-17 · exp/livo-isaac-walk · Codex · merge-base main 20019d7，父 0f2e7e7。多区域行人和清退的固定真值验证。[报告](../../experiments/livo-isaac-walk/REPORT.md)供历史地图研究，2026-12-20 复盘，独立实验。
+
+## 2026-12-18 · 观测修订实验登记
+
+| 分支 | 负责人 | 与 main 共同祖先 / 固定父 | 目标 | 验收、消费者与复盘 |
+|---|---|---|---|---|
+| exp/livo-map-transaction | 主控 | 20019d7 / 6f01543 | 复用 044b61a 收据和已摘取的 65c6b57 来源类型，冻结单写者修订与分支审计接口 | experiments/livo-map-transaction/REPORT.md 供三个子实验复核，2026-12-19，不直接集成 |
