@@ -25,3 +25,8 @@
          BuildResidualListOMP(pv_list_, ptpl_list_);
 +        opportunity::gate().select(iterCount, pv_list_, ptpl_list_);
          if (diagnostic_enabled)
+@@ -1114,3 +1116,4 @@
+                 useful_ptpl[i] = true;
++                single_ptpl.diag_source_index_ = i;
+                 all_ptpl_list[i] = single_ptpl;
+             } else {
