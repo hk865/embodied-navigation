@@ -1,0 +1,47 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -14,4 +14,5 @@
+ #include "LIVMapper.h"
+ #include "visual_snapshot.h"
++#include "lidar_selection.hpp"
+ #include "multicamera_native.h"
+ #include <unordered_set>
+@@ -82,4 +83,5 @@
+     if (this->node->declare_parameter<bool>("experiment.record", false))
+         recorder.open();
++    lidar_selection::configure(this->node->declare_parameter<std::string>("experiment.lidar_selection", "full"));
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+     pipeline_mode = option ? option : "serial";
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,4 +13,5 @@
+ #include "voxel_map.h"
+ #include "diagnostics.h"
++#include "lidar_match.hpp"
+ #include "surface_support_diagnostics.h"
+ // BOUNDARY_TIMING_BEGIN include
+@@ -640,4 +641,12 @@
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        lidar_selection::session().select(ptpl_list_, state_propagat.cov.block<6, 6>(0, 0),
++                                          Hsub, Hsub_T_R_inv, R_inv, meas_vec,
++                                          diagnostic_solver_sigma, diagnostic_solver_body_world);
++        effct_feat_num_ = ptpl_list_.size();
++        if (diagnostic_enabled) {
++            total_residual = 0.;
++            for (const auto& p : ptpl_list_) total_residual += std::abs(p.dis_to_plane_);
++        }
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
+@@ -692,4 +701,5 @@
+             EKF_stop_flg = true;
+         }
++        lidar_selection::session().finish(iterCount, EKF_stop_flg);
+         if (diagnostic_enabled) {
+             std::array<double, 60> sums{};
+@@ -1184,4 +1194,5 @@
+                     single_ptpl.center_ = plane.center_;
+                     single_ptpl.d_ = plane.d_;
++                    single_ptpl.diag_plane_id_ = plane.id_;
+                     single_ptpl.layer_ = current_layer;
+                     single_ptpl.dis_to_plane_ = plane.normal_(0) * p_w(0) +

@@ -190,3 +190,5 @@
 5. 需要仿真验证时确认 Isaac / ROS 环境与数据卷挂载；无环境时只做 CPU 与文档工作，并在汇报中说明未验证项。
 
 | exp/livo-value-evidence | Codex · 公共来源与等价性 | merge-base 20019d7 · 固定父提交 20019d7 | 用观测来源把原始束、降采样、点面行、视觉参考和地图写入关联。记录器不改变状态或资格。 | experiments/livo-value-evidence/REPORT.md | FAST-LIVO2 研究，独立审阅后由用户决定是否转入 main | 2026-12-19 |
+
+| exp/livo-value-match-lidar | Codex · 激光约束选择 | merge-base 20019d7 · 固定父提交 49a5af8 | 弱方向上的错误约束可能比小位移本身更影响状态。保持写图规则。 | experiments/livo-value-match-lidar/REPORT.md | FAST-LIVO2 研究，独立审阅后由用户决定是否转入 main | 2026-12-19 |
