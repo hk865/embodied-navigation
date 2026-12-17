@@ -1,0 +1,37 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,4 +13,5 @@
+ #include "voxel_map.h"
+ #include "plane_quality.hpp"
++#include "plane_influence.hpp"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -642,6 +643,10 @@
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        const Eigen::VectorXd influence_raw = iterCount == 0 ? R_inv : Eigen::VectorXd();
+         plane_quality::model().apply(iterCount, ptpl_list_, state_propagat, Hsub,
+                                      Hsub_T_R_inv, R_inv, meas_vec);
++        plane_influence::model().apply(iterCount, ptpl_list_, state_propagat, Hsub,
++                                       Hsub_T_R_inv, R_inv, meas_vec, influence_raw,
++                                       plane_quality::model());
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -14,4 +14,5 @@
+ #include "LIVMapper.h"
+ #include "plane_quality.hpp"
++#include "plane_influence.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+@@ -804,6 +805,9 @@
+     static const bool quality_ready = (plane_quality::model().init(*node), true);
+     (void)quality_ready;
++    static const bool influence_ready = (plane_influence::model().init(*node), true);
++    (void)influence_ready;
+     voxelmap_manager->StateEstimation(state_propagat);
+     plane_quality::model().publish();
++    plane_influence::model().publish();
+     _state = voxelmap_manager->state_;
+     diag_stage(13, 1, _state);
