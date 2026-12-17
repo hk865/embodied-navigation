@@ -46,6 +46,16 @@ def commits(t, receipt):
     )
 
 
+def tum_ns(path):
+    """回放文件按固定九位写整数纳秒。直接按浮点秒解析会在 Hilti 时间戳上错一位。"""
+    return np.array([int(line.split()[0].replace(".", "")) for line in path.read_text().splitlines()])
+
+
+def stamp_ns(seconds):
+    """与前端 sec2Stamp 的乘法和截断顺序一致。"""
+    return (seconds * 1e9).astype(np.int64)
+
+
 def audit(folder, out, expected_library):
     receipt = load_json(folder / "receipt.json")
     lib = sha256_file(out / "base/frozen" / expected_library / "libfast_livo2_core.so")
@@ -54,10 +64,10 @@ def audit(folder, out, expected_library):
     timing = np.genfromtxt(folder / "processing.csv", names=True, delimiter=",")
     lio = timing[timing["stage"] == 2]
     vio = timing[timing["stage"] == 1]
-    times = np.loadtxt(folder / "post_vio_odometry.tum", usecols=0)
-    left = lio[np.isin(lio["time"], times)]
-    right = vio[np.isin(vio["time"], times)]
-    if not (np.array_equal(left["time"], times) and np.array_equal(right["time"], times)):
+    times = tum_ns(folder / "post_vio_odometry.tum")
+    left = lio[np.isin(stamp_ns(lio["time"]), times)]
+    right = vio[np.isin(stamp_ns(vio["time"]), times)]
+    if not (np.array_equal(stamp_ns(left["time"]), times) and np.array_equal(stamp_ns(right["time"]), times)):
         raise ValueError(f"process timing {folder}")
     files = FILES + ["receipt.json", "frontend.yaml", "camera.yaml", "transport.xml",
                      "processing.csv", "input.csv"]
@@ -68,8 +78,8 @@ def audit(folder, out, expected_library):
     if expected_library == "candidate":
         files.append("commit.csv")
         table = np.genfromtxt(folder / "commit.csv", names=True, delimiter=",")
-        if (not np.array_equal(table["stamp"], np.loadtxt(folder / "aft_mapped_to_init.tum", usecols=0))
-                or not np.array_equal(table["stamp"][table["paired"] == 1], times)):
+        if (not np.array_equal(stamp_ns(table["stamp"]), tum_ns(folder / "aft_mapped_to_init.tum"))
+                or not np.array_equal(stamp_ns(table["stamp"][table["paired"] == 1]), times)):
             raise ValueError(f"commit timestamp {folder}")
         result.update(commits(table, receipt))
     result["sha256"] = {name: sha256_file(folder / name) for name in files}
