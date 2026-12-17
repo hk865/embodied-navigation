@@ -1,0 +1,99 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -83,6 +83,7 @@
+ add_library(fast_livo2_core SHARED
+   src/runner.cpp
+   src/joint_replay.cpp
++  src/visual_selection.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+   src/multicamera_native.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -21,6 +21,7 @@
+ #include <map>
+ #include <set>
+ #include "diagnostics.h"
++#include "visual_selection.hpp"
+ // BOUNDARY_TIMING_BEGIN include
+ #include "boundary_timing.h"
+ #include "sync_observation.h"
+@@ -81,6 +82,7 @@
+     readParameters(this->node);
+     if (this->node->declare_parameter<bool>("experiment.record", false))
+         recorder.open();
++    visual_selection::configure(this->node->declare_parameter<int>("experiment.visual_choice", 0));
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+     pipeline_mode = option ? option : "serial";
+     if (pipeline_mode != "serial" && pipeline_mode != "rx_decode" && pipeline_mode != "staged")
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -12,6 +12,7 @@
+
+ #include "voxel_map.h"
+ #include "diagnostics.h"
++#include "visual_selection.hpp"
+ #include "surface_support_diagnostics.h"
+ // BOUNDARY_TIMING_BEGIN include
+ #include "boundary_timing.h"
+@@ -690,6 +691,7 @@
+             // VD(DIM_STATE) K_sum  = K.rowwise().sum();
+             // VD(DIM_STATE) P_diag = _state.cov.diagonal();
+             EKF_stop_flg = true;
++            visual_selection::geometry(H_T_H.block<6, 6>(0, 0));
+         }
+         if (diagnostic_enabled) {
+             std::array<double, 60> sums{};
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -13,6 +13,7 @@
+ #include "vio.h"
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
++#include "visual_selection.hpp"
+ #include <limits>
+ // FASTLIVO_DIAG_END include
+
+@@ -865,6 +866,8 @@
+             if (error > outlier_threshold * patch_size_total)
+                 continue;
+
++            visual_selection::candidate(pt->pos_, calculateNCC(
++                patch_wrap.data(), patch_buffer.data(), patch_size_total));
+             visual_submap->voxel_points.push_back(pt);
+             visual_submap->propa_errors.push_back(error);
+             visual_submap->search_levels.push_back(search_level);
+@@ -1993,6 +1996,9 @@
+             patch_measurements[i] = patch_measurement_count;
+         }
+
++        if (!measurement_only)
++            visual_selection::select(level, iteration, patch_size_total, img_point_cov, H_sub, z,
++                                     patch_measurements);
+         for (int i = 0; i < total_points; i++) {
+             if (patch_measurements[i] == 0) {
+                 // 重投影越界后清空该块的旧残差与雅可比。
+@@ -2076,6 +2082,7 @@
+
+             (*state) += solution;
+             retained_level_update = n_meas > 0 && std::isfinite(error) && solution.allFinite();
++            visual_selection::solved(level, iteration, n_meas / patch_size_total, retained_level_update);
+             // FASTLIVO_DIAG_BEGIN iteration_accepted_updateState
+             if (diag_enabled) {
+                 diag_record[9] = 1.0;
+@@ -2095,6 +2102,7 @@
+         } else {
+             (*state) = old_state;
+             retained_level_update = old_state_had_update;
++            visual_selection::rollback(level);
+             // FASTLIVO_DIAG_BEGIN iteration_rollback_updateState
+             if (diag_enabled) {
+                 diag_record[9] = 0.0;
+@@ -2260,6 +2268,7 @@
+
+     // printf("[ VIO Debug ] 1: before Frame\n"); fflush(stdout);
+     new_frame_.reset(new Frame(cam, img));
++    visual_selection::begin(new_frame_->id_);
+     // FASTLIVO_DIAG_BEGIN frame_identity
+     if (fastlivo_diag::Logger::instance().enabled())
+         diagnostic_frame_stamps_[new_frame_->id_] =
