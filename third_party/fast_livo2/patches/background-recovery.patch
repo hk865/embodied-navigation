@@ -1,0 +1,25 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -14,4 +14,5 @@
+ #include "LIVMapper.h"
+ #include "return_intervention.hpp"
++#include "background_recovery.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+@@ -880,3 +881,6 @@
+     }
++    static background::History recovery(*node);
++    recovery.before(*voxelmap_manager, LidarMeasures.last_lio_update_time);
+     voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
++    recovery.after(*voxelmap_manager);
+     _pv_list = voxelmap_manager->pv_list_;
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -167,3 +167,7 @@
+ ament_export_targets(fast_livo2_core HAS_LIBRARY_TARGET)
+ ament_export_dependencies(${deps} nlohmann_json)
++
++add_executable(test_background src/test_background.cpp)
++target_link_libraries(test_background fast_livo2_core)
++target_compile_options(test_background PRIVATE -UNDEBUG)
+ ament_package()
