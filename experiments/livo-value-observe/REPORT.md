@@ -33,3 +33,7 @@ export PYTHONPATH="src:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 taskset -c 12-13 python3 -B experiments/livo-value-observe/run.py "$PROJECT_DATA_ROOT/embodied-navigation" "$out"
 bash experiments/livo-value-evidence/qa.sh "$out/qa" HEAD
 ```
+
+## 补充预登记　真实前端两因素
+
+离线序贯规则在三段共同已判样本上降低了矛盾率。继续用同一时序的 A 原资格、B 仅点面、C 仅建图、D 两者，另用 E 对比试配和直接 IMU 预测。当前点回查先前完成的有效测距，三票净穿空为反证，命中抵消，遮挡未知不计。时域方向由离线向未来询问改为在线向过去检索。排除当前帧自证，按固定间隔缓存观测。试配只改变分类位置，不把同一先验更新两次。真实八叉树写入与视觉输入分别控制。四序列前 45 秒，走廊另看 120 秒。以同一核组原资格为参照，按共同预登记的覆盖和跳变条件否决。此项单独提交并保留离线版本。
