@@ -32,6 +32,12 @@ struct Counts {
         last_match = frame;
         ++rows;
     }
+    double joint() const {
+        const int n = hits + passes;
+        if (n == 0) return .75;
+        const double c = -std::expm1(-n / 3.);
+        return std::max(.25, .75 * (1. - c) + c * (double(hits) / n));
+    }
     double weight() const { return 1. - .75 * passes / (hits + passes + 3.); }
 };
 

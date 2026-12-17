@@ -18,6 +18,11 @@ class History {
     std::unordered_map<VOXEL_LOCATION, Counts> cells_;
     std::unordered_map<int, Face> faces_;
     std::ofstream log_;
+    // 直接保留末轮匹配行在参与求解时看到的历史直方图，事后按 N 分箱。
+    std::array<std::unordered_map<uint64_t,uint64_t>, 2> frequency_;
+    void sample(int source, const Counts& c) {
+        ++frequency_[source][(uint64_t(c.hits) << 32) | uint32_t(c.passes)];
+    }
     using Match = PointToPlane;
 
     static VOXEL_LOCATION key(const Match& p) {
@@ -76,7 +81,7 @@ public:
     template<class Node>
     void init(Node& node) {
         mode_ = node.template declare_parameter<int>("experiment.revisit_weight", 0);
-        if (mode_ < 0 || mode_ > 2) throw std::invalid_argument("experiment.revisit_weight");
+        if (mode_ < 0 || mode_ > 4) throw std::invalid_argument("experiment.revisit_weight");
         log_.exceptions(std::ios::badbit | std::ios::failbit);
         log_.open("revisit.csv");
         log_ << "frame,stamp,mode,rows,cell_seen,plane_seen,cell_down,plane_down,"
@@ -86,13 +91,15 @@ public:
 
     // 求解期间包含所有重关联迭代，始终只读上一帧的统计。
     double lookup(const Match& p, int mode) const {
-        if (mode == 1) {
+        if (mode == 1 || mode == 3) {
             const auto it = cells_.find(key(p));
-            return it == cells_.end() ? 1. : it->second.weight();
+            if (it == cells_.end()) return mode == 3 ? .75 : 1.;
+            return mode == 3 ? it->second.joint() : it->second.weight();
         }
-        if (mode == 2) {
+        if (mode == 2 || mode == 4) {
             const auto it = faces_.find(p.match_plane_);
-            return it == faces_.end() ? 1. : it->second.votes.weight();
+            if (it == faces_.end()) return mode == 4 ? .75 : 1.;
+            return mode == 4 ? it->second.votes.joint() : it->second.votes.weight();
         }
         return 1.;
     }
@@ -118,6 +125,8 @@ public:
             sum += w;
             cells += c.weight();
             planes += f.votes.weight();
+            sample(0, c);
+            sample(1, f.votes);
             c.match(frame_);
             f.votes.match(frame_);
         }
@@ -133,6 +142,13 @@ public:
     void save() const {
         std::ofstream out;
         out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.open("frequencies.csv");
+        out << "source,hits,passes,rows\n";
+        for (int i = 0; i < 2; ++i)
+            for (const auto& item : frequency_[i])
+                out << i << ',' << (item.first >> 32) << ',' << uint32_t(item.first)
+                    << ',' << item.second << '\n';
+        out.close();
         out.open("objects.csv");
         out << "x,y,z,plane,layer,hits,passes,mixed,match_frames,match_rows,last_vote,last_match\n";
         auto write = [&](const VOXEL_LOCATION& k, int id, int layer, const Counts& c) {

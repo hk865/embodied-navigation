@@ -6,6 +6,13 @@
 int main() {
     using namespace revisit;
     Counts c, swapped;
+    Counts zero, one, many, empty;
+    assert(zero.joint() == .75);
+    one.vote(1, true);
+    for (int i = 1; i <= 30; ++i) { many.vote(i,true); empty.vote(i,false); }
+    assert(one.weight() == many.weight() && one.joint() < many.joint());
+    assert(std::abs(one.joint() - (1. - .25 * std::exp(-1./3.))) < 1e-12);
+    assert(empty.joint() == .25);
     assert(c.weight() == 1.);
     c.vote(1,false);
     c.vote(1,false);
