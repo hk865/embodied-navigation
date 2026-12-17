@@ -105,30 +105,29 @@ def setup(app, data, xyz, focus, info):
     def look(eye, target):
         op.Set(Gf.Matrix4d().SetLookAt(Gf.Vec3d(*eye),Gf.Vec3d(*target),Gf.Vec3d(0,0,1)).GetInverse())
     look(xyz,focus)
+    # 创建传感器前注册可见实例。无行人时将同一实例移至场景之外，避免身份表漏掉动态显隐的物体。
+    from walker import create_walker
+    actor = create_walker(stage,"/World/Walker0",data)
+    actor.set_pose((0,0,-500),0,0,0)
     rp = rep.create.render_product("/World/Observer",(768,432))
     rgb = rep.annotators.get("rgb")
     rgb.attach(rp)
     asset = data/"runtime_assets/sensors/isaacsim_6_0_1_rc7/OS1_REV6_32ch10hz1024res.usd"
     lidar,writer = lidar_sensor(asset, xyz)
-    return stage,look,rp,rgb,lidar,writer
+    return stage,look,rp,rgb,lidar,writer,actor
 
 
 def capture(args,app):
     import omni.timeline
     from PIL import Image
-    from pxr import UsdGeom
-    from walker import create_walker
     from return_pairs import collect
     routes = json.loads((Path(__file__).parent/"routes.json").read_text())
     xyz,focus,a,b = map(lambda x:np.array(x,dtype=float),routes[args.zone])
     info = {"zone":args.zone,"geometry":routes[args.zone]}
-    stage,look,rp,rgb,lidar,writer = setup(app,args.data,xyz,focus,info)
+    stage,look,rp,rgb,lidar,writer,actor = setup(app,args.data,xyz,focus,info)
     if args.zone=="stairs":
         a[2] += .01
         b[2] += .01
-    actor = create_walker(stage,"/World/Walker0",args.data)
-    active = UsdGeom.Imageable(stage.GetPrimAtPath("/World/Walker0"))
-    active.MakeInvisible()
     timeline = omni.timeline.get_timeline_interface()
     timeline.set_time_codes_per_second(60.)
     timeline.play()
@@ -149,12 +148,10 @@ def capture(args,app):
         sec = (k-begin)/60 if begin is not None else -1.
         walk = sec-1.4
         if 0 <= walk <= duration:
-            if not visible:
-                active.MakeVisible()
-                visible = True
+            visible = True
             actor.set_pose(a+delta*(walk/duration),yaw,walk,speed)
         elif visible:
-            active.MakeInvisible()
+            actor.set_pose((0,0,-500),0,0,0)
             visible = False
         app.update()
         if writer.failed:
