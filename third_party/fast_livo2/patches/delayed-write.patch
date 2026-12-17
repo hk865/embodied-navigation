@@ -1,0 +1,36 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -15,2 +15,3 @@
+ #include "return_intervention.hpp"
++#include "delayed_write.hpp"
+ #include "visual_snapshot.h"
+@@ -879,3 +880,5 @@
+     }
+-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
++    static delayed_write::Writer<pointWithVar> writer(
++        node->declare_parameter<int>("experiment.delayed_write", 0));
++    writer.update(*voxelmap_manager);
+     _pv_list = voxelmap_manager->pv_list_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -14,2 +14,3 @@
+ #include "return_intervention.hpp"
++#include "delayed_write.hpp"
+ #include "diagnostics.h"
+@@ -348,2 +349,3 @@
+         temp_points_.push_back(pv);
++        ++delayed_write::inserts.accepted;
+         if (temp_points_.size() > points_size_threshold_) {
+@@ -356,2 +358,3 @@
+                 temp_points_.push_back(pv);
++                ++delayed_write::inserts.accepted;
+                 if (new_points_ > update_size_threshold_) {
+@@ -400,2 +403,3 @@
+                     temp_points_.push_back(pv);
++                    ++delayed_write::inserts.accepted;
+                     if (new_points_ > update_size_threshold_) {
+@@ -972,2 +976,4 @@
+         }
++        auto &count = delayed_write::inserts;
++        if (i + 1 == count.delayed_end) count.accepted_delayed = count.accepted;
+     }
