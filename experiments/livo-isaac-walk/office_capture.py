@@ -69,6 +69,12 @@ def lidar_sensor(source, xyz):
                                            channel=np.array(scan.channelId).copy(),
                                            flags=np.array(scan.flags).copy(),
                                            origin=np.array(scan.frameEnd.posM),
+                                           start=np.array(scan.frameStart.posM),
+                                           start_q=np.array(scan.frameStart.orientation),
+                                           end_q=np.array(scan.frameEnd.orientation),
+                                           begin_ns=int(scan.frameStart.timestampNs),
+                                           end_ns=int(scan.frameEnd.timestampNs),
+                                           motion=scan.motionCompensationState.name,
                                            sensor=scan.frameOfReference.name))
             except BaseException as exc:
                 self.failed = exc
@@ -78,7 +84,7 @@ def lidar_sensor(source, xyz):
     return sensor,sensor._writers["OfficeReturns"]
 
 
-def setup(app, data, xyz, focus, info):
+def setup(app, data, xyz, focus, info, *, mobile=False):
     import omni.usd
     import omni.replicator.core as rep
     from pxr import Gf, UsdGeom
@@ -109,7 +115,7 @@ def setup(app, data, xyz, focus, info):
     rgb = rep.annotators.get("rgb")
     rgb.attach(rp)
     asset = data/"runtime_assets/sensors/isaacsim_6_0_1_rc7/OS1_REV6_32ch10hz1024res.usd"
-    lidar,writer = lidar_sensor(asset, xyz)
+    lidar,writer = lidar_sensor(asset, np.zeros(3) if mobile else xyz)
     return stage,look,rp,rgb,lidar,writer,actor
 
 
