@@ -62,7 +62,7 @@ def lidar_sensor(source, xyz):
                     kinds = {k: int("/World/Walker0/" in str(v)) for k,v in paths.items()}
                     labels = np.fromiter((kinds.get(q,-1) for q in ids), dtype=np.int8)
                     points = np.column_stack([scan.x,scan.y,scan.z]).astype("f4")
-                    if not self.queue:
+                    if self.callbacks == 1:
                         print("实例路径",[(k,v) for k,v in paths.items() if kinds[k]],flush=True)
                     self.queue.append(dict(stamp=stamp, xyz=points, label=labels,
                                            offset=np.array(scan.timeOffsetNs).copy(),

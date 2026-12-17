@@ -64,7 +64,7 @@ def capture(app, args):
     tl.set_time_codes_per_second(60.)
     tl.play()
     rows = []
-    with open("cloud.bin","xb") as cloud, open("person.i8","xb") as labels, open("images.csv","x") as images:
+    with open("cloud.bin","xb") as cloud, open("person.i8","xb") as labels, open("images_nominal.csv","x") as images:
         print("stamp_ns,path",file=images)
         for k in range(STOP*60+12):
             # 用恒速标定的阶段差使整扫结束位姿与轨迹时间对齐，每圈独立复核。
@@ -114,9 +114,8 @@ def capture(app, args):
     (out/"summary.json").write_text(json.dumps(meta,indent=2))
     if len(rows)!=(STOP-START)*10 or (meta["counts"]["person"]>0)!=(args.mode=="walk"):
         raise ValueError("时长或人物身份不符")
-    if max(meta["lidar_max"]+meta["camera_max"])>1.e-4:
-        raise ValueError("检查扫描或相机时间对应")
-    (out/"complete").write_text("ok\n")
+    from clock_check import certify
+    certify(out)
 
 
 if __name__=="__main__":
