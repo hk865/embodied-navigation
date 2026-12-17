@@ -55,3 +55,10 @@
          // BOUNDARY_TIMING_BEGIN standard_preprocess_close
      }
      // BOUNDARY_TIMING_END standard_preprocess_close
+@@ -2680,3 +2680,6 @@
+             p->cloud.reset(new PointCloudXYZI());
++            if (livo_value::detail() && p_pre->lidar_type == OUST64)
++                livo_origin::trace().begin(diag_stamp(p->cloud_message->header.stamp),
++                    std::size_t(p->cloud_message->width) * p->cloud_message->height);
+             p_pre->process(p->cloud_message, p->cloud);
+         } else if (p->kind == 3)
