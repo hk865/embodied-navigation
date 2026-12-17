@@ -1,0 +1,138 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -83,6 +83,7 @@
+ add_library(fast_livo2_core SHARED
+   src/runner.cpp
+   src/joint_replay.cpp
++  src/commit_order.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+   src/multicamera_native.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -11,6 +11,8 @@
+ */
+
+ #include "voxel_map.h"
++#include "commit_order.hpp"
++int &commit_order::plane_counter() { return voxel_plane_id; }
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+ // BOUNDARY_TIMING_BEGIN include
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
+@@ -1,4 +1,5 @@
+ #include "LIVMapper.h"
++#include "commit_order.hpp"
+ #include "joint_replay.hpp"
+ #include <rclcpp/serialization.hpp>
+ #include <rosbag2_cpp/reader.hpp>
+@@ -156,6 +157,7 @@
+                 save_map(mapper);
+         }
+     }
++    commit_order::finish(mapper, false);
+     mapper.stop_ingress(rclcpp::ok());
+     std::ofstream receipt("input.csv");
+     receipt.exceptions(std::ios::badbit | std::ios::failbit);
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -11,6 +11,7 @@
+ */
+
+ #include "vio.h"
++#include "commit_order.hpp"
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
+ #include <limits>
+@@ -650,10 +651,8 @@
+                     break;
+                 } else {
+                     VOXEL_LOCATION sample_pos(loc_xyz[0], loc_xyz[1], loc_xyz[2]);
+-                    auto iter = plane_map.find(sample_pos);
+-                    if (iter != plane_map.end()) {
+-                        VoxelOctoTree *current_octo;
+-                        current_octo = iter->second->find_correspond(sample_point_w);
++                    if (auto *root = commit_order::lookup(plane_map, sample_pos)) {
++                        auto *current_octo = root->find_correspond(sample_point_w);
+                         if (current_octo->plane_ptr_->is_plane_) {
+                             pointWithVar plane_center;
+                             VoxelPlane &plane = *current_octo->plane_ptr_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -12,6 +12,7 @@
+ */
+
+ #include "LIVMapper.h"
++#include "commit_order.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+ #include <unordered_set>
+@@ -79,6 +80,7 @@
+     p_imu.reset(new ImuProcess());
+
+     readParameters(this->node);
++    commit_order::configure(this->node->declare_parameter<std::string>("experiment.commit_order", "early"));
+     if (this->node->declare_parameter<bool>("experiment.record", false))
+         recorder.open();
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+@@ -574,6 +576,7 @@
+ }
+
+ void LIVMapper::processImu() {
++    if (LidarMeasures.lio_vio_flg != VIO) commit_order::finish(*this, false);
+     PendingPairExceptionGuard pair_exception_guard{pending_pair, same_pair_vio_handoff};
+     // double t0 = omp_get_wtime();
+
+@@ -691,6 +694,7 @@
+         fastlivo_sync::stage(*this, "vio_skipped_empty_cloud", false, false);
+         diag_stage(12, 0, _state);
+         backendVioSnapshot(false);
++        commit_order::finish(*this, false);
+         pending_pair.retire(PendingLivoPair::VioSkipped);
+         fastlivo_sync::stage(*this, "pair_retired", false, false);
+         return;
+@@ -715,6 +719,7 @@
+     }
+     // BOUNDARY_TIMING_END vio_process_close
+
++    commit_order::finish(*this, true);
+     fastlivo_sync::stage(*this, "vio_processed", true, vio_manager->last_frame_ekf_updated);
+     backendVioSnapshot(vio_manager->last_frame_ekf_updated);
+     diag_stage(12, 1, _state);
+@@ -849,18 +854,7 @@
+
+     double t3 = omp_get_wtime();
+
+-    PointCloudXYZI::Ptr world_lidar(new PointCloudXYZI());
+-    transformLidar(_state.rot_end, _state.pos_end, feats_down_body, world_lidar);
+-    for (size_t i = 0; i < world_lidar->points.size(); i++) {
+-        voxelmap_manager->pv_list_[i].point_w << world_lidar->points[i].x, world_lidar->points[i].y,
+-            world_lidar->points[i].z;
+-        M3D point_crossmat = voxelmap_manager->cross_mat_list_[i];
+-        M3D var = voxelmap_manager->body_cov_list_[i];
+-        var = (_state.rot_end * extR) * var * (_state.rot_end * extR).transpose() +
+-              (-point_crossmat) * _state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose() +
+-              _state.cov.block<3, 3>(3, 3);
+-        voxelmap_manager->pv_list_[i].var = var;
+-    }
++    commit_order::project(*this);
+     if (fastlivo_diag::Logger::instance().detail()) {
+         std::vector<double> values{double(voxelmap_manager->pv_list_.size()), 15};
+         fastlivo_diag::state(values, _state);
+@@ -871,14 +865,10 @@
+         }
+         fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
+     }
+-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
++    commit_order::stage(*this);
+     _pv_list = voxelmap_manager->pv_list_;
+
+     double t4 = omp_get_wtime();
+-
+-    if (voxelmap_manager->config_setting_.map_sliding_en) {
+-        voxelmap_manager->mapSliding();
+-    }
+
+     PointCloudXYZI::Ptr laserCloudFullRes(dense_map_en ? feats_undistort : feats_down_body);
+     int size = laserCloudFullRes->points.size();
