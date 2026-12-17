@@ -6,6 +6,62 @@
 #include <iomanip>
 
 namespace livo_replay {
+namespace {
+using Vec = Eigen::Vector3d;
+Vec origin(const VoxelMapManager& map) {
+    return map.state_.rot_end * map.extT_ + map.state_.pos_end;
+}
+
+template <typename Record>
+void emit(std::ofstream& stream, double t, const std::vector<Record>& records) {
+    const uint32_t size = records.size();
+    stream.write(reinterpret_cast<const char*>(&t),sizeof(t));
+    stream.write(reinterpret_cast<const char*>(&size),sizeof(size));
+    if (size)
+        stream.write(reinterpret_cast<const char*>(records.data()),records.size()*sizeof(Record));
+}
+
+using Plane = std::array<float,12>;
+void collect(const VoxelOctoTree& node, std::vector<Plane>& leaves, int limit) {
+    const auto& p = *node.plane_ptr_;
+    if (p.is_plane_) {
+        Plane item{};
+        for (int j = 0; j < 3; ++j) {
+            item[j] = p.center_(j);
+            item[j+3] = p.normal_(j);
+            item[j+6] = node.voxel_center_[j];
+        }
+        item[9] = 2 * node.quater_length_;
+        item[10] = p.radius_;
+        item[11] = p.points_size_;
+        leaves.push_back(item);
+    } else if (node.layer_ < limit) {
+        for (const auto* child : node.leaves_)
+            if (child) collect(*child, leaves, limit);
+    }
+}
+void save_map(const LIVMapper& m) {
+    // 只读提取真实八叉树内与近场有关的可用平面，不再拟合或以累计显示云替代。
+    const auto& map = *m.voxelmap_manager;
+    const auto& cfg = map.config_setting_;
+    const double h = cfg.max_voxel_size_;
+    const Vec o = origin(map);
+    const auto cell = (o/h).array().floor().cast<int>().eval();
+    const int n = int(std::ceil(9./h));
+    std::vector<Plane> leaves;
+    for (int x=cell[0]-n; x<=cell[0]+n; ++x)
+        for (int y=cell[1]-n; y<=cell[1]+n; ++y)
+            for (int z=cell[2]-n; z<=cell[2]+n; ++z) {
+                auto it = map.voxel_map_.find(VOXEL_LOCATION(x,y,z));
+                if (it != map.voxel_map_.end()) collect(*it->second, leaves, cfg.max_layer_);
+            }
+    static std::ofstream output("planes.bin", std::ios::binary);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    emit(output, m.LidarMeasures.last_lio_update_time, leaves);
+}
+
+}
+
 using Packet = rosbag2_storage::SerializedBagMessage;
 using Clock = std::chrono::steady_clock;
 
@@ -66,6 +122,7 @@ void run(LIVMapper& mapper, const std::string& path, double seconds) {
     size_t imu = 0, cloud = 0, image = 0;
     int64_t first = 0, last = 0;
     auto begin = Clock::now();
+    unsigned views = 0;
     mapper.start_ingress();
     while (reader.has_next() && rclcpp::ok()) {
         auto packet = reader.read_next();
@@ -94,6 +151,9 @@ void run(LIVMapper& mapper, const std::string& path, double seconds) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now()-start).count();
             times << int(mapper.LidarMeasures.lio_vio_flg) << ','
                   << mapper.LidarMeasures.last_lio_update_time << ',' << ms << '\n';
+            // 只在视觉处理结束后取稀疏地图诊断，另计开销，限制输出规模。
+            if (mapper.LidarMeasures.lio_vio_flg == VIO && ++views % 30 == 0 && views <= 420)
+                save_map(mapper);
         }
     }
     mapper.stop_ingress(rclcpp::ok());
