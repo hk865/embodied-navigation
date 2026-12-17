@@ -1,0 +1,17 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -14,3 +14,4 @@
+ #include "LIVMapper.h"
+ #include "return_intervention.hpp"
++#include "surface_retirement.hpp"
+ #include "visual_snapshot.h"
+@@ -878,4 +879,9 @@
+         fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
+     }
++    static retirement::History history;
++    static const bool initialized_retirement =
++        (history.init(node->declare_parameter<int>("experiment.retirement", 0)), true);
++    (void)initialized_retirement;
++    history.commit(*voxelmap_manager, LidarMeasures.last_lio_update_time);
+     voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
+     _pv_list = voxelmap_manager->pv_list_;
