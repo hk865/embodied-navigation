@@ -203,3 +203,4 @@
 | 分支 | 负责人 | 与 main 共同祖先 / 固定父 | 目标 | 验收、消费者与复盘 |
 |---|---|---|---|---|
 | exp/livo-map-transaction | 主控 | 20019d7 / 6f01543 | 复用 044b61a 收据和已摘取的 65c6b57 来源类型，冻结单写者修订与分支审计接口 | experiments/livo-map-transaction/REPORT.md 供三个子实验复核，2026-12-19，不直接集成 |
+| exp/livo-backend-map-feedback | map_feedback | 20019d7 / fe9c4b4 | 在真实前端核对下一时刻局部关联和视觉参考 | experiments/livo-backend-map-feedback/REPORT.md 供地图修订对照与独立评审，2026-12-19，未合入 |
