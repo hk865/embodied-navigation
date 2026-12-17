@@ -1,0 +1,23 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,4 +13,5 @@
+ #include "voxel_map.h"
+ #include "plane_quality.hpp"
++#include "plane_correlation_log.hpp"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -115,4 +116,6 @@
+ // layer_init_num is the per-level point quota.
+ void loadVoxelConfig(rclcpp::Node::SharedPtr &node, VoxelMapConfig &voxel_config) {
++    plane_correlation::recorder.init(
++        node->declare_parameter<int>("experiment.correlation_mode", 0));
+     // Validate the candidate switch and observation-only record contract once.
+     (void)fastlivo_surface::enabled();
+@@ -643,4 +646,7 @@
+         plane_quality::model().apply(iterCount, ptpl_list_, state_propagat, Hsub,
+                                      Hsub_T_R_inv, R_inv, meas_vec);
++        plane_correlation::recorder.record(iterCount, plane_correlation::apply(
++            plane_correlation::recorder.mode(), ptpl_list_, state_propagat, extR_, extT_,
++            Hsub, Hsub_T_R_inv, R_inv));
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
