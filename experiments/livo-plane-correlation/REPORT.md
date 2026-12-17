@@ -33,3 +33,109 @@ Dynamic01、Dynamic03 前 30 s 开发短窗，保持原输入、标定、初始�
 - 对每面单独记 Bᵢ=[xᵢ−c,−n]，xᵢ 用与原求解一致的 IMU 先验旋转和平移及雷达到 IMU 外参，Bᵢ 的后三维对所有同面行相同。将六维平面误差投到四维向量 [δn,−nᵀδc]，分解其半正定协方差 LLᵀ，Uᵢ=[xᵢ−c,1]L。给定原行精度 wᵢ，取 Dᵢ=1/wᵢ−‖Uᵢ‖²。零权行完全排除。单行面保持原精度。
 - 用 Woodbury 公式计算 R⁻¹H = D⁻¹H − D⁻¹U(I+UᵀD⁻¹U)⁻¹UᵀD⁻¹H。只替换求解实际读取的 HᵀR⁻¹，单行精度数组继续表示边际精度，避免重复缩放。检验奇异平面协方差、版本隔离、独立项、零权行、标量迹和直接稠密解。
 - 计划逐轮记录活跃行、重复面行、单面最大支持、原与新信息迹，另报实际激光阶段 P95、峰值 RSS。真实对照的 ATE、位移、地图协议及否决条件同前文。没有提前调参或按效果选择重复运行。
+
+## 结论
+
+**建议归档，暂不转 feat。** 同面多点的边际精度可以明显高估该面整体的某些约束，但补入共享误差后，两段未同时提升定位与建图。Dynamic01 的位置与地图出现反向变化，Dynamic03 有位置小幅改善，但两类测距覆盖均触发预登记否决。标量 T 也未通过。运行库只应用到独立源副本，没有改主线或切换默认行为。
+
+1. Dynamic01 下 C 首发位置误差升 2.392 mm，视觉后升 4.048 mm。Avia 与深度 10 cm 命中率却提高 0.554、0.739 个百分点，覆盖仅下降 0.060、0.005 个百分点。T 的激光和深度命中率均下降。
+2. Dynamic03 下 C 首发与视觉后位置误差降低 0.317、0.554 mm，5 s 位移改善，1 s 位移回退。Avia 命中率升 0.680 个百分点，深度命中率降 0.158 个百分点，覆盖下降 0.626、0.825 个百分点。T 的深度覆盖也下降 0.725 个百分点。
+3. T 在两段都复现了 C 对位置影响的正负方向，两者对建图的影响却不同。这里逐面匹配的是单轮信息迹。矩阵方向、残差在该矩阵下的投影、重关联和改写地图的反馈仍会变化，不能将跨帧差异完全归于同面点间的非对角项。
+4. 成组同面行比例高并不保证信息迹降幅大。Dynamic01 的 C 末轮成组行占 97.66%，按每次实际候选计算的累计信息迹保留 74.53%。Dynamic03 的两项为 69.92%、98.67%。原有每行测点方差、面方差及其投影可能决定了这个差异。哪一项主导尚待独立验证。
+
+### 位置误差
+
+单位 mm。各臂用不带尺度的 SE(3) 单独对齐同一批参考位置，先列激光首发，再列视觉处理后的轨迹。列中数字依次为位置 RMSE、1 s 与 5 s 世界系位移 RMSE。两段参考只用于位置评分，不能推出姿态 RPE。每次 297 条首发位姿，视觉后 Dynamic01、Dynamic03 分别有 296、297 条。各臂均未见大于 0.16 s 的间断或 1 s 位移超过 5 m 的跳变。
+
+|序列|臂|首发位置 / 1 s / 5 s|视觉后位置 / 1 s / 5 s|
+|---|---|---:|---:|
+|Dynamic01|P0|141.558 / 26.084 / 105.370|145.286 / 28.815 / 108.111|
+|Dynamic01|C|143.950 / 27.341 / 107.922|149.334 / 31.067 / 112.624|
+|Dynamic01|T|143.273 / 26.788 / 107.025|147.582 / 29.505 / 110.860|
+|Dynamic03|P0|36.590 / 32.682 / 47.632|37.833 / 33.126 / 48.489|
+|Dynamic03|C|36.273 / 32.804 / 46.997|37.280 / 33.285 / 47.512|
+|Dynamic03|T|36.255 / 32.958 / 47.131|37.341 / 33.517 / 47.744|
+
+Dynamic01 两阶段的共同参考时刻为 8461、8435。Dynamic03 为 207、207，去除近重复参考后各 149 个，P0/C/T 视觉后位置误差变为 37.823/37.177/37.197 mm。结果限于这两段单次真实回放，不做统计显著性主张。
+
+### 地图预测
+
+每段 9 份实际局部八叉树面快照，使用各臂视觉后位姿预测约 1 s 后、距离 0.4–6 m 的留出激光与深度。表内依次为全部目标射线覆盖率 %、10 cm 内命中率 % 和三臂共同可见射线的误差中位数 mm。遮挡、投影位姿与真实几何都可影响该分数，不能解释为逐点动态检测精度。
+
+|序列|臂|Avia 覆盖 / 命中 / 中位|深度覆盖 / 命中 / 中位|
+|---|---|---:|---:|
+|Dynamic01|P0|95.059 / 7.923 / 252.306|96.275 / 24.436 / 198.293|
+|Dynamic01|C|94.999 / 8.477 / 247.071|96.270 / 25.174 / 192.412|
+|Dynamic01|T|95.280 / 7.855 / 255.369|96.307 / 23.207 / 205.120|
+|Dynamic03|P0|84.684 / 20.892 / 187.695|72.982 / 37.275 / 94.728|
+|Dynamic03|C|84.059 / 21.572 / 177.264|72.157 / 37.117 / 91.748|
+|Dynamic03|T|84.412 / 19.614 / 193.540|72.256 / 35.964 / 98.795|
+
+共同可见 / 全部目标数分别为 Dynamic01 Avia 11004/11738、深度 36225/38178，Dynamic03 Avia 2971/3676、深度 12018/17092。联合实验另求共同可见集，跨组只能直接比较全分母指标。
+
+### 实际作用量及开销
+
+每帧只取末轮，成组行指同版同面多于一行时的全部行。增迹面比例以多行组为分母。保留率为当前候选的相关模型信息迹之和除以同批候选按边际独立处理的信息迹之和，未计 IMU 先验或视觉。这里的总迹不等于弱方向增益。C 和 T 获得不同轨迹后，统计分母会相应变化。
+
+|序列|臂|末轮行数|成组行 %|单面最大行|增迹面 %|信息迹保留 %|
+|---|---|---:|---:|---:|---:|---:|
+|Dynamic01|C|2711960|97.663|51|11.857|74.533|
+|Dynamic01|T|2709913|97.660|51|11.889|74.665|
+|Dynamic03|C|1588329|69.923|40|26.685|98.665|
+|Dynamic03|T|1588684|69.760|42|26.754|98.612|
+
+下表每格为激光阶段 P95 ms / 子进程峰值 MiB。回放共用跨分支锁，均限定在 CPU 0–3。测试期间机器的其他核也有负载。P0 包含同版匹配历史统计，T 先算低秩解后再按迹缩放，用于机制对照，未优化速度。单次耗时不做实时性能承诺。
+
+|序列|ref|P0|C|T|
+|---|---:|---:|---:|---:|
+|Dynamic01|18.15 / 340.8|28.13 / 336.9|35.62 / 338.2|37.80 / 337.3|
+|Dynamic03|17.51 / 596.6|28.44 / 600.4|30.09 / 599.3|37.33 / 599.4|
+
+## 失败记录、数值核验与边界
+
+- 最初的 951453c 用 LDLT 主元直接判异，Dynamic03 首帧触发 indefinite plane covariance。此次未完成的 C、其旁观、旧库和源码哈希保留在 failed/ldlt，不参与评分。没有对失败臂外推 ATE。
+- 平面法向存在单位长度约束，协方差有理论零空间。e0c243c 对失败或负 LDLT 主元另求四维对称谱。负特征值相对最大绝对值低于 −10⁻¹⁰ 则中止，仅舍入级负值归零。两段所有激活臂的最小比例约为 −8.56×10⁻¹⁶。C 两段全部迭代的多行面中，48.12%、51.72% 需谱复核。P0 与 C、T 重新用此库跑，P0 逐字节等同独立控制的五份文件。
+- [C++ 数值测试](test_correlation.cpp) 用 40 组含降秩、零权、缩权、单面单点、平面版本隔离的案例，与直接稠密求解对照，HᵀR⁻¹ 最大相对误差 5.77×10⁻¹⁶，位姿信息非对称相对误差至多 1.89×10⁻¹⁶。另有 100 组单位法向零空间检查，46 组触发谱复核，显著负谱测试按预期拒绝。T 的真实逐面信息迹与同一候选内的 C 误差不超过 1.23×10⁻¹⁵。
+- 同面共享一个法向与中心的线性化误差是本实验的假设。实际匹配足迹可能跨物体，地图与 IMU 预测也可能共享来源。尚未建模跨平面或跨帧互协方差。建议先固定候选比较弱方向特征值与投影偏差、再按物理支撑和来源剥离污染项，最后验证独立序列。只改变共享协方差不会直接消除动态引起的系统偏差。
+
+## 复现
+
+[低秩算子](../../src/embodied_navigation/localization_mapping/_cpp/livo_experiment/plane_correlation.hpp)、[补丁](../../third_party/fast_livo2/patches/plane-correlation.patch)、[回放](replay.sh)和[评分入口](evaluate.py)。先用固定的公共回放补丁，再在隔离源副本上应用 plane-quality 和 plane-correlation。未开启 P5 或 I。数据卷中的 manifest.json 存每臂库、源码、收据、轨迹、评分哈希和时间基准。输入为两段 M3DGR 的 10 Hz MCAP、同序列 00O 模板和标定，输入及计时详见 matrix/序列/臂/receipt.json。实际臂名按目录和 frontend.yaml 中的 correlation_mode 确认。评价使用 gt.tum、留出 Avia 和深度缓存，路径由公共评分脚本解析。完整数值在 evaluation 的 JSON 和 CSV，逐轮观测信息在各臂 correlation.csv。
+
+以下按 cfa863b 复现实际通过的版本，指定新的 RUN_ID。直线构建得到最终版本，无需复现失败件。初始运行控制为 49c29ee，算子编译为 e0c243c，评分为 cfa863b。独立 LF 检出重新生成控制和算子两个覆盖层后，逐文件 SHA256 与实际编译来源一致。库路径、编译器、异构核环境不同可能影响浮点结果。
+
+```bash
+set -eo pipefail
+e=experiments/livo-value-evidence
+p=experiments/livo-plane-correlation
+x=src/embodied_navigation/localization_mapping/_cpp/livo_experiment
+source "$e/env.sh"
+findmnt -T "$data"
+df -h "$data"
+out="$data/runs/livo-plane-correlation/${RUN_ID:?请指定新的运行编号}"
+mkdir -p "$(dirname "$out")"
+mkdir "$out"
+lock="$data/runs/livo-plane-joint/20261217-paired/replay.lock"
+mkdir -p "$(dirname "$lock")"
+git rev-parse HEAD > "$out/control-head"
+git rev-parse HEAD > "$out/code.sha"
+taskset -c 8-11 bash "$e/build.sh" "$out/base" 4
+taskset -c 8-11 bash "$p/build.sh" "$out/base"
+g++ -std=c++17 -O3 -fPIC -shared "$x/render_leaves.cpp" -o "$out/render.so"
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -I"$x" -isystem /usr/include/eigen3 "$p/test_correlation.cpp" -o "$out/test_correlation"
+"$out/test_correlation"
+bash "$p/replay.sh" "$out" "$lock" control
+bash "$p/replay.sh" "$out" "$lock" run
+PYTHONPATH=src OPENBLAS_NUM_THREADS=1 taskset -c 8-11 python3 -B "$p/evaluate.py" "$data" "$out"
+taskset -c 16-19 bash "$e/qa.sh" "$out/qa-final" cfa863b
+(
+  cd "$out/qa-final/source"
+  PYTHONPATH=src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 16-19 "$data/envs/vision-tools/bin/python" -B -m unittest discover -s tests/unit -p 'test_proprio_*.py' -v
+)
+```
+
+## 最终核验
+
+- 独立 LF 检出 cfa863b。Python 3.12.3 编译检查通过。单测 1468 条，1458 通过、7 跳过、3 条因系统 Python 缺 torch 报错。回归 60 条中 57 通过，3 项 FloorSessionRepair 跳过。失败和跳过名单逐项与历史平面实验 8202f25 一致。vision-tools 补验 29 条本体测试中 28 通过，仅 test_frozen_policy_parity 因缺冻结权重跳过。逐项记录见 qa-final/{unit,regression,torch}.log。
+- 两段 P0 的 windows.csv、image_updates.csv、两条位姿和 planes.bin 还与旧批次 livo-revisit-weight/20261217-plane-quality 下的 P0 逐字节一致。哈希清单见运行目录 SHA256SUMS。包含中断件、独立构建、两轮质量检查在内共约 167 MiB，数据卷余量约 157 GiB。
+- 早期测试编译把系统 Eigen 当工程头文件时，GCC 在其自伴乘法模板中报告 maybe-uninitialized。最终测试与独立复验均采用系统头路径，工程代码保留 -Wall -Wextra -Werror，所有旧测试断言原样保留。
