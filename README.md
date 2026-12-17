@@ -250,3 +250,5 @@ python3 docker/build_native.py --execute
 **2026-12-17 平面质量复核**　exp/livo-revisit-weight · [实际匹配平面消融](experiments/livo-plane-quality/REPORT.md)，独立于格子占据试验。
 
 **2026-12-17 联合验证**　exp/livo-revisit-weight 汇总 exp/livo-plane-correlation 和 exp/livo-plane-influence 的[动态回波与三因子消融](experiments/livo-plane-joint/REPORT.md)。实验独立，不改变默认前端。
+
+2026-12-17 本地独立实验 exp/livo-background-recovery 的[实测背景恢复设计及报告](experiments/livo-background-recovery/REPORT.md)，未合入。
