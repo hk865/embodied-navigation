@@ -13,7 +13,7 @@ from embodied_navigation.localization_mapping.backend.trajectory_metrics import 
 )
 
 STAGES = ("aft_mapped_to_init", "post_vio_odometry")
-SEQUENCES = ("Dynamic01", "Dynamic03", "Corridor02", "Hilti_Exp18")
+SEQUENCES = ("Dynamic01", "Dynamic02", "Dynamic03", "Corridor02", "Hilti_Exp18")
 MAX_GAP_S = 0.16
 
 
