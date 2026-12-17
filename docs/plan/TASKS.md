@@ -194,4 +194,4 @@
 | exp/livo-plane-influence | Codex · 单面撤销位姿影响与连续轨迹 | merge-base main 20019d7 · 父提交 f3b1f48 | 已完成八次回放，精确解差验证通过，整组硬撤销未改善 ATE，建议归档 | experiments/livo-plane-influence/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
 | exp/livo-plane-correlation | Codex · 同面共享误差协方差 | merge-base main 20019d7 · 父提交 f3b1f48 | 同面低秩求解和等迹对照均已实测，定位与建图未同时改善，建议归档 | experiments/livo-plane-correlation/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
 
-- 2026-12-17 · exp/livo-background-recovery · owner Codex/recover · 与 main 共同祖先 20019d7，直接父提交 6d511c2。实测背景恢复，交付 [报告](../../experiments/livo-background-recovery/REPORT.md)与数据卷收据。供历史地图维护总评，2026-12-20 复盘，独立实验不合入。
+- 2026-12-17 · exp/livo-background-recovery · owner Codex/recover · 与 main 共同祖先 20019d7，直接父提交 6d511c2。已完成实录和受控共 12 次回放。与只清退相比，回填使两段受控背景命中下降，建议归档。交付 [报告](../../experiments/livo-background-recovery/REPORT.md)与数据卷收据。供历史地图维护总评，2026-12-20 复盘，独立实验不合入。
