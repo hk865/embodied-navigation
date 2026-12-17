@@ -191,3 +191,4 @@
 
 | exp/livo-value-evidence | Codex · 公共来源与等价性 | merge-base 20019d7 · 固定父提交 20019d7 | 用观测来源把原始束、降采样、点面行、视觉参考和地图写入关联。记录器不改变状态或资格。 | experiments/livo-value-evidence/REPORT.md | FAST-LIVO2 研究，独立审阅后由用户决定是否转入 main | 2026-12-19 |
 | exp/livo-revisit-weight | Codex · 重访加权 | merge-base 20019d7 · 固定父提交 044b61a | 已完成历史占据对照及独立的实际匹配面点数、PCA 谱与创新稳定性加权。未见跨段一致收益，建议归档 | experiments/livo-revisit-weight/REPORT.md 与 experiments/livo-plane-quality/REPORT.md | FAST-LIVO2 定位与地图研究，独立审阅后决定是否转入 main | 2026-12-19 |
+| exp/livo-plane-correlation | Codex · 同面共享误差协方差 | merge-base main 20019d7 · 父提交 f3b1f48 | 同面共享误差协方差 | experiments/livo-plane-correlation/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
