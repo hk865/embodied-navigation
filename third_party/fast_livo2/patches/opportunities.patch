@@ -1,0 +1,27 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -14,2 +14,3 @@
+ #include "LIVMapper.h"
++#include "opportunities.hpp"
+ #include "visual_snapshot.h"
+@@ -806,2 +807,5 @@
+
++    static const bool gate_ready = (opportunity::gate().init(*node), true);
++    (void)gate_ready;
++    opportunity::gate().stamp = LidarMeasures.last_lio_update_time;
+     voxelmap_manager->StateEstimation(state_propagat);
+@@ -873,3 +877,3 @@
+     }
+-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
++    opportunity::gate().commit(*voxelmap_manager);
+     _pv_list = voxelmap_manager->pv_list_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -13,2 +13,3 @@
+ #include "voxel_map.h"
++#include "opportunities.hpp"
+ #include "diagnostics.h"
+@@ -615,2 +616,3 @@
+         BuildResidualListOMP(pv_list_, ptpl_list_);
++        opportunity::gate().select(iterCount, pv_list_, ptpl_list_);
+         if (diagnostic_enabled)
