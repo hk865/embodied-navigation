@@ -1,5 +1,6 @@
 """核对输入、标签、消融开关及逐帧数据，禁止用点数推断真实运动。"""
 import argparse
+import json
 from pathlib import Path
 import struct
 import subprocess
