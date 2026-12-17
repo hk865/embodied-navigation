@@ -43,3 +43,17 @@ bash "$e/qa.sh" "$out/qa-final" HEAD
 ```
 
 保留研究分支供审阅，不向主线推广。
+
+## 后续评分补充
+
+七分支分叉点固定在 49a5af8。后续只补交叉评分，不改变已验公共运行库。取 exp/livo-joint-frontend 工作树的 render_leaves.cpp、map_query.py 及 camera_poses，改用本支轨迹插值和收据核对。前端各支在视觉处理结束后每三十次、至多十四次读真实叶平面。map_query 按本臂视觉后位姿渲染约一秒后的独立深度及激光，地图和轨迹误差共同起作用。每组按相同目标时刻与射线核验。有效观测作命中与覆盖分母，中位和尾误差另按共同可见。估计的过近层恢复、原正确区域失覆盖只是代理。首次三分支分数见 maps，最终四分支另写 maps-final 并校验代码哈希。
+
+```bash
+source .env.local
+data="$PROJECT_DATA_ROOT/embodied-navigation"
+out="$data/runs/livo-value-evidence/20261217-causal"
+g++ -std=c++17 -O3 -fPIC -shared src/embodied_navigation/localization_mapping/_cpp/livo_experiment/render_leaves.cpp -o "$out/render.so"
+PYTHONPATH=src OPENBLAS_NUM_THREADS=1 python3 -B experiments/livo-value-evidence/maps.py "$data" "$out"
+```
+
+需先完成四条真实前端分支的 45 秒矩阵，固定目录直接对应原台账，缺失组会提示等待。完整组应有 28 张 scores.json。跨组核组与初值细节不同，各组只对自己的原臂算差。
