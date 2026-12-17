@@ -256,3 +256,5 @@ python3 docker/build_native.py --execute
 2026-12-17 · [多区域动态行人与历史地图复核](experiments/livo-isaac-walk/REPORT.md) 是 exp/livo-isaac-walk 独立试验，未合入。 [移动自车数据与 ATE 对照](experiments/livo-isaac-walk/motion/REPORT.md)提供四组行人与无人配对输入和 ROS 2 导出入口。
 
 2026-12-18 · [地图修订与动态分割对照](experiments/livo-map-transaction/REPORT.md)是独立的 exp/livo-map-transaction 研究分支，数据沿用数据卷 runs 各主题目录，不接入默认运行。
+
+2026-12-18 · 独立实验 exp/livo-motion-segmentation 用于对照自由空间种子、连通与跟踪，复核再次占据。见[方案与结果](experiments/livo-motion-segmentation/REPORT.md)。
