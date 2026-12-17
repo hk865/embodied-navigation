@@ -15,3 +15,125 @@
 固定核先复用公共 Dynamic03 12 s 末轮行，按面号哈希留出约 1/5，留出面不参与选择和拟合。该文件仅存先验摘要，使用统一替代先验标准差 0.005 rad 和 0.02 m，检查弱方向信息保留率与留出面白化误差。已由全量轨迹生成的候选不能视作独立真值。随后使用实际传播协方差，四臂在 Dynamic01、Dynamic03、Corridor02、Hilti Exp18 各首 45 s 串行回放，统一 CPU 4–7、域 164、保留全量臂及原控制库的等价性对照。无完整端点和控制点对就不报相应指标。定位、覆盖、建图须分别验收。
 
 补充验证预登记。Corridor02 的图像匹配参考覆盖约 50–117 s，在该项开跑前按原核型与预算冻结四臂和控制库从头连续 120 s，另外复核后段位移。每个文件仍限最初 14 份近场快照，长段地图评分不重复纳入。
+
+## 接线与可核查范围
+
+实验代码 `e2d2c3a`。基于[共同库构建](../livo-value-evidence/build.sh)，控制库和试验库均使用只读[八叉树快照](../../src/embodied_navigation/localization_mapping/_cpp/livo_experiment/joint_replay.cpp)。试验库叠加[选行补丁](../../third_party/fast_livo2/patches/lidar-selection.patch)，在每次实际点面重关联和雅可比计算后、构造 HᵀR⁻¹H 和 HᵀR⁻¹z 之前，[同步压缩](../../src/embodied_navigation/localization_mapping/_cpp/livo_experiment/lidar_match.hpp)点面匹配集、雅可比、加权转置、逆方差和创新。协方差和状态均由原求解器对保留行更新。未压缩原始 pv_list_、未过滤几何写入或视觉直接法。首发轨迹仍含先前帧的视觉反馈。
+
+全量臂使用同一试验库与诊断，另以控制库重放 Dynamic01 45 s 和 Corridor02 120 s。两对的窗口、首发、视觉后轨迹、图像更新标记和 planes.bin 逐字节一致。仅这两段验证跨库等价性。所有计时均含回放诊断，单次同机并行有负载波动。单独选行计时仅计排序与压缩，未计抽行复制或摘要。
+
+### 固定候选
+
+[固定核](fixed.cpp)和前端共用[同一选择器](../../src/embodied_navigation/localization_mapping/_cpp/livo_experiment/lidar_selection.hpp)。116 帧共 492,438 个拟合候选，125,479 个留出行。对姿态归一化 H′=D H D，D=diag(¼,¼,¼,1,1,1)。取全候选最小特征值对应单位向量 u，报告各帧 uᵀH′选u / uᵀH′全u 的中位数，方向固定。留出误差按所有留出行计算 √mean((z−hᵀx)²/R)。这是在末轮线性化点做单步的检验，首帧剔除，未重建整套迭代滤波。
+
+|策略|保留行|弱向信息|留出白化误差|优于全量的帧数|等效步长中位 mm|
+|---|---:|---:|---:|---:|---:|
+|全量|492438|100%|0.953235|0|2.17|
+|均匀|320145|64.99%|0.954028|45|3.60|
+|信息|320145|91.12%|0.953733|35|2.63|
+|风险|320145|76.50%|0.951853|78|2.38|
+
+信息排序能多保留同方向线性约束。留出误差没有同步降低，风险组虽比全量小，四组都比零步的 0.950254 差。曾用于末轮状态估计的留出面与候选存在同源依赖，不能据此断言位置精度或动态识别率。
+
+### 真实闭环前 45 秒
+
+以下各组均沿用各自上一帧输出。四臂共同可插值参考上的 SE(3) 对齐位置 RMSE，单位 mm。每格分别为首发与视觉后。Dynamic01/03 仅有位置参考，Hilti 为部分轨迹参考，独立控制点只有第 0 号可用，没有点对。各输出流的区间内参考覆盖均为 100%，仅表示可插值。
+
+|序列|首发/视觉后共同参考数|全量|均匀|信息|风险|
+|---|---:|---:|---:|---:|---:|
+|Dynamic01|12849/12818|139.68 / 143.10|140.96 / 145.47|140.46 / 144.55|142.15 / 147.56|
+|Dynamic03|309/308|93.00 / 94.40|93.14 / 95.13|91.61 / 93.11|95.00 / 96.30|
+|Hilti Exp18|400/400|829.08 / 829.39|212.08 / 212.45|708.86 / 708.51|65259.98 / 65259.98|
+
+首发 1 s / 5 s 误差，单位 mm。Dynamic 用对齐后的世界系位移残差，Hilti 用相对位姿平移残差。姿态相对误差仅 Hilti 可评。
+
+|指标|全量|均匀|信息|风险|
+|---|---:|---:|---:|---:|
+|Dynamic01 位移|29.34/109.37|30.17/111.10|29.88/111.18|30.78/112.72|
+|Dynamic03 位移|37.42/76.70|38.23/76.78|38.02/76.02|38.53/78.18|
+|Hilti 平移 RPE|189.77/712.81|53.06/166.81|150.61/499.04|8140.83/40309.15|
+|Hilti 旋转 RPE °|1.86/4.69|1.43/3.05|1.55/3.21|5.52/11.14|
+
+Dynamic03 信息臂首发位置改善约 1.5%，1 s 位移反而略差，Dynamic01 未胜全量。Hilti 上均匀组优于两种评分。片段只运行一次，未跨初始化、整段或真值控制点对验证，不作显著性主张。
+
+**失效复核。** 16 个 45 s 试验臂首发各 447 帧，无 >0.16 s 时间缺口。Hilti 风险组首次 1 s 位移超过 5 m 在 26.80 s，最大 17.22 m，视觉更新 264 次，全量/均匀/信息分别 437/445/441。对齐首发时刻，24–26.8 s 内 28 帧末轮候选中位数为 709/735.5/460/208.5。风险组第 264 帧 26.30 s 从 99 行压至 65 行，28.30 s 才首次触发不足 96 行的全量回退，报警早于回退。此处共变不能证明风险项是唯一发散原因。大创新也可能是在纠正错误先验，按创新惩罚可能削弱纠偏能力。
+
+### 信息与开销
+
+各格顺序为全量、均匀、信息、风险。每帧末轮按该臂当时的全部候选计算弱向信息保留比例，不能解释成不同臂有相同候选。剔除首帧，除 Hilti 风险一帧全候选矩阵近奇异外均有 446 帧。耗时为所有 LIO 帧的 P50/P95，单位 ms。
+
+|序列|弱向信息中位 %|平均迭代次数|LIO P50/P95|峰值 RSS 范围 MiB|
+|---|---|---|---|---|
+|Dynamic01|100/65.0/80.6/77.9|4.44/4.99/4.86/4.98|16.6/21.2，20.8/25.2，24.6/30.8，25.5/30.4|401–407|
+|Dynamic03|100/64.9/88.5/72.1|4.93/5.00/4.98/5.00|18.6/22.8，20.9/24.7，21.4/25.8，22.2/26.1|820–823|
+|Corridor02|100/65.2/87.4/81.2|4.27/4.90/4.75/4.89|13.4/20.7，16.3/24.5，18.9/28.2，20.7/29.9|424–426|
+|Hilti Exp18|100/65.2/92.0/81.6|4.57/4.91/4.83/4.85|3.5/15.9，4.0/18.4，3.9/23.1，3.5/13.0|465–603|
+
+风险组在 Hilti 已失跟，时间下降无推广意义。Dynamic01 信息组仅选行和压缩已用 4.53/5.70 ms，保留全部候选的关联和雅可比计算仍需付费。行数削减不能代表整帧加速。
+
+### 走廊退化复核
+
+Corridor02 首 45 s 和连续 120 s 都只覆盖一个端点，不能算完整端点误差。复用视觉分支的留出影像 PnP 检查，取各发布流 [50,117) s 配对起点，共 127 对，125 对参考前向速度 > 0.4 m/s，以估计 < −0.15 m/s 标记冲突。四臂首发和视觉后都没有该类冲突。首发相机沿区间初始前向的净投影位移分别为 59.533、59.780、58.837、59.676 m。前向速度相对 PnP 绝对差中位数分别为 0.0663、0.0708、0.0697、0.0878 m/s，P95 为 0.2859、0.2951、0.3066、0.3116 m/s。该留出参考只能复核运动一致性，证据不支持此处纠正逆向的收益。跨核型不能直接与其他分支的绝对轨迹比较。
+
+### 地图留出检验
+
+公共分支统一评分，45 s 每臂 14 个真实近场快照。每个快照在约 1 s 后用该臂视觉后轨迹查询，核对同一批目标射线。表中每格为全目标可预测覆盖 % / 四臂共同可预测目标上绝对误差中位 mm。评估同时受姿态和地图影响。
+
+|序列和来源|共同/全部射线|全量|均匀|信息|风险|
+|---|---:|---:|---:|---:|---:|
+|Dynamic01 深度|55852/60905|93.52/206.56|93.58/205.11|93.54/210.60|93.58/214.31|
+|Dynamic01 Avia|16809/18341|93.22/283.63|93.34/284.04|93.29/287.89|93.45/293.26|
+|Dynamic03 深度|19814/27879|74.94/113.34|75.04/116.15|74.64/111.79|75.18/111.47|
+|Dynamic03 Avia|5356/6667|86.771/210.58|86.246/211.30|86.036/200.39|86.216/199.96|
+|Corridor02 深度|44847/48434|94.52/181.32|94.37/176.92|94.40/179.36|94.83/180.94|
+|Corridor02 Avia|12059/13815|89.52/497.13|89.39/497.47|89.26/496.06|89.41/506.27|
+|Hilti 留出|10657/24961|70.72/52.52|77.02/49.93|78.43/57.89|44.57/59.71|
+
+Dynamic03 信息组的 ATE 与共同射线中位误差同时改善，但 Avia 覆盖降 0.735 个百分点。三种选行组均超过预登记 0.5 点退化上限。Hilti 均匀组选段有正结果，风险组则明显失跟且覆盖大减。没有可推广候选。
+
+## 决策及下一步
+
+建议保留本实验供归档，不转入主线。优先验证低绝对信息、候选骤减、后验异常时回退至全量或拒绝更新，回退发生在状态提交之前。之后保留同一组种子独立做留出验证，比较全量、稳定子集和连续降权，评估每次试解对独立锚点的位姿预测损失。风险估计引入与当前创新独立的跨帧证据。首先解决失跟、覆盖和耗时，再谈联合收益。未验证 Dynamic02、完整走廊、在线物理闭环、逐点动态真值、回环或全图重建。
+
+## 复现及材料
+
+现有目录为 `$PROJECT_DATA_ROOT/embodied-navigation/runs/livo-value-match-lidar/20261217-causal`。原试验证据保存在 `matrix/<序列>/<策略>`、`long/Corridor02/<策略>` 的配置、日志、收据、双轨迹及快照。序列同名 JSON 为轨迹评分，另有 `fixed.csv`、`summary.json`、`direction.json` 和 `manifest.json`。另以 `external.json` 固定跨分支评分工具及地图成绩哈希。构建目录 `base/frozen/baseline` 是已加快照的控制库，原始 `control` 为加入快照前的临时件未参与评分。从本提交重新构建时控制库自动包含快照。输入位置与哈希见收据和[公共报告](../livo-value-evidence/REPORT.md)。
+
+在本检出根目录执行下列 Bash。先指定视觉分支 `exp/livo-value-match-visual @ 9505090` 检出的路径变量 `V`，无跨分支代码合并。固定输入来自公共首 12 s 的 Dynamic03，用公共报告中详细档可重建。地图统一复评入口为 `exp/livo-value-evidence` 的 `experiments/livo-value-evidence/maps.py`，其批量入口读取原批次目录，评分及输入哈希在 `runs/livo-value-evidence/20261217-causal/maps/lidar/<序列>/<来源>/{scores,inputs}.json`。其他 run-id 复评需将该入口的输入批次指向新目录。
+
+```bash
+set -eo pipefail
+e=experiments/livo-value-evidence
+ex=experiments/livo-value-match-lidar
+s=src/embodied_navigation/localization_mapping/_cpp/livo_experiment
+source "$e/env.sh"
+out="$data/runs/livo-value-match-lidar/reproduce"
+mkdir "$out"
+export TMPDIR="$out"
+raw="$data/runs/livo-value-evidence/20261217-causal/detail/lidar_rows.bin"
+for name in fixed check; do
+  taskset -c 4-7 g++ -std=c++17 -O2 -I/usr/include/eigen3 -I"$s" "$ex/$name.cpp" -o "$out/$name"
+done
+mkdir "$out/verification"
+(cd "$out/verification" && "$out/check" && echo PASS > result)
+taskset -c 4-7 "$out/fixed" "$raw" > "$out/fixed.csv"
+taskset -c 4-7 bash "$e/build.sh" "$out/base" 3
+cp -a "$out/base/frozen/control" "$out/base/frozen/baseline"
+taskset -c 4-7 bash "$ex/build.sh" "$out/base"
+taskset -c 4-7 bash "$ex/matrix.sh" "$out"
+taskset -c 4-7 bash "$ex/matrix.sh" "$out" long
+run="$out/long/Corridor02"
+PYTHONPATH="$V/src" python3 -B "$V/experiments/livo-value-match-visual/opposed.py" \
+  "$data/runs/livo-temporal-ghost-geometry/20261216-corridor" "$out/direction.json" \
+  control="$run/control" full="$run/full" uniform="$run/uniform" information="$run/information" risk="$run/risk"
+PYTHONPATH=src python3 -B "$ex/summary.py" "$out" "$raw"
+taskset -c 4-7 bash "$e/qa.sh" "$out/qa" HEAD
+(cd "$out/qa/source" && PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TMPDIR="$out/qa" \
+  taskset -c 4-7 "$data/envs/vision-tools/bin/python" -B -m unittest discover -s tests/unit -p test_proprio_joint_ekf.py -v)
+```
+
+### 校验
+
+C++ [合成断言](check.cpp)通过，覆盖同分稳定行序、异常创新排除、稀疏回退、测量矩阵与权重对齐。核对所有回放每次迭代的实际预算及 14 份快照。公共评分 7 份输入清单的 140 个本支文件校验值全部吻合。视觉工具提交后含已用相机时间戳核验的复评与首次结果逐字节一致。
+
+独立 LF 检出 `e2d2c3a`，系统 Python 3.12.3 编译通过。单测 1,468 条，1,458 通过、7 跳过、3 条缺 torch 的既有错误。回归 60 条，57 通过、3 跳过。与公共 `49a5af8` 的失败与跳过名单一致。vision-tools 环境补跑 `test_proprio_joint_ekf.py` 7 条全通过。记录见数据卷 `qa/{commit,python,status,unit.log,regression.log,torch.log}`。单测跳过 FK EKF 因果性、FK EKF 损失、Go2 扭矩一致性、冻结策略一致性、运动损失、因果协方差、三阶段训练。回归跳过 FloorSessionRepair 三项。数据目录含独立检出共约 177 MiB，低于 3 GiB 预算。
