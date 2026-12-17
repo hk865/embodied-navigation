@@ -1,6 +1,8 @@
 #pragma once
 
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
+#include <sstream>
 #include <Eigen/Cholesky>
 #include <algorithm>
 #include <cmath>
@@ -13,21 +15,34 @@ namespace plane_correlation {
 
 struct Stats {
     int rows = 0, groups = 0, multiple = 0, repeat_rows = 0, max_count = 0, raised = 0;
+    int spectral = 0;
+    double negative_ratio = 0.;
     double independent = 0., shared = 0., scalar_error = 0.;
 };
 
 // 每个面的中心误差只沿该面法向贡献，四维因子允许法向本身的协方差降秩。
 template<class Row>
-Eigen::Matrix4d factor(const Row& r) {
+Eigen::Matrix4d factor(const Row& r, Stats& stats) {
     Eigen::Matrix<double,4,6> projection = Eigen::Matrix<double,4,6>::Zero();
     projection.topLeftCorner<3,3>().setIdentity();
     projection.bottomRightCorner<1,3>() = -r.normal_.transpose();
     const Eigen::Matrix4d cov = projection * r.plane_var_ * projection.transpose();
     Eigen::LDLT<Eigen::Matrix4d> decomposition(cov);
-    // 法向为单位向量，径向上的舍入负值应为零。若显著非半正定则停止本次实验。
-    if (decomposition.info() != Eigen::Success ||
-        decomposition.vectorD().minCoeff() < -1e-10*std::max(1.,cov.cwiseAbs().maxCoeff()))
-        throw std::runtime_error("indefinite plane covariance");
+    // 法向的径向误差理论上为零，半正定协方差可因奇异主元无法用 LDLT 分解。
+    // 仅在主元失败或为负时直接检查对称谱，舍入误差之外的负特征值不可截断。
+    if (decomposition.info() != Eigen::Success || decomposition.vectorD().minCoeff() < 0.) {
+        ++stats.spectral;
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> es(.5*(cov + cov.transpose()));
+        const auto& values = es.eigenvalues();
+        const double relative = values.minCoeff()/std::max(1e-14,values.cwiseAbs().maxCoeff());
+        if (es.info() != Eigen::Success || !(relative >= -1e-10)) {
+            std::ostringstream message;
+            message << "indefinite plane covariance " << r.fit_id_ << " " << values.transpose();
+            throw std::runtime_error(message.str());
+        }
+        stats.negative_ratio = std::min(stats.negative_ratio,relative);
+        return es.eigenvectors()*values.cwiseMax(0.).cwiseSqrt().asDiagonal();
+    }
     const Eigen::Matrix4d lower = decomposition.matrixL();
     return decomposition.transpositionsP().transpose() *
            (lower * decomposition.vectorD().cwiseMax(0.).cwiseSqrt().asDiagonal());
@@ -72,7 +87,7 @@ Stats apply(int mode, const Rows& rows, const Prior& prior, const Eigen::Matrix3
             continue;
         }
         const auto& first = rows[start];
-        const Eigen::Matrix4d root = factor(first);
+        const Eigen::Matrix4d root = factor(first,s);
         Eigen::Matrix4d system = Eigen::Matrix4d::Identity();
         Eigen::Matrix<double,4,6> cross = Eigen::Matrix<double,4,6>::Zero();
         int count = 0;

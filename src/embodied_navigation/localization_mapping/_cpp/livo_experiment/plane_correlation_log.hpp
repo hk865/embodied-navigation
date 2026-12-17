@@ -19,14 +19,15 @@ public:
         out_.exceptions(std::ios::badbit | std::ios::failbit);
         out_.open("correlation.csv");
         out_ << "frame,iteration,mode,rows,groups,multiple,repeat_rows,max_count,raised,"
-                "independent,shared,scalar_error\n" << std::setprecision(17);
+                "independent,shared,scalar_error,spectral,negative_ratio\n" << std::setprecision(17);
     }
 
     void record(int iter, const Stats& s) {
         if (!iter) ++frame_;
         out_ << frame_ << ',' << iter << ',' << mode_ << ',' << s.rows << ',' << s.groups
              << ',' << s.multiple << ',' << s.repeat_rows << ',' << s.max_count << ',' << s.raised
-             << ',' << s.independent << ',' << s.shared << ',' << s.scalar_error << '\n';
+             << ',' << s.independent << ',' << s.shared << ',' << s.scalar_error << ','
+             << s.spectral << ',' << s.negative_ratio << '\n';
     }
 };
 
