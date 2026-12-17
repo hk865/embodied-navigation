@@ -71,6 +71,32 @@ int main() {
         assert(scalar.scalar_error < 1e-12);
         assert(std::abs((ht*h).trace()/info.trace()-1.) < 1e-12);
     }
+    // 仿真真实单位法向的零空间，也检查显著负特征值确实会阻断。
+    int fallback = 0;
+    for (int k=0; k<100; ++k) {
+        const V direction = V::Random().normalized();
+        C basis = C::Random();
+        basis.topRows<3>() = ((M::Identity()-direction*direction.transpose())*basis.topRows<3>()).eval();
+        const C sigma = basis*basis.transpose();
+        const Row x{1,1,direction,V::Zero(),V::Zero(),sigma};
+        plane_correlation::Stats st;
+        const auto root = plane_correlation::factor(x,st);
+        Eigen::Matrix<double,4,6> b = Eigen::Matrix<double,4,6>::Zero();
+        b.topLeftCorner<3,3>().setIdentity();
+        b.bottomRightCorner<1,3>() = -direction.transpose();
+        assert((root*root.transpose()-b*sigma*b.transpose()).norm() < 1e-10);
+        fallback += st.spectral;
+    }
+    bool caught = false;
+    try {
+        const Row invalid{1,1,n,V::Zero(),V::Zero(),-C::Identity()};
+        plane_correlation::Stats st;
+        plane_correlation::factor(invalid,st);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    assert(caught && fallback > 0);
+    std::cout << "spectral=" << fallback << std::endl;
     std::cout << "relative=" << worst << " asymmetry=" << asymmetry << std::endl;
     assert(worst < 1e-11 && asymmetry < 1e-11);
 }

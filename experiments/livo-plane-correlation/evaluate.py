@@ -41,6 +41,9 @@ def summarize(folder, n, mode):
     check(np.all(it["groups"] - it["multiple"] + it["repeat_rows"] == it["rows"]), folder)
     check(np.all(it["shared"] > 0) and np.all(it["independent"] > 0)
           and np.all(it["scalar_error"] < 1e-10), folder)
+    check(np.all(it["spectral"] <= it["multiple"]) and np.all(it["negative_ratio"] >= -1e-10), folder)
+    result.update(spectral=int(it["spectral"].sum()), partition_count=int(it["multiple"].sum()),
+                  min_ratio=float(it["negative_ratio"].min()))
     end = it[last]
     ratio = end["shared"] / end["independent"]
     result.update(groups=int(end["groups"].sum()), multi=int(end["multiple"].sum()),
@@ -104,6 +107,12 @@ def main():
                     report="experiments/livo-plane-correlation/REPORT.md",
                     replay="experiments/livo-plane-correlation/replay.sh",
                     backup="本机 Git 与原数据卷，未额外备份", table={}, status="complete")
+    failed = dst/"failed/ldlt"
+    if failed.is_dir():
+        manifest["interrupted"] = dict(sequence="Dynamic03", arm="C",
+                                      code=(failed/"code.sha").read_text().strip(),
+                                      reason="首帧 LDLT 主元检查中止，不参与评分",
+                                      receipt=sha256_file(failed/"C/receipt.json"))
     for seq in SEQUENCES:
         scoring["evaluate"](args.data, dst, target, seq, render, rules, shared, ARMS)
         manifest["table"][seq] = audit(dst, seq, manifest)
