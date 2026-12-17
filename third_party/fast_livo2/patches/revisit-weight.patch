@@ -1,0 +1,84 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -69,4 +69,6 @@
+     bool is_valid_;
+     float dis_to_plane_;
++    int match_plane_ = -1;
++    int64_t match_root_[3] = {};
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -12,4 +12,5 @@
+
+ #include "voxel_map.h"
++#include "revisit_weight.hpp"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -523,4 +524,5 @@
+         // R_inv(i) = 1.0 / (sigma_l + ptpl_list_[i].normal_.transpose() * var * ptpl_list_[i].normal_);
+
++        R_inv(i) *= revisit::history().scale(ptpl);
+         /*** calculate the Measuremnt Jacobian matrix H ***/
+         V3D A(point_crossmat * state_.rot_end.transpose() * ptpl_list_[i].normal_);
+@@ -1036,4 +1038,5 @@
+             }
+             PointToPlane single_ptpl;
++            VOXEL_LOCATION matched_root = position;
+             bool is_sucess = false;
+             double prob = 0;
+@@ -1089,4 +1092,5 @@
+                 }
+                 if (iter_near != voxel_map_.end()) {
++                    matched_root = iter_near->first;
+                     build_single_residual(pv, iter_near->second, 0, is_sucess, prob, single_ptpl,
+                                           diag);
+@@ -1113,4 +1117,7 @@
+             if (is_sucess) {
+                 useful_ptpl[i] = true;
++                single_ptpl.match_root_[0] = matched_root.x;
++                single_ptpl.match_root_[1] = matched_root.y;
++                single_ptpl.match_root_[2] = matched_root.z;
+                 all_ptpl_list[i] = single_ptpl;
+             } else {
+@@ -1177,4 +1184,5 @@
+                     prob = this_prob;
+                     pv.normal = plane.normal_;
++                    single_ptpl.match_plane_ = plane.id_;
+                     single_ptpl.body_cov_ = pv.body_var;
+                     single_ptpl.point_b_ = pv.point_b;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -13,4 +13,5 @@
+
+ #include "LIVMapper.h"
++#include "revisit_weight.hpp"
+ #include "visual_snapshot.h"
+ #include "multicamera_native.h"
+@@ -805,4 +806,6 @@
+     double t1 = omp_get_wtime();
+
++    static const bool ready = (revisit::history().init(*node), true);
++    (void)ready;
+     voxelmap_manager->StateEstimation(state_propagat);
+     _state = voxelmap_manager->state_;
+@@ -872,4 +875,5 @@
+         fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
+     }
++    revisit::history().commit(*voxelmap_manager, LidarMeasures.last_lio_update_time);
+     voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
+     _pv_list = voxelmap_manager->pv_list_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_replay.cpp
+@@ -1,4 +1,5 @@
+ #include "LIVMapper.h"
+ #include "joint_replay.hpp"
++#include "revisit_weight.hpp"
+ #include <rclcpp/serialization.hpp>
+ #include <rosbag2_cpp/reader.hpp>
+@@ -158,4 +159,5 @@
+     }
+     mapper.stop_ingress(rclcpp::ok());
++    revisit::history().save();
+     std::ofstream receipt("input.csv");
+     receipt.exceptions(std::ios::badbit | std::ios::failbit);
