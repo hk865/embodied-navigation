@@ -194,4 +194,4 @@
 | exp/livo-plane-influence | Codex · 单面撤销位姿影响与连续轨迹 | merge-base main 20019d7 · 父提交 f3b1f48 | 已完成八次回放，精确解差验证通过，整组硬撤销未改善 ATE，建议归档 | experiments/livo-plane-influence/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
 | exp/livo-plane-correlation | Codex · 同面共享误差协方差 | merge-base main 20019d7 · 父提交 f3b1f48 | 同面低秩求解和等迹对照均已实测，定位与建图未同时改善，建议归档 | experiments/livo-plane-correlation/REPORT.md | FAST-LIVO2 联合验证，实验分支不进 main | 2026-12-20 |
 
-- 2026-12-17 · exp/livo-delayed-write · owner Codex/delay · 与 main 共同祖先 20019d7，直接父提交 6d511c2。跨帧延迟写入，交付 [报告](../../experiments/livo-delayed-write/REPORT.md)与数据卷收据。供历史地图维护总评，2026-12-20 复盘，独立实验不合入。
+- 2026-12-17 · exp/livo-delayed-write · owner Codex/delay · 与 main 共同祖先 20019d7，直接父提交 6d511c2。跨帧延迟写入的 12 次验证完成，两种等待均增加受控旧前景，建议归档。交付 [报告](../../experiments/livo-delayed-write/REPORT.md)与数据卷收据。供历史地图维护总评，2026-12-20 复盘，独立实验不合入。
