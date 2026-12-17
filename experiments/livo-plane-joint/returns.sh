@@ -5,11 +5,13 @@ u=$(realpath "$1")
 e=experiments/livo-value-evidence
 source "$e/env.sh"
 [[ "$u" == "$data"/runs/* ]] || exit 1
+kinds=(R S)
+if [[ "$2" == --approach ]]; then kinds=(N); fi
 for seq in Dynamic01 Dynamic03; do
     dir="$u/matrix/$seq"
-    for kind in R S; do
+    for kind in "${kinds[@]}"; do
         inject=false
-        if [[ "$kind" == S ]]; then inject=true; fi
+        if [[ "$kind" != R ]]; then inject=true; fi
         for action in 2 3 4 5 6 7; do
             arm="$kind$action"
             echo "$seq $arm"

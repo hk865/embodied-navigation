@@ -26,7 +26,7 @@ def people(x, lab, r, t, f, c):
     return selected, len(index), int((instance>0).sum())
 
 
-def panel(x, origins, rotations, times, i):
+def panel(x, origins, rotations, times, i, approach=False):
     elapsed = times[i]
     start = 2+6*np.floor((elapsed-2)/6)
     if not (2<=start<=20 and elapsed-start<5):
@@ -36,7 +36,8 @@ def panel(x, origins, rotations, times, i):
     forward[2]=0
     forward /= np.linalg.norm(forward)
     tangent = np.array([-forward[1],forward[0],0])
-    center = origins[k]+1.8*forward + (.6*(elapsed-start)-1.5)*tangent
+    distance = 2.55-.30*(elapsed-start) if approach else 1.8
+    center = origins[k]+distance*forward + (.6*(elapsed-start)-1.5)*tangent
     offset = center-origins[i]
     rays = x@rotations[i].T
     den = rays@forward
@@ -56,7 +57,8 @@ def write(stream, head, take, coords):
     rows.tofile(stream)
 
 
-def generate(root, seq):
+def generate(root, seq, approach=False):
+    suffix="-N" if approach else ""
     folder=root/'matrix'/seq/'capture'
     masks=root/'masks'
     def params(name):
@@ -75,8 +77,8 @@ def generate(root, seq):
     with np.load(masks/(seq+'.npz')) as fz:
         stamps=fz['time_ns']*1e-9
         labs=fz['labels']
-    with (folder/'xyz.bin').open('rb') as file, (masks/(seq+'-R.bin')).open('wb') as real, \
-         (masks/(seq+'-S.bin')).open('wb') as sim, (masks/(seq+'.csv')).open('w') as log:
+    with (folder/'xyz.bin').open('rb') as file, (masks/(seq+suffix+'-R.bin')).open('wb') as real, \
+         (masks/(seq+('-N.bin' if approach else '-S.bin'))).open('wb') as sim, (masks/(seq+suffix+'.csv')).open('w') as log:
         out=csv.writer(log)
         out.writerow(['frame','time','offset_ms','raw','in_fov','mask','people','panel'])
         for i,ts in enumerate(trace[:,0]):
@@ -88,7 +90,7 @@ def generate(root, seq):
             if abs(ts-stamp)>.00001 or diff>.002 or not np.isfinite(x).all():
                 raise ValueError((seq,i,stamp,ts,diff))
             active,count,marked=people(x,labs[k],r,t,f,c)
-            take,coords=panel(x,origins,rotations,times,i)
+            take,coords=panel(x,origins,rotations,times,i,approach)
             write(real,head,active,0.)
             write(sim,head,take,coords)
             out.writerow((i+1,times[i],diff*1e3,n,count,marked,active.sum(),take.sum()))
@@ -99,6 +101,11 @@ def generate(root, seq):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
+    parser.add_argument("--approach",action="store_true")
     args=parser.parse_args()
     for sequence in ('Dynamic01','Dynamic03'):
-        generate(args.root,sequence)
+        generate(args.root,sequence,args.approach)
+        if args.approach:
+            folder=args.root/"masks"
+            if (folder/(sequence+"-N-R.bin")).read_bytes() != (folder/(sequence+"-R.bin")).read_bytes():
+                raise ValueError("different reference")
