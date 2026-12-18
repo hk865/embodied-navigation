@@ -1,0 +1,93 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/bearing.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/bearing.hpp
+@@ -69,8 +69,12 @@
+ };
+
+-enum class Policy { observe, conflict, continuous };
++enum class Policy { observe, conflict, continuous, direct, opposed };
++
++struct RelativeStep {
++    double measured, lidar, anchor_variance;
++};
+
+ Update correct(Policy policy, const Vec& w, double speed, double sigma, double dt,
+-               Vec& position, Vec& velocity, Cov& covariance);
++               Vec& position, Vec& velocity, Cov& covariance, const RelativeStep& step);
+
+ } // 命名空间 livo_weak
+--- a/third_party/fast_livo2/fast_livo2_core/src/bearing.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/bearing.cpp
+@@ -136,9 +136,11 @@
+
+ Update correct(Policy policy, const Vec& w, double speed, double sigma, double dt,
+-               Vec& position, Vec& velocity, Cov& covariance) {
++               Vec& position, Vec& velocity, Cov& covariance, const RelativeStep& step) {
+     // 保留速度、位置以外的均值。观测只替换本帧光度滤波，不重复使用光度后验。
+     Update out;
+     out.residual = speed - w.dot(velocity);
+-    out.conflict = std::abs(out.residual) > std::max(.30, 2.5 * sigma);
++    const double limit = std::max(.30, 2.5 * sigma);
++    out.conflict = std::abs(out.residual) > limit;
++    const bool coupled = policy == Policy::direct || policy == Policy::opposed;
+     Eigen::Matrix<double, 19, 1> b = Eigen::Matrix<double, 19, 1>::Zero();
+     Eigen::Matrix<double, 1, 19> h = Eigen::Matrix<double, 1, 19>::Zero();
+@@ -147,5 +149,7 @@
+     h.segment<3>(7) = w.transpose();
+     out.prior = out.after = (h * covariance * h.transpose())(0);
+-    if (policy == Policy::observe || (policy == Policy::conflict && !out.conflict)) return out;
++    if (policy == Policy::observe || (policy != Policy::continuous && !out.conflict)) return out;
++    if (policy == Policy::opposed &&
++        (std::abs(step.measured) < limit * dt || step.measured * step.lidar >= 0.)) return out;
+     const double noise = out.conflict ? .35 : .04;
+     const Cov inflated = covariance + (noise * noise * b) * b.transpose();
+@@ -153,8 +157,19 @@
+     out.gain = pv / (pv + sigma * sigma);
+     const auto gain = (out.gain * b).eval();
+-    const Cov left = Cov::Identity() - gain * h;
++    Cov left = Cov::Identity() - gain * h;
++    if (coupled) {
++        // 位移只修正位置，末速度只修正速度。两者的观测噪声来自同一图像解。
++        left.block<3, 3>(3, 7).setZero();
++        left.block<3, 3>(3, 3) -= (out.gain * w) * w.transpose();
++        position += (out.gain * (step.measured - step.lidar)) * w;
++    } else {
++        position += gain.segment<3>(3) * out.residual;
++    }
+     Cov joseph = left * inflated * left.transpose() + (sigma * sigma * gain) * gain.transpose();
++    if (coupled) {
++        // 上一帧是相对观测的锚，边缘方差不应被当作零。未克隆的跨时相关性仍为近似。
++        joseph.block<3, 3>(3, 3) += (out.gain * out.gain * step.anchor_variance * w) * w.transpose();
++    }
+     covariance = .5 * (joseph + joseph.transpose());
+-    position += gain.segment<3>(3) * out.residual;
+     velocity += gain.segment<3>(7) * out.residual;
+     out.after = (h * covariance * h.transpose())(0);
+--- a/third_party/fast_livo2/fast_livo2_core/src/integration.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/integration.cpp
+@@ -9,4 +9,5 @@
+     Eigen::Vector3d previous = Eigen::Vector3d::Zero();
+     Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
++    Eigen::Matrix3d anchor_cov = Eigen::Matrix3d::Zero();
+     Eigen::Vector3d imu_shift = Eigen::Vector3d::Zero();
+     double time = 0;
+@@ -20,4 +21,6 @@
+     if (policy == "conflict") motion_->policy = livo_weak::Policy::conflict;
+     else if (policy == "continuous") motion_->policy = livo_weak::Policy::continuous;
++    else if (policy == "direct") motion_->policy = livo_weak::Policy::direct;
++    else if (policy == "opposed") motion_->policy = livo_weak::Policy::opposed;
+     else if (policy != "observe") throw std::invalid_argument("invalid adjacent_motion");
+     cv::setNumThreads(4);
+@@ -85,5 +88,6 @@
+         observation = w.dot(delta / dt + f.imu_shift);
+         update = livo_weak::correct(f.policy, w, observation, result.sigma, dt,
+-                                    state.pos_end, state.vel_end, state.cov);
++                                    state.pos_end, state.vel_end, state.cov,
++                                    {w.dot(delta), step, w.dot(f.anchor_cov * w)});
+         v.adjacent_updated = update.applied;
+     }
+@@ -106,4 +110,5 @@
+     motion_->time = stamp_;
+     motion_->rotation = m._state.rot_end;
++    motion_->anchor_cov = m._state.cov.block<3, 3>(3, 3);
+     motion_->previous = m._state.pos_end;
+ }

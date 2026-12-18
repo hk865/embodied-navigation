@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-16 独立工作树 `exp/livo-weak-motion` · [相邻位移与弱向补偿方案](docs/design/livo-weak-motion/弱方向相邻位移.md) · [实验报告](experiments/livo-weak-motion/REPORT.md) · [复现](experiments/livo-weak-motion/REPRODUCE.md)。双核 32 次前端重放中，走廊两类退化配置的逆向运动可修复，但 00G 留出激光覆盖损失超限，动态段未触发。保留为独立实验，主线保持原样。
+
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 
 Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat-Sim HM3D** cognitive/memory benchmarks): simulated sensors → FAST-LIVO2 frontend + V1–V4 Planar BA / dynamic SLAM backend + proprioceptive joint EKF → PCT global + native SCAN local planning → RouteTracker → RoboGauge MoE-CTS locomotion, topped by a unified Embodied Agent runtime (`agent/`), 3D/4D hierarchical hybrid memory (`semantic_mapping/`), offline 3D mesh reconstruction (`offline_recon_assets/`), and multi-camera visualization (`visualization/`).

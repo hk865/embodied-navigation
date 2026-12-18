@@ -1,0 +1,72 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -92,2 +92,5 @@
+   src/joint_frontend.cpp
++  src/bearing.cpp
++  src/tracking.cpp
++  src/integration.cpp
+   src/backend/snapshot_bridge.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -6,2 +6,3 @@
+ #include <fstream>
++#include <memory>
+
+@@ -13,2 +14,3 @@
+
++struct MotionFrame;
+ class Session {
+@@ -16,2 +18,3 @@
+     void setup(LIVMapper& mapper);
++    void estimate_motion(LIVMapper& mapper);
+     void estimate(LIVMapper& mapper);
+@@ -21,2 +24,6 @@
+     using Points = std::vector<Eigen::Vector3d>;
++    std::shared_ptr<MotionFrame> motion_;
++    void configure_motion(LIVMapper& mapper);
++    void save_motion_prior(const LIVMapper& mapper);
++    void remember_motion(const LIVMapper& mapper);
+     void query(VoxelMapManager& map);
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -147,2 +147,3 @@
+     std::function<bool(int)> hold_ghost;
++    bool adjacent_updated = false;
+     int held_old = 0, held_new = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -63,2 +63,3 @@
+ void Session::setup(LIVMapper& m) {
++    configure_motion(m);
+     auto& node = *m.node;
+@@ -214,2 +215,3 @@
+         project_mask(m);
++        save_motion_prior(m);
+     }
+@@ -273,2 +275,3 @@
+ void Session::observe_image(const LIVMapper& m) {
++    remember_motion(m);
+     if (!image_.is_open()) return;
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -710,3 +710,4 @@
+         // BOUNDARY_TIMING_END vio_process_open
+-        if (!fastlivo_multicamera::process_archive_frame(*this))
++        if (!fastlivo_multicamera::process_archive_frame(*this)) {
++            joint.estimate_motion(*this);
+             vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list,
+@@ -714,2 +715,3 @@
+                                       LidarMeasures.last_lio_update_time - _first_lidar_time);
++        }
+         // BOUNDARY_TIMING_BEGIN vio_process_close
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -2461,3 +2461,7 @@
+     // printf("[ VIO Debug ] 5: before computeJacobian\n"); fflush(stdout);
+-    computeJacobianAndUpdateEKF(img);
++    // 当前图块通过独立验证并已更新时，只维护视觉地图，不再重复累加这些像素。
++    if (adjacent_updated && !measurement_only)
++        last_frame_ekf_updated = true;
++    else
++        computeJacobianAndUpdateEKF(img);
+     if (measurement_only) return; // Finalize references only after the shared update.

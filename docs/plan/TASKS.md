@@ -1,5 +1,9 @@
 # 活体任务板（TASKS）
 
+## 2026-12-16 相邻图块和弱向补偿
+
+- [x] `exp/livo-weak-motion` · owner Codex 相邻位移组 · 父提交与 main 的 merge-base `20019d7` · 独立检验时序图块运动约束能否改善退化轨迹，功能依赖另见[预登记](../design/livo-weak-motion/弱方向相邻位移.md)，验收[报告](../../experiments/livo-weak-motion/REPORT.md)供定位前端。32 次真实顺序回放已完成，两类走廊失败臂的反向可消除，00G 两核激光覆盖均未过线，Dynamic01 无触发。建议用户审阅后打附注 tag 归档，2026-12-23 复盘。
+
 > 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
 ## 使用说明
