@@ -47,6 +47,8 @@ class RetractableLag {
     std::vector<LagVector> solve();
     [[nodiscard]] size_t size() const { return nodes_.size(); }
     [[nodiscard]] size_t last_eliminations() const { return last_eliminations_; }
+    // 只读快照，供同窗重建对照。首节点自身观测尚未计入该先验。
+    [[nodiscard]] LagPrior boundary_prior() const { return nodes_.front().incoming; }
   private:
     struct Node {
         PoseGram observations = PoseGram::Zero();

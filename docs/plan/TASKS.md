@@ -1,5 +1,9 @@
 # 活体任务板（TASKS）
 
+## 2026-12-16 本地 SLAM 实验
+
+- [~] `exp/instance-factor-retraction` · owner Codex · 与 main 的 merge-base `20019d7` · 固定父提交 `7e4bc58` · 测试延迟发现坏观测时窗内撤销与重建的等价性、边界和代价。交付 [experiments/instance-factor-retraction/REPORT.md](../../experiments/instance-factor-retraction/REPORT.md)，供统一地图实时前端审阅，验证通过再提取至功能分支，最终由用户审阅合入 main。复盘日 2026-12-20。
+
 > 2026-12-14。固定集成基线为 `main @ 20019d7`（已快进合并原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）。当前在 `main @ 20019d7` 之上并行推进 VerifiedMapCore 四分支联合底座施工（`feat/verified-map-core @ 2893b73`、`feat/degeneracy-adaptive-slam @ 9a4b8e3`、`feat/map-derived-planning @ 1624f95`、`feat/layout-topology-agent-tools @ 2a54997`），共同祖先 `20019d7`，跨分支文件重叠为 `0`（总计 172 文件，`+21,101 / -1,006`）。统一表面观测 Stage 0 已提交于 `refactor/slam-frontend-and-surface-core @ 3f4555a`（父提交 `5e841c5`，`main` merge-base `20019d7`，`gpt-6.3-astra` 签认 `APPROVE`）；Stage 1（复盘日 `2026-12-14`）已在 `exp/unified-surface-observation` 工作树基于 `3f4555a` 完成 Wave 3 代码整改与 `M3DGR_Dynamic01` 复跑。第 4 轮工作树签认 `APPROVE`（P0、P1 均为 0），详见[报告](../../experiments/unified-surface-observation/REPORT.md)。`deepseek-flash` 中文注释与架构防臃肿巡检已通过（`PATROL_VERDICT: PASS`，`VIOLATIONS: 0`），已在本分支基于 `3f4555a` 干净提交（可直接从本分支 `HEAD` 分叉第二阶段 4 条并行实验分支）。
 
 ## 使用说明

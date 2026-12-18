@@ -55,4 +55,11 @@ if(BUILD_TESTING)
     )
     target_link_libraries(test_unified_surface_observation PRIVATE unified_map_core)
     add_test(NAME unified_surface_observation COMMAND test_unified_surface_observation)
+
+    # 仅离线实验使用，无需 ROS。
+    add_executable(audit_retirement_delays tools/audit_retirement_delays.cpp)
+    target_link_libraries(audit_retirement_delays PRIVATE unified_map_core)
+    add_executable(test_delayed_retraction tests/test_delayed_retraction.cpp)
+    target_link_libraries(test_delayed_retraction PRIVATE unified_map_core)
+    add_test(NAME delayed_retraction COMMAND test_delayed_retraction 1)
 endif()
