@@ -83,13 +83,13 @@ class ActorBox:
     seed: int = 7
 
 
-def _ray_aabb_intersect(
+def ray_aabb_intersect(
     origins: np.ndarray,
     dirs: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
 ) -> np.ndarray:
-    """Vectorized slab ray-AABB intersection distance (inf if miss)."""
+    """用平板法计算射线至轴对齐包围盒的交距，未命中返回无穷。"""
     inv_d = np.where(np.abs(dirs) > 1e-9, 1.0 / np.where(np.abs(dirs) > 1e-9, dirs, 1e-9), 1e12)
     t0 = (bmin[None, :] - origins) * inv_d
     t1 = (bmax[None, :] - origins) * inv_d
@@ -126,8 +126,8 @@ def _ray_cylinder_intersect(
     return np.where(valid_t & (zhit >= z_min) & (zhit <= z_max), t, np.inf)
 
 
-def _ray_static_scene_dist(origins: np.ndarray, dirs: np.ndarray) -> np.ndarray:
-    """Distance along rays to static corridor walls, floor/ramp, back wall, and thin pillar."""
+def ray_static_scene_dist(origins: np.ndarray, dirs: np.ndarray) -> np.ndarray:
+    """射线到固定走廊、地面、斜坡、后墙和细柱的首个交点距离。"""
     dists = np.full(len(origins), np.inf, dtype=np.float64)
 
     # Left/right corridor walls at y = +/- 2.8 m
@@ -225,7 +225,7 @@ def render_camera_frame(
     dirs_w = dirs_cam @ R_wc.T
     origins_w = np.repeat(t_wc[None, :], len(dirs_w), axis=0)
 
-    d_static = _ray_static_scene_dist(origins_w, dirs_w)
+    d_static = ray_static_scene_dist(origins_w, dirs_w)
     pts_s = origins_w + np.minimum(d_static, 30.0)[:, None] * dirs_w
     gray_flat = np.clip(
         110.0 + 24.0 * np.sin(2.5 * pts_s[:, 0] + 1.7 * pts_s[:, 1]) * np.cos(3.0 * pts_s[:, 2]),
@@ -237,7 +237,7 @@ def render_camera_frame(
     for center, half_ext, textured in actors:
         bmin = center - np.asarray(half_ext, dtype=np.float64)
         bmax = center + np.asarray(half_ext, dtype=np.float64)
-        d_act = _ray_aabb_intersect(origins_w, dirs_w, bmin, bmax)
+        d_act = ray_aabb_intersect(origins_w, dirs_w, bmin, bmax)
         vis = d_act < best_d
         if np.any(vis):
             best_d = np.where(vis, d_act, best_d)
@@ -281,13 +281,13 @@ def simulate_32beam_scan(
         dirs_w = dirs_l @ R_wl.T
         origins_w = np.repeat(t_wl[None, :], 32, axis=0)
 
-        d_static = _ray_static_scene_dist(origins_w, dirs_w)
+        d_static = ray_static_scene_dist(origins_w, dirs_w)
         best_d = d_static.copy()
         is_dyn = np.zeros(32, dtype=bool)
         for center, half_ext, _ in actors_fn(t_pt):
             bmin = center - np.asarray(half_ext, dtype=np.float64)
             bmax = center + np.asarray(half_ext, dtype=np.float64)
-            d_act = _ray_aabb_intersect(origins_w, dirs_w, bmin, bmax)
+            d_act = ray_aabb_intersect(origins_w, dirs_w, bmin, bmax)
             hit_act = d_act < best_d
             best_d = np.where(hit_act, d_act, best_d)
             is_dyn |= hit_act
