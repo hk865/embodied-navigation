@@ -1,5 +1,9 @@
 # 活体任务板（TASKS）
 
+## 2026-12-16 传感器增量 SLAM
+
+- [~] `fix/livo-baseline-fidelity` · owner Codex 主控 · 与 main 的 merge-base 及固定父提交 `20019d7` · 参考块重选能否改善后续匹配，首扫输入能否重现。见[预登记](../design/livo-baseline-fidelity/PLAN.md)、[交付报告](../../experiments/livo-baseline-fidelity/REPORT.md)。供FAST-LIVO2 里程计与其余五组审阅，验证后由用户决定是否提取至 main，复盘日 2026-12-20。
+
 > 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
 ## 使用说明

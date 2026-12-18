@@ -1,0 +1,121 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1184,6 +1184,9 @@
+     if (total_points == 0)
+         return;
+
++    constexpr bool refresh_normals = true;
++    constexpr bool refresh_views = true;
++    int eligible = 0, normals = 0, switches = 0, restored = 0;
+     for (int i = 0; i < visual_submap->voxel_points.size(); i++) {
+         VisualPoint *pt = visual_submap->voxel_points[i];
+
+@@ -1196,6 +1199,7 @@
+         if (update_flag[i] == 0)
+             continue;
+
++        ++eligible;
+         const V3D &p_w = pt->pos_;
+     float loc_xyz[3];
+     for (int j = 0; j < 3; j++)
+@@ -1204,7 +1208,7 @@
+       // floor() already handles negative coordinates; shared insertion/retrieval key.
+     }
+     VOXEL_LOCATION position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1], (int64_t)loc_xyz[2]);
+-    auto iter = plane_map.find(position);
++    auto iter = refresh_normals ? plane_map.find(position) : plane_map.end();
+         if (iter != plane_map.end()) {
+             VoxelOctoTree *current_octo;
+             current_octo = iter->second->find_correspond(p_w);
+@@ -1239,6 +1243,7 @@
+
+                         double normal_update = (pt->normal_ - pt->previous_normal_).norm();
+
++                        normals += normal_update > 0.0;
+                         pt->previous_normal_ = pt->normal_;
+
+                         if (normal_update < 0.0001 && pt->obs_.size() > 10) {
+@@ -1250,13 +1255,14 @@
+             }
+         }
+
++        if (!refresh_views)
++            continue;
++        const bool had_ref = pt->has_ref_patch_;
++        const Feature *before = had_ref ? pt->ref_patch : nullptr;
+         float score_max = -1000.;
+         for (auto it = pt->obs_.begin(), ite = pt->obs_.end(); it != ite; ++it) {
+             Feature *ref_patch_temp = *it;
+             float *patch_temp = ref_patch_temp->patch_;
+-            float NCC_up = 0.0;
+-            float NCC_down1 = 0.0;
+-            float NCC_down2 = 0.0;
+             float NCC = 0.0;
+             float score = 0.0;
+             int count = 0;
+@@ -1267,35 +1273,15 @@
+             double cos_angle = pf.dot(norm_vec);
+             // if(fabs(cos_angle) < 0.86) continue; // 20 degree
+
+-            float ref_mean;
+-            if (abs(ref_patch_temp->mean_) < 1e-6) {
+-                float ref_sum = std::accumulate(patch_temp, patch_temp + patch_size_total, 0.0);
+-                ref_mean = ref_sum / patch_size_total;
+-                ref_patch_temp->mean_ = ref_mean;
+-            }
+-
+-            for (auto itm = pt->obs_.begin(), itme = pt->obs_.end(); itm != itme; ++itm) {
+-                if ((*itm)->id_ == ref_patch_temp->id_)
++            // 每对观测独立去均值，复用已有零方差保护，保留原设计的绝对值评分。
++            for (const Feature *other : pt->obs_) {
++                if (other->id_ == ref_patch_temp->id_)
+                     continue;
+-                float *patch_cache = (*itm)->patch_;
+-
+-                float other_mean;
+-                if (abs((*itm)->mean_) < 1e-6) {
+-                    float other_sum =
+-                        std::accumulate(patch_cache, patch_cache + patch_size_total, 0.0);
+-                    other_mean = other_sum / patch_size_total;
+-                    (*itm)->mean_ = other_mean;
+-                }
+-
+-                for (int ind = 0; ind < patch_size_total; ind++) {
+-                    NCC_up += (patch_temp[ind] - ref_mean) * (patch_cache[ind] - other_mean);
+-                    NCC_down1 += (patch_temp[ind] - ref_mean) * (patch_temp[ind] - ref_mean);
+-                    NCC_down2 += (patch_cache[ind] - other_mean) * (patch_cache[ind] - other_mean);
+-                }
+-                NCC += fabs(NCC_up / sqrt(NCC_down1 * NCC_down2));
+-                count++;
+-            }
+-
++                NCC += std::abs(calculateNCC(patch_temp, other->patch_, patch_size_total));
++                ++count;
++            }
++            if (count == 0)
++                continue;
+             NCC = NCC / count;
+
+             score = NCC + cos_angle;
+@@ -1308,7 +1294,11 @@
+                 pt->has_ref_patch_ = true;
+             }
+         }
+-    }
++        switches += had_ref && pt->ref_patch != before;
++        restored += !had_ref && pt->has_ref_patch_;
++    }
++    std::fprintf(stderr, "REFSTAT %d %d %d %d %d\n",
++                 total_points, eligible, normals, switches, restored);
+ }
+
+ void VIOManager::projectPatchFromRefToCur(
+@@ -2262,6 +2252,8 @@
+     generateVisualMapPoints(img, pg);
+     // printf("[ VIO Debug ] 7: before updateVisualMapPoints\n"); fflush(stdout);
+     updateVisualMapPoints(img);
++    if (normal_en)
++        updateReferencePatch(feat_map);
+     // printf("[ VIO Debug ] 8: done\n"); fflush(stdout);
+
+     if (colmap_output_en)

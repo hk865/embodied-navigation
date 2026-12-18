@@ -1,0 +1,30 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -1047,21 +1047,21 @@
+                 VOXEL_LOCATION near_position = position;
+                 if (diag)
+                     diag[4] = 1;
+-                if (loc_xyz[0] > (current_octo->voxel_center_[0] + current_octo->quater_length_)) {
++                if (pv.point_w[0] > (current_octo->voxel_center_[0] + current_octo->quater_length_)) {
+                     near_position.x = near_position.x + 1;
+-                } else if (loc_xyz[0] <
++                } else if (pv.point_w[0] <
+                            (current_octo->voxel_center_[0] - current_octo->quater_length_)) {
+                     near_position.x = near_position.x - 1;
+                 }
+-                if (loc_xyz[1] > (current_octo->voxel_center_[1] + current_octo->quater_length_)) {
++                if (pv.point_w[1] > (current_octo->voxel_center_[1] + current_octo->quater_length_)) {
+                     near_position.y = near_position.y + 1;
+-                } else if (loc_xyz[1] <
++                } else if (pv.point_w[1] <
+                            (current_octo->voxel_center_[1] - current_octo->quater_length_)) {
+                     near_position.y = near_position.y - 1;
+                 }
+-                if (loc_xyz[2] > (current_octo->voxel_center_[2] + current_octo->quater_length_)) {
++                if (pv.point_w[2] > (current_octo->voxel_center_[2] + current_octo->quater_length_)) {
+                     near_position.z = near_position.z + 1;
+-                } else if (loc_xyz[2] <
++                } else if (pv.point_w[2] <
+                            (current_octo->voxel_center_[2] - current_octo->quater_length_)) {
+                     near_position.z = near_position.z - 1;
+                 }

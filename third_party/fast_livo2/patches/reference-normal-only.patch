@@ -1,0 +1,11 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1185,7 +1185,7 @@
+         return;
+
+     constexpr bool refresh_normals = true;
+-    constexpr bool refresh_views = true;
++    constexpr bool refresh_views = false;
+     int eligible = 0, normals = 0, switches = 0, restored = 0;
+     for (int i = 0; i < visual_submap->voxel_points.size(); i++) {
+         VisualPoint *pt = visual_submap->voxel_points[i];
