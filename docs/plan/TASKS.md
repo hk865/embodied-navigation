@@ -32,6 +32,54 @@
 | **Wave 0–3 正交重构 + Py3.9/TLS 兼容修复 + 彻底退役停前门禁** | 主控 | `agent/contracts/`、`memory_ir/`、`backend/`、`common/geometry/`、`agent/adapters/scene_vision_cache.py`、`advisories.py`、`verifiers.py` | `refactor/orthogonal-core-and-perf @ 2e44f0b`（领先 `main` 22 次提交：相对 `main @ 03189e4` 累计 256 文件 `+38,985 / -24,009`、净增 **14,976** 行，其中末次提交 `2e44f0b` 单独净减 **13,489** 行）：消除 `HybridSceneStore` $O(N^2)$ 重建，建立 `SpatioTemporalMemoryLog` + 6 视图，将 `backend.py`（2,560L）拆薄为 301L 门面并拆出 `factor_graph.py` 等 6 个核心运行模块及 2 个辅助模块（同包共新增 8 个 `.py`），导入环 `6 → 0`，实测最长 Python CLI `289` 行（守护上限 `290` 行）；删 `runner_credentials.py`/`soft_confirmation.py`/`verifier_surface_checks.py`/`stop_pipeline/` 及 8 个门禁测试，改用纯提醒 `advisories.py` + Habitat 恒放行 `AdvisoryFinishHook`（保留 `ReportFinishVerifier` 与 4D `loop_clearance_gate.py`）；三环境已核验：Py3.9 `540/540`、Py3.12 单元 `1,437/1,447`（7 skip + 3 缺 `torch` 错误，0 断言失败）/ 回归 `57/60`（3 USD skip）/ 守护 `5/5`、PyTorch 2.7 `28/29`（1 skip） |
 | **2026-12-11 两轮真实 Habitat EGL 对照实测** | 主控 | `agent/`、`runs/20261211-post-4wave-soft32/`、`runs/20261211-advisory-no-gate-4arm/` | 两轮均配置 `workers=32, scenes=4, --max-llm-concurrency 24`（`surround4` + 特权 NavMesh，`comparable_to_unprivileged_leaderboard=false`）。Round 1 `536b12d`（6 臂，18,966s，`rc=0, CRASH=0`）各对应臂相对 12-10（`24 workers / 3 scenes`）观测到 GOAT 每轮工具耗时 `tool_s/t` 降 **44.4%–70.0%**（重构独立净贡献待同配置对照），并暴露 >6000 字符截断丢失 token 23 次、硬拒过杀及 210 个超时空轮；Round 2 `2e44f0b`（4 臂，16,506s，`rc=0, CRASH=0, TE=0, pre_stop_gate_rejects=0`）`129/129` 放行，**486 份工具回执共送达 559 条提醒**，观测 18 个空轮；GOAT `r09` `60.00%/82.22%`（`0.2879/0.3517`）、`r18` `46.67%/77.78%`（`0.2241/0.4012`），OVON 树图 `@0.25m SPL 0.2685`（`-48.0%` token） |
 
+**2026-12-11 规划条目**：见上文 `refactor/orthogonal-core-and-perf @ 2e44f0b` 实测。
+
+## 三端 SLAM 蓝图文档与 2026-12-19 分支整理台账
+
+> **三端核心定义**：**前端 = 高频实时里程计**（`FAST-LIVO2` 19D ESIKF，连续 $O$ 系）· **中端 = 局部时空地图**（局部空间滑窗 `0.5–10 s`，动静清洗、视觉-面元融合、自适应局部 BA 与双缓冲反哺）· **后端 = 完整全局地图**（$W$ 系回环、子图拼图、精细重建与 4D 长期资产）。详情见[《三端动态 SLAM 总蓝图》](slam-three-tier-blueprint.md)与[《架构设计对话纪要》](../design/slam-three-tier-dialogue.md)。
+
+### 本分支登记与 Wave 1–3 规划路线
+
+| 状态 | 波次 / 分支名 | owner | 基线 / 目标位置 | 核心职责与准出门槛 |
+| --- | --- | --- | --- | --- |
+| `[x]` | `docs/slam-three-tier-blueprint` | 主控 | `main @ 20019d7` | 落盘三端总蓝图、对话纪要、`README.md` 与 `2026-12-19` 分支整理精确台账 |
+| `[ ]` | Wave 1: `feat/slam-midterm-map-bridge` | 待定 | 基于 `main @ 20019d7`（**规划待建**） | 前端原始帧导出 + 双缓冲换图/视觉同步 + `reanchor` 预留；中端局部坐标热温冷滑窗 + `pose_seq` + 3 种查法（跨叶消除单叶盒空洞、与原版等价、`<1 ms` 换图） |
+| `[ ]` | Wave 2A: `exp/slam-midterm-dynamic-occupancy` | 待定 | 基于冻结的 Wave 1（**规划待建**） | 自由空间（空→实抓锐利车辆）+ 冻结后持续穿空与矛盾区局部细分（实→空清慢移白板）+ 静态边界截断防粘地短时 Track |
+| `[ ]` | Wave 2B: `exp/slam-multiview-visual-surfaces` | 待定 | 基于冻结的 Wave 1（**规划待建**） | `feat_map ↔ Surface` 外键绑定、多视角 L+V+IMU 精化共享几何、视觉切向慢移抓拍、轻量 Surfel/2DGS |
+| `[ ]` | Wave 2C: `exp/slam-degeneracy-guard-and-selection` | 待定 | 基于冻结的 Wave 1（**规划待建**） | `DALIO` 良态早停/退化全量吃满 + ESKF 子空间投影止损 + 定向高质量视觉 Patch + 本体兜底 + 中端 `MultiMap` 细结构保护 |
+| `[ ]` | Wave 2D: `exp/slam-midterm-ba-frontend-feedback` | 待定 | 基于冻结的 Wave 1（**规划待建**） | 算力有界空间/视差自适应局部 BA + 基准 / 纯 Map 反哺 / `Re-Anchor` 三臂在线对照 |
+| `[ ]` | Wave 3A: `feat/slam-backend-submap-closure` | 待定 | 基于 Wave 2 优胜合入后（**规划待建**） | 全局静态子图拼图、饱和式 X-ICP 防伪回环、重访空间重激活、4D 物体资产与低频精细重建 |
+| `[ ]` | Wave 3B: `feat/slam-embodied-views-and-active` | 待定 | 基于 Wave 3A（**规划待建**） | 导航规划与 `memory_ir` 统一订阅同一子图位姿表，接通退化主动干预 Active SLAM 与 Isaac 物理闭环 |
+
+### 当前保留的 12 条常驻本地分支（已拆除冗余 worktree）
+
+| 类别 | 分支名 | SHA | 用途 |
+| --- | --- | --- | --- |
+| 基线 | `main` | `20019d7` | 唯一固定集成/发布基线（仅保留主工作树） |
+| 历史备份 | `backup/b1-b3-b4-overaudited-20261205` | `36b83ef` | 既有未决 WIP 备份（依规则保留待用户处置） |
+| SLAM 资产参考（6） | `exp/livo-backend-map-feedback` | `53a71e7` | C++ `<0.6 ms` 局部换图 + 视觉引用同步 |
+| SLAM 资产参考（6） | `exp/livo-keyframe-window` | `370a8e0` | 空间滑窗 + 关键帧共视检索 + 热温冷缓存 |
+| SLAM 资产参考（6） | `exp/livo-motion-segmentation` | `08b4814` | 自由空间种子动态分割（`95.81%` F1）与近地扩散教训 |
+| SLAM 资产参考（6） | `exp/livo-isaac-walk` | `6f01543` | Isaac Sim 四区固定与移动行人评测输入 |
+| SLAM 资产参考（6） | `exp/multiview-surface-refinement` | `9b0e30a` | `Cluster10d` + 多视角 L+V+IMU 表面精化 |
+| SLAM 资产参考（6） | `exp/gaussian-surface-reconstruction` | `f9703e7` | 少迭代 2DGS 增量表面重建算子 |
+| 12-13 上层特性（4） | `feat/verified-map-core` | `2893b73` | 多锚可追溯地图核心（待评估合入） |
+| 12-13 上层特性（4） | `feat/map-derived-planning` | `1624f95` | 地图派生规划视图 `PlanningMapView`（待评估合入） |
+| 12-13 上层特性（4） | `feat/degeneracy-adaptive-slam` | `9a4b8e3` | 房间星座与退化自适应接口（待评估合入） |
+| 12-13 上层特性（4） | `feat/layout-topology-agent-tools` | `2a54997` | 因果房门拓扑与双世界导航工具（待评估合入） |
+
+<a id="2026-12-19-分支整理精确清单"></a>
+
+### 2026-12-19 分支整理精确清单（104 → 12 常驻分支，82 → 1+1 工作树，0 丢失）
+
+1. **整理前 20 个脏工作树本地保全提交（共 `183` 个文件，`0` 超限大文件）**：
+   - 15 条原指向 `20019d7`：`exp/livo-backend-correction`（→`069e0b8`, 7 项）、`exp/livo-ghost-evidence`（→`75ec577`, 11 项）、`exp/livo-ghost-frontend`（→`d487284`, 14 项）、`exp/livo-ghost-texture`（→`38973d9`, 7 项）、`exp/livo-joint-frontend`（→`b58f498`, 26 项）、`exp/livo-keyframe-memory`（→`8d46f56`, 8 项）、`exp/livo-replay-evidence`（→`926cb2e`, 19 项）、`exp/livo-revisit-gate`（→`8319e08`, 6 项）、`exp/livo-static-consensus`（→`6fbf680`, 10 项）、`exp/livo-temporal-ghost-geometry`（→`52e5a5a`, 10 项）、`exp/livo-visual-observability`（→`b0aacd3`, 6 项）、`exp/livo-weak-motion`（→`9954ff5`, 9 项）、`exp/livo-weak-patch`（→`3b41820`, 9 项）、`fix/livo-baseline-fidelity`（→`8a76dc2`, 8 项）、`perf/livo-voxel-incremental`（→`d260b99`, 6 项）。
+   - 5 条未合入脏支：`docs/unified-surface-design`（`0a5ddbd`→`749fef0`, 2 项）、`exp/instance-factor-retraction`（`7e4bc58`→`3b0bf42`, 8 项）、`exp/pose-information-budget`（`66c3291`→`4df2f9e`, 7 项）、`exp/surface-scale-occupancy`（`66c3291`→`43d7acb`, 3 项）、`exp/surface-time-baselines`（`7e4bc58`→`27b6371`, 9 项）。
+2. **62 个历史未合入分支已打 `archive/20261219-<叶名>` 附注 tag 封存后清理分支指针**：
+   `adaptive-voxel-surfaces` (`02c0bed`)、`agent-streaming-monitor` (`815c81d`)、`filtered-livo-replay` (`388e88e`)、`instance-factor-retraction` (`3b0bf42`)、`joint-surface-estimation` (`c46450f`)、`live-map-astra-cpp-fusion` (`e0129ab`)、`live-map-astra-hardening` (`d7be433`)、`livo-backend-correction` (`069e0b8`)、`livo-background-recovery` (`75d3d41`)、`livo-baseline-fidelity` (`8a76dc2`)、`livo-delayed-write` (`4848e70`)、`livo-ghost-evidence` (`75ec577`)、`livo-ghost-frontend` (`d487284`)、`livo-ghost-texture` (`38973d9`)、`livo-joint-frontend` (`b58f498`)、`livo-keyframe-memory` (`8d46f56`)、`livo-local-surface-retirement` (`8332939`)、`livo-map-belief` (`65c6b57`)、`livo-map-commit-order` (`a2ebbf8`)、`livo-map-transaction` (`2dad256`)、`livo-multi-surface` (`b9c708f`)、`livo-plane-correlation` (`19f73f2`)、`livo-plane-influence` (`f5eeee5`)、`livo-replay-evidence` (`926cb2e`)、`livo-revisit-gate` (`8319e08`)、`livo-revisit-weight` (`043d6ef`)、`livo-static-consensus` (`6fbf680`)、`livo-surface-association` (`027d8cb`)、`livo-surface-history-plan` (`77730e8`)、`livo-surface-retirement` (`0f2e7e7`)、`livo-surface-support` (`db08b99`)、`livo-temporal-ghost-geometry` (`52e5a5a`)、`livo-value-evidence` (`044b61a`)、`livo-value-match-lidar` (`03748d1`)、`livo-value-match-visual` (`b5e1ec9`)、`livo-value-observe` (`c92508f`)、`livo-value-retain` (`fe3a432`)、`livo-value-revise` (`24ec066`)、`livo-value-split` (`6ce0b1b`)、`livo-visual-observability` (`b0aacd3`)、`livo-voxel-incremental` (`d260b99`)、`livo-weak-motion` (`9954ff5`)、`livo-weak-patch` (`3b41820`)、`multimodal-surface-motion` (`ce0dd99`)、`multisensor-reprojection` (`029c2cd`)、`pose-information-budget` (`4df2f9e`)、`range-adaptive-surfaces` (`25563ac`)、`retractable-lag-smoothing` (`abb3d13`)、`slam-frontend-and-surface-core` (`3f4555a`)、`slam-unified-reversible-map` (`5e841c5`)、`static-map-feedback` (`28f11fd`)、`static-memory-streaming` (`e46b718`)、`surface-scale-occupancy` (`43d7acb`)、`surface-time-baselines` (`27b6371`)、`temporal-visibility` (`c527e65`)、`unified-live-map-v2` (`d316587`)、`unified-map-live-frontend` (`66c3291`)、`unified-surface-design` (`749fef0`)、`unified-surface-observation` (`7e4bc58`)、`verified-map-architecture` (`0fb6ba0`)、`verified-map-integration` (`f136d54`)、`voxel-visibility` (`9294dfb`)（完整 tag 前缀均为 `archive/20261219-`）。
+3. **30 条已完全合入 `main @ 20019d7` 的历史指针已清理**：
+   `docs/sync-20261207-status-and-baselines` (`d9e1e64`)、`exp/live-v4-ba-sliding-window` (`aada1f1`)、`exp/proprio-joint-ekf-tight-coupling` (`b494469`)、`exp/proprio-motion-observer-train` (`6501fe9`)、`exp/recon-3d-mesh-assets` (`4febc3d`)、`exp/slam-backend-stabilization` (`6e1a489`)、`exp/slam-baselines-benchmark` (`2b3718f`)、`exp/slam-dynamic-and-generalize` (`5555d55`)、`exp/slam-v3-combined` (`31214e8`)、`exp/slam-v4-gravity-calibration` (`e459e67`)、`exp/startup-walk-imu-bias` (`76138ba`)、`exp/step5-habitat-nav` (`ed5196c`)、`exp/validate-tool-contracts-32way` (`dcbb2c6`)、`feat/4d-memory-and-embodied-loop` (`d334324`)、`feat/4d-object-seg-tracking` (`01e45f5`)、`feat/agent-habitat-benchmarks` (`e081696`)、`feat/agent-preemptable-active-slam` (`8aebc95`)、`feat/agent-tool-contracts-and-stop-gate` (`8d76fab`)、`feat/b1-b3-b4-memory-integration` (`a1f888e`)、`feat/memory-hybrid-store-build` (`4a0ca70`)、`feat/memory-tree-graph-retrieval` (`3c19618`)、`feat/semantic-keyframe-graph` (`46e0b48`)、`feat/shared-scene-high-concurrency` (`43c5b01`)、`feat/soft-confirmation-stop-gate` (`774eb76`)、`feat/stage1-exploration-and-backend-wiring` (`ce523f9`)、`feat/unified-main-base` (`03189e4`)、`feat/v4-planar-ba-launcher-wiring` (`46b52a9`)、`fix/memory-retrieval-and-stop-gate` (`3a14185`)、`perf/slam-backend-cpp-icp` (`ffd7882`)、`refactor/orthogonal-core-and-perf` (`20019d7`)。
+
 ## 分支与合龙状态登记表（2026-12-11）
 
 口径：本地 `main @ 03189e4` 已快进合入原 `feat/unified-main-base`（本地远端跟踪引用 `origin/main` 仍为 `16864a6`）；以下区分**当前固定基线、当前待审快进候选与 4 条历史演进祖先链**、**3 条历史未合入旧分支**、`git branch --merged main`（排除 `main`）现场 **25** 条已并入本地 `main` 指针，以及**外部 Arena 候选队列**。
