@@ -1,0 +1,11 @@
+--- a/revisit_gate.cpp
++++ b/revisit_gate.cpp
+@@ -15,7 +15,7 @@
+ constexpr float near_chord = 0.026f;
+ constexpr float far_chord = 0.045f;
+ constexpr float footprint_m = 0.16f;
+-constexpr double time_offsets[] = {0., 0.2, 0.5, 1.1};
++constexpr double time_offsets[] = {0., 0.2, 1.1, 2.9};
+ constexpr double tolerance_s = 0.055;
+
+ float azimuth(float x, float y) {

@@ -1,0 +1,29 @@
+--- a/revisit_gate.cpp
++++ b/revisit_gate.cpp
+@@ -115,8 +115,25 @@
+     if (std::abs(nearest[0]->range - d) <= margin) {
+         ++result.support;
+     } else if (nearest[2] && best[2] < spread * spread) {
++        // 三束更深仍可能来自掠射表面的同一侧。要求近轴束或两侧方向共同支撑。
++        auto spans = [&]() {
++            if (best[0] <= 0.004f * 0.004f)
++                return true;
++            Eigen::Vector3f tangent[3];
++            const Eigen::Vector3f axis(u.x, u.y, u.z);
++            for (int k = 0; k < 3; ++k) {
++                const Eigen::Vector3f delta(nearest[k]->x, nearest[k]->y, nearest[k]->z);
++                tangent[k] = delta - axis.dot(delta) * axis;
++                for (int j = 0; j < k; ++j) {
++                    const float dot = tangent[k].dot(tangent[j]);
++                    if (dot < 0 && 4 * dot * dot >= tangent[k].squaredNorm() * tangent[j].squaredNorm())
++                        return true;
++                }
++            }
++            return false;
++        };
+         if (nearest[0]->range > d + margin && nearest[1]->range > d + margin &&
+-            nearest[2]->range > d + margin)
++            nearest[2]->range > d + margin && spans())
+             ++result.free;
+         if (nearest[0]->range < d - margin && nearest[1]->range < d - margin &&
+             nearest[2]->range < d - margin)

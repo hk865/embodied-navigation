@@ -1,0 +1,17 @@
+--- replay.cpp
++++ replay.cpp
+@@ -1,4 +1,5 @@
+ // 读取冻结的世界系回波。这个程序只认识采样时刻、激光原点和激光回波，不读标签。
+ #include "revisit_gate.hpp"
++#include "foreground_expansion.hpp"
+
+ #include <algorithm>
+@@ -67,6 +68,8 @@
+             const auto t = Clock::now();
+             auto before = gate.classify(s.origin, s.candidates);
++            livo_revisit::expand_foreground(s.origin, s.candidates, before);
+             const auto u = Clock::now();
+             auto after = gate.classify(s.origin, s.candidates);
++            livo_revisit::expand_foreground(s.origin, s.candidates, after);
+             const auto v = Clock::now();
+             gate.commit(s.stamp, s.origin, s.points);

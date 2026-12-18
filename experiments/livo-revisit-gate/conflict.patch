@@ -1,0 +1,10 @@
+--- foreground_expansion.cpp
++++ foreground_expansion.cpp
+@@ -69,6 +69,5 @@
+     for (std::size_t i = 0; i < points.size(); ++i) {
+         auto &e = evidence[i];
+-        if (e.stable || e.dynamic || e.support >= 2 || e.occluded >= 2 ||
+-            (e.support == 1 && e.free == 0))
++        if (e.stable || e.dynamic || (!e.free && (e.support || e.occluded >= 2)))
+             continue;
+         const double d = nodes[i].range;
