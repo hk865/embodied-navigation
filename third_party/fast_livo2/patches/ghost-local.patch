@@ -1,0 +1,108 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -88,4 +88,5 @@
+   src/retirement.cpp
+   src/ghost_memory.cpp
++  src/local_window.cpp
+   src/ghost_graph.cpp
+   src/background_queries.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
+ #include "ghost_graph.hpp"
++#include "local_window.hpp"
+ #include <array>
+ #include <fstream>
+@@ -23,4 +24,6 @@
+   public:
+     void configure(const std::string& mode, int workers, bool traces, bool remove);
++    void select_local(const std::string& policy, bool traces);
++    void capture(const VoxelMapManager& map, const Vec& origin, double stamp);
+     bool active() const { return policy_ != Policy::off; }
+     bool blocked(int id, bool pause = true) const;
+@@ -42,4 +45,8 @@
+     std::unordered_map<int,std::vector<Vec>> origins_;
+     std::vector<std::uint64_t> removed_;
++    enum class Protection { off, observe, plane, assigned, either };
++    Protection local_ = Protection::off;
++    LocalWindow window_;
++    std::ofstream local_trials_, local_cost_;
+     std::ofstream log_, events_;
+     void invalidate(int id);
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -80,4 +80,6 @@
+     pause_lidar_ = node.declare_parameter<bool>("experiment.maintenance_lidar",true);
+     pause_image_ = node.declare_parameter<bool>("experiment.maintenance_image",true);
++    memory_.select_local(node.declare_parameter<std::string>("experiment.local_support","off"),
++                         m.recorder.active());
+     if (memory_.active() && dynamic_>=5) throw std::invalid_argument("two maintenance policies");
+     if (!m.recorder.active()) return;
+@@ -192,4 +194,5 @@
+         m._pv_list.push_back(map.pv_list_[i]);
+     }
++    memory_.capture(map,origin(map),stamp_);
+     if (dynamic_ >= 5 && scans_%3 == 0) {
+         const auto changed = removal_.sweep(map,origin(map),stamp_,world(map,*m.feats_undistort));
+--- a/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
+@@ -186,4 +186,38 @@
+ }
+ }  // namespace
++
++void Memory::select_local(const std::string& name, bool traces) {
++    const std::map<std::string,Protection> types{
++        {"off",Protection::off},{"observe",Protection::observe},{"plane",Protection::plane},
++        {"assigned",Protection::assigned},{"either",Protection::either}};
++    local_ = types.at(name);
++    if (!traces || local_ == Protection::off) return;
++    local_trials_.exceptions(std::ios::failbit | std::ios::badbit);
++    local_cost_.exceptions(std::ios::failbit | std::ios::badbit);
++    local_trials_.open("local_support.csv");
++    local_cost_.open("local_cost.csv");
++    local_trials_ << std::setprecision(17)
++                  << "time,id,version,x,y,z,first_free,points,scans,span,newest,direct,assigned,"
++                     "assigned_time,scatter,tangent,offset,cosine,plane,match,deferred,moving\n";
++    local_cost_ << std::setprecision(17) << "time,cache_ms,bytes,count\n";
++}
++
++void Memory::capture(const VoxelMapManager& map, const Vec& origin, double t) {
++    if (local_ == Protection::off) return;
++    const double start = omp_get_wtime();
++    const auto& points = map.pv_list_;
++    window_.begin(t,origin,points.size());
++    // 只有末轮真正进入更新的匹配才有引用。其余点只参与盲拟合。
++    std::vector<const PointToPlane*> rows(points.size());
++    for (const auto& row: map.ptpl_list_) rows[row.scan_index_] = &row;
++    for (std::size_t i=0; i<points.size(); ++i) {
++        const auto* row = rows[i];
++        if (row) window_.add(points[i].point_w,row->history_id_,row->center_,row->normal_);
++        else window_.add(points[i].point_w,-1,Vec::Zero(),Vec::Zero());
++    }
++    if (local_cost_.is_open())
++        local_cost_ << t << ',' << 1000*(omp_get_wtime()-start) << ',' << window_.bytes()
++                    << ',' << points.size() << '\n';
++}
+
+ void Memory::configure(const std::string& mode, int workers, bool traces, bool remove) {
+@@ -310,4 +344,19 @@
+         if (guarded && a.view_change<.05236 && !(policy_==Policy::temporal && seed.moving)) continue;
+         if (!remove_) continue;
++        if (local_ != Protection::off) {
++            const auto& c = p.center_;
++            const auto fit = window_.query(id,c,p.normal_,a.first_free);
++            const bool wait = (fit.plane && (local_==Protection::plane || local_==Protection::either))
++                           || (fit.match && (local_==Protection::assigned || local_==Protection::either));
++            if (local_trials_.is_open())
++                local_trials_ << t << ',' << id << ',' << a.version << ',' << c.x() << ',' << c.y()
++                              << ',' << c.z() << ',' << a.first_free << ',' << fit.points << ','
++                              << fit.scans << ',' << fit.span << ',' << fit.newest << ',' << fit.direct
++                              << ',' << fit.assigned << ',' << fit.assigned_time << ',' << fit.scatter
++                              << ',' << fit.tangent << ',' << fit.offset << ',' << fit.cosine << ','
++                              << fit.plane << ',' << fit.match << ',' << wait << ',' << seed.moving << '\n';
++            // 只推迟本次整面清退，不撤销暂缓状态或其他面的证据。
++            if (wait) continue;
++        }
+         ++report.retired;
+         report.frozen += !node.update_enable_;

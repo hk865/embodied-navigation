@@ -1,0 +1,5 @@
+maintenance: temporal
+maintenance_workers: 4
+maintenance_lidar: true
+maintenance_image: true
+maintenance_remove: false

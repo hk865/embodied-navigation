@@ -1,0 +1,95 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
+@@ -21,15 +21,16 @@
+
+ class Memory {
+   public:
+-    void configure(const std::string& mode, int workers, bool traces);
++    void configure(const std::string& mode, int workers, bool traces, bool remove);
+     bool active() const { return policy_ != Policy::off; }
+-    bool blocked(int id) const;
++    bool blocked(int id, bool pause = true) const;
+     void examine(VoxelMapManager& map, const Vec& origin, double stamp,
+                  const std::vector<Vec>& returns);
+     void record(double stamp, int softened, int visual_old, int visual_new);
+   private:
+     enum class Policy { off, observe, weight, backed, linked, guarded, temporal, views, groups, retire };
+     Policy policy_ = Policy::off;
++    bool remove_ = true;
+     int workers_ = 1;
+     Sweep cycle_;
+     struct Replaced { double time; Vec center, normal; };
+--- a/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
+@@ -186,7 +186,8 @@
+ }
+ }  // namespace
+
+-void Memory::configure(const std::string& mode, int workers, bool traces) {
++void Memory::configure(const std::string& mode, int workers, bool traces, bool remove) {
++    remove_ = remove;
+     const std::map<std::string,Policy> choices{
+         {"off",Policy::off},{"observe",Policy::observe},{"weight",Policy::weight},
+         {"backed",Policy::backed},{"linked",Policy::linked},{"guarded",Policy::guarded},
+@@ -209,8 +210,9 @@
+                "view_change,margin,back_id,back_range,back_votes,count,moving,frozen\n";
+ }
+
+-bool Memory::blocked(int id) const {
+-    return id>=0 && (held_.count(id) || (std::size_t(id/64)<removed_.size() &&
++// 只取消暂缓资格时，已撤面的历史视觉引用仍然失效。
++bool Memory::blocked(int id, bool pause) const {
++    return id>=0 && ((pause && held_.count(id)) || (std::size_t(id/64)<removed_.size() &&
+                          (removed_[id/64] & (std::uint64_t(1)<<(id%64)))));
+ }
+
+@@ -306,6 +308,7 @@
+         }
+         // 高置信模式还要求独立视角，或有足够真实命中支撑的扫掠结构。
+         if (guarded && a.view_change<.05236 && !(policy_==Policy::temporal && seed.moving)) continue;
++        if (!remove_) continue;
+         ++report.retired;
+         report.frozen += !node.update_enable_;
+         if (events_.is_open()) {
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -34,6 +34,7 @@
+     std::vector<float> occlusion_;
+     Retirement removal_;
+     livo_ghost::Memory memory_;
++    bool pause_lidar_ = true, pause_image_ = true;
+     std::ofstream check_;
+     std::ofstream lidar_, image_, inserts_, planes_;
+ };
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -76,7 +76,9 @@
+         throw std::invalid_argument("invalid experiment parameters");
+     memory_.configure(node.declare_parameter<std::string>("experiment.maintenance", "off"),
+                       node.declare_parameter<int>("experiment.maintenance_workers",4),
+-                      m.recorder.active());
++                      m.recorder.active(),node.declare_parameter<bool>("experiment.maintenance_remove",true));
++    pause_lidar_ = node.declare_parameter<bool>("experiment.maintenance_lidar",true);
++    pause_image_ = node.declare_parameter<bool>("experiment.maintenance_image",true);
+     if (memory_.active() && dynamic_>=5) throw std::invalid_argument("two maintenance policies");
+     if (!m.recorder.active()) return;
+     auto csv = [](std::ofstream& s, const char* name) {
+@@ -118,7 +120,7 @@
+ void Session::estimate(LIVMapper& m) {
+     auto& map = *m.voxelmap_manager;
+     stamp_ = m.LidarMeasures.last_lio_update_time;
+-    if (memory_.active()) map.ghost_hold_ = [this](int id) { return memory_.blocked(id); };
++    if (memory_.active()) map.ghost_hold_ = [this](int id) { return memory_.blocked(id,pause_lidar_); };
+     map.history_flags_.assign(map.feats_down_body_->size(),0);
+     map.use_support_ = support_;
+     map.uncertain_weight_ = uncertain_;
+@@ -204,7 +206,8 @@
+         gate_ms_ += 1000 * (omp_get_wtime()-start);
+     }
+     if (m.img_en) {
+-        if (memory_.active()) m.vio_manager->hold_ghost = map.ghost_hold_;
++        if (memory_.active())
++            m.vio_manager->hold_ghost = [this](int id) { return memory_.blocked(id,pause_image_); };
+         m.vio_manager->weak_policy = visual_;
+         m.vio_manager->weak_fraction = fraction_;
+         m.vio_manager->lidar_information = map.measurement_info_;

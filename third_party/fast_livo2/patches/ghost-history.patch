@@ -1,0 +1,402 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -86,6 +86,9 @@
+   src/revisit_gate.cpp
+   src/foreground_expansion.cpp
+   src/retirement.cpp
++  src/ghost_memory.cpp
++  src/ghost_graph.cpp
++  src/background_queries.cpp
+   src/joint_frontend.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/retirement.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/retirement.hpp
+@@ -5,8 +5,12 @@
+ #include <unordered_map>
+
+ class VoxelMapManager;
++class VoxelOctoTree;
+
+ namespace joint_frontend {
++std::vector<VoxelOctoTree*> near_planes(VoxelMapManager&, const Eigen::Vector3d&);
++void clear_leaf(VoxelOctoTree&);
++
+ struct Clearance {
+     double first = 0, last = 0;
+     int votes = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/retirement.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/retirement.cpp
+@@ -20,7 +20,9 @@
+     if (d>.5 && d<=6. && std::abs(v.dot(plane.normal_))>.25*d) visible.push_back(&node);
+ }
+
+-void invalidate(VoxelOctoTree& node) {
++} // namespace
++
++void clear_leaf(VoxelOctoTree& node) {
+     // 仅终端平面叶可触发。保留节点、尺寸与阈值，让下批观测走原初始化。
+     VoxelPlane fresh;
+     fresh.x_normal_.setZero();
+@@ -32,11 +34,7 @@
+     node.new_points_ = 0;
+     node.octo_state_ = 0;
+ }
+-} // namespace
+-
+-RetirementStats Retirement::sweep(VoxelMapManager& map, const Vector& origin, double stamp,
+-                                  const std::vector<Vector>& returns) {
+-    RetirementStats stats;
++Nodes near_planes(VoxelMapManager& map, const Vector& origin) {
+     Nodes nodes;
+     const double h = map.config_setting_.max_voxel_size_;
+     const auto g = (origin/h).array().floor().cast<int>().eval();
+@@ -47,6 +45,13 @@
+                 auto it = map.voxel_map_.find(VOXEL_LOCATION(x,y,z));
+                 if (it!=map.voxel_map_.end()) visit(*it->second,origin,nodes);
+             }
++    return nodes;
++}
++
++RetirementStats Retirement::sweep(VoxelMapManager& map, const Vector& origin, double stamp,
++                                  const std::vector<Vector>& returns) {
++    RetirementStats stats;
++    auto nodes = near_planes(map,origin);
+     std::vector<Vector> probes;
+     probes.reserve(nodes.size()*3);
+     for (const auto* node: nodes) {
+@@ -78,7 +83,7 @@
+         if (!votes.update(p.center_,stamp,&evidence[3*i])) continue;
+         ++stats.changed;
+         stats.frozen += !node.update_enable_;
+-        invalidate(node);
++        clear_leaf(node);
+         ledger_.erase(id);
+         cleared_[location] = stamp;
+     }
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/revisit_gate.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/revisit_gate.hpp
+@@ -6,6 +6,11 @@
+ #include <vector>
+
+ namespace livo_revisit {
++
++struct Beam {
++    float distance[3]{};
++    int count = 0;
++};
+
+ struct Evidence {
+     int support = 0;
+@@ -20,6 +25,7 @@
+ class Gate {
+ public:
+     Gate() = default;
++    Beam probe(const Eigen::Vector3d& point) const;
+     std::vector<Evidence> classify(const Eigen::Vector3d &origin,
+                                    const std::vector<Eigen::Vector3d> &points) const;
+     void commit(double stamp, const Eigen::Vector3d &origin,
+@@ -39,7 +45,7 @@
+
+         Scan(double time, const Eigen::Vector3d &sensor,
+              const std::vector<Eigen::Vector3d> &points);
+-        void vote(const Eigen::Vector3d &point, Evidence &result) const;
++        void vote(const Eigen::Vector3d &point, Evidence &result, Beam* beam = nullptr) const;
+     };
+
+     std::deque<Scan> history_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/revisit_gate.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/revisit_gate.cpp
+@@ -61,7 +61,14 @@
+         rays[cursor[e.bin]++] = e.ray;
+ }
+
+-void Gate::Scan::vote(const Eigen::Vector3d &point, Evidence &result) const {
++Beam Gate::probe(const Eigen::Vector3d& point) const {
++    Beam out;
++    Evidence unused;
++    if (!history_.empty()) history_.back().vote(point,unused,&out);
++    return out;
++}
++
++void Gate::Scan::vote(const Eigen::Vector3d &point, Evidence &result, Beam* beam) const {
+     const Eigen::Vector3f v = (point - origin).cast<float>();
+     const float d = v.norm();
+     if (!(d > 0.f) || !std::isfinite(d))
+@@ -111,6 +118,11 @@
+     }
+     if (!nearest[0] || best[0] >= near_chord * near_chord)
+         return;
++    if (beam) {
++        for (int i=0; i<3 && nearest[i] && best[i]<spread*spread; ++i)
++            beam->distance[beam->count++] = nearest[i]->range;
++        return;
++    }
+     const float margin = 0.045f + d * 0.012f;
+     if (std::abs(nearest[0]->range - d) <= margin) {
+         ++result.support;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/common_lib.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/common_lib.h
+@@ -106,6 +106,8 @@
+
+ typedef struct pointWithVar
+ {
++  // 上次实际提供法向的平面身份，供视觉引用查询。
++  int history_id = -1;
+   // V32 observation-only source identity of the point's insertion into the map.
+   // Never read by association, uncertainty propagation or state estimation.
+   uint64_t surface_diag_sequence = 0, surface_diag_stamp_ns = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -70,6 +70,8 @@
+     float dis_to_plane_;
+     // 对应本次降采样的原始下标，不依赖诊断开关。
+     size_t scan_index_ = 0;
++    int history_id_ = -1;
++    bool ghost_suspect_ = false;
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+     int diag_origin_ = 0, diag_plane_id_ = -1, diag_plane_points_ = 0;
+@@ -235,6 +237,8 @@
+     // 低两位分别表示稳定锚点与新前景。每轮重关联后再判定是否采用。
+     std::vector<unsigned char> history_flags_;
+     bool use_support_ = false, block_front_ = false;
++    std::function<bool(int)> ghost_hold_;
++    int softened_ = 0;
+     double uncertain_weight_ = 0.25;
+     size_t supported_rows_ = 0, proposed_rows_ = 0;
+     bool support_used_ = false;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -648,10 +648,13 @@
+                     return true;
+                 }), ptpl_list_.end());
+         }
+-        for (const auto &pt : ptpl_list_) {
++        softened_ = 0;
++        for (auto &pt : ptpl_list_) {
+             auto &flag = history_flags_[pt.scan_index_];
+             flag |= 4;
+-            supported_rows_ += (flag & 1);
++            pt.ghost_suspect_ = ghost_hold_ && ghost_hold_(pt.history_id_);
++            softened_ += pt.ghost_suspect_;
++            if (!pt.ghost_suspect_) supported_rows_ += (flag & 1);
+         }
+         support_used_ = use_support_ && supported_rows_ >= 50;
+         if (diagnostic_enabled)
+@@ -680,10 +683,11 @@
+         BuildJacobianRows(state_propagat, Hsub, Hsub_T_R_inv, R_inv, meas_vec, diagnostic_detail,
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
+-        if (support_used_) {
++        if (support_used_ || softened_) {
+             // Hᵀ R⁻¹ 同时供正规矩阵和右端项使用，原先验保持不变。
+             for (int i = 0; i < effct_feat_num_; ++i) {
+-                if (!(history_flags_[ptpl_list_[i].scan_index_] & 1)) {
++                if (ptpl_list_[i].ghost_suspect_ ||
++                    (support_used_ && !(history_flags_[ptpl_list_[i].scan_index_] & 1))) {
+                     R_inv(i) *= uncertain_weight_;
+                     Hsub_T_R_inv.col(i) *= uncertain_weight_;
+                 }
+@@ -1228,6 +1232,8 @@
+                 if (this_prob > prob) {
+                     prob = this_prob;
+                     pv.normal = plane.normal_;
++                    pv.history_id = plane.id_;
++                    single_ptpl.history_id_ = plane.id_;
+                     single_ptpl.body_cov_ = pv.body_var;
+                     single_ptpl.point_b_ = pv.point_b;
+                     single_ptpl.point_w_ = pv.point_w;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/visual_point.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/visual_point.h
+@@ -41,6 +41,7 @@
+     bool has_ref_patch_;          //!< True if the point has a reference patch.
+     Feature *ref_patch;           //!< Reference patch of the point.
+
++    int history_id_ = -1;
+     VisualPoint(const Vector3d &pos);
+     ~VisualPoint();
+     void findMinScoreFeature(const Vector3d &framepos, Feature *&ftr) const;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -144,6 +144,8 @@
+     void updateStateInverse(cv::Mat img, int level);
+     void updateState(cv::Mat img, int level, bool score_only = false);
+     // 仅使用最终激光测量信息，前后三列分别为 IMU 右旋转与世界平移。
++    std::function<bool(int)> hold_ghost;
++    int held_old = 0, held_new = 0;
+     int weak_policy = 0;
+     double weak_fraction = 0.65;
+     Eigen::Matrix<double, 6, 6> lidar_information = Eigen::Matrix<double, 6, 6>::Zero();
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -530,6 +530,7 @@
+                     // FASTLIVO_DIAG_END candidate_fov
+
+                     // cv::circle(img_cp, cv::Point2f(pc[0], pc[1]), 3, cv::Scalar(0, 255, 255), -1, 8);
++                    if (hold_ghost && hold_ghost(pt->history_id_)) { ++held_old; continue; }
+                     if (reject_world && reject_world(pt->pos_)) {
+                         ++weak_rejected;
+                         continue;
+@@ -636,6 +637,7 @@
+                             // cv::circle(img_cp, cv::Point2f(pc[0], pc[1]), 3, cv::Scalar(255, 255, 0), -1, 8);
+                             // sub_map_ray_fov.push_back(pt);
+
++                            if (hold_ghost && hold_ghost(pt->history_id_)) { ++held_old; continue; }
+                             if (reject_world && reject_world(pt->pos_)) {
+                                 ++weak_rejected;
+                                 continue;
+@@ -669,6 +671,7 @@
+                             VoxelPlane &plane = *current_octo->plane_ptr_;
+                             plane_center.point_w = plane.center_;
+                             plane_center.normal = plane.normal_;
++                            plane_center.history_id = plane.id_;
+                             visual_submap->add_from_voxel_map.push_back(plane_center);
+                             break;
+                         }
+@@ -1150,6 +1153,7 @@
+         if (pg[i].normal == V3D(0, 0, 0))
+             continue;
+
++        if (hold_ghost && hold_ghost(pg[i].history_id)) { ++held_new; continue; }
+         V3D pt = pg[i].point_w;
+         V2D pc(new_frame_->w2c(pt));
+
+@@ -1178,6 +1182,10 @@
+     }
+
+     for (int j = 0; j < visual_submap->add_from_voxel_map.size(); j++) {
++        if (hold_ghost && hold_ghost(visual_submap->add_from_voxel_map[j].history_id)) {
++            ++held_new;
++            continue;
++        }
+         V3D pt = visual_submap->add_from_voxel_map[j].point_w;
+         V2D pc(new_frame_->w2c(pt));
+
+@@ -1223,6 +1231,7 @@
+             getImagePatch(img, pc, patch, 0);
+
+             VisualPoint *pt_new = new VisualPoint(pt);
++            pt_new->history_id_ = pt_var.history_id;
+
+             Vector3d f = cam->cam2world(pc);
+             Feature *ftr_new = new Feature(pt_new, patch, pc, f, new_frame_->T_f_w_, 0);
+@@ -2407,6 +2416,7 @@
+                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
+                               double img_time) {
+     last_frame_ekf_updated = false;
++    held_old = held_new = 0;
+     weak_candidates = weak_selected = weak_rows = weak_rejected = weak_rejected_new = 0;
+     weak_unsafe = weak_fallback = 0;
+     weak_lambda_min = weak_lambda_max = weak_info_all = weak_info_used = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "revisit_gate.hpp"
+ #include "retirement.hpp"
++#include "ghost_memory.hpp"
+ #include <cstdint>
+ #include <fstream>
+
+@@ -32,6 +33,7 @@
+     std::vector<livo_revisit::Evidence> votes_;
+     std::vector<float> occlusion_;
+     Retirement removal_;
++    livo_ghost::Memory memory_;
+     std::ofstream check_;
+     std::ofstream lidar_, image_, inserts_, planes_;
+ };
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -38,9 +38,11 @@
+ }
+
+ using Plane = std::array<float,12>;
+-void collect(const VoxelOctoTree& node, std::vector<Plane>& leaves, int limit) {
++void collect(const VoxelOctoTree& node, std::vector<Plane>& leaves, int limit,
++             const std::unordered_set<int>* excluded) {
+     const auto& p = *node.plane_ptr_;
+     if (p.is_plane_) {
++        if (excluded && excluded->count(p.id_)) return;
+         Plane item{};
+         for (int j = 0; j < 3; ++j) {
+             item[j] = p.center_(j);
+@@ -53,7 +55,7 @@
+         leaves.push_back(item);
+     } else if (node.layer_ < limit) {
+         for (const auto* child : node.leaves_)
+-            if (child) collect(*child, leaves, limit);
++            if (child) collect(*child, leaves, limit, excluded);
+     }
+ }
+ } // namespace
+@@ -72,6 +74,10 @@
+         !(fraction_ > 0 && fraction_ <= 1) || !(uncertain_ >= 0 && uncertain_ <= 1) ||
+         stride_ < 0)
+         throw std::invalid_argument("invalid experiment parameters");
++    memory_.configure(node.declare_parameter<std::string>("experiment.maintenance", "off"),
++                      node.declare_parameter<int>("experiment.maintenance_workers",4),
++                      m.recorder.active());
++    if (memory_.active() && dynamic_>=5) throw std::invalid_argument("two maintenance policies");
+     if (!m.recorder.active()) return;
+     auto csv = [](std::ofstream& s, const char* name) {
+         s.exceptions(std::ios::badbit | std::ios::failbit);
+@@ -112,6 +118,7 @@
+ void Session::estimate(LIVMapper& m) {
+     auto& map = *m.voxelmap_manager;
+     stamp_ = m.LidarMeasures.last_lio_update_time;
++    if (memory_.active()) map.ghost_hold_ = [this](int id) { return memory_.blocked(id); };
+     map.history_flags_.assign(map.feats_down_body_->size(),0);
+     map.use_support_ = support_;
+     map.uncertain_weight_ = uncertain_;
+@@ -188,6 +195,8 @@
+             check_ << stamp_ << ',' << changed.probed << ',' << changed.changed << ','
+                    << changed.frozen << ',' << changed.rebuilt << '\n';
+     }
++    if (memory_.active() && scans_%3==0)
++        memory_.examine(map,origin(map),stamp_,world(map,*m.feats_undistort));
+     map.UpdateVoxelMap(m._pv_list);
+     if (support_ || (dynamic_ && dynamic_!=6)) {
+         const double start = omp_get_wtime();
+@@ -195,6 +204,7 @@
+         gate_ms_ += 1000 * (omp_get_wtime()-start);
+     }
+     if (m.img_en) {
++        if (memory_.active()) m.vio_manager->hold_ghost = map.ghost_hold_;
+         m.vio_manager->weak_policy = visual_;
+         m.vio_manager->weak_fraction = fraction_;
+         m.vio_manager->lidar_information = map.measurement_info_;
+@@ -237,9 +247,7 @@
+     if (scans_ % 10 == 0) snapshot(m);
+ }
+
+-void Session::snapshot(const LIVMapper& m) {
+-    // 只读提取真实八叉树内与近场有关的可用平面，不再拟合或以累计显示云替代。
+-    const auto& map = *m.voxelmap_manager;
++std::vector<Plane> gather(const VoxelMapManager& map, const std::unordered_set<int>* excluded) {
+     const auto& cfg = map.config_setting_;
+     const double h = cfg.max_voxel_size_;
+     const Vec o = origin(map);
+@@ -250,14 +258,19 @@
+         for (int y=cell[1]-n; y<=cell[1]+n; ++y)
+             for (int z=cell[2]-n; z<=cell[2]+n; ++z) {
+                 auto it = map.voxel_map_.find(VOXEL_LOCATION(x,y,z));
+-                if (it != map.voxel_map_.end()) collect(*it->second, leaves, cfg.max_layer_);
++                if (it != map.voxel_map_.end()) collect(*it->second, leaves, cfg.max_layer_, excluded);
+             }
+-    emit(planes_,stamp_,leaves);
++    return leaves;
++}
++
++void Session::snapshot(const LIVMapper& m) {
++    emit(planes_,stamp_,gather(*m.voxelmap_manager,nullptr));
+ }
+
+ void Session::observe_image(const LIVMapper& m) {
+     if (!image_.is_open()) return;
+     const auto& v = *m.vio_manager;
++    memory_.record(stamp_,m.voxelmap_manager->softened_,v.held_old,v.held_new);
+     image_ << stamp_ << ',' << v.weak_candidates << ',' << v.weak_selected << ','
+            << v.weak_rows << ',' << v.weak_rejected << ',' << v.weak_rejected_new << ','
+            << v.weak_unsafe << ',' << v.weak_fallback << ',' << v.weak_lambda_min << ','

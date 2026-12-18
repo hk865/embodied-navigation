@@ -1,0 +1,78 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -88,4 +88,5 @@
+   src/retirement.cpp
+   src/ghost_memory.cpp
++  src/information_trace.cpp
+   src/ghost_graph.cpp
+   src/background_queries.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -15,4 +15,5 @@
+
+ #include "common_lib.h"
++#include "information_trace.hpp"
+ #include <Eigen/Dense>
+ #include <fstream>
+@@ -240,4 +241,5 @@
+     std::function<bool(int)> ghost_hold_;
+     int softened_ = 0;
++    livo_ghost::InformationTrace* information_trace_ = nullptr;
+     double uncertain_weight_ = 0.25;
+     size_t supported_rows_ = 0, proposed_rows_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -3,4 +3,5 @@
+ #include "retirement.hpp"
+ #include "ghost_memory.hpp"
++#include "information_trace.hpp"
+ #include <cstdint>
+ #include <fstream>
+@@ -36,4 +37,7 @@
+     livo_ghost::Memory memory_;
+     bool pause_lidar_ = true, pause_image_ = true;
++    double first_time_ = 0;
++    double start_ = 0, end_ = 0;
++    livo_ghost::InformationTrace trace_;
+     std::ofstream check_;
+     std::ofstream lidar_, image_, inserts_, planes_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -81,5 +81,13 @@
+     pause_image_ = node.declare_parameter<bool>("experiment.maintenance_image",true);
+     if (memory_.active() && dynamic_>=5) throw std::invalid_argument("two maintenance policies");
++    start_ = node.declare_parameter<double>("experiment.soft_start",0.);
++    end_ = node.declare_parameter<double>("experiment.soft_end",0.);
++    if (start_ < 0 || (end_ != 0 && end_ <= start_))
++        throw std::invalid_argument("invalid influence interval");
+     if (!m.recorder.active()) return;
++    if (node.declare_parameter<bool>("experiment.information_trace",false)) {
++        if (uncertain_ <= 0) throw std::invalid_argument("trace needs positive weight");
++        trace_.open();
++    }
+     auto csv = [](std::ofstream& s, const char* name) {
+         s.exceptions(std::ios::badbit | std::ios::failbit);
+@@ -121,5 +129,12 @@
+     auto& map = *m.voxelmap_manager;
+     stamp_ = m.LidarMeasures.last_lio_update_time;
+-    if (memory_.active()) map.ghost_hold_ = [this](int id) { return memory_.blocked(id,pause_lidar_); };
++    if (memory_.active()) {
++        if (!scans_) first_time_ = stamp_;
++        const double elapsed = stamp_ - first_time_;
++        const bool apply = pause_lidar_ && elapsed >= start_ && (end_ == 0 || elapsed < end_);
++        map.ghost_hold_ = [this,apply](int id) { return memory_.blocked(id,apply); };
++        trace_.begin(stamp_,memory_,apply);
++        map.information_trace_ = &trace_;
++    }
+     map.history_flags_.assign(map.feats_down_body_->size(),0);
+     map.use_support_ = support_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -713,4 +713,7 @@
+                    G.block<DIM_STATE, 6>(0, 0) * vec.block<6, 1>(0, 0);
+         int minRow, minCol;
++        if (information_trace_)
++            information_trace_->record(*this, iterCount, Hsub, R_inv, meas_vec,
++                HTz, vec.head<6>(), solution.head<6>());
+         state_ += solution;
+         if (diagnostic_enabled)

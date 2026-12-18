@@ -1,0 +1,190 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/revisit_gate.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/revisit_gate.hpp
+@@ -9,6 +9,7 @@
+
+ struct Beam {
+     float distance[3]{};
++    float direction[3][3]{};
+     int count = 0;
+ };
+
+--- a/third_party/fast_livo2/fast_livo2_core/src/revisit_gate.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/revisit_gate.cpp
+@@ -119,8 +119,12 @@
+     if (!nearest[0] || best[0] >= near_chord * near_chord)
+         return;
+     if (beam) {
+-        for (int i=0; i<3 && nearest[i] && best[i]<spread*spread; ++i)
++        for (int i=0; i<3 && nearest[i] && best[i]<spread*spread; ++i) {
++            beam->direction[i][0]=nearest[i]->x;
++            beam->direction[i][1]=nearest[i]->y;
++            beam->direction[i][2]=nearest[i]->z;
+             beam->distance[beam->count++] = nearest[i]->range;
++        }
+         return;
+     }
+     const float margin = 0.045f + d * 0.012f;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/ghost_memory.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "ghost_graph.hpp"
++#include "finite_surface.hpp"
+ #include <array>
+ #include <fstream>
+ #include <map>
+@@ -16,6 +17,7 @@
+     int visible = 0, validated = 0;
+     int seeds = 0, largest = 0, moving = 0, paused = 0, recovered = 0, retired = 0;
+     int rebuilt = 0, same = 0, frozen = 0, veto = 0;
++    int outside = 0, repeated = 0;
+     double query_ms = 0, graph_ms = 0;
+ };
+
+@@ -28,10 +30,12 @@
+                  const std::vector<Vec>& returns);
+     void record(double stamp, int softened, int visual_old, int visual_new);
+   private:
+-    enum class Policy { off, observe, weight, backed, linked, guarded, temporal, views, groups, retire };
++    enum class Policy { off, observe, weight, backed, linked, guarded, temporal, views, groups, retire, finite, revisit, both };
+     Policy policy_ = Policy::off;
+     int workers_ = 1;
+     Sweep cycle_;
++    Reentry seen_;
++    std::ofstream repeated_;
+     struct Replaced { double time; Vec center, normal; };
+     std::map<std::array<double,3>,Replaced> places_;
+     // 只有短时活动面占用状态表，永久历史只需每个曾分配的 ID 一位。
+--- a/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/ghost_memory.cpp
+@@ -24,6 +24,7 @@
+     Vote vote = Vote::unknown;
+     double margin = 0, back_range = 0;
+     int witness = -1;
++    bool outside = false;
+ };
+
+ // 区分已有背景和只有远测距而尚无支持的空洞。验证旧面的中心投向背景平面盒内。
+@@ -46,7 +47,7 @@
+ }
+
+ Readout measure(const VoxelMapManager& map, const Vec& o, const VoxelOctoTree& node,
+-                const livo_revisit::Gate& scan, const M6& covariance) {
++                const livo_revisit::Gate& scan, const M6& covariance, bool finite) {
+     const auto& p = *node.plane_ptr_;
+     const Vec d = p.center_-o;
+     const double r = d.norm();
+@@ -68,6 +69,8 @@
+         if (std::abs(p.x_normal_[k]) > 1e-8)
+             extent = std::min(extent,std::max(0.,room)/std::abs(p.x_normal_[k]));
+     }
++    const Vec box(node.voxel_center_[0],node.voxel_center_[1],node.voxel_center_[2]);
++    Footprint hit{o,p.center_,p.normal_,box,2*node.quater_length_,p.radius_,out.margin,0,false,{}};
+     bool through = true, nearer = true;
+     double range = 0;
+     for (int k: {0,1,-1}) {
+@@ -82,13 +85,18 @@
+                 out.vote = Vote::supported;
+                 return out;
+             }
++            if (finite) {
++                const auto& a = beamset.direction[b];
++                hit.add(Vec(a[0],a[1],a[2]).normalized(),beamset.distance[b]);
++            }
+             all_far &= gap>out.margin;
+             all_near &= gap < -out.margin;
+         }
+         through &= all_far;
+         nearer &= all_near;
+     }
+-    if (through) {
++    if (through && finite && !hit.passed()) out.outside = true;
++    else if (through) {
+         out.vote = Vote::free;
+         out.back_range = range;
+         out.witness = background(map,o,u,r+out.margin,range);
+@@ -191,19 +199,25 @@
+         {"off",Policy::off},{"observe",Policy::observe},{"weight",Policy::weight},
+         {"backed",Policy::backed},{"linked",Policy::linked},{"guarded",Policy::guarded},
+         {"temporal",Policy::temporal},{"views",Policy::views},{"groups",Policy::groups},
+-        {"retire",Policy::retire}};
++        {"retire",Policy::retire},{"finite",Policy::finite},
++        {"revisit",Policy::revisit},{"both",Policy::both}};
+     policy_ = choices.at(mode);
+     if (workers<1) throw std::invalid_argument("invalid ghost workers");
+     workers_ = workers;
+     if (!active() || !traces) return;
+     log_.exceptions(std::ios::badbit|std::ios::failbit);
+     events_.exceptions(std::ios::badbit|std::ios::failbit);
++    if (policy_==Policy::revisit || policy_==Policy::both) {
++        repeated_.exceptions(std::ios::badbit|std::ios::failbit);
++        repeated_.open("ghost_reappeared.csv");
++        repeated_ << std::setprecision(17) << "time,id,version,x,y,z,old_stamp\n";
++    }
+     log_.open("ghost.csv");
+     events_.open("ghost_events.csv");
+     log_ << std::setprecision(17)
+          << "time,probed,supported,free,occluded,backed,seeds,largest,moving,paused,recovered,"
+             "retired,rebuilt,same,frozen,veto,anchors,held,ratio,translation,angle,reduction,"
+-            "weak,common,query_ms,graph_ms,active,held_ids,bit_bytes,softened,visual_old,visual_new,view_candidates,view_confirmed\n";
++            "weak,common,query_ms,graph_ms,active,held_ids,bit_bytes,softened,visual_old,visual_new,view_candidates,view_confirmed,outside,repeated,places\n";
+     events_ << std::setprecision(17)
+             << "time,id,version,x,y,z,nx,ny,nz,half,radius,hits,last_hit,first_free,votes,"
+                "view_change,margin,back_id,back_range,back_votes,count,moving,frozen\n";
+@@ -225,7 +239,10 @@
+     report = {};
+     report.fit = guard(map,o);
+     const bool views = policy_==Policy::views || policy_==Policy::groups || policy_==Policy::retire;
+-    const bool guarded = views || policy_==Policy::guarded || policy_==Policy::temporal;
++    const bool finite = policy_==Policy::finite || policy_==Policy::both;
++    const bool revisit = policy_==Policy::revisit || policy_==Policy::both;
++    if (revisit) seen_.expire(t);
++    const bool guarded = finite || revisit || views || policy_==Policy::guarded || policy_==Policy::temporal;
+     const bool veto = guarded && (report.fit.weak || report.fit.common);
+     report.veto = veto;
+     const Nodes nodes = joint_frontend::near_planes(map,o);
+@@ -239,7 +256,7 @@
+ #pragma omp parallel for schedule(static) num_threads(workers_) if(nodes.size() >= 300)
+ #endif
+     for (std::size_t i=0; i<nodes.size(); ++i)
+-        votes[i] = measure(map,o,*nodes[i],scan,covariance);
++        votes[i] = measure(map,o,*nodes[i],scan,covariance,finite);
+     const double now = omp_get_wtime();
+     report.query_ms = 1000*(now-start);
+     std::unordered_set<int> next;
+@@ -262,6 +279,7 @@
+         const auto& raw = votes[i];
+         const bool behind = raw.witness>=0 && !blocked(raw.witness);
+         report.supported += raw.vote == Vote::supported;
++        report.outside += raw.outside;
+         report.free += raw.vote == Vote::free;
+         report.occluded += raw.vote == Vote::occluded;
+         report.backed += behind;
+@@ -306,6 +324,18 @@
+         }
+         // 高置信模式还要求独立视角，或有足够真实命中支撑的扫掠结构。
+         if (guarded && a.view_change<.05236 && !(policy_==Policy::temporal && seed.moving)) continue;
++        if (revisit) {
++            const auto* key = node.voxel_center_;
++            const Reentry::Key box{key[0],key[1],key[2],seed.half};
++            if (seen_.same(box,p.center_,p.normal_)) {
++                ++report.repeated;
++                if (repeated_.is_open())
++                    repeated_ << t << ',' << id << ',' << a.version << ',' << p.center_[0] << ','
++                              << p.center_[1] << ',' << p.center_[2] << ',' << seen_.entries.at(box).stamp << '\n';
++                continue;
++            }
++            seen_.retire(box,p.center_,p.normal_,t);
++        }
+         ++report.retired;
+         report.frozen += !node.update_enable_;
+         if (events_.is_open()) {
+@@ -354,7 +384,7 @@
+          << f.translation << ',' << f.angle << ',' << f.reduction << ',' << f.weak << ',' << f.common
+          << ',' << a.query_ms << ',' << a.graph_ms << ',' << tracks_.size() << ',' << held_.size()
+          << ',' << removed_.size()*sizeof(std::uint64_t) << ',' << softened << ',' << old_points << ','
+-         << new_points << ',' << a.visible << ',' << a.validated << '\n';
++         << new_points << ',' << a.visible << ',' << a.validated << ',' << a.outside << ',' << a.repeated << ',' << seen_.entries.size() << '\n';
+     cycle_ = {};
+ }
+ }  // namespace livo_ghost

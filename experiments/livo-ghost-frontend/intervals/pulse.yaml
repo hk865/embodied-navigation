@@ -1,0 +1,8 @@
+maintenance: temporal
+maintenance_workers: 4
+maintenance_lidar: true
+maintenance_image: false
+maintenance_remove: false
+information_trace: true
+soft_start: 1.25
+soft_end: 1.35

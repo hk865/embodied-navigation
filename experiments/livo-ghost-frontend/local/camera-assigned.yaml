@@ -1,0 +1,6 @@
+maintenance: temporal
+maintenance_workers: 4
+maintenance_lidar: false
+maintenance_image: true
+maintenance_remove: true
+local_support: assigned
