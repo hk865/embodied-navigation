@@ -41,6 +41,10 @@ target_link_libraries(eval_surface_prediction PRIVATE unified_map_core)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_causal_visibility tests/test_causal_visibility.cpp)
+    target_link_libraries(test_causal_visibility PRIVATE unified_map_core)
+    add_test(NAME causal_visibility COMMAND test_causal_visibility)
+
     add_executable(test_unified_map_core tests/test_unified_map_core.cpp)
     target_link_libraries(test_unified_map_core PRIVATE unified_map_core)
     add_test(NAME unified_map_core_operators COMMAND test_unified_map_core)

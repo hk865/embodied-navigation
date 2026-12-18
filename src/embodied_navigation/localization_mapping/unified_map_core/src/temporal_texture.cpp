@@ -32,13 +32,13 @@ bool normalize_patch(Patch &values) {
     return true;
 }
 
-bool matches(const VisualPatchEvidence &frame, const Eigen::Vector3d &point_W,
+std::optional<double> correlation(const VisualPatchEvidence &frame, const Eigen::Vector3d &point_W,
              const Eigen::Vector3d &normal_W, const Samples &points, const Patch &reference) {
     const Eigen::Vector3d center_C = frame.T_C_W * point_W;
     // 法向已朝向参考相机的观察射线，拒绝从平面另一侧及掠视方向得到的相似纹理。
     if (!(center_C.z() > 0.1) ||
         (frame.T_C_W.linear() * normal_W).dot(center_C) < kMinCos * center_C.norm()) {
-        return false;
+        return std::nullopt;
     }
     Patch candidate;
     for (int k = 0; k < kCount; ++k) {
@@ -46,10 +46,11 @@ bool matches(const VisualPatchEvidence &frame, const Eigen::Vector3d &point_W,
         if (!(q.z() > 0.1) ||
             !sample(frame.image, frame.fx * q.x() / q.z() + frame.cx,
                     frame.fy * q.y() / q.z() + frame.cy, candidate[k])) {
-            return false;
+            return std::nullopt;
         }
     }
-    return normalize_patch(candidate) && reference.dot(candidate) >= kMinCorrelation;
+    if (!normalize_patch(candidate)) return std::nullopt;
+    return std::clamp(reference.dot(candidate), -1., 1.);
 }
 
 // 只复制局部灰度和投影所需的元数据，避免按面复制原始图像。
@@ -83,14 +84,17 @@ VisualPatchEvidence crop(const VisualPatchEvidence &ref, const Eigen::Vector2d &
     return out;
 }
 
-}
+// 双侧验证和历史对比共用同一幅图上的反投影、裁边与标准化处理。
+struct PlanePatch {
+    Eigen::Vector2d uv;
+    Eigen::Vector3d facing;
+    Samples points;
+    Patch raw, reference;
+};
 
-std::optional<VisualPatchEvidence> verify_texture(
-    const std::array<const VisualPatchEvidence *, 7> &views, uint8_t hit_mask,
-    const Eigen::Vector3d &point_W, const Eigen::Vector3d &normal_W) {
-    constexpr int mid = 3;
-    if (!views[mid] || !(hit_mask & 0b0000111) || !(hit_mask & 0b1110000)) return std::nullopt;
-    const auto &ref = *views[mid];
+std::optional<PlanePatch> project_patch(
+    const VisualPatchEvidence &ref, const Eigen::Vector3d &point_W,
+    const Eigen::Vector3d &normal_W) {
     const Eigen::Vector3d point_C = ref.T_C_W * point_W;
     if (!(point_C.z() > 0.1) || !ref.image.valid()) return std::nullopt;
     const Eigen::Vector2d uv(ref.fx * point_C.x() / point_C.z() + ref.cx,
@@ -123,6 +127,29 @@ std::optional<VisualPatchEvidence> verify_texture(
     if (!normalize_patch(reference)) return std::nullopt;
 
     const Eigen::Vector3d facing_W = T_W_C.linear() * n_C;
+    return PlanePatch{uv, facing_W, points, raw, reference};
+}
+
+}
+
+std::optional<double> past_texture_correlation(
+    const VisualPatchEvidence &now, const VisualPatchEvidence &past,
+    const Eigen::Vector3d &point_W, const Eigen::Vector3d &normal_W) {
+    if (past.stamp_ns >= now.stamp_ns) return std::nullopt;
+    const auto patch = project_patch(now, point_W, normal_W);
+    if (!patch) return std::nullopt;
+    return correlation(past, point_W, patch->facing, patch->points, patch->reference);
+}
+
+std::optional<VisualPatchEvidence> verify_texture(
+    const std::array<const VisualPatchEvidence *, 7> &views, uint8_t hit_mask,
+    const Eigen::Vector3d &point_W, const Eigen::Vector3d &normal_W) {
+    constexpr int mid = 3;
+    if (!views[mid] || !(hit_mask & 0b0000111) || !(hit_mask & 0b1110000)) return std::nullopt;
+    const auto &ref = *views[mid];
+    const auto patch = project_patch(ref, point_W, normal_W);
+    if (!patch) return std::nullopt;
+    const auto &[uv, facing_W, points, raw, reference] = *patch;
     for (int side : {-1, 1}) {
         bool supported = false;
         for (int gap = 1; gap <= mid; ++gap) {
@@ -133,7 +160,8 @@ std::optional<VisualPatchEvidence> verify_texture(
             if (side < 0 ? other.stamp_ns >= ref.stamp_ns : other.stamp_ns <= ref.stamp_ns) {
                 continue;
             }
-            if (matches(other, point_W, facing_W, points, reference)) {
+            const auto score = correlation(other, point_W, facing_W, points, reference);
+            if (score && *score >= kMinCorrelation) {
                 supported = true;
                 break;
             }

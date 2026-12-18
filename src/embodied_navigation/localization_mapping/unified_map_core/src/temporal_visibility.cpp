@@ -81,6 +81,10 @@ TemporalVisibility::Evidence TemporalVisibility::observe(
     return passed ? Evidence::Free : Evidence::Unknown;
 }
 
+double TemporalVisibility::tolerance(double first_sigma, double second_sigma) {
+    return 0.02 + 3. * std::hypot(first_sigma, second_sigma);
+}
+
 std::optional<VisibilityResult> TemporalVisibility::push(VisibilityScan scan) {
     if (!frames_.empty()) {
         const auto last = frames_.back().scan.stamp_ns;
@@ -107,7 +111,7 @@ std::optional<VisibilityResult> TemporalVisibility::push(VisibilityScan scan) {
     for (size_t t = 0; t < frames_.size(); ++t) {
         if (t == half) continue;
         const auto &frame = frames_[t];
-        const double tolerance = 0.02 + 3. * std::hypot(target.sigma_m, frame.scan.sigma_m);
+        const double tolerance = TemporalVisibility::tolerance(target.sigma_m, frame.scan.sigma_m);
         // 不确定度已经接近贴墙间距时，放弃该帧的比较，防止阈值变宽造成伪静态。
         if (!std::isfinite(tolerance) || tolerance > 0.24) continue;
         for (size_t i = 0; i < target.points_W.size(); ++i) {
@@ -135,6 +139,72 @@ std::optional<VisibilityResult> TemporalVisibility::push(VisibilityScan scan) {
 
 void TemporalVisibility::reset() {
     frames_.clear();
+}
+
+VisibilityLabel VisibilityVotes::label() const {
+    if (free >= 2) return VisibilityLabel::Dynamic;
+    if (hits >= 2 && !free) return VisibilityLabel::Static;
+    return VisibilityLabel::Unknown;
+}
+
+namespace {
+// 10 Hz 下不跨半个周期借帧。用真实时间戳处理丢帧，禁止按下标错移锚点。
+constexpr int64_t kAnchorToleranceNs = 45'000'000;
+constexpr int64_t kStreamGapNs = 500'000'000;
+}
+
+CausalVisibility::CausalVisibility(int max_age_ms)
+    : horizon_ns_(static_cast<int64_t>(max_age_ms) * 1'000'000 + kAnchorToleranceNs) {}
+
+void CausalVisibility::reset() { history_.clear(); }
+
+void CausalVisibility::append(VisibilityScan scan) {
+    const int64_t t = scan.stamp_ns;
+    if (!history_.empty() && (t <= history_.back().scan.stamp_ns ||
+                              t - history_.back().scan.stamp_ns > kStreamGapNs))
+        reset();
+    while (!history_.empty() && t - history_.front().scan.stamp_ns > horizon_ns_)
+        history_.pop_front();
+    history_.push_back(TemporalVisibility::index_scan(std::move(scan)));
+}
+
+std::vector<VisibilityVotes> CausalVisibility::evaluate(
+    const VisibilityScan &probes, const AgesMs &ages_ms) const {
+    using Evidence = TemporalVisibility::Evidence;
+    std::vector<VisibilityVotes> result(probes.points_W.size());
+    for (auto &row : result) row.missing = 3;
+    if (history_.empty() || probes.stamp_ns <= history_.back().scan.stamp_ns ||
+        probes.stamp_ns - history_.back().scan.stamp_ns > kStreamGapNs)
+        return result;
+    std::array<const TemporalVisibility::IndexedScan *, 3> used{};
+    size_t count = 0;
+    for (int age : ages_ms) {
+        const int64_t wanted = probes.stamp_ns - static_cast<int64_t>(age) * 1'000'000;
+        const TemporalVisibility::IndexedScan *best = nullptr;
+        int64_t distance = kAnchorToleranceNs + 1;
+        for (const auto &frame : history_) {
+            const auto diff = std::abs(frame.scan.stamp_ns - wanted);
+            if (diff < distance) {
+                best = &frame;
+                distance = diff;
+            }
+        }
+        // 短间隔设置可能重复选中同一扫描，同一历史帧最多一票。
+        if (!best || std::find(used.begin(), used.end(), best) != used.end()) continue;
+        used[count++] = best;
+        const double tol = TemporalVisibility::tolerance(probes.sigma_m, best->scan.sigma_m);
+        if (!std::isfinite(tol) || tol > 0.24) continue;
+        for (size_t i = 0; i < result.size(); ++i) {
+            auto &row = result[i];
+            const auto ev = TemporalVisibility::observe(*best, probes.points_W[i], tol);
+            if (ev == Evidence::Unknown) continue;
+            --row.missing;
+            row.hits += ev == Evidence::Hit;
+            row.free += ev == Evidence::Free;
+            row.occluded += ev == Evidence::Occluded;
+        }
+    }
+    return result;
 }
 
 }
