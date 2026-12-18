@@ -1,0 +1,132 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -250,7 +250,15 @@
+         feats_down_world_.reset(new PointCloudXYZI());
+     };
+
+-    void StateEstimation(StatesGroup &state_propagat);
++    // 生命周期仅为本帧的试配与正式估计，保存施加动态门之前的几何行。
++    struct InitialMatches {
++        bool ready = false;
++        bool in_place = false;
++        std::vector<pointWithVar> points;
++        std::vector<PointToPlane> rows;
++    };
++    void StateEstimation(StatesGroup &state_propagat, InitialMatches *initial = nullptr,
++                         bool one_step = false);
+     // LIO_JACOBIAN_PARALLEL_BEGIN production_rows_interface
+     void BuildJacobianRows(StatesGroup &state_propagat, Eigen::MatrixXd &Hsub,
+                            Eigen::MatrixXd &Hsub_T_R_inv, Eigen::VectorXd &R_inv,
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -24,7 +24,7 @@
+     void snapshot(const LIVMapper& mapper);
+     double stamp_ = 0;
+     int dynamic_ = 0, stride_ = 1, scans_ = 0, visual_ = 0;
+-    bool support_ = false;
++    bool support_ = false, reuse_ = false, once_ = false;
+     double uncertain_ = 0.25, fraction_ = 0.65;
+     double trial_m_ = 0, trial_rad_ = 0, gate_ms_ = 0, proposal_ms_ = 0;
+     std::size_t trial_rows_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -66,6 +66,8 @@
+     fraction_ = node.declare_parameter<double>("experiment.fraction", .65);
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
++    reuse_ = node.declare_parameter<bool>("experiment.reuse_initial", false);
++    once_ = node.declare_parameter<bool>("experiment.single_proposal", false);
+     if (visual_ < 0 || visual_ > 3 || dynamic_ < 0 || dynamic_ > 6 ||
+         !(fraction_ > 0 && fraction_ <= 1) || !(uncertain_ >= 0 && uncertain_ <= 1) ||
+         stride_ < 0)
+@@ -116,11 +118,13 @@
+     map.block_front_ = false;
+     gate_ms_ = trial_m_ = trial_rad_ = proposal_ms_ = 0;
+     trial_rows_ = 0;
++    VoxelMapManager::InitialMatches initial;
++    auto* cache = reuse_ && dynamic_ && dynamic_ != 6 ? &initial : nullptr;
+     if (support_) query(map);
+     if (dynamic_ && dynamic_ != 6) {
+         // 试配的唯一消费者是射线验证，不将试配协方差当作下一次更新的先验。
+         const double start = omp_get_wtime();
+-        map.StateEstimation(m.state_propagat);
++        map.StateEstimation(m.state_propagat,cache,once_);
+         proposal_ms_ = 1000 * (omp_get_wtime()-start);
+         trial_rows_ = map.ptpl_list_.size();
+         trial_m_ = (map.state_.pos_end - m.state_propagat.pos_end).norm();
+@@ -129,7 +133,7 @@
+         map.state_ = m.state_propagat;
+         map.block_front_ = dynamic_ != 3;
+     }
+-    map.StateEstimation(m.state_propagat);
++    map.StateEstimation(m.state_propagat,cache);
+ }
+
+ void Session::project_mask(const LIVMapper& m) {
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -540,7 +540,9 @@
+ // by 57.3 for degrees; translation metres are scaled by 100 for centimetres.
+ // Rematch/convergence conditions or the last iteration trigger the covariance
+ // update; reaching the iteration cap does not prove convergence.
+-void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
++void VoxelMapManager::StateEstimation(StatesGroup &state_propagat, InitialMatches *initial,
++                                       bool one_step) {
++    const bool restore = initial && initial->ready;
+     if (history_flags_.size() != feats_down_body_->size())
+         history_flags_.assign(feats_down_body_->size(), 0);
+     // BOUNDARY_TIMING_BEGIN lio_estimate_all
+@@ -549,6 +551,13 @@
+     auto &diagnostics = fastlivo_diag::Logger::instance();
+     const bool diagnostic_enabled = diagnostics.detail();
+     const bool diagnostic_detail = diagnostics.detail();
++    if (restore) {
++        // 试配不会修改机体系方差与叉乘数组。一步试配的第一轮关联还在原位。
++        if (!initial->in_place) {
++            pv_list_.swap(initial->points);
++            ptpl_list_.swap(initial->rows);
++        }
++    } else {
+     cross_mat_list_.clear();
+     cross_mat_list_.reserve(feats_down_size_);
+     body_cov_list_.clear();
+@@ -575,6 +584,7 @@
+
+     vector<pointWithVar>().swap(pv_list_);
+     pv_list_.resize(feats_down_size_);
++    }
+
+     int rematch_num = 0;
+     MD(DIM_STATE, DIM_STATE) G, H_T_H, I_STATE;
+@@ -592,6 +602,7 @@
+             diagnostic_start = omp_get_wtime();
+         }
+         double total_residual = 0.0;
++        if (!restore || iterCount != 0) {
+         pcl::PointCloud<pcl::PointXYZI>::Ptr world_lidar(new pcl::PointCloud<pcl::PointXYZI>);
+         TransformLidar(state_.rot_end, state_.pos_end, feats_down_body_, world_lidar);
+         M3D rot_var = state_.cov.block<3, 3>(0, 0);
+@@ -615,6 +626,15 @@
+         // double t1 = omp_get_wtime();
+
+         BuildResidualListOMP(pv_list_, ptpl_list_);
++        if (initial && !restore && iterCount == 0) {
++            initial->in_place = one_step;
++            if (!one_step) {
++                initial->points = pv_list_;
++                initial->rows = ptpl_list_;
++            }
++            initial->ready = true;
++        }
++        }
+         proposed_rows_ = ptpl_list_.size();
+         supported_rows_ = 0;
+         for (auto &flag : history_flags_)
+@@ -837,6 +857,6 @@
+                 diagnostics.emit(102, iterCount, -1, std::move(queries));
+             }
+         }
+-        if (EKF_stop_flg)
++        if (one_step || EKF_stop_flg)
+             break;
+     }

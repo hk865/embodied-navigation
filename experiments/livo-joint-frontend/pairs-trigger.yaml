@@ -1,0 +1,4 @@
+rotate_noise: true
+positive_depth: true
+weak_only: true
+patch_trace: true

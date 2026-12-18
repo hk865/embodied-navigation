@@ -1,0 +1,125 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -86,6 +86,7 @@
+   src/revisit_gate.cpp
+   src/foreground_expansion.cpp
+   src/retirement.cpp
++  src/information_bound.cpp
+   src/joint_frontend.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -144,6 +144,9 @@
+     void updateStateInverse(cv::Mat img, int level);
+     void updateState(cv::Mat img, int level, bool score_only = false);
+     // 仅使用最终激光测量信息，前后三列分别为 IMU 右旋转与世界平移。
++    bool hold_image = false, limit_image = false;
++    int limited_count = 0;
++    double max_relative = 0;
+     int weak_policy = 0;
+     double weak_fraction = 0.65;
+     Eigen::Matrix<double, 6, 6> lidar_information = Eigen::Matrix<double, 6, 6>::Zero();
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -24,6 +24,7 @@
+     void snapshot(const LIVMapper& mapper);
+     double stamp_ = 0;
+     int dynamic_ = 0, stride_ = 1, scans_ = 0, visual_ = 0;
++    bool hold_ = false, limit_ = false;
+     bool support_ = false, reuse_ = false, once_ = false;
+     double uncertain_ = 0.25, fraction_ = 0.65;
+     double trial_m_ = 0, trial_rad_ = 0, gate_ms_ = 0, proposal_ms_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -66,6 +66,10 @@
+     fraction_ = node.declare_parameter<double>("experiment.fraction", .65);
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
++    const auto mode = node.declare_parameter<std::string>("experiment.photometric", "standard");
++    hold_ = mode == "off";
++    limit_ = mode == "bounded";
++    if (!hold_ && !limit_ && mode != "standard") throw std::invalid_argument("invalid photometric mode");
+     reuse_ = node.declare_parameter<bool>("experiment.reuse_initial", false);
+     once_ = node.declare_parameter<bool>("experiment.single_proposal", false);
+     if (visual_ < 0 || visual_ > 3 || dynamic_ < 0 || dynamic_ > 6 ||
+@@ -87,7 +91,7 @@
+     lidar_ << "time,points,stable,foreground,hidden,candidates,matched,supported,removed,weighted,"
+               "used_support,inserted,trial_rows,trial_m,trial_rad,gate_ms,proposal_ms,ev0,ev1,ev2,ev3,ev4,ev5\n";
+     image_ << "time,candidates,selected,rows,rejected,rejected_new,unsafe,fallback,lambda_min,"
+-              "lambda_max,initial_info,selected_info,updated\n";
++              "lambda_max,initial_info,selected_info,updated,limited,max_relative\n";
+     if (stride_) {
+         inserts_.exceptions(std::ios::badbit | std::ios::failbit);
+         planes_.exceptions(std::ios::badbit | std::ios::failbit);
+@@ -195,6 +199,8 @@
+         gate_ms_ += 1000 * (omp_get_wtime()-start);
+     }
+     if (m.img_en) {
++        m.vio_manager->hold_image = hold_;
++        m.vio_manager->limit_image = limit_;
+         m.vio_manager->weak_policy = visual_;
+         m.vio_manager->weak_fraction = fraction_;
+         m.vio_manager->lidar_information = map.measurement_info_;
+@@ -262,6 +268,6 @@
+            << v.weak_rows << ',' << v.weak_rejected << ',' << v.weak_rejected_new << ','
+            << v.weak_unsafe << ',' << v.weak_fallback << ',' << v.weak_lambda_min << ','
+            << v.weak_lambda_max << ',' << v.weak_info_all << ',' << v.weak_info_used << ','
+-           << v.last_frame_ekf_updated << '\n';
++           << v.last_frame_ekf_updated << ',' << v.limited_count << ',' << v.max_relative << '\n';
+ }
+ } // namespace joint_frontend
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -11,6 +11,7 @@
+ */
+
+ #include "vio.h"
++#include "information_bound.hpp"
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
+ #include <limits>
+@@ -1106,6 +1107,13 @@
+
+     weak_candidates = weak_selected = total_points;
+     weak_indices.clear();
++    if (hold_image) {
++        weak_selected = 0;
++        updateFrameState(*state);
++        return;
++    }
++    if (limit_image && inverse_composition_en)
++        throw std::invalid_argument("bound requires forward alignment");
+     if (!measurement_only && !inverse_composition_en) {
+         // 复用真实光度雅可比，只在当前先验处探测一遍，不实施更新。
+         G.setZero();
+@@ -2235,9 +2243,19 @@
+             H_T_H.setZero();
+             G.setZero();
+             H_T_H.block<7, 7>(0, 0) = H_sub_T * H_sub;
++            Eigen::VectorXd HTz = H_sub_T * z;
++            if (limit_image) {
++                livo_photo::Matrix normal = H_T_H.block<7, 7>(0, 0);
++                livo_photo::Vector gradient = HTz;
++                const double top = livo_photo::bound(state->cov.block<7,7>(0,0),
++                                                     img_point_cov, normal, gradient);
++                max_relative = std::max(max_relative, top);
++                limited_count += top > 1;
++                H_T_H.block<7, 7>(0, 0) = normal;
++                HTz = gradient;
++            }
+             MD(DIM_STATE, DIM_STATE) &&K_1 =
+                 (H_T_H + (state->cov / img_point_cov).inverse()).inverse();
+-            auto &&HTz = H_sub_T * z;
+             // K = K_1.block<DIM_STATE,6>(0,0) * H_sub_T;
+             auto vec = (*state_propagat) - (*state);
+             G.block<DIM_STATE, 7>(0, 0) = K_1.block<DIM_STATE, 7>(0, 0) * H_T_H.block<7, 7>(0, 0);
+@@ -2406,6 +2424,8 @@
+ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
+                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
+                               double img_time) {
++    limited_count = 0;
++    max_relative = 0;
+     last_frame_ekf_updated = false;
+     weak_candidates = weak_selected = weak_rows = weak_rejected = weak_rejected_new = 0;
+     weak_unsafe = weak_fallback = 0;

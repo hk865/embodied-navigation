@@ -1,0 +1,120 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -24,6 +24,7 @@
+     void snapshot(const LIVMapper& mapper);
+     double stamp_ = 0;
+     int dynamic_ = 0, stride_ = 1, scans_ = 0, visual_ = 0;
++    bool use_trigger_ = false, correct_covariance_ = false;
+     bool check_depth_ = false;
+     bool hold_ = false, limit_ = false;
+     bool support_ = false, reuse_ = false, once_ = false;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -66,6 +66,8 @@
+     fraction_ = node.declare_parameter<double>("experiment.fraction", .65);
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
++    use_trigger_ = node.declare_parameter<bool>("experiment.weak_only", false);
++    correct_covariance_ = node.declare_parameter<bool>("experiment.rotate_noise", false);
+     const auto mode = node.declare_parameter<std::string>("experiment.photometric", "standard");
+     check_depth_ = node.declare_parameter<bool>("experiment.positive_depth", false);
+     hold_ = mode == "off";
+@@ -90,7 +92,7 @@
+     csv(lidar_, "laser.csv");
+     csv(image_, "visual.csv");
+     lidar_ << "time,points,stable,foreground,hidden,candidates,matched,supported,removed,weighted,"
+-              "used_support,inserted,trial_rows,trial_m,trial_rad,gate_ms,proposal_ms,ev0,ev1,ev2,ev3,ev4,ev5\n";
++              "used_support,inserted,trial_rows,trial_m,trial_rad,gate_ms,proposal_ms,ev0,ev1,ev2,ev3,ev4,ev5,rx,ry,rz,tx,ty,tz\n";
+     image_ << "time,candidates,selected,rows,rejected,rejected_new,unsafe,fallback,lambda_min,"
+               "lambda_max,initial_info,selected_info,updated,limited,max_relative,negative_new,all_new,off_camera\n";
+     if (stride_) {
+@@ -117,6 +119,7 @@
+ void Session::estimate(LIVMapper& m) {
+     auto& map = *m.voxelmap_manager;
+     stamp_ = m.LidarMeasures.last_lio_update_time;
++    map.rotate_noise_ = correct_covariance_;
+     map.history_flags_.assign(map.feats_down_body_->size(),0);
+     map.use_support_ = support_;
+     map.uncertain_weight_ = uncertain_;
+@@ -200,6 +203,7 @@
+         gate_ms_ += 1000 * (omp_get_wtime()-start);
+     }
+     if (m.img_en) {
++        m.vio_manager->weak_only = use_trigger_;
+         m.vio_manager->require_positive = check_depth_;
+         m.vio_manager->hold_image = hold_;
+         m.vio_manager->limit_image = limit_;
+@@ -223,7 +227,8 @@
+     auto info = map.measurement_info_;
+     info.topRows<3>() /= 4;
+     info.leftCols<3>() /= 4;
+-    const auto ev = Eigen::SelfAdjointEigenSolver<decltype(info)>(info,Eigen::EigenvaluesOnly).eigenvalues();
++    const Eigen::SelfAdjointEigenSolver<decltype(info)> basis(info);
++    const auto& ev = basis.eigenvalues();
+     lidar_ << stamp_ << ',' << map.pv_list_.size() << ',' << stable << ',' << moving << ','
+            << hidden << ',' << map.proposed_rows_ << ',' << map.ptpl_list_.size() << ','
+            << map.supported_rows_ << ',' << (map.proposed_rows_ - map.ptpl_list_.size()) << ','
+@@ -231,6 +236,7 @@
+            << map.support_used_ << ',' << m._pv_list.size() << ',' << trial_rows_ << ','
+            << trial_m_ << ',' << trial_rad_ << ',' << gate_ms_ << ',' << proposal_ms_;
+     for (int k=0;k<6;k++) lidar_ << ',' << ev[k];
++    for (int k=0;k<6;k++) lidar_ << ',' << basis.eigenvectors()(k,0);
+     lidar_ << '\n';
+     if (!stride_ || scans_%stride_) return;
+     struct Sample {float x, y, z; uint32_t flags;};
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -234,6 +234,7 @@
+     std::vector<PointToPlane> ptpl_list_;
+     // 低两位分别表示稳定锚点与新前景。每轮重关联后再判定是否采用。
+     std::vector<unsigned char> history_flags_;
++    bool rotate_noise_ = false;
+     bool use_support_ = false, block_front_ = false;
+     double uncertain_weight_ = 0.25;
+     size_t supported_rows_ = 0, proposed_rows_ = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -616,8 +616,15 @@
+
+             M3D cov = body_cov_list_[i];
+             M3D point_crossmat = cross_mat_list_[i];
+-            cov = state_.rot_end * cov * state_.rot_end.transpose() +
+-                  (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
++            if (rotate_noise_) {
++                // 候选门的测量协方差按激光系、IMU 系、世界系变换，其他项保持原式。
++                const M3D r = state_.rot_end * extR_;
++                cov = r * cov * r.transpose() +
++                      (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
++            } else {
++                cov = state_.rot_end * cov * state_.rot_end.transpose() +
++                      (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
++            }
+             pv.var = cov;
+             pv.body_var = body_cov_list_[i];
+         }
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -145,6 +145,7 @@
+     void updateState(cv::Mat img, int level, bool score_only = false);
+     // 仅使用最终激光测量信息，前后三列分别为 IMU 右旋转与世界平移。
+     bool hold_image = false, limit_image = false;
++    bool weak_only = false;
+     bool require_positive = false;
+     int negative_new = 0, all_new = 0, off_camera = 0;
+     int limited_count = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1040,6 +1040,13 @@
+     }
+     const int keep = total_points < 16 ? total_points :
+         std::clamp(static_cast<int>(std::ceil(weak_fraction * total_points)), 1, total_points);
++    if (weak_only && weak_policy != 0 &&
++        !(weak_lambda_max>0 && weak_lambda_min<=.01*weak_lambda_max)) {
++        // 可观测性良好或激光测量谱不可用时不缩编原始光度候选。
++        weak_info_used = weak_info_all;
++        weak_fallback = 5;
++        return;
++    }
+     if (weak_policy == 0 || keep == total_points) {
+         weak_fallback = weak_policy != 0 && total_points < 16 ? 1 : 0;
+         weak_info_used = weak_info_all;

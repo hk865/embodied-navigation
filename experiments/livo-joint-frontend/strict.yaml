@@ -1,0 +1,5 @@
+rotate_noise: true
+positive_depth: true
+weak_only: true
+match_gain: true
+check_after: true

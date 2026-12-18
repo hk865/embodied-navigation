@@ -1,0 +1,102 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -46,6 +46,7 @@
+ # Dependencies
+ find_package(ament_cmake REQUIRED)
+ find_package(rclcpp REQUIRED)
++find_package(rosbag2_cpp REQUIRED)
+ find_package(std_msgs REQUIRED)
+ find_package(nlohmann_json REQUIRED)
+ find_package(geometry_msgs REQUIRED)
+@@ -81,6 +82,7 @@
+ # =============================================
+ add_library(fast_livo2_core SHARED
+   src/runner.cpp
++  src/joint_replay.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+   src/multicamera_native.cpp
+@@ -121,6 +123,7 @@
+ set(deps
+   std_msgs
+   rclcpp
++  rosbag2_cpp
+   geometry_msgs
+   nav_msgs
+   sensor_msgs
+--- a/third_party/fast_livo2/fast_livo2_core/src/runner.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/runner.cpp
+@@ -1,6 +1,7 @@
+ #include <fast_livo2_core/runner.hpp>
+
+ #include "LIVMapper.h"
++#include "joint_replay.hpp"
+ #include <csignal>
+ #include <atomic>
+
+@@ -24,7 +25,11 @@
+     image_transport::ImageTransport image_transport(core_node);
+     LIVMapper mapper(core_node, core_node->get_name());
+     mapper.initializeSubscribersAndPublishers(core_node, image_transport);
+-    mapper.run(core_node);
++    const auto input = node->declare_parameter<std::string>("experiment.mcap", "");
++    if (input.empty())
++        mapper.run(core_node);
++    else
++        livo_replay::run(mapper, input, node->declare_parameter<double>("experiment.seconds", 0.0));
+ }
+
+ } // namespace fast_livo2_core
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+@@ -18,6 +18,7 @@
+ #include "preprocess.h"
+ #include "ordered_ingress.h"
+ #include "pending_pair.h"
++#include "joint_replay.hpp"
+ #include "complete_scan.h"
+ #include "fast_livo2_core/backend/snapshot_bridge.hpp"
+ #include <thread>
+@@ -41,6 +42,7 @@
+   public:
+     LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
+     ~LIVMapper();
++    livo_replay::Recorder recorder;
+     // V17: receiver/decoder owns no estimator, map, sync buffer or diagnostics context.
+     struct IngressPacket {
+         uint64_t sequence = 0, source_ns = 0, receipt_wall_ns = 0, raw_enqueue_wall_ns = 0,
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -79,6 +79,8 @@
+     p_imu.reset(new ImuProcess());
+
+     readParameters(this->node);
++    if (this->node->declare_parameter<bool>("experiment.record", false))
++        recorder.open();
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+     pipeline_mode = option ? option : "serial";
+     if (pipeline_mode != "serial" && pipeline_mode != "rx_decode" && pipeline_mode != "staged")
+@@ -610,6 +612,8 @@
+         (pair_vio && pending_pair.phase != PendingLivoPair::VioSelected))
+         throw std::logic_error("LIVO pair IMU phase already consumed or not selected");
+     const bool initializing_before = p_imu->imu_need_init;
++    if (recorder.active())
++        recorder.window(*this, initializing_before);
+     if (pair_lio && initializing_before)
+         feats_undistort->clear(); // Initialization returns without replacing this output.
+     const bool sync_observe_initializing = fastlivo_sync::enabled() && initializing_before;
+@@ -2419,6 +2423,7 @@
+     }.dump();
+     post_vio_has_published_stamp = true;
+     post_vio_last_published_stamp_ns = source_ns;
++    recorder.pose(true, message, visual_update_applied);
+     pubPostVioOdometry->publish(message);
+     pubPostVioOdometryStatus->publish(status);
+ }
+@@ -2471,5 +2476,6 @@
+             createTransformStamped(transform, odomAftMapped.header.stamp, odom_frame, base_frame)));
+     }
+
++    recorder.pose(false, odomAftMapped, false);
+     pubOdomAftMapped->publish(odomAftMapped);
+ }

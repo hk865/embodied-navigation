@@ -1,0 +1,51 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -84,6 +84,7 @@
+   src/runner.cpp
+   src/joint_replay.cpp
+   src/revisit_gate.cpp
++  src/foreground_expansion.cpp
+   src/joint_frontend.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -1,5 +1,6 @@
+ #include "LIVMapper.h"
+ #include "joint_frontend.hpp"
++#include "foreground_expansion.hpp"
+ #include <Eigen/Eigenvalues>
+ #include <algorithm>
+ #include <array>
+@@ -65,7 +66,7 @@
+     fraction_ = node.declare_parameter<double>("experiment.fraction", .65);
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
+-    if (visual_ < 0 || visual_ > 2 || dynamic_ < 0 || dynamic_ > 3 ||
++    if (visual_ < 0 || visual_ > 3 || dynamic_ < 0 || dynamic_ > 4 ||
+         !(fraction_ > 0 && fraction_ <= 1) || !(uncertain_ >= 0 && uncertain_ <= 1) ||
+         stride_ < 0)
+         throw std::invalid_argument("invalid experiment parameters");
+@@ -91,7 +92,12 @@
+
+ void Session::query(VoxelMapManager& map) {
+     const double begin = omp_get_wtime();
+-    votes_ = history_.classify(origin(map),world(map,*map.feats_down_body_));
++    const auto points = world(map,*map.feats_down_body_);
++    votes_ = history_.classify(origin(map),points);
++    if (dynamic_ == 4 && trial_rows_) {
++        // 只在试配后扩展，不用传播位姿的临时结果再投票。
++        livo_revisit::expand_foreground(origin(map),points,votes_);
++    }
+     for (size_t i = 0; i < votes_.size(); ++i)
+         map.history_flags_[i] = unsigned(votes_[i].stable) | (unsigned(votes_[i].dynamic) << 1);
+     gate_ms_ += 1000 * (omp_get_wtime()-begin);
+@@ -164,7 +170,7 @@
+     m._pv_list.clear();
+     for (size_t i = 0; i < map.pv_list_.size(); ++i) {
+         auto& flags = map.history_flags_[i];
+-        if ((dynamic_ == 1 || dynamic_ == 3) && (flags & 2)) continue;
++        if ((dynamic_ == 1 || dynamic_ == 3 || dynamic_ == 4) && (flags & 2)) continue;
+         flags |= 8;
+         m._pv_list.push_back(map.pv_list_[i]);
+     }

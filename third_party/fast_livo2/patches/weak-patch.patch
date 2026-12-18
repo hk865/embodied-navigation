@@ -1,0 +1,313 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -18,6 +18,7 @@
+ #include <opencv2/imgproc/imgproc_c.h>
+ #include <pcl/filters/voxel_grid.h>
+ #include <set>
++#include <functional>
+ // FASTLIVO_DIAG_BEGIN metadata_include
+ #include <cstdint>
+ // FASTLIVO_DIAG_END metadata_include
+@@ -141,7 +142,18 @@
+     VIOManager();
+     ~VIOManager();
+     void updateStateInverse(cv::Mat img, int level);
+-    void updateState(cv::Mat img, int level);
++    void updateState(cv::Mat img, int level, bool score_only = false);
++    // 仅使用最终激光测量信息，前后三列分别为 IMU 右旋转与世界平移。
++    int weak_policy = 0;
++    double weak_fraction = 0.65;
++    Eigen::Matrix<double, 6, 6> lidar_information = Eigen::Matrix<double, 6, 6>::Zero();
++    std::function<bool(const Eigen::Vector3d &)> reject_world;
++    int weak_candidates = 0, weak_selected = 0, weak_rows = 0, weak_rejected = 0;
++    int weak_unsafe = 0, weak_fallback = 0, weak_rejected_new = 0;
++    double weak_lambda_min = 0, weak_lambda_max = 0, weak_info_all = 0, weak_info_used = 0;
++    // 只间接索引参与求解的测量，不缩短可维护的历史数组。
++    std::vector<int> weak_indices;
++    void chooseWeakPatches(const Eigen::MatrixXd &rows);
+     // True only for a retained, non-empty numerical EKF update in this frame.
+     bool last_frame_ekf_updated = false;
+     // Opt-in native four-view factor interface. Default path is unchanged.
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -14,6 +14,8 @@
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
+ #include <limits>
++#include <numeric>
++#include <Eigen/Eigenvalues>
+ // FASTLIVO_DIAG_END include
+
+ using namespace Eigen;
+@@ -528,6 +530,10 @@
+                     // FASTLIVO_DIAG_END candidate_fov
+
+                     // cv::circle(img_cp, cv::Point2f(pc[0], pc[1]), 3, cv::Scalar(0, 255, 255), -1, 8);
++                    if (reject_world && reject_world(pt->pos_)) {
++                        ++weak_rejected;
++                        continue;
++                    }
+                     voxel_in_fov = true;
+                     int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
+                                 static_cast<int>(pc[0] / grid_size);
+@@ -630,6 +636,10 @@
+                             // cv::circle(img_cp, cv::Point2f(pc[0], pc[1]), 3, cv::Scalar(255, 255, 0), -1, 8);
+                             // sub_map_ray_fov.push_back(pt);
+
++                            if (reject_world && reject_world(pt->pos_)) {
++                                ++weak_rejected;
++                                continue;
++                            }
+                             voxel_in_fov = true;
+                             int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
+                                         static_cast<int>(pc[0] / grid_size);
+@@ -927,6 +937,58 @@
+     // "<<t_5<<endl;
+ }
+
++void VIOManager::chooseWeakPatches(const Eigen::MatrixXd &rows) {
++    // 4 米处旋转和平移造成同量级位移，沿用预登记的扰动尺度。
++    Eigen::Matrix<double, 6, 1> scale;
++    scale << 0.25, 0.25, 0.25, 1.0, 1.0, 1.0;
++    const Eigen::MatrixXd normalized = scale.asDiagonal() *
++        (0.5 * (lidar_information + lidar_information.transpose())) * scale.asDiagonal();
++    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> spectrum(normalized);
++    std::vector<double> scores(total_points, 0.0);
++    if (spectrum.info() == Eigen::Success) {
++        weak_lambda_min = spectrum.eigenvalues()(0);
++        weak_lambda_max = spectrum.eigenvalues()(5);
++        int dim = 1;
++        while (dim < 6 && spectrum.eigenvalues()(dim) <= 0.01 * weak_lambda_max)
++            ++dim;
++        const Eigen::MatrixXd basis = scale.asDiagonal() * spectrum.eigenvectors().leftCols(dim);
++        const Eigen::MatrixXd projected = rows.leftCols(6) * basis;
++        for (int i = 0; i < total_points; ++i) {
++            const auto block = projected.middleRows(i * patch_size_total, patch_size_total);
++            const auto exposure = rows.col(6).segment(i * patch_size_total, patch_size_total);
++            double energy = block.squaredNorm();
++            if (exposure_estimate_en && exposure.squaredNorm() > 0)
++                energy -= (exposure.transpose() * block).squaredNorm() / exposure.squaredNorm();
++            scores[i] = std::max(0.0, energy) / img_point_cov;
++            weak_info_all += scores[i];
++        }
++    }
++    const int keep = total_points < 16 ? total_points :
++        std::clamp(static_cast<int>(std::ceil(weak_fraction * total_points)), 1, total_points);
++    if (weak_policy == 0 || keep == total_points) {
++        weak_fallback = weak_policy != 0 && total_points < 16 ? 1 : 0;
++        weak_info_used = weak_info_all;
++        return;
++    }
++    weak_selected = keep;
++    if (weak_policy == 2 && weak_lambda_max > 0 && weak_info_all > 0) {
++        weak_indices.resize(total_points);
++        std::iota(weak_indices.begin(), weak_indices.end(), 0);
++        std::stable_sort(weak_indices.begin(), weak_indices.end(),
++                         [&](int a, int b) { return scores[a] > scores[b]; });
++        weak_indices.resize(keep);
++        std::sort(weak_indices.begin(), weak_indices.end());
++    } else {
++        // 候选本身按图像网格行优先排列，按相同名额取等间距区间中点。
++        if (weak_policy == 2)
++            weak_fallback = weak_lambda_max > 0 ? 3 : 2;
++        for (int i = 0; i < keep; ++i)
++            weak_indices.push_back(static_cast<int>((i + 0.5) * total_points / keep));
++    }
++    for (int i : weak_indices)
++        weak_info_used += scores[i];
++}
++
+ void VIOManager::computeJacobianAndUpdateEKF(cv::Mat img) {
+     // FASTLIVO_DIAG_BEGIN frame_cov_before
+     auto &diag_log = fastlivo_diag::Logger::instance();
+@@ -956,6 +1018,13 @@
+     if (total_points == 0)
+         return;
+
++    weak_candidates = weak_selected = total_points;
++    weak_indices.clear();
++    if (!measurement_only && !inverse_composition_en) {
++        // 复用真实光度雅可比，只在当前先验处探测一遍，不实施更新。
++        G.setZero();
++        updateState(img, 0, true);
++    }
+     compute_jacobian_time = update_ekf_time = 0.0;
+
+     for (int level = patch_pyrimid_level - 1; level >= 0; level--) {
+@@ -1004,6 +1073,10 @@
+             int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
+                         static_cast<int>(pc[0] / grid_size);
+
++            if (reject_world && reject_world(pt)) {
++                ++weak_rejected_new;
++                continue;
++            }
+             if (grid_num[index] != TYPE_MAP) {
+                 float cur_value = vk::shiTomasiScore(img, pc[0], pc[1]);
+                 // if (cur_value < 5) continue;
+@@ -1028,6 +1101,10 @@
+             int index = static_cast<int>(pc[1] / grid_size) * grid_n_width +
+                         static_cast<int>(pc[0] / grid_size);
+
++            if (reject_world && reject_world(pt)) {
++                ++weak_rejected_new;
++                continue;
++            }
+             if (grid_num[index] != TYPE_MAP) {
+                 float cur_value = vk::shiTomasiScore(img, pc[0], pc[1]);
+                 if (cur_value > scan_value[index]) {
+@@ -1847,15 +1924,16 @@
+     last_frame_ekf_updated = last_frame_ekf_updated || retained_level_update;
+ }
+
+-void VIOManager::updateState(cv::Mat img, int level) {
++void VIOManager::updateState(cv::Mat img, int level, bool score_only) {
++    const int active = weak_indices.empty() ? total_points : static_cast<int>(weak_indices.size());
+     // FASTLIVO_DIAG_BEGIN iter_init_updateState
+     auto &diag_log = fastlivo_diag::Logger::instance();
+     const bool diag_enabled = diag_log.detail();
+-    if (diag_enabled && total_points == 0)
++    if (diag_enabled && active == 0)
+         diag_log.emit(201, -1, level, std::vector<double>{0.0, 7.0, 3.0});
+     // FASTLIVO_DIAG_END iter_init_updateState
+
+-    if (total_points == 0)
++    if (active == 0)
+         return;
+     StatesGroup old_state = (*state);
+     bool retained_level_update = false, old_state_had_update = false;
+@@ -1865,7 +1943,7 @@
+     bool EKF_end = false;
+     float last_error = std::numeric_limits<float>::max();
+
+-    const int H_DIM = total_points * patch_size_total;
++    const int H_DIM = active * patch_size_total;
+     z.resize(H_DIM);
+     z.setZero();
+     H_sub.resize(H_DIM, 7);
+@@ -1882,14 +1960,15 @@
+
+         float error = 0.0;
+         // Independent patch slots; serial i-order aggregation preserves float rounding.
+-        std::vector<float> patch_errors(total_points, 0.0f);
+-        std::vector<int> patch_measurements(total_points, 0);
++        std::vector<float> patch_errors(active, 0.0f);
++        std::vector<int> patch_measurements(active, 0);
+         int n_meas = 0;
+ #ifdef V16_VIO_PATCH_THREADS
+ #pragma omp parallel for schedule(static)                                                          \
+-    num_threads(V16_VIO_PATCH_THREADS) if (total_points >= V16_VIO_PATCH_MIN_POINTS)
++    num_threads(V16_VIO_PATCH_THREADS) if (active >= V16_VIO_PATCH_MIN_POINTS)
+ #endif
+-        for (int i = 0; i < total_points; i++) {
++        for (int i = 0; i < active; i++) {
++            const int src = weak_indices.empty() ? i : weak_indices[i];
+             // printf("thread is %d, i=%d, i address is %p\n", omp_get_thread_num(), i, &i);
+             MD(1, 2) Jimg;
+             MD(2, 3) Jdpi;
+@@ -1897,18 +1976,25 @@
+
+             float patch_error = 0.0;
+             int patch_measurement_count = 0;
+-            int search_level = visual_submap->search_levels[i];
++            int search_level = visual_submap->search_levels[src];
+             int pyramid_level = level + search_level;
+             int scale = (1 << pyramid_level);
+             float inv_scale = 1.0f / scale;
+
+-            VisualPoint *pt = visual_submap->voxel_points[i];
++            VisualPoint *pt = visual_submap->voxel_points[src];
+
+             if (pt == nullptr)
+                 continue;
+
+             V3D pf = Rcw * pt->pos_ + Pcw;
++            if (!(pf.z() > 0.0))
++                continue;
+             V2D pc = cam->world2cam(pf);
++            // 最粗层叠加搜索尺度时，固定边界不足以保护中心差分的两侧邻居。
++            const int margin = (patch_size_half + 1) * scale;
++            if (!pc.allFinite() || pc.x() < margin || pc.y() < margin ||
++                pc.x() >= img.cols || pc.y() >= img.rows)
++                continue;
+
+             computeProjectionJacobian(pf, Jdpi);
+             M3D p_hat;
+@@ -1918,6 +2004,9 @@
+             float v_ref = pc[1];
+             int u_ref_i = floorf(pc[0] / scale) * scale;
+             int v_ref_i = floorf(pc[1] / scale) * scale;
++            if (u_ref_i < margin || v_ref_i < margin ||
++                u_ref_i + margin >= img.cols || v_ref_i + margin >= img.rows)
++                continue;
+             float subpix_u_ref = (u_ref - u_ref_i) / scale;
+             float subpix_v_ref = (v_ref - v_ref_i) / scale;
+             float w_ref_tl = (1.0 - subpix_u_ref) * (1.0 - subpix_v_ref);
+@@ -1925,8 +2014,8 @@
+             float w_ref_bl = (1.0 - subpix_u_ref) * subpix_v_ref;
+             float w_ref_br = subpix_u_ref * subpix_v_ref;
+
+-            vector<float> P = visual_submap->warp_patch[i];
+-            double inv_ref_expo = visual_submap->inv_expo_list[i];
++            vector<float> P = visual_submap->warp_patch[src];
++            double inv_ref_expo = visual_submap->inv_expo_list[src];
+             // ROS_ERROR("inv_ref_expo: %.3lf, state->inv_expo_time: %.3lf\n", inv_ref_expo, state->inv_expo_time);
+
+             for (int x = 0; x < patch_size; x++) {
+@@ -1975,19 +2064,33 @@
+                     }
+                 }
+             }
+-            visual_submap->errors[i] = patch_error;
++            if (!score_only)
++                visual_submap->errors[src] = patch_error;
+             patch_errors[i] = patch_error;
+             patch_measurements[i] = patch_measurement_count;
+         }
+
+-        for (int i = 0; i < total_points; i++) {
+-            // Keep the original nullptr continue and original float addition order.
+-            if (visual_submap->voxel_points[i] == nullptr)
++        for (int i = 0; i < active; i++) {
++            if (patch_measurements[i] == 0) {
++                // 重投影后越界的块不得沿用上一轮的旧行。
++                H_sub.middleRows(i * patch_size_total, patch_size_total).setZero();
++                z.segment(i * patch_size_total, patch_size_total).setZero();
++                if (!score_only)
++                    ++weak_unsafe;
+                 continue;
++            }
+             error += patch_errors[i];
+             n_meas += patch_measurements[i];
+         }
+
++        if (score_only) {
++            chooseWeakPatches(H_sub);
++            return;
++        }
++        if (level == 0 && iteration == 0)
++            weak_rows = n_meas;
++        if (n_meas == 0)
++            break;
+         error = error / n_meas;
+
+         compute_jacobian_time += omp_get_wtime() - t1;
+@@ -2018,7 +2121,7 @@
+             diag_record = {0.0,
+                            7.0,
+                            0.0,
+-                           static_cast<double>(total_points),
++                           static_cast<double>(active),
+                            static_cast<double>(n_meas),
+                            img_point_cov,
+                            static_cast<double>(last_error),
+@@ -2218,5 +2321,9 @@
+                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
+                               double img_time) {
+     last_frame_ekf_updated = false;
++    weak_candidates = weak_selected = weak_rows = weak_rejected = weak_rejected_new = 0;
++    weak_unsafe = weak_fallback = 0;
++    weak_lambda_min = weak_lambda_max = weak_info_all = weak_info_used = 0;
++    weak_indices.clear();
+     measurement_information.setZero(); measurement_gradient.setZero();
+     measurement_pixels = 0; measurement_mse = 0.;

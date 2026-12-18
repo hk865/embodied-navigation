@@ -1,0 +1,109 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -36,6 +36,7 @@
+     std::vector<livo_revisit::Evidence> votes_;
+     std::vector<float> occlusion_;
+     Retirement removal_;
++    std::ofstream patch_samples_;
+     std::ofstream check_;
+     std::ofstream lidar_, image_, inserts_, planes_;
+ };
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -162,6 +162,10 @@
+     double weak_lambda_min = 0, weak_lambda_max = 0, weak_info_all = 0, weak_info_used = 0;
+     // 只间接索引参与求解的测量，不缩短可维护的历史数组。
+     std::vector<int> weak_indices;
++    std::ofstream* patch_samples = nullptr;
++    double sample_stamp = 0;
++    std::vector<double> initial_scores;
++    void recordPatches(const Eigen::MatrixXd& rows, const Eigen::VectorXd& z);
+     void chooseWeakPatches(const Eigen::MatrixXd &rows);
+     // True only for a retained, non-empty numerical EKF update in this frame.
+     bool last_frame_ekf_updated = false;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -82,6 +82,10 @@
+         stride_ < 0)
+         throw std::invalid_argument("invalid experiment parameters");
+     if (!m.recorder.active()) return;
++    if (node.declare_parameter<bool>("experiment.patch_trace",false)) {
++        patch_samples_.exceptions(std::ios::badbit|std::ios::failbit);
++        patch_samples_.open("patches.bin",std::ios::binary);
++    }
+     auto csv = [](std::ofstream& s, const char* name) {
+         s.exceptions(std::ios::badbit | std::ios::failbit);
+         s.open(name);
+@@ -206,6 +210,10 @@
+     }
+     if (m.img_en) {
+         m.vio_manager->weak_only = use_trigger_;
++        if (patch_samples_.is_open()) {
++            m.vio_manager->patch_samples = &patch_samples_;
++            m.vio_manager->sample_stamp = stamp_;
++        }
+         m.vio_manager->match_gain = match_gain_;
+         m.vio_manager->check_after = check_after_;
+         m.vio_manager->require_positive = check_depth_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1012,6 +1012,43 @@
+ } // 匿名命名空间
+
+
++// 只在已得到本帧实际选块之后记录，用外部留出法比较相同候选的线性预测。
++void VIOManager::recordPatches(const Eigen::MatrixXd& rows, const Eigen::VectorXd& z) {
++    std::vector<double> out{sample_stamp,double(total_points),double(weak_selected),
++                            double(weak_fallback),double(patch_size_total),img_point_cov};
++    out.reserve(91+60*total_points);
++    for (int i=0;i<7;++i)
++        for (int j=0;j<7;++j) out.push_back(state->cov(i,j));
++    for (int i=0;i<6;++i)
++        for (int j=0;j<6;++j) out.push_back(lidar_information(i,j));
++    std::vector<int> picked(total_points,weak_indices.empty());
++    for (int i: weak_indices) picked[i]=1;
++    for (int i=0; i<total_points; ++i) {
++        const auto* pt=visual_submap->voxel_points[i];
++        int fold=-1;
++        if (pt) {
++            const V3D q=Rcw*pt->pos_+Pcw;
++            if (q.z()>0.) {
++                const V2D px=cam->world2cam(q);
++                if (px.allFinite() && px.minCoeff()>=0 && px.x()<width && px.y()<height)
++                    fold=(int(px.x()/64.)+2*int(px.y()/64.))%5;
++            }
++        }
++        out.push_back(initial_scores[i]);
++        out.push_back(picked[i]);
++        out.push_back(fold);
++        const auto J=rows.middleRows(i*patch_size_total,patch_size_total);
++        const auto r=z.segment(i*patch_size_total,patch_size_total);
++        const Eigen::Matrix<double,7,7> H=(J.transpose()*J)/img_point_cov;
++        const Eigen::Matrix<double,7,1> g=(J.transpose()*r)/img_point_cov;
++        for (int a=0; a<7; ++a)
++            for (int b=0; b<7; ++b) out.push_back(H(a,b));
++        out.insert(out.end(),g.data(),g.data()+7);
++        out.push_back(r.squaredNorm()/img_point_cov);
++    }
++    patch_samples->write(reinterpret_cast<const char*>(out.data()),out.size()*sizeof(double));
++}
++
+ void VIOManager::chooseWeakPatches(const Eigen::MatrixXd &rows) {
+     // 4 米处旋转和平移造成同量级位移，沿用预登记的扰动尺度。
+     Eigen::Matrix<double, 6, 1> scale;
+@@ -1038,6 +1075,7 @@
+             weak_info_all += scores[i];
+         }
+     }
++    if (patch_samples) initial_scores = scores;
+     const int keep = total_points < 16 ? total_points :
+         std::clamp(static_cast<int>(std::ceil(weak_fraction * total_points)), 1, total_points);
+     if (weak_only && weak_policy != 0 &&
+@@ -2219,6 +2257,7 @@
+
+         if (score_only) {
+             chooseWeakPatches(H_sub);
++            if (patch_samples) recordPatches(H_sub,z);
+             return;
+         }
+         if (level == 0 && iteration == 0)

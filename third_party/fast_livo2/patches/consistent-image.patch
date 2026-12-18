@@ -1,0 +1,148 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -26,6 +26,7 @@
+     int dynamic_ = 0, stride_ = 1, scans_ = 0, visual_ = 0;
+     bool use_trigger_ = false, correct_covariance_ = false;
+     bool check_depth_ = false;
++    bool match_gain_ = false, check_after_ = false;
+     bool hold_ = false, limit_ = false;
+     bool support_ = false, reuse_ = false, once_ = false;
+     double uncertain_ = 0.25, fraction_ = 0.65;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -147,6 +147,9 @@
+     bool hold_image = false, limit_image = false;
+     bool weak_only = false;
+     bool require_positive = false;
++    bool match_gain = false, check_after = false;
++    int rollbacks = 0, altered = 0, leftover = 0;
++    int negative_old = 0, outside_old = 0, unused = 0, requested = 0;
+     int negative_new = 0, all_new = 0, off_camera = 0;
+     int limited_count = 0;
+     double max_relative = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -69,6 +69,8 @@
+     use_trigger_ = node.declare_parameter<bool>("experiment.weak_only", false);
+     correct_covariance_ = node.declare_parameter<bool>("experiment.rotate_noise", false);
+     const auto mode = node.declare_parameter<std::string>("experiment.photometric", "standard");
++    match_gain_ = node.declare_parameter<bool>("experiment.match_gain", false);
++    check_after_ = node.declare_parameter<bool>("experiment.check_after", false);
+     check_depth_ = node.declare_parameter<bool>("experiment.positive_depth", false);
+     hold_ = mode == "off";
+     limit_ = mode == "bounded";
+@@ -94,7 +96,7 @@
+     lidar_ << "time,points,stable,foreground,hidden,candidates,matched,supported,removed,weighted,"
+               "used_support,inserted,trial_rows,trial_m,trial_rad,gate_ms,proposal_ms,ev0,ev1,ev2,ev3,ev4,ev5,rx,ry,rz,tx,ty,tz\n";
+     image_ << "time,candidates,selected,rows,rejected,rejected_new,unsafe,fallback,lambda_min,"
+-              "lambda_max,initial_info,selected_info,updated,limited,max_relative,negative_new,all_new,off_camera\n";
++              "lambda_max,initial_info,selected_info,updated,limited,max_relative,negative_new,all_new,off_camera,rollbacks,altered,leftover,requested,negative_old,outside_old,unused\n";
+     if (stride_) {
+         inserts_.exceptions(std::ios::badbit | std::ios::failbit);
+         planes_.exceptions(std::ios::badbit | std::ios::failbit);
+@@ -204,6 +206,8 @@
+     }
+     if (m.img_en) {
+         m.vio_manager->weak_only = use_trigger_;
++        m.vio_manager->match_gain = match_gain_;
++        m.vio_manager->check_after = check_after_;
+         m.vio_manager->require_positive = check_depth_;
+         m.vio_manager->hold_image = hold_;
+         m.vio_manager->limit_image = limit_;
+@@ -277,6 +281,8 @@
+            << v.weak_unsafe << ',' << v.weak_fallback << ',' << v.weak_lambda_min << ','
+            << v.weak_lambda_max << ',' << v.weak_info_all << ',' << v.weak_info_used << ','
+            << v.last_frame_ekf_updated << ',' << v.limited_count << ',' << v.max_relative
+-           << ',' << v.negative_new << ',' << v.all_new << ',' << v.off_camera << '\n';
++           << ',' << v.negative_new << ',' << v.all_new << ',' << v.off_camera
++           << ',' << v.rollbacks << ',' << v.altered << ',' << v.leftover << ',' << v.requested
++           << ',' << v.negative_old << ',' << v.outside_old << ',' << v.unused << '\n';
+ }
+ } // namespace joint_frontend
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1135,7 +1135,10 @@
+         } else
+             updateState(img, level);
+     }
+-    if (!measurement_only) state->cov -= G * state->cov;
++    if (!measurement_only) {
++        if (!inverse_composition_en && !last_frame_ekf_updated && !G.isZero(0.)) ++leftover;
++        state->cov -= G * state->cov;
++    }
+     // FASTLIVO_DIAG_BEGIN frame_cov_after
+     if (diag_log.detail()) {
+         fastlivo_diag::append(diag_frame_cov, state->cov);
+@@ -1317,8 +1320,6 @@
+         V2D pc(new_frame_->w2c(pt->pos_));
+         bool add_flag = false;
+
+-        float *patch_temp = new float[patch_size_total];
+-        getImagePatch(img, pc, patch_temp, 0);
+         // TODO: condition: distance and view_angle
+         // Step 1: time
+         Feature *last_feature = pt->obs_.back();
+@@ -1342,6 +1343,17 @@
+         // ... or when the projection shifted more than 40 px.
+         if (pixel_dist > 40)
+             add_flag = true;
++        if (add_flag) {
++            ++requested;
++            const auto q = new_frame_->w2f(pt->pos_);
++            const bool front = q.allFinite() && q.z()>0.;
++            const bool inside = pc.allFinite() && pc.x()>=patch_size_half && pc.y()>=patch_size_half &&
++                pc.x()<img.cols-patch_size_half && pc.y()<img.rows-patch_size_half;
++            negative_old += !front;
++            outside_old += !inside;
++            // 未获得有效新参考时也不能提前删掉最旧的参考。
++            if (check_after && !(front && inside)) continue;
++        } else ++unused;
+
+         // Maintain the size of 3D point observation features.
+         if (pt->obs_.size() >= 30) {
+@@ -1351,6 +1363,9 @@
+             // cout<<"pt->obs_.size() exceed 20 !!!!!!"<<endl;
+         }
+         if (add_flag) {
++            // 只有 Feature 接管所有权时才分配图块。
++            float *patch_temp = new float[patch_size_total];
++            getImagePatch(img, pc, patch_temp, 0);
+             update_num += 1;
+             update_flag[i] = 1;
+             Vector3d f = cam->cam2world(pc);
+@@ -2052,6 +2067,9 @@
+     if (active == 0)
+         return;
+     StatesGroup old_state = (*state);
++    // 多层共享测量。每一级的初值继承上一级最后保留的增益。
++    decltype(G) old_gain = decltype(G)::Zero();
++    if (!measurement_only) old_gain = G;
+     bool retained_level_update = false, old_state_had_update = false;
+
+     VectorXd z;
+@@ -2254,6 +2272,7 @@
+         // FASTLIVO_DIAG_END iteration_before_updateState
+         if (error <= last_error) {
+             old_state = (*state);
++            old_gain = G;
+             old_state_had_update = retained_level_update;
+             last_error = error;
+
+@@ -2305,6 +2324,9 @@
+                 EKF_end = true;
+         } else {
+             (*state) = old_state;
++            ++rollbacks;
++            altered += (G-old_gain).squaredNorm()>0.;
++            if (match_gain) G=old_gain;
+             retained_level_update = old_state_had_update;
+             // FASTLIVO_DIAG_BEGIN iteration_rollback_updateState
+             if (diag_enabled) {
+@@ -2447,6 +2469,7 @@
+                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
+                               double img_time) {
+     all_new = negative_new = off_camera = 0;
++    rollbacks = altered = leftover = requested = negative_old = outside_old = unused = 0;
+     limited_count = 0;
+     max_relative = 0;
+     last_frame_ekf_updated = false;

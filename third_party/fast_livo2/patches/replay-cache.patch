@@ -1,0 +1,18 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/runner.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/runner.cpp
+@@ -21,6 +21,15 @@
+ // this call blocks for the whole mapping session (until the node shuts down or
+ // mapping_stop_requested() becomes true).
+ void run_mapping(const std::shared_ptr<rclcpp::Node> &node) {
++    // 复验时可指定同一套乘法分块参数，避免异构处理器改变浮点累加顺序。
++    const auto sizes = node->declare_parameter<std::vector<int64_t>>(
++        "experiment.gemm_cache_kib", std::vector<int64_t>{});
++    if (!sizes.empty()) {
++        if (sizes.size() != 3 || !(0 < sizes[0] && sizes[0] <= sizes[1] && sizes[1] <= sizes[2]
++                                  && sizes[2] <= 1048576))
++            throw std::invalid_argument("invalid cache settings");
++        Eigen::setCpuCacheSizes(1024*sizes[0],1024*sizes[1],1024*sizes[2]);
++    }
+     auto core_node = node;
+     image_transport::ImageTransport image_transport(core_node);
+     LIVMapper mapper(core_node, core_node->get_name());

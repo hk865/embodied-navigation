@@ -1,0 +1,114 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
+@@ -145,6 +145,8 @@
+     void updateState(cv::Mat img, int level, bool score_only = false);
+     // 仅使用最终激光测量信息，前后三列分别为 IMU 右旋转与世界平移。
+     bool hold_image = false, limit_image = false;
++    bool require_positive = false;
++    int negative_new = 0, all_new = 0, off_camera = 0;
+     int limited_count = 0;
+     double max_relative = 0;
+     int weak_policy = 0;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -24,6 +24,7 @@
+     void snapshot(const LIVMapper& mapper);
+     double stamp_ = 0;
+     int dynamic_ = 0, stride_ = 1, scans_ = 0, visual_ = 0;
++    bool check_depth_ = false;
+     bool hold_ = false, limit_ = false;
+     bool support_ = false, reuse_ = false, once_ = false;
+     double uncertain_ = 0.25, fraction_ = 0.65;
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -67,6 +67,7 @@
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
+     const auto mode = node.declare_parameter<std::string>("experiment.photometric", "standard");
++    check_depth_ = node.declare_parameter<bool>("experiment.positive_depth", false);
+     hold_ = mode == "off";
+     limit_ = mode == "bounded";
+     if (!hold_ && !limit_ && mode != "standard") throw std::invalid_argument("invalid photometric mode");
+@@ -91,7 +92,7 @@
+     lidar_ << "time,points,stable,foreground,hidden,candidates,matched,supported,removed,weighted,"
+               "used_support,inserted,trial_rows,trial_m,trial_rad,gate_ms,proposal_ms,ev0,ev1,ev2,ev3,ev4,ev5\n";
+     image_ << "time,candidates,selected,rows,rejected,rejected_new,unsafe,fallback,lambda_min,"
+-              "lambda_max,initial_info,selected_info,updated,limited,max_relative\n";
++              "lambda_max,initial_info,selected_info,updated,limited,max_relative,negative_new,all_new,off_camera\n";
+     if (stride_) {
+         inserts_.exceptions(std::ios::badbit | std::ios::failbit);
+         planes_.exceptions(std::ios::badbit | std::ios::failbit);
+@@ -199,6 +200,7 @@
+         gate_ms_ += 1000 * (omp_get_wtime()-start);
+     }
+     if (m.img_en) {
++        m.vio_manager->require_positive = check_depth_;
+         m.vio_manager->hold_image = hold_;
+         m.vio_manager->limit_image = limit_;
+         m.vio_manager->weak_policy = visual_;
+@@ -268,6 +270,7 @@
+            << v.weak_rows << ',' << v.weak_rejected << ',' << v.weak_rejected_new << ','
+            << v.weak_unsafe << ',' << v.weak_fallback << ',' << v.weak_lambda_min << ','
+            << v.weak_lambda_max << ',' << v.weak_info_all << ',' << v.weak_info_used << ','
+-           << v.last_frame_ekf_updated << ',' << v.limited_count << ',' << v.max_relative << '\n';
++           << v.last_frame_ekf_updated << ',' << v.limited_count << ',' << v.max_relative
++           << ',' << v.negative_new << ',' << v.all_new << ',' << v.off_camera << '\n';
+ }
+ } // namespace joint_frontend
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1152,6 +1152,17 @@
+
+     if (pg.size() <= 10)
+         return;
++    auto candidate_pixel = [&](const V3D& point, V2D& pixel) {
++        const V3D q = new_frame_->w2f(point);
++        if (require_positive && (!(q.z() > 0.) || !q.allFinite())) {
++            ++off_camera;
++            return false;
++        }
++        pixel = new_frame_->cam_->world2cam(q);
++        if (require_positive && (!(pixel.x() >= 0. && pixel.x() < width &&
++                                   pixel.y() >= 0. && pixel.y() < height))) return false;
++        return true;
++    };
+
+     // double t0 = omp_get_wtime();
+     for (int i = 0; i < pg.size(); i++) {
+@@ -1159,7 +1170,8 @@
+             continue;
+
+         V3D pt = pg[i].point_w;
+-        V2D pc(new_frame_->w2c(pt));
++        V2D pc;
++        if (!candidate_pixel(pt, pc)) continue;
+
+         if (new_frame_->cam_->isInFrame(pc.cast<int>(),
+                                         border)) // 20px is the patch size in the matcher
+@@ -1187,7 +1199,8 @@
+
+     for (int j = 0; j < visual_submap->add_from_voxel_map.size(); j++) {
+         V3D pt = visual_submap->add_from_voxel_map[j].point_w;
+-        V2D pc(new_frame_->w2c(pt));
++        V2D pc;
++        if (!candidate_pixel(pt, pc)) continue;
+
+         if (new_frame_->cam_->isInFrame(pc.cast<int>(),
+                                         border)) // 20px is the patch size in the matcher
+@@ -1230,6 +1243,8 @@
+             float *patch = new float[patch_size_total];
+             getImagePatch(img, pc, patch, 0);
+
++            ++all_new;
++            negative_new += !(new_frame_->w2f(pt).z() > 0.);
+             VisualPoint *pt_new = new VisualPoint(pt);
+
+             Vector3d f = cam->cam2world(pc);
+@@ -2424,6 +2439,7 @@
+ void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg,
+                               const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map,
+                               double img_time) {
++    all_new = negative_new = off_camera = 0;
+     limited_count = 0;
+     max_relative = 0;
+     last_frame_ekf_updated = false;

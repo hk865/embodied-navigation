@@ -1,0 +1,89 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -85,6 +85,7 @@
+   src/joint_replay.cpp
+   src/revisit_gate.cpp
+   src/foreground_expansion.cpp
++  src/retirement.cpp
+   src/joint_frontend.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/joint_frontend.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "revisit_gate.hpp"
++#include "retirement.hpp"
+ #include <cstdint>
+ #include <fstream>
+
+@@ -30,6 +31,8 @@
+     livo_revisit::Gate history_;
+     std::vector<livo_revisit::Evidence> votes_;
+     std::vector<float> occlusion_;
++    Retirement removal_;
++    std::ofstream check_;
+     std::ofstream lidar_, image_, inserts_, planes_;
+ };
+ } // namespace joint_frontend
+--- a/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/joint_frontend.cpp
+@@ -66,7 +66,7 @@
+     fraction_ = node.declare_parameter<double>("experiment.fraction", .65);
+     uncertain_ = node.declare_parameter<double>("experiment.uncertain", .25);
+     stride_ = node.declare_parameter<int>("experiment.map_stride", 1);
+-    if (visual_ < 0 || visual_ > 3 || dynamic_ < 0 || dynamic_ > 4 ||
++    if (visual_ < 0 || visual_ > 3 || dynamic_ < 0 || dynamic_ > 6 ||
+         !(fraction_ > 0 && fraction_ <= 1) || !(uncertain_ >= 0 && uncertain_ <= 1) ||
+         stride_ < 0)
+         throw std::invalid_argument("invalid experiment parameters");
+@@ -76,6 +76,10 @@
+         s.open(name);
+         s << std::setprecision(17);
+     };
++    if (dynamic_ >= 5) {
++        csv(check_, "retirement.csv");
++        check_ << "time,probed,changed,frozen,rebuilt\n";
++    }
+     csv(lidar_, "laser.csv");
+     csv(image_, "visual.csv");
+     lidar_ << "time,points,stable,foreground,hidden,candidates,matched,supported,removed,weighted,"
+@@ -113,7 +117,7 @@
+     gate_ms_ = trial_m_ = trial_rad_ = proposal_ms_ = 0;
+     trial_rows_ = 0;
+     if (support_) query(map);
+-    if (dynamic_) {
++    if (dynamic_ && dynamic_ != 6) {
+         // 试配的唯一消费者是射线验证，不将试配协方差当作下一次更新的先验。
+         const double start = omp_get_wtime();
+         map.StateEstimation(m.state_propagat);
+@@ -131,7 +135,7 @@
+ void Session::project_mask(const LIVMapper& m) {
+     auto& v = *m.vio_manager;
+     v.reject_world = {};
+-    if (!dynamic_ || dynamic_ == 3) return;
++    if (!dynamic_ || dynamic_ == 3 || dynamic_ == 6) return;
+     const auto& map = *m.voxelmap_manager;
+     const M3D rcw = v.Rci * m._state.rot_end.transpose();
+     const Vec tcw = v.Pci - rcw * m._state.pos_end;
+@@ -170,12 +174,18 @@
+     m._pv_list.clear();
+     for (size_t i = 0; i < map.pv_list_.size(); ++i) {
+         auto& flags = map.history_flags_[i];
+-        if ((dynamic_ == 1 || dynamic_ == 3 || dynamic_ == 4) && (flags & 2)) continue;
++        if ((dynamic_ == 1 || dynamic_ == 3 || dynamic_ == 4 || dynamic_ == 5) && (flags & 2)) continue;
+         flags |= 8;
+         m._pv_list.push_back(map.pv_list_[i]);
+     }
++    if (dynamic_ >= 5 && scans_%3 == 0) {
++        const auto changed = removal_.sweep(map,origin(map),stamp_,world(map,*m.feats_undistort));
++        if (check_.is_open())
++            check_ << stamp_ << ',' << changed.probed << ',' << changed.changed << ','
++                   << changed.frozen << ',' << changed.rebuilt << '\n';
++    }
+     map.UpdateVoxelMap(m._pv_list);
+-    if (support_ || dynamic_) {
++    if (support_ || (dynamic_ && dynamic_!=6)) {
+         const double start = omp_get_wtime();
+         history_.commit(stamp_,origin(map),world(map,*m.feats_undistort));
+         gate_ms_ += 1000 * (omp_get_wtime()-start);

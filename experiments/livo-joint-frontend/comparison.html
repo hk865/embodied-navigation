@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>动态地图与位置互证 · FAST-LIVO2</title>
+<style>
+:root{color-scheme:light dark;--paper:#f6f5ef;--sheet:#fffefa;--ink:#142f36;--sub:#52646a;--rule:#cfdbd7;--tint:#e3f2ef;--ok:#006958;--err:#aa3c22;--alt:#374e9f;--mark:#f5e4d2}
+@media(prefers-color-scheme:dark){:root{--paper:#13252c;--sheet:#182f35;--ink:#edf5f4;--sub:#b9cecc;--rule:#36515b;--tint:#194740;--ok:#76debd;--err:#ff9778;--alt:#abbcff;--mark:#573432}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.65 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1220px;margin:0 auto;padding:34px 36px 60px}
+header{border-top:4px solid var(--ink);padding-top:18px}
+.kicker,small,.muted{color:var(--sub);font-size:13px}
+.kicker{font-weight:620;letter-spacing:1.4px;color:var(--ok)}
+h1{margin:10px 0 5px;font-size:clamp(26px,3vw,36px);line-height:1.35;letter-spacing:-.5px}
+h2{font-size:19px;font-weight:660;margin:0 0 5px}p{margin:5px 0}
+.controls{display:flex;flex-wrap:wrap;gap:14px;margin:23px 0 12px}
+label{flex:1;min-width:140px;color:var(--sub);font-size:13px}
+select{background:var(--sheet);color:var(--ink);font:inherit;font-size:15px;display:block;margin-top:4px;width:100%;padding:9px 8px;border:1px solid var(--rule);border-radius:6px}
+select:focus-visible,button:focus-visible{outline:2px solid var(--alt);outline-offset:1px}
+option{color:var(--ink);background:var(--sheet)}
+section{padding:20px 22px;background:var(--sheet);border:1px solid var(--rule);border-radius:10px;margin-top:16px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:15px 0 5px}
+.metric{border-top:2px solid var(--rule);padding-top:9px;overflow-wrap:anywhere}
+.metric strong{display:block;font-size:clamp(19px,2.2vw,29px);font-weight:620}
+.metric span{font-size:13px}
+.good{color:var(--ok)}.bad{color:var(--err)}
+#case{color:var(--sub);font-size:14px}
+#notice{margin-top:10px;background:var(--tint);padding:10px 14px;border-radius:5px}
+#notice.warn{background:var(--mark)}
+#figure{display:block;width:100%;height:auto;overflow:visible}
+#figure text{font:12px system-ui;fill:var(--sub)}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:16px;font-size:13px;margin:6px 0}
+table{border-collapse:collapse;font-size:14px;width:100%;white-space:nowrap}
+th,td{padding:8px 10px;vertical-align:middle;text-align:right;border-bottom:1px solid var(--rule)}
+th{font-size:12px;color:var(--sub);font-weight:600;background:var(--sheet)}
+td:first-child,th:first-child{position:sticky;left:0;background:var(--sheet);text-align:left}
+.active,.active td:first-child{background:var(--tint)}
+button{font:inherit;color:var(--ok);font-weight:550;background:none;cursor:pointer;border:0;padding:1px 3px;text-decoration:underline;text-underline-offset:3px}
+button[aria-pressed=true]{color:var(--ink);font-weight:700}
+.scroll{overflow-x:auto;margin:8px -5px 5px;max-width:100%}
+.wrap{display:flex;gap:8px;justify-content:space-between;align-items:baseline;flex-wrap:wrap}
+#details{font-size:14px;color:var(--sub);margin:8px 0}
+#mechanism{font-weight:500;color:var(--ink)}
+details{margin-top:18px;color:var(--sub)}summary{cursor:pointer;color:var(--ink);font-weight:600}
+@media(max-width:680px){main{padding:18px 12px}section{padding:15px 12px}.controls{gap:8px}label{min-width:132px}.grid{grid-template-columns:repeat(2,1fr)}.scroll{margin:5px 0}th,td{padding:8px 7px}td:first-child{max-width:145px;white-space:normal;overflow-wrap:anywhere}button{min-height:36px}}
+@media print{section{break-inside:avoid}.scroll{overflow:visible}main{padding:0}table{font-size:10px}td,th{padding:4px}}
+</style></head>
+<body><main>
+<header><div class="kicker">FAST-LIVO2　/　2026.12.16　/　固定输入复核</div>
+<h1>清退历史面，定位和地图能否同时受益？</h1>
+<p class="muted">主对照为同一核型、同一段的 00O。地图直接读取实际八叉树，预测约 1 秒后未参与前端的测距。表中全部臂均保留失跟段。</p>
+</header>
+<div class="controls">
+<label>传感器序列<select id="seq"><option>Dynamic01</option><option>Dynamic03</option><option>Corridor02</option><option>Hilti_Exp18</option><option value="Dynamic02">Dynamic02 · 保留复核</option></select></label>
+<label>核心类型<select id="cpu"><option value="P">P 核</option><option value="E">E 核</option></select></label>
+<label>对照范围<select id="tier"><option value="history">跨帧维护</option><option value="joint">联合消融</option><option value="line">来源与重访保护</option><option value="support">有限面与重入</option><option value="channels">三种干预拆解</option><option value="influence">走廊改权时段</option><option value="local">面内支撑与清退</option><option value="motion">相邻视觉位移</option><option value="more">补充机制</option></select></label>
+<label>留出测距<select id="channel"></select></label>
+</div>
+<p id="case"></p>
+<section aria-live="polite"><div class="wrap"><h2 id="selection"></h2><span class="muted" id="sample"></span></div>
+<p id="mechanism"></p><div id="metrics" class="grid"></div><p id="paired"></p><div id="notice"></div><div id="details"></div></section>
+<section id="chart"><h2>每 10 秒的地图变化</h2>
+<p class="muted">相对 00O，单位为百分点。短末段按实际射线数计算。</p>
+<div class="legend"><span class="good">●　10 厘米内命中率变化</span><span style="color:var(--alt)">◆　覆盖变化</span><span class="bad">┄　覆盖 −0.5 参考线</span></div>
+<svg role="img" aria-label="十秒分块的全分母命中与地图覆盖相对变化" id="figure"></svg><p id="blocks" class="muted"></p>
+</section>
+<section><div class="wrap"><h2>同核同输入的绝对值</h2><span class="muted">点选方法查看上方分解</span></div>
+<div class="scroll"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div>
+<p class="muted">覆盖、命中按所有合格射线计。中位和 P90 仅按有预测的射线计。没有预测不能算作恢复。处理 P95 为一次激光到下次激光前的计算累计。</p></section>
+<details open><summary>读表时请保留这些限制</summary>
+<p>首位 1 启用可靠重访优先，次位 1 过滤当前冲突点。O 使用全量候选，G 等距，W 依激光弱方向评分。G 与 W 共用 65% 取整规则，完整闭环中的候选不一定相同。14W 增加一跳扩展，15W 叠加旧清退，06O 单用旧清退。</p>
+<p>stock 只改串行输入。recorded 添加树记录，safety 只修视觉投影边界，00O 是可控实验基线。二进制、核型和线程改变可能放大早期浮点差异。P 与 E 用于敏感性检查，不能充当两个独立样本。</p>
+<p>三种干预页中的折线同样以 00O 为参照。分离干预影响时，比较各行和 watch 的绝对值。走廊 watch 与原 11W 相同，Dynamic01 watch 与原 00O 相同。</p>
+<p>灰色横杠表示没有该口径。共同区域仅取该组与 00O 均有预测的射线，逐对分母不同。退役指真实树清退事件，按激光时间包含末帧。因果干预与离线使用未来的评分分开。单个地图指标或控制点未越限都不足以判断算法通过。</p>
+</details></main><script>
+const records = __OBSERVATIONS__;
+const el=id=>document.getElementById(id);
+const fmt=(v,n=2)=>v==null?"—":v.toLocaleString("zh-CN",{maximumFractionDigits:n,minimumFractionDigits:n});
+const pct=v=>v==null?"—":fmt(v*100)+"%";
+const signed=(v,n=2)=>(v>0?"+":"")+fmt(v,n);
+const notes={
+ Dynamic01:"室内动态 · VRPN 位置参考。原点和外参有系统误差，毫米级排序需结合另一核型判断。",
+ Dynamic03:"室外动态 · GPS 位置参考。天线杆臂未独立核准，姿态占位，不能把位移差叫作机体系 RPE。",
+ Corridor02:"走廊 · 只比较相机首尾约束，没有连续位置真值。端点受时间、尺度和外参影响。",
+ Hilti_Exp18:"Hilti · 只在前约 86.6 秒有密集参考。另列末段控制点距离偏差，警惕最后约 23 秒的失跟。",
+ Dynamic02:"室内动态 · 候选冻结后复核。早期旋转标定涉及这段数据，此处不作独立姿态真值。"
+};
+const describe={
+ "00O":"安全边界修复和可观察地图基线。",
+ guarded:"历史穿空后反查真实背景，要求至少五个相容面并检查共同位姿误差。",
+ temporal:"在 guarded 上检查最后命中时间与扫掠路径，允许有运动证据的较小簇和单视角补充。",
+ groups:"先聚类，再要求三个已发生视角的十五条射线至少十二条具有背景。",
+ views:"多视角背景核查，取消成簇门槛，用来检验过度清退。",
+ off:"关闭维护，测试重新构建能否复现原结果。",legacy:"原来源路径，只记录末轮资格。",
+ matched:"丢弃末轮未匹配点的过期法向。",generation:"再为地图几何及视觉引用维护有效世代。",
+ fit:"限定光束确实穿过该叶的有限面，对照 generation。",
+ anchors:"严格来源、有限面、历史锚点、真实背景端点与九十秒再现保护。",
+ late:"在 anchors 上推迟降权和暂停，直到反证充足。",
+ finite:"验证实际回波方向与有限面的交点。",revisit:"以相同叶盒里的相近几何保护重入。",
+ both:"同时验证有限面与空间重入。", "11W":"静态重访优先、当前前景滤除和弱向选块联合接入。",
+ "00W":"单独引入按激光弱方向的视觉图块排序。", "06O":"只清退旧历史平面，保留当前点。",
+ "01O":"只用历史射线判断当前前景。",
+ watch:"仅记录反证，三种干预都关闭。与同核、同前端的原回放核对。",
+ lidar:"L · 只临时降低可疑激光面的关联权重。",image:"V · 只暂停可疑视觉关联。",
+ remove:"R · 只撤出已确认的面，绑定引用随之失效。",soft:"L + V · 临时干预两路，保留八叉树。",
+ range:"L + R · 激光降权与撤面，关闭临时视觉暂停。",camera:"V + R · 视觉暂停和撤面，关闭临时激光降权。",
+ early:"仅前 45 秒允许临时激光降权，关闭视觉暂停和撤面。",
+ lateOnly:"仅 45 秒后允许临时激光降权，关闭视觉暂停和撤面。",
+ pulse:"只在起步后 1.25 至 1.35 秒改权一次。后段仍须检查是否反向。",
+ "full-either":"若该叶仍有近期局部面或同 ID 的最终匹配，暂缓整面撤销。对照 full。",
+ "camera-either":"视觉暂停与撤面加近期支撑否决，对照 camera。激光临时降权关闭。",
+ full:"L + V + R · 同时降权、暂停和撤面。走廊用 11W，室内用 00O。请与同组 watch 比较。"
+};
+let selected="00O / temporal",shown=[],base=null,chan="depth";
+function render(){
+ const seq=el("seq").value,core=el("cpu").value;
+ let pool=records.filter(r=>r.data===seq&&r.core===core);
+ base=pool.find(r=>r.name==="00O");
+ if(!base){el("case").textContent="该核型的回放待齐备";return}
+ el("case").textContent=notes[seq];
+ let tier=el("tier");
+ for(let o of tier.options)o.disabled=!pool.some(r=>r.tier===o.value);
+ if(tier.selectedOptions[0].disabled)tier.value="history";
+ let keys=seq==="Hilti_Exp18"?["laser"]:["depth","avia"];
+ if(!keys.includes(chan))chan=keys[0];
+ el("channel").replaceChildren(...keys.map(k=>new Option(({laser:"留出激光",depth:"RGB-D 深度",avia:"独立 Avia"})[k],k,false,k===chan)));
+ shown=[base,...pool.filter(r=>r!==base&&r.tier===tier.value)];
+ let chosen=shown.find(r=>r.name===selected)||shown.find(r=>r.name===({"channels":(seq==="Corridor02"?"11W":"00O")+" / full","joint":"11W","influence":"11W / pulse","local":(seq==="Corridor02"?"11W":"00O")+" / camera-either","motion":"direct-full","line":"00O / anchors","history":"00O / temporal","support":"00O / both","more":"activation-conditional-00W"})[tier.value])||shown[1]||base;
+ selected=chosen.name;
+ const metric=seq==="Corridor02"?"端点":"ATE";
+ const vals=(r,k)=>r[chan+"_"+k];
+ const pos=r=>r.ate??r.end;
+ const lost=r=>r.lost!=null;
+ const cover=r=>vals(r,"coverage")!=null?100*(vals(r,"coverage")-vals(base,"coverage")):null;
+ el("selection").textContent=seq+"  ·  "+core+" 核  /  "+selected;
+ el("sample").textContent=fmt(chosen.active,0)+" 帧视觉后输出";
+ const code=selected.split(" / ").at(-1);
+ const spec=chosen.tier==="influence"&&code==="late"?"lateOnly":code;
+ el("mechanism").textContent=describe[spec]??(chosen.tier==="more"?"事后拆因，核对具体干预请查实验报告。":"对应算法开关见页末。");
+ if(chosen.tier==="motion"){
+   const tokens=code.split("-"),family=tokens.at(-1);
+   const parent=({full:"有历史干预的 11W",watch:"正常 11W",grid:"00G",dynamic:"室内历史干预 11W"})[family];
+   const algo=({direct:"直接约束位移",continuous:"连续速度更新",conflict:"速度冲突触发",opposed:"反号触发"})[tokens[0]]??"参照";
+   el("mechanism").textContent=parent+" · "+algo+"。顶部差值仍相对 00O，比较干预请对照 "+family+"。";
+ }
+ const delta=(a,b,up,scale=1)=>{
+    if(a==null||b==null)return "无同口径数据";
+    const d=(a-b)*scale;
+    const color=d===0?"":(d>0)===up?"good":"bad";
+    return '<span class="'+color+'">'+signed(d,3)+(scale===100?" 个百分点":" mm")+'</span>';
+ };
+ const metrics=[
+   [metric+" · mm",fmt(pos(chosen)),delta(pos(chosen),pos(base),false)],
+   ["各自可预测区中位 · mm",fmt(vals(chosen,"native_median_mm")),delta(vals(chosen,"native_median_mm"),vals(base,"native_median_mm"),false)],
+   ["覆盖率",pct(vals(chosen,"coverage")),delta(vals(chosen,"coverage"),vals(base,"coverage"),true,100)],
+   ["10 厘米命中率",pct(vals(chosen,"hit")),delta(vals(chosen,"hit"),vals(base,"hit"),true,100)]
+ ];
+ el("metrics").innerHTML=metrics.map(([key,value,change])=>'<div class="metric"><small>'+key+'</small><strong>'+value+'</strong>'+change+'</div>').join("");
+ const before=vals(chosen,"pair_base_median_mm"),after=vals(chosen,"common_median_mm");
+ el("paired").textContent=after==null?"":"两组均可预测的射线  ·  中位误差 "+fmt(before)+" → "+fmt(after)+" mm，变化 "+signed(after-before,3)+" mm。";
+ let warnings=[];
+ const reverse=(chosen.reverse50??0)+(chosen.reverse180??0);
+ if(chosen.reverse50!=null)warnings.push("留出图像短窗反向，50–117 秒 "+chosen.reverse50+"/127，180–230 秒 "+chosen.reverse180+"/100");
+ if(chosen.substituted!=null)warnings.push("实际替换 "+chosen.substituted+" 帧");
+ if(chosen.deferred!=null)warnings.push("暂缓撤销涉及 "+chosen.deferred+" 个树 ID");
+ if(lost(chosen))warnings.push("约在 "+fmt(chosen.lost,1)+" 秒出现 1 秒位移超过 5 米的跳变");
+ if(cover(chosen)<-.5)warnings.push("本通道覆盖下降超过 0.5 个百分点");
+ if(lost(base))warnings.push("同核 00O 自身失跟");
+ if(chosen.control!=null)warnings.push("末段控制点距离差 "+signed(chosen.control/1000,3)+" 米");
+ if(chosen.end!=null)warnings.push("端点转角误差 "+fmt(chosen.turn,2)+"°，不能当全程 ATE");
+ if(vals(chosen,"coverage")==null)warnings.push("仅有轨迹，未记录树快照");
+ el("notice").className=(lost(chosen)||lost(base)||cover(chosen)<-.5||reverse>0)?"warn":"";
+ el("notice").textContent=warnings.length?warnings.join("。")+"。":"本通道未触发覆盖或跳变否决。联合收益还需核对另一通道、核型与分段结果。";
+ el("details").textContent=["1 秒位移误差 "+fmt(chosen.velocity)+" mm","有效匹配 "+fmt(chosen.match,0),"提交点 "+fmt(chosen.insert,0),"入选块 "+fmt(chosen.blocks,0),"退役事件 "+fmt(chosen.retired,0),"疑面关联行 "+fmt(chosen.soft,0)].join("　·　");
+ el("head").innerHTML="<tr>"+["方法",metric+" / mm","位移 / mm","中位 / mm","共同区变化 / mm","P90 / mm","覆盖","命中","跳变 / s","P95 / ms"].map(x=>"<th>"+x+"</th>").join("")+"</tr>";
+ el("rows").replaceChildren();
+ for(const r of shown){
+   let tr=document.createElement("tr");
+   if(chosen===r)tr.className="active";
+   let td=document.createElement("td"),b=document.createElement("button");
+   b.type="button";b.textContent=r.name;b.setAttribute("aria-pressed",String(chosen===r));
+   b.onclick=()=>{selected=r.name;render();el("selection").scrollIntoView({block:"start"})};
+   td.append(b);tr.append(td);
+   const cells=[fmt(pos(r)),fmt(r.velocity),fmt(vals(r,"native_median_mm")),signed(vals(r,"paired_delta_mm"),3),fmt(vals(r,"native_p90_mm")),pct(vals(r,"coverage")),pct(vals(r,"hit")),fmt(r.lost,1),fmt(r.p95,1)];
+   cells.forEach((s,i)=>{let t=document.createElement("td"); t.textContent=s;
+      if((i===5&&cover(r)<-.5)||(i===7&&lost(r)))t.className="bad";tr.append(t)});
+   el("rows").append(tr)
+ }
+ plot();
+}
+function plot(){
+ const s=el("figure"),row=shown.find(r=>r.name===selected);
+ if(!row)return;
+ const a=row.trace[chan]||[];
+ el("chart").hidden=!a.length;
+ if(!a.length)return;
+ const w=Math.floor(s.getBoundingClientRect().width),h=190;
+ s.setAttribute("viewBox","0 0 "+w+" "+h);
+ const gap=(w-63)/(a.at(-1)[0]+1);
+ const x=i=>49+gap*(i+.5);
+ const m=Math.max(.75,...a.flatMap(r=>[Math.abs(r[1]),Math.abs(r[2])]))*1.1;
+ const y=v=>85-70*v/m;
+ let g="";
+ for(let v of [-m,0,m]){
+   g+='<line x1="49" y1="'+y(v)+'" x2="'+(w-14)+'" y2="'+y(v)+'" stroke="var(--rule)"/><text x="43" y="'+(y(v)+4)+'" text-anchor="end">'+signed(v,1)+'</text>';
+ }
+ g+='<line x1="49" y1="'+y(-.5)+'" x2="'+(w-14)+'" y2="'+y(-.5)+'" stroke="var(--err)" stroke-dasharray="4 4"/>';
+ for(let [j,color] of [[2,"var(--ok)"],[1,"var(--alt)"]]){
+    g+='<polyline points="'+a.map(r=>x(r[0])+","+y(r[j])).join(" ")+'" fill="none" stroke="'+color+'" stroke-width="1.8"/>';
+    for(let r of a){
+      let u=x(r[0]),v=y(r[j]);
+      g+=j===2?'<circle cx="'+u+'" cy="'+v+'" r="3" fill="'+color+'"/>':'<rect x="'+(u-2.6)+'" y="'+(v-2.6)+'" width="5.2" height="5.2" fill="'+color+'" transform="rotate(45 '+u+' '+v+')"/>';
+    }
+ }
+ for(let r of a){
+   if(r[0]%Math.ceil(57/gap)===0)g+='<text x="'+x(r[0])+'" y="180" text-anchor="middle">'+(r[0]*10)+' s</text>';
+ }
+ s.innerHTML=g;
+ el("blocks").textContent="自首个可评快照起，"+a.length+" 段中 "+a.filter(r=>r[2]>0).length+" 段命中提高，"+a.filter(r=>r[1]<-.5).length+" 段覆盖下降超过 0.5 个百分点。否决以全段统计为准。";
+}
+for(const id of ["seq","cpu","tier","channel"])el(id).addEventListener("change",()=>{if(id==="channel")chan=el(id).value;render()});
+window.addEventListener("resize",plot);
+render();
+</script></body></html>

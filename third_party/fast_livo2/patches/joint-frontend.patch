@@ -1,0 +1,160 @@
+--- a/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
++++ b/third_party/fast_livo2/fast_livo2_core/CMakeLists.txt
+@@ -83,6 +83,8 @@
+ add_library(fast_livo2_core SHARED
+   src/runner.cpp
+   src/joint_replay.cpp
++  src/revisit_gate.cpp
++  src/joint_frontend.cpp
+   src/backend/snapshot_bridge.cpp
+   src/visual_snapshot.cpp
+   src/multicamera_native.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+@@ -19,6 +19,7 @@
+ #include "ordered_ingress.h"
+ #include "pending_pair.h"
+ #include "joint_replay.hpp"
++#include "joint_frontend.hpp"
+ #include "complete_scan.h"
+ #include "fast_livo2_core/backend/snapshot_bridge.hpp"
+ #include <thread>
+@@ -43,6 +44,7 @@
+     LIVMapper(rclcpp::Node::SharedPtr &node, std::string node_name);
+     ~LIVMapper();
+     livo_replay::Recorder recorder;
++    joint_frontend::Session joint;
+     // V17: receiver/decoder owns no estimator, map, sync buffer or diagnostics context.
+     struct IngressPacket {
+         uint64_t sequence = 0, source_ns = 0, receipt_wall_ns = 0, raw_enqueue_wall_ns = 0,
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -81,6 +81,7 @@
+     readParameters(this->node);
+     if (this->node->declare_parameter<bool>("experiment.record", false))
+         recorder.open();
++    joint.setup(*this);
+     const char *option = std::getenv("FASTLIVO_PIPELINE_MODE");
+     pipeline_mode = option ? option : "serial";
+     if (pipeline_mode != "serial" && pipeline_mode != "rx_decode" && pipeline_mode != "staged")
+@@ -719,6 +720,7 @@
+     backendVioSnapshot(vio_manager->last_frame_ekf_updated);
+     diag_stage(12, 1, _state);
+     publish_post_vio_odometry(vio_manager->last_frame_ekf_updated);
++    joint.observe_image(*this);
+     if (imu_prop_enable) {
+         ekf_finish_once = true;
+         latest_ekf_state = _state;
+@@ -804,7 +806,7 @@
+
+     double t1 = omp_get_wtime();
+
+-    voxelmap_manager->StateEstimation(state_propagat);
++    joint.estimate(*this);
+     _state = voxelmap_manager->state_;
+     diag_stage(13, 1, _state);
+     _pv_list = voxelmap_manager->pv_list_;
+@@ -871,8 +873,7 @@
+         }
+         fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
+     }
+-    voxelmap_manager->UpdateVoxelMap(voxelmap_manager->pv_list_);
+-    _pv_list = voxelmap_manager->pv_list_;
++    joint.commit(*this);
+
+     double t4 = omp_get_wtime();
+
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -68,6 +68,8 @@
+     double eigen_value_;
+     bool is_valid_;
+     float dis_to_plane_;
++    // 对应本次降采样的原始下标，不依赖诊断开关。
++    size_t scan_index_ = 0;
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+     int diag_origin_ = 0, diag_plane_id_ = -1, diag_plane_points_ = 0;
+@@ -230,6 +232,13 @@
+     std::vector<M3D> body_cov_list_;
+     std::vector<pointWithVar> pv_list_;
+     std::vector<PointToPlane> ptpl_list_;
++    // 低两位分别表示稳定锚点与新前景。每轮重关联后再判定是否采用。
++    std::vector<unsigned char> history_flags_;
++    bool use_support_ = false, block_front_ = false;
++    double uncertain_weight_ = 0.25;
++    size_t supported_rows_ = 0, proposed_rows_ = 0;
++    bool support_used_ = false;
++    Eigen::Matrix<double, 6, 6> measurement_info_ = Eigen::Matrix<double, 6, 6>::Zero();
+     std::vector<std::array<double, 60>> diagnostic_query_rows_;
+
+     VoxelMapManager(VoxelMapConfig &config_setting,
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -541,6 +541,8 @@
+ // Rematch/convergence conditions or the last iteration trigger the covariance
+ // update; reaching the iteration cap does not prove convergence.
+ void VoxelMapManager::StateEstimation(StatesGroup &state_propagat) {
++    if (history_flags_.size() != feats_down_body_->size())
++        history_flags_.assign(feats_down_body_->size(), 0);
+     // BOUNDARY_TIMING_BEGIN lio_estimate_all
+     fastlivo_timing::Scope timing_lio_estimate_all(4);
+     // BOUNDARY_TIMING_END lio_estimate_all
+@@ -613,6 +615,25 @@
+         // double t1 = omp_get_wtime();
+
+         BuildResidualListOMP(pv_list_, ptpl_list_);
++        proposed_rows_ = ptpl_list_.size();
++        supported_rows_ = 0;
++        for (auto &flag : history_flags_)
++            flag &= 3;
++        if (block_front_) {
++            ptpl_list_.erase(std::remove_if(ptpl_list_.begin(), ptpl_list_.end(),
++                [this](const PointToPlane &pt) {
++                    auto &flag = history_flags_[pt.scan_index_];
++                    if ((flag & 2) == 0) return false;
++                    flag |= 16;
++                    return true;
++                }), ptpl_list_.end());
++        }
++        for (const auto &pt : ptpl_list_) {
++            auto &flag = history_flags_[pt.scan_index_];
++            flag |= 4;
++            supported_rows_ += (flag & 1);
++        }
++        support_used_ = use_support_ && supported_rows_ >= 50;
+         if (diagnostic_enabled)
+             diagnostic_residual_done = omp_get_wtime();
+
+@@ -639,6 +660,15 @@
+         BuildJacobianRows(state_propagat, Hsub, Hsub_T_R_inv, R_inv, meas_vec, diagnostic_detail,
+                           diagnostic_solver_sigma, diagnostic_solver_body_world);
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        if (support_used_) {
++            // Hᵀ R⁻¹ 同时供正规矩阵和右端项使用，原先验保持不变。
++            for (int i = 0; i < effct_feat_num_; ++i) {
++                if (!(history_flags_[ptpl_list_[i].scan_index_] & 1)) {
++                    R_inv(i) *= uncertain_weight_;
++                    Hsub_T_R_inv.col(i) *= uncertain_weight_;
++                }
++            }
++        }
+         EKF_stop_flg = false;
+         flg_EKF_converged = false;
+         /*** Iterative Kalman Filter Update ***/
+@@ -647,6 +677,7 @@
+         auto &&HTz = Hsub_T_R_inv * meas_vec;
+         // fout_dbg<<"HTz: "<<HTz<<endl;
+         H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
++        measurement_info_ = H_T_H.block<6, 6>(0, 0);
+         // EigenSolver<Matrix<double, 6, 6>> es(H_T_H.block<6,6>(0,0));
+         MD(DIM_STATE, DIM_STATE) &&K_1 = (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
+                                           state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse())
+@@ -1112,6 +1143,7 @@
+             }
+             if (is_sucess) {
+                 useful_ptpl[i] = true;
++                single_ptpl.scan_index_ = i;
+                 all_ptpl_list[i] = single_ptpl;
+             } else {
+                 useful_ptpl[i] = false;
