@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-16 本地独立实验 `exp/pose-information-budget`（父提交 `66c3291`）。固定真值与对时，对照原版和统一前端，测激光预算对位姿的影响。见[实验报告](experiments/pose-information-budget/REPORT.md)。
+
 > 2026-12-15 本地分支 `refactor/unified-map-live-frontend` 已完成[统一前端设计规范](docs/architecture/07-unified-frontend-teardown-and-design.md)中的统一五态物理表面-可逆纹素地图（`Candidate / Active / Verified / Disputed / Archived`）与单先验 19 维 L+V+IMU 联合估计器 `live_frontend`，正在执行 M3DGR 在线真包四尺子复测与复审。下文 12-11/12-13 运行记录属于此前分支。
 
 > 2026-12-13 本地盘点，固定集成基线为 `main @ 20019d7`。当前实验分支 `exp/live-map-astra-hardening` 以 `f136d54` 为施工起点，见 [Phase A 审计与验证](experiments/live-map-astra-hardening/REPORT.md)。下文此前分支的实测与合入状态按各节日期保留。[中文简版入口](README_zh.md)

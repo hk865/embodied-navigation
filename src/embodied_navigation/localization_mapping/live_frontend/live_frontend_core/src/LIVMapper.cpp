@@ -214,6 +214,14 @@ std::optional<bool> LIVMapper::runUnifiedEstimationAndCommit(LidarFrameInput &fr
         return std::nullopt;
     }
     auto est = unified_estimator_->estimate_frame(view, frame, image ? &*image : nullptr, live_frame_);
+    // 只记录终态选择与候选信息谱，按模块日志等级开启，不改变关联、门限或估计。
+    const auto &obs = est.lidar_diag;
+    RCLCPP_DEBUG(rclcpp::get_logger("observation_budget"),
+                 "call=%zu ok=%d input=%zu gated=%zu points=%zu groups=%zu ambig=%zu "
+                 "status=%d cand_min=%.10g selected_min=%.10g floor=%d",
+                 uf_calls_total_, int(est.converged), est.candidate_points, obs.gated_in_count,
+                 est.selected_lidar_points, obs.selected_indices.size(), est.rejected_ambiguous,
+                 int(obs.status), obs.evals_candidate(0), obs.evals_selected(0), int(obs.stopped_by_gain_floor));
     uf_solve_ms_.push_back(
         std::isfinite(est.solve_time_ms) && est.solve_time_ms >= 0.0 ? est.solve_time_ms : 0.0);
     auto &batch = est.commit_batch;

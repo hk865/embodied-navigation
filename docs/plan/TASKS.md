@@ -1,5 +1,9 @@
 # 活体任务板（TASKS）
 
+## 2026-12-16 本地 SLAM 实验
+
+- [~] `exp/pose-information-budget` · owner Codex · 与 main 的 merge-base `20019d7` · 固定父提交 `66c3291` · 固定真值与对时，对照原版和统一前端，测激光预算对位姿的影响。首轮真包与对时复核已执行，跟踪稳定性待验。交付 [experiments/pose-information-budget/REPORT.md](../../experiments/pose-information-budget/REPORT.md)，供统一地图实时前端审阅，验证通过再提取至功能分支，最终由用户审阅合入 main。复盘日 2026-12-20。
+
 > 2026-12-13。固定集成基线为 `main @ 20019d7`（已快进合并原 `refactor/orthogonal-core-and-perf @ 2e44f0b` 与同步提交 `20019d7`）。当前在 `main @ 20019d7` 之上并行推进 VerifiedMapCore 四分支联合底座施工（`feat/verified-map-core @ 2893b73`、`feat/degeneracy-adaptive-slam @ 9a4b8e3`、`feat/map-derived-planning @ 1624f95`、`feat/layout-topology-agent-tools @ 2a54997`），共同祖先 `20019d7`，跨分支文件重叠为 `0`（总计 172 文件，`+21,101 / -1,006`）。
 
 ## 使用说明
