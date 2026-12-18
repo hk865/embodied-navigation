@@ -1,0 +1,114 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -937,6 +937,80 @@
+     // "<<t_5<<endl;
+ }
+
++namespace {
++
++// 使用 G 的空间名额，只在同一分区内做交换。每个未选块至多尝试八个位置。
++bool improveMarginal(VIOManager &m, const Eigen::MatrixXd &rows, const Eigen::MatrixXd &target) {
++    using Block = Eigen::Matrix<double, 7, 7>;
++    const Block prior = m.state->cov.topLeftCorner<7, 7>();
++    Eigen::LLT<Block> factor(0.5 * (prior + prior.transpose()));
++    if (factor.info() != Eigen::Success)
++        return false;
++    // 这里的先验已经接受激光更新。激光只提供方向，不能再作为一次独立测量。
++    Block information = factor.solve(Block::Identity());
++    std::vector<Block, Eigen::aligned_allocator<Block>> blocks(m.total_points);
++    std::vector<int> tile(m.total_points);
++    std::vector<std::vector<int>> slots(12);
++    std::vector<unsigned char> kept(m.total_points, 0);
++    for (int i = 0; i < m.total_points; ++i) {
++        const VisualPoint *p = m.visual_submap->voxel_points[i];
++        if (!p)
++            return false;
++        const V3D projected = m.Rcw * p->pos_ + m.Pcw;
++        const V2D uv = m.cam->world2cam(projected);
++        if (!uv.allFinite())
++            return false;
++        const int u = std::clamp(int(4 * uv.x() / m.width), 0, 3);
++        const int v = std::clamp(int(3 * uv.y() / m.height), 0, 2);
++        tile[i] = v * 4 + u;
++        const double mse = m.visual_submap->propa_errors[i] / m.patch_size_total;
++        const auto j = rows.middleRows(i * m.patch_size_total, m.patch_size_total);
++        blocks[i].noalias() = (j.transpose() * j) / (m.img_point_cov + mse);
++    }
++
++    for (int k = 0; k < m.weak_selected; ++k) {
++        const int i = m.weak_indices[k];
++        kept[i] = 1;
++        slots[tile[i]].push_back(k);
++        information += blocks[i];
++    }
++    auto objective = [&](const Block &h) {
++        factor.compute(h);
++        if (factor.info() != Eigen::Success)
++            return std::numeric_limits<double>::infinity();
++        // 用三角求解计算 tr(Tᵀ H⁻¹ T)，共享曝光和其他位姿分量在同一分解中。
++        const Eigen::MatrixXd projected = factor.matrixL().solve(target);
++        return projected.squaredNorm();
++    };
++    double best = objective(information);
++    if (!std::isfinite(best))
++        return false;
++    for (int i = 0; i < m.total_points; ++i) {
++        if (kept[i])
++            continue;
++        const auto &local = slots[tile[i]];
++        const int count = std::min(8, static_cast<int>(local.size()));
++        int slot = -1;
++        for (int k = 0; k < count; ++k) {
++            const int s = local[(2 * k + 1) * local.size() / (2 * count)];
++            const double score = objective(information - blocks[m.weak_indices[s]] + blocks[i]);
++            if (score < best) {
++                best = score;
++                slot = s;
++            }
++        }
++        if (slot >= 0) {
++            information = information - blocks[m.weak_indices[slot]] + blocks[i];
++            m.weak_indices[slot] = i;
++        }
++    }
++    std::sort(m.weak_indices.begin(), m.weak_indices.end());
++    return true;
++}
++
++} // 匿名命名空间
++
++
+ void VIOManager::chooseWeakPatches(const Eigen::MatrixXd &rows) {
+     // 4 米处旋转和平移造成同量级位移，沿用预登记的扰动尺度。
+     Eigen::Matrix<double, 6, 1> scale;
+@@ -945,10 +1019,10 @@
+         (0.5 * (lidar_information + lidar_information.transpose())) * scale.asDiagonal();
+     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> spectrum(normalized);
+     std::vector<double> scores(total_points, 0.0);
++    int dim = 1;
+     if (spectrum.info() == Eigen::Success) {
+         weak_lambda_min = spectrum.eigenvalues()(0);
+         weak_lambda_max = spectrum.eigenvalues()(5);
+-        int dim = 1;
+         while (dim < 6 && spectrum.eigenvalues()(dim) <= 0.01 * weak_lambda_max)
+             ++dim;
+         const Eigen::MatrixXd basis = scale.asDiagonal() * spectrum.eigenvectors().leftCols(dim);
+@@ -984,6 +1058,18 @@
+             weak_fallback = weak_lambda_max > 0 ? 3 : 2;
+         for (int i = 0; i < keep; ++i)
+             weak_indices.push_back(static_cast<int>((i + 0.5) * total_points / keep));
++        if (weak_policy == 3) {
++            if (weak_lambda_max > 0 && weak_info_all > 0) {
++                // 按等效米度量边缘方差，轴向增量与信息投影中的尺度互逆。
++                Eigen::MatrixXd target = Eigen::MatrixXd::Zero(7, dim);
++                target.topRows(6) = scale.cwiseInverse().asDiagonal() *
++                    spectrum.eigenvectors().leftCols(dim);
++                if (!improveMarginal(*this, rows, target))
++                    weak_fallback = 4;
++            } else {
++                weak_fallback = weak_lambda_max > 0 ? 3 : 2;
++            }
++        }
+     }
+     for (int i : weak_indices)
+         weak_info_used += scores[i];

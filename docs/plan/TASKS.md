@@ -1,5 +1,9 @@
 # 活体任务板（TASKS）
 
+## 2026-12-16 FAST-LIVO2 实测联合消融
+
+- [x] `exp/livo-weak-patch` · owner Codex 视觉组 · 父提交与 main 的 merge-base `20019d7` · 等候选、等预算条件下，选取激光弱方向的视觉块能否改善状态。见[预登记](../design/livo-weak-patch/方案.md)、[验收报告](../../experiments/livo-weak-patch/REPORT.md)。本组完成原生检查和 144 组四臂复核，联合前端使用这些补丁评测真包，独立审阅后由用户决定是否集成，2026-12-21 复盘。
+
 > 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
 ## 使用说明

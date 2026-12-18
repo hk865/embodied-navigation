@@ -1,0 +1,21 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -1124,8 +1124,6 @@
+         V2D pc(new_frame_->w2c(pt->pos_));
+         bool add_flag = false;
+
+-        float *patch_temp = new float[patch_size_total];
+-        getImagePatch(img, pc, patch_temp, 0);
+         // TODO: condition: distance and view_angle
+         // Step 1: time
+         Feature *last_feature = pt->obs_.back();
+@@ -1158,6 +1156,9 @@
+             // cout<<"pt->obs_.size() exceed 20 !!!!!!"<<endl;
+         }
+         if (add_flag) {
++            // 只有新观测拥有图块。其余候选不分配也不采样。
++            float *patch_temp = new float[patch_size_total];
++            getImagePatch(img, pc, patch_temp, 0);
+             update_num += 1;
+             update_flag[i] = 1;
+             Vector3d f = cam->cam2world(pc);
