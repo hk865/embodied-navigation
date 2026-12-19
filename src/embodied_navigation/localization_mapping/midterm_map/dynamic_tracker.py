@@ -18,11 +18,13 @@ class DynamicTrackerConfig:
     """中端动态目标跟踪器配置。"""
 
     enabled: bool = True
+    read_only: bool = True
     cluster_eps_m: float = 0.45
     min_cluster_points: int = 6
     max_mahalanobis: float = 9.0
     size_weight: float = 0.5
-    confirm_hits: int = 2
+    confirm_hits: int = 3
+    min_cumulative_disp_m: float = 0.35
     max_coast_frames: int = 3
     icp_max_iters: int = 8
     icp_trim_ratio: float = 0.8
@@ -239,6 +241,21 @@ class IMMTrackFilter:
     def mode_probs(self) -> np.ndarray:
         return self._mu.copy()
 
+    def transform_frame(self, rot: np.ndarray, trans: np.ndarray) -> None:
+        """将滤波器状态与协方差从上一帧坐标系补偿变换到当前帧坐标系。"""
+        R6 = np.zeros((6, 6), dtype=np.float64)
+        R6[:3, :3] = rot
+        R6[3:, 3:] = rot
+        for j in range(2):
+            pos_new = rot @ self._x[j][:3] + trans
+            vel_new = rot @ self._x[j][3:]
+            self._x[j] = np.concatenate((pos_new, vel_new))
+            self._P[j] = R6 @ self._P[j] @ R6.T
+        if self._prev_yaw is not None:
+            yaw_vec = np.array([math.cos(self._prev_yaw), math.sin(self._prev_yaw), 0.0], dtype=np.float64)
+            yaw_rot = rot @ yaw_vec
+            self._prev_yaw = math.atan2(float(yaw_rot[1]), float(yaw_rot[0]))
+
     def _ctrv_step(self, x: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
         """在统一 6D 笛卡尔状态上执行恒定转率弧线外推与线性化雅可比。"""
         px, py, pz, vx, vy, vz = x
@@ -390,9 +407,11 @@ class _TrackRecord:
     imm: IMMTrackFilter
     extent_xyz: np.ndarray
     prev_pts: np.ndarray
+    birth_center: np.ndarray
     last_stamp_ns: int
     hits: int = 1
     coast_frames: int = 0
+    cumulative_disp_m: float = 0.0
     confirmed: bool = False
     stationary_since_ns: int | None = None
     handoff_to_backend_4d: bool = False
@@ -418,7 +437,7 @@ class MidtermDynamicTracker:
         """按已确认活跃动态目标的预测包围盒生成当前帧动态先验掩码。"""
         pts = np.asarray(points_submap, dtype=np.float64)
         mask = np.zeros(pts.shape[0], dtype=bool)
-        if not self.config.enabled or pts.shape[0] == 0 or not self._tracks:
+        if not self.config.enabled or self.config.read_only or pts.shape[0] == 0 or not self._tracks:
             return mask
 
         finite = np.isfinite(pts).all(axis=1)
@@ -450,10 +469,20 @@ class MidtermDynamicTracker:
         stamp_ns: int,
         *,
         point_time_offsets_ns: np.ndarray | None = None,
+        T_curr_prev: np.ndarray | None = None,
     ) -> tuple[DynamicTrackSnapshot, ...]:
-        """执行聚类、预测、匈牙利关联、ICP 速度融合与轨迹生命周期更新。"""
+        """执行聚类、运动补偿预测、匈牙利关联、ICP 速度融合与轨迹生命周期更新。"""
         if not self.config.enabled:
             return ()
+
+        # 若调用方处于随车局部系，按自车帧间变换 T_{k,k-1} 补偿既有轨迹与出生中心。
+        if T_curr_prev is not None and self._tracks:
+            T_cp = np.asarray(T_curr_prev, dtype=np.float64)
+            rot_cp, trans_cp = T_cp[:3, :3], T_cp[:3, 3]
+            for rec in self._tracks.values():
+                rec.imm.transform_frame(rot_cp, trans_cp)
+                rec.birth_center = rot_cp @ rec.birth_center + trans_cp
+                rec.prev_pts = rec.prev_pts @ rot_cp.T + trans_cp
 
         ts = int(stamp_ns)
         pts = np.asarray(points_submap, dtype=np.float64)
@@ -539,7 +568,12 @@ class MidtermDynamicTracker:
                 rec.last_stamp_ns = ts
                 rec.hits += 1
                 rec.coast_frames = 0
-                if rec.hits >= self.config.confirm_hits:
+                disp = float(np.linalg.norm(centers[ci] - rec.birth_center))
+                rec.cumulative_disp_m = max(rec.cumulative_disp_m, disp)
+                if (
+                    rec.hits >= self.config.confirm_hits
+                    and rec.cumulative_disp_m >= self.config.min_cumulative_disp_m
+                ):
                     rec.confirmed = True
 
                 speed = float(np.linalg.norm(rec.imm.velocity))
@@ -575,10 +609,14 @@ class MidtermDynamicTracker:
                 imm=IMMTrackFilter(centers[ci]),
                 extent_xyz=extents[ci].copy(),
                 prev_pts=clusters[ci].copy(),
+                birth_center=centers[ci].copy(),
                 last_stamp_ns=ts,
                 hits=1,
                 coast_frames=0,
-                confirmed=(self.config.confirm_hits <= 1),
+                cumulative_disp_m=0.0,
+                confirmed=(
+                    self.config.confirm_hits <= 1 and self.config.min_cumulative_disp_m <= 0.0
+                ),
             )
             self._tracks[tid] = rec
 

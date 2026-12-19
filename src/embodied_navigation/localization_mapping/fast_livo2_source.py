@@ -16,6 +16,7 @@ FAST_LIVO2_BUILD_PATCHES = (
     "0011-imu-bias-covariance-params.patch",
     "0012-lidar-merge-capacity.patch",
     "0013-midterm-bridge-hooks.patch",
+    "0015-midterm-dynamic-occupancy-hook.patch",
 )
 
 

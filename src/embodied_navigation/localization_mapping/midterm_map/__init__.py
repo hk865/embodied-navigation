@@ -23,6 +23,15 @@ from .queries import (
     query_cross_leaf_support,
     trace_ordered_rays,
 )
+from .spherical_occupancy import (
+    SensorProjectionProfile,
+    SphericalKeyframe,
+    SphericalOccupancyConfig,
+    SphericalOccupancyEngine,
+    SurfaceTemporalState,
+    build_spherical_keyframe,
+    sensor_profile_preset,
+)
 from .store import (
     FrameCache,
     HotMapDoubleBuffer,
@@ -65,14 +74,21 @@ __all__ = [
     "RayTraceOutcome",
     "RayVerdict",
     "ReanchorProposal",
+    "SensorProjectionProfile",
+    "SphericalKeyframe",
+    "SphericalOccupancyConfig",
+    "SphericalOccupancyEngine",
     "SurfaceElement",
     "SurfaceLifecycleState",
+    "SurfaceTemporalState",
     "VisualPatchRef",
+    "build_spherical_keyframe",
     "cluster_dynamic_points",
     "deskew_dynamic_cluster_points",
     "estimate_cluster_velocity_icp",
     "estimate_local_support_mask",
     "query_covisible_keyframes",
     "query_cross_leaf_support",
+    "sensor_profile_preset",
     "trace_ordered_rays",
 ]
