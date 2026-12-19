@@ -1,0 +1,274 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+@@ -34,6 +34,13 @@
+     uint64_t copy_ns = 0;
+     // Sized once at startup. Only [0, point_count) contains this keyframe's data.
+     std::vector<PointXYZ> points_lidar;
++    // 可选逐点束时偏移（纳秒）、视觉逆曝光与退化特征方向（默认关闭，向后兼容）。
++    std::vector<int32_t> point_time_offsets_ns;
++    bool has_time_offsets = false;
++    double inv_expo_time = 1.0;
++    bool has_visual_exposure = false;
++    double degeneracy_min_eigen = -1.0;
++    std::array<double, 3> degeneracy_axis_body = {0.0, 0.0, 0.0};
+ };
+ // Selection and capacity limits. Time intervals are nanoseconds (1 s / 2 s),
+ // motion thresholds are metres and radians, max_points is the BACKEND-only
+@@ -72,6 +79,40 @@
+     template <class PointReader>
+     bool on_lio(uint64_t stamp_ns, const Transform &T_odom_body, const Transform &T_body_lidar,
+                 bool expect_vio, size_t source_point_count, PointReader &&reader) {
++        auto no_offsets = [](size_t) -> int32_t { return 0; };
++        return on_lio_impl(stamp_ns, T_odom_body, T_body_lidar, expect_vio, source_point_count,
++                           std::forward<PointReader>(reader), false, no_offsets, 1.0, false, -1.0,
++                           {0.0, 0.0, 0.0});
++    }
++
++    // 扩展入口：在发布槽位给后台线程前写入逐点束时偏移、曝光与退化方向，避免数据竞争。
++    template <class PointReader, class OffsetReader>
++    bool on_lio_with_rays(uint64_t stamp_ns, const Transform &T_odom_body,
++                          const Transform &T_body_lidar, bool expect_vio,
++                          size_t source_point_count, PointReader &&reader,
++                          OffsetReader &&offset_reader, double inv_expo_time = 1.0,
++                          bool has_visual_exposure = false, double degeneracy_min_eigen = -1.0,
++                          const std::array<double, 3> &degeneracy_axis_body = {0.0, 0.0, 0.0}) {
++        return on_lio_impl(stamp_ns, T_odom_body, T_body_lidar, expect_vio, source_point_count,
++                           std::forward<PointReader>(reader), true,
++                           std::forward<OffsetReader>(offset_reader), inv_expo_time,
++                           has_visual_exposure, degeneracy_min_eigen, degeneracy_axis_body);
++    }
++
++    // updated must mean an actually retained, numerically valid EKF update,
++    // not merely that processFrame returned. False keeps the successful LIO pose.
++    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body);
++    // Called after the owner loop stops, not on the real-time processing path.
++    void close();
++    BridgeStats stats() const noexcept;
++
++  private:
++    template <class PointReader, class OffsetReader>
++    bool on_lio_impl(uint64_t stamp_ns, const Transform &T_odom_body, const Transform &T_body_lidar,
++                     bool expect_vio, size_t source_point_count, PointReader &&reader,
++                     bool has_time_offsets, OffsetReader &&offset_reader, double inv_expo_time,
++                     bool has_visual_exposure, double degeneracy_min_eigen,
++                     const std::array<double, 3> &degeneracy_axis_body) {
+         if (stopped_.load(std::memory_order_relaxed))
+             return false;
+         if (!stamp_ns || stamp_ns <= last_seen_ns_) {
+@@ -85,7 +126,6 @@
+         if (!source_point_count || !selected(stamp_ns, T_odom_body))
+             return false;
+         candidates_.fetch_add(1, std::memory_order_relaxed);
+-        // Admission is checked before touching point payloads.
+         if (queue_full()) {
+             queue_dropped_.fetch_add(1, std::memory_order_relaxed);
+             return false;
+@@ -102,13 +142,22 @@
+         snapshot.T_odom_body = T_odom_body;
+         snapshot.T_body_lidar = T_body_lidar;
+         snapshot.final_stage = FinalStage::Lio;
++        snapshot.has_time_offsets = has_time_offsets;
++        snapshot.inv_expo_time = inv_expo_time;
++        snapshot.has_visual_exposure = has_visual_exposure;
++        snapshot.degeneracy_min_eigen = degeneracy_min_eigen;
++        snapshot.degeneracy_axis_body = degeneracy_axis_body;
+         snapshot.source_point_count = source_point_count;
+         snapshot.point_count =
+             source_point_count < options_.max_points ? source_point_count : options_.max_points;
+         const auto start = std::chrono::steady_clock::now();
+         try {
+-            for (size_t i = 0; i < snapshot.point_count; ++i)
+-                snapshot.points_lidar[i] = reader(i * source_point_count / snapshot.point_count);
++            for (size_t i = 0; i < snapshot.point_count; ++i) {
++                const size_t src_idx = i * source_point_count / snapshot.point_count;
++                snapshot.points_lidar[i] = reader(src_idx);
++                if (has_time_offsets)
++                    snapshot.point_time_offsets_ns[i] = offset_reader(src_idx);
++            }
+         } catch (...) {
+             slot->owned.store(false, std::memory_order_release);
+             throw;
+@@ -118,7 +167,6 @@
+                                         .count());
+         copied_points_.fetch_add(snapshot.point_count, std::memory_order_relaxed);
+         copy_ns_.fetch_add(snapshot.copy_ns, std::memory_order_relaxed);
+-        // Only the owner writes this maximum.
+         if (snapshot.copy_ns > max_copy_ns_.load(std::memory_order_relaxed))
+             max_copy_ns_.store(snapshot.copy_ns, std::memory_order_relaxed);
+         pending_ = slot;
+@@ -129,14 +177,6 @@
+         return true;
+     }
+ 
+-    // updated must mean an actually retained, numerically valid EKF update,
+-    // not merely that processFrame returned. False keeps the successful LIO pose.
+-    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body);
+-    // Called after the owner loop stops, not on the real-time processing path.
+-    void close();
+-    BridgeStats stats() const noexcept;
+-
+-  private:
+     struct Slot {
+         std::atomic<bool> owned{false};
+         Snapshot snapshot;
+--- a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+@@ -27,8 +27,10 @@
+     std::filesystem::create_directories(options_.spool_directory);
+     pool_size_ = options_.queue_capacity + 2; // queued, one worker, one paired LIO
+     pool_ = std::make_unique<Slot[]>(pool_size_);
+-    for (size_t i = 0; i < pool_size_; ++i)
++    for (size_t i = 0; i < pool_size_; ++i) {
+         pool_[i].snapshot.points_lidar.resize(options_.max_points);
++        pool_[i].snapshot.point_time_offsets_ns.resize(options_.max_points);
++    }
+     queue_.resize(options_.queue_capacity + 1, nullptr);
+     worker_ = std::thread(&SnapshotBridge::work, this);
+ }
+@@ -198,8 +200,22 @@
+         metadata << ",\"final_stage\":\"" << stage_name(snapshot.final_stage)
+                  << "\",\"point_count\":" << snapshot.point_count
+                  << ",\"source_point_count\":" << snapshot.source_point_count
+-                 << ",\"copy_ns\":" << snapshot.copy_ns << ",\"cloud_frame\":\"lidar\"}\n";
++                 << ",\"copy_ns\":" << snapshot.copy_ns
++                 << ",\"has_time_offsets\":" << (snapshot.has_time_offsets ? "true" : "false")
++                 << ",\"inv_expo_time\":" << snapshot.inv_expo_time
++                 << ",\"has_visual_exposure\":" << (snapshot.has_visual_exposure ? "true" : "false")
++                 << ",\"degeneracy_min_eigen\":" << snapshot.degeneracy_min_eigen
++                 << ",\"degeneracy_axis_body\":[" << snapshot.degeneracy_axis_body[0] << ","
++                 << snapshot.degeneracy_axis_body[1] << "," << snapshot.degeneracy_axis_body[2]
++                 << "],\"cloud_frame\":\"lidar\"}\n";
+         metadata.close();
++        if (snapshot.has_time_offsets && snapshot.point_count > 0) {
++            std::ofstream offsets_out(temporary / "point_time_offsets_ns.bin", std::ios::binary);
++            offsets_out.exceptions(std::ios::failbit | std::ios::badbit);
++            offsets_out.write(reinterpret_cast<const char *>(snapshot.point_time_offsets_ns.data()),
++                              static_cast<std::streamsize>(snapshot.point_count * sizeof(int32_t)));
++            offsets_out.close();
++        }
+         std::filesystem::rename(temporary, ready_path);
+     } catch (...) {
+         std::error_code ignored;
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/midterm_hot_swap.hpp
+@@ -0,0 +1,120 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace fastlivo_backend {
++
++// 帧边界双缓冲增量更新包：仅替换发生变化的体素叶根与同步失效的视觉引用。
++template <class Key, class LeafPtr>
++struct HotSwapDelta {
++    uint64_t pose_seq = 0;
++    uint64_t stamp_ns = 0;
++    std::vector<std::pair<Key, LeafPtr>> replacements;
++    std::vector<Key> retired_keys;
++    std::vector<int64_t> invalidated_visual_ids;
++};
++
++// 单槽位线程安全双缓冲通道：后台写增量，前端在帧边界以 O(1) 交换指针。
++template <class Key, class LeafPtr>
++class HotSwapChannel {
++  public:
++    void publish_delta(HotSwapDelta<Key, LeafPtr> delta) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        pending_ = std::move(delta);
++        published_count_.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    // 在帧边界原子应用增量到活跃哈希图，并将旧叶指针返回给调用方异步析构。
++    bool consume_at_frame_boundary(std::unordered_map<Key, LeafPtr> &live_map,
++                                   std::vector<LeafPtr> &retired_leaves,
++                                   std::vector<int64_t> &invalidated_visual_ids,
++                                   uint64_t *applied_pose_seq = nullptr) {
++        std::optional<HotSwapDelta<Key, LeafPtr>> delta;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            if (!pending_.has_value())
++                return false;
++            delta = std::move(pending_);
++            pending_.reset();
++        }
++        retired_leaves.clear();
++        invalidated_visual_ids = std::move(delta->invalidated_visual_ids);
++        if (applied_pose_seq)
++            *applied_pose_seq = delta->pose_seq;
++
++        for (const auto &key : delta->retired_keys) {
++            auto it = live_map.find(key);
++            if (it != live_map.end()) {
++                retired_leaves.push_back(std::move(it->second));
++                live_map.erase(it);
++            }
++        }
++        for (auto &entry : delta->replacements) {
++            auto it = live_map.find(entry.first);
++            if (it != live_map.end()) {
++                retired_leaves.push_back(std::move(it->second));
++                it->second = std::move(entry.second);
++            } else {
++                live_map.emplace(std::move(entry.first), std::move(entry.second));
++            }
++        }
++        consumed_count_.fetch_add(1, std::memory_order_relaxed);
++        return true;
++    }
++
++    uint64_t published_count() const noexcept {
++        return published_count_.load(std::memory_order_relaxed);
++    }
++    uint64_t consumed_count() const noexcept {
++        return consumed_count_.load(std::memory_order_relaxed);
++    }
++
++  private:
++    std::mutex mutex_;
++    std::optional<HotSwapDelta<Key, LeafPtr>> pending_;
++    std::atomic<uint64_t> published_count_{0};
++    std::atomic<uint64_t> consumed_count_{0};
++};
++
++// 极端漂移兜底重锚定钩子（默认关闭，供 Wave 2D 对照实验按需启用）。
++struct ReanchorStateHook {
++    bool enabled = false;
++    uint64_t stamp_ns = 0;
++    std::array<double, 19> state_19d{};
++    std::array<double, 19 * 19> covariance_19x19{};
++
++    bool try_consume(std::array<double, 19> &out_state,
++                     std::array<double, 19 * 19> &out_cov,
++                     uint64_t *out_stamp_ns = nullptr) {
++        if (!enabled || !has_pending_)
++            return false;
++        out_state = state_19d;
++        out_cov = covariance_19x19;
++        if (out_stamp_ns)
++            *out_stamp_ns = stamp_ns;
++        has_pending_ = false;
++        return true;
++    }
++
++    void stage(uint64_t ts, const std::array<double, 19> &state,
++               const std::array<double, 19 * 19> &cov) {
++        if (!enabled)
++            return;
++        stamp_ns = ts;
++        state_19d = state;
++        covariance_19x19 = cov;
++        has_pending_ = true;
++    }
++
++  private:
++    bool has_pending_ = false;
++};
++
++} // namespace fastlivo_backend

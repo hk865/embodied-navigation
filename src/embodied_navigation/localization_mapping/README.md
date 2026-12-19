@@ -17,6 +17,7 @@
 ```text
 src/embodied_navigation/localization_mapping/
 ├── backend/                      # 点云 SLAM 后端（9 个 .py），见 backend/README.md
+├── midterm_map/                  # Wave 1 中端局部时空地图底座与三类核心查法（零 Agent 依赖）
 ├── proprio_observer/             # 本体动力学速度观测与 6D/9D/12D-OU 联合 EKF，见 proprio_observer/README.md
 ├── semantic_mapping/             # 纯 CPU 语义点层与查询，见 semantic_mapping/README.md
 ├── README.md                     # 本文件
@@ -32,7 +33,8 @@ src/embodied_navigation/localization_mapping/
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、数据流、文件清单、测试与配置注意。 | — |
 | [__init__.py](__init__.py) | 模块 docstring（1 行），无重导出、无副作用。 | 无 |
-| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并按序应用构建期补丁（如 `0011-imu-bias-covariance-params.patch`），写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并按序应用构建期补丁（`0011`–`0013`），写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [midterm_map/](midterm_map/__init__.py) | Wave 1 中端局部时空地图底座：热/温/冷帧缓存、子图 `pose_seq`、双缓冲通道、三类核心查法（跨叶支撑、物理误差死区射线遍历、锚点保护共视反查）与 Agent 预留只读槽位。 | `MidtermSpatialMap`、`FrameCache`、`HotMapDoubleBuffer`、`query_cross_leaf_support`、`trace_ordered_rays`、`query_covisible_keyframes` |
 | [backend/README.md](backend/README.md) | 后端子模块文档：坐标约定、spool 数据流、配置加载、逐文件职责。 | — |
 | [backend/__init__.py](backend/__init__.py) | 后端包 docstring（6 行），说明只 `node` 依赖 ROS、后端不写前端 odometry。 | 无 |
 | [backend/backend.py](backend/backend.py) | 后端核心：建图（关键帧、回环、位姿图优化）与先验地图重定位，产出 `C = T_world_odom`。 | `BackendConfig`（含 `from_dict`/`from_json` 严格加载与 `anisotropic_information`）、`information`、`SlamBackend.ingest/save_map/T_world_odom` |
