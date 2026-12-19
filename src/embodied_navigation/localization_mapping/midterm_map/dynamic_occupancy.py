@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
@@ -549,6 +550,37 @@ class RangeImageOcclusionDetector:
         self._prev_points_submap = pts[keep].copy()
 
 
+def retire_split_surface(
+    map_store: MidtermSpatialMap,
+    parent: SurfaceElement,
+    kept: SurfaceElement,
+    removed: SurfaceElement,
+    *,
+    confirm_free: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> tuple[int, ...]:
+    """按子面支撑域重绑视觉点，仅清退有独占穿空证据的点。"""
+    map_store.upsert_surface(removed)
+    refs = [
+        ref for vid in parent.visual_point_ids
+        if (ref := map_store.get_visual_patch(vid)) is not None
+        and ref.valid and ref.surface_id == parent.surface_id
+    ]
+    if refs:
+        positions = np.stack([ref.local_pos for ref in refs])
+        # 重叠区与两个子面都未覆盖的点缺乏充分证据，随保留面迁移。
+        moving = (
+            (np.linalg.norm(positions - removed.center, axis=1) <= removed.radius)
+            & (np.linalg.norm(positions - kept.center, axis=1) > kept.radius)
+        )
+        if confirm_free is not None and np.any(moving):
+            moving[moving] = confirm_free(positions[moving])
+        for ref, is_moving in zip(refs, moving):
+            target = removed if is_moving else kept
+            if target.surface_id != ref.surface_id:
+                map_store.bind_visual_patch(replace(ref, surface_id=target.surface_id))
+    return map_store.retire_surface(removed.surface_id)
+
+
 class MidtermDynamicOccupancyEngine:
     """中端双向占据动态分割引擎：维护表面生命周期、矛盾区拆分与双缓冲输出。"""
 
@@ -565,8 +597,9 @@ class MidtermDynamicOccupancyEngine:
         )
         self.occlusion_detector = RangeImageOcclusionDetector(self.config)
         self._states: dict[int, SurfaceLifecycleState] = {}
-        self._hit_points: dict[int, deque[np.ndarray]] = {}
-        self._free_points: dict[int, deque[np.ndarray]] = {}
+        point_history = partial(deque, maxlen=64)
+        self._hit_points: dict[int, deque[np.ndarray]] = defaultdict(point_history)
+        self._free_points: dict[int, deque[np.ndarray]] = defaultdict(point_history)
         self._post_freeze_free_count: dict[int, int] = {}
         self._post_freeze_last_hit_ns: dict[int, int] = {}
         self._next_surface_id: int = 100000
@@ -640,10 +673,6 @@ class MidtermDynamicOccupancyEngine:
             source_frames=surf.source_frames,
             active=True,
         )
-        self.map_store.upsert_surface(dyn_surface)
-        invalidated = self.map_store.retire_surface(dyn_sid)
-        self._states[dyn_sid] = SurfaceLifecycleState.EVICTED
-
         if surf.frozen:
             # 冻结面禁止原地改几何，因此新建静态子面并清退原混合表面。
             static_sid = self._allocate_surface_id()
@@ -664,38 +693,38 @@ class MidtermDynamicOccupancyEngine:
                 source_frames=surf.source_frames,
                 active=True,
             )
-            self.map_store.upsert_surface(static_surface)
-            inv_old = self.map_store.retire_surface(surf.surface_id)
-            invalidated = tuple(dict.fromkeys(invalidated + inv_old))
-            self._states[surf.surface_id] = SurfaceLifecycleState.EVICTED
-            self._states[static_sid] = (
-                SurfaceLifecycleState.VERIFIED
-                if len(hits) >= self.config.verify_hit_count
-                else SurfaceLifecycleState.ACTIVE
+        else:
+            static_sid = surf.surface_id
+            static_surface = replace(
+                surf,
+                center=hit_center,
+                radius=static_radius,
+                point_count=max(1, len(hits)),
+                last_hit_ns=max(surf.last_hit_ns, stamp_ns),
+                hit_count=max(surf.hit_count, len(hits)),
+                free_count=0,
+                active=True,
             )
-            self._hit_points[static_sid] = deque(hits, maxlen=64)
-            self._free_points.pop(surf.surface_id, None)
-            self._hit_points.pop(surf.surface_id, None)
-            return static_sid, dyn_sid, invalidated, free_center, dyn_radius
 
-        static_updated = replace(
-            surf,
-            center=hit_center,
-            radius=static_radius,
-            point_count=max(1, len(hits)),
-            last_hit_ns=max(surf.last_hit_ns, stamp_ns),
-            hit_count=max(surf.hit_count, len(hits)),
-            free_count=0,
-            active=True,
-        )
-        self.map_store.upsert_surface(static_updated)
-        self._states[surf.surface_id] = (
+        self.map_store.upsert_surface(static_surface)
+        invalidated = retire_split_surface(self.map_store, surf, static_surface, dyn_surface)
+        self._states[dyn_sid] = SurfaceLifecycleState.EVICTED
+        self._states[static_sid] = (
             SurfaceLifecycleState.VERIFIED
-            if static_updated.hit_count >= self.config.verify_hit_count
+            if static_surface.hit_count >= self.config.verify_hit_count
             else SurfaceLifecycleState.ACTIVE
         )
-        self._free_points[surf.surface_id].clear()
-        return surf.surface_id, dyn_sid, invalidated, free_center, dyn_radius
+        if surf.frozen:
+            # 旧面必须在迁移完成后清退，避免把静态图块一并失效。
+            self.map_store.retire_surface(surf.surface_id)
+            self._states[surf.surface_id] = SurfaceLifecycleState.EVICTED
+            self._hit_points[static_sid] = self._hit_points.pop(surf.surface_id)
+            self._free_points.pop(surf.surface_id, None)
+            self._post_freeze_free_count.pop(surf.surface_id, None)
+            self._post_freeze_last_hit_ns.pop(surf.surface_id, None)
+        else:
+            self._free_points[surf.surface_id].clear()
+        return static_sid, dyn_sid, invalidated, free_center, dyn_radius
 
     def process_frame(
         self,
@@ -766,14 +795,15 @@ class MidtermDynamicOccupancyEngine:
                     if v.verdict is RayVerdict.UNKNOWN or v.verdict is RayVerdict.OCCLUDED:
                         continue
                     surf = self.map_store.get_surface(v.surface_id)
-                    if surf is None or not surf.active:
+                    # 体素索引共享，但本帧射线只在所属子图的局部坐标系下成立。
+                    if surf is None or not surf.active or surf.submap_id != frame.submap_id:
                         continue
                     self._ensure_state(surf)
                     touched_surface_ids.add(v.surface_id)
                     inter_pt = o + v.depth * d
                     if v.verdict is RayVerdict.HIT:
                         self.map_store.record_surface_evidence(v.surface_id, frame.stamp_ns, is_hit=True)
-                        self._hit_points.setdefault(v.surface_id, deque(maxlen=64)).append(inter_pt)
+                        self._hit_points[v.surface_id].append(inter_pt)
                         if surf.frozen:
                             self._post_freeze_last_hit_ns[v.surface_id] = max(
                                 self._post_freeze_last_hit_ns.get(v.surface_id, 0),
@@ -784,7 +814,7 @@ class MidtermDynamicOccupancyEngine:
                             hit_stable_mask[r_idx] = True
                     elif v.verdict is RayVerdict.FREE:
                         self.map_store.record_surface_evidence(v.surface_id, frame.stamp_ns, is_hit=False)
-                        self._free_points.setdefault(v.surface_id, deque(maxlen=64)).append(inter_pt)
+                        self._free_points[v.surface_id].append(inter_pt)
                         if surf.frozen:
                             self._post_freeze_free_count[v.surface_id] = (
                                 self._post_freeze_free_count.get(v.surface_id, 0) + 1

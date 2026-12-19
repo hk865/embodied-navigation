@@ -57,6 +57,7 @@ class FrameCache:
             raise ValueError("limit_bytes 必须为正整数")
         self.limit_bytes = int(limit_bytes)
         self._items: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._current_bytes = 0
         self._pinned: set[int] = set()
         self._ever_loaded: set[int] = set()
         self.loads = 0
@@ -66,7 +67,7 @@ class FrameCache:
 
     @property
     def current_bytes(self) -> int:
-        return sum(arr.nbytes for arr in self._items.values())
+        return self._current_bytes
 
     def set_pinned(self, frame_ids: Iterable[int]) -> None:
         """设置当前活跃滑窗内禁止逐出的关键帧集合。"""
@@ -74,23 +75,36 @@ class FrameCache:
 
     def put(self, frame_id: int, local_points: np.ndarray) -> np.ndarray:
         """写入只读局部点云数组，超预算时按 LRU 淘汰非固定帧。"""
-        fid = int(frame_id)
         arr = np.array(local_points, dtype=np.float32, copy=True)
         arr.setflags(write=False)
         if arr.nbytes > self.limit_bytes:
             raise ValueError(f"单帧字节数 {arr.nbytes} 超过缓存上限 {self.limit_bytes}")
-        if fid in self._items:
-            self._items.move_to_end(fid)
-            self._items[fid] = arr
-            self.peak_bytes = max(self.peak_bytes, self.current_bytes)
-            return arr
-        self._evict_for(arr.nbytes)
+        return self._put_readonly(int(frame_id), arr)
+
+    def put_frame(self, frame: RawRayFrame) -> None:
+        """复用原始帧已冻结的点云。超大帧留在原始层，淘汰同编号的过时副本。"""
+        if frame.points_lidar.nbytes <= self.limit_bytes:
+            self._put_readonly(frame.frame_id, frame.points_lidar)
+        elif frame.frame_id in self._items:
+            self._current_bytes -= self._items.pop(frame.frame_id).nbytes
+            self.evictions += 1
+
+    def _put_readonly(self, fid: int, arr: np.ndarray) -> np.ndarray:
+        old = self._items.get(fid)
+        growth = arr.nbytes - (old.nbytes if old is not None else 0)
+        excess = self._current_bytes + growth - self.limit_bytes
+        if excess > 0:
+            self._evict_for(excess, fid)
         self._items[fid] = arr
-        self.loads += 1
-        if fid in self._ever_loaded:
-            self.reloads += 1
-        self._ever_loaded.add(fid)
-        self.peak_bytes = max(self.peak_bytes, self.current_bytes)
+        self._current_bytes += growth
+        if old is not None:
+            self._items.move_to_end(fid)
+        else:
+            self.loads += 1
+            if fid in self._ever_loaded:
+                self.reloads += 1
+            self._ever_loaded.add(fid)
+        self.peak_bytes = max(self.peak_bytes, self._current_bytes)
         return arr
 
     def get(
@@ -107,41 +121,91 @@ class FrameCache:
             return None
         return self.put(fid, cold_fetch(fid))
 
-    def _evict_for(self, needed_bytes: int) -> None:
-        while self.current_bytes + needed_bytes > self.limit_bytes:
-            victim = next((fid for fid in self._items if fid not in self._pinned), None)
-            if victim is None:
-                raise RuntimeError("所有缓存帧均被固定，无法腾出空间")
-            del self._items[victim]
-            self.evictions += 1
+    def _evict_for(self, excess: int, replacing: int) -> None:
+        # 先确认滑窗以外确实能腾出空间，失败时保留原帧和完整的淘汰顺序。
+        victims = []
+        for fid, points in self._items.items():
+            if fid == replacing or fid in self._pinned:
+                continue
+            victims.append(fid)
+            excess -= points.nbytes
+            if excess <= 0:
+                break
+        else:
+            raise RuntimeError("固定帧占用过多，无法腾出空间")
+        for fid in victims:
+            self._current_bytes -= self._items.pop(fid).nbytes
+        self.evictions += len(victims)
+
+
+def _merge_hot_patches(old: FrontendHotPatch, new: FrontendHotPatch) -> FrontendHotPatch:
+    """合并同一子图尚未消费的增量，位姿序号与瞬时重锚提议只取最新帧。"""
+    if not (new.updated_surfaces or new.retired_surface_ids or new.invalidated_visual_ids):
+        return replace(old, pose_seq=new.pose_seq, reanchor_proposal=new.reanchor_proposal)
+    updated = {s.surface_id: s for s in old.updated_surfaces}
+    retired = set(old.retired_surface_ids)
+    invalidated = set(old.invalidated_visual_ids)
+    for surface in new.updated_surfaces:
+        updated[surface.surface_id] = surface
+        retired.discard(surface.surface_id)
+        invalidated.difference_update(surface.visual_point_ids)
+    for sid in new.retired_surface_ids:
+        updated.pop(sid, None)
+        retired.add(sid)
+    invalidated.update(new.invalidated_visual_ids)
+    return replace(
+        new,
+        updated_surfaces=tuple(updated[sid] for sid in sorted(updated)),
+        retired_surface_ids=tuple(sorted(retired)),
+        invalidated_visual_ids=tuple(sorted(invalidated)),
+    )
 
 
 class HotMapDoubleBuffer:
-    """线程安全的单槽位帧边界双缓冲通道，避免热路径重锁与 MVCC 拷贝。"""
+    """按子图合并未消费的增量，前端在帧边界按首次发布顺序取走。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pending: FrontendHotPatch | None = None
+        self._pending: OrderedDict[str, FrontendHotPatch] = OrderedDict()
         self.published_count = 0
         self.consumed_count = 0
         self.last_swap_ns = 0
 
     def publish(self, patch: FrontendHotPatch) -> None:
-        """后台线程发布最新增量补丁（若前端尚未消费则直接覆盖为最新）。"""
-        with self._lock:
-            self._pending = patch
-            self.published_count += 1
+        """锁外合并增量，期间若前端已取走旧包则仅发布本次变化。"""
+        key = patch.target_submap_id
+        while True:
+            with self._lock:
+                old = self._pending.get(key)
+                if old is None:
+                    self._pending[key] = patch
+                    self.published_count += 1
+                    return
+            merged = _merge_hot_patches(old, patch)
+            with self._lock:
+                if self._pending.get(key) is old:
+                    self._pending[key] = merged
+                    self.published_count += 1
+                    return
 
     def consume(self) -> FrontendHotPatch | None:
         """前端在帧边界以 O(1) 指针交换取走待应用补丁。"""
         with self._lock:
-            if self._pending is None:
+            if not self._pending:
                 return None
-            patch = self._pending
-            self._pending = None
+            _, patch = self._pending.popitem(last=False)
             self.consumed_count += 1
             self.last_swap_ns = time.monotonic_ns()
             return patch
+
+    def cancel_invalidation(self, submap_id: str, visual_id: int) -> None:
+        """跨子图重新挂接时，撤回旧子图中前端尚未取走的失效通知。"""
+        with self._lock:
+            old = self._pending.get(submap_id)
+            if old is not None and visual_id in old.invalidated_visual_ids:
+                self._pending[submap_id] = replace(
+                    old, invalidated_visual_ids=tuple(v for v in old.invalidated_visual_ids if v != visual_id),
+                )
 
 
 class MidtermSpatialMap:
@@ -216,11 +280,10 @@ class MidtermSpatialMap:
 
     def ingest_raw_frame(self, frame: RawRayFrame) -> RawRayFrame:
         """接收不可变原始关键帧并写入温缓存。"""
+        self.frame_cache.put_frame(frame)
         if frame.submap_id not in self._submaps:
             self.register_submap(frame.submap_id)
         self._frames[frame.frame_id] = frame
-        if frame.points_lidar.nbytes <= self.frame_cache.limit_bytes:
-            self.frame_cache.put(frame.frame_id, frame.points_lidar)
         return frame
 
     def ingest_snapshot_bridge_dir(self, kf_dir: Path, submap_id: str = "default") -> RawRayFrame:
@@ -279,10 +342,16 @@ class MidtermSpatialMap:
 
     def upsert_surface(self, surface: SurfaceElement) -> SurfaceElement:
         """新增或更新表面元素，并维护体素寻址索引。"""
-        if surface.submap_id not in self._submaps:
-            self.register_submap(surface.submap_id)
         existing = self._surfaces.get(surface.surface_id)
-        if existing is not None and existing.frozen:
+        if existing is None:
+            if surface.submap_id not in self._submaps:
+                self.register_submap(surface.submap_id)
+        elif existing.submap_id != surface.submap_id:
+            raise ValueError("不同子图不能复用同一个表面标识")
+        elif not surface.active:
+            self.retire_surface(surface.surface_id)
+            return self._surfaces[surface.surface_id]
+        elif existing.frozen:
             # 冻结几何后不允许借普通写入覆盖几何参数，只保留原有几何并合并来源与证据。
             surface = replace(
                 surface,
@@ -298,13 +367,27 @@ class MidtermSpatialMap:
                 hit_count=max(existing.hit_count, surface.hit_count),
                 free_count=max(existing.free_count, surface.free_count),
                 source_frames=existing.source_frames + surface.source_frames,
-                visual_point_ids=existing.visual_point_ids + surface.visual_point_ids,
+                visual_point_ids=existing.visual_point_ids,
                 semantic_movability_prior=(
                     surface.semantic_movability_prior
                     if surface.semantic_movability_prior is not None
                     else existing.semantic_movability_prior
                 ),
             )
+        elif surface.visual_point_ids != existing.visual_point_ids:
+            # 几何估计可能在重绑前已读出旧快照，视觉反向索引由绑定操作独占维护。
+            surface = replace(surface, visual_point_ids=existing.visual_point_ids)
+        return self._store_surface(surface)
+
+    def replace_split_surface(self, kept: SurfaceElement) -> SurfaceElement:
+        """显式分裂后以静态子面替换原几何，保留最新观测、语义先验和视觉绑定。"""
+        current = self._surfaces[kept.surface_id]
+        return self._store_surface(replace(
+            current, center=kept.center, normal=kept.normal, radius=kept.radius,
+            covariance=kept.covariance, point_count=kept.point_count, frozen=kept.frozen,
+        ))
+
+    def _store_surface(self, surface: SurfaceElement) -> SurfaceElement:
         self._surfaces[surface.surface_id] = surface
         self._reindex_surface(surface)
         if surface.active:
@@ -352,9 +435,23 @@ class MidtermSpatialMap:
     def bind_visual_patch(self, ref: VisualPatchRef) -> VisualPatchRef:
         """将视觉 Patch 通过外键绑定至宿主物理表面，避免删除时遗留悬空 Patch。"""
         surface = self._surfaces[ref.surface_id]
-        self._visuals[ref.visual_point_id] = ref
-        updated = replace(surface, visual_point_ids=surface.visual_point_ids + (ref.visual_point_id,))
-        self._surfaces[ref.surface_id] = updated
+        if not surface.active or surface.submap_id != ref.submap_id or not ref.valid:
+            raise ValueError("视觉绑定必须指向同一子图中的活跃表面且引用有效")
+        vid = ref.visual_point_id
+        old = self._visuals.get(vid)
+        if old is not None and old.valid and old.surface_id != ref.surface_id:
+            previous = self._surfaces[old.surface_id]
+            self._surfaces[old.surface_id] = replace(
+                previous, visual_point_ids=tuple(v for v in previous.visual_point_ids if v != vid),
+            )
+            self._dirty_updated_surfaces.add(old.surface_id)
+        elif old is not None and not old.valid and old.submap_id != ref.submap_id:
+            self.hot_buffer.cancel_invalidation(old.submap_id, vid)
+        if vid not in surface.visual_point_ids:
+            self._surfaces[ref.surface_id] = replace(surface, visual_point_ids=surface.visual_point_ids + (vid,))
+            self._dirty_updated_surfaces.add(ref.surface_id)
+        self._visuals[vid] = ref
+        self._dirty_invalidated_visuals.discard(vid)
         return ref
 
     def get_visual_patch(self, visual_point_id: int) -> VisualPatchRef | None:
@@ -367,11 +464,11 @@ class MidtermSpatialMap:
         invalidated: list[int] = []
         for vid in surface.visual_point_ids:
             ref = self._visuals.get(vid)
-            if ref is not None and ref.valid:
+            if ref is not None and ref.valid and ref.surface_id == sid:
                 self._visuals[vid] = replace(ref, valid=False)
                 invalidated.append(vid)
                 self._dirty_invalidated_visuals.add(vid)
-        retired = replace(surface, active=False)
+        retired = replace(surface, active=False, visual_point_ids=())
         self._surfaces[sid] = retired
         self._reindex_surface(retired)
         self._dirty_retired_surfaces.add(sid)

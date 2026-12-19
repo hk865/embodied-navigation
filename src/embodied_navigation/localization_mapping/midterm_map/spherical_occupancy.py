@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import islice
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -15,6 +17,7 @@ from .dynamic_occupancy import (
     PointDynamicClass,
     SurfaceLifecycleState,
     estimate_local_support_with_plane_stats,
+    retire_split_surface,
 )
 from .store import MidtermSpatialMap
 from .types import DynamicCluster, DynamicTrackSnapshot, RawRayFrame, SurfaceElement
@@ -262,6 +265,18 @@ class SphericalKeyframe:
     max_depth_3x3: np.ndarray
     valid_count_3x3: np.ndarray
     pixel_rep_idx: np.ndarray
+    submap_id: str | None = None
+
+
+class _BackwardEvidence(NamedTuple):
+    """反向投影的射线方向、距离与三类有效观测掩码。"""
+
+    directions: np.ndarray
+    r_plane: np.ndarray
+    r_min: np.ndarray
+    hit: np.ndarray
+    free: np.ndarray
+    occluded: np.ndarray
 
 
 def _project_points_to_bins(
@@ -333,6 +348,7 @@ def build_spherical_keyframe(
     profile: SensorProjectionProfile,
     *,
     min_range: float = 0.5,
+    submap_id: str | None = None,
 ) -> SphericalKeyframe:
     """用当前帧原始去噪观测构建球面深度图（同像素取最小有效深度）。"""
     h, w = profile.el_bins, profile.az_bins
@@ -350,7 +366,7 @@ def build_spherical_keyframe(
     min3, max3, cnt3 = _compute_3x3_stats(depth_map, profile.full_360)
     return SphericalKeyframe(
         int(frame_id), int(stamp_ns), T, T[:3, :3].T.copy(), T[:3, 3].copy(),
-        depth_map, min3, max3, cnt3, pixel_rep_idx,
+        depth_map, min3, max3, cnt3, pixel_rep_idx, submap_id,
     )
 
 
@@ -685,6 +701,62 @@ class SphericalOccupancyEngine:
     def _active_surfaces_for_submap(self, submap_id: str) -> list[SurfaceElement]:
         return [s for s in self.map_store._surfaces.values() if s.active and s.submap_id == submap_id]
 
+    def _backward_projection(
+        self,
+        cur_kf: SphericalKeyframe,
+        centers: np.ndarray,
+        normals: np.ndarray,
+    ) -> _BackwardEvidence | None:
+        """对面心和视觉点使用相同的视场、入射角、邻域与物理死区。"""
+        dirs_w = centers - cur_kf.t_submap_lidar
+        pts_l = dirs_w @ cur_kf.R_lidar_submap.T
+        v, u, r_plane, in_fov = _project_points_to_bins(pts_l, self.config.profile)
+        if not np.any(in_fov):
+            return None
+
+        cfg = self.config
+        norms = np.maximum(np.linalg.norm(dirs_w, axis=1), 1e-6)
+        directions = dirs_w / norms[:, None]
+        inc_cos = np.abs(np.sum(normals * directions, axis=1))
+        vc = cur_kf.valid_count_3x3[v, u]
+        r_min = cur_kf.min_depth_3x3[v, u]
+        r_max = cur_kf.max_depth_3x3[v, u]
+        valid = (
+            in_fov & (r_plane >= cfg.min_range)
+            & (inc_cos >= cfg.min_incidence_cos) & (vc >= cfg.min_valid_neighbors)
+        )
+        margin = _physical_margin(r_plane, cfg.profile, cfg, inc_cos=inc_cos)
+        is_hit = valid & (r_min <= r_plane + margin) & (r_max >= r_plane - margin)
+        is_free = valid & (r_min > r_plane + margin)
+        is_occ = valid & (r_max < r_plane - margin) & (~is_hit)
+        return _BackwardEvidence(directions, r_plane, r_min, is_hit, is_free, is_occ)
+
+    def _confirm_split_free(
+        self,
+        positions: np.ndarray,
+        normal: np.ndarray,
+        cur_kf: SphericalKeyframe,
+        state: SurfaceTemporalState,
+    ) -> np.ndarray:
+        """面心穿空不代表图块也穿空，仅复核分裂候选在近期独立关键帧中的投影。"""
+        needed = self.config.mixed_min_free_frames
+        recent = [cur_kf, *islice(reversed(self._keyframes), max(0, needed - 1))]
+        if (
+            len({kf.frame_id for kf in recent}) < needed
+            or any(kf.submap_id != cur_kf.submap_id for kf in recent)
+            or any(kf.stamp_ns < state.first_free_ns or kf.stamp_ns <= state.last_hit_ns for kf in recent)
+        ):
+            return np.zeros(len(positions), dtype=bool)
+        mask = np.ones(len(positions), dtype=bool)
+        for kf in recent:
+            evidence = self._backward_projection(kf, positions, normal)
+            if evidence is None:
+                return np.zeros_like(mask)
+            mask &= evidence.free
+            if not np.any(mask):
+                break
+        return mask
+
     def _backward_surface_check(
         self,
         cur_kf: SphericalKeyframe,
@@ -700,37 +772,25 @@ class SphericalOccupancyEngine:
         if not surfaces:
             return evicted_ids, split_ids, invalidated_visuals
 
+        cfg = self.config
         centers = np.vstack([s.center for s in surfaces])
         normals = np.vstack([s.normal for s in surfaces])
-        pts_l = (centers - cur_kf.t_submap_lidar) @ cur_kf.R_lidar_submap.T
-        v, u, r_plane, in_fov = _project_points_to_bins(pts_l, self.config.profile)
-        if not np.any(in_fov):
+        evidence = self._backward_projection(cur_kf, centers, normals)
+        if evidence is None:
             return evicted_ids, split_ids, invalidated_visuals
-
-        cfg = self.config
-        dirs_w = centers - cur_kf.t_submap_lidar
-        norms = np.maximum(np.linalg.norm(dirs_w, axis=1), 1e-6)
-        inc_cos = np.abs(np.sum(normals * (dirs_w / norms[:, None]), axis=1))
-        vc = cur_kf.valid_count_3x3[v, u]
-        r_min = cur_kf.min_depth_3x3[v, u]
-        r_max = cur_kf.max_depth_3x3[v, u]
-        valid = in_fov & (r_plane >= cfg.min_range) & (inc_cos >= cfg.min_incidence_cos) & (vc >= cfg.min_valid_neighbors)
-        margin = _physical_margin(r_plane, cfg.profile, cfg, inc_cos=inc_cos)
-        is_hit = valid & (r_min <= r_plane + margin) & (r_max >= r_plane - margin)
-        is_free = valid & (r_min > r_plane + margin)
-        is_occ = valid & (r_max < r_plane - margin) & (~is_hit)
+        directions, r_plane, r_min, is_hit, is_free, is_occ = evidence
 
         for idx in np.flatnonzero(is_hit | is_free | is_occ):
             surf = surfaces[int(idx)]
             sid = surf.surface_id
-            st = self._surface_states.setdefault(
-                sid,
-                SurfaceTemporalState(
+            st = self._surface_states.get(sid)
+            if st is None:
+                st = SurfaceTemporalState(
                     hit_frames=max(0, surf.hit_count),
                     last_hit_ns=int(surf.last_hit_ns),
                     lifecycle=SurfaceLifecycleState.ACTIVE if surf.active else SurfaceLifecycleState.EVICTED,
-                ),
-            )
+                )
+                self._surface_states[sid] = st
             if st.last_eval_frame_id == frame_id:
                 continue
             st.last_eval_frame_id = frame_id
@@ -738,7 +798,7 @@ class SphericalOccupancyEngine:
                 st.hit_frames += 1
                 st.last_hit_ns = max(st.last_hit_ns, stamp_ns)
                 st.free_streak = 0
-                obs_pt = cur_kf.t_submap_lidar + (dirs_w[idx] / norms[idx]) * float(r_min[idx])
+                obs_pt = cur_kf.t_submap_lidar + directions[idx] * float(r_min[idx])
                 st.hit_centroid_sum = obs_pt.copy() if st.hit_centroid_sum is None else st.hit_centroid_sum + obs_pt
                 st.hit_centroid_frames += 1
                 if st.hit_frames >= cfg.verify_hit_frames:
@@ -754,10 +814,10 @@ class SphericalOccupancyEngine:
                 if st.first_free_ns == 0:
                     st.first_free_ns = stamp_ns
                 st.last_free_ns = max(st.last_free_ns, stamp_ns)
-                pass_pt = cur_kf.t_submap_lidar + (dirs_w[idx] / norms[idx]) * float(r_plane[idx])
+                pass_pt = cur_kf.t_submap_lidar + directions[idx] * float(r_plane[idx])
                 st.free_centroid_sum = pass_pt.copy() if st.free_centroid_sum is None else st.free_centroid_sum + pass_pt
                 st.free_centroid_frames += 1
-                self.map_store.record_surface_evidence(sid, stamp_ns, is_hit=False)
+                surf = self.map_store.record_surface_evidence(sid, stamp_ns, is_hit=False)
 
                 span_ns = st.last_free_ns - st.first_free_ns
                 if st.free_streak >= cfg.dispute_free_streak and st.last_free_ns > st.last_hit_ns:
@@ -775,17 +835,19 @@ class SphericalOccupancyEngine:
                     if sep >= cfg.mixed_split_min_sep_m:
                         new_r = max(0.08, min(surf.radius * 0.65, max(0.08, 0.55 * sep)))
                         kept = replace(surf, center=hit_c, radius=new_r, frozen=False, active=True)
-                        self.map_store._surfaces[sid] = kept
-                        self.map_store._reindex_surface(kept)
-                        self.map_store._dirty_updated_surfaces.add(sid)
+                        self.map_store.replace_split_surface(kept)
                         dyn_sid = self._alloc_surface_id()
                         dyn_surf = replace(
                             surf, surface_id=dyn_sid, center=free_c,
                             radius=max(0.08, min(surf.radius * 0.5, 0.45 * sep)),
                             frozen=False, visual_point_ids=(), active=True,
                         )
-                        self.map_store.upsert_surface(dyn_surf)
-                        invalidated_visuals.extend(self.map_store.retire_surface(dyn_sid))
+                        invalidated_visuals.extend(retire_split_surface(
+                            self.map_store, surf, kept, dyn_surf,
+                            confirm_free=partial(
+                                self._confirm_split_free, normal=surf.normal, cur_kf=cur_kf, state=st,
+                            ),
+                        ))
                         self._surface_states[dyn_sid] = SurfaceTemporalState(
                             free_frames=st.free_frames, free_streak=st.free_streak,
                             first_free_ns=st.first_free_ns, last_free_ns=st.last_free_ns,
@@ -833,7 +895,7 @@ class SphericalOccupancyEngine:
         cur_v, cur_u, cur_r, cur_valid = _project_points_to_bins(pts_l, self.config.profile)
         cur_kf = build_spherical_keyframe(
             frame.frame_id, frame.stamp_ns, T_submap_lidar, pts_l,
-            self.config.profile, min_range=self.config.min_range,
+            self.config.profile, min_range=self.config.min_range, submap_id=frame.submap_id,
         )
 
         seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(

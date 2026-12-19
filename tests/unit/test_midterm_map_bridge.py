@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ from embodied_navigation.localization_mapping.midterm_map import (
     DegeneracyStatus,
     DynamicTrackSnapshot,
     FrameCache,
+    FrontendHotPatch,
     HotMapDoubleBuffer,
     MidtermSpatialMap,
     RawRayFrame,
@@ -59,7 +61,51 @@ def _make_surface(
 
 
 class TestFrameCacheAndDoubleBuffer(unittest.TestCase):
-    """验证温层 LRU 帧缓存与单槽位帧边界双缓冲语义。"""
+    """验证温层 LRU 帧缓存与按子图交付的帧边界双缓冲语义。"""
+
+    def test_replace_respects_budget_and_preserves_pinned_frames(self) -> None:
+        cache = FrameCache(limit_bytes=256)
+        small = np.ones((8, 3), dtype=np.float32)
+        cache.put(1, small)
+        cache.put(2, small)
+        cache.set_pinned([1])
+        cache.put(1, np.ones((16, 3)))
+        self.assertEqual((cache.loads, cache.evictions, cache.current_bytes), (2, 1, 192))
+        self.assertIsNone(cache.get(2))
+        cache.put(1, small)
+        cache.put(2, small)
+        self.assertEqual((cache.reloads, cache.peak_bytes, cache.current_bytes), (1, 192, 192))
+
+    def test_failed_growth_leaves_cache_and_lru_unchanged(self) -> None:
+        cache = FrameCache(limit_bytes=144)
+        pts = np.ones((4, 3))
+        for fid in (1, 2, 3):
+            cache.put(fid, pts * fid)
+        cache.set_pinned([3])
+        with self.assertRaises(RuntimeError):
+            cache.put(1, np.ones((12, 3)))
+        self.assertEqual((cache.current_bytes, cache.evictions), (144, 0))
+        cache.put(4, pts)
+        self.assertIsNone(cache.get(1))
+        np.testing.assert_array_equal(cache.get(2), pts * 2)
+        np.testing.assert_array_equal(cache.get(3), pts * 3)
+
+    def test_ingest_shares_immutable_points_and_replaces_atomically(self) -> None:
+        m = MidtermSpatialMap(cache_limit_bytes=96)
+        frame = RawRayFrame(1, 1, "a", np.eye(4), np.eye(4), np.ones((4, 3)), np.zeros(3))
+        m.ingest_raw_frame(frame)
+        m.ingest_raw_frame(replace(frame, frame_id=2))
+        m.frame_cache.set_pinned([2])
+        with self.assertRaises(RuntimeError):
+            m.ingest_raw_frame(replace(frame, points_lidar=np.ones((8, 3))))
+        self.assertIs(m.get_frame(1), frame)
+        self.assertIs(m.frame_cache.get(1), frame.points_lidar)
+        self.assertFalse(frame.points_lidar.flags.writeable)
+        large = replace(frame, points_lidar=np.ones((9, 3)))
+        m.ingest_raw_frame(large)
+        self.assertIs(m.get_frame(1), large)
+        self.assertIsNone(m.frame_cache.get(1))
+        self.assertEqual(m.frame_cache.current_bytes, 48)
 
     def test_lru_eviction_active_pin_and_readonly(self) -> None:
         pts = np.ones((4, 3), dtype=np.float32)  # 48 字节
@@ -87,8 +133,6 @@ class TestFrameCacheAndDoubleBuffer(unittest.TestCase):
         self.assertIsNone(buf.consume())
         s1 = _make_surface(1, (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0))
         s2 = _make_surface(2, (2.0, 0.0, 0.0), (-1.0, 0.0, 0.0))
-        from embodied_navigation.localization_mapping.midterm_map import FrontendHotPatch
-
         buf.publish(FrontendHotPatch("default", 1, (s1,), (), ()))
         buf.publish(FrontendHotPatch("default", 2, (s2,), (1,), (10,)))
         got = buf.consume()
@@ -101,6 +145,104 @@ class TestFrameCacheAndDoubleBuffer(unittest.TestCase):
         self.assertEqual(buf.published_count, 2)
         self.assertEqual(buf.consumed_count, 1)
         self.assertGreater(buf.last_swap_ns, 0)
+
+    def test_pending_deltas_stay_separate_across_submaps(self) -> None:
+        buf = HotMapDoubleBuffer()
+        buf.publish(FrontendHotPatch("a", 1, (), (1,), (7,)))
+        buf.publish(FrontendHotPatch("b", 4, (), (3,), (8,)))
+        buf.publish(FrontendHotPatch("a", 2, (), (2,), (9,)))
+        buf.publish(FrontendHotPatch("a", 3, (), (), ()))
+        self.assertEqual(buf.consume(), FrontendHotPatch("a", 3, (), (1, 2), (7, 9)))
+        self.assertEqual(buf.consume(), FrontendHotPatch("b", 4, (), (3,), (8,)))
+        self.assertIsNone(buf.consume())
+
+
+class TestSurfaceBindings(unittest.TestCase):
+    """覆盖旧几何快照、迟到的撤面通知与新宿主重绑的交错顺序。"""
+
+    def setUp(self) -> None:
+        self.store = MidtermSpatialMap()
+        for sid in (1, 2):
+            self.store.upsert_surface(_make_surface(
+                sid, (sid, 0, 0), (-1, 0, 0), frozen=sid == 1,
+            ))
+        self.ref = VisualPatchRef(7, 1, "default", 1, np.array([1, 0, 0]))
+        self.store.bind_visual_patch(self.ref)
+        self.store.publish_pending_hot_patch("default")
+        self.store.hot_buffer.consume()
+
+    def test_rebinding_survives_stale_geometry_and_retirement(self) -> None:
+        m = self.store
+        old, new = m.get_surface(1), m.get_surface(2)
+        for _ in range(2):
+            m.bind_visual_patch(replace(self.ref, surface_id=2))
+        patch = m.publish_pending_hot_patch("default")
+        self.assertEqual([(s.surface_id, s.visual_point_ids) for s in patch.updated_surfaces],
+                         [(1, ()), (2, (7,))])
+        self.assertEqual(m.upsert_surface(old).visual_point_ids, ())
+        self.assertEqual(m.upsert_surface(new).visual_point_ids, (7,))
+        self.assertEqual(m.retire_surface(1), ())
+        self.assertTrue(m.get_visual_patch(7).valid)
+        with self.assertRaises(ValueError):
+            m.bind_visual_patch(self.ref)
+        self.assertEqual(m.get_visual_patch(7).surface_id, 2)
+        self.assertEqual(m.retire_surface(2), (7,))
+        self.assertEqual(m.retire_surface(2), ())
+
+    def test_two_retirements_before_consume(self) -> None:
+        m = self.store
+        m.retire_surface(1)
+        m.publish_pending_hot_patch("default")
+        m.retire_surface(2)
+        latest = m.publish_pending_hot_patch("default")
+        self.assertEqual(latest.retired_surface_ids, (2,))
+        hot = m.hot_buffer.consume()
+        self.assertEqual(hot.retired_surface_ids, (1, 2))
+        self.assertEqual(hot.invalidated_visual_ids, (7,))
+        self.assertIsNone(m.hot_buffer.consume())
+
+    def test_reactivate_cancels_unconsumed_removal(self) -> None:
+        m = self.store
+        old = m.get_surface(1)
+        m.upsert_surface(replace(old, active=False))
+        self.assertFalse(m.get_visual_patch(7).valid)
+        m.publish_pending_hot_patch("default")
+        self.assertEqual(m.upsert_surface(old).visual_point_ids, ())
+        m.bind_visual_patch(self.ref)
+        m.publish_pending_hot_patch("default")
+        hot = m.hot_buffer.consume()
+        self.assertEqual(hot.retired_surface_ids, ())
+        self.assertEqual(hot.invalidated_visual_ids, ())
+        self.assertEqual(hot.updated_surfaces[0].visual_point_ids, (7,))
+
+    def test_rebind_cancels_older_submap_invalidation(self) -> None:
+        m = self.store
+        with self.assertRaises(ValueError):
+            m.upsert_surface(replace(m.get_surface(1), submap_id="b"))
+        m.upsert_surface(replace(m.get_surface(2), surface_id=3, submap_id="b"))
+        m.publish_pending_hot_patch("b")
+        m.retire_surface(1)
+        m.publish_pending_hot_patch("default")
+        m.bind_visual_patch(replace(self.ref, submap_id="b", surface_id=3))
+        m.publish_pending_hot_patch("b")
+        self.assertEqual(m.hot_buffer.consume().updated_surfaces[0].visual_point_ids, (7,))
+        previous = m.hot_buffer.consume()
+        self.assertEqual(previous.retired_surface_ids, (1,))
+        self.assertEqual(previous.invalidated_visual_ids, ())
+
+    def test_split_reindexes_frozen_surface_without_rolling_back_evidence(self) -> None:
+        m = self.store
+        old = m.get_surface(1)
+        new = replace(old, center=[4, 0, 0], radius=0.1)
+        m.record_surface_evidence(1, 77, is_hit=False)
+        m.set_semantic_movability_prior(1, "semi_static_movable")
+        self.assertEqual(m.upsert_surface(new).radius, old.radius)
+        kept = m.replace_split_surface(new)
+        self.assertEqual((kept.radius, kept.last_free_ns, kept.free_count), (0.1, 77, 1))
+        self.assertEqual(kept.semantic_movability_prior, "semi_static_movable")
+        self.assertEqual(kept.visual_point_ids, (7,))
+        self.assertEqual(m.surfaces_in_cell(m.cell_key(old.center)), ())
+        self.assertEqual(m.surfaces_in_cell(m.cell_key(new.center)), (kept,))
 
 
 class TestMidtermSpatialMap(unittest.TestCase):

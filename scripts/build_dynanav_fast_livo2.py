@@ -25,8 +25,9 @@ CORE_TEST_TARGETS = (
     "test_dynanav_sync_observation",
     "test_dynanav_same_pair",
     "test_dynanav_complete_scan",
+    "test_surface_lifecycle",
 )
-CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan)_native$"
+CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan|surface_lifecycle)_native$"
 
 
 def _run(cmd: list[str], env: dict[str, str]) -> None:
@@ -59,7 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.jobs <= 8:
         parser.error("--jobs must be within 1..8")
 
-    build_root = args.build_root.resolve()
+    # 保留调用方为中文挂载点提供的纯英文软链接，避免 ROS 接口生成器截断路径。
+    # 源码暂存仍会解析真实路径并检查仓库边界。
+    build_root = args.build_root.absolute()
     dep_prefix = args.dependency_prefix.resolve()
     install_ros = build_root / "install" / "ros"
     staged = stage_fast_livo2_source(ROOT / "third_party" / "fast_livo2", build_root)

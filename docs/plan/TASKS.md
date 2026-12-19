@@ -1,5 +1,13 @@
 # 活体任务板（TASKS）
 
+## 2026-12-19 中端表面生命周期修复
+
+| 分支 | 负责人 | 与 `main` 的共同祖先 | 固定父提交 | 目标与验收产物 | 消费者与去向 | 复盘日 |
+|---|---|---|---|---|---|---|
+| `fix/midterm-surface-lifecycle` | Codex | `20019d7` | `exp/slam-midterm-lidar-recall-refinement @ e7cadb7` | 修复重绑、分裂、连续发布和同格撤面，核对单测、回归与同输入回放，见数据卷 `runs/midterm-surface-lifecycle/` | Wave 1 地图桥、2A 动态占据和后续 2B 视觉，随底座经独立验收后交用户审阅合入 `main` | 2026-12-20 |
+
+下文为历史计划。
+
 > 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
 ## 使用说明

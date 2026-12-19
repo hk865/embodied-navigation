@@ -2,7 +2,15 @@
 
 `localization_mapping` 是七层架构中的定位建图层：把 FAST-LIVO2 前端的关键帧变成回环闭合/先验地图重定位后的 map→odom 修正，并提供纯 CPU 的语义点层与只读查询。它不包含 FAST-LIVO2 算法本体（在 `third_party/fast_livo2`），也不做规划、控制或任务状态机。
 
-盘点日期 2026-11-20（分支 `refactor/06-clean-base`，HEAD 5b880b2）。
+中端地图和原生构建入口更新于 2026-12-19（`fix/midterm-surface-lifecycle`，父提交 `e7cadb7`）。其余条目沿用 2026-11-20 的 `refactor/06-clean-base @ 5b880b2` 盘点。
+
+### 动态面与视觉点的交接
+
+- Wave 1 使用 `bind_visual_patch` 管理双向引用。几何更新保留最新绑定。温缓存按净增量逐出，复用原始帧的只读点云，字节上限只涵盖温缓存。
+- Wave 2A 分裂混合面时先迁移仍有静态支撑的视觉点，再撤销动态子面。球面路径还要求独立关键帧在该点投影处确认穿空。重叠、缺测或证据不足时保留视觉点。
+- Python 的 `publish_pending_hot_patch` 返回本帧增量。前端通过 `hot_buffer.consume()` 每次取走一个子图的累计变化。相同标识取最后状态，位姿序号和瞬时重锚提议取最新帧。
+- FAST-LIVO2 的[构建期补丁](../../../third_party/fast_livo2/patches/0016-midterm-surface-identity.patch)按进程内面元 ID 关联视觉点。显式清退只对相应叶节点冷却，复拟合失去支撑时解绑并保留视觉点。同址重建分配新标识。跨会话引用还需记录会话身份。
+- Wave 2B 接入时按子图、面元、视觉点和观测时刻传递证据。已实现上述生命周期管理，尚未接入光流判别。原生定向测试见 [test_surface_lifecycle.cpp](../../../tests/native/dynanav_lio/test_surface_lifecycle.cpp)。使用 [构建入口](../../../scripts/build_dynanav_fast_livo2.py) 的 `--with-tests` 运行。若 ROS 接口生成器截断中文挂载路径，可给 `--build-root` 传入指向数据卷的英文软链接下的新目录。
 
 ## 模块定位与架构层级
 
@@ -17,7 +25,7 @@
 ```text
 src/embodied_navigation/localization_mapping/
 ├── backend/                      # 点云 SLAM 后端（9 个 .py），见 backend/README.md
-├── midterm_map/                  # Wave 1 中端局部时空地图底座与三类核心查法（零 Agent 依赖）
+├── midterm_map/                  # 中端局部时空地图、射线与球面占据、只读动态跟踪
 ├── proprio_observer/             # 本体动力学速度观测与 6D/9D/12D-OU 联合 EKF，见 proprio_observer/README.md
 ├── semantic_mapping/             # 纯 CPU 语义点层与查询，见 semantic_mapping/README.md
 ├── README.md                     # 本文件
@@ -33,7 +41,7 @@ src/embodied_navigation/localization_mapping/
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、数据流、文件清单、测试与配置注意。 | — |
 | [__init__.py](__init__.py) | 模块 docstring（1 行），无重导出、无副作用。 | 无 |
-| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并按序应用构建期补丁（`0011`–`0013`），写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并依次应用 `0011`、`0012`、`0013`、`0015`、`0016`，写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
 | [midterm_map/](midterm_map/__init__.py) | Wave 1 中端局部时空地图底座：热/温/冷帧缓存、子图 `pose_seq`、双缓冲通道、三类核心查法（跨叶支撑、物理误差死区射线遍历、锚点保护共视反查）与 Agent 预留只读槽位。 | `MidtermSpatialMap`、`FrameCache`、`HotMapDoubleBuffer`、`query_cross_leaf_support`、`trace_ordered_rays`、`query_covisible_keyframes` |
 | [backend/README.md](backend/README.md) | 后端子模块文档：坐标约定、spool 数据流、配置加载、逐文件职责。 | — |
 | [backend/__init__.py](backend/__init__.py) | 后端包 docstring（6 行），说明只 `node` 依赖 ROS、后端不写前端 odometry。 | 无 |
