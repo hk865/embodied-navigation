@@ -1,0 +1,438 @@
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/degeneracy_subspace_guard.hpp
+@@ -0,0 +1,435 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace fastlivo_backend {
++
++// 行主序 6x6 矩阵与 6 维向量别名（零外部依赖，兼容纯 C++17 构建）。
++using Mat6 = std::array<double, 36>;
++using Vec6 = std::array<double, 6>;
++
++// DALIO 退化护栏参数（默认 enabled=false，零影响原版前端路径）。
++struct DegeneracyGuardParams {
++    bool enabled = false;
++    double scale_l0_m = 2.0;
++    std::size_t batch_size = 64;
++    double lambda_early_stop = 180.0;
++    double lambda_degenerate = 45.0;
++    double lambda_recover = 65.0;
++};
++
++struct DalioResult {
++    Mat6 H_candidate{};
++    Mat6 H_selected{};
++    Vec6 eigenvalues{};
++    // 列主方向存放：第 col 列对应 eigenvalues[col]，存储下标为 row * 6 + col。
++    Mat6 eigenvectors{};
++    std::size_t weak_dim = 0;
++    bool is_degenerate = false;
++    bool is_budget_starved = false;
++    bool early_stopped = false;
++    std::size_t used_batches = 0;
++    std::size_t selected_count = 0;
++    std::size_t total_count = 0;
++    std::vector<std::uint8_t> selected_mask;
++};
++
++inline void symmetrize_6x6(Mat6 &m) noexcept {
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t c = r + 1; c < 6; ++c) {
++            const double avg = 0.5 * (m[r * 6 + c] + m[c * 6 + r]);
++            m[r * 6 + c] = avg;
++            m[c * 6 + r] = avg;
++        }
++    }
++}
++
++inline Vec6 scale_diag_6(double scale_l0_m) noexcept {
++    const double inv_l0 = 1.0 / scale_l0_m;
++    return {inv_l0, inv_l0, inv_l0, 1.0, 1.0, 1.0};
++}
++
++inline Mat6 matmul_6x6(const Mat6 &a, const Mat6 &b) noexcept {
++    Mat6 out{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t k = 0; k < 6; ++k) {
++            const double aik = a[r * 6 + k];
++            if (aik == 0.0)
++                continue;
++            for (std::size_t c = 0; c < 6; ++c) {
++                out[r * 6 + c] += aik * b[k * 6 + c];
++            }
++        }
++    }
++    return out;
++}
++
++inline Vec6 matvec_6x6(const Mat6 &a, const Vec6 &x) noexcept {
++    Vec6 out{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        double acc = 0.0;
++        for (std::size_t c = 0; c < 6; ++c) {
++            acc += a[r * 6 + c] * x[c];
++        }
++        out[r] = acc;
++    }
++    return out;
++}
++
++// 确定性 6x6 对称 Jacobi 特征分解：返回升序特征值与单位正交特征向量（按列存放）。
++inline bool symmetric_eigen_6x6(const Mat6 &input, Vec6 &eigenvalues, Mat6 &eigenvectors,
++                                std::size_t max_iters = 500, double tol = 1e-13) noexcept {
++    Mat6 a = input;
++    symmetrize_6x6(a);
++    eigenvectors.fill(0.0);
++    for (std::size_t i = 0; i < 6; ++i) {
++        eigenvectors[i * 6 + i] = 1.0;
++    }
++
++    double max_diag = 1.0;
++    for (std::size_t i = 0; i < 6; ++i) {
++        max_diag = std::max(max_diag, std::fabs(a[i * 6 + i]));
++    }
++    const double eps = tol * max_diag;
++
++    for (std::size_t iter = 0; iter < max_iters; ++iter) {
++        std::size_t p = 0;
++        std::size_t q = 1;
++        double max_off = 0.0;
++        for (std::size_t r = 0; r < 6; ++r) {
++            for (std::size_t c = r + 1; c < 6; ++c) {
++                const double val = std::fabs(a[r * 6 + c]);
++                if (val > max_off) {
++                    max_off = val;
++                    p = r;
++                    q = c;
++                }
++            }
++        }
++        if (max_off <= eps)
++            break;
++
++        const double app = a[p * 6 + p];
++        const double aqq = a[q * 6 + q];
++        const double apq = a[p * 6 + q];
++        const double tau = (aqq - app) / (2.0 * apq);
++        const double t = (tau >= 0.0)
++                             ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
++                             : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
++        const double c = 1.0 / std::sqrt(1.0 + t * t);
++        const double s = t * c;
++
++        a[p * 6 + p] = app - t * apq;
++        a[q * 6 + q] = aqq + t * apq;
++        a[p * 6 + q] = 0.0;
++        a[q * 6 + p] = 0.0;
++
++        for (std::size_t k = 0; k < 6; ++k) {
++            if (k == p || k == q)
++                continue;
++            const double akp = a[k * 6 + p];
++            const double akq = a[k * 6 + q];
++            const double nkp = c * akp - s * akq;
++            const double nkq = s * akp + c * akq;
++            a[k * 6 + p] = nkp;
++            a[p * 6 + k] = nkp;
++            a[k * 6 + q] = nkq;
++            a[q * 6 + k] = nkq;
++        }
++
++        for (std::size_t k = 0; k < 6; ++k) {
++            const double vkp = eigenvectors[k * 6 + p];
++            const double vkq = eigenvectors[k * 6 + q];
++            eigenvectors[k * 6 + p] = c * vkp - s * vkq;
++            eigenvectors[k * 6 + q] = s * vkp + c * vkq;
++        }
++    }
++
++    // 按特征值升序排列列索引。
++    std::array<std::size_t, 6> order = {0, 1, 2, 3, 4, 5};
++    std::array<double, 6> raw_vals{};
++    for (std::size_t i = 0; i < 6; ++i) {
++        raw_vals[i] = a[i * 6 + i];
++    }
++    std::sort(order.begin(), order.end(), [&](std::size_t i, std::size_t j) {
++        return raw_vals[i] < raw_vals[j];
++    });
++
++    Mat6 sorted_vecs{};
++    for (std::size_t col = 0; col < 6; ++col) {
++        const std::size_t src = order[col];
++        eigenvalues[col] = raw_vals[src];
++        for (std::size_t row = 0; row < 6; ++row) {
++            sorted_vecs[row * 6 + col] = eigenvectors[row * 6 + src];
++        }
++    }
++    eigenvectors = sorted_vecs;
++    return true;
++}
++
++// 部分主元高斯消去求解 6x6 线性方程组 A * x = b。
++inline bool solve_6x6(const Mat6 &a_in, const Vec6 &b_in, Vec6 &x_out) noexcept {
++    double aug[6][7]{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t c = 0; c < 6; ++c) {
++            aug[r][c] = a_in[r * 6 + c];
++        }
++        aug[r][6] = b_in[r];
++    }
++    for (std::size_t col = 0; col < 6; ++col) {
++        std::size_t pivot = col;
++        double best = std::fabs(aug[col][col]);
++        for (std::size_t r = col + 1; r < 6; ++r) {
++            const double cand = std::fabs(aug[r][col]);
++            if (cand > best) {
++                best = cand;
++                pivot = r;
++            }
++        }
++        if (!std::isfinite(best) || best < 1e-15) {
++            x_out.fill(0.0);
++            return false;
++        }
++        if (pivot != col) {
++            for (std::size_t c = col; c < 7; ++c) {
++                std::swap(aug[col][c], aug[pivot][c]);
++            }
++        }
++        const double diag = aug[col][col];
++        for (std::size_t r = col + 1; r < 6; ++r) {
++            const double factor = aug[r][col] / diag;
++            aug[r][col] = 0.0;
++            for (std::size_t c = col + 1; c < 7; ++c) {
++                aug[r][c] -= factor * aug[col][c];
++            }
++        }
++    }
++    for (int r = 5; r >= 0; --r) {
++        double rhs = aug[r][6];
++        for (int c = r + 1; c < 6; ++c) {
++            rhs -= aug[r][c] * x_out[static_cast<std::size_t>(c)];
++        }
++        x_out[static_cast<std::size_t>(r)] = rhs / aug[r][r];
++    }
++    return true;
++}
++
++// 增量批处理选择器：良态早停省算力，退化吃满全部有效候选点，并区分预算饥饿。
++class DalioBatchSelector {
++  public:
++    explicit DalioBatchSelector(const DegeneracyGuardParams &params = {}) : params_(params) {}
++
++    const DegeneracyGuardParams &params() const noexcept { return params_; }
++    void set_params(const DegeneracyGuardParams &params) noexcept { params_ = params; }
++
++    DalioResult select(const std::vector<Vec6> &jacobians,
++                       const std::vector<double> &variances,
++                       bool prev_degenerate = false,
++                       std::size_t max_selected_count = 0,
++                       bool compute_full_candidate = true) const {
++        DalioResult result;
++        const std::size_t total_n = std::min(jacobians.size(), variances.size());
++        result.total_count = total_n;
++        result.selected_mask.assign(total_n, 0);
++
++        if (!params_.enabled) {
++            result.selected_mask.assign(total_n, 1);
++            result.selected_count = total_n;
++            result.used_batches = total_n > 0 ? 1 : 0;
++            for (std::size_t i = 0; i < 6; ++i) {
++                result.eigenvectors[i * 6 + i] = 1.0;
++            }
++            return result;
++        }
++
++        const Vec6 scale_d = scale_diag_6(params_.scale_l0_m);
++        std::vector<std::size_t> valid_indices;
++        std::vector<Vec6> valid_jw;
++        valid_indices.reserve(total_n);
++        valid_jw.reserve(total_n);
++
++        for (std::size_t i = 0; i < total_n; ++i) {
++            const double var = variances[i];
++            if (!std::isfinite(var) || var <= 0.0)
++                continue;
++            bool ok = true;
++            Vec6 row{};
++            const double inv_std = 1.0 / std::sqrt(var);
++            for (std::size_t c = 0; c < 6; ++c) {
++                const double val = jacobians[i][c];
++                if (!std::isfinite(val)) {
++                    ok = false;
++                    break;
++                }
++                row[c] = val * scale_d[c] * inv_std;
++            }
++            if (!ok)
++                continue;
++            valid_indices.push_back(i);
++            valid_jw.push_back(row);
++        }
++
++        const std::size_t valid_n = valid_jw.size();
++        const std::size_t limit =
++            (max_selected_count > 0 && max_selected_count < valid_n) ? max_selected_count : valid_n;
++        const std::size_t batch_sz = std::max<std::size_t>(1, params_.batch_size);
++
++        Mat6 h_sel{};
++        Vec6 tmp_evals{};
++        Mat6 tmp_evecs{};
++        for (std::size_t start = 0; start < limit; start += batch_sz) {
++            const std::size_t end = std::min(start + batch_sz, limit);
++            for (std::size_t idx = start; idx < end; ++idx) {
++                const Vec6 &j = valid_jw[idx];
++                for (std::size_t r = 0; r < 6; ++r) {
++                    const double jr = j[r];
++                    for (std::size_t c = r; c < 6; ++c) {
++                        const double val = jr * j[c];
++                        h_sel[r * 6 + c] += val;
++                        if (c != r)
++                            h_sel[c * 6 + r] += val;
++                    }
++                }
++                result.selected_mask[valid_indices[idx]] = 1;
++            }
++            result.selected_count = end;
++            ++result.used_batches;
++            symmetric_eigen_6x6(h_sel, tmp_evals, tmp_evecs);
++            if (tmp_evals[0] >= params_.lambda_early_stop) {
++                result.early_stopped = true;
++                break;
++            }
++        }
++        symmetrize_6x6(h_sel);
++        result.H_selected = h_sel;
++
++        Mat6 h_cand = h_sel;
++        if (compute_full_candidate && (result.early_stopped || result.selected_count < valid_n)) {
++            h_cand.fill(0.0);
++            for (const Vec6 &j : valid_jw) {
++                for (std::size_t r = 0; r < 6; ++r) {
++                    const double jr = j[r];
++                    for (std::size_t c = r; c < 6; ++c) {
++                        const double val = jr * j[c];
++                        h_cand[r * 6 + c] += val;
++                        if (c != r)
++                            h_cand[c * 6 + r] += val;
++                    }
++                }
++            }
++            symmetrize_6x6(h_cand);
++        }
++        result.H_candidate = h_cand;
++
++        symmetric_eigen_6x6(h_sel, result.eigenvalues, result.eigenvectors);
++        for (double &ev : result.eigenvalues) {
++            if (ev < 0.0)
++                ev = 0.0;
++        }
++
++        Vec6 cand_evals{};
++        Mat6 cand_evecs{};
++        double cand_min_eig = 0.0;
++        if (valid_n > 0) {
++            symmetric_eigen_6x6(h_cand, cand_evals, cand_evecs);
++            cand_min_eig = std::max(0.0, cand_evals[0]);
++        }
++
++        const double active_thresh =
++            prev_degenerate ? params_.lambda_recover : params_.lambda_degenerate;
++        const bool sel_weak = result.eigenvalues[0] < active_thresh;
++        const bool cand_strong = cand_min_eig >= active_thresh;
++
++        result.is_budget_starved = sel_weak && cand_strong;
++        result.is_degenerate = sel_weak && !cand_strong;
++
++        result.weak_dim = 0;
++        if (result.is_degenerate) {
++            for (double ev : result.eigenvalues) {
++                if (ev < active_thresh)
++                    ++result.weak_dim;
++            }
++        }
++        return result;
++    }
++
++  private:
++    DegeneracyGuardParams params_;
++};
++
++// 将测量信息阵与梯度投影至可观子空间并求解 dx = -solve(prior_info + H_proj, g_proj)。
++inline bool project_observable_subspace(const Mat6 &H_pose, const Vec6 &g_pose,
++                                        const Mat6 &prior_info, const DalioResult &analysis,
++                                        double scale_l0_m, Mat6 &out_H_proj, Vec6 &out_g_proj,
++                                        Vec6 &out_dx) noexcept {
++    Mat6 h_in = H_pose;
++    Mat6 p_in = prior_info;
++    symmetrize_6x6(h_in);
++    symmetrize_6x6(p_in);
++
++    if (!analysis.is_degenerate || analysis.weak_dim == 0) {
++        out_H_proj = h_in;
++        out_g_proj = g_pose;
++        Mat6 total{};
++        Vec6 neg_g{};
++        for (std::size_t i = 0; i < 36; ++i)
++            total[i] = p_in[i] + h_in[i];
++        for (std::size_t i = 0; i < 6; ++i)
++            neg_g[i] = -g_pose[i];
++        return solve_6x6(total, neg_g, out_dx);
++    }
++
++    const Vec6 scale_d = scale_diag_6(scale_l0_m);
++    Vec6 inv_d{};
++    for (std::size_t i = 0; i < 6; ++i)
++        inv_d[i] = 1.0 / scale_d[i];
++
++    // 转换至白化坐标：H_w = D * H * D, g_w = D * g。
++    Mat6 h_w{};
++    Vec6 g_w{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        g_w[r] = scale_d[r] * g_pose[r];
++        for (std::size_t c = 0; c < 6; ++c) {
++            h_w[r * 6 + c] = scale_d[r] * h_in[r * 6 + c] * scale_d[c];
++        }
++    }
++
++    // 构造可观子空间正交投影阵 P_f = V_f * V_f^T。
++    Mat6 p_f{};
++    for (std::size_t col = analysis.weak_dim; col < 6; ++col) {
++        for (std::size_t r = 0; r < 6; ++r) {
++            const double vr = analysis.eigenvectors[r * 6 + col];
++            for (std::size_t c = 0; c < 6; ++c) {
++                p_f[r * 6 + c] += vr * analysis.eigenvectors[c * 6 + col];
++            }
++        }
++    }
++    symmetrize_6x6(p_f);
++
++    const Mat6 h_proj_w = matmul_6x6(matmul_6x6(p_f, h_w), p_f);
++    const Vec6 g_proj_w = matvec_6x6(p_f, g_w);
++
++    // 映射回原始位姿坐标：H_proj = D^{-1} * H_proj_w * D^{-1}, g_proj = D^{-1} * g_proj_w。
++    for (std::size_t r = 0; r < 6; ++r) {
++        out_g_proj[r] = inv_d[r] * g_proj_w[r];
++        for (std::size_t c = 0; c < 6; ++c) {
++            out_H_proj[r * 6 + c] = inv_d[r] * h_proj_w[r * 6 + c] * inv_d[c];
++        }
++    }
++    symmetrize_6x6(out_H_proj);
++
++    Mat6 total{};
++    Vec6 neg_g{};
++    for (std::size_t i = 0; i < 36; ++i)
++        total[i] = p_in[i] + out_H_proj[i];
++    for (std::size_t i = 0; i < 6; ++i)
++        neg_g[i] = -out_g_proj[i];
++    return solve_6x6(total, neg_g, out_dx);
++}
++
++} // namespace fastlivo_backend

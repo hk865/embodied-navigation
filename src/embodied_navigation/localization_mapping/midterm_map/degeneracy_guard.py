@@ -1,0 +1,580 @@
+"""Wave 2C：DALIO 退化护栏、子空间止损、定向视觉补全、本体兜底与细结构保护。
+
+统一坐标系与尺度约定：
+- 位姿切向量顺序为 ``[d_theta (3,), d_t (3,)]``（旋转在前、平移在后）。
+- 白化尺度矩阵为 ``D = diag(1/L0, 1/L0, 1/L0, 1, 1, 1)``，其中 ``L0 = scale_l0_m``。
+- 原位姿扰动与白化坐标满足 ``dx = D @ dy``，故测量雅可比满足 ``J_w = J @ D``，
+  信息阵与梯度满足 ``H_w = D @ H @ D``、``g_w = D @ g``。
+- 高斯-牛顿步长为 ``dx = -solve(prior_info + H_proj, g_proj)``，即目标函数
+  ``0.5 * dx^T * (prior_info + H_proj) * dx + g_proj^T * dx`` 的极小解。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from .types import DegeneracyStatus, SurfaceElement
+
+
+def _symmetric(matrix: np.ndarray) -> np.ndarray:
+    """强制对称化，消除浮点舍入导致的微小非对称性。"""
+    return 0.5 * (matrix + matrix.T)
+
+
+def _scale_diag(scale_l0_m: float) -> np.ndarray:
+    """返回白化尺度阵对角元素 ``(1/L0, 1/L0, 1/L0, 1, 1, 1)``。"""
+    inv_l0 = 1.0 / float(scale_l0_m)
+    return np.array([inv_l0, inv_l0, inv_l0, 1.0, 1.0, 1.0], dtype=np.float64)
+
+
+def _normalize_vec3(vec: np.ndarray) -> np.ndarray | None:
+    """安全归一化三维向量；零向量或非有限值返回 None。"""
+    norm = float(np.linalg.norm(vec))
+    if not math.isfinite(norm) or norm < 1e-12:
+        return None
+    return vec / norm
+
+
+def _whiten_visual_block(
+    jacobian: np.ndarray,
+    variance: float | np.ndarray,
+    scale_d: np.ndarray,
+) -> np.ndarray | None:
+    """将视觉 Patch 雅可比与观测方差白化为 ``R^{-1/2} J D``。"""
+    j_mat = np.asarray(jacobian, dtype=np.float64)
+    if j_mat.ndim == 1:
+        if j_mat.shape != (6,):
+            raise ValueError(f"视觉雅可比形状必须为 (6,) 或 (m, 6)，实际为 {j_mat.shape}")
+        j_mat = j_mat[None, :]
+    elif j_mat.ndim != 2 or j_mat.shape[1] != 6:
+        raise ValueError(f"视觉雅可比形状必须为 (m, 6)，实际为 {j_mat.shape}")
+    if not np.isfinite(j_mat).all():
+        return None
+    m = j_mat.shape[0]
+    j_w = j_mat * scale_d[None, :]
+
+    var = np.asarray(variance, dtype=np.float64)
+    if var.ndim == 0:
+        v = float(var)
+        if not math.isfinite(v) or v <= 0.0:
+            return None
+        return j_w / math.sqrt(v)
+    if var.ndim == 1:
+        if var.shape != (m,) or not np.isfinite(var).all() or np.any(var <= 0.0):
+            return None
+        return j_w / np.sqrt(var)[:, None]
+    if var.ndim == 2 and var.shape == (m, m):
+        if not np.isfinite(var).all():
+            return None
+        sym_var = _symmetric(var)
+        eigvals, eigvecs = np.linalg.eigh(sym_var)
+        if float(eigvals[0]) <= 0.0:
+            return None
+        r_inv_sqrt = (eigvecs / np.sqrt(eigvals)[None, :]) @ eigvecs.T
+        return r_inv_sqrt @ j_w
+    raise ValueError(f"视觉方差形状不合法: {var.shape}（期望标量、({m},) 或 ({m}, {m})）")
+
+
+# 13 个覆盖半球表面的规范化方向（轴向、面对角与体对角），用于法向分布统计。
+_HEMISPHERE_DIRS: np.ndarray = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 0.0, -1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, 1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, -1.0],
+        [1.0, -1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ],
+    dtype=np.float64,
+)
+_HEMISPHERE_DIRS /= np.linalg.norm(_HEMISPHERE_DIRS, axis=1, keepdims=True)
+
+
+@dataclass(frozen=True)
+class DegeneracyGuardConfig:
+    """DALIO 退化护栏、子空间止损、视觉补全与细结构保护统一参数。"""
+
+    scale_l0_m: float = 2.0
+    batch_size: int = 64
+    lambda_early_stop: float = 180.0
+    lambda_degenerate: float = 45.0
+    lambda_recover: float = 65.0
+    base_visual_budget: int = 16
+    degenerate_visual_budget: int = 48
+    min_patch_quality: float = 0.35
+    min_weak_sensitivity: float = 1e-3
+    spatial_dedup_radius_m: float = 0.35
+    proprio_dual_degeneracy_gain_min: float = 5.0
+    fine_voxel_size: float = 0.125
+    scarce_normal_ratio_max: float = 0.15
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.scale_l0_m) or self.scale_l0_m <= 0.0:
+            raise ValueError("scale_l0_m 必须为有限正数")
+        if isinstance(self.batch_size, bool) or self.batch_size <= 0:
+            raise ValueError("batch_size 必须为正整数")
+        for name in ("lambda_early_stop", "lambda_degenerate", "lambda_recover"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} 必须为有限正数")
+        if self.lambda_recover < self.lambda_degenerate:
+            raise ValueError("lambda_recover 不能小于 lambda_degenerate")
+        if self.base_visual_budget < 0 or self.degenerate_visual_budget < 0:
+            raise ValueError("视觉预算不能为负数")
+        if not (0.0 <= self.min_patch_quality <= 1.0):
+            raise ValueError("min_patch_quality 必须在 [0, 1] 内")
+        if not math.isfinite(self.min_weak_sensitivity) or self.min_weak_sensitivity < 0.0:
+            raise ValueError("min_weak_sensitivity 必须为非负有限数")
+        if not math.isfinite(self.spatial_dedup_radius_m) or self.spatial_dedup_radius_m < 0.0:
+            raise ValueError("spatial_dedup_radius_m 必须为非负有限数")
+        if not math.isfinite(self.proprio_dual_degeneracy_gain_min) or self.proprio_dual_degeneracy_gain_min < 0.0:
+            raise ValueError("proprio_dual_degeneracy_gain_min 必须为非负有限数")
+        if not math.isfinite(self.fine_voxel_size) or self.fine_voxel_size <= 0.0:
+            raise ValueError("fine_voxel_size 必须为有限正数")
+        if not (0.0 < self.scarce_normal_ratio_max <= 1.0):
+            raise ValueError("scarce_normal_ratio_max 必须在 (0, 1] 内")
+
+
+@dataclass(frozen=True)
+class DegeneracyAnalysis:
+    """单帧白化信息阵谱分解与退化/预算饥饿判定结果。"""
+
+    H_candidate: np.ndarray
+    H_selected: np.ndarray
+    eigenvalues: np.ndarray
+    eigenvectors: np.ndarray
+    weak_basis_Uw: np.ndarray
+    observable_basis_Vf: np.ndarray
+    is_degenerate: bool
+    is_budget_starved: bool
+    used_batches: int
+    selected_count: int
+    total_count: int
+    early_stopped: bool
+    scale_l0_m: float = 2.0
+
+    def to_degeneracy_status(
+        self,
+        stamp_ns: int,
+        R_odom_body: np.ndarray | None = None,
+    ) -> DegeneracyStatus:
+        """导出供中端地图与上层规划消费的只读退化状态快照。"""
+        weakest = self.eigenvectors[:, 0]
+        direction = _normalize_vec3(weakest[3:6])
+        if direction is None:
+            # 纯旋转退化时安全回退到旋转弱轴或默认 +x 轴，保证输出为单位向量。
+            direction = _normalize_vec3(weakest[:3])
+        if direction is None:
+            direction = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if R_odom_body is not None:
+            rot = np.asarray(R_odom_body, dtype=np.float64)
+            if rot.shape != (3, 3):
+                raise ValueError(f"R_odom_body 形状必须为 (3, 3)，实际为 {rot.shape}")
+            rotated = _normalize_vec3(rot @ direction)
+            if rotated is not None:
+                direction = rotated
+        return DegeneracyStatus(
+            stamp_ns=int(stamp_ns),
+            min_eigenvalue=float(self.eigenvalues[0]),
+            weak_direction_odom=(float(direction[0]), float(direction[1]), float(direction[2])),
+            is_degenerate=bool(self.is_degenerate),
+        )
+
+
+def dalio_incremental_select(
+    jacobians_6: np.ndarray,
+    residuals: np.ndarray | None,
+    variances: float | np.ndarray,
+    config: DegeneracyGuardConfig,
+    *,
+    prev_degenerate: bool = False,
+    max_selected_count: int | None = None,
+    compute_full_candidate: bool = True,
+) -> tuple[np.ndarray, DegeneracyAnalysis]:
+    """按批增量累加白化信息阵：良态早停省算力，退化则吃满全部有效候选点。
+
+    若显式提供 ``max_selected_count`` 且出现 ``H_candidate`` 强而 ``H_selected`` 弱，
+    将置位 ``is_budget_starved=True`` 且保持 ``is_degenerate=False``，防止把预算饥饿
+    误报为场景几何退化。
+    """
+    j_raw = np.asarray(jacobians_6, dtype=np.float64)
+    if j_raw.ndim != 2 or j_raw.shape[1] != 6:
+        raise ValueError(f"jacobians_6 形状必须为 (N, 6)，实际为 {j_raw.shape}")
+    total_n = int(j_raw.shape[0])
+    if residuals is not None:
+        res_arr = np.asarray(residuals, dtype=np.float64)
+        if res_arr.shape != (total_n,):
+            raise ValueError(f"residuals 形状必须为 ({total_n},)，实际为 {res_arr.shape}")
+        res_valid = np.isfinite(res_arr)
+    else:
+        res_valid = np.ones(total_n, dtype=bool)
+
+    var_arr = np.asarray(variances, dtype=np.float64)
+    if var_arr.ndim == 0:
+        v_scalar = float(var_arr)
+        var_valid = math.isfinite(v_scalar) and v_scalar > 0.0
+        var_vec = np.full(total_n, v_scalar, dtype=np.float64) if var_valid else np.zeros(total_n, dtype=np.float64)
+        row_var_ok = np.full(total_n, var_valid, dtype=bool)
+    elif var_arr.shape == (total_n,):
+        row_var_ok = np.isfinite(var_arr) & (var_arr > 0.0)
+        var_vec = var_arr
+    else:
+        raise ValueError(f"variances 必须为标量或长度为 {total_n} 的一维数组")
+
+    valid_mask = np.isfinite(j_raw).all(axis=1) & res_valid & row_var_ok
+    valid_indices = np.flatnonzero(valid_mask)
+    selected_mask = np.zeros(total_n, dtype=bool)
+
+    scale_d = _scale_diag(config.scale_l0_m)
+    if valid_indices.size > 0:
+        j_valid_w = (j_raw[valid_indices] * scale_d[None, :]) / np.sqrt(var_vec[valid_indices])[:, None]
+    else:
+        j_valid_w = np.zeros((0, 6), dtype=np.float64)
+
+    limit = int(j_valid_w.shape[0])
+    if max_selected_count is not None:
+        if max_selected_count < 0:
+            raise ValueError("max_selected_count 不能为负数")
+        limit = min(limit, int(max_selected_count))
+
+    h_selected = np.zeros((6, 6), dtype=np.float64)
+    used_batches = 0
+    selected_count = 0
+    early_stopped = False
+    batch_sz = int(config.batch_size)
+
+    for start in range(0, limit, batch_sz):
+        end = min(start + batch_sz, limit)
+        chunk = j_valid_w[start:end]
+        h_selected += chunk.T @ chunk
+        selected_mask[valid_indices[start:end]] = True
+        selected_count = end
+        used_batches += 1
+        h_sym = _symmetric(h_selected)
+        min_eig = float(np.linalg.eigvalsh(h_sym)[0])
+        if min_eig >= config.lambda_early_stop:
+            early_stopped = True
+            break
+
+    h_selected = _symmetric(h_selected)
+    if compute_full_candidate and (early_stopped or selected_count < int(j_valid_w.shape[0])):
+        h_candidate = _symmetric(j_valid_w.T @ j_valid_w) if j_valid_w.shape[0] > 0 else np.zeros((6, 6), dtype=np.float64)
+    else:
+        h_candidate = h_selected.copy()
+
+    eigvals, eigvecs = np.linalg.eigh(h_selected)
+    eigvals = np.maximum(eigvals, 0.0)
+    active_thresh = config.lambda_recover if prev_degenerate else config.lambda_degenerate
+    sel_weak = float(eigvals[0]) < active_thresh
+    cand_min_eig = float(np.linalg.eigvalsh(h_candidate)[0]) if j_valid_w.shape[0] > 0 else 0.0
+    cand_strong = cand_min_eig >= active_thresh
+
+    is_budget_starved = bool(sel_weak and cand_strong)
+    is_degenerate = bool(sel_weak and not cand_strong)
+
+    if is_degenerate:
+        weak_mask = eigvals < active_thresh
+        weak_basis = eigvecs[:, weak_mask]
+        obs_basis = eigvecs[:, ~weak_mask]
+    else:
+        # 良态或仅预算饥饿时不裁切可观方向，防止误触发子空间零化。
+        weak_basis = eigvecs[:, :0]
+        obs_basis = eigvecs
+
+    return selected_mask, DegeneracyAnalysis(
+        H_candidate=h_candidate,
+        H_selected=h_selected,
+        eigenvalues=eigvals,
+        eigenvectors=eigvecs,
+        weak_basis_Uw=weak_basis,
+        observable_basis_Vf=obs_basis,
+        is_degenerate=is_degenerate,
+        is_budget_starved=is_budget_starved,
+        used_batches=used_batches,
+        selected_count=selected_count,
+        total_count=total_n,
+        early_stopped=early_stopped,
+        scale_l0_m=float(config.scale_l0_m),
+    )
+
+
+def project_observable_subspace_update(
+    H_pose: np.ndarray,
+    g_pose: np.ndarray,
+    prior_info: np.ndarray,
+    analysis: DegeneracyAnalysis,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """将测量信息阵与梯度投影至可观子空间并求解增量 ``dx``。
+
+    约定：``dx = -solve(prior_info + H_proj, g_proj)``。
+    非退化帧原样直通（零扰动）；退化帧在白化坐标下使用
+    ``P_f = V_f @ V_f.T`` 投影测量项，先验信息阵保持完整不变。
+    """
+    h_in = _symmetric(np.asarray(H_pose, dtype=np.float64))
+    g_in = np.asarray(g_pose, dtype=np.float64)
+    p_in = _symmetric(np.asarray(prior_info, dtype=np.float64))
+    if h_in.shape != (6, 6) or p_in.shape != (6, 6) or g_in.shape != (6,):
+        raise ValueError("H_pose/prior_info 必须为 (6, 6)，g_pose 必须为 (6,)")
+
+    if not analysis.is_degenerate or analysis.weak_basis_Uw.shape[1] == 0:
+        dx = -np.linalg.solve(p_in + h_in, g_in)
+        return h_in.copy(), g_in.copy(), dx
+
+    scale_d = _scale_diag(analysis.scale_l0_m)
+    inv_d = 1.0 / scale_d
+    h_w = (scale_d[:, None] * h_in) * scale_d[None, :]
+    g_w = scale_d * g_in
+
+    v_f = analysis.observable_basis_Vf
+    p_f = v_f @ v_f.T
+    h_proj_w = _symmetric(p_f @ h_w @ p_f)
+    g_proj_w = p_f @ g_w
+
+    h_proj = _symmetric((inv_d[:, None] * h_proj_w) * inv_d[None, :])
+    g_proj = inv_d * g_proj_w
+    dx = -np.linalg.solve(p_in + h_proj, g_proj)
+    return h_proj, g_proj, dx
+
+
+@dataclass(frozen=True)
+class VisualPatchCandidate:
+    """待筛选的视觉 Patch 候选及其位姿雅可比与观测质量。"""
+
+    patch_id: int
+    position: np.ndarray
+    jacobian_pose: np.ndarray
+    variance: float | np.ndarray
+    quality_score: float
+
+    def __post_init__(self) -> None:
+        pos = np.array(self.position, dtype=np.float64, copy=True)
+        if pos.shape != (3,):
+            raise ValueError(f"position 形状必须为 (3,)，实际为 {pos.shape}")
+        object.__setattr__(self, "position", pos)
+
+
+def score_and_select_visual_patches(
+    candidates: Iterable[VisualPatchCandidate],
+    analysis: DegeneracyAnalysis,
+    config: DegeneracyGuardConfig,
+) -> tuple[tuple[VisualPatchCandidate, ...], float]:
+    """按完整弱方向灵敏度评分筛选视觉 Patch，拒收低质量并执行空间去重。
+
+    评分公式：``s_j = || R_{V,j}^{-1/2} J_{V,j} D U_w ||_F^2``。
+    若全部候选质量低于 ``min_patch_quality`` 或灵敏度不足，允许返回空集。
+    """
+    scale_d = _scale_diag(config.scale_l0_m)
+    u_w = analysis.weak_basis_Uw
+    is_deg = bool(analysis.is_degenerate and u_w.shape[1] > 0)
+    budget = config.degenerate_visual_budget if is_deg else config.base_visual_budget
+    if budget <= 0:
+        return (), 0.0
+
+    scored: list[tuple[float, float, VisualPatchCandidate]] = []
+    for cand in candidates:
+        if not math.isfinite(cand.quality_score) or cand.quality_score < config.min_patch_quality:
+            continue
+        if not np.isfinite(cand.position).all():
+            continue
+        j_tilde = _whiten_visual_block(cand.jacobian_pose, cand.variance, scale_d)
+        if j_tilde is None:
+            continue
+        if is_deg:
+            sens = j_tilde @ u_w
+            score = float(np.sum(sens * sens))
+            if score < config.min_weak_sensitivity:
+                continue
+        else:
+            score = float(np.sum(j_tilde * j_tilde))
+        scored.append((score, float(cand.quality_score), cand))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2].patch_id))
+
+    selected: list[VisualPatchCandidate] = []
+    total_weak_gain = 0.0
+    radius = float(config.spatial_dedup_radius_m)
+    for score, _, cand in scored:
+        if radius > 0.0 and any(float(np.linalg.norm(cand.position - prev.position)) < radius for prev in selected):
+            continue
+        selected.append(cand)
+        if is_deg:
+            total_weak_gain += score
+        if len(selected) >= budget:
+            break
+    return tuple(selected), float(total_weak_gain)
+
+
+def fuse_proprio_velocity_fallback(
+    H_combined: np.ndarray,
+    g_combined: np.ndarray,
+    analysis: DegeneracyAnalysis,
+    visual_weak_gain: float,
+    proprio_vel_residual_3: np.ndarray,
+    proprio_vel_cov_3x3: np.ndarray,
+    config: DegeneracyGuardConfig,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """双退化（激光退化且视觉弱方向增益不足）时融合本体速度先验至剩余不可观平移子空间。
+
+    不覆盖已可观的平移轴与旋转轴；返回 ``(H_out, g_out, fused)``。
+    """
+    h_out = _symmetric(np.asarray(H_combined, dtype=np.float64)).copy()
+    g_out = np.asarray(g_combined, dtype=np.float64).copy()
+    if h_out.shape != (6, 6) or g_out.shape != (6,):
+        raise ValueError("H_combined 必须为 (6, 6)，g_combined 必须为 (6,)")
+    if not analysis.is_degenerate or analysis.weak_basis_Uw.shape[1] == 0:
+        return h_out, g_out, False
+    if float(visual_weak_gain) >= config.proprio_dual_degeneracy_gain_min:
+        return h_out, g_out, False
+
+    res_v = np.asarray(proprio_vel_residual_3, dtype=np.float64)
+    cov_v = np.asarray(proprio_vel_cov_3x3, dtype=np.float64)
+    if res_v.shape != (3,) or cov_v.shape != (3, 3):
+        raise ValueError("本体速度残差必须为 (3,)，协方差必须为 (3, 3)")
+    if not np.isfinite(res_v).all() or not np.isfinite(cov_v).all():
+        return h_out, g_out, False
+
+    # 从白化弱基的平移块提取正交基，确保仅约束真正不可观的平移方向。
+    u_wt_raw = analysis.weak_basis_Uw[3:6, :]
+    u_left, s_vals, _ = np.linalg.svd(u_wt_raw, full_matrices=False)
+    keep = s_vals > 1e-6
+    if not np.any(keep):
+        return h_out, g_out, False
+    u_wt = u_left[:, keep]
+    p_wt = u_wt @ u_wt.T
+
+    sym_cov = _symmetric(cov_v)
+    eigvals, eigvecs = np.linalg.eigh(sym_cov)
+    if float(eigvals[0]) <= 0.0:
+        return h_out, g_out, False
+    info_v = (eigvecs / eigvals[None, :]) @ eigvecs.T
+    info_proj = _symmetric(p_wt @ info_v @ p_wt)
+    g_proj = p_wt @ (info_v @ res_v)
+
+    h_out[3:6, 3:6] = _symmetric(h_out[3:6, 3:6] + info_proj)
+    g_out[3:6] = g_out[3:6] + g_proj
+    return h_out, g_out, True
+
+
+@dataclass(frozen=True)
+class FineStructureProtectionResult:
+    """细结构保护分析结果，含受保护面元 ID、细体素键与钉住锚点帧。"""
+
+    protected_surface_ids: tuple[int, ...]
+    pinned_anchor_frame_ids: tuple[int, ...]
+    fine_voxel_keys: tuple[tuple[int, int, int], ...]
+    scarce_surface_ids: tuple[int, ...]
+    weak_sensitive_surface_ids: tuple[int, ...]
+    normal_ratios: dict[int, float]
+
+
+class FineStructureProtector:
+    """统计局部窗口表面法向分布，保护门框/拐角/柱体稀缺面元与走廊入口良态锚点帧。"""
+
+    def __init__(
+        self,
+        config: DegeneracyGuardConfig | None = None,
+        *,
+        weak_normal_sensitivity_min: float = 0.25,
+    ) -> None:
+        self.config = DegeneracyGuardConfig() if config is None else config
+        self.weak_normal_sensitivity_min = float(weak_normal_sensitivity_min)
+        self._last_healthy_frame_id: int | None = None
+        self._pinned_anchor_frame_ids: tuple[int, ...] = ()
+
+    @property
+    def pinned_anchor_frame_ids(self) -> tuple[int, ...]:
+        """当前退化段需要钉住的走廊入口良态锚点帧 ID。"""
+        return self._pinned_anchor_frame_ids
+
+    def update_frame_health(
+        self,
+        frame_id: int,
+        is_degenerate: bool,
+        *,
+        is_budget_starved: bool = False,
+    ) -> tuple[int, ...]:
+        """根据帧健康状态维护退化走廊入口最后一帧良态关键帧。"""
+        fid = int(frame_id)
+        if not is_degenerate and not is_budget_starved:
+            self._last_healthy_frame_id = fid
+            self._pinned_anchor_frame_ids = ()
+        elif is_degenerate and not self._pinned_anchor_frame_ids and self._last_healthy_frame_id is not None:
+            self._pinned_anchor_frame_ids = (self._last_healthy_frame_id,)
+        return self._pinned_anchor_frame_ids
+
+    def _fine_voxel_key(self, point: np.ndarray) -> tuple[int, int, int]:
+        inv_v = 1.0 / self.config.fine_voxel_size
+        return (
+            int(math.floor(float(point[0]) * inv_v)),
+            int(math.floor(float(point[1]) * inv_v)),
+            int(math.floor(float(point[2]) * inv_v)),
+        )
+
+    @staticmethod
+    def _normal_bin(normal: np.ndarray) -> int:
+        dots = np.abs(_HEMISPHERE_DIRS @ normal)
+        return int(np.argmax(dots))
+
+    def protect_surfaces(
+        self,
+        surfaces: Iterable[SurfaceElement],
+        analysis: DegeneracyAnalysis,
+        *,
+        extra_pinned_frame_ids: Iterable[int] = (),
+    ) -> FineStructureProtectionResult:
+        """识别法向稀缺或沿弱方向敏感的细结构面元，输出保护名单与锚点帧。"""
+        active = [s for s in surfaces if s.active]
+        pinned = tuple(dict.fromkeys((*self._pinned_anchor_frame_ids, *(int(f) for f in extra_pinned_frame_ids))))
+        if not active:
+            return FineStructureProtectionResult((), pinned, (), (), (), {})
+
+        bins: dict[int, int] = {}
+        surf_bin: dict[int, int] = {}
+        for surf in active:
+            b = self._normal_bin(surf.normal)
+            surf_bin[surf.surface_id] = b
+            bins[b] = bins.get(b, 0) + 1
+        total = float(len(active))
+
+        u_wt = analysis.weak_basis_Uw[3:6, :] if (analysis.is_degenerate and analysis.weak_basis_Uw.shape[1] > 0) else None
+        scarce_ids: list[int] = []
+        weak_ids: list[int] = []
+        protected_ids: set[int] = set()
+        fine_keys: set[tuple[int, int, int]] = set()
+        normal_ratios: dict[int, float] = {}
+
+        for surf in sorted(active, key=lambda s: s.surface_id):
+            ratio = bins[surf_bin[surf.surface_id]] / total
+            normal_ratios[surf.surface_id] = ratio
+            is_scarce = ratio < self.config.scarce_normal_ratio_max
+            is_weak_sens = False
+            if u_wt is not None:
+                proj = u_wt.T @ surf.normal
+                is_weak_sens = float(np.dot(proj, proj)) >= self.weak_normal_sensitivity_min
+            if is_scarce:
+                scarce_ids.append(surf.surface_id)
+            if is_weak_sens:
+                weak_ids.append(surf.surface_id)
+            if is_scarce or is_weak_sens:
+                protected_ids.add(surf.surface_id)
+                fine_keys.add(self._fine_voxel_key(surf.center))
+
+        return FineStructureProtectionResult(
+            protected_surface_ids=tuple(sorted(protected_ids)),
+            pinned_anchor_frame_ids=pinned,
+            fine_voxel_keys=tuple(sorted(fine_keys)),
+            scarce_surface_ids=tuple(scarce_ids),
+            weak_sensitive_surface_ids=tuple(weak_ids),
+            normal_ratios=normal_ratios,
+        )
