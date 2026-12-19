@@ -284,22 +284,22 @@ class TestSphericalOccupancy(unittest.TestCase):
             lib.midterm_occ_create.argtypes = [ctypes.c_int]
             lib.midterm_occ_create.restype = ctypes.c_void_p
             lib.midterm_occ_destroy.argtypes = [ctypes.c_void_p]
-            lib.midterm_occ_estimate_support.argtypes = [
+            lib.midterm_occ_estimate_support_with_height.argtypes = [
                 ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
                 ctypes.c_double, ctypes.c_double, ctypes.c_double,
-                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double),
             ]
-            lib.midterm_occ_process_frame.argtypes = [
+            lib.midterm_occ_process_frame_with_height.argtypes = [
                 ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
                 ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
                 ctypes.POINTER(ctypes.c_float), ctypes.c_size_t,
-                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double),
                 ctypes.POINTER(_CSurface), ctypes.c_size_t,
                 ctypes.POINTER(ctypes.c_uint8),
                 ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t,
                 ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t),
             ]
-            lib.midterm_occ_process_frame.restype = ctypes.c_int
+            lib.midterm_occ_process_frame_with_height.restype = ctypes.c_int
 
             handle = lib.midterm_occ_create(1)  # os1_32
             try:
@@ -331,10 +331,12 @@ class TestSphericalOccupancy(unittest.TestCase):
                     res_py = eng.process_frame(_make_frame(i, stamp, pts_l, x=x_ego))
                     pts_w = np.ascontiguousarray(pts_l.astype(np.float64) + np.array([x_ego, 0.0, 0.0]))
                     sup_cc = np.zeros(pts_l.shape[0], dtype=np.uint8)
-                    lib.midterm_occ_estimate_support(
+                    sup_h_cc = np.zeros(pts_l.shape[0], dtype=np.float64)
+                    lib.midterm_occ_estimate_support_with_height(
                         pts_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         pts_w.shape[0], prof.support_cell_size, 35.0, 0.12,
                         sup_cc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        sup_h_cc.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     )
                     sup_parity = float(np.mean((sup_cc > 0) == res_py.support_mask))
                     self.assertGreaterEqual(sup_parity, 0.999)
@@ -344,19 +346,20 @@ class TestSphericalOccupancy(unittest.TestCase):
                     ev_ids = (ctypes.c_int64 * 16)()
                     ev_cnt = ctypes.c_size_t(0)
                     sp_cnt = ctypes.c_size_t(0)
-                    rc = lib.midterm_occ_process_frame(
+                    rc = lib.midterm_occ_process_frame_with_height(
                         handle, i, stamp,
                         R_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         t_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         pts_l.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), pts_l.shape[0],
                         sup_cc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        sup_h_cc.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         c_surf if was_active else None, 1 if was_active else 0,
                         out_m.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                         ev_ids, 16, ctypes.byref(ev_cnt), ctypes.byref(sp_cnt),
                     )
                     self.assertEqual(rc, 0)
                     parity = float(np.mean((out_m > 0) == res_py.dynamic_mask))
-                    self.assertGreaterEqual(parity, 0.9999)
+                    self.assertEqual(parity, 1.0)
                     if i == 3:
                         self.assertEqual(ev_cnt.value, 1)
                         self.assertEqual(ev_ids[0], 7)
@@ -366,6 +369,78 @@ class TestSphericalOccupancy(unittest.TestCase):
                         self.assertEqual(res_py.evicted_surface_ids, ())
             finally:
                 lib.midterm_occ_destroy(handle)
+
+    def test_08_exact_pixel_hit_monotonicity_support_recovery_and_mid360_profile(self) -> None:
+        """验证真实单像素命中、严格早空晚实、仅向下支撑回收与 mid360 512x32 预设。"""
+        m360 = sensor_profile_preset("mid360")
+        self.assertEqual((m360.az_bins, m360.el_bins, m360.min_free_votes), (512, 32, 3))
+        self.assertEqual((sensor_profile_preset("kitti64").az_bins, sensor_profile_preset("kitti64").el_bins), (1024, 64))
+        self.assertEqual((sensor_profile_preset("os1_32").az_bins, sensor_profile_preset("os1_32").el_bins), (1024, 32))
+
+        # 1. 构造同一 3x3 邻域内含近柱(4m)与远墙(16m)的跨区间假 HIT 场景。
+        ms0, ms1 = MidtermSpatialMap(voxel_size=0.5), MidtermSpatialMap(voxel_size=0.5)
+        ms0.register_submap("s0")
+        ms1.register_submap("s0")
+        prof = sensor_profile_preset("os1_32")
+        cfg_old = SphericalOccupancyConfig(
+            profile=prof, enable_exact_pixel_hit=False, enable_temporal_monotonicity=False,
+            enable_downward_support_recovery=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
+        )
+        cfg_new = SphericalOccupancyConfig(
+            profile=prof, enable_exact_pixel_hit=True, enable_temporal_monotonicity=False,
+            enable_downward_support_recovery=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
+        )
+        e_old, e_new = SphericalOccupancyEngine(ms0, cfg_old), SphericalOccupancyEngine(ms1, cfg_new)
+        far = _make_wall_points(16.0, -3.0, 3.0, -1.0, 1.0, ny=60, nz=16)
+        pillar = _make_wall_points(4.0, -0.02, 0.02, -0.25, -0.05, ny=3, nz=3)
+        hist_pts = np.vstack([far, pillar])
+        # 前 2 帧纯远墙提供 2 票 FREE；后 2 帧在邻像素叠加 4m 近柱，制造 r_min=4m / r_max=16m 夹住 10m。
+        for i in range(2):
+            e_old.process_frame(_make_frame(i, i * 260_000_000, far))
+            e_new.process_frame(_make_frame(i, i * 260_000_000, far))
+        for i in range(2, 4):
+            e_old.process_frame(_make_frame(i, i * 260_000_000, hist_pts))
+            e_new.process_frame(_make_frame(i, i * 260_000_000, hist_pts))
+        probe = np.array([[10.0, 0.0, 0.0]], dtype=np.float32)
+        test_pts = np.vstack([hist_pts, probe])
+        r_old = e_old.process_frame(_make_frame(4, 4 * 260_000_000, test_pts))
+        r_new = e_new.process_frame(_make_frame(4, 4 * 260_000_000, test_pts))
+        # 旧版 2F+2H -> 0.50 < 0.55 漏检；新版排除跨区间假 HIT -> 2F+0H -> 1.00 检出。
+        self.assertFalse(bool(r_old.dynamic_mask[-1]))
+        self.assertTrue(bool(r_new.dynamic_mask[-1]))
+
+        # 2. 严格早空晚实：前 2 帧穿空 + 近 0.5s 内 2 帧自身重叠 HIT -> 仍可判动；若早期即 HIT -> 不降权。
+        ms_m = MidtermSpatialMap(voxel_size=0.5)
+        ms_m.register_submap("s0")
+        e_m = SphericalOccupancyEngine(ms_m, SphericalOccupancyConfig(profile=prof, min_free_votes=2, min_dynamic_neighbors_5x5=1, enable_downward_support_recovery=False))
+        obj = np.array([[8.0, 0.0, 0.5], [8.0, 0.03, 0.5], [8.0, -0.03, 0.5]], dtype=np.float32)
+        bg = _make_wall_points(16.0, -4.0, 4.0, -1.5, 2.5, ny=80, nz=24)
+        # t=0.0, 0.26 仅背景（2 帧早期 FREE）；t=0.52, 0.78 出现 obj（2 帧近期 HIT）。
+        e_m.process_frame(_make_frame(0, 0, bg))
+        e_m.process_frame(_make_frame(1, 260_000_000, bg))
+        e_m.process_frame(_make_frame(2, 520_000_000, np.vstack([bg, obj])))
+        e_m.process_frame(_make_frame(3, 780_000_000, np.vstack([bg, obj])))
+        res_m = e_m.process_frame(_make_frame(4, 1_000_000_000, np.vstack([bg, obj])))
+        # 2 / (2 + 0.25*2) = 0.8 >= 0.55，因此被严格早空晚实救回。
+        self.assertTrue(np.all(res_m.dynamic_mask[-3:]))
+
+        # 3. 仅向下支撑回收：动态种子正下方高出拟合地面 0.08m 的轮胎/脚底支撑点被吸收，地面点 0.00m 绝不被吸收。
+        ms_r = MidtermSpatialMap(voxel_size=0.5)
+        ms_r.register_submap("s0")
+        e_r = SphericalOccupancyEngine(ms_r, SphericalOccupancyConfig(profile=prof, min_free_votes=2, min_dynamic_neighbors_5x5=1))
+        fx, fy = np.meshgrid(np.linspace(1.5, 16.0, 50), np.linspace(-6.0, 6.0, 40), indexing="xy")
+        floor = np.column_stack((fx.ravel(), fy.ravel(), np.full(fx.size, -1.5))).astype(np.float32)
+        static_scene = np.vstack([bg, floor])
+        for i in range(4):
+            e_r.process_frame(_make_frame(i, i * 260_000_000, static_scene))
+        torso = _make_wall_points(8.0, -0.2, 0.2, -1.35, -0.7, ny=8, nz=10)
+        # 支撑面容差 0.12m：z=-1.42m 距地面 z=-1.50m 为 +0.08m（在容差内且 >=0.04m），处于种子正下方。
+        shoe_pt = np.array([[8.0, 0.0, -1.42]], dtype=np.float32)
+        floor_pt = np.array([[8.0, 0.0, -1.50]], dtype=np.float32)
+        res_r = e_r.process_frame(_make_frame(4, 4 * 260_000_000, np.vstack([static_scene, torso, shoe_pt, floor_pt])))
+        self.assertTrue(bool(res_r.dynamic_mask[-2]), "种子正下方高出地面 8cm 的支撑点应被吸收")
+        self.assertFalse(bool(res_r.dynamic_mask[-1]), "真实地面点 (h=0m) 绝不可被吸收")
+        self.assertEqual(int(np.sum(res_r.dynamic_mask[: static_scene.shape[0]])), 0)
 
 
 if __name__ == "__main__":

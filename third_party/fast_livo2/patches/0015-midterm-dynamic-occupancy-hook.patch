@@ -18,9 +18,9 @@
      uint64_t published_count() const noexcept {
          return published_count_.load(std::memory_order_relaxed);
      }
---- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
+--- /dev/null
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,974 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -68,7 +68,7 @@
 +}
 +inline ProjectionProfile make_profile_mid360() {
 +    ProjectionProfile p;
-+    p.az_bins = 1024; p.el_bins = 64; p.el_min_deg = -7.0; p.el_max_deg = 52.0;
++    p.az_bins = 512; p.el_bins = 32; p.el_min_deg = -7.0; p.el_max_deg = 52.0;
 +    p.max_range = 35.0; p.support_cell_size = 1.2; p.full_360 = true; p.min_free_votes = 3;
 +    return p;
 +}
@@ -109,6 +109,22 @@
 +    double mixed_split_min_sep_m = 0.12;
 +    double support_max_tilt_deg = 35.0;
 +    double support_plane_tol_m = 0.12;
++    // 真实单像素命中校验（消除近处路面与远处背景组成的跨区间假 HIT）。
++    bool enable_exact_pixel_hit = true;
++    // 时间单调性“早空晚实”降权（仅对全部 HIT 均在近期窗内且翻转<=1 次的点生效）。
++    bool enable_temporal_monotonicity = true;
++    int max_monotonic_flips = 1;
++    int64_t recent_hit_window_ns = 500000000LL;
++    double recent_hit_weight = 0.25;
++    // 仅向下有界支撑面回收（吸收位于动态种子正下方、高于拟合地面>=4cm 的轮胎/脚底点）。
++    bool enable_downward_support_recovery = true;
++    int support_recovery_max_hops = 3;
++    double support_recovery_max_3d_dist_m = 0.35;
++    double support_recovery_depth_base_m = 0.25;
++    double support_recovery_depth_range_coeff = 0.01;
++    double support_recovery_max_seed_dist_m = 0.80;
++    double support_recovery_min_height_m = 0.04;
++    double support_recovery_max_xy_m = 0.50;
 +};
 +
 +struct SurfaceInput {
@@ -203,8 +219,10 @@
 +// 轻量水平格网局部静态支撑面估计（兼容斜坡/楼梯，不写死 z==0）。
 +inline void estimate_support_mask(const double *pts_w, size_t n_pts,
 +                                  double cell_size, double max_tilt_deg, double plane_tol_m,
-+                                  uint8_t *out_mask) {
++                                  uint8_t *out_mask, double *out_height_opt = nullptr) {
 +    std::fill_n(out_mask, n_pts, uint8_t{0});
++    if (out_height_opt)
++        std::fill_n(out_height_opt, n_pts, 0.0);
 +    if (n_pts == 0 || cell_size <= 0.0)
 +        return;
 +    const double max_tan = std::tan(max_tilt_deg * kDegToRad);
@@ -371,9 +389,13 @@
 +        }
 +        if (in_cnt >= 3) {
 +            for (size_t i : idxs) {
-+                const double dist = std::abs((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c - pts_w[3 * i + 2]) * inv_n;
-+                if (dist <= plane_tol_m)
++                const double signed_h =
++                    (pts_w[3 * i + 2] - ((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c)) * inv_n;
++                if (std::abs(signed_h) <= plane_tol_m) {
 +                    out_mask[i] = 1;
++                    if (out_height_opt)
++                        out_height_opt[i] = signed_h;
++                }
 +            }
 +        }
 +    }
@@ -389,8 +411,16 @@
 +        cur_u_.reserve(140000);
 +        cur_r_.reserve(140000);
 +        cur_ok_.reserve(140000);
-+        free_votes_.reserve(140000);
-+        hit_votes_.reserve(140000);
++        cur_wx_.reserve(140000);
++        cur_wy_.reserve(140000);
++        cur_wz_.reserve(140000);
++        cur_rep_idx_.assign(hw, -1);
++        seed_rep_.assign(hw, -1);
++        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
++        grown_.assign(hw, 0);
++        seed_px_.assign(hw, 0.0);
++        seed_py_.assign(hw, 0.0);
++        seed_pz_.assign(hw, 0.0);
 +        dyn_grid_.assign(hw, 0);
 +        row_sum_.assign(hw, 0);
 +        acc_grid_.assign(hw, 0);
@@ -412,7 +442,8 @@
 +                       const uint8_t *support_mask_opt,
 +                       const SurfaceInput *surfaces, size_t n_surfaces,
 +                       uint8_t *out_dynamic_mask,
-+                       BackwardResult *out_backward = nullptr) {
++                       BackwardResult *out_backward = nullptr,
++                       const double *support_height_opt = nullptr) {
 +        std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
 +        const ProjectionProfile &prof = cfg_.profile;
 +        const int h = prof.el_bins;
@@ -430,24 +461,35 @@
 +        cur_u_.resize(n_pts);
 +        cur_r_.resize(n_pts);
 +        cur_ok_.resize(n_pts);
++        cur_wx_.resize(n_pts);
++        cur_wy_.resize(n_pts);
++        cur_wz_.resize(n_pts);
++        cur_rep_idx_.assign(hw, -1);
 +
 +        std::vector<float> &dmap = cur_kf.depth;
 +        const float inf = std::numeric_limits<float>::infinity();
 +        std::fill(dmap.begin(), dmap.end(), inf);
 +
 +        for (size_t i = 0; i < n_pts; ++i) {
++            const float fx = pts_lidar[3 * i];
++            const float fy = pts_lidar[3 * i + 1];
++            const float fz = pts_lidar[3 * i + 2];
 +            int v = 0, u = 0;
 +            float r = 0.0f;
-+            const bool ok = project_lidar_point(
-+                pts_lidar[3 * i], pts_lidar[3 * i + 1], pts_lidar[3 * i + 2], prof, v, u, r);
++            const bool ok = project_lidar_point(fx, fy, fz, prof, v, u, r);
 +            cur_v_[i] = v;
 +            cur_u_[i] = u;
 +            cur_r_[i] = r;
 +            cur_ok_[i] = ok ? 1 : 0;
++            cur_wx_[i] = R_w_l[0] * fx + R_w_l[1] * fy + R_w_l[2] * fz + t_w_l[0];
++            cur_wy_[i] = R_w_l[3] * fx + R_w_l[4] * fy + R_w_l[5] * fz + t_w_l[1];
++            cur_wz_[i] = R_w_l[6] * fx + R_w_l[7] * fy + R_w_l[8] * fz + t_w_l[2];
 +            if (ok && r >= static_cast<float>(cfg_.min_range)) {
 +                const size_t idx = static_cast<size_t>(v) * w + u;
-+                if (r < dmap[idx])
++                if (r < dmap[idx]) {
 +                    dmap[idx] = r;
++                    cur_rep_idx_[idx] = static_cast<int32_t>(i);
++                }
 +            }
 +        }
 +        for (size_t i = 0; i < hw; ++i) {
@@ -456,7 +498,7 @@
 +        }
 +        compute_3x3_stats(cur_kf);
 +
-+        // 收集历史参考帧（含近滞后帧）。
++        // 按时间戳升序收集历史参考帧（含近滞后帧）。
 +        std::vector<const Keyframe *> hist;
 +        hist.reserve(keyframes_.size() + 1);
 +        for (const auto &kf : keyframes_)
@@ -469,11 +511,11 @@
 +            if (!dup)
 +                hist.push_back(&near_kf_);
 +        }
++        std::sort(hist.begin(), hist.end(),
++                  [](const Keyframe *a, const Keyframe *b) { return a->stamp_ns < b->stamp_ns; });
 +
 +        // 前向查 空->实。
 +        if (hist.size() >= 2 && n_pts > 0) {
-+            free_votes_.assign(n_pts, 0);
-+            hit_votes_.assign(n_pts, 0);
 +            const double base_sig = std::hypot(cfg_.sigma_r_m, cfg_.sigma_pose_m);
 +            const double margin_c = cfg_.margin_base_m + cfg_.k_sigma * base_sig;
 +            const int min_vc = cfg_.min_valid_neighbors;
@@ -487,13 +529,12 @@
 +                    continue;
 +                if (support_mask_opt && support_mask_opt[i])
 +                    continue;
-+                const double lx = pts_lidar[3 * i];
-+                const double ly = pts_lidar[3 * i + 1];
-+                const double lz = pts_lidar[3 * i + 2];
-+                const double wx = R_w_l[0] * lx + R_w_l[1] * ly + R_w_l[2] * lz + t_w_l[0];
-+                const double wy = R_w_l[3] * lx + R_w_l[4] * ly + R_w_l[5] * lz + t_w_l[1];
-+                const double wz = R_w_l[6] * lx + R_w_l[7] * ly + R_w_l[8] * lz + t_w_l[2];
-+                int fv = 0, hv = 0;
++                const double wx = cur_wx_[i];
++                const double wy = cur_wy_[i];
++                const double wz = cur_wz_[i];
++                int fv = 0, hv = 0, early_fv = 0, recent_hv = 0, flips = 0;
++                bool seen_hit = false;
++                uint8_t last_state = 0;
 +                for (const Keyframe *kf : hist) {
 +                    double kx, ky, kz;
 +                    world_to_lidar(kf->R_w_l, kf->t_w_l, wx, wy, wz, kx, ky, kz);
@@ -507,20 +548,69 @@
 +                    const double r_min = kf->min_3x3[kidx];
 +                    const double r_max = kf->max_3x3[kidx];
 +                    const double margin = margin_c + cfg_.margin_range_coeff * rk;
-+                    if (r_min <= rk + margin && r_max >= rk - margin) {
++                    bool is_hit = (r_min <= rk + margin && r_max >= rk - margin);
++                    if (is_hit && cfg_.enable_exact_pixel_hit) {
++                        const float d0 = kf->depth[kidx];
++                        bool matched = (d0 > 0.0f && std::abs(static_cast<double>(d0) - static_cast<double>(rk)) <= margin);
++                        for (int dy = -1; dy <= 1 && !matched; ++dy) {
++                            const int ny = vk + dy;
++                            if (ny < 0 || ny >= h) continue;
++                            const size_t row = static_cast<size_t>(ny) * w;
++                            for (int dx = -1; dx <= 1; ++dx) {
++                                if (dy == 0 && dx == 0) continue;
++                                int nx = uk + dx;
++                                if (prof.full_360) {
++                                    if (nx < 0) nx += w;
++                                    else if (nx >= w) nx -= w;
++                                } else if (nx < 0 || nx >= w) {
++                                    continue;
++                                }
++                                const float d = kf->depth[row + nx];
++                                if (d > 0.0f && std::abs(static_cast<double>(d) - static_cast<double>(rk)) <= margin) {
++                                    matched = true;
++                                    break;
++                                }
++                            }
++                        }
++                        is_hit = matched;
++                    }
++                    bool is_free = (r_min > rk + margin);
++                    if (is_free && spread > 0.0 && (r_max - r_min) > std::max(0.6, spread * r_min))
++                        is_free = false;
++                    if (is_free) {
++                        ++fv;
++                        if (cfg_.enable_temporal_monotonicity) {
++                            if (!seen_hit) ++early_fv;
++                            if (last_state == 2) ++flips;
++                            last_state = 1;
++                        }
++                    }
++                    if (is_hit) {
 +                        ++hv;
-+                    } else if (r_min > rk + margin) {
-+                        if (spread <= 0.0 || (r_max - r_min) <= std::max(0.6, spread * r_min))
-+                            ++fv;
++                        if (cfg_.enable_temporal_monotonicity) {
++                            if ((stamp_ns - kf->stamp_ns) <= cfg_.recent_hit_window_ns)
++                                ++recent_hv;
++                            seen_hit = true;
++                            if (last_state == 1) ++flips;
++                            last_state = 2;
++                        }
 +                    }
 +                }
-+                const int tot = fv + hv;
-+                if (fv >= need_free && hv <= cfg_.max_hit_votes && tot > 0 &&
++                double eff_hv = static_cast<double>(hv);
++                if (cfg_.enable_temporal_monotonicity && flips <= cfg_.max_monotonic_flips &&
++                    early_fv >= need_free && hv == recent_hv) {
++                    eff_hv = cfg_.recent_hit_weight * static_cast<double>(recent_hv);
++                }
++                const double tot = static_cast<double>(fv) + eff_hv;
++                if (fv >= need_free && hv <= cfg_.max_hit_votes && tot > 0.0 &&
 +                    (static_cast<double>(fv) / tot) >= cfg_.min_free_vote_ratio) {
 +                    out_dynamic_mask[i] = 1;
 +                }
 +            }
 +            apply_5x5_filter(out_dynamic_mask, n_pts, h, w, prof.full_360);
++            if (cfg_.enable_downward_support_recovery && support_mask_opt && support_height_opt) {
++                recover_support_below_seeds(cur_kf, n_pts, support_mask_opt, support_height_opt, out_dynamic_mask);
++            }
 +        }
 +
 +        // 反向查 实->空。
@@ -619,6 +709,122 @@
 +                if (!cur_ok_[i] || acc_grid_[static_cast<size_t>(cur_v_[i]) * w + cur_u_[i]] < min_nb)
 +                    dyn_mask[i] = 0;
 +            }
++        }
++    }
++
++    void recover_support_below_seeds(const Keyframe &kf, size_t n_pts,
++                                     const uint8_t *support_mask,
++                                     const double *support_height,
++                                     uint8_t *dyn_mask) {
++        const ProjectionProfile &prof = cfg_.profile;
++        const int h = prof.el_bins;
++        const int w = prof.az_bins;
++        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
++        const double max_3d_sq = cfg_.support_recovery_max_3d_dist_m * cfg_.support_recovery_max_3d_dist_m;
++        const double max_seed_sq = cfg_.support_recovery_max_seed_dist_m * cfg_.support_recovery_max_seed_dist_m;
++        const double min_h = cfg_.support_recovery_min_height_m;
++        const double max_xy_sq = cfg_.support_recovery_max_xy_m * cfg_.support_recovery_max_xy_m;
++
++        seed_rep_.assign(hw, -1);
++        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
++        bool any_seed = false;
++        for (size_t i = 0; i < n_pts; ++i) {
++            if (!dyn_mask[i] || !cur_ok_[i]) continue;
++            const size_t pidx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
++            if (cur_r_[i] < seed_r_[pidx]) {
++                seed_r_[pidx] = cur_r_[i];
++                seed_rep_[pidx] = static_cast<int32_t>(i);
++                any_seed = true;
++            }
++        }
++        if (!any_seed)
++            return;
++
++        grown_.assign(hw, 0);
++        struct GrowNode { int v; int u; int hop; double sx; double sy; double sz; };
++        std::vector<GrowNode> q;
++        q.reserve(1024);
++        // 严格按行主序入队保证 Python 与 C++17 逐像素一致。
++        for (int v0 = 0; v0 < h; ++v0) {
++            const size_t row = static_cast<size_t>(v0) * w;
++            for (int u0 = 0; u0 < w; ++u0) {
++                const int32_t si = seed_rep_[row + u0];
++                if (si < 0) continue;
++                grown_[row + u0] = 1;
++                const double sx = cur_wx_[si];
++                const double sy = cur_wy_[si];
++                const double sz = cur_wz_[si];
++                seed_px_[row + u0] = sx;
++                seed_py_[row + u0] = sy;
++                seed_pz_[row + u0] = sz;
++                q.push_back({v0, u0, 0, sx, sy, sz});
++            }
++        }
++
++        for (size_t head = 0; head < q.size(); ++head) {
++            const GrowNode nd = q[head];
++            if (nd.hop >= cfg_.support_recovery_max_hops)
++                continue;
++            const size_t pidx = static_cast<size_t>(nd.v) * w + nd.u;
++            const double rp = kf.depth[pidx];
++            const int32_t pi = cur_rep_idx_[pidx];
++            if (rp <= 0.0 || pi < 0)
++                continue;
++            const double px = cur_wx_[pi], py = cur_wy_[pi], pz = cur_wz_[pi];
++            const double d_tol = cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rp;
++            // 严格仅向同排或更低仰角（vn <= vp）的支撑面像素扩展，绝不碰触非支撑点。
++            for (int dy = -1; dy <= 0; ++dy) {
++                const int vn = nd.v + dy;
++                if (vn < 0 || vn >= h) continue;
++                const size_t nrow = static_cast<size_t>(vn) * w;
++                for (int dx = -1; dx <= 1; ++dx) {
++                    if (dy == 0 && dx == 0) continue;
++                    int un = nd.u + dx;
++                    if (prof.full_360) {
++                        if (un < 0) un += w;
++                        else if (un >= w) un -= w;
++                    } else if (un < 0 || un >= w) {
++                        continue;
++                    }
++                    const size_t nidx = nrow + un;
++                    if (grown_[nidx]) continue;
++                    const double rq = kf.depth[nidx];
++                    const int32_t qi = cur_rep_idx_[nidx];
++                    if (rq <= 0.0 || qi < 0 || std::abs(rq - rp) > d_tol) continue;
++                    if (!support_mask[qi] || support_height[qi] < min_h) continue;
++                    const double qx = cur_wx_[qi], qy = cur_wy_[qi], qz = cur_wz_[qi];
++                    if (qz >= nd.sz) continue;
++                    const double xy_sq = (qx - nd.sx) * (qx - nd.sx) + (qy - nd.sy) * (qy - nd.sy);
++                    if (xy_sq > max_xy_sq) continue;
++                    const double d3_sq = (qx - px) * (qx - px) + (qy - py) * (qy - py) + (qz - pz) * (qz - pz);
++                    if (d3_sq > max_3d_sq) continue;
++                    const double s_sq = xy_sq + (qz - nd.sz) * (qz - nd.sz);
++                    if (s_sq > max_seed_sq) continue;
++                    grown_[nidx] = 1;
++                    seed_px_[nidx] = nd.sx;
++                    seed_py_[nidx] = nd.sy;
++                    seed_pz_[nidx] = nd.sz;
++                    q.push_back({vn, un, nd.hop + 1, nd.sx, nd.sy, nd.sz});
++                }
++            }
++        }
++
++        for (size_t i = 0; i < n_pts; ++i) {
++            if (!cur_ok_[i] || dyn_mask[i] || !support_mask[i]) continue;
++            const size_t idx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
++            if (!grown_[idx]) continue;
++            const double rd = kf.depth[idx];
++            const double rj = cur_r_[i];
++            if (std::abs(rj - rd) > (cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rd))
++                continue;
++            if (support_height[i] < min_h) continue;
++            const double px = cur_wx_[i], py = cur_wy_[i], pz = cur_wz_[i];
++            const double sx = seed_px_[idx], sy = seed_py_[idx], sz = seed_pz_[idx];
++            if (pz >= sz) continue;
++            const double xy_sq = (px - sx) * (px - sx) + (py - sy) * (py - sy);
++            if (xy_sq > max_xy_sq) continue;
++            if (xy_sq + (pz - sz) * (pz - sz) > max_seed_sq) continue;
++            dyn_mask[i] = 1;
 +        }
 +    }
 +
@@ -773,8 +979,16 @@
 +    std::vector<int> cur_u_;
 +    std::vector<float> cur_r_;
 +    std::vector<uint8_t> cur_ok_;
-+    std::vector<int16_t> free_votes_;
-+    std::vector<int16_t> hit_votes_;
++    std::vector<double> cur_wx_;
++    std::vector<double> cur_wy_;
++    std::vector<double> cur_wz_;
++    std::vector<int32_t> cur_rep_idx_;
++    std::vector<int32_t> seed_rep_;
++    std::vector<float> seed_r_;
++    std::vector<uint8_t> grown_;
++    std::vector<double> seed_px_;
++    std::vector<double> seed_py_;
++    std::vector<double> seed_pz_;
 +    std::vector<int16_t> dyn_grid_;
 +    std::vector<int16_t> row_sum_;
 +    std::vector<int16_t> acc_grid_;
@@ -792,7 +1006,7 @@
  #include <thread>
  #if __has_include(<cv_bridge/cv_bridge.hpp>)
  #include <cv_bridge/cv_bridge.hpp>
-@@ -304,5 +306,26 @@
+@@ -304,5 +306,27 @@
      double aver_time_icp = 0;
      double aver_time_map_inre = 0;
      bool colmap_output_en = false;
@@ -814,6 +1028,7 @@
 +    std::vector<float> midterm_pts_lidar_;
 +    std::vector<double> midterm_pts_world_;
 +    std::vector<uint8_t> midterm_support_mask_;
++    std::vector<double> midterm_support_height_;
 +    std::vector<uint8_t> midterm_dynamic_mask_;
 +    std::ofstream midterm_metrics_stream_;
 +    void initializeMidtermDynamic();
@@ -842,7 +1057,15 @@
      ~VisualPoint();
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
-@@ -257,6 +257,18 @@
+@@ -239,6 +239,7 @@
+         feats_undistort_.reset(new PointCloudXYZI());
+         feats_down_body_.reset(new PointCloudXYZI());
+         feats_down_world_.reset(new PointCloudXYZI());
++        rebuildCoarseChunks();
+     };
+ 
+     void StateEstimation(StatesGroup &state_propagat);
+@@ -257,6 +258,27 @@
      V3F RGBFromVoxel(const V3D &input_point);
  
      void UpdateVoxelMap(const std::vector<pointWithVar> &input_points);
@@ -854,7 +1077,16 @@
 +        VoxelOctoTree *node = nullptr;
 +        VoxelPlane *plane = nullptr;
 +    };
-+    void collectActivePlanes(std::vector<ActivePlaneEntry> &out) const;
++    struct CoarseRootEntry {
++        VOXEL_LOCATION root_key;
++        VoxelOctoTree *node = nullptr;
++    };
++    // 8x8x8 根体素粗空间块索引，避免 collectActivePlanes 每帧全表扫描 voxel_map_。
++    std::unordered_map<VOXEL_LOCATION, std::vector<CoarseRootEntry>> coarse_chunks_;
++    void registerCoarseVoxel(const VOXEL_LOCATION &loc, VoxelOctoTree *node);
++    void rebuildCoarseChunks();
++    void collectActivePlanes(std::vector<ActivePlaneEntry> &out, const V3D &sensor_pos,
++                             double max_range, uint64_t frame_id = 0) const;
 +    size_t applyRetiredNodes(const std::vector<VoxelOctoTree *> &nodes,
 +                             const std::vector<VOXEL_LOCATION> &root_keys,
 +                             uint64_t stamp_ns, uint64_t cooldown_ns);
@@ -871,7 +1103,7 @@
      path.header.stamp = this->node->now();
      path.header.frame_id = odom_frame;
  }
-@@ -796,6 +797,109 @@
+@@ -796,6 +797,111 @@
          fastlivo_sync::stage(*this, "lio_pair_skipped", false, false);
          return;
      }
@@ -888,6 +1120,7 @@
 +        midterm_pts_lidar_.resize(n_pts * 3);
 +        midterm_pts_world_.resize(n_pts * 3);
 +        midterm_support_mask_.resize(n_pts);
++        midterm_support_height_.resize(n_pts);
 +        midterm_dynamic_mask_.resize(n_pts);
 +        for (size_t i = 0; i < n_pts; ++i) {
 +            const auto &p = feats_down_body_raw->points[i];
@@ -904,12 +1137,12 @@
 +        midterm_occ::estimate_support_mask(
 +            midterm_pts_world_.data(), n_pts, prof.support_cell_size,
 +            midterm_occ_->config().support_max_tilt_deg,
-+            midterm_occ_->config().support_plane_tol_m, midterm_support_mask_.data());
++            midterm_occ_->config().support_plane_tol_m, midterm_support_mask_.data(), midterm_support_height_.data());
 +        midterm_occ::BackwardResult bw_res;
 +        midterm_surface_inputs_.clear();
 +        midterm_active_planes_.clear();
 +        if (midterm_clean_map_) {
-+            voxelmap_manager->collectActivePlanes(midterm_active_planes_);
++            voxelmap_manager->collectActivePlanes(midterm_active_planes_, t_wl, prof.max_range, static_cast<uint64_t>(mt_fid));
 +            midterm_surface_inputs_.reserve(midterm_active_planes_.size());
 +            for (const auto &e : midterm_active_planes_) {
 +                midterm_occ::SurfaceInput si;
@@ -929,7 +1162,8 @@
 +            midterm_clean_map_ ? midterm_surface_inputs_.data() : nullptr,
 +            midterm_clean_map_ ? midterm_surface_inputs_.size() : 0,
 +            midterm_dynamic_mask_.data(),
-+            midterm_clean_map_ ? &bw_res : nullptr);
++            midterm_clean_map_ ? &bw_res : nullptr,
++            midterm_support_height_.data());
 +        const double occ_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt_t0).count();
 +        size_t n_dyn = 0;
 +        for (uint8_t m : midterm_dynamic_mask_) n_dyn += (m ? 1 : 0);
@@ -981,7 +1215,7 @@
      voxelmap_manager->feats_down_body_ = feats_down_body;
      transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
      voxelmap_manager->feats_down_world_ = feats_down_world;
-@@ -875,7 +979,39 @@
+@@ -875,7 +981,39 @@
          }
          fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
      }
@@ -1022,7 +1256,7 @@
      _pv_list = voxelmap_manager->pv_list_;
  
      double t4 = omp_get_wtime();
-@@ -3029,12 +3165,18 @@
+@@ -3029,12 +3167,18 @@
          !_state.cov.allFinite())
          return;
      const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
@@ -1047,7 +1281,7 @@
  }
  void LIVMapper::backendVioSnapshot(bool updated) {
      if (!backend_snapshots)
-@@ -3043,3 +3185,51 @@
+@@ -3043,3 +3187,51 @@
      backend_snapshots->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
                                updated && finite, backend_transform(_state.rot_end, _state.pos_end));
  }
@@ -1174,39 +1408,136 @@
          auto iter = voxel_map_.find(position);
          if (iter != voxel_map_.end()) {
              voxel_map_[position]->temp_points_.push_back(p_v);
-@@ -970,6 +978,65 @@
+@@ -894,6 +902,7 @@
+             VoxelOctoTree *octo_tree = new VoxelOctoTree(max_layer, 0, layer_init_num[0],
+                                                          max_points_num, planer_threshold);
+             voxel_map_[position] = octo_tree;
++            registerCoarseVoxel(position, octo_tree);
+             voxel_map_[position]->quater_length_ = voxel_size / 4;
+             voxel_map_[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
+             voxel_map_[position]->voxel_center_[1] = (0.5 + position.y) * voxel_size;
+@@ -958,6 +967,7 @@
+             VoxelOctoTree *octo_tree = new VoxelOctoTree(max_layer, 0, layer_init_num[0],
+                                                          max_points_num, planer_threshold);
+             voxel_map_[position] = octo_tree;
++            registerCoarseVoxel(position, octo_tree);
+             voxel_map_[position]->layer_init_num_ = layer_init_num;
+             voxel_map_[position]->quater_length_ = voxel_size / 4;
+             voxel_map_[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
+@@ -970,6 +980,146 @@
      fastlivo_surface_diag::summary(2);
  }
  
 +namespace {
++// 将根体素坐标按 8x8x8 向下取整映射到粗空间块键（0.5 m 体素对应 4.0 m 粗块）。
++inline VOXEL_LOCATION make_chunk_key(const VOXEL_LOCATION &loc) {
++    auto fdiv8 = [](int64_t v) -> int64_t {
++        return v >= 0 ? (v >> 3) : -(((-v) + 7) >> 3);
++    };
++    return VOXEL_LOCATION(fdiv8(loc.x), fdiv8(loc.y), fdiv8(loc.z));
++}
++
 +void collect_planes_recursive(VoxelOctoTree *node, const VOXEL_LOCATION &root_key,
++                              const V3D &sensor_pos, double max_range,
 +                              std::vector<VoxelMapManager::ActivePlaneEntry> &out) {
 +    if (!node)
 +        return;
 +    if (node->octo_state_ == 0) {
 +        if (node->plane_ptr_ && node->plane_ptr_->is_plane_) {
-+            VoxelMapManager::ActivePlaneEntry entry;
-+            entry.surface_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(node));
-+            entry.root_key = root_key;
-+            entry.node = node;
-+            entry.plane = node->plane_ptr_;
-+            out.push_back(entry);
++            const V3D diff = node->plane_ptr_->center_ - sensor_pos;
++            const double keep_r = max_range + std::max(0.0, static_cast<double>(node->plane_ptr_->radius_));
++            if (diff.squaredNorm() <= keep_r * keep_r) {
++                VoxelMapManager::ActivePlaneEntry entry;
++                entry.surface_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(node));
++                entry.root_key = root_key;
++                entry.node = node;
++                entry.plane = node->plane_ptr_;
++                out.push_back(entry);
++            }
 +        }
 +        return;
 +    }
 +    for (int i = 0; i < 8; ++i) {
 +        if (node->leaves_[i])
-+            collect_planes_recursive(node->leaves_[i], root_key, out);
++            collect_planes_recursive(node->leaves_[i], root_key, sensor_pos, max_range, out);
 +    }
 +}
 +} // namespace
 +
-+void VoxelMapManager::collectActivePlanes(std::vector<ActivePlaneEntry> &out) const {
-+    out.clear();
-+    out.reserve(voxel_map_.size());
++void VoxelMapManager::registerCoarseVoxel(const VOXEL_LOCATION &loc, VoxelOctoTree *node) {
++    if (!node)
++        return;
++    coarse_chunks_[make_chunk_key(loc)].push_back({loc, node});
++}
++
++void VoxelMapManager::rebuildCoarseChunks() {
++    coarse_chunks_.clear();
 +    for (const auto &kv : voxel_map_) {
 +        if (kv.second)
-+            collect_planes_recursive(kv.second, kv.first, out);
++            coarse_chunks_[make_chunk_key(kv.first)].push_back({kv.first, kv.second});
++    }
++}
++
++void VoxelMapManager::collectActivePlanes(std::vector<ActivePlaneEntry> &out,
++                                          const V3D &sensor_pos,
++                                          double max_range,
++                                          uint64_t frame_id) const {
++    out.clear();
++    const double vs = std::max(0.0, static_cast<double>(config_setting_.max_voxel_size_));
++    const double chunk_size = 8.0 * vs;
++    const double chunk_r = max_range + 0.87 * chunk_size + 1.5 * vs;
++    const double chunk_r2 = chunk_r * chunk_r;
++    const double coarse_r = max_range + 1.5 * vs;
++    const double coarse_r2 = coarse_r * coarse_r;
++
++    // 第一遍：仅扫描粗空间块（约 1k-3k 块），统计视距内根体素总量并收集近距块指针。
++    std::vector<std::pair<VOXEL_LOCATION, const std::vector<CoarseRootEntry> *>> near_chunks;
++    near_chunks.reserve(std::min<size_t>(coarse_chunks_.size(), 1024));
++    size_t near_roots = 0;
++    for (const auto &ckv : coarse_chunks_) {
++        const double ccx = (static_cast<double>(ckv.first.x) + 0.5) * chunk_size;
++        const double ccy = (static_cast<double>(ckv.first.y) + 0.5) * chunk_size;
++        const double ccz = (static_cast<double>(ckv.first.z) + 0.5) * chunk_size;
++        const double dx = ccx - sensor_pos(0);
++        const double dy = ccy - sensor_pos(1);
++        const double dz = ccz - sensor_pos(2);
++        if (dx * dx + dy * dy + dz * dz > chunk_r2)
++            continue;
++        near_chunks.emplace_back(ckv.first, &ckv.second);
++        near_roots += ckv.second.size();
++    }
++
++    // 自适应确定性分片：小场景（<=3500 根体素）保持 stride=1；大室外图按 2/4 分片轮巡。
++    uint64_t stride = 1;
++    if (near_roots > 7000)
++        stride = 4;
++    else if (near_roots > 3500)
++        stride = 2;
++
++    out.reserve(std::min<size_t>(near_roots / stride + 128, 8192));
++    // 第二遍：按无偏块坐标哈希轮巡近距块，并在连续数组上做根体素精确距离裁剪。
++    for (const auto &nc : near_chunks) {
++        if (stride > 1) {
++            uint64_t h = (static_cast<uint64_t>(nc.first.x) * 0x9e3779b97f4a7c15ULL) ^
++                         (static_cast<uint64_t>(nc.first.y) * 0xbf58476d1ce4e5b9ULL) ^
++                         (static_cast<uint64_t>(nc.first.z) * 0x94d049bb133111ebULL);
++            h ^= (h >> 30);
++            if ((h & (stride - 1)) != (frame_id & (stride - 1)))
++                continue;
++        }
++        for (const auto &re : *nc.second) {
++            if (!re.node)
++                continue;
++            const double cx = (static_cast<double>(re.root_key.x) + 0.5) * vs;
++            const double cy = (static_cast<double>(re.root_key.y) + 0.5) * vs;
++            const double cz = (static_cast<double>(re.root_key.z) + 0.5) * vs;
++            const double dx = cx - sensor_pos(0);
++            const double dy = cy - sensor_pos(1);
++            const double dz = cz - sensor_pos(2);
++            if (dx * dx + dy * dy + dz * dz > coarse_r2)
++                continue;
++            collect_planes_recursive(re.node, re.root_key, sensor_pos, max_range, out);
++        }
 +    }
 +}
 +
@@ -1240,3 +1571,13 @@
  void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
                                             std::vector<PointToPlane> &ptpl_list) {
      // BOUNDARY_TIMING_BEGIN residual_query
+@@ -1429,6 +1579,9 @@
+             ++it;
+         }
+     }
++    // 滑窗删体素后立即重建粗块索引，杜绝悬空节点指针。
++    if (delete_voxel_cout > 0)
++        rebuildCoarseChunks();
+     std::cout << RED << "[DEBUG]: Delete " << delete_voxel_cout << " root voxels" << RESET << "\n";
+     // std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" voxels using "<<delete_time<<" s"<<RESET<<"\n";
+ }

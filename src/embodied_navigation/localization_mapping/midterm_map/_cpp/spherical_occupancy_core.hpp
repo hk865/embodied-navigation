@@ -45,7 +45,7 @@ inline ProjectionProfile make_profile_os1_32() {
 }
 inline ProjectionProfile make_profile_mid360() {
     ProjectionProfile p;
-    p.az_bins = 1024; p.el_bins = 64; p.el_min_deg = -7.0; p.el_max_deg = 52.0;
+    p.az_bins = 512; p.el_bins = 32; p.el_min_deg = -7.0; p.el_max_deg = 52.0;
     p.max_range = 35.0; p.support_cell_size = 1.2; p.full_360 = true; p.min_free_votes = 3;
     return p;
 }
@@ -86,6 +86,22 @@ struct Config {
     double mixed_split_min_sep_m = 0.12;
     double support_max_tilt_deg = 35.0;
     double support_plane_tol_m = 0.12;
+    // 真实单像素命中校验（消除近处路面与远处背景组成的跨区间假 HIT）。
+    bool enable_exact_pixel_hit = true;
+    // 时间单调性“早空晚实”降权（仅对全部 HIT 均在近期窗内且翻转<=1 次的点生效）。
+    bool enable_temporal_monotonicity = true;
+    int max_monotonic_flips = 1;
+    int64_t recent_hit_window_ns = 500000000LL;
+    double recent_hit_weight = 0.25;
+    // 仅向下有界支撑面回收（吸收位于动态种子正下方、高于拟合地面>=4cm 的轮胎/脚底点）。
+    bool enable_downward_support_recovery = true;
+    int support_recovery_max_hops = 3;
+    double support_recovery_max_3d_dist_m = 0.35;
+    double support_recovery_depth_base_m = 0.25;
+    double support_recovery_depth_range_coeff = 0.01;
+    double support_recovery_max_seed_dist_m = 0.80;
+    double support_recovery_min_height_m = 0.04;
+    double support_recovery_max_xy_m = 0.50;
 };
 
 struct SurfaceInput {
@@ -180,8 +196,10 @@ inline bool project_lidar_point(double x, double y, double z, const ProjectionPr
 // 轻量水平格网局部静态支撑面估计（兼容斜坡/楼梯，不写死 z==0）。
 inline void estimate_support_mask(const double *pts_w, size_t n_pts,
                                   double cell_size, double max_tilt_deg, double plane_tol_m,
-                                  uint8_t *out_mask) {
+                                  uint8_t *out_mask, double *out_height_opt = nullptr) {
     std::fill_n(out_mask, n_pts, uint8_t{0});
+    if (out_height_opt)
+        std::fill_n(out_height_opt, n_pts, 0.0);
     if (n_pts == 0 || cell_size <= 0.0)
         return;
     const double max_tan = std::tan(max_tilt_deg * kDegToRad);
@@ -348,9 +366,13 @@ inline void estimate_support_mask(const double *pts_w, size_t n_pts,
         }
         if (in_cnt >= 3) {
             for (size_t i : idxs) {
-                const double dist = std::abs((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c - pts_w[3 * i + 2]) * inv_n;
-                if (dist <= plane_tol_m)
+                const double signed_h =
+                    (pts_w[3 * i + 2] - ((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c)) * inv_n;
+                if (std::abs(signed_h) <= plane_tol_m) {
                     out_mask[i] = 1;
+                    if (out_height_opt)
+                        out_height_opt[i] = signed_h;
+                }
             }
         }
     }
@@ -366,8 +388,16 @@ class SphericalOccupancyCore {
         cur_u_.reserve(140000);
         cur_r_.reserve(140000);
         cur_ok_.reserve(140000);
-        free_votes_.reserve(140000);
-        hit_votes_.reserve(140000);
+        cur_wx_.reserve(140000);
+        cur_wy_.reserve(140000);
+        cur_wz_.reserve(140000);
+        cur_rep_idx_.assign(hw, -1);
+        seed_rep_.assign(hw, -1);
+        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
+        grown_.assign(hw, 0);
+        seed_px_.assign(hw, 0.0);
+        seed_py_.assign(hw, 0.0);
+        seed_pz_.assign(hw, 0.0);
         dyn_grid_.assign(hw, 0);
         row_sum_.assign(hw, 0);
         acc_grid_.assign(hw, 0);
@@ -389,7 +419,8 @@ class SphericalOccupancyCore {
                        const uint8_t *support_mask_opt,
                        const SurfaceInput *surfaces, size_t n_surfaces,
                        uint8_t *out_dynamic_mask,
-                       BackwardResult *out_backward = nullptr) {
+                       BackwardResult *out_backward = nullptr,
+                       const double *support_height_opt = nullptr) {
         std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
         const ProjectionProfile &prof = cfg_.profile;
         const int h = prof.el_bins;
@@ -407,24 +438,35 @@ class SphericalOccupancyCore {
         cur_u_.resize(n_pts);
         cur_r_.resize(n_pts);
         cur_ok_.resize(n_pts);
+        cur_wx_.resize(n_pts);
+        cur_wy_.resize(n_pts);
+        cur_wz_.resize(n_pts);
+        cur_rep_idx_.assign(hw, -1);
 
         std::vector<float> &dmap = cur_kf.depth;
         const float inf = std::numeric_limits<float>::infinity();
         std::fill(dmap.begin(), dmap.end(), inf);
 
         for (size_t i = 0; i < n_pts; ++i) {
+            const float fx = pts_lidar[3 * i];
+            const float fy = pts_lidar[3 * i + 1];
+            const float fz = pts_lidar[3 * i + 2];
             int v = 0, u = 0;
             float r = 0.0f;
-            const bool ok = project_lidar_point(
-                pts_lidar[3 * i], pts_lidar[3 * i + 1], pts_lidar[3 * i + 2], prof, v, u, r);
+            const bool ok = project_lidar_point(fx, fy, fz, prof, v, u, r);
             cur_v_[i] = v;
             cur_u_[i] = u;
             cur_r_[i] = r;
             cur_ok_[i] = ok ? 1 : 0;
+            cur_wx_[i] = R_w_l[0] * fx + R_w_l[1] * fy + R_w_l[2] * fz + t_w_l[0];
+            cur_wy_[i] = R_w_l[3] * fx + R_w_l[4] * fy + R_w_l[5] * fz + t_w_l[1];
+            cur_wz_[i] = R_w_l[6] * fx + R_w_l[7] * fy + R_w_l[8] * fz + t_w_l[2];
             if (ok && r >= static_cast<float>(cfg_.min_range)) {
                 const size_t idx = static_cast<size_t>(v) * w + u;
-                if (r < dmap[idx])
+                if (r < dmap[idx]) {
                     dmap[idx] = r;
+                    cur_rep_idx_[idx] = static_cast<int32_t>(i);
+                }
             }
         }
         for (size_t i = 0; i < hw; ++i) {
@@ -433,7 +475,7 @@ class SphericalOccupancyCore {
         }
         compute_3x3_stats(cur_kf);
 
-        // 收集历史参考帧（含近滞后帧）。
+        // 按时间戳升序收集历史参考帧（含近滞后帧）。
         std::vector<const Keyframe *> hist;
         hist.reserve(keyframes_.size() + 1);
         for (const auto &kf : keyframes_)
@@ -446,11 +488,11 @@ class SphericalOccupancyCore {
             if (!dup)
                 hist.push_back(&near_kf_);
         }
+        std::sort(hist.begin(), hist.end(),
+                  [](const Keyframe *a, const Keyframe *b) { return a->stamp_ns < b->stamp_ns; });
 
         // 前向查 空->实。
         if (hist.size() >= 2 && n_pts > 0) {
-            free_votes_.assign(n_pts, 0);
-            hit_votes_.assign(n_pts, 0);
             const double base_sig = std::hypot(cfg_.sigma_r_m, cfg_.sigma_pose_m);
             const double margin_c = cfg_.margin_base_m + cfg_.k_sigma * base_sig;
             const int min_vc = cfg_.min_valid_neighbors;
@@ -464,13 +506,12 @@ class SphericalOccupancyCore {
                     continue;
                 if (support_mask_opt && support_mask_opt[i])
                     continue;
-                const double lx = pts_lidar[3 * i];
-                const double ly = pts_lidar[3 * i + 1];
-                const double lz = pts_lidar[3 * i + 2];
-                const double wx = R_w_l[0] * lx + R_w_l[1] * ly + R_w_l[2] * lz + t_w_l[0];
-                const double wy = R_w_l[3] * lx + R_w_l[4] * ly + R_w_l[5] * lz + t_w_l[1];
-                const double wz = R_w_l[6] * lx + R_w_l[7] * ly + R_w_l[8] * lz + t_w_l[2];
-                int fv = 0, hv = 0;
+                const double wx = cur_wx_[i];
+                const double wy = cur_wy_[i];
+                const double wz = cur_wz_[i];
+                int fv = 0, hv = 0, early_fv = 0, recent_hv = 0, flips = 0;
+                bool seen_hit = false;
+                uint8_t last_state = 0;
                 for (const Keyframe *kf : hist) {
                     double kx, ky, kz;
                     world_to_lidar(kf->R_w_l, kf->t_w_l, wx, wy, wz, kx, ky, kz);
@@ -484,20 +525,69 @@ class SphericalOccupancyCore {
                     const double r_min = kf->min_3x3[kidx];
                     const double r_max = kf->max_3x3[kidx];
                     const double margin = margin_c + cfg_.margin_range_coeff * rk;
-                    if (r_min <= rk + margin && r_max >= rk - margin) {
+                    bool is_hit = (r_min <= rk + margin && r_max >= rk - margin);
+                    if (is_hit && cfg_.enable_exact_pixel_hit) {
+                        const float d0 = kf->depth[kidx];
+                        bool matched = (d0 > 0.0f && std::abs(static_cast<double>(d0) - static_cast<double>(rk)) <= margin);
+                        for (int dy = -1; dy <= 1 && !matched; ++dy) {
+                            const int ny = vk + dy;
+                            if (ny < 0 || ny >= h) continue;
+                            const size_t row = static_cast<size_t>(ny) * w;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                if (dy == 0 && dx == 0) continue;
+                                int nx = uk + dx;
+                                if (prof.full_360) {
+                                    if (nx < 0) nx += w;
+                                    else if (nx >= w) nx -= w;
+                                } else if (nx < 0 || nx >= w) {
+                                    continue;
+                                }
+                                const float d = kf->depth[row + nx];
+                                if (d > 0.0f && std::abs(static_cast<double>(d) - static_cast<double>(rk)) <= margin) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        is_hit = matched;
+                    }
+                    bool is_free = (r_min > rk + margin);
+                    if (is_free && spread > 0.0 && (r_max - r_min) > std::max(0.6, spread * r_min))
+                        is_free = false;
+                    if (is_free) {
+                        ++fv;
+                        if (cfg_.enable_temporal_monotonicity) {
+                            if (!seen_hit) ++early_fv;
+                            if (last_state == 2) ++flips;
+                            last_state = 1;
+                        }
+                    }
+                    if (is_hit) {
                         ++hv;
-                    } else if (r_min > rk + margin) {
-                        if (spread <= 0.0 || (r_max - r_min) <= std::max(0.6, spread * r_min))
-                            ++fv;
+                        if (cfg_.enable_temporal_monotonicity) {
+                            if ((stamp_ns - kf->stamp_ns) <= cfg_.recent_hit_window_ns)
+                                ++recent_hv;
+                            seen_hit = true;
+                            if (last_state == 1) ++flips;
+                            last_state = 2;
+                        }
                     }
                 }
-                const int tot = fv + hv;
-                if (fv >= need_free && hv <= cfg_.max_hit_votes && tot > 0 &&
+                double eff_hv = static_cast<double>(hv);
+                if (cfg_.enable_temporal_monotonicity && flips <= cfg_.max_monotonic_flips &&
+                    early_fv >= need_free && hv == recent_hv) {
+                    eff_hv = cfg_.recent_hit_weight * static_cast<double>(recent_hv);
+                }
+                const double tot = static_cast<double>(fv) + eff_hv;
+                if (fv >= need_free && hv <= cfg_.max_hit_votes && tot > 0.0 &&
                     (static_cast<double>(fv) / tot) >= cfg_.min_free_vote_ratio) {
                     out_dynamic_mask[i] = 1;
                 }
             }
             apply_5x5_filter(out_dynamic_mask, n_pts, h, w, prof.full_360);
+            if (cfg_.enable_downward_support_recovery && support_mask_opt && support_height_opt) {
+                recover_support_below_seeds(cur_kf, n_pts, support_mask_opt, support_height_opt, out_dynamic_mask);
+            }
         }
 
         // 反向查 实->空。
@@ -596,6 +686,122 @@ class SphericalOccupancyCore {
                 if (!cur_ok_[i] || acc_grid_[static_cast<size_t>(cur_v_[i]) * w + cur_u_[i]] < min_nb)
                     dyn_mask[i] = 0;
             }
+        }
+    }
+
+    void recover_support_below_seeds(const Keyframe &kf, size_t n_pts,
+                                     const uint8_t *support_mask,
+                                     const double *support_height,
+                                     uint8_t *dyn_mask) {
+        const ProjectionProfile &prof = cfg_.profile;
+        const int h = prof.el_bins;
+        const int w = prof.az_bins;
+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
+        const double max_3d_sq = cfg_.support_recovery_max_3d_dist_m * cfg_.support_recovery_max_3d_dist_m;
+        const double max_seed_sq = cfg_.support_recovery_max_seed_dist_m * cfg_.support_recovery_max_seed_dist_m;
+        const double min_h = cfg_.support_recovery_min_height_m;
+        const double max_xy_sq = cfg_.support_recovery_max_xy_m * cfg_.support_recovery_max_xy_m;
+
+        seed_rep_.assign(hw, -1);
+        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
+        bool any_seed = false;
+        for (size_t i = 0; i < n_pts; ++i) {
+            if (!dyn_mask[i] || !cur_ok_[i]) continue;
+            const size_t pidx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
+            if (cur_r_[i] < seed_r_[pidx]) {
+                seed_r_[pidx] = cur_r_[i];
+                seed_rep_[pidx] = static_cast<int32_t>(i);
+                any_seed = true;
+            }
+        }
+        if (!any_seed)
+            return;
+
+        grown_.assign(hw, 0);
+        struct GrowNode { int v; int u; int hop; double sx; double sy; double sz; };
+        std::vector<GrowNode> q;
+        q.reserve(1024);
+        // 严格按行主序入队保证 Python 与 C++17 逐像素一致。
+        for (int v0 = 0; v0 < h; ++v0) {
+            const size_t row = static_cast<size_t>(v0) * w;
+            for (int u0 = 0; u0 < w; ++u0) {
+                const int32_t si = seed_rep_[row + u0];
+                if (si < 0) continue;
+                grown_[row + u0] = 1;
+                const double sx = cur_wx_[si];
+                const double sy = cur_wy_[si];
+                const double sz = cur_wz_[si];
+                seed_px_[row + u0] = sx;
+                seed_py_[row + u0] = sy;
+                seed_pz_[row + u0] = sz;
+                q.push_back({v0, u0, 0, sx, sy, sz});
+            }
+        }
+
+        for (size_t head = 0; head < q.size(); ++head) {
+            const GrowNode nd = q[head];
+            if (nd.hop >= cfg_.support_recovery_max_hops)
+                continue;
+            const size_t pidx = static_cast<size_t>(nd.v) * w + nd.u;
+            const double rp = kf.depth[pidx];
+            const int32_t pi = cur_rep_idx_[pidx];
+            if (rp <= 0.0 || pi < 0)
+                continue;
+            const double px = cur_wx_[pi], py = cur_wy_[pi], pz = cur_wz_[pi];
+            const double d_tol = cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rp;
+            // 严格仅向同排或更低仰角（vn <= vp）的支撑面像素扩展，绝不碰触非支撑点。
+            for (int dy = -1; dy <= 0; ++dy) {
+                const int vn = nd.v + dy;
+                if (vn < 0 || vn >= h) continue;
+                const size_t nrow = static_cast<size_t>(vn) * w;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dy == 0 && dx == 0) continue;
+                    int un = nd.u + dx;
+                    if (prof.full_360) {
+                        if (un < 0) un += w;
+                        else if (un >= w) un -= w;
+                    } else if (un < 0 || un >= w) {
+                        continue;
+                    }
+                    const size_t nidx = nrow + un;
+                    if (grown_[nidx]) continue;
+                    const double rq = kf.depth[nidx];
+                    const int32_t qi = cur_rep_idx_[nidx];
+                    if (rq <= 0.0 || qi < 0 || std::abs(rq - rp) > d_tol) continue;
+                    if (!support_mask[qi] || support_height[qi] < min_h) continue;
+                    const double qx = cur_wx_[qi], qy = cur_wy_[qi], qz = cur_wz_[qi];
+                    if (qz >= nd.sz) continue;
+                    const double xy_sq = (qx - nd.sx) * (qx - nd.sx) + (qy - nd.sy) * (qy - nd.sy);
+                    if (xy_sq > max_xy_sq) continue;
+                    const double d3_sq = (qx - px) * (qx - px) + (qy - py) * (qy - py) + (qz - pz) * (qz - pz);
+                    if (d3_sq > max_3d_sq) continue;
+                    const double s_sq = xy_sq + (qz - nd.sz) * (qz - nd.sz);
+                    if (s_sq > max_seed_sq) continue;
+                    grown_[nidx] = 1;
+                    seed_px_[nidx] = nd.sx;
+                    seed_py_[nidx] = nd.sy;
+                    seed_pz_[nidx] = nd.sz;
+                    q.push_back({vn, un, nd.hop + 1, nd.sx, nd.sy, nd.sz});
+                }
+            }
+        }
+
+        for (size_t i = 0; i < n_pts; ++i) {
+            if (!cur_ok_[i] || dyn_mask[i] || !support_mask[i]) continue;
+            const size_t idx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
+            if (!grown_[idx]) continue;
+            const double rd = kf.depth[idx];
+            const double rj = cur_r_[i];
+            if (std::abs(rj - rd) > (cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rd))
+                continue;
+            if (support_height[i] < min_h) continue;
+            const double px = cur_wx_[i], py = cur_wy_[i], pz = cur_wz_[i];
+            const double sx = seed_px_[idx], sy = seed_py_[idx], sz = seed_pz_[idx];
+            if (pz >= sz) continue;
+            const double xy_sq = (px - sx) * (px - sx) + (py - sy) * (py - sy);
+            if (xy_sq > max_xy_sq) continue;
+            if (xy_sq + (pz - sz) * (pz - sz) > max_seed_sq) continue;
+            dyn_mask[i] = 1;
         }
     }
 
@@ -750,8 +956,16 @@ class SphericalOccupancyCore {
     std::vector<int> cur_u_;
     std::vector<float> cur_r_;
     std::vector<uint8_t> cur_ok_;
-    std::vector<int16_t> free_votes_;
-    std::vector<int16_t> hit_votes_;
+    std::vector<double> cur_wx_;
+    std::vector<double> cur_wy_;
+    std::vector<double> cur_wz_;
+    std::vector<int32_t> cur_rep_idx_;
+    std::vector<int32_t> seed_rep_;
+    std::vector<float> seed_r_;
+    std::vector<uint8_t> grown_;
+    std::vector<double> seed_px_;
+    std::vector<double> seed_py_;
+    std::vector<double> seed_pz_;
     std::vector<int16_t> dyn_grid_;
     std::vector<int16_t> row_sum_;
     std::vector<int16_t> acc_grid_;

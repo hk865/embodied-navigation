@@ -123,24 +123,21 @@ class DynamicSegmentationResult:
     hot_patch: FrontendHotPatch
 
 
-def estimate_local_support_mask(
+def estimate_local_support_mask_with_height(
     points_submap: np.ndarray,
     config: DynamicOccupancyConfig,
-) -> np.ndarray:
-    """按水平格网稳健拟合局部支撑平面（覆盖斜坡/楼梯，不假设 z==0）。
-
-    每个格网内部再划分子格取低点代表，避免斜坡在单格内跨度较大时截断上坡半侧，
-    也防止人/车站在地面上抬高拟合结果；垂直墙面因倾角超限自动被排除。
-    """
+) -> tuple[np.ndarray, np.ndarray]:
+    """按水平格网稳健拟合局部支撑平面，并返回 (支撑面掩码, 相对拟合平面的有符号法向高度)。"""
     pts = np.asarray(points_submap, dtype=np.float64)
     n_pts = pts.shape[0]
     mask = np.zeros(n_pts, dtype=bool)
+    heights = np.zeros(n_pts, dtype=np.float64)
     if n_pts == 0:
-        return mask
+        return mask, heights
 
     finite = np.isfinite(pts).all(axis=1)
     if not np.any(finite):
-        return mask
+        return mask, heights
 
     cell_size = float(config.support_cell_size)
     max_tilt_tan = math.tan(math.radians(float(config.support_max_tilt_deg)))
@@ -221,13 +218,25 @@ def estimate_local_support_mask(
             continue
         # 校验拟合内点是否确实贴近斜坡/地面（至少 3 个子格支持或足够多的低点）。
         norm_scale = math.sqrt(a_f * a_f + b_f * b_f + 1.0)
-        ortho_dist = np.abs(
-            (cell_pts[:, 0] - x0) * a_f + (cell_pts[:, 1] - y0) * b_f + c_f - cell_pts[:, 2]
+        signed_height = (
+            cell_pts[:, 2] - ((cell_pts[:, 0] - x0) * a_f + (cell_pts[:, 1] - y0) * b_f + c_f)
         ) / norm_scale
+        ortho_dist = np.abs(signed_height)
         support_in_cell = ortho_dist <= tol
         if int(support_in_cell.sum()) >= 3:
-            mask[fin_idx[group_order[support_in_cell]]] = True
+            g_idx = fin_idx[group_order[support_in_cell]]
+            mask[g_idx] = True
+            heights[g_idx] = signed_height[support_in_cell]
 
+    return mask, heights
+
+
+def estimate_local_support_mask(
+    points_submap: np.ndarray,
+    config: DynamicOccupancyConfig,
+) -> np.ndarray:
+    """按水平格网稳健拟合局部支撑平面（覆盖斜坡/楼梯，不假设 z==0）。"""
+    mask, _ = estimate_local_support_mask_with_height(points_submap, config)
     return mask
 
 
