@@ -29,6 +29,7 @@ from .spherical_occupancy import (
     SphericalOccupancyConfig,
     SphericalOccupancyEngine,
     SurfaceTemporalState,
+    auto_calibrate_profile,
     build_spherical_keyframe,
     sensor_profile_preset,
 )
@@ -40,6 +41,7 @@ from .store import (
 from .types import (
     CrossLeafHit,
     DegeneracyStatus,
+    DynamicCluster,
     DynamicTrackSnapshot,
     FrontendHotPatch,
     RawRayFrame,
@@ -55,6 +57,7 @@ from .types import (
 __all__ = [
     "CrossLeafHit",
     "DegeneracyStatus",
+    "DynamicCluster",
     "DynamicOccupancyConfig",
     "DynamicSegmentationResult",
     "DynamicTrackSnapshot",
@@ -82,6 +85,7 @@ __all__ = [
     "SurfaceLifecycleState",
     "SurfaceTemporalState",
     "VisualPatchRef",
+    "auto_calibrate_profile",
     "build_spherical_keyframe",
     "cluster_dynamic_points",
     "deskew_dynamic_cluster_points",

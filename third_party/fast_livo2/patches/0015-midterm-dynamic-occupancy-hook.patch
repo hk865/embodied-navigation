@@ -20,7 +20,7 @@
      }
 --- /dev/null
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-@@ -0,0 +1,974 @@
+@@ -0,0 +1,1421 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -37,6 +37,9 @@
 +constexpr double kPi = 3.14159265358979323846;
 +constexpr double kRadToDeg = 180.0 / kPi;
 +constexpr double kDegToRad = kPi / 180.0;
++constexpr int64_t kAxisBits = 21;
++constexpr int64_t kAxisOffset = int64_t{1} << (kAxisBits - 1);
++constexpr int64_t kAxisMask = (int64_t{1} << kAxisBits) - 1;
 +
 +enum class LifecycleState : uint8_t {
 +    Candidate = 0,
@@ -80,6 +83,159 @@
 +    return p;
 +}
 +
++// 线性插值分位数（与 numpy.percentile 默认 linear 语义一致）。
++inline double percentile_linear(std::vector<double> &vals, double q_pct) {
++    if (vals.empty())
++        return 0.0;
++    std::sort(vals.begin(), vals.end());
++    if (vals.size() == 1)
++        return vals[0];
++    const double pos = std::max(0.0, std::min(100.0, q_pct)) * 0.01 * static_cast<double>(vals.size() - 1);
++    const size_t lo = static_cast<size_t>(std::floor(pos));
++    const size_t hi = std::min(vals.size() - 1, lo + 1);
++    const double frac = pos - static_cast<double>(lo);
++    return vals[lo] * (1.0 - frac) + vals[hi] * frac;
++}
++
++// 由实测点云自动标定视场、线束垂直角间距与投影分辨率（镜像 Python auto_calibrate_profile）。
++inline ProjectionProfile auto_calibrate_profile(const float *pts_lidar, size_t n_pts,
++                                                double max_range_opt = -1.0) {
++    if (!pts_lidar || n_pts < 64)
++        return make_profile_os1_32();
++    std::vector<double> r_valid;
++    r_valid.reserve(n_pts);
++    for (size_t i = 0; i < n_pts; ++i) {
++        const double x = pts_lidar[3 * i];
++        const double y = pts_lidar[3 * i + 1];
++        const double z = pts_lidar[3 * i + 2];
++        const double r = std::sqrt(x * x + y * y + z * z);
++        if (std::isfinite(r) && r > 0.5)
++            r_valid.push_back(r);
++    }
++    if (r_valid.empty())
++        return make_profile_os1_32();
++
++    double max_r = max_range_opt;
++    if (max_r <= 0.0) {
++        const double p985 = percentile_linear(r_valid, 98.5);
++        max_r = std::max(15.0, std::min(60.0, p985));
++    }
++
++    std::vector<double> az_vec;
++    std::vector<double> el_vec;
++    az_vec.reserve(n_pts);
++    el_vec.reserve(n_pts);
++    for (int pass = 0; pass < 2; ++pass) {
++        az_vec.clear();
++        el_vec.clear();
++        const bool apply_max = (pass == 0);
++        for (size_t i = 0; i < n_pts; ++i) {
++            const double x = pts_lidar[3 * i];
++            const double y = pts_lidar[3 * i + 1];
++            const double z = pts_lidar[3 * i + 2];
++            const double r = std::sqrt(x * x + y * y + z * z);
++            if (!std::isfinite(r) || r <= 0.5)
++                continue;
++            if (apply_max && r > max_r)
++                continue;
++            const double az = std::atan2(y, x) * kRadToDeg;
++            const double s = std::max(-1.0, std::min(1.0, z / std::max(r, 1e-6)));
++            const double el = std::asin(s) * kRadToDeg;
++            az_vec.push_back(az);
++            el_vec.push_back(el);
++        }
++        if (az_vec.size() >= 64 || !apply_max)
++            break;
++    }
++    const size_t n_eff = az_vec.size();
++    std::vector<double> el_sort = el_vec;
++    const double el_lo = percentile_linear(el_sort, 0.5);
++    const double el_hi = percentile_linear(el_sort, 99.5);
++    double el_min = std::max(-89.0, el_lo - 1.5);
++    double el_max = std::min(89.0, el_hi + 1.5);
++    if (el_max - el_min < 5.0) {
++        el_min = -15.0;
++        el_max = 15.0;
++    }
++
++    // 按 36 个 10° 扇区判别是否为 360° 全周扫描雷达。
++    std::array<uint8_t, 36> sec_occ{};
++    for (double az : az_vec) {
++        int s = static_cast<int>(std::floor((az + 180.0) / 10.0));
++        s = std::max(0, std::min(35, s));
++        sec_occ[s] = 1;
++    }
++    int occ_sec = 0;
++    for (uint8_t v : sec_occ) occ_sec += v;
++    const bool full_360 = (occ_sec >= 30);
++
++    double az_min = -180.0, az_max = 180.0;
++    std::array<double, 4> centers{};
++    if (full_360) {
++        centers = {-90.0, 0.0, 90.0, 180.0};
++    } else {
++        std::vector<double> az_sort = az_vec;
++        const double az_lo = percentile_linear(az_sort, 0.5);
++        const double az_hi = percentile_linear(az_sort, 99.5);
++        az_min = std::max(-180.0, az_lo - 2.0);
++        az_max = std::min(180.0, az_hi + 2.0);
++        const double c0 = az_min + 5.0;
++        const double c3 = az_max - 5.0;
++        for (int i = 0; i < 4; ++i)
++            centers[i] = c0 + (c3 - c0) * (static_cast<double>(i) / 3.0);
++    }
++
++    // 在 4 个窄方位楔形内排序俯仰角，用中位差估计真实线束垂直角间距。
++    std::vector<double> diffs;
++    std::vector<double> wedge;
++    diffs.reserve(4096);
++    wedge.reserve(1024);
++    for (double c : centers) {
++        wedge.clear();
++        for (size_t i = 0; i < n_eff; ++i) {
++            double d = std::fmod(az_vec[i] - c + 180.0, 360.0);
++            if (d < 0.0) d += 360.0;
++            if (std::abs(d - 180.0) < 2.0)
++                wedge.push_back(el_vec[i]);
++        }
++        if (wedge.size() >= 6) {
++            std::sort(wedge.begin(), wedge.end());
++            for (size_t k = 1; k < wedge.size(); ++k) {
++                const double de = wedge[k] - wedge[k - 1];
++                if (de >= 0.15 && de <= 5.0)
++                    diffs.push_back(de);
++            }
++        }
++    }
++    double d_el = 1.0;
++    if (!diffs.empty()) {
++        std::sort(diffs.begin(), diffs.end());
++        const size_t mid = diffs.size() / 2;
++        d_el = (diffs.size() % 2 == 1) ? diffs[mid] : 0.5 * (diffs[mid - 1] + diffs[mid]);
++    }
++    d_el = std::max(0.25, std::min(3.0, d_el));
++
++    // 全周旋转雷达上限 64 线防双雷达交错过采样挤占方位分辨率；窄视场固态雷达允许至 128。
++    const int el_cap = full_360 ? 64 : 128;
++    const int el_bins = std::max(16, std::min(el_cap, static_cast<int>(std::rint((el_max - el_min) / d_el))));
++    const double az_raw = std::rint(static_cast<double>(n_eff) / std::max(1.0, 0.85 * static_cast<double>(el_bins)));
++    const int az_bins = std::max(256, std::min(1024, static_cast<int>(std::rint(az_raw / 32.0) * 32.0)));
++    const double support_cell = std::max(0.8, std::min(2.0, 0.03 * max_r));
++
++    ProjectionProfile prof;
++    prof.az_bins = az_bins;
++    prof.el_bins = el_bins;
++    prof.el_min_deg = el_min;
++    prof.el_max_deg = el_max;
++    prof.az_min_deg = az_min;
++    prof.az_max_deg = az_max;
++    prof.max_range = max_r;
++    prof.support_cell_size = support_cell;
++    prof.full_360 = full_360;
++    prof.min_free_votes = 3;
++    return prof;
++}
++
 +struct Config {
 +    ProjectionProfile profile;
 +    int max_keyframes = 10;
@@ -87,19 +243,39 @@
 +    double kf_min_trans_m = 0.30;
 +    double kf_min_rot_deg = 5.0;
 +    int64_t near_kf_min_dt_ns = 180000000LL;
++    // 传感器物理参数（与 Python SphericalOccupancyConfig 100% 对齐）。
++    bool auto_calibrate_sensor = false;
 +    double min_range = 0.5;
-+    double margin_base_m = 0.25;
-+    double margin_range_coeff = 0.015;
 +    double sigma_r_m = 0.02;
++    double sigma_beam_rad = 0.002;
 +    double sigma_pose_m = 0.015;
-+    double k_sigma = 2.0;
++    double voxel_downsample_m = 0.05;
++    double k_sigma = 2.5;
 +    double min_incidence_cos = 0.25;
 +    int min_valid_neighbors = 2;
 +    int min_free_votes = -1;
-+    int max_hit_votes = 10;
-+    double min_free_vote_ratio = 0.55;
 +    int min_dynamic_neighbors_5x5 = 4;
-+    double neighbor_depth_spread_ratio = 0.0;
++    bool enable_exact_pixel_hit = true;
++    // SPRT 序贯似然比打分。
++    bool enable_sprt = true;
++    double sprt_l_free = 2.83;
++    double sprt_l_hit = -1.85;
++    double sprt_t_dyn = 6.86;
++    double sprt_t_static = -3.5;
++    // 静态结构屏障模式：0=sprt, 1=strong_hit, 2=none。
++    int barrier_mode = 0;
++    // 物理掠射角参考正切上限（约 65° 入射角，tan(65°)=2.1445）。
++    double grazing_tan = 2.1445;
++    // 单次纯几何 26-邻域体素切簇 + 簇级双向投票。
++    bool enable_cluster_voting = true;
++    double cluster_voxel_m = 0.0;
++    int cluster_min_points = 6;
++    int cluster_min_seeds = 6;
++    double cluster_promote_ratio = 0.20;
++    double cluster_suppress_ratio = 0.10;
++    double cluster_max_xy_m = 16.0;
++    double cluster_max_z_m = 5.0;
++    // 反向实->空表面清退与局部拆分门限。
 +    int verify_hit_frames = 3;
 +    int dispute_free_streak = 2;
 +    int retire_free_streak = 4;
@@ -107,24 +283,20 @@
 +    int mixed_min_hit_frames = 3;
 +    int mixed_min_free_frames = 3;
 +    double mixed_split_min_sep_m = 0.12;
++    // 局部静态支撑面保护上限（实际容差由格内拟合残差 sigma_plane 自适应推导）。
 +    double support_max_tilt_deg = 35.0;
 +    double support_plane_tol_m = 0.12;
-+    // 真实单像素命中校验（消除近处路面与远处背景组成的跨区间假 HIT）。
-+    bool enable_exact_pixel_hit = true;
-+    // 时间单调性“早空晚实”降权（仅对全部 HIT 均在近期窗内且翻转<=1 次的点生效）。
-+    bool enable_temporal_monotonicity = true;
-+    int max_monotonic_flips = 1;
-+    int64_t recent_hit_window_ns = 500000000LL;
-+    double recent_hit_weight = 0.25;
-+    // 仅向下有界支撑面回收（吸收位于动态种子正下方、高于拟合地面>=4cm 的轮胎/脚底点）。
-+    bool enable_downward_support_recovery = true;
-+    int support_recovery_max_hops = 3;
-+    double support_recovery_max_3d_dist_m = 0.35;
-+    double support_recovery_depth_base_m = 0.25;
-+    double support_recovery_depth_range_coeff = 0.01;
-+    double support_recovery_max_seed_dist_m = 0.80;
-+    double support_recovery_min_height_m = 0.04;
-+    double support_recovery_max_xy_m = 0.50;
++    bool adaptive_support_tol = true;
++};
++
++struct DynamicClusterC {
++    double center[3] = {0.0, 0.0, 0.0};
++    double extent_xyz[3] = {0.15, 0.15, 0.15};
++    int seed_count = 0;
++    int point_count = 0;
++    uint32_t first_point_idx = 0;
++    // 均匀降采样上限 48 点的三维坐标（扁平 3*K），供 C++17 Track 做轻量 trimmed ICP。
++    std::vector<double> icp_pts;
 +};
 +
 +struct SurfaceInput {
@@ -178,7 +350,7 @@
 +    }
 +};
 +
-+// 将 3x3 旋转与平移作用在局部点上，或逆变换世界点至雷达系。
++// 将世界系点逆变换至雷达系。
 +inline void world_to_lidar(const double R_w_l[9], const double t_w_l[3],
 +                           double wx, double wy, double wz,
 +                           double &lx, double &ly, double &lz) {
@@ -216,15 +388,20 @@
 +    return true;
 +}
 +
-+// 轻量水平格网局部静态支撑面估计（兼容斜坡/楼梯，不写死 z==0）。
++// 水平格网局部静态支撑面估计（含格内残差 RMS 自适应容差与最小离地物体高度门限）。
 +inline void estimate_support_mask(const double *pts_w, size_t n_pts,
 +                                  double cell_size, double max_tilt_deg, double plane_tol_m,
-+                                  uint8_t *out_mask, double *out_height_opt = nullptr) {
++                                  uint8_t *out_mask, double *out_height_opt = nullptr,
++                                  double sigma_r_m = 0.02, bool adaptive_residual_tol = true,
++                                  double *out_min_obj_h_opt = nullptr) {
 +    std::fill_n(out_mask, n_pts, uint8_t{0});
 +    if (out_height_opt)
 +        std::fill_n(out_height_opt, n_pts, 0.0);
++    if (out_min_obj_h_opt)
++        std::fill_n(out_min_obj_h_opt, n_pts, std::max(2.0 * sigma_r_m, 0.04));
 +    if (n_pts == 0 || cell_size <= 0.0)
 +        return;
++
 +    const double max_tan = std::tan(max_tilt_deg * kDegToRad);
 +    const double sub_size = cell_size / 3.0;
 +    auto pack2d = [](int64_t gx, int64_t gy) -> uint64_t {
@@ -243,7 +420,6 @@
 +        cells[pack2d(gx, gy)].idx.push_back(i);
 +    }
 +
-+    // 3x3 对称线性方程组求解（用于低点稳健拟合 z = a*x + b*y + c）。
 +    auto solve3 = [](double A[3][3], double b[3], double x[3]) -> bool {
 +        double M[3][4] = {
 +            {A[0][0], A[0][1], A[0][2], b[0]},
@@ -284,13 +460,14 @@
 +    std::vector<size_t> fit_pts;
 +    std::vector<uint8_t> inliers;
 +    std::vector<uint8_t> new_inliers;
++    std::vector<double> last_res;
 +    std::vector<size_t> z_order;
++    std::vector<double> cur_z;
 +    for (const auto &kv : cells) {
 +        const auto &idxs = kv.second.idx;
 +        if (idxs.size() < 3)
 +            continue;
 +        fit_pts.clear();
-+        // 提取 3x3 子格内的局部最低点（与 dynamic_occupancy.py 严格对齐）。
 +        std::array<size_t, 9> best_idx{};
 +        std::array<double, 9> best_z{};
 +        best_z.fill(std::numeric_limits<double>::infinity());
@@ -311,7 +488,6 @@
 +                fit_pts.push_back(best_idx[s]);
 +        }
 +        if (fit_pts.size() < 3) {
-+            // 采样稀疏时退回格内最低 ceil(0.4*N) 个候选点（至少 3 点）。
 +            z_order.assign(idxs.begin(), idxs.end());
 +            const size_t keep = std::max<size_t>(3, std::min(idxs.size(), static_cast<size_t>(std::ceil(idxs.size() * 0.4))));
 +            std::partial_sort(z_order.begin(), z_order.begin() + keep, z_order.end(),
@@ -319,7 +495,6 @@
 +            fit_pts.assign(z_order.begin(), z_order.begin() + keep);
 +        }
 +
-+        // 计算单元格水平质心以消除大坐标处的病态条件数。
 +        double x0 = 0.0, y0 = 0.0;
 +        for (size_t i : idxs) {
 +            x0 += pts_w[3 * i];
@@ -330,14 +505,14 @@
 +
 +        inliers.assign(fit_pts.size(), uint8_t{1});
 +        new_inliers.assign(fit_pts.size(), uint8_t{0});
++        last_res.assign(fit_pts.size(), 0.0);
 +        bool has_plane = false;
 +        double a = 0.0, b = 0.0, c = 0.0;
 +        const double ref_tol = std::max(plane_tol_m * 1.5, 0.12);
-+        // 仅在 fit_pts 上执行 3 轮内点精修，防止车辆/行人上部点抬高拟合平面。
 +        for (int it = 0; it < 3; ++it) {
 +            double A[3][3] = {{0}}, rhs[3] = {0}, sol[3] = {0};
 +            size_t cur_cnt = 0;
-+            std::vector<double> cur_z;
++            cur_z.clear();
 +            for (size_t k = 0; k < fit_pts.size(); ++k) {
 +                if (!inliers[k]) continue;
 +                const size_t i = fit_pts[k];
@@ -369,6 +544,7 @@
 +            for (size_t k = 0; k < fit_pts.size(); ++k) {
 +                const size_t i = fit_pts[k];
 +                const double res = std::abs((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c - pts_w[3 * i + 2]) * inv_n;
++                last_res[k] = res;
 +                const uint8_t ok = res <= ref_tol ? 1 : 0;
 +                new_inliers[k] = ok;
 +                new_cnt += ok;
@@ -380,21 +556,42 @@
 +        }
 +        if (!has_plane || std::hypot(a, b) > max_tan)
 +            continue;
++
++        double res_sq_sum = 0.0;
++        size_t res_cnt = 0;
++        for (size_t k = 0; k < fit_pts.size(); ++k) {
++            if (inliers[k]) {
++                res_sq_sum += last_res[k] * last_res[k];
++                ++res_cnt;
++            }
++        }
++        if (res_cnt == 0 && !last_res.empty()) {
++            for (double r : last_res) res_sq_sum += r * r;
++            res_cnt = last_res.size();
++        }
++        const double sigma_plane = res_cnt > 0 ? std::sqrt(res_sq_sum / static_cast<double>(res_cnt)) : sigma_r_m;
++        const double tol_c = adaptive_residual_tol
++                                 ? std::min(plane_tol_m, std::max({0.05, 3.0 * sigma_r_m, 2.5 * sigma_plane}))
++                                 : plane_tol_m;
++        const double h_gate_c = std::max(2.0 * sigma_r_m, 2.0 * sigma_plane);
++
 +        const double inv_n = 1.0 / std::sqrt(a * a + b * b + 1.0);
 +        int in_cnt = 0;
 +        for (size_t i : idxs) {
 +            const double dist = std::abs((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c - pts_w[3 * i + 2]) * inv_n;
-+            if (dist <= plane_tol_m)
++            if (dist <= tol_c)
 +                ++in_cnt;
 +        }
 +        if (in_cnt >= 3) {
 +            for (size_t i : idxs) {
 +                const double signed_h =
 +                    (pts_w[3 * i + 2] - ((pts_w[3 * i] - x0) * a + (pts_w[3 * i + 1] - y0) * b + c)) * inv_n;
-+                if (std::abs(signed_h) <= plane_tol_m) {
++                if (std::abs(signed_h) <= tol_c) {
 +                    out_mask[i] = 1;
 +                    if (out_height_opt)
 +                        out_height_opt[i] = signed_h;
++                    if (out_min_obj_h_opt)
++                        out_min_obj_h_opt[i] = h_gate_c;
 +                }
 +            }
 +        }
@@ -404,9 +601,8 @@
 +class SphericalOccupancyCore {
 +  public:
 +    explicit SphericalOccupancyCore(const Config &cfg) : cfg_(cfg) {
-+        const int h = cfg_.profile.el_bins;
-+        const int w = cfg_.profile.az_bins;
-+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
++        profile_calibrated_ = !cfg_.auto_calibrate_sensor;
++        resize_grids();
 +        cur_v_.reserve(140000);
 +        cur_u_.reserve(140000);
 +        cur_r_.reserve(140000);
@@ -414,28 +610,32 @@
 +        cur_wx_.reserve(140000);
 +        cur_wy_.reserve(140000);
 +        cur_wz_.reserve(140000);
-+        cur_rep_idx_.assign(hw, -1);
-+        seed_rep_.assign(hw, -1);
-+        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
-+        grown_.assign(hw, 0);
-+        seed_px_.assign(hw, 0.0);
-+        seed_py_.assign(hw, 0.0);
-+        seed_pz_.assign(hw, 0.0);
-+        dyn_grid_.assign(hw, 0);
-+        row_sum_.assign(hw, 0);
-+        acc_grid_.assign(hw, 0);
++        seed_mask_.reserve(140000);
++        barrier_mask_.reserve(140000);
 +    }
 +
 +    const Config &config() const noexcept { return cfg_; }
 +    size_t keyframe_count() const noexcept { return keyframes_.size(); }
++    const std::vector<DynamicClusterC> &last_dynamic_clusters() const noexcept { return last_clusters_; }
++
++    // 若开启自适应标定且尚未完成，则由首帧实测点云自动标定投影轮廓。
++    bool ensure_calibrated(const float *pts_lidar, size_t n_pts) {
++        if (profile_calibrated_ || !pts_lidar || n_pts < 64)
++            return profile_calibrated_;
++        cfg_.profile = auto_calibrate_profile(pts_lidar, n_pts, cfg_.profile.max_range);
++        profile_calibrated_ = true;
++        resize_grids();
++        return true;
++    }
 +
 +    void reset() {
 +        keyframes_.clear();
 +        has_near_ = false;
 +        states_.clear();
++        last_clusters_.clear();
 +    }
 +
-+    // 处理单帧：输入雷达系点云与传感器位姿，输出逐点动态掩码 (0/1) 及活跃面元演进结果。
++    // 处理单帧：输入雷达系点云与传感器位姿，输出逐点动态掩码、完整动态簇及活跃面元演进结果。
 +    void process_frame(int64_t frame_id, int64_t stamp_ns,
 +                       const double R_w_l[9], const double t_w_l[3],
 +                       const float *pts_lidar, size_t n_pts,
@@ -443,14 +643,23 @@
 +                       const SurfaceInput *surfaces, size_t n_surfaces,
 +                       uint8_t *out_dynamic_mask,
 +                       BackwardResult *out_backward = nullptr,
-+                       const double *support_height_opt = nullptr) {
++                       const double *support_height_opt = nullptr,
++                       const double *support_min_obj_h_opt = nullptr) {
 +        std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
++        last_clusters_.clear();
++        if (!profile_calibrated_ && n_pts >= 64)
++            ensure_calibrated(pts_lidar, n_pts);
++
 +        const ProjectionProfile &prof = cfg_.profile;
 +        const int h = prof.el_bins;
 +        const int w = prof.az_bins;
 +        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
 +
++        // 复用预分配关键帧缓冲，消除每帧 1MB+ 缺页与分配抖动。
 +        Keyframe cur_kf;
++        if (!recycled_kf_.depth.empty()) {
++            cur_kf = std::move(recycled_kf_);
++        }
 +        cur_kf.frame_id = frame_id;
 +        cur_kf.stamp_ns = stamp_ns;
 +        std::copy_n(R_w_l, 9, cur_kf.R_w_l);
@@ -464,16 +673,17 @@
 +        cur_wx_.resize(n_pts);
 +        cur_wy_.resize(n_pts);
 +        cur_wz_.resize(n_pts);
-+        cur_rep_idx_.assign(hw, -1);
++        seed_mask_.assign(n_pts, 0);
++        barrier_mask_.assign(n_pts, 0);
 +
 +        std::vector<float> &dmap = cur_kf.depth;
 +        const float inf = std::numeric_limits<float>::infinity();
 +        std::fill(dmap.begin(), dmap.end(), inf);
 +
 +        for (size_t i = 0; i < n_pts; ++i) {
-+            const float fx = pts_lidar[3 * i];
-+            const float fy = pts_lidar[3 * i + 1];
-+            const float fz = pts_lidar[3 * i + 2];
++            const double fx = pts_lidar[3 * i];
++            const double fy = pts_lidar[3 * i + 1];
++            const double fz = pts_lidar[3 * i + 2];
 +            int v = 0, u = 0;
 +            float r = 0.0f;
 +            const bool ok = project_lidar_point(fx, fy, fz, prof, v, u, r);
@@ -486,10 +696,8 @@
 +            cur_wz_[i] = R_w_l[6] * fx + R_w_l[7] * fy + R_w_l[8] * fz + t_w_l[2];
 +            if (ok && r >= static_cast<float>(cfg_.min_range)) {
 +                const size_t idx = static_cast<size_t>(v) * w + u;
-+                if (r < dmap[idx]) {
++                if (r < dmap[idx])
 +                    dmap[idx] = r;
-+                    cur_rep_idx_[idx] = static_cast<int32_t>(i);
-+                }
 +            }
 +        }
 +        for (size_t i = 0; i < hw; ++i) {
@@ -514,16 +722,27 @@
 +        std::sort(hist.begin(), hist.end(),
 +                  [](const Keyframe *a, const Keyframe *b) { return a->stamp_ns < b->stamp_ns; });
 +
-+        // 前向查 空->实。
++        // 前向查 空->实：SPRT 高精度种子 + 静态屏障。
 +        if (hist.size() >= 2 && n_pts > 0) {
-+            const double base_sig = std::hypot(cfg_.sigma_r_m, cfg_.sigma_pose_m);
-+            const double margin_c = cfg_.margin_base_m + cfg_.k_sigma * base_sig;
++            const double d_az = (prof.az_max_deg - prof.az_min_deg) / std::max(1, prof.az_bins) * kDegToRad;
++            const double d_el = (prof.el_max_deg - prof.el_min_deg) / std::max(1, prof.el_bins) * kDegToRad;
++            const double d_eff = std::min(std::max(d_az, d_el), 0.025);
++            const double proj_coeff = std::tan(d_eff) * cfg_.grazing_tan;
++            const double base_sq = cfg_.sigma_r_m * cfg_.sigma_r_m + cfg_.sigma_pose_m * cfg_.sigma_pose_m;
++            const double vox_half_diag = 0.5 * std::sqrt(3.0) * cfg_.voxel_downsample_m;
 +            const int min_vc = cfg_.min_valid_neighbors;
-+            const double spread = cfg_.neighbor_depth_spread_ratio;
++            const double t_dyn = effective_sprt_t_dyn();
 +            const int need_free = std::min(
 +                cfg_.min_free_votes > 0 ? cfg_.min_free_votes : prof.min_free_votes,
 +                static_cast<int>(hist.size()));
 +
++            const double r_max_sq = prof.max_range * prof.max_range;
++            const double sin_el_min = std::sin(prof.el_min_deg * kDegToRad);
++            const double sin_el_max = std::sin(prof.el_max_deg * kDegToRad);
++            const double ang_coeff_sq = cfg_.sigma_beam_rad * cfg_.sigma_beam_rad + proj_coeff * proj_coeff;
++            const double el_span_inv = static_cast<double>(h) / (prof.el_max_deg - prof.el_min_deg);
++            const double az_span_inv = static_cast<double>(w) / (prof.az_max_deg - prof.az_min_deg);
++            bool any_raw_seed = false;
 +            for (size_t i = 0; i < n_pts; ++i) {
 +                if (!cur_ok_[i] || cur_r_[i] < static_cast<float>(cfg_.min_range))
 +                    continue;
@@ -532,26 +751,46 @@
 +                const double wx = cur_wx_[i];
 +                const double wy = cur_wy_[i];
 +                const double wz = cur_wz_[i];
-+                int fv = 0, hv = 0, early_fv = 0, recent_hv = 0, flips = 0;
-+                bool seen_hit = false;
-+                uint8_t last_state = 0;
-+                for (const Keyframe *kf : hist) {
++                int fv = 0, hv = 0;
++                double llr = 0.0;
++                const int n_hist = static_cast<int>(hist.size());
++                for (int hi = 0; hi < n_hist; ++hi) {
++                    const Keyframe *kf = hist[hi];
 +                    double kx, ky, kz;
 +                    world_to_lidar(kf->R_w_l, kf->t_w_l, wx, wy, wz, kx, ky, kz);
-+                    int vk = 0, uk = 0;
-+                    float rk = 0.0f;
-+                    if (!project_lidar_point(kx, ky, kz, prof, vk, uk, rk))
++                    const double r2 = kx * kx + ky * ky + kz * kz;
++                    if (!std::isfinite(r2) || r2 <= 1e-8 || r2 > r_max_sq)
 +                        continue;
++                    const double r_raw = std::sqrt(r2);
++                    const double sin_el = std::max(-1.0, std::min(1.0, kz / r_raw));
++                    if (sin_el < sin_el_min - 1e-4 || sin_el > sin_el_max + 1e-4)
++                        continue;
++                    const double el = std::asin(sin_el) * kRadToDeg;
++                    const double vf = (el - prof.el_min_deg) * el_span_inv;
++                    if (vf < 0.0 || vf >= h)
++                        continue;
++                    const double az = std::atan2(ky, kx) * kRadToDeg;
++                    const double uf = (az - prof.az_min_deg) * az_span_inv;
++                    int uk = static_cast<int>(std::floor(uf));
++                    if (prof.full_360) {
++                        uk %= w;
++                        if (uk < 0) uk += w;
++                    } else if (uf < 0.0 || uf >= w) {
++                        continue;
++                    }
++                    const int vk = static_cast<int>(std::floor(vf));
 +                    const size_t kidx = static_cast<size_t>(vk) * w + uk;
 +                    if (kf->cnt_3x3[kidx] < min_vc)
 +                        continue;
 +                    const double r_min = kf->min_3x3[kidx];
 +                    const double r_max = kf->max_3x3[kidx];
-+                    const double margin = margin_c + cfg_.margin_range_coeff * rk;
-+                    bool is_hit = (r_min <= rk + margin && r_max >= rk - margin);
++                    const double r_d = static_cast<double>(static_cast<float>(r_raw));
++                    const double margin = vox_half_diag + cfg_.k_sigma * std::sqrt(base_sq + r_d * r_d * ang_coeff_sq);
++
++                    bool is_hit = (r_min <= r_d + margin && r_max >= r_d - margin);
 +                    if (is_hit && cfg_.enable_exact_pixel_hit) {
 +                        const float d0 = kf->depth[kidx];
-+                        bool matched = (d0 > 0.0f && std::abs(static_cast<double>(d0) - static_cast<double>(rk)) <= margin);
++                        bool matched = (d0 > 0.0f && std::abs(static_cast<double>(d0) - r_d) <= margin);
 +                        for (int dy = -1; dy <= 1 && !matched; ++dy) {
 +                            const int ny = vk + dy;
 +                            if (ny < 0 || ny >= h) continue;
@@ -566,7 +805,7 @@
 +                                    continue;
 +                                }
 +                                const float d = kf->depth[row + nx];
-+                                if (d > 0.0f && std::abs(static_cast<double>(d) - static_cast<double>(rk)) <= margin) {
++                                if (d > 0.0f && std::abs(static_cast<double>(d) - r_d) <= margin) {
 +                                    matched = true;
 +                                    break;
 +                                }
@@ -574,42 +813,61 @@
 +                        }
 +                        is_hit = matched;
 +                    }
-+                    bool is_free = (r_min > rk + margin);
-+                    if (is_free && spread > 0.0 && (r_max - r_min) > std::max(0.6, spread * r_min))
-+                        is_free = false;
++                    const bool is_free = (r_min > r_d + margin);
 +                    if (is_free) {
 +                        ++fv;
-+                        if (cfg_.enable_temporal_monotonicity) {
-+                            if (!seen_hit) ++early_fv;
-+                            if (last_state == 2) ++flips;
-+                            last_state = 1;
-+                        }
++                        llr += cfg_.sprt_l_free;
 +                    }
 +                    if (is_hit) {
 +                        ++hv;
-+                        if (cfg_.enable_temporal_monotonicity) {
-+                            if ((stamp_ns - kf->stamp_ns) <= cfg_.recent_hit_window_ns)
-+                                ++recent_hv;
-+                            seen_hit = true;
-+                            if (last_state == 1) ++flips;
-+                            last_state = 2;
-+                        }
++                        llr += cfg_.sprt_l_hit;
++                    }
++                    // SPRT 精确上下界早停：剩余关键帧即使全 FREE 或全 HIT 也无法改变种子与屏障判定时提前退出。
++                    if (cfg_.enable_sprt && cfg_.barrier_mode == 0 &&
++                        cfg_.sprt_l_free > 0.0 && cfg_.sprt_l_hit < 0.0) {
++                        const double rem = static_cast<double>(n_hist - 1 - hi);
++                        const double hi_llr = llr + rem * cfg_.sprt_l_free;
++                        const double lo_llr = llr + rem * cfg_.sprt_l_hit;
++                        if (lo_llr >= t_dyn && lo_llr > cfg_.sprt_t_static)
++                            break;
++                        if (hi_llr < t_dyn && (hi_llr <= cfg_.sprt_t_static || lo_llr > cfg_.sprt_t_static))
++                            break;
 +                    }
 +                }
-+                double eff_hv = static_cast<double>(hv);
-+                if (cfg_.enable_temporal_monotonicity && flips <= cfg_.max_monotonic_flips &&
-+                    early_fv >= need_free && hv == recent_hv) {
-+                    eff_hv = cfg_.recent_hit_weight * static_cast<double>(recent_hv);
++                if (cfg_.enable_sprt) {
++                    if (llr >= t_dyn) {
++                        seed_mask_[i] = 1;
++                        any_raw_seed = true;
++                    }
++                } else {
++                    const int tot = fv + hv;
++                    if (fv >= need_free && tot > 0 && (static_cast<double>(fv) / static_cast<double>(tot)) >= 0.55) {
++                        seed_mask_[i] = 1;
++                        any_raw_seed = true;
++                    }
 +                }
-+                const double tot = static_cast<double>(fv) + eff_hv;
-+                if (fv >= need_free && hv <= cfg_.max_hit_votes && tot > 0.0 &&
-+                    (static_cast<double>(fv) / tot) >= cfg_.min_free_vote_ratio) {
-+                    out_dynamic_mask[i] = 1;
++                if (cfg_.barrier_mode == 0) {
++                    if (llr <= cfg_.sprt_t_static)
++                        barrier_mask_[i] = 1;
++                } else if (cfg_.barrier_mode == 1) {
++                    if (hv >= 3 && fv == 0)
++                        barrier_mask_[i] = 1;
 +                }
 +            }
-+            apply_5x5_filter(out_dynamic_mask, n_pts, h, w, prof.full_360);
-+            if (cfg_.enable_downward_support_recovery && support_mask_opt && support_height_opt) {
-+                recover_support_below_seeds(cur_kf, n_pts, support_mask_opt, support_height_opt, out_dynamic_mask);
++
++            if (any_raw_seed)
++                apply_5x5_filter(seed_mask_.data(), n_pts, h, w, prof.full_360);
++
++            bool any_seed = false;
++            if (any_raw_seed) {
++                for (size_t i = 0; i < n_pts; ++i) {
++                    if (seed_mask_[i]) { any_seed = true; break; }
++                }
++            }
++            if (cfg_.enable_cluster_voting && any_seed) {
++                cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
++            } else {
++                std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
 +            }
 +        }
 +
@@ -622,6 +880,298 @@
 +    }
 +
 +  private:
++    void resize_grids() {
++        const size_t hw = static_cast<size_t>(cfg_.profile.el_bins) * static_cast<size_t>(cfg_.profile.az_bins);
++        dyn_grid_.assign(hw, 0);
++        row_sum_.assign(hw, 0);
++        acc_grid_.assign(hw, 0);
++    }
++
++    double effective_sprt_t_dyn() const noexcept {
++        if (cfg_.min_free_votes > 0)
++            return std::min(cfg_.sprt_t_dyn, static_cast<double>(cfg_.min_free_votes) * cfg_.sprt_l_free - 0.05);
++        return cfg_.sprt_t_dyn;
++    }
++
++    double physical_margin(double r, double inc_cos = -1.0) const noexcept {
++        const ProjectionProfile &prof = cfg_.profile;
++        const double d_az = (prof.az_max_deg - prof.az_min_deg) / std::max(1, prof.az_bins) * kDegToRad;
++        const double d_el = (prof.el_max_deg - prof.el_min_deg) / std::max(1, prof.el_bins) * kDegToRad;
++        const double d_eff = std::min(std::max(d_az, d_el), 0.025);
++        const double base_sq = cfg_.sigma_r_m * cfg_.sigma_r_m + cfg_.sigma_pose_m * cfg_.sigma_pose_m;
++        double term_base = base_sq;
++        if (inc_cos >= 0.0) {
++            const double c = std::max(inc_cos, cfg_.min_incidence_cos);
++            term_base = base_sq / (c * c);
++        }
++        const double p_str = r * std::tan(d_eff) * cfg_.grazing_tan;
++        const double b_err = r * cfg_.sigma_beam_rad;
++        return (0.5 * std::sqrt(3.0) * cfg_.voxel_downsample_m) +
++               cfg_.k_sigma * std::sqrt(term_base + b_err * b_err + p_str * p_str);
++    }
++
++    static inline uint64_t hash_u64(uint64_t x) noexcept {
++        x ^= x >> 30;
++        x *= 0xbf58476d1ce4e5b9ULL;
++        x ^= x >> 27;
++        x *= 0x94d049bb133111ebULL;
++        x ^= x >> 31;
++        return x;
++    }
++
++    // 单次 O(N) 26-邻域体素并查集切簇 + 簇级双向投票（同时输出完整动簇供 Track 消费）。
++    void cluster_and_vote(size_t n_pts,
++                          const uint8_t *support_mask,
++                          const double *support_height,
++                          const double *support_min_obj_h,
++                          uint8_t *out_dynamic_mask) {
++        const double cvox = cfg_.cluster_voxel_m > 0.0
++                                ? cfg_.cluster_voxel_m
++                                : std::max(0.20, 2.0 * cfg_.voxel_downsample_m);
++        const double inv_cvox = 1.0 / cvox;
++        const double default_min_h = std::max(2.0 * cfg_.sigma_r_m, 0.04);
++        const float min_r = static_cast<float>(cfg_.min_range);
++
++        cand_idx_.clear();
++        cand_vox_id_.clear();
++        if (cand_idx_.capacity() < n_pts / 2) {
++            cand_idx_.reserve(n_pts / 2);
++            cand_vox_id_.reserve(n_pts / 2);
++        }
++
++        // 先收集候选点，计算规模以确定 2 次幂开放寻址哈希表容量。
++        for (size_t i = 0; i < n_pts; ++i) {
++            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i])
++                continue;
++            if (support_mask && support_mask[i]) {
++                if (!support_height)
++                    continue;
++                const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
++                if (support_height[i] < mh)
++                    continue;
++            }
++            cand_idx_.push_back(static_cast<uint32_t>(i));
++        }
++        if (cand_idx_.empty())
++            return;
++
++        size_t cap = 64;
++        const size_t target_cap = cand_idx_.size() * 2 + 16;
++        while (cap < target_cap) cap <<= 1;
++        const size_t mask = cap - 1;
++        constexpr uint64_t kEmpty = std::numeric_limits<uint64_t>::max();
++        ht_keys_.assign(cap, kEmpty);
++        ht_vals_.assign(cap, -1);
++
++        vox_x_.clear();
++        vox_y_.clear();
++        vox_z_.clear();
++        cand_vox_id_.resize(cand_idx_.size());
++
++        bool any_valid_key = false;
++        for (size_t k = 0; k < cand_idx_.size(); ++k) {
++            const uint32_t pi = cand_idx_[k];
++            const int64_t vx = static_cast<int64_t>(std::floor(cur_wx_[pi] * inv_cvox));
++            const int64_t vy = static_cast<int64_t>(std::floor(cur_wy_[pi] * inv_cvox));
++            const int64_t vz = static_cast<int64_t>(std::floor(cur_wz_[pi] * inv_cvox));
++            const int64_t sx = vx + kAxisOffset;
++            const int64_t sy = vy + kAxisOffset;
++            const int64_t sz = vz + kAxisOffset;
++            if (sx < 0 || sx > kAxisMask || sy < 0 || sy > kAxisMask || sz < 0 || sz > kAxisMask) {
++                cand_vox_id_[k] = -1;
++                continue;
++            }
++            any_valid_key = true;
++            const uint64_t key = (static_cast<uint64_t>(sx) << (2 * kAxisBits)) |
++                                 (static_cast<uint64_t>(sy) << kAxisBits) |
++                                 static_cast<uint64_t>(sz);
++            size_t slot = static_cast<size_t>(hash_u64(key)) & mask;
++            while (ht_keys_[slot] != kEmpty && ht_keys_[slot] != key)
++                slot = (slot + 1) & mask;
++            if (ht_keys_[slot] == kEmpty) {
++                const int32_t vid = static_cast<int32_t>(vox_x_.size());
++                ht_keys_[slot] = key;
++                ht_vals_[slot] = vid;
++                vox_x_.push_back(static_cast<int32_t>(vx));
++                vox_y_.push_back(static_cast<int32_t>(vy));
++                vox_z_.push_back(static_cast<int32_t>(vz));
++                cand_vox_id_[k] = vid;
++            } else {
++                cand_vox_id_[k] = ht_vals_[slot];
++            }
++        }
++        if (!any_valid_key) {
++            std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
++            return;
++        }
++
++        const size_t n_vox = vox_x_.size();
++        uf_parent_.resize(n_vox);
++        for (size_t i = 0; i < n_vox; ++i)
++            uf_parent_[i] = static_cast<int32_t>(i);
++        auto find_root = [this](int32_t x) -> int32_t {
++            while (uf_parent_[x] != x) {
++                uf_parent_[x] = uf_parent_[uf_parent_[x]];
++                x = uf_parent_[x];
++            }
++            return x;
++        };
++
++        // 13 个半空间偏移完成 26-邻域体素并查集合并。
++        static constexpr int8_t kHalf[13][3] = {
++            {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
++            {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
++            {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
++            {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
++        };
++        for (size_t vi = 0; vi < n_vox; ++vi) {
++            const int64_t vx = vox_x_[vi];
++            const int64_t vy = vox_y_[vi];
++            const int64_t vz = vox_z_[vi];
++            for (const auto &off : kHalf) {
++                const int64_t nx = vx + off[0] + kAxisOffset;
++                const int64_t ny = vy + off[1] + kAxisOffset;
++                const int64_t nz = vz + off[2] + kAxisOffset;
++                if (nx < 0 || nx > kAxisMask || ny < 0 || ny > kAxisMask || nz < 0 || nz > kAxisMask)
++                    continue;
++                const uint64_t nk = (static_cast<uint64_t>(nx) << (2 * kAxisBits)) |
++                                    (static_cast<uint64_t>(ny) << kAxisBits) |
++                                    static_cast<uint64_t>(nz);
++                size_t slot = static_cast<size_t>(hash_u64(nk)) & mask;
++                while (ht_keys_[slot] != kEmpty && ht_keys_[slot] != nk)
++                    slot = (slot + 1) & mask;
++                if (ht_keys_[slot] == nk) {
++                    const int32_t ra = find_root(static_cast<int32_t>(vi));
++                    const int32_t rb = find_root(ht_vals_[slot]);
++                    if (ra != rb)
++                        uf_parent_[rb] = ra;
++                }
++            }
++        }
++
++        // 将含至少 1 个种子的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
++        root_to_comp_.assign(n_vox, -1);
++        struct CompStat {
++            int count = 0;
++            int seed_count = 0;
++            uint32_t first_idx = std::numeric_limits<uint32_t>::max();
++            double sum[3] = {0.0, 0.0, 0.0};
++            double lo[3] = {1e30, 1e30, 1e30};
++            double hi[3] = {-1e30, -1e30, -1e30};
++            uint8_t decision = 0; // 0=洗回静态, 1=仅保种子, 2=整簇提升并输出
++            int32_t cluster_slot = -1;
++        };
++        std::vector<CompStat> comps;
++        comps.reserve(128);
++        cand_comp_.assign(cand_idx_.size(), -1);
++
++        for (size_t k = 0; k < cand_idx_.size(); ++k) {
++            const int32_t vid = cand_vox_id_[k];
++            if (vid < 0) continue;
++            const uint32_t pi = cand_idx_[k];
++            if (!seed_mask_[pi]) continue;
++            const int32_t rt = find_root(vid);
++            if (root_to_comp_[rt] < 0) {
++                root_to_comp_[rt] = static_cast<int32_t>(comps.size());
++                comps.emplace_back();
++            }
++        }
++        if (comps.empty())
++            return;
++
++        for (size_t k = 0; k < cand_idx_.size(); ++k) {
++            const int32_t vid = cand_vox_id_[k];
++            if (vid < 0) continue;
++            const int32_t rt = find_root(vid);
++            const int32_t cid = root_to_comp_[rt];
++            if (cid < 0) continue;
++            cand_comp_[k] = cid;
++            CompStat &st = comps[cid];
++            const uint32_t pi = cand_idx_[k];
++            const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
++            st.count += 1;
++            st.seed_count += seed_mask_[pi] ? 1 : 0;
++            if (pi < st.first_idx) st.first_idx = pi;
++            st.sum[0] += x; st.sum[1] += y; st.sum[2] += z;
++            if (x < st.lo[0]) st.lo[0] = x;
++            if (y < st.lo[1]) st.lo[1] = y;
++            if (z < st.lo[2]) st.lo[2] = z;
++            if (x > st.hi[0]) st.hi[0] = x;
++            if (y > st.hi[1]) st.hi[1] = y;
++            if (z > st.hi[2]) st.hi[2] = z;
++        }
++
++        // 执行与 Python _cluster_and_vote 一致的 4 分支判定。
++        for (CompStat &st : comps) {
++            if (st.seed_count == 0 || st.count == 0) continue;
++            const double ex = st.hi[0] - st.lo[0];
++            const double ey = st.hi[1] - st.lo[1];
++            const double ez = st.hi[2] - st.lo[2];
++            if (std::max(ex, ey) > cfg_.cluster_max_xy_m || ez > cfg_.cluster_max_z_m) {
++                st.decision = 1;
++                continue;
++            }
++            const double ratio = static_cast<double>(st.seed_count) / static_cast<double>(st.count);
++            if (st.count >= cfg_.cluster_min_points &&
++                st.seed_count >= cfg_.cluster_min_seeds &&
++                ratio >= cfg_.cluster_promote_ratio) {
++                st.decision = 2;
++                st.cluster_slot = static_cast<int32_t>(last_clusters_.size());
++                DynamicClusterC cl;
++                const double inv_n = 1.0 / static_cast<double>(st.count);
++                cl.center[0] = st.sum[0] * inv_n;
++                cl.center[1] = st.sum[1] * inv_n;
++                cl.center[2] = st.sum[2] * inv_n;
++                cl.extent_xyz[0] = std::max(ex, 0.15);
++                cl.extent_xyz[1] = std::max(ey, 0.15);
++                cl.extent_xyz[2] = std::max(ez, 0.15);
++                cl.seed_count = st.seed_count;
++                cl.point_count = st.count;
++                cl.first_point_idx = st.first_idx;
++                cl.icp_pts.reserve(static_cast<size_t>(std::min(st.count, 48)) * 3);
++                last_clusters_.push_back(std::move(cl));
++            } else if (st.seed_count < cfg_.cluster_min_seeds || ratio < cfg_.cluster_suppress_ratio) {
++                st.decision = 0;
++            } else {
++                st.decision = 1;
++            }
++        }
++
++        // 写回逐点动态掩码，并按均匀步长抽取每簇最多 48 个代表点供 Track 做 ICP。
++        std::vector<int> seen_cnt(comps.size(), 0);
++        for (size_t k = 0; k < cand_idx_.size(); ++k) {
++            const int32_t cid = cand_comp_[k];
++            if (cid < 0) continue;
++            const uint32_t pi = cand_idx_[k];
++            const CompStat &st = comps[cid];
++            if (st.decision == 2) {
++                out_dynamic_mask[pi] = 1;
++                const int local_i = seen_cnt[cid]++;
++                auto &icp = last_clusters_[st.cluster_slot].icp_pts;
++                bool take = (st.count <= 48);
++                if (!take) {
++                    const int cur_b = (local_i * 48) / st.count;
++                    const int prev_b = (local_i == 0) ? -1 : ((local_i - 1) * 48) / st.count;
++                    take = (cur_b != prev_b);
++                }
++                if (take && icp.size() < 48 * 3) {
++                    icp.push_back(cur_wx_[pi]);
++                    icp.push_back(cur_wy_[pi]);
++                    icp.push_back(cur_wz_[pi]);
++                }
++            } else if (st.decision == 1 && seed_mask_[pi]) {
++                out_dynamic_mask[pi] = 1;
++            }
++        }
++
++        std::sort(last_clusters_.begin(), last_clusters_.end(),
++                  [](const DynamicClusterC &a, const DynamicClusterC &b) {
++                      if (a.point_count != b.point_count)
++                          return a.point_count > b.point_count;
++                      return a.first_point_idx < b.first_point_idx;
++                  });
++    }
++
 +    void compute_3x3_stats(Keyframe &kf) const {
 +        const int h = cfg_.profile.el_bins;
 +        const int w = cfg_.profile.az_bins;
@@ -712,122 +1262,6 @@
 +        }
 +    }
 +
-+    void recover_support_below_seeds(const Keyframe &kf, size_t n_pts,
-+                                     const uint8_t *support_mask,
-+                                     const double *support_height,
-+                                     uint8_t *dyn_mask) {
-+        const ProjectionProfile &prof = cfg_.profile;
-+        const int h = prof.el_bins;
-+        const int w = prof.az_bins;
-+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
-+        const double max_3d_sq = cfg_.support_recovery_max_3d_dist_m * cfg_.support_recovery_max_3d_dist_m;
-+        const double max_seed_sq = cfg_.support_recovery_max_seed_dist_m * cfg_.support_recovery_max_seed_dist_m;
-+        const double min_h = cfg_.support_recovery_min_height_m;
-+        const double max_xy_sq = cfg_.support_recovery_max_xy_m * cfg_.support_recovery_max_xy_m;
-+
-+        seed_rep_.assign(hw, -1);
-+        seed_r_.assign(hw, std::numeric_limits<float>::infinity());
-+        bool any_seed = false;
-+        for (size_t i = 0; i < n_pts; ++i) {
-+            if (!dyn_mask[i] || !cur_ok_[i]) continue;
-+            const size_t pidx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
-+            if (cur_r_[i] < seed_r_[pidx]) {
-+                seed_r_[pidx] = cur_r_[i];
-+                seed_rep_[pidx] = static_cast<int32_t>(i);
-+                any_seed = true;
-+            }
-+        }
-+        if (!any_seed)
-+            return;
-+
-+        grown_.assign(hw, 0);
-+        struct GrowNode { int v; int u; int hop; double sx; double sy; double sz; };
-+        std::vector<GrowNode> q;
-+        q.reserve(1024);
-+        // 严格按行主序入队保证 Python 与 C++17 逐像素一致。
-+        for (int v0 = 0; v0 < h; ++v0) {
-+            const size_t row = static_cast<size_t>(v0) * w;
-+            for (int u0 = 0; u0 < w; ++u0) {
-+                const int32_t si = seed_rep_[row + u0];
-+                if (si < 0) continue;
-+                grown_[row + u0] = 1;
-+                const double sx = cur_wx_[si];
-+                const double sy = cur_wy_[si];
-+                const double sz = cur_wz_[si];
-+                seed_px_[row + u0] = sx;
-+                seed_py_[row + u0] = sy;
-+                seed_pz_[row + u0] = sz;
-+                q.push_back({v0, u0, 0, sx, sy, sz});
-+            }
-+        }
-+
-+        for (size_t head = 0; head < q.size(); ++head) {
-+            const GrowNode nd = q[head];
-+            if (nd.hop >= cfg_.support_recovery_max_hops)
-+                continue;
-+            const size_t pidx = static_cast<size_t>(nd.v) * w + nd.u;
-+            const double rp = kf.depth[pidx];
-+            const int32_t pi = cur_rep_idx_[pidx];
-+            if (rp <= 0.0 || pi < 0)
-+                continue;
-+            const double px = cur_wx_[pi], py = cur_wy_[pi], pz = cur_wz_[pi];
-+            const double d_tol = cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rp;
-+            // 严格仅向同排或更低仰角（vn <= vp）的支撑面像素扩展，绝不碰触非支撑点。
-+            for (int dy = -1; dy <= 0; ++dy) {
-+                const int vn = nd.v + dy;
-+                if (vn < 0 || vn >= h) continue;
-+                const size_t nrow = static_cast<size_t>(vn) * w;
-+                for (int dx = -1; dx <= 1; ++dx) {
-+                    if (dy == 0 && dx == 0) continue;
-+                    int un = nd.u + dx;
-+                    if (prof.full_360) {
-+                        if (un < 0) un += w;
-+                        else if (un >= w) un -= w;
-+                    } else if (un < 0 || un >= w) {
-+                        continue;
-+                    }
-+                    const size_t nidx = nrow + un;
-+                    if (grown_[nidx]) continue;
-+                    const double rq = kf.depth[nidx];
-+                    const int32_t qi = cur_rep_idx_[nidx];
-+                    if (rq <= 0.0 || qi < 0 || std::abs(rq - rp) > d_tol) continue;
-+                    if (!support_mask[qi] || support_height[qi] < min_h) continue;
-+                    const double qx = cur_wx_[qi], qy = cur_wy_[qi], qz = cur_wz_[qi];
-+                    if (qz >= nd.sz) continue;
-+                    const double xy_sq = (qx - nd.sx) * (qx - nd.sx) + (qy - nd.sy) * (qy - nd.sy);
-+                    if (xy_sq > max_xy_sq) continue;
-+                    const double d3_sq = (qx - px) * (qx - px) + (qy - py) * (qy - py) + (qz - pz) * (qz - pz);
-+                    if (d3_sq > max_3d_sq) continue;
-+                    const double s_sq = xy_sq + (qz - nd.sz) * (qz - nd.sz);
-+                    if (s_sq > max_seed_sq) continue;
-+                    grown_[nidx] = 1;
-+                    seed_px_[nidx] = nd.sx;
-+                    seed_py_[nidx] = nd.sy;
-+                    seed_pz_[nidx] = nd.sz;
-+                    q.push_back({vn, un, nd.hop + 1, nd.sx, nd.sy, nd.sz});
-+                }
-+            }
-+        }
-+
-+        for (size_t i = 0; i < n_pts; ++i) {
-+            if (!cur_ok_[i] || dyn_mask[i] || !support_mask[i]) continue;
-+            const size_t idx = static_cast<size_t>(cur_v_[i]) * w + cur_u_[i];
-+            if (!grown_[idx]) continue;
-+            const double rd = kf.depth[idx];
-+            const double rj = cur_r_[i];
-+            if (std::abs(rj - rd) > (cfg_.support_recovery_depth_base_m + cfg_.support_recovery_depth_range_coeff * rd))
-+                continue;
-+            if (support_height[i] < min_h) continue;
-+            const double px = cur_wx_[i], py = cur_wy_[i], pz = cur_wz_[i];
-+            const double sx = seed_px_[idx], sy = seed_py_[idx], sz = seed_pz_[idx];
-+            if (pz >= sz) continue;
-+            const double xy_sq = (px - sx) * (px - sx) + (py - sy) * (py - sy);
-+            if (xy_sq > max_xy_sq) continue;
-+            if (xy_sq + (pz - sz) * (pz - sz) > max_seed_sq) continue;
-+            dyn_mask[i] = 1;
-+        }
-+    }
-+
 +    void backward_surface_check(const Keyframe &kf, int64_t frame_id, int64_t stamp_ns,
 +                                const SurfaceInput *surfaces, size_t n_surfaces,
 +                                BackwardResult &out) {
@@ -836,7 +1270,6 @@
 +        out.split_ids.clear();
 +        const ProjectionProfile &prof = cfg_.profile;
 +        const int w = prof.az_bins;
-+        const double base_sigma = std::hypot(cfg_.sigma_r_m, cfg_.sigma_pose_m);
 +
 +        for (size_t i = 0; i < n_surfaces; ++i) {
 +            const SurfaceInput &s = surfaces[i];
@@ -860,8 +1293,7 @@
 +                continue;
 +            const double r_min = kf.min_3x3[kidx];
 +            const double r_max = kf.max_3x3[kidx];
-+            const double sigma_e = base_sigma / std::max(inc_cos, cfg_.min_incidence_cos);
-+            const double margin = cfg_.margin_base_m + cfg_.margin_range_coeff * r_plane + cfg_.k_sigma * sigma_e;
++            const double margin = physical_margin(static_cast<double>(r_plane), inc_cos);
 +
 +            const bool is_hit = (r_min <= r_plane + margin) && (r_max >= r_plane - margin);
 +            const bool is_free = (r_min > r_plane + margin);
@@ -945,36 +1377,45 @@
 +    }
 +
 +    void push_keyframe(Keyframe &&kf) {
-+        near_kf_ = kf;
-+        has_near_ = true;
-+        if (keyframes_.empty()) {
-+            keyframes_.push_back(std::move(kf));
-+            return;
++        bool promote = keyframes_.empty();
++        if (!promote) {
++            const Keyframe &last = keyframes_.back();
++            const int64_t dt_ns = kf.stamp_ns - last.stamp_ns;
++            const double dx = kf.t_w_l[0] - last.t_w_l[0];
++            const double dy = kf.t_w_l[1] - last.t_w_l[1];
++            const double dz = kf.t_w_l[2] - last.t_w_l[2];
++            const double trans = std::sqrt(dx * dx + dy * dy + dz * dz);
++            double tr = 0.0;
++            for (int i = 0; i < 9; ++i)
++                tr += last.R_w_l[i] * kf.R_w_l[i];
++            const double cos_r = std::max(-1.0, std::min(1.0, (tr - 1.0) * 0.5));
++            const double rot_deg = std::acos(cos_r) * kRadToDeg;
++            promote = (dt_ns >= cfg_.kf_min_dt_ns || trans >= cfg_.kf_min_trans_m || rot_deg >= cfg_.kf_min_rot_deg);
 +        }
-+        const Keyframe &last = keyframes_.back();
-+        const int64_t dt_ns = kf.stamp_ns - last.stamp_ns;
-+        const double dx = kf.t_w_l[0] - last.t_w_l[0];
-+        const double dy = kf.t_w_l[1] - last.t_w_l[1];
-+        const double dz = kf.t_w_l[2] - last.t_w_l[2];
-+        const double trans = std::sqrt(dx * dx + dy * dy + dz * dz);
-+        // trace(R_last^T * R_cur) = sum_ij R_last[i,j] * R_cur[i,j]。
-+        double tr = 0.0;
-+        for (int i = 0; i < 9; ++i)
-+            tr += last.R_w_l[i] * kf.R_w_l[i];
-+        const double cos_r = std::max(-1.0, std::min(1.0, (tr - 1.0) * 0.5));
-+        const double rot_deg = std::acos(cos_r) * kRadToDeg;
-+        if (dt_ns >= cfg_.kf_min_dt_ns || trans >= cfg_.kf_min_trans_m || rot_deg >= cfg_.kf_min_rot_deg) {
-+            if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes)
++        if (promote) {
++            near_kf_ = kf;
++            has_near_ = true;
++            if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes) {
++                recycled_kf_ = std::move(keyframes_.front());
 +                keyframes_.pop_front();
++            }
 +            keyframes_.push_back(std::move(kf));
++        } else {
++            if (has_near_)
++                recycled_kf_ = std::move(near_kf_);
++            near_kf_ = std::move(kf);
++            has_near_ = true;
 +        }
 +    }
 +
 +    Config cfg_;
++    bool profile_calibrated_ = true;
 +    std::deque<Keyframe> keyframes_;
 +    Keyframe near_kf_;
++    Keyframe recycled_kf_;
 +    bool has_near_ = false;
 +    std::unordered_map<int64_t, SurfaceTemporalState> states_;
++    std::vector<DynamicClusterC> last_clusters_;
 +    std::vector<int> cur_v_;
 +    std::vector<int> cur_u_;
 +    std::vector<float> cur_r_;
@@ -982,31 +1423,817 @@
 +    std::vector<double> cur_wx_;
 +    std::vector<double> cur_wy_;
 +    std::vector<double> cur_wz_;
-+    std::vector<int32_t> cur_rep_idx_;
-+    std::vector<int32_t> seed_rep_;
-+    std::vector<float> seed_r_;
-+    std::vector<uint8_t> grown_;
-+    std::vector<double> seed_px_;
-+    std::vector<double> seed_py_;
-+    std::vector<double> seed_pz_;
++    std::vector<uint8_t> seed_mask_;
++    std::vector<uint8_t> barrier_mask_;
 +    std::vector<int16_t> dyn_grid_;
 +    std::vector<int16_t> row_sum_;
 +    std::vector<int16_t> acc_grid_;
++    // 体素并查集切簇复用缓冲（避免逐帧小对象堆分配）。
++    std::vector<uint32_t> cand_idx_;
++    std::vector<int32_t> cand_vox_id_;
++    std::vector<int32_t> cand_comp_;
++    std::vector<uint64_t> ht_keys_;
++    std::vector<int32_t> ht_vals_;
++    std::vector<int32_t> vox_x_;
++    std::vector<int32_t> vox_y_;
++    std::vector<int32_t> vox_z_;
++    std::vector<int32_t> uf_parent_;
++    std::vector<int32_t> root_to_comp_;
 +};
 +
 +} // namespace midterm_occ
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/dynamic_tracker_core.hpp
+@@ -0,0 +1,776 @@
++#pragma once
++
++#include "spherical_occupancy_core.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <map>
++#include <numeric>
++#include <vector>
++
++namespace midterm_track {
++
++struct TrackerConfig {
++    bool enabled = true;
++    bool read_only = true;
++    int min_cluster_points = 6;
++    double max_mahalanobis = 9.0;
++    double size_weight = 0.5;
++    int confirm_hits = 3;
++    double min_cumulative_disp_m = 0.35;
++    int max_coast_frames = 3;
++    int icp_max_iters = 8;
++    double icp_trim_ratio = 0.8;
++    int icp_max_points = 48;
++    double stationary_speed_thresh = 0.15;
++    double stationary_handoff_s = 5.0;
++};
++
++struct DynamicTrackSnapshotC {
++    int32_t track_id = 0;
++    int64_t stamp_ns = 0;
++    double center_odom[3] = {0.0, 0.0, 0.0};
++    double velocity_odom[3] = {0.0, 0.0, 0.0};
++    double extent_xyz[3] = {0.15, 0.15, 0.15};
++    double confidence = 0.0;
++};
++
++namespace detail {
++
++// 定长方阵 Cholesky 分解（返回是否正定与对数行列式）。
++template <int N>
++inline bool cholesky_decomp(const double A[N][N], double L[N][N], double &logdet_out) {
++    logdet_out = 0.0;
++    for (int i = 0; i < N; ++i) {
++        for (int j = 0; j < N; ++j) L[i][j] = 0.0;
++    }
++    for (int i = 0; i < N; ++i) {
++        for (int j = 0; j <= i; ++j) {
++            double s = A[i][j];
++            for (int k = 0; k < j; ++k) s -= L[i][k] * L[j][k];
++            if (i == j) {
++                if (!(s > 1e-18) || !std::isfinite(s))
++                    return false;
++                L[i][i] = std::sqrt(s);
++                logdet_out += 2.0 * std::log(L[i][i]);
++            } else {
++                L[i][j] = s / L[j][j];
++            }
++        }
++    }
++    return true;
++}
++
++template <int N>
++inline void cholesky_solve(const double L[N][N], const double b[N], double x[N]) {
++    double y[N]{};
++    for (int i = 0; i < N; ++i) {
++        double s = b[i];
++        for (int k = 0; k < i; ++k) s -= L[i][k] * y[k];
++        y[i] = s / L[i][i];
++    }
++    for (int i = N - 1; i >= 0; --i) {
++        double s = y[i];
++        for (int k = i + 1; k < N; ++k) s -= L[k][i] * x[k];
++        x[i] = s / L[i][i];
++    }
++}
++
++// 精确矩形匈牙利算法（返回行 i 匹配到的列下标，未匹配为 -1）。
++inline std::vector<int> hungarian_assign(const std::vector<double> &cost, int n_rows, int n_cols) {
++    std::vector<int> result(static_cast<size_t>(n_rows), -1);
++    if (n_rows <= 0 || n_cols <= 0)
++        return result;
++
++    const bool transposed = (n_rows > n_cols);
++    const int n = transposed ? n_cols : n_rows;
++    const int m = transposed ? n_rows : n_cols;
++
++    auto get_cost = [&](int r1, int c1) -> double {
++        const int ri = transposed ? (c1 - 1) : (r1 - 1);
++        const int ci = transposed ? (r1 - 1) : (c1 - 1);
++        return cost[static_cast<size_t>(ri) * static_cast<size_t>(n_cols) + static_cast<size_t>(ci)];
++    };
++
++    const double inf = std::numeric_limits<double>::infinity();
++    std::vector<double> u(static_cast<size_t>(n) + 1, 0.0);
++    std::vector<double> v(static_cast<size_t>(m) + 1, 0.0);
++    std::vector<int> p(static_cast<size_t>(m) + 1, 0);
++    std::vector<int> way(static_cast<size_t>(m) + 1, 0);
++
++    for (int i = 1; i <= n; ++i) {
++        p[0] = i;
++        int j0 = 0;
++        std::vector<double> minv(static_cast<size_t>(m) + 1, inf);
++        std::vector<uint8_t> used(static_cast<size_t>(m) + 1, 0);
++        do {
++            used[j0] = 1;
++            const int i0 = p[j0];
++            double delta = inf;
++            int j1 = 0;
++            for (int j = 1; j <= m; ++j) {
++                if (!used[j]) {
++                    const double cur = get_cost(i0, j) - u[i0] - v[j];
++                    if (cur < minv[j]) {
++                        minv[j] = cur;
++                        way[j] = j0;
++                    }
++                    if (minv[j] < delta) {
++                        delta = minv[j];
++                        j1 = j;
++                    }
++                }
++            }
++            for (int j = 0; j <= m; ++j) {
++                if (used[j]) {
++                    u[p[j]] += delta;
++                    v[j] -= delta;
++                } else {
++                    minv[j] -= delta;
++                }
++            }
++            j0 = j1;
++        } while (p[j0] != 0);
++        do {
++            const int j1 = way[j0];
++            p[j0] = p[j1];
++            j0 = j1;
++        } while (j0 != 0);
++    }
++
++    for (int j = 1; j <= m; ++j) {
++        if (p[j] <= 0) continue;
++        if (!transposed)
++            result[static_cast<size_t>(p[j] - 1)] = j - 1;
++        else
++            result[static_cast<size_t>(j - 1)] = p[j] - 1;
++    }
++    return result;
++}
++
++// 轻量 trimmed 平移 ICP（<= 48 点，暴力最近邻零建树开销）。
++inline bool estimate_velocity_icp(const std::vector<double> &prev_pts,
++                                  const std::vector<double> &curr_pts,
++                                  double dt_s,
++                                  const double init_delta[3],
++                                  int max_iters,
++                                  double trim_ratio,
++                                  double out_vel[3],
++                                  double &out_rmse) {
++    out_vel[0] = out_vel[1] = out_vel[2] = 0.0;
++    out_rmse = std::numeric_limits<double>::infinity();
++    const size_t n_prev = prev_pts.size() / 3;
++    const size_t n_curr = curr_pts.size() / 3;
++    if (n_prev < 3 || n_curr < 3 || !std::isfinite(dt_s) || dt_s <= 1e-6)
++        return false;
++
++    double delta[3] = {init_delta[0], init_delta[1], init_delta[2]};
++    const double keep_ratio = std::max(0.2, std::min(1.0, trim_ratio));
++    const size_t k_keep = std::min(n_prev, std::max<size_t>(3, static_cast<size_t>(std::ceil(static_cast<double>(n_prev) * keep_ratio))));
++    std::vector<double> d2_buf(n_prev);
++    std::vector<size_t> nn_buf(n_prev);
++    std::vector<size_t> order(n_prev);
++
++    const int iters = std::max(1, max_iters);
++    for (int it = 0; it < iters; ++it) {
++        for (size_t i = 0; i < n_prev; ++i) {
++            const double sx = prev_pts[3 * i] + delta[0];
++            const double sy = prev_pts[3 * i + 1] + delta[1];
++            const double sz = prev_pts[3 * i + 2] + delta[2];
++            double best_d2 = std::numeric_limits<double>::infinity();
++            size_t best_j = 0;
++            for (size_t j = 0; j < n_curr; ++j) {
++                const double dx = curr_pts[3 * j] - sx;
++                const double dy = curr_pts[3 * j + 1] - sy;
++                const double dz = curr_pts[3 * j + 2] - sz;
++                const double d2 = dx * dx + dy * dy + dz * dz;
++                if (d2 < best_d2) {
++                    best_d2 = d2;
++                    best_j = j;
++                }
++            }
++            d2_buf[i] = best_d2;
++            nn_buf[i] = best_j;
++            order[i] = i;
++        }
++        if (k_keep < n_prev) {
++            std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k_keep), order.end(),
++                             [&](size_t a, size_t b) { return d2_buf[a] < d2_buf[b]; });
++        }
++        double step[3] = {0.0, 0.0, 0.0};
++        double sum_d2 = 0.0;
++        for (size_t m = 0; m < k_keep; ++m) {
++            const size_t i = order[m];
++            const size_t j = nn_buf[i];
++            step[0] += curr_pts[3 * j] - (prev_pts[3 * i] + delta[0]);
++            step[1] += curr_pts[3 * j + 1] - (prev_pts[3 * i + 1] + delta[1]);
++            step[2] += curr_pts[3 * j + 2] - (prev_pts[3 * i + 2] + delta[2]);
++            sum_d2 += d2_buf[i];
++        }
++        const double inv_k = 1.0 / static_cast<double>(k_keep);
++        step[0] *= inv_k; step[1] *= inv_k; step[2] *= inv_k;
++        delta[0] += step[0]; delta[1] += step[1]; delta[2] += step[2];
++        out_rmse = std::sqrt(sum_d2 * inv_k);
++        if (std::sqrt(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]) < 1e-4)
++            break;
++    }
++    const double inv_dt = 1.0 / dt_s;
++    out_vel[0] = delta[0] * inv_dt;
++    out_vel[1] = delta[1] * inv_dt;
++    out_vel[2] = delta[2] * inv_dt;
++    return true;
++}
++
++} // namespace detail
++
++// 双模型（CV + CTRV）交互多模型滤波，严格镜像 Python IMMTrackFilter。
++class IMMTrackFilterC {
++  public:
++    explicit IMMTrackFilterC(const double init_pos[3]) {
++        const double cov_diag[6] = {0.08 * 0.08, 0.08 * 0.08, 0.08 * 0.08, 100.0, 100.0, 4.0};
++        for (int m = 0; m < 2; ++m) {
++            for (int i = 0; i < 6; ++i) {
++                x_[m][i] = (i < 3) ? init_pos[i] : 0.0;
++                for (int j = 0; j < 6; ++j) P_[m][i][j] = (i == j) ? cov_diag[i] : 0.0;
++            }
++        }
++        mu_[0] = 0.5; mu_[1] = 0.5;
++        yaw_rate_ = 0.0;
++        has_prev_yaw_ = false;
++        prev_yaw_ = 0.0;
++    }
++
++    void mean_state(double out[6]) const noexcept {
++        for (int i = 0; i < 6; ++i)
++            out[i] = mu_[0] * x_[0][i] + mu_[1] * x_[1][i];
++    }
++
++    void position(double out[3]) const noexcept {
++        for (int i = 0; i < 3; ++i)
++            out[i] = mu_[0] * x_[0][i] + mu_[1] * x_[1][i];
++    }
++
++    void velocity(double out[3]) const noexcept {
++        for (int i = 0; i < 3; ++i)
++            out[i] = mu_[0] * x_[0][i + 3] + mu_[1] * x_[1][i + 3];
++    }
++
++    void transform_frame(const double R[9], const double t[3]) noexcept {
++        double R6[6][6]{};
++        for (int r = 0; r < 3; ++r) {
++            for (int c = 0; c < 3; ++c) {
++                R6[r][c] = R[3 * r + c];
++                R6[r + 3][c + 3] = R[3 * r + c];
++            }
++        }
++        for (int m = 0; m < 2; ++m) {
++            const double px = x_[m][0], py = x_[m][1], pz = x_[m][2];
++            const double vx = x_[m][3], vy = x_[m][4], vz = x_[m][5];
++            x_[m][0] = R[0] * px + R[1] * py + R[2] * pz + t[0];
++            x_[m][1] = R[3] * px + R[4] * py + R[5] * pz + t[1];
++            x_[m][2] = R[6] * px + R[7] * py + R[8] * pz + t[2];
++            x_[m][3] = R[0] * vx + R[1] * vy + R[2] * vz;
++            x_[m][4] = R[3] * vx + R[4] * vy + R[5] * vz;
++            x_[m][5] = R[6] * vx + R[7] * vy + R[8] * vz;
++
++            double tmp[6][6]{};
++            double pn[6][6]{};
++            for (int i = 0; i < 6; ++i)
++                for (int j = 0; j < 6; ++j)
++                    for (int k = 0; k < 6; ++k) tmp[i][j] += R6[i][k] * P_[m][k][j];
++            for (int i = 0; i < 6; ++i)
++                for (int j = 0; j < 6; ++j)
++                    for (int k = 0; k < 6; ++k) pn[i][j] += tmp[i][k] * R6[j][k];
++            for (int i = 0; i < 6; ++i)
++                for (int j = 0; j < 6; ++j) P_[m][i][j] = pn[i][j];
++        }
++        if (has_prev_yaw_) {
++            const double cy = std::cos(prev_yaw_);
++            const double sy = std::sin(prev_yaw_);
++            const double rx = R[0] * cy + R[1] * sy;
++            const double ry = R[3] * cy + R[4] * sy;
++            prev_yaw_ = std::atan2(ry, rx);
++        }
++    }
++
++    void predict(double dt) {
++        if (!std::isfinite(dt) || dt <= 1e-6)
++            return;
++        static constexpr double kPI[2][2] = {{0.90, 0.10}, {0.15, 0.85}};
++        double c_bar[2] = {
++            std::max(1e-9, kPI[0][0] * mu_[0] + kPI[1][0] * mu_[1]),
++            std::max(1e-9, kPI[0][1] * mu_[0] + kPI[1][1] * mu_[1]),
++        };
++        double x_mix[2][6]{};
++        double P_mix[2][6][6]{};
++        for (int j = 0; j < 2; ++j) {
++            const double w0 = (kPI[0][j] * mu_[0]) / c_bar[j];
++            const double w1 = (kPI[1][j] * mu_[1]) / c_bar[j];
++            const double w[2] = {w0, w1};
++            for (int a = 0; a < 6; ++a)
++                x_mix[j][a] = w0 * x_[0][a] + w1 * x_[1][a];
++            for (int i = 0; i < 2; ++i) {
++                double d[6];
++                for (int a = 0; a < 6; ++a) d[a] = x_[i][a] - x_mix[j][a];
++                for (int a = 0; a < 6; ++a)
++                    for (int b = 0; b < 6; ++b)
++                        P_mix[j][a][b] += w[i] * (P_[i][a][b] + d[a] * d[b]);
++            }
++        }
++
++        // CV 模型预测。
++        double F_cv[6][6]{};
++        for (int i = 0; i < 6; ++i) F_cv[i][i] = 1.0;
++        F_cv[0][3] = dt; F_cv[1][4] = dt; F_cv[2][5] = dt;
++        const double q_cv_p = 0.08 * dt * dt;
++        const double q_cv_v = 0.45 * dt;
++        const double Q_cv[6] = {q_cv_p, q_cv_p, 0.5 * q_cv_p, q_cv_v, q_cv_v, 0.25 * q_cv_v};
++        apply_linear_pred(0, F_cv, x_mix[0], P_mix[0], Q_cv);
++        for (int i = 0; i < 3; ++i) x_[0][i] = x_mix[0][i] + dt * x_mix[0][i + 3];
++        for (int i = 3; i < 6; ++i) x_[0][i] = x_mix[0][i];
++
++        // CTRV 模型预测。
++        double F_ct[6][6]{};
++        double x_ct[6]{};
++        ctrv_step(x_mix[1], dt, x_ct, F_ct);
++        const double q_ct_p = 0.12 * dt * dt;
++        const double q_ct_v = 1.6 * dt;
++        const double Q_ct[6] = {q_ct_p, q_ct_p, 0.5 * q_ct_p, q_ct_v, q_ct_v, 0.3 * q_ct_v};
++        apply_linear_pred(1, F_ct, x_mix[1], P_mix[1], Q_ct);
++        for (int i = 0; i < 6; ++i) x_[1][i] = x_ct[i];
++
++        const double sum_c = c_bar[0] + c_bar[1];
++        mu_[0] = c_bar[0] / sum_c;
++        mu_[1] = c_bar[1] / sum_c;
++    }
++
++    double mahalanobis_distance(const double pos[3]) const noexcept {
++        double mean[6];
++        mean_state(mean);
++        double S[3][3]{};
++        for (int a = 0; a < 3; ++a)
++            for (int b = 0; b < 3; ++b)
++                S[a][b] = (a == b ? 0.12 * 0.12 : 0.0);
++        for (int m = 0; m < 2; ++m) {
++            double d[3] = {x_[m][0] - mean[0], x_[m][1] - mean[1], x_[m][2] - mean[2]};
++            for (int a = 0; a < 3; ++a)
++                for (int b = 0; b < 3; ++b)
++                    S[a][b] += mu_[m] * (P_[m][a][b] + d[a] * d[b]);
++        }
++        double L[3][3], logdet = 0.0;
++        if (!detail::cholesky_decomp<3>(S, L, logdet))
++            return std::numeric_limits<double>::infinity();
++        const double y[3] = {pos[0] - mean[0], pos[1] - mean[1], pos[2] - mean[2]};
++        double inv_y[3]{};
++        detail::cholesky_solve<3>(L, y, inv_y);
++        const double d2 = y[0] * inv_y[0] + y[1] * inv_y[1] + y[2] * inv_y[2];
++        return std::sqrt(std::max(0.0, d2));
++    }
++
++    void update(const double pos[3], double dt_s, const double *vel_obs_opt, double vel_std = 0.25) {
++        static constexpr double kTwoPiLog = 1.8378770664093453; // ln(2*pi)
++        double lik[2] = {1e-12, 1e-12};
++        const bool has_vel = (vel_obs_opt != nullptr);
++
++        for (int m = 0; m < 2; ++m) {
++            if (!has_vel) {
++                double y[3] = {pos[0] - x_[m][0], pos[1] - x_[m][1], pos[2] - x_[m][2]};
++                double S[3][3]{};
++                for (int a = 0; a < 3; ++a)
++                    for (int b = 0; b < 3; ++b)
++                        S[a][b] = P_[m][a][b] + (a == b ? 0.12 * 0.12 : 0.0);
++                double L[3][3], logdet = 0.0;
++                if (!detail::cholesky_decomp<3>(S, L, logdet))
++                    continue;
++                double inv_Sy[3]{};
++                detail::cholesky_solve<3>(L, y, inv_Sy);
++                const double m2 = y[0] * inv_Sy[0] + y[1] * inv_Sy[1] + y[2] * inv_Sy[2];
++                const double log_l = -0.5 * (m2 + logdet + 3.0 * kTwoPiLog);
++                lik[m] = std::max(std::exp(std::max(log_l, -60.0)), 1e-12);
++
++                double K[6][3]{};
++                for (int i = 0; i < 6; ++i) {
++                    const double rhs[3] = {P_[m][0][i], P_[m][1][i], P_[m][2][i]};
++                    double col[3]{};
++                    detail::cholesky_solve<3>(L, rhs, col);
++                    K[i][0] = col[0]; K[i][1] = col[1]; K[i][2] = col[2];
++                }
++                for (int i = 0; i < 6; ++i)
++                    x_[m][i] += K[i][0] * y[0] + K[i][1] * y[1] + K[i][2] * y[2];
++
++                double I_KH[6][6]{};
++                for (int i = 0; i < 6; ++i) {
++                    I_KH[i][i] = 1.0;
++                    for (int c = 0; c < 3; ++c) I_KH[i][c] -= K[i][c];
++                }
++                double tmp[6][6]{};
++                double pn[6][6]{};
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j)
++                        for (int k = 0; k < 6; ++k) tmp[i][j] += I_KH[i][k] * P_[m][k][j];
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j) {
++                        double s = 0.0;
++                        for (int k = 0; k < 6; ++k) s += tmp[i][k] * I_KH[j][k];
++                        for (int c = 0; c < 3; ++c) s += K[i][c] * (0.12 * 0.12) * K[j][c];
++                        pn[i][j] = s;
++                    }
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j) P_[m][i][j] = pn[i][j];
++            } else {
++                const double r_diag[6] = {
++                    0.12 * 0.12, 0.12 * 0.12, 0.12 * 0.12,
++                    vel_std * vel_std, vel_std * vel_std, vel_std * vel_std,
++                };
++                const double y[6] = {
++                    pos[0] - x_[m][0], pos[1] - x_[m][1], pos[2] - x_[m][2],
++                    vel_obs_opt[0] - x_[m][3], vel_obs_opt[1] - x_[m][4], vel_obs_opt[2] - x_[m][5],
++                };
++                double S[6][6]{};
++                for (int a = 0; a < 6; ++a)
++                    for (int b = 0; b < 6; ++b)
++                        S[a][b] = P_[m][a][b] + (a == b ? r_diag[a] : 0.0);
++                double L[6][6], logdet = 0.0;
++                if (!detail::cholesky_decomp<6>(S, L, logdet))
++                    continue;
++                double inv_Sy[6]{};
++                detail::cholesky_solve<6>(L, y, inv_Sy);
++                double m2 = 0.0;
++                for (int i = 0; i < 6; ++i) m2 += y[i] * inv_Sy[i];
++                const double log_l = -0.5 * (m2 + logdet + 6.0 * kTwoPiLog);
++                lik[m] = std::max(std::exp(std::max(log_l, -60.0)), 1e-12);
++
++                double K[6][6]{};
++                for (int i = 0; i < 6; ++i) {
++                    double rhs[6];
++                    for (int r = 0; r < 6; ++r) rhs[r] = P_[m][r][i];
++                    double col[6]{};
++                    detail::cholesky_solve<6>(L, rhs, col);
++                    for (int r = 0; r < 6; ++r) K[i][r] = col[r];
++                }
++                for (int i = 0; i < 6; ++i)
++                    for (int c = 0; c < 6; ++c) x_[m][i] += K[i][c] * y[c];
++
++                double I_KH[6][6]{};
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j)
++                        I_KH[i][j] = (i == j ? 1.0 : 0.0) - K[i][j];
++                double tmp[6][6]{};
++                double pn[6][6]{};
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j)
++                        for (int k = 0; k < 6; ++k) tmp[i][j] += I_KH[i][k] * P_[m][k][j];
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j) {
++                        double s = 0.0;
++                        for (int k = 0; k < 6; ++k) s += tmp[i][k] * I_KH[j][k];
++                        for (int c = 0; c < 6; ++c) s += K[i][c] * r_diag[c] * K[j][c];
++                        pn[i][j] = s;
++                    }
++                for (int i = 0; i < 6; ++i)
++                    for (int j = 0; j < 6; ++j) P_[m][i][j] = pn[i][j];
++            }
++        }
++
++        const double w0 = mu_[0] * lik[0];
++        const double w1 = mu_[1] * lik[1];
++        const double total = w0 + w1;
++        if (total > 0.0 && std::isfinite(total)) {
++            mu_[0] = w0 / total;
++            mu_[1] = w1 / total;
++        }
++
++        double vel[3];
++        velocity(vel);
++        const double speed_xy = std::hypot(vel[0], vel[1]);
++        if (speed_xy > 0.4 && dt_s > 1e-4) {
++            const double yaw = std::atan2(vel[1], vel[0]);
++            if (has_prev_yaw_) {
++                const double dyaw = std::atan2(std::sin(yaw - prev_yaw_), std::cos(yaw - prev_yaw_));
++                const double inst_w = std::max(-2.5, std::min(2.5, dyaw / dt_s));
++                yaw_rate_ = 0.55 * inst_w + 0.45 * yaw_rate_;
++            }
++            prev_yaw_ = yaw;
++            has_prev_yaw_ = true;
++        } else {
++            yaw_rate_ *= 0.8;
++        }
++    }
++
++  private:
++    void apply_linear_pred(int m, const double F[6][6], const double /*xm*/[6],
++                           const double Pm[6][6], const double Q_diag[6]) noexcept {
++        double tmp[6][6]{};
++        for (int i = 0; i < 6; ++i)
++            for (int j = 0; j < 6; ++j)
++                for (int k = 0; k < 6; ++k) tmp[i][j] += F[i][k] * Pm[k][j];
++        for (int i = 0; i < 6; ++i)
++            for (int j = 0; j < 6; ++j) {
++                double s = (i == j ? Q_diag[i] : 0.0);
++                for (int k = 0; k < 6; ++k) s += tmp[i][k] * F[j][k];
++                P_[m][i][j] = s;
++            }
++    }
++
++    void ctrv_step(const double x[6], double dt, double x_next[6], double F[6][6]) const noexcept {
++        for (int i = 0; i < 6; ++i)
++            for (int j = 0; j < 6; ++j) F[i][j] = (i == j ? 1.0 : 0.0);
++        const double px = x[0], py = x[1], pz = x[2], vx = x[3], vy = x[4], vz = x[5];
++        if (std::abs(yaw_rate_ * dt) < 1e-4) {
++            x_next[0] = px + vx * dt; x_next[1] = py + vy * dt; x_next[2] = pz + vz * dt;
++            x_next[3] = vx; x_next[4] = vy; x_next[5] = vz;
++            F[0][3] = dt; F[1][4] = dt; F[2][5] = dt;
++            return;
++        }
++        const double s = std::sin(yaw_rate_ * dt);
++        const double c = std::cos(yaw_rate_ * dt);
++        const double inv_w = 1.0 / yaw_rate_;
++        x_next[0] = px + inv_w * (s * vx - (1.0 - c) * vy);
++        x_next[1] = py + inv_w * ((1.0 - c) * vx + s * vy);
++        x_next[2] = pz + vz * dt;
++        x_next[3] = c * vx - s * vy;
++        x_next[4] = s * vx + c * vy;
++        x_next[5] = vz;
++        F[0][3] = s * inv_w; F[0][4] = -(1.0 - c) * inv_w;
++        F[1][3] = (1.0 - c) * inv_w; F[1][4] = s * inv_w;
++        F[2][5] = dt;
++        F[3][3] = c; F[3][4] = -s;
++        F[4][3] = s; F[4][4] = c;
++    }
++
++    double x_[2][6]{};
++    double P_[2][6][6]{};
++    double mu_[2] = {0.5, 0.5};
++    double yaw_rate_ = 0.0;
++    bool has_prev_yaw_ = false;
++    double prev_yaw_ = 0.0;
++};
++
++// 只读中端动态目标跟踪器（匈牙利关联 + IMM + trimmed ICP，严格不反写静态点）。
++class MidtermDynamicTrackerCore {
++  public:
++    explicit MidtermDynamicTrackerCore(const TrackerConfig &cfg = TrackerConfig{}) : cfg_(cfg) {}
++
++    const TrackerConfig &config() const noexcept { return cfg_; }
++
++    void reset() {
++        tracks_.clear();
++        next_track_id_ = 1;
++    }
++
++    std::vector<DynamicTrackSnapshotC> update_from_clusters(
++        const std::vector<midterm_occ::DynamicClusterC> &clusters_in,
++        int64_t stamp_ns,
++        const double *R_curr_prev = nullptr,
++        const double *t_curr_prev = nullptr) {
++        if (!cfg_.enabled)
++            return {};
++
++        // 自车运动补偿：把上一帧轨迹状态与参考点云旋转平移至当前帧坐标系。
++        if (R_curr_prev && t_curr_prev && !tracks_.empty()) {
++            for (auto &kv : tracks_) {
++                TrackRec &rec = kv.second;
++                rec.imm.transform_frame(R_curr_prev, t_curr_prev);
++                const double bx = rec.birth_center[0], by = rec.birth_center[1], bz = rec.birth_center[2];
++                rec.birth_center[0] = R_curr_prev[0] * bx + R_curr_prev[1] * by + R_curr_prev[2] * bz + t_curr_prev[0];
++                rec.birth_center[1] = R_curr_prev[3] * bx + R_curr_prev[4] * by + R_curr_prev[5] * bz + t_curr_prev[1];
++                rec.birth_center[2] = R_curr_prev[6] * bx + R_curr_prev[7] * by + R_curr_prev[8] * bz + t_curr_prev[2];
++                const size_t np = rec.prev_pts.size() / 3;
++                for (size_t i = 0; i < np; ++i) {
++                    const double px = rec.prev_pts[3 * i];
++                    const double py = rec.prev_pts[3 * i + 1];
++                    const double pz = rec.prev_pts[3 * i + 2];
++                    rec.prev_pts[3 * i] = R_curr_prev[0] * px + R_curr_prev[1] * py + R_curr_prev[2] * pz + t_curr_prev[0];
++                    rec.prev_pts[3 * i + 1] = R_curr_prev[3] * px + R_curr_prev[4] * py + R_curr_prev[5] * pz + t_curr_prev[1];
++                    rec.prev_pts[3 * i + 2] = R_curr_prev[6] * px + R_curr_prev[7] * py + R_curr_prev[8] * pz + t_curr_prev[2];
++                }
++            }
++        }
++
++        std::vector<const midterm_occ::DynamicClusterC *> clusters;
++        clusters.reserve(clusters_in.size());
++        for (const auto &c : clusters_in) {
++            if (c.point_count >= cfg_.min_cluster_points)
++                clusters.push_back(&c);
++        }
++
++        // 预测全部既有轨迹到当前时刻。
++        std::vector<int32_t> track_ids;
++        track_ids.reserve(tracks_.size());
++        for (auto &kv : tracks_) {
++            track_ids.push_back(kv.first);
++            const double dt_s = static_cast<double>(stamp_ns - kv.second.last_stamp_ns) * 1e-9;
++            if (dt_s > 0.0)
++                kv.second.imm.predict(dt_s);
++        }
++
++        std::vector<uint8_t> matched_t(track_ids.size(), 0);
++        std::vector<uint8_t> matched_c(clusters.size(), 0);
++        constexpr double kUnmatched = 1e6;
++
++        if (!track_ids.empty() && !clusters.empty()) {
++            const int nt = static_cast<int>(track_ids.size());
++            const int nc = static_cast<int>(clusters.size());
++            std::vector<double> cost(static_cast<size_t>(nt) * static_cast<size_t>(nc), kUnmatched);
++            for (int ti = 0; ti < nt; ++ti) {
++                const TrackRec &rec = tracks_.at(track_ids[ti]);
++                const double norm_ext = std::max(0.5, std::sqrt(rec.extent[0] * rec.extent[0] +
++                                                                rec.extent[1] * rec.extent[1] +
++                                                                rec.extent[2] * rec.extent[2]));
++                for (int ci = 0; ci < nc; ++ci) {
++                    const auto &cl = *clusters[ci];
++                    const double m_dist = rec.imm.mahalanobis_distance(cl.center);
++                    if (m_dist > cfg_.max_mahalanobis)
++                        continue;
++                    const double dx = rec.extent[0] - cl.extent_xyz[0];
++                    const double dy = rec.extent[1] - cl.extent_xyz[1];
++                    const double dz = rec.extent[2] - cl.extent_xyz[2];
++                    const double size_diff = std::sqrt(dx * dx + dy * dy + dz * dz) / norm_ext;
++                    cost[static_cast<size_t>(ti) * static_cast<size_t>(nc) + static_cast<size_t>(ci)] =
++                        m_dist + cfg_.size_weight * size_diff;
++                }
++            }
++            const auto assign = detail::hungarian_assign(cost, nt, nc);
++            for (int ti = 0; ti < nt; ++ti) {
++                const int ci = assign[ti];
++                if (ci < 0 || cost[static_cast<size_t>(ti) * static_cast<size_t>(nc) + static_cast<size_t>(ci)] >= kUnmatched * 0.5)
++                    continue;
++                TrackRec &rec = tracks_.at(track_ids[ti]);
++                const auto &cl = *clusters[ci];
++                const double dt_s = std::max(0.0, static_cast<double>(stamp_ns - rec.last_stamp_ns) * 1e-9);
++                double prev_vel[3];
++                rec.imm.velocity(prev_vel);
++                double init_delta[3];
++                if (rec.hits >= 2 && dt_s > 0.0) {
++                    init_delta[0] = prev_vel[0] * dt_s;
++                    init_delta[1] = prev_vel[1] * dt_s;
++                    init_delta[2] = prev_vel[2] * dt_s;
++                } else {
++                    init_delta[0] = cl.center[0] - rec.last_center[0];
++                    init_delta[1] = cl.center[1] - rec.last_center[1];
++                    init_delta[2] = cl.center[2] - rec.last_center[2];
++                }
++                double v_icp[3]{};
++                double rmse = std::numeric_limits<double>::infinity();
++                const double *vel_obs_ptr = nullptr;
++                if (dt_s > 1e-4 && rec.prev_pts.size() >= 9 && cl.icp_pts.size() >= 9) {
++                    if (detail::estimate_velocity_icp(rec.prev_pts, cl.icp_pts, dt_s, init_delta,
++                                                      cfg_.icp_max_iters, cfg_.icp_trim_ratio, v_icp, rmse)) {
++                        const double spd = std::sqrt(v_icp[0] * v_icp[0] + v_icp[1] * v_icp[1] + v_icp[2] * v_icp[2]);
++                        if (std::isfinite(rmse) && rmse < 0.8 && spd <= 35.0)
++                            vel_obs_ptr = v_icp;
++                    }
++                }
++                rec.imm.update(cl.center, dt_s, vel_obs_ptr, 0.25);
++                rec.prev_pts = cl.icp_pts;
++                rec.last_center[0] = cl.center[0];
++                rec.last_center[1] = cl.center[1];
++                rec.last_center[2] = cl.center[2];
++                for (int d = 0; d < 3; ++d)
++                    rec.extent[d] = 0.7 * rec.extent[d] + 0.3 * cl.extent_xyz[d];
++                rec.last_stamp_ns = stamp_ns;
++                rec.hits += 1;
++                rec.coast_frames = 0;
++                const double dx = cl.center[0] - rec.birth_center[0];
++                const double dy = cl.center[1] - rec.birth_center[1];
++                const double dz = cl.center[2] - rec.birth_center[2];
++                rec.cumulative_disp_m = std::max(rec.cumulative_disp_m, std::sqrt(dx * dx + dy * dy + dz * dz));
++                if (rec.hits >= cfg_.confirm_hits && rec.cumulative_disp_m >= cfg_.min_cumulative_disp_m)
++                    rec.confirmed = true;
++
++                double cur_vel[3];
++                rec.imm.velocity(cur_vel);
++                const double speed = std::sqrt(cur_vel[0] * cur_vel[0] + cur_vel[1] * cur_vel[1] + cur_vel[2] * cur_vel[2]);
++                if (speed < cfg_.stationary_speed_thresh) {
++                    if (!rec.has_stationary_since) {
++                        rec.has_stationary_since = true;
++                        rec.stationary_since_ns = stamp_ns;
++                    } else if (static_cast<double>(stamp_ns - rec.stationary_since_ns) * 1e-9 >= cfg_.stationary_handoff_s) {
++                        rec.handoff_to_backend_4d = true;
++                    }
++                } else {
++                    rec.has_stationary_since = false;
++                    rec.handoff_to_backend_4d = false;
++                }
++                matched_t[ti] = 1;
++                matched_c[ci] = 1;
++            }
++        }
++
++        // 未匹配旧轨迹滑行或淘汰。
++        for (size_t ti = 0; ti < track_ids.size(); ++ti) {
++            if (matched_t[ti]) continue;
++            auto it = tracks_.find(track_ids[ti]);
++            if (it == tracks_.end()) continue;
++            it->second.coast_frames += 1;
++            if (it->second.coast_frames > cfg_.max_coast_frames)
++                tracks_.erase(it);
++        }
++
++        // 未匹配新簇创建候选轨迹。
++        for (size_t ci = 0; ci < clusters.size(); ++ci) {
++            if (matched_c[ci]) continue;
++            const auto &cl = *clusters[ci];
++            const int32_t tid = next_track_id_++;
++            TrackRec rec(cl.center);
++            rec.track_id = tid;
++            for (int d = 0; d < 3; ++d) {
++                rec.extent[d] = cl.extent_xyz[d];
++                rec.birth_center[d] = cl.center[d];
++                rec.last_center[d] = cl.center[d];
++            }
++            rec.prev_pts = cl.icp_pts;
++            rec.last_stamp_ns = stamp_ns;
++            rec.confirmed = (cfg_.confirm_hits <= 1 && cfg_.min_cumulative_disp_m <= 0.0);
++            tracks_.emplace(tid, std::move(rec));
++        }
++
++        return export_snapshots(stamp_ns);
++    }
++
++    std::vector<DynamicTrackSnapshotC> export_snapshots(int64_t stamp_ns) const {
++        std::vector<DynamicTrackSnapshotC> out;
++        for (const auto &kv : tracks_) {
++            const TrackRec &rec = kv.second;
++            if (!rec.confirmed || rec.handoff_to_backend_4d)
++                continue;
++            DynamicTrackSnapshotC snap;
++            snap.track_id = rec.track_id;
++            snap.stamp_ns = stamp_ns;
++            rec.imm.position(snap.center_odom);
++            rec.imm.velocity(snap.velocity_odom);
++            for (int d = 0; d < 3; ++d) snap.extent_xyz[d] = rec.extent[d];
++            snap.confidence = std::max(0.05, std::min(0.99, 0.5 + 0.1 * rec.hits - 0.15 * rec.coast_frames));
++            out.push_back(snap);
++        }
++        return out;
++    }
++
++  private:
++    struct TrackRec {
++        explicit TrackRec(const double init_pos[3]) : imm(init_pos) {}
++        int32_t track_id = 0;
++        IMMTrackFilterC imm;
++        double extent[3] = {0.15, 0.15, 0.15};
++        double birth_center[3] = {0.0, 0.0, 0.0};
++        double last_center[3] = {0.0, 0.0, 0.0};
++        std::vector<double> prev_pts;
++        int64_t last_stamp_ns = 0;
++        int hits = 1;
++        int coast_frames = 0;
++        double cumulative_disp_m = 0.0;
++        bool confirmed = false;
++        bool has_stationary_since = false;
++        int64_t stationary_since_ns = 0;
++        bool handoff_to_backend_4d = false;
++    };
++
++    TrackerConfig cfg_;
++    std::map<int32_t, TrackRec> tracks_;
++    int32_t next_track_id_ = 1;
++};
++
++} // namespace midterm_track
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,9 @@
  #include "pending_pair.h"
  #include "complete_scan.h"
  #include "fast_livo2_core/backend/snapshot_bridge.hpp"
 +#include "fast_livo2_core/backend/midterm_hot_swap.hpp"
 +#include "fast_livo2_core/backend/spherical_occupancy_core.hpp"
++#include "fast_livo2_core/backend/dynamic_tracker_core.hpp"
  #include <thread>
  #if __has_include(<cv_bridge/cv_bridge.hpp>)
  #include <cv_bridge/cv_bridge.hpp>
-@@ -304,5 +306,27 @@
+@@ -304,5 +307,39 @@
      double aver_time_icp = 0;
      double aver_time_map_inre = 0;
      bool colmap_output_en = false;
@@ -1016,12 +2243,17 @@
 +    bool midterm_clean_map_ = false;
 +    double midterm_cooldown_s_ = 0.4;
 +    int midterm_profile_id_ = 2;
++    bool midterm_auto_calibrate_sensor_ = false;
++    bool midterm_enable_tracker_ = true;
 +    int midterm_min_free_votes_ = -1;
 +    int midterm_retire_free_streak_ = 4;
 +    double midterm_retire_min_span_s_ = 0.3;
 +    std::string midterm_metrics_log_path_;
++    std::string midterm_tracks_log_path_;
 +    uint64_t midterm_frame_counter_ = 0;
 +    std::unique_ptr<midterm_occ::SphericalOccupancyCore> midterm_occ_;
++    std::unique_ptr<midterm_track::MidtermDynamicTrackerCore> midterm_tracker_;
++    std::vector<midterm_track::DynamicTrackSnapshotC> midterm_latest_tracks_;
 +    fastlivo_backend::HotSwapChannel<VOXEL_LOCATION, VoxelOctoTree *> midterm_hot_swap_;
 +    std::vector<VoxelMapManager::ActivePlaneEntry> midterm_active_planes_;
 +    std::vector<midterm_occ::SurfaceInput> midterm_surface_inputs_;
@@ -1029,9 +2261,16 @@
 +    std::vector<double> midterm_pts_world_;
 +    std::vector<uint8_t> midterm_support_mask_;
 +    std::vector<double> midterm_support_height_;
++    std::vector<double> midterm_support_min_obj_h_;
 +    std::vector<uint8_t> midterm_dynamic_mask_;
 +    std::ofstream midterm_metrics_stream_;
++    std::ofstream midterm_tracks_stream_;
 +    void initializeMidtermDynamic();
++  public:
++    // 只读导出最新一帧已确认中端动态目标快照（不回灌修改前端状态或静态点）。
++    const std::vector<midterm_track::DynamicTrackSnapshotC> &latestMidtermTracks() const noexcept {
++        return midterm_latest_tracks_;
++    }
  };
  #endif
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
@@ -1103,7 +2342,7 @@
      path.header.stamp = this->node->now();
      path.header.frame_id = odom_frame;
  }
-@@ -796,6 +797,111 @@
+@@ -796,6 +797,133 @@
          fastlivo_sync::stage(*this, "lio_pair_skipped", false, false);
          return;
      }
@@ -1121,6 +2360,7 @@
 +        midterm_pts_world_.resize(n_pts * 3);
 +        midterm_support_mask_.resize(n_pts);
 +        midterm_support_height_.resize(n_pts);
++        midterm_support_min_obj_h_.resize(n_pts);
 +        midterm_dynamic_mask_.resize(n_pts);
 +        for (size_t i = 0; i < n_pts; ++i) {
 +            const auto &p = feats_down_body_raw->points[i];
@@ -1133,11 +2373,14 @@
 +            midterm_pts_world_[3*i+2] = pw(2);
 +        }
 +        const auto mt_t0 = std::chrono::steady_clock::now();
++        midterm_occ_->ensure_calibrated(midterm_pts_lidar_.data(), n_pts);
 +        const auto &prof = midterm_occ_->config().profile;
 +        midterm_occ::estimate_support_mask(
 +            midterm_pts_world_.data(), n_pts, prof.support_cell_size,
 +            midterm_occ_->config().support_max_tilt_deg,
-+            midterm_occ_->config().support_plane_tol_m, midterm_support_mask_.data(), midterm_support_height_.data());
++            midterm_occ_->config().support_plane_tol_m, midterm_support_mask_.data(),
++            midterm_support_height_.data(), midterm_occ_->config().sigma_r_m,
++            midterm_occ_->config().adaptive_support_tol, midterm_support_min_obj_h_.data());
 +        midterm_occ::BackwardResult bw_res;
 +        midterm_surface_inputs_.clear();
 +        midterm_active_planes_.clear();
@@ -1163,7 +2406,14 @@
 +            midterm_clean_map_ ? midterm_surface_inputs_.size() : 0,
 +            midterm_dynamic_mask_.data(),
 +            midterm_clean_map_ ? &bw_res : nullptr,
-+            midterm_support_height_.data());
++            midterm_support_height_.data(),
++            midterm_support_min_obj_h_.data());
++        midterm_latest_tracks_.clear();
++        const auto &mt_clusters = midterm_occ_->last_dynamic_clusters();
++        if (midterm_tracker_) {
++            midterm_latest_tracks_ = midterm_tracker_->update_from_clusters(
++                mt_clusters, static_cast<int64_t>(mt_stamp));
++        }
 +        const double occ_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt_t0).count();
 +        size_t n_dyn = 0;
 +        for (uint8_t m : midterm_dynamic_mask_) n_dyn += (m ? 1 : 0);
@@ -1208,14 +2458,25 @@
 +        if (midterm_metrics_stream_.is_open()) {
 +            midterm_metrics_stream_ << mt_fid << "," << mt_stamp << "," << n_pts << "," << n_dyn << ","
 +                                    << midterm_surface_inputs_.size() << "," << reset_nodes << "," << inv_vis << ","
-+                                    << occ_ms << "," << swap_us << "\n";
++                                    << occ_ms << "," << swap_us << "," << mt_clusters.size() << ","
++                                    << midterm_latest_tracks_.size() << "\n";
 +            midterm_metrics_stream_.flush();
++        }
++        if (midterm_tracks_stream_.is_open() && !midterm_latest_tracks_.empty()) {
++            for (const auto &tk : midterm_latest_tracks_) {
++                midterm_tracks_stream_ << mt_fid << "," << mt_stamp << "," << tk.track_id << ","
++                                       << tk.center_odom[0] << "," << tk.center_odom[1] << "," << tk.center_odom[2] << ","
++                                       << tk.velocity_odom[0] << "," << tk.velocity_odom[1] << "," << tk.velocity_odom[2] << ","
++                                       << tk.extent_xyz[0] << "," << tk.extent_xyz[1] << "," << tk.extent_xyz[2] << ","
++                                       << tk.confidence << "\n";
++            }
++            midterm_tracks_stream_.flush();
 +        }
 +    }
      voxelmap_manager->feats_down_body_ = feats_down_body;
      transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
      voxelmap_manager->feats_down_world_ = feats_down_world;
-@@ -875,7 +981,39 @@
+@@ -875,7 +1003,39 @@
          }
          fastlivo_diag::Logger::instance().emit(14, -1, -1, std::move(values));
      }
@@ -1256,7 +2517,7 @@
      _pv_list = voxelmap_manager->pv_list_;
  
      double t4 = omp_get_wtime();
-@@ -3029,12 +3167,18 @@
+@@ -3029,12 +3189,18 @@
          !_state.cov.allFinite())
          return;
      const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
@@ -1281,7 +2542,7 @@
  }
  void LIVMapper::backendVioSnapshot(bool updated) {
      if (!backend_snapshots)
-@@ -3043,3 +3187,51 @@
+@@ -3043,3 +3209,75 @@
      backend_snapshots->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
                                updated && finite, backend_transform(_state.rot_end, _state.pos_end));
  }
@@ -1292,20 +2553,26 @@
 +    node->declare_parameter<bool>("midterm_dynamic.clean_map", false);
 +    node->declare_parameter<double>("midterm_dynamic.cooldown_s", 0.4);
 +    node->declare_parameter<int>("midterm_dynamic.profile_id", 2);
++    node->declare_parameter<bool>("midterm_dynamic.auto_calibrate_sensor", false);
++    node->declare_parameter<bool>("midterm_dynamic.enable_tracker", true);
 +    node->declare_parameter<int>("midterm_dynamic.min_free_votes", -1);
 +    node->declare_parameter<int>("midterm_dynamic.retire_free_streak", 4);
 +    node->declare_parameter<double>("midterm_dynamic.retire_min_span_s", 0.3);
 +    node->declare_parameter<std::string>("midterm_dynamic.metrics_log_path", "");
++    node->declare_parameter<std::string>("midterm_dynamic.tracks_log_path", "");
 +
 +    midterm_dynamic_enable_ = node->get_parameter("midterm_dynamic.enable").as_bool();
 +    midterm_filter_lio_input_ = node->get_parameter("midterm_dynamic.filter_lio_input").as_bool();
 +    midterm_clean_map_ = node->get_parameter("midterm_dynamic.clean_map").as_bool();
 +    midterm_cooldown_s_ = node->get_parameter("midterm_dynamic.cooldown_s").as_double();
 +    midterm_profile_id_ = node->get_parameter("midterm_dynamic.profile_id").as_int();
++    midterm_auto_calibrate_sensor_ = node->get_parameter("midterm_dynamic.auto_calibrate_sensor").as_bool();
++    midterm_enable_tracker_ = node->get_parameter("midterm_dynamic.enable_tracker").as_bool();
 +    midterm_min_free_votes_ = node->get_parameter("midterm_dynamic.min_free_votes").as_int();
 +    midterm_retire_free_streak_ = node->get_parameter("midterm_dynamic.retire_free_streak").as_int();
 +    midterm_retire_min_span_s_ = node->get_parameter("midterm_dynamic.retire_min_span_s").as_double();
 +    midterm_metrics_log_path_ = node->get_parameter("midterm_dynamic.metrics_log_path").as_string();
++    midterm_tracks_log_path_ = node->get_parameter("midterm_dynamic.tracks_log_path").as_string();
 +
 +    if (!midterm_dynamic_enable_)
 +        return;
@@ -1319,19 +2586,37 @@
 +        cfg.profile = midterm_occ::make_profile_mid360();
 +    else
 +        cfg.profile = midterm_occ::make_profile_avia();
++    cfg.auto_calibrate_sensor = (midterm_auto_calibrate_sensor_ || midterm_profile_id_ < 0);
++    // 直连前端物理配置参数（注意 FAST-LIVO2 beam_err_ 单位为度）。
++    cfg.min_range = std::max(0.3, p_pre ? p_pre->blind : 0.5);
++    cfg.voxel_downsample_m = (filter_size_surf_min > 0.0 ? std::min(filter_size_surf_min, 0.20) : 0.05);
++    if (voxelmap_manager) {
++        cfg.sigma_r_m = std::clamp(voxelmap_manager->config_setting_.dept_err_, 0.005, 0.10);
++        cfg.sigma_beam_rad = std::clamp(voxelmap_manager->config_setting_.beam_err_ * midterm_occ::kDegToRad, 0.0005, 0.02);
++    }
 +    cfg.min_free_votes = midterm_min_free_votes_;
 +    cfg.retire_free_streak = std::max(1, midterm_retire_free_streak_);
 +    cfg.retire_min_span_ns = static_cast<int64_t>(std::max(0.0, midterm_retire_min_span_s_) * 1e9);
 +    midterm_occ_ = std::make_unique<midterm_occ::SphericalOccupancyCore>(cfg);
++    if (midterm_enable_tracker_) {
++        midterm_tracker_ = std::make_unique<midterm_track::MidtermDynamicTrackerCore>();
++    }
 +    if (!midterm_metrics_log_path_.empty()) {
 +        std::filesystem::create_directories(std::filesystem::path(midterm_metrics_log_path_).parent_path());
 +        midterm_metrics_stream_.open(midterm_metrics_log_path_, std::ios::out | std::ios::trunc);
 +        if (midterm_metrics_stream_.is_open())
-+            midterm_metrics_stream_ << "frame_id,stamp_ns,pts_in,pts_dyn,active_planes,reset_nodes,invalidated_visuals,occ_ms,swap_us\n";
++            midterm_metrics_stream_ << "frame_id,stamp_ns,pts_in,pts_dyn,active_planes,reset_nodes,invalidated_visuals,occ_ms,swap_us,clusters_dyn,tracks_active\n";
++    }
++    if (!midterm_tracks_log_path_.empty()) {
++        std::filesystem::create_directories(std::filesystem::path(midterm_tracks_log_path_).parent_path());
++        midterm_tracks_stream_.open(midterm_tracks_log_path_, std::ios::out | std::ios::trunc);
++        if (midterm_tracks_stream_.is_open())
++            midterm_tracks_stream_ << "frame_id,stamp_ns,track_id,cx,cy,cz,vx,vy,vz,ex,ey,ez,confidence\n";
 +    }
 +    RCLCPP_INFO(node->get_logger(),
-+                "Midterm dynamic occupancy enabled (filter_lio=%d, clean_map=%d, profile=%d, cooldown_s=%.2f)",
-+                int(midterm_filter_lio_input_), int(midterm_clean_map_), midterm_profile_id_, midterm_cooldown_s_);
++                "Midterm dynamic occupancy enabled (filter_lio=%d, clean_map=%d, profile=%d, auto_cal=%d, tracker=%d, cooldown_s=%.2f)",
++                int(midterm_filter_lio_input_), int(midterm_clean_map_), midterm_profile_id_,
++                int(cfg.auto_calibrate_sensor), int(midterm_enable_tracker_), midterm_cooldown_s_);
 +}
 --- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
@@ -1393,7 +2678,16 @@
                                                 const SE3<double> &T_cur_ref, const int level_ref,
 --- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
-@@ -886,6 +886,14 @@
+@@ -10,6 +10,8 @@
+ which is included as part of this source code package.
+ */
+ 
++#include <algorithm>
++#include <unordered_set>
+ #include "voxel_map.h"
+ #include "diagnostics.h"
+ #include "surface_support_diagnostics.h"
+@@ -886,6 +888,14 @@
              }
          }
          VOXEL_LOCATION position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1], (int64_t)loc_xyz[2]);
@@ -1408,7 +2702,7 @@
          auto iter = voxel_map_.find(position);
          if (iter != voxel_map_.end()) {
              voxel_map_[position]->temp_points_.push_back(p_v);
-@@ -894,6 +902,7 @@
+@@ -894,6 +904,7 @@
              VoxelOctoTree *octo_tree = new VoxelOctoTree(max_layer, 0, layer_init_num[0],
                                                           max_points_num, planer_threshold);
              voxel_map_[position] = octo_tree;
@@ -1416,7 +2710,7 @@
              voxel_map_[position]->quater_length_ = voxel_size / 4;
              voxel_map_[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
              voxel_map_[position]->voxel_center_[1] = (0.5 + position.y) * voxel_size;
-@@ -958,6 +967,7 @@
+@@ -958,6 +969,7 @@
              VoxelOctoTree *octo_tree = new VoxelOctoTree(max_layer, 0, layer_init_num[0],
                                                           max_points_num, planer_threshold);
              voxel_map_[position] = octo_tree;
@@ -1424,7 +2718,7 @@
              voxel_map_[position]->layer_init_num_ = layer_init_num;
              voxel_map_[position]->quater_length_ = voxel_size / 4;
              voxel_map_[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
-@@ -970,6 +980,146 @@
+@@ -970,6 +982,146 @@
      fastlivo_surface_diag::summary(2);
  }
  
@@ -1571,13 +2865,49 @@
  void VoxelMapManager::BuildResidualListOMP(std::vector<pointWithVar> &pv_list,
                                             std::vector<PointToPlane> &ptpl_list) {
      // BOUNDARY_TIMING_BEGIN residual_query
-@@ -1429,6 +1579,9 @@
+@@ -1413,22 +1565,41 @@
+ void VoxelMapManager::clearMemOutOfMap(const int &x_max, const int &x_min, const int &y_max,
+                                        const int &y_min, const int &z_max, const int &z_min) {
+     int delete_voxel_cout = 0;
+-    // double delete_time = 0;
+-    // double last_delete_time = 0;
++    std::vector<VOXEL_LOCATION> removed_locs;
+     for (auto it = voxel_map_.begin(); it != voxel_map_.end();) {
+         const VOXEL_LOCATION &loc = it->first;
+         bool should_remove = loc.x > x_max || loc.x < x_min || loc.y > y_max || loc.y < y_min ||
+                              loc.z > z_max || loc.z < z_min;
+         if (should_remove) {
+-            // last_delete_time = omp_get_wtime();
++            removed_locs.push_back(loc);
+             delete it->second;
+             it = voxel_map_.erase(it);
+-            // delete_time += omp_get_wtime() - last_delete_time;
+             delete_voxel_cout++;
+         } else {
              ++it;
          }
      }
-+    // 滑窗删体素后立即重建粗块索引，杜绝悬空节点指针。
-+    if (delete_voxel_cout > 0)
-+        rebuildCoarseChunks();
++    // 仅从受影响粗块增量移除被删根体素（O(被删量)），消除全表重建尖峰。
++    if (!removed_locs.empty()) {
++        std::unordered_map<VOXEL_LOCATION, std::unordered_set<VOXEL_LOCATION>> by_chunk;
++        for (const auto &loc : removed_locs)
++            by_chunk[make_chunk_key(loc)].insert(loc);
++        for (const auto &ck_kv : by_chunk) {
++            auto cit = coarse_chunks_.find(ck_kv.first);
++            if (cit == coarse_chunks_.end())
++                continue;
++            auto &vec = cit->second;
++            const auto &doomed = ck_kv.second;
++            vec.erase(
++                std::remove_if(vec.begin(), vec.end(),
++                               [&doomed](const CoarseRootEntry &e) {
++                                   return doomed.count(e.root_key) > 0;
++                               }),
++                vec.end());
++            if (vec.empty())
++                coarse_chunks_.erase(cit);
++        }
++    }
      std::cout << RED << "[DEBUG]: Delete " << delete_voxel_cout << " root voxels" << RESET << "\n";
      // std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" voxels using "<<delete_time<<" s"<<RESET<<"\n";
  }

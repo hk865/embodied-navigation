@@ -1,4 +1,4 @@
-"""Wave 2A 路线重构（Arm 2）：四态时间栅格模型与高分辨率多关键帧球面深度图正反投影。"""
+"""Wave 2A 统一四态球面占据、物理误差死区、SPRT 与几何切簇-Track 合一引擎。"""
 
 from __future__ import annotations
 
@@ -14,10 +14,24 @@ from .dynamic_occupancy import (
     DynamicSegmentationResult,
     PointDynamicClass,
     SurfaceLifecycleState,
-    estimate_local_support_mask_with_height,
+    estimate_local_support_with_plane_stats,
 )
 from .store import MidtermSpatialMap
-from .types import DynamicTrackSnapshot, RawRayFrame, SurfaceElement
+from .types import DynamicCluster, DynamicTrackSnapshot, RawRayFrame, SurfaceElement
+
+if TYPE_CHECKING:
+    from .dynamic_tracker import MidtermDynamicTracker
+
+_AXIS_BITS = 21
+_AXIS_OFFSET = 1 << (_AXIS_BITS - 1)
+_AXIS_MASK = (1 << _AXIS_BITS) - 1
+_HALF_OFFSETS_26 = tuple(
+    (dx, dy, dz)
+    for dx in (-1, 0, 1)
+    for dy in (-1, 0, 1)
+    for dz in (-1, 0, 1)
+    if (dx, dy, dz) > (0, 0, 0)
+)
 
 
 def _transform_pts(T: np.ndarray, pts: np.ndarray) -> np.ndarray:
@@ -27,8 +41,20 @@ def _transform_pts(T: np.ndarray, pts: np.ndarray) -> np.ndarray:
         return np.zeros((0, 3), dtype=np.float64)
     return pts64 @ T[:3, :3].T + T[:3, 3]
 
-if TYPE_CHECKING:
-    from .dynamic_tracker import MidtermDynamicTracker
+
+def _pack_coords_int64(coords: np.ndarray) -> np.ndarray:
+    """将 (N, 3) int64 体素坐标打包为唯一 int64 键（21 位/轴）。"""
+    shifted = coords + _AXIS_OFFSET
+    valid = (
+        (shifted[:, 0] >= 0) & (shifted[:, 0] <= _AXIS_MASK)
+        & (shifted[:, 1] >= 0) & (shifted[:, 1] <= _AXIS_MASK)
+        & (shifted[:, 2] >= 0) & (shifted[:, 2] <= _AXIS_MASK)
+    )
+    keys = np.full(coords.shape[0], -1, dtype=np.int64)
+    if np.any(valid):
+        s = shifted[valid]
+        keys[valid] = (s[:, 0] << (2 * _AXIS_BITS)) | (s[:, 1] << _AXIS_BITS) | s[:, 2]
+    return keys
 
 
 @dataclass(frozen=True)
@@ -49,84 +75,144 @@ class SensorProjectionProfile:
 
 
 def sensor_profile_preset(name: str) -> SensorProjectionProfile:
-    """返回常见激光雷达的球面投影预设参数。"""
+    """返回常见激光雷达的球面投影预设参数（显式固定基线/单测兼容）。"""
     presets = {
-        "kitti64": SensorProjectionProfile(
-            name="kitti64",
-            az_bins=1024,
-            el_bins=64,
-            el_min_deg=-25.0,
-            el_max_deg=4.5,
-            max_range=50.0,
-            support_cell_size=1.8,
-            min_free_votes=3,
-        ),
-        "os1_32": SensorProjectionProfile(
-            name="os1_32",
-            az_bins=1024,
-            el_bins=32,
-            el_min_deg=-22.5,
-            el_max_deg=22.5,
-            max_range=30.0,
-            support_cell_size=0.8,
-            min_free_votes=2,
-        ),
-        "mid360": SensorProjectionProfile(
-            name="mid360",
-            az_bins=512,
-            el_bins=32,
-            el_min_deg=-7.0,
-            el_max_deg=52.0,
-            max_range=35.0,
-            support_cell_size=1.2,
-            min_free_votes=3,
-        ),
-        "avia": SensorProjectionProfile(
-            name="avia",
-            az_bins=320,
-            el_bins=128,
-            el_min_deg=-39.0,
-            el_max_deg=39.0,
-            max_range=40.0,
-            support_cell_size=1.2,
-            az_min_deg=-35.5,
-            az_max_deg=35.5,
-            full_360=False,
-            min_free_votes=3,
-        ),
+        "kitti64": SensorProjectionProfile("kitti64", 1024, 64, -25.0, 4.5, 50.0, 1.8, min_free_votes=3),
+        "os1_32": SensorProjectionProfile("os1_32", 1024, 32, -22.5, 22.5, 30.0, 0.8, min_free_votes=2),
+        "mid360": SensorProjectionProfile("mid360", 512, 32, -7.0, 52.0, 35.0, 1.2, min_free_votes=3),
+        "avia": SensorProjectionProfile("avia", 320, 128, -39.0, 39.0, 40.0, 1.2, -35.5, 35.5, False, 3),
     }
     if name not in presets:
         raise ValueError(f"未知传感器投影预设: {name}，可选 {sorted(presets)}")
     return presets[name]
 
 
+def auto_calibrate_profile(
+    pts_lidar: np.ndarray,
+    max_range: float | None = None,
+    *,
+    name: str = "auto",
+) -> SensorProjectionProfile:
+    """由实测点云自动标定视场、线束垂直角间距与投影分辨率（无需手写预设）。"""
+    pts = np.asarray(pts_lidar, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 64:
+        return sensor_profile_preset("os1_32")
+    r = np.linalg.norm(pts, axis=1)
+    fin = np.isfinite(r) & (r > 0.5)
+    if not np.any(fin):
+        return sensor_profile_preset("os1_32")
+    r_valid = r[fin]
+    if max_range is None or max_range <= 0.0:
+        max_r = float(np.clip(np.percentile(r_valid, 98.5), 15.0, 60.0))
+    else:
+        max_r = float(max_range)
+    sel = fin & (r <= max_r)
+    if int(np.sum(sel)) < 64:
+        sel = fin
+    p = pts[sel]
+    rr = r[sel]
+    n_eff = int(p.shape[0])
+    az = np.degrees(np.arctan2(p[:, 1], p[:, 0]))
+    el = np.degrees(np.arcsin(np.clip(p[:, 2] / np.maximum(rr, 1e-6), -1.0, 1.0)))
+
+    el_lo, el_hi = np.percentile(el, [0.5, 99.5])
+    el_min = max(-89.0, float(el_lo) - 1.5)
+    el_max = min(89.0, float(el_hi) + 1.5)
+    if el_max - el_min < 5.0:
+        el_min, el_max = -15.0, 15.0
+
+    # 按 36 个 10° 扇区判别是否为 360° 全周扫描雷达。
+    sec = np.clip(np.floor((az + 180.0) / 10.0).astype(np.int32), 0, 35)
+    occ_sec = int(np.unique(sec).size)
+    full_360 = occ_sec >= 30
+    if full_360:
+        az_min, az_max = -180.0, 180.0
+        centers = (-90.0, 0.0, 90.0, 180.0)
+    else:
+        az_lo, az_hi = np.percentile(az, [0.5, 99.5])
+        az_min = max(-180.0, float(az_lo) - 2.0)
+        az_max = min(180.0, float(az_hi) + 2.0)
+        centers = tuple(np.linspace(az_min + 5.0, az_max - 5.0, 4).tolist())
+
+    # 在 4 个窄方位楔形内排序俯仰角，用中位差估计真实线束垂直角间距。
+    diffs: list[np.ndarray] = []
+    for c in centers:
+        d_az = np.abs(((az - c + 180.0) % 360.0) - 180.0)
+        wm = d_az < 2.0
+        if int(np.sum(wm)) >= 6:
+            els_s = np.sort(el[wm])
+            de = np.diff(els_s)
+            good = de[(de >= 0.15) & (de <= 5.0)]
+            if good.size > 0:
+                diffs.append(good)
+    d_el = float(np.median(np.concatenate(diffs))) if diffs else 1.0
+    d_el = float(np.clip(d_el, 0.25, 3.0))
+
+    # 全周旋转雷达上限 64 线防双雷达交错过采样挤占方位分辨率；窄视场固态雷达允许至 128。
+    el_cap = 64 if full_360 else 128
+    el_bins = int(np.clip(round((el_max - el_min) / d_el), 16, el_cap))
+    az_raw = round(n_eff / max(1.0, 0.85 * el_bins))
+    az_bins = int(np.clip(round(az_raw / 32.0) * 32, 256, 1024))
+    support_cell = float(np.clip(0.03 * max_r, 0.8, 2.0))
+    return SensorProjectionProfile(
+        name=name,
+        az_bins=az_bins,
+        el_bins=el_bins,
+        el_min_deg=el_min,
+        el_max_deg=el_max,
+        max_range=max_r,
+        support_cell_size=support_cell,
+        az_min_deg=az_min,
+        az_max_deg=az_max,
+        full_360=full_360,
+        min_free_votes=3,
+    )
+
+
 @dataclass
 class SphericalOccupancyConfig:
-    """四态时间栅格与多关键帧球面深度图正反投影配置。"""
+    """精简后的四态时间栅格、物理误差死区、SPRT 与几何簇投票配置。"""
 
     profile: SensorProjectionProfile
-    # 局部滑窗关键帧参数（固定容量、按时间/空间视差选帧，算力严格有界）。
+    # 局部滑窗关键帧参数（固定容量、按时间/空间视差准入）。
     max_keyframes: int = 10
     kf_min_dt_ns: int = 250_000_000
     kf_min_trans_m: float = 0.30
     kf_min_rot_deg: float = 5.0
     near_kf_min_dt_ns: int = 180_000_000
-    # 物理误差死区：margin(r, theta) = margin_base + margin_range_coeff * r + k_sigma * sigma_e。
+    # 传感器物理参数（由 params.yaml 或默认规格给出，误差死区据此自动推导）。
+    auto_calibrate_sensor: bool = False
     min_range: float = 0.5
-    margin_base_m: float = 0.25
-    margin_range_coeff: float = 0.015
     sigma_r_m: float = 0.02
+    sigma_beam_rad: float = 0.002
     sigma_pose_m: float = 0.015
-    k_sigma: float = 2.0
+    voxel_downsample_m: float = 0.05
+    k_sigma: float = 2.5
     min_incidence_cos: float = 0.25
-    # 3x3 邻域与前向空->实判定门限。
+    # 3x3 邻域与真实单像素命中门限。
     min_valid_neighbors: int = 2
     min_free_votes: int | None = None
-    max_hit_votes: int = 10
-    min_free_vote_ratio: float = 0.55
     min_dynamic_neighbors_5x5: int = 4
-    # 边缘保护：拒绝跨深度跳变严重的 3x3 背景缝隙投票（防止植被/围栏/静态车误删）。
-    neighbor_depth_spread_ratio: float = 0.0
+    enable_exact_pixel_hit: bool = True
+    # SPRT 序贯似然比打分（替代启发式时间衰减与多层比值门）。
+    enable_sprt: bool = True
+    sprt_l_free: float = 2.83
+    sprt_l_hit: float = -1.85
+    sprt_t_dyn: float = 6.86
+    sprt_t_static: float = -3.5
+    # 静态结构屏障模式：sprt / strong_hit / none（用于阶段 B 消融验证）。
+    barrier_mode: str = "sprt"
+    # 物理掠射角参考余弦上限（对应约 65° 入射角，tan(65°)=2.1445）。
+    grazing_tan: float = 2.1445
+    # 单次纯几何 26-邻域体素切簇 + 簇级双向投票（同时服务 2A-1 与 2A-2 Track）。
+    enable_cluster_voting: bool = True
+    cluster_voxel_m: float = 0.0
+    cluster_min_points: int = 6
+    cluster_min_seeds: int = 6
+    cluster_promote_ratio: float = 0.20
+    cluster_suppress_ratio: float = 0.10
+    cluster_max_xy_m: float = 16.0
+    cluster_max_z_m: float = 5.0
     # 反向实->空表面清退与局部拆分门限（逐帧去重 + 连续穿空 + 时间跨度）。
     verify_hit_frames: int = 3
     dispute_free_streak: int = 2
@@ -135,26 +221,11 @@ class SphericalOccupancyConfig:
     mixed_min_hit_frames: int = 3
     mixed_min_free_frames: int = 3
     mixed_split_min_sep_m: float = 0.12
-    # 局部静态支撑面保护参数（兼容斜坡/楼梯，不假设 z==0）。
+    # 局部静态支撑面保护上限（实际容差由格内拟合残差 sigma_plane 自适应推导）。
     support_max_tilt_deg: float = 35.0
     support_plane_tol_m: float = 0.12
-    # 真实单像素命中校验（消除近处路面与远处背景组成的跨区间假 HIT）。
-    enable_exact_pixel_hit: bool = True
-    # 时间单调性“早空晚实”降权（仅对全部 HIT 均在近期窗内且翻转<=1 次的点生效）。
-    enable_temporal_monotonicity: bool = True
-    max_monotonic_flips: int = 1
-    recent_hit_window_ns: int = 500_000_000
-    recent_hit_weight: float = 0.25
-    # 仅向下有界支撑面回收（吸收位于动态种子正下方、高于拟合地面>=4 cm 的轮胎/脚底点）。
-    enable_downward_support_recovery: bool = True
-    support_recovery_max_hops: int = 3
-    support_recovery_max_3d_dist_m: float = 0.35
-    support_recovery_depth_base_m: float = 0.25
-    support_recovery_depth_range_coeff: float = 0.01
-    support_recovery_max_seed_dist_m: float = 0.80
-    support_recovery_min_height_m: float = 0.04
-    support_recovery_max_xy_m: float = 0.50
-    # 2A-2 默认冻结：仅当显式允许且只读时才接收动态跟踪器。
+    adaptive_support_tol: bool = True
+    # 2A-2 默认只读消费，不覆写静态点。
     allow_tracker_prior_override: bool = False
 
 
@@ -200,32 +271,19 @@ def _project_points_to_bins(
     """将雷达系 (N, 3) 点云批量投影为球面像素 (v, u, r, valid)。"""
     n = pts_lidar.shape[0]
     if n == 0:
-        empty_i = np.zeros(0, dtype=np.int32)
-        empty_f = np.zeros(0, dtype=np.float32)
-        empty_b = np.zeros(0, dtype=bool)
-        return empty_i, empty_i, empty_f, empty_b
+        ei = np.zeros(0, dtype=np.int32)
+        return ei, ei, np.zeros(0, dtype=np.float32), np.zeros(0, dtype=bool)
 
-    x = pts_lidar[:, 0]
-    y = pts_lidar[:, 1]
-    z = pts_lidar[:, 2]
+    x, y, z = pts_lidar[:, 0], pts_lidar[:, 1], pts_lidar[:, 2]
     r = np.sqrt(x * x + y * y + z * z)
     valid = np.isfinite(r) & (r > 1e-4) & (r <= profile.max_range)
     if not np.any(valid):
-        return (
-            np.zeros(n, dtype=np.int32),
-            np.zeros(n, dtype=np.int32),
-            r.astype(np.float32),
-            valid,
-        )
+        return np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int32), r.astype(np.float32), valid
 
     az = np.degrees(np.arctan2(y, x))
-    sin_el = np.where(valid, z / np.maximum(r, 1e-6), 0.0)
-    el = np.degrees(np.arcsin(np.clip(sin_el, -1.0, 1.0)))
-
-    el_span = profile.el_max_deg - profile.el_min_deg
-    az_span = profile.az_max_deg - profile.az_min_deg
-    v_f = (el - profile.el_min_deg) / el_span * profile.el_bins
-    u_f = (az - profile.az_min_deg) / az_span * profile.az_bins
+    el = np.degrees(np.arcsin(np.clip(np.where(valid, z / np.maximum(r, 1e-6), 0.0), -1.0, 1.0)))
+    v_f = (el - profile.el_min_deg) / (profile.el_max_deg - profile.el_min_deg) * profile.el_bins
+    u_f = (az - profile.az_min_deg) / (profile.az_max_deg - profile.az_min_deg) * profile.az_bins
 
     in_el = (v_f >= 0.0) & (v_f < profile.el_bins)
     if profile.full_360:
@@ -235,14 +293,10 @@ def _project_points_to_bins(
         in_az = (u_f >= 0.0) & (u_f < profile.az_bins)
         u = np.clip(np.floor(u_f).astype(np.int32), 0, profile.az_bins - 1)
     v = np.clip(np.floor(v_f).astype(np.int32), 0, profile.el_bins - 1)
-    valid = valid & in_el & in_az
-    return v, u, r.astype(np.float32), valid
+    return v, u, r.astype(np.float32), valid & in_el & in_az
 
 
-def _compute_3x3_stats(
-    depth_map: np.ndarray,
-    full_360: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _compute_3x3_stats(depth_map: np.ndarray, full_360: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """向量化预计算球面深度图 3x3 邻域的最小深度、最大深度与有效像素数。"""
     h, w = depth_map.shape
     inf_val = np.float32(np.inf)
@@ -253,37 +307,21 @@ def _compute_3x3_stats(
     min_out = np.full((h, w), inf_val, dtype=np.float32)
     max_out = np.full((h, w), np.float32(-1.0), dtype=np.float32)
     cnt_out = np.zeros((h, w), dtype=np.uint8)
-
     for dy in (-1, 0, 1):
-        y_dst_s = max(0, -dy)
-        y_dst_e = h - max(0, dy)
-        y_src_s = max(0, dy)
-        y_src_e = h - max(0, -dy)
+        yd0, yd1 = max(0, -dy), h - max(0, dy)
+        ys0, ys1 = max(0, dy), h - max(0, -dy)
         if full_360:
             for dx in (-1, 0, 1):
-                shifted_min = np.roll(d_min_src[y_src_s:y_src_e], shift=-dx, axis=1)
-                shifted_max = np.roll(d_max_src[y_src_s:y_src_e], shift=-dx, axis=1)
-                shifted_v = np.roll(valid[y_src_s:y_src_e], shift=-dx, axis=1)
-                np.minimum(min_out[y_dst_s:y_dst_e], shifted_min, out=min_out[y_dst_s:y_dst_e])
-                np.maximum(max_out[y_dst_s:y_dst_e], shifted_max, out=max_out[y_dst_s:y_dst_e])
-                cnt_out[y_dst_s:y_dst_e] += shifted_v
+                np.minimum(min_out[yd0:yd1], np.roll(d_min_src[ys0:ys1], -dx, axis=1), out=min_out[yd0:yd1])
+                np.maximum(max_out[yd0:yd1], np.roll(d_max_src[ys0:ys1], -dx, axis=1), out=max_out[yd0:yd1])
+                cnt_out[yd0:yd1] += np.roll(valid[ys0:ys1], -dx, axis=1)
         else:
             for dx in (-1, 0, 1):
-                x_dst_s = max(0, -dx)
-                x_dst_e = w - max(0, dx)
-                x_src_s = max(0, dx)
-                x_src_e = w - max(0, -dx)
-                np.minimum(
-                    min_out[y_dst_s:y_dst_e, x_dst_s:x_dst_e],
-                    d_min_src[y_src_s:y_src_e, x_src_s:x_src_e],
-                    out=min_out[y_dst_s:y_dst_e, x_dst_s:x_dst_e],
-                )
-                np.maximum(
-                    max_out[y_dst_s:y_dst_e, x_dst_s:x_dst_e],
-                    d_max_src[y_src_s:y_src_e, x_src_s:x_src_e],
-                    out=max_out[y_dst_s:y_dst_e, x_dst_s:x_dst_e],
-                )
-                cnt_out[y_dst_s:y_dst_e, x_dst_s:x_dst_e] += valid[y_src_s:y_src_e, x_src_s:x_src_e]
+                xd0, xd1 = max(0, -dx), w - max(0, dx)
+                xs0, xs1 = max(0, dx), w - max(0, -dx)
+                np.minimum(min_out[yd0:yd1, xd0:xd1], d_min_src[ys0:ys1, xs0:xs1], out=min_out[yd0:yd1, xd0:xd1])
+                np.maximum(max_out[yd0:yd1, xd0:xd1], d_max_src[ys0:ys1, xs0:xs1], out=max_out[yd0:yd1, xd0:xd1])
+                cnt_out[yd0:yd1, xd0:xd1] += valid[ys0:ys1, xs0:xs1]
     return min_out, max_out, cnt_out
 
 
@@ -296,39 +334,23 @@ def build_spherical_keyframe(
     *,
     min_range: float = 0.5,
 ) -> SphericalKeyframe:
-    """用当前帧原始去噪观测构建高分辨率球面深度图（同像素取最小有效深度）。"""
+    """用当前帧原始去噪观测构建球面深度图（同像素取最小有效深度）。"""
     h, w = profile.el_bins, profile.az_bins
     T = np.array(T_submap_lidar, dtype=np.float64, copy=True)
-    R = T[:3, :3]
-    t = T[:3, 3]
-    R_l_w = R.T.copy()
-
     depth_map = np.full((h, w), np.float32(np.inf), dtype=np.float32)
     pixel_rep_idx = np.full((h, w), -1, dtype=np.int32)
-    pts64 = np.asarray(pts_lidar, dtype=np.float64)
-    v, u, r, valid = _project_points_to_bins(pts64, profile)
+    v, u, r, valid = _project_points_to_bins(np.asarray(pts_lidar, dtype=np.float64), profile)
     valid = valid & (r >= min_range)
     if np.any(valid):
         v_idx = np.flatnonzero(valid)
         np.minimum.at(depth_map, (v[v_idx], u[v_idx]), r[v_idx])
-        # 按 (距离升序, 原始索引升序) 稳定排序后逆序覆盖，确定性保留最近且索引最小代表点。
-        order = np.argsort(r[v_idx], kind="stable")[::-1]
-        sel = v_idx[order]
+        sel = v_idx[np.argsort(r[v_idx], kind="stable")[::-1]]
         pixel_rep_idx[v[sel], u[sel]] = sel.astype(np.int32)
-
     depth_map = np.where(np.isfinite(depth_map), depth_map, np.float32(0.0))
     min3, max3, cnt3 = _compute_3x3_stats(depth_map, profile.full_360)
     return SphericalKeyframe(
-        frame_id=int(frame_id),
-        stamp_ns=int(stamp_ns),
-        T_submap_lidar=T,
-        R_lidar_submap=R_l_w,
-        t_submap_lidar=t.copy(),
-        depth_map=depth_map,
-        min_depth_3x3=min3,
-        max_depth_3x3=max3,
-        valid_count_3x3=cnt3,
-        pixel_rep_idx=pixel_rep_idx,
+        int(frame_id), int(stamp_ns), T, T[:3, :3].T.copy(), T[:3, 3].copy(),
+        depth_map, min3, max3, cnt3, pixel_rep_idx,
     )
 
 
@@ -340,7 +362,7 @@ def _filter_dynamic_5x5(
     profile: SensorProjectionProfile,
     min_neighbors: int,
 ) -> np.ndarray:
-    """在当前帧球面深度图上执行 5x5 局部动态邻域计数滤波，剔除孤立树叶与边缘噪点。"""
+    """在当前帧球面深度图上执行 5x5 局部动态邻域计数滤波，剔除孤立边缘噪点。"""
     if min_neighbors <= 1 or not np.any(cand_mask):
         return cand_mask
     h, w = profile.el_bins, profile.az_bins
@@ -349,59 +371,165 @@ def _filter_dynamic_5x5(
     if not np.any(sel):
         return np.zeros_like(cand_mask)
     np.add.at(grid, (v[sel], u[sel]), 1)
-
-    # 通过行/列分离滑动求和计算 5x5 邻域计数（O(HW)）。
-    padded_y = np.pad(grid, ((2, 2), (0, 0)), mode="constant")
-    row_sum = (
-        padded_y[0:h]
-        + padded_y[1 : h + 1]
-        + padded_y[2 : h + 2]
-        + padded_y[3 : h + 3]
-        + padded_y[4 : h + 4]
-    )
+    py = np.pad(grid, ((2, 2), (0, 0)), mode="constant")
+    row_sum = py[0:h] + py[1 : h + 1] + py[2 : h + 2] + py[3 : h + 3] + py[4 : h + 4]
     if profile.full_360:
         acc = row_sum.copy()
         for dx in (-2, -1, 1, 2):
             acc += np.roll(row_sum, shift=-dx, axis=1)
     else:
-        padded_x = np.pad(row_sum, ((0, 0), (2, 2)), mode="constant")
-        acc = (
-            padded_x[:, 0:w]
-            + padded_x[:, 1 : w + 1]
-            + padded_x[:, 2 : w + 2]
-            + padded_x[:, 3 : w + 3]
-            + padded_x[:, 4 : w + 4]
-        )
-
+        px = np.pad(row_sum, ((0, 0), (2, 2)), mode="constant")
+        acc = px[:, 0:w] + px[:, 1 : w + 1] + px[:, 2 : w + 2] + px[:, 3 : w + 3] + px[:, 4 : w + 4]
     keep = np.zeros_like(cand_mask)
     keep[sel] = acc[v[sel], u[sel]] >= min_neighbors
     return keep
 
 
-class SphericalOccupancyEngine:
-    """Arm 2：四态时间栅格模型 + 高分辨率多关键帧球面深度图正反投影引擎。
+def _physical_margin(
+    r: np.ndarray,
+    profile: SensorProjectionProfile,
+    cfg: SphericalOccupancyConfig,
+    inc_cos: np.ndarray | None = None,
+) -> np.ndarray:
+    """由体素降采样、测距/角误差、位姿噪声与投影角分辨率推导物理误差死区。"""
+    d_az = math.radians((profile.az_max_deg - profile.az_min_deg) / max(1, profile.az_bins))
+    d_el = math.radians((profile.el_max_deg - profile.el_min_deg) / max(1, profile.el_bins))
+    d_eff = min(max(d_az, d_el), 0.025)
+    base_sq = cfg.sigma_r_m * cfg.sigma_r_m + cfg.sigma_pose_m * cfg.sigma_pose_m
+    if inc_cos is not None:
+        cos_c = np.maximum(inc_cos, cfg.min_incidence_cos)
+        term_base = base_sq / (cos_c * cos_c)
+    else:
+        term_base = base_sq
+    r64 = np.asarray(r, dtype=np.float64)
+    # 含单像素投影掠射深度拉伸项 r * tan(d_eff) * tan(alpha_ref)，压制长走廊墙面误检。
+    proj_stretch = r64 * math.tan(d_eff) * cfg.grazing_tan
+    ang_var = (r64 * cfg.sigma_beam_rad) ** 2 + proj_stretch * proj_stretch
+    return (0.5 * math.sqrt(3.0) * cfg.voxel_downsample_m) + cfg.k_sigma * np.sqrt(term_base + ang_var)
 
-    设计原则：
-    1. 前向查（空->实）将当前非支撑点投影至最近 K 个有视差历史深度图（3x3 min/max），
-       历史深度图由原始去噪观测构建，彻底根治 ~dynamic_mask 死锁；
-    2. 反向查（实->空）将活跃 SurfaceElement 中心投影至当前深度图，强制逐帧去重，
-       HIT/FREE/OCCLUDED/UNKNOWN 严格区分且冻结面（frozen=True）持续接收穿空证据；
-    3. 2A-2 Tracker 默认冻结，即使传入也仅作只读消费方（不覆写静态掩码）。
-    """
+
+def _cluster_and_vote(
+    pts_submap: np.ndarray,
+    seed_mask: np.ndarray,
+    cand_mask: np.ndarray,
+    cfg: SphericalOccupancyConfig,
+    point_time_offsets_ns: np.ndarray | None = None,
+) -> tuple[np.ndarray, tuple[DynamicCluster, ...]]:
+    """单次 O(N) 26-邻域体素并查集切簇 + 簇级双向投票（同时输出完整动簇供 Track 消费）。"""
+    n_pts = pts_submap.shape[0]
+    cand_idx = np.flatnonzero(cand_mask)
+    if cand_idx.size == 0 or not np.any(seed_mask):
+        return np.zeros(n_pts, dtype=bool), ()
+
+    cvox = cfg.cluster_voxel_m if cfg.cluster_voxel_m > 0.0 else max(0.20, 2.0 * cfg.voxel_downsample_m)
+    coords = np.floor(pts_submap[cand_idx] / cvox).astype(np.int64)
+    keys = _pack_coords_int64(coords)
+    valid_k = keys >= 0
+    if not np.any(valid_k):
+        return seed_mask.copy(), ()
+    cand_idx = cand_idx[valid_k]
+    coords = coords[valid_k]
+    keys = keys[valid_k]
+
+    uniq_keys, inv = np.unique(keys, return_inverse=True)
+    n_vox = uniq_keys.size
+    key_to_id = {int(k): i for i, k in enumerate(uniq_keys.tolist())}
+    parent = list(range(n_vox))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # 提取每个唯一体素的整数坐标并按 13 个半空间偏移做 26-邻域合并。
+    first_pos = np.empty(n_vox, dtype=np.int64)
+    first_pos[inv[::-1]] = np.arange(inv.size - 1, -1, -1)
+    uc = coords[first_pos]
+    for vi in range(n_vox):
+        vx, vy, vz = int(uc[vi, 0]), int(uc[vi, 1]), int(uc[vi, 2])
+        for dx, dy, dz in _HALF_OFFSETS_26:
+            nx, ny, nz = vx + dx + _AXIS_OFFSET, vy + dy + _AXIS_OFFSET, vz + dz + _AXIS_OFFSET
+            if nx < 0 or nx > _AXIS_MASK or ny < 0 or ny > _AXIS_MASK or nz < 0 or nz > _AXIS_MASK:
+                continue
+            nk = (nx << (2 * _AXIS_BITS)) | (ny << _AXIS_BITS) | nz
+            ni = key_to_id.get(nk)
+            if ni is not None:
+                ra, rb = find(vi), find(ni)
+                if ra != rb:
+                    parent[rb] = ra
+
+    roots = np.fromiter((find(int(v)) for v in inv.tolist()), dtype=np.int64, count=inv.size)
+    order = np.argsort(roots, kind="mergesort")
+    sr = roots[order]
+    splits = np.flatnonzero(np.diff(sr)) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [sr.size]))
+
+    out_mask = np.zeros(n_pts, dtype=bool)
+    clusters_out: list[DynamicCluster] = []
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        grp = cand_idx[order[s:e]]
+        n_c = int(grp.size)
+        n_seed = int(np.sum(seed_mask[grp]))
+        if n_seed == 0:
+            continue
+        p_c = pts_submap[grp]
+        ext = p_c.max(axis=0) - p_c.min(axis=0)
+        if max(float(ext[0]), float(ext[1])) > cfg.cluster_max_xy_m or float(ext[2]) > cfg.cluster_max_z_m:
+            # 超大簇（如连片建筑墙）严禁整簇提升，仅保留高精度种子点。
+            out_mask[grp[seed_mask[grp]]] = True
+            continue
+        ratio = float(n_seed) / float(n_c)
+        if n_c >= cfg.cluster_min_points and n_seed >= cfg.cluster_min_seeds and ratio >= cfg.cluster_promote_ratio:
+            out_mask[grp] = True
+            c_off = point_time_offsets_ns[grp] if point_time_offsets_ns is not None else None
+            clusters_out.append(
+                DynamicCluster(
+                    points=p_c,
+                    center=p_c.mean(axis=0),
+                    extent_xyz=np.maximum(ext, 0.15),
+                    seed_count=n_seed,
+                    point_count=n_c,
+                    point_indices=grp,
+                    point_time_offsets_ns=c_off,
+                )
+            )
+        elif n_seed < cfg.cluster_min_seeds or ratio < cfg.cluster_suppress_ratio:
+            # 孤立边缘噪点簇整体洗回静态。
+            continue
+        else:
+            out_mask[grp[seed_mask[grp]]] = True
+
+    clusters_out.sort(key=lambda c: (-c.point_count, int(c.point_indices[0])))
+    return out_mask, tuple(clusters_out)
+
+
+class SphericalOccupancyEngine:
+    """统一四态球面深度图引擎（物理死区 + SPRT + 几何切簇投票与只读 Track 合一）。"""
 
     def __init__(self, map_store: MidtermSpatialMap, config: SphericalOccupancyConfig) -> None:
         self.map_store = map_store
         self.config = config
+        self._profile_calibrated = not config.auto_calibrate_sensor
         self._keyframes: deque[SphericalKeyframe] = deque(maxlen=config.max_keyframes)
         self._near_kf: SphericalKeyframe | None = None
         self._surface_states: dict[int, SurfaceTemporalState] = {}
         self._next_surface_id = 1_000_000
+        self._last_dynamic_clusters: tuple[DynamicCluster, ...] = ()
+        self._rebuild_support_cfg()
+
+    def _rebuild_support_cfg(self) -> None:
         self._support_cfg = DynamicOccupancyConfig(
-            max_range=config.profile.max_range,
-            support_cell_size=config.profile.support_cell_size,
-            support_max_tilt_deg=config.support_max_tilt_deg,
-            support_plane_tol_m=config.support_plane_tol_m,
+            max_range=self.config.profile.max_range,
+            support_cell_size=self.config.profile.support_cell_size,
+            support_max_tilt_deg=self.config.support_max_tilt_deg,
+            support_plane_tol_m=self.config.support_plane_tol_m,
         )
+
+    @property
+    def last_dynamic_clusters(self) -> tuple[DynamicCluster, ...]:
+        return self._last_dynamic_clusters
 
     def get_surface_state(self, surface_id: int) -> SurfaceLifecycleState | None:
         st = self._surface_states.get(int(surface_id))
@@ -414,13 +542,13 @@ class SphericalOccupancyEngine:
     def keyframe_count(self) -> int:
         return len(self._keyframes)
 
-    def _effective_min_free_votes(self) -> int:
-        if self.config.min_free_votes is not None:
-            return int(self.config.min_free_votes)
-        return int(self.config.profile.min_free_votes)
+    def _effective_sprt_t_dyn(self) -> float:
+        cfg = self.config
+        if cfg.min_free_votes is not None:
+            return min(cfg.sprt_t_dyn, float(cfg.min_free_votes) * cfg.sprt_l_free - 0.05)
+        return float(cfg.sprt_t_dyn)
 
     def _history_keyframes(self, stamp_ns: int) -> list[SphericalKeyframe]:
-        """按时间戳升序收集与当前帧具有最小时间间隔的历史关键帧集合（含近滞后高速捕捉帧）。"""
         kfs = list(self._keyframes)
         if (
             self._near_kf is not None
@@ -432,7 +560,6 @@ class SphericalOccupancyEngine:
         return kfs
 
     def _push_keyframe(self, kf: SphericalKeyframe) -> None:
-        """按时间/空间视差准入更新关键帧滑窗，同时维护近滞后参考帧。"""
         self._near_kf = kf
         if not self._keyframes:
             self._keyframes.append(kf)
@@ -441,15 +568,10 @@ class SphericalOccupancyEngine:
         dt_ns = kf.stamp_ns - last.stamp_ns
         trans = float(np.linalg.norm(kf.t_submap_lidar - last.t_submap_lidar))
         cos_rot = float(np.clip((np.trace(last.R_lidar_submap @ kf.R_lidar_submap.T) - 1.0) * 0.5, -1.0, 1.0))
-        rot_deg = math.degrees(math.acos(cos_rot))
-        if (
-            dt_ns >= self.config.kf_min_dt_ns
-            or trans >= self.config.kf_min_trans_m
-            or rot_deg >= self.config.kf_min_rot_deg
-        ):
+        if dt_ns >= self.config.kf_min_dt_ns or trans >= self.config.kf_min_trans_m or math.degrees(math.acos(cos_rot)) >= self.config.kf_min_rot_deg:
             self._keyframes.append(kf)
 
-    def _forward_free_space_check(
+    def _forward_sprt_check(
         self,
         pts_submap: np.ndarray,
         support_mask: np.ndarray,
@@ -458,64 +580,50 @@ class SphericalOccupancyEngine:
         cur_r: np.ndarray,
         cur_valid: np.ndarray,
         stamp_ns: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """前向查 空->实：将当前非支撑点投影至 K 个历史深度图执行多帧一致投票。"""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """前向查 空->实：返回 (高精度种子掩码, 静态屏障掩码, UNKNOWN 掩码)。"""
         n = pts_submap.shape[0]
-        dyn_mask = np.zeros(n, dtype=bool)
+        seed_mask = np.zeros(n, dtype=bool)
+        barrier_mask = np.zeros(n, dtype=bool)
         unknown_mask = ~cur_valid
         history = self._history_keyframes(stamp_ns)
-        if not history or n == 0:
-            return dyn_mask, unknown_mask
+        if not history or n == 0 or len(history) < 2:
+            return seed_mask, barrier_mask, np.ones(n, dtype=bool)
 
         cand_idx = np.flatnonzero(cur_valid & (~support_mask) & (cur_r >= self.config.min_range))
         if cand_idx.size == 0:
-            return dyn_mask, unknown_mask
+            return seed_mask, barrier_mask, unknown_mask
 
         pts_c = pts_submap[cand_idx]
         m_c = cand_idx.size
         free_votes = np.zeros(m_c, dtype=np.int16)
         hit_votes = np.zeros(m_c, dtype=np.int16)
         valid_votes = np.zeros(m_c, dtype=np.int16)
-        early_free_votes = np.zeros(m_c, dtype=np.int16)
-        recent_hit_votes = np.zeros(m_c, dtype=np.int16)
-        seen_hit = np.zeros(m_c, dtype=bool)
-        last_state = np.zeros(m_c, dtype=np.uint8)
-        flip_count = np.zeros(m_c, dtype=np.int16)
+        llr = np.zeros(m_c, dtype=np.float64)
 
-        cfg = self.config
-        prof = cfg.profile
-        margin_const = cfg.margin_base_m + cfg.k_sigma * math.hypot(cfg.sigma_r_m, cfg.sigma_pose_m)
-        min_vc = cfg.min_valid_neighbors
-        exact_hit = cfg.enable_exact_pixel_hit
-        use_mono = cfg.enable_temporal_monotonicity
-        spread_ratio = cfg.neighbor_depth_spread_ratio
-
+        cfg, prof = self.config, self.config.profile
+        min_vc, exact_hit = cfg.min_valid_neighbors, cfg.enable_exact_pixel_hit
         for kf in history:
             pts_k = (pts_c - kf.t_submap_lidar) @ kf.R_lidar_submap.T
             vk, uk, rk, ok = _project_points_to_bins(pts_k, prof)
             if not np.any(ok):
                 continue
             ok_idx = np.flatnonzero(ok)
-            vv = vk[ok_idx]
-            uu = uk[ok_idx]
-            rr = rk[ok_idx]
-            vc = kf.valid_count_3x3[vv, uu]
-            r_min = kf.min_depth_3x3[vv, uu]
-            r_max = kf.max_depth_3x3[vv, uu]
-            has_obs = vc >= min_vc
+            vv, uu, rr = vk[ok_idx], uk[ok_idx], rk[ok_idx]
+            has_obs = kf.valid_count_3x3[vv, uu] >= min_vc
             if not np.any(has_obs):
                 continue
             sub = ok_idx[has_obs]
             r_s = rr[has_obs]
-            r_min_s = r_min[has_obs]
-            r_max_s = r_max[has_obs]
-            margin = margin_const + cfg.margin_range_coeff * r_s
+            r_min_s = kf.min_depth_3x3[vv[has_obs], uu[has_obs]]
+            r_max_s = kf.max_depth_3x3[vv[has_obs], uu[has_obs]]
+            margin = _physical_margin(r_s, prof, cfg)
 
             cand_hit = (r_min_s <= r_s + margin) & (r_max_s >= r_s - margin)
             if exact_hit and np.any(cand_hit):
                 h_loc = np.flatnonzero(cand_hit)
                 hv, hu = vv[has_obs][h_loc], uu[has_obs][h_loc]
-                hr, h_margin = r_s[h_loc].astype(np.float64), margin[h_loc]
+                hr, hm = r_s[h_loc].astype(np.float64), margin[h_loc]
                 matched = np.zeros(h_loc.size, dtype=bool)
                 for dy in (-1, 0, 1):
                     ny = hv + dy
@@ -525,15 +633,15 @@ class SphericalOccupancyEngine:
                     for dx in (-1, 0, 1):
                         nx = hu + dx
                         if prof.full_360:
-                            nx = nx % prof.az_bins
+                            nx %= prof.az_bins
                             in_xy = in_y
                         else:
                             in_xy = in_y & (nx >= 0) & (nx < prof.az_bins)
                         ii = np.flatnonzero(in_xy & (~matched))
                         if ii.size == 0:
                             continue
-                        d_val = kf.depth_map[ny[ii], nx[ii]]
-                        hit_px = (d_val > 0.0) & (np.abs(d_val.astype(np.float64) - hr[ii]) <= h_margin[ii])
+                        dv = kf.depth_map[ny[ii], nx[ii]]
+                        hit_px = (dv > 0.0) & (np.abs(dv.astype(np.float64) - hr[ii]) <= hm[ii])
                         if np.any(hit_px):
                             matched[ii[hit_px]] = True
                 is_hit = np.zeros(sub.size, dtype=bool)
@@ -541,178 +649,31 @@ class SphericalOccupancyEngine:
             else:
                 is_hit = cand_hit
             is_free = r_min_s > (r_s + margin)
-            if spread_ratio > 0.0:
-                stable = (r_max_s - r_min_s) <= np.maximum(0.6, spread_ratio * r_min_s)
-                is_free = is_free & stable
 
             valid_votes[sub] += 1
             hit_votes[sub] += is_hit.astype(np.int16)
             free_votes[sub] += is_free.astype(np.int16)
-            if use_mono:
-                sub_f = sub[is_free]
-                sub_h = sub[is_hit]
-                if sub_f.size:
-                    early_free_votes[sub_f] += (~seen_hit[sub_f]).astype(np.int16)
-                    flip_count[sub_f] += (last_state[sub_f] == 2).astype(np.int16)
-                    last_state[sub_f] = 1
-                if sub_h.size:
-                    if (stamp_ns - kf.stamp_ns) <= cfg.recent_hit_window_ns:
-                        recent_hit_votes[sub_h] += 1
-                    seen_hit[sub_h] = True
-                    flip_count[sub_h] += (last_state[sub_h] == 1).astype(np.int16)
-                    last_state[sub_h] = 2
+            llr[sub[is_free]] += cfg.sprt_l_free
+            llr[sub[is_hit]] += cfg.sprt_l_hit
 
-        need_free = min(self._effective_min_free_votes(), len(history))
-        if len(history) < 2:
-            return dyn_mask, np.ones(n, dtype=bool)
-
-        if use_mono:
-            # 严格“早空晚实”：早期已有足够穿空、翻转<=1 次且全部 HIT 均在近期窗内。
-            mono_ok = (
-                (flip_count <= cfg.max_monotonic_flips)
-                & (early_free_votes >= need_free)
-                & (hit_votes == recent_hit_votes)
-            )
-            eff_hit = np.where(
-                mono_ok,
-                cfg.recent_hit_weight * recent_hit_votes,
-                hit_votes.astype(np.float64),
-            )
+        if cfg.enable_sprt:
+            raw_dyn = llr >= self._effective_sprt_t_dyn()
         else:
-            eff_hit = hit_votes.astype(np.float64)
-        total_hv = free_votes.astype(np.float64) + eff_hit
-        ratio = np.where(total_hv > 0.0, free_votes / np.maximum(total_hv, 1e-9), 0.0)
-        raw_dyn = (
-            (free_votes >= need_free)
-            & (hit_votes <= cfg.max_hit_votes)
-            & (ratio >= cfg.min_free_vote_ratio)
-        )
-        cand_dyn = np.zeros(n, dtype=bool)
-        cand_dyn[cand_idx[raw_dyn]] = True
-        dyn_mask = _filter_dynamic_5x5(
-            cand_dyn,
-            cur_v,
-            cur_u,
-            cur_valid,
-            prof,
-            cfg.min_dynamic_neighbors_5x5,
-        )
+            need_f = min(int(cfg.min_free_votes if cfg.min_free_votes is not None else prof.min_free_votes), len(history))
+            tot = free_votes + hit_votes
+            raw_dyn = (free_votes >= need_f) & (tot > 0) & ((free_votes / np.maximum(tot, 1)) >= 0.55)
+
+        cand_seed = np.zeros(n, dtype=bool)
+        cand_seed[cand_idx[raw_dyn]] = True
+        seed_mask = _filter_dynamic_5x5(cand_seed, cur_v, cur_u, cur_valid, prof, cfg.min_dynamic_neighbors_5x5)
+
+        if cfg.barrier_mode == "sprt":
+            barrier_mask[cand_idx[llr <= cfg.sprt_t_static]] = True
+        elif cfg.barrier_mode == "strong_hit":
+            barrier_mask[cand_idx[(hit_votes >= 3) & (free_votes == 0)]] = True
+        # barrier_mode == "none" 时不设静态屏障，仅靠地面剥离与最大簇尺寸护栏防粘连。
         unknown_mask[cand_idx[valid_votes == 0]] = True
-        return dyn_mask, unknown_mask
-
-    def _recover_support_below_seeds(
-        self,
-        dyn_mask: np.ndarray,
-        pts_submap: np.ndarray,
-        support_mask: np.ndarray,
-        support_height: np.ndarray,
-        cur_kf: SphericalKeyframe,
-        cur_v: np.ndarray,
-        cur_u: np.ndarray,
-        cur_r: np.ndarray,
-        cur_valid: np.ndarray,
-    ) -> np.ndarray:
-        """从高置信动态种子严格向下 BFS 吸收高出拟合地面>=4cm 的轮胎/脚底支撑点。"""
-        if not np.any(dyn_mask):
-            return dyn_mask
-        cfg = self.config
-        prof = cfg.profile
-        h, w = prof.el_bins, prof.az_bins
-        dmap = cur_kf.depth_map
-        rep = cur_kf.pixel_rep_idx
-        max_3d_sq = cfg.support_recovery_max_3d_dist_m ** 2
-        max_seed_sq = cfg.support_recovery_max_seed_dist_m ** 2
-        min_h = cfg.support_recovery_min_height_m
-        max_xy_sq = cfg.support_recovery_max_xy_m ** 2
-
-        seed_rep = np.full((h, w), -1, dtype=np.int32)
-        seed_r = np.full((h, w), np.inf, dtype=np.float32)
-        for idx in np.flatnonzero(dyn_mask & cur_valid):
-            vv, uu, rr = int(cur_v[idx]), int(cur_u[idx]), float(cur_r[idx])
-            if rr < seed_r[vv, uu]:
-                seed_r[vv, uu] = rr
-                seed_rep[vv, uu] = int(idx)
-
-        grown = np.zeros((h, w), dtype=bool)
-        seed_pos_map = np.zeros((h, w, 3), dtype=np.float64)
-        q: deque[tuple[int, int, int, float, float, float]] = deque()
-        # 严格按行主序入队保证 Python 与 C++17 逐像素一致。
-        for v0 in range(h):
-            for u0 in range(w):
-                si = int(seed_rep[v0, u0])
-                if si < 0:
-                    continue
-                grown[v0, u0] = True
-                sx, sy, sz = float(pts_submap[si, 0]), float(pts_submap[si, 1]), float(pts_submap[si, 2])
-                seed_pos_map[v0, u0] = (sx, sy, sz)
-                q.append((v0, u0, 0, sx, sy, sz))
-
-        while q:
-            vp, up, hop, sx, sy, sz = q.popleft()
-            if hop >= cfg.support_recovery_max_hops:
-                continue
-            rp = float(dmap[vp, up])
-            pi = int(rep[vp, up])
-            if rp <= 0.0 or pi < 0:
-                continue
-            px, py, pz = float(pts_submap[pi, 0]), float(pts_submap[pi, 1]), float(pts_submap[pi, 2])
-            d_tol = cfg.support_recovery_depth_base_m + cfg.support_recovery_depth_range_coeff * rp
-            # 严格仅向同排或更低仰角（vn <= vp）的支撑面像素扩展，绝不碰触非支撑点。
-            for dy in (-1, 0):
-                vn = vp + dy
-                if vn < 0 or vn >= h:
-                    continue
-                for dx in (-1, 0, 1):
-                    if dy == 0 and dx == 0:
-                        continue
-                    un = up + dx
-                    if prof.full_360:
-                        un %= w
-                    elif un < 0 or un >= w:
-                        continue
-                    if grown[vn, un]:
-                        continue
-                    rq = float(dmap[vn, un])
-                    qi = int(rep[vn, un])
-                    if rq <= 0.0 or qi < 0 or abs(rq - rp) > d_tol:
-                        continue
-                    if not bool(support_mask[qi]) or float(support_height[qi]) < min_h:
-                        continue
-                    qx, qy, qz = float(pts_submap[qi, 0]), float(pts_submap[qi, 1]), float(pts_submap[qi, 2])
-                    if qz >= sz:
-                        continue
-                    if (qx - sx) ** 2 + (qy - sy) ** 2 > max_xy_sq:
-                        continue
-                    if (qx - px) ** 2 + (qy - py) ** 2 + (qz - pz) ** 2 > max_3d_sq:
-                        continue
-                    if (qx - sx) ** 2 + (qy - sy) ** 2 + (qz - sz) ** 2 > max_seed_sq:
-                        continue
-                    grown[vn, un] = True
-                    seed_pos_map[vn, un] = (sx, sy, sz)
-                    q.append((vn, un, hop + 1, sx, sy, sz))
-
-        out_mask = dyn_mask.copy()
-        val_idx = np.flatnonzero(cur_valid & (~out_mask) & support_mask)
-        if val_idx.size == 0:
-            return out_mask
-        vv, uu = cur_v[val_idx], cur_u[val_idx]
-        cand = val_idx[grown[vv, uu]]
-        if cand.size == 0:
-            return out_mask
-        cv, cu = cur_v[cand], cur_u[cand]
-        rd = dmap[cv, cu].astype(np.float64)
-        rj = cur_r[cand].astype(np.float64)
-        ok_d = np.abs(rj - rd) <= (cfg.support_recovery_depth_base_m + cfg.support_recovery_depth_range_coeff * rd)
-        sp = seed_pos_map[cv, cu]
-        pj = pts_submap[cand]
-        ok_s = np.sum((pj - sp) ** 2, axis=1) <= max_seed_sq
-        ok_sup = (
-            (support_height[cand] >= min_h)
-            & (pj[:, 2] < sp[:, 2])
-            & ((pj[:, 0] - sp[:, 0]) ** 2 + (pj[:, 1] - sp[:, 1]) ** 2 <= max_xy_sq)
-        )
-        out_mask[cand[ok_d & ok_s & ok_sup]] = True
-        return out_mask
+        return seed_mask, barrier_mask, unknown_mask
 
     def _alloc_surface_id(self) -> int:
         while self.map_store.get_surface(self._next_surface_id) is not None:
@@ -722,12 +683,7 @@ class SphericalOccupancyEngine:
         return sid
 
     def _active_surfaces_for_submap(self, submap_id: str) -> list[SurfaceElement]:
-        """收集当前子图全部活跃面元供向量化反向投影。"""
-        return [
-            surf
-            for surf in self.map_store._surfaces.values()
-            if surf.active and surf.submap_id == submap_id
-        ]
+        return [s for s in self.map_store._surfaces.values() if s.active and s.submap_id == submap_id]
 
     def _backward_surface_check(
         self,
@@ -736,11 +692,10 @@ class SphericalOccupancyEngine:
         frame_id: int,
         stamp_ns: int,
     ) -> tuple[list[int], list[int], list[int]]:
-        """反向查 实->空：将活跃面元批量投影到当前深度图并执行四态逐帧演进。"""
+        """反向查 实->空：将活跃面元批量投影至当前深度图并执行四态逐帧演进。"""
         evicted_ids: list[int] = []
         split_ids: list[int] = []
         invalidated_visuals: list[int] = []
-
         surfaces = self._active_surfaces_for_submap(submap_id)
         if not surfaces:
             return evicted_ids, split_ids, invalidated_visuals
@@ -753,28 +708,19 @@ class SphericalOccupancyEngine:
             return evicted_ids, split_ids, invalidated_visuals
 
         cfg = self.config
-        base_sigma = math.hypot(cfg.sigma_r_m, cfg.sigma_pose_m)
-        min_vc = cfg.min_valid_neighbors
-        min_cos = cfg.min_incidence_cos
-
         dirs_w = centers - cur_kf.t_submap_lidar
         norms = np.maximum(np.linalg.norm(dirs_w, axis=1), 1e-6)
         inc_cos = np.abs(np.sum(normals * (dirs_w / norms[:, None]), axis=1))
-
         vc = cur_kf.valid_count_3x3[v, u]
         r_min = cur_kf.min_depth_3x3[v, u]
         r_max = cur_kf.max_depth_3x3[v, u]
-        valid = in_fov & (r_plane >= cfg.min_range) & (inc_cos >= min_cos) & (vc >= min_vc)
-
-        sigma_e = base_sigma / np.maximum(inc_cos, min_cos)
-        margin = cfg.margin_base_m + cfg.margin_range_coeff * r_plane + cfg.k_sigma * sigma_e
+        valid = in_fov & (r_plane >= cfg.min_range) & (inc_cos >= cfg.min_incidence_cos) & (vc >= cfg.min_valid_neighbors)
+        margin = _physical_margin(r_plane, cfg.profile, cfg, inc_cos=inc_cos)
         is_hit = valid & (r_min <= r_plane + margin) & (r_max >= r_plane - margin)
         is_free = valid & (r_min > r_plane + margin)
         is_occ = valid & (r_max < r_plane - margin) & (~is_hit)
 
-        # 仅遍历有效命中/穿空/遮挡的面元，零开销跳过 UNKNOWN。
-        active_idx = np.flatnonzero(is_hit | is_free | is_occ)
-        for idx in active_idx:
+        for idx in np.flatnonzero(is_hit | is_free | is_occ):
             surf = surfaces[int(idx)]
             sid = surf.surface_id
             st = self._surface_states.setdefault(
@@ -785,20 +731,15 @@ class SphericalOccupancyEngine:
                     lifecycle=SurfaceLifecycleState.ACTIVE if surf.active else SurfaceLifecycleState.EVICTED,
                 ),
             )
-            # 强制逐帧去重：每帧对同一面元最多投 1 票。
             if st.last_eval_frame_id == frame_id:
                 continue
             st.last_eval_frame_id = frame_id
-
             if is_hit[idx]:
                 st.hit_frames += 1
                 st.last_hit_ns = max(st.last_hit_ns, stamp_ns)
                 st.free_streak = 0
                 obs_pt = cur_kf.t_submap_lidar + (dirs_w[idx] / norms[idx]) * float(r_min[idx])
-                if st.hit_centroid_sum is None:
-                    st.hit_centroid_sum = obs_pt.copy()
-                else:
-                    st.hit_centroid_sum += obs_pt
+                st.hit_centroid_sum = obs_pt.copy() if st.hit_centroid_sum is None else st.hit_centroid_sum + obs_pt
                 st.hit_centroid_frames += 1
                 if st.hit_frames >= cfg.verify_hit_frames:
                     st.lifecycle = SurfaceLifecycleState.VERIFIED
@@ -806,28 +747,21 @@ class SphericalOccupancyEngine:
                     st.lifecycle = SurfaceLifecycleState.ACTIVE
                 self.map_store.record_surface_evidence(sid, stamp_ns, is_hit=True)
             elif is_occ[idx]:
-                # 提前遮挡严格零反证不扣分。
                 st.occluded_frames += 1
             elif is_free[idx]:
-                # 即使 frozen=True 也持续记证，打破 FAST-LIVO2 死冻结。
                 st.free_frames += 1
                 st.free_streak += 1
                 if st.first_free_ns == 0:
                     st.first_free_ns = stamp_ns
                 st.last_free_ns = max(st.last_free_ns, stamp_ns)
                 pass_pt = cur_kf.t_submap_lidar + (dirs_w[idx] / norms[idx]) * float(r_plane[idx])
-                if st.free_centroid_sum is None:
-                    st.free_centroid_sum = pass_pt.copy()
-                else:
-                    st.free_centroid_sum += pass_pt
+                st.free_centroid_sum = pass_pt.copy() if st.free_centroid_sum is None else st.free_centroid_sum + pass_pt
                 st.free_centroid_frames += 1
                 self.map_store.record_surface_evidence(sid, stamp_ns, is_hit=False)
 
                 span_ns = st.last_free_ns - st.first_free_ns
                 if st.free_streak >= cfg.dispute_free_streak and st.last_free_ns > st.last_hit_ns:
                     st.lifecycle = SurfaceLifecycleState.DISPUTED
-
-                # 混杂面元跨帧局部拆分（需满足多帧命中、多帧穿空、时间跨度与质心分离）。
                 if (
                     st.hit_centroid_frames >= cfg.mixed_min_hit_frames
                     and st.free_centroid_frames >= cfg.mixed_min_free_frames
@@ -839,37 +773,23 @@ class SphericalOccupancyEngine:
                     free_c = st.free_centroid_sum / float(st.free_centroid_frames)
                     sep = float(np.linalg.norm(hit_c - free_c))
                     if sep >= cfg.mixed_split_min_sep_m:
-                        new_radius = max(0.08, min(surf.radius * 0.65, max(0.08, 0.55 * sep)))
-                        kept = replace(
-                            surf,
-                            center=hit_c,
-                            radius=new_radius,
-                            frozen=False,
-                            active=True,
-                        )
+                        new_r = max(0.08, min(surf.radius * 0.65, max(0.08, 0.55 * sep)))
+                        kept = replace(surf, center=hit_c, radius=new_r, frozen=False, active=True)
                         self.map_store._surfaces[sid] = kept
                         self.map_store._reindex_surface(kept)
                         self.map_store._dirty_updated_surfaces.add(sid)
                         dyn_sid = self._alloc_surface_id()
                         dyn_surf = replace(
-                            surf,
-                            surface_id=dyn_sid,
-                            center=free_c,
+                            surf, surface_id=dyn_sid, center=free_c,
                             radius=max(0.08, min(surf.radius * 0.5, 0.45 * sep)),
-                            frozen=False,
-                            visual_point_ids=(),
-                            active=True,
+                            frozen=False, visual_point_ids=(), active=True,
                         )
                         self.map_store.upsert_surface(dyn_surf)
-                        inv_dyn = self.map_store.retire_surface(dyn_sid)
-                        invalidated_visuals.extend(inv_dyn)
+                        invalidated_visuals.extend(self.map_store.retire_surface(dyn_sid))
                         self._surface_states[dyn_sid] = SurfaceTemporalState(
-                            free_frames=st.free_frames,
-                            free_streak=st.free_streak,
-                            first_free_ns=st.first_free_ns,
-                            last_free_ns=st.last_free_ns,
-                            last_eval_frame_id=frame_id,
-                            lifecycle=SurfaceLifecycleState.EVICTED,
+                            free_frames=st.free_frames, free_streak=st.free_streak,
+                            first_free_ns=st.first_free_ns, last_free_ns=st.last_free_ns,
+                            last_eval_frame_id=frame_id, lifecycle=SurfaceLifecycleState.EVICTED,
                         )
                         st.free_centroid_sum = None
                         st.free_centroid_frames = 0
@@ -879,18 +799,14 @@ class SphericalOccupancyEngine:
                         split_ids.append(sid)
                         evicted_ids.append(dyn_sid)
                         continue
-
-                # 完整面元清退：连续穿空 + 时间跨度 + 最新穿空晚于最新命中。
                 if (
                     st.free_streak >= cfg.retire_free_streak
                     and span_ns >= cfg.retire_min_span_ns
                     and st.last_free_ns > st.last_hit_ns
                 ):
-                    inv = self.map_store.retire_surface(sid)
-                    invalidated_visuals.extend(inv)
+                    invalidated_visuals.extend(self.map_store.retire_surface(sid))
                     st.lifecycle = SurfaceLifecycleState.EVICTED
                     evicted_ids.append(sid)
-
         return evicted_ids, split_ids, invalidated_visuals
 
     def process_frame(
@@ -899,52 +815,43 @@ class SphericalOccupancyEngine:
         *,
         tracker: MidtermDynamicTracker | None = None,
     ) -> DynamicSegmentationResult:
-        """执行单帧四态高分辨率球面深度图正反投影、生命周期演进与热补丁发布。"""
+        """执行自适应标定、物理死区支撑面、SPRT 前向种子、单次切簇投票与 Track 联动。"""
         T_submap_lidar = frame.T_odom_body @ frame.T_body_lidar
         pts_l = np.asarray(frame.points_lidar, dtype=np.float64)
         pts_s = _transform_pts(T_submap_lidar, pts_l)
         n_pts = pts_s.shape[0]
 
-        support_mask, support_height = estimate_local_support_mask_with_height(pts_s, self._support_cfg)
+        if not self._profile_calibrated and n_pts >= 64:
+            self.config.profile = auto_calibrate_profile(pts_l, max_range=self.config.profile.max_range)
+            self._profile_calibrated = True
+            self._rebuild_support_cfg()
+
+        support_mask, support_height, min_obj_h = estimate_local_support_with_plane_stats(
+            pts_s, self._support_cfg, sigma_r_m=self.config.sigma_r_m,
+            adaptive_residual_tol=self.config.adaptive_support_tol,
+        )
         cur_v, cur_u, cur_r, cur_valid = _project_points_to_bins(pts_l, self.config.profile)
         cur_kf = build_spherical_keyframe(
-            frame.frame_id,
-            frame.stamp_ns,
-            T_submap_lidar,
-            pts_l,
-            self.config.profile,
-            min_range=self.config.min_range,
+            frame.frame_id, frame.stamp_ns, T_submap_lidar, pts_l,
+            self.config.profile, min_range=self.config.min_range,
         )
 
-        # 前向查 空->实（使用历史原始去噪深度图，避免 ~dynamic_mask 死锁）。
-        dyn_mask, unknown_mask = self._forward_free_space_check(
-            pts_s,
-            support_mask,
-            cur_v,
-            cur_u,
-            cur_r,
-            cur_valid,
-            frame.stamp_ns,
+        seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
+            pts_s, support_mask, cur_v, cur_u, cur_r, cur_valid, frame.stamp_ns,
         )
-        if self.config.enable_downward_support_recovery:
-            dyn_mask = self._recover_support_below_seeds(
-                dyn_mask,
-                pts_s,
-                support_mask,
-                support_height,
-                cur_kf,
-                cur_v,
-                cur_u,
-                cur_r,
-                cur_valid,
+        dyn_clusters: tuple[DynamicCluster, ...] = ()
+        if self.config.enable_cluster_voting and np.any(seed_mask):
+            true_ground = support_mask & (support_height < min_obj_h)
+            cand_cluster_mask = cur_valid & (cur_r >= self.config.min_range) & (~true_ground) & (~barrier_mask)
+            dyn_mask, dyn_clusters = _cluster_and_vote(
+                pts_s, seed_mask, cand_cluster_mask, self.config, frame.point_time_offsets_ns,
             )
+        else:
+            dyn_mask = seed_mask
+        self._last_dynamic_clusters = dyn_clusters
 
-        # 反向查 实->空（活跃面元批量投影到当前深度图）。
         evicted_ids, split_ids, invalidated_visuals = self._backward_surface_check(
-            cur_kf,
-            frame.submap_id,
-            frame.frame_id,
-            frame.stamp_ns,
+            cur_kf, frame.submap_id, frame.frame_id, frame.stamp_ns,
         )
 
         point_classes = np.full(n_pts, PointDynamicClass.STATIC, dtype=object)
@@ -953,23 +860,21 @@ class SphericalOccupancyEngine:
         if np.any(dyn_mask):
             point_classes[dyn_mask] = PointDynamicClass.DYNAMIC_FREE_SPACE
 
-        # 2A-2 默认冻结/只读消费：绝不允许未经验证的先验框覆写静态点。
         snapshots: tuple[DynamicTrackSnapshot, ...] = ()
         if tracker is not None and tracker.config.enabled:
             if self.config.allow_tracker_prior_override and not tracker.config.read_only:
                 prior = tracker.predict_prior_mask(pts_s, frame.stamp_ns) & (~support_mask)
                 dyn_mask = dyn_mask | prior
                 point_classes[prior] = PointDynamicClass.DYNAMIC_OCCLUSION
-            snapshots = tracker.update(
-                points_submap=pts_s,
-                dynamic_mask=dyn_mask,
-                support_mask=support_mask,
-                stamp_ns=frame.stamp_ns,
-                point_time_offsets_ns=frame.point_time_offsets_ns,
-            )
+            if self.config.enable_cluster_voting:
+                snapshots = tracker.update_from_clusters(dyn_clusters, frame.stamp_ns)
+            else:
+                snapshots = tracker.update(
+                    pts_s, dyn_mask, support_mask, frame.stamp_ns,
+                    point_time_offsets_ns=frame.point_time_offsets_ns,
+                )
             self.map_store.update_dynamic_tracks(snapshots)
 
-        # 更新滑窗关键帧（不依赖 ~dynamic_mask，阻断永久自污染死锁）。
         self._push_keyframe(cur_kf)
         hot_patch = self.map_store.publish_pending_hot_patch(frame.submap_id)
         return DynamicSegmentationResult(

@@ -229,6 +229,19 @@ class RaySurfaceVerdict:
 
 
 @dataclass(frozen=True)
+class DynamicCluster:
+    """单次纯几何切簇并经簇级投票判定的完整动态物体簇。"""
+
+    points: np.ndarray
+    center: np.ndarray
+    extent_xyz: np.ndarray
+    seed_count: int
+    point_count: int
+    point_indices: np.ndarray
+    point_time_offsets_ns: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
 class RayTraceOutcome:
     """单束有序射线遍历输出（含安全收缩后的自由空间末端距离）。"""
 

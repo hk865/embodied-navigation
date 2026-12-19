@@ -87,19 +87,18 @@ def _read_metrics_csv(path: Path) -> dict[str, float | int]:
     """汇总 C++ mid-term 钩子导出的每帧过滤、清退与热切换微秒耗时。"""
     if not path.is_file():
         return {}
-    occ_ms, swap_us = [], []
+    occ_ms, swap_us, cl_dyn, trk_act = [], [], [], []
     tot_dyn = tot_reset = tot_vis = frames = 0
     with path.open("r", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             frames += 1
-            tot_dyn += int(row["pts_dyn"])
-            tot_reset += int(row["reset_nodes"])
-            tot_vis += int(row["invalidated_visuals"])
+            tot_dyn += int(row["pts_dyn"]); tot_reset += int(row["reset_nodes"]); tot_vis += int(row["invalidated_visuals"])
             occ_ms.append(float(row["occ_ms"]))
             su = float(row["swap_us"])
-            if su > 0.0:
-                swap_us.append(su)
-    return {
+            if su > 0.0: swap_us.append(su)
+            if "clusters_dyn" in row and row["clusters_dyn"] != "": cl_dyn.append(int(row["clusters_dyn"]))
+            if "tracks_active" in row and row["tracks_active"] != "": trk_act.append(int(row["tracks_active"]))
+    out: dict[str, float | int] = {
         "frames": frames, "total_dyn_pts": tot_dyn, "total_reset_nodes": tot_reset,
         "total_invalidated_visuals": tot_vis,
         "occ_ms_avg": round(float(np.mean(occ_ms)), 3) if occ_ms else 0.0,
@@ -107,6 +106,9 @@ def _read_metrics_csv(path: Path) -> dict[str, float | int]:
         "swap_us_avg": round(float(np.mean(swap_us)), 2) if swap_us else 0.0,
         "swap_us_max": round(float(np.max(swap_us)), 2) if swap_us else 0.0,
     }
+    if cl_dyn: out["mean_clusters"] = round(float(np.mean(cl_dyn)), 3)
+    if trk_act: out["max_active_tracks"] = int(max(trk_act)); out["track_frames"] = int(sum(1 for x in trk_act if x > 0))
+    return out
 
 
 def _record_odom_main(out_dir: Path, lio_topic: str, vio_topic: str) -> None:
@@ -152,7 +154,7 @@ def _write_arm_params(base_yaml: Path, out_yaml: Path, arm: str, args: argparse.
         if key in rp and isinstance(rp[key], dict):
             rp[key][inner[0]] = inner[1]
     en, flt, cln = _ARMS[arm]
-    rp["midterm_dynamic"] = {"enable": en, "filter_lio_input": flt, "clean_map": cln, "cooldown_s": args.cooldown_s, "profile_id": args.profile_id, "min_free_votes": args.min_free_votes, "retire_free_streak": args.retire_free_streak, "retire_min_span_s": args.retire_min_span_s, "metrics_log_path": str(metrics_csv)}
+    rp["midterm_dynamic"] = {"enable": en, "filter_lio_input": flt, "clean_map": cln, "enable_tracker": True, "cooldown_s": args.cooldown_s, "profile_id": args.profile_id, "min_free_votes": args.min_free_votes, "retire_free_streak": args.retire_free_streak, "retire_min_span_s": args.retire_min_span_s, "metrics_log_path": str(metrics_csv), "tracks_log_path": str(metrics_csv.with_name("midterm_tracks.csv"))}
     out_yaml.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
 

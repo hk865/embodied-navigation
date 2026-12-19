@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 
@@ -10,7 +11,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
-from .types import DynamicTrackSnapshot
+from .types import DynamicCluster, DynamicTrackSnapshot
 
 
 @dataclass
@@ -461,6 +462,20 @@ class MidtermDynamicTracker:
         mask[finite] = hit
         return mask
 
+    def update_from_clusters(
+        self,
+        clusters: Sequence[DynamicCluster],
+        stamp_ns: int,
+        *,
+        T_curr_prev: np.ndarray | None = None,
+    ) -> tuple[DynamicTrackSnapshot, ...]:
+        """直接消费几何切簇投票产出的完整动态簇，消除二次聚类与残缺边缘质心抖动。"""
+        if not self.config.enabled:
+            return ()
+        cl_pts = [np.asarray(c.points, dtype=np.float64) for c in clusters if c.point_count >= self.config.min_cluster_points]
+        cl_off = [c.point_time_offsets_ns for c in clusters if c.point_count >= self.config.min_cluster_points]
+        return self._update_with_clusters(cl_pts, cl_off, int(stamp_ns), T_curr_prev=T_curr_prev)
+
     def update(
         self,
         points_submap: np.ndarray,
@@ -474,17 +489,6 @@ class MidtermDynamicTracker:
         """执行聚类、运动补偿预测、匈牙利关联、ICP 速度融合与轨迹生命周期更新。"""
         if not self.config.enabled:
             return ()
-
-        # 若调用方处于随车局部系，按自车帧间变换 T_{k,k-1} 补偿既有轨迹与出生中心。
-        if T_curr_prev is not None and self._tracks:
-            T_cp = np.asarray(T_curr_prev, dtype=np.float64)
-            rot_cp, trans_cp = T_cp[:3, :3], T_cp[:3, 3]
-            for rec in self._tracks.values():
-                rec.imm.transform_frame(rot_cp, trans_cp)
-                rec.birth_center = rot_cp @ rec.birth_center + trans_cp
-                rec.prev_pts = rec.prev_pts @ rot_cp.T + trans_cp
-
-        ts = int(stamp_ns)
         pts = np.asarray(points_submap, dtype=np.float64)
         cluster_indices = _cluster_dynamic_indices(
             pts,
@@ -493,7 +497,30 @@ class MidtermDynamicTracker:
             eps_m=self.config.cluster_eps_m,
             min_points=self.config.min_cluster_points,
         )
-        clusters = [pts[cidx] for cidx in cluster_indices]
+        cl_pts = [pts[cidx] for cidx in cluster_indices]
+        cl_off = [
+            point_time_offsets_ns[cidx] if point_time_offsets_ns is not None else None
+            for cidx in cluster_indices
+        ]
+        return self._update_with_clusters(cl_pts, cl_off, int(stamp_ns), T_curr_prev=T_curr_prev)
+
+    def _update_with_clusters(
+        self,
+        clusters: list[np.ndarray],
+        cluster_offsets: list[np.ndarray | None],
+        ts: int,
+        *,
+        T_curr_prev: np.ndarray | None = None,
+    ) -> tuple[DynamicTrackSnapshot, ...]:
+        """共享跟踪主循环：自车运动补偿、IMM 预测、匈牙利关联与 trimmed ICP 融合。"""
+        if T_curr_prev is not None and self._tracks:
+            T_cp = np.asarray(T_curr_prev, dtype=np.float64)
+            rot_cp, trans_cp = T_cp[:3, :3], T_cp[:3, 3]
+            for rec in self._tracks.values():
+                rec.imm.transform_frame(rot_cp, trans_cp)
+                rec.birth_center = rot_cp @ rec.birth_center + trans_cp
+                rec.prev_pts = rec.prev_pts @ rot_cp.T + trans_cp
+
         centers = [c.mean(axis=0) for c in clusters]
         extents = [np.maximum(c.max(axis=0) - c.min(axis=0), 0.15) for c in clusters]
 
@@ -529,11 +556,7 @@ class MidtermDynamicTracker:
                 rec = self._tracks[tid]
                 dt_s = max(0.0, (ts - rec.last_stamp_ns) * 1e-9)
                 curr_pts = clusters[ci]
-                c_off = (
-                    point_time_offsets_ns[cluster_indices[ci]]
-                    if point_time_offsets_ns is not None
-                    else None
-                )
+                c_off = cluster_offsets[ci]
                 # 若提供束时偏移且已有速度估计，先对当前簇去畸变再与历史去畸变簇做 ICP，消除系统偏置。
                 curr_for_icp = (
                     deskew_dynamic_cluster_points(curr_pts, c_off, rec.imm.velocity)

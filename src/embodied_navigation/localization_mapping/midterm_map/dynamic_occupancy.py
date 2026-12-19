@@ -123,25 +123,29 @@ class DynamicSegmentationResult:
     hot_patch: FrontendHotPatch
 
 
-def estimate_local_support_mask_with_height(
+def estimate_local_support_with_plane_stats(
     points_submap: np.ndarray,
     config: DynamicOccupancyConfig,
-) -> tuple[np.ndarray, np.ndarray]:
-    """按水平格网稳健拟合局部支撑平面，并返回 (支撑面掩码, 相对拟合平面的有符号法向高度)。"""
+    *,
+    sigma_r_m: float = 0.02,
+    adaptive_residual_tol: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """按水平格网稳健拟合局部支撑平面，返回 (支撑面掩码, 有符号法向高度, 最小离地物体高度门限)。"""
     pts = np.asarray(points_submap, dtype=np.float64)
     n_pts = pts.shape[0]
     mask = np.zeros(n_pts, dtype=bool)
     heights = np.zeros(n_pts, dtype=np.float64)
+    min_obj_h = np.full(n_pts, max(2.0 * float(sigma_r_m), 0.04), dtype=np.float64)
     if n_pts == 0:
-        return mask, heights
+        return mask, heights, min_obj_h
 
     finite = np.isfinite(pts).all(axis=1)
     if not np.any(finite):
-        return mask, heights
+        return mask, heights, min_obj_h
 
     cell_size = float(config.support_cell_size)
     max_tilt_tan = math.tan(math.radians(float(config.support_max_tilt_deg)))
-    tol = float(config.support_plane_tol_m)
+    tol_cap = float(config.support_plane_tol_m)
     sub_size = cell_size / 3.0
 
     fin_idx = np.flatnonzero(finite)
@@ -189,6 +193,7 @@ def estimate_local_support_mask_with_height(
         y0 = cell_pts[:, 1].mean()
         inliers = np.ones(fit_pts.shape[0], dtype=bool)
         plane: tuple[float, float, float] | None = None
+        last_res = np.zeros(fit_pts.shape[0], dtype=np.float64)
         for _ in range(3):
             cur = fit_pts[inliers]
             if cur.shape[0] < 3:
@@ -205,8 +210,8 @@ def estimate_local_support_mask_with_height(
                 a_f, b_f, c_f = float(coeff[0]), float(coeff[1]), float(coeff[2])
             plane = (a_f, b_f, c_f)
             norm_scale = math.sqrt(a_f * a_f + b_f * b_f + 1.0)
-            res = np.abs((fit_pts[:, 0] - x0) * a_f + (fit_pts[:, 1] - y0) * b_f + c_f - fit_pts[:, 2]) / norm_scale
-            new_inliers = res <= max(tol * 1.5, 0.12)
+            last_res = np.abs((fit_pts[:, 0] - x0) * a_f + (fit_pts[:, 1] - y0) * b_f + c_f - fit_pts[:, 2]) / norm_scale
+            new_inliers = last_res <= max(tol_cap * 1.5, 0.12)
             if np.array_equal(new_inliers, inliers) or int(new_inliers.sum()) < 3:
                 break
             inliers = new_inliers
@@ -216,18 +221,37 @@ def estimate_local_support_mask_with_height(
         a_f, b_f, c_f = plane
         if math.hypot(a_f, b_f) > max_tilt_tan:
             continue
-        # 校验拟合内点是否确实贴近斜坡/地面（至少 3 个子格支持或足够多的低点）。
+        inlier_res = last_res[inliers] if np.any(inliers) else last_res
+        sigma_plane = float(np.sqrt(np.mean(inlier_res * inlier_res))) if inlier_res.size else float(sigma_r_m)
+        if adaptive_residual_tol:
+            tol_c = min(tol_cap, max(0.05, 3.0 * float(sigma_r_m), 2.5 * sigma_plane))
+        else:
+            tol_c = tol_cap
+        h_gate_c = max(2.0 * float(sigma_r_m), 2.0 * sigma_plane)
+
         norm_scale = math.sqrt(a_f * a_f + b_f * b_f + 1.0)
         signed_height = (
             cell_pts[:, 2] - ((cell_pts[:, 0] - x0) * a_f + (cell_pts[:, 1] - y0) * b_f + c_f)
         ) / norm_scale
         ortho_dist = np.abs(signed_height)
-        support_in_cell = ortho_dist <= tol
+        support_in_cell = ortho_dist <= tol_c
         if int(support_in_cell.sum()) >= 3:
             g_idx = fin_idx[group_order[support_in_cell]]
             mask[g_idx] = True
             heights[g_idx] = signed_height[support_in_cell]
+            min_obj_h[g_idx] = h_gate_c
 
+    return mask, heights, min_obj_h
+
+
+def estimate_local_support_mask_with_height(
+    points_submap: np.ndarray,
+    config: DynamicOccupancyConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """按水平格网稳健拟合局部支撑平面，并返回 (支撑面掩码, 相对拟合平面的有符号法向高度)。"""
+    mask, heights, _ = estimate_local_support_with_plane_stats(
+        points_submap, config, adaptive_residual_tol=False,
+    )
     return mask, heights
 
 

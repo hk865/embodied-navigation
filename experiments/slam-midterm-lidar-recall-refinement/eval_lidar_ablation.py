@@ -27,12 +27,11 @@ from embodied_navigation.localization_mapping.midterm_map import (
     sensor_profile_preset,
 )
 
-# 预设单变量增量消融阶梯（也可通过 CLI 覆盖细调参数）。
+# 统一引擎消融阶梯（也可通过 CLI --override-json 覆盖细调参数）。
 _STAGES: dict[str, dict[str, object]] = {
-    "L-0": {"enable_exact_pixel_hit": False, "enable_temporal_monotonicity": False, "enable_downward_support_recovery": False},
-    "L-1a": {"enable_exact_pixel_hit": True, "enable_temporal_monotonicity": False, "enable_downward_support_recovery": False},
-    "L-2": {"enable_exact_pixel_hit": True, "enable_temporal_monotonicity": True, "enable_downward_support_recovery": False},
-    "L-3b-down": {"enable_exact_pixel_hit": True, "enable_temporal_monotonicity": True, "enable_downward_support_recovery": True},
+    "seed-only": {"enable_cluster_voting": False, "auto_calibrate_sensor": False},
+    "unified-cluster": {"enable_cluster_voting": True, "auto_calibrate_sensor": False},
+    "unified-auto": {"enable_cluster_voting": True, "auto_calibrate_sensor": True},
 }
 
 

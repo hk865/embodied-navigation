@@ -22,8 +22,17 @@ from embodied_navigation.localization_mapping.midterm_map import (
     SurfaceElement,
     SurfaceLifecycleState,
     VisualPatchRef,
+    auto_calibrate_profile,
     sensor_profile_preset,
 )
+from embodied_navigation.localization_mapping.midterm_map.dynamic_occupancy import (
+    DynamicOccupancyConfig,
+    estimate_local_support_with_plane_stats,
+)
+from embodied_navigation.localization_mapping.midterm_map.spherical_occupancy import (
+    _physical_margin,
+)
+from embodied_navigation.localization_mapping.midterm_map.types import DynamicCluster
 
 
 def _pose(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> np.ndarray:
@@ -370,31 +379,64 @@ class TestSphericalOccupancy(unittest.TestCase):
             finally:
                 lib.midterm_occ_destroy(handle)
 
-    def test_08_exact_pixel_hit_monotonicity_support_recovery_and_mid360_profile(self) -> None:
-        """验证真实单像素命中、严格早空晚实、仅向下支撑回收与 mid360 512x32 预设。"""
-        m360 = sensor_profile_preset("mid360")
-        self.assertEqual((m360.az_bins, m360.el_bins, m360.min_free_votes), (512, 32, 3))
-        self.assertEqual((sensor_profile_preset("kitti64").az_bins, sensor_profile_preset("kitti64").el_bins), (1024, 64))
-        self.assertEqual((sensor_profile_preset("os1_32").az_bins, sensor_profile_preset("os1_32").el_bins), (1024, 32))
+    def test_08_unified_autocal_sigma_plane_sprt_and_cluster_voting(self) -> None:
+        """验证自适应标定、sigma_plane 支撑容差、精确单像素命中、SPRT 与防粘连切簇双向投票。"""
+        # 1. 自动标定覆盖 16 线/64 线全周 (el_bins<=64) 与窄视场固态雷达 (full_360=False)。
+        rng = np.random.default_rng(42)
 
-        # 1. 构造同一 3x3 邻域内含近柱(4m)与远墙(16m)的跨区间假 HIT 场景。
+        def _synth_lidar(el_degs: np.ndarray, az_degs: np.ndarray, r: float = 12.0) -> np.ndarray:
+            ee, aa = np.meshgrid(np.radians(el_degs), np.radians(az_degs), indexing="ij")
+            x = r * np.cos(ee) * np.cos(aa)
+            y = r * np.cos(ee) * np.sin(aa)
+            z = r * np.sin(ee)
+            return np.column_stack((x.ravel(), y.ravel(), z.ravel())).astype(np.float32)
+
+        pts16 = _synth_lidar(np.linspace(-15.0, 15.0, 16), np.linspace(-180.0, 179.0, 180))
+        p16 = auto_calibrate_profile(pts16)
+        self.assertTrue(p16.full_360)
+        self.assertLessEqual(p16.el_bins, 64)
+        self.assertTrue(256 <= p16.az_bins <= 1024)
+
+        pts64 = _synth_lidar(np.linspace(-25.0, 4.0, 64), np.linspace(-180.0, 179.0, 180))
+        p64 = auto_calibrate_profile(pts64)
+        self.assertTrue(p64.full_360)
+        self.assertLessEqual(p64.el_bins, 64)
+
+        pts_nf = _synth_lidar(np.linspace(-30.0, 30.0, 48), np.linspace(-32.0, 32.0, 64))
+        pnf = auto_calibrate_profile(pts_nf)
+        self.assertFalse(pnf.full_360)
+        self.assertLessEqual(pnf.el_bins, 128)
+
+        # 2. sigma_plane 自适应离地高度门限与物理掠射死区单调性。
+        fx, fy = np.meshgrid(np.linspace(2.0, 8.0, 30), np.linspace(-2.0, 2.0, 20), indexing="xy")
+        flat = np.column_stack((fx.ravel(), fy.ravel(), np.full(fx.size, -1.5)))
+        noisy = flat.copy()
+        noisy[:, 2] += rng.uniform(-0.045, 0.045, size=noisy.shape[0])
+        scfg = DynamicOccupancyConfig(support_cell_size=1.0, support_plane_tol_m=0.12)
+        _, _, h_flat = estimate_local_support_with_plane_stats(flat, scfg, sigma_r_m=0.02, adaptive_residual_tol=True)
+        _, _, h_noisy = estimate_local_support_with_plane_stats(noisy, scfg, sigma_r_m=0.02, adaptive_residual_tol=True)
+        self.assertGreater(float(np.mean(h_noisy)), float(np.mean(h_flat)))
+
+        prof = sensor_profile_preset("os1_32")
+        m_near = _physical_margin(np.array([5.0]), prof, SphericalOccupancyConfig(profile=prof))[0]
+        m_far = _physical_margin(np.array([25.0]), prof, SphericalOccupancyConfig(profile=prof))[0]
+        self.assertGreater(m_far, m_near)
+
+        # 3. 跨区间假 HIT 消除（近柱 4m + 远墙 16m 不得包夹 10m 目标形成假命中）。
         ms0, ms1 = MidtermSpatialMap(voxel_size=0.5), MidtermSpatialMap(voxel_size=0.5)
         ms0.register_submap("s0")
         ms1.register_submap("s0")
-        prof = sensor_profile_preset("os1_32")
-        cfg_old = SphericalOccupancyConfig(
-            profile=prof, enable_exact_pixel_hit=False, enable_temporal_monotonicity=False,
-            enable_downward_support_recovery=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
-        )
-        cfg_new = SphericalOccupancyConfig(
-            profile=prof, enable_exact_pixel_hit=True, enable_temporal_monotonicity=False,
-            enable_downward_support_recovery=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
-        )
-        e_old, e_new = SphericalOccupancyEngine(ms0, cfg_old), SphericalOccupancyEngine(ms1, cfg_new)
+        e_old = SphericalOccupancyEngine(ms0, SphericalOccupancyConfig(
+            profile=prof, enable_exact_pixel_hit=False, enable_sprt=False,
+            enable_cluster_voting=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
+        ))
+        e_new = SphericalOccupancyEngine(ms1, SphericalOccupancyConfig(
+            profile=prof, enable_exact_pixel_hit=True, enable_sprt=False,
+            enable_cluster_voting=False, min_free_votes=2, min_dynamic_neighbors_5x5=1,
+        ))
         far = _make_wall_points(16.0, -3.0, 3.0, -1.0, 1.0, ny=60, nz=16)
         pillar = _make_wall_points(4.0, -0.02, 0.02, -0.25, -0.05, ny=3, nz=3)
         hist_pts = np.vstack([far, pillar])
-        # 前 2 帧纯远墙提供 2 票 FREE；后 2 帧在邻像素叠加 4m 近柱，制造 r_min=4m / r_max=16m 夹住 10m。
         for i in range(2):
             e_old.process_frame(_make_frame(i, i * 260_000_000, far))
             e_new.process_frame(_make_frame(i, i * 260_000_000, far))
@@ -403,44 +445,216 @@ class TestSphericalOccupancy(unittest.TestCase):
             e_new.process_frame(_make_frame(i, i * 260_000_000, hist_pts))
         probe = np.array([[10.0, 0.0, 0.0]], dtype=np.float32)
         test_pts = np.vstack([hist_pts, probe])
-        r_old = e_old.process_frame(_make_frame(4, 4 * 260_000_000, test_pts))
-        r_new = e_new.process_frame(_make_frame(4, 4 * 260_000_000, test_pts))
-        # 旧版 2F+2H -> 0.50 < 0.55 漏检；新版排除跨区间假 HIT -> 2F+0H -> 1.00 检出。
-        self.assertFalse(bool(r_old.dynamic_mask[-1]))
-        self.assertTrue(bool(r_new.dynamic_mask[-1]))
+        self.assertFalse(bool(e_old.process_frame(_make_frame(4, 4 * 260_000_000, test_pts)).dynamic_mask[-1]))
+        self.assertTrue(bool(e_new.process_frame(_make_frame(4, 4 * 260_000_000, test_pts)).dynamic_mask[-1]))
 
-        # 2. 严格早空晚实：前 2 帧穿空 + 近 0.5s 内 2 帧自身重叠 HIT -> 仍可判动；若早期即 HIT -> 不降权。
-        ms_m = MidtermSpatialMap(voxel_size=0.5)
-        ms_m.register_submap("s0")
-        e_m = SphericalOccupancyEngine(ms_m, SphericalOccupancyConfig(profile=prof, min_free_votes=2, min_dynamic_neighbors_5x5=1, enable_downward_support_recovery=False))
-        obj = np.array([[8.0, 0.0, 0.5], [8.0, 0.03, 0.5], [8.0, -0.03, 0.5]], dtype=np.float32)
-        bg = _make_wall_points(16.0, -4.0, 4.0, -1.5, 2.5, ny=80, nz=24)
-        # t=0.0, 0.26 仅背景（2 帧早期 FREE）；t=0.52, 0.78 出现 obj（2 帧近期 HIT）。
-        e_m.process_frame(_make_frame(0, 0, bg))
-        e_m.process_frame(_make_frame(1, 260_000_000, bg))
-        e_m.process_frame(_make_frame(2, 520_000_000, np.vstack([bg, obj])))
-        e_m.process_frame(_make_frame(3, 780_000_000, np.vstack([bg, obj])))
-        res_m = e_m.process_frame(_make_frame(4, 1_000_000_000, np.vstack([bg, obj])))
-        # 2 / (2 + 0.25*2) = 0.8 >= 0.55，因此被严格早空晚实救回。
-        self.assertTrue(np.all(res_m.dynamic_mask[-3:]))
-
-        # 3. 仅向下支撑回收：动态种子正下方高出拟合地面 0.08m 的轮胎/脚底支撑点被吸收，地面点 0.00m 绝不被吸收。
-        ms_r = MidtermSpatialMap(voxel_size=0.5)
-        ms_r.register_submap("s0")
-        e_r = SphericalOccupancyEngine(ms_r, SphericalOccupancyConfig(profile=prof, min_free_votes=2, min_dynamic_neighbors_5x5=1))
-        fx, fy = np.meshgrid(np.linspace(1.5, 16.0, 50), np.linspace(-6.0, 6.0, 40), indexing="xy")
-        floor = np.column_stack((fx.ravel(), fy.ravel(), np.full(fx.size, -1.5))).astype(np.float32)
-        static_scene = np.vstack([bg, floor])
+        # 4. SPRT 静态屏障防粘连 + 整簇抬升（含鞋底/脚部，地面零误吞）+ 孤立噪点簇洗回静态。
+        ms_c = MidtermSpatialMap(voxel_size=0.5)
+        ms_c.register_submap("s0")
+        e_c = SphericalOccupancyEngine(ms_c, SphericalOccupancyConfig(
+            profile=prof, min_free_votes=3, min_dynamic_neighbors_5x5=3,
+            cluster_min_points=6, cluster_min_seeds=6, cluster_promote_ratio=0.20, cluster_suppress_ratio=0.10,
+        ))
+        bg = _make_wall_points(16.0, -5.0, 5.0, -1.5, 2.5, ny=100, nz=28)
+        fxx, fyy = np.meshgrid(np.linspace(1.5, 16.0, 50), np.linspace(-5.0, 5.0, 40), indexing="xy")
+        floor = np.column_stack((fxx.ravel(), fyy.ravel(), np.full(fxx.size, -1.5))).astype(np.float32)
+        # 静态墙放在 y=0.32，与移动人体 (y<=0.15) 仅隔 0.17m（小于默认体素边长 0.20m，无屏障必粘连）。
+        side_wall = _make_wall_points(8.0, 0.32, 2.0, -1.4, 1.5, ny=20, nz=16)
+        static_scene = np.vstack([bg, floor, side_wall])
         for i in range(4):
-            e_r.process_frame(_make_frame(i, i * 260_000_000, static_scene))
-        torso = _make_wall_points(8.0, -0.2, 0.2, -1.35, -0.7, ny=8, nz=10)
-        # 支撑面容差 0.12m：z=-1.42m 距地面 z=-1.50m 为 +0.08m（在容差内且 >=0.04m），处于种子正下方。
-        shoe_pt = np.array([[8.0, 0.0, -1.42]], dtype=np.float32)
-        floor_pt = np.array([[8.0, 0.0, -1.50]], dtype=np.float32)
-        res_r = e_r.process_frame(_make_frame(4, 4 * 260_000_000, np.vstack([static_scene, torso, shoe_pt, floor_pt])))
-        self.assertTrue(bool(res_r.dynamic_mask[-2]), "种子正下方高出地面 8cm 的支撑点应被吸收")
-        self.assertFalse(bool(res_r.dynamic_mask[-1]), "真实地面点 (h=0m) 绝不可被吸收")
-        self.assertEqual(int(np.sum(res_r.dynamic_mask[: static_scene.shape[0]])), 0)
+            e_c.process_frame(_make_frame(i, i * 260_000_000, static_scene))
+
+        # 移动人体簇与静态墙仅隔 0.17m，含 +0.05m 脚底点（处于自适应 tol_c=0.06m 支撑面内但 >= min_obj_h=0.04m）与地面点。
+        torso = _make_wall_points(8.0, -0.25, 0.15, -1.30, 0.0, ny=8, nz=12)
+        shoe = np.array([[8.0, -0.05, -1.45]], dtype=np.float32)
+        floor_under = np.array([[8.0, -0.05, -1.50]], dtype=np.float32)
+        noise_blob = np.array([[8.0, -3.0, 0.5], [8.0, -3.02, 0.52], [8.0, -2.98, 0.48], [8.0, -3.0, 0.54]], dtype=np.float32)
+        pts_now = np.vstack([static_scene, torso, shoe, floor_under, noise_blob])
+        res = e_c.process_frame(_make_frame(4, 4 * 260_000_000, pts_now))
+        n_sta = static_scene.shape[0]
+        n_torso = torso.shape[0]
+        self.assertEqual(int(np.sum(res.dynamic_mask[:n_sta])), 0, "静态墙与地面绝不可被粘连或误吞")
+        self.assertGreater(float(np.mean(res.dynamic_mask[n_sta : n_sta + n_torso])), 0.75)
+        self.assertTrue(bool(res.dynamic_mask[n_sta + n_torso]), "高出地面 5cm 的支撑面脚底点应随动态簇整块回收")
+        self.assertFalse(bool(res.dynamic_mask[n_sta + n_torso + 1]), "真实地面点 (h=0m) 绝不可被误吞")
+        self.assertEqual(int(np.sum(res.dynamic_mask[-noise_blob.shape[0] :])), 0, "少种子噪点簇应洗回静态")
+        self.assertGreaterEqual(len(e_c.last_dynamic_clusters), 1)
+
+    def test_09_cpp17_autocal_and_tracker_parity_and_readonly(self) -> None:
+        """验证 C++17 auto_calibrate 与 MidtermDynamicTrackerCore 对齐 Python 且严守只读契约。"""
+        if shutil.which("g++") is None:
+            self.skipTest("缺少 g++")
+        cpp_src = (
+            Path(__file__).resolve().parents[2]
+            / "src" / "embodied_navigation" / "localization_mapping"
+            / "midterm_map" / "_cpp" / "spherical_occupancy_c_api.cpp"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            so_path = Path(td) / "libocc_trk.so"
+            subprocess.run(
+                ["g++", "-O3", "-std=c++17", "-shared", "-fPIC", "-Wall", "-Wextra", str(cpp_src), "-o", str(so_path)],
+                check=True,
+            )
+            lib = ctypes.CDLL(str(so_path))
+
+            class _CTrack(ctypes.Structure):
+                _fields_ = [
+                    ("track_id", ctypes.c_int32),
+                    ("stamp_ns", ctypes.c_int64),
+                    ("center_odom", ctypes.c_double * 3),
+                    ("velocity_odom", ctypes.c_double * 3),
+                    ("extent_xyz", ctypes.c_double * 3),
+                    ("confidence", ctypes.c_double),
+                ]
+
+            lib.midterm_occ_create_ex.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int,
+            ]
+            lib.midterm_occ_create_ex.restype = ctypes.c_void_p
+            lib.midterm_occ_destroy.argtypes = [ctypes.c_void_p]
+            lib.midterm_occ_get_profile.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.midterm_occ_process_frame_full.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_float), ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.c_void_p, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(_CTrack), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            lib.midterm_occ_process_frame_full.restype = ctypes.c_int
+            lib.midterm_tracker_create.restype = ctypes.c_void_p
+            lib.midterm_tracker_destroy.argtypes = [ctypes.c_void_p]
+            lib.midterm_tracker_update_clusters.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(_CTrack), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ]
+
+            # 1. C++17 auto_calibrate 与 Python 逐字段一致。
+            ee, aa = np.meshgrid(np.radians(np.linspace(-15.0, 15.0, 16)), np.radians(np.linspace(-180.0, 179.0, 180)), indexing="ij")
+            pts16 = np.ascontiguousarray(
+                np.column_stack((12.0 * np.cos(ee) * np.cos(aa), 12.0 * np.cos(ee) * np.sin(aa), 12.0 * np.sin(ee))).reshape(-1, 3),
+                dtype=np.float32,
+            )
+            py_p16 = auto_calibrate_profile(pts16, max_range=30.0)
+            h_occ = lib.midterm_occ_create_ex(1, 1, 0.05, 0.02, 0.002, 1)
+            h_occ_ro = lib.midterm_occ_create_ex(1, 1, 0.05, 0.02, 0.002, 1)
+            h_trk = lib.midterm_tracker_create()
+            h_trk_ro = lib.midterm_tracker_create()
+            try:
+                eye = np.ascontiguousarray(np.eye(3, dtype=np.float64))
+                zero = np.ascontiguousarray(np.zeros(3, dtype=np.float64))
+                dm_a = np.zeros(pts16.shape[0], dtype=np.uint8)
+                dm_b = np.zeros(pts16.shape[0], dtype=np.uint8)
+                tb = (_CTrack * 16)()
+                cc_n, tr_n = ctypes.c_size_t(0), ctypes.c_size_t(0)
+                lib.midterm_occ_process_frame_full(
+                    h_occ, None, 0, 100_000_000,
+                    eye.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    zero.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    pts16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), pts16.shape[0],
+                    None, None, None, None, 0, dm_a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    None, 0, None, None, ctypes.byref(cc_n), None, 0, None,
+                )
+                lib.midterm_occ_process_frame_full(
+                    h_occ_ro, h_trk_ro, 0, 100_000_000,
+                    eye.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    zero.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    pts16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), pts16.shape[0],
+                    None, None, None, None, 0, dm_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    None, 0, None, None, ctypes.byref(cc_n), tb, 16, ctypes.byref(tr_n),
+                )
+                self.assertTrue(np.array_equal(dm_a, dm_b))
+
+                az_b, el_b, f360 = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+                emin, emax, mr, sc = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+                lib.midterm_occ_get_profile(h_occ, ctypes.byref(az_b), ctypes.byref(el_b), ctypes.byref(emin), ctypes.byref(emax), ctypes.byref(mr), ctypes.byref(sc), ctypes.byref(f360))
+                self.assertEqual((az_b.value, el_b.value, bool(f360.value)), (py_p16.az_bins, py_p16.el_bins, py_p16.full_360))
+                self.assertAlmostEqual(emin.value, py_p16.el_min_deg, places=4)
+                self.assertAlmostEqual(emax.value, py_p16.el_max_deg, places=4)
+
+                # 2. 相同小簇 (36 点 <= 48) 下 C++17 Tracker 与 Python 逐帧数值对齐（静止抖动不确认 + 自车补偿）。
+                blob = _make_wall_points(5.0, -0.3, 0.3, 0.0, 1.0, ny=6, nz=6).astype(np.float64)
+                py_jit = MidtermDynamicTracker(DynamicTrackerConfig())
+                cc_jit = lib.midterm_tracker_create()
+                try:
+                    for k in range(5):
+                        p_k = blob + np.array([0.03 * (k % 2), 0.0, 0.0])
+                        c_k = np.ascontiguousarray(p_k.mean(axis=0), dtype=np.float64)
+                        e_k = np.ascontiguousarray(np.maximum(p_k.max(axis=0) - p_k.min(axis=0), 0.15), dtype=np.float64)
+                        sc_arr = (ctypes.c_int * 1)(36)
+                        pc_arr = (ctypes.c_int * 1)(36)
+                        off_arr = (ctypes.c_size_t * 2)(0, 36)
+                        p_flat = np.ascontiguousarray(p_k, dtype=np.float64)
+                        cl = DynamicCluster(p_k, c_k, e_k, 36, 36, np.arange(36))
+                        self.assertEqual(py_jit.update_from_clusters([cl], k * 100_000_000), ())
+                        lib.midterm_tracker_update_clusters(
+                            cc_jit, k * 100_000_000, None, None, 1,
+                            c_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                            e_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                            sc_arr, pc_arr, p_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                            off_arr, tb, 16, ctypes.byref(tr_n),
+                        )
+                        self.assertEqual(tr_n.value, 0)
+                finally:
+                    lib.midterm_tracker_destroy(cc_jit)
+
+                py_comp = MidtermDynamicTracker(DynamicTrackerConfig())
+                world_pos = np.array([6.0, 0.0, 0.5])
+                world_vel = np.array([0.0, 1.5, 0.0])
+                ego_prev = np.eye(4, dtype=np.float64)
+                for k in range(6):
+                    ego_curr = np.eye(4, dtype=np.float64)
+                    ego_curr[0, 3] = 0.5 * k
+                    T_cp = np.linalg.inv(ego_curr) @ ego_prev
+                    R_cp = np.ascontiguousarray(T_cp[:3, :3], dtype=np.float64)
+                    t_cp = np.ascontiguousarray(T_cp[:3, 3], dtype=np.float64)
+                    p_k = np.ascontiguousarray((blob - blob.mean(axis=0)) + world_pos + world_vel * (0.1 * k) - ego_curr[:3, 3], dtype=np.float64)
+                    c_k = np.ascontiguousarray(p_k.mean(axis=0), dtype=np.float64)
+                    e_k = np.ascontiguousarray(np.maximum(p_k.max(axis=0) - p_k.min(axis=0), 0.15), dtype=np.float64)
+                    sc_arr = (ctypes.c_int * 1)(36)
+                    pc_arr = (ctypes.c_int * 1)(36)
+                    off_arr = (ctypes.c_size_t * 2)(0, 36)
+                    cl = DynamicCluster(p_k, c_k, e_k, 36, 36, np.arange(36))
+                    snaps_py = py_comp.update_from_clusters([cl], k * 100_000_000, T_curr_prev=(T_cp if k > 0 else None))
+                    lib.midterm_tracker_update_clusters(
+                        h_trk, k * 100_000_000,
+                        R_cp.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if k > 0 else None,
+                        t_cp.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if k > 0 else None,
+                        1,
+                        c_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        e_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        sc_arr, pc_arr, p_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        off_arr, tb, 16, ctypes.byref(tr_n),
+                    )
+                    self.assertEqual(tr_n.value, len(snaps_py))
+                    if k < 3:
+                        self.assertEqual(tr_n.value, 0)
+                    else:
+                        self.assertEqual(tr_n.value, 1)
+                        cc_pos = np.array(list(tb[0].center_odom))
+                        cc_vel = np.array(list(tb[0].velocity_odom))
+                        self.assertLess(float(np.linalg.norm(cc_pos - np.array(snaps_py[0].center_odom))), 1e-4)
+                        self.assertLess(float(np.linalg.norm(cc_vel - np.array(snaps_py[0].velocity_odom))), 1e-4)
+                        self.assertLess(float(np.linalg.norm(cc_vel - world_vel)), 0.5)
+                    ego_prev = ego_curr
+            finally:
+                lib.midterm_occ_destroy(h_occ)
+                lib.midterm_occ_destroy(h_occ_ro)
+                lib.midterm_tracker_destroy(h_trk)
+                lib.midterm_tracker_destroy(h_trk_ro)
 
 
 if __name__ == "__main__":
