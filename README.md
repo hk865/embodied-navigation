@@ -6,6 +6,8 @@ Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat
 
 本文件面向“新开会话、快速讲透整个项目”的读者。阅读顺序：本文件 → [开发路线图 ROADMAP](docs/plan/ROADMAP.md) → [活体任务板 TASKS](docs/plan/TASKS.md) → [外部与内部基线总表 BASELINES](docs/plan/BASELINES.md) → [架构图谱](docs/architecture/README.md) → [协作规则 AGENTS](AGENTS.md) → 需要的模块 `README.md`。
 
+> 2026-12-20 本地实验分支 `exp/slam-multiview-visual-surfaces` 基于纯激光候选 `e7cadb7` 开展 [Wave 2B 配对基准与视觉运动证据实验](experiments/slam-multiview-visual-surfaces/REPORT.md)。本地 `main` 为 `20019d7`，上方 12 月 11 日盘点为历史记录。
+
 ## 1. 项目定位与端到端架构 / Overview & Architecture
 
 项目唯一产品主线是 **D 路径：Isaac Sim / DynaNav**，唯一固定集成/发布基线是低频更新的 `main`。Gazebo 旧主线（A 路径，`start.py` / `launch/` / `control/` / 私有 Fast DDS）与 B/C Gazebo 基准源码均已从 `main` 工作树删除；审查前完整源码恢复点是附注 tag `archive/20261109-pre-review`（解析到 `7ef3cf6`），不要恢复。旧版动态行人参考点为 `ref/dynanav-dynamic-pedestrian @ f62c83c`；当前动态 SLAM 与 4D 场景图能力已通过全新实现集成至本统一底座。

@@ -2,6 +2,15 @@
 
 > 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。两端共同祖先为 `03189e4`，候选领先 22 次提交，可由用户快进。两端相差 256 个文件，增加 38,985 行、删除 24,009 行。末次提交净减 13,489 行。
 
+## 2026-12-19 多视角视觉面元实验
+
+| 分支 | 负责人 | 与本地 main 的共同祖先 | 固定父提交 | 假设及验收产物 | 消费者与去向 | 复盘日 |
+|---|---|---|---|---|---|---|
+| `exp/slam-multiview-visual-surfaces` | Codex | `20019d7` | `exp/slam-midterm-lidar-recall-refinement @ e7cadb7` | 先复现纯激光分割并冻结相机配对和评分分母，再检验自运动补偿光流能否补回漏检且控制静态误报。见 [实验报告](../../experiments/slam-multiview-visual-surfaces/REPORT.md) | 2A 动态占据、2C 静态特征选择、后续 2D 窗口优化。独立验收后再决定是否转功能分支 | 2026-12-21 |
+
+- [x] 2026-12-20 冻结 1,000 扫基准，八段复跑的 112 个数组和六组评分一致。独立修复分支 `fix/midterm-surface-lifecycle @ 9199867` 未并入。其 22 个复核模块与对照运行时的源码摘要一致。
+- [ ] 用按面裁剪和短距连续跟踪改善可见漏检点的匹配覆盖（当前 275/4,105）。复核无人段误报、目标首检和静态体素保留后再决定是否允许写回。下文为历史任务记录。
+
 ## 使用说明
 
 - 每次会话开始先核对 `git status --short --branch`、`git branch -avv`，再读 [ROADMAP.md](ROADMAP.md)；完成的任务移到「已完成里程碑」，不要删除决策痕迹。

@@ -29,6 +29,11 @@ src/embodied_navigation/localization_mapping/
 
 ## 逐文件职责
 
+2026-12-20 本地实验分支增加 [可见域投影](midterm_map/visual_projection.py) 和 [视觉运动观测](midterm_map/visual_motion.py)。
+前者按实测首回波保留原点序，后者使用当前和过去两张灰度图检验静态重投影。
+视觉观测调用时加载 OpenCV。观测结果只参与[离线评测](../../../experiments/slam-multiview-visual-surfaces/REPORT.md)，
+不改变占据判决、地图写入、定位选点或启动器。
+
 | 文件 | 核心职责 | 关键接口/入口 |
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、数据流、文件清单、测试与配置注意。 | — |
