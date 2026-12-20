@@ -177,12 +177,16 @@ class SphericalOccupancyConfig:
     """精简后的四态时间栅格、物理误差死区、SPRT 与几何簇投票配置。"""
 
     profile: SensorProjectionProfile
-    # 局部滑窗关键帧参数（固定容量、按时间/空间视差准入）。
+    # 局部滑窗关键帧参数（默认 fifo 保持基线；multiscale 为三层等预算留存）。
     max_keyframes: int = 10
+    kf_retention_policy: str = "fifo"
     kf_min_dt_ns: int = 250_000_000
     kf_min_trans_m: float = 0.30
     kf_min_rot_deg: float = 5.0
     near_kf_min_dt_ns: int = 180_000_000
+    ms_recent_s: float = 0.5
+    ms_mid_s: float = 3.0
+    ms_far_s: float = 12.0
     # 传感器物理参数（由 params.yaml 或默认规格给出，误差死区据此自动推导）。
     auto_calibrate_sensor: bool = False
     min_range: float = 0.5
@@ -230,6 +234,8 @@ class SphericalOccupancyConfig:
     adaptive_support_tol: bool = True
     # 2A-2 默认只读消费，不覆写静态点。
     allow_tracker_prior_override: bool = False
+    # 纯观测诊断开关：默认关闭，零开销且绝不改变任何判定决策。
+    record_diagnostics: bool = False
 
 
 @dataclass
@@ -430,6 +436,8 @@ def _cluster_and_vote(
     cand_mask: np.ndarray,
     cfg: SphericalOccupancyConfig,
     point_time_offsets_ns: np.ndarray | None = None,
+    *,
+    diag_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, tuple[DynamicCluster, ...]]:
     """单次 O(N) 26-邻域体素并查集切簇 + 簇级双向投票（同时输出完整动簇供 Track 消费）。"""
     n_pts = pts_submap.shape[0]
@@ -484,19 +492,38 @@ def _cluster_and_vote(
 
     out_mask = np.zeros(n_pts, dtype=bool)
     clusters_out: list[DynamicCluster] = []
-    for s, e in zip(starts.tolist(), ends.tolist()):
+    if diag_out is not None:
+        c_n_pts = np.zeros(n_pts, dtype=np.int32)
+        c_n_seed = np.zeros(n_pts, dtype=np.int32)
+        c_ratio = np.zeros(n_pts, dtype=np.float32)
+        c_ext_xy = np.zeros(n_pts, dtype=np.float32)
+        c_ext_z = np.zeros(n_pts, dtype=np.float32)
+        c_oversized = np.zeros(n_pts, dtype=bool)
+        c_id_arr = np.full(n_pts, -1, dtype=np.int32)
+    for ci_raw, (s, e) in enumerate(zip(starts.tolist(), ends.tolist())):
         grp = cand_idx[order[s:e]]
         n_c = int(grp.size)
         n_seed = int(np.sum(seed_mask[grp]))
-        if n_seed == 0:
-            continue
         p_c = pts_submap[grp]
         ext = p_c.max(axis=0) - p_c.min(axis=0)
-        if max(float(ext[0]), float(ext[1])) > cfg.cluster_max_xy_m or float(ext[2]) > cfg.cluster_max_z_m:
+        ext_xy = max(float(ext[0]), float(ext[1]))
+        ext_z = float(ext[2])
+        ratio = float(n_seed) / float(n_c)
+        oversized = ext_xy > cfg.cluster_max_xy_m or ext_z > cfg.cluster_max_z_m
+        if diag_out is not None:
+            c_id_arr[grp] = ci_raw
+            c_n_pts[grp] = n_c
+            c_n_seed[grp] = n_seed
+            c_ratio[grp] = ratio
+            c_ext_xy[grp] = ext_xy
+            c_ext_z[grp] = ext_z
+            c_oversized[grp] = oversized
+        if n_seed == 0:
+            continue
+        if oversized:
             # 超大簇（如连片建筑墙）严禁整簇提升，仅保留高精度种子点。
             out_mask[grp[seed_mask[grp]]] = True
             continue
-        ratio = float(n_seed) / float(n_c)
         if n_c >= cfg.cluster_min_points and n_seed >= cfg.cluster_min_seeds and ratio >= cfg.cluster_promote_ratio:
             out_mask[grp] = True
             c_off = point_time_offsets_ns[grp] if point_time_offsets_ns is not None else None
@@ -518,6 +545,14 @@ def _cluster_and_vote(
             out_mask[grp[seed_mask[grp]]] = True
 
     clusters_out.sort(key=lambda c: (-c.point_count, int(c.point_indices[0])))
+    if diag_out is not None:
+        diag_out["cluster_id"] = c_id_arr
+        diag_out["cluster_n_pts"] = c_n_pts
+        diag_out["cluster_n_seed"] = c_n_seed
+        diag_out["cluster_ratio"] = c_ratio
+        diag_out["cluster_ext_xy"] = c_ext_xy
+        diag_out["cluster_ext_z"] = c_ext_z
+        diag_out["cluster_oversized"] = c_oversized
     return out_mask, tuple(clusters_out)
 
 
@@ -529,10 +564,12 @@ class SphericalOccupancyEngine:
         self.config = config
         self._profile_calibrated = not config.auto_calibrate_sensor
         self._keyframes: deque[SphericalKeyframe] = deque(maxlen=config.max_keyframes)
+        self._ms_keyframes: list[SphericalKeyframe] = []
         self._near_kf: SphericalKeyframe | None = None
         self._surface_states: dict[int, SurfaceTemporalState] = {}
         self._next_surface_id = 1_000_000
         self._last_dynamic_clusters: tuple[DynamicCluster, ...] = ()
+        self._last_forward_diag: dict[str, object] | None = None
         self._rebuild_support_cfg()
 
     def _rebuild_support_cfg(self) -> None:
@@ -547,6 +584,11 @@ class SphericalOccupancyEngine:
     def last_dynamic_clusters(self) -> tuple[DynamicCluster, ...]:
         return self._last_dynamic_clusters
 
+    @property
+    def last_forward_diag(self) -> dict[str, object] | None:
+        """返回最近一帧的只读前向诊断快照（仅 record_diagnostics=True 时填充）。"""
+        return self._last_forward_diag
+
     def get_surface_state(self, surface_id: int) -> SurfaceLifecycleState | None:
         st = self._surface_states.get(int(surface_id))
         return st.lifecycle if st is not None else None
@@ -556,6 +598,8 @@ class SphericalOccupancyEngine:
 
     @property
     def keyframe_count(self) -> int:
+        if self.config.kf_retention_policy == "multiscale":
+            return len(self._ms_keyframes)
         return len(self._keyframes)
 
     def _effective_sprt_t_dyn(self) -> float:
@@ -565,7 +609,7 @@ class SphericalOccupancyEngine:
         return float(cfg.sprt_t_dyn)
 
     def _history_keyframes(self, stamp_ns: int) -> list[SphericalKeyframe]:
-        kfs = list(self._keyframes)
+        kfs = list(self._ms_keyframes) if self.config.kf_retention_policy == "multiscale" else list(self._keyframes)
         if (
             self._near_kf is not None
             and stamp_ns - self._near_kf.stamp_ns >= self.config.near_kf_min_dt_ns
@@ -575,8 +619,80 @@ class SphericalOccupancyEngine:
         kfs.sort(key=lambda k: k.stamp_ns)
         return kfs
 
+    def _evict_multiscale(self, pool: list[SphericalKeyframe], now_kf: SphericalKeyframe) -> list[SphericalKeyframe]:
+        """等预算三层时间尺度淘汰：原地等待仅淘汰近期冗余帧，保护中远期背景帧。"""
+        cfg = self.config
+        cap = max(1, int(cfg.max_keyframes))
+        max_r = float(cfg.profile.max_range)
+        far_ns = int(cfg.ms_far_s * 1e9)
+        now_ts, now_pos = now_kf.stamp_ns, now_kf.t_submap_lidar
+        kept = [
+            k for k in pool
+            if (k is now_kf) or (
+                (now_ts - k.stamp_ns) <= far_ns
+                and float(np.linalg.norm(k.t_submap_lidar - now_pos)) <= max_r
+            )
+        ]
+        kept.sort(key=lambda k: k.stamp_ns)
+        if len(kept) <= cap:
+            return kept
+        n_rec = max(2, cap * 3 // 10)
+        n_mid = max(2, cap * 4 // 10)
+        n_far = max(1, cap - n_rec - n_mid)
+        rec_ns = int(cfg.ms_recent_s * 1e9)
+        mid_ns = int(cfg.ms_mid_s * 1e9)
+        while len(kept) > cap:
+            recent_idx, mid_idx, far_idx = [], [], []
+            for idx, k in enumerate(kept):
+                if k is now_kf:
+                    continue
+                age = now_ts - k.stamp_ns
+                if age <= rec_ns:
+                    recent_idx.append(idx)
+                elif age <= mid_ns:
+                    mid_idx.append(idx)
+                else:
+                    far_idx.append(idx)
+            # 优先从超额层淘汰；若更老层未满则淘汰最小间隔帧，确保最老帧可顺利晋升至中/远层。
+            def _pick_victim(indices: list[int], allow_oldest: bool) -> int:
+                if allow_oldest or len(indices) == 1:
+                    return indices[0]
+                cand = indices[1:]
+                return min(cand, key=lambda j: (kept[j + 1].stamp_ns - kept[j].stamp_ns) if (j + 1) < len(kept) else 0)
+
+            if len(recent_idx) + 1 > n_rec and recent_idx:
+                victim = _pick_victim(recent_idx, allow_oldest=(len(mid_idx) >= n_mid))
+            elif len(mid_idx) > n_mid and mid_idx:
+                victim = _pick_victim(mid_idx, allow_oldest=(len(far_idx) >= n_far))
+            elif len(far_idx) > n_far and far_idx:
+                victim = far_idx[0]
+            elif recent_idx:
+                victim = _pick_victim(recent_idx, allow_oldest=False)
+            elif mid_idx:
+                victim = _pick_victim(mid_idx, allow_oldest=False)
+            elif far_idx:
+                victim = far_idx[0]
+            else:
+                victim = 0
+            kept.pop(victim)
+        return kept
+
     def _push_keyframe(self, kf: SphericalKeyframe) -> None:
         self._near_kf = kf
+        if self.config.kf_retention_policy == "multiscale":
+            if not self._ms_keyframes:
+                self._ms_keyframes.append(kf)
+                return
+            last = self._ms_keyframes[-1]
+            dt_ns = kf.stamp_ns - last.stamp_ns
+            trans = float(np.linalg.norm(kf.t_submap_lidar - last.t_submap_lidar))
+            cos_rot = float(np.clip((np.trace(last.R_lidar_submap @ kf.R_lidar_submap.T) - 1.0) * 0.5, -1.0, 1.0))
+            if dt_ns >= self.config.kf_min_dt_ns or trans >= self.config.kf_min_trans_m or math.degrees(math.acos(cos_rot)) >= self.config.kf_min_rot_deg:
+                self._ms_keyframes.append(kf)
+                self._ms_keyframes = self._evict_multiscale(self._ms_keyframes, kf)
+            return
+        if self.config.kf_retention_policy != "fifo":
+            raise ValueError(f"未知关键帧留存策略: {self.config.kf_retention_policy}")
         if not self._keyframes:
             self._keyframes.append(kf)
             return
@@ -616,6 +732,7 @@ class SphericalOccupancyEngine:
         hit_votes = np.zeros(m_c, dtype=np.int16)
         valid_votes = np.zeros(m_c, dtype=np.int16)
         llr = np.zeros(m_c, dtype=np.float64)
+        oldest_hit_ns = np.zeros(m_c, dtype=np.int64) if self.config.record_diagnostics else None
 
         cfg, prof = self.config, self.config.profile
         min_vc, exact_hit = cfg.min_valid_neighbors, cfg.enable_exact_pixel_hit
@@ -671,6 +788,11 @@ class SphericalOccupancyEngine:
             free_votes[sub] += is_free.astype(np.int16)
             llr[sub[is_free]] += cfg.sprt_l_free
             llr[sub[is_hit]] += cfg.sprt_l_hit
+            if oldest_hit_ns is not None and np.any(is_hit):
+                h_sub = sub[is_hit]
+                first_m = oldest_hit_ns[h_sub] == 0
+                if np.any(first_m):
+                    oldest_hit_ns[h_sub[first_m]] = int(kf.stamp_ns)
 
         if cfg.enable_sprt:
             raw_dyn = llr >= self._effective_sprt_t_dyn()
@@ -689,6 +811,32 @@ class SphericalOccupancyEngine:
             barrier_mask[cand_idx[(hit_votes >= 3) & (free_votes == 0)]] = True
         # barrier_mode == "none" 时不设静态屏障，仅靠地面剥离与最大簇尺寸护栏防粘连。
         unknown_mask[cand_idx[valid_votes == 0]] = True
+        if cfg.record_diagnostics:
+            vv_all = np.zeros(n, dtype=np.int16)
+            fv_all = np.zeros(n, dtype=np.int16)
+            hv_all = np.zeros(n, dtype=np.int16)
+            llr_all = np.zeros(n, dtype=np.float32)
+            vv_all[cand_idx] = valid_votes
+            fv_all[cand_idx] = free_votes
+            hv_all[cand_idx] = hit_votes
+            llr_all[cand_idx] = llr.astype(np.float32)
+            age_all = np.zeros(n, dtype=np.float32)
+            if oldest_hit_ns is not None:
+                has_h = oldest_hit_ns > 0
+                if np.any(has_h):
+                    age_all[cand_idx[has_h]] = ((stamp_ns - oldest_hit_ns[has_h]) * 1e-9).astype(np.float32)
+            self._last_forward_diag = {
+                "history_len": len(history),
+                "valid_votes": vv_all,
+                "free_votes": fv_all,
+                "hit_votes": hv_all,
+                "llr": llr_all,
+                "oldest_hit_age_s": age_all,
+                "barrier_mask": barrier_mask.copy(),
+                "seed_mask": seed_mask.copy(),
+                "unknown_mask": unknown_mask.copy(),
+                "cur_valid": cur_valid.copy(),
+            }
         return seed_mask, barrier_mask, unknown_mask
 
     def _alloc_surface_id(self) -> int:
@@ -898,18 +1046,39 @@ class SphericalOccupancyEngine:
             self.config.profile, min_range=self.config.min_range, submap_id=frame.submap_id,
         )
 
+        if self.config.record_diagnostics:
+            self._last_forward_diag = None
         seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
             pts_s, support_mask, cur_v, cur_u, cur_r, cur_valid, frame.stamp_ns,
         )
+        true_ground = support_mask & (support_height < min_obj_h)
         dyn_clusters: tuple[DynamicCluster, ...] = ()
+        diag_cluster: dict[str, np.ndarray] | None = {} if self.config.record_diagnostics else None
         if self.config.enable_cluster_voting and np.any(seed_mask):
-            true_ground = support_mask & (support_height < min_obj_h)
             cand_cluster_mask = cur_valid & (cur_r >= self.config.min_range) & (~true_ground) & (~barrier_mask)
             dyn_mask, dyn_clusters = _cluster_and_vote(
                 pts_s, seed_mask, cand_cluster_mask, self.config, frame.point_time_offsets_ns,
+                diag_out=diag_cluster,
             )
         else:
             dyn_mask = seed_mask
+        if self.config.record_diagnostics:
+            diag = self._last_forward_diag if self._last_forward_diag is not None else {
+                "history_len": len(self._history_keyframes(frame.stamp_ns)),
+                "valid_votes": np.zeros(n_pts, dtype=np.int16),
+                "free_votes": np.zeros(n_pts, dtype=np.int16),
+                "hit_votes": np.zeros(n_pts, dtype=np.int16),
+                "llr": np.zeros(n_pts, dtype=np.float32),
+                "barrier_mask": barrier_mask.copy(),
+                "seed_mask": seed_mask.copy(),
+                "unknown_mask": unknown_mask.copy(),
+                "cur_valid": cur_valid.copy(),
+            }
+            diag["true_ground"] = true_ground.copy()
+            diag["support_mask"] = support_mask.copy()
+            if diag_cluster:
+                diag.update(diag_cluster)
+            self._last_forward_diag = diag
         self._last_dynamic_clusters = dyn_clusters
 
         evicted_ids, split_ids, invalidated_visuals = self._backward_surface_check(
