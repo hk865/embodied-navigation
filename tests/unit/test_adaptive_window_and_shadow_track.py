@@ -21,6 +21,13 @@ from embodied_navigation.localization_mapping.midterm_map.shadow_tracker import 
     ShadowTrackLifecycle,
     estimate_observable_cluster_motion,
 )
+from embodied_navigation.localization_mapping.midterm_map.spherical_occupancy import (
+    build_spherical_keyframe,
+)
+from embodied_navigation.localization_mapping.midterm_map.void_grid import (
+    SparseVoidGrid,
+    VoidGridConfig,
+)
 
 
 def _pose(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> np.ndarray:
@@ -233,6 +240,87 @@ class TestAdaptiveWindowAndShadowTrack(unittest.TestCase):
         span_m = (hist_m[-1].stamp_ns - hist_m[0].stamp_ns) * 1e-9
         self.assertLess(span_f, 4.0)
         self.assertGreaterEqual(span_m, 6.0)
+
+    def test_07_void_grid_sufficiency_static_lock_parked_expiry_and_caps(self) -> None:
+        """VoidGrid：单帧不确认空域；3 独立帧+6 邻域才确认；静态墙免疫；停车超时退出当前空域；受硬上限保护。"""
+        prof = sensor_profile_preset("os1_32")
+        occ_cfg = SphericalOccupancyConfig(profile=prof)
+        vg = SparseVoidGrid(VoidGridConfig(
+            voxel_size_m=0.5, max_voxels=8000, min_void_obs=3, min_void_span_s=0.30,
+            min_neighbor_support=4, min_neighbor_void_obs=2,
+            continuous_hit_parked_s=2.0, min_kf_update_dt_s=0.20, ray_stride_u=1,
+        ))
+        ys = np.linspace(-6.0, 6.0, 120)
+        zs = np.linspace(-2.5, 2.5, 32)
+        yy, zz = np.meshgrid(ys, zs, indexing="xy")
+        far_wall = np.column_stack((np.full(yy.size, 14.0), yy.ravel(), zz.ravel())).astype(np.float32)
+
+        # 第 1 帧观测后绝不能确认空域。
+        kf0 = build_spherical_keyframe(0, 0, _pose(), far_wall, prof)
+        vg.update_from_keyframe(kf0, far_wall, prof, occ_cfg)
+        probe_air = np.array([[6.0, 0.0, 0.0]], dtype=np.float64)
+        probe_wall = np.array([[14.0, 0.0, 0.0]], dtype=np.float64)
+        self.assertFalse(bool(vg.query_void_mask(probe_air, 0)[0]))
+        self.assertFalse(bool(vg.query_void_mask(probe_wall, 0)[0]))
+
+        # 3 个独立帧（0 / 0.25 / 0.50 s）后，6 m 处空气确认空域，14 m 静态墙始终锁定免疫。
+        for k in (1, 2):
+            ts = k * 250_000_000
+            kf = build_spherical_keyframe(k, ts, _pose(), far_wall, prof)
+            vg.update_from_keyframe(kf, far_wall, prof, occ_cfg)
+        self.assertTrue(bool(vg.query_void_mask(probe_air, 500_000_000)[0]))
+        self.assertFalse(bool(vg.query_void_mask(probe_wall, 500_000_000)[0]))
+        self.assertLessEqual(vg.voxel_count, 8000)
+
+        # 物体停在 6 m 处超过 continuous_hit_parked_s=2.0 s，必须退出当前可判动空域。
+        parked_pts = np.vstack([far_wall, np.array([[6.0, 0.0, 0.0]], dtype=np.float32)])
+        kf_p1 = build_spherical_keyframe(3, 1_000_000_000, _pose(), parked_pts, prof)
+        vg.update_from_keyframe(kf_p1, parked_pts, prof, occ_cfg)
+        self.assertTrue(bool(vg.query_void_mask(probe_air, 1_000_000_000)[0]))
+        self.assertFalse(bool(vg.query_void_mask(probe_air, 3_500_000_000)[0]))
+
+        # 硬容量上限验证：超 max_voxels 时必须严格裁剪。
+        vg_cap = SparseVoidGrid(VoidGridConfig(voxel_size_m=0.5, max_voxels=120, ray_stride_u=1))
+        vg_cap.update_from_keyframe(kf0, far_wall, prof, occ_cfg)
+        self.assertLessEqual(vg_cap.voxel_count, 120)
+
+    def test_08_moving_continuation_and_wall_bloat_rejection(self) -> None:
+        """已确认 MOVING 可跨窗续跟零穿空目标，但尺寸膨胀 >45%（贴墙粘连）必须拒绝吸收。"""
+        cfg = ShadowTrackConfig(enable_moving_continuation=True, continuation_max_ext_ratio=0.45)
+        tracker = ShadowMidtermTracker(cfg)
+        pos_y = 0.0
+        for k in range(10):
+            pos_y = 1.0 * (0.1 * k)
+            pts = _make_box_pts(np.array([10.0, pos_y, 0.8]), (1.8, 4.0, 1.5))
+            out = tracker.update([_cand(pts, void_ratio=0.15)], k * 100_000_000, n_pts=pts.shape[0], sensor_origin=np.zeros(3))
+        self.assertEqual(out.active_snapshots[0].lifecycle, ShadowTrackLifecycle.MOVING)
+
+        # 帧 10：目标继续移动但当前帧穿空归零，作为 continuation_only 簇应成功续跟并输出消除掩码。
+        pos_y += 0.12
+        pts_cont = _make_box_pts(np.array([10.0, pos_y, 0.8]), (1.8, 4.0, 1.5))
+        c_cont = ShadowClusterCandidate(
+            points=pts_cont, center=pts_cont.mean(axis=0),
+            extent_xyz=np.maximum(pts_cont.max(axis=0) - pts_cont.min(axis=0), 0.15),
+            point_indices=np.arange(pts_cont.shape[0], dtype=np.int64),
+            deletable_mask=np.ones(pts_cont.shape[0], dtype=bool),
+            seed_count=0, weak_free_count=0, point_count=pts_cont.shape[0],
+            void_ratio=0.0, continuation_only=True,
+        )
+        out_c = tracker.update([c_cont], 1_000_000_000, n_pts=pts_cont.shape[0], sensor_origin=np.zeros(3))
+        self.assertTrue(np.any(out_c.confirmed_delete_mask))
+
+        # 帧 11：若续跟簇粘连长墙尺寸暴涨至 10 m（膨胀 >45%），必须拒绝吸收、不输出吞墙掩码。
+        pts_wall = _make_box_pts(np.array([10.0, pos_y + 0.1, 0.8]), (1.8, 10.5, 2.5))
+        c_wall = ShadowClusterCandidate(
+            points=pts_wall, center=pts_wall.mean(axis=0),
+            extent_xyz=np.maximum(pts_wall.max(axis=0) - pts_wall.min(axis=0), 0.15),
+            point_indices=np.arange(pts_wall.shape[0], dtype=np.int64),
+            deletable_mask=np.ones(pts_wall.shape[0], dtype=bool),
+            seed_count=0, weak_free_count=0, point_count=pts_wall.shape[0],
+            void_ratio=0.0, continuation_only=True,
+        )
+        out_w = tracker.update([c_wall], 1_100_000_000, n_pts=pts_wall.shape[0], sensor_origin=np.zeros(3))
+        self.assertFalse(np.any(out_w.confirmed_delete_mask))
 
 
 if __name__ == "__main__":

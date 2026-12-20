@@ -64,6 +64,7 @@ class ShadowClusterCandidate:
     point_count: int
     void_ratio: float
     surface_refs: tuple[tuple[int, int], ...] = ()
+    continuation_only: bool = False
 
 
 @dataclass
@@ -119,6 +120,11 @@ class ShadowTrackConfig:
     min_motion_cos: float = 0.5
     max_speed_mps: float = 35.0
     max_cov_trace_m2: float = 25.0
+    # Step 3B：安全跨窗 MOVING 续跟开关与防吞墙尺寸一致性护栏（默认关闭兼容 Step 2）。
+    enable_moving_continuation: bool = False
+    continuation_max_ext_ratio: float = 0.45
+    continuation_max_xy_scale: float = 1.35
+    continuation_min_xy_cap_m: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -406,6 +412,18 @@ class ShadowMidtermTracker:
     def dormant_summaries(self) -> tuple[_DormantSummary, ...]:
         return tuple(self._dormant.values())
 
+    def moving_predictions(self, stamp_ns: int) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]:
+        """返回当前已确认 MOVING 轨迹的预测中心、速度与尺寸，供安全续跟局部采样。"""
+        ts = int(stamp_ns)
+        out: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+        for tid, rec in sorted(self._active.items()):
+            if rec.lifecycle != ShadowTrackLifecycle.MOVING:
+                continue
+            dt_s = max(0.0, (ts - rec.last_stamp_ns) * 1e-9)
+            pred_c = rec.center + rec.velocity * dt_s
+            out.append((tid, pred_c, rec.velocity.copy(), rec.extent_xyz.copy()))
+        return out
+
     def _prune_suppress_zones(self, ts: int) -> None:
         keep_ns = int(self.config.rebirth_suppress_s * 1e9)
         self._suppress_zones = [(c, t0) for c, t0 in self._suppress_zones if ts - t0 <= keep_ns]
@@ -502,10 +520,18 @@ class ShadowMidtermTracker:
                 norm_e = max(0.5, float(np.linalg.norm(rec.extent_xyz)))
                 gate = cfg.assoc_max_dist_m + 0.3 * float(np.linalg.norm(rec.velocity))
                 for ci, cl in enumerate(candidates):
+                    if cl.continuation_only and (not cfg.enable_moving_continuation or rec.lifecycle != ShadowTrackLifecycle.MOVING):
+                        continue
                     dist = float(np.linalg.norm(cl.center - pc))
                     if dist > gate:
                         continue
                     s_diff = float(np.linalg.norm(rec.extent_xyz - cl.extent_xyz)) / norm_e
+                    if cl.continuation_only:
+                        # 防吞墙护栏：续跟簇尺寸膨胀超限（贴墙粘连）直接拒绝吸收。
+                        max_xy_c = max(float(cl.extent_xyz[0]), float(cl.extent_xyz[1]))
+                        max_xy_t = max(float(rec.extent_xyz[0]), float(rec.extent_xyz[1]))
+                        if s_diff > cfg.continuation_max_ext_ratio or max_xy_c > max(max_xy_t * cfg.continuation_max_xy_scale, cfg.continuation_min_xy_cap_m):
+                            continue
                     cost[ti, ci] = dist + cfg.assoc_size_weight * s_diff
             ri_arr, ci_arr = linear_sum_assignment(cost)
             for ti, ci in zip(ri_arr.tolist(), ci_arr.tolist()):
@@ -534,9 +560,9 @@ class ShadowMidtermTracker:
                 else:
                     self._exited_total += 1
 
-        # 未匹配候选优先尝试与休眠摘要重关联（复活红线：不直接继承删除授权）。
+        # 未匹配候选优先尝试与休眠摘要重关联（复活红线：不直接继承删除授权；续跟簇绝不建新轨）。
         for ci, cl in enumerate(candidates):
-            if ci in matched_cids:
+            if ci in matched_cids or cl.continuation_only:
                 continue
             revived = self._try_revive_dormant(cl, ts, orig)
             if revived:
@@ -886,4 +912,121 @@ def extract_shadow_candidates(
             )
         )
     out.sort(key=lambda c: (-c.point_count, int(c.point_indices[0])))
+    return out
+
+
+def extract_continuation_candidates(
+    pts_submap: np.ndarray,
+    diag: dict[str, object],
+    moving_preds: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+    existing_candidates: Sequence[ShadowClusterCandidate],
+    *,
+    cfg: ShadowTrackConfig | None = None,
+    cluster_voxel_m: float = 0.20,
+    min_points: int = 6,
+    long_static_hit_age_s: float = 1.5,
+) -> list[ShadowClusterCandidate]:
+    """仅在已确认 MOVING 轨迹预测门限内提取低开销续跟簇（剔除地面与长期静态屏障）。"""
+    if not moving_preds or pts_submap.shape[0] == 0:
+        return []
+    c = cfg if cfg is not None else ShadowTrackConfig()
+    cur_valid = np.asarray(diag["cur_valid"], dtype=bool)
+    true_ground = np.asarray(diag["true_ground"], dtype=bool)
+    barrier = np.asarray(diag["barrier_mask"], dtype=bool)
+    free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
+    if "oldest_hit_age_s" in diag:
+        hit_age = np.asarray(diag["oldest_hit_age_s"], dtype=np.float32)
+        long_static = barrier & (free_votes == 0) & (hit_age >= float(long_static_hit_age_s))
+    else:
+        hit_votes = np.asarray(diag["hit_votes"], dtype=np.int16)
+        long_static = barrier & (free_votes == 0) & (hit_votes >= 5)
+
+    # 仅保留位于任一已确认 MOVING 轨迹局部预测球内的非地面非长期静态点，避免全图重聚类。
+    base_ok = cur_valid & (~true_ground) & (~long_static)
+    if existing_candidates:
+        used = np.zeros(pts_submap.shape[0], dtype=bool)
+        for ec in existing_candidates:
+            used[ec.point_indices] = True
+        base_ok = base_ok & (~used)
+    base_idx = np.flatnonzero(base_ok)
+    if base_idx.size < min_points:
+        return []
+    bp = pts_submap[base_idx]
+    near = np.zeros(base_idx.size, dtype=bool)
+    for _, pred_c, vel, ext in moving_preds:
+        rad = max(c.assoc_max_dist_m, 0.5 * float(np.linalg.norm(ext)) + 0.8) + 0.35 * float(np.linalg.norm(vel))
+        d2 = np.sum((bp - pred_c[None, :]) ** 2, axis=1)
+        near |= d2 <= (rad * rad)
+    cand_idx = base_idx[near]
+    if cand_idx.size < min_points:
+        return []
+
+    coords = np.floor(pts_submap[cand_idx] / max(0.05, float(cluster_voxel_m))).astype(np.int64)
+    shifted = coords + _AXIS_OFFSET
+    in_b = (
+        (shifted[:, 0] >= 0) & (shifted[:, 0] <= _AXIS_MASK)
+        & (shifted[:, 1] >= 0) & (shifted[:, 1] <= _AXIS_MASK)
+        & (shifted[:, 2] >= 0) & (shifted[:, 2] <= _AXIS_MASK)
+    )
+    cand_idx, coords, shifted = cand_idx[in_b], coords[in_b], shifted[in_b]
+    if cand_idx.size < min_points:
+        return []
+    keys = (shifted[:, 0] << (2 * _AXIS_BITS)) | (shifted[:, 1] << _AXIS_BITS) | shifted[:, 2]
+    uniq_keys, inv = np.unique(keys, return_inverse=True)
+    n_vox = uniq_keys.size
+    key_to_id = {int(k): i for i, k in enumerate(uniq_keys.tolist())}
+    parent = list(range(n_vox))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    first_pos = np.empty(n_vox, dtype=np.int64)
+    first_pos[inv[::-1]] = np.arange(inv.size - 1, -1, -1)
+    uc = coords[first_pos]
+    for vi in range(n_vox):
+        vx, vy, vz = int(uc[vi, 0]), int(uc[vi, 1]), int(uc[vi, 2])
+        for dx, dy, dz in _HALF_OFFSETS_26:
+            nx, ny, nz = vx + dx + _AXIS_OFFSET, vy + dy + _AXIS_OFFSET, vz + dz + _AXIS_OFFSET
+            if nx < 0 or nx > _AXIS_MASK or ny < 0 or ny > _AXIS_MASK or nz < 0 or nz > _AXIS_MASK:
+                continue
+            ni = key_to_id.get((nx << (2 * _AXIS_BITS)) | (ny << _AXIS_BITS) | nz)
+            if ni is not None:
+                ra, rb = _find(vi), _find(ni)
+                if ra != rb:
+                    parent[rb] = ra
+
+    roots = np.fromiter((_find(int(v)) for v in inv.tolist()), dtype=np.int64, count=inv.size)
+    order = np.argsort(roots, kind="mergesort")
+    sr = roots[order]
+    splits = np.flatnonzero(np.diff(sr)) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [sr.size]))
+
+    out: list[ShadowClusterCandidate] = []
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        grp = cand_idx[order[s:e]]
+        n_c = int(grp.size)
+        if n_c < min_points:
+            continue
+        p_c = pts_submap[grp]
+        ext = p_c.max(axis=0) - p_c.min(axis=0)
+        if max(float(ext[0]), float(ext[1])) > 14.0 or float(ext[2]) > 4.5:
+            continue
+        out.append(
+            ShadowClusterCandidate(
+                points=p_c,
+                center=p_c.mean(axis=0),
+                extent_xyz=np.maximum(ext, 0.15),
+                point_indices=grp,
+                deletable_mask=np.ones(n_c, dtype=bool),
+                seed_count=0,
+                weak_free_count=0,
+                point_count=n_c,
+                void_ratio=0.0,
+                continuation_only=True,
+            )
+        )
     return out

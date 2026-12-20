@@ -1,5 +1,6 @@
 // 薄 C ABI 封装：供 Python ctypes 零依赖验证、对齐单测与基准测速使用。
 #include "dynamic_tracker_core.hpp"
+#include "shadow_tracker_core.hpp"
 #include "spherical_occupancy_core.hpp"
 
 #include <algorithm>
@@ -196,6 +197,72 @@ int midterm_tracker_update_clusters(
     if (out_tracks && max_tracks > 0) {
         const size_t n_copy = std::min(max_tracks, snaps.size());
         std::memcpy(out_tracks, snaps.data(), n_copy * sizeof(midterm_track::DynamicTrackSnapshotC));
+    }
+    return 0;
+}
+
+void midterm_occ_set_policy(void *handle, int kf_retention_policy, int enable_shadow_candidates) {
+    if (!handle) return;
+    auto *core = static_cast<midterm_occ::SphericalOccupancyCore *>(handle);
+    core->set_kf_retention_policy(kf_retention_policy);
+    core->set_enable_shadow_candidates(enable_shadow_candidates != 0);
+}
+
+void *midterm_shadow_tracker_create(int enable_moving_continuation) {
+    midterm_shadow::ShadowConfig cfg;
+    cfg.enable_moving_continuation = (enable_moving_continuation != 0);
+    return new midterm_shadow::ShadowMidtermTrackerCore(cfg);
+}
+
+void midterm_shadow_tracker_destroy(void *handle) {
+    delete static_cast<midterm_shadow::ShadowMidtermTrackerCore *>(handle);
+}
+
+int midterm_occ_process_frame_adaptive(
+    void *occ_handle, void *shadow_handle,
+    int64_t frame_id, int64_t stamp_ns,
+    const double *R_w_l, const double *t_w_l,
+    const float *pts_lidar, size_t n_pts,
+    const uint8_t *support_mask_opt,
+    const double *support_height_opt,
+    const double *support_min_obj_h_opt,
+    const midterm_occ::SurfaceInput *surfaces, size_t n_surfaces,
+    uint8_t *out_dynamic_mask,
+    int64_t *out_evicted_ids, size_t max_evicted,
+    size_t *out_evicted_count,
+    size_t *out_split_count,
+    midterm_track::DynamicTrackSnapshotC *out_tracks, size_t max_tracks,
+    size_t *out_track_count) {
+    if (!occ_handle) return -1;
+    auto *core = static_cast<midterm_occ::SphericalOccupancyCore *>(occ_handle);
+    midterm_occ::BackwardResult bw;
+    core->process_frame(frame_id, stamp_ns, R_w_l, t_w_l, pts_lidar, n_pts,
+                        support_mask_opt, surfaces, n_surfaces, out_dynamic_mask,
+                        surfaces && n_surfaces > 0 ? &bw : nullptr,
+                        support_height_opt, support_min_obj_h_opt);
+    if (out_evicted_count) *out_evicted_count = bw.evicted_ids.size();
+    if (out_split_count) *out_split_count = bw.split_ids.size();
+    if (out_evicted_ids && max_evicted > 0) {
+        const size_t n_copy = std::min(max_evicted, bw.evicted_ids.size());
+        std::memcpy(out_evicted_ids, bw.evicted_ids.data(), n_copy * sizeof(int64_t));
+    }
+    if (shadow_handle) {
+        auto *sh = static_cast<midterm_shadow::ShadowMidtermTrackerCore *>(shadow_handle);
+        std::vector<midterm_occ::ShadowClusterCandidateC> cands = core->last_shadow_candidates();
+        if (sh->config().enable_moving_continuation) {
+            auto mpreds = sh->moving_predictions(stamp_ns);
+            if (!mpreds.empty()) {
+                core->extract_continuation_candidates(mpreds, sh->config().assoc_max_dist_m, cands);
+            }
+        }
+        auto snaps = sh->update(cands, stamp_ns, t_w_l, out_dynamic_mask, n_pts);
+        if (out_track_count) *out_track_count = snaps.size();
+        if (out_tracks && max_tracks > 0) {
+            const size_t n_copy = std::min(max_tracks, snaps.size());
+            std::memcpy(out_tracks, snaps.data(), n_copy * sizeof(midterm_track::DynamicTrackSnapshotC));
+        }
+    } else if (out_track_count) {
+        *out_track_count = 0;
     }
     return 0;
 }

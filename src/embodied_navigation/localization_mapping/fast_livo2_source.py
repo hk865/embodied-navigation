@@ -18,6 +18,7 @@ FAST_LIVO2_BUILD_PATCHES = (
     "0013-midterm-bridge-hooks.patch",
     "0015-midterm-dynamic-occupancy-hook.patch",
     "0016-midterm-surface-identity.patch",
+    "0017-midterm-adaptive-window-and-track.patch",
 )
 
 
