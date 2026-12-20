@@ -8,25 +8,18 @@ import numpy as np
 
 from embodied_navigation.localization_mapping.midterm_map import (
     MidtermSpatialMap,
+    MotionObservabilityVerdict,
     RawRayFrame,
+    ShadowClusterCandidate,
+    ShadowMidtermTracker,
+    ShadowTrackConfig,
+    ShadowTrackLifecycle,
     SphericalOccupancyConfig,
     SphericalOccupancyEngine,
     sensor_profile_preset,
 )
 from embodied_navigation.localization_mapping.midterm_map.shadow_tracker import (
-    MotionObservabilityVerdict,
-    ShadowClusterCandidate,
-    ShadowMidtermTracker,
-    ShadowTrackConfig,
-    ShadowTrackLifecycle,
     estimate_observable_cluster_motion,
-)
-from embodied_navigation.localization_mapping.midterm_map.spherical_occupancy import (
-    build_spherical_keyframe,
-)
-from embodied_navigation.localization_mapping.midterm_map.void_grid import (
-    SparseVoidGrid,
-    VoidGridConfig,
 )
 
 
@@ -241,48 +234,58 @@ class TestAdaptiveWindowAndShadowTrack(unittest.TestCase):
         self.assertLess(span_f, 4.0)
         self.assertGreaterEqual(span_m, 6.0)
 
-    def test_07_void_grid_sufficiency_static_lock_parked_expiry_and_caps(self) -> None:
-        """VoidGrid：单帧不确认空域；3 独立帧+6 邻域才确认；静态墙免疫；停车超时退出当前空域；受硬上限保护。"""
-        prof = sensor_profile_preset("os1_32")
-        occ_cfg = SphericalOccupancyConfig(profile=prof)
-        vg = SparseVoidGrid(VoidGridConfig(
-            voxel_size_m=0.5, max_voxels=8000, min_void_obs=3, min_void_span_s=0.30,
-            min_neighbor_support=4, min_neighbor_void_obs=2,
-            continuous_hit_parked_s=2.0, min_kf_update_dt_s=0.20, ray_stride_u=1,
-        ))
-        ys = np.linspace(-6.0, 6.0, 120)
-        zs = np.linspace(-2.5, 2.5, 32)
-        yy, zz = np.meshgrid(ys, zs, indexing="xy")
-        far_wall = np.column_stack((np.full(yy.size, 14.0), yy.ravel(), zz.ravel())).astype(np.float32)
+    def test_07_instance_point_track_ids_and_occupied_voxels(self) -> None:
+        """实例导出：SUSPECT 仅输出 candidate_track_ids 与占据体素，MOVING 同步输出 point_track_ids，COASTING 清空当前点。"""
+        tracker = ShadowMidtermTracker(ShadowTrackConfig(occupancy_voxel_m=0.20))
+        bg_pad = 20
 
-        # 第 1 帧观测后绝不能确认空域。
-        kf0 = build_spherical_keyframe(0, 0, _pose(), far_wall, prof)
-        vg.update_from_keyframe(kf0, far_wall, prof, occ_cfg)
-        probe_air = np.array([[6.0, 0.0, 0.0]], dtype=np.float64)
-        probe_wall = np.array([[14.0, 0.0, 0.0]], dtype=np.float64)
-        self.assertFalse(bool(vg.query_void_mask(probe_air, 0)[0]))
-        self.assertFalse(bool(vg.query_void_mask(probe_wall, 0)[0]))
+        # 第 0 帧（SUSPECT）：仅 candidate_track_ids 与快照 occupied_voxel_keys 有效，point_track_ids 全 -1。
+        pts0 = _make_box_pts(np.array([8.0, 0.0, 0.9]), (1.6, 3.6, 1.4))
+        idx0 = np.arange(bg_pad, bg_pad + pts0.shape[0], dtype=np.int64)
+        c0 = ShadowClusterCandidate(
+            points=pts0, center=pts0.mean(axis=0),
+            extent_xyz=np.maximum(pts0.max(axis=0) - pts0.min(axis=0), 0.15),
+            point_indices=idx0, deletable_mask=np.ones(pts0.shape[0], dtype=bool),
+            seed_count=8, weak_free_count=10, point_count=pts0.shape[0], void_ratio=0.20,
+        )
+        out0 = tracker.update([c0], 0, n_pts=bg_pad + pts0.shape[0], sensor_origin=np.zeros(3))
+        self.assertEqual(len(out0.active_snapshots), 1)
+        snap0 = out0.active_snapshots[0]
+        tid = snap0.track_id
+        self.assertEqual(snap0.lifecycle, ShadowTrackLifecycle.SUSPECT)
+        self.assertTrue(np.all(out0.point_track_ids == -1))
+        self.assertTrue(np.all(out0.candidate_track_ids[:bg_pad] == -1))
+        self.assertTrue(np.all(out0.candidate_track_ids[idx0] == tid))
+        self.assertEqual(snap0.point_indices.tolist(), idx0.tolist())
+        self.assertGreater(len(snap0.occupied_voxel_keys), 5)
 
-        # 3 个独立帧（0 / 0.25 / 0.50 s）后，6 m 处空气确认空域，14 m 静态墙始终锁定免疫。
-        for k in (1, 2):
-            ts = k * 250_000_000
-            kf = build_spherical_keyframe(k, ts, _pose(), far_wall, prof)
-            vg.update_from_keyframe(kf, far_wall, prof, occ_cfg)
-        self.assertTrue(bool(vg.query_void_mask(probe_air, 500_000_000)[0]))
-        self.assertFalse(bool(vg.query_void_mask(probe_wall, 500_000_000)[0]))
-        self.assertLessEqual(vg.voxel_count, 8000)
+        # 持续移动升为 MOVING：point_track_ids 与 confirmed_delete_mask 严格一一对应，且保持同一实例 tid。
+        out_m = out0
+        for k in range(1, 10):
+            pts_k = _make_box_pts(np.array([8.0, 0.12 * k, 0.9]), (1.6, 3.6, 1.4))
+            idx_k = np.arange(bg_pad, bg_pad + pts_k.shape[0], dtype=np.int64)
+            ck = ShadowClusterCandidate(
+                points=pts_k, center=pts_k.mean(axis=0),
+                extent_xyz=np.maximum(pts_k.max(axis=0) - pts_k.min(axis=0), 0.15),
+                point_indices=idx_k, deletable_mask=np.ones(pts_k.shape[0], dtype=bool),
+                seed_count=8, weak_free_count=10, point_count=pts_k.shape[0], void_ratio=0.20,
+            )
+            out_m = tracker.update([ck], k * 100_000_000, n_pts=bg_pad + pts_k.shape[0], sensor_origin=np.zeros(3))
+        snap_m = out_m.active_snapshots[0]
+        self.assertEqual(snap_m.track_id, tid)
+        self.assertEqual(snap_m.lifecycle, ShadowTrackLifecycle.MOVING)
+        self.assertTrue(np.array_equal(out_m.point_track_ids >= 0, out_m.confirmed_delete_mask))
+        self.assertTrue(np.all(out_m.point_track_ids[:bg_pad] == -1))
+        self.assertTrue(np.all(out_m.point_track_ids[bg_pad:] == tid))
+        self.assertGreater(len(snap_m.occupied_voxel_keys), 5)
 
-        # 物体停在 6 m 处超过 continuous_hit_parked_s=2.0 s，必须退出当前可判动空域。
-        parked_pts = np.vstack([far_wall, np.array([[6.0, 0.0, 0.0]], dtype=np.float32)])
-        kf_p1 = build_spherical_keyframe(3, 1_000_000_000, _pose(), parked_pts, prof)
-        vg.update_from_keyframe(kf_p1, parked_pts, prof, occ_cfg)
-        self.assertTrue(bool(vg.query_void_mask(probe_air, 1_000_000_000)[0]))
-        self.assertFalse(bool(vg.query_void_mask(probe_air, 3_500_000_000)[0]))
-
-        # 硬容量上限验证：超 max_voxels 时必须严格裁剪。
-        vg_cap = SparseVoidGrid(VoidGridConfig(voxel_size_m=0.5, max_voxels=120, ray_stride_u=1))
-        vg_cap.update_from_keyframe(kf0, far_wall, prof, occ_cfg)
-        self.assertLessEqual(vg_cap.voxel_count, 120)
+        # 空观测进入 COASTING：不残留旧帧 point_indices 与 occupied_voxel_keys。
+        out_c = tracker.update([], 1_000_000_000, n_pts=bg_pad, sensor_origin=np.zeros(3))
+        self.assertEqual(out_c.active_snapshots[0].lifecycle, ShadowTrackLifecycle.COASTING)
+        self.assertEqual(out_c.active_snapshots[0].point_indices.size, 0)
+        self.assertEqual(out_c.active_snapshots[0].occupied_voxel_keys, ())
+        self.assertTrue(np.all(out_c.point_track_ids == -1))
+        self.assertTrue(np.all(out_c.candidate_track_ids == -1))
 
     def test_08_moving_continuation_and_wall_bloat_rejection(self) -> None:
         """已确认 MOVING 可跨窗续跟零穿空目标，但尺寸膨胀 >45%（贴墙粘连）必须拒绝吸收。"""
@@ -294,8 +297,9 @@ class TestAdaptiveWindowAndShadowTrack(unittest.TestCase):
             pts = _make_box_pts(np.array([10.0, pos_y, 0.8]), (1.8, 4.0, 1.5))
             out = tracker.update([_cand(pts, void_ratio=0.15)], k * 100_000_000, n_pts=pts.shape[0], sensor_origin=np.zeros(3))
         self.assertEqual(out.active_snapshots[0].lifecycle, ShadowTrackLifecycle.MOVING)
+        tid = out.active_snapshots[0].track_id
 
-        # 帧 10：目标继续移动但当前帧穿空归零，作为 continuation_only 簇应成功续跟并输出消除掩码。
+        # 帧 10：目标继续移动但当前帧穿空归零，作为 continuation_only 簇应成功续跟并输出消除掩码与同一实例 ID。
         pos_y += 0.12
         pts_cont = _make_box_pts(np.array([10.0, pos_y, 0.8]), (1.8, 4.0, 1.5))
         c_cont = ShadowClusterCandidate(
@@ -308,6 +312,7 @@ class TestAdaptiveWindowAndShadowTrack(unittest.TestCase):
         )
         out_c = tracker.update([c_cont], 1_000_000_000, n_pts=pts_cont.shape[0], sensor_origin=np.zeros(3))
         self.assertTrue(np.any(out_c.confirmed_delete_mask))
+        self.assertTrue(np.all(out_c.point_track_ids == tid))
 
         # 帧 11：若续跟簇粘连长墙尺寸暴涨至 10 m（膨胀 >45%），必须拒绝吸收、不输出吞墙掩码。
         pts_wall = _make_box_pts(np.array([10.0, pos_y + 0.1, 0.8]), (1.8, 10.5, 2.5))
@@ -321,6 +326,7 @@ class TestAdaptiveWindowAndShadowTrack(unittest.TestCase):
         )
         out_w = tracker.update([c_wall], 1_100_000_000, n_pts=pts_wall.shape[0], sensor_origin=np.zeros(3))
         self.assertFalse(np.any(out_w.confirmed_delete_mask))
+        self.assertTrue(np.all(out_w.point_track_ids == -1))
 
 
 if __name__ == "__main__":

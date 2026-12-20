@@ -2,7 +2,7 @@
 
 `localization_mapping` 是七层架构中的定位建图层：把 FAST-LIVO2 前端的关键帧变成回环闭合/先验地图重定位后的 map→odom 修正，并提供纯 CPU 的语义点层与只读查询。它不包含 FAST-LIVO2 算法本体（在 `third_party/fast_livo2`），也不做规划、控制或任务状态机。
 
-中端地图和原生构建入口更新于 2026-12-19（`fix/midterm-surface-lifecycle`，父提交 `e7cadb7`）。其余条目沿用 2026-11-20 的 `refactor/06-clean-base @ 5b880b2` 盘点。
+中端地图和原生构建入口更新于 2026-12-20（`feat/slam-midterm-dynamic-track`，汇总 Wave 1–2A 干净基座、多时间尺度窗口、`ShadowMidtermTracker` 逐点实例 ID 导出与 `0013/0015/0016/0017` 补丁链；完整设计脉络与跨分支联动见 [wave2a-dynamic-occupancy-and-track.md](../../../docs/design/wave2a-dynamic-occupancy-and-track.md)）。其余条目沿用 2026-11-20 的 `refactor/06-clean-base @ 5b880b2` 盘点。
 
 ### 动态面与视觉点的交接
 
@@ -41,8 +41,8 @@ src/embodied_navigation/localization_mapping/
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、数据流、文件清单、测试与配置注意。 | — |
 | [__init__.py](__init__.py) | 模块 docstring（1 行），无重导出、无副作用。 | 无 |
-| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并依次应用 `0011`、`0012`、`0013`、`0015`、`0016`，写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
-| [midterm_map/](midterm_map/__init__.py) | Wave 1 中端局部时空地图底座：热/温/冷帧缓存、子图 `pose_seq`、双缓冲通道、三类核心查法（跨叶支撑、物理误差死区射线遍历、锚点保护共视反查）与 Agent 预留只读槽位。 | `MidtermSpatialMap`、`FrameCache`、`HotMapDoubleBuffer`、`query_cross_leaf_support`、`trace_ordered_rays`、`query_covisible_keyframes` |
+| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并依次应用 `0011`、`0012`、`0013`、`0015`、`0016`、`0017`，写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [midterm_map/](midterm_map/__init__.py) | Wave 1–2A 中端局部时空地图底座：热/温/冷帧缓存、双向面元-视觉绑定、双缓冲通道、四态多时间尺度球面占据、早介入可观测子空间 `ShadowMidtermTracker`（含逐点 `point_track_ids` / `candidate_track_ids` 与 3D 占据体素键导出）。 | `MidtermSpatialMap`、`SphericalOccupancyEngine`、`ShadowMidtermTracker`、`HotMapDoubleBuffer`、`query_cross_leaf_support`、`trace_ordered_rays`、`query_covisible_keyframes` |
 | [backend/README.md](backend/README.md) | 后端子模块文档：坐标约定、spool 数据流、配置加载、逐文件职责。 | — |
 | [backend/__init__.py](backend/__init__.py) | 后端包 docstring（6 行），说明只 `node` 依赖 ROS、后端不写前端 odometry。 | 无 |
 | [backend/backend.py](backend/backend.py) | 后端核心：建图（关键帧、回环、位姿图优化）与先验地图重定位，产出 `C = T_world_odom`。 | `BackendConfig`（含 `from_dict`/`from_json` 严格加载与 `anisotropic_information`）、`information`、`SlamBackend.ingest/save_map/T_world_odom` |

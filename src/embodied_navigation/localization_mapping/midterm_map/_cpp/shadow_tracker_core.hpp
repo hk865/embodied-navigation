@@ -430,13 +430,15 @@ class ShadowMidtermTrackerCore {
         return out;
     }
 
-    // 更新跟踪器并按确认 MOVING 轨迹直接将对应簇点叠加进 out_dynamic_mask（可选），返回确认运动快照。
+    // 更新跟踪器并按确认 MOVING 轨迹叠加 out_dynamic_mask，可选导出逐点确认实例 ID 与候选实例 ID（-1 为未跟踪）。
     std::vector<midterm_track::DynamicTrackSnapshotC> update(
         const std::vector<midterm_occ::ShadowClusterCandidateC> &cands,
         int64_t stamp_ns,
         const double sensor_origin[3],
         uint8_t *out_dynamic_mask,
-        size_t n_pts) {
+        size_t n_pts,
+        int32_t *out_point_track_ids = nullptr,
+        int32_t *out_candidate_track_ids = nullptr) {
         // 清理过期抑制区与休眠摘要。
         const int64_t keep_sup_ns = static_cast<int64_t>(cfg_.rebirth_suppress_s * 1e9);
         suppress_.erase(
@@ -538,9 +540,14 @@ class ShadowMidtermTrackerCore {
         }
 
         // 未匹配非续跟候选尝试复活休眠摘要或新建 SUSPECT。
+        std::vector<std::pair<int32_t, size_t>> all_pairs = pairs;
         for (size_t ci = 0; ci < cands.size(); ++ci) {
             if (matched_c[ci] || cands[ci].continuation_only) continue;
-            if (try_revive_dormant(cands[ci], stamp_ns, sensor_origin)) continue;
+            const int32_t revived_tid = try_revive_dormant(cands[ci], stamp_ns, sensor_origin);
+            if (revived_tid > 0) {
+                all_pairs.emplace_back(revived_tid, ci);
+                continue;
+            }
             if (is_suppressed(cands[ci].center) && cands[ci].void_ratio < 0.25) continue;
             if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) {
                 int32_t victim = -1;
@@ -574,17 +581,33 @@ class ShadowMidtermTrackerCore {
             rec.void_frames = (cands[ci].void_ratio > 0.0) ? 1 : 0;
             rec.last_void_ns = (cands[ci].void_ratio > 0.0) ? stamp_ns : -1;
             rec.n_eff = 1.0;
-            active_.emplace(rec.track_id, std::move(rec));
+            const int32_t born_tid = rec.track_id;
+            active_.emplace(born_tid, std::move(rec));
+            all_pairs.emplace_back(born_tid, ci);
         }
 
-        // 将确认 MOVING 轨迹对应的当前簇点写入输出动态掩码。
-        if (out_dynamic_mask) {
+        // 写出逐点确认动态掩码及逐点实例 ID（-1 表示非跟踪/静态）。
+        if (out_point_track_ids) std::fill(out_point_track_ids, out_point_track_ids + n_pts, -1);
+        if (out_candidate_track_ids) std::fill(out_candidate_track_ids, out_candidate_track_ids + n_pts, -1);
+        if (out_candidate_track_ids) {
+            for (const auto &pr : all_pairs) {
+                if (active_.find(pr.first) == active_.end()) continue;
+                const auto &cl = cands[pr.second];
+                for (uint32_t pi : cl.point_indices) {
+                    if (pi < n_pts) out_candidate_track_ids[pi] = pr.first;
+                }
+            }
+        }
+        if (out_dynamic_mask || out_point_track_ids) {
             for (const auto &pr : pairs) {
                 auto it = active_.find(pr.first);
                 if (it == active_.end() || it->second.lifecycle != Lifecycle::Moving) continue;
                 const auto &cl = cands[pr.second];
                 for (uint32_t pi : cl.point_indices) {
-                    if (pi < n_pts) out_dynamic_mask[pi] = 1;
+                    if (pi < n_pts) {
+                        if (out_dynamic_mask) out_dynamic_mask[pi] = 1;
+                        if (out_point_track_ids) out_point_track_ids[pi] = pr.first;
+                    }
                 }
             }
         }
@@ -675,7 +698,7 @@ class ShadowMidtermTrackerCore {
         }
     }
 
-    bool try_revive_dormant(const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {
+    int32_t try_revive_dormant(const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {
         int32_t best_id = -1;
         double best_d = cfg_.dormant_revive_dist_m;
         for (const auto &kv : dormant_) {
@@ -685,10 +708,10 @@ class ShadowMidtermTrackerCore {
             const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
             if (d <= best_d) { best_d = d; best_id = kv.first; }
         }
-        if (best_id < 0) return false;
+        if (best_id < 0) return -1;
         const DormantRec d = dormant_.at(best_id);
         dormant_.erase(best_id);
-        if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) return false;
+        if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) return -1;
         TrackRec rec;
         rec.track_id = best_id;
         rec.lifecycle = Lifecycle::Suspect; // 复活红线：不得直接继承删除授权。
@@ -710,7 +733,7 @@ class ShadowMidtermTrackerCore {
         rec.n_eff = 1.0;
         rec.ever_confirmed_moving = d.ever_confirmed_moving;
         active_.emplace(best_id, std::move(rec));
-        return true;
+        return best_id;
     }
 
     void update_matched(TrackRec &rec, const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {

@@ -218,7 +218,7 @@ void midterm_shadow_tracker_destroy(void *handle) {
     delete static_cast<midterm_shadow::ShadowMidtermTrackerCore *>(handle);
 }
 
-int midterm_occ_process_frame_adaptive(
+int midterm_occ_process_frame_adaptive_with_ids(
     void *occ_handle, void *shadow_handle,
     int64_t frame_id, int64_t stamp_ns,
     const double *R_w_l, const double *t_w_l,
@@ -228,6 +228,8 @@ int midterm_occ_process_frame_adaptive(
     const double *support_min_obj_h_opt,
     const midterm_occ::SurfaceInput *surfaces, size_t n_surfaces,
     uint8_t *out_dynamic_mask,
+    int32_t *out_point_track_ids,
+    int32_t *out_candidate_track_ids,
     int64_t *out_evicted_ids, size_t max_evicted,
     size_t *out_evicted_count,
     size_t *out_split_count,
@@ -255,16 +257,41 @@ int midterm_occ_process_frame_adaptive(
                 core->extract_continuation_candidates(mpreds, sh->config().assoc_max_dist_m, cands);
             }
         }
-        auto snaps = sh->update(cands, stamp_ns, t_w_l, out_dynamic_mask, n_pts);
+        auto snaps = sh->update(cands, stamp_ns, t_w_l, out_dynamic_mask, n_pts,
+                                out_point_track_ids, out_candidate_track_ids);
         if (out_track_count) *out_track_count = snaps.size();
         if (out_tracks && max_tracks > 0) {
             const size_t n_copy = std::min(max_tracks, snaps.size());
             std::memcpy(out_tracks, snaps.data(), n_copy * sizeof(midterm_track::DynamicTrackSnapshotC));
         }
-    } else if (out_track_count) {
-        *out_track_count = 0;
+    } else {
+        if (out_point_track_ids) std::fill(out_point_track_ids, out_point_track_ids + n_pts, -1);
+        if (out_candidate_track_ids) std::fill(out_candidate_track_ids, out_candidate_track_ids + n_pts, -1);
+        if (out_track_count) *out_track_count = 0;
     }
     return 0;
+}
+
+int midterm_occ_process_frame_adaptive(
+    void *occ_handle, void *shadow_handle,
+    int64_t frame_id, int64_t stamp_ns,
+    const double *R_w_l, const double *t_w_l,
+    const float *pts_lidar, size_t n_pts,
+    const uint8_t *support_mask_opt,
+    const double *support_height_opt,
+    const double *support_min_obj_h_opt,
+    const midterm_occ::SurfaceInput *surfaces, size_t n_surfaces,
+    uint8_t *out_dynamic_mask,
+    int64_t *out_evicted_ids, size_t max_evicted,
+    size_t *out_evicted_count,
+    size_t *out_split_count,
+    midterm_track::DynamicTrackSnapshotC *out_tracks, size_t max_tracks,
+    size_t *out_track_count) {
+    return midterm_occ_process_frame_adaptive_with_ids(
+        occ_handle, shadow_handle, frame_id, stamp_ns, R_w_l, t_w_l, pts_lidar, n_pts,
+        support_mask_opt, support_height_opt, support_min_obj_h_opt, surfaces, n_surfaces,
+        out_dynamic_mask, nullptr, nullptr, out_evicted_ids, max_evicted,
+        out_evicted_count, out_split_count, out_tracks, max_tracks, out_track_count);
 }
 
 } // extern "C"

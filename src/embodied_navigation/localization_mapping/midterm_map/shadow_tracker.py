@@ -125,11 +125,13 @@ class ShadowTrackConfig:
     continuation_max_ext_ratio: float = 0.45
     continuation_max_xy_scale: float = 1.35
     continuation_min_xy_cap_m: float = 6.0
+    # 实例占据空间导出的 3D 体素分辨率（米）。
+    occupancy_voxel_m: float = 0.20
 
 
 @dataclass(frozen=True)
 class ShadowTrackSnapshot:
-    """单帧旁路 Track 对外只读快照。"""
+    """单帧旁路 Track 对外只读快照（含当前帧点索引与 3D 占据体素键）。"""
 
     track_id: int
     stamp_ns: int
@@ -140,11 +142,13 @@ class ShadowTrackSnapshot:
     ever_confirmed_moving: bool
     emits_delete_mask: bool
     evidence: ShadowEvidence
+    point_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    occupied_voxel_keys: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
 class ShadowStepOutput:
-    """旁路 Track 单帧输出：掩码仅用于离线评估对比，绝不回写引擎。"""
+    """旁路 Track 单帧输出：含逐点实例 ID 掩码（-1 为未跟踪/静态，>=1 为 Track ID）。"""
 
     candidate_mask: np.ndarray
     confirmed_delete_mask: np.ndarray
@@ -152,6 +156,8 @@ class ShadowStepOutput:
     dormant_count: int
     exited_count: int
     suppressed_rebirths: int
+    point_track_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    candidate_track_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
 
 
 def _uniform_subsample(pts: np.ndarray, max_points: int) -> np.ndarray:
@@ -564,8 +570,9 @@ class ShadowMidtermTracker:
         for ci, cl in enumerate(candidates):
             if ci in matched_cids or cl.continuation_only:
                 continue
-            revived = self._try_revive_dormant(cl, ts, orig)
-            if revived:
+            revived_tid = self._try_revive_dormant(cl, ts, orig)
+            if revived_tid is not None:
+                tid_to_cid[revived_tid] = ci
                 continue
             if self._is_suppressed(cl.center, ts) and cl.void_ratio < 0.25:
                 self._suppressed_rebirths += 1
@@ -604,18 +611,34 @@ class ShadowMidtermTracker:
                 cov_pos_trace=0.1,
                 evidence=ev,
             )
+            tid_to_cid[tid] = ci
 
-        # 生成纯观测输出掩码（仅 MOVING 态且允许删除的点进入 confirmed_delete_mask）。
+        # 生成逐点掩码与实例 ID 映射（point_track_ids 仅含确认 MOVING 点，candidate_track_ids 含全部活跃观测簇）。
         cand_mask = np.zeros(n_pts, dtype=bool)
         del_mask = np.zeros(n_pts, dtype=bool)
+        point_track_ids = np.full(n_pts, -1, dtype=np.int32)
+        candidate_track_ids = np.full(n_pts, -1, dtype=np.int32)
         for cl in candidates:
             cand_mask[cl.point_indices] = True
+        vox_m = max(0.05, float(cfg.occupancy_voxel_m))
+        tid_pts_idx: dict[int, np.ndarray] = {}
+        tid_voxels: dict[int, tuple[tuple[int, int, int], ...]] = {}
         for tid, ci in tid_to_cid.items():
             rec = self._active.get(tid)
-            if rec is not None and rec.lifecycle == ShadowTrackLifecycle.MOVING:
-                cl = candidates[ci]
-                del_mask[cl.point_indices[cl.deletable_mask]] = True
+            if rec is None:
+                continue
+            cl = candidates[ci]
+            candidate_track_ids[cl.point_indices] = tid
+            tid_pts_idx[tid] = cl.point_indices.astype(np.int64, copy=True)
+            if cl.points.shape[0] > 0:
+                vc = np.unique(np.floor(cl.points / vox_m).astype(np.int64), axis=0)
+                tid_voxels[tid] = tuple((int(r[0]), int(r[1]), int(r[2])) for r in vc.tolist())
+            if rec.lifecycle == ShadowTrackLifecycle.MOVING:
+                del_idx = cl.point_indices[cl.deletable_mask]
+                del_mask[del_idx] = True
+                point_track_ids[del_idx] = tid
 
+        empty_idx = np.zeros(0, dtype=np.int64)
         snaps = tuple(
             ShadowTrackSnapshot(
                 track_id=tid,
@@ -627,28 +650,39 @@ class ShadowMidtermTracker:
                 ever_confirmed_moving=rec.evidence.ever_confirmed_moving,
                 emits_delete_mask=(rec.lifecycle == ShadowTrackLifecycle.MOVING),
                 evidence=rec.evidence,
+                point_indices=tid_pts_idx.get(tid, empty_idx),
+                occupied_voxel_keys=tid_voxels.get(tid, ()),
             )
             for tid, rec in sorted(self._active.items())
         )
-        return ShadowStepOutput(cand_mask, del_mask, snaps, len(self._dormant), self._exited_total, self._suppressed_rebirths)
+        return ShadowStepOutput(
+            cand_mask,
+            del_mask,
+            snaps,
+            len(self._dormant),
+            self._exited_total,
+            self._suppressed_rebirths,
+            point_track_ids=point_track_ids,
+            candidate_track_ids=candidate_track_ids,
+        )
 
     def _try_revive_dormant(
         self,
         cl: ShadowClusterCandidate,
         ts: int,
         orig: np.ndarray | None,
-    ) -> bool:
+    ) -> int | None:
         best_tid, best_d = None, self.config.dormant_revive_dist_m
         for tid, d in self._dormant.items():
             dist = float(np.linalg.norm(cl.center - d.center))
             if dist <= best_d:
                 best_d, best_tid = dist, tid
         if best_tid is None:
-            return False
+            return None
         d = self._dormant.pop(best_tid)
         if len(self._active) >= self.config.max_active_tracks:
             self._exited_total += 1
-            return False
+            return None
         # 复活红线：保留身份与 ever_confirmed_moving，但强制退回 SUSPECT，需新鲜观测再授权。
         ev = ShadowEvidence(
             void_frames=1 if cl.void_ratio > 0.0 else 0,
@@ -677,7 +711,7 @@ class ShadowMidtermTracker:
             cov_pos_trace=0.2,
             evidence=ev,
         )
-        return True
+        return best_tid
 
     def _update_matched(
         self,

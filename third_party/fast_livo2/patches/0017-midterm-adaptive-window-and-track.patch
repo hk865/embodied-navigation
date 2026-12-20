@@ -1,582 +1,9 @@
---- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-+++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-@@ -216,6 +216,11 @@
- struct Config {
-     ProjectionProfile profile;
-     int max_keyframes = 10;
-+    // 关键帧留存策略：0=fifo（兼容基线），1=multiscale（三层等预算留存）。
-+    int kf_retention_policy = 0;
-+    double ms_recent_s = 0.5;
-+    double ms_mid_s = 3.0;
-+    double ms_far_s = 12.0;
-     int64_t kf_min_dt_ns = 250000000LL;
-     double kf_min_trans_m = 0.30;
-     double kf_min_rot_deg = 5.0;
-@@ -264,6 +269,32 @@
-     double support_max_tilt_deg = 35.0;
-     double support_plane_tol_m = 0.12;
-     bool adaptive_support_tol = true;
-+    // Step 2/3T：早期旁路候选簇与安全续跟参数（默认关闭保持原 C ABI 逐点兼容）。
-+    bool enable_shadow_candidates = false;
-+    int shadow_min_seeds = 3;
-+    int shadow_min_weak_free = 6;
-+    double long_static_hit_age_s = 1.5;
-+};
-+
-+struct ShadowClusterCandidateC {
-+    double center[3] = {0.0, 0.0, 0.0};
-+    double extent_xyz[3] = {0.15, 0.15, 0.15};
-+    int seed_count = 0;
-+    int weak_free_count = 0;
-+    int point_count = 0;
-+    double void_ratio = 0.0;
-+    uint32_t first_point_idx = 0;
-+    bool continuation_only = false;
-+    std::vector<uint32_t> point_indices;
-+    // 均匀降采样上限 96 点（扁平 3*K），供可观测子空间刚体运动检验使用。
-+    std::vector<double> icp_pts;
-+};
-+
-+struct MovingTrackPredC {
-+    int32_t track_id = 0;
-+    double pred_center[3] = {0.0, 0.0, 0.0};
-+    double velocity[3] = {0.0, 0.0, 0.0};
-+    double extent_xyz[3] = {0.15, 0.15, 0.15};
- };
- 
- struct DynamicClusterC {
-@@ -592,8 +623,11 @@
-     }
- 
-     const Config &config() const noexcept { return cfg_; }
-+    void set_kf_retention_policy(int policy) noexcept { cfg_.kf_retention_policy = policy; }
-+    void set_enable_shadow_candidates(bool enabled) noexcept { cfg_.enable_shadow_candidates = enabled; }
-     size_t keyframe_count() const noexcept { return keyframes_.size(); }
-     const std::vector<DynamicClusterC> &last_dynamic_clusters() const noexcept { return last_clusters_; }
-+    const std::vector<ShadowClusterCandidateC> &last_shadow_candidates() const noexcept { return last_shadow_cands_; }
- 
-     // 若开启自适应标定且尚未完成，则由首帧实测点云自动标定投影轮廓。
-     bool ensure_calibrated(const float *pts_lidar, size_t n_pts) {
-@@ -617,6 +651,7 @@
-         has_near_ = false;
-         states_.clear();
-         last_clusters_.clear();
-+        last_shadow_cands_.clear();
-     }
- 
-     // 处理单帧：输入雷达系点云与传感器位姿，输出逐点动态掩码、完整动态簇及活跃面元演进结果。
-@@ -631,6 +666,7 @@
-                        const double *support_min_obj_h_opt = nullptr) {
-         std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
-         last_clusters_.clear();
-+        last_shadow_cands_.clear();
-         if (!profile_calibrated_ && n_pts >= 64)
-             ensure_calibrated(pts_lidar, n_pts);
- 
-@@ -659,6 +695,11 @@
-         cur_wz_.resize(n_pts);
-         seed_mask_.assign(n_pts, 0);
-         barrier_mask_.assign(n_pts, 0);
-+        if (cfg_.enable_shadow_candidates) {
-+            weak_free_mask_.assign(n_pts, 0);
-+            long_static_mask_.assign(n_pts, 0);
-+            true_ground_mask_.assign(n_pts, 0);
-+        }
- 
-         std::vector<float> &dmap = cur_kf.depth;
-         const float inf = std::numeric_limits<float>::infinity();
-@@ -727,6 +768,8 @@
-             const double el_span_inv = static_cast<double>(h) / (prof.el_max_deg - prof.el_min_deg);
-             const double az_span_inv = static_cast<double>(w) / (prof.az_max_deg - prof.az_min_deg);
-             bool any_raw_seed = false;
-+            bool any_weak_free = false;
-+            const int64_t long_static_age_ns = static_cast<int64_t>(cfg_.long_static_hit_age_s * 1e9);
-             for (size_t i = 0; i < n_pts; ++i) {
-                 if (!cur_ok_[i] || cur_r_[i] < static_cast<float>(cfg_.min_range))
-                     continue;
-@@ -736,6 +779,7 @@
-                 const double wy = cur_wy_[i];
-                 const double wz = cur_wz_[i];
-                 int fv = 0, hv = 0;
-+                int64_t oldest_hit_ns = -1;
-                 double llr = 0.0;
-                 const int n_hist = static_cast<int>(hist.size());
-                 for (int hi = 0; hi < n_hist; ++hi) {
-@@ -804,6 +848,8 @@
-                     }
-                     if (is_hit) {
-                         ++hv;
-+                        if (oldest_hit_ns < 0)
-+                            oldest_hit_ns = kf->stamp_ns;
-                         llr += cfg_.sprt_l_hit;
-                     }
-                     // SPRT 精确上下界早停：剩余关键帧即使全 FREE 或全 HIT 也无法改变种子与屏障判定时提前退出。
-@@ -812,9 +858,13 @@
-                         const double rem = static_cast<double>(n_hist - 1 - hi);
-                         const double hi_llr = llr + rem * cfg_.sprt_l_free;
-                         const double lo_llr = llr + rem * cfg_.sprt_l_hit;
--                        if (lo_llr >= t_dyn && lo_llr > cfg_.sprt_t_static)
-+                        const bool wf_settled = !cfg_.enable_shadow_candidates ||
-+                                                (fv >= 2 && lo_llr > 0.0) ||
-+                                                (hi_llr <= 0.0) ||
-+                                                (fv + (n_hist - 1 - hi) < 2);
-+                        if (wf_settled && lo_llr >= t_dyn && lo_llr > cfg_.sprt_t_static)
-                             break;
--                        if (hi_llr < t_dyn && (hi_llr <= cfg_.sprt_t_static || lo_llr > cfg_.sprt_t_static))
-+                        if (wf_settled && hi_llr < t_dyn && (hi_llr <= cfg_.sprt_t_static || lo_llr > cfg_.sprt_t_static))
-                             break;
-                     }
-                 }
-@@ -837,6 +887,16 @@
-                     if (hv >= 3 && fv == 0)
-                         barrier_mask_[i] = 1;
-                 }
-+                if (cfg_.enable_shadow_candidates) {
-+                    if (fv >= 2 && llr > 0.0) {
-+                        weak_free_mask_[i] = 1;
-+                        any_weak_free = true;
-+                    }
-+                    if (barrier_mask_[i] && fv == 0 && oldest_hit_ns >= 0 &&
-+                        (stamp_ns - oldest_hit_ns) >= long_static_age_ns) {
-+                        long_static_mask_[i] = 1;
-+                    }
-+                }
-             }
- 
-             if (any_raw_seed)
-@@ -848,7 +908,7 @@
-                     if (seed_mask_[i]) { any_seed = true; break; }
-                 }
-             }
--            if (cfg_.enable_cluster_voting && any_seed) {
-+            if (cfg_.enable_cluster_voting && (any_seed || (cfg_.enable_shadow_candidates && any_weak_free))) {
-                 cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
-             } else {
-                 std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
-@@ -925,15 +985,20 @@
- 
-         // 先收集候选点，计算规模以确定 2 次幂开放寻址哈希表容量。
-         for (size_t i = 0; i < n_pts; ++i) {
--            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i])
--                continue;
-+            bool is_tg = false;
-             if (support_mask && support_mask[i]) {
--                if (!support_height)
--                    continue;
--                const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
--                if (support_height[i] < mh)
--                    continue;
-+                if (!support_height) {
-+                    is_tg = true;
-+                } else {
-+                    const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
-+                    if (support_height[i] < mh)
-+                        is_tg = true;
-+                }
-             }
-+            if (cfg_.enable_shadow_candidates)
-+                true_ground_mask_[i] = is_tg ? 1 : 0;
-+            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || is_tg)
-+                continue;
-             cand_idx_.push_back(static_cast<uint32_t>(i));
-         }
-         if (cand_idx_.empty())
-@@ -1033,17 +1098,19 @@
-             }
-         }
- 
--        // 将含至少 1 个种子的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
-+        // 将含至少 1 个种子或弱穿空点的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
-         root_to_comp_.assign(n_vox, -1);
-         struct CompStat {
-             int count = 0;
-             int seed_count = 0;
-+            int weak_free_count = 0;
-             uint32_t first_idx = std::numeric_limits<uint32_t>::max();
-             double sum[3] = {0.0, 0.0, 0.0};
-             double lo[3] = {1e30, 1e30, 1e30};
-             double hi[3] = {-1e30, -1e30, -1e30};
-             uint8_t decision = 0; // 0=洗回静态, 1=仅保种子, 2=整簇提升并输出
-             int32_t cluster_slot = -1;
-+            int32_t shadow_slot = -1;
-         };
-         std::vector<CompStat> comps;
-         comps.reserve(128);
-@@ -1053,7 +1120,8 @@
-             const int32_t vid = cand_vox_id_[k];
-             if (vid < 0) continue;
-             const uint32_t pi = cand_idx_[k];
--            if (!seed_mask_[pi]) continue;
-+            const bool trig = (seed_mask_[pi] != 0) || (cfg_.enable_shadow_candidates && weak_free_mask_[pi] != 0);
-+            if (!trig) continue;
-             const int32_t rt = find_root(vid);
-             if (root_to_comp_[rt] < 0) {
-                 root_to_comp_[rt] = static_cast<int32_t>(comps.size());
-@@ -1075,6 +1143,8 @@
-             const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
-             st.count += 1;
-             st.seed_count += seed_mask_[pi] ? 1 : 0;
-+            if (cfg_.enable_shadow_candidates)
-+                st.weak_free_count += weak_free_mask_[pi] ? 1 : 0;
-             if (pi < st.first_idx) st.first_idx = pi;
-             st.sum[0] += x; st.sum[1] += y; st.sum[2] += z;
-             if (x < st.lo[0]) st.lo[0] = x;
-@@ -1085,13 +1155,35 @@
-             if (z > st.hi[2]) st.hi[2] = z;
-         }
- 
--        // 执行与 Python _cluster_and_vote 一致的 4 分支判定。
-+        // 执行与 Python _cluster_and_vote 一致的 4 分支判定，并同步导出 2a 弱异常旁路候选簇。
-         for (CompStat &st : comps) {
--            if (st.seed_count == 0 || st.count == 0) continue;
-+            if (st.count == 0) continue;
-             const double ex = st.hi[0] - st.lo[0];
-             const double ey = st.hi[1] - st.lo[1];
-             const double ez = st.hi[2] - st.lo[2];
--            if (std::max(ex, ey) > cfg_.cluster_max_xy_m || ez > cfg_.cluster_max_z_m) {
-+            const bool oversized = (std::max(ex, ey) > cfg_.cluster_max_xy_m || ez > cfg_.cluster_max_z_m);
-+            if (cfg_.enable_shadow_candidates && !oversized && st.count >= cfg_.cluster_min_points &&
-+                (st.seed_count >= cfg_.shadow_min_seeds || st.weak_free_count >= cfg_.shadow_min_weak_free)) {
-+                st.shadow_slot = static_cast<int32_t>(last_shadow_cands_.size());
-+                ShadowClusterCandidateC sc;
-+                const double inv_n = 1.0 / static_cast<double>(st.count);
-+                sc.center[0] = st.sum[0] * inv_n;
-+                sc.center[1] = st.sum[1] * inv_n;
-+                sc.center[2] = st.sum[2] * inv_n;
-+                sc.extent_xyz[0] = std::max(ex, 0.15);
-+                sc.extent_xyz[1] = std::max(ey, 0.15);
-+                sc.extent_xyz[2] = std::max(ez, 0.15);
-+                sc.seed_count = st.seed_count;
-+                sc.weak_free_count = st.weak_free_count;
-+                sc.point_count = st.count;
-+                sc.void_ratio = static_cast<double>(st.seed_count + st.weak_free_count) / static_cast<double>(st.count);
-+                sc.first_point_idx = st.first_idx;
-+                sc.point_indices.reserve(static_cast<size_t>(st.count));
-+                sc.icp_pts.reserve(static_cast<size_t>(std::min(st.count, 96)) * 3);
-+                last_shadow_cands_.push_back(std::move(sc));
-+            }
-+            if (st.seed_count == 0) continue;
-+            if (oversized) {
-                 st.decision = 1;
-                 continue;
-             }
-@@ -1121,13 +1213,30 @@
-             }
-         }
- 
--        // 写回逐点动态掩码，并按均匀步长抽取每簇最多 48 个代表点供 Track 做 ICP。
-+        // 写回逐点动态掩码，并按均匀步长抽取每簇代表点供 Track 做 ICP。
-         std::vector<int> seen_cnt(comps.size(), 0);
-+        std::vector<int> seen_sh(comps.size(), 0);
-         for (size_t k = 0; k < cand_idx_.size(); ++k) {
-             const int32_t cid = cand_comp_[k];
-             if (cid < 0) continue;
-             const uint32_t pi = cand_idx_[k];
-             const CompStat &st = comps[cid];
-+            if (st.shadow_slot >= 0) {
-+                auto &sc = last_shadow_cands_[st.shadow_slot];
-+                sc.point_indices.push_back(pi);
-+                const int li = seen_sh[cid]++;
-+                bool take = (st.count <= 96);
-+                if (!take) {
-+                    const int cur_b = (li * 96) / st.count;
-+                    const int prev_b = (li == 0) ? -1 : ((li - 1) * 96) / st.count;
-+                    take = (cur_b != prev_b);
-+                }
-+                if (take && sc.icp_pts.size() < 96 * 3) {
-+                    sc.icp_pts.push_back(cur_wx_[pi]);
-+                    sc.icp_pts.push_back(cur_wy_[pi]);
-+                    sc.icp_pts.push_back(cur_wz_[pi]);
-+                }
-+            }
-             if (st.decision == 2) {
-                 out_dynamic_mask[pi] = 1;
-                 const int local_i = seen_cnt[cid]++;
-@@ -1154,8 +1263,153 @@
-                           return a.point_count > b.point_count;
-                       return a.first_point_idx < b.first_point_idx;
-                   });
-+        if (!last_shadow_cands_.empty()) {
-+            std::sort(last_shadow_cands_.begin(), last_shadow_cands_.end(),
-+                      [](const ShadowClusterCandidateC &a, const ShadowClusterCandidateC &b) {
-+                          if (a.point_count != b.point_count)
-+                              return a.point_count > b.point_count;
-+                          return a.first_point_idx < b.first_point_idx;
-+                      });
-+        }
-+    }
-+
-+  public:
-+    // 仅在已确认 MOVING 轨迹的局部预测球内提取安全续跟候选簇（低开销、排除地面与长期静态屏障）。
-+    void extract_continuation_candidates(const std::vector<MovingTrackPredC> &moving_preds,
-+                                         double assoc_max_dist_m,
-+                                         std::vector<ShadowClusterCandidateC> &out_cands) {
-+        if (moving_preds.empty() || !cfg_.enable_shadow_candidates || cur_ok_.empty())
-+            return;
-+        const size_t n_pts = cur_ok_.size();
-+        const float min_r = static_cast<float>(cfg_.min_range);
-+        std::vector<uint8_t> used(n_pts, 0);
-+        for (const auto &sc : last_shadow_cands_) {
-+            for (uint32_t pi : sc.point_indices)
-+                if (pi < n_pts) used[pi] = 1;
-+        }
-+        std::vector<uint32_t> loc_idx;
-+        loc_idx.reserve(1024);
-+        for (size_t i = 0; i < n_pts; ++i) {
-+            if (!cur_ok_[i] || cur_r_[i] < min_r || used[i] || true_ground_mask_[i] || long_static_mask_[i])
-+                continue;
-+            const double x = cur_wx_[i], y = cur_wy_[i], z = cur_wz_[i];
-+            bool near = false;
-+            for (const auto &mp : moving_preds) {
-+                const double en = std::sqrt(mp.extent_xyz[0] * mp.extent_xyz[0] + mp.extent_xyz[1] * mp.extent_xyz[1] + mp.extent_xyz[2] * mp.extent_xyz[2]);
-+                const double vn = std::sqrt(mp.velocity[0] * mp.velocity[0] + mp.velocity[1] * mp.velocity[1] + mp.velocity[2] * mp.velocity[2]);
-+                const double rad = std::max(assoc_max_dist_m, 0.5 * en + 0.8) + 0.35 * vn;
-+                const double dx = x - mp.pred_center[0], dy = y - mp.pred_center[1], dz = z - mp.pred_center[2];
-+                if (dx * dx + dy * dy + dz * dz <= rad * rad) {
-+                    near = true;
-+                    break;
-+                }
-+            }
-+            if (near)
-+                loc_idx.push_back(static_cast<uint32_t>(i));
-+        }
-+        if (static_cast<int>(loc_idx.size()) < cfg_.cluster_min_points)
-+            return;
-+
-+        const double cvox = cfg_.cluster_voxel_m > 0.0 ? cfg_.cluster_voxel_m : std::max(0.20, 2.0 * cfg_.voxel_downsample_m);
-+        const double inv_cvox = 1.0 / cvox;
-+        std::unordered_map<uint64_t, int32_t> vmap;
-+        vmap.reserve(loc_idx.size() * 2);
-+        std::vector<int32_t> vx_v, vy_v, vz_v, p_vid(loc_idx.size(), -1);
-+        for (size_t k = 0; k < loc_idx.size(); ++k) {
-+            const uint32_t pi = loc_idx[k];
-+            const int64_t vx = static_cast<int64_t>(std::floor(cur_wx_[pi] * inv_cvox));
-+            const int64_t vy = static_cast<int64_t>(std::floor(cur_wy_[pi] * inv_cvox));
-+            const int64_t vz = static_cast<int64_t>(std::floor(cur_wz_[pi] * inv_cvox));
-+            const int64_t sx = vx + kAxisOffset, sy = vy + kAxisOffset, sz = vz + kAxisOffset;
-+            if (sx < 0 || sx > kAxisMask || sy < 0 || sy > kAxisMask || sz < 0 || sz > kAxisMask)
-+                continue;
-+            const uint64_t key = (static_cast<uint64_t>(sx) << (2 * kAxisBits)) | (static_cast<uint64_t>(sy) << kAxisBits) | static_cast<uint64_t>(sz);
-+            auto it = vmap.find(key);
-+            if (it == vmap.end()) {
-+                const int32_t id = static_cast<int32_t>(vx_v.size());
-+                vmap.emplace(key, id);
-+                vx_v.push_back(static_cast<int32_t>(vx));
-+                vy_v.push_back(static_cast<int32_t>(vy));
-+                vz_v.push_back(static_cast<int32_t>(vz));
-+                p_vid[k] = id;
-+            } else {
-+                p_vid[k] = it->second;
-+            }
-+        }
-+        const size_t nv = vx_v.size();
-+        if (nv == 0) return;
-+        std::vector<int32_t> parent(nv);
-+        for (size_t i = 0; i < nv; ++i) parent[i] = static_cast<int32_t>(i);
-+        auto find_r = [&](int32_t x) {
-+            while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-+            return x;
-+        };
-+        static constexpr int kHalf[13][3] = {
-+            {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
-+            {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
-+            {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
-+            {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
-+        };
-+        for (size_t vi = 0; vi < nv; ++vi) {
-+            for (const auto &off : kHalf) {
-+                const int64_t nx = vx_v[vi] + off[0] + kAxisOffset;
-+                const int64_t ny = vy_v[vi] + off[1] + kAxisOffset;
-+                const int64_t nz = vz_v[vi] + off[2] + kAxisOffset;
-+                if (nx < 0 || nx > kAxisMask || ny < 0 || ny > kAxisMask || nz < 0 || nz > kAxisMask) continue;
-+                const uint64_t nk = (static_cast<uint64_t>(nx) << (2 * kAxisBits)) | (static_cast<uint64_t>(ny) << kAxisBits) | static_cast<uint64_t>(nz);
-+                auto it = vmap.find(nk);
-+                if (it != vmap.end()) {
-+                    const int32_t ra = find_r(static_cast<int32_t>(vi)), rb = find_r(it->second);
-+                    if (ra != rb) parent[rb] = ra;
-+                }
-+            }
-+        }
-+        std::unordered_map<int32_t, std::vector<uint32_t>> groups;
-+        for (size_t k = 0; k < loc_idx.size(); ++k) {
-+            if (p_vid[k] >= 0) groups[find_r(p_vid[k])].push_back(loc_idx[k]);
-+        }
-+        for (auto &kv : groups) {
-+            auto &pts_i = kv.second;
-+            const int cnt = static_cast<int>(pts_i.size());
-+            if (cnt < cfg_.cluster_min_points) continue;
-+            double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30}, sum[3] = {0.0, 0.0, 0.0};
-+            uint32_t first_i = std::numeric_limits<uint32_t>::max();
-+            for (uint32_t pi : pts_i) {
-+                const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
-+                sum[0] += x; sum[1] += y; sum[2] += z;
-+                lo[0] = std::min(lo[0], x); lo[1] = std::min(lo[1], y); lo[2] = std::min(lo[2], z);
-+                hi[0] = std::max(hi[0], x); hi[1] = std::max(hi[1], y); hi[2] = std::max(hi[2], z);
-+                if (pi < first_i) first_i = pi;
-+            }
-+            const double ex = hi[0] - lo[0], ey = hi[1] - lo[1], ez = hi[2] - lo[2];
-+            if (std::max(ex, ey) > 14.0 || ez > 4.5) continue;
-+            ShadowClusterCandidateC sc;
-+            sc.center[0] = sum[0] / cnt; sc.center[1] = sum[1] / cnt; sc.center[2] = sum[2] / cnt;
-+            sc.extent_xyz[0] = std::max(ex, 0.15); sc.extent_xyz[1] = std::max(ey, 0.15); sc.extent_xyz[2] = std::max(ez, 0.15);
-+            sc.point_count = cnt;
-+            sc.first_point_idx = first_i;
-+            sc.continuation_only = true;
-+            sc.point_indices = std::move(pts_i);
-+            sc.icp_pts.reserve(static_cast<size_t>(std::min(cnt, 96)) * 3);
-+            for (int li = 0; li < cnt; ++li) {
-+                bool take = (cnt <= 96);
-+                if (!take) {
-+                    const int cb = (li * 96) / cnt, pb = (li == 0) ? -1 : ((li - 1) * 96) / cnt;
-+                    take = (cb != pb);
-+                }
-+                if (take && sc.icp_pts.size() < 96 * 3) {
-+                    const uint32_t pi = sc.point_indices[li];
-+                    sc.icp_pts.push_back(cur_wx_[pi]);
-+                    sc.icp_pts.push_back(cur_wy_[pi]);
-+                    sc.icp_pts.push_back(cur_wz_[pi]);
-+                }
-+            }
-+            out_cands.push_back(std::move(sc));
-+        }
-     }
- 
-+  private:
-+
-     void compute_3x3_stats(Keyframe &kf) const {
-         const int h = cfg_.profile.el_bins;
-         const int w = cfg_.profile.az_bins;
-@@ -1360,6 +1614,86 @@
-         }
-     }
- 
-+    void evict_multiscale(const int64_t now_ts, const double now_pos[3]) {
-+        const int cap = std::max(1, cfg_.max_keyframes);
-+        const double max_r2 = cfg_.profile.max_range * cfg_.profile.max_range;
-+        const int64_t far_ns = static_cast<int64_t>(cfg_.ms_far_s * 1e9);
-+        const int64_t rec_ns = static_cast<int64_t>(cfg_.ms_recent_s * 1e9);
-+        const int64_t mid_ns = static_cast<int64_t>(cfg_.ms_mid_s * 1e9);
-+
-+        // 先剔除超距或超最老时限的历史帧（保护刚压入的最新帧 keyframes_.back()）。
-+        if (keyframes_.size() > 1) {
-+            std::deque<Keyframe> kept;
-+            for (size_t i = 0; i + 1 < keyframes_.size(); ++i) {
-+                const auto &k = keyframes_[i];
-+                const double dx = k.t_w_l[0] - now_pos[0];
-+                const double dy = k.t_w_l[1] - now_pos[1];
-+                const double dz = k.t_w_l[2] - now_pos[2];
-+                if ((now_ts - k.stamp_ns) <= far_ns && (dx * dx + dy * dy + dz * dz) <= max_r2) {
-+                    kept.push_back(std::move(keyframes_[i]));
-+                } else {
-+                    recycled_kf_ = std::move(keyframes_[i]);
-+                }
-+            }
-+            kept.push_back(std::move(keyframes_.back()));
-+            keyframes_ = std::move(kept);
-+        }
-+        std::sort(keyframes_.begin(), keyframes_.end(),
-+                  [](const Keyframe &a, const Keyframe &b) { return a.stamp_ns < b.stamp_ns; });
-+        if (static_cast<int>(keyframes_.size()) <= cap)
-+            return;
-+
-+        const int n_rec = std::max(2, cap * 3 / 10);
-+        const int n_mid = std::max(2, cap * 4 / 10);
-+        const int n_far = std::max(1, cap - n_rec - n_mid);
-+
-+        auto pick_victim = [&](const std::vector<size_t> &idxs, bool allow_oldest) -> size_t {
-+            if (allow_oldest || idxs.size() == 1)
-+                return idxs[0];
-+            size_t best = idxs[1];
-+            int64_t best_gap = (best + 1 < keyframes_.size())
-+                                   ? (keyframes_[best + 1].stamp_ns - keyframes_[best].stamp_ns)
-+                                   : 0;
-+            for (size_t m = 2; m < idxs.size(); ++m) {
-+                const size_t j = idxs[m];
-+                const int64_t gap = (j + 1 < keyframes_.size())
-+                                        ? (keyframes_[j + 1].stamp_ns - keyframes_[j].stamp_ns)
-+                                        : 0;
-+                if (gap < best_gap) {
-+                    best_gap = gap;
-+                    best = j;
-+                }
-+            }
-+            return best;
-+        };
-+
-+        while (static_cast<int>(keyframes_.size()) > cap) {
-+            std::vector<size_t> recent_idx, mid_idx, far_idx;
-+            for (size_t i = 0; i + 1 < keyframes_.size(); ++i) {
-+                const int64_t age = now_ts - keyframes_[i].stamp_ns;
-+                if (age <= rec_ns) recent_idx.push_back(i);
-+                else if (age <= mid_ns) mid_idx.push_back(i);
-+                else far_idx.push_back(i);
-+            }
-+            size_t victim = 0;
-+            if (static_cast<int>(recent_idx.size()) + 1 > n_rec && !recent_idx.empty()) {
-+                victim = pick_victim(recent_idx, static_cast<int>(mid_idx.size()) >= n_mid);
-+            } else if (static_cast<int>(mid_idx.size()) > n_mid && !mid_idx.empty()) {
-+                victim = pick_victim(mid_idx, static_cast<int>(far_idx.size()) >= n_far);
-+            } else if (static_cast<int>(far_idx.size()) > n_far && !far_idx.empty()) {
-+                victim = far_idx[0];
-+            } else if (!recent_idx.empty()) {
-+                victim = pick_victim(recent_idx, false);
-+            } else if (!mid_idx.empty()) {
-+                victim = pick_victim(mid_idx, false);
-+            } else if (!far_idx.empty()) {
-+                victim = far_idx[0];
-+            }
-+            recycled_kf_ = std::move(keyframes_[victim]);
-+            keyframes_.erase(keyframes_.begin() + static_cast<std::ptrdiff_t>(victim));
-+        }
-+    }
-+
-     void push_keyframe(Keyframe &&kf) {
-         bool promote = keyframes_.empty();
-         if (!promote) {
-@@ -1379,11 +1713,18 @@
-         if (promote) {
-             near_kf_ = kf;
-             has_near_ = true;
--            if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes) {
--                recycled_kf_ = std::move(keyframes_.front());
--                keyframes_.pop_front();
-+            const int64_t now_ts = kf.stamp_ns;
-+            const double now_pos[3] = {kf.t_w_l[0], kf.t_w_l[1], kf.t_w_l[2]};
-+            if (cfg_.kf_retention_policy == 1) {
-+                keyframes_.push_back(std::move(kf));
-+                evict_multiscale(now_ts, now_pos);
-+            } else {
-+                if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes) {
-+                    recycled_kf_ = std::move(keyframes_.front());
-+                    keyframes_.pop_front();
-+                }
-+                keyframes_.push_back(std::move(kf));
-             }
--            keyframes_.push_back(std::move(kf));
-         } else {
-             if (has_near_)
-                 recycled_kf_ = std::move(near_kf_);
-@@ -1400,6 +1741,7 @@
-     bool has_near_ = false;
-     std::unordered_map<int64_t, SurfaceTemporalState> states_;
-     std::vector<DynamicClusterC> last_clusters_;
-+    std::vector<ShadowClusterCandidateC> last_shadow_cands_;
-     std::vector<int> cur_v_;
-     std::vector<int> cur_u_;
-     std::vector<float> cur_r_;
-@@ -1409,6 +1751,9 @@
-     std::vector<double> cur_wz_;
-     std::vector<uint8_t> seed_mask_;
-     std::vector<uint8_t> barrier_mask_;
-+    std::vector<uint8_t> weak_free_mask_;
-+    std::vector<uint8_t> long_static_mask_;
-+    std::vector<uint8_t> true_ground_mask_;
-     std::vector<int16_t> dyn_grid_;
-     std::vector<int16_t> row_sum_;
-     std::vector<int16_t> acc_grid_;
+diff --git a/curr/source/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp
+new file mode 100644
+index 0000000..3b053ed
 --- /dev/null
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,824 @@
 +#pragma once
 +
 +// Wave 2A Step 4：零外部依赖 C++17 早期多维证据跟踪核（严格镜像 Python shadow_tracker.py 3_T 胜出方案）。
@@ -1009,13 +436,15 @@
 +        return out;
 +    }
 +
-+    // 更新跟踪器并按确认 MOVING 轨迹直接将对应簇点叠加进 out_dynamic_mask（可选），返回确认运动快照。
++    // 更新跟踪器并按确认 MOVING 轨迹叠加 out_dynamic_mask，可选导出逐点确认实例 ID 与候选实例 ID（-1 为未跟踪）。
 +    std::vector<midterm_track::DynamicTrackSnapshotC> update(
 +        const std::vector<midterm_occ::ShadowClusterCandidateC> &cands,
 +        int64_t stamp_ns,
 +        const double sensor_origin[3],
 +        uint8_t *out_dynamic_mask,
-+        size_t n_pts) {
++        size_t n_pts,
++        int32_t *out_point_track_ids = nullptr,
++        int32_t *out_candidate_track_ids = nullptr) {
 +        // 清理过期抑制区与休眠摘要。
 +        const int64_t keep_sup_ns = static_cast<int64_t>(cfg_.rebirth_suppress_s * 1e9);
 +        suppress_.erase(
@@ -1117,9 +546,14 @@
 +        }
 +
 +        // 未匹配非续跟候选尝试复活休眠摘要或新建 SUSPECT。
++        std::vector<std::pair<int32_t, size_t>> all_pairs = pairs;
 +        for (size_t ci = 0; ci < cands.size(); ++ci) {
 +            if (matched_c[ci] || cands[ci].continuation_only) continue;
-+            if (try_revive_dormant(cands[ci], stamp_ns, sensor_origin)) continue;
++            const int32_t revived_tid = try_revive_dormant(cands[ci], stamp_ns, sensor_origin);
++            if (revived_tid > 0) {
++                all_pairs.emplace_back(revived_tid, ci);
++                continue;
++            }
 +            if (is_suppressed(cands[ci].center) && cands[ci].void_ratio < 0.25) continue;
 +            if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) {
 +                int32_t victim = -1;
@@ -1153,17 +587,33 @@
 +            rec.void_frames = (cands[ci].void_ratio > 0.0) ? 1 : 0;
 +            rec.last_void_ns = (cands[ci].void_ratio > 0.0) ? stamp_ns : -1;
 +            rec.n_eff = 1.0;
-+            active_.emplace(rec.track_id, std::move(rec));
++            const int32_t born_tid = rec.track_id;
++            active_.emplace(born_tid, std::move(rec));
++            all_pairs.emplace_back(born_tid, ci);
 +        }
 +
-+        // 将确认 MOVING 轨迹对应的当前簇点写入输出动态掩码。
-+        if (out_dynamic_mask) {
++        // 写出逐点确认动态掩码及逐点实例 ID（-1 表示非跟踪/静态）。
++        if (out_point_track_ids) std::fill(out_point_track_ids, out_point_track_ids + n_pts, -1);
++        if (out_candidate_track_ids) std::fill(out_candidate_track_ids, out_candidate_track_ids + n_pts, -1);
++        if (out_candidate_track_ids) {
++            for (const auto &pr : all_pairs) {
++                if (active_.find(pr.first) == active_.end()) continue;
++                const auto &cl = cands[pr.second];
++                for (uint32_t pi : cl.point_indices) {
++                    if (pi < n_pts) out_candidate_track_ids[pi] = pr.first;
++                }
++            }
++        }
++        if (out_dynamic_mask || out_point_track_ids) {
 +            for (const auto &pr : pairs) {
 +                auto it = active_.find(pr.first);
 +                if (it == active_.end() || it->second.lifecycle != Lifecycle::Moving) continue;
 +                const auto &cl = cands[pr.second];
 +                for (uint32_t pi : cl.point_indices) {
-+                    if (pi < n_pts) out_dynamic_mask[pi] = 1;
++                    if (pi < n_pts) {
++                        if (out_dynamic_mask) out_dynamic_mask[pi] = 1;
++                        if (out_point_track_ids) out_point_track_ids[pi] = pr.first;
++                    }
 +                }
 +            }
 +        }
@@ -1254,7 +704,7 @@
 +        }
 +    }
 +
-+    bool try_revive_dormant(const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {
++    int32_t try_revive_dormant(const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {
 +        int32_t best_id = -1;
 +        double best_d = cfg_.dormant_revive_dist_m;
 +        for (const auto &kv : dormant_) {
@@ -1264,10 +714,10 @@
 +            const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
 +            if (d <= best_d) { best_d = d; best_id = kv.first; }
 +        }
-+        if (best_id < 0) return false;
++        if (best_id < 0) return -1;
 +        const DormantRec d = dormant_.at(best_id);
 +        dormant_.erase(best_id);
-+        if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) return false;
++        if (static_cast<int>(active_.size()) >= cfg_.max_active_tracks) return -1;
 +        TrackRec rec;
 +        rec.track_id = best_id;
 +        rec.lifecycle = Lifecycle::Suspect; // 复活红线：不得直接继承删除授权。
@@ -1289,7 +739,7 @@
 +        rec.n_eff = 1.0;
 +        rec.ever_confirmed_moving = d.ever_confirmed_moving;
 +        active_.emplace(best_id, std::move(rec));
-+        return true;
++        return best_id;
 +    }
 +
 +    void update_matched(TrackRec &rec, const midterm_occ::ShadowClusterCandidateC &cl, int64_t ts, const double *orig) {
@@ -1378,9 +828,589 @@
 +};
 +
 +} // namespace midterm_shadow
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
+index 936d5d4..4a5541d 100644
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
+@@ -216,6 +216,11 @@ inline ProjectionProfile auto_calibrate_profile(const float *pts_lidar, size_t n
+ struct Config {
+     ProjectionProfile profile;
+     int max_keyframes = 10;
++    // 关键帧留存策略：0=fifo（兼容基线），1=multiscale（三层等预算留存）。
++    int kf_retention_policy = 0;
++    double ms_recent_s = 0.5;
++    double ms_mid_s = 3.0;
++    double ms_far_s = 12.0;
+     int64_t kf_min_dt_ns = 250000000LL;
+     double kf_min_trans_m = 0.30;
+     double kf_min_rot_deg = 5.0;
+@@ -264,6 +269,32 @@ struct Config {
+     double support_max_tilt_deg = 35.0;
+     double support_plane_tol_m = 0.12;
+     bool adaptive_support_tol = true;
++    // Step 2/3T：早期旁路候选簇与安全续跟参数（默认关闭保持原 C ABI 逐点兼容）。
++    bool enable_shadow_candidates = false;
++    int shadow_min_seeds = 3;
++    int shadow_min_weak_free = 6;
++    double long_static_hit_age_s = 1.5;
++};
++
++struct ShadowClusterCandidateC {
++    double center[3] = {0.0, 0.0, 0.0};
++    double extent_xyz[3] = {0.15, 0.15, 0.15};
++    int seed_count = 0;
++    int weak_free_count = 0;
++    int point_count = 0;
++    double void_ratio = 0.0;
++    uint32_t first_point_idx = 0;
++    bool continuation_only = false;
++    std::vector<uint32_t> point_indices;
++    // 均匀降采样上限 96 点（扁平 3*K），供可观测子空间刚体运动检验使用。
++    std::vector<double> icp_pts;
++};
++
++struct MovingTrackPredC {
++    int32_t track_id = 0;
++    double pred_center[3] = {0.0, 0.0, 0.0};
++    double velocity[3] = {0.0, 0.0, 0.0};
++    double extent_xyz[3] = {0.15, 0.15, 0.15};
+ };
+ 
+ struct DynamicClusterC {
+@@ -592,8 +623,11 @@ class SphericalOccupancyCore {
+     }
+ 
+     const Config &config() const noexcept { return cfg_; }
++    void set_kf_retention_policy(int policy) noexcept { cfg_.kf_retention_policy = policy; }
++    void set_enable_shadow_candidates(bool enabled) noexcept { cfg_.enable_shadow_candidates = enabled; }
+     size_t keyframe_count() const noexcept { return keyframes_.size(); }
+     const std::vector<DynamicClusterC> &last_dynamic_clusters() const noexcept { return last_clusters_; }
++    const std::vector<ShadowClusterCandidateC> &last_shadow_candidates() const noexcept { return last_shadow_cands_; }
+ 
+     // 若开启自适应标定且尚未完成，则由首帧实测点云自动标定投影轮廓。
+     bool ensure_calibrated(const float *pts_lidar, size_t n_pts) {
+@@ -617,6 +651,7 @@ class SphericalOccupancyCore {
+         has_near_ = false;
+         states_.clear();
+         last_clusters_.clear();
++        last_shadow_cands_.clear();
+     }
+ 
+     // 处理单帧：输入雷达系点云与传感器位姿，输出逐点动态掩码、完整动态簇及活跃面元演进结果。
+@@ -631,6 +666,7 @@ class SphericalOccupancyCore {
+                        const double *support_min_obj_h_opt = nullptr) {
+         std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
+         last_clusters_.clear();
++        last_shadow_cands_.clear();
+         if (!profile_calibrated_ && n_pts >= 64)
+             ensure_calibrated(pts_lidar, n_pts);
+ 
+@@ -659,6 +695,11 @@ class SphericalOccupancyCore {
+         cur_wz_.resize(n_pts);
+         seed_mask_.assign(n_pts, 0);
+         barrier_mask_.assign(n_pts, 0);
++        if (cfg_.enable_shadow_candidates) {
++            weak_free_mask_.assign(n_pts, 0);
++            long_static_mask_.assign(n_pts, 0);
++            true_ground_mask_.assign(n_pts, 0);
++        }
+ 
+         std::vector<float> &dmap = cur_kf.depth;
+         const float inf = std::numeric_limits<float>::infinity();
+@@ -727,6 +768,8 @@ class SphericalOccupancyCore {
+             const double el_span_inv = static_cast<double>(h) / (prof.el_max_deg - prof.el_min_deg);
+             const double az_span_inv = static_cast<double>(w) / (prof.az_max_deg - prof.az_min_deg);
+             bool any_raw_seed = false;
++            bool any_weak_free = false;
++            const int64_t long_static_age_ns = static_cast<int64_t>(cfg_.long_static_hit_age_s * 1e9);
+             for (size_t i = 0; i < n_pts; ++i) {
+                 if (!cur_ok_[i] || cur_r_[i] < static_cast<float>(cfg_.min_range))
+                     continue;
+@@ -736,6 +779,7 @@ class SphericalOccupancyCore {
+                 const double wy = cur_wy_[i];
+                 const double wz = cur_wz_[i];
+                 int fv = 0, hv = 0;
++                int64_t oldest_hit_ns = -1;
+                 double llr = 0.0;
+                 const int n_hist = static_cast<int>(hist.size());
+                 for (int hi = 0; hi < n_hist; ++hi) {
+@@ -804,6 +848,8 @@ class SphericalOccupancyCore {
+                     }
+                     if (is_hit) {
+                         ++hv;
++                        if (oldest_hit_ns < 0)
++                            oldest_hit_ns = kf->stamp_ns;
+                         llr += cfg_.sprt_l_hit;
+                     }
+                     // SPRT 精确上下界早停：剩余关键帧即使全 FREE 或全 HIT 也无法改变种子与屏障判定时提前退出。
+@@ -812,9 +858,13 @@ class SphericalOccupancyCore {
+                         const double rem = static_cast<double>(n_hist - 1 - hi);
+                         const double hi_llr = llr + rem * cfg_.sprt_l_free;
+                         const double lo_llr = llr + rem * cfg_.sprt_l_hit;
+-                        if (lo_llr >= t_dyn && lo_llr > cfg_.sprt_t_static)
++                        const bool wf_settled = !cfg_.enable_shadow_candidates ||
++                                                (fv >= 2 && lo_llr > 0.0) ||
++                                                (hi_llr <= 0.0) ||
++                                                (fv + (n_hist - 1 - hi) < 2);
++                        if (wf_settled && lo_llr >= t_dyn && lo_llr > cfg_.sprt_t_static)
+                             break;
+-                        if (hi_llr < t_dyn && (hi_llr <= cfg_.sprt_t_static || lo_llr > cfg_.sprt_t_static))
++                        if (wf_settled && hi_llr < t_dyn && (hi_llr <= cfg_.sprt_t_static || lo_llr > cfg_.sprt_t_static))
+                             break;
+                     }
+                 }
+@@ -837,6 +887,16 @@ class SphericalOccupancyCore {
+                     if (hv >= 3 && fv == 0)
+                         barrier_mask_[i] = 1;
+                 }
++                if (cfg_.enable_shadow_candidates) {
++                    if (fv >= 2 && llr > 0.0) {
++                        weak_free_mask_[i] = 1;
++                        any_weak_free = true;
++                    }
++                    if (barrier_mask_[i] && fv == 0 && oldest_hit_ns >= 0 &&
++                        (stamp_ns - oldest_hit_ns) >= long_static_age_ns) {
++                        long_static_mask_[i] = 1;
++                    }
++                }
+             }
+ 
+             if (any_raw_seed)
+@@ -848,7 +908,7 @@ class SphericalOccupancyCore {
+                     if (seed_mask_[i]) { any_seed = true; break; }
+                 }
+             }
+-            if (cfg_.enable_cluster_voting && any_seed) {
++            if (cfg_.enable_cluster_voting && (any_seed || (cfg_.enable_shadow_candidates && any_weak_free))) {
+                 cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
+             } else {
+                 std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
+@@ -925,15 +985,20 @@ class SphericalOccupancyCore {
+ 
+         // 先收集候选点，计算规模以确定 2 次幂开放寻址哈希表容量。
+         for (size_t i = 0; i < n_pts; ++i) {
+-            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i])
+-                continue;
++            bool is_tg = false;
+             if (support_mask && support_mask[i]) {
+-                if (!support_height)
+-                    continue;
+-                const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
+-                if (support_height[i] < mh)
+-                    continue;
++                if (!support_height) {
++                    is_tg = true;
++                } else {
++                    const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
++                    if (support_height[i] < mh)
++                        is_tg = true;
++                }
+             }
++            if (cfg_.enable_shadow_candidates)
++                true_ground_mask_[i] = is_tg ? 1 : 0;
++            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || is_tg)
++                continue;
+             cand_idx_.push_back(static_cast<uint32_t>(i));
+         }
+         if (cand_idx_.empty())
+@@ -1033,17 +1098,19 @@ class SphericalOccupancyCore {
+             }
+         }
+ 
+-        // 将含至少 1 个种子的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
++        // 将含至少 1 个种子或弱穿空点的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
+         root_to_comp_.assign(n_vox, -1);
+         struct CompStat {
+             int count = 0;
+             int seed_count = 0;
++            int weak_free_count = 0;
+             uint32_t first_idx = std::numeric_limits<uint32_t>::max();
+             double sum[3] = {0.0, 0.0, 0.0};
+             double lo[3] = {1e30, 1e30, 1e30};
+             double hi[3] = {-1e30, -1e30, -1e30};
+             uint8_t decision = 0; // 0=洗回静态, 1=仅保种子, 2=整簇提升并输出
+             int32_t cluster_slot = -1;
++            int32_t shadow_slot = -1;
+         };
+         std::vector<CompStat> comps;
+         comps.reserve(128);
+@@ -1053,7 +1120,8 @@ class SphericalOccupancyCore {
+             const int32_t vid = cand_vox_id_[k];
+             if (vid < 0) continue;
+             const uint32_t pi = cand_idx_[k];
+-            if (!seed_mask_[pi]) continue;
++            const bool trig = (seed_mask_[pi] != 0) || (cfg_.enable_shadow_candidates && weak_free_mask_[pi] != 0);
++            if (!trig) continue;
+             const int32_t rt = find_root(vid);
+             if (root_to_comp_[rt] < 0) {
+                 root_to_comp_[rt] = static_cast<int32_t>(comps.size());
+@@ -1075,6 +1143,8 @@ class SphericalOccupancyCore {
+             const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
+             st.count += 1;
+             st.seed_count += seed_mask_[pi] ? 1 : 0;
++            if (cfg_.enable_shadow_candidates)
++                st.weak_free_count += weak_free_mask_[pi] ? 1 : 0;
+             if (pi < st.first_idx) st.first_idx = pi;
+             st.sum[0] += x; st.sum[1] += y; st.sum[2] += z;
+             if (x < st.lo[0]) st.lo[0] = x;
+@@ -1085,13 +1155,35 @@ class SphericalOccupancyCore {
+             if (z > st.hi[2]) st.hi[2] = z;
+         }
+ 
+-        // 执行与 Python _cluster_and_vote 一致的 4 分支判定。
++        // 执行与 Python _cluster_and_vote 一致的 4 分支判定，并同步导出 2a 弱异常旁路候选簇。
+         for (CompStat &st : comps) {
+-            if (st.seed_count == 0 || st.count == 0) continue;
++            if (st.count == 0) continue;
+             const double ex = st.hi[0] - st.lo[0];
+             const double ey = st.hi[1] - st.lo[1];
+             const double ez = st.hi[2] - st.lo[2];
+-            if (std::max(ex, ey) > cfg_.cluster_max_xy_m || ez > cfg_.cluster_max_z_m) {
++            const bool oversized = (std::max(ex, ey) > cfg_.cluster_max_xy_m || ez > cfg_.cluster_max_z_m);
++            if (cfg_.enable_shadow_candidates && !oversized && st.count >= cfg_.cluster_min_points &&
++                (st.seed_count >= cfg_.shadow_min_seeds || st.weak_free_count >= cfg_.shadow_min_weak_free)) {
++                st.shadow_slot = static_cast<int32_t>(last_shadow_cands_.size());
++                ShadowClusterCandidateC sc;
++                const double inv_n = 1.0 / static_cast<double>(st.count);
++                sc.center[0] = st.sum[0] * inv_n;
++                sc.center[1] = st.sum[1] * inv_n;
++                sc.center[2] = st.sum[2] * inv_n;
++                sc.extent_xyz[0] = std::max(ex, 0.15);
++                sc.extent_xyz[1] = std::max(ey, 0.15);
++                sc.extent_xyz[2] = std::max(ez, 0.15);
++                sc.seed_count = st.seed_count;
++                sc.weak_free_count = st.weak_free_count;
++                sc.point_count = st.count;
++                sc.void_ratio = static_cast<double>(st.seed_count + st.weak_free_count) / static_cast<double>(st.count);
++                sc.first_point_idx = st.first_idx;
++                sc.point_indices.reserve(static_cast<size_t>(st.count));
++                sc.icp_pts.reserve(static_cast<size_t>(std::min(st.count, 96)) * 3);
++                last_shadow_cands_.push_back(std::move(sc));
++            }
++            if (st.seed_count == 0) continue;
++            if (oversized) {
+                 st.decision = 1;
+                 continue;
+             }
+@@ -1121,13 +1213,30 @@ class SphericalOccupancyCore {
+             }
+         }
+ 
+-        // 写回逐点动态掩码，并按均匀步长抽取每簇最多 48 个代表点供 Track 做 ICP。
++        // 写回逐点动态掩码，并按均匀步长抽取每簇代表点供 Track 做 ICP。
+         std::vector<int> seen_cnt(comps.size(), 0);
++        std::vector<int> seen_sh(comps.size(), 0);
+         for (size_t k = 0; k < cand_idx_.size(); ++k) {
+             const int32_t cid = cand_comp_[k];
+             if (cid < 0) continue;
+             const uint32_t pi = cand_idx_[k];
+             const CompStat &st = comps[cid];
++            if (st.shadow_slot >= 0) {
++                auto &sc = last_shadow_cands_[st.shadow_slot];
++                sc.point_indices.push_back(pi);
++                const int li = seen_sh[cid]++;
++                bool take = (st.count <= 96);
++                if (!take) {
++                    const int cur_b = (li * 96) / st.count;
++                    const int prev_b = (li == 0) ? -1 : ((li - 1) * 96) / st.count;
++                    take = (cur_b != prev_b);
++                }
++                if (take && sc.icp_pts.size() < 96 * 3) {
++                    sc.icp_pts.push_back(cur_wx_[pi]);
++                    sc.icp_pts.push_back(cur_wy_[pi]);
++                    sc.icp_pts.push_back(cur_wz_[pi]);
++                }
++            }
+             if (st.decision == 2) {
+                 out_dynamic_mask[pi] = 1;
+                 const int local_i = seen_cnt[cid]++;
+@@ -1154,8 +1263,153 @@ class SphericalOccupancyCore {
+                           return a.point_count > b.point_count;
+                       return a.first_point_idx < b.first_point_idx;
+                   });
++        if (!last_shadow_cands_.empty()) {
++            std::sort(last_shadow_cands_.begin(), last_shadow_cands_.end(),
++                      [](const ShadowClusterCandidateC &a, const ShadowClusterCandidateC &b) {
++                          if (a.point_count != b.point_count)
++                              return a.point_count > b.point_count;
++                          return a.first_point_idx < b.first_point_idx;
++                      });
++        }
+     }
+ 
++  public:
++    // 仅在已确认 MOVING 轨迹的局部预测球内提取安全续跟候选簇（低开销、排除地面与长期静态屏障）。
++    void extract_continuation_candidates(const std::vector<MovingTrackPredC> &moving_preds,
++                                         double assoc_max_dist_m,
++                                         std::vector<ShadowClusterCandidateC> &out_cands) {
++        if (moving_preds.empty() || !cfg_.enable_shadow_candidates || cur_ok_.empty())
++            return;
++        const size_t n_pts = cur_ok_.size();
++        const float min_r = static_cast<float>(cfg_.min_range);
++        std::vector<uint8_t> used(n_pts, 0);
++        for (const auto &sc : last_shadow_cands_) {
++            for (uint32_t pi : sc.point_indices)
++                if (pi < n_pts) used[pi] = 1;
++        }
++        std::vector<uint32_t> loc_idx;
++        loc_idx.reserve(1024);
++        for (size_t i = 0; i < n_pts; ++i) {
++            if (!cur_ok_[i] || cur_r_[i] < min_r || used[i] || true_ground_mask_[i] || long_static_mask_[i])
++                continue;
++            const double x = cur_wx_[i], y = cur_wy_[i], z = cur_wz_[i];
++            bool near = false;
++            for (const auto &mp : moving_preds) {
++                const double en = std::sqrt(mp.extent_xyz[0] * mp.extent_xyz[0] + mp.extent_xyz[1] * mp.extent_xyz[1] + mp.extent_xyz[2] * mp.extent_xyz[2]);
++                const double vn = std::sqrt(mp.velocity[0] * mp.velocity[0] + mp.velocity[1] * mp.velocity[1] + mp.velocity[2] * mp.velocity[2]);
++                const double rad = std::max(assoc_max_dist_m, 0.5 * en + 0.8) + 0.35 * vn;
++                const double dx = x - mp.pred_center[0], dy = y - mp.pred_center[1], dz = z - mp.pred_center[2];
++                if (dx * dx + dy * dy + dz * dz <= rad * rad) {
++                    near = true;
++                    break;
++                }
++            }
++            if (near)
++                loc_idx.push_back(static_cast<uint32_t>(i));
++        }
++        if (static_cast<int>(loc_idx.size()) < cfg_.cluster_min_points)
++            return;
++
++        const double cvox = cfg_.cluster_voxel_m > 0.0 ? cfg_.cluster_voxel_m : std::max(0.20, 2.0 * cfg_.voxel_downsample_m);
++        const double inv_cvox = 1.0 / cvox;
++        std::unordered_map<uint64_t, int32_t> vmap;
++        vmap.reserve(loc_idx.size() * 2);
++        std::vector<int32_t> vx_v, vy_v, vz_v, p_vid(loc_idx.size(), -1);
++        for (size_t k = 0; k < loc_idx.size(); ++k) {
++            const uint32_t pi = loc_idx[k];
++            const int64_t vx = static_cast<int64_t>(std::floor(cur_wx_[pi] * inv_cvox));
++            const int64_t vy = static_cast<int64_t>(std::floor(cur_wy_[pi] * inv_cvox));
++            const int64_t vz = static_cast<int64_t>(std::floor(cur_wz_[pi] * inv_cvox));
++            const int64_t sx = vx + kAxisOffset, sy = vy + kAxisOffset, sz = vz + kAxisOffset;
++            if (sx < 0 || sx > kAxisMask || sy < 0 || sy > kAxisMask || sz < 0 || sz > kAxisMask)
++                continue;
++            const uint64_t key = (static_cast<uint64_t>(sx) << (2 * kAxisBits)) | (static_cast<uint64_t>(sy) << kAxisBits) | static_cast<uint64_t>(sz);
++            auto it = vmap.find(key);
++            if (it == vmap.end()) {
++                const int32_t id = static_cast<int32_t>(vx_v.size());
++                vmap.emplace(key, id);
++                vx_v.push_back(static_cast<int32_t>(vx));
++                vy_v.push_back(static_cast<int32_t>(vy));
++                vz_v.push_back(static_cast<int32_t>(vz));
++                p_vid[k] = id;
++            } else {
++                p_vid[k] = it->second;
++            }
++        }
++        const size_t nv = vx_v.size();
++        if (nv == 0) return;
++        std::vector<int32_t> parent(nv);
++        for (size_t i = 0; i < nv; ++i) parent[i] = static_cast<int32_t>(i);
++        auto find_r = [&](int32_t x) {
++            while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
++            return x;
++        };
++        static constexpr int kHalf[13][3] = {
++            {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
++            {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
++            {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
++            {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
++        };
++        for (size_t vi = 0; vi < nv; ++vi) {
++            for (const auto &off : kHalf) {
++                const int64_t nx = vx_v[vi] + off[0] + kAxisOffset;
++                const int64_t ny = vy_v[vi] + off[1] + kAxisOffset;
++                const int64_t nz = vz_v[vi] + off[2] + kAxisOffset;
++                if (nx < 0 || nx > kAxisMask || ny < 0 || ny > kAxisMask || nz < 0 || nz > kAxisMask) continue;
++                const uint64_t nk = (static_cast<uint64_t>(nx) << (2 * kAxisBits)) | (static_cast<uint64_t>(ny) << kAxisBits) | static_cast<uint64_t>(nz);
++                auto it = vmap.find(nk);
++                if (it != vmap.end()) {
++                    const int32_t ra = find_r(static_cast<int32_t>(vi)), rb = find_r(it->second);
++                    if (ra != rb) parent[rb] = ra;
++                }
++            }
++        }
++        std::unordered_map<int32_t, std::vector<uint32_t>> groups;
++        for (size_t k = 0; k < loc_idx.size(); ++k) {
++            if (p_vid[k] >= 0) groups[find_r(p_vid[k])].push_back(loc_idx[k]);
++        }
++        for (auto &kv : groups) {
++            auto &pts_i = kv.second;
++            const int cnt = static_cast<int>(pts_i.size());
++            if (cnt < cfg_.cluster_min_points) continue;
++            double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30}, sum[3] = {0.0, 0.0, 0.0};
++            uint32_t first_i = std::numeric_limits<uint32_t>::max();
++            for (uint32_t pi : pts_i) {
++                const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
++                sum[0] += x; sum[1] += y; sum[2] += z;
++                lo[0] = std::min(lo[0], x); lo[1] = std::min(lo[1], y); lo[2] = std::min(lo[2], z);
++                hi[0] = std::max(hi[0], x); hi[1] = std::max(hi[1], y); hi[2] = std::max(hi[2], z);
++                if (pi < first_i) first_i = pi;
++            }
++            const double ex = hi[0] - lo[0], ey = hi[1] - lo[1], ez = hi[2] - lo[2];
++            if (std::max(ex, ey) > 14.0 || ez > 4.5) continue;
++            ShadowClusterCandidateC sc;
++            sc.center[0] = sum[0] / cnt; sc.center[1] = sum[1] / cnt; sc.center[2] = sum[2] / cnt;
++            sc.extent_xyz[0] = std::max(ex, 0.15); sc.extent_xyz[1] = std::max(ey, 0.15); sc.extent_xyz[2] = std::max(ez, 0.15);
++            sc.point_count = cnt;
++            sc.first_point_idx = first_i;
++            sc.continuation_only = true;
++            sc.point_indices = std::move(pts_i);
++            sc.icp_pts.reserve(static_cast<size_t>(std::min(cnt, 96)) * 3);
++            for (int li = 0; li < cnt; ++li) {
++                bool take = (cnt <= 96);
++                if (!take) {
++                    const int cb = (li * 96) / cnt, pb = (li == 0) ? -1 : ((li - 1) * 96) / cnt;
++                    take = (cb != pb);
++                }
++                if (take && sc.icp_pts.size() < 96 * 3) {
++                    const uint32_t pi = sc.point_indices[li];
++                    sc.icp_pts.push_back(cur_wx_[pi]);
++                    sc.icp_pts.push_back(cur_wy_[pi]);
++                    sc.icp_pts.push_back(cur_wz_[pi]);
++                }
++            }
++            out_cands.push_back(std::move(sc));
++        }
++    }
++
++  private:
++
+     void compute_3x3_stats(Keyframe &kf) const {
+         const int h = cfg_.profile.el_bins;
+         const int w = cfg_.profile.az_bins;
+@@ -1360,6 +1614,86 @@ class SphericalOccupancyCore {
+         }
+     }
+ 
++    void evict_multiscale(const int64_t now_ts, const double now_pos[3]) {
++        const int cap = std::max(1, cfg_.max_keyframes);
++        const double max_r2 = cfg_.profile.max_range * cfg_.profile.max_range;
++        const int64_t far_ns = static_cast<int64_t>(cfg_.ms_far_s * 1e9);
++        const int64_t rec_ns = static_cast<int64_t>(cfg_.ms_recent_s * 1e9);
++        const int64_t mid_ns = static_cast<int64_t>(cfg_.ms_mid_s * 1e9);
++
++        // 先剔除超距或超最老时限的历史帧（保护刚压入的最新帧 keyframes_.back()）。
++        if (keyframes_.size() > 1) {
++            std::deque<Keyframe> kept;
++            for (size_t i = 0; i + 1 < keyframes_.size(); ++i) {
++                const auto &k = keyframes_[i];
++                const double dx = k.t_w_l[0] - now_pos[0];
++                const double dy = k.t_w_l[1] - now_pos[1];
++                const double dz = k.t_w_l[2] - now_pos[2];
++                if ((now_ts - k.stamp_ns) <= far_ns && (dx * dx + dy * dy + dz * dz) <= max_r2) {
++                    kept.push_back(std::move(keyframes_[i]));
++                } else {
++                    recycled_kf_ = std::move(keyframes_[i]);
++                }
++            }
++            kept.push_back(std::move(keyframes_.back()));
++            keyframes_ = std::move(kept);
++        }
++        std::sort(keyframes_.begin(), keyframes_.end(),
++                  [](const Keyframe &a, const Keyframe &b) { return a.stamp_ns < b.stamp_ns; });
++        if (static_cast<int>(keyframes_.size()) <= cap)
++            return;
++
++        const int n_rec = std::max(2, cap * 3 / 10);
++        const int n_mid = std::max(2, cap * 4 / 10);
++        const int n_far = std::max(1, cap - n_rec - n_mid);
++
++        auto pick_victim = [&](const std::vector<size_t> &idxs, bool allow_oldest) -> size_t {
++            if (allow_oldest || idxs.size() == 1)
++                return idxs[0];
++            size_t best = idxs[1];
++            int64_t best_gap = (best + 1 < keyframes_.size())
++                                   ? (keyframes_[best + 1].stamp_ns - keyframes_[best].stamp_ns)
++                                   : 0;
++            for (size_t m = 2; m < idxs.size(); ++m) {
++                const size_t j = idxs[m];
++                const int64_t gap = (j + 1 < keyframes_.size())
++                                        ? (keyframes_[j + 1].stamp_ns - keyframes_[j].stamp_ns)
++                                        : 0;
++                if (gap < best_gap) {
++                    best_gap = gap;
++                    best = j;
++                }
++            }
++            return best;
++        };
++
++        while (static_cast<int>(keyframes_.size()) > cap) {
++            std::vector<size_t> recent_idx, mid_idx, far_idx;
++            for (size_t i = 0; i + 1 < keyframes_.size(); ++i) {
++                const int64_t age = now_ts - keyframes_[i].stamp_ns;
++                if (age <= rec_ns) recent_idx.push_back(i);
++                else if (age <= mid_ns) mid_idx.push_back(i);
++                else far_idx.push_back(i);
++            }
++            size_t victim = 0;
++            if (static_cast<int>(recent_idx.size()) + 1 > n_rec && !recent_idx.empty()) {
++                victim = pick_victim(recent_idx, static_cast<int>(mid_idx.size()) >= n_mid);
++            } else if (static_cast<int>(mid_idx.size()) > n_mid && !mid_idx.empty()) {
++                victim = pick_victim(mid_idx, static_cast<int>(far_idx.size()) >= n_far);
++            } else if (static_cast<int>(far_idx.size()) > n_far && !far_idx.empty()) {
++                victim = far_idx[0];
++            } else if (!recent_idx.empty()) {
++                victim = pick_victim(recent_idx, false);
++            } else if (!mid_idx.empty()) {
++                victim = pick_victim(mid_idx, false);
++            } else if (!far_idx.empty()) {
++                victim = far_idx[0];
++            }
++            recycled_kf_ = std::move(keyframes_[victim]);
++            keyframes_.erase(keyframes_.begin() + static_cast<std::ptrdiff_t>(victim));
++        }
++    }
++
+     void push_keyframe(Keyframe &&kf) {
+         bool promote = keyframes_.empty();
+         if (!promote) {
+@@ -1379,11 +1713,18 @@ class SphericalOccupancyCore {
+         if (promote) {
+             near_kf_ = kf;
+             has_near_ = true;
+-            if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes) {
+-                recycled_kf_ = std::move(keyframes_.front());
+-                keyframes_.pop_front();
++            const int64_t now_ts = kf.stamp_ns;
++            const double now_pos[3] = {kf.t_w_l[0], kf.t_w_l[1], kf.t_w_l[2]};
++            if (cfg_.kf_retention_policy == 1) {
++                keyframes_.push_back(std::move(kf));
++                evict_multiscale(now_ts, now_pos);
++            } else {
++                if (static_cast<int>(keyframes_.size()) >= cfg_.max_keyframes) {
++                    recycled_kf_ = std::move(keyframes_.front());
++                    keyframes_.pop_front();
++                }
++                keyframes_.push_back(std::move(kf));
+             }
+-            keyframes_.push_back(std::move(kf));
+         } else {
+             if (has_near_)
+                 recycled_kf_ = std::move(near_kf_);
+@@ -1400,6 +1741,7 @@ class SphericalOccupancyCore {
+     bool has_near_ = false;
+     std::unordered_map<int64_t, SurfaceTemporalState> states_;
+     std::vector<DynamicClusterC> last_clusters_;
++    std::vector<ShadowClusterCandidateC> last_shadow_cands_;
+     std::vector<int> cur_v_;
+     std::vector<int> cur_u_;
+     std::vector<float> cur_r_;
+@@ -1409,6 +1751,9 @@ class SphericalOccupancyCore {
+     std::vector<double> cur_wz_;
+     std::vector<uint8_t> seed_mask_;
+     std::vector<uint8_t> barrier_mask_;
++    std::vector<uint8_t> weak_free_mask_;
++    std::vector<uint8_t> long_static_mask_;
++    std::vector<uint8_t> true_ground_mask_;
+     std::vector<int16_t> dyn_grid_;
+     std::vector<int16_t> row_sum_;
+     std::vector<int16_t> acc_grid_;
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+index 53b50af..413b17a 100644
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,7 @@ which is included as part of this source code package.
  #include "fast_livo2_core/backend/midterm_hot_swap.hpp"
  #include "fast_livo2_core/backend/spherical_occupancy_core.hpp"
  #include "fast_livo2_core/backend/dynamic_tracker_core.hpp"
@@ -1388,7 +1418,7 @@
  #include <thread>
  #if __has_include(<cv_bridge/cv_bridge.hpp>)
  #include <cv_bridge/cv_bridge.hpp>
-@@ -318,6 +319,8 @@
+@@ -318,6 +319,8 @@ class LIVMapper {
      int midterm_profile_id_ = 2;
      bool midterm_auto_calibrate_sensor_ = false;
      bool midterm_enable_tracker_ = true;
@@ -1397,7 +1427,7 @@
      int midterm_min_free_votes_ = -1;
      int midterm_retire_free_streak_ = 4;
      double midterm_retire_min_span_s_ = 0.3;
-@@ -326,6 +329,7 @@
+@@ -326,6 +329,7 @@ class LIVMapper {
      uint64_t midterm_frame_counter_ = 0;
      std::unique_ptr<midterm_occ::SphericalOccupancyCore> midterm_occ_;
      std::unique_ptr<midterm_track::MidtermDynamicTrackerCore> midterm_tracker_;
@@ -1405,9 +1435,11 @@
      std::vector<midterm_track::DynamicTrackSnapshotC> midterm_latest_tracks_;
      fastlivo_backend::HotSwapChannel<VOXEL_LOCATION, VoxelOctoTree *> midterm_hot_swap_;
      std::vector<VoxelMapManager::ActivePlaneEntry> midterm_active_planes_;
+diff --git a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+index a7954b8..53a8617 100755
 --- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
-@@ -861,7 +861,16 @@
+@@ -861,7 +861,16 @@ void LIVMapper::handleLIO() {
              midterm_support_min_obj_h_.data());
          midterm_latest_tracks_.clear();
          const auto &mt_clusters = midterm_occ_->last_dynamic_clusters();
@@ -1425,7 +1457,7 @@
              midterm_latest_tracks_ = midterm_tracker_->update_from_clusters(
                  mt_clusters, static_cast<int64_t>(mt_stamp));
          }
-@@ -3235,6 +3244,8 @@
+@@ -3235,6 +3244,8 @@ void LIVMapper::initializeMidtermDynamic() {
      node->declare_parameter<int>("midterm_dynamic.profile_id", 2);
      node->declare_parameter<bool>("midterm_dynamic.auto_calibrate_sensor", false);
      node->declare_parameter<bool>("midterm_dynamic.enable_tracker", true);
@@ -1434,7 +1466,7 @@
      node->declare_parameter<int>("midterm_dynamic.min_free_votes", -1);
      node->declare_parameter<int>("midterm_dynamic.retire_free_streak", 4);
      node->declare_parameter<double>("midterm_dynamic.retire_min_span_s", 0.3);
-@@ -3248,6 +3259,8 @@
+@@ -3248,6 +3259,8 @@ void LIVMapper::initializeMidtermDynamic() {
      midterm_profile_id_ = node->get_parameter("midterm_dynamic.profile_id").as_int();
      midterm_auto_calibrate_sensor_ = node->get_parameter("midterm_dynamic.auto_calibrate_sensor").as_bool();
      midterm_enable_tracker_ = node->get_parameter("midterm_dynamic.enable_tracker").as_bool();
@@ -1443,7 +1475,7 @@
      midterm_min_free_votes_ = node->get_parameter("midterm_dynamic.min_free_votes").as_int();
      midterm_retire_free_streak_ = node->get_parameter("midterm_dynamic.retire_free_streak").as_int();
      midterm_retire_min_span_s_ = node->get_parameter("midterm_dynamic.retire_min_span_s").as_double();
-@@ -3278,9 +3291,17 @@
+@@ -3278,9 +3291,17 @@ void LIVMapper::initializeMidtermDynamic() {
      cfg.min_free_votes = midterm_min_free_votes_;
      cfg.retire_free_streak = std::max(1, midterm_retire_free_streak_);
      cfg.retire_min_span_ns = static_cast<int64_t>(std::max(0.0, midterm_retire_min_span_s_) * 1e9);

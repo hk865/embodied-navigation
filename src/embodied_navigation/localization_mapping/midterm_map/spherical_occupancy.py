@@ -24,7 +24,6 @@ from .types import DynamicCluster, DynamicTrackSnapshot, RawRayFrame, SurfaceEle
 
 if TYPE_CHECKING:
     from .dynamic_tracker import MidtermDynamicTracker
-    from .void_grid import SparseVoidGrid
 
 _AXIS_BITS = 21
 _AXIS_OFFSET = 1 << (_AXIS_BITS - 1)
@@ -1025,7 +1024,6 @@ class SphericalOccupancyEngine:
         frame: RawRayFrame,
         *,
         tracker: MidtermDynamicTracker | None = None,
-        void_grid: SparseVoidGrid | None = None,
     ) -> DynamicSegmentationResult:
         """执行自适应标定、物理死区支撑面、SPRT 前向种子、单次切簇投票与 Track 联动。"""
         T_submap_lidar = frame.T_odom_body @ frame.T_body_lidar
@@ -1053,17 +1051,6 @@ class SphericalOccupancyEngine:
         seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
             pts_s, support_mask, cur_v, cur_u, cur_r, cur_valid, frame.stamp_ns,
         )
-        if void_grid is not None and n_pts > 0:
-            vg_hit = void_grid.query_void_mask(pts_s, frame.stamp_ns)
-            vg_cand = cur_valid & (~support_mask) & (cur_r >= self.config.min_range) & vg_hit
-            if np.any(vg_cand):
-                vg_seed = _filter_dynamic_5x5(
-                    vg_cand, cur_v, cur_u, cur_valid, self.config.profile,
-                    self.config.min_dynamic_neighbors_5x5,
-                )
-                if np.any(vg_seed):
-                    seed_mask = seed_mask | vg_seed
-                    barrier_mask = barrier_mask & (~vg_seed)
         true_ground = support_mask & (support_height < min_obj_h)
         dyn_clusters: tuple[DynamicCluster, ...] = ()
         diag_cluster: dict[str, np.ndarray] | None = {} if self.config.record_diagnostics else None
@@ -1120,10 +1107,6 @@ class SphericalOccupancyEngine:
             self.map_store.update_dynamic_tracks(snapshots)
 
         self._push_keyframe(cur_kf)
-        if void_grid is not None:
-            void_grid.update_from_keyframe(
-                cur_kf, pts_s, self.config.profile, self.config, dynamic_mask=dyn_mask,
-            )
         hot_patch = self.map_store.publish_pending_hot_patch(frame.submap_id)
         return DynamicSegmentationResult(
             frame_id=frame.frame_id,
