@@ -605,6 +605,13 @@ class SphericalOccupancyCore {
         return true;
     }
 
+    size_t forget_surfaces(const std::vector<int64_t> &ids) {
+        size_t removed = 0;
+        for (auto id : ids)
+            removed += states_.erase(id);
+        return removed;
+    }
+
     void reset() {
         keyframes_.clear();
         has_near_ = false;
