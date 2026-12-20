@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-20 本地实验分支 `exp/slam-multiview-visual-surfaces` 已变基到 [Wave 2A](docs/design/wave2a-dynamic-occupancy-and-track.md) 的 `feat/slam-midterm-dynamic-track @ b8bc3c8`。[Wave 2B 首轮离线基准](experiments/slam-multiview-visual-surfaces/REPORT.md) 原始提交为 `27d4eb3`，视觉证据尚未写回跟踪或地图。本地 `main` 为 `20019d7`。下方保留历史盘点。
+
 > 2026-12-19 本地修复分支 `fix/midterm-surface-lifecycle` 以 `e7cadb7` 为父提交，改进[中端地图](src/embodied_navigation/localization_mapping/README.md)的视觉引用、动态面清退和帧间交付。与本地 `main @ 20019d7` 的关系见[任务板](docs/plan/TASKS.md)。下文保留历史盘点口径。
 
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
@@ -7,8 +9,6 @@
 Unitree Go2 embodied navigation stack in **Isaac Sim / DynaNav** (with **Habitat-Sim HM3D** cognitive/memory benchmarks): simulated sensors → FAST-LIVO2 frontend + V1–V4 Planar BA / dynamic SLAM backend + proprioceptive joint EKF → PCT global + native SCAN local planning → RouteTracker → RoboGauge MoE-CTS locomotion, topped by a unified Embodied Agent runtime (`agent/`), 3D/4D hierarchical hybrid memory (`semantic_mapping/`), offline 3D mesh reconstruction (`offline_recon_assets/`), and multi-camera visualization (`visualization/`).
 
 本文件面向“新开会话、快速讲透整个项目”的读者。阅读顺序：本文件 → [开发路线图 ROADMAP](docs/plan/ROADMAP.md) → [活体任务板 TASKS](docs/plan/TASKS.md) → [外部与内部基线总表 BASELINES](docs/plan/BASELINES.md) → [架构图谱](docs/architecture/README.md) → [协作规则 AGENTS](AGENTS.md) → 需要的模块 `README.md`。
-
-> 2026-12-20 本地实验分支 `exp/slam-multiview-visual-surfaces` 基于纯激光候选 `e7cadb7` 开展 [Wave 2B 配对基准与视觉运动证据实验](experiments/slam-multiview-visual-surfaces/REPORT.md)。本地 `main` 为 `20019d7`，上方 12 月 11 日盘点为历史记录。
 
 ## 1. 项目定位与端到端架构 / Overview & Architecture
 

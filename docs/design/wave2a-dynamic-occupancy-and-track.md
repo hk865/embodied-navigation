@@ -232,9 +232,9 @@ flowchart TD
 ```
 
 ### 5.1 2A ↔ Wave 2B（`exp/slam-multiview-visual-surfaces`）：解决误报与纯激光盲区
-- **合流前置**：Wave 2B 当前基于 `e7cadb7`，建议先合入本分支 `feat/slam-midterm-dynamic-track`，一次获得 `0016` 双向 `surface_id ↔ visual_point_id` 绑定、`C_multi10` 与 `ShadowTrack` 实例导出。
-- **2A → 2B（消除 96k 背景误报）**：2B 首轮实测表明全图无约束补偿光流会新增 `96,322` 个误报且仅能检出 `6.70%` 相机可见漏检点。联动后 2B 不再对全图无差别做光流，而是仅对 `candidate_track_ids >= 1`（包含 `SUSPECT` 早建轨簇）或同一 `surface_id` 边界内的像素**按同一物理面元裁剪图块**执行短距光流/ZNCC 检验。
-- **2B → 2A（去畸变前置 + 补盲 + 静态精化）**：把 2B 验证有效的**单扫逐束去畸变**前置给 2A；将通过深度与纹理检验的视觉运动证据接入 `ShadowEvidence` 预留槽位，使天空 `NaN`、贴墙纯切向慢移与远距稀疏骑行者无需激光穿空即可按统一可观测门控升级 `MOVING`；静态面元多视角法向/深度精化继续依托 `0016` 双向索引，在混合面分裂或清退时通过 `HotMapDoubleBuffer` 原子迁徙/解绑视觉点。
+- **变基进度**　2B 已将 [首轮离线基准](../../experiments/slam-multiview-visual-surfaces/REPORT.md) 从 `e7cadb7` 变基到 `feat/slam-midterm-dynamic-track @ b8bc3c8`，包含 `0016` 双向面元绑定、`C_multi10` 与 `0017` 早介入跟踪及实例导出。
+- **2A → 2B**　首轮全图补偿光流新增 96,322 个误报。4,105 个可见漏点中，275 个通过双窗匹配（6.70%），86 个通过运动判定（2.10%）。后续联调可在分配实例 ID 前用早期候选簇和续跟簇的 `point_indices` 选区，结合 `candidate_track_ids` 与 `surface_id` 做同面裁剪，验证短距光流与 ZNCC。
+- **2B → 2A（待联调）**　将已验证的逐束去畸变前置到共同输入，为 `ShadowEvidence` 增加视觉运动证据，单独验证无穿空情形下的升级条件与误报。静态面元精化沿用 `0016` 双向索引，拆分或清退时同步迁移或解绑视觉点。
 
 ### 5.2 2A ↔ Wave 2C（`exp/slam-degeneracy-guard-and-selection`）：退化双闭环
 - **补丁链零冲突**：2C 仅占 `0014-degeneracy-subspace-guard.patch`，与本分支 `0013 / 0015 / 0016 / 0017` 可在 `fast_livo2_source.py` 中直接按 `0011..0017` 顺序串联。
