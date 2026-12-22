@@ -21,6 +21,7 @@ from inertial_support import IMU_PERIOD_NS
 from live_surface import IMU
 from map_bridge import Coordinator, EVENT, PACKET, replay
 from online_prediction import InertialFollower
+from pose_continuity import MotionContinuity
 from read_recording import message_stamp_ns
 from replay_clock import ReplayClock
 from ros_shadow import wait_until
@@ -58,12 +59,13 @@ class PublishCorrection(Coordinator):
 
 
 class InertialPublisher:
-    def __init__(self, receiver):
+    def __init__(self, receiver, continuous):
         self.reader = receiver
         self.node = rclpy.create_node("inertial_prediction", namespace=f"/prediction_test_{os.getpid()}")
         self.publisher = self.node.create_publisher(PoseStamped, "estimated_pose", 10)
         self.node.create_subscription(PoseStamped, "estimated_pose", self.receive, 10)
         self.filter = InertialFollower()
+        self.continuity = MotionContinuity() if continuous else None
         self.corrections, self.outputs, self.timing = [], [], []
         self.measures = hashlib.sha256()
 
@@ -108,6 +110,8 @@ class InertialPublisher:
             append_sample(self.measures, self.stamp, sample)
             if pose is None:
                 continue
+            if self.continuity is not None:
+                pose = self.continuity.step(self.stamp, sample[:3], pose, self.filter.velocity)
             message = PoseStamped()
             message.header.frame_id = "surface_map"
             message.header.stamp.sec, message.header.stamp.nanosec = divmod(self.stamp, 1_000_000_000)
@@ -122,15 +126,17 @@ class InertialPublisher:
                             timing=np.asarray(self.timing, np.int64), outputs=np.asarray(self.outputs))
         result = dict(imu=sha256_file(sensor), measured=self.measures.hexdigest(), sha256=sha256_file(target),
                       corrected=len(self.corrections), published=len(self.timing))
+        if self.continuity is not None:
+            result["decay_s"] = self.continuity.decay_s
         atomic_write_json(out/"listener.json", result, indent=2)
         print(result, flush=True)
 
 
-def start(source, run, guard, build, visit, out, domain, cpu, channel, key, limit):
+def start(source, run, guard, build, visit, out, domain, cpu, channel, key, limit, continuous):
     if channel is not None:
         rclpy.init(args=[], domain_id=domain)
         with socket.socket(fileno=channel) as receiver:
-            node = InertialPublisher(receiver)
+            node = InertialPublisher(receiver, continuous)
             try:
                 node.run(source/VISITS[visit]/"sensors"/"imu.npz", out, limit)
             finally:
@@ -166,4 +172,5 @@ if __name__ == "__main__":
     parser.add_argument("--channel", type=int)
     parser.add_argument("--key", choices=("output", "budget_fixed"), default="budget_fixed")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--continuous", action="store_true")
     start(**vars(parser.parse_args()))

@@ -186,7 +186,7 @@ case "$stage" in
                 --refocus --spacing --boundary --paths --repeat
         done
         ;;
-    bridge|pacing|listener)
+    bridge|pacing|listener|continuity)
         prepare_ros "$1" "$2"
         export LD_LIBRARY_PATH="$3/lib:$LD_LIBRARY_PATH" AMENT_PREFIX_PATH="$3:$AMENT_PREFIX_PATH" OMP_NUM_THREADS=4
         cores_b=${5:-4-7} cores_c=${6:-8-11} cores_d=${7:-0-3}

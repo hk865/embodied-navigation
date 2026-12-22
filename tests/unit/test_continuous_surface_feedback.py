@@ -27,6 +27,8 @@ try:
     from replay_clock import ReplayClock, timings
     from inertial_prediction import predict, available_ticks
     from online_prediction import InertialFollower
+    from pose_continuity import MotionContinuity
+    from score_stream import step_change
     from clock_pairing import align_events, sample_times, freshness
     from observable_map import MapActivation, Matches, ORDER, linearize, split_guard
     from photometric_factors import reprojection_rows
@@ -156,6 +158,52 @@ def _m(seed):
 
 
 class PredictionTest(unittest.TestCase):
+    def test_step_change_compares_motion_and_keeps_reacquisition(self):
+        truth = np.tile(np.eye(4), (4, 1, 1))
+        truth[:, 0, 3] = np.arange(4)*.002
+        published = truth.copy()
+        published[2:, 0, 3] += .006
+        published[2:, :3, :3] = se3_exp(np.array([0., 0., 0., 0., .1, 0.]))[:3, :3]
+        stats = step_change(published, truth, np.array([False, True, False]))
+        self.assertEqual(stats["above_five_mm"], 1)
+        self.assertAlmostEqual(stats["mm"]["updated_p95"], 6.)
+        self.assertAlmostEqual(stats["mm"]["other_p95"], 0.)
+        self.assertAlmostEqual(stats["deg"]["updated_p95"], np.degrees(.1))
+        self.assertAlmostEqual(stats["deg"]["other_p95"], 0.)
+
+    def test_motion_continuity_advances_body_before_blending(self):
+        from scipy.spatial.transform import Rotation
+        track = MotionContinuity()
+        naive = MotionContinuity(transport=False)
+        omega = np.array([.16, -.72, .2])
+        speed = np.array([.25, -.1, .04])
+        initial = Rotation.from_euler("x", 1.).as_matrix()
+        for i in range(60):
+            current = np.eye(4)
+            current[:3, :3] = initial @ Rotation.from_rotvec(omega*(i*.005)).as_matrix()
+            current[:3, 3] = speed*(i*.005)
+            before = current.copy()
+            value = track.step(i*5_000_000, omega, current, speed)
+            delayed = naive.step(i*5_000_000, omega, current, speed)
+            np.testing.assert_array_equal(current, before)
+            np.testing.assert_allclose(value, current, atol=1.e-13)
+        self.assertGreater(np.linalg.norm(delayed[:3, 3]-value[:3, 3]), .01)
+        self.assertGreater(np.linalg.norm(delayed[:3, :3]-value[:3, :3]), .01)
+
+    def test_motion_continuity_recovers_after_gap_without_rewriting_history(self):
+        track, zero = MotionContinuity(.05), np.zeros(3)
+        past = track.step(0, zero, np.eye(4), zero)
+        revised = np.eye(4)
+        revised[0, 3] = .2
+        revised[:3, :3] = se3_exp(np.array([0., 0., 0., 0., 0., .6]))[:3, :3]
+        np.testing.assert_array_equal(track.step(10_000_000, zero, revised, None), np.eye(4))
+        for i in range(1, 6):
+            pose = track.step(10_000_000+i*5_000_000, zero, revised, zero)
+            gain = 1.-np.exp(-.1*i)
+            self.assertAlmostEqual(pose[0, 3], .2*gain)
+            self.assertAlmostEqual(np.arctan2(pose[1, 0], pose[0, 0]), .6*gain)
+        np.testing.assert_array_equal(past, np.eye(4))
+
     def test_clocks_preserve_burst_order(self):
         stream = dict(imu=np.array([[0, 11, 0], [5_000_000, 44, 4]]),
                       laser=np.array([[0, 12, 1]]), camera=np.array([[0, 12, 3]]))
