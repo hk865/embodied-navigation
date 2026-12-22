@@ -279,6 +279,10 @@ case "$stage" in
             score_panel "$capture" "$model" "$name"
         done
         ;;
+    calibration)
+        source "$here/calibration_checks.sh"
+        check_mount "$1/offsets" "$out/panels/offsets" "$out/calibration"
+        ;;
     panel-score) score_panel "$1" "$2" "$3" ;;
     *) echo "未知阶段 $stage" >&2; exit 2 ;;
 esac

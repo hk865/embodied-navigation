@@ -16,6 +16,8 @@ _ROOT = Path(__file__).resolve().parents[2]/"experiments"
 sys.path[:0] = [str(_ROOT/k) for k in ("continuous-surface-feedback", "isaac-robot-reconstruction",
                                        "isaac-surface-reconstruction")]
 try:
+    from epipolar_calibration import constraint, recover
+    from calibration_stress import calibrated, stable_masks, variants
     from coarse_focus import BASE, DEPTH, pool_depth
     from frozen_layers import label_rays, load_masks, visual_exclusion
     from echo_pairs import pair_slots
@@ -117,6 +119,55 @@ class SheetTest(unittest.TestCase):
 
 
 class RepeatTest(unittest.TestCase):
+    def test_uncertain_mask_is_separate_from_stable_contact(self):
+        masks = {name: np.array([True, True, False, False]) for name, _ in variants()}
+        self.assertEqual(len(masks), 19)
+        self.assertIn("yaw_mdeg-25", masks)
+        masks["z_mm+5"][1] = False
+        masks["yaw_mdeg-1000"][0] = False
+        masks["focal_permille+10"][2] = True
+        result = stable_masks(masks)
+        np.testing.assert_array_equal(result["fine"], [1, 1, 0, 0])
+        np.testing.assert_array_equal(result["small"], [1, 0, 0, 0])
+        np.testing.assert_array_equal(result["small_uncertain"], [0, 1, 0, 0])
+        self.assertFalse(result["wide"].any())
+        np.testing.assert_array_equal(result["wide_uncertain"], [1, 1, 1, 0])
+
+    def test_epipolar_cross_score_and_focal_observability(self):
+        rng = np.random.default_rng(440)
+        poses = np.tile(np.eye(4), (4, 1, 1))
+        poses[[1, 3], 0, 3] = [.21, -.37]
+
+        def project():
+            samples = []
+            for i in (0, 2):
+                points = rng.uniform([-1., -.7, 2.3], [1., .7, 5.], size=(75, 3))
+                def pixels(camera):
+                    local = (points-camera[:3, 3]) @ camera[:3, :3]
+                    return local[:, :2]*360./local[:, 2:]
+                samples.append(np.c_[np.full(len(points), i), np.full(len(points), i+1),
+                                     pixels(poses[i]), pixels(poses[i+1])])
+            return samples
+
+        self.assertEqual(recover(poses, project(), 362.)["status"], "unobservable")
+        poses[[1, 3], :3, :3] = Rotation.from_euler("y", [.13, -.17]).as_matrix()
+        trial = project()
+        np.testing.assert_allclose(constraint(poses, trial[0])(360.), 0., atol=1.e-11)
+        result = recover(poses, trial, 362.)
+        self.assertAlmostEqual(result["combined"], 360., places=5)
+        self.assertTrue(result["cross_improves"])
+        self.assertEqual(recover(poses, [trial[0], trial[1][:0]], 362.)["status"], "unobservable")
+
+    def test_mount_perturbation_uses_optical_frame(self):
+        view = np.eye(4)
+        view[:3, :3] = Rotation.from_euler("y", 90., degrees=True).as_matrix()
+        nominal = [32, 24, 100.]
+        updated, camera = calibrated({"host": view}, nominal, 15., -250., 5.)
+        np.testing.assert_allclose(np.array(updated["host"])[:3, 3], [.015, 0., 0.], atol=1.e-15)
+        np.testing.assert_array_equal(view[:3, 3], 0.)
+        self.assertAlmostEqual(camera[2], 100.5)
+        self.assertEqual(nominal[2], 100.)
+
     def test_matching_windows_share_no_photo(self):
         poses = np.repeat(np.eye(4)[None], 45, axis=0)
         poses[:, 0, 3] = np.linspace(-1., 1., len(poses))
