@@ -544,7 +544,8 @@ class Hunyuan3DCompletionBackend:
                 )
                 for tok in self.cli_template
             ]
-            cmd = [str(Path(arg).resolve()) if os.path.isfile(arg) else arg for arg in cmd]
+            # 切换子进程目录需要绝对路径。解析虚拟环境解释器的软链会丢失它旁边的包配置。
+            cmd = [str(Path(arg).absolute()) if os.path.isfile(arg) else arg for arg in cmd]
             self._subprocess_runner(cmd, check=True, timeout=self.timeout_s, capture_output=True,
                                     text=True, env=env, cwd=run_dir)
             mesh = _parse_obj_mesh_simple(out_obj)

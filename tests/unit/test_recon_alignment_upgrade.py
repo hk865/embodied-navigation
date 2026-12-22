@@ -110,6 +110,22 @@ class TestAlignmentUpgrade(unittest.TestCase):
         self.assertGreaterEqual(len(result.weak_directions), 3)
         self.assertEqual(result.scale_at_bounds, (True, False, False))
 
+    def test_external_generator_preserves_environment_executable_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            binary = Path(root)/"base"
+            binary.touch()
+            interpreter = Path(root)/"venv"/"bin"/"python"
+            interpreter.parent.mkdir(parents=True)
+            interpreter.symlink_to(binary)
+
+            def run(command, **kwargs):
+                self.assertEqual(command[0], str(interpreter.absolute()))
+                Path(command[-1]).write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+
+            engine = align.Hunyuan3DCompletionBackend(
+                mode="external_cli", cli_template=[str(interpreter), "{output_obj}"], subprocess_runner=run)
+            engine.complete(observed_points_world=self.box.vertices, work_dir=root)
+
     def test_y_up_centimeters_negative_indices_and_isolated_invocations(self):
         with tempfile.TemporaryDirectory() as root:
             outputs = []
