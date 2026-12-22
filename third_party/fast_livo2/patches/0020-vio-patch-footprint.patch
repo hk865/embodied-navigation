@@ -30,9 +30,11 @@
 +            const int v_ref_i = static_cast<int>(v_grid);
              float subpix_u_ref = (u_ref - u_ref_i) / scale;
              float subpix_v_ref = (v_ref - v_ref_i) / scale;
-@@ -2008,3 +2024,5 @@
+@@ -2008,5 +2024,7 @@
          }
 
 +        if (!n_meas)
 +            break;
          error = error / n_meas;
+
+         compute_jacobian_time += omp_get_wtime() - t1;
