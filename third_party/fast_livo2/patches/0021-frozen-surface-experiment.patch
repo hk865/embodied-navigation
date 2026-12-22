@@ -1,0 +1,45 @@
+--- a/fast_livo2_core/src/voxel_map.cpp
++++ b/fast_livo2_core/src/voxel_map.cpp
+@@ -15,2 +15,3 @@
+ #include "voxel_map.h"
++#include "frozen_association.hpp"
+ #include "surface_lifecycle.h"
+@@ -627,2 +628,4 @@
++        surface_prior::begin_rows();
+         BuildResidualListOMP(pv_list_, ptpl_list_);
++        surface_prior::associate(ptpl_list_, state_.rot_end, state_.pos_end);
+         if (diagnostic_enabled)
+@@ -653,2 +656,3 @@
+         // LIO_JACOBIAN_PARALLEL_END production_rows_call
++        surface_prior::marginalize(Hsub, Hsub_T_R_inv);
+         EKF_stop_flg = false;
+@@ -661,2 +665,5 @@
+         H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
++        V3D rate_rhs = V3D::Zero();
++        if (surface_prior::uses_velocity())
++            rate_rhs = surface_prior::velocity_block(Hsub, Hsub_T_R_inv, meas_vec, H_T_H);
+         // EigenSolver<Matrix<double, 6, 6>> es(H_T_H.block<6,6>(0,0));
+@@ -670,2 +677,4 @@
+                    G.block<DIM_STATE, 6>(0, 0) * vec.block<6, 1>(0, 0);
++        if (surface_prior::uses_velocity())
++            solution = surface_prior::velocity_solution(K_1, H_T_H, HTz, rate_rhs, vec, G);
+         int minRow, minCol;
+@@ -1281,2 +1290,4 @@
+             ptpl_list.push_back(all_ptpl_list[i]);
++            if (surface_prior::models_motion())
++                surface_prior::row_time(feats_down_body_->points[i].curvature);
+         }
+--- a/fast_livo2_core/src/vio.cpp
++++ b/fast_livo2_core/src/vio.cpp
+@@ -14,3 +14,4 @@
+ #include "vio.h"
++#include "frozen_association.hpp"
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
+@@ -885,3 +886,5 @@
+-            visual_submap->voxel_points.push_back(pt);
++            if (surface_prior::exclude(pt->pos_))
++                continue;
++            visual_submap->voxel_points.push_back(pt);
+             visual_submap->propa_errors.push_back(error);
+             visual_submap->search_levels.push_back(search_level);

@@ -21,6 +21,24 @@ from initial_motion import before_first, initial_speed
 from shutter import exposure_pose
 
 
+def advance_imu(pose, velocity, force, dt, increment):
+    """按实际物理步末的比力做半隐式积分，就地更新姿态、速度和位置。"""
+    pose[:3, :3] = pose[:3, :3] @ increment
+    velocity += (pose[:3, :3] @ force-[0., 0., 9.81])*dt
+    pose[:3, 3] += velocity*dt
+
+
+def zero_end_speed_offset(end_rotation, first, begin, imu, imu_times, steps, inc):
+    """回代到前一时刻，给出末速度为零时沿时间正向的位移取负值。"""
+    offset = np.zeros(3)
+    r = end_rotation
+    for j in range(begin, first, -1):
+        acc = r @ imu[j, 3:] - [0., 0., 9.81]
+        offset += acc*steps[j]*((imu_times[j-1]-imu_times[first])*1.e-9)
+        r = r @ inc[j].T
+    return offset
+
+
 def at_render_knots(times, body, imu_times, imu, phase):
     """将每个原生状态向前传播至下一渲染位姿关键点。用上一段的位移与比力积分反求末速度。
 
@@ -43,20 +61,12 @@ def at_render_knots(times, body, imu_times, imu, phase):
     velocity = initial_speed(body, imu[forward], steps[forward], inc[forward])
     for i, (begin, end) in enumerate(zip(base, exposure)):
         if i:
-            velocity = np.zeros(3)
             first = base[i-1]
-            r = body[i, :3, :3]
-            # 对半隐式积分回代。末速度相对区间平均速度的修正为各加速度乘以其前置时间。
-            for j in range(begin, first, -1):
-                acc = r @ imu[j, 3:] - [0., 0., 9.81]
-                velocity += acc*steps[j]*((imu_times[j-1]-imu_times[first])*1.e-9)
-                r = r @ inc[j].T
+            velocity = zero_end_speed_offset(body[i, :3, :3], first, begin, imu, imu_times, steps, inc)
             velocity += body[i, :3, 3] - body[i-1, :3, 3]
             velocity /= (imu_times[begin]-imu_times[first])*1.e-9
         for j in range(begin+1, end+1):
-            out[i, :3, :3] = out[i, :3, :3] @ inc[j]
-            velocity += (out[i, :3, :3] @ imu[j, 3:]-[0., 0., 9.81])*steps[j]
-            out[i, :3, 3] += velocity*steps[j]
+            advance_imu(out[i], velocity, imu[j, 3:], steps[j], inc[j])
     return out
 
 

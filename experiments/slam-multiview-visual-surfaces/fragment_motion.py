@@ -12,7 +12,7 @@ from scipy.spatial import cKDTree
 
 from embodied_navigation.common.geometry import PinholeCamera
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
-from embodied_navigation.localization_mapping.midterm_map.visual_motion import FlowConfig, _patches
+from embodied_navigation.localization_mapping.midterm_map.visual_motion import FlowConfig, centered_patches
 from embodied_navigation.localization_mapping.midterm_map.visual_projection import nearest_depth, project_inside
 from baseline import NAMES, checked_file, frame_slices, load_sequence, read_gray
 
@@ -28,7 +28,7 @@ def _texture(view, xyz, cam):
     ids = ids[keep]
     features = np.full((len(xyz), 49), np.nan, np.float32)
     if len(ids):
-        patches = _patches(view["image"], uv[ids].astype(np.float32))
+        patches = centered_patches(view["image"], uv[ids].astype(np.float32))
         norms = np.linalg.norm(patches, axis=1, keepdims=True)
         features[ids] = patches / np.where(norms > 0, norms, np.nan)
     return uv, features

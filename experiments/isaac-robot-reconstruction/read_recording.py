@@ -15,20 +15,33 @@ from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_T
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
 
 
-def messages(bag, topics=()):
+def open_recording(bag, topics=()):
+    """按白名单读取 MCAP，保留原始序列化消息。"""
     import rosbag2_py
-    from rclpy.serialization import deserialize_message
-    from rosidl_runtime_py.utilities import get_message
 
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id="mcap"),
                 rosbag2_py.ConverterOptions("", ""))
     if topics:
         reader.set_filter(rosbag2_py.StorageFilter(topics=list(topics)))
-    types = {t.name: get_message(t.type) for t in reader.get_all_topics_and_types()}
+    return reader
+
+
+def arrivals(bag, topics=()):
+    """同时保留记录端时钟，供因果回放核对异步到达次序。"""
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
+    reader = open_recording(bag, topics)
+    types = {t.name: get_message(t.type) for t in reader.get_all_topics_and_types() if not topics or t.name in topics}
     while reader.has_next():
-        topic, data, _ = reader.read_next()
-        yield topic, deserialize_message(data, types[topic])
+        topic, data, received = reader.read_next()
+        yield topic, deserialize_message(data, types[topic]), received
+
+
+def messages(bag, topics=()):
+    for topic, message, _ in arrivals(bag, topics):
+        yield topic, message
 
 
 def installation(result, out):
@@ -43,14 +56,35 @@ def installation(result, out):
     atomic_write_json(out / "mount.json", fields, indent=2)
 
 
-def unpack_scan(msg, dest):
-    """保留未做运动补偿的 IMU 坐标端点、束时与线号，文件名取完整扫描结束时刻。"""
+def raw_packet(msg):
+    """保留未做运动补偿的 IMU 坐标端点、束时、线号和原始强度。"""
     if msg.cloud.point_step != OUSTER_DTYPE.itemsize or msg.cloud.is_bigendian:
         raise ValueError("不支持的原始雷达布局")
     packet = np.frombuffer(msg.cloud.data, dtype=OUSTER_DTYPE)
     xyz = np.column_stack([packet[k] for k in ("x", "y", "z")])
-    np.savez(dest / f"{msg.source_end_ns}.npz", xyz=xyz, t=packet["t"], ring=packet["ring"],
-             start=msg.source_start_ns, end=msg.source_end_ns, frame_start=msg.coordinate_frame_start_ns)
+    return dict(xyz=xyz, t=packet["t"], ring=packet["ring"], intensity=packet["intensity"],
+                start=msg.source_start_ns, end=msg.source_end_ns, frame_start=msg.coordinate_frame_start_ns)
+
+
+def unpack_scan(msg, dest):
+    np.savez(dest / f"{msg.source_end_ns}.npz", **raw_packet(msg))
+
+
+def imu_sample(msg):
+    g, a = msg.angular_velocity, msg.linear_acceleration
+    return [g.x, g.y, g.z, a.x, a.y, a.z]
+
+
+def rgb_pixels(msg):
+    if msg.encoding != "rgb8" or msg.step != msg.width*3:
+        raise ValueError(f"unexpected RGB format: {msg.encoding}, step={msg.step}")
+    return np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)
+
+
+def pose_input(message):
+    """原生里程计在离线和回调侧共用同一四元数归一化及坐标约定。"""
+    p, q = message.pose.pose.position, message.pose.pose.orientation
+    return pose_transform([p.x, p.y, p.z], [q.w, q.x, q.y, q.z])
 
 
 def extract(bag, out):
@@ -71,19 +105,14 @@ def extract(bag, out):
                               native_frame=msg.native_frame_id, points=msg.cloud.width,
                               sha256=sha256(msg.cloud.data).hexdigest()))
         elif topic == "/dynanav/camera":
-            if msg.encoding != "rgb8" or msg.step != msg.width*3:
-                raise ValueError(f"unexpected RGB format: {msg.encoding}, step={msg.step}")
-            pixels = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)
+            pixels = rgb_pixels(msg)
             Image.fromarray(pixels).save(rgb / f"{stamp}.png", compress_level=1)
         elif topic == "/dynanav/camera_info":
             calibrations.add((msg.width, msg.height, *map(float, msg.k)))
         elif topic == "/dynanav/imu":
-            g, a = msg.angular_velocity, msg.linear_acceleration
-            imu.append([g.x, g.y, g.z, a.x, a.y, a.z])
+            imu.append(imu_sample(msg))
         elif topic.endswith(("odometry", "aft_mapped_to_init")):
-            p, q = msg.pose.pose.position, msg.pose.pose.orientation
-            pose = pose_transform([p.x, p.y, p.z], [q.w, q.x, q.y, q.z])
-            odom[topic].append(pose)
+            odom[topic].append(pose_input(msg))
     for topic, poses in odom.items():
         np.savez(out / (topic.split("/")[-1]+".npz"),
                  stamp_ns=np.asarray(stamps[topic], dtype=np.int64), poses=np.stack(poses))

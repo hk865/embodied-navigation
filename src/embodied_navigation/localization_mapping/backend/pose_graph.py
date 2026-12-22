@@ -102,7 +102,7 @@ class PoseGraph:
         converged = False
         done = 0
         for done in range(1, iterations + 1):
-            H, g = self._normal_equations(self.poses)
+            H, g = self.linearize()
             diag = H.diagonal().copy()
             diag[diag <= 0.0] = 1e-6
             step = spsolve((H + damping * sparse.diags(diag)).tocsc(), -g)
@@ -145,6 +145,10 @@ class PoseGraph:
             s = weight * (e_z * e_z)
             total += c2 * np.log1p(s / c2) if robust else s
         return float(total)
+
+    def linearize(self):
+        """在当前节点上形成右扰动正规方程，锚点不占列，节点顺序与加入顺序一致。"""
+        return self._normal_equations(self.poses)
 
     def _normal_equations(self, poses):
         """H and g over the free nodes (all but the first)."""

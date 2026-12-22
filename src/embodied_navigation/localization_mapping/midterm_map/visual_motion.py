@@ -40,14 +40,16 @@ class MotionEvidence:
 
 
 @dataclass(frozen=True)
-class _View:
+class PatchView:
+    """同一曝光时刻的灰度图、相机外姿与光轴深度，像素坐标以数组下标为中心。"""
+
     stamp_ns: int
     gray: np.ndarray
     T_cam_odom: np.ndarray
     depth: np.ndarray
 
 
-def _patches(gray, uv, radius=3):
+def centered_patches(gray, uv, radius=3):
     """双线性取样小图块并去掉直流分量，按行计算亮度归一化相关。"""
     import cv2
 
@@ -80,9 +82,9 @@ class VisualMotionProbe:
     def __init__(self, camera: PinholeCamera, config: FlowConfig = FlowConfig()):
         self.camera = camera
         self.config = config
-        self._history: deque[_View] = deque()
+        self._history: deque[PatchView] = deque()
 
-    def _track(self, gray, points, uv, eligible, previous, dt):
+    def track_patches(self, gray, points, uv, eligible, previous, dt):
         """以静态重投影初始化金字塔光流，依次检查往返、观测支撑、遮挡和纹理。"""
         import cv2
 
@@ -127,7 +129,7 @@ class VisualMotionProbe:
                 & (np.linalg.norm(back - origin, axis=1) <= cfg.fb_limit_px))
         ids, origin, target = ids[good], origin[good], target[good]
         if len(ids):
-            textured = _correlated(_patches(gray, origin), _patches(previous.gray, target), cfg.min_zncc)
+            textured = _correlated(centered_patches(gray, origin), centered_patches(previous.gray, target), cfg.min_zncc)
             ids, target = ids[textured], target[textured]
             passed[ids] = True
             raw[ids] = target - uv[ids]
@@ -156,7 +158,7 @@ class VisualMotionProbe:
         width = 2 * cfg.depth_radius_px + 1
         depth = cv2.erode(zbuf, np.ones((width, width), np.uint8))
         past = tuple(self._history)
-        self._history.append(_View(stamp_ns, gray.copy(), T_cam_odom.copy(), depth))
+        self._history.append(PatchView(stamp_ns, gray.copy(), T_cam_odom.copy(), depth))
         checked = np.zeros(len(points_odom), dtype=bool)
         error = np.full(len(points_odom), np.nan, dtype=np.float32)
         if query_mask is not None and not np.any(query_mask):
@@ -183,8 +185,8 @@ class VisualMotionProbe:
         valid[ids] &= (far[v, u] - near[v, u] <=
                        2 * cfg.depth_tolerance_m + span * z[ids] / min(self.camera.fx, self.camera.fy))
         (t1, short), (t2, long) = refs
-        first, raw1, res1 = self._track(gray, points_odom, uv, valid, short, t1)
-        checked, raw2, res2 = self._track(gray, points_odom, uv, first, long, t2)
+        first, raw1, res1 = self.track_patches(gray, points_odom, uv, valid, short, t1)
+        checked, raw2, res2 = self.track_patches(gray, points_odom, uv, first, long, t2)
         error[checked] = np.linalg.norm(res2[checked], axis=1)
         return MotionEvidence(
             checked, checked & _consistent(res1, res2, t1, t2, cfg),

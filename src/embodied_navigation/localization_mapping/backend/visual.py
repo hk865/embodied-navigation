@@ -104,7 +104,8 @@ def _import_cv2(feature_type: str):
     return cv2
 
 
-def _create_cv_detector(feature_type: str, max_features: int):
+def create_cv_detector(feature_type: str, max_features: int):
+    """给图像特征、建图和回访提供同一套局部特征提取器。"""
     cv2 = _import_cv2(feature_type)
     if feature_type == "orb":
         return cv2.ORB_create(nfeatures=max_features)
@@ -195,7 +196,7 @@ def extract_visual_features(
 
     observation = keyframe.visual
     gray_u8 = np.clip(np.rint(observation.gray), 0, 255).astype(np.uint8)
-    detector = _create_cv_detector(feature_type, max_features)
+    detector = create_cv_detector(feature_type, max_features)
     keypoints, desc = detector.detectAndCompute(gray_u8, None)
     is_binary = feature_type in _BINARY_FEATURES
     if not keypoints or desc is None or len(keypoints) == 0:
@@ -264,27 +265,38 @@ def _match_descriptors(
         )
         return fa.points_body[valid], fb.points_body[indices[valid, 0]]
 
-    cv2 = _import_cv2(fa.feature_type)
-    norm_type = cv2.NORM_HAMMING if fa.is_binary else cv2.NORM_L2
+    i, j = descriptor_indices(fa.descriptors, fb.descriptors, fa.is_binary, ratio_threshold)
+    return np.asarray(fa.points_body[i], dtype=float), np.asarray(fb.points_body[j], dtype=float)
+
+
+def descriptor_indices(
+    source: np.ndarray,
+    target: np.ndarray,
+    is_binary: bool,
+    ratio_threshold: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """正向比率检验并反向互检，供三维配准与二维重投影共用。"""
+    if not len(source) or len(target) < 2:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
+    cv2 = _import_cv2("descriptor")
+    norm_type = cv2.NORM_HAMMING if is_binary else cv2.NORM_L2
     bf = cv2.BFMatcher(norm_type, crossCheck=False)
-    fwd = bf.knnMatch(fa.descriptors, fb.descriptors, k=2)
-    bwd = bf.knnMatch(fb.descriptors, fa.descriptors, k=1)
-    rev_best = np.full(len(fb.points_body), -1, dtype=np.intp)
+    fwd = bf.knnMatch(source, target, k=2)
+    bwd = bf.knnMatch(target, source, k=1)
+    rev_best = np.full(len(target), -1, dtype=np.intp)
     for pair in bwd:
         if pair:
             rev_best[pair[0].queryIdx] = pair[0].trainIdx
 
-    src_pts, dst_pts = [], []
+    src_ids, dst_ids = [], []
     for pair in fwd:
         if len(pair) < 2:
             continue
         m1, m2 = pair[0], pair[1]
         if m1.distance < ratio_threshold * m2.distance and rev_best[m1.trainIdx] == m1.queryIdx:
-            src_pts.append(fa.points_body[m1.queryIdx])
-            dst_pts.append(fb.points_body[m1.trainIdx])
-    if not src_pts:
-        return np.empty((0, 3), dtype=float), np.empty((0, 3), dtype=float)
-    return np.asarray(src_pts, dtype=float), np.asarray(dst_pts, dtype=float)
+            src_ids.append(m1.queryIdx)
+            dst_ids.append(m1.trainIdx)
+    return np.asarray(src_ids, dtype=np.intp), np.asarray(dst_ids, dtype=np.intp)
 
 
 def verify_visual(
