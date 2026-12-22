@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-22 本地实验分支 `exp/slam-multiview-visual-surfaces` 完成 [Go2 四趟实走与 FAST-LIVO2 重建对照](experiments/isaac-robot-reconstruction/REPORT.md)。Isaac Sim 中按项目里程计行走，停车后由 [rebuild.py](experiments/isaac-robot-reconstruction/rebuild.py) 读取实收激光、图像、IMU 与 MapStore。数据卷 `runs/slam-multiview-visual-surfaces/20261222T032514Z/showcase/index.html` 可逐束检查、回放与对比单趟 / 多趟模型。原生逐束归档默认关闭，离线重建与定位对照未写回导航。
+
 > 2026-12-22 在本地 `exp/slam-multiview-visual-surfaces` 做了 [Isaac Sim 环境重建实验](experiments/isaac-surface-reconstruction/REPORT.md)。从单椅、八物体回环到办公室，分别检查连续扫描、几何精化、2DGS 外观、实例分离和 PhysX 接触。数据卷 `runs/slam-multiview-visual-surfaces/20261221T142140Z/showcase/index.html` 可离线查看。测量和生成候选分开保留，未接入导航主链。
 
 > 2026-12-21 本地实验分支 `exp/slam-multiview-visual-surfaces` 已变基到 [Wave 2A](docs/design/wave2a-dynamic-occupancy-and-track.md) 的 `feat/slam-midterm-dynamic-track @ b8bc3c8`。[Wave 2B 首轮离线基准](experiments/slam-multiview-visual-surfaces/REPORT.md) 原始提交为 `27d4eb3`。[关联前的候选观测](experiments/slam-multiview-visual-surfaces/REPORT.md#关联前的候选观测)已独立复跑，`0018` 从原生去畸变过程导出采样射线。[动态归属和静态面元复核](experiments/slam-multiview-visual-surfaces/REPORT.md#动态归属与静态面元双线复核)覆盖四组公开激光序列、Isaac 八段回放与 M3DGR 固定位姿留出实验。附属点和面元评分只供离线评估。本地 `main` 为 `20019d7`。下方保留历史盘点。

@@ -105,7 +105,7 @@ add_test(NAME dynanav_multicamera_joint_native COMMAND test_multicamera_joint)
 set_tests_properties(dynanav_multicamera_joint_native PROPERTIES TIMEOUT 30)
 
 # 面元生存期只用与共享库一起安装的头文件，避免混用未应用补丁的结构布局。
-add_executable(test_surface_lifecycle test_surface_lifecycle.cpp)
+add_executable(test_surface_lifecycle test_surface_lifecycle.cpp test_vio_patch_support.cpp)
 target_include_directories(test_surface_lifecycle PRIVATE "${native_prefix}/include"
     "${native_prefix}/include/fast_livo2_core/core")
 target_compile_definitions(test_surface_lifecycle PRIVATE X86_ARCH ROOT_DIR="${CMAKE_CURRENT_BINARY_DIR}/")

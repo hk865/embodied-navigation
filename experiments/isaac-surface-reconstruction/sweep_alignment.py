@@ -66,7 +66,8 @@ def align_packet(key, packet, exposure, sweep, path):
     dt = packet["offset"].astype(np.int64) + (start - exposure)
     raw = RawRayFrame(frame_id=int(key), stamp_ns=exposure, submap_id="survey",
                       T_odom_body=path[-1][1], T_body_lidar=camera_lidar, points_lidar=packet["xyz"],
-                      ray_origins_lidar=np.zeros(3), point_time_offsets_ns=dt,
+                      ray_origins_lidar=packet["origins"] if "origins" in packet else np.zeros(3),
+                      point_time_offsets_ns=dt,
                       exposure_stamp_ns=exposure, source_indices=packet["raw_index"], source_count=count)
     poses = Se3Trajectory([(t / 1.e9, p) for t, p in path])
     return deskew_sensor_frame(raw, poses)

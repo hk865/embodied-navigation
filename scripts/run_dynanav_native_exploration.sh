@@ -6,9 +6,11 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--shutdown-grace-s SECONDS]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--reconstruction-frames COUNT] [--shutdown-grace-s SECONDS]
 
 Defaults:
+  --reconstruction-frames COUNT
+                   限量保存原生逐束重建输入到 observer/reconstruction，不改变定位关键帧节奏，需支持该参数的前端。
   --shutdown-grace-s SECONDS
                    覆盖停靠、辅助进程退出和后端保存的宽限秒数，默认分别是 20、10、90。
   --backend-config configs/localization_mapping/slam_combined_lidar_gravity_ba.json
@@ -39,9 +41,9 @@ BACKEND_POSE=false
 WITH_SLAM_OBSERVER=false
 ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
-EXPERIMENT_CONFIG=""
 LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
 BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
+RECONSTRUCTION_FRAMES=0
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
 HAS_LOCAL_MAP_RADIUS=false
@@ -51,6 +53,9 @@ while (($#)); do
         --shutdown-grace-s)
             [[ ${2:-} =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "Expected nonnegative integer for $1"; exit 2; }
             SHUTDOWN_GRACE_S=$2; shift 2 ;;
+        --reconstruction-frames)
+            [[ ${2:-} =~ ^[1-9][0-9]{0,8}$ ]] || { echo "Expected positive frame count for $1"; exit 2; }
+            RECONSTRUCTION_FRAMES=$2; shift 2 ;;
         --until-stopped) UNTIL_STOPPED=true; shift ;;
         --truth-pose) TRUTH_POSE=true; shift ;;
         --backend-pose) BACKEND_POSE=true; shift ;;
@@ -58,40 +63,22 @@ while (($#)); do
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
             SCAN_PREFIX=$2; shift 2 ;;
-        --isaac-root)
-            (($# >= 2)) || { echo "Missing value for --isaac-root"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                ISAAC_ROOT=$2
-            else
-                ISAAC_ROOT="$CALLER_PWD/$2"
-            fi
-            shift 2 ;;
-        --experiment-config)
-            (($# >= 2)) || { echo "Missing value for --experiment-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                EXPERIMENT_CONFIG=$2
-            else
-                EXPERIMENT_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$EXPERIMENT_CONFIG" ]] || { echo "Experiment config not found: $EXPERIMENT_CONFIG"; exit 2; }
-            EXTRA_CAPTURE_ARGS+=(--experiment "$EXPERIMENT_CONFIG"); shift 2 ;;
-        --livo-config)
-            (($# >= 2)) || { echo "Missing value for --livo-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                LIVO_CONFIG=$2
-            else
-                LIVO_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$LIVO_CONFIG" ]] || { echo "LIVO config not found: $LIVO_CONFIG"; exit 2; }
-            shift 2 ;;
-        --backend-config)
-            (($# >= 2)) || { echo "Missing value for --backend-config"; exit 2; }
-            if [[ "$2" = /* ]]; then
-                BACKEND_CONFIG=$2
-            else
-                BACKEND_CONFIG="$CALLER_PWD/$2"
-            fi
-            [[ -f "$BACKEND_CONFIG" ]] || { echo "Backend config not found: $BACKEND_CONFIG"; exit 2; }
+        --isaac-root|--experiment-config|--livo-config|--backend-config)
+            (($# >= 2)) || { echo "Missing value for $1"; exit 2; }
+            input_path=$2
+            [[ "$input_path" = /* ]] || input_path="$CALLER_PWD/$input_path"
+            case "$1" in
+                --isaac-root) ISAAC_ROOT=$input_path ;;
+                --experiment-config)
+                    [[ -f "$input_path" ]] || { echo "Experiment config not found: $input_path"; exit 2; }
+                    EXTRA_CAPTURE_ARGS+=(--experiment "$input_path") ;;
+                --livo-config)
+                    [[ -f "$input_path" ]] || { echo "LIVO config not found: $input_path"; exit 2; }
+                    LIVO_CONFIG=$input_path ;;
+                --backend-config)
+                    [[ -f "$input_path" ]] || { echo "Backend config not found: $input_path"; exit 2; }
+                    BACKEND_CONFIG=$input_path ;;
+            esac
             shift 2 ;;
         --pct-max-grid-cells|--local-map-window-s|--local-map-radius-m|--local-recovery-window-s)
             (($# >= 2)) || { echo "Missing value for $1"; exit 2; }
@@ -152,6 +139,9 @@ fi
 RUN_SLAM=true
 if $TRUTH_POSE && ! $WITH_SLAM_OBSERVER; then
     RUN_SLAM=false
+fi
+if (( RECONSTRUCTION_FRAMES > 0 )) && ! $RUN_SLAM; then
+    echo "--reconstruction-frames requires a SLAM observer"; exit 2
 fi
 BACKEND_SUMMARY=""
 STAGED_BACKEND_CONFIG=""
@@ -509,6 +499,9 @@ if $RUN_SLAM; then
     # the SLAM backend node consumes (and deletes) below.
     printf '/**:\n  ros__parameters:\n    common:\n      same_pair_vio_handoff: true\n      complete_scan_watermark: true\n    backend.snapshot_directory: "%s"\n' \
         "$RUN/observer/native_keyframes" > "$RUN/handoff_parameters.yaml"
+    if (( RECONSTRUCTION_FRAMES > 0 )); then
+        printf '    backend.reconstruction_frames: %s\n' "$RECONSTRUCTION_FRAMES" >> "$RUN/handoff_parameters.yaml"
+    fi
     bash scripts/run_dynanav_lio.sh --binary-prefix "$BUILD" --mode livo \
         --config-dir "$RUN/configuration" \
         --capture-result "$CAL" --observer-namespace /dynanav/rtx_livo \

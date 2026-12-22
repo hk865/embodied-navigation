@@ -43,11 +43,12 @@ def optical_axes(xyz):
 
 
 def read_beams(root, key):
-    """保留一次补偿后的原点。停稳采集和不补偿对照使用公共原点。"""
+    """保留一次补偿后的原点。定位质心对照只有固定安装原点，不能据此恢复逐束时刻。"""
     with np.load(root / "laser" / (key+".npz")) as packet:
         end = optical_axes(packet["xyz"])
         origin = None
-        if "ray_source" in packet and str(packet["ray_source"]) == "deskewed":
+        if ("ray_source" in packet and str(packet["ray_source"]) in ("deskewed", "snapshot_centroids")) or (
+                "ray_source" not in packet and "origins" in packet):
             origin = optical_axes(packet["origins"])
     return end, origin
 

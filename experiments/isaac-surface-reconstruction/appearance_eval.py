@@ -68,7 +68,8 @@ class Render:
         return img[:, :, :3].copy(), img[:, :, 3], alpha[:, :, 0].cpu().numpy()
 
 
-def quality(held, renderer, output):
+def quality(held, renderer, output, *, cameras=None):
+    """固定评分域。需要连同定位误差一起评分时，只为渲染器替换观测位姿。"""
     total = defaultdict(lambda: np.zeros(6))
     exterior, predicted = 0, 0
     rows = {}
@@ -76,7 +77,7 @@ def quality(held, renderer, output):
         pose = np.array(t)
         truth, groups = held.view(key, pose)
         rgb = read_rgb(held.root, key).astype(np.float32)/255.
-        pred, depth, alpha = renderer.image(pose)
+        pred, depth, alpha = renderer.image(pose if cameras is None else np.asarray(cameras[key]))
         if not np.isfinite(pred).all() or not np.isfinite(depth).all():
             raise ValueError(f"渲染结果存在非有限值 {key}")
         pred = np.clip(pred, 0., 1.)

@@ -287,6 +287,13 @@ def run_capture(config):
                 camera_rig, include_depth=False,
                 recover_invalid_native_frames=(config.experiment.get("interactive_controller") in ("native_route", "pct_scan")),
             )
+            depth_budget = config.experiment.get("reference_depth_frames", 0)
+            if depth_budget:
+                from embodied_navigation.simulation.dynanav.capture.reference_depth import ReferenceDepth
+
+                rgbd_annotators.bound_frame_observer = ReferenceDepth(
+                    rgbd_annotators, config.output / "reference_depth", depth_budget, receipts.result
+                )
         else:
             rtx_lidar = None
             rgbd_annotators = create_rgbd_annotators(camera_rig)

@@ -12,7 +12,7 @@ import numpy as np
 from embodied_navigation.common.geometry.rigid import transform_points
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 
-from observations import Rig, inside, read_depth, read_laser
+from observations import Rig, beam_measurements, inside, read_beams, read_depth
 from surface_mesh import FirstReturn, load
 
 
@@ -40,8 +40,15 @@ class HeldOut:
         self.region = np.array(info["region"])
         self.rig = Rig(*info["calibration"])
         self.rays = self.rig.rays(step)
-        names = load_json(capture / "labels.json")
         config = load_json(capture / "config.json")
+        # 机器人图像可独立于扫描末端曝光，独立回放机位也可能只有评分深度。
+        self.laser_poses = self.poses
+        if "laser_poses" in config:
+            self.laser_poses = load_json(capture / config["laser_poses"]) if config["laser_poses"] else {}
+        if config.get("instances", True) is False:
+            self.assets, self.structures = {}, {}
+            return
+        names = load_json(capture / "labels.json")
         self.assets = {m["prim"].split("/")[-1]: [idx for path, idx in names.items()
                                                 if path.startswith(m["prim"] + "/")]
                        for m in config["arrangement"]}
@@ -56,7 +63,6 @@ class HeldOut:
 
     def view(self, key, pose):
         z = read_depth(self.root, key)
-        ids = cv2.imread(str(self.root / "instances" / (key+".png")), -1)
         boundary = (cv2.dilate(z, np.ones((5, 5), np.uint8)) -
                     cv2.erode(z, np.ones((5, 5), np.uint8))) > .04
         s = self.step
@@ -65,6 +71,9 @@ class HeldOut:
         visible = (target > 0) & inside(world, self.region)
         edge = boundary[::s, ::s]
         groups = dict(all=visible, edge=visible & edge, interior=visible & ~edge)
+        if not self.assets and not self.structures:
+            return target, groups
+        ids = cv2.imread(str(self.root / "instances" / (key+".png")), -1)
         for name, parts in {**self.assets, **self.structures}.items():
             groups[name] = visible & np.isin(ids[::s, ::s], parts)
         if len(self.assets) == 1:
@@ -76,7 +85,7 @@ class HeldOut:
         return target, groups
 
 
-def geometry(capture, mesh_path, step):
+def geometry(capture, mesh_path, step, *, strata=None):
     held = HeldOut(capture, step)
     mesh = load(mesh_path)
     bvh = FirstReturn(mesh)
@@ -94,15 +103,28 @@ def geometry(capture, mesh_path, step):
         predicted += int(hit.sum())
         bad_exterior += int((~valid & hit & (target > 0) & (depth < target-.03)).sum())
         groups["view_set_" + str(i % 3)] = valid
+        if strata is not None:
+            # 扩展覆盖实验仍保留原建模区域，完整视野按所有有效参考深度统计。
+            label = strata[key]
+            groups["full"] = target > 0
+            groups["outside"] = groups["full"] & ~valid
+            groups["region_" + label] = valid
+            groups["full_" + label] = groups["full"]
         err = depth - target
         for name, mask in groups.items():
             values[name].append(err[mask & hit])
             counts[name] += mask.sum()
         frame_scores[key] = scores(err[valid & hit], valid.sum())
-        laser = read_laser(capture, key)
-        truth = np.linalg.norm(laser, axis=1)
-        roi = inside(transform_points(pose, laser), held.region)
-        pred = bvh.cast(pose, laser[roi] / truth[roi, None])[0]
+        if strata is not None:
+            frame_scores[key]["stratum"] = label
+            frame_scores[key]["full"] = scores(err[groups["full"] & hit], groups["full"].sum())
+        if not held.laser_poses:
+            continue
+        laser, origins = read_beams(capture, key)
+        rays, truth = beam_measurements(laser, origins)
+        reference = np.asarray(held.laser_poses[key])
+        roi = inside(transform_points(reference, laser), held.region)
+        pred = bvh.cast(reference, rays[roi], None if origins is None else origins[roi])[0]
         values["laser"].append((pred - truth[roi])[pred > 0])
         counts["laser"] += int(roi.sum())
     groups = {k: scores(np.concatenate(v), counts[k]) for k, v in values.items() if counts[k]}
@@ -124,4 +146,5 @@ if __name__ == "__main__":
         result = geometry(args.capture, path, args.step)
         name = path.parent.name + "_" + path.stem
         atomic_write_json(args.out / (name+".json"), result, indent=2)
-        print(name, result["groups"]["all"], "雷达", result["groups"]["laser"]["ok10"], flush=True)
+        groups = result["groups"]
+        print(name, groups["all"], "雷达", groups.get("laser", {}).get("ok10"), flush=True)

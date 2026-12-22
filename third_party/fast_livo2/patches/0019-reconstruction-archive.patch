@@ -1,0 +1,264 @@
+diff -urN a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+@@ -57,6 +57,8 @@
+     size_t queue_capacity = 4, max_points = 4096, max_ready_directories = 16;
+     uint64_t min_interval_ns = 1'000'000'000ULL, max_interval_ns = 2'000'000'000ULL;
+     double min_translation_m = 0.8, min_rotation_rad = 0.2;
++    // 非零时写入独立的有界只追加目录，不与定位后端共享队列或消费进度。
++    size_t archive_limit = 0;
+ };
+ struct BridgeStats {
+     uint64_t candidates = 0, submitted = 0, written = 0, queue_dropped = 0, pool_dropped = 0,
+@@ -77,6 +79,11 @@
+     SnapshotBridge(const SnapshotBridge &) = delete;
+     SnapshotBridge &operator=(const SnapshotBridge &) = delete;
+
++    // 限量目录已收满时，不再为下一次扫描采样。仅限估计器所有者线程读取。
++    bool archive_full() const noexcept {
++        return options_.archive_limit && sequence_ >= options_.archive_limit;
++    }
++
+     // Owner-thread entry for one LIO result. Admission order: duplicate/stop
+     // check, finish any pending LIO+VIO pair as "VIO skipped", selection
+     // (interval + motion gate), queue/pool capacity, then payload copy. Points
+@@ -133,6 +140,8 @@
+             finish_pending(FinalStage::LioVioSkipped);
+         last_seen_ns_ = stamp_ns;
+         last_measurement_ns_.store(stamp_ns, std::memory_order_relaxed);
++        if (archive_full())
++            return false;
+         if (!source_point_count || !selected(stamp_ns, T_odom_body))
+             return false;
+         candidates_.fetch_add(1, std::memory_order_relaxed);
+diff -urN a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
+@@ -34,6 +34,7 @@
+ class ImuProcess {
+   public:
+     fastlivo_backend::DeskewedScan deskewed_scan;
++    fastlivo_backend::DeskewedScan reconstruction_scan;
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+     ImuProcess();
+diff -urN a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
+@@ -113,6 +113,7 @@
+     void backendLioSnapshot();
+     void backendVioSnapshot(bool updated);
+     std::unique_ptr<fastlivo_backend::SnapshotBridge> backend_snapshots;
++    std::unique_ptr<fastlivo_backend::SnapshotBridge> reconstruction_snapshots;
+     void savePCD();
+     void processImu();
+
+diff -urN a/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp b/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp
+@@ -573,6 +573,7 @@
+     const bool include_scan_start = instantaneous_lidar || lidar_type == OUST64;
+     bool point_begin_processed = false;
+     deskewed_scan.begin(pcl_wait_proc.size());
++    reconstruction_scan.begin(pcl_wait_proc.size());
+     auto it_pcl = pcl_wait_proc.points.end() - 1;
+     M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
+     V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
+@@ -617,10 +618,13 @@
+         it_pcl->z = P_compensate(2);
+
+         // 同一束的起点也要经过杆臂旋转和平移。束时相对本次传播终点。
+-        if (deskewed_scan.next)
++        if (deskewed_scan.next || reconstruction_scan.next)
+         {
+           const auto i = size_t(it_pcl - pcl_wait_proc.points.begin());
+-          if (deskewed_scan.select(i))
++          // 两路独立按原始束下标抽样，开启归档不改变定位快照中的点集。
++          const bool to_backend = deskewed_scan.select(i);
++          const bool to_archive = reconstruction_scan.select(i);
++          if (to_backend || to_archive)
+           {
+             // 同刻瞬时点在同步层已吸附到传播终点。用同一浮点编码判等，
+             // 避免非整毫秒周期回算后多出几纳秒，误丢整帧。
+@@ -631,10 +635,13 @@
+             if (std::isfinite(delta) && std::llround(delta * 1e9) <= 0 &&
+                 origin.allFinite() && P_compensate.allFinite())
+             {
+-              auto &row = deskewed_scan.rows[deskewed_scan.rows.size() - ++deskewed_scan.count];
+-              row = {{it_pcl->x, it_pcl->y, it_pcl->z},
+-                     {float(origin(0)), float(origin(1)), float(origin(2))},
+-                     std::llround(delta * 1e9), i};
++              const fastlivo_backend::DeskewedRay row{
++                  {it_pcl->x, it_pcl->y, it_pcl->z},
++                  {float(origin(0)), float(origin(1)), float(origin(2))},
++                  std::llround(delta * 1e9), i};
++              auto append = [&](auto &scan) { scan.rows[scan.rows.size() - ++scan.count] = row; };
++              if (to_backend) append(deskewed_scan);
++              if (to_archive) append(reconstruction_scan);
+             }
+           }
+         }
+@@ -659,6 +666,7 @@
+ // BOUNDARY_TIMING_BEGIN process2
+   fastlivo_timing::Scope timing_process2(0);
+   deskewed_scan.begin(0);
++  reconstruction_scan.begin(0);
+ // BOUNDARY_TIMING_END process2
+   double t1, t2, t3;
+   t1 = omp_get_wtime();
+diff -urN a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -3150,12 +3150,16 @@
+     node->declare_parameter<std::string>("backend.snapshot_directory", "");
+     node->declare_parameter<int>("backend.queue_capacity", 4);
+     node->declare_parameter<int>("backend.max_points", 4096);
++    node->declare_parameter<int>("backend.reconstruction_frames", 0);
+     node->declare_parameter<int>("backend.max_ready_directories", 16);
+     node->declare_parameter<double>("backend.min_interval_s", 1.0);
+     node->declare_parameter<double>("backend.max_interval_s", 2.0);
+     node->declare_parameter<double>("backend.min_translation_m", 0.8);
+     node->declare_parameter<double>("backend.min_rotation_rad", 0.2);
+     const auto directory = node->get_parameter("backend.snapshot_directory").as_string();
++    const auto limit = node->get_parameter("backend.reconstruction_frames").as_int();
++    if (limit && directory.empty())
++        throw std::invalid_argument("reconstruction frames require a backend snapshot directory");
+     if (directory.empty())
+         return; // Default disabled: no worker, cloud copy or I/O.
+     try {
+@@ -3188,8 +3192,25 @@
+                     "Backend keyframe snapshots enabled (bounded, asynchronous I/O): %s",
+                     directory.c_str());
+     } catch (const std::exception &error) {
++        if (limit)
++            throw;
+         RCLCPP_WARN(node->get_logger(), "Backend snapshots disabled: %s", error.what());
++        return;
+     }
++    if (limit == 0)
++        return;
++    if (limit < 0)
++        throw std::invalid_argument("negative reconstruction frame budget");
++    // 独立归档消费同一次传播和同一对 LIO/VIO。容量不受后端关键帧间隔影响。
++    fastlivo_backend::BridgeOptions archive;
++    archive.spool_directory = std::filesystem::path(directory).parent_path() / "reconstruction";
++    archive.epoch = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::system_clock::now().time_since_epoch()).count());
++    archive.archive_limit = size_t(limit);
++    archive.max_points = 65536;
++    archive.min_interval_ns = archive.max_interval_ns = 0;
++    p_imu->reconstruction_scan.rows.resize(archive.max_points);
++    reconstruction_snapshots = std::make_unique<fastlivo_backend::SnapshotBridge>(archive);
+ }
+ namespace {
+ fastlivo_backend::Transform backend_transform(const M3D &rotation, const V3D &translation) {
+@@ -3210,23 +3231,36 @@
+         !_state.cov.allFinite())
+         return;
+     const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
+-    backend_snapshots->on_lio(
+-        stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
+-        backend_transform(extR, extT), slam_mode_ == LIVO,
+-        feats_down_body->size(),
+-        [this](size_t i) noexcept {
+-            const auto &p = feats_down_body->points[i];
+-            return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
+-        },
+-        &p_imu->deskewed_scan, pairedImageStamp());
++    auto emit = [&](auto &bridge, const auto &scan) {
++        bridge->on_lio(
++            stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
++            backend_transform(extR, extT), slam_mode_ == LIVO,
++            feats_down_body->size(),
++            [this](size_t i) noexcept {
++                const auto &p = feats_down_body->points[i];
++                return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
++            },
++            &scan, pairedImageStamp());
++    };
++    emit(backend_snapshots, p_imu->deskewed_scan);
++    if (reconstruction_snapshots) {
++        emit(reconstruction_snapshots, p_imu->reconstruction_scan);
++        if (reconstruction_snapshots->archive_full())
++            p_imu->reconstruction_scan.rows.clear();
++    }
+ }
+ void LIVMapper::backendVioSnapshot(bool updated) {
+     if (!backend_snapshots)
+         return;
+     const bool finite = _state.rot_end.allFinite() && _state.pos_end.allFinite();
+-    backend_snapshots->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
+-                              updated && finite, backend_transform(_state.rot_end, _state.pos_end),
+-                              exposure_estimate_en && !inverse_composition_en ? _state.inv_expo_time : 0.0);
++    auto emit = [&](auto &bridge) {
++        bridge->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
++                       updated && finite, backend_transform(_state.rot_end, _state.pos_end),
++                       exposure_estimate_en && !inverse_composition_en ? _state.inv_expo_time : 0.0);
++    };
++    emit(backend_snapshots);
++    if (reconstruction_snapshots)
++        emit(reconstruction_snapshots);
+ }
+
+ size_t LIVMapper::releaseSurfaceSupport(const std::vector<int64_t> &ids, fastlivo_surface::Loss loss) {
+diff -urN a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+--- a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+@@ -25,6 +25,8 @@
+         options_.max_interval_ns < options_.min_interval_ns)
+         throw std::invalid_argument("invalid snapshot bridge options");
+     std::filesystem::create_directories(options_.spool_directory);
++    if (options_.archive_limit && !std::filesystem::is_empty(options_.spool_directory))
++        throw std::invalid_argument("reconstruction archive must be empty");
+     pool_size_ = options_.queue_capacity + 2; // queued, one worker, one paired LIO
+     pool_ = std::make_unique<Slot[]>(pool_size_);
+     for (size_t i = 0; i < pool_size_; ++i) {
+@@ -90,6 +92,9 @@
+ bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose, double inv_expo_time) {
+     if (stopped_.load(std::memory_order_relaxed))
+         return false;
++    // 最后一份已收到的 LIO 仍要等待配对；之后的图像超出归档范围。
++    if (archive_full() && !pending_)
++        return false;
+     if (!pending_ || pending_->snapshot.stamp_ns != stamp_ns) {
+         unmatched_vio_.fetch_add(1, std::memory_order_relaxed);
+         return false;
+@@ -161,17 +166,19 @@
+ }
+ }
+ bool SnapshotBridge::write_snapshot(const Snapshot &snapshot) {
+-    size_t ready = 0;
+-    for (const auto &entry : std::filesystem::directory_iterator(options_.spool_directory)) {
+-        // A consumer may rename a ready directory while this worker enumerates.
+-        std::error_code error;
+-        if (entry.path().filename().string().rfind("kf_", 0) == 0 && entry.is_directory(error) &&
+-            !error)
+-            ++ready;
+-    }
+-    if (ready >= options_.max_ready_directories) {
+-        spool_dropped_.fetch_add(1, std::memory_order_relaxed);
+-        return false;
++    if (!options_.archive_limit) {
++        size_t ready = 0;
++        for (const auto &entry : std::filesystem::directory_iterator(options_.spool_directory)) {
++            // 定位消费者可能在遍历期间移走就绪目录。
++            std::error_code error;
++            if (entry.path().filename().string().rfind("kf_", 0) == 0 && entry.is_directory(error) &&
++                !error)
++                ++ready;
++        }
++        if (ready >= options_.max_ready_directories) {
++            spool_dropped_.fetch_add(1, std::memory_order_relaxed);
++            return false;
++        }
+     }
+     const std::string suffix =
+         std::to_string(snapshot.epoch) + "_" + std::to_string(snapshot.sequence);
+@@ -253,6 +260,7 @@
+         out.exceptions(std::ios::failbit | std::ios::badbit);
+         out << "{\"schema\":\"livo_snapshot_bridge_status/v1\",\"epoch\":" << options_.epoch
+             << ",\"owner_stopped\":" << (stopped_.load() ? "true" : "false")
++            << ",\"archive_limit\":" << options_.archive_limit
+             << ",\"candidates\":" << snapshot.candidates << ",\"submitted\":" << snapshot.submitted
+             << ",\"written\":" << snapshot.written
+             << ",\"queue_dropped\":" << snapshot.queue_dropped

@@ -62,5 +62,13 @@ def laser_surface(grid, train, poses):
     numerator = torch.zeros(grid.shape, dtype=torch.int32, device="cuda")
     mass = torch.zeros_like(numerator)
     _splat[(len(p),)](coords, numerator, mass, *grid.shape, 7, 512)
-    field = numerator.float() * grid.pitch / mass.clamp_min(1)
-    return field.cpu().numpy(), mass.cpu().numpy().astype(np.float32)/4096
+    # 大空间按切片回传。保留全局整数场与相同的逐格运算次序，不引入拼块接缝。
+    field = np.empty(grid.shape, dtype=np.float32)
+    support = np.empty_like(field)
+    for start in range(0, grid.shape[0], 32):
+        part = slice(start, start+32)
+        value = numerator[part].float() * grid.pitch / mass[part].clamp_min(1)
+        field[part] = value.cpu().numpy()
+        support[part] = mass[part].cpu().numpy()
+    support /= 4096
+    return field, support

@@ -466,6 +466,9 @@ def main(argv=None):
             parser.error(
                 f"startup_warmup.walk_vx_mps ({warmup_cfg.walk_vx_mps}) exceeds speed ({profile['speed_mps']})"
             )
+        depth_budget = experiment_overlay.get("reference_depth_frames", 0)
+        if type(depth_budget) is not int or depth_budget < 0:
+            parser.error("reference_depth_frames must be a nonnegative integer")
         profile.update(experiment_overlay)
         profile["experiment_config_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
     if interactive_requested:
@@ -517,6 +520,7 @@ def main(argv=None):
         "src/embodied_navigation/simulation/dynanav/capture/physics.py",
         "src/embodied_navigation/simulation/dynanav/capture/policy.py",
         "src/embodied_navigation/simulation/dynanav/capture/receipts.py",
+        "src/embodied_navigation/simulation/dynanav/capture/reference_depth.py",
         "src/embodied_navigation/simulation/dynanav/capture/ros_interface.py",
         "src/embodied_navigation/simulation/dynanav/capture/scene.py",
         "src/embodied_navigation/simulation/dynanav/capture/sensors.py",

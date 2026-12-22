@@ -101,6 +101,55 @@ def ready(obj, tick, ptr=10):
     obj.time_ann.value = {'execOut': 1, 'simulationTime': tick / 10}
 
 
+class ReferenceDepthTests(unittest.TestCase):
+    def setUp(self):
+        from embodied_navigation.simulation.dynanav.capture.reference_depth import ReferenceDepth
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name) / "measure"
+        self.camera = rig()
+        self.depth = Ann(np.full((512, 512), 1.125, dtype=np.float32), self.camera.rgb_ann.node)
+        self.camera.rep = SimpleNamespace(AnnotatorRegistry=SimpleNamespace(get_annotator=lambda _: self.depth))
+        self.record = {}
+        self.camera.bound_frame_observer = ReferenceDepth(self.camera, self.out, 2, self.record)
+
+    def capture(self, tick):
+        self.camera._remember_native_event(event(self.camera, tick, tick*10))
+        ready(self.camera, tick, tick*10)
+        self.camera._consume_after_sdk_update()
+        self.assertIsNone(self.camera.rtx_error)
+        frame = self.camera.take_rtx_frame()
+        self.assertEqual(frame["time_s"], tick/10)
+        self.assertNotIn("depth", frame)
+
+    def test_bounded_assessment_cannot_change_rgb_admission(self):
+        from PIL import Image
+
+        for i in range(1, 4):
+            self.capture(i)
+        self.assertEqual(len(self.depth.calls), 2)
+        self.assertEqual(self.record["reference_depth"]["written"], 2)
+        self.assertFalse((self.out/"300000000.png").exists())
+        with Image.open(self.out/"100000000.png") as image:
+            self.assertTrue((np.asarray(image) == 1125).all())
+
+    def test_result_pointer_changes_during_depth_read(self):
+        self.depth.hook = lambda: setattr(self.camera.test_ptr, "value", 341)
+        self.capture(1)
+        self.assertEqual(self.record["reference_depth"]["failed"], 1)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.depth.hook = None
+        self.capture(2)
+        self.assertEqual(self.record["reference_depth"]["written"], 1)
+
+    def test_invalid_depth_shape_does_not_substitute_rgb(self):
+        self.depth.value = np.ones((4, 5))
+        self.capture(1)
+        self.assertEqual(self.record["reference_depth"]["failed"], 1)
+        self.assertFalse(any(self.out.iterdir()))
+
+
 class BindingTests(unittest.TestCase):
     def test_immediate_old_pixels_never_enter_queue_then_current_pixels_are_copied(self):
         r = rig(); r._remember_native_event(event(r, 2, 20))

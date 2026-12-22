@@ -12,6 +12,29 @@ from embodied_navigation.common.runtime_io import load_json, atomic_write_json, 
 from capture_rig import attach_camera
 
 
+def read_frame(app, optical, ann, key, camera, updates):
+    optical.Set(camera)
+    for _ in range(updates):
+        app.update()
+    # 冷启动时大场景的相机产品可能暂时返回零矩阵，等实际变换就绪再取图。
+    for extra in range(120):
+        view = np.asarray(ann["CameraParams"].get_data()["cameraViewTransform"]).reshape(4, 4)
+        error = float(np.max(np.abs(view @ np.asarray(camera)-np.eye(4))))
+        if error < 5.e-5:
+            break
+        app.update()
+    else:
+        raise ValueError(f"相机位姿不同步 {key} {error}")
+    color = ann["rgb"].get_data()[:, :, :3]
+    z = ann["distance_to_image_plane"].get_data().squeeze()
+    valid = (z > 0) & (z < 60)
+    depth = np.zeros(z.shape, dtype=np.uint16)
+    depth[valid] = np.rint(z[valid]*1.e3).astype(np.uint16)
+    return color, depth, dict(key=key, camera=np.asarray(camera).tolist(), error=error,
+                              updates=updates+extra, pixels=int(valid.sum()),
+                              mean=float(color[valid].mean()) if valid.any() else None)
+
+
 def replay(app, args):
     import carb
     import omni.usd
@@ -40,28 +63,10 @@ def replay(app, args):
     rows = []
 
     def frame(key, camera, updates):
-        optical.Set(camera)
-        for _ in range(updates):
-            app.update()
-        # 冷启动时大场景的相机产品可能暂时返回零矩阵，等实际变换就绪再取图。
-        for extra in range(120):
-            view = np.asarray(ann["CameraParams"].get_data()["cameraViewTransform"]).reshape(4, 4)
-            error = float(np.max(np.abs(view @ np.asarray(camera)-np.eye(4))))
-            if error < 5.e-5:
-                break
-            app.update()
-        else:
-            raise ValueError(f"相机位姿不同步 {key} {error}")
-        color = ann["rgb"].get_data()[:, :, :3]
-        z = ann["distance_to_image_plane"].get_data().squeeze()
-        valid = (z > 0) & (z < 60)
-        depth = np.zeros(z.shape, dtype=np.uint16)
-        depth[valid] = np.rint(z[valid]*1.e3).astype(np.uint16)
+        color, depth, row = read_frame(app, optical, ann, key, camera, updates)
         Image.fromarray(color).save(args.out/(key+".png"), compress_level=2)
         Image.fromarray(depth).save(args.out/(key+"_z.png"), compress_level=2)
-        rows.append(dict(key=key, camera=np.asarray(camera).tolist(), error=error,
-                         updates=updates+extra, pixels=int(valid.sum()),
-                         mean=float(color[valid].mean()) if valid.any() else None))
+        rows.append(row)
 
     for i, (key, pose) in enumerate(held.items()):
         if i % args.stride:

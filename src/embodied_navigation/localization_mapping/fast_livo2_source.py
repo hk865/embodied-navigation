@@ -20,6 +20,8 @@ FAST_LIVO2_BUILD_PATCHES = (
     "0016-midterm-surface-identity.patch",
     "0017-midterm-adaptive-window-and-track.patch",
     "0018-deskewed-ray-snapshots.patch",
+    "0019-reconstruction-archive.patch",
+    "0020-vio-patch-footprint.patch",
 )
 
 

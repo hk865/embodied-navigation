@@ -24,6 +24,12 @@ def unit(vectors):
     return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1.e-9)
 
 
+def face_normals(mesh):
+    """按共享三角面的顶点绕序计算单位法线。"""
+    a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
+    return unit(np.cross(b-a, c-a))
+
+
 def adjacent(mesh):
     """同一张网格上的公共边跨越体素边界；按无向边去重。"""
     return edge_counts(mesh.faces)[0].T
@@ -49,8 +55,7 @@ class SharedVertices:
         self.bvh = FirstReturn(mesh)
         self.pitch = pitch
         self.normal = compute_vertex_normals(mesh.vertices, mesh.faces)
-        a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
-        self.face_normal = unit(np.cross(b-a, c-a))
+        self.face_normal = face_normals(mesh)
         self.H = np.zeros((mesh.num_faces, 3, 3))
         self.rhs = np.zeros((mesh.num_faces, 3))
 

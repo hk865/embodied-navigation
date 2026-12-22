@@ -171,7 +171,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("capture", "initial", "model", "out"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--color", choices=["none", "baked", "view", "aligned"], default="none")
+    parser.add_argument("--color", choices=["none", "baked", "view", "view_range", "aligned"], default="none")
     parser.add_argument("--image-only", action="store_true")
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--propagate", action="store_true")

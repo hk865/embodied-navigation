@@ -32,6 +32,19 @@ class NativeDeskewedSnapshotTest(unittest.TestCase):
             ran = subprocess.run([str(binary), str(spool)], cwd=root, timeout=10, capture_output=True, text=True)
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
+            archive = root / "archive"
+            status = json.loads((archive / "bridge_status.json").read_text())
+            self.assertEqual(status["archive_limit"], 3)
+            self.assertEqual(status["written"], 3)
+            self.assertEqual(status["spool_dropped"], 0)
+            self.assertEqual(status["unmatched_vio"], 0)
+            self.assertEqual(status["last_measurement_ns"], 5)
+            self.assertEqual(len(list(archive.glob("kf_*"))), 3)
+            last_meta = json.loads((archive / "kf_1_3" / "metadata.json").read_text())
+            self.assertEqual(last_meta["stamp_ns"], 3)
+            self.assertEqual(last_meta["image_stamp_ns"], 3)
+            self.assertEqual(last_meta["final_stage"], "livo")
+
             store = MidtermSpatialMap()
             for seq in range(1, 6):
                 with self.subTest(sequence=seq):
@@ -130,5 +143,27 @@ int main(int argc, char **argv) {
     bridge.close();
     const auto stats = bridge.stats();
     assert(stats.written == 5 && stats.unmatched_vio == 2);
+    // 即使定位缓冲只允许一帧，归档仍可积累三帧并在额度用完后停止写盘。
+    opts.spool_directory = "archive";
+    opts.min_interval_ns = opts.max_interval_ns = 0;
+    opts.max_ready_directories = 1;
+    opts.archive_limit = 3;
+    opts.queue_capacity = 4;
+    SnapshotBridge archive(opts);
+    for (uint64_t stamp = 1; stamp <= 5; ++stamp) {
+        const auto reader = [](size_t) { return PointXYZ{1, 2, 3}; };
+        const bool accepted = archive.on_lio(stamp, extrinsic, extrinsic, true, 1, reader, nullptr, stamp);
+        assert(accepted == (stamp <= 3));
+        assert(archive.archive_full() == (stamp >= 3));
+        assert(archive.on_vio(stamp, true, extrinsic, 1.0) == accepted);
+    }
+    archive.close();
+    bool refused = false;
+    try {
+        SnapshotBridge other(opts);
+    } catch (const std::invalid_argument &) {
+        refused = true;
+    }
+    assert(refused);
 }
 """

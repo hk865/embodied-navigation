@@ -241,15 +241,35 @@ class RgbdRender:
         self._pending_native_frames.append(event)
         self._binding_last_event = event
 
-    def _binding_state(self):
+    def _binding_state(self, attributes=None):
+        product, results, outputs = attributes or (
+            self._binding_product_attr, self._binding_result_attrs, self._binding_output_exec_attrs,
+        )
         reference = self.rp_time_ann.get_data(do_array_copy=True)
         return {
             'reference_time': [reference.get('fabricFrameTimeNumerator'),
                                reference.get('fabricFrameTimeDenominator')],
-            'product': str(self._binding_product_attr.get()),
-            'render_results': {name: int(attr.get()) for name, attr in self._binding_result_attrs.items()},
-            'completed_outputs': {name: int(attr.get()) for name, attr in self._binding_output_exec_attrs.items()},
+            'product': str(product.get()),
+            'render_results': {name: int(attr.get()) for name, attr in results.items()},
+            'completed_outputs': {name: int(attr.get()) for name, attr in outputs.items()},
         }
+
+    def auxiliary_reader(self, name):
+        """单独核验附加观测与已接纳的相机事件，避免把评分通道加入 RGB 的准入条件。"""
+        annotator = self.rep.AnnotatorRegistry.get_annotator(name)
+        annotator.attach([self.product])
+        attributes = _camera_binding_attributes(self.rp_time_ann, {name: annotator})
+
+        def read(reference_time, time_evidence):
+            bound = time_evidence["binding_after"]
+            event = dict(product=bound["product"], reference_time=reference_time,
+                         results=next(iter(bound["render_results"].values())))
+            self._verify_binding(event, self._binding_state(attributes))
+            value = annotator.get_data(do_array_copy=True)
+            self._verify_binding(event, self._binding_state(attributes))
+            return value
+
+        return read
 
     def _verify_binding(self, event, state):
         if state['product'] != str(self.product.path) or event['product'] != state['product']:

@@ -149,7 +149,8 @@ capture_result = Path(sys.argv[8]) if sys.argv[8] else None
 blackboard = Path(sys.argv[9])
 observer_namespace = sys.argv[10]
 lidar_input_topic = sys.argv[11]
-sys.path.insert(0, sys.argv[12])
+sys.path[:0] = [sys.argv[12], str(Path(sys.argv[12]).parent / "src")]
+from embodied_navigation.simulation.dynanav.observer_parameters import observer_parameters
 from dynanav_observer_transport import select_transport
 transport = select_transport(mode, sys.argv[13], os.environ, Path(sys.argv[12]).parent, Path.cwd(), lidar_topic=lidar_input_topic)
 transport["policy_source"] = sys.argv[14]
@@ -195,58 +196,13 @@ if mode == "livo":
                    "selected_fields": {key: installation[key] for key in ("camera_optical_R_from_IMU", "camera_optical_translation_from_IMU", "camera_intrinsics", "camera_translation_in_base", "imu_translation_in_base")},
                    "convention": "p_camera_optical = Rcl * p_go2_imu + Pcl; cloud is already go2_imu",
                    "parameters": calibration_parameters}
-override_conflicts = []
-watermark_requested = False
-handoff_requested = sensor_values.get("common", {}).get("same_pair_vio_handoff", False)
-if override is not None:
-    document = yaml.safe_load(override.read_text())
-    fixed = {"common.img_en": int(mode == "livo"), "common.allow_lio_only": mode == "lio",
-             "common.lidar_en": 1, "common.use_gps": False,
-             "common.lid_topic": "/dynanav/lidar_static",
-             "common.imu_topic": "/dynanav/imu", "use_sim_time": True,
-             "publish.post_vio_odometry_en": post_vio_enabled}
-    if mode == "livo":
-        fixed["common.img_topic"] = "/dynanav/camera"
-        fixed.update({key: value for key, value in calibration_parameters.items() if key != "extrin_calib"})
-        fixed.update({"extrin_calib." + key: value for key, value in calibration_parameters["extrin_calib"].items()})
-
-    def flatten(values, prefix=""):
-        for name, value in values.items():
-            key = prefix + str(name)
-            if isinstance(value, dict):
-                yield from flatten(value, key + ".")
-            else:
-                yield key, value
-
-    def parameter_blocks(values):
-        if isinstance(values, dict):
-            for name, value in values.items():
-                if name == "ros__parameters" and isinstance(value, dict):
-                    yield value
-                else:
-                    yield from parameter_blocks(value)
-
-    # A user override may tune estimation, not switch the selected physical
-    # sensor back to instantaneous RGB-D or apply its static transform twice.
-    fixed.update(dict(flatten(sensor_values)))
-    # This scheduling optimization has an explicit rollback/comparison switch.
-    # It does not change the sensor, time contract, IMU coverage or buffer limits.
-    fixed.pop("common.same_pair_vio_handoff", None)
-    blocks = list(parameter_blocks(document))
-    if not blocks:
-        raise SystemExit("Override requires a ROS ros__parameters mapping")
-    for block in blocks:
-        for name, value in flatten(block):
-            if name == "common.complete_scan_watermark":
-                if type(value) is not bool:
-                    raise SystemExit("common.complete_scan_watermark must be a boolean")
-                watermark_requested = value
-            if name == "common.same_pair_vio_handoff":
-                if type(value) is not bool:
-                    raise SystemExit("common.same_pair_vio_handoff must be a boolean")
-                handoff_requested = value
-        override_conflicts.extend(name for name, value in flatten(block)
-                                  if name in fixed and value != fixed[name])
+try:
+    selected = observer_parameters(override, mode, sensor_values, calibration_parameters, post_vio_enabled)
+except ValueError as error:
+    raise SystemExit(str(error)) from error
+override_conflicts = selected.conflicts
+watermark_requested = selected.watermark
+handoff_requested = selected.handoff
 missing = [str(path) for path in (runner, core, parameters, camera) if not path.is_file()]
 if mode == "livo" and (not blackboard.is_file() or not os.access(blackboard, os.X_OK)):
     missing.append(str(blackboard) + " (camera parameter server missing/not executable)")
@@ -265,7 +221,7 @@ core_bytes = core.read_bytes() if core.is_file() else b""
 capability_marker = b"common.allow_lio_only" in core_bytes
 post_vio_capability = b"publish.post_vio_odometry_en" in core_bytes
 ouster_capability = b"common.allow_ouster_lidar" in core_bytes
-capability_errors = []
+capability_errors = selected.archive_errors(core_bytes)
 if sensor_parameters is not None and not ouster_capability:
     capability_errors.append(
         "Selected native core does not support common.allow_ouster_lidar required "
@@ -333,6 +289,7 @@ receipt = {
                              if sensor_parameters is not None else None),
     "tf_output_topic": "/tf" if observer_namespace == "/dynanav/lio_observer" else observer_namespace + "/tf",
     "post_vio_odometry_enabled": post_vio_enabled,
+    "reconstruction_frames": selected.reconstruction_frames,
     "post_vio_output_capability_present": post_vio_capability,
     "navigation_pose_topic": observer_namespace + ("/post_vio_odometry" if post_vio_enabled else "/aft_mapped_to_init"),
     "navigation_pose_source": "livo_post_vio" if post_vio_enabled else "lio_estimate",
