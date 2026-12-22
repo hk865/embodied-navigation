@@ -94,8 +94,9 @@ class PatchLibrary:
         view = PatchView(obs.stamp_ns, obs.grayscale(), inverse_transform(camera),
                      cv2.resize(z, (w, h), interpolation=cv2.INTER_NEAREST))
         world = c["x"][ids]
-        good, _, delta = self.flow.track_patches(self.read(i), world, c["uv"][ids],
-                                           np.ones(len(ids), bool), view, 0.)
+        good, _, delta = self.flow.track_static_patches(
+            self.read(i), world, c["uv"][ids], np.ones(len(ids), bool), view,
+        )
         keep = good & (np.linalg.norm(delta, axis=1) <= radius)
         if keep.sum() < 4:
             return None

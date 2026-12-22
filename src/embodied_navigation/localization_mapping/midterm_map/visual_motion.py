@@ -84,7 +84,11 @@ class VisualMotionProbe:
         self.config = config
         self._history: deque[PatchView] = deque()
 
-    def track_patches(self, gray, points, uv, eligible, previous, dt):
+    def track_static_patches(self, gray, points, uv, eligible, previous: PatchView):
+        """直接比较指定视角，不读写动态跟踪队列。固定面无径向速度容差。"""
+        return self._track(gray, points, uv, eligible, previous, dt=0.)
+
+    def _track(self, gray, points, uv, eligible, previous, dt):
         """以静态重投影初始化金字塔光流，依次检查往返、观测支撑、遮挡和纹理。"""
         import cv2
 
@@ -185,8 +189,8 @@ class VisualMotionProbe:
         valid[ids] &= (far[v, u] - near[v, u] <=
                        2 * cfg.depth_tolerance_m + span * z[ids] / min(self.camera.fx, self.camera.fy))
         (t1, short), (t2, long) = refs
-        first, raw1, res1 = self.track_patches(gray, points_odom, uv, valid, short, t1)
-        checked, raw2, res2 = self.track_patches(gray, points_odom, uv, first, long, t2)
+        first, raw1, res1 = self._track(gray, points_odom, uv, valid, short, t1)
+        checked, raw2, res2 = self._track(gray, points_odom, uv, first, long, t2)
         error[checked] = np.linalg.norm(res2[checked], axis=1)
         return MotionEvidence(
             checked, checked & _consistent(res1, res2, t1, t2, cfg),

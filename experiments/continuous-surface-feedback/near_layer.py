@@ -81,7 +81,7 @@ class NearLayer:
             if j < 0:
                 continue
             target, sheet = self.view(j)
-            good, motion, residual = self.flow.track_patches(source, pts, uv, eligible, target, 0.)
+            good, motion, residual = self.flow.track_static_patches(source, pts, uv, eligible, target)
             u, v = np.rint((uv+motion)*.5).astype(int).T
             good &= sheet[v, u] == self.graph["sheet"][tile]
             local = transform_points(target.T_cam_odom, pts)
