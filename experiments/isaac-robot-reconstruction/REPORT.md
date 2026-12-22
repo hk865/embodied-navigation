@@ -155,6 +155,23 @@ D 单独 299 帧直接用视觉更新后与最终图，分别为 47.48% 和 57.3
 - [按估计机位渲染](estimated_views.py)把定位误差也算进去。A 网格在随车原范围，直接使用视觉更新为 57.29% / 24.95 dB，传播平面修正后 95.06% / 26.36 dB。B 回读固定 A，短时初值 58.53%，加地图激光 83.32%，平滑加地图激光 95.87%。
 - C 联合模型自身估计机位为 93.23% / 24.83 dB，参考机位 95.02% / 24.85 dB。D 固定 ABC、机位从短时初值到地图激光再到平滑加地图激光，全图 38.32 → 64.91 → 73.31%，和参考机位 73.03% 已接近。加入 D 观测后的估计机位 RMSE 为 2.73 mm。没有把局部配准反馈给在线估计器。
 
+### 米级残差出现在玻璃门
+
+第四趟看似只有少量错误，全画面命中射线深度 RMSE 却达 328.4 mm。第 00431 帧按原分辨率每隔两行两列抽样，误差大于 0.5 m 的 11,735 个像素都落在入口玻璃。该集合的重建首交、原场景首交、相机参考深度中位数各为 4.484、4.483、6.999 m。
+
+为查明差异，在冻结模型后[只读导出](reference_scene.py)原静态 USD 的 3,784 个可见网格、486,607 个三角面。按原场景双面几何[另做射线查询](depth_layers.py)。先求首交，再对首交为 `MI_DoorEntrance_glass` 的射线去掉该材质的四个部件，查询后层。其他材质保留。按 D 的坏帧定位材质后复查全部四趟，属于事后诊断。场景几何、评分位姿、材质和反事实后层均未进入拟合、导航或原评分。
+
+下表以四趟联合网格、原参考机位、每趟 90 帧全分辨率为准。第二列为所有网格与相机均有返回且相差超过 0.5 m 的像素中，首交为入口玻璃的比例。后四列的深度对照只在玻璃区域对各自射线定量，阈值均为 1 cm。相机用光轴深度，激光用发射原点到交点量程。
+
+|趟次|大误差落在入口玻璃 %|网格与玻璃首交 %|相机与玻璃首交 %|相机与后层 %|实收激光与玻璃首交 %|
+|---|---:|---:|---:|---:|---:|
+|A|84.72|99.99|0.92|>99.99|92.29|
+|B|95.27|99.82|0.66|>99.99|92.16|
+|C|88.22|99.78|0.66|>99.99|93.46|
+|D|84.31|99.99|0.72|>99.99|90.78|
+
+只将 D 的重建端换为自身估计机位，405,211 个大误差中 341,216 个位于入口玻璃（84.21%）。366,151 条玻璃像素射线中，网格与首交吻合 99.86%，与相机深度吻合 1.11%。相机读数有 366,150 条与后层吻合。另有 57,686 条留出激光射线先遇到该玻璃。原 92.88% 全图指标和漏面均保留。静态表面宜分别记录几何支持与不同传感器的可见性，不能由这一处仿真材质推断实机玻璃特性、通行性或碰撞行为。
+
 ## 前端接缝与反例
 
 - 早期试跑 `circuit` 的 SCAN 构建不匹配，重建独立前缀。`office_walk` 的尽力传输丢包，停机后采用可靠传输。两次均不算成功行走。A 用 `live_build`，B/C 用 `verified_build`，D 用带 [0020](../../third_party/fast_livo2/patches/0020-vio-patch-footprint.patch) 的 `support_build`。时序、构建和路线不同，跨趟差异不能直接算成补丁收益。
@@ -225,9 +242,21 @@ flock "$gpu" "$py" -B "$exp/view_texture.py" "$s" "$b" "$s/photo.json" "$work/pr
     "estimated=$d/evaluation/full:$work/estimate.json"
 ```
 
+独立玻璃诊断需用带 `pxr` 的 Python 读取原始静态 USD。下例 `usdpy` 为此解释器，`py` 为上文的重建环境。第一趟锚定矩阵只在评分端使用。
+
+```bash
+office="$data/build_cache/offline_office_freeze_20261111T030623Z/office_deinstanced_flattened.usdc"
+PYTHONPATH=src "$usdpy" -B "$exp/reference_scene.py" "$office" "$work/reference"
+layers=("$work/reference" "$R/replication/evaluation/truth.npz" "$work/joint/models/fusion/fit/refined.npz")
+"$py" -B "$exp/depth_layers.py" "${layers[@]}" "$work/layers" --material MI_DoorEntrance_glass \
+    "$R/replication/evaluation/synchronized" "$R/transfer/evaluation/first" "$R/validation/evaluation/first" "$d/evaluation/first"
+"$py" -B "$exp/depth_layers.py" "${layers[@]}" "$work/estimated" --material MI_DoorEntrance_glass \
+    --estimate "$work/estimate.json" "$d/evaluation/first"
+```
+
 ### 工程验收与保留项
 
-- 以 `fedb931` 为起点，用独立 LF 检出执行 `PYTHONPATH=src python3 -B -m compileall -q src scripts tests` 和三个实验目录。`python3 -B -m unittest discover -v -s tests/unit` 共 1,629 条，1,619 通过、7 跳过、3 条系统 Python 缺 torch 的已知错误。`tests/regression` 57 通过、3 跳过。名单与起点相同。PyTorch 环境 `test_proprio_*` 29/29。机器人专项 65/65、原重建 50/50、2B 接线 49/49、探针 6/6。详细命令、错项、跳过名单见 `tools/final_check.sh` 和 `verified/checks/results.json`。
-- `scripts/build_dynanav_fast_livo2.py --with-tests` 选定的 7 个 CTest 目标通过，包括 [四个视觉支持范围用例](../../tests/native/dynanav_lio/test_vio_patch_support.cpp)。额外构建整个原生测试目录因原有影子相机用例引用缺失头文件中断。`git ls-files '*multicamera_shadow.hpp'` 返回空，`git grep multicamera_shadow.hpp tests/native` 命中三个源文件，详见 `logs/native_all.log`。未删除测试或放宽断言。
-- 在隔离目录只提供实收数据、安装外参、标定和 MapStore。系统调用跟踪核验实际打开的文件。A 的平面位姿、曝光位姿、精化网格与原始实验相同。纹理展开顺序可能变化，不能要求整个 GLB 逐字节一致。原始复验见 `checks/isolation.json`。GLB / USD 回读的面数、位置、法线、纹理坐标与预期逐项核验。
+- 以 `fedb931` 为起点，用独立 LF 检出执行 `PYTHONPATH=src python3 -B -m compileall -q src scripts tests` 和三个实验目录。`python3 -B -m unittest discover -v -s tests/unit` 共 1,634 条，1,624 通过、7 跳过、3 条系统 Python 缺 torch 的已知错误。`tests/regression` 57 通过、3 跳过。名单与起点相同。另加载 Isaac Sim 的 CPU USD 模块后，回归 60/60。PyTorch 环境 `test_proprio_*` 29/29。机器人专项 65/65、原重建 50/50、2B 接线 49/49、探针 6/6。详细命令、错项、跳过名单见 `tools/final_check.sh` 和 `verified/checks/results.json`。
+- `scripts/build_dynanav_fast_livo2.py --with-tests` 选定的 7 个 CTest 目标通过，包括 [四个视觉支持范围用例](../../tests/native/dynanav_lio/test_vio_patch_support.cpp)。另构建 `test_multicamera_joint` 后 8/8 通过。额外构建整个原生测试目录因原有影子相机用例引用缺失头文件中断。`git ls-files '*multicamera_shadow.hpp'` 返回空，`git grep multicamera_shadow.hpp tests/native` 命中三个源文件，详见 `logs/native_all.log`。未删除测试或放宽断言。
+- 在隔离目录只提供实收数据、安装外参、标定和 MapStore。系统调用跟踪核验实际打开的文件。A 的平面位姿、曝光位姿、精化网格与原始实验相同。纹理展开顺序可能变化，不能要求整个 GLB 逐字节一致。四趟统一入口复建也得到相同精化网格，1,196 张建模照片与逐束数据的各字段一致。按 815,469 个面还原图块后，269,943,264 个颜色通道值中仅 341 个相差一级。见 `checks/pinned_isolation.json`、`checks/pinned_multi.json` 与 `checks/face_atlas.json`。GLB / USD 回读的面数、位置、法线、纹理坐标与预期逐项核验。
 - 产物在数据卷，`manifest.json` 汇总冻结代码、控制证据、评分目录、失败尝试与恢复、发布包和校验值，未做异盘备份。保留在实验分支。后续优先检验独立标定、真实 IMU、不同起点初配、可观测性及误配拒绝，再考虑向 2C/2D 提供独立约束。
