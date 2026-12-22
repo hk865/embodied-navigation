@@ -250,13 +250,7 @@ int midterm_occ_process_frame_adaptive_with_ids(
     }
     if (shadow_handle) {
         auto *sh = static_cast<midterm_shadow::ShadowMidtermTrackerCore *>(shadow_handle);
-        std::vector<midterm_occ::ShadowClusterCandidateC> cands = core->last_shadow_candidates();
-        if (sh->config().enable_moving_continuation) {
-            auto mpreds = sh->moving_predictions(stamp_ns);
-            if (!mpreds.empty()) {
-                core->extract_continuation_candidates(mpreds, sh->config().assoc_max_dist_m, cands);
-            }
-        }
+        const auto cands = sh->collect_candidates(*core, stamp_ns);
         auto snaps = sh->update(cands, stamp_ns, t_w_l, out_dynamic_mask, n_pts,
                                 out_point_track_ids, out_candidate_track_ids);
         if (out_track_count) *out_track_count = snaps.size();

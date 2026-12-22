@@ -13,6 +13,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace midterm_shadow {
@@ -397,6 +398,57 @@ inline MotionEstimate estimate_observable_cluster_motion(const std::vector<doubl
     return out;
 }
 
+// 点号只索引去畸变、降采样后的跟踪输入，不能当成原始束号。
+// 两套坐标按 xyz 平铺，里程计系坐标使用该帧激光更新前的预测位姿。
+struct CandidateFrame {
+    int64_t frame_id = -1;
+    int64_t stamp_ns = 0;
+    // 有图像配对时 stamp_ns 是曝光时刻，原始消息时间只用于定位对应图像。
+    std::optional<uint64_t> image_stamp_ns;
+    std::vector<float> points_lidar;
+    std::vector<double> points_odom;
+    std::vector<uint8_t> dynamic_mask;
+    std::vector<midterm_occ::ShadowClusterCandidateC> candidates;
+    std::vector<int32_t> point_track_ids;
+    std::vector<int32_t> candidate_track_ids;
+    std::vector<uint32_t> lio_to_input;
+
+    void clear() {
+        frame_id = -1;
+        stamp_ns = 0;
+        image_stamp_ns.reset();
+        points_lidar.clear();
+        points_odom.clear();
+        dynamic_mask.clear();
+        candidates.clear();
+        point_track_ids.clear();
+        candidate_track_ids.clear();
+        lio_to_input.clear();
+    }
+
+    void begin(int64_t id, int64_t stamp, size_t count,
+               std::optional<uint64_t> image_stamp = std::nullopt) {
+        image_stamp_ns = image_stamp;
+        frame_id = id;
+        stamp_ns = stamp;
+        points_lidar.resize(count * 3);
+        points_odom.resize(count * 3);
+        dynamic_mask.resize(count);
+        point_track_ids.assign(count, -1);
+        candidate_track_ids.assign(count, -1);
+    }
+
+    // 使用同一索引真正构造配准点云，未过滤时保留恒等映射。
+    void index_lio_points(bool filtered) {
+        lio_to_input.clear();
+        lio_to_input.reserve(dynamic_mask.size());
+        for (size_t i = 0; i < dynamic_mask.size(); ++i) {
+            if (!filtered || !dynamic_mask[i])
+                lio_to_input.push_back(static_cast<uint32_t>(i));
+        }
+    }
+};
+
 class ShadowMidtermTrackerCore {
   public:
     explicit ShadowMidtermTrackerCore(const ShadowConfig &cfg = ShadowConfig{}) : cfg_(cfg) {}
@@ -428,6 +480,15 @@ class ShadowMidtermTrackerCore {
             out.push_back(mp);
         }
         return out;
+    }
+
+    // 在实例关联前收集两路候选，未匹配的续跟簇仍可按其输入点号复查。
+    std::vector<midterm_occ::ShadowClusterCandidateC> collect_candidates(
+        midterm_occ::SphericalOccupancyCore &core, int64_t stamp_ns) const {
+        auto candidates = core.last_shadow_candidates();
+        if (cfg_.enable_moving_continuation)
+            core.extract_continuation_candidates(moving_predictions(stamp_ns), cfg_.assoc_max_dist_m, candidates);
+        return candidates;
     }
 
     // 更新跟踪器并按确认 MOVING 轨迹叠加 out_dynamic_mask，可选导出逐点确认实例 ID 与候选实例 ID（-1 为未跟踪）。

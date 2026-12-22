@@ -5,13 +5,16 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import replace
-import json
 from pathlib import Path
 import threading
 import time
 
 import numpy as np
 
+from embodied_navigation.common.geometry.rigid import as_transform
+from embodied_navigation.common.runtime_io import load_json
+
+from ..backend.keyframes import read_ascii_pcd
 from .types import (
     DegeneracyStatus,
     DynamicTrackSnapshot,
@@ -24,29 +27,60 @@ from .types import (
 )
 
 
-def _load_ascii_pcd_xyz(pcd_path: Path) -> np.ndarray:
-    """读取 SnapshotBridge 导出的 ASCII PCD 点云（x y z）。"""
-    lines = pcd_path.read_text(encoding="utf-8").splitlines()
-    data_idx = -1
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped == "DATA ascii":
-            data_idx = i + 1
-            break
-    if data_idx < 0:
-        raise ValueError(f"不支持的 PCD 格式（仅支持 DATA ascii）: {pcd_path}")
-    coords = []
-    for line in lines[data_idx:]:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) < 3:
-            raise ValueError(f"PCD 点行字段不足: {line}")
-        coords.append((float(parts[0]), float(parts[1]), float(parts[2])))
-    if not coords:
-        return np.zeros((0, 3), dtype=np.float32)
-    return np.asarray(coords, dtype=np.float32)
+_DESKEWED_RAY = np.dtype([
+    ("point", "<f4", 3), ("origin", "<f4", 3), ("offset", "<i8"), ("index", "<u8"),
+])
+
+
+def _snapshot_records(path: Path, count: int, dtype: np.dtype) -> np.ndarray:
+    """按声明的字节数接收完整记录，拒绝残缺文件和尾部多余字节。"""
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError as error:
+        raise ValueError(f"快照缺少声明的文件 {path}") from error
+    if len(payload) != count * dtype.itemsize:
+        raise ValueError(f"{path} 长度与声明的 {count} 条记录不符")
+    return np.frombuffer(payload, dtype=dtype)
+
+
+def _snapshot_geometry(path: Path, meta: dict) -> dict:
+    """按采样来源选择一套完整几何，禁止混用质心位姿、束时或索引。"""
+    count = meta.get("ray_count", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("ray_count 必须为非负整数")
+    if not count:
+        points = read_ascii_pcd(path / "points_lidar.pcd")
+        if meta.get("point_count", len(points)) != len(points):
+            raise ValueError("质心点数与快照声明不符")
+        offsets = None
+        if meta.get("has_time_offsets"):
+            offsets = _snapshot_records(path / "point_time_offsets_ns.bin", len(points), np.dtype("<i4"))
+        return dict(
+            T_odom_body=as_transform(meta["T_odom_body"], "T_odom_body"),
+            points_lidar=points, ray_origins_lidar=np.zeros(3, dtype=np.float32),
+            point_time_offsets_ns=offsets, ray_source="snapshot_centroids",
+        )
+
+    source_count = meta.get("ray_source_count")
+    if type(source_count) is not int:
+        raise ValueError("ray_source_count 必须为整数")
+    if "image_stamp_ns" not in meta or "exposure_stamp_ns" not in meta:
+        raise ValueError("射线快照缺少图像与曝光时间字段")
+    image, exposure = meta["image_stamp_ns"], meta["exposure_stamp_ns"]
+    if not ((image is None and exposure is None) or (type(image) is int and type(exposure) is int)):
+        raise ValueError("图像与曝光时间必须同为整数或同为空")
+    rays = _snapshot_records(path / "deskewed_rays.bin", count, _DESKEWED_RAY)
+    if not np.isfinite(rays["point"]).all() or not np.isfinite(rays["origin"]).all():
+        raise ValueError("射线原点与回波坐标必须有限")
+    if np.any(rays["offset"] > 0):
+        raise ValueError("射线采样时间不能晚于快照参考时刻")
+    return dict(
+        T_odom_body=as_transform(meta.get("T_odom_body_lio"), "T_odom_body_lio"),
+        points_lidar=rays["point"], ray_origins_lidar=rays["origin"],
+        point_time_offsets_ns=rays["offset"], source_indices=rays["index"],
+        source_count=source_count, ray_source="deskewed",
+        image_stamp_ns=image, exposure_stamp_ns=exposure,
+    )
 
 
 class FrameCache:
@@ -287,20 +321,10 @@ class MidtermSpatialMap:
         return frame
 
     def ingest_snapshot_bridge_dir(self, kf_dir: Path, submap_id: str = "default") -> RawRayFrame:
-        """读取 SnapshotBridge 导出的关键帧目录（含可选束时与退化字段）。"""
+        """优先读取激光首发射线，旧快照仅提供质心和当时记录的位姿。"""
         kf_path = Path(kf_dir)
-        meta = json.loads((kf_path / "metadata.json").read_text(encoding="utf-8"))
-        points = _load_ascii_pcd_xyz(kf_path / "points_lidar.pcd")
-        offsets: np.ndarray | None = None
-        offsets_file = kf_path / "point_time_offsets_ns.bin"
-        if meta.get("has_time_offsets") and offsets_file.is_file():
-            raw_offsets = np.fromfile(offsets_file, dtype="<i4")
-            if raw_offsets.shape[0] != points.shape[0]:
-                raise ValueError(
-                    f"束时数量 {raw_offsets.shape[0]} 与点数 {points.shape[0]} 不一致: {kf_path}"
-                )
-            offsets = raw_offsets.astype(np.int64)
-        inv_expo = meta.get("inv_expo_time")
+        meta = load_json(kf_path / "metadata.json")
+        inv_expo = meta.get("inv_expo_time") if meta.get("has_visual_exposure") is True else None
         exposure_a = 1.0
         if inv_expo is not None and np.isfinite(float(inv_expo)) and float(inv_expo) > 0.0:
             exposure_a = 1.0 / float(inv_expo)
@@ -316,14 +340,11 @@ class MidtermSpatialMap:
             frame_id=int(meta["sequence"]),
             stamp_ns=int(meta["stamp_ns"]),
             submap_id=submap_id,
-            T_odom_body=np.asarray(meta["T_odom_body"], dtype=np.float64),
-            T_body_lidar=np.asarray(meta["T_body_lidar"], dtype=np.float64),
-            points_lidar=points,
-            ray_origins_lidar=np.zeros(3, dtype=np.float32),
-            point_time_offsets_ns=offsets,
+            T_body_lidar=as_transform(meta["T_body_lidar"], "T_body_lidar"),
             exposure_a=exposure_a,
             degeneracy_min_eigen=deg_min,
             degeneracy_axis_body=deg_axis,
+            **_snapshot_geometry(kf_path, meta),
         )
         return self.ingest_raw_frame(frame)
 

@@ -153,7 +153,7 @@ void check_preprocess() {
             "Invalid Ouster XYZ/intensity/ring or blind return entered estimator");
     std::cout << "PASS minimal Ouster schema, timing, ordering and invalid-point rejection\n";
 }
-void check_lio_deskew() {
+void check_lio_deskew(double lever = 0.) {
     auto n = node("ouster_lio_deskew");
     LIVMapper mapper(n, n->get_name());
     require(mapper.slam_mode_ == ONLY_LIO && mapper.p_imu->lidar_type == OUST64,
@@ -169,6 +169,8 @@ void check_lio_deskew() {
     mapper.handleFirstFrame(); mapper.processImu();
     require(!mapper.p_imu->imu_need_init && std::abs(m.last_lio_update_time - 1.) < 1e-9,
             "Ouster initialization propagation origin was not advanced");
+    mapper.p_imu->deskewed_scan.rows.resize(3);
+    mapper.p_imu->set_extrinsic(V3D(lever, 0., 0.), M3D::Identity());
     int previous = 100;
     for (int start : {100, 113}) {
         const int end = start + 10;
@@ -185,11 +187,21 @@ void check_lio_deskew() {
                 "Ouster working offsets mutated raw cloud ownership");
         mapper.processImu();
         require(mapper.feats_undistort->size() == 3, "Ouster deskew lost points");
+        const auto &scan = mapper.p_imu->deskewed_scan;
+        require(scan.source_count == 3 && scan.count == 3, "逐束快照丢点");
         double max_error = 0.;
         for (size_t i = 0; i < 3; ++i) {
             const auto &out = (*mapper.feats_undistort)[i];
             double remain = (.1 - before[i].curvature / 1000.);
             Eigen::Vector3f expected(2 * std::cos(remain), -2 * std::sin(remain), 0.);
+            const auto &row = scan.rows[i];
+            const Eigen::Vector3f origin(lever * (std::cos(remain) - 1.), -lever * std::sin(remain), 0.);
+            require(row.source_index == i && std::abs(row.offset_ns + std::llround(remain * 1e9)) <= 1,
+                    "跨包间隔导致参考束时或下标错误");
+            require((Eigen::Map<const Eigen::Vector3f>(row.origin.data()) - origin).norm() < 2e-5f &&
+                    (Eigen::Map<const Eigen::Vector3f>(row.point.data()) - out.getVector3fMap()).norm() == 0,
+                    "逐束原点或终点与去畸变不一致");
+            expected += origin;
             max_error = std::max(max_error, double((out.getVector3fMap() - expected).norm()));
             require((*raw)[i].curvature == before[i].curvature && (*raw)[i].x == before[i].x &&
                         out.intensity == before[i].intensity,
@@ -216,6 +228,7 @@ void check_livo_sync() {
     m.last_lio_update_time = 10.;
     mapper.img_buffer.push_back(cv::Mat::zeros(240, 320, CV_8UC1));
     mapper.img_time_buffer.push_back(10.05);
+    mapper.img_source_stamp_buffer.push_back(10049000017ULL);
     for (double t : {10.01, 10.02, 10.04}) mapper.receive_imu(imu(t));
     require(!mapper.sync_packages(m), "Ouster LIVO allowed incomplete IMU coverage");
     require(mapper.lid_raw_data_buffer.size() == 1 && mapper.imu_buffer.size() == 3,
@@ -229,13 +242,18 @@ void check_livo_sync() {
             "Ouster LIVO slice offsets use the wrong origin");
     require(m.measures.back().imu.size() == 4 && raw->size() == 5 && raw->front().curvature == 0,
             "Ouster LIVO changed raw cloud or IMU evidence");
+    require(!mapper.pairedImageStamp(), "未完成本次传播时不得配对旧帧");
+    m.last_lio_update_time = m.measures.back().lio_time;
+    require(mapper.pairedImageStamp() == 10049000017ULL, "图像原戳丢失");
+    mapper.pending_pair.retire(PendingLivoPair::VioCompleted);
+    require(!mapper.pairedImageStamp(), "已交付的配对不能重复使用");
     std::cout << "PASS Ouster+RGB constructor/subscriptions and complete-IMU image-time slicing\n";
 }
 }
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     try {
-        check_guards(); check_preprocess(); check_lio_deskew(); check_livo_sync();
+        check_guards(); check_preprocess(); check_lio_deskew(); check_lio_deskew(.25); check_livo_sync();
         rclcpp::shutdown(); return 0;
     } catch (const std::exception &e) {
         std::cerr << "FAIL " << e.what() << '\n';

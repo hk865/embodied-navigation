@@ -41,7 +41,11 @@ class RayVerdict(Enum):
 
 @dataclass(frozen=True)
 class RawRayFrame:
-    """前端导出的采集系不可变原始关键帧包。"""
+    """不可变射线帧。时间偏移相对 stamp_ns，已对齐的束保留原始偏移供溯源。
+
+    image_stamp_ns 是原始图像消息时间，exposure_stamp_ns 是校正后的曝光时刻。
+    source_indices 只索引本次采样前的输入切片，不能用来索引体素质心。
+    """
 
     frame_id: int
     stamp_ns: int
@@ -56,6 +60,11 @@ class RawRayFrame:
     exposure_b: float = 0.0
     degeneracy_min_eigen: float | None = None
     degeneracy_axis_body: tuple[float, float, float] | None = None
+    image_stamp_ns: int | None = None
+    exposure_stamp_ns: int | None = None
+    source_indices: np.ndarray | None = None
+    source_count: int | None = None
+    ray_source: str = "sensor"
 
     def __post_init__(self) -> None:
         if not self.submap_id:
@@ -73,11 +82,29 @@ class RawRayFrame:
         offsets: np.ndarray | None = None
         if self.point_time_offsets_ns is not None:
             offsets = _readonly_array(self.point_time_offsets_ns, np.int64, (pts.shape[0],))
+        if self.ray_source not in ("sensor", "deskewed", "snapshot_centroids"):
+            raise ValueError("未知的射线来源")
+        if self.ray_source == "deskewed" and (origins.shape != pts.shape or offsets is None):
+            raise ValueError("对齐后的射线必须保留逐束原点和时间")
+        if self.exposure_stamp_ns is not None and self.exposure_stamp_ns != self.stamp_ns:
+            raise ValueError("配对射线的参考时间必须与曝光时刻一致")
+        if self.source_indices is not None:
+            indices = _readonly_array(self.source_indices, np.int64, (len(pts),))
+            if (self.source_count is None or self.source_count < len(pts)
+                    or (len(pts) and (indices[0] < 0 or indices[-1] >= self.source_count))
+                    or np.any(indices[1:] <= indices[:-1])):
+                raise ValueError("源点序号必须在输入切片内严格递增")
+            object.__setattr__(self, "source_indices", indices)
         object.__setattr__(self, "T_odom_body", t_ob)
         object.__setattr__(self, "T_body_lidar", t_bl)
         object.__setattr__(self, "points_lidar", pts)
         object.__setattr__(self, "ray_origins_lidar", origins)
         object.__setattr__(self, "point_time_offsets_ns", offsets)
+
+    @property
+    def beam_offsets_ns(self) -> np.ndarray | None:
+        """供目标自身运动补偿使用。旧快照的质心字段只供原样回读。"""
+        return None if self.ray_source == "snapshot_centroids" else self.point_time_offsets_ns
 
 
 @dataclass

@@ -919,7 +919,7 @@ class MidtermDynamicOccupancyEngine:
                 base_dynamic_mask,
                 support_mask,
                 frame.stamp_ns,
-                point_time_offsets_ns=frame.point_time_offsets_ns,
+                point_time_offsets_ns=frame.beam_offsets_ns,
             )
             self.map_store.update_dynamic_tracks(track_snapshots)
 

@@ -1,4 +1,4 @@
-"""Wave 1-2A 中端局部时空地图底座、核心查法、双向占据动态分割与可插拔 Track。"""
+"""中端时空地图、逐束对齐、候选观测与旁路跟踪。"""
 
 from .dynamic_occupancy import (
     DynamicOccupancyConfig,
@@ -23,6 +23,8 @@ from .queries import (
     query_cross_leaf_support,
     trace_ordered_rays,
 )
+from .ray_alignment import deskew_sensor_frame
+from .candidate_observation import CandidateObservation, observe_candidate_frame
 from .shadow_tracker import (
     MotionObservabilityVerdict,
     ShadowClusterCandidate,
@@ -35,9 +37,11 @@ from .shadow_tracker import (
     ShadowTrackSnapshot,
     extract_continuation_candidates,
     extract_shadow_candidates,
+    prepare_shadow_candidates,
 )
 from .spherical_occupancy import (
     SensorProjectionProfile,
+    SphericalCandidateEvidence,
     SphericalKeyframe,
     SphericalOccupancyConfig,
     SphericalOccupancyEngine,
@@ -68,6 +72,7 @@ from .types import (
 )
 
 __all__ = [
+    "CandidateObservation",
     "CrossLeafHit",
     "DegeneracyStatus",
     "DynamicCluster",
@@ -100,6 +105,7 @@ __all__ = [
     "ShadowTrackConfig",
     "ShadowTrackLifecycle",
     "ShadowTrackSnapshot",
+    "SphericalCandidateEvidence",
     "SphericalKeyframe",
     "SphericalOccupancyConfig",
     "SphericalOccupancyEngine",
@@ -111,10 +117,13 @@ __all__ = [
     "build_spherical_keyframe",
     "cluster_dynamic_points",
     "deskew_dynamic_cluster_points",
+    "deskew_sensor_frame",
     "estimate_cluster_velocity_icp",
     "estimate_local_support_mask",
     "extract_continuation_candidates",
     "extract_shadow_candidates",
+    "observe_candidate_frame",
+    "prepare_shadow_candidates",
     "query_covisible_keyframes",
     "query_cross_leaf_support",
     "sensor_profile_preset",

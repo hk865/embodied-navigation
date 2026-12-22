@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import numpy as np
 
@@ -272,6 +272,39 @@ class SphericalKeyframe:
     valid_count_3x3: np.ndarray
     pixel_rep_idx: np.ndarray
     submap_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SphericalCandidateEvidence:
+    """单次前向查空产生的逐点证据，顺序与原始回波一致。
+
+    cur_valid 表示投影有效，in_range 另排除近场盲区。有效投票数为零时
+    不能从零穿空推断静态。几何簇、视觉和追踪共享同一次扫描的坐标。
+    """
+
+    frame_id: int
+    stamp_ns: int
+    submap_id: str
+    history_len: int
+    points_submap: np.ndarray
+    cur_valid: np.ndarray
+    in_range: np.ndarray
+    true_ground: np.ndarray
+    support_mask: np.ndarray
+    seed_mask: np.ndarray
+    barrier_mask: np.ndarray
+    unknown_mask: np.ndarray
+    valid_votes: np.ndarray
+    free_votes: np.ndarray
+    hit_votes: np.ndarray
+    llr: np.ndarray
+    oldest_hit_age_s: np.ndarray
+
+    def __post_init__(self) -> None:
+        # 数组由本帧独占，只有同时交付给分割结果的掩码需在构造前复制。
+        for value in vars(self).values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
 
 
 class _BackwardEvidence(NamedTuple):
@@ -709,20 +742,21 @@ class SphericalOccupancyEngine:
         support_mask: np.ndarray,
         cur_v: np.ndarray,
         cur_u: np.ndarray,
-        cur_r: np.ndarray,
+        in_range: np.ndarray,
         cur_valid: np.ndarray,
         stamp_ns: int,
+        history: list[SphericalKeyframe],
+        votes: dict[str, np.ndarray] | None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """前向查 空->实：返回 (高精度种子掩码, 静态屏障掩码, UNKNOWN 掩码)。"""
+        """前向查空得到种子、静态屏障和未知掩码，按需同步填入逐点票数。"""
         n = pts_submap.shape[0]
         seed_mask = np.zeros(n, dtype=bool)
         barrier_mask = np.zeros(n, dtype=bool)
         unknown_mask = ~cur_valid
-        history = self._history_keyframes(stamp_ns)
-        if not history or n == 0 or len(history) < 2:
+        if n == 0 or len(history) < 2:
             return seed_mask, barrier_mask, np.ones(n, dtype=bool)
 
-        cand_idx = np.flatnonzero(cur_valid & (~support_mask) & (cur_r >= self.config.min_range))
+        cand_idx = np.flatnonzero(in_range & (~support_mask))
         if cand_idx.size == 0:
             return seed_mask, barrier_mask, unknown_mask
 
@@ -732,7 +766,8 @@ class SphericalOccupancyEngine:
         hit_votes = np.zeros(m_c, dtype=np.int16)
         valid_votes = np.zeros(m_c, dtype=np.int16)
         llr = np.zeros(m_c, dtype=np.float64)
-        oldest_hit_ns = np.zeros(m_c, dtype=np.int64) if self.config.record_diagnostics else None
+        # 回放时第一帧的时间戳可以为零，故用负值标记从未命中。
+        oldest_hit_ns = np.full(m_c, -1, dtype=np.int64) if votes is not None else None
 
         cfg, prof = self.config, self.config.profile
         min_vc, exact_hit = cfg.min_valid_neighbors, cfg.enable_exact_pixel_hit
@@ -790,7 +825,7 @@ class SphericalOccupancyEngine:
             llr[sub[is_hit]] += cfg.sprt_l_hit
             if oldest_hit_ns is not None and np.any(is_hit):
                 h_sub = sub[is_hit]
-                first_m = oldest_hit_ns[h_sub] == 0
+                first_m = oldest_hit_ns[h_sub] < 0
                 if np.any(first_m):
                     oldest_hit_ns[h_sub[first_m]] = int(kf.stamp_ns)
 
@@ -811,32 +846,13 @@ class SphericalOccupancyEngine:
             barrier_mask[cand_idx[(hit_votes >= 3) & (free_votes == 0)]] = True
         # barrier_mode == "none" 时不设静态屏障，仅靠地面剥离与最大簇尺寸护栏防粘连。
         unknown_mask[cand_idx[valid_votes == 0]] = True
-        if cfg.record_diagnostics:
-            vv_all = np.zeros(n, dtype=np.int16)
-            fv_all = np.zeros(n, dtype=np.int16)
-            hv_all = np.zeros(n, dtype=np.int16)
-            llr_all = np.zeros(n, dtype=np.float32)
-            vv_all[cand_idx] = valid_votes
-            fv_all[cand_idx] = free_votes
-            hv_all[cand_idx] = hit_votes
-            llr_all[cand_idx] = llr.astype(np.float32)
-            age_all = np.zeros(n, dtype=np.float32)
-            if oldest_hit_ns is not None:
-                has_h = oldest_hit_ns > 0
-                if np.any(has_h):
-                    age_all[cand_idx[has_h]] = ((stamp_ns - oldest_hit_ns[has_h]) * 1e-9).astype(np.float32)
-            self._last_forward_diag = {
-                "history_len": len(history),
-                "valid_votes": vv_all,
-                "free_votes": fv_all,
-                "hit_votes": hv_all,
-                "llr": llr_all,
-                "oldest_hit_age_s": age_all,
-                "barrier_mask": barrier_mask.copy(),
-                "seed_mask": seed_mask.copy(),
-                "unknown_mask": unknown_mask.copy(),
-                "cur_valid": cur_valid.copy(),
-            }
+        if votes is not None and oldest_hit_ns is not None:
+            votes["valid_votes"][cand_idx] = valid_votes
+            votes["free_votes"][cand_idx] = free_votes
+            votes["hit_votes"][cand_idx] = hit_votes
+            votes["llr"][cand_idx] = llr
+            has_h = oldest_hit_ns >= 0
+            votes["oldest_hit_age_s"][cand_idx[has_h]] = (stamp_ns - oldest_hit_ns[has_h]) * 1e-9
         return seed_mask, barrier_mask, unknown_mask
 
     def _alloc_surface_id(self) -> int:
@@ -1026,6 +1042,28 @@ class SphericalOccupancyEngine:
         tracker: MidtermDynamicTracker | None = None,
     ) -> DynamicSegmentationResult:
         """执行自适应标定、物理死区支撑面、SPRT 前向种子、单次切簇投票与 Track 联动。"""
+        result, _ = self._process_frame(frame, tracker, with_evidence=False)
+        return result
+
+    def process_frame_with_evidence(
+        self,
+        frame: RawRayFrame,
+        *,
+        tracker: MidtermDynamicTracker | None = None,
+    ) -> tuple[DynamicSegmentationResult, SphericalCandidateEvidence]:
+        """一次处理同时交付分割与同帧证据，无须开启诊断或再次推进历史窗。"""
+        result, evidence = self._process_frame(frame, tracker, with_evidence=True)
+        return result, cast(SphericalCandidateEvidence, evidence)
+
+    def _process_frame(
+        self,
+        frame: RawRayFrame,
+        tracker: MidtermDynamicTracker | None,
+        *,
+        with_evidence: bool,
+    ) -> tuple[DynamicSegmentationResult, SphericalCandidateEvidence | None]:
+        """共用同一条分割路径，只有请求证据或诊断时才展开逐点票数。"""
+        self._last_forward_diag = None
         T_submap_lidar = frame.T_odom_body @ frame.T_body_lidar
         pts_l = np.asarray(frame.points_lidar, dtype=np.float64)
         pts_s = _transform_pts(T_submap_lidar, pts_l)
@@ -1046,38 +1084,49 @@ class SphericalOccupancyEngine:
             self.config.profile, min_range=self.config.min_range, submap_id=frame.submap_id,
         )
 
-        if self.config.record_diagnostics:
-            self._last_forward_diag = None
-        seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
-            pts_s, support_mask, cur_v, cur_u, cur_r, cur_valid, frame.stamp_ns,
-        )
-        true_ground = support_mask & (support_height < min_obj_h)
-        dyn_clusters: tuple[DynamicCluster, ...] = ()
-        diag_cluster: dict[str, np.ndarray] | None = {} if self.config.record_diagnostics else None
-        if self.config.enable_cluster_voting and np.any(seed_mask):
-            cand_cluster_mask = cur_valid & (cur_r >= self.config.min_range) & (~true_ground) & (~barrier_mask)
-            dyn_mask, dyn_clusters = _cluster_and_vote(
-                pts_s, seed_mask, cand_cluster_mask, self.config, frame.point_time_offsets_ns,
-                diag_out=diag_cluster,
-            )
-        else:
-            dyn_mask = seed_mask
-        if self.config.record_diagnostics:
-            diag = self._last_forward_diag if self._last_forward_diag is not None else {
-                "history_len": len(self._history_keyframes(frame.stamp_ns)),
+        votes = None
+        if with_evidence or self.config.record_diagnostics:
+            votes = {
                 "valid_votes": np.zeros(n_pts, dtype=np.int16),
                 "free_votes": np.zeros(n_pts, dtype=np.int16),
                 "hit_votes": np.zeros(n_pts, dtype=np.int16),
                 "llr": np.zeros(n_pts, dtype=np.float32),
-                "barrier_mask": barrier_mask.copy(),
-                "seed_mask": seed_mask.copy(),
-                "unknown_mask": unknown_mask.copy(),
-                "cur_valid": cur_valid.copy(),
+                "oldest_hit_age_s": np.zeros(n_pts, dtype=np.float32),
             }
-            diag["true_ground"] = true_ground.copy()
-            diag["support_mask"] = support_mask.copy()
-            if diag_cluster:
-                diag.update(diag_cluster)
+        history = self._history_keyframes(frame.stamp_ns)
+        in_range = cur_valid & (cur_r >= self.config.min_range)
+        seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
+            pts_s, support_mask, cur_v, cur_u, in_range, cur_valid, frame.stamp_ns, history, votes,
+        )
+        true_ground = support_mask & (support_height < min_obj_h)
+        evidence = None
+        if votes is not None:
+            evidence = SphericalCandidateEvidence(
+                frame_id=frame.frame_id, stamp_ns=frame.stamp_ns, submap_id=frame.submap_id,
+                history_len=len(history), points_submap=pts_s, cur_valid=cur_valid, in_range=in_range,
+                true_ground=true_ground, support_mask=support_mask.copy(), seed_mask=seed_mask.copy(),
+                barrier_mask=barrier_mask, unknown_mask=unknown_mask, **votes,
+            )
+        dyn_clusters: tuple[DynamicCluster, ...] = ()
+        diag_cluster: dict[str, np.ndarray] | None = {} if self.config.record_diagnostics else None
+        if self.config.enable_cluster_voting and np.any(seed_mask):
+            cand_cluster_mask = in_range & (~true_ground) & (~barrier_mask)
+            dyn_mask, dyn_clusters = _cluster_and_vote(
+                pts_s, seed_mask, cand_cluster_mask, self.config, frame.beam_offsets_ns,
+                diag_out=diag_cluster,
+            )
+        else:
+            dyn_mask = seed_mask
+        if diag_cluster is not None and evidence is not None:
+            # 诊断只观察已完成的投票和切簇，不把中间结果回灌业务路径。
+            diag: dict[str, object] = {"history_len": evidence.history_len}
+            for key, value in vars(evidence).items():
+                if isinstance(value, np.ndarray) and key != "points_submap":
+                    diag[key] = value.copy() if with_evidence else value
+            diag.update(diag_cluster)
+            for value in diag.values():
+                if isinstance(value, np.ndarray):
+                    value.setflags(write=False)
             self._last_forward_diag = diag
         self._last_dynamic_clusters = dyn_clusters
 
@@ -1102,7 +1151,7 @@ class SphericalOccupancyEngine:
             else:
                 snapshots = tracker.update(
                     pts_s, dyn_mask, support_mask, frame.stamp_ns,
-                    point_time_offsets_ns=frame.point_time_offsets_ns,
+                    point_time_offsets_ns=frame.beam_offsets_ns,
                 )
             self.map_store.update_dynamic_tracks(snapshots)
 
@@ -1119,4 +1168,4 @@ class SphericalOccupancyEngine:
             invalidated_visual_ids=tuple(invalidated_visuals),
             track_snapshots=snapshots,
             hot_patch=hot_patch,
-        )
+        ), evidence

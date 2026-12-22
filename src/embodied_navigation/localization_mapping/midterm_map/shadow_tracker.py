@@ -16,6 +16,8 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+from .spherical_occupancy import SphericalCandidateEvidence
+
 
 class MotionObservabilityVerdict(Enum):
     """共同可见区域下的刚体运动可观测性裁决。"""
@@ -823,9 +825,36 @@ _HALF_OFFSETS_26 = tuple(
 )
 
 
+def _association_mask(
+    evidence: SphericalCandidateEvidence | dict[str, object],
+    long_static_hit_age_s: float | None,
+) -> np.ndarray:
+    """常规关联排除全部静态屏障，续跟仅排除长期静态屏障。兼容历史离线输入。"""
+    if isinstance(evidence, SphericalCandidateEvidence):
+        valid = evidence.in_range
+        ground = evidence.true_ground
+        barrier = evidence.barrier_mask
+        free = evidence.free_votes
+        if long_static_hit_age_s is not None:
+            old = evidence.oldest_hit_age_s >= long_static_hit_age_s
+    else:
+        valid = np.asarray(evidence.get("in_range", evidence["cur_valid"]), dtype=bool)
+        ground = np.asarray(evidence["true_ground"], dtype=bool)
+        barrier = np.asarray(evidence["barrier_mask"], dtype=bool)
+        free = np.asarray(evidence["free_votes"], dtype=np.int16)
+        if long_static_hit_age_s is not None:
+            if "oldest_hit_age_s" in evidence:
+                old = np.asarray(evidence["oldest_hit_age_s"], dtype=np.float32) >= long_static_hit_age_s
+            else:
+                old = np.asarray(evidence["hit_votes"], dtype=np.int16) >= 5
+    if long_static_hit_age_s is not None:
+        barrier = barrier & (free == 0) & old
+    return valid & (~ground) & (~barrier)
+
+
 def extract_shadow_candidates(
     pts_submap: np.ndarray,
-    diag: dict[str, object],
+    diag: SphericalCandidateEvidence | dict[str, object],
     *,
     mode: str = "2a",
     cluster_voxel_m: float = 0.20,
@@ -834,29 +863,20 @@ def extract_shadow_candidates(
     min_weak_free_pts: int = 6,
     long_static_hit_age_s: float = 1.5,
 ) -> list[ShadowClusterCandidate]:
-    """从只读前向诊断快照中提取早期旁路候选簇（2a 放低建轨门限 / 2b 拆屏障关联）。"""
-    cur_valid = np.asarray(diag["cur_valid"], dtype=bool)
-    true_ground = np.asarray(diag["true_ground"], dtype=bool)
-    barrier = np.asarray(diag["barrier_mask"], dtype=bool)
-    seed = np.asarray(diag["seed_mask"], dtype=bool)
-    free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
-    llr = np.asarray(diag["llr"], dtype=np.float32)
+    """从同帧证据提取早期候选簇，保留历史离线脚本的字典参数。"""
+    if isinstance(diag, SphericalCandidateEvidence):
+        seed, free_votes, llr = diag.seed_mask, diag.free_votes, diag.llr
+    else:
+        seed = np.asarray(diag["seed_mask"], dtype=bool)
+        free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
+        llr = np.asarray(diag["llr"], dtype=np.float32)
 
     weak_free = (free_votes >= 2) & (llr > 0.0)
     if mode == "2a":
-        assoc_mask = cur_valid & (~true_ground) & (~barrier)
-        deletable_all = assoc_mask
+        assoc_mask = _association_mask(diag, None)
         max_xy, max_z = 16.0, 5.0
     elif mode == "2b":
-        # 2b：区分长期稳定静态屏障（硬保护）与短期自重叠命中点（允许参与关联但不直接标删）。
-        if "oldest_hit_age_s" in diag:
-            hit_age = np.asarray(diag["oldest_hit_age_s"], dtype=np.float32)
-            long_static = barrier & (free_votes == 0) & (hit_age >= float(long_static_hit_age_s))
-        else:
-            hit_votes = np.asarray(diag["hit_votes"], dtype=np.int16)
-            long_static = barrier & (free_votes == 0) & (hit_votes >= 5)
-        assoc_mask = cur_valid & (~true_ground) & (~long_static)
-        deletable_all = cur_valid & (~true_ground) & (~long_static)
+        assoc_mask = _association_mask(diag, long_static_hit_age_s)
         max_xy, max_z = 14.0, 4.5
     else:
         raise ValueError(f"未知旁路候选模式: {mode}")
@@ -927,18 +947,13 @@ def extract_shadow_candidates(
         if max(float(ext[0]), float(ext[1])) > max_xy or float(ext[2]) > max_z:
             continue
         void_ratio = float(n_seed + n_wf) / float(max(1, n_c))
-        if mode == "2b":
-            # 2b 关联可纳入短期命中中段，但可删除掩码仍排除高置信屏障点（除非簇经 MOVING 确认）。
-            del_m = deletable_all[grp].copy()
-        else:
-            del_m = deletable_all[grp].copy()
         out.append(
             ShadowClusterCandidate(
                 points=p_c,
                 center=p_c.mean(axis=0),
                 extent_xyz=np.maximum(ext, 0.15),
                 point_indices=grp,
-                deletable_mask=del_m,
+                deletable_mask=assoc_mask[grp],
                 seed_count=n_seed,
                 weak_free_count=n_wf,
                 point_count=n_c,
@@ -949,9 +964,14 @@ def extract_shadow_candidates(
     return out
 
 
+def moving_prediction_radius(velocity: np.ndarray, extent: np.ndarray, cfg: ShadowTrackConfig) -> float:
+    """以同一预测球限定续跟和关联前的视觉查询范围，单位为米。"""
+    return max(cfg.assoc_max_dist_m, 0.5 * float(np.linalg.norm(extent)) + 0.8) + 0.35 * float(np.linalg.norm(velocity))
+
+
 def extract_continuation_candidates(
     pts_submap: np.ndarray,
-    diag: dict[str, object],
+    diag: SphericalCandidateEvidence | dict[str, object],
     moving_preds: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     existing_candidates: Sequence[ShadowClusterCandidate],
     *,
@@ -964,19 +984,8 @@ def extract_continuation_candidates(
     if not moving_preds or pts_submap.shape[0] == 0:
         return []
     c = cfg if cfg is not None else ShadowTrackConfig()
-    cur_valid = np.asarray(diag["cur_valid"], dtype=bool)
-    true_ground = np.asarray(diag["true_ground"], dtype=bool)
-    barrier = np.asarray(diag["barrier_mask"], dtype=bool)
-    free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
-    if "oldest_hit_age_s" in diag:
-        hit_age = np.asarray(diag["oldest_hit_age_s"], dtype=np.float32)
-        long_static = barrier & (free_votes == 0) & (hit_age >= float(long_static_hit_age_s))
-    else:
-        hit_votes = np.asarray(diag["hit_votes"], dtype=np.int16)
-        long_static = barrier & (free_votes == 0) & (hit_votes >= 5)
-
-    # 仅保留位于任一已确认 MOVING 轨迹局部预测球内的非地面非长期静态点，避免全图重聚类。
-    base_ok = cur_valid & (~true_ground) & (~long_static)
+    # 只在已确认目标附近续跟，排除地面和长期静态结构。
+    base_ok = _association_mask(diag, long_static_hit_age_s)
     if existing_candidates:
         used = np.zeros(pts_submap.shape[0], dtype=bool)
         for ec in existing_candidates:
@@ -988,7 +997,7 @@ def extract_continuation_candidates(
     bp = pts_submap[base_idx]
     near = np.zeros(base_idx.size, dtype=bool)
     for _, pred_c, vel, ext in moving_preds:
-        rad = max(c.assoc_max_dist_m, 0.5 * float(np.linalg.norm(ext)) + 0.8) + 0.35 * float(np.linalg.norm(vel))
+        rad = moving_prediction_radius(vel, ext, c)
         d2 = np.sum((bp - pred_c[None, :]) ** 2, axis=1)
         near |= d2 <= (rad * rad)
     cand_idx = base_idx[near]
@@ -1064,3 +1073,23 @@ def extract_continuation_candidates(
             )
         )
     return out
+
+
+def prepare_shadow_candidates(
+    evidence: SphericalCandidateEvidence,
+    tracker: ShadowMidtermTracker,
+    *,
+    mode: str = "2a",
+    predictions: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+) -> tuple[list[ShadowClusterCandidate], list[ShadowClusterCandidate]]:
+    """在关联前分开准备常规簇和续跟簇，供同帧观测共享，不推进轨迹状态。"""
+    points = evidence.points_submap
+    candidates = extract_shadow_candidates(points, evidence, mode=mode)
+    if not tracker.config.enable_moving_continuation:
+        return candidates, []
+    if predictions is None:
+        predictions = tracker.moving_predictions(evidence.stamp_ns)
+    continuation = extract_continuation_candidates(
+        points, evidence, predictions, candidates, cfg=tracker.config,
+    )
+    return candidates, continuation

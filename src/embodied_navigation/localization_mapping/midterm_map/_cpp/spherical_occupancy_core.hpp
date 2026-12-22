@@ -650,6 +650,7 @@ class SphericalOccupancyCore {
         keyframes_.clear();
         has_near_ = false;
         states_.clear();
+        cur_ok_.clear();
         last_clusters_.clear();
         last_shadow_cands_.clear();
     }
@@ -698,14 +699,19 @@ class SphericalOccupancyCore {
         if (cfg_.enable_shadow_candidates) {
             weak_free_mask_.assign(n_pts, 0);
             long_static_mask_.assign(n_pts, 0);
-            true_ground_mask_.assign(n_pts, 0);
         }
+        // 续跟可在没有种子、甚至历史尚未填满时独立运行，地面保护必须随输入更新。
+        true_ground_mask_.resize(n_pts);
+        const double default_min_h = std::max(2.0 * cfg_.sigma_r_m, 0.04);
 
         std::vector<float> &dmap = cur_kf.depth;
         const float inf = std::numeric_limits<float>::infinity();
         std::fill(dmap.begin(), dmap.end(), inf);
 
         for (size_t i = 0; i < n_pts; ++i) {
+            true_ground_mask_[i] = support_mask_opt && support_mask_opt[i] &&
+                (!support_height_opt || support_height_opt[i] <
+                    (support_min_obj_h_opt ? support_min_obj_h_opt[i] : default_min_h));
             const double fx = pts_lidar[3 * i];
             const double fy = pts_lidar[3 * i + 1];
             const double fz = pts_lidar[3 * i + 2];
@@ -909,7 +915,7 @@ class SphericalOccupancyCore {
                 }
             }
             if (cfg_.enable_cluster_voting && (any_seed || (cfg_.enable_shadow_candidates && any_weak_free))) {
-                cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
+                cluster_and_vote(n_pts, out_dynamic_mask);
             } else {
                 std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
             }
@@ -964,16 +970,11 @@ class SphericalOccupancyCore {
     }
 
     // 单次 O(N) 26-邻域体素并查集切簇 + 簇级双向投票（同时输出完整动簇供 Track 消费）。
-    void cluster_and_vote(size_t n_pts,
-                          const uint8_t *support_mask,
-                          const double *support_height,
-                          const double *support_min_obj_h,
-                          uint8_t *out_dynamic_mask) {
+    void cluster_and_vote(size_t n_pts, uint8_t *out_dynamic_mask) {
         const double cvox = cfg_.cluster_voxel_m > 0.0
                                 ? cfg_.cluster_voxel_m
                                 : std::max(0.20, 2.0 * cfg_.voxel_downsample_m);
         const double inv_cvox = 1.0 / cvox;
-        const double default_min_h = std::max(2.0 * cfg_.sigma_r_m, 0.04);
         const float min_r = static_cast<float>(cfg_.min_range);
 
         cand_idx_.clear();
@@ -985,19 +986,7 @@ class SphericalOccupancyCore {
 
         // 先收集候选点，计算规模以确定 2 次幂开放寻址哈希表容量。
         for (size_t i = 0; i < n_pts; ++i) {
-            bool is_tg = false;
-            if (support_mask && support_mask[i]) {
-                if (!support_height) {
-                    is_tg = true;
-                } else {
-                    const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
-                    if (support_height[i] < mh)
-                        is_tg = true;
-                }
-            }
-            if (cfg_.enable_shadow_candidates)
-                true_ground_mask_[i] = is_tg ? 1 : 0;
-            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || is_tg)
+            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || true_ground_mask_[i])
                 continue;
             cand_idx_.push_back(static_cast<uint32_t>(i));
         }

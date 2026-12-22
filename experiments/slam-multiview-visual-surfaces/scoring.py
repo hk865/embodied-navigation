@@ -84,7 +84,8 @@ def score_sequence(labels, uncertain, frames, masks, *, point_offsets_ns=None):
     if labels.ndim != 1 or uncertain.ndim != 1 or np.any((uncertain < 0) | (uncertain >= len(labels))):
         raise ValueError("疑点索引与完整标签流不匹配")
     n = sum(f["count"] for f in frames)
-    for key in ("valid", "visible", "lidar", "checked", "motion"):
+    groups = ("early", "continuation", "assigned") if "continuation" in masks else ()
+    for key in ("valid", "visible", "lidar", "checked", "motion", *groups):
         if masks[key].shape != (n,) or masks[key].dtype != np.bool_:
             raise ValueError(f"{key} 掩码与选中点流不匹配")
     if np.any(masks["checked"] & ~masks["visible"]) or np.any(masks["motion"] & ~masks["checked"]):
@@ -127,6 +128,23 @@ def score_sequence(labels, uncertain, frames, masks, *, point_offsets_ns=None):
             **{arm: _confusion(person, static, pred, spans) for arm, pred in predictions.items()},
             checked=int(np.count_nonzero(domain & masks["checked"])),
         )
+    if groups:
+        candidates = masks["early"] | masks["continuation"]
+        if (np.any(masks["early"] & masks["continuation"])
+                or np.any((masks["checked"] | masks["assigned"]) & ~candidates)):
+            raise ValueError("候选重叠或逐点证据超出候选范围")
+        result["candidates"] = {}
+        for group in groups:
+            visible = masks[group] & valid & masks["visible"]
+            missed = visible & (target == 1) & ~lidar
+            background = visible & (target == 0) & ~lidar
+            result["candidates"][group] = dict(
+                visible=int(visible.sum()), missed=int(missed.sum()), background=int(background.sum()),
+                checked_missed=int(np.count_nonzero(missed & masks["checked"])),
+                checked_background=int(np.count_nonzero(background & masks["checked"])),
+                motion_missed=int(np.count_nonzero(missed & masks["motion"])),
+                motion_background=int(np.count_nonzero(background & masks["motion"])),
+            )
     result["visible_coverage"] = _ratio(result["visible"]["total"], result["all"]["total"])
     return result
 
@@ -148,6 +166,11 @@ def summarize_scores(results: dict[str, dict]) -> dict:
             **{arm: pooled([row[domain][arm] for row in rows]) for arm in ("lidar", "union")},
             checked=sum(row[domain]["checked"] for row in rows),
         )
+    if "candidates" in rows[0]:
+        summary["candidates"] = {
+            key: {k: sum(row["candidates"][key][k] for row in rows) for k in counts}
+            for key, counts in rows[0]["candidates"].items()
+        }
     summary["visible_coverage"] = _ratio(summary["visible"]["total"], summary["all"]["total"])
     events = [event for row in rows for event in row["events"].values()]
     origins = {row["delay_origin"] for row in rows if row["events"]}

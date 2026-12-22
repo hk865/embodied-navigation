@@ -161,6 +161,21 @@ int main(int argc, char **argv) {
                         "Moving frame did not advance the propagation origin");
                 previous_tick = end_tick;
             }
+            // 同步后的瞬时点落在传播终点。毫秒单精度回算比参考时刻晚约三纳秒。
+            mapper.p_imu->deskewed_scan.rows.resize(3);
+            const double stamp = 1.413333333;
+            mapper.lid_raw_data_buffer.push_back({cloud(3)});
+            mapper.lid_header_time_buffer.push_back(stamp);
+            for (int tick = 134; tick <= 141; ++tick)
+                mapper.imu_buffer.push_back(imu(tick / 100., 2., 1.));
+            mapper.imu_buffer.push_back(imu(stamp, 2., 1.));
+            mapper.last_timestamp_imu = stamp;
+            require(mapper.sync_packages(measures), "非整数毫秒周期的瞬时帧同步失败");
+            mapper.processImu();
+            const auto &scan = mapper.p_imu->deskewed_scan;
+            require(scan.count == 3, "同刻瞬时点被误判成未来束");
+            for (const auto &ray : scan.rows)
+                require(ray.offset_ns == 0, "同刻瞬时点的束时未归零");
         }
         {
             auto node = std::make_shared<rclcpp::Node>("lio_timed_cloud_fixture", options(true));

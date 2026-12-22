@@ -65,3 +65,42 @@ class ProbeTest(unittest.TestCase):
         near = local_support(xyz, seeds, 0.20, 2)
         np.testing.assert_array_equal(near, [False, False, True, False, False])
         self.assertFalse(local_support(xyz, seeds, 0.20, 3).any())
+
+    def test_sparse_queries_warm_history_without_flow(self):
+        """空候选帧只缓存完整深度。后续查询必须和全量跟踪同一点得到相同结果。"""
+        from unittest.mock import patch
+
+        for i, f in enumerate(iter_scene("slow")):
+            if i == 0:
+                full = VisualMotionProbe(f.camera)
+                sparse = VisualMotionProbe(f.camera)
+            args = f.stamp_ns, f.gray, f.T_cam_odom, f.points_odom
+            expected = full.observe(*args)
+            query = np.zeros(len(f.moving), bool)
+            if i < 3:
+                with patch.object(sparse, "_track", side_effect=AssertionError):
+                    obs = sparse.observe(*args, query_mask=query)
+                self.assertFalse(obs.checked.any())
+                continue
+            query[::7] = True
+            obs = sparse.observe(*args, query_mask=query)
+            np.testing.assert_array_equal(obs.motion, expected.motion & query)
+            np.testing.assert_array_equal(obs.checked, expected.checked & query)
+            self.assertTrue(obs.checked.any())
+            self.assertTrue(np.isnan(obs.residual_px[~query]).all())
+
+    def test_fragment_unknown_and_identity(self):
+        """缺帧或无纹理不提供运动票，其他轨迹的历史点不能替代同号主体。"""
+        from scipy.spatial import cKDTree
+
+        from fragment_motion import query_motion
+
+        f = next(iter_scene("blank"))
+        xyz = np.array([[0.0, 0.0, 3.0]])
+        view = dict(pose=np.eye(4), image=np.zeros_like(f.gray), depth=np.full(f.gray.shape, 3.0))
+        now = dict(**view, stamp=300_000_000)
+        history = [dict(**view, stamp=t, subjects={2: cKDTree(xyz)}) for t in (0, 200_000_000)]
+        for previous, tid, hit in ((history, 2, True), (history, 1, False), (history[1:], 2, False)):
+            result = query_motion(now, previous, xyz, np.array([0]), np.zeros(3), tid, f.camera)
+            self.assertFalse(any(a.any() for a in result[:4]))
+            self.assertEqual(bool(result[-1][0]), hit)

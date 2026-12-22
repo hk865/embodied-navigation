@@ -47,37 +47,52 @@ def _truth(source, rec, audit):
 
 
 def evaluate(source: Path, base: Path, output: Path, *, evidence: Path | None = None,
-             reference: Path | None = None) -> dict:
+             reference: Path | None = None, candidates: Path | None = None) -> dict:
     """固定同一组有效束和指标。基准与视觉组须引用相同的记录和标注。"""
     if output.exists():
         raise FileExistsError(output)
     base_hash = sha256_file(base / "manifest.json")
-    if (evidence is None) != (reference is None):
-        raise ValueError("视觉评测须同时指定视觉证据与纯激光评分")
-    if evidence is not None:
-        predictions = load_json(evidence / "manifest.json")
-        original = load_json(reference)
-        if (set(predictions["sequences"]) != set(NAMES) or predictions["base_sha256"] != base_hash
-                or original["base_sha256"] != base_hash or original["evidence_sha256"] is not None):
+    if candidates is not None and evidence is not None:
+        raise ValueError("关联前的激光对照与首轮激光对照必须独立评分")
+    arm = candidates or evidence
+    if (arm is None) != (reference is None):
+        raise ValueError("视觉评测须提供同批次纯激光评分以核对标签和疑点清单")
+    if arm is not None:
+        predictions = load_json(arm / "manifest.json")
+        if set(predictions["sequences"]) != set(NAMES) or predictions["base_sha256"] != base_hash:
             raise ValueError("视觉结果不完整或使用了不同的基准")
+        if (predictions.get("variant") == "pre_association") != (candidates is not None):
+            raise ValueError("候选和首轮结果不能混用")
+        original = load_json(reference)
+        if original["base_sha256"] != base_hash or original["evidence_sha256"] is not None:
+            raise ValueError("视觉结果与纯激光基准不匹配")
     scores, ground = {}, {}
     audit = load_json(source / "dataset_audit.json")
     for name in NAMES:
         rec, path = load_sequence(base, name)
         with np.load(path, allow_pickle=False) as data:
             masks = {k: data[k] for k in ("valid", "visible", "lidar")}
-        if evidence is None:
+        if arm is None:
             masks.update(checked=np.zeros_like(masks["valid"]), motion=np.zeros_like(masks["valid"]))
         else:
             entry = predictions["sequences"][name]
-            mask_file = checked_file(evidence / f"{name}.npz", entry["masks_sha256"])
+            mask_file = checked_file(arm / f"{name}.npz", entry["masks_sha256"])
             with np.load(mask_file, allow_pickle=False) as pred:
                 masks.update(checked=pred["checked"], motion=pred["motion"])
+                if candidates is not None:
+                    # 同一次关联中的确认实例和占据判决构成激光对照，不能沿用首轮结果。
+                    masks.update(
+                        lidar=pred["dynamic_mask"] | (pred["point_track_ids"] > 0),
+                        early=pred["early"], continuation=pred["continuation"],
+                        assigned=pred["candidate_track_ids"] > 0,
+                    )
         labels, uncertain, offsets, ground[name] = _truth(source, rec, audit[name])
         result = score_sequence(labels, uncertain, rec["frames"], masks, point_offsets_ns=offsets)
+        if arm is not None and ground[name] != original["ground"][name]:
+            raise ValueError(f"评分标签或疑点清单与基准不符 {name}")
         if evidence is not None:
             previous = original["sequences"][name]
-            if ground[name] != original["ground"][name] or any(
+            if any(
                 result[scope]["lidar"] != previous[scope]["lidar"] for scope in ("all", "visible")
             ):
                 raise ValueError(f"标签或纯激光计数与基准不符 {name}")
@@ -86,7 +101,7 @@ def evaluate(source: Path, base: Path, output: Path, *, evidence: Path | None = 
               for kind in ("static", "walk")}
     report = dict(
         base_sha256=base_hash, ground=ground, sequences=scores, groups=groups,
-        evidence_sha256=sha256_file(evidence / "manifest.json") if evidence else None,
+        evidence_sha256=sha256_file(arm / "manifest.json") if arm else None,
         pooled=summarize_scores(scores),
     )
     atomic_write_json(output, report, indent=2, allow_nan=False)

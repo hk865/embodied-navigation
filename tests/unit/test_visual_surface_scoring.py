@@ -107,3 +107,23 @@ class VisualSurfaceScoringTests(unittest.TestCase):
             scoring.score_sequence(labels, [], frames, _masks(4), point_offsets_ns=np.zeros(2))
         with self.assertRaisesRegex(ValueError, "复核"):
             scoring.score_sequence(labels, [], frames, _masks(4, motion=[1]))
+
+
+class CandidateScoringTests(unittest.TestCase):
+    def test_queries_preserve_unassigned_misses_and_background(self):
+        masks = _masks(5, visible=[0, 1, 2, 3, 4], lidar=[0], checked=[1, 2, 3], motion=[1, 2, 3])
+        masks.update(early=np.array([True, False, False, False, False]),
+                     continuation=np.array([False, True, True, True, False]),
+                     assigned=np.array([True, False, False, False, False]))
+        args = [np.array([1, 1, 0, 1, 1]), [3], [_frame(0, 0, 5)], masks]
+        score = scoring.score_sequence(*args)
+        pooled = scoring.summarize_scores({"scene": score})["candidates"]
+        self.assertEqual(pooled["continuation"], dict(
+            visible=2, missed=1, background=1, checked_missed=1, checked_background=1,
+            motion_missed=1, motion_background=1,
+        ))
+        self.assertEqual(pooled["assigned"]["missed"], 0)
+        self.assertEqual(score["visible"]["lidar"]["fn"], 2)
+        masks["checked"][4] = True
+        with self.assertRaises(ValueError):
+            scoring.score_sequence(*args)

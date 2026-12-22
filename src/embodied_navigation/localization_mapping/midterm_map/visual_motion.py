@@ -134,14 +134,22 @@ class VisualMotionProbe:
             residual[ids] = target - projected[ids]
         return passed, raw, residual
 
+    def validate_image(self, stamp_ns: int, gray: np.ndarray) -> None:
+        """在推进激光历史之前拒绝乱序图像和不兼容的灰度输入。"""
+        if self._history and stamp_ns <= self._history[-1].stamp_ns:
+            raise ValueError("图像时刻必须严格递增")
+        if gray.ndim != 2 or gray.dtype != np.uint8 or (self._history and gray.shape != self._history[-1].gray.shape):
+            raise ValueError("光流要求同分辨率的单通道八位图像")
+
     def observe(self, stamp_ns: int, gray: np.ndarray, T_cam_odom: np.ndarray,
-                points_odom: np.ndarray) -> MotionEvidence:
-        """输入为已冻结可见域内的点。历史不足、时间断开或弱纹理只产生未知。"""
+                points_odom: np.ndarray, *, query_mask: np.ndarray | None = None) -> MotionEvidence:
+        """完整可见域提供遮挡和历史深度，只有查询点参与光流。拒判点保持未知。"""
         import cv2
 
         cfg = self.config
-        if self._history and stamp_ns <= self._history[-1].stamp_ns:
-            raise ValueError("图像时刻必须严格递增")
+        self.validate_image(stamp_ns, gray)
+        if query_mask is not None and (query_mask.dtype != bool or query_mask.shape != (len(points_odom),)):
+            raise ValueError("查询掩码须与可见回波逐点对齐")
         while self._history and (stamp_ns - self._history[0].stamp_ns) * 1e-9 > cfg.long_gap_s + cfg.gap_tolerance_s:
             self._history.popleft()
         zbuf = nearest_depth(points_odom, self.camera, T_cam_odom, gray.shape).astype(np.float32)
@@ -151,6 +159,8 @@ class VisualMotionProbe:
         self._history.append(_View(stamp_ns, gray.copy(), T_cam_odom.copy(), depth))
         checked = np.zeros(len(points_odom), dtype=bool)
         error = np.full(len(points_odom), np.nan, dtype=np.float32)
+        if query_mask is not None and not np.any(query_mask):
+            return MotionEvidence(checked, checked.copy(), checked.copy(), error)
         refs = []
         for gap in (cfg.short_gap_s, cfg.long_gap_s):
             candidates = [(abs(dt - gap), dt, f) for f in past
@@ -160,6 +170,8 @@ class VisualMotionProbe:
             _, dt, view = min(candidates, key=lambda hit: hit[0])
             refs.append((dt, view))
         uv, z, valid = project_inside(points_odom, self.camera, T_cam_odom, gray.shape, cfg.window_px // 2)
+        if query_mask is not None:
+            valid &= query_mask
         # 图块连同双线性采样边缘覆盖前后两层时，相机平移会产生伪运动。
         # 允许前后各一份深度误差，以及平面斜率为一时跨图块的深度差。
         span = cfg.window_px + 2

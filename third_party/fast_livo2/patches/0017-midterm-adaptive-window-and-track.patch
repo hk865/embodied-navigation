@@ -1,9 +1,9 @@
-diff --git a/curr/source/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp
+diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp
 new file mode 100644
-index 0000000..3b053ed
+index 0000000..a45ac50
 --- /dev/null
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/shadow_tracker_core.hpp
-@@ -0,0 +1,824 @@
+@@ -0,0 +1,885 @@
 +#pragma once
 +
 +// Wave 2A Step 4：零外部依赖 C++17 早期多维证据跟踪核（严格镜像 Python shadow_tracker.py 3_T 胜出方案）。
@@ -19,6 +19,7 @@ index 0000000..3b053ed
 +#include <deque>
 +#include <limits>
 +#include <map>
++#include <optional>
 +#include <vector>
 +
 +namespace midterm_shadow {
@@ -403,6 +404,57 @@ index 0000000..3b053ed
 +    return out;
 +}
 +
++// 点号只索引去畸变、降采样后的跟踪输入，不能当成原始束号。
++// 两套坐标按 xyz 平铺，里程计系坐标使用该帧激光更新前的预测位姿。
++struct CandidateFrame {
++    int64_t frame_id = -1;
++    int64_t stamp_ns = 0;
++    // 有图像配对时 stamp_ns 是曝光时刻，原始消息时间只用于定位对应图像。
++    std::optional<uint64_t> image_stamp_ns;
++    std::vector<float> points_lidar;
++    std::vector<double> points_odom;
++    std::vector<uint8_t> dynamic_mask;
++    std::vector<midterm_occ::ShadowClusterCandidateC> candidates;
++    std::vector<int32_t> point_track_ids;
++    std::vector<int32_t> candidate_track_ids;
++    std::vector<uint32_t> lio_to_input;
++
++    void clear() {
++        frame_id = -1;
++        stamp_ns = 0;
++        image_stamp_ns.reset();
++        points_lidar.clear();
++        points_odom.clear();
++        dynamic_mask.clear();
++        candidates.clear();
++        point_track_ids.clear();
++        candidate_track_ids.clear();
++        lio_to_input.clear();
++    }
++
++    void begin(int64_t id, int64_t stamp, size_t count,
++               std::optional<uint64_t> image_stamp = std::nullopt) {
++        image_stamp_ns = image_stamp;
++        frame_id = id;
++        stamp_ns = stamp;
++        points_lidar.resize(count * 3);
++        points_odom.resize(count * 3);
++        dynamic_mask.resize(count);
++        point_track_ids.assign(count, -1);
++        candidate_track_ids.assign(count, -1);
++    }
++
++    // 使用同一索引真正构造配准点云，未过滤时保留恒等映射。
++    void index_lio_points(bool filtered) {
++        lio_to_input.clear();
++        lio_to_input.reserve(dynamic_mask.size());
++        for (size_t i = 0; i < dynamic_mask.size(); ++i) {
++            if (!filtered || !dynamic_mask[i])
++                lio_to_input.push_back(static_cast<uint32_t>(i));
++        }
++    }
++};
++
 +class ShadowMidtermTrackerCore {
 +  public:
 +    explicit ShadowMidtermTrackerCore(const ShadowConfig &cfg = ShadowConfig{}) : cfg_(cfg) {}
@@ -434,6 +486,15 @@ index 0000000..3b053ed
 +            out.push_back(mp);
 +        }
 +        return out;
++    }
++
++    // 在实例关联前收集两路候选，未匹配的续跟簇仍可按其输入点号复查。
++    std::vector<midterm_occ::ShadowClusterCandidateC> collect_candidates(
++        midterm_occ::SphericalOccupancyCore &core, int64_t stamp_ns) const {
++        auto candidates = core.last_shadow_candidates();
++        if (cfg_.enable_moving_continuation)
++            core.extract_continuation_candidates(moving_predictions(stamp_ns), cfg_.assoc_max_dist_m, candidates);
++        return candidates;
 +    }
 +
 +    // 更新跟踪器并按确认 MOVING 轨迹叠加 out_dynamic_mask，可选导出逐点确认实例 ID 与候选实例 ID（-1 为未跟踪）。
@@ -829,7 +890,7 @@ index 0000000..3b053ed
 +
 +} // namespace midterm_shadow
 diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-index 936d5d4..4a5541d 100644
+index 936d5d4..dfe85d2 100644
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
 @@ -216,6 +216,11 @@ inline ProjectionProfile auto_calibrate_profile(const float *pts_lidar, size_t n
@@ -875,49 +936,62 @@ index 936d5d4..4a5541d 100644
 +    double velocity[3] = {0.0, 0.0, 0.0};
 +    double extent_xyz[3] = {0.15, 0.15, 0.15};
  };
- 
+
  struct DynamicClusterC {
 @@ -592,8 +623,11 @@ class SphericalOccupancyCore {
      }
- 
+
      const Config &config() const noexcept { return cfg_; }
 +    void set_kf_retention_policy(int policy) noexcept { cfg_.kf_retention_policy = policy; }
 +    void set_enable_shadow_candidates(bool enabled) noexcept { cfg_.enable_shadow_candidates = enabled; }
      size_t keyframe_count() const noexcept { return keyframes_.size(); }
      const std::vector<DynamicClusterC> &last_dynamic_clusters() const noexcept { return last_clusters_; }
 +    const std::vector<ShadowClusterCandidateC> &last_shadow_candidates() const noexcept { return last_shadow_cands_; }
- 
+
      // 若开启自适应标定且尚未完成，则由首帧实测点云自动标定投影轮廓。
      bool ensure_calibrated(const float *pts_lidar, size_t n_pts) {
-@@ -617,6 +651,7 @@ class SphericalOccupancyCore {
+@@ -616,7 +650,9 @@ class SphericalOccupancyCore {
+         keyframes_.clear();
          has_near_ = false;
          states_.clear();
++        cur_ok_.clear();
          last_clusters_.clear();
 +        last_shadow_cands_.clear();
      }
- 
+
      // 处理单帧：输入雷达系点云与传感器位姿，输出逐点动态掩码、完整动态簇及活跃面元演进结果。
-@@ -631,6 +666,7 @@ class SphericalOccupancyCore {
+@@ -631,6 +667,7 @@ class SphericalOccupancyCore {
                         const double *support_min_obj_h_opt = nullptr) {
          std::fill_n(out_dynamic_mask, n_pts, uint8_t{0});
          last_clusters_.clear();
 +        last_shadow_cands_.clear();
          if (!profile_calibrated_ && n_pts >= 64)
              ensure_calibrated(pts_lidar, n_pts);
- 
-@@ -659,6 +695,11 @@ class SphericalOccupancyCore {
+
+@@ -659,12 +696,22 @@ class SphericalOccupancyCore {
          cur_wz_.resize(n_pts);
          seed_mask_.assign(n_pts, 0);
          barrier_mask_.assign(n_pts, 0);
 +        if (cfg_.enable_shadow_candidates) {
 +            weak_free_mask_.assign(n_pts, 0);
 +            long_static_mask_.assign(n_pts, 0);
-+            true_ground_mask_.assign(n_pts, 0);
 +        }
- 
++        // 续跟可在没有种子、甚至历史尚未填满时独立运行，地面保护必须随输入更新。
++        true_ground_mask_.resize(n_pts);
++        const double default_min_h = std::max(2.0 * cfg_.sigma_r_m, 0.04);
+
          std::vector<float> &dmap = cur_kf.depth;
          const float inf = std::numeric_limits<float>::infinity();
-@@ -727,6 +768,8 @@ class SphericalOccupancyCore {
+         std::fill(dmap.begin(), dmap.end(), inf);
+
+         for (size_t i = 0; i < n_pts; ++i) {
++            true_ground_mask_[i] = support_mask_opt && support_mask_opt[i] &&
++                (!support_height_opt || support_height_opt[i] <
++                    (support_min_obj_h_opt ? support_min_obj_h_opt[i] : default_min_h));
+             const double fx = pts_lidar[3 * i];
+             const double fy = pts_lidar[3 * i + 1];
+             const double fz = pts_lidar[3 * i + 2];
+@@ -727,6 +774,8 @@ class SphericalOccupancyCore {
              const double el_span_inv = static_cast<double>(h) / (prof.el_max_deg - prof.el_min_deg);
              const double az_span_inv = static_cast<double>(w) / (prof.az_max_deg - prof.az_min_deg);
              bool any_raw_seed = false;
@@ -926,7 +1000,7 @@ index 936d5d4..4a5541d 100644
              for (size_t i = 0; i < n_pts; ++i) {
                  if (!cur_ok_[i] || cur_r_[i] < static_cast<float>(cfg_.min_range))
                      continue;
-@@ -736,6 +779,7 @@ class SphericalOccupancyCore {
+@@ -736,6 +785,7 @@ class SphericalOccupancyCore {
                  const double wy = cur_wy_[i];
                  const double wz = cur_wz_[i];
                  int fv = 0, hv = 0;
@@ -934,7 +1008,7 @@ index 936d5d4..4a5541d 100644
                  double llr = 0.0;
                  const int n_hist = static_cast<int>(hist.size());
                  for (int hi = 0; hi < n_hist; ++hi) {
-@@ -804,6 +848,8 @@ class SphericalOccupancyCore {
+@@ -804,6 +854,8 @@ class SphericalOccupancyCore {
                      }
                      if (is_hit) {
                          ++hv;
@@ -943,7 +1017,7 @@ index 936d5d4..4a5541d 100644
                          llr += cfg_.sprt_l_hit;
                      }
                      // SPRT 精确上下界早停：剩余关键帧即使全 FREE 或全 HIT 也无法改变种子与屏障判定时提前退出。
-@@ -812,9 +858,13 @@ class SphericalOccupancyCore {
+@@ -812,9 +864,13 @@ class SphericalOccupancyCore {
                          const double rem = static_cast<double>(n_hist - 1 - hi);
                          const double hi_llr = llr + rem * cfg_.sprt_l_free;
                          const double lo_llr = llr + rem * cfg_.sprt_l_hit;
@@ -959,7 +1033,7 @@ index 936d5d4..4a5541d 100644
                              break;
                      }
                  }
-@@ -837,6 +887,16 @@ class SphericalOccupancyCore {
+@@ -837,6 +893,16 @@ class SphericalOccupancyCore {
                      if (hv >= 3 && fv == 0)
                          barrier_mask_[i] = 1;
                  }
@@ -974,49 +1048,58 @@ index 936d5d4..4a5541d 100644
 +                    }
 +                }
              }
- 
+
              if (any_raw_seed)
-@@ -848,7 +908,7 @@ class SphericalOccupancyCore {
+@@ -848,8 +914,8 @@ class SphericalOccupancyCore {
                      if (seed_mask_[i]) { any_seed = true; break; }
                  }
              }
 -            if (cfg_.enable_cluster_voting && any_seed) {
+-                cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
 +            if (cfg_.enable_cluster_voting && (any_seed || (cfg_.enable_shadow_candidates && any_weak_free))) {
-                 cluster_and_vote(n_pts, support_mask_opt, support_height_opt, support_min_obj_h_opt, out_dynamic_mask);
++                cluster_and_vote(n_pts, out_dynamic_mask);
              } else {
                  std::copy_n(seed_mask_.data(), n_pts, out_dynamic_mask);
-@@ -925,15 +985,20 @@ class SphericalOccupancyCore {
- 
+             }
+@@ -904,16 +970,11 @@ class SphericalOccupancyCore {
+     }
+
+     // 单次 O(N) 26-邻域体素并查集切簇 + 簇级双向投票（同时输出完整动簇供 Track 消费）。
+-    void cluster_and_vote(size_t n_pts,
+-                          const uint8_t *support_mask,
+-                          const double *support_height,
+-                          const double *support_min_obj_h,
+-                          uint8_t *out_dynamic_mask) {
++    void cluster_and_vote(size_t n_pts, uint8_t *out_dynamic_mask) {
+         const double cvox = cfg_.cluster_voxel_m > 0.0
+                                 ? cfg_.cluster_voxel_m
+                                 : std::max(0.20, 2.0 * cfg_.voxel_downsample_m);
+         const double inv_cvox = 1.0 / cvox;
+-        const double default_min_h = std::max(2.0 * cfg_.sigma_r_m, 0.04);
+         const float min_r = static_cast<float>(cfg_.min_range);
+
+         cand_idx_.clear();
+@@ -925,15 +986,8 @@ class SphericalOccupancyCore {
+
          // 先收集候选点，计算规模以确定 2 次幂开放寻址哈希表容量。
          for (size_t i = 0; i < n_pts; ++i) {
 -            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i])
--                continue;
-+            bool is_tg = false;
-             if (support_mask && support_mask[i]) {
++            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || true_ground_mask_[i])
+                 continue;
+-            if (support_mask && support_mask[i]) {
 -                if (!support_height)
 -                    continue;
 -                const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
 -                if (support_height[i] < mh)
 -                    continue;
-+                if (!support_height) {
-+                    is_tg = true;
-+                } else {
-+                    const double mh = support_min_obj_h ? support_min_obj_h[i] : default_min_h;
-+                    if (support_height[i] < mh)
-+                        is_tg = true;
-+                }
-             }
-+            if (cfg_.enable_shadow_candidates)
-+                true_ground_mask_[i] = is_tg ? 1 : 0;
-+            if (!cur_ok_[i] || cur_r_[i] < min_r || barrier_mask_[i] || is_tg)
-+                continue;
+-            }
              cand_idx_.push_back(static_cast<uint32_t>(i));
          }
          if (cand_idx_.empty())
-@@ -1033,17 +1098,19 @@ class SphericalOccupancyCore {
+@@ -1033,17 +1087,19 @@ class SphericalOccupancyCore {
              }
          }
- 
+
 -        // 将含至少 1 个种子的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
 +        // 将含至少 1 个种子或弱穿空点的连通分量映射到紧凑分量 ID，零哈希开销完成统计。
          root_to_comp_.assign(n_vox, -1);
@@ -1034,7 +1117,7 @@ index 936d5d4..4a5541d 100644
          };
          std::vector<CompStat> comps;
          comps.reserve(128);
-@@ -1053,7 +1120,8 @@ class SphericalOccupancyCore {
+@@ -1053,7 +1109,8 @@ class SphericalOccupancyCore {
              const int32_t vid = cand_vox_id_[k];
              if (vid < 0) continue;
              const uint32_t pi = cand_idx_[k];
@@ -1044,7 +1127,7 @@ index 936d5d4..4a5541d 100644
              const int32_t rt = find_root(vid);
              if (root_to_comp_[rt] < 0) {
                  root_to_comp_[rt] = static_cast<int32_t>(comps.size());
-@@ -1075,6 +1143,8 @@ class SphericalOccupancyCore {
+@@ -1075,6 +1132,8 @@ class SphericalOccupancyCore {
              const double x = cur_wx_[pi], y = cur_wy_[pi], z = cur_wz_[pi];
              st.count += 1;
              st.seed_count += seed_mask_[pi] ? 1 : 0;
@@ -1053,10 +1136,10 @@ index 936d5d4..4a5541d 100644
              if (pi < st.first_idx) st.first_idx = pi;
              st.sum[0] += x; st.sum[1] += y; st.sum[2] += z;
              if (x < st.lo[0]) st.lo[0] = x;
-@@ -1085,13 +1155,35 @@ class SphericalOccupancyCore {
+@@ -1085,13 +1144,35 @@ class SphericalOccupancyCore {
              if (z > st.hi[2]) st.hi[2] = z;
          }
- 
+
 -        // 执行与 Python _cluster_and_vote 一致的 4 分支判定。
 +        // 执行与 Python _cluster_and_vote 一致的 4 分支判定，并同步导出 2a 弱异常旁路候选簇。
          for (CompStat &st : comps) {
@@ -1092,10 +1175,10 @@ index 936d5d4..4a5541d 100644
                  st.decision = 1;
                  continue;
              }
-@@ -1121,13 +1213,30 @@ class SphericalOccupancyCore {
+@@ -1121,13 +1202,30 @@ class SphericalOccupancyCore {
              }
          }
- 
+
 -        // 写回逐点动态掩码，并按均匀步长抽取每簇最多 48 个代表点供 Track 做 ICP。
 +        // 写回逐点动态掩码，并按均匀步长抽取每簇代表点供 Track 做 ICP。
          std::vector<int> seen_cnt(comps.size(), 0);
@@ -1124,7 +1207,7 @@ index 936d5d4..4a5541d 100644
              if (st.decision == 2) {
                  out_dynamic_mask[pi] = 1;
                  const int local_i = seen_cnt[cid]++;
-@@ -1154,8 +1263,153 @@ class SphericalOccupancyCore {
+@@ -1154,8 +1252,153 @@ class SphericalOccupancyCore {
                            return a.point_count > b.point_count;
                        return a.first_point_idx < b.first_point_idx;
                    });
@@ -1136,8 +1219,8 @@ index 936d5d4..4a5541d 100644
 +                          return a.first_point_idx < b.first_point_idx;
 +                      });
 +        }
-     }
- 
++    }
++
 +  public:
 +    // 仅在已确认 MOVING 轨迹的局部预测球内提取安全续跟候选簇（低开销、排除地面与长期静态屏障）。
 +    void extract_continuation_candidates(const std::vector<MovingTrackPredC> &moving_preds,
@@ -1271,17 +1354,17 @@ index 936d5d4..4a5541d 100644
 +            }
 +            out_cands.push_back(std::move(sc));
 +        }
-+    }
-+
+     }
+
 +  private:
 +
      void compute_3x3_stats(Keyframe &kf) const {
          const int h = cfg_.profile.el_bins;
          const int w = cfg_.profile.az_bins;
-@@ -1360,6 +1614,86 @@ class SphericalOccupancyCore {
+@@ -1360,6 +1603,86 @@ class SphericalOccupancyCore {
          }
      }
- 
+
 +    void evict_multiscale(const int64_t now_ts, const double now_pos[3]) {
 +        const int cap = std::max(1, cfg_.max_keyframes);
 +        const double max_r2 = cfg_.profile.max_range * cfg_.profile.max_range;
@@ -1365,7 +1448,7 @@ index 936d5d4..4a5541d 100644
      void push_keyframe(Keyframe &&kf) {
          bool promote = keyframes_.empty();
          if (!promote) {
-@@ -1379,11 +1713,18 @@ class SphericalOccupancyCore {
+@@ -1379,11 +1702,18 @@ class SphericalOccupancyCore {
          if (promote) {
              near_kf_ = kf;
              has_near_ = true;
@@ -1388,7 +1471,7 @@ index 936d5d4..4a5541d 100644
          } else {
              if (has_near_)
                  recycled_kf_ = std::move(near_kf_);
-@@ -1400,6 +1741,7 @@ class SphericalOccupancyCore {
+@@ -1400,6 +1730,7 @@ class SphericalOccupancyCore {
      bool has_near_ = false;
      std::unordered_map<int64_t, SurfaceTemporalState> states_;
      std::vector<DynamicClusterC> last_clusters_;
@@ -1396,7 +1479,7 @@ index 936d5d4..4a5541d 100644
      std::vector<int> cur_v_;
      std::vector<int> cur_u_;
      std::vector<float> cur_r_;
-@@ -1409,6 +1751,9 @@ class SphericalOccupancyCore {
+@@ -1409,6 +1740,9 @@ class SphericalOccupancyCore {
      std::vector<double> cur_wz_;
      std::vector<uint8_t> seed_mask_;
      std::vector<uint8_t> barrier_mask_;
@@ -1407,7 +1490,7 @@ index 936d5d4..4a5541d 100644
      std::vector<int16_t> row_sum_;
      std::vector<int16_t> acc_grid_;
 diff --git a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
-index 53b50af..413b17a 100644
+index 53b50af..b2c31ee 100644
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
 @@ -24,6 +24,7 @@ which is included as part of this source code package.
@@ -1427,7 +1510,7 @@ index 53b50af..413b17a 100644
      int midterm_min_free_votes_ = -1;
      int midterm_retire_free_streak_ = 4;
      double midterm_retire_min_span_s_ = 0.3;
-@@ -326,6 +329,7 @@ class LIVMapper {
+@@ -326,20 +329,29 @@ class LIVMapper {
      uint64_t midterm_frame_counter_ = 0;
      std::unique_ptr<midterm_occ::SphericalOccupancyCore> midterm_occ_;
      std::unique_ptr<midterm_track::MidtermDynamicTrackerCore> midterm_tracker_;
@@ -1435,29 +1518,143 @@ index 53b50af..413b17a 100644
      std::vector<midterm_track::DynamicTrackSnapshotC> midterm_latest_tracks_;
      fastlivo_backend::HotSwapChannel<VOXEL_LOCATION, VoxelOctoTree *> midterm_hot_swap_;
      std::vector<VoxelMapManager::ActivePlaneEntry> midterm_active_planes_;
+     std::vector<midterm_occ::SurfaceInput> midterm_surface_inputs_;
+-    std::vector<float> midterm_pts_lidar_;
+-    std::vector<double> midterm_pts_world_;
++    midterm_shadow::CandidateFrame midterm_candidates_;
+     std::vector<uint8_t> midterm_support_mask_;
+     std::vector<double> midterm_support_height_;
+     std::vector<double> midterm_support_min_obj_h_;
+-    std::vector<uint8_t> midterm_dynamic_mask_;
+     std::ofstream midterm_metrics_stream_;
+     std::ofstream midterm_tracks_stream_;
+     void initializeMidtermDynamic();
+   public:
++    std::optional<uint64_t> pairedImageStamp() const noexcept {
++        if (slam_mode_ == LIVO && pending_pair.active() && pending_pair.phase != PendingLivoPair::Skip &&
++            pending_pair.source_stamp_valid && pending_pair.target_time == LidarMeasures.last_lio_update_time)
++            return pending_pair.source_stamp_ns;
++        return std::nullopt;
++    }
++    // 同步消费到下次激光处理开始为止。异步消费者需在帧边界复制所需字段。
++    const midterm_shadow::CandidateFrame &latestMidtermCandidates() const noexcept {
++        return midterm_candidates_;
++    }
+     // 只读导出最新一帧已确认中端动态目标快照（不回灌修改前端状态或静态点）。
+     const std::vector<midterm_track::DynamicTrackSnapshotC> &latestMidtermTracks() const noexcept {
+         return midterm_latest_tracks_;
 diff --git a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
-index a7954b8..53a8617 100755
+index a7954b8..bb4c3fb 100755
 --- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
-@@ -861,7 +861,16 @@ void LIVMapper::handleLIO() {
+@@ -757,6 +757,8 @@ void LIVMapper::handleVIO() {
+ }
+
+ void LIVMapper::handleLIO() {
++    midterm_latest_tracks_.clear();
++    midterm_candidates_.clear();
+     PendingPairExceptionGuard pair_exception_guard{pending_pair, same_pair_vio_handoff};
+     if (same_pair_vio_handoff && slam_mode_ == LIVO) {
+         if (pending_pair.phase == PendingLivoPair::Skip) {
+@@ -807,27 +809,26 @@ void LIVMapper::handleLIO() {
+         double R_arr[9] = {R_wl(0,0), R_wl(0,1), R_wl(0,2), R_wl(1,0), R_wl(1,1), R_wl(1,2), R_wl(2,0), R_wl(2,1), R_wl(2,2)};
+         double t_arr[3] = {t_wl(0), t_wl(1), t_wl(2)};
+         const size_t n_pts = feats_down_body_raw->points.size();
+-        midterm_pts_lidar_.resize(n_pts * 3);
+-        midterm_pts_world_.resize(n_pts * 3);
++        auto &frame = midterm_candidates_;
++        frame.begin(mt_fid, static_cast<int64_t>(mt_stamp), n_pts, pairedImageStamp());
+         midterm_support_mask_.resize(n_pts);
+         midterm_support_height_.resize(n_pts);
+         midterm_support_min_obj_h_.resize(n_pts);
+-        midterm_dynamic_mask_.resize(n_pts);
+         for (size_t i = 0; i < n_pts; ++i) {
+             const auto &p = feats_down_body_raw->points[i];
+-            midterm_pts_lidar_[3*i] = p.x;
+-            midterm_pts_lidar_[3*i+1] = p.y;
+-            midterm_pts_lidar_[3*i+2] = p.z;
++            frame.points_lidar[3*i] = p.x;
++            frame.points_lidar[3*i+1] = p.y;
++            frame.points_lidar[3*i+2] = p.z;
+             const V3D pw = R_wl * V3D(p.x, p.y, p.z) + t_wl;
+-            midterm_pts_world_[3*i] = pw(0);
+-            midterm_pts_world_[3*i+1] = pw(1);
+-            midterm_pts_world_[3*i+2] = pw(2);
++            frame.points_odom[3*i] = pw(0);
++            frame.points_odom[3*i+1] = pw(1);
++            frame.points_odom[3*i+2] = pw(2);
+         }
+         const auto mt_t0 = std::chrono::steady_clock::now();
+-        midterm_occ_->ensure_calibrated(midterm_pts_lidar_.data(), n_pts);
++        midterm_occ_->ensure_calibrated(frame.points_lidar.data(), n_pts);
+         const auto &prof = midterm_occ_->config().profile;
+         midterm_occ::estimate_support_mask(
+-            midterm_pts_world_.data(), n_pts, prof.support_cell_size,
++            frame.points_odom.data(), n_pts, prof.support_cell_size,
+             midterm_occ_->config().support_max_tilt_deg,
+             midterm_occ_->config().support_plane_tol_m, midterm_support_mask_.data(),
+             midterm_support_height_.data(), midterm_occ_->config().sigma_r_m,
+@@ -852,30 +853,34 @@ void LIVMapper::handleLIO() {
+         }
+         midterm_occ_->process_frame(
+             mt_fid, static_cast<int64_t>(mt_stamp), R_arr, t_arr,
+-            midterm_pts_lidar_.data(), n_pts, midterm_support_mask_.data(),
++            frame.points_lidar.data(), n_pts, midterm_support_mask_.data(),
+             midterm_clean_map_ ? midterm_surface_inputs_.data() : nullptr,
+             midterm_clean_map_ ? midterm_surface_inputs_.size() : 0,
+-            midterm_dynamic_mask_.data(),
++            frame.dynamic_mask.data(),
+             midterm_clean_map_ ? &bw_res : nullptr,
+             midterm_support_height_.data(),
              midterm_support_min_obj_h_.data());
-         midterm_latest_tracks_.clear();
+-        midterm_latest_tracks_.clear();
          const auto &mt_clusters = midterm_occ_->last_dynamic_clusters();
 -        if (midterm_tracker_) {
 +        if (midterm_shadow_tracker_) {
-+            std::vector<midterm_occ::ShadowClusterCandidateC> sh_cands = midterm_occ_->last_shadow_candidates();
-+            auto mpreds = midterm_shadow_tracker_->moving_predictions(static_cast<int64_t>(mt_stamp));
-+            if (!mpreds.empty()) {
-+                midterm_occ_->extract_continuation_candidates(
-+                    mpreds, midterm_shadow_tracker_->config().assoc_max_dist_m, sh_cands);
-+            }
++            frame.candidates = midterm_shadow_tracker_->collect_candidates(*midterm_occ_, frame.stamp_ns);
 +            midterm_latest_tracks_ = midterm_shadow_tracker_->update(
-+                sh_cands, static_cast<int64_t>(mt_stamp), t_arr, midterm_dynamic_mask_.data(), n_pts);
++                frame.candidates, frame.stamp_ns, t_arr, frame.dynamic_mask.data(), n_pts,
++                frame.point_track_ids.data(), frame.candidate_track_ids.data());
 +        } else if (midterm_tracker_) {
              midterm_latest_tracks_ = midterm_tracker_->update_from_clusters(
                  mt_clusters, static_cast<int64_t>(mt_stamp));
          }
-@@ -3235,6 +3244,8 @@ void LIVMapper::initializeMidtermDynamic() {
+         const double occ_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mt_t0).count();
+         size_t n_dyn = 0;
+-        for (uint8_t m : midterm_dynamic_mask_) n_dyn += (m ? 1 : 0);
+-        midterm_raw_dyn_mask = midterm_dynamic_mask_;
+-        if (midterm_filter_lio_input_ && n_dyn > 0 && (n_pts - n_dyn) >= 80) {
++        for (uint8_t m : frame.dynamic_mask) n_dyn += (m ? 1 : 0);
++        midterm_raw_dyn_mask = frame.dynamic_mask;
++        const bool filter = midterm_filter_lio_input_ && n_dyn > 0 && (n_pts - n_dyn) >= 80;
++        frame.index_lio_points(filter);
++        if (filter) {
+             PointCloudXYZI::Ptr filtered(new PointCloudXYZI());
+-            filtered->reserve(n_pts - n_dyn);
+-            for (size_t i = 0; i < n_pts; ++i) {
+-                if (!midterm_dynamic_mask_[i])
+-                    filtered->points.push_back(feats_down_body_raw->points[i]);
+-            }
++            filtered->reserve(frame.lio_to_input.size());
++            for (uint32_t i : frame.lio_to_input)
++                filtered->points.push_back(feats_down_body_raw->points[i]);
+             filtered->width = filtered->points.size();
+             filtered->height = 1;
+             filtered->is_dense = feats_down_body_raw->is_dense;
+@@ -1120,8 +1125,11 @@ void LIVMapper::handleLIO() {
+         if (finite && pcl_w_wait_pub && !pcl_w_wait_pub->empty() &&
+             LidarMeasures.last_lio_update_time == pending_pair.target_time)
+             pending_pair.phase = PendingLivoPair::LioReady;
+-        else
++        else {
++            midterm_candidates_.clear();
++            midterm_latest_tracks_.clear();
+             pending_pair.skip(PendingLivoPair::InvalidOutput);
++        }
+     }
+     fastlivo_sync::stage(*this, "lio_completed", true, false);
+     // Optional diagnostic copy only, after the current LIO/map update and before
+@@ -3235,6 +3243,8 @@ void LIVMapper::initializeMidtermDynamic() {
      node->declare_parameter<int>("midterm_dynamic.profile_id", 2);
      node->declare_parameter<bool>("midterm_dynamic.auto_calibrate_sensor", false);
      node->declare_parameter<bool>("midterm_dynamic.enable_tracker", true);
@@ -1466,7 +1663,7 @@ index a7954b8..53a8617 100755
      node->declare_parameter<int>("midterm_dynamic.min_free_votes", -1);
      node->declare_parameter<int>("midterm_dynamic.retire_free_streak", 4);
      node->declare_parameter<double>("midterm_dynamic.retire_min_span_s", 0.3);
-@@ -3248,6 +3259,8 @@ void LIVMapper::initializeMidtermDynamic() {
+@@ -3248,6 +3258,8 @@ void LIVMapper::initializeMidtermDynamic() {
      midterm_profile_id_ = node->get_parameter("midterm_dynamic.profile_id").as_int();
      midterm_auto_calibrate_sensor_ = node->get_parameter("midterm_dynamic.auto_calibrate_sensor").as_bool();
      midterm_enable_tracker_ = node->get_parameter("midterm_dynamic.enable_tracker").as_bool();
@@ -1475,7 +1672,7 @@ index a7954b8..53a8617 100755
      midterm_min_free_votes_ = node->get_parameter("midterm_dynamic.min_free_votes").as_int();
      midterm_retire_free_streak_ = node->get_parameter("midterm_dynamic.retire_free_streak").as_int();
      midterm_retire_min_span_s_ = node->get_parameter("midterm_dynamic.retire_min_span_s").as_double();
-@@ -3278,9 +3291,17 @@ void LIVMapper::initializeMidtermDynamic() {
+@@ -3278,9 +3290,17 @@ void LIVMapper::initializeMidtermDynamic() {
      cfg.min_free_votes = midterm_min_free_votes_;
      cfg.retire_free_streak = std::max(1, midterm_retire_free_streak_);
      cfg.retire_min_span_ns = static_cast<int64_t>(std::max(0.0, midterm_retire_min_span_s_) * 1e9);

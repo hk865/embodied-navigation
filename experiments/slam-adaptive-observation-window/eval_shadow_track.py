@@ -32,7 +32,7 @@ from embodied_navigation.localization_mapping.midterm_map.shadow_tracker import 
     ShadowMidtermTracker,
     ShadowTrackConfig,
     ShadowTrackLifecycle,
-    extract_shadow_candidates,
+    prepare_shadow_candidates,
 )
 
 
@@ -51,7 +51,7 @@ def _run_pcd_shadow(spec: tuple[str, str, str, str, str, float, int | None, int,
     ms.register_submap("s0")
     cfg = SphericalOccupancyConfig(
         profile=prof, enable_cluster_voting=True, auto_calibrate_sensor=True,
-        record_diagnostics=True, max_keyframes=max_kf, kf_retention_policy=policy,
+        max_keyframes=max_kf, kf_retention_policy=policy,
     )
     eng = SphericalOccupancyEngine(ms, cfg)
     sh_trk = ShadowMidtermTracker(ShadowTrackConfig())
@@ -69,13 +69,11 @@ def _run_pcd_shadow(spec: tuple[str, str, str, str, str, float, int | None, int,
         lf = lf or eu._detect_label_field(hdr, "")
         pw, pl, lbl = eu._extract_pts_and_label(arr, T, lf)
         t0 = time.perf_counter()
-        res = eng.process_frame(RawRayFrame(i, i * dt_ns, "s0", T, np.eye(4), pl, np.zeros(3, dtype=np.float32)))
+        frame = RawRayFrame(i, i * dt_ns, "s0", T, np.eye(4), pl, np.zeros(3, dtype=np.float32))
+        res, evidence = eng.process_frame_with_evidence(frame)
         t1 = time.perf_counter()
-        pts_s = pl.astype(np.float64) @ T[:3, :3].T + T[:3, 3]
-        diag = eng.last_forward_diag
-        assert diag is not None
-        cands = extract_shadow_candidates(pts_s, diag, mode=mode)
-        sh_out = sh_trk.update(cands, i * dt_ns, pl.shape[0], sensor_origin=T[:3, 3])
+        cands, continuation = prepare_shadow_candidates(evidence, sh_trk, mode=mode)
+        sh_out = sh_trk.update(cands + continuation, evidence.stamp_ns, pl.shape[0], sensor_origin=T[:3, 3])
         t2 = time.perf_counter()
         lat_eng.append((t1 - t0) * 1000.0)
         lat_sh.append((t2 - t1) * 1000.0)
@@ -136,7 +134,7 @@ def _run_isaac_shadow(spec: tuple[str, str, int | None, int, str]) -> dict[str, 
         ms.register_submap("s0")
         cfg = SphericalOccupancyConfig(
             profile=prof, enable_cluster_voting=True, auto_calibrate_sensor=True,
-            record_diagnostics=True, max_keyframes=max_kf, kf_retention_policy=policy,
+            max_keyframes=max_kf, kf_retention_policy=policy,
         )
         eng = SphericalOccupancyEngine(ms, cfg)
         sh_trk = ShadowMidtermTracker(ShadowTrackConfig())
@@ -147,10 +145,13 @@ def _run_isaac_shadow(spec: tuple[str, str, int | None, int, str]) -> dict[str, 
                 continue
             xyz = raw_pts["xyz"]
             T = ei._interpolate_pose(stamp_ns, t_ns, pos, slerp)
-            res = eng.process_frame(RawRayFrame(idx, stamp_ns, "s0", T, np.eye(4), xyz, np.zeros(3, dtype=np.float32), raw_pts["ns"].astype(np.int64)))
-            pts_s = xyz.astype(np.float64) @ T[:3, :3].T + T[:3, 3]
-            cands = extract_shadow_candidates(pts_s, eng.last_forward_diag or {}, mode=mode)
-            sh_out = sh_trk.update(cands, stamp_ns, xyz.shape[0], sensor_origin=T[:3, 3])
+            frame = RawRayFrame(
+                idx, stamp_ns, "s0", T, np.eye(4), xyz, np.zeros(3, dtype=np.float32),
+                raw_pts["ns"].astype(np.int64),
+            )
+            res, evidence = eng.process_frame_with_evidence(frame)
+            cands, continuation = prepare_shadow_candidates(evidence, sh_trk, mode=mode)
+            sh_out = sh_trk.update(cands + continuation, evidence.stamp_ns, xyz.shape[0], sensor_origin=T[:3, 3])
             for sn in sh_out.active_snapshots:
                 if sn.lifecycle == ShadowTrackLifecycle.MOVING:
                     seen_conf.add(sn.track_id)

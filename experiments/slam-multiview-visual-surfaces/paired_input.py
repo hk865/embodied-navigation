@@ -20,11 +20,11 @@ from embodied_navigation.common.geometry.rigid import (
     as_transform,
     inverse_transform,
     pose_transform,
-    transform_points,
     validate_rotation,
 )
 from embodied_navigation.localization_mapping.backend.baseline_benchmark import load_tum_trajectory
 from embodied_navigation.localization_mapping.midterm_map import RawRayFrame
+from embodied_navigation.localization_mapping.midterm_map.ray_alignment import deskew_sensor_frame
 from embodied_navigation.perception.dynamic_lidar_filter import Se3Trajectory
 
 
@@ -129,22 +129,19 @@ def iter_paired(source: Path, name: str) -> Iterator[PairedScan]:
         odom_body = prefix.pose_at(image_ns / 1e9)
         lidar_odom = inverse_transform(odom_body @ body_lidar)
         beam_ns = start + cloud["ns"].astype(np.int64)
-        beam_poses = prefix.poses_at(beam_ns / 1e9)
-        # 保留每束采样时的射线起点。刚性外参的平移会随机体旋转。
-        rotation = beam_poses[:, :3, :3]
-        origins = np.einsum("nij,j->ni", rotation, body_lidar[:3, 3]) + beam_poses[:, :3, 3]
         xyz = cloud["xyz"].astype(np.float64)
         ranges = np.linalg.norm(xyz, axis=1)
         valid = np.isfinite(ranges) & (ranges > 0.0) & (ranges <= 30.0)
         xyz[~np.isfinite(ranges) | (ranges == 0.0)] = np.nan
-        points = origins + np.einsum("nij,nj->ni", rotation, xyz @ body_lidar[:3, :3].T)
-        frame = RawRayFrame(
+        raw = RawRayFrame(
             frame_id=frame_id, stamp_ns=image_ns, submap_id="s0",
             T_odom_body=odom_body, T_body_lidar=body_lidar,
-            points_lidar=transform_points(lidar_odom, points),
-            ray_origins_lidar=transform_points(lidar_odom, origins),
+            points_lidar=xyz, ray_origins_lidar=np.zeros(3),
             point_time_offsets_ns=beam_ns - image_ns, image_ref=path,
+            image_stamp_ns=image_ns, exposure_stamp_ns=image_ns,
+            source_indices=np.arange(len(cloud)), source_count=len(cloud), ray_source="sensor",
         )
+        frame = deskew_sensor_frame(raw, prefix)
         meta = dict(frame_id=frame_id, offset=begin, count=len(cloud), start_ns=start, end_ns=end,
                     image_ns=image_ns, pose_ns=cutoff, release_ns=release, image_path=path)
         yield PairedScan(meta, frame, valid, cam_lidar @ lidar_odom, root / path)

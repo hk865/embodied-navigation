@@ -1,0 +1,235 @@
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/deskewed_rays.hpp
+@@ -0,0 +1,34 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace fastlivo_backend {
++// 小端定长记录。点号属于本次去畸变的输入切片，与体素质心无对应关系。
++struct DeskewedRay {
++    std::array<float, 3> point, origin;
++    int64_t offset_ns;
++    uint64_t source_index;
++};
++static_assert(sizeof(DeskewedRay) == 40);
++
++// 跟随原有逆序传播抽样，固定容量，未覆盖的束不写入快照。
++struct DeskewedScan {
++    std::vector<DeskewedRay> rows;
++    size_t source_count = 0, count = 0, next = 0, samples = 0;
++
++    void begin(size_t n) {
++        source_count = n;
++        count = 0;
++        samples = next = std::min(n, rows.size());
++    }
++    bool select(size_t i) {
++        if (!next || i != (next - 1) * source_count / samples)
++            return false;
++        --next;
++        return true;
++    }
++};
++} // namespace fastlivo_backend
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
+@@ -17,4 +17,5 @@
+ #include <fstream>
+ #include "common_lib.h"
++#include "fast_livo2_core/backend/deskewed_rays.hpp"
+ #include "stationary_imu_initialization.h"
+ #include "run_log_directory.h"
+@@ -33,4 +34,5 @@
+ class ImuProcess {
+   public:
++    fastlivo_backend::DeskewedScan deskewed_scan;
+     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+
+--- a/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/IMU_Processing.cpp
+@@ -573,4 +573,5 @@
+     const bool include_scan_start = instantaneous_lidar || lidar_type == OUST64;
+     bool point_begin_processed = false;
++    deskewed_scan.begin(pcl_wait_proc.size());
+     auto it_pcl = pcl_wait_proc.points.end() - 1;
+     M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
+@@ -616,4 +617,27 @@
+         it_pcl->z = P_compensate(2);
+
++        // 同一束的起点也要经过杆臂旋转和平移。束时相对本次传播终点。
++        if (deskewed_scan.next)
++        {
++          const auto i = size_t(it_pcl - pcl_wait_proc.points.begin());
++          if (deskewed_scan.select(i))
++          {
++            // 同刻瞬时点在同步层已吸附到传播终点。用同一浮点编码判等，
++            // 避免非整毫秒周期回算后多出几纳秒，误丢整帧。
++            const double interval = prop_end_time - prop_beg_time;
++            const bool at_end = instantaneous_lidar && it_pcl->curvature == float(interval * 1000.0);
++            const double delta = at_end ? 0.0 : it_pcl->curvature * 0.001 - interval;
++            const V3D origin = extR_Ri * (R_i * Lid_offset_to_IMU + T_ei) - exrR_extT;
++            if (std::isfinite(delta) && std::llround(delta * 1e9) <= 0 &&
++                origin.allFinite() && P_compensate.allFinite())
++            {
++              auto &row = deskewed_scan.rows[deskewed_scan.rows.size() - ++deskewed_scan.count];
++              row = {{it_pcl->x, it_pcl->y, it_pcl->z},
++                     {float(origin(0)), float(origin(1)), float(origin(2))},
++                     std::llround(delta * 1e9), i};
++            }
++          }
++        }
++
+         if (it_pcl == pcl_wait_proc.points.begin())
+         {
+@@ -635,4 +659,5 @@
+ // BOUNDARY_TIMING_BEGIN process2
+   fastlivo_timing::Scope timing_process2(0);
++  deskewed_scan.begin(0);
+ // BOUNDARY_TIMING_END process2
+   double t1, t2, t3;
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+@@ -1,4 +1,6 @@
+ #pragma once
+
++#include "deskewed_rays.hpp"
++#include <optional>
+ #include <array>
+ #include <atomic>
+@@ -35,4 +37,8 @@
+     // Sized once at startup. Only [0, point_count) contains this keyframe's data.
+     std::vector<PointXYZ> points_lidar;
++    Transform T_odom_body_lio = identity_transform();
++    std::optional<uint64_t> image_stamp_ns;
++    std::vector<DeskewedRay> rays;
++    size_t ray_count = 0, ray_source_count = 0;
+     // 可选逐点束时偏移（纳秒）、视觉逆曝光与退化特征方向（默认关闭，向后兼容）。
+     std::vector<int32_t> point_time_offsets_ns;
+@@ -79,9 +85,11 @@
+     template <class PointReader>
+     bool on_lio(uint64_t stamp_ns, const Transform &T_odom_body, const Transform &T_body_lidar,
+-                bool expect_vio, size_t source_point_count, PointReader &&reader) {
++                bool expect_vio, size_t source_point_count, PointReader &&reader,
++                const DeskewedScan *scan = nullptr,
++                std::optional<uint64_t> image_stamp_ns = std::nullopt) {
+         auto no_offsets = [](size_t) -> int32_t { return 0; };
+         return on_lio_impl(stamp_ns, T_odom_body, T_body_lidar, expect_vio, source_point_count,
+                            std::forward<PointReader>(reader), false, no_offsets, 1.0, false, -1.0,
+-                           {0.0, 0.0, 0.0});
++                           {0.0, 0.0, 0.0}, scan, image_stamp_ns);
+     }
+
+@@ -102,5 +110,5 @@
+     // updated must mean an actually retained, numerically valid EKF update,
+     // not merely that processFrame returned. False keeps the successful LIO pose.
+-    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body);
++    bool on_vio(uint64_t stamp_ns, bool updated, const Transform &T_odom_body, double inv_expo_time = 0.0);
+     // Called after the owner loop stops, not on the real-time processing path.
+     void close();
+@@ -113,5 +121,7 @@
+                      bool has_time_offsets, OffsetReader &&offset_reader, double inv_expo_time,
+                      bool has_visual_exposure, double degeneracy_min_eigen,
+-                     const std::array<double, 3> &degeneracy_axis_body) {
++                     const std::array<double, 3> &degeneracy_axis_body,
++                     const DeskewedScan *scan = nullptr,
++                     std::optional<uint64_t> image_stamp_ns = std::nullopt) {
+         if (stopped_.load(std::memory_order_relaxed))
+             return false;
+@@ -141,4 +151,8 @@
+         snapshot.stamp_ns = stamp_ns;
+         snapshot.T_odom_body = T_odom_body;
++        snapshot.T_odom_body_lio = T_odom_body;
++        snapshot.image_stamp_ns = expect_vio ? image_stamp_ns : std::nullopt;
++        snapshot.ray_count = scan ? std::min(scan->count, options_.max_points) : 0;
++        snapshot.ray_source_count = scan ? scan->source_count : 0;
+         snapshot.T_body_lidar = T_body_lidar;
+         snapshot.final_stage = FinalStage::Lio;
+@@ -153,4 +167,6 @@
+         const auto start = std::chrono::steady_clock::now();
+         try {
++            if (snapshot.ray_count)
++                std::copy_n(scan->rows.end() - scan->count, snapshot.ray_count, snapshot.rays.begin());
+             for (size_t i = 0; i < snapshot.point_count; ++i) {
+                 const size_t src_idx = i * source_point_count / snapshot.point_count;
+--- a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+@@ -30,4 +30,5 @@
+     for (size_t i = 0; i < pool_size_; ++i) {
+         pool_[i].snapshot.points_lidar.resize(options_.max_points);
++        pool_[i].snapshot.rays.resize(options_.max_points);
+         pool_[i].snapshot.point_time_offsets_ns.resize(options_.max_points);
+     }
+@@ -87,5 +88,5 @@
+     pending_ = nullptr;
+ }
+-bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose) {
++bool SnapshotBridge::on_vio(uint64_t stamp_ns, bool updated, const Transform &pose, double inv_expo_time) {
+     if (stopped_.load(std::memory_order_relaxed))
+         return false;
+@@ -96,4 +97,8 @@
+     if (updated) {
+         pending_->snapshot.T_odom_body = pose;
++        if (pending_->snapshot.image_stamp_ns && std::isfinite(inv_expo_time) && inv_expo_time > 0) {
++            pending_->snapshot.inv_expo_time = inv_expo_time;
++            pending_->snapshot.has_visual_exposure = true;
++        }
+         last_selected_pose_ = pose;
+     }
+@@ -196,4 +201,13 @@
+                  << ",\"T_odom_body\":";
+         matrix(metadata, snapshot.T_odom_body);
++        metadata << ",\"T_odom_body_lio\":";
++        matrix(metadata, snapshot.T_odom_body_lio);
++        metadata << ",\"ray_count\":" << snapshot.ray_count
++                 << ",\"ray_source_count\":" << snapshot.ray_source_count
++                 << ",\"image_stamp_ns\":";
++        if (snapshot.image_stamp_ns)
++            metadata << *snapshot.image_stamp_ns << ",\"exposure_stamp_ns\":" << snapshot.stamp_ns;
++        else
++            metadata << "null,\"exposure_stamp_ns\":null";
+         metadata << ",\"T_body_lidar\":";
+         matrix(metadata, snapshot.T_body_lidar);
+@@ -210,4 +224,11 @@
+                  << "],\"cloud_frame\":\"lidar\"}\n";
+         metadata.close();
++        if (snapshot.ray_count) {
++            std::ofstream rays(temporary / "deskewed_rays.bin", std::ios::binary);
++            rays.exceptions(std::ios::failbit | std::ios::badbit);
++            rays.write(reinterpret_cast<const char *>(snapshot.rays.data()),
++                       static_cast<std::streamsize>(snapshot.ray_count * sizeof(DeskewedRay)));
++            rays.close();
++        }
+         if (snapshot.has_time_offsets && snapshot.point_count > 0) {
+             std::ofstream offsets_out(temporary / "point_time_offsets_ns.bin", std::ios::binary);
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -3183,3 +3183,5 @@
+         options.min_rotation_rad = node->get_parameter("backend.min_rotation_rad").as_double();
+-        backend_snapshots = std::make_unique<fastlivo_backend::SnapshotBridge>(options);
++        auto bridge = std::make_unique<fastlivo_backend::SnapshotBridge>(options);
++        p_imu->deskewed_scan.rows.resize(options.max_points);
++        backend_snapshots = std::move(bridge);
+         RCLCPP_INFO(node->get_logger(),
+@@ -3210,3 +3212,3 @@
+     const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
+-    backend_snapshots->on_lio_with_rays(
++    backend_snapshots->on_lio(
+         stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
+@@ -3218,6 +3220,3 @@
+         },
+-        [this](size_t i) noexcept {
+-            return static_cast<int32_t>(feats_down_body->points[i].curvature * 1e6f);
+-        },
+-        _state.inv_expo_time, slam_mode_ == LIVO);
++        &p_imu->deskewed_scan, pairedImageStamp());
+ }
+@@ -3228,3 +3227,4 @@
+     backend_snapshots->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
+-                              updated && finite, backend_transform(_state.rot_end, _state.pos_end));
++                              updated && finite, backend_transform(_state.rot_end, _state.pos_end),
++                              exposure_estimate_en && !inverse_composition_en ? _state.inv_expo_time : 0.0);
+ }
