@@ -30,6 +30,19 @@ def matched(stamps, samples, raw, states, rows, offset):
     return np.asarray(result)
 
 
+def emitted_poses(poses):
+    """按与接收端一致的库和消息表示核验。矩阵到单位四元数的转换会消除累积正交误差。"""
+    from geometry_msgs.msg import Pose
+    from embodied_navigation.localization_mapping.backend.node import write_pose, pose_matrix
+
+    message = Pose()
+    converted = np.empty_like(poses)
+    for i, pose in enumerate(poses):
+        write_pose(message, pose)
+        converted[i] = pose_matrix(message)
+    return converted
+
+
 def evaluate(source, run, visit, key):
     root = run/"inside"/"follower"/visit/key
     control = run/"inside"/"bridge"/visit/key
@@ -57,8 +70,8 @@ def evaluate(source, run, visit, key):
         raise ValueError("订阅顺序或更新因果性不成立")
     local = decode(raw)
     check = matched(stamps, samples, raw, world, row, offset)
-    np.testing.assert_allclose(outputs, check, rtol=0., atol=2.e-14)
-    uncorrected = matched(stamps, samples, raw, local, row, offset)
+    np.testing.assert_array_equal(outputs, emitted_poses(check))
+    uncorrected = emitted_poses(matched(stamps, samples, raw, local, row, offset))
     truth, moving = physical_reference(source, visit, tick)
     cases = dict(local_hold=local[row], world_hold=world[row], local_predict=uncorrected, published=outputs)
     positions, angles = {}, {}
@@ -73,13 +86,13 @@ def evaluate(source, run, visit, key):
 
     jumped = np.r_[False, row[1:] != row[:-1]]
     result = dict(arm=key, visit=visit, native=native, receipt=receipt, offset=int(offset), rows=len(tick),
-                  updates=int(jumped.sum())+1, moving=int(moving.sum()), held=int((valid==0).sum()),
+                  updates=int(jumped.sum())+1, moving=int(moving.sum()), held=int((valid == 0).sum()),
                   late=int((done-due > IMU_PERIOD_NS).sum()), publication_ms=percentiles(done-sent),
                   loop_ms=percentiles(done-begin), scheduled_ms=percentiles(done-due),
                   revised_ms=percentiles(done[jumped]-due[jumped]),
                   age_ms=percentiles(tick-raw[row, 0]), position_mm=positions, degrees=angles)
     print(visit, key, len(tick), result["late"], result["scheduled_ms"],
-          {k:round(v["rms"], 3) for k,v in positions.items()})
+          {k: round(v["rms"], 3) for k, v in positions.items()})
     return result
 
 

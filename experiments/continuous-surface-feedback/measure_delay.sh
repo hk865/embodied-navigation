@@ -17,7 +17,7 @@ measure_delay() {
                 dest="$out/inside/follower/$visit/$key"
                 taskset -c "$cpu" python3 -B "$here/stream_prediction.py" "$prior" "$out" "$guard" "$out/build" \
                     "$visit" "$dest" --key "$key" --domain "$domain" --cpu "$follower_cpu"
-                run_stage score_stream "$prior" "$out" "$visit" "$key"
+                python3 -B "$here/score_stream.py" "$prior" "$out" "$visit" "$key"
             done
         fi
     done
