@@ -1783,10 +1783,26 @@ class DecisionHttpStatusError(RuntimeError):
 
 
 class JsonDecisionTransport:
-    """按截止时间读取一次决策响应，流式正文形成完整决策后即可关闭连接。"""
+    """按截止时间读取一次决策响应，支持 Keep-Alive 连接池复用并安全排空流。"""
 
-    def __init__(self, config: LlmClientConfig) -> None:
+    def __init__(
+        self,
+        config: LlmClientConfig,
+        *,
+        pool_max_idle_s: float = 10.0,
+        pool_clock_fn: Callable[[], float] = time.monotonic,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.config = config
+        self._clock_fn = clock_fn
+        self._connections = _HttpConnectionPool(pool_max_idle_s, pool_clock_fn)
+        self._stats_lock = threading.Lock()
+        self.total_requests: int = 0
+        self.reused_connections: int = 0
+
+    def close(self) -> None:
+        """关闭并清理连接池中的所有空闲 HTTP/HTTPS 连接。"""
+        self._connections.close()
 
     def complete(
         self,
@@ -1796,6 +1812,7 @@ class JsonDecisionTransport:
         deadline: float,
         cancel_token: RequestCancelToken | None = None,
     ) -> str:
+        """执行单次 JSON/SSE 决策请求；响应可复用且完整排空时归还连接池。"""
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -1810,52 +1827,169 @@ class JsonDecisionTransport:
         parsed_url = urllib.parse.urlparse(self.config.base_url)
         base_path = parsed_url.path.rstrip("/")
         req_path = f"{base_path}/chat/completions"
+        default_port = 443 if parsed_url.scheme == "https" else 80
+        origin = (
+            parsed_url.scheme,
+            parsed_url.hostname or "",
+            default_port if parsed_url.port is None else parsed_url.port,
+        )
 
-        conn: http.client.HTTPConnection | None = None
+        init_timeout = self._remaining_timeout(deadline, cancel_token)
+        conn, reused_conn = self._connections.take(origin, init_timeout)
+        resp: http.client.HTTPResponse | None = None
+        reusable = False
         try:
-            init_timeout = self._remaining_timeout(deadline, cancel_token)
-            if parsed_url.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    parsed_url.hostname or "",
-                    parsed_url.port,
-                    timeout=init_timeout,
-                )
-            else:
-                conn = http.client.HTTPConnection(
-                    parsed_url.hostname or "",
-                    parsed_url.port,
-                    timeout=init_timeout,
-                )
-            if cancel_token is not None and not cancel_token.attach(conn):
-                raise DecisionCancelledError("request_cancelled")
+            for reconnect in (False, True):
+                rem_timeout = self._remaining_timeout(deadline, cancel_token)
+                if cancel_token is not None and not cancel_token.attach(conn):
+                    raise DecisionCancelledError("request_cancelled")
+                try:
+                    conn.timeout = rem_timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(rem_timeout)
+                    conn.request("POST", req_path, body=body, headers=headers)
+                    self._apply_sock_timeout(conn, deadline, cancel_token)
+                    resp = conn.getresponse()
+                    with self._stats_lock:
+                        self.total_requests += 1
+                        if reused_conn:
+                            self.reused_connections += 1
+                    break
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    EOFError,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ssl.SSLError,
+                ) as exc:
+                    if cancel_token is not None:
+                        cancel_token.detach()
+                    if cancel_token is not None and cancel_token.is_cancelled:
+                        raise DecisionCancelledError("request_cancelled") from exc
+                    if reconnect:
+                        raise
+                    if isinstance(exc, ssl.SSLError):
+                        if isinstance(exc, ssl.SSLCertVerificationError) or _is_cert_error_text(str(exc)):
+                            raise
+                        if not reused_conn and not isinstance(exc, ssl.SSLEOFError):
+                            raise
+                    # 仅在发送或读取响应头阶段遇空闲连接断开时静默重连一次。
+                    conn.close()
+                    rem_timeout = self._remaining_timeout(deadline, cancel_token)
+                    conn, reused_conn = self._connections.take(origin, rem_timeout, fresh=True)
 
-            conn.request("POST", req_path, body=body, headers=headers)
-            self._apply_sock_timeout(conn, deadline, cancel_token)
-            resp = conn.getresponse()
+            assert resp is not None
             if resp.status < 200 or resp.status >= 300:
                 raise DecisionHttpStatusError(resp.status)
+
             content_type = (resp.getheader("Content-Type") or "").lower()
             if "text/event-stream" in content_type:
-                return self._read_sse_text(
-                    conn, resp, deadline=deadline, cancel_token=cancel_token,
+                text, saw_done = self._read_sse_text(
+                    conn,
+                    resp,
+                    deadline=deadline,
+                    cancel_token=cancel_token,
                     is_complete=is_complete,
                 )
-            return self._read_json_text(conn, resp, deadline=deadline, cancel_token=cancel_token)
+                reusable = self._drain_for_keepalive(
+                    conn,
+                    resp,
+                    deadline=deadline,
+                    cancel_token=cancel_token,
+                    drain_budget_s=(0.05 if saw_done else 0.02),
+                )
+                return text
+
+            text = self._read_json_text(
+                conn, resp, deadline=deadline, cancel_token=cancel_token
+            )
+            reusable = self._drain_for_keepalive(
+                conn,
+                resp,
+                deadline=deadline,
+                cancel_token=cancel_token,
+                drain_budget_s=0.05,
+            )
+            return text
         finally:
             if cancel_token is not None:
                 cancel_token.detach()
-            if conn is not None:
+            cancelled = cancel_token is not None and cancel_token.is_cancelled
+            if isinstance(resp, http.client.HTTPResponse):
+                reusable = (
+                    reusable
+                    and not cancelled
+                    and not resp.will_close
+                    and resp.isclosed()
+                    and not resp.length
+                )
+                try:
+                    resp.close()
+                except Exception:
+                    reusable = False
+            else:
+                reusable = False
+            if reusable and conn is not None and conn.sock is not None:
+                self._connections.put(origin, conn)
+            elif conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
+
+    def _drain_for_keepalive(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        deadline: float,
+        cancel_token: RequestCancelToken | None,
+        drain_budget_s: float = 0.05,
+    ) -> bool:
+        """排空尾部块（如 chunked 结束标记 `0\\r\\n\\r\\n`），仅在安全闭合后允许连接回池。"""
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return False
+        if resp.will_close or conn.sock is None:
+            return False
+        if resp.isclosed() and not resp.length:
+            return True
+
+        drain_deadline = min(deadline, self._clock_fn() + max(0.005, float(drain_budget_s)))
+        drained = 0
+        try:
+            if not resp.chunked and resp.length == 0 and not resp.isclosed():
+                rem = drain_deadline - self._clock_fn()
+                if rem <= 0.0:
+                    return False
+                conn.sock.settimeout(rem)
+                if resp.read(1):
+                    return False
+                return resp.isclosed() and not resp.will_close and not resp.length
+
+            while not resp.isclosed():
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    return False
+                rem = drain_deadline - self._clock_fn()
+                if rem <= 0.0:
+                    return False
+                conn.sock.settimeout(rem)
+                chunk = resp.read1(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+                if drained > 65536:
+                    return False
+        except (OSError, TimeoutError, socket.timeout, http.client.HTTPException):
+            return False
+        return resp.isclosed() and not resp.will_close and not resp.length
 
     def _remaining_timeout(
         self, deadline: float, cancel_token: RequestCancelToken | None
     ) -> float:
         if cancel_token is not None and cancel_token.is_cancelled:
             raise DecisionCancelledError("request_cancelled")
-        remaining = deadline - time.monotonic()
+        remaining = deadline - self._clock_fn()
         if remaining <= 0.0:
             raise DecisionDeadlineError("request_deadline_exceeded")
         return max(0.005, remaining)
@@ -1876,7 +2010,7 @@ class JsonDecisionTransport:
         while True:
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise DecisionCancelledError("request_cancelled")
-            chunk = _read_chunk_with_deadline(resp, conn, deadline)
+            chunk = _read_chunk_with_deadline(resp, conn, deadline, clock_fn=self._clock_fn)
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise DecisionCancelledError("request_cancelled")
             if not chunk:
@@ -1891,7 +2025,8 @@ class JsonDecisionTransport:
         deadline: float,
         cancel_token: RequestCancelToken | None,
         is_complete: Callable[[str], bool],
-    ) -> str:
+    ) -> tuple[str, bool]:
+        """读取 SSE 流直至 `[DONE]`、流结束或 `is_complete` 满足，返回 `(文本, 是否已见DONE)`。"""
         content = ""
         pending = b""
         chunks = self._response_chunks(conn, resp, deadline, cancel_token)
@@ -1905,7 +2040,7 @@ class JsonDecisionTransport:
                     continue
                 payload = data[5:].strip()
                 if payload == b"[DONE]":
-                    return content
+                    return content, True
                 try:
                     chunk_obj = json.loads(payload.decode("utf-8", errors="replace"))
                 except ValueError:
@@ -1913,8 +2048,8 @@ class JsonDecisionTransport:
                 if isinstance(chunk_obj, dict):
                     content += _extract_sse_delta_content(chunk_obj)
                     if is_complete(content):
-                        return content
-        return content
+                        return content, False
+        return content, False
 
     def _read_json_text(
         self,

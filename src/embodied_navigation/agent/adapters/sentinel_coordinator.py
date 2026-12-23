@@ -6,6 +6,11 @@ import math
 from pathlib import Path
 from typing import Any, Iterable
 
+from embodied_navigation.agent.contracts.fast_harness import (
+    DEFAULT_TACTICAL_PLAYBOOKS,
+    FastProbeSignal,
+    FastSelectorVerdict,
+)
 from embodied_navigation.agent.runtime.sentinel_transport import (
     ActiveSlamSpinTracker,
     AsyncDecisionRunner,
@@ -111,6 +116,7 @@ class SentinelCoordinator:
         local_map_path: str | Path | None = None,
         now_s: float | None = None,
         capture_time_s: float | None = None,
+        probe_signal: FastProbeSignal | None = None,
     ) -> dict[str, Any]:
         """将一帧观测提交给异步哨兵。"""
         obs = (
@@ -133,6 +139,8 @@ class SentinelCoordinator:
         candidate_list = list(candidates) if candidates is not None else []
         blocked_candidates: list[dict[str, Any]] = []
         obs_payload: dict[str, Any] = dict(obs) if isinstance(obs, dict) else {}
+        if probe_signal is not None:
+            obs_payload["fast_probe"] = probe_signal.to_dict()
         if self.memory_store is not None:
             allowed_cands, blocked_candidates = self.memory_store.filter_candidates(
                 candidate_list, default_z=pose_z
@@ -226,7 +234,7 @@ class SentinelCoordinator:
         expected_active_seq: int | None = None,
     ) -> dict[str, Any] | None:
         """消费最新有效裁决并提交相应的抢占动作。"""
-        verdict: SentinelVerdict | None = self.runner.poll_latest()
+        verdict: SentinelVerdict | FastSelectorVerdict | None = self.runner.poll_latest()
         if verdict is None:
             return None
 
@@ -235,6 +243,86 @@ class SentinelCoordinator:
                 "verdict": verdict,
                 "dispatched": False,
                 "reason": "stale_action_epoch",
+                "payload": None,
+            }
+
+        if isinstance(verdict, FastSelectorVerdict):
+            if verdict.escalate or verdict.playbook_id == "ESCALATE_SLOW":
+                return {
+                    "verdict": verdict,
+                    "dispatched": False,
+                    "escalate": True,
+                    "wake_main_agent": True,
+                    "reason": verdict.reason_code or "escalate_slow",
+                    "payload": None,
+                }
+            if verdict.playbook_id in ("NOOP", "CONT"):
+                return {
+                    "verdict": verdict,
+                    "dispatched": False,
+                    "reason": verdict.reason_code or f"playbook_{verdict.playbook_id.lower()}",
+                    "payload": None,
+                }
+            pb = DEFAULT_TACTICAL_PLAYBOOKS.get(verdict.playbook_id)
+            if pb is None:
+                return {
+                    "verdict": verdict,
+                    "dispatched": False,
+                    "reason": f"unknown_playbook:{verdict.playbook_id}",
+                    "payload": None,
+                }
+            if pb.duration_s > 0.0:
+                self._action_epoch += 1
+                params = pb.to_maneuver_params()
+                bounds = waypoint_mailbox.LOCAL_ACTION_BOUNDS
+                lat_lim = float(bounds.get("lateral_mps", 0.05))
+                yaw_lim = float(bounds.get("yaw_rate_rps", 0.15))
+                dur_lim = float(bounds.get("maneuver_max_duration_s", 2.0))
+                fwd = max(-0.8, min(0.8, float(params["body_forward_mps"])))
+                if bool(params["reverse"]) and fwd > 0.0:
+                    fwd = -fwd
+                lat = max(-lat_lim, min(lat_lim, float(params["body_lateral_mps"])))
+                yaw_r = max(-yaw_lim, min(yaw_lim, float(params["yaw_rate_rps"])))
+                dur = max(0.1, min(dur_lim, float(params["duration_s"])))
+                payload = waypoint_mailbox.submit(
+                    self.mailbox,
+                    action="maneuver",
+                    ttl_s=self.ttl_s,
+                    pose_source=self.pose_source,
+                    run_id=self.run_id,
+                    extra={
+                        "body_forward_mps": fwd,
+                        "body_lateral_mps": lat,
+                        "yaw_rate_rps": yaw_r,
+                        "duration_s": dur,
+                        "preempt": True,
+                        "action_epoch": self._action_epoch,
+                        "playbook_id": pb.playbook_id,
+                    },
+                )
+                return {"verdict": verdict, "dispatched": True, "payload": payload}
+            goal_xyz = self._resolve_candidate_goal(verdict.frame_seq, verdict.target_id)
+            if goal_xyz is not None:
+                self._action_epoch += 1
+                payload = waypoint_mailbox.submit(
+                    self.mailbox,
+                    action="goto",
+                    goal=goal_xyz,
+                    ttl_s=self.ttl_s,
+                    pose_source=self.pose_source,
+                    run_id=self.run_id,
+                    extra={
+                        "preempt": True,
+                        "action_epoch": self._action_epoch,
+                        "playbook_id": pb.playbook_id,
+                    },
+                )
+                return {"verdict": verdict, "dispatched": True, "payload": payload}
+            return {
+                "verdict": verdict,
+                "dispatched": pb.wakes_slow_brain,
+                "wake_main_agent": pb.wakes_slow_brain,
+                "reason": verdict.reason_code or f"playbook:{pb.playbook_id}",
                 "payload": None,
             }
 
