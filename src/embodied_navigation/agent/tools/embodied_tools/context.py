@@ -7,6 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
+from embodied_navigation.agent.contracts.fast_harness import (
+    ExternalQueryPort,
+    MemoryAnchorRecord,
+    OcrBackend,
+)
 from embodied_navigation.agent.contracts.world import MemoryWorldPort, LocomotionActuatorPort, WaypointActuator
 from embodied_navigation.agent.runtime import ImageAttachment
 from embodied_navigation.agent.tools.observation_views import (
@@ -63,12 +68,21 @@ class MemoryToolContext:
     cam_hfov_deg: float = 90.0
     record_zone_annotation_fn: Callable[[str, str], None] | None = None
     obs_seq: int = 0
+    ocr_backend: OcrBackend | None = None
+    external_query_port: ExternalQueryPort | None = None
+    anchor_query_fn: Callable[..., list[dict[str, Any]]] | None = None
+    record_anchor_fn: Callable[[MemoryAnchorRecord], Any] | None = None
+    max_external_queries: int = 3
+    external_queries_used: int = 0
 
     if sys.version_info < (3, 10):
         def __init__(
             self, *, daemon, active_target_getter, out_root, frames_dir,
             map_feed_norm=map_feed_norm, approach_norm=approach_norm, cam_hfov_deg=cam_hfov_deg,
             record_zone_annotation_fn=record_zone_annotation_fn, obs_seq=obs_seq,
+            ocr_backend=ocr_backend, external_query_port=external_query_port,
+            anchor_query_fn=anchor_query_fn, record_anchor_fn=record_anchor_fn,
+            max_external_queries=max_external_queries, external_queries_used=external_queries_used,
         ):
             self.daemon = daemon
             self.active_target_getter = active_target_getter
@@ -79,6 +93,17 @@ class MemoryToolContext:
             self.cam_hfov_deg = cam_hfov_deg
             self.record_zone_annotation_fn = record_zone_annotation_fn
             self.obs_seq = obs_seq
+            self.ocr_backend = ocr_backend
+            self.external_query_port = external_query_port
+            self.anchor_query_fn = anchor_query_fn
+            self.record_anchor_fn = record_anchor_fn
+            self.max_external_queries = max_external_queries
+            self.external_queries_used = external_queries_used
+
+    @property
+    def world(self) -> MemoryWorldPort:
+        """提供与契约一致的只读世界端口别名。"""
+        return self.daemon
 
     def next_seq(self) -> int:
         self.obs_seq += 1

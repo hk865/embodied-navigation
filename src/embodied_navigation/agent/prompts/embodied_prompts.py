@@ -355,6 +355,19 @@ def precise_stop_guidance() -> str:
     )
 
 
+# 常识信息获取与结构化记忆查询的可选提示词片段（默认不拼接，仅按需启用）。
+COMMONSENSE_INFO_SEEKING_GUIDANCE = (
+    "## [COMMONSENSE INFORMATION SEEKING]\n"
+    "当目标房间、楼层或设施位置未知时，优先利用结构化线索而非盲目随机前沿漫游：\n"
+    "1. 大厅导览牌与路标（`inspect_signage`）：看到楼层导览图、门牌或方向指示牌时，"
+    "优先调用 `inspect_signage(anchor_kind='directory'|'signage')` 提取文字并写入空间记忆锚点。\n"
+    "2. 结构化记忆查询（`query_memory_schema`）：需要按房间、楼层、锚点类别（`object`/`signage`/`directory`）"
+    "或文字关键词检索已记录线索及楼层连通性时，调用 `query_memory_schema`。\n"
+    "3. 外部/人工询问（`ask_human`）：仅在局部探索与记忆/路标检索均无法消歧、且查询预算仍有余量时，"
+    "调用 `ask_human` 获取简短常识提示；若接口离线或预算耗尽，立即回到自主探索与局部观测。"
+)
+
+
 def build_agent_system_prompt(
     *,
     surround_mode: str = "none",
@@ -364,6 +377,7 @@ def build_agent_system_prompt(
     eval_mode_label: str | None = None,
     stop_radius_m: float | None = None,
     stop_gate_mode: str = "advisory",
+    include_commonsense_guidance: bool = False,
 ) -> str:
     """根据当前启用的相机/地图/PixelGoal 与基准停止契约动态构建系统提示词。"""
     extras: list[str] = []
@@ -475,9 +489,14 @@ def build_agent_system_prompt(
     elif contract.benchmark == "goat":
         extras.append("- GOAT Precision Stop Discipline: " + precise_stop_guidance())
 
-    if not extras:
+    if not extras and not include_commonsense_guidance:
         return AGENT_RUNTIME_SYSTEM_PROMPT
-    return AGENT_RUNTIME_SYSTEM_PROMPT + "\n\n## [ACTIVE PERCEPTION & PIXELGOAL EXTENSIONS]\n" + "\n".join(extras)
+    prompt = AGENT_RUNTIME_SYSTEM_PROMPT
+    if extras:
+        prompt = prompt + "\n\n## [ACTIVE PERCEPTION & PIXELGOAL EXTENSIONS]\n" + "\n".join(extras)
+    if include_commonsense_guidance:
+        prompt = prompt + "\n\n" + COMMONSENSE_INFO_SEEKING_GUIDANCE
+    return prompt
 
 
 def _build_vlm_region_summarizer(
