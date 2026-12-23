@@ -1,6 +1,6 @@
 # capture（DynaNav 采集探针实现包）
 
-盘点日期 2026-11-20。本包是同级入口 [`../capture_go2_rgbd.py`](../capture_go2_rgbd.py) 的实现拆分：把一次 Isaac Sim 采集运行按「场景 → 传感器 → ROS → 物理/控制循环 → 收据」显式构造，普通 `import` 不创建运行目录、不启动 Isaac/ROS、不加载策略。
+目录盘点 2026-11-20，暂停接线复核 2026-12-23。本包是同级入口 [`../capture_go2_rgbd.py`](../capture_go2_rgbd.py) 的实现拆分：把一次 Isaac Sim 采集运行按「场景 → 传感器 → ROS → 物理/控制循环 → 收据」显式构造，普通 `import` 不创建运行目录、不启动 Isaac/ROS、不加载策略。
 
 ## 模块定位与架构层级
 
@@ -25,7 +25,7 @@ src/embodied_navigation/simulation/dynanav/capture/
 ├── control.py         # 493 行，50 Hz 控制 tick、路线跟踪、命令新鲜度、停车与终止
 ├── frames.py          # 403 行，10 Hz RGB-D 帧流水线、RTX 点云发布与真值去畸变排队
 ├── lidar.py           # 574 行，RTX 旋转 LiDAR 包、complete-scan 证书与资产冻结
-├── pause.py           # 70 行，native-route mailbox 暂停门
+├── pause.py           # 70 行，交互暂停邮箱
 ├── physics.py         # 379 行，0.005 s 物理步、时钟/力矩/安全门
 ├── policy.py          # 128 行，RoboGauge MoE-CTS 策略加载、动作与力矩
 ├── receipts.py        # 232 行，result.json、JSONL journal、故障收据
@@ -45,7 +45,7 @@ src/embodied_navigation/simulation/dynanav/capture/
 | `control.py` | 50 Hz 控制 tick（入口每 4 个物理步调用一次）：组装 64 维原生状态、stand gate、消费 `/dynanav/nav/approved_cmd` 的请求与新鲜度 hold、调用路线跟踪器与策略动作，并实现停车/终止判定。 | `resolve_limits`、`create_route_controller`（`RouteTracker` / `NativeWaypointTracker` / `PctScanWaypointTracker`）、`annotate_policy_receipt`、`ControlLoop.tick/observe_imu/check_termination`；journal `interactive_waypoint_control.jsonl`、`policy_frames.jsonl`；终止读 `NAV_STOP_REQUEST`（默认 `/tmp/no_multistage_stop_request`）并要求 5 s 静止 + 1 s 驻车窗口 |
 | `frames.py` | 10 Hz RGB-D 帧流水线：读取 RGB/深度/CameraParams 标注器、归档互动静帧、发布 ROS 深度/内参/RGB 消息、记录相机渲染位姿与自过滤收据、定期存 RGB-D 快照、写 overview/RGB 视频帧。RTX 点云发布与真值去畸变排队也在这里。 | `FrameStream.__init__/process/publish_rtx_pending/_process_rtx_frame`；journal `camera_frames.jsonl`、`camera_render_pose.jsonl`、`rtx_lidar_frames.jsonl`；扫描 1/10/50 存 `rtx_scan_%04d.npz`；真值模式经 `truth_pose_buffer` + `deskew_rtx_packet_to_world` 调 `ros.publish_truth_deskewed_and_lio` |
 | `lidar.py` | RTX 旋转 Ouster LiDAR：保留原生逐点发射时间与 ring，只做固定 sensor→IMU 安装变换；含 complete-scan 资产/prim 认证、证书、包封装与 PointCloud2 序列化，以及官方 OS1 资产的本地冻结。Isaac 导入延迟到函数内，便于 CPU 测试。 | `LIDAR_VARIANT="OS1_REV6_32ch10hz1024res"`、`LIDAR_TOPIC="/dynanav/lidar_rtx"`、`COMPLETE_SCAN_TOPIC="/dynanav/lidar_rtx/complete_scan"`、`OUSTER_DTYPE`、`MAX_SCAN_POINTS=65536`、`pack_lidar_scan`、`pointcloud_message`、`complete_scan_message`、`CompleteScanCertificate`、`attest_complete_scan_asset`、`prepare_lidar_asset`、`RtxLidar`、`LidarPacket` |
-| `pause.py` | native-route mailbox 暂停门：只读 `pause_request.json` 并写 `pause_status.json`，暂停期间只 spin ROS、不推物理/渲染/发布；进入/退出计数只作诊断，不构成新的运行准入。 | `FilePause.request`、`FilePause.wait`（输入 `tracker`/`cancelled`/`stop_requested`/`idle`）；journal `pause_enter`、`pause_exit`、`pause_request_invalid` |
+| `pause.py` | 交互暂停邮箱只读 `pause_request.json` 并写 `pause_status.json`，暂停期间只 spin ROS、不推物理/渲染/发布；进入/退出计数只作诊断，不构成新的运行准入。 | `FilePause.request`、`FilePause.wait`（输入 `tracker`/`cancelled`/`stop_requested`/`idle`）；journal `pause_enter`、`pause_exit`、`pause_request_invalid` |
 | `physics.py` | 单次 0.005 s（200 Hz）物理步：写并回读关节力矩、执行物理（Fabric 或 USD 更新）、校验仿真时钟与 IMU 时钟、执行姿态/接触/速度/位置安全门，返回测量值。 | `Measurement` 数据类、`PhysicsStepper.step`；`_native_static_exploration` 只对显式静态交互实验收紧验收包络 |
 | `policy.py` | 只支持 RoboGauge 45D MoE-CTS 体策略：加载运行时、核对默认关节位姿与 articulation 契约，按 50 Hz 生成动作与目标关节，并把目标关节映射为 Go2HV effort 命令、执行关节速度回读守卫。 | `load_policy`、`PolicyDriver.step`（`tcontrol = i*0.005`，0.1 s 后启用动作）、`compute_torque`（`go2hv_torque` + `joint_speed_observation`）；写 `result["policy"]`、`result["joint_speed_peak"]` |
 | `receipts.py` | 定义 `<output>/result.json` 契约与只追加 JSONL journal；保存限频 0.25 s 避免 200 Hz 循环写数据卷，先写 `result.json.tmp` 再原子替换；提供失败收据与显式资源上下文。导入本模块不加载 Isaac/ROS/torch。 | `initial_result`、`Receipts.save/journal/close_journals`、`CaptureContext`、`record_failure`；`CaptureContext` 保存本次创建的资源与故障现场 |
@@ -59,7 +59,7 @@ src/embodied_navigation/simulation/dynanav/capture/
 
 ### 1. 暂停 mailbox（`pause.py`）
 
-`capture_go2_rgbd.py` 只在跟踪器为 `native_route` 时构造**一次** `FilePause`，此后每个 `i % 4 == 0` 的物理步调用一次 `wait(...)`，并把 `paused_wall_s` 只加回循环调度起点（不改时间戳）。暂停只读 `<mailbox>/pause_request.json`（`{"paused": bool, "reason": str}`），把状态写 `<mailbox>/pause_status.json`。暂停期间不推进物理、不渲染、不发布，只 `tracker.poll_request()` 与 `idle(0.02)`；`pause_exit` 记录 `paused_wall_s`、前后计数快照与 `counters_unchanged`，只作诊断，不改变任何准入判定。非法请求写 `invalid_request` 并向上返回 `stop_requested`。
+`capture_go2_rgbd.py` 为 `native_route` 构造一次 `FilePause`。使用 `pct_global_scan_local` 时，只有冻结实验配置明确指定 `interactive_pause=true` 才构造它。启用后，每个 `i % 4 == 0` 的物理步调用一次 `wait(...)`，并把 `paused_wall_s` 只加回循环调度起点（不改时间戳）。暂停只读 `<mailbox>/pause_request.json`（`{"paused": bool, "reason": str}`），把状态写 `<mailbox>/pause_status.json`。暂停期间不推进物理、不渲染、不发布，只 `tracker.poll_request()` 与 `idle(0.02)`；`pause_exit` 记录 `paused_wall_s`、前后计数快照与 `counters_unchanged`，只作诊断，不改变任何准入判定。非法请求写 `invalid_request` 并向上返回 `stop_requested`。
 
 ### 2. RTX 同步加载（`scene.start_simulation_app`）
 

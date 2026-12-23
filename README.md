@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-23 本地 `exp/slam-multiview-visual-surfaces` 新增 [Isaac Sim 复访实走与独立地图对照](experiments/surface-navigation/REPORT.md)。[交互入口](experiments/surface-navigation/console.sh)只在显式表面实验中把固定历史面校正和 IMU 传播接给 PCT、SCAN 及 Go2 航点控制。默认启动方式保持不变。[离线复核](experiments/surface-navigation/evaluate.sh)与实走分离。两趟主对照和 60 个独立机位见数据卷 `runs/slam-multiview-visual-surfaces/20261223T045023Z/delivery/index.html`。
+
 > 2026-12-23 本地 `exp/slam-multiview-visual-surfaces` 新增[连续表面、玻璃光路与在线定位实验](experiments/continuous-surface-feedback/REPORT.md)。按 [reproduce.sh](experiments/continuous-surface-feedback/reproduce.sh) 分阶段复核 Isaac Sim 台架、原始三路消息和隔离 ROS 发布。交互页位于数据卷 `runs/slam-multiview-visual-surfaces/20261222T161257Z/delivery/index.html`。实验使用既有走行记录，保持导航默认路径不变。
 
 > 2026-12-22 本地实验分支 `exp/slam-multiview-visual-surfaces` 完成 [Go2 四趟实走与 FAST-LIVO2 重建对照](experiments/isaac-robot-reconstruction/REPORT.md)。Isaac Sim 中按项目里程计行走，停车后由 [rebuild.py](experiments/isaac-robot-reconstruction/rebuild.py) 读取实收激光、图像、IMU 与 MapStore。数据卷 `runs/slam-multiview-visual-surfaces/20261222T032514Z/showcase/index.html` 可逐束检查、回放与对比单趟 / 多趟模型。原生逐束归档默认关闭，离线重建与定位对照未写回导航。
