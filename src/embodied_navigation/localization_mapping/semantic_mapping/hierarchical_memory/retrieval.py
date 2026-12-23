@@ -674,6 +674,13 @@ class _HierarchicalRetrievalMixin:
     # L0 - L3 Four-Layer Submap Retrieval Pyramid
     # ------------------------------------------------------------------
 
+    def _is_object_in_quarantine(self, obj: ObjectNode) -> bool:
+        """检查静态对象是否落入当前活跃动态隔离区。"""
+        quarantine_fn = getattr(self, "is_point_in_dynamic_quarantine", None)
+        if not callable(quarantine_fn):
+            return False
+        return bool(quarantine_fn(obj.world_center_xyz))
+
     def _objects_in_room(self, room_id: str) -> list[ObjectNode]:
         return [obj for obj in self.graph.objects.values() if obj.room_id == room_id]
 
@@ -748,6 +755,8 @@ class _HierarchicalRetrievalMixin:
                 meta = self._object_meta.get(obj.object_id)
                 if meta is not None and meta.stale:
                     continue
+                if self._is_object_in_quarantine(obj):
+                    continue
                 label_counts[obj.label] = label_counts.get(obj.label, 0) + 1
                 room_tokens |= _tokenize(obj.label)
 
@@ -805,6 +814,8 @@ class _HierarchicalRetrievalMixin:
         for obj in self.graph.objects.values():
             if room_id is not None and obj.room_id != room_id:
                 continue
+            if self._is_object_in_quarantine(obj):
+                continue
             meta = self._object_meta.get(obj.object_id)
             is_stale = bool(meta.stale) if meta is not None else False
             if is_stale and not include_stale:
@@ -817,7 +828,7 @@ class _HierarchicalRetrievalMixin:
                 if meta is not None:
                     rich_text = " ".join(
                         p
-                        for p in (meta.description, " ".join(meta.attributes), meta.spatial_context)
+                        for p in (meta.description, " ".join(meta.attributes), meta.spatial_context, meta.ocr_text)
                         if p
                     )
                     if rich_text:
@@ -857,6 +868,14 @@ class _HierarchicalRetrievalMixin:
                     row["attributes"] = list(meta.attributes)
                 if meta.spatial_context:
                     row["spatial_context"] = meta.spatial_context
+                if meta.anchor_kind != "object":
+                    row["anchor_kind"] = meta.anchor_kind
+                if meta.ocr_text:
+                    row["ocr_text"] = meta.ocr_text
+                if meta.best_crop_path is not None:
+                    row["best_crop_path"] = meta.best_crop_path
+                if float(meta.best_crop_score) > 0.0:
+                    row["best_crop_score"] = round(float(meta.best_crop_score), 4)
             if dist_m is not None:
                 row["distance_m"] = round(dist_m, 3)
             objects_out.append(row)
@@ -953,6 +972,8 @@ class _HierarchicalRetrievalMixin:
         confidence_margin_threshold: float = 0.22,
         confidence_min_score: float = 65.0,
         include_stale: bool = False,
+        prioritize_signage: bool = False,
+        anchor_kinds: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Scene-Q style confidence-aware coarse-to-fine retrieval across L1/L2/L3.
 
@@ -976,9 +997,15 @@ class _HierarchicalRetrievalMixin:
         temp = max(1e-3, float(temperature))
 
         # --- Stage 1A: Score 3D object instances ---
+        allowed_kinds_set = {str(k) for k in anchor_kinds} if anchor_kinds is not None else None
         raw_obj_hits: list[tuple[float, dict[str, Any]]] = []
         for obj in self.graph.objects.values():
+            if self._is_object_in_quarantine(obj):
+                continue
             meta = self._object_meta.get(obj.object_id)
+            eff_kind = meta.anchor_kind if meta is not None else "object"
+            if allowed_kinds_set is not None and eff_kind not in allowed_kinds_set:
+                continue
             is_stale = bool(meta.stale) if meta is not None else False
             if is_stale and not include_stale:
                 continue
@@ -994,6 +1021,7 @@ class _HierarchicalRetrievalMixin:
                 lbl_score = max(lbl_score, 85.0 + 15.0 * (q_n / float(c_n)))
             desc_score = 0.0
             ctx_score = 0.0
+            ocr_score = 0.0
             emb_bonus = 0.0
             obs_cnt = 1
             if meta is not None:
@@ -1003,13 +1031,40 @@ class _HierarchicalRetrievalMixin:
                     desc_score = 0.85 * _label_match_score(q_str, desc_text)
                 if q_str and meta.spatial_context:
                     ctx_score = 0.55 * _label_match_score(q_str, meta.spatial_context)
+                if q_str and meta.ocr_text:
+                    # 对路标/导览图 OCR 文字结合整词与长词元子串匹配，兼容中英文连续牌面。
+                    ocr_tok_score = 0.95 * _label_match_score(q_str, meta.ocr_text)
+                    q_toks_list = _tokenize_list(q_str)
+                    ocr_compact = "".join(_tokenize_list(meta.ocr_text))
+                    sub_hits = (
+                        sum(
+                            1
+                            for tok in q_toks_list
+                            if (len(tok) >= 2 and tok in ocr_compact) or tok in meta.ocr_text.casefold()
+                        )
+                        if q_toks_list
+                        else 0
+                    )
+                    ocr_sub_score = (70.0 * (sub_hits / len(q_toks_list))) if sub_hits > 0 else 0.0
+                    ocr_score = max(ocr_tok_score, ocr_sub_score)
                 cos = _cosine_similarity(q_emb, meta.embedding)
                 if cos is not None and cos > 0.0:
                     emb_bonus = 60.0 * cos
 
-            base_sem = max(lbl_score, desc_score, ctx_score) + 0.15 * min(lbl_score, desc_score) + emb_bonus
+            base_sem = (
+                max(lbl_score, desc_score, ctx_score, ocr_score)
+                + 0.15 * min(lbl_score, max(desc_score, ocr_score))
+                + emb_bonus
+            )
             if base_sem <= 0.0:
                 continue
+
+            signage_bonus = 0.0
+            if prioritize_signage:
+                if eff_kind == "directory":
+                    signage_bonus = 20.0
+                elif eff_kind == "signage":
+                    signage_bonus = 15.0
 
             # Multi-view fusion bonus (rewards instances confirmed across multiple frames)
             mv_bonus = 8.0 * min(1.0, math.log1p(obs_cnt - 1) / math.log1p(3))
@@ -1027,7 +1082,7 @@ class _HierarchicalRetrievalMixin:
                 )
                 prox_bonus = 2.0 / (1.0 + 0.25 * dist_m)
 
-            total_score = max(0.0, base_sem + mv_bonus + prox_bonus - extent_penalty)
+            total_score = max(0.0, base_sem + mv_bonus + prox_bonus + signage_bonus - extent_penalty)
             kf_best = (
                 meta.last_observed_keyframe_id
                 if (meta is not None and meta.last_observed_keyframe_id)
@@ -1057,6 +1112,14 @@ class _HierarchicalRetrievalMixin:
                     row["attributes"] = list(meta.attributes)
                 if meta.spatial_context:
                     row["spatial_context"] = meta.spatial_context
+                if meta.anchor_kind != "object":
+                    row["anchor_kind"] = meta.anchor_kind
+                if meta.ocr_text:
+                    row["ocr_text"] = meta.ocr_text
+                if meta.best_crop_path is not None:
+                    row["best_crop_path"] = meta.best_crop_path
+                if float(meta.best_crop_score) > 0.0:
+                    row["best_crop_score"] = round(float(meta.best_crop_score), 4)
             if dist_m is not None:
                 row["distance_m"] = round(dist_m, 2)
             raw_obj_hits.append((total_score, row))
@@ -1283,6 +1346,7 @@ class _HierarchicalRetrievalMixin:
                 self._object_meta.get(obj.object_id) is not None
                 and self._object_meta[obj.object_id].stale
             )
+            and not self._is_object_in_quarantine(obj)
         ]
         active_fails = sum(1 for r in self._attempts if r.is_geographic_failure and not r.stale)
 

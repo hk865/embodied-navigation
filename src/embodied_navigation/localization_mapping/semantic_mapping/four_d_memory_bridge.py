@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from .anchor_contracts import DynamicTrackTagRecord
 from .four_d_tracking import FourDInstanceSnapshot, FourDObjectTracker
 from .scene_delta import SceneDelta, SceneDeltaStream
 from .tree_graph_retrieval import GraphNode, TreeGraphRetriever
@@ -233,6 +234,120 @@ class FourDMemoryBridge:
         self._synced: dict[str, _SyncedInstanceRecord] = {}
         self._emitted_keys: set[tuple[str, str, str, int, str]] = set()
         self._last_pose_revision: int = -1
+        self._quarantined_entity_ids: set[str] = set()
+        self._dynamic_quarantines: dict[int, tuple[DynamicTrackTagRecord, float | None]] = {}
+
+    def quarantine_entity(self, entity_id: str) -> None:
+        """登记需从静态记忆检索中隔离的实体 ID（同时覆盖带/不带 ``inst:`` 前缀写法）。"""
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return
+        self._quarantined_entity_ids.add(eid)
+        if eid.startswith("inst:"):
+            raw = eid[5:]
+            if raw:
+                self._quarantined_entity_ids.add(raw)
+        elif ":" not in eid:
+            self._quarantined_entity_ids.add(f"inst:{eid}")
+
+    def is_entity_quarantined(self, entity_id: str) -> bool:
+        """判定给定实体 ID 是否已被隔离出静态记忆检索。"""
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return False
+        if eid in self._quarantined_entity_ids:
+            return True
+        raw = eid[5:] if eid.startswith("inst:") else eid
+        return raw in self._quarantined_entity_ids or f"inst:{raw}" in self._quarantined_entity_ids
+
+    def register_dynamic_quarantine(
+        self,
+        records: Sequence[DynamicTrackTagRecord],
+        *,
+        voxel_size_m: float | None = None,
+    ) -> int:
+        """登记 Wave 2A 动态隔离区，用于阻止同步与检索泄漏。"""
+        active_count = 0
+        for rec in records:
+            if rec.quarantine_from_static_memory:
+                self._dynamic_quarantines[int(rec.track_id)] = (rec, voxel_size_m)
+                active_count += 1
+            else:
+                self._dynamic_quarantines.pop(int(rec.track_id), None)
+        return active_count
+
+    def clear_expired_quarantine(
+        self,
+        *,
+        now_ns: int | None = None,
+        max_age_ns: int = 2_000_000_000,
+        track_ids: Sequence[int] | None = None,
+    ) -> int:
+        """清理过期、已退出或指定的动态隔离区记录。"""
+        if track_ids is not None:
+            removed = 0
+            for tid in track_ids:
+                if self._dynamic_quarantines.pop(int(tid), None) is not None:
+                    removed += 1
+            return removed
+        if not self._dynamic_quarantines:
+            return 0
+        ref_ns = (
+            int(now_ns)
+            if now_ns is not None
+            else max(rec.stamp_ns for rec, _ in self._dynamic_quarantines.values())
+        )
+        expired_ids = [
+            tid
+            for tid, (rec, _) in self._dynamic_quarantines.items()
+            if (ref_ns - int(rec.stamp_ns)) > int(max_age_ns)
+            or rec.lifecycle.lower() in ("expired", "retired", "deleted", "removed")
+        ]
+        for tid in expired_ids:
+            self._dynamic_quarantines.pop(tid, None)
+        return len(expired_ids)
+
+    def is_point_in_dynamic_quarantine(
+        self,
+        world_xyz: Sequence[float],
+        *,
+        stamp_ns: int | None = None,
+        max_age_ns: int | None = None,
+        padding_m: float = 0.25,
+        voxel_size_m: float | None = None,
+    ) -> bool:
+        """判定世界坐标是否处于任一活跃动态隔离区内。"""
+        if not self._dynamic_quarantines:
+            return False
+        px, py, pz = float(world_xyz[0]), float(world_xyz[1]), float(world_xyz[2])
+        pad = max(0.0, float(padding_m))
+        for rec, rec_voxel_m in self._dynamic_quarantines.values():
+            if not rec.quarantine_from_static_memory:
+                continue
+            if (
+                stamp_ns is not None
+                and max_age_ns is not None
+                and (int(stamp_ns) - int(rec.stamp_ns)) > int(max_age_ns)
+            ):
+                continue
+            cx, cy, cz = rec.center_xyz
+            ex, ey, ez = rec.extent_xyz
+            if (
+                abs(px - cx) <= 0.5 * max(0.0, ex) + pad
+                and abs(py - cy) <= 0.5 * max(0.0, ey) + pad
+                and abs(pz - cz) <= 0.5 * max(0.0, ez) + pad
+            ):
+                return True
+            eff_vox = voxel_size_m if voxel_size_m is not None else rec_voxel_m
+            if eff_vox is not None and eff_vox > 0.0 and rec.occupied_voxel_keys:
+                key = (
+                    int(math.floor(px / eff_vox)),
+                    int(math.floor(py / eff_vox)),
+                    int(math.floor(pz / eff_vox)),
+                )
+                if key in rec.occupied_voxel_keys:
+                    return True
+        return False
 
     def is_instance_stale(
         self,
@@ -403,6 +518,10 @@ class FourDMemoryBridge:
                 pose_revision=pose_revision,
                 eval_time_ns=as_of_ns,
             )
+            if retriever is not None and self._dynamic_quarantines:
+                for q_rec, q_vox_m in self._dynamic_quarantines.values():
+                    retriever.register_dynamic_quarantine([q_rec], voxel_size_m=q_vox_m)
+
             if retriever is not None and tracker.ledger.has_observations:
                 retriever.sync_from_sources(
                     tracker.ledger,
@@ -462,6 +581,18 @@ class FourDMemoryBridge:
                     for e in snap.history if e.last_existence_evidence not in ("not_visible", "pending_ambiguity")
                 ),
             )
+            # 动态代理（如行人）与落入动态隔离区的实体严禁写入静态检索器，仅由 export_dynamic_occupancy_dicts 供给仲裁器。
+            if (
+                snap.movable_class == "dynamic_agent"
+                or self.is_entity_quarantined(snap.instance_id)
+                or self.is_point_in_dynamic_quarantine(snap.world_center_xyz)
+            ):
+                self.quarantine_entity(snap.instance_id)
+                if retriever is not None:
+                    retriever.quarantine_entity(inst_nid, as_of_ns=learned_ns)
+                self._synced[snap.instance_id] = current
+                continue
+
             if unresolved:
                 if retriever is not None:
                     node = retriever.graph.get_node(inst_nid)
@@ -668,14 +799,27 @@ class FourDMemoryBridge:
         )
         active = []
         for cand in res.candidates:
+            if self.is_entity_quarantined(cand.entity_id) or retriever.is_entity_quarantined(
+                cand.entity_id, as_of_ns=as_of_ns
+            ):
+                continue
             if self.is_instance_stale(
                 cand.entity_id, as_of_ns=as_of_ns, pose_revision=pose_revision
             ):
                 continue
             gnode = retriever.graph.get_node(cand.entity_id)
-            if gnode is not None and gnode.metadata.get("stale") is True:
-                if cand.entity_id.removeprefix("inst:") not in self._synced:
+            gnode_meta = getattr(gnode, "metadata", None) if gnode is not None else None
+            if isinstance(gnode_meta, Mapping):
+                if (
+                    gnode_meta.get("movable_class") == "dynamic_agent"
+                    or gnode_meta.get("quarantined_dynamic") is True
+                ):
                     continue
+                if gnode_meta.get("stale") is True:
+                    if cand.entity_id.removeprefix("inst:") not in self._synced:
+                        continue
+            if cand.world_xyz is not None and self.is_point_in_dynamic_quarantine(cand.world_xyz):
+                continue
             active.append(cand)
             if len(active) >= top_k:
                 break

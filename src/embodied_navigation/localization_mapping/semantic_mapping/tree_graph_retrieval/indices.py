@@ -497,6 +497,7 @@ class AppearanceMatrixIndex:
         feature_model_ver: str | None = None,
         allowed_observation_ids: set[str] | None = None,
         allowed_entity_ids: set[str] | None = None,
+        excluded_entity_ids: set[str] | None = None,
     ) -> list[tuple[AppearanceEntry, float]]:
         """在因果前缀约束下执行精确的 O(Nd) 稠密余弦相似度检索。"""
         if top_k <= 0:
@@ -522,7 +523,10 @@ class AppearanceMatrixIndex:
                         raise ValueError("feature_model_ver required for ambiguous visual query")
                     if allowed_observation_ids is not None and entry.observation_id not in allowed_observation_ids:
                         continue
-                    if allowed_entity_ids is not None and self.entity_id_at(entry, as_of_ns) not in allowed_entity_ids:
+                    resolved_eid = self.entity_id_at(entry, as_of_ns)
+                    if allowed_entity_ids is not None and resolved_eid not in allowed_entity_ids:
+                        continue
+                    if excluded_entity_ids is not None and resolved_eid and resolved_eid in excluded_entity_ids:
                         continue
                     positions.append(idx)
                 if positions:

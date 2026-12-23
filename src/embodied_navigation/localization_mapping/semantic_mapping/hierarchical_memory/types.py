@@ -8,6 +8,9 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import (
+    VALID_ANCHOR_KINDS,
+)
 from embodied_navigation.localization_mapping.semantic_mapping.scene_graph.models import (
     normalize_producer,
 )
@@ -434,6 +437,30 @@ class ObjectEvidenceMeta:
     refuted_labels: tuple[str, ...] = ()
     label_scores: dict[str, float] = field(default_factory=dict)
     note: str = ""
+    anchor_kind: str = "object"
+    best_crop_box_xyxy: tuple[int, int, int, int] | None = None
+    best_crop_path: str | None = None
+    best_crop_score: float = 0.0
+    ocr_text: str = ""
+
+    def __post_init__(self) -> None:
+        kind = str(self.anchor_kind or "object").strip() or "object"
+        if kind not in VALID_ANCHOR_KINDS:
+            raise ValueError(
+                f"anchor_kind 必须属于 {VALID_ANCHOR_KINDS}，实际为 {self.anchor_kind!r}"
+            )
+        self.anchor_kind = kind
+        if self.best_crop_box_xyxy is not None:
+            if len(self.best_crop_box_xyxy) != 4:
+                raise ValueError("best_crop_box_xyxy 长度必须为 4")
+            self.best_crop_box_xyxy = (
+                int(self.best_crop_box_xyxy[0]),
+                int(self.best_crop_box_xyxy[1]),
+                int(self.best_crop_box_xyxy[2]),
+                int(self.best_crop_box_xyxy[3]),
+            )
+        self.best_crop_score = float(self.best_crop_score)
+        self.ocr_text = str(self.ocr_text or "").strip()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -494,6 +521,16 @@ class ObjectEvidenceMeta:
             }
         if self.note:
             out["note"] = self.note
+        if self.anchor_kind != "object":
+            out["anchor_kind"] = self.anchor_kind
+        if self.best_crop_box_xyxy is not None:
+            out["best_crop_box_xyxy"] = [int(v) for v in self.best_crop_box_xyxy]
+        if self.best_crop_path is not None:
+            out["best_crop_path"] = self.best_crop_path
+        if float(self.best_crop_score) != 0.0:
+            out["best_crop_score"] = round(float(self.best_crop_score), 4)
+        if self.ocr_text:
+            out["ocr_text"] = self.ocr_text
         return out
 
     @classmethod
@@ -550,6 +587,19 @@ class ObjectEvidenceMeta:
         ep_status = str(data.get("epistemic_status", "tentative")).strip() or "tentative"
         if ep_status not in ("tentative", "confirmed", "refuted"):
             ep_status = "tentative"
+        raw_crop_box = data.get("best_crop_box_xyxy")
+        crop_box: tuple[int, int, int, int] | None = None
+        if raw_crop_box is not None:
+            if len(raw_crop_box) != 4:
+                raise ValueError("best_crop_box_xyxy 长度必须为 4")
+            crop_box = (
+                int(raw_crop_box[0]),
+                int(raw_crop_box[1]),
+                int(raw_crop_box[2]),
+                int(raw_crop_box[3]),
+            )
+        raw_crop_path = data.get("best_crop_path")
+        anchor_kind = str(data.get("anchor_kind") or "object").strip() or "object"
         return cls(
             object_id=str(data["object_id"]),
             map_revision=int(data.get("map_revision", 0)),
@@ -577,6 +627,11 @@ class ObjectEvidenceMeta:
             refuted_labels=refuted,
             label_scores=lscores,
             note=str(data.get("note", "")).strip(),
+            anchor_kind=anchor_kind,
+            best_crop_box_xyxy=crop_box,
+            best_crop_path=(str(raw_crop_path) if raw_crop_path is not None else None),
+            best_crop_score=float(data.get("best_crop_score", 0.0)),
+            ocr_text=str(data.get("ocr_text", "")).strip(),
         )
 
 

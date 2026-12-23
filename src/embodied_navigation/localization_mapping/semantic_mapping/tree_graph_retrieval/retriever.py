@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
@@ -10,7 +11,13 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from ..memory_ir import SubmapPoseEvent
+from ..anchor_contracts import DynamicTrackTagRecord
+from ..memory_ir import (
+    EntityObservationEvent,
+    StateTransitionEvent,
+    SubmapPoseEvent,
+)
+from ..memory_ir.events import available_ns
 
 from embodied_navigation.common.geometry import wrap_angle
 
@@ -89,6 +96,43 @@ _CONTEXT_BOOST = 0.10
 _BRANCH_BOOST = 0.05
 
 
+def _entity_id_variants(entity_id: str) -> tuple[str, ...]:
+    """生成实体 ID 及其 ``inst:`` 前缀变体，统一隔离匹配口径。"""
+    eid = str(entity_id or "").strip()
+    if not eid:
+        return ()
+    if eid.startswith("inst:"):
+        raw = eid[5:]
+        return (eid, raw) if raw else (eid,)
+    if ":" not in eid:
+        return (eid, f"inst:{eid}")
+    return (eid,)
+
+
+def _event_marks_dynamic_quarantine(event: EntityObservationEvent | StateTransitionEvent) -> bool:
+    """检查记忆事件是否携带动态代理或静态隔离标记。"""
+    if isinstance(event, EntityObservationEvent):
+        hint = event.kinematics_hint or {}
+        track = hint.get("track")
+        movable = hint.get("movable_class") or (
+            track.get("movable_class") if isinstance(track, Mapping) else None
+        )
+        if movable == "dynamic_agent":
+            return True
+        if hint.get("quarantined_dynamic") or hint.get("quarantine_from_static_memory"):
+            return True
+    else:
+        flags = event.evidence_flags
+        if isinstance(flags, Mapping):
+            if flags.get("movable_class") == "dynamic_agent":
+                return True
+            if flags.get("quarantined_dynamic") or flags.get("quarantine_from_static_memory"):
+                return True
+        if event.status == "quarantined_dynamic":
+            return True
+    return False
+
+
 class TreeGraphRetriever:
     """组合层次树 + 四边图 + 重排器 + SceneDelta 的统一 CPU 检索器。"""
 
@@ -119,6 +163,126 @@ class TreeGraphRetriever:
         ] = {}
         self._active_instance_links: dict[str, dict[str, dict[str, Any]]] = {}
         self._inst_skeleton_links: dict[str, list[tuple[str, str, str]]] = {}
+        self._quarantined_since_ns: dict[str, int] = {}
+        self._dynamic_quarantines: dict[int, tuple[DynamicTrackTagRecord, float | None]] = {}
+
+    def quarantine_entity(self, entity_id: str, *, as_of_ns: int = 0) -> None:
+        """将动态或隔离实体及其前缀变体加入静态检索排除集合。"""
+        ts = int(as_of_ns)
+        for variant in _entity_id_variants(entity_id):
+            prev = self._quarantined_since_ns.get(variant)
+            self._quarantined_since_ns[variant] = ts if prev is None else min(prev, ts)
+            self._active_instance_links.pop(variant, None)
+            if self.voxel_index.has_entity(variant):
+                self.voxel_index.set_entity_active(variant, learned_ns=ts, active=False)
+            gnode = self.graph.get_node(variant)
+            if gnode is not None:
+                gnode.metadata["quarantined_dynamic"] = True
+
+    def is_entity_quarantined(self, entity_id: str, *, as_of_ns: int | None = None) -> bool:
+        """判断实体在指定因果时刻是否已被隔离出静态检索。"""
+        for variant in _entity_id_variants(entity_id):
+            since_ns = self._quarantined_since_ns.get(variant)
+            if since_ns is not None and (as_of_ns is None or since_ns <= int(as_of_ns)):
+                return True
+        return False
+
+    def quarantined_entity_ids(self, *, as_of_ns: int | None = None) -> set[str]:
+        """返回在 ``as_of_ns`` 时处于隔离状态的全部实体 ID 集合。"""
+        return {
+            eid
+            for eid, since_ns in self._quarantined_since_ns.items()
+            if as_of_ns is None or since_ns <= int(as_of_ns)
+        }
+
+    def register_dynamic_quarantine(
+        self,
+        records: Sequence[DynamicTrackTagRecord],
+        *,
+        voxel_size_m: float | None = None,
+    ) -> int:
+        """登记 Wave 2A 动态隔离区，在静态图检索中屏蔽落入区内的实体。"""
+        active_count = 0
+        for rec in records:
+            if rec.quarantine_from_static_memory:
+                self._dynamic_quarantines[int(rec.track_id)] = (rec, voxel_size_m)
+                active_count += 1
+            else:
+                self._dynamic_quarantines.pop(int(rec.track_id), None)
+        return active_count
+
+    def clear_expired_quarantine(
+        self,
+        *,
+        now_ns: int | None = None,
+        max_age_ns: int = 2_000_000_000,
+        track_ids: Sequence[int] | None = None,
+    ) -> int:
+        """清理过期、已退出或指定的动态隔离区记录。"""
+        if track_ids is not None:
+            removed = 0
+            for tid in track_ids:
+                if self._dynamic_quarantines.pop(int(tid), None) is not None:
+                    removed += 1
+            return removed
+        if not self._dynamic_quarantines:
+            return 0
+        ref_ns = (
+            int(now_ns)
+            if now_ns is not None
+            else max(rec.stamp_ns for rec, _ in self._dynamic_quarantines.values())
+        )
+        expired_ids = [
+            tid
+            for tid, (rec, _) in self._dynamic_quarantines.items()
+            if (ref_ns - int(rec.stamp_ns)) > int(max_age_ns)
+            or rec.lifecycle.lower() in ("expired", "retired", "deleted", "removed")
+        ]
+        for tid in expired_ids:
+            self._dynamic_quarantines.pop(tid, None)
+        return len(expired_ids)
+
+    def is_point_in_dynamic_quarantine(
+        self,
+        world_xyz: Sequence[float],
+        *,
+        stamp_ns: int | None = None,
+        max_age_ns: int | None = None,
+        padding_m: float = 0.25,
+        voxel_size_m: float | None = None,
+    ) -> bool:
+        """判定世界坐标是否处于任一活跃动态隔离区内。"""
+        if not self._dynamic_quarantines:
+            return False
+        px, py, pz = float(world_xyz[0]), float(world_xyz[1]), float(world_xyz[2])
+        pad = max(0.0, float(padding_m))
+        for rec, rec_voxel_m in self._dynamic_quarantines.values():
+            if not rec.quarantine_from_static_memory:
+                continue
+            if (
+                stamp_ns is not None
+                and max_age_ns is not None
+                and (int(stamp_ns) - int(rec.stamp_ns)) > int(max_age_ns)
+            ):
+                continue
+            cx, cy, cz = rec.center_xyz
+            ex, ey, ez = rec.extent_xyz
+            if (
+                abs(px - cx) <= 0.5 * max(0.0, ex) + pad
+                and abs(py - cy) <= 0.5 * max(0.0, ey) + pad
+                and abs(pz - cz) <= 0.5 * max(0.0, ez) + pad
+            ):
+                return True
+            eff_vox = voxel_size_m if voxel_size_m is not None else rec_voxel_m
+            if eff_vox is not None and eff_vox > 0.0 and rec.occupied_voxel_keys:
+                key = (
+                    int(math.floor(px / eff_vox)),
+                    int(math.floor(py / eff_vox)),
+                    int(math.floor(pz / eff_vox)),
+                )
+                if key in rec.occupied_voxel_keys:
+                    return True
+        return False
 
     def segment_parents_for_observation(self, observation_id: str) -> tuple[str, ...]:
         """返回源观测在树中已登记的轨迹段父节点。"""
@@ -177,7 +341,7 @@ class TreeGraphRetriever:
         priors_raw = [p.to_dict() for p in ledger.reasoning_priors()]
         instances_raw: list[dict[str, Any]] = list(prefix.get("instances", ()))
 
-        # 解析截至 (as_of_ns, pose_revision) 的全部历史子图位姿修订版本，
+        # 解析截至 (as_of_ns, pose_revision) 的全部历史子图位姿修订版本与动态隔离实体，
         # 使先在更高修订版本同步后的历史回溯查询依然保持准确。
         for hist_rev in ledger.memory_log.slice(as_of_ns, pose_revision):
             if isinstance(hist_rev, SubmapPoseEvent):
@@ -189,6 +353,9 @@ class TreeGraphRetriever:
                     hist_rev.submap_id, hist_rev.T_world_submap,
                     pose_revision=hist_rev.pose_revision, published_ns=hist_rev.published_ns,
                 )
+            elif isinstance(hist_rev, (EntityObservationEvent, StateTransitionEvent)):
+                if _event_marks_dynamic_quarantine(hist_rev):
+                    self.quarantine_entity(hist_rev.entity_id, as_of_ns=available_ns(hist_rev))
 
         max_rev = self._last_pose_revision
         changed_loop_submaps = {}
@@ -439,6 +606,14 @@ class TreeGraphRetriever:
         for inst in instances_raw:
             iid = str(inst["instance_id"])
             inst_nid = f"inst:{iid}"
+            if (
+                inst.get("movable_class") == "dynamic_agent"
+                or inst.get("quarantined_dynamic")
+                or self.is_entity_quarantined(inst_nid, as_of_ns=as_of_ns)
+            ):
+                # 严禁将动态代理（如行人）或已隔离实体写入静态图、体素与层次树索引。
+                self.quarantine_entity(inst_nid, as_of_ns=int(as_of_ns or 0))
+                continue
             self._ledger_instance_nids.add(inst_nid)
             history = self._instance_history.setdefault(inst_nid, {})
             history.update((link["link_id"], link) for link in inst["history"])
@@ -1052,6 +1227,25 @@ class TreeGraphRetriever:
         allowed = set(nodes)
         allowed.difference_update(nid for nid, observations in active.items() if not observations)
         allowed.difference_update(f"obs:{oid}" for oid in tracked - owners.keys())
+        quarantined_ids = self.quarantined_entity_ids(as_of_ns=as_of_ns)
+        for nid in list(allowed):
+            gnode = nodes.get(nid)
+            if nid in quarantined_ids or self.is_entity_quarantined(nid, as_of_ns=as_of_ns):
+                allowed.discard(nid)
+                continue
+            gnode_meta = getattr(gnode, "metadata", None) if gnode is not None else None
+            if isinstance(gnode_meta, Mapping) and (
+                gnode_meta.get("movable_class") == "dynamic_agent"
+                or gnode_meta.get("quarantined_dynamic") is True
+            ):
+                allowed.discard(nid)
+                continue
+            if gnode is not None and gnode.node_kind == "instance" and self._dynamic_quarantines:
+                xyz, _, _, _ = self.graph.resolve_node_world_xyz_with_meta(
+                    gnode, as_of_ns=as_of_ns, pose_revision=pose_revision
+                )
+                if xyz is not None and self.is_point_in_dynamic_quarantine(xyz):
+                    allowed.discard(nid)
         pruned_set = set(prune_res.leaf_ids) & allowed
         allowed_obs = {nid[4:] for nid in pruned_set if nid.startswith("obs:")}
         for nid in pruned_set & active.keys():
@@ -1065,6 +1259,7 @@ class TreeGraphRetriever:
             for entry, cosine in self.appearance_index.search(
                 query_visual_vec, as_of_ns=as_of_ns, feature_model_ver=feature_model_ver,
                 top_k=self.appearance_index.size, allowed_observation_ids=allowed_obs,
+                excluded_entity_ids=quarantined_ids,
             ):
                 nid = entry.entity_id or f"obs:{entry.observation_id}"
                 if nid not in pruned_set or (nid in active and entry.observation_id not in active[nid]):
