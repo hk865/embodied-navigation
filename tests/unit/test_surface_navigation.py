@@ -1,0 +1,268 @@
+"""覆盖因果坐标换算、暂停条件、实际控制读数和独立地图评分。"""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from embodied_navigation.common.geometry.rigid import pose_from_xyz_yaw
+from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
+from embodied_navigation.simulation.dynanav.pct_scan_worker import (
+    BACKEND_POSE_SOURCE, VIO, check_alignment_topic, compute_backend_correction, past_alignment,
+)
+
+_EXPERIMENTS = Path(__file__).resolve().parents[2]/"experiments"
+sys.path[:0] = [str(_EXPERIMENTS/name) for name in (
+    "surface-navigation", "continuous-surface-feedback", "isaac-robot-reconstruction", "isaac-surface-reconstruction")]
+try:
+    from control_effects import axes_mm, braking, reference_counts, motion_effects
+    from decision_clock import idle
+    from paired_views import level_target
+    from cross_score import common_pose
+    from score_drive import control_stats, describe_actions, heading_errors, intervals, measured_positions, segment_times
+    from tracking_clock import recent_anchor
+    from verify_drive import planner_alignment, relative_age
+finally:
+    del sys.path[:4]
+
+
+class AttributionTests(unittest.TestCase):
+    def test_along_track_and_brake_are_independent(self):
+        poses = np.stack([pose_from_xyz_yaw([0, y, 0]) for y in (0, .5, .7, .8)])
+        reported = poses[:, :3, 3]+[.03, -.04, .02]
+        output = axes_mm(reported, poses, np.array([False, True, False, True]))
+        for key, value in zip(("along", "lateral", "vertical", "xy"), (40., 30., 20., 50.)):
+            self.assertAlmostEqual(output[key]["rms"], value)
+        nav = dict(segments=[dict(seq=1, begin=1., end=3., xy_mm=200.), dict(seq=2)])
+        goals = [dict(event="waypoint_reached", goal_xyz_m=[0, 1, 0], seq=1)]
+        stats = braking(nav, goals, np.arange(4), np.array(["idle", "brake", "brake", "idle"]), poses, reported)
+        self.assertEqual(len(stats), 1)
+        self.assertEqual(stats[0]["actual_mm"], 500.)
+        self.assertEqual(stats[0]["end_mm"], 200.)
+
+    def test_consumed_local_trajectory_count(self):
+        p = dict(scan_process_id=7, trajectory_id=2, trajectory_start_time=[1, 0])
+        a = dict(seq=4, provenance=p)
+        b = dict(seq=4, provenance=dict(p, trajectory_start_time=[1, 10]))
+        c = dict(seq=7, provenance=p)
+        self.assertEqual(reference_counts([a, a, b, c]), {4: 2, 7: 1})
+
+    def test_hold_uses_actual_anchor_instead_of_nearest_pose(self):
+        poses = np.stack([pose_from_xyz_yaw([x, 0, 0]) for x in (.14, .23, .31)])
+        streams = dict(post=poses, anchor=poses, inertial=poses, tracking=poses)
+        clocks = np.array([[100, 0, 0], [110, 0, 0], [120, 1, 1]])
+        moving = np.array([False, True, True])
+        times = np.array([100, 110, 120])
+        score = motion_effects(clocks, streams, times, moving, poses)
+        self.assertAlmostEqual(score["post"]["mean"], 85.)
+        self.assertEqual(score["tracking"]["rms"], 0.)
+        with self.assertRaises(AssertionError):
+            motion_effects(clocks, streams, times-1, moving, poses)
+
+
+class ProfileTests(unittest.TestCase):
+    def test_console_propagates_launch_and_parking_failures(self):
+        entry = _EXPERIMENTS/"surface-navigation"/"console.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trial = root/"experiments"/"surface-navigation"
+            sop = root/".agents"/"skills"/"dynanav-explore"/"scripts"
+            trial.mkdir(parents=True)
+            sop.mkdir(parents=True)
+            (sop/"dynanav_sop.py").write_text("import sys\nraise SystemExit(13 if 'unverified' in sys.argv[4] else 1)")
+            (trial/"decision_clock.py").write_text("raise SystemExit(2)")
+            for name, code, expected in (("failed", 7, 7), ("unparked", 0, 1), ("unverified", 0, 13)):
+                (trial/"drive.sh").write_text(f'mkdir -p "$1/$2"\nexit {code}\n')
+                result = subprocess.run(["bash", str(entry), str(root/"work"), name, "80", "native",
+                                         "-", "-", "-", "-", "-", "1"], cwd=root, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_frozen_transport_and_conflicting_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run/"configuration").mkdir()
+            profile = run/"input.json"
+            writer = _EXPERIMENTS/"surface-navigation"/"sensor_writer.xml"
+            profile.write_text(json.dumps(dict(control="tracking", sensor_writer=str(writer))))
+            helper = _EXPERIMENTS/"surface-navigation"/"launcher.sh"
+            command = """
+set -e
+RUN=$1
+SURFACE_PROFILE=$2
+TRUTH_POSE=$3
+BACKEND_POSE=$4
+CAPTURE_PREFIX=(timeout 10)
+source "$5"
+prepare_surface
+printf '%s\\n' "$SURFACE_CONTROL" "${CAPTURE_PREFIX[@]}"
+"""
+            def attempt(truth, backend):
+                return subprocess.run(["bash", "-c", command, "check", str(run), str(profile),
+                                       truth, backend, str(helper)], capture_output=True, text=True)
+
+            for a, b in (("true", "false"), ("false", "true")):
+                self.assertEqual(attempt(a, b).returncode, 2)
+            valid = attempt("false", "false")
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            target = run/"configuration"/writer.name
+            self.assertEqual(target.read_bytes(), writer.read_bytes())
+            self.assertEqual(valid.stdout.splitlines(), ["tracking", "timeout", "10", "env",
+                                                          "FASTRTPS_DEFAULT_PROFILES_FILE="+str(target)])
+            profile.write_text(json.dumps(dict(control="unknown")))
+            self.assertEqual(attempt("false", "false").returncode, 2)
+
+
+class AnchorTests(unittest.TestCase):
+    def test_cloud_uses_latest_available_past_anchor(self):
+        raw = pose_from_xyz_yaw([2., 3., 4.], .52)
+        target = pose_from_xyz_yaw([-3., 1., .3], -.7)
+        change = compute_backend_correction(target, raw)
+        history = {200:np.eye(4), 400:raw, 300:change}
+        self.assertIsNone(past_alignment(history, 199))
+        np.testing.assert_allclose(past_alignment(history, 299) @ raw, raw)
+        for stamp in (300, 399):
+            np.testing.assert_allclose(past_alignment(history, stamp) @ raw, target, atol=1.e-10)
+
+    def test_only_measured_backend_alignment(self):
+        check_alignment_topic("livo_post_vio", None)
+        check_alignment_topic(BACKEND_POSE_SOURCE, VIO)
+        for source, topic in (("simulation_truth", VIO), (BACKEND_POSE_SOURCE, "relative"),
+                              (BACKEND_POSE_SOURCE, "/dynanav/truth/control_odometry")):
+            with self.assertRaises(ValueError):
+                check_alignment_topic(source, topic)
+
+    def test_cold_or_expired_anchor_does_not_refresh(self):
+        self.assertTrue(recent_anchor(-5000, 0))
+        self.assertTrue(recent_anchor(250_000_000, 500_000_000))
+        for sim, wall in ((-5_000_000, 0), (250_000_001, 1), (0, -1), (50_000_000, 500_000_001)):
+            self.assertFalse(recent_anchor(sim, wall))
+
+    def test_flat_goal_does_not_extrapolate_tilt(self):
+        change = pose_from_xyz_yaw([-.02, .014, -.263])
+        change[:3, :3] = Rotation.from_euler("xy", [.0124, .0089]).as_matrix()
+        goal = level_target([.48, 8.47], -.039, change)
+        expected = np.linalg.inv(change) @ np.r_[goal, 1.]
+        np.testing.assert_allclose(expected[:2], [.48, 8.47])
+        self.assertAlmostEqual(goal[2], -.039)
+        self.assertLess((change @ [.48, 8.47, -.032, 1.])[2], -.18)
+        np.testing.assert_allclose(level_target([2., 7.], -.2, np.eye(4)), [2., 7., -.2])
+
+    def test_pause_after_settled_idle_only(self):
+        sample = dict(status="idle", pose=dict(fresh=True), command=dict(last_request=[0., 0., 0.]),
+                      waypoints=dict(active_seq=None, queued=0))
+        self.assertTrue(idle(sample))
+        for update in (dict(status="tracking"), dict(waypoints=dict(active_seq=6, queued=0)),
+                       dict(waypoints=dict(active_seq=None, queued=2)), dict(pose=dict(fresh=False)),
+                       dict(command=dict(last_request=[.01, 0., 0.]))):
+            self.assertFalse(idle(dict(sample, **update)))
+
+
+class MeasurementTests(unittest.TestCase):
+    def test_arrival_lag_compares_only_already_seen_imu(self):
+        imu = np.array([[2, 10], [900000004, 20], [2100000000, 40]])
+        clocks = np.array([[2, 1], [4, 10], [4, 30]])
+        result = relative_age(imu, clocks)
+        self.assertEqual(result["over_800ms"], 1)
+        self.assertEqual(result["early"], 1)
+        self.assertEqual(result["before_start"], 1)
+        self.assertAlmostEqual(result["relative_ms"]["peak"], 900.)
+
+    def test_actual_planner_alignment_is_causal(self):
+        with tempfile.TemporaryDirectory() as f:
+            root = Path(f)
+            box = root/"capture"/"interactive"
+            box.mkdir(parents=True)
+            (root/"survey").mkdir()
+            (box/"planner_worker_parameters.json").write_text(
+                json.dumps(dict(vio_topic="/measured/control", alignment_topic="/measured/anchor")))
+            pose = pose_from_xyz_yaw([.1, -.2, .4], yaw_rad=.01)
+            np.savez(root/"survey"/"stream.npz", stamp_ns=[5], post=[np.eye(4)], anchor=[pose])
+            (box/"planner_alignment.jsonl").write_text(json.dumps(
+                dict(stamp_ns=5, transform=pose.tolist(), source="raw", target="world", child="imu")))
+            log = box/"planner_scan_alignment.jsonl"
+            log.write_text(json.dumps(dict(stamp_ns=7, anchor_ns=5)))
+            self.assertEqual(planner_alignment(root, root, "tracking")["pairs"], 1)
+            for stamp, origin in ((3, 5), (7, 6)):
+                log.write_text(json.dumps(dict(stamp_ns=stamp, anchor_ns=origin)))
+                with self.assertRaises(ValueError):
+                    planner_alignment(root, root, "tracking")
+
+
+class ScoringTests(unittest.TestCase):
+    def test_control_time_and_measurement_time_are_different(self):
+        truth = TruthTrajectory(np.array([0., 1.]), np.array([[0., 0., 0.], [1., 0., 0.]]),
+                                Rotation.identity(2))
+        times = np.array([.2, .3, .4])
+        poses = truth.interpolate(times)
+        stream = dict(stamp_ns=np.rint(times*1.e9).astype(np.int64), poses=poses)
+        q = [dict(current_sim_s=s+.15, odom_stamp_s=s, aligned_position_xyz_m=[s, 0., 0.],
+                  reason="pct_scan_cruise", phase="cruise", aligned_yaw_rad=0.) for s in times]
+        result = control_stats(q, stream, truth, np.eye(4), np.eye(4))
+        self.assertAlmostEqual(result["moving_mm"]["rms"], 150.)
+        self.assertAlmostEqual(result["stamp_time_mm"]["rms"], 0.)
+        peer = dict(stream, poses=truth.interpolate(times+.02))
+        matched = control_stats(q, stream, truth, np.eye(4), np.eye(4), peer)
+        self.assertAlmostEqual(matched["peer"]["moving_mm"]["rms"], 130.)
+        self.assertEqual(matched["peer"]["fraction_lower_moving"], 1.)
+        q[0]["aligned_yaw_rad"] = .1
+        with self.assertRaises(AssertionError):
+            control_stats(q, stream, truth, np.eye(4), np.eye(4))
+
+    def test_heading_and_clear_intervals(self):
+        poses = np.array([pose_from_xyz_yaw([0., 0., 0.], v) for v in (np.pi-.01, .25-np.pi)])
+        self.assertAlmostEqual(heading_errors(poses[:1], poses[1:])[0], np.degrees(.26))
+        rows = [dict(phase="yaw" if i < 6 else "idle", current_sim_s=i*.1, reason="test", stage=0,
+                     target_yaw_rad=0., aligned_yaw_rad=0., rotation_space=dict(status=status))
+                for i, status in enumerate(["clear", "clear", "unknown", "clear", "clear", "clear", "clear"])]
+        actions = segment_times(rows)
+        events = [dict(event="yaw_accepted", seq=5, completion=dict(yaw_completion_tolerance_rad=.1)),
+                  dict(event="yaw_failed", seq=5, yaw_error_rad=0.)]
+        describe_actions(actions, events, rows)
+        self.assertAlmostEqual(actions[0]["close_clear_s"], .3)
+        self.assertAlmostEqual(actions[0]["clear_fraction"], 5/6)
+        with self.assertRaises(ValueError):
+            describe_actions(actions, events[:1], rows)
+
+    def test_cancelled_segment_is_never_reached(self):
+        rows = [dict(phase=k, current_sim_s=s, stage=0, reason="test", command=[0., 0., 0.])
+                for k, s in (("planning", .1), ("brake", .2), ("terminal", .4))]
+        events = [dict(event="action_cancelled", seq=11, action="goto", reason="operator_stop")]
+        steps = segment_times(rows)
+        describe_actions(steps, events, rows)
+        self.assertEqual(steps[0]["result"], "action_cancelled")
+        self.assertAlmostEqual(sum(steps[0]["seconds"].values()), .3)
+        self.assertEqual(steps[0]["failure"], "operator_stop")
+
+    def test_reject_nearest_or_wrong_topic(self):
+        poses = np.tile(np.eye(4), (2, 1, 1))
+        with self.assertRaises(ValueError):
+            measured_positions(np.array([15, 25]), poses, [24], [[0., 0., 0.]])
+        with self.assertRaises(AssertionError):
+            measured_positions(np.array([15, 25]), poses, [25], [[.001, 0., 0.]])
+
+    def test_stationary_decision_time_is_separate(self):
+        rows = [dict(phase=k, current_sim_s=s, stage=0, reason="test")
+                for k, s in zip(("idle", "planning", "cruise", "brake", "idle", "yaw", "idle"),
+                                (0., 4., 5., 6., 7., 30., 40.))]
+        self.assertEqual([v["elapsed_s"] for v in segment_times(rows)], [3., 10.])
+
+    def test_weak_support_is_not_a_single_continuous_interval(self):
+        trace = np.array([(100, "support"), (200, "worse"), (300, "support"), (400, "support")],
+                         dtype=[("stamp", "i8"), ("state", "U10")])
+        self.assertEqual([v["count"] for v in intervals(trace, "support")], [1, 2])
+
+    def test_first_pose_conversion_does_not_use_later_truth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)/"model"
+            query = Path(tmp)/"query"
+            s = pose_from_xyz_yaw([.3, -2., .1], .47)
+            t = pose_from_xyz_yaw([1.3, 2., -.1], 1.2)
+            for path, pose in ((source, s), (query, t)):
+                (path/"scoring").mkdir(parents=True)
+                np.savez(path/"scoring"/"truth.npz", anchor=pose)
+            np.testing.assert_allclose(common_pose(query, source) @ s, t, atol=1.e-12)

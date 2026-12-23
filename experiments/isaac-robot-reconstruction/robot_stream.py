@@ -143,6 +143,16 @@ def write_archive_rays(paths, rows, sensors, out, train, idx, test, T_cb, lever)
                 sample_rays=sum(rows[i]["ray_count"] for i in train))
 
 
+def select_views(post, idx, budget, test_count):
+    """由原生位姿与后端关键帧编号选择固定训练和留出时刻。"""
+    all_indices = np.arange(len(post))
+    if budget + test_count > len(post) or test_count > len(post)-len(idx):
+        raise ValueError("本段有效观测不足以划分训练和留出集")
+    test = distributed(post, np.setdiff1d(all_indices, idx), test_count)
+    train = distributed(post, np.setdiff1d(all_indices, test), budget)
+    return train, test
+
+
 def survey(mission, sensors, out, region, budget, test_count, archive=None):
     """先构建录包和最终地图共有的数据。指定归档时额外构建原生去畸变对照。"""
     if archive is not None:
@@ -178,11 +188,7 @@ def survey(mission, sensors, out, region, budget, test_count, archive=None):
     np.testing.assert_allclose(T_cb[:3, :3], mount["camera_optical_R_from_IMU"], atol=1.e-9)
     np.testing.assert_allclose(T_cb[:3, 3], mount["camera_optical_translation_from_IMU"], atol=1.e-9)
     lever = np.asarray(mount["lidar_translation_in_IMU"])
-    all_indices = np.arange(len(stamps))
-    if budget + test_count > len(stamps) or test_count > len(stamps)-len(idx):
-        raise ValueError("本段有效观测不足以划分训练和留出集")
-    test = distributed(stages["post"], np.setdiff1d(all_indices, idx), test_count)
-    train = distributed(stages["post"], np.setdiff1d(all_indices, test), budget)
+    train, test = select_views(stages["post"], idx, budget, test_count)
     out.mkdir(parents=True)
     np.savez(out / "stream.npz", stamp_ns=stamps, image_ns=images, kf=idx, train=train, test=test,
              T_cb=T_cb, lever=lever, **stages)

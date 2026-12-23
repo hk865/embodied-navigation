@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 仅调整两个大消息话题可靠补发的心跳周期。输入源频率、测量内容及接收队列保持原样。 -->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <publisher profile_name="/dynanav/camera">
+      <times><heartbeatPeriod><sec>0</sec><nanosec>50000000</nanosec></heartbeatPeriod></times>
+    </publisher>
+    <publisher profile_name="/dynanav/lidar_rtx/complete_scan">
+      <times><heartbeatPeriod><sec>0</sec><nanosec>50000000</nanosec></heartbeatPeriod></times>
+    </publisher>
+  </profiles>
+</dds>

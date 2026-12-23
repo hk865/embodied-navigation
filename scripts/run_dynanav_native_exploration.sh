@@ -6,9 +6,11 @@ set -Eeo pipefail
 for argument in "$@"; do
     if [[ "$argument" == --help || "$argument" == -h ]]; then
         cat <<'EOF'
-Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--reconstruction-frames COUNT] [--shutdown-grace-s SECONDS]
+Usage: run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--backend-pose] [--truth-pose] [--with-slam-observer] [--scan-prefix INSTALL_DIRECTORY] [--isaac-root DIRECTORY] [--pct-max-grid-cells COUNT] [--local-map-window-s SECONDS] [--local-map-radius-m METERS] [--local-recovery-window-s SECONDS] [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--experiment-config JSON_PATH] [--livo-config YAML_PATH] [--backend-config JSON_PATH] [--surface-profile JSON_PATH] [--reconstruction-frames COUNT] [--shutdown-grace-s SECONDS]
 
 Defaults:
+  --surface-profile JSON_PATH
+                   实验用冻结面定位配置，control 可取 native、anchor、tracking 或 inertial。与真值和旧后端控制互斥。
   --reconstruction-frames COUNT
                    限量保存原生逐束重建输入到 observer/reconstruction，不改变定位关键帧节奏，需支持该参数的前端。
   --shutdown-grace-s SECONDS
@@ -43,6 +45,9 @@ ISAAC_ROOT="$HOME/isaacsim"
 SCAN_PREFIX="${SCAN_PREFIX:-$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install}"
 LIVO_CONFIG="configs/simulation/dynanav/fastlivo_livo.yaml"
 BACKEND_CONFIG="configs/localization_mapping/slam_combined_lidar_gravity_ba.json"
+SURFACE_PROFILE=""
+EXPERIMENT_PROFILE=""
+SURFACE=""
 RECONSTRUCTION_FRAMES=0
 EXTRA_CAPTURE_ARGS=()
 EXTRA_PLANNER_ARGS=()
@@ -63,15 +68,16 @@ while (($#)); do
         --scan-prefix)
             (($# >= 2)) || { echo "Missing value for --scan-prefix"; exit 2; }
             SCAN_PREFIX=$2; shift 2 ;;
-        --isaac-root|--experiment-config|--livo-config|--backend-config)
+        --isaac-root|--experiment-config|--livo-config|--backend-config|--surface-profile)
             (($# >= 2)) || { echo "Missing value for $1"; exit 2; }
             input_path=$2
             [[ "$input_path" = /* ]] || input_path="$CALLER_PWD/$input_path"
             case "$1" in
                 --isaac-root) ISAAC_ROOT=$input_path ;;
+                --surface-profile) SURFACE_PROFILE=$input_path ;;
                 --experiment-config)
                     [[ -f "$input_path" ]] || { echo "Experiment config not found: $input_path"; exit 2; }
-                    EXTRA_CAPTURE_ARGS+=(--experiment "$input_path") ;;
+                    EXPERIMENT_PROFILE=$input_path ;;
                 --livo-config)
                     [[ -f "$input_path" ]] || { echo "LIVO config not found: $input_path"; exit 2; }
                     LIVO_CONFIG=$input_path ;;
@@ -136,6 +142,7 @@ fi
 if $TRUTH_POSE && $BACKEND_POSE; then
     echo "--truth-pose and --backend-pose are mutually exclusive"; exit 2
 fi
+[[ -z "$SURFACE_PROFILE" ]] || source experiments/surface-navigation/launcher.sh
 RUN_SLAM=true
 if $TRUTH_POSE && ! $WITH_SLAM_OBSERVER; then
     RUN_SLAM=false
@@ -177,6 +184,10 @@ if pgrep -f '^([^[:space:]]*/kit/python/bin/python3|[^[:space:]]*/kit/kit|[^[:sp
 fi
 # Freeze run logging config; SLAM YAML/JSON configs are copied whenever SLAM runs.
 mkdir "$RUN/configuration"
+if [[ -n "$EXPERIMENT_PROFILE" ]]; then
+    cp -- "$EXPERIMENT_PROFILE" "$RUN/configuration/experiment.json"
+    EXTRA_CAPTURE_ARGS+=(--experiment "$RUN/configuration/experiment.json")
+fi
 printf '%s\n' '{"head_bytes":4194304,"tail_bytes":29360128,"error_head_bytes":4194304,"error_tail_bytes":12582912}' \
     > "$RUN/configuration/capture_log.json"
 if $RUN_SLAM; then
@@ -196,6 +207,7 @@ fi
 export PYTHONPATH="$BUILD/install/ros/lib/python3.12/site-packages:$PYTHONPATH"
 export LD_LIBRARY_PATH="$BUILD/install/ros/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export AMENT_PREFIX_PATH="$BUILD/install/ros${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
+[[ -z "$SURFACE_PROFILE" ]] || prepare_surface
 source "$BUILD/capture_message_env.sh"
 PIDS=(); CAP=""
 owned_child_running() {
@@ -467,25 +479,17 @@ if $TRUTH_POSE; then
         --pose-source simulation_truth
         --cloud-semantics lio_deskewed_map
     )
-elif $BACKEND_POSE; then
-    CAPTURE_POSE_SOURCE="backend_corrected"
-    CAPTURE_ODOM_TOPIC="/dynanav/backend/corrected_odometry"
-    PLANNER_POSE_ARGS=(
-        --pose-source backend_corrected
-        --vio-topic /dynanav/backend/corrected_odometry
-        --raw-vio-topic /dynanav/rtx_livo/post_vio_odometry
-    )
-    MAP_SOURCE_ARGS=(
-        --cloud-topic /dynanav/rtx_livo/cloud_registered_full
-        --odometry-topic /dynanav/rtx_livo/aft_mapped_to_init
-        --pose-source lio_estimate
-        --cloud-semantics lio_deskewed_map
-        --binary-prefix "$BUILD"
-    )
 else
-    CAPTURE_POSE_SOURCE="livo_post_vio"
-    CAPTURE_ODOM_TOPIC="/dynanav/rtx_livo/post_vio_odometry"
-    PLANNER_POSE_ARGS=()
+    if $BACKEND_POSE; then
+        CAPTURE_POSE_SOURCE="backend_corrected"
+        CAPTURE_ODOM_TOPIC="/dynanav/backend/corrected_odometry"
+        PLANNER_POSE_ARGS=(--pose-source backend_corrected --vio-topic "$CAPTURE_ODOM_TOPIC"
+                           --raw-vio-topic /dynanav/rtx_livo/post_vio_odometry)
+    else
+        CAPTURE_POSE_SOURCE="livo_post_vio"
+        CAPTURE_ODOM_TOPIC="/dynanav/rtx_livo/post_vio_odometry"
+        PLANNER_POSE_ARGS=()
+    fi
     MAP_SOURCE_ARGS=(
         --cloud-topic /dynanav/rtx_livo/cloud_registered_full
         --odometry-topic /dynanav/rtx_livo/aft_mapped_to_init
@@ -579,6 +583,7 @@ if $RUN_SLAM; then
         exit "$SIGNAL_RECEIVED"
     fi
 fi
+[[ -z "$SURFACE_PROFILE" ]] || launch_surface
 # Default mode renders sensor physics only (no truth passed to planner/follower);
 # --truth-pose explicitly publishes /dynanav/truth/* for SLAM-free PCT+SCAN verification.
 /usr/bin/python3 scripts/run_with_bounded_log.py \
@@ -595,7 +600,7 @@ CAP=$!; PIDS=("$CAP" "${PIDS[@]}")
 printf '%s\n' "${PIDS[@]}" > "$RUN/owned_pids.txt"
 for _ in $(seq 1 900); do
     if $RUN_SLAM; then
-        for pid in "$OBS" "$BACKEND"; do
+        for pid in "$OBS" "$BACKEND" ${SURFACE:+"$SURFACE"}; do
             owned_child_running "$pid" || { echo "Owned dependency exited during capture startup: $pid"; exit 7; }
         done
     fi

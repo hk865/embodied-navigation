@@ -224,6 +224,19 @@ def apply_matrix_to_pose(pose, transform):
     )
 
 
+def check_alignment_topic(source, topic):
+    """固定面锚点只用于实测修正模式。拒绝相对名称和真值命名空间。"""
+    if topic is not None and (source != BACKEND_POSE_SOURCE or not topic.startswith('/')
+                              or topic.startswith('/dynanav/truth/')):
+        raise ValueError('alignment_topic_requires_measured_backend_pose')
+
+
+def past_alignment(history, stamp):
+    """匹配收到的最新历史锚点。乱序补发的未来位姿不能反向修正旧扫描。"""
+    key = max((t for t in history if t <= stamp), default=None)
+    return None if key is None else history[key]
+
+
 def compute_backend_correction(backend_pose_mat, raw_vio_pose_mat):
     """Compute C = T_world_odom such that T_world_body = C @ T_odom_body."""
     return np.asarray(backend_pose_mat, dtype=float) @ np.linalg.inv(np.asarray(raw_vio_pose_mat, dtype=float))
@@ -468,6 +481,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
     lio_topic = getattr(args, 'lio_topic', LIO)
     vio_topic = getattr(args, 'vio_topic', VIO)
     raw_vio_topic = getattr(args, 'raw_vio_topic', VIO)
+    alignment_topic = getattr(args, 'alignment_topic', None)
+    check_alignment_topic(pose_source, alignment_topic)
     local_map_window_s = float(getattr(args, 'local_map_window_s', 0.0) or 0.0)
     local_map_radius_m = float(getattr(args, 'local_map_radius_m', 0.0) or 0.0)
     local_recovery_window_s = float(getattr(args, 'local_recovery_window_s', 30.0) or 0.0)
@@ -487,13 +502,16 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         raise ValueError(f'{pose_source} mode must not consume /dynanav/truth/* topics')
     rclpy.init()
     node = Node('dynanav_pct_scan_worker')
+    cloud_transform = ('fixed_map_per_scan' if alignment_topic
+                       else 'backend_rigid_correction' if is_backend_pose else 'none_already_world')
     velocity_policy = dict(
         source=('simulation_truth_pose_window' if pose_source == TRUTH_POSE_SOURCE
                 else 'backend_corrected_pose_window' if is_backend_pose
                 else 'post_vio_pose_window'),
         window_s=0.5, reset_gap_s=0.25,
         frame=(TRUTH_FRAME_ID if pose_source == TRUTH_POSE_SOURCE
-               else 'backend_map' if is_backend_pose
+               else 'estimator_map' if alignment_topic == raw_vio_topic
+               else 'surface_map' if alignment_topic else 'backend_map' if is_backend_pose
                else 'estimator_map'),
         input_topic=vio_topic,
         raw_odometry_twist_used=False)
@@ -502,6 +520,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         pose_source=pose_source, cloud_topic=cloud_topic,
         lio_topic=lio_topic, vio_topic=vio_topic,
         raw_vio_topic=(raw_vio_topic if is_backend_pose else None),
+        alignment_topic=alignment_topic,
         local_map_window_s=local_map_window_s,
         local_map_radius_m=local_map_radius_m,
         local_recovery_window_s=local_recovery_window_s,
@@ -652,12 +671,19 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             minimum_cloud_stamp_ns=min_cloud_ns)
         rotation_pub.publish(String(data=json.dumps(query, allow_nan=False)))
 
+    fixed_alignments = OrderedDict()
+    align_log = (mailbox/'planner_alignment.jsonl').open('a', buffering=1) if alignment_topic else None
+
+    scan_log = (mailbox/'planner_scan_alignment.jsonl').open('a', buffering=1) if alignment_topic else None
+
     def update_backend_correction():
         if not is_backend_pose:
             return
         b_msgs, r_msgs = backend_state['backend_msgs'], backend_state['raw_vio_msgs']
         for stamp in sorted(set(b_msgs).intersection(r_msgs)):
             b_msg, r_msg = b_msgs.pop(stamp), r_msgs.pop(stamp)
+            if alignment_topic and b_msg.child_frame_id != r_msg.child_frame_id:
+                raise ValueError('alignment_child_frame_mismatch')
             C_new = compute_backend_correction(
                 odom_pose_to_matrix(b_msg.pose.pose),
                 odom_pose_to_matrix(r_msg.pose.pose),
@@ -666,7 +692,16 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 continue
             backend_state['frame_id'] = b_msg.header.frame_id
             backend_state['correction'] = C_new
-            if not backend_state['ready']:
+            if alignment_topic:
+                # 独立冻结面的过去位姿不变。每幅新点云只使用它当时可见的修正。
+                fixed_alignments[stamp] = (stamp, C_new, r_msg.header.frame_id, b_msg.header.frame_id,
+                                           b_msg.child_frame_id)
+                align_log.write(json.dumps(dict(stamp_ns=stamp, source=r_msg.header.frame_id,
+                    target=b_msg.header.frame_id, child=b_msg.child_frame_id, transform=C_new.tolist())) + '\n')
+                if len(fixed_alignments) > 128:
+                    del fixed_alignments[min(fixed_alignments)]
+                backend_state['ready'] = True
+            elif not backend_state['ready']:
                 backend_state['applied_correction'] = C_new
                 backend_state['ready'] = True
             else:
@@ -684,6 +719,13 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
     def raw_vio_odometry(message):
         stamp = message_stamp_ns(message)
         backend_state['raw_vio_msgs'][stamp] = message
+        if alignment_topic == raw_vio_topic:
+            backend_state['backend_msgs'][stamp] = message
+        update_backend_correction()
+        pair()
+
+    def alignment(message):
+        backend_state['backend_msgs'][message_stamp_ns(message)] = message
         update_backend_correction()
         pair()
 
@@ -702,7 +744,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             velocity_history.clear()
             state['body_pose'] = None
             return
-        if is_backend_pose:
+        if is_backend_pose and alignment_topic in (None, vio_topic):
             backend_state['backend_msgs'][stamp] = message
             update_backend_correction()
         state['vio'] = message
@@ -760,8 +802,16 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                 verify_deskew_marker(raw['curvature'])
                 xyz = np.column_stack([raw['x'], raw['y'], raw['z']]).astype(float)
                 if is_backend_pose:
-                    C = backend_state['applied_correction']
-                    target_frame = backend_state['frame_id']
+                    if alignment_topic:
+                        link = past_alignment(fixed_alignments, stamp)
+                        if link is None:
+                            continue
+                        anchor_stamp, C, source, target_frame, child = link
+                        if (source, child) != (pose.header.frame_id, pose.child_frame_id):
+                            raise ValueError('scan_alignment_frame_mismatch')
+                    else:
+                        C = backend_state['applied_correction']
+                        target_frame = backend_state['frame_id']
                     xyz = apply_rigid_transform_points(xyz, C)
                     pose = deepcopy(pose)
                     apply_matrix_to_pose(pose.pose.pose, C)
@@ -775,6 +825,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     continue
                 source_interval[0] = stamp if source_interval[0] is None else source_interval[0]
                 source_interval[1] = stamp
+                if alignment_topic:
+                    scan_log.write(json.dumps(dict(stamp_ns=stamp, anchor_ns=anchor_stamp))+'\n')
                 state['pair'] = (cloud, pose)
                 if state['child'] is not None:
                     # Native GridMap is latest-pose based, not message-filter synchronized.
@@ -953,7 +1005,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     local_map_radius_m=local_map_radius_m,
                     sampling='latest_actual_measured_point_per_voxel',
                     pairing='exact_integer_nanoseconds',
-                    transform=('backend_rigid_correction' if is_backend_pose else 'none_already_world')))
+                    transform=cloud_transform))
                 def write_snapshot(pts=pts, stamps=stamps, traj=traj,
                                    lio_stamps=lio_stamps, lio_poses=lio_poses, prov=prov):
                     tmp = mailbox / 'planner_measured_map.tmp.npz'
@@ -1016,7 +1068,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                              map_frame=map_frames[0], child_frame=map_frames[1],
                              source_interval_ns=list(source_interval), cloud_voxel_m=.08,
                              local_map_window_s=local_map_window_s, local_map_radius_m=local_map_radius_m,
-                             transform=('backend_rigid_correction' if is_backend_pose else 'none_already_world'),
+                             transform=cloud_transform,
                              pairing='exact_integer_nanoseconds',
                              support_offset_kind='configured_mount_assumption_not_measured_floor'),
                         recent_points,
@@ -1106,12 +1158,17 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         subscriptions.append(
             node.create_subscription(Odometry, raw_vio_topic, raw_vio_odometry, qos_profile_sensor_data)
         )
+        if alignment_topic and alignment_topic not in (vio_topic, raw_vio_topic):
+            subscriptions.append(node.create_subscription(Odometry, alignment_topic, alignment, qos_profile_sensor_data))
     timer = node.create_timer(0.05, poll)
     try:
         rclpy.spin(node)
     finally:
         if state['child']:
             state['child'].close()
+        if align_log is not None:
+            align_log.close()
+            scan_log.close()
         plan_coordinator.shutdown(wait=True)
         snapshot_pool.shutdown(wait=True, cancel_futures=True)
         node.destroy_node()
@@ -1142,6 +1199,7 @@ def main(argv=None):
         help='Same-stage Odometry topic paired with the deskewed cloud')
     parser.add_argument('--vio-topic', default=VIO,
         help='High-rate Odometry topic driving pose-window body pose/velocity')
+    parser.add_argument('--alignment-topic', help='固定面下与原始视觉后里程计同时间戳的锚点话题')
     parser.add_argument('--raw-vio-topic', default=VIO,
         help='Raw frontend Odometry topic paired with backend corrected odometry to derive C = T_world_odom')
     parser.add_argument('--local-map-window-s', type=float, default=0.0,
@@ -1173,6 +1231,10 @@ def main(argv=None):
     if args.pose_source != TRUTH_POSE_SOURCE and any(
             t.startswith('/dynanav/truth/') for t in (args.cloud_topic, args.lio_topic, args.vio_topic, args.raw_vio_topic)):
         parser.error(f'{args.pose_source} --pose-source must not subscribe to /dynanav/truth/* topics')
+    try:
+        check_alignment_topic(args.pose_source, args.alignment_topic)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.build_scan:
         build_scan(Path(args.scan_prefix).resolve().parent)
     if not args.build_only:

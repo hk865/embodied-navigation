@@ -87,7 +87,10 @@ def pose_input(message):
     return pose_transform([p.x, p.y, p.z], [q.w, q.x, q.y, q.z])
 
 
-def extract(bag, out):
+def extract(bag, out, *, image_stamps=None, scan_ends=None):
+    """复核所有原始扫描，可按事先选定的时刻物化图像和束，避免逐帧复制整包。"""
+    from nav_msgs.msg import Odometry
+
     rgb = out / "rgb"
     rgb.mkdir(parents=True)
     (out/"raw").mkdir()
@@ -99,19 +102,21 @@ def extract(bag, out):
         stamp = message_stamp_ns(msg.cloud if topic == COMPLETE_SCAN_TOPIC else msg)
         stamps[topic].append(stamp)
         if topic == COMPLETE_SCAN_TOPIC:
-            unpack_scan(msg, out/"raw")
+            if scan_ends is None or msg.source_end_ns in scan_ends:
+                unpack_scan(msg, out/"raw")
             scans.append(dict(stamp=stamp, seq=msg.sequence, session=msg.session_id,
                               start=msg.source_start_ns, end=msg.source_end_ns,
                               native_frame=msg.native_frame_id, points=msg.cloud.width,
                               sha256=sha256(msg.cloud.data).hexdigest()))
         elif topic == "/dynanav/camera":
-            pixels = rgb_pixels(msg)
-            Image.fromarray(pixels).save(rgb / f"{stamp}.png", compress_level=1)
+            if image_stamps is None or stamp in image_stamps:
+                pixels = rgb_pixels(msg)
+                Image.fromarray(pixels).save(rgb / f"{stamp}.png", compress_level=1)
         elif topic == "/dynanav/camera_info":
             calibrations.add((msg.width, msg.height, *map(float, msg.k)))
         elif topic == "/dynanav/imu":
             imu.append(imu_sample(msg))
-        elif topic.endswith(("odometry", "aft_mapped_to_init")):
+        elif isinstance(msg, Odometry):
             odom[topic].append(pose_input(msg))
     for topic, poses in odom.items():
         np.savez(out / (topic.split("/")[-1]+".npz"),

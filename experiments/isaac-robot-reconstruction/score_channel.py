@@ -17,7 +17,8 @@ from embodied_navigation.simulation.dynanav.capture.lidar import (
 )
 
 
-def assemble(evaluation, survey, sensors):
+def assemble(evaluation, survey, sensors, *, compare_replay=True):
+    """把留出测距转到曝光轴。仅已做独立复拍的实验才另算复拍残差。"""
     original = evaluation/"held"
     replay = evaluation/"blend"
     target = evaluation/"synchronized"
@@ -34,31 +35,34 @@ def assemble(evaluation, survey, sensors):
     transforms = camera @ data["T_cb"]
     ends = wire_ticks(data["stamp_ns"])
     ticks = ends+COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
-    check = load_json(replay/"withheld.json")
+    check = load_json(replay/"withheld.json") if compare_replay else None
     poses, beams, comparisons = {}, {}, []
     total = 0
     for i in data["test"]:
         k = key(i)
         pose = exposure_pose(camera, i)
-        np.testing.assert_allclose(pose, check[k], rtol=0., atol=1.e-10)
+        if compare_replay:
+            np.testing.assert_allclose(pose, check[k], rtol=0., atol=1.e-10)
         z = convert_depth(read_depth(original, k), rays, pose, camera[i])
         if not cv2.imwrite(str(target/"depth"/(k+".png")), np.rint(z*1000.).astype(np.uint16)):
             raise OSError(f"深度写入失败 {k}")
-        reference = read_depth(replay, k)
-        total += int((reference > 0).sum())
-        mask = (reference > 0) & (z > 0)
-        comparisons.append(z[mask]-reference[mask])
+        if compare_replay:
+            reference = read_depth(replay, k)
+            total += int((reference > 0).sum())
+            mask = (reference > 0) & (z > 0)
+            comparisons.append(z[mask]-reference[mask])
         with np.load(sensors/"raw"/f"{ends[i]}.npz") as raw:
             sweep = align(raw, i, ticks, transforms, data["lever"], history @ data["T_cb"])
         write_beams(target/"laser"/(k+".npz"), data["T_cb"], sweep.points_lidar, sweep.ray_origins_lidar)
         beams[k] = camera[i].tolist()
         poses[k] = pose.tolist()
-    metrics = scores(np.concatenate(comparisons), total)
     atomic_write_json(target/"config.json", dict(instances=False, laser_poses="beam_poses.json"))
     atomic_write_json(target/"withheld.json", poses)
     atomic_write_json(target/"beam_poses.json", beams)
-    atomic_write_json(target/"replay.json", metrics, indent=2)
-    print(metrics)
+    if compare_replay:
+        metrics = scores(np.concatenate(comparisons), total)
+        atomic_write_json(target/"replay.json", metrics, indent=2)
+        print(metrics)
 
 
 def reference_control(evaluation, survey, sensors):

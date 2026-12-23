@@ -519,12 +519,17 @@ def run_capture(config):
                 "video_frames": stream.video_frames,
             }
 
+        # PCT 仅在显式交互实验中复用原生暂停邮箱，避免等人读图时继续采集和积分。
+        controller = getattr(tracker, "controller_name", None)
+        mailbox_enabled = controller == "native_route" or (
+            controller == "pct_global_scan_local" and config.experiment.get("interactive_pause") is True
+        )
         pause_gate = (FilePause(
             tracker.mailbox,
             journal=lambda row: receipts.journal("simulation_pause.jsonl", row),
             snapshot=pause_counters,
             status_write=RuntimeTelemetry().atomic,
-        ) if getattr(tracker, "controller_name", None) == "native_route" else None)
+        ) if mailbox_enabled else None)
 
         iterations = (count() if config.experiment.get("duration_s", 0) is None
                       else range(int(os.environ.get("PROBE_STEPS", "4400"))))
