@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and build patched FAST-LIVO2 (dynanav_sensor_msgs, core, ros, optional tests)."""
+"""暂存并构建带补丁的 FAST-LIVO2 消息、核心、ROS 入口和可选原生测试。"""
 
 from __future__ import annotations
 
@@ -26,8 +26,10 @@ CORE_TEST_TARGETS = (
     "test_dynanav_same_pair",
     "test_dynanav_complete_scan",
     "test_surface_lifecycle",
+    "test_degeneracy_guard",
+    "test_local_feedback",
 )
-CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan|surface_lifecycle)_native$"
+CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan|surface_lifecycle|degeneracy_guard|local_feedback)_native$"
 
 
 def _run(cmd: list[str], env: dict[str, str]) -> None:
