@@ -15,7 +15,7 @@ from embodied_navigation.localization_mapping.midterm_map.stream_metrics import 
     MAX_AGE_NS, TRACKING, check_stream, poses, stats,
 )
 from m3dgr_metrics import Reference
-from matrix import CASES, save
+from matrix import NO_BA, prefix, save
 
 
 def final_poses(t, online, updates):
@@ -47,6 +47,32 @@ def sensor_times(source, meta):
     return {k: np.asarray(v, dtype=np.int64) for k, v in parsed.items()}
 
 
+def verify_publication(case, events, time, correction, online, final, swapped):
+    """从逐帧状态重算每个关键帧的许可，验证换根与坐标修订版本彼此独立。"""
+    guarded = np.array([time["activated"][max(0, j-4):j+1].any() for j in range(0, len(time), 5)])
+    np.testing.assert_array_equal(events["guarded"], guarded)
+    low_rank = (events["minimum"] < 400.) | (events["ratio"] < .008)
+    blocked = guarded | low_rank | (events["weak"] != 0) | (events["ba_accepted"] == 0)
+    np.testing.assert_array_equal(events["blocked"], blocked)
+    np.testing.assert_array_equal(events["geometry_revision"], np.cumsum(events["ba_accepted"]))
+    np.testing.assert_array_equal(events["applied_revision"][swapped], events["geometry_revision"][swapped])
+    assert not np.any(swapped & blocked)
+    pure = case in ("geometry", "combined_fixed")
+    np.testing.assert_array_equal(events["retained"], (~blocked) & (not pure))
+    if pure:
+        np.testing.assert_array_equal(correction, np.broadcast_to(np.eye(4), correction.shape))
+        np.testing.assert_allclose(final, online, atol=1e-9, rtol=0)
+    # 每次未修订的时刻必须精确沿用上一版。弱帧的历史输出同样不可回写。
+    frozen = np.ones(len(time), bool)
+    frozen[::5] = events["retained"] == 0
+    prior = np.concatenate([np.eye(4)[None], correction[:-1]])
+    np.testing.assert_array_equal(correction[frozen], prior[frozen])
+    np.testing.assert_allclose(final[::5][blocked], online[::5][blocked], atol=1e-9, rtol=0)
+    return dict(guard_intervals=int(guarded.sum()), blocked=int(blocked.sum()),
+                geometry_revisions=int(events["ba_accepted"].sum()),
+                low_rank=int((low_rank & (events["ba_accepted"] != 0)).sum()))
+
+
 def read_case(path, case, sensors, reference):
     """核验产物摘要和同戳配对，基线不执行 BA，最终位姿等于首发。"""
     receipt = load_json(path / "receipt.json")
@@ -73,7 +99,7 @@ def read_case(path, case, sensors, reference):
                    tail_images=images-first_camera-frames,
                    revisions=receipt["revisions"], swaps=0, swap_us=None, first_swap=None)
     final, events = online, None
-    if case not in ("native", "guard_only"):
+    if case not in NO_BA:
         events = np.genfromtxt(path / "events.txt", names=True, dtype=None, encoding="utf-8")
         updates = np.loadtxt(path / "revisions.txt", dtype=str)
         dates = updates[:, :2].astype(np.int64)
@@ -90,7 +116,10 @@ def read_case(path, case, sensors, reference):
         assert not events["reanchored"].any() and events["resident"].max() <= 37
         assert np.all((events["voxels"] > 0) == swapped) and events["voxels"].max() <= 128
         assert np.all(events["permit"][swapped]) and np.all((np.flatnonzero(swapped)+1) % 4 == 0)
-        np.testing.assert_array_equal(events["applied_revision"][swapped], events["pose_revision"][swapped])
+        if "geometry_revision" in events.dtype.names:
+            metrics.update(verify_publication(case, events, time, correction, online, final, swapped))
+        else:
+            np.testing.assert_array_equal(events["applied_revision"][swapped], events["pose_revision"][swapped])
         assert receipt["revisions"] == events["retained"].sum()
         metrics.update(swaps=int(swapped.sum()), roots=int(events["voxels"].sum()),
                        max_roots=int(events["voxels"].max()), invalidated=int(events["invalidated"].sum()),
@@ -134,27 +163,37 @@ def evaluate(root, paired=None):
     sensors = sensor_times(source, meta["inputs"])
     result = {}
     repeat = load_json(paired / "matched.json") if paired else {}
-    controls = (root / "guard_only").is_dir()
-    for case in (("guard_only",) if controls else CASES):
+    cases = meta.get("cases") or (("guard_only",) if (root / "guard_only").is_dir()
+                                  else ("native", "feedback", "dynamic", "combined"))
+    streams = {}
+    for case in cases:
         path = paired / str(repeat["attempt"]) if repeat.get("case") == case else root / case
         if path != root / case:
             assert Path(repeat["original"]) == root.resolve()
             assert sha256_file(path/"config.yaml") == sha256_file(root/case/"config.yaml")
         live, record = read_case(path, case, sensors, reference)
-        if controls:
-            result[case] = record
-            continue
-        if case == "native":
-            baseline = live
-        error = np.linalg.norm(live[:, :3, 3] - baseline[:, :3, 3], axis=1)
-        record["runtime"]["prefix_error_m"] = float(error[:16].max())
-        record["runtime"]["first_raw_difference"] = next(iter(np.flatnonzero(error > 0).tolist()), None)
-        if case in ("feedback", "dynamic"):
-            swap = record["runtime"]["first_swap"]
-            record["runtime"]["before_swap_m"] = float(error[:swap+1 if swap is not None else None].max())
+        if meta.get("expected_prefix") and path == root / case:
+            assert [list(row) for row in prefix(path, meta["prefix_length"])] == meta["expected_prefix"]
+            assert sha256_file(path / "receipt.json") == meta["attempts"][case][-1]["receipt_sha256"]
+        streams[case] = live
         result[case] = record
         print(root.name, case, *(record[k]["ate_m"] for k in ("online", "final")),
               record["online"].get("endpoint_translation_diff_m"), record["runtime"]["swaps"], flush=True)
+    # 两种发布模式不能影响局部几何与原生状态，整段而非仅首帧核验。
+    for a, b in (("geometry", "regularized"), ("combined_fixed", "combined")):
+        if a in streams and b in streams:
+            np.testing.assert_array_equal(streams[a], streams[b])
+            for key in ("swaps", "roots", "invalidated", "geometry_revisions"):
+                assert result[a]["runtime"][key] == result[b]["runtime"][key]
+    if "native" in streams:
+        for case, live in streams.items():
+            error = np.linalg.norm(live[:, :3, 3] - streams["native"][:, :3, 3], axis=1)
+            runtime = result[case]["runtime"]
+            runtime["prefix_error_m"] = float(error[:meta.get("prefix_length") or 16].max())
+            runtime["first_raw_difference"] = next(iter(np.flatnonzero(error > 0).tolist()), None)
+            if case in ("feedback", "dynamic", "geometry", "regularized"):
+                swap = runtime["first_swap"]
+                runtime["before_swap_m"] = float(error[:swap+1 if swap is not None else None].max())
     ref = source / ("truth.tum" if reference.rtk else "aruco.txt")
     save((paired or root) / "scores.json", dict(reference=sha256_file(ref), cases=result))
 
