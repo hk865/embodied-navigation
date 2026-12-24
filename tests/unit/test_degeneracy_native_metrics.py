@@ -89,6 +89,48 @@ class NativeTrajectoryMetricsTests(unittest.TestCase):
                     path.write_text("0 0 0 0 0 0 0 1\n" + row, encoding="utf-8")
                     metrics.load_online(path)
 
+    def test_causal_velocity_receipt_rejects_reuse_and_lookahead(self):
+        """前一窗的观测及晚于当前激光时刻的观测都不得支持该帧。"""
+        times = np.r_[0., .1, .2, .3, 193.2, 225.9]
+        rows = np.zeros(len(times), dtype=[(name, float) for name in
+                        "stamp x y z qx qy qz qw visual wheel".split()])
+        rows["stamp"] = times
+        rows["qw"] = 1
+        rows["x"] = times**2
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            np.savetxt(path / "forward.txt", [1, 0, 0])
+            for source in ("proprio", "visual"):
+                np.savetxt(path / (source + ".txt"), [[.1, .1, 0, 0, 1], [.2, .3, 0, 0, 1], [.31, .5, 0, 0, 1]])
+            rows["visual"][1:3] = 1.
+            out = native.corridor_window(rows, path)
+            self.assertEqual(out["visual"]["before"], 2)
+            self.assertAlmostEqual(out["visual"]["rmse"], 0.)
+            rows["visual"][3] = 1.
+            with self.assertRaisesRegex(ValueError, "过期或未来"):
+                native.corridor_window(rows, path)
+
+    def test_normalized_receipt_checks_weight_and_damping(self):
+        """核对相对谱分母及跨迭代融合标志，同时保留全量判别结果。"""
+        fields = "stamp x y z selected total early degenerate damped ms visual wheel mean_weight lambda_max lambda_min ratio length"
+        rows = np.zeros(3, dtype=[(name, float) for name in fields.split()])
+        rows["stamp"] = [0., 1., 2.]
+        rows["total"] = rows["selected"] = 8
+        rows["mean_weight"] = 2
+        rows["lambda_max"] = [32, 8, 4]
+        rows["lambda_min"] = 1
+        rows["ratio"] = [1/32, 1/16, 1/16]
+        rows["damped"][1:] = 1.
+        rows["wheel"][1:] = 1.
+        rows["visual"][:2] = 1.
+        out = native.summarize_frames(rows, rows, True)
+        self.assertEqual(out["damped_frames"], 2)
+        self.assertEqual(out["joint_frames"], 1)
+        self.assertNotIn("projected_frames", out)
+        rows["ratio"][0] = 1/16
+        with self.assertRaisesRegex(ValueError, "归一化"):
+            native.summarize_frames(rows, rows, True)
+
     def test_frame_accounting(self):
         """用全程点数之比，区分无约束、末轮退化与任一轮投影。"""
         rows = np.rec.fromrecords(

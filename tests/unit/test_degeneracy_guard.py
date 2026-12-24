@@ -439,6 +439,89 @@ class TestDalioDegeneracyGuard(unittest.TestCase):
         self.assertEqual(result.weak_sensitive_surface_ids, (1,))
         self.assertEqual(result.fine_voxel_keys, ((8, 16, 0),))
 
+    def test_relative_spectrum_cancels_population_variance_and_scene_scale(self):
+        """复制点、统一缩放方差、改变房间尺度均不能改变全量相对谱。"""
+        p, n = _make_six_wall_room()
+        cfg = DegeneracyGuardConfig(normalized=True)
+        ratios = []
+        for size, copies, var in ((1.0, 1, .01), (8.0, 4, 1.0), (0.5, 2, .1)):
+            points = np.tile(size * p, (copies, 1))
+            rows = _plane_jacobians(points, np.tile(n, (copies, 1)))
+            radii = np.linalg.norm(points, axis=1)
+            _, analysis = dalio_incremental_select(rows, None, var, cfg, point_ranges_m=radii)
+            self.assertAlmostEqual(analysis.scale_l0_m, np.median(radii))
+            self.assertTrue(analysis.early_stopped)
+            self.assertFalse(analysis.is_degenerate)
+            self.assertAlmostEqual(analysis.eigenvalues[0], np.linalg.eigvalsh(analysis.H_candidate)[0], places=8)
+            ratios.append(analysis.spectral_ratio)
+        np.testing.assert_allclose(ratios, ratios[0], rtol=1e-10)
+
+    def test_smooth_regularizer_retains_gradient_and_is_continuous(self):
+        """进入线附近额外精度与斜率平滑归零，弱向梯度和可观轴不丢失。"""
+        cfg = DegeneracyGuardConfig(scale_l0_m=1., normalized=True, ratio_enter=.01, prior_strength=.5)
+        grad = np.ones(6)
+        for fraction in (0., .5, .99999, 1., 1.1):
+            h = np.eye(6)
+            h[3, 3] = .06 * fraction
+            _, result = dalio_incremental_select(np.sqrt(h), None, 1., cfg)
+            hp, gp, dx = project_observable_subspace_update(h, grad, np.eye(6), result)
+            u = max(0., 1. - fraction)
+            self.assertAlmostEqual(hp[3, 3] - h[3, 3], .03 * u**2 * (3 - 2*u), places=12)
+            np.testing.assert_array_equal(gp, grad)
+            np.testing.assert_array_equal(hp[:3, :3], h[:3, :3])
+            self.assertLess(dx[3], 0.)
+
+    def test_dynamic_occlusions_cannot_fake_constraint_along_corridor(self):
+        """用多向行人和车辆表面遮挡长廊，剔除已知动态簇和单帧新面元后恢复弱轴。"""
+        cfg = DegeneracyGuardConfig(normalized=True)
+        points, normals = _make_corridor()
+        j = _plane_jacobians(points, normals)
+        _, corridor = dalio_incremental_select(j, None, .04, cfg)
+        self.assertTrue(corridor.is_degenerate)
+        protector = FineStructureProtector(cfg, min_survival_keyframes=2)
+        for frame_id in (1, 2):
+            hits = [_make_surface(i, (i, 0., 0.), (1., 0., 0.), source_frames=(frame_id,))
+                    for i in range(1, 3 + int(frame_id == 2))]
+            protector.protect_surfaces(hits, corridor, keyframe_id=frame_id)
+        for name, count, scale in (("行人", 60, .25), ("车辆", 120, .8)):
+            with self.subTest(name=name):
+                p, n = _make_six_wall_room(count)
+                p = p * scale + [2., 0., 0.]
+                rows = np.vstack((j, _plane_jacobians(p, n)))
+                radii = np.linalg.norm(np.vstack((points, p)), axis=1)
+                ids = np.r_[np.ones(len(j), int), np.resize([2, 3], len(p))]
+                _, naive = dalio_incremental_select(rows, None, .04, cfg, point_ranges_m=radii)
+                self.assertFalse(naive.is_degenerate)
+                self.assertGreater(naive.eigenvalues[0], naive.onset)
+                keep = protector.static_candidate_mask(ids, dynamic_mask=ids == 2)
+                selected, fixed = dalio_incremental_select(rows, None, .04, cfg, point_ranges_m=radii,
+                                                           static_mask=keep)
+                np.testing.assert_array_equal(selected, ids == 1)
+                self.assertTrue(fixed.is_degenerate)
+                # 走廊沿轴的雅可比严格为零，特征值分解可能残留机器精度量级的正数。
+                np.testing.assert_array_equal(fixed.H_candidate[:, 3], np.zeros(6))
+                self.assertLess(fixed.eigenvalues[0] / fixed.eigenvalues[-1], np.finfo(float).eps)
+                self.assertAlmostEqual(fixed.scale_l0_m, np.median(radii[:len(j)]))
+                self.assertFalse(fixed.is_budget_starved)
+                self.assertGreater(abs(fixed.weak_basis_Uw[3, 0]), .99999)
+        _, empty = dalio_incremental_select(j, None, .04, cfg, static_mask=np.zeros(len(j), bool))
+        self.assertEqual(empty.to_degeneracy_status(100).weak_direction_odom, (0., 0., 0.))
+        self.assertTrue(empty.is_degenerate)
+
+    def test_proprio_residual_rotates_and_marginalizes_before_inversion(self):
+        """世界系负 y 轴旋至局部 x 轴，位移信息随时长平方反比变化。"""
+        cfg = DegeneracyGuardConfig(normalized=True)
+        _, weak = dalio_incremental_select(_plane_jacobians(*_make_corridor()), None, .04, cfg)
+        rot = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+        cov = np.array([[.1, .02, 0.], [.02, .04, 0.], [0., 0., .1]])
+        for dt in (.1, .2, .5):
+            h, g, fused = fuse_proprio_velocity_fallback(
+                np.zeros((6, 6)), np.zeros(6), weak, 0., np.array([20., -.5, 7.]), cov, cfg,
+                dt_s=dt, rot_target_source=rot)
+            self.assertTrue(fused)
+            np.testing.assert_allclose(np.diag(h), [0., 0., 0., 25. / dt**2, 0., 0.], atol=1e-9)
+            np.testing.assert_allclose(g, [0., 0., 0., 12.5 / dt, 0., 0.], atol=1e-9)
+
     def test_7_patch_0014_cpp17_eigen_and_projection_parity(self) -> None:
         self.assertIn("0014-degeneracy-subspace-guard.patch", FAST_LIVO2_BUILD_PATCHES)
         vendor_hpp = REPO_ROOT / "third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/degeneracy_subspace_guard.hpp"

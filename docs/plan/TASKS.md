@@ -34,7 +34,7 @@
 
 ## 分支与合龙状态登记表（2026-12-11）
 
-> **Wave 2C 实验分支登记（2026-12-24 复盘）** `exp/slam-degeneracy-guard-and-selection` 由 Codex 负责，依赖并分叉自 `feat/slam-midterm-map-bridge @ 2e4e5f9`（固定父提交与本分支的 merge-base）。验证原生早停能否维持良态轨迹、白化投影能否缓解退化失跟。[三序列对照与测试收据](../../experiments/slam-degeneracy-guard-and-selection/REPORT.md) 供 SLAM 前端和中端地图维护者复核。投影恶化，维持默认关闭，不进入集成。
+> **Wave 2C 实验分支登记（2026-12-24 复盘）** `exp/slam-degeneracy-guard-and-selection` 由 Codex 负责，依赖并分叉自 `feat/slam-midterm-map-bridge @ 2e4e5f9`（固定父提交与本分支的 merge-base）。验证原生早停能否维持良态轨迹、白化投影能否缓解退化失跟。[三序列对照与测试收据](../../experiments/slam-degeneracy-guard-and-selection/REPORT.md) 供 SLAM 前端和中端地图维护者复核。第二轮已接入连续谱阻尼、真实视觉与纵向轮速，导出只读可观测性快照。多模态阻止长廊持续发散，纯阻尼仍恶化，缺连续真值，维持默认关闭，不进入集成。
 
 > **Wave 1 实施分支登记（2026-12-19）**：`feat/slam-midterm-map-bridge`（owner：主控，merge-base：`main @ 20019d7`，状态：`[~]` 进行中）——实现中端局部时空地图底座 `localization_mapping/midterm_map/`、三类核心查法（跨叶连续支撑查、物理误差死区有序射线遍历、锚点保护共视关键帧反查）、构建期补丁 `0013-midterm-bridge-hooks.patch`（`SnapshotBridge::on_lio_with_rays` + `HotSwapChannel` + 默认关闭 `ReanchorStateHook`）及预留 `semantic_movability_prior` / `DegeneracyStatus` / `DynamicTrackSnapshot` 轻量字段；验收门槛为单测/回归/架构守护零新增失败及 C++17 补丁联测通过。
 

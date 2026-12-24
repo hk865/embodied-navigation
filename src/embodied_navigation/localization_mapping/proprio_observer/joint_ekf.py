@@ -16,6 +16,8 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from embodied_navigation.common.geometry.rigid import validate_rotation
+
 GRAVITY_MPS2 = 9.81
 _EYE3 = np.eye(3, dtype=np.float64)
 _EYE6 = np.eye(6, dtype=np.float64)
@@ -30,6 +32,37 @@ def quat_wxyz_to_rot_wb(quat_wxyz: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(q_xyzw, axis=-1, keepdims=True)
     safe_q = np.where(norms > 1e-8, q_xyzw / np.maximum(norms, 1e-8), np.array([0.0, 0.0, 0.0, 1.0]))
     return Rotation.from_quat(safe_q.reshape(-1, 4)).as_matrix().reshape(*q.shape[:-1], 3, 3)
+
+
+def _map_velocity(
+    velocity: np.ndarray, covariance: np.ndarray, jacobian: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """用同一线性映射变换速度均值和完整协方差，保留轴间相关项。"""
+    transformed = jacobian @ covariance @ jacobian.T
+    return jacobian @ velocity, 0.5 * (transformed + transformed.T)
+
+
+def velocity_to_displacement(
+    velocity: np.ndarray,
+    covariance: np.ndarray,
+    dt_s: float,
+    rot_target_source: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """将同一参考点的短窗恒速或速度残差换算成目标系位移及其协方差。
+
+    输入为米每秒及其方差，雅可比为 dt·R，输出为米与平方米。
+    机体到世界使用 R_wb，世界到窗首局部坐标使用 R_wb.T，同系使用单位阵。
+    仅在约束位移时换算。直接速度量测与连续白噪声谱密度各用原模型。
+    """
+    dt = float(dt_s)
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError("速度先验时间窗必须为有限正数")
+    rotation = validate_rotation(rot_target_source, "rot_target_source")
+    vector = np.asarray(velocity, dtype=np.float64)
+    matrix = np.asarray(covariance, dtype=np.float64)
+    if vector.shape != (3,) or matrix.shape != (3, 3):
+        raise ValueError("位移换算需要三维速度和完整的 3×3 协方差")
+    return _map_velocity(vector, matrix, dt * rotation)
 
 
 def fuse_leg_and_zupt_world(
@@ -53,11 +86,8 @@ def fuse_leg_and_zupt_world(
     var_scale = float(cov_scale) ** 2 * float(meas_corr_scale)
     r_diag_b = np.maximum(var_scale / info_b, 1e-9)
 
-    rot = np.asarray(rot_wb, dtype=np.float64)
-    z_w = rot @ z_b
-    r_w = (rot * r_diag_b[None, :]) @ rot.T
-    r_w = 0.5 * (r_w + r_w.T)
-    return z_w, r_w
+    # 直接观测世界系速度，均值和方差只旋转，不进行时间积分。
+    return _map_velocity(z_b, np.diag(r_diag_b), np.asarray(rot_wb, dtype=np.float64))
 
 
 def _accumulate_continuous_bias_q(

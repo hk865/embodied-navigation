@@ -8,13 +8,12 @@ import csv
 from dataclasses import replace
 import json
 from pathlib import Path
-import struct
 
 import numpy as np
 from scipy.ndimage import map_coordinates
 from scipy.spatial.transform import Rotation
 
-from eval_local_degeneracy import iter_bag_messages
+from corridor_rgbd import COLOR, DEPTH, LIDAR, compressed_images, decode_pair
 from m3dgr_geometry import R_BC, T_BC
 from embodied_navigation.common.geometry.camera import PinholeCamera
 from embodied_navigation.common.geometry.lie import so3_exp
@@ -24,9 +23,6 @@ from embodied_navigation.localization_mapping.midterm_map import (
 
 # 取 M3DGR 标定表第 2 节彩色相机内参。
 CAM = PinholeCamera(607.79772949218, 607.83526613281, 328.79772949218, 245.53321838378)
-LIDAR = "/livox/mid360/lidar"
-COLOR = "/camera/color/image_raw/compressed"
-DEPTH = "/camera/aligned_depth_to_color/image_raw/compressedDepth"
 # 按原图人工框出白墙，固定纵向范围 [48,264)，第一个框仅用于估计灰度噪声。
 WALL_X = {60: (8, 144), 75: (512, 632), 89: (8, 144), 101: (8, 144), 111: (8, 144),
           180: (8, 144), 183: (8, 144), 186: (8, 144), 189: (24, 80), 192: (536, 568)}
@@ -38,9 +34,7 @@ def image_pairs(path: Path):
     import cv2
 
     start, target, pending, current = None, 60, {}, None
-    for topic, payload in iter_bag_messages(path, {LIDAR, COLOR, DEPTH}):
-        _, sec, ns, size = struct.unpack_from("<IIII", payload)
-        stamp = sec * 1_000_000_000 + ns
+    for stamp, topic, payload in compressed_images(path, {LIDAR, COLOR, DEPTH}):
         if topic == LIDAR:
             if start is None:
                 start = stamp
@@ -49,8 +43,7 @@ def image_pairs(path: Path):
             continue
         if stamp >= start + (target + 1) * 1_000_000_000:
             raise ValueError(f"第 {target} 秒缺少同戳图像对")
-        offset = 24 + size + struct.unpack_from("<I", payload, 16 + size)[0]
-        pending.setdefault(stamp, {})[topic] = payload[offset:]
+        pending.setdefault(stamp, {})[topic] = payload
         if current is None and len(pending[stamp]) == 2:
             current = stamp
         if current is None:
@@ -59,11 +52,8 @@ def image_pairs(path: Path):
         if not later:
             continue
         pair, next_stamp = pending[current], min(later)
-        gray = cv2.imdecode(np.frombuffer(pair[COLOR], np.uint8), cv2.IMREAD_GRAYSCALE)
+        gray, depth = decode_pair(pair)
         next_gray = cv2.imdecode(np.frombuffer(pending[next_stamp][COLOR], np.uint8), cv2.IMREAD_GRAYSCALE)
-        depth = cv2.imdecode(np.frombuffer(pair[DEPTH][12:], np.uint8), cv2.IMREAD_UNCHANGED)
-        if gray is None or depth is None or gray.shape != (480, 640) or depth.shape != gray.shape:
-            raise ValueError("图像解码失败或尺寸不符合 D435i 标定")
         if next_gray is None or next_gray.shape != gray.shape or next_stamp - current > 50_000_000:
             raise ValueError("相邻彩色图缺失或帧间隔超过 50 毫秒")
         yield target, current / 1e9, gray.astype(float), depth / 1000.0, next_gray, (next_stamp - current) / 1e6
@@ -98,7 +88,14 @@ def pixel_jacobian(u, v, z, gx, gy):
     return np.concatenate([np.cross(grad_body, p_body), -grad_body], axis=-1)
 
 
-def candidates(gray, depth, noise_var):
+def corner_quality(xx, xy, yy):
+    """结构张量最小特征值至少 9 灰度²/像素²，且不低于大特征值的 5%，排除平坦区与单边缘。"""
+    gap = np.sqrt((xx - yy) ** 2 + 4 * xy ** 2)
+    small = (xx + yy - gap) / 2
+    return (small >= 9) & (small >= 0.05 * (xx + yy - small))
+
+
+def candidates(gray, depth, noise_var, *, require_corners=False):
     """以 16 像素步长取 5×5 图块，排除无深度及跨明显深度断层的图块。"""
     y, x = np.mgrid[8:480:16, 8:640:16].reshape(2, -1)
     dv, du = np.mgrid[-2:3, -2:3].reshape(2, -1)
@@ -111,6 +108,9 @@ def candidates(gray, depth, noise_var):
     jac = pixel_jacobian(u, v, z, gx, gy)
     # 质量阈值 0.35 对应局部标准差 7 灰度级，双帧残差方差近似为单帧噪声的两倍。
     quality = np.minimum(gray[v, u].std(axis=1) / 20.0, 1.0)
+    if require_corners:
+        corners = corner_quality((gx * gx).mean(1), (gx * gy).mean(1), (gy * gy).mean(1))
+        quality[~corners] = 0
     positions = CAM.backproject(x[valid], y[valid], z[:, 12]) @ R_BC.T + T_BC
     indices = y[valid] * 640 + x[valid]
     return [VisualPatchCandidate(int(pid), pos, j, 2 * noise_var, float(q))
@@ -139,32 +139,40 @@ def ring_response(gray, depth, selected, direction):
 
 def track_count(gray, next_gray, selected):
     """在下一帧做双向金字塔光流，统计仍在画面内且往返误差不超过一像素的图块。"""
-    import cv2
-
     if not selected:
         return 0
     y, x = np.divmod([c.patch_id for c in selected], 640)
     points = np.column_stack([x, y]).astype(np.float32)
-    settings = dict(winSize=(11, 11), maxLevel=2)
-    gray = gray.astype(np.uint8)
+    return int(track_points(gray, next_gray, points, radius=5)[1].sum())
+
+
+def track_points(gray, next_gray, points, *, radius):
+    """双向光流返回目标像素和有效掩码，要求完整窗口与往返误差不超过一像素。"""
+    import cv2
+
+    if not len(points):
+        return points, np.zeros(0, dtype=bool)
+    settings = dict(winSize=(2 * radius + 1,) * 2, maxLevel=2)
+    gray = gray.astype(np.uint8, copy=False)
     new, forward, _ = cv2.calcOpticalFlowPyrLK(gray, next_gray, points, None, **settings)
     old, backward, _ = cv2.calcOpticalFlowPyrLK(next_gray, gray, new, None, **settings)
-    inside = ((new >= [5, 5]) & (new < [635, 475])).all(axis=1)
+    inside = ((new >= radius) & (new < [640 - radius, 480 - radius])).all(axis=1)
     success = (forward & backward).ravel().astype(bool) & inside
-    return int(np.count_nonzero(success & (np.linalg.norm(old - points, axis=1) <= 1)))
+    return new, success & (np.linalg.norm(old - points, axis=1) <= 1)
 
 
 def compare(gray, depth, patches, row, second, next_gray=None):
     """使用同一份图块和预算，对比全方向与单一最弱方向选点；另测白墙空集。"""
     axis = weakest_axis(row)
-    direction = np.r_[axis[:3] / CFG.scale_l0_m, axis[3:]]
+    length = float(row.get("length", CFG.scale_l0_m))
+    direction = np.r_[axis[:3] / length, axis[3:]]
     # 原生日志只给最弱特征对，未导出的矩阵留空，不构造虚拟信息。
     analysis = DegeneracyAnalysis(
         H_candidate=np.empty((0, 0)), H_selected=np.empty((0, 0)),
         eigenvalues=np.array([float(row["lambda_min"])]), eigenvectors=axis[:, None],
         weak_basis_Uw=axis[:, None], observable_basis_Vf=np.empty((6, 0)),
         is_degenerate=True, is_budget_starved=False, used_batches=0,
-        selected_count=0, total_count=0, early_stopped=False,
+        selected_count=0, total_count=0, early_stopped=False, scale_l0_m=length,
     )
     weak, gain = score_and_select_visual_patches(patches, analysis, CFG)
     full, _ = score_and_select_visual_patches(patches, replace(analysis, is_degenerate=False), CFG)
@@ -191,11 +199,12 @@ def effective_threshold(row, threshold, reference_weight):
     return threshold * min(1.0, weight / reference_weight)
 
 
-def evaluate(bag, frames, threshold, reference_weight):
+def evaluate(bag, frames, threshold, reference_weight, *, require_corners=False):
     """按最近时间戳对齐，分别汇总廊窗全部样本及低于退化阈值的子集。"""
     if bag.name != "Corridor02.bag":
         raise ValueError("白墙标注只适用于 Corridor02.bag")
-    if not 0 < threshold < np.inf or not 0 < reference_weight < np.inf:
+    relative = reference_weight is None
+    if not 0 < threshold < np.inf or (not relative and not 0 < reference_weight < np.inf):
         raise ValueError("标定阈值和参考逆方差和必须为有限正数")
     with frames.open(encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
@@ -212,12 +221,23 @@ def evaluate(bag, frames, threshold, reference_weight):
         if dt > 0.06:
             raise ValueError(f"第 {second} 秒与原生日志偏差超过 60 毫秒")
         row = rows[idx]
-        if int(row["early"]) or int(row["projected"]) or not int(row["selected"]) or float(row["lambda_min"]) < 0:
-            raise ValueError("请使用全量选点、无投影、具有有效激光约束的标定臂日志")
-        metrics = compare(gray, depth, candidates(gray, depth, noise_var), row, second, next_gray)
+        if relative != ("ratio" in row):
+            raise ValueError("归一化谱日志使用相对入线，旧版日志使用绝对入线及参考权重")
+        if not int(row["selected"]) or float(row["lambda_min"]) < 0:
+            raise ValueError("视觉评分需要有效激光谱")
+        if relative:
+            if any(int(row[k]) for k in ("damped", "visual", "wheel")):
+                raise ValueError("请使用未校正的选点臂")
+            cutoff = threshold * max(float(row["lambda_max"]), float(row["mean_weight"]) * int(row["total"]))
+        else:
+            if int(row["early"]) or int(row["projected"]):
+                raise ValueError("旧版标定臂需要全量无投影谱")
+            cutoff = effective_threshold(row, threshold, reference_weight)
+        patches = candidates(gray, depth, noise_var, require_corners=require_corners)
+        metrics = compare(gray, depth, patches, row, second, next_gray)
         results.append(dict(second=second, stamp=stamp, dt_ms=1000 * dt, next_ms=next_dt,
                             eigen=float(row["lambda_min"]),
-                            cutoff=effective_threshold(row, threshold, reference_weight), **metrics))
+                            cutoff=cutoff, **metrics))
 
     def summary(data):
         """按相同采样帧分别统计弱向响应比与退步帧数。"""
@@ -244,10 +264,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bag", type=Path, required=True)
     parser.add_argument("--frames", type=Path, required=True)
-    parser.add_argument("--lambda-degenerate", type=float, required=True)
-    parser.add_argument("--reference-weight", type=float, required=True, help="标定使用的激光参考逆方差和")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--lambda-degenerate", type=float)
+    mode.add_argument("--ratio-enter", type=float)
+    parser.add_argument("--reference-weight", type=float, help="旧标定使用的激光参考逆方差和")
+    parser.add_argument("--require-corners", action="store_true")
     args = parser.parse_args()
-    result = evaluate(args.bag, args.frames, args.lambda_degenerate, args.reference_weight)
+    if (args.lambda_degenerate is None) != (args.reference_weight is None):
+        parser.error("旧版绝对阈值和参考权重必须成对提供")
+    threshold = args.lambda_degenerate if args.ratio_enter is None else args.ratio_enter
+    result = evaluate(args.bag, args.frames, threshold, args.reference_weight, require_corners=args.require_corners)
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
 
 

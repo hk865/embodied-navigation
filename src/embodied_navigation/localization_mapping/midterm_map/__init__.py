@@ -19,6 +19,7 @@ from .queries import (
 from .store import (
     FrameCache,
     HotMapDoubleBuffer,
+    MidtermMapStore,
     MidtermSpatialMap,
 )
 from .types import (
@@ -47,6 +48,7 @@ __all__ = [
     "FrameCache",
     "FrontendHotPatch",
     "HotMapDoubleBuffer",
+    "MidtermMapStore",
     "MidtermSpatialMap",
     "RawRayFrame",
     "RaySurfaceVerdict",

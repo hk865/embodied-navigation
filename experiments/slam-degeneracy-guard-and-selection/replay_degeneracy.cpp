@@ -52,30 +52,72 @@ Imu::SharedPtr read_imu(std::istream &stream) {
     return msg;
 }
 
-// 同一驱动也可链接未接入保护的原版，缺失的谱值用负数标明。
-void spectrum(std::ostream &out, const VoxelMapManager &map, long) {
-    out << ",0,0,0,0,0,0,-1,-1," << map.effct_feat_num_ << ',' << map.effct_feat_num_
-        << ",0,0,0";
-}
+// 仅消费上次已发布激光帧以后、当前帧时刻及以前的最近观测，不复用陈旧速度。
+class AidingStream {
+    using Observation = VoxelMapManager::VelocityObservation;
+    struct Row { double stamp; Observation observation; };
+    std::vector<Row> rows;
+    size_t next = 0;
+  public:
+    AidingStream(const fs::path &directory, bool enabled, bool wheel) {
+        if (!enabled)
+            return;
+        std::ifstream input(directory / (wheel ? "proprio.txt" : "visual.txt"));
+        Row row{};
+        if (wheel) {
+            std::ifstream axis(directory / "forward.txt");
+            auto &a = row.observation.axis_body;
+            if (!(axis >> a.x() >> a.y() >> a.z()) || std::abs(a.norm()-1) > 1e-6)
+                throw std::runtime_error("invalid wheel axis");
+        }
+        auto &v = row.observation.velocity_body;
+        while (input >> row.stamp) {
+            if (!(input >> v.x() >> v.y() >> v.z() >> row.observation.sigma) ||
+                !(row.observation.sigma > 0) || !v.allFinite() ||
+                (!rows.empty() && row.stamp <= rows.back().stamp))
+                throw std::runtime_error("invalid velocity");
+            rows.push_back(row);
+        }
+        if (!input.eof() || rows.empty())
+            throw std::runtime_error("invalid aiding stream");
+    }
 
-template<class Manager>
-auto spectrum(std::ostream &out, const Manager &map, int) -> decltype(void(map.guard_result)) {
-    if (!map.guard_params.enabled)
-        return spectrum(out, map, 0L);
+    Observation take(double previous, double now) {
+        Observation out{};
+        while (next < rows.size() && rows[next].stamp <= now) {
+            if (previous > 0 && rows[next].stamp > previous)
+                out = rows[next].observation;
+            ++next;
+        }
+        return out;
+    }
+};
+
+void spectrum(std::ostream &out, const VoxelMapManager &map) {
+    if (!map.guard_params.enabled) {
+        out << ",0,0,0,0,0,0,-1,-1," << map.effct_feat_num_ << ',' << map.effct_feat_num_
+            << ",0,0,0,0,0,0,0,0";
+        return;
+    }
     const auto &r = map.guard_result;
     for (int i = 0; i < 6; ++i)
         out << ',' << r.eigenvectors[i * 6];
     out << ',' << r.eigenvalues[0] << ',' << map.guard_mean_weight << ',' << r.total_count
         << ',' << r.selected_count << ',' << r.is_degenerate << ',' << r.early_stopped
-        << ',' << map.guard_projected;
+        << ',' << map.guard_projected << ',' << map.guard_length << ',' << map.guard_maximum
+        << ',' << map.guard_ratio << ',' << map.used_visual << ',' << map.used_wheel;
 }
 
 void replay(const fs::path &input, const fs::path &output, const std::string &sensor,
-            const std::string &arm, double deg, double recover, double early) {
+            const std::string &arm, double deg, double recover, double early, const fs::path &aiding) {
     const bool mid = sensor == "mid360";
     const bool enabled = arm != "baseline";
-    if ((!mid && sensor != "avia") || (enabled && arm != "select" && arm != "project"))
+    const bool visual = arm == "visual" || arm == "fused";
+    const bool wheel = arm == "wheel" || arm == "fused";
+    if ((!mid && sensor != "avia") || (enabled && arm != "select" && arm != "soft" && !visual && !wheel)
+        || ((visual || wheel) && aiding.empty()))
         throw std::invalid_argument("invalid sensor or arm");
+    AidingStream camera(aiding, visual, false), encoder(aiding, wheel, true);
     if (!fs::create_directories(output))
         throw std::runtime_error("output directory already exists");
     std::ifstream clouds(input / "clouds.bin", std::ios::binary), imu(input / "imu.bin", std::ios::binary);
@@ -99,9 +141,9 @@ void replay(const fs::path &input, const fs::path &output, const std::string &se
         {"local_map.map_sliding_en", true}, {"backend.snapshot_directory", (output/"spool").string()},
         {"backend.queue_capacity", 32}, {"backend.max_ready_directories", 256},
         {"backend.min_interval_s", 1.2}, {"backend.max_interval_s", 1.2},
-        {"lio.guard.enabled", enabled}, {"lio.guard.project", arm == "project"},
-        {"lio.guard.lambda_degenerate", deg}, {"lio.guard.lambda_recover", recover},
-        {"lio.guard.lambda_early_stop", early},
+        {"lio.guard.enabled", enabled}, {"lio.guard.project", enabled && arm != "select"},
+        {"lio.guard.ratio_enter", deg}, {"lio.guard.ratio_recover", recover},
+        {"lio.guard.ratio_early", early},
     });
     auto node = std::make_shared<rclcpp::Node>("guard_replay", options);
     LIVMapper mapper(node, node->get_name());
@@ -113,7 +155,7 @@ void replay(const fs::path &input, const fs::path &output, const std::string &se
         params << name << '=' << node->get_parameter(name).value_to_string() << '\n';
     params.close();
     frames << "stamp,x,y,z,qx,qy,qz,qw,ux,uy,uz,vx,vy,vz,lambda_min,mean_weight,total,selected,"
-              "degenerate,early,projected,ms\n" << std::setprecision(17);
+              "degenerate,early,damped,length,lambda_max,ratio,visual,wheel,ms\n" << std::setprecision(17);
     poses << std::setprecision(17);
     auto &m = mapper.LidarMeasures;
     int scans = 0, written = 0;
@@ -132,6 +174,9 @@ void replay(const fs::path &input, const fs::path &output, const std::string &se
         const auto start = std::chrono::steady_clock::now();
         mapper.handleFirstFrame();
         mapper.processImu();
+        auto &map = *mapper.voxelmap_manager;
+        map.visual_velocity = camera.take(map.previous_stamp, m.last_lio_update_time);
+        map.wheel_velocity = encoder.take(map.previous_stamp, m.last_lio_update_time);
         mapper.stateEstimationAndMapping();
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
         if (mapper.feats_undistort->empty())
@@ -148,7 +193,7 @@ void replay(const fs::path &input, const fs::path &output, const std::string &se
             frames << ',' << x;
         }
         poses << '\n';
-        spectrum(frames, *mapper.voxelmap_manager, 0);
+        spectrum(frames, map);
         frames << ',' << ms.count() << '\n';
         ++written;
     }
@@ -163,13 +208,14 @@ void replay(const fs::path &input, const fs::path &output, const std::string &se
 } // 匿名命名空间
 
 int main(int argc, char **argv) {
-    if (argc != 8) {
-        std::cerr << "replay_degeneracy INPUT OUTPUT mid360|avia baseline|select|project DEG REC EARLY\n";
+    if (argc != 8 && argc != 9) {
+        std::cerr << "replay_degeneracy INPUT OUTPUT mid360|avia baseline|select|soft|visual|wheel|fused ENTER REC EARLY [AIDING]\n";
         return 2;
     }
     rclcpp::init(0, nullptr);
     try {
-        replay(argv[1], argv[2], argv[3], argv[4], std::stod(argv[5]), std::stod(argv[6]), std::stod(argv[7]));
+        replay(argv[1], argv[2], argv[3], argv[4], std::stod(argv[5]), std::stod(argv[6]), std::stod(argv[7]),
+               argc == 9 ? argv[8] : "");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         rclcpp::shutdown();

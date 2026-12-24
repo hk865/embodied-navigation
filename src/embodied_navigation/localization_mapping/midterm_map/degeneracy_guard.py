@@ -17,6 +17,7 @@ import math
 
 import numpy as np
 
+from ..proprio_observer.joint_ekf import velocity_to_displacement
 from .types import DegeneracyStatus, SurfaceElement
 
 
@@ -118,8 +119,18 @@ class DegeneracyGuardConfig:
     proprio_dual_degeneracy_gain_min: float = 5.0
     fine_voxel_size: float = 0.125
     scarce_normal_ratio_max: float = 0.15
+    # 旧接口只给雅可比，显式选择归一化模式后可再传入同序测距自适应白化。
+    normalized: bool = False
+    ratio_enter: float = 0.008
+    ratio_recover: float = 0.012
+    ratio_early: float = 0.05
+    prior_strength: float | None = None
 
     def __post_init__(self) -> None:
+        if not 0 < self.ratio_enter <= self.ratio_recover <= self.ratio_early <= 1:
+            raise ValueError("归一化阈值应在 (0, 1] 内按进入、恢复、早停排列")
+        if self.prior_strength is not None and (not math.isfinite(self.prior_strength) or self.prior_strength < 0):
+            raise ValueError("方向性先验强度必须为非负有限数")
         if not math.isfinite(self.scale_l0_m) or self.scale_l0_m <= 0.0:
             raise ValueError("scale_l0_m 必须为有限正数")
         if isinstance(self.batch_size, bool) or self.batch_size <= 0:
@@ -163,6 +174,9 @@ class DegeneracyAnalysis:
     total_count: int
     early_stopped: bool
     scale_l0_m: float = 2.0
+    onset: float = 0.0
+    prior_strength: float = 1.0
+    spectral_ratio: float | None = None
 
     def to_degeneracy_status(
         self,
@@ -170,6 +184,8 @@ class DegeneracyAnalysis:
         R_odom_body: np.ndarray | None = None,
     ) -> DegeneracyStatus:
         """导出供中端地图与上层规划消费的只读退化状态快照。"""
+        if not np.any(self.H_candidate):
+            return DegeneracyStatus(int(stamp_ns), 0.0, (0.0, 0.0, 0.0), True)
         weakest = self.eigenvectors[:, 0]
         direction = _normalize_vec3(weakest[3:6])
         if direction is None:
@@ -201,9 +217,13 @@ def dalio_incremental_select(
     prev_degenerate: bool = False,
     max_selected_count: int | None = None,
     compute_full_candidate: bool = True,
+    point_ranges_m: np.ndarray | None = None,
+    static_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, DegeneracyAnalysis]:
     """按批增量累加白化信息阵：良态早停省算力，退化则吃满全部有效候选点。
 
+    可传入与行一一对应的静态支撑掩码，在距离统计、加权及构造候选阵前过滤。
+    归一化时以全量谱固定阈值，令强弱判断对重复点和统一方差缩放保持不变。
     若显式提供 ``max_selected_count`` 且出现 ``H_candidate`` 强而 ``H_selected`` 弱，
     将置位 ``is_budget_starved=True`` 且保持 ``is_degenerate=False``，防止把预算饥饿
     误报为场景几何退化。
@@ -233,10 +253,23 @@ def dalio_incremental_select(
         raise ValueError(f"variances 必须为标量或长度为 {total_n} 的一维数组")
 
     valid_mask = np.isfinite(j_raw).all(axis=1) & res_valid & row_var_ok
+    if static_mask is not None:
+        keep = np.asarray(static_mask)
+        if keep.shape != (total_n,) or keep.dtype != np.bool_:
+            raise ValueError("静态支撑掩码必须与雅可比逐行对应且为布尔量")
+        valid_mask &= keep
+    length = config.scale_l0_m
+    if point_ranges_m is not None:
+        ranges = np.asarray(point_ranges_m, dtype=np.float64)
+        if ranges.shape != (total_n,):
+            raise ValueError("测距必须与雅可比逐行对应")
+        valid_mask &= np.isfinite(ranges) & (ranges > 0)
+        if valid_mask.any():
+            length = float(np.median(ranges[valid_mask]))
     valid_indices = np.flatnonzero(valid_mask)
     selected_mask = np.zeros(total_n, dtype=bool)
 
-    scale_d = _scale_diag(config.scale_l0_m)
+    scale_d = _scale_diag(length)
     if valid_indices.size > 0:
         j_valid_w = (j_raw[valid_indices] * scale_d[None, :]) / np.sqrt(var_vec[valid_indices])[:, None]
     else:
@@ -253,7 +286,20 @@ def dalio_incremental_select(
     selected_count = 0
     early_stopped = False
     batch_sz = int(config.batch_size)
-    active_thresh = config.lambda_recover if prev_degenerate else config.lambda_degenerate
+    onset, recover, early = config.lambda_degenerate, config.lambda_recover, config.lambda_early_stop
+    candidate = None
+    ratio = None
+    if config.normalized:
+        candidate = _symmetric(j_valid_w.T @ j_valid_w)
+        full_eig, full_vec = np.linalg.eigh(candidate)
+        full_eig = np.maximum(full_eig, 0.0)
+        reference = max(float(np.sum(1.0 / var_vec[valid_indices])), float(full_eig[-1]))
+        ratio = float(full_eig[0] / reference) if reference else 0.0
+        if reference > 0:
+            onset = config.ratio_enter * reference
+            recover = config.ratio_recover * reference
+            early = config.ratio_early * reference
+    active_thresh = recover if prev_degenerate else onset
 
     for start in range(0, limit, batch_sz):
         end = min(start + batch_sz, limit)
@@ -264,13 +310,15 @@ def dalio_incremental_select(
         used_batches += 1
         h_sym = _symmetric(h_selected)
         min_eig = float(np.linalg.eigvalsh(h_sym)[0])
-        if min_eig >= max(config.lambda_early_stop, active_thresh):
+        if min_eig >= max(early, active_thresh):
             early_stopped = end < len(j_valid_w)
             break
 
     h_selected = _symmetric(h_selected)
     # 预算截断会隐藏有效约束，即使省略常规全量谱也要排除预算不足。
-    if selected_count < len(j_valid_w) and (compute_full_candidate or limit < len(j_valid_w)):
+    if candidate is not None:
+        h_candidate = candidate
+    elif selected_count < len(j_valid_w) and (compute_full_candidate or limit < len(j_valid_w)):
         h_candidate = _symmetric(j_valid_w.T @ j_valid_w)
     else:
         h_candidate = h_selected.copy()
@@ -283,6 +331,9 @@ def dalio_incremental_select(
 
     is_budget_starved = bool(sel_weak and cand_strong)
     is_degenerate = bool(sel_weak and not cand_strong)
+    if config.normalized and not is_budget_starved:
+        # 选择数量保留为判别成本。对外发布的弱轴取全量谱，避免把前缀谱当作环境状态。
+        eigvals, eigvecs = full_eig, full_vec
 
     if is_degenerate:
         weak_mask = eigvals < active_thresh
@@ -306,7 +357,10 @@ def dalio_incremental_select(
         selected_count=selected_count,
         total_count=total_n,
         early_stopped=early_stopped,
-        scale_l0_m=float(config.scale_l0_m),
+        scale_l0_m=float(length),
+        onset=onset,
+        prior_strength=(0.05 if config.normalized else 1.0) if config.prior_strength is None else config.prior_strength,
+        spectral_ratio=ratio,
     )
 
 
@@ -316,11 +370,10 @@ def project_observable_subspace_update(
     prior_info: np.ndarray,
     analysis: DegeneracyAnalysis,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """将测量信息阵与梯度投影至可观子空间并求解增量 ``dx``。
+    """在白化坐标给弱方向加入以零增量为中心的先验，保留激光梯度。
 
-    约定：``dx = -solve(prior_info + H_proj, g_proj)``。
-    非退化帧原样直通（零扰动）；退化帧在白化坐标下使用
-    ``P_f = V_f @ V_f.T`` 投影测量项，先验信息阵保持完整不变。
+    延续原函数名和返回值，信息阵包含方向性正则项。原生迭代以传播点为中心，
+    此处输入的增量已经相对先验，故无需再次平移梯度。
     """
     h_in = _symmetric(np.asarray(H_pose, dtype=np.float64))
     g_in = np.asarray(g_pose, dtype=np.float64)
@@ -332,20 +385,13 @@ def project_observable_subspace_update(
         dx = -np.linalg.solve(p_in + h_in, g_in)
         return h_in.copy(), g_in.copy(), dx
 
-    scale_d = _scale_diag(analysis.scale_l0_m)
-    inv_d = 1.0 / scale_d
-    h_w = (scale_d[:, None] * h_in) * scale_d[None, :]
-    g_w = scale_d * g_in
-
-    v_f = analysis.observable_basis_Vf
-    p_f = v_f @ v_f.T
-    h_proj_w = _symmetric(p_f @ h_w @ p_f)
-    g_proj_w = p_f @ g_w
-
-    h_proj = _symmetric((inv_d[:, None] * h_proj_w) * inv_d[None, :])
-    g_proj = inv_d * g_proj_w
-    dx = -np.linalg.solve(p_in + h_proj, g_proj)
-    return h_proj, g_proj, dx
+    basis = analysis.weak_basis_Uw / _scale_diag(analysis.scale_l0_m)[:, None]
+    weights = np.zeros(basis.shape[1])
+    if analysis.onset > 0 and analysis.selected_count:
+        u = np.clip(1.0 - analysis.eigenvalues[:basis.shape[1]] / analysis.onset, 0.0, 1.0)
+        weights = analysis.prior_strength * analysis.onset * u**2 * (3.0 - 2.0 * u)
+    h_regularized = _symmetric(h_in + (basis * weights) @ basis.T)
+    return h_regularized, g_in.copy(), -np.linalg.solve(p_in + h_regularized, g_in)
 
 
 @dataclass(frozen=True)
@@ -424,10 +470,15 @@ def fuse_proprio_velocity_fallback(
     proprio_vel_residual_3: np.ndarray,
     proprio_vel_cov_3x3: np.ndarray,
     config: DegeneracyGuardConfig,
+    *,
+    dt_s: float = 1.0,
+    rot_target_source: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     """双退化（激光退化且视觉弱方向增益不足）时融合本体速度先验至剩余不可观平移子空间。
 
-    不覆盖已可观的平移轴与旋转轴；返回 ``(H_out, g_out, fused)``。
+    时间窗以秒计，同系一秒为兼容值。若输入来自世界系而平移块在机体系，
+    传入 R_wb.T，反向则传 R_wb。位移残差为 dt·R·r，协方差为 dt²·RΣRᵀ。
+    不覆盖已可观的平移轴与旋转轴，返回 ``(H_out, g_out, fused)``。
     """
     h_out = _symmetric(np.asarray(H_combined, dtype=np.float64)).copy()
     g_out = np.asarray(g_combined, dtype=np.float64).copy()
@@ -452,15 +503,16 @@ def fuse_proprio_velocity_fallback(
     if not np.any(keep):
         return h_out, g_out, False
     u_wt = u_left[:, keep]
-    p_wt = u_wt @ u_wt.T
 
-    sym_cov = _symmetric(cov_v)
-    eigvals, eigvecs = np.linalg.eigh(sym_cov)
-    if float(eigvals[0]) <= 0.0:
+    displacement, sym_cov = velocity_to_displacement(
+        res_v, cov_v, dt_s, np.eye(3) if rot_target_source is None else rot_target_source,
+    )
+    if float(np.linalg.eigvalsh(sym_cov)[0]) <= 0.0:
         return h_out, g_out, False
-    info_v = (eigvecs / eigvals[None, :]) @ eigvecs.T
-    info_proj = _symmetric(p_wt @ info_v @ p_wt)
-    g_proj = p_wt @ (info_v @ res_v)
+    # 先边缘化可观分量再求逆，防止非对角速度协方差把强轴误差带入弱轴。
+    weak_cov = u_wt.T @ sym_cov @ u_wt
+    info_proj = _symmetric(u_wt @ np.linalg.solve(weak_cov, u_wt.T))
+    g_proj = info_proj @ displacement
 
     h_out[3:6, 3:6] = _symmetric(h_out[3:6, 3:6] + info_proj)
     g_out[3:6] = g_out[3:6] + g_proj
@@ -560,6 +612,26 @@ class FineStructureProtector:
             counts[sid] = count + 1
             self._current[sid] = (anchor, count + 1)
         return counts
+
+    def static_candidate_mask(
+        self, surface_ids: np.ndarray, *, dynamic_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """把上一轮完整关键帧的生存计数映射到当前匹配行，另行剔除动态簇。
+
+        仅依赖已提交的观测，可在当前帧组装候选信息阵前调用。未建档或短命面元
+        不贡献可观测性。动态掩码按匹配行给出，避免同一面元上的行人被当作墙。
+        """
+        ids = np.asarray(surface_ids)
+        if ids.ndim != 1:
+            raise ValueError("面元编号必须为一维数组")
+        keep = np.fromiter((sid in self._current and self._current[sid][1] >= self.min_survival_keyframes
+                            for sid in ids), dtype=bool, count=len(ids))
+        if dynamic_mask is not None:
+            dynamic = np.asarray(dynamic_mask)
+            if dynamic.shape != ids.shape or dynamic.dtype != np.bool_:
+                raise ValueError("动态簇掩码必须与面元编号逐行对应且为布尔量")
+            keep &= ~dynamic
+        return keep
 
     def protect_surfaces(
         self,

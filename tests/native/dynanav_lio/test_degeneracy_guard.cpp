@@ -94,6 +94,64 @@ TEST(DegeneracyGuard, WeakFrameUsesAllRowsAndProjectsInWhitenedCoordinates) {
     for (double value : gp)
         EXPECT_NEAR(value, 0., 1e-12);
 }
+
+TEST(DegeneracyGuard, ContinuousPriorRetainsGradientAndMatchesPropagatedCenter) {
+    VoxelMapManager map;
+    auto &params = map.guard_params;
+    params.enabled = params.normalized = params.project = true;
+    params.ratio_enter = 0.01;
+    params.prior_strength = 0.5;
+    map.ptpl_list_.resize(6);
+    for (int i = 0; i < 6; ++i)
+        map.ptpl_list_[i].point_b_ = V3D(i < 3 ? 1. : 3., 0., 0.);
+    StatesGroup propagated;
+    propagated.pos_end[0] = 0.25;
+    for (double weight : {1., 100.}) {
+        Eigen::MatrixXd rows = Eigen::MatrixXd::Identity(6,6);
+        rows.diagonal().head<3>().setConstant(2.);
+        rows(3,3) = std::sqrt(.03);
+        Eigen::Matrix<double,6,6> info = weight * rows.transpose() * rows;
+        Eigen::VectorXd rhs = Eigen::VectorXd::Ones(6);
+        map.apply_guard(rows, Eigen::VectorXd::Constant(6, weight), propagated, info, rhs);
+        EXPECT_NEAR(map.guard_length, 2., 1e-12);
+        EXPECT_NEAR(map.guard_ratio, .005, 1e-12);
+        EXPECT_TRUE(map.guard_result.is_degenerate);
+        EXPECT_TRUE(map.guard_projected);
+        // u=0.5 的平滑权重为 0.5，额外精度为 0.5 × 0.06 × 0.5。
+        EXPECT_NEAR(info(3,3), .045 * weight, 1e-10);
+        EXPECT_NEAR(rhs(3), 1. + .015 * weight * .25, 1e-10);
+        EXPECT_EQ(info(4,4), weight);
+        EXPECT_EQ(rhs(4), 1.);
+    }
+}
+
+TEST(DegeneracyGuard, VelocityUsesFrameRotationAndDtSquared) {
+    VoxelMapManager map;
+    auto &params = map.guard_params;
+    params.enabled = params.normalized = params.project = true;
+    params.prior_strength = 0.;
+    StatesGroup propagated;
+    propagated.rot_end << 0., -1., 0., 1., 0., 0., 0., 0., 1.;
+    map.wheel_velocity.axis_body = V3D(0., -1., 0.);
+    map.wheel_velocity.velocity_body = 2 * map.wheel_velocity.axis_body;
+    map.wheel_velocity.sigma = .5;
+    map.visual_velocity.velocity_body = V3D(5., -1., 0.);
+    map.visual_velocity.sigma = 1.;
+    for (const double dt : {.1, .2}) {
+        map.guard_dt = dt;
+        Eigen::MatrixXd rows = Eigen::MatrixXd::Identity(6,6);
+        rows(3,3) = 0.;
+        Eigen::Matrix<double,6,6> info = rows.transpose() * rows;
+        Eigen::VectorXd rhs = Eigen::VectorXd::Zero(6);
+        map.apply_guard(rows, Eigen::VectorXd::Ones(6), propagated, info, rhs);
+        EXPECT_TRUE(map.used_wheel && map.used_visual);
+        EXPECT_NEAR(info(3,3), 5. / (dt * dt), 1e-9);
+        EXPECT_NEAR(rhs(3), 9. / dt, 1e-9);
+        EXPECT_EQ(info(4,4), 1.);
+        EXPECT_EQ(rhs(4), 0.);
+    }
+}
+
 } // 匿名命名空间
 
 int main(int argc, char **argv) {

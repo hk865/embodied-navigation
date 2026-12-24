@@ -151,12 +151,22 @@ class VisualPatchRef:
 
 @dataclass(frozen=True)
 class DegeneracyStatus:
-    """底层 SLAM 向上层规划/Agent 输出的只读退化状态快照。"""
+    """同一激光时刻的可观测性。弱轴与细体素均在里程计系，零向量表示无约束。
+
+    体素键按坐标除以边长向下取整。无细体素信息的旧调用仍可只给前四项。
+    """
 
     stamp_ns: int
     min_eigenvalue: float
     weak_direction_odom: tuple[float, float, float]
     is_degenerate: bool
+    fine_voxel_keys: tuple[tuple[int, int, int], ...] = ()
+    fine_voxel_size_m: float | None = None
+
+    def __post_init__(self) -> None:
+        """冻结嵌套容器，避免发布后外部仍能修改方向或体素键。"""
+        object.__setattr__(self, "weak_direction_odom", tuple(self.weak_direction_odom))
+        object.__setattr__(self, "fine_voxel_keys", tuple(tuple(key) for key in self.fine_voxel_keys))
 
 
 @dataclass(frozen=True)
