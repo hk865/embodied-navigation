@@ -4,13 +4,34 @@
 
 中端地图和原生构建入口更新于 2026-12-20（`feat/slam-midterm-dynamic-track`，汇总 Wave 1–2A 干净基座、多时间尺度窗口、`ShadowMidtermTracker` 逐点实例 ID 导出与 `0013/0015/0016/0017` 补丁链；完整设计脉络与跨分支联动见 [wave2a-dynamic-occupancy-and-track.md](../../../docs/design/wave2a-dynamic-occupancy-and-track.md)）。其余条目沿用 2026-11-20 的 `refactor/06-clean-base @ 5b880b2` 盘点。
 
+### 中端协同与只读出口
+
+2026-12-24 本地评审分支 `feat/slam-wave3-integration`。原生启动器默认不开启动态过滤或退化投影。局部 BA 和换根由[独立回放入口](../../../experiments/slam-wave3-integration/REPORT.md)显式启用。审阅时将首发和末次窗口修订分开，走廊只有首末参考。
+
+- `continuous_surface/` 提供连续面几何、因果观测和惯性发布。`surface_trust.py` 将可见性、物理阻断和锚定资格分开。`midterm_map/optical_paths.py` 检查首交光路，`candidate_observation.py` 只给出视觉证据。
+- `FineStructureProtector.select_static_matches` 按源点号传递本帧动态与确认移动掩码。`MidtermMapStore.read_observability_snapshot()` 读取已提交的退化状态与动态轨迹。`midterm_map/native/` 复用平面 BA，热换前过滤动态点和受污染的根。
+- [帧边界只读接口](midterm_map/readout.py)由地图持有者调用。输入 `tracking` 是当前帧的 `ShadowStepOutput`，`revision` 使用 [修订接收端](midterm_map/revision_bridge.py) 已确认的 `latest`。上层的[适配器](../agent/adapters/midterm_revision.py)负责交给记忆和检索，不在定位层反向加载运行时。
+
+```python
+from embodied_navigation.localization_mapping.midterm_map import read_midterm_snapshot
+
+view = read_midterm_snapshot(
+    store, tracking, as_of_ns=stamp_ns, surface_ids=surface_ids, revision=link.latest,
+)
+ids = view.tracking.point_track_ids
+occupied = tuple(t.occupied_voxel_keys for t in view.tracking.active_snapshots)
+trust, status, revision = view.surface_trust, view.observability, view.pose_revision
+```
+
+逐点编号仅对应本帧点序。未知或失效面返回 `UNKNOWN`，尚无可用观测或修订时对应字段为空。读取不消耗热换队列，历史快照需由调用方留存。
+
 ### 动态面与视觉点的交接
 
 - Wave 1 使用 `bind_visual_patch` 管理双向引用。几何更新保留最新绑定。温缓存按净增量逐出，复用原始帧的只读点云，字节上限只涵盖温缓存。
 - Wave 2A 分裂混合面时先迁移仍有静态支撑的视觉点，再撤销动态子面。球面路径还要求独立关键帧在该点投影处确认穿空。重叠、缺测或证据不足时保留视觉点。
 - Python 的 `publish_pending_hot_patch` 返回本帧增量。前端通过 `hot_buffer.consume()` 每次取走一个子图的累计变化。相同标识取最后状态，位姿序号和瞬时重锚提议取最新帧。
 - FAST-LIVO2 的[构建期补丁](../../../third_party/fast_livo2/patches/0016-midterm-surface-identity.patch)按进程内面元 ID 关联视觉点。显式清退只对相应叶节点冷却，复拟合失去支撑时解绑并保留视觉点。同址重建分配新标识。跨会话引用还需记录会话身份。
-- Wave 2B 接入时按子图、面元、视觉点和观测时刻传递证据。已实现上述生命周期管理，尚未接入光流判别。原生定向测试见 [test_surface_lifecycle.cpp](../../../tests/native/dynanav_lio/test_surface_lifecycle.cpp)。使用 [构建入口](../../../scripts/build_dynanav_fast_livo2.py) 的 `--with-tests` 运行。若 ROS 接口生成器截断中文挂载路径，可给 `--build-root` 传入指向数据卷的英文软链接下的新目录。
+- Wave 2B 接入时按子图、面元、视觉点和观测时刻传递证据。候选光流可独立观测，保持激光分类与轨迹确认独立。原生定向测试见 [test_surface_lifecycle.cpp](../../../tests/native/dynanav_lio/test_surface_lifecycle.cpp)。使用 [构建入口](../../../scripts/build_dynanav_fast_livo2.py) 的 `--with-tests` 运行。若 ROS 接口生成器截断中文挂载路径，可给 `--build-root` 传入指向数据卷的英文软链接下的新目录。
 
 ## 模块定位与架构层级
 
@@ -25,6 +46,8 @@
 ```text
 src/embodied_navigation/localization_mapping/
 ├── backend/                      # 点云 SLAM 后端（9 个 .py），见 backend/README.md
+├── continuous_surface/           # 连续面图、逐束留出复核与惯性连续发布
+├── surface_trust.py              # 物理首交面光学契约
 ├── midterm_map/                  # 中端局部时空地图、射线与球面占据、只读动态跟踪
 ├── proprio_observer/             # 本体动力学速度观测与 6D/9D/12D-OU 联合 EKF，见 proprio_observer/README.md
 ├── semantic_mapping/             # 纯 CPU 语义点层与查询，见 semantic_mapping/README.md

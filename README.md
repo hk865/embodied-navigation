@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-24 本地评审分支 `feat/slam-wave3-integration` 从 `b8bc3c8` 选择性接入连续面、退化守卫和局部平面热换。见[三序列分表与复现步骤](experiments/slam-wave3-integration/REPORT.md)和[中端只读出口](src/embodied_navigation/localization_mapping/README.md#中端协同与只读出口)。动态包精度回退，走廊端差对启动状态敏感，保留原生默认入口，暂缓合入。
+
 > 2026-12-19 本地修复分支 `fix/midterm-surface-lifecycle` 以 `e7cadb7` 为父提交，改进[中端地图](src/embodied_navigation/localization_mapping/README.md)的视觉引用、动态面清退和帧间交付。与本地 `main @ 20019d7` 的关系见[任务板](docs/plan/TASKS.md)。下文保留历史盘点口径。
 
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
