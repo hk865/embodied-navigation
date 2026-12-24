@@ -23,6 +23,7 @@ def verify(staged, scratch):
         raise RuntimeError("补丁目录与登记的有序链不一致")
 
     def apply(name, *args):
+        """在临时副本中先检查补丁，再按指定方向应用。"""
         # 0001 内的路径从供应商源码根开始，其余补丁从工程根开始。
         base = [f"--directory={VENDOR}"] if name == ordered[0] else []
         for check in (["--check"], []):

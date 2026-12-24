@@ -71,6 +71,7 @@ def observe_candidate_frame(
     visible = visible_returns(xyz, valid, probe.camera, T_cam_odom, gray.shape)
 
     def associate() -> ShadowStepOutput:
+        """合并早期候选簇和续跟簇，用本帧激光原点更新旁路轨迹。"""
         return tracker.update(clusters + extra, frame.stamp_ns, n,
                               sensor_origin=(frame.T_odom_body @ frame.T_body_lidar)[:3, 3])
 

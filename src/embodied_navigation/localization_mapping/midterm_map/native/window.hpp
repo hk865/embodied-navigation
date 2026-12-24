@@ -23,9 +23,25 @@ struct Sample {
     Eigen::Matrix3d covariance;
 };
 
+// 拟合坐标系只为重建局部平面服务。发布坐标系按同一时刻的里程计先验独立估计。
+enum class Publication { Geometry, Regularized };
+using Information = Eigen::Matrix<double,6,6>;
+using Tangent = Eigen::Matrix<double,6,1>;
+
+struct Projection {
+    Pose delta = Pose::Identity();
+    double minimum = 0, ratio = 0;
+    bool observable = false;
+};
+
+Projection project(const Information &plane, const Tangent &gradient, const Pose &offset);
+
 struct Frame {
     uint64_t stamp = 0;
     Pose world = Pose::Identity(), odom = Pose::Identity();
+    Pose initial = Pose::Identity(), published = Pose::Identity();
+    Projection projection;
+    bool revisable = false;
     std::vector<Sample> points;
     std::set<Cell> visible;
     size_t dynamic_points = 0, dynamic_surface_points = 0, dynamic_roots = 0;
@@ -107,6 +123,20 @@ inline Pose relativeCorrection(const Pose &world, const Pose &raw) {
                       Eigen::Quaterniond(raw.linear()).conjugate()).normalized().toRotationMatrix();
     delta.translation() = world.translation()-delta.linear()*raw.translation();
     return delta;
+}
+
+// 在线只发布当前帧的绝对后验，不将上一次已发布的增量重复积分。
+// 复访只替换当时允许修订的关键帧，冻结帧不能在尾端借未来观测解除门控。
+inline bool updatePublication(Publication mode, const Batch &batch, bool blocked, Pose &left) {
+    auto &now = *batch.back();
+    now.published = left * now.odom;
+    if (mode == Publication::Geometry || blocked) return false;
+    now.revisable = true;
+    for (const auto &frame : batch)
+        if (frame->revisable && frame->projection.observable)
+            frame->published = frame->odom * frame->projection.delta;
+    left = relativeCorrection(now.published, now.odom);
+    return true;
 }
 
 // 退化时禁止整次复位，防止联合旋转和平移把变化重新耦合到弱轴。

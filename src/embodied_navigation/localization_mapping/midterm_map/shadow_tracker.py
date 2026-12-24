@@ -383,6 +383,8 @@ def estimate_observable_cluster_motion(
 
 @dataclass
 class _ActiveShadowTrack:
+    """保存活跃旁路轨迹的运动状态、锚点云和近期观测证据。"""
+
     track_id: int
     lifecycle: ShadowTrackLifecycle
     center: np.ndarray

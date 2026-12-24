@@ -60,6 +60,23 @@ TEST(DegeneracyGuard, CurrentSourceIndexExcludesDynamicReturnsBeforeCompaction) 
     map.BuildResidualListOMP(points, matches);
     ASSERT_EQ(matches.size(), 1u);
     EXPECT_EQ(matches[0].point_b_, points[2].point_b);
+    // 旁路筛选时保留原生行，但动态点不能替静态子空间提供秩。
+    map.preserve_lio_rows = true;
+    map.BuildResidualListOMP(points, map.ptpl_list_);
+    ASSERT_EQ(map.ptpl_list_.size(), 2u);
+    EXPECT_FALSE(map.ptpl_list_[0].guard_static_);
+    EXPECT_TRUE(map.ptpl_list_[1].guard_static_);
+    Eigen::MatrixXd jacobian = Eigen::MatrixXd::Zero(2,6);
+    jacobian(0,3) = 2.;
+    jacobian(1,4) = 3.;
+    Eigen::Matrix<double,6,6> info = jacobian.transpose() * jacobian;
+    Eigen::VectorXd rhs = Eigen::VectorXd::Zero(6);
+    StatesGroup prior;
+    map.apply_guard(jacobian, Eigen::VectorXd::Ones(2), prior, info, rhs);
+    EXPECT_EQ(info(3,3), 4.);
+    EXPECT_EQ(map.guard_result.H_candidate[21], 0.);
+    EXPECT_EQ(map.guard_result.H_candidate[28], 9.);
+    EXPECT_TRUE(map.guard_activated);
     map.guard_dynamic_mask.clear();
     map.BuildResidualListOMP(points, matches);
     EXPECT_EQ(matches.size(), 2u);

@@ -118,6 +118,7 @@ def read_case(path, case, sensors, reference):
     metrics.update(stream=stream, startup_imu=imu-len(stamps))
 
     def score(trajectory):
+        """按同一组相机时间戳提取位姿，并用当前序列的参考轨迹评分。"""
         return reference.score(t, trajectory[:, :3, 3], trajectory[:, :3, :3])
 
     return live, dict(online=score(online), final=score(final), raw=score(live), runtime=metrics)

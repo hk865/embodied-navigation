@@ -433,7 +433,7 @@ class TestThreeCoreQueries(unittest.TestCase):
 
         origins = np.array([0.0, 0.25, 0.25])
         directions = np.tile(np.array([[1.0, 0.0, 0.0]]), (5, 1))
-        # base_sigma=0.025, hit_thresh=0.075, free_thresh=0.225
+        # 基础标准差为 0.025 米，命中阈值为 0.075 米，自由空间阈值为 0.225 米。
         # 射线0: 4.04 -> 面1(2.0) FREE, 面2(4.0) HIT(略在面后!), 面3(6.0) OCCLUDED, 面4 掠射 UNKNOWN
         # 射线1: 2.15 -> 面1(2.0) 落在 (0.075, 0.225] 灰色死区 -> UNKNOWN
         # 射线2: NaN  -> 无有效回波 -> 全部 UNKNOWN, safe_free_end == 0

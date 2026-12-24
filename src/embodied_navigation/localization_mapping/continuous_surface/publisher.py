@@ -135,6 +135,7 @@ def run(path):
     stopping = False
 
     def stop(*_):
+        """收到终止信号后标记退出，由主循环统一关闭节点并保存记录。"""
         nonlocal stopping
         stopping = True
 

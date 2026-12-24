@@ -11,6 +11,7 @@ def tile_trust(layers):
     empty = np.zeros_like(first)
 
     def mask(key):
+        """读取逐面证据掩码，缺失的证据按未确认处理。"""
         return np.asarray(layers.get(key, empty), dtype=bool)
 
     transmission = mask("confirmed_transmission")

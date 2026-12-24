@@ -943,7 +943,7 @@ struct ClusterSchur {
 
 extern "C" {
 
-void cpp_run_oriented_planar_ba(
+void cpp_solve_planar_window(
     double* poses_ptr, int n_nodes, int n_fixed,
     const double* all_pts_b, int total_pts, const int* pts_offsets,
     const int* edge_a, const int* edge_b,
@@ -971,7 +971,8 @@ void cpp_run_oriented_planar_ba(
     int* out_obs_used,
     int* out_accepted_steps,
     double* out_error_before,
-    double* out_error_after
+    double* out_error_after,
+    double* plane_systems
 ) {
     if (!poses_ptr || !pts_offsets || !out_converged || !out_clusters_used ||
         !out_obs_used || !out_accepted_steps || !out_error_before || !out_error_after) {
@@ -1442,6 +1443,14 @@ void cpp_run_oriented_planar_ba(
                     H_ii.block<3, 3>(0, 3) = w_pt * (a_i * Ss.transpose());
                     H_ii.block<3, 3>(3, 0) = H_ii.block<3, 3>(0, 3).transpose();
                     H_ii.block<3, 3>(3, 3) = w_pt * (S * o.M_b * S.transpose());
+                    // 只在初始线性化点取平面消元后的条件信息。该块不含里程计边和求解器阻尼。
+                    if (plane_systems && round == 0 && iter == 1) {
+                        double* block = plane_systems + 42 * o.node_idx;
+                        Eigen::Map<Mat6> h(block);
+                        Eigen::Map<Vec6> g(block + 36);
+                        h.noalias() += H_ii - w_pt * B * inv_D.asDiagonal() * B.transpose();
+                        g.noalias() += w_pt * g_i;
+                    }
                     for (int r = 0; r < 6; ++r) {
                         schur_diag_sub[row0 + r] += w_pt * (
                             B(r, 0) * B(r, 0) * inv_D[0]
@@ -1578,4 +1587,53 @@ void cpp_run_oriented_planar_ba(
     }
 }
 
+void cpp_run_oriented_planar_ba(
+    double* poses_ptr, int n_nodes, int n_fixed,
+    const double* all_pts_b, int total_pts, const int* pts_offsets,
+    const int* edge_a, const int* edge_b,
+    const double* edge_Z_inv, const double* edge_info,
+    const int* edge_robust, int n_edges,
+    const int* grav_node, const double* grav_body,
+    const double* grav_weight, const int* grav_robust, int n_grav,
+    const double* grav_world_ptr,
+    const int* zp_node, const double* zp_target,
+    const double* zp_weight, const int* zp_robust, int n_zp,
+    const double* plane_rows, int n_plane_points, int n_fixed_planes,
+    double ba_voxel_m,
+    int min_frame_pts,
+    double plane_ratio_max,
+    double plane_thickness_max_m,
+    double min_normal_cos,
+    double max_plane_offset_m,
+    int max_frames_per_cluster,
+    double plane_sigma_m,
+    double cauchy_scale,
+    int outer_rounds,
+    int inner_iterations,
+    int* out_converged,
+    int* out_clusters_used,
+    int* out_obs_used,
+    int* out_accepted_steps,
+    double* out_error_before,
+    double* out_error_after
+) {
+    // 保持现有 Python 加速接口的参数和输出不变。
+    cpp_solve_planar_window(
+        poses_ptr, n_nodes, n_fixed, all_pts_b, total_pts, pts_offsets, edge_a, edge_b, edge_Z_inv,
+        edge_info, edge_robust, n_edges, grav_node, grav_body, grav_weight, grav_robust, n_grav,
+        grav_world_ptr, zp_node, zp_target, zp_weight, zp_robust, n_zp, plane_rows, n_plane_points,
+        n_fixed_planes, ba_voxel_m, min_frame_pts, plane_ratio_max, plane_thickness_max_m, min_normal_cos,
+        max_plane_offset_m, max_frames_per_cluster, plane_sigma_m, cauchy_scale, outer_rounds,
+        inner_iterations, out_converged, out_clusters_used, out_obs_used, out_accepted_steps,
+        out_error_before, out_error_after, nullptr);
+}
 }  // extern "C"
+
+// 中端与后端使用相同的右扰动和 SE(3) 平移雅可比。
+Eigen::Matrix4d planar_increment(const Eigen::Matrix<double, 6, 1>& step) {
+    return se3_exp(step);
+}
+
+Eigen::Matrix<double, 6, 1> planar_offset(const Eigen::Matrix4d& relative) {
+    return se3_log(relative);
+}

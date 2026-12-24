@@ -498,6 +498,7 @@ def _cluster_and_vote(
     parent = list(range(n_vox))
 
     def find(x: int) -> int:
+        """查找候选体素所属连通分量的根节点，沿途压缩路径。"""
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]

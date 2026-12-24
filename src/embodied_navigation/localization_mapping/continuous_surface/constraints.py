@@ -86,6 +86,7 @@ def split_guard(analysis):
     null = analysis.eigenvalues < (.01/.025)**2
 
     def subspace(mask):
+        """按掩码将特征向量划分为弱方向和可观方向，并更新退化标记。"""
         return replace(analysis, weak_basis_Uw=analysis.eigenvectors[:, mask],
                        observable_basis_Vf=analysis.eigenvectors[:, ~mask],
                        is_degenerate=bool(mask.any()))

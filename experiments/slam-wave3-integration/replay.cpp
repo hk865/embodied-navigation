@@ -19,13 +19,17 @@ using midterm::writePose;
 
 class Replay {
     const bool optimize, swap;
+    const midterm::Publication publication;
     fastlivo_backend::AidingStream camera, wheel;
     std::ofstream timing;
     double pair_ms = 0;
     midterm::Window window;
     midterm::ReanchorGate gate;
     Feedback feedback;
-    Pose correction = Pose::Identity();
+    // local 只确定采样点之间的相对位置，绝不直接送入里程计发布链。
+    Pose local = Pose::Identity(), correction = Pose::Identity();
+    uint64_t geometry_revision = 0;
+    bool guard_interval = false;
     int revision_fd;
     uint64_t pose_revision = 0;
     bool weak = false;
@@ -42,7 +46,7 @@ class Replay {
 
         auto k = std::make_shared<midterm::Frame>();
         k->stamp = stamp;
-        k->world = correction*raw;
+        k->initial = k->world = local*raw;
         k->odom = raw;
         const size_t count = midterm::sampleFrame(m, *k);
         const auto batch = window.push(k, weak);
@@ -50,14 +54,20 @@ class Replay {
         const auto solve = Clock::now();
         const auto q = midterm::optimize(batch, window.anchor());
         const double ba_ms = millis(solve);
+        const bool guarded = std::exchange(guard_interval, false);
+        if (q.retained) {
+            local = midterm::relativeCorrection(k->world, raw);
+            ++geometry_revision;
+        }
+        // 五个相机周期内只要触发过补救就冻结。局部窗口仍可计算，但两个外部出口都不提交。
+        const bool blocked = guarded || weak || !q.retained || !k->projection.observable;
+        const bool issued = midterm::updatePublication(publication, batch, blocked, correction);
+        if (issued)
+            midterm::publishRevision(revision_fd, ++pose_revision, stamp, correction, k->published);
         for (const auto &f : batch) {
             revisions << stamp << ' ' << f->stamp;
-            writePose(revisions, f->world);
+            writePose(revisions, f->published);
             revisions << '\n';
-        }
-        if (q.retained) {
-            correction = midterm::relativeCorrection(k->world, raw);
-            midterm::publishRevision(revision_fd, ++pose_revision, stamp, correction, k->world);
         }
         const V3D drift = k->world.translation()-raw.translation();
         Feedback::Receipt r;
@@ -67,10 +77,10 @@ class Replay {
         // 只允许满窗、有独立留出支撑且满足一致性门的增量写图，不重置估计器。
         const auto ready = Clock::now();
         if (swap) {
-            const auto points = midterm::cleanMap(batch, correction.inverse(), support);
+            const auto points = midterm::cleanMap(batch, local.inverse(), support);
             const bool supported = q.retained && batch.size()==midterm::Window::budget &&
                                    support >= 200 && support*5 >= int(count);
-            permit = gate.observe(stamp, drift, correction.linear(), weak, supported);
+            permit = gate.observe(stamp, drift, local.linear(), blocked, supported);
             if (permit && keys%4==0) {
                 // cleanMap 按关键帧时间顺序输出，末尾 support 个点来自本帧。
                 // 不让本帧进入候选树拟合，直接使用原生系的本帧采样点核验新旧面。
@@ -82,10 +92,10 @@ class Replay {
                     world[i].point_w = points[i].body;
                     world[i].var = points[i].covariance;
                 }
-                auto buffer = feedback.prepare(m, stamp, world, pose_revision, validation);
+                auto buffer = feedback.prepare(m, stamp, world, geometry_revision, validation);
                 prepare_ms = millis(ready);
                 r = feedback.commit(m, stamp, std::move(buffer));
-                if ((!r.applied && !r.empty) || r.pose_seq != pose_revision)
+                if ((!r.applied && !r.empty) || r.pose_seq != geometry_revision)
                     throw std::runtime_error("局部热图版本或同戳提交被拒绝");
                 if (r.applied) gate.committed();
                 const auto retire = Clock::now();
@@ -96,19 +106,21 @@ class Replay {
         const bool reanchored = (raw.translation() != m._state.pos_end || raw.linear() != m._state.rot_end);
         log << stamp << ' ' << batch.size() << ' ' << window.resident() << ' ' << window.anchor()
             << ' ' << window.reactivated << ' ' << strength << ' ' << weak << ' ' << q.clusters
-            << ' ' << q.observations << ' ' << q.accepted << ' ' << q.retained << ' ' << drift.norm()
+            << ' ' << q.observations << ' ' << q.accepted << ' ' << issued << ' ' << drift.norm()
             << ' ' << support << ' ' << (r.applied ? r.swap_ns : 0) << ' ' << reanchored << ' ' << r.voxels
             << ' ' << r.visual_voxels << ' ' << select_ms << ' ' << ba_ms << ' ' << prepare_ms
             << ' ' << retire_ms << ' ' << millis(start) << ' ' << pose_revision << ' ' << r.pose_seq
             << ' ' << r.invalidated << ' ' << r.preserved << ' ' << r.empty << ' ' << permit
             << ' ' << m.vio_manager->feat_map.size() << ' ' << map.voxel_map_.size()
-            << ' ' << k->dynamic_points << ' ' << k->dynamic_surface_points << ' ' << k->dynamic_roots << std::endl;
+            << ' ' << k->dynamic_points << ' ' << k->dynamic_surface_points << ' ' << k->dynamic_roots
+            << ' ' << q.retained << ' ' << geometry_revision << ' ' << guarded << ' ' << blocked
+            << ' ' << k->projection.minimum << ' ' << k->projection.ratio << std::endl;
     }
 public:
     midterm::Tracking tracking;
     int frames = 0, keys = 0;
-    Replay(bool ba, bool hot, const std::string &aiding, const std::string &out, int fd):
-            optimize(ba), swap(hot), camera(aiding, !aiding.empty(), false),
+    Replay(bool ba, bool hot, midterm::Publication mode, const std::string &aiding, const std::string &out, int fd):
+            optimize(ba), swap(hot), publication(mode), camera(aiding, !aiding.empty(), false),
             wheel(aiding, !aiding.empty(), true), timing(out+"/frames.txt"), window(true), revision_fd(fd),
             online(out+"/online.txt"), revisions(out+"/revisions.txt"), log(out+"/events.txt"), tracking(out) {
         for (auto *file : {&online, &revisions, &log, &timing}) {
@@ -118,8 +130,9 @@ public:
         log << "stamp count resident anchor reactivated strength weak clusters observations steps retained "
                "drift support swap_ns reanchored voxels visual select_ms ba_ms prepare_ms retire_ms total_ms "
                "pose_revision applied_revision invalidated preserved empty permit visual_buckets lidar_roots "
-               "dynamic_points dynamic_surface_points dynamic_roots\n";
-        timing << "stamp ms mask degenerate damped visual wheel matches\n";
+               "dynamic_points dynamic_surface_points dynamic_roots "
+               "ba_accepted geometry_revision guarded blocked minimum ratio\n";
+        timing << "stamp ms mask degenerate damped visual wheel matches activated\n";
     }
 
     void process(LIVMapper &m) {
@@ -136,7 +149,10 @@ public:
                 map.wheel_velocity = wheel.take(map.previous_stamp, now);
             }
             m.stateEstimationAndMapping();
-            if (lidar) pair_ms = millis(start);
+            if (lidar) {
+                guard_interval |= map.guard_activated;
+                pair_ms = millis(start);
+            }
             if (m.LidarMeasures.lio_vio_flg != VIO ||
                 m.pending_pair.outcome != PendingLivoPair::VioCompleted) continue;
             const auto stamp = m.pending_pair.source_stamp_ns;
@@ -161,7 +177,7 @@ public:
             timing << stamp << ' ' << ms << ' ' << std::count(map.guard_dynamic_mask.begin(),
                       map.guard_dynamic_mask.end(), uint8_t(1)) << ' ' << map.guard_result.is_degenerate
                    << ' ' << map.guard_projected << ' ' << map.used_visual << ' ' << map.used_wheel
-                   << ' ' << map.ptpl_list_.size() << '\n';
+                   << ' ' << map.ptpl_list_.size() << ' ' << map.guard_activated << '\n';
             online << stamp;
             writePose(online, correction*live);
             writePose(online, correction);
@@ -192,7 +208,12 @@ void run(int argc, char **argv) {
     if (swap && !ba) throw std::invalid_argument("热换需要局部优化提供候选平面");
     if (!aiding.empty() && !mapper.voxelmap_manager->guard_params.enabled)
         throw std::invalid_argument("速度补救需要启用退化守卫");
-    Replay replay(ba, swap, aiding, argv[2], std::stoi(argv[4]));
+    const auto publication = node->declare_parameter<std::string>("feedback.publication", "geometry");
+    if (publication != "geometry" && publication != "regularized")
+        throw std::invalid_argument("未知局部反馈发布方式");
+    mapper.voxelmap_manager->preserve_lio_rows = node->declare_parameter<bool>("feedback.preserve_lio", false);
+    const auto mode = publication == "geometry" ? midterm::Publication::Geometry : midterm::Publication::Regularized;
+    Replay replay(ba, swap, mode, aiding, argv[2], std::stoi(argv[4]));
     // 固定稠密代数的归约顺序，保留原生独立残差槽的并行计算。
     Eigen::setNbThreads(1);
     cv::setNumThreads(1);

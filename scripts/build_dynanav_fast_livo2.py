@@ -53,6 +53,7 @@ def _write_capture_message_env(build_root: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """在仓库外暂存并构建 FAST-LIVO2，可按需运行原生测试。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-root", type=Path, required=True, help="New external build directory")
     parser.add_argument("--dependency-prefix", type=Path, required=True, help="ROS install prefix with livox/vikit")

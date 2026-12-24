@@ -560,7 +560,15 @@
  #include <Eigen/Dense>
  #include <fstream>
  #include <math.h>
-@@ -202,6 +204,30 @@
+@@ -67,6 +69,7 @@
+     double eigen_value_;
+     bool is_valid_;
+     float dis_to_plane_;
++    bool guard_static_ = true;
+     // Read-only diagnostic sidecar, never used by association or estimation.
+     size_t diag_source_index_ = 0;
+     int diag_origin_ = 0, diag_plane_id_ = -1, diag_plane_points_ = 0;
+@@ -202,6 +205,32 @@
  class VoxelMapManager {
    public:
      VoxelMapManager() = default;
@@ -568,6 +576,8 @@
 +    fastlivo_backend::DalioResult guard_result;
 +    double guard_mean_weight = 0;
 +    bool guard_projected = false;
++    bool guard_activated = false;
++    bool preserve_lio_rows = false;
 +    bool guard_previous = false;
 +    double guard_length = 0, guard_ratio = 0, guard_maximum = 0;
 +    // 上游动态簇或生存计数可按当前匹配行联合否决，默认保留所有匹配。
@@ -597,7 +607,7 @@
      vector<pointWithVar>().swap(pv_list_);
      pv_list_.resize(feats_down_size_);
 
-+    guard_projected = used_visual = used_wheel = false;
++    guard_activated = guard_projected = used_visual = used_wheel = false;
      int rematch_num = 0;
      MD(DIM_STATE, DIM_STATE) G, H_T_H, I_STATE;
      G.setZero();
@@ -637,17 +647,19 @@
      // double t2 = omp_get_wtime();
      // scan_count++;
      // ekf_time = t2 - t0 - build_residual_time;
-@@ -1119,7 +1131,8 @@
+@@ -1119,7 +1131,10 @@
          }
      }
      for (size_t i = 0; i < useful_ptpl.size(); i++) {
 -        if (useful_ptpl[i]) {
 +        // 先用源点下标取当前动态掩码，再压紧匹配行，不能用压紧后的行号反查。
-+        if (useful_ptpl[i] && static_candidate_mask(i)) {
++        if (useful_ptpl[i]) {
++            all_ptpl_list[i].guard_static_ = static_candidate_mask(i);
++            if (!preserve_lio_rows && !all_ptpl_list[i].guard_static_) continue;
              ptpl_list.push_back(all_ptpl_list[i]);
          }
      }
-@@ -1432,3 +1445,100 @@
+@@ -1432,3 +1447,119 @@
      std::cout << RED << "[DEBUG]: Delete " << delete_voxel_cout << " root voxels" << RESET << "\n";
      // std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" voxels using "<<delete_time<<" s"<<RESET<<"\n";
  }
@@ -657,14 +669,32 @@
 +                                 StatesGroup &propagated, Eigen::Matrix<double, 6, 6> &information,
 +                                 Eigen::VectorXd &rhs) {
 +    using namespace fastlivo_backend;
-+    const double support = weights.sum();
-+    guard_mean_weight = weights.size() ? support / weights.size() : 0;
++    // 静态子集仅用于退化谱、支撑量和补救方向。保留原生行时不从里程计方程删除残差。
++    auto candidate = [&](size_t i) {
++        return !preserve_lio_rows || guard_dynamic_mask.empty() || ptpl_list_[i].guard_static_;
++    };
++    auto geometry = information;
++    double support = weights.sum();
++    size_t rows = weights.size();
++    if (preserve_lio_rows && !guard_dynamic_mask.empty()) {
++        for (size_t i = 0; i < ptpl_list_.size(); ++i) {
++            if (candidate(i)) continue;
++            geometry.noalias() -= weights(i) * jacobian.row(i).transpose() * jacobian.row(i);
++            support -= weights(i);
++            --rows;
++        }
++        if (!rows) {
++            support = 0;
++            geometry.setZero();
++        }
++    }
++    guard_mean_weight = rows ? support / rows : 0;
 +    guard_length = guard_params.scale_l0_m;
 +    if (guard_params.normalized) {
 +        std::vector<double> ranges;
 +        ranges.reserve(ptpl_list_.size());
 +        for (const auto &p : ptpl_list_)
-+            ranges.push_back(p.point_b_.norm());
++            if (p.guard_static_) ranges.push_back(p.point_b_.norm());
 +        guard_length = scene_scale(ranges, guard_length);
 +    }
 +    const auto d = scale_diag_6(guard_length);
@@ -672,7 +702,7 @@
 +    Vec6 eigen{};
 +    for (int i = 0; i < 6; ++i)
 +        for (int j = 0; j < 6; ++j)
-+            h[6*i+j] = information(i,j) * d[i] * d[j];
++            h[6*i+j] = geometry(i,j) * d[i] * d[j];
 +    symmetric_eigen_6x6(h, eigen, vectors);
 +    for (auto &value : eigen)
 +        value = std::max(0., value);
@@ -685,7 +715,7 @@
 +        [&](size_t i, Vec6 &row) {
 +            for (int k = 0; k < 6; ++k)
 +                row[k] = jacobian(i,k);
-+            return weights(i);
++            return candidate(i) ? weights(i) : 0.;
 +        }, guard_previous);
 +    auto &result = guard_result;
 +    result.H_candidate = h;
@@ -694,6 +724,7 @@
 +    const double threshold = guard_previous ? local.lambda_recover : local.lambda_degenerate;
 +    result.weak_dim = std::count_if(eigen.begin(), eigen.end(), [&](double x){ return x < threshold; });
 +    result.is_degenerate = result.weak_dim != 0;
++    guard_activated |= result.is_degenerate;
 +    if (!local.project || !result.is_degenerate)
 +        return;
 +

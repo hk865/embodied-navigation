@@ -102,6 +102,8 @@ void planes() {
     const auto fixed = frames[3]->world.matrix();
     const auto result = optimize(frames,frames[3]->stamp);
     assert(result.retained && result.clusters>=12 && result.after<result.before);
+    // 单平面在里程计边帮助下也能优化，但不能凭先验获得可观测性。
+    assert(!frames.back()->projection.observable);
     assert(frames[3]->world.matrix().isApprox(fixed,1e-12));
     for (const auto &f : frames)
         assert(f->world.matrix().isApprox(f->odom.matrix(),1e-4));
@@ -127,10 +129,53 @@ void votes() {
     assert(points[0].covariance.isApprox(target.linear()*cov*target.linear().transpose()));
 }
 
+void projection() {
+    Information h = Information::Identity();
+    h.diagonal() << 40000, 50000, 60000, 1000000, 1500000, 2000000;
+    Tangent g = Tangent::Zero();
+    g[0] = -80.;
+    auto out = project(h, g, Pose::Identity());
+    assert(out.observable && std::abs(out.delta.translation().x() - .001) < 1e-12);
+    Pose prior = Pose::Identity();
+    prior.translation().x() = .002;
+    auto repeat = project(h, Tangent::Zero(), prior);
+    assert(repeat.delta.matrix().isApprox(out.delta.matrix(), 1e-12));
+    // 最大特征值过大时，即使最小特征值已达绝对门槛也要拒绝。
+    h(0,0) = 500;
+    assert(!project(h, g, Pose::Identity()).observable);
+    h = 300*Information::Identity();
+    h.bottomRightCorner<3,3>() *= 25.;
+    assert(!project(h, g, Pose::Identity()).observable);
+}
+
+void publication() {
+    Pose left = Pose::Identity();
+    auto k = makeFrame(1);
+    k->odom.translation().x() = 50.;
+    k->projection.observable = true;
+    k->projection.delta.translation().y() = .002;
+    assert(!updatePublication(Publication::Geometry, {k}, false, left));
+    assert(left.matrix().isIdentity() && k->published.matrix() == k->odom.matrix());
+    for (int i=0; i<200; ++i)
+        assert(updatePublication(Publication::Regularized, {k}, false, left));
+    assert(std::abs(left.translation().y() - .002) < 1e-12);
+    const Pose first = left;
+    auto frozen = makeFrame(2);
+    frozen->projection.observable = true;
+    frozen->projection.delta.translation().x() = .01;
+    assert(!updatePublication(Publication::Regularized, {k, frozen}, true, left));
+    assert(first.matrix() == left.matrix());
+    const Pose hold = frozen->published;
+    assert(updatePublication(Publication::Regularized, {frozen, k}, false, left));
+    assert(hold.matrix() == frozen->published.matrix());
+}
+
 int main(int argc, char **argv) {
     assert(argc==2);
     const std::string name(argv[1]);
-    if (name=="budget") budget();
+    if (name=="projection") projection();
+    else if (name=="publication") publication();
+    else if (name=="budget") budget();
     else if (name=="parallax") parallax();
     else if (name=="gate") gate();
     else if (name=="weak") weak();

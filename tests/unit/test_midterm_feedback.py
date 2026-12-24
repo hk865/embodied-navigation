@@ -47,3 +47,11 @@ class WindowTest(unittest.TestCase):
 
     def test_repeated_frame_change_remains_rigid(self):
         self.check("rotation")
+
+    def test_projection_requires_full_rank_before_adding_odometry(self):
+        """核验绝对下限、条件数、先验强度与回访线性化中心。"""
+        self.check("projection")
+
+    def test_publication_is_bounded_and_freezes_weak_frames(self):
+        """纯地图不修订，正则修订不重复积分，弱帧不受事后污染。"""
+        self.check("publication")
