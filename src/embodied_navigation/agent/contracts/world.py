@@ -30,6 +30,24 @@ class LocomotionActuatorPort(Protocol):
 
 
 @runtime_checkable
+class PlaybookActuatorPort(Protocol):
+    """支持有界战术预案机动的执行器可选接口。"""
+
+    def submit_maneuver(
+        self,
+        playbook_id: str,
+        *,
+        body_forward_mps: float = 0.0,
+        body_lateral_mps: float = 0.0,
+        yaw_rate_rps: float = 0.0,
+        duration_s: float = 0.0,
+        reverse: bool = False,
+    ) -> dict[str, Any]:
+        """向底层执行器提交一条有界速度与时长的战术机动预案。"""
+        ...
+
+
+@runtime_checkable
 class SpatialMemoryPort(Protocol):
     @property
     def graph(self) -> KeyframeSceneGraph: ...

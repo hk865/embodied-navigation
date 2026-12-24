@@ -7,9 +7,15 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
+from embodied_navigation.agent.contracts.fast_harness import (
+    ExternalQueryPort,
+    MemoryAnchorRecord,
+    OcrBackend,
+)
 from embodied_navigation.agent.contracts.world import MemoryWorldPort
 from embodied_navigation.agent.prompts.embodied_prompts import precise_stop_guidance
 from embodied_navigation.agent.runtime import ToolCall, ToolResult, ToolSpec
+from embodied_navigation.agent.tools.embodied_tools.commonsense import build_commonsense_tools
 from embodied_navigation.agent.tools.embodied_tools.context import MemoryToolContext, ToolContext
 from embodied_navigation.agent.tools.embodied_tools.memory_vision import (
     handle_finish_task,
@@ -35,7 +41,19 @@ from embodied_navigation.agent.tools.observation_views import (
 )
 
 
-def build_world_memory_tools(ctx: MemoryToolContext):
+def _has_commonsense_hooks(ctx: MemoryToolContext) -> bool:
+    """判断记忆上下文是否显式挂载了任意常识扩展钩子。"""
+    return any(
+        getattr(ctx, attr, None) is not None
+        for attr in ("ocr_backend", "external_query_port", "anchor_query_fn", "record_anchor_fn")
+    )
+
+
+def build_world_memory_tools(
+    ctx: MemoryToolContext,
+    *,
+    include_commonsense_tools: bool | None = None,
+):
     """将检索、证据读取、实例信念与观测分割绑定到同一个世界。"""
     tools = [
         (
@@ -141,6 +159,13 @@ def build_world_memory_tools(ctx: MemoryToolContext):
             partial(handle_update_belief, ctx),
         ),
     ]
+    should_register_commonsense = (
+        _has_commonsense_hooks(ctx)
+        if include_commonsense_tools is None
+        else bool(include_commonsense_tools)
+    )
+    if should_register_commonsense:
+        tools.extend(build_commonsense_tools(ctx))
     for _, handler in tools:
         setattr(handler, "_rank_snapshot_daemon", ctx.daemon)
     return tools
@@ -162,6 +187,12 @@ def build_agent_tools(
     turn_step_deg: float = 30.0,
     frame_store: ObservationFrameStore | None = None,
     prior_object_ids: Collection[str] = (),
+    ocr_backend: OcrBackend | None = None,
+    external_query_port: ExternalQueryPort | None = None,
+    anchor_query_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    record_anchor_fn: Callable[[MemoryAnchorRecord], Any] | None = None,
+    max_external_queries: int = 3,
+    include_commonsense_tools: bool | None = None,
 ) -> list[tuple[ToolSpec, Callable[[ToolCall], ToolResult]]]:
     """根据注入的观测端口与运动执行器组装具身工具。"""
     out_root = daemon.output_dir.resolve()
@@ -193,6 +224,11 @@ def build_agent_tools(
         frame_store=frame_store,
         prior_object_ids=prior_object_ids,
         enable_pixel_goal=enable_pixel_goal,
+        ocr_backend=ocr_backend,
+        external_query_port=external_query_port,
+        anchor_query_fn=anchor_query_fn,
+        record_anchor_fn=record_anchor_fn,
+        max_external_queries=max_external_queries,
     )
 
     finish_description = (
@@ -293,7 +329,7 @@ def build_agent_tools(
             ),
             partial(handle_maneuver, ctx),
         ),
-        *build_world_memory_tools(ctx),
+        *build_world_memory_tools(ctx, include_commonsense_tools=include_commonsense_tools),
         (
             ToolSpec(
                 name="finish_task",

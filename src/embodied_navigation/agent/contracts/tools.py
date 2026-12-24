@@ -17,10 +17,13 @@ _TOOL_CAPABILITIES = {
     "traverse_stairs": frozenset({"motion", "verify"}),
     "scan_surroundings": frozenset({"motion", "scan", "verify", "recheck"}),
     "inspect_vision": frozenset({"inspect", "contradiction", "verify", "recheck"}),
+    "inspect_signage": frozenset({"inspect", "ocr", "landmark", "recheck", "commonsense"}),
     "query_pixel_3d": frozenset({"pixel", "contradiction", "verify", "recheck"}),
     "observe_landmark": frozenset({"landmark", "contradiction", "verify"}),
     "query_world": frozenset({"recheck"}),
+    "query_memory_schema": frozenset({"recheck", "memory", "commonsense"}),
     "get_evidence": frozenset({"recheck"}),
+    "ask_human": frozenset({"external", "commonsense"}),
     "update_belief": frozenset({"belief"}),
     "finish_task": frozenset({"finish"}),
 }
