@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 2026-12-24 本地实验分支 `exp/slam-midterm-ba-frontend-feedback` 自 `2e4e5f9` 开展[固定预算局部 BA 和原生三臂反馈研究](experiments/slam-midterm-ba-frontend-feedback/REPORT.md)。[同输入回放入口](experiments/slam-midterm-ba-frontend-feedback/matrix.py)读取数据卷内冻结的激光、相机、IMU 流。原生导航启动器继续沿用原接线。
+> 2026-12-24 本地实验分支 `exp/slam-midterm-ba-frontend-feedback` 自 `2e4e5f9` 开展[固定预算局部 BA 和原生三臂反馈研究](experiments/slam-midterm-ba-frontend-feedback/REPORT.md)。[同输入回放入口](experiments/slam-midterm-ba-frontend-feedback/matrix.py)在固定原生前缀下比较外置发布、局部面元增量与门控增量，按 IMU 戳连续发布并同步子图修订。原生导航启动器继续沿用原接线。
 
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 

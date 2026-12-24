@@ -226,7 +226,7 @@ tests/
 | [`native/dynanav_lio/test_multicamera_shadow.cpp`](native/dynanav_lio/test_multicamera_shadow.cpp) | 原生 FAST-LIVO2 多相机 shadow 分支（合成纹理几何，不声称传感器/GPU 结果） | CTest `dynanav_multicamera_shadow_native` |
 | [`native/dynanav_lio/replay_multicamera_shadow.cpp`](native/dynanav_lio/replay_multicamera_shadow.cpp) | 多相机 shadow 回放工具（消费冻结快照，仅构建，不注册 CTest） | 可执行文件 |
 | [`native/dynanav_lio/test_visual_snapshot.cpp`](native/dynanav_lio/test_visual_snapshot.cpp) | `visual_snapshot` 输出契约 fixture | CTest `dynanav_visual_snapshot_native` |
-| [`native/dynanav_lio/test_local_feedback.cpp`](native/dynanav_lio/test_local_feedback.cpp) | 2026-12-24 新增。需含补丁 `0022` 的原生构建，验证同源激光与视觉热图、帧边界换图、原子重锚和协方差交叉项 | CTest `dynanav_local_feedback_native` |
+| [`native/dynanav_lio/test_local_feedback.cpp`](native/dynanav_lio/test_local_feedback.cpp) | 2026-12-24 新增。需含补丁 `0022` 的原生构建，验证增量换图、留出残差、历史视觉引用保留、帧边界拒绝、原生状态与协方差不变 | CTest `dynanav_local_feedback_native` |
 | [`native/dynanav_lio/test_multicamera_joint.cpp`](native/dynanav_lio/test_multicamera_joint.cpp) | 多相机联合更新的数值契约（gtest 风格） | CTest `dynanav_multicamera_joint_native` |
 | [`native/dynanav_pct_scan/ros_smoke.py`](native/dynanav_pct_scan/ros_smoke.py) | 可选的合成 ROS 冒烟：启动真实 `scripts/run_dynanav_pct_scan.py` worker，注入 clock/LIO/VIO/cloud，校验 revision、取消与紧急保持；需 `DYNANAV_SCAN_TEST_PREFIX` 与隔离 `ROS_DOMAIN_ID` | `main()` |
 | [`native/local_initialization/acceptance.cpp`](native/local_initialization/acceptance.cpp) | 对机械提取的真实 SCAN 局部初始化块做数值验收（close-goal guard、多项式轨迹） | `main()` |
