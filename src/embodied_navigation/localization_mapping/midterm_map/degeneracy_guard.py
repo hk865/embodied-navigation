@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -253,6 +253,7 @@ def dalio_incremental_select(
     selected_count = 0
     early_stopped = False
     batch_sz = int(config.batch_size)
+    active_thresh = config.lambda_recover if prev_degenerate else config.lambda_degenerate
 
     for start in range(0, limit, batch_sz):
         end = min(start + batch_sz, limit)
@@ -263,19 +264,19 @@ def dalio_incremental_select(
         used_batches += 1
         h_sym = _symmetric(h_selected)
         min_eig = float(np.linalg.eigvalsh(h_sym)[0])
-        if min_eig >= config.lambda_early_stop:
-            early_stopped = True
+        if min_eig >= max(config.lambda_early_stop, active_thresh):
+            early_stopped = end < len(j_valid_w)
             break
 
     h_selected = _symmetric(h_selected)
-    if compute_full_candidate and (early_stopped or selected_count < int(j_valid_w.shape[0])):
-        h_candidate = _symmetric(j_valid_w.T @ j_valid_w) if j_valid_w.shape[0] > 0 else np.zeros((6, 6), dtype=np.float64)
+    # 预算截断会隐藏有效约束，即使省略常规全量谱也要排除预算不足。
+    if selected_count < len(j_valid_w) and (compute_full_candidate or limit < len(j_valid_w)):
+        h_candidate = _symmetric(j_valid_w.T @ j_valid_w)
     else:
         h_candidate = h_selected.copy()
 
     eigvals, eigvecs = np.linalg.eigh(h_selected)
     eigvals = np.maximum(eigvals, 0.0)
-    active_thresh = config.lambda_recover if prev_degenerate else config.lambda_degenerate
     sel_weak = float(eigvals[0]) < active_thresh
     cand_min_eig = float(np.linalg.eigvalsh(h_candidate)[0]) if j_valid_w.shape[0] > 0 else 0.0
     cand_strong = cand_min_eig >= active_thresh
@@ -476,6 +477,7 @@ class FineStructureProtectionResult:
     scarce_surface_ids: tuple[int, ...]
     weak_sensitive_surface_ids: tuple[int, ...]
     normal_ratios: dict[int, float]
+    survival_counts: dict[int, int] = field(default_factory=dict)
 
 
 class FineStructureProtector:
@@ -486,7 +488,15 @@ class FineStructureProtector:
         config: DegeneracyGuardConfig | None = None,
         *,
         weak_normal_sensitivity_min: float = 0.25,
+        min_survival_keyframes: int = 2,
     ) -> None:
+        """指定时序保护所需的连续观测关键帧数。"""
+        if type(min_survival_keyframes) is not int or min_survival_keyframes < 1:
+            raise ValueError("min_survival_keyframes 必须为正整数")
+        self.min_survival_keyframes = min_survival_keyframes
+        self._keyframe_id: int | None = None
+        self._previous: dict[int, tuple[SurfaceElement, int]] = {}
+        self._current: dict[int, tuple[SurfaceElement, int]] = {}
         self.config = DegeneracyGuardConfig() if config is None else config
         self.weak_normal_sensitivity_min = float(weak_normal_sensitivity_min)
         self._last_healthy_frame_id: int | None = None
@@ -526,18 +536,52 @@ class FineStructureProtector:
         dots = np.abs(_HEMISPHERE_DIRS @ normal)
         return int(np.argmax(dots))
 
+    def _update_survival(self, keyframe_id: int, active: list[SurfaceElement]) -> dict[int, int]:
+        """按当前关键帧的完整观测重算计数，同帧重试不累加，回放倒退时重置。"""
+        if self._keyframe_id != keyframe_id:
+            advancing = self._keyframe_id is not None and keyframe_id > self._keyframe_id
+            self._previous = self._current if advancing else {}
+            self._keyframe_id = keyframe_id
+        self._current = {}
+        counts = {}
+        for surf in active:
+            sid = surf.surface_id
+            if keyframe_id not in surf.source_frames or surf.last_free_ns > surf.last_hit_ns:
+                counts[sid] = 0
+                continue
+            anchor, count = self._previous.get(sid, (surf, 0))
+            # 对照首次命中位置，防止逐帧微移的边缘借相邻帧相似性长期累积。
+            if count and (
+                anchor.submap_id != surf.submap_id
+                or np.linalg.norm(anchor.center - surf.center) > self.config.fine_voxel_size / 2
+                or self._normal_bin(anchor.normal) != self._normal_bin(surf.normal)
+            ):
+                anchor, count = surf, 0
+            counts[sid] = count + 1
+            self._current[sid] = (anchor, count + 1)
+        return counts
+
     def protect_surfaces(
         self,
         surfaces: Iterable[SurfaceElement],
         analysis: DegeneracyAnalysis,
         *,
         extra_pinned_frame_ids: Iterable[int] = (),
+        keyframe_id: int | None = None,
     ) -> FineStructureProtectionResult:
-        """识别法向稀缺或沿弱方向敏感的细结构面元，输出保护名单与锚点帧。"""
+        """识别稀缺或弱轴敏感的面元，返回保护名单与锚点帧。
+
+        传入关键帧编号时，每帧提交一次完整列表（含空帧），面元需有稳定身份，
+        且 source_frames 包含当帧才能续计。省略编号时仅做单帧分析，不改变生存计数。
+        """
         active = [s for s in surfaces if s.active]
+        counts = {}
+        if keyframe_id is not None:
+            counts = self._update_survival(keyframe_id, active)
+            active = [s for s in active if counts[s.surface_id] >= self.min_survival_keyframes]
         pinned = tuple(dict.fromkeys((*self._pinned_anchor_frame_ids, *(int(f) for f in extra_pinned_frame_ids))))
         if not active:
-            return FineStructureProtectionResult((), pinned, (), (), (), {})
+            return FineStructureProtectionResult((), pinned, (), (), (), {}, counts)
 
         bins: dict[int, int] = {}
         surf_bin: dict[int, int] = {}
@@ -577,4 +621,5 @@ class FineStructureProtector:
             scarce_surface_ids=tuple(scarce_ids),
             weak_sensitive_surface_ids=tuple(weak_ids),
             normal_ratios=normal_ratios,
+            survival_counts=counts,
         )

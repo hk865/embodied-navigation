@@ -32,6 +32,7 @@ from embodied_navigation.localization_mapping.midterm_map import (  # noqa: E402
 
 
 def _parse_fields(buf: bytes | memoryview) -> dict[str, bytes]:
+    """解析包含长度前缀的 ROS1 记录头。"""
     pos, out, mv = 0, {}, memoryview(buf)
     while pos < len(mv):
         (fl,) = struct.unpack_from("<I", mv, pos)
@@ -41,14 +42,9 @@ def _parse_fields(buf: bytes | memoryview) -> dict[str, bytes]:
     return out
 
 
-def iter_livox_scans(
-    bag_path: Path, topic: str, *, stride: int = 10, max_frames: int = 60,
-    start_s: float = 0.0, end_s: float | None = None,
-):
-    """流式读取未压缩 ROSBAG V2.0 指定 Livox CustomMsg 话题点云。"""
-    conns: set[int] = set()
-    t0: float | None = None
-    seen = yielded = 0
+def iter_bag_messages(bag_path: Path, topics: set[str]):
+    """按记录顺序返回指定话题和原始消息体，仅接收无压缩的 ROS1 包。"""
+    conns: dict[int, str] = {}
     with bag_path.open("rb") as f:
         if f.read(13) != b"#ROSBAG V2.0\n":
             raise ValueError(f"非 ROSBAG V2.0 文件: {bag_path}")
@@ -56,7 +52,7 @@ def iter_livox_scans(
         f.seek(hl, 1)
         (dl,) = struct.unpack("<I", f.read(4))
         f.seek(dl, 1)
-        while yielded < max_frames:
+        while True:
             raw_hl = f.read(4)
             if len(raw_hl) < 4:
                 break
@@ -69,7 +65,7 @@ def iter_livox_scans(
             if rh.get("compression", b"none") != b"none":
                 raise ValueError("仅支持未压缩 ROSBAG V2.0 chunk")
             chunk, pos = memoryview(f.read(rdl)), 0
-            while pos + 4 <= len(chunk) and yielded < max_frames:
+            while pos + 4 <= len(chunk):
                 (shl,) = struct.unpack_from("<I", chunk, pos)
                 sub_h = _parse_fields(chunk[pos + 4 : pos + 4 + shl])
                 pos += 4 + shl
@@ -77,32 +73,50 @@ def iter_livox_scans(
                 sub_d = chunk[pos + 4 : pos + 4 + sdl]
                 pos += 4 + sdl
                 sop = sub_h["op"][0]
-                if sop == 0x07 and sub_h.get("topic", b"").decode("utf-8", "ignore") == topic:
-                    conns.add(struct.unpack("<I", sub_h["conn"])[0])
-                elif sop == 0x02 and len(sub_d) >= 36:
+                if sop in (0x07, 0x02):
                     cid = struct.unpack("<I", sub_h["conn"])[0]
-                    if cid not in conns:
-                        continue
-                    _, sec, nsec, flen = struct.unpack_from("<IIII", sub_d, 0)
-                    ts = sec + nsec * 1e-9
-                    t0 = ts if t0 is None else t0
-                    rel_s = ts - t0
-                    if rel_s < start_s:
-                        continue
-                    if end_s is not None and rel_s > end_s:
-                        return
-                    seen += 1
-                    if (seen - 1) % stride != 0:
-                        continue
-                    off = 16 + flen
-                    _, pt_num = struct.unpack_from("<QI", sub_d, off)
-                    (vec_len,) = struct.unpack_from("<I", sub_d, off + 16)
-                    pts_off = off + 20
-                    if pt_num != vec_len or vec_len < 60 or pts_off + 19 * vec_len > len(sub_d):
-                        continue
-                    xyz = np.ndarray((vec_len, 3), dtype="<f4", buffer=sub_d, offset=pts_off + 4, strides=(19, 4))
-                    yield rel_s, np.array(xyz, dtype=np.float64, copy=True)
-                    yielded += 1
+                    if sop == 0x07:
+                        name = sub_h["topic"].decode("utf-8")
+                        if name in topics:
+                            conns[cid] = name
+                    elif cid in conns:
+                        yield conns[cid], sub_d
+
+
+def iter_livox_scans(
+    bag_path: Path, topic: str, *, stride: int = 10, max_frames: int = 60,
+    start_s: float = 0.0, end_s: float | None = None,
+):
+    """流式读取未压缩 ROSBAG V2.0 指定 Livox CustomMsg 话题点云。"""
+    t0: float | None = None
+    seen = yielded = 0
+    if max_frames <= 0:
+        return
+    for _, sub_d in iter_bag_messages(bag_path, {topic}):
+        if len(sub_d) < 36:
+            continue
+        _, sec, nsec, flen = struct.unpack_from("<IIII", sub_d, 0)
+        ts = sec + nsec * 1e-9
+        t0 = ts if t0 is None else t0
+        rel_s = ts - t0
+        if rel_s < start_s:
+            continue
+        if end_s is not None and rel_s > end_s:
+            return
+        seen += 1
+        if (seen - 1) % stride != 0:
+            continue
+        off = 16 + flen
+        _, pt_num = struct.unpack_from("<QI", sub_d, off)
+        (vec_len,) = struct.unpack_from("<I", sub_d, off + 16)
+        pts_off = off + 20
+        if pt_num != vec_len or vec_len < 60 or pts_off + 19 * vec_len > len(sub_d):
+            continue
+        xyz = np.ndarray((vec_len, 3), dtype="<f4", buffer=sub_d, offset=pts_off + 4, strides=(19, 4))
+        yield rel_s, np.array(xyz, dtype=np.float64, copy=True)
+        yielded += 1
+        if yielded >= max_frames:
+            break
 
 
 def extract_planar_jacobians(
@@ -217,6 +231,7 @@ def evaluate_bag(
 
 
 def main() -> None:
+    """按命令行指定的时间窗和代理方差评估各序列。"""
     p = argparse.ArgumentParser(description="Wave 2C 真实退化 bag 评测")
     p.add_argument("--spec", action="append", required=True, help="label:bag_path:topic:start_s:end_s")
     p.add_argument("--variance", type=float, default=0.05)

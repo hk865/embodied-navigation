@@ -103,3 +103,18 @@ ament_target_dependencies(test_multicamera_joint rclcpp fast_livo2_core image_tr
 target_link_libraries(test_multicamera_joint GTest::gtest_main fast_livo2_core::fast_livo2_core)
 add_test(NAME dynanav_multicamera_joint_native COMMAND test_multicamera_joint)
 set_tests_properties(dynanav_multicamera_joint_native PROPERTIES TIMEOUT 30)
+
+# 同一套驱动分别链接原版与构建期补丁版，输入只含点云和惯导。
+add_executable(replay_degeneracy
+    ../../../experiments/slam-degeneracy-guard-and-selection/replay_degeneracy.cpp)
+target_include_directories(replay_degeneracy PRIVATE "${native_prefix}/include")
+target_compile_definitions(replay_degeneracy PRIVATE X86_ARCH ROOT_DIR="${CMAKE_CURRENT_BINARY_DIR}/")
+ament_target_dependencies(replay_degeneracy rclcpp fast_livo2_core image_transport)
+target_link_libraries(replay_degeneracy fast_livo2_core::fast_livo2_core)
+
+add_executable(test_degeneracy_guard test_degeneracy_guard.cpp)
+target_include_directories(test_degeneracy_guard PRIVATE "${native_prefix}/include")
+target_compile_definitions(test_degeneracy_guard PRIVATE X86_ARCH ROOT_DIR="${CMAKE_CURRENT_BINARY_DIR}/")
+ament_target_dependencies(test_degeneracy_guard rclcpp fast_livo2_core image_transport)
+target_link_libraries(test_degeneracy_guard GTest::gtest fast_livo2_core::fast_livo2_core)
+add_test(NAME dynanav_degeneracy_guard_native COMMAND test_degeneracy_guard)

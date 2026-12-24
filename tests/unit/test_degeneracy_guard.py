@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -215,6 +216,21 @@ class TestDalioDegeneracyGuard(unittest.TestCase):
         sel_min = float(analysis.eigenvalues[0])
         self.assertGreater(cand_min, cfg.lambda_degenerate)
         self.assertLess(sel_min, cfg.lambda_degenerate)
+        _, limited = dalio_incremental_select(
+            jac, None, variances, cfg, max_selected_count=4, compute_full_candidate=False,
+        )
+        self.assertTrue(limited.is_budget_starved)
+        self.assertFalse(limited.is_degenerate)
+        np.testing.assert_allclose(limited.H_candidate, analysis.H_candidate)
+
+    def test_last_batch_is_not_an_early_stop(self) -> None:
+        """末批达标并未节省判别点，滞回期间也不能用较低的早停线抢停。"""
+        cfg = DegeneracyGuardConfig(batch_size=6, scale_l0_m=1., lambda_early_stop=20.)
+        rows = np.vstack([np.eye(6), np.eye(6)])
+        _, recovered = dalio_incremental_select(rows, None, 0.02, cfg, prev_degenerate=True)
+        self.assertFalse(recovered.early_stopped)
+        self.assertEqual(recovered.selected_count, 12)
+        self.assertFalse(recovered.is_degenerate)
 
     def test_4_visual_patch_weak_sensitivity_and_blank_wall_rejection(self) -> None:
         pts, nrms = _make_corridor(points_per_plane=120, seed=21)
@@ -366,6 +382,62 @@ class TestDalioDegeneracyGuard(unittest.TestCase):
 
         # 恢复良态后自动解除锚点钉住。
         self.assertEqual(protector.update_frame_health(5, is_degenerate=False), ())
+
+    def test_fine_structure_survival_counts_distinct_observed_keyframes(self) -> None:
+        """重复评分、空帧、穿空和回放倒退均不能伪造连续命中。"""
+        _, analysis = dalio_incremental_select(_plane_jacobians(*_make_corridor()), None, 0.04, DegeneracyGuardConfig())
+        protector = FineStructureProtector()
+        protector.update_frame_health(1, is_degenerate=False)
+        protector.update_frame_health(2, is_degenerate=True)
+        edge = _make_surface(9, (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), source_frames=(2, 2))
+        for _ in range(2):
+            result = protector.protect_surfaces([edge], analysis, keyframe_id=2)
+            self.assertEqual(result.survival_counts, {9: 1})
+            self.assertEqual(result.protected_surface_ids, ())
+            self.assertEqual(result.pinned_anchor_frame_ids, (1,))
+        # 单帧查询不推进时序；末端关键帧编号可能跨越多个普通扫描。
+        self.assertEqual(protector.protect_surfaces([edge], analysis).survival_counts, {})
+        observed = replace(edge, source_frames=(2, 5), normal=-edge.normal, last_hit_ns=500)
+        stable = protector.protect_surfaces([observed], analysis, keyframe_id=5)
+        self.assertEqual(stable.survival_counts, {9: 2})
+        self.assertEqual(stable.protected_surface_ids, (9,))
+        self.assertEqual(stable.fine_voxel_keys, ((0, 8, 0),))
+        self.assertEqual(protector.protect_surfaces([observed], analysis, keyframe_id=5), stable)
+        pierced = replace(observed, source_frames=(2, 5, 6), last_free_ns=610)
+        missing = protector.protect_surfaces([pierced], analysis, keyframe_id=6)
+        self.assertEqual(missing.survival_counts, {9: 0})
+        self.assertEqual(missing.protected_surface_ids, ())
+        for frame_id in (7, 9, 11, 2):
+            hit = replace(edge, source_frames=(frame_id,))
+            fresh = protector.protect_surfaces([hit], analysis, keyframe_id=frame_id)
+            self.assertEqual(fresh.survival_counts, {9: 1})
+            if frame_id == 7:
+                stale = protector.protect_surfaces([hit], analysis, keyframe_id=8)
+                self.assertEqual(stale.survival_counts, {9: 0})
+            if frame_id == 9:
+                empty = protector.protect_surfaces([], analysis, keyframe_id=10)
+                self.assertEqual(empty.survival_counts, {})
+
+    def test_fine_structure_suppresses_moving_and_transient_edges(self) -> None:
+        """短暂、缓慢移动、变向及换子图的边缘不得借用门框的生存计数。"""
+        _, analysis = dalio_incremental_select(_plane_jacobians(*_make_corridor()), None, 0.04, DegeneracyGuardConfig())
+        protector = FineStructureProtector(min_survival_keyframes=3)
+        for frame_id in (1, 2, 3):
+            static = _make_surface(1, (1.0, 2.0, 0.0), (1.0, 0.0, 0.0), source_frames=(frame_id,))
+            moving = replace(static, surface_id=2, center=np.array([0.04 * frame_id, 0.0, 0.0]))
+            transient = replace(static, surface_id=10 + frame_id)
+            rotated = replace(static, surface_id=3, normal=np.eye(3)[int(frame_id == 2)])
+            other = replace(static, surface_id=4, submap_id=str(frame_id))
+            result = protector.protect_surfaces(
+                [static, moving, transient, rotated, other], analysis, keyframe_id=frame_id,
+            )
+            self.assertEqual(result.survival_counts[1], frame_id)
+            self.assertEqual(result.survival_counts[2], 2 if frame_id == 2 else 1)
+            self.assertEqual(result.survival_counts[3], 1)
+            self.assertEqual(result.survival_counts[4], 1)
+            self.assertEqual(result.protected_surface_ids, (1,) if frame_id == 3 else ())
+        self.assertEqual(result.weak_sensitive_surface_ids, (1,))
+        self.assertEqual(result.fine_voxel_keys, ((8, 16, 0),))
 
     def test_7_patch_0014_cpp17_eigen_and_projection_parity(self) -> None:
         self.assertIn("0014-degeneracy-subspace-guard.patch", FAST_LIVO2_BUILD_PATCHES)

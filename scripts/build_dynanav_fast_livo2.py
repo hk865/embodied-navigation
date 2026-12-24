@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and build patched FAST-LIVO2 (dynanav_sensor_msgs, core, ros, optional tests)."""
+"""在构建目录应用 FAST-LIVO2 补丁，编译消息、核心库、ROS 节点和可选测试。"""
 
 from __future__ import annotations
 
@@ -25,19 +25,22 @@ CORE_TEST_TARGETS = (
     "test_dynanav_sync_observation",
     "test_dynanav_same_pair",
     "test_dynanav_complete_scan",
+    "test_degeneracy_guard",
 )
-CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan)_native$"
+CORE_CTEST_REGEX = "^dynanav_(lio|post_vio|ouster|sync_observation|same_pair|complete_scan|degeneracy_guard)_native$"
 
 
 def _run(cmd: list[str], env: dict[str, str]) -> None:
+    """记录构建命令并在子进程出错时终止。"""
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, env=env)
 
 
 def _write_capture_message_env(build_root: Path) -> None:
+    """生成采集端所需的消息环境加载脚本。"""
     env_script = build_root / "capture_message_env.sh"
     env_script.write_text(
-        "# Source only in the owned runtime environment. No processes launched.\n"
+        "# 仅在专用运行环境中加载，本脚本不启动进程。\n"
         "source /opt/ros/jazzy/setup.bash\n"
         'source "${ISAAC_SIM_ROOT:-$HOME/isaacsim}/setup_python_env.sh"\n'
         f"PREFIX={shlex.quote(str(build_root))}\n"
@@ -50,6 +53,7 @@ def _write_capture_message_env(build_root: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """按依赖顺序构建各包，按需运行核心原生测试。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-root", type=Path, required=True, help="New external build directory")
     parser.add_argument("--dependency-prefix", type=Path, required=True, help="ROS install prefix with livox/vikit")

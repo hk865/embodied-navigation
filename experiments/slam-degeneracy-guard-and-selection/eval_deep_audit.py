@@ -221,6 +221,7 @@ def eval_perf_benchmark(cfg: DegeneracyGuardConfig, sizes: tuple[int, ...] = (12
 
 
 def main() -> None:
+    """汇总几何、顺序敏感性、噪声与性能审计结果。"""
     p = argparse.ArgumentParser(description="Wave 2C 跨数据集与压力边界深度审计")
     p.add_argument("--spec", action="append", default=[], help="label:path:topic_or_pcd:start_s:end_s:stride:max_frames")
     p.add_argument("--kitti-pcd-dir", type=Path, default=None); p.add_argument("--variance", type=float, default=0.15); p.add_argument("--output-json", type=Path, default=None)
