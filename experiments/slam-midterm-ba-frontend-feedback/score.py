@@ -12,14 +12,8 @@ from embodied_navigation.common.runtime_io import load_json, sha256_file
 from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
 from m3dgr_metrics import Reference
 from matrix import CASES, SEQUENCES, save
-
-
-def poses(rows):
-    """将平移和四元数列转换为齐次位姿矩阵。"""
-    out = np.broadcast_to(np.eye(4), (len(rows), 4, 4)).copy()
-    out[:, :3, 3] = rows[:, :3]
-    out[:, :3, :3] = Rotation.from_quat(rows[:, 3:7]).as_matrix()
-    return out
+from stream_metrics import poses, stats
+from audit import check_publication, paired_change, pair_identity, sensor_times
 
 
 def final_poses(t, online, updates):
@@ -33,14 +27,6 @@ def final_poses(t, online, updates):
     final = corrections.interpolate(np.minimum(clock, clock[::5][-1])) @ online
     np.testing.assert_allclose(final[::5], revised, atol=1e-9, rtol=0)
     return final
-
-
-def stats(values):
-    """统计中位数、第 95 百分位数和最大值，空样本不计分。"""
-    if not len(values):
-        return None
-    median, p95, maximum = np.percentile(values, [50, 95, 100])
-    return dict(median=median, p95=p95, maximum=maximum)
 
 
 def read_case(path, manifest, mode, arm):
@@ -132,6 +118,8 @@ def evaluate(inputs, results):
             raise ValueError("冻结输入身份变动")
         times = None
         native = {}
+        sensor = sensor_times(inputs / name, meta)
+        incremental = "revisions" in load_json(results / name / "fifo-1" / "receipt.json")
         for mode, arm in CASES:
             key = f"{mode}-{arm}"
             t, online, final, live, metrics = read_case(results / name / key, meta, mode, arm)
@@ -140,15 +128,31 @@ def evaluate(inputs, results):
             np.testing.assert_array_equal(times, t)
             output["runtime"].setdefault(name, {})[key] = metrics
             native[key] = live
+            case = results / name / key
+            identity = pair_identity(case, live, meta["input_sha256"])
+            if incremental:
+                high = check_publication(case, t, online, live, metrics, sensor, reference, arm)
+                for stage, values in high.items():
+                    output.setdefault(stage, {}).setdefault(name, {})[key] = values
             trajectories = {"online": online, "final": final}
             if arm == "1":
                 trajectories["native"] = live
             for stage, trajectory in trajectories.items():
                 output[stage].setdefault(name, {})[key] = reference.score(
                     t, trajectory[:, :3, 3], trajectory[:, :3, :3])
-        # 严格对比外置两窗全程、纯图臂换图前和重锚臂首次重锚前的原生状态。
+                output[stage][name][key]["identity"] = identity
+            if arm == "1":
+                output.setdefault("paired_online", {}).setdefault(name, {})[key] = paired_change(
+                    output["native"][name][key], output["online"][name][key])
+        # 两窗外置臂比较全程。各增量臂同外置臂比较至首次有效换图，含提交帧。
         pairs = [("fifo-1", "adaptive-1", len(times))]
         for mode in ("fifo", "adaptive"):
+            if incremental:
+                for arm in ("2", "3"):
+                    key = f"{mode}-{arm}"
+                    end = min(len(times), output["runtime"][name][key]["first_swap"] + 1)
+                    pairs.append((f"{mode}-1", key, end))
+                continue
             for i, label in ((2, "first_swap"), (3, "first_reset")):
                 key = f"{mode}-{i}"
                 end = output["runtime"][name][key][label]
@@ -163,11 +167,12 @@ def evaluate(inputs, results):
             checks[f"{left}/{right}"] = dict(
                 frames=end, identical=bool(np.array_equal(a, b)), maximum_m=float(error.max()),
                 rms_m=float(np.sqrt(np.mean(error**2))))
-        if "pairing" in receipt and not all(x["identical"] for x in checks.values()):
+        if (incremental or "pairing" in receipt) and not all(x["identical"] for x in checks.values()):
             raise ValueError(f"{name} 配对后原生轨迹仍有差异 {checks}")
         output["agreement"][name] = checks
     output["sources"] = {f: sha256_file(Path(__file__).with_name(f))
-                         for f in ("score.py", "m3dgr_metrics.py")}
+                         for f in ("score.py", "m3dgr_metrics.py", "stream_metrics.py", "audit.py")}
+    output["manifest_sha256"] = sha256_file(results / "manifest.json")
     return output
 
 
@@ -178,5 +183,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     scores = evaluate(args.inputs, args.results)
     save(args.results / "scores.json", scores)
-    for stage in ("online", "final", "runtime", "native"):
-        print(stage, json.dumps(scores[stage], ensure_ascii=False, indent=2))
+    for stage, data in scores.items():
+        print(stage, json.dumps(data, ensure_ascii=False, indent=2))
