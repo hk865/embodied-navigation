@@ -33,6 +33,11 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from embodied_navigation.project import data_root
+from embodied_navigation.simulation.dynanav.capture.animated_pedestrians import (
+    AnimatedPedestrianRig,
+    parse_dynamic_pedestrians,
+)
 from embodied_navigation.simulation.dynanav.capture.control import (
     ControlLoop,
     annotate_policy_receipt,
@@ -141,9 +146,10 @@ def parse_config(argv=None):
         raise ValueError(
             "Interactive waypoint exploration cannot be a ground-truth navigation mode"
         )
-    # 提前校验热身门禁与 IMU 噪声配置，确保错误在 configuration 阶段显式失败
+    # 提前校验热身门禁、IMU 噪声与可选动画行人配置，确保错误在 configuration 阶段显式失败
     StartupWarmupConfig.from_dict(experiment.get("startup_warmup"))
     ImuNoiseConfig.from_dict(experiment.get("imu_noise"))
+    parse_dynamic_pedestrians(experiment.get("dynamic_pedestrians"))
     return CaptureConfig(
         output=out,
         scene=argv[2],
@@ -276,6 +282,18 @@ def run_capture(config):
         contact_monitor = ContactMonitor()
         receipts.result["contact_pair_summary"] = contact_monitor.install(stage)
         context.dynamic_contact_events = contact_monitor.dynamic_contact_events
+
+        dynamic_pedestrian_specs = parse_dynamic_pedestrians(
+            config.experiment.get("dynamic_pedestrians")
+        )
+        pedestrian_rig = None
+        if dynamic_pedestrian_specs:
+            pedestrian_rig = AnimatedPedestrianRig(
+                stage, dynamic_pedestrian_specs, data_dir=data_root()
+            )
+            pedestrian_rig.update(0.0)
+            receipts.result["dynamic_pedestrians"] = pedestrian_rig.summary()
+            receipts.save()
 
         cancellation.check()
         camera_rig = create_camera_rig(stage, config.experiment)
@@ -570,6 +588,19 @@ def run_capture(config):
                 result=receipts.result,
                 read_physics_time_s=SimulationManager.get_simulation_time,
             )
+            if pedestrian_rig is not None and (i + 1) % 20 == 0:
+                ped_sim_t = float(SimulationManager.get_simulation_time())
+                ped_robot_xyz = art.get_world_poses()[0].numpy()[0].tolist()
+                ped_rows = pedestrian_rig.update(
+                    ped_sim_t,
+                    robot_xyz=ped_robot_xyz,
+                    mesh_update_stride=2,
+                    mesh_lod_distance_m=14.0,
+                )
+                receipts.journal(
+                    "dynamic_pedestrians_truth.jsonl",
+                    {"iteration": i, "sim_time_s": ped_sim_t, "actors": ped_rows},
+                )
             measurement = stepper.step(
                 iteration=i,
                 tau=tau,

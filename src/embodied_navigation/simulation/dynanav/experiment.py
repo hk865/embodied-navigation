@@ -454,12 +454,16 @@ def main(argv=None):
             parser.error(f"Invalid experiment JSON {exp_path}: {error}")
         if not isinstance(experiment_overlay, dict):
             parser.error(f"Experiment config root must be a JSON object: {exp_path}")
+        from embodied_navigation.simulation.dynanav.capture.animated_pedestrians import (
+            parse_dynamic_pedestrians,
+        )
         from embodied_navigation.simulation.dynanav.capture.imu_noise import ImuNoiseConfig
         from embodied_navigation.simulation.dynanav.capture.startup_gate import StartupWarmupConfig
 
         try:
             warmup_cfg = StartupWarmupConfig.from_dict(experiment_overlay.get("startup_warmup"))
             ImuNoiseConfig.from_dict(experiment_overlay.get("imu_noise"))
+            parse_dynamic_pedestrians(experiment_overlay.get("dynamic_pedestrians"))
         except ValueError as error:
             parser.error(f"Invalid experiment config {exp_path}: {error}")
         if warmup_cfg.enabled and warmup_cfg.walk_vx_mps > float(profile["speed_mps"]) + 1e-6:
@@ -509,6 +513,7 @@ def main(argv=None):
         "src/embodied_navigation/simulation/dynanav/experiment.py",
         "src/embodied_navigation/simulation/dynanav/capture_go2_rgbd.py",
         "src/embodied_navigation/simulation/dynanav/capture/__init__.py",
+        "src/embodied_navigation/simulation/dynanav/capture/animated_pedestrians.py",
         "src/embodied_navigation/simulation/dynanav/capture/control.py",
         "src/embodied_navigation/simulation/dynanav/capture/frames.py",
         "src/embodied_navigation/simulation/dynanav/capture/imu_noise.py",

@@ -32,6 +32,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fast-selector-hz", type=float, default=3.0, help="运动中快选提交频率。")
     parser.add_argument("--run-yield-drill", action="store_true", default=False, help="执行 YIELD_LEFT 实走测试。")
     parser.add_argument("--no-stop-on-exit", action="store_true", default=False, help="退出时不发送 stop。")
+    parser.add_argument("--enable-fast-preemption", action="store_true", default=False, help="启用 3 Hz 快选高风险抢占避让。")
+    parser.add_argument("--preemption-cooldown-s", type=float, default=25.0, help="快选抢占冷却秒数。")
+    parser.add_argument("--preemption-min-hits", type=int, default=2, help="触发抢占所需的连续高风险帧数。")
+    parser.add_argument("--two-floor-explore", action="store_true", default=False, help="启用两层楼楼梯直通与防震荡探索。")
+    parser.add_argument("--target-travel-m", type=float, default=None, help="目标累计航程（米），达标后自动收尾。")
+    parser.add_argument("--floor1-target-travel-m", type=float, default=38.0, help="一楼探索后触发上楼的里程阈值（米）。")
+    parser.add_argument("--opening-scan", action="store_true", default=False, help="开局执行 360° 环视。")
     return parser.parse_args(argv)
 
 
@@ -83,15 +90,27 @@ def main(argv: list[str] | None = None) -> int:
         fast_selector_hz=args.fast_selector_hz,
         run_yield_drill=bool(args.run_yield_drill),
         stop_on_exit=not args.no_stop_on_exit,
+        enable_fast_preemption=bool(args.enable_fast_preemption),
+        preemption_cooldown_s=args.preemption_cooldown_s,
+        preemption_min_hits=args.preemption_min_hits,
+        two_floor_explore=bool(args.two_floor_explore),
+        target_travel_m=args.target_travel_m,
+        floor1_target_travel_m=args.floor1_target_travel_m,
+        opening_scan=bool(args.opening_scan),
     )
     report = runner.run(max_steps=args.max_steps)
+    be_stats = (report.get("backend_status") or {}).get("stats") or {}
     compact = {
         "terminal_status": report["terminal_status"],
         "wall_s": report["wall_s"],
         "steps_executed": report["steps_executed"],
         "estimated_travel_m": report["estimated_travel_m"],
+        "backend_travel_m": be_stats.get("travel_m"),
         "accepted_goals": report["accepted_goals"],
         "reached_goals": report["reached_goals"],
+        "preemptions": len(report.get("preemption_events") or []),
+        "stair_climb": report.get("stair_climb"),
+        "floor_summary": report.get("floor_summary"),
         "yield_drill": report["yield_drill"],
         "fast_selector": report["fast_selector"],
         "vlm_ocr": {k: report["vlm_ocr"][k] for k in ("calls", "non_empty")},

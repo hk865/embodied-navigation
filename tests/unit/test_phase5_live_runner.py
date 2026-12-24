@@ -13,6 +13,7 @@ from PIL import Image
 
 from embodied_navigation.agent.adapters.dynanav_phase5_runner import Phase5EmbodiedLiveRunner
 from embodied_navigation.agent.adapters.dynanav_streaming import TaskDecision
+from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
 from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import OcrDetection
 from embodied_navigation.planning.exploration import waypoint_mailbox
 
@@ -121,6 +122,110 @@ class Phase5LiveRunnerTests(unittest.TestCase):
             self.assertGreaterEqual(report["vlm_ocr"]["non_empty"], 1)
             self.assertEqual(report["stop_receipt"]["event"], "stop_accepted")
             self.assertEqual(seen_actions, ["maneuver", "goto", "stop"])
+
+    def test_live_fast_selector_preemption_cancels_goto_and_executes_playbook(self) -> None:
+        class _PreemptStubRunner:
+            def __init__(self) -> None:
+                self._fired = False
+                self._polls = 0
+
+            def submit(self, *_args, **_kw) -> bool:
+                return True
+
+            def poll_latest(self) -> FastSelectorVerdict | None:
+                self._polls += 1
+                if not self._fired and self._polls >= 2:
+                    self._fired = True
+                    return FastSelectorVerdict(
+                        playbook_id="YIELD_LEFT",
+                        risk=2,
+                        reason_code="ped_ahead",
+                        action_epoch=1,
+                        frame_seq=3,
+                        latency_ms=42.0,
+                    )
+                return None
+
+            def metrics(self) -> dict:
+                return {}
+
+            def shutdown(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            mailbox = waypoint_mailbox.mailbox_for(run_dir / "capture")
+            mailbox.mkdir(parents=True, exist_ok=True)
+            expected_run_id = waypoint_mailbox.run_id_for(mailbox)
+            rgb_path = run_dir / "rgb.jpg"
+            Image.new("RGB", (64, 48), (120, 140, 160)).save(rgb_path)
+            (mailbox / "observation.json").write_text(
+                json.dumps({
+                    "run_id": expected_run_id,
+                    "poses": {"backend_corrected": {"position_xyz_m": [0.0, 0.0, 0.3], "yaw_rad": 0.0}},
+                }),
+                encoding="utf-8",
+            )
+            receipts_path = mailbox / "receipts.jsonl"
+            stop_evt = threading.Event()
+            seen_actions: list[str] = []
+
+            def _responder() -> None:
+                handled: set[int] = set()
+                while not stop_evt.is_set():
+                    req_file = mailbox / "request.json"
+                    if req_file.is_file():
+                        try:
+                            req = json.loads(req_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            time.sleep(0.02)
+                            continue
+                        seq = int(req.get("seq", -1))
+                        if seq not in handled:
+                            handled.add(seq)
+                            act = str(req.get("action"))
+                            seen_actions.append(act)
+                            # 故意不完成 goto，以验证快选抢占发送 cancel 并执行 YIELD_LEFT maneuver
+                            if act == "goto":
+                                continue
+                            ev = {
+                                "cancel": "cancel_accepted",
+                                "maneuver": "maneuver_complete",
+                                "stop": "stop_accepted",
+                            }.get(act, "cancel_accepted")
+                            with receipts_path.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"run_id": expected_run_id, "seq": seq, "event": ev}) + "\n")
+                    time.sleep(0.02)
+
+            th = threading.Thread(target=_responder, daemon=True)
+            th.start()
+            try:
+                runner = Phase5EmbodiedLiveRunner(
+                    run_dir,
+                    task_instruction="Explore with pedestrian",
+                    planner=_StubPlanner(),  # type: ignore[arg-type]
+                    ocr_backend=None,
+                    snapshot_fn=lambda _tag: {
+                        "products": {
+                            "rgb": str(rgb_path),
+                            "height_charts": [{"z_center_m": 0.3, "candidates": [{"id": "F1", "xy": [3.0, 0.0], "z": 0.3}]}],
+                        }
+                    },
+                    run_yield_drill=False,
+                    stop_on_exit=True,
+                    enable_fast_preemption=True,
+                    preemption_cooldown_s=0.0,
+                )
+                runner._fast_runner = _PreemptStubRunner()  # type: ignore[assignment]
+                report = runner.run(max_steps=2)
+            finally:
+                stop_evt.set()
+                th.join(timeout=2.0)
+
+            self.assertEqual(seen_actions, ["goto", "cancel", "maneuver", "stop"])
+            self.assertEqual(len(report["preemption_events"]), 1)
+            self.assertEqual(report["preemption_events"][0]["playbook_id"], "YIELD_LEFT")
+            self.assertEqual(report["preemption_events"][0]["risk"], 2)
 
 
 if __name__ == "__main__":
