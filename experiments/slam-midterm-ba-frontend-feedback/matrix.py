@@ -4,6 +4,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 import os
+import shutil
+import struct
 from pathlib import Path
 import subprocess
 import time
@@ -26,7 +28,45 @@ def save(path, payload):
     atomic_write_json(path, payload, indent=2, ensure_ascii=False, allow_nan=False)
 
 
-def run_case(executable, directory, output, mode, arm):
+def prefix(path):
+    """只读第一次可能反馈（第 56 帧）之前的相机戳与原生位姿。"""
+    with (path / "online.txt").open("rb") as stream:
+        rows = [stream.readline().split() for _ in range(16)]
+    if any(len(r) != 23 for r in rows):
+        raise ValueError("无完整的原生前缀")
+    return [(r[0], *r[15:22]) for r in rows]
+
+
+def filtered(command, environment, log, source, reference, output):
+    """先送不含反馈的短前缀，未匹配时正常关闭输入并保存短轨迹，匹配后继续送同一文件。"""
+    command[6] = os.path.join(os.sep, "dev", "stdin")
+    with source.open("rb") as stream, subprocess.Popen(
+        command, env=environment, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+    ) as process:
+        with process.stdin as pipe:
+            # 两份冻结输入 40 MiB 均覆盖至少 35 帧。首发记录满 16 行后比较。
+            while stream.tell() < 40 * 1024**2:
+                header = stream.read(13)
+                size, = struct.unpack_from("<I", header, 9)
+                pipe.write(header)
+                pipe.write(stream.read(size))
+            pipe.flush()
+            for _ in range(1000):
+                file = output / "online.txt"
+                if file.exists() and file.read_bytes().count(b"\n") >= 16:
+                    break
+                if process.poll() is not None:
+                    raise RuntimeError("前缀回放提前结束")
+                time.sleep(.01)
+            matched = prefix(output) == reference
+            if matched:
+                shutil.copyfileobj(stream, pipe, length=1024**2)
+    if process.returncode:
+        raise RuntimeError(f"原生回放异常，见 {output}")
+    return matched
+
+
+def run_case(executable, directory, output, mode, arm, reference=None):
     output.mkdir(parents=True, exist_ok=False)
     environment = dict(os.environ, DEMO_RUN_DIR=str(output), ROS_LOG_DIR=str(output / "roslog"),
                        ROS_AUTOMATIC_DISCOVERY_RANGE="OFF", ROS_DOMAIN_ID=str(160 + int(arm) + 4*(mode == "fifo")))
@@ -35,11 +75,15 @@ def run_case(executable, directory, output, mode, arm):
                "--ros-args", "--params-file", str(directory / "config.yaml")]
     start = time.monotonic()
     with (output / "run.log").open("xb") as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
-    record = dict(returncode=result.returncode, seconds=time.monotonic() - start, command=command,
+        if reference is None:
+            code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=environment).returncode
+        else:
+            matched = filtered(command, environment, log, directory / "input.bin", reference, output)
+            code = 0 if matched else 2
+    record = dict(returncode=code, seconds=time.monotonic() - start, command=command,
                   files={p.name: sha256_file(p) for p in sorted(output.glob("*.txt"))})
     save(output / "receipt.json", record)
-    print(directory.name, mode, arm, result.returncode, round(record["seconds"], 2), flush=True)
+    print(directory.name, mode, arm, code, round(record["seconds"], 2), flush=True)
     return record["returncode"]
 
 
