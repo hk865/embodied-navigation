@@ -4,7 +4,7 @@
 
 | 分支 | 负责人 | 与 `main` 的共同祖先 | 固定父提交 | 目标与验收产物 | 消费者与去向 | 复盘日 |
 |---|---|---|---|---|---|---|
-| `feat/slam-wave3-integration` | Codex | `20019d7` | `feat/slam-midterm-dynamic-track @ b8bc3c8` | 按模块提取 `95acece`、`01e8597`、`d15b26b`，核验动态筛选、退化补救与平面热换，见 [三场景对照](../../experiments/slam-wave3-integration/REPORT.md) | 定位前端与只读地图消费者，供用户独立评审后决定是否进入 `main` | 2026-12-25 |
+| `feat/slam-wave3-integration` | Codex | `20019d7` | `feat/slam-midterm-dynamic-track @ b8bc3c8` | 按模块提取 `95acece`、`01e8597`、`d15b26b`，核验动态筛选、退化补救与平面热换，第二轮按启动前缀分离几何热换和正则坐标修订，见 [三场景对照](../../experiments/slam-wave3-integration/REPORT.md) | 定位前端与只读地图消费者，供用户独立评审后决定是否进入 `main` | 2026-12-25 |
 
 ## 2026-12-19 中端表面生命周期修复
 

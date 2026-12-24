@@ -1,8 +1,115 @@
-# SLAM Wave 3 选择性集成评审
+# SLAM Wave 3 第二轮 · 局部地图与框架修订解耦
+
+2026-12-24 · `feat/slam-wave3-integration` · 起点 `db57289`，回放程序和库 `6fa2d0c`，评分及只读出口核验 `1584e4c`，原生回归 `9b480cf`。下文保留首轮结果。
+
+**走廊两前缀均通过 1 m 平移门，动态两前缀均低于固定目标，但未逐一胜过同前缀原生。** 联合组 Dynamic03 Online ATE 为 0.174196 / 0.173885 m，比同前缀原生分别变化 −0.175 / +0.304 mm。Corridor02 端差为 0.486715 / 0.535911 m。走廊乙在换根前已可重现删行导致的偏差。保留原生启动默认，启用局部反馈时默认只发布几何。
+
+## 两种发布方式和退化保护
+
+- `feedback.publication=geometry` 只把 BA 内部坐标用于跨帧复见、候选根与留出检验。`T_world_odom` 始终为单位阵，`pose_revision=0`。换根单独使用 `geometry_revision`，不因关闭坐标修订而失效。
+- `regularized` 用同一批平面、同一轨迹和相同的换根决策。取本窗初始线性化点消去平面参数后的单帧条件块 `H = Σ(H_ii − w B D⁻¹ Bᵀ)` 和梯度 `g`，不把里程计边或数值阻尼算进几何秩。其余姿态条件固定，未做全窗姿态边缘化。
+- 按原平移和转角信息比取 `S = diag(1,1,1,0.2,0.2,0.2)`。对 `SᵀHS = V diag(λ) Vᵀ` 先验前判秩，六轴全部满足 `λmin ≥ 400`、`λmin/λmax ≥ 0.008` 才允许输出。分别对应 5 m 尺度下约 5 cm 条件标准差与条件数上限 125。未通过时整次冻结。
+- 发布解为 `δ = S V diag(1/(λ+40000)) Vᵀ Sᵀ (H x − g)`。强先验相当于 5 mm、1 mrad，为半秒里程计边信息的四倍。它是软约束，未对发布量另设硬限幅。当前帧以相对里程计预测为中心，`x=0`。输出 `T_odom_body Exp(δ)` 换算成左校正，替换上次发布值，不累加。Final 在复访时以同一先验中心的一阶偏移 `x` 重算，冻结关键帧保持原值。
+- 2C 任一迭代退化即锁存到本次关键帧，覆盖前次关键帧后至本帧的所有激光更新。2C 激活、法向弱、未接纳 BA 或谱门未过均冻结两种提交。内部优化仍可推进。联合组按原点序筛出静态行计算守卫谱，保留原生 LIO 输入行。19 维滤波器的传播与更新公式未变。
+- 序列、外参、2B 支持域和 2C 速度来源同首轮。没有新增配准到现场的材质图。动态甲乙分别取首轮 `matrix/Dynamic03/native`、`matrix/Dynamic03/combined` 的前 7 个原生位姿。走廊甲乙分别取 `matrix/Corridor02/native`、`pair/Corridor02-native/1` 的前 16 个。大厅取 `matrix/lobby-walk/native` 前 16 个。时间戳、平移、四元数逐值相同才继续，配对不读评分，未匹配短跑另存。
+
+## 第二轮 Online
+
+动态为 Dynamic03，走廊为 Corridor02，大厅为 lobby-walk。原生关闭动态、守卫和反馈。纯地图与正则分别为 2A+2D 的 A、B，联合在 B 上加 2C 和首轮范围内的 2B。两表长度均为 m，端差为首末相对平移差。动态用 1/5 秒世界系位移差代理，大厅用 SE(3) 平移 RPE，括号内为角度误差。走廊仅有首末 ArUco，缺逐帧真值。详见下文评分口径。
+
+| 前缀 | 组别 | ATE | 1 s | 5 s | 端差 | 换根次数/根数 | 最大提交 µs | 帧均值 / P95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 动态甲 | 原生 | 0.174371 | 0.051467 | 0.088993 | 0.156104 | 0/0 | — | 132.05 / 296.41 |
+| 动态甲 | 纯地图 | 0.174371 | 0.051467 | 0.088993 | 0.156104 | 0/0 | — | 140.66 / 317.68 |
+| 动态甲 | 正则 | 0.174196 | 0.051450 | 0.088901 | 0.156055 | 0/0 | — | 140.05 / 321.69 |
+| 动态甲 | 联合 | 0.174196 | 0.051450 | 0.088901 | 0.156055 | 0/0 | — | 142.56 / 342.07 |
+| 动态乙 | 原生 | 0.173581 | 0.051420 | 0.088650 | 0.145841 | 0/0 | — | 117.12 / 254.00 |
+| 动态乙 | 纯地图 | 0.173912 | 0.051601 | 0.088818 | 0.158638 | 1/14 | 19.219 | 123.99 / 270.09 |
+| 动态乙 | 正则 | 0.173885 | 0.051621 | 0.088919 | 0.158816 | 1/14 | 2.035 | 124.41 / 278.48 |
+| 动态乙 | 联合 | 0.173885 | 0.051621 | 0.088919 | 0.158816 | 1/14 | 15.527 | 124.34 / 266.82 |
+| 走廊甲 | 原生 | — | — | — | 0.508071 (37.82°) | 0/0 | — | 75.00 / 143.20 |
+| 走廊甲 | 纯地图 | — | — | — | 0.849364 (38.11°) | 6/321 | 63.466 | 86.22 / 162.02 |
+| 走廊甲 | 正则 | — | — | — | 0.849386 (38.11°) | 6/321 | 59.402 | 85.84 / 159.89 |
+| 走廊甲 | 联合 | — | — | — | 0.486715 (37.91°) | 8/431 | 48.864 | 90.30 / 168.92 |
+| 走廊乙 | 原生 | — | — | — | 1.747421 (37.69°) | 0/0 | — | 75.39 / 144.26 |
+| 走廊乙 | 纯地图 | — | — | — | 0.500620 (37.66°) | 5/279 | 73.312 | 87.62 / 164.16 |
+| 走廊乙 | 正则 | — | — | — | 0.500495 (37.65°) | 5/279 | 54.993 | 88.25 / 165.03 |
+| 走廊乙 | 联合 | — | — | — | 0.535911 (37.69°) | 9/452 | 65.092 | 89.81 / 168.68 |
+| 大厅 | 原生 | 0.002056 | 0.002859 (0.0229°) | 0.004380 (0.0298°) | 0.001403 | 0/0 | — | 133.37 / 223.30 |
+| 大厅 | 纯地图 | 0.002056 | 0.002859 (0.0229°) | 0.004380 (0.0298°) | 0.001403 | 0/0 | — | 163.34 / 268.19 |
+| 大厅 | 正则 | 0.002186 | 0.002866 (0.0240°) | 0.004514 (0.0292°) | 0.001146 | 0/0 | — | 163.14 / 274.30 |
+| 大厅 | 联合 | 0.002186 | 0.002866 (0.0240°) | 0.004514 (0.0292°) | 0.001146 | 0/0 | — | 181.53 / 286.77 |
+
+## 第二轮 Final
+
+只回写允许修订的关键帧，非关键帧插值不跨入冻结区间。纯地图的末次结果与首发一致。两张表共用一轮计时。
+
+| 前缀 | 组别 | ATE | 1 s | 5 s | 端差 |
+|---|---|---:|---:|---:|---:|
+| 动态甲 | 原生 | 0.174371 | 0.051467 | 0.088993 | 0.156104 |
+| 动态甲 | 纯地图 | 0.174371 | 0.051467 | 0.088993 | 0.156104 |
+| 动态甲 | 正则 | 0.174164 | 0.051483 | 0.088900 | 0.156055 |
+| 动态甲 | 联合 | 0.174164 | 0.051483 | 0.088900 | 0.156055 |
+| 动态乙 | 原生 | 0.173581 | 0.051420 | 0.088650 | 0.145841 |
+| 动态乙 | 纯地图 | 0.173912 | 0.051601 | 0.088818 | 0.158638 |
+| 动态乙 | 正则 | 0.173911 | 0.051628 | 0.089035 | 0.158820 |
+| 动态乙 | 联合 | 0.173911 | 0.051628 | 0.089035 | 0.158820 |
+| 走廊甲 | 原生 | — | — | — | 0.508071 (37.82°) |
+| 走廊甲 | 纯地图 | — | — | — | 0.849364 (38.11°) |
+| 走廊甲 | 正则 | — | — | — | 0.849386 (38.11°) |
+| 走廊甲 | 联合 | — | — | — | 0.486715 (37.91°) |
+| 走廊乙 | 原生 | — | — | — | 1.747421 (37.69°) |
+| 走廊乙 | 纯地图 | — | — | — | 0.500620 (37.66°) |
+| 走廊乙 | 正则 | — | — | — | 0.500495 (37.65°) |
+| 走廊乙 | 联合 | — | — | — | 0.535911 (37.69°) |
+| 大厅 | 原生 | 0.002056 | 0.002859 (0.0229°) | 0.004380 (0.0298°) | 0.001403 |
+| 大厅 | 纯地图 | 0.002056 | 0.002859 (0.0229°) | 0.004380 (0.0298°) | 0.001403 |
+| 大厅 | 正则 | 0.002181 | 0.002821 (0.0241°) | 0.004704 (0.0313°) | 0.001146 |
+| 大厅 | 联合 | 0.002181 | 0.002821 (0.0241°) | 0.004704 (0.0313°) | 0.001146 |
+
+## 区分发布、换根与匹配行的影响
+
+- A、B 全程原生位姿与换根记录逐值一致。B 减 A 的 Online / Final ATE 差为动态甲 −0.175 / −0.207 mm、动态乙 −0.027 / −0.001 mm、大厅 +0.130 / +0.124 mm。走廊甲乙 Online 端差变化分别为 +0.022 和 −0.126 mm。大厅没有换根，ATE 略差而端差减少 0.257 mm。
+- 动态甲联合组首发位置与同时刻原生位置的最大距离从首轮 693.415 mm 降到 5.116 mm，末帧从 681.490 mm 降到 0.333 mm。两轮换根策略也发生了变化。甲的 568 次关键帧中冻结 424 次，未提交换根，不能归功于几何更新。乙在索引 355 通过留出检验并替换 14 根，未失效视觉点，原生位姿从 356 起分岔。单看 A 比配对原生差 0.330 mm，联合端差多 12.975 mm。两前缀的 2C 均零激活，不能据此证明普遍增益。
+- 走廊隔离对照按甲 / 乙列出端差（m，Online 与 Final 同值）。仅 2C 为 0.544197 / 0.613711。加 2A，关闭 BA 与热换，直接删行得到 0.922027 / 2.443790，保留原生行得到 0.544197 / 0.606578。启用同一正则和冻结门但继续删行为 0.612191 / 2.166695。乙在索引 117 已因删行分岔，到删行联合组首次换根时（索引 1095），其原生位置与保留行且未开 BA 的对照已相差 2.066 m。删行组与其无热换对照此时仍逐值相同。首轮 1.929 m 无法单独归因于一次 64 根提交。
+- 联合走廊视觉与轮速分别在甲 606、乙 684 帧参与。退化锁存 124 / 140 个区间，总冻结 229 / 235 次。其余区间分别修订 357 / 351 次，精准失效 117 / 120 个视觉点。两次末端旋转差仍约 38°，未补标记相机至 IMU 外参。两前缀只验证了平移目标。
+- 28 次完整回放、另存 28 次前缀不符的短跑。核对 2,817 次发布的消费者版本。4,285 个冻结区间内零提交、零新修订。49 次热换中单次最多 75 根，提交最长 73.312 µs，候选准备最长 130.06 ms。并发测得的单帧耗时含同步 BA，不能推出实时性。各组有效图像数同首轮，初始化后每帧都有视觉更新。IMU 时间轴为 199.98–200 Hz，无新增缺样或重启，连续性复算最大差小于 8×10⁻¹⁵。未做 Isaac 在线闭环或现场材质验收。
+- 证据目录的 `check_runs.py` 核对前缀、时间轴、换根与消费者版本，`check_effects.py` 比较同时刻发布位姿与原生位姿。命令见清单的 `recheck`。
+
+## 第二轮复现和门禁
+
+数据根下 `runs/slam-wave3-integration/20261224-decoupled/` 的 `manifest.json` 索引各目录的输入、配置、逐次前缀收据、评分与测试证据。`dynamic-alternate` 和 `corridor-observation` 启动时工作树仅评分脚本与 `6fa2d0c` 不同，内容与 `453de34` 一致，回放程序、库、配对脚本与原生参数未变。
+
+先执行文末构建段至 `A` 变量赋值。复现本轮测量请在 `6fa2d0c` 构建，使用 `1584e4c` 评分。末次核心补丁仅从只读快照排除非静态保护体素，未更改求解或回放参数。接着按以下命令使用已冻结输入。串行复现与并行测量的耗时会有差异。
+
+```bash
+previous="$D/runs/slam-wave3-integration/20261224-review"
+paired_run() {
+    local out=$1 source=$2 prefix=$3
+    shift 3
+    python3 -B "$E/matrix.py" "$B/replay/replay" "$source" "$R/$out" "$A" \
+        --reference "$previous/final/$prefix" "$@"
+    python3 -B "$E/score.py" "$R/$out"
+}
+paired_run dynamic-main "$M/Dynamic03" matrix/Dynamic03/native
+paired_run dynamic-alternate "$M/Dynamic03" matrix/Dynamic03/combined
+paired_run lobby "$previous/lobby-walk" matrix/lobby-walk/native
+paired_run corridor-first "$M/Corridor02" matrix/Corridor02/native --cases native geometry regularized combined guard_only
+paired_run corridor-observation "$M/Corridor02" matrix/Corridor02/native --cases guard_map masked_guard combined_masked
+paired_run corridor-second "$M/Corridor02" pair/Corridor02-native/1 --cases native geometry regularized combined guard_only masked_guard guard_map combined_masked
+```
+
+- GCC 13.3 C++17，`-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all`，`detect_leaks=1:halt_on_error=1`。在 `db57289` 热换与 Ouster 用例分别查到 924,400 / 462,200 字节相机泄漏。仅在 `0020` 补丁用 `unique_ptr` 接管加载器分配的相机，不接管外部借用对象。
+- 修复后，中端测试、`bundle.cpp`、`slam_backend_accel.cpp` 全部插桩，9/9 通过。热换、守卫、Ouster、连续面生命周期四个原生测试目标先链接常规库，再对库内 `voxel_map.cpp` 和 `LIVMapper.cpp` 插桩重链复测，均无 ASan、UBSan 或泄漏报告。另 10 个目标文件沿用发布构建。保留 `LIVMapper.cpp:2337` 既有返回值编译警告。详见 `sanitizers/{manifest.json,inside/manifest.json,checked/manifest.json}`。未对整段回放做插桩。
+- `1584e4c` 重评全部回放，6 份评分摘要未变，冻结关键帧的伪造回写被拒。另以大厅数据核验替代组的实际事件路径和错误前缀拒绝。新增的只读体素测试在回放库上失败，修订库保留两个原生匹配且只导出静态键，守卫常规及插桩测试均为 8/8（`sanitizers/checked/snapshot/manifest.json`）。未用只读修订后的库重跑整段。
+- 补丁 19/19、CTest 12/12（测试头文件来源同首轮）、`compileall`、中端 54、守卫 16、连续面 17、架构 5 项定向测试通过。补齐 13 处中文文档字符串和 1 处行内注释。`codex_style_gate.py --base b8bc3c8` 得到 P0=0 / P1=0 / Style=0，`git diff --check` 通过。
+- Python 3.12.3 独立 LF 克隆，`453de34` 并发回放时遮挡查询 `mesh_first_hit` P95 为 64.14 ms，超过 50 ms。未改断言，停止回放后定向复测 12/12。`7737156` 全量单测 1,597 项，1,587 通过、7 跳过、系统缺 `torch` 导致 3 项错误、0 断言失败。回归 57/60，缺 CPU USD 跳过 3 项。错误和跳过名单与首轮相同，详见下文。数据卷 PyTorch 35/35 通过。
+
+# 第一轮历史记录（db57289）
 
 2026-12-24 · `feat/slam-wave3-integration` · 代码验收点 `6d929fa`
 
-**结论为暂缓合入，保留默认关闭。** 动态点和污染平面根已在采样、重拟合与留出前筛出，仍未消除 `Dynamic03` 回退。联合组的 Online ATE 比原生高 43.6%。`Corridor02` 的两次同配置联合组端差为 0.533 m 和 1.929 m，未能稳定小于 1 m。短大厅序列有 ATE 改善，端差反而增大，且没有触发换根。
+**首轮结论为暂缓合入，保留默认关闭。** 动态点和污染平面根已在采样、重拟合与留出前筛出，仍未消除 `Dynamic03` 回退。联合组的 Online ATE 比原生高 43.6%。`Corridor02` 的两次同配置联合组端差为 0.533 m 和 1.929 m，未能稳定小于 1 m。短大厅序列有 ATE 改善，端差反而增大，且没有触发换根。
 
 ## 选择范围与生效位置
 
@@ -121,7 +228,7 @@
 - 缺 CPU USD 绑定，回归跳过 `test_all_floors_session_only_idempotent_and_source_unchanged`、`test_failed_authoring_rolls_back_session_and_restores_edit_target`、`test_hidden_tilted_degenerate_or_missing_floor_rejected_before_edits`。
 - ROS 2 Jazzy、Release 构建，核心库、ROS 入口与回放器编译成功。标准目标 9/9，完整 CTest 12/12。三个历史多相机相关目标构建时用 `4ab5440` 的缺失测试头文件，仅放在外部目录。邻根宿主变更用例在旧库失败、修复后通过。
 
-## 复现与证据
+## 首轮证据与两轮共用构建步骤
 
 数据根下 `runs/slam-wave3-integration/20261224-review/final/` 是本报告的证据目录。查看 `manifest.json`、`matrix/<序列>/{manifest,scores}.json`、`controls`、`pair/<序列>-<组别>/{matched,scores}.json`、`acceptance` 及构建日志。配对评分文件只替换本次复跑的那一组。上一级的试跑和 `verified` 仅用于调试，未并入主表。
 
@@ -133,7 +240,7 @@ D="$PROJECT_DATA_ROOT/embodied-navigation"
 findmnt -T "$D"
 df -h "$D"
 R="$D/runs/slam-wave3-integration/$(date -u +%Y%m%dT%H%M%SZ)"
-B="$R/build"
+B="$R/release"
 F="$B/install/ros"
 E=experiments/slam-wave3-integration
 N=third_party/fast_livo2
@@ -163,28 +270,9 @@ build_review_target "$E" replay
 DEMO_RUN_DIR="$B/test-run" ROS_AUTOMATIC_DISCOVERY_RANGE=OFF ctest --test-dir "$B/test" --output-on-failure
 M="$D/runs/slam-midterm-ba-frontend-feedback/m3dgr"
 A="$D/runs/slam-degeneracy-guard-and-selection/soft-20261224/Corridor02/aiding"
-python3 -B "$E/freeze_lobby.py" "$D/runs" "$R"
-for scene in Dynamic03 Corridor02 lobby-walk; do
-    src="$M/$scene"
-    if [[ "$scene" == lobby-walk ]]; then src="$R/$scene"; fi
-    python3 -B "$E/matrix.py" "$B/replay/replay" "$src" "$R/matrix/$scene" "$A"
-    python3 -B "$E/score.py" "$R/matrix/$scene"
-done
-for scene in Dynamic03 Corridor02; do
-    python3 -B "$E/matrix.py" "$B/replay/replay" "$M/$scene" "$R/controls/$scene" "$A" --guard-only
-    python3 -B "$E/score.py" "$R/controls/$scene"
-done
 ```
 
-复跑示例见下。走廊用 `Corridor02`、`native` 或 `combined`，前缀目标传 `"$R/controls/Corridor02/guard_only"`。实际测量分配独立 ROS 域并发回放，顺序复现时单帧耗时和起始浮点状态可能变化。
-
-```bash
-for arm in dynamic combined; do
-    dst="$R/pair/Dynamic03-$arm"
-    python3 -B "$E/pair.py" "$B/replay/replay" "$R/matrix/Dynamic03" "$arm" native "$A" "$dst" 175
-    python3 -B "$E/score.py" "$R/matrix/Dynamic03" --paired "$dst"
-done
-```
+第二轮接上方 `paired_run` 段。首轮矩阵、单守卫与配对命令仅适用于 `db57289`，通过 `git show db57289:experiments/slam-wave3-integration/REPORT.md` 查阅。
 
 独立克隆在未加载 ROS 的系统环境执行以下命令，数据根取自相同检出。
 

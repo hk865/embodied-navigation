@@ -8,6 +8,9 @@
 
 2026-12-24 本地评审分支 `feat/slam-wave3-integration`。原生启动器默认不开启动态过滤或退化投影。局部 BA 和换根由[独立回放入口](../../../experiments/slam-wave3-integration/REPORT.md)显式启用。审阅时将首发和末次窗口修订分开，走廊只有首末参考。
 
+- 回放配置 `feedback.publication` 默认 `geometry`，只按 `geometry_revision` 更新局部平面和视觉引用。`regularized` 用六轴平面条件信息和里程计先验计算当前修订，发布给 `pose_revision` 消费者，不累积上一帧的左校正。
+- 联合回放显式设置 `feedback.preserve_lio=true`。动态掩码筛选守卫谱和中端平面输入，保留原始里程计匹配行。一个关键帧区间内只要 2C 激活，或当前平面条件不足，同时冻结换根和坐标修订。`feedback.hot_swap` 与 `lio.guard.enabled` 可独立设置，热换需要 `feedback.optimize`。
+
 - `continuous_surface/` 提供连续面几何、因果观测和惯性发布。`surface_trust.py` 将可见性、物理阻断和锚定资格分开。`midterm_map/optical_paths.py` 检查首交光路，`candidate_observation.py` 只给出视觉证据。
 - `FineStructureProtector.select_static_matches` 按源点号传递本帧动态与确认移动掩码。`MidtermMapStore.read_observability_snapshot()` 读取已提交的退化状态与动态轨迹。`midterm_map/native/` 复用平面 BA，热换前过滤动态点和受污染的根。
 - [帧边界只读接口](midterm_map/readout.py)由地图持有者调用。输入 `tracking` 是当前帧的 `ShadowStepOutput`，`revision` 使用 [修订接收端](midterm_map/revision_bridge.py) 已确认的 `latest`。上层的[适配器](../agent/adapters/midterm_revision.py)负责交给记忆和检索，不在定位层反向加载运行时。
