@@ -106,7 +106,10 @@ def read_case(path, manifest, mode, arm):
         prepare_ms=stats(event["prepare_ms"][swapped]), retire_ms=stats(event["retire_ms"][swapped]),
         over_budget=int((event["swap_ns"] >= 1_000_000).sum()),
         rss_mib=int((path / "resources.txt").read_text().split()[1])/1024,
-        elapsed_s=record["seconds"], retained_max_drift_m=float(event["drift"].max()),
+        elapsed_s=record["seconds"], max_drift_m=float(event["drift"].max()),
+        first_swap=int(5*np.flatnonzero(swapped)[0]) if swapped.any() else frames,
+        first_reset=int(5*np.flatnonzero(resets)[0]) if resets.any() else frames,
+        weak_swaps=int((swapped & (event["weak"]>0)).sum()),
     )
     return t, online, final, live, metrics
 
@@ -115,13 +118,14 @@ def evaluate(inputs, results):
     receipt = load_json(results / "manifest.json")
     if receipt["state"] != "complete":
         raise ValueError("矩阵未完成")
-    output = {"online": {}, "final": {}, "runtime": {}, "native": {}}
+    output = {"online": {}, "final": {}, "runtime": {}, "native": {}, "agreement": {}}
     for name in SEQUENCES:
         reference = Reference(inputs / name)
         meta = receipt["inputs"][name]
         if meta != load_json(inputs / name / "manifest.json"):
             raise ValueError("冻结输入身份变动")
         times = None
+        native = {}
         for mode, arm in CASES:
             key = f"{mode}-{arm}"
             t, online, final, live, metrics = read_case(results / name / key, meta, mode, arm)
@@ -129,12 +133,28 @@ def evaluate(inputs, results):
                 times = t
             np.testing.assert_array_equal(times, t)
             output["runtime"].setdefault(name, {})[key] = metrics
+            native[key] = live
             trajectories = {"online": online, "final": final}
             if arm == "1":
                 trajectories["native"] = live
             for stage, trajectory in trajectories.items():
                 output[stage].setdefault(name, {})[key] = reference.score(
                     t, trajectory[:, :3, 3], trajectory[:, :3, :3])
+        # 严格对比外置两窗全程、纯图臂换图前和重锚臂首次重锚前的原生状态。
+        pairs = [("fifo-1", "adaptive-1", len(times))]
+        for mode in ("fifo", "adaptive"):
+            for i, label in ((2, "first_swap"), (3, "first_reset")):
+                key = f"{mode}-{i}"
+                end = output["runtime"][name][key][label]
+                pairs.append((f"{mode}-{i-1}", key, end))
+        checks = {}
+        for left, right, end in pairs:
+            a, b = native[left][:end], native[right][:end]
+            error = np.linalg.norm(a[:, :3, 3] - b[:, :3, 3], axis=1)
+            checks[f"{left}/{right}"] = dict(
+                frames=end, identical=bool(np.array_equal(a, b)), maximum_m=float(error.max()),
+                rms_m=float(np.sqrt(np.mean(error**2))))
+        output["agreement"][name] = checks
     output["sources"] = {f: sha256_file(Path(__file__).with_name(f))
                          for f in ("score.py", "m3dgr_metrics.py")}
     return output
