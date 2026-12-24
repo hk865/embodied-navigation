@@ -18,7 +18,7 @@ public:
         input.exceptions(std::ios::badbit | std::ios::failbit);
     }
 
-    bool next(LIVMapper &mapper) {
+    template<class Publisher> bool next(LIVMapper &mapper, Publisher &tracking) {
         if (input.peek() == EOF) return false;
         auto type = read<char>();
         auto stamp = rclcpp::Time(int64_t(read<uint64_t>()));
@@ -32,6 +32,7 @@ public:
                 v->z = read<double>();
             }
             mapper.receive_imu(msg);
+            tracking.measure(mapper, stamp.nanoseconds(), *msg);
             ++imu;
         } else if (type == 'C' && bytes > 8 && bytes < 16000000) {
             auto msg = std::make_shared<sensor_msgs::msg::Image>();

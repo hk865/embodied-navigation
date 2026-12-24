@@ -15,6 +15,7 @@ from matrix import CASES, SEQUENCES, save
 
 
 def poses(rows):
+    """将平移和四元数列转换为齐次位姿矩阵。"""
     out = np.broadcast_to(np.eye(4), (len(rows), 4, 4)).copy()
     out[:, :3, 3] = rows[:, :3]
     out[:, :3, :3] = Rotation.from_quat(rows[:, 3:7]).as_matrix()
@@ -35,6 +36,7 @@ def final_poses(t, online, updates):
 
 
 def stats(values):
+    """统计中位数、第 95 百分位数和最大值，空样本不计分。"""
     if not len(values):
         return None
     median, p95, maximum = np.percentile(values, [50, 95, 100])
@@ -42,6 +44,7 @@ def stats(values):
 
 
 def read_case(path, manifest, mode, arm):
+    """核对单臂文件、时间轴、换图和重锚记录，分离首发与修订轨迹。"""
     if not __debug__:
         raise RuntimeError("评分依赖完整断言，请移除解释器优化选项")
     record = load_json(path / "receipt.json")
@@ -117,6 +120,7 @@ def read_case(path, manifest, mode, arm):
 
 
 def evaluate(inputs, results):
+    """逐序列核对各臂时间轴与反馈前状态，分别汇总在线、最终和原生轨迹。"""
     receipt = load_json(results / "manifest.json")
     if receipt["state"] != "complete":
         raise ValueError("矩阵未完成")

@@ -1,4 +1,4 @@
-"""Stage vendored FAST-LIVO2 with build-time patches in a new build directory."""
+"""在独立构建目录暂存 FAST-LIVO2，按清单应用构建期补丁。"""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import subprocess
 
 from embodied_navigation.project import project_root
 
-# Patches 0001..0010 are already recorded in docs/dependencies/vendored-source-manifest.json
-# on the vendored tree. Subsequent logic patches stay in patches/ and apply at build time.
+# 源树已包含补丁 0001 至 0010，见 docs/dependencies/vendored-source-manifest.json。
+# 后续逻辑补丁存放在 patches/ 中，仅在构建时应用。
 FAST_LIVO2_BUILD_PATCHES = (
     "0011-imu-bias-covariance-params.patch",
     "0012-lidar-merge-capacity.patch",
@@ -22,6 +22,7 @@ FAST_LIVO2_BUILD_PATCHES = (
 
 
 def _file_hashes(root: Path) -> dict[str, str]:
+    """按相对路径记录暂存树中各文件的 SHA-256 摘要。"""
     return {
         path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(root.rglob("*"))
@@ -36,7 +37,7 @@ def stage_fast_livo2_source(
     patches: tuple[str, ...] = FAST_LIVO2_BUILD_PATCHES,
     allow_inside_repo: bool = False,
 ) -> Path:
-    """Return a copied, patched FAST-LIVO2 tree; never modifies the vendored tree."""
+    """复制 FAST-LIVO2 后在副本中依次打补丁，源树保持原样。"""
     vendor_root = Path(vendor_root).resolve()
     build_root = Path(build_root).resolve()
     if build_root.is_relative_to(vendor_root):
@@ -65,8 +66,7 @@ def stage_fast_livo2_source(
     with (build_root / "patches.log").open("x", encoding="utf-8") as log:
         for patch in patch_paths:
             relative = patch.relative_to(workspace).as_posix()
-            # Use GNU patch anchored at workspace so staging inside a git
-            # checkout cannot be redirected to the outer repository root.
+            # 让 GNU patch 在暂存目录中执行，避免检出目录内的构建误改外层仓库。
             command = ["patch", "--forward", "--batch", "-p1", "-d", str(workspace), "-i", str(patch)]
             applied = subprocess.run(command, cwd=workspace, stdout=log, stderr=log)
             manifest["patches"].append({

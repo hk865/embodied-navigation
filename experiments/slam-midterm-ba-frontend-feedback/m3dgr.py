@@ -27,6 +27,7 @@ OUSTER = np.dtype([("xyz", "<3f4"), ("intensity", "<f4"), ("t", "<u4"),
 
 
 def sha(path: Path) -> str:
+    """以流式读取计算文件的 SHA-256 摘要。"""
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
 
@@ -76,6 +77,7 @@ def freeze(bag: Path, out: Path) -> dict:
             raise ValueError("缺少相机、惯导或激光话题")
 
         def emit() -> None:
+            """取出最早可用的测量，核对时间顺序后写入冻结流。"""
             nonlocal watermark, point_count
             available, kind, stamp, payload = heapq.heappop(pending)
             if available < watermark or stamp <= last.get(kind, 0):
@@ -107,6 +109,7 @@ def freeze(bag: Path, out: Path) -> dict:
 
 
 def main() -> None:
+    """校验原包，分别保存回放输入、评分参考和转换收据。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sequence", choices=("Corridor02", "Dynamic03"))
     parser.add_argument("source", type=Path, help="M3DGR 目录")

@@ -1,5 +1,5 @@
 #include "input.hpp"
-#include "window.hpp"
+#include "publication.hpp"
 #include <fast_livo2_core/backend/local_feedback.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <chrono>
@@ -14,17 +14,16 @@ double millis(Clock::time_point start) {
     return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
 
-void writePose(std::ostream &out, const Pose &pose) {
-    Eigen::Quaterniond q(pose.linear());
-    out << ' ' << pose.translation().transpose() << ' ' << q.normalized().coeffs().transpose();
-}
+using midterm::writePose;
 
 class Replay {
     int arm;
     midterm::Window window;
     midterm::ReanchorGate gate;
     Feedback feedback;
-    Pose correction = Pose::Identity(), initial_from_live = Pose::Identity();
+    Pose correction = Pose::Identity();
+    int revision_fd;
+    uint64_t pose_revision = 0;
     bool weak = false;
     std::ofstream online, revisions, log;
 
@@ -40,7 +39,7 @@ class Replay {
         auto k = std::make_shared<midterm::Frame>();
         k->stamp = stamp;
         k->world = correction*raw;
-        k->odom = initial_from_live*raw;
+        k->odom = raw;
         const auto &pv = m._pv_list;
         const size_t count = std::min<size_t>(4096, pv.size());
         k->points.reserve(count);
@@ -59,41 +58,34 @@ class Replay {
             writePose(revisions, f->world);
             revisions << '\n';
         }
-        // 外部校正始终左乘原生姿态。纯换图用其逆把局部地图送回当前原生系。
-        if (q.retained) correction = midterm::relativeCorrection(k->world, raw);
+        if (q.retained) {
+            correction = midterm::relativeCorrection(k->world, raw);
+            midterm::publishRevision(revision_fd, ++pose_revision, stamp, correction, k->world);
+        }
         const V3D drift = k->world.translation()-raw.translation();
         Feedback::Receipt r;
         int support = 0;
+        bool permit = false;
         double prepare_ms = 0, retire_ms = 0;
+        // 保持原生系。臂三仅用原有一致性门筛选局部写图机会，永不重置滤波器。
         const auto ready = Clock::now();
         if (arm != 1) {
-            auto points = midterm::cleanMap(batch, correction.inverse(), support);
+            const auto points = midterm::cleanMap(batch, correction.inverse(), support);
             const bool supported = q.retained && batch.size()==midterm::Window::budget &&
                                    support >= 200 && support*5 >= int(count);
-            const bool rebase = arm==3 && gate.observe(stamp, drift, correction.linear(), weak, supported);
-            if (supported && keys%4==0) {
-                const Pose delta = rebase ? correction : Pose::Identity();
+            permit = arm==2 ? supported : gate.observe(stamp, drift, correction.linear(), weak, supported);
+            if (permit && keys%4==0) {
                 std::vector<pointWithVar> world(points.size());
                 for (size_t i=0; i<points.size(); ++i) {
-                    world[i].point_w = delta*points[i].body;
-                    world[i].var = delta.linear()*points[i].covariance*delta.linear().transpose();
+                    world[i].point_w = points[i].body;
+                    world[i].var = points[i].covariance;
                 }
-                auto buffer = feedback.prepare(map.config_setting_, stamp, world,
-                                               delta.linear(), delta.translation(), rebase);
-                const Pose target = delta*raw;
-                feedback.seedVisual(*buffer, m, target.linear(), target.translation());
+                auto buffer = feedback.prepare(m, stamp, world, pose_revision);
                 prepare_ms = millis(ready);
                 r = feedback.commit(m, stamp, std::move(buffer));
-                if (!r.applied) std::cerr << "拒绝候选 " << stamp << " 活跃配对 " << m.pending_pair.active()
-                    << " 体素 " << buffer->lidar.voxel_map_.size() << " 重锚 " << rebase << " 正交误差 "
-                    << (delta.linear().transpose()*delta.linear()-M3D::Identity()).norm() << std::endl;
-                if (!r.applied) throw std::runtime_error("同代换图提交被拒绝");
-                if (r.reanchored) {
-                    // 旧里程计边继续以起始系表达，防止下一窗再次吸收同一重锚增量。
-                    initial_from_live = initial_from_live*delta.inverse();
-                    correction.setIdentity();
-                    gate.committed();
-                }
+                if ((!r.applied && !r.empty) || r.pose_seq != pose_revision)
+                    throw std::runtime_error("局部热图版本或同戳提交被拒绝");
+                if (arm==3 && r.applied) gate.committed();
                 const auto retire = Clock::now();
                 buffer.reset();
                 retire_ms = millis(retire);
@@ -102,20 +94,24 @@ class Replay {
         log << stamp << ' ' << batch.size() << ' ' << window.resident() << ' ' << window.anchor()
             << ' ' << window.reactivated << ' ' << strength << ' ' << weak << ' ' << q.clusters
             << ' ' << q.observations << ' ' << q.accepted << ' ' << q.retained << ' ' << drift.norm()
-            << ' ' << support << ' ' << r.swap_ns << ' ' << r.reanchored << ' ' << r.voxels
+            << ' ' << support << ' ' << (r.applied ? r.swap_ns : 0) << ' ' << 0 << ' ' << r.voxels
             << ' ' << r.visual_voxels << ' ' << select_ms << ' ' << ba_ms << ' ' << prepare_ms
-            << ' ' << retire_ms << ' ' << millis(start) << std::endl;
+            << ' ' << retire_ms << ' ' << millis(start) << ' ' << pose_revision << ' ' << r.pose_seq
+            << ' ' << r.invalidated << ' ' << r.preserved << ' ' << r.empty << ' ' << permit
+            << ' ' << m.vio_manager->feat_map.size() << ' ' << map.voxel_map_.size() << std::endl;
     }
 public:
+    midterm::Tracking tracking;
     int frames = 0, keys = 0;
-    Replay(int arm, bool adaptive, const std::string &out): arm(arm), window(adaptive),
-            online(out+"/online.txt"), revisions(out+"/revisions.txt"), log(out+"/events.txt") {
+    Replay(int arm, bool adaptive, const std::string &out, int fd): arm(arm), window(adaptive), revision_fd(fd),
+            online(out+"/online.txt"), revisions(out+"/revisions.txt"), log(out+"/events.txt"), tracking(out) {
         for (auto *file : {&online, &revisions, &log}) {
             file->exceptions(std::ios::badbit | std::ios::failbit);
             *file << std::setprecision(17);
         }
         log << "stamp count resident anchor reactivated strength weak clusters observations steps retained "
-               "drift support swap_ns reanchored voxels visual select_ms ba_ms prepare_ms retire_ms total_ms\n";
+               "drift support swap_ns reanchored voxels visual select_ms ba_ms prepare_ms retire_ms total_ms "
+               "pose_revision applied_revision invalidated preserved empty permit visual_buckets lidar_roots\n";
     }
 
     void process(LIVMapper &m) {
@@ -137,19 +133,22 @@ public:
             Pose live = Pose::Identity();
             live.linear() = m._state.rot_end;
             live.translation() = m._state.pos_end;
+            if (live.matrix() != raw.matrix())
+                throw std::runtime_error("换图直接改写了估计器位姿");
+            tracking.update(m, stamp, correction, pose_revision);
             online << stamp;
             writePose(online, correction*live);
             writePose(online, correction);
             writePose(online, live);
-            online << ' ' << m.vio_manager->last_frame_ekf_updated << '\n';
+            online << ' ' << m.vio_manager->last_frame_ekf_updated << std::endl;
         }
     }
 };
 
 void run(int argc, char **argv) {
-    if (argc < 5 || (std::string(argv[3])!="fifo" && std::string(argv[3])!="adaptive") ||
+    if (argc < 7 || std::string(argv[5])!="--revision-fd" || (std::string(argv[3])!="fifo" && std::string(argv[3])!="adaptive") ||
         std::string(argv[4]).size()!=1 || argv[4][0]<'1' || argv[4][0]>'3')
-        throw std::invalid_argument("用法 replay 输入流 输出目录 fifo|adaptive 1|2|3 --ros-args --params-file 配置");
+        throw std::invalid_argument("用法 replay 输入流 输出目录 fifo|adaptive 1|2|3 --revision-fd 通道 --ros-args --params-file 配置");
     auto node = std::make_shared<rclcpp::Node>("midterm_replay");
     node->declare_parameter<std::string>("cam_model");
     for (const char *key : {"cam_width","cam_height"}) node->declare_parameter<int>(key);
@@ -162,11 +161,11 @@ void run(int argc, char **argv) {
         throw std::runtime_error("需要原生串行同戳视觉配对且关闭真值和独立传播线程");
     mapper.initializeSubscribersAndPublishers(node, transport);
     Measurements input(argv[1]);
-    Replay replay(argv[4][0]-'0', std::string(argv[3])=="adaptive", argv[2]);
+    Replay replay(argv[4][0]-'0', std::string(argv[3])=="adaptive", argv[2], std::stoi(argv[6]));
     // 固定稠密代数的归约顺序，保留原生独立残差槽的并行计算。
     Eigen::setNbThreads(1);
     cv::setNumThreads(1);
-    while (input.next(mapper)) replay.process(mapper);
+    while (input.next(mapper, replay.tracking)) replay.process(mapper);
     if (!replay.frames) throw std::runtime_error("无有效帧");
     std::cerr << "回放完成 " << input.imu << ' ' << input.scans << ' ' << input.images << ' '
               << replay.frames << ' ' << replay.keys << '\n';

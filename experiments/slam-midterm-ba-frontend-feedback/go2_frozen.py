@@ -28,6 +28,7 @@ def support_labels(stamps: np.ndarray, intervals: list[dict]) -> np.ndarray:
 
 
 def rms(x: np.ndarray) -> float:
+    """求误差样本的均方根。"""
     return float(np.sqrt(np.mean(np.square(x))))
 
 
@@ -93,6 +94,7 @@ def evaluate(path: Path) -> dict:
 
 
 def main() -> None:
+    """只读复评各趟冻结轨迹，分别输出在线和最终结果。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path, help="含 evaluation 和 RETENTION.md 的 Go2 冻结批次目录")
     parser.add_argument("output", type=Path, help="本轮专用的新目录")

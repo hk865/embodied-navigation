@@ -1,28 +1,66 @@
-// 复用现有相机、激光与原生节点夹具，独立检查真实管理器所有权。
+// 使用与回放相同的原生相机、激光和整对交接夹具。
 #define main original_ouster_fixture_main
 #include "test_ouster_mode.cpp"
 #undef main
 #include <fast_livo2_core/backend/local_feedback.hpp>
 
 namespace {
+using Feedback = fastlivo_backend::LocalFeedback;
+
+std::vector<pointWithVar> plane(double x, double z, int n = 36) {
+    std::vector<pointWithVar> points;
+    for (int i = 0; i < n; ++i) {
+        pointWithVar p;
+        p.point_w = p.point_b = V3D(x + .05 + (i % 3 + 3 * ((i / 6) % 2)) * .08,
+                                    .05 + (i / 3 % 2 + 2 * (i / 12)) * .08, z);
+        p.var = M3D::Identity() * .0001;
+        points.push_back(p);
+    }
+    return points;
+}
+
+// 在真实视觉桶和两个帧内借用缓存中同时登记同一点，检验按点失效的所有权。
+VisualPoint *observation(VIOManager &camera, const V3D &p, double variance, int id) {
+    auto *point = new VisualPoint(p);
+    point->covariance_ = M3D::Identity() * variance;
+    auto *feature = new Feature(point, new float[camera.patch_size_total]{}, V2D(160, 120),
+                                V3D::UnitZ(), Sophus::SE3<double>(), 0);
+    feature->id_ = id;
+    point->addFrameRef(feature);
+    camera.insertPointIntoVoxelMap(point);
+    camera.retrieve_voxel_points.push_back(point);
+    auto &s = *camera.visual_submap;
+    s.voxel_points.push_back(point);
+    s.search_levels.push_back(0);
+    s.propa_errors.push_back(id);
+    s.errors.push_back(id);
+    s.inv_expo_list.push_back(1.);
+    s.warp_patch.push_back({float(id)});
+    camera.diagnostic_point_ids_[point] = id;
+    camera.total_points = int(s.voxel_points.size());
+    return point;
+}
+
+void finish(LIVMapper &m, uint64_t stamp) {
+    m.pending_pair.begin(0, 0, nullptr, stamp, true);
+    m.pending_pair.retire(PendingLivoPair::VioCompleted);
+}
+
 void check_local_feedback() {
     auto owner = node("local_feedback_test", {{"vio.grid_size", 16}}, true);
     LIVMapper mapper(owner, owner->get_name());
     auto &manager = *mapper.voxelmap_manager;
     auto &camera = *mapper.vio_manager;
-    cv::Mat image(240, 320, CV_8UC1);
-    cv::RNG(5).fill(image, cv::RNG::UNIFORM, 0, 255);
-    camera.new_frame_ = std::make_unique<Frame>(camera.cam, image);
-    const int exposure_id = camera.new_frame_->id_;
-    std::vector<pointWithVar> points;
-    for (int i = -20; i <= 20; ++i)
-        for (int j = -20; j <= 20; ++j) {
-            pointWithVar p;
-            p.point_w = p.point_b = V3D(i * .057, j * .057, 3.1);
-            p.var = M3D::Identity() * .001;
-            points.push_back(p);
-        }
-    mapper._pv_list = points;
+    const VOXEL_LOCATION changed(0, 0, 6), outside(1, 0, 6);
+    manager.UpdateVoxelMap(plane(0., 3.10));
+    manager.UpdateVoxelMap(plane(.5, 3.10));
+    auto *old = manager.voxel_map_.at(changed);
+    auto *neighbor = manager.voxel_map_.at(outside);
+    auto *lost = observation(camera, {.18, .18, 3.1}, .0001, 4);
+    auto *kept = observation(camera, {.20, .20, 3.1}, .04, 5);
+    auto *far = observation(camera, {.70, .20, 3.1}, .0001, 6);
+    auto *far_bucket = camera.feat_map.at(outside);
+    auto *hist = kept->obs_.back();
     mapper._state.gravity = V3D(0, 0, -9.81);
     mapper._state.vel_end = V3D(.4, .7, .1);
     mapper._state.inv_expo_time = .97;
@@ -31,65 +69,50 @@ void check_local_feedback() {
     const Eigen::Matrix<double, 19, 19> seed = Eigen::Matrix<double, 19, 19>::Random();
     mapper._state.cov = seed * seed.transpose() + Eigen::Matrix<double, 19, 19>::Identity();
     const auto original = mapper._state;
-    fastlivo_backend::LocalFeedback feedback;
-    auto staged = feedback.prepare(manager.config_setting_, 100, points);
-    feedback.seedVisual(*staged, mapper, M3D::Identity(), V3D::Zero());
-    require(!staged->visual.feat_map.empty() && !staged->lidar.voxel_map_.empty(),
-            "同源新图缺少激光或视觉支撑");
-    require(manager.voxel_map_.empty() && camera.feat_map.empty(), "准备阶段污染原生图");
-    mapper.pending_pair.phase = PendingLivoPair::LioReady;
-    require(!feedback.commit(mapper, 100, std::move(staged)).applied, "配对中途换图");
-    mapper.pending_pair.retire(PendingLivoPair::VioCompleted);
-    require(!feedback.commit(mapper, 101, std::move(staged)).applied, "跨帧提交");
-    auto first = feedback.commit(mapper, 100, std::move(staged));
-    require(first.applied && !first.reanchored && first.voxels && first.visual_voxels,
-            "未能同步替换激光及视觉");
-    require(camera.new_frame_->id_ == exposure_id && Frame::frame_counter_ == exposure_id + 1,
-            "同戳视觉重投影增加了帧号");
-    require((mapper._state - original).isZero() && mapper._state.cov == original.cov,
-            "纯换图改写原生滤波器");
-    staged.reset();
-    auto *first_root = manager.voxel_map_.begin()->second;
-    auto *first_reference = camera.feat_map.begin()->second;
-    auto invalid = feedback.prepare(manager.config_setting_, 200, points,
-                                    -M3D::Identity(), V3D::Zero(), true);
-    require(!feedback.commit(mapper, 200, std::move(invalid)).applied, "接受反射矩阵");
-    auto stale = feedback.prepare(manager.config_setting_, 100, points);
-    require(!feedback.commit(mapper, 100, std::move(stale)).applied, "重复换图");
-    require(manager.voxel_map_.begin()->second == first_root &&
-            camera.feat_map.begin()->second == first_reference && (mapper._state - original).isZero(),
-            "拒绝的候选部分生效");
-
-    // 注入非轴对齐刚体变换和非对角协方差，验证偏置、重力与所有交叉项。
-    const M3D rotation = Eigen::AngleAxisd(.15, V3D(2, 3, 4).normalized()).toRotationMatrix();
-    const V3D translation(.1, -.2, .3);
-    for (auto &p : points)
-        p.point_w = rotation * p.point_b + translation;
     mapper.state_propagat = mapper.latest_ekf_state = mapper.imu_propagate = manager.state_ = original;
-    auto correction = feedback.prepare(manager.config_setting_, 200, points, rotation, translation, true);
-    feedback.seedVisual(*correction, mapper, rotation, translation);
-    auto second = feedback.commit(mapper, 200, std::move(correction));
-    require(second.applied && second.reanchored && second.visual_voxels && second.voxels,
-            "重锚换图缺失");
-    require(correction->lidar.voxel_map_.begin()->second == first_root &&
-            correction->visual.feat_map.begin()->second == first_reference, "旧图所有权未移交");
-    correction.reset();
-    require(camera.new_frame_->pos().isApprox(translation, 1e-6), "视觉新旧系混杂");
-    Eigen::Matrix<double, 19, 19> jac = Eigen::Matrix<double, 19, 19>::Identity();
-    for (int i : {3, 7, 16})
-        jac.block<3, 3>(i, i) = rotation;
-    for (const auto *state : {&mapper._state, &mapper.state_propagat, &mapper.latest_ekf_state,
-                              &mapper.imu_propagate, &manager.state_}) {
-        require(state->cov.isApprox(jac * original.cov * jac.transpose()), "协方差交叉项换系错误");
-        require(state->rot_end.isApprox(rotation) && state->pos_end.isApprox(translation) &&
-                state->gravity.isApprox(rotation * original.gravity) &&
-                state->vel_end.isApprox(rotation * original.vel_end), "状态未同步换系");
-        require(state->inv_expo_time == original.inv_expo_time && state->bias_a == original.bias_a &&
-                state->bias_g == original.bias_g, "本体系偏置或曝光被改写");
-    }
-    require(first.swap_ns < 1000000 && second.swap_ns < 1000000, "交换超出帧边界预算");
-    std::cout << "换图与重锚耗时（纳秒） " << first.swap_ns << ' ' << second.swap_ns
-              << "，视觉体素数 " << first.visual_voxels << ' ' << second.visual_voxels << '\n';
+    Feedback feedback;
+    const auto updated = plane(0., 3.20);
+    finish(mapper, 100);
+    auto incomplete = feedback.prepare(mapper, 100, {}, 1);
+    require(!feedback.commit(mapper, 100, std::move(incomplete)).applied, "空输入不应提交");
+    auto obsolete = feedback.prepare(mapper, 100, updated, 1);
+    auto ready = feedback.prepare(mapper, 100, updated, 2);
+    require(!feedback.commit(mapper, 100, std::move(obsolete)).applied, "交错旧版覆盖新版");
+    obsolete.reset();
+    mapper.pending_pair.phase = PendingLivoPair::LioReady;
+    require(!feedback.commit(mapper, 100, std::move(ready)).applied, "配对中途换图");
+    mapper.pending_pair.phase = PendingLivoPair::Retired;
+    require(!feedback.commit(mapper, 101, std::move(ready)).applied, "跨帧提交");
+    require(manager.voxel_map_.at(changed) == old && camera.feat_map.at(changed)->voxel_points[0] == lost,
+            "准备或拒绝阶段改写原生图");
+    auto receipt = feedback.commit(mapper, 100, std::move(ready));
+    require(receipt.applied && receipt.pose_seq == 2 && receipt.voxels == 1 &&
+            receipt.invalidated == 1 && receipt.preserved == 1 && receipt.visual_voxels == 1,
+            "增量范围或版本错误");
+    require(manager.voxel_map_.at(changed) != old && manager.voxel_map_.at(outside) == neighbor,
+            "误替换无关激光根");
+    require(!feedback.commit(mapper, 100, std::move(ready)).applied, "单槽被重复消费");
+    ready.reset();
+    require(camera.feat_map.at(changed)->voxel_points == std::vector<VisualPoint *>{kept} &&
+            kept->obs_.back() == hist && hist->id_ == 5 && camera.feat_map.at(outside) == far_bucket &&
+            far_bucket->voxel_points.front() == far, "误删或重建无关历史视觉");
+    require(camera.total_points == 2 && camera.visual_submap->voxel_points[0] == kept &&
+            camera.visual_submap->warp_patch[0][0] == 5 &&
+            camera.retrieve_voxel_points[0] == nullptr && camera.retrieve_voxel_points[1] == kept &&
+            camera.diagnostic_point_ids_.size() == 2, "帧内失效引用仍被借用");
+    for (auto *state : {&mapper._state, &mapper.state_propagat, &mapper.latest_ekf_state,
+                              &mapper.imu_propagate, &manager.state_})
+        require(((*state) - original).isZero() && state->cov == original.cov,
+                "增量反馈改写原生状态或交叉协方差");
+    finish(mapper, 200);
+    auto stale = feedback.prepare(mapper, 200, updated, 2);
+    require(!feedback.commit(mapper, 200, std::move(stale)).applied, "旧版本在新帧复活");
+    auto weak = feedback.prepare(mapper, 200, plane(0., 3.10, 12), 3);
+    auto empty = feedback.commit(mapper, 200, std::move(weak));
+    require(!empty.applied && empty.empty && empty.pose_seq == 3, "稀疏候选覆盖高支撑原生面");
+    require(receipt.swap_ns < 1000000, "交换超出帧边界预算");
+    std::cout << "局部增量换图纳秒 " << receipt.swap_ns << "，视觉失效与保留 "
+              << receipt.invalidated << ' ' << receipt.preserved << '\n';
     for (auto &entry : manager.voxel_map_)
         delete entry.second;
     manager.voxel_map_.clear();

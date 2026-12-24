@@ -10,6 +10,7 @@ from matrix import CASES, SEQUENCES, prefix, revision, run_case, save
 
 
 def match(binary, inputs, source, target, name):
+    """以先进先出窗的外置臂为基准，核对输入和原生启动轨迹。"""
     directory = inputs / name
     meta = load_json(directory / "manifest.json")
     original = load_json(source / "manifest.json")
@@ -24,6 +25,7 @@ def match(binary, inputs, source, target, name):
     out.mkdir(parents=True, exist_ok=False)
 
     def pair(case):
+        """优先复用启动轨迹一致的原结果，否则在限定次数内重放配对。"""
         mode, arm = case
         key = f"{mode}-{arm}"
         first = source / name / key

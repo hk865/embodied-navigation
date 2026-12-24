@@ -29,6 +29,7 @@ def _sample(t, xyz, target):
 
 
 def _rms_m(delta):
+    """计算三维残差模长的均方根，单位为米。空集不计分。"""
     return float(np.sqrt(np.mean(np.sum(delta ** 2, axis=1)))) if len(delta) else None
 
 
@@ -36,6 +37,7 @@ class Reference:
     """输入轨迹统一取 IMU 原点，不用未知外参拟合 GNSS 或标记相机的杆臂。"""
 
     def __init__(self, root: Path):
+        """读取连续定位点或标记相机的首末变换及序列时长。"""
         self.rtk = (root / "truth.tum").is_file()
         if self.rtk:
             times, self.xyz, _ = load_tum_trajectory(root / "truth.tum")
@@ -50,6 +52,7 @@ class Reference:
             self.first_scan_ns = json.loads((root / "manifest.json").read_text())["first_ns"]["O"]
 
     def score(self, stamp_ns, positions, rotations) -> dict:
+        """核验估计时间轴，按真值类型统计轨迹误差和相邻帧步长。"""
         t = np.asarray(stamp_ns, dtype=np.int64)
         dt = np.diff(t)
         if not len(dt) or np.any(dt <= 0):
@@ -67,6 +70,7 @@ class Reference:
         return result
 
     def _score_positions(self, t, positions):
+        """对齐全程位置，按相同世界坐标系比较一秒和五秒位移。"""
         truth, labels = _sample(self.times, self.xyz, t)
         valid = labels >= 0
         r, p = align_umeyama_se3(positions[valid], truth[valid])
@@ -87,6 +91,7 @@ class Reference:
         return output
 
     def _score_endpoints(self, t, positions, rotations, steps):
+        """比较首末相对变换，并单列走廊退化段的步长和采样间隔。"""
         # 沿用 M3DGR ArUco_evaluate.py 的首帧逆乘末帧。标记相机到 IMU 的外参未知。
         last = len(t) - 1
         while last and np.allclose(positions[last - 1], positions[last]) and np.allclose(
