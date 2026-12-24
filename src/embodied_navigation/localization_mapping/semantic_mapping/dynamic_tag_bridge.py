@@ -90,13 +90,14 @@ def extract_shadow_tracks(step_output_or_tracks: Any) -> tuple[int, tuple[Any, .
     if isinstance(step_output_or_tracks, Mapping):
         stamp_ns = int(step_output_or_tracks.get("stamp_ns", 0) or 0)
         tracks = (
-            step_output_or_tracks.get("tracks")
+            step_output_or_tracks.get("active_snapshots")
+            or step_output_or_tracks.get("tracks")
             or step_output_or_tracks.get("snapshots")
             or step_output_or_tracks.get("active_tracks")
             or ()
         )
         return stamp_ns, tuple(tracks)
-    for attr in ("tracks", "snapshots", "active_tracks"):
+    for attr in ("active_snapshots", "tracks", "snapshots", "active_tracks"):
         if hasattr(step_output_or_tracks, attr):
             stamp_ns = int(getattr(step_output_or_tracks, "stamp_ns", 0) or 0)
             tracks = getattr(step_output_or_tracks, attr) or ()
