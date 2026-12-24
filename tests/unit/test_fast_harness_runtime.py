@@ -533,6 +533,43 @@ class TestThreeSegmentContextBuilderAndParser(unittest.TestCase):
         self.assertEqual(v_unk.playbook_id, "NOOP")
         self.assertTrue(v_unk.reason_code.startswith("unknown_playbook:"))
 
+    def test_fast_selector_prompt_and_min_max_tokens(self) -> None:
+        from embodied_navigation.agent.runtime.sentinel_transport import (
+            FAST_SELECTOR_MIN_MAX_TOKENS,
+            FastSentinelClient,
+        )
+
+        builder = ThreeSegmentContextBuilder()
+        bundle = builder.build_bundle(
+            topology_summary={"floors": ["F1"]},
+            submap_summary={"submap_id": "s0"},
+        )
+        self.assertIn("ASCII<=12", bundle.prefix_a_frozen)
+
+        cfg = LlmClientConfig(
+            provider="openai_compatible",
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="dummy-key",
+            max_tokens=32,
+        )
+        client = FastSentinelClient(cfg)
+        captured: dict[str, object] = {}
+
+        def _fake_complete(body, deadline=None, cancel_token=None, is_complete=None):
+            captured["max_tokens"] = body["max_tokens"]
+            return '{"playbook_id":"CONT","risk":0,"reason_code":"clear"}'
+
+        client.transport.complete = _fake_complete  # type: ignore[method-assign]
+        verdict = client.evaluate_fast_selector(
+            builder.build_messages(bundle, supports_vision=False),
+            action_epoch=4,
+            frame_seq=7,
+        )
+        self.assertEqual(captured["max_tokens"], max(64, FAST_SELECTOR_MIN_MAX_TOKENS))
+        self.assertEqual(verdict.playbook_id, "CONT")
+        self.assertEqual(verdict.action_epoch, 4)
+        self.assertEqual(verdict.frame_seq, 7)
+
 
 class TestLocalFastProbe(unittest.TestCase):
     """验证 Layer 0 本地快探针的 TTC、净空、卡滞、视觉突变与位移时间增量计算。"""

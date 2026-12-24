@@ -368,6 +368,130 @@ class FastHarnessIntegrationTest(unittest.TestCase):
         self.assertGreater(metrics.layer0_probe_hz, 0.0)
         self.assertGreater(metrics.memory_recall_f1, 0.0)
 
+    def test_siglip_embedder_fast_path_and_fallback_stubs(self) -> None:
+        from types import SimpleNamespace as NS
+
+        from embodied_navigation.perception.vision_tool_server import HfSiglipEmbedder
+
+        embedder = HfSiglipEmbedder.__new__(HfSiglipEmbedder)
+        embedder._device = "cpu"
+        fallback_calls = []
+
+        class _FakeProcessor:
+            image_processor = NS(
+                size={"height": 224, "width": 224},
+                image_mean=[0.5, 0.5, 0.5],
+                image_std=[0.5, 0.5, 0.5],
+                rescale_factor=1.0 / 255.0,
+            )
+
+            def __call__(self, images=None, return_tensors=None):
+                fallback_calls.append(len(images or []))
+                return NS(to=lambda _dev: {"pixel_values": "fallback_tensor"})
+
+        class _FakeTensor:
+            def __init__(self, data):
+                self.data = np.asarray(data, dtype=np.float32)
+
+            @property
+            def shape(self):
+                return self.data.shape
+
+            def to(self, device=None, non_blocking=False, dtype=None):
+                return self
+
+            def permute(self, *dims):
+                return _FakeTensor(np.transpose(self.data, dims))
+
+            def unsqueeze(self, dim):
+                return _FakeTensor(np.expand_dims(self.data, axis=dim))
+
+            def mul_(self, val):
+                self.data *= float(val)
+                return self
+
+            def sub_(self, val):
+                other = val.data if isinstance(val, _FakeTensor) else np.asarray(val, dtype=np.float32)
+                self.data -= other
+                return self
+
+            def div_(self, val):
+                other = val.data if isinstance(val, _FakeTensor) else np.asarray(val, dtype=np.float32)
+                self.data /= other
+                return self
+
+            def view(self, *shape):
+                return _FakeTensor(self.data.reshape(*shape))
+
+            def norm(self, dim=-1, keepdim=True):
+                return _FakeTensor(np.linalg.norm(self.data, axis=dim, keepdims=keepdim))
+
+            def clamp_min(self, val):
+                return _FakeTensor(np.maximum(self.data, val))
+
+            def __truediv__(self, other):
+                rhs = other.data if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.data / rhs)
+
+            def float(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self.data
+
+        class _NoOpCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        embedder._torch = NS(
+            float32="float32",
+            tensor=lambda data, dtype=None, device=None: _FakeTensor(data),
+            from_numpy=lambda arr: _FakeTensor(arr),
+            cat=lambda items, dim=0: _FakeTensor(np.concatenate([i.data for i in items], axis=dim)),
+            inference_mode=lambda: _NoOpCtx(),
+            amp=NS(autocast=lambda *_a, **_kw: _NoOpCtx()),
+            bfloat16="bfloat16",
+            nn=NS(
+                functional=NS(
+                    interpolate=lambda t, size=None, mode=None, align_corners=None, antialias=None: _FakeTensor(
+                        np.zeros((t.shape[0], t.shape[1], size[0], size[1]), dtype=np.float32)
+                    )
+                )
+            ),
+        )
+        embedder._processor = _FakeProcessor()
+        embedder._fast_cfg = embedder._init_fast_preprocess_cfg(embedder._torch, "cpu")
+        self.assertIsNotNone(embedder._fast_cfg)
+
+        class _FakeModel:
+            def get_image_features(self, pixel_values=None):
+                if pixel_values == "fallback_tensor":
+                    return _FakeTensor([[0.0, 2.0]])
+                return _FakeTensor([[3.0, 4.0]])
+
+        embedder._model = _FakeModel()
+
+        # 非 PIL 输入自动回退至 AutoProcessor
+        fb = embedder.embed_images_array([np.zeros((16, 16, 3), dtype=np.uint8)])  # type: ignore[list-item]
+        self.assertEqual(len(fallback_calls), 1)
+        self.assertAlmostEqual(float(fb[0, 1]), 1.0, places=5)
+
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+        if Image is not None:
+            fast_list = embedder.embed_images([Image.new("RGB", (64, 64))])
+            self.assertEqual(len(fallback_calls), 1)
+            self.assertAlmostEqual(fast_list[0][0], 0.6, places=5)
+            self.assertAlmostEqual(fast_list[0][1], 0.8, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

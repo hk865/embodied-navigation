@@ -304,9 +304,163 @@ def sync_quarantine_to_memory(
     }
 
 
+def project_track_bbox_xyxy(
+    center_xyz: Sequence[float] | np.ndarray,
+    extent_xyz: Sequence[float] | np.ndarray,
+    camera_pose_4x4: np.ndarray | Sequence[Sequence[float]],
+    *,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    width: int,
+    height: int,
+    min_depth_m: float = 0.1,
+) -> tuple[int, int, int, int] | None:
+    """将世界系轨迹 AABB 的 8 个角点投影至相机像素系，返回裁剪后的整数 `(x1, y1, x2, y2)`。"""
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0 or fx <= 0.0 or fy <= 0.0:
+        return None
+    c = np.asarray(center_xyz, dtype=np.float64).reshape(-1)
+    ext = np.asarray(extent_xyz, dtype=np.float64).reshape(-1)
+    t_wc = np.asarray(camera_pose_4x4, dtype=np.float64)
+    if c.shape != (3,) or ext.shape != (3,) or t_wc.shape != (4, 4):
+        return None
+    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(ext)) and np.all(np.isfinite(t_wc))):
+        return None
+    half = np.maximum(ext * 0.5, 1e-3)
+    signs = np.array(
+        [
+            [-1.0, -1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, -1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    corners_w = c[None, :] + signs * half[None, :]
+    r_wc = t_wc[:3, :3]
+    p_wc = t_wc[:3, 3]
+    corners_c = (corners_w - p_wc[None, :]) @ r_wc
+    valid_mask = corners_c[:, 2] >= float(min_depth_m)
+    if not np.any(valid_mask):
+        return None
+    pts = corners_c[valid_mask]
+    u = float(fx) * (pts[:, 0] / pts[:, 2]) + float(cx)
+    v = float(fy) * (pts[:, 1] / pts[:, 2]) + float(cy)
+    x1 = max(0, min(w, int(math.floor(float(np.min(u))))))
+    y1 = max(0, min(h, int(math.floor(float(np.min(v))))))
+    x2 = max(0, min(w, int(math.ceil(float(np.max(u))))))
+    y2 = max(0, min(h, int(math.ceil(float(np.max(v))))))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def crop_track_roi(
+    image: Any,
+    bbox_xyxy: tuple[int, int, int, int] | None,
+    *,
+    padding_ratio: float = 0.15,
+    min_size_px: int = 16,
+) -> Any:
+    """按比例外扩边界框并裁剪 ROI，兼容 PIL `Image` 与 `H×W×C` `np.ndarray`。"""
+    if image is None or bbox_xyxy is None:
+        return None
+    x1, y1, x2, y2 = (int(v) for v in bbox_xyxy)
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw <= 0 or bh <= 0:
+        return None
+    pad_ratio = max(0.0, float(padding_ratio))
+    pad_x = int(round(bw * pad_ratio))
+    pad_y = int(round(bh * pad_ratio))
+
+    if isinstance(image, np.ndarray):
+        if image.ndim < 2:
+            return None
+        img_h, img_w = int(image.shape[0]), int(image.shape[1])
+        cx1 = max(0, min(img_w, x1 - pad_x))
+        cy1 = max(0, min(img_h, y1 - pad_y))
+        cx2 = max(0, min(img_w, x2 + pad_x))
+        cy2 = max(0, min(img_h, y2 + pad_y))
+        if (cx2 - cx1) < int(min_size_px) or (cy2 - cy1) < int(min_size_px):
+            return None
+        return image[cy1:cy2, cx1:cx2]
+
+    size = getattr(image, "size", None)
+    crop_fn = getattr(image, "crop", None)
+    if size is None or not callable(crop_fn) or len(size) != 2:
+        return None
+    img_w, img_h = int(size[0]), int(size[1])
+    cx1 = max(0, min(img_w, x1 - pad_x))
+    cy1 = max(0, min(img_h, y1 - pad_y))
+    cx2 = max(0, min(img_w, x2 + pad_x))
+    cy2 = max(0, min(img_h, y2 + pad_y))
+    if (cx2 - cx1) < int(min_size_px) or (cy2 - cy1) < int(min_size_px):
+        return None
+    return crop_fn((cx1, cy1, cx2, cy2))
+
+
+def make_projected_crop_extractor(
+    image: Any,
+    camera_pose_4x4: np.ndarray | Sequence[Sequence[float]],
+    *,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    padding_ratio: float = 0.15,
+    min_size_px: int = 16,
+) -> Callable[[Any], Any]:
+    """构造可直接传入 `DynamicTrackTagger.tag_step_output(..., crop_extractor=...)` 的紧裁剪回调。"""
+    if isinstance(image, np.ndarray):
+        img_h, img_w = (int(image.shape[0]), int(image.shape[1])) if image.ndim >= 2 else (0, 0)
+    else:
+        size = getattr(image, "size", None)
+        img_w, img_h = (int(size[0]), int(size[1])) if (size is not None and len(size) == 2) else (0, 0)
+
+    def _extract(snapshot: Any) -> Any:
+        center_raw = _read_attr_or_key(snapshot, "center", None)
+        if center_raw is None:
+            center_raw = _read_attr_or_key(snapshot, "center_xyz", None)
+        ext_raw = _read_attr_or_key(snapshot, "extent_xyz", None)
+        if ext_raw is None:
+            ext_raw = _read_attr_or_key(snapshot, "extent", None)
+        center_xyz = _to_vec3(center_raw)
+        extent_xyz = _to_vec3(ext_raw, default=(0.5, 0.5, 1.0))
+        box = project_track_bbox_xyxy(
+            center_xyz,
+            extent_xyz,
+            camera_pose_4x4,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            width=img_w,
+            height=img_h,
+        )
+        return crop_track_roi(
+            image,
+            box,
+            padding_ratio=padding_ratio,
+            min_size_px=min_size_px,
+        )
+
+    return _extract
+
+
 __all__ = [
     "DEFAULT_DYNAMIC_CLASS_PROMPTS",
     "DynamicTrackTagger",
+    "crop_track_roi",
     "extract_shadow_tracks",
+    "make_projected_crop_extractor",
+    "project_track_bbox_xyxy",
     "sync_quarantine_to_memory",
 ]

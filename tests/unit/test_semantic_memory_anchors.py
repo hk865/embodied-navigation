@@ -607,6 +607,112 @@ class TestAnchorIndexOcrAndBestCropRetention(unittest.TestCase):
             [n_sign.object_id],
         )
 
+    def test_projected_track_bbox_and_roi_cropper(self) -> None:
+        from embodied_navigation.localization_mapping.semantic_mapping.dynamic_tag_bridge import (
+            DynamicTrackTagger,
+            crop_track_roi,
+            make_projected_crop_extractor,
+            project_track_bbox_xyxy,
+        )
+
+        # 相机位于原点、沿 +Z 朝前看（单位矩阵 T_wc）
+        t_wc = np.eye(4, dtype=np.float64)
+        box = project_track_bbox_xyxy(
+            (0.0, 0.0, 4.0),
+            (0.8, 1.6, 0.6),
+            t_wc,
+            fx=500.0,
+            fy=500.0,
+            cx=320.0,
+            cy=240.0,
+            width=640,
+            height=480,
+        )
+        self.assertIsNotNone(box)
+        x1, y1, x2, y2 = box  # type: ignore[misc]
+        self.assertTrue(0 <= x1 < x2 <= 640)
+        self.assertTrue(0 <= y1 < y2 <= 480)
+        # 位于相机后方的目标必须拒收
+        self.assertIsNone(
+            project_track_bbox_xyxy(
+                (0.0, 0.0, -3.0),
+                (0.8, 1.6, 0.6),
+                t_wc,
+                fx=500.0,
+                fy=500.0,
+                cx=320.0,
+                cy=240.0,
+                width=640,
+                height=480,
+            )
+        )
+        # 贴边越界目标应安全钳位至画面内（x=1.8±0.6, z=3.0±0.3 -> u≈520..760 钳位至 640）
+        edge_box = project_track_bbox_xyxy(
+            (1.8, 0.0, 3.0),
+            (1.2, 1.6, 0.6),
+            t_wc,
+            fx=500.0,
+            fy=500.0,
+            cx=320.0,
+            cy=240.0,
+            width=640,
+            height=480,
+        )
+        self.assertIsNotNone(edge_box)
+        self.assertEqual(edge_box[2], 640)  # type: ignore[index]
+
+        # numpy ndarray 与 PIL Image 裁剪兼容，小框过滤
+        img_arr = np.zeros((480, 640, 3), dtype=np.uint8)
+        roi_arr = crop_track_roi(img_arr, box, padding_ratio=0.1, min_size_px=16)
+        self.assertIsNotNone(roi_arr)
+        self.assertGreater(roi_arr.shape[0], y2 - y1)
+        self.assertIsNone(crop_track_roi(img_arr, (10, 10, 14, 14), padding_ratio=0.0, min_size_px=16))
+
+        try:
+            from PIL import Image
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+        if Image is not None:
+            pil_img = Image.fromarray(img_arr)
+            roi_pil = crop_track_roi(pil_img, box, padding_ratio=0.1, min_size_px=16)
+            self.assertIsNotNone(roi_pil)
+            self.assertEqual(roi_pil.size, (roi_arr.shape[1], roi_arr.shape[0]))
+
+        seen_crops: list[object] = []
+
+        def _fake_embed_img(crop):
+            seen_crops.append(crop)
+            return [1.0, 0.0]
+
+        tagger = DynamicTrackTagger(
+            embed_image=_fake_embed_img,
+            embed_text=lambda text: [1.0, 0.0] if text == "person" else [0.0, 1.0],
+            min_confidence=0.5,
+        )
+        extractor = make_projected_crop_extractor(
+            img_arr,
+            t_wc,
+            fx=500.0,
+            fy=500.0,
+            cx=320.0,
+            cy=240.0,
+        )
+        records = tagger.tag_step_output(
+            [
+                {
+                    "track_id": 7,
+                    "stamp_ns": 1_000_000_000,
+                    "lifecycle": "confirmed",
+                    "center_xyz": (0.0, 0.0, 4.0),
+                    "velocity_xyz": (0.4, 0.0, 0.0),
+                    "extent_xyz": (0.8, 1.6, 0.6),
+                }
+            ],
+            crop_extractor=extractor,
+        )
+        self.assertEqual(len(seen_crops), 1)
+        self.assertEqual(records[0].semantic_label, "person")
+
 
 if __name__ == "__main__":
     unittest.main()

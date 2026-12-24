@@ -166,7 +166,7 @@ class ThreeSegmentContextBuilder:
                 "你是具身导航 Layer 1 异步战术快选器。只能从以下预设预案中选择一项，"
                 "或输出 ESCALATE_SLOW 唤醒慢脑。\n"
                 '只回复 1 行紧凑 JSON: {"playbook_id":"<ID>","risk":0..3,'
-                '"target_id":null|"<ID>","reason_code":"<SHORT>"}\n'
+                '"target_id":null|"<ID>","reason_code":"<ASCII<=12>"}\n'
                 f"{_format_playbook_catalog(self.playbooks)}\n"
                 f"NAVIGATION_REDLINES:\n{redline_block}\n"
                 f"FLOOR_TOPOLOGY:\n{topo_text}"

@@ -22,6 +22,7 @@ from embodied_navigation.agent.contracts import (
 from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import (
     MemoryAnchorRecord as SemanticMemoryAnchorRecord,
 )
+from embodied_navigation.navigation.yaw_action import LOCAL_ACTION_BOUNDS
 
 
 class _DummyOcr:
@@ -136,6 +137,24 @@ class FastHarnessContractsTest(unittest.TestCase):
             self.assertIsInstance(pb, TacticalPlaybook)
             self.assertGreaterEqual(pb.duration_s, 0.0)
             self.assertIn("body_forward_mps", pb.to_maneuver_params())
+
+        # 全部默认预案的速度与时长必须严格落在底层 LOCAL_ACTION_BOUNDS 界限内
+        for pid, pb in DEFAULT_TACTICAL_PLAYBOOKS.items():
+            self.assertLessEqual(
+                abs(pb.body_lateral_mps),
+                LOCAL_ACTION_BOUNDS["lateral_mps"],
+                msg=f"{pid}.body_lateral_mps 超出底层界限",
+            )
+            self.assertLessEqual(
+                abs(pb.yaw_rate_rps),
+                LOCAL_ACTION_BOUNDS["yaw_rate_rps"],
+                msg=f"{pid}.yaw_rate_rps 超出底层界限",
+            )
+            self.assertLessEqual(
+                pb.duration_s,
+                LOCAL_ACTION_BOUNDS["maneuver_max_duration_s"],
+                msg=f"{pid}.duration_s 超出底层界限",
+            )
 
         verdict = FastSelectorVerdict(playbook_id="yield_left", risk=2, action_epoch=3, frame_seq=9)
         self.assertEqual(verdict.playbook_id, "YIELD_LEFT")

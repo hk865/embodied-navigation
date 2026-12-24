@@ -24,6 +24,7 @@ from embodied_navigation.common.llm_config import LlmClientConfig, encode_image_
 
 
 VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "CANCEL", "STOP", "SPIN")
+FAST_SELECTOR_MIN_MAX_TOKENS = 64
 
 _EMPTY = object()
 
@@ -767,6 +768,82 @@ class FastSentinelClient:
             deadline_monotonic=deadline_monotonic,
             cancel_token=cancel_token,
         )
+
+    def evaluate_fast_selector(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        playbooks: dict[str, Any] | None = None,
+        fallback_playbook_id: str = "NOOP",
+        action_epoch: int = 0,
+        state_epoch: int = 0,
+        frame_seq: int = 0,
+        capture_time_s: float = 0.0,
+        deadline_monotonic: float | None = None,
+        cancel_token: RequestCancelToken | None = None,
+    ) -> FastSelectorVerdict:
+        """发送三段式快选消息，强制 `max_tokens >= FAST_SELECTOR_MIN_MAX_TOKENS` 防截断。"""
+        from embodied_navigation.agent.contracts.fast_harness import DEFAULT_TACTICAL_PLAYBOOKS
+        from embodied_navigation.agent.runtime.context_bundle import parse_fast_selector_verdict
+
+        resolved_playbooks = (
+            playbooks if playbooks is not None else DEFAULT_TACTICAL_PLAYBOOKS
+        )
+        body = self.build_request_body(messages)
+        body["max_tokens"] = max(
+            FAST_SELECTOR_MIN_MAX_TOKENS,
+            int(body.get("max_tokens", self.config.max_tokens)),
+        )
+        deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else time.monotonic() + self.config.timeout_s
+        )
+        t0 = time.perf_counter()
+        try:
+            raw_text = self.transport.complete(
+                body,
+                deadline=deadline,
+                cancel_token=cancel_token,
+                is_complete=lambda value: _extract_json_object(value) is not None,
+            )
+            return parse_fast_selector_verdict(
+                raw_text,
+                playbooks=resolved_playbooks,
+                fallback_playbook_id=fallback_playbook_id,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+            )
+        except DecisionCancelledError:
+            return FastSelectorVerdict(
+                playbook_id=fallback_playbook_id,
+                risk=0,
+                reason_code="cancelled",
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except Exception as exc:
+            reason = (
+                "timeout"
+                if _is_timeout_error(exc)
+                else f"err:{type(exc).__name__}"[:12]
+            )
+            return FastSelectorVerdict(
+                playbook_id=fallback_playbook_id,
+                risk=0,
+                reason_code=reason,
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
 
 def _percentile(sorted_vals: list[float], quantile: float) -> float:
