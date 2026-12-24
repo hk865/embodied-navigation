@@ -831,7 +831,7 @@
      _state = voxelmap_manager->state_;
      diag_stage(13, 1, _state);
      _pv_list = voxelmap_manager->pv_list_;
-@@ -3029,12 +3063,57 @@
+@@ -3029,12 +3063,58 @@
          !_state.cov.allFinite())
          return;
      const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
@@ -866,6 +866,7 @@
 +            const size_t n = std::min<size_t>(rows.size(), 256);
 +            for (size_t i = 0; i < n && status.fine_count < status.fine_voxel_keys.size(); ++i) {
 +                const auto &p = rows[i * rows.size() / n];
++                if (!p.guard_static_) continue;
 +                const V3D lever = extR * p.point_b_ + extT;
 +                const V3D angular = lever.cross(_state.rot_end.transpose() * p.normal_);
 +                const double sensitivity = angular.dot(V3D(v[0],v[6],v[12])) / voxelmap_manager->guard_length

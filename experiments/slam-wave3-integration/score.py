@@ -41,6 +41,9 @@ def final_poses(t, online, updates, frozen=None):
     np.testing.assert_allclose(final[::5], revised, atol=1e-9, rtol=0)
     # 即便前一关键帧被后续复访，插值也不能把左修订传播到冻结区间。
     if frozen is not None:
+        # 先审查原生修订，避免随后屏蔽插值时掩盖历史关键帧被错误回写。
+        held = frozen[::5]
+        np.testing.assert_allclose(revised[held], online[::5][held], atol=1e-8, rtol=0)
         final[frozen] = online[frozen]
     return final
 
@@ -181,16 +184,18 @@ def evaluate(root, paired=None):
     repeat = load_json(paired / "matched.json") if paired else {}
     cases = meta.get("cases") or (("guard_only",) if (root / "guard_only").is_dir()
                                   else ("native", "feedback", "dynamic", "combined"))
-    streams = {}
+    streams, paths = {}, {}
     for case in cases:
         path = paired / str(repeat["attempt"]) if repeat.get("case") == case else root / case
         if path != root / case:
             assert Path(repeat["original"]) == root.resolve()
             assert sha256_file(path/"config.yaml") == sha256_file(root/case/"config.yaml")
         live, record = read_case(path, case, sensors, reference)
-        if meta.get("expected_prefix") and path == root / case:
+        if meta.get("expected_prefix"):
             assert [list(row) for row in prefix(path, meta["prefix_length"])] == meta["expected_prefix"]
-            assert sha256_file(path / "receipt.json") == meta["attempts"][case][-1]["receipt_sha256"]
+            if path == root / case:
+                assert sha256_file(path / "receipt.json") == meta["attempts"][case][-1]["receipt_sha256"]
+        paths[case] = path
         streams[case] = live
         result[case] = record
         print(root.name, case, *(record[k]["ate_m"] for k in ("online", "final")),
@@ -201,7 +206,7 @@ def evaluate(root, paired=None):
     for a, b in (("geometry", "regularized"), ("combined_fixed", "combined")):
         if a in streams and b in streams:
             np.testing.assert_array_equal(streams[a], streams[b])
-            arms = [np.genfromtxt(root / case / "events.txt", names=True) for case in (a, b)]
+            arms = [np.genfromtxt(paths[case] / "events.txt", names=True) for case in (a, b)]
             for name in ("stamp", "count", "anchor", "support", "voxels", "invalidated", "preserved",
                          "geometry_revision", "blocked", "minimum", "ratio"):
                 np.testing.assert_array_equal(arms[0][name], arms[1][name])
