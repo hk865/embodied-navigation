@@ -8,13 +8,18 @@
 namespace {
 using namespace fastlivo_backend;
 
-TEST(DegeneracyGuard, MapperOffUnlessConfigured) {
+rclcpp::NodeOptions lidarOptions() {
     rclcpp::NodeOptions options;
     options.parameter_overrides({
         {"common.img_en", 0}, {"common.allow_lio_only", true}, {"preprocess.lidar_type", 0},
         {"extrin_calib.extrinsic_T", std::vector<double>{0.,0.,0.}},
         {"extrin_calib.extrinsic_R", std::vector<double>{1.,0.,0.,0.,1.,0.,0.,0.,1.}},
     });
+    return options;
+}
+
+TEST(DegeneracyGuard, MapperOffUnlessConfigured) {
+    auto options = lidarOptions();
     auto node = std::make_shared<rclcpp::Node>("guard_default", options);
     LIVMapper mapper(node, node->get_name());
     const auto &params = mapper.voxelmap_manager->guard_params;
@@ -33,6 +38,45 @@ TEST(DegeneracyGuard, MapperOffUnlessConfigured) {
     options.append_parameter_override("lio.guard.lambda_early_stop", 1.);
     auto invalid = std::make_shared<rclcpp::Node>("guard_invalid", options);
     EXPECT_THROW(LIVMapper(invalid, invalid->get_name()), std::invalid_argument);
+}
+
+TEST(DegeneracyGuard, SnapshotOnlyProtectsStaticRowsWhenLioKeepsBoth) {
+    auto options = lidarOptions();
+    options.append_parameter_override("lio.guard.enabled", true);
+    auto node = std::make_shared<rclcpp::Node>("guard_snapshot", options);
+    LIVMapper mapper(node, node->get_name());
+    auto &map = *mapper.voxelmap_manager;
+    map.preserve_lio_rows = true;
+    map.guard_length = 1.;
+    map.guard_result.is_degenerate = true;
+    map.guard_result.selected_count = 1;
+    map.guard_result.eigenvectors[18] = 1.;
+    // 两个面都能约束弱方向，只有第二个面是静态，导出不能改变原生匹配。
+    for (int i = 1; i <= 2; ++i) {
+        auto &row = map.ptpl_list_.emplace_back();
+        row.guard_static_ = i == 2;
+        row.point_b_ = row.center_ = V3D(i, 0., 0.);
+        row.normal_ = V3D::UnitX();
+    }
+    mapper.p_imu->imu_need_init = false;
+    mapper.LidarMeasures.last_lio_update_time = 1.;
+    mapper.feats_down_body->resize(1);
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::path(testing::TempDir()) / ("guard-export-" + std::to_string(unique));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    mapper.backend_snapshots = std::make_unique<SnapshotBridge>(BridgeOptions{dir});
+    mapper.backendLioSnapshot();
+    mapper.backend_snapshots->close();
+    EXPECT_EQ(map.ptpl_list_.size(), 2u);
+    EXPECT_EQ(mapper.backend_snapshots->stats().written, 1u);
+    std::string metadata;
+    for (const auto &file : std::filesystem::directory_iterator(dir)) {
+        if (!file.is_directory()) continue;
+        std::ifstream input(file.path() / "metadata.json");
+        std::getline(input, metadata);
+    }
+    EXPECT_NE(metadata.find(R"("fine_voxel_keys":[[16,0,0]])"), std::string::npos);
+    std::filesystem::remove_all(dir);
 }
 
 TEST(DegeneracyGuard, CurrentSourceIndexExcludesDynamicReturnsBeforeCompaction) {
