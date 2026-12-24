@@ -33,7 +33,9 @@ src/embodied_navigation/localization_mapping/
 | --- | --- | --- |
 | [README.md](README.md) | 本文件：模块定位、数据流、文件清单、测试与配置注意。 | — |
 | [__init__.py](__init__.py) | 模块 docstring（1 行），无重导出、无副作用。 | 无 |
-| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并按序应用构建期补丁（`0011`–`0013`），写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [fast_livo2_source.py](fast_livo2_source.py) | 在外部构建目录暂存 `third_party/fast_livo2` 并按序应用构建期补丁（`0011`–`0013`、`0022`、`0023`），写出 `source_stage.json` 哈希收据。 | `FAST_LIVO2_BUILD_PATCHES`、`stage_fast_livo2_source(vendor_root, build_root, ...)` |
+| [有界窗](midterm_map/native/window.hpp) | 原生复用[平面束调整](midterm_map/native/bundle.cpp)，比较先进先出与空间共视、平移视差、入廊锚点选帧。[视觉补丁](../../../third_party/fast_livo2/patches/0023-vio-patch-support.patch)在实际采样层检查边界，按需分配图像块。 | `Window`、`ReanchorGate` |
+| [局部反馈接缝](../../../third_party/fast_livo2/patches/0022-local-feedback.patch) | 2026-12-24 实验分支增量。由冻结流回放显式调用，原生默认启动链保持不变。新八叉树上重新查询同戳激光面法线并生成相机参考，整对处理后由所有者交换两套热图，门控通过时一并变换状态及协方差。 | `LocalFeedback::prepare`、`seedVisual`、`commit` |
 | [midterm_map/](midterm_map/__init__.py) | Wave 1 中端局部时空地图底座：热/温/冷帧缓存、子图 `pose_seq`、双缓冲通道、三类核心查法（跨叶支撑、物理误差死区射线遍历、锚点保护共视反查）与 Agent 预留只读槽位。 | `MidtermSpatialMap`、`FrameCache`、`HotMapDoubleBuffer`、`query_cross_leaf_support`、`trace_ordered_rays`、`query_covisible_keyframes` |
 | [backend/README.md](backend/README.md) | 后端子模块文档：坐标约定、spool 数据流、配置加载、逐文件职责。 | — |
 | [backend/__init__.py](backend/__init__.py) | 后端包 docstring（6 行），说明只 `node` 依赖 ROS、后端不写前端 odometry。 | 无 |

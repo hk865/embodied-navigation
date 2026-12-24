@@ -34,6 +34,8 @@
 
 ## 分支与合龙状态登记表（2026-12-11）
 
+> **2026-12-24 实验登记**　`exp/slam-midterm-ba-frontend-feedback`，负责人为主控与 Codex，和父分支 `feat/slam-midterm-map-bridge` 的共同祖先及开发起点均为 `2e4e5f9`。验证固定预算共视视差选帧和三臂反馈能否稳定降低漂移，交由中端地图与原生前端负责人在 2026-12-24 [复盘同输入回放](../../experiments/slam-midterm-ba-frontend-feedback/REPORT.md)。视觉采样边界修复参考 `8712f67` 的补丁 `0020`，未合入其分支。通过独立审阅后再决定是否转功能分支。
+
 > **Wave 1 实施分支登记（2026-12-19）**：`feat/slam-midterm-map-bridge`（owner：主控，merge-base：`main @ 20019d7`，状态：`[~]` 进行中）——实现中端局部时空地图底座 `localization_mapping/midterm_map/`、三类核心查法（跨叶连续支撑查、物理误差死区有序射线遍历、锚点保护共视关键帧反查）、构建期补丁 `0013-midterm-bridge-hooks.patch`（`SnapshotBridge::on_lio_with_rays` + `HotSwapChannel` + 默认关闭 `ReanchorStateHook`）及预留 `semantic_movability_prior` / `DegeneracyStatus` / `DynamicTrackSnapshot` 轻量字段；验收门槛为单测/回归/架构守护零新增失败及 C++17 补丁联测通过。
 
 口径：本地 `main @ 03189e4` 已快进合入原 `feat/unified-main-base`（本地远端跟踪引用 `origin/main` 仍为 `16864a6`）；以下区分**当前固定基线、当前待审快进候选与 4 条历史演进祖先链**、**3 条历史未合入旧分支**、`git branch --merged main`（排除 `main`）现场 **25** 条已并入本地 `main` 指针，以及**外部 Arena 候选队列**。

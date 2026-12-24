@@ -1,0 +1,151 @@
+"""检查原生换图、重锚和时间轴收据。Online 只读首发，Final 才读取后续修订。"""
+
+import argparse
+import json
+from pathlib import Path
+import re
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from embodied_navigation.common.runtime_io import load_json, sha256_file
+from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
+from m3dgr_metrics import Reference
+from matrix import CASES, SEQUENCES, save
+
+
+def poses(rows):
+    out = np.broadcast_to(np.eye(4), (len(rows), 4, 4)).copy()
+    out[:, :3, 3] = rows[:, :3]
+    out[:, :3, :3] = Rotation.from_quat(rows[:, 3:7]).as_matrix()
+    return out
+
+
+def final_poses(t, online, updates):
+    """每个关键帧取最后一次优化结果，向非关键帧插值其相对首发的左修正量。"""
+    keys, last = np.unique(updates[::-1, 1].astype(np.int64), return_index=True)
+    np.testing.assert_array_equal(keys, t[::5])
+    revised = poses(updates[::-1][last, 2:].astype(float))
+    delta = revised @ np.linalg.inv(online[::5])
+    clock = (t - t[0]) * 1e-9
+    corrections = TruthTrajectory(clock[::5], delta[:, :3, 3], Rotation.from_matrix(delta[:, :3, :3]))
+    final = corrections.interpolate(np.minimum(clock, clock[::5][-1])) @ online
+    np.testing.assert_allclose(final[::5], revised, atol=1e-9, rtol=0)
+    return final
+
+
+def stats(values):
+    if not len(values):
+        return None
+    median, p95, maximum = np.percentile(values, [50, 95, 100])
+    return dict(median=median, p95=p95, maximum=maximum)
+
+
+def read_case(path, manifest, mode, arm):
+    record = load_json(path / "receipt.json")
+    if record["returncode"] != 0:
+        raise ValueError(f"{path} 回放未完成")
+    for name, expected in record["files"].items():
+        if sha256_file(path / name) != expected:
+            raise ValueError(f"{path} 结果已变动 {name}")
+    complete = re.search(r"回放完成 (\d+) (\d+) (\d+) (\d+) (\d+)", (path / "run.log").read_text())
+    imu, scans, images, frames, keys = map(int, complete.groups())
+    assert dict(I=imu, O=scans, C=images) == manifest["counts"]
+    raw = np.loadtxt(path / "online.txt", dtype=str)
+    t = raw[:, 0].astype(np.int64)
+    data = raw[:, 1:].astype(float)
+    assert len(t) == frames and np.all(np.diff(t) > 0)
+    online, correction, live = [poses(data[:, i:i+7]) for i in (0, 7, 14)]
+    np.testing.assert_allclose(online, correction @ live, atol=1e-8, rtol=0)
+
+    revisions = np.loadtxt(path / "revisions.txt", dtype=str)
+    dates = revisions[:, :2].astype(np.int64)
+    assert np.all(dates[:, 1] <= dates[:, 0])
+    assert len(np.unique(dates, axis=0)) == len(dates)
+    issue, count = np.unique(dates[:, 0], return_counts=True)
+    np.testing.assert_array_equal(issue, t[::5])
+    np.testing.assert_array_equal(count, np.minimum(np.arange(1, keys+1), 10))
+    first = dates[:, 0] == dates[:, 1]
+    np.testing.assert_array_equal(dates[first, 1], issue)
+    np.testing.assert_allclose(poses(revisions[first, 2:].astype(float)), online[::5], atol=1e-8, rtol=0)
+    final = final_poses(t, online, revisions)
+    event = np.genfromtxt(path / "events.txt", names=True, dtype=None, encoding="utf-8")
+    np.testing.assert_array_equal(event["stamp"], issue)
+    np.testing.assert_array_equal(event["count"], count)
+    assert max(event["resident"]) <= (10 if mode == "fifo" else 37)
+    if mode == "fifo":
+        for i, end in enumerate(np.cumsum(count)):
+            np.testing.assert_array_equal(dates[end-count[i]:end, 1], issue[max(0, i-9):i+1])
+    anchors = event["anchor"] != 0
+    assert np.all(event["weak"][anchors])
+    assert set(zip(issue[anchors], event["anchor"][anchors])).issubset(set(map(tuple, dates)))
+    swapped = event["swap_ns"] > 0
+    resets = event["reanchored"] > 0
+    assert not np.any(resets & ~swapped)
+    assert np.all(event["voxels"][swapped] > 0)
+    assert np.all((np.flatnonzero(swapped)+1) % 4 == 0)
+    if arm == "1":
+        assert not swapped.any()
+    if arm != "3":
+        assert not resets.any()
+    for i in np.flatnonzero(resets):
+        support = event[i-2:i+1]
+        assert len(support) == 3 and not np.any(support["weak"])
+        assert np.all(support["retained"]) and np.all(support["support"] >= 200)
+        assert np.all((support["drift"] > .035) & (support["drift"] <= .25))
+        np.testing.assert_allclose(correction[i*5], np.eye(4), atol=1e-10)
+    assert np.all(np.diff(issue[resets]) >= 10_000_000_000)
+    np.testing.assert_allclose(correction, correction[::5][np.arange(frames)//5], atol=1e-10)
+    metrics = dict(
+        frames=frames, visual_updates=int(data[:, -1].sum()), keys=keys, weak=int(event["weak"].sum()),
+        pinned=int(anchors.sum()), max_resident=int(event["resident"].max()),
+        reactivated=int(event["reactivated"].sum()), accepted=int(event["retained"].sum()),
+        swaps=int(swapped.sum()), reanchors=int(resets.sum()), visual=stats(event["visual"][swapped]),
+        swap_us=stats(event["swap_ns"][swapped]/1000), select_ms=stats(event["select_ms"]),
+        ba_ms=stats(event["ba_ms"]), total_ms=stats(event["total_ms"]),
+        prepare_ms=stats(event["prepare_ms"][swapped]), retire_ms=stats(event["retire_ms"][swapped]),
+        over_budget=int((event["swap_ns"] >= 1_000_000).sum()),
+        rss_mib=int((path / "resources.txt").read_text().split()[1])/1024,
+        elapsed_s=record["seconds"], retained_max_drift_m=float(event["drift"].max()),
+    )
+    return t, online, final, live, metrics
+
+
+def evaluate(inputs, results):
+    receipt = load_json(results / "manifest.json")
+    if receipt["state"] != "complete":
+        raise ValueError("矩阵未完成")
+    output = {"online": {}, "final": {}, "runtime": {}, "native": {}}
+    for name in SEQUENCES:
+        reference = Reference(inputs / name)
+        meta = receipt["inputs"][name]
+        if meta != load_json(inputs / name / "manifest.json"):
+            raise ValueError("冻结输入身份变动")
+        times = None
+        for mode, arm in CASES:
+            key = f"{mode}-{arm}"
+            t, online, final, live, metrics = read_case(results / name / key, meta, mode, arm)
+            if times is None:
+                times = t
+            np.testing.assert_array_equal(times, t)
+            output["runtime"].setdefault(name, {})[key] = metrics
+            trajectories = {"online": online, "final": final}
+            if arm == "1":
+                trajectories["native"] = live
+            for stage, trajectory in trajectories.items():
+                output[stage].setdefault(name, {})[key] = reference.score(
+                    t, trajectory[:, :3, 3], trajectory[:, :3, :3])
+    output["sources"] = {f: sha256_file(Path(__file__).with_name(f))
+                         for f in ("score.py", "m3dgr_metrics.py")}
+    return output
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path)
+    parser.add_argument("results", type=Path)
+    args = parser.parse_args()
+    scores = evaluate(args.inputs, args.results)
+    save(args.results / "scores.json", scores)
+    for stage in ("online", "final", "runtime", "native"):
+        print(stage, json.dumps(scores[stage], ensure_ascii=False, indent=2))

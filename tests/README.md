@@ -97,7 +97,7 @@ tests/
 ├── unit/                # 143 个 test_*.py + 15 个辅助模块
 ├── regression/          # 5 个 test_*.py，跨模块契约与入口闭包
 └── native/              # C++/ROS 原生 fixture，独立 CMake/CTest 或单独脚本，不在两条 unittest 命令内
-    ├── dynanav_lio/           # CMakeLists.txt + README.md + 10 个 .cpp（9 个 CTest + 1 个回放工具）
+    ├── dynanav_lio/           # CMakeLists.txt + README.md + 11 个 .cpp（10 个 CTest + 1 个回放工具）
     ├── dynanav_pct_scan/      # ros_smoke.py（可选合成 ROS 冒烟）
     ├── local_initialization/  # acceptance.cpp + run_acceptance.py
     ├── yaw_consumption/       # ros_consumption_fixture.py + test_ros_consumption.py
@@ -211,11 +211,11 @@ tests/
 | [`test_robogauge_route_tracker.py`](regression/test_robogauge_route_tracker.py) | `navigation.robogauge.route_tracker` 的路线跟踪契约 | 14 | `RouteChecks` |
 | [`test_snapshot_bridge.py`](regression/test_snapshot_bridge.py) | 真实 C++ `snapshot_bridge` spool 流由 D 路径后端读取（需 `g++`，缺失时 skip） | 1 | `SnapshotBridgeFlow` |
 
-### `tests/native/` —— 19 个文件，独立 CMake/CTest 或单独脚本，不在两条 unittest 命令内
+### `tests/native/` —— 20 个文件，独立 CMake/CTest 或单独脚本，不在两条 unittest 命令内
 
 | 文件 | 核心职责 | 关键接口/入口 |
 | --- | --- | --- |
-| [`native/dynanav_lio/CMakeLists.txt`](native/dynanav_lio/CMakeLists.txt) | 注册 9 个 CTest（`dynanav_lio_native`、`dynanav_post_vio_native`、`dynanav_ouster_native`、`dynanav_sync_observation_native`、`dynanav_same_pair_native`、`dynanav_complete_scan_native`、`dynanav_multicamera_shadow_native`、`dynanav_visual_snapshot_native`、`dynanav_multicamera_joint_native`）；`replay_multicamera_shadow` 只构建不注册 CTest；不下载依赖、不重建 core | `add_test` 9 项 |
+| [`native/dynanav_lio/CMakeLists.txt`](native/dynanav_lio/CMakeLists.txt) | 注册 10 个 CTest（`dynanav_lio_native`、`dynanav_post_vio_native`、`dynanav_ouster_native`、`dynanav_sync_observation_native`、`dynanav_same_pair_native`、`dynanav_complete_scan_native`、`dynanav_multicamera_shadow_native`、`dynanav_visual_snapshot_native`、`dynanav_multicamera_joint_native`、`dynanav_local_feedback_native`）；`replay_multicamera_shadow` 只构建不注册 CTest；不下载依赖、不重建 core | `add_test` 10 项 |
 | [`native/dynanav_lio/README.md`](native/dynanav_lio/README.md) | 原生 fixture 的构建/运行命令、历史 CTest 结果与边界（命令中的既有 prefix 用外部数据卷示例，复制时替换为 `$PROJECT_DATA_ROOT`；其目录表仍停留在早期文件数，以本表为准） | 人读 |
 | [`native/dynanav_lio/test_lio_mode.cpp`](native/dynanav_lio/test_lio_mode.cpp) | 真实 `LIVMapper`/`VIOManager`：poisoned storage 上的生命周期、image-free LIO 显式 opt-in、sparse cloud 队列、IMU 传播点参考时间 | CTest `dynanav_lio_native` |
 | [`native/dynanav_lio/test_post_vio_output.cpp`](native/dynanav_lio/test_post_vio_output.cpp) | post-VIO 发布契约的本地 pub/sub fixture：opt-in、原 image stamp、frame/status、非法样本拒绝 | CTest `dynanav_post_vio_native` |
@@ -226,6 +226,7 @@ tests/
 | [`native/dynanav_lio/test_multicamera_shadow.cpp`](native/dynanav_lio/test_multicamera_shadow.cpp) | 原生 FAST-LIVO2 多相机 shadow 分支（合成纹理几何，不声称传感器/GPU 结果） | CTest `dynanav_multicamera_shadow_native` |
 | [`native/dynanav_lio/replay_multicamera_shadow.cpp`](native/dynanav_lio/replay_multicamera_shadow.cpp) | 多相机 shadow 回放工具（消费冻结快照，仅构建，不注册 CTest） | 可执行文件 |
 | [`native/dynanav_lio/test_visual_snapshot.cpp`](native/dynanav_lio/test_visual_snapshot.cpp) | `visual_snapshot` 输出契约 fixture | CTest `dynanav_visual_snapshot_native` |
+| [`native/dynanav_lio/test_local_feedback.cpp`](native/dynanav_lio/test_local_feedback.cpp) | 2026-12-24 新增。需含补丁 `0022` 的原生构建，验证同源激光与视觉热图、帧边界换图、原子重锚和协方差交叉项 | CTest `dynanav_local_feedback_native` |
 | [`native/dynanav_lio/test_multicamera_joint.cpp`](native/dynanav_lio/test_multicamera_joint.cpp) | 多相机联合更新的数值契约（gtest 风格） | CTest `dynanav_multicamera_joint_native` |
 | [`native/dynanav_pct_scan/ros_smoke.py`](native/dynanav_pct_scan/ros_smoke.py) | 可选的合成 ROS 冒烟：启动真实 `scripts/run_dynanav_pct_scan.py` worker，注入 clock/LIO/VIO/cloud，校验 revision、取消与紧急保持；需 `DYNANAV_SCAN_TEST_PREFIX` 与隔离 `ROS_DOMAIN_ID` | `main()` |
 | [`native/local_initialization/acceptance.cpp`](native/local_initialization/acceptance.cpp) | 对机械提取的真实 SCAN 局部初始化块做数值验收（close-goal guard、多项式轨迹） | `main()` |

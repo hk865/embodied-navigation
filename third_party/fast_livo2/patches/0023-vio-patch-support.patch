@@ -1,0 +1,49 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
+@@ -957,4 +957,6 @@
+         return;
+
++    // 本帧所有层都缺少有效观测时，不能沿用上一帧增益收缩协方差。
++    G.setZero();
+     compute_jacobian_time = update_ekf_time = 0.0;
+
+@@ -1127,2 +1128,0 @@
+-        float *patch_temp = new float[patch_size_total];
+-        getImagePatch(img, pc, patch_temp, 0);
+@@ -1160,2 +1160,5 @@
+         if (add_flag) {
++            // 仅在观测归入特征所有权时分配，避免每个未采用的候选泄漏一块像素。
++            float *patch_temp = new float[patch_size_total];
++            getImagePatch(img, pc, patch_temp, 0);
+             update_num += 1;
+@@ -1917,6 +1920,20 @@
+             float u_ref = pc[0];
+             float v_ref = pc[1];
+-            int u_ref_i = floorf(pc[0] / scale) * scale;
+-            int v_ref_i = floorf(pc[1] / scale) * scale;
++            // 实际采样间距包含特征的搜索层。投影还会随每轮状态更新而移动。
++            // 中心差分向外多取一步，正侧的双线性插值再多取一步。
++            const float u_grid = floorf(pc[0] / scale) * scale;
++            const float v_grid = floorf(pc[1] / scale) * scale;
++            const int before = (patch_size_half + 1) * scale;
++            const int after = (patch_size - patch_size_half + 1) * scale;
++            if (!(u_grid >= before && v_grid >= before &&
++                  u_grid < img.cols - after && v_grid < img.rows - after)) {
++                // 残差和雅可比跨迭代复用。只移除本层失去观测的行，细层仍可使用该点。
++                const int start = i * patch_size_total;
++                z.segment(start, patch_size_total).setZero();
++                H_sub.middleRows(start, patch_size_total).setZero();
++                continue;
++            }
++            const int u_ref_i = static_cast<int>(u_grid);
++            const int v_ref_i = static_cast<int>(v_grid);
+             float subpix_u_ref = (u_ref - u_ref_i) / scale;
+             float subpix_v_ref = (v_ref - v_ref_i) / scale;
+@@ -1989,5 +2006,7 @@
+         }
+
++        if (!n_meas)
++            break;
+         error = error / n_meas;
+
+         compute_jacobian_time += omp_get_wtime() - t1;

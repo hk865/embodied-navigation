@@ -1,0 +1,210 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/IMU_Processing.h
+@@ -63,2 +63,7 @@
+     // not drive estimation or expose mutable propagation ownership.
++    // 仅在完整扫结束后换系。原始 IMU 与体轴角速率沿用，不能把上一扫位姿带到新系。
++    void reanchorDeskew(const M3D &rotation) noexcept {
++        acc_s_last = rotation * acc_s_last;
++        IMUpose.clear();
++    }
+     double propagation_end_time() const { return last_prop_end_time; }
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/frame.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/frame.h
+@@ -38,2 +38,5 @@
+     Frame(vk::AbstractCamera *cam, const cv::Mat &img);
++    // 同一曝光的新系参考，不递增原生帧号，不借用旧图特征。
++    Frame(const Frame &source, const SE3<double> &pose)
++        : id_(source.id_), cam_(source.cam_), T_f_w_(pose), img_(source.img_) {}
+     ~Frame();
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/frame_rebase.hpp
+@@ -0,0 +1,37 @@
++#pragma once
++
++#include <Eigen/Dense>
++#include <cstdint>
++
++namespace fastlivo_backend {
++
++// 右扰动的姿态误差、曝光和本体系偏置不旋转。整块合同变换保留所有交叉协方差。
++struct FrameRebase {
++    Eigen::Matrix3d rotation;
++    Eigen::Vector3d translation;
++
++    bool valid() const noexcept {
++        return translation.allFinite() && rotation.allFinite() &&
++               (rotation.transpose() * rotation).isApprox(Eigen::Matrix3d::Identity(), 1e-6) &&
++               rotation.determinant() > 0;
++    }
++
++    template<class State>
++    void apply(State &state) const noexcept {
++        state.rot_end = rotation * state.rot_end;
++        state.pos_end = rotation * state.pos_end + translation;
++        state.vel_end = rotation * state.vel_end;
++        state.gravity = rotation * state.gravity;
++        // 按块做左、右乘，避免在帧边界构造稠密 19 维雅可比。
++        for (int offset : {3, 7, 16}) {
++            auto rows = state.cov.template middleRows<3>(offset);
++            rows = (rotation * rows).eval();
++        }
++        for (int offset : {3, 7, 16}) {
++            auto columns = state.cov.template middleCols<3>(offset);
++            columns = (columns * rotation.transpose()).eval();
++        }
++    }
++};
++
++} // 命名空间 fastlivo_backend
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/local_feedback.hpp
+@@ -0,0 +1,149 @@
++#pragma once
++
++#include "fast_livo2_core/core/LIVMapper.h"
++#include "frame_rebase.hpp"
++#include <chrono>
++#include <memory>
++#include <mutex>
++
++namespace fastlivo_backend {
++
++// 只允许估计器所有者在整对处理后提交。离线回放在新图构建期间暂停原生更新，
++// 因为原生平面编号和诊断上下文跨实例共享。准备及旧图回收都在交换区外。
++class LocalFeedback {
++    using Clock = std::chrono::steady_clock;
++    uint64_t generation_ = 0;
++
++  public:
++    struct Receipt {
++        bool applied = false, reanchored = false;
++        uint64_t swap_ns = 0;
++        size_t voxels = 0, visual_voxels = 0;
++    };
++
++    struct Buffer {
++        uint64_t stamp_ns = 0;
++        bool reanchor = false;
++        FrameRebase delta;
++        VoxelMapManager lidar;
++        VIOManager visual;
++        std::vector<pointWithVar> paired;
++
++        Buffer() { visual.visual_submap = new SubSparseMap; }
++        Buffer(const Buffer &) = delete;
++        Buffer &operator=(const Buffer &) = delete;
++        ~Buffer() {
++            for (auto &entry : lidar.voxel_map_)
++                delete entry.second;
++        }
++    };
++
++    // 输入点及协方差已在目标系，建树沿用原生参数、八叉树分裂和测量噪声。
++    static std::unique_ptr<Buffer> prepare(const VoxelMapConfig &config, uint64_t stamp_ns,
++            const std::vector<pointWithVar> &points, const M3D &rotation = M3D::Identity(),
++            const V3D &translation = V3D::Zero(), bool reanchor = false) {
++        auto result = std::make_unique<Buffer>();
++        result->stamp_ns = stamp_ns;
++        result->delta = {rotation, translation};
++        result->reanchor = reanchor;
++        result->lidar.config_setting_ = config;
++        result->lidar.UpdateVoxelMap(points);
++        return result;
++    }
++
++    // 只用同戳原图和本扫激光，在新树上重新查询法线、重新选角点。
++    // 空纹理的帧也可以安全提交空视觉图，后续帧走原生增量建图。
++    static void seedVisual(Buffer &buffer, const LIVMapper &mapper,
++                           const M3D &rotation, const V3D &position) {
++        const auto &src = *mapper.vio_manager;
++        if (!src.new_frame_)
++            return;
++        auto &dst = buffer.visual;
++        dst.cam = src.cam;
++        dst.width = src.width;
++        dst.height = src.height;
++        dst.grid_n_width = src.grid_n_width;
++        dst.grid_size = src.grid_size;
++        dst.length = src.length;
++        dst.border = src.border;
++        dst.patch_size = src.patch_size;
++        dst.patch_size_total = src.patch_size_total;
++        dst.patch_size_half = src.patch_size_half;
++        dst.grid_num.resize(src.length);
++        dst.scan_value.resize(src.length);
++        dst.resetGrid();
++        dst.Rcw = src.Rci * rotation.transpose();
++        dst.Pcw = src.Pci - dst.Rcw * position;
++        dst.new_frame_ = std::make_unique<Frame>(*src.new_frame_,
++            Sophus::SE3<double>(Eigen::Quaterniond(dst.Rcw).normalized(), dst.Pcw));
++        auto &samples = buffer.paired;
++        const M3D correction = rotation * mapper.voxelmap_manager->state_.rot_end.transpose();
++        for (auto point : mapper._pv_list) {
++            point.point_w = rotation * (mapper.extR * point.point_b + mapper.extT) + position;
++            if ((dst.Rcw * point.point_w + dst.Pcw).z() <= 0)
++                continue;
++            point.var = correction * point.var * correction.transpose();
++            point.normal.setZero();
++            samples.push_back(point);
++        }
++        std::vector<PointToPlane> supported;
++        buffer.lidar.BuildResidualListOMP(samples, supported);
++        StatesGroup exposure = mapper._state;
++        dst.state = &exposure;
++        dst.generateVisualMapPoints(dst.new_frame_->img_, samples);
++        dst.state = nullptr;
++    }
++
++    // 返回后由调用方持有的缓冲区接管旧图，可移交后台销毁。相同或过期代次一律拒绝。
++    Receipt commit(LIVMapper &mapper, uint64_t stamp_ns, std::unique_ptr<Buffer> &&prepared) {
++        const auto start = Clock::now();
++        if (!prepared || stamp_ns <= generation_ || prepared->stamp_ns != stamp_ns ||
++            mapper.pending_pair.active() || prepared->lidar.voxel_map_.empty() ||
++            (prepared->reanchor && !prepared->delta.valid()))
++            return {};
++        std::lock_guard<std::mutex> guard(mapper.mtx_buffer_imu_prop);
++        auto &old = *mapper.voxelmap_manager;
++        auto &active = *mapper.vio_manager;
++        auto &next = prepared->visual;
++        if (prepared->reanchor) {
++            const auto &delta = prepared->delta;
++            delta.apply(mapper._state);
++            delta.apply(mapper.state_propagat);
++            delta.apply(mapper.latest_ekf_state);
++            delta.apply(mapper.imu_propagate);
++            delta.apply(old.state_);
++            mapper.p_imu->reanchorDeskew(delta.rotation);
++            old.position_last_ = mapper._state.pos_end;
++            old.last_slide_position = old.position_last_;
++            mapper.pcl_wait_pub->clear();
++            mapper.pcl_w_wait_pub->clear();
++        }
++        // LIVMapper::voxel_map 只是构造空表的值拷贝。两条观测链均查询管理器中的活表。
++        old.voxel_map_.swap(prepared->lidar.voxel_map_);
++        old.pv_list_.swap(prepared->lidar.pv_list_);
++        old.ptpl_list_.swap(prepared->lidar.ptpl_list_);
++        mapper._pv_list.swap(prepared->paired);
++        active.feat_map.swap(next.feat_map);
++        active.warp_map.swap(next.warp_map);
++        active.sub_feat_map.swap(next.sub_feat_map);
++        active.retrieve_voxel_points.swap(next.retrieve_voxel_points);
++        active.append_voxel_points.swap(next.append_voxel_points);
++        active.diagnostic_point_ids_.swap(next.diagnostic_point_ids_);
++        active.diagnostic_frame_stamps_.swap(next.diagnostic_frame_stamps_);
++        std::swap(active.visual_submap, next.visual_submap);
++        active.new_frame_.swap(next.new_frame_);
++        if (active.new_frame_) {
++            active.Rcw = next.Rcw;
++            active.Pcw = next.Pcw;
++        }
++        active.total_points = 0;
++        active.has_ref_patch_cache = false;
++        generation_ = stamp_ns;
++        prepared->stamp_ns = 0;
++        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
++        return {true, prepared->reanchor, static_cast<uint64_t>(ns.count()),
++                old.voxel_map_.size(), active.feat_map.size()};
++    }
++};
++
++} // 命名空间 fastlivo_backend
