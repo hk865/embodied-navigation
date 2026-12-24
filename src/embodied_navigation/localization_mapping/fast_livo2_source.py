@@ -1,4 +1,4 @@
-"""Stage vendored FAST-LIVO2 with build-time patches in a new build directory."""
+"""在独立构建目录为 FAST-LIVO2 依次应用补丁。"""
 
 from __future__ import annotations
 
@@ -10,15 +10,30 @@ import subprocess
 
 from embodied_navigation.project import project_root
 
-# Patches 0001..0010 are already recorded in docs/dependencies/vendored-source-manifest.json
-# on the vendored tree. Subsequent logic patches stay in patches/ and apply at build time.
+# 0001 至 0010 已固化在随仓源码，见 docs/dependencies/vendored-source-manifest.json。
+FAST_LIVO2_VENDORED_PATCHES = (
+    "0001-consistent-negative-voxel-floor.patch",
+    "0002-opt-in-lio-observer.patch",
+    "0003-lio-instantaneous-time-origin.patch",
+    "0004-safe-uninitialized-vio-lifecycle.patch",
+    "0005-explicit-post-vio-pose-output.patch",
+    "0006-opt-in-timed-ouster.patch",
+    "0007-same-pair-vio-handoff.patch",
+    "0008-certified-complete-scan-watermark.patch",
+    "0009-read-only-visual-state-snapshot.patch",
+    "0010-experimental-native-multicamera-update.patch",
+)
+
 FAST_LIVO2_BUILD_PATCHES = (
     "0011-imu-bias-covariance-params.patch",
     "0012-lidar-merge-capacity.patch",
     "0013-midterm-bridge-hooks.patch",
+    "0014-degeneracy-subspace-guard.patch",
     "0015-midterm-dynamic-occupancy-hook.patch",
     "0016-midterm-surface-identity.patch",
     "0017-midterm-adaptive-window-and-track.patch",
+    "0020-vio-patch-footprint.patch",
+    "0022-local-feedback.patch",
 )
 
 
@@ -37,7 +52,7 @@ def stage_fast_livo2_source(
     patches: tuple[str, ...] = FAST_LIVO2_BUILD_PATCHES,
     allow_inside_repo: bool = False,
 ) -> Path:
-    """Return a copied, patched FAST-LIVO2 tree; never modifies the vendored tree."""
+    """返回已应用补丁的源码副本，保留原厂目录。"""
     vendor_root = Path(vendor_root).resolve()
     build_root = Path(build_root).resolve()
     if build_root.is_relative_to(vendor_root):
@@ -66,9 +81,9 @@ def stage_fast_livo2_source(
     with (build_root / "patches.log").open("x", encoding="utf-8") as log:
         for patch in patch_paths:
             relative = patch.relative_to(workspace).as_posix()
-            # Use GNU patch anchored at workspace so staging inside a git
-            # checkout cannot be redirected to the outer repository root.
-            command = ["patch", "--forward", "--batch", "-p1", "-d", str(workspace), "-i", str(patch)]
+            # 显式指定工作目录，避免嵌套工作树将操作重定向到外层仓库。
+            command = ["patch", "--forward", "--batch", "--no-backup-if-mismatch",
+                       "-p1", "-d", str(workspace), "-i", str(patch)]
             applied = subprocess.run(command, cwd=workspace, stdout=log, stderr=log)
             manifest["patches"].append({
                 "path": relative,

@@ -2304,7 +2304,7 @@
      };
  
      void StateEstimation(StatesGroup &state_propagat);
-@@ -257,6 +258,27 @@
+@@ -257,6 +258,28 @@
      V3F RGBFromVoxel(const V3D &input_point);
  
      void UpdateVoxelMap(const std::vector<pointWithVar> &input_points);
@@ -2322,6 +2322,7 @@
 +    };
 +    // 8x8x8 根体素粗空间块索引，避免 collectActivePlanes 每帧全表扫描 voxel_map_。
 +    std::unordered_map<VOXEL_LOCATION, std::vector<CoarseRootEntry>> coarse_chunks_;
++    static VOXEL_LOCATION make_chunk_key(const VOXEL_LOCATION &loc);
 +    void registerCoarseVoxel(const VOXEL_LOCATION &loc, VoxelOctoTree *node);
 +    void rebuildCoarseChunks();
 +    void collectActivePlanes(std::vector<ActivePlaneEntry> &out, const V3D &sensor_pos,
@@ -2342,7 +2343,7 @@
      path.header.stamp = this->node->now();
      path.header.frame_id = odom_frame;
  }
-@@ -796,6 +797,133 @@
+@@ -796,6 +797,138 @@
          fastlivo_sync::stage(*this, "lio_pair_skipped", false, false);
          return;
      }
@@ -2473,6 +2474,11 @@
 +            midterm_tracks_stream_.flush();
 +        }
 +    }
++    // 未压缩或静态余量不足时，退化判别和中端优化共用逐点掩码。
++    if (midterm_raw_dyn_mask.size() == feats_down_body->size())
++        voxelmap_manager->guard_dynamic_mask = midterm_raw_dyn_mask;
++    else
++        voxelmap_manager->guard_dynamic_mask.clear();
      voxelmap_manager->feats_down_body_ = feats_down_body;
      transformLidar(_state.rot_end, _state.pos_end, feats_down_body, feats_down_world);
      voxelmap_manager->feats_down_world_ = feats_down_world;
@@ -2517,31 +2523,6 @@
      _pv_list = voxelmap_manager->pv_list_;
  
      double t4 = omp_get_wtime();
-@@ -3029,12 +3189,18 @@
-         !_state.cov.allFinite())
-         return;
-     const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
--    backend_snapshots->on_lio(stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
--                              backend_transform(extR, extT), slam_mode_ == LIVO,
--                              feats_down_body->size(), [this](size_t i) noexcept {
--                                  const auto &p = feats_down_body->points[i];
--                                  return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
--                              });
-+    backend_snapshots->on_lio_with_rays(
-+        stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
-+        backend_transform(extR, extT), slam_mode_ == LIVO,
-+        feats_down_body->size(),
-+        [this](size_t i) noexcept {
-+            const auto &p = feats_down_body->points[i];
-+            return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
-+        },
-+        [this](size_t i) noexcept {
-+            return static_cast<int32_t>(feats_down_body->points[i].curvature * 1e6f);
-+        },
-+        _state.inv_expo_time, slam_mode_ == LIVO);
- }
- void LIVMapper::backendVioSnapshot(bool updated) {
-     if (!backend_snapshots)
 @@ -3043,3 +3209,75 @@
      backend_snapshots->on_vio(diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time)),
                                updated && finite, backend_transform(_state.rot_end, _state.pos_end));
@@ -2620,11 +2601,12 @@
 +}
 --- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
-@@ -1,3 +1,4 @@
+@@ -12,4 +12,5 @@
+
+ #include "vio.h"
 +#include <unordered_set>
- /* 
- This file is part of FAST-LIVO2: Fast, Direct LiDAR-Inertial-Visual Odometry.
- 
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
 @@ -251,6 +252,10 @@
      // floor() already handles negative coordinates; shared insertion/retrieval key.
    }
@@ -2722,15 +2704,15 @@
      fastlivo_surface_diag::summary(2);
  }
  
-+namespace {
 +// 将根体素坐标按 8x8x8 向下取整映射到粗空间块键（0.5 m 体素对应 4.0 m 粗块）。
-+inline VOXEL_LOCATION make_chunk_key(const VOXEL_LOCATION &loc) {
++VOXEL_LOCATION VoxelMapManager::make_chunk_key(const VOXEL_LOCATION &loc) {
 +    auto fdiv8 = [](int64_t v) -> int64_t {
 +        return v >= 0 ? (v >> 3) : -(((-v) + 7) >> 3);
 +    };
 +    return VOXEL_LOCATION(fdiv8(loc.x), fdiv8(loc.y), fdiv8(loc.z));
 +}
 +
++namespace {
 +void collect_planes_recursive(VoxelOctoTree *node, const VOXEL_LOCATION &root_key,
 +                              const V3D &sensor_pos, double max_range,
 +                              std::vector<VoxelMapManager::ActivePlaneEntry> &out) {

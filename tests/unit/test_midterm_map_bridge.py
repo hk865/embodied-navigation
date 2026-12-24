@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
+import json
 import math
 from pathlib import Path
 import shutil
@@ -22,6 +23,7 @@ from embodied_navigation.localization_mapping.midterm_map import (
     FrameCache,
     FrontendHotPatch,
     HotMapDoubleBuffer,
+    MidtermMapStore,
     MidtermSpatialMap,
     RawRayFrame,
     RayVerdict,
@@ -247,6 +249,62 @@ class TestSurfaceBindings(unittest.TestCase):
 
 class TestMidtermSpatialMap(unittest.TestCase):
     """验证 pose_seq、冻结几何持续记证、删面同步失效视觉与预留快照槽位。"""
+
+    def test_observability_metadata_is_atomic_and_ordered(self) -> None:
+        """坏字段不能污染快照，新运行允许传感器时钟回退，迟到旧帧不能翻转状态。"""
+        store = MidtermMapStore()
+        self.assertIs(MidtermSpatialMap, MidtermMapStore)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "points_lidar.pcd").write_text("DATA ascii\n1 2 3\n", encoding="utf-8")
+            base = dict(
+                schema="livo_keyframe/v1", epoch=2, sequence=1, stamp_ns=50,
+                T_odom_body=np.eye(4).tolist(), T_body_lidar=np.eye(4).tolist(),
+                degeneracy_min_eigen=4.0, degeneracy_axis_body=[0, 1, 0],
+                is_degenerate=True, weak_direction_odom=[0, 1, 0],
+                fine_voxel_size_m=0.125, fine_voxel_keys=[[-3, 1, 2]],
+            )
+
+            def ingest(**overrides):
+                """通过同一磁盘入口模拟不同代次或损坏的输入。"""
+                text = json.dumps({**base, **overrides})
+                (root / "metadata.json").write_text(text, encoding="utf-8")
+                store.ingest_snapshot_bridge_dir(root)
+
+            ingest()
+            status, _ = store.read_observability_snapshot()
+            self.assertEqual(status, DegeneracyStatus(50, 4.0, (0., 1., 0.), True, ((-3, 1, 2),), 0.125))
+            for malformed in (
+                {"weak_direction_odom": [0, 0, 0]}, {"weak_direction_odom": [1, 2]},
+                {"fine_voxel_keys": [[1.5, 2, 3]]}, {"fine_voxel_size_m": 0},
+                {"is_degenerate": "false"}, {"degeneracy_min_eigen": -1},
+            ):
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    ingest(sequence=2, stamp_ns=100, **malformed)
+                self.assertIsNone(store.get_frame(2))
+                self.assertIs(store.read_observability_snapshot()[0], status)
+            ingest(epoch=3, stamp_ns=10, is_degenerate=False, fine_voxel_keys=[])
+            current, _ = store.read_observability_snapshot()
+            self.assertEqual(current, DegeneracyStatus(10, 4.0, (0., 1., 0.), False, (), 0.125))
+            ingest(epoch=2, sequence=2, stamp_ns=100)
+            ingest(epoch=3, stamp_ns=10)
+            store.update_degeneracy_status(DegeneracyStatus(5, 0.1, (1., 0., 0.), True))
+            self.assertIs(store.read_observability_snapshot()[0], current)
+
+    def test_observability_copies_mutable_containers(self) -> None:
+        """发布后的状态不能被输入容器或快照读取方原地修改。"""
+        axis, keys = [1., 0., 0.], [[1, 2, 3]]
+        store = MidtermMapStore()
+        store.update_degeneracy_status(DegeneracyStatus(15, 0.2, axis, True, keys, 0.125))
+        axis[0] = 0.
+        keys[0][1] = 9
+        status, _ = store.read_observability_snapshot()
+        self.assertEqual(status.weak_direction_odom, (1., 0., 0.))
+        self.assertEqual(status.fine_voxel_keys, ((1, 2, 3),))
+        with self.assertRaises(FrozenInstanceError):
+            status.is_degenerate = False
+        with self.assertRaises(TypeError):
+            status.fine_voxel_keys[0][1] = 0
 
     def test_pose_seq_frozen_evidence_and_retire_sync(self) -> None:
         m = MidtermSpatialMap(voxel_size=0.5)
@@ -490,6 +548,40 @@ int main(int argc, char** argv) {
         bridge.close();
         assert(bridge.stats().written == 1);
     }
+    // 以带视觉修正、恢复、无约束、关闭保护的顺序真实序列化四份快照。
+    {
+        fastlivo_backend::BridgeOptions opts;
+        opts.spool_directory = argv[1];
+        opts.epoch = 2;
+        fastlivo_backend::SnapshotBridge bridge(opts);
+        auto pose = fastlivo_backend::identity_transform();
+        auto read = [](size_t) { return fastlivo_backend::PointXYZ{1.f, 2.f, 3.f}; };
+        fastlivo_backend::Observability weak;
+        weak.is_degenerate = true;
+        weak.weak_direction_odom = {1., 0., 0.};
+        weak.fine_count = 2;
+        weak.fine_voxel_keys[0] = {-4, 5, 2};
+        weak.fine_voxel_keys[1] = {0, 0, 9};
+        assert(bridge.on_lio_with_rays(2000000000ULL, pose, pose, true, 1, read,
+                                       [](size_t) { return 1540; }, 2.3, true,
+                                       12.5, {1., 0., 0.}, &weak));
+        auto rotated = pose;
+        rotated[0] = rotated[5] = 0.;
+        rotated[1] = -1.;
+        rotated[4] = 1.;
+        assert(bridge.on_vio(2000000000ULL, true, rotated));
+        fastlivo_backend::Observability healthy;
+        healthy.weak_direction_odom = {0., 0., 1.};
+        assert(bridge.on_lio_with_spectrum(5000000000ULL, pose, pose, false, 1, read,
+                                           123456., {0., 0., 1.}, healthy));
+        fastlivo_backend::Observability empty;
+        empty.is_degenerate = true;
+        assert(bridge.on_lio_with_spectrum(8000000000ULL, pose, pose, false, 1, read,
+                                           0., {0., 0., 0.}, empty));
+        assert(bridge.on_lio(11000000000ULL, pose, pose, false, 1, read));
+        bridge.close();
+        assert(bridge.stats().written == 4);
+    }
     // 2. 测试 HotSwapChannel 双缓冲指针交换与 <1ms 延迟。
     {
         fastlivo_backend::HotSwapChannel<int, int*> channel;
@@ -554,11 +646,37 @@ int main(int argc, char** argv) {
             self.assertEqual(frame.frame_id, 1)
             self.assertEqual(frame.stamp_ns, 1000000000)
             self.assertEqual(frame.points_lidar.shape, (3, 3))
+            self.assertEqual(frame.ray_source, "snapshot_centroids")
+            self.assertIsNone(frame.beam_offsets_ns)
             assert frame.point_time_offsets_ns is not None
             np.testing.assert_array_equal(frame.point_time_offsets_ns, np.array([0, 12500, 25000], dtype=np.int64))
             self.assertAlmostEqual(frame.exposure_a, 2.0, places=6)
             self.assertAlmostEqual(frame.degeneracy_min_eigen, 0.12, places=6)
             self.assertEqual(frame.degeneracy_axis_body, (0.0, 1.0, 0.0))
+
+            self.assertIsNone(m.read_observability_snapshot()[0])
+            track = DynamicTrackSnapshot(1, 1000, (0., 0., 0.), (0., 0., 0.), (1., 1., 1.), 0.9)
+            m.update_dynamic_tracks([track])
+            visual = m.ingest_snapshot_bridge_dir(spool / "kf_2_1")
+            self.assertEqual(visual.T_odom_body[1, 0], 1.)
+            self.assertAlmostEqual(visual.exposure_a, 1.0 / 2.3)
+            np.testing.assert_array_equal(visual.point_time_offsets_ns, [1540])
+            weak, tracks = m.read_observability_snapshot()
+            self.assertEqual(tracks, (track,))
+            self.assertEqual(weak, DegeneracyStatus(
+                2000000000, 12.5, (1., 0., 0.), True, ((-4, 5, 2), (0, 0, 9)), 0.125,
+            ))
+            m.ingest_snapshot_bridge_dir(spool / "kf_2_2")
+            healthy, _ = m.read_observability_snapshot()
+            self.assertEqual(healthy, DegeneracyStatus(5000000000, 123456., (0., 0., 1.), False, (), 0.125))
+            m.ingest_snapshot_bridge_dir(spool / "kf_2_1")
+            self.assertIs(m.read_observability_snapshot()[0], healthy)
+            m.ingest_snapshot_bridge_dir(spool / "kf_2_3")
+            empty, _ = m.read_observability_snapshot()
+            self.assertEqual(empty, DegeneracyStatus(8000000000, 0., (0., 0., 0.), True, (), 0.125))
+            m.ingest_snapshot_bridge_dir(spool / "kf_2_4")
+            m.ingest_snapshot_bridge_dir(spool / "kf_2_3")
+            self.assertEqual(m.read_observability_snapshot(), (None, (track,)))
 
         self.assertNotIn("on_lio_with_rays", vendor_hpp.read_text(encoding="utf-8"))
 

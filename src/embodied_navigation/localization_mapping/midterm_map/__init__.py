@@ -1,4 +1,4 @@
-"""Wave 1-2A 中端局部时空地图底座、核心查法、双向占据动态分割与可插拔 Track。"""
+"""中端时空地图、逐束对齐、候选观测与旁路跟踪。"""
 
 from .dynamic_occupancy import (
     DynamicOccupancyConfig,
@@ -18,11 +18,28 @@ from .dynamic_tracker import (
     deskew_dynamic_cluster_points,
     estimate_cluster_velocity_icp,
 )
+from .degeneracy_guard import (
+    DegeneracyAnalysis,
+    DegeneracyGuardConfig,
+    FineStructureProtectionResult,
+    FineStructureProtector,
+    VisualPatchCandidate,
+    dalio_incremental_select,
+    fuse_proprio_velocity_fallback,
+    project_observable_subspace_update,
+    score_and_select_visual_patches,
+)
 from .queries import (
     query_covisible_keyframes,
     query_cross_leaf_support,
     trace_ordered_rays,
 )
+from .ray_alignment import deskew_sensor_frame
+from .readout import MidtermSnapshot, read_midterm_snapshot
+from .revision_bridge import PoseRevision
+from ..surface_trust import SurfaceTrust
+from .candidate_observation import CandidateObservation, instance_flow_mask, observe_candidate_frame
+from .optical_paths import OpticalHits, optical_hits
 from .shadow_tracker import (
     MotionObservabilityVerdict,
     ShadowClusterCandidate,
@@ -35,9 +52,11 @@ from .shadow_tracker import (
     ShadowTrackSnapshot,
     extract_continuation_candidates,
     extract_shadow_candidates,
+    prepare_shadow_candidates,
 )
 from .spherical_occupancy import (
     SensorProjectionProfile,
+    SphericalCandidateEvidence,
     SphericalKeyframe,
     SphericalOccupancyConfig,
     SphericalOccupancyEngine,
@@ -49,6 +68,7 @@ from .spherical_occupancy import (
 from .store import (
     FrameCache,
     HotMapDoubleBuffer,
+    MidtermMapStore,
     MidtermSpatialMap,
 )
 from .types import (
@@ -68,13 +88,18 @@ from .types import (
 )
 
 __all__ = [
+    "CandidateObservation",
     "CrossLeafHit",
+    "DegeneracyAnalysis",
+    "DegeneracyGuardConfig",
     "DegeneracyStatus",
     "DynamicCluster",
     "DynamicOccupancyConfig",
     "DynamicSegmentationResult",
     "DynamicTrackSnapshot",
     "DynamicTrackerConfig",
+    "FineStructureProtectionResult",
+    "FineStructureProtector",
     "FrameCache",
     "FreeSpaceGrid",
     "FrontendHotPatch",
@@ -82,9 +107,13 @@ __all__ = [
     "IMMTrackFilter",
     "MidtermDynamicOccupancyEngine",
     "MidtermDynamicTracker",
+    "MidtermMapStore",
+    "MidtermSnapshot",
     "MidtermSpatialMap",
     "MotionObservabilityVerdict",
+    "OpticalHits",
     "PointDynamicClass",
+    "PoseRevision",
     "RangeImageOcclusionDetector",
     "RawRayFrame",
     "RaySurfaceVerdict",
@@ -100,23 +129,37 @@ __all__ = [
     "ShadowTrackConfig",
     "ShadowTrackLifecycle",
     "ShadowTrackSnapshot",
+    "SphericalCandidateEvidence",
     "SphericalKeyframe",
     "SphericalOccupancyConfig",
     "SphericalOccupancyEngine",
+    "SubmapPose",
     "SurfaceElement",
     "SurfaceLifecycleState",
     "SurfaceTemporalState",
+    "SurfaceTrust",
+    "VisualPatchCandidate",
     "VisualPatchRef",
     "auto_calibrate_profile",
     "build_spherical_keyframe",
     "cluster_dynamic_points",
+    "dalio_incremental_select",
     "deskew_dynamic_cluster_points",
+    "deskew_sensor_frame",
     "estimate_cluster_velocity_icp",
     "estimate_local_support_mask",
     "extract_continuation_candidates",
     "extract_shadow_candidates",
+    "fuse_proprio_velocity_fallback",
+    "instance_flow_mask",
+    "observe_candidate_frame",
+    "optical_hits",
+    "prepare_shadow_candidates",
+    "project_observable_subspace_update",
     "query_covisible_keyframes",
     "query_cross_leaf_support",
+    "read_midterm_snapshot",
+    "score_and_select_visual_patches",
     "sensor_profile_preset",
     "trace_ordered_rays",
 ]

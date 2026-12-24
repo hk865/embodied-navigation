@@ -1,0 +1,866 @@
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/snapshot_bridge.hpp
+@@ -26,7 +26,17 @@
+ enum class FinalStage { Lio, Livo, LioVioSkipped };
+ const char *stage_name(FinalStage stage) noexcept;
+
++// 观测状态与关键帧共用槽位，固定容量保证前端发布时不分配。
++struct Observability {
++    bool is_degenerate = false;
++    std::array<double, 3> weak_direction_odom{};
++    std::array<std::array<int64_t, 3>, 64> fine_voxel_keys{};
++    size_t fine_count = 0;
++};
++
+ struct Snapshot {
++    Observability observation{};
++    bool has_observation = false;
+     uint64_t epoch = 0, sequence = 0, stamp_ns = 0;
+     Transform T_odom_body = identity_transform(), T_body_lidar = identity_transform();
+     FinalStage final_stage = FinalStage::Lio;
+@@ -71,6 +81,16 @@
+     SnapshotBridge(const SnapshotBridge &) = delete;
+     SnapshotBridge &operator=(const SnapshotBridge &) = delete;
+
++    // 兼容仅有点云和观测谱的调用，实时前端统一通过逐点束时入口传入观测谱。
++    template <class PointReader>
++    bool on_lio_with_spectrum(uint64_t stamp_ns, const Transform &pose, const Transform &extrinsic,
++                              bool expect_vio, size_t count, PointReader &&reader,
++                              double minimum, const std::array<double, 3> &axis, const Observability &status) {
++        return on_lio_impl(stamp_ns, pose, extrinsic, expect_vio, count,
++                           std::forward<PointReader>(reader), false, [](size_t) { return 0; },
++                           1.0, false, minimum, axis, &status);
++    }
++
+     // Owner-thread entry for one LIO result. Admission order: duplicate/stop
+     // check, finish any pending LIO+VIO pair as "VIO skipped", selection
+     // (interval + motion gate), queue/pool capacity, then payload copy. Points
+@@ -92,11 +112,12 @@
+                           size_t source_point_count, PointReader &&reader,
+                           OffsetReader &&offset_reader, double inv_expo_time = 1.0,
+                           bool has_visual_exposure = false, double degeneracy_min_eigen = -1.0,
+-                          const std::array<double, 3> &degeneracy_axis_body = {0.0, 0.0, 0.0}) {
++                          const std::array<double, 3> &degeneracy_axis_body = {0.0, 0.0, 0.0},
++                          const Observability *observation = nullptr) {
+         return on_lio_impl(stamp_ns, T_odom_body, T_body_lidar, expect_vio, source_point_count,
+                            std::forward<PointReader>(reader), true,
+                            std::forward<OffsetReader>(offset_reader), inv_expo_time,
+-                           has_visual_exposure, degeneracy_min_eigen, degeneracy_axis_body);
++                           has_visual_exposure, degeneracy_min_eigen, degeneracy_axis_body, observation);
+     }
+
+     // updated must mean an actually retained, numerically valid EKF update,
+@@ -112,7 +133,10 @@
+                      bool expect_vio, size_t source_point_count, PointReader &&reader,
+                      bool has_time_offsets, OffsetReader &&offset_reader, double inv_expo_time,
+                      bool has_visual_exposure, double degeneracy_min_eigen,
+-                     const std::array<double, 3> &degeneracy_axis_body) {
++                     const std::array<double, 3> &degeneracy_axis_body,
++                     const Observability *observation = nullptr) {
++        if (observation && observation->fine_count > observation->fine_voxel_keys.size())
++            return false;
+         if (stopped_.load(std::memory_order_relaxed))
+             return false;
+         if (!stamp_ns || stamp_ns <= last_seen_ns_) {
+@@ -136,6 +160,9 @@
+             return false;
+         }
+         auto &snapshot = slot->snapshot;
++        snapshot.has_observation = observation != nullptr;
++        if (observation)
++            snapshot.observation = *observation;
+         snapshot.epoch = options_.epoch;
+         snapshot.sequence = ++sequence_;
+         snapshot.stamp_ns = stamp_ns;
+--- a/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/backend/snapshot_bridge.cpp
+@@ -197,6 +197,18 @@
+         matrix(metadata, snapshot.T_odom_body);
+         metadata << ",\"T_body_lidar\":";
+         matrix(metadata, snapshot.T_body_lidar);
++        if (snapshot.has_observation) {
++            const auto &status = snapshot.observation;
++            const auto &axis = status.weak_direction_odom;
++            metadata << ",\"is_degenerate\":" << (status.is_degenerate ? "true" : "false")
++                     << ",\"weak_direction_odom\":[" << axis[0] << "," << axis[1] << "," << axis[2]
++                     << "],\"fine_voxel_size_m\":0.125,\"fine_voxel_keys\":[";
++            for (size_t i = 0; i < status.fine_count; ++i) {
++                const auto &key = status.fine_voxel_keys[i];
++                metadata << (i ? ",[" : "[") << key[0] << "," << key[1] << "," << key[2] << "]";
++            }
++            metadata << "]";
++        }
+         metadata << ",\"final_stage\":\"" << stage_name(snapshot.final_stage)
+                  << "\",\"point_count\":" << snapshot.point_count
+                  << ",\"source_point_count\":" << snapshot.source_point_count
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/degeneracy_subspace_guard.hpp
+@@ -0,0 +1,453 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace fastlivo_backend {
++
++// 行主序 6x6 矩阵与 6 维向量别名（零外部依赖，兼容纯 C++17 构建）。
++using Mat6 = std::array<double, 36>;
++using Vec6 = std::array<double, 6>;
++
++// DALIO 退化护栏参数（默认 enabled=false，零影响原版前端路径）。
++struct DegeneracyGuardParams {
++    bool enabled = false;
++    double scale_l0_m = 2.0;
++    std::size_t batch_size = 64;
++    double lambda_early_stop = 180.0;
++    double lambda_degenerate = 45.0;
++    double lambda_recover = 65.0;
++    bool project = false;
++    double reference_weight = 4150000.0;
++    bool normalized = false;
++    double ratio_enter = 0.008;
++    double ratio_recover = 0.012;
++    double ratio_early = 0.05;
++    double prior_strength = 0.05;
++
++    // 以全量谱上界固定每一批的判别尺度，避免仅看局部条件数造成虚假早停。
++    DegeneracyGuardParams relative(double support, double largest) const {
++        auto local = *this;
++        const double reference = std::max(support, largest);
++        if (reference > 0) {
++            local.lambda_degenerate = ratio_enter * reference;
++            local.lambda_recover = ratio_recover * reference;
++            local.lambda_early_stop = ratio_early * reference;
++        }
++        return local;
++    }
++
++    // 弱支撑时同比缩小判别阈值，避免把建图初期的小权重误认成几何退化。
++    // 高于参考权重时保留标定的绝对信息下限，避免随点数无限放大。
++    DegeneracyGuardParams for_weight(double total) const {
++        auto local = *this;
++        if (total > 0 && total < reference_weight) {
++            const double ratio = total / reference_weight;
++            local.lambda_early_stop *= ratio;
++            local.lambda_degenerate *= ratio;
++            local.lambda_recover *= ratio;
++        }
++        return local;
++    }
++};
++
++struct DalioResult {
++    double onset = 0;
++    Mat6 H_candidate{};
++    Mat6 H_selected{};
++    Vec6 eigenvalues{};
++    // 列主方向存放：第 col 列对应 eigenvalues[col]，存储下标为 row * 6 + col。
++    Mat6 eigenvectors{};
++    std::size_t weak_dim = 0;
++    bool is_degenerate = false;
++    bool is_budget_starved = false;
++    bool early_stopped = false;
++    std::size_t used_batches = 0;
++    std::size_t selected_count = 0;
++    std::size_t total_count = 0;
++    std::vector<std::uint8_t> selected_mask;
++};
++
++inline void symmetrize_6x6(Mat6 &m) noexcept {
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t c = r + 1; c < 6; ++c) {
++            const double avg = 0.5 * (m[r * 6 + c] + m[c * 6 + r]);
++            m[r * 6 + c] = avg;
++            m[c * 6 + r] = avg;
++        }
++    }
++}
++
++inline Vec6 scale_diag_6(double scale_l0_m) noexcept {
++    const double inv_l0 = 1.0 / scale_l0_m;
++    return {inv_l0, inv_l0, inv_l0, 1.0, 1.0, 1.0};
++}
++
++inline Mat6 matmul_6x6(const Mat6 &a, const Mat6 &b) noexcept {
++    Mat6 out{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t k = 0; k < 6; ++k) {
++            const double aik = a[r * 6 + k];
++            if (aik == 0.0)
++                continue;
++            for (std::size_t c = 0; c < 6; ++c) {
++                out[r * 6 + c] += aik * b[k * 6 + c];
++            }
++        }
++    }
++    return out;
++}
++
++inline Vec6 matvec_6x6(const Mat6 &a, const Vec6 &x) noexcept {
++    Vec6 out{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        double acc = 0.0;
++        for (std::size_t c = 0; c < 6; ++c) {
++            acc += a[r * 6 + c] * x[c];
++        }
++        out[r] = acc;
++    }
++    return out;
++}
++
++// 确定性 6x6 对称 Jacobi 特征分解：返回升序特征值与单位正交特征向量（按列存放）。
++inline bool symmetric_eigen_6x6(const Mat6 &input, Vec6 &eigenvalues, Mat6 &eigenvectors,
++                                std::size_t max_iters = 500, double tol = 1e-13) noexcept {
++    Mat6 a = input;
++    symmetrize_6x6(a);
++    eigenvectors.fill(0.0);
++    for (std::size_t i = 0; i < 6; ++i) {
++        eigenvectors[i * 6 + i] = 1.0;
++    }
++
++    double max_diag = 1.0;
++    for (std::size_t i = 0; i < 6; ++i) {
++        max_diag = std::max(max_diag, std::fabs(a[i * 6 + i]));
++    }
++    const double eps = tol * max_diag;
++
++    for (std::size_t iter = 0; iter < max_iters; ++iter) {
++        std::size_t p = 0;
++        std::size_t q = 1;
++        double max_off = 0.0;
++        for (std::size_t r = 0; r < 6; ++r) {
++            for (std::size_t c = r + 1; c < 6; ++c) {
++                const double val = std::fabs(a[r * 6 + c]);
++                if (val > max_off) {
++                    max_off = val;
++                    p = r;
++                    q = c;
++                }
++            }
++        }
++        if (max_off <= eps)
++            break;
++
++        const double app = a[p * 6 + p];
++        const double aqq = a[q * 6 + q];
++        const double apq = a[p * 6 + q];
++        const double tau = (aqq - app) / (2.0 * apq);
++        const double t = (tau >= 0.0)
++                             ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
++                             : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
++        const double c = 1.0 / std::sqrt(1.0 + t * t);
++        const double s = t * c;
++
++        a[p * 6 + p] = app - t * apq;
++        a[q * 6 + q] = aqq + t * apq;
++        a[p * 6 + q] = 0.0;
++        a[q * 6 + p] = 0.0;
++
++        for (std::size_t k = 0; k < 6; ++k) {
++            if (k == p || k == q)
++                continue;
++            const double akp = a[k * 6 + p];
++            const double akq = a[k * 6 + q];
++            const double nkp = c * akp - s * akq;
++            const double nkq = s * akp + c * akq;
++            a[k * 6 + p] = nkp;
++            a[p * 6 + k] = nkp;
++            a[k * 6 + q] = nkq;
++            a[q * 6 + k] = nkq;
++        }
++
++        for (std::size_t k = 0; k < 6; ++k) {
++            const double vkp = eigenvectors[k * 6 + p];
++            const double vkq = eigenvectors[k * 6 + q];
++            eigenvectors[k * 6 + p] = c * vkp - s * vkq;
++            eigenvectors[k * 6 + q] = s * vkp + c * vkq;
++        }
++    }
++
++    // 按特征值升序排列列索引。
++    std::array<std::size_t, 6> order = {0, 1, 2, 3, 4, 5};
++    std::array<double, 6> raw_vals{};
++    for (std::size_t i = 0; i < 6; ++i) {
++        raw_vals[i] = a[i * 6 + i];
++    }
++    std::sort(order.begin(), order.end(), [&](std::size_t i, std::size_t j) {
++        return raw_vals[i] < raw_vals[j];
++    });
++
++    Mat6 sorted_vecs{};
++    for (std::size_t col = 0; col < 6; ++col) {
++        const std::size_t src = order[col];
++        eigenvalues[col] = raw_vals[src];
++        for (std::size_t row = 0; row < 6; ++row) {
++            sorted_vecs[row * 6 + col] = eigenvectors[row * 6 + src];
++        }
++    }
++    eigenvectors = sorted_vecs;
++    return true;
++}
++
++// 部分主元高斯消去求解 6x6 线性方程组 A * x = b。
++inline bool solve_6x6(const Mat6 &a_in, const Vec6 &b_in, Vec6 &x_out) noexcept {
++    double aug[6][7]{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        for (std::size_t c = 0; c < 6; ++c) {
++            aug[r][c] = a_in[r * 6 + c];
++        }
++        aug[r][6] = b_in[r];
++    }
++    for (std::size_t col = 0; col < 6; ++col) {
++        std::size_t pivot = col;
++        double best = std::fabs(aug[col][col]);
++        for (std::size_t r = col + 1; r < 6; ++r) {
++            const double cand = std::fabs(aug[r][col]);
++            if (cand > best) {
++                best = cand;
++                pivot = r;
++            }
++        }
++        if (!std::isfinite(best) || best < 1e-15) {
++            x_out.fill(0.0);
++            return false;
++        }
++        if (pivot != col) {
++            for (std::size_t c = col; c < 7; ++c) {
++                std::swap(aug[col][c], aug[pivot][c]);
++            }
++        }
++        const double diag = aug[col][col];
++        for (std::size_t r = col + 1; r < 6; ++r) {
++            const double factor = aug[r][col] / diag;
++            aug[r][col] = 0.0;
++            for (std::size_t c = col + 1; c < 7; ++c) {
++                aug[r][c] -= factor * aug[col][c];
++            }
++        }
++    }
++    for (int r = 5; r >= 0; --r) {
++        double rhs = aug[r][6];
++        for (int c = r + 1; c < 6; ++c) {
++            rhs -= aug[r][c] * x_out[static_cast<std::size_t>(c)];
++        }
++        x_out[static_cast<std::size_t>(r)] = rhs / aug[r][r];
++    }
++    return true;
++}
++
++// 增量批处理选择器：良态早停省算力，退化吃满全部有效候选点，并区分预算饥饿。
++class DalioBatchSelector {
++  public:
++    explicit DalioBatchSelector(const DegeneracyGuardParams &params = {}) : params_(params) {}
++
++    const DegeneracyGuardParams &params() const noexcept { return params_; }
++    void set_params(const DegeneracyGuardParams &params) noexcept { params_ = params; }
++
++    DalioResult select(const std::vector<Vec6> &jacobians,
++                       const std::vector<double> &variances,
++                       bool prev_degenerate = false,
++                       std::size_t max_selected_count = 0,
++                       bool compute_full_candidate = true) const {
++        return select_rows(std::min(jacobians.size(), variances.size()),
++            [&](std::size_t i, Vec6 &row) {
++                row = jacobians[i];
++                return 1.0 / variances[i];
++            }, prev_degenerate, max_selected_count, compute_full_candidate);
++    }
++
++    // 原生回调直接取当前线性化点的雅可比和逆方差。达标后不再读取尾部行。
++    template<class Reader>
++    DalioResult select_rows(std::size_t n, Reader read, bool prev_degenerate,
++                            std::size_t budget = 0, bool full = false) const {
++        // 硬预算可能先于几何判别截断，必须核对全量候选才能区分预算不足。
++        full = full || (budget > 0 && budget < n);
++        DalioResult result;
++        result.onset = params_.lambda_degenerate;
++        result.total_count = n;
++        result.selected_mask.assign(n, !params_.enabled);
++        if (!params_.enabled) {
++            result.selected_count = n;
++            result.used_batches = n > 0;
++            for (std::size_t i = 0; i < 6; ++i)
++                result.eigenvectors[i * 6 + i] = 1.0;
++            return result;
++        }
++        const auto d = scale_diag_6(params_.scale_l0_m);
++        const auto batch = std::max<std::size_t>(params_.batch_size, 1);
++        const auto threshold = prev_degenerate ? params_.lambda_recover : params_.lambda_degenerate;
++        auto analyze = [&]() {
++            ++result.used_batches;
++            symmetric_eigen_6x6(result.H_selected, result.eigenvalues, result.eigenvectors);
++            for (auto &value : result.eigenvalues)
++                value = std::max(0.0, value);
++        };
++        std::size_t valid = 0;
++        for (std::size_t i = 0; i < n; ++i) {
++            const bool take = !result.early_stopped && (!budget || result.selected_count < budget);
++            if (!take && !full)
++                break;
++            Vec6 row{};
++            const double weight = read(i, row);
++            if (!(weight > 0) || !std::isfinite(weight) ||
++                !std::all_of(row.begin(), row.end(), [](double x) { return std::isfinite(x); }))
++                continue;
++            ++valid;
++            const double inv_std = std::sqrt(weight);
++            for (std::size_t k = 0; k < 6; ++k)
++                row[k] *= d[k] * inv_std;
++            auto &h = result.H_candidate;
++            for (std::size_t r = 0; r < 6; ++r)
++                for (std::size_t c = r; c < 6; ++c) {
++                    h[6*r+c] += row[r] * row[c];
++                    h[6*c+r] = h[6*r+c];
++                }
++            if (!take)
++                continue;
++            result.selected_mask[i] = 1;
++            ++result.selected_count;
++            result.H_selected = h;
++            if (result.selected_count % batch == 0) {
++                analyze();
++                result.early_stopped = i + 1 < n &&
++                    result.eigenvalues[0] >= std::max(params_.lambda_early_stop, threshold);
++            }
++        }
++        if (!result.selected_count || result.selected_count % batch)
++            analyze();
++        double candidate_min = result.eigenvalues[0];
++        if (full && valid > result.selected_count) {
++            Vec6 evals{};
++            Mat6 vectors{};
++            symmetric_eigen_6x6(result.H_candidate, evals, vectors);
++            candidate_min = evals[0];
++        } else if (full) {
++            result.early_stopped = false;
++        }
++        result.is_budget_starved = result.eigenvalues[0] < threshold && candidate_min >= threshold;
++        result.is_degenerate = candidate_min < threshold && result.eigenvalues[0] < threshold;
++        if (result.is_degenerate)
++            for (double ev : result.eigenvalues)
++                result.weak_dim += ev < threshold;
++        return result;
++    }
++
++  private:
++    DegeneracyGuardParams params_;
++};
++
++// 场景特征长度为有效匹配的距离中位数，单位米。全空时沿用配置尺度。
++inline double scene_scale(std::vector<double> &ranges, double fallback) {
++    if (ranges.empty())
++        return fallback;
++    auto mid = ranges.begin() + ranges.size() / 2;
++    std::nth_element(ranges.begin(), mid, ranges.end());
++    const double value = ranges.size()%2 ? *mid : (*mid + *std::max_element(ranges.begin(), mid)) / 2;
++    return value > 0 ? value : fallback;
++}
++
++// 对传播先验增加方向性精度。弱向梯度完整保留，进入线处数值和一阶导数连续。
++inline Mat6 directional_precision(const DalioResult &a, double length, double strength = 1.) {
++    Mat6 result{};
++    if (!a.is_degenerate || !a.selected_count || a.onset <= 0)
++        return result;
++    const auto d = scale_diag_6(length);
++    for (size_t k = 0; k < a.weak_dim; ++k) {
++        const double u = std::clamp(1. - a.eigenvalues[k] / a.onset, 0., 1.);
++        const double extra = strength * a.onset * u * u * (3. - 2. * u);
++        for (size_t i = 0; i < 6; ++i)
++            for (size_t j = 0; j < 6; ++j)
++                result[6*i+j] += extra * (a.eigenvectors[6*i+k]/d[i]) * (a.eigenvectors[6*j+k]/d[j]);
++    }
++    return result;
++}
++
++// 保留旧版硬投影对照供独立数值回归，原生滤波只使用连续精度。
++inline void project_measurement(const Mat6 &h_in, const Vec6 &g_pose, const DalioResult &analysis,
++                                double scale_l0_m, Mat6 &out_H_proj, Vec6 &out_g_proj) noexcept {
++    if (!analysis.is_degenerate || !analysis.weak_dim) {
++        out_H_proj = h_in;
++        out_g_proj = g_pose;
++        return;
++    }
++    const Vec6 scale_d = scale_diag_6(scale_l0_m);
++    Vec6 inv_d{};
++    for (std::size_t i = 0; i < 6; ++i)
++        inv_d[i] = 1.0 / scale_d[i];
++
++    // 转换至白化坐标：H_w = D * H * D, g_w = D * g。
++    Mat6 h_w{};
++    Vec6 g_w{};
++    for (std::size_t r = 0; r < 6; ++r) {
++        g_w[r] = scale_d[r] * g_pose[r];
++        for (std::size_t c = 0; c < 6; ++c) {
++            h_w[r * 6 + c] = scale_d[r] * h_in[r * 6 + c] * scale_d[c];
++        }
++    }
++
++    // 构造可观子空间正交投影阵 P_f = V_f * V_f^T。
++    Mat6 p_f{};
++    for (std::size_t col = analysis.weak_dim; col < 6; ++col) {
++        for (std::size_t r = 0; r < 6; ++r) {
++            const double vr = analysis.eigenvectors[r * 6 + col];
++            for (std::size_t c = 0; c < 6; ++c) {
++                p_f[r * 6 + c] += vr * analysis.eigenvectors[c * 6 + col];
++            }
++        }
++    }
++    symmetrize_6x6(p_f);
++
++    const Mat6 h_proj_w = matmul_6x6(matmul_6x6(p_f, h_w), p_f);
++    const Vec6 g_proj_w = matvec_6x6(p_f, g_w);
++
++    // 映射回原始位姿坐标：H_proj = D^{-1} * H_proj_w * D^{-1}, g_proj = D^{-1} * g_proj_w。
++    for (std::size_t r = 0; r < 6; ++r) {
++        out_g_proj[r] = inv_d[r] * g_proj_w[r];
++        for (std::size_t c = 0; c < 6; ++c) {
++            out_H_proj[r * 6 + c] = inv_d[r] * h_proj_w[r * 6 + c] * inv_d[c];
++        }
++    }
++    symmetrize_6x6(out_H_proj);
++
++}
++
++// 离线增量以零为先验中心，使用与原生一致的连续谱精度。
++inline bool project_observable_subspace(const Mat6 &H_pose, const Vec6 &g_pose,
++                                        const Mat6 &prior_info, const DalioResult &analysis,
++                                        double scale_l0_m, Mat6 &out_H_proj, Vec6 &out_g_proj,
++                                        Vec6 &out_dx) noexcept {
++    Mat6 h_in = H_pose;
++    Mat6 p_in = prior_info;
++    symmetrize_6x6(h_in);
++    symmetrize_6x6(p_in);
++
++    const auto regularizer = directional_precision(analysis, scale_l0_m);
++    for (size_t i = 0; i < 36; ++i)
++        out_H_proj[i] = h_in[i] + regularizer[i];
++    out_g_proj = g_pose;
++    Mat6 total{};
++    Vec6 neg_g{};
++    for (std::size_t i = 0; i < 36; ++i)
++        total[i] = p_in[i] + out_H_proj[i];
++    for (std::size_t i = 0; i < 6; ++i)
++        neg_g[i] = -out_g_proj[i];
++    return solve_6x6(total, neg_g, out_dx);
++}
++
++} // 命名空间 fastlivo_backend
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
+@@ -14,6 +14,8 @@
+ #define VOXEL_MAP_H_
+
+ #include "common_lib.h"
++#include <functional>
++#include "fast_livo2_core/backend/degeneracy_subspace_guard.hpp"
+ #include <Eigen/Dense>
+ #include <fstream>
+ #include <math.h>
+@@ -202,6 +204,30 @@
+ class VoxelMapManager {
+   public:
+     VoxelMapManager() = default;
++    fastlivo_backend::DegeneracyGuardParams guard_params;
++    fastlivo_backend::DalioResult guard_result;
++    double guard_mean_weight = 0;
++    bool guard_projected = false;
++    bool guard_previous = false;
++    double guard_length = 0, guard_ratio = 0, guard_maximum = 0;
++    // 上游动态簇或生存计数可按当前匹配行联合否决，默认保留所有匹配。
++    std::function<bool(const PointToPlane &)> guard_keep;
++    // 掩码始终与本次残差查询的源点对齐。若上游已经压缩到静态子集，此向量为空。
++    std::vector<uint8_t> guard_dynamic_mask;
++    bool static_candidate_mask(size_t source_index) const noexcept {
++        return !guard_params.enabled || guard_dynamic_mask.empty() || !guard_dynamic_mask[source_index];
++    }
++    struct VelocityObservation {
++        V3D velocity_body = V3D::Zero();
++        V3D axis_body = V3D::Zero();
++        double sigma = 0;
++    };
++    VelocityObservation visual_velocity, wheel_velocity;
++    V3D previous_position = V3D::Zero();
++    double previous_stamp = 0, guard_dt = 0;
++    bool used_visual = false, used_wheel = false;
++    void apply_guard(const Eigen::MatrixXd &jacobian, const Eigen::VectorXd &weights,
++                     StatesGroup &propagated, Eigen::Matrix<double, 6, 6> &information, Eigen::VectorXd &rhs);
+     VoxelMapConfig config_setting_;
+     int current_frame_id_ = 0;
+     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_map_pub_;
+--- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
+@@ -574,6 +574,7 @@
+     vector<pointWithVar>().swap(pv_list_);
+     pv_list_.resize(feats_down_size_);
+
++    guard_projected = used_visual = used_wheel = false;
+     int rematch_num = 0;
+     MD(DIM_STATE, DIM_STATE) G, H_T_H, I_STATE;
+     G.setZero();
+@@ -613,6 +614,10 @@
+         // double t1 = omp_get_wtime();
+
+         BuildResidualListOMP(pv_list_, ptpl_list_);
++        // 用关联几何调用外部静态支撑判别，过滤发生在雅可比和信息阵构造之前。
++        if (guard_params.enabled && guard_keep)
++            ptpl_list_.erase(std::remove_if(ptpl_list_.begin(), ptpl_list_.end(),
++                [&](const PointToPlane &p) { return !guard_keep(p); }), ptpl_list_.end());
+         if (diagnostic_enabled)
+             diagnostic_residual_done = omp_get_wtime();
+
+@@ -644,9 +649,14 @@
+         /*** Iterative Kalman Filter Update ***/
+         MatrixXd K(DIM_STATE, effct_feat_num_);
+         // auto &&Hsub_T = Hsub.transpose();
+-        auto &&HTz = Hsub_T_R_inv * meas_vec;
++        VectorXd HTz = Hsub_T_R_inv * meas_vec;
+         // fout_dbg<<"HTz: "<<HTz<<endl;
+         H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
++        if (guard_params.enabled) {
++            Eigen::Matrix<double, 6, 6> information = H_T_H.block<6, 6>(0, 0);
++            apply_guard(Hsub, R_inv, state_propagat, information, HTz);
++            H_T_H.block<6, 6>(0, 0) = information;
++        }
+         // EigenSolver<Matrix<double, 6, 6>> es(H_T_H.block<6,6>(0,0));
+         MD(DIM_STATE, DIM_STATE) &&K_1 = (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) +
+                                           state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse())
+@@ -810,6 +820,8 @@
+             break;
+     }
+
++    if (guard_params.enabled)
++        guard_previous = guard_result.is_degenerate;
+     // double t2 = omp_get_wtime();
+     // scan_count++;
+     // ekf_time = t2 - t0 - build_residual_time;
+@@ -1119,7 +1131,8 @@
+         }
+     }
+     for (size_t i = 0; i < useful_ptpl.size(); i++) {
+-        if (useful_ptpl[i]) {
++        // 先用源点下标取当前动态掩码，再压紧匹配行，不能用压紧后的行号反查。
++        if (useful_ptpl[i] && static_candidate_mask(i)) {
+             ptpl_list.push_back(all_ptpl_list[i]);
+         }
+     }
+@@ -1432,3 +1445,100 @@
+     std::cout << RED << "[DEBUG]: Delete " << delete_voxel_cout << " root voxels" << RESET << "\n";
+     // std::cout<<RED<<"[DEBUG]: Delete "<<delete_voxel_cout<<" voxels using "<<delete_time<<" s"<<RESET<<"\n";
+ }
++
++// 以原生正规方程求全量白化谱。判别批次只读取前缀，导出与阻尼始终使用完整谱。
++void VoxelMapManager::apply_guard(const Eigen::MatrixXd &jacobian, const Eigen::VectorXd &weights,
++                                 StatesGroup &propagated, Eigen::Matrix<double, 6, 6> &information,
++                                 Eigen::VectorXd &rhs) {
++    using namespace fastlivo_backend;
++    const double support = weights.sum();
++    guard_mean_weight = weights.size() ? support / weights.size() : 0;
++    guard_length = guard_params.scale_l0_m;
++    if (guard_params.normalized) {
++        std::vector<double> ranges;
++        ranges.reserve(ptpl_list_.size());
++        for (const auto &p : ptpl_list_)
++            ranges.push_back(p.point_b_.norm());
++        guard_length = scene_scale(ranges, guard_length);
++    }
++    const auto d = scale_diag_6(guard_length);
++    Mat6 h{}, vectors{};
++    Vec6 eigen{};
++    for (int i = 0; i < 6; ++i)
++        for (int j = 0; j < 6; ++j)
++            h[6*i+j] = information(i,j) * d[i] * d[j];
++    symmetric_eigen_6x6(h, eigen, vectors);
++    for (auto &value : eigen)
++        value = std::max(0., value);
++    guard_maximum = eigen[5];
++    guard_ratio = support > 0 ? eigen[0] / std::max(support, eigen[5]) : 0;
++    auto local = guard_params.normalized ? guard_params.relative(support, eigen[5])
++                                         : guard_params.for_weight(support);
++    local.scale_l0_m = guard_length;
++    guard_result = DalioBatchSelector(local).select_rows(weights.size(),
++        [&](size_t i, Vec6 &row) {
++            for (int k = 0; k < 6; ++k)
++                row[k] = jacobian(i,k);
++            return weights(i);
++        }, guard_previous);
++    auto &result = guard_result;
++    result.H_candidate = h;
++    result.eigenvectors = vectors;
++    result.eigenvalues = eigen;
++    const double threshold = guard_previous ? local.lambda_recover : local.lambda_degenerate;
++    result.weak_dim = std::count_if(eigen.begin(), eigen.end(), [&](double x){ return x < threshold; });
++    result.is_degenerate = result.weak_dim != 0;
++    if (!local.project || !result.is_degenerate)
++        return;
++
++    // 线性化中心每轮改变，正则项须围绕同一个传播位姿，避免重复使用上轮后验。
++    if (result.selected_count && eigen[0] < result.onset && local.prior_strength > 0) {
++        const auto extra = directional_precision(result, guard_length, local.prior_strength);
++        const auto delta = propagated - state_;
++        for (int i = 0; i < 6; ++i)
++            for (int j = 0; j < 6; ++j) {
++                information(i,j) += extra[6*i+j];
++                rhs(i) += extra[6*i+j] * delta(j);
++            }
++        guard_projected = true;
++    }
++    if (guard_dt <= 0 || (visual_velocity.sigma <= 0 && wheel_velocity.sigma <= 0))
++        return;
++
++    // 用弱平移方向的正交基约束相邻位姿增量。纯旋转弱轴不得凭微小平移分量获得强约束。
++    M3D projection = M3D::Zero();
++    for (size_t i = 0; i < result.weak_dim; ++i) {
++        V3D axis(vectors[18+i], vectors[24+i], vectors[30+i]);
++        axis -= (projection * axis).eval();
++        if (axis.norm() < 0.25)
++            continue;
++        axis.normalize();
++        projection += axis * axis.transpose();
++    }
++    const V3D motion = state_.pos_end - previous_position;
++    auto fuse = [&](const VelocityObservation &obs, bool scalar, bool &used) {
++        if (obs.sigma <= 0)
++            return;
++        const V3D innovation = guard_dt * (propagated.rot_end * obs.velocity_body) - motion;
++        const double weight = 1. / std::pow(guard_dt * obs.sigma, 2);
++        if (scalar) {
++            const V3D axis = propagated.rot_end * obs.axis_body;
++            const V3D row = projection * axis;
++            if (row.squaredNorm() < 0.0625)
++                return;
++            information.block<3,3>(3,3) += weight * row * row.transpose();
++            // 可观分量冻结在传播点，保证标量残差对迭代增量的导数与弱轴行完全一致。
++            const V3D correction = propagated.pos_end - state_.pos_end;
++            const double residual = axis.dot(innovation - correction) + row.dot(correction);
++            rhs.segment<3>(3) += weight * residual * row;
++        } else {
++            if (projection.trace() < 0.5)
++                return;
++            information.block<3,3>(3,3) += weight * projection;
++            rhs.segment<3>(3) += weight * projection * innovation;
++        }
++        used = true;
++    };
++    fuse(visual_velocity, false, used_visual);
++    fuse(wheel_velocity, true, used_wheel);
++}
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -124,6 +124,34 @@
+     pcl_wait_save.reset(new PointCloudXYZRGB());
+     pcl_wait_save_intensity.reset(new PointCloudXYZI());
+     voxelmap_manager.reset(new VoxelMapManager(voxel_config, voxel_map));
++    auto &guard = voxelmap_manager->guard_params;
++    guard.enabled = this->node->declare_parameter<bool>("lio.guard.enabled", false);
++    guard.project = this->node->declare_parameter<bool>("lio.guard.project", false);
++    const auto batch = this->node->declare_parameter<int>("lio.guard.batch_size", guard.batch_size);
++    auto parameter = [&](const char *key, double value) {
++        return this->node->declare_parameter<double>(std::string("lio.guard.") + key, value);
++    };
++    guard.scale_l0_m = parameter("scale_l0_m", guard.scale_l0_m);
++    guard.lambda_early_stop = parameter("lambda_early_stop", 450000.0);
++    guard.lambda_degenerate = parameter("lambda_degenerate", 62500.0);
++    guard.lambda_recover = parameter("lambda_recover", 97500.0);
++    guard.reference_weight = parameter("reference_weight", guard.reference_weight);
++    guard.normalized = this->node->declare_parameter<bool>("lio.guard.normalized", true);
++    guard.ratio_enter = parameter("ratio_enter", guard.ratio_enter);
++    guard.ratio_recover = parameter("ratio_recover", guard.ratio_recover);
++    guard.ratio_early = parameter("ratio_early", guard.ratio_early);
++    guard.prior_strength = parameter("prior_strength", guard.prior_strength);
++    if (guard.enabled && !(0 < guard.ratio_enter && guard.ratio_enter <= guard.ratio_recover
++            && guard.ratio_recover <= guard.ratio_early && guard.ratio_early <= 1
++            && guard.prior_strength >= 0 && std::isfinite(guard.prior_strength)))
++        throw std::invalid_argument("invalid lio.guard spectrum");
++    // 拒绝会导致除零、逆滞回或尚未恢复就提前截断的配置。
++    if (guard.enabled && !(batch > 0 && guard.reference_weight > 0 && std::isfinite(guard.reference_weight)
++          && guard.scale_l0_m > 0 && std::isfinite(guard.scale_l0_m)
++          && 0 < guard.lambda_degenerate && guard.lambda_degenerate <= guard.lambda_recover
++          && guard.lambda_recover <= guard.lambda_early_stop && std::isfinite(guard.lambda_early_stop)))
++        throw std::invalid_argument("invalid lio.guard parameters");
++    guard.batch_size = batch;
+     vio_manager.reset(new VIOManager());
+     root_dir = ROOT_DIR;
+     initializeFiles();
+@@ -808,7 +836,13 @@
+
+     double t1 = omp_get_wtime();
+
+-    voxelmap_manager->StateEstimation(state_propagat);
++    auto &vm = *voxelmap_manager;
++    vm.guard_dt = vm.previous_stamp > 0 ? LidarMeasures.last_lio_update_time - vm.previous_stamp : 0;
++    vm.StateEstimation(state_propagat);
++    vm.previous_position = vm.state_.pos_end;
++    vm.previous_stamp = LidarMeasures.last_lio_update_time;
++    vm.visual_velocity = {};
++    vm.wheel_velocity = {};
+     _state = voxelmap_manager->state_;
+     diag_stage(13, 1, _state);
+     _pv_list = voxelmap_manager->pv_list_;
+@@ -3029,12 +3063,57 @@
+         !_state.cov.allFinite())
+         return;
+     const auto stamp_ns = diag_stamp(sec2Stamp(LidarMeasures.last_lio_update_time));
+-    backend_snapshots->on_lio(stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
+-                              backend_transform(extR, extT), slam_mode_ == LIVO,
+-                              feats_down_body->size(), [this](size_t i) noexcept {
+-                                  const auto &p = feats_down_body->points[i];
+-                                  return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
+-                              });
++    const auto reader = [this](size_t i) noexcept {
++        const auto &p = feats_down_body->points[i];
++        return fastlivo_backend::PointXYZ{p.x, p.y, p.z};
++    };
++    const auto &guard = voxelmap_manager->guard_result;
++    const bool enabled = voxelmap_manager->guard_params.enabled;
++    fastlivo_backend::Observability status;
++    std::array<double, 3> body_axis{};
++    if (enabled) {
++        status.is_degenerate = guard.is_degenerate;
++        const auto &v = guard.eigenvectors;
++        V3D direction = V3D::Zero();
++        if (guard.selected_count) {
++            direction = V3D(v[18], v[24], v[30]);
++            if (direction.norm() < 1e-6)
++                direction = _state.rot_end * V3D(v[0], v[6], v[12]);
++            direction.normalize();
++        }
++        status.weak_direction_odom = {direction.x(), direction.y(), direction.z()};
++        // 导出弱向敏感支撑的里程计系细体素。限制候选数量，避免前端发布时扫描整云。
++        if (guard.is_degenerate) {
++            const auto &rows = voxelmap_manager->ptpl_list_;
++            const size_t n = std::min<size_t>(rows.size(), 256);
++            for (size_t i = 0; i < n && status.fine_count < status.fine_voxel_keys.size(); ++i) {
++                const auto &p = rows[i * rows.size() / n];
++                const V3D lever = extR * p.point_b_ + extT;
++                const V3D angular = lever.cross(_state.rot_end.transpose() * p.normal_);
++                const double sensitivity = angular.dot(V3D(v[0],v[6],v[12])) / voxelmap_manager->guard_length
++                                         + p.normal_.dot(V3D(v[18],v[24],v[30]));
++                if (std::abs(sensitivity) < 0.25)
++                    continue;
++                std::array<int64_t,3> key{};
++                for (int j = 0; j < 3; ++j)
++                    key[j] = int64_t(std::floor(p.center_[j] / 0.125));
++                auto begin = status.fine_voxel_keys.begin(), end = begin + status.fine_count;
++                if (std::find(begin, end, key) == end)
++                    status.fine_voxel_keys[status.fine_count++] = key;
++            }
++        }
++        const V3D axis = _state.rot_end.transpose() * direction;
++        body_axis = {axis.x(), axis.y(), axis.z()};
++    }
++    backend_snapshots->on_lio_with_rays(
++        stamp_ns, backend_transform(_state.rot_end, _state.pos_end),
++        backend_transform(extR, extT), slam_mode_ == LIVO,
++        feats_down_body->size(), reader,
++        [this](size_t i) noexcept {
++            return static_cast<int32_t>(feats_down_body->points[i].curvature * 1e6f);
++        },
++        _state.inv_expo_time, slam_mode_ == LIVO,
++        enabled ? guard.eigenvalues[0] : -1., body_axis, enabled ? &status : nullptr);
+ }
+ void LIVMapper::backendVioSnapshot(bool updated) {
+     if (!backend_snapshots)

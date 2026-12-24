@@ -7,14 +7,16 @@ from enum import Enum
 
 import numpy as np
 
+from ..surface_trust import SurfaceTrust
 
-def _readonly_array(value: np.ndarray, dtype: np.dtype | type, shape: tuple[int, ...] | None = None) -> np.ndarray:
+
+def readonly_array(value: np.ndarray, dtype: np.dtype | type, shape: tuple[int, ...] | None = None) -> np.ndarray:
     """规范化数组 dtype/shape 并设为只读，避免上层原地修改底层事实。"""
-    arr = np.array(value, dtype=dtype, copy=True)
+    arr = np.asarray(value, dtype=dtype)
     if shape is not None and arr.shape != shape:
         raise ValueError(f"期望数组形状 {shape}，实际为 {arr.shape}")
-    arr.setflags(write=False)
-    return arr
+    # 以不可写字节隔离传感器缓冲。直接关闭数组写标志仍允许读者重新开启。
+    return np.frombuffer(arr.tobytes(), dtype=arr.dtype).reshape(arr.shape)
 
 
 def _readonly_unit_vector(value: np.ndarray) -> np.ndarray:
@@ -41,7 +43,11 @@ class RayVerdict(Enum):
 
 @dataclass(frozen=True)
 class RawRayFrame:
-    """前端导出的采集系不可变原始关键帧包。"""
+    """不可变射线帧。时间偏移相对 stamp_ns，已对齐的束保留原始偏移供溯源。
+
+    image_stamp_ns 是原始图像消息时间，exposure_stamp_ns 是校正后的曝光时刻。
+    source_indices 只索引本次采样前的输入切片，不能用来索引体素质心。
+    """
 
     frame_id: int
     stamp_ns: int
@@ -56,28 +62,51 @@ class RawRayFrame:
     exposure_b: float = 0.0
     degeneracy_min_eigen: float | None = None
     degeneracy_axis_body: tuple[float, float, float] | None = None
+    image_stamp_ns: int | None = None
+    exposure_stamp_ns: int | None = None
+    source_indices: np.ndarray | None = None
+    source_count: int | None = None
+    ray_source: str = "sensor"
 
     def __post_init__(self) -> None:
         if not self.submap_id:
             raise ValueError("submap_id 不能为空")
-        t_ob = _readonly_array(self.T_odom_body, np.float64, (4, 4))
-        t_bl = _readonly_array(self.T_body_lidar, np.float64, (4, 4))
-        pts = _readonly_array(self.points_lidar, np.float32)
+        t_ob = readonly_array(self.T_odom_body, np.float64, (4, 4))
+        t_bl = readonly_array(self.T_body_lidar, np.float64, (4, 4))
+        pts = readonly_array(self.points_lidar, np.float32)
         if pts.ndim != 2 or pts.shape[1] != 3:
             raise ValueError(f"points_lidar 形状必须为 (N, 3)，实际为 {pts.shape}")
-        origins = _readonly_array(self.ray_origins_lidar, np.float32)
+        origins = readonly_array(self.ray_origins_lidar, np.float32)
         if origins.shape not in ((3,), (pts.shape[0], 3)):
             raise ValueError(
                 f"ray_origins_lidar 形状必须为 (3,) 或 ({pts.shape[0]}, 3)，实际为 {origins.shape}"
             )
         offsets: np.ndarray | None = None
         if self.point_time_offsets_ns is not None:
-            offsets = _readonly_array(self.point_time_offsets_ns, np.int64, (pts.shape[0],))
+            offsets = readonly_array(self.point_time_offsets_ns, np.int64, (pts.shape[0],))
+        if self.ray_source not in ("sensor", "deskewed", "snapshot_centroids"):
+            raise ValueError("未知的射线来源")
+        if self.ray_source == "deskewed" and (origins.shape != pts.shape or offsets is None):
+            raise ValueError("对齐后的射线必须保留逐束原点和时间")
+        if self.exposure_stamp_ns is not None and self.exposure_stamp_ns != self.stamp_ns:
+            raise ValueError("配对射线的参考时间必须与曝光时刻一致")
+        if self.source_indices is not None:
+            indices = readonly_array(self.source_indices, np.int64, (len(pts),))
+            if (self.source_count is None or self.source_count < len(pts)
+                    or (len(pts) and (indices[0] < 0 or indices[-1] >= self.source_count))
+                    or np.any(indices[1:] <= indices[:-1])):
+                raise ValueError("源点序号必须在输入切片内严格递增")
+            object.__setattr__(self, "source_indices", indices)
         object.__setattr__(self, "T_odom_body", t_ob)
         object.__setattr__(self, "T_body_lidar", t_bl)
         object.__setattr__(self, "points_lidar", pts)
         object.__setattr__(self, "ray_origins_lidar", origins)
         object.__setattr__(self, "point_time_offsets_ns", offsets)
+
+    @property
+    def beam_offsets_ns(self) -> np.ndarray | None:
+        """供目标自身运动补偿使用。旧快照的质心字段只供原样回读。"""
+        return None if self.ray_source == "snapshot_centroids" else self.point_time_offsets_ns
 
 
 @dataclass
@@ -121,15 +150,17 @@ class SurfaceElement:
     visual_point_ids: tuple[int, ...] = ()
     semantic_movability_prior: str | None = None
     active: bool = True
+    trust: SurfaceTrust = SurfaceTrust.UNKNOWN
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "trust", SurfaceTrust(self.trust))
         if not self.submap_id:
             raise ValueError("submap_id 不能为空")
         if self.radius <= 0.0 or not np.isfinite(self.radius):
             raise ValueError("表面半径必须为有限正数")
-        object.__setattr__(self, "center", _readonly_array(self.center, np.float64, (3,)))
+        object.__setattr__(self, "center", readonly_array(self.center, np.float64, (3,)))
         object.__setattr__(self, "normal", _readonly_unit_vector(self.normal))
-        object.__setattr__(self, "covariance", _readonly_array(self.covariance, np.float64, (3, 3)))
+        object.__setattr__(self, "covariance", readonly_array(self.covariance, np.float64, (3, 3)))
         object.__setattr__(self, "source_frames", tuple(dict.fromkeys(int(f) for f in self.source_frames)))
         object.__setattr__(self, "visual_point_ids", tuple(dict.fromkeys(int(v) for v in self.visual_point_ids)))
 
@@ -146,17 +177,27 @@ class VisualPatchRef:
     valid: bool = True
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "local_pos", _readonly_array(self.local_pos, np.float64, (3,)))
+        object.__setattr__(self, "local_pos", readonly_array(self.local_pos, np.float64, (3,)))
 
 
 @dataclass(frozen=True)
 class DegeneracyStatus:
-    """底层 SLAM 向上层规划/Agent 输出的只读退化状态快照。"""
+    """同一激光时刻的可观测性。弱轴与细体素均在里程计系，零向量表示无约束。
+
+    体素键按坐标除以边长向下取整。无细体素信息的旧调用仍可只给前四项。
+    """
 
     stamp_ns: int
     min_eigenvalue: float
     weak_direction_odom: tuple[float, float, float]
     is_degenerate: bool
+    fine_voxel_keys: tuple[tuple[int, int, int], ...] = ()
+    fine_voxel_size_m: float | None = None
+
+    def __post_init__(self) -> None:
+        """冻结嵌套容器，避免发布后外部仍能修改方向或体素键。"""
+        object.__setattr__(self, "weak_direction_odom", tuple(self.weak_direction_odom))
+        object.__setattr__(self, "fine_voxel_keys", tuple(tuple(key) for key in self.fine_voxel_keys))
 
 
 @dataclass(frozen=True)
@@ -184,12 +225,12 @@ class ReanchorProposal:
     covariance_19x19: np.ndarray
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "T_odom_body", _readonly_array(self.T_odom_body, np.float64, (4, 4)))
-        object.__setattr__(self, "velocity_odom", _readonly_array(self.velocity_odom, np.float64, (3,)))
-        object.__setattr__(self, "bg", _readonly_array(self.bg, np.float64, (3,)))
-        object.__setattr__(self, "ba", _readonly_array(self.ba, np.float64, (3,)))
-        object.__setattr__(self, "gravity_odom", _readonly_array(self.gravity_odom, np.float64, (3,)))
-        object.__setattr__(self, "covariance_19x19", _readonly_array(self.covariance_19x19, np.float64, (19, 19)))
+        object.__setattr__(self, "T_odom_body", readonly_array(self.T_odom_body, np.float64, (4, 4)))
+        object.__setattr__(self, "velocity_odom", readonly_array(self.velocity_odom, np.float64, (3,)))
+        object.__setattr__(self, "bg", readonly_array(self.bg, np.float64, (3,)))
+        object.__setattr__(self, "ba", readonly_array(self.ba, np.float64, (3,)))
+        object.__setattr__(self, "gravity_odom", readonly_array(self.gravity_odom, np.float64, (3,)))
+        object.__setattr__(self, "covariance_19x19", readonly_array(self.covariance_19x19, np.float64, (19, 19)))
 
 
 @dataclass(frozen=True)

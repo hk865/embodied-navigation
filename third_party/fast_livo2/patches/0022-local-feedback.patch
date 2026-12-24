@@ -1,0 +1,415 @@
+--- /dev/null
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/local_feedback.hpp
+@@ -0,0 +1,375 @@
++#pragma once
++
++#include "fast_livo2_core/core/LIVMapper.h"
++#include "midterm_hot_swap.hpp"
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <memory>
++#include <set>
++#include <tuple>
++#include <unordered_set>
++
++namespace fastlivo_backend {
++
++// 回放的单一所有者在同一曝光处理完毕后准备、提交。仅替换有新旧平面证据的根，
++// 不向活表插入新键，不交换整图，不触碰滤波器。准备、旧对象析构与提交分开计时。
++class LocalFeedback {
++    using Key = VOXEL_LOCATION;
++    using Tree = VoxelOctoTree;
++    using Delta = HotSwapDelta<Key, Tree *>;
++    static constexpr size_t budget = 128;
++    uint64_t revision_ = 0, stamp_ = 0, issued_ = 0, latest_ = 0;
++
++    struct Change {
++        Key voxel;
++        Tree *previous;
++        Tree **replacement;
++        double score;
++        size_t coarse_slot = 0;
++    };
++
++    struct VisualPatchRef {
++        int64_t visual_point_id;
++        int64_t surface_id, bound_id;
++        int host_frame_id;
++        uint64_t pose_seq;
++        Key voxel, visual_key;
++        VisualPoint *point;
++    };
++
++    struct Bucket {
++        Key key;
++        VOXEL_POINTS *owner;
++        std::vector<VisualPoint *> before, kept;
++    };
++
++  public:
++    // 原生激光用浮点除法再对负数减一取整。视觉插入另用固定半米格，不能混用二者。
++    static Key lidarKey(const V3D &p, float width) {
++        auto index = [width](double v) {
++            float x = v / width;
++            return static_cast<int64_t>(x < 0 ? x - 1.f : x);
++        };
++        return {index(p.x()), index(p.y()), index(p.z())};
++    }
++
++    // 掩码按原始激光束排列。即使前端已压缩点列，也要用原始束和当前原生位姿定位污染根。
++    static std::unordered_set<Key> dynamicRoots(const LIVMapper &mapper) {
++        std::unordered_set<Key> roots;
++        if (!mapper.midterm_dynamic_enable_) return roots;
++        const auto &mask = mapper.midterm_dynamic_mask_;
++        const float width = mapper.voxelmap_manager->config_setting_.max_voxel_size_;
++        for (size_t i = 0; i < mask.size(); ++i) {
++            if (!mask[i]) continue;
++            const V3D p = Eigen::Map<const Eigen::Vector3f>(mapper.midterm_pts_lidar_.data()+3*i).cast<double>();
++            const V3D body = mapper.extR*p + mapper.extT;
++            roots.insert(lidarKey(mapper._state.rot_end*body + mapper._state.pos_end, width));
++        }
++        return roots;
++    }
++
++  private:
++    // 比较同一物理平面的法向偏移和合并中心标准差。保留更密的旧根和全部分裂树。
++    static double gain(const VoxelPlane &old, const VoxelPlane &fresh,
++                       const std::vector<V3D> &held) {
++        if (!old.is_plane_ || !fresh.is_plane_ || fresh.points_size_ < old.points_size_ ||
++            std::abs(old.normal_.dot(fresh.normal_)) < .9 ||
++            !old.plane_var_.allFinite() || !fresh.plane_var_.allFinite())
++            return 0;
++        const M3D covariance = old.plane_var_.bottomRightCorner<3, 3>() +
++                               fresh.plane_var_.bottomRightCorner<3, 3>();
++        const double variance = old.normal_.dot(covariance * old.normal_);
++        const double offset = old.normal_.dot(fresh.center_ - old.center_);
++        if (!(variance > 0 && offset * offset > variance)) return 0;
++        // 当前整扫只做面元拟合的留出检验。重叠区采用原生点面支持的三倍半径，
++        // 同一批查询下应降低均方误差，避免优先替换几何冲突最大的旧面。
++        double improvement = 0;
++        int count = 0;
++        for (const auto &p : held) {
++            const V3D a = p - old.center_, b = p - fresh.center_;
++            const double x = old.normal_.dot(a), y = fresh.normal_.dot(b);
++            if (a.squaredNorm()-x*x > 9*old.radius_*old.radius_ ||
++                b.squaredNorm()-y*y > 9*fresh.radius_*fresh.radius_) continue;
++            improvement += x*x - y*y;
++            ++count;
++        }
++        // 与局部平面 BA 相同，单帧至少六个共面观测。
++        return count >= 6 ? improvement/count : 0;
++    }
++
++    static bool supports(const VoxelPlane &plane, const VisualPoint &point, double sigmas) {
++        const V3D d = point.pos_ - plane.center_;
++        Eigen::Matrix<double, 6, 1> j;
++        j << d, -plane.normal_;
++        const double variance = j.dot(plane.plane_var_ * j) +
++                                plane.normal_.dot(point.covariance_ * plane.normal_);
++        const double distance = plane.normal_.dot(d);
++        return d.squaredNorm() - distance * distance <= 9 * plane.radius_ * plane.radius_ &&
++               distance * distance <= sigmas * sigmas * variance;
++    }
++
++    static int host(const VisualPoint &point) {
++        // 实际参考可随视角切换。尚未选择时才用该点最早的宿主。
++        return point.has_ref_patch_ && point.ref_patch ? point.ref_patch->id_ : point.obs_.back()->id_;
++    }
++
++    static bool completed(const LIVMapper &m, uint64_t stamp) {
++        const auto &p = m.pending_pair;
++        return p.phase == PendingLivoPair::Retired && p.outcome == PendingLivoPair::VioCompleted &&
++               p.source_stamp_valid && p.source_stamp_ns == stamp;
++    }
++
++  public:
++    struct Receipt {
++        bool applied = false, empty = false;
++        uint64_t swap_ns = 0, pose_seq = 0;
++        size_t voxels = 0, visual_voxels = 0, invalidated = 0, preserved = 0;
++    };
++
++    class Buffer {
++        friend class LocalFeedback;
++        const LocalFeedback *producer = nullptr;
++        const LIVMapper *owner = nullptr;
++        uint64_t stamp = 0, revision = 0, issued = 0, pair = 0;
++        bool committed = false;
++        VoxelMapManager candidate;
++        HotSwapChannel<Key, Tree *> channel;
++        std::vector<Change> changes;
++        std::vector<Bucket> buckets;
++        std::vector<Tree *> retired;
++        std::vector<VisualPatchRef> refs;
++        std::vector<int64_t> invalidated_ids;
++        std::vector<VisualPoint *> grid;
++        std::unique_ptr<SubSparseMap> matches;
++        size_t preserved = 0;
++      public:
++        ~Buffer() {
++            for (auto &entry : candidate.voxel_map_)
++                delete entry.second;
++            if (committed)
++                for (const auto &ref : refs)
++                    delete ref.point;
++        }
++    };
++
++  private:
++    // 激光可借邻根关联。按宿主反查视觉桶，仅未绑定的历史点按原生激光键回退。
++    static bool bindVisual(Buffer &b, const VIOManager &camera, Delta &delta) {
++        const float width = b.candidate.config_setting_.max_voxel_size_;
++        std::unordered_map<Key, const Change *> changed;
++        std::unordered_map<int64_t, const Change *> by_surface;
++        std::set<std::array<int64_t, 3>> nearby;
++        for (const auto &c : b.changes) {
++            changed.emplace(c.voxel, &c);
++            const auto id = c.previous->plane_ptr_->id_;
++            by_surface.emplace(id, &c);
++            camera.surface_index_.for_each_bucket(id, [&](const Key &key) {
++                nearby.insert({key.x, key.y, key.z});
++            });
++            const auto begin = [width](int64_t i) { return int64_t(std::floor(i * width * 2)); };
++            const auto &k = c.voxel;
++            for (auto x = begin(k.x) - 1; x <= begin(k.x + 1); ++x)
++                for (auto y = begin(k.y) - 1; y <= begin(k.y + 1); ++y)
++                    for (auto z = begin(k.z) - 1; z <= begin(k.z + 1); ++z)
++                        nearby.insert({x, y, z});
++        }
++        std::unordered_set<VisualPoint *> removed;
++        for (const auto &v : nearby) {
++            const Key key(v[0], v[1], v[2]);
++            auto entry = camera.feat_map.find(key);
++            if (entry == camera.feat_map.end()) continue;
++            Bucket edit{key, entry->second, entry->second->voxel_points, {}};
++            for (auto *point : edit.before) {
++                const auto bound = point->host_surface_id_;
++                const Change *match = nullptr;
++                if (bound >= 0) {
++                    const auto hit = by_surface.find(bound);
++                    if (hit != by_surface.end()) match = hit->second;
++                } else {
++                    const auto hit = changed.find(lidarKey(point->pos_, width));
++                    if (hit != changed.end()) match = hit->second;
++                }
++                if (match) {
++                    const auto &c = *match;
++                    const auto &old = *c.previous->plane_ptr_;
++                    const auto &fresh = *(*c.replacement)->plane_ptr_;
++                    const double sigmas = b.candidate.config_setting_.sigma_num_;
++                    // 仅清退宿主从可解释变为不可解释的观测，邻面和仍有效的历史特征保留。
++                    if (supports(old, *point, sigmas) && !supports(fresh, *point, sigmas)) {
++                        const int64_t id = static_cast<int64_t>(b.refs.size());
++                        if (point->obs_.empty() || !removed.insert(point).second) return false;
++                        b.refs.push_back({id, old.id_, bound, host(*point), b.revision, c.voxel, key, point});
++                        delta.invalidated_visual_ids.push_back(id);
++                        continue;
++                    }
++                    ++b.preserved;
++                }
++                edit.kept.push_back(point);
++            }
++            if (edit.kept.size() != edit.before.size()) b.buckets.push_back(std::move(edit));
++        }
++        if (removed.empty()) return true;
++        b.grid = camera.retrieve_voxel_points;
++        for (auto &p : b.grid)
++            if (removed.count(p)) p = nullptr;
++        // 只迁移仍有效的当前帧残差和对应引用，各并行数组按同一索引裁剪。
++        b.matches = std::make_unique<SubSparseMap>();
++        auto &dst = *b.matches;
++        const auto &src = *camera.visual_submap;
++        const size_t n = src.voxel_points.size();
++        if (n != src.propa_errors.size() || n != src.errors.size() || n != src.warp_patch.size() ||
++            n != src.search_levels.size() || n != src.inv_expo_list.size()) return false;
++        dst.add_from_voxel_map = src.add_from_voxel_map;
++        for (size_t i = 0; i < src.voxel_points.size(); ++i) {
++            if (removed.count(src.voxel_points[i])) continue;
++            dst.voxel_points.push_back(src.voxel_points[i]);
++            dst.propa_errors.push_back(src.propa_errors.at(i));
++            dst.errors.push_back(src.errors.at(i));
++            dst.warp_patch.push_back(src.warp_patch.at(i));
++            dst.search_levels.push_back(src.search_levels.at(i));
++            dst.inv_expo_list.push_back(src.inv_expo_list.at(i));
++        }
++        return true;
++    }
++
++  public:
++    std::unique_ptr<Buffer> prepare(const LIVMapper &mapper, uint64_t stamp,
++            const std::vector<pointWithVar> &points, uint64_t pose_revision,
++            const std::vector<V3D> &current) {
++        auto result = std::make_unique<Buffer>();
++        auto &b = *result;
++        if (stamp <= stamp_ || pose_revision <= latest_ || !completed(mapper, stamp) ||
++            points.empty() || !mapper.vio_manager->visual_submap)
++            return result;
++        const auto &live = *mapper.voxelmap_manager;
++        b.stamp = stamp;
++        b.revision = pose_revision;
++        b.pair = mapper.pending_pair.sequence;
++        b.candidate.config_setting_ = live.config_setting_;
++        const auto blocked = dynamicRoots(mapper);
++        if (blocked.empty()) {
++            b.candidate.UpdateVoxelMap(points);
++        } else {
++            // 留出帧的动态面不允许由历史点重建，即使历史上该格曾多帧复见。
++            std::vector<pointWithVar> retained;
++            retained.reserve(points.size());
++            for (const auto &p : points)
++                if (!blocked.count(lidarKey(p.point_w, live.config_setting_.max_voxel_size_)))
++                    retained.push_back(p);
++            b.candidate.UpdateVoxelMap(retained);
++        }
++        std::unordered_map<Key, std::vector<V3D>> held;
++        for (const auto &p : current)
++            held[lidarKey(p, live.config_setting_.max_voxel_size_)].push_back(p);
++        for (auto &entry : b.candidate.voxel_map_) {
++            const auto found = live.voxel_map_.find(entry.first);
++            if (found == live.voxel_map_.end()) continue;
++            const auto test = held.find(entry.first);
++            if (test == held.end()) continue;
++            const double s = gain(*found->second->plane_ptr_, *entry.second->plane_ptr_, test->second);
++            if (s > 0) b.changes.push_back({entry.first, found->second, &entry.second, s});
++        }
++        std::sort(b.changes.begin(), b.changes.end(), [](const Change &a, const Change &d) {
++            if (a.score != d.score) return a.score > d.score;
++            return std::tie(a.voxel.x, a.voxel.y, a.voxel.z) < std::tie(d.voxel.x, d.voxel.y, d.voxel.z);
++        });
++        if (b.changes.size() > budget) b.changes.resize(budget);
++        Delta delta;
++        delta.pose_seq = pose_revision;
++        delta.stamp_ns = stamp;
++        for (auto &c : b.changes) {
++            // 粗索引借用了原树指针，准备时只记录槽号，提交时在同一帧内再次校验。
++            const auto chunk = live.coarse_chunks_.find(VoxelMapManager::make_chunk_key(c.voxel));
++            if (chunk == live.coarse_chunks_.end()) return result;
++            const auto &slots = chunk->second;
++            const auto slot = std::find_if(slots.begin(), slots.end(), [&](const auto &e) {
++                return e.root_key == c.voxel && e.node == c.previous;
++            });
++            if (slot == slots.end()) return result;
++            c.coarse_slot = static_cast<size_t>(slot - slots.begin());
++            // 经法向和留出校验的同面复拟合沿用身份，保留视觉绑定和占据历史。
++            (*c.replacement)->plane_ptr_->id_ = c.previous->plane_ptr_->id_;
++            delta.replacements.emplace_back(c.voxel, *c.replacement);
++        }
++        if (!bindVisual(b, *mapper.vio_manager, delta)) return result;
++        b.retired.reserve(b.changes.size());
++        b.channel.publish_delta(std::move(delta));
++        b.producer = this;
++        b.owner = &mapper;
++        b.issued = ++issued_;
++        latest_ = pose_revision;
++        return result;
++    }
++
++    Receipt commit(LIVMapper &mapper, uint64_t stamp, std::unique_ptr<Buffer> &&prepared) {
++        const auto start = std::chrono::steady_clock::now();
++        if (!prepared || prepared->producer != this || prepared->owner != &mapper ||
++            prepared->issued != issued_ || prepared->stamp != stamp || stamp <= stamp_ ||
++            prepared->revision <= revision_ || !completed(mapper, stamp) ||
++            prepared->pair != mapper.pending_pair.sequence || prepared->committed)
++            return {};
++        auto &b = *prepared;
++        auto &live = mapper.voxelmap_manager->voxel_map_;
++        auto &camera = *mapper.vio_manager;
++        auto &chunks = mapper.voxelmap_manager->coarse_chunks_;
++        for (const auto &c : b.changes) {
++            auto it = live.find(c.voxel);
++            if (it == live.end() || it->second != c.previous) return {};
++            auto chunk = chunks.find(VoxelMapManager::make_chunk_key(c.voxel));
++            if (chunk == chunks.end() || c.coarse_slot >= chunk->second.size() ||
++                chunk->second[c.coarse_slot].node != c.previous) return {};
++        }
++        for (const auto &e : b.buckets) {
++            auto it = camera.feat_map.find(e.key);
++            if (it == camera.feat_map.end() || it->second != e.owner ||
++                it->second->voxel_points != e.before)
++                return {};
++        }
++        for (const auto &ref : b.refs) {
++            if (ref.point->obs_.empty() || ref.pose_seq != b.revision || host(*ref.point) != ref.host_frame_id ||
++                ref.point->host_surface_id_ != ref.bound_id ||
++                live.at(ref.voxel)->plane_ptr_->id_ != ref.surface_id)
++                return {};
++        }
++        Receipt receipt;
++        // 所有权预检结束。通道只替换既存键，退役数组已预留容量，以下操作不分配节点。
++        if (!b.channel.consume_at_frame_boundary(live, b.retired, b.invalidated_ids, &receipt.pose_seq))
++            return {};
++        if (!b.retired.empty()) mapper.midterm_active_planes_.clear();
++        for (size_t i = 0; i < b.retired.size(); ++i) {
++            const auto &c = b.changes[i];
++            chunks.at(VoxelMapManager::make_chunk_key(c.voxel))[c.coarse_slot].node = *c.replacement;
++            *c.replacement = b.retired[i];
++        }
++        for (auto &e : b.buckets) {
++            e.owner->voxel_points.swap(e.kept);
++            e.owner->count = static_cast<int>(e.owner->voxel_points.size());
++        }
++        if (b.matches) {
++            camera.retrieve_voxel_points.swap(b.grid);
++            b.matches.reset(std::exchange(camera.visual_submap, b.matches.release()));
++            camera.total_points = static_cast<int>(camera.visual_submap->voxel_points.size());
++            camera.has_ref_patch_cache = false;
++            for (const auto id : b.invalidated_ids) {
++                const auto &ref = b.refs[id];
++                camera.surface_index_.unbind(ref.point->host_surface_id_, ref.visual_key);
++                camera.diagnostic_point_ids_.erase(ref.point);
++            }
++        }
++        b.committed = true;
++        revision_ = receipt.pose_seq;
++        stamp_ = stamp;
++        receipt.empty = b.changes.empty();
++        receipt.applied = !receipt.empty;
++        receipt.voxels = b.changes.size();
++        receipt.visual_voxels = b.buckets.size();
++        receipt.invalidated = b.invalidated_ids.size();
++        receipt.preserved = b.preserved;
++        receipt.swap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - start).count();
++        return receipt;
++    }
++};
++
++} // 命名空间 fastlivo_backend
+--- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/surface_lifecycle.h
++++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/surface_lifecycle.h
+@@ -49,9 +49,16 @@
+     std::unordered_map<int64_t, std::vector<Bucket>> hosts_;
+
+   public:
+-    void bind(int64_t &host, const Key &key, int64_t id) {
+-        if (id == host || id < 0)
+-            return;
++    // 只开放桶键，索引所有权和各桶引用计数由此类维护。
++    template <class Visit>
++    void for_each_bucket(int64_t id, Visit visit) const {
++        auto it = hosts_.find(id);
++        if (it != hosts_.end())
++            for (const auto &bucket : it->second) visit(bucket.key);
++    }
++
++    // 热换确认删除时才显式撤销反索引。普通观测未匹配到宿主时保留历史绑定。
++    void unbind(int64_t &host, const Key &key) {
+         if (host >= 0) {
+             auto old = hosts_.find(host);
+             auto &buckets = old->second;
+@@ -61,7 +68,14 @@
+                 buckets.erase(it);
+             if (buckets.empty())
+                 hosts_.erase(old);
++            host = -1;
+         }
++    }
++
++    void bind(int64_t &host, const Key &key, int64_t id) {
++        if (id == host || id < 0)
++            return;
++        unbind(host, key);
+         host = id;
+         auto &buckets = hosts_[id];
+         auto it = std::find_if(buckets.begin(), buckets.end(),

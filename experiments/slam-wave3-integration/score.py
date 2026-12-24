@@ -1,0 +1,166 @@
+"""核对同输入的相机和惯导时间轴、修订和留出热换。首发与末次局部修订分开评分。"""
+
+import argparse
+from pathlib import Path
+import re
+import struct
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from embodied_navigation.common.runtime_io import load_json, sha256_file
+from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
+from embodied_navigation.localization_mapping.continuous_surface.continuity import MotionContinuity
+from embodied_navigation.localization_mapping.midterm_map.stream_metrics import (
+    MAX_AGE_NS, TRACKING, check_stream, poses, stats,
+)
+from m3dgr_metrics import Reference
+from matrix import CASES, save
+
+
+def final_poses(t, online, updates):
+    """每个关键帧取最后一次优化结果，向非关键帧插值其相对首发的左修正量。"""
+    keys, last = np.unique(updates[::-1, 1].astype(np.int64), return_index=True)
+    np.testing.assert_array_equal(keys, t[::5])
+    revised = poses(updates[::-1][last, 2:].astype(float))
+    delta = revised @ np.linalg.inv(online[::5])
+    clock = (t - t[0]) * 1e-9
+    corrections = TruthTrajectory(clock[::5], delta[:, :3, 3], Rotation.from_matrix(delta[:, :3, :3]))
+    final = corrections.interpolate(np.minimum(clock, clock[::5][-1])) @ online
+    np.testing.assert_allclose(final[::5], revised, atol=1e-9, rtol=0)
+    return final
+
+
+def sensor_times(source, meta):
+    """从锁定的输入流重新取得原始头戳，不能把各臂同时丢掉的帧当作完整。"""
+    path = source / "input.bin"
+    if sha256_file(path) != meta["input_sha256"]:
+        raise ValueError("测量流与回放收据不符")
+    parsed = {kind: [] for kind in meta["counts"]}
+    with path.open("rb") as stream:
+        while header := stream.read(13):
+            kind, stamp, size = struct.unpack("<cQI", header)
+            parsed[kind.decode()].append(stamp)
+            stream.seek(size, 1)
+        assert stream.tell() == path.stat().st_size
+    assert {k: len(v) for k, v in parsed.items()} == meta["counts"]
+    return {k: np.asarray(v, dtype=np.int64) for k, v in parsed.items()}
+
+
+def read_case(path, case, sensors, reference):
+    """核验产物摘要和同戳配对，基线不执行 BA，最终位姿等于首发。"""
+    receipt = load_json(path / "receipt.json")
+    assert receipt["returncode"] == 0 and receipt["config_sha256"] == sha256_file(path / "config.yaml")
+    for name, expected in receipt["files"].items():
+        if sha256_file(path / name) != expected:
+            raise ValueError(f"回放后产物已变更 {path / name}")
+    match = re.search(r"回放完成 (\d+) (\d+) (\d+) (\d+) (\d+)", (path / "run.log").read_text())
+    imu, scans, images, frames, keys = map(int, match.groups())
+    assert {k: len(v) for k, v in sensors.items()} == dict(I=imu, O=scans, C=images)
+    rows = np.loadtxt(path / "online.txt", dtype=str)
+    t = rows[:, 0].astype(np.int64)
+    assert len(t) == frames
+    first_camera = int(np.searchsorted(sensors["C"], t[0]))
+    np.testing.assert_array_equal(t, sensors["C"][first_camera:first_camera+frames])
+    data = rows[:, 1:].astype(float)
+    online, correction, live = [poses(data[:, i:i+7]) for i in (0, 7, 14)]
+    np.testing.assert_allclose(online, correction @ live, atol=1e-8, rtol=0)
+    time = np.genfromtxt(path / "frames.txt", names=True, dtype=None, encoding="utf-8")
+    np.testing.assert_array_equal(time["stamp"], t)
+    metrics = {name: int(time[name].sum()) for name in ("mask", "degenerate", "damped", "visual", "wheel")}
+    metrics.update(frame_ms=stats(time["ms"]), mean_ms=float(time["ms"].mean()),
+                   images=frames, visual_updates=int(data[:, -1].sum()), startup_images=first_camera,
+                   tail_images=images-first_camera-frames,
+                   revisions=receipt["revisions"], swaps=0, swap_us=None, first_swap=None)
+    final, events = online, None
+    if case not in ("native", "guard_only"):
+        events = np.genfromtxt(path / "events.txt", names=True, dtype=None, encoding="utf-8")
+        updates = np.loadtxt(path / "revisions.txt", dtype=str)
+        dates = updates[:, :2].astype(np.int64)
+        assert np.all(dates[:, 1] <= dates[:, 0]) and len(np.unique(dates, axis=0)) == len(dates)
+        issue, count = np.unique(dates[:, 0], return_counts=True)
+        np.testing.assert_array_equal(issue, t[::5])
+        np.testing.assert_array_equal(count, np.minimum(np.arange(1, keys+1), 10))
+        np.testing.assert_array_equal(events["count"], count)
+        np.testing.assert_array_equal(events["stamp"], issue)
+        first = dates[:, 0] == dates[:, 1]
+        np.testing.assert_allclose(poses(updates[first, 2:].astype(float)), online[::5], atol=1e-8, rtol=0)
+        final = final_poses(t, online, updates)
+        swapped = events["swap_ns"] > 0
+        assert not events["reanchored"].any() and events["resident"].max() <= 37
+        assert np.all((events["voxels"] > 0) == swapped) and events["voxels"].max() <= 128
+        assert np.all(events["permit"][swapped]) and np.all((np.flatnonzero(swapped)+1) % 4 == 0)
+        np.testing.assert_array_equal(events["applied_revision"][swapped], events["pose_revision"][swapped])
+        assert receipt["revisions"] == events["retained"].sum()
+        metrics.update(swaps=int(swapped.sum()), roots=int(events["voxels"].sum()),
+                       max_roots=int(events["voxels"].max()), invalidated=int(events["invalidated"].sum()),
+                       first_swap=int(np.flatnonzero(swapped)[0]*5) if swapped.any() else None,
+                       swap_us=stats(events["swap_ns"][swapped]/1000), key_ms=stats(events["total_ms"]),
+                       attempts=int(np.count_nonzero(events["prepare_ms"])),
+                       prepare_ms=stats(events["prepare_ms"][events["prepare_ms"] > 0]),
+                       retire_ms=stats(events["retire_ms"][events["prepare_ms"] > 0]),
+                       points=int(events["dynamic_points"].sum()), surfaces=int(events["dynamic_surface_points"].sum()))
+    else:
+        assert keys == receipt["revisions"] == 0
+    stamps, smooth, _, stream = check_stream(path, t, live, correction, events)
+    if case == "combined":
+        # 用连续面模块本身独立重放，检查惯性系、旋转乘法顺序与断流重启的约定。
+        data_imu = np.loadtxt(path / "tracking.txt", dtype=TRACKING)["data"]
+        continuity = MotionContinuity()
+        expected = np.empty_like(smooth)
+        for i, target in enumerate(poses(data_imu[:, 7:14])):
+            if i and stamps[i] - stamps[i-1] > MAX_AGE_NS:
+                continuity = MotionContinuity()
+            expected[i] = continuity.step(int(stamps[i]), data_imu[i, 24:], target, data_imu[i, 21:24])
+        np.testing.assert_allclose(expected, smooth, atol=1e-8, rtol=0)
+        stream["continuity_max_abs"] = float(np.max(np.abs(expected - smooth)))
+    np.testing.assert_array_equal(stamps, sensors["I"][-len(stamps):])
+    metrics.update(stream=stream, startup_imu=imu-len(stamps))
+
+    def score(trajectory):
+        return reference.score(t, trajectory[:, :3, 3], trajectory[:, :3, :3])
+
+    return live, dict(online=score(online), final=score(final), raw=score(live), runtime=metrics)
+
+
+def evaluate(root, paired=None):
+    """计算单序列四格，复跑另存，不覆盖首轮。"""
+    meta = load_json(root / "manifest.json")
+    if not __debug__ or meta["state"] != "complete":
+        raise ValueError("需要完整矩阵和启用断言的解释器")
+    source = Path(meta["source"])
+    reference = Reference(source)
+    sensors = sensor_times(source, meta["inputs"])
+    result = {}
+    repeat = load_json(paired / "matched.json") if paired else {}
+    controls = (root / "guard_only").is_dir()
+    for case in (("guard_only",) if controls else CASES):
+        path = paired / str(repeat["attempt"]) if repeat.get("case") == case else root / case
+        if path != root / case:
+            assert Path(repeat["original"]) == root.resolve()
+            assert sha256_file(path/"config.yaml") == sha256_file(root/case/"config.yaml")
+        live, record = read_case(path, case, sensors, reference)
+        if controls:
+            result[case] = record
+            continue
+        if case == "native":
+            baseline = live
+        error = np.linalg.norm(live[:, :3, 3] - baseline[:, :3, 3], axis=1)
+        record["runtime"]["prefix_error_m"] = float(error[:16].max())
+        record["runtime"]["first_raw_difference"] = next(iter(np.flatnonzero(error > 0).tolist()), None)
+        if case in ("feedback", "dynamic"):
+            swap = record["runtime"]["first_swap"]
+            record["runtime"]["before_swap_m"] = float(error[:swap+1 if swap is not None else None].max())
+        result[case] = record
+        print(root.name, case, *(record[k]["ate_m"] for k in ("online", "final")),
+              record["online"].get("endpoint_translation_diff_m"), record["runtime"]["swaps"], flush=True)
+    ref = source / ("truth.tum" if reference.rtk else "aruco.txt")
+    save((paired or root) / "scores.json", dict(reference=sha256_file(ref), cases=result))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--paired", type=Path)
+    options = parser.parse_args()
+    evaluate(options.root, options.paired)

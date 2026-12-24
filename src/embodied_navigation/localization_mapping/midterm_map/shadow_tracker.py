@@ -8,13 +8,16 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
+
+from .spherical_occupancy import SphericalCandidateEvidence
+from .types import readonly_array
 
 
 class MotionObservabilityVerdict(Enum):
@@ -67,7 +70,7 @@ class ShadowClusterCandidate:
     continuation_only: bool = False
 
 
-@dataclass
+@dataclass(frozen=True)
 class ShadowEvidence:
     """结构化多维证据向量（避免单标量遗忘 LLR 与未校准卡方确认）。"""
 
@@ -84,7 +87,11 @@ class ShadowEvidence:
     n_eff: float = 0.0
     ever_confirmed_moving: bool = False
     stopped_since_ns: int | None = None
-    birth_surface_refs: list[tuple[int, int]] = field(default_factory=list)
+    birth_surface_refs: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        """跨帧共享的证据只接受不可变的面元引用。"""
+        object.__setattr__(self, "birth_surface_refs", tuple(map(tuple, self.birth_surface_refs)))
 
 
 @dataclass(frozen=True)
@@ -145,6 +152,13 @@ class ShadowTrackSnapshot:
     point_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     occupied_voxel_keys: tuple[tuple[int, int, int], ...] = ()
 
+    def __post_init__(self) -> None:
+        """冻结点序和几何量，不持有输入点列或活动轨迹上的可写数组。"""
+        object.__setattr__(self, "point_indices", readonly_array(self.point_indices, np.int64))
+        for name in ("center", "velocity", "extent_xyz"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, "occupied_voxel_keys", tuple(map(tuple, self.occupied_voxel_keys)))
+
 
 @dataclass(frozen=True)
 class ShadowStepOutput:
@@ -158,6 +172,15 @@ class ShadowStepOutput:
     suppressed_rebirths: int
     point_track_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
     candidate_track_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    stamp_ns: int | None = None
+
+    def __post_init__(self) -> None:
+        """冻结完整点序。空轨迹帧仍保留时戳，不能借用别帧的逐点实例号。"""
+        object.__setattr__(self, "active_snapshots", tuple(self.active_snapshots))
+        for name in ("candidate_mask", "confirmed_delete_mask"):
+            object.__setattr__(self, name, readonly_array(getattr(self, name), bool))
+        for name in ("point_track_ids", "candidate_track_ids"):
+            object.__setattr__(self, name, readonly_array(getattr(self, name), np.int32))
 
 
 def _uniform_subsample(pts: np.ndarray, max_points: int) -> np.ndarray:
@@ -408,14 +431,17 @@ class ShadowMidtermTracker:
 
     @property
     def active_count(self) -> int:
+        """返回当前活跃轨迹数。"""
         return len(self._active)
 
     @property
     def dormant_count(self) -> int:
+        """返回仍在保留期内的休眠轨迹数。"""
         return len(self._dormant)
 
     @property
     def dormant_summaries(self) -> tuple[_DormantSummary, ...]:
+        """按当前顺序取出供重识别使用的休眠轨迹摘要。"""
         return tuple(self._dormant.values())
 
     def moving_predictions(self, stamp_ns: int) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]:
@@ -450,9 +476,9 @@ class ShadowMidtermTracker:
     def _move_to_dormant(self, rec: _ActiveShadowTrack) -> None:
         self._dormant[rec.track_id] = _DormantSummary(
             track_id=rec.track_id,
-            center=rec.center.copy(),
-            velocity=rec.velocity.copy(),
-            extent_xyz=rec.extent_xyz.copy(),
+            center=readonly_array(rec.center, np.float64),
+            velocity=readonly_array(rec.velocity, np.float64),
+            extent_xyz=readonly_array(rec.extent_xyz, np.float64),
             last_seen_ns=rec.last_seen_ns,
             cov_pos_trace=rec.cov_pos_trace,
             ever_confirmed_moving=rec.evidence.ever_confirmed_moving,
@@ -461,17 +487,12 @@ class ShadowMidtermTracker:
         )
         self._enforce_dormant_cap()
 
-    def _append_refs(self, ev: ShadowEvidence, refs: tuple[tuple[int, int], ...]) -> None:
-        if not refs:
-            return
-        seen = set(ev.birth_surface_refs)
-        for ref in refs:
-            if ref not in seen:
-                ev.birth_surface_refs.append(ref)
-                seen.add(ref)
+    def _merged_refs(
+        self, prior: tuple[tuple[int, int], ...], refs: tuple[tuple[int, int], ...],
+    ) -> tuple[tuple[int, int], ...]:
+        """保留首次出现顺序及最新的有界引用，历史快照继续持有旧值。"""
         cap = self.config.max_birth_refs
-        if len(ev.birth_surface_refs) > cap:
-            del ev.birth_surface_refs[:-cap]
+        return tuple(dict.fromkeys(prior + refs))[-cap:] if cap else ()
 
     def _is_motion_consistent(self, rec: _ActiveShadowTrack, unit_dir: np.ndarray) -> bool:
         aligned = 0
@@ -592,8 +613,8 @@ class ShadowMidtermTracker:
                 peak_void_ratio=cl.void_ratio,
                 last_void_ns=ts if cl.void_ratio > 0.0 else 0,
                 n_eff=1.0,
+                birth_surface_refs=self._merged_refs((), cl.surface_refs),
             )
-            self._append_refs(ev, cl.surface_refs)
             self._active[tid] = _ActiveShadowTrack(
                 track_id=tid,
                 lifecycle=ShadowTrackLifecycle.SUSPECT,
@@ -629,7 +650,7 @@ class ShadowMidtermTracker:
                 continue
             cl = candidates[ci]
             candidate_track_ids[cl.point_indices] = tid
-            tid_pts_idx[tid] = cl.point_indices.astype(np.int64, copy=True)
+            tid_pts_idx[tid] = cl.point_indices
             if cl.points.shape[0] > 0:
                 vc = np.unique(np.floor(cl.points / vox_m).astype(np.int64), axis=0)
                 tid_voxels[tid] = tuple((int(r[0]), int(r[1]), int(r[2])) for r in vc.tolist())
@@ -664,6 +685,7 @@ class ShadowMidtermTracker:
             self._suppressed_rebirths,
             point_track_ids=point_track_ids,
             candidate_track_ids=candidate_track_ids,
+            stamp_ns=ts,
         )
 
     def _try_revive_dormant(
@@ -691,9 +713,8 @@ class ShadowMidtermTracker:
             n_eff=1.0,
             ever_confirmed_moving=d.ever_confirmed_moving,
             stopped_since_ns=d.stopped_since_ns,
-            birth_surface_refs=list(d.birth_surface_refs),
+            birth_surface_refs=self._merged_refs(d.birth_surface_refs, cl.surface_refs),
         )
-        self._append_refs(ev, cl.surface_refs)
         self._active[best_tid] = _ActiveShadowTrack(
             track_id=best_tid,
             lifecycle=ShadowTrackLifecycle.SUSPECT,
@@ -729,17 +750,17 @@ class ShadowMidtermTracker:
         # 去重有效观测量：间隔达 min_eff_dt_s 才计 1 次独立观测。
         is_eff_obs = dt_eff_s >= cfg.min_eff_dt_s
         if is_eff_obs:
-            ev.n_eff += 1.0
             rec.last_eff_obs_ns = ts
-        if cl.void_ratio > 0.0 and ts > ev.last_void_ns:
-            ev.void_frames += 1
-            ev.last_void_ns = ts
-            ev.peak_void_ratio = max(ev.peak_void_ratio, cl.void_ratio)
-        ev.assoc_quality = 1.0 / (1.0 + match_cost)
-        self._append_refs(ev, cl.surface_refs)
-
+        new_void = cl.void_ratio > 0.0 and ts > ev.last_void_ns
         est = estimate_observable_cluster_motion(rec.anchor_pts, cl.points, rec.anchor_origin, orig, cfg=cfg)
-        ev.obs_rank = est.obs_rank
+        ev = replace(
+            ev, n_eff=ev.n_eff + float(is_eff_obs), obs_rank=est.obs_rank,
+            void_frames=ev.void_frames + int(new_void),
+            last_void_ns=ts if new_void else ev.last_void_ns,
+            peak_void_ratio=max(ev.peak_void_ratio, cl.void_ratio) if new_void else ev.peak_void_ratio,
+            assoc_quality=1.0 / (1.0 + match_cost),
+            birth_surface_refs=self._merged_refs(ev.birth_surface_refs, cl.surface_refs),
+        )
         # 停车检测独立使用最近一次有效观测点集，避免锚点滞后一步导致误判未停稳。
         est_prev = (
             estimate_observable_cluster_motion(rec.prev_eff_pts, cl.points, rec.prev_eff_origin, orig, cfg=cfg)
@@ -752,15 +773,15 @@ class ShadowMidtermTracker:
             if speed <= cfg.max_speed_mps:
                 unit_d = est.delta_obs / max(disp, 1e-9)
                 rec.recent_motion.append((True, unit_d))
-                ev.motion_frames += 1
-                ev.consistent_motion_streak += 1
-                ev.cumulative_obs_disp_m += disp
-                ev.static_streak = 0
+                ev = replace(
+                    ev, motion_frames=ev.motion_frames + 1, static_streak=0,
+                    consistent_motion_streak=ev.consistent_motion_streak + 1,
+                    cumulative_obs_disp_m=ev.cumulative_obs_disp_m + disp,
+                )
                 rec.velocity = 0.5 * rec.velocity + 0.5 * (est.delta_obs / dt_anchor_s)
                 if self._is_motion_consistent(rec, unit_d) and ev.void_frames >= cfg.confirm_min_void_frames:
                     rec.lifecycle = ShadowTrackLifecycle.MOVING
-                    ev.ever_confirmed_moving = True
-                    ev.stopped_since_ns = None
+                    ev = replace(ev, ever_confirmed_moving=True, stopped_since_ns=None)
                 # 确认运动后刷新锚点，防止长车形变累积导致锚点失配。
                 rec.anchor_pts = _uniform_subsample(cl.points, cfg.max_anchor_points)
                 rec.anchor_origin = None if orig is None else orig.copy()
@@ -771,13 +792,12 @@ class ShadowMidtermTracker:
         ):
             rec.recent_motion.append((False, np.zeros(3, dtype=np.float64)))
             if is_eff_obs:
-                ev.static_frames += 1
-                ev.static_streak += 1
-                ev.consistent_motion_streak = 0
+                ev = replace(ev, static_frames=ev.static_frames + 1,
+                             static_streak=ev.static_streak + 1, consistent_motion_streak=0)
             if rec.lifecycle == ShadowTrackLifecycle.MOVING and ev.static_streak >= cfg.stop_static_streak:
                 rec.lifecycle = ShadowTrackLifecycle.STOPPED
                 rec.velocity = np.zeros(3, dtype=np.float64)
-                ev.stopped_since_ns = ts
+                ev = replace(ev, stopped_since_ns=ts)
                 rec.anchor_pts = _uniform_subsample(cl.points, cfg.max_anchor_points)
                 rec.anchor_origin = None if orig is None else orig.copy()
                 rec.anchor_stamp_ns = ts
@@ -796,6 +816,8 @@ class ShadowMidtermTracker:
                 self._exited_total += 1
                 return
 
+        # 换入新证据，不回写已交付给读者的实例快照。
+        rec.evidence = ev
         if is_eff_obs:
             rec.prev_eff_pts = _uniform_subsample(cl.points, cfg.max_anchor_points)
             rec.prev_eff_origin = None if orig is None else orig.copy()
@@ -823,9 +845,36 @@ _HALF_OFFSETS_26 = tuple(
 )
 
 
+def _association_mask(
+    evidence: SphericalCandidateEvidence | dict[str, object],
+    long_static_hit_age_s: float | None,
+) -> np.ndarray:
+    """常规关联排除全部静态屏障，续跟仅排除长期静态屏障。兼容历史离线输入。"""
+    if isinstance(evidence, SphericalCandidateEvidence):
+        valid = evidence.in_range
+        ground = evidence.true_ground
+        barrier = evidence.barrier_mask
+        free = evidence.free_votes
+        if long_static_hit_age_s is not None:
+            old = evidence.oldest_hit_age_s >= long_static_hit_age_s
+    else:
+        valid = np.asarray(evidence.get("in_range", evidence["cur_valid"]), dtype=bool)
+        ground = np.asarray(evidence["true_ground"], dtype=bool)
+        barrier = np.asarray(evidence["barrier_mask"], dtype=bool)
+        free = np.asarray(evidence["free_votes"], dtype=np.int16)
+        if long_static_hit_age_s is not None:
+            if "oldest_hit_age_s" in evidence:
+                old = np.asarray(evidence["oldest_hit_age_s"], dtype=np.float32) >= long_static_hit_age_s
+            else:
+                old = np.asarray(evidence["hit_votes"], dtype=np.int16) >= 5
+    if long_static_hit_age_s is not None:
+        barrier = barrier & (free == 0) & old
+    return valid & (~ground) & (~barrier)
+
+
 def extract_shadow_candidates(
     pts_submap: np.ndarray,
-    diag: dict[str, object],
+    diag: SphericalCandidateEvidence | dict[str, object],
     *,
     mode: str = "2a",
     cluster_voxel_m: float = 0.20,
@@ -834,29 +883,20 @@ def extract_shadow_candidates(
     min_weak_free_pts: int = 6,
     long_static_hit_age_s: float = 1.5,
 ) -> list[ShadowClusterCandidate]:
-    """从只读前向诊断快照中提取早期旁路候选簇（2a 放低建轨门限 / 2b 拆屏障关联）。"""
-    cur_valid = np.asarray(diag["cur_valid"], dtype=bool)
-    true_ground = np.asarray(diag["true_ground"], dtype=bool)
-    barrier = np.asarray(diag["barrier_mask"], dtype=bool)
-    seed = np.asarray(diag["seed_mask"], dtype=bool)
-    free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
-    llr = np.asarray(diag["llr"], dtype=np.float32)
+    """从同帧证据提取早期候选簇，保留历史离线脚本的字典参数。"""
+    if isinstance(diag, SphericalCandidateEvidence):
+        seed, free_votes, llr = diag.seed_mask, diag.free_votes, diag.llr
+    else:
+        seed = np.asarray(diag["seed_mask"], dtype=bool)
+        free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
+        llr = np.asarray(diag["llr"], dtype=np.float32)
 
     weak_free = (free_votes >= 2) & (llr > 0.0)
     if mode == "2a":
-        assoc_mask = cur_valid & (~true_ground) & (~barrier)
-        deletable_all = assoc_mask
+        assoc_mask = _association_mask(diag, None)
         max_xy, max_z = 16.0, 5.0
     elif mode == "2b":
-        # 2b：区分长期稳定静态屏障（硬保护）与短期自重叠命中点（允许参与关联但不直接标删）。
-        if "oldest_hit_age_s" in diag:
-            hit_age = np.asarray(diag["oldest_hit_age_s"], dtype=np.float32)
-            long_static = barrier & (free_votes == 0) & (hit_age >= float(long_static_hit_age_s))
-        else:
-            hit_votes = np.asarray(diag["hit_votes"], dtype=np.int16)
-            long_static = barrier & (free_votes == 0) & (hit_votes >= 5)
-        assoc_mask = cur_valid & (~true_ground) & (~long_static)
-        deletable_all = cur_valid & (~true_ground) & (~long_static)
+        assoc_mask = _association_mask(diag, long_static_hit_age_s)
         max_xy, max_z = 14.0, 4.5
     else:
         raise ValueError(f"未知旁路候选模式: {mode}")
@@ -927,18 +967,13 @@ def extract_shadow_candidates(
         if max(float(ext[0]), float(ext[1])) > max_xy or float(ext[2]) > max_z:
             continue
         void_ratio = float(n_seed + n_wf) / float(max(1, n_c))
-        if mode == "2b":
-            # 2b 关联可纳入短期命中中段，但可删除掩码仍排除高置信屏障点（除非簇经 MOVING 确认）。
-            del_m = deletable_all[grp].copy()
-        else:
-            del_m = deletable_all[grp].copy()
         out.append(
             ShadowClusterCandidate(
                 points=p_c,
                 center=p_c.mean(axis=0),
                 extent_xyz=np.maximum(ext, 0.15),
                 point_indices=grp,
-                deletable_mask=del_m,
+                deletable_mask=assoc_mask[grp],
                 seed_count=n_seed,
                 weak_free_count=n_wf,
                 point_count=n_c,
@@ -949,9 +984,14 @@ def extract_shadow_candidates(
     return out
 
 
+def moving_prediction_radius(velocity: np.ndarray, extent: np.ndarray, cfg: ShadowTrackConfig) -> float:
+    """以同一预测球限定续跟和关联前的视觉查询范围，单位为米。"""
+    return max(cfg.assoc_max_dist_m, 0.5 * float(np.linalg.norm(extent)) + 0.8) + 0.35 * float(np.linalg.norm(velocity))
+
+
 def extract_continuation_candidates(
     pts_submap: np.ndarray,
-    diag: dict[str, object],
+    diag: SphericalCandidateEvidence | dict[str, object],
     moving_preds: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     existing_candidates: Sequence[ShadowClusterCandidate],
     *,
@@ -964,19 +1004,8 @@ def extract_continuation_candidates(
     if not moving_preds or pts_submap.shape[0] == 0:
         return []
     c = cfg if cfg is not None else ShadowTrackConfig()
-    cur_valid = np.asarray(diag["cur_valid"], dtype=bool)
-    true_ground = np.asarray(diag["true_ground"], dtype=bool)
-    barrier = np.asarray(diag["barrier_mask"], dtype=bool)
-    free_votes = np.asarray(diag["free_votes"], dtype=np.int16)
-    if "oldest_hit_age_s" in diag:
-        hit_age = np.asarray(diag["oldest_hit_age_s"], dtype=np.float32)
-        long_static = barrier & (free_votes == 0) & (hit_age >= float(long_static_hit_age_s))
-    else:
-        hit_votes = np.asarray(diag["hit_votes"], dtype=np.int16)
-        long_static = barrier & (free_votes == 0) & (hit_votes >= 5)
-
-    # 仅保留位于任一已确认 MOVING 轨迹局部预测球内的非地面非长期静态点，避免全图重聚类。
-    base_ok = cur_valid & (~true_ground) & (~long_static)
+    # 只在已确认目标附近续跟，排除地面和长期静态结构。
+    base_ok = _association_mask(diag, long_static_hit_age_s)
     if existing_candidates:
         used = np.zeros(pts_submap.shape[0], dtype=bool)
         for ec in existing_candidates:
@@ -988,7 +1017,7 @@ def extract_continuation_candidates(
     bp = pts_submap[base_idx]
     near = np.zeros(base_idx.size, dtype=bool)
     for _, pred_c, vel, ext in moving_preds:
-        rad = max(c.assoc_max_dist_m, 0.5 * float(np.linalg.norm(ext)) + 0.8) + 0.35 * float(np.linalg.norm(vel))
+        rad = moving_prediction_radius(vel, ext, c)
         d2 = np.sum((bp - pred_c[None, :]) ** 2, axis=1)
         near |= d2 <= (rad * rad)
     cand_idx = base_idx[near]
@@ -1064,3 +1093,23 @@ def extract_continuation_candidates(
             )
         )
     return out
+
+
+def prepare_shadow_candidates(
+    evidence: SphericalCandidateEvidence,
+    tracker: ShadowMidtermTracker,
+    *,
+    mode: str = "2a",
+    predictions: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+) -> tuple[list[ShadowClusterCandidate], list[ShadowClusterCandidate]]:
+    """在关联前分开准备常规簇和续跟簇，供同帧观测共享，不推进轨迹状态。"""
+    points = evidence.points_submap
+    candidates = extract_shadow_candidates(points, evidence, mode=mode)
+    if not tracker.config.enable_moving_continuation:
+        return candidates, []
+    if predictions is None:
+        predictions = tracker.moving_predictions(evidence.stamp_ns)
+    continuation = extract_continuation_candidates(
+        points, evidence, predictions, candidates, cfg=tracker.config,
+    )
+    return candidates, continuation

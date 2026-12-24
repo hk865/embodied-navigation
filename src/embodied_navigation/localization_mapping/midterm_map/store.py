@@ -12,6 +12,7 @@ import time
 
 import numpy as np
 
+from .optical_paths import optical_hits
 from .types import (
     DegeneracyStatus,
     DynamicTrackSnapshot,
@@ -47,6 +48,34 @@ def _load_ascii_pcd_xyz(pcd_path: Path) -> np.ndarray:
     if not coords:
         return np.zeros((0, 3), dtype=np.float32)
     return np.asarray(coords, dtype=np.float32)
+
+
+def _bridge_observability(meta: dict, frame: RawRayFrame) -> DegeneracyStatus | None:
+    """解析同帧的可观测性扩展。旧格式仅有部分谱信息，不据此猜测滞回状态。"""
+    fields = {"is_degenerate", "weak_direction_odom", "fine_voxel_keys", "fine_voxel_size_m"}
+    if fields.isdisjoint(meta):
+        return None
+    if not fields.issubset(meta) or frame.degeneracy_min_eigen is None:
+        raise ValueError("关键帧可观测性字段不完整")
+    minimum = frame.degeneracy_min_eigen
+    degenerate = meta["is_degenerate"]
+    if type(degenerate) is not bool or not np.isfinite(minimum):
+        raise ValueError("退化状态必须为布尔量，最小特征值必须有限")
+    keys = meta["fine_voxel_keys"]
+    size = meta["fine_voxel_size_m"]
+    if type(size) not in (int, float) or not np.isfinite(size) or size <= 0:
+        raise ValueError("细体素边长必须为有限正数")
+    if not isinstance(keys, list) or any(
+        not isinstance(k, list) or len(k) != 3 or any(type(x) is not int for x in k) for k in keys
+    ):
+        raise ValueError("细体素键必须为整数三元组列表")
+    # 最终位姿可能经过视觉更新，激光时刻直接导出的里程计系方向不能再次旋转。
+    axis = np.asarray(meta["weak_direction_odom"], dtype=np.float64)
+    norm = np.linalg.norm(axis)
+    unconstrained = degenerate and minimum == 0 and norm == 0 and not keys
+    if axis.shape != (3,) or not (np.isclose(norm, 1) or unconstrained):
+        raise ValueError("里程计系弱轴应为单位向量，仅无约束帧允许零向量")
+    return DegeneracyStatus(frame.stamp_ns, minimum, tuple(axis.tolist()), degenerate, keys, float(size))
 
 
 class FrameCache:
@@ -233,6 +262,8 @@ class MidtermSpatialMap:
         self._cells: dict[tuple[int, int, int], set[int]] = defaultdict(set)
         self._surface_cells: dict[int, tuple[int, int, int]] = {}
 
+        self._optical_ids: set[int] = set()
+
         # 待推送给前端热层的增量缓冲区。
         self._dirty_updated_surfaces: set[int] = set()
         self._dirty_retired_surfaces: set[int] = set()
@@ -241,6 +272,7 @@ class MidtermSpatialMap:
         # 预留给 Wave 3B 规划/Agent 异步消费的只读快照槽位。
         self._obs_lock = threading.Lock()
         self._degeneracy_status: DegeneracyStatus | None = None
+        self._observability_order = (0, -1)
         self._dynamic_tracks: tuple[DynamicTrackSnapshot, ...] = ()
 
     def cell_key(self, xyz: np.ndarray) -> tuple[int, int, int]:
@@ -321,11 +353,16 @@ class MidtermSpatialMap:
             points_lidar=points,
             ray_origins_lidar=np.zeros(3, dtype=np.float32),
             point_time_offsets_ns=offsets,
+            ray_source="snapshot_centroids",
             exposure_a=exposure_a,
             degeneracy_min_eigen=deg_min,
             degeneracy_axis_body=deg_axis,
         )
-        return self.ingest_raw_frame(frame)
+        status = _bridge_observability(meta, frame)
+        epoch = int(meta.get("epoch", 0))
+        self.ingest_raw_frame(frame)
+        self._publish_observability(frame.stamp_ns, status, epoch)
+        return frame
 
     def get_frame(self, frame_id: int) -> RawRayFrame | None:
         return self._frames.get(int(frame_id))
@@ -339,6 +376,27 @@ class MidtermSpatialMap:
         if not ids:
             return ()
         return tuple(self._surfaces[sid] for sid in sorted(ids) if self._surfaces[sid].active)
+
+    def optical_surfaces(self, submap_id: str | None) -> tuple[SurfaceElement, ...]:
+        """按物理身份返回当前子图内的光学边界，面片半径可能跨过面心所在的体素。"""
+        return tuple(self._surfaces[sid] for sid in sorted(self._optical_ids)
+                     if submap_id is None or self._surfaces[sid].submap_id == submap_id)
+
+    def visual_anchors(
+        self, visual_point_ids: Iterable[int], *, submap_id: str, camera_origin: np.ndarray,
+    ) -> tuple[VisualPatchRef, ...]:
+        """可观性打分前检查同一子图的宿主和相机视线，不改动原始图块。"""
+        anchors = []
+        for vid in visual_point_ids:
+            ref = self.get_visual_patch(vid)
+            if ref is not None and ref.valid and ref.submap_id == submap_id:
+                if self._surfaces[ref.surface_id].trust.can_anchor:
+                    anchors.append(ref)
+        barriers = self.optical_surfaces(submap_id)
+        if not barriers or not anchors:
+            return tuple(anchors)
+        hits = optical_hits(barriers, camera_origin, np.stack([ref.local_pos for ref in anchors]))
+        return tuple(ref for ref, state in zip(anchors, hits.trust) if not state.optical_barrier)
 
     def upsert_surface(self, surface: SurfaceElement) -> SurfaceElement:
         """新增或更新表面元素，并维护体素寻址索引。"""
@@ -399,6 +457,10 @@ class MidtermSpatialMap:
         return surface
 
     def _reindex_surface(self, surface: SurfaceElement) -> None:
+        if surface.active and surface.trust.optical_barrier:
+            self._optical_ids.add(surface.surface_id)
+        else:
+            self._optical_ids.discard(surface.surface_id)
         old_key = self._surface_cells.pop(surface.surface_id, None)
         if old_key is not None:
             bucket = self._cells.get(old_key)
@@ -516,10 +578,19 @@ class MidtermSpatialMap:
         self._surfaces[sid] = updated
         return updated
 
-    def update_degeneracy_status(self, status: DegeneracyStatus) -> None:
-        """更新只读退化状态快照供上层规划/Agent 读取。"""
+    def _publish_observability(
+        self, stamp_ns: int, status: DegeneracyStatus | None, epoch: int | None = None,
+    ) -> None:
+        """按原生运行代次和传感器时戳原子发布，迟到的旧目录不能覆盖当前快照。"""
         with self._obs_lock:
-            self._degeneracy_status = status
+            order = (self._observability_order[0] if epoch is None else epoch, stamp_ns)
+            if order > self._observability_order:
+                self._observability_order = order
+                self._degeneracy_status = status
+
+    def update_degeneracy_status(self, status: DegeneracyStatus) -> None:
+        """发布当前运行代次的退化状态，动态目标槽位保持独立。"""
+        self._publish_observability(status.stamp_ns, status)
 
     def update_dynamic_tracks(self, tracks: Iterable[DynamicTrackSnapshot]) -> None:
         """更新只读动态 Track 快照供上层规划/Agent 读取。"""
@@ -533,3 +604,7 @@ class MidtermSpatialMap:
         """线程安全地读取退化状态与动态 Track 只读快照。"""
         with self._obs_lock:
             return self._degeneracy_status, self._dynamic_tracks
+
+
+# 与原有空间地图共享同一存储和同一把快照锁。
+MidtermMapStore = MidtermSpatialMap

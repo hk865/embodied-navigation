@@ -1,12 +1,15 @@
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/midterm_hot_swap.hpp
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/midterm_hot_swap.hpp
-@@ -20,2 +20,3 @@
+@@ -19,4 +19,5 @@
+     std::vector<std::pair<Key, LeafPtr>> replacements;
      std::vector<Key> retired_keys;
 +    std::vector<int64_t> retired_surface_ids;
      std::vector<int64_t> invalidated_visual_ids;
+ };
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/spherical_occupancy_core.hpp
-@@ -605,2 +605,9 @@
+@@ -604,4 +604,11 @@
+         resize_grids();
          return true;
 +    }
 +
@@ -16,31 +19,39 @@
 +            removed += states_.erase(id);
 +        return removed;
      }
+
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/LIVMapper.h
-@@ -17,2 +17,3 @@
+@@ -16,4 +16,5 @@
+ #include "IMU_Processing.h"
  #include "vio.h"
 +#include "multicamera_native.h"
  #include "preprocess.h"
-@@ -280,0 +282,2 @@
+ #include "ordered_ingress.h"
+@@ -279,4 +280,6 @@
+     VoxelMapManagerPtr voxelmap_manager;
+     VIOManagerPtr vio_manager;
 +    std::shared_ptr<fastlivo_multicamera::Rig> archive_rig_;
 +    size_t releaseSurfaceSupport(const std::vector<int64_t> &ids, fastlivo_surface::Loss loss);
+
+     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr plane_pub;
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/common_lib.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/common_lib.h
-@@ -108,2 +108,3 @@
+@@ -107,4 +107,5 @@
+ typedef struct pointWithVar
  {
 +  int64_t host_surface_id = -1;
    // V32 observation-only source identity of the point's insertion into the map.
+   // Never read by association, uncertainty propagation or state estimation.
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/multicamera_native.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/multicamera_native.h
-@@ -1,2 +1,6 @@
+@@ -1,3 +1,12 @@
  #pragma once
 +#include <cstddef>
 +#include <cstdint>
 +#include <vector>
 +#include "surface_lifecycle.h"
  class LIVMapper;
-@@ -3 +7,6 @@
 -namespace fastlivo_multicamera {bool process_archive_frame(LIVMapper&);}
 +namespace fastlivo_multicamera {
 +struct Rig;
@@ -164,84 +175,138 @@
 +} // namespace fastlivo_surface
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/vio.h
-@@ -16,2 +16,3 @@
+@@ -15,4 +15,5 @@
+
  #include "voxel_map.h"
 +#include "surface_lifecycle.h"
  #include "feature.h"
-@@ -131,2 +132,3 @@
+ #include <opencv2/imgproc/imgproc_c.h>
+@@ -130,4 +131,5 @@
+     ofstream fout_camera, fout_colmap;
      unordered_map<VOXEL_LOCATION, VOXEL_POINTS *> feat_map;
 +    fastlivo_surface::VisualSurfaceIndex<VOXEL_LOCATION> surface_index_;
      unordered_map<VOXEL_LOCATION, int> sub_feat_map;
-@@ -182,2 +184,2 @@
+     unordered_map<int, Warp *> warp_map;
+@@ -180,6 +182,6 @@
+                     const int level_ref, const int search_level, const int pyramid_level,
+                     const int halfpatch_size, float *patch);
 -    void insertPointIntoVoxelMap(VisualPoint *pt_new);
 -    size_t invalidateRetiredVoxels(const std::vector<VOXEL_LOCATION> &retired_keys);
 +    void insertPointIntoVoxelMap(VisualPoint *pt_new, int64_t host_surface_id = -1);
 +    size_t releaseSurfaceSupport(const std::vector<int64_t> &ids, fastlivo_surface::Loss loss);
+     void plotTrackedPoints();
+     void updateFrameState(StatesGroup state);
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/visual_point.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/visual_point.h
-@@ -43,2 +43 @@
+@@ -41,6 +41,5 @@
+     bool has_ref_patch_;          //!< True if the point has a reference patch.
+     Feature *ref_patch;           //!< Reference patch of the point.
 -    bool has_host_voxel_ = false;
 -    int64_t host_vx_ = 0, host_vy_ = 0, host_vz_ = 0;
 +    int64_t host_surface_id_ = -1;
+
+     VisualPoint(const Vector3d &pos);
 --- a/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/core/voxel_map.h
-@@ -36 +35,0 @@
+@@ -34,5 +34,4 @@
+ #define VOXELMAP_MAX_N 10000000000
+
 -static int voxel_plane_id = 0;
-@@ -98 +97 @@
+
+ // Map configuration. Units: max_voxel_size_/sliding_thresh in metres,
+@@ -96,5 +95,5 @@
+     bool is_plane_ = false;
+     bool is_init_ = false;
 -    int id_ = 0;
 +    int64_t id_ = -1;
-@@ -194 +193,3 @@
+     bool is_update_ = false;
+     uint64_t diag_birth_sequence_ = 0, diag_update_sequence_ = 0, diag_update_count_ = 0;
+@@ -192,5 +191,7 @@
+     void init_octo_tree();
+     void cut_octo_tree();
 -    void UpdateOctoTree(const pointWithVar &pv);
 +    uint64_t cooldown_until_ns_ = 0;
 +    void UpdateOctoTree(const pointWithVar &pv, uint64_t stamp_ns = 0,
 +                        std::vector<int64_t> *lost_support = nullptr);
-@@ -262 +263,2 @@
+
+     VoxelOctoTree *find_correspond(Eigen::Vector3d pw);
+@@ -260,5 +261,6 @@
+     void UpdateVoxelMap(const std::vector<pointWithVar> &input_points);
+     uint64_t last_map_update_stamp_ns_ = 0;
 -    std::unordered_map<VOXEL_LOCATION, uint64_t> retired_cooldown_ns_;
 +    bool track_surface_lifecycle_ = false;
 +    std::vector<int64_t> lost_surface_ids_;
-@@ -292 +294 @@
+     struct ActivePlaneEntry {
+         int64_t surface_id = 0;
+@@ -290,7 +292,7 @@
+     void pubVoxelMap();
+
 -    void mapSliding();
 +    void mapSliding(std::vector<int64_t> *removed = nullptr);
-@@ -294 +296 @@
+     void clearMemOutOfMap(const int &x_max, const int &x_min, const int &y_max, const int &y_min,
 -                          const int &z_max, const int &z_min);
 +                          const int &z_max, const int &z_min, std::vector<int64_t> *removed = nullptr);
+
+   private:
 --- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
-@@ -895,2 +895,3 @@
+@@ -894,4 +894,5 @@
+                     ev_nodes.push_back(e.node);
                      delta.retired_keys.push_back(e.root_key);
 +                    delta.retired_surface_ids.push_back(e.surface_id);
                  }
-@@ -904,2 +905,3 @@
+             }
+@@ -902,6 +903,7 @@
+                 const uint64_t cd_ns = static_cast<uint64_t>(std::max(0.0, midterm_cooldown_s_) * 1e9);
+                 reset_nodes = voxelmap_manager->applyRetiredNodes(ev_nodes, taken.retired_keys, mt_stamp, cd_ns);
 -                if (vio_manager)
 -                    inv_vis = vio_manager->invalidateRetiredVoxels(taken.retired_keys);
 +                // 本次配准会重新生成全部匹配，直接丢弃上一帧交接列表，避免逐点查找过期支撑。
 +                _pv_list.clear();
 +                inv_vis = releaseSurfaceSupport(taken.retired_surface_ids, fastlivo_surface::Loss::Retired);
-@@ -1039,0 +1042,5 @@
+             }
+             swap_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sw0).count();
+@@ -1038,9 +1040,18 @@
+     }
+     _pv_list = voxelmap_manager->pv_list_;
 +    auto &lost = voxelmap_manager->lost_surface_ids_;
 +    if (!lost.empty()) {
 +        releaseSurfaceSupport(lost, fastlivo_surface::Loss::Refit);
 +        lost.clear();
 +    }
-@@ -1044 +1051,5 @@
+
+     double t4 = omp_get_wtime();
+
+     if (voxelmap_manager->config_setting_.map_sliding_en) {
 -        voxelmap_manager->mapSliding();
 +        std::vector<int64_t> removed;
 +        midterm_active_planes_.clear();
 +        voxelmap_manager->mapSliding(midterm_occ_ && midterm_clean_map_ ? &removed : nullptr);
 +        if (!removed.empty())
 +            releaseSurfaceSupport(removed, fastlivo_surface::Loss::Retired);
-@@ -3212,0 +3224,6 @@
+     }
+
+@@ -3211,4 +3222,10 @@
+ }
+
 +size_t LIVMapper::releaseSurfaceSupport(const std::vector<int64_t> &ids, fastlivo_surface::Loss loss) {
 +    midterm_occ_->forget_surfaces(ids);
 +    fastlivo_surface::clear_pending_support(_pv_list, ids);
 +    return fastlivo_multicamera::release_surface_support(*this, ids, loss);
 +}
 +
-@@ -3242,0 +3260 @@
+ void LIVMapper::initializeMidtermDynamic() {
+     node->declare_parameter<bool>("midterm_dynamic.enable", false);
+@@ -3241,4 +3258,5 @@
+         return;
+
 +    voxelmap_manager->track_surface_lifecycle_ = midterm_clean_map_;
+     midterm_occ::Config cfg;
+     if (midterm_profile_id_ == 0)
 --- a/third_party/fast_livo2/fast_livo2_core/src/multicamera_native.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/multicamera_native.cpp
-@@ -65,2 +65,11 @@
+@@ -64,8 +64,17 @@
+  }
  };
 +size_t release_surface_support(LIVMapper &m, const std::vector<int64_t> &ids,
 +                               fastlivo_surface::Loss loss) {
@@ -253,27 +318,48 @@
 +}
 +
  bool process_archive_frame(LIVMapper&m){
-@@ -69 +78 @@
+  const char *mode=std::getenv("FASTLIVO_MULTICAMERA_MODE");if(!mode||std::string(mode)=="off")return false;
+  if(std::string(mode)!="native_archive_marginal_ci_v1")throw std::runtime_error("unsupported explicit multicamera mode");
 - static std::map<LIVMapper*,std::unique_ptr<Rig>> rigs;auto &rig=rigs[&m];if(!rig){const char *path=std::getenv("FASTLIVO_MULTICAMERA_ARCHIVE"),*log=std::getenv("FASTLIVO_MULTICAMERA_LOG");if(!path||!log)throw std::runtime_error("experimental native mode requires frozen archive and new log");rig=std::make_unique<Rig>(m,path,log);}return rig->process(m);
 + auto &rig=m.archive_rig_;if(!rig){const char *path=std::getenv("FASTLIVO_MULTICAMERA_ARCHIVE"),*log=std::getenv("FASTLIVO_MULTICAMERA_LOG");if(!path||!log)throw std::runtime_error("experimental native mode requires frozen archive and new log");rig=std::make_shared<Rig>(m,path,log);}return rig->process(m);
+ }
+ }
 --- a/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/vio.cpp
-@@ -1 +1 @@
+@@ -12,5 +12,5 @@
+
+ #include "vio.h"
 -#include <unordered_set>
 +#include <algorithm>
-@@ -242 +242 @@
+ // FASTLIVO_DIAG_BEGIN include
+ #include "diagnostics.h"
+@@ -240,5 +240,5 @@
+ }
+
 -void VIOManager::insertPointIntoVoxelMap(VisualPoint *pt_new) {
 +void VIOManager::insertPointIntoVoxelMap(VisualPoint *pt_new, int64_t host_surface_id) {
-@@ -255,4 +255 @@
+     V3D pt_w(pt_new->pos_[0], pt_new->pos_[1], pt_new->pos_[2]);
+     // Visual insertion/retrieval use fixed 0.5 m world-frame voxel keys.
+@@ -253,8 +253,5 @@
+   }
+   VOXEL_LOCATION position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1], (int64_t)loc_xyz[2]);
 -  pt_new->has_host_voxel_ = true;
 -  pt_new->host_vx_ = position.x;
 -  pt_new->host_vy_ = position.y;
 -  pt_new->host_vz_ = position.z;
 +  surface_index_.bind(pt_new->host_surface_id_, position, host_surface_id);
-@@ -264 +261 @@
+   auto iter = feat_map.find(position);
+     if (iter != feat_map.end()) {
+@@ -262,5 +259,5 @@
+         iter->second->count++;
+     } else {
 -        VOXEL_POINTS *ot = new VOXEL_POINTS(0);
 +        VOXEL_POINTS *ot = new VOXEL_POINTS(1);
-@@ -270,31 +267,12 @@
+         ot->voxel_points.push_back(pt_new);
+         feat_map[position] = ot;
+@@ -268,35 +265,16 @@
+ }
+
 -size_t VIOManager::invalidateRetiredVoxels(const std::vector<VOXEL_LOCATION> &retired_keys) {
 -    if (retired_keys.empty() || feat_map.empty())
 -        return 0;
@@ -317,33 +403,56 @@
 +        }
 +        diagnostic_point_ids_.erase(pt);
 +    }, loss);
-@@ -699,2 +677,3 @@
+ }
+
+@@ -698,4 +676,5 @@
+                             plane_center.point_w = plane.center_;
                              plane_center.normal = plane.normal_;
 +                            plane_center.host_surface_id = plane.id_;
                              visual_submap->add_from_voxel_map.push_back(plane_center);
-@@ -1120 +1099 @@
+                             break;
+@@ -1118,5 +1097,5 @@
+             pt_new->previous_normal_ = pt_new->normal_;
+
 -            insertPointIntoVoxelMap(pt_new);
 +            insertPointIntoVoxelMap(pt_new, pt_var.host_surface_id);
-@@ -1271,0 +1251,2 @@
+             add += 1;
+             // map_cur_frame.push_back(pt_new);
+@@ -1270,4 +1249,6 @@
+                         // plane.normal); double cos_ref = pf_ref.dot(norm_vec_ref);
+
 +                        // 只有通过既有几何检验并实际更新法向后才切换支撑面。
 +                        surface_index_.bind(pt->host_surface_id_, position, plane.id_);
+                         if (pt->previous_normal_.dot(plane.normal_) < 0) {
+                             pt->normal_ = -plane.normal_;
 --- a/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
 +++ b/third_party/fast_livo2/fast_livo2_core/src/voxel_map.cpp
-@@ -15,2 +15,3 @@
+@@ -14,4 +14,5 @@
+ #include <unordered_set>
  #include "voxel_map.h"
 +#include "surface_lifecycle.h"
  #include "diagnostics.h"
-@@ -243,2 +244 @@
+ #include "surface_support_diagnostics.h"
+@@ -241,6 +242,5 @@
+         plane->is_update_ = true;
+         if (!plane->is_init_) {
 -            plane->id_ = voxel_plane_id;
 -            voxel_plane_id++;
 +            plane->id_ = fastlivo_surface::next_surface_id();
-@@ -346 +346,4 @@
+             plane->is_init_ = true;
+         }
+@@ -344,5 +344,8 @@
+ }
+
 -void VoxelOctoTree::UpdateOctoTree(const pointWithVar &pv) {
 +void VoxelOctoTree::UpdateOctoTree(const pointWithVar &pv, uint64_t stamp_ns,
 +                                   std::vector<int64_t> *lost_support) {
 +    if (stamp_ns < cooldown_until_ns_)
 +        return;
-@@ -359,2 +362,9 @@
+     if (!init_octo_) {
+         new_points_++;
+@@ -358,4 +361,11 @@
+                 if (new_points_ > update_size_threshold_) {
                      init_plane(temp_points_, plane_ptr_);
 +                    if (lost_support && !plane_ptr_->is_plane_) {
 +                        // 复拟合失去平面支撑，旧证据到此终止。后续子面按原分支逻辑生长。
@@ -353,13 +462,24 @@
 +                        octo_state_ = layer_ < max_layer_ ? 1 : 0;
 +                    }
                      new_points_ = 0;
-@@ -383 +393 @@
+                 }
+@@ -381,5 +391,5 @@
+                 int leafnum = 4 * xyz[0] + 2 * xyz[1] + xyz[2];
+                 if (leaves_[leafnum] != nullptr) {
 -                    leaves_[leafnum]->UpdateOctoTree(pv);
 +                    leaves_[leafnum]->UpdateOctoTree(pv, stamp_ns, lost_support);
-@@ -396 +406 @@
+                 } else {
+                     leaves_[leafnum] =
+@@ -394,5 +404,5 @@
+                         voxel_center_[2] + (2 * xyz[2] - 1) * quater_length_;
+                     leaves_[leafnum]->quater_length_ = quater_length_ / 2;
 -                    leaves_[leafnum]->UpdateOctoTree(pv);
 +                    leaves_[leafnum]->UpdateOctoTree(pv, stamp_ns, lost_support);
-@@ -891,8 +900,0 @@
+                 }
+             } else {
+@@ -889,12 +899,4 @@
+         }
+         VOXEL_LOCATION position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1], (int64_t)loc_xyz[2]);
 -        if (last_map_update_stamp_ns_ > 0 && !retired_cooldown_ns_.empty()) {
 -            auto cd = retired_cooldown_ns_.find(position);
 -            if (cd != retired_cooldown_ns_.end()) {
@@ -368,32 +488,53 @@
 -                retired_cooldown_ns_.erase(cd);
 -            }
 -        }
-@@ -967 +969,2 @@
+         auto iter = voxel_map_.find(position);
+         if (iter != voxel_map_.end()) {
+@@ -965,5 +967,6 @@
+         auto iter = voxel_map_.find(position);
+         if (iter != voxel_map_.end()) {
 -            voxel_map_[position]->UpdateOctoTree(p_v);
 +            voxel_map_[position]->UpdateOctoTree(p_v, last_map_update_stamp_ns_,
 +                                                  track_surface_lifecycle_ ? &lost_surface_ids_ : nullptr);
-@@ -978 +981,2 @@
+         } else {
+             VoxelOctoTree *octo_tree = new VoxelOctoTree(max_layer, 0, layer_init_num[0],
+@@ -976,5 +979,6 @@
+             voxel_map_[position]->voxel_center_[1] = (0.5 + position.y) * voxel_size;
+             voxel_map_[position]->voxel_center_[2] = (0.5 + position.z) * voxel_size;
 -            voxel_map_[position]->UpdateOctoTree(p_v);
 +            voxel_map_[position]->UpdateOctoTree(p_v, last_map_update_stamp_ns_,
 +                                                  track_surface_lifecycle_ ? &lost_surface_ids_ : nullptr);
-@@ -1005 +1009 @@
+         }
+     }
+@@ -1003,5 +1007,5 @@
+             if (diff.squaredNorm() <= keep_r * keep_r) {
+                 VoxelMapManager::ActivePlaneEntry entry;
 -                entry.surface_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(node));
 +                entry.surface_id = node->plane_ptr_->id_;
-@@ -1105,2 +1109,3 @@
+                 entry.root_key = root_key;
+                 entry.node = node;
+@@ -1104,4 +1108,5 @@
+             continue;
          // 仅重置已有叶节点以打破死冻结，绝不向 VoxelOctoTree 插入空气节点。
 +        node->cooldown_until_ns_ = stamp_ns + cooldown_ns;
          node->init_octo_ = false;
-@@ -1112,2 +1117,3 @@
+         node->update_enable_ = true;
+@@ -1111,12 +1116,8 @@
+             node->plane_ptr_->is_plane_ = false;
              node->plane_ptr_->is_init_ = false;
 +            node->plane_ptr_->id_ = -1;
              node->plane_ptr_->points_size_ = 0;
-@@ -1116,5 +1121,0 @@
+         }
+         ++reset_count;
 -    }
 -    if (cooldown_ns > 0) {
 -        const uint64_t until = stamp_ns + cooldown_ns;
 -        for (const auto &k : root_keys)
 -            retired_cooldown_ns_[k] = until;
-@@ -1149,2 +1150,7 @@
+     }
+     return reset_count;
+@@ -1148,4 +1149,9 @@
+     for (int i = 0; i < index.size(); i++) {
          pointWithVar &pv = pv_list[i];
 +        if (track_surface_lifecycle_) {
 +            // 每轮只接受本轮胜出的匹配，未开启清图时维持原有估计和法向处理。
@@ -401,22 +542,39 @@
 +            pv.normal.setZero();
 +        }
          double *diag = diag_enabled ? diagnostic_query_rows_[i].data() : nullptr;
-@@ -1330,2 +1336,3 @@
+         if (diag) {
+@@ -1329,4 +1335,5 @@
+                     prob = this_prob;
                      pv.normal = plane.normal_;
 +                    pv.host_surface_id = plane.id_;
                      single_ptpl.body_cov_ = pv.body_var;
-@@ -1535 +1542 @@
+                     single_ptpl.point_b_ = pv.point_b;
+@@ -1533,5 +1540,5 @@
+ }
+
 -void VoxelMapManager::mapSliding() {
 +void VoxelMapManager::mapSliding(std::vector<int64_t> *removed) {
-@@ -1558 +1565 @@
+     if ((position_last_ - last_slide_position).norm() < config_setting_.sliding_thresh) {
+         std::cout << RED << "[DEBUG]: Last sliding length "
+@@ -1556,5 +1563,5 @@
+                      (int64_t)loc_xyz[1] - config_setting_.half_map_size,
+                      (int64_t)loc_xyz[2] + config_setting_.half_map_size,
 -                     (int64_t)loc_xyz[2] - config_setting_.half_map_size);
 +                     (int64_t)loc_xyz[2] - config_setting_.half_map_size, removed);
-@@ -1566 +1573,2 @@
+     double t_sliding_end = omp_get_wtime();
+     std::cout << RED << "[DEBUG]: Map sliding using " << t_sliding_end - t_sliding_start << " secs"
+@@ -1564,5 +1571,6 @@
+
+ void VoxelMapManager::clearMemOutOfMap(const int &x_max, const int &x_min, const int &y_max,
 -                                       const int &y_min, const int &z_max, const int &z_min) {
 +                                       const int &y_min, const int &z_max, const int &z_min,
 +                                       std::vector<int64_t> *removed) {
-@@ -1573,2 +1581,4 @@
+     int delete_voxel_cout = 0;
+     std::vector<VOXEL_LOCATION> removed_locs;
+@@ -1572,4 +1580,6 @@
+                              loc.z > z_max || loc.z < z_min;
          if (should_remove) {
 +            if (removed)
 +                fastlivo_surface::collect_removed_surfaces(*it->second, *removed);
              removed_locs.push_back(loc);
+             delete it->second;
