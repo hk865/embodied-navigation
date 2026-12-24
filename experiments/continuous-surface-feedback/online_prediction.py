@@ -20,13 +20,16 @@ class InertialFollower:
         self.pose = None
         self.velocity = None
         self.active = -1
+        self.anchor_data = None
         self.count = 0
 
-    def correct(self, stamp, pose):
-        self.pending.append((stamp, pose, self.count))
+    def correct(self, stamp, pose, *, anchor_data=None):
+        """将测量及其随附数据一起排队，直到惯性时钟走到相应物理步才启用。"""
+        self.pending.append((stamp, pose, self.count, anchor_data))
         self.count += 1
 
     def step(self, stamp, sample):
+        """收取一个惯性样本，按源时钟启用到期的测量并返回当前位姿。"""
         dt = 0.
         if self.samples:
             delta = stamp-self.samples[-1][0]
@@ -39,7 +42,7 @@ class InertialFollower:
         self.samples.append((stamp, sample))
         previous = self.active
         while self.pending and self.pending[0][0] < stamp+IMU_PERIOD_NS//2:
-            t, body, self.active = self.pending.popleft()
+            t, body, self.active, self.anchor_data = self.pending.popleft()
             self.history.append((t, body))
         if self.active != previous:
             self.restart()
@@ -49,6 +52,7 @@ class InertialFollower:
         return self.pose
 
     def restart(self):
+        """从当前连续采样段可用的锚点重新估计末速度，再积分至最新样本。"""
         clock = np.fromiter((item[0] for item in self.samples), dtype=np.int64)
         ticks = sample_times(clock, np.array([row[0] for row in self.history]))
         first = np.flatnonzero(ticks < 0)

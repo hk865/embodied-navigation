@@ -14,21 +14,21 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from nav_msgs.msg import Odometry
 
+from embodied_navigation.common.geometry.rigid import inverse_transform
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.localization_mapping.backend.node import pose_matrix, write_pose
 from feedback import ARMS, CausalFeedback
 from live_surface import LiveSurface, IMU, POST, TYPES
 from observable_map import FrozenSurface, read_guard
-from online_prediction import InertialFollower
-from pose_continuity import MotionContinuity
 from read_recording import message_stamp_ns
 from replay_feedback import write_trace
-from tracking_clock import recent_anchor
+from tracking_clock import TrackingPair
 
 OUTPUTS = {name: "/dynanav/surface/"+name for name in ("anchor", "inertial", "tracking")}
 
 
 def odometry(stamp, parent, child, matrix):
+    """按源消息时刻和指定父子坐标系封装只读位姿。"""
     msg = Odometry()
     msg.header.stamp = stamp
     msg.header.frame_id = parent
@@ -38,11 +38,13 @@ def odometry(stamp, parent, child, matrix):
 
 
 class Listener:
+    """订阅原生测量，向规划与控制分别交付同戳锚点和高频预测。"""
+
     def __init__(self, system, node):
         self.system = system
         self.node = node
         self.publishers = {k: node.create_publisher(Odometry, topic, 32) for k, topic in OUTPUTS.items()}
-        self.filters = {k: (InertialFollower(), MotionContinuity()) for k in ("inertial", "tracking")}
+        self.pair = TrackingPair(system.estimator.correction)
         self.counts = Counter()
         self.rows, self.poses, self.camera, self.predicted = [], [], [], []
         self.raw, self.child = None, None
@@ -54,6 +56,7 @@ class Listener:
                                      QoSProfile(depth=256, reliability=policy))
 
     def receive(self, topic, message):
+        """保持原生估计只读，每次视觉后状态最多触发一次表面支撑判定。"""
         arrived = monotonic_ns()
         self.counts[topic] += 1
         if topic == IMU:
@@ -69,13 +72,18 @@ class Listener:
             self.predict(message)
         elif result:
             pose, camera, row = result
-            world = pose_matrix(pose.pose)
+            surface = pose_matrix(pose.pose)
+            native = self.system.history[-1][1]
+            world, weight = self.pair.correct(row["stamp"], arrived, native, surface, row["applied"])
+            if weight != 1.:
+                camera = world @ inverse_transform(surface) @ camera
             self.raw, self.child = message.header.frame_id, message.child_frame_id
             anchor = odometry(message.header.stamp, pose.header.frame_id, self.child, world)
             self.publishers["anchor"].publish(anchor)
-            self.filters["tracking"][0].correct(row["stamp"], world)
-            self.filters["inertial"][0].correct(row["stamp"], self.system.history[-1][1])
-            row.update(arrived=arrived, published=monotonic_ns(), last_imu=self.last_imu)
+            support = self.pair.support
+            age = -1 if support.last_accepted is None else row["stamp"] - support.last_accepted
+            row.update(arrived=arrived, published=monotonic_ns(), last_imu=self.last_imu,
+                       surface_weight=weight, rejected_streak=support.rejections, support_age_ns=age)
             self.rows.append(row)
             self.poses.append(world)
             self.camera.append(camera)
@@ -83,31 +91,21 @@ class Listener:
                 print(len(self.rows), row["stamp"], self.counts, Counter(r["state"] for r in self.rows), flush=True)
 
     def predict(self, message):
+        """成对发布原生和表面高频位姿，保持原始时间与索引可追溯。"""
         stamp, _, sample = self.system.imu[-1]
-        sample = np.asarray(sample)
-        now = monotonic_ns()
-        indices = []
-        for name, (follower, blend) in self.filters.items():
-            target = follower.step(stamp, sample)
-            if target is None or follower.velocity is None:
-                self.counts[name+"_cold"] += 1
-                continue
-            row = self.rows[follower.active]
-            if not recent_anchor(stamp-row["stamp"], now-row["arrived"]):
-                self.counts[name+"_expired"] += 1
-                continue
-            # 断流时停止发布，恢复后从新解重启，避免用末速度跨越空白区间。
-            if blend.stamp is not None and stamp-blend.stamp > 250_000_000:
-                blend.previous = None
-            matrix = blend.step(stamp, sample[:3], target, follower.velocity)
+        status, pair = self.pair.predict(stamp, np.asarray(sample), monotonic_ns())
+        if pair is None:
+            for name in ("inertial", "tracking"):
+                self.counts[name+"_"+status] += 1
+            return
+        for name, matrix in zip(("inertial", "tracking"), pair):
             frame = "surface_map" if name == "tracking" else self.raw
             self.publishers[name].publish(odometry(message.header.stamp, frame, self.child, matrix))
             self.counts[name] += 1
-            indices.append(follower.active)
-        if indices:
-            self.predicted.append((stamp, *indices, monotonic_ns()))
+        self.predicted.append((stamp, self.pair.native.active, self.pair.surface.active, monotonic_ns()))
 
     def finish(self, out, inputs):
+        """保存已发布锚点、曝光位姿、决策记录与高频配对索引。"""
         if self.rows:
             write_trace(out, "feedback", self.rows, self.poses, self.camera, inputs)
             np.save(out/"indices.npy", np.asarray(self.predicted, dtype=np.int64))
@@ -116,6 +114,7 @@ class Listener:
 
 
 def run(path):
+    """从冻结的实验配置构造独立发布器并运行至收到退出信号。"""
     cfg = load_json(path)
     out = path.parents[1]/"surface"
     out.mkdir()
