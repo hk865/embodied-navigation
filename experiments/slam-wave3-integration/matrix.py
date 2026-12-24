@@ -41,7 +41,7 @@ def profile(params, case, sequence, aiding):
         params["feedback"]["aiding_directory"] = str(aiding)
 
 
-def replay(exe, source, out, case, aiding, domain):
+def replay(exe, source, out, case, aiding, domain, *, prefix_filter=None):
     """单独冻结每臂完整配置，运行结束后把修订、日志和轨迹摘要绑定在一起。"""
     out.mkdir()
     config = yaml.safe_load((source / "config.yaml").read_text())
@@ -54,7 +54,11 @@ def replay(exe, source, out, case, aiding, domain):
     with RevisionLink(out) as link, (out / "run.log").open("xb") as log:
         command = [str(exe), str(source / "input.bin"), str(out), "--revision-fd", str(link.fd),
                    "--ros-args", "--params-file", str(frozen)]
-        rc = subprocess.run(command, env=env, pass_fds=(link.fd,), stdout=log, stderr=subprocess.STDOUT).returncode
+        options = dict(env=env, pass_fds=(link.fd,), stdout=log, stderr=subprocess.STDOUT)
+        if prefix_filter is None:
+            rc = subprocess.run(command, **options).returncode
+        else:
+            rc = prefix_filter(command, out, options)
     record = dict(returncode=rc, revisions=link.count, seconds=time.monotonic()-start,
                   config_sha256=sha256_file(frozen), command=command,
                   files={p.name: sha256_file(p) for p in sorted(out.glob("*.txt"))})
