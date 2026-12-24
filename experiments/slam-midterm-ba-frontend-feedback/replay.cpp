@@ -75,12 +75,17 @@ class Replay {
                                    support >= 200 && support*5 >= int(count);
             permit = arm==2 ? supported : gate.observe(stamp, drift, correction.linear(), weak, supported);
             if (permit && keys%4==0) {
-                std::vector<pointWithVar> world(points.size());
-                for (size_t i=0; i<points.size(); ++i) {
+                // cleanMap 按关键帧时间顺序输出，末尾 support 个点来自本帧。
+                // 不让本帧进入候选树拟合，直接使用原生系的本帧采样点核验新旧面。
+                std::vector<pointWithVar> world(points.size()-support);
+                std::vector<V3D> validation;
+                validation.reserve(count);
+                for (const auto &p : k->points) validation.push_back(raw*p.body);
+                for (size_t i=0; i<world.size(); ++i) {
                     world[i].point_w = points[i].body;
                     world[i].var = points[i].covariance;
                 }
-                auto buffer = feedback.prepare(m, stamp, world, pose_revision);
+                auto buffer = feedback.prepare(m, stamp, world, pose_revision, validation);
                 prepare_ms = millis(ready);
                 r = feedback.commit(m, stamp, std::move(buffer));
                 if ((!r.applied && !r.empty) || r.pose_seq != pose_revision)
@@ -91,10 +96,11 @@ class Replay {
                 retire_ms = millis(retire);
             }
         }
+        const bool reanchored = (raw.translation() != m._state.pos_end || raw.linear() != m._state.rot_end);
         log << stamp << ' ' << batch.size() << ' ' << window.resident() << ' ' << window.anchor()
             << ' ' << window.reactivated << ' ' << strength << ' ' << weak << ' ' << q.clusters
             << ' ' << q.observations << ' ' << q.accepted << ' ' << q.retained << ' ' << drift.norm()
-            << ' ' << support << ' ' << (r.applied ? r.swap_ns : 0) << ' ' << 0 << ' ' << r.voxels
+            << ' ' << support << ' ' << (r.applied ? r.swap_ns : 0) << ' ' << reanchored << ' ' << r.voxels
             << ' ' << r.visual_voxels << ' ' << select_ms << ' ' << ba_ms << ' ' << prepare_ms
             << ' ' << retire_ms << ' ' << millis(start) << ' ' << pose_revision << ' ' << r.pose_seq
             << ' ' << r.invalidated << ' ' << r.preserved << ' ' << r.empty << ' ' << permit

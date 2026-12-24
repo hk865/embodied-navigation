@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/third_party/fast_livo2/fast_livo2_core/include/fast_livo2_core/backend/local_feedback.hpp
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,307 @@
 +#pragma once
 +
 +#include "fast_livo2_core/core/LIVMapper.h"
@@ -55,15 +55,31 @@
 +    }
 +
 +    // 比较同一物理平面的法向偏移和合并中心标准差。保留更密的旧根和全部分裂树。
-+    static double score(const VoxelPlane &old, const VoxelPlane &fresh) {
++    static double gain(const VoxelPlane &old, const VoxelPlane &fresh,
++                       const std::vector<V3D> &held) {
 +        if (!old.is_plane_ || !fresh.is_plane_ || fresh.points_size_ < old.points_size_ ||
++            std::abs(old.normal_.dot(fresh.normal_)) < .9 ||
 +            !old.plane_var_.allFinite() || !fresh.plane_var_.allFinite())
 +            return 0;
 +        const M3D covariance = old.plane_var_.bottomRightCorner<3, 3>() +
 +                               fresh.plane_var_.bottomRightCorner<3, 3>();
 +        const double variance = old.normal_.dot(covariance * old.normal_);
 +        const double offset = old.normal_.dot(fresh.center_ - old.center_);
-+        return variance > 0 ? offset * offset / variance : 0;
++        if (!(variance > 0 && offset * offset > variance)) return 0;
++        // 当前整扫只做面元拟合的留出检验。重叠区采用原生点面支持的三倍半径，
++        // 同一批查询下应降低均方误差，避免优先替换几何冲突最大的旧面。
++        double improvement = 0;
++        int count = 0;
++        for (const auto &p : held) {
++            const V3D a = p - old.center_, b = p - fresh.center_;
++            const double x = old.normal_.dot(a), y = fresh.normal_.dot(b);
++            if (a.squaredNorm()-x*x > 9*old.radius_*old.radius_ ||
++                b.squaredNorm()-y*y > 9*fresh.radius_*fresh.radius_) continue;
++            improvement += x*x - y*y;
++            ++count;
++        }
++        // 与局部平面 BA 相同，单帧至少六个共面观测。
++        return count >= 6 ? improvement/count : 0;
 +    }
 +
 +    static bool supports(const VoxelPlane &plane, const VisualPoint &point, double sigmas) {
@@ -75,6 +91,11 @@
 +        const double distance = plane.normal_.dot(d);
 +        return d.squaredNorm() - distance * distance <= 9 * plane.radius_ * plane.radius_ &&
 +               distance * distance <= sigmas * sigmas * variance;
++    }
++
++    static int host(const VisualPoint &point) {
++        // 实际参考可随视角切换。尚未选择时才用该点最早的宿主。
++        return point.has_ref_patch_ && point.ref_patch ? point.ref_patch->id_ : point.obs_.back()->id_;
 +    }
 +
 +    static bool completed(const LIVMapper &m, uint64_t stamp) {
@@ -148,7 +169,7 @@
 +                    if (supports(old, *point, sigmas) && !supports(fresh, *point, sigmas)) {
 +                        const int64_t id = static_cast<int64_t>(b.refs.size());
 +                        if (point->obs_.empty() || !removed.insert(point).second) return false;
-+                        b.refs.push_back({id, old.id_, point->obs_.back()->id_, b.revision, c.voxel, point});
++                        b.refs.push_back({id, old.id_, host(*point), b.revision, c.voxel, point});
 +                        delta.invalidated_visual_ids.push_back(id);
 +                        continue;
 +                    }
@@ -184,7 +205,8 @@
 +
 +  public:
 +    std::unique_ptr<Buffer> prepare(const LIVMapper &mapper, uint64_t stamp,
-+            const std::vector<pointWithVar> &points, uint64_t pose_revision) {
++            const std::vector<pointWithVar> &points, uint64_t pose_revision,
++            const std::vector<V3D> &current) {
 +        auto result = std::make_unique<Buffer>();
 +        auto &b = *result;
 +        if (stamp <= stamp_ || pose_revision <= latest_ || !completed(mapper, stamp) ||
@@ -196,11 +218,16 @@
 +        b.pair = mapper.pending_pair.sequence;
 +        b.candidate.config_setting_ = live.config_setting_;
 +        b.candidate.UpdateVoxelMap(points);
++        std::unordered_map<Key, std::vector<V3D>> held;
++        for (const auto &p : current)
++            held[lidarKey(p, live.config_setting_.max_voxel_size_)].push_back(p);
 +        for (auto &entry : b.candidate.voxel_map_) {
 +            const auto found = live.voxel_map_.find(entry.first);
 +            if (found == live.voxel_map_.end()) continue;
-+            const double s = score(*found->second->plane_ptr_, *entry.second->plane_ptr_);
-+            if (s > 1) b.changes.push_back({entry.first, found->second, &entry.second, s});
++            const auto test = held.find(entry.first);
++            if (test == held.end()) continue;
++            const double s = gain(*found->second->plane_ptr_, *entry.second->plane_ptr_, test->second);
++            if (s > 0) b.changes.push_back({entry.first, found->second, &entry.second, s});
 +        }
 +        std::sort(b.changes.begin(), b.changes.end(), [](const Change &a, const Change &d) {
 +            if (a.score != d.score) return a.score > d.score;
@@ -243,7 +270,7 @@
 +                return {};
 +        }
 +        for (const auto &ref : b.refs) {
-+            if (ref.point->obs_.empty() || ref.point->obs_.back()->id_ != ref.host_frame_id ||
++            if (ref.point->obs_.empty() || ref.pose_seq != b.revision || host(*ref.point) != ref.host_frame_id ||
 +                live.at(ref.voxel)->plane_ptr_->id_ != ref.surface_id)
 +                return {};
 +        }

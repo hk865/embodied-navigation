@@ -72,11 +72,13 @@ void check_local_feedback() {
     mapper.state_propagat = mapper.latest_ekf_state = mapper.imu_propagate = manager.state_ = original;
     Feedback feedback;
     const auto updated = plane(0., 3.20);
+    std::vector<V3D> validation;
+    for (const auto &p : plane(.01, 3.19, 24)) validation.push_back(p.point_w);
     finish(mapper, 100);
-    auto incomplete = feedback.prepare(mapper, 100, {}, 1);
+    auto incomplete = feedback.prepare(mapper, 100, {}, 1, validation);
     require(!feedback.commit(mapper, 100, std::move(incomplete)).applied, "空输入不应提交");
-    auto obsolete = feedback.prepare(mapper, 100, updated, 1);
-    auto ready = feedback.prepare(mapper, 100, updated, 2);
+    auto obsolete = feedback.prepare(mapper, 100, updated, 1, validation);
+    auto ready = feedback.prepare(mapper, 100, updated, 2, validation);
     require(!feedback.commit(mapper, 100, std::move(obsolete)).applied, "交错旧版覆盖新版");
     obsolete.reset();
     mapper.pending_pair.phase = PendingLivoPair::LioReady;
@@ -105,12 +107,24 @@ void check_local_feedback() {
         require(((*state) - original).isZero() && state->cov == original.cov,
                 "增量反馈改写原生状态或交叉协方差");
     finish(mapper, 200);
-    auto stale = feedback.prepare(mapper, 200, updated, 2);
+    auto stale = feedback.prepare(mapper, 200, updated, 2, validation);
     require(!feedback.commit(mapper, 200, std::move(stale)).applied, "旧版本在新帧复活");
-    auto weak = feedback.prepare(mapper, 200, plane(0., 3.10, 12), 3);
+    auto weak = feedback.prepare(mapper, 200, plane(0., 3.10, 12), 3, validation);
     auto empty = feedback.commit(mapper, 200, std::move(weak));
     require(!empty.applied && empty.empty && empty.pose_seq == 3, "稀疏候选覆盖高支撑原生面");
     require(receipt.swap_ns < 1000000, "交换超出帧边界预算");
+    // 相同候选在当前帧更支持旧面时不得覆盖，也不得用孤立一束决定整个根。
+    finish(mapper, 300);
+    auto reject = feedback.prepare(mapper, 300, plane(0., 3.1), 4, validation);
+    require(feedback.commit(mapper, 300, std::move(reject)).empty, "覆盖了留出误差更小的旧面");
+    finish(mapper, 400);
+    auto sparse = feedback.prepare(mapper, 400, plane(0., 3.1), 5, {V3D(.2,.2,3.1)});
+    require(feedback.commit(mapper, 400, std::move(sparse)).empty, "单束主导整个平面");
+    finish(mapper, 500);
+    auto corner = plane(0., 3.10);
+    for (auto &p : corner) p.point_w = V3D(.20, p.point_w.y(), 3.+p.point_w.x());
+    auto vertical = feedback.prepare(mapper, 500, corner, 6, validation);
+    require(feedback.commit(mapper, 500, std::move(vertical)).empty, "相交垂直面错误替换");
     std::cout << "局部增量换图纳秒 " << receipt.swap_ns << "，视觉失效与保留 "
               << receipt.invalidated << ' ' << receipt.preserved << '\n';
     for (auto &entry : manager.voxel_map_)
