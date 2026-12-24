@@ -18,7 +18,18 @@ from m3dgr_metrics import Reference
 from matrix import NO_BA, prefix, save
 
 
-def final_poses(t, online, updates):
+def frozen_frames(time, events):
+    """将每个关键帧的冻结决定展开到它审查的整段，尾部也不能越过新发生的退化。"""
+    indices = np.arange(len(time))
+    keys = (indices + 4) // 5
+    frozen = events["blocked"][np.minimum(keys, len(events)-1)].astype(bool)
+    tail = keys >= len(events)
+    if time["activated"][tail].any():
+        frozen[tail] = True
+    return frozen
+
+
+def final_poses(t, online, updates, frozen=None):
     """每个关键帧取最后一次优化结果，向非关键帧插值其相对首发的左修正量。"""
     keys, last = np.unique(updates[::-1, 1].astype(np.int64), return_index=True)
     np.testing.assert_array_equal(keys, t[::5])
@@ -28,6 +39,9 @@ def final_poses(t, online, updates):
     corrections = TruthTrajectory(clock[::5], delta[:, :3, 3], Rotation.from_matrix(delta[:, :3, :3]))
     final = corrections.interpolate(np.minimum(clock, clock[::5][-1])) @ online
     np.testing.assert_allclose(final[::5], revised, atol=1e-9, rtol=0)
+    # 即便前一关键帧被后续复访，插值也不能把左修订传播到冻结区间。
+    if frozen is not None:
+        final[frozen] = online[frozen]
     return final
 
 
@@ -67,7 +81,8 @@ def verify_publication(case, events, time, correction, online, final, swapped):
     frozen[::5] = events["retained"] == 0
     prior = np.concatenate([np.eye(4)[None], correction[:-1]])
     np.testing.assert_array_equal(correction[frozen], prior[frozen])
-    np.testing.assert_allclose(final[::5][blocked], online[::5][blocked], atol=1e-9, rtol=0)
+    hold = frozen_frames(time, events)
+    np.testing.assert_array_equal(final[hold], online[hold])
     return dict(guard_intervals=int(guarded.sum()), blocked=int(blocked.sum()),
                 geometry_revisions=int(events["ba_accepted"].sum()),
                 low_rank=int((low_rank & (events["ba_accepted"] != 0)).sum()))
@@ -111,7 +126,8 @@ def read_case(path, case, sensors, reference):
         np.testing.assert_array_equal(events["stamp"], issue)
         first = dates[:, 0] == dates[:, 1]
         np.testing.assert_allclose(poses(updates[first, 2:].astype(float)), online[::5], atol=1e-8, rtol=0)
-        final = final_poses(t, online, updates)
+        frozen = frozen_frames(time, events) if "blocked" in events.dtype.names else None
+        final = final_poses(t, online, updates, frozen)
         swapped = events["swap_ns"] > 0
         assert not events["reanchored"].any() and events["resident"].max() <= 37
         assert np.all((events["voxels"] > 0) == swapped) and events["voxels"].max() <= 128
@@ -179,10 +195,16 @@ def evaluate(root, paired=None):
         result[case] = record
         print(root.name, case, *(record[k]["ate_m"] for k in ("online", "final")),
               record["online"].get("endpoint_translation_diff_m"), record["runtime"]["swaps"], flush=True)
+    # 各组均已对齐同一传感器流，仍须核对启动和结束位置，防止错开一帧。
+    assert len({(x["runtime"]["startup_images"], x["runtime"]["images"]) for x in result.values()}) == 1
     # 两种发布模式不能影响局部几何与原生状态，整段而非仅首帧核验。
     for a, b in (("geometry", "regularized"), ("combined_fixed", "combined")):
         if a in streams and b in streams:
             np.testing.assert_array_equal(streams[a], streams[b])
+            arms = [np.genfromtxt(root / case / "events.txt", names=True) for case in (a, b)]
+            for name in ("stamp", "count", "anchor", "support", "voxels", "invalidated", "preserved",
+                         "geometry_revision", "blocked", "minimum", "ratio"):
+                np.testing.assert_array_equal(arms[0][name], arms[1][name])
             for key in ("swaps", "roots", "invalidated", "geometry_revisions"):
                 assert result[a]["runtime"][key] == result[b]["runtime"][key]
     if "native" in streams:
