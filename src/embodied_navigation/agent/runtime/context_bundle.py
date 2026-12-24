@@ -1,0 +1,366 @@
+"""面向 95%+ KV-Cache 前缀复用的三段式快选上下文组装器与结果解析器。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from embodied_navigation.agent.contracts.fast_harness import (
+    DEFAULT_TACTICAL_PLAYBOOKS,
+    DynamicTrackTagRecord,
+    FastProbeSignal,
+    FastSelectorVerdict,
+    TacticalPlaybook,
+    ThreeSegmentContextBundle,
+)
+from embodied_navigation.common.llm_config import encode_image_part
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    """从原始响应或 Markdown 代码块中提取首个合法 JSON 对象。"""
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    for index, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(text[index:])
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _format_playbook_catalog(playbooks: Mapping[str, TacticalPlaybook]) -> str:
+    """将预设战术预案库格式化为稳定且紧凑的 Prefix A 目录文本。"""
+    lines = ["TACTICAL_PLAYBOOKS:"]
+    for pb_id in sorted(playbooks):
+        pb = playbooks[pb_id]
+        lines.append(
+            f"- {pb.playbook_id}: {pb.description} "
+            f"(fwd={pb.body_forward_mps:.2f}, lat={pb.body_lateral_mps:.2f}, "
+            f"yaw={pb.yaw_rate_rps:.2f}, dur={pb.duration_s:.2f}, "
+            f"rev={int(pb.reverse)}, clear_side={int(pb.requires_clear_side)}, "
+            f"wake={int(pb.wakes_slow_brain)})"
+        )
+    return "\n".join(lines)
+
+
+def _compact_json_block(value: Any, *, default: str = "{}") -> str:
+    """以稳定键序序列化结构化块，确保 KV 前缀字节级可复用。"""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip() or default
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _normalize_track_delta(
+    item: DynamicTrackTagRecord | Mapping[str, Any],
+) -> dict[str, Any]:
+    """将 2A Track 快照或字典压缩为紧凑增量记录。"""
+    if isinstance(item, DynamicTrackTagRecord):
+        return {
+            "id": item.track_id,
+            "lbl": item.semantic_label,
+            "life": item.lifecycle,
+            "xyz": [round(float(v), 2) for v in item.center_xyz],
+            "vel": [round(float(v), 2) for v in item.velocity_xyz],
+        }
+    return {
+        "id": item.get("track_id"),
+        "lbl": item.get("semantic_label", "dynamic_unknown"),
+        "life": item.get("lifecycle", "active"),
+        "xyz": [round(float(v), 2) for v in (item.get("center_xyz") or (0.0, 0.0, 0.0))[:3]],
+        "vel": [round(float(v), 2) for v in (item.get("velocity_xyz") or (0.0, 0.0, 0.0))[:3]],
+    }
+
+
+class ThreeSegmentContextBuilder:
+    """组装三段式上下文（冻结 Prefix A + 温 Prefix B + 易变 Delta Tail）与消息列表。"""
+
+    def __init__(
+        self,
+        *,
+        playbooks: Mapping[str, TacticalPlaybook] = DEFAULT_TACTICAL_PLAYBOOKS,
+        allowed_image_roots: Iterable[str | Path] | None = None,
+        compress_max_bytes: int | None = None,
+    ) -> None:
+        self.playbooks = dict(playbooks)
+        self.allowed_image_roots = (
+            tuple(Path(root) for root in allowed_image_roots)
+            if allowed_image_roots is not None
+            else None
+        )
+        self.compress_max_bytes = compress_max_bytes
+        self._cached_prefix_a_key: tuple[str, tuple[str, ...]] | None = None
+        self._cached_prefix_a: str = ""
+        self._cached_prefix_b_key: tuple[int, str] | None = None
+        self._cached_prefix_b_text: str = ""
+        self._image_part_cache: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
+        self.last_prefix_stats: dict[str, Any] = {}
+
+    def _encode_cached_image(self, image_path: str | Path, *, cacheable: bool) -> dict[str, Any] | None:
+        path_obj = Path(image_path)
+        cache_key: tuple[str, int, int, bool] | None = None
+        if cacheable:
+            try:
+                st = path_obj.stat()
+                cache_key = (str(path_obj), int(st.st_mtime_ns), int(st.st_size), True)
+                cached = self._image_part_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+            except OSError:
+                cache_key = None
+
+        part = encode_image_part(
+            path_obj,
+            allowed_roots=self.allowed_image_roots,
+            compress_max_bytes=self.compress_max_bytes,
+        )
+        if part is not None and cache_key is not None:
+            if len(self._image_part_cache) >= 64:
+                self._image_part_cache.clear()
+            self._image_part_cache[cache_key] = part
+        return part
+
+    def build_bundle(
+        self,
+        *,
+        topology_summary: Mapping[str, Any] | str | None = None,
+        submap_summary: Mapping[str, Any] | str | None = None,
+        prefix_b_images: Sequence[str | Path] = (),
+        delta_tail_image: str | Path | None = None,
+        probe_signal: FastProbeSignal | None = None,
+        delta_time_s: float | None = None,
+        delta_translation_m: float | None = None,
+        delta_pose_xyz: Sequence[float] | None = None,
+        track_deltas: Sequence[DynamicTrackTagRecord | Mapping[str, Any]] = (),
+        action_progress: Mapping[str, Any] | str | None = None,
+        prefix_revision: int = 0,
+        extra_redlines: Sequence[str] = (),
+    ) -> ThreeSegmentContextBundle:
+        """生成带修订号缓存的三段式 `ThreeSegmentContextBundle`。"""
+        topo_text = _compact_json_block(topology_summary)
+        redlines = tuple(str(r).strip() for r in extra_redlines if str(r).strip())
+        a_key = (topo_text, redlines)
+        if self._cached_prefix_a_key != a_key or not self._cached_prefix_a:
+            redline_block = "\n".join(f"- {r}" for r in redlines) if redlines else "- 严禁越障碰撞"
+            self._cached_prefix_a = (
+                "你是具身导航 Layer 1 异步战术快选器。只能从以下预设预案中选择一项，"
+                "或输出 ESCALATE_SLOW 唤醒慢脑。\n"
+                '只回复 1 行紧凑 JSON: {"playbook_id":"<ID>","risk":0..3,'
+                '"target_id":null|"<ID>","reason_code":"<ASCII<=12>"}\n'
+                f"{_format_playbook_catalog(self.playbooks)}\n"
+                f"NAVIGATION_REDLINES:\n{redline_block}\n"
+                f"FLOOR_TOPOLOGY:\n{topo_text}"
+            )
+            self._cached_prefix_a_key = a_key
+
+        rev = int(prefix_revision)
+        submap_text = _compact_json_block(submap_summary)
+        b_key = (rev, submap_text)
+        if self._cached_prefix_b_key != b_key or not self._cached_prefix_b_text:
+            self._cached_prefix_b_text = f"[PREFIX_B rev={rev}]\n{submap_text}"
+            self._cached_prefix_b_key = b_key
+
+        imgs = tuple(str(p) for p in prefix_b_images)
+        if len(imgs) > 4:
+            raise ValueError(f"prefix_b_images 最多允许 4 张图，实际为 {len(imgs)}")
+
+        eff_dt = (
+            float(delta_time_s)
+            if delta_time_s is not None
+            else (probe_signal.delta_time_s if probe_signal is not None else 0.0)
+        )
+        eff_dp = (
+            float(delta_translation_m)
+            if delta_translation_m is not None
+            else (probe_signal.delta_translation_m if probe_signal is not None else 0.0)
+        )
+        tail_payload: dict[str, Any] = {
+            "delta_t_s": round(eff_dt, 3),
+            "delta_p_m": round(eff_dp, 3),
+        }
+        if delta_pose_xyz is not None and len(delta_pose_xyz) >= 3:
+            tail_payload["delta_xyz_m"] = [round(float(v), 3) for v in delta_pose_xyz[:3]]
+        if probe_signal is not None:
+            tail_payload["fast_probe"] = probe_signal.to_dict()
+        if track_deltas:
+            tail_payload["track_deltas"] = [
+                _normalize_track_delta(item) for item in list(track_deltas)[:12]
+            ]
+        if action_progress is not None:
+            tail_payload["action_progress"] = (
+                dict(action_progress) if isinstance(action_progress, Mapping) else str(action_progress)
+            )
+        delta_text = json.dumps(
+            tail_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+
+        return ThreeSegmentContextBundle(
+            prefix_a_frozen=self._cached_prefix_a,
+            prefix_b_warm=self._cached_prefix_b_text,
+            prefix_b_images=imgs,
+            delta_tail_text=delta_text,
+            delta_tail_image=str(delta_tail_image) if delta_tail_image is not None else None,
+            prefix_revision=rev,
+        )
+
+    def build_messages(
+        self,
+        bundle: ThreeSegmentContextBundle,
+        *,
+        supports_vision: bool = True,
+        allowed_image_roots: Iterable[str | Path] | None = None,
+    ) -> list[dict[str, Any]]:
+        """将三段式上下文包转换为前缀缓存友好的 OpenAI Chat 消息列表。"""
+        saved_roots = self.allowed_image_roots
+        if allowed_image_roots is not None:
+            self.allowed_image_roots = tuple(Path(r) for r in allowed_image_roots)
+        try:
+            prefix_b_parts: list[dict[str, Any]] = []
+            if supports_vision:
+                for img_path in bundle.prefix_b_images:
+                    part = self._encode_cached_image(img_path, cacheable=True)
+                    if part is not None:
+                        prefix_b_parts.append(part)
+
+            prefix_b_text = bundle.prefix_b_warm or f"[PREFIX_B rev={bundle.prefix_revision}]"
+            if prefix_b_parts:
+                prefix_b_content: Any = [{"type": "text", "text": prefix_b_text}, *prefix_b_parts]
+            else:
+                prefix_b_content = prefix_b_text
+
+            delta_parts: list[dict[str, Any]] = []
+            if supports_vision and bundle.delta_tail_image is not None:
+                part = self._encode_cached_image(bundle.delta_tail_image, cacheable=False)
+                if part is not None:
+                    delta_parts.append(part)
+
+            if delta_parts:
+                delta_content: Any = [{"type": "text", "text": bundle.delta_tail_text}, *delta_parts]
+            else:
+                delta_content = bundle.delta_tail_text
+
+            prefix_chars = len(bundle.prefix_a_frozen) + len(prefix_b_text)
+            total_chars = max(1, prefix_chars + len(bundle.delta_tail_text))
+            self.last_prefix_stats = {
+                "prefix_revision": bundle.prefix_revision,
+                "prefix_a_chars": len(bundle.prefix_a_frozen),
+                "prefix_b_chars": len(prefix_b_text),
+                "delta_chars": len(bundle.delta_tail_text),
+                "prefix_b_image_count": len(prefix_b_parts),
+                "has_delta_image": bool(delta_parts),
+                "estimated_prefix_ratio": round(prefix_chars / total_chars, 4),
+            }
+
+            return [
+                {"role": "system", "content": bundle.prefix_a_frozen},
+                {"role": "user", "content": prefix_b_content},
+                {"role": "user", "content": delta_content},
+            ]
+        finally:
+            self.allowed_image_roots = saved_roots
+
+
+def parse_fast_selector_verdict(
+    raw_text: str | None,
+    *,
+    playbooks: Mapping[str, TacticalPlaybook] = DEFAULT_TACTICAL_PLAYBOOKS,
+    fallback_playbook_id: str = "NOOP",
+    latency_ms: float = 0.0,
+    action_epoch: int = 0,
+    state_epoch: int = 0,
+    frame_seq: int = 0,
+    capture_time_s: float = 0.0,
+) -> FastSelectorVerdict:
+    """解析 Layer 1 快选输出；异常或未知预案安全回退为 `NOOP` 或 `CONT`。"""
+    norm_fallback = str(fallback_playbook_id or "NOOP").strip().upper()
+    if norm_fallback not in ("NOOP", "CONT") and norm_fallback not in playbooks:
+        norm_fallback = "NOOP"
+    eff_latency = float(latency_ms) if math.isfinite(float(latency_ms)) else 0.0
+    eff_capture = float(capture_time_s) if math.isfinite(float(capture_time_s)) else 0.0
+
+    def _fallback(reason: str) -> FastSelectorVerdict:
+        return FastSelectorVerdict(
+            playbook_id=norm_fallback,
+            risk=0,
+            target_id=None,
+            reason_code=reason,
+            action_epoch=int(action_epoch),
+            state_epoch=int(state_epoch),
+            frame_seq=int(frame_seq),
+            capture_time_s=eff_capture,
+            latency_ms=eff_latency,
+            escalate=False,
+        )
+
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return _fallback("empty_response")
+
+    obj = _extract_json_object(raw_text)
+    if obj is None:
+        return _fallback("malformed_json")
+
+    raw_id = obj.get("playbook_id")
+    if raw_id is None:
+        raw_id = obj.get("playbook")
+    if raw_id is None:
+        raw_id = obj.get("act")
+    pb_id = str(raw_id or "").strip().upper()
+    if pb_id == "ESCALATE_SLOW_BRAIN" and "ESCALATE_SLOW" in playbooks and pb_id not in playbooks:
+        pb_id = "ESCALATE_SLOW"
+    if not pb_id or pb_id not in playbooks:
+        return _fallback(f"unknown_playbook:{pb_id or 'missing'}")
+
+    raw_risk = obj.get("risk", 0)
+    try:
+        risk_val = int(raw_risk) if not isinstance(raw_risk, bool) else 0
+    except (TypeError, ValueError):
+        risk_val = 0
+    risk_val = max(0, min(3, risk_val))
+
+    raw_target = obj.get("target_id")
+    target_id = (
+        raw_target.strip()
+        if isinstance(raw_target, str) and raw_target.strip()
+        else None
+    )
+    reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:120]
+    escalate = (pb_id == "ESCALATE_SLOW") or bool(obj.get("escalate", False))
+
+    return FastSelectorVerdict(
+        playbook_id=pb_id,
+        risk=risk_val,
+        target_id=target_id,
+        reason_code=reason_code,
+        action_epoch=int(action_epoch),
+        state_epoch=int(state_epoch),
+        frame_seq=int(frame_seq),
+        capture_time_s=eff_capture,
+        latency_ms=eff_latency,
+        escalate=escalate,
+    )
+
+
+__all__ = [
+    "ThreeSegmentContextBuilder",
+    "parse_fast_selector_verdict",
+]

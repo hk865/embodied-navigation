@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import inspect
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
+from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
 from embodied_navigation.agent.runtime.llm_transport import (
     DecisionCancelledError,
     DecisionHttpStatusError,
@@ -22,6 +24,7 @@ from embodied_navigation.common.llm_config import LlmClientConfig, encode_image_
 
 
 VALID_SENTINEL_ACTS = ("CONT", "PREEMPT", "CANCEL", "STOP", "SPIN")
+FAST_SELECTOR_MIN_MAX_TOKENS = 64
 
 _EMPTY = object()
 
@@ -766,6 +769,82 @@ class FastSentinelClient:
             cancel_token=cancel_token,
         )
 
+    def evaluate_fast_selector(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        playbooks: dict[str, Any] | None = None,
+        fallback_playbook_id: str = "NOOP",
+        action_epoch: int = 0,
+        state_epoch: int = 0,
+        frame_seq: int = 0,
+        capture_time_s: float = 0.0,
+        deadline_monotonic: float | None = None,
+        cancel_token: RequestCancelToken | None = None,
+    ) -> FastSelectorVerdict:
+        """发送三段式快选消息，强制 `max_tokens >= FAST_SELECTOR_MIN_MAX_TOKENS` 防截断。"""
+        from embodied_navigation.agent.contracts.fast_harness import DEFAULT_TACTICAL_PLAYBOOKS
+        from embodied_navigation.agent.runtime.context_bundle import parse_fast_selector_verdict
+
+        resolved_playbooks = (
+            playbooks if playbooks is not None else DEFAULT_TACTICAL_PLAYBOOKS
+        )
+        body = self.build_request_body(messages)
+        body["max_tokens"] = max(
+            FAST_SELECTOR_MIN_MAX_TOKENS,
+            int(body.get("max_tokens", self.config.max_tokens)),
+        )
+        deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else time.monotonic() + self.config.timeout_s
+        )
+        t0 = time.perf_counter()
+        try:
+            raw_text = self.transport.complete(
+                body,
+                deadline=deadline,
+                cancel_token=cancel_token,
+                is_complete=lambda value: _extract_json_object(value) is not None,
+            )
+            return parse_fast_selector_verdict(
+                raw_text,
+                playbooks=resolved_playbooks,
+                fallback_playbook_id=fallback_playbook_id,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+            )
+        except DecisionCancelledError:
+            return FastSelectorVerdict(
+                playbook_id=fallback_playbook_id,
+                risk=0,
+                reason_code="cancelled",
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except Exception as exc:
+            reason = (
+                "timeout"
+                if _is_timeout_error(exc)
+                else f"err:{type(exc).__name__}"[:12]
+            )
+            return FastSelectorVerdict(
+                playbook_id=fallback_playbook_id,
+                risk=0,
+                reason_code=reason,
+                action_epoch=action_epoch,
+                state_epoch=state_epoch,
+                frame_seq=frame_seq,
+                capture_time_s=capture_time_s,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
 
 def _percentile(sorted_vals: list[float], quantile: float) -> float:
     if not sorted_vals:
@@ -791,7 +870,7 @@ class _QueuedDecisionJob:
 
 
 class AsyncDecisionRunner:
-    """单工作线程接收最新帧并丢弃已过期的决策。"""
+    """有界多路在飞（可配置并发）异步决策流水线，支持跨代次主动取消与乱序丢弃。"""
 
     def __init__(
         self,
@@ -801,11 +880,14 @@ class AsyncDecisionRunner:
         max_verdict_age_s: float | None = None,
         max_future_skew_s: float = 0.05,
         clock_fn: Callable[[], float] | None = None,
+        max_in_flight: int = 1,
     ) -> None:
         if stale_policy not in VALID_STALE_POLICIES:
             raise ValueError(
                 f"stale_policy must be one of {VALID_STALE_POLICIES}, got {stale_policy!r}"
             )
+        if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight < 1:
+            raise ValueError("max_in_flight must be a positive integer")
         resolved_max_age: float | None = None
         if max_verdict_age_s is not None:
             resolved_max_age = finite_float(max_verdict_age_s, "max_verdict_age_s")
@@ -815,35 +897,63 @@ class AsyncDecisionRunner:
         if resolved_future_skew < 0.0:
             raise ValueError("max_future_skew_s must be non-negative")
         self._evaluator = evaluator
+        self._callable_accepts_cancel = False
+        if not isinstance(evaluator, FastSentinelClient) and callable(evaluator):
+            try:
+                params = inspect.signature(evaluator).parameters
+                self._callable_accepts_cancel = "cancel_token" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                self._callable_accepts_cancel = False
         self._stale_policy = stale_policy
         self._max_verdict_age_s = resolved_max_age
         self._max_future_skew_s = resolved_future_skew
         self._clock_fn = clock_fn if clock_fn is not None else time.monotonic
+        self._max_in_flight = int(max_in_flight)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending_slot: Any = _EMPTY
-        self._latest_verdict: SentinelVerdict | None = None
+        self._pending_queue: deque[_QueuedDecisionJob] = deque()
+        self._latest_verdict: SentinelVerdict | FastSelectorVerdict | None = None
         self._latest_verdict_capture_time_s: float | None = None
         self._latencies_ms: deque[float] = deque(maxlen=1000)
+        self._decision_ages_ms: deque[float] = deque(maxlen=1000)
+        self._output_gaps_ms: deque[float] = deque(maxlen=1000)
+        self._max_output_gap_ms: float = 0.0
+        self._last_output_time_s: float | None = None
+        self._first_submit_time_s: float | None = None
+        self._accepted_outputs: int = 0
         self._calls = 0
         self._timeouts = 0
         self._dropped_stale = 0
         self._stale_completed_dropped = 0
+        self._stale_latest_dropped = 0
         self._expired_verdicts_dropped = 0
         self._future_verdicts_dropped = 0
+        self._cancelled_stale_epochs = 0
         self._closed = False
         self._next_frame_seq = 0
+        self._next_job_id = 0
         self._latest_submitted_frame_seq = 0
         self._latest_submitted_action_epoch: int | None = None
         self._latest_completed_frame_seq = 0
         self._latest_completed_action_epoch: int | None = None
-        self._active_cancel: RequestCancelToken | None = None
-        self._thread = threading.Thread(
-            target=self._worker_loop,
-            name="sentinel-async-runner",
-            daemon=True,
-        )
-        self._thread.start()
+        self._in_flight: dict[int, tuple[_QueuedDecisionJob, RequestCancelToken]] = {}
+        self._threads: list[threading.Thread] = []
+        for idx in range(self._max_in_flight):
+            t_name = (
+                "sentinel-async-runner"
+                if self._max_in_flight == 1
+                else f"sentinel-async-runner-{idx}"
+            )
+            thread = threading.Thread(
+                target=self._worker_loop,
+                name=t_name,
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
+        self._thread = self._threads[0]
 
     def _run_one(
         self, job: _QueuedDecisionJob, cancel_token: RequestCancelToken
@@ -886,9 +996,37 @@ class AsyncDecisionRunner:
                         cancel_token=cancel_token,
                     )
                 raise TypeError("unsupported sentinel payload type")
-            result = self._evaluator(payload)
+            if self._callable_accepts_cancel:
+                result = self._evaluator(payload, cancel_token=cancel_token)
+            else:
+                result = self._evaluator(payload)
+            if isinstance(result, FastSelectorVerdict):
+                resolved_seq = job.frame_seq if result.frame_seq <= 0 else result.frame_seq
+                resolved_epoch = (
+                    job.action_epoch
+                    if (result.action_epoch == 0 and job.action_epoch is not None)
+                    else result.action_epoch
+                )
+                if resolved_seq != result.frame_seq or resolved_epoch != result.action_epoch:
+                    return FastSelectorVerdict(
+                        playbook_id=result.playbook_id,
+                        risk=result.risk,
+                        target_id=result.target_id,
+                        reason_code=result.reason_code,
+                        action_epoch=resolved_epoch,
+                        state_epoch=result.state_epoch,
+                        frame_seq=resolved_seq,
+                        capture_time_s=(
+                            result.capture_time_s
+                            if result.capture_time_s > 0.0
+                            else (job.capture_time_s or 0.0)
+                        ),
+                        latency_ms=result.latency_ms,
+                        escalate=result.escalate,
+                    )
+                return result
             if not isinstance(result, SentinelVerdict):
-                raise TypeError("evaluator must return SentinelVerdict")
+                raise TypeError("evaluator must return SentinelVerdict or FastSelectorVerdict")
             if result.frame_seq is None or result.action_epoch is None:
                 return SentinelVerdict(
                     act=result.act,
@@ -917,23 +1055,51 @@ class AsyncDecisionRunner:
                 action_epoch=job.action_epoch,
             )
 
+    def _record_accepted_output_locked(
+        self,
+        job: _QueuedDecisionJob,
+        verdict: SentinelVerdict,
+        now_check: float,
+    ) -> None:
+        """在持锁状态下登记有效输出并更新决策年龄与连续输出间隔统计。"""
+        self._latest_verdict = verdict
+        self._latest_verdict_capture_time_s = job.capture_time_s
+        self._accepted_outputs += 1
+        age_ms = (
+            max(0.0, (now_check - job.capture_time_s) * 1000.0)
+            if job.capture_time_s is not None
+            else max(0.0, float(verdict.latency_ms))
+        )
+        self._decision_ages_ms.append(age_ms)
+        if self._last_output_time_s is not None:
+            gap_ms = max(0.0, (now_check - self._last_output_time_s) * 1000.0)
+            self._output_gaps_ms.append(gap_ms)
+            if gap_ms > self._max_output_gap_ms:
+                self._max_output_gap_ms = gap_ms
+        self._last_output_time_s = now_check
+
     def _worker_loop(self) -> None:
         while True:
             with self._cond:
-                while self._pending_slot is _EMPTY and not self._closed:
+                while not self._pending_queue and not self._closed:
                     self._cond.wait()
                 if self._closed:
                     return
-                job: _QueuedDecisionJob = self._pending_slot
-                self._pending_slot = _EMPTY
+                job: _QueuedDecisionJob = self._pending_queue.popleft()
+                self._next_job_id += 1
+                job_id = self._next_job_id
                 cancel_token = RequestCancelToken()
-                self._active_cancel = cancel_token
+                self._in_flight[job_id] = (job, cancel_token)
 
             verdict = self._run_one(job, cancel_token)
             with self._cond:
-                self._active_cancel = None
+                self._in_flight.pop(job_id, None)
                 self._calls += 1
-                if verdict.fallback and "timeout" in verdict.reason.lower():
+                is_fallback = bool(getattr(verdict, "fallback", False))
+                verdict_reason = str(
+                    getattr(verdict, "reason", getattr(verdict, "reason_code", "")) or ""
+                )
+                if is_fallback and "timeout" in verdict_reason.lower():
                     self._timeouts += 1
                 self._latencies_ms.append(float(verdict.latency_ms))
                 if self._closed:
@@ -959,19 +1125,27 @@ class AsyncDecisionRunner:
                         self._future_verdicts_dropped += 1
                     elif expired_age:
                         self._expired_verdicts_dropped += 1
-                    elif not stale_frame and not stale_epoch:
-                        self._latest_verdict = verdict
-                        self._latest_verdict_capture_time_s = job.capture_time_s
+                    elif stale_frame or stale_epoch:
+                        self._stale_latest_dropped += 1
+                    else:
+                        self._record_accepted_output_locked(job, verdict, now_check)
                 else:
-                    stale_frame = job.frame_seq <= self._latest_completed_frame_seq
-                    if not stale_epoch and not future_capture:
-                        self._latest_completed_frame_seq = max(
-                            self._latest_completed_frame_seq, job.frame_seq
+                    eff_epoch = -1 if job.action_epoch is None else job.action_epoch
+                    last_epoch = (
+                        -1
+                        if self._latest_completed_action_epoch is None
+                        else self._latest_completed_action_epoch
+                    )
+                    if self._latest_completed_frame_seq == 0 and self._latest_completed_action_epoch is None:
+                        stale_frame = False
+                    else:
+                        stale_frame = (eff_epoch, job.frame_seq) <= (
+                            last_epoch,
+                            self._latest_completed_frame_seq,
                         )
-                        if job.action_epoch is not None and (
-                            self._latest_completed_action_epoch is None
-                            or job.action_epoch > self._latest_completed_action_epoch
-                        ):
+                    if not stale_epoch and not future_capture and not stale_frame:
+                        self._latest_completed_frame_seq = job.frame_seq
+                        if job.action_epoch is not None:
                             self._latest_completed_action_epoch = job.action_epoch
                     if future_capture:
                         self._future_verdicts_dropped += 1
@@ -980,8 +1154,7 @@ class AsyncDecisionRunner:
                     elif stale_frame or stale_epoch:
                         self._stale_completed_dropped += 1
                     else:
-                        self._latest_verdict = verdict
-                        self._latest_verdict_capture_time_s = job.capture_time_s
+                        self._record_accepted_output_locked(job, verdict, now_check)
 
     def submit(
         self,
@@ -992,7 +1165,7 @@ class AsyncDecisionRunner:
         candidate_ids: Iterable[str] | None = None,
         capture_time_s: float | None = None,
     ) -> bool:
-        """将最新观测和动作代次提交至单槽邮箱。"""
+        """将最新观测和动作代次提交至流水线槽位，并主动取消过期代次的在飞请求。"""
         resolved_candidates: tuple[str, ...] | None = None
         if candidate_ids is not None:
             resolved_candidates = tuple(
@@ -1014,6 +1187,7 @@ class AsyncDecisionRunner:
             else None
         )
 
+        tokens_to_cancel: list[RequestCancelToken] = []
         with self._cond:
             if self._closed:
                 return False
@@ -1031,6 +1205,7 @@ class AsyncDecisionRunner:
                 resolved_seq = frame_seq
                 self._next_frame_seq = max(self._next_frame_seq, resolved_seq)
 
+            epoch_advanced = False
             if action_epoch is not None:
                 if (
                     isinstance(action_epoch, bool)
@@ -1043,11 +1218,37 @@ class AsyncDecisionRunner:
                     and action_epoch < self._latest_submitted_action_epoch
                 ):
                     return False
+                if (
+                    self._latest_submitted_action_epoch is None
+                    or action_epoch > self._latest_submitted_action_epoch
+                ):
+                    epoch_advanced = True
                 self._latest_submitted_action_epoch = action_epoch
+
+            if self._first_submit_time_s is None:
+                self._first_submit_time_s = float(self._clock_fn())
 
             self._latest_submitted_frame_seq = max(
                 self._latest_submitted_frame_seq, resolved_seq
             )
+            if epoch_advanced and action_epoch is not None:
+                # 动作代次推进时，丢弃队列中旧代次待执行任务并主动取消仍在飞的旧代次请求套接字。
+                if self._pending_queue:
+                    kept: deque[_QueuedDecisionJob] = deque()
+                    for queued in self._pending_queue:
+                        if queued.action_epoch is not None and queued.action_epoch < action_epoch:
+                            self._dropped_stale += 1
+                        else:
+                            kept.append(queued)
+                    self._pending_queue = kept
+                tokens_to_cancel = [
+                    tok
+                    for j, tok in self._in_flight.values()
+                    if j.action_epoch is not None and j.action_epoch < action_epoch
+                ]
+                if tokens_to_cancel:
+                    self._cancelled_stale_epochs += len(tokens_to_cancel)
+
             if self._stale_policy == "latest_submitted":
                 # 提交新动作代次或新帧后，丢弃尚未消费的过期裁决。
                 self._latest_verdict = None
@@ -1061,18 +1262,25 @@ class AsyncDecisionRunner:
                 self._latest_verdict = None
                 self._latest_verdict_capture_time_s = None
 
-            if self._pending_slot is not _EMPTY:
+            pending_cap = max(1, self._max_in_flight - len(self._in_flight))
+            while len(self._pending_queue) >= pending_cap:
+                self._pending_queue.popleft()
                 self._dropped_stale += 1
-            self._pending_slot = _QueuedDecisionJob(
-                payload=payload,
-                frame_seq=resolved_seq,
-                action_epoch=action_epoch,
-                candidate_ids=resolved_candidates,
-                deadline_monotonic=deadline,
-                capture_time_s=resolved_capture_time,
+            self._pending_queue.append(
+                _QueuedDecisionJob(
+                    payload=payload,
+                    frame_seq=resolved_seq,
+                    action_epoch=action_epoch,
+                    candidate_ids=resolved_candidates,
+                    deadline_monotonic=deadline,
+                    capture_time_s=resolved_capture_time,
+                )
             )
-            self._cond.notify()
-            return True
+            self._cond.notify_all()
+
+        for tok in tokens_to_cancel:
+            tok.cancel()
+        return True
 
     def poll_latest(self, *, now_s: float | None = None) -> SentinelVerdict | None:
         """非阻塞取出仍有效的最新决策。"""
@@ -1125,26 +1333,62 @@ class AsyncDecisionRunner:
             return verdict
 
     def stats(self) -> dict[str, Any]:
-        """返回延迟分位数及完成、超时和丢弃计数。"""
+        """返回延迟分位数、流水线输出频率、最坏盲窗与过期丢弃率等指标。"""
         with self._lock:
             sorted_lat = sorted(self._latencies_ms)
+            sorted_ages = sorted(self._decision_ages_ms)
+            stale_drops = (
+                self._stale_completed_dropped
+                + self._stale_latest_dropped
+                + self._expired_verdicts_dropped
+                + self._future_verdicts_dropped
+            )
+            stale_drop_rate = (
+                round(min(1.0, stale_drops / self._calls), 4)
+                if self._calls > 0
+                else 0.0
+            )
+            effective_hz = 0.0
+            if (
+                self._accepted_outputs > 0
+                and self._last_output_time_s is not None
+                and self._first_submit_time_s is not None
+            ):
+                span_s = self._last_output_time_s - self._first_submit_time_s
+                if span_s > 1e-9:
+                    effective_hz = round(self._accepted_outputs / span_s, 3)
             result: dict[str, Any] = {
                 "calls": self._calls,
                 "timeouts": self._timeouts,
                 "dropped_stale": self._dropped_stale,
                 "stale_policy": self._stale_policy,
                 "latest_completed_frame_seq": self._latest_completed_frame_seq,
+                "latest_completed_action_epoch": self._latest_completed_action_epoch,
                 "stale_completed_dropped": self._stale_completed_dropped,
+                "stale_latest_dropped": self._stale_latest_dropped,
                 "expired_verdicts_dropped": self._expired_verdicts_dropped,
                 "future_verdicts_dropped": self._future_verdicts_dropped,
+                "cancelled_stale_epochs": self._cancelled_stale_epochs,
+                "max_in_flight": self._max_in_flight,
+                "in_flight": len(self._in_flight),
+                "accepted_outputs": self._accepted_outputs,
                 "p50_ms": _percentile(sorted_lat, 0.50),
                 "p95_ms": _percentile(sorted_lat, 0.95),
+                "decision_age_p50_ms": _percentile(sorted_ages, 0.50),
+                "decision_age_p95_ms": _percentile(sorted_ages, 0.95),
+                "max_output_gap_ms": round(self._max_output_gap_ms, 3),
+                "stale_drop_rate": stale_drop_rate,
+                "effective_output_hz": effective_hz,
             }
             if isinstance(self._evaluator, FastSentinelClient):
                 result["last_request_modalities"] = dict(
                     self._evaluator.last_request_modalities
                 )
             return result
+
+    def metrics(self) -> dict[str, Any]:
+        """返回与 `stats()` 对齐的流水线延迟、输出间隔与过期丢弃指标字典。"""
+        return self.stats()
 
     @property
     def latest_completed_frame_seq(self) -> int:
@@ -1154,7 +1398,7 @@ class AsyncDecisionRunner:
     @property
     def has_pending_or_active(self) -> bool:
         with self._lock:
-            return self._pending_slot is not _EMPTY or self._active_cancel is not None
+            return bool(self._pending_queue) or bool(self._in_flight)
 
     @property
     def calls(self) -> int:
@@ -1180,14 +1424,20 @@ class AsyncDecisionRunner:
         return self.stats()["p95_ms"]
 
     def shutdown(self, timeout_s: float = 2.0) -> bool:
-        """停止工作线程并取消正在执行的请求。"""
+        """停止所有工作线程并取消正在执行的请求。"""
         with self._cond:
             self._closed = True
-            self._pending_slot = _EMPTY
+            self._pending_queue.clear()
             self._latest_verdict = None
-            active_cancel = self._active_cancel
+            active_cancels = [tok for _, tok in self._in_flight.values()]
             self._cond.notify_all()
-        if active_cancel is not None:
+        for active_cancel in active_cancels:
             active_cancel.cancel()
-        self._thread.join(timeout=timeout_s)
-        return not self._thread.is_alive()
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        all_stopped = True
+        for thread in self._threads:
+            rem = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=rem)
+            if thread.is_alive():
+                all_stopped = False
+        return all_stopped

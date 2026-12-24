@@ -22,6 +22,10 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from embodied_navigation.agent.contracts.fast_harness import (
+    FastProbeSignal,
+    FastSelectorVerdict,
+)
 from embodied_navigation.agent.runtime.arbiter import (
     ActiveTaskSegment,
     ArbiterDecision,
@@ -84,6 +88,8 @@ class FourDLoopStepInput:
     local_obstacles_body: Sequence[Sequence[float]] = ()
     dynamic_track_appearances: Mapping[str, Sequence[float]] | None = None
     pre_loop_T_world_body: np.ndarray | None = None
+    probe_signal: FastProbeSignal | None = None
+    fast_verdict: FastSelectorVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -844,13 +850,17 @@ class FourDEmbodiedLoop:
                 frame_id="map",
                 available_candidates=tuple(self._available_candidates),
             )
-            arb_decision = self.arbiter.evaluate(
-                segment,
-                dynamic_occupancies=arb_occupancies,
-                localization_health=eff_health,
-                scene_deltas=arb_deltas,
-                now_s=step_t,
-            )
+            arb_kwargs: dict[str, Any] = {
+                "dynamic_occupancies": arb_occupancies,
+                "localization_health": eff_health,
+                "scene_deltas": arb_deltas,
+                "now_s": step_t,
+            }
+            if step_input.probe_signal is not None:
+                arb_kwargs["probe_signal"] = step_input.probe_signal
+            if step_input.fast_verdict is not None:
+                arb_kwargs["fast_verdict"] = step_input.fast_verdict
+            arb_decision = self.arbiter.evaluate(segment, **arb_kwargs)
             ev = arb_decision.task_event
             action_taken = ev.action
 
@@ -891,6 +901,37 @@ class FourDEmbodiedLoop:
                     action_epoch=ev.action_epoch,
                     obs=obs_mb,
                 )
+            elif ev.action == "playbook":
+                pb_params = dict(ev.maneuver_params or {})
+                if ev.goal_xyz_m is not None:
+                    mailbox_payload = self.dispatch_goal(
+                        ev.goal_xyz_m,
+                        target_label=self._active_target_label,
+                        target_instance_id=self._active_target_instance_id,
+                        submap_id=step_input.submap_id,
+                        T_world_submap=self._submap_poses.get(step_input.submap_id),
+                        preempt=True,
+                        reverse=bool(pb_params.get("reverse", False)),
+                        obs=obs_mb,
+                    )
+                elif float(pb_params.get("duration_s", 0.0)) > 0.0 and hasattr(
+                    self.adapter, "submit_maneuver"
+                ):
+                    fwd = max(-0.8, min(0.8, float(pb_params.get("body_forward_mps", 0.0))))
+                    if bool(pb_params.get("reverse", False)) and fwd > 0.0:
+                        fwd = -fwd
+                    lat = max(-0.05, min(0.05, float(pb_params.get("body_lateral_mps", 0.0))))
+                    yaw_r = max(-0.15, min(0.15, float(pb_params.get("yaw_rate_rps", 0.0))))
+                    dur = max(0.1, min(2.0, float(pb_params.get("duration_s", 0.5))))
+                    mailbox_payload = self.adapter.submit_maneuver(
+                        body_forward_mps=fwd,
+                        body_lateral_mps=lat,
+                        yaw_rate_rps=yaw_r,
+                        duration_s=dur,
+                        preempt=True,
+                        action_epoch=ev.action_epoch,
+                        obs=obs_mb,
+                    )
 
         self._prev_pose_revision = effective_rev
         self._prev_step_time_s = step_t

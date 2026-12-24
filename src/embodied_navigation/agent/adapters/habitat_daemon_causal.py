@@ -1867,7 +1867,7 @@ class MemoryViewCoordinator:
                             evidence_frame="habitat_world",
                             evidence_stamp_s=float(seq_hit),
                         )
-                        if fusion_status in ("created", "fused"):
+                        if node is not None and fusion_status in ("created", "fused"):
                             obj_meta = world.memory.object_metadata(node.object_id)
                             inst_ver = max(1, int(obj_meta.instance_version)) if obj_meta is not None else 1
                             world.events.link_sequence += 1

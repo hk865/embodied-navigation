@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from embodied_navigation.perception.vision_tools import (
@@ -306,7 +307,7 @@ class GroundingDinoBackend:
 
 
 class HfSiglipEmbedder:
-    """Local HuggingFace/ModelScope SigLIP continuous image & text embedder."""
+    """本地 HuggingFace/ModelScope SigLIP 图像与文本连续向量编码器。"""
 
     def __init__(self, model_dir: str, device: str) -> None:
         import torch
@@ -318,6 +319,77 @@ class HfSiglipEmbedder:
         self._device = str(device)
         self._processor = AutoProcessor.from_pretrained(str(path), local_files_only=True)
         self._model = AutoModel.from_pretrained(str(path), local_files_only=True).to(self._device).eval()
+        self._fast_cfg = self._init_fast_preprocess_cfg(torch, self._device)
+
+    def _init_fast_preprocess_cfg(self, torch: Any, device: str) -> dict[str, Any] | None:
+        """从 `image_processor` 读取预处理参数以启用设备端张量快路径。"""
+        img_proc = getattr(self._processor, "image_processor", None)
+        if img_proc is None:
+            return None
+        size_cfg = getattr(img_proc, "size", None)
+        if isinstance(size_cfg, dict):
+            h = size_cfg.get("height")
+            w = size_cfg.get("width")
+            if h is None or w is None:
+                return None
+            target_size = (int(h), int(w))
+        elif hasattr(size_cfg, "height") and hasattr(size_cfg, "width"):
+            h = getattr(size_cfg, "height", None)
+            w = getattr(size_cfg, "width", None)
+            if h is None or w is None:
+                return None
+            target_size = (int(h), int(w))
+        elif isinstance(size_cfg, int):
+            target_size = (int(size_cfg), int(size_cfg))
+        else:
+            return None
+        mean = getattr(img_proc, "image_mean", None)
+        std = getattr(img_proc, "image_std", None)
+        rescale_factor = getattr(img_proc, "rescale_factor", None)
+        if mean is None or std is None or rescale_factor is None or len(mean) != 3 or len(std) != 3:
+            return None
+        resample = getattr(img_proc, "resample", 2)
+        interp_mode = "bicubic" if int(resample) == 3 else "bilinear"
+        return {
+            "size": target_size,
+            "interp_mode": interp_mode,
+            "rescale_factor": float(rescale_factor),
+            "mean": torch.tensor(mean, dtype=torch.float32, device=device).view(1, 3, 1, 1),
+            "std": torch.tensor(std, dtype=torch.float32, device=device).view(1, 3, 1, 1),
+        }
+
+    def _preprocess_images_fast(self, images: list[Image.Image]) -> Any | None:
+        """将 PIL RGB 图像批量搬运至目标设备并完成缩放与归一化。"""
+        cfg = self._fast_cfg
+        if cfg is None:
+            return None
+        torch = self._torch
+        tensors = []
+        target_h, target_w = cfg["size"]
+        interp_mode = str(cfg.get("interp_mode", "bicubic"))
+        for img in images:
+            if not isinstance(img, Image.Image):
+                return None
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8)
+            if arr.ndim != 3 or arr.shape[2] != 3:
+                return None
+            if not arr.flags["C_CONTIGUOUS"] or not arr.flags["WRITEABLE"]:
+                arr = np.array(arr, dtype=np.uint8, order="C", copy=True)
+            t = torch.from_numpy(arr).to(device=self._device, non_blocking=False)
+            t = t.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+            if t.shape[2] != target_h or t.shape[3] != target_w:
+                t = torch.nn.functional.interpolate(
+                    t,
+                    size=(target_h, target_w),
+                    mode=interp_mode,
+                    align_corners=False,
+                    antialias=True,
+                )
+            tensors.append(t)
+        batch = torch.cat(tensors, dim=0)
+        batch.mul_(cfg["rescale_factor"]).sub_(cfg["mean"]).div_(cfg["std"])
+        return batch
 
     @staticmethod
     def _extract_tensor(out: Any) -> Any:
@@ -325,18 +397,30 @@ class HfSiglipEmbedder:
             return out.pooler_output
         return out
 
-    def embed_images(self, images: list[Image.Image]) -> list[list[float]]:
+    def embed_images_array(self, images: list[Image.Image]) -> np.ndarray:
+        """返回 `(N, D)` `float32` L2 归一化图像特征矩阵，优先走设备端张量快路径。"""
         if not images:
-            return []
+            return np.zeros((0, 0), dtype=np.float32)
         torch = self._torch
-        inputs = self._processor(images=images, return_tensors="pt").to(self._device)
+        pixel_values = self._preprocess_images_fast(images)
+        if pixel_values is not None:
+            inputs: dict[str, Any] = {"pixel_values": pixel_values}
+        else:
+            inputs = dict(self._processor(images=images, return_tensors="pt").to(self._device))
         use_amp = self._device.startswith("cuda")
         with torch.inference_mode(), torch.amp.autocast(
             "cuda", dtype=torch.bfloat16, enabled=use_amp
         ):
             feats = self._extract_tensor(self._model.get_image_features(**inputs))
             feats = feats / feats.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-        return [[round(float(v), 5) for v in row] for row in feats.float().cpu().tolist()]
+        return feats.float().cpu().numpy().astype(np.float32, copy=False)
+
+    def embed_images(self, images: list[Image.Image]) -> list[list[float]]:
+        """返回保留 5 位小数的 L2 归一化图像特征列表。"""
+        arr = self.embed_images_array(images)
+        if arr.size == 0:
+            return []
+        return np.round(arr, 5).tolist()
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:

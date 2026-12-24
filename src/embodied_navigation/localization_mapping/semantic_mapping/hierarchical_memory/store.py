@@ -13,6 +13,10 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 
 from embodied_navigation.common.runtime_io import atomic_write_json
+from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import (
+    DynamicTrackTagRecord,
+    VALID_ANCHOR_KINDS,
+)
 from embodied_navigation.localization_mapping.semantic_mapping.scene_graph import (
     KeyframeSceneGraph,
     ObjectNode,
@@ -87,6 +91,8 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         self._next_zone_seq = 1
         # 在存储写锁临界区内原子定序的不可变信念转换日志，供因果账本确定性映射事件时点。
         self._belief_transitions: list[dict[str, Any]] = []
+        # Wave 2A 动态轨迹隔离区登记表（键为 track_id，值为 (记录, 可选体素边长)）。
+        self._dynamic_quarantines: dict[int, tuple[DynamicTrackTagRecord, float | None]] = {}
 
         for obj_id, obj in self.graph.objects.items():
             self._object_meta[obj_id] = ObjectEvidenceMeta(
@@ -121,7 +127,121 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         """反序列化恢复旧状态时补齐信念转换日志并重建独立可重入锁。"""
         self.__dict__.update(state)
         self._belief_transitions = state.get("_belief_transitions") or []
+        self._dynamic_quarantines = state.get("_dynamic_quarantines") or {}
         self._lock = threading.RLock()
+
+    def register_dynamic_quarantine(
+        self,
+        records: Sequence[DynamicTrackTagRecord],
+        *,
+        voxel_size_m: float | None = None,
+    ) -> int:
+        """登记 Wave 2A 动态轨迹隔离区，阻止动态对象融写入静态三维记忆。"""
+        with self._lock:
+            active_count = 0
+            for rec in records:
+                if rec.quarantine_from_static_memory:
+                    self._dynamic_quarantines[int(rec.track_id)] = (rec, voxel_size_m)
+                    active_count += 1
+                else:
+                    self._dynamic_quarantines.pop(int(rec.track_id), None)
+            return active_count
+
+    def clear_expired_quarantine(
+        self,
+        *,
+        now_ns: int | None = None,
+        max_age_ns: int = 2_000_000_000,
+        track_ids: Sequence[int] | None = None,
+    ) -> int:
+        """清理过期、已退出或指定的动态隔离区记录。"""
+        with self._lock:
+            if track_ids is not None:
+                removed = 0
+                for tid in track_ids:
+                    if self._dynamic_quarantines.pop(int(tid), None) is not None:
+                        removed += 1
+                return removed
+            if not self._dynamic_quarantines:
+                return 0
+            ref_ns = (
+                int(now_ns)
+                if now_ns is not None
+                else max(rec.stamp_ns for rec, _ in self._dynamic_quarantines.values())
+            )
+            expired_ids = [
+                tid
+                for tid, (rec, _) in self._dynamic_quarantines.items()
+                if (ref_ns - int(rec.stamp_ns)) > int(max_age_ns)
+                or rec.lifecycle.lower() in ("expired", "retired", "deleted", "removed")
+            ]
+            for tid in expired_ids:
+                self._dynamic_quarantines.pop(tid, None)
+            return len(expired_ids)
+
+    def quarantine_check(
+        self,
+        world_xyz: Sequence[float],
+        *,
+        stamp_ns: int | None = None,
+        max_age_ns: int | None = None,
+        padding_m: float = 0.25,
+        voxel_size_m: float | None = None,
+    ) -> DynamicTrackTagRecord | None:
+        """检查世界坐标是否落入任一活跃动态隔离区，命中时返回对应轨迹记录。"""
+        with self._lock:
+            if not self._dynamic_quarantines:
+                return None
+            px, py, pz = _finite_xyz(world_xyz, "world_xyz")
+            pad = max(0.0, float(padding_m))
+            for rec, rec_voxel_m in self._dynamic_quarantines.values():
+                if not rec.quarantine_from_static_memory:
+                    continue
+                if (
+                    stamp_ns is not None
+                    and max_age_ns is not None
+                    and (int(stamp_ns) - int(rec.stamp_ns)) > int(max_age_ns)
+                ):
+                    continue
+                cx, cy, cz = rec.center_xyz
+                ex, ey, ez = rec.extent_xyz
+                if (
+                    abs(px - cx) <= 0.5 * max(0.0, ex) + pad
+                    and abs(py - cy) <= 0.5 * max(0.0, ey) + pad
+                    and abs(pz - cz) <= 0.5 * max(0.0, ez) + pad
+                ):
+                    return rec
+                eff_vox = voxel_size_m if voxel_size_m is not None else rec_voxel_m
+                if eff_vox is not None and eff_vox > 0.0 and rec.occupied_voxel_keys:
+                    key = (
+                        int(math.floor(px / eff_vox)),
+                        int(math.floor(py / eff_vox)),
+                        int(math.floor(pz / eff_vox)),
+                    )
+                    if key in rec.occupied_voxel_keys:
+                        return rec
+            return None
+
+    def is_point_in_dynamic_quarantine(
+        self,
+        world_xyz: Sequence[float],
+        *,
+        stamp_ns: int | None = None,
+        max_age_ns: int | None = None,
+        padding_m: float = 0.25,
+        voxel_size_m: float | None = None,
+    ) -> bool:
+        """判定世界坐标是否处于活跃动态隔离区内。"""
+        return (
+            self.quarantine_check(
+                world_xyz,
+                stamp_ns=stamp_ns,
+                max_age_ns=max_age_ns,
+                padding_m=padding_m,
+                voxel_size_m=voxel_size_m,
+            )
+            is not None
+        )
 
     def transaction(self):
         """在同一锁内读取或修改一组对象的证据。"""
@@ -232,10 +352,30 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         attributes: Sequence[str] = (),
         spatial_context: str = "",
         embedding: Sequence[float] | None = None,
+        anchor_kind: str = "object",
+        best_crop_box_xyxy: Sequence[int] | None = None,
+        best_crop_path: str | None = None,
+        best_crop_score: float = 0.0,
+        ocr_text: str = "",
     ) -> ObjectNode:
         """在底层场景图中登记三维物体及其版本与元信息（受生产可重入锁保护）。"""
         with self._lock:
             norm_prod = normalize_producer(producer)
+            norm_kind = str(anchor_kind or "object").strip() or "object"
+            if norm_kind not in VALID_ANCHOR_KINDS:
+                raise ValueError(
+                    f"anchor_kind 必须属于 {VALID_ANCHOR_KINDS}，实际为 {anchor_kind!r}"
+                )
+            norm_box = (
+                (
+                    int(best_crop_box_xyxy[0]),
+                    int(best_crop_box_xyxy[1]),
+                    int(best_crop_box_xyxy[2]),
+                    int(best_crop_box_xyxy[3]),
+                )
+                if best_crop_box_xyxy is not None
+                else None
+            )
             node = self.graph.add_object(
                 label=label,
                 anchor_keyframe_id=keyframe_id,
@@ -273,6 +413,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 last_verified_world_xyz=world_t,
                 keyframe_local_obs={keyframe_id: local_t},
                 keyframe_verified_obs={keyframe_id: (str(label).strip(), world_t, norm_prod)},
+                anchor_kind=norm_kind,
+                best_crop_box_xyxy=norm_box,
+                best_crop_path=(str(best_crop_path) if best_crop_path is not None else None),
+                best_crop_score=float(best_crop_score),
+                ocr_text=str(ocr_text or "").strip(),
             )
             return node
 
@@ -297,11 +442,17 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         embedding: Sequence[float] | None = None,
         fusion_radius_m: float = 0.75,
         unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
-    ) -> tuple[ObjectNode, bool]:
+        anchor_kind: str = "object",
+        best_crop_box_xyxy: Sequence[int] | None = None,
+        best_crop_path: str | None = None,
+        best_crop_score: float = 0.0,
+        ocr_text: str = "",
+        quarantine_check: bool = True,
+    ) -> tuple[ObjectNode | None, bool]:
         """插入新三维物体或将其融合到邻近同类实例中。
 
-        返回 ``(node, fused_into_existing)``；其中抑制重复创建已反驳标签时亦返回 ``True``，
-        需要显式区分 ``created / fused / suppressed`` 的调用方应改用 ``add_or_fuse_object_with_status``。
+        返回 ``(node, fused_into_existing)``；其中抑制重复创建已反驳标签或命中动态隔离区时亦返回 ``True``，
+        需要显式区分 ``created / fused / suppressed / quarantined_dynamic`` 的调用方应改用 ``add_or_fuse_object_with_status``。
         """
         node, status = self.add_or_fuse_object_with_status(
             label,
@@ -322,6 +473,12 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             embedding=embedding,
             fusion_radius_m=fusion_radius_m,
             unverified_producers=unverified_producers,
+            anchor_kind=anchor_kind,
+            best_crop_box_xyxy=best_crop_box_xyxy,
+            best_crop_path=best_crop_path,
+            best_crop_score=best_crop_score,
+            ocr_text=ocr_text,
+            quarantine_check=quarantine_check,
         )
         return node, status != "created"
 
@@ -346,8 +503,14 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         embedding: Sequence[float] | None = None,
         fusion_radius_m: float = 0.75,
         unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
-    ) -> tuple[ObjectNode, str]:
-        """在生产可重入锁保护下插入或融合三维物体并显式返回状态（created、fused 或 suppressed）。"""
+        anchor_kind: str = "object",
+        best_crop_box_xyxy: Sequence[int] | None = None,
+        best_crop_path: str | None = None,
+        best_crop_score: float = 0.0,
+        ocr_text: str = "",
+        quarantine_check: bool = True,
+    ) -> tuple[ObjectNode | None, str]:
+        """在生产可重入锁保护下插入或融合三维物体并显式返回状态（created、fused、suppressed 或 quarantined_dynamic）。"""
         with self._lock:
             return self._add_or_fuse_object_with_status_locked(
                 label,
@@ -368,6 +531,12 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 embedding=embedding,
                 fusion_radius_m=fusion_radius_m,
                 unverified_producers=unverified_producers,
+                anchor_kind=anchor_kind,
+                best_crop_box_xyxy=best_crop_box_xyxy,
+                best_crop_path=best_crop_path,
+                best_crop_score=best_crop_score,
+                ocr_text=ocr_text,
+                quarantine_check=quarantine_check,
             )
 
     def _add_or_fuse_object_with_status_locked(
@@ -391,13 +560,22 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         embedding: Sequence[float] | None = None,
         fusion_radius_m: float = 0.75,
         unverified_producers: Iterable[str] = ("opencode_vlm", "opencode_vlm_unverified"),
-    ) -> tuple[ObjectNode, str]:
+        anchor_kind: str = "object",
+        best_crop_box_xyxy: Sequence[int] | None = None,
+        best_crop_path: str | None = None,
+        best_crop_score: float = 0.0,
+        ocr_text: str = "",
+        quarantine_check: bool = True,
+    ) -> tuple[ObjectNode | None, str]:
         """持有 self._lock 后的物体插入与融合实现。"""
         kf_pose = self.graph.keyframe_poses.get(keyframe_id)
         if kf_pose is None:
             raise ValueError(f"unknown keyframe_id for fusion: {keyframe_id!r}")
         local_arr = np.asarray(_finite_xyz(local_xyz, "local_xyz"), dtype=np.float64)
         world_new = (kf_pose @ np.array([local_arr[0], local_arr[1], local_arr[2], 1.0]))[:3]
+        # 命中活跃 Wave 2A 动态隔离区时严禁创建或融写静态记忆对象。
+        if quarantine_check and self._dynamic_quarantines and self.is_point_in_dynamic_quarantine(world_new):
+            return None, "quarantined_dynamic"
         new_prod = normalize_producer(producer)
         unverified_set = {normalize_producer(p) for p in unverified_producers if str(p or "").strip()}
         new_verified = new_prod not in unverified_set
@@ -460,6 +638,11 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
                 attributes=attributes,
                 spatial_context=spatial_context,
                 embedding=embedding,
+                anchor_kind=anchor_kind,
+                best_crop_box_xyxy=best_crop_box_xyxy,
+                best_crop_path=best_crop_path,
+                best_crop_score=best_crop_score,
+                ocr_text=ocr_text,
             )
             return node, "created"
 
@@ -622,7 +805,54 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             )
             meta.attributes = merged_attrs[:8]
         new_emb = _normalize_embedding(embedding)
-        if new_emb is not None:
+        norm_kind = str(anchor_kind or "object").strip() or "object"
+        if norm_kind not in VALID_ANCHOR_KINDS:
+            raise ValueError(
+                f"anchor_kind 必须属于 {VALID_ANCHOR_KINDS}，实际为 {anchor_kind!r}"
+            )
+        if allow_evidence_write and norm_kind != "object":
+            meta.anchor_kind = norm_kind
+        clean_ocr = str(ocr_text or "").strip()
+        crop_score_f = float(best_crop_score)
+        new_crop_box = (
+            (
+                int(best_crop_box_xyxy[0]),
+                int(best_crop_box_xyxy[1]),
+                int(best_crop_box_xyxy[2]),
+                int(best_crop_box_xyxy[3]),
+            )
+            if best_crop_box_xyxy is not None
+            else None
+        )
+        if allow_evidence_write and clean_ocr and (
+            not meta.ocr_text
+            or crop_score_f >= float(meta.best_crop_score)
+            or len(clean_ocr) > len(meta.ocr_text)
+        ):
+            meta.ocr_text = clean_ocr
+        has_crop_signal = (
+            crop_score_f > 0.0
+            or new_crop_box is not None
+            or best_crop_path is not None
+        )
+        if allow_evidence_write and (has_crop_signal or float(meta.best_crop_score) > 0.0):
+            # 启用最佳视角裁剪得分时，仅在得分严格提升（或首次写入裁剪信息）时替换裁剪框与视觉向量，避免盲目平均模糊。
+            no_existing_crop = (
+                float(meta.best_crop_score) <= 0.0
+                and meta.best_crop_path is None
+                and meta.best_crop_box_xyxy is None
+            )
+            if crop_score_f > float(meta.best_crop_score) or no_existing_crop:
+                meta.best_crop_score = crop_score_f
+                if new_crop_box is not None:
+                    meta.best_crop_box_xyxy = new_crop_box
+                if best_crop_path is not None:
+                    meta.best_crop_path = str(best_crop_path)
+                if new_emb is not None:
+                    meta.embedding = new_emb
+            elif meta.embedding is None and new_emb is not None:
+                meta.embedding = new_emb
+        elif new_emb is not None:
             if meta.embedding is not None and len(meta.embedding) == len(new_emb):
                 avg_emb = (
                     np.asarray(meta.embedding, dtype=np.float64) * n_prev
@@ -1242,6 +1472,14 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
             out_dict["zone_meta"] = {
                 zid: zmeta.to_dict() for zid, zmeta in self._zone_meta.items()
             }
+        if self._dynamic_quarantines:
+            out_dict["dynamic_quarantines"] = [
+                {
+                    **rec.to_dict(),
+                    "voxel_size_m": vox_m,
+                }
+                for rec, vox_m in self._dynamic_quarantines.values()
+            ]
         return out_dict
 
     @classmethod
@@ -1281,6 +1519,24 @@ class HierarchicalMemoryStore(_HierarchicalRetrievalMixin):
         store._next_object_seq = int(counters.get("next_object_seq", len(graph.objects) + 1))
         store._next_attempt_seq = int(counters.get("next_attempt_seq", len(store._attempts) + 1))
         store._next_zone_seq = int(counters.get("next_zone_seq", len(store._zone_meta) + 1))
+        for q_row in data.get("dynamic_quarantines", ()):
+            rec = DynamicTrackTagRecord(
+                track_id=int(q_row["track_id"]),
+                stamp_ns=int(q_row["stamp_ns"]),
+                lifecycle=str(q_row.get("lifecycle", "unknown")),
+                center_xyz=q_row["center_xyz"],
+                velocity_xyz=q_row.get("velocity_xyz", (0.0, 0.0, 0.0)),
+                extent_xyz=q_row.get("extent_xyz", (0.5, 0.5, 1.0)),
+                occupied_voxel_keys=q_row.get("occupied_voxel_keys", ()),
+                semantic_label=str(q_row.get("semantic_label", "dynamic_unknown")),
+                label_confidence=float(q_row.get("label_confidence", 0.0)),
+                quarantine_from_static_memory=bool(q_row.get("quarantine_from_static_memory", True)),
+            )
+            vox_m = q_row.get("voxel_size_m")
+            store.register_dynamic_quarantine(
+                [rec],
+                voxel_size_m=(float(vox_m) if vox_m is not None else None),
+            )
         return store
 
     def save(self, path: str | Path) -> Path:

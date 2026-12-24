@@ -886,6 +886,16 @@ def handle_observe_landmark(ctx: MemoryToolContext, call: ToolCall) -> ToolResul
         evidence_frame=frame.evidence_frame,
         evidence_stamp_s=float(seq),
     )
+    if node is None or fusion_status == "quarantined_dynamic":
+        return ToolResult(
+            call_id=call.call_id,
+            name=call.name,
+            payload={
+                "grounded": False,
+                "reason": "quarantined_dynamic",
+                "label": label,
+            },
+        )
     meta = daemon.memory.object_metadata(node.object_id)
     if fusion_status == "suppressed" or (
         meta is not None and (meta.stale or daemon.memory.is_object_refuted_for_query(node, meta, label))

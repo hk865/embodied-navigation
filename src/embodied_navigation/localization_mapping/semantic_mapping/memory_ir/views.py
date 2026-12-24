@@ -73,16 +73,54 @@ def is_positive_observation(event):
     return hint.get("existence_status", "observed") in ("observed", "present_measured")
 
 
+def is_dynamic_or_quarantined_event(event) -> bool:
+    """判断事件是否带有动态代理（``dynamic_agent``）或静态隔离标记。"""
+    if isinstance(event, EntityObservationEvent):
+        hint = event.kinematics_hint or {}
+        track = hint.get("track")
+        movable = hint.get("movable_class") or (
+            track.get("movable_class") if isinstance(track, Mapping) else None
+        )
+        if movable == "dynamic_agent":
+            return True
+        if hint.get("quarantined_dynamic") or hint.get("quarantine_from_static_memory"):
+            return True
+    elif isinstance(event, StateTransitionEvent):
+        flags = event.evidence_flags
+        if isinstance(flags, Mapping):
+            if flags.get("movable_class") == "dynamic_agent":
+                return True
+            if flags.get("quarantined_dynamic") or flags.get("quarantine_from_static_memory"):
+                return True
+        if event.status == "quarantined_dynamic":
+            return True
+    return False
+
+
 class RetrievalIndexView(FourDTrackView):
-    def __init__(self):
+    def __init__(self, *, quarantined_entities: Iterable[str] = ()):
         super().__init__()
         self._labels = defaultdict(dict)
         self._beliefs = StopVerificationView()
         self._closed_at = {}
+        self._quarantined = set(quarantined_entities)
+
+    def quarantine_entity(self, entity_id: str) -> None:
+        """将指定实体加入静态检索视图隔离集。"""
+        self._quarantined.add(str(entity_id))
+
+    def is_quarantined(self, entity_id: str) -> bool:
+        """判断指定实体是否处于静态检索隔离集中。"""
+        return str(entity_id) in self._quarantined
 
     def apply(self, events):
         for event in events:
             super().apply((event,))
+            if is_dynamic_or_quarantined_event(event):
+                self._quarantined.add(event.entity_id)
+                if isinstance(event, StateTransitionEvent):
+                    self._beliefs.apply((event,))
+                continue
             if isinstance(event, StateTransitionEvent):
                 self._beliefs.apply((event,))
                 if event.kind in {"identity_swap", "ray_clear"}:
@@ -93,7 +131,9 @@ class RetrievalIndexView(FourDTrackView):
     def search(self, label):
         candidates = self._labels.get(label.strip().casefold(), {}).values()
         return tuple(sorted(
-            (event for event in candidates if self._beliefs.status(event.entity_id) != "refuted"
+            (event for event in candidates
+             if event.entity_id not in self._quarantined
+             and self._beliefs.status(event.entity_id) != "refuted"
              and event.ts_ns > self._closed_at.get(event.entity_id, -1)),
             key=lambda event: (-event.score, event.event_id),
         ))

@@ -5,8 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
+from embodied_navigation.agent.contracts.fast_harness import (
+    DEFAULT_TACTICAL_PLAYBOOKS,
+    FastProbeSignal,
+    FastSelectorVerdict,
+    TacticalPlaybook,
+)
 from embodied_navigation.agent.runtime.sentinel_transport import AsyncDecisionRunner, SentinelVerdict
 
 from embodied_navigation.common.geometry import point_to_segment_dist_2d
@@ -31,6 +37,8 @@ VALID_TASK_ACTIONS = (
     "cancel",
     "preempt",
     "yaw",
+    "playbook",
+    "escalate",
     "wake_main_agent",
     "fork_query",
     "stop",
@@ -182,7 +190,7 @@ class LocalizationHealth:
 
 @dataclass(frozen=True)
 class TaskEvent:
-    """Mainline 1 -> Planning / Execution task intervention contract."""
+    """Mainline 1 -> 规划/执行层任务干预契约（向后兼容扩展预案与机动参数）。"""
 
     run_id: str
     action_epoch: int
@@ -196,6 +204,8 @@ class TaskEvent:
     goal_xyz_m: tuple[float, float, float] | None = None
     recoverable: bool = True
     triggered_by: str = "arbiter"
+    playbook_id: str | None = None
+    maneuver_params: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.action not in VALID_TASK_ACTIONS:
@@ -208,6 +218,11 @@ class TaskEvent:
             object.__setattr__(self, "deadline_s", _finite_float(self.deadline_s, "deadline_s"))
         if self.action == "stop" and self.recoverable:
             object.__setattr__(self, "recoverable", False)
+        if self.playbook_id is not None:
+            norm_pb = str(self.playbook_id).strip().upper()
+            object.__setattr__(self, "playbook_id", norm_pb or None)
+        if self.maneuver_params is not None:
+            object.__setattr__(self, "maneuver_params", dict(self.maneuver_params))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -223,6 +238,8 @@ class TaskEvent:
             "goal_xyz_m": list(self.goal_xyz_m) if self.goal_xyz_m is not None else None,
             "recoverable": self.recoverable,
             "triggered_by": self.triggered_by,
+            "playbook_id": self.playbook_id,
+            "maneuver_params": dict(self.maneuver_params) if self.maneuver_params is not None else None,
         }
 
 
@@ -285,6 +302,7 @@ class EventDrivenTaskArbiter:
         default_event_ttl_s: float = 5.0,
         max_fork_in_flight_s: float = 1.5,
         auto_preempt_on_block: bool = True,
+        playbooks: Mapping[str, TacticalPlaybook] = DEFAULT_TACTICAL_PLAYBOOKS,
     ) -> None:
         self.fork_runner = fork_runner
         self.dynamic_block_distance_m = _finite_float(
@@ -304,6 +322,7 @@ class EventDrivenTaskArbiter:
             0.1, _finite_float(max_fork_in_flight_s, "max_fork_in_flight_s")
         )
         self.auto_preempt_on_block = bool(auto_preempt_on_block)
+        self.playbooks = dict(playbooks)
 
         self._frame_seq = 0
         self._fork_in_flight = False
@@ -313,6 +332,7 @@ class EventDrivenTaskArbiter:
         self._last_spin_time_s: float | None = None
         self._forked_keys: set[tuple[int, str]] = set()
         self._fork_state_by_frame: dict[int, tuple[str, bool | None]] = {}
+        self._last_applied_fast_seq: dict[int, int] = {}
         self._metrics: dict[str, int] = {
             "evaluations": 0,
             "fork_triggers": 0,
@@ -321,6 +341,10 @@ class EventDrivenTaskArbiter:
             "health_interventions": 0,
             "scene_interventions": 0,
             "fork_interventions": 0,
+            "probe_interventions": 0,
+            "playbook_interventions": 0,
+            "escalations": 0,
+            "stale_fast_verdicts_dropped": 0,
         }
 
     def metrics(self) -> dict[str, int]:
@@ -405,10 +429,12 @@ class EventDrivenTaskArbiter:
         observation_id: str | None = None,
         target_id: str | None = None,
         goal_xyz_m: tuple[float, float, float] | None = None,
+        playbook_id: str | None = None,
+        maneuver_params: dict[str, Any] | None = None,
     ) -> ArbiterDecision:
         next_epoch = (
             segment.action_epoch + 1
-            if action in ("cancel", "preempt", "yaw")
+            if action in ("cancel", "preempt", "yaw", "playbook")
             else segment.action_epoch
         )
         ev = TaskEvent(
@@ -424,6 +450,8 @@ class EventDrivenTaskArbiter:
             goal_xyz_m=goal_xyz_m,
             recoverable=(action != "stop"),
             triggered_by=triggered_by,
+            playbook_id=playbook_id,
+            maneuver_params=maneuver_params,
         )
         return ArbiterDecision(
             task_event=ev,
@@ -432,6 +460,133 @@ class EventDrivenTaskArbiter:
             record_in_main_context=record_in_main_context,
             fork_reason=fork_reason,
             context_summary=context_summary,
+        )
+
+    def _resolve_fast_verdict_decision(
+        self,
+        segment: ActiveTaskSegment,
+        verdict: FastSelectorVerdict,
+        now_s: float,
+    ) -> ArbiterDecision | None:
+        """按单调 `(action_epoch, frame_seq)` 校核并映射 Layer 1 快选预案结果。"""
+        if verdict.action_epoch < segment.action_epoch:
+            self._metrics["stale_fast_verdicts_dropped"] += 1
+            return None
+        last_seq = self._last_applied_fast_seq.get(verdict.action_epoch, 0)
+        if verdict.frame_seq > 0 and verdict.frame_seq <= last_seq:
+            self._metrics["stale_fast_verdicts_dropped"] += 1
+            return None
+        if verdict.frame_seq > 0:
+            self._last_applied_fast_seq[verdict.action_epoch] = verdict.frame_seq
+            if len(self._last_applied_fast_seq) > 64:
+                oldest_ep = min(self._last_applied_fast_seq)
+                self._last_applied_fast_seq.pop(oldest_ep, None)
+
+        if verdict.escalate or verdict.playbook_id == "ESCALATE_SLOW":
+            self._metrics["escalations"] += 1
+            return self._make_decision(
+                segment,
+                action="escalate",
+                reason=verdict.reason_code or "layer1_escalate_slow",
+                now_s=now_s,
+                triggered_by="layer1_fast_selector",
+                wake_main_agent=True,
+                record_in_main_context=True,
+                source_frame_seq=verdict.frame_seq or None,
+                target_id=verdict.target_id,
+                playbook_id=verdict.playbook_id,
+                context_summary=(
+                    f"[arbiter:layer1_escalate] playbook={verdict.playbook_id} "
+                    f"risk={verdict.risk} reason={verdict.reason_code}"
+                ),
+            )
+
+        if verdict.playbook_id in ("NOOP", "CONT"):
+            self._metrics["ephemeral_cont_count"] += 1
+            return self._make_decision(
+                segment,
+                action="continue",
+                reason=verdict.reason_code or f"layer1_{verdict.playbook_id.lower()}",
+                now_s=now_s,
+                triggered_by="layer1_fast_selector",
+                wake_main_agent=False,
+                record_in_main_context=False,
+                source_frame_seq=verdict.frame_seq or None,
+                playbook_id=verdict.playbook_id,
+            )
+
+        pb = self.playbooks.get(verdict.playbook_id) or DEFAULT_TACTICAL_PLAYBOOKS.get(
+            verdict.playbook_id
+        )
+        if pb is None:
+            return None
+
+        if pb.playbook_id == "DETOUR" and verdict.target_id:
+            default_z = segment.robot_xyz_m[2] if segment.robot_xyz_m is not None else 0.0
+            goal = self._resolve_candidate_goal(
+                segment.available_candidates, verdict.target_id, default_z=default_z
+            )
+            if goal is not None:
+                self._metrics["playbook_interventions"] += 1
+                if pb.wakes_slow_brain:
+                    self._metrics["escalations"] += 1
+                return self._make_decision(
+                    segment,
+                    action="preempt",
+                    reason=verdict.reason_code or "layer1_detour_preempt",
+                    now_s=now_s,
+                    triggered_by="layer1_fast_selector",
+                    wake_main_agent=True,
+                    record_in_main_context=True,
+                    source_frame_seq=verdict.frame_seq or None,
+                    target_id=verdict.target_id,
+                    goal_xyz_m=goal,
+                    playbook_id=pb.playbook_id,
+                    maneuver_params=pb.to_maneuver_params(),
+                    context_summary=(
+                        f"[arbiter:layer1_detour] target={verdict.target_id} "
+                        f"reason={verdict.reason_code}"
+                    ),
+                )
+
+        if pb.requires_clear_side and segment.turning_circle_safe is False:
+            hold_pb = self.playbooks.get("HOLD_WAIT") or DEFAULT_TACTICAL_PLAYBOOKS["HOLD_WAIT"]
+            self._metrics["playbook_interventions"] += 1
+            return self._make_decision(
+                segment,
+                action="playbook",
+                reason=f"{pb.playbook_id.lower()}_unsafe_side_hold",
+                now_s=now_s,
+                triggered_by="layer1_fast_selector",
+                wake_main_agent=hold_pb.wakes_slow_brain,
+                record_in_main_context=hold_pb.wakes_slow_brain,
+                source_frame_seq=verdict.frame_seq or None,
+                target_id=verdict.target_id,
+                playbook_id=hold_pb.playbook_id,
+                maneuver_params=hold_pb.to_maneuver_params(),
+            )
+
+        self._metrics["playbook_interventions"] += 1
+        if pb.wakes_slow_brain:
+            self._metrics["escalations"] += 1
+        return self._make_decision(
+            segment,
+            action="playbook",
+            reason=verdict.reason_code or f"playbook:{pb.playbook_id}",
+            now_s=now_s,
+            triggered_by="layer1_fast_selector",
+            wake_main_agent=pb.wakes_slow_brain,
+            record_in_main_context=pb.wakes_slow_brain,
+            source_frame_seq=verdict.frame_seq or None,
+            target_id=verdict.target_id,
+            playbook_id=pb.playbook_id,
+            maneuver_params=pb.to_maneuver_params(),
+            context_summary=(
+                f"[arbiter:playbook] id={pb.playbook_id} risk={verdict.risk} "
+                f"reason={verdict.reason_code}"
+                if pb.wakes_slow_brain
+                else ""
+            ),
         )
 
     def _consume_pending_fork(
@@ -462,6 +617,8 @@ class EventDrivenTaskArbiter:
             if verdict.frame_seq is not None
             else None
         )
+        if isinstance(verdict, FastSelectorVerdict):
+            return self._resolve_fast_verdict_decision(segment, verdict, now_s)
         if verdict.action_epoch is not None and verdict.action_epoch < segment.action_epoch:
             return None
 
@@ -580,8 +737,10 @@ class EventDrivenTaskArbiter:
         fork_payload: dict[str, Any] | None = None,
         now_s: float | None = None,
         fork_capture_time_s: float | None = None,
+        probe_signal: FastProbeSignal | None = None,
+        fast_verdict: FastSelectorVerdict | None = None,
     ) -> ArbiterDecision:
-        """Evaluate upstream events and decide continue/cancel/preempt/yaw/wake/on-demand-fork."""
+        """按严格抢占优先级仲裁：Layer 0 快探针抢占/升级 > 最新代次 Layer 1 > Layer 2。"""
         cur_now = float(now_s) if now_s is not None else time.monotonic()
         self._metrics["evaluations"] += 1
 
@@ -591,6 +750,59 @@ class EventDrivenTaskArbiter:
             self._fork_submitted_at_s = None
 
         fork_decision = self._consume_pending_fork(segment, cur_now)
+
+        # 0) Layer 0 本地快探针抢占与异常升级拥有最高优先级，先于一切 Layer 1/Layer 2 裁决
+        if probe_signal is not None and probe_signal.action_epoch >= segment.action_epoch:
+            if probe_signal.level == "preempt":
+                self._metrics["probe_interventions"] += 1
+                if probe_signal.recommended_reflex == "HOLD":
+                    hold_pb = (
+                        self.playbooks.get("HOLD_WAIT")
+                        or DEFAULT_TACTICAL_PLAYBOOKS["HOLD_WAIT"]
+                    )
+                    self._metrics["playbook_interventions"] += 1
+                    return self._make_decision(
+                        segment,
+                        action="playbook",
+                        reason=f"layer0_probe_hold:{','.join(probe_signal.flags) or 'near_obstacle'}",
+                        now_s=cur_now,
+                        triggered_by="layer0_fast_probe",
+                        wake_main_agent=False,
+                        record_in_main_context=False,
+                        playbook_id=hold_pb.playbook_id,
+                        maneuver_params=hold_pb.to_maneuver_params(),
+                    )
+                return self._make_decision(
+                    segment,
+                    action="cancel",
+                    reason=f"layer0_probe_preempt:{','.join(probe_signal.flags) or 'critical_obstacle'}",
+                    now_s=cur_now,
+                    triggered_by="layer0_fast_probe",
+                    wake_main_agent=True,
+                    record_in_main_context=True,
+                    context_summary=(
+                        f"[layer0:preempt] flags={list(probe_signal.flags)} "
+                        f"clr={probe_signal.min_clearance_m} ttc={probe_signal.nearest_ttc_s}"
+                    ),
+                )
+            if probe_signal.level == "escalate":
+                self._metrics["probe_interventions"] += 1
+                self._metrics["escalations"] += 1
+                return self._make_decision(
+                    segment,
+                    action="escalate",
+                    reason=f"layer0_probe_escalate:{','.join(probe_signal.flags) or 'anomaly'}",
+                    now_s=cur_now,
+                    triggered_by="layer0_fast_probe",
+                    wake_main_agent=True,
+                    record_in_main_context=True,
+                    playbook_id="ESCALATE_SLOW",
+                    context_summary=(
+                        f"[layer0:escalate] flags={list(probe_signal.flags)} "
+                        f"stuck={probe_signal.stuck_duration_s:.2f}s "
+                        f"clr={probe_signal.min_clearance_m}"
+                    ),
+                )
 
         # 1) LocalizationHealth from Mainline 3 (always checked before any Fork PREEMPT/yaw)
         if localization_health is not None:
@@ -702,6 +914,21 @@ class EventDrivenTaskArbiter:
                     f"source={fresh_blocks[0].source} state={fresh_blocks[0].occupancy}"
                 ),
             )
+
+        # 2.5) LatestEpoch Layer 1 快选结果优先于 Layer 2（SceneDelta / 按需慢脑派生）
+        layer1_decision = (
+            self._resolve_fast_verdict_decision(segment, fast_verdict, cur_now)
+            if fast_verdict is not None
+            else None
+        )
+        if layer1_decision is not None and layer1_decision.task_event.action != "continue":
+            return layer1_decision
+        if (
+            fork_decision is not None
+            and fork_decision.task_event.triggered_by == "layer1_fast_selector"
+            and fork_decision.task_event.action != "continue"
+        ):
+            return fork_decision
 
         # 3) SceneDelta from Mainline 2 / 4D
         delta_ambiguous = False
@@ -869,6 +1096,8 @@ class EventDrivenTaskArbiter:
         # Silent continue (no LLM calls, no context writes)
         if fork_decision is not None:
             return fork_decision
+        if layer1_decision is not None:
+            return layer1_decision
         return self._make_decision(
             segment,
             action="continue",
