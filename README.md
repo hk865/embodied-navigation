@@ -1,5 +1,7 @@
 # Embodied Navigation · 具身导航
 
+> 2026-12-24 本地实验分支 `exp/slam-multiview-visual-surfaces` 的 [Wave 2B 收口清单](experiments/surface-navigation/CLOSURE_MANIFEST.md)分别列出视觉边界修复、只读发布器和可选规划换系的审阅范围。支廊失去支撑时的回退仅完成离线验证。原生启动器的[分段脚本](scripts/dynanav/)随入口一起使用，默认控制源不变。12 月 21–23 日的四批实验已保留报告和配套证据，原包已清理。
+
 > 2026-12-23 本地 `exp/slam-multiview-visual-surfaces` 新增 [Isaac Sim 复访实走与独立地图对照](experiments/surface-navigation/REPORT.md)。[交互入口](experiments/surface-navigation/console.sh)只在显式表面实验中把固定历史面校正和 IMU 传播接给 PCT、SCAN 及 Go2 航点控制。默认启动方式保持不变。[离线复核](experiments/surface-navigation/evaluate.sh)与实走分离。两趟主对照和 60 个独立机位见数据卷 `runs/slam-multiview-visual-surfaces/20261223T045023Z/delivery/index.html`。
 
 > 2026-12-23 本地 `exp/slam-multiview-visual-surfaces` 新增[连续表面、玻璃光路与在线定位实验](experiments/continuous-surface-feedback/REPORT.md)。按 [reproduce.sh](experiments/continuous-surface-feedback/reproduce.sh) 分阶段复核 Isaac Sim 台架、原始三路消息和隔离 ROS 发布。交互页位于数据卷 `runs/slam-multiview-visual-surfaces/20261222T161257Z/delivery/index.html`。实验使用既有走行记录，保持导航默认路径不变。

@@ -13,7 +13,7 @@
 - [x] 2026-12-22 [Isaac Sim 环境重建实验](../../experiments/isaac-surface-reconstruction/REPORT.md)从单体到多物体回环和不同方向的办公室路线，分别对照首帧锚定轨迹、逐束去畸变、共享顶点精化、2DGS、全屋实例、生成补全与接触。数据卷 `runs/slam-multiview-visual-surfaces/20261221T142140Z/` 存放原始观测、验证和交付文件。
 - [x] 2026-12-22 [Go2 实走与 FAST-LIVO2 联调](../../experiments/isaac-robot-reconstruction/REPORT.md)。固定上轮 `fedb931`，同办公室完成三趟返回和一次通道折返，复测原生逐束数据、扫内补偿、回环轨迹、跨趟平面、网格与 2DGS，复现并修正前向视觉更新的补丁采样越界。数据卷 `runs/slam-multiview-visual-surfaces/20261222T032514Z/`。现有控制使用在线里程计，重建及旧图定位为离线验证。
 - [x] 2026-12-23 [连续面、透明与反射候选、定位反馈](../../experiments/continuous-surface-feedback/REPORT.md)。固定 `35de7ab` 和 2C 选择器来源 `e9c4e1c`，16 组台架检验分层和拒判，已完成三趟复访的原生估计、弱方向选择和隔离 ROS 发布对照。2D 为原型。保留固定历史面与独立位姿发布，逐次切换的内部漂移不可接受。
-- [x] 2026-12-23 [连续面复访与原生导航实走对照](../../experiments/surface-navigation/REPORT.md)。`f5775ec`，Isaac Sim 同一办公室八趟实走，五趟正常收尾，保留全部原包和三趟失败记录。两趟主对照行走控制时刻位置 RMSE 83.44 / 8.24 mm，独立视角的网格质量改善，到点与环视仍有限制。保留原生关键帧和 BA，不改默认控制。数据卷 `runs/slam-multiview-visual-surfaces/20261223T045023Z/`。
+- [x] 2026-12-23 [连续面复访与原生导航实走对照](../../experiments/surface-navigation/REPORT.md)。`f5775ec`，Isaac Sim 同一办公室八趟实走，五趟正常收尾，三趟异常记录纳入报告。原包已按授权清理，后续审阅见 [12 月 24 日收口清单](../../experiments/surface-navigation/CLOSURE_MANIFEST.md)。两趟主对照行走控制时刻位置 RMSE 83.44 / 8.24 mm，独立视角的网格质量改善，到点与环视仍有限制。保留原生关键帧和 BA，不改默认控制。数据卷 `runs/slam-multiview-visual-surfaces/20261223T045023Z/`。
 - [ ] 在弱支撑、回波空白与支廊末端核对保持旧校正的误差，按相同传输补原生位姿加 IMU 传播驱动对照。分开检查转向空间新鲜度、末端执行、位姿估计与建模贡献。
 - [ ] 在独立建筑与真实多回波输入上复查材质边界、晚到与传感器误差。若推进原生重锚，同一运行分别验收滤波后验、局部单步、对外实时位姿、地图一致性与失去历史面的回退。
 - [ ] 下一次独立验收用不同建筑、独立标定和真实 IMU 检验连续采集。2B 对接稳定 `surface_id`、图块引用和观测来源，2C 先检验留一重建，2D 按独立轨迹比较反馈。将测得表面、未知空间、显示补层与物理支撑分开，生成候选不进入占据与通行决策。

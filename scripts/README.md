@@ -15,6 +15,7 @@
 ```text
 scripts/
 ├── README.md                                 # 本文件
+├── dynanav/                                  # 原生启动器按顺序加载的配置、会话与采集脚本
 ├── build_dynanav_fast_livo2.py               # 116 行，暂存并编译带构建期补丁的 FAST-LIVO2（含可选核心 CTest）
 ├── build_object_mesh_memory.py               # 47 行，纯 LiDAR Surface Nets 物体网格记忆构建 CLI
 ├── build_semantic_scene_graph.py             # 55 行，从 MapStore 流式构建关键帧 3D 场景图与紧凑摘要
@@ -33,8 +34,8 @@ scripts/
 ├── record_dynanav_rviz.py                    # 142 行，RViz2 防穿墙 Spring-Arm 多机位录制 CLI
 ├── render_dynanav_operator_grid.py           # 145 行，把导出的 operator grid NPZ 渲染成 PNG
 ├── run_dynanav_experiment.py                 # 7 行，experiment.main 的薄入口
-├── run_dynanav_lio.sh                        # 684 行，隔离的 LIO/LIVO observer 启动器
-├── run_dynanav_native_exploration.sh         # 396 行，D 路径唯一主入口（PCT+SCAN 探索）
+├── run_dynanav_lio.sh                        # 隔离的 LIO/LIVO 观测启动器
+├── run_dynanav_native_exploration.sh         # D 路径唯一主入口（PCT+SCAN 探索）
 ├── run_dynanav_pct_scan.py                   # 10 行，pct_scan_worker.main 的薄入口（ROS system python）
 ├── run_habitat_agent_eval.py                 # 241 行，顶层 agent/ 多轮 Habitat HM3D 评测 CLI（默认 500 原子步预算可改写、主备降级链与 concurrent_independent 共享场景并发）
 ├── run_static_streaming_task.py              # 184 行，流式静态探索任务 CLI
@@ -71,6 +72,10 @@ scripts/
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
+2026-12-24 本地 `exp/slam-multiview-visual-surfaces` 保留两个原入口。部署时一并保留 [dynanav/](dynanav/) 下的五个辅助文件。探索入口加载 `exploration_config.sh`、`exploration_slam.sh` 和 `exploration_capture.sh`，由主进程负责退出和保存。观测入口加载 `lio_preflight.sh` 与 `lio_session.sh`。这些辅助文件与入口共享同一进程和本次冻结配置，不单独启动。
+
+可选 `--surface-profile JSON_PATH` 默认关闭。显式指定时启用[连续面实验接线](../experiments/surface-navigation/CLOSURE_MANIFEST.md)，不能与 `--truth-pose` 或 `--backend-pose` 同时使用。
+
 前置条件（缺一即退出）：`source /opt/ros/jazzy/setup.bash` 可用、仓库根有 `.env.local`（提供 `PROJECT_DATA_ROOT`）、Isaac 的 `python.sh` 可执行（默认 `$HOME/isaacsim`，用 `--isaac-root` 覆盖）、`--scan-prefix` 指向已构建的 SCAN install（默认 `$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install`）、build prefix 提供 `dynanav_sensor_msgs`（默认 `.../build_cache/dynanav_complete_scan_*/`，用 `BUILD_PREFIX` 覆盖）。
 
 命令形态：
@@ -78,7 +83,7 @@ scripts/
 ```bash
 scripts/run_dynanav_native_exploration.sh [NEW_RUN_DIRECTORY] [--until-stopped] [--truth-pose] \
   [--scan-prefix DIR] [--isaac-root DIR] [--pct-max-grid-cells N] \
-  [--overview-eye-base X Y Z] [--overview-focus-base X Y Z]
+  [--overview-eye-base X Y Z] [--overview-focus-base X Y Z] [--surface-profile JSON_PATH]
 ```
 
 固定行为：

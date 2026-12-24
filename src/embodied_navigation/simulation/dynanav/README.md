@@ -39,7 +39,7 @@ src/embodied_navigation/simulation/dynanav/
 ## 进程与数据流
 
 1. **启动**：`scripts/run_dynanav_native_exploration.sh` 创建新 run 目录、冻结配置、构建原生 SCAN 闭包，然后拉起估计器（默认）、SLAM 后端（默认）、采集进程、PCT/SCAN worker 与 operator map 客户端。
-2. **实验入口**：`scripts/run_dynanav_experiment.py` → `experiment.main()` 组装 profile、写出 `experiment.json` 与源码快照，设置 `DYNANAV_EXPERIMENT`/`PROBE_STEPS`/`PROBE_RTF`/`NAV_STOP_REQUEST` 后用 `runpy` 执行 `capture_go2_rgbd`。
+2. **实验入口**：`scripts/run_dynanav_experiment.py` → `experiment.main()` 组装 profile、写出 `experiment.json` 与源码快照，冻结时长与传感器写端策略，通过 `DYNANAV_EXPERIMENT` 传递配置路径，沿用 `PROBE_RTF` 和 `NAV_STOP_REQUEST`，用 `runpy` 执行 `capture_go2_rgbd`。只有显式传入 `--surface-profile` 才启用[表面实验接线](../../../../experiments/surface-navigation/CLOSURE_MANIFEST.md)。
 3. **采集**：`capture_go2_rgbd.run()` 按 config → session → ROS → physics/control loop → receipts 顺序构造 [capture/](capture/README.md) 模块；200 Hz 物理、50 Hz 策略、10 Hz RGB-D，RTX LiDAR 10 Hz。
 4. **估计与规划**：默认模式订阅 `/dynanav/rtx_livo/cloud_registered_full`、`/dynanav/rtx_livo/aft_mapped_to_init`、`/dynanav/rtx_livo/post_vio_odometry`；`pct_scan_worker` 用 PCT 规划全局路线，再把参考交给 **native SCAN** 子进程，只跟随真实 `Bspline` 消息。
 5. **航点消费**：采集侧按 `--interactive-controller` 选择 `native_route`（`NativeWaypointTracker` 包装原 `RouteTracker`）或 `pct_scan`（`PctScanWaypointTracker` + `ContinuousScanFollower`）；operator/Agent 通过 [scripts/explore_waypoint_client.py](../../../../scripts/explore_waypoint_client.py) 的 `heartbeat/goto/yaw/maneuver/scan/observe/map/stop` 子命令交互，命令 SOP 见 [.agents/skills/dynanav-explore/SKILL.md](../../../../.agents/skills/dynanav-explore/SKILL.md)。

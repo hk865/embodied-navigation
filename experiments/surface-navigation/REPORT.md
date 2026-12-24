@@ -4,7 +4,7 @@
 
 **决定**　继续在复访实验中用外置校正，保留原生前端、最终 BA 与原始关键帧。当前证据支持改善行走时的位置估计和独立视角下的表面重建。没有看出停点更准或全程更快。暂不替换默认控制源，不覆盖旧图，不改 FAST-LIVO2 的 EKF、八叉树或平面协方差。
 
-数据卷入口为 `runs/slam-multiview-visual-surfaces/20261223T045023Z/`。先看 `delivery/index.html` 和 `manifest.json`。每趟的 `capture/`、`map/`、`surface/` 对应原始执行、原生后端和独立反馈，`evaluation/<代次>/` 才是离线计算。8 个实走 MCAP 均保留。文中的“实走”指 Go2 在 Isaac Sim 物理步进中实际执行，未连接真机。
+数据卷入口为 `runs/slam-multiview-visual-surfaces/20261223T045023Z/`。先看 `delivery/index.html` 和 `manifest.json`。采集时每趟的 `capture/`、`map/`、`surface/` 对应原始执行、原生后端和独立反馈，`evaluation/<代次>/` 才是离线计算。归档后已按授权清理 8 个实走 MCAP，保留报告与配套证据。下列数字均来自回退修订前的实走，详见[收口清单](CLOSURE_MANIFEST.md)。文中的“实走”指 Go2 在 Isaac Sim 物理步进中实际执行，未连接真机。
 
 ## 控制器究竟用了什么
 
