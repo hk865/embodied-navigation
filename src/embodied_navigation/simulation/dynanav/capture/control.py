@@ -1,29 +1,20 @@
-"""Route/command control for the capture probe.
-
-This module owns the 50 Hz control tick and the terminal/parking logic: native
-state assembly, stand gates, approved-command consumption with freshness holds,
-route trackers (native truth or interactive measured-SLAM waypoints), and the
-policy action call. Thresholds, gate values, timeout windows and journal payloads
-are unchanged.
-"""
+"""采集过程的路线跟踪与停车控制，按物理步调度策略、命令时效和驻车检查。"""
 
 import json
-import os
-import pathlib
 import time
 
 import numpy as np
 
 
 def resolve_limits(experiment):
-    """Resolve the target and physical speed bounds from the experiment."""
+    """读取目标速度与物理速度上限。"""
     target_speed = float(experiment.get("speed_mps", 0.5))
     physical_speed_guard = float(experiment.get("physical_speed_guard_mps", 0.65))
     return target_speed, physical_speed_guard
 
 
 def resolve_yaw_limit(experiment):
-    """Resolve the configured independent-yaw rate ceiling from frozen experiment config."""
+    """从冻结配置读取独立转向的角速度上限。"""
     from embodied_navigation.navigation.yaw_action import LOCAL_ACTION_BOUNDS, yaw_config
 
     default_rate = float(LOCAL_ACTION_BOUNDS["yaw_rate_rps"])
@@ -46,12 +37,7 @@ def create_route_controller(
     target_speed,
     spawn,
 ):
-    """Create the native-pose or interactive-waypoint tracker.
-
-    interactive_control is the explicit simulation-only exploration mode: the
-    operator publishes waypoints and only a measured estimator pose may drive
-    them.
-    """
+    """按位姿来源与交互控制方式创建路线跟踪器，保留原生诊断和实测定位两类输入。"""
     tracker = None
     if interactive_control:
         from embodied_navigation.simulation.dynanav.native_waypoints import (
@@ -80,7 +66,7 @@ def annotate_policy_receipt(
     result, experiment, gt_diagnostic, robogauge, target_speed,
     physical_speed_guard, interactive_control=False
 ):
-    """Record the unchanged speed_test/policy receipts before walking."""
+    """开始行走前记录速度限制和策略配置。"""
     is_truth = experiment.get("slam_pose_source") == "simulation_truth"
     yaw_limit = resolve_yaw_limit(experiment)
     result["speed_test"] = {
@@ -127,7 +113,7 @@ def annotate_policy_receipt(
 
 
 class ControlLoop:
-    """Own the 50 Hz control tick, route tracker and stop/parking state."""
+    """管理五十赫兹控制循环、路线跟踪与停车状态。"""
 
     def __init__(
         self,
@@ -145,8 +131,10 @@ class ControlLoop:
         latest_nav,
         latest_odom,
         startup_warmup=None,
+        stop_path=None,
     ):
         self.experiment = experiment
+        self.stop_path = stop_path
         self.gt_diagnostic = gt_diagnostic
         self.interactive_control = interactive_control
         self.robogauge = robogauge
@@ -170,7 +158,7 @@ class ControlLoop:
         self.park_since = None
 
     def observe_imu(self, reading):
-        """Keep the previous IMU reading and its real arrival for the gyro gate."""
+        """保留上一条惯性样本及实际到达时刻，供角速度检查使用。"""
         self.reading = reading
         self.reading_wall = time.perf_counter()
 
@@ -187,7 +175,7 @@ class ControlLoop:
         ros,
         policy_frames,
     ):
-        """Run one 50 Hz control tick exactly as the original loop body."""
+        """执行一次控制更新，按命令时效与当前跟踪阶段计算动作。"""
         from isaacsim.core.simulation_manager import SimulationManager
         from embodied_navigation.robot.unitree.policy.native.observation import (
             quaternion_rotation,
@@ -308,7 +296,7 @@ class ControlLoop:
                 (not warmup_active or tracker_ready)
                 and not gt_diagnostic
                 and not interactive_control
-                and 7 <= tcontrol < float(os.environ.get("NAV_END_SIM", "38"))
+                and 7 <= tcontrol < 38.
                 and latest_nav[0] is not None
                 and state[0] - latest_nav[0]["time"] < 0.25
                 and time.perf_counter() - latest_nav[0]["arrival_wall"] < 0.25
@@ -404,7 +392,7 @@ class ControlLoop:
                 (not warmup_active or tracker_ready)
                 and not gt_diagnostic
                 and not interactive_control
-                and 7 <= tcontrol < float(os.environ.get("NAV_END_SIM", "210"))
+                and 7 <= tcontrol < 210.
                 and (np.any(request) or odometry_hold_started is not None)
             ):
                 for _freshness_drain in range(4):
@@ -460,9 +448,7 @@ class ControlLoop:
                         }
                     )
                     odometry_hold_started = None
-            if pathlib.Path(
-                os.environ.get("NAV_STOP_REQUEST", "/tmp/no_multistage_stop_request")
-            ).exists():
+            if self.stop_path is not None and self.stop_path.exists():
                 source_terminal_reason = (
                     source_terminal_reason or "external_stop_request"
                 )
@@ -501,7 +487,7 @@ class ControlLoop:
         self.source_terminal_reason = source_terminal_reason
 
     def check_termination(self, *, iteration, actual_time, v, w):
-        """Apply the unchanged stop-request/parking termination logic."""
+        """检查本次运行的终止请求和驻车时间窗。"""
         i = iteration
         tracker = self.tracker
         result = self.receipts.result
@@ -509,17 +495,15 @@ class ControlLoop:
         source_terminal_reason = self.source_terminal_reason
         stop_detected_at = self.stop_detected_at
         park_since = self.park_since
-        stop_path = pathlib.Path(
-            os.environ.get("NAV_STOP_REQUEST", "/tmp/no_multistage_stop_request")
-        )
+        stop_path = self.stop_path
         if (i + 1) % 20 == 0 and (
-            stop_path.exists() or source_terminal_reason is not None
+            (stop_path is not None and stop_path.exists()) or source_terminal_reason is not None
         ):
             if stop_detected_at is None:
                 stop_detected_at = actual_time
                 result["navigation_terminal_request"] = (
                     json.loads(stop_path.read_text())
-                    if stop_path.exists()
+                    if stop_path is not None and stop_path.exists()
                     else {
                         "failure": None
                         if tracker is not None and tracker.arrived

@@ -451,7 +451,6 @@ class RangeImageOcclusionDetector:
         if np.any(valid):
             vp = pts[valid]
             vr = ranges[valid]
-            az = np.arctan2(vp[:, 1], vp[:, 0])
             el_deg = np.degrees(np.arcsin(np.clip(vp[:, 2] / vr, -1.0, 1.0)))
             in_fov = (el_deg >= self.config.el_min_deg) & (el_deg <= self.config.el_max_deg)
 
@@ -763,6 +762,8 @@ class MidtermDynamicOccupancyEngine:
             0.0, ranges[valid_mask] - (cfg.k_free * base_sigma + cfg.free_margin)
         )
 
+        free_ray_mask = valid_mask.copy()
+        free_endpoints = points_submap
         touched_surface_ids: set[int] = set()
         hit_stable_mask = np.zeros(n_pts, dtype=bool)
         if n_pts > 0 and self.map_store._cells:
@@ -777,6 +778,7 @@ class MidtermDynamicOccupancyEngine:
                 origins_submap,
                 dirs,
                 trace_ranges,
+                submap_id=frame.submap_id,
                 sigma_r=cfg.sigma_r,
                 sigma_pose=cfg.sigma_pose,
                 k_hit=cfg.k_hit,
@@ -789,6 +791,15 @@ class MidtermDynamicOccupancyEngine:
             for out in outcomes:
                 r_idx = out.ray_index
                 safe_free_ends[r_idx] = out.safe_free_end
+                if out.optical_depth is not None:
+                    # 粗体素里仅缩短采样距离仍可能穿空首交所在格。保留近面终点供栅格排除。
+                    if free_endpoints is points_submap:
+                        free_endpoints = points_submap.copy()
+                    free_endpoints[r_idx] = origins_submap[r_idx] + dirs[r_idx] * out.optical_depth
+                if out.beyond_optical_boundary:
+                    # 原点到边界前仍可记空，后层端点不进入运动分类或下一帧遮挡参考。
+                    valid_mask[r_idx] = False
+                    support_mask[r_idx] = False
                 o = origins_submap[r_idx]
                 d = dirs[r_idx]
                 for v in out.verdicts:
@@ -926,9 +937,9 @@ class MidtermDynamicOccupancyEngine:
         # 8. 判定完成后更新 free_grid（跳过本帧判为动态的射线）与上一帧距离图参考。
         self.free_grid.update(
             origins_submap,
-            points_submap,
+            free_endpoints,
             safe_free_ends,
-            valid_mask=valid_mask & (~dynamic_mask),
+            valid_mask=free_ray_mask & (~dynamic_mask),
         )
         self.occlusion_detector.update(points_submap, valid_mask=valid_mask)
         hot_patch = self.map_store.publish_pending_hot_patch(frame.submap_id)

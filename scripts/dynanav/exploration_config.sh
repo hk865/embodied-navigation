@@ -103,7 +103,7 @@ fi
 if $TRUTH_POSE && $BACKEND_POSE; then
     echo "--truth-pose and --backend-pose are mutually exclusive"; exit 2
 fi
-[[ -z "$SURFACE_PROFILE" ]] || source experiments/surface-navigation/launcher.sh
+[[ -z "$SURFACE_PROFILE" ]] || source scripts/dynanav/exploration_surface.sh
 RUN_SLAM=true
 if $TRUTH_POSE && ! $WITH_SLAM_OBSERVER; then
     RUN_SLAM=false

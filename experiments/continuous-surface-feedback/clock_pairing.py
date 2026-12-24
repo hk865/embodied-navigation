@@ -1,7 +1,8 @@
 """把三路事件的回执与同采样时刻的 IMU 匹配。两套时钟均按各自的计划时刻求差。"""
 
 import numpy as np
-from inertial_support import IMU_PERIOD_NS
+
+from embodied_navigation.localization_mapping.continuous_surface.inertial import IMU_PERIOD_NS, sample_times
 
 
 def align_events(stream, ns, scheme):
@@ -16,13 +17,6 @@ def align_events(stream, ns, scheme):
         expected = (np.cumsum(flag)-flag[0])*IMU_PERIOD_NS
     np.testing.assert_array_equal(ns[:, 0], expected)
     return inertial
-
-
-def sample_times(stamps, targets):
-    """舍入到最邻近的物理步，超过半步的缺口保持为空。"""
-    index = np.searchsorted(stamps, targets-IMU_PERIOD_NS//2)
-    distance = abs(stamps[np.minimum(index, len(stamps)-1)]-targets)
-    return np.where(distance < IMU_PERIOD_NS//2, index, -1)
 
 
 def freshness(stream, ns, raw, scheme):

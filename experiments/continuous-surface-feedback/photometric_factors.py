@@ -11,10 +11,11 @@ from embodied_navigation.common.geometry.lie import adjoint
 from embodied_navigation.common.geometry.rigid import inverse_transform, transform_points
 from embodied_navigation.common.runtime_io import sha256_file, load_json
 from embodied_navigation.localization_mapping.midterm_map.visual_motion import VisualMotionProbe, FlowConfig, PatchView
+from embodied_navigation.localization_mapping.continuous_surface.constraints import ORDER
+from embodied_navigation.localization_mapping.continuous_surface.geometry import image_rows
+from embodied_navigation.localization_mapping.continuous_surface.reference_views import ReferenceViews, Rig
+
 from frozen_layers import load_masks, visual_exclusion
-from map_localization import image_rows
-from observations import Training, Rig
-from observable_map import ORDER
 
 
 def reprojection_rows(points, T_body_camera, focal):
@@ -34,7 +35,7 @@ class PatchLibrary:
         receipt = load_json(folder/"layers.json")
         if receipt["patches"] != sha256_file(folder/"patches.npz") or receipt["revision"] != surface.revision:
             raise ValueError("图块与冻结表面不同版")
-        self.train = Training.open(surface.root)
+        self.train = ReferenceViews.open(surface.root)
         self.poses = self.train.poses(surface.root/"photo.json")
         self.rig = self.train.rig
         f = self.rig.focal
@@ -45,9 +46,14 @@ class PatchLibrary:
         self.flow = VisualMotionProbe(camera, FlowConfig(window_px=17, pyramid_levels=2, min_zncc=.83))
         self.rays = Rig(self.rig.width//4, self.rig.height//4, f/4.).rays()
         self.catalog = dict(np.load(folder/"patches.npz"))
+        # 在选宿主、光流和退化方向打分之前筛掉不可建锚的面，不改变激光信息阵。
+        origins = self.poses[self.catalog["frame"], :3, 3]
+        self.anchor_mask = self.surface.visual_anchors(self.catalog["tile"], origins, self.catalog["x"])
         self.starts = np.searchsorted(self.catalog["frame"], np.arange(len(self.poses)+1))
         self.read = lru_cache(maxsize=8)(self.image)
-        self.count = np.bincount(self.catalog["frame"][self.catalog["valid"]], minlength=len(self.poses))
+        frames = self.catalog["frame"]
+        self.count = np.bincount(frames[self.catalog["valid"] & self.anchor_mask], minlength=len(self.poses))
+        self.anchor_count = np.bincount(frames[self.anchor_mask], minlength=len(self.poses))
 
     def image(self, i):
         """读取指定历史图像供图块匹配。"""
@@ -62,17 +68,15 @@ class PatchLibrary:
             raise ValueError("筛选图块时地图已换版")
         c = self.catalog
         origin = self.poses[c["frame"], :3, 3]
-        depth, face, _ = self.surface.bvh.trace(origin, c["x"]-origin)
-        # 重新射线求交的参数是以原始点为终点的比例。0.5% 容差覆盖单精度三角边界。
-        self.clear = ((face >= 0) & (np.abs(depth-1.) < .005)
-                      & ~visual_exclusion(masks, c["tile"], face))
+        _, face, _ = self.surface.bvh.trace(origin, c["x"]-origin)
+        self.clear = self.anchor_mask & ~visual_exclusion(masks, c["tile"], face)
         return self.clear
 
     def closest(self, camera, clean):
         """在满足面层条件的历史观测中查找邻近视角。"""
         d = np.linalg.norm(self.poses[:, :3, 3]-camera[:3, 3], axis=1)
         orientation = np.einsum("ijk,jk->i", self.poses[:, :3, :3], camera[:3, :3])
-        count = self.count if clean == "confirmed" else np.diff(self.starts)
+        count = self.count if clean == "confirmed" else self.anchor_count
         valid = (orientation > 2.75) & (d < 1.2) & (count >= 6)
         if not valid.any():
             return None
@@ -85,11 +89,16 @@ class PatchLibrary:
         if i is None or obs.image is None:
             return None
         ids = np.arange(self.starts[i], self.starts[i+1])
+        ids = ids[self.anchor_mask[ids]]
         c = self.catalog
         if clean == "confirmed":
             ids = ids[c["valid"][ids]]
         elif clean == "screened":
             ids = ids[self.screen()[ids]]
+        if len(ids) < 4:
+            return None
+        # 回访相机可能已移动到玻璃或镜面的另一侧，历史宿主可见不保证当前可见。
+        ids = ids[self.surface.visual_anchors(c["tile"][ids], camera[:3, 3], c["x"][ids])]
         if len(ids) < 4:
             return None
         # 激光图只提供近面可见性，图块匹配使用当前已到达图像。

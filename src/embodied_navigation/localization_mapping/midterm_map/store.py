@@ -15,6 +15,7 @@ from embodied_navigation.common.geometry.rigid import as_transform
 from embodied_navigation.common.runtime_io import load_json
 
 from ..backend.keyframes import read_ascii_pcd
+from .optical_paths import optical_hits
 from .types import (
     DegeneracyStatus,
     DynamicTrackSnapshot,
@@ -267,6 +268,7 @@ class MidtermSpatialMap:
         self._visuals: dict[int, VisualPatchRef] = {}
         self._cells: dict[tuple[int, int, int], set[int]] = defaultdict(set)
         self._surface_cells: dict[int, tuple[int, int, int]] = {}
+        self._optical_ids: set[int] = set()
 
         # 待推送给前端热层的增量缓冲区。
         self._dirty_updated_surfaces: set[int] = set()
@@ -364,6 +366,27 @@ class MidtermSpatialMap:
             return ()
         return tuple(self._surfaces[sid] for sid in sorted(ids) if self._surfaces[sid].active)
 
+    def optical_surfaces(self, submap_id: str | None) -> tuple[SurfaceElement, ...]:
+        """按物理身份返回当前子图内的光学边界，面片半径可能跨过面心所在的体素。"""
+        return tuple(self._surfaces[sid] for sid in sorted(self._optical_ids)
+                     if submap_id is None or self._surfaces[sid].submap_id == submap_id)
+
+    def visual_anchors(
+        self, visual_point_ids: Iterable[int], *, submap_id: str, camera_origin: np.ndarray,
+    ) -> tuple[VisualPatchRef, ...]:
+        """可观性打分前检查同一子图的宿主和相机视线，不改动原始图块。"""
+        anchors = []
+        for vid in visual_point_ids:
+            ref = self.get_visual_patch(vid)
+            if ref is not None and ref.valid and ref.submap_id == submap_id:
+                if self._surfaces[ref.surface_id].trust.can_anchor:
+                    anchors.append(ref)
+        barriers = self.optical_surfaces(submap_id)
+        if not barriers or not anchors:
+            return tuple(anchors)
+        hits = optical_hits(barriers, camera_origin, np.stack([ref.local_pos for ref in anchors]))
+        return tuple(ref for ref, state in zip(anchors, hits.trust) if not state.optical_barrier)
+
     def upsert_surface(self, surface: SurfaceElement) -> SurfaceElement:
         """新增或更新表面元素，并维护体素寻址索引。"""
         existing = self._surfaces.get(surface.surface_id)
@@ -423,6 +446,10 @@ class MidtermSpatialMap:
         return surface
 
     def _reindex_surface(self, surface: SurfaceElement) -> None:
+        if surface.active and surface.trust.optical_barrier:
+            self._optical_ids.add(surface.surface_id)
+        else:
+            self._optical_ids.discard(surface.surface_id)
         old_key = self._surface_cells.pop(surface.surface_id, None)
         if old_key is not None:
             bucket = self._cells.get(old_key)

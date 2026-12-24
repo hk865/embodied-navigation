@@ -24,7 +24,9 @@ from .queries import (
     trace_ordered_rays,
 )
 from .ray_alignment import deskew_sensor_frame
-from .candidate_observation import CandidateObservation, observe_candidate_frame
+from ..surface_trust import SurfaceTrust
+from .candidate_observation import CandidateObservation, instance_flow_mask, observe_candidate_frame
+from .optical_paths import OpticalHits, optical_hits
 from .shadow_tracker import (
     MotionObservabilityVerdict,
     ShadowClusterCandidate,
@@ -89,6 +91,7 @@ __all__ = [
     "MidtermDynamicTracker",
     "MidtermSpatialMap",
     "MotionObservabilityVerdict",
+    "OpticalHits",
     "PointDynamicClass",
     "RangeImageOcclusionDetector",
     "RawRayFrame",
@@ -109,9 +112,11 @@ __all__ = [
     "SphericalKeyframe",
     "SphericalOccupancyConfig",
     "SphericalOccupancyEngine",
+    "SubmapPose",
     "SurfaceElement",
     "SurfaceLifecycleState",
     "SurfaceTemporalState",
+    "SurfaceTrust",
     "VisualPatchRef",
     "auto_calibrate_profile",
     "build_spherical_keyframe",
@@ -122,7 +127,9 @@ __all__ = [
     "estimate_local_support_mask",
     "extract_continuation_candidates",
     "extract_shadow_candidates",
+    "instance_flow_mask",
     "observe_candidate_frame",
+    "optical_hits",
     "prepare_shadow_candidates",
     "query_covisible_keyframes",
     "query_cross_leaf_support",

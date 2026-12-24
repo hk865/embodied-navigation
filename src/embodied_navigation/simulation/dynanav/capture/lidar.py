@@ -1,9 +1,4 @@
-"""RTX rotating LiDAR packets, preserving native firing times and ring IDs.
-
-No depth image, world pose or truth-based point motion correction is used here.
-The sole coordinate operation is the fixed sensor-to-IMU installation transform.
-Isaac imports are delayed so the wire contract can be tested on CPU.
-"""
+"""旋转激光原始包保留发射时间与线号，仅应用固定安装变换。仿真依赖延迟加载，允许在处理器上验证传输契约。"""
 
 from dataclasses import dataclass
 import hashlib
@@ -16,8 +11,8 @@ import numpy as np
 LIDAR_VARIANT = "OS1_REV6_32ch10hz1024res"
 LIDAR_MOUNT = np.array([0.0, 0.0, 0.25])
 LIDAR_TOPIC = "/dynanav/lidar_rtx"
-MAX_SCAN_POINTS = 65_536  # Native ingress: <=65536 points and <=2 MiB wire data.
-# Match the registered ouster_ros::Point field types, including ancillary fields.
+MAX_SCAN_POINTS = 65_536  # 原生入口至多 65,536 点，线上负载至多 2 MiB。
+# 包含附加字段在内的类型均与原生激光点注册表一致。
 OUSTER_DTYPE = np.dtype({
     "names": ["x", "y", "z", "intensity", "t", "reflectivity", "ring", "ambient", "range"],
     "formats": ["<f4", "<f4", "<f4", "<f4", "<u4", "<u2", "u1", "<u2", "<u4"],
@@ -26,7 +21,7 @@ OUSTER_DTYPE = np.dtype({
 
 
 COMPLETE_SCAN_PERIOD_NS = 100_000_000
-# Fixed production coordinate-frame pose phase, NOT the source scan origin.
+# 生产配置使用固定坐标系相位，与源扫描起点分开。
 COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS = 15_000_000
 COMPLETE_SCAN_ASSET_SHA256 = "ec5b732ef18521efe33ccdfc4e1242e9c3ce066e9482a91d29b3cea91fc7000b"
 COMPLETE_SCAN_CONFIG_ID = LIDAR_VARIANT + ":sha256:" + COMPLETE_SCAN_ASSET_SHA256
@@ -42,8 +37,7 @@ _COMPLETE_ATTRIBUTES = {
 }
 
 
-# These are the original production output-format overrides, not firing/timing
-# changes. USD token attributes return Python str; GMO uses separate enum names.
+# 仅覆盖输出格式，发射与时序保持不变。场景属性和原生测量使用不同枚举。
 _COMPLETE_RUNTIME_OVERRIDES = {
     "omni:sensor:Core:outputFrameOfReference": "SENSOR",
     "omni:sensor:Core:outputMotionCompensationState": "NONCOMPENSATED",
@@ -52,7 +46,7 @@ _COMPLETE_RUNTIME_OVERRIDES = {
 
 
 def attest_complete_scan_asset(asset, runtime_prim=None):
-    """Read only: pin the known official frozen bytes AND their USD semantics."""
+    """只读核验已冻结的官方资产字节和场景属性。"""
     from pathlib import Path
     from pxr import Usd
     if hashlib.sha256(Path(asset).read_bytes()).hexdigest() != COMPLETE_SCAN_ASSET_SHA256:
@@ -64,8 +58,7 @@ def attest_complete_scan_asset(asset, runtime_prim=None):
     attest_complete_scan_prim(prim)
     if runtime_prim is not None:
         attest_complete_scan_prim(runtime_prim)
-        # A matching rate/channel count alone cannot attest the firing schedule.
-        # Compare all frozen sensor attributes, including every emitter array.
+        # 仅有相同频率和线数不足以证实发射时序，仍需比对全部属性及各发射器数组。
         frozen_names = {a.GetName() for a in prim.GetAttributes()
                         if a.GetName().startswith("omni:sensor:")}
         emitter_prefix = "omni:sensor:Core:emitterState:"
@@ -73,8 +66,7 @@ def attest_complete_scan_asset(asset, runtime_prim=None):
                             if a.GetName().startswith(emitter_prefix)}
         if runtime_emitters != {n for n in frozen_names if n.startswith(emitter_prefix)}:
             raise ValueError("Runtime RTX emitter schedule differs from frozen asset")
-        # Schema fallback attributes may be absent in a schema-less CPU read.
-        # Always check all three overrides, even when not in frozen_names.
+        # 无模式的离线读取可能缺省回退属性，三个运行时覆盖项都必须检查。
         for name in frozen_names | _COMPLETE_RUNTIME_OVERRIDES.keys():
             frozen_attr = prim.GetAttribute(name)
             actual = runtime_prim.GetAttribute(name)
@@ -99,6 +91,7 @@ def attest_complete_scan_asset(asset, runtime_prim=None):
 
 
 def attest_complete_scan_prim(prim):
+    """逐项核验整扫传感器属性，拒绝缺失或随时间变化的声明。"""
     if not prim or not prim.IsValid():
         raise ValueError("Missing complete-scan sensor prim")
     for name, expected in _COMPLETE_ATTRIBUTES.items():
@@ -108,7 +101,7 @@ def attest_complete_scan_prim(prim):
 
 
 class CompleteScanCertificate:
-    """Fail-closed session continuity, independent of the legacy point packer."""
+    """在独立会话中核验整扫连续性，失败后不得继续签发。"""
     def __init__(self, config_id):
         if config_id != COMPLETE_SCAN_CONFIG_ID:
             raise ValueError("Unknown complete-scan configuration")
@@ -118,6 +111,7 @@ class CompleteScanCertificate:
         self.failed = False
 
     def observe(self, gmo):
+        """略过未完成旋转，核对完整扫描并按本会话顺序签发证书。"""
         if self.failed:
             raise ValueError("Complete-scan certification session is failed")
         if int(gmo.scanComplete) == 0:
@@ -148,7 +142,7 @@ class CompleteScanCertificate:
 
 
 def complete_scan_message(packet, cloud=None):
-    """One typed atomic envelope; never join a separate latest metadata topic."""
+    """将点云和对应证书封装为同一条带类型的原子消息。"""
     certificate = packet.receipt.get("complete_scan_certificate")
     if certificate is None:
         return None
@@ -176,25 +170,20 @@ def complete_scan_message(packet, cloud=None):
 
 @dataclass(frozen=True)
 class LidarPacket:
+    """携带源时间、结构化点记录和接收凭据的不可变扫描包。"""
     stamp_ns: int
     records: np.ndarray
     receipt: dict
 
     @property
     def points(self):
+        """按原始行序提取三维坐标。"""
         return np.column_stack([self.records[k] for k in ("x", "y", "z")])
 
 
 def pack_lidar_scan(*, xyz_sensor, intensity, offsets_ns, ring, timestamp_ns,
                     imu_mount, mount=LIDAR_MOUNT, valid_flags=None, allow_empty=False):
-    """Keep absolute firing times, normalize only the Ouster header/t split.
-
-    Input timestamps may be signed offsets around the native GMO timestamp.
-    Native nonnegative offsets preserve the authoritative scan-start header
-    and each uint32 t exactly. Signed legacy offsets are rebased only as a
-    header/t split, without changing absolute firing times. No synthetic
-    per-point timing, truncation or decimation is allowed.
-    """
+    """只调整消息头与相对时间的拆分方式，保留绝对发射时间。非负偏移沿用原始扫头，带符号旧缓存统一换基。禁止合成逐点时间、截断或抽稀。"""
     xyz = np.asarray(xyz_sensor, dtype=float)
     offsets = np.asarray(offsets_ns)
     rings = np.asarray(ring)
@@ -207,9 +196,7 @@ def pack_lidar_scan(*, xyz_sensor, intensity, offsets_ns, ring, timestamp_ns,
     if not np.issubdtype(offsets.dtype, np.integer) or not np.issubdtype(rings.dtype, np.integer):
         raise ValueError("RTX firing offsets and channels must be native integers")
     offsets = offsets.astype(np.int64)
-    # Native RTX uses scan-start timestamp and nonnegative ns offsets. Preserve
-    # that header exactly; signed legacy buffers are normalized without changing
-    # any absolute firing time.
+    # 原生非负偏移沿用扫头。旧版有符号偏移换基后仍需保留每束的绝对发射时间。
     origin = min(0, int(offsets.min())) if n else 0
     relative = offsets - origin
     if n and (int(relative.max()) > 110_000_000 or (int(relative.max()) <= 0 and not allow_empty)):
@@ -268,7 +255,7 @@ def pack_lidar_scan(*, xyz_sensor, intensity, offsets_ns, ring, timestamp_ns,
 
 
 def pointcloud_message(packet):
-    """Serialize the verified Ouster layout, without changing source stamp."""
+    """按已核对的激光布局序列化点云，保留源时间戳。"""
     from sensor_msgs.msg import PointCloud2, PointField
     msg = PointCloud2()
     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(packet.stamp_ns, 1_000_000_000)
@@ -288,19 +275,16 @@ def pointcloud_message(packet):
 
 
 def prepare_lidar_asset(output):
-    """Resolve and freeze the official composed OS1 asset before opening the scene."""
+    """打开场景前解析并冻结官方合成激光资产。"""
     import json
     from pathlib import Path
     import omni.usd
     from isaacsim.sensors.experimental.rtx import Lidar
-    from isaacsim.storage.native import get_assets_root_path
 
     destination = Path(output) / "sensor_config"
     destination.mkdir(exist_ok=False)
-    # The first successful official load is frozen locally. Reuse its verified
-    # bytes rather than checking the public asset server on every experiment.
+    # 本地复用首次成功加载后冻结并核验的官方资产。
     from embodied_navigation.project import data_root
-    import os
     import shutil
     import sys
     version_file = None
@@ -332,8 +316,9 @@ def prepare_lidar_asset(output):
         (destination / "provenance.json").write_text(json.dumps(receipt, indent=2))
         return asset, receipt
     omni.usd.get_context().new_stage()
-    lidar = Lidar.create("/Lidar", config="OS1", variant=LIDAR_VARIANT,
-                         aux_output_level="BASIC", accumulate_outputs=True, tick_rate=10.0)
+    # 保持传感器句柄存活直至场景导出结束。
+    _ = Lidar.create("/Lidar", config="OS1", variant=LIDAR_VARIANT,
+                     aux_output_level="BASIC", accumulate_outputs=True, tick_rate=10.0)
     temporary = omni.usd.get_context().get_stage()
     temporary.SetDefaultPrim(temporary.GetPrimAtPath("/Lidar"))
     asset = destination / (LIDAR_VARIANT + ".usd")
@@ -351,14 +336,14 @@ def prepare_lidar_asset(output):
 
 
 class RtxLidar:
-    """One physical GPU ray-traced scanner, with no RGB-D fallback."""
+    """使用物理射线追踪的激光器，不以相机深度代替回波。"""
 
-    def __init__(self, rig, asset):
+    def __init__(self, rig, asset, *, complete_scan=False):
         from isaacsim.sensors.experimental.rtx import Lidar, LidarSensor
         import omni.replicator.core as rep
 
         self.complete_certificate = None
-        if os.environ.get("DYNANAV_RTX_COMPLETE_SCAN") == "1":
+        if complete_scan:
             self.complete_certificate = CompleteScanCertificate(attest_complete_scan_asset(asset))
 
         self.base_path = rig.base_path
@@ -380,10 +365,12 @@ class RtxLidar:
         self.queue_peak_depth = 0
         owner = self
         class DynanavNativeLidarWriter(rep.Writer):
+            """在同一回调内收取本次渲染生成的各路激光数据。"""
             def __init__(self):
                 self.data_structure = "renderProduct"
                 self.annotators = [rep.annotators.get("GenericModelOutput")]
             def write(self, data):
+                """保留原始接收时刻，逐项送交扫描器。"""
                 callback_monotonic_ns = time.monotonic_ns()
                 owner.writer_callbacks += 1
                 callback_sequence = owner.writer_callbacks
@@ -408,10 +395,10 @@ class RtxLidar:
         self.scans = 0
 
     def installation(self):
+        """汇总机体内的局部安装外参和扫描器规格。"""
         from pxr import Gf, UsdGeom
         prim = self.lidar.prims[0]
-        # Compose authored local transforms only, stopping before base. This is
-        # fixed assembly calibration, never a world-pose measurement or deskew.
+        # 仅累乘机体以下的局部安装变换，不使用世界位姿或运动补偿。
         relative = Gf.Matrix4d(1)
         part = prim
         while str(part.GetPath()) != self.base_path:
@@ -443,20 +430,14 @@ class RtxLidar:
         }
 
     def capture(self):
-        """Surface callback failures; the Writer captures every native frame."""
+        """向调用方报告采集回调中的异常，逐帧数据由写端接收。"""
         if self.writer_error is not None:
             raise RuntimeError("Native LiDAR writer failed") from self.writer_error
 
     def accept_native_output(self, raw, *, callback_monotonic_ns=None, callback_sequence=None):
-        """Observe host receipt/queue boundaries, never change native ray times.
-
-        All *_monotonic_ns values use this process's host monotonic clock, not
-        simulation time, UTC, or a GPU completion timestamp. The Writer supplies
-        its entry time/sequence (shared by products in one callback). Direct
-        calls use this method's entry instead. Only accepted scans carry rows;
-        callback-sequence gaps may be empty/partial/duplicate/startup outputs,
-        not evidence of lost scans. No callback logging or additional copy.
-        """
+        """记录主机单调时钟上的接收与入队边界，保留原生发射时间。
+        回调序号由同一回调内的各产品共享，直接调用以本方法入口为准。只有接纳的扫描携带记录。
+        空帧、局部扫描、重复和起步阶段均可能造成序号跳跃，不能据此推断丢扫或图形处理完成时刻。"""
         if callback_monotonic_ns is None:
             callback_monotonic_ns = time.monotonic_ns()
         if callback_sequence is None:
@@ -473,11 +454,10 @@ class RtxLidar:
                 writer_callback_sequence=callback_sequence,
                 queue_depth_before_enqueue=depth_before,
                 queue_capacity_scans=4,
-                # Four complete 10 Hz rotations; this is not a wall-time or
-                # downstream IMU/RGB retention guarantee, nor extra capacity.
+                # 保留四次完整旋转，不承诺墙钟时长或下游图像、惯性样本的留存。
                 queue_nominal_coverage_ns=400_000_000,
             )
-            # Immediately before append, after the existing parse/pack/hash.
+            # 在解析、打包和摘要计算完成后，紧贴入队操作记时。
             packet.receipt["enqueue_monotonic_ns"] = time.monotonic_ns()
             self.pending.append(packet)
             depth_after = len(self.pending)
@@ -486,6 +466,7 @@ class RtxLidar:
                                   queue_peak_depth=self.queue_peak_depth)
 
     def read(self):
+        """读取最早的完整扫描并补记出队延迟，空队列返回空值。"""
         read_monotonic_ns = time.monotonic_ns()
         self.read_calls += 1
         self.capture()
@@ -509,7 +490,7 @@ class RtxLidar:
         from isaacsim.sensors.experimental.rtx import parse_generic_model_output_data
         if raw is None:
             return None
-        # GMO array fields borrow the underlying bytes. Own them through packing.
+        # 原生数组借用底层字节，打包结束前保持持有。
         copy_begin_monotonic_ns = time.monotonic_ns()
         raw_copy = np.array(raw.numpy() if hasattr(raw, "numpy") else raw, copy=True)
         copy_end_monotonic_ns = time.monotonic_ns()
@@ -549,8 +530,7 @@ class RtxLidar:
                 raise ValueError("Complete-scan retained cloud contradicts certificate")
             else:
                 packet.receipt["complete_scan_certificate"] = certificate
-        # These native renderer poses are retained only for independent scoring.
-        # They never enter pack_lidar_scan or the ROS cloud coordinates.
+        # 渲染器位姿仅用于独立评分，不进入激光打包和消息坐标。
         packet.receipt["native_world_pose_scoring_only"] = {
             "start": {"timestamp_ns": int(gmo.frameStart.timestampNs), "position": list(gmo.frameStart.posM), "quaternion_xyzw": list(gmo.frameStart.orientation)},
             "end": {"timestamp_ns": int(gmo.frameEnd.timestampNs), "position": list(gmo.frameEnd.posM), "quaternion_xyzw": list(gmo.frameEnd.orientation)},
@@ -559,8 +539,7 @@ class RtxLidar:
         packet.receipt.update(native_frame_id=int(gmo.frameId), scan_complete=int(gmo.scanComplete),
                               native_motion_compensation=gmo.motionCompensationState.name,
                               native_frame_reference=gmo.frameOfReference.name)
-        # Includes raw.numpy() materialization, when present. Parse/pack/hash
-        # follow this interval and precede enqueue; GPU->callback is unobserved.
+        # 包含可能的数组物化。解析、打包与摘要在计时后入队前完成，未测量设备到回调的延迟。
         packet.receipt.update(
             raw_copy_begin_monotonic_ns=copy_begin_monotonic_ns,
             raw_copy_end_monotonic_ns=copy_end_monotonic_ns,

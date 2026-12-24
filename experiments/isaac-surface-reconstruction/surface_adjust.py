@@ -16,19 +16,13 @@ from embodied_navigation.localization_mapping.semantic_mapping.object_mesh_memor
 from embodied_navigation.localization_mapping.semantic_mapping.offline_recon_assets.mesh_derivation import (
     compute_vertex_normals,
 )
-from observations import Training, beam_measurements, read_beams
-from surface_mesh import FirstReturn, edge_counts, load, save, simplify
 
+from embodied_navigation.localization_mapping.continuous_surface.geometry import (
+    FirstReturn, beam_measurements, face_normals, load, unit,
+)
 
-def unit(vectors):
-    """按最后一维把输入向量归一化。"""
-    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1.e-9)
-
-
-def face_normals(mesh):
-    """按共享三角面的顶点绕序计算单位法线。"""
-    a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
-    return unit(np.cross(b-a, c-a))
+from observations import Training, read_beams
+from surface_mesh import edge_counts, save, simplify
 
 
 def adjacent(mesh):

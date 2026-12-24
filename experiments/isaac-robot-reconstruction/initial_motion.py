@@ -4,19 +4,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_PERIOD_NS
+
+from embodied_navigation.localization_mapping.continuous_surface.inertial import initial_speed
+
 from inertial_support import IMU_PERIOD_NS
-
-
-def initial_speed(poses, samples, steps, spins):
-    """用首段实测位移减去离散加速度引入的位移，恢复区间起点速度。"""
-    orientation = poses[0, :3, :3]
-    velocity = np.zeros(3)
-    displacement = np.zeros(3)
-    for step, spin, sample in zip(steps, spins, samples):
-        orientation = orientation @ spin
-        velocity += (orientation @ sample[3:]-[0., 0., 9.81])*step
-        displacement += velocity*step
-    return (poses[1, :3, 3]-poses[0, :3, 3]-displacement)/np.sum(steps)
 
 
 def before_first(times, poses, timestamps, values):

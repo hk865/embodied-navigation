@@ -7,8 +7,10 @@ import numpy as np
 from embodied_navigation.common.geometry.lie import se3_exp
 from embodied_navigation.common.geometry.rigid import inverse_transform, transform_points
 from embodied_navigation.localization_mapping.backend.visual import create_cv_detector, descriptor_indices
+from embodied_navigation.localization_mapping.continuous_surface.constraints import ORDER
+from embodied_navigation.localization_mapping.surface_trust import SurfaceTrust
+
 from frozen_layers import load_masks, visual_exclusion
-from observable_map import ORDER
 from photometric_factors import reprojection_rows
 from visual_recovery import robust_increment
 
@@ -40,7 +42,9 @@ class Descriptors:
         rays = self.cam.backproject(*uv.T, 1.)
         depth, face, _ = lib.surface.bvh.cast(pose, rays)
         world = transform_points(pose, rays*depth[:, None])
-        good = (face >= 0) & (depth >= .35) & (depth <= 14.)
+        # 描述子独立于历史图块库，必须在匹配前复核自身的宿主。
+        solid = lib.surface.trust_for_faces(face) == SurfaceTrust.SOLID
+        good = solid & (depth >= .35) & (depth <= 14.)
         return feat[good], world[good], face[good]
 
     def gather(self, obs, camera, mode):
@@ -66,14 +70,18 @@ class Descriptors:
             a, b = descriptor_indices(feat, desc, False, .78)
             if not len(a):
                 continue
+            # 回访侧可能新增玻璃或镜面遮挡，所有重定位策略都只接收当前可见的实体。
+            cells = lib.surface.tile[face[b]]
+            valid = lib.surface.visual_anchors(cells, camera[:3, 3], world[b])
             if mode == "screened":
                 if self.masks is None:
                     meta, self.masks, _ = load_masks(lib.folder, refocus=True, spacing=True, boundary=True)
                     if meta["revision"] != lib.surface.revision:
                         raise ValueError("光路图与当前版本不符")
-                cells = lib.surface.tile[face[b]]
-                valid = ~visual_exclusion(self.masks, cells, face[b])
-                a, b = a[valid], b[valid]
+                valid = valid & ~visual_exclusion(self.masks, cells, face[b])
+            if not valid.any():
+                continue
+            a, b = a[valid], b[valid]
             # 多宿主或同像素不同方向的描述子不能重复计票。优先保留描述子距离最小者。
             cost = np.sum((feat[a]-desc[b])**2, axis=1)
             pairs.append(np.column_stack([cost, uv[a], world[b]]))

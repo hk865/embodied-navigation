@@ -6,6 +6,8 @@
 
 数据卷入口为 `runs/slam-multiview-visual-surfaces/20261223T045023Z/`。先看 `delivery/index.html` 和 `manifest.json`。采集时每趟的 `capture/`、`map/`、`surface/` 对应原始执行、原生后端和独立反馈，`evaluation/<代次>/` 才是离线计算。归档后已按授权清理 8 个实走 MCAP，保留报告与配套证据。下列数字均来自回退修订前的实走，详见[收口清单](CLOSURE_MANIFEST.md)。文中的“实走”指 Go2 在 Isaac Sim 物理步进中实际执行，未连接真机。
 
+2026-12-24 收口时，[发布器](../../src/embodied_navigation/localization_mapping/continuous_surface/publisher.py)与[可选启动接线](../../scripts/dynanav/exploration_surface.sh)已抽离实验目录。下表保留原始实走条件和结果。新增四态光路、实例光流与支廊回退的离线证据见[收口清单](CLOSURE_MANIFEST.md)。
+
 ## 控制器究竟用了什么
 
 1. [原生启动器](../../scripts/run_dynanav_native_exploration.sh)只有在显式给 `--surface-profile` 时才启动[实验接线](launcher.sh)。两组运行同一份项目补丁版 FAST-LIVO2（至 0020，核心库 SHA-256 前缀 `7e54c5b6524f`）、PCT 全局规划、SCAN 局部规划、原生航点跟踪和 Go2 策略。控制速限 0.70 m/s。原生组直接消费 10 Hz `post_vio_odometry`。同负载并行发布表面估计，但不驱动该组。未测无补丁上游或关闭旁路的资源消耗。

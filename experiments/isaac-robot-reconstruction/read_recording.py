@@ -9,10 +9,22 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from embodied_navigation.common.geometry.rigid import pose_transform
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json
 from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_TOPIC, OUSTER_DTYPE
 from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
+
+from embodied_navigation.localization_mapping.continuous_surface.stream import (
+    raw_packet,
+    imu_sample,
+    rgb_pixels,
+    pose_input,
+)
+
+__all__ = (
+    "COMPLETE_SCAN_TOPIC", "OUSTER_DTYPE", "arrivals", "extract", "imu_sample", "installation",
+    "message_stamp_ns", "messages", "open_recording", "pose_input", "raw_packet", "rgb_pixels",
+    "unpack_scan",
+)
 
 
 def open_recording(bag, topics=()):
@@ -57,38 +69,9 @@ def installation(result, out):
     atomic_write_json(out / "mount.json", fields, indent=2)
 
 
-def raw_packet(msg):
-    """保留未做运动补偿的 IMU 坐标端点、束时、线号和原始强度。"""
-    if msg.cloud.point_step != OUSTER_DTYPE.itemsize or msg.cloud.is_bigendian:
-        raise ValueError("不支持的原始雷达布局")
-    packet = np.frombuffer(msg.cloud.data, dtype=OUSTER_DTYPE)
-    xyz = np.column_stack([packet[k] for k in ("x", "y", "z")])
-    return dict(xyz=xyz, t=packet["t"], ring=packet["ring"], intensity=packet["intensity"],
-                start=msg.source_start_ns, end=msg.source_end_ns, frame_start=msg.coordinate_frame_start_ns)
-
-
 def unpack_scan(msg, dest):
     """按源扫描结束时间归档完整逐束观测。"""
     np.savez(dest / f"{msg.source_end_ns}.npz", **raw_packet(msg))
-
-
-def imu_sample(msg):
-    """按角速度、线加速度的顺序取出六轴测量。"""
-    g, a = msg.angular_velocity, msg.linear_acceleration
-    return [g.x, g.y, g.z, a.x, a.y, a.z]
-
-
-def rgb_pixels(msg):
-    """将原始三通道图像缓冲区解释为彩色像素数组。"""
-    if msg.encoding != "rgb8" or msg.step != msg.width*3:
-        raise ValueError(f"unexpected RGB format: {msg.encoding}, step={msg.step}")
-    return np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)
-
-
-def pose_input(message):
-    """原生里程计在离线和回调侧共用同一四元数归一化及坐标约定。"""
-    p, q = message.pose.pose.position, message.pose.pose.orientation
-    return pose_transform([p.x, p.y, p.z], [q.w, q.x, q.y, q.z])
 
 
 def extract(bag, out, *, image_stamps=None, scan_ends=None):

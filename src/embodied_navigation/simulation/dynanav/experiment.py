@@ -19,6 +19,12 @@ from embodied_navigation.simulation.dynanav.truth_deskew import (
 )
 
 
+__all__ = (
+    "configure_point_cloud_source", "float32_sensor_time_tolerance", "joint_speed_observation",
+    "main", "make_profile", "slam_odometry_topic",
+)
+
+
 def joint_speed_observation(
     names, velocities, *, nominal_limit=30.0, readback_tolerance=0.0
 ):
@@ -479,10 +485,10 @@ def main(argv=None):
             profile["yaw_action"] = yaw_config(profile)
         except ValueError as error:
             parser.error(f"Invalid yaw_action config: {error}")
-    from embodied_navigation.simulation.dynanav.capture.ros_interface import reliable_source_writers
+    from embodied_navigation.simulation.dynanav.capture.publishing import publishing_options
 
     try:
-        profile["reliable_source_writers"] = reliable_source_writers(profile)
+        profile.update(publishing_options(profile))
     except ValueError as error:
         parser.error(str(error))
     if args.check:
@@ -529,6 +535,9 @@ def main(argv=None):
         "src/embodied_navigation/simulation/dynanav/capture/receipts.py",
         "src/embodied_navigation/simulation/dynanav/capture/reference_depth.py",
         "src/embodied_navigation/simulation/dynanav/capture/ros_interface.py",
+        "src/embodied_navigation/simulation/dynanav/capture/publishing.py",
+        "src/embodied_navigation/common/geometry/ray_grid.py",
+        "src/embodied_navigation/localization_mapping/surface_trust.py",
         "src/embodied_navigation/simulation/dynanav/capture/scene.py",
         "src/embodied_navigation/simulation/dynanav/capture/sensors.py",
         "src/embodied_navigation/simulation/dynanav/capture/startup_gate.py",
@@ -589,11 +598,7 @@ def main(argv=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
     (output / "source_manifest.json").write_text(json.dumps(manifest, indent=2))
-    os.environ.update(
-        DYNANAV_EXPERIMENT=str(profile_path),
-        PROBE_RTF=str(args.rtf),
-        NAV_STOP_REQUEST=str(output / "stop_request.json"),
-    )
+    os.environ["PROBE_RTF"] = str(args.rtf)
     sys.argv = ["capture_go2_rgbd", str(output), str(scene)]
     runpy.run_module(
         "embodied_navigation.simulation.dynanav.capture_go2_rgbd", run_name="__main__"

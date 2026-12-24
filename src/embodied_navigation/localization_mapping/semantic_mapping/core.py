@@ -1,8 +1,4 @@
-"""Owned, provenance-bound point layers and a small queryable object map.
-
-No ROS, simulator, detector or network imports. A mask is evidence for one
-observation, never a permission to classify the next image as static.
-"""
+"""按来源管理单次观测、静态点层和可查询的对象地图。掩码只对配对的观测生效。"""
 
 from __future__ import annotations
 
@@ -11,10 +7,13 @@ import json
 import os
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
+
+from embodied_navigation.common.geometry.rigid import inverse_transform, transform_points
+from ..surface_trust import SurfaceTrust
 
 UNKNOWN, STATIC, DYNAMIC = 0, 1, 2
 
@@ -41,16 +40,17 @@ def _transform(value):
 
 
 def validate_rigid_pose(value) -> np.ndarray:
-    """Validate and return a read-only finite 4x4 SE(3) homogeneous matrix."""
+    """校验刚体变换并返回只读的有限四阶齐次矩阵。"""
     return _transform(value)
 
 
 def _world(points, transform):
-    return np.asarray(points) @ transform[:3, :3].T + transform[:3, 3]
+    return transform_points(transform, np.asarray(points))
 
 
 @dataclass(frozen=True)
 class Observation:
+    """同一时刻的实测点、位姿、标定标识与可选的逐点首交可信状态。"""
     epoch: int
     sequence: int
     source_ns: int
@@ -62,6 +62,7 @@ class Observation:
     calibration_id: str
     pose_source: str = "slam"
     pose_revision: int = 0
+    surface_trust: tuple[SurfaceTrust, ...] | None = None
 
     def __post_init__(self):
         for name in (
@@ -84,17 +85,50 @@ class Observation:
         points = np.array(self.points_sensor, dtype=float, copy=True)
         if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
             raise ValueError("points_sensor must be finite Nx3")
+        if self.surface_trust is not None:
+            if len(self.surface_trust) != len(points):
+                raise ValueError("首交可信状态必须逐点对应本帧观测")
+            object.__setattr__(self, "surface_trust", tuple(SurfaceTrust(t) for t in self.surface_trust))
         points.flags.writeable = False
         object.__setattr__(self, "points_sensor", points)
         object.__setattr__(self, "T_map_sensor", _transform(self.T_map_sensor))
 
+    def with_optical_boundaries(self, store, submap_id: str, origins_sensor) -> Observation:
+        """把已确认的光学首交转换回传感器系，返回新观测并保留原始行号。
+
+        输入位姿与子图全局位姿须在同一地图系。未命中的行沿用调用方的端点属性，
+        没有端点属性时保留未知。逐束原点也必须处在本次观测的传感器系。
+        """
+        from ..midterm_map.optical_paths import optical_hits
+
+        pose = store.get_submap_pose(submap_id)
+        local = inverse_transform(pose.T_world_submap) @ self.T_map_sensor
+        starts = transform_points(local, np.asarray(origins_sensor))
+        ends = transform_points(local, self.points_sensor)
+        hits = optical_hits(store.optical_surfaces(submap_id), starts, ends)
+        crossed = np.isfinite(hits.excess)
+        points = self.points_sensor.copy()
+        points[crossed] = transform_points(inverse_transform(local), hits.points[crossed])
+        trust = hits.trust.copy()
+        if self.surface_trust is not None:
+            trust[~crossed] = np.asarray(self.surface_trust, dtype=object)[~crossed]
+        return replace(self, points_sensor=points, surface_trust=tuple(trust))
+
+    def anchor_mask(self) -> np.ndarray:
+        """显式给出首交属性时只让实体参与语义建锚，旧输入仍由配对掩码判定。"""
+        if self.surface_trust is None:
+            return np.ones(len(self.points_sensor), dtype=bool)
+        return np.fromiter((state.can_anchor for state in self.surface_trust), dtype=bool)
+
     @property
     def observation_id(self):
+        """在本段时钟内按序列号生成观测标识。"""
         return f"{self.epoch}:{self.sequence}"
 
 
 @dataclass(frozen=True)
 class PointMask:
+    """记录逐点状态、实例归属及其观测来源。"""
     epoch: int
     sequence: int
     source_ns: int
@@ -148,12 +182,7 @@ class PointMask:
 
 
 class LayeredMap:
-    """One epoch of bounded static contributions, transient points and object IDs.
-
-    Persistent static geometry contains ONLY points carrying valid STATIC
-    evidence. Unknown/dynamic points remain available in navigation_points.
-    Caller supplies selected keyframes, not an unbounded camera stream.
-    """
+    """保留单个时钟段内有界的关键帧和对象历史。只有有效静态证据可贡献持久点，导航保留全量观测。"""
 
     def __init__(
         self,
@@ -227,8 +256,11 @@ class LayeredMap:
         if reason:
             return np.zeros(len(observation.points_sensor), dtype=np.uint8), reason
         states = mask.states.copy()
+        # 在同实例传播之前隔离虚像，防止镜面上的错误运动标签污染实体。
+        eligible = observation.anchor_mask()
+        states[~eligible] = UNKNOWN
         for instance in set(mask.instance_ids) - {""}:
-            selected = np.array([x == instance for x in mask.instance_ids])
+            selected = eligible & np.array([x == instance for x in mask.instance_ids])
             if mask.labels.get(instance, "").lower() in self.movable_labels or np.any(
                 states[selected] == DYNAMIC
             ):
@@ -236,6 +268,7 @@ class LayeredMap:
         return states, "accepted"
 
     def integrate(self, observation, mask=None, *, now_ns=None):
+        """融合观测与配对掩码，按原点序返回导航几何和各层贡献。"""
         now_ns = observation.source_ns if now_ns is None else now_ns
         _integer(now_ns, "now_ns")
         if self.epoch is not None and observation.epoch != self.epoch:
@@ -290,6 +323,7 @@ class LayeredMap:
             "observation_id": observation.observation_id,
             "map_revision": self.revision,
             "navigation_points": navigation,
+            "surface_trust": observation.surface_trust,
             "navigation_points_sensor": observation.points_sensor.copy(),
             "static_points": navigation[states == STATIC],
             "dynamic_points": navigation[states == DYNAMIC],
@@ -302,7 +336,7 @@ class LayeredMap:
         }
 
     def revise_mask(self, observation_id, mask, *, now_ns):
-        """Apply delayed evidence only to its retained observation; replace its contribution."""
+        """把迟到的证据应用于仍在保留的对应观测，并替换其贡献。"""
         _integer(now_ns, "now_ns")
         record = self.observations[observation_id]
         states, reason = self._states(record["observation"], mask, now_ns)
@@ -370,7 +404,7 @@ class LayeredMap:
                     if distance <= self.association_distance:
                         candidates.append((distance, ident))
                 candidates.sort()
-                # Ambiguous association creates a new ID instead of merging two entities.
+                # 关联有歧义时分配新标识，避免误合并两个实体。
                 if candidates and (
                     len(candidates) == 1 or candidates[1][0] - candidates[0][0] > 1e-6
                 ):
@@ -423,7 +457,7 @@ class LayeredMap:
         return _world(entry["center_sensor"], self.anchors[entry["anchor_id"]][0])
 
     def update_anchor(self, anchor_id, T_map_sensor, *, revision):
-        """Reproject static contributions and object histories without reallocating IDs."""
+        """按修订后的位姿重投影静态点和对象历史，保持对象标识不变。"""
         _integer(revision, "revision")
         old = self.anchors[anchor_id]
         if revision <= old[1]:
@@ -435,14 +469,15 @@ class LayeredMap:
         states = record["states"].copy()
         mask = record["mask"]
         if mask is not None and mask.instance_ids:
+            eligible = record["observation"].anchor_mask()
             for instance, ident in record["object_ids"].items():
                 if self.objects[ident].get("ever_dynamic", False):
-                    states[np.array([x == instance for x in mask.instance_ids])] = (
-                        DYNAMIC
-                    )
+                    same = np.array([x == instance for x in mask.instance_ids])
+                    states[same & eligible] = DYNAMIC
         return states
 
     def static_points(self):
+        """按当前锚点重投影有效静态贡献，逐体素保留一个代表点。"""
         voxels = {}
         for record in self.observations.values():
             obs = record["observation"]
@@ -468,6 +503,7 @@ class LayeredMap:
         include_expired=False,
         include_history=True,
     ):
+        """按类别、位置、时效查询对象，按需附带观测历史。"""
         now_ns = max(0, self.last_source_ns) if now_ns is None else now_ns
         _integer(now_ns, "now_ns")
         if (center is None) != (radius is None):
@@ -545,7 +581,7 @@ class LayeredMap:
         }
 
     def summary(self, *, now_ns=None):
-        """Compact object/count metadata; never builds or serializes the static point map."""
+        """汇总对象和覆盖统计，避免构造或序列化整张静态点图。"""
         query = (
             self.query(now_ns=now_ns, include_expired=True, include_history=False)
             if self.epoch is not None
@@ -620,6 +656,7 @@ class LayeredMap:
         )
 
     def snapshot(self, *, now_ns=None, include_points=True):
+        """导出同一地图修订下的观测、对象和可选的静态几何。"""
         result = self.summary(now_ns=now_ns)
         result["objects"] = self.query(now_ns=now_ns, include_expired=True)["objects"]
         if include_points:
@@ -648,7 +685,7 @@ class LayeredMap:
         return result
 
     def save(self, path, *, now_ns=None, include_points=True):
-        """Atomically publish one self-contained read-only map/query revision."""
+        """原子发布可独立读取的地图修订和对象查询结果。"""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
@@ -668,7 +705,7 @@ class LayeredMap:
 
 
 def read_snapshot(path):
-    """Load the committed structured representation; IDs persist in this artifact."""
+    """载入已提交的地图快照并保留其中的对象标识。"""
     value = json.loads(Path(path).read_text())
     if value.get("schema") != "layered_observed_map/v1":
         raise ValueError("unknown map snapshot schema")

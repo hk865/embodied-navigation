@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import replace
+from itertools import chain
 import math
 
 import numpy as np
 
+from embodied_navigation.common.geometry.ray_grid import ray_traverse_cells
 from .store import MidtermSpatialMap
 from .types import (
     CrossLeafHit,
@@ -29,56 +32,6 @@ def _box_overshoot(point: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> float:
     """计算点到轴对齐包围盒的欧氏越界距离；盒内返回 0。"""
     delta = np.maximum(np.maximum(lo - point, 0.0), point - hi)
     return float(np.linalg.norm(delta))
-
-
-def _ray_traverse_cells(
-    origin: np.ndarray,
-    direction: np.ndarray,
-    voxel_size: float,
-    max_range: float,
-) -> list[tuple[int, int, int]]:
-    """三维 DDA 沿射线遍历 [0, max_range] 内经过的体素单元。"""
-    if max_range <= 0.0:
-        return []
-    inv_v = 1.0 / voxel_size
-    o = origin * inv_v
-    ix, iy, iz = int(math.floor(o[0])), int(math.floor(o[1])), int(math.floor(o[2]))
-    step = [1 if direction[a] > 0 else (-1 if direction[a] < 0 else 0) for a in range(3)]
-    t_delta = [
-        voxel_size / abs(float(direction[a])) if abs(float(direction[a])) > 1e-12 else math.inf
-        for a in range(3)
-    ]
-    t_max = []
-    for a, idx in enumerate((ix, iy, iz)):
-        if step[a] > 0:
-            next_b = (idx + 1) * voxel_size
-            t_max.append((next_b - float(origin[a])) / float(direction[a]))
-        elif step[a] < 0:
-            next_b = idx * voxel_size
-            t_max.append((next_b - float(origin[a])) / float(direction[a]))
-        else:
-            t_max.append(math.inf)
-
-    cells: list[tuple[int, int, int]] = [(ix, iy, iz)]
-    t = 0.0
-    max_steps = int(math.ceil(max_range * inv_v) * 4) + 8
-    for _ in range(max_steps):
-        if t_max[0] <= t_max[1] and t_max[0] <= t_max[2]:
-            t = t_max[0]
-            t_max[0] += t_delta[0]
-            ix += step[0]
-        elif t_max[1] <= t_max[2]:
-            t = t_max[1]
-            t_max[1] += t_delta[1]
-            iy += step[1]
-        else:
-            t = t_max[2]
-            t_max[2] += t_delta[2]
-            iz += step[2]
-        if t > max_range:
-            break
-        cells.append((ix, iy, iz))
-    return cells
 
 
 def _neighbor_cells(key: tuple[int, int, int]) -> list[tuple[int, int, int]]:
@@ -138,7 +91,7 @@ def query_cross_leaf_support(
     o = np.asarray(origin, dtype=np.float64)
     d = _normalize_dir(direction)
     candidate_ids: set[int] = set()
-    for ckey in _ray_traverse_cells(o, d, map_store.voxel_size, max_range):
+    for ckey in ray_traverse_cells(o, d, map_store.voxel_size, max_range):
         for surf in map_store.surfaces_in_cell(ckey):
             candidate_ids.add(surf.surface_id)
         # 一并纳入邻叶候选，确保越过单叶边界的射线能检索到原始宿主面。
@@ -213,6 +166,7 @@ def trace_ordered_rays(
     free_margin: float = 0.15,
     min_incidence_cos: float = 0.20,
     max_range: float = 30.0,
+    submap_id: str | None = None,
 ) -> tuple[RayTraceOutcome, ...]:
     """查法 2：在过滤前执行有序射线遍历，基于物理误差死区输出 HIT/FREE/OCCLUDED/UNKNOWN。"""
     dirs = np.asarray(directions, dtype=np.float64)
@@ -229,6 +183,7 @@ def trace_ordered_rays(
         raise ValueError("origins 形状必须为 (3,) 或 (N, 3)")
 
     base_sigma = math.hypot(sigma_r, sigma_pose)
+    optical = map_store.optical_surfaces(submap_id)
     outcomes: list[RayTraceOutcome] = []
     for i in range(n_rays):
         o = origs[i]
@@ -244,8 +199,14 @@ def trace_ordered_rays(
 
         seen: set[int] = set()
         hits: list[RaySurfaceVerdict] = []
-        for ckey in _ray_traverse_cells(o, d, map_store.voxel_size, trace_limit):
-            for surf in map_store.surfaces_in_cell(ckey):
+        boundary = math.inf
+        beyond = False
+        # 常规体素按面心寻址。另查跨体素的光学边界，按表面标识去重。
+        cells = ray_traverse_cells(o, d, map_store.voxel_size, trace_limit)
+        for candidates in chain((optical,), map(map_store.surfaces_in_cell, cells)):
+            for surf in candidates:
+                if submap_id is not None and surf.submap_id != submap_id:
+                    continue
                 if surf.surface_id in seen:
                     continue
                 seen.add(surf.surface_id)
@@ -259,6 +220,10 @@ def trace_ordered_rays(
                 if float(np.linalg.norm(hit_pt - surf.center)) > surf.radius:
                     continue
                 sigma_e = base_sigma / max(inc_cos, min_incidence_cos)
+                if surf.trust.optical_barrier and valid_obs and t_s < boundary:
+                    boundary = t_s
+                    safe_free_end = min(safe_free_end, max(0., t_s - k_free * sigma_e - free_margin))
+                    beyond = obs_r - t_s > k_hit * sigma_e
                 if not valid_obs or inc_cos < min_incidence_cos:
                     hits.append(
                         RaySurfaceVerdict(
@@ -292,6 +257,14 @@ def trace_ordered_rays(
                         verdict=verdict,
                     )
                 )
+        if math.isfinite(boundary):
+            # 首面真实命中与前景遮挡仍有效。后层不能被远回波确认为命中或穿空。
+            hits = [
+                replace(hit, verdict=RayVerdict.UNKNOWN)
+                if ((hit.verdict is RayVerdict.FREE and hit.depth >= boundary)
+                    or (hit.verdict is RayVerdict.HIT and hit.depth > boundary))
+                else hit for hit in hits
+            ]
         hits.sort(key=lambda item: (item.depth, item.surface_id))
         outcomes.append(
             RayTraceOutcome(
@@ -299,6 +272,8 @@ def trace_ordered_rays(
                 observed_range=obs_r,
                 safe_free_end=safe_free_end,
                 verdicts=tuple(hits),
+                beyond_optical_boundary=beyond,
+                optical_depth=boundary if valid_obs and boundary <= obs_r else None,
             )
         )
     return tuple(outcomes)

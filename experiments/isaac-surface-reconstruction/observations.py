@@ -2,38 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
-from embodied_navigation.common.geometry.camera import PinholeCamera
-from embodied_navigation.common.runtime_io import load_json
+from embodied_navigation.localization_mapping.continuous_surface.geometry import beam_measurements
+from embodied_navigation.localization_mapping.continuous_surface.reference_views import ReferenceViews, Rig
 
-
-@dataclass(frozen=True)
-class Rig:
-    """同光心相机的分辨率和像素焦距。"""
-    width: int
-    height: int
-    focal: float
-
-    @property
-    def camera(self):
-        """构造主点位于图像中心的针孔相机。"""
-        return PinholeCamera(self.focal, self.focal, self.width / 2, self.height / 2)
-
-    @property
-    def K(self):
-        """返回三阶相机内参矩阵。"""
-        return np.array([[self.focal, 0., self.width/2], [0., self.focal, self.height/2],
-                         [0., 0., 1.]], dtype=np.float32)
-
-    def rays(self, step=1):
-        """按像素中心反投影光轴深度为一的采样射线。"""
-        v, u = np.mgrid[:self.height:step, :self.width:step].astype(np.float32)
-        return self.camera.backproject(u+.5, v+.5, np.ones_like(v))
+__all__ = (
+    "Rig", "Training", "beam_measurements", "inside", "optical_axes", "perturb_depth",
+    "read_beams", "read_depth", "read_laser", "read_rgb",
+)
 
 
 def inside(points, region):
@@ -56,13 +36,6 @@ def read_beams(root, key):
                 "ray_source" not in packet and "origins" in packet):
             origin = optical_axes(packet["origins"])
     return end, origin
-
-
-def beam_measurements(endpoints, origins):
-    """同一参考时刻的逐束端点与原点决定量程和单位方向，停稳数据共用零原点。"""
-    rays = endpoints if origins is None else endpoints - origins
-    ranges = np.linalg.norm(rays, axis=1)
-    return rays/ranges[:, None], ranges
 
 
 def read_laser(root, key):
@@ -96,32 +69,23 @@ def perturb_depth(depth, seed, key):
 
 
 @dataclass(frozen=True)
-class Training:
-    """训练帧索引、相机、建模范围和初始锚点。"""
-    root: Path
-    rig: Rig
-    keys: tuple[str, ...]
-    region: np.ndarray
-    anchor: np.ndarray
+class Training(ReferenceViews):
+    """从历史视角选择训练子集，深度扰动仅用于离线压力测试。"""
 
     @classmethod
     def open(cls, root, subset="all"):
-        """从已核验索引打开指定的训练子集。"""
-        info = load_json(root / "training.json")
-        keys = info["keys"]
+        """抽取稀疏或有连续缺帧的视角，保留完整索引上的标定和初始锚点。"""
+        views = super().open(root)
+        if subset == "all":
+            return views
+        keys = views.keys
         if subset == "sparse":
             keys = keys[::4]
         elif subset == "outage":
-            keys = [k for i, k in enumerate(keys) if not (len(keys)*.22 <= i < len(keys)*.41)]
-        elif subset != "all":
+            keys = tuple(k for i, k in enumerate(keys) if not (len(keys)*.22 <= i < len(keys)*.41))
+        else:
             raise ValueError(subset)
-        return cls(root, Rig(*info["calibration"]), tuple(keys), np.asarray(info["region"]),
-                   np.asarray(info["anchor"]))
-
-    def poses(self, path):
-        """按训练帧键的顺序读取成组位姿。"""
-        poses = load_json(path)
-        return np.stack([poses[k] for k in self.keys])
+        return replace(views, keys=keys)
 
     def depth(self, key, seed):
         """读取训练深度，给定种子时施加可重复的逐帧扰动。"""

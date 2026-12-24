@@ -7,12 +7,15 @@
 不会创建任何 ROS 实体。
 """
 
-import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
+
+from .publishing import publishing_options, reliable_source_writers
+
+__all__ = ("RosInterface", "create_ros_interface", "reliable_source_writers")
 
 
 @dataclass
@@ -40,7 +43,6 @@ class RosInterface:
     publish_truth_vio: Callable | None = None
     publish_truth_deskewed_and_lio: Callable | None = None
     last_clock_ns: list | None = None
-
 
 
 def _publish_sensor(publisher, message, topic, journal=None, *, point_count=None, metadata_message=None):
@@ -132,16 +134,6 @@ def _wait_for_recording_acknowledgments(node, publishers, receipt):
     receipt.update(status="finished", elapsed_wall_s=(time.monotonic_ns() - started_ns) / 1e9)
 
 
-def reliable_source_writers(experiment):
-    """优先采用本次冻结配置，仅在旧调用者没有提供该字段时读取原有录包约定。"""
-    if "reliable_source_writers" not in experiment:
-        return os.environ.get("DYNANAV_RECORD_RELIABLE") == "1"
-    reliable = experiment["reliable_source_writers"]
-    if type(reliable) is not bool:
-        raise ValueError("reliable_source_writers 必须为布尔值")
-    return reliable
-
-
 def create_ros_interface(
     experiment, learned_mapper, learned_scorer, *, journal=None, shutdown_receipt=None, recording_receipt=None
 ):
@@ -151,7 +143,7 @@ def create_ros_interface(
     ``/aft_mapped_to_init``；``slam_pose_source`` 决定里程计是否带速度
     （livo_post_vio 为纯位姿，速度置 None）；``lidar_frontend_topic`` 缺省时
     按是否启用 learned_mapper 在 filtered/static 之间选择。``journal`` 非空且
-    环境变量 ``DYNANAV_PUBLISH_TRACE=1`` 时，才跟踪前端点云的发布边界。
+    配置中的发布追踪已开启时，才记录前端点云的发布边界。
     """
     import rclpy
     from geometry_msgs.msg import TwistStamped
@@ -173,7 +165,8 @@ def create_ros_interface(
     truth_mode = experiment.get("slam_pose_source") == TRUTH_POSE_SOURCE
 
     # 允许大消息分片重传。收据直接取自本次实际采用的写端配置。
-    reliable_recording = reliable_source_writers(experiment)
+    options = publishing_options(experiment)
+    reliable_recording = options["reliable_source_writers"]
     sensor_qos = qos_profile_sensor_data
     if reliable_recording:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -190,9 +183,9 @@ def create_ros_interface(
 
     # 发布追踪是显式实验开关：开启后必须提供 journal，否则直接拒绝启动，
     # 避免把“未记录”误当成“已投递”。
-    trace_enabled = os.environ.get("DYNANAV_PUBLISH_TRACE") == "1"
+    trace_enabled = options["publish_trace"]
     if trace_enabled and journal is None:
-        raise ValueError("DYNANAV_PUBLISH_TRACE=1 requires a journal callback")
+        raise ValueError("启用发布追踪时必须提供日志回调")
     trace_journal = journal if trace_enabled else None
     frontend_topic = experiment.get(
         "lidar_frontend_topic",
@@ -232,7 +225,7 @@ def create_ros_interface(
     )
     pub_rtx = node.create_publisher(PointCloud2, "/dynanav/lidar_rtx", sensor_qos) if rtx_enabled else None
     pub_complete_rtx = None
-    if rtx_enabled and os.environ.get("DYNANAV_RTX_COMPLETE_SCAN") == "1":
+    if rtx_enabled and options["rtx_complete_scan"]:
         from dynanav_sensor_msgs.msg import CompleteLidarScan
         from .lidar import COMPLETE_SCAN_TOPIC
         pub_complete_rtx = node.create_publisher(CompleteLidarScan, COMPLETE_SCAN_TOPIC, sensor_qos)
@@ -293,7 +286,7 @@ def create_ros_interface(
                 if learned_scorer is not None:
                     learned_scorer.observe_completion(completion)
 
-    odom_sub = node.create_subscription(
+    node.create_subscription(
         Odometry,
         experiment.get("odometry_topic", "/aft_mapped_to_init"),
         odom_callback,
@@ -314,7 +307,7 @@ def create_ros_interface(
             "arrival_wall": time.perf_counter(),
         }
 
-    nav_sub = node.create_subscription(
+    node.create_subscription(
         TwistStamped, "/dynanav/nav/approved_cmd", nav_callback, 10
     )
 
@@ -406,7 +399,7 @@ def create_ros_interface(
             static_msg.data = static_xyzi.tobytes()
             publish_cloud_message(pub_static_cloud, static_msg, "/dynanav/lidar_static")
         # learned 建图消费前端过滤后的点，frontend_keep 是与 xyz 等长的布尔掩码；
-        # 仅这条 filtered 话题的发布边界会被 DYNANAV_PUBLISH_TRACE 跟踪。
+        # 只为指定的前端点云记录发布边界。
         if learned_mapper is not None:
             filtered_xyzi = xyzi[frontend_keep]
             filtered_msg = PointCloud2()

@@ -39,7 +39,7 @@ src/embodied_navigation/simulation/dynanav/
 ## 进程与数据流
 
 1. **启动**：`scripts/run_dynanav_native_exploration.sh` 创建新 run 目录、冻结配置、构建原生 SCAN 闭包，然后拉起估计器（默认）、SLAM 后端（默认）、采集进程、PCT/SCAN worker 与 operator map 客户端。
-2. **实验入口**：`scripts/run_dynanav_experiment.py` → `experiment.main()` 组装 profile、写出 `experiment.json` 与源码快照，冻结时长与传感器写端策略，通过 `DYNANAV_EXPERIMENT` 传递配置路径，沿用 `PROBE_RTF` 和 `NAV_STOP_REQUEST`，用 `runpy` 执行 `capture_go2_rgbd`。只有显式传入 `--surface-profile` 才启用[表面实验接线](../../../../experiments/surface-navigation/CLOSURE_MANIFEST.md)。
+2. **实验入口**：`scripts/run_dynanav_experiment.py` → `experiment.main()` 组装 profile、写出 `experiment.json` 与源码快照，冻结时长、传感器写端策略、整扫和发布追踪选项。用 `runpy` 执行 `capture_go2_rgbd`，从采集输出目录读取配置和停车请求。`PROBE_RTF` 传递仿真实时率。只有显式传入 `--surface-profile` 才启用[表面实验接线](../../../../experiments/surface-navigation/CLOSURE_MANIFEST.md)。
 3. **采集**：`capture_go2_rgbd.run()` 按 config → session → ROS → physics/control loop → receipts 顺序构造 [capture/](capture/README.md) 模块；200 Hz 物理、50 Hz 策略、10 Hz RGB-D，RTX LiDAR 10 Hz。
 4. **估计与规划**：默认模式订阅 `/dynanav/rtx_livo/cloud_registered_full`、`/dynanav/rtx_livo/aft_mapped_to_init`、`/dynanav/rtx_livo/post_vio_odometry`；`pct_scan_worker` 用 PCT 规划全局路线，再把参考交给 **native SCAN** 子进程，只跟随真实 `Bspline` 消息。
 5. **航点消费**：采集侧按 `--interactive-controller` 选择 `native_route`（`NativeWaypointTracker` 包装原 `RouteTracker`）或 `pct_scan`（`PctScanWaypointTracker` + `ContinuousScanFollower`）；operator/Agent 通过 [scripts/explore_waypoint_client.py](../../../../scripts/explore_waypoint_client.py) 的 `heartbeat/goto/yaw/maneuver/scan/observe/map/stop` 子命令交互，命令 SOP 见 [.agents/skills/dynanav-explore/SKILL.md](../../../../.agents/skills/dynanav-explore/SKILL.md)。
@@ -52,7 +52,7 @@ src/embodied_navigation/simulation/dynanav/
 | `__init__.py` | 包标记，1 行 docstring "DynaNav scene integration. Scene/texture assets are external data." | 无 |
 | `README.md` | 本文件：目录职责、进程数据流、mailbox 契约与测试入口 | 索引页 |
 | `capture/` | 采集实现包：receipts、scene、sensors、lidar、frames、physics、policy、control、ros_interface、pause、video；逐文件职责见 [capture/README.md](capture/README.md) | `capture_go2_rgbd.run_capture()` 显式构造 |
-| `capture_go2_rgbd.py` | 显式入口：`CaptureConfig`、`load_experiment()`（只读 `DYNANAV_EXPERIMENT`）、`parse_config()`（`argv[1]` 输出目录、`argv[2]` 场景 USD；拒绝已退役模式与不受支持的语义开关）、`run()`/`main()`、`run_capture()` 编排、信号取消与失败收据；import 无副作用 | `run(argv)`、`main(argv)` |
+| `capture_go2_rgbd.py` | 显式入口：`CaptureConfig`、`load_experiment()`（优先读本次 `experiment.json`，旧探针可用 `DYNANAV_EXPERIMENT` 指定路径）、`parse_config()`（`argv[1]` 输出目录、`argv[2]` 场景 USD；拒绝已退役模式与不受支持的语义开关）、`run()`/`main()`、`run_capture()` 编排、信号取消与失败收据；import 无副作用 | `run(argv)`、`main(argv)` |
 | `collision_bounds.py` | `export_bounds(stage, out)`：在 authored time 0 遍历 `/World/Go2` 之外启用的碰撞 prim，把 mesh 点/authoring 范围变换为世界 AABB，平面单独记录，输出 JSON 证据 | `export_bounds()` |
 | `experiment.py` | 实验 CLI：`make_profile()`（速度上界、时长、spawn、碰撞预算）、`configure_point_cloud_source()`（`rgbd`/`rtx_lidar`，RTX 强制 Fabric）、`slam_odometry_topic()`（LIO/post-VIO/真值话题绑定）、`joint_speed_observation()`（只报告不夹紧）、`main()`（`--check` 只校验资产与权重；实跑写 profile/源码快照后 `runpy`） | `main(argv)`、`make_profile()`、`slam_odometry_topic()` |
 | `native_waypoints.py` | `NativeWaypointTracker`：把实测里程计和 mailbox `request.json` 的 goto/cancel/stop 适配到原 `RouteTracker`；`PROTOCOL_VERSION=1`，每个文件 revision 只消费一次；持续写 `observation.json` 与 `receipts.jsonl`；yaw 动作向 `planner_yaw_query.json` 查询空间；失败只终止当前目标，不终止传感/SLAM 会话 | `NativeWaypointTracker.tick()`、`poll_request()` |

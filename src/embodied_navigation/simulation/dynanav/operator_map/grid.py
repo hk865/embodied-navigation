@@ -1,3 +1,5 @@
+"""基于实测位姿的楼层分配、局部占据和观测坐标变换。"""
+
 from __future__ import annotations
 
 import math
@@ -6,6 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from embodied_navigation.common.geometry import PinholeCamera
+from embodied_navigation.common.geometry.ray_grid import ray_traverse_cells
+from embodied_navigation.localization_mapping.surface_trust import SurfaceTrust
 
 from ._common import (
     DEFAULT_BAND_WIDTH_M,
@@ -27,7 +31,7 @@ from .poses import Extrinsic, as_transform
 
 @dataclass(frozen=True)
 class Level:
-    """One measured level tracked from the measured pose z."""
+    """根据实测位姿高度跟踪的楼层。"""
 
     index: int
     z_m: float
@@ -36,7 +40,7 @@ class Level:
 
 @dataclass(frozen=True)
 class LevelMatch:
-    """Result of assigning one measured pose z to a level."""
+    """实测位姿高度与楼层的匹配结果。"""
 
     level_index: object
     level_z_m: object
@@ -46,6 +50,7 @@ class LevelMatch:
     reasons: tuple = ()
 
     def as_dict(self):
+        """导出匹配状态和楼层高度。"""
         return {
             "level_index": self.level_index,
             "level_z_m": rounded(self.level_z_m),
@@ -57,21 +62,8 @@ class LevelMatch:
 
 
 class LevelTracker:
-    """Dynamic level clustering from measured pose z only.
-
-    A level is created the first time a measured pose z is farther than the
-    band half width plus hysteresis from every tracked level. An observation
-    within the band of exactly one level is assigned to it; within the
-    hysteresis margin it stays with the nearest level instead of creating a
-    spurious floor. When an observation is claimed with a near tie by two
-    levels (their bands are closer than the hysteresis) the tracker reports
-    ambiguous_level and returns no level: the caller must not act on a map
-    whose floor membership is unresolved.
-
-    No building floor constant ever enters this class. The only inputs are
-    measured pose z values and optional compatibility of already evidenced
-    floors; level z is the running mean of the measured poses assigned to it.
-    """
+    """仅按实测高度聚类，层高取已分配观测的均值。超出所有兼容高度带及滞回范围时才新增楼层。
+    高度带接近且无法区分时返回歧义状态，调用方应暂停使用该层地图。"""
 
     def __init__(
         self,
@@ -93,16 +85,17 @@ class LevelTracker:
 
     @property
     def band_half_width_m(self):
+        """返回单层高度带的半宽。"""
         return self.band_width_m / 2.0
 
     @property
     def claim_radius_m(self):
-        """Distance within which a level keeps an observation before spawning one."""
+        """返回既有楼层接收新观测的最大高度差。"""
         return self.band_half_width_m + self.hysteresis_m
 
     @property
     def levels(self):
-        """Return the tracked levels sorted by z."""
+        """按实测高度排序当前楼层。"""
         levels = [
             Level(index, self._sums[index] / self._counts[index], self._counts[index])
             for index in range(len(self._sums))
@@ -112,7 +105,7 @@ class LevelTracker:
         return tuple(levels)
 
     def level_z_m(self, level_index):
-        """Return the tracked z of one level index, or None."""
+        """返回指定楼层高度，未跟踪时返回空值。"""
         if not isinstance(level_index, int) or level_index < 0:
             return None
         if level_index >= len(self._sums) or self._counts[level_index] <= 0:
@@ -120,17 +113,14 @@ class LevelTracker:
         return self._sums[level_index] / self._counts[level_index]
 
     def observe(self, pose_z_m, *, compatible_levels=None):
-        """Assign one measured pose z to a level, creating or refusing as needed."""
+        """为实测高度分配楼层，必要时新增楼层或报告歧义。"""
         observed = finite_float(pose_z_m, "pose z")
         if not self._sums:
             self._sums.append(observed)
             self._counts.append(1)
             return LevelMatch(0, observed, observed, False, True)
         centers = [self.level_z_m(index) for index in range(len(self._sums))]
-        # A caller may exclude a previously anchored height band when the
-        # current independently observed support surface belongs to another
-        # floor. Centers are still created only from this measured pose z;
-        # an incompatible old grid and its immutable floor are never moved.
+        # 独立支撑面证据可排除旧高度带。新中心仍取自实测位姿，不移动旧栅格或楼面。
         distances = [
             abs(observed - center)
             if compatible_levels is None or index in compatible_levels
@@ -180,7 +170,7 @@ class LevelTracker:
         return LevelMatch(len(self._sums) - 1, observed, observed, False, True)
 
     def to_dict(self):
-        """Return a JSON-friendly level summary."""
+        """导出可序列化的楼层摘要。"""
         return [
             {
                 "level_index": level.index,
@@ -192,45 +182,42 @@ class LevelTracker:
 
 
 class LevelGrid:
-    """Sparse 2D occupancy grid for one level.
-
-    Cells are indexed by floor(x / resolution) and store only FREE or
-    OCCUPIED. Absence means never observed. Marking is monotone in the safe
-    direction: a cell that was observed occupied is never downgraded to free.
-    """
+    """单层稀疏占据栅格。下取整得到单元索引，缺失表示未知，空闲观测不能覆盖已有占据。"""
 
     def __init__(self, resolution_m=DEFAULT_RESOLUTION_M):
         self.resolution_m = finite_float(resolution_m, "resolution_m")
         if not 0.02 <= self.resolution_m <= 0.5:
             raise ValueError("resolution_m must be within [0.02, 0.5]")
         self._cells = {}
+        self._surface_trust = {}
 
     def __len__(self):
         return len(self._cells)
 
     def index_of(self, x, y):
-        """Return the integer cell index of a map-frame XY position."""
+        """由地图系平面坐标计算格子索引。"""
         return (
             int(math.floor(finite_float(x, "x") / self.resolution_m)),
             int(math.floor(finite_float(y, "y") / self.resolution_m)),
         )
 
     def center_of(self, ix, iy):
-        """Return the world XY center of a cell index."""
+        """返回格子中心的地图系平面坐标。"""
         return (
             (int(ix) + 0.5) * self.resolution_m,
             (int(iy) + 0.5) * self.resolution_m,
         )
 
     def code_at(self, ix, iy):
-        """Return FREE, OCCUPIED or UNKNOWN for a cell index."""
+        """查询指定格子的空闲、占据或未知状态。"""
         return self._cells.get((int(ix), int(iy)), UNKNOWN)
 
     def is_empty(self):
+        """判断是否尚无已观测的格子。"""
         return not self._cells
 
     def counts(self):
-        """Return (occupied_cells, free_cells)."""
+        """依次返回占据和空闲格数。"""
         occupied = 0
         free = 0
         for code in self._cells.values():
@@ -262,24 +249,45 @@ class LevelGrid:
         return int(unique.shape[0])
 
     def mark_occupied_points(self, points_xy):
-        """Mark the cells of map-frame XY points occupied; return cell count."""
+        """将地图系障碍点标为占据并返回涉及的格数。"""
         return self._mark(points_xy, OCCUPIED)
 
     def mark_free_points(self, points_xy):
-        """Mark the cells of observed floor XY points free; return cell count."""
+        """将已观测地面点标为空闲并返回涉及的格数。"""
         return self._mark(points_xy, FREE)
 
-    def mark_free_rays(self, origin_xy, target_cells):
-        """Mark cells along measured rays from the sensor origin to hits free.
+    def mark_surface_rays(self, origins_xy, points_xy, trust):
+        """接收同层实测首交点及逐束属性。未知行不造障、不清空，玻璃与镜面截断后续清空。"""
+        points = np.asarray(points_xy, dtype=float)
+        origins = np.broadcast_to(np.asarray(origins_xy, dtype=float), points.shape)
+        if points.shape != (len(trust), 2):
+            raise ValueError("首交平面坐标和可信状态必须逐束配对")
+        targets = []
+        for start, point, state in zip(origins, points, trust):
+            state = SurfaceTrust(state)
+            if state.blocks_traversal:
+                key = self.index_of(*point)
+                targets.append((start, key, state))
+        for _, key, state in targets:
+            self._cells[key] = OCCUPIED
+            self._remember_boundary(key, state)
+        for start, key, _ in targets:
+            self.mark_free_rays(start, (key,))
 
-        origin_xy must be the map-frame measured *sensor* origin of the frame
-        (measured base pose composed with the declared sensor->base extrinsic),
-        not the base origin: points between the base and the sensor were not
-        traversed by the ray and must not be carved free. The ray endpoint (the
-        obstacle cell) is never marked free. This turns an obstacle hit into
-        the traversed free space in front of it, which is what a frontier
-        needs, without inventing free space beyond a hit.
-        """
+    def _remember_boundary(self, key, state):
+        # 栅格量化会让相邻材质共格。镜面优先阻断直视，普通占据不能抹除已知光学边界。
+        current = self.surface_trust_at(*key)
+        if current is SurfaceTrust.UNKNOWN or state is SurfaceTrust.SPECULAR_MIRROR:
+            self._surface_trust[key] = state
+        elif state.can_see_through and current is SurfaceTrust.SOLID:
+            self._surface_trust[key] = state
+
+    def surface_trust_at(self, ix, iy) -> SurfaceTrust:
+        """查询已确认光学边界，普通占据格不能据此推断材质。"""
+        return self._surface_trust.get((ix, iy), SurfaceTrust.UNKNOWN)
+
+    def mark_free_rays(self, origin_xy, target_cells):
+        """只标记实测传感器原点和首个障碍格之间的空闲格。原点应包含安装外参，不能用底盘中心替代。"""
         origin = np.asarray(origin_xy, dtype=float).reshape(-1)
         if origin.shape != (2,) or not np.isfinite(origin).all():
             raise ValueError("origin_xy must contain 2 finite numbers")
@@ -294,6 +302,17 @@ class LevelGrid:
             dy = cy - oy
             distance = math.hypot(dx, dy)
             if distance <= resolution:
+                continue
+            if self._surface_trust:
+                # 逐格步进避免斜射时跨过单格玻璃，普通栅格保持原有采样口径。
+                direction = np.array([dx, dy, 0.]) / distance
+                traversed = ray_traverse_cells(np.array([ox, oy, 0.]), direction, resolution, distance)
+                if self.surface_trust_at(*traversed[0][:2]).blocks_traversal:
+                    continue
+                for ix, iy, _ in traversed[1:]:
+                    if (ix, iy) == target_key or (ix, iy) in self._surface_trust:
+                        break
+                    cells.setdefault((ix, iy), FREE)
                 continue
             usable = distance - resolution * 0.5
             steps = int(math.ceil(usable / resolution))
@@ -311,7 +330,7 @@ class LevelGrid:
         return None
 
     def frontier(self, pose_xy):
-        """Return observed-free cells adjacent to unknown, sorted by distance."""
+        """按距离返回与未知区域相邻的已观测空闲格。"""
         cells = self._cells
         frontier = []
         for (ix, iy), code in cells.items():
@@ -334,7 +353,7 @@ class LevelGrid:
         return frontier
 
     def unknown_boundary_cells(self):
-        """Return unknown cells touching any observed cell (lower-bound unknown)."""
+        """返回与已观测格相邻的未知格，作为未知区域的下界。"""
         known = self._cells
         unknown = set()
         for ix, iy in known:
@@ -345,26 +364,29 @@ class LevelGrid:
         return unknown
 
     def unknown_estimate_area_m2(self):
-        """Return the boundary-unknown area estimate in square metres."""
+        """以平方米估计边界未知格的面积。"""
         return len(self.unknown_boundary_cells()) * self.resolution_m ** 2
 
     def cells(self):
-        """Return a copy of the observed cell code mapping (never unknown)."""
+        """返回已观测格及其状态的独立副本。"""
         return dict(self._cells)
 
     def copy(self):
-        """Return an independent copy of this grid."""
+        """复制栅格与光学边界，后续写入互相独立。"""
         clone = LevelGrid(self.resolution_m)
         clone._cells = dict(self._cells)
+        clone._surface_trust = dict(self._surface_trust)
         return clone
 
     def merge(self, other):
-        """Merge another grid of the same resolution; occupied wins."""
+        """合并同分辨率栅格，优先保留占据证据。"""
         if not isinstance(other, LevelGrid):
             raise TypeError("merge expects a LevelGrid")
         if abs(other.resolution_m - self.resolution_m) > 1e-12:
             raise ValueError("cannot merge grids with different resolutions")
         cells = self._cells
+        for key, state in other._surface_trust.items():
+            self._remember_boundary(key, state)
         for key, code in other._cells.items():
             if code == OCCUPIED:
                 cells[key] = OCCUPIED
@@ -373,7 +395,7 @@ class LevelGrid:
         return self
 
     def to_dict(self):
-        """Return a JSON-friendly grid summary."""
+        """导出分辨率及已知格计数。"""
         occupied, free = self.counts()
         return {
             "resolution_m": self.resolution_m,
@@ -385,7 +407,7 @@ class LevelGrid:
 
 @dataclass(frozen=True)
 class NormalizedPoints:
-    """Map-frame points plus the declaration and transform that produced them."""
+    """记录变换后的地图系点及其原始坐标约定和变换。"""
 
     points_map: object
     declared_frame: str
@@ -403,21 +425,8 @@ def points_to_map(
     max_range_m=None,
     max_sensor_range_m=DEFAULT_MAX_SENSOR_RANGE_M,
 ):
-    """Transform a declared point cloud into the map frame.
-
-    frame="map": the points already carry the measured map pose; pose is
-    optional (and only used for the range filter).
-    frame="base": a measured 4x4 base pose is required.
-    frame="sensor": a measured base pose and a validated Extrinsic are both
-    required; the applied transform is T_map_base @ T_base_sensor.
-
-    A declaration that cannot be honoured raises ValueError: unknown frame,
-    missing pose/extrinsic, wrong array shape, or a cloud declared as
-    sensor/base but far outside the sensor range (the usual sign that map
-    coordinates were passed with the wrong declaration). Non-finite points are
-    dropped and counted; points beyond max_range_m from the sensor origin are
-    dropped and counted.
-    """
+    """按声明的坐标系将点云变换到地图系。底盘系需要实测位姿，传感器系还需要安装外参。
+    坐标声明、尺寸或量程不符时报错。剔除并统计非有限点和超出可用距离的点。"""
     declared = frame_name(frame)
     array = as_point_array(points)
     finite = np.isfinite(array).all(axis=1)
@@ -498,13 +507,8 @@ def depth_image_to_points(
     min_range_m=0.05,
     max_range_m=DEFAULT_MAX_RANGE_M,
 ):
-    """Convert a depth image to sensor-frame (N, 3) points, numpy only.
-
-    Points are returned in the depth camera optical convention: x right,
-    y down, z forward. The caller's explicit Extrinsic is responsible for
-    the optical->base rotation, so this helper does not bake in a mount.
-    Zero, non-finite and out-of-range depths are dropped.
-    """
+    """将深度图转成光学系三维点，横轴向右、纵轴向下、深度向前。
+    剔除零值、非有限及越界深度，调用方用实际外参转换到机体系。"""
     image = np.asarray(depth, dtype=float)
     if image.ndim != 2:
         raise ValueError("depth must be a 2D array")

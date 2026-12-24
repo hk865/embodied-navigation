@@ -19,6 +19,7 @@ from .dynamic_occupancy import (
     estimate_local_support_with_plane_stats,
     retire_split_surface,
 )
+from .optical_paths import optical_hits
 from .store import MidtermSpatialMap
 from .types import DynamicCluster, DynamicTrackSnapshot, RawRayFrame, SurfaceElement
 
@@ -278,7 +279,7 @@ class SphericalKeyframe:
 class SphericalCandidateEvidence:
     """单次前向查空产生的逐点证据，顺序与原始回波一致。
 
-    cur_valid 表示投影有效，in_range 另排除近场盲区。有效投票数为零时
+    cur_valid 表示投影有效，in_range 另排除近场盲区与已确认光学边界后的远层。有效投票数为零时
     不能从零穿空推断静态。几何簇、视觉和追踪共享同一次扫描的坐标。
     """
 
@@ -388,6 +389,7 @@ def build_spherical_keyframe(
     *,
     min_range: float = 0.5,
     submap_id: str | None = None,
+    excluded: np.ndarray | None = None,
 ) -> SphericalKeyframe:
     """用当前帧原始去噪观测构建球面深度图（同像素取最小有效深度）。"""
     h, w = profile.el_bins, profile.az_bins
@@ -396,6 +398,8 @@ def build_spherical_keyframe(
     pixel_rep_idx = np.full((h, w), -1, dtype=np.int32)
     v, u, r, valid = _project_points_to_bins(np.asarray(pts_lidar, dtype=np.float64), profile)
     valid = valid & (r >= min_range)
+    if excluded is not None:
+        valid &= ~excluded
     if np.any(valid):
         v_idx = np.flatnonzero(valid)
         np.minimum.at(depth_map, (v[v_idx], u[v_idx]), r[v_idx])
@@ -947,6 +951,13 @@ class SphericalOccupancyEngine:
         if evidence is None:
             return evicted_ids, split_ids, invalidated_visuals
         directions, r_plane, r_min, is_hit, is_free, is_occ = evidence
+        barriers = self.map_store.optical_surfaces(submap_id)
+        if barriers:
+            # 邻域最小深度可能来自边界旁的另一条束，不能反向清退玻璃和其后的面。
+            paths = optical_hits(barriers, cur_kf.t_submap_lidar, centers)
+            behind = paths.excess > 0.
+            is_free &= ~behind & np.array([not surface.trust.optical_barrier for surface in surfaces])
+            is_hit &= ~behind
 
         for idx in np.flatnonzero(is_hit | is_free | is_occ):
             surf = surfaces[int(idx)]
@@ -1083,9 +1094,18 @@ class SphericalOccupancyEngine:
             adaptive_residual_tol=self.config.adaptive_support_tol,
         )
         cur_v, cur_u, cur_r, cur_valid = _project_points_to_bins(pts_l, self.config.profile)
+        barriers = self.map_store.optical_surfaces(frame.submap_id)
+        blocked = None
+        if barriers:
+            origins = _transform_pts(T_submap_lidar, frame.ray_origins_lidar.reshape(-1, 3))
+            paths = optical_hits(barriers, origins, pts_s)
+            margin = self.config.k_sigma * math.hypot(self.config.sigma_r_m, self.config.sigma_pose_m)
+            blocked = paths.excess > margin
+            support_mask[blocked] = False
         cur_kf = build_spherical_keyframe(
             frame.frame_id, frame.stamp_ns, T_submap_lidar, pts_l,
             self.config.profile, min_range=self.config.min_range, submap_id=frame.submap_id,
+            excluded=blocked,
         )
 
         votes = None
@@ -1099,9 +1119,13 @@ class SphericalOccupancyEngine:
             }
         history = self._history_keyframes(frame.stamp_ns)
         in_range = cur_valid & (cur_r >= self.config.min_range)
+        if blocked is not None:
+            in_range &= ~blocked
         seed_mask, barrier_mask, unknown_mask = self._forward_sprt_check(
             pts_s, support_mask, cur_v, cur_u, in_range, cur_valid, frame.stamp_ns, history, votes,
         )
+        if blocked is not None:
+            unknown_mask |= blocked
         true_ground = support_mask & (support_height < min_obj_h)
         evidence = None
         if votes is not None:
@@ -1148,6 +1172,8 @@ class SphericalOccupancyEngine:
         if tracker is not None and tracker.config.enabled:
             if self.config.allow_tracker_prior_override and not tracker.config.read_only:
                 prior = tracker.predict_prior_mask(pts_s, frame.stamp_ns) & (~support_mask)
+                if blocked is not None:
+                    prior &= ~blocked
                 dyn_mask = dyn_mask | prior
                 point_classes[prior] = PointDynamicClass.DYNAMIC_OCCLUSION
             if self.config.enable_cluster_voting:

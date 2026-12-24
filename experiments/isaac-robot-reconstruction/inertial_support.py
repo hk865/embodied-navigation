@@ -5,8 +5,7 @@ from scipy.sparse import diags
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
-
-IMU_PERIOD_NS = 5_000_000
+from embodied_navigation.localization_mapping.continuous_surface.inertial import IMU_PERIOD_NS
 
 
 def reconcile(observed, relative, order, strength):

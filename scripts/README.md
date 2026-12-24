@@ -72,9 +72,9 @@ scripts/
 
 ## 主入口：`run_dynanav_native_exploration.sh`
 
-2026-12-24 本地 `exp/slam-multiview-visual-surfaces` 保留两个原入口。部署时一并保留 [dynanav/](dynanav/) 下的五个辅助文件。探索入口加载 `exploration_config.sh`、`exploration_slam.sh` 和 `exploration_capture.sh`，由主进程负责退出和保存。观测入口加载 `lio_preflight.sh` 与 `lio_session.sh`。这些辅助文件与入口共享同一进程和本次冻结配置，不单独启动。
+2026-12-24 本地 `exp/slam-multiview-visual-surfaces` 保留两个原入口。部署时一并保留 [dynanav/](dynanav/) 下的六个辅助文件。探索入口加载 `exploration_config.sh`、`exploration_slam.sh` 和 `exploration_capture.sh`，由主进程负责退出和保存。观测入口加载 `lio_preflight.sh` 与 `lio_session.sh`。这些辅助文件与入口共享同一进程和本次冻结配置，不单独启动。
 
-可选 `--surface-profile JSON_PATH` 默认关闭。显式指定时启用[连续面实验接线](../experiments/surface-navigation/CLOSURE_MANIFEST.md)，不能与 `--truth-pose` 或 `--backend-pose` 同时使用。
+可选 `--surface-profile JSON_PATH` 默认关闭。显式指定时加载 [exploration_surface.sh](dynanav/exploration_surface.sh)，通过定位包启动[连续面发布器](../experiments/surface-navigation/CLOSURE_MANIFEST.md)，不能与 `--truth-pose` 或 `--backend-pose` 同时使用。
 
 前置条件（缺一即退出）：`source /opt/ros/jazzy/setup.bash` 可用、仓库根有 `.env.local`（提供 `PROJECT_DATA_ROOT`）、Isaac 的 `python.sh` 可执行（默认 `$HOME/isaacsim`，用 `--isaac-root` 覆盖）、`--scan-prefix` 指向已构建的 SCAN install（默认 `$PROJECT_DATA_ROOT/embodied-navigation/build_cache/dynanav_scan_native/install`）、build prefix 提供 `dynanav_sensor_msgs`（默认 `.../build_cache/dynanav_complete_scan_*/`，用 `BUILD_PREFIX` 覆盖）。
 

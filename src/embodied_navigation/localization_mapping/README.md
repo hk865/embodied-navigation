@@ -4,6 +4,17 @@
 
 中端地图和原生构建入口更新于 2026-12-20（`feat/slam-midterm-dynamic-track`，汇总 Wave 1–2A 干净基座、多时间尺度窗口、`ShadowMidtermTracker` 逐点实例 ID 导出与 `0013/0015/0016/0017` 补丁链；完整设计脉络与跨分支联动见 [wave2a-dynamic-occupancy-and-track.md](../../../docs/design/wave2a-dynamic-occupancy-and-track.md)）。其余条目沿用 2026-11-20 的 `refactor/06-clean-base @ 5b880b2` 盘点。
 
+### 连续面与逐束光路
+
+2026-12-24，本地 `exp/slam-multiview-visual-surfaces`。只需将 `src` 加入模块路径即可导入 [continuous_surface](continuous_surface/)。几何计算和时钟传播使用 NumPy 与 SciPy。实际发布另需 ROS 消息、首交加速库、已冻结的地图和摘要匹配的退化保护器。
+
+- `Charts.build` 与 `continuous_mesh` 复用共边顶点。[FrozenSurface](continuous_surface/constraints.py) 按几何、支撑和光学摘要加载模型，`bind_tile` 生成中端面元，`visual_anchors` 在可观性打分前复核宿主及当前视线。[ReferenceViews](continuous_surface/reference_views.py) 统一读取关键帧顺序与相机位姿，训练子集和噪声模拟留在实验层。
+- `LiveSurface` 按消息到达顺序准备整扫、惯性和曝光观测。每个视觉后时刻仅调用一次 `CausalFeedback.update`。由 `TrackingPair.correct` 和 `predict` 配对测量与传播，保留原生滤波状态。
+- [SurfaceTrust](surface_trust.py) 区分实体、透射玻璃、镜面与未知。[逐束首交](midterm_map/optical_paths.py) 在同一子图系内求解。`Observation.with_optical_boundaries` 把物理交点带回语义观测，局部栅格接收同层的逐束原点、首交平面坐标与属性。原始远回波仍由调用方持有。
+- [候选观测](midterm_map/candidate_observation.py) 默认保留关联前的未分配候选。提供 `track_ids` 时按本帧 `candidate_track_ids` 裁剪光流，保留其他回波遮挡，不改变占据或删除权限。
+
+[审阅清单和离线验收](../../../experiments/surface-navigation/CLOSURE_MANIFEST.md)记录证据、材料判定限制和已验证的负结果。
+
 ### 动态面与视觉点的交接
 
 - Wave 1 使用 `bind_visual_patch` 管理双向引用。几何更新保留最新绑定。温缓存按净增量逐出，复用原始帧的只读点云，字节上限只涵盖温缓存。

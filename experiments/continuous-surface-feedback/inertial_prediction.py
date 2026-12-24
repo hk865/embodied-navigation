@@ -8,26 +8,14 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
-from clock_pairing import align_events, sample_times
-from inertial_support import IMU_PERIOD_NS
+
+from embodied_navigation.localization_mapping.continuous_surface.inertial import (
+    IMU_PERIOD_NS, advance_imu, sample_times, solve_terminal,
+)
+
+from clock_pairing import align_events
 from native_receipt import decode, validate
-from render_clock import advance_imu, zero_end_speed_offset
 from visits import VISITS
-
-
-def solve_terminal(stamps, imu, dt, inc, anchors, corrected, fallback):
-    """末姿态固定，位移减去比力回代项。最多五次已到达的修正共同给出当前位置与速度。"""
-    end = anchors[-1]
-    position = corrected[-1, :3, 3]
-    if len(anchors) == 1:
-        return position, fallback
-    observed = corrected[:, :3, 3].copy()
-    for row, start in enumerate(anchors[:-1]):
-        observed[row] -= zero_end_speed_offset(corrected[-1, :3, :3], start, end, imu, stamps, dt, inc)
-    elapsed = (stamps[anchors]-stamps[end])*1.e-9
-    design = np.stack((np.ones_like(elapsed), elapsed), axis=1)
-    origin, speed = np.linalg.lstsq(design, observed, rcond=None)[0]
-    return origin, speed
 
 
 def available_ticks(stamps, release, source, complete):

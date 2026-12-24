@@ -1,7 +1,7 @@
 """以显式入口运行 DynaNav 在 Isaac Sim 中的彩色与深度采集。
 
 导入时不启动仿真。experiment.py 通过 runpy 调用本模块，argv 的前两个参数分别是输出目录与场景，
-DYNANAV_EXPERIMENT 指向冻结的实验配置。
+优先读取输出目录的冻结配置。旧探针仍可通过 DYNANAV_EXPERIMENT 提供路径。
 
 采集包中的 receipts 管理日志和失败收据，scene 准备场景与机体，sensors 安装传感器，
 ros_interface 管理消息，policy 与 control 负责策略和 50 Hz 控制，physics 执行 5 ms 步进，
@@ -66,6 +66,7 @@ from embodied_navigation.simulation.dynanav.capture.startup_gate import (
     StartupWarmupConfig,
     StartupWarmupController,
 )
+from embodied_navigation.simulation.dynanav.capture.publishing import publishing_options
 from embodied_navigation.simulation.dynanav.capture.video import OverviewVideo
 
 
@@ -82,9 +83,9 @@ class CaptureConfig:
     use_fabric: bool
 
 
-def load_experiment():
+def load_experiment(profile=None):
     """读取配置路径指定的实验，未指定时返回空字典。"""
-    experiment_path = os.environ.get("DYNANAV_EXPERIMENT")
+    experiment_path = profile if profile is not None else os.environ.get("DYNANAV_EXPERIMENT")
     return json.loads(pathlib.Path(experiment_path).read_text()) if experiment_path else {}
 
 
@@ -101,7 +102,9 @@ def parse_config(argv=None):
     argv = sys.argv if argv is None else list(argv)
     out = pathlib.Path(argv[1])
     out.mkdir(exist_ok=True)
-    experiment = load_experiment()
+    profile = out / "experiment.json"
+    experiment = load_experiment(profile if profile.is_file() else None)
+    experiment.update(publishing_options(experiment))
     mode = experiment.get("control_mode")
     if mode == "slam_pose_diagnostic":
         raise ValueError("Retired control_mode 'slam_pose_diagnostic' is no longer supported")
@@ -166,7 +169,6 @@ def run(argv=None):
 def main(argv=None):
     """供启动器通过 runpy 调用的采集入口。"""
     run(argv)
-
 
 
 class CaptureCancellation(SystemExit):
@@ -273,7 +275,7 @@ def run_capture(config):
         imu_sensor = create_imu_sensor(camera_rig)
         if rtx_lidar_enabled:
             from embodied_navigation.simulation.dynanav.capture.lidar import RtxLidar
-            rtx_lidar = RtxLidar(camera_rig, lidar_asset)
+            rtx_lidar = RtxLidar(camera_rig, lidar_asset, complete_scan=config.experiment["rtx_complete_scan"])
             rgbd_annotators = create_rgbd_annotators(
                 camera_rig, include_depth=False,
                 recover_invalid_native_frames=(config.experiment.get("interactive_controller") in ("native_route", "pct_scan")),
@@ -427,8 +429,10 @@ def run_capture(config):
             rgbd_annotators.rtx_last_native_ns = None
             receipts.result["rtx_minimum_scan_start_ns"] = rtx_lidar.minimum_scan_start_ns
 
+        stop_path = config.output / "stop_request.json"
         control_kwargs = dict(
             experiment=config.experiment,
+            stop_path=stop_path,
             gt_diagnostic=config.gt_diagnostic,
             interactive_control=config.interactive_control,
             robogauge=config.robogauge,
@@ -527,9 +531,7 @@ def run_capture(config):
                     cancelled=cancellation.check,
                     stop_requested=lambda: bool(
                         control.source_terminal_reason is not None
-                        or pathlib.Path(os.environ.get(
-                            "NAV_STOP_REQUEST", "/tmp/no_multistage_stop_request"
-                        )).exists()
+                        or stop_path.exists()
                     ),
                     idle=lambda timeout: ros.spin_once(timeout),
                 )

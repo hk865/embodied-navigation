@@ -7,6 +7,8 @@ from enum import Enum
 
 import numpy as np
 
+from ..surface_trust import SurfaceTrust
+
 
 def _readonly_array(value: np.ndarray, dtype: np.dtype | type, shape: tuple[int, ...] | None = None) -> np.ndarray:
     """规范化数组 dtype/shape 并设为只读，避免上层原地修改底层事实。"""
@@ -148,8 +150,10 @@ class SurfaceElement:
     visual_point_ids: tuple[int, ...] = ()
     semantic_movability_prior: str | None = None
     active: bool = True
+    trust: SurfaceTrust = SurfaceTrust.UNKNOWN
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "trust", SurfaceTrust(self.trust))
         if not self.submap_id:
             raise ValueError("submap_id 不能为空")
         if self.radius <= 0.0 or not np.isfinite(self.radius):
@@ -276,3 +280,5 @@ class RayTraceOutcome:
     observed_range: float
     safe_free_end: float
     verdicts: tuple[RaySurfaceVerdict, ...]
+    beyond_optical_boundary: bool = False
+    optical_depth: float | None = None

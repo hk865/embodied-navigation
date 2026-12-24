@@ -12,21 +12,14 @@ import numpy as np
 from embodied_navigation.common.geometry.lie import se3_exp
 from embodied_navigation.common.geometry.rigid import inverse_transform
 from embodied_navigation.common.runtime_io import atomic_write_json, sha256_file
-from observations import Rig, Training, beam_measurements, read_beams, read_rgb
-from surface_adjust import unit
-from surface_mesh import FirstReturn, load, texture_lookup
 
+from embodied_navigation.localization_mapping.continuous_surface.geometry import (
+    FirstReturn, beam_measurements, image_rows, load, plane_rows, unit,
+)
+from embodied_navigation.localization_mapping.continuous_surface.reference_views import Rig
 
-def plane_rows(point, normal):
-    """对相机到世界的变换作右扰动，点面项作用在随相机运动的测量上。"""
-    return np.column_stack([normal, np.cross(point, normal)])
-
-
-def image_rows(point, gradient, focal):
-    """保持地图点不动，重投影到本帧。右扰动使该点在相机系中反向运动。"""
-    scaled = gradient * (focal / point[:, 2:])
-    dz = -np.sum(scaled * point[:, :2], axis=1) / point[:, 2]
-    return -plane_rows(point, np.column_stack([scaled, dz]))
+from observations import Training, read_beams, read_rgb
+from surface_mesh import texture_lookup
 
 
 def equations(jac, residual, sigma):

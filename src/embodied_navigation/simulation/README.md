@@ -45,7 +45,7 @@ src/embodied_navigation/simulation/
 
 ## 与 ROS 及数据卷的边界
 
-- **ROS 接口面**：仿真侧只作为发布者与少量订阅者。订阅 `/dynanav/nav/approved_cmd`（`TwistStamped`）与里程计话题（默认 `/aft_mapped_to_init`，或 post-VIO/真值话题）；发布上述 `/dynanav/*` 话题。停车请求走 run 目录的 `stop_request.json` 文件（`NAV_STOP_REQUEST` 指向），不占 ROS 话题。话题名、消息类型与 QoS 集中定义在 `simulation/dynanav/capture/ros_interface.py`，不在本文件重复实现。
+- **ROS 接口面**：仿真侧只作为发布者与少量订阅者。订阅 `/dynanav/nav/approved_cmd`（`TwistStamped`）与里程计话题（默认 `/aft_mapped_to_init`，或 post-VIO/真值话题）；发布上述 `/dynanav/*` 话题。停车请求使用采集输出目录的 `stop_request.json` 文件，不占 ROS 话题。话题名、消息类型与 QoS 集中定义在 `simulation/dynanav/capture/ros_interface.py`，不在本文件重复实现。
 - **真值边界**：`simulation_truth` 只出现在显式 `--truth-pose` 实验与隔离诊断中；发布到 `/dynanav/truth/*` 后由 operator/PCT-SCAN 显式声明消费，不能伪装成 SLAM 定位输出。
 - **数据边界**：场景、机器人资产、策略权重、运行日志、点云、视频和逐帧 JSON 全部在数据卷 `$PROJECT_DATA_ROOT/embodied-navigation/` 下；仓库只保留代码与配置。渲染与采集输出目录必须位于数据卷内，且要求是新目录（`experiment.py` 会校验）。
 - **进程边界**：采集进程、FAST-LIVO2 估计器、SLAM 后端、PCT/SCAN sidecar、operator map 客户端是彼此独立的进程，通过 ROS 话题与 mailbox 目录通信；仿真层不拥有估计器或规划器的生命周期。
