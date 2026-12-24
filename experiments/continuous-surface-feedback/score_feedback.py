@@ -10,10 +10,12 @@ from visits import VISITS
 
 
 def position_mm(poses, target):
+    """计算对应位姿的逐帧位置误差，单位为毫米。"""
     return np.linalg.norm(poses[:, :3, 3]-target[:, :3, 3], axis=1)*1000
 
 
 def reference(source, visit):
+    """读取指定复访趟次的独立评分参考。"""
     first = source/VISITS["A"]/"evaluation"/"truth.npz"
     archive = source/VISITS[visit]/"evaluation"/"truth.npz"
     with np.load(first) as base, np.load(archive) as test:
@@ -34,6 +36,7 @@ def latency(trace, clock):
 
 
 def compare(source, run, folder, visit, arms):
+    """对齐已封存的各臂输出并比较位姿误差。"""
     stream = source/VISITS[visit]/"sensors"
     truth = reference(source, visit)
     base = np.load(stream/"post_vio_odometry.npz")

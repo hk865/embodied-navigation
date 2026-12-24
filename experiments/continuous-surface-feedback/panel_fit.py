@@ -46,6 +46,7 @@ def register_scans(sensors, root):
 
 
 def reconstruct(sensors, out, name):
+    """从台架激光配准和共面约束估计位姿及面板几何。"""
     root = out/"input"
     register_scans(sensors, root)
     base = dict(capture=root, poses=root/"planes.json")

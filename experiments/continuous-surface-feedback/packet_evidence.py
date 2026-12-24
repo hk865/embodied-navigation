@@ -13,6 +13,7 @@ from visits import VISITS, BAGS, index_keys
 
 
 def extract(source, out, name):
+    """核对原始包的接收时序并按源索引提取建图回波强度。"""
     folder = out/name
     folder.mkdir(parents=True)
     bag = source/(BAGS[name]+"-input")/"bag"

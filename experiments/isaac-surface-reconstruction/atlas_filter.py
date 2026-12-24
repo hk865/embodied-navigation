@@ -20,6 +20,7 @@ def morton(values):
 
 
 def rearrange(image, uv):
+    """重排相似颜色的图块并同步更新纹理坐标。"""
     dims = np.array(image.shape[1::-1])
     pixels = uv*dims
     start = (pixels[:, 0]-1.5).round().astype(int)
@@ -46,6 +47,7 @@ def rearrange(image, uv):
 
 
 def repack(src, dst):
+    """重写图集与网格索引，保持面内采样位置不变。"""
     meta = load_json(src/"atlas.json")
     image = cv2.imread(str(src/"atlas.png"))
     uv = np.load(src/"uv.npy")

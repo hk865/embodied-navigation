@@ -16,6 +16,7 @@ from embodied_navigation.localization_mapping.midterm_map.visual_motion import M
 
 class CandidateObservationTest(unittest.TestCase):
     def setUp(self):
+        """建立候选提取与时序证据测试的共用数据。"""
         points = np.array([[0., 0., 1.], [0., 0., 2.], [.1, 0., 1.], [.2, 0., 1.]])
         self.frame = RawRayFrame(
             3, 120, "map", np.eye(4), np.eye(4), points, np.zeros_like(points),
@@ -30,6 +31,7 @@ class CandidateObservationTest(unittest.TestCase):
         self.tracker = Mock()
 
     def run_frame(self, frame):
+        """把一帧实测点按既定顺序交给候选提取流程。"""
         return observe_candidate_frame(frame, self.engine, self.tracker, self.probe, **self.args)
 
     def test_unassigned_continuation_can_be_checked_before_update(self):

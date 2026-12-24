@@ -70,6 +70,7 @@ def step_change(current, truth, changed):
 
 
 def evaluate(source, run, visit, key, continuous=False):
+    """核对订阅端每帧位姿与对应物理步，并构造同索引无校正对照。"""
     root = run/"inside"/("continuous" if continuous else "follower")/visit/key
     control = run/"inside"/"bridge"/visit/key
     native = confirm_paced(root, control, visit)

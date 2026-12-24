@@ -62,6 +62,7 @@ class HeldOut:
                                          if path.startswith(tuple("/Root/"+p for p in prefixes))]
 
     def view(self, key, pose):
+        """为留出帧准备给定位姿下的独立评测视图。"""
         z = read_depth(self.root, key)
         boundary = (cv2.dilate(z, np.ones((5, 5), np.uint8)) -
                     cv2.erode(z, np.ones((5, 5), np.uint8))) > .04
@@ -86,6 +87,7 @@ class HeldOut:
 
 
 def geometry(capture, mesh_path, step, *, strata=None):
+    """按指定射线采样步长评估网格几何。"""
     held = HeldOut(capture, step)
     mesh = load(mesh_path)
     bvh = FirstReturn(mesh)

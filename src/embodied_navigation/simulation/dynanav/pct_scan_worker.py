@@ -1,9 +1,7 @@
-"""Measured-generation PCT -> native SCAN sidecar. Never imports Isaac.
+"""依据实测地图衔接 PCT 与原生 SCAN，运行时不导入仿真器。
 
-Only actual native Bspline messages become follower paths. Path z uses the
-SCAN surface convention; output z is the estimator child-origin convention.
-No offline scene, truth map, direct-line fallback or waypoint admission gate.
-"""
+只把原生 B 样条消息作为跟踪路径。规划高度沿用 SCAN 表面约定，输出高度还原到估计器子坐标系原点。
+不查询离线场景或真值地图，不用直线替代缺失轨迹，也不执行航点准入。"""
 from __future__ import annotations
 
 import argparse
@@ -48,16 +46,18 @@ ALLOWED_POSE_SOURCES = ('livo_post_vio', BACKEND_POSE_SOURCE, 'simulation_truth'
 
 
 def read_json(path):
+    """从指定路径读取进程间交换的结构化消息。"""
     return read_runtime_json(path, {})
 
 
 
 def atomic_json(path, payload):
+    """原子发布结构化消息，防止读取方看到未写完的内容。"""
     atomic_write_json(path, payload, allow_nan=False)
 
 
 def read_yaw_query(mailbox, run_id, expected_pose_source='livo_post_vio'):
-    """Read the independent yaw mailbox; never synthesize a translation goal."""
+    """读取独立的偏航请求，保持平移目标不变。"""
     query = read_json(Path(mailbox) / 'planner_yaw_query.json')
     if not isinstance(query, dict) or query.get('version') != 1 or query.get('run_id') != run_id:
         return None
@@ -73,7 +73,7 @@ def read_yaw_query(mailbox, run_id, expected_pose_source='livo_post_vio'):
 
 
 def rotation_response_matches(reply, request, child_pid, startup_nonce, last_sample_id):
-    """Associate a response with one owned process and increasing map query."""
+    """核对响应所属的进程与请求，并要求地图查询序号递增。"""
     if not isinstance(reply, dict) or reply.get('version') != 1:
         return False
     if any(reply.get(key) != request.get(key) for key in ('run_id', 'seq', 'query_id', 'target_yaw_rad')):
@@ -86,7 +86,7 @@ def rotation_response_matches(reply, request, child_pid, startup_nonce, last_sam
 
 
 def active_request(mailbox, run_id, expected_pose_source='livo_post_vio'):
-    """Observation, not a stale request file, owns cancellation/sequence state."""
+    """根据当前观测的取消状态与序号选择请求，拒绝残留文件。"""
     observation = read_json(Path(mailbox) / 'observation.json')
     request = read_json(Path(mailbox) / 'planner_request.json')
     if not isinstance(observation, dict):
@@ -120,7 +120,7 @@ def active_request(mailbox, run_id, expected_pose_source='livo_post_vio'):
 
 
 def sample_bspline(order, knots, control_points, step_s=0.04):
-    """Evaluate the native knot vector, not a polyline through control points."""
+    """按原生节点向量求值 B 样条，保留曲线的真实时序。"""
     from scipy.interpolate import BSpline
     points = np.asarray(control_points, dtype=float)
     knots = np.asarray(knots, dtype=float)
@@ -153,20 +153,11 @@ def update_measured_voxels(
     local_radius_m=0.0,
     center_xy=None,
 ):
-    """Retain actual measured representatives, evict stale Z-drift ghosts, and optionally enforce a local window.
+    """保留实测体素代表点，清退高度漂移产生的旧重影，并按配置限制局部范围。
 
-    When noisy-IMU SLAM drifts vertically by a few centimetres across long climbs
-    or revisits, an older scan of the same horizontal surface can remain in an
-    adjacent 8 cm Z-voxel (iz +- 1) and stack with newer points into a false
-    vertical obstacle (> support_cluster_m). Evicting only immediately adjacent
-    Z-neighbors that are both strictly older (>= 5 s) and within <= 0.10 m
-    vertically preserves walls (observed simultaneously and taller than 0.10 m)
-    and multi-floor slabs while keeping measured surfaces crisp.
-
-    When ``local_window_s > 0`` or ``local_radius_m > 0`` (with ``center_xy``),
-    older or distant voxels are also pruned so PCT plans strictly over a local
-    sliding map immune to historical drift layering.
-    """
+    长距离爬升与复访中，同一平面会因厘米级漂移落入相邻的 8 cm 高度格，叠成虚假障碍。
+    只清退垂直相邻、至少旧 5 秒且高差至多 0.10 m 的代表点，保留同时观测的墙体和分层楼板。
+    给定时间窗或带中心的水平半径时，同时剔除过旧或过远的体素。"""
     if len(xyz) > 0:
         keys = np.floor(xyz / voxel_m).astype(np.int64)
         scan_voxels = dict(zip(map(tuple, keys.tolist()), xyz))
@@ -200,7 +191,7 @@ def update_measured_voxels(
 
 
 def select_recent_voxels(measured_voxels, measured_stamps, *, latest_stamp_ns, window_s):
-    """Return measured voxel representatives within [latest_stamp_ns - window_s, latest_stamp_ns]."""
+    """选取从最新时刻向前一个时间窗内的实测体素代表点。"""
     if not measured_voxels or latest_stamp_ns is None or not window_s or window_s <= 0:
         return np.empty((0, 3), dtype=float)
     cutoff_ns = int(latest_stamp_ns - round(float(window_s) * 1e9))
@@ -209,13 +200,13 @@ def select_recent_voxels(measured_voxels, measured_stamps, *, latest_stamp_ns, w
 
 
 def odom_pose_to_matrix(pose):
-    """Convert a geometry_msgs/Pose to a 4x4 SE(3) matrix via shared geometry helper."""
+    """用共享几何函数将里程计位姿转换为四阶刚体变换矩阵。"""
     p, q = pose.position, pose.orientation
     return pose_transform([p.x, p.y, p.z], [q.w, q.x, q.y, q.z])
 
 
 def apply_matrix_to_pose(pose, transform):
-    """Overwrite a geometry_msgs/Pose with transform @ pose_matrix(pose)."""
+    """用给定变换左乘当前位姿并就地写回消息。"""
     updated = np.asarray(transform, dtype=float) @ odom_pose_to_matrix(pose)
     pose.position.x, pose.position.y, pose.position.z = (float(v) for v in updated[:3, 3])
     qx, qy, qz, qw = Rotation.from_matrix(updated[:3, :3]).as_quat()
@@ -238,12 +229,12 @@ def past_alignment(history, stamp):
 
 
 def compute_backend_correction(backend_pose_mat, raw_vio_pose_mat):
-    """Compute C = T_world_odom such that T_world_body = C @ T_odom_body."""
+    """求使机体里程计位姿映射到世界位姿的左乘变换。"""
     return np.asarray(backend_pose_mat, dtype=float) @ np.linalg.inv(np.asarray(raw_vio_pose_mat, dtype=float))
 
 
 def correction_delta_exceeds(delta, *, trans_m=0.05, rot_deg=0.5):
-    """Check whether an incremental backend correction merits re-aligning cached voxels."""
+    """判断后端增量是否达到重对齐缓存体素的门槛。"""
     delta = np.asarray(delta, dtype=float)
     if float(np.linalg.norm(delta[:3, 3])) >= trans_m:
         return True
@@ -252,7 +243,7 @@ def correction_delta_exceeds(delta, *, trans_m=0.05, rot_deg=0.5):
 
 
 def apply_rigid_transform_points(xyz, transform):
-    """Apply a 4x4 SE(3) rigid transform to an (N, 3) point array."""
+    """对形状为 N×3 的点数组应用刚体变换。"""
     pts = np.asarray(xyz, dtype=float).reshape(-1, 3)
     if len(pts) == 0:
         return pts.copy()
@@ -261,7 +252,7 @@ def apply_rigid_transform_points(xyz, transform):
 
 
 def transform_measured_voxels(measured_voxels, measured_stamps, delta, *, voxel_m=0.08):
-    """Re-project and re-key all cached measured voxels in place under an incremental SE(3) delta."""
+    """按后端校正增量就地重投影并重新索引已有实测体素。"""
     if not measured_voxels:
         return
     keys = list(measured_voxels.keys())
@@ -284,6 +275,7 @@ def transform_measured_voxels(measured_voxels, measured_stamps, delta, *, voxel_
 
 
 def scan_source_digest(root=ROOT):
+    """计算用于判断是否需要重新构建的 SCAN 源码摘要。"""
     digest = hashlib.sha256()
     for path in sorted((Path(root) / 'third_party/scan').rglob('*')):
         if path.is_file():
@@ -293,7 +285,7 @@ def scan_source_digest(root=ROOT):
 
 
 def build_scan(build_root, jobs=2):
-    """Build only checked-out native SCAN packages into an explicit external dir."""
+    """只编译本次检出的原生 SCAN 包，输出到指定外部目录。"""
     build_root = Path(build_root).resolve()
     if build_root.is_relative_to(ROOT):
         raise ValueError('SCAN build directory must be outside the checkout')
@@ -316,7 +308,7 @@ def build_scan(build_root, jobs=2):
 
 
 class OwnedScan:
-    """One process per active request; terminate only the process we created."""
+    """为当前请求持有独立的 SCAN 进程，只终止本实例启动的进程。"""
     def __init__(self, binary, mailbox, request, namespace, speed):
         import yaml
         self.process = None
@@ -346,7 +338,7 @@ class OwnedScan:
             'diagnostics.voxel_trace_max_bytes': 2 * 1024 * 1024,
             'diagnostics.voxel_trace_period_s': 1.0,
         })
-        # Wildcard matches the namespaced native node without changing native source.
+        # 用通配符匹配命名空间内的原生节点，无需修改原生源码。
         filename = Path(mailbox) / ('scan_parameters_%s.yaml' % request['seq'])
         filename.write_text(yaml.safe_dump({'/**': {'ros__parameters': params}}))
         self.log = (Path(mailbox) / ('scan_%s.log' % request['seq'])).open('a')
@@ -354,6 +346,7 @@ class OwnedScan:
                                          '-r', '__ns:=' + namespace], stdout=self.log, stderr=subprocess.STDOUT)
 
     def close(self):
+        """关闭本实例拥有的进程及其日志句柄。"""
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
@@ -366,7 +359,7 @@ class OwnedScan:
 
 
 class PctPlanCoordinator:
-    """Single-worker latest-wins PCT planning coordinator with active cancellation."""
+    """协调单工作线程的 PCT 规划，主动取消过期请求并保留最新目标。"""
 
     def __init__(self, plan_fn, *, max_workers: int = 1, retry_interval_s: float = 1.0):
         self._plan_fn = plan_fn
@@ -380,7 +373,7 @@ class PctPlanCoordinator:
         self.last_attempt = 0.0
 
     def on_request_changed(self, new_seq) -> None:
-        """Abort obsolete active work and drop superseded pending goals."""
+        """请求序号改变时取消旧规划并丢弃已被替代的待处理目标。"""
         if self.active_cancel is not None and self.active_seq != new_seq:
             self.active_cancel.set()
         if self.active_future is not None and self.active_seq != new_seq:
@@ -401,7 +394,7 @@ class PctPlanCoordinator:
         self.active_future = self._pool.submit(self._plan_fn, *args, **call_kwargs)
 
     def can_accept_or_preempt(self, seq: int, *, now_mono: float | None = None) -> bool:
-        """Return whether a new planning snapshot should be built for seq right now."""
+        """判断指定序号当前是否需要建立新规划快照。"""
         if self.active_future is not None:
             return bool((not self.active_future.done()) and self.active_seq != seq)
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -410,7 +403,7 @@ class PctPlanCoordinator:
         return True
 
     def submit(self, seq: int, *args, now_mono: float | None = None, **kwargs) -> bool:
-        """Submit planning for seq, or overwrite latest pending goal while active aborts."""
+        """提交本次规划，旧任务退出期间仅保留最新待规划目标。"""
         now = time.monotonic() if now_mono is None else float(now_mono)
         if self.active_future is not None:
             if not self.active_future.done():
@@ -425,7 +418,7 @@ class PctPlanCoordinator:
         return True
 
     def poll(self, current_seq, *, now_mono: float | None = None):
-        """Return finished future only if it belongs to current_seq and was not cancelled."""
+        """只交付属于当前序号且未被取消的已完成任务。"""
         if self.active_future is None or not self.active_future.done():
             return None
         fut = self.active_future
@@ -447,6 +440,7 @@ class PctPlanCoordinator:
         return fut
 
     def shutdown(self, wait: bool = True) -> None:
+        """停止规划线程，并按调用方要求等待退出。"""
         if self.active_cancel is not None:
             self.active_cancel.set()
         if self.active_future is not None:
@@ -456,6 +450,7 @@ class PctPlanCoordinator:
 
 
 def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
+    """接收测量与规划请求，协调地图更新、路径求解和结果发布。"""
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
@@ -528,7 +523,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         pct_max_grid_cells=pct_max_grid_cells)
     atomic_json(mailbox / 'planner_worker_parameters.json', parameters)
     velocity_history = deque()
-    # All accumulations are process-local and begin empty for this run.
+    # 本次运行的累计数据只在进程内保存，从空状态开始。
     measured_voxels = {}
     measured_stamps = {}
     lio_sources = {}
@@ -655,10 +650,10 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
         cloud_ns = message_stamp_ns(paired[0])
         if not state['yaw_has_clear']:
             state['yaw_initial_cloud_ns'] = max(state['yaw_initial_cloud_ns'] or 0, cloud_ns)
-        # Before the first clear reply, require the current cloud to fuse. Once
-        # running, require the fused map to stay within 0.2 s of body_pose so
-        # in-flight raycasting does not stall body_pose clearance while still
-        # failing closed if LiDAR or GridMap fusion stops.
+        # 首次给出可通行答复前，当前点云必须已经融合。
+        # 开始运行后，融合地图与机体位姿的时间差须在 0.2 秒内。
+        # 这样正在进行的射线投射不会阻塞本次通行判断，
+        # 而激光或地图融合停更时仍会拒绝放行。
         min_cloud_ns = (
             max(state['yaw_initial_cloud_ns'], body_ns - 200_000_000)
             if state['yaw_has_clear'] else cloud_ns
@@ -753,8 +748,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                                         velocity_policy['window_s'])
         state['body_pose'] = None
         if velocity is not None:
-            # SCAN consumes map-frame velocity. The original post-VIO message
-            # stays unchanged; its zero twist is not a measured velocity.
+            # SCAN 使用地图系速度。保留原始视觉后消息，
+            # 其中为零的速度字段不能用作实测速度。
             body = deepcopy(message)
             body.twist.twist.linear.x, body.twist.twist.linear.y, body.twist.twist.linear.z = map(float, velocity)
             state['body_pose'] = body
@@ -829,15 +824,15 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     scan_log.write(json.dumps(dict(stamp_ns=stamp, anchor_ns=anchor_stamp))+'\n')
                 state['pair'] = (cloud, pose)
                 if state['child'] is not None:
-                    # Native GridMap is latest-pose based, not message-filter synchronized.
-                    # No claim of child-side exact-stamp consumption is made.
+                    # 原生栅格地图消费最新位姿，未通过消息过滤器进行同步。
+                    # 因此无法断言子进程按完全相同的时刻消费位姿。
                     if state['request'].get('action') == 'yaw':
                         publish_yaw_pair((cloud, pose))
                     else:
                         sensor_pub.publish(pose)
                         cloud_pub.publish(cloud)
-                # Retain actual measured representatives, evict stale Z-drift ghosts,
-                # and enforce optional local sliding window / radius pruning.
+                # 保留实测体素代表点，清退高度漂移导致的旧重影。
+                # 按需应用局部时间窗和半径限制。
                 position, orientation = pose.pose.pose.position, pose.pose.pose.orientation
                 update_measured_voxels(
                     measured_voxels, measured_stamps, xyz, stamp,
@@ -867,7 +862,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             return
         handoff = state['handoff']
         if handoff.commit is None:
-            return  # Definitions and spline messages use independent ROS topics.
+            return  # 轨迹定义和样条消息使用不同话题。
         spline, info = splines.pop(key), metadata.pop(key)
         if not handoff.accepts_candidate(info):
             return
@@ -883,7 +878,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
             output('failed', str(error))
             return
         state['revision'] += 1
-        # Build the entire publication once to avoid duplicate keyword fields.
+        # 一次构造完整发布内容，避免重复传递关键字。
         provenance = dict(planner='native_PCT_plus_native_SCAN', scan_source_sha256=receipt['source_sha256'],
             scan_binary=str(binary), scan_process_id=info.get('planner_process_id'),
             trajectory_id=spline.traj_id, trajectory_start_time=list(key[1:]),
@@ -1085,8 +1080,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     output(result.get('status', 'pending'), result.get('reason', 'pct_pending'))
                     return
                 state['route'] = result
-                # Diagnostic only: candidate preparation may model the remaining
-                # active leg. This artifact never controls or installs a route.
+                # 诊断中的候选准备可以模拟当前路段的剩余部分。
+                # 该产物只供观察，不能控制或安装路线。
                 canonical_run_dir = str(Path(args.run_dir).resolve())
                 atomic_json(mailbox / 'planner_global_route.json', dict(
                     version=1, run_id=run_id, seq=request['seq'],
@@ -1176,6 +1171,7 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
 
 def main(argv=None):
+    """解析工作进程参数，执行构建或启动在线规划。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', required=True)
     parser.add_argument('--mailbox', default='interactive')

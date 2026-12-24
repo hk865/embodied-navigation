@@ -1,5 +1,5 @@
-// Real native Ouster adapter, synchronization and IMU deskew contracts.
-// Synthetic sensor inputs only: no Isaac, external camera service or truth poses.
+// 核对原生 Ouster 适配器、同步和惯性去畸变契约。
+// 只用合成传感器输入，不依赖仿真、外部相机服务或真值位姿。
 #include <fast_livo2_core/core/LIVMapper.h>
 #include <image_transport/image_transport.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -101,7 +101,7 @@ void check_guards() {
         }
         require(failed, "An Ouster safety guard was bypassed");
     }
-    // Omit the opt-in entirely, not merely override it to false.
+    // 完全省略可选参数，以检验缺省行为。
     auto opts = options();
     auto p = opts.parameter_overrides();
     p.erase(std::remove_if(p.begin(), p.end(), [](const auto &v) {

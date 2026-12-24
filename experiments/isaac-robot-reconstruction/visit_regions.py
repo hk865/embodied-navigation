@@ -19,6 +19,7 @@ def strata_by_position(stream, boundary_y):
 
 
 def evaluate(capture, stream, boundary_y, mesh, output):
+    """按留出机位分区统计误差，将建模范围外的缺面计入分母。"""
     labels = strata_by_position(stream, boundary_y)
     report = geometry(capture, mesh, 2, strata=labels)
     report["selection"] = dict(stream=sha256_file(stream), boundary_y=boundary_y, frames=Counter(labels.values()),

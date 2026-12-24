@@ -20,6 +20,7 @@ def level_target(xy, height, transform):
 
 
 def project_level(mission, folder, xy):
+    """在测量图与控制系之间转换同层目标。"""
     raw = load_json(folder/"raw_native_observation.json")
     evidence = load_json(folder/"summary.json")
     if evidence["run"] != mission.name:
@@ -37,6 +38,7 @@ def project_level(mission, folder, xy):
 
 
 def paired_views(mission, folder, span):
+    """生成同一趟指定时段内可互相核对的测量视图。"""
     import dynanav_sop
 
     raw = load_json(folder/"raw_native_observation.json")

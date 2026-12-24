@@ -42,6 +42,7 @@ def checks(evaluation, poses, body_to_camera, camera):
 
 
 def collect(app, data, evaluation, office, check_stream, reverse):
+    """在评分场景采集抬高或转向后的独立参考视角。"""
     import carb
     import omni.timeline
     from pxr import Gf

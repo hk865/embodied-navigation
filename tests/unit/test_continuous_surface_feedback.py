@@ -238,6 +238,7 @@ class PredictionTest(unittest.TestCase):
 
     @staticmethod
     def accelerated():
+        """生成具有解析位移的恒加速轨迹和对应惯性测量。"""
         steps = np.arange(140)
         stamp = steps*5_000_000
         samples = np.tile([0., 0., 0., 1., 0., 9.81], (len(steps), 1))

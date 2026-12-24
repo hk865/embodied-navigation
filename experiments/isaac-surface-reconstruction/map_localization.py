@@ -38,6 +38,7 @@ def equations(jac, residual, sigma):
 
 
 def geometry_terms(surface, pose, scan, level):
+    """在指定尺度构造当前扫描相对固定面的几何残差与约束。"""
     xyz, origins = scan
     directions, distances = beam_measurements(xyz, origins)
     distance, face, _ = surface.bvh.cast(pose, directions, origins)
@@ -52,6 +53,7 @@ def geometry_terms(surface, pose, scan, level):
 
 
 def grayscale(image):
+    """把彩色观测转换为光度匹配所用的灰度图。"""
     return cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32)/255.
 
 
@@ -86,6 +88,7 @@ class FixedMap:
             self.raster = {s: Render(model, color, camera) for s, camera in self.levels.items()}
 
     def image_terms(self, pose, view, scale):
+        """在给定位姿和尺度上计算固定地图的图像约束。"""
         rays = self.rays[scale]
         frame, grad = view.data[scale]
         depth, face, uv = self.bvh.cast(pose, rays)
@@ -138,6 +141,7 @@ def propagate(previous, odom, current):
 
 
 def run(args):
+    """从同一初始状态比较纯几何、纯颜色和联合定位。"""
     cv2.setNumThreads(2)
     query = Training.open(args.capture)
     initial = query.poses(args.initial)

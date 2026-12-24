@@ -95,6 +95,7 @@ def _score(name, source, reference, prediction, manifest, original, audit, extra
 
 
 def evaluate(source, reference, prediction, output, extra=None):
+    """在预测结果封存后统计补回、误收与候选流失。"""
     if output.exists():
         raise FileExistsError(output)
     m = load_json(prediction / "manifest.json")

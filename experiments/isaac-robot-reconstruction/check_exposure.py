@@ -11,6 +11,7 @@ from assessment import scores
 
 
 def compare_frames(measured, comparison):
+    """对比实拍与同位复拍的对应帧，量化曝光一致性。"""
     poses = load_json(comparison/"withheld.json")
     errors = []
     frames = {}

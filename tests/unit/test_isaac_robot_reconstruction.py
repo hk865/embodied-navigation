@@ -40,6 +40,7 @@ finally:
 
 
 def movement(times):
+    """按纳秒时间生成具有固定线速度和偏航角速度的位姿。"""
     seconds = np.asarray(times)*1.e-9
     poses = np.tile(np.eye(4), (len(times), 1, 1))
     poses[:, :3, :3] = Rotation.from_rotvec(np.column_stack([seconds*0., seconds*0., seconds*.55])).as_matrix()
@@ -49,6 +50,7 @@ def movement(times):
 
 class RecordedInertialGapTests(unittest.TestCase):
     def setUp(self):
+        """准备带有可控惯性缺口的记录。"""
         self.clock = np.array([20, 25, 30, 35, 40], np.int64)*1_000_000
         self.clock[2] += 1400
         self.samples = np.arange(30, dtype=float).reshape(5, 6)
@@ -74,6 +76,7 @@ class RecordedInertialGapTests(unittest.TestCase):
 
 class ObserverParameterTests(unittest.TestCase):
     def parse(self, params):
+        """使用待测参数构建观测进程的解析结果。"""
         with tempfile.TemporaryDirectory() as path:
             file = Path(path)/"observer.yaml"
             file.write_text(json.dumps({"/**": {"ros__parameters": params}}))
@@ -274,6 +277,7 @@ class SharedSurfaceTests(unittest.TestCase):
                 surface_revisit.shared_frame(parent, joined)
 
     def mesh(self):
+        """构造两个三角形共享一条边的单位方形。"""
         return surface_revisit.TriangleMesh(
             np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32),
             np.array([[0, 1, 2], [0, 2, 3]], np.int32), np.zeros((4, 3), np.uint8))

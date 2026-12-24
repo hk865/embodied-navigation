@@ -21,6 +21,7 @@ def select(first, second, balanced):
 
 
 def join(args):
+    """合并两次采集的训练索引，隔离各自的留出帧和标签。"""
     sources = (args.primary, args.secondary)
     routes = [Training.open(c) for c in sources]
     first, second = routes

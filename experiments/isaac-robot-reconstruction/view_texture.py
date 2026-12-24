@@ -37,12 +37,14 @@ class ViewBank:
             self.data[i, 3] = gpu(depth.astype(np.float32))*.001
 
     def nearby(self, pose, count):
+        """按视点距离与视轴夹角联合选择相邻观测。"""
         dist = np.linalg.norm(self.poses[:, :3, 3]-pose[:3, 3], axis=1)
         angle = np.linalg.norm(self.poses[:, :3, 2]-pose[:3, 2], axis=1)
         return np.argsort(dist+1.25*angle)[:count]
 
     @torch.no_grad()
     def reproject(self, pose, rays, depth, atlas, count):
+        """依据首交深度重投影邻近观测，返回颜色和有效支持。"""
         selected = self.nearby(pose, count)
         sources = gpu(self.poses[selected])
         frames = self.data[torch.as_tensor(selected, device="cuda")]
@@ -79,12 +81,14 @@ class ViewBank:
 
 
 class Projected:
+    """在已知网格上叠加随视角变化的实拍纹理。"""
     def __init__(self, binding, bank, rig, count):
         self.bank, self.count = bank, count
         self.mesh = Render(binding, "baked", rig)
         self.log = []
 
     def image(self, pose):
+        """返回指定机位的颜色、首交深度和覆盖权重。"""
         atlas, depth, alpha = self.mesh.image(pose)
         image, weights = self.bank.reproject(pose, self.mesh.rays, depth, atlas, self.count)
         self.log.append(dict(supported=int((weights > .5).sum()), pixels=weights.size))
@@ -92,6 +96,7 @@ class Projected:
 
 
 def evaluate(capture, binding, poses, output, groups, count, frames):
+    """按留出视角组评估重投影纹理的覆盖与图像误差。"""
     started = time.perf_counter()
     cv2.setNumThreads(2)
     bank = ViewBank(capture, binding, poses)

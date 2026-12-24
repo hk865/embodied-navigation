@@ -16,12 +16,14 @@ from embodied_navigation.common.geometry.rigid import inverse_transform
 
 @dataclass(frozen=True)
 class Grid:
+    """规则采样网格的原点、三轴尺寸和空间步长。"""
     origin: np.ndarray
     shape: tuple[int, int, int]
     pitch: float
 
     @classmethod
     def make(cls, region, pitch):
+        """计算覆盖给定空间范围且含上边界采样点的网格。"""
         lo, hi = region
         return cls(lo, tuple(int(n)+1 for n in np.ceil((hi-lo)/pitch)), pitch)
 

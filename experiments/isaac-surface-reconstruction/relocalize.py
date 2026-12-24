@@ -21,6 +21,7 @@ from pose_loop import nearby_returns, visual_features, match, register, consiste
 
 
 def sample(train, poses, stride, epoch):
+    """按指定间隔提取带有趟次标识的图像与激光检索特征。"""
     stamps = load_json(train.root/"stamps.json")
     for i in range(0, len(poses), stride):
         cloud = nearby_returns(train, train.keys[i]).astype(float)
@@ -56,6 +57,7 @@ def consensus(rows):
 
 
 def mean_transform(rows, ids):
+    """对选定的一致变换求平均位姿。"""
     values = np.array([rows[i]["map_from_local"] for i in ids])
     pose = np.eye(4)
     pose[:3, 3] = np.median(values[:, :3, 3], axis=0)
@@ -64,6 +66,7 @@ def mean_transform(rows, ids):
 
 
 def align(primary, secondary, target, local, stride):
+    """用图像提议与多对激光配准共同确定跨趟变换。"""
     config = VisualRetrievalConfig(feature_type="sift", max_features=1250, lidar_px_radius=8., candidates=8)
     index = VisualIndex(config)
     old = dict(sample(primary, target, stride, 0))
@@ -100,6 +103,7 @@ def cloud(train, poses, start=0):
 
 
 def descriptors(train, poses, group, pitch):
+    """在指定网格间距下为选中点云计算配准描述子。"""
     import open3d as o3d
 
     points = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(cloud(train, poses, group)))
@@ -138,6 +142,7 @@ def geometry_only(primary, secondary, target, local):
 
 
 def launch(args):
+    """执行无共同起点的复访配准并保存检验记录。"""
     ref = Training.open(args.primary)
     other = Training.open(args.secondary)
     poses = ref.poses(args.reference)

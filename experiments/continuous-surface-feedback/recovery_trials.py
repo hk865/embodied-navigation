@@ -34,6 +34,7 @@ SEQUENCE = (("geometry", "projected", "floor"), ("regions", "regions", "floor"),
 
 
 def trials(source, run, guard_root, name, visit, out, phase=6, lateral=.05, yaw=.5, family="patch"):
+    """在等间隔起点施加相同初始偏差并记录各恢复策略的输出。"""
     methods = {"patch": TRIALS, "descriptor": DESCRIPTORS, "sequence": SEQUENCE}[family]
     if visit in name:
         raise ValueError("起点片段不能参与先验地图构建")

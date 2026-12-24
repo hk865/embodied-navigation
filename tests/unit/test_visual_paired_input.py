@@ -24,6 +24,7 @@ class PairedInputTests(unittest.TestCase):
     """构造未带人员标签和真值文件的等速运动采集。"""
 
     def setUp(self):
+        """准备相机曝光、逐束观测及位姿配对样本。"""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.source = Path(temp.name)

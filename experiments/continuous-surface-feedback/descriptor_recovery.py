@@ -25,6 +25,7 @@ class Descriptors:
         self.masks = None
 
     def extract(self, gray):
+        """从灰度观测提取局部关键点和描述子。"""
         kp, desc = self.detector.detectAndCompute(gray, None)
         if not kp:
             return np.empty((0, 2)), np.empty((0, 128), np.float32)
@@ -43,6 +44,7 @@ class Descriptors:
         return feat[good], world[good], face[good]
 
     def gather(self, obs, camera, mode):
+        """按当前视角收集历史图像中的匹配观测。"""
         if obs.image is None:
             return None
         lib = self.lib
@@ -179,6 +181,7 @@ def optimize(camera, obs, pose, step, analysis, measured, points, robust=False, 
 
 
 def proposal(library, obs, pose, step, analysis, mode, archive):
+    """在激光弱方向上提出有限位移，并用独立图块复核。"""
     if library.descriptors is None:
         library.descriptors = Descriptors(library)
     data = library.descriptors

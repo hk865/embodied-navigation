@@ -24,6 +24,7 @@ from visits import BAGS, MAPS, VISITS
 
 
 def wait_until(node, ready):
+    """驱动隔离节点处理回调，等待发布订阅链路就绪。"""
     limit = time.monotonic()+10.
     while not ready():
         rclpy.spin_once(node, timeout_sec=.03)
@@ -48,6 +49,7 @@ class IsolatedTest:
         self.node.create_subscription(PoseStamped, "estimated_pose", self.observe, 10)
 
     def receive(self, topic, msg):
+        """将订阅到的实测消息交给表面估计器。"""
         result = self.system.push(topic, msg)
         self.count += 1
         if result:
@@ -57,6 +59,7 @@ class IsolatedTest:
             self.publisher.publish(output)
 
     def observe(self, msg):
+        """记录独立订阅端实际收到的位姿。"""
         now = time.perf_counter_ns()
         row = self.rows[-1]
         if message_stamp_ns(msg) != row["stamp"] or msg.header.frame_id != "surface_map":
@@ -84,6 +87,7 @@ class IsolatedTest:
 
 
 def launch(source, run, guard_root, name, visit, arm, out, domain, rate, limit):
+    """在隔离域内按记录节拍回放并核验实际交付。"""
     if visit in name:
         raise ValueError("复访输入与冻结图必须独立")
     cv2.setNumThreads(1)

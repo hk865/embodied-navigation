@@ -40,6 +40,7 @@ def arrivals(bag, topics=()):
 
 
 def messages(bag, topics=()):
+    """按录包次序迭代指定话题的消息。"""
     for topic, message, _ in arrivals(bag, topics):
         yield topic, message
 
@@ -67,15 +68,18 @@ def raw_packet(msg):
 
 
 def unpack_scan(msg, dest):
+    """按源扫描结束时间归档完整逐束观测。"""
     np.savez(dest / f"{msg.source_end_ns}.npz", **raw_packet(msg))
 
 
 def imu_sample(msg):
+    """按角速度、线加速度的顺序取出六轴测量。"""
     g, a = msg.angular_velocity, msg.linear_acceleration
     return [g.x, g.y, g.z, a.x, a.y, a.z]
 
 
 def rgb_pixels(msg):
+    """将原始三通道图像缓冲区解释为彩色像素数组。"""
     if msg.encoding != "rgb8" or msg.step != msg.width*3:
         raise ValueError(f"unexpected RGB format: {msg.encoding}, step={msg.step}")
     return np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3)

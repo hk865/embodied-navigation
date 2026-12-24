@@ -4,6 +4,7 @@ import numpy as np
 
 
 class ContactField:
+    """在物理面片内按重心坐标累积近端、远端和双回波证据。"""
     def __init__(self, mesh, graph):
         # 折边两侧可以共用顶点位置，不能共用材质票数。
         sheet = graph["sheet"][graph["tile"]]
@@ -13,12 +14,14 @@ class ContactField:
         self.count = np.zeros((int(groups.max())+1, 3))
 
     def add(self, face, weights, near, dual, beyond):
+        """把同一批射线的三类支持按交点权重分到面片。"""
         # 双层命中是近端样本的子集。发生额外回波时前面仍有物理支撑。
         for col, mark in enumerate((near, dual, beyond)):
             row = self.corners[face[mark]]
             np.add.at(self.count[:, col], row.ravel(), weights[mark].ravel())
 
     def export(self, graph, hits, multiple):
+        """结合面片邻接关系和回波计数导出接触证据。"""
         sheet = graph["sheet"]
         rate = np.bincount(sheet, multiple)/np.maximum(1., np.bincount(sheet, hits))
         return dict(corners=self.corners.astype(np.int32), support=self.count.astype(np.float32),

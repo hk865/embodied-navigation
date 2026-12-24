@@ -17,6 +17,7 @@ from sweep_alignment import align_packet, sweep_path
 
 
 def error_summary(arrays):
+    """按逐束误差数组汇总相对运动偏差。"""
     values = np.concatenate(arrays)
     median, tail = np.percentile(values, [50, 95])
     return dict(n=len(values), median_mm=float(median), p95_mm=float(tail),
@@ -24,6 +25,7 @@ def error_summary(arrays):
 
 
 def evaluate(survey, reference, controls, archive, output):
+    """在各扫自身参考系中比较归档光束和对照运动。"""
     source = Training.open(survey/"fusion")
     ideal = reference/"ideal"
     with np.load(ideal/"path.npz") as truth, np.load(reference/"truth.npz") as poses:

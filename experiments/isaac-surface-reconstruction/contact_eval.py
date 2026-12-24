@@ -40,12 +40,14 @@ class Moved:
         self.bvh = FirstReturn(TriangleMesh(v, f, np.zeros_like(v, np.uint8)))
 
     def query(self, pose, rays):
+        """在移动物件后的场景中查询每条射线的交点。"""
         z, face, bary = self.bvh.cast(pose, rays)
         rgb = texture_lookup(self.image, self.uv, face, bary, (len(z), 1))
         return z, rgb.reshape(-1, 3)
 
 
 def evaluate(args):
+    """在移杯后的留出视角检查原支撑点附近的预测。"""
     record = load_json(args.asset/"contact.json")
     if record["source"] != sha256_file(args.original/"scene.json"):
         raise ValueError("原模型与补片不匹配")

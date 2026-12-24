@@ -94,6 +94,7 @@ def align(raw, i, ticks, poses, lever, history=None):
 
 
 def wire_ticks(times):
+    """从记录的传输时刻恢复各扫的结束时钟。"""
     # 仿真整数采样周期与前端浮点秒反算的消息戳可能相差一纳秒。
     period = COMPLETE_SCAN_PERIOD_NS
     ends = (times+period//2)//period*period
@@ -103,6 +104,7 @@ def wire_ticks(times):
 
 
 def build(sensors, survey, out, stage, subset, clock, initial):
+    """按选定时钟重算估计位姿与逐束观测的对应。"""
     data = dict(np.load(survey/"stream.npz"))
     ends = wire_ticks(data["stamp_ns"])
     phase = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS if clock != "header" else 0
@@ -120,6 +122,7 @@ def build(sensors, survey, out, stage, subset, clock, initial):
 
 
 def write_survey(sensors, train, out, stage, data, ends, phase, poses, history=None):
+    """保存指定阶段的射线、位姿与建图帧索引。"""
     ticks = ends+phase
     keys = load_json(train/"training.json")["keys"]
     indices = np.array(list(map(int, keys)))

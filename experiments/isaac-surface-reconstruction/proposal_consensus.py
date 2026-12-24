@@ -15,6 +15,7 @@ from surface_mesh import FirstReturn, load, save
 
 
 def normals(mesh):
+    """计算候选网格的表面法向。"""
     a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
     return unit(np.cross(b-a, c-a))
 
@@ -48,6 +49,7 @@ def votes(base, peers):
 
 
 def candidate(measured, folder):
+    """读取并对齐待核验候选与实测几何。"""
     meta = load_json(folder/"proposal.json")
     info = load_json(folder/"result"/"alignment.json")
     path = folder/"result"/"gaps.npz"
@@ -64,6 +66,7 @@ def candidate(measured, folder):
 
 
 def check_inputs(rows, digest):
+    """核对多次生成是否共享指定输入摘要。"""
     if len({row["seed"] for row in rows}) != len(rows):
         raise ValueError("生成种子重复，无法独立计票")
     if (rows[0]["measured"] != digest or
@@ -72,6 +75,7 @@ def check_inputs(rows, digest):
 
 
 def run(args):
+    """仅保留其他种子支持的首个候选区域，保持实测网格不变。"""
     mesh = load(args.measured)
     data = [candidate(mesh, path) for path in args.proposals]
     rows = [meta for _, meta in data]

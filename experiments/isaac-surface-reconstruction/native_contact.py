@@ -36,6 +36,7 @@ def static_mesh(surface):
 
 
 def probes_at(stage, positions, radius, mass):
+    """在指定落点布置半径和质量相同的物理探球。"""
     from pxr import UsdGeom, UsdPhysics, UsdShade, PhysxSchema, Sdf, Gf
 
     mat = UsdShade.Material.Define(stage, "/World/ProbeMaterial")
@@ -70,6 +71,7 @@ def contact_layer(stage, center, table, cup, offsets, radius):
 
 
 def simulate(app, args):
+    """在独立场景运行重力落球并记录与预测桌面的接触。"""
     import carb
     import omni.usd
     import omni.timeline

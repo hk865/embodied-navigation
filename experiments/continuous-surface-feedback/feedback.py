@@ -16,6 +16,7 @@ from plane_window import Node, recent, solve
 
 @dataclass(frozen=True)
 class Policy:
+    """固定一个对照臂使用的约束选择、运动模型和接纳规则。"""
     guarded: bool = True
     bundle: bool = True
     photo: str = "weak"
@@ -70,6 +71,7 @@ ARMS = {
 
 @dataclass
 class Decision:
+    """单次表面求解的接纳状态、观测数量和独立复核代价。"""
     state: str
     applied: bool = False
     count: int = 0
@@ -144,6 +146,7 @@ def partition_check(beams):
 
 
 def bounded(step):
+    """检查更新量是否有限且处于单步旋转和平移限幅内。"""
     return np.isfinite(step).all() and np.linalg.norm(step[:3]) <= .02 and np.linalg.norm(step[3:6]) <= .06
 
 
@@ -164,6 +167,7 @@ def prefer_window(surface, prediction, test, normal_mode, current, window):
 
 
 class CausalFeedback:
+    """只在当前帧接纳地图校正，保持原生状态与历史输出不变。"""
     def __init__(self, surface, guard, policy, library=None, initial=None):
         self.surface = surface
         self.guard = guard
@@ -177,6 +181,7 @@ class CausalFeedback:
         self.last = -1
 
     def update(self, obs, normal_mode="all"):
+        """用已到达观测计算候选位姿，返回本帧位姿与复核决定。"""
         if obs.stamp_ns <= self.last or obs.max_event > obs.event:
             raise ValueError("不能重播已发布状态或消费晚到消息")
         self.last = obs.stamp_ns

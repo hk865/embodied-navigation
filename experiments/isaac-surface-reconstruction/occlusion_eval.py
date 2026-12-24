@@ -57,6 +57,7 @@ def compare(a, b):
 
 
 def local_plane(mesh, center):
+    """在目标附近拟合局部支撑平面。"""
     points = mesh.vertices
     r = np.linalg.norm(points[:, :2]-center[:2], axis=1)
     ring = points[(r > .065) & (r < .105) & (np.abs(points[:, 2]-center[2]) < .075)]
@@ -64,6 +65,7 @@ def local_plane(mesh, center):
 
 
 def probe(run, name, center):
+    """查询指定重建结果在遮挡中心附近的表面。"""
     hidden = run/"models"/(name+"_hidden")/"screened_thin_fit"/"refined.npz"
     measured = run/"models"/(name+"_open")/"screened_thin_fit"/"refined.npz"
     plane = local_plane(load(hidden), center)
@@ -105,6 +107,7 @@ def probe(run, name, center):
 
 
 def score(run):
+    """配对比较遮挡时的预测与移杯后实测结果。"""
     info = load_json(run/"delivery/lounge_filtered/scene.json")
     cup = next(row for row in info["nodes"] if row["category"] == "cup")
     center = np.array(cup["pivot"]) + info["origin"]

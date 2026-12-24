@@ -19,6 +19,7 @@ def areas(vertices, faces):
 
 
 def ratios(points, faces, base, sq):
+    """计算候选三角面相对原始绕序的有向面积比例。"""
     current = areas(points, faces)
     return np.einsum("ij,ij->i", base, current) / sq
 
@@ -57,6 +58,7 @@ def admissible(reference, proposal, *, minimum=.05):
 
 
 def run(ref, proposal, folder):
+    """检查面片翻转并局部缩短累计位移，保持拓扑编号。"""
     folder.mkdir(parents=True, exist_ok=False)
     original, changed = load(ref), load(proposal)
     model, stats = admissible(original, changed)

@@ -39,6 +39,7 @@ def readback(root, rig):
 
 
 def score(query, model, stage):
+    """读回交付网格，在另一趟独立视角评分几何和纹理。"""
     if query.resolve() == model.resolve():
         raise ValueError("外观对照需要独立行走")
     root = model/"appearance"/stage

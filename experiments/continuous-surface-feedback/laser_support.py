@@ -47,6 +47,7 @@ def first_contact(bvh, normals, pose, x, origins=None):
 
 
 def observe(train, poses, bvh, graph, streams):
+    """把历史回波与图中首交面片配对，收集局部几何和强度支持。"""
     size = len(graph.sheet)
     hits = np.zeros(size, np.int64)
     behind = hits.copy()
@@ -96,11 +97,13 @@ def observe(train, poses, bvh, graph, streams):
 
 
 def build(source, run, name):
+    """根据建图趟次整理历史激光支持与面片关系。"""
     inputs, path = prior_files(source, name)
     fit(inputs, path, run/"models"/name, name, run/"streams")
 
 
 def fit(inputs, path, target, name, streams):
+    """从实收激光邻域拟合切平面并保存可用区域。"""
     target.mkdir(parents=True)
     train = Training.open(inputs)
     mesh = load(path)

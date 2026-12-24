@@ -21,6 +21,7 @@ from surface_mesh import FirstReturn, edge_counts, load, save, simplify
 
 
 def unit(vectors):
+    """按最后一维把输入向量归一化。"""
     return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1.e-9)
 
 
@@ -118,6 +119,7 @@ class SharedVertices:
 
 
 def adjust(train, poses, mesh, pitch, seed, use_depth, step, regularity):
+    """结合共视射线、网格邻接及传感器误差求解共享顶点的法向位移。"""
     problem = SharedVertices(mesh, pitch)
     n_laser, n_pixel = 0, 0
     directions = train.rig.rays(step).reshape(-1, 3)
@@ -135,6 +137,7 @@ def adjust(train, poses, mesh, pitch, seed, use_depth, step, regularity):
 
 
 def refine(args):
+    """在保持面连接关系的条件下迭代精化网格并保存结果。"""
     start = time.perf_counter()
     cv2.setNumThreads(2)
     params = load_json(args.source / "model.json")

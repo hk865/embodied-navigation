@@ -15,6 +15,7 @@ from surface_mesh import compact, simplify, save
 
 
 def generate(args):
+    """用本地冻结权重从指定可见图像生成独立形状候选。"""
     from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 
     views = load_json(args.selections)["views"]

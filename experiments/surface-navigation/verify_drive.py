@@ -12,6 +12,7 @@ from score_drive import summary
 
 
 def read_clocks(mission, target):
+    """读取本趟消息的源时刻和到达时刻并核对目标记录。"""
     from live_surface import CAMERA, COMPLETE_SCAN_TOPIC, IMU, POST
     from read_recording import arrivals, message_stamp_ns
 
@@ -35,6 +36,7 @@ def relative_age(times, stream):
 
 
 def packet_timing(clock):
+    """按接收顺序汇总数据包的时延与间隔。"""
     with np.load(clock) as file:
         # 收包文件以写入顺序保存。相同记录时刻取最后一条到达的 IMU。
         imu = file["imu"]
@@ -102,6 +104,7 @@ def measured_area(inputs):
 
 
 def verify(mission, out, clock):
+    """核验消息顺序、规划换系、轨迹及新增观测格。"""
     if not clock.exists():
         read_clocks(mission, clock)
     nav = load_json(out/"navigation.json")

@@ -58,6 +58,7 @@ def samples(bvh, pose, rays, rgb, lookup, normals, width):
 
 
 def update(estimate, accumulator, observation):
+    """用新观测及其支持权重更新累计纹理估计。"""
     target, weight, coeff, indices = observation
     if estimate is not None:
         residual = target-(estimate[indices]*coeff[:, :, None]).sum(1)
@@ -101,6 +102,7 @@ def finish(mesh, estimate, origin, n, shape, mass):
 
 
 def bake(args):
+    """依据首交面和重心权重将多视角颜色烘焙到纹理图集。"""
     started = time.perf_counter()
     cv2.setNumThreads(2)
     meta = load_json(args.binding/"binding.json")

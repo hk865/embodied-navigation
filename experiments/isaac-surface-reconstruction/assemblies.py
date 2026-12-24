@@ -82,6 +82,7 @@ def attach(xyz, ids, classes, observations=None, min_separate=1):
 
 
 def assemble(mesh_path, folder):
+    """按三维邻近关系筛除投影误收并登记可撤销的部件组合。"""
     if load_json(folder/"components.json")["mesh"] != sha256_file(mesh_path):
         raise ValueError("使用了不同三角形索引")
     mesh = load(mesh_path)

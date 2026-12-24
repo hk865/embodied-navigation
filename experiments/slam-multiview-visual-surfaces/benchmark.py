@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 def main():
+    """按选定阶段执行冻结、推断或独立评分。"""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     freeze = sub.add_parser("freeze", help="先冻结激光结果、配对时间轴和共同分母")

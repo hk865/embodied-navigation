@@ -106,6 +106,7 @@ def _predict(name, source, reference, output, expected):
 
 
 def run(source, reference, output, workers):
+    """沿冻结时间轴回放几何候选，统计碎片在哪一步流失。"""
     output.mkdir(parents=True, exist_ok=False)
     expected = load_json(reference / "candidates/manifest.json")
     base = sha256_file(reference / "paired/manifest.json")

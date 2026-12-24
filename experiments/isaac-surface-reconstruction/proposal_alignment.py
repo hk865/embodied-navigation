@@ -32,6 +32,7 @@ def separate(measured, proposal, width=.012):
 
 
 def align(args):
+    """在可见扇区估计米制变换，导出原始与受约束的补全对照。"""
     raw = load_json(args.proposal/"proposal.json")
     selection = raw["selections"]
     if (selection["training"] != sha256_file(args.observed/"training.json") or

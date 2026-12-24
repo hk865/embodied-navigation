@@ -17,6 +17,7 @@ from visits import MAPS, VISITS
 
 
 def summarize(rows):
+    """汇总各帧的接纳、拒绝与运行成本。"""
     result = dict(total=len(rows), states=dict(Counter(rows["state"])),
                   mean_candidates=float(rows["usable"].mean()), mean_selected=float(rows["count"].mean()))
     for k in ("applied", "early", "degenerate", "images", "unverified"):
@@ -31,6 +32,7 @@ def summarize(rows):
 
 def replay(source, run, guard_root, name, visit, arm, out, budget=2304, stride=1,
            normal_mode="all", limit=None, initial=None, blackout=False, offset=None):
+    """顺序回放指定复访趟次，将估计过程和评分隔离。"""
     if visit in name:
         raise ValueError("当前观测的访问段不得参与冻结地图建模")
     cv2.setNumThreads(1)
@@ -69,6 +71,7 @@ def replay(source, run, guard_root, name, visit, arm, out, budget=2304, stride=1
 
 
 def write_trace(out, visit, rows, states, camera, extra):
+    """保存同一索引下的帧决策、机体位姿、相机位姿与输入摘要。"""
     entries = {k: np.asarray([r[k] for r in rows]) for k in rows[0]}
     trace = np.rec.fromarrays(list(entries.values()), names=list(entries))
     out.mkdir(parents=True, exist_ok=True)

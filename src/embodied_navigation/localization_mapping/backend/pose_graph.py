@@ -1,15 +1,9 @@
-"""SE(3) pose graph solved by Levenberg-Marquardt on sparse normal equations.
+"""用稀疏正规方程和列文伯格–马夸尔特法求解 SE(3) 位姿图。
 
-Node poses are ``T_world_body`` (4x4). An edge ``(a, b, T_a_b)`` measures the
-pose of node b in node a's frame. Tangent vectors are ordered
-``(translation rho, rotation phi)``; 6x6 information matrices use the same
-order. Updates are right-multiplied: ``T <- T @ exp(delta)``. The first node
-added is held fixed (gauge).
-
-Edge residual: ``e = log(inv(T_a_b) @ inv(T_a) @ T_b)``. Robust edges are
-weighted with a Cauchy kernel on the Mahalanobis norm ``s = e^T I e``:
-cost ``c^2 log(1 + s / c^2)``, IRLS weight ``1 / (1 + s / c^2)``.
-"""
+节点为四阶矩阵 T_world_body，边 T_a_b 表示节点 b 在节点 a 系中的位姿。
+切向量及六阶信息矩阵先平移后旋转，按 T ← T @ exp(delta) 右乘更新，固定首节点消除规范自由度。
+残差 e = log(inv(T_a_b) @ inv(T_a) @ T_b)。对 s = eᵀ I e 使用柯西核，
+代价为 c² log(1 + s / c²)，迭代重加权时的权重为 1 / (1 + s / c²)。"""
 
 from __future__ import annotations
 
@@ -24,6 +18,7 @@ from embodied_navigation.common.geometry.rigid import inverse_transform as inver
 
 
 class PoseGraph:
+    """保存刚体位姿、相对约束、重力与高度先验，首节点固定。"""
     def __init__(self, *, cauchy_scale: float = 1.0):
         self.cauchy_scale = cauchy_scale
         self.keys: list = []
@@ -36,6 +31,7 @@ class PoseGraph:
         self.z_priors: list[tuple[int, float, float, bool]] = []
 
     def set_gravity_world(self, up_world: np.ndarray) -> None:
+        """将指定向上方向归一化，作为世界系中的重力参考轴。"""
         vec = np.asarray(up_world, dtype=np.float64).reshape(3)
         norm = float(np.linalg.norm(vec))
         if norm <= 1e-6 or not np.isfinite(norm):
@@ -43,6 +39,7 @@ class PoseGraph:
         self.gravity_world = vec / norm
 
     def add_node(self, key, T_world_body: np.ndarray) -> None:
+        """按唯一键登记节点并复制其初始世界位姿。"""
         if key in self.index:
             raise ValueError(f"duplicate pose-graph node key: {key!r}")
         self.index[key] = len(self.keys)
@@ -50,13 +47,11 @@ class PoseGraph:
         self.poses.append(np.array(T_world_body, dtype=np.float64))
 
     def add_edge(self, a, b, T_a_b: np.ndarray, information: np.ndarray, *, robust: bool = False) -> None:
+        """添加从节点 b 到节点 a 的相对位姿、信息矩阵和鲁棒核选择。"""
         self.edges.append((self.index[a], self.index[b], invert(T_a_b), information, robust))
 
     def add_gravity_prior(self, key, up_body: np.ndarray, sigma_rad: float, *, robust: bool = False) -> None:
-        """Constrain node's world-frame up vector ``R_world_body @ up_body`` toward ``+e_z``.
-
-        Leaves translation and world-Z yaw completely unconstrained.
-        """
+        """用机体系向上向量约束倾斜，保留平移和绕世界参考轴旋转的自由度。"""
         vec = np.asarray(up_body, dtype=np.float64).reshape(3)
         norm = float(np.linalg.norm(vec))
         if norm <= 1e-6 or not np.isfinite(norm):
@@ -66,7 +61,7 @@ class PoseGraph:
         self.gravity_priors.append((self.index[key], vec / norm, 1.0 / (sigma_rad * sigma_rad), robust))
 
     def add_z_prior(self, key, target_z_m: float, sigma_m: float, *, robust: bool = True) -> None:
-        """Softly constrain node's world-frame Z coordinate toward a shared floor slab elevation."""
+        """用指定标准差将节点世界高度软约束到共享楼板高度。"""
         target = float(target_z_m)
         sig = float(sigma_m)
         if not np.isfinite(target):
@@ -76,10 +71,11 @@ class PoseGraph:
         self.z_priors.append((self.index[key], target, 1.0 / (sig * sig), robust))
 
     def pose(self, key) -> np.ndarray:
+        """返回指定节点当前位姿的独立副本。"""
         return self.poses[self.index[key]].copy()
 
     def optimize(self, iterations: int = 20, *, use_cpp: bool = True) -> dict:
-        """LM iterations; returns robust costs before/after and convergence."""
+        """迭代优化自由节点，返回优化前后鲁棒代价及收敛情况。"""
         if use_cpp:
             from .accel import cpp_optimize_pose_graph
 
@@ -151,7 +147,7 @@ class PoseGraph:
         return self._normal_equations(self.poses)
 
     def _normal_equations(self, poses):
-        """H and g over the free nodes (all but the first)."""
+        """仅为首节点以外的自由节点构建正规矩阵和梯度。"""
         size = 6 * (len(poses) - 1)
         rows, cols, values = [], [], []
         g = np.zeros(size)
@@ -189,7 +185,7 @@ class PoseGraph:
             e_g = u - self.gravity_world
             s = weight * float(e_g @ e_g)
             w_eff = (weight / (1.0 + s / c2)) if robust else weight
-            # Right perturbation: R exp(phi^) g_b ≈ R (g_b - [g_b]_x phi)
+            # 采用右扰动，R exp(phi^) g_b ≈ R (g_b - [g_b]_x phi)。
             J_rot = -(R @ hat(g_body))  # (3, 3)
             slot = 6 * (node_idx - 1) + 3
             g[slot : slot + 3] += w_eff * (J_rot.T @ e_g)

@@ -24,6 +24,7 @@ SURFACES = dict(field="field/surface.npz", compact="fit/compact.npz", smooth="fi
 
 
 def cross_score(query, model, stages, surface="refined"):
+    """用首次行走的独立射线比较不同阶段的重建表面。"""
     if query.resolve() == model.resolve():
         raise ValueError("跨趟对照需要独立采集")
     reference = query/"scoring"/"synchronized"

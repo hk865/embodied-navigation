@@ -13,6 +13,7 @@ from capture_rig import attach_camera
 
 
 def read_frame(app, optical, ann, key, camera, updates):
+    """更新相机后读取同一曝光的渲染结果。"""
     optical.Set(camera)
     for _ in range(updates):
         app.update()
@@ -36,6 +37,7 @@ def read_frame(app, optical, ann, key, camera, updates):
 
 
 def replay(app, args):
+    """在独立进程重载重建场景并验证留出机位和物件变换。"""
     import carb
     import omni.usd
     import omni.timeline

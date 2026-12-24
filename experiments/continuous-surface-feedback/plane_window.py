@@ -11,6 +11,7 @@ from observable_map import Constraint, ORDER
 
 @dataclass(frozen=True)
 class Node:
+    """局部窗口内单帧的位姿与面片共享约束。"""
     revision: str
     stamp_ns: int
     native: np.ndarray

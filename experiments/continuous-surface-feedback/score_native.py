@@ -13,6 +13,7 @@ from visits import VISITS
 
 
 def compare(source, folder, visit, arms, control_folder=None):
+    """核对原生状态等价性、实际量测替换及同戳误差。"""
     results = {}
     ref = reference(source, visit)
     with np.load(source/VISITS[visit]/"sensors"/"post_vio_odometry.npz") as logged:

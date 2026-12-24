@@ -11,11 +11,13 @@ from score_feedback import reference, position_mm
 
 
 def errors(poses, truth):
+    """计算估计轨迹相对参考轨迹的位置与姿态误差。"""
     angles = Rotation.from_matrix(poses[:, :3, :3].transpose(0, 2, 1) @ truth[:, :3, :3]).magnitude()
     return np.column_stack([position_mm(poses, truth), np.degrees(angles)])
 
 
 def evaluate(source, folder, out):
+    """分别统计全部采样段和有图像参考的恢复结果。"""
     rows, details = {}, {}
     for visit in "BCD":
         path = folder/(visit+".npz")

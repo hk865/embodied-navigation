@@ -71,11 +71,13 @@ def project(point, relative, camera, ratios):
 
 @dataclass
 class Frame:
+    """参与分层视差比较的单个标定视角。"""
     gray: np.ndarray
     sheet: np.ndarray
 
 
 class Sweep:
+    """以激光首交为基准，在多视角图块上搜索候选光学层。"""
     def __init__(self, train, poses, bvh, graph):
         self.train = train
         self.poses = poses
@@ -87,6 +89,7 @@ class Sweep:
         self.load = lru_cache(maxsize=36)(self.frame)
 
     def frame(self, i):
+        """读取指定视角及对应的投影信息。"""
         rgb = read_rgb(self.train.root, self.train.keys[i])
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         _, face, _ = self.bvh.cast(self.poses[i], self.rays)
@@ -118,6 +121,7 @@ class Sweep:
         return score, valid, motion
 
     def probe(self, i):
+        """对该视角的图块比较前层、远层与虚像的运动。"""
         peers = neighbors(self.poses, i)
         if len(peers) < 2:
             return None

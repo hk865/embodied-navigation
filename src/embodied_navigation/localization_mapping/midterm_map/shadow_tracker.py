@@ -410,14 +410,17 @@ class ShadowMidtermTracker:
 
     @property
     def active_count(self) -> int:
+        """返回当前活跃轨迹数。"""
         return len(self._active)
 
     @property
     def dormant_count(self) -> int:
+        """返回仍在保留期内的休眠轨迹数。"""
         return len(self._dormant)
 
     @property
     def dormant_summaries(self) -> tuple[_DormantSummary, ...]:
+        """按当前顺序取出供重识别使用的休眠轨迹摘要。"""
         return tuple(self._dormant.values())
 
     def moving_predictions(self, stamp_ns: int) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]:

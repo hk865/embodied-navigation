@@ -13,6 +13,7 @@ from embodied_navigation.perception.dynamic_lidar_filter import Se3Trajectory
 
 class RayAlignmentTests(unittest.TestCase):
     def setUp(self):
+        """准备逐束时钟、发射原点与轨迹对齐样本。"""
         self.poses = [
             (1.0, np.eye(4)),
             (1.1, pose_from_xyz_yaw([1, 0, 0], np.pi / 2)),

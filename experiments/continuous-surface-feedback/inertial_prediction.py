@@ -95,6 +95,7 @@ def predict(stamps, imu, release, source, complete, local, world, speed):
 
 
 def replay(source, run, visit, scheme):
+    """按实际完成时间释放校正，在逐个惯性采样时刻回放传播。"""
     root = run/"inside"/"pacing"/scheme/visit/"budget_fixed"
     info, table = validate(root)
     evidence = info["handoff"]

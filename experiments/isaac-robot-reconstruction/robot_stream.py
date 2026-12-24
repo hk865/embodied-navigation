@@ -22,6 +22,7 @@ STAGES = ("lio", "post", "online", "final")
 
 
 def measured_poses(sensors, name, stamps):
+    """核实采样时间一致后读取对应的实测位姿前缀。"""
     with np.load(sensors / (name+".npz")) as records:
         if not np.array_equal(records["stamp_ns"][:len(stamps)], stamps):
             raise ValueError(f"{name} 与原生快照时刻不一致")
@@ -80,6 +81,7 @@ def sweep_origin(frame, imu, lever):
 
 
 def camera_frame(calibration):
+    """根据标定构造相机与机体间的刚体变换。"""
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = calibration.R_cam_body, calibration.t_cam_body
     return T
@@ -98,10 +100,12 @@ def write_beams(path, body_to_camera, points, origins, source="deskewed", **meta
 
 
 def key(i):
+    """把帧序号编码成固定宽度的归档键。"""
     return f"{i:05d}"
 
 
 def table(indices, poses):
+    """将选定帧的位姿转换为按归档键索引的表。"""
     return {key(i): poses[i].tolist() for i in indices}
 
 
@@ -126,6 +130,7 @@ def recorded_stamps(sensors):
 
 
 def write_archive_rays(paths, rows, sensors, out, train, idx, test, T_cb, lever):
+    """按原生快照索引导出光束和相机外参，并汇总源束覆盖。"""
     with np.load(sensors / "imu.npz") as raw:
         imu = raw["stamp_ns"], raw["samples"][:, :3]
     for i in np.unique(np.r_[train, idx, test]):

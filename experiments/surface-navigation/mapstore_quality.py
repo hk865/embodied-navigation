@@ -14,12 +14,14 @@ from robot_stream import key
 
 
 def distance_summary(distance):
+    """汇总实测点与已保存地图质心之间的距离。"""
     return dict(count=len(distance), median_mm=float(np.median(distance)*1000.),
                 p95_mm=float(np.percentile(distance, 95)*1000.),
                 within30=float((distance <= .03).mean()), within100=float((distance <= .10).mean()))
 
 
 def cloud_samples(source, poses, region):
+    """按位姿与指定区域提取独立点云样本。"""
     blocks = []
     for name, pose in poses.items():
         xyz = transform_points(np.asarray(pose), read_laser(source, name))
@@ -28,6 +30,7 @@ def cloud_samples(source, poses, region):
 
 
 def compare_saved(query, model):
+    """直接核对已存地图质心与另一趟实测点集。"""
     if model.resolve() == query.resolve():
         raise ValueError("MapStore 评估需要另一趟独立的测量")
     ref = query/"scoring"/"synchronized"

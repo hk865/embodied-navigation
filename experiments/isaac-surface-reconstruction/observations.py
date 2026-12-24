@@ -14,25 +14,30 @@ from embodied_navigation.common.runtime_io import load_json
 
 @dataclass(frozen=True)
 class Rig:
+    """同光心相机的分辨率和像素焦距。"""
     width: int
     height: int
     focal: float
 
     @property
     def camera(self):
+        """构造主点位于图像中心的针孔相机。"""
         return PinholeCamera(self.focal, self.focal, self.width / 2, self.height / 2)
 
     @property
     def K(self):
+        """返回三阶相机内参矩阵。"""
         return np.array([[self.focal, 0., self.width/2], [0., self.focal, self.height/2],
                          [0., 0., 1.]], dtype=np.float32)
 
     def rays(self, step=1):
+        """按像素中心反投影光轴深度为一的采样射线。"""
         v, u = np.mgrid[:self.height:step, :self.width:step].astype(np.float32)
         return self.camera.backproject(u+.5, v+.5, np.ones_like(v))
 
 
 def inside(points, region):
+    """按下界闭合、上界开放的规则检查点是否在建模范围内。"""
     return ((points >= region[0]) & (points < region[1])).all(-1)
 
 
@@ -66,10 +71,12 @@ def read_laser(root, key):
 
 
 def read_rgb(root, key):
+    """按帧键读取红、绿、蓝通道顺序的图像。"""
     return cv2.cvtColor(cv2.imread(str(root / "rgb" / (key+".png"))), cv2.COLOR_BGR2RGB)
 
 
 def read_depth(root, key):
+    """读取以毫米存储的光轴深度并换算为米。"""
     return cv2.imread(str(root / "depth" / (key+".png")), -1).astype(np.float32) * .001
 
 
@@ -90,6 +97,7 @@ def perturb_depth(depth, seed, key):
 
 @dataclass(frozen=True)
 class Training:
+    """训练帧索引、相机、建模范围和初始锚点。"""
     root: Path
     rig: Rig
     keys: tuple[str, ...]
@@ -98,6 +106,7 @@ class Training:
 
     @classmethod
     def open(cls, root, subset="all"):
+        """从已核验索引打开指定的训练子集。"""
         info = load_json(root / "training.json")
         keys = info["keys"]
         if subset == "sparse":
@@ -110,9 +119,11 @@ class Training:
                    np.asarray(info["anchor"]))
 
     def poses(self, path):
+        """按训练帧键的顺序读取成组位姿。"""
         poses = load_json(path)
         return np.stack([poses[k] for k in self.keys])
 
     def depth(self, key, seed):
+        """读取训练深度，给定种子时施加可重复的逐帧扰动。"""
         z = read_depth(self.root, key)
         return perturb_depth(z, seed, key) if seed is not None else z

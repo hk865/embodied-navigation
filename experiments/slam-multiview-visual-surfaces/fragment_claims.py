@@ -26,6 +26,7 @@ class FragmentClaims:
 
 
 def cluster_mask(clusters, n):
+    """按原始点序构造已入簇点的布尔掩码。"""
     mask = np.zeros(n, bool)
     for cluster in clusters:
         mask[cluster.point_indices] = True

@@ -11,6 +11,7 @@ from pose_loop import register
 
 
 def queries(sensors, model):
+    """用留出激光帧配准台架查询视角，保持评分标签隔离。"""
     index = load_json(sensors/"index.json")
     anchor = load_json(model/"input"/"planes.json")
     result = {}

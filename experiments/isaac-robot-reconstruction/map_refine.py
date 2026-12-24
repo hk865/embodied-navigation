@@ -21,6 +21,7 @@ def odometry_edges(initial, segment_starts):
 
 
 def refine(capture, poses, dest):
+    """联合相邻位姿增量和跨帧平面约束，保存离线精化轨迹。"""
     training = Training.open(capture)
     initial = training.poses(poses)
     visits = capture/"visits.json"

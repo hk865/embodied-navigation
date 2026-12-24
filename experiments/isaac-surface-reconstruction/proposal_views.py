@@ -20,6 +20,7 @@ def select(angles, heights, target, center):
 
 
 def prepare(args):
+    """从指定扇区选择实拍图像，并按局部网格投影提取前景。"""
     crop = Training.open(args.subset)
     main = Training.open(args.source)
     details = load_json(args.initial/"model.json")

@@ -60,6 +60,7 @@ def _canonical_extent_and_ratios(extent_lwh_m: Sequence[float]) -> tuple[tuple[f
 
 @dataclass
 class ObjectPrototype:
+    """记录物件原型的类别、特征、规范网格、尺度与观测来源。"""
     prototype_id: str
     label: str
     feature_vector: tuple[float, ...]
@@ -73,6 +74,7 @@ class ObjectPrototype:
 
 @dataclass(frozen=True)
 class PrototypeMatch:
+    """保存候选原型及其外观相似度、比例差和综合得分。"""
     prototype: ObjectPrototype
     visual_cosine_sim: float
     aspect_ratio_diff: float
@@ -109,6 +111,7 @@ class ObjectPrototypeLibrary:
         source_observation_id: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> ObjectPrototype:
+        """将本次观测的补全网格及尺度特征登记为可复用原型。"""
         norm_feat = _normalize_feature(feature_vector)
         canon_ext, ratios = _canonical_extent_and_ratios(extent_lwh_m)
         # 将规范网格居中存储在 (0,0,0) 处
@@ -142,6 +145,7 @@ class ObjectPrototypeLibrary:
         extent_lwh_m: Sequence[float],
         label: str | None = None,
     ) -> PrototypeMatch | None:
+        """综合类别、外观和尺寸比例，返回满足约束的最佳原型。"""
         if feature_vector is None or not self._prototypes:
             return None
         q_feat = np.asarray(_normalize_feature(feature_vector), dtype=np.float64)
@@ -179,6 +183,7 @@ class ObjectPrototypeLibrary:
         *,
         target_extent_lwh_m: Sequence[float] | None = None,
     ) -> TriangleMesh:
+        """按目标尺寸生成独立网格，保持原型顶点和面索引不变。"""
         proto = self._prototypes.get(prototype_id)
         if proto is None:
             raise KeyError(f"unknown prototype_id: {prototype_id!r}")
@@ -198,6 +203,7 @@ class ObjectPrototypeLibrary:
         )
 
     def save(self, directory: str | Path) -> Path:
+        """将原型网格和元数据写入目录并返回清单路径。"""
         root = Path(directory)
         root.mkdir(parents=True, exist_ok=True)
         arrays: dict[str, np.ndarray] = {}
@@ -240,6 +246,7 @@ class ObjectPrototypeLibrary:
 
     @classmethod
     def load(cls, directory: str | Path) -> "ObjectPrototypeLibrary":
+        """从清单及其引用的网格重建原型库。"""
         root = Path(directory).resolve()
         manifest = json.loads((root / "prototype_library.json").read_text(encoding="utf-8"))
         if manifest.get("schema") != PROTOTYPE_LIBRARY_SCHEMA:
@@ -274,6 +281,7 @@ class ObjectPrototypeLibrary:
 
 @dataclass(frozen=True)
 class CompletionResult:
+    """保存规范网格、初始世界位姿、估计尺寸与补全后端收据。"""
     canonical_mesh: TriangleMesh
     init_center_world: tuple[float, float, float]
     init_yaw_rad: float
@@ -363,6 +371,7 @@ class Hunyuan3DCompletionBackend:
         self.call_count = 0
 
     def execution_protocol(self) -> dict[str, Any]:
+        """给出当前后端的执行方式、参数和资源约定。"""
         return {
             "backend": "hunyuan3d" if self.mode == "external_cli" else "cpu_symmetry_fallback",
             "mode": self.mode,
@@ -584,6 +593,7 @@ class Hunyuan3DCompletionBackend:
 
 @dataclass(frozen=True)
 class GravityLockedAlignmentResult:
+    """汇总锁定重力方向后的变换、尺度、残差和弱约束方向。"""
     aligned_mesh: TriangleMesh
     translation_xyz: tuple[float, float, float]
     yaw_rad: float
@@ -611,6 +621,7 @@ class AlignmentCameraView:
     T_world_camera: np.ndarray
 
     def visible(self, world, normals, margin_m):
+        """根据相机视锥、朝向与深度容差筛选可见表面。"""
         pose = np.asarray(self.T_world_camera)
         points = (world - pose[:3, 3]) @ pose[:3, :3]
         z = points[:, 2]
@@ -800,6 +811,7 @@ class GravityLockedSurfaceAligner:
         init_yaw_rad: float | None = None,
         init_scale_xyz: Sequence[float] | None = None,
     ) -> GravityLockedAlignmentResult:
+        """固定重力方向，联合估计平移、偏航和尺度并报告表面与侵入误差。"""
         measured = np.asarray(measured_points_world, dtype=float).reshape(-1, 3)
         vertices, faces = canonical_mesh.vertices, canonical_mesh.faces
         if len(measured) == 0 or len(faces) == 0 or not np.isfinite(measured).all():

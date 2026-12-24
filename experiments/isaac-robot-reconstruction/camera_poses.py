@@ -34,6 +34,7 @@ def segment_poses(source, optimized, visit):
 
 
 def pair_images(source, optimized, target, output, visit=None):
+    """将关键位姿修正插值到关联图像的实际曝光时刻。"""
     with np.load(source/"path.npz") as paths:
         times, original, indices, prefix = (paths[k] for k in ("ticks", "camera", "indices", "history"))
     if visit is None:

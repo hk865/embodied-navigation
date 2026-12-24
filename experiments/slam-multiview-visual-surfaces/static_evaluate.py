@@ -42,6 +42,7 @@ def train(archive: Archive, start: int, cut: int):
 
 
 def evaluate_window(archive: Archive, start: int, cut: int, path: Path):
+    """冻结前缀建图结果，再对留出时窗计算几何与外观误差。"""
     base, posterior, views, xyz, plane_ids, evidence = train(archive, start, cut)
     tree = cKDTree(base.center)
     records = []
@@ -106,6 +107,7 @@ def score(records):
 
 
 def main():
+    """按指定的建图和留出边界执行静态表面对照。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)

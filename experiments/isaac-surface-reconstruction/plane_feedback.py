@@ -25,6 +25,7 @@ def ablations():
 
 
 def compare(training, directory, controls):
+    """在同一约束图上比较默认平面与收紧厚度后的轨迹。"""
     poses = training.poses(directory / "combined.json")
     chain = load_json(directory / "chain.json")
     extra = load_json(directory / "local.json") + load_json(directory / "revisits.json")

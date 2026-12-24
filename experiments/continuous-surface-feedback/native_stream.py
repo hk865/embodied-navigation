@@ -53,6 +53,7 @@ def packets(bag, writer, limit, bridge=None):
 
 
 def parameters(mission, out, namespace):
+    """从本次任务配置生成隔离命名空间下的原生回放参数。"""
     spec = load_json(mission/"observer"/"launch.json")
     files = [mission/"configuration"/name for name in ("fastlivo_livo.yaml", "camera_rgbd.yaml",
                                                        "fastlivo_rtx_os1_32.yaml")]
@@ -78,6 +79,7 @@ def parameters(mission, out, namespace):
 
 
 def run_trial(source, build, prior, visit, arm, out, domain, limit=0, bridge=None):
+    """用同一批传感器消息运行指定原生对照臂并保存收据。"""
     meta = load_json(prior.with_suffix(".json"))
     if visit in meta["map"] or meta["map"] not in MAPS or meta["sha256"] != sha256_file(prior):
         raise ValueError("冻结图版本不符或包含本趟输入")

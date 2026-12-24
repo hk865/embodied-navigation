@@ -60,8 +60,8 @@ target_link_libraries(test_dynanav_complete_scan fast_livo2_core::fast_livo2_cor
 add_test(NAME dynanav_complete_scan_native COMMAND test_dynanav_complete_scan)
 set_tests_properties(dynanav_complete_scan_native PROPERTIES TIMEOUT 60)
 
-# Experimental serial branches against the real native VIO implementation.
-# Synthetic geometry only; no live estimator feedback or GPU requirement.
+# 用真实原生视觉更新实现比较实验中的串行策略。
+# 仅使用合成几何，不反馈给在线估计器，也不需要图形处理器。
 add_executable(test_multicamera_shadow test_multicamera_shadow.cpp)
 target_include_directories(test_multicamera_shadow PRIVATE "${native_prefix}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/embodied_navigation/localization_mapping/frontend/native")
@@ -82,7 +82,7 @@ target_link_libraries(test_visual_snapshot fast_livo2_core::fast_livo2_core)
 add_test(NAME dynanav_visual_snapshot_native COMMAND test_visual_snapshot)
 set_tests_properties(dynanav_visual_snapshot_native PROPERTIES TIMEOUT 30)
 
-# Read-only real-data shadow replay; no ROS publisher or estimator feedback.
+# 真实数据的只读旁路回放，不发布消息或反馈给估计器。
 add_executable(replay_multicamera_shadow replay_multicamera_shadow.cpp
     ../../../third_party/fast_livo2/fast_livo2_core/src/visual_snapshot.cpp)
 target_include_directories(replay_multicamera_shadow PRIVATE "${native_prefix}/include"
@@ -92,8 +92,8 @@ target_compile_definitions(replay_multicamera_shadow PRIVATE X86_ARCH ROOT_DIR="
 ament_target_dependencies(replay_multicamera_shadow rclcpp fast_livo2_core image_transport)
 target_link_libraries(replay_multicamera_shadow fast_livo2_core::fast_livo2_core)
 
-# Common-prior four-camera update: nuisance marginalization, correlated copies,
-# SO(3) covariance chart transport, and invalid-factor rejection.
+# 验证共用先验的四相机更新，包括干扰量边缘化、相关副本、
+# 旋转群上的协方差换系和无效因子拒绝。
 find_package(GTest REQUIRED)
 add_executable(test_multicamera_joint test_multicamera_joint.cpp)
 target_include_directories(test_multicamera_joint PRIVATE "${native_prefix}/include"

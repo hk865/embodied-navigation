@@ -11,6 +11,7 @@ from pose_eval import trajectory
 
 
 def measure(query, evaluation, results, methods, output):
+    """按共同查询帧比较各定位方法在另一趟的位姿误差。"""
     frames = Training.open(query)
     reference = frames.poses(evaluation/"withheld.json")
     estimates = {"post": frames.poses(query/"exposure.json")}

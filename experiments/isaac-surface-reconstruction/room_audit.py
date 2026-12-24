@@ -50,6 +50,7 @@ def subtotal(hist, visible, targets, names):
 
 
 def audit(args):
+    """按预先规定的结构排除和可见性门槛核查办公室资产。"""
     held = HeldOut(args.capture, 1)
     names, lut = object_lookup(load_json(args.capture/"labels.json"))
     if load_json(args.source/"components.json")["mesh"] != sha256_file(args.mesh):

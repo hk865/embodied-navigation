@@ -20,6 +20,7 @@ from splat_render import render
 
 
 class Disks(nn.Module):
+    """保存依附父三角形的面元参数，限制中心在父面内移动。"""
     def __init__(self, root, variant):
         super().__init__()
         mesh = load(root/"painted.npz")
@@ -40,6 +41,7 @@ class Disks(nn.Module):
             self.response = nn.Parameter(torch.zeros((*initial.shape, 3), device="cuda"))
 
     def parameters_by_role(self):
+        """按优化职责分组可学习参数。"""
         groups = [dict(params=[self.color], lr=.075)]
         if self.variant != "color":
             groups.extend([dict(params=[self.opacity], lr=.045), dict(params=[self.sizes], lr=.025),
@@ -49,6 +51,7 @@ class Disks(nn.Module):
         return groups
 
     def state(self):
+        """将参数还原为中心、旋转、尺度和可见支持约束下的不透明度。"""
         coeff = torch.softmax(self.bary + self.shift, dim=1)
         means = (self.triangles * coeff[:, :, None]).sum(1)
         scales = self.radius*torch.exp(.81*torch.tanh(self.sizes))
@@ -56,20 +59,24 @@ class Disks(nn.Module):
         return means, self.quats, scales, self.known*self.opacity.sigmoid()
 
     def draw(self, view, K, width, height, *, depth=False, median=False):
+        """按指定相机与分辨率渲染当前面元。"""
         response = self.response if self.directional else None
         return render(view, K, width, height, *self.state(), self.color, response,
                       depth=depth, median=median)
 
     def penalty(self):
+        """计算面元几何与外观偏离先验的正则代价。"""
         cost = .0005*(self.shift**2).mean() + .0004*(self.sizes**2).mean()
         if self.directional:
             cost += .0005*self.response.square().mean()
         return cost
 
     def save(self, path):
+        """将可学习参数从设备转为独立的数组存档。"""
         np.savez(path, **{k: v.detach().cpu().numpy() for k, v in self.named_parameters()})
 
     def restore(self, path):
+        """从参数存档恢复当前面元，保留原有父面绑定。"""
         with torch.no_grad(), np.load(path) as params:
             for key, tensor in self.named_parameters():
                 tensor.copy_(gpu(params[key]))
@@ -90,6 +97,7 @@ def training_images(train, root, poses):
 
 
 def train_disks(args):
+    """在固定位姿与网格上拟合面元，记录资源消耗与输入摘要。"""
     cv2.setNumThreads(2)
     torch.manual_seed(23)
     rng = np.random.default_rng(23)

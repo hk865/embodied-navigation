@@ -32,6 +32,7 @@ class Reference:
         self.names = [p["prim"] for p in labels if p["material"] == material]
 
     def cast(self, pose, rays, origins):
+        """沿给定射线查询参考场景的首交与背景深度。"""
         depth, face, _ = self.whole.cast(pose, rays, origins)
         first = (face >= 0) & self.selected[face]
         # 只有首交落在目标材质的射线在移除该材质后才可能改变。
@@ -56,6 +57,7 @@ def accumulate(values, prefix, prediction, reference, mask):
 
 
 def summarize(values):
+    """按深度层汇总各组有效射线的误差。"""
     table = {}
     for k, row in values.items():
         n, hits = row["n"], row["hits"]

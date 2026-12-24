@@ -27,6 +27,7 @@ def split(keys):
 
 
 def prepare(capture, output):
+    """在建模序列内部留出整扫作为网格尺度验证集。"""
     data = load_json(capture / "training.json")
     fit, check = split(data["keys"])
     for name, ids in (("build", fit), ("check", check)):
@@ -50,6 +51,7 @@ def compare_beams(bvh, pose, ends, origins, region):
 
 
 def evaluate(check, poses, path):
+    """固定估计位姿，用未参建的整扫核验指定网格。"""
     bvh = FirstReturn(load(path))
     values, total, exterior = [], 0, 0
     for k, pose in zip(check.keys, check.poses(poses)):
@@ -66,6 +68,7 @@ def evaluate(check, poses, path):
 
 
 def choose(capture, output, poses, candidates):
+    """只依据内部留出结果选择激光网格间距。"""
     fit, hold = split(Training.open(capture).keys)
     build = Training.open(output / "build")
     check = Training.open(output / "check")

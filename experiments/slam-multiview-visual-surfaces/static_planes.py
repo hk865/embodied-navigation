@@ -24,6 +24,7 @@ class Planes:
 
 @dataclass(frozen=True)
 class View:
+    """用于静态面外观估计的单次训练视角。"""
     frame: Frame
     depth: np.ndarray
 

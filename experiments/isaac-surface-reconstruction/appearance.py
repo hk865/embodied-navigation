@@ -38,6 +38,7 @@ def chair_panels(mesh):
 
 
 def finish(stage, key, color, roughness, metallic):
+    """为采集对照创建指定颜色、粗糙度与金属度的材质。"""
     from pxr import UsdShade, Sdf, Gf
 
     mat = UsdShade.Material.Define(stage, "/World/Finishes/" + key)

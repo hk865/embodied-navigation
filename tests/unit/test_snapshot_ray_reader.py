@@ -15,6 +15,7 @@ from embodied_navigation.localization_mapping.midterm_map import MidtermSpatialM
 
 class SnapshotRayReaderTests(unittest.TestCase):
     def setUp(self):
+        """准备包含逐束字段的快照读取样本。"""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)

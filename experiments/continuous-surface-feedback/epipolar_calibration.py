@@ -79,6 +79,7 @@ def constraint(poses, matches):
 
 
 def recover(poses, pairs, seed):
+    """从给定初值和多视角匹配的对极误差恢复共用焦距。"""
     if any(len(part) == 0 for part in pairs):
         return dict(seed=seed, status="unobservable")
     costs = [constraint(poses, m) for m in pairs]
@@ -103,6 +104,7 @@ def recover(poses, pairs, seed):
 
 
 def estimate(root, out, broad):
+    """汇集建图视角匹配并封存共用焦距估计。"""
     cv2.setNumThreads(1)
     train = Training.open(root)
     poses = train.poses(root/"photo.json")

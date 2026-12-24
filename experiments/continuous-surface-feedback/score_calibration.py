@@ -13,6 +13,7 @@ from surface_mesh import FirstReturn, load
 
 
 def evaluate(capture, model, reference, dest, out, recalibrate=False):
+    """在相同留出机位和统计分母下比较各标定方案。"""
     baseline = load_json(reference)
     scene = load_json(capture/"scoring"/"reference.json")
     names = panel_names(scene)

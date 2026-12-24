@@ -134,6 +134,7 @@ def _sequence(name, source, reference, prediction, output, sequence, candidate):
 
 
 def predict(source, reference, prediction, output):
+    """对同一预测区域比较运动假设，并以主体匹配复核碎片归属。"""
     output.mkdir(parents=True, exist_ok=False)
     cv2.setNumThreads(2)
     manifest = load_json(prediction / "manifest.json")

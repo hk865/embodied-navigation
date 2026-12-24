@@ -106,6 +106,7 @@ def summarize(rows, keys, field="errors"):
 
 
 def evaluate(archive, source, selection, out):
+    """对留出扫描施加已知扰动，核验一次点面校正的作用。"""
     out.mkdir(parents=True, exist_ok=False)
     inputs = load_json(selection / "scores.json")["windows"]
     groups = dict(refinement=["pca", "visual"],

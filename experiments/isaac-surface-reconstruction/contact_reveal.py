@@ -70,11 +70,13 @@ def disk(points, loop, origin, first):
 
 
 def flat(plane, xy):
+    """按给定水平坐标求平面预测高度。"""
     normal, offset = plane
     return np.column_stack((xy, -(xy @ normal[:2]+offset)/normal[2]))
 
 
 def heights(bvh, initial):
+    """沿探测方向查询首交高度。"""
     start = initial + [0., 0., .05]
     depth, face, _ = bvh.trace(start, np.broadcast_to([0., 0., -1.], start.shape))
     result = start.copy()
@@ -116,6 +118,7 @@ def soften(image, atlas, vertices, faces, uvs, boundary, xyz, size, width):
 
 
 def update(args):
+    """移除预测遮挡物，在封闭桌面范围内比较外推与复访实测。"""
     train = Training.open(args.capture)
     poses = train.poses(args.poses)
     evidence = load_json(args.source/"model.json")

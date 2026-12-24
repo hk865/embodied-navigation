@@ -49,6 +49,7 @@ def one_assignment(hist, target, names):
 
 
 def readout(folder):
+    """读取留出视角对应的实例预测记录。"""
     result = {}
     detail = load_json(folder/"components.json")
     with np.load(folder/"assignment.npz") as data:
@@ -61,6 +62,7 @@ def readout(folder):
 
 
 def score(capture, source, mesh_path, step):
+    """按全段累计交并比分配实例并统计拆分、串号和误收。"""
     held = HeldOut(capture, step)
     info = load_json(source/"components.json")
     if info["mesh"] != sha256_file(mesh_path):

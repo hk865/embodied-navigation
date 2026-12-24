@@ -24,6 +24,7 @@ PHASE = COMPLETE_SCAN_COORD_FRAME_START_PHASE_NS
 
 @dataclass(frozen=True)
 class Rays:
+    """同一批回波的端点、逐束原点、方向、距离、源索引和束时信息。"""
     x: np.ndarray
     origins: np.ndarray
     dirs: np.ndarray
@@ -42,11 +43,13 @@ class Rays:
                     self.distances, self.source_indices, self.relative_time, self.ring)
 
     def select(self, where):
+        """按同一索引裁取全部逐束字段，保持原包中的回波对应关系。"""
         return Rays(*(getattr(self, k)[where] for k in self.__annotations__))
 
 
 @dataclass(frozen=True)
 class Observation:
+    """视觉后时刻已到达的观测，包含分离的拟合束与复核束或缺测原因。"""
     stamp_ns: int
     native: np.ndarray
     T_body_camera: np.ndarray
@@ -58,6 +61,7 @@ class Observation:
     event: int
 
     def grayscale(self):
+        """将内存中的彩色图或文件中的图像统一为灰度观测，缺图时返回空值。"""
         if isinstance(self.image, np.ndarray):
             return cv2.cvtColor(self.image, cv2.COLOR_RGB2GRAY)
         return cv2.imread(str(self.image), cv2.IMREAD_GRAYSCALE) if self.image else None
@@ -115,6 +119,7 @@ def sample_scan(packet, times, knots, native, lever, seed, budget):
 
 
 def installation(mount):
+    """从安装记录提取相机到机体的变换、激光杆臂和相机内参。"""
     camera = np.eye(4)
     camera[:3, :3] = mount["camera_optical_R_from_IMU"]
     camera[:3, 3] = mount["camera_optical_translation_from_IMU"]
@@ -141,6 +146,7 @@ class RecordedStream:
         self.T_body_camera, self.lever, self.intrinsics = installation(mount)
 
     def frame(self, i, budget):
+        """按事件到达次序构造指定帧的观测，并限制参与求解的光束数。"""
         stamp, _, event = map(int, self.clock["post"][i])
         native = self.body[i]
         empty = Observation(stamp, native, self.T_body_camera, None, None, None, "initial", -1, event)

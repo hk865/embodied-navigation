@@ -44,6 +44,7 @@ def compare_intervals(left, right, sigma):
 
 
 def repeat(g, tracks, flow, first):
+    """在与首段分离的照片上复核近背板法距。"""
     frame, tile, sheet = tracks["frame"], tracks["tile"], g["sheet"]
     count = int(sheet.max()+1)
     eligible = ((tracks["corner"] > .0001) & (tracks["contrast"] > 5.) & first[tile] & g["use"][tile])
@@ -88,6 +89,7 @@ def repeat(g, tracks, flow, first):
 
 
 def evaluate(root, folder):
+    """汇总两个独立视段的近层估计和重复支持。"""
     cv2.setNumThreads(1)
     receipt, layers, _ = load_masks(folder, False, True, True, True)
     g, tracks = (dict(np.load(folder/(k+".npz"))) for k in ("support", "tracks"))

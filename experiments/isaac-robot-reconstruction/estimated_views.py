@@ -13,6 +13,7 @@ from pose_eval import trajectory
 
 
 def score(capture, binding, output, estimates, frames, variant="baked"):
+    """在相同留出像素上切换估计位姿，评估渲染的端到端误差。"""
     held = HeldOut(capture, 1)
     renderer = Render(binding, variant, held.rig)
     actual = np.stack(list(held.poses.values()))

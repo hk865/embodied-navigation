@@ -67,6 +67,7 @@ def preserve_orientation(mesh, shifts):
 
 
 def compare(parent, extension, old_mesh, new_mesh, output, pitch):
+    """以共同视角配准复访网格，在同向重叠区域比较表面。"""
     prior, full = load(old_mesh), load(new_mesh)
     rotation, offset, weight = shared_frame(parent, extension)
     moved = TriangleMesh((full.vertices@rotation.T+offset).astype(np.float32), full.faces, full.colors_rgb)

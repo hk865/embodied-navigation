@@ -17,6 +17,7 @@ from surface_mesh import load, save
 
 
 def infer(args):
+    """通过本地适配器串行生成候选，避免并发占用模型资源。"""
     root = args.out.resolve()
     root.mkdir(exist_ok=False, parents=True)
     meta = load_json(args.selections)

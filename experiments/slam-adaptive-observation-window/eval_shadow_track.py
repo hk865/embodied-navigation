@@ -175,6 +175,7 @@ def _run_isaac_shadow(spec: tuple[str, str, int | None, int, str]) -> dict[str, 
 
 
 def main() -> int:
+    """解析离线评测参数并汇总旁路跟踪的单变量对照。"""
     p = argparse.ArgumentParser(description="Wave 2A Step 2 早期旁路 Track 对照评测")
     p.add_argument("--kitti00", type=Path, required=True)
     p.add_argument("--kitti05", type=Path, required=True)

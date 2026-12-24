@@ -15,6 +15,7 @@ from static_stability import evaluate as select
 
 
 def replay(source, out):
+    """调用同档案的前端输出位姿重新建面并记录对照。"""
     archive = Archive(source)
     # 用原流额外保存的世界点核对变换方向。核对后仍从惯导局部点及帧头位姿重建。
     poses, max_error = [], 0.0

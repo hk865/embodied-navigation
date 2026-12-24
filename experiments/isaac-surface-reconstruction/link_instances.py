@@ -18,6 +18,7 @@ from surface_instances import pool_masks
 
 
 def membership(rows, columns):
+    """将掩码与面元的对应整理为成员关系。"""
     lens = np.array([len(row) for row in rows], dtype=np.int32)
     coords = np.concatenate(rows) if rows else np.empty(0, np.int32)
     return csr_matrix((np.ones(len(coords), np.float32), coords, np.r_[0, np.cumsum(lens)]),
@@ -91,6 +92,7 @@ def resolve(tracks, masks, scores, labels, views, xyz, fg):
 
 
 def fuse(args):
+    """用共视表面合并跨帧实例，保留同帧互斥关系。"""
     cv2.setNumThreads(2)
     fg_data = args.source / "faces"
     model = load_json(fg_data / "components.json")

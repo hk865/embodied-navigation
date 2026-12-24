@@ -33,6 +33,7 @@ def read_guard(checkout):
 
 @dataclass(frozen=True)
 class Matches:
+    """首交匹配的残差、雅可比、方差、面片和束时。"""
     jac: np.ndarray
     delta: np.ndarray
     variance: np.ndarray
@@ -44,6 +45,7 @@ class Matches:
 
 @dataclass(frozen=True)
 class Constraint:
+    """位姿与共享平面偏置的正规方程分块及先验。"""
     H: np.ndarray
     g: np.ndarray
     ids: np.ndarray
@@ -97,6 +99,7 @@ def split_guard(analysis):
 
 
 class FrozenSurface:
+    """为定位提供只读首交查询、点面约束和留出复核。"""
     def __init__(self, source, run, name, original=False):
         folder = run/"models"/name
         meta = load_json(folder/"layers.json")
@@ -120,6 +123,7 @@ class FrozenSurface:
         self.layers = dict(np.load(folder/"layers.npz"))
 
     def intersect(self, pose, beams):
+        """返回逐束首交面、法向、入射余弦和带符号间隔。"""
         z, face, _ = self.bvh.cast(pose, beams.dirs, beams.origins)
         n = self.normal[face] @ pose[:3, :3]
         cosine = (n*beams.dirs).sum(1)
@@ -135,6 +139,7 @@ class FrozenSurface:
         return True
 
     def match(self, pose, beams, normal_mode="all", coarse=False):
+        """筛选可用首交并按所选法向模型构造逐束线性化项。"""
         face, n, cosine, gap = self.intersect(pose, beams)
         keep = (face >= 0) & (np.abs(cosine) > .2) & (np.abs(gap) <= (.25 if coarse else .13))
         keep &= self.directions(face, n, pose, beams, normal_mode)
@@ -172,6 +177,7 @@ class MapActivation:
         self.history = deque(maxlen=3)
 
     def approved(self, native, correction, applied):
+        """按当前实验策略判断是否允许地图校正用于后续关联。"""
         if self.policy == "fixed":
             return False
         if self.policy == "each":

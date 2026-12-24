@@ -615,6 +615,7 @@ class SphericalOccupancyEngine:
 
     @property
     def last_dynamic_clusters(self) -> tuple[DynamicCluster, ...]:
+        """返回最近一次更新提取的动态点簇。"""
         return self._last_dynamic_clusters
 
     @property
@@ -623,14 +624,17 @@ class SphericalOccupancyEngine:
         return self._last_forward_diag
 
     def get_surface_state(self, surface_id: int) -> SurfaceLifecycleState | None:
+        """按面元标识查找生命周期状态，未登记时返回空值。"""
         st = self._surface_states.get(int(surface_id))
         return st.lifecycle if st is not None else None
 
     def get_surface_temporal(self, surface_id: int) -> SurfaceTemporalState | None:
+        """读取面元的时序证据，未登记时返回空值。"""
         return self._surface_states.get(int(surface_id))
 
     @property
     def keyframe_count(self) -> int:
+        """返回引擎当前保留的关键帧数。"""
         if self.config.kf_retention_policy == "multiscale":
             return len(self._ms_keyframes)
         return len(self._keyframes)

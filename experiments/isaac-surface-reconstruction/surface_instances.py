@@ -92,6 +92,7 @@ def classify(classes, votes, views, fg):
 
 
 def group(args):
+    """在几何冻结后用预测掩码划分物件，保持几何和轨迹不变。"""
     cv2.setNumThreads(2)
     train = Training.open(args.capture)
     mesh = load(args.mesh)

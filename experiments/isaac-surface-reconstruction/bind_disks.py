@@ -44,10 +44,12 @@ def sample_faces(mesh, spacing):
 
 
 def gpu(array):
+    """将数组转为图形处理器上的单精度张量。"""
     return torch.as_tensor(array, device="cuda", dtype=torch.float32)
 
 
 def coordinates(mesh, binding):
+    """由父面顶点和重心权重计算面元中心。"""
     tri = mesh.vertices[mesh.faces[binding["parent"]]]
     return np.einsum("ij,ijk->ik", binding["bary"], tri)
 
@@ -98,6 +100,7 @@ def project_colors(train, poses, mesh, binding, tol, out):
 
 
 def bind(args):
+    """生成面元与三角面的绑定，并融合可见训练图像的颜色。"""
     cv2.setNumThreads(2)
     start = time.perf_counter()
     train = Training.open(args.capture, args.subset)

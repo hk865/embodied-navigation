@@ -24,6 +24,7 @@ _STREAM = "observations.umcobs"
 
 @dataclass(frozen=True)
 class Frame:
+    """同一时刻的观测、位姿及关联图像索引。"""
     seq: int
     stamp: int
     admitted: bool

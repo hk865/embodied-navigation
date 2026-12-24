@@ -97,6 +97,7 @@ def select_planes(stat):
 
 
 def evaluate(source, output):
+    """用训练帧的统计矩筛选稳定平面，再独立评估留出点。"""
     output.mkdir(parents=True, exist_ok=False)
     data = sorted(source.glob("start-*.npz"))
     if not data:

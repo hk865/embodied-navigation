@@ -82,6 +82,7 @@ def _score(masks, dynamic, static, labels):
 
 
 def run_one(spec):
+    """按原点序对单条公开序列执行几何归属对照。"""
     name, root, output = spec
     tag = SETS[name]
     directory = root / f"DynamicMap_Benchmark_{tag}" / tag
@@ -129,6 +130,7 @@ def run_one(spec):
 
 
 def main():
+    """解析序列和并发参数，汇总各公开序列的独立评分。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

@@ -66,6 +66,7 @@ def ray_samples(train, poses, seed):
 
 
 def complete(args):
+    """在同一物件上比较原始缺面、对称补全与自由空间约束。"""
     train = Training.open(args.training)
     poses = train.poses(args.poses)
     meta = load_json(args.model/"model.json")

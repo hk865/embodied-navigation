@@ -26,10 +26,12 @@ class SphericalCandidateEvidenceTest(unittest.TestCase):
     """用同一组投影方向先观测远墙，再使近处物体出现。"""
 
     def setUp(self):
+        """准备候选证据接口的测试数据。"""
         y, z = np.meshgrid(np.arange(9) * 0.006, np.arange(-6, 7) * 0.021)
         self.rays = np.column_stack((np.ones(y.size), y.ravel(), z.ravel()))
 
     def engine(self, diagnostics=False):
+        """按指定诊断设置创建同一套占据引擎。"""
         store = MidtermSpatialMap(0.5)
         store.register_submap("s0")
         cfg = SphericalOccupancyConfig(
@@ -38,6 +40,7 @@ class SphericalCandidateEvidenceTest(unittest.TestCase):
         return SphericalOccupancyEngine(store, cfg)
 
     def frame(self, i, distance=12.0):
+        """构造给定时间索引和量程的测试帧。"""
         pose = np.eye(4)
         pose[0, 3] = 0.25
         points = self.rays * distance if distance is not None else np.empty((0, 3))

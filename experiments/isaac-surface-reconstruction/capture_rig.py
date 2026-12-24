@@ -58,6 +58,7 @@ def camera_transform(stage, path, calibration):
 
 
 def attach_camera(stage, calibration, signals):
+    """按标定布置相机并连接所需的渲染信号。"""
     import omni.replicator.core as rep
 
     width, height, _ = calibration
@@ -134,6 +135,7 @@ def wait_sample(app, writer, cam, view, laser, minimum):
 
 
 def run(app, args):
+    """按预定轨迹采集同光心图像、光轴深度和整扫激光。"""
     import carb
     import omni.timeline
 

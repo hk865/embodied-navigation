@@ -17,6 +17,7 @@ from bind_disks import gpu
 
 @torch.no_grad()
 def compare(held, renderer):
+    """在相同像素比较累计深度、透射中值和几何首交。"""
     summary, count = defaultdict(list), defaultdict(int)
     for key, t in held.poses.items():
         pose = np.asarray(t)

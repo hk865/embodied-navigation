@@ -37,10 +37,12 @@ class LiveSurface:
 
     @staticmethod
     def same_stamp(queue, stamp, event):
+        """从已到达事件中反查同戳样本，容许一纳秒的舍入差。"""
         # 实时队列可能在一个消息缺失后才补到旧帧，因此不假定本地时间戳有序。
         return next((row for row in reversed(queue) if row[1] <= event and abs(row[0]-stamp) <= 1), None)
 
     def observation(self):
+        """取当前帧可见的相机、激光和惯性数据，缺测时保留原因。"""
         stamp, native = self.history[-1]
         common = (stamp, native, self.extrinsic, None, None, None)
         if len(self.history) < 4:
@@ -67,6 +69,7 @@ class LiveSurface:
         return Observation(stamp, native, camera, rgb, fit, check, "ready", max(latest, scan[1]), self.event)
 
     def push(self, topic, msg):
+        """按接收顺序缓存消息，只在视觉后里程计到达时产出估计。"""
         self.event += 1
         if topic == IMU:
             self.imu.append((message_stamp_ns(msg), self.event, imu_sample(msg)))

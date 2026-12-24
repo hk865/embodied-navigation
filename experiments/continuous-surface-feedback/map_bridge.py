@@ -35,6 +35,7 @@ TRIALS = {
 
 
 class Coordinator:
+    """管理原生更新结束后向历史图坐标系交接的时序。"""
     def __init__(self, live, visit, key, revision, pace):
         self.pacing = ArrivalTrace(pace) if pace else None
         self.live = live
@@ -46,6 +47,7 @@ class Coordinator:
         self.rows, self.states, self.views, self.raw = [], [], [], []
 
     def advance(self, topic, data):
+        """交付一条已接收事件，并在视觉更新边界处理换系。"""
         self.live.push(topic, deserialize_message(data, TYPES[topic]))
         while True:
             block = self.server.recv(PACKET.size+1)
@@ -70,6 +72,7 @@ class Coordinator:
             self.raw.append(native)
 
     def finish(self, out, table):
+        """封存交接轨迹与原生输出的对照记录。"""
         np.testing.assert_array_equal([r["stamp"] for r in self.rows], table[:, 0])
         np.testing.assert_array_equal([r["trigger"] for r in self.rows], table[:, 1])
         np.testing.assert_array_equal(np.stack(self.raw)[:, :3, 3], table[:, 9:12])
@@ -82,6 +85,7 @@ class Coordinator:
 
 
 def replay(source, run, guard, build, visit, key, out, domain, limit, pace, coordinator=Coordinator):
+    """按指定节奏回放三路实测消息并同步原生交接事件。"""
     cv2.setNumThreads(1)
     name = "ABC" if visit == "D" else "A"
     prior = run/"frozen"/(name+".txt")

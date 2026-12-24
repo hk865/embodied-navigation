@@ -62,6 +62,7 @@ def braking(nav, events, sim, phase, actual, positions):
 
 
 def effects(mission, out):
+    """区分真实控制表现、同戳几何校正和高频传播的贡献。"""
     nav = load_json(out/"navigation.json")
     target = mission/"capture"
     counts = reference_counts(rows(target/"interactive"/"planner_provenance.jsonl"))

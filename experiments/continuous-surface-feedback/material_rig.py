@@ -17,6 +17,7 @@ PANE_NAMES = ("frosted", "matte", "clear", "open", "mirror", "tinted")
 
 
 def dielectric(stage, key, color, rough):
+    """在台架场景中创建指定颜色和粗糙度的介质材质。"""
     from pxr import UsdShade, Sdf, Gf
 
     mat = UsdShade.Material.Define(stage, "/World/Finishes/"+key)
@@ -32,6 +33,7 @@ def dielectric(stage, key, color, rough):
 
 
 def room(stage, reverse, challenge, distances, backlit, physical, split, screen):
+    """按试验条件布置面板、背景、光照和干扰物。"""
     from pxr import Gf, UsdGeom, UsdLux, UsdShade
 
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -172,6 +174,7 @@ def route(count):
 
 
 def collect(app, asset, out, count, reverse, challenge, distances, backlit, returns, split, screen):
+    """从独立台架记录传感器原件，另存仅供评分的参考几何。"""
     import carb
     import omni.usd
     import omni.timeline

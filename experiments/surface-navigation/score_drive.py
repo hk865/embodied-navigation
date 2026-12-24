@@ -15,6 +15,7 @@ from score_feedback import position_mm
 
 
 def summary(values):
+    """汇总指定样本集合的误差分布。"""
     if not len(values):
         return None
     x = np.asarray(values, dtype=float)
@@ -32,6 +33,7 @@ def measured_positions(stamps, poses, times, positions):
 
 
 def yaw(poses):
+    """从位姿序列提取偏航角。"""
     return np.arctan2(poses[:, 1, 0], poses[:, 0, 0])
 
 
@@ -60,6 +62,7 @@ def moving_selection(actual, sim, task):
 
 
 def control_stats(records, stream, truth, anchor, lever, peer=None):
+    """按控制实际消费的位姿与时间戳统计误差和时效。"""
     sim = np.array([q["current_sim_s"] for q in records])
     times = np.rint([q["odom_stamp_s"]*1.e9 for q in records]).astype(np.int64)
     pos = np.asarray([q["aligned_position_xyz_m"] for q in records])
@@ -89,6 +92,7 @@ def control_stats(records, stream, truth, anchor, lever, peer=None):
 
 
 def intervals(trace, state):
+    """提取指定状态连续出现的区间，保留中途断点。"""
     matches = np.flatnonzero(trace["state"] == state)
     if not len(matches):
         return []
@@ -164,6 +168,7 @@ def describe_actions(segments, events, records):
 
 
 def endpoint_errors(segments, receipts, truth, origin, lever):
+    """在每段动作回执时刻核对真实机身到目标的距离。"""
     goals = [q for q in receipts if q["event"] == "waypoint_reached"]
     reached = [s for s in segments if s["task"] == "goto" and s.get("end_reason") == "waypoint_reached"]
     if len(reached) != len(goals):
@@ -195,6 +200,7 @@ def rate_accuracy(mission, sensors, feedback, truth, origin, lever):
 
 
 def scoring(mission, out):
+    """停车后独立评估原生轨迹、控制读数、指令及动作结果。"""
     capture = mission/"capture"
     settings = load_json(mission/"configuration"/"surface.json")
     control = settings["control"]

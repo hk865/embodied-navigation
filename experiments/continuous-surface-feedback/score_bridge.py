@@ -29,6 +29,7 @@ def verify_prefix(raw, baseline, issued):
 
 
 def evaluate(source, folder, control, budget, visit, keys):
+    """分开评估原生内部状态、发布轨迹和换图生效时刻。"""
     local = compare(source, folder, visit, keys, control)
     ref = reference(source, visit)
     if len(ref) != local["timing"]["count"] or len(ref) != local["timing"]["returned"]:

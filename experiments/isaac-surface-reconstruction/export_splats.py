@@ -16,6 +16,7 @@ from observations import Rig
 
 @torch.no_grad()
 def bake(root, mesh, variant, out, training, poses, example, key):
+    """导出可独立重放的面元参数，保留父面和权重来源。"""
     info = load_json(root/"binding.json")
     for field, source in (("mesh", mesh), ("training", training), ("poses", poses)):
         if info[field] != sha256_file(source):

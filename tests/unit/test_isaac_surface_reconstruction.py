@@ -349,6 +349,7 @@ class MovingObservationTests(unittest.TestCase):
 class RevisitTests(unittest.TestCase):
     @staticmethod
     def row(a, b, x):
+        """构造一条沿横轴平移的复访配准记录。"""
         pose = np.eye(4)
         pose[0, 3] = x
         return dict(a=a, b=b, fitness=.8, rms=.004, map_from_local=pose.tolist())

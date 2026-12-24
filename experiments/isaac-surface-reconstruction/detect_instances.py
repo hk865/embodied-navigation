@@ -16,6 +16,7 @@ from observations import Training, read_rgb
 
 @torch.inference_mode()
 def detect(train, weights, out, stride):
+    """按给定步长对训练图像分割并压缩保存候选实例掩码。"""
     cv2.setNumThreads(2)
     names = MaskRCNN_ResNet50_FPN_V2_Weights.COCO_V1.meta["categories"]
     model = maskrcnn_resnet50_fpn_v2(weights=None, weights_backbone=None, box_score_thresh=.45)

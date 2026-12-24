@@ -11,11 +11,14 @@ from support import local_support
 
 
 class ProbeTest(unittest.TestCase):
+    """用可控相机运动与纹理位移检验视觉运动探针。"""
     def setUp(self):
+        """准备各用例共用的几何、视角和纹理。"""
         self.addCleanup(cv2.setNumThreads, cv2.getNumThreads())
         cv2.setNumThreads(4)
 
     def test_static_translation_rotation_and_occlusion(self):
+        """核对静态场景在平移、旋转和遮挡下的运动判断。"""
         for kind in ("static", "rotation", "occlusion"):
             with self.subTest(kind=kind):
                 checked = raw = 0
@@ -30,6 +33,7 @@ class ProbeTest(unittest.TestCase):
                 self.assertGreater(raw, 8000)
 
     def test_slow_and_unobservable(self):
+        """区分可见的慢移与缺少观测支持的情况。"""
         for kind in ("slow", "blank"):
             with self.subTest(kind=kind):
                 detected = 0
@@ -51,6 +55,7 @@ class ProbeTest(unittest.TestCase):
                     self.assertEqual(detected, 0)
 
     def test_gap_and_duplicate(self):
+        """验证缺帧和重复帧的处理。"""
         frames = list(iter_scene("slow"))
         probe = VisualMotionProbe(frames[0].camera)
         for f in frames[:4] + frames[-1:]:
@@ -60,6 +65,7 @@ class ProbeTest(unittest.TestCase):
             probe.observe(f.stamp_ns, f.gray, f.T_cam_odom, f.points_odom)
 
     def test_local_support_does_not_propagate(self):
+        """核对局部运动支持不会无条件传播。"""
         xyz = np.array([[0, 0, 3.0], [0.01, 0, 3], [0.19, 0, 3], [0.205, 0, 3], [0, 0, 5]])
         seeds = np.array([True, True, False, False, False])
         near = local_support(xyz, seeds, 0.20, 2)

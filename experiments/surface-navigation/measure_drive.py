@@ -27,6 +27,7 @@ def selected(mission, bag, train_count, test_count):
     return set(clocks[np.r_[train, test, idx]]), set(ticks[np.r_[train, test]])
 
 def materialize(mission, out, count, test):
+    """从本趟记录提取成对重建的建图与留出输入。"""
     inputs = mission.parent/(mission.name+"-input")
     sensors = out/"sensors"
     bag = inputs/"bag"
@@ -40,6 +41,7 @@ def materialize(mission, out, count, test):
 
 
 def associate(mission, out, region):
+    """在指定区域内关联实收观测与最终地图。"""
     sensors = out/"sensors"
     dest = out/"survey"
     selected_views = load_json(out/"selection.json")

@@ -29,6 +29,7 @@ from visits import VISITS
 
 
 def append_sample(digest, stamp, sample):
+    """按采样时刻和惯性测量值更新输入摘要。"""
     digest.update(struct.pack("<q6d", stamp, *sample))
 
 
@@ -41,6 +42,7 @@ class PublishCorrection(Coordinator):
         self.measurements = hashlib.sha256()
 
     def advance(self, topic, data):
+        """处理一条实收消息并在帧边界交付校正。"""
         if self.live.event == 0:
             self.sender.sendall(EVENT.pack(self.pacing.clock.start))
         first = len(self.rows)
@@ -52,6 +54,7 @@ class PublishCorrection(Coordinator):
             append_sample(self.measurements, stamp, sample)
 
     def finish(self, out, table):
+        """封存逐帧校正及对应原生状态。"""
         self.sender.shutdown(socket.SHUT_WR)
         summary = super().finish(out, table)
         summary["imu_stream"] = self.measurements.hexdigest()
@@ -59,6 +62,7 @@ class PublishCorrection(Coordinator):
 
 
 class InertialPublisher:
+    """独立接收惯性流，按有效锚点传播并交付高频位姿。"""
     def __init__(self, receiver, continuous):
         self.reader = receiver
         self.node = rclpy.create_node("inertial_prediction", namespace=f"/prediction_test_{os.getpid()}")
@@ -70,6 +74,7 @@ class InertialPublisher:
         self.measures = hashlib.sha256()
 
     def receive(self, msg):
+        """接收并记录传给传播器的惯性样本。"""
         received = perf_counter_ns()
         if message_stamp_ns(msg) != self.stamp or msg.header.frame_id != "surface_map":
             raise ValueError("订阅位姿时刻或坐标系不符")
@@ -78,6 +83,7 @@ class InertialPublisher:
                             self.due, self.begin, self.sent, received))
 
     def drain(self, finish):
+        """按顺序排空可交付样本，结束时处理剩余队列。"""
         while True:
             try:
                 packet = self.reader.recv(PACKET.size+1, 0 if finish else socket.MSG_DONTWAIT)
@@ -93,6 +99,7 @@ class InertialPublisher:
             self.filter.correct(stamp, pose)
 
     def run(self, sensor, out, end):
+        """运行惯性订阅和预测发布，保存收发时序。"""
         with np.load(sensor) as data:
             stamps, samples = data["stamp_ns"], data["samples"]
         wait_until(self.node, lambda: self.publisher.get_subscription_count() == 1)
@@ -133,6 +140,7 @@ class InertialPublisher:
 
 
 def start(source, run, guard, build, visit, out, domain, cpu, channel, key, limit, continuous):
+    """在同一时钟下协调原生估计与独立惯性发布进程。"""
     if channel is not None:
         rclpy.init(args=[], domain_id=domain)
         with socket.socket(fileno=channel) as receiver:

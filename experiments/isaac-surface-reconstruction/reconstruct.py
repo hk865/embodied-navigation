@@ -16,6 +16,7 @@ from surface_mesh import compact, save
 
 
 def build(args):
+    """按指定区域融合传感器证据，提取初始网格并记录输入索引。"""
     cv2.setNumThreads(2)
     started = time.perf_counter()
     train = Training.open(args.capture, args.subset)

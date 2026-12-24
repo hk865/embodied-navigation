@@ -37,6 +37,7 @@ def luma_similarity(original, rendered, mask):
 
 
 class Render:
+    """在独立相机上统一读取网格和面元的渲染结果。"""
     def __init__(self, root, variant, rig):
         self.rig = rig
         self.kind = variant
@@ -55,6 +56,7 @@ class Render:
 
     @torch.no_grad()
     def image(self, pose):
+        """从给定位姿渲染本对照臂的图像与深度。"""
         w, h = self.rig.width, self.rig.height
         if self.kind in ("mesh", "baked"):
             z, face, weights = self.bvh.cast(pose, self.rays)

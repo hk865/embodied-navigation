@@ -12,11 +12,13 @@ from assessment import HeldOut
 
 
 class Native:
+    """按留出机位索引读取重载场景的渲染记录。"""
     def __init__(self, root, held):
         self.root = root
         self.index = {np.asarray(t).tobytes(): k for k, t in held.poses.items()}
 
     def image(self, pose):
+        """获取指定位姿下的重载图像和深度结果。"""
         key = self.index[pose.tobytes()]
         color = cv2.imread(str(self.root/(key+".png")))[:, :, ::-1].astype(np.float32)/255.
         z = cv2.imread(str(self.root/(key+"_z.png")), -1).astype(np.float32)*.001
@@ -24,6 +26,7 @@ class Native:
 
 
 def check(run, name, capture=None, asset=None):
+    """核验重建场景重新加载后的像素、几何与独立物件。"""
     asset = asset or run/"delivery"/name
     replay = run/"replay"/name
     capture = capture or run/"captures"/name.split("_")[0]

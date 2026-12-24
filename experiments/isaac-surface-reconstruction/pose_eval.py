@@ -14,6 +14,7 @@ from observations import Training
 
 
 def trajectory(estimate, truth):
+    """分开评估首帧对齐、整轨刚体对齐和相对运动误差。"""
     xyz, ref = estimate[:, :3, 3], truth[:, :3, 3]
     er, gr = estimate[:, :3, :3], truth[:, :3, :3]
     rotation, offset = align_umeyama_se3(xyz, ref)

@@ -33,6 +33,7 @@ def _appearance_error(first, later, displacement):
 class ControlledSceneTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        """准备固定几何、运动与可见域的共用场景。"""
         cls.samples = {
             name: list(scene.iter_scene(name))
             for name in ("static", "slow", "blank", "rotation", "occlusion")

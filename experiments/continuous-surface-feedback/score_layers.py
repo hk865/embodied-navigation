@@ -18,10 +18,12 @@ ENTRANCE = "MI_DoorEntrance_glass"
 
 
 def capture(source, visit):
+    """定位指定复访趟次的采集记录。"""
     return source/VISITS[visit]/"evaluation"/("synchronized" if visit == "A" else "first")
 
 
 def metrics(n, tp, total):
+    """按预测数、命中数和目标总数计算精确率与召回率。"""
     precision = tp/n if n else None
     recall = tp/total if total else None
     return dict(tp=tp, fp=n-tp, fn=total-tp, precision=precision, recall=recall,
@@ -30,6 +32,7 @@ def metrics(n, tp, total):
 
 def evaluate(source, run, name, visit, out, estimate=None, refocus=False, spacing=False, boundary=False, paths=False,
              native=False, repeat=False):
+    """在独立机位投影已冻结的分层预测，将未建目标计入漏检。"""
     if visit in name and (name, visit) != ("A", "A"):
         raise ValueError("禁止在含复访自身的联合图上算独立迁移成绩")
     folder = run/"models"/name

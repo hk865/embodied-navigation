@@ -26,6 +26,7 @@ def sample_times(stamps, targets):
 
 
 def freshness(stream, ns, raw, scheme):
+    """按选定时钟匹配同采样时刻的惯性事件，统计交付时效。"""
     inertial = align_events(stream, ns, scheme)
     anchor = sample_times(stream["imu"][:, 0], raw[:, 0].astype(np.int64))
     keep = anchor >= 0

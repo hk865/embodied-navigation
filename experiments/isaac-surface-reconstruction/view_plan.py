@@ -15,10 +15,12 @@ LASER = "runtime_assets/sensors/isaacsim_6_0_1_rc7/OS1_REV6_32ch10hz1024res.usd"
 
 
 def placement(asset, x, y, z=.001, turn=0., **style):
+    """给出资产在场景中的位置与转向。"""
     return dict(prim="/Root/" + asset, base=[x, y, z], turn=turn, **style)
 
 
 def pose(eye, target, split):
+    """按相机位置、注视点和数据划分登记机位。"""
     return dict(eye=np.round(eye, 7).tolist(), target=np.round(target, 7).tolist(), split=split)
 
 
@@ -254,6 +256,7 @@ def sector(asset):
 
 
 def plan(name):
+    """返回指定场景预先冻结的轨迹与空间范围。"""
     if name in ("chair", "dark"):
         scene = chair(name == "dark")
     elif name in ("desks", "aisle"):

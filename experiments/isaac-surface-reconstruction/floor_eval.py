@@ -20,6 +20,7 @@ def counts(target, found):
 
 
 def clear(grid):
+    """筛出高度在允许误差内且上方无占据的支撑格。"""
     return (np.abs(grid["height"]) <= .04) & ~grid["occupied"].any(2)
 
 
@@ -55,6 +56,7 @@ def compare(source, prediction):
 
 
 def read(path):
+    """读取碰撞查询网格与各落球的时间位置序列。"""
     summary = load_json(path/"audit.json")
     for name in ("grid", "positions"):
         if summary[name] != sha256_file(path/(name+".npz")):
@@ -85,6 +87,7 @@ def balls(truth, prediction, selection=slice(None)):
 
 
 def evaluate(root, experiments, training):
+    """用共同查点和落点比较不同地面的支撑与碰撞结果。"""
     source, control = read(root/"source")
     first = np.asarray(load_json(training)["anchor"])[:2, 3]
     start = first-np.asarray(load_json(root/"source"/"audit.json")["origin"])[:2]

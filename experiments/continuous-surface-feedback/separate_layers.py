@@ -80,6 +80,7 @@ def make_catalog(g, tracks, masks):
 
 
 def assemble(run, name):
+    """合并首交、虚像和拒判证据，保持占据状态独立。"""
     path = run/"models"/name
     revision = name+"-"+sha256_file(path/"physical.npz")
     g, light, tracks = (dict(np.load(path/(k+".npz"))) for k in ("support", "light", "tracks"))

@@ -20,12 +20,14 @@ BASE = 8
 
 
 class Refocus:
+    """在不同物距比较低频图像一致性，区分遮挡与纹理不足。"""
     def __init__(self, sweep):
         self.sweep = sweep
         self.rays = sweep.rig.rays(step=12)
         self.color = lru_cache(maxsize=24)(self.lowpass)
 
     def lowpass(self, i):
+        """读取第 i 帧并提取用于跨视角比较的低频颜色。"""
         train = self.sweep.train
         img = read_rgb(train.root, train.keys[i])
         # 平方根变换减小明暗区域的量纲差，在中灰附近近似每个码值一单位。
@@ -33,6 +35,7 @@ class Refocus:
         return 16.*np.sqrt(blurred+4.)
 
     def scan(self, i):
+        """沿候选物距搜索跨视角聚焦证据并保留拒判原因。"""
         s = self.sweep
         peers = neighbors(s.poses, i)
         if len(peers) < 3:
@@ -92,6 +95,7 @@ def pool_depth(tile, errors, valid):
 
 
 def evaluate(root, folder):
+    """汇总固定机位的低频重聚焦结果。"""
     cv2.setNumThreads(1)
     train = Training.open(root)
     g = dict(np.load(folder/"support.npz"))

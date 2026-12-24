@@ -6,6 +6,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class Returns:
+    """按发射时刻、通道和发射器配对的实收回波。"""
     nearest: np.ndarray
     farther: np.ndarray
     distance: np.ndarray

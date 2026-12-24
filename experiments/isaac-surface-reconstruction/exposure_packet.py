@@ -17,6 +17,7 @@ def camera_time(clock, reading):
 
 
 def render_clock(annotations):
+    """从同一次曝光的渲染标注中读取采样时钟。"""
     return camera_time(annotations["rpFabricTime"].get_data(),
                        annotations["IsaacReadSimulationTime"].get_data()["simulationTime"])
 

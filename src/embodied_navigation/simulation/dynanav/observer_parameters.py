@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class ObserverParameters:
+    """汇总观测进程的参数冲突、整扫交接、时间水位与归档预算。"""
     conflicts: list[str] = field(default_factory=list)
     handoff: bool = False
     watermark: bool = False

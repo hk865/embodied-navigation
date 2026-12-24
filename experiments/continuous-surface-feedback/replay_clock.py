@@ -8,11 +8,13 @@ from embodied_navigation.common.runtime_io import sha256_file
 
 
 class ReplayClock:
+    """在不改变事件顺序的前提下控制传感器回放节拍。"""
     def __init__(self, rate):
         self.rate = rate
         self.start = None
 
     def release(self, instant):
+        """等待指定事件的计划释放时刻并返回该时刻。"""
         now = time.perf_counter_ns()
         if self.start is None:
             self.origin, self.start = instant, now
@@ -32,6 +34,7 @@ class ArrivalTrace:
         self.rows = []
 
     def send(self, received, inertial):
+        """按记录或惯性节拍标记当前消息的计划和实际发送时刻。"""
         if inertial:
             self.elapsed += IMU_PERIOD_NS
         instant = self.elapsed if self.scheme == "imu" else received
@@ -39,15 +42,18 @@ class ArrivalTrace:
         self.begin = time.perf_counter_ns()
 
     def confirm(self):
+        """记录当前事件的确认时间并结束本次计时。"""
         self.rows.append((self.due, self.begin, time.perf_counter_ns()))
 
     def summarize(self, path, triggers):
+        """写出逐事件时序及其摘要，报告启动和传输时延。"""
         ns = np.asarray(self.rows, dtype=np.int64)-self.clock.start
         np.savez_compressed(path, events=ns)
         return dict(file=sha256_file(path), scheme=self.scheme, **timings(ns, triggers))
 
 
 def timings(ns, triggers):
+    """统计发送间隔、排队滞后及触发事件的响应时间。"""
     ids = np.asarray(triggers, dtype=np.int64)-1
     due, begin, done = ns[ids].T
     elapsed = (done-due)/1.e6

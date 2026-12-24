@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def build(prefix, patch, guard, out, jobs):
+    """在独立构建目录中叠加关联补丁，并记录所用原生前缀和约束选择器。"""
     base = prefix/"build"/"core"
     core = prefix/"source"/"third_party"/"fast_livo2"/"fast_livo2_core"
     flags = base/"CMakeFiles"/"fast_livo2_core.dir"/"flags.make"

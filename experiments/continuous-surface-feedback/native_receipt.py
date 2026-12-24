@@ -7,6 +7,7 @@ from embodied_navigation.common.runtime_io import load_json, sha256_file
 
 
 def decode(table):
+    """把原生状态表中的位置与四元数解码为逐帧刚体位姿。"""
     poses = np.repeat(np.eye(4)[None], len(table), axis=0)
     poses[:, :3, 3] = table[:, 9:12]
     poses[:, :3, :3] = Rotation.from_quat(table[:, 12:16]).as_matrix()
@@ -14,6 +15,7 @@ def decode(table):
 
 
 def validate(path):
+    """核对原生流的输入输出摘要并返回收据与状态表。"""
     receipt = load_json(path/"result.json")
     if receipt["sha256"] != sha256_file(path/"states.txt"):
         raise ValueError("原生状态与回放收据不符")

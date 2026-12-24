@@ -17,6 +17,7 @@ from visits import prior_files
 
 
 def trials(source, run, name):
+    """准备折边邻域不同锁定范围的几何对照。"""
     folder = run/"models"/name
     graph = dict(np.load(folder/"support.npz"))
     meta = load_json(folder/"physical.json")
@@ -35,6 +36,7 @@ def trials(source, run, name):
 
 
 def evaluate(source, run, name, visits):
+    """按几何邻域与事后材质分层汇总折边对照。"""
     models, boundary = trials(source, run, name)
     scene = source/"diagnostic"/"final_reference"
     labels = load_json(scene/"prims.json")["prims"]

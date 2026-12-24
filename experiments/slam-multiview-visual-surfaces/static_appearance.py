@@ -37,6 +37,7 @@ def predict(colors: np.ndarray, points: np.ndarray, sources: np.ndarray, times: 
 
 
 def image_statistics(errors: np.ndarray):
+    """按可见像素的颜色误差汇总画质。"""
     result = {}
     for name, e in zip(NAMES, errors):
         m = summary(e, np.ones(e.shape, bool))
@@ -47,6 +48,7 @@ def image_statistics(errors: np.ndarray):
 
 
 def gap(archive: Archive, start: int, cut: int, path: Path):
+    """在留出时窗比较固定激光面的纹理合并策略。"""
     base, _, _, views, xyz, ids, evidence = prepare(archive, start, cut)
     origins = np.stack([inverse_transform(v.frame.cam_from_local)[:3, 3] for v in views])
     stamps = np.array([v.frame.stamp for v in views])
@@ -74,6 +76,7 @@ def gap(archive: Archive, start: int, cut: int, path: Path):
 
 
 def main():
+    """读取观测档案并输出各个留出时窗的外观对照。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)

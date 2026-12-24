@@ -18,6 +18,7 @@ def unlit(tree):
 
 
 def package(binding, semantics, out, atlas=None, layers=None, assignment="supported"):
+    """将重建网格、图集和预测部件整理为可交付场景。"""
     from surface_mesh import load
 
     mesh = load(binding/"painted.npz")
@@ -52,6 +53,7 @@ def package(binding, semantics, out, atlas=None, layers=None, assignment="suppor
 
 
 def write_assets(points, triangles, uv, ids, names, out, source, base=None):
+    """按面归属导出带纹理的独立米制资产。"""
     import trimesh
     from PIL import Image
     from embodied_navigation.localization_mapping.semantic_mapping.offline_recon_assets._common import safe_entity_name
@@ -98,6 +100,7 @@ def write_assets(points, triangles, uv, ids, names, out, source, base=None):
 
 
 def make_material(stage):
+    """为导出场景创建纹理材质。"""
     from pxr import Sdf, UsdShade, Gf
 
     types = Sdf.ValueTypeNames
@@ -148,6 +151,7 @@ def primary_layer(out):
 
 
 def usd(out):
+    """把已整理的独立资产写入可重载的场景文件。"""
     from pxr import Sdf, Usd, UsdGeom, Vt, UsdShade, Gf
 
     info = load_json(out/"scene.json")

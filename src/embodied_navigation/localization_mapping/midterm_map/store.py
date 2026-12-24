@@ -101,6 +101,7 @@ class FrameCache:
 
     @property
     def current_bytes(self) -> int:
+        """返回帧缓存当前记账的总字节数。"""
         return self._current_bytes
 
     def set_pinned(self, frame_ids: Iterable[int]) -> None:
@@ -349,9 +350,11 @@ class MidtermSpatialMap:
         return self.ingest_raw_frame(frame)
 
     def get_frame(self, frame_id: int) -> RawRayFrame | None:
+        """按帧标识查找缓存记录，未命中时返回空值。"""
         return self._frames.get(int(frame_id))
 
     def get_surface(self, surface_id: int) -> SurfaceElement | None:
+        """按面元标识查找空间记录，未命中时返回空值。"""
         return self._surfaces.get(int(surface_id))
 
     def surfaces_in_cell(self, key: tuple[int, int, int]) -> tuple[SurfaceElement, ...]:
@@ -476,6 +479,7 @@ class MidtermSpatialMap:
         return ref
 
     def get_visual_patch(self, visual_point_id: int) -> VisualPatchRef | None:
+        """按视觉点标识查找关联图块，未命中时返回空值。"""
         return self._visuals.get(int(visual_point_id))
 
     def retire_surface(self, surface_id: int) -> tuple[int, ...]:

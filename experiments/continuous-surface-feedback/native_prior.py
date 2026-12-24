@@ -12,6 +12,7 @@ from visits import MAPS
 
 
 def export(run, name, out, geometry="laser", noise="measured"):
+    """将冻结图中的切平面、噪声和纹理支持范围导出给原生对照。"""
     folder = run/"models"/name
     meta, masks, _ = load_masks(folder, refocus=True, spacing=True, boundary=True)
     g = dict(np.load(folder/"support.npz"))

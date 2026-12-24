@@ -47,6 +47,7 @@ def sweep_alignment(frame, ticks):
 
 
 def publish(root, validation=None):
+    """只发布已通过采集完整性与留出隔离检查的索引。"""
     data = load_json(root / "manifest.json")
     config = load_json(root / "config.json")
     frames = data["frames"]

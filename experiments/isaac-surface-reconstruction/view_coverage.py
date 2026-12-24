@@ -100,6 +100,7 @@ def write_index(train, ids, output, meta):
 
 
 def prepare(args):
+    """在指定帧数预算内选择覆盖冻结激光网格的关键视角。"""
     train = Training.open(args.capture)
     poses = train.poses(args.poses)
     source = load_json(args.initial/"model.json")

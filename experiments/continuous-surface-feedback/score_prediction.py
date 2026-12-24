@@ -16,6 +16,7 @@ from visits import VISITS
 
 
 def metrics(distance, moving):
+    """分别汇总全程与行走时刻的位置误差。"""
     def rms(values):
         return float(np.sqrt(np.mean(np.square(values))))
     return dict(rms=rms(distance), moving=rms(distance[moving]), still=rms(distance[~moving]),
@@ -23,6 +24,7 @@ def metrics(distance, moving):
 
 
 def physical_reference(source, visit, tick):
+    """在指定物理步读取独立参考位姿。"""
     owner = source/VISITS[visit]
     movement = load_truth_stream(owner/"mission"/"capture"/"truth_scoring_stream.jsonl")
     mount = load_json(owner/"sensors"/"mount.json")
@@ -35,6 +37,7 @@ def physical_reference(source, visit, tick):
 
 
 def evaluate(source, run, visit, scheme):
+    """按物理时钟比较最新可用预测的时效与精度。"""
     root = run/"inside"/"pacing"/scheme/visit/"budget_fixed"
     owner = source/VISITS[visit]
     spec, raw = validate(root)

@@ -50,6 +50,7 @@ def split(mesh, g, tracks, spacing):
 
 
 def evaluate(folder):
+    """在三角网格边界上截断与局部视差不相容的第二层传播。"""
     mesh = load(folder/"physical.npz")
     graph, tracks, spacing = (dict(np.load(folder/(k+".npz"))) for k in ("support", "tracks", "spacing"))
     result = split(mesh, graph, tracks, spacing)

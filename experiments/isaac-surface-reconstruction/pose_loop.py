@@ -31,11 +31,13 @@ def register(source, target, prediction, coarse):
 
 
 def summarize(result, a, b):
+    """记录配准两端帧号、变换、重合率与残差。"""
     return dict(a=a, b=b, fitness=float(result.fitness), rms=float(result.rmse_m),
                 converged=bool(result.converged), T=result.T_target_source.tolist())
 
 
 def make_graph(initial, chain, extra):
+    """用顺序里程计和额外回访边构造位姿图。"""
     graph = PoseGraph(cauchy_scale=6.)
     for i, pose in enumerate(initial):
         graph.add_node(i, pose)
@@ -70,11 +72,13 @@ def match(first, second):
 
 
 def consistent(prediction, result):
+    """按配准质量与相对预测的位姿偏差复核候选边。"""
     distance, angle = pose_difference(prediction, result.T_target_source)
     return result.fitness > .47 and result.rmse_m < .055 and distance < .15 and angle < .09
 
 
 def solve(train, out):
+    """计算顺序里程计，复核回访边并输出各阶段轨迹。"""
     def dump(name, sequence):
         atomic_write_json(out / (name+".json"), {k: p.tolist() for k, p in zip(train.keys, sequence)})
 

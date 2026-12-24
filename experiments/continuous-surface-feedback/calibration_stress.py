@@ -14,6 +14,7 @@ from visual_support import aggregate
 
 
 def variants():
+    """枚举两段图像共同使用的相机标定扰动。"""
     yield "nominal", (0., 0., 0.)
     for i, (field, steps) in enumerate((("z_mm", (1, 5, 15)), ("yaw_mdeg", (25, 250, 1000)), ("focal_permille", (1, 5, 10)))):
         for step in steps:
@@ -49,6 +50,7 @@ def calibrated(body, rig, z_mm, yaw_mdeg, focal_permille):
 
 
 def trial(model, dest, name, recovery=None):
+    """按指定标定重新提取图像证据，记录恢复前后的对照材料。"""
     folder = model/"models"/"offsets"
     raw = model/"input" if recovery is None else dest/"focal_permille+5"
     info, layers, _ = load_masks(folder, False)

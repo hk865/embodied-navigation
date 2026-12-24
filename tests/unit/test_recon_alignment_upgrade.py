@@ -1,4 +1,4 @@
-"""Geometry regressions for gravity-locked offline prototype alignment."""
+"""检验锁定重力方向的离线原型几何配准。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from embodied_navigation.localization_mapping.semantic_mapping.offline_recon_eva
 
 
 class TestAlignmentUpgrade(unittest.TestCase):
+    """比较规范几何对齐与实测约束的回归结果。"""
     def setUp(self):
+        """构造固定的规范几何和可见观测。"""
         self.box = _make_box_mesh((0, 0, 0), (1, 1, 1))
 
     def test_projected_seven_parameter_jacobian(self):
@@ -84,8 +86,8 @@ class TestAlignmentUpgrade(unittest.TestCase):
                 patch.object(align, "cKDTree", wraps=align.cKDTree) as sample_trees:
             result = solver.align(canonical_mesh=self.box, measured_points_world=measured, init_yaw_rad=angle)
         build.assert_called_once()
-        self.assertEqual(sample_trees.call_count, 2)  # canonical samples and fixed observations
-        # A cube permits four equivalent quarter-turn representations.
+        self.assertEqual(sample_trees.call_count, 2)  # 规范坐标系中的样本与固定观测。
+        # 正方体允许四种相差四分之一圈的等效表示。
         delta = result.yaw_rad - angle
         expected = scale if abs(np.cos(delta)) > .5 else scale[[1, 0, 2]]
         np.testing.assert_allclose(result.scale_xyz, expected, atol=1e-8)

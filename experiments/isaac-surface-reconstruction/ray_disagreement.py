@@ -15,6 +15,7 @@ from surface_mesh import FirstReturn, load
 
 
 def evaluate(capture, mesh):
+    """按视锥、入射方向和遮挡拆分激光与深度评测差异。"""
     held = HeldOut(capture, 1)
     index = {v: k.split("/")[2] if k.startswith("/Root/") else "unknown"
              for k, v in load_json(capture/"labels.json").items()}

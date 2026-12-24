@@ -44,6 +44,7 @@ def brightness(probe, step=4):
 
 
 def collect(source, run, name):
+    """收集冻结地图的可见视角、纹理图块和视差观测。"""
     root, _ = prior_files(source, name)
     aggregate(root, run/"models"/name, name)
 
@@ -60,6 +61,7 @@ def concatenate_tracks(parts):
 
 
 def aggregate(root, folder, name):
+    """按物理面片汇总跨视角视觉证据。"""
     cv2.setNumThreads(1)
     train = Training.open(root)
     with np.load(folder/"support.npz") as raw:

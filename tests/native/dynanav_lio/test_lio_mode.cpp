@@ -1,4 +1,4 @@
-// Native adapter checks only: no simulator, camera service or sensor publisher.
+// 只核对原生适配器，无需仿真器、相机服务或传感器发布进程。
 #include <fast_livo2_core/core/LIVMapper.h>
 #include <image_transport/image_transport.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -24,7 +24,7 @@ rclcpp::NodeOptions options(bool opt_in, int init_frames = 30) {
         {"extrin_calib.extrinsic_T", std::vector<double>{0., 0., 0.}},
         {"extrin_calib.extrinsic_R", std::vector<double>{1., 0., 0., 0., 1., 0., 0., 0., 1.}},
     };
-    // Deliberately omit the parameter in the default-rejection case.
+    // 默认拒绝用例特意省略此参数。
     if (opt_in)
         parameters.emplace_back("common.allow_lio_only", true);
     value.parameter_overrides(parameters);
@@ -52,9 +52,9 @@ PointCloudXYZI::Ptr cloud(size_t count) {
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     try {
-        // Deterministic regression for camera-free construction: allocator-zeroed
-        // memory used to hide visual_submap's indeterminate pointer. Placement
-        // construction must establish empty ownership even in nonzero storage.
+        // 在无相机构造用例中，分配器清零曾掩盖 visual_submap 指针未初始化的问题。
+        // 在非零缓冲区上原位构造对象，
+        // 验证构造函数能独立建立空的所有权状态。
         alignas(VIOManager) unsigned char storage[sizeof(VIOManager)];
         std::memset(storage, 0xA5, sizeof(storage));
         auto *uninitialized_visual = new (storage) VIOManager();
@@ -92,8 +92,8 @@ int main(int argc, char **argv) {
                 mapper.imu_buffer.push_back(imu(time));
             mapper.last_timestamp_imu = 1.1;
             LidarMeasureGroup measures;
-            // The sparse pop must obey the same buffer mutex as ingress and
-            // the normal whole-frame pop. Hold it while the consumer enters.
+            // 稀疏取帧必须与入队、常规整帧取出共用同一把缓冲区互斥锁。
+            // 消费者进入时保持持锁，验证该约束。
             mapper.mtx_buffer.lock();
             auto synced = std::async(std::launch::async, [&] { return mapper.sync_packages(measures); });
             const bool waited = synced.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;

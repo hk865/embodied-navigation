@@ -45,6 +45,7 @@ def parallax_gap(rows, depth_change, residual, valid):
 
 
 class NearLayer:
+    """以激光前层为基准量测贴近表面的第二层视差。"""
     def __init__(self, root, folder, graph):
         self.train = Training.open(root)
         self.poses = self.train.poses(root/"photo.json")
@@ -59,6 +60,7 @@ class NearLayer:
         self.rays = rig.rays(2)
 
     def frame(self, i):
+        """读取近层匹配所需的指定视角数据。"""
         rgb = read_rgb(self.train.root, self.train.keys[i])
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         z, face, _ = self.bvh.cast(self.poses[i], self.rays)
@@ -67,6 +69,7 @@ class NearLayer:
         return PatchView(i, gray, inverse_transform(self.poses[i]), depth), layer
 
     def compare(self, tracks, ids, peers=None):
+        """在共视帧间比较同组轨迹的亚像素位移。"""
         i = int(tracks["frame"][ids[0]])
         pts, uv, tile = (tracks[k][ids] for k in ("x", "uv", "tile"))
         source = self.view(i)[0].gray
@@ -91,6 +94,7 @@ class NearLayer:
 
 
 def second_layer(g, tracks, ids, table, masks):
+    """从多视角轨迹估计第二层相对前层的有符号间距。"""
     tile, sheet = tracks["tile"][ids], g["sheet"]
     groups = sheet[tile]
     observed = table["measured"]
@@ -112,6 +116,7 @@ def second_layer(g, tracks, ids, table, masks):
 
 
 def evaluate(root, folder):
+    """封存近层间距、负间距对照和有效支持范围。"""
     cv2.setNumThreads(1)
     graph = dict(np.load(folder/"support.npz"))
     masks = dict(np.load(folder/"layers.npz"))

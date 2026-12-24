@@ -133,6 +133,7 @@ def restrict_paths(g, table, tracks, spacing):
 
 
 def evaluate(root, folder, echoes=None):
+    """比较反射路径与透射层解释，有第二槽时再核对双回波支持。"""
     receipt, evidence, _ = load_masks(folder, False, True, True)
     if load_json(folder/"visual.json")["tracks"] != sha256_file(folder/"tracks.npz"):
         raise ValueError("匹配记录与图层版本不对应")

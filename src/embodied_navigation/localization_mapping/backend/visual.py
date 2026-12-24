@@ -373,8 +373,8 @@ def verify_visual(
     final_mask = np.linalg.norm(transform_points(T, a) - b, axis=1) < inlier_m
     if int(final_mask.sum()) < min_inliers:
         return VisualResult("geometry_rejected", matches=len(a), inliers=int(final_mask.sum()))
-    # Deduplicate by 1 mm quantized 3D correspondence pair so multiple pixel features
-    # bound to the same LiDAR return cannot inflate inlier count or geometric spread.
+    # 按毫米量化的三维对应点对去重，避免同一激光回波上的多个像素特征
+    # 虚增内点数量和几何分布范围。
     a_in = a[final_mask]
     b_in = b[final_mask]
     _, uniq_idx = np.unique(

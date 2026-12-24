@@ -55,11 +55,13 @@ def score_region(histogram, seen, names):
 
 
 def accumulate(table, reference, prediction):
+    """按共享评测区域累积预测与参考的命中统计。"""
     pair = reference * table.shape[1] + prediction
     table += np.bincount(pair, minlength=table.size).reshape(table.shape)
 
 
 def evaluate(capture, mesh, regions, faces=None):
+    """核对支撑面分区对空目标误收和已有实例遮挡的影响。"""
     held = HeldOut(capture, 1)
     items = load_json(regions)
     if items["mesh"] != sha256_file(mesh):

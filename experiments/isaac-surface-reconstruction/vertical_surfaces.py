@@ -92,6 +92,7 @@ def integrate(base, extra, panels):
 
 
 def build(args):
+    """从多次扫描提取重复立面，分开记录薄结构与缺测补充。"""
     train = Training.open(args.capture)
     poses = train.poses(args.poses)
     all_pts = []

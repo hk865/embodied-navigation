@@ -18,6 +18,7 @@ finally:
 
 
 class ReferenceLayers(unittest.TestCase):
+    """检查参考深度分层时的首交、背景与漏射判定。"""
     def test_miss_on_selected_last_face_never_classifies_as_glass(self):
         scene = layers.Reference.__new__(layers.Reference)
         scene.selected = np.array([False, True])

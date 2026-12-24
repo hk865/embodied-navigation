@@ -63,6 +63,7 @@ def cross(training, poses, pitch):
 
 
 def run(capture, poses, dest, pitch):
+    """使用独立扫描测量平面精化后的残余错位。"""
     training = Training.open(capture)
     result, report = cross(training, training.poses(poses), pitch)
     atomic_write_json(dest, {k: p.tolist() for k, p in zip(training.keys, result)})

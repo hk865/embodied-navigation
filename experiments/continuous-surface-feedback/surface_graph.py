@@ -21,11 +21,13 @@ def links(faces, size):
 
 
 def partition(size, i, j):
+    """按共边邻接关系计算各面元的连通分量编号。"""
     adjacency = coo_matrix((np.ones(len(i), np.uint8), (i, j)), shape=(size, size))
     return connected_components(adjacency, directed=False)[1]
 
 
 def sums(ids, values, count):
+    """按所属面片对标量或向量逐列累加。"""
     if values.ndim == 1:
         return np.bincount(ids, values, minlength=count)
     return np.column_stack([np.bincount(ids, col, minlength=count) for col in values.T])
@@ -33,6 +35,7 @@ def sums(ids, values, count):
 
 @dataclass(frozen=True)
 class Charts:
+    """跨体素面片的连通分区、邻接、面积与局部几何。"""
     tile: np.ndarray
     sheet: np.ndarray
     neighbors: np.ndarray

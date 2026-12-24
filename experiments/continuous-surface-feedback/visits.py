@@ -10,12 +10,14 @@ MAPS = dict(A=("replication", "fusion"), ABC=("extension", "triple"))
 
 
 def prior_files(source: Path, name: str):
+    """返回指定历史地图的勘测目录和精化模型路径。"""
     visit, group = MAPS[name]
     root = source/visit
     return root/"survey"/group, root/"models"/group/"fit"/"refined.npz"
 
 
 def visit_key(key):
+    """将复访标识解析为对应建图趟次与查询键。"""
     if "_" in key:
         i, key = key.split("_")
         return tuple(VISITS)[int(i)], key

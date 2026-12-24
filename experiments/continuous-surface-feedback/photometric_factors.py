@@ -25,6 +25,7 @@ def reprojection_rows(points, T_body_camera, focal):
 
 
 class PatchLibrary:
+    """按冻结图的物理面层索引可用于重投影的历史图块。"""
     def __init__(self, surface, folder, intrinsics):
         self.surface = surface
         self.folder = folder
@@ -49,6 +50,7 @@ class PatchLibrary:
         self.count = np.bincount(self.catalog["frame"][self.catalog["valid"]], minlength=len(self.poses))
 
     def image(self, i):
+        """读取指定历史图像供图块匹配。"""
         return cv2.imread(str(self.train.root/"rgb"/(self.train.keys[i]+".png")), cv2.IMREAD_GRAYSCALE)
 
     def screen(self):
@@ -67,6 +69,7 @@ class PatchLibrary:
         return self.clear
 
     def closest(self, camera, clean):
+        """在满足面层条件的历史观测中查找邻近视角。"""
         d = np.linalg.norm(self.poses[:, :3, 3]-camera[:3, 3], axis=1)
         orientation = np.einsum("ijk,jk->i", self.poses[:, :3, :3], camera[:3, :3])
         count = self.count if clean == "confirmed" else np.diff(self.starts)
@@ -76,6 +79,7 @@ class PatchLibrary:
         return int(np.argmin(np.where(valid, d+2.*(3.-orientation), np.inf)))
 
     def observations(self, obs, pose, clean, radius=4.):
+        """按给定位姿提取有锚点的图块对应，并限制搜索半径。"""
         camera = pose @ obs.T_body_camera
         i = self.closest(camera, clean)
         if i is None or obs.image is None:

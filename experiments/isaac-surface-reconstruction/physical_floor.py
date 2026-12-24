@@ -99,6 +99,7 @@ def write_layer(asset, mesh, filename):
 
 
 def prepare(app, args, ctx):
+    """在独立场景加载待测地面与物理查询装置。"""
     from pxr import UsdGeom, UsdPhysics
 
     info = load_json(args.asset/"scene.json")
@@ -171,6 +172,7 @@ def query_grid(scene):
 
 
 def run(app, args):
+    """执行地面支撑和静态碰撞查询并保存结果。"""
     import omni.physx
     import omni.timeline
     import omni.usd

@@ -20,12 +20,14 @@ from embodied_navigation.simulation.dynanav.capture.lidar import COMPLETE_SCAN_P
 
 
 def rows(path):
+    """按记录顺序逐行读取采集事件。"""
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             yield json.loads(line)
 
 
 def compare(estimate, target):
+    """用毫米统计估计位置相对参考位置的误差。"""
     diff = np.linalg.norm(estimate[:, :3, 3]-target[:, :3, 3], axis=1)
     delta = estimate[:, :3, :3] @ target[:, :3, :3].transpose(0, 2, 1)
     angle = np.degrees(Rotation.from_matrix(delta).magnitude())
@@ -55,6 +57,7 @@ def physical_summary(capture, base, body):
 
 
 def verify_packets(capture, sensors):
+    """核对采集端与解包端的扫描覆盖并返回扫描数。"""
     scans = load_json(sensors/"scans.json")
     expected = list(rows(capture/"rtx_lidar_frames.jsonl"))
     if len(scans) != len(expected):
@@ -72,6 +75,7 @@ def verify_packets(capture, sensors):
 
 
 def inspect(mission, sensors, survey, out, phase):
+    """从独立参考通道审计回环、配对时刻和位姿误差。"""
     c = mission/"capture"
     out.mkdir(parents=True, exist_ok=True)
     dat = dict(np.load(survey/"stream.npz"))

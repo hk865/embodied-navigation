@@ -31,6 +31,7 @@ def checked_file(path: Path, expected: str) -> Path:
 
 
 def stats_ms(samples) -> dict:
+    """把单次处理耗时汇总为毫秒统计。"""
     return dict(mean=float(np.mean(samples)), p95=float(np.percentile(samples, 95)), max=float(max(samples)))
 
 

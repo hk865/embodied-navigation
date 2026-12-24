@@ -15,6 +15,7 @@ from surface_mesh import FirstReturn, load
 
 
 def panel_names(scene):
+    """从评分场景读取面板及敞口的标识。"""
     fields = list(scene["order"])
     if "split" in fields:
         fields[fields.index("split")] = "split_clear"
@@ -77,6 +78,7 @@ def layer_statistics(path, graph, matches, truth):
 
 
 def evaluate(folder, model, name, out, full=False, refocus=False, spacing=False, boundary=False, paths=False, repeat=False):
+    """按留出像素与光束的完整分母评估台架分层预测。"""
     path = model/"models"/name
     receipt, evidence, methods = load_masks(path, refocus, spacing, boundary, paths, repeat)
     data = dict(np.load(path/"support.npz"))
