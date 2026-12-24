@@ -1,4 +1,4 @@
-"""Transport fixtures: real worker/planner; fake ROS/process ownership only."""
+"""用真实工作进程与规划器检验传输预算，仅替代 ROS 与进程管理接口。"""
 from contextlib import ExitStack
 import copy
 import json
@@ -19,14 +19,16 @@ REPO = Path(worker.__file__).resolve().parents[4]
 
 
 def sparse_multilayer_points(width=938, height=808):
-    # 600 measured patch points across 4 disjoint heights and one remote return.
-    # The remote return expands observed bounds but cannot invent support.
+    """生成四层局部观测与一个扩大边界的远端回波。"""
+    # 构造分布在四个不同高度的六百个实测点和一个远端回波。
+    # 远端回波只扩大观测范围，不能凭空添加地面支撑。
     points = [[(x+.5)*.15, (y+.5)*.15, float(z)]
               for z in range(4) for y in range(5) for x in range(30)]
     return np.asarray(points + [[(width-.5)*.15, (height-.5)*.15, 0.]])
 
 
 def build_native(directory):
+    """在隔离目录中构建预算验收使用的原生程序。"""
     for command in (["cmake", "-S", str(REPO / 'third_party/pct'), "-B", str(directory),
                      "-DCMAKE_BUILD_TYPE=Release"],
                     ["cmake", "--build", str(directory), "--parallel", "2"]):
@@ -35,7 +37,9 @@ def build_native(directory):
 
 
 class BudgetWorkerRig(WorkerRig):
+    """记录预算参数传递和实际规划调用的测试装置。"""
     def observe(self, source=10.5, position=(0., 0., .4)):
+        """写入指定定位来源和位置的观测状态。"""
         message = Odometry()
         message.header = header(source)
         message.pose.pose.position = point(*position)
@@ -50,10 +54,11 @@ class BudgetWorkerRig(WorkerRig):
         return message
 
     def execute(self, binary, extra_cli=(), *, legacy=False):
+        """通过给定入口和附加参数执行一次预算检查。"""
         self.constructed, self.kwargs, self.frozen_at_construction = [], [], []
 
         def planner(*args, **kwargs):
-            # Spy calls the unmodified constructor and the resulting real plan().
+            # 记录参数后仍调用原构造器和真实的规划函数。
             self.frozen_at_construction.append(json.loads(
                 (self.mailbox / 'planner_worker_parameters.json').read_text()))
             self.kwargs.append(kwargs)
@@ -117,6 +122,7 @@ def prepare_launcher_fixture(directory):
     isaac_py = isaac_stub / 'python.sh'
     isaac_py.write_text('#!/usr/bin/env bash\nexit 0\n')
     isaac_py.chmod(0o755)
+    shutil.copytree(REPO / 'scripts/dynanav', root / 'scripts/dynanav')
     launcher = (REPO / 'scripts/run_dynanav_native_exploration.sh').read_text()
     for old in ('/tmp/embodied-navigation-isaac-exclusive.lock',
                 '/tmp/embodied-navigation-native-exploration-current'):
@@ -165,8 +171,8 @@ elif args and args[0] == '-m':
         (save_dir / 'map.json').write_text('{"schema":"embodied_navigation_map/v1","keyframes":[]}\\n')
 elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in args)
       or (args and args[0] == 'scripts/run_dynanav_pct_scan.py' and '--build-only' not in args)):
-    # Runtime sidecars stay alive until the launcher's owned-process cleanup,
-    # as their real counterparts do. Build-only and capture remain finite.
+    # 模拟的常驻进程持续到启动器执行清理，与真实运行一致。
+    # 只构建与采集路径仍会自行结束。
     import signal
     while True:
         signal.pause()
@@ -179,8 +185,8 @@ elif ((args and args[0] == 'scripts/explore_waypoint_client.py' and 'map' in arg
 pgrep() { return 1; }
 flock() { return 0; }
 python3() {
-    # Background shell functions otherwise hide the real sidecar behind a
-    # wrapper PID, unlike the real external command used by the launcher.
+    # 后台函数会额外包裹一层进程，
+    # 此处直接替换外壳进程，使启动器持有真实子进程号。
     if ((BASH_SUBSHELL > 0)); then exec /usr/bin/python3 "$ACCEPTANCE_TRANSPORT" "$@"; fi
     command /usr/bin/python3 "$ACCEPTANCE_TRANSPORT" "$@"
 }

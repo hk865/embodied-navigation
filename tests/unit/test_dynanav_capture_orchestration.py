@@ -1,11 +1,6 @@
-"""Orchestration-level checks for the split DynaNav capture entry.
+"""运行真实的采集编排函数，用替身隔离仿真、消息和视频依赖。
 
-These tests run the real ``capture_go2_rgbd.run_capture`` orchestration with fake
-SDK/ROS/PIL/physics dependencies (zero or one physics step). They do not start
-Isaac Sim, ROS, a model, a GPU or ffmpeg; they exist because the responsibility
-split moved ownership/cleanup into explicit objects, where a missing binding or
-a cleanup error can only be caught by executing the real orchestration.
-"""
+检查资源绑定、退出顺序和失败收据，确保清理异常不会覆盖首个故障。"""
 
 import contextlib
 import json
@@ -26,11 +21,11 @@ import embodied_navigation.simulation.dynanav.capture_go2_rgbd as entry
 
 
 class SentinelError(RuntimeError):
-    """Primary failure injected into the fake first tick."""
+    """注入首个模拟物理步的主异常。"""
 
 
 class _NumpyVector:
-    """Minimal ``.numpy()`` wrapper matching the SDK return values."""
+    """模拟开发包返回对象到数组的最小转换接口。"""
 
     def __init__(self, values):
         self._values = np.asarray(values, dtype=float)
@@ -40,7 +35,7 @@ class _NumpyVector:
 
 
 class FakeReceipts:
-    """Receipts whose forced save fails; normal throttled saves are no-ops."""
+    """模拟强制保存失败和常规节流保存。"""
 
     def __init__(self, output, experiment, gt_diagnostic, slam_control):
         self.output = output
@@ -48,33 +43,40 @@ class FakeReceipts:
         self.force_failures = 0
 
     def save(self, force=False):
+        """在强制写入时触发预设故障。"""
         if force:
             self.force_failures += 1
             raise OSError("receipt write failed")
 
     def journal(self, name, payload):
+        """提供测试所需的日志写入接口。"""
         return None
 
     def close_journals(self):
+        """模拟关闭日志流。"""
         return None
 
 
 class FakeApp:
+    """记录仿真应用的结束与关闭请求。"""
     def __init__(self):
         self.close_calls = []
         self.stop_calls = 0
         self.close_error = None
 
     def finish(self):
+        """模拟应用结束。"""
         self.stop_calls += 1
 
     def close(self, exit_code=None):
+        """记录应用收到的退出码。"""
         self.close_calls.append(exit_code)
         if self.close_error is not None:
             raise self.close_error
 
 
 class FakeCameraRig:
+    """提供编排测试所需的相机句柄。"""
     def __init__(self):
         self.theta = 0.0
         self.mount = np.array([0.10, 0.0, 0.20])
@@ -82,6 +84,7 @@ class FakeCameraRig:
 
 
 class FakeContactMonitor:
+    """模拟接触监测器的安装与步进。"""
     def __init__(self):
         self.contact_state = [0, 0, 0, 0, 0]
         self.contact_events = []
@@ -90,13 +93,16 @@ class FakeContactMonitor:
         self.callback_count = 0
 
     def install(self, stage):
+        """模拟将接触监测器安装到场景。"""
         return None
 
     def begin_step(self):
+        """标记接触监测进入下一物理步。"""
         return None
 
 
 class FakeVideo:
+    """记录视频资源的写入和关闭过程。"""
     def __init__(self):
         self.frames = 0
         self.returncode = 0
@@ -104,15 +110,18 @@ class FakeVideo:
         self.close_error = None
 
     def write(self, *args, **kwargs):
+        """模拟接收视频帧。"""
         self.frames += 1
 
     def close(self, timeout=15):
+        """记录编码器关闭请求并按用例注入故障。"""
         self.close_calls.append(timeout)
         if self.close_error is not None:
             raise self.close_error
 
 
 class FakeRos:
+    """提供采集测试所需的消息接口。"""
     def __init__(self):
         self.published = {"rgb": 0}
         self.latest_odom = [None]
@@ -121,27 +130,34 @@ class FakeRos:
         self.spin_calls = 0
 
     def destroy(self):
+        """模拟销毁消息节点。"""
         self.destroy_calls += 1
 
     def spin_once(self, timeout_sec=0.0):
+        """模拟处理一次消息回调。"""
         self.spin_calls += 1
 
     def publish_imu_and_clock(self, *args):
+        """接收编排层的惯性与时钟发布请求。"""
         return None
 
 
 class FakeArt:
+    """提供关节读回接口的机体替身。"""
     def __init__(self):
         self.dof_names = [f"joint_{index}" for index in range(12)]
 
     def get_dof_positions(self):
+        """返回测试关节位置。"""
         return _NumpyVector([np.zeros(12)])
 
     def get_dof_velocities(self):
+        """返回测试关节速度。"""
         return _NumpyVector([np.zeros(12)])
 
 
 class FakeMeasurement:
+    """提供单次物理步的最小测量集合。"""
     def __init__(self):
         self.tau = np.zeros(12)
         self.it = 0.001
@@ -155,7 +171,7 @@ class FakeMeasurement:
 
 
 class FakeStepper:
-    """Fake stepper; appends an IMU row like the real one, then may fail."""
+    """模拟追加惯性记录后可能失败的物理步进器。"""
 
     def __init__(self, measurement, step_error=None, fail_after_step=False):
         self.measurement = measurement
@@ -165,6 +181,7 @@ class FakeStepper:
         self.kwargs = {}
 
     def step(self, *, iteration, tau, q, qd, contact_state, sensor_rows):
+        """产生当前步的测量或抛出指定主异常。"""
         self.calls.append(iteration)
         self.measurement.previous_completed_tau = np.zeros(12)
         sensor_rows.append({"time": self.measurement.actual_time})
@@ -176,33 +193,39 @@ class FakeStepper:
 
 
 class FakeControl:
+    """模拟控制周期、惯性观测和终止判定。"""
     def __init__(self, **kwargs):
         self.tick_calls = []
         self.observe_calls = []
         self.terminate = False
 
     def tick(self, **kwargs):
+        """执行一次模拟控制周期。"""
         self.tick_calls.append(kwargs["iteration"])
 
     def observe_imu(self, reading):
+        """接收当前惯性样本。"""
         self.observe_calls.append(reading)
 
     def check_termination(self, **kwargs):
+        """返回测试设定的终止状态。"""
         return self.terminate
 
 
 class FakeStream:
+    """提供帧处理接口的传感器流替身。"""
     def __init__(self, **kwargs):
         self.video_frames = 0
         self.rgb_frames_acquired = 0
         self.process_calls = 0
 
     def process(self, **kwargs):
+        """模拟本次图像与点云处理。"""
         self.process_calls += 1
 
 
 class Fakes:
-    """Fresh fake dependency graph for one orchestration run."""
+    """为每次采集编排测试创建独立的替身依赖。"""
 
     def __init__(self):
         self.app = FakeApp()
@@ -222,7 +245,7 @@ class Fakes:
 
 @contextlib.contextmanager
 def fake_dependencies(fakes, stepper_class=None):
-    """Patch every SDK/ROS/PIL factory called by ``run_capture``."""
+    """替换采集编排所调用的仿真、消息与图像工厂。"""
     if stepper_class is None:
         stepper_class = lambda **kwargs: fakes.stepper
 
@@ -284,7 +307,7 @@ def fake_dependencies(fakes, stepper_class=None):
 
 @contextlib.contextmanager
 def isaac_simulation_manager_stub():
-    """Provide only the one Isaac symbol the orchestration imports directly."""
+    """只提供编排代码直接导入的仿真管理接口。"""
     created = [
         name
         for name in ("isaacsim", "isaacsim.core", "isaacsim.core.simulation_manager")
@@ -318,6 +341,7 @@ def isaac_simulation_manager_stub():
 
 class CaptureOrchestrationTests(unittest.TestCase):
     def run_capture(self, fakes, steps, stepper_class=None, receipts_class=None):
+        """用指定的依赖、步数和收据实现运行采集编排。"""
         temporary = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, temporary, True)
         output = Path(temporary) / "run"
@@ -337,6 +361,7 @@ class CaptureOrchestrationTests(unittest.TestCase):
         return output, temporary
 
     def receipt(self, output):
+        """读回指定测试输出中的最终收据。"""
         return json.loads((output / "result.json").read_text())
 
     def test_zero_step_normal_path_uses_real_stepper_signature_and_cleans_up(self):
@@ -382,9 +407,9 @@ class CaptureOrchestrationTests(unittest.TestCase):
         with self.assertRaises(SentinelError) as caught:
             self.run_capture(fakes, 1)
         self.assertIs(caught.exception, sentinel)
-        # The temp dir is gone after the context; inspect the fake calls and the
-        # receipt through a retained path instead (run_capture returns output).
-        # Re-run is unnecessary: assert cleanup happened without masking.
+        # 退出上下文后临时目录会消失，
+        # 通过仍持有的替身调用记录和收据核对退出情况。
+        # 直接确认清理完成且没有掩盖首个异常。
         self.assertEqual(fakes.video.close_calls, [10])
         self.assertEqual(fakes.ros.destroy_calls, 1)
         self.assertEqual(fakes.app.close_calls, [1])
@@ -441,7 +466,7 @@ class CaptureOrchestrationTests(unittest.TestCase):
         cleanup = "\n".join(result["failure_cleanup_errors"])
         self.assertIn("video", cleanup)
         self.assertIn("app_close", cleanup)
-        # Every owned resource is still attempted even after an earlier failure.
+        # 即使先前的清理失败，仍要尝试释放其余自有资源。
         self.assertEqual(fakes.ros.destroy_calls, 1)
         self.assertEqual(fakes.app.close_calls, [1])
         self.assertEqual(fakes.video.close_calls, [10])
@@ -579,8 +604,9 @@ class PublishTraceTests(unittest.TestCase):
     @contextlib.contextmanager
     def ros(
         self, enabled, journal, *, frontend="/dynanav/lidar_perception_filtered",
-        reliable=False, shutdown_receipt=None, experiment=None,
+        reliable=False, shutdown_receipt=None, experiment=None, recording_receipt=None,
     ):
+        """在隔离的 ROS 替身上核对发布者的实参和采集收据。"""
         from embodied_navigation.simulation.dynanav.capture.ros_interface import create_ros_interface
 
         class Message:
@@ -592,6 +618,7 @@ class PublishTraceTests(unittest.TestCase):
         publishers = {}
         def publisher(kind, topic, qos):
             writer = unittest.mock.Mock(topic_name=topic)
+            writer.source_qos = qos
             writer.get_subscription_count.return_value = 0
             publishers[topic] = writer
             return writer
@@ -606,7 +633,7 @@ class PublishTraceTests(unittest.TestCase):
             "geometry_msgs.msg": {"TwistStamped": Message},
             "nav_msgs.msg": {"Odometry": Message},
             "rclpy.qos": {
-                "qos_profile_sensor_data": object(),
+                "qos_profile_sensor_data": types.SimpleNamespace(depth=5, reliability=2),
                 "QoSProfile": types.SimpleNamespace,
                 "ReliabilityPolicy": types.SimpleNamespace(RELIABLE=1),
             },
@@ -630,7 +657,34 @@ class PublishTraceTests(unittest.TestCase):
             yield create_ros_interface(
                 {"lidar_frontend_topic": frontend, **(experiment or {})},
                 object(), None, journal=journal, shutdown_receipt=shutdown_receipt,
+                recording_receipt=recording_receipt,
             ), publishers
+
+    def test_frozen_writer_policy_wins_and_matches_receipt(self):
+        for configured, depth in ((True, 128), (False, 5)):
+            receipt = {}
+            with self.subTest(configured=configured), self.ros(
+                "0", None, reliable=not configured,
+                experiment={"reliable_source_writers": configured}, recording_receipt=receipt,
+            ) as (_, publishers):
+                self.assertIs(receipt["reliable_source_writers"], configured)
+                self.assertEqual(receipt["source_history_depth"], depth)
+                for topic in ("/dynanav/imu", "/dynanav/camera", "/dynanav/lidar_filtered"):
+                    qos = publishers[topic].source_qos
+                    self.assertEqual(qos.depth, depth)
+                    self.assertEqual(qos.reliability, 1 if configured else 2)
+
+    def test_malformed_writer_policy_and_frozen_duration(self):
+        from embodied_navigation.simulation.dynanav.capture.ros_interface import reliable_source_writers
+        from embodied_navigation.simulation.dynanav.capture_go2_rgbd import capture_steps
+
+        with self.assertRaises(ValueError):
+            reliable_source_writers({"reliable_source_writers": "false"})
+        with unittest.mock.patch.dict(os.environ, {"PROBE_STEPS": "1"}):
+            self.assertEqual(list(capture_steps({})), [0])
+            self.assertEqual(list(capture_steps({"duration_s": .015})), [0, 1, 2])
+            unlimited = capture_steps({"duration_s": None})
+            self.assertEqual([next(unlimited), next(unlimited)], [0, 1])
 
     def test_trace_preserves_stamps_and_publish_order_for_selected_sensors(self):
         events = []
@@ -826,7 +880,7 @@ class NativeShutdownBoundaryTests(unittest.TestCase):
                 fakes = Fakes()
                 swallowed = []
                 def sdk_step(**kwargs):
-                    # Model an SDK asyncio callback that catches BaseException.
+                    # 模拟开发包的异步回调捕获所有基类异常。
                     try:
                         os.kill(os.getpid(), signal.SIGINT)
                     except BaseException as error:

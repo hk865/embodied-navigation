@@ -25,7 +25,7 @@ def _reference_pair(value):
 
 
 def _owned_camera_value(value, budget=None):
-    """Own SDK buffers and metadata; bounded even on the quarantine path."""
+    """在预算内复制采集接口的缓冲区与元数据，隔离异常帧时也限制容量。"""
     import copy
     if budget is None:
         budget = [32 * 1024 * 1024]
@@ -42,13 +42,10 @@ def _owned_camera_value(value, budget=None):
 
 
 def _camera_binding_attributes(rp_time_ann, annotators):
-    """Resolve public OmniGraph data dependencies, not guessed node names.
+    """从公开的图数据连接解析像素与元数据的来源。
 
-    Each pixel/metadata producer must consume the same RP dispatcher result as
-    rpFabricTime. Exec edges are not data provenance and are not traversed.
-    Producer exec is only an auxiliary enabled-state check; frame freshness
-    still requires the original event, RP rational time and result binding.
-    """
+    各生产者须与 rpFabricTime 共用同一渲染产品分发结果。执行边只用于核对启用状态，
+    不参与来源追溯。时效仍取决于原始事件、渲染产品的有理时间和结果绑定。"""
     rp = rp_time_ann.get_node().get_attribute('inputs:rp')
     connections = rp.get_upstream_connections()
     if len(connections) != 1 or connections[0].get_name() != 'outputs:renderResults':
@@ -77,11 +74,11 @@ def _camera_binding_attributes(rp_time_ann, annotators):
             path = str(node.get_prim_path())
             if path in visited:
                 continue
-            # The verified RP dispatcher is the source boundary, not an image
-            # producer. Its scalar productPath/cudaStream edges also reach the
-            # global dispatcher. Their exec outputs are per-event flow pulses,
-            # not persistent image readiness, so never walk beyond this source.
-            # Keep its product identity and renderResults checks independently.
+            # 确认过的渲染产品分发器是来源边界，本身不产生图像。
+            # 其 productPath 和 cudaStream 标量连接也会通往全局分发器。
+            # 执行信号仅表示当次事件，不能证明图像数据持续就绪。
+            # 追溯到当前来源后应停止遍历。
+            # 产品标识和 renderResults 仍须分别核对。
             if path == dispatcher_path:
                 continue
             visited.add(path)
@@ -107,7 +104,7 @@ def _camera_binding_attributes(rp_time_ann, annotators):
 
 
 class _CameraListeners:
-    """Dropping the existing rtx_listener releases every new observer too."""
+    """把各观测器绑定到原监听句柄，使释放操作覆盖整组订阅。"""
     def __init__(self, guards):
         self.guards = guards
 
@@ -170,7 +167,7 @@ class RgbdRender:
 
     def accept_rtx_rgb_frame(self, *, source_s, reference_time, rgb, parameters,
                              acquisition_physics_s=None, time_evidence=None):
-        """Copy one native frame, never substituting the current body clock."""
+        """复制单帧原生观测，保留源时刻，禁止借用机体当前时钟。"""
         import copy
         import numbers
         if (not isinstance(reference_time, (tuple, list)) or len(reference_time) != 2
@@ -223,7 +220,7 @@ class RgbdRender:
         self.last_native_frame_drop = None
 
     def _remember_native_event(self, event):
-        """Keep the first arrival, never turn a repeated read into fresh input."""
+        """只登记首次到达，重复读取不能刷新观测时效。"""
         ref = _reference_pair(event['reference_time'])
         if event['source_ns'] < getattr(self, 'minimum_stamp_ns', 0):
             return
@@ -284,7 +281,7 @@ class RgbdRender:
             raise ValueError('Native camera data producer has not completed its outputs')
 
     def _consume_after_sdk_update(self):
-        """One read-only pass after SDK SDG evaluation; no retry or extra tick."""
+        """在合成数据图自动更新后只读一次，避免重试或额外推进时钟。"""
         if self._binding_stopped or self.rtx_error is not None:
             return
         while self._pending_native_frames:
@@ -294,9 +291,9 @@ class RgbdRender:
                 continue
             bundle = {'event': event, 'valid': False, 'arrays': {}}
             try:
-                # Read the state before pixels, but keep raw pixels quarantined
-                # even when that state proves unpaired. Never enqueue until both
-                # states have been checked against the SAME original event.
+                # 先读状态再读像素。即使状态不匹配，也保留隔离的原始像素。
+                # 只有前后状态都对应同一个原始事件时，
+                # 才允许把这些像素放入有效帧队列。
                 bundle['before'] = self._binding_state()
                 budget = [32 * 1024 * 1024]
                 for name, ann in self._native_annotators().items():
@@ -340,7 +337,7 @@ class RgbdRender:
                 return
 
     def quarantine_native_frame(self, error, bundle):
-        """At most one bounded failed sample per RP, never a valid frame."""
+        """每个渲染产品最多隔离一个受大小限制的失败样本，不能进入有效帧队列。"""
         if self._binding_quarantine is None:
             self._binding_quarantine = {'error': repr(error), 'valid': False,
                                         'bundle': _owned_camera_value(bundle)}
@@ -351,7 +348,7 @@ class RgbdRender:
             return
         output = getattr(self, 'quarantine_output', None)
         if output is None:
-            return  # Retained in memory until FrameStream supplies its output.
+            return  # 暂存在内存，等待帧流提供输出位置。
         try:
             import json
             from pathlib import Path
@@ -374,7 +371,7 @@ class RgbdRender:
             (directory / 'first_failed_sample.json').write_text(json.dumps(metadata, sort_keys=True))
             self._binding_quarantine_written = True
         except BaseException as error:
-            self.quarantine_write_error = repr(error)  # Never replace the original failure.
+            self.quarantine_write_error = repr(error)  # 保留第一次失败的原因。
 
     def _flush_native_frame_drops(self):
         output = getattr(self, 'quarantine_output', None)
@@ -393,9 +390,9 @@ class RgbdRender:
 
     def _fail_native_binding(self, error, bundle):
         if self.recover_invalid_native_frames:
-            # Static exploration drops an unverified frame, not the simulator.
-            # Retain its original clocks and let the next real RP event retry;
-            # neither old pixels nor current-body timestamps are substituted.
+            # 静态探索只丢弃未验证的帧，仿真继续运行。
+            # 保留原始时钟，等下一个真实的渲染产品事件再尝试。
+            # 不能补用旧像素或机体当前时刻。
             event = bundle.get('event', bundle)
             self.native_frame_drop_count += 1
             self.rtx_invalid_reference_count += 1
@@ -435,6 +432,7 @@ class RgbdRender:
             self.capture_cleanup_error = repr(secondary)
 
     def stop_native_capture(self):
+        """释放原生相机事件的监听句柄。"""
         self._binding_stopped = True
         if hasattr(self, '_pending_native_frames'):
             self._pending_native_frames.clear()
@@ -444,18 +442,16 @@ class RgbdRender:
             listener.reset()
 
     def reset_native_binding(self):
-        """Drop pre-reset events, not capture failures or original source clocks."""
+        """丢弃重置前的待配对事件，保留失败记录和原始时钟。"""
         self._pending_native_frames.clear()
         self._binding_last_event = None
         self._binding_minimum_stamp_ns = getattr(self, 'minimum_stamp_ns', 0)
 
     def attach_rtx_writer(self):
-        """Record completion immediately; copy its data only after automatic SDG.
+        """收到完成事件时立即登记，等合成数据图自动更新后再复制像素。
 
-        RC7 updates global ReferenceTime before the per-RP data nodes. Immediate
-        evaluate remains for existing scheduling compatibility, but no image is
-        accepted from that callback. No waitIdle, extra evaluate or physics step.
-        """
+        原生接口先更新全局参考时刻，再更新各渲染产品节点。保留原调度要求的单次求值，
+        回调中不接纳图像，也不额外等待、求值或推进物理步。"""
         import copy
         import time
         from collections import deque
@@ -495,7 +491,7 @@ class RgbdRender:
                 record = {'product': product_path, 'parsed_reference': list(parsed[1:]),
                           'payload': copy.deepcopy(event.payload), 'arrival_wall_s': arrival,
                           'acquisition_physics_s': acquisition, 'valid': False}
-                controller.evaluate_sync(graph_id=graph)  # The original single evaluate.
+                controller.evaluate_sync(graph_id=graph)  # 维持原调度要求的单次求值。
                 global_reference = _owned_camera_value(self.reference_ann.get_data())
                 record['global_reference'] = global_reference
                 reference = _reference_pair((parsed[1], parsed[2]))
@@ -532,6 +528,7 @@ class RgbdRender:
         ])
 
     def capture_rtx_frame(self, minimum_stamp_ns):
+        """设置最早有效时刻，处理隔离记录并传递原生采集错误。"""
         self.minimum_stamp_ns = minimum_stamp_ns
         if hasattr(self, '_binding_minimum_stamp_ns') and self._binding_minimum_stamp_ns != minimum_stamp_ns:
             self.reset_native_binding()
@@ -543,10 +540,12 @@ class RgbdRender:
             raise RuntimeError("Native RGB frame capture failed") from self.rtx_error
 
     def take_rtx_frame(self):
+        """从队首取出一帧已验证图像，队列为空时返回空值。"""
         self.capture_rtx_frame(getattr(self, "minimum_stamp_ns", 0))
         return self.rtx_cache.popleft() if self.rtx_cache else None
 
     def has_rtx_frame(self):
+        """检查是否有已验证的图像可供消费。"""
         self.capture_rtx_frame(getattr(self, "minimum_stamp_ns", 0))
         return bool(self.rtx_cache)
 
@@ -561,23 +560,13 @@ class OverviewRender:
 
 
 def create_camera_rig(stage, experiment):
-    """把相机装到真实 articulation base 上，返回其安装几何。
+    """按冻结配置将相机装到机体基座，返回安装几何。
 
-    偏航角优先取 experiment 的 ``camera_yaw_rad``，否则取环境变量
-    ``GO2_CAMERA_YAW``，默认 π/2 rad（90°）。安装位置 [0.3, 0, 0.13] 与
-    默认焦距/aperture 保持原值；多相机实验可显式设置 HFOV，并同步输出内参收据。
+    正式采集入口显式指定 camera_yaw_rad。旧配置缺少此字段时沿用 π/2 弧度。
     """
-    import os
-
     from pxr import Gf, UsdGeom, UsdPhysics
 
-    # 传感器装在真实 articulation 的 base 上，不另建独立 rig；偏航角决定相机
-    # 相对机身的朝向（默认 90°，与 RGB-D 前视安装一致）。
-    theta = float(
-        experiment.get(
-            "camera_yaw_rad", os.environ.get("GO2_CAMERA_YAW", "1.5707963267948966")
-        )
-    )
+    theta = float(experiment.get("camera_yaw_rad", np.pi / 2))
     sensor_yaw = np.array(
         [
             [np.cos(theta), -np.sin(theta), 0],
@@ -616,8 +605,8 @@ def create_camera_rig(stage, experiment):
     camera.GetClippingRangeAttr().Set(Gf.Vec2f(0.05, 100.0))
     rtx_enabled = experiment.get("point_cloud_source", "rgbd") == "rtx_lidar"
     if rtx_enabled:
-        # Register the camera with the same multi-tick sensor scheduler as LiDAR.
-        # A legacy unregistered camera can retain its startup view under FSD.
+        # 相机与激光共用跨物理步的传感器调度器。
+        # 在 FSD 下未注册的旧相机可能一直停留在启动视角。
         from isaacsim.sensors.experimental.rtx import RtxCamera
         camera.GetPrim().ApplyAPI("OmniSensorAPI")
         RtxCamera(camera_path, tick_rate=10.0, reset_xform_op_properties=False)
@@ -687,12 +676,12 @@ def create_rgbd_annotators(rig, *, include_depth=True, recover_invalid_native_fr
 
 
 def overview_camera_view(experiment):
-    """Validate file/CLI eye and focus in base coordinates for video only."""
+    """校验视频总览相机在机体系下的位置与注视点。"""
     eye = np.asarray(experiment.get("overview_eye_base", OVERVIEW_EYE_BASE), dtype=float)
     focus = np.asarray(experiment.get("overview_focus_base", OVERVIEW_FOCUS_BASE), dtype=float)
     if eye.shape != (3,) or focus.shape != (3,) or not np.isfinite([eye, focus]).all():
         raise ValueError("Overview eye and focus must be finite XYZ vectors")
-    # SetLookAt requires a view direction independent of its fixed Z-up vector.
+    # 注视方向必须与 SetLookAt 使用的固定向上轴线性无关。
     if np.array_equal(eye[:2], focus[:2]):
         raise ValueError("Overview view direction must not be parallel to Z-up")
     return eye, focus

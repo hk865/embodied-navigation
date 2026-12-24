@@ -75,6 +75,6 @@ end_inputs() {
 trap end_inputs EXIT
 sleep 1
 kill -0 "$bag" "$viewer"
-DYNANAV_RECORD_RELIABLE=1 FASTLIVO_REPLAY_RELIABLE=1 flock -n /dev/shm/embodied-navigation-gpu-all.lock \
+flock -n /dev/shm/embodied-navigation-gpu-all.lock \
     bash scripts/run_dynanav_native_exploration.sh "$root/$mission" --scan-prefix "$scan" \
         --experiment-config "$inputs/profile.json" --surface-profile "$inputs/surface.json"

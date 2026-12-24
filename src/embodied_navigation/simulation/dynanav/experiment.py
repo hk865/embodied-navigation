@@ -1,4 +1,4 @@
-"""Explicit, reproducible Isaac diagnostics. Native pose is never called SLAM."""
+"""配置可复核的 Isaac Sim 采集实验，区分仿真位姿与定位估计。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from embodied_navigation.simulation.dynanav.truth_deskew import (
 def joint_speed_observation(
     names, velocities, *, nominal_limit=30.0, readback_tolerance=0.0
 ):
-    """Report measured speeds; never clamp state, actuator torque or engine limits."""
+    """汇总实测关节速度，保持机体状态、执行器力矩和引擎限制不变。"""
     values = tuple(float(value) for value in velocities)
     if not values or len(values) != len(names):
         raise ValueError("One measured speed per named joint is required")
@@ -51,7 +51,7 @@ def joint_speed_observation(
 
 
 def make_profile(speed_mps=1.0, duration_s=90.0, *, interactive=False, until_stopped=False):
-    """First physical stair flight; speed is a command ceiling, not achieved speed."""
+    """生成首段楼梯的物理实验配置，速度参数表示指令上限。"""
     if not math.isfinite(speed_mps) or not 0 <= speed_mps <= 1.0:
         raise ValueError("Diagnostic speed must be finite and within 0..1 m/s")
     if until_stopped and not interactive:
@@ -92,7 +92,7 @@ def make_profile(speed_mps=1.0, duration_s=90.0, *, interactive=False, until_sto
 
 
 def configure_point_cloud_source(profile, source, semantic_provider=None):
-    """Select an actual sensor pipeline without relabelling RGB-D as LiDAR."""
+    """按实际传感器来源配置点云链路，明确区分深度相机和激光雷达。"""
     if source not in ("rgbd", "rtx_lidar"):
         raise ValueError("point-cloud source must be rgbd or rtx_lidar")
     selected_semantics = semantic_provider or "none"
@@ -117,7 +117,7 @@ def configure_point_cloud_source(profile, source, semantic_provider=None):
 
 
 def slam_odometry_topic(pose_source, requested=None):
-    """Bind post-VIO, backend-corrected, or simulation_truth control to its dedicated output topic."""
+    """为视觉后、后端校正或仿真真值控制选择对应的里程计话题。"""
     if pose_source not in ("lio_estimate", "livo_post_vio", "backend_corrected", TRUTH_POSE_SOURCE):
         raise ValueError("unsupported measured navigation pose source")
     if pose_source == TRUTH_POSE_SOURCE:
@@ -154,6 +154,7 @@ def slam_odometry_topic(pose_source, requested=None):
 
 
 def main(argv=None):
+    """校验采集配置，在预检后按需冻结运行参数并启动采集。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--capture-log-config", type=Path,
@@ -316,9 +317,9 @@ def main(argv=None):
     profile["imu_orientation_available"] = False
     profile["render_backend"] = args.render_backend
     if args.point_cloud_source == "rtx_lidar":
-        # RTX/FSD can return frames while still using the initial body transform
-        # when physics Fabric updates are disabled. A live sensor stream alone
-        # does not establish that its mount follows the moving articulation.
+        # 关闭物理引擎的 Fabric 更新后，RTX 与 FSD 仍可能持续提供图像，
+        # 但传感器会停在机体初始变换上。
+        # 需要独立核实安装位姿是否随机体运动。
         profile.update(
             requested_render_backend=args.render_backend,
             render_backend="fabric",
@@ -478,6 +479,12 @@ def main(argv=None):
             profile["yaw_action"] = yaw_config(profile)
         except ValueError as error:
             parser.error(f"Invalid yaw_action config: {error}")
+    from embodied_navigation.simulation.dynanav.capture.ros_interface import reliable_source_writers
+
+    try:
+        profile["reliable_source_writers"] = reliable_source_writers(profile)
+    except ValueError as error:
+        parser.error(str(error))
     if args.check:
         print(
             json.dumps(
@@ -587,8 +594,6 @@ def main(argv=None):
         PROBE_RTF=str(args.rtf),
         NAV_STOP_REQUEST=str(output / "stop_request.json"),
     )
-    if profile["duration_s"] is not None:
-        os.environ["PROBE_STEPS"] = str(round(profile["duration_s"] / 0.005))
     sys.argv = ["capture_go2_rgbd", str(output), str(scene)]
     runpy.run_module(
         "embodied_navigation.simulation.dynanav.capture_go2_rgbd", run_name="__main__"

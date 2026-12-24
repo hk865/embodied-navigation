@@ -53,7 +53,7 @@ def _publish_sensor(publisher, message, topic, journal=None, *, point_count=None
     if journal is None:
         publisher.publish(message)
         return
-    # Typed envelopes publish unchanged; their embedded cloud supplies trace metadata.
+    # 整扫消息按原样发布，仅从内嵌点云提取跟踪元数据。
     observed = message if metadata_message is None else metadata_message
     metadata = {
         "topic": topic,
@@ -77,7 +77,7 @@ _SHUTDOWN_ACK_BUDGET_NS = 5_000_000_000
 
 
 def _wait_for_recording_acknowledgments(node, publishers, receipt):
-    """Give DDS a shared, bounded wall-clock window to acknowledge queued data."""
+    """为所有发布者共用一个有限的墙钟窗口，等待 DDS 确认队列中的数据。"""
     from rclpy.duration import Duration
     from rclpy.qos import ReliabilityPolicy
 
@@ -132,8 +132,18 @@ def _wait_for_recording_acknowledgments(node, publishers, receipt):
     receipt.update(status="finished", elapsed_wall_s=(time.monotonic_ns() - started_ns) / 1e9)
 
 
+def reliable_source_writers(experiment):
+    """优先采用本次冻结配置，仅在旧调用者没有提供该字段时读取原有录包约定。"""
+    if "reliable_source_writers" not in experiment:
+        return os.environ.get("DYNANAV_RECORD_RELIABLE") == "1"
+    reliable = experiment["reliable_source_writers"]
+    if type(reliable) is not bool:
+        raise ValueError("reliable_source_writers 必须为布尔值")
+    return reliable
+
+
 def create_ros_interface(
-    experiment, learned_mapper, learned_scorer, *, journal=None, shutdown_receipt=None
+    experiment, learned_mapper, learned_scorer, *, journal=None, shutdown_receipt=None, recording_receipt=None
 ):
     """按原探针的语义创建采集 ROS 节点。
 
@@ -162,13 +172,18 @@ def create_ros_interface(
     rtx_enabled = experiment.get("point_cloud_source", "rgbd") == "rtx_lidar"
     truth_mode = experiment.get("slam_pose_source") == TRUTH_POSE_SOURCE
 
-    # Optional recording profile: reliable source writers permit bag retransmission
-    # of large fragmented sensor messages. Default/native subscribers remain unchanged.
-    reliable_recording = os.environ.get("DYNANAV_RECORD_RELIABLE") == "1"
+    # 允许大消息分片重传。收据直接取自本次实际采用的写端配置。
+    reliable_recording = reliable_source_writers(experiment)
     sensor_qos = qos_profile_sensor_data
     if reliable_recording:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         sensor_qos = QoSProfile(depth=128, reliability=ReliabilityPolicy.RELIABLE)
+    if recording_receipt is not None:
+        recording_receipt.update(
+            reliable_source_writers=reliable_recording,
+            source_history_depth=sensor_qos.depth,
+            scope="sensor writer DDS delivery only; does not change estimator measurement values or rates",
+        )
     if shutdown_receipt is None:
         shutdown_receipt = {}
     shutdown_receipt["status"] = "pending" if reliable_recording else "disabled"
@@ -492,7 +507,7 @@ def create_ros_interface(
         from embodied_navigation.robot.unitree.policy.native.observation import quaternion_rotation
 
         rotation = quaternion_rotation(quaternion_wxyz)
-        # PhysX reports COM velocity. Odometry twist is at the base origin in the child frame.
+        # PhysX 给出质心速度，里程计需要子坐标系下机身原点的速度。
         velocity_base_world = np.asarray(velocity_com_world) - np.cross(
             omega_world, rotation @ com_local
         )

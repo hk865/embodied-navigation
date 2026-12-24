@@ -66,6 +66,52 @@ class AttributionTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_optional_profile_freezes_only_selected_control_wiring(self):
+        """只执行启动器配置阶段，校验未传参数和四种控制源各自的冻结结果。"""
+        command = """
+set -e
+PROJECT_DATA_ROOT=$1
+CALLER_PWD=$PWD
+shift
+source scripts/dynanav/exploration_config.sh "$@"
+# 将启动器的预检日志与下方待比对的逐项参数分流。
+freeze_exploration_config >&2
+CAPTURE_POSE_SOURCE=livo_post_vio
+CAPTURE_ODOM_TOPIC=/dynanav/rtx_livo/post_vio_odometry
+PLANNER_POSE_ARGS=()
+[[ -z "$SURFACE_PROFILE" ]] || select_surface_pose
+printf '%s\\n' "$CAPTURE_POSE_SOURCE" "$CAPTURE_ODOM_TOPIC" "${PLANNER_POSE_ARGS[@]}"
+printf '%s\\n' "${EXTRA_CAPTURE_ARGS[@]}" "${OBSERVER_PREFIX[@]}"
+"""
+        raw = "/dynanav/rtx_livo/post_vio_odometry"
+        for control in (None, "native", "anchor", "tracking", "inertial"):
+            with self.subTest(control=control), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run = root / "test run"
+                run.mkdir()
+                args = ["bash", "-c", command, "config", tmp, str(run), "--until-stopped"]
+                if control:
+                    profile = root / "surface input.json"
+                    profile.write_text(json.dumps(dict(control=control)))
+                    args.extend(["--surface-profile", str(profile)])
+                result = subprocess.run(args, cwd=_EXPERIMENTS.parent, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = ["livo_post_vio", raw]
+                if control not in (None, "native"):
+                    odom = "/dynanav/surface/" + control
+                    align = raw if control == "inertial" else "/dynanav/surface/anchor"
+                    expected = [BACKEND_POSE_SOURCE, odom, "--pose-source", BACKEND_POSE_SOURCE,
+                                "--vio-topic", odom, "--raw-vio-topic", raw, "--alignment-topic", align]
+                expected.append("--until-stopped")
+                overlay = run / "configuration" / "experiment.json"
+                if control:
+                    expected.extend(["--experiment", str(overlay), "env", "FASTLIVO_REPLAY_RELIABLE=1"])
+                    self.assertIs(json.loads(overlay.read_text())["reliable_source_writers"], True)
+                else:
+                    self.assertFalse(overlay.exists())
+                    self.assertFalse((run / "configuration" / "surface.json").exists())
+                self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_console_propagates_launch_and_parking_failures(self):
         entry = _EXPERIMENTS/"surface-navigation"/"console.sh"
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,14 +153,23 @@ printf '%s\\n' "$SURFACE_CONTROL" "${CAPTURE_PREFIX[@]}"
 
             for a, b in (("true", "false"), ("false", "true")):
                 self.assertEqual(attempt(a, b).returncode, 2)
+            overlay = run/"configuration"/"experiment.json"
+            overlay.write_text(json.dumps(dict(reference_depth_frames=7)))
             valid = attempt("false", "false")
             self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertEqual(json.loads(overlay.read_text()),
+                             dict(reference_depth_frames=7, reliable_source_writers=True))
+            self.assertNotIn("reliable_source_writers", json.loads(profile.read_text()))
             target = run/"configuration"/writer.name
             self.assertEqual(target.read_bytes(), writer.read_bytes())
             self.assertEqual(valid.stdout.splitlines(), ["tracking", "timeout", "10", "env",
                                                           "FASTRTPS_DEFAULT_PROFILES_FILE="+str(target)])
             profile.write_text(json.dumps(dict(control="unknown")))
             self.assertEqual(attempt("false", "false").returncode, 2)
+            profile.write_text(json.dumps(dict(control="tracking")))
+            overlay.write_text(json.dumps(dict(reliable_source_writers=False)))
+            self.assertNotEqual(attempt("false", "false").returncode, 0)
+            self.assertEqual(json.loads(overlay.read_text()), dict(reliable_source_writers=False))
 
 
 class AnchorTests(unittest.TestCase):

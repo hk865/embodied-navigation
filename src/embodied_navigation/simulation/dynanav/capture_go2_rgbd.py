@@ -1,26 +1,11 @@
-"""Explicit-entry DynaNav Isaac RGB-D capture experiment.
+"""以显式入口运行 DynaNav 在 Isaac Sim 中的彩色与深度采集。
 
-Importing this module has no side effects: it only defines the argv/environment
-contract plus ``run``/``main``. ``experiment.py`` keeps executing it through ``runpy`` as
-``__main__`` with ``sys.argv = ["capture_go2_rgbd", <output>, <scene>]``; the
-DYNANAV_EXPERIMENT environment variable still supplies the experiment profile.
+导入时不启动仿真。experiment.py 通过 runpy 调用本模块，argv 的前两个参数分别是输出目录与场景，
+DYNANAV_EXPERIMENT 指向冻结的实验配置。
 
-The implementation is split under ``capture/``:
-
-- ``receipts``: result.json, journals, throttled save, failure receipt
-- ``scene``: SimulationApp, USD stage, Go2 spawn, contacts
-- ``sensors``: camera/IMU/render products and the installation receipt
-- ``ros_interface``: node, ``/dynanav/*`` publishers/subscribers, messages
-- ``policy``: Student/RoboGauge policy loading, actions and torque
-- ``control``: 50 Hz control tick, routes, approval/freshness, termination
-- ``physics``: 0.005 s step, clocks, effort/IMU/safety assertions
-- ``frames``: 10 Hz RGB-D/cloud evidence and overview/RGB video panel
-- ``video``: ffmpeg overview/RGB encoder
-
-``run(argv)`` reads output/scene from ``argv[1]``/``argv[2]`` exactly as the old
-script read them from ``sys.argv``; every assertion, threshold, cadence, ROS
-topic/type/QoS, receipt key and cleanup order is preserved.
-"""
+采集包中的 receipts 管理日志和失败收据，scene 准备场景与机体，sensors 安装传感器，
+ros_interface 管理消息，policy 与 control 负责策略和 50 Hz 控制，physics 执行 5 ms 步进，
+frames 和 video 记录 10 Hz 图像、点云与视频。"""
 
 from itertools import count
 import json
@@ -86,7 +71,7 @@ from embodied_navigation.simulation.dynanav.capture.video import OverviewVideo
 
 @dataclass(frozen=True)
 class CaptureConfig:
-    """Experiment profile flags plus the argv output/scene contract."""
+    """记录输出目录、场景、实验配置及本次采集的派生选项。"""
 
     output: pathlib.Path
     scene: str
@@ -98,17 +83,21 @@ class CaptureConfig:
 
 
 def load_experiment():
-    """Read the optional DYNANAV_EXPERIMENT profile (empty dict when absent)."""
+    """读取配置路径指定的实验，未指定时返回空字典。"""
     experiment_path = os.environ.get("DYNANAV_EXPERIMENT")
     return json.loads(pathlib.Path(experiment_path).read_text()) if experiment_path else {}
 
 
-def parse_config(argv=None):
-    """Parse the legacy argv contract and experiment profile flags.
+def capture_steps(experiment):
+    """按已冻结的物理时长计步，仅保留无时长字段的旧采集入口的步数约定。"""
+    if "duration_s" not in experiment:
+        return range(int(os.environ.get("PROBE_STEPS", "4400")))
+    duration = experiment["duration_s"]
+    return count() if duration is None else range(round(duration / 0.005))
 
-    ``argv[1]`` is the output directory (created here, only when ``run`` is
-    called) and ``argv[2]`` is the scene USD, exactly as the original script.
-    """
+
+def parse_config(argv=None):
+    """读取输出目录、场景文件和实验选项，调用时创建本次输出目录。"""
     argv = sys.argv if argv is None else list(argv)
     out = pathlib.Path(argv[1])
     out.mkdir(exist_ok=True)
@@ -156,14 +145,14 @@ def parse_config(argv=None):
 
 
 def run(argv=None):
-    """Run one capture experiment; no side effects until this is called."""
+    """解析参数并执行一次采集，出错时保留配置或运行失败收据。"""
     argv = sys.argv if argv is None else list(argv)
     try:
         config = parse_config(argv)
     except BaseException as error:
-        # Parsing may fail after creating the output (invalid JSON/profile or
-        # missing scene). Preserve the configuration error even if output I/O
-        # itself is unavailable; no simulator resources exist at this point.
+        # 输出目录创建后仍可能因配置无效或场景缺失而解析失败。
+        # 即使错误收据无法写入，也要保留原配置错误。
+        # 此时尚未创建仿真资源。
         try:
             receipts = Receipts(pathlib.Path(argv[1]), {}, False, False)
             receipts.result["stage"] = "configuration"
@@ -175,13 +164,13 @@ def run(argv=None):
 
 
 def main(argv=None):
-    """Entry point used by ``runpy.run_module(..., run_name="__main__")``."""
+    """供启动器通过 runpy 调用的采集入口。"""
     run(argv)
 
 
 
 class CaptureCancellation(SystemExit):
-    """Cancellation raised only at a Python orchestration boundary."""
+    """仅在编排代码的安全边界抛出的取消异常。"""
 
     def __init__(self, signum):
         super().__init__(128 + signum)
@@ -190,30 +179,32 @@ class CaptureCancellation(SystemExit):
 
 @dataclass
 class CancellationState:
-    """Latch signals without throwing into SDK/asyncio callbacks."""
+    """锁存取消信号，避免在仿真回调或异步事件循环中直接抛出异常。"""
 
     signum: int | None = None
 
     def request(self, signum, frame):
+        """记录终止请求，由下一次编排检查处理。"""
         if self.signum is None:
             self.signum = signum
 
     def check(self):
+        """检查已锁存的信号，并在安全边界中止采集。"""
         if self.signum is not None:
             raise CaptureCancellation(self.signum)
 
 
 def _restore_signal_handlers(handlers):
-    """Restore caller handlers on returning Python paths without masking errors."""
+    """在返回调用方前恢复原信号处理器，避免掩盖已有异常。"""
     for signum, handler in handlers.items():
         try:
             signal.signal(signum, handler)
         except (ValueError, OSError):
-            # A non-main-thread caller cannot own process signal handlers.
+            # 非主线程不能接管进程信号处理器。
             pass
 
 def run_capture(config):
-    """Orchestrate config -> session -> ROS -> physics/control loop -> receipts."""
+    """按配置建立会话与消息接口，执行物理和控制循环，最后写入收据。"""
     receipts = Receipts(
         config.output,
         config.experiment,
@@ -236,8 +227,8 @@ def run_capture(config):
             app_options["log_to_stdout"] = True
         app = start_simulation_app(config.use_fabric, **app_options)
         context.app = app
-        # SimulationApp replaces SIGINT with a handler that shuts down the SDK
-        # and exits zero. Reclaim both signals before any capture work starts.
+        # 仿真应用会接管中断信号并在关闭后以零退出。
+        # 在采集前重新注册两个信号，以便保留取消状态。
         for signum in original_signal_handlers:
             signal.signal(signum, cancellation.request)
         previous_delegates, headless_delegates = install_headless_display_delegates()
@@ -246,8 +237,8 @@ def run_capture(config):
         )
         receipts.result["rendering_dependencies_unloaded"] = False
         receipts.save()
-        # The embedded Python traceback timer can fault while walking SDK threads.
-        # Keep scalar receipts/journals; capture native failures with an external debugger.
+        # 内嵌解释器的回溯定时器遍历仿真线程时可能出错。
+        # 保留标量收据和日志，原生故障由外部调试器捕获。
         receipts.result["periodic_python_stack_dump"] = False
 
         lidar_asset = None
@@ -323,12 +314,8 @@ def run_capture(config):
             config.experiment, None, None,
             journal=lambda name, payload: receipts.journal(name, payload, flush=True),
             shutdown_receipt=receipts.result.setdefault("sensor_shutdown_acknowledgments", {}),
+            recording_receipt=receipts.result.setdefault("sensor_recording_qos", {}),
         )
-        receipts.result["sensor_recording_qos"] = {
-            "reliable_source_writers": os.environ.get("DYNANAV_RECORD_RELIABLE") == "1",
-            "source_history_depth": 128 if os.environ.get("DYNANAV_RECORD_RELIABLE") == "1" else 5,
-            "scope": "sensor writer DDS delivery only; does not change estimator measurement values or rates",
-        }
         context.ros = ros
         context.published = ros.published
         context.latest_odom = ros.latest_odom
@@ -338,9 +325,9 @@ def run_capture(config):
         art = setup_physics(
             roots, config.use_fabric, app, receipts.result, receipts.save, **physics_options
         )
-        # The failure receipt records the actuator state from the same handle the
-        # control loop uses; without this binding a first-tick error would raise
-        # AttributeError while handling the real error.
+        # 失败收据与控制循环应使用同一个执行器句柄。
+        # 若遗漏该绑定，首步出错时记录状态还会触发属性异常，
+        # 从而掩盖真正的故障。
         context.art = art
         cancellation.check()
         contract, canonical, indices, target, qdefault = initialize_articulation(
@@ -531,8 +518,7 @@ def run_capture(config):
             status_write=RuntimeTelemetry().atomic,
         ) if mailbox_enabled else None)
 
-        iterations = (count() if config.experiment.get("duration_s", 0) is None
-                      else range(int(os.environ.get("PROBE_STEPS", "4400"))))
+        iterations = capture_steps(config.experiment)
         for i in iterations:
             cancellation.check()
             if pause_gate is not None and i % 4 == 0:
@@ -547,7 +533,7 @@ def run_capture(config):
                     ),
                     idle=lambda timeout: ros.spin_once(timeout),
                 )
-                # Scheduling origin only: no changed stamps or source arrivals.
+                # 这里只设置调度起点，保留源时间戳和到达次序。
                 loop_start += pause_evidence["paused_wall_s"]
                 if pause_evidence["status"] == "stop_requested":
                     control.source_terminal_reason = (
@@ -698,7 +684,7 @@ def run_capture(config):
                         )
                     )
                 ros.spin_once(0)
-            foot_xyz = []  # Runtime foot contact guards retained; optional truth-only rigid-prim queries removed.
+            foot_xyz = []  # 保留运行时足端接触检查，已移除只供真值使用的刚体查询。
             rows.append(
                 {
                     "foot_centers_world": foot_xyz,
@@ -731,7 +717,7 @@ def run_capture(config):
                 },
             )
             receipts.journal("imu_stream.jsonl", sensor_rows[-1])
-            # Full evidence lives in JSONL streams; keep a bounded final receipt.
+            # 完整证据逐行落盘，最终收据限制大小。
             del rows[:-500]
             del sensor_rows[:-500]
             del policy_frames[:-500]
@@ -746,8 +732,8 @@ def run_capture(config):
                 break
 
         if rtx_lidar is not None:
-            # Flush completed native RGB/scan queues at the final frozen pose.
-            # Rendering does not advance physics, clock, IMU or truth timestamps.
+            # 在最终冻结位姿下排空已完成的原生图像与整扫队列。
+            # 渲染期间不推进物理、时钟、惯性或真值时刻。
             from isaacsim.core.rendering_manager import RenderingManager
             before_flush = dict(ros.published)
             for _ in range(3):
@@ -810,8 +796,8 @@ def run_capture(config):
             policy_running=True,
             contact_contract_validated=False,
             com_velocity_convention_validated=False,
-            # Connection evidence comes from a native spline actually consumed
-            # by the follower, not merely a configured planner or ROS graph.
+            # 只有跟踪器实际消费过的原生样条才能证明链路接通。
+            # 配置文件或消息图只说明连接关系。
             scan_connected=any(
                 event.get("event") == "native_scan_reference"
                 and event.get("provenance", {}).get("local_planner") == "native_SCAN"
@@ -830,8 +816,8 @@ def run_capture(config):
         cancellation.check()
         ros.destroy()
         context.ros = None
-        # Native fast shutdown may os._exit without returning. Completion is
-        # capture completion, not proof that native cleanup finished.
+        # 原生快速关闭可能直接调用 os._exit。
+        # 收据只确认采集结束，无法证明原生资源已经清理。
         receipts.result.update(
             outcome="completed", app_close_requested=True, app_close_returned=False,
         )
@@ -846,14 +832,14 @@ def run_capture(config):
         if cancellation.signum is not None:
             receipts.result["cancellation_signal"] = cancellation.signum
             if not isinstance(error, CaptureCancellation):
-                # Group cancellation can kill ffmpeg before the main loop
-                # observes the latch. Keep that I/O error as evidence, while
-                # reporting the already-requested cancellation as the outcome.
+                # 进程组取消可能在主循环读到请求前先终止视频编码器。
+                # 记录随之发生的输入输出错误，
+                # 最终状态仍保留此前收到的取消请求。
                 cancelled = CaptureCancellation(cancellation.signum)
                 record_failure(receipts, cancelled, context, interrupted_error=error)
                 raise cancelled from error
         if closing_app and isinstance(error, SystemExit) and error.code in (None, 0):
-            # A successful SDK close may terminate Python instead of returning.
+            # 开发包成功关闭时可能直接结束解释器。
             raise
         record_failure(receipts, error, context)
         raise

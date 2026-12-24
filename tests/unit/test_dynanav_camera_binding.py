@@ -1,4 +1,4 @@
-"""CPU-only frame binding fixtures. No claim of RTX or moving-camera acceptance."""
+"""用处理器上的替身检验帧绑定，不据此认定原生渲染或运动相机通过验收。"""
 import copy
 from collections import deque
 import gc
@@ -8,50 +8,106 @@ import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from embodied_navigation.simulation.dynanav.capture import sensors
+from embodied_navigation.simulation.dynanav.experiment import make_profile
+
+
+class CameraMountTests(unittest.TestCase):
+    """只替代场景写入接口，核对真实安装函数使用的角度和旋转矩阵。"""
+
+    def test_camera_yaw_uses_frozen_profile_and_legacy_default(self):
+        pxr = ModuleType("pxr")
+        pxr.Gf, pxr.UsdGeom, pxr.UsdPhysics = Mock(), Mock(), Mock()
+        pxr.UsdPhysics.MassAPI.return_value.GetCenterOfMassAttr.return_value.Get.return_value = [0., 0., 0.]
+        with patch.dict(sys.modules, {"pxr": pxr}), patch.dict("os.environ", {"GO2_CAMERA_YAW": "-1.23"}):
+            cases = ((make_profile(), 0.), ({}, np.pi / 2), ({"camera_yaw_rad": -.3}, -.3))
+            for profile, yaw in cases:
+                with self.subTest(yaw=yaw):
+                    mount = sensors.create_camera_rig(Mock(), profile)
+                    self.assertEqual(mount.theta, yaw)
+                    np.testing.assert_allclose(mount.sensor_yaw[:, 0], [np.cos(yaw), np.sin(yaw), 0.])
 
 
 class Attr:
+    """模拟数据图属性及其连接关系。"""
     def __init__(self, node, name, value=None, upstream=()):
         self.node, self.name, self.value, self.upstream = node, name, value, list(upstream)
         node.attrs[name] = self
-    def get(self): return self.value() if callable(self.value) else self.value
-    def get_name(self): return self.name
-    def get_path(self): return self.node.path + '.' + self.name
-    def get_node(self): return self.node
-    def is_valid(self): return True
-    def get_upstream_connections(self): return self.upstream
+
+    def get(self):
+        """读取当前模拟属性值。"""
+        return self.value() if callable(self.value) else self.value
+
+    def get_name(self):
+        """返回图属性名称。"""
+        return self.name
+
+    def get_path(self):
+        """返回属性在模拟图中的路径。"""
+        return self.node.path + '.' + self.name
+
+    def get_node(self):
+        """返回属性所属节点。"""
+        return self.node
+
+    def is_valid(self):
+        """报告当前属性是否有效。"""
+        return True
+
+    def get_upstream_connections(self):
+        """枚举模拟属性的数据来源。"""
+        return self.upstream
 
 
 class Node:
+    """提供渲染产品绑定所需的图节点接口。"""
     def __init__(self, path): self.path, self.attrs = path, {}
-    def get_prim_path(self): return self.path
-    def get_attribute(self, name): return self.attrs[name]
-    def get_attributes(self): return list(self.attrs.values())
+
+    def get_prim_path(self):
+        """返回节点的场景路径。"""
+        return self.path
+
+    def get_attribute(self, name):
+        """按名称获取节点属性。"""
+        return self.attrs[name]
+
+    def get_attributes(self):
+        """列出节点提供的所有属性。"""
+        return list(self.attrs.values())
 
 
 class Ann:
+    """模拟可重用像素缓冲区的标注器。"""
     def __init__(self, value=None, node=None):
         self.value, self.node, self.calls, self.hook = value, node, [], None
-    def get_node(self): return self.node
-    def attach(self, products): self.products = products
+
+    def get_node(self):
+        """获取标注器的数据生产节点。"""
+        return self.node
+
+    def attach(self, products):
+        """模拟把标注器挂接到渲染产品。"""
+        self.products = products
+
     def get_data(self, *args, **kwargs):
+        """返回可变缓冲区以检查采集端是否持有独立副本。"""
         self.calls.append((args, kwargs))
         if self.hook: self.hook()
-        return self.value  # Deliberately mutable, even when SDK copy is requested.
+        return self.value  # 即使调用方请求复制也故意复用可变缓冲区。
 
 
 def rig(path='/RP/front'):
+    """构建带有渲染产品数据依赖的相机替身。"""
     dispatch = Node(path + '/dispatch')
     ptr = Attr(dispatch, 'outputs:renderResults', 10)
     product = Attr(dispatch, 'outputs:renderProductPath', path)
-    # Real SDK scalar provenance edge: camera productPath reaches the RP
-    # dispatcher, whose path/pointer lists reach the global event dispatcher.
-    # Neither dispatcher pulse is a persistent image-data readiness flag.
+    # 模拟真实的标量来源连接。相机产品路径连接到渲染产品分发器，
+    # 其路径和指针列表进一步连接全局事件分发器。
+    # 这两处执行脉冲都不能表示图像数据持续就绪。
     Attr(dispatch, 'outputs:exec', 0)
     global_dispatch = Node('/global_event_source')
     Attr(global_dispatch, 'outputs:exec', 0)
@@ -71,7 +127,7 @@ def rig(path='/RP/front'):
         data = Attr(producer, 'outputs:data')
         node = Node(path + '/' + name); Attr(node, 'inputs:data', upstream=[data])
         Attr(node, 'outputs:exec', 1)
-        # A global execution input is deliberately unrelated and is not provenance.
+        # 故意添加无关的全局执行输入，它不构成数据来源。
         globalnode = Node('/global'); execution = Attr(globalnode, 'outputs:exec')
         Attr(node, 'inputs:exec', upstream=[execution])
         anns[name] = Ann(value, node)
@@ -87,6 +143,7 @@ def rig(path='/RP/front'):
 
 
 def event(obj, tick=1, ptr=10, arrival=42.):
+    """生成指定时钟和结果指针的原生完成事件。"""
     return {'product': str(obj.product.path), 'reference_time': [tick, 10],
             'source_s': tick / 10, 'source_ns': tick * 100_000_000,
             'results': ptr, 'frame_number': tick, 'payload': {'frame_number': tick},
@@ -95,6 +152,7 @@ def event(obj, tick=1, ptr=10, arrival=42.):
 
 
 def ready(obj, tick, ptr=10):
+    """把模拟像素和元数据更新到指定渲染时刻。"""
     obj.test_ptr.value = ptr
     obj.rp_time_ann.value = {'fabricFrameTimeNumerator': tick, 'fabricFrameTimeDenominator': 10}
     obj.reference_ann.value = {'referenceTimeNumerator': tick, 'referenceTimeDenominator': 10}
@@ -103,6 +161,7 @@ def ready(obj, tick, ptr=10):
 
 class ReferenceDepthTests(unittest.TestCase):
     def setUp(self):
+        """准备参考深度帧与相机绑定。"""
         from embodied_navigation.simulation.dynanav.capture.reference_depth import ReferenceDepth
 
         self.tmp = tempfile.TemporaryDirectory()
@@ -115,6 +174,7 @@ class ReferenceDepthTests(unittest.TestCase):
         self.camera.bound_frame_observer = ReferenceDepth(self.camera, self.out, 2, self.record)
 
     def capture(self, tick):
+        """按一次真实的事件与图更新次序消费模拟帧。"""
         self.camera._remember_native_event(event(self.camera, tick, tick*10))
         ready(self.camera, tick, tick*10)
         self.camera._consume_after_sdk_update()
@@ -281,7 +341,7 @@ class BindingTests(unittest.TestCase):
 
     def test_verified_rp_source_boundary_excludes_only_dispatch_flow_pulses(self):
         r = rig('/unusual/product17')
-        # Exact node identity, not the words 'PostProcessDispatch' in a path.
+        # 核对确切节点身份，不能只在路径中查找分发器名称。
         r.test_dispatch.path = '/unusual/verified_source91'
         r._binding_product_attr, r._binding_result_attrs, r._binding_output_exec_attrs = sensors._camera_binding_attributes(r.rp_time_ann, r._native_annotators())
         self.assertEqual(r.test_dispatch.attrs['outputs:exec'].get(), 0)
@@ -322,6 +382,7 @@ class BindingTests(unittest.TestCase):
 
 class SdkCallbackTests(unittest.TestCase):
     def sdk(self, obj):
+        """在测试作用域内提供渲染事件和调度接口替身。"""
         names = ['carb', 'omni', 'omni.usd', 'omni.kit', 'omni.kit.app', 'omni.timeline',
                  'omni.graph', 'omni.graph.core', 'omni.syntheticdata', 'omni.replicator',
                  'omni.replicator.core', 'isaacsim', 'isaacsim.core', 'isaacsim.core.simulation_manager']
@@ -354,6 +415,7 @@ class SdkCallbackTests(unittest.TestCase):
         return mods, handlers, evaluated, guards, parsed
 
     def native(self, results=20, frame=2):
+        """构造带结果标识与帧号的原生事件。"""
         class Event(dict):
             @property
             def payload(self): return dict(self)

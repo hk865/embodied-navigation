@@ -16,12 +16,21 @@ import sys
 
 profile = Path(sys.argv[1])
 settings = json.loads(profile.read_text())
+capture = profile.with_name("experiment.json")
+options = json.loads(capture.read_text()) if capture.exists() else {}
+# 表面监听器按可靠方式订阅三个传感器，尽力交付的写端无法与它匹配。
+if options.get("reliable_source_writers", True) is not True:
+    raise SystemExit("连续面实验需要可靠的传感器发布端")
+options["reliable_source_writers"] = True
+capture.write_text(json.dumps(options, ensure_ascii=False, indent=2) + "\n")
 if settings.get("sensor_writer"):
     shutil.copyfile(settings["sensor_writer"], profile.with_name("sensor_writer.xml"))
 print(settings["control"])
 PY
 )
     [[ "$SURFACE_CONTROL" =~ ^(native|anchor|tracking|inertial)$ ]] || { echo "未知控制源"; exit 2; }
+    # 仅给使用既有 0010 补丁的原生订阅进程传入可靠接收设置。
+    OBSERVER_PREFIX=(env FASTLIVO_REPLAY_RELIABLE=1)
     # 只给 Isaac 的传感器写端加载该配置，保留前端、控制和录包各自的接收配置。
     if [[ -f "$RUN/configuration/sensor_writer.xml" ]]; then
         CAPTURE_PREFIX+=(env "FASTRTPS_DEFAULT_PROFILES_FILE=$RUN/configuration/sensor_writer.xml")
@@ -30,8 +39,8 @@ PY
     ROS_LIB_PATH=$LD_LIBRARY_PATH
 }
 
-launch_surface() {
-    local roots="$PWD/experiments"
+select_surface_pose() {
+    # 原生参数由主启动器先行设置，旁观模式保留整套原值。
     local raw="/dynanav/rtx_livo/post_vio_odometry"
     local align="/dynanav/surface/anchor"
     if [[ "$SURFACE_CONTROL" != native ]]; then
@@ -41,6 +50,11 @@ launch_surface() {
         PLANNER_POSE_ARGS=(--pose-source "$CAPTURE_POSE_SOURCE" --vio-topic "$CAPTURE_ODOM_TOPIC"
                            --raw-vio-topic "$raw" --alignment-topic "$align")
     fi
+}
+
+launch_surface() {
+    local roots="$PWD/experiments"
+    select_surface_pose
     # 使用系统 ROS 的数值库。仿真器的 Python 依赖只留在原来的进程链中。
     PYTHONPATH="$roots/isaac-surface-reconstruction:$roots/isaac-robot-reconstruction:$roots/continuous-surface-feedback:$ROS_PY_PATH" \
         LD_LIBRARY_PATH="$ROS_LIB_PATH" FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/configs/simulation/dynanav/observer_udp_rx4m.xml" \
