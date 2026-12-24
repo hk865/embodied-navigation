@@ -206,9 +206,9 @@ class DynamicTrackTagger:
         extent_xyz = _to_vec3(ext_raw, default=(0.5, 0.5, 1.0))
 
         voxel_keys = _to_voxel_keys(_read_attr_or_key(snapshot, "occupied_voxel_keys", ()))
-        # 兼容读取 Wave 2A 点云索引字段，保持与 ShadowTrackSnapshot 鸭子类型契约对齐。
+        # 兼容读取 Wave 2A 点云索引字段（支持 numpy 数组与普通序列），保持鸭子类型契约对齐。
         _point_indices = _read_attr_or_key(snapshot, "point_indices", ())
-        _has_points = bool(_point_indices) if _point_indices is not None else False
+        _has_points = len(_point_indices) > 0 if _point_indices is not None else False
 
         speed = math.sqrt(sum(v * v for v in velocity_xyz))
         quarantine = (

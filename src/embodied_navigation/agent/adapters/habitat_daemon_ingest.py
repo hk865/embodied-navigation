@@ -228,6 +228,9 @@ class ObservationIngestService:
                     evidence_stamp_s=float(kf_seq),
                     embedding=gd.embedding,
                 )
+                if node is None or fusion_status == "quarantined_dynamic":
+                    # 处于活跃动态隔离区的观测不写入静态对象表，也不计入因果正观测
+                    continue
                 meta = world.memory.object_metadata(node.object_id)
                 if fusion_status in ("suppressed", "blocked_low_trust") or (
                     meta is not None
