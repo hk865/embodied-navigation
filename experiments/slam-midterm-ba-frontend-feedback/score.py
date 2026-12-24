@@ -42,6 +42,8 @@ def stats(values):
 
 
 def read_case(path, manifest, mode, arm):
+    if not __debug__:
+        raise RuntimeError("评分依赖完整断言，请移除解释器优化选项")
     record = load_json(path / "receipt.json")
     if record["returncode"] != 0:
         raise ValueError(f"{path} 回放未完成")
@@ -146,6 +148,9 @@ def evaluate(inputs, results):
             for i, label in ((2, "first_swap"), (3, "first_reset")):
                 key = f"{mode}-{i}"
                 end = output["runtime"][name][key][label]
+                # 纯换图的提交帧仍应与外置臂相同，重锚帧本身已经换系。
+                if i == 2 and end < len(times):
+                    end += 1
                 pairs.append((f"{mode}-{i-1}", key, end))
         checks = {}
         for left, right, end in pairs:
@@ -154,6 +159,8 @@ def evaluate(inputs, results):
             checks[f"{left}/{right}"] = dict(
                 frames=end, identical=bool(np.array_equal(a, b)), maximum_m=float(error.max()),
                 rms_m=float(np.sqrt(np.mean(error**2))))
+        if "pairing" in receipt and not all(x["identical"] for x in checks.values()):
+            raise ValueError(f"{name} 配对后原生轨迹仍有差异 {checks}")
         output["agreement"][name] = checks
     output["sources"] = {f: sha256_file(Path(__file__).with_name(f))
                          for f in ("score.py", "m3dgr_metrics.py")}

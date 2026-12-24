@@ -24,7 +24,9 @@ class WindowTest(unittest.TestCase):
         cls.binary = Path(scratch.name) / "window"
         flags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "eigen3"], text=True))
         subprocess.run(["g++", "-std=c++17", "-O1", *flags, "-I", NATIVE,
-                        Path(__file__).with_suffix(".cpp"), "-o", cls.binary], check=True)
+                        Path(__file__).with_suffix(".cpp"), NATIVE / "bundle.cpp",
+                        NATIVE.parents[1] / "backend/_cpp/slam_backend_accel.cpp",
+                        "-o", cls.binary], check=True)
 
     def check(self, scenario):
         subprocess.run([self.binary, scenario], check=True)
@@ -40,6 +42,12 @@ class WindowTest(unittest.TestCase):
 
     def test_gate_rejects_weak_and_unsupported_directions(self):
         self.check("weak")
+
+    def test_joint_solve_pins_interior_anchor_and_rejects_low_overlap(self):
+        self.check("planes")
+
+    def test_map_requires_distinct_frames_and_transforms_covariance(self):
+        self.check("votes")
 
     def test_repeated_frame_change_remains_rigid(self):
         self.check("rotation")

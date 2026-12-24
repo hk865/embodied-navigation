@@ -83,6 +83,50 @@ void rotation() {
     }
 }
 
+void planes() {
+    // 构造十帧共视的平面，刻意给首尾节点相反的法向偏差，钉住窗内第四帧。
+    Batch frames;
+    for (int i=0; i<10; ++i) {
+        auto f = std::make_shared<Frame>();
+        f->stamp = (i+1)*500000000ULL;
+        f->odom.translation().x() = i*.01;
+        f->world = f->odom;
+        f->world.translation().z() = (i-3)*.005;
+        for (int x=0; x<4; ++x) for (int y=0; y<4; ++y)
+            for (int a=1; a<=4; ++a) for (int b=1; b<=4; ++b) {
+                Point p(x+.2*a,y+.2*b,.5);
+                f->points.push_back({f->odom.inverse()*p,Matrix3d::Identity()});
+            }
+        frames.push_back(f);
+    }
+    const auto fixed = frames[3]->world.matrix();
+    const auto result = optimize(frames,frames[3]->stamp);
+    assert(result.retained && result.clusters>=12 && result.after<result.before);
+    assert(frames[3]->world.matrix().isApprox(fixed,1e-12));
+    for (const auto &f : frames)
+        assert(f->world.matrix().isApprox(f->odom.matrix(),1e-4));
+    for (const auto &f : frames) f->points.resize(4);
+    frames.back()->world.translation().z() = .01;
+    assert(!optimize(frames,frames[3]->stamp).retained);
+    assert(frames.back()->world.translation().z()==.01);
+}
+
+void votes() {
+    // 单扫内高密度物体不能获得两票。跨帧复见的点和协方差需一起换系。
+    const Matrix3d cov = Point(1,2,3).asDiagonal();
+    auto first = makeFrame(1), last = makeFrame(2);
+    first->points[0].covariance = cov;
+    for (int i=0; i<100; ++i) last->points.push_back({Point(8,3,1),cov});
+    Pose target = Pose::Identity();
+    target.linear() = Eigen::AngleAxisd(.9,Point::UnitZ()).toRotationMatrix();
+    target.translation() = Point(1,2,3);
+    int support = 0;
+    auto points = cleanMap({first,last},target,support);
+    assert(points.size()==2 && support==1);
+    assert(points[0].body.isApprox(target*Point(5.5,.5,.5)));
+    assert(points[0].covariance.isApprox(target.linear()*cov*target.linear().transpose()));
+}
+
 int main(int argc, char **argv) {
     assert(argc==2);
     const std::string name(argv[1]);
@@ -91,5 +135,7 @@ int main(int argc, char **argv) {
     else if (name=="gate") gate();
     else if (name=="weak") weak();
     else if (name=="rotation") rotation();
+    else if (name=="planes") planes();
+    else if (name=="votes") votes();
     else return 1;
 }
