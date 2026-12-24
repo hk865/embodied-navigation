@@ -549,6 +549,11 @@ class TestDalioDegeneracyGuard(unittest.TestCase):
         self.assertTrue(analysis.is_degenerate)
         self.assertEqual(analysis.scale_l0_m, 1.)
         self.assertFalse(result.dynamic_mask[static[1]])
+        with self.assertRaisesRegex(ValueError, "同戳"):
+            protector.select_static_matches(
+                np.eye(6), None, 1., segmentation=result, point_indices=indices, surface_ids=ids,
+                tracking=replace(tracking, stamp_ns=result.stamp_ns - 1),
+            )
         indices[0] = -1
         with self.assertRaises(ValueError):
             protector.select_static_matches(np.eye(6), None, 1., segmentation=result,

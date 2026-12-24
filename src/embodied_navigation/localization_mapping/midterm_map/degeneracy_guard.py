@@ -678,6 +678,9 @@ class FineStructureProtector:
             raise ValueError("每一行匹配必须提供本帧有效的源点下标")
         dynamic = segmentation.dynamic_mask[indices]
         if tracking is not None:
+            # 固定线数的扫描可能连续多帧等长，异步到达的上一帧掩码不能按下标复用。
+            if tracking.stamp_ns is not None and tracking.stamp_ns != segmentation.stamp_ns:
+                raise ValueError("确认移动掩码与占据分割必须同戳")
             if tracking.confirmed_delete_mask.shape != segmentation.dynamic_mask.shape:
                 raise ValueError("确认移动掩码与占据分割必须对应同一帧点序")
             dynamic |= tracking.confirmed_delete_mask[indices]
