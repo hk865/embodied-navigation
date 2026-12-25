@@ -66,12 +66,19 @@ class NativeWaypointTracker:
         motion_end = experiment["motion_end_s"]
         self.motion_end = (None if motion_end is None
                            else _number(motion_end, "motion_end", positive=True))
+        max_sim_age_s = _number(experiment.get("slam_max_sim_age_s", .25), "sim_age", positive=True)
         self.parameters = {
             "command_bounds": {"forward_mps": self.speed, "lateral_mps": .05, "yaw_rate_rps": .15},
             "controller": "embodied_navigation.navigation.robogauge.route_tracker.RouteTracker",
             "require_perception": False,
             "ground_truth_navigation": False,
-            "max_sim_age_s": _number(experiment.get("slam_max_sim_age_s", .25), "sim_age", positive=True),
+            "max_sim_age_s": max_sim_age_s,
+            # 转向空间回执需穿越点云融合与跨进程回传，独立配置仿真时龄容忍上限。
+            "yaw_space_max_sim_age_s": _number(
+                experiment.get("yaw_space_max_sim_age_s", max_sim_age_s),
+                "yaw_space_sim_age",
+                positive=True,
+            ),
             "max_wall_age_s": _number(experiment.get("slam_max_wall_age_s", .5), "wall_age", positive=True),
             "future_tolerance_s": _number(experiment.get("interactive_future_tolerance_s", experiment.get("slam_future_tolerance_s", 2e-6)), "future", nonnegative=True),
             "pose_speed_window_s": _number(experiment.get("slam_pose_speed_window_s", .5), "window", positive=True),
@@ -600,7 +607,7 @@ class NativeWaypointTracker:
                     or source["body_child_frame_id"] != query["child_frame_id"]):
                 return dict(pending, reason="rotation_space_frame_mismatch")
             if (age < -evidence["odometry_future_tolerance_s"]
-                    or age > self.parameters["max_sim_age_s"]
+                    or age > self.parameters["yaw_space_max_sim_age_s"]
                     or not 0. <= wall_age <= self.parameters["max_wall_age_s"]):
                 return dict(pending, reason="rotation_space_stale")
             if reply.get("occupancy") != 0:

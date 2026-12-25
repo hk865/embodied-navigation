@@ -1012,11 +1012,13 @@ class DynaNavAdapter:
 
             if ev.action == "yaw":
                 since_idx = len(cursor.receipts)
+                # 派发新鲜度仍由 ev_ttl 校验，执行 TTL 与半圈物理转向时长解耦（π/0.15 ≈ 20.94s + 稳定窗）。
+                yaw_exec_ttl = max(ev_ttl, min(120.0, max(35.0, float(self.ttl_s))))
                 try:
                     yaw_payload = self.submit_yaw(
                         delta_yaw_rad=math.pi,
                         preempt=True,
-                        ttl_s=ev_ttl,
+                        ttl_s=yaw_exec_ttl,
                         action_epoch=ev.action_epoch,
                         obs=obs_dispatch,
                     )

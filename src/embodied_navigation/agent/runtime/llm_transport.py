@@ -802,7 +802,13 @@ class OpenCodeToolChatClient:
         self.physical_requests: int = 0
         self.retry_backoff_ms_total: float = 0.0
         self.served_model_missing_turns: int = 0
+        self.local_queue_timeouts: int = 0
         self.attempt_failures_by_error: dict[str, int] = {}
+
+    @staticmethod
+    def _is_local_queue_timeout(turn: AssistantTurn) -> bool:
+        """判断该失败是否为本地并发信号量排队超时（未发网，不应污染远端共享熔断器）。"""
+        return turn.error_reason == "transport_error:local_queue_timeout"
 
     def _record_boundary_error(
         self,
@@ -1044,7 +1050,7 @@ class OpenCodeToolChatClient:
                         attachments_omitted=checked.attachments_omitted,
                     )
                 return checked
-            if turn.error_reason == "transport_error:circuit_open":
+            if turn.error_reason in ("transport_error:circuit_open", "transport_error:local_queue_timeout"):
                 return turn
             last_turn = turn
             err_key = str(turn.error_reason or "unknown_transport_error").strip()
@@ -1120,6 +1126,12 @@ class OpenCodeToolChatClient:
                 if not turn.fallback:
                     self._circuit.record_primary_success(lease)
                     settled = True
+                    return turn
+                if self._is_local_queue_timeout(turn):
+                    # 本地排队超时未发送网络请求，不计入远端失败次数，仅释放半开探测锁。
+                    if lease.is_half_open_probe:
+                        self._circuit.release_half_open_probe(lease, close_circuit=False)
+                        settled = True
                     return turn
                 retryable = self._is_turn_retryable(turn)
                 if retryable:
@@ -1221,6 +1233,13 @@ class OpenCodeToolChatClient:
                 if is_primary and turn.error_reason == "transport_error:circuit_open":
                     first_primary_err = "circuit_open"
                     continue
+                if self._is_local_queue_timeout(turn):
+                    if is_primary:
+                        first_primary_err = turn.error_reason
+                        if lease.is_half_open_probe:
+                            self._circuit.release_half_open_probe(lease, close_circuit=False)
+                            probe_settled = True
+                    return turn
                 retryable = self._is_turn_retryable(turn)
                 if is_primary:
                     first_primary_err = turn.error_reason
@@ -1255,26 +1274,67 @@ class OpenCodeToolChatClient:
         lease: _CircuitLease | None = None,
     ) -> AssistantTurn:
         """在指定的 ``LlmClientConfig`` 上执行一次流式多轮补全请求（按需受全局并发信号量约束）。"""
-        gate = self._concurrency_semaphore if self._concurrency_semaphore is not None else contextlib.nullcontext()
-        with gate:
-            # 兼容仅接受基础参数的内部替换实现，同时让正式实现接受到截止时间与熔断凭据
-            try:
-                params = inspect.signature(self._complete_on_config_unlocked).parameters
-                accepts_kwargs = "deadline" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                accepts_kwargs = True
-            if not accepts_kwargs:
-                return self._complete_on_config_unlocked(cfg, messages, tools)
-            return self._complete_on_config_unlocked(
-                cfg,
-                messages,
-                tools,
-                deadline=deadline,
-                is_retry=is_retry,
-                lease=lease,
+        sem = self._concurrency_semaphore
+        if sem is None:
+            return self._invoke_complete_unlocked(
+                cfg, messages, tools, deadline=deadline, is_retry=is_retry, lease=lease
             )
+        if hasattr(sem, "acquire") and hasattr(sem, "release"):
+            t_wait = self._clock_fn()
+            rem = (
+                (float(deadline) - t_wait)
+                if deadline is not None
+                else max(0.05, float(cfg.timeout_s))
+            )
+            if rem <= 0.0 or not sem.acquire(timeout=rem):
+                with self._switch_lock:
+                    self.local_queue_timeouts += 1
+                return AssistantTurn(
+                    fallback=True,
+                    error_reason="transport_error:local_queue_timeout",
+                    usage=TurnUsage(latency_ms=max(0.0, (self._clock_fn() - t_wait) * 1000.0)),
+                    provider_used=cfg.provider,
+                    model_used="",
+                )
+            try:
+                return self._invoke_complete_unlocked(
+                    cfg, messages, tools, deadline=deadline, is_retry=is_retry, lease=lease
+                )
+            finally:
+                sem.release()
+        with sem:
+            return self._invoke_complete_unlocked(
+                cfg, messages, tools, deadline=deadline, is_retry=is_retry, lease=lease
+            )
+
+    def _invoke_complete_unlocked(
+        self,
+        cfg: LlmClientConfig,
+        messages: list[dict[str, Any]],
+        tools: Sequence[ToolSpec],
+        *,
+        deadline: float | None = None,
+        is_retry: bool = False,
+        lease: _CircuitLease | None = None,
+    ) -> AssistantTurn:
+        """兼容仅接受基础参数的内部替换实现，同时向正式实现透传截止时间与熔断凭据。"""
+        try:
+            params = inspect.signature(self._complete_on_config_unlocked).parameters
+            accepts_kwargs = "deadline" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kwargs = True
+        if not accepts_kwargs:
+            return self._complete_on_config_unlocked(cfg, messages, tools)
+        return self._complete_on_config_unlocked(
+            cfg,
+            messages,
+            tools,
+            deadline=deadline,
+            is_retry=is_retry,
+            lease=lease,
+        )
 
     def _complete_on_config_unlocked(
         self,

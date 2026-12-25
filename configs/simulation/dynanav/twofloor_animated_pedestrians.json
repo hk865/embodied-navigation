@@ -2,6 +2,7 @@
   "minimum_base_z_m": -4.0,
   "maximum_displacement_m": 300.0,
   "speed_mps": 0.90,
+  "yaw_space_max_sim_age_s": 0.40,
   "dynamic_pedestrians": [
     {
       "name": "ped_basement_lobby",

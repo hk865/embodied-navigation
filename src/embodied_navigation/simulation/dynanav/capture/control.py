@@ -168,6 +168,8 @@ class ControlLoop:
         self.reading_wall = None
         self.stop_detected_at = None
         self.park_since = None
+        # 停令后最大停稳等待时间（至少 5s），防止机器人原地抖动时无固定时长主循环无限挂死。
+        self.max_stop_park_wait_s = max(5.0, float(experiment.get("max_stop_park_wait_s", 15.0)))
 
     def observe_imu(self, reading):
         """Keep the previous IMU reading and its real arrival for the gyro gate."""
@@ -542,6 +544,18 @@ class ControlLoop:
                 and actual_time - park_since >= 1.0
             ):
                 result["end_reason"] = "navigation_terminal_and_parked"
+                return True
+            if actual_time - stop_detected_at >= self.max_stop_park_wait_s:
+                result["end_reason"] = "navigation_terminal_park_timeout"
+                result["stop_park_timeout"] = {
+                    "elapsed_s": float(actual_time - stop_detected_at),
+                    "max_wait_s": float(self.max_stop_park_wait_s),
+                    "linear_speed_mps": float(np.linalg.norm(v.numpy()[0])),
+                    "angular_speed_rps": float(np.linalg.norm(w.numpy()[0])),
+                }
+                save()
+                self.stop_detected_at = stop_detected_at
+                self.park_since = park_since
                 return True
 
         self.stop_detected_at = stop_detected_at

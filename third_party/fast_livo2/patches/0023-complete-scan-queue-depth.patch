@@ -1,0 +1,22 @@
+--- a/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
++++ b/third_party/fast_livo2/fast_livo2_core/src/LIVMapper.cpp
+@@ -505,16 +505,16 @@
+         // input first, then subscribe to that source's typed envelope.
+         const auto complete_topic = this->node->get_node_topics_interface()->resolve_topic_name(lid_topic) + "/complete_scan";
+         sub_pcl = this->node->create_subscription<fastlivo_scan::Certificate>(
+-            complete_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(4),
++            complete_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(32),
+             std::bind(&LIVMapper::receive_complete_scan, this, std::placeholders::_1));
+         RCLCPP_INFO(node->get_logger(), "[COMPLETE_SCAN] enabled topic=%s contract=1", complete_topic.c_str());
+     } else if (p_pre->lidar_type == AVIA) {
+         sub_pcl = this->node->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+-            lid_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(4),
++            lid_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(32),
+             std::bind(&LIVMapper::livox_pcl_cbk, this, std::placeholders::_1));
+     } else {
+         sub_pcl = this->node->create_subscription<sensor_msgs::msg::PointCloud2>(
+-            lid_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(4),
++            lid_topic, (replay_reliable && std::string(replay_reliable) == "1") ? replay_qos : rclcpp::SensorDataQoS().keep_last(32),
+             std::bind(&LIVMapper::receive_cloud, this, std::placeholders::_1));
+     }
+     if (serial_imu_priority) {

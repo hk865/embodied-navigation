@@ -746,6 +746,10 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
 
     def pair():
         nonlocal map_frames
+        # 在后端位姿尚未就绪提前返回前先裁剪缓存上限，防止未配对点云/位姿无界增长。
+        for cache in (clouds, poses):
+            while len(cache) > 128:
+                cache.popitem(last=False)
         if is_backend_pose and not backend_state['ready']:
             return
         for stamp in sorted(set(clouds).intersection(poses)):
@@ -781,6 +785,8 @@ def run(args, *, pct_max_grid_cells=DEFAULT_MAX_GRID_CELLS):
                     # No claim of child-side exact-stamp consumption is made.
                     if state['request'].get('action') == 'yaw':
                         publish_yaw_pair((cloud, pose))
+                        if not state['terminal_failed']:
+                            send_yaw_query()
                     else:
                         sensor_pub.publish(pose)
                         cloud_pub.publish(cloud)

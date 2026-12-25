@@ -20,8 +20,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import queue
 import re
@@ -201,6 +202,8 @@ class SharedHabitatSceneHost:
         gt_num_samples: int = 260,
         gt_seed: int = 42,
         gt_max_view_dist_m: float = 1.8,
+        startup_timeout_s: float = 120.0,
+        rpc_timeout_s: float = 60.0,
     ) -> None:
         self.vision_cache = SceneVisionCache()
         self._sim_factory = sim_factory
@@ -211,6 +214,12 @@ class SharedHabitatSceneHost:
         self._gt_num_samples = int(gt_num_samples)
         self._gt_seed = int(gt_seed)
         self._gt_max_view_dist_m = float(gt_max_view_dist_m)
+        self._startup_timeout_s = float(startup_timeout_s)
+        self._rpc_timeout_s = float(rpc_timeout_s)
+        if not math.isfinite(self._startup_timeout_s) or self._startup_timeout_s <= 0.0:
+            raise ValueError("startup_timeout_s 必须为有限正数")
+        if not math.isfinite(self._rpc_timeout_s) or self._rpc_timeout_s <= 0.0:
+            raise ValueError("rpc_timeout_s 必须为有限正数")
         self._cmd_q: queue.Queue[
             tuple[str | None, int | None, Callable[[Any], Any] | None, Future[Any]] | None
         ] = queue.Queue()
@@ -219,6 +228,7 @@ class SharedHabitatSceneHost:
         self._ready = threading.Event()
         self._startup_exc: BaseException | None = None
         self._closed = False
+        self._unhealthy_reason: str | None = None
         self._close_lock = threading.Lock()
         self.private_gt: dict[str, list[HabitatObjectGT]] = {}
         self.gt_precomputed: bool = False
@@ -235,7 +245,13 @@ class SharedHabitatSceneHost:
             target=self._owner_loop, name="habitat-scene-owner", daemon=True
         )
         self._owner_thread.start()
-        self._ready.wait()
+        if not self._ready.wait(timeout=self._startup_timeout_s):
+            with self._close_lock:
+                self._closed = True
+                self._unhealthy_reason = "startup_timeout"
+            raise TimeoutError(
+                f"SharedHabitatSceneHost 启动超过 {self._startup_timeout_s:.1f}s"
+            )
         if self._startup_exc is not None:
             self._owner_thread.join(timeout=15.0)
             raise self._startup_exc
@@ -308,11 +324,13 @@ class SharedHabitatSceneHost:
                                 )
                     else:
                         res = fn(sim) if fn is not None else None
-                    fut.set_result(res)
+                    if not fut.cancelled():
+                        fut.set_result(res)
                 except BaseException as exc:
                     if isinstance(exc, ReferenceStateRestoreError):
                         restore_failure = exc
-                    fut.set_exception(exc)
+                    if not fut.cancelled():
+                        fut.set_exception(exc)
         finally:
             if sim is not None and hasattr(sim, "close"):
                 try:
@@ -368,14 +386,42 @@ class SharedHabitatSceneHost:
 
         return self.execute_raw(_drop)
 
-    def execute_raw(self, fn: Callable[[Any], T]) -> T:
+    def _wait_future(self, fut: Future[T], timeout_s: float | None) -> T:
+        """带截止时间等待宿主 RPC 完成；超时后标记宿主不健康以阻止后续会话堆积死锁。"""
+        eff_timeout = self._rpc_timeout_s if timeout_s is None else float(timeout_s)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            raise ValueError("timeout_s 必须为有限正数")
+        try:
+            return fut.result(timeout=eff_timeout)
+        except (TimeoutError, FuturesTimeoutError) as exc:
+            fut.cancel()
+            with self._close_lock:
+                self._unhealthy_reason = "rpc_timeout"
+            raise TimeoutError(f"SharedHabitatSceneHost RPC exceeded {eff_timeout:.1f}s") from exc
+
+    def _drain_pending_futures(self) -> None:
+        """宿主退出超时时排空队列中尚未完成的 RPC，避免同宿主其它线程永久阻塞。"""
+        while True:
+            try:
+                item = self._cmd_q.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                continue
+            _sid, _gen, _fn, fut = item
+            if not fut.done():
+                fut.set_exception(RuntimeError("SharedHabitatSceneHost closed"))
+
+    def execute_raw(self, fn: Callable[[Any], T], *, timeout_s: float | None = None) -> T:
         self._assert_not_owner_thread()
         with self._close_lock:
             if self._closed:
                 raise RuntimeError("SharedHabitatSceneHost is closed")
+            if self._unhealthy_reason is not None:
+                raise RuntimeError(f"SharedHabitatSceneHost unhealthy: {self._unhealthy_reason}")
             fut: Future[T] = Future()
             self._cmd_q.put((None, None, fn, fut))
-        return fut.result()
+        return self._wait_future(fut, timeout_s)
 
     def execute_for_session(
         self,
@@ -383,14 +429,17 @@ class SharedHabitatSceneHost:
         fn: Callable[[Any], T],
         *,
         generation: int | None = None,
+        timeout_s: float | None = None,
     ) -> T:
         self._assert_not_owner_thread()
         with self._close_lock:
             if self._closed:
                 raise RuntimeError("SharedHabitatSceneHost is closed")
+            if self._unhealthy_reason is not None:
+                raise RuntimeError(f"SharedHabitatSceneHost unhealthy: {self._unhealthy_reason}")
             fut: Future[T] = Future()
             self._cmd_q.put((str(session_id).strip(), generation, fn, fut))
-        return fut.result()
+        return self._wait_future(fut, timeout_s)
 
     def close(self) -> None:
         self._assert_not_owner_thread()
@@ -402,6 +451,7 @@ class SharedHabitatSceneHost:
         self._owner_thread.join(timeout=15.0)
         if self._owner_thread.is_alive():
             self.close_timed_out = True
+            self._drain_pending_futures()
             raise TimeoutError("SharedHabitatSceneHost owner thread did not stop within 15s")
 
     def __enter__(self) -> SharedHabitatSceneHost:

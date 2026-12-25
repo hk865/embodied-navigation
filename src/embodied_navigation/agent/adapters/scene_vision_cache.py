@@ -35,34 +35,41 @@ class SceneVisionCache:
         self._lock = threading.Lock()
 
     def read(self, key: tuple, infer: Callable[[], Any], successful: Callable[[Any], bool]) -> Any:
-        while True:
-            with self._lock:
-                if key in self._values:
-                    value = self._values[key]
-                    self._values.move_to_end(key)
-                    break
-                pending = self._pending.get(key)
-                if pending is None:
-                    pending = self._pending[key] = Future()
-                    owner = True
-                else:
-                    owner = False
-            if owner:
-                try:
-                    result = infer()
-                    if successful(result):
-                        snapshot = deepcopy(result)
-                        with self._lock:
-                            self._values[key] = snapshot
-                            if len(self._values) > self.capacity:
-                                self._values.popitem(last=False)
-                    return result
-                finally:
+        with self._lock:
+            if key in self._values:
+                value = self._values[key]
+                self._values.move_to_end(key)
+                return deepcopy(value)
+            pending = self._pending.get(key)
+            if pending is None:
+                pending = self._pending[key] = Future()
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                result = infer()
+                ok = bool(successful(result))
+                snapshot = deepcopy(result)
+                if ok:
                     with self._lock:
-                        self._pending.pop(key)
-                        pending.set_result(None)
-            pending.result()
-        return deepcopy(value)
+                        self._values[key] = snapshot
+                        if len(self._values) > self.capacity:
+                            self._values.popitem(last=False)
+                # 同一并发批次共享本轮成败结果，避免失败时唤醒的等待者按 N× 串行重试放大延时；
+                # 失败结果不写入持久缓存，后续新批次仍会重新发起推理。
+                with self._lock:
+                    self._pending.pop(key, None)
+                    pending.set_result((ok, snapshot))
+                return result
+            except BaseException as exc:
+                with self._lock:
+                    self._pending.pop(key, None)
+                    if not pending.done():
+                        pending.set_exception(exc)
+                raise
+        _ok, payload = pending.result()
+        return deepcopy(payload)
 
 
 class SceneVisionProvider:

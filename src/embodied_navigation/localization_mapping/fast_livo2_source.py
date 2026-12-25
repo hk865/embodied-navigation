@@ -34,6 +34,7 @@ FAST_LIVO2_BUILD_PATCHES = (
     "0017-midterm-adaptive-window-and-track.patch",
     "0020-vio-patch-footprint.patch",
     "0022-local-feedback.patch",
+    "0023-complete-scan-queue-depth.patch",
 )
 
 
