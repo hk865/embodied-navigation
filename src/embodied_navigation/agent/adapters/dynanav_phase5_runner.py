@@ -18,6 +18,13 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
     select_active_chart_and_candidates,
 )
+from embodied_navigation.agent.adapters.ego_bev_renderer import (
+    EgoDynamicOverlay,
+    LiveDynamicClusterTracker,
+    load_recent_measured_points,
+    load_static_grid_for_floor,
+    render_ego_bev_and_composite,
+)
 from embodied_navigation.agent.adapters.midterm_harness_bridge import MidtermHarnessBridge
 from embodied_navigation.agent.adapters.vlm_ocr import VlmSignageOcrBackend
 from embodied_navigation.agent.contracts.fast_harness import (
@@ -34,14 +41,20 @@ from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.common.runtime_io import atomic_write_json
 from embodied_navigation.localization_mapping.midterm_map.readout import read_midterm_snapshot
 from embodied_navigation.localization_mapping.midterm_map.shadow_tracker import (
+    ShadowEvidence,
     ShadowMidtermTracker,
     ShadowStepOutput,
+    ShadowTrackLifecycle,
+    ShadowTrackSnapshot,
 )
 from embodied_navigation.localization_mapping.midterm_map.store import MidtermMapStore
 from embodied_navigation.localization_mapping.midterm_map.types import DegeneracyStatus
 from embodied_navigation.localization_mapping.semantic_mapping import (
     HierarchicalMemoryStore,
     KeyframeSceneGraph,
+)
+from embodied_navigation.localization_mapping.semantic_mapping.anchor_contracts import (
+    MemoryAnchorRecord,
 )
 from embodied_navigation.localization_mapping.semantic_mapping.anchor_index import AnchorIndex
 from embodied_navigation.planning.exploration import waypoint_mailbox
@@ -84,7 +97,8 @@ def _resize_rgb_for_fast_selector(src_path: str | Path, dst_path: Path) -> Path 
 
 _PREEMPT_PLAYBOOKS = ("HOLD_WAIT", "YIELD_LEFT", "YIELD_RIGHT", "STEP_BACK")
 _DEFAULT_FAST_REDLINES = (
-    "仅根据当前最新前视RGB画面判断：只有画面中央近处(<2.5m)清晰可见行走行人或即将碰撞的近距障碍时，才输出 HOLD_WAIT/YIELD_LEFT/YIELD_RIGHT/STEP_BACK 且 risk>=2；走廊空旷、远景人物或侧方静止墙体一律输出 CONT (risk=0)",
+    "输入图像为双联图：[左: 前视 RGB (~85° 视野) | 右: 360° 自车居中 SLAM BEV 俯视图 (±5m，车头朝上，黑=静态墙，白=可通行空地，红圆/橙箭=动态物体与1.5s预测位移，绿色三角=自车)]。",
+    "结合双联图与 Delta JSON 中的 robot_state（GOTO 或 IDLE_NO_GOAL）、sector_clearance_m（前/左/右/后静态墙距）和 track_deltas（含 bearing_deg/dist_m/closing/ttc_s）做 360° 避障决策：即使前视为空或处于 IDLE_NO_GOAL，只要任一方向（含侧后方）出现逼近动态目标(ttc_s<=3.0 或 dist_m<=2.2)，优先选择净空>=0.8m 的开阔方向避让（YIELD_LEFT/YIELD_RIGHT/STEP_BACK）或 HOLD_WAIT（risk>=2），严禁朝净空<0.5m 的墙面退让；四周无逼近目标时输出 CONT (risk=0)。",
 )
 
 
@@ -106,6 +120,44 @@ def _backend_stat(status: dict[str, Any], key: str) -> float:
 def _empty_shadow_step(stamp_ns: int) -> ShadowStepOutput:
     """当实时 ROS 节点尚未回传逐束影子跟踪时构造空同戳帧。"""
     return ShadowMidtermTracker().update([], stamp_ns, 0)
+
+
+def _build_shadow_step_from_overlays(
+    overlays: Sequence[EgoDynamicOverlay],
+    stamp_ns: int,
+) -> ShadowStepOutput:
+    """将轻量 360° 动态覆盖层包装为兼容 `MidtermHarnessBridge` 的 `ShadowStepOutput`。"""
+    if not overlays:
+        return _empty_shadow_step(stamp_ns)
+    snaps: list[ShadowTrackSnapshot] = []
+    for idx, ov in enumerate(overlays, start=1):
+        digits = "".join(ch for ch in ov.track_id if ch.isdigit())
+        tid = int(digits) if digits else idx
+        speed = math.hypot(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]))
+        lifecycle = ShadowTrackLifecycle.MOVING if speed >= 0.10 else ShadowTrackLifecycle.SUSPECT
+        ext = max(0.30, float(ov.radius_m) * 2.0)
+        snaps.append(
+            ShadowTrackSnapshot(
+                track_id=tid,
+                stamp_ns=stamp_ns,
+                lifecycle=lifecycle,
+                center=ov.xyz_m,
+                velocity=ov.vel_xyz_mps,
+                extent_xyz=(ext, ext, 1.70),
+                ever_confirmed_moving=(speed >= 0.10),
+                emits_delete_mask=False,
+                evidence=ShadowEvidence(void_frames=1, motion_frames=(1 if speed >= 0.10 else 0)),
+            )
+        )
+    return ShadowStepOutput(
+        candidate_mask=np.zeros(0, dtype=bool),
+        confirmed_delete_mask=np.zeros(0, dtype=bool),
+        active_snapshots=tuple(snaps),
+        dormant_count=0,
+        exited_count=0,
+        suppressed_rebirths=0,
+        stamp_ns=stamp_ns,
+    )
 
 
 class Phase5EmbodiedLiveRunner:
@@ -179,9 +231,20 @@ class Phase5EmbodiedLiveRunner:
             anchor_index=self.anchor_index,
             fast_probe=self.fast_probe,
         )
-        self.context_builder = ThreeSegmentContextBuilder()
+        self.context_builder = ThreeSegmentContextBuilder(delta_image_detail="auto")
         self.context_builder.allowed_image_roots = (self.frames_dir,)
         self._prefix_images: list[Path] = []
+        self._live_track_extractor = LiveDynamicClusterTracker()
+        self._latest_sector_clearance: dict[str, float | None] = {}
+        self._latest_min_static_clearance_m: float | None = None
+        self._latest_dynamic_tracks_body: list[dict[str, Any]] = []
+        self._active_chart_npz: str | Path | None = None
+        self._current_robot_state: str = "IDLE_NO_GOAL"
+        self._current_goal_xyz: list[float] | None = None
+        self._recent_history: list[dict[str, Any]] = []
+        self._signage_ocr_notes: list[dict[str, Any]] = []
+        self._last_recall_result: dict[str, Any] | None = None
+        self._last_recall_images: list[str] = []
 
         self.ocr_backend = ocr_backend
         if self.ocr_backend is None and ocr_config is not None:
@@ -239,6 +302,103 @@ class Phase5EmbodiedLiveRunner:
         except (OSError, ValueError):
             return {}
 
+    @staticmethod
+    def _pose_matrix(robot_xyz: Sequence[float], yaw_rad: float) -> np.ndarray:
+        """由平面位姿 `(xyz, yaw)` 构造 4×4 刚体变换矩阵。"""
+        mat = np.eye(4, dtype=np.float64)
+        c, s = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+        mat[0, 0], mat[0, 1] = c, -s
+        mat[1, 0], mat[1, 1] = s, c
+        mat[0, 3], mat[1, 3], mat[2, 3] = float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])
+        return mat
+
+    def _ingest_planner_observations(
+        self,
+        step: int,
+        robot_xyz: Sequence[float],
+        yaw_rad: float,
+        rgb_path: str | Path | None,
+        decision: Any,
+        *,
+        floor_id: str,
+    ) -> None:
+        """将慢脑输出的观察物体与关键帧写入 `HierarchicalMemoryStore`，填充 L0-L3 记忆。"""
+        obs_objs = getattr(decision, "observed_objects", ()) or ()
+        if not obs_objs:
+            return
+        kf_id = f"kf_p5_{step}"
+        if kf_id not in self.memory.graph.keyframe_poses:
+            self.memory.graph.add_keyframe(
+                kf_id,
+                self._pose_matrix(robot_xyz, yaw_rad),
+                rgb_path=(str(rgb_path) if rgb_path else None),
+            )
+        for obj in list(obs_objs)[:6]:
+            if not isinstance(obj, dict):
+                continue
+            label = str(obj.get("label") or "").strip()
+            if not label:
+                continue
+            dist_raw = obj.get("dist_m", 2.0)
+            bear_raw = obj.get("bearing_deg", 0.0)
+            try:
+                dist_m = max(0.3, min(12.0, float(dist_raw)))
+                bearing_rad = math.radians(float(bear_raw))
+            except (TypeError, ValueError):
+                continue
+            # add_or_fuse_object 接收关键帧局部坐标，内部会按 keyframe_poses 变换至世界系。
+            local_xyz = (dist_m * math.cos(bearing_rad), dist_m * math.sin(bearing_rad), 0.0)
+            # 仅当房间节点已注册时写入 room_id，避免 scene_graph 抛出 unknown room_id。
+            resolved_room_id = floor_id if floor_id in self.memory.graph.rooms else None
+            self.memory.add_or_fuse_object(
+                label,
+                kf_id,
+                local_xyz,
+                confidence=float(obj.get("confidence", 0.6) or 0.6),
+                producer="opencode_vlm",
+                room_id=resolved_room_id,
+                description=str(obj.get("desc") or "")[:120],
+                spatial_context=str(obj.get("on") or "")[:64],
+            )
+
+    def _execute_memory_recall(self, query: str) -> tuple[dict[str, Any], list[str]]:
+        """执行真实 `query_memory`：检索 `AnchorIndex` 与已记忆物体并附带历史关键帧原图。"""
+        q = str(query or "").strip()
+        anchor_hits = self.anchor_index.query_anchors(text_query=q or None, top_k=5)
+        q_low = q.lower()
+        obj_hits: list[dict[str, Any]] = []
+        kf_paths: list[str] = []
+        meta_map = getattr(self.memory, "object_meta", None) or {}
+        for obj in self.memory.graph.objects.values():
+            meta = meta_map.get(obj.object_id)
+            desc = str(getattr(meta, "description", "") or "")
+            sctx = str(getattr(meta, "spatial_context", "") or "")
+            text = f"{obj.label} {desc} {sctx}".lower()
+            if not q_low or q_low in text or obj.label.lower() in q_low:
+                obj_hits.append({
+                    "id": obj.object_id,
+                    "label": obj.label,
+                    "xyz": [round(float(v), 2) for v in obj.world_center_xyz],
+                    "desc": desc,
+                    "room": obj.room_id,
+                })
+                kf_p = self.memory.graph.keyframe_rgb_paths.get(obj.anchor_keyframe_id)
+                if kf_p and kf_p not in kf_paths and Path(kf_p).is_file():
+                    kf_paths.append(kf_p)
+        for h in anchor_hits:
+            kf_p = self.memory.graph.keyframe_rgb_paths.get(h.anchor.best_keyframe_id)
+            if kf_p and kf_p not in kf_paths and Path(kf_p).is_file():
+                kf_paths.append(kf_p)
+        recall = {
+            "query": q,
+            "anchors": [
+                {"id": h.anchor.anchor_id, "kind": h.anchor.anchor_kind, "floor": h.anchor.floor_id, "text": h.anchor.ocr_text, "xyz": [round(v, 2) for v in h.anchor.world_center_xyz]}
+                for h in anchor_hits[:5]
+            ],
+            "objects": obj_hits[:5],
+        }
+        return recall, kf_paths[:2]
+
     def _wait_for_pose(self, timeout_s: float = 15.0) -> tuple[dict[str, Any], list[float], float] | None:
         """刷新心跳并等待 mailbox 出现有效估计位姿。"""
         deadline = time.monotonic() + float(timeout_s)
@@ -277,34 +437,68 @@ class Phase5EmbodiedLiveRunner:
                 pass
         self._action_epoch = max_epoch + 1
 
+    def _select_safe_preempt_playbook(self, requested_id: str) -> str:
+        """结合 360° 四向静态净空与转向圈安全状态，阻止盲目朝墙面退让。"""
+        effective = requested_id
+        if effective in ("YIELD_LEFT", "YIELD_RIGHT") and not self._last_turning_circle_safe:
+            effective = "HOLD_WAIT"
+        sec = self._latest_sector_clearance
+        if not sec:
+            return effective
+
+        def _is_clear(val: float | None, thresh: float) -> bool:
+            return val is None or val >= thresh
+
+        def _blocked(pb_id: str, thresh: float = 0.45) -> bool:
+            if pb_id == "YIELD_LEFT":
+                return (not _is_clear(sec.get("left"), thresh)) or (not _is_clear(sec.get("front"), thresh))
+            if pb_id == "YIELD_RIGHT":
+                return (not _is_clear(sec.get("right"), thresh)) or (not _is_clear(sec.get("front"), thresh))
+            if pb_id == "STEP_BACK":
+                return not _is_clear(sec.get("back"), thresh)
+            return False
+
+        if effective in ("YIELD_LEFT", "YIELD_RIGHT", "STEP_BACK") and _blocked(effective, 0.45):
+            candidates = ("YIELD_LEFT", "YIELD_RIGHT", "STEP_BACK")
+            if not self._last_turning_circle_safe:
+                candidates = ("STEP_BACK",)
+            for alt in candidates:
+                if alt != effective and not _blocked(alt, 0.80):
+                    return alt
+            return "HOLD_WAIT"
+        return effective
+
     def _execute_preemption(
         self,
         run_id: str,
         verdict: FastSelectorVerdict,
+        *,
+        active_goto: bool = True,
     ) -> dict[str, Any]:
-        """收到高风险快选指令后取消当前 `goto` 并执行有界战术预案（转弯不安全时降级为原地等待）。"""
-        effective_pb_id = verdict.playbook_id
-        if effective_pb_id in ("YIELD_LEFT", "YIELD_RIGHT") and not self._last_turning_circle_safe:
-            effective_pb_id = "HOLD_WAIT"
+        """收到高风险快选指令后按需取消 `goto` 并执行受净空保护的有界战术预案。"""
+        effective_pb_id = self._select_safe_preempt_playbook(verdict.playbook_id)
         pb = DEFAULT_TACTICAL_PLAYBOOKS[effective_pb_id]
         self._last_preempt_time = time.monotonic()
         self._consec_preempt_hits = 0
         self._action_epoch += 1
-        cancel_req = waypoint_mailbox.submit(
-            self.mailbox,
-            action="cancel",
-            ttl_s=5.0,
-            pose_source=self.pose_source,
-            run_id=run_id,
-            extra={"action_epoch": self._action_epoch},
-        )
-        cancel_res = self._wait_for_action(
-            int(cancel_req["seq"]),
-            run_id,
-            timeout_s=3.5,
-            pump_fast_selector=False,
-            allow_preemption=False,
-        )
+        cancel_status = "skipped_idle"
+        if active_goto:
+            cancel_req = waypoint_mailbox.submit(
+                self.mailbox,
+                action="cancel",
+                ttl_s=5.0,
+                pose_source=self.pose_source,
+                run_id=run_id,
+                extra={"action_epoch": self._action_epoch},
+            )
+            cancel_res = self._wait_for_action(
+                int(cancel_req["seq"]),
+                run_id,
+                timeout_s=3.5,
+                pump_fast_selector=False,
+                allow_preemption=False,
+            )
+            cancel_status = str(cancel_res.get("status") or cancel_res.get("event") or "unknown")
         before = self._wait_for_pose(timeout_s=2.0)
         maneuver_status = "hold_complete"
         if effective_pb_id == "HOLD_WAIT":
@@ -344,7 +538,9 @@ class Phase5EmbodiedLiveRunner:
             "latency_ms": round(verdict.latency_ms, 1),
             "rgb_path": self._last_fast_rgb_path,
             "turning_circle_safe": self._last_turning_circle_safe,
-            "cancel_status": str(cancel_res.get("status") or cancel_res.get("event") or "unknown"),
+            "active_goto": active_goto,
+            "sector_clearance_m": dict(self._latest_sector_clearance),
+            "cancel_status": cancel_status,
             "maneuver_status": maneuver_status,
             "displacement_m": disp_m,
             "delta_yaw_deg": dyaw_deg,
@@ -358,6 +554,32 @@ class Phase5EmbodiedLiveRunner:
             "playbook_id": effective_pb_id,
             "reason": f"preempted:{effective_pb_id}:{verdict.reason_code}",
         }
+
+    def _poll_and_preempt_if_needed(
+        self,
+        run_id: str,
+        *,
+        active_goto: bool,
+    ) -> dict[str, Any] | None:
+        """检查最新异步快选结论；满足连续命中与冷却时执行避让（兼容 IDLE_NO_GOAL）。"""
+        if not (self.enable_fast_preemption and self._fast_runner is not None):
+            return None
+        now = time.monotonic()
+        verdict = self._fast_runner.poll_latest()
+        if isinstance(verdict, FastSelectorVerdict) and verdict.frame_seq > self._last_preempt_verdict_seq:
+            self._last_preempt_verdict_seq = verdict.frame_seq
+            if verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2:
+                self._consec_preempt_hits += 1
+            elif verdict.playbook_id in ("CONT", "NOOP"):
+                self._consec_preempt_hits = 0
+            if (
+                self._consec_preempt_hits >= self.preemption_min_hits
+                and verdict.playbook_id in _PREEMPT_PLAYBOOKS
+                and verdict.risk >= 2
+                and (now - self._last_preempt_time) >= self.preemption_cooldown_s
+            ):
+                return self._execute_preemption(run_id, verdict, active_goto=active_goto)
+        return None
 
     def _wait_for_action(
         self,
@@ -384,21 +606,10 @@ class Phase5EmbodiedLiveRunner:
             if pump_fast_selector and self._fast_runner is not None and (now - last_pump) >= period_s:
                 self._pump_fast_selector_once(fallback_rgb=fallback_rgb)
                 last_pump = now
-            if allow_preemption and self.enable_fast_preemption and self._fast_runner is not None:
-                verdict = self._fast_runner.poll_latest()
-                if isinstance(verdict, FastSelectorVerdict) and verdict.frame_seq > self._last_preempt_verdict_seq:
-                    self._last_preempt_verdict_seq = verdict.frame_seq
-                    if verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2:
-                        self._consec_preempt_hits += 1
-                    elif verdict.playbook_id in ("CONT", "NOOP"):
-                        self._consec_preempt_hits = 0
-                    if (
-                        self._consec_preempt_hits >= self.preemption_min_hits
-                        and verdict.playbook_id in _PREEMPT_PLAYBOOKS
-                        and verdict.risk >= 2
-                        and (now - self._last_preempt_time) >= self.preemption_cooldown_s
-                    ):
-                        return self._execute_preemption(run_id, verdict)
+            if allow_preemption:
+                preempt_res = self._poll_and_preempt_if_needed(run_id, active_goto=True)
+                if preempt_res is not None:
+                    return preempt_res
             time.sleep(min(0.05, period_s * 0.25))
         return waypoint_mailbox.timeout_result(seq, timeout_s, run_id)
 
@@ -430,7 +641,8 @@ class Phase5EmbodiedLiveRunner:
             return
         obs = waypoint_mailbox.read_observation(self.mailbox)
         pair = _extract_pose(obs, self.pose_source)
-        robot_xyz = pair[0] if pair is not None else (0.0, 0.0, 0.0)
+        robot_xyz = pair[0] if pair is not None else [0.0, 0.0, 0.0]
+        yaw_rad = pair[1] if pair is not None else 0.0
         sim_frame = waypoint_mailbox.latest_sim_frame(self.capture_dir)
         raw_rgb = (sim_frame.get("latest") if isinstance(sim_frame, dict) else None) or fallback_rgb
         if raw_rgb is None:
@@ -441,9 +653,39 @@ class Phase5EmbodiedLiveRunner:
         resized = _resize_rgb_for_fast_selector(raw_rgb, dst)
         if resized is None:
             return
+        stamp_ns = time.monotonic_ns()
+        grid = load_static_grid_for_floor(
+            self.run_dir,
+            robot_xyz[2],
+            active_chart_npz=self._active_chart_npz,
+        )
+        recent_pts, pts_stamp_ns = load_recent_measured_points(self.run_dir, window_s=0.60)
+        stamp_s = (pts_stamp_ns / 1e9) if pts_stamp_ns is not None else (stamp_ns / 1e9)
+        overlays = self._live_track_extractor.update(
+            recent_pts,
+            grid,
+            robot_xyz=robot_xyz,
+            stamp_s=stamp_s,
+        )
+        bev_path = self.frames_dir / f"bev_{self._fast_frame_seq:04d}.jpg"
+        comp_path = self.frames_dir / f"fast_comp_{self._fast_frame_seq:04d}.jpg"
+        bev_obs = render_ego_bev_and_composite(
+            grid=grid,
+            overlays=overlays,
+            robot_xyz=robot_xyz,
+            yaw_rad=yaw_rad,
+            bev_out_path=bev_path,
+            front_rgb_path=raw_rgb,
+            composite_out_path=comp_path,
+            robot_state=self._current_robot_state,
+            goal_xyz_m=self._current_goal_xyz,
+        )
+        self._latest_sector_clearance = dict(bev_obs.sector_clearance_m)
+        self._latest_min_static_clearance_m = bev_obs.min_static_clearance_m
+        self._latest_dynamic_tracks_body = list(bev_obs.dynamic_tracks_body)
+        tail_image = bev_obs.composite_image_path or resized
         if len(self._prefix_images) < 4 and not self.enable_fast_preemption:
             self._prefix_images.append(resized)
-        stamp_ns = time.monotonic_ns()
         status = self._read_backend_status()
         if status.get("stats"):
             self.midterm_store.update_degeneracy_status(
@@ -454,9 +696,10 @@ class Phase5EmbodiedLiveRunner:
                     is_degenerate=False,
                 )
             )
+        shadow_step = _build_shadow_step_from_overlays(overlays, stamp_ns)
         snap = read_midterm_snapshot(
             self.midterm_store,
-            _empty_shadow_step(stamp_ns),
+            shadow_step,
             as_of_ns=stamp_ns,
         )
         br_res = self.bridge.consume(
@@ -464,18 +707,29 @@ class Phase5EmbodiedLiveRunner:
             robot_xyz=robot_xyz,
             action_epoch=self._action_epoch,
             state_epoch=self._fast_frame_seq,
+            min_static_clearance_m=bev_obs.min_static_clearance_m,
         )
-        # 实时抢占模式下仅送当前最新前视帧，避免出生点静止行人图像滞留 Prefix B 导致持续误抢占
+        goal_rel_m: list[float] | None = None
+        if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
+            dx = self._current_goal_xyz[0] - robot_xyz[0]
+            dy = self._current_goal_xyz[1] - robot_xyz[1]
+            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+            goal_rel_m = [c * dx + s * dy, -s * dx + c * dy, self._current_goal_xyz[2] - robot_xyz[2]]
+        # 实时抢占模式下仅送当前最新双联图，避免出生点静止行人图像滞留 Prefix B 导致持续误抢占
         prefix_imgs = () if self.enable_fast_preemption else tuple(self._prefix_images)
         bundle = self.context_builder.build_bundle(
             topology_summary={"floors": ["F1", "F2"] if self.two_floor_explore else ["F1"], "task": self.task_instruction},
-            submap_summary=br_res.to_submap_summary(),
+            submap_summary=br_res.to_stable_submap_summary(),
             prefix_b_images=prefix_imgs,
-            delta_tail_image=resized,
+            delta_tail_image=tail_image,
             probe_signal=br_res.probe_signal,
-            track_deltas=br_res.track_records,
+            track_deltas=(bev_obs.dynamic_tracks_body or br_res.track_records),
             prefix_revision=1,
             extra_redlines=_DEFAULT_FAST_REDLINES,
+            robot_state=self._current_robot_state,
+            current_goal_rel_m=goal_rel_m,
+            sector_clearance_m=bev_obs.sector_clearance_m,
+            stamp_ns=stamp_ns,
         )
         msgs = self.context_builder.build_messages(bundle, supports_vision=True)
         self._fast_runner.submit(
@@ -837,6 +1091,18 @@ class Phase5EmbodiedLiveRunner:
                 tc = active_chart.get("turning_circle") if isinstance(active_chart, dict) else None
                 if isinstance(tc, dict) and isinstance(tc.get("safe"), bool):
                     self._last_turning_circle_safe = tc["safe"]
+                chart_npz = active_chart.get("npz") or active_chart.get("npz_path") if isinstance(active_chart, dict) else None
+                if chart_npz:
+                    self._active_chart_npz = chart_npz
+                # 在 IDLE_NO_GOAL 阶段（已有快选帧流且非首步冷启动）同样检查 360° 避让，消除原地盲区。
+                self._current_robot_state = "IDLE_NO_GOAL"
+                self._current_goal_xyz = None
+                if self._fast_runner is not None and (step > 1 or self._fast_frame_seq > 0):
+                    self._pump_fast_selector_once(fallback_rgb=rgb_path)
+                    idle_preempt = self._poll_and_preempt_if_needed(run_id, active_goto=False)
+                    if idle_preempt is not None:
+                        last_feedback = f"idle_avoid:{idle_preempt.get('playbook_id')}:{idle_preempt.get('reason')}"
+                        continue
                 candidates = self._filter_exploration_candidates(raw_candidates, robot_xyz, step)
                 if reached_floor2 and not candidates and self._floor2_entry_xyz is not None:
                     offsets = (
@@ -869,10 +1135,40 @@ class Phase5EmbodiedLiveRunner:
                         "confidence": round(det.confidence, 3),
                     })
                     if det.text:
-                        self.memory.graph.add_keyframe(f"kf_p5_{step}", np.eye(4))
+                        kf_id = f"kf_p5_{step}"
+                        self.memory.graph.add_keyframe(
+                            kf_id,
+                            self._pose_matrix(robot_xyz, yaw_rad),
+                            rgb_path=str(rgb_path),
+                        )
+                        floor_id = "F2" if reached_floor2 else "F1"
+                        self.anchor_index.upsert_anchor(
+                            MemoryAnchorRecord(
+                                anchor_id=f"sign_p5_{step}",
+                                anchor_kind="signage",
+                                room_id=floor_id,
+                                floor_id=floor_id,
+                                label=det.text[:48],
+                                world_center_xyz=(float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])),
+                                world_extent_xyz=(0.4, 0.1, 0.3),
+                                best_keyframe_id=kf_id,
+                                best_crop_score=float(det.confidence),
+                                ocr_text=det.text,
+                            )
+                        )
+                        self._signage_ocr_notes.append({
+                            "step": step,
+                            "floor": floor_id,
+                            "text": det.text,
+                            "confidence": round(float(det.confidence), 3),
+                        })
 
-                # 慢脑多模态规划（探索模式下抑制过早 stop_claim）
+                # 慢脑多模态规划（完整注入 OCR、历史动作、360° 净空、动态事件与记忆召回结果）
                 cand_map = {str(c.get("id")): c for c in candidates if c.get("id")}
+                dynamic_events = [
+                    *[{"kind": "preempt", "playbook": e["playbook_id"], "reason": e["reason_code"], "step_xyz": e.get("robot_xyz")} for e in self._preemption_events[-3:]],
+                    *[{"kind": "track", "id": t["track_id"], "dist_m": t["dist_m"], "bearing_deg": t["bearing_deg"], "closing": t["closing"], "ttc_s": t["ttc_s"]} for t in self._latest_dynamic_tracks_body[:3]],
+                ]
                 decision = self.planner.decide(
                     task_instruction=self.task_instruction,
                     step_index=step,
@@ -884,9 +1180,48 @@ class Phase5EmbodiedLiveRunner:
                     stop_radius_m=self.stop_radius_m,
                     estimated_travel_m=eff_travel_m,
                     last_feedback=last_feedback,
+                    tool_recall_result=self._last_recall_result,
                     rgb_path=rgb_path,
                     local_map_path=local_map_path,
+                    extra_rgb_paths=self._last_recall_images,
+                    recent_history=self._recent_history[-6:],
+                    signage_ocr_notes=self._signage_ocr_notes[-8:],
+                    dynamic_events=dynamic_events,
+                    sector_clearance_m=self._latest_sector_clearance,
                 )
+                self._ingest_planner_observations(
+                    step,
+                    robot_xyz,
+                    yaw_rad,
+                    rgb_path,
+                    decision,
+                    floor_id=("F2" if reached_floor2 else "F1"),
+                )
+                # 单步内至多执行 1 次真实 query_memory 召回，随后立即再决策一次。
+                if decision.action == "query_memory":
+                    recall, recall_imgs = self._execute_memory_recall(decision.query or self.target_label or "")
+                    self._last_recall_result = recall
+                    self._last_recall_images = recall_imgs
+                    decision = self.planner.decide(
+                        task_instruction=self.task_instruction,
+                        step_index=step,
+                        robot_xyz=robot_xyz,
+                        yaw_rad=yaw_rad,
+                        candidates=candidates,
+                        memory_l0=self.memory.l0_global_topology(),
+                        target_label=self.target_label,
+                        stop_radius_m=self.stop_radius_m,
+                        estimated_travel_m=eff_travel_m,
+                        last_feedback=f"query_memory({decision.query or self.target_label}) completed",
+                        tool_recall_result=self._last_recall_result,
+                        rgb_path=rgb_path,
+                        local_map_path=local_map_path,
+                        extra_rgb_paths=self._last_recall_images,
+                        recent_history=self._recent_history[-6:],
+                        signage_ocr_notes=self._signage_ocr_notes[-8:],
+                        dynamic_events=dynamic_events,
+                        sector_clearance_m=self._latest_sector_clearance,
+                    )
 
                 if decision.action == "scan" and self._consecutive_scans >= 1 and candidates:
                     fallback_id = str(candidates[0].get("id"))
@@ -918,6 +1253,8 @@ class Phase5EmbodiedLiveRunner:
                 if decision.action == "goto_candidate" and decision.target_id in cand_map:
                     cand = cand_map[decision.target_id]
                     goal_xyz = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
+                    self._current_robot_state = f"GOTO_{decision.target_id}"
+                    self._current_goal_xyz = [float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])]
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
                     req = waypoint_mailbox.submit(
@@ -938,6 +1275,8 @@ class Phase5EmbodiedLiveRunner:
                         fallback_rgb=rgb_path,
                         allow_preemption=True,
                     )
+                    self._current_robot_state = "IDLE_NO_GOAL"
+                    self._current_goal_xyz = None
                     if res.get("success"):
                         reached_goals += 1
                     elif not res.get("preempted"):
@@ -947,6 +1286,8 @@ class Phase5EmbodiedLiveRunner:
                     last_feedback = f"goto {decision.target_id} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "goto_xyz" and decision.xyz is not None and len(decision.xyz) == 3:
                     goal_xyz = [float(decision.xyz[0]), float(decision.xyz[1]), float(decision.xyz[2])]
+                    self._current_robot_state = "GOTO_XYZ"
+                    self._current_goal_xyz = list(goal_xyz)
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
                     req = waypoint_mailbox.submit(
@@ -967,6 +1308,8 @@ class Phase5EmbodiedLiveRunner:
                         fallback_rgb=rgb_path,
                         allow_preemption=True,
                     )
+                    self._current_robot_state = "IDLE_NO_GOAL"
+                    self._current_goal_xyz = None
                     if res.get("success"):
                         reached_goals += 1
                     elif not res.get("preempted"):
@@ -990,6 +1333,15 @@ class Phase5EmbodiedLiveRunner:
                 else:
                     last_feedback = f"{decision.action} ({decision.reason})"
 
+                self._recent_history.append({
+                    "step": step,
+                    "floor": "F2" if reached_floor2 else "F1",
+                    "action": decision.action,
+                    "target_id": decision.target_id,
+                    "status": exec_info.get("status"),
+                    "success": exec_info.get("success"),
+                    "reason": exec_info.get("reason") or decision.reason,
+                })
                 step_logs.append({
                     "step": step,
                     "floor": "F2" if reached_floor2 else "F1",

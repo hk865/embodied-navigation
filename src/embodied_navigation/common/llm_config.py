@@ -433,6 +433,7 @@ def encode_image_part(
     max_bytes: int = MAX_IMAGE_UPLOAD_BYTES,
     compress_max_bytes: int | None = None,
     jpeg_quality: int = 85,
+    detail: str = "low",
 ) -> dict[str, Any] | None:
     """将通过校验的本地 PNG/JPEG/WEBP 文件编码为 OpenAI 视觉 ``image_url`` 分块。"""
     resolved, raw, mime, err = _read_validated_image_bytes(
@@ -447,12 +448,15 @@ def encode_image_part(
             compress_max_bytes=int(compress_max_bytes),
             jpeg_quality=int(jpeg_quality),
         )
+    norm_detail = str(detail or "low").strip().lower()
+    if norm_detail not in ("low", "high", "auto"):
+        norm_detail = "low"
     encoded = base64.b64encode(raw).decode("ascii")
     return {
         "type": "image_url",
         "image_url": {
             "url": f"data:{mime};base64,{encoded}",
-            "detail": "low",
+            "detail": norm_detail,
         },
     }
 

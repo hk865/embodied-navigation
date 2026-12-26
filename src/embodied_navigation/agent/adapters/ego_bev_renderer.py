@@ -1,0 +1,703 @@
+"""360° 自车居中（Heading-Up）Ego-BEV 局部地图渲染、扇区净空与轻量动态簇跟踪。
+
+纯 NumPy + Pillow 模块（零 ROS / Isaac 依赖），用于为 Layer 1 快选脑提供
+`[左: 前视 RGB | 右: 360° 静态 SLAM + 动态速度箭头 BEV]` 双联图与精准机体系遥测。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+
+@dataclass(frozen=True)
+class EgoDynamicOverlay:
+    """叠加在 360° Ego-BEV 上的单个动态目标世界坐标状态。"""
+
+    track_id: str
+    xyz_m: tuple[float, float, float]
+    vel_xyz_mps: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    radius_m: float = 0.30
+    label: str = "dynamic"
+    history_xyz: tuple[tuple[float, float, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class StaticFloorGrid:
+    """单层静态稀疏栅格切片（0=空地，1=障碍，-1=未知）。"""
+
+    ix: np.ndarray
+    iy: np.ndarray
+    code: np.ndarray
+    resolution_m: float
+    level_z_m: float
+    source: str = "operator_grid"
+
+
+@dataclass(frozen=True)
+class EgoBevObservation:
+    """单帧 360° Ego-BEV 渲染产物与机体系净空/动态汇总。"""
+
+    bev_image_path: Path
+    composite_image_path: Path | None
+    sector_clearance_m: dict[str, float | None]
+    min_static_clearance_m: float | None
+    dynamic_tracks_body: list[dict[str, Any]]
+    render_ms: float
+
+
+def _atomic_save_jpeg(image: Image.Image, dst_path: Path, *, quality: int = 82) -> Path:
+    """原子写出 JPEG 文件，避免异步读图看到半截文件。"""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_path.with_name(f".{dst_path.stem}.tmp.{dst_path.suffix.lstrip('.')}")
+    image.save(tmp, format="JPEG", quality=quality)
+    tmp.replace(dst_path)
+    return dst_path
+
+
+def _load_chart_npz(npz_path: Path, *, source: str) -> StaticFloorGrid | None:
+    """读取包含 `ix/iy/code` 的稀疏高度层占据栅格与伴生 `.json` 元数据。"""
+    if not npz_path.is_file():
+        return None
+    meta_path = npz_path.with_suffix(".json")
+    resolution_m = 0.05
+    level_z_m = 0.0
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            resolution_m = float(meta.get("resolution_m", 0.05))
+            level_z_m = float(meta.get("level_z_m", 0.0))
+        except (OSError, ValueError, TypeError):
+            pass
+    if not math.isfinite(resolution_m) or resolution_m <= 0.0:
+        resolution_m = 0.05
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            if not {"ix", "iy", "code"}.issubset(data.files):
+                return None
+            ix = np.asarray(data["ix"], dtype=np.int32)
+            iy = np.asarray(data["iy"], dtype=np.int32)
+            code = np.asarray(data["code"], dtype=np.int32)
+    except Exception:
+        return None
+    if ix.size == 0 or ix.shape != iy.shape or ix.shape != code.shape:
+        return None
+    return StaticFloorGrid(
+        ix=ix,
+        iy=iy,
+        code=code,
+        resolution_m=resolution_m,
+        level_z_m=level_z_m,
+        source=source,
+    )
+
+
+def _rasterize_measured_points(
+    points_xyz: np.ndarray,
+    robot_z: float,
+    *,
+    resolution_m: float = 0.10,
+) -> StaticFloorGrid | None:
+    """当尚无 `operator_grid` 栅格时，用实测点云按离地高度切片构建简易静态占据栅格。"""
+    if points_xyz.ndim != 2 or points_xyz.shape[0] == 0 or points_xyz.shape[1] < 3:
+        return None
+    z_lo = float(robot_z) + 0.15
+    z_hi = float(robot_z) + 1.60
+    mask = (
+        np.isfinite(points_xyz[:, 0])
+        & np.isfinite(points_xyz[:, 1])
+        & np.isfinite(points_xyz[:, 2])
+        & (points_xyz[:, 2] >= z_lo)
+        & (points_xyz[:, 2] <= z_hi)
+    )
+    pts = points_xyz[mask]
+    if pts.shape[0] == 0:
+        return None
+    ix = np.floor(pts[:, 0] / resolution_m).astype(np.int32)
+    iy = np.floor(pts[:, 1] / resolution_m).astype(np.int32)
+    packed = np.unique(np.column_stack((ix, iy)), axis=0)
+    return StaticFloorGrid(
+        ix=packed[:, 0].astype(np.int32),
+        iy=packed[:, 1].astype(np.int32),
+        code=np.ones(packed.shape[0], dtype=np.int32),
+        resolution_m=resolution_m,
+        level_z_m=float(robot_z),
+        source="measured_points_fallback",
+    )
+
+
+def load_static_grid_for_floor(
+    run_dir: str | Path,
+    robot_z: float,
+    *,
+    active_chart_npz: str | Path | None = None,
+) -> StaticFloorGrid | None:
+    """按优先级加载当前楼层静态栅格：活跃高度层快照 -> `operator_grid` -> 实测点云。"""
+    root = Path(run_dir)
+    if active_chart_npz is not None:
+        grid = _load_chart_npz(Path(active_chart_npz), source="active_height_chart")
+        if grid is not None:
+            return grid
+
+    op_dir = root / "operator_grid"
+    if op_dir.is_dir():
+        candidates: list[tuple[float, int, Path]] = []
+        for npz_path in op_dir.glob("level_*_operator_map_partial.npz"):
+            meta_path = npz_path.with_suffix(".json")
+            level_z = None
+            cell_count = 0
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    level_z = float(meta.get("level_z_m"))
+                    counts = meta.get("counts") or {}
+                    cell_count = int(counts.get("free", 0)) + int(counts.get("occupied", 0))
+                except (OSError, ValueError, TypeError):
+                    level_z = None
+            if level_z is None:
+                stem = npz_path.stem.replace("level_", "").replace("_operator_map_partial", "")
+                try:
+                    level_z = float(stem.replace("+", ""))
+                except ValueError:
+                    continue
+            if not math.isfinite(level_z) or cell_count <= 0:
+                continue
+            candidates.append((abs(level_z - float(robot_z)), -cell_count, npz_path))
+        if candidates:
+            candidates.sort()
+            for _dz, _neg_cnt, npz_path in candidates:
+                grid = _load_chart_npz(npz_path, source="operator_grid")
+                if grid is not None:
+                    return grid
+
+    measured_path = root / "capture" / "interactive" / "planner_measured_map.npz"
+    if measured_path.is_file():
+        try:
+            with np.load(measured_path, allow_pickle=False) as data:
+                if "points_xyz_m" in data.files:
+                    return _rasterize_measured_points(
+                        np.asarray(data["points_xyz_m"], dtype=np.float64), robot_z
+                    )
+        except Exception:
+            return None
+    return None
+
+
+def load_recent_measured_points(
+    run_dir: str | Path,
+    *,
+    window_s: float = 0.60,
+) -> tuple[np.ndarray, int | None]:
+    """读取 `planner_measured_map.npz` 中最新 `window_s` 秒内的实测点云。"""
+    measured_path = Path(run_dir) / "capture" / "interactive" / "planner_measured_map.npz"
+    if not measured_path.is_file():
+        return np.zeros((0, 3), dtype=np.float64), None
+    try:
+        with np.load(measured_path, allow_pickle=False) as data:
+            if "points_xyz_m" not in data.files or "point_source_stamp_ns" not in data.files:
+                return np.zeros((0, 3), dtype=np.float64), None
+            pts = np.asarray(data["points_xyz_m"], dtype=np.float64)
+            stamps = np.asarray(data["point_source_stamp_ns"], dtype=np.int64)
+    except Exception:
+        return np.zeros((0, 3), dtype=np.float64), None
+    if pts.shape[0] == 0 or pts.shape[0] != stamps.shape[0]:
+        return np.zeros((0, 3), dtype=np.float64), None
+    max_stamp = int(np.max(stamps))
+    cutoff = max_stamp - int(round(max(0.1, float(window_s)) * 1e9))
+    keep = stamps >= cutoff
+    return pts[keep], max_stamp
+
+
+def _world_to_body_xy(dx: np.ndarray | float, dy: np.ndarray | float, yaw_rad: float):
+    """将世界系相对偏移 `(dx, dy)` 旋转为车头朝上机体系 `(fwd, left)`。"""
+    c = math.cos(float(yaw_rad))
+    s = math.sin(float(yaw_rad))
+    fwd = c * dx + s * dy
+    left = -s * dx + c * dy
+    return fwd, left
+
+
+class LiveDynamicClusterTracker:
+    """轻量 360° 瞬时动态簇跟踪器（在实时 ROS 影子轨尚未接通时作在线兜底）。
+
+    筛选落在已知静态空地（`code == 0`）且高于地面的最新点云，按 0.5 m 网格聚类，
+    并用最近邻做跨帧关联以估计速度矢量与历史尾迹。
+    """
+
+    def __init__(
+        self,
+        *,
+        cell_m: float = 0.50,
+        min_points: int = 4,
+        assoc_dist_m: float = 0.90,
+        max_history: int = 6,
+        max_age_s: float = 1.50,
+    ) -> None:
+        self.cell_m = float(cell_m)
+        self.min_points = int(min_points)
+        self.assoc_dist_m = float(assoc_dist_m)
+        self.max_history = max(2, int(max_history))
+        self.max_age_s = float(max_age_s)
+        self._next_id = 1
+        self._tracks: dict[int, dict[str, Any]] = {}
+
+    def update(
+        self,
+        recent_points: np.ndarray,
+        grid: StaticFloorGrid | None,
+        *,
+        robot_xyz: Sequence[float],
+        stamp_s: float,
+    ) -> list[EgoDynamicOverlay]:
+        """消费最新局部点云与静态空地栅格，返回当前活跃动态目标覆盖层。"""
+        now_s = float(stamp_s)
+        for tid in [k for k, v in self._tracks.items() if (now_s - v["last_s"]) > self.max_age_s]:
+            self._tracks.pop(tid, None)
+
+        clusters: list[tuple[np.ndarray, float]] = []
+        if grid is not None and recent_points.shape[0] > 0:
+            free_mask = grid.code == 0
+            if np.any(free_mask):
+                free_keys = set(
+                    zip(grid.ix[free_mask].tolist(), grid.iy[free_mask].tolist())
+                )
+                rx, ry, rz = float(robot_xyz[0]), float(robot_xyz[1]), float(robot_xyz[2])
+                dx = recent_points[:, 0] - rx
+                dy = recent_points[:, 1] - ry
+                dist = np.hypot(dx, dy)
+                keep = (
+                    np.isfinite(recent_points).all(axis=1)
+                    & (dist >= 0.35)
+                    & (dist <= 5.5)
+                    & (recent_points[:, 2] >= rz + 0.25)
+                    & (recent_points[:, 2] <= rz + 1.65)
+                )
+                pts = recent_points[keep]
+                if pts.shape[0] >= self.min_points:
+                    gix = np.floor(pts[:, 0] / grid.resolution_m).astype(np.int32)
+                    giy = np.floor(pts[:, 1] / grid.resolution_m).astype(np.int32)
+                    in_free = np.fromiter(
+                        ((int(x), int(y)) in free_keys for x, y in zip(gix, giy)),
+                        dtype=bool,
+                        count=pts.shape[0],
+                    )
+                    dyn_pts = pts[in_free]
+                    if dyn_pts.shape[0] >= self.min_points:
+                        bins: dict[tuple[int, int], list[np.ndarray]] = {}
+                        for pt in dyn_pts:
+                            key = (
+                                int(math.floor(float(pt[0]) / self.cell_m)),
+                                int(math.floor(float(pt[1]) / self.cell_m)),
+                            )
+                            bins.setdefault(key, []).append(pt)
+                        # 按 8 邻域合并相邻网格单元，避免行人恰好站在 0.5m 边界上被拆散漏检。
+                        visited: set[tuple[int, int]] = set()
+                        for start_key in bins:
+                            if start_key in visited:
+                                continue
+                            stack = [start_key]
+                            visited.add(start_key)
+                            group: list[np.ndarray] = []
+                            while stack:
+                                cx_i, cy_i = stack.pop()
+                                group.extend(bins[(cx_i, cy_i)])
+                                for ox in (-1, 0, 1):
+                                    for oy in (-1, 0, 1):
+                                        nk = (cx_i + ox, cy_i + oy)
+                                        if nk in bins and nk not in visited:
+                                            visited.add(nk)
+                                            stack.append(nk)
+                            if len(group) < self.min_points:
+                                continue
+                            arr = np.asarray(group, dtype=np.float64)
+                            center = np.mean(arr, axis=0)
+                            rad = float(
+                                np.clip(
+                                    np.max(np.hypot(arr[:, 0] - center[0], arr[:, 1] - center[1])),
+                                    0.25,
+                                    0.65,
+                                )
+                            )
+                            clusters.append((center, rad))
+
+        # 贪心最近邻匹配已有轨迹
+        used_tids: set[int] = set()
+        for center, rad in clusters:
+            best_tid = None
+            best_dist = self.assoc_dist_m
+            for tid, tr in self._tracks.items():
+                if tid in used_tids:
+                    continue
+                d = float(np.linalg.norm(center[:2] - tr["center"][:2]))
+                if d <= best_dist:
+                    best_dist = d
+                    best_tid = tid
+            if best_tid is None:
+                tid = self._next_id
+                self._next_id += 1
+                self._tracks[tid] = {
+                    "center": center.copy(),
+                    "vel": np.zeros(3, dtype=np.float64),
+                    "radius_m": rad,
+                    "last_s": now_s,
+                    "history": [tuple(float(v) for v in center)],
+                    "hits": 1,
+                }
+                used_tids.add(tid)
+            else:
+                tr = self._tracks[best_tid]
+                dt = now_s - float(tr["last_s"])
+                if dt >= 0.05:
+                    raw_vel = (center - tr["center"]) / dt
+                    speed = float(np.linalg.norm(raw_vel[:2]))
+                    if speed <= 3.5:
+                        tr["vel"] = 0.55 * raw_vel + 0.45 * tr["vel"]
+                tr["center"] = center.copy()
+                tr["radius_m"] = rad
+                tr["last_s"] = now_s
+                tr["hits"] += 1
+                hist = list(tr["history"])
+                hist.append(tuple(float(v) for v in center))
+                tr["history"] = hist[-self.max_history :]
+                used_tids.add(best_tid)
+
+        overlays: list[EgoDynamicOverlay] = []
+        for tid in sorted(self._tracks):
+            tr = self._tracks[tid]
+            if (now_s - tr["last_s"]) > 0.80:
+                continue
+            overlays.append(
+                EgoDynamicOverlay(
+                    track_id=f"T{tid}",
+                    xyz_m=(float(tr["center"][0]), float(tr["center"][1]), float(tr["center"][2])),
+                    vel_xyz_mps=(float(tr["vel"][0]), float(tr["vel"][1]), float(tr["vel"][2])),
+                    radius_m=float(tr["radius_m"]),
+                    label="dynamic_cluster",
+                    history_xyz=tuple(tr["history"]),
+                )
+            )
+        return overlays
+
+
+def compute_sector_clearances(
+    grid: StaticFloorGrid | None,
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    radius_m: float = 5.0,
+    self_radius_m: float = 0.22,
+) -> tuple[dict[str, float | None], float | None]:
+    """根据静态占据栅格计算前/左/右/后四扇区最近静态墙距与全局最小净空。"""
+    sectors: dict[str, float | None] = {
+        "front": None,
+        "left": None,
+        "right": None,
+        "back": None,
+    }
+    if grid is None:
+        return sectors, None
+    occ = grid.code == 1
+    if not np.any(occ):
+        return sectors, None
+    wx = (grid.ix[occ].astype(np.float64) + 0.5) * grid.resolution_m
+    wy = (grid.iy[occ].astype(np.float64) + 0.5) * grid.resolution_m
+    dx = wx - float(robot_xyz[0])
+    dy = wy - float(robot_xyz[1])
+    dist = np.hypot(dx, dy)
+    keep = (dist >= self_radius_m) & (dist <= radius_m)
+    if not np.any(keep):
+        return sectors, None
+    fwd, left = _world_to_body_xy(dx[keep], dy[keep], yaw_rad)
+    dk = dist[keep]
+    bearing = np.degrees(np.arctan2(left, fwd))
+
+    masks = {
+        "front": np.abs(bearing) <= 45.0,
+        "left": (bearing > 45.0) & (bearing <= 135.0),
+        "right": (bearing >= -135.0) & (bearing < -45.0),
+        "back": np.abs(bearing) > 135.0,
+    }
+    for name, mask in masks.items():
+        if np.any(mask):
+            sectors[name] = round(float(np.min(dk[mask])), 2)
+    min_overall = round(float(np.min(dk)), 2)
+    return sectors, min_overall
+
+
+def summarize_tracks_body(
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    robot_radius_m: float = 0.30,
+) -> list[dict[str, Any]]:
+    """将动态目标汇总为紧凑机体系 JSON（含方位角、逼近速度与 TTC）。"""
+    rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
+    items: list[dict[str, Any]] = []
+    for ov in overlays:
+        dx = float(ov.xyz_m[0]) - rx
+        dy = float(ov.xyz_m[1]) - ry
+        dist = math.hypot(dx, dy)
+        fwd, left = _world_to_body_xy(dx, dy, yaw_rad)
+        vx_b, vy_b = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw_rad)
+        bearing_deg = math.degrees(math.atan2(left, fwd)) if dist > 1e-6 else 0.0
+        speed_mps = math.hypot(vx_b, vy_b)
+        closing_mps = (
+            -(dx * float(ov.vel_xyz_mps[0]) + dy * float(ov.vel_xyz_mps[1])) / dist
+            if dist > 1e-6
+            else 0.0
+        )
+        closing = closing_mps > 0.10
+        eff_dist = max(0.0, dist - float(ov.radius_m) - float(robot_radius_m))
+        ttc_s = round(eff_dist / closing_mps, 2) if closing else None
+        items.append(
+            {
+                "track_id": ov.track_id,
+                "semantic_label": ov.label,
+                "lifecycle": "moving" if speed_mps >= 0.10 else "active",
+                "center_xyz": [round(float(v), 2) for v in ov.xyz_m],
+                "velocity_xyz": [round(float(v), 2) for v in ov.vel_xyz_mps],
+                "dist_m": round(dist, 2),
+                "bearing_deg": round(bearing_deg, 1),
+                "rel_speed_mps": round(speed_mps, 2),
+                "closing_mps": round(closing_mps, 2),
+                "closing": closing,
+                "ttc_s": ttc_s,
+            }
+        )
+    items.sort(key=lambda row: row["dist_m"])
+    return items
+
+
+def _render_bev_canvas(
+    grid: StaticFloorGrid | None,
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    sector_clearance_m: Mapping[str, float | None],
+    robot_state: str = "IDLE_NO_GOAL",
+    goal_xyz_m: Sequence[float] | None = None,
+    size_px: int = 384,
+    range_m: float = 5.0,
+) -> Image.Image:
+    """绘制单张 `size_px×size_px` 车头朝上 360° Ego-BEV 俯视图。"""
+    canvas = np.full((size_px, size_px, 3), (212, 216, 222), dtype=np.uint8)
+    half = size_px * 0.5
+    ppm = half / float(range_m)
+    rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
+
+    def _body_to_px(fwd_val: float, left_val: float) -> tuple[int, int]:
+        # 图像横轴向右为 +right（-left），纵轴向上为 +fwd
+        px = int(round(half - left_val * ppm))
+        py = int(round(half - fwd_val * ppm))
+        return px, py
+
+    if grid is not None and grid.ix.size > 0:
+        wx = (grid.ix.astype(np.float64) + 0.5) * grid.resolution_m
+        wy = (grid.iy.astype(np.float64) + 0.5) * grid.resolution_m
+        dx = wx - rx
+        dy = wy - ry
+        near = (np.abs(dx) <= range_m * 1.5) & (np.abs(dy) <= range_m * 1.5)
+        if np.any(near):
+            fwd, left = _world_to_body_xy(dx[near], dy[near], yaw_rad)
+            codes = grid.code[near]
+            cell_px = max(2, int(math.ceil(grid.resolution_m * ppm)))
+            px_arr = np.round(half - left * ppm).astype(np.int32)
+            py_arr = np.round(half - fwd * ppm).astype(np.int32)
+            in_bounds = (
+                (px_arr >= -cell_px)
+                & (px_arr < size_px + cell_px)
+                & (py_arr >= -cell_px)
+                & (py_arr < size_px + cell_px)
+            )
+            px_arr, py_arr, codes = px_arr[in_bounds], py_arr[in_bounds], codes[in_bounds]
+            # 先绘空地再绘障碍，保证硬墙在视觉上始终不被覆盖
+            r_half = cell_px // 2
+            for code_val, color in ((0, (248, 250, 252)), (1, (30, 34, 40))):
+                sel = codes == code_val
+                if not np.any(sel):
+                    continue
+                xs = px_arr[sel]
+                ys = py_arr[sel]
+                for oy in range(-r_half, r_half + 1):
+                    yy = np.clip(ys + oy, 0, size_px - 1)
+                    for ox in range(-r_half, r_half + 1):
+                        xx = np.clip(xs + ox, 0, size_px - 1)
+                        canvas[yy, xx] = color
+
+    img = Image.fromarray(canvas, mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    # 同心距离环（1m / 2m / 3m / 4m）与十字坐标参考线
+    for r_m in (1.0, 2.0, 3.0, 4.0):
+        rad_px = r_m * ppm
+        draw.ellipse(
+            (half - rad_px, half - rad_px, half + rad_px, half + rad_px),
+            outline=(165, 175, 188),
+            width=1,
+        )
+        draw.text((half + 3, half - rad_px + 2), f"{int(r_m)}m", fill=(100, 110, 125))
+    draw.line((half, 0, half, size_px), fill=(195, 202, 212), width=1)
+    draw.line((0, half, size_px, half), fill=(195, 202, 212), width=1)
+
+    # 航点方向箭头（若无目标则在顶部醒目标注 IDLE_NO_GOAL）
+    if goal_xyz_m is not None and len(goal_xyz_m) >= 2:
+        g_fwd, g_left = _world_to_body_xy(float(goal_xyz_m[0]) - rx, float(goal_xyz_m[1]) - ry, yaw_rad)
+        g_dist = math.hypot(g_fwd, g_left)
+        clamp_scale = min(1.0, (range_m - 0.35) / max(g_dist, 1e-6))
+        gx, gy = _body_to_px(g_fwd * clamp_scale, g_left * clamp_scale)
+        draw.line((half, half, gx, gy), fill=(37, 99, 235), width=2)
+        draw.ellipse((gx - 5, gy - 5, gx + 5, gy + 5), fill=(37, 99, 235), outline=(255, 255, 255))
+        draw.text((gx + 6, gy - 6), f"GOAL {g_dist:.1f}m", fill=(29, 78, 216))
+
+    # 绘制 360° 动态目标、历史尾迹与 1.5s 预测速度箭头
+    for ov in overlays:
+        for idx, hpt in enumerate(ov.history_xyz[:-1]):
+            hf, hl = _world_to_body_xy(float(hpt[0]) - rx, float(hpt[1]) - ry, yaw_rad)
+            hx, hy = _body_to_px(hf, hl)
+            if 0 <= hx < size_px and 0 <= hy < size_px:
+                dot_r = 2 if idx < len(ov.history_xyz) - 2 else 3
+                draw.ellipse((hx - dot_r, hy - dot_r, hx + dot_r, hy + dot_r), fill=(248, 113, 113))
+        df, dl = _world_to_body_xy(float(ov.xyz_m[0]) - rx, float(ov.xyz_m[1]) - ry, yaw_rad)
+        ox, oy = _body_to_px(df, dl)
+        rad_px = max(6, int(round(max(0.20, float(ov.radius_m)) * ppm)))
+        dist = math.hypot(df, dl)
+        if -rad_px <= ox < size_px + rad_px and -rad_px <= oy < size_px + rad_px:
+            draw.ellipse(
+                (ox - rad_px, oy - rad_px, ox + rad_px, oy + rad_px),
+                fill=(220, 38, 38),
+                outline=(255, 255, 255),
+                width=2,
+            )
+            vf, vl = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw_rad)
+            if math.hypot(vf, vl) >= 0.08:
+                ex, ey = _body_to_px(df + vf * 1.5, dl + vl * 1.5)
+                draw.line((ox, oy, ex, ey), fill=(234, 88, 12), width=3)
+                draw.ellipse((ex - 3, ey - 3, ex + 3, ey + 3), fill=(234, 88, 12))
+            tx = max(4, min(size_px - 88, ox + rad_px + 3))
+            ty = max(24, min(size_px - 18, oy - 7))
+            draw.rectangle((tx - 2, ty - 1, tx + 78, ty + 13), fill=(255, 255, 255))
+            draw.text((tx, ty), f"{ov.track_id} {dist:.1f}m", fill=(185, 28, 28))
+
+    # 机器人中心轮廓与朝上航向箭头
+    c_px = int(round(half))
+    draw.polygon(
+        [(c_px, c_px - 13), (c_px - 9, c_px + 9), (c_px + 9, c_px + 9)],
+        fill=(22, 163, 74),
+        outline=(255, 255, 255),
+    )
+    draw.line((c_px, c_px - 13, c_px, c_px - 24), fill=(22, 163, 74), width=2)
+
+    # 四向方位与实时净空标签
+    def _sec_label(name: str, short: str) -> tuple[str, tuple[int, int, int]]:
+        val = sector_clearance_m.get(name)
+        if val is None:
+            return f"{short}:>5m", (21, 128, 61)
+        color = (185, 28, 28) if val < 0.70 else (21, 128, 61)
+        return f"{short}:{val:.1f}m", color
+
+    for key, short, pos in (
+        ("front", "FWD", (c_px - 28, 26)),
+        ("back", "BACK", (c_px - 32, size_px - 16)),
+        ("left", "L", (6, c_px - 7)),
+        ("right", "R", (size_px - 58, c_px - 7)),
+    ):
+        txt, col = _sec_label(key, short)
+        draw.rectangle((pos[0] - 2, pos[1] - 1, pos[0] + len(txt) * 6 + 3, pos[1] + 12), fill=(255, 255, 255))
+        draw.text(pos, txt, fill=col)
+
+    # 顶部状态横幅
+    banner_color = (180, 83, 9) if "IDLE" in robot_state else (15, 23, 42)
+    draw.rectangle((0, 0, size_px, 21), fill=banner_color)
+    draw.text((6, 4), f"360 EGO-BEV (+/-{int(range_m)}m) | {robot_state}", fill=(255, 255, 255))
+    return img
+
+
+def render_ego_bev_and_composite(
+    *,
+    grid: StaticFloorGrid | None,
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    bev_out_path: str | Path,
+    front_rgb_path: str | Path | None = None,
+    composite_out_path: str | Path | None = None,
+    robot_state: str = "IDLE_NO_GOAL",
+    goal_xyz_m: Sequence[float] | None = None,
+    size_px: int = 384,
+    range_m: float = 5.0,
+) -> EgoBevObservation:
+    """渲染 360° Ego-BEV 并按需与前视 RGB 拼接为 `768×384` 双联图。"""
+    t0 = time.perf_counter()
+    sector_clearance, min_clearance = compute_sector_clearances(
+        grid, robot_xyz, yaw_rad, radius_m=range_m
+    )
+    tracks_body = summarize_tracks_body(overlays, robot_xyz, yaw_rad)
+    bev_img = _render_bev_canvas(
+        grid,
+        overlays,
+        robot_xyz,
+        yaw_rad,
+        sector_clearance_m=sector_clearance,
+        robot_state=robot_state,
+        goal_xyz_m=goal_xyz_m,
+        size_px=size_px,
+        range_m=range_m,
+    )
+    bev_path = _atomic_save_jpeg(bev_img, Path(bev_out_path), quality=82)
+
+    comp_path: Path | None = None
+    if front_rgb_path is not None and composite_out_path is not None and Path(front_rgb_path).is_file():
+        try:
+            comp = Image.new("RGB", (size_px * 2, size_px), (15, 23, 42))
+            with Image.open(front_rgb_path) as raw_rgb:
+                rgb = raw_rgb.convert("RGB")
+                # 等比缩放至 384x(size_px-21) 并居中留边，保留真实透视比例
+                max_h = size_px - 22
+                scale = min(size_px / max(1, rgb.width), max_h / max(1, rgb.height))
+                nw = max(1, int(round(rgb.width * scale)))
+                nh = max(1, int(round(rgb.height * scale)))
+                resized = rgb.resize((nw, nh))
+                ox = (size_px - nw) // 2
+                oy = 22 + (max_h - nh) // 2
+                comp.paste(resized, (ox, oy))
+            cdraw = ImageDraw.Draw(comp)
+            cdraw.rectangle((0, 0, size_px - 1, 21), fill=(15, 23, 42))
+            cdraw.text((6, 4), "FRONT RGB (~85 deg FOV)", fill=(255, 255, 255))
+            comp.paste(bev_img, (size_px, 0))
+            cdraw.line((size_px, 0, size_px, size_px), fill=(255, 255, 255), width=2)
+            comp_path = _atomic_save_jpeg(comp, Path(composite_out_path), quality=82)
+        except Exception:
+            comp_path = None
+
+    render_ms = (time.perf_counter() - t0) * 1000.0
+    return EgoBevObservation(
+        bev_image_path=bev_path,
+        composite_image_path=comp_path,
+        sector_clearance_m=sector_clearance,
+        min_static_clearance_m=min_clearance,
+        dynamic_tracks_body=tracks_body,
+        render_ms=round(render_ms, 2),
+    )
+
+
+__all__ = [
+    "EgoBevObservation",
+    "EgoDynamicOverlay",
+    "LiveDynamicClusterTracker",
+    "StaticFloorGrid",
+    "compute_sector_clearances",
+    "load_recent_measured_points",
+    "load_static_grid_for_floor",
+    "render_ego_bev_and_composite",
+    "summarize_tracks_body",
+]

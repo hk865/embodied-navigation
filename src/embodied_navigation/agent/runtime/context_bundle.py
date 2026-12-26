@@ -83,13 +83,17 @@ def _normalize_track_delta(
             "xyz": [round(float(v), 2) for v in item.center_xyz],
             "vel": [round(float(v), 2) for v in item.velocity_xyz],
         }
-    return {
+    out = {
         "id": item.get("track_id"),
         "lbl": item.get("semantic_label", "dynamic_unknown"),
         "life": item.get("lifecycle", "active"),
         "xyz": [round(float(v), 2) for v in (item.get("center_xyz") or (0.0, 0.0, 0.0))[:3]],
         "vel": [round(float(v), 2) for v in (item.get("velocity_xyz") or (0.0, 0.0, 0.0))[:3]],
     }
+    for extra_key in ("dist_m", "bearing_deg", "rel_speed_mps", "closing_mps", "closing", "ttc_s"):
+        if extra_key in item:
+            out[extra_key] = item[extra_key]
+    return out
 
 
 class ThreeSegmentContextBuilder:
@@ -101,6 +105,7 @@ class ThreeSegmentContextBuilder:
         playbooks: Mapping[str, TacticalPlaybook] = DEFAULT_TACTICAL_PLAYBOOKS,
         allowed_image_roots: Iterable[str | Path] | None = None,
         compress_max_bytes: int | None = None,
+        delta_image_detail: str = "low",
     ) -> None:
         self.playbooks = dict(playbooks)
         self.allowed_image_roots = (
@@ -109,6 +114,7 @@ class ThreeSegmentContextBuilder:
             else None
         )
         self.compress_max_bytes = compress_max_bytes
+        self.delta_image_detail = str(delta_image_detail or "low").strip().lower()
         self._cached_prefix_a_key: tuple[str, tuple[str, ...]] | None = None
         self._cached_prefix_a: str = ""
         self._cached_prefix_b_key: tuple[int, str] | None = None
@@ -116,7 +122,13 @@ class ThreeSegmentContextBuilder:
         self._image_part_cache: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
         self.last_prefix_stats: dict[str, Any] = {}
 
-    def _encode_cached_image(self, image_path: str | Path, *, cacheable: bool) -> dict[str, Any] | None:
+    def _encode_cached_image(
+        self,
+        image_path: str | Path,
+        *,
+        cacheable: bool,
+        detail: str = "low",
+    ) -> dict[str, Any] | None:
         path_obj = Path(image_path)
         cache_key: tuple[str, int, int, bool] | None = None
         if cacheable:
@@ -133,6 +145,7 @@ class ThreeSegmentContextBuilder:
             path_obj,
             allowed_roots=self.allowed_image_roots,
             compress_max_bytes=self.compress_max_bytes,
+            detail=detail,
         )
         if part is not None and cache_key is not None:
             if len(self._image_part_cache) >= 64:
@@ -155,6 +168,10 @@ class ThreeSegmentContextBuilder:
         action_progress: Mapping[str, Any] | str | None = None,
         prefix_revision: int = 0,
         extra_redlines: Sequence[str] = (),
+        robot_state: str | None = None,
+        current_goal_rel_m: Sequence[float] | None = None,
+        sector_clearance_m: Mapping[str, float | None] | None = None,
+        stamp_ns: int | None = None,
     ) -> ThreeSegmentContextBundle:
         """生成带修订号缓存的三段式 `ThreeSegmentContextBundle`。"""
         topo_text = _compact_json_block(topology_summary)
@@ -210,6 +227,17 @@ class ThreeSegmentContextBuilder:
             tail_payload["action_progress"] = (
                 dict(action_progress) if isinstance(action_progress, Mapping) else str(action_progress)
             )
+        if robot_state is not None:
+            tail_payload["robot_state"] = str(robot_state)
+        if current_goal_rel_m is not None and len(current_goal_rel_m) >= 2:
+            tail_payload["current_goal_rel_m"] = [round(float(v), 2) for v in current_goal_rel_m[:3]]
+        if sector_clearance_m is not None:
+            tail_payload["sector_clearance_m"] = {
+                str(k): (round(float(v), 2) if v is not None else None)
+                for k, v in sector_clearance_m.items()
+            }
+        if stamp_ns is not None:
+            tail_payload["stamp_ns"] = int(stamp_ns)
         delta_text = json.dumps(
             tail_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -250,7 +278,11 @@ class ThreeSegmentContextBuilder:
 
             delta_parts: list[dict[str, Any]] = []
             if supports_vision and bundle.delta_tail_image is not None:
-                part = self._encode_cached_image(bundle.delta_tail_image, cacheable=False)
+                part = self._encode_cached_image(
+                    bundle.delta_tail_image,
+                    cacheable=False,
+                    detail=self.delta_image_detail,
+                )
                 if part is not None:
                     delta_parts.append(part)
 

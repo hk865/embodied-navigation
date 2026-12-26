@@ -51,6 +51,21 @@ class MidtermBridgeStepResult:
             "observability": dict(self.observability_summary),
         }
 
+    def to_stable_submap_summary(self) -> dict[str, Any]:
+        """导出不含逐帧递增时间戳的稳定 Prefix B 摘要，保住 3 Hz KV-Cache 前缀命中率。"""
+        stable_obs = {
+            k: v for k, v in self.observability_summary.items() if k != "stamp_ns"
+        }
+        return {
+            "pose_revision": self.pose_revision,
+            "revision_stamp_ns": self.revision_stamp_ns,
+            "dynamic_track_count": len(self.track_records),
+            "surface_trust_counts": dict(self.surface_trust_counts),
+            "optical_flags": list(self.optical_flags),
+            "degeneracy_flags": list(self.degeneracy_flags),
+            "observability": stable_obs,
+        }
+
 
 def _summarize_surface_trust(
     surface_trust: Mapping[int, SurfaceTrust],
