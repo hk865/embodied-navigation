@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 2026-12-27 独立实验 `exp/street-game-simulation`，从本地 `main @ 20019d7` 建立。[街道仿真选型与复现](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本契约](configs/simulation/street/README.md) · [街角采集](scripts/run_street_sample.py) · [四公顷巡逻采集](scripts/run_street_patrol.py) · [室内彩深采集](scripts/run_street_indoor.py)。CARLA 样板只产出独立传感器包与人类调试材料，Go2 物理验收仍走 DynaNav。以下为历史盘点。
+> 2026-12-27 独立实验 `exp/street-game-simulation`，父提交 `20019d7`。[架构与接口](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本](configs/simulation/street/README.md) · [街角实测](experiments/street-game-simulation/REPORT.md) · [四公顷巡逻](experiments/street-game-simulation/COMMUNITY.md) · [骨骼人物、跌倒和取包](experiments/street-game-simulation/PEOPLE.md) · [室内外配送](experiments/street-game-simulation/DELIVERY.md)。CARLA 用于机位对照。[Go2 原生启动器](scripts/run_street_go2.py) 复用 DynaNav 和 FAST-LIVO2。以下为历史盘点。
 
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 

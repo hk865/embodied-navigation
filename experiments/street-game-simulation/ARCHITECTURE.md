@@ -2,24 +2,24 @@
 
 2026-12-27 · 本地实验 `exp/street-game-simulation`，父提交及建支时与本地 `main` 的共同祖先均为 `20019d7`。非商用科研。下文的“实测”仅指列出收据的项目。
 
-[本机复现与验收](REPORT.md) · [配置](../../configs/simulation/street/README.md) · [入口](../../scripts/run_street_sample.py)
+[验收与负例](REPORT.md) · [4 公顷社区](COMMUNITY.md) · [门店人物与物品](PEOPLE.md) · [室内外配送](DELIVERY.md) · [剧本](../../configs/simulation/street/README.md)
 
 ## 决策
 
-先用 **CARLA 街区跑人物、交通事件与多传感器回归**，以 **Isaac Sim 原生场景承担 Go2 足端接触、MoE-CTS 和 FAST-LIVO2 验收**。共用剧本的任务、动作语义和离线评分，两边分别校准路径、相机、材质和碰撞。一次只开一个重型引擎。
+选 **Isaac Sim 做 Go2 物理闭环与 SLAM**，配合 **CARLA 做四公顷人流、交通与任务对照**，用已有 HM3D 室内实扫验证跨房间视觉与连通性。单卡分场运行。共用任务、事件和计分定义，各自冻结资产、外参、时钟和坐标系。优先建立同一物理世界中的小范围闭环，再扩大可通行范围。
 
 | 优先级 | 落地路径 | 现在能证明什么 | 扩大投入的条件 |
 | --- | --- | --- | --- |
-| 1 | CARLA 0.9.16 + 低机位运动传感器架 | [两集实录和回放](REPORT.md#街角实测)验证双人交替迈步、错身和临停车起步，单集六路各 120 帧 | 完成旋转和非零外参标定，增加车流、信号与高密度脚本 |
-| 2 | Isaac 6 + 原生 UrbanVerse USD + 行人行为库 | 实开伊斯坦布尔街景，修复副本贴图并复拍四视角 RGB-D，尚未载入人物 | 逐块实测地面/台阶/玻璃，足端接触、行人碰撞、传感器时序均合格再接原启动器 |
+| 1 | Isaac 6 + UrbanVerse / Hospital + 人物库 | [原生 Go2 走街道 5/5、医院 4/4](DELIVERY.md#原生四足定位运动接口)，另有一次独立转向超时。原生 OS1 和 200 Hz IMU 实录。另做[同场驻足观测](PEOPLE.md)，可见步行、挥手、跌倒、拿包和转身 | 移动时的让人、抢占与碰撞因果，门、电梯和载货接触，长程地图一致性 |
+| 2 | CARLA 0.9.16 + 低机位传感器架 | [街角](REPORT.md#街角实测)双人错身及临停车切出，每集六路各 120 帧。[社区](COMMUNITY.md)完成三圈独立采集，单圈 979.884 米、146 或 164 人，有同种子保留对照 | 人流与实测口径标定，信号过街、群体避碰及盲区。运动学机位只作离线观测 |
 | 3 | CARLA 1.0、离线 SimReady 导出或实拍重建 | 官方支持范围与迁移成本预研 | 同一批路线在纹理、行人、深度/反射、显存和帧延迟上实测获益才替换 |
 
 ### 本机与证据位置
 
 - Ubuntu 24.04.4，Core Ultra 7 265KF，20 逻辑核，内存 62 GiB，初查可用 46 GiB。单卡 RTX 5070 Ti，驱动 580.196.07，`nvidia-smi` 初查占用 1,769 / 16,303 MiB，显示 CUDA 13.0 驱动能力。
-- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。街道发行包、引擎、原始数据和录像均在数据卷。完成采集后可用 140 GiB，街道资产目录约 38 GiB，含下载分片和原始归档。
+- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。街道发行包、引擎、原始数据和录像均在数据卷。本轮资产约 41 GiB、运行目录约 108 GiB，首次完整验收前余 33 GiB。一次全圈预检需约 36.1 GiB，目前应先扩容。不得改写到其他盘。
 - `VERSION` 为 `6.0.1-rc.7+release.42383.32955d8d.gl`。本地扩展 `isaacsim.ros2.bridge` 5.1.2、`isaacsim.replicator.agent.core` 1.6.8、`omni.anim.navigation.core` 110.1.4。系统 Python 3.12.3，Jazzy 环境下已导入 `rclpy`、`rosbag2_py`，`ros2 bag list storage` 列出 mcap、sqlite3。
-- 本机以 `ls` 核查扩展目录，实际命中行为库与导航扩展。旧教程中的 `omni.anim.people` 未命中，采用 [6.0.1 人物行为配置](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/action_and_event_data_generation/ext_replicator-agent/ext_isaacsim_replicator_agent_configuration.html)。先在单卡上分开测场景、视觉后端，再看共同峰值。3DGS 训练移到离线。
+- 本机以 `ls` 核查扩展目录，实际命中行为库与导航扩展。旧教程中的 `omni.anim.people` 未命中，对照 [6.0.1 人物行为配置](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/action_and_event_data_generation/ext_replicator-agent/ext_isaacsim_replicator_agent_configuration.html)。样板使用该扩展的参考骨架和 Kit 动作重定向，未实测整套行为树。3DGS 训练另行离线部署。
 
 ## 三类路线与许可核查
 
@@ -44,11 +44,13 @@ CARLA 接入分三步。① 运动学代理只检验观测与脚本。② [0.9.1
 选自 UCLA-VAIL / Liu 等的 [UrbanVerse 训练集固定修订](https://huggingface.co/datasets/UCLA-VAIL/UrbanVerse-Training-Scenes-Sim-Ready/tree/0a818e0711a49c71f25a6fd58c5822003ebaf785)，`Asia_Turkey_Istanbul_walk_04_Cousin_12`，CC BY 4.0。实取 563,456,000 B，SHA-256 `8f4604126e051a8eda3df85a41a6ec83da6059723dc3761fe8910c671d5bf631`，解包 288 文件。仅供本地研究，发布时附作者、许可、版本与以下派生改动。
 
 1. `$R/urbanverse-20261227T063832Z` 保存归属、下载脚本和 USD 审计。OpenUSD 0.25.11 实开 `World0.usd`，Z 向上，1 米/单位，包围盒约 42.32 × 51.94 × 8.56 米。35 层，906 个图元，19 网格共 762,898 面，0 合成错误。离线解析有 7 个未解项，包括 Kit 内置材质标识、3 个 MDL 与 2 个 PNG。详见 `dependencies.json`、`binding.json`。
-2. 19 个网格声明启用碰撞。另有 21 个共面碰撞平面和 15 个运动学刚体。接入前在会话层去重地面，逐材质用落球、脚掌与台阶扫描复核接触和可通行性。原场景 `/Visuals/RayCaster` 含 187 个调试点，传感器加载前须屏蔽该层，禁止依赖视角碰巧看不到。
+2. 19 个网格声明启用碰撞。另有 21 个共面碰撞平面和 15 个运动学刚体。原场景 `/Visuals/RayCaster` 含 187 个调试点，传感器加载前须显式停用。
 3. `$R/isaac-20261227T064107Z` 用仓库的 `start_simulation_app` 实启无头 RTX，采集 4 组 1280×720 的 RGB 与 `distance_to_image_plane`。原版车道发黑，日志出现 8 条贴图解析警告。检查 `Concrete_Rough.mdl` 发现同时引用了 `./textures` 和 `../textures`。
-4. `$R/isaac-textures-20261227T064422Z` 的 `prepare.sh` 在**副本**内令 `SubUSDs/materials/textures` 指向 `../textures`，`render.py` 在会话层停用 `/Visuals`，四视角重拍。上述警告降为 0。前视路面区域 `[580:700,320:800]` 的 RGB 均值从 0 升至 229.55，标准差从 0 升至 8.48。四对深度矩阵逐元素相等。仍有局部过曝和白色立牌，样本只有两栋楼，不能代表完整商业街，更不能据此确认人物、碰撞、LiDAR 反射或四足物理通过。
+4. `$R/isaac-textures-20261227T064422Z` 的 `prepare.sh` 在**副本**内令 `SubUSDs/materials/textures` 指向 `../textures`，`render.py` 在会话层停用 `/Visuals`，四视角重拍。上述警告降为 0。前视路面区域 `[580:700,320:800]` 的 RGB 均值从 0 升至 229.55，标准差从 0 升至 8.48。四对深度矩阵逐元素相等。初测仍有局部过曝和白色立牌。样本只有两栋楼。
+5. [派生街区](../../src/embodied_navigation/simulation/street/urbanverse.py) 在覆盖层将 `/World` 预设为 Xform，停用 21 张重叠平面、调试标记和 3 个无绑定的失效材质模板。原件保留。`$R/urbanverse-ready-20261227T092734.427898Z` 校验所有子文件、别名与出生设置，38 条射线通过，其中 37 条直达地面、1 条先命中停车。4 个落球通过。只对这些点成立，玻璃、反射与接触仍需专项验收。
+6. 新部署按[从资产到原生录包](PEOPLE.md#从资产到原生录包)执行。动作层对齐物理时钟，角色采用真实蒙皮骨架与分段随动凸包。原生街道移动与同场驻足为独立运行。诊断与终止失败样本详见 [报告](REPORT.md)。
 
-复核时从仓库根执行，先把 `ISAAC_SIM_ROOT` 指向本地安装，源数据路径见下节。保留已有收据，每次复拍到新目录。
+以下仅供复核早期四视角贴图差异，使用保留脚本与数据。先把 `ISAAC_SIM_ROOT` 指向本地安装，从仓库根执行，每次复拍到新目录。
 
 ```bash
 source .env.local
@@ -61,11 +63,11 @@ git status --porcelain -uall > "$out/status"
 bash "$out/prepare.sh" && PYTHONPATH=src "$ISAAC_SIM_ROOT/python.sh" -B "$out/render.py" > "$out/isaac.log" 2>&1
 ```
 
-### 下一批可拉取的资产
+### 资产获取与容量
 
 - 本机原件 `$A/urbanverse/Asia_Turkey_Istanbul_walk_04_Cousin_12/World0.usd`。在新数据卷按[固定归档](https://huggingface.co/datasets/UCLA-VAIL/UrbanVerse-Training-Scenes-Sim-Ready/resolve/0a818e0711a49c71f25a6fd58c5822003ebaf785/Asia_Turkey_Istanbul_walk_04_Cousin_12/scene.tar)下载、对照上方哈希，解到同名目录。不得移动单个 USD 脱离 `SubUSDs`。
 - 商业街推荐 [CraftBench](https://huggingface.co/datasets/Oatmealliu/UrbanVerse-CraftBench) 的十字路口、施工丁字路和长椅集。卡面 CC BY-NC 4.0，匿名请求返回 401，需权利人登录确认共享资料。批准后执行下列命令。十字路口约 2.31 GB，另两个包约 2.42 和 1.04 GB，解包再留同等空间。大规模 [100K 道具集](https://huggingface.co/datasets/Oatmealliu/UrbanVerse-100K) 单独授权，不与开放训练集混用。
-- Isaac 官方 [人物资产根](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/People/MotionLibrary/HumanMotionLibrary.usd) 匿名可读，动作库列表 194 项约 444 MB，`F_Business_02` 目录约 37 MB。按依赖拉角色、骨架、纹理与动作库，单入口文件不够。
+- Isaac 官方 [人物资产根](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.0/Isaac/People/MotionLibrary/HumanMotionLibrary.usd) 匿名可读，动作库列表 194 项约 444 MB，`F_Business_02` 目录约 37 MB。已按依赖实际取得 1.195 GB 人物与动作、1.091 GB 医院及照明。[清单和转载边界](PEOPLE.md#资产与动作机制)分资产核对。
 
 ```bash
 hf auth login
@@ -79,13 +81,13 @@ test -f Collected_export_version/export_version.usd
 
 ## 剧本、人物与任务验收
 
-[契约和校验入口](../../configs/simulation/street/README.md) 定义四张表。可跑范围以 `corner.json` 和 [执行器](../../src/embodied_navigation/simulation/street/scene.py) 为准。`district.json` 是目标，26 个资产角色待绑定，30 名行人、12 辆背景车、9 个事件、5 项任务均未验收。所有角色共用同一仿真时间和随机种子，重新载入以集为边界。
+[统一契约](../../configs/simulation/street/README.md) 按 `stage` 区分 `sample / target / community / errands / storefront`。街角、社区与店面各有真实样本。`errands` 的 21 个委托只验信号顺序与保管责任，室内实际采集另计。`district.json` 的 26 个资产角色、30 名行人、12 辆车、9 个事件、5 项任务是完整街区目标。统一在集边界重读、校验、冻结并重启时钟，未实现运行中修改物理场景。
 
 - **人物**。样板通过原生 `WalkerControl` 驱动骨骼角色。相向接近时各向自身右侧让行，迎面者降低巡航速度，错身后回中。记录双脚相对躯体位移、中心间距和纵向顺序变化。该检查可拒绝整人平移，不能单独排除滑步。人审需回看脚底触地段速度、转身角速度、重心变化与手臂提物约束。
-- **规模化人群**。NavMesh 限制路线拓扑，店门、长椅、公交站是带容量的驻留点。编组保留间距和共同目的地，近场 ORCA 或社会力避让，叠加感知遮挡、反应延迟、加速度和转向约束。人行灯红时在等待区排队，绿灯且冲突车流让行再穿越，已上斑马线者继续清空。盲区切出者从遮挡物后真实走出。交通管理器固定种子，车辆按车道、信号和行人让行规则推进。
-- **动作**。Isaac 使用 `routines`、`triggers`、行为树和碰撞组件。动作库已查到 `MoveWalk/MoveJog/Idle/Dodge/Sit/Fall/PickupPlaceObject/MoveCarryObject`，挥手另查 `stand_idle_wave_loop.skelanim.usd`。按速度混合、脚锁、身体朝向与骨架重定向验收。转身需减速、转髋、再起步。摔倒从失衡动画过渡至低姿态碰撞体，不能只播放视觉层。未验证的动作不得标成可跑。
+- **规模化人群**。[社区实现](../../src/embodied_navigation/simulation/street/population.py) 已使用 CARLA 导航网、分区配额、驻留与再出发，`set_pedestrians_cross_factor(0.0)`。需补结伴共同目的地、近场 ORCA 或社会力、反应延迟、转向约束和店门、长椅、公交站容量。人行灯红时在等待区排队，绿灯且冲突车流让行再穿越，已上斑马线者继续清空。盲区切出者从遮挡物后真实走出。交通管理器固定种子，逐灯复核轨迹。
+- **动作**。已验证行走、站立、招手、跌倒恢复、拿取和携物转身。[动作层](../../src/embodied_navigation/simulation/street/storefront_cast.py) 复用原始根位移，按手足接续，随动碰撞另用射线复核。后续用 `routines`、`triggers` 编排多人日程。动作库的 `MoveJog/Dodge/Sit` 等须另验过渡、脚锁和速度，摔倒、抬手和手提只证明运动学，未验施力。
 - **街道**。逐项绑定十字路口、路缘、坡道、台阶、斑马线、护栏、站台、橱窗、玻璃镜面、街树、垃圾桶、长椅、快递柜、围挡、灯和停靠车。静态碰撞网格对照渲染深度，活动物拆凸体并记录质量、摩擦和接触。角色按骨段或关节代理校核贴合度，内部碰撞代理不替代人物网格。测玻璃正斜入射、镜像、树叶、水面、车漆和逆反射标牌的深度空洞、回波率与强度，按距离、角度、昼夜、雨雾分桶，天气渲染不自动代表传感噪声。
-- **文字**。采集获准门牌与店招原图，或用授权字体制作实际上墙的图集，连同相似店名、同名不同门牌、多语言和夜间发光版本随场景冻结。抽查不同距离、视角、字高和反光下的原始相机像素，答案和目标坐标留在评分端。目标配置中的文字仍是设计例，不能报告 OCR 成绩。
+- **文字**。已从 CARLA 原始图读到 707 等门牌。另将 `TIDELINE PHARMACY` 和 27 实际渲染到虚构门店雨篷，原生 Go2 机位两项同时整框精确匹配 31/282 帧。应补相似店名、同名不同门牌、多语言、夜间发光和反光条件，按字符像素高度、距离、视角分桶。答案和目标坐标留在评分端。
 - **事件**。排队→发令→物理生效→结束/撤销，每步写时间和原因。倒箱/桶用冲量和姿态阈值，泄漏用扩张液面及湿滑材料区，施工需实际移入可碰撞围挡。拾取须手部接触、解除支撑、随手运动并离开原视野。车停与切出按实测速度/位移判定，反光事件改变光源、视角或材质。每条事件保存前后观测窗口和可见性，失败触发单列，禁止把发令当检出。
 
 | 任务 | 冻结条件与对照 | 离线计分 |
@@ -100,16 +102,37 @@ test -f Collected_export_version/export_version.usd
 
 ## 接口与真值隔离
 
-**现有树与拟接线分开**。在父提交执行 `git grep -n WorldTransport 20019d7 -- src tests` 仅命中 `tests/unit/test_world_transport_conformance.py:19`。实际为 [world.py 的端口组](../../src/embodied_navigation/agent/contracts/world.py)。场景进程持有世界句柄，仅单向输出传感器。调试面板、剧本、绝对位姿、骨骼、碰撞对象、导航网、种子、信号、语义标签和评分键单独留存。样板不启动 Agent。将来只允许消费端挂载 `bag/`，隔离服务器端口、文件权限和 DDS 域，拒绝全量桥和调试 TF。每次改桥后反序列化审计并注入污染样本做负测。
+**现有树与拟接线分开**。在父提交执行 `git grep -n WorldTransport 20019d7 -- src tests` 仅命中 `tests/unit/test_world_transport_conformance.py:19`。实际为 [world.py 的端口组](../../src/embodied_navigation/agent/contracts/world.py)。场景进程持有世界句柄，仅单向输出传感器。调试面板、剧本、绝对位姿、骨骼、碰撞对象、导航网、种子、交通信号真值、语义标签和评分键单独留存。本次未启动完整大脑。传感器消费端仅挂载 `bag/`、`sensors/` 或单独的观测三路包，隔离服务器端口、文件权限和 DDS 域，拒绝全量桥和调试 TF。每次改桥后反序列化审计并注入污染样本做负测。
 
 1. [DynaNavAdapter](../../src/embodied_navigation/agent/adapters/dynanav_adapter.py) 的 `SensorPerceptionPort.read_observation()` 读邮箱，生产者须白名单构造估计位姿 `pose.position_xyz_m/yaw_rad`、感知和动作状态。以 [StateProvenance](../../src/embodied_navigation/common/state_contract.py) 和 `validate_state_provenance(..., purpose=NAVIGATION)` 核来源、时钟、run_id、样本时间和 `SLAM_ESTIMATE`。禁用 `--truth-pose`、真值去畸变与预先移除动态物的真值点云。
-2. `LocomotionActuatorPort.submit_goto(goal_xyz)` 输入估计地图米制坐标，`WaypointActuator` 回执 `goal_xyz_m`，检查 `run_id/ttl_s/action_epoch`。仅准入航点、限幅转向、取消和停止，预案 ID 由执行侧白名单翻译。走 PCT → SCAN → RouteTracker → MoE-CTS。保留 `LoopClearanceGate`，任务结束只提醒。`EpisodeHostPort.close()` 释放，`SpatialMemoryPort` 只读估计图和版本，评分另走 `BenchmarkSpec`。
+2. `LocomotionActuatorPort.submit_goto(goal_xyz)` 输入估计地图米制坐标，`WaypointActuator` 回执 `goal_xyz_m`，检查 `run_id/ttl_s/action_epoch`。仅准入航点、限幅转向、取消和停止，未来接收预案 ID 须先经执行侧白名单翻译。走 PCT → SCAN → RouteTracker → MoE-CTS。保留 `LoopClearanceGate`，任务结束只提醒。`EpisodeHostPort.close()` 释放，`SpatialMemoryPort` 只读估计图和版本，评分另走 `BenchmarkSpec`。
 3. **正式 SLAM**。沿用 [D 路径启动器](../../scripts/run_dynanav_native_exploration.sh) 和 [标定约束](../../configs/simulation/dynanav/README_LIO.md)。先 `/clock`，再 `/dynanav/imu` 200 Hz、`/dynanav/camera` 与 `camera_info` 前视 512²、RTX OS1 32 线 10 Hz，静止初始化覆盖 `init_min_span=2.9` 秒。RGB-D 需核对 [ROS 发布分支](../../src/embodied_navigation/simulation/dynanav/capture/ros_interface.py) 的同轴深度。外参以冻结的 `sensor_installation` 为准，`p_optical=Rcl·p_go2_imu+Pcl`，`Pcl=Rcl·(imu_mount−camera_mount)`，已转至 IMU 的云不能再施一次外参。
-4. [点云契约](../../src/embodied_navigation/simulation/dynanav/capture/lidar.py) 的 `/dynanav/lidar_rtx/complete_scan` 要求 OS1 资产和发射时序认证、原生扫描起点、真实 `ring` 与 `t` 纳秒偏移，保留 `complete_scan_watermark` 与 `same_pair_vio_handoff`。`/dynanav/rtx_livo/{cloud_registered_full,aft_mapped_to_init}` 保持 LIO 配对，`post_vio_odometry` 只作位姿，经关键帧 → `BackendNode.ingest` → `SlamBackend.ingest` → `/dynanav/backend/corrected_odometry`。CARLA 的 XYZI 和低频 IMU 不冒充该链。要直接做 FAST-LIVO2 回归，下一步必须录此 Isaac 原生包或另建经验证的前端传感器适配器。
+4. [点云契约](../../src/embodied_navigation/simulation/dynanav/capture/lidar.py) 的 `/dynanav/lidar_rtx/complete_scan` 要求 OS1 资产和发射时序认证、原生扫描起点、真实 `ring` 与 `t` 纳秒偏移，保留 `complete_scan_watermark` 与 `same_pair_vio_handoff`。`/dynanav/rtx_livo/{cloud_registered_full,aft_mapped_to_init}` 保持 LIO 配对，`post_vio_odometry` 只作位姿，经关键帧 → `BackendNode.ingest` → `SlamBackend.ingest` → `/dynanav/backend/corrected_odometry`。[原生核验器](../../scripts/audit_street_native_bag.py) 已对街道、医院与人物实录逐消息核验。CARLA 街角 20 Hz、社区 10 Hz IMU，雷达仅 XYZI。不能用于原生 OS1 回归，未向该前端注入 CARLA 数据。
+
+### 本轮三处接口对齐
+
+- **同一份剧本**。[社区](../../configs/simulation/street/community.json) 的 `stops/profiles/corridors/sidewalk/events[]` 有显式分支。[编译器](../../src/embodied_navigation/simulation/street/patrol.py) 对照外部步道、停靠顺序、配额和事件时序。[单测](../../tests/unit/test_street_contracts.py) 与 [Draft 测试](../../tests/native/test_street_schemas.py) 分别覆盖跨表约束与模式本身。
+- **闭环与回放**。[StreetGo2](../../src/embodied_navigation/agent/adapters/street.py) 通过 `SensorPerceptionPort` 仅返回 `pose + action_epoch`。固定 `livo_post_vio`，保留 `fresh,stamp_ns`，坐标为 `dynanav_lio_map → go2_imu`。基础 `LocomotionActuatorPort` 只有 `submit_goto`。适配层另有 `preempt=True`、`submit_cancel/submit_stop`、`submit_turn("TURN_LEFT"|"TURN_RIGHT", step_rad=...)`。步角由上层表指定，正左负右。使用已有序列与动作代次，无直写速度。医院、街道的航点和停机实跑，动态抢占因果未验。
+- **S0**。主控的 12 个固定动作、二维膨胀扫掠自由空间证明与动态 TTC 属决策和安全链。街道接口只提供观测与受限执行。保持本地避碰优先。未知格、陈旧量测与转向超时均不得由面板或上层发令覆盖。CARLA 的 `ApplyTransform` 不能作反馈执行器。
+- **S1**。独立只读 `StreetView.read_observation()` 返回 `stamp_ns,color_sensor,local_occupancy,resolution_m,front_bev_rgb`。[双联图](../../src/embodied_navigation/visualization/street_bev.py) 为 768 × 384，左侧保留完整前视，右侧为 360° 自车栅格，机头朝图上方，机身左侧朝图左方，2 米间隔标尺。192² 格，每格 0.1 米，未知 −1、地面回波 0、障碍回波 1。地面拟合失败全未知。不补自由射线，不充当通行证明。四态 `signal` 与非阻塞异步阶梯对冲 Fork 由主控产生，尚未联调，异步响应须按帧、状态及动作代次作废。
+- **输入校验**。CARLA 只使用同戳 RGB、XYZI、加速度。原生从同纳秒相机 + LIO 全分辨率云 + 同阶段估计位姿构造，按冻结惯导安装偏移变换到本体系，绝不混用后视觉位姿。实测 `$R/go2-urbanverse-20261227T084928Z/view-input/` 96.7–168.2 秒连续 716 组，最少 2,310 个实测地面格。另录的三路包与六路传感器包独立。复现命令见下。
+- **S2/S3**。[私有四维表](COMMUNITY.md#对接四维台账) 显式约束 `movability,optical_trust,ghost_kind,xyz_m,floor_id,room_id,sim_time_s,evidence_ref,severity` 与 `physical_effect_s,first_visible_s,first_reported_s`。按主控给出的 `FourDCurationLedger` 字段对齐，未导入其实现。证据端只能用观测构建 [SpatioTemporalMemoryLog](../../src/embodied_navigation/localization_mapping/semantic_mapping/memory_ir/log.py) 的 `append_batch`，按 `slice(as_of_ns,pose_revision)` 查当时已知事实。台账工具不可见评分表。慢脑任务报告与封存的轨迹、事件交离线评分，普通导航结束维持纯提醒，报告校验和动态避碰保留。
+
+在已导入 Jazzy、`PYTHONPATH` 含 `src` 的仓库根执行。示例外参只适用于对应采集，不可当成通用外参。
+
+```bash
+R="$PROJECT_DATA_ROOT/embodied-navigation/runs/street-game-simulation"
+python3 -B scripts/render_street_views.py "$R/go2-urbanverse-20261227T084928Z/view-input" \
+  --imu-mount 0.020153064280748367 0 -0.005108955316245556 --indices $(seq 0 715)
+```
+
+### 调试与评测分流
+
+[街角启动](../../scripts/run_street_sample.py) 的 `--preview` 提供彩色、俯视轨迹、深度和激光视图。原生另有双机位录像与估计云视图。社区全程跟踪真值、事件和 TTC 在私有目录。统一实时面板还需支持跨引擎跟随、切换实体、暂停和回看。建议单向订阅、只读快照，过载丢调试帧并记数，不得影响动作裁决。在线决策只读估计数据，离线评分另对齐任务、地面接触、事件与消息头。未见、未执行、未报告和零次严格区分。
 
 ### 中端与大脑消费表
 
-以下均为**只读主题提交对接设计**，没有摘取、导入或运行相应主题分支。可用 `git show <提交>:<文件>` 核验。2A–2D 依 `69e8ee1` 的 `docs/plan/slam-three-tier-blueprint.md` 第 213–216 行。下表以 `src/embodied_navigation/` 为路径起点。
+以下为历史**只读主题提交对接设计**，没有摘取、导入或运行相应主题分支。可用 `git show <提交>:<文件>` 核验。2A–2D 依 `69e8ee1` 的 `docs/plan/slam-three-tier-blueprint.md` 第 213–216 行。下表以 `src/embodied_navigation/` 为路径起点。
 
 | 消费者 | 身份与接口 | 街区用法与防错 |
 | --- | --- | --- |
@@ -123,7 +146,7 @@ test -f Collected_export_version/export_version.usd
 | S2 语义记忆 | `6ed1ed3`，`semantic_mapping/dynamic_tag_bridge.py` 的 `DynamicTrackTagger.tag_step_output`、`sync_quarantine_to_memory` | 估计坐标统一后将 2A 的 `center_odom/velocity_odom` 映射为 `center_xyz/velocity_xyz`，保留生命周期与体素键。动态物隔离，标牌保留原始图块、OCR 与观测 ID，禁止注入答案 |
 | S3 常识工具与评测 | `1ec170e`，`agent/tools/embodied_tools/commonsense.py` 的 `handle_inspect_signage`、`handle_query_memory_schema` | 慢脑按证据读牌、查记忆、更新子目标。仅评分端关联事件与任务真值。找店基准禁外部问路工具，单列人工辅助条件 |
 
-表中大脑职责依据 `907b2cc:docs/design/fast-embodied-agent-harness.md` 第 256–258 行的 Stream 1–3。该文件 `git grep -E 'S0|S1|S2|S3'` 无匹配，故显式约定 S0 为共享入口，S1–S3 按三路职责记。运行优先级仍按本地反射、快选、慢脑仲裁。影子跟踪结果的 `tracks` 与普通分割的 `track_snapshots` 须显式适配。预案式 `submit_maneuver` 与 DynaNav 的关键字接口须先翻译，不能直接透传。
+旧设计中的三路职责取自 `907b2cc:docs/design/fast-embodied-agent-harness.md` 第 256–258 行。该文件 `git grep -E 'S0|S1|S2|S3'` 无匹配。上表只描述可参考的早期类和函数。本轮接入以主控提供的接口语义及上节实测字段为准。`tracks` 与 `track_snapshots` 要显式适配，预案式 `submit_maneuver` 不能直接透传。
 
 ### 同名的视觉消融如何复用
 

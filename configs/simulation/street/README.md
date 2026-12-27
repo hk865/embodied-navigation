@@ -8,6 +8,7 @@
 | [目标街区](district.json) | `target` 天气、全资产、行人、异常、任务 | 允许 `unbound`。地图名、店招和门牌为待制作目标。 |
 | [社区](community.json) | `community` 四公顷实景风格街区的标定机位巡逻 | 同时校验 [步道折线](sidewalk.json) 和运行时跨表约束。 |
 | [室内外委托](errands.json) | `errands` 外卖和药房密封件 | 引用社区停靠点和 [室内](indoor.json) 服务区，独立审查到达与交接。 |
+| [骨骼门店](storefront.json) | `storefront` 街角跌倒、取包及留存 | 角色、道具、取景和动作衔接只进场景，复用 [已核验出生位](frontage_go2.json)。 |
 
 ## 街角与目标街区
 
@@ -33,6 +34,11 @@
 - `stops[].at` 为从零起算的折线顶点索引，小数表示向下一个顶点插值。`look` 中每次观察给出世界偏航角、俯仰角（度）与驻足秒数。`profiles` 同时给出总投放人数和两个街段初始配额，`corridors` 为计数窗。纽约使用两侧每小时横断流量，新加坡使用每平方米人数，分别校核。
 - `events` 为有序数组。车辆起步、接触锥桶、视野外移除行李、阵雨的触发机制分开。碰撞必须有引擎回调，阴性对照 `--keep-case` 禁止移除行李。短采集只统计实际观测窗，调度时刻不当作发生证据。
 - [离线事件契约](curation.schema.json) 定义严格三元坐标、类别与证据引用。保留指令、物理生效、首次可见、首次报告的区别。详见 [社区实测](../../../experiments/street-game-simulation/COMMUNITY.md)。
+
+## 门店与观测
+
+- [门店配置](storefront.json) 的 `fall`、`parcel` 描述独立观测片段。`keep` 保留同一长椅和道具。坐标为场地米制右手系，人物第四项为朝向角（度），动作按每秒 30 帧采样。独立 RGB-D 与原生 Go2 观测分别校时，不能复制首次可见时刻。详见 [人物与物品](../../../experiments/street-game-simulation/PEOPLE.md)。
+- [街道出生](urbanverse_go2.json) 与门店工位只供初始化。受限运动和观测端口分离。S1 双联图只用同刻原始感知或同阶段估计，负一为未知，零为地面回波，一为障碍回波。详见 [接口](../../../experiments/street-game-simulation/ARCHITECTURE.md#本轮三处接口对齐)。
 
 ## 室内与交接
 
