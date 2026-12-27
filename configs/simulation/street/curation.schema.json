@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "私有四维事件逐行记录",
+  "description": "仅供离线评测。三维位置为场地右手系，时间相对本次首帧。未证明可见、无报告或不涉及残影时保留空值。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id", "kind", "movability", "optical_trust", "ghost_kind", "xyz_m", "anchor",
+    "floor_id", "room_id", "sim_time_s", "physical_effect_s", "first_visible_s", "first_reported_s",
+    "evidence_ref", "severity", "source_stamp_ns", "frame_index", "visibility", "visible_evidence_ref"
+  ],
+  "properties": {
+    "event_id": {"type": "string", "minLength": 1},
+    "kind": {"enum": ["vehicle_pullout", "cone_contact", "remove_out_of_view", "rain",
+                     "vehicle_pedestrian_contact", "vehicle_contact"]},
+    "movability": {"enum": ["static_structure", "movable_furniture", "articulated_part", "dynamic_agent", "unknown"]},
+    "optical_trust": {"enum": ["solid", "transmissive_glass", "specular_mirror", "unknown"]},
+    "ghost_kind": {"enum": [null, "sky_nan", "disputed", "dynamic_residue", "mirror_virtual", "other"]},
+    "xyz_m": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "anchor": {"enum": ["vehicle_origin", "cone_origin", "last_object_origin", "rig_at_first_rain"]},
+    "floor_id": {"type": "integer"},
+    "room_id": {"type": "string", "minLength": 1},
+    "sim_time_s": {"$ref": "#/$defs/time"},
+    "physical_effect_s": {"$ref": "#/$defs/time"},
+    "first_visible_s": {"type": ["number", "null"], "minimum": 0},
+    "first_reported_s": {"type": ["number", "null"], "minimum": 0},
+    "command_s": {"$ref": "#/$defs/time"},
+    "evidence_ref": {"type": "string", "minLength": 1},
+    "source_stamp_ns": {"type": "integer", "minimum": 0},
+    "frame_index": {"type": "integer", "minimum": 0},
+    "severity": {"enum": ["info", "warning", "critical"]},
+    "visibility": {"enum": ["unverified", "global", "no_depth_evidence", "depth_change", "clearing_rays"]},
+    "visible_evidence_ref": {"type": ["string", "null"], "minLength": 1},
+    "callbacks": {"type": "integer", "minimum": 1}
+  },
+  "if": {"properties": {"visibility": {"enum": ["depth_change", "clearing_rays"]}}},
+  "then": {"properties": {"first_visible_s": {"type": "number"}, "visible_evidence_ref": {"type": "string"}}},
+  "else": {"properties": {"first_visible_s": {"type": "null"}, "visible_evidence_ref": {"type": "null"}}},
+  "$defs": {"time": {"type": "number", "minimum": 0}}
+}

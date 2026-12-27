@@ -58,3 +58,22 @@ class ScenarioSchemaTests(unittest.TestCase):
         case["stage"] = "sample"
         with self.assertRaises(ValidationError):
             validate_scenario(CONFIG, case)
+
+    def test_private_event_shape_vocabulary_and_visibility(self):
+        from embodied_navigation.simulation.street.curation import validate_event
+
+        schema = load_json(CONFIG / "curation.schema.json")
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        row = dict(event_id="absence", kind="remove_out_of_view", frame_index=8, source_stamp_ns=3000,
+                   anchor="last_object_origin", floor_id=0, room_id="outdoor", xyz_m=[0, 1, -2],
+                   movability="unknown", optical_trust="solid", ghost_kind=None, severity="warning",
+                   sim_time_s=0.8, physical_effect_s=0.8, first_visible_s=None, first_reported_s=None,
+                   visibility="unverified", evidence_ref="private/event", visible_evidence_ref=None)
+        validate_event(row, validator)
+        for problem in [dict(xyz_m=[0, 1]), dict(xyz_m=[0, True, 1]), dict(xyz_m=[0, float("inf"), 1]),
+                        dict(xyz_m=[0, 1, 2, 3]), dict(movability="box"), dict(optical_trust="glass"),
+                        dict(ghost_kind="missing"), dict(physical_effect_s=0), dict(first_visible_s=3),
+                        dict(visibility="clearing_rays", visible_evidence_ref="bag", first_visible_s=0.2)]:
+            with self.subTest(problem=problem), self.assertRaises((ValidationError, ValueError)):
+                validate_event({**row, **problem}, validator)
