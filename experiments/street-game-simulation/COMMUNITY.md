@@ -64,9 +64,13 @@
 | `optical_trust` | `solid / transmissive_glass / specular_mirror / unknown`，普通物体按标注类别计，非回波材料认证 |
 | `ghost_kind` | `sky_nan / disputed / dynamic_residue / mirror_virtual / other`。无鬼影标注为 `null`，不能把事件自动标成鬼影 |
 | `floor_id,room_id` | 地面室外用整数 0 和 `outdoor`。独立室内场次按各自楼层与服务区编号 |
-| `sim_time_s,physical_effect_s,source_stamp_ns,frame_index` | 前两者均为相对首帧的实际状态转换秒，另存原始纳秒与从零起算帧号 |
+| `sim_time_s,physical_effect_s,source_stamp_ns,frame_index` | 前两者均是实际状态转换秒。社区及单机位动作相对首帧计时，原生 Go2 相对仿真零点计时。另存原始纳秒与零起帧号，原生为物理步索引 |
 | `first_visible_s,visible_evidence_ref` | 首次深度证据。无证据时两者均空，保留 `visibility` 原因 |
 | `first_reported_s,evidence_ref,severity` | 检测报告缺席留空，原始证据可定位到帧。`info / warning / critical` 是本地约定 |
+
+社区导出在 `3d5c020` 重读首个办公档包，`curation-20261227T100547.769019Z/private/events.jsonl` 与上表首行 7 条逐字节一致。原生 [七路审查](PEOPLE.md#原生七路与四维事件) 的 `private/tracks.npz` 位于对应评分目录，`sensors#` 引用对应采集目录里的原始话题与头时戳。两类目录不能向运行期工具提供评分信息。
+
+独立核验 `contract-check-20261227T104239Z` 覆盖三个社区包与四个原生门店包，27 条事件通过模式、三维坐标、时刻、编号与文件哈希检查。10 条有首见证据，全部未接收 Agent 报告，检出时延缺测。四种人流配置各编译为 8,789 帧，路线累计 979.891 米。实际三集采样点间折线各 979.884 米，转角插值造成微小差异。
 
 本分支 `git grep -n FourDCurationLedger -- src tests` 无实现。按主控提供的字段预留离线对应关系，未跨分支执行。运行时 `label_4d_entity`、`flag_map_ghost`、`log_4d_event` 和 `query_4d_events` 只能使用观测与估计地图。**严禁将本表灌入上述工具**。评分端待 Agent 轨迹封存后再按时间、估计坐标对齐和证据匹配，分别统计提前报告、漏报、错误归因与首次可见后时延。
 

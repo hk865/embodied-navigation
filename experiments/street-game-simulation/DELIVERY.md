@@ -91,7 +91,7 @@ PYTHONPATH=src "$ISAAC_SIM_ROOT/python.sh" -B scripts/run_street_indoor.py hospi
 - 两次均有停车接收、停车完成、`capture_exit=0` 和清理回执。两份摘要中非支撑物接触为空。原生接触配置 `contact_contract_validated=false`、`body_contact_report_only=true`，未做全面碰撞安全认证。水平峰值为实际基座运动，可能超过前进指令上限。
 - 0.05 米格距的已观测面积来自局部采样时刻的高度图，含障碍，不能解释为自由空间或整栋覆盖率。体素数对应同场 LIO 记录器，按 `cloud/summary.json` 复核。估计净位移取首末有效后视觉估计，不能替代总里程、闭环误差或对齐后的 ATE。
 - 医院序号 3 的 `TURN_RIGHT` 请求 −0.55 rad，实际约 −0.202 rad，误差 0.348 rad，原生返回 `yaw_ttl_expired`。1,095 个转向控制步中 755 个因 `rotation_space_stale` 保持，28 个等待当前测量图，1 个空间不可用。未放松净空或超时条件。另起新航点前重新检查当前观测。
-- `native/capture/multiwaypoint05_overview_and_rgb.mp4` 为调试双机位。`sensors/` 只录六路，未录 RTX 深度。`audit.json` 逐源核验时间、载荷有效性、点云指纹与完整扫描证书。消息头为仿真采样时刻，包索引为接收墙钟，比较用消息头。时钟与 IMU 200 Hz、前视 512² 与 32 线 RTX OS1 10 Hz。可用作原生前端输入回归，未执行 2A–2D 全套算法对比。
+- `native/capture/multiwaypoint05_overview_and_rgb.mp4` 为调试双机位。`sensors/` 只录六路，未录 RTX 深度。`audit.json` 逐源核验时间、载荷有效性、点云指纹与完整扫描证书。消息头为仿真采样时刻，包索引为接收墙钟，比较用消息头。时钟与 IMU 200 Hz、前视 512² 与 32 线 RTX OS1 10 Hz。这两份原始包[独立复播](REPORT.md#移动长包)获得 3,955 组同戳观测。按[初始五秒对齐](REPORT.md#离线轨迹精度)给出三维位置误差。未执行 2A–2D 全套算法对比。
 
 ### 原生复跑
 

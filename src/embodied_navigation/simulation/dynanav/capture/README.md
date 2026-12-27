@@ -82,6 +82,12 @@ src/embodied_navigation/simulation/dynanav/capture/
 - 这些测试用替身跑真实编排入口，不启动 Isaac/ROS/GPU/ffmpeg；真实传感器时序、PhysX 接触与 RTX 帧仍需在 Linux Isaac 主机上按入口实际运行验证。
 - 配置注意：本包没有 `configs/` 字面读取点（碰撞契约经 `../session_collision.py` 读）。`output` 必须位于 `$PROJECT_DATA_ROOT/embodied-navigation` 下；RTX 模式还需要 `DYNANAV_RTX_COMPLETE_SCAN=1` 与 `dynanav_sensor_msgs`（由 `scripts/run_dynanav_native_exploration.sh` 的 build prefix 提供），`prepare_lidar_asset` 会优先复用数据卷 `runtime_assets/sensors/` 下已核验的官方 OS1 资产。
 
+## 门店原生验证
+
+2026-12-27 的[街道实验](../../../../../experiments/street-game-simulation/PEOPLE.md)复用现有控制与认证扫描入口。只有门店冻结配置开启 `rtx_camera_depth` 时，才在同一渲染绑定下复制光学深度，保留 `/dynanav/depth` 和彩深指纹。不会回投深度、重复发布内参或改变扫描节奏。仅显式声明 `animationClock=physics` 的动作层参与舞台校时。对声明的刚体逐步取样到独立评分文件，禁止用于控制、导航或地图输入。
+
+[Kit 初始化](scene.py) 必须先于仿真进程的 USD 模块加载。已关闭自动崩溃上报及旧转储上传，错误日志仍留在运行目录。首次异常的记录及处置见[实验报告](../../../../../experiments/street-game-simulation/REPORT.md#异常与数据边界)。
+
 ## 相关入口
 
 - 采集入口与失败收据：[capture_go2_rgbd.py](../capture_go2_rgbd.py)

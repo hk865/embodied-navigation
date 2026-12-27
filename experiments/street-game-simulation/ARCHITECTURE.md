@@ -2,7 +2,7 @@
 
 2026-12-27 · 本地实验 `exp/street-game-simulation`，父提交及建支时与本地 `main` 的共同祖先均为 `20019d7`。非商用科研。下文的“实测”仅指列出收据的项目。
 
-[验收与负例](REPORT.md) · [4 公顷社区](COMMUNITY.md) · [门店人物与物品](PEOPLE.md) · [室内外配送](DELIVERY.md) · [剧本](../../configs/simulation/street/README.md)
+[验收与负例](REPORT.md) · [逐帧复查](REPORT.md#逐帧复查) · [4 公顷社区](COMMUNITY.md) · [门店人物与物品](PEOPLE.md) · [室内外配送](DELIVERY.md) · [剧本](../../configs/simulation/street/README.md)
 
 ## 决策
 
@@ -10,16 +10,16 @@
 
 | 优先级 | 落地路径 | 现在能证明什么 | 扩大投入的条件 |
 | --- | --- | --- | --- |
-| 1 | Isaac 6 + UrbanVerse / Hospital + 人物库 | [原生 Go2 走街道 5/5、医院 4/4](DELIVERY.md#原生四足定位运动接口)，另有一次独立转向超时。原生 OS1 和 200 Hz IMU 实录。另做[同场驻足观测](PEOPLE.md)，可见步行、挥手、跌倒、拿包和转身 | 移动时的让人、抢占与碰撞因果，门、电梯和载货接触，长程地图一致性 |
+| 1 | Isaac 6 + UrbanVerse / Hospital + 人物库 | [原生 Go2 走街道 5/5、医院 4/4](DELIVERY.md#原生四足定位运动接口)，另有一次独立转向超时。原生 OS1 和 200 Hz IMU 实录。[五集复播](REPORT.md#原生录包独立回放)共 4,681 组估计。[移动段离线评分](REPORT.md#离线轨迹精度)后视觉三维位置均方根为街道 8.50 毫米、医院 6.40 毫米。[同场驻足观测](PEOPLE.md)，可见步行、挥手、跌倒、拿包和转身 | 移动时的让人、抢占与碰撞因果，门、电梯和载货接触，长程地图一致性 |
 | 2 | CARLA 0.9.16 + 低机位传感器架 | [街角](REPORT.md#街角实测)双人错身及临停车切出，每集六路各 120 帧。[社区](COMMUNITY.md)完成三圈独立采集，单圈 979.884 米、146 或 164 人，有同种子保留对照 | 人流与实测口径标定，信号过街、群体避碰及盲区。运动学机位只作离线观测 |
 | 3 | CARLA 1.0、离线 SimReady 导出或实拍重建 | 官方支持范围与迁移成本预研 | 同一批路线在纹理、行人、深度/反射、显存和帧延迟上实测获益才替换 |
 
 ### 本机与证据位置
 
 - Ubuntu 24.04.4，Core Ultra 7 265KF，20 逻辑核，内存 62 GiB，初查可用 46 GiB。单卡 RTX 5070 Ti，驱动 580.196.07，`nvidia-smi` 初查占用 1,769 / 16,303 MiB，显示 CUDA 13.0 驱动能力。
-- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。街道发行包、引擎、原始数据和录像均在数据卷。本轮资产约 41 GiB、运行目录约 108 GiB，首次完整验收前余 33 GiB。一次全圈预检需约 36.1 GiB，目前应先扩容。不得改写到其他盘。
+- `findmnt -T` 和 `df -h` 核对项目卷为独立 NVMe 分区、ntfs3，804 GiB，开跑前可用 181 GiB。主目录分区余 236 GiB。以下记 `D=$PROJECT_DATA_ROOT/embodied-navigation`，`A=$D/runtime_assets/street`，`R=$D/runs/street-game-simulation`。新下载的 CARLA 发行包和街道资产、原始数据和录像均在数据卷。含复播与对照，资产约 41 GiB、运行目录约 129 GiB，余约 12 GiB。一次全圈预检需约 36.1 GiB，目前应先扩容。不得改写到其他盘。
 - `VERSION` 为 `6.0.1-rc.7+release.42383.32955d8d.gl`。本地扩展 `isaacsim.ros2.bridge` 5.1.2、`isaacsim.replicator.agent.core` 1.6.8、`omni.anim.navigation.core` 110.1.4。系统 Python 3.12.3，Jazzy 环境下已导入 `rclpy`、`rosbag2_py`，`ros2 bag list storage` 列出 mcap、sqlite3。
-- 本机以 `ls` 核查扩展目录，实际命中行为库与导航扩展。旧教程中的 `omni.anim.people` 未命中，对照 [6.0.1 人物行为配置](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/action_and_event_data_generation/ext_replicator-agent/ext_isaacsim_replicator_agent_configuration.html)。样板使用该扩展的参考骨架和 Kit 动作重定向，未实测整套行为树。3DGS 训练另行离线部署。
+- 本机以 `ls` 核查扩展目录，实际命中行为库与导航扩展。旧教程中的 `omni.anim.people` 未命中，对照 [6.0.1 人物行为配置](https://docs.isaacsim.omniverse.nvidia.com/6.0.1/action_and_event_data_generation/ext_replicator-agent/ext_isaacsim_replicator_agent_configuration.html)。样板使用该扩展的参考骨架和 Kit 动作重定向，未实测整套行为树。3DGS 训练另行离线部署。首次场景预检曾发生 [Kit 转储上传](REPORT.md#异常与数据边界)，当前入口关闭上传和旧转储补传。
 
 ## 三类路线与许可核查
 
@@ -106,8 +106,8 @@ test -f Collected_export_version/export_version.usd
 
 1. [DynaNavAdapter](../../src/embodied_navigation/agent/adapters/dynanav_adapter.py) 的 `SensorPerceptionPort.read_observation()` 读邮箱，生产者须白名单构造估计位姿 `pose.position_xyz_m/yaw_rad`、感知和动作状态。以 [StateProvenance](../../src/embodied_navigation/common/state_contract.py) 和 `validate_state_provenance(..., purpose=NAVIGATION)` 核来源、时钟、run_id、样本时间和 `SLAM_ESTIMATE`。禁用 `--truth-pose`、真值去畸变与预先移除动态物的真值点云。
 2. `LocomotionActuatorPort.submit_goto(goal_xyz)` 输入估计地图米制坐标，`WaypointActuator` 回执 `goal_xyz_m`，检查 `run_id/ttl_s/action_epoch`。仅准入航点、限幅转向、取消和停止，未来接收预案 ID 须先经执行侧白名单翻译。走 PCT → SCAN → RouteTracker → MoE-CTS。保留 `LoopClearanceGate`，任务结束只提醒。`EpisodeHostPort.close()` 释放，`SpatialMemoryPort` 只读估计图和版本，评分另走 `BenchmarkSpec`。
-3. **正式 SLAM**。沿用 [D 路径启动器](../../scripts/run_dynanav_native_exploration.sh) 和 [标定约束](../../configs/simulation/dynanav/README_LIO.md)。先 `/clock`，再 `/dynanav/imu` 200 Hz、`/dynanav/camera` 与 `camera_info` 前视 512²、RTX OS1 32 线 10 Hz，静止初始化覆盖 `init_min_span=2.9` 秒。RGB-D 需核对 [ROS 发布分支](../../src/embodied_navigation/simulation/dynanav/capture/ros_interface.py) 的同轴深度。外参以冻结的 `sensor_installation` 为准，`p_optical=Rcl·p_go2_imu+Pcl`，`Pcl=Rcl·(imu_mount−camera_mount)`，已转至 IMU 的云不能再施一次外参。
-4. [点云契约](../../src/embodied_navigation/simulation/dynanav/capture/lidar.py) 的 `/dynanav/lidar_rtx/complete_scan` 要求 OS1 资产和发射时序认证、原生扫描起点、真实 `ring` 与 `t` 纳秒偏移，保留 `complete_scan_watermark` 与 `same_pair_vio_handoff`。`/dynanav/rtx_livo/{cloud_registered_full,aft_mapped_to_init}` 保持 LIO 配对，`post_vio_odometry` 只作位姿，经关键帧 → `BackendNode.ingest` → `SlamBackend.ingest` → `/dynanav/backend/corrected_odometry`。[原生核验器](../../scripts/audit_street_native_bag.py) 已对街道、医院与人物实录逐消息核验。CARLA 街角 20 Hz、社区 10 Hz IMU，雷达仅 XYZI。不能用于原生 OS1 回归，未向该前端注入 CARLA 数据。
+3. **正式 SLAM**。沿用 [D 路径启动器](../../scripts/run_dynanav_native_exploration.sh) 和 [标定约束](../../configs/simulation/dynanav/README_LIO.md)。先 `/clock`，再 `/dynanav/imu` 200 Hz、`/dynanav/camera` 与 `camera_info` 前视 512²、RTX OS1 32 线 10 Hz，静止初始化覆盖 `init_min_span=2.9` 秒。门店[七路采集](PEOPLE.md#原生七路与四维事件)在同一渲染事件实录 `/dynanav/depth`。普通街道、医院移动使用原生六路。深度不反投为雷达，不另发内参。外参以冻结的 `sensor_installation` 为准，`p_optical=Rcl·p_go2_imu+Pcl`，`Pcl=Rcl·(imu_mount−camera_mount)`，已转至 IMU 的云不能再施一次外参。
+4. [点云契约](../../src/embodied_navigation/simulation/dynanav/capture/lidar.py) 的 `/dynanav/lidar_rtx/complete_scan` 要求 OS1 资产和发射时序认证、原生扫描起点、真实 `ring` 与 `t` 纳秒偏移，保留 `complete_scan_watermark` 与 `same_pair_vio_handoff`。`/dynanav/rtx_livo/{cloud_registered_full,aft_mapped_to_init}` 保持 LIO 配对，`post_vio_odometry` 只作位姿，经关键帧 → `BackendNode.ingest` → `SlamBackend.ingest` → `/dynanav/backend/corrected_odometry`。[原生核验器](../../scripts/audit_street_native_bag.py) 已对街道、医院与人物实录逐消息核验。离线 [回放器](../../scripts/replay_street_livo.py) 只重发时钟、惯导、完整扫描与原始 RGB，逐帧核查后视觉状态。CARLA 街角 20 Hz、社区 10 Hz IMU，雷达仅 XYZI。不能用于原生 OS1 回归，未向该前端注入 CARLA 数据。
 
 ### 本轮三处接口对齐
 
@@ -115,7 +115,7 @@ test -f Collected_export_version/export_version.usd
 - **闭环与回放**。[StreetGo2](../../src/embodied_navigation/agent/adapters/street.py) 通过 `SensorPerceptionPort` 仅返回 `pose + action_epoch`。固定 `livo_post_vio`，保留 `fresh,stamp_ns`，坐标为 `dynanav_lio_map → go2_imu`。基础 `LocomotionActuatorPort` 只有 `submit_goto`。适配层另有 `preempt=True`、`submit_cancel/submit_stop`、`submit_turn("TURN_LEFT"|"TURN_RIGHT", step_rad=...)`。步角由上层表指定，正左负右。使用已有序列与动作代次，无直写速度。医院、街道的航点和停机实跑，动态抢占因果未验。
 - **S0**。主控的 12 个固定动作、二维膨胀扫掠自由空间证明与动态 TTC 属决策和安全链。街道接口只提供观测与受限执行。保持本地避碰优先。未知格、陈旧量测与转向超时均不得由面板或上层发令覆盖。CARLA 的 `ApplyTransform` 不能作反馈执行器。
 - **S1**。独立只读 `StreetView.read_observation()` 返回 `stamp_ns,color_sensor,local_occupancy,resolution_m,front_bev_rgb`。[双联图](../../src/embodied_navigation/visualization/street_bev.py) 为 768 × 384，左侧保留完整前视，右侧为 360° 自车栅格，机头朝图上方，机身左侧朝图左方，2 米间隔标尺。192² 格，每格 0.1 米，未知 −1、地面回波 0、障碍回波 1。地面拟合失败全未知。不补自由射线，不充当通行证明。四态 `signal` 与非阻塞异步阶梯对冲 Fork 由主控产生，尚未联调，异步响应须按帧、状态及动作代次作废。
-- **输入校验**。CARLA 只使用同戳 RGB、XYZI、加速度。原生从同纳秒相机 + LIO 全分辨率云 + 同阶段估计位姿构造，按冻结惯导安装偏移变换到本体系，绝不混用后视觉位姿。实测 `$R/go2-urbanverse-20261227T084928Z/view-input/` 96.7–168.2 秒连续 716 组，最少 2,310 个实测地面格。另录的三路包与六路传感器包独立。复现命令见下。
+- **输入校验**。CARLA 只使用同戳 RGB、XYZI、加速度。[感知解码](../../src/embodied_navigation/perception/street.py)从同纳秒相机 + LIO 全分辨率云 + 同阶段估计位姿构造，按冻结惯导安装偏移变换到本体系，绝不混用后视觉位姿。实测 `$R/go2-urbanverse-20261227T084928Z/view-input/` 96.7–168.2 秒连续 716 组，最少 2,310 个实测地面格。另录的三路包与六路传感器包独立。门店七路包已复播 3 集共 726 组，另有街道和医院 [长包复播](REPORT.md#移动长包) 3,955 组。716 组街道在线与回放的原图相同，障碍格总体交并比为 0.99008。双联图的两个画面都不读真值。复现命令见下。
 - **S2/S3**。[私有四维表](COMMUNITY.md#对接四维台账) 显式约束 `movability,optical_trust,ghost_kind,xyz_m,floor_id,room_id,sim_time_s,evidence_ref,severity` 与 `physical_effect_s,first_visible_s,first_reported_s`。按主控给出的 `FourDCurationLedger` 字段对齐，未导入其实现。证据端只能用观测构建 [SpatioTemporalMemoryLog](../../src/embodied_navigation/localization_mapping/semantic_mapping/memory_ir/log.py) 的 `append_batch`，按 `slice(as_of_ns,pose_revision)` 查当时已知事实。台账工具不可见评分表。慢脑任务报告与封存的轨迹、事件交离线评分，普通导航结束维持纯提醒，报告校验和动态避碰保留。
 
 在已导入 Jazzy、`PYTHONPATH` 含 `src` 的仓库根执行。示例外参只适用于对应采集，不可当成通用外参。
@@ -128,7 +128,7 @@ python3 -B scripts/render_street_views.py "$R/go2-urbanverse-20261227T084928Z/vi
 
 ### 调试与评测分流
 
-[街角启动](../../scripts/run_street_sample.py) 的 `--preview` 提供彩色、俯视轨迹、深度和激光视图。原生另有双机位录像与估计云视图。社区全程跟踪真值、事件和 TTC 在私有目录。统一实时面板还需支持跨引擎跟随、切换实体、暂停和回看。建议单向订阅、只读快照，过载丢调试帧并记数，不得影响动作裁决。在线决策只读估计数据，离线评分另对齐任务、地面接触、事件与消息头。未见、未执行、未报告和零次严格区分。
+[街角启动](../../scripts/run_street_sample.py) 的 `--preview` 提供彩色、俯视轨迹、深度和激光视图。原生另有双机位录像与估计云视图。门店片段中原生总览有黑屏，使用实采前视与深度人审。社区全程跟踪真值、事件和 TTC 在私有目录。[原生人审页](../../scripts/build_street_review.py)只从已完成的[私有评分](../../scripts/score_street_replay.py)及对应观测构建。按同一时刻联动轨迹、运动物体、原始前视、占据或深度、误差曲线和事件。禁止在决策端挂载整页。统一实时面板还需支持跨引擎跟随、切换实体、暂停和回看。建议单向订阅、只读快照，过载丢调试帧并记数，不得影响动作裁决。在线决策只读估计数据，离线评分另对齐任务、地面接触、事件与消息头。未见、未执行、未报告和零次严格区分。
 
 ### 中端与大脑消费表
 

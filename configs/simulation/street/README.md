@@ -39,6 +39,9 @@
 
 - [门店配置](storefront.json) 的 `fall`、`parcel` 描述独立观测片段。`keep` 保留同一长椅和道具。坐标为场地米制右手系，人物第四项为朝向角（度），动作按每秒 30 帧采样。独立 RGB-D 与原生 Go2 观测分别校时，不能复制首次可见时刻。详见 [人物与物品](../../../experiments/street-game-simulation/PEOPLE.md)。
 - [街道出生](urbanverse_go2.json) 与门店工位只供初始化。受限运动和观测端口分离。S1 双联图只用同刻原始感知或同阶段估计，负一为未知，零为地面回波，一为障碍回波。详见 [接口](../../../experiments/street-game-simulation/ARCHITECTURE.md#本轮三处接口对齐)。
+- 原生门店仅为单集派生配置增加 `rtx_camera_depth=true`。`/dynanav/depth` 只来自同次原生渲染，雷达始终为独立 RTX OS1。人物曲线预排仅适用于该固定动作和原生采样节奏，详情见 [物理对照](../../../experiments/street-game-simulation/PEOPLE.md#骨骼渲染与物理相位)。
+- [独立回放传输](replay_local.xml) 通过本机回环发现，显式配置 32 MiB 同机共享段，供 [前端复播](../../../scripts/replay_street_livo.py) 使用。前端只接时钟、200 Hz IMU、RGB 与认证完整扫描。导出视图只接同时刻原图、LIO 点云与 LIO 位姿。勿从后视觉状态、深度或评分表混入观测。
+- [离线评分](../../../scripts/score_street_replay.py)与[人审页](../../../scripts/build_street_review.py)只读封存结果，在私有目录输出。严禁给决策端提供场次目录、评分、调试图与网页。
 
 ## 室内与交接
 

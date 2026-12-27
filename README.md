@@ -1,6 +1,6 @@
 # Embodied Navigation · 具身导航
 
-> 2026-12-27 独立实验 `exp/street-game-simulation`，父提交 `20019d7`。[架构与接口](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本](configs/simulation/street/README.md) · [街角实测](experiments/street-game-simulation/REPORT.md) · [四公顷巡逻](experiments/street-game-simulation/COMMUNITY.md) · [骨骼人物、跌倒和取包](experiments/street-game-simulation/PEOPLE.md) · [室内外配送](experiments/street-game-simulation/DELIVERY.md)。CARLA 用于机位对照。[Go2 原生启动器](scripts/run_street_go2.py) 复用 DynaNav 和 FAST-LIVO2。以下为历史盘点。
+> 2026-12-27 独立实验 `exp/street-game-simulation`，父提交 `20019d7`。[架构与接口](experiments/street-game-simulation/ARCHITECTURE.md) · [剧本](configs/simulation/street/README.md) · [实测与复现](experiments/street-game-simulation/REPORT.md) · [离线人审](experiments/street-game-simulation/REPORT.md#逐帧复查) · [四公顷巡逻](experiments/street-game-simulation/COMMUNITY.md) · [骨骼人物、跌倒和取包](experiments/street-game-simulation/PEOPLE.md) · [室内外配送](experiments/street-game-simulation/DELIVERY.md)。CARLA 用于机位对照。[Go2 原生启动器](scripts/run_street_go2.py) 复用 DynaNav 和 FAST-LIVO2，可[只用原生包复播](scripts/replay_street_livo.py)并导出同戳视图。[私有轨迹评分](scripts/score_street_replay.py)与[复查页](scripts/build_street_review.py)只供离线使用。以下为历史盘点。
 
 > 盘点日期 2026-12-11。固定集成基线为 `main @ 03189e4`。待审候选 `refactor/orthogonal-core-and-perf @ 2e44f0b` 从 `feat/soft-confirmation-stop-gate @ 774eb76` 继续开发。 [中文简版入口](README_zh.md)
 
