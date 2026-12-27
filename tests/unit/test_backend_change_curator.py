@@ -16,15 +16,22 @@ from PIL import Image
 from embodied_navigation.agent.adapters.backend_change_curator import (
     BackendChangeCurator,
     compute_patch_change_metrics,
+    execute_memory_recall_helper,
     parse_curator_finding,
     render_change_strip,
+    resolve_latest_live_rgb,
 )
 from embodied_navigation.agent.adapters.dynanav_phase5_runner import Phase5EmbodiedLiveRunner
-from embodied_navigation.agent.adapters.dynanav_streaming import OpenCodeTaskPlanner, TaskDecision
+from embodied_navigation.agent.adapters.dynanav_streaming import (
+    OpenCodeTaskPlanner,
+    TaskDecision,
+    ingest_s2_curation_and_intent,
+)
 from embodied_navigation.agent.contracts.fast_harness import FastSelectorVerdict
 from embodied_navigation.agent.tools.embodied_tools.four_d_curation import FourDCurationLedger
 from embodied_navigation.common.llm_config import LlmClientConfig
 from embodied_navigation.planning.exploration import waypoint_mailbox
+from embodied_navigation.simulation.dynanav.capture.frames import FrameStream
 
 
 class _MockTransport:
@@ -462,6 +469,333 @@ class BackendChangeCuratorTests(unittest.TestCase):
                     yaw_rad=0.0,
                     candidates=[],
                 )
+
+    def test_100ms_ring_buffer_lookback_roi_zoom_and_no_dup_before_on_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            capture_dir = run_dir / "capture"
+            frames_dir = capture_dir / "interactive_frames"
+            mailbox = waypoint_mailbox.mailbox_for(capture_dir)
+            mailbox.mkdir(parents=True, exist_ok=True)
+            (mailbox / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "sim_s": 10.0,
+                        "poses": {"livo_post_vio": {"position_xyz_m": [1.0, 0.5, 0.3], "yaw_rad": 0.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 写入较旧的 2s 静态帧，验证 resolve_latest_live_rgb 优先选用 100ms 环形缓冲。
+            old_still = _save_solid_with_patch(frames_dir / "rgb_000000.png", bg=40)
+            _append_index_line(frames_dir / "index.jsonl", 0, 8.0, old_still)
+
+            fs = object.__new__(FrameStream)
+            fs.experiment = {"interactive_mailbox": str(mailbox)}
+
+            base_arr = np.full((108, 192, 3), 80, dtype=np.uint8)
+            patch_arr = base_arr.copy()
+            patch_arr[20:76, 108:168, :] = 240
+
+            # 验证 0.095s 节流保护。
+            first_rec = fs._write_interactive_ring_frame(8.0, base_arr)
+            self.assertIsNotNone(first_rec)
+            self.assertIsNone(fs._write_interactive_ring_frame(8.05, base_arr))
+
+            # 先推进至 t=10.0s（均为背景帧），由外部 S1 提示触发开窗以检验 [1] BEFORE < [2] ONSET。
+            for k in range(1, 21):
+                t_s = round(8.0 + k * 0.1, 4)
+                arr = patch_arr if t_s >= 10.0 else base_arr
+                rec = fs._write_interactive_ring_frame(t_s, arr)
+                self.assertIsNotNone(rec)
+
+            live_rgb = resolve_latest_live_rgb(capture_dir, old_still)
+            self.assertIsNotNone(live_rgb)
+            self.assertIn("interactive_ring", str(live_rgb))
+            self.assertTrue(Path(str(live_rgb)).is_file())
+
+            # 若 latest.json 标记 ground_truth_included=True，必须回退到非真值静态帧。
+            ring_latest = capture_dir / "interactive_ring" / "latest.json"
+            saved_latest = ring_latest.read_text(encoding="utf-8")
+            bad_latest = json.loads(saved_latest)
+            bad_latest["ground_truth_included"] = True
+            ring_latest.write_text(json.dumps(bad_latest), encoding="utf-8")
+            self.assertEqual(resolve_latest_live_rgb(capture_dir, old_still), str(old_still))
+            ring_latest.write_text(saved_latest, encoding="utf-8")
+
+            transport = _MockTransport(
+                [
+                    json.dumps(
+                        {
+                            "change_kind": "item_removed_or_displaced",
+                            "severity": "warning",
+                            "summary": "Parcel disappeared from right table",
+                            "signage_text": "BENCH 1",
+                            "contact_channel": "security_dispatch",
+                            "contact_message": "Parcel displaced near BENCH 1",
+                            "request_safety_hold": False,
+                            "confidence": 0.91,
+                        }
+                    )
+                ]
+            )
+            out_dir = run_dir / "backend_curation"
+            curator = BackendChangeCurator(
+                capture_dir,
+                out_dir=out_dir,
+                run_dir=run_dir,
+                transport=transport,
+                poll_interval_s=0.05,
+                top2_threshold=0.95,
+            )
+            curator._scan_once()
+            curator.notify_external_hint("NEED_INSPECT", 10.0)
+            curator._maybe_trigger_pending_hint()
+
+            # 继续写入 t=10.1..12.0s 的 100ms 连续帧，触发 1.8s 窗口闭合。
+            for k in range(21, 41):
+                t_s = round(8.0 + k * 0.1, 4)
+                fs._write_interactive_ring_frame(t_s, patch_arr)
+            curator._scan_once()
+            stats = curator.flush_and_close(timeout_s=5.0)
+
+            self.assertEqual(stats["source_cadence"], "ring_100ms")
+            self.assertEqual(stats["windows_triggered"], 1)
+            self.assertEqual(stats["strips_rendered"], 1)
+            self.assertEqual(stats["roi_strips_rendered"], 1)
+            self.assertEqual(stats["episodic_digests_written"], 1)
+
+            strip_path = out_dir / "change_strip_001.jpg"
+            roi_path = out_dir / "roi_zoom_001.jpg"
+            self.assertTrue(strip_path.is_file())
+            self.assertTrue(roi_path.is_file())
+            with Image.open(strip_path) as s_img, Image.open(roi_path) as r_img:
+                self.assertEqual(s_img.size, (1024, 1024))
+                self.assertEqual(r_img.size, (1024, 1024))
+                s_arr = np.asarray(s_img)
+                # [1] BEFORE（左上，背景80）与 [2] ONSET（右上，含高亮斑块240）绝不可重复。
+                self.assertGreater(float(s_arr[150:400, 512:1024].mean() - s_arr[150:400, 0:512].mean()), 15.0)
+
+            digests = [
+                json.loads(line)
+                for line in (out_dir / "episodic_digests.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(digests), 1)
+            self.assertAlmostEqual(digests[0]["t_start_s"], 9.0, delta=0.15)
+            self.assertGreaterEqual(digests[0]["t_end_s"], 11.7)
+            self.assertGreaterEqual(digests[0]["sampled_frames"], 20)
+            self.assertTrue(digests[0]["roi_evidence_ref"].endswith("roi_zoom_001.jpg"))
+
+            user_content = transport.payloads[0]["messages"][1]["content"]
+            self.assertEqual(len(user_content), 3)
+            self.assertEqual(user_content[1]["image_url"]["detail"], "high")
+            self.assertEqual(user_content[2]["image_url"]["detail"], "high")
+
+            # 验证 S1 bundle 选用 100ms 环形帧，且不包含任何延迟后台摘要字段。
+            captured_bundles = []
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol street",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                enable_fast_preemption=True,
+                fast_action_schema="direction12",
+                backend_curator=curator,
+            )
+            orig_build = runner.context_builder.build_bundle
+
+            def _spy_build(**kwargs):
+                b = orig_build(**kwargs)
+                captured_bundles.append((kwargs, b))
+                return b
+
+            class _CaptureRunner:
+                def submit(self, *_args, **_kw) -> bool:
+                    return True
+
+            runner._fast_runner = _CaptureRunner()  # type: ignore[assignment]
+            with mock.patch.object(runner.context_builder, "build_bundle", side_effect=_spy_build):
+                runner._pump_fast_selector_once(fallback_rgb=old_still)
+            self.assertIn("interactive_ring", str(runner._last_fast_rgb_path))
+            self.assertEqual(len(captured_bundles), 1)
+            s1_text = json.dumps(runner.context_builder.build_messages(captured_bundles[0][1], supports_vision=False))
+            for forbidden in ("episodic_digests", "backend_change", "roi_evidence_ref", "Parcel disappeared"):
+                self.assertNotIn(forbidden, s1_text)
+
+            # 验证 120 槽位环绕后，旧被覆写槽位会被安全跳过。
+            wrap_dir = run_dir / "wrap_capture"
+            wrap_mailbox = waypoint_mailbox.mailbox_for(wrap_dir)
+            wrap_mailbox.mkdir(parents=True, exist_ok=True)
+            wrap_fs = object.__new__(FrameStream)
+            wrap_fs.experiment = {"interactive_mailbox": str(wrap_mailbox)}
+            for k in range(125):
+                wrap_fs._write_interactive_ring_frame(round(k * 0.1, 4), base_arr)
+            wrap_curator = BackendChangeCurator(
+                wrap_dir,
+                out_dir=run_dir / "wrap_out",
+                run_dir=run_dir,
+                transport=_MockTransport([]),
+            )
+            wrap_curator._scan_once()
+            self.assertEqual(wrap_curator.stats()["frames_scanned"], 120)
+
+    def test_selective_s2_delivery_memory_consolidation_and_cross_producer_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            capture_dir = run_dir / "capture"
+            frames_dir = capture_dir / "interactive_frames"
+            mailbox = waypoint_mailbox.mailbox_for(capture_dir)
+            mailbox.mkdir(parents=True, exist_ok=True)
+            (mailbox / "observation.json").write_text(
+                json.dumps(
+                    {
+                        "sim_s": 17.0,
+                        "poses": {"backend_corrected": {"position_xyz_m": [2.0, 1.0, 0.3], "yaw_rad": 0.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            f0 = _save_solid_with_patch(frames_dir / "rgb_000000.png", bg=80)
+            f1 = _save_solid_with_patch(frames_dir / "rgb_000001.png", bg=80, patch_box=(10, 10, 58, 46), patch_val=240)
+            f2 = _save_solid_with_patch(frames_dir / "rgb_000002.png", bg=80, patch_box=(110, 40, 158, 76), patch_val=240)
+            index_path = frames_dir / "index.jsonl"
+            # 窗 1（t=9.0s）：日常行人走过。
+            _append_index_line(index_path, 0, 8.0, f0)
+            _append_index_line(index_path, 1, 9.0, f1)
+            _append_index_line(index_path, 2, 10.0, f1)
+            _append_index_line(index_path, 3, 11.0, f1)
+            # 窗 2（t=17.0s）：物品被移走（可行动事件）。
+            _append_index_line(index_path, 4, 16.0, f0)
+            _append_index_line(index_path, 5, 17.0, f2)
+            _append_index_line(index_path, 6, 18.0, f2)
+            _append_index_line(index_path, 7, 19.0, f2)
+
+            transport = _MockTransport(
+                [
+                    json.dumps(
+                        {
+                            "change_kind": "routine_pedestrian",
+                            "severity": "info",
+                            "summary": "Routine pedestrian walked past empty-handed",
+                            "signage_text": "LANE 1",
+                            "contact_channel": "operator",
+                            "request_safety_hold": True,
+                            "confidence": 0.85,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "change_kind": "item_removed_or_displaced",
+                            "severity": "warning",
+                            "summary": "Backpack removed from bench",
+                            "signage_text": "BENCH 2",
+                            "contact_channel": "security_dispatch",
+                            "contact_message": "Backpack missing from BENCH 2",
+                            "request_safety_hold": False,
+                            "confidence": 0.92,
+                        }
+                    ),
+                ]
+            )
+            out_dir = run_dir / "backend_curation"
+            curator = BackendChangeCurator(
+                capture_dir,
+                out_dir=out_dir,
+                run_dir=run_dir,
+                transport=transport,
+                poll_interval_s=0.05,
+            )
+            runner = Phase5EmbodiedLiveRunner(
+                run_dir,
+                task_instruction="Patrol street",
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                run_yield_drill=False,
+                stop_on_exit=False,
+                enable_fast_preemption=True,
+                fast_action_schema="direction12",
+                backend_curator=curator,
+            )
+            curator.start()
+            stats = curator.flush_and_close(timeout_s=5.0)
+
+            self.assertEqual(stats["windows_triggered"], 2)
+            self.assertEqual(stats["episodic_digests_written"], 2)
+            self.assertEqual(stats["events_written"], 1)
+            self.assertEqual(stats["dispatches_written"], 1)
+            self.assertEqual(stats["s2_wakeups_requested"], 1)
+
+            # 日常行人只入情景记忆，不进 agent_4d_events.jsonl 或 _backend_memory_notes。
+            digests = [
+                json.loads(line)
+                for line in (out_dir / "episodic_digests.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertFalse(digests[0]["notify_s2"])
+            self.assertTrue(digests[1]["notify_s2"])
+            ev_lines = [
+                json.loads(line)
+                for line in (run_dir / "agent_4d_events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(ev_lines), 1)
+            self.assertEqual(ev_lines[0]["change_kind"], "item_removed_or_displaced")
+            self.assertTrue(ev_lines[0]["roi_evidence_ref"].endswith("roi_zoom_002.jpg"))
+            self.assertIn("sampled_frames", ev_lines[0])
+            self.assertIn("t_start_s", ev_lines[0])
+            self.assertIn("t_end_s", ev_lines[0])
+
+            # 可行动事件触发 _urgent_backend_wakeup，且方案 C 下 AnchorIndex 保持纯净为空。
+            self.assertEqual(len(runner._backend_memory_notes), 1)
+            self.assertTrue(runner._urgent_backend_wakeup)
+            drained = runner._drain_backend_memory_notes(floor_id="F1")
+            self.assertEqual(len(drained), 1)
+            self.assertEqual(runner.anchor_index.size, 0)
+
+            # execute_memory_recall_helper 可主动检索到 routine_pedestrian 片段及其证据图。
+            recall, recall_imgs = execute_memory_recall_helper(runner, "pedestrian")
+            self.assertTrue(any(e.get("change_kind") == "routine_pedestrian" for e in recall["episodic_events"]))
+            self.assertTrue(any(p.endswith("change_strip_001.jpg") for p in recall_imgs))
+            self.assertTrue(any(p.endswith("roi_zoom_001.jpg") for p in recall_imgs))
+
+            # 跨生产者派单去重：S2 在 20s 仿真窗内重复发送 (security_dispatch, F1) 应被抑制，超窗放行。
+            dup_dec = TaskDecision(
+                action="noop",
+                contacts_to_send=(
+                    {
+                        "channel": "security_dispatch",
+                        "urgency": "high",
+                        "message": "Duplicate S2 alert for backpack",
+                        "location_hint": "BENCH 2",
+                        "hold_position": False,
+                    },
+                ),
+            )
+            with runner._curation_lock:
+                res_dup = ingest_s2_curation_and_intent(
+                    runner, dup_dec, step=2, sim_time_s=22.0, robot_xyz=[2.0, 1.0, 0.3], floor_id="F1"
+                )
+            self.assertEqual(res_dup["contacts_sent"], 0)
+            self.assertEqual(res_dup["contacts_deduped"], 1)
+            with runner._curation_lock:
+                res_later = ingest_s2_curation_and_intent(
+                    runner, dup_dec, step=3, sim_time_s=45.0, robot_xyz=[2.0, 1.0, 0.3], floor_id="F1"
+                )
+            self.assertEqual(res_later["contacts_sent"], 1)
+            self.assertEqual(res_later["contacts_deduped"], 0)
+
+            # 验证 _wait_for_action 响应 _urgent_backend_wakeup 并取消当前动作。
+            with mock.patch.object(waypoint_mailbox, "submit", return_value={"seq": 99}), mock.patch.object(
+                waypoint_mailbox, "write_heartbeat"
+            ):
+                wake_res = runner._wait_for_action(
+                    1,
+                    "run-test",
+                    timeout_s=1.0,
+                    pump_fast_selector=False,
+                    allow_preemption=True,
+                )
+            self.assertEqual(wake_res["status"], "backend_wakeup")
+            self.assertEqual(wake_res["reason"], "urgent_backend_wakeup")
+            self.assertTrue(wake_res["preempted"])
 
 
 if __name__ == "__main__":

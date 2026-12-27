@@ -187,6 +187,7 @@ def build_hedged_street_runner(
     planner_roots = (
         run_dir,
         run_dir / "capture",
+        run_dir / "backend_curation",
         run_dir / "phase5_frames",
         run_dir / "phase5_live" / "frames",
     )

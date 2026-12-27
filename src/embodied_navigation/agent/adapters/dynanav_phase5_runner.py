@@ -21,6 +21,7 @@ from embodied_navigation.agent.adapters.backend_change_curator import (
     execute_memory_recall_helper,
     freeze_subgoal_anchor_helper,
     ingest_planner_observations_helper,
+    resolve_latest_live_rgb,
 )
 from embodied_navigation.agent.adapters.dynanav_streaming import (
     OpenCodeTaskPlanner,
@@ -335,6 +336,9 @@ class Phase5EmbodiedLiveRunner:
         self._blacklist: dict[str, int] = {}
         self._dispatch_contacts: list[dict[str, Any]] = []
         self._curation_lock = threading.Lock()
+        self._shared_dispatch_dedup: dict[tuple[str, str], float] = {}
+        self._urgent_backend_wakeup = False
+        self._last_backend_wakeup_mono = 0.0
         self._backend_memory_notes: list[dict[str, Any]] = []
         self._ingested_backend_note_count = 0
         self.backend_curator = backend_curator
@@ -347,6 +351,7 @@ class Phase5EmbodiedLiveRunner:
                     on_finding=self._on_backend_curator_finding,
                     run_dir=self.run_dir,
                     pose_source=self.pose_source,
+                    dispatch_dedup_map=self._shared_dispatch_dedup,
                 )
         self._subgoal_anchor_image: Path | None = None
         self._subgoal_anchor_epoch: int = 0
@@ -668,11 +673,21 @@ class Phase5EmbodiedLiveRunner:
             "scanned_yaw_deg": round(self._scanned_yaw_deg, 1),
         }
 
+    def request_backend_s2_wakeup(self) -> bool:
+        """按 15 s 冷却置位后台策展 S2 紧急唤醒标志。"""
+        now = time.monotonic()
+        if (now - self._last_backend_wakeup_mono) < 15.0:
+            return False
+        self._last_backend_wakeup_mono = now
+        self._urgent_backend_wakeup = True
+        return True
+
     def _on_backend_curator_finding(self, payload: dict[str, Any]) -> None:
-        """接收后台策展器发现并写入内存队列与派单列表（调用方已持有 `_curation_lock`）。"""
+        """接收后台策展器可行动发现并写入记忆队列与派单列表（已持有 `_curation_lock`）。"""
         note = payload.get("memory_note")
         if isinstance(note, dict):
             self._backend_memory_notes.append(note)
+            self.request_backend_s2_wakeup()
         disp = payload.get("dispatch_record")
         if isinstance(disp, dict):
             self._dispatch_contacts.append(disp)
@@ -1162,7 +1177,13 @@ class Phase5EmbodiedLiveRunner:
                 preempt_res = self._poll_and_preempt_if_needed(run_id, active_goto=True)
                 if preempt_res is not None:
                     return preempt_res
-                if self._urgent_s1_wakeup:
+                if self._urgent_s1_wakeup or self._urgent_backend_wakeup:
+                    wake_reason = (
+                        "urgent_backend_wakeup"
+                        if self._urgent_backend_wakeup and not self._urgent_s1_wakeup
+                        else "urgent_s1_wakeup"
+                    )
+                    wake_status = "backend_wakeup" if wake_reason == "urgent_backend_wakeup" else "s1_wakeup"
                     self._action_epoch += 1
                     cancel_req = waypoint_mailbox.submit(
                         self.mailbox,
@@ -1180,10 +1201,10 @@ class Phase5EmbodiedLiveRunner:
                         allow_preemption=False,
                     )
                     return {
-                        "status": "s1_wakeup",
+                        "status": wake_status,
                         "success": False,
                         "preempted": True,
-                        "reason": "urgent_s1_wakeup",
+                        "reason": wake_reason,
                     }
             elif self.hedged_dispatcher is not None:
                 # 非抢占等待阶段仍持续回收对冲结果并提取同代际新鲜 S1 信号，避免状态信号积压丢失
@@ -1232,8 +1253,7 @@ class Phase5EmbodiedLiveRunner:
         pair = _extract_pose(obs, self.pose_source)
         robot_xyz = pair[0] if pair is not None else [0.0, 0.0, 0.0]
         yaw_rad = pair[1] if pair is not None else 0.0
-        sim_frame = waypoint_mailbox.latest_sim_frame(self.capture_dir)
-        raw_rgb = (sim_frame.get("latest") if isinstance(sim_frame, dict) else None) or fallback_rgb
+        raw_rgb = resolve_latest_live_rgb(self.capture_dir, fallback_rgb)
         if raw_rgb is None:
             return
         self._last_fast_rgb_path = str(raw_rgb)
@@ -1613,6 +1633,7 @@ class Phase5EmbodiedLiveRunner:
                 backend_notes = self._drain_backend_memory_notes(
                     floor_id=("F2" if reached_floor2 else "F1")
                 )
+                self._urgent_backend_wakeup = False
                 dynamic_events = [
                     *[{"kind": "s1_signal", **sig} for sig in delivered_signals],
                     *backend_notes,

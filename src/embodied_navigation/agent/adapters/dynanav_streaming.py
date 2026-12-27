@@ -629,10 +629,19 @@ def ingest_s2_curation_and_intent(
             ghost_flags_processed += 1
 
     runner_contacts = getattr(runner, "_dispatch_contacts", None)
+    shared_dedup = getattr(runner, "_shared_dispatch_dedup", None)
+    contacts_deduped = 0
     for idx, item in enumerate(raw_contacts):
         contact = _clean_dispatch_contact(item)
         if contact is None:
             continue
+        dedup_key = (contact["channel"], str(floor_id))
+        if isinstance(shared_dedup, dict):
+            prev_sim = shared_dedup.get(dedup_key)
+            if prev_sim is not None and abs(sim_t - prev_sim) <= 20.0:
+                contacts_deduped += 1
+                continue
+            shared_dedup[dedup_key] = round(sim_t, 3)
         rec: dict[str, Any] = {
             "dispatch_id": f"disp_{int(step)}_{idx}_{uuid.uuid4().hex[:6]}",
             "step": int(step),
@@ -682,6 +691,7 @@ def ingest_s2_curation_and_intent(
         "events_logged": events_logged,
         "ghost_flags_processed": ghost_flags_processed,
         "contacts_sent": contacts_sent,
+        "contacts_deduped": contacts_deduped,
     }
 
 

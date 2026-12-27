@@ -111,6 +111,61 @@ class FrameStream:
         except (OSError, ImportError, ValueError):
             return None
 
+    def _write_interactive_ring_frame(self, source_time, rgb):
+        """低开销 100 ms 环形缓冲帧写入，供后台时序研判与快选实时取帧使用。
+
+        图像仅作为传感器观测证据，携带自身采集时间戳，绝不包含位姿或真值。
+        """
+        import json as _json
+        import pathlib as _pathlib
+
+        mailbox = self.experiment.get("interactive_mailbox")
+        if not mailbox:
+            return None
+        last_ring = getattr(self, "_interactive_ring_last_s", None)
+        ring_interval_s = 0.095
+        if last_ring is not None and source_time - last_ring < ring_interval_s:
+            return None
+        capacity = 120
+        seq = int(getattr(self, "_interactive_ring_count", 0))
+        slot_idx = seq % capacity
+        ring_dir = _pathlib.Path(mailbox).parent / "interactive_ring"
+        try:
+            ring_dir.mkdir(parents=True, exist_ok=True)
+            from PIL import Image as _PILImage
+
+            tmp_slot = ring_dir / f".slot_{slot_idx:03d}.tmp.jpg"
+            slot_path = ring_dir / f"slot_{slot_idx:03d}.jpg"
+            _PILImage.fromarray(np.asarray(rgb, dtype=np.uint8)).save(
+                tmp_slot, format="JPEG", quality=85
+            )
+            tmp_slot.replace(slot_path)
+            stamp = round(float(source_time), 4)
+            record = {
+                "seq": seq,
+                "frame": seq,
+                "slot": slot_idx,
+                "capacity": capacity,
+                "stamp_s": stamp,
+                "source_time_s": stamp,
+                "interval_s": 0.1,
+                "cadence": "ring_100ms",
+                "path": str(slot_path),
+                "pose_included": False,
+                "ground_truth_included": False,
+            }
+            with (ring_dir / "ring_index.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(_json.dumps(record, sort_keys=True) + "\n")
+            tmp_latest = ring_dir / ".latest.tmp.json"
+            latest_path = ring_dir / "latest.json"
+            tmp_latest.write_text(_json.dumps(record, sort_keys=True), encoding="utf-8")
+            tmp_latest.replace(latest_path)
+            self._interactive_ring_last_s = source_time
+            self._interactive_ring_count = seq + 1
+            return record
+        except (OSError, ImportError, ValueError):
+            return None
+
     def publish_rtx_pending(self, actual_time):
         """LiDAR publication is independent of RGB buffer/camera cadence."""
         packet = self.rtx_lidar.read()
@@ -193,6 +248,9 @@ class FrameStream:
             still = self._write_interactive_still(float(it), rgb)
             if still is not None:
                 result["interactive_still"] = still
+            ring_frame = self._write_interactive_ring_frame(float(it), rgb)
+            if ring_frame is not None:
+                result["interactive_ring"] = ring_frame
         overview = np.asarray(overview_ann.get_data())[..., :3]
         assert overview.shape == (512, 512, 3), "Invalid overview frame"
         self.video_frames = self.video.write(overview, rgb, it, self.target_speed, self.gt_diagnostic)
