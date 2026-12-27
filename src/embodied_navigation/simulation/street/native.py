@@ -29,7 +29,7 @@ def recorder_environment(domain, prefix):
     return env
 
 
-def _available(domain):
+def require_free_domain(domain):
     """避免和已有实验的本地 UDP 参与者共用相同话题、时钟和动作邮箱。"""
     if not 0 <= domain <= 232:
         raise ValueError("请选择可用的 ROS 域")
@@ -165,7 +165,7 @@ def run_go2(*, domain: int, seconds: int, speed: float, scan_prefix: Path, lio_p
     root = data_root()
     depth = storefront is not None
     check_volume(root, 2 * 1024**3 + seconds * (50 if depth else 40) * 1024**2)
-    _available(domain)
+    require_free_domain(domain)
     kind, scene = select_stage(root, urbanverse)
     if not scene.is_file():
         raise FileNotFoundError("请先准备原生 USD 及其依赖")

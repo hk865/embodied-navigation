@@ -46,7 +46,7 @@ def image_index(stamp, times):
     return idx
 
 
-def _depth_pairs(path):
+def native_depth_pairs(path):
     """相机内参和深度按原始整数头时戳汇合，无外部姿态、真值消息或插帧。"""
     import rosbag2_py
     from rclpy.serialization import deserialize_message
@@ -96,7 +96,7 @@ def review_depth(run, private, times, tracks, rotation, surface):
     views = _views(run / "native/capture")
     matches = np.zeros(len(times), dtype=np.int32)
     images = {}
-    for stamp, camera, depth in _depth_pairs(run / "sensors"):
+    for stamp, camera, depth in native_depth_pairs(run / "sensors"):
         idx = image_index(stamp, times)
         points = surface @ rotation[idx].T + positions[idx]
         n = observed_surface(points, views[stamp], camera, depth)

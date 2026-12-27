@@ -13,7 +13,7 @@ import traceback
 from embodied_navigation.common.runtime_io import atomic_write_json, load_json, sha256_file
 from embodied_navigation.project import data_root, project_root
 from .launch import check_volume, freeze, interrupt
-from .native import _available, recorder_environment
+from .native import require_free_domain, recorder_environment
 from .livo_review import review
 from .rtx_audit import CLOCK, IMU, RGB, SCAN, LIDAR, NAMESPACE, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS
 
@@ -119,7 +119,7 @@ def replay(source: Path, domain: int, prefix: Path):
     runs = root / "runs/street-game-simulation"
     source = source.resolve()
     source.relative_to(runs)
-    _available(domain)
+    require_free_domain(domain)
     ref = load_json(source / "manifest.json")
     audit = load_json(source / "audit.json")
     if (ref["status"] != "recorded" or not ref.get("native_os1") or not audit["complete"]

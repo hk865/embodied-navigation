@@ -5,7 +5,7 @@ import math
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
-from .patrol_route import _turn
+from .patrol_route import camera_turn_samples
 
 
 def room_xyz(native):
@@ -80,10 +80,10 @@ def indoor_poses(points, gaze, config):
     ticks = np.linspace(0, t[-1], 1 + math.ceil(t[-1]*fps))
     moving = np.column_stack([np.interp(ticks, t, v) for v in track.T])
     yield from [(*samples[0], *start)] * (fps * 2)
-    for angles in _turn(start, track[0, 3:], fps):
+    for angles in camera_turn_samples(start, track[0, 3:], fps):
         yield (*samples[0], *angles)
     yield from moving
-    for angles in _turn(track[-1, 3:], end, fps):
+    for angles in camera_turn_samples(track[-1, 3:], end, fps):
         yield (*samples[-1], *angles)
     yield from [(*samples[-1], *end)] * (fps * 2)
 

@@ -59,7 +59,7 @@ def _topics():
     }
 
 
-def _topic_type(cls) -> str:
+def ros_message_type(cls) -> str:
     return f"{cls.__module__.split('.')[0]}/msg/{cls.__name__}"
 
 
@@ -129,7 +129,7 @@ class SensorBag:
         try:
             for i, (topic, cls) in enumerate(_topics().items()):
                 self._writer.create_topic(bag.TopicMetadata(
-                    id=i, name=topic, type=_topic_type(cls), serialization_format="cdr",
+                    id=i, name=topic, type=ros_message_type(cls), serialization_format="cdr",
                 ))
         except Exception:
             self._writer.close()
@@ -193,7 +193,7 @@ def read_whitelist(path: Path, topics):
     reader = bag.SequentialReader()
     reader.open(bag.StorageOptions(uri=str(path), storage_id="mcap"), bag.ConverterOptions())
     try:
-        expected = {topic: (_topic_type(cls), "cdr") for topic, cls in topics.items()}
+        expected = {topic: (ros_message_type(cls), "cdr") for topic, cls in topics.items()}
         actual = {m.name: (m.type, m.serialization_format) for m in reader.get_all_topics_and_types()}
         if actual != expected:
             raise ValueError(f"bag_topic_mismatch: {actual}")

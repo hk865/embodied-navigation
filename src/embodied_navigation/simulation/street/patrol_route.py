@@ -27,7 +27,7 @@ def in_bounds(xy, rect):
     return np.all((lo <= xy) & (xy < hi), axis=-1)
 
 
-def _turn(a, b, fps):
+def camera_turn_samples(a, b, fps):
     yaw, pitch = a
     dy = math.degrees(wrap_angle(math.radians(b[0] - yaw)))
     dp = b[1] - pitch
@@ -80,7 +80,7 @@ def patrol_frames(cfg, path):
     for i, stop in enumerate(stops):
         name = stop["id"]
         for yaw, pitch, hold in stop["look"]:
-            for orient in _turn(gaze, (yaw, pitch), fps):
+            for orient in camera_turn_samples(gaze, (yaw, pitch), fps):
                 yield PatrolFrame(x, y, *orient, meters, name, False)
             gaze = yaw, pitch
             for _ in range(round(hold * fps)):
@@ -91,7 +91,7 @@ def patrol_frames(cfg, path):
         idx = np.r_[a, np.arange(math.floor(a) + 1, math.ceil(b)), b]
         segment = np.array([np.interp(idx, np.arange(len(axis)), axis) for axis in points.T]).T
         movement = _move(segment, cfg["cruise_mps"], fps)
-        for orient in _turn(gaze, (movement[0, 2], 0), fps):
+        for orient in camera_turn_samples(gaze, (movement[0, 2], 0), fps):
             yield PatrolFrame(x, y, *orient, meters, name, False)
         for x, y, yaw, s in movement[1:]:
             yield PatrolFrame(x, y, yaw, 0.0, meters + s, "", False)

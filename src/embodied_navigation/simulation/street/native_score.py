@@ -76,7 +76,7 @@ def _replay_poses(replay, comparison):
     return ticks, dict(lio=lio, post_vio=post)
 
 
-def _source(replay, runs):
+def verified_replay_source(replay, runs):
     ref = load_json(replay / "manifest.json")
     if ref["status"] != "replayed" or not ref.get("fast_livo_complete_scan"):
         raise ValueError("须先封存通过完整扫描核验的回放")
@@ -97,7 +97,7 @@ def score(replay: Path):
     runs = (root / "runs/street-game-simulation").resolve()
     replay = replay.resolve()
     replay.relative_to(runs)
-    source, ref, audit = _source(replay, runs)
+    source, ref, audit = verified_replay_source(replay, runs)
     native = source / "native"
     stream = native / "capture/truth_scoring_stream.jsonl"
     mount = evaluation.load_imu_in_base_from_preflight(native / "observer/preflight.json")

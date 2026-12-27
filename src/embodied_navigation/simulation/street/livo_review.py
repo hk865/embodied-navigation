@@ -6,7 +6,7 @@ import re
 import numpy as np
 
 from embodied_navigation.common.runtime_io import load_json, sha256_file
-from .recording import _topic_type, exact_groups, read_whitelist
+from .recording import ros_message_type, exact_groups, read_whitelist
 from .rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, POST_VIO, POST_STATUS, SCAN, message_stamp_ns
 
 
@@ -97,7 +97,7 @@ def _make_views(source, folder, ticks, count):
     applied = 0
     try:
         for i, (name, cls) in enumerate(((RGB, Image), (LIO_CLOUD, PointCloud2), (LIO_ODOMETRY, Odometry))):
-            writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=_topic_type(cls),
+            writer.create_topic(rosbag2_py.TopicMetadata(id=i, name=name, type=ros_message_type(cls),
                                                          serialization_format="cdr"))
         for stamp, rgb, group in paired_observations(images, groups, ticks, count):
             if group[LIO_CLOUD].header.frame_id != "dynanav_lio_map" or not group[LIO_CLOUD].data:

@@ -28,10 +28,10 @@ def reference_surface(cast):
     visitor = stage.GetPrimAtPath("/Players/Visitor")
     body = Skin(next(p for p in Usd.PrimRange(visitor) if p.IsA(UsdSkel.Skeleton)))
     # 只采用主要蒙皮权重属于头部的顶点，避免衬衫、肩膀或抬手进入参考表面。
-    from .body_collision import _partition
+    from .body_collision import dominant_bones
 
     index = body.names.index("Head")
-    points = body.points(0)[_partition(body) == index]
+    points = body.points(0)[dominant_bones(body) == index]
     rigid = body.matrices(0)[index]
     vertices = (points @ body.world[:3, :3] + body.world[3, :3] - rigid[3, :3]) @ rigid[:3, :3].T
     return vertices[np.linalg.norm(vertices, axis=1) <= 0.26]

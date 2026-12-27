@@ -10,7 +10,7 @@ PARTS = {"Head", "Spine02", "Waist", "Hip"} | {
 }
 
 
-def _partition(body):
+def dominant_bones(body):
     """先为扭转骨与指关节找到所属肢段，再按各肢段蒙皮权重和选择主要附着骨。"""
     owners = [next((s for s in reversed(path.split("/")) if s in PARTS), "Hip") for path in body.paths]
     owner_ids = np.array([body.names.index(name) for name in owners])
@@ -72,7 +72,7 @@ def _animate_hull(stage, path, points, faces, poses):
 
 def bake_body(stage, name, body, count):
     """离线冻结逐帧变换，并测量近似凸包到真实表面顶点的最大外侧平面偏差。"""
-    groups = _partition(body)
+    groups = dominant_bones(body)
     matrices = np.stack([body.matrices(i) for i in range(count)])
     samples = sorted(set([0, count - 1, *range(0, count, 10)]))
     vertices = [(body.points(t) @ body.world[:3, :3]) + body.world[3, :3] for t in samples]

@@ -9,7 +9,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from embodied_navigation.localization_mapping.backend.evaluation import TruthTrajectory
-from embodied_navigation.simulation.street.native_score import _source, score_group, synced_truth
+from embodied_navigation.simulation.street.native_score import verified_replay_source, score_group, synced_truth
 
 
 class StreetScoreTests(unittest.TestCase):
@@ -74,10 +74,10 @@ class StreetScoreTests(unittest.TestCase):
                          source_bag="native/sensors", files={"bag": "digest"})
             receipt = play / "manifest.json"
             receipt.write_text(json.dumps(valid))
-            self.assertEqual(_source(play, runs)[0], src)
+            self.assertEqual(verified_replay_source(play, runs)[0], src)
             for change in (dict(status="incomplete"), dict(fast_livo_complete_scan=False),
                            dict(source_commit="other"), dict(source_bag="../native/sensors"),
                            dict(source_bag="native/private"), dict(files={"bag": "other"})):
                 receipt.write_text(json.dumps(dict(valid, **change)))
                 with self.assertRaises(ValueError):
-                    _source(play, runs)
+                    verified_replay_source(play, runs)
