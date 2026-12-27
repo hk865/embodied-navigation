@@ -329,7 +329,7 @@ def run_capture(config):
         context.latest_odom = ros.latest_odom
 
         cancellation.check()
-        physics_options = {"rtx_lidar": True} if rtx_lidar is not None else {}
+        physics_options = {"rtx_lidar": True, "journal": receipts.journal} if rtx_lidar is not None else {}
         art = setup_physics(
             roots, config.use_fabric, app, receipts.result, receipts.save, **physics_options
         )

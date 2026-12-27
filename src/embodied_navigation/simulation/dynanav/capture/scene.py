@@ -453,7 +453,7 @@ class ContactMonitor:
                 )
 
 
-def _align_stage_animation(app, result):
+def _align_stage_animation(app, result, journal):
     """仅当舞台声明由物理时间驱动动画时，在渲染更新前对齐时间。物理步仍由原生管理器独占。"""
     import omni.usd
 
@@ -468,11 +468,24 @@ def _align_stage_animation(app, result):
     timeline.set_auto_update(False)
     timeline.commit()
     record = result["scene_animation"] = dict(samples=0, max_error_s=0.0)
+    # 仅为声明了观测刚体的场景保留离线证据。读上一步物理结果，不用即将提交的动画位姿替代。
+    paths = stage.GetRootLayer().customLayerData.get("scoringBodies")
+    if paths:
+        import omni.physx
+
+        physics = omni.physx.get_physx_interface()
 
     def before_render(event):
         if not timeline.is_playing():
             return
         seconds = float(SimulationManager.get_simulation_time())
+        if paths:
+            bodies = {}
+            for path in paths:
+                transform = physics.get_rigidbody_transformation(path)
+                if transform["ret_val"]:
+                    bodies[path] = dict(xyz_m=list(transform["position"]), xyzw=list(transform["rotation"]))
+            journal("scene_bodies.jsonl", dict(sim_time_s=seconds, bodies=bodies))
         timeline.set_current_time(seconds)
         timeline.commit()
         record["samples"] += 1
@@ -483,7 +496,7 @@ def _align_stage_animation(app, result):
     app.stage_animation_subscription = stream.create_subscription_to_pop(before_render, name="场景动画时钟")
 
 
-def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
+def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False, journal=None):
     """Create the articulation/physics views and install the 0.005 s clock."""
     from isaacsim.core.experimental.prims import Articulation
     from isaacsim.core.simulation_manager import SimulationManager
@@ -518,7 +531,7 @@ def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     if rtx_lidar:
         RenderingManager.render()
         RenderingManager.render()
-        _align_stage_animation(app, result)
+        _align_stage_animation(app, result, journal)
     result["dof_names"] = art.dof_names
     result["link_names"] = art.link_names
     save()

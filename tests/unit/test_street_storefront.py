@@ -42,6 +42,8 @@ class StorefrontTests(unittest.TestCase):
             self.assertIn("timeCodesPerSecond = 200", text)
             self.assertIn(f"offset = {rec['requested_offset_s'] * 200}", text)
             self.assertIn('animationClock = "physics"', text)
+            self.assertIn('scoringBodies = ["/Parcel"', text)
+            self.assertNotIn("Visitor", text)
             self.assertNotIn("events.jsonl", text)
             self.assertIsNone(rec["motion_verified"])
             cast.write_bytes(b"changed")

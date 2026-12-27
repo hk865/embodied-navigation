@@ -120,9 +120,14 @@ def add_cast(root, folder, street, take, seconds):
     # 原生启动器设置每秒 200 个时间码。层偏移量用父层单位，子层仍保留原始帧率。
     rate = 200
     end = (seconds + 6) * rate
+    bodies = (["/BodyShapes/Visitor/Hip", "/BodyShapes/Visitor/Head"] if meta["episode"] == "fall"
+              else ["/Parcel", "/BodyShapes/Porter/L_Hand", "/BodyShapes/Porter/R_Hand"])
     scene.write_text(f"""#usda 1.0
 (
-    customLayerData = {{ string animationClock = "physics" }}
+    customLayerData = {{
+        string animationClock = "physics"
+        string[] scoringBodies = {json.dumps(bodies)}
+    }}
     defaultPrim = "World"
     endTimeCode = {end}
     framesPerSecond = {rate}
