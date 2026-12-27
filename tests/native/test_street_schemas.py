@@ -77,3 +77,28 @@ class ScenarioSchemaTests(unittest.TestCase):
                         dict(visibility="clearing_rays", visible_evidence_ref="bag", first_visible_s=0.2)]:
             with self.subTest(problem=problem), self.assertRaises((ValidationError, ValueError)):
                 validate_event({**row, **problem}, validator)
+
+    def test_scheduled_and_observed_errands_do_not_substitute_missing_receipts(self):
+        import json
+        from embodied_navigation.simulation.street.errands import review_errands
+
+        plans = load_json(CONFIG / "errands.json")
+        result = review_errands(CONFIG)
+        self.assertFalse(result["physical_execution"])
+        self.assertEqual(len(result["cases"]), len(plans["cases"]))
+        case = plans["cases"]["pharmacy_counter"]
+        case["handoff"] = "locker"
+        with self.assertRaises(ValidationError):
+            validate_scenario(CONFIG, plans)
+        with TemporaryDirectory() as root:
+            log = Path(root) / "handoff.jsonl"
+            first = dict(order_ref="pharmacy_counter", signal="nav.arrived", sim_time_s=5,
+                         checkpoint="indoor.hospital.window", evidence_ref="nav/1")
+            log.write_text(json.dumps(first))
+            seen = review_errands(CONFIG, name="pharmacy_counter", log=log)
+            self.assertEqual(seen["mode"], "observed_receipts")
+            self.assertEqual(seen["result"]["state"], "awaiting_authorization")
+            self.assertFalse(seen["result"]["delivered"])
+            log.write_text(json.dumps({**first, "recipient_name": "禁止身份字段"}))
+            with self.assertRaises(ValidationError):
+                review_errands(CONFIG, name="pharmacy_counter", log=log)

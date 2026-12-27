@@ -3,7 +3,7 @@
   "title": "街道仿真剧本",
   "description": "仅供仿真编排与离线评测。任务指令须单独交付，场景绑定、事件时间、实体和评分目标不得传给智能体。",
   "type": "object",
-  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}],
+  "oneOf": [{"$ref": "#/$defs/story"}, {"$ref": "#/$defs/community"}, {"$ref": "#/$defs/errands"}],
   "$defs": {
     "story": {
       "type": "object",
@@ -70,6 +70,62 @@
         "review": {"type": "object", "required": ["min_separation_m"], "additionalProperties": false,
                    "properties": {"min_separation_m": {"$ref": "#/$defs/positive"}}}
       }
+    },
+    "errands": {
+      "type": "object", "additionalProperties": false,
+      "description": "配送业务演练。接单、交易和交接均为虚构信号。私有路线、预期结果和预排信号只供测试。",
+      "required": ["stage", "cases"],
+      "properties": {
+        "stage": {"const": "errands"},
+        "cases": {"$ref": "#/$defs/index", "additionalProperties": {"$ref": "#/$defs/errand"}}
+      }
+    },
+    "errand": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cargo", "handoff", "budget_s", "route", "instruction", "timeline", "expected"],
+      "properties": {
+        "cargo": {"enum": ["meal", "medicine"]},
+        "handoff": {"enum": ["recipient", "reception", "locker"]},
+        "budget_s": {"$ref": "#/$defs/positive"},
+        "route": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/checkpoint"}},
+        "instruction": {"$ref": "#/$defs/text"},
+        "timeline": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/receipt_step"}},
+        "expected": {"enum": ["delivered", "returned", "refused", "quarantined", "awaiting_recipient", "returning"]}
+      },
+      "if": {"properties": {"cargo": {"const": "medicine"}}},
+      "then": {"properties": {"handoff": {"const": "recipient"}}}
+    },
+    "checkpoint": {
+      "type": "string", "pattern": "^(street[.][a-z][a-z0-9_]*|indoor[.][a-z][a-z0-9_]*[.][a-z][a-z0-9_]*)$",
+      "description": "室外引用社区驻足点，室内引用实景名称和业务服务区。标识不含坐标。"
+    },
+    "receipt_step": {
+      "type": "array", "minItems": 2, "maxItems": 3, "items": false,
+      "prefixItems": [{"$ref": "#/$defs/time"}, {"$ref": "#/$defs/service_signal"}, {"$ref": "#/$defs/checkpoint"}],
+      "if": {"prefixItems": [{}, {"const": "nav.arrived"}]},
+      "then": {"minItems": 3}, "else": {"maxItems": 2}
+    },
+    "service_signal": {
+      "enum": [
+        "nav.arrived", "nav.blocked", "nav.resumed", "order.authorized", "order.mismatch",
+        "order.cancelled", "stock.unavailable", "change.unauthorized", "kitchen.released",
+        "pharmacist.released", "staff.denied", "seal.checked", "staff.loaded", "pod.locked",
+        "recipient.verified", "recipient.received", "reception.verified", "reception.received",
+        "locker.authorized", "locker.closed", "recipient.mismatch", "timer.expired",
+        "kitchen.reclaimed", "pharmacist.reclaimed", "seal.broken", "spill.detected",
+        "temperature.alarm", "kitchen.secured", "pharmacist.secured"
+      ]
+    },
+    "observed_receipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["order_ref", "signal", "sim_time_s", "evidence_ref"],
+      "properties": {
+        "order_ref": {"$ref": "#/$defs/id"}, "signal": {"$ref": "#/$defs/service_signal"},
+        "sim_time_s": {"$ref": "#/$defs/time"}, "evidence_ref": {"$ref": "#/$defs/text"},
+        "checkpoint": {"$ref": "#/$defs/checkpoint"}
+      },
+      "if": {"properties": {"signal": {"const": "nav.arrived"}}},
+      "then": {"required": ["checkpoint"]}, "else": {"not": {"required": ["checkpoint"]}}
     },
     "rectangle": {
       "type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"},
