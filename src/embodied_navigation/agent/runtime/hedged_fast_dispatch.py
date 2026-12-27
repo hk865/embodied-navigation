@@ -25,7 +25,14 @@ from embodied_navigation.agent.contracts.fast_harness import (
 from embodied_navigation.agent.runtime.context_bundle import parse_fast_selector_verdict
 from embodied_navigation.common.llm_config import LlmClientConfig
 
-_INVALID_REASONS = ("empty_response", "malformed_json", "unknown_playbook:")
+_INVALID_REASONS = (
+    "empty_response",
+    "malformed_json",
+    "unknown_playbook:",
+    "invalid_escalate_type",
+    "invalid_pace:",
+    "invalid_signal:",
+)
 
 
 def _is_schema_valid(verdict: FastSelectorVerdict) -> bool:
@@ -125,12 +132,17 @@ class KeepAliveHttpsSlot:
             if cancel_event.is_set():
                 return ""
             with self._lock:
+                # 进锁后再次确认未取消，避免在刚被截断时仍发送多余请求
+                if cancel_event.is_set():
+                    return ""
                 try:
                     if self._conn is None or self._conn.sock is None:
                         self._conn = http.client.HTTPSConnection(
                             self.host, self.port, timeout=self.timeout_s, context=self._ctx
                         )
                         self._conn.connect()
+                    if cancel_event.is_set():
+                        return ""
                     self._conn.request("POST", path, body=body, headers=dict(headers))
                     resp = self._conn.getresponse()
                     if resp.status != 200:
@@ -138,10 +150,11 @@ class KeepAliveHttpsSlot:
                             resp.read()
                             resp.close()
                         except Exception:
-                            pass
+                            self._reset_unlocked()
                         raise RuntimeError(f"http_status:{resp.status}")
                     parts: list[str] = []
                     aborted = False
+                    saw_done = False
                     for raw_line in resp:
                         if cancel_event.is_set():
                             aborted = True
@@ -151,6 +164,7 @@ class KeepAliveHttpsSlot:
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            saw_done = True
                             break
                         try:
                             evt = json.loads(data_str)
@@ -162,10 +176,10 @@ class KeepAliveHttpsSlot:
                             content = delta.get("content")
                             if content:
                                 parts.append(str(content))
-                    if aborted:
-                        # 提前取消后重置连接，避免半截响应污染后续 Keep-Alive 复用
+                    if aborted or not saw_done:
+                        # 仅当完整收到 [DONE] 且未被取消时才复用长连接，否则立即重置防污染
                         self._reset_unlocked()
-                        return ""
+                        return "" if aborted else "".join(parts)
                     try:
                         resp.read()
                     except Exception:
@@ -219,16 +233,19 @@ class KeepAliveHttpsPool:
         max_tokens: int,
         disable_thinking: bool,
     ) -> bytes:
-        """构造 OpenAI 兼容流式请求体，并按模型关闭默认思考以压低首字延迟。"""
-        payload: dict[str, Any] = {
-            "model": self.llm_config.model,
-            "messages": messages,
-            "max_tokens": int(max_tokens),
-            "temperature": float(self.llm_config.temperature),
-            "stream": True,
-        }
+        """构造 OpenAI 兼容流式请求体，先合并 `extra_body` 再覆写受保护核心字段防劫持。"""
+        payload: dict[str, Any] = {}
         if self.llm_config.extra_body:
             payload.update(self.llm_config.extra_body)
+        payload.update(
+            {
+                "model": self.llm_config.model,
+                "messages": messages,
+                "max_tokens": int(max_tokens),
+                "temperature": float(self.llm_config.temperature),
+                "stream": True,
+            }
+        )
         if disable_thinking:
             model_lower = str(self.llm_config.model or "").lower()
             if "qwen" in model_lower:
@@ -282,45 +299,102 @@ class HedgedFastDispatcher:
                 pool_size=self.config.max_hedges,
                 timeout_s=self.config.timeout_s,
             )
-        self._seq_lock = threading.Lock()
-        self._next_frame_seq = 0
-        self._last_executed_seq = 0
+        self._state_lock = threading.Lock()
+        self._next_obs_seq = 0
+        self._last_accepted_obs_seq = 0
+        self._last_executed_obs_seq = 0
         self.total_dropped_stale = 0
+
+        # 非阻塞异步派发状态：仅保留单个受控后台工作线程串行推进最新 epoch
+        self._async_lock = threading.Lock()
+        self._async_wakeup = threading.Event()
+        self._async_stop = False
+        self._async_worker_thread: threading.Thread | None = None
+        self._next_async_epoch_id = 0
+        self._active_cancel_event: threading.Event | None = None
+        self._active_wake_event: threading.Event | None = None
+        self._pending_async_job: tuple[int, dict[str, Any], threading.Event, threading.Event] | None = None
+        self._latest_async_outcome: HedgedDispatchOutcome | None = None
+
+    @property
+    def last_accepted_seq(self) -> int:
+        """返回最近一次由派发器侧胜出采纳的观测帧号。"""
+        with self._state_lock:
+            return self._last_accepted_obs_seq
 
     @property
     def last_executed_seq(self) -> int:
-        """返回最近一次已实际采纳执行的单调帧号。"""
-        with self._seq_lock:
-            return self._last_executed_seq
+        """返回最近一次由执行侧显式提交确认的观测帧号。"""
+        with self._state_lock:
+            return self._last_executed_obs_seq
+
+    def commit_executed_obs_seq(self, obs_frame_seq: int) -> int:
+        """由执行侧显式提交已实际执行的观测帧号，并单调推进执行水位。"""
+        seq = int(obs_frame_seq)
+        with self._state_lock:
+            if seq > self._last_executed_obs_seq:
+                self._last_executed_obs_seq = seq
+            return self._last_executed_obs_seq
 
     def close(self) -> None:
-        """释放底层连接池资源。"""
+        """释放底层连接池与受控异步工作线程资源。"""
+        with self._async_lock:
+            self._async_stop = True
+            self._pending_async_job = None
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+            if self._active_wake_event is not None:
+                self._active_wake_event.set()
+            worker = self._async_worker_thread
+            self._async_wakeup.set()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=0.3)
         if self._pool is not None:
             self._pool.close()
 
-    def _allocate_frame_seq(self, base_frame_seq: int | None, slot_idx: int) -> int:
-        with self._seq_lock:
+    def _allocate_obs_seq_once_per_epoch(self, base_frame_seq: int | None) -> int:
+        """为共享同一快照的整轮对冲请求统一分配唯一 `obs_frame_seq`（绝不伪造偏移）。"""
+        with self._state_lock:
             if base_frame_seq is not None:
-                seq = int(base_frame_seq) + int(slot_idx)
-                if seq > self._next_frame_seq:
-                    self._next_frame_seq = seq
+                seq = int(base_frame_seq)
+                if seq > self._next_obs_seq:
+                    self._next_obs_seq = seq
                 return seq
-            self._next_frame_seq += 1
-            return self._next_frame_seq
+            self._next_obs_seq += 1
+            return self._next_obs_seq
 
     def dispatch_epoch(
         self,
-        build_messages_fn: Callable[[int, int], list[dict[str, Any]]],
+        build_messages_fn: Callable[[int, int], list[dict[str, Any]]] | None = None,
         *,
+        frame_supplier: Callable[[int], tuple[list[dict[str, Any]], int, float]] | None = None,
         action_epoch: int = 0,
         state_epoch: int = 0,
         base_frame_seq: int | None = None,
+        capture_time_s: float | None = None,
+        reject_equal_seq: bool = False,
+        _external_cancel: threading.Event | None = None,
+        _wake_event: threading.Event | None = None,
     ) -> HedgedDispatchOutcome:
         """发起一轮错峰对冲请求，首个合法且未过期的决策返回后立即截断并返回。"""
+        if frame_supplier is None and build_messages_fn is None:
+            raise ValueError("必须提供 frame_supplier 或 build_messages_fn")
+
         epoch_t0 = time.perf_counter()
-        winner_found = threading.Event()
+        # 当未提供 frame_supplier 时，整轮共用同一个真实快照帧号与采样时刻
+        shared_obs_seq = (
+            self._allocate_obs_seq_once_per_epoch(base_frame_seq)
+            if frame_supplier is None
+            else 0
+        )
+        shared_capture_s = (
+            float(capture_time_s) if capture_time_s is not None else time.monotonic()
+        )
+        # `_wake_event` 用于外部取消时立即唤醒本轮所有等待槽位；`_external_cancel` 仅标志显式取消
+        winner_found = _wake_event if _wake_event is not None else threading.Event()
         all_done = threading.Event()
-        state_lock = threading.Lock()
+        state_lock = self._state_lock
+        epoch_closed = False
 
         max_hedges = self.config.max_hedges
         stagger_s = self.config.stagger_ms / 1000.0
@@ -337,42 +411,56 @@ class HedgedFastDispatcher:
 
         def _worker(slot_idx: int) -> None:
             nonlocal dropped_stale, completed_count
-            launch_delay = slot_idx * stagger_s
-            if launch_delay > 0.0:
-                # 若更早槽位已胜出，后续阶梯槽位不再发出请求
-                if winner_found.wait(timeout=launch_delay):
+            diag_appended = False
+            diag: dict[str, Any] = {"slot": slot_idx}
+            try:
+                launch_delay = slot_idx * stagger_s
+                if launch_delay > 0.0:
+                    # 若更早槽位已胜出或本轮被取消，后续阶梯槽位不再发出请求
+                    if winner_found.wait(timeout=launch_delay):
+                        with state_lock:
+                            diagnostics.append(
+                                {
+                                    "slot": slot_idx,
+                                    "status": "skipped_after_win",
+                                    "offset_ms": round(launch_delay * 1000.0, 1),
+                                }
+                            )
+                            diag_appended = True
+                            completed_count += 1
+                            if completed_count >= max_hedges:
+                                all_done.set()
+                        return
+
+                if winner_found.is_set():
                     with state_lock:
-                        diagnostics.append(
-                            {
-                                "slot": slot_idx,
-                                "status": "skipped_after_win",
-                                "offset_ms": round(launch_delay * 1000.0, 1),
-                            }
-                        )
+                        diagnostics.append({"slot": slot_idx, "status": "skipped_after_win"})
+                        diag_appended = True
                         completed_count += 1
                         if completed_count >= max_hedges:
                             all_done.set()
                     return
 
-            if winner_found.is_set():
-                with state_lock:
-                    diagnostics.append({"slot": slot_idx, "status": "skipped_after_win"})
-                    completed_count += 1
-                    if completed_count >= max_hedges:
-                        all_done.set()
-                return
+                if frame_supplier is not None:
+                    messages, raw_obs_seq, raw_cap_s = frame_supplier(slot_idx)
+                    obs_frame_seq = int(raw_obs_seq)
+                    obs_capture_time_s = float(raw_cap_s)
+                    with state_lock:
+                        if obs_frame_seq > self._next_obs_seq:
+                            self._next_obs_seq = obs_frame_seq
+                else:
+                    assert build_messages_fn is not None
+                    obs_frame_seq = shared_obs_seq
+                    obs_capture_time_s = shared_capture_s
+                    messages = build_messages_fn(slot_idx, obs_frame_seq)
 
-            frame_seq = self._allocate_frame_seq(base_frame_seq, slot_idx)
-            req_t0 = time.perf_counter()
-            diag: dict[str, Any] = {
-                "slot": slot_idx,
-                "frame_seq": frame_seq,
-                "launch_ms": round((req_t0 - epoch_t0) * 1000.0, 1),
-            }
-            try:
-                messages = build_messages_fn(slot_idx, frame_seq)
+                req_t0 = time.perf_counter()
+                diag["obs_frame_seq"] = obs_frame_seq
+                diag["frame_seq"] = obs_frame_seq
+                diag["launch_ms"] = round((req_t0 - epoch_t0) * 1000.0, 1)
+
                 if self._request_fn is not None:
-                    raw_text = self._request_fn(messages, slot_idx, frame_seq, winner_found)
+                    raw_text = self._request_fn(messages, slot_idx, obs_frame_seq, winner_found)
                 else:
                     assert self._pool is not None
                     raw_text = self._pool.send(
@@ -389,48 +477,57 @@ class HedgedFastDispatcher:
 
                 if winner_found.is_set():
                     diag["status"] = "cancelled_after_win"
-                else:
-                    verdict = parse_fast_selector_verdict(
-                        raw_text,
-                        playbooks=self.playbooks,
-                        latency_ms=req_ms,
-                        action_epoch=action_epoch,
-                        state_epoch=state_epoch,
-                        frame_seq=frame_seq,
-                        capture_time_s=req_t0,
+                    return
+
+                verdict = parse_fast_selector_verdict(
+                    raw_text,
+                    playbooks=self.playbooks,
+                    latency_ms=req_ms,
+                    action_epoch=action_epoch,
+                    state_epoch=state_epoch,
+                    frame_seq=obs_frame_seq,
+                    capture_time_s=obs_capture_time_s,
+                )
+                if not _is_schema_valid(verdict):
+                    diag["status"] = f"invalid:{verdict.reason_code}"
+                    return
+
+                # 单锁原子临界区：闭环检查 + 过期水位判定 + 采纳更新 + 写入诊断后才唤醒胜出事件
+                with state_lock:
+                    if (
+                        epoch_closed
+                        or winner_found.is_set()
+                        or (_external_cancel is not None and _external_cancel.is_set())
+                    ):
+                        diag["status"] = "cancelled_after_win"
+                        return
+                    watermark = max(self._last_accepted_obs_seq, self._last_executed_obs_seq)
+                    is_stale = (
+                        obs_frame_seq <= watermark
+                        if reject_equal_seq
+                        else obs_frame_seq < watermark
                     )
-                    if not _is_schema_valid(verdict):
-                        diag["status"] = f"invalid:{verdict.reason_code}"
-                    else:
-                        with self._seq_lock:
-                            is_stale = frame_seq <= self._last_executed_seq
-                            if not is_stale and not winner_found.is_set():
-                                self._last_executed_seq = frame_seq
-                                won = True
-                            else:
-                                won = False
-                            if is_stale:
-                                self.total_dropped_stale += 1
-                        if is_stale:
-                            with state_lock:
-                                dropped_stale += 1
-                            diag["status"] = "dropped_stale"
-                        elif won:
-                            with state_lock:
-                                winner_data["verdict"] = verdict
-                                winner_data["slot"] = slot_idx
-                                winner_data["frame_seq"] = frame_seq
-                                winner_data["first_valid_ms"] = wall_ms
-                            diag["status"] = "winner"
-                            winner_found.set()
-                        else:
-                            diag["status"] = "lost_race"
+                    if is_stale:
+                        self.total_dropped_stale += 1
+                        dropped_stale += 1
+                        diag["status"] = "dropped_stale"
+                        return
+                    self._last_accepted_obs_seq = obs_frame_seq
+                    winner_data["verdict"] = verdict
+                    winner_data["slot"] = slot_idx
+                    winner_data["frame_seq"] = obs_frame_seq
+                    winner_data["first_valid_ms"] = wall_ms
+                    diag["status"] = "winner"
+                    diagnostics.append(diag)
+                    diag_appended = True
+                    winner_found.set()
             except Exception as exc:
                 diag["status"] = f"error:{type(exc).__name__}"
                 diag["error"] = str(exc)[:160]
             finally:
                 with state_lock:
-                    diagnostics.append(diag)
+                    if not diag_appended:
+                        diagnostics.append(diag)
                     completed_count += 1
                     if completed_count >= max_hedges:
                         all_done.set()
@@ -442,7 +539,7 @@ class HedgedFastDispatcher:
         for th in threads:
             th.start()
 
-        # 一旦胜出立即返回，绝不被慢槽位拖住；若全部未胜出则最多等到超时完成
+        # 一旦胜出或被取消立即返回；若全部未胜出则最多等到超时完成
         deadline = epoch_t0 + self.config.timeout_s + (max_hedges - 1) * stagger_s + 0.5
         while not winner_found.is_set() and not all_done.is_set():
             rem = deadline - time.perf_counter()
@@ -450,11 +547,13 @@ class HedgedFastDispatcher:
                 break
             winner_found.wait(timeout=min(0.05, rem))
 
-        # 若无人胜出，短等已完成线程汇总诊断；胜出路径直接零等待返回
+        # 若无人胜出且未取消，短等已完成线程汇总诊断；胜出或超时路径直接关闭 epoch
         if not winner_found.is_set() and not all_done.is_set():
             all_done.wait(timeout=0.05)
 
         with state_lock:
+            epoch_closed = True
+            winner_found.set()
             win_slot = winner_data["slot"]
             return HedgedDispatchOutcome(
                 verdict=winner_data["verdict"],
@@ -465,6 +564,88 @@ class HedgedFastDispatcher:
                 dropped_stale_count=int(dropped_stale),
                 slot_diagnostics=tuple(diagnostics),
             )
+
+    def _async_worker_loop(self) -> None:
+        """受控单后台线程主循环：串行执行最新挂起 epoch，确保同时至多 1 个活跃 epoch。"""
+        while True:
+            with self._async_lock:
+                if self._async_stop:
+                    return
+                job = self._pending_async_job
+                self._pending_async_job = None
+                if job is None:
+                    self._async_wakeup.clear()
+            if job is None:
+                self._async_wakeup.wait(timeout=0.2)
+                continue
+
+            _epoch_id, kwargs, cancel_ev, wake_ev = job
+            if cancel_ev.is_set():
+                continue
+            outcome = self.dispatch_epoch(
+                _external_cancel=cancel_ev,
+                _wake_event=wake_ev,
+                **kwargs,
+            )
+            if cancel_ev.is_set():
+                continue
+            with self._async_lock:
+                if not cancel_ev.is_set() and not self._async_stop:
+                    self._latest_async_outcome = outcome
+
+    def submit_epoch_async(
+        self,
+        build_messages_fn: Callable[[int, int], list[dict[str, Any]]] | None = None,
+        *,
+        frame_supplier: Callable[[int], tuple[list[dict[str, Any]], int, float]] | None = None,
+        action_epoch: int = 0,
+        state_epoch: int = 0,
+        base_frame_seq: int | None = None,
+        capture_time_s: float | None = None,
+        reject_equal_seq: bool = False,
+    ) -> int:
+        """非阻塞提交一轮对冲派发并立即返回 `epoch_id`；自动取消前一在途 epoch。"""
+        if frame_supplier is None and build_messages_fn is None:
+            raise ValueError("必须提供 frame_supplier 或 build_messages_fn")
+
+        job_kwargs: dict[str, Any] = {
+            "build_messages_fn": build_messages_fn,
+            "frame_supplier": frame_supplier,
+            "action_epoch": action_epoch,
+            "state_epoch": state_epoch,
+            "base_frame_seq": base_frame_seq,
+            "capture_time_s": capture_time_s,
+            "reject_equal_seq": reject_equal_seq,
+        }
+        with self._async_lock:
+            self._async_stop = False
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+            if self._active_wake_event is not None:
+                self._active_wake_event.set()
+            cancel_ev = threading.Event()
+            wake_ev = threading.Event()
+            self._active_cancel_event = cancel_ev
+            self._active_wake_event = wake_ev
+            self._next_async_epoch_id += 1
+            epoch_id = self._next_async_epoch_id
+            self._pending_async_job = (epoch_id, job_kwargs, cancel_ev, wake_ev)
+            if self._async_worker_thread is None or not self._async_worker_thread.is_alive():
+                self._async_worker_thread = threading.Thread(
+                    target=self._async_worker_loop,
+                    name="s1-hedged-async",
+                    daemon=True,
+                )
+                self._async_worker_thread.start()
+            self._async_wakeup.set()
+            return epoch_id
+
+    def poll_latest_outcome(self) -> HedgedDispatchOutcome | None:
+        """原子弹出并返回最近一次已完成的异步对冲结果；若无就绪结果则返回 None。"""
+        with self._async_lock:
+            outcome = self._latest_async_outcome
+            self._latest_async_outcome = None
+            return outcome
 
 
 __all__ = [

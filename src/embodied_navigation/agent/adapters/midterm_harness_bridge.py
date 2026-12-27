@@ -160,6 +160,7 @@ class MidtermHarnessBridge:
         visual_change_score: float = 0.0,
         min_static_clearance_m: float | None = None,
         sector8_clearance_m: Mapping[str, float | None] | None = None,
+        action_feasibility: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> MidtermBridgeStepResult:
         """单步消费 ``MidtermSnapshot``，输出语义轨迹、隔离回执、光学/退化标志与探针信号。"""
         crop_extractor = None
@@ -207,6 +208,7 @@ class MidtermHarnessBridge:
                 tracks=track_records,
                 min_clearance_m=min_static_clearance_m,
                 sector8_clearance_m=sector8_clearance_m,
+                action_feasibility=action_feasibility,
                 visual_delta_score=visual_change_score if visual_change_score > 0.0 else None,
             )
 

@@ -21,6 +21,7 @@ from embodied_navigation.agent.adapters.dynanav_streaming import (
 from embodied_navigation.agent.adapters.ego_bev_renderer import (
     EgoDynamicOverlay,
     LiveDynamicClusterTracker,
+    StaticFloorGrid,
     clamp_direction_action_to_safe_goal,
     load_recent_measured_points,
     load_static_grid_for_floor,
@@ -242,7 +243,9 @@ class Phase5EmbodiedLiveRunner:
             action_schema=fast_action_schema,
         )
         self.context_builder.allowed_image_roots = (self.frames_dir,)
-        self.curation_ledger = FourDCurationLedger()
+        self.curation_ledger = FourDCurationLedger(
+            recent_lidar_support_fn=self._check_recent_static_support
+        )
         self.slow_session = AppendOnlySlowBrainSession()
         self.slow_session.update_intent_context(
             mission_mode="PATROL_WATCH" if self.two_floor_explore else "NAVIGATE",
@@ -251,10 +254,20 @@ class Phase5EmbodiedLiveRunner:
         self.hedged_dispatcher = hedged_dispatcher
         self._prefix_images: list[Path] = []
         self._live_track_extractor = LiveDynamicClusterTracker()
+        self._latest_static_grid: StaticFloorGrid | None = None
         self._latest_sector_clearance: dict[str, float | None] = {}
         self._latest_sector8_clearance: dict[str, float | None] = {}
+        self._latest_action_feasibility: dict[str, dict[str, Any]] = {}
         self._latest_min_static_clearance_m: float | None = None
         self._latest_dynamic_tracks_body: list[dict[str, Any]] = []
+        self._latest_fast_bundle_snapshot: tuple[list[dict[str, Any]], int, float] | None = None
+        self._mode_start_mono = time.monotonic()
+        self._last_mode_name = self.slow_session.export_intent_context().mission_mode
+        self._scanned_yaw_deg = 0.0
+        self._last_yaw_for_scan: float | None = None
+        self._pending_s1_signals: list[dict[str, Any]] = []
+        self._last_signal_wake_mono: dict[str, float] = {}
+        self._s1_signal_cooldown_s = 2.5
         self._active_chart_npz: str | Path | None = None
         self._current_robot_state: str = "IDLE_NO_GOAL"
         self._current_goal_xyz: list[float] | None = None
@@ -485,6 +498,109 @@ class Phase5EmbodiedLiveRunner:
             return "HOLD_WAIT"
         return effective
 
+    def _check_recent_static_support(
+        self,
+        xyz_m: tuple[float, float, float],
+        radius_m: float,
+    ) -> dict[str, Any]:
+        """依据最新 2D 静态占据栅格校验候选鬼影点周边是否存在实测静态障碍支撑。"""
+        grid = self._latest_static_grid
+        if grid is None:
+            return {
+                "checked": False,
+                "recent_close_hits": 0,
+                "is_strong_static_support": False,
+                "reason": "no_static_grid",
+            }
+        level_z = float(grid.level_z_m)
+        if abs(float(xyz_m[2]) - level_z) > 2.0:
+            return {
+                "checked": False,
+                "recent_close_hits": 0,
+                "is_strong_static_support": False,
+                "reason": "floor_mismatch",
+                "level_z_m": level_z,
+            }
+        occ_mask = grid.code == 1
+        if not np.any(occ_mask):
+            count = 0
+        else:
+            res = float(grid.resolution_m)
+            wx = (grid.ix[occ_mask].astype(np.float64) + 0.5) * res
+            wy = (grid.iy[occ_mask].astype(np.float64) + 0.5) * res
+            rad = max(0.0, float(radius_m))
+            dist_sq = (wx - float(xyz_m[0])) ** 2 + (wy - float(xyz_m[1])) ** 2
+            count = int(np.sum(dist_sq <= rad * rad + 1e-9))
+        return {
+            "checked": True,
+            "recent_close_hits": count,
+            "is_strong_static_support": count >= 3,
+            "level_z_m": level_z,
+        }
+
+    def _update_mode_progress(self, yaw_rad: float | None = None) -> dict[str, Any]:
+        """更新当前意图模式已持续时间，并在 `SCAN_ROOM` 模式下累计已扫视偏航角（度）。"""
+        now = time.monotonic()
+        cur_mode = self.slow_session.export_intent_context().mission_mode
+        if cur_mode != self._last_mode_name:
+            self._last_mode_name = cur_mode
+            self._mode_start_mono = now
+            self._scanned_yaw_deg = 0.0
+            self._last_yaw_for_scan = float(yaw_rad) if yaw_rad is not None else None
+        elif yaw_rad is not None:
+            if cur_mode == "SCAN_ROOM" and self._last_yaw_for_scan is not None:
+                self._scanned_yaw_deg += abs(
+                    math.degrees(_angle_diff(float(yaw_rad), self._last_yaw_for_scan))
+                )
+            self._last_yaw_for_scan = float(yaw_rad)
+        return {
+            "mission_mode": cur_mode,
+            "elapsed_s": round(max(0.0, now - self._mode_start_mono), 2),
+            "scanned_yaw_deg": round(self._scanned_yaw_deg, 1),
+        }
+
+    def _record_s1_signal(self, verdict: FastSelectorVerdict) -> bool:
+        """对 S1 非空状态信号按信号类型执行 2.5s 冷却去重并缓存待 S2 消费。"""
+        sig = str(getattr(verdict, "signal", "NONE") or "NONE").strip().upper()
+        if sig == "NONE":
+            return False
+        now = time.monotonic()
+        last_ts = self._last_signal_wake_mono.get(sig)
+        if last_ts is not None and (now - last_ts) < self._s1_signal_cooldown_s:
+            return False
+        self._last_signal_wake_mono[sig] = now
+        self._pending_s1_signals.append(
+            {
+                "signal": sig,
+                "signal_note": str(getattr(verdict, "signal_note", "") or ""),
+                "reason_code": str(verdict.reason_code or ""),
+                "frame_seq": int(verdict.frame_seq),
+                "capture_time_s": round(float(verdict.capture_time_s), 3),
+                "act": verdict.direction_act or verdict.playbook_id,
+            }
+        )
+        return True
+
+    def _supply_latest_fast_frame(self, _slot_idx: int) -> tuple[list[dict[str, Any]], int, float]:
+        """供对冲槽位在发起瞬间拉取最新双联图消息、观测帧号与采样时间戳。"""
+        snap = self._latest_fast_bundle_snapshot
+        if snap is None:
+            return [], self._fast_frame_seq, time.monotonic()
+        return snap
+
+    @staticmethod
+    def _relative_goal_body(
+        robot_xyz: Sequence[float],
+        yaw_rad: float,
+        goal_xyz: Sequence[float],
+    ) -> list[float]:
+        """将世界系目标点转换为机体系相对坐标 `[fwd, left, dz]`。"""
+        dx = float(goal_xyz[0]) - float(robot_xyz[0])
+        dy = float(goal_xyz[1]) - float(robot_xyz[1])
+        dz = float(goal_xyz[2]) - float(robot_xyz[2])
+        c, s = math.cos(float(yaw_rad)), math.sin(float(yaw_rad))
+        return [c * dx + s * dy, -s * dx + c * dy, dz]
+
     def _execute_preemption(
         self,
         run_id: str,
@@ -492,9 +608,31 @@ class Phase5EmbodiedLiveRunner:
         *,
         active_goto: bool = True,
     ) -> dict[str, Any]:
-        """收到高风险快选指令后按需取消 `goto` 并执行受净空保护的有界战术预案。"""
+        """收到高风险快选指令后经统一仲裁器收紧安全约束并执行有界避让。"""
         effective_pb_id = self._select_safe_preempt_playbook(verdict.playbook_id)
         pb = DEFAULT_TACTICAL_PLAYBOOKS[effective_pb_id]
+        # 若快选指示继续沿主路径前进且未被上游收紧为 HOLD_WAIT，则不打断当前 goto
+        if verdict.direction_act == "CONT" and effective_pb_id != "HOLD_WAIT":
+            self._preemption_events.append(
+                {
+                    "status": "no_preempt_continue",
+                    "playbook_id": effective_pb_id,
+                    "requested_playbook_id": verdict.playbook_id,
+                    "direction_act": verdict.direction_act,
+                    "pace": verdict.pace,
+                    "risk": verdict.risk,
+                    "reason_code": verdict.reason_code,
+                    "frame_seq": verdict.frame_seq,
+                }
+            )
+            return {
+                "status": "no_preempt_continue",
+                "success": True,
+                "preempted": False,
+                "playbook_id": effective_pb_id,
+                "reason": f"no_preempt_continue:{verdict.reason_code}",
+            }
+
         self._last_preempt_time = time.monotonic()
         self._consec_preempt_hits = 0
         self._action_epoch += 1
@@ -518,34 +656,115 @@ class Phase5EmbodiedLiveRunner:
             cancel_status = str(cancel_res.get("status") or cancel_res.get("event") or "unknown")
         before = self._wait_for_pose(timeout_s=2.0)
         clamped_goal: dict[str, Any] | None = None
-        if verdict.direction_act is not None and before is not None and self._latest_sector8_clearance:
+        if verdict.direction_act is not None and before is not None:
             clamped_goal = clamp_direction_action_to_safe_goal(
                 verdict.direction_act,
                 verdict.pace,
                 self._latest_sector8_clearance,
                 before[1],
                 before[2],
+                action_feasibility=(self._latest_action_feasibility or None),
+                turning_circle_safe=self._last_turning_circle_safe,
             )
+        elif verdict.direction_act is not None and effective_pb_id == "HOLD_WAIT":
+            clamped_goal = {
+                "mode": "hold",
+                "direction": "HOLD",
+                "pace": verdict.pace,
+                "duration_s": pb.duration_s,
+                "reason": "pose_unavailable_hold",
+            }
+
+        # 统一执行仲裁（P0-3）：上游安全门收紧为 HOLD_WAIT 时，严禁 direction_act 绕过并下发平移或倒车
+        if effective_pb_id == "HOLD_WAIT" and clamped_goal is not None:
+            c_mode = clamped_goal.get("mode")
+            is_safe_explicit_turn = (
+                verdict.playbook_id == "HOLD_WAIT"
+                and c_mode == "turn"
+                and self._last_turning_circle_safe
+            )
+            if c_mode not in ("hold", "continue") and not is_safe_explicit_turn:
+                clamped_goal = {
+                    "mode": "hold",
+                    "direction": "HOLD",
+                    "pace": verdict.pace,
+                    "duration_s": pb.duration_s,
+                    "redirected_from": verdict.direction_act,
+                    "reason": "upstream_hold_wait_override",
+                }
+
         maneuver_status = "hold_complete"
-        if clamped_goal is not None and clamped_goal.get("mode") == "local_waypoint":
-            g_req = waypoint_mailbox.submit(
+        dispatched = False
+        c_mode = clamped_goal.get("mode") if clamped_goal is not None else None
+        if c_mode == "continue":
+            self._preemption_events.append(
+                {
+                    "status": "no_preempt_continue",
+                    "playbook_id": effective_pb_id,
+                    "requested_playbook_id": verdict.playbook_id,
+                    "direction_act": verdict.direction_act,
+                    "pace": verdict.pace,
+                    "clamped_goal": clamped_goal,
+                    "risk": verdict.risk,
+                    "reason_code": verdict.reason_code,
+                    "frame_seq": verdict.frame_seq,
+                }
+            )
+            return {
+                "status": "no_preempt_continue",
+                "success": True,
+                "preempted": False,
+                "playbook_id": effective_pb_id,
+                "reason": f"no_preempt_continue:{verdict.reason_code}",
+            }
+        if c_mode == "turn" and clamped_goal is not None:
+            # waypoint_mailbox 对 maneuver 限幅为 ±0.15 rad/s / 2.0s，原地 ±45° 旋转统一走有界 yaw 动作
+            yaw_deg = float(clamped_goal.get("yaw_deg", 45.0))
+            t_req = waypoint_mailbox.submit(
                 self.mailbox,
-                action="goto",
-                target_xyz=clamped_goal["xyz_m"],
-                ttl_s=10.0,
+                action="yaw",
+                ttl_s=4.5,
                 pose_source=self.pose_source,
                 run_id=run_id,
-                extra={"action_epoch": self._action_epoch, "pace": clamped_goal["pace"]},
+                extra={
+                    "delta_yaw_rad": math.radians(yaw_deg),
+                    "action_epoch": self._action_epoch,
+                },
             )
-            g_res = self._wait_for_action(
-                int(g_req["seq"]),
+            dispatched = True
+            t_res = self._wait_for_action(
+                int(t_req["seq"]),
                 run_id,
-                timeout_s=12.0,
+                timeout_s=4.5,
                 pump_fast_selector=False,
                 allow_preemption=False,
             )
+            maneuver_status = str(t_res.get("status") or t_res.get("event") or "unknown")
+        elif c_mode == "local_waypoint" and clamped_goal is not None:
+            # 本短跳闭环内关闭再次抢占（allow_preemption=False），防止递归重入死循环
+            g_req = waypoint_mailbox.submit(
+                self.mailbox,
+                action="goto",
+                goal=clamped_goal["xyz_m"],
+                ttl_s=10.0,
+                pose_source=self.pose_source,
+                run_id=run_id,
+                extra={
+                    "action_epoch": self._action_epoch,
+                    "pace": clamped_goal["pace"],
+                    "speed_limit_mps": clamped_goal["speed_limit_mps"],
+                },
+            )
+            dispatched = True
+            g_res = self._wait_for_action(
+                int(g_req["seq"]),
+                run_id,
+                timeout_s=4.0,
+                pump_fast_selector=True,
+                allow_preemption=False,
+            )
             maneuver_status = str(g_res.get("status") or g_res.get("event") or "unknown")
-        elif clamped_goal is not None and clamped_goal.get("mode") == "maneuver":
+        elif c_mode == "maneuver" and clamped_goal is not None:
             m_req = waypoint_mailbox.submit(
                 self.mailbox,
                 action="maneuver",
@@ -560,17 +779,19 @@ class Phase5EmbodiedLiveRunner:
                     "action_epoch": self._action_epoch,
                 },
             )
+            dispatched = True
             m_res = self._wait_for_action(
                 int(m_req["seq"]),
                 run_id,
-                timeout_s=12.0,
+                timeout_s=4.0,
                 pump_fast_selector=False,
                 allow_preemption=False,
             )
             maneuver_status = str(m_res.get("status") or m_res.get("event") or "unknown")
-        elif (clamped_goal is not None and clamped_goal.get("mode") == "hold") or effective_pb_id == "HOLD_WAIT":
+        elif c_mode == "hold" or effective_pb_id == "HOLD_WAIT":
             hold_dur = float(clamped_goal.get("duration_s", pb.duration_s)) if clamped_goal else pb.duration_s
             hold_end = time.monotonic() + max(0.2, hold_dur)
+            dispatched = True
             while time.monotonic() < hold_end:
                 waypoint_mailbox.write_heartbeat(self.mailbox)
                 time.sleep(0.1)
@@ -586,6 +807,7 @@ class Phase5EmbodiedLiveRunner:
                 run_id=run_id,
                 extra=extra,
             )
+            dispatched = True
             m_res = self._wait_for_action(
                 int(m_req["seq"]),
                 run_id,
@@ -594,6 +816,10 @@ class Phase5EmbodiedLiveRunner:
                 allow_preemption=False,
             )
             maneuver_status = str(m_res.get("status") or m_res.get("event") or "unknown")
+
+        if dispatched and self.hedged_dispatcher is not None:
+            self.hedged_dispatcher.commit_executed_obs_seq(verdict.frame_seq)
+
         after = self._wait_for_pose(timeout_s=2.0)
         disp_m = round(math.dist(before[1], after[1]), 4) if (before and after) else None
         dyaw_deg = round(math.degrees(_angle_diff(after[2], before[2])), 2) if (before and after) else None
@@ -632,21 +858,44 @@ class Phase5EmbodiedLiveRunner:
         *,
         active_goto: bool,
     ) -> dict[str, Any] | None:
-        """检查最新异步快选结论；满足连续命中与冷却时执行避让（兼容 IDLE_NO_GOAL）。"""
-        if not (self.enable_fast_preemption and self._fast_runner is not None):
+        """检查最新异步快选结论；登记 S1 信号并在满足连续命中与冷却时执行避让。"""
+        if self._fast_runner is None and self.hedged_dispatcher is None:
             return None
         now = time.monotonic()
-        verdict = self._fast_runner.poll_latest()
+        verdict: FastSelectorVerdict | None = None
+        if self.hedged_dispatcher is not None:
+            outcome = self.hedged_dispatcher.poll_latest_outcome()
+            if outcome is not None and outcome.verdict is not None:
+                verdict = outcome.verdict
+                self._fast_verdicts.append(verdict)
+        elif self._fast_runner is not None:
+            polled = self._fast_runner.poll_latest()
+            if isinstance(polled, FastSelectorVerdict):
+                verdict = polled
+
         if isinstance(verdict, FastSelectorVerdict) and verdict.frame_seq > self._last_preempt_verdict_seq:
             self._last_preempt_verdict_seq = verdict.frame_seq
-            if verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2:
+            self._record_s1_signal(verdict)
+            if not self.enable_fast_preemption:
+                return None
+            if verdict.direction_act is not None:
+                is_preempt_verdict = (
+                    verdict.direction_act not in ("CONT", "FWD")
+                    or (verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2)
+                )
+                is_continue_verdict = verdict.direction_act in ("CONT", "FWD") and not is_preempt_verdict
+            else:
+                is_preempt_verdict = verdict.playbook_id in _PREEMPT_PLAYBOOKS and verdict.risk >= 2
+                is_continue_verdict = verdict.playbook_id in ("CONT", "NOOP")
+
+            if is_preempt_verdict:
                 self._consec_preempt_hits += 1
-            elif verdict.playbook_id in ("CONT", "NOOP"):
+            elif is_continue_verdict:
                 self._consec_preempt_hits = 0
+
             if (
                 self._consec_preempt_hits >= self.preemption_min_hits
-                and verdict.playbook_id in _PREEMPT_PLAYBOOKS
-                and verdict.risk >= 2
+                and is_preempt_verdict
                 and (now - self._last_preempt_time) >= self.preemption_cooldown_s
             ):
                 return self._execute_preemption(run_id, verdict, active_goto=active_goto)
@@ -674,13 +923,22 @@ class Phase5EmbodiedLiveRunner:
             if res is not None:
                 return res
             now = time.monotonic()
-            if pump_fast_selector and self._fast_runner is not None and (now - last_pump) >= period_s:
+            has_fast = self._fast_runner is not None or self.hedged_dispatcher is not None
+            if pump_fast_selector and has_fast and (now - last_pump) >= period_s:
                 self._pump_fast_selector_once(fallback_rgb=fallback_rgb)
                 last_pump = now
             if allow_preemption:
                 preempt_res = self._poll_and_preempt_if_needed(run_id, active_goto=True)
                 if preempt_res is not None:
                     return preempt_res
+            elif self.hedged_dispatcher is not None:
+                # 非抢占等待阶段仍持续回收对冲结果并提取 S1 信号，避免状态信号积压丢失
+                outcome = self.hedged_dispatcher.poll_latest_outcome()
+                if outcome is not None and outcome.verdict is not None:
+                    self._fast_verdicts.append(outcome.verdict)
+                    if outcome.verdict.frame_seq > self._last_preempt_verdict_seq:
+                        self._last_preempt_verdict_seq = outcome.verdict.frame_seq
+                        self._record_s1_signal(outcome.verdict)
             time.sleep(min(0.05, period_s * 0.25))
         return waypoint_mailbox.timeout_result(seq, timeout_s, run_id)
 
@@ -708,7 +966,7 @@ class Phase5EmbodiedLiveRunner:
 
     def _pump_fast_selector_once(self, *, fallback_rgb: str | Path | None = None) -> None:
         """执行一次 `read_midterm_snapshot` -> `MidtermHarnessBridge` -> 三段式快选异步提交。"""
-        if self._fast_runner is None:
+        if self._fast_runner is None and self.hedged_dispatcher is None:
             return
         obs = waypoint_mailbox.read_observation(self.mailbox)
         pair = _extract_pose(obs, self.pose_source)
@@ -730,6 +988,7 @@ class Phase5EmbodiedLiveRunner:
             robot_xyz[2],
             active_chart_npz=self._active_chart_npz,
         )
+        self._latest_static_grid = grid
         recent_pts, pts_stamp_ns = load_recent_measured_points(self.run_dir, window_s=0.60)
         stamp_s = (pts_stamp_ns / 1e9) if pts_stamp_ns is not None else (stamp_ns / 1e9)
         overlays = self._live_track_extractor.update(
@@ -750,11 +1009,14 @@ class Phase5EmbodiedLiveRunner:
             composite_out_path=comp_path,
             robot_state=self._current_robot_state,
             goal_xyz_m=self._current_goal_xyz,
+            turning_circle_safe=self._last_turning_circle_safe,
         )
         self._latest_sector_clearance = dict(bev_obs.sector_clearance_m)
         self._latest_sector8_clearance = dict(bev_obs.sector8_clearance_m)
+        self._latest_action_feasibility = dict(bev_obs.action_feasibility)
         self._latest_min_static_clearance_m = bev_obs.min_static_clearance_m
         self._latest_dynamic_tracks_body = list(bev_obs.dynamic_tracks_body)
+        mode_progress = self._update_mode_progress(yaw_rad)
         tail_image = bev_obs.composite_image_path or resized
         if len(self._prefix_images) < 4 and not self.enable_fast_preemption:
             self._prefix_images.append(resized)
@@ -781,13 +1043,11 @@ class Phase5EmbodiedLiveRunner:
             state_epoch=self._fast_frame_seq,
             min_static_clearance_m=bev_obs.min_static_clearance_m,
             sector8_clearance_m=bev_obs.sector8_clearance_m,
+            action_feasibility=bev_obs.action_feasibility,
         )
         goal_rel_m: list[float] | None = None
         if self._current_goal_xyz is not None and len(self._current_goal_xyz) >= 3:
-            dx = self._current_goal_xyz[0] - robot_xyz[0]
-            dy = self._current_goal_xyz[1] - robot_xyz[1]
-            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
-            goal_rel_m = [c * dx + s * dy, -s * dx + c * dy, self._current_goal_xyz[2] - robot_xyz[2]]
+            goal_rel_m = self._relative_goal_body(robot_xyz, yaw_rad, self._current_goal_xyz)
         # 实时抢占模式下仅送当前最新双联图，避免出生点静止行人图像滞留 Prefix B 导致持续误抢占
         prefix_imgs = () if self.enable_fast_preemption else tuple(self._prefix_images)
         bundle = self.context_builder.build_bundle(
@@ -803,25 +1063,29 @@ class Phase5EmbodiedLiveRunner:
             current_goal_rel_m=goal_rel_m,
             sector_clearance_m=bev_obs.sector_clearance_m,
             sector8_clearance_m=bev_obs.sector8_clearance_m,
+            action_feasibility=bev_obs.action_feasibility,
+            mode_progress=mode_progress,
             intent_context=self.slow_session.export_intent_context(),
             stamp_ns=stamp_ns,
         )
         msgs = self.context_builder.build_messages(bundle, supports_vision=True)
+        obs_capture_time_s = time.monotonic()
+        self._latest_fast_bundle_snapshot = (msgs, self._fast_frame_seq, obs_capture_time_s)
         if self.hedged_dispatcher is not None:
-            outcome = self.hedged_dispatcher.dispatch_epoch(
-                lambda _slot, _seq: msgs,
+            # 非阻塞提交最新帧号并传入实时 frame_supplier，确保每个对冲槽位拉取启动瞬间最新帧
+            self.hedged_dispatcher.submit_epoch_async(
+                frame_supplier=self._supply_latest_fast_frame,
                 action_epoch=self._action_epoch,
                 state_epoch=self._fast_frame_seq,
                 base_frame_seq=self._fast_frame_seq,
             )
-            if outcome.verdict is not None:
-                self._fast_verdicts.append(outcome.verdict)
             return
-        self._fast_runner.submit(
-            {"messages": msgs, "action_epoch": self._action_epoch, "frame_seq": self._fast_frame_seq},
-            action_epoch=self._action_epoch,
-            frame_seq=self._fast_frame_seq,
-        )
+        if self._fast_runner is not None:
+            self._fast_runner.submit(
+                {"messages": msgs, "action_epoch": self._action_epoch, "frame_seq": self._fast_frame_seq},
+                action_epoch=self._action_epoch,
+                frame_seq=self._fast_frame_seq,
+            )
 
     def _run_yield_drill(self, run_id: str) -> dict[str, Any]:
         """向真实 Go2 狗下发 `YIELD_LEFT` 有界让行预案并记录物理位移与收据。"""
@@ -1113,6 +1377,7 @@ class Phase5EmbodiedLiveRunner:
                     terminal_status = "pose_unavailable"
                     break
                 _, robot_xyz, yaw_rad = pose_info
+                self._update_mode_progress(yaw_rad)
                 if origin_xyz is None:
                     origin_xyz = list(robot_xyz)
                 if prev_xyz is not None:
@@ -1182,7 +1447,9 @@ class Phase5EmbodiedLiveRunner:
                 # 在 IDLE_NO_GOAL 阶段（已有快选帧流且非首步冷启动）同样检查 360° 避让，消除原地盲区。
                 self._current_robot_state = "IDLE_NO_GOAL"
                 self._current_goal_xyz = None
-                if self._fast_runner is not None and (step > 1 or self._fast_frame_seq > 0):
+                if (self._fast_runner is not None or self.hedged_dispatcher is not None) and (
+                    step > 1 or self._fast_frame_seq > 0
+                ):
                     self._pump_fast_selector_once(fallback_rgb=rgb_path)
                     idle_preempt = self._poll_and_preempt_if_needed(run_id, active_goto=False)
                     if idle_preempt is not None:
@@ -1248,12 +1515,27 @@ class Phase5EmbodiedLiveRunner:
                             "confidence": round(float(det.confidence), 3),
                         })
 
-                # 慢脑多模态规划（完整注入 OCR、历史动作、360° 净空、动态事件与记忆召回结果）
+                # 慢脑多模态规划（完整注入 OCR、历史动作、360° 净空、S1 信号、动态事件与记忆召回结果）
                 cand_map = {str(c.get("id")): c for c in candidates if c.get("id")}
+                pending_signals = list(self._pending_s1_signals)
+                self._pending_s1_signals.clear()
                 dynamic_events = [
+                    *[{"kind": "s1_signal", **sig} for sig in pending_signals[-4:]],
                     *[{"kind": "preempt", "playbook": e["playbook_id"], "reason": e["reason_code"], "step_xyz": e.get("robot_xyz")} for e in self._preemption_events[-3:]],
                     *[{"kind": "track", "id": t["track_id"], "dist_m": t["dist_m"], "bearing_deg": t["bearing_deg"], "closing": t["closing"], "ttc_s": t["ttc_s"]} for t in self._latest_dynamic_tracks_body[:3]],
                 ]
+                effective_feedback = last_feedback
+                if pending_signals:
+                    sig_summary = ", ".join(
+                        f"{s['signal']}({s['signal_note'] or s['reason_code']})"
+                        for s in pending_signals[-3:]
+                    )
+                    effective_feedback = f"{last_feedback}; s1_signals=[{sig_summary}]"
+                self.slow_session.append_user_turn(
+                    f"step={step} xyz={[round(v, 2) for v in robot_xyz]} "
+                    f"yaw_deg={round(math.degrees(yaw_rad), 1)} "
+                    f"travel_m={round(eff_travel_m, 2)} feedback={effective_feedback[:200]}"
+                )
                 decision = self.planner.decide(
                     task_instruction=self.task_instruction,
                     step_index=step,
@@ -1264,7 +1546,7 @@ class Phase5EmbodiedLiveRunner:
                     target_label=self.target_label,
                     stop_radius_m=self.stop_radius_m,
                     estimated_travel_m=eff_travel_m,
-                    last_feedback=last_feedback,
+                    last_feedback=effective_feedback,
                     tool_recall_result=self._last_recall_result,
                     rgb_path=rgb_path,
                     local_map_path=local_map_path,
@@ -1287,6 +1569,10 @@ class Phase5EmbodiedLiveRunner:
                     recall, recall_imgs = self._execute_memory_recall(decision.query or self.target_label or "")
                     self._last_recall_result = recall
                     self._last_recall_images = recall_imgs
+                    self.slow_session.append_assistant_and_tool_results(
+                        {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)},
+                        [{"role": "tool", "name": "query_memory", "content": json.dumps(recall, ensure_ascii=False)[:1200]}],
+                    )
                     decision = self.planner.decide(
                         task_instruction=self.task_instruction,
                         step_index=step,
@@ -1323,6 +1609,14 @@ class Phase5EmbodiedLiveRunner:
                     self._consecutive_scans = 0
                 if decision.action == "stop_claim":
                     if self.target_travel_m is None or eff_travel_m >= self.target_travel_m:
+                        self.slow_session.append_assistant_and_tool_results(
+                            {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
+                        )
+                        self.slow_session.update_intent_context(
+                            mission_mode="NAVIGATE",
+                            clear_goal=True,
+                            target_hint=decision.target_label or self.target_label or "",
+                        )
                         terminal_status = "stop_claim"
                         step_logs.append({"step": step, "action": decision.action, "reason": decision.reason, "exec": exec_info})
                         break
@@ -1335,11 +1629,27 @@ class Phase5EmbodiedLiveRunner:
                             reason=f"continue_explore:{fallback_id}",
                             latency_ms=decision.latency_ms,
                         )
+
+                self.slow_session.append_assistant_and_tool_results(
+                    {"role": "assistant", "content": json.dumps(decision.to_dict(), ensure_ascii=False)}
+                )
+                dec_usage = getattr(decision, "usage", None)
+                if isinstance(dec_usage, dict):
+                    self.slow_session.record_usage(
+                        prompt_tokens=dec_usage.get("prompt_tokens"),
+                        cache_hit_tokens=dec_usage.get("cache_hit_tokens"),
+                    )
+
                 if decision.action == "goto_candidate" and decision.target_id in cand_map:
                     cand = cand_map[decision.target_id]
                     goal_xyz = cand.get("goal_xyz_m") or [*cand.get("xy", (robot_xyz[0], robot_xyz[1])), robot_xyz[2]]
                     self._current_robot_state = f"GOTO_{decision.target_id}"
                     self._current_goal_xyz = [float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])]
+                    self.slow_session.update_intent_context(
+                        mission_mode="NAVIGATE",
+                        goal_rel_m=self._relative_goal_body(robot_xyz, yaw_rad, self._current_goal_xyz),
+                        target_hint=self.target_label or decision.target_label or "",
+                    )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
                     req = waypoint_mailbox.submit(
@@ -1362,6 +1672,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
+                    self.slow_session.update_intent_context(clear_goal=True)
                     if res.get("success"):
                         reached_goals += 1
                     elif not res.get("preempted"):
@@ -1373,6 +1684,11 @@ class Phase5EmbodiedLiveRunner:
                     goal_xyz = [float(decision.xyz[0]), float(decision.xyz[1]), float(decision.xyz[2])]
                     self._current_robot_state = "GOTO_XYZ"
                     self._current_goal_xyz = list(goal_xyz)
+                    self.slow_session.update_intent_context(
+                        mission_mode="NAVIGATE",
+                        goal_rel_m=self._relative_goal_body(robot_xyz, yaw_rad, goal_xyz),
+                        target_hint=self.target_label or decision.target_label or "",
+                    )
                     self._consec_preempt_hits = 0
                     self._action_epoch += 1
                     req = waypoint_mailbox.submit(
@@ -1395,6 +1711,7 @@ class Phase5EmbodiedLiveRunner:
                     )
                     self._current_robot_state = "IDLE_NO_GOAL"
                     self._current_goal_xyz = None
+                    self.slow_session.update_intent_context(clear_goal=True)
                     if res.get("success"):
                         reached_goals += 1
                     elif not res.get("preempted"):
@@ -1402,6 +1719,8 @@ class Phase5EmbodiedLiveRunner:
                     exec_info = {"seq": req["seq"], "goal_xyz": [round(v, 3) for v in goal_xyz], "status": res.get("status"), "success": bool(res.get("success")), "reason": res.get("reason")}
                     last_feedback = f"goto_xyz {exec_info['goal_xyz']} -> {res.get('status')} ({res.get('reason')}); travel={eff_travel_m:.1f}m floor={'F2' if reached_floor2 else 'F1'}"
                 elif decision.action == "scan":
+                    self.slow_session.update_intent_context(mission_mode="SCAN_ROOM", clear_goal=True)
+                    self._update_mode_progress(yaw_rad)
                     ok_cnt = self._run_panoramic_scan(run_id, steps=1, step_deg=60.0)
                     exec_info = {"status": "completed" if ok_cnt else "failed", "success": bool(ok_cnt)}
                     last_feedback = f"scan -> {exec_info['status']}"
@@ -1444,6 +1763,11 @@ class Phase5EmbodiedLiveRunner:
             if self._fast_runner is not None:
                 fast_metrics = self._fast_runner.metrics()
                 self._fast_runner.shutdown()
+            if self.hedged_dispatcher is not None:
+                fast_metrics["hedged_last_accepted_seq"] = self.hedged_dispatcher.last_accepted_seq
+                fast_metrics["hedged_last_executed_seq"] = self.hedged_dispatcher.last_executed_seq
+                fast_metrics["hedged_dropped_stale"] = self.hedged_dispatcher.total_dropped_stale
+                self.hedged_dispatcher.close()
             if self._fast_client is not None:
                 fast_metrics["total_requests"] = self._fast_client.transport.total_requests
                 fast_metrics["reused_connections"] = self._fast_client.transport.reused_connections

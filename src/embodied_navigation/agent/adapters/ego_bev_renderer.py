@@ -59,6 +59,7 @@ class EgoBevObservation:
     dynamic_tracks_body: list[dict[str, Any]]
     render_ms: float
     sector8_clearance_m: dict[str, float | None] = field(default_factory=dict)
+    action_feasibility: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _atomic_save_jpeg(image: Image.Image, dst_path: Path, *, quality: int = 82) -> Path:
@@ -394,6 +395,346 @@ class LiveDynamicClusterTracker:
         return overlays
 
 
+def _project_grid_to_body_window(
+    grid: StaticFloorGrid | None,
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    max_xy_m: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """单次扫描静态栅格并将窗口内（code 为 0 或 1）的栅格单元转换到机体系。"""
+    empty_f = np.zeros(0, dtype=np.float64)
+    empty_i = np.zeros(0, dtype=np.int32)
+    if grid is None or grid.ix.size == 0:
+        return empty_f, empty_f, empty_f, empty_i
+    valid_code = (grid.code == 0) | (grid.code == 1)
+    if not np.any(valid_code):
+        return empty_f, empty_f, empty_f, empty_i
+    res = float(grid.resolution_m)
+    wx = (grid.ix[valid_code].astype(np.float64) + 0.5) * res
+    wy = (grid.iy[valid_code].astype(np.float64) + 0.5) * res
+    dx = wx - float(robot_xyz[0])
+    dy = wy - float(robot_xyz[1])
+    near = (np.abs(dx) <= max_xy_m) & (np.abs(dy) <= max_xy_m)
+    if not np.any(near):
+        return empty_f, empty_f, empty_f, empty_i
+    dx_n = dx[near]
+    dy_n = dy[near]
+    dist = np.hypot(dx_n, dy_n)
+    fwd, left = _world_to_body_xy(dx_n, dy_n, yaw_rad)
+    codes = grid.code[valid_code][near]
+    return fwd, left, dist, codes
+
+
+def _sector4_from_body(
+    occ_fwd: np.ndarray,
+    occ_left: np.ndarray,
+    occ_dist: np.ndarray,
+    occ_bearing: np.ndarray,
+) -> tuple[dict[str, float | None], float | None]:
+    """由已过滤的障碍机体系极坐标计算四向扇区净空与全局最小净空。"""
+    sectors: dict[str, float | None] = {
+        "front": None,
+        "left": None,
+        "right": None,
+        "back": None,
+    }
+    if occ_dist.size == 0:
+        return sectors, None
+    _ = occ_fwd, occ_left
+    masks = {
+        "front": np.abs(occ_bearing) <= 45.0,
+        "left": (occ_bearing > 45.0) & (occ_bearing <= 135.0),
+        "right": (occ_bearing >= -135.0) & (occ_bearing < -45.0),
+        "back": np.abs(occ_bearing) > 135.0,
+    }
+    for name, mask in masks.items():
+        if np.any(mask):
+            sectors[name] = round(float(np.min(occ_dist[mask])), 2)
+    min_overall = round(float(np.min(occ_dist)), 2)
+    return sectors, min_overall
+
+
+def _sector8_from_body(
+    occ_dist: np.ndarray,
+    occ_bearing: np.ndarray,
+) -> tuple[dict[str, float | None], float | None]:
+    """由已过滤的障碍机体系极坐标计算 8 方向（45° 扇区）净空与全局最小净空。"""
+    sectors: dict[str, float | None] = {name: None for name in DIRECTION_ANGLES_DEG}
+    if occ_dist.size == 0:
+        return sectors, None
+    for name, center_deg in DIRECTION_ANGLES_DEG.items():
+        diff = np.abs((occ_bearing - center_deg + 180.0) % 360.0 - 180.0)
+        mask = diff <= 22.5
+        if np.any(mask):
+            sectors[name] = round(float(np.min(occ_dist[mask])), 2)
+    min_overall = round(float(np.min(occ_dist)), 2)
+    return sectors, min_overall
+
+
+def _compute_overlay_corridor_ttc(
+    ov_body: Sequence[tuple[float, float, float, float, float]],
+    ux: float,
+    uy: float,
+    *,
+    corridor_half_w: float,
+    robot_radius_m: float,
+) -> float | None:
+    """计算给定方向膨胀走廊内未来 1.5s 线性预测的最小动态碰撞时间（TTC）。"""
+    if not ov_body:
+        return None
+    v_nom = float(PACE_PROFILES["normal"]["speed_mps"])
+    horizon_s = 1.5
+    min_ttc: float | None = None
+    for ox_b, oy_b, vx_b, vy_b, ov_rad in ov_body:
+        a0 = ox_b * ux + oy_b * uy
+        c0 = -ox_b * uy + oy_b * ux
+        va = vx_b * ux + vy_b * uy
+        vc = -vx_b * uy + vy_b * ux
+        eff_half_w = corridor_half_w + ov_rad
+
+        # 求解 t in [0, 1.5] 内满足 |c0 + vc * t| <= eff_half_w 的时间区间
+        if abs(vc) < 1e-6:
+            if abs(c0) > eff_half_w:
+                continue
+            t_lo, t_hi = 0.0, horizon_s
+        else:
+            t1 = (-eff_half_w - c0) / vc
+            t2 = (eff_half_w - c0) / vc
+            t_lo = max(0.0, min(t1, t2))
+            t_hi = min(horizon_s, max(t1, t2))
+            if t_lo > t_hi:
+                continue
+
+        # 确认该时间窗内是否存在沿目标方向前方的部分（along > 0）
+        a_lo = a0 + va * t_lo
+        a_hi = a0 + va * t_hi
+        if a_lo <= 0.0 and a_hi <= 0.0:
+            continue
+        if a_lo <= 0.0 < a_hi and va > 1e-6:
+            t_lo = max(t_lo, -a0 / va)
+            if t_lo > t_hi:
+                continue
+
+        # 计算沿该方向推进时的相对闭合时间
+        eff_dist_0 = max(0.0, a0 - robot_radius_m - ov_rad)
+        if a0 > 0.0 and abs(c0) <= eff_half_w and eff_dist_0 <= 0.0:
+            ttc = 0.0
+        else:
+            v_close = v_nom - va
+            if v_close <= 0.05:
+                continue
+            ttc_raw = eff_dist_0 / v_close
+            ttc = max(t_lo, ttc_raw)
+        if min_ttc is None or ttc < min_ttc:
+            min_ttc = ttc
+    return min_ttc
+
+
+def _action_feasibility_from_body(
+    grid: StaticFloorGrid | None,
+    fwd: np.ndarray,
+    left: np.ndarray,
+    codes: np.ndarray,
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    radius_m: float = 5.0,
+    robot_radius_m: float = 0.30,
+    wall_guard_m: float = 0.15,
+    turning_circle_safe: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """基于已投影的机体系静态栅格与动态轨迹一次性评估 12 个动作的几何可行性。"""
+    corridor_half_w = float(robot_radius_m) + float(wall_guard_m)
+    rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
+    ov_body: list[tuple[float, float, float, float, float]] = []
+    for ov in overlays:
+        ox_b, oy_b = _world_to_body_xy(float(ov.xyz_m[0]) - rx, float(ov.xyz_m[1]) - ry, yaw_rad)
+        vx_b, vy_b = _world_to_body_xy(float(ov.vel_xyz_mps[0]), float(ov.vel_xyz_mps[1]), yaw_rad)
+        ov_body.append((ox_b, oy_b, vx_b, vy_b, max(0.0, float(ov.radius_m))))
+
+    has_grid = grid is not None and fwd.size > 0
+    bin_w = max(0.10, float(grid.resolution_m) * 2.0) if grid is not None else 0.10
+    n_bins = max(1, int(math.ceil(float(radius_m) / bin_w)))
+    free_mask_all = (codes == 0) if has_grid else np.zeros(0, dtype=bool)
+    occ_mask_all = (codes == 1) if has_grid else np.zeros(0, dtype=bool)
+
+    result: dict[str, dict[str, Any]] = {}
+    for dir_name, angle_deg in DIRECTION_ANGLES_DEG.items():
+        theta = math.radians(angle_deg)
+        ux = math.cos(theta)
+        uy = math.sin(theta)
+        min_ttc_s = _compute_overlay_corridor_ttc(
+            ov_body,
+            ux,
+            uy,
+            corridor_half_w=corridor_half_w,
+            robot_radius_m=float(robot_radius_m),
+        )
+
+        obs_free_depth_m = 0.0
+        static_occ_dist_m: float | None = None
+        if has_grid:
+            along = fwd * ux + left * uy
+            cross = -fwd * uy + left * ux
+            in_corridor = (along >= 0.0) & (along <= float(radius_m)) & (np.abs(cross) <= corridor_half_w)
+            occ_along = along[in_corridor & occ_mask_all]
+            if occ_along.size > 0:
+                static_occ_dist_m = float(np.min(occ_along))
+            free_along = along[in_corridor & free_mask_all]
+            if free_along.size > 0:
+                free_bins = np.clip(np.floor(free_along / bin_w).astype(np.int32), 0, n_bins - 1)
+                free_counts = np.bincount(free_bins, minlength=n_bins)
+                if occ_along.size > 0:
+                    occ_bins = np.clip(np.floor(occ_along / bin_w).astype(np.int32), 0, n_bins - 1)
+                    occ_counts = np.bincount(occ_bins, minlength=n_bins)
+                else:
+                    occ_counts = np.zeros(n_bins, dtype=np.int64)
+                for b_idx in range(n_bins):
+                    if occ_counts[b_idx] > 0 or free_counts[b_idx] == 0:
+                        break
+                    obs_free_depth_m = min(float(radius_m), (b_idx + 1) * bin_w)
+
+        static_cap = (
+            max(0.0, static_occ_dist_m - (float(robot_radius_m) + float(wall_guard_m)))
+            if static_occ_dist_m is not None
+            else obs_free_depth_m
+        )
+        raw_step = min(obs_free_depth_m, static_cap) if static_occ_dist_m is not None else obs_free_depth_m
+        if min_ttc_s is not None and min_ttc_s < 1.5:
+            raw_step = 0.0 if min_ttc_s < 0.8 else min(raw_step, 0.4)
+
+        blocked_by: str | None
+        wall_block_dist = float(robot_radius_m) + float(wall_guard_m) + 0.15
+        if static_occ_dist_m is not None and static_occ_dist_m <= wall_block_dist + 1e-6:
+            status = "occupied"
+            blocked_by = "wall"
+            safe_step_m = 0.0
+        elif grid is None or obs_free_depth_m < 0.20:
+            status = "unknown"
+            blocked_by = "unknown"
+            safe_step_m = 0.0
+        elif min_ttc_s is not None and min_ttc_s < 0.8:
+            status = "occupied"
+            blocked_by = "dynamic"
+            safe_step_m = 0.0
+        elif round(raw_step, 2) <= 0.15:
+            status = "occupied"
+            blocked_by = "wall"
+            safe_step_m = 0.0
+        else:
+            status = "observed_free"
+            blocked_by = None
+            safe_step_m = round(raw_step, 2)
+
+        result[dir_name] = {
+            "status": status,
+            "safe_step_m": safe_step_m,
+            "obs_free_depth_m": round(obs_free_depth_m, 2),
+            "static_occ_dist_m": round(static_occ_dist_m, 2) if static_occ_dist_m is not None else None,
+            "min_ttc_s": round(min_ttc_s, 2) if min_ttc_s is not None else None,
+            "blocked_by": blocked_by,
+        }
+
+    result["CONT"] = {"status": "observed_free", "ok": True}
+    result["HOLD"] = {"status": "observed_free", "ok": True}
+    result["TURN_LEFT"] = {
+        "status": "observed_free" if turning_circle_safe else "occupied",
+        "ok": bool(turning_circle_safe),
+        "yaw_deg": 45.0,
+    }
+    result["TURN_RIGHT"] = {
+        "status": "observed_free" if turning_circle_safe else "occupied",
+        "ok": bool(turning_circle_safe),
+        "yaw_deg": -45.0,
+    }
+    return result
+
+
+def _analyze_grid_geometry_single_pass(
+    grid: StaticFloorGrid | None,
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    radius_m: float = 5.0,
+    self_radius_m: float = 0.22,
+    robot_radius_m: float = 0.30,
+    wall_guard_m: float = 0.15,
+    turning_circle_safe: bool = True,
+) -> tuple[
+    dict[str, float | None],
+    float | None,
+    dict[str, float | None],
+    dict[str, dict[str, Any]],
+]:
+    """共享单次栅格扫描入口：同时产出 4 扇区、8 扇区净空与 12 动作可行性表。"""
+    corridor_half_w = float(robot_radius_m) + float(wall_guard_m)
+    res_pad = float(grid.resolution_m) if grid is not None else 0.0
+    max_xy_m = float(radius_m) + corridor_half_w + res_pad
+    fwd, left, dist, codes = _project_grid_to_body_window(
+        grid, robot_xyz, yaw_rad, max_xy_m=max_xy_m
+    )
+    occ_keep = (codes == 1) & (dist >= float(self_radius_m)) & (dist <= float(radius_m))
+    occ_fwd = fwd[occ_keep]
+    occ_left = left[occ_keep]
+    occ_dist = dist[occ_keep]
+    occ_bearing = (
+        np.degrees(np.arctan2(occ_left, occ_fwd))
+        if occ_dist.size > 0
+        else np.zeros(0, dtype=np.float64)
+    )
+    sector4, min_clear = _sector4_from_body(occ_fwd, occ_left, occ_dist, occ_bearing)
+    sector8, _ = _sector8_from_body(occ_dist, occ_bearing)
+    feasibility = _action_feasibility_from_body(
+        grid,
+        fwd,
+        left,
+        codes,
+        overlays,
+        robot_xyz,
+        yaw_rad,
+        radius_m=radius_m,
+        robot_radius_m=robot_radius_m,
+        wall_guard_m=wall_guard_m,
+        turning_circle_safe=turning_circle_safe,
+    )
+    return sector4, min_clear, sector8, feasibility
+
+
+def compute_action_feasibility(
+    grid: StaticFloorGrid | None,
+    overlays: Sequence[EgoDynamicOverlay],
+    robot_xyz: Sequence[float],
+    yaw_rad: float,
+    *,
+    radius_m: float = 5.0,
+    robot_radius_m: float = 0.30,
+    wall_guard_m: float = 0.15,
+    turning_circle_safe: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """计算 12 个快选动作在机体系膨胀走廊与动态预测下的可行性与安全步长上限。"""
+    corridor_half_w = float(robot_radius_m) + float(wall_guard_m)
+    res_pad = float(grid.resolution_m) if grid is not None else 0.0
+    fwd, left, _dist, codes = _project_grid_to_body_window(
+        grid, robot_xyz, yaw_rad, max_xy_m=float(radius_m) + corridor_half_w + res_pad
+    )
+    return _action_feasibility_from_body(
+        grid,
+        fwd,
+        left,
+        codes,
+        overlays,
+        robot_xyz,
+        yaw_rad,
+        radius_m=radius_m,
+        robot_radius_m=robot_radius_m,
+        wall_guard_m=wall_guard_m,
+        turning_circle_safe=turning_circle_safe,
+    )
+
+
 def compute_sector_clearances(
     grid: StaticFloorGrid | None,
     robot_xyz: Sequence[float],
@@ -403,40 +744,18 @@ def compute_sector_clearances(
     self_radius_m: float = 0.22,
 ) -> tuple[dict[str, float | None], float | None]:
     """根据静态占据栅格计算前/左/右/后四扇区最近静态墙距与全局最小净空。"""
-    sectors: dict[str, float | None] = {
-        "front": None,
-        "left": None,
-        "right": None,
-        "back": None,
-    }
-    if grid is None:
-        return sectors, None
-    occ = grid.code == 1
-    if not np.any(occ):
-        return sectors, None
-    wx = (grid.ix[occ].astype(np.float64) + 0.5) * grid.resolution_m
-    wy = (grid.iy[occ].astype(np.float64) + 0.5) * grid.resolution_m
-    dx = wx - float(robot_xyz[0])
-    dy = wy - float(robot_xyz[1])
-    dist = np.hypot(dx, dy)
-    keep = (dist >= self_radius_m) & (dist <= radius_m)
-    if not np.any(keep):
-        return sectors, None
-    fwd, left = _world_to_body_xy(dx[keep], dy[keep], yaw_rad)
-    dk = dist[keep]
-    bearing = np.degrees(np.arctan2(left, fwd))
-
-    masks = {
-        "front": np.abs(bearing) <= 45.0,
-        "left": (bearing > 45.0) & (bearing <= 135.0),
-        "right": (bearing >= -135.0) & (bearing < -45.0),
-        "back": np.abs(bearing) > 135.0,
-    }
-    for name, mask in masks.items():
-        if np.any(mask):
-            sectors[name] = round(float(np.min(dk[mask])), 2)
-    min_overall = round(float(np.min(dk)), 2)
-    return sectors, min_overall
+    res_pad = float(grid.resolution_m) if grid is not None else 0.0
+    fwd, left, dist, codes = _project_grid_to_body_window(
+        grid, robot_xyz, yaw_rad, max_xy_m=float(radius_m) + res_pad
+    )
+    occ_keep = (codes == 1) & (dist >= float(self_radius_m)) & (dist <= float(radius_m))
+    occ_dist = dist[occ_keep]
+    if occ_dist.size == 0:
+        return {"front": None, "left": None, "right": None, "back": None}, None
+    occ_fwd = fwd[occ_keep]
+    occ_left = left[occ_keep]
+    occ_bearing = np.degrees(np.arctan2(occ_left, occ_fwd))
+    return _sector4_from_body(occ_fwd, occ_left, occ_dist, occ_bearing)
 
 
 def compute_sector8_clearances(
@@ -448,31 +767,16 @@ def compute_sector8_clearances(
     self_radius_m: float = 0.22,
 ) -> tuple[dict[str, float | None], float | None]:
     """根据静态占据栅格计算 8 方向（45° 扇区）最近静态墙距与全局最小净空。"""
-    sectors: dict[str, float | None] = {name: None for name in DIRECTION_ANGLES_DEG}
-    if grid is None:
-        return sectors, None
-    occ = grid.code == 1
-    if not np.any(occ):
-        return sectors, None
-    wx = (grid.ix[occ].astype(np.float64) + 0.5) * grid.resolution_m
-    wy = (grid.iy[occ].astype(np.float64) + 0.5) * grid.resolution_m
-    dx = wx - float(robot_xyz[0])
-    dy = wy - float(robot_xyz[1])
-    dist = np.hypot(dx, dy)
-    keep = (dist >= self_radius_m) & (dist <= radius_m)
-    if not np.any(keep):
-        return sectors, None
-    fwd, left = _world_to_body_xy(dx[keep], dy[keep], yaw_rad)
-    dk = dist[keep]
-    bearing = np.degrees(np.arctan2(left, fwd))
-
-    for name, center_deg in DIRECTION_ANGLES_DEG.items():
-        diff = np.abs((bearing - center_deg + 180.0) % 360.0 - 180.0)
-        mask = diff <= 22.5
-        if np.any(mask):
-            sectors[name] = round(float(np.min(dk[mask])), 2)
-    min_overall = round(float(np.min(dk)), 2)
-    return sectors, min_overall
+    res_pad = float(grid.resolution_m) if grid is not None else 0.0
+    fwd, left, dist, codes = _project_grid_to_body_window(
+        grid, robot_xyz, yaw_rad, max_xy_m=float(radius_m) + res_pad
+    )
+    occ_keep = (codes == 1) & (dist >= float(self_radius_m)) & (dist <= float(radius_m))
+    occ_dist = dist[occ_keep]
+    if occ_dist.size == 0:
+        return {name: None for name in DIRECTION_ANGLES_DEG}, None
+    occ_bearing = np.degrees(np.arctan2(left[occ_keep], fwd[occ_keep]))
+    return _sector8_from_body(occ_dist, occ_bearing)
 
 
 _SECTOR8_RING_ORDER: tuple[str, ...] = (
@@ -510,8 +814,10 @@ def clamp_direction_action_to_safe_goal(
     *,
     wall_guard_m: float = 0.45,
     fallback_min_clear_m: float = 0.80,
+    action_feasibility: Mapping[str, Mapping[str, Any]] | None = None,
+    turning_circle_safe: bool = True,
 ) -> dict[str, Any]:
-    """将 S1 离散方向与节奏档位经 8 扇区净空几何钳位后翻译为安全局部目标或有界机动。"""
+    """将 S1 离散方向与节奏档位经可行性或 8 扇区净空几何钳位后翻译为安全局部目标或有界机动。"""
     raw_act = str(act or "CONT").strip().upper()
     dir_act = LEGACY_PLAYBOOK_TO_DIRECTION.get(raw_act, raw_act)
     pace_norm = str(pace or "normal").strip().lower()
@@ -523,6 +829,20 @@ def clamp_direction_action_to_safe_goal(
         return {"mode": "continue", "direction": "CONT", "pace": pace_norm}
     if dir_act == "HOLD":
         return {"mode": "hold", "direction": "HOLD", "pace": pace_norm, "duration_s": 0.8}
+    if dir_act in ("TURN_LEFT", "TURN_RIGHT"):
+        turn_ok = bool(turning_circle_safe)
+        if action_feasibility is not None and dir_act in action_feasibility:
+            turn_ok = turn_ok and bool(action_feasibility[dir_act].get("ok", True))
+        if not turn_ok:
+            return {
+                "mode": "hold",
+                "direction": "HOLD",
+                "pace": pace_norm,
+                "duration_s": 0.8,
+                "reason": "turning_circle_unsafe",
+            }
+        yaw_deg = 45.0 if dir_act == "TURN_LEFT" else -45.0
+        return {"mode": "turn", "direction": dir_act, "yaw_deg": yaw_deg, "pace": pace_norm}
     if dir_act not in DIRECTION_ANGLES_DEG:
         return {"mode": "hold", "direction": "HOLD", "pace": pace_norm, "duration_s": 0.8, "reason": f"unknown_dir:{raw_act}"}
 
@@ -535,30 +855,74 @@ def clamp_direction_action_to_safe_goal(
 
     eff_dir = dir_act
     redirected_from: str | None = None
-    clear_m = _clear_val(eff_dir)
-    if clear_m is not None and clear_m < wall_guard_m:
-        found: str | None = None
-        for cand in _adjacent_directions(dir_act):
-            cand_clear = _clear_val(cand)
-            if cand_clear is None or cand_clear >= fallback_min_clear_m:
-                found = cand
-                clear_m = cand_clear
-                break
-        if found is None:
-            return {
-                "mode": "hold",
-                "direction": "HOLD",
-                "pace": pace_norm,
-                "duration_s": 0.8,
-                "redirected_from": dir_act,
-                "reason": "all_adjacent_blocked",
-            }
-        redirected_from = dir_act
-        eff_dir = found
+    clear_m: float | None = None
 
-    if clear_m is None:
-        clamped_step = min(profile["step_m"], 1.0)
+    if action_feasibility is not None:
+        entry = action_feasibility.get(dir_act) or {}
+        status = str(entry.get("status", "unknown"))
+        raw_safe = entry.get("safe_step_m", 0.0)
+        safe_step = float(raw_safe) if raw_safe is not None and not isinstance(raw_safe, bool) else 0.0
+        if not math.isfinite(safe_step):
+            safe_step = 0.0
+
+        if status != "observed_free" or safe_step <= 0.15:
+            best_cand: str | None = None
+            best_step = -1.0
+            for cand in _adjacent_directions(dir_act):
+                c_entry = action_feasibility.get(cand) or {}
+                c_status = str(c_entry.get("status", "unknown"))
+                c_raw = c_entry.get("safe_step_m", 0.0)
+                c_step = float(c_raw) if c_raw is not None and not isinstance(c_raw, bool) else 0.0
+                if c_status == "observed_free" and math.isfinite(c_step) and c_step >= 0.45 and c_step > best_step:
+                    best_step = c_step
+                    best_cand = cand
+            if best_cand is None:
+                return {
+                    "mode": "hold",
+                    "direction": "HOLD",
+                    "pace": pace_norm,
+                    "duration_s": 0.8,
+                    "redirected_from": dir_act,
+                    "reason": "all_adjacent_blocked_or_unknown",
+                }
+            redirected_from = dir_act
+            eff_dir = best_cand
+            entry = action_feasibility[eff_dir]
+            safe_step = best_step
+
+        clamped_step = max(0.0, min(profile["step_m"], safe_step))
+        occ_raw = entry.get("static_occ_dist_m")
+        if occ_raw is not None and not isinstance(occ_raw, bool) and math.isfinite(float(occ_raw)):
+            clear_m = float(occ_raw)
+        else:
+            clear_m = _clear_val(eff_dir)
     else:
+        # 旧版仅传入 sector8_clearance_m 时，绝不将 None/未知视作安全净空
+        clear_m = _clear_val(eff_dir)
+        if clear_m is None or clear_m < wall_guard_m:
+            best_cand = None
+            best_clear = -1.0
+            saw_unknown = clear_m is None
+            for cand in _adjacent_directions(dir_act):
+                cand_clear = _clear_val(cand)
+                if cand_clear is None:
+                    saw_unknown = True
+                    continue
+                if cand_clear >= fallback_min_clear_m and cand_clear > best_clear:
+                    best_clear = cand_clear
+                    best_cand = cand
+            if best_cand is None:
+                return {
+                    "mode": "hold",
+                    "direction": "HOLD",
+                    "pace": pace_norm,
+                    "duration_s": 0.8,
+                    "redirected_from": dir_act,
+                    "reason": "all_adjacent_blocked_or_unknown" if saw_unknown else "all_adjacent_blocked",
+                }
+            redirected_from = dir_act
+            eff_dir = best_cand
+            clear_m = best_clear
         clamped_step = max(0.0, min(profile["step_m"], clear_m - wall_guard_m))
 
     if clamped_step <= 0.15:
@@ -572,14 +936,17 @@ def clamp_direction_action_to_safe_goal(
         }
 
     if eff_dir == "BACK":
+        forward_mps = -0.20
+        duration_s = round(min(0.8, clamped_step / 0.25), 3)
+        actual_step_m = round(abs(forward_mps) * duration_s, 3)
         out: dict[str, Any] = {
             "mode": "maneuver",
             "direction": "BACK",
             "pace": pace_norm,
-            "forward_mps": -0.20,
+            "forward_mps": forward_mps,
             "yaw_rate_rps": 0.0,
-            "duration_s": round(min(0.8, clamped_step / 0.25), 3),
-            "step_m": round(clamped_step, 3),
+            "duration_s": duration_s,
+            "step_m": actual_step_m,
             "speed_limit_mps": min(profile["speed_mps"], 0.25),
         }
         if redirected_from is not None:
@@ -807,14 +1174,19 @@ def render_ego_bev_and_composite(
     goal_xyz_m: Sequence[float] | None = None,
     size_px: int = 384,
     range_m: float = 5.0,
+    turning_circle_safe: bool = True,
 ) -> EgoBevObservation:
     """渲染 360° Ego-BEV 并按需与前视 RGB 拼接为 `768×384` 双联图。"""
     t0 = time.perf_counter()
-    sector_clearance, min_clearance = compute_sector_clearances(
-        grid, robot_xyz, yaw_rad, radius_m=range_m
-    )
-    sector8_clearance, _ = compute_sector8_clearances(
-        grid, robot_xyz, yaw_rad, radius_m=range_m
+    sector_clearance, min_clearance, sector8_clearance, action_feasibility = (
+        _analyze_grid_geometry_single_pass(
+            grid,
+            overlays,
+            robot_xyz,
+            yaw_rad,
+            radius_m=range_m,
+            turning_circle_safe=turning_circle_safe,
+        )
     )
     tracks_body = summarize_tracks_body(overlays, robot_xyz, yaw_rad)
     bev_img = _render_bev_canvas(
@@ -863,6 +1235,7 @@ def render_ego_bev_and_composite(
         dynamic_tracks_body=tracks_body,
         render_ms=round(render_ms, 2),
         sector8_clearance_m=sector8_clearance,
+        action_feasibility=action_feasibility,
     )
 
 
@@ -872,6 +1245,7 @@ __all__ = [
     "LiveDynamicClusterTracker",
     "StaticFloorGrid",
     "clamp_direction_action_to_safe_goal",
+    "compute_action_feasibility",
     "compute_sector8_clearances",
     "compute_sector_clearances",
     "load_recent_measured_points",

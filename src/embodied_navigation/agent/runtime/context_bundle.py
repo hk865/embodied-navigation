@@ -18,7 +18,9 @@ from embodied_navigation.agent.contracts.fast_harness import (
     TacticalPlaybook,
     ThreeSegmentContextBundle,
     VALID_PACES,
+    VALID_S1_SIGNALS,
 )
+from embodied_navigation.common.llm_config import encode_image_part
 
 _DIRECTION_TO_LEGACY_PLAYBOOK: dict[str, str] = {
     "CONT": "CONT",
@@ -31,8 +33,11 @@ _DIRECTION_TO_LEGACY_PLAYBOOK: dict[str, str] = {
     "RIGHT": "YIELD_RIGHT",
     "BACK_RIGHT": "YIELD_RIGHT",
     "BACK": "STEP_BACK",
+    "TURN_LEFT": "HOLD_WAIT",
+    "TURN_RIGHT": "HOLD_WAIT",
 }
-from embodied_navigation.common.llm_config import encode_image_part
+
+_COMPACT_FEASIBILITY_FIELDS: tuple[str, ...] = ("status", "safe_m", "ttc", "blk", "ok")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -112,6 +117,30 @@ def _normalize_track_delta(
     return out
 
 
+def _compact_action_feasibility(feasibility: Mapping[str, Any]) -> dict[str, Any]:
+    """压缩各动作可行性摘要，仅保留关键安全字段以节省 Delta Tail Token。"""
+    compact: dict[str, Any] = {}
+    for act_key, entry in feasibility.items():
+        key_str = str(act_key)
+        if isinstance(entry, Mapping):
+            item: dict[str, Any] = {}
+            for field in _COMPACT_FEASIBILITY_FIELDS:
+                if field in entry and entry[field] is not None:
+                    val = entry[field]
+                    item[field] = round(val, 2) if isinstance(val, float) else val
+            compact[key_str] = item
+        elif entry is not None:
+            compact[key_str] = round(entry, 2) if isinstance(entry, float) else entry
+    return compact
+
+
+def _parse_strict_bool(value: Any) -> tuple[bool, bool]:
+    """严格解析布尔值：仅接受原生 Python `bool`，拒绝字符串或整型等非布尔类型。"""
+    if isinstance(value, bool):
+        return True, value
+    return False, False
+
+
 class ThreeSegmentContextBuilder:
     """组装三段式上下文（冻结 Prefix A + 温 Prefix B + 易变 Delta Tail）与消息列表。"""
 
@@ -133,7 +162,7 @@ class ThreeSegmentContextBuilder:
         self.compress_max_bytes = compress_max_bytes
         self.delta_image_detail = str(delta_image_detail or "low").strip().lower()
         schema_norm = str(action_schema or "legacy_playbooks").strip().lower()
-        if schema_norm not in ("legacy_playbooks", "direction8"):
+        if schema_norm not in ("legacy_playbooks", "direction8", "direction12"):
             raise ValueError(f"不支持的 action_schema: {action_schema!r}")
         self.action_schema = schema_norm
         self._cached_prefix_a_key: tuple[str, str, tuple[str, ...]] | None = None
@@ -193,27 +222,35 @@ class ThreeSegmentContextBuilder:
         current_goal_rel_m: Sequence[float] | None = None,
         sector_clearance_m: Mapping[str, float | None] | None = None,
         sector8_clearance_m: Mapping[str, float | None] | None = None,
+        action_feasibility: Mapping[str, Any] | None = None,
+        mode_progress: Mapping[str, Any] | None = None,
         intent_context: S1IntentContext | Mapping[str, Any] | None = None,
         stamp_ns: int | None = None,
     ) -> ThreeSegmentContextBundle:
         """生成带修订号缓存的三段式 `ThreeSegmentContextBundle`。"""
         topo_text = _compact_json_block(topology_summary)
         redlines = tuple(str(r).strip() for r in extra_redlines if str(r).strip())
-        a_key = (self.action_schema, topo_text, redlines)
+        # 将 direction8 与 direction12 统一映射到新版 12 动作提示词缓存键
+        prompt_schema = "direction12" if self.action_schema in ("direction8", "direction12") else self.action_schema
+        a_key = (prompt_schema, topo_text, redlines)
         if self._cached_prefix_a_key != a_key or not self._cached_prefix_a:
             redline_block = "\n".join(f"- {r}" for r in redlines) if redlines else "- 严禁越障碰撞"
-            if self.action_schema == "direction8":
+            if prompt_schema == "direction12":
                 dirs_str = "|".join(DIRECTION_ACTIONS)
                 paces_str = "|".join(VALID_PACES)
+                signals_str = "|".join(VALID_S1_SIGNALS)
                 self._cached_prefix_a = (
-                    "你是具身导航 Layer 1 异步快脑（固定动作集 + 意图偏置）。"
-                    "只负责 0.5–5s 短时动态安全博弈、局部斜绕与异常上报。\n"
-                    f'只回复 1 行紧凑 JSON: {{"act":"{dirs_str}","pace":"{paces_str}",'
-                    '"escalate":true|false,"reason":"<ASCII<=24>"}\n'
-                    "说明：CONT=保持主路径；HOLD=原地停稳；8 方向相对车头朝向"
-                    "（FWD=0,DIAG_LEFT=+45,DIAG_RIGHT=-45,LEFT=+90,RIGHT=-90,"
+                    "你是具身导航 Layer 1 异步快脑（12 固定动作 + 3 档节奏 + 4 态事件信号）。"
+                    "只负责 0.5–5s 短时动态安全博弈、局部绕行与状态信号上报。\n"
+                    '只回复 1 行紧凑 JSON: {"act":"...","pace":"...","signal":"...","signal_note":"","reason":"short"}\n'
+                    f"- act ({dirs_str}): CONT=保持 S2 主路径；HOLD=原地停稳；"
+                    "8 平移方向相对车头朝向（FWD=0,DIAG_LEFT=+45,DIAG_RIGHT=-45,LEFT=+90,RIGHT=-90,"
                     "BACK_LEFT=+135,BACK_RIGHT=-135,BACK=180）；"
-                    "pace 控制默认步幅与限速（cautious/normal/urgent），底层会按真实净空自动钳位。\n"
+                    "TURN_LEFT=+45°/TURN_RIGHT=-45° 原地旋转观测（不平移）。\n"
+                    f"- pace ({paces_str}): cautious=近人群低速短步；normal=常规巡航；urgent=快速短距离避让（底层按真实净空自动钳位）。\n"
+                    f"- signal ({signals_str}): NONE=正常推进；SUBGOAL_DONE=子目标已完成；"
+                    "NEED_INSPECT=需慢脑精查目标；ANOMALY=异常/阻断/险情。\n"
+                    "- signal_note: <=32 ASCII 字符（无则 \"\"）；reason: <=32 ASCII 字符短因。\n"
                     f"NAVIGATION_REDLINES:\n{redline_block}\n"
                     f"FLOOR_TOPOLOGY:\n{topo_text}"
                 )
@@ -279,15 +316,23 @@ class ThreeSegmentContextBuilder:
             tail_payload["robot_state"] = str(robot_state)
         if current_goal_rel_m is not None and len(current_goal_rel_m) >= 2:
             tail_payload["current_goal_rel_m"] = [round(float(v), 2) for v in current_goal_rel_m[:3]]
-        if sector_clearance_m is not None:
-            tail_payload["sector_clearance_m"] = {
-                str(k): (round(float(v), 2) if v is not None else None)
-                for k, v in sector_clearance_m.items()
-            }
-        if sector8_clearance_m is not None:
-            tail_payload["sector8_clearance_m"] = {
-                str(k): (round(float(v), 2) if v is not None else None)
-                for k, v in sector8_clearance_m.items()
+        if action_feasibility is not None:
+            tail_payload["action_feasibility"] = _compact_action_feasibility(action_feasibility)
+        else:
+            if sector_clearance_m is not None:
+                tail_payload["sector_clearance_m"] = {
+                    str(k): (round(float(v), 2) if v is not None else None)
+                    for k, v in sector_clearance_m.items()
+                }
+            if sector8_clearance_m is not None:
+                tail_payload["sector8_clearance_m"] = {
+                    str(k): (round(float(v), 2) if v is not None else None)
+                    for k, v in sector8_clearance_m.items()
+                }
+        if mode_progress is not None:
+            tail_payload["mode_progress"] = {
+                str(k): (round(v, 2) if isinstance(v, float) else v)
+                for k, v in mode_progress.items()
             }
         if stamp_ns is not None:
             tail_payload["stamp_ns"] = int(stamp_ns)
@@ -408,14 +453,42 @@ def parse_fast_selector_verdict(
     if raw_id is None:
         raw_id = obj.get("playbook")
     raw_dir = obj.get("act")
-    raw_pace = str(obj.get("pace") or "normal").strip().lower()
-    pace_norm = raw_pace if raw_pace in VALID_PACES else "normal"
 
-    # 新版 8 方向 + 节奏档位协议优先判定（当不含 playbook_id 且 act 命中 DIRECTION_ACTIONS）
+    # 严格校验显式提供的 escalate 字段类型（仅允许原生布尔值）
+    parsed_escalate = False
+    if "escalate" in obj:
+        esc_ok, parsed_escalate = _parse_strict_bool(obj["escalate"])
+        if not esc_ok:
+            return _fallback("invalid_escalate_type")
+
+    # 新版 12 动作 + 节奏 + 4 态信号协议优先判定（当不含 playbook_id 且 act 命中 DIRECTION_ACTIONS）
     if raw_id is None and raw_dir is not None:
         dir_cand = str(raw_dir or "").strip().upper()
         if dir_cand in DIRECTION_ACTIONS:
-            escalate = bool(obj.get("escalate", False))
+            pace_norm = "normal"
+            if "pace" in obj:
+                raw_pace = obj["pace"]
+                if not isinstance(raw_pace, str):
+                    return _fallback(f"invalid_pace:{raw_pace}")
+                pace_cand = raw_pace.strip().lower()
+                if pace_cand not in VALID_PACES:
+                    return _fallback(f"invalid_pace:{raw_pace}")
+                pace_norm = pace_cand
+
+            sig_norm = "NONE"
+            if "signal" in obj:
+                raw_sig = obj["signal"]
+                if not isinstance(raw_sig, str):
+                    return _fallback(f"invalid_signal:{raw_sig}")
+                sig_cand = raw_sig.strip().upper()
+                if sig_cand not in VALID_S1_SIGNALS:
+                    return _fallback(f"invalid_signal:{raw_sig}")
+                sig_norm = sig_cand
+
+            raw_sig_note = obj.get("signal_note")
+            sig_note = str(raw_sig_note).strip()[:32] if raw_sig_note is not None else ""
+
+            escalate = bool(parsed_escalate or sig_norm != "NONE")
             mapped_pb = _DIRECTION_TO_LEGACY_PLAYBOOK.get(dir_cand, "HOLD_WAIT")
             if mapped_pb not in playbooks:
                 mapped_pb = norm_fallback
@@ -432,7 +505,7 @@ def parse_fast_selector_verdict(
                 if isinstance(raw_target, str) and raw_target.strip()
                 else None
             )
-            reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:120]
+            reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:64]
             return FastSelectorVerdict(
                 playbook_id=mapped_pb,
                 risk=risk_val,
@@ -446,8 +519,13 @@ def parse_fast_selector_verdict(
                 escalate=escalate,
                 pace=pace_norm,
                 direction_act=dir_cand,
+                signal=sig_norm,
+                signal_note=sig_note,
             )
         raw_id = raw_dir
+
+    raw_pace_legacy = str(obj.get("pace") or "normal").strip().lower()
+    pace_norm_legacy = raw_pace_legacy if raw_pace_legacy in VALID_PACES else "normal"
 
     pb_id = str(raw_id or "").strip().upper()
     if pb_id == "ESCALATE_SLOW_BRAIN" and "ESCALATE_SLOW" in playbooks and pb_id not in playbooks:
@@ -468,8 +546,8 @@ def parse_fast_selector_verdict(
         if isinstance(raw_target, str) and raw_target.strip()
         else None
     )
-    reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:120]
-    escalate = (pb_id == "ESCALATE_SLOW") or bool(obj.get("escalate", False))
+    reason_code = str(obj.get("reason_code") or obj.get("reason") or "").strip()[:64]
+    escalate = (pb_id == "ESCALATE_SLOW") or parsed_escalate
 
     return FastSelectorVerdict(
         playbook_id=pb_id,
@@ -482,7 +560,7 @@ def parse_fast_selector_verdict(
         capture_time_s=eff_capture,
         latency_ms=eff_latency,
         escalate=escalate,
-        pace=pace_norm,
+        pace=pace_norm_legacy,
     )
 
 

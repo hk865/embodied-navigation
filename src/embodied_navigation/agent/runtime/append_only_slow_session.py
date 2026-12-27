@@ -46,7 +46,7 @@ class AppendOnlySlowBrainSession:
     ) -> dict[str, Any]:
         """追加一轮用户/传感器观测消息，绝不修改既有历史条目。"""
         clean_text = str(text or "")
-        parts = [dict(p) for p in image_parts if isinstance(p, Mapping)]
+        parts = [copy.deepcopy(dict(p)) for p in image_parts if isinstance(p, Mapping)]
         if parts:
             content: Any = [{"type": "text", "text": clean_text}, *parts]
         else:
@@ -55,7 +55,7 @@ class AppendOnlySlowBrainSession:
         with self._lock:
             self.messages.append(msg)
             self.turn_count += 1
-        return msg
+            return copy.deepcopy(msg)
 
     def append_assistant_and_tool_results(
         self,
@@ -111,9 +111,9 @@ class AppendOnlySlowBrainSession:
             return True
 
     def export_forkable_prefix_messages(self) -> list[dict[str, Any]]:
-        """导出当前已提交前缀的浅快照列表，供 S1 对冲请求只读 Fork。"""
+        """导出当前已提交前缀的深拷贝快照列表，供 S1 对冲请求只读 Fork。"""
         with self._lock:
-            return list(self.messages)
+            return copy.deepcopy(self.messages)
 
     def update_intent_context(
         self,
@@ -121,19 +121,65 @@ class AppendOnlySlowBrainSession:
         mission_mode: str | None = None,
         intent_brief: str | None = None,
         goal_rel_m: Sequence[float] | None = None,
+        clear_goal: bool = False,
         follow_track_id: str | None = None,
         watch_rules: Sequence[str] | None = None,
+        target_hint: str | None = None,
+        stop_dist_m: float | None = None,
+        clear_stop_dist: bool = False,
+        ignore_checked: Sequence[str] | None = None,
+        append_ignore_checked: str | None = None,
     ) -> S1IntentContext:
         """更新 S2 下发给 S1 的低频意图偏置（不改动历史消息列表）。"""
         with self._lock:
             cur = self._intent_context
-            updated = S1IntentContext(
-                mission_mode=cur.mission_mode if mission_mode is None else mission_mode,
-                intent_brief=cur.intent_brief if intent_brief is None else intent_brief,
-                goal_rel_m=cur.goal_rel_m if goal_rel_m is None else tuple(float(v) for v in goal_rel_m[:3]),
-                follow_track_id=cur.follow_track_id if follow_track_id is None else follow_track_id,
-                watch_rules=cur.watch_rules if watch_rules is None else tuple(watch_rules),
-            )
+            if clear_goal:
+                next_goal_rel_m = None
+            elif goal_rel_m is not None:
+                next_goal_rel_m = tuple(float(v) for v in goal_rel_m[:3])
+            else:
+                next_goal_rel_m = cur.goal_rel_m
+
+            if clear_stop_dist:
+                next_stop_dist_m = None
+            elif stop_dist_m is not None:
+                next_stop_dist_m = float(stop_dist_m)
+            else:
+                next_stop_dist_m = getattr(cur, "stop_dist_m", None)
+
+            cur_ignore = tuple(getattr(cur, "ignore_checked", ()) or ())
+            if ignore_checked is not None:
+                base_ignore = tuple(str(item).strip() for item in ignore_checked if str(item).strip())
+            else:
+                base_ignore = cur_ignore
+            if append_ignore_checked is not None:
+                item_to_add = str(append_ignore_checked).strip()
+                if item_to_add and item_to_add not in base_ignore:
+                    next_ignore_checked = (*base_ignore, item_to_add)
+                else:
+                    next_ignore_checked = base_ignore
+            else:
+                next_ignore_checked = base_ignore
+
+            ctx_kwargs: dict[str, Any] = {
+                "mission_mode": cur.mission_mode if mission_mode is None else mission_mode,
+                "intent_brief": cur.intent_brief if intent_brief is None else intent_brief,
+                "goal_rel_m": next_goal_rel_m,
+                "follow_track_id": cur.follow_track_id if follow_track_id is None else follow_track_id,
+                "watch_rules": cur.watch_rules if watch_rules is None else tuple(watch_rules),
+            }
+            # 兼容并行演进中的 S1IntentContext 可选扩展字段
+            supported_fields = getattr(S1IntentContext, "__dataclass_fields__", {})
+            if "target_hint" in supported_fields:
+                ctx_kwargs["target_hint"] = (
+                    getattr(cur, "target_hint", None) if target_hint is None else target_hint
+                )
+            if "stop_dist_m" in supported_fields:
+                ctx_kwargs["stop_dist_m"] = next_stop_dist_m
+            if "ignore_checked" in supported_fields:
+                ctx_kwargs["ignore_checked"] = next_ignore_checked
+
+            updated = S1IntentContext(**ctx_kwargs)
             self._intent_context = updated
             return updated
 
@@ -143,7 +189,7 @@ class AppendOnlySlowBrainSession:
             return self._intent_context
 
     def stats(self) -> dict[str, Any]:
-        """返回会话长度、缓存命中与压缩次数统计。"""
+        """返回会话长度、缓存命中、意图摘要与压缩次数统计。"""
         with self._lock:
             hit_rate = (
                 round(100.0 * self.last_cache_hit_tokens / self.last_prompt_tokens, 2)
@@ -158,6 +204,8 @@ class AppendOnlySlowBrainSession:
                 "last_cache_hit_tokens": self.last_cache_hit_tokens,
                 "cache_hit_rate_pct": hit_rate,
                 "mission_mode": self._intent_context.mission_mode,
+                "target_hint": getattr(self._intent_context, "target_hint", None),
+                "intent_brief_len": len(self._intent_context.intent_brief),
             }
 
 

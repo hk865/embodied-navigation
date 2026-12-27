@@ -341,7 +341,11 @@ def build_agent_tools(
             ),
             partial(handle_maneuver, ctx),
         ),
-        *build_world_memory_tools(ctx, include_commonsense_tools=include_commonsense_tools),
+        *build_world_memory_tools(
+            ctx,
+            include_commonsense_tools=include_commonsense_tools,
+            include_four_d_curation_tools=include_four_d_curation_tools,
+        ),
         (
             ToolSpec(
                 name="finish_task",

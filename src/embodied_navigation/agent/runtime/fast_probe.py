@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from embodied_navigation.agent.contracts.fast_harness import (
+    DIRECTION_ANGLES_DEG,
     DynamicTrackTagRecord,
     FastProbeSignal,
 )
@@ -216,6 +217,7 @@ class LocalFastProbe:
         tracks: Sequence[DynamicTrackTagRecord | Mapping[str, Any] | Any] = (),
         min_clearance_m: float | None = None,
         sector8_clearance_m: Mapping[str, float | None] | None = None,
+        action_feasibility: Mapping[str, Mapping[str, Any]] | None = None,
         path_blocked: bool = False,
         motion_active: bool = True,
         visual_frame: Any | None = None,
@@ -252,24 +254,35 @@ class LocalFastProbe:
         else:
             stuck_duration_s = max(0.0, (cur_ns - self._stuck_anchor_ns) * 1e-9)
 
-        # 动态 Track 净空与碰撞时间（TTC）扫描
+        # 动态 Track 与 8 方向净空/动作可行性扫描（绝不把 None/unknown 视作无穷大安全逃逸）
         eff_clearance = _finite_opt(min_clearance_m)
         best_escape_dir: str | None = None
+        if action_feasibility is not None:
+            best_safe_step = -1.0
+            for sec_name in sorted(DIRECTION_ANGLES_DEG):
+                entry = action_feasibility.get(sec_name)
+                if not isinstance(entry, Mapping):
+                    continue
+                occ_dist = _finite_opt(entry.get("static_occ_dist_m"))
+                if occ_dist is not None and (eff_clearance is None or occ_dist < eff_clearance):
+                    eff_clearance = occ_dist
+                status = str(entry.get("status", "unknown"))
+                safe_step = _finite_opt(entry.get("safe_step_m"))
+                if status == "observed_free" and safe_step is not None and safe_step >= 0.45:
+                    if safe_step > best_safe_step:
+                        best_safe_step = safe_step
+                        best_escape_dir = sec_name
         if sector8_clearance_m:
             best_open_val = -1.0
-            for sec_name, raw_val in sector8_clearance_m.items():
-                val = _finite_opt(raw_val)
-                if val is not None:
-                    if eff_clearance is None or val < eff_clearance:
-                        eff_clearance = val
-                    if val >= 0.80 and val > best_open_val:
-                        best_open_val = val
-                        best_escape_dir = str(sec_name).strip().upper()
-                else:
-                    # None 表示超出渲染半径无障碍，视作最开阔逃逸候选
-                    if best_open_val < float("inf"):
-                        best_open_val = float("inf")
-                        best_escape_dir = str(sec_name).strip().upper()
+            for sec_name in sorted(sector8_clearance_m):
+                val = _finite_opt(sector8_clearance_m[sec_name])
+                if val is None:
+                    continue
+                if eff_clearance is None or val < eff_clearance:
+                    eff_clearance = val
+                if action_feasibility is None and val >= 0.80 and val > best_open_val:
+                    best_open_val = val
+                    best_escape_dir = str(sec_name).strip().upper()
         nearest_track_id: int | None = None
         nearest_ttc_s: float | None = None
         nearest_track_clearance: float | None = None

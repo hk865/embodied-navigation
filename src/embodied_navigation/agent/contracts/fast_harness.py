@@ -26,7 +26,12 @@ DIRECTION_ACTIONS: tuple[str, ...] = (
     "BACK_LEFT",
     "BACK_RIGHT",
     "BACK",
+    "TURN_LEFT",
+    "TURN_RIGHT",
 )
+
+VALID_S1_SIGNALS: tuple[str, ...] = ("NONE", "SUBGOAL_DONE", "NEED_INSPECT", "ANOMALY")
+VALID_MISSION_MODES: tuple[str, ...] = ("NAVIGATE", "SCAN_ROOM", "APPROACH", "AVOID_ONLY", "FOLLOW")
 
 DIRECTION_ANGLES_DEG: dict[str, float] = {
     "FWD": 0.0,
@@ -41,10 +46,11 @@ DIRECTION_ANGLES_DEG: dict[str, float] = {
 
 VALID_PACES: tuple[str, ...] = ("cautious", "normal", "urgent")
 
+# 节奏档位参数：urgent 表示高速急闪避
 PACE_PROFILES: dict[str, dict[str, float]] = {
-    "cautious": {"step_m": 0.8, "speed_mps": 0.35},
-    "normal": {"step_m": 1.8, "speed_mps": 0.75},
-    "urgent": {"step_m": 1.0, "speed_mps": 0.50},
+    "cautious": {"step_m": 0.7, "speed_mps": 0.35},
+    "normal": {"step_m": 1.6, "speed_mps": 0.75},
+    "urgent": {"step_m": 1.0, "speed_mps": 0.90},
 }
 
 LEGACY_PLAYBOOK_TO_DIRECTION: dict[str, str] = {
@@ -69,6 +75,9 @@ class S1IntentContext:
     goal_rel_m: tuple[float, ...] | None = None
     follow_track_id: str | None = None
     watch_rules: tuple[str, ...] = ()
+    target_hint: str = ""
+    stop_dist_m: float | None = None
+    ignore_checked: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         mode = str(self.mission_mode or "NAVIGATE").strip().upper()
@@ -86,6 +95,14 @@ class S1IntentContext:
             "watch_rules",
             tuple(str(r).strip()[:120] for r in self.watch_rules if str(r).strip()),
         )
+        object.__setattr__(self, "target_hint", str(self.target_hint or "").strip())
+        if self.stop_dist_m is not None:
+            object.__setattr__(self, "stop_dist_m", float(self.stop_dist_m))
+        object.__setattr__(
+            self,
+            "ignore_checked",
+            tuple(str(item).strip() for item in self.ignore_checked if str(item).strip()),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """导出为紧凑可序列化的意图字典。"""
@@ -100,6 +117,12 @@ class S1IntentContext:
             out["follow_track_id"] = self.follow_track_id
         if self.watch_rules:
             out["watch_rules"] = list(self.watch_rules)
+        if self.target_hint:
+            out["target_hint"] = self.target_hint
+        if self.stop_dist_m is not None:
+            out["stop_dist_m"] = self.stop_dist_m
+        if self.ignore_checked:
+            out["ignore_checked"] = list(self.ignore_checked)
         return out
 
 
@@ -267,6 +290,8 @@ class FastSelectorVerdict:
     escalate: bool = False
     pace: str = "normal"
     direction_act: str | None = None
+    signal: str = "NONE"
+    signal_note: str = ""
 
     def __post_init__(self) -> None:
         normalized_id = str(self.playbook_id).strip().upper()
@@ -283,6 +308,10 @@ class FastSelectorVerdict:
             dir_norm = str(self.direction_act).strip().upper()
             if dir_norm not in DIRECTION_ACTIONS:
                 raise ValueError(f"direction_act 必须属于 {DIRECTION_ACTIONS}，实际为 {self.direction_act!r}")
+        sig_norm = str(self.signal or "NONE").strip().upper() or "NONE"
+        if sig_norm not in VALID_S1_SIGNALS:
+            raise ValueError(f"signal 必须属于 {VALID_S1_SIGNALS}，实际为 {self.signal!r}")
+        sig_note = str(self.signal_note or "").strip()
         object.__setattr__(self, "playbook_id", normalized_id)
         object.__setattr__(self, "risk", risk_val)
         object.__setattr__(self, "action_epoch", int(self.action_epoch))
@@ -290,9 +319,11 @@ class FastSelectorVerdict:
         object.__setattr__(self, "frame_seq", int(self.frame_seq))
         object.__setattr__(self, "capture_time_s", float(self.capture_time_s))
         object.__setattr__(self, "latency_ms", float(self.latency_ms))
-        object.__setattr__(self, "escalate", bool(self.escalate))
+        object.__setattr__(self, "escalate", bool(self.escalate or sig_norm != "NONE"))
         object.__setattr__(self, "pace", pace_norm)
         object.__setattr__(self, "direction_act", dir_norm)
+        object.__setattr__(self, "signal", sig_norm)
+        object.__setattr__(self, "signal_note", sig_note)
 
     def to_dict(self) -> dict[str, Any]:
         """导出为可 JSON 序列化的字典。"""
@@ -308,9 +339,12 @@ class FastSelectorVerdict:
             "latency_ms": self.latency_ms,
             "escalate": self.escalate,
             "pace": self.pace,
+            "signal": self.signal,
         }
         if self.direction_act is not None:
             out["direction_act"] = self.direction_act
+        if self.signal_note:
+            out["signal_note"] = self.signal_note
         return out
 
 
@@ -407,6 +441,8 @@ __all__ = [
     "TacticalPlaybook",
     "ThreeSegmentContextBundle",
     "VALID_ANCHOR_KINDS",
+    "VALID_MISSION_MODES",
     "VALID_PACES",
     "VALID_PROBE_LEVELS",
+    "VALID_S1_SIGNALS",
 ]
