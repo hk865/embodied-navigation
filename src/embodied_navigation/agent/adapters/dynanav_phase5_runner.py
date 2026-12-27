@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -519,66 +520,85 @@ class Phase5EmbodiedLiveRunner:
 
     @_latest_static_grid.setter
     def _latest_static_grid(self, grid: StaticFloorGrid | None) -> None:
-        """更新 2D 静态占据栅格并按源 mtime 或内容签名维护单调时间戳。"""
+        """更新 2D 静态占据栅格并分离内容摘要与时间源以维护单调时间戳。"""
         self.__latest_static_grid = grid
         if grid is None:
             self._latest_static_grid_mono = None
             self._last_static_grid_sig = None
             return
-        sig = (
+        digest = hashlib.blake2b(
+            np.ascontiguousarray(grid.ix).tobytes()
+            + np.ascontiguousarray(grid.iy).tobytes()
+            + np.ascontiguousarray(grid.code).tobytes(),
+            digest_size=12,
+        ).digest()
+        content_sig = (
             round(float(grid.resolution_m), 6),
             round(float(grid.level_z_m), 4),
             int(grid.ix.size),
-            int(np.sum(grid.ix)) if grid.ix.size else 0,
-            int(np.sum(grid.code)) if grid.code.size else 0,
+            digest,
         )
         mtime = getattr(grid, "mtime_wall_s", None)
-        if mtime is not None and not isinstance(mtime, bool) and isinstance(mtime, (int, float)) and math.isfinite(float(mtime)):
-            self._latest_static_grid_mono = time.monotonic() - max(0.0, time.time() - float(mtime))
-            self._last_static_grid_sig = (float(mtime), *sig)
+        if mtime is not None:
+            now_wall = time.time()
+            if (
+                isinstance(mtime, bool)
+                or not isinstance(mtime, (int, float))
+                or not math.isfinite(float(mtime))
+                or float(mtime) <= 0.0
+                or float(mtime) > now_wall
+            ):
+                self._latest_static_grid_mono = None
+                self._last_static_grid_sig = content_sig
+                return
+            derived_mono = time.monotonic() - (now_wall - float(mtime))
+            if content_sig == self._last_static_grid_sig and self._latest_static_grid_mono is not None:
+                self._latest_static_grid_mono = min(self._latest_static_grid_mono, derived_mono)
+            else:
+                self._latest_static_grid_mono = derived_mono
+            self._last_static_grid_sig = content_sig
             return
-        if sig != self._last_static_grid_sig:
+        if content_sig != self._last_static_grid_sig:
             self._latest_static_grid_mono = time.monotonic()
-            self._last_static_grid_sig = sig
+        self._last_static_grid_sig = content_sig
 
     def _resolve_observation_capture_mono(self, obs: dict[str, Any] | None) -> float | None:
-        """从显式墙钟键或 observation.json mtime 推导源观测单调时间戳，避免重复读取刷新年龄。"""
-        if isinstance(obs, dict):
-            for key in ("updated_wall_s", "created_wall_s", "wall_time_s", "timestamp_wall_s"):
-                if key in obs and obs[key] is not None:
-                    raw = obs[key]
-                    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-                        return None
-                    val = float(raw)
-                    now_wall = time.time()
-                    if not math.isfinite(val) or val <= 0.0 or val > now_wall + 0.5:
-                        return None
-                    mono = time.monotonic() - max(0.0, now_wall - val)
-                    self._last_obs_source_mono = mono
-                    return mono
+        """从显式墙钟键或 observation.json mtime 推导源观测单调时间戳，拒绝未来值且不刷新旧年龄。"""
+        if not isinstance(obs, dict):
+            return None
+        for key in ("updated_wall_s", "created_wall_s", "wall_time_s", "timestamp_wall_s"):
+            if key in obs and obs[key] is not None:
+                raw = obs[key]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                    return None
+                val = float(raw)
+                now_wall = time.time()
+                if not math.isfinite(val) or val <= 0.0 or val > now_wall:
+                    return None
+                mono = time.monotonic() - (now_wall - val)
+                self._last_obs_source_mono = mono
+                return mono
         obs_path = self.mailbox / "observation.json"
         try:
             st = obs_path.stat()
         except OSError:
-            return self._last_obs_source_mono
-        payload_sig = json.dumps(obs, sort_keys=True, separators=(",", ":")) if isinstance(obs, dict) else ""
-        sig = (int(st.st_mtime_ns), payload_sig)
+            return None
+        now_wall_ns = time.time_ns()
+        if int(st.st_mtime_ns) <= 0 or int(st.st_mtime_ns) > now_wall_ns:
+            return None
+        sig = (int(st.st_mtime_ns), json.dumps(obs, sort_keys=True, separators=(",", ":")))
         if sig != self._last_obs_sig:
-            mono = time.monotonic() - max(0.0, time.time() - float(st.st_mtime))
+            age_s = (now_wall_ns - int(st.st_mtime_ns)) / 1e9
+            self._last_obs_source_mono = time.monotonic() - age_s
             self._last_obs_sig = sig
-            self._last_obs_source_mono = mono
         return self._last_obs_source_mono
 
     def _is_verdict_time_fresh(self, verdict: FastSelectorVerdict, *, max_age_s: float = 2.0) -> bool:
-        """核验快选结论采样时间与源观测年龄（拒绝 NaN/负值/未来值与过期帧）。"""
+        """核验快选结论采样时间与源观测年龄（无条件拒绝 NaN/零/负值/未来值与过期帧）。"""
         now_m = time.monotonic()
         ts = float(verdict.capture_time_s)
-        if not math.isfinite(ts) or ts < 0.0 or ts > now_m + 0.05:
+        if not math.isfinite(ts) or ts <= 0.0 or ts > now_m:
             return False
-        if ts == 0.0:
-            if self.hedged_dispatcher is not None:
-                return False
-            return self._last_obs_source_mono is None or (now_m - self._last_obs_source_mono) <= max_age_s
         if (now_m - ts) > max_age_s:
             return False
         return self._last_obs_source_mono is None or (now_m - self._last_obs_source_mono) <= max_age_s
@@ -768,9 +788,19 @@ class Phase5EmbodiedLiveRunner:
             cancel_status = str(cancel_res.get("status") or cancel_res.get("event") or "unknown")
             cancel_confirmed = _is_action_confirmed_success(cancel_res)
         before = self._wait_for_pose(timeout_s=2.0)
-        stale_after_wait = not self._is_verdict_time_fresh(verdict, max_age_s=2.5)
+        stale_after_wait = not self._is_verdict_time_fresh(verdict, max_age_s=2.0)
         clamped_goal: dict[str, Any] | None = None
-        if upstream_tightened_to_hold or before is None or stale_after_wait:
+        if not cancel_confirmed:
+            # 取消未确认时严禁继续下发任何新运动指令
+            clamped_goal = {
+                "mode": "hold",
+                "direction": "HOLD",
+                "pace": verdict.pace,
+                "duration_s": 0.0,
+                "redirected_from": verdict.direction_act,
+                "reason": "cancel_unconfirmed_abort",
+            }
+        elif upstream_tightened_to_hold or before is None or stale_after_wait:
             # 统一执行仲裁（P0-3）：上游收紧、阻塞等待后过期或位姿缺失时强制 HOLD
             clamped_goal = {
                 "mode": "hold",
@@ -821,7 +851,11 @@ class Phase5EmbodiedLiveRunner:
         action_confirmed = False
         act_res: Mapping[str, Any] | None = None
         c_mode = clamped_goal.get("mode") if clamped_goal is not None else None
-        if c_mode == "turn" and not upstream_tightened_to_hold and not stale_after_wait and self._last_turning_circle_safe and clamped_goal is not None:
+        if not cancel_confirmed:
+            maneuver_status = "hold_unconfirmed_cancel_failed"
+            unconfirmed_motion_risk = True
+            action_confirmed = False
+        elif c_mode == "turn" and not upstream_tightened_to_hold and not stale_after_wait and self._last_turning_circle_safe and clamped_goal is not None:
             # waypoint_mailbox 对 maneuver 限幅为 ±0.15 rad/s / 2.0s，原地 ±45° 旋转统一走有界 yaw 动作
             yaw_deg = float(clamped_goal.get("yaw_deg", 45.0))
             t_req = waypoint_mailbox.submit(
@@ -896,18 +930,13 @@ class Phase5EmbodiedLiveRunner:
             )
             maneuver_status = str(act_res.get("status") or act_res.get("event") or "unknown")
         elif c_mode == "hold" or upstream_tightened_to_hold or before is None or stale_after_wait or effective_pb_id == "HOLD_WAIT":
-            if not cancel_confirmed:
-                maneuver_status = "hold_unconfirmed_cancel_failed"
-                unconfirmed_motion_risk = True
-                action_confirmed = False
-            else:
-                hold_dur = float(clamped_goal.get("duration_s", pb.duration_s)) if clamped_goal else pb.duration_s
-                hold_end = time.monotonic() + max(0.2, hold_dur)
-                dispatched = True
-                while time.monotonic() < hold_end:
-                    waypoint_mailbox.write_heartbeat(self.mailbox)
-                    time.sleep(0.1)
-                action_confirmed = True
+            hold_dur = float(clamped_goal.get("duration_s", pb.duration_s)) if clamped_goal else pb.duration_s
+            hold_end = time.monotonic() + max(0.2, hold_dur)
+            dispatched = True
+            while time.monotonic() < hold_end:
+                waypoint_mailbox.write_heartbeat(self.mailbox)
+                time.sleep(0.1)
+            action_confirmed = True
         else:
             extra = pb.to_maneuver_params()
             extra.pop("reverse", None)
@@ -963,6 +992,7 @@ class Phase5EmbodiedLiveRunner:
             and self.hedged_dispatcher is not None
             and cancel_confirmed
             and action_confirmed
+            and not stale_after_wait
         ):
             self.hedged_dispatcher.commit_executed_obs_seq(verdict.frame_seq)
 
@@ -1137,6 +1167,7 @@ class Phase5EmbodiedLiveRunner:
                 payload["messages"],
                 action_epoch=payload["action_epoch"],
                 frame_seq=payload["frame_seq"],
+                capture_time_s=float(payload.get("capture_time_s", 0.0)),
                 cancel_token=cancel_token,
             )
             self._fast_verdicts.append(verdict)
@@ -1264,7 +1295,12 @@ class Phase5EmbodiedLiveRunner:
             return
         if self._fast_runner is not None:
             self._fast_runner.submit(
-                {"messages": msgs, "action_epoch": self._action_epoch, "frame_seq": self._fast_frame_seq},
+                {
+                    "messages": msgs,
+                    "action_epoch": self._action_epoch,
+                    "frame_seq": self._fast_frame_seq,
+                    "capture_time_s": obs_capture_time_s,
+                },
                 action_epoch=self._action_epoch,
                 frame_seq=self._fast_frame_seq,
             )

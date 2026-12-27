@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -102,7 +103,35 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             level_z_m=0.0,
         )
         feas = compute_action_feasibility(grid, (), (0.0, 0.0, 0.0), 0.0, radius_m=2.0)
+        self.assertGreater(feas["FWD"]["safe_step_m"], 0.35)
         self.assertLessEqual(feas["FWD"]["safe_step_m"], 0.45)
+
+    def test_r2_01b_swept_start_corner_33mm_blocked(self) -> None:
+        # 扫掠起点角落 3.3cm 侵入反例：分别核验障碍单元 (-1, 5) 与缺失未知单元两种工况
+        xs, ys = np.meshgrid(np.arange(-5, 26, dtype=np.int32), np.arange(-10, 16, dtype=np.int32))
+        ix_all = xs.ravel()
+        iy_all = ys.ravel()
+        yaw = math.atan2(0.28, 0.96)
+        robot = (0.09418, 0.05924, 0.0)
+
+        code_occ = np.where((ix_all == -1) & (iy_all == 5), 1, 0).astype(np.int32)
+        grid_occ = StaticFloorGrid(ix=ix_all, iy=iy_all, code=code_occ, resolution_m=0.10, level_z_m=0.0)
+        feas_occ = compute_action_feasibility(grid_occ, (), robot, yaw, radius_m=2.0)
+        self.assertEqual(feas_occ["FWD"]["status"], "occupied")
+        self.assertEqual(feas_occ["FWD"]["blocked_by"], "wall")
+        self.assertEqual(feas_occ["FWD"]["safe_step_m"], 0.0)
+
+        keep = ~((ix_all == -1) & (iy_all == 5))
+        grid_unk = StaticFloorGrid(
+            ix=ix_all[keep],
+            iy=iy_all[keep],
+            code=np.zeros(int(np.sum(keep)), dtype=np.int32),
+            resolution_m=0.10,
+            level_z_m=0.0,
+        )
+        feas_unk = compute_action_feasibility(grid_unk, (), robot, yaw, radius_m=2.0)
+        self.assertEqual(feas_unk["FWD"]["status"], "unknown")
+        self.assertEqual(feas_unk["FWD"]["safe_step_m"], 0.0)
 
     def test_r2_02_diag_left_45deg_cell_corner_intrusion_blocked(self) -> None:
         # res=0.10, robot=(0.022, 0.0), 障碍单元 (0, 7) 中心 (0.05, 0.75)：
@@ -117,13 +146,13 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
         grid = _make_open_grid(half_cells=35, res=0.10, level_z_m=0.0)
         ped = EgoDynamicOverlay(
             track_id="T_SLOW_CROSS",
-            xyz_m=(0.0, 1.30, 0.0),
+            xyz_m=(0.24, 1.5495, 0.0),
             vel_xyz_mps=(0.0, -1.0, 0.0),
             radius_m=0.30,
         )
         feas = compute_action_feasibility(grid, [ped], (0.0, 0.0, 0.0), 0.0, radius_m=3.0)
         self.assertIsNotNone(feas["FWD"]["min_ttc_s"])
-        self.assertLessEqual(feas["FWD"]["min_ttc_s"], 0.8)
+        self.assertLessEqual(feas["FWD"]["min_ttc_s"], 0.80)
         self.assertEqual(feas["FWD"]["status"], "occupied")
         self.assertEqual(feas["FWD"]["blocked_by"], "dynamic")
 
@@ -192,8 +221,8 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             self.assertIsNone(runner._poll_and_preempt_if_needed(run_id, active_goto=True))
             self.assertEqual(runner._last_preempt_verdict_seq, -1)
 
-            # 拒绝 NaN / 负值 / 未来 capture_time_s；挂载 hedged_dispatcher 时拒绝 capture_time_s==0.0
-            for bad_cap in (float("nan"), -0.5, time.monotonic() + 5.0):
+            # 拒绝 NaN / 负值 / 未来与近未来 capture_time_s；无论是否挂载 hedged_dispatcher 均拒绝 0.0
+            for bad_cap in (float("nan"), -0.5, time.monotonic() + 5.0, time.monotonic() + 0.03):
                 bad_v = FastSelectorVerdict(
                     playbook_id="HOLD_WAIT",
                     risk=2,
@@ -203,15 +232,21 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
                 )
                 self.assertFalse(runner._is_verdict_time_fresh(bad_v))
 
+            zero_v = FastSelectorVerdict(
+                playbook_id="HOLD_WAIT", risk=2, action_epoch=runner._action_epoch, frame_seq=7, capture_time_s=0.0
+            )
+            runner.hedged_dispatcher = None
+            runner._last_obs_source_mono = time.monotonic()
+            self.assertFalse(runner._is_verdict_time_fresh(zero_v))
+            runner._last_obs_source_mono = None
+            self.assertFalse(runner._is_verdict_time_fresh(zero_v))
+
             disp = HedgedFastDispatcher(
                 config=HedgedDispatchConfig(stagger_ms=0.0, max_hedges=1, timeout_s=0.3),
                 request_fn=lambda _m, _s, _q, _c: '{"act":"CONT","pace":"normal"}',
             )
             try:
                 runner.hedged_dispatcher = disp
-                zero_v = FastSelectorVerdict(
-                    playbook_id="HOLD_WAIT", risk=2, action_epoch=runner._action_epoch, frame_seq=7, capture_time_s=0.0
-                )
                 self.assertFalse(runner._is_verdict_time_fresh(zero_v))
             finally:
                 disp.close()
@@ -232,6 +267,60 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             runner._fast_runner = _CaptureRunner()  # type: ignore[assignment]
             runner._pump_fast_selector_once(fallback_rgb=rgb_path)
             self.assertEqual(submitted_calls, [])
+
+            # 无显式墙钟键但文件 mtime 在未来时，不得修改 _last_obs_source_mono 且不得提交请求
+            obs_path.write_text(json.dumps(obs), encoding="utf-8")
+            fut = time.time() + 60.0
+            os.utime(obs_path, (fut, fut))
+            runner._last_obs_source_mono = m1
+            self.assertIsNone(runner._resolve_observation_capture_mono(obs))
+            self.assertEqual(runner._last_obs_source_mono, m1)
+            runner._pump_fast_selector_once(fallback_rgb=rgb_path)
+            self.assertEqual(submitted_calls, [])
+
+            # 等待 cancel 0.25s 后原本 1.85s 的 verdict 越过 2.0s 阈值，必须降级为 hold 且零运动下发
+            runner._last_obs_source_mono = time.monotonic()
+            open_grid = _make_open_grid(half_cells=35, res=0.10, level_z_m=0.3)
+            runner._latest_action_feasibility = compute_action_feasibility(
+                open_grid, (), (0.0, 0.0, 0.3), 0.0, turning_circle_safe=True
+            )
+            wait_actions: list[str] = []
+
+            def _record_submit(_mb, **kwargs):
+                wait_actions.append(str(kwargs.get("action")))
+                return {"seq": len(wait_actions), **kwargs}
+
+            def _slow_cancel(*_args, **_kwargs):
+                time.sleep(0.25)
+                return {"seq": 1, "status": "completed", "success": True}
+
+            disp2 = HedgedFastDispatcher(
+                config=HedgedDispatchConfig(stagger_ms=0.0, max_hedges=1, timeout_s=0.3),
+                request_fn=lambda _m, _s, _q, _c: '{"act":"CONT","pace":"normal"}',
+            )
+            try:
+                runner.hedged_dispatcher = disp2
+                v_aging = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    direction_act="DIAG_LEFT",
+                    pace="normal",
+                    frame_seq=8,
+                    capture_time_s=time.monotonic() - 1.85,
+                )
+                with (
+                    mock.patch.object(waypoint_mailbox, "submit", side_effect=_record_submit),
+                    mock.patch.object(runner, "_wait_for_action", side_effect=_slow_cancel),
+                ):
+                    runner._execute_preemption(run_id, v_aging, active_goto=True)
+                ev_wait = runner._preemption_events[-1]
+                self.assertEqual(wait_actions, ["cancel"])
+                self.assertEqual(ev_wait["clamped_goal"]["mode"], "hold")
+                self.assertEqual(ev_wait["clamped_goal"]["reason"], "stale_verdict_after_wait")
+                self.assertTrue(ev_wait["stale_after_wait"])
+                self.assertEqual(disp2.last_executed_seq, 0)
+            finally:
+                disp2.close()
 
     def test_r2_06_cancel_failure_completed_false_and_safe_cont_no_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,6 +419,35 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
                 self.assertEqual(res_cont["status"], "no_preempt_continue")
                 self.assertFalse(res_cont["preempted"])
                 self.assertFalse((mailbox / "request.json").exists())
+
+                # 场景 E：开阔走廊下 DIAG_LEFT 前置 cancel 失败时严禁下发任何 goto/yaw/maneuver
+                submitted_actions: list[str] = []
+
+                def _track_submit(_mb, **kwargs):
+                    submitted_actions.append(str(kwargs.get("action")))
+                    return {"seq": len(submitted_actions), **kwargs}
+
+                v_diag_e = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    direction_act="DIAG_LEFT",
+                    pace="normal",
+                    frame_seq=34,
+                    capture_time_s=time.monotonic(),
+                )
+                with (
+                    mock.patch.object(waypoint_mailbox, "submit", side_effect=_track_submit),
+                    mock.patch.object(
+                        runner,
+                        "_wait_for_action",
+                        return_value={"seq": 1, "status": "timeout", "success": False},
+                    ),
+                ):
+                    res_e = runner._execute_preemption(run_id, v_diag_e, active_goto=True)
+                self.assertEqual(submitted_actions, ["cancel"])
+                self.assertTrue(res_e["unconfirmed_motion_risk"])
+                self.assertEqual(runner._preemption_events[-1]["maneuver_status"], "hold_unconfirmed_cancel_failed")
+                self.assertEqual(disp.last_executed_seq, 0)
             finally:
                 disp.close()
 
@@ -456,6 +574,79 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
             self.assertFalse(res_stale["allowed"])
             self.assertTrue(res_stale["support_check"]["grid_stale"])
 
+            # (a) 过期 mtime_wall_s 栅格随后以 mtime_wall_s=None 同内容重载，必须保留陈旧判定
+            stale_wall = time.time() - 25.0
+            grid_mtime_old = StaticFloorGrid(
+                ix=grid_1.ix.copy(),
+                iy=grid_1.iy.copy(),
+                code=grid_1.code.copy(),
+                resolution_m=grid_1.resolution_m,
+                level_z_m=grid_1.level_z_m,
+                mtime_wall_s=stale_wall,
+            )
+            runner._latest_static_grid = grid_mtime_old
+            old_mono = runner._latest_static_grid_mono
+            res_old = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="old_mtime")
+            self.assertFalse(res_old["allowed"])
+            self.assertTrue(res_old["support_check"]["grid_stale"])
+
+            grid_none_same = StaticFloorGrid(
+                ix=grid_1.ix.copy(),
+                iy=grid_1.iy.copy(),
+                code=grid_1.code.copy(),
+                resolution_m=grid_1.resolution_m,
+                level_z_m=grid_1.level_z_m,
+                mtime_wall_s=None,
+            )
+            runner._latest_static_grid = grid_none_same
+            self.assertEqual(runner._latest_static_grid_mono, old_mono)
+            res_still_stale = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="none_same")
+            self.assertFalse(res_still_stale["allowed"])
+            self.assertTrue(res_still_stale["support_check"]["grid_stale"])
+
+            # (b) 未来 mtime_wall_s 栅格必须清空单调时间戳并拒绝支撑校验
+            grid_future = StaticFloorGrid(
+                ix=grid_1.ix.copy(),
+                iy=grid_1.iy.copy(),
+                code=grid_1.code.copy(),
+                resolution_m=grid_1.resolution_m,
+                level_z_m=grid_1.level_z_m,
+                mtime_wall_s=time.time() + 60.0,
+            )
+            runner._latest_static_grid = grid_future
+            self.assertIsNone(runner._latest_static_grid_mono)
+            res_fut = runner.curation_ledger.propose_ghost_removal(xyz_m=(0.0, 0.0, 0.3), reason="future_mtime")
+            self.assertFalse(res_fut["allowed"])
+            self.assertFalse(res_fut["support_check"]["checked"])
+
+            # (c) 空间置换（保持 sum(ix)、sum(code) 相同）必须改变内容摘要并刷新单调时间戳
+            base_ix = np.array([-2, -2, 2, 2], dtype=np.int32)
+            base_iy = np.array([-2, 2, -2, 2], dtype=np.int32)
+            grid_perm_a = StaticFloorGrid(
+                ix=base_ix.copy(),
+                iy=base_iy.copy(),
+                code=np.array([1, 0, 0, 1], dtype=np.int32),
+                resolution_m=0.10,
+                level_z_m=0.3,
+            )
+            runner._latest_static_grid = grid_perm_a
+            sig_a = runner._last_static_grid_sig
+            assert runner._latest_static_grid_mono is not None
+            aged_perm = runner._latest_static_grid_mono - 25.0
+            runner._latest_static_grid_mono = aged_perm
+
+            grid_perm_b = StaticFloorGrid(
+                ix=base_ix.copy(),
+                iy=base_iy.copy(),
+                code=np.array([0, 1, 1, 0], dtype=np.int32),
+                resolution_m=0.10,
+                level_z_m=0.3,
+            )
+            runner._latest_static_grid = grid_perm_b
+            self.assertNotEqual(runner._last_static_grid_sig, sig_a)
+            assert runner._latest_static_grid_mono is not None
+            self.assertGreater(runner._latest_static_grid_mono, aged_perm)
+
     def test_r2_10_dedup_event_preserves_sink_failure(self) -> None:
         def _boom(_payload: dict) -> None:
             raise OSError("disk_full")
@@ -498,27 +689,27 @@ class TestAstraRound2Counterexamples(unittest.TestCase):
                 stop_on_exit=False,
                 snapshot_fn=lambda _tag: {"products": {"rgb": str(rgb_path), "height_charts": []}},
             )
-            # 队首放 1 条 ANOMALY，其后放 6 条 SUBGOAL_DONE（共 7 条不同信号）
+            # 先放 6 条 SUBGOAL_DONE，再把 ANOMALY 放在队尾（第 7 条），验证优先级重排与部分出队
             runner._pending_s1_signals = [
-                {
-                    "signal": "ANOMALY",
-                    "signal_note": "critical_spill",
-                    "reason_code": "spill",
-                    "frame_seq": 1,
-                    "capture_time_s": 1.0,
-                    "act": "HOLD",
-                },
                 *[
                     {
                         "signal": "SUBGOAL_DONE",
                         "signal_note": f"sub_{i}",
                         "reason_code": f"r_{i}",
-                        "frame_seq": i + 1,
-                        "capture_time_s": float(i + 1),
+                        "frame_seq": i,
+                        "capture_time_s": float(i),
                         "act": "CONT",
                     }
                     for i in range(1, 7)
                 ],
+                {
+                    "signal": "ANOMALY",
+                    "signal_note": "critical_spill",
+                    "reason_code": "spill",
+                    "frame_seq": 7,
+                    "capture_time_s": 7.0,
+                    "act": "HOLD",
+                },
             ]
             runner._urgent_s1_wakeup = True
 

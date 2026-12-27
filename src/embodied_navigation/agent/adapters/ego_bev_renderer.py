@@ -570,6 +570,71 @@ def _build_local_dense_subgrid(
     return dx_grid.ravel(), dy_grid.ravel(), dense.ravel(), res
 
 
+def _clip_cells_to_corridor_strip(
+    dx: np.ndarray,
+    dy: np.ndarray,
+    res_m: float,
+    ux: float,
+    uy: float,
+    strip_half_w: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """将轴对齐世界方格单元精确裁剪至走廊侧向条带 `|c| <= strip_half_w`，返回 `(has_strip, a_min, a_max)`。"""
+    n = int(dx.size)
+    if n == 0:
+        empty_b = np.zeros(0, dtype=bool)
+        empty_f = np.zeros(0, dtype=np.float64)
+        return empty_b, empty_f, empty_f
+    half = 0.5 * float(res_m)
+    # 按逆时针顺序构造方格四个角点相对单元中心的偏移
+    ox = np.array([-half, half, half, -half], dtype=np.float64)
+    oy = np.array([-half, -half, half, half], dtype=np.float64)
+    cx = dx[:, None] + ox[None, :]
+    cy = dy[:, None] + oy[None, :]
+    va = cx * ux + cy * uy
+    vc = -cx * uy + cy * ux
+
+    w = float(strip_half_w)
+    if w < 0.0:
+        return (
+            np.zeros(n, dtype=bool),
+            np.full(n, np.inf, dtype=np.float64),
+            np.full(n, -np.inf, dtype=np.float64),
+        )
+    a_min = np.full(n, np.inf, dtype=np.float64)
+    a_max = np.full(n, -np.inf, dtype=np.float64)
+    has_strip = np.zeros(n, dtype=bool)
+
+    # 先纳入落在条带闭区间内的角点，避免端点恰在边界时被严格穿越条件漏判
+    for k in range(4):
+        vk_a = va[:, k]
+        vk_c = vc[:, k]
+        inside = np.abs(vk_c) <= w
+        if np.any(inside):
+            has_strip |= inside
+            a_min = np.where(inside, np.minimum(a_min, vk_a), a_min)
+            a_max = np.where(inside, np.maximum(a_max, vk_a), a_max)
+
+    # 再按一维 Sutherland-Hodgman 裁剪求各边与 c = ±strip_half_w 的严格穿越交点
+    for k in range(4):
+        k2 = (k + 1) % 4
+        c1 = vc[:, k]
+        c2 = vc[:, k2]
+        a1 = va[:, k]
+        a2 = va[:, k2]
+        dc = c2 - c1
+        safe_dc = np.where(dc != 0.0, dc, 1.0)
+        for c_line in (w, -w):
+            cross = (c1 - c_line) * (c2 - c_line) < 0.0
+            if np.any(cross):
+                t = (c_line - c1) / safe_dc
+                a_cross = a1 + t * (a2 - a1)
+                has_strip |= cross
+                a_min = np.where(cross, np.minimum(a_min, a_cross), a_min)
+                a_max = np.where(cross, np.maximum(a_max, a_cross), a_max)
+
+    return has_strip, a_min, a_max
+
+
 def _action_feasibility_from_body(
     grid: StaticFloorGrid | None,
     overlays: Sequence[EgoDynamicOverlay],
@@ -582,7 +647,7 @@ def _action_feasibility_from_body(
     wall_guard_m: float = 0.15,
     turning_circle_safe: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """基于精确局部源栅格 Minkowski 扫掠走廊与多速度动态 TTC 一次性评估 12 个动作的几何可行性。"""
+    """基于局部源栅格精确条带裁剪扫掠走廊与多速度动态 TTC 一次性评估 12 个动作的几何可行性。"""
     front_env = float(robot_radius_m) + float(wall_guard_m)
     corridor_half_w = front_env
     rx, ry = float(robot_xyz[0]), float(robot_xyz[1])
@@ -607,8 +672,10 @@ def _action_feasibility_from_body(
             radius_m=float(radius_m),
             corridor_half_w=corridor_half_w,
         )
+        # 计算每个方格最远角点到机器人的二维距离，仅剔除完全落在自车圆盘内的单元
+        d_max = np.hypot(np.abs(dx) + 0.5 * res_m, np.abs(dy) + 0.5 * res_m)
     else:
-        dx = dy = np.zeros(0, dtype=np.float64)
+        dx = dy = d_max = np.zeros(0, dtype=np.float64)
         vals = np.zeros(0, dtype=np.int8)
         res_m = 0.0
 
@@ -633,33 +700,49 @@ def _action_feasibility_from_body(
             uy = math.sin(theta_world)
             vx = -uy
             vy = ux
-            # 正方形栅格在任意航向角上的精确 Minkowski 投影半宽（0°/90° 为 0.5*res，45° 为 0.7071*res）
+            # 正方形栅格在任意航向角上的 AABB 投影半宽，用于精确裁剪前的粗筛加速
             h_theta = 0.5 * res_m * (abs(ux) + abs(uy))
             a_c = dx * ux + dy * uy
             c_c = dx * vx + dy * vy
             abs_c = np.abs(c_c)
-
-            occ_hit = (
-                (vals == 1)
-                & (abs_c <= corridor_half_w + h_theta + 1e-9)
-                & (a_c + h_theta > float(self_radius_m))
-                & (a_c - h_theta <= float(radius_m))
+            coarse = (
+                (abs_c <= corridor_half_w + h_theta + 1e-9)
+                & (a_c + h_theta > 1e-9)
+                & (a_c - h_theta <= float(radius_m) + 1e-9)
             )
-            if np.any(occ_hit):
-                static_occ_dist_m = float(np.min(np.maximum(0.0, a_c[occ_hit] - h_theta)))
 
-            corridor_interior = (
-                (abs_c < corridor_half_w + h_theta - 1e-9)
-                & (a_c > 0.0)
-                & (a_c - h_theta <= float(radius_m))
-            )
-            in_free = (vals == 0) & corridor_interior
-            if np.any(in_free):
-                non_free = (vals != 0) & corridor_interior
-                if np.any(non_free):
-                    obs_free_depth_m = float(np.min(np.maximum(0.0, a_c[non_free] - h_theta)))
-                else:
-                    obs_free_depth_m = float(radius_m)
+            occ_mask = coarse & (vals == 1) & (d_max > float(self_radius_m))
+            if np.any(occ_mask):
+                has_o, a_min_o, a_max_o = _clip_cells_to_corridor_strip(
+                    dx[occ_mask],
+                    dy[occ_mask],
+                    res_m,
+                    ux,
+                    uy,
+                    corridor_half_w + 1e-9,
+                )
+                hit_o = has_o & (a_max_o > 1e-9) & (a_min_o <= float(radius_m))
+                if np.any(hit_o):
+                    static_occ_dist_m = float(np.min(np.maximum(0.0, a_min_o[hit_o])))
+
+            if np.any(coarse):
+                vals_c = vals[coarse]
+                has_c, a_min_c, a_max_c = _clip_cells_to_corridor_strip(
+                    dx[coarse],
+                    dy[coarse],
+                    res_m,
+                    ux,
+                    uy,
+                    corridor_half_w - 1e-9,
+                )
+                in_corr = has_c & (a_max_c > 1e-9) & (a_min_c <= float(radius_m))
+                in_free = (vals_c == 0) & in_corr
+                if np.any(in_free):
+                    non_free = (vals_c != 0) & in_corr
+                    if np.any(non_free):
+                        obs_free_depth_m = float(np.min(np.maximum(0.0, a_min_c[non_free])))
+                    else:
+                        obs_free_depth_m = float(radius_m)
 
         # 扣除机器人前向安全包络，确保到达步长终点时车体前缘不探入未知区或墙体缓冲带
         free_step_cap = max(0.0, obs_free_depth_m - front_env)

@@ -1285,7 +1285,12 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
 
                 # 1. 上游收紧为 HOLD_WAIT 时覆盖 CONT，绝不能在 cancel 后返回 no_preempt_continue
                 v_cont = FastSelectorVerdict(
-                    playbook_id="YIELD_LEFT", risk=2, direction_act="CONT", pace="normal", frame_seq=1
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    direction_act="CONT",
+                    pace="normal",
+                    frame_seq=1,
+                    capture_time_s=time.monotonic(),
                 )
                 res_cont = runner._execute_preemption(run_id, v_cont, active_goto=True)
                 self.assertEqual(res_cont["status"], "preempted")
@@ -1294,7 +1299,12 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
 
                 # 2. 上游收紧为 HOLD_WAIT 时覆盖 TURN_LEFT，绝不能发出 yaw
                 v_turn = FastSelectorVerdict(
-                    playbook_id="YIELD_RIGHT", risk=2, direction_act="TURN_LEFT", pace="normal", frame_seq=2
+                    playbook_id="YIELD_RIGHT",
+                    risk=2,
+                    direction_act="TURN_LEFT",
+                    pace="normal",
+                    frame_seq=2,
+                    capture_time_s=time.monotonic(),
                 )
                 res_turn = runner._execute_preemption(run_id, v_turn, active_goto=False)
                 self.assertEqual(res_turn["playbook_id"], "HOLD_WAIT")
@@ -1303,7 +1313,13 @@ class TestAstraMinimalCounterexamples(unittest.TestCase):
 
                 # 3. before is None 时即使旧预案未收紧也必须强制 hold（不得回退旧机动）
                 runner._latest_sector_clearance = {"front": 2.0, "left": 2.0, "right": 2.0, "back": 2.0}
-                v_legacy = FastSelectorVerdict(playbook_id="YIELD_LEFT", risk=2, direction_act=None, frame_seq=3)
+                v_legacy = FastSelectorVerdict(
+                    playbook_id="YIELD_LEFT",
+                    risk=2,
+                    direction_act=None,
+                    frame_seq=3,
+                    capture_time_s=time.monotonic(),
+                )
                 with mock.patch.object(runner, "_wait_for_pose", return_value=None):
                     res_none = runner._execute_preemption(run_id, v_legacy, active_goto=False)
                 self.assertEqual(res_none["status"], "preempted")
