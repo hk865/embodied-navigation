@@ -163,41 +163,47 @@ class SensorBag:
         }
 
 
-def sensor_frames(path: Path):
-    """逐条反序列化，核对消息类型、六路时间序列、源时间及完整性。"""
+def read_whitelist(path: Path, topics):
+    """先核对整包话题、类型与序列化格式，再按存储顺序读取。"""
     import rosbag2_py as bag
     from rclpy.serialization import deserialize_message
 
     reader = bag.SequentialReader()
     reader.open(bag.StorageOptions(uri=str(path), storage_id="mcap"), bag.ConverterOptions())
     try:
-        topics = _topics()
         expected = {topic: (_topic_type(cls), "cdr") for topic, cls in topics.items()}
         actual = {m.name: (m.type, m.serialization_format) for m in reader.get_all_topics_and_types()}
         if actual != expected:
             raise ValueError(f"bag_topic_mismatch: {actual}")
-        stamp = None
-        group = {}
         while reader.has_next():
             topic, data, ns = reader.read_next()
             msg = deserialize_message(data, topics[topic])
-            source = msg.clock if topic == "/clock" else msg.header.stamp
-            if source.sec * 1_000_000_000 + source.nanosec != ns:
-                raise ValueError(f"bag_header_mismatch: {topic}")
-            if stamp is not None and ns != stamp:
-                if ns <= stamp or group.keys() != topics.keys():
-                    raise ValueError("bag_sensor_coverage_mismatch")
-                yield stamp, group
-                group = {}
-            if topic in group:
-                raise ValueError("bag_duplicate_topic_in_frame")
-            stamp = ns
-            group[topic] = msg
-        if group.keys() != topics.keys():
-            raise ValueError("bag_sensor_coverage_mismatch")
-        yield stamp, group
+            yield topic, msg, ns
     finally:
         reader.close()
+
+
+def sensor_frames(path: Path):
+    """CARLA 使用仿真时间作录包索引。每组内恰有六条消息。"""
+    topics = _topics()
+    stamp = None
+    group = {}
+    for topic, msg, ns in read_whitelist(path, topics):
+        source = msg.clock if topic == "/clock" else msg.header.stamp
+        if source.sec * 1_000_000_000 + source.nanosec != ns:
+            raise ValueError(f"bag_header_mismatch: {topic}")
+        if stamp is not None and ns != stamp:
+            if ns <= stamp or group.keys() != topics.keys():
+                raise ValueError("bag_sensor_coverage_mismatch")
+            yield stamp, group
+            group = {}
+        if topic in group:
+            raise ValueError("bag_duplicate_topic_in_frame")
+        stamp = ns
+        group[topic] = msg
+    if group.keys() != topics.keys():
+        raise ValueError("bag_sensor_coverage_mismatch")
+    yield stamp, group
 
 
 def audit_bag(path: Path, frames: int) -> dict[str, int]:

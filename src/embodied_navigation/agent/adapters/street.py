@@ -12,14 +12,18 @@ import numpy as np
 from embodied_navigation.agent.adapters.dynanav_adapter import DynaNavAdapter
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
 from embodied_navigation.localization_mapping.backend.floor_plane import detect_floor_plane
-from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import message_stamp_ns
-from embodied_navigation.simulation.dynanav.waypoint_client import OccupancyGrid, cloud_to_xyz
+from embodied_navigation.simulation.dynanav.rtx_deskewed_perception import (
+    map_points_to_base, message_stamp_ns, rotation_from_quaternion_xyzw, verify_same_stage_pair,
+)
+from embodied_navigation.simulation.dynanav.waypoint_client import (
+    OccupancyGrid, _decode_native_deskewed_cloud, cloud_to_xyz,
+)
 from embodied_navigation.visualization.street_bev import PANEL, front_and_bev
 
 
 @dataclass(frozen=True)
 class StreetMeasurement:
-    """共心同步采样。点在传感器前左上系，向上初值来自测量或定位器。"""
+    """同步观测。点已变到本体前左上系，向上初值来自测量或定位器。"""
 
     stamp_ns: int
     rgb8: np.ndarray
@@ -27,20 +31,50 @@ class StreetMeasurement:
     up_body: np.ndarray
 
 
+def _color(rgb, frame):
+    if rgb.encoding != "rgb8" or rgb.header.frame_id != frame or rgb.step != rgb.width * 3:
+        raise ValueError("相机必须发布约定光学坐标系下的紧排彩色图")
+    return np.frombuffer(rgb.data, dtype=np.uint8).reshape(rgb.height, rgb.width, 3)
+
+
+def lio_measurement(rgb, cloud, odometry, imu_mount_xyz):
+    """只使用原生去畸变点与同戳同阶段位姿。外参为标定值，绝不再用导航位姿变换一次。"""
+    stamp = message_stamp_ns(rgb)
+    if stamp != message_stamp_ns(cloud):
+        raise ValueError("相机与去畸变测量不同步")
+    verify_same_stage_pair(cloud_frame=cloud.header.frame_id, pose_frame=odometry.header.frame_id,
+                           child_frame=odometry.child_frame_id, cloud_stamp_ns=stamp,
+                           pose_stamp_ns=message_stamp_ns(odometry), expected_map_frame="dynanav_lio_map",
+                           expected_child_frame="go2_imu", stage="LIO")
+    # 原生解码器按小端紧排浮点解析，阻止外部包通过偏移重叠或行填充混入未声明字段。
+    offsets = [(f.name, f.offset, f.datatype, f.count) for f in cloud.fields]
+    layout = zip(("x", "y", "z", "normal_x", "normal_y", "normal_z", "intensity", "curvature"),
+                 (0, 4, 8, 16, 20, 24, 32, 36))
+    if (offsets != [(name, off, 7, 1) for name, off in layout] or cloud.is_bigendian
+            or cloud.height != 1 or cloud.row_step != cloud.width * cloud.point_step
+            or cloud.point_step < 40 or cloud.row_step != len(cloud.data)):
+        raise ValueError("原生去畸变点布局不符")
+    xyz, _, _ = _decode_native_deskewed_cloud(cloud)
+    p, q = odometry.pose.pose.position, odometry.pose.pose.orientation
+    quat = [q.x, q.y, q.z, q.w]
+    body = map_points_to_base(xyz, [p.x, p.y, p.z], quat, imu_mount_xyz)
+    up = rotation_from_quaternion_xyzw(quat)[2]
+    return StreetMeasurement(stamp, _color(rgb, "go2_camera_optical"), body, up)
+
+
 def street_measurement(rgb, lidar, imu):
     """仅取白名单原始消息，不接受实例分割、语义点云、相机外部位姿等特权字段。"""
     stamp = message_stamp_ns(rgb)
     if not (message_stamp_ns(lidar) == message_stamp_ns(imu) == stamp):
         raise ValueError("同一观测的时间戳不一致")
-    if (rgb.encoding != "rgb8" or rgb.header.frame_id != "street_camera_optical"
-            or lidar.header.frame_id != "street_rig" or imu.header.frame_id != "street_rig"):
+    if lidar.header.frame_id != "street_rig" or imu.header.frame_id != "street_rig":
         raise ValueError("街区传感器坐标系或图像格式不符")
     layout = [(f.name, f.offset, f.datatype, f.count) for f in lidar.fields]
     if (layout != [(key, i * 4, 7, 1) for i, key in enumerate(("x", "y", "z", "intensity"))]
             or lidar.height != 1 or lidar.is_bigendian or lidar.point_step != 16
-            or len(lidar.data) != lidar.width * 16 or rgb.step != rgb.width * 3):
+            or len(lidar.data) != lidar.width * 16):
         raise ValueError("预期紧排彩色图和单行小端非语义点云")
-    color = np.frombuffer(rgb.data, dtype=np.uint8).reshape(rgb.height, rgb.width, 3)
+    color = _color(rgb, "street_camera_optical")
     a = imu.linear_acceleration
     return StreetMeasurement(stamp, color, cloud_to_xyz(lidar), np.array([a.x, a.y, a.z]))
 

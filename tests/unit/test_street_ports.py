@@ -9,10 +9,59 @@ import unittest
 import numpy as np
 
 from embodied_navigation.agent.adapters.street import (
-    StreetGo2, StreetMeasurement, StreetView, local_slice, street_measurement,
+    StreetGo2, StreetMeasurement, StreetView, lio_measurement, local_slice, street_measurement,
 )
 from embodied_navigation.agent.contracts.world import LocomotionActuatorPort, SensorPerceptionPort
 from embodied_navigation.simulation.street.native_review import contacts_without_floor, review_native_motion
+from embodied_navigation.visualization.street_replay import LIO_CLOUD, LIO_ODOMETRY, RGB, exact_lio_frames
+
+
+def sensor_header(frame, ns):
+    return SimpleNamespace(frame_id=frame, stamp=SimpleNamespace(sec=7, nanosec=ns))
+
+
+class NativeViewTests(unittest.TestCase):
+    def test_interleaving_uses_sensor_stamp_not_bag_arrival_time(self):
+        def item(topic, stamp):
+            return topic, SimpleNamespace(header=sensor_header("相机", stamp)), stamp * 10
+
+        rows = [item(RGB, 1), item(LIO_ODOMETRY, 1), item(RGB, 2), item(LIO_CLOUD, 1),
+                item(LIO_CLOUD, 2), item(LIO_ODOMETRY, 2)]
+        self.assertEqual([s for s, _ in exact_lio_frames(rows)], [7000000001, 7000000002])
+        for bad in (rows[:-1], rows[1:], rows + rows[-1:], [item("/truth", 1)], rows[:2] + rows[3:]):
+            with self.assertRaises(ValueError):
+                list(exact_lio_frames(bad))
+
+    def test_native_deskewed_cloud_has_one_inverse_pose_transform(self):
+        half = 2 ** -0.5
+        pose = SimpleNamespace(position=SimpleNamespace(x=10, y=20, z=1),
+                               orientation=SimpleNamespace(x=0, y=0, z=half, w=half))
+        odom = SimpleNamespace(header=sensor_header("dynanav_lio_map", 1), child_frame_id="go2_imu",
+                               pose=SimpleNamespace(pose=pose))
+        color = SimpleNamespace(header=sensor_header("go2_camera_optical", 1), encoding="rgb8",
+                                width=1, height=1, step=3, data=bytes([15, 5, 6]))
+        names = ("x", "y", "z", "normal_x", "normal_y", "normal_z", "intensity", "curvature")
+        fields = [SimpleNamespace(name=n, datatype=7, offset=offset, count=1)
+                  for n, offset in zip(names, (0, 4, 8, 16, 20, 24, 32, 36))]
+        points = np.zeros((2, 12), dtype="<f4")
+        points[:, :3] = [[10, 21, 1], [9, 20, 1]]
+        points[1, 9] = 20
+        cloud = SimpleNamespace(header=sensor_header("dynanav_lio_map", 1), fields=fields, width=2, height=1,
+                                is_bigendian=False, row_step=96, point_step=48, data=points.tobytes())
+
+        def convert():
+            return lio_measurement(color, cloud, odom, [0.02, 0, -0.005])
+
+        np.testing.assert_allclose(convert().xyz_m, [[1.02, 0, -0.005], [0.02, 1, -0.005]], atol=1e-9)
+        np.testing.assert_allclose(convert().up_body, [0, 0, 1])
+        for item, field, value in ((color.header.stamp, "nanosec", 0), (odom.header.stamp, "nanosec", 2),
+                                   (odom, "child_frame_id", "ego_truth"), (fields[-1], "name", "ring"),
+                                   (fields[1], "offset", 0), (cloud, "data", bytes(96))):
+            old = getattr(item, field)
+            setattr(item, field, value)
+            with self.assertRaises(ValueError):
+                convert()
+            setattr(item, field, old)
 
 
 def horizontal_scan():
