@@ -78,9 +78,16 @@ def _bgr(image):
 def _depth_colors(depth):
     """在近场保留更多色阶，远处无回波的天空单独置暗。"""
     meters = decode_depth(depth)
+    return depth_colors(meters, meters >= 999.9)
+
+
+def depth_colors(meters, missing):
+    """彩深调试共用对数色标，仿真器各自提供量程外的无效像素。"""
+    invalid = missing | ~np.isfinite(meters) | (meters <= 0)
+    meters = np.where(invalid, 50.0, meters)
     values = np.log(np.clip(meters, 0.5, 50.0) / 0.5) / np.log(100.0)
     colors = cv2.applyColorMap(((1 - values) * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
-    colors[(meters >= 999.9) | (meters <= 0)] = _INK
+    colors[invalid] = _INK
     return colors
 
 
