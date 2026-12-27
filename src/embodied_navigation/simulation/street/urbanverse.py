@@ -133,10 +133,11 @@ def prepare_urbanverse():
     target = folder / "manifest.json"
     atomic_write_json(target, meta)
     try:
+        # 本机 Kit 启动前加载独立的 pxr 会与其自带插件冲突，先初始化 Kit 再导入 USD。
+        app = start_simulation_app(False, log_to_stdout=True)
         meta.update(compose(source, folder))
         meta["scene_sha256"] = sha256_file(folder / "street.usda")
         config = load_json(folder / "config/urbanverse_go2.json")
-        app = start_simulation_app(False, log_to_stdout=True)
         checks = preflight(app, folder / "street.usda", config["spawn"])
         (folder / "private").mkdir(mode=0o700)
         atomic_write_json(folder / "private/support.json", checks, allow_nan=False, indent=2)
