@@ -339,7 +339,6 @@ def run_capture(config):
         context.art = art
         measure_stage_bodies = getattr(app, "measure_stage_bodies", None)
         update_stage_animation = getattr(app, "update_stage_animation", None)
-        refresh_stage_animation = getattr(app, "refresh_stage_animation", None)
         cancellation.check()
         contract, canonical, indices, target, qdefault = initialize_articulation(
             art,
@@ -458,8 +457,6 @@ def run_capture(config):
         def capture_render_outputs():
             rtx_lidar.capture()
             rgbd_annotators.capture_rtx_frame(rgb_minimum_stamp_ns[0])
-            if update_stage_animation is not None:
-                update_stage_animation()
 
         stepper = PhysicsStepper(
             art=art,
@@ -593,9 +590,9 @@ def run_capture(config):
             cancellation.check()
             if rtx_lidar is not None and (i + 1) % 10 == 0:
                 rtx_lidar.capture()
-            if refresh_stage_animation is not None and round(measurement.actual_time * 1e9) % 100_000_000 == 95_000_000:
-                refresh_stage_animation(measurement.actual_time)
-                capture_render_outputs()
+            # 在下一次原生 10 Hz 传感器采样前一物理步提交舞台时间，不额外触发渲染或传感器。
+            if update_stage_animation is not None and round(measurement.actual_time * 1e9) % 100_000_000 == 95_000_000:
+                update_stage_animation()
             control.observe_imu(measurement.reading)
             previous_completed_tau = measurement.previous_completed_tau
             slam_sensors_enabled = (

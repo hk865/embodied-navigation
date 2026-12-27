@@ -499,19 +499,6 @@ def _align_stage_animation(app, result):
     # 在提交渲染前设置。Kit 的预更新事件可能已经晚于当前帧的骨骼求值。
     app.update_stage_animation = before_render
 
-    def refresh(seconds):
-        # 骨骼求值结果要到下一次渲染才可见。只用已完成的物理步，在 10 Hz 相机采样前
-        # 一个 5 毫秒步刷新场景。不改相机事件、点云和物理时钟。
-        from isaacsim.core.rendering_manager import RenderingManager
-
-        before_render()
-        RenderingManager.render()
-        if SimulationManager.get_simulation_time() != seconds:
-            raise RuntimeError("刷新动画时发生额外的物理步")
-        record["refreshes"] = record.get("refreshes", 0) + 1
-
-    app.refresh_stage_animation = refresh
-
 
 def setup_physics(roots, use_fabric, app, result, save, *, rtx_lidar=False):
     """Create the articulation/physics views and install the 0.005 s clock."""
