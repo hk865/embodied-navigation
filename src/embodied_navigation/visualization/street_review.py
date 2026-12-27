@@ -11,9 +11,10 @@ from embodied_navigation.common.runtime_io import atomic_write_json, load_json, 
 from embodied_navigation.perception.street import lio_measurement
 from embodied_navigation.project import data_root
 from embodied_navigation.simulation.street.launch import check_volume, freeze
+from embodied_navigation.simulation.street.livo_review import estimate_groups, pose_status, verified_output
 from embodied_navigation.simulation.street.native_curation import native_depth_pairs, image_index
 from embodied_navigation.simulation.street.native_score import verified_replay_source
-from embodied_navigation.simulation.street.rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, source_rows
+from embodied_navigation.simulation.street.rtx_audit import RGB, LIO_CLOUD, LIO_ODOMETRY, POST_STATUS, source_rows
 from .street_bev import observation_packet
 from .street_replay import native_frames
 
@@ -74,14 +75,24 @@ def _actor(event_record, replay, rows):
     return dict(episode=audit["actor"]["episode"], markers=markers, body=body)
 
 
+def visual_updates(rows, states, expected):
+    """位姿可用不保证视觉更新已应用。状态缺失不得填成未更新。"""
+    applied = []
+    for state in states:
+        i = len(applied)
+        if i >= len(rows) or rows[i][0] != state["image_stamp_ns"]:
+            raise ValueError("视觉状态与逐帧轨迹不同步")
+        applied.append(state["visual_update_applied"])
+    if len(applied) != len(rows) or sum(applied) != expected:
+        raise ValueError("视觉更新覆盖与封存收据不一致")
+    return applied
+
+
 def _images(out, replay, ref, rows, mount):
     """画面沿用实测双联图，真值和估计轨迹只在网页上的另一块画布显示。"""
     import cv2
 
-    views = replay / "view-input"
-    actual = {"view-input/" + p.name: sha256_file(p) for p in views.glob("*.mcap")}
-    if not actual or actual != {k: v for k, v in ref["comparison"]["files"].items() if k.startswith("view-input/")}:
-        raise ValueError("三路观测包已更改")
+    views = verified_output(replay, "view-input", ref["comparison"])
     count = 0
     for i, (tick, group) in enumerate(native_frames(views)):
         if i >= len(rows) or rows[i][0] != tick:
@@ -129,6 +140,9 @@ def _scene(base, out, scores, events):
     out.mkdir()
     if meta["source_bag"] in events:
         scene.update(_actor(events[meta["source_bag"]], ref, rows))
+    verified_output(replay, "estimates", ref["comparison"])
+    states = (pose_status(group[POST_STATUS]) for _, group in estimate_groups(replay))
+    scene["updates"] = visual_updates(rows, states, ref["comparison"]["visual_updates"])
     _images(out, replay, ref, rows, meta["imu_translation_in_base"])
     if scene["depth"]:
         _depth(out, source, ref, rows)
@@ -174,6 +188,7 @@ def build(scores, events):
         pictures = {p.relative_to(private).as_posix(): sha256_file(p) for p in private.glob("*/*.png")}
         atomic_write_json(private / "pictures.json", pictures)
         record.update(status="ready", frames_rendered=count, index="private/index.html",
+                      visual_updates=sum(sum(p["updates"]) for p in panels),
                       index_sha256=sha256_file(page), pictures_sha256=sha256_file(private / "pictures.json"))
     except BaseException:
         record.update(error=traceback.format_exc())

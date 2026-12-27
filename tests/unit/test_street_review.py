@@ -7,10 +7,36 @@ import unittest
 import numpy as np
 
 from embodied_navigation.common.runtime_io import sha256_file
-from embodied_navigation.visualization.street_review import _actor, _find, _timeline
+from embodied_navigation.simulation.street.livo_review import verified_output
+from embodied_navigation.visualization.street_review import _actor, _find, _timeline, visual_updates
 
 
 class StreetReviewTests(unittest.TestCase):
+    def test_visual_update_evidence_requires_every_stamp(self):
+        states = [dict(image_stamp_ns=i, visual_update_applied=bool(i % 2)) for i in range(3)]
+        rows = [[0], [1], [2]]
+        self.assertEqual(visual_updates(rows, states, 1), [False, True, False])
+        for incomplete in (states[:2], states[1:], states + states, states[::-1]):
+            with self.assertRaises(ValueError):
+                visual_updates(rows, incomplete, 1)
+        with self.assertRaises(ValueError):
+            visual_updates(rows, states, 2)
+
+    def test_estimate_and_picture_bags_are_independent(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            dest = root / "estimates"
+            dest.mkdir()
+            test_file = dest / "pose.mcap"
+            test_file.write_bytes(b"pose")
+            pair = dict(files={"estimates/pose.mcap": sha256_file(test_file), "view-input/img.mcap": "other"})
+            self.assertEqual(verified_output(root, "estimates", pair), dest)
+            with self.assertRaises(ValueError):
+                verified_output(root, "view-input", pair)
+            (dest / "extra.mcap").touch()
+            with self.assertRaises(ValueError):
+                verified_output(root, "estimates", pair)
+
     def test_exact_ticks_survive_text_trajectory_rounding(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

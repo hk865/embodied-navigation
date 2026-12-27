@@ -62,12 +62,13 @@ button{padding-inline:9px}header{margin-bottom:12px}.chartkey{gap:8px;font-size:
 </div>
 <section>
   <div class="row">
-    <div><label for="time" id="meter"></label>　<small id="counter"></small></div>
+    <div><label for="time" id="meter"></label>　<small id="counter"></small>　<span id="applied"></span></div>
     <div class="actions">
       <button type="button" id="prev">前一帧</button>
       <button type="button" id="play">播放</button>
       <button type="button" id="next">后一帧</button>
       <button type="button" id="peak">后视觉峰值</button>
+      <button type="button" id="missing" aria-label="跳到下一段未应用视觉更新的首帧"></button>
     </div>
   </div>
   <input id="time" type="range" min="0" step="1" aria-label="选择传感器时刻">
@@ -146,6 +147,11 @@ function chart() {
     const m=l+(r-l)*(e.at*1e9-rows[0][0])/(rows.at(-1)[0]-rows[0][0]);
     if(m>=l&&m<=r)path([[m,6],[m,bottom]],color("object"),1.4,[2,3]);
   }
+  c.fillStyle=color("lio");c.globalAlpha=.18;
+  run.updates.forEach((used,i)=>{
+    if(!used)c.fillRect(x(i)-1,6,Math.max(2,x(1)-x(0)),bottom-6);
+  });
+  c.globalAlpha=1;
   for(const [j,id] of [[5,"lio"],[6,"post"]]){
     const ink=color(id);path(rows.map((v,i)=>[x(i),y(v[j])]),ink,j===5?1:1.6);
     c.beginPath();c.arc(x(now),y(rows[now][j]),3.6,0,Math.PI*2);c.fillStyle=ink;c.fill();
@@ -156,6 +162,8 @@ function update(){
   const row=rows[now];
   el("meter").textContent=(row[0]/1e9).toFixed(3)+" 秒";
   el("counter").textContent=(now+1)+" / "+rows.length+" 帧";
+  el("applied").textContent=run.updates[now]?"已应用视觉更新":"本帧未应用视觉更新";
+  el("applied").className=run.updates[now]?"quiet":"actor";
   el("time").value=now;
   el("time").setAttribute("aria-valuetext",el("meter").textContent);
   el("prev").disabled=!now;el("next").disabled=now===rows.length-1;
@@ -203,6 +211,10 @@ function select(){
   peak=rows.reduce((j,r,i)=>r[6]>rows[j][6]?i:j,0);
   el("rmse").textContent="全段后视觉 RMSE　"+Math.sqrt(rows.reduce((v,r)=>v+r[6]**2,0)/rows.length).toFixed(2);
   el("time").max=rows.length-1;
+  const gaps=run.updates.flatMap((used,i)=>!used&&(!i||run.updates[i-1])?[i]:[]);
+  el("missing").hidden=!gaps.length;
+  el("missing").textContent="未更新段 · "+gaps.length+" 处";
+  el("missing").onclick=()=>jump(gaps.find(i=>i>now)??gaps[0]);
   const markers=el("events");markers.replaceChildren();
   if(run.markers.length){
     const note=document.createElement("small");note.textContent="物理生效 → 首次深度证据（秒）";markers.append(note);
@@ -231,7 +243,9 @@ el("play").onclick=()=>{
 el("error").onclick=e=>{if(chartArea)jump(Math.round((e.offsetX-chartArea[0])*(rows.length-1)/(chartArea[1]-chartArea[0])))};
 select();
 const redraw=()=>{map();chart()};
-new ResizeObserver(redraw).observe(el("error"));
+const observer=new ResizeObserver(redraw);
+observer.observe(el("error"));
+observer.observe(el("map"));
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change",redraw);
 </script>
 </html>

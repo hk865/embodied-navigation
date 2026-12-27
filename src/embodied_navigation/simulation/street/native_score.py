@@ -12,7 +12,7 @@ from embodied_navigation.localization_mapping.backend import evaluation
 from embodied_navigation.localization_mapping.backend.map_store import MapStore
 from embodied_navigation.project import data_root
 from .launch import check_volume, freeze
-from .livo_review import estimate_groups
+from .livo_review import estimate_groups, verified_output
 from .rtx_audit import IMU, LIO_ODOMETRY, POST_VIO
 
 
@@ -62,9 +62,7 @@ def synced_truth(stream, imu):
 def _replay_poses(replay, comparison):
     from embodied_navigation.localization_mapping.backend.node import pose_matrix
 
-    files = {"estimates/" + p.name: sha256_file(p) for p in (replay / "estimates").glob("*.mcap")}
-    if not files or files != {k: v for k, v in comparison["files"].items() if k.startswith("estimates/")}:
-        raise ValueError("前端输出包已改变")
+    verified_output(replay, "estimates", comparison)
     ticks, lio, post = [], [], []
     for stamp, group in estimate_groups(replay):
         ticks.append(stamp)

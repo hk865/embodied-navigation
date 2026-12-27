@@ -71,6 +71,14 @@ def paired_observations(images, estimates, sync_ticks, count):
         raise ValueError("前端同步与源相机覆盖范围不符")
 
 
+def verified_output(folder, name, comparison):
+    """核对复播收据内某一路输出，拒收漏分片、追加分片或同名异包。"""
+    files = {name + "/" + p.name: sha256_file(p) for p in (folder / name).glob("*.mcap")}
+    if not files or files != {k: v for k, v in comparison["files"].items() if k.startswith(name + "/")}:
+        raise ValueError(f"复播输出与封存收据不符 {name}")
+    return folder / name
+
+
 def estimate_groups(folder):
     """同一读法核查复播输出与后续离线评分的位姿、点云和状态。"""
     from nav_msgs.msg import Odometry
