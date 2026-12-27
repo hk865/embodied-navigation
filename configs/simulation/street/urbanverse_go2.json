@@ -1,0 +1,8 @@
+{
+  "spawn": [-6.4, -4.35, 0.70],
+  "spawn_yaw": 0.0,
+  "basement_collision": false,
+  "collision_config_path": null,
+  "route_geometry_provenance": "仅依据 UrbanVerse 原车道顶面指定出生位。去重平面并关闭源调试层。不得把支撑样本、真值或资产几何用于导航选点。",
+  "waypoints_xyz": []
+}
